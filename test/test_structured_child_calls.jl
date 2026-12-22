@@ -389,4 +389,194 @@ print('no-argument child JAX values passed')
     end
 end
 
+# A child kernel applied to elements (`child.(xs)`, `map(child, xs)`,
+# `sum(child, xs)`) lowers as its call in a comprehension does. The function
+# used to be the `KernelSpec`, prepared at its first call: each element paid
+# for a lookup, an empty input gave a `Vector{Any}`, and native Enzyme refused
+# the caller (snag dotted-call-of-a-1b021374).
+@kernel elem_square(x) = begin
+    y = x * x
+    return y
+end
+@kernel elem_affine(x, a) = begin
+    t = exp(a)
+    y = t * x + a
+    return y
+end
+# A child holding a plate is prepared once and applied, not inlined.
+@kernel elem_region(x, w) = begin
+    y = sum(plate(w) do wi
+        wi * x
+    end)
+    return y
+end
+@kernel elem_keyed(x; s = 2.0) = begin
+    y = s * x
+end
+@kernel elem_pair(x) = begin
+    a = x * x
+    b = 3x
+    return a, b
+end
+@kernel elem_typed(x::Float64) = begin
+    y::Float64 = x > 0 ? log1p(x) : x * x
+end
+@traceable elem_helper(xs) = sum(elem_square.(xs)) + sum(map(elem_square, xs))
+
+@kernel elem_dotted(xs::Vector{Float64}, a::Float64) = begin
+    ys = elem_square.(xs)
+    result = sum(ys) + a
+end
+@kernel elem_fused(xs::Vector{Float64}, a::Float64) = begin
+    result = sum(2 .* StructuredChildCallTests.elem_square.(xs .+ a) .- xs)
+end
+@kernel elem_shared(xs::Vector{Float64}, a::Float64) = begin
+    result = sum(elem_affine.(xs, a))
+end
+@kernel elem_arm(xs::Vector{Float64}, a::Float64) = begin
+    result = a > 0 ? sum(elem_typed.(xs)) : a
+end
+@kernel elem_cell(xs::Vector{Float64}, a::Float64) = begin
+    result = sum(plate(xs, Ref(xs)) do x, v
+        sum(elem_affine.(v, x))
+    end) + a
+end
+@kernel elem_mapped(xs::Vector{Float64}, a::Float64) = begin
+    ys = map(elem_square, xs)
+    result = sum(ys) * a
+end
+@kernel elem_reduced(xs::Vector{Float64}, a::Float64) = begin
+    result = sum(elem_square, vcat(xs, a))
+end
+@kernel elem_reduced_init(xs::Vector{Float64}, a::Float64) = begin
+    result = sum(elem_square, xs; init = 0.0) * a
+end
+@kernel elem_in_helper(xs::Vector{Float64}, a::Float64) = begin
+    result = elem_helper(xs) * a
+end
+@kernel elem_regions(xs::Vector{Float64}, a::Float64) = begin
+    result = sum(elem_region.(xs, Ref(xs))) * a
+end
+@kernel elem_keywords(xs::Vector{Float64}, a::Float64) = begin
+    result = sum(elem_keyed.(xs)) * a + sum([elem_keyed(x) for x in xs])
+end
+
+const ELEMENT_CASES = (
+    (:elem_dotted, elem_dotted, (xs, a) -> sum(abs2, xs; init = 0.0) + a, (xs, a) -> 2xs),
+    (:elem_fused, elem_fused, (xs, a) -> sum(2 .* (xs .+ a) .^ 2 .- xs),
+     (xs, a) -> 4 .* (xs .+ a) .- 1),
+    (:elem_shared, elem_shared, (xs, a) -> sum(exp(a) .* xs .+ a), (xs, a) -> fill(exp(a), length(xs))),
+    (:elem_arm, elem_arm, (xs, a) -> a > 0 ? sum(x -> x > 0 ? log1p(x) : x^2, xs; init = 0.0) : a,
+     (xs, a) -> a > 0 ? [x > 0 ? 1 / (1 + x) : 2x for x in xs] : zero(xs)),
+    (:elem_cell, elem_cell, (xs, a) -> sum(exp(x) * v + x for x in xs, v in xs; init = 0.0) + a,
+     (xs, a) -> exp.(xs) .* sum(xs) .+ length(xs) .+ sum(exp, xs; init = 0.0)),
+    (:elem_mapped, elem_mapped, (xs, a) -> a * sum(abs2, xs; init = 0.0), (xs, a) -> 2a .* xs),
+    (:elem_reduced, elem_reduced, (xs, a) -> sum(abs2, xs; init = a^2), (xs, a) -> 2xs),
+    (:elem_reduced_init, elem_reduced_init, (xs, a) -> a * sum(abs2, xs; init = 0.0), (xs, a) -> 2a .* xs),
+    (:elem_in_helper, elem_in_helper, (xs, a) -> 2a * sum(abs2, xs; init = 0.0), (xs, a) -> 4a .* xs),
+    (:elem_regions, elem_regions, (xs, a) -> a * sum(xs)^2, (xs, a) -> fill(2a * sum(xs), length(xs))),
+    (:elem_keywords, elem_keywords, (xs, a) -> 2(a + 1) * sum(xs), (xs, a) -> fill(2(a + 1), length(xs))),
+)
+const ELEMENT_POINTS = [(xs, a) for xs in (Float64[], [0.5], [1.0, -2.0, 3.0]) for a in (0.5, -0.25)]
+
+@testset "a child kernel applied to elements" begin
+    for (name, spec, reference, gradient) in ELEMENT_CASES
+        k = prepare(spec; want=:result)
+        for (xs, a) in ELEMENT_POINTS
+            @test @inferred(k(xs, a)) ≈ reference(xs, a)
+            dxs = zero(xs)
+            Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                Enzyme.Duplicated(copy(xs), dxs), Enzyme.Const(a))
+            @test dxs ≈ gradient(xs, a)
+        end
+    end
+end
+
+@testset "the elements' types, and names that are not Julia's functions" begin
+    dotted = prepare(@eval @kernel elem_results(xs) = begin
+        squares = elem_square.(xs)
+        pairs = elem_pair.(xs)
+        typed = elem_typed.(xs)
+        return squares, pairs, typed
+    end)
+    for xs in (Float64[], [1.0, -2.0])
+        squares, pairs, typed = @inferred dotted(xs)
+        @test squares isa Vector{Float64} && squares == xs .^ 2
+        @test pairs isa Vector{Tuple{Float64,Float64}} && pairs == [(x^2, 3x) for x in xs]
+        @test typed isa Vector{Float64}
+    end
+    # The child's own input declaration checks each element.
+    @test_throws MethodError dotted([1, 2])
+    # A child named by an input or a local is that value, and so is `sum`.
+    @kernel elem_named(xs, elem_square) = begin
+        r = sum(elem_square.(xs))
+    end
+    @test prepare(elem_named)([1.0, -2.0], abs) == 3.0
+    @kernel elem_named_sum(xs, sum) = begin
+        r = sum(elem_square, xs)
+    end
+    @test prepare(elem_named_sum)([1.0, -2.0], (f, v) -> f === elem_square ? length(v) : -1) == 2
+    @kernel elem_named_local(xs) = begin
+        r = sum(sum(elem_square.(xs)) for elem_square in (sin, cos))
+    end
+    @test prepare(elem_named_local)([1.0, -2.0]) ≈ sum(sin.([1.0, -2.0]) .+ cos.([1.0, -2.0]))
+end
+
+@testset "C++ values of a child applied to elements" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed"
+    else
+        # `sum(f, xs; init)` of a vector has no C++ translation yet, for any `f`.
+        cases = filter(case -> first(case) !== :elem_reduced_init, ELEMENT_CASES)
+        source = join(cpp_source(spec; want=:result, name, runtime = :portable)
+                      for (name, spec, _, _) in cases)
+        mktempdir() do dir
+            file = joinpath(dir, "elements.cpp")
+            library = joinpath(dir, "elements." * Libdl.dlext)
+            write(file, source)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                for (name, _, reference, _) in cases, (xs, a) in ELEMENT_POINTS
+                    out = Ref(NaN)
+                    @test ccall(Libdl.dlsym(handle, name), Cint,
+                        (Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}), xs, length(xs), a, out) == 0
+                    @test out[] ≈ reference(xs, a)
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+@testset "JavaScript and JAX values of a child applied to elements" begin
+    # A `Ref` operand of a dotted call and `sum(f, xs; init)` of a vector have no
+    # JavaScript translation yet, for any `f`.
+    for (name, spec, reference, _) in ELEMENT_CASES
+        name in (:elem_regions, :elem_reduced_init) && continue
+        source = ReactiveKernels.js_source(spec; want=:result)
+        if ReactiveKernels._js_default_node() === nothing
+            @test_skip "Node is needed"
+        else
+            for (p, result) in zip(ELEMENT_POINTS, ReactiveKernels.js_run(source, :kernel, ELEMENT_POINTS))
+                @test result.error === nothing
+                @test result.value ≈ reference(p...)
+            end
+        end
+    end
+    for (name, spec, reference, gradient) in ELEMENT_CASES
+        source = jax_source(spec; want=:result)
+        if rk_jax_available()
+            xs, a = [1.0, -2.0, 3.0], 0.5
+            got = rk_jax_evaluate(source, :kernel, (xs, a); grad = :joint)
+            @test got.joint_value ≈ reference(xs, a)
+            @test collect(Float64, got.grad) ≈ gradient(xs, a)
+        else
+            @test_skip "RK_JAX_PYTHON is needed"
+        end
+    end
+end
+
 end

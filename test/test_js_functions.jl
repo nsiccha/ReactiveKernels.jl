@@ -29,6 +29,14 @@ js_merged_b(a, b, c) = js_merge3(a, b, c).b
     return total
 end
 
+# Two arrays built and reduced in one expression: the first sum is still
+# pending where the second array's loop starts.
+js_two_sums(x) = sum((v -> 2.0 * v).(x)) + sum(map(v -> v * v, x))
+@kernel js_fn_two_sums(x::Vector{Float64}, a::Float64) = begin
+    built = sum([2.0 * v for v in x]) * a + sum([v * v for v in x])
+    total = built + js_two_sums(x)
+end
+
 # Searching: a key's position or an `ArgumentError`, the last element below a
 # level, the first `true`, and positions in a range with runtime bounds.
 function js_lookup(key, keys, values)
@@ -329,6 +337,20 @@ end
         end
         # `js_rms` materializes `x .- y` once, then reduces `abs2` over it with no second array.
         @test count("new Array(", body(source, "js_rms")) == 1
+    end
+
+    @testset "a pending sum is read after a later array's loop" begin
+        source = ReactiveKernels.js_source(js_fn_two_sums; want = :total)
+        native = prepare(js_fn_two_sums; want = :total)
+        if NODE
+            cases = [(Float64[], 0.5), ([1.0, -2.0, 3.0], 0.5)]
+            for (c, r) in zip(cases, ReactiveKernels.js_run(source, :kernel, cases))
+                @test r.error === nothing
+                @test r.value == native(c...)
+            end
+        else
+            @test_skip "Node is needed"
+        end
     end
 
     @testset "a bound range read at a position stays module data" begin
