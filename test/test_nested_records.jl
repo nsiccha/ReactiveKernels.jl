@@ -177,9 +177,11 @@ end
 end
 
 @testset "in JAX" begin
-    sources = Dict(name => jax_source(spec; want = :y) for (name, (spec, _, _)) in pairs(CASES))
+    # A JAX loop runs over a range or a vector, not over a tuple or a record.
+    cases = Base.structdiff(CASES, NamedTuple{(:in_a_loop,)})
+    sources = Dict(name => jax_source(spec; want = :y) for (name, (spec, _, _)) in pairs(cases))
     if rk_jax_available()
-        for (name, (_, arguments, expected)) in pairs(CASES)
+        for (name, (_, arguments, expected)) in pairs(cases)
             @test only(rk_jax_evaluate(sources[name], "kernel", arguments)) ≈ expected
         end
         # Of data alone: `prepare_data` computes the records.

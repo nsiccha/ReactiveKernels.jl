@@ -3186,7 +3186,7 @@ function _cpp_call(ctx, f, args)
             push!(names, name)
         end
         return _CppValue("($(names[1]) ? $(names[2]) : $(names[3]))", left.T)
-    elseif f in (floor, ceil) && length(args) == 2
+    elseif f in (floor, ceil, trunc) && length(args) == 2
         T, value = args
         T isa Type && T <: Integer || _cpp_error(ctx,
             "typed rounding with result type ", T, " is not translated yet")
@@ -3198,13 +3198,13 @@ function _cpp_call(ctx, f, args)
         # Julia's `x == 0` (`x == 1`): -0.0 is zero, NaN is neither.
         value = _cpp_value(ctx, only(args))
         return _CppValue("(" * value.code * (f === iszero ? " == 0)" : " == 1)"), Bool)
-    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, isfinite, isnan, isinf)
+    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, trunc, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
         name = f === abs ? "abs" : name
         T = f in (isfinite, isnan, isinf) ? Bool :
-            f in (abs, floor, ceil) ? value.T : float(value.T)
-        f in (floor, ceil) && value.T <: Integer && return value
+            f in (abs, floor, ceil, trunc) ? value.T : float(value.T)
+        f in (floor, ceil, trunc) && value.T <: Integer && return value
         f === abs && value.T <: Unsigned && return value
         if value.T === Int128
             f === abs || _cpp_error(ctx, "`", f, "` of an Int128 is not translated yet; convert it with a checked `Int(x)` first")
