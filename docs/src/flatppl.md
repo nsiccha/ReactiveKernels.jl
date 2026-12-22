@@ -71,10 +71,10 @@ Within a plate, `A[i, :] .* B[j, :]` uses independent indices. The
 matrices must have equal widths but may have different row counts.
 RK checks the declared matrix dimensions against the plate length
 and row width. The result's `dims` gives both sizes.
-To select one column, use `tau[:, k]`, `getindex(tau, :, k)` or
-`view(tau, :, k)` with a one-based integer `k`. Each returns one
-element per row. RK uses the Julia type of the copied column or the
-view when selecting a helper method.
+Select one column with `tau[:, k]`, `getindex(tau, :, k)` or
+`view(tau, :, k)`. RK distinguishes copies from views for helper
+dispatch. Use `tau[rows, k]` for selected positions in a column,
+including repeats. Both indices are one-based.
 
 Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
 Supply integers that determine a result length as program dimensions
@@ -120,8 +120,9 @@ in the program's `bound` record.
 The emitter can follow a prepared kernel with a retained plan and a
 single output. It supports scalar arithmetic, broadcasts, vector sums,
 elementwise plates and scalar scans whose output equals the next state.
-Multi-argument `+` and `*` preserve real argument order. A scalar
-expression can use `<=`, Boolean `&` and eager `ifelse` on real values.
+Unary `+` preserves a real scalar. Several real addends or factors
+keep their order. A scalar expression can use `<=`, Boolean `&` and
+eager `ifelse` on real values.
 For example, a guard inside an exponential must still select a valid
 argument before the exponential is evaluated.
 
@@ -195,10 +196,12 @@ For applications that expose their block operations through RK's
 callable hooks, the expression for a local gather is
 `z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block
 for each cell and `g` is the index record. RK checks each local position
-against that block's length. A per-row addition requires matching
-cell lengths. A pointwise plate can also read a scalar per
-cell and sum the results within each cell. Rebind for every data set
-to check the shapes, ordering and local indices again.
+against that block's length. Rebind to check each new data set.
+
+Use `a .+ w .* z[g]` inside a cell with shared or per-cell real
+scalars. RK reads each per-cell value at `g.cells`. A ragged
+column must match each cell's length. A pointwise plate can also
+sum the entries within each cell.
 
 For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
 `length.(shapes)` as a column of nonnegative integers in the target.

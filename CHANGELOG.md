@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.222
+
+- FlatPPL can add or multiply the entries gathered by each cell
+  with a shared real scalar or a different scalar per cell.
+- FlatPPL supports `A[rows, k]` for one column and unary `+` on real
+  scalars, including inside a plate.
+
 ## 0.2.221
 
 - FlatPPL preserves the single column of `sum(A; dims=2)` and

@@ -1291,3 +1291,155 @@ end
 end
 
 end
+
+module FlatPPLCellBroadcastTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel literal(z, x, groups) = begin
+    y = plate(z, groups) do u, g
+        exp(u) .+ 0.0 .* x[g]
+    end
+end
+@kernel weighted(z, x, groups, w) = begin
+    y = plate(z, groups) do u, g
+        exp(u) .+ w .* x[g]
+    end
+end
+@kernel totals(z, x, groups, w) = begin
+    y = plate(z, groups) do u, g
+        sum(exp(u) .+ w .* x[g])
+    end
+end
+@kernel alternate(z, x, groups, w) = begin
+    y = plate(z, groups, w) do u, g, v
+        x[g] .* v .+ exp(u)
+    end
+end
+@kernel unaligned(x, groups, v) = begin
+    y = plate(groups, v) do g, a
+        a .+ x[g]
+    end
+end
+@kernel paired(x, groups, other) = begin
+    y = plate(groups, other) do g, h
+        x[g] .* x[h]
+    end
+end
+@kernel guarded(x, groups, w) = begin
+    y = plate(groups) do g
+        w > 0.0 ? w .* x[g] : x[g]
+    end
+end
+
+emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
+
+@testset "Broadcast scalars to the entries of each gather" begin
+    z = [0.1, -0.25, 0.78]
+    x = [0.5, 1.5, 1.0, -0.5, -1.5, 2.0]
+    groups = [[2,4], [1], [3,5,6]]
+    zeroed = emit(literal, (; z,x,groups))
+    @test zeroed.dims == (6,)
+    @test zeroed.constants == ["predict_c1" => 0.0]
+    @test endswith(zeroed.text,
+        "(exp.(port1)[port3.cells] .+ (bound.predict_c1 .* port2[port3.values]))")
+    d = (; z,x,groups,w=-0.75)
+    flat, summed = emit(weighted, d), emit(totals, d)
+    @test endswith(flat.text, "(exp.(port1)[port3.cells] .+ (port4 .* port2[port3.values]))")
+    @test count("scan(", summed.text) == 1
+    @test occursin("values = (exp.(port1)[port3.cells]", summed.text)
+    rev = emit(alternate, (; d..., w=z))
+    @test endswith(rev.text,
+        "((port2[port3.values] .* port4[port3.cells]) .+ exp.(port1)[port3.cells])")
+    for g in (groups, [[4,4,2],[6],[6,1,6],[1,1]], [[3]], [fill(2,300),[4]], fill([1,2],301))
+        a = sin.(1:length(g))
+        inputs = (; z=a, x, groups=g, w=0.25)
+        f = emit(weighted, inputs)
+        @test f.text == flat.text
+        @test f.dims == (sum(length, g),)
+        @test emit(totals, inputs).text == summed.text
+        @test emit(totals, inputs).dims == (length(g),)
+        @test emit(alternate, (; inputs..., w=a)).text == rev.text
+        expected = [exp(a[i]) .+ 0.25 .* x[g[i]] for i in eachindex(g)]
+        @test RK.prepare(weighted; want=:y)(values(inputs)...) == expected
+        @test RK.prepare(totals; want=:y)(values(inputs)...) ≈ sum.(expected)
+    end
+    @test_throws "unaligned ragged inputs" emit(unaligned, (; x, groups, v=[zeros(1),zeros(2),zeros(3)]))
+    @test_throws "different cell layouts" emit(paired, (; x, groups, other=reverse(groups)))
+    @test_throws "lazy branch" emit(guarded, (; x, groups, w=-1.0))
+    @test_throws ArgumentError emit(weighted, (; d..., w=z))
+    @test_throws ArgumentError emit(weighted, (; d..., w=1))
+    @test_throws ArgumentError emit(weighted, (; d..., z=[1.,2.]))
+    @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],Int[],[1]]))
+    @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],[7],[1]]))
+end
+
+end
+
+module FlatPPLIndexedColumnTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel scaled(A, tau, rows) = begin
+    b = A .* tau[1]
+    y = b[rows, 1]
+end
+@kernel chosen(A, rows, k) = y = A[rows, k]
+@kernel explicit(A, rows, k) = y = getindex(A, rows, k)
+@kernel byrow(A, rows, k) = begin
+    y = plate(rows) do i
+        A[i, k]
+    end
+end
+@kernel endpoint(x) = begin
+    y = plate(x) do v
+        +identity(v)
+    end
+end
+@kernel unary(x) = y = +x
+
+emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
+
+@testset "Row positions in one matrix column" begin
+    A = [0.2 0.1; -0.3 0.5; 0.9 -0.4]
+    rows = [2,2,1,2,3,1]
+    args = (; A=A[:,1:1], tau=[0.7], rows)
+    f = emit(scaled, args)
+    @test endswith(f.text, "(port1 .* port2[1])[:, 1][port3]")
+    @test f.dims == (6,)
+    @test RK.prepare(scaled; want=:y)(values(args)...) == A[rows,1] .* 0.7
+    @test emit(scaled, (; args..., rows=repeat(rows,100))).text == f.text
+    for spec in (chosen, explicit, byrow)
+        src = emit(spec, (; A, rows, k=2))
+        @test endswith(src.text, "port1[:, port3][port2]")
+        @test src.dims == (6,)
+        @test RK.prepare(spec; want=:y)(A,rows,2) == A[rows,2]
+        @test emit(spec, (; A=ones(7,3), rows=[7], k=1)).text == src.text
+        for bad in ([0,1],[4,2])
+            @test_throws "index outside" emit(spec, (; A, rows=bad, k=1))
+        end
+        for k in (0,3)
+            @test_throws "column index outside" emit(spec, (; A, rows, k))
+        end
+    end
+    @test emit(chosen, (; A, rows=2, k=1)).dims == ()
+    @test_throws ArgumentError emit(chosen, (; A, rows=[1.0], k=1))
+    @test_throws ArgumentError emit(chosen, (; A, rows, k=[1]))
+end
+
+@testset "Unary plus on a mapped real preserves each value" begin
+    for x in ([-0.0], [-0.5, 0.4], ones(501))
+        src = emit(endpoint, (; x))
+        @test src.text == "predict(port1) = port1"
+        @test src.dims == size(x)
+        @test isequal(RK.prepare(endpoint; want=:y)(x), x)
+    end
+    @test emit(unary, (x=2.0,)).text == "predict(port1) = port1"
+    @test_throws ArgumentError emit(unary, (x=true,))
+end
+
+end

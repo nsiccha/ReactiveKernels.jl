@@ -134,6 +134,11 @@ Base.print(io::IO, x::SelectedRows) = print(io, x.code)
 
 function matrix_index(x, i, cols)
     i === (:) && return select_column(getindex, x, i, cols)
+    if i isa Term && i.element === Int && cols isa Term
+        # Julia selects these positions within a single column. Check
+        # both axes separately, preserving repeats and the plate axis.
+        return gather(select_column(getindex, x, (:), cols), i)
+    end
     x isa MatrixTerm && cols === (:) && i isa Term && i.element === Int &&
         i.bounds !== nothing || unsupported("expected a matrix row selection")
     1 <= first(i.bounds) <= last(i.bounds) <= x.rows || unsupported("row index outside $x")
@@ -503,7 +508,7 @@ function scalar!(ctx, f, args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
     f === RK._native_exp && (f = exp)
-    if f === float && length(args) == 1 && only(args).element === Float64
+    if (f === float || f === (+)) && length(args) == 1 && only(args).element === Float64
         return Term(only(args).code, Float64, n)
     end
     if (f === (+) || f === (*)) && length(args) > 2 && all(x -> x.element === Float64, args)
