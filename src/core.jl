@@ -1570,16 +1570,19 @@ end
 # replaces it. Intermediates never leave the call, and every WANT is copied
 # into the stacked result before the next position runs, so no live value is
 # overwritten (as for the input lanes, `_replicated_lane`).
-@inline function _lane_reuse(slot::Base.RefValue{Any}, ::Type{T},
-                             output_axes::NTuple{N,Any}) where {T,N}
-    buffer = slot[]
-    buffer isa Array{T,N} && axes(buffer) == output_axes ? buffer : nothing
-end
-# A non-allocating program's lane slot typed by its value's array type
+#
+# A non-allocating program's lane slot is typed by its value's array type
 # (`_nonallocating_program`): the same reuse, read concretely. A buffer of
 # another type is not kept.
-@inline function _lane_reuse(slot::Base.RefValue{Union{Nothing,A}}, ::Type{T},
-                             output_axes::NTuple{N,Any}) where {A<:Array,T,N}
+#
+# One method serves both slots. An undeclared result's cache has no concrete
+# type, so `_lane_reuse(cache, ...)` can match every method, and Julia infers
+# `Any` for a call that matches more than three. The MutatingFunctions
+# extension adds a method for its row destinations, which is the third.
+const _LaneSlot = Union{Base.RefValue{Any},
+                        Base.RefValue{Union{Nothing,A}} where {A<:Array}}
+@inline function _lane_reuse(slot::_LaneSlot, ::Type{T},
+                             output_axes::NTuple{N,Any}) where {T,N}
     buffer = slot[]
     buffer isa Array{T,N} && axes(buffer) == output_axes ? buffer : nothing
 end

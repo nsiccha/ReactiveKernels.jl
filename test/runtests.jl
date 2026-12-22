@@ -511,6 +511,7 @@ const _MATRIX_CORE_TESTS = (
     "test_position_record_reverse.jl",
     "test_native_matrix_record_reverse.jl",
     "test_position_batching_reuse.jl",
+    "test_reuse_with_mutating_functions.jl",
     "test_batched_destinations.jl",
     "test_native_scheduling.jl",
     "test_scheduled_prefix.jl",

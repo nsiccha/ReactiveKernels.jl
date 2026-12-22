@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.235
+
+- A batch prepared with `reuse = true` keeps its buffers when
+  MutatingFunctions is loaded. From 0.2.199 to 0.2.234, loading that package
+  first could make such a batch return a value inferred as `Any` and allocate
+  on every call in proportion to its input. The results were right.
+
 ## 0.2.234
 
 - `cpp_source` converts a kernel's own typed locals, as native Julia does.
