@@ -2000,11 +2000,15 @@ end
 
 Selects a live plate argument onto one arm's lanes: a lane-length vector is
 indexed by the arm's (bound) lane indices, a singleton array is repeated over
-them, and a scalar broadcasts unchanged. Native execution reads the selected
-lanes through a view instead of copying the live array; tracing backends may
-materialize the indexed result. Both native array branches return views, so
-native Enzyme does not face a copy-versus-alias return split. Any other shape
-cannot belong to the partitioned one-dimensional domain and is rejected.
+them, and a scalar broadcasts unchanged. One bound row (`count[] == 1`) may
+instead broadcast over a live array of any shape, an empty one included: every
+cell then reads that row and takes its arm, so the arm that holds the row gets
+the whole array and the other arm none of its rows. Native execution reads the
+selected lanes through a view instead of copying the live array; tracing
+backends may materialize the indexed result. Every native array branch returns
+a view, so native Enzyme does not face a copy-versus-alias return split. Any
+other shape cannot belong to the partitioned one-dimensional domain and is
+rejected.
 
 The plate's lane count is a bound operand `count[]`, like the lanes: the
 operation holds no binding's extent, so one partitioned program serves every
@@ -2018,10 +2022,18 @@ struct _LaneGather end
 @inline function (gather::_LaneGather)(x::AbstractArray, lanes,
                                        count::Base.RefValue{Int})
     n = count[]
-    length(x) == 1 && return _lane_view(x, ones(Int, length(lanes)))
-    ndims(x) == 1 && length(x) == n || _lane_gather_mismatch(x, n)
-    _lane_view(x, lanes)
+    ndims(x) == 1 && length(x) == n && return _lane_view(x, lanes)
+    if n <= 1 && ndims(x) > 0
+        n == 1 || size(x, 1) <= 1 || _lane_gather_mismatch(x, n)
+        return _lane_rows(x, isempty(lanes) ? lanes : collect(axes(x, 1)))
+    end
+    length(x) == 1 || _lane_gather_mismatch(x, n)
+    _lane_view(x, ones(Int, length(lanes)))
 end
+# A tuple broadcasts as the vector of its entries, and a `Ref` as a scalar.
+@inline (gather::_LaneGather)(x::Tuple, lanes, count::Base.RefValue{Int}) =
+    gather(collect(x), lanes, count)
+@inline (::_LaneGather)(x::Ref, lanes, count::Base.RefValue{Int}) = x
 # Base's `view` unaliases its index vector against the parent, and native
 # Enzyme compiles the `copy` of that never-taken branch through its untyped
 # `memmove` override; on Julia 1.12 type analysis rejects it
@@ -2042,6 +2054,10 @@ end
     checkbounds(x, lanes)
     Base.SubArray(x, (lanes,))
 end
+# The first-axis rows of an array of any rank, built as above.
+@inline _lane_rows(x::AbstractVector, rows) = _lane_view(x, rows)
+@inline _lane_rows(x::AbstractArray, rows) =
+    Base.SubArray(x, (rows, map(Base.Slice, Base.tail(axes(x)))...))
 @noinline _lane_gather_mismatch(x, n) = throw(DimensionMismatch(
     "a partitioned plate argument of size $(size(x)) does not match its $n lanes"))
 # The gathered value is typed by the gather's own result (a view of an array
@@ -2087,13 +2103,15 @@ _LaneAssemble() = _LaneAssemble{false}()
 # With `branch_arms = :all` (`_LaneAssemble{true}`), one arm can hold every
 # lane: its lanes are then `1:n` in order (arm lanes are sorted), so `order` is
 # the identity and the concatenation is the result, and a binding whose lanes
-# all take one arm pays no gather. Otherwise an arm no lane takes has no plate,
-# so no part holds every lane.
+# all take one arm pays no gather. So it is with one bound row, whose arm holds
+# every cell of the live array the row broadcasts over (`_LaneGather`).
+# Otherwise an arm no lane takes has no plate, so no part holds every lane.
 (::_LaneAssemble{false})(order, parts::Vararg{Any,N}) where {N} =
     _native_vcat(parts...)[order]
 function (::_LaneAssemble{true})(order, parts::Vararg{Any,N}) where {N}
     joined = _native_vcat(parts...)
-    _lane_whole_part(length(order), parts...) ? joined : joined[order]
+    n = length(order)
+    n <= 1 || _lane_whole_part(n, parts...) ? joined : joined[order]
 end
 _lane_whole_part(n, parts::Vararg{Any,N}) where {N} =
     any(part -> length(part) == n, parts)
@@ -2284,9 +2302,16 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         n == gathered || return nothing
     end
     # A bound singleton is the complete domain when every other live
-    # operand is shared/scalar. Keep broadcast expansion conservative when
-    # an unbound lane array could determine a larger domain.
-    n === nothing && singleton_axis && !unknown_axis && (n = 1)
+    # operand is shared/scalar. Beside a live array it may broadcast to any
+    # number of cells, but they all read the one bound row, so they take one
+    # arm. With `branch_arms = :all` such a plate is split as for more rows, and
+    # the row's arm gets the whole live array (`_LaneGather`), so one row
+    # prepares the program of any other row count (snag
+    # `one-row-all-arms-01d1cf17`). With `:taken` the plate stays whole.
+    n === nothing && singleton_axis && (all_arms || !unknown_axis) && (n = 1)
+    # A live array beside one bound row can be empty, so no cell may ever
+    # evaluate the condition.
+    maybe_empty = n == 1 && (unknown_axis || gathered !== nothing)
     # A branch on written numbers goes first: its arm follows from the cell
     # alone, for a domain the bound data do not fix too.
     written = _partition_written_branch(inner, bound)
@@ -2362,7 +2387,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         pred = try
             broadcast(native.condition, (bound[cid] for cid in cond_ports)...)
         catch err
-            n == 0 && !(err isa InterruptException) || rethrow()
+            (n == 0 || maybe_empty) && !(err isa InterruptException) || rethrow()
             return nothing
         end
         if pred isa Bool

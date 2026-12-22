@@ -15,6 +15,34 @@ counted_log(x) = (arm_calls[] += 1; log(x))
     total::Float64 = sum(pointwise)
 end
 
+# The same cell over a live predictor without a declared type, and over one
+# whose rank is unknown.
+@kernel guarded_predictor(a::Float64, b::Float64, c::Vector{Float64},
+                          y::Vector{Float64}) = begin
+    mu = a .+ b .* c
+    pointwise = plate(mu, y) do xi, yi
+        cell::Float64 = yi > 0 ? log(xi * yi) : xi - 1.0
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+@kernel guarded_any(x, y::Vector{Float64}) = begin
+    pointwise = plate(x, y) do xi, yi
+        cell::Float64 = yi > 0 ? log(xi * yi) : xi - 1.0
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+
+# A bound condition that throws for a negative value.
+@kernel throwing_lane_condition(x::Vector{Float64}, y::Vector{Float64}) = begin
+    pointwise = plate(x, y) do xi, yi
+        cell::Float64 = sqrt(yi) > 1 ? 2xi : xi
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+
 # The comparison reads a bound column and a number written in the cell.
 # Keep the number in the selected arm too. Negative z is valid on the other arm.
 @kernel written_cutoff(x::Vector{Float64}, y::Vector{Int}) = begin

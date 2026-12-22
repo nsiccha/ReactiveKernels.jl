@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.216
+
+- With `branch_arms = :all`, a plate whose bound columns have exactly one
+  row prepares the same program as for any other row count, so data that
+  grows from no rows through one to several keeps one prepared type. Its
+  live arguments may still broadcast over that row, whatever their shape.
+
 ## 0.2.215
 
 - FlatPPL checks authored argument types on intermediate results. It
