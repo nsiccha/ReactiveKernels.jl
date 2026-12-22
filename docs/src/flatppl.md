@@ -85,16 +85,15 @@ Read tuples at literal positions such as `pair[2]`.
 
 Use `reshape(v, rows, cols)` to form a matrix from a real vector or
 packed view. For each binding, supply two positive integer dimensions
-whose product equals the vector length. The first `rows` values form
-the first column. Pass the row count as a program dimension when
-querying the matrix itself.
+whose product equals the vector length. Values fill columns in order.
+Pass the row count as a program dimension when querying the matrix.
 
 Scale an input or reshaped matrix with `A .* s` or `s .* A` for a
 `Float64` scalar `s`. Select vector entries explicitly, as in `A .* tau[1]`.
 
 An elementwise plate can mix input and reshaped matrices. Both axes
 must match, including singleton dimensions. A vector of equal length
-has a different axis and cannot be paired directly.
+cannot be paired directly.
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `_flatppl_function_call`.
@@ -194,8 +193,7 @@ implicit conversions.
 
 ## Guard a density
 
-Keep the support check in the kernel. This exponential log density
-includes zero and returns `-Inf` below zero.
+Keep support checks in the kernel, as in this exponential log density.
 
 ```@example flatppl
 @kernel exponential_score(x, scale) = begin
@@ -209,14 +207,35 @@ print(score)
 In scalar code and plate cells, nest branches and combine flags or
 real comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) with `&&`, `||`, `&` or `|`.
 Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`), `log`, `sqrt`, `exp`,
-`expm1`, `tanh`, `sin`, `cos` and `abs`.
+`expm1`, `tanh`, `sin`, `cos`, `abs` and binary `min`.
 
 FlatPPL evaluates both alternatives of `ifelse`. For `x <= 0 ? -Inf : log(x)`,
 RK gives the unused logarithm a positive input, keeping its derivative
 finite at zero. Supply valid arguments on the selected path.
-Only the moving sum above recognizes guarded array reads.
-Arms with helper calls or multiple statements, recursion and empty scans
-remain unsupported.
+
+An arm can call a kernel or Julia helper and assign locals first. Assign
+each once and read it only there. RK protects every operation.
+
+```@example flatppl
+@kernel gaussian(x::Float64, mean::Float64, sd::Float64) = begin
+    z::Float64 = (x - mean) / sd
+    value::Float64 = -0.5 * log(2π) - log(sd) - 0.5 * z^2
+    return value
+end
+@kernel pointwise(x, mean, sd) = begin
+    value = plate(x, mean) do xi, mi
+        sd > 0 ? gaussian(xi, mi, sd) : -Inf
+    end
+end
+data = (x=[0.1, 0.2], mean=[0.0, 0.5], sd=0.7)
+guarded = ReactiveKernels.flatppl_source(pointwise, data; name=:guarded)
+@assert guarded.dims == (2,)
+print(guarded)
+```
+
+RK checks the called kernel's argument types for either selection.
+Only the moving sum above recognizes guarded array reads. Recursion and
+empty scans remain unsupported.
 
 ## Sum a vector per cell
 
@@ -244,10 +263,9 @@ nonnegative integers and positive integers, respectively. Start marker
 Regenerate source and packed data together.
 
 The same record works for `sum(xs .* xs)`. A cell can combine values
-from the same vector with `.+`, `.-` or `.*` before summing. Each of
-these operations preserves the zero used to pad an empty cell. An
-operation such as `exp.(xs)` would turn that zero into one, so RK
-rejects it.
+from the same vector with `.+`, `.-` or `.*` before summing. These preserve
+the zero that pads an empty cell. RK rejects `exp.(xs)`, which would turn
+it into one.
 
 ## Gather positions from shared or packed vectors
 
