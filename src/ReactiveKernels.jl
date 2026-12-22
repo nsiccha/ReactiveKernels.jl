@@ -173,6 +173,7 @@ include("cpp.jl")
 include("flatppl.jl")
 include("procedures.jl")
 include(joinpath("procedure_backends", "cpp", "ProceduresCpp.jl"))
+include(joinpath("procedure_backends", "jax", "ProceduresJAX.jl"))
 include("procedure_kernels.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
