@@ -183,7 +183,9 @@ end
 end
 
 @testset "Normal quantile, Bool and vector fills" begin
-    quantile = ReactiveKernels._random_normal_quantile
+    # The quantile reads a uniform by its nearer end of (0, 1), as
+    # `_random_signed_uniform` returns it.
+    quantile(u) = ReactiveKernels._random_normal_quantile(u < 0.5 ? u : u - 1.0)
     # SpecialFunctions' inverse complementary error function as the reference,
     # across both regions, their boundary (0.075, 0.925) and the extreme draws.
     reference(p) = -sqrt(2.0) * erfcinv(2.0 * p)
