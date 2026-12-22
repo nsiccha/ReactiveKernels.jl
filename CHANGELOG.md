@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.237
+
+- Accepts OutputSignatures 0.2 as well as 0.1.6 and later 0.1 versions, and
+  pins 0.2.0. Before, an environment holding the current OutputSignatures did
+  not resolve. ReactiveKernels calls none of the functions 0.2.0 removed.
+- With OutputSignatures 0.1.12 or later, value metadata also describes
+  `identity`, `copy`, `reverse`, `sort`, `diff`, `vec`, `permutedims`, `prod`,
+  `count`, `any`, `all`, `dot`, `norm`, `diag`, `median` and `quantile` of
+  standard arrays of machine reals.
+
 ## 0.2.236
 
 - A batch prepared with `reuse = true` keeps its buffers when
