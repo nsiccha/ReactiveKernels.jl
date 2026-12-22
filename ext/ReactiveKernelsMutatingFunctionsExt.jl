@@ -696,6 +696,11 @@ end
     # A packed row belongs to its readers alone. Keep a fresh row for the
     # next cell without resizing the old row or any of its shadows.
     op isa ReactiveKernels._GatherStep{true} && (slot[] = result)
+    # Changing row lengths can change the total without changing the
+    # outer input axes that trigger table renewal. Keep the replacement
+    # vector only on that change, leaving the old storage intact.
+    op isa ReactiveKernels._ConcatenateStep{typeof(reduce)} && result !== cache &&
+        (slot[] = result)
     result
 end
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
@@ -714,8 +719,8 @@ end
 end
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
-# A broadcast can produce a new row length. Keep its fresh destination in
-# the cell so _buffer_shapes can regroup the rows by the new lengths. The
+# A broadcast or gather can produce a new row length. Keep its fresh
+# destination so _buffer_shapes can regroup the rows by the new lengths. The
 # plate copies a shared result before the next cell borrows it. Terminal
 # destinations have no shared slot. Old buffers and shadows keep their sizes.
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), cell) = _cell_fill!
@@ -723,6 +728,9 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), cell) = _cell_fill!
     ReactiveKernels._operands_call(cache_fill!, args)
 @inline _cell_fill!(slot::Base.RefValue, op::ReactiveKernels._MaterializeStep, bc) =
     _retain_cell_fill!(slot, op, bc)
+@inline _cell_fill!(slot::Base.RefValue, op::ReactiveKernels._GatherStep{false},
+                    args::Vararg{Any,N}) where {N} =
+    _retain_cell_fill!(slot, op, args...)
 
 # A column cell's ordered fallback also needs the widths of its other
 # intermediates, even when the plate and its results have unchanged sizes.
@@ -1055,6 +1063,12 @@ end
 @inline MutatingFunctions.apply!!(
         ::Array, op::ReactiveKernels._ConcatenateStep{typeof(hcat)},
         args::Vararg{Any,M}) where {M} = ReactiveKernels._operands_call(op.f, args)
+
+# Share the position reader's size and overlap checks for ragged rows.
+@inline MutatingFunctions.apply!!(
+        cache::Vector{T}, ::ReactiveKernels._ConcatenateStep{typeof(reduce)},
+        ::typeof(vcat), rows::Vector{Vector{T}}) where {T} =
+    ReactiveKernels._lane_reduce_vcat(cache, rows)
 
 @inline function MutatingFunctions.apply!!(
         cache::Array{T,N}, op::ReactiveKernels._ConcatenateStep{typeof(vcat)},
