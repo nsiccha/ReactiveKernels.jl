@@ -380,6 +380,28 @@ end
     @test interpret(p, 1.0, 0, false).y isa P.Reserved
     reading = Procedure(:reading; inputs, outputs = :x, body = [Reserve(:y; like = :x), Call(:x, add, (:x, :y))])
     @test_throws ProcedureError interpret(reading, 1.0, 0, true)
+
+    # The sizes of a reserved array, for a target whose shapes are fixed: a
+    # length, the name of an integer, or an axis of another array.
+    stack = FunctionCallee(:stack, (a, n) -> zeros(n, size(a, 2), 3))
+    sized = Reserve(:w; size = (:n, :a => 2, 3))
+    p = Procedure(:sized; inputs = [:a => Matrix{Float64}, :n => Int, :flag => Bool], outputs = :w,
+        body = [sized, If(:flag, [Call(:w, stack, (:a, :n))])], types = (; w = Array{Float64,3}))
+    @test P.reads(sized) == [:n, :a] && liveness(p)[1].before == Set([:a, :n, :flag])
+    @test size(compiled(p)(zeros(2, 5), 4, true)) == (4, 5, 3)
+    @test size(compiled(p)(zeros(2, 5), 4, false)) == (0, 0, 0)
+    @test occursin("w = reserve of size (n, a[axis 2], 3)", sprint(show, MIME"text/plain"(), p))
+    sizes(entries...; T = Array{Float64,3}) = @test_throws ProcedureError Procedure(:sized;
+        inputs = [:a => Matrix{Float64}, :n => Int, :flag => Bool], outputs = :w,
+        body = [Reserve(:w; size = entries)], types = (; w = T))
+    sizes(:n, 3)                                # two sizes for three axes
+    sizes(:n, :flag, 3)                         # a size is an integer
+    sizes(:n, :a => 3, 3)                       # `a` has two axes
+    sizes(:n, :n => 1, 3)                       # `n` is not an array
+    sizes(:n, :m, 3)                            # `m` is never assigned
+    sizes(-1, 1, 1)
+    sizes(1; T = Float64)                       # a number has no sizes
+    @test_throws ProcedureError Reserve(:w; like = :a, size = (1, 2))
 end
 
 @testset "names that are not Julia identifiers, and the printed form" begin

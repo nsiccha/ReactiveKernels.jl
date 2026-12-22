@@ -9,7 +9,10 @@ _step_label(s::Call) = string(_results(s.outputs), " = ", callee_name(s.callee),
 _step_label(s::Assign) = string(_results(s.destinations), " = ", _results(s.sources))
 _step_label(s::Copy) = string(s.destination, " = copy ", s.source)
 _step_label(s::Literal) = string(s.destination, " = ", s.value)
-_step_label(s::Reserve) = string(s.destination, " = reserve", s.like === nothing ? "" : " like $(s.like)")
+_size_text(entry::Union{Int,Symbol}) = string(entry)
+_size_text(entry::Pair{Symbol,Int}) = string(first(entry), "[axis ", last(entry), "]")
+_step_label(s::Reserve) = string(s.destination, " = reserve", s.like !== nothing ? " like $(s.like)" :
+    s.size === nothing ? "" : " of size (" * join(map(_size_text, s.size), ", ") * ")")
 _step_label(s::ReadSlice) = string(s.destination, " = ", _slice_text(s.array, s.index, s.dimension, s.origin))
 _step_label(s::ReplaceSlice) = string(s.destination, " = ", s.array, " with ",
     _slice_text(s.array, s.index, s.dimension, s.origin), " = ", s.value, s.in_place ? " (in place)" : "")

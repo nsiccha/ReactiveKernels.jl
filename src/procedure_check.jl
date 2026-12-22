@@ -109,7 +109,24 @@ function _check!(c::_Check, assigned, s::Reserve)
     T === nothing && _refuse(c, "`", _step_label(s), "` needs `like` or a declared type for `", s.destination, "`")
     _reserves(T) || _refuse(c, "`", _step_label(s), "` cannot reserve a value of type ", T,
         "; arrays, numbers, and tuples and named tuples of these are reserved")
+    s.size === nothing || _check_sizes!(c, assigned, s, T)
     _assign!(c, assigned, s.destination, T, s)
+end
+function _check_sizes!(c::_Check, assigned, s::Reserve, @nospecialize(T))
+    T <: Array && ndims(T) == length(s.size) || _refuse(c, "`", _step_label(s), "` gives ",
+        length(s.size), " sizes for a ", T)
+    for entry in s.size
+        if entry isa Int
+            entry >= 0 || _refuse(c, "`", _step_label(s), "` gives the negative size ", entry)
+        elseif entry isa Symbol
+            _count!(c, assigned, entry, s)
+        else
+            array, axis = entry
+            A = _read!(c, assigned, array, s)
+            A <: AbstractArray && 1 <= axis <= ndims(A) || _refuse(c, "`", _step_label(s),
+                "` takes axis ", axis, " of `", array, "`, which is ", A)
+        end
+    end
 end
 _reserves(@nospecialize(T)) = (T <: Union{Bool,Integer,AbstractFloat} && isconcretetype(T)) ||
     (T <: Array && isconcretetype(T)) ||

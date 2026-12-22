@@ -231,19 +231,37 @@ struct Literal <: Step
     value::Union{Bool,Int,Float64}
 end
 
+# One axis of a reserved array: a length, the name of an integer, or
+# `array => axis` for an axis of another array.
+const SizeEntry = Union{Int,Symbol,Pair{Symbol,Int}}
+
 """
-    Reserve(destination; like = nothing)
+    Reserve(destination; like = nothing, size = nothing)
 
 Give `destination` a value of its type that is never read before it is
-written again, so that a branch or loop can carry the name. With `like` it has
-the type and the array sizes of that value. Without, it needs a declared type
-and its sizes are unknown.
+written again, so that a branch or loop can carry the name.
+
+The value written later has the type and array sizes of `like`, or, for an
+array, the sizes in `size`: one entry per axis, each a length, the name of an
+integer, or `array => axis` for an axis of another array. With neither, the
+name needs a declared type and its sizes are unknown. Ordinary Julia needs no
+sizes; a target whose shapes are fixed refuses a reserve that has none.
 """
 struct Reserve <: Step
     destination::Symbol
     like::Union{Symbol,Nothing}
+    size::Union{Vector{SizeEntry},Nothing}
+    function Reserve(destination::Symbol, like::Union{Symbol,Nothing}, size)
+        like === nothing || size === nothing || throw(ProcedureError(
+            "`Reserve` of `", destination, "` takes `like` or `size`, not both"))
+        new(destination, like, size === nothing ? nothing : collect(SizeEntry, size))
+    end
 end
-Reserve(destination::Symbol; like::Union{Symbol,Nothing} = nothing) = Reserve(destination, like)
+Reserve(destination::Symbol; like::Union{Symbol,Nothing} = nothing, size = nothing) =
+    Reserve(destination, like, size)
+_size_names(entry::Int) = ()
+_size_names(entry::Symbol) = (entry,)
+_size_names(entry::Pair{Symbol,Int}) = (first(entry),)
 
 """
     ReadSlice(destination, array, index; dimension, origin = 1)
@@ -400,7 +418,8 @@ reads(s::Call) = s.inputs
 reads(s::Assign) = s.sources
 reads(s::Copy) = Symbol[s.source]
 reads(::Literal) = Symbol[]
-reads(s::Reserve) = s.like === nothing ? Symbol[] : Symbol[s.like]
+reads(s::Reserve) = s.like !== nothing ? Symbol[s.like] :
+    s.size === nothing ? Symbol[] : Symbol[n for entry in s.size for n in _size_names(entry)]
 reads(s::ReadSlice) = Symbol[s.array, s.index]
 reads(s::ReplaceSlice) = Symbol[s.array, s.index, s.value]
 reads(s::Positive) = Symbol[s.count]
