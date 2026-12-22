@@ -4166,16 +4166,18 @@ const _PR_REFUSAL_SCOPE = :ReactiveKernels_plate_reverse_refusal
 end
 
 # Site numbers follow the structural plate walk, including candidates omitted
-# on a retry. The clean program carries the ordinal and allowed signature
-# types. The mutable records belong to each preparation.
+# on a retry. Usually the clean program carries its allowed signature types.
+# With all arms retained, the checked signatures are data of this preparation
+# instead. Every candidate has a place, even when no row took its arm.
 struct _PRSites
     marks::Vector{_PlateRuleMark}
     allowed::Union{Nothing,Dict{Int,Type}}
     selected::Union{Nothing,Vector{Type}}
     slots::Vector{Pair{Int,_PlateTapeSlot}}
+    schedules::Union{Nothing,Vector{Vector{DataType}}}
 end
-_PRSites(marks, allowed, selected) =
-    _PRSites(marks, allowed, selected, Pair{Int,_PlateTapeSlot}[])
+_PRSites(marks, allowed, selected, schedules = nothing) =
+    _PRSites(marks, allowed, selected, Pair{Int,_PlateTapeSlot}[], schedules)
 
 const _PR_MARKS_SCOPE = :ReactiveKernels_plate_reverse_marks
 _pr_marks() = get(task_local_storage(), _PR_MARKS_SCOPE, nothing)::Union{Nothing,_PRSites}
@@ -4186,8 +4188,9 @@ _pr_collecting_marks(f, marks::Vector{_PlateRuleMark}) =
 # A change of size can switch a reached site between the grouped and logical
 # tapes. Their backend activity requirements differ. Record the concrete call
 # signature on the selected arm of the native probe. On the same arm in the
-# clean program both types are already known, so membership folds to a Bool.
-# The probe's callables end in its recorder (`_pr_probe_callables`); `C` is
+# clean program both types are already known. Membership folds to a Bool
+# for a literal set of schedules and reads the binding's table for :all.
+# The probe's callables end in its recorder (`_pr_site_callables`); `C` is
 # their type, so that a program taking the callables as an operand records
 # them as the clean program passes them, without the recorder.
 struct _PRObserveSchedule{C}
@@ -4200,6 +4203,14 @@ _PRObserveSchedule(callables::Tuple, ordinal::Int) =
     _PRObserveSchedule{typeof(callables)}(last(callables)::Vector{Type}, ordinal)
 @inline _pr_schedule_matches(::Type{Allowed}, ::T, ::A) where {Allowed,T,A} =
     Tuple{T,A} <: Allowed
+# Each recorded signature is concrete. Identity checks keep the guard
+# statically dispatched even when the list is empty or has several entries.
+@inline function _pr_schedule_matches(allowed::Vector{DataType}, ::T, ::A) where {T,A}
+    for signature in allowed
+        signature === Tuple{T,A} && return true
+    end
+    false
+end
 function _pr_schedule_matches(probe::_PRObserveSchedule{C}, ::T, ::A) where {C,T,A}
     old = probe.selected[probe.ordinal]
     probe.selected[probe.ordinal] = Union{old,Tuple{T,_pr_unprobed(C, A)}}
@@ -4209,11 +4220,12 @@ _pr_unprobed(::Type{Union{}}, ::Type{A}) where {A} = A
 _pr_unprobed(::Type{C}, ::Type{A}) where {C<:Tuple,A<:Tuple} =
     Tuple{(P === C ? Tuple{collect(Any, C.parameters)[1:end-1]...} : P for P in A.parameters)...}
 
-function _pr_prepared_call(build, allowed, check_visits)
+function _pr_prepared_call(build, allowed, check_visits, ast = nothing)
     _plate_reverse_enabled() || return build(), nothing
+    schedules = check_visits && _has_all_arm_plates(ast) ? Vector{DataType}[] : nothing
     if allowed === nothing && check_visits
         selected = Type[]
-        probe = _PRSites(_PlateRuleMark[], nothing, selected)
+        probe = _PRSites(_PlateRuleMark[], nothing, selected, schedules)
         candidate = _pr_collecting_marks(build, probe)
         isempty(probe.marks) && return candidate, nothing
         call, point, contexts = candidate
@@ -4223,20 +4235,23 @@ function _pr_prepared_call(build, allowed, check_visits)
         catch err
             err isa InterruptException && rethrow()
             @warn "The native plate-rule check threw at the exemplar. Preparing the plates inline." exception = err
-            fill!(selected, Union{})
+            return with_plate_reverse(build, false), nothing
         end
         allowed = Dict{Int,Type}(i => types for (i, types) in pairs(selected) if types !== Union{})
-        isempty(allowed) && return with_plate_reverse(build, false), nothing
+        schedules === nothing && isempty(allowed) && return with_plate_reverse(build, false), nothing
     end
-    sites = _PRSites(_PlateRuleMark[], allowed, nothing)
+    sites = _PRSites(_PlateRuleMark[], allowed, nothing, schedules)
     _pr_collecting_marks(build, sites), sites
 end
 
 # The recorder crosses the native call as an ordinary operand. Keeping it out
 # of program literals lets simultaneous preparations reuse the compiled probe.
-function _pr_probe_callables(callables, sites)
-    sites.selected === nothing || isempty(sites.marks) ? callables :
-        (callables..., sites.selected)
+function _pr_site_callables(callables, sites)
+    isempty(sites.marks) && return callables
+    # Include the schedule table in both calls so that removing just the
+    # recorder from the probe's signature still gives the clean signature.
+    ops = sites.schedules === nothing ? callables : (callables..., sites.schedules)
+    sites.selected === nothing ? ops : (ops..., sites.selected)
 end
 
 # A successful trial returns the prepared operator. A refused trial returns
@@ -4255,6 +4270,13 @@ function _pr_checking_sites(f, sites)
             i === nothing ? nothing : first(sites.slots[i])
         end
         any(m -> m.ordinal === ordinal, sites.marks) || return Dict{Int,Type}()
+        if sites.schedules !== nothing
+            # Keep a disabled entry even for the last refusal, so the retry
+            # still builds the same program and checks the remaining sites.
+            retry = copy(sites.allowed)
+            retry[ordinal] = Union{}
+            return retry
+        end
         Dict{Int,Type}(m.ordinal => (sites.allowed === nothing ? Any : sites.allowed[m.ordinal])
                        for m in sites.marks if m.ordinal != ordinal)
     end
@@ -4557,9 +4579,11 @@ backend. [`plate_reverse_report`](@ref) run under this setting names the
 reason for every plate whose sweep is not vector code.
 A Poisson-log regression is such a plate, and a Bernoulli-logit or
 Binomial-logit one where the CPU's vectors are wide enough for the vector
-softplus. Kernel preparation under `:vector`
-is that of a disabled reverse, and an AD preparation in which no plate takes
-a rule is the disabled one.
+softplus. Kernel preparation under `:vector` is that of a disabled reverse.
+By default, an AD preparation in which no plate takes a rule is also the
+disabled one. With `branch_arms = :all`, native Enzyme keeps every eligible
+site in the program and stores the checked schedules with each binding.
+This keeps the prepared type stable across empty plates and unvisited arms.
 
 The generated reverse is installed by prepared operators ([`prepare_ad`](@ref)
 and the samplers built on it). For native Enzyme, preparation runs a separate
@@ -4901,16 +4925,26 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             sites !== nothing &&
                 length(operands) < _PLATE_CALL_MAX_ARGUMENTS || return node
             allowed = sites.allowed === nothing ? Any : get(sites.allowed, ordinal[], Union{})
-            allowed === Union{} && return node
+            allowed === Union{} && sites.schedules === nothing && return node
             mark = _PlateRuleMark(ordinal[])
             push!(sites.marks, mark)
             site = tape_slot !== nothing ? tape_slot(mark) : mark
             operands = Any[operands..., site]
             called = Expr(:(=), node.args[1], Expr(:call, rule, operands...))
             # The else arm keeps the program call, which is inlined below.
-            check = sites.selected === nothing ? allowed :
+            check = if sites.selected !== nothing
                 Expr(:call, GlobalRef(@__MODULE__, :_PRObserveSchedule),
                      _CALLABLES_ARG, mark.ordinal)
+            elseif sites.schedules !== nothing
+                # The empty list runs the ordinary reverse even if a later
+                # call reaches this site. Never probe a fictitious cell.
+                signatures = allowed === Union{} ? DataType[] : DataType[Base.uniontypes(allowed)...]
+                push!(sites.schedules, signatures)
+                table = Expr(:ref, _CALLABLES_ARG, length(kernel.callables) + 1)
+                Expr(:ref, table, length(sites.schedules))
+            else
+                allowed
+            end
             condition = Expr(:call, GlobalRef(@__MODULE__, :_pr_rule_applies), rule,
                              Expr(:tuple, operands...), check)
             return Expr(:if, condition, called, node)
@@ -4961,7 +4995,7 @@ Base.@nospecializeinfer function _ad_inline_plate_programs(
         return _ad_inline_plate_programs(kernel; active = I)
     native = _compile_as_written(ast)
     f = kernel.f isa _ArrayFunction ? _with_native(kernel.f, native) : native
-    ops = _pr_probe_callables(kernel.callables, _pr_marks())
+    ops = _pr_site_callables(kernel.callables, _pr_marks())
     _executed_prepared_kernel(f, kernel.constants, ops, kernel.inputs,
         kernel.outputs, kernel.plan, ast, kernel.lowered_recipes,
         _exact_signature(kernel), kernel.rebinding, kernel.simplify)

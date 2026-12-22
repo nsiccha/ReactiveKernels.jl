@@ -8345,6 +8345,12 @@ _mentioned_symbols!(found::Set{Symbol}, node) = found
 _has_plate_programs(node) = node isa _PlateProgram ||
     node isa Expr && node.head !== :quote && any(_has_plate_programs, node.args)
 
+# Only branch_arms = :all retains the axes of a plate's cell program. Read
+# that choice from the prepared body, even outside the keyword's scope.
+_has_all_arm_plates(node::_PlateProgram) = node.axes !== nothing
+_has_all_arm_plates(node) = node isa Expr && node.head !== :quote &&
+    any(_has_all_arm_plates, node.args)
+
 _has_inline_plate_programs(node::_PlateProgram) = node.always_inline
 _has_inline_plate_programs(node) = node isa Expr && node.head !== :quote &&
     any(_has_inline_plate_programs, node.args)

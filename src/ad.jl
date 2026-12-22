@@ -1867,7 +1867,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
                 _ad_na_program(original, active_selector, exemplars)
             end
         ad_caches = (ad_caches..., slots...)
-        ops = _pr_probe_callables(ops, sites)
+        ops = _pr_site_callables(ops, sites)
     end
     f = _compile_as_written(rewritten)
     program = programs === nothing ? nothing :
@@ -3350,7 +3350,7 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
     attempt = _ad_split_attempt(backend, kernel)
     splitting = attempt.enabled ? attempt : nothing
-    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend)) do
+    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend), kernel.ast) do
         _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
                  retain, splitting, _ad_operator_seeding(op, seeds, backend)...)
     end
