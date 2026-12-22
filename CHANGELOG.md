@@ -26,6 +26,8 @@ are recorded in the git history only.
 
 - FlatPPL can add or multiply the entries gathered by each cell
   with a shared real scalar or a different scalar per cell.
+- FlatPPL supports `A[rows, k]` for one column and unary `+` on real
+  scalars, including inside a plate.
 
 ## 0.2.218
 

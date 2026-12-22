@@ -71,10 +71,10 @@ Within a plate, `A[i, :] .* B[j, :]` uses independent indices. The
 matrices must have equal widths but may have different row counts.
 RK checks the declared matrix dimensions against the plate length
 and row width. The result's `dims` gives both sizes.
-To select one column, use `tau[:, k]`, `getindex(tau, :, k)` or
-`view(tau, :, k)` with a one-based integer `k`. Each returns one
-element per row. RK uses the Julia type of the copied column or the
-view when selecting a helper method.
+Select one column with `tau[:, k]`, `getindex(tau, :, k)` or
+`view(tau, :, k)`. RK distinguishes copies from views for helper
+dispatch. Use `tau[rows, k]` for selected positions in a column,
+including repeats. Both indices are one-based.
 
 Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
 Supply integers that determine a result length as program dimensions
@@ -120,8 +120,9 @@ in the program's `bound` record.
 The emitter can follow a prepared kernel with a retained plan and a
 single output. It supports scalar arithmetic, broadcasts, vector sums,
 elementwise plates and scalar scans whose output equals the next state.
-Multi-argument `+` and `*` preserve real argument order. A scalar
-expression can use `<=`, Boolean `&` and eager `ifelse` on real values.
+Unary `+` preserves a real scalar. Several real addends or factors
+keep their order. A scalar expression can use `<=`, Boolean `&` and
+eager `ifelse` on real values.
 For example, a guard inside an exponential must still select a valid
 argument before the exponential is evaluated.
 

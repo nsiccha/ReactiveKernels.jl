@@ -1377,3 +1377,69 @@ emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
 end
 
 end
+
+module FlatPPLIndexedColumnTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel scaled(A, tau, rows) = begin
+    b = A .* tau[1]
+    y = b[rows, 1]
+end
+@kernel chosen(A, rows, k) = y = A[rows, k]
+@kernel explicit(A, rows, k) = y = getindex(A, rows, k)
+@kernel byrow(A, rows, k) = begin
+    y = plate(rows) do i
+        A[i, k]
+    end
+end
+@kernel endpoint(x) = begin
+    y = plate(x) do v
+        +identity(v)
+    end
+end
+@kernel unary(x) = y = +x
+
+emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
+
+@testset "Row positions in one matrix column" begin
+    A = [0.2 0.1; -0.3 0.5; 0.9 -0.4]
+    rows = [2,2,1,2,3,1]
+    args = (; A=A[:,1:1], tau=[0.7], rows)
+    f = emit(scaled, args)
+    @test endswith(f.text, "(port1 .* port2[1])[:, 1][port3]")
+    @test f.dims == (6,)
+    @test RK.prepare(scaled; want=:y)(values(args)...) == A[rows,1] .* 0.7
+    @test emit(scaled, (; args..., rows=repeat(rows,100))).text == f.text
+    for spec in (chosen, explicit, byrow)
+        src = emit(spec, (; A, rows, k=2))
+        @test endswith(src.text, "port1[:, port3][port2]")
+        @test src.dims == (6,)
+        @test RK.prepare(spec; want=:y)(A,rows,2) == A[rows,2]
+        @test emit(spec, (; A=ones(7,3), rows=[7], k=1)).text == src.text
+        for bad in ([0,1],[4,2])
+            @test_throws "index outside" emit(spec, (; A, rows=bad, k=1))
+        end
+        for k in (0,3)
+            @test_throws "column index outside" emit(spec, (; A, rows, k))
+        end
+    end
+    @test emit(chosen, (; A, rows=2, k=1)).dims == ()
+    @test_throws ArgumentError emit(chosen, (; A, rows=[1.0], k=1))
+    @test_throws ArgumentError emit(chosen, (; A, rows, k=[1]))
+end
+
+@testset "Unary plus on a mapped real preserves each value" begin
+    for x in ([-0.0], [-0.5, 0.4], ones(501))
+        src = emit(endpoint, (; x))
+        @test src.text == "predict(port1) = port1"
+        @test src.dims == size(x)
+        @test isequal(RK.prepare(endpoint; want=:y)(x), x)
+    end
+    @test emit(unary, (x=2.0,)).text == "predict(port1) = port1"
+    @test_throws ArgumentError emit(unary, (x=true,))
+end
+
+end
