@@ -36,20 +36,30 @@ if VERSION < v"1.11-"
                 end
                 y .+ 1.0
             end
+            @traceable function several(D, x)
+                b, c = zeros(D.n), copy(x)
+                for i in eachindex(x)
+                    b[i] = 3 * x[i]
+                    c[i] += 1.0
+                end
+                (b, c)
+            end
             @kernel preparation(D, x::Vector{Float64}) = begin
                 a::Vector{Float64} = filled(D, x)
                 b::Vector{Float64} = branched(D, x)
                 c::Vector{Float64} = Float64[2v for v in x]
                 d::Vector{Float64} = Base.collect(v + 1 for v in x)
-                total::Float64 = sum(a) + sum(b) + sum(c) + sum(d)
+                e = several(D, x)
+                total::Float64 = sum(a) + sum(b) + sum(c) + sum(d) + sum(e[1]) + sum(e[2])
             end
             D, x = (; n = 2, mode = Val(:double)), [1.0, 2.0]
             kernel = prepare_nonallocating(prepare(preparation; want = :total), D, x)
-            @assert kernel(D, x) == 6.0 + 8.0 + 6.0 + 5.0
+            @assert kernel(D, x) == 6.0 + 8.0 + 6.0 + 5.0 + 9.0 + 5.0
             # The fixture must reach the lookups, or this log cannot show them.
             @assert any(op -> op isa RK._FillForUpdate, kernel.callables)
             @assert count(op -> op isa RK._CollectStep, kernel.callables) == 2
-            for f in (RK._update_callee, RK._update_initial_step,
+            @assert any(op -> op isa RK._CopyForUpdate, kernel.callables)
+            for f in (RK._update_callee, RK._update_initial_step, RK._body_buffers!,
                       RK._traced_static_condition, RK._traced_singleton_type)
                 @assert any(!isnothing, Base.specializations(only(methods(f))))
             end

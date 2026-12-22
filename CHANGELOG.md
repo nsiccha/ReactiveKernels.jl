@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.225
+
+- `prepare_nonallocating` reuses every array a `@traceable` helper makes with
+  `zeros`, `ones` or `copy`: several arrays returned in a tuple or named tuple,
+  arrays made by another `@traceable` helper it calls, and arrays made inside a
+  loop or a branch. Before, only a helper that made one array, filled it and
+  returned it kept a buffer. An array still read in the next iteration, or
+  passed to a function that may keep it, is made afresh on every call. No
+  source change is needed.
+- Fixes a gradient prepared from a nonallocating kernel with bound data. When a
+  helper added to an array that depended on the bound data only, such as
+  `out[i] = out[i] + D[i]`, every gradient call added to the previous call's
+  array, so value and gradient grew from call to call.
+
 ## 0.2.224
 
 - FlatPPL can translate a scan that carries several named real scalars

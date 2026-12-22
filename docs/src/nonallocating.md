@@ -39,6 +39,35 @@ A gather `h[W]` fills a buffer shaped like the integer index array `W`, of any r
 
 A comprehension of numbers over ranges or dense vectors, `[x[i] * w[j] for i in 1:n, j in 1:d]` or its `collect`, fills one reused buffer. Entries may `sum` generators over ranges and read plate rows, `rows[i][j]`. `cumsum` and `cumprod` accumulate in its loops. Filters, second `for`s and array or mixed entries allocate.
 
+Arrays made by [`@traceable`](@ref) helpers are reused ([`prepare_nonallocating`](@ref)):
+
+```@example buffers
+@traceable function doubled(x)
+    y = zeros(length(x))
+    for i in 1:length(x)
+        y[i] = 2.0 * x[i]
+    end
+    y
+end
+@traceable function scaled_parts(x)
+    y = doubled(x)
+    w = zeros(length(x))
+    for i in 1:length(x)
+        w[i] = exp(y[i])
+        y[i] = y[i] * w[i]
+    end
+    (y, w)
+end
+@kernel parts_kernel(x::Vector{Float64}) = begin
+    parts = scaled_parts(x)
+end
+x = [0.1, 0.2, 0.3]
+parts_of = prepare_nonallocating(parts_kernel, x)
+repeated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
+@assert parts_of(x) == scaled_parts(x)
+repeated(parts_of, x)
+```
+
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
 With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation visits each scan in column order. A scan that feeds another directly can run one column ahead and reuse two buffer columns. Gradient terms keep their order, but a plate cell first totals its terms for a shared scalar.
