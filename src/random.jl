@@ -31,7 +31,13 @@ end
 
 # The top 52 bits `m` of a block as `(m + 1/2) / 2^52`: an odd multiple of
 # 2^-53 from 2^-53 to 1 - 2^-53, computed exactly (with 53 bits, `m + 1/2`
-# would round to 2^53 at the largest `m`, giving 1).
+# would round to 2^53 at the largest `m`, giving 1). `1 - u` is the same
+# function of the complemented bits.
+#
+# A program whose floats are `Float32` (`jax_source(...; float_type = Float32)`)
+# reads this uniform with its significand cut to 24 bits,
+# `Float32(u, RoundToZero)`. The cut keeps it below 1 and on its side of 1/2,
+# where rounding to nearest would reach both.
 @inline _random_unit(bits::UInt64) = (Float64(bits >> 12) + 0.5) * 0x1.0p-52
 
 """
@@ -59,7 +65,9 @@ A uniform draw on the open interval (0, 1), a pure function of the 64-bit
 `key` and `counter`: the top 52 bits `m` of one Threefry2x32-20 block give
 `(m + 1/2) / 2^52`, from `2^-53` to `1 - 2^-53`. Every value is exact, so
 native Julia, `cpp_source`, `jax_source` and `js_source` return the same
-`Float64` for the same key and counter.
+`Float64` for the same key and counter. A `jax_source` module with
+`float_type = Float32` returns it cut to 24 significant bits,
+`Float32(u, RoundToZero)`, which is still inside (0, 1).
 
 Different counters under one key, and different keys, give independent draws;
 the same key and counter always give the same draw. A kernel that needs `n`
@@ -76,14 +84,16 @@ end
 """
 random_uniform(key::Integer, counter::Integer) = _random_unit(_random_bits(key, counter))
 
-# The standard normal quantile of `p` in (0, 1): Wichura's Algorithm AS 241
+# The standard normal quantile of `p` in (0, 1), with `upper = 1 - p`: Wichura's Algorithm AS 241
 # (PPND16; Applied Statistics 37, 477-484, 1988), the algorithm R's `qnorm`
 # uses, with its coefficients as StatsFuns' `_qnorm_ker1`/`_qnorm_ker2` carry
 # them. Each polynomial is written out as separate products and sums, without
 # `muladd`, so a backend that does not contract them into fused multiply-adds
 # rounds every step as native Julia does. Only the tails, `abs(p - 0.5) >
-# 0.425`, call `log` and `sqrt`.
-@_record_source function _random_normal_quantile(p)
+# 0.425`, call `log` and `sqrt`. The upper tail reads `upper`, which a
+# `Float32` program computes from the block's bits: there `1 - p` has lost the
+# digits of a small `upper`.
+@_record_source function _random_normal_quantile(p, upper)
     q = p - 0.5
     if abs(q) <= 0.425
         r = 0.180625 - q * q
@@ -97,7 +107,7 @@ random_uniform(key::Integer, counter::Integer) = _random_unit(_random_bits(key, 
             42.313330701600911252) * r + 1.0
         return q * numerator / denominator
     end
-    tail = sqrt(-log(q < 0 ? p : 1.0 - p))
+    tail = sqrt(-log(q < 0 ? p : upper))
     value = if tail <= 5.0
         s = tail - 1.6
         (((((((0.00077454501427834140764 * s + 0.0227238449892691845833) * s +
@@ -141,7 +151,10 @@ with `-ffp-contract=off`; baseline x86-64 has none. The other draws also call
 multiply-adds where the processor has them, so `jax_source` normals agree to
 rounding.
 """
-@_record_source random_normal(key, counter) = _random_normal_quantile(random_uniform(key, counter))
+@_record_source function random_normal(key, counter)
+    u = random_uniform(key, counter)
+    return _random_normal_quantile(u, 1.0 - u)
+end
 
 """
     random_bool(key, counter) -> Bool

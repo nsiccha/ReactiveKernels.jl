@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.241
+
+- `jax_source(...; float_type = Float32)` translates the random draws
+  (`random_uniform`, `random_normal`, `random_bool`, `random_index`,
+  `random_gamma`, their fills and `random_fold`) without JAX's 64-bit mode.
+  Before, it refused them, and for `random_uniform` with a message about
+  `Float64` keys that the caller had not passed. Folds, Bools and indices are
+  the native ones, a uniform is the native `Float64` cut to 24 significant
+  bits, and a normal agrees to `Float32` rounding. `random_fold` returns a JAX
+  typed key in such a module. See
+  [Random draws in 32 bits](docs/src/jax-random.md).
+
 ## 0.2.240
 
 - `flatppl_source` translates a kernel call inside a guard, such as
