@@ -447,6 +447,17 @@ end
             x = add(x, delta)
           return x"""
     @test Call(:x, add, (:x, :delta)) == step && hash(Call(:x, add, (:x, :delta))) == hash(step)
+
+    # A parallel assignment is printed as moves that read every source before
+    # it is overwritten, with one saved value per cycle.
+    @test P.sequential_moves([:a, :b, :c], [:b, :c, :a]) == [(1, :a), (:a, :b), (:b, :c), (:c, 1)]
+    @test P.sequential_moves([:b, :a], [:c, :b]) == [(:a, :b), (:b, :c)]
+    @test P.sequential_moves([:a, :b], [:a, :c]) == [(:b, :c)]
+    p = Procedure(:rotate; inputs = [:a => Float64, :b => Float64, :c => Float64, :d => Float64],
+        outputs = (:a, :b, :c, :d, :e),
+        body = [Assign((:a, :b, :c), (:b, :c, :a)), Assign((:d, :e), (:c, :c)), Assign((:a, :d), (:d, :a))])
+    @test compiled(p)(1.0, 2.0, 3.0, 4.0) === interpret(p, 1.0, 2.0, 3.0, 4.0) ===
+        (a = 1.0, b = 3.0, c = 1.0, d = 2.0, e = 1.0)
     @test Call(:x, under, (:x, :delta)) != step
 end
 
