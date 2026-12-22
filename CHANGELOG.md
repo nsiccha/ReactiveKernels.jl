@@ -40,6 +40,11 @@ are recorded in the git history only.
   With `cells::Vector{Float64} = plate(...)` of integer cells, `sum(cells)`
   added the integers, which could overflow. Where the types of the plate's
   arguments are not declared, the reduction still reads the plate's own cells.
+- Native code no longer reads memory it has not written when a typed local of
+  another element type holds a plate or a scan, such as
+  `cells::Vector{Int} = plate(...)` of `Float64` cells. It converted the new
+  array before filling it, so a call could throw `InexactError` at random. The
+  array now has the declared element type from the start.
 
 ## 0.2.225
 
