@@ -2392,7 +2392,7 @@ function _cpp_expr(ctx, ex)
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
             f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
-            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,Number} ?
+            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,NamedTuple,Number} ?
                 _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         result === nothing || return result
         result = _cpp_source_call(ctx, f, args, kw)

@@ -255,6 +255,33 @@ end
         s
     end
 end
+# The first two moments from a kernel that is given, whose results are read by
+# name. The derivative goes through it.
+@kernel sum_and_product(x) = begin
+    total = x[1] + x[2]
+    product = x[1] * x[2]
+end
+@kernel moments_with(x, weight, parts) = begin
+    p = parts(x)
+    result = [weight * p.total, weight * p.product, x[1]^2]
+end
+const MOMENTS_WITH = ad_value_and_pushforward_kernel(moments_with, AutoEnzyme(); active = (:x, :weight), want = :result)
+@kernel moments_along(x, weight, dx, dweight, parts) = begin
+    value, tangent = MOMENTS_WITH(x, weight, parts, (; x = dx, weight = dweight))
+end
+const PARTS = prepare(sum_and_product; want = (; total = :total, product = :product))
+# The kernel filled in where a definition is built at run time; and that call for
+# each row, in one arm of a branch.
+const MOMENTS_FILLED = KernelSpec(:(filled(x::Vector{Float64}, weight::Float64, dx::Vector{Float64}, dweight::Float64) = begin
+        value, tangent = MOMENTS_WITH(x, weight, parts, (; x = dx, weight = dweight))
+    end); mod = @__MODULE__, bindings = (; parts = PARTS))
+const MOMENTS_ROW = KernelSpec(:(row_of(x, weight, dx, dweight) = begin
+        value, tangent = MOMENTS_WITH(x, weight, parts, (; x = dx, weight = dweight))
+        both = sum(value) + 2 * sum(tangent)
+    end); mod = @__MODULE__, bindings = (; parts = PARTS))
+const MOMENTS_ROWS = KernelSpec(:(rows(X::Matrix{Float64}, weight::Float64, dx::Vector{Float64}, dweight::Float64, on::Bool) = begin
+        out = on ? [row_of(X[i, :], weight, dx, dweight) for i in 1:size(X, 1)] : zeros(size(X, 1))
+    end); mod = @__MODULE__, bindings = (; row_of = MOMENTS_ROW))
 # A matrix result: one row of the Jacobian per entry, in `vec` order.
 @kernel tiles(x::Vector{Float64}) = begin
     tile = reshape([x[1], x[2], x[1] * x[2], x[1]^2, x[2], 3.0 * x[1]], 2, 3)
@@ -389,6 +416,15 @@ end
     @test swept(x, weight, [true, true]) == [1.0, 2.5, 6.0]
     @test swept(x, weight, [false, true]) == [0.5, 1.5, 0.0]
     @test swept(x, weight, [false, false]) == zeros(3)
+end
+
+@testset "through a kernel that is given" begin
+    expected = ([2.5, 3.0, 9.0], [10.0, 11.5, 6.0])
+    direction = ([1.0, -1.0], 2.0)
+    @test values_of(moments_along, (:value, :tangent), x, weight, direction..., PARTS) == expected
+    @test values_of(MOMENTS_FILLED, (:value, :tangent), x, weight, direction...) == expected
+    @test values_of(MOMENTS_ROWS, :out, [3.0 2.0; 1.0 1.0], weight, direction..., true) == [69.5, 18.5]
+    @test values_of(MOMENTS_ROWS, :out, [3.0 2.0; 1.0 1.0], weight, direction..., false) == zeros(2)
 end
 
 @testset "a pullback" begin
@@ -575,6 +611,12 @@ def moments_forward():
     same(f(X, W, np.array([1., -1.]), 2.0), ([2.5, 3., 9.], J, [10., 11.5, 6.], [0., -.5, 6.]))
     batch = jax.vmap(f, (0, None, None, None))(np.stack([X, 2 * X]), W, np.array([1., -1.]), 2.0)
     same(batch[1], ([J, [[.5, .5], [2., 3.], [12., 0.]]],))
+def moments_filled():
+    same(jax.jit(kernel("moments_filled"))(X, W, np.array([1., -1.]), 2.0), ([2.5, 3., 9.], [10., 11.5, 6.]))
+def moments_rows():
+    f = jax.jit(kernel("moments_rows"))
+    same(f(np.array([[3., 2.], [1., 1.]]), W, np.array([1., -1.]), 2.0, True), ([69.5, 18.5],))
+    same(f(np.array([[3., 2.], [1., 1.]]), W, np.array([1., -1.]), 2.0, False), ([0., 0.],))
 def moments_swept():
     f = jax.jit(kernel("moments_swept"))
     same(jax.vmap(f, (None, None, 0))(X, W, np.array([[True, True], [False, True], [False, False]])),
@@ -631,6 +673,8 @@ const JAX_KERNELS = (
     steered_slope = (steered_slope, (:total, :dx), "jax.value_and_grad(value_and_gradient)("),
     moments_forward = (moments_forward, (:value, :jacobian, :tangent, :along), "jax.jvp("),
     moments_swept = (moments_swept, :total, "jax.jvp("),
+    moments_filled = (MOMENTS_FILLED, (:value, :tangent), "jax.jvp("),
+    moments_rows = (MOMENTS_ROWS, :out, "jax.jvp("),
     tiles_jacobian = (tiles_jacobian, (:tile, :jacobian), "jax.jacfwd("),
     moments_reverse = (moments_reverse, (:value, :x_bar, :weight_bar, :bare), "jax.vjp("),
     relaxed_kernel = (RELAXED_KERNEL, :result, "argnums=(0, 1, 2)"),

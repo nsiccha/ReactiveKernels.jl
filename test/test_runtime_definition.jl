@@ -211,6 +211,17 @@ end
     end
 end
 
+# Several results of one call in a kernel that is called per element.
+@testset "a comprehension calls a kernel that takes a call apart" begin
+    pair(x) = (x + 1, 2x)
+    split = KernelSpec(:(split(x) = begin; p, q = pair(x); r = p * q; end); mod = Provider, bindings = (; pair))
+    before = RK._construction_evaluations()
+    for def in (:(f(xs) = [split(x) for x in xs]), :(f(xs) = xs[1] > 0 ? [split(x) for x in xs] : xs))
+        @test prepare(KernelSpec(def; mod = Provider, bindings = (; split)))([1.0, 2.0]) == [4.0, 12.0]
+    end
+    @test RK._construction_evaluations() == before
+end
+
 @testset "a local child stays inside its lazy arm" begin
     root = KernelSpec(:(root(x) = sqrt(x)); mod = Provider)
     guarded = :(score(x) = x > 0 ? child(x) : -x)

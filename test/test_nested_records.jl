@@ -1,7 +1,7 @@
 module NestedRecordTests
 
 # A kernel with several results, called by another kernel: a named tuple with
-# one field per result, natively, in JAX and in C++.
+# one field per result, natively, in JAX, JavaScript and C++.
 
 using ReactiveKernels
 using Libdl
@@ -97,6 +97,21 @@ end
         sum(z) + w
     end
 end
+# Julia reads and folds the fields of a record by position, as a tuple's.
+@traceable second_of(t) = t[2]
+@kernel by_position(x::Float64) = begin
+    p = pair(x)
+    n = x > 0 ? 2 : 1
+    y::Float64 = p[n] + 10 * first(p) + 100 * last(p) + 1000 * length(p) + 1e4 * second_of(p)
+end
+@kernel folded(x::Float64) = begin
+    p = pair(x)
+    y::Float64 = sum(p) + 100 * sum(abs2, p) + 1e5 * prod(p)
+end
+@kernel mapped(x::Float64) = begin
+    p = pair(x)
+    y::Float64 = maximum(p) + 100 * minimum(p) + 1e4 * sum(map(abs, p))
+end
 const X = [1.0 2.0 -1.0; 0.5 4.0 3.0]
 # A local declared as a tuple, in a block, a loop and a branch.
 @kernel tuple_locals(x::Float64) = begin
@@ -113,6 +128,8 @@ end
 const CASES = (; tuple_locals = (tuple_locals, (3.0,), 80.0 + 150.0 - 5.0), around = (around, (1.0,), 107.0), by_name = (by_name, (3.0,), 26.0), in_place_of_a_name = (in_place_of_a_name, (3.0,), 2.0),
     by_property = (by_property, (3.0,), -3.0), of_columns = (of_columns, (X, 2.0), 2 * sum(X) + 1.0),
     of_values = (of_values, ([1.0, 2.0, 3.0],), 23.0), of_no_values = (of_values, (Float64[],), 0.0),
+    by_position = (by_position, (3.0,), 9.0 + 40.0 + 900.0 + 2000.0 + 9e4), by_position_first = (by_position, (-3.0,), -2.0 - 20.0 + 900.0 + 2000.0 + 9e4),
+    folded = (folded, (3.0,), 13.0 + 9700.0 + 3.6e6), mapped = (mapped, (3.0,), 9.0 + 400.0 + 13e4),
     in_an_arm = (in_an_arm, (3.0,), 9.0), in_a_loop = (in_a_loop, (3.0,), 17.0),
     or_a_tuple = (or_a_tuple, (3.0,), -14.0), or_the_tuple = (or_a_tuple, (-3.0,), -9.0),
     or_others = (or_others, (3.0,), -14.0), or_the_others = (or_others, (-3.0,), 15.0), in_cells = (in_cells, ([1.0, 2.0],), 10.0))
@@ -184,6 +201,14 @@ end
         for (name, (_, arguments, expected)) in pairs(cases)
             @test only(rk_jax_evaluate(sources[name], "kernel", arguments)) ≈ expected
         end
+        # A kernel prepared for named results, some of them grouped, as a binding.
+        shape = (; both = (:squared, :shifted), again = :squared)
+        shaped = KernelSpec(:(shaped(x::Float64) = begin
+                r = prepared_pair(x)
+                y = r.both[1] + 10 * r.both[2] + 100 * r.again
+            end); mod = @__MODULE__, bindings = (; prepared_pair = prepare(pair; want = shape)))
+        @test prepare(shaped; want = :y)(3.0) == 949.0
+        @test only(rk_jax_evaluate(jax_source(shaped; want = :y), "kernel", (3.0,))) == 949.0
         # Of data alone: `prepare_data` computes the records.
         prepared = jax_source(of_data; want = :y, data = (:xs,))
         @test only(rk_jax_evaluate(prepared, "kernel", (0.5, [1.0, 2.0, 3.0]); prepare = true)) ≈ prepare(of_data; want = :y)(0.5, [1.0, 2.0, 3.0])
@@ -197,9 +222,19 @@ end
     end
 end
 
+@testset "in JavaScript" begin
+    source = RK.js_source(by_position; want = :y)
+    if RK._js_default_node() === nothing
+        @test_skip "Node.js is needed for numerical checks"
+    else
+        @test [r.value for r in RK.js_run(source, :kernel, [(3.0,), (-3.0,)])] == [CASES.by_position[3], CASES.by_position_first[3]]
+    end
+end
+
 @testset "in C++" begin
-    scalars = filter(((name, case),) -> case[2] isa Tuple{Float64}, collect(pairs(CASES)))
-    @test length(scalars) == 11
+    # C++ takes the extremum and the map of a vector, not of a tuple or a record.
+    scalars = filter(((name, case),) -> case[2] isa Tuple{Float64} && name !== :mapped, collect(pairs(CASES)))
+    @test length(scalars) == 14
     sources = [cpp_source(spec; want = :y, name, runtime = :portable) for (name, (spec, _, _)) in scalars]
     @test occursin("of_columns", cpp_source(of_columns; want = :y, name = :of_columns, runtime = :portable))
     @test occursin("in_cells", cpp_source(in_cells; want = :y, name = :in_cells, runtime = :portable))

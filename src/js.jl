@@ -2399,11 +2399,16 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         # `oftype(x, loghalf)`: an irrational constant becomes the number it rounds to.
         args[2].static && return _js_static(convert(_js_type(args[1]), args[2].value))
         return _js_convert(ir, _js_type(args[1]), args[2])
-    elseif f === getindex && length(args) == 2 && _js_istuple(args[1]) && args[2] isa _JsVal &&
-           args[2].static && args[2].value isa Int
-        # A tuple read at a position known while translating, such as the
-        # operation table of an RK derivative rule: a field read.
+    elseif f === getindex && length(args) == 2 && (_js_istuple(args[1]) || _js_type(args[1]) <: NamedTuple) &&
+           args[2] isa _JsVal && args[2].static && args[2].value isa Int
+        # A tuple or a record read at a position known while translating, such as
+        # the operation table of an RK derivative rule: a field read.
         return _js_function_call(ir, Core.getfield, args, T)
+    elseif f === getindex && length(args) == 2 && _js_type(args[1]) <: NamedTuple && _js_isint(args[2])
+        # At a position computed at run time a record is the tuple of its fields.
+        S = _js_type(args[1])
+        fields = Any[_js_function_call(ir, Core.getfield, Any[args[1], _js_static(k)], fieldtype(S, k)) for k in 1:fieldcount(S)]
+        return _js_function_call(ir, getindex, Any[_JsTuple(fields, Tuple{fieldtypes(S)...}), args[2]], T)
     elseif f === getindex && length(args) == 2 && _js_istuple(args[1]) && _js_isint(args[2]) &&
            _js_uniform_tuple(_js_type(args[1]), T)
         # A tuple of values of one type read at a position computed at run time: as an array.

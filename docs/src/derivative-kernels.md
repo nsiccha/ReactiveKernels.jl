@@ -59,6 +59,28 @@ _, pulled = moments_pullback(x, weight, [1.0, 0.0, 2.0])
 
 A Jacobian has one row per entry of the value, in `vec` order, and one column per entry of the active vector. It costs one forward sweep per column, so for a long vector and a scalar result use the gradient.
 
+An input that is not active can itself be a kernel, and the derivative goes through it. Prepare it with the names its results are read by:
+
+```@example derivatives
+@kernel parts_of(x) = begin
+    total = x[1] + x[2]
+    product = x[1] * x[2]
+end
+@kernel moments_with(x, weight, parts) = begin
+    p = parts(x)
+    result = [weight * p.total, weight * p.product, x[1]^2]
+end
+const moments_with_tangent = ad_value_and_pushforward_kernel(moments_with, AutoEnzyme();
+    active=(:x, :weight), want=:result)
+const parts = prepare(parts_of; want=(; total=:total, product=:product))
+
+_, along = moments_with_tangent(x, weight, parts, (; x=[1.0, -1.0], weight=2.0))
+@assert along == tangent
+along
+```
+
+A generated module cannot take a kernel as an argument. There the calling kernel names one, as above with `parts` a constant, or gets it from `bindings` where [`KernelSpec`](@ref) builds it at run time.
+
 Each target differentiates with its own automatic differentiation:
 
 | Target | Gradient | Pushforward | Jacobian | Pullback |

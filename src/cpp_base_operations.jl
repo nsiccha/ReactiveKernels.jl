@@ -1198,7 +1198,7 @@ end
 
 # `sum(t)`, `sum(f, t)`, `sum(f, t; init)` and `prod`'s of a tuple `t`, whose
 # elements may differ in type (a Vararg helper's trailing arguments,
-# `sum(length, args; init = 0)`). Julia folds a tuple from the left: from
+# `sum(length, args; init = 0)`), or of a record's fields. Julia folds a tuple from the left: from
 # `init`, or from `Base.reduce_first` of the first element, by `Base.add_sum`
 # or `Base.mul_prod`, each step in the type those give; the tuple's length and
 # element types are known while translating, so the fold is unrolled like a
@@ -1209,7 +1209,7 @@ function _cpp_tuple_reduction(ctx, f, args, kw)
     f in (sum, prod) && length(args) in (1, 2) && all(((k, _),) -> k === :init, kw) && length(kw) <= 1 ||
         return nothing
     t = _cpp_number_entries(last(args))
-    t isa _CppValue && t.T <: Tuple || return nothing
+    t isa _CppValue && t.T <: Union{Tuple,NamedTuple} || return nothing
     g = length(args) == 1 ? identity : first(args)
     g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
     Base.isvatuple(t.T) && _cpp_error(ctx, "`", f, "` over a ", t.T, " of unknown length is not translated")

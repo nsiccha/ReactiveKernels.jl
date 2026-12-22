@@ -62,7 +62,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(get), args::Vector{_PyVal
     length(args) == 3 && _jax_is_array(args[1].T) || return _jax_traceable_or_lowered(ctx, get, args)
     A, index, default = args
     position = _jax_fixed_tuple_type(index)
-    indices = _jax_bound_indices!(ctx, position === nothing ? [index] :
+    indices = _jax_bound_indices!(ctx, position === nothing || position <: NamedTuple ? [index] :
         [_jax_tuple_element(ctx, index, _jax_literal(k)) for k in 1:fieldcount(position)])
     tests = _jax_bounds_tests(ctx, get, A, indices)
     T = _jax_branch_type(eltype(A.T), _jax_typeof(default))

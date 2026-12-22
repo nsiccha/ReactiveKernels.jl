@@ -63,8 +63,13 @@ are recorded in the git history only.
   sweep. `ad_value_and_pushforward_kernel`, `ad_value_and_jacobian_kernel` and
   `ad_value_and_pullback_kernel` are the same for a direction, a Jacobian and a
   cotangent, natively and in `jax_source`. A `derivative_rule` can call a
-  prepared kernel, also one with bound values. The guide is
+  prepared kernel, also one with bound values. An inactive input can be a
+  kernel, in `jax_source` too where the calling kernel names it. The guide is
   [Derivatives inside a kernel](docs/src/derivative-kernels.md).
+- `jax_source` translates a call of a kernel prepared for named or nested
+  results, `prepare(child; want = (; total = :a, parts = (:b, :c)))`.
+- `KernelSpec(definition; mod)` builds a comprehension that calls a kernel
+  which takes several results from one call.
 - `jax_source(procedure; externals, static)` is a method made of kernels as one
   Python module.
 - `jax_source(...; static = :n)` names integer inputs that are Python integers

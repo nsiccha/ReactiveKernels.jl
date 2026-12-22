@@ -1280,6 +1280,10 @@ _jax_value(ctx::_JaxContext, x::Function, hint) =
     Base.issingletontype(typeof(x)) ? _PyVal("<function " * string(hint) * ">", typeof(x)) :
     _jax_error("the closure `", hint, "` passed as a value has no JAX translation",
                _jax_where(ctx))
+# A kernel passed on as a value, such as an argument of a derivative kernel: the
+# kernel that takes it calls it, and the call is translated there.
+_jax_value(ctx::_JaxContext, x::Union{KernelSpec,PreparedKernel,_ShapedKernel,ADDerivativeKernel}, hint) =
+    _PyVal("<kernel " * string(hint) * ">", _JaxCallable(x), true)
 # `:` as a value (a `reshape` dimension, also inside a tuple) is Python's
 # `None`; the calls that take it read its type.
 _jax_value(ctx::_JaxContext, ::Colon, hint) = _PyVal("None", Colon, true)
@@ -8152,7 +8156,7 @@ end
 # array, a tuple of arrays, whose Julia reductions differ) gives `nothing`.
 function _jax_tuple_array_code(x::_PyVal; float::Bool = false)
     T = x.T
-    T isa Type && T <: Tuple && isconcretetype(T) && fieldcount(T) > 0 &&
+    T isa Type && T <: Union{Tuple,NamedTuple} && isconcretetype(T) && fieldcount(T) > 0 &&
         all(F -> F <: Number, fieldtypes(T)) || return nothing
     E = promote_type(fieldtypes(T)...)
     "jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(float ? Base.float(E) : E) * ")"
@@ -8254,11 +8258,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal
     _PyVal("jnp.sum(" * _jax_padded_reduced(ctx, sum, masked, "0") * ")", eltype(mapped.T))
 end
 # The type of a tuple value whose length its type fixes (a Vararg formal's
-# trailing arguments, a tuple literal), also one holding a function, or
-# `nothing`.
+# trailing arguments, a tuple literal, a record, whose fields Julia reads and
+# folds as a tuple's), also one holding a function, or `nothing`.
 function _jax_fixed_tuple_type(v::_PyVal)
     T = v.T isa _JaxAggregate ? v.T.T : v.T
-    _jax_is_tuple(T) && T <: Tuple ? T : nothing
+    T isa Type && T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? T : nothing
 end
 # `sum`/`prod` of such a tuple, `t[; init]` or `g, t[; init]`: each element
 # (or `g` of it) combined in order from `init` with `add_sum`/`mul_prod`, as
@@ -8746,7 +8750,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_Py
             _PyVal(x.extent, Int, false, "", _py_atom(x.code) * ".shape[0]"),
             "0", _py_atom(x.code) * ".shape[0]")
     _jax_ragged(x.T) && return _PyVal(_py_atom(x.code) * ".shape[0]", Int, true)
-    x.T isa Type && x.T <: Tuple && return _PyVal(string(fieldcount(x.T)), Int, true)
+    x.T isa Type && x.T <: Union{Tuple,NamedTuple} && return _PyVal(string(fieldcount(x.T)), Int, true)
     _PyVal(_py_atom(x.code) * ".size", Int, true)
 end
 # `size(x, d)` of a literal dimension, or of one that is static while JAX traces
@@ -10943,6 +10947,20 @@ end
 # its prepared kernel, named after the child.
 _jax_call_positional(ctx::_JaxContext, c::_KernelPreparedChild, args::Vector{_PyVal}) =
     _jax_call_positional(ctx, c.kernel, args, c.name)
+
+# A kernel prepared for a named or nested WANT: its results in that shape.
+function _jax_call_positional(ctx::_JaxContext, k::_ShapedKernel{S,N}, args::Vector{_PyVal}) where {S,N}
+    v = _jax_bind!(ctx, :results, _jax_call_positional(ctx, k.target, args))
+    _jax_shaped_results(S, N == 1 ? _PyVal[v] : _PyVal[_jax_record_field(v, i) for i in 1:N])
+end
+_jax_shaped_results(position::Int, flat) = flat[position]
+function _jax_shaped_results(shape::Union{Tuple,NamedTuple}, flat)
+    fields = _PyVal[_jax_shaped_results(s, flat) for s in values(shape)]
+    T = Tuple{(f.T for f in fields)...}
+    _jax_record_value(fields, shape isa NamedTuple ? NamedTuple{keys(shape),T} : T)
+end
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_ShapedKernel, inputs) =
+    _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
 
 # An authored kernel called as a function, which Julia runs as
 # `prepare(spec)(args...)` (a binder's data-only definition `m = mean_of(x)`

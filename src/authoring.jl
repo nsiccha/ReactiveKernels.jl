@@ -2190,7 +2190,8 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
     if isempty(p.checks) && !typed_locals && !isempty(statements) && last(statements).args[1] === result
         result = pop!(statements).args[2]
     end
-    isempty(statements) ? result : isempty(p.checks) && !typed_locals ?
+    # A `let` header binds one name each: several results of one call are declared.
+    isempty(statements) ? result : isempty(p.checks) && !typed_locals && all(s -> s.args[1] isa Symbol, statements) ?
         Expr(:let, Expr(:block, statements...), result) :
         Expr(:let, Expr(:block), Expr(:block, _kernel_own_locals(statements)..., statements..., result))
 end
