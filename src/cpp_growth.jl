@@ -62,7 +62,7 @@ _cpp_new_storage(ctx, v::_CppValue) =
     v.owned === true && (v.code in ctx.ownership.built || v.code in ctx.ownership.fresh)
 
 # The name as authored: a hygienic `#out#2` is `out` there.
-_cpp_authored_name(name) = something(match(r"^#([^#]+)#[0-9]+$", string(name)), (name,))[1]
+_cpp_authored_name(name) = something(match(r"^#([^#]+)#[0-9]+$", string(name)), (string(name),))[1]
 
 # Storage only `value` holds, read for the last time, is as good as new here.
 function _cpp_check_grown_bind(ctx, name, value)

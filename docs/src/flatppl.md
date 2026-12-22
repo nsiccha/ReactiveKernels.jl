@@ -51,7 +51,7 @@ again.dims
 ```
 
 Supply a nonempty `Matrix{Float64}`, nested by row in JSON. RK retains
-matrix-vector products with a `Vector{Float64}` of matching length.
+products `X * b` with a `Vector{Float64}` and `X * B` with a matrix.
 Use `sum(A; dims=2)` with a literal axis for a
 one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
 
@@ -87,13 +87,28 @@ Use `reshape(v, rows, cols)` to form a matrix from a real vector or
 packed view. For each binding, supply two positive integer dimensions
 whose product equals the vector length. Values fill columns in order.
 Pass the row count as a program dimension when querying the matrix.
+A colon takes the remaining length, so `reshape(x, 1, :)` is one row.
 
-Scale an input or reshaped matrix with `A .* s` or `s .* A` for a
-`Float64` scalar `s`. Select vector entries explicitly, as in `A .* tau[1]`.
+Broadcasts and elementwise plates follow Julia's axes. A vector is one
+column, and an axis of length one repeats. `sd .* L` scales row `i` of
+`L` by `sd[i]`. A plate over `x` and `reshape(x, 1, :)` visits every pair.
 
-An elementwise plate can mix input and reshaped matrices. Both axes
-must match, including singleton dimensions. A vector of equal length
-cannot be paired directly.
+```@example flatppl
+@kernel similarity(sd, x) = begin
+    K = plate(x, reshape(x, 1, :)) do a, b
+        exp(-(a - b)^2) + ifelse(a == b, 0.1, 0.0)
+    end
+    y = sd .* K
+end
+pairs_src = ReactiveKernels.flatppl_source(similarity,
+    (sd=[0.5, 1.0, 2.0], x=[0.1, 0.4, 0.9]); want=:y)
+@assert pairs_src.dims == (3, 3)
+print(pairs_src)
+```
+
+`hcat(ones(n), x)` puts vectors and matrices side by side, and `vec(A)`
+reads any matrix in column order. The Cholesky factor of a computed
+matrix, `rk_cholesky_lower`, is unsupported.
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `_flatppl_function_call`.
@@ -111,12 +126,17 @@ in `bound`, including real captures from `compile_helper`.
 
 Retain the plan for prepared kernels. Unary `+` preserves reals.
 Combining `Int` and `Float64` with `+`, `*` or `Int / Float64` yields a real.
-Real sums and products keep their order. Binary `min` takes two
-`Int` or two `Float64` operands. On equal reals it selects the second
-argument, except that negative zero wins over positive zero.
+Real sums and products keep their order. `min` and `max` take operands
+of one type, `Int` or `Float64`. On equal reals `min` selects the second
+argument and `max` the first, with negative zero below positive zero.
+`ifelse(class == 2, a, b)` selects by an integer class in a plate.
 Use `div(a,b)` on two `Int` operands.
 It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible
 zero divisors and integer overflow.
+
+Helpers can start from `zero(eltype(x))`. RK refuses `for` and `while` loops,
+whose bodies it would have to repeat in the text. Write a recurrence as a
+scan and an accumulation as a sum.
 
 A real sum over `1:n` with a real initializer retains its accumulation order.
 For weights `w`, use this moving sum with `h=length(past)` and
@@ -237,76 +257,7 @@ RK checks the called kernel's argument types for either selection.
 Only the moving sum above recognizes guarded array reads. Recursion and
 empty scans remain unsupported.
 
-## Sum a vector per cell
+## Vectors within a cell
 
-For per-cell sums and lengths, pass the original vectors to
-`flatppl_source`. Pack them with `flatppl_segments` for the model.
-
-```@example flatppl
-@kernel totals(x) = begin
-    y = plate(x) do xs
-        sum(xs)
-    end
-end
-groups = [[0.25, 0.75], Float64[], [-0.3]]
-tot = ReactiveKernels.flatppl_source(totals, (x=groups,))
-packed = ReactiveKernels.flatppl_segments(groups)
-@assert packed.ends == [2, 3, 4]
-@assert packed.starts == [1, 0, 2, 1]
-tot((x="record(values = bound.v, starts = bound.s, ends = bound.e)",))
-```
-
-Here `bound.v`, `bound.s` and `bound.e` hold `packed.values`,
-`packed.starts` and `packed.ends`. Declare them as vectors of reals,
-nonnegative integers and positive integers, respectively. Start marker
-2 identifies padding. For an empty cell, `sum(xs)` and `length(xs)` both return zero.
-Regenerate source and packed data together.
-
-The same record works for `sum(xs .* xs)`. A cell can combine values
-from the same vector with `.+`, `.-` or `.*` before summing. These preserve
-the zero that pads an empty cell. RK rejects `exp.(xs)`, which would turn
-it into one.
-
-## Gather positions from shared or packed vectors
-
-Pass the original integer vectors to `flatppl_source` and pack them
-with `flatppl_segments`. Each cell can read `z[g]` with its index vector
-`g` into a shared real vector `z`, or index its own contiguous block.
-The result is one vector in cell order and preserves repeated positions.
-
-```@example flatppl
-indices = ReactiveKernels.flatppl_segments([[2, 1, 2], [1]])
-@assert indices.values == [2, 1, 2, 1]
-@assert indices.cells == [1, 1, 1, 2]
-@assert indices.ends == [3, 4]
-```
-
-In addition to `starts` and `ends`, this record contains integer
-`values` and positive integer `cells`. Each index cell needs at least
-one row. Bind a vector of one-element shape tuples as the integer
-column `first.(shapes)`. Keep offsets and block selectors as integer
-columns. Offsets start at zero and end at the packed vector length.
-
-For applications that expose their block operations through RK's
-callable hooks, the expression for a local gather is
-`z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block
-for each cell and `g` is the index record. RK checks each local position
-against that block's length. Rebind to check each new data set.
-
-Use `a .+ w .* z[g]` inside a cell with shared or per-cell real
-scalars. RK reads each per-cell value at `g.cells`. A ragged
-column must match each cell's length. A pointwise plate can also
-sum the entries within each cell.
-
-For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
-`length.(shapes)` as a column of nonnegative integers in the target.
-These zeros describe the ranks. Each selected block must hold one
-value. An application whose callable returns the first element for
-`Tuple{}` and the vector for `Tuple{Int}` can use
-`ReactiveKernels._FlatPPL.cell_block` in its callable hook.
-
-Within a cell, `a .* exp.(b)` can precede a local gather. The selected
-vectors must have the same length within that cell. Their block numbers
-and offsets can differ. The result uses the same local positions in
-each vector and preserves repeated positions. When indexing whole cells
-of this result, keep every cell in order.
+A plate can also compute with one vector per cell, of different lengths.
+See [FlatPPL vectors per cell](flatppl-cells.md).

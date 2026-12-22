@@ -672,6 +672,85 @@ end
     end
 end
 
+# Two parameters of a helper may be one array, so a write into one is a write
+# into the other, but not where one's array is new and only the call holds it:
+# copied, written as it is, or in a field of a record. `s = x` is a copy of `x`
+# there, which such a write leaves as it was.
+@kernel fill_copy(x::V, s0::V, bank0::V) = begin
+    bank = begin
+        bank = copy(bank0)
+        s = s0
+        i = 0
+        while i < length(bank)
+            i += 1
+            s = x
+            bank[i] = 1.0
+            bank[i] = bank[i] + s[i]
+        end
+        bank
+    end
+end
+@traceable function fill_given(x, s0, bank)
+    s = s0
+    for i in eachindex(bank)
+        s = x
+        bank[i] = 1.0
+        bank[i] = bank[i] + s[i]
+    end
+    return sum(bank)
+end
+@traceable function fill_fields(state, x)
+    s = copy(state.s)
+    bank = copy(state.bank)
+    for i in eachindex(bank)
+        s = x
+        bank[i] = 1.0
+        bank[i] = bank[i] + s[i]
+    end
+    return sum(bank)
+end
+@traceable function chosen_after(a, b)
+    w = b[1] > 0 ? view(b, [1, 2]) : view(b, [2, 1])
+    a[1] = 50.0
+    return sum(w)
+end
+@traceable function gathered_after(a, b)
+    w = view(b, [1, 2])
+    a[1] = 50.0
+    return sum(w)
+end
+@kernel fresh_copied(x::V) = begin
+    y = sum(fill_copy(x, zeros(length(x)), zeros(2)))
+end
+@kernel fresh_given(x::V) = begin
+    y = fill_given(x, zeros(length(x)), zeros(2))
+end
+@kernel fresh_fields(x::V) = begin
+    y = fill_fields((s = zeros(length(x)), bank = zeros(2)), x)
+end
+@kernel fresh_beside_chosen(x::V) = begin
+    y = chosen_after(zeros(2), x)
+end
+@kernel shared_chosen(x::V) = begin
+    y = begin
+        a = copy(x)
+        chosen_after(a, a)
+    end
+end
+@kernel shared_fields(x::V) = begin
+    y = begin
+        a = copy(x)
+        fill_fields((s = zeros(length(x)), bank = a), a) + a[1]
+    end
+end
+# One helper, called with an array of its own and with one array twice.
+@kernel fresh_and_shared(x::V) = begin
+    y = begin
+        a = copy(x)
+        gathered_after(zeros(2), x) + 100.0 * gathered_after(a, a) + 10000.0 * gathered_after(copy(x), a)
+    end
+end
+
 # `depth` loops, one in another, that each take a view, read it and one from
 # outside the nest after the loops within, and then write the parent of both.
 function view_nest(name, depth)
@@ -771,6 +850,13 @@ const CASES = [
     (:splat_range,            TUPLE,                         nothing),
     (:splat_gather,           TUPLE,                         "also passed a view of it"),
     (:similar_rebound,        nothing,                       nothing),
+    (:fresh_copied,           "alias assignment",            nothing),
+    (:fresh_given,            "alias assignment",            nothing),
+    (:fresh_fields,           TUPLE,                         nothing),
+    (:fresh_beside_chosen,    nothing,                       nothing),
+    (:shared_chosen,          STALE,                         STALE),
+    (:shared_fields,          TUPLE,                         nothing),
+    (:fresh_and_shared,       nothing,                       nothing),
     (:view_nest_3,            nothing,                       nothing),
 ]
 kernel(name) = getglobal(CppViewWriteTests, name)
@@ -863,6 +949,21 @@ end
     source = cpp_source(read_only_views; want = :y, runtime)
     @test count("rk_current_view", source) == 0
     @test count("rk_current_view", cpp_source(gather_view; want = :y, runtime)) > 0
+end
+
+# Only a parameter that may hold the written array takes its view again, and a
+# refusal names a helper's local as it is written there.
+@testset "a write into an array only the call holds" begin
+    portable(spec) = cpp_source(spec; want = :y, runtime = :portable)
+    @test count("rk_current_view", portable(fresh_copied)) == 0
+    @test count("rk_current_view", portable(fresh_given)) == 0
+    # The helper that writes the array its view reads takes it again; the one
+    # that writes an array of its own does not.
+    source = portable(fresh_and_shared)
+    @test count("auto&& rk_current_view", source) == 1
+    error = try portable(shared_chosen) catch e; e end
+    @test error isa CppEmissionError
+    @test occursin("`w` is a view", sprint(showerror, error))
 end
 
 # Each loop of a nest is lowered a few times, not twice as often as the loop
