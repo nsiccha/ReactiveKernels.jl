@@ -12483,10 +12483,8 @@ function _jax_plan_recipe_body!(ctx::_JaxContext, p::Plan, recipe::Recipe)
         id = canon_id(p.graph, v.id)
         # A collateral output never replaces a value already computed.
         any(s -> haskey(s.values, id), _jax_scope_chain(ctx.scope)) && continue
-        declaration = v.declaration
-        if declaration !== nothing && declaration.role === :local && !(recipe.op isa _BoundConstant)
-            val = _jax_declared_conversion(ctx, declaration.type, val)
-        end
+        T = _assigned_type(recipe, v)
+        T === Any || (val = _jax_declared_conversion(ctx, T, val))
         _jax_define!(ctx, p.graph, v, val)
     end
     ctx.host === nothing || _host_lines!(ctx, first_line)

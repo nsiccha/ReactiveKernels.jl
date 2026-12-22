@@ -1642,6 +1642,15 @@ function _js_declared_conversion(ir, T, value)
     _js_call!(ir, convert, Any[_js_static(T), value], T)
 end
 
+# Output `v` of `recipe` as its assignment leaves it (`_assigned_type`).
+function _js_assigned!(ir, recipe::Recipe, v::Value, value)
+    T = _assigned_type(recipe, v)
+    T === Any && return value
+    value = _js_declared_conversion(ir, T, value)
+    _js_flush!(ir)
+    value
+end
+
 # The `MethodError` of a keyword call `f(x; a, b)` that no method of `f`
 # takes: `args` are the keywords, `f` and the positional arguments.
 function _js_kwerr(mod::_JsModule, args)
@@ -3167,11 +3176,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         end
         if length(recipe.outputs) == 1
             v = only(recipe.outputs)
-            declaration = v.declaration
-            if declaration !== nothing && declaration.role === :local && !(op isa _BoundConstant)
-                result = _js_declared_conversion(kir, declaration.type, result)
-                _js_flush!(kir)
-            end
+            result = _js_assigned!(kir, recipe, v, result)
             if held && !(result isa _JsVal && !result.static)
                 _js_unguard!(fn, start)
                 start -= 1
@@ -3221,12 +3226,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                     _js_flush!(kir)
                     entry
                 end
-                declaration = v.declaration
-                if declaration !== nothing && declaration.role === :local && !(op isa _BoundConstant)
-                    item = _js_declared_conversion(kir, declaration.type, item)
-                    _js_flush!(kir)
-                end
-                values[canon_id(p.graph, v.id)] = item
+                values[canon_id(p.graph, v.id)] = _js_assigned!(kir, recipe, v, item)
             end
         end
         run_checks!()

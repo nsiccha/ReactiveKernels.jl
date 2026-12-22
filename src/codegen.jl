@@ -4617,13 +4617,8 @@ function _native_plate_inline_arm(entry, by_name, declarations)
         end
         if _all_of(v -> canon_id(g, v.id) in invariant, q.inputs)
             push!(invariant, output)
-            decl = outval.declaration
-            if !(q.op isa _BoundConstant) && decl !== nothing &&
-                    decl.role === :local && decl.type !== Any
-                push!(declarations, Expr(:local, Expr(:(::), local_name, decl.type)))
-            else
-                push!(declarations, Expr(:local, local_name))
-            end
+            T = _assigned_type(q, outval)
+            push!(declarations, Expr(:local, T === Any ? local_name : Expr(:(::), local_name, T)))
             push!(once.args, Expr(:(=), local_name, call))
         else
             q.op isa _BoundConstant ||
@@ -4646,8 +4641,7 @@ function _native_plate_inline_arm(entry, by_name, declarations)
 end
 
 _authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
-    v -> v.declaration !== nothing && v.declaration.role === :local,
-    (v for r in p.recipes for v in r.outputs))
+    v -> _assigned_type(v) !== Any, (v for r in p.recipes for v in r.outputs))
 
 # Guard-only type evidence must not invoke a container's eltype methods.
 # Reflect only native primitive storage; arbitrary broadcasting/read protocols
@@ -4793,14 +4787,7 @@ function _plate_contract_value_types(p::Plan; have_types = nothing, checked::Boo
         for (v, T) in zip(r.outputs, inferred)
             cid = canon_id(g, v.id)
             haskey(types, cid) && continue # the first selected binding owns it
-            declaration = v.declaration
-            if !(r.op isa _BoundConstant) && declaration !== nothing &&
-                    declaration.role === :local
-                D = declaration.type
-                T = isconcretetype(D) ? D :
-                    _promote_op(_declared_body_value, Type{D}, T)
-            end
-            types[cid] = T
+            types[cid] = _assigned_value_type(_assigned_type(r, v), T)
         end
     end
     types
@@ -5033,9 +5020,8 @@ function _plate_movable_args(inner::Plan)
         raw_types = _plate_movable_recipe_types(r, input_sets)
         (raw_types === nothing || isempty(raw_types)) && continue
         out = only(r.outputs)
-        if out.declaration !== nothing && out.declaration.role === :local &&
-                out.declaration.type !== Any
-            D = out.declaration.type
+        D = _assigned_type(out)
+        if D !== Any
             (D isa DataType && isconcretetype(D) &&
              all(T -> _plate_nothrow(Base.convert, (Type{D}, T)), raw_types)) || continue
             raw_types = DataType[D]
@@ -5326,7 +5312,7 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
     value = canon_id(ag, only(arm.want).id)
     haskey(mapping, value) && return nothing
     final = only(arm.want)
-    separate = final.declaration !== nothing && final.declaration.role === :local
+    separate = _assigned_type(final) !== Any
     mapping[value] = separate ?
         value!(copied, final.name, valtype(final); declaration = final.declaration) : only(r.outputs)
     recipes = Recipe[]
@@ -5703,11 +5689,12 @@ end
 # A concrete declaration fixes the result type; a bound constant is exempt.
 @inline _declared_body_value(::Type{D}, value) where {D} =
     (local assigned::D = value; assigned)
+# The type a value of type `T` has once assigned to a local of type `D`.
+_assigned_value_type(@nospecialize(D), @nospecialize(T)) =
+    D === Any ? T : isconcretetype(D) ? D : _promote_op(_declared_body_value, Type{D}, T)
 function _declared_body_type(declared, recipe, output, T)
-    declaration = output.declaration
-    declared && !(recipe.op isa _BoundConstant) && declaration !== nothing &&
-        declaration.role === :local || return T
-    D = declaration.type
+    D = declared ? _assigned_type(recipe, output) : Any
+    D === Any && return T
     isconcretetype(D) && return D
     # An abstract declaration can still change the value's concrete type,
     # such as `Integer` assigned a Float64. Infer the actual conversion and
@@ -6832,10 +6819,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             output = only(recipe.outputs)
             out = locals[canon_id(inner.graph, output.id)]
             if !isempty(roots) || late
-                declaration = output.declaration
-                if declaration === nothing || declaration.role !== :local
-                    push!(body.args, Expr(:local, out))
-                end
+                _assigned_type(output) === Any && push!(body.args, Expr(:local, out))
                 continue
             end
             if guarded && !(recipe_index - 1 in above)
@@ -8571,10 +8555,7 @@ end
 function _declare_typed_output!(body::Expr, value::Value, name, declared::Set{Symbol})
     name isa Symbol || return
     name in declared && return
-    declaration = value.declaration
-    declaration === nothing && return
-    declaration.role === :local || return
-    T = declaration.type
+    T = _assigned_type(value)
     T === Any && return
     push!(declared, name)
     push!(body.args, Expr(:local, Expr(:(::), name, T)))
