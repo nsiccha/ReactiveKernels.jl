@@ -22,21 +22,20 @@ destination(::Reserved, slots) = zeros(0, slots)
 part(x::AbstractArray, slot) = Array(selectdim(x, ndims(x), slot))
 part(x::AbstractVector, slot) = x[slot]
 
-@noinline counted(f::F, callees, buffers, counters, slot, slots, results, inputs) where {F} =
-    @allocated D.run_slot!(f, callees, buffers, counters, slot, slots, results, inputs)
+@noinline counted(f::F, callees, buffers, shadows, slot, slots, results, inputs) where {F} =
+    @allocated run_slot!(f, callees, buffers, shadows, slot, slots, results, inputs)
 
 # One run in slot 2 of 3: the number, the results and what was allocated.
-function device_run(p, arguments, expected; entries = 400, own = false)
-    f, slots, slot = Core.eval(Module(:DeviceScope), device_function(p)), 3, 2
-    fs = callables(p; externals = DEVICE_FUNCTIONS)
+function device_run(p, arguments, expected; entries = 400)
+    f, slots, slot = D.compiled(device_function(p)), 3, 2
+    fs = device_callees(p; externals = DEVICE_FUNCTIONS)
     buffers = (zeros(entries * slots), zeros(Int, 40 * slots), zeros(Bool, 40 * slots))
-    counters = zeros(Int, 4 * slots)
-    own && (counters = nothing)
+    shadows = (Float64[], Int[], Bool[])
     results = map(x -> destination(x, slots), results_of(expected))
     inputs = map(x -> stacked(x, slots, slot), arguments)
-    number = Base.invokelatest(D.run_slot!, f, fs, buffers, counters, slot, slots, results, inputs)
-    bytes = Base.invokelatest(counted, f, fs, buffers, counters, slot, slots, results, inputs)
-    (; number, results = map(x -> part(x, slot), results), bytes, used = own ? -1 : counters[3+slot])
+    number = run_slot!(f, fs, buffers, shadows, slot, slots, results, inputs)
+    bytes = counted(f, fs, buffers, shadows, slot, slots, results, inputs)
+    (; number, results = map(x -> part(x, slot), results), bytes)
 end
 
 @testset "the shared cases on the device form" begin
@@ -47,8 +46,6 @@ end
             @test run.number == 0
             @test all(((r, e),) -> e isa Reserved || r ≈ e, zip(run.results, results_of(expected)))
             @test run.bytes == 0
-            alone = device_run(p, arguments, expected; own = true)
-            @test alone.number == 0 && isequal(alone.results, run.results) && alone.bytes == 0
         end
         expected = interpret(p, first(case.arguments)...; externals = CASE_FUNCTIONS)
         for (arguments, site) in case.failures
@@ -60,7 +57,8 @@ end
 # One callee as a method of its own, against the same function on ordinary arrays.
 @noinline bytes_of(f::F, x, y) where {F} = @allocated f(x, y)
 @testset "expressions over arrays" begin
-    arena = D.Arena((zeros(200), zeros(Int, 20), zeros(Bool, 20)), zeros(Int, 4), 1, 1)
+    numbers = zeros(Int, 16)
+    arena = D.Arena((zeros(200), zeros(Int, 20), zeros(Bool, 20)), D.OwnCounters{false}(pointer(numbers), 4), 1, 1)
     into(x) = D.store_all!(D.allocate(arena, eltype(x), size(x)), x)
     a, b = [0.5, -1.0, 2.0], [1.5, 0.25, 3.0]
     x, y = into(a), into(b)
@@ -75,11 +73,29 @@ end
         bytes_of(f, x, y)
         @test bytes_of(f, x, y) == 0
     end
-    @test status(arena) == 0
+    @test status(arena) == 0 && numbers[1] == 0
+end
+
+@testset "arrays all slots share" begin
+    V = Vector{Float64}
+    # `x` is only read; `y` is read and then assigned, so each slot needs its own.
+    p = Procedure(:shared; inputs = [:x => V, :y => V, :a => Float64, :n => Int], outputs = (:y, :s, :x),
+        body = [Repeat(:n, [Call(:y, FunctionCallee(:step, (y, x, a) -> y .+ a .* x), (:y, :x, :a))]),
+            Call(:s, FunctionCallee(:total, (x, y) -> sum(2 .* x) + x[2] * y[1]), (:x, :y))])
+    x, y, a = [1.0, -2.0, 0.5], [0.0, 1.0, 2.0], [0.5, 2.0]
+    results = (zeros(3, 2), zeros(2), zeros(3, 2))
+    m = prepare_device(p, 2; storage = storage_needed(p, x, y, 0.5, 3))
+    @test launch!(m, fill(-1, 2), results, (Shared(x), Shared(y), a, 3)) == [0, 0]
+    for s in 1:2
+        e = interpret(p, x, y, a[s], 3)
+        @test results[1][:, s] ≈ e.y && results[2][s] ≈ e.s && results[3][:, s] == x
+    end
+    @test x == [1.0, -2.0, 0.5] && y == [0.0, 1.0, 2.0]
 end
 
 @testset "giving storage back" begin
-    arena = D.Arena((zeros(60), zeros(Int, 20), zeros(Bool, 4)), zeros(Int, 4), 1, 1)
+    numbers = zeros(Int, 16)
+    arena = D.Arena((zeros(60), zeros(Int, 20), zeros(Bool, 4)), D.OwnCounters{false}(pointer(numbers), 4), 1, 1)
     into(x) = D.store_all!(D.allocate(arena, eltype(x), size(x)), x)
     old = into([9.0, 8.0])
     top = D.mark(arena)
@@ -92,19 +108,82 @@ end
     @test D.mark(arena) == (9, 2, 0)
     # A second time nothing moves.
     @test D.compact(arena, top, kept) === kept
-    @test status(arena) == 0
+    @test status(arena) == 0 && numbers[1] == 0
 end
 
-@testset "a loop's storage does not grow with its passes" begin
-    leapfrog = PROCEDURE_CASES[findfirst(c -> c.procedure.name === :leapfrog, PROCEDURE_CASES)]
-    p = leapfrog.procedure
-    used(steps) = (a = ([0.3, -1.2, 0.7], [1.0, 0.5, -0.25], 0.1, steps);
-        device_run(p, a, interpret(p, a...; externals = CASE_FUNCTIONS)).used)
-    @test used(1) == used(7) == used(50)
-    a = ([0.3, -1.2, 0.7], [1.0, 0.5, -0.25], 0.1, 7)
-    # Too little storage is reported, by the number of the call that found none.
-    run = device_run(p, a, interpret(p, a...; externals = CASE_FUNCTIONS); entries = 14)
-    @test run.number > 0
+@testset "storage" begin
+    leapfrog = PROCEDURE_CASES[findfirst(c -> c.procedure.name === :leapfrog, PROCEDURE_CASES)].procedure
+    arguments(steps) = ([0.3, -1.2, 0.7], [1.0, 0.5, -0.25], 0.1, steps)
+    needed(steps) = storage_needed(leapfrog, arguments(steps)...; externals = DEVICE_FUNCTIONS)
+    # A loop's storage does not grow with its passes. The first pass needs less:
+    # it still reads the values from before the loop.
+    @test last(first(needed(1))) < last(first(needed(2)))
+    @test needed(2) == needed(7) == needed(50)
+    entries = last(only(filter(n -> first(n) === Float64, needed(7))))
+    run(entries) = device_run(leapfrog, arguments(7), interpret(leapfrog, arguments(7)...; externals = CASE_FUNCTIONS); entries)
+    @test run(entries).number == 0
+    # With one entry less a call finds no storage, and its number says which.
+    @test run(entries - 1).number > 0
+    # More than the first guess of the measurement.
+    long = (ones(3000), ones(3000), 0.1, 2)
+    @test storage_needed(leapfrog, long...; externals = DEVICE_FUNCTIONS)[1][2] > 9000
+end
+
+@testset "many slots at once" begin
+    leapfrog = PROCEDURE_CASES[findfirst(c -> c.procedure.name === :leapfrog, PROCEDURE_CASES)].procedure
+    slots = 5
+    q, p, steps = [sin(i * s) for i in 1:3, s in 1:slots], [cos(i + s) for i in 1:3, s in 1:slots], [3, 0, -1, 7, 1]
+    m = prepare_device(leapfrog, slots; externals = DEVICE_FUNCTIONS,
+        storage = storage_needed(leapfrog, q[:, 1], p[:, 1], 0.1, 7; externals = DEVICE_FUNCTIONS))
+    results = (fill(NaN, 3, slots), fill(NaN, 3, slots), fill(NaN, slots))
+    numbers = launch!(m, fill(-99, slots), results, (q, p, 0.1, steps))
+    for s in 1:slots
+        steps[s] < 0 && continue
+        e = interpret(leapfrog, q[:, s], p[:, s], 0.1, steps[s]; externals = CASE_FUNCTIONS)
+        @test numbers[s] == 0 && results[1][:, s] ≈ e.q && results[2][:, s] ≈ e.p && results[3][s] ≈ e.value
+    end
+    # The slot with a negative count fails alone and writes nothing.
+    @test error_sites(leapfrog)[numbers[3]] == Procedures.REPEAT_COUNT
+    @test all(isnan, results[1][:, 3]) && isnan(results[3][3])
+end
+
+@testset "calls between the kernels" begin
+    slope = External(:slope; inputs = (Vector{Float64},), outputs = (Float64, Vector{Float64}))
+    step(x, g, rate) = x .+ rate .* g
+    p = Procedure(:descent; inputs = [:x => Vector{Float64}, :rate => Float64, :steps => Int, :ok => Bool], outputs = (:x, :value, :far),
+        types = (; far = Bool),
+        body = [Call((:value, :g), slope, :x), Literal(:far, false),
+            Repeat(:steps, [Call(:x, FunctionCallee(:step, step), (:x, :g, :rate)), Check(:ok, ErrorSite(:argument, "not allowed")),
+                Call((:value, :g), slope, :x), Call(:far, FunctionCallee(:beyond, v -> v > 1.0), :value)])])
+    downhill(x) = (sum(abs2, x) / 2, -x)
+    slots = 5
+    x = [0.3 * sin(i * s) for i in 1:3, s in 1:slots]
+    x[:, 4] .*= 9
+    steps, allowed = [4, 1, 0, 7, 3], [true, true, true, true, false]
+    cut = cut_at(p, :slope)
+    asked = Int[]
+    function supply!((values, gradients), (positions,), waiting)
+        push!(asked, count(waiting))
+        values .= vec(sum(abs2, positions; dims = 1)) ./ 2
+        gradients .= .-positions
+    end
+    for c in (cut, Cut(update_in_place(cut.procedure), cut.callee, cut.phase, cut.request, cut.supplied, cut.carried, cut.inputs, cut.results, cut.result_names, cut.sites, cut.finished))
+        empty!(asked)
+        m = prepare_device(c, slots, downhill, x[:, 1], 0.5, 3, true)
+        numbers, results, before = fill(-9, slots), (zero(x), zeros(slots), fill(false, slots)), copy(x)
+        launch!(m, supply!, numbers, results, (x, 0.5, steps, allowed))
+        @test x == before
+        @test numbers[1:4] == zeros(4) && error_sites(c.procedure)[numbers[5]].message == "not allowed"
+        for s in 1:4
+            e = interpret(p, x[:, s], 0.5, steps[s], true; externals = (; slope = downhill))
+            @test results[1][:, s] ≈ e.x && results[2][s] ≈ e.value && results[3][s] == e.far
+        end
+        # As many calls as the slot with the most needs, and fewer slots at each.
+        @test issorted(asked; rev = true) && asked[1] == slots && length(asked) == 8
+        # Used again, it starts afresh.
+        again = map(zero, results)
+        @test launch!(m, supply!, numbers, again, (x, 0.5, steps, allowed))[1:4] == zeros(4) && all(s -> again[1][:, s] == results[1][:, s], 1:4)
+    end
 end
 
 end

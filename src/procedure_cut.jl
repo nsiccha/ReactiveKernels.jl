@@ -259,6 +259,13 @@ makes the call that was cut. `blank(T)` gives the value to pass, on the first
 entry, for a value of type `T` that the procedure keeps between entries.
 """
 function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
+    values = drive!(enter, c, supply, first_values(c, arguments, blank))
+    results = Tuple(values[n] for n in c.results)
+    length(results) == 1 ? only(results) : NamedTuple{Tuple(c.result_names)}(results)
+end
+
+# What a cut procedure takes on its first entry, by name.
+function first_values(c::Cut, arguments::Tuple, blank = blank_value)
     q = c.procedure
     length(arguments) == length(c.inputs) || throw(ArgumentError(
         "procedure `$(q.name)` continues a procedure of $(length(c.inputs)) arguments, not $(length(arguments))"))
@@ -267,13 +274,16 @@ function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
         haskey(values, n) || (values[n] = blank(type_of(q, n)))
     end
     values[c.phase] = 1
+    values
+end
+
+# Enter a cut procedure until it has finished, and make its calls between.
+function drive!(enter, c::Cut, supply, values::Dict{Symbol,Any})
+    q = c.procedure
     while true
         returned = enter((values[n] for n in q.inputs)...)
         foreach((n, v) -> values[n] = v, q.outputs, length(q.outputs) == 1 ? (returned,) : Tuple(returned))
-        if values[c.phase] == c.finished
-            results = Tuple(values[n] for n in c.results)
-            return length(results) == 1 ? only(results) : NamedTuple{Tuple(c.result_names)}(results)
-        end
+        values[c.phase] == c.finished && return values
         supplied = supply((values[n] for n in c.request)...)
         foreach((n, v) -> values[n] = v, c.supplied, length(c.supplied) == 1 ? (supplied,) : Tuple(supplied))
     end
