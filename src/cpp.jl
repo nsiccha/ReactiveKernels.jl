@@ -3420,8 +3420,8 @@ function _cpp_call(ctx, f, args)
         _cpp_error(ctx, "`rk_ode_bdf_tol` (FBDF) has no C++ translation yet; `rk_ode_rk45_tol` has one")
     elseif f isa Union{ScalarDerivativeRule,DerivativeRule}
         return _cpp_derivative_rule_call(ctx, f, args)
-    elseif f isa ADValueAndGradientKernel
-        return _cpp_value_and_gradient(ctx, f, args)
+    elseif f isa ADDerivativeKernel
+        return _cpp_derivative(ctx, f, args)
     end
     external = _cpp_external_call(ctx, f, args)
     external === nothing || return external

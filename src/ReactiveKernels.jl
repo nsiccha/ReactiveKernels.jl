@@ -91,6 +91,7 @@ include("ad_workers.jl")
 include("derivative_stability.jl")
 include("ad_accumulation.jl")
 include("ad_cost.jl")
+include("ad_derivative_kernels.jl")
 include("ad_value_and_gradient_kernel.jl")
 include("plate_reverse.jl")
 include("derivative_rules.jl")
@@ -184,7 +185,8 @@ export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
 export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan
 export partial_evaluation
 export prepare_ad, prepare_workers, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
-    ad_value_and_gradient_kernel
+    ad_value_and_gradient_kernel, ad_value_and_pushforward_kernel,
+    ad_value_and_jacobian_kernel, ad_value_and_pullback_kernel
 export ad_cost_profile, ADCostProfile, ADCostPart
 export ad_split_report
 export ad_derivative_report, ADDerivativeReport
