@@ -183,4 +183,33 @@ end
         want in (:eager, :copied, :whole) && @test sort!(unique(u.reads)) == 2:10
     end
 end
+
+# A cell's own array decides which method runs, and only one of them reads the
+# block. Reading an entry of `ys` could throw, whatever `--check-bounds` says,
+# but its type is known.
+block_score(block, y::Vector{Float64}) = sum(y)
+block_score(block, y::Float64) = sum(block) + y
+
+@kernel scored(u::AbstractVector{Float64}, spans::Vector{UnitRange{Int}},
+               ys::AbstractVector) = begin
+    terms = plate(spans, ys) do span, y
+        block = view(u, span)
+        block_score(block, y)
+    end
+    return terms
+end
+
+@testset "the type of a cell's array selects the method that is followed" begin
+    spec = plate_cell(scored, :terms; index = :t)
+    have, spans, u = (:u, :spans, :ys, :t), [1:3, 4:5], collect(1.0:6)
+    for (ys, expected) in (([[1.0, 2.0], [3.0]], [Int[], Int[]]), ([1.0, 2.0], [1:3, 4:5]))
+        q = prepare(spec; have, want = :terms_cell, bound = (; spans, ys))
+        for t in eachindex(spans)
+            tracked = Tracked(u, Int[])
+            @test q(tracked, t) == q(u, t)
+            @test sort!(unique(tracked.reads)) == expected[t]
+            @test partition_footprint(q, u, t).u == expected[t]
+        end
+    end
+end
 end

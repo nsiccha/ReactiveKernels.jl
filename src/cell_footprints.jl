@@ -217,6 +217,8 @@ end
 
 # Only use types guaranteed by the binding. In particular a row lowering's
 # rank estimates need not describe the actual argument's dispatch type.
+# Whether a bound array's read can be dropped is not asked: that depends on
+# `--check-bounds`, and the same footprint must come out either way.
 Base.@nospecializeinfer function _footprint_cell_types(@nospecialize(plate),
                                                        @nospecialize(values), emitter)
     _footprint_cell_types(plate, values, emitter.pushdowns.graph, emitter.runtime_recipes)
@@ -227,7 +229,8 @@ Base.@nospecializeinfer function _footprint_cell_types(@nospecialize(plate),
     bound = Dict(canon_id(g, only(r.outputs).id) => typeof(r.op.value)
                  for r in recipes if r.op isa _BoundConstant)
     inputs = Any[get(bound, canon_id(g, v.id), Any) for v in values]
-    _plate_lane_cell_types(plate.kernel.plan, typeof(plate).parameters[2], inputs)
+    _plate_lane_cell_types(plate.kernel.plan, typeof(plate).parameters[2], inputs;
+                           elide_read = false)
 end
 
 # A direct reshape or a helper whose only operation is returning that
@@ -250,11 +253,15 @@ function _footprint_reshape_op(r, slot, types, cid)
         !(_parentmodule(call.f) in (Core, Base)) || return nothing
     code = _cell_helper_code(typeof(call.f), Tuple(a.type for a in call.args))
     code === nothing && return nothing
-    length(code.code) == 2 || return nothing
-    stmt, ret = code.code
-    ret isa Core.ReturnNode && isdefined(ret, :val) && ret.val === Core.SSAValue(1) &&
-        Meta.isexpr(stmt, :call, length(call.args) + 1) &&
-        _pr_source_literal(first(stmt.args)) === Some(Base.reshape) &&
+    # Julia 1.12 and later look the callee up in a statement of its own.
+    at = length(code.code) - 1
+    at in (1, 2) || return nothing
+    stmt, ret = code.code[at], code.code[at + 1]
+    ret isa Core.ReturnNode && isdefined(ret, :val) && ret.val === Core.SSAValue(at) &&
+        Meta.isexpr(stmt, :call, length(call.args) + 1) || return nothing
+    callee = first(stmt.args)
+    at == 2 && (callee = callee === Core.SSAValue(1) ? first(code.code) : nothing)
+    _pr_source_literal(callee) === Some(Base.reshape) &&
         all(i -> stmt.args[i + 1] === Core.SlotNumber(i + 1), eachindex(call.args)) ||
         return nothing
     Base.reshape
