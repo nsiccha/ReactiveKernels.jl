@@ -12,9 +12,30 @@ import Enzyme
     total = sum(sum, cells; init = 0.0)
 end
 
+# Two reads of the same selection need a stored result. Its length
+# can change without changing the number of cells in the plate.
+@kernel shared_selection(q::Vector{Float64}, x::Vector{Vector{Float64}},
+                         ids::Vector{Vector{Int}}) = begin
+    cells = plate(x, ids) do row, I
+        y = q[1] .+ q[2] .* row
+        selected = y[I]
+        selected .* selected
+    end
+    total = sum(sum, cells; init = 0.0)
+end
+
 @kernel slices(q::Vector{Float64}, grid::Matrix{Int}, ids::Vector{Int}) = begin
     products = q .* transpose(q)
     a = products[grid]
+    b = products[ids]
+    shifted = a .+ 0.1
+    centered = b .- 0.1
+    total = sum(abs2, shifted) + sum(centered)
+end
+
+@kernel slice_rows(q::Vector{Float64}, ids::Vector{Int}) = begin
+    products = q .* transpose(q)
+    a = products[ids, :]
     b = products[ids]
     shifted = a .+ 0.1
     centered = b .- 0.1
@@ -72,6 +93,16 @@ function check_calls(native, cached, ordinary, buffered, args)
 end
 
 nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 0
+function check_bound(ad, ordinary, args)
+    q = first(args)
+    g, ref = similar(q), similar(q)
+    expected = first(ad_value_and_gradient!(ordinary, ref, args...))
+    @test first(ad_value_and_gradient!(ad, g, q)) ≈ expected
+    @test g ≈ ref
+    @test (@allocated ad_value_and_gradient!(ad, g, q)) == 0
+    @test g ≈ ref
+end
+
 function check(spec, have, examples)
     args = first(examples)
     native = prepare(spec; have, want = :total, audit...)
@@ -92,6 +123,8 @@ function check(spec, have, examples)
     @test nodes(code_expr(small)) == nodes(code_expr(large))
     @test small(first(args)) ≈ native(args...)
     @test large(first(last(examples))) ≈ native(last(examples)...)
+    ad = prepare_ad(small, backend, first(args); active = :q, audit...)
+    check_bound(ad, ordinary, args)
 end
 
 @testset "selections, nested broadcasts, reshape readers and ragged concatenation" begin
@@ -100,14 +133,17 @@ end
     ids = [[1, 4], [5, 4, 1], Int[], [1, 2, 3, 2]]
     changed = [[4, 1, 1], Int[], [4, 5, 4, 6], [1]]
     rows = [x[1:3], x[2:4], x[3:5]]
-    check(selection, (:q, :x, :ids),
-          [(q, fill(x, 4), ids), (-q, fill(reverse(x), 4), changed),
-           (q, Vector{Float64}[], Vector{Int}[]),
-           (q, fill(x, 32), repeat(ids, 8))])
+    for spec in (selection, shared_selection)
+        check(spec, (:q, :x, :ids),
+              [(q, fill(x, 4), ids), (-q, fill(reverse(x), 4), changed),
+               (q, Vector{Float64}[], Vector{Int}[]),
+               (q, fill(x, 32), repeat(ids, 8))])
+    end
     grid = [1 3; 3 4]
     check(slices, (:q, :grid, :ids),
           [(q, grid, [1, 1, 2]), (x, zeros(Int, 2, 0), Int[]),
            (x, repeat(grid, 4, 3), repeat([3, 1], 9))])
+    check(slice_rows, (:q, :ids), [(q, [1, 1, 3]), (q, Int[]), (repeat(q, 2), [2, 2, 4, 7])])
     check(differences, (:q, :rows),
           [(q, rows), (x, Vector{Float64}[]), (-q, repeat(rows, 10))])
     check(weights, (:q, :w, :n),

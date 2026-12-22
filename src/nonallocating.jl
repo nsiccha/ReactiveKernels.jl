@@ -61,8 +61,8 @@ struct _MaterializeStep end
 # reads a range gather can read each array at the destination's own index
 # when none of the operands are extruded. The vector softplus relies on
 # vectorization of its broadcast loop (`_vector_safe_broadcast`).
-# Base's loop chooses each operand's index
-# cell by cell (`Base.Broadcast.Extruded`), and over a view, a nonallocating
+# Base's loop chooses each operand's index cell by cell
+# (`Base.Broadcast.Extruded`), and over a view, a nonallocating
 # program's parameter, it stays scalar code: the vector softplus over a
 # 1000-element view took 18 ns a cell there and 2.4 ns here, over the vector
 # itself 3.1 ns there (Julia 1.13.1, znver5; todo 1l11ff9). In a nested
@@ -3943,13 +3943,17 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
         return Any[stmt]
     end
     # Inlining a reader of a composed array can leave the entire right
-    # hand side as A[rows]. Give that selection the same gather destination
-    # as a selection inside a call, including when it is the cell's result.
+    # hand side as A[rows] or A[rows, :]. Give an integer index array the
+    # same destination as inside a call. A scalar row A[i, :] retains its
+    # own read-only or copying choice.
     if stmt.args[2].head === :ref
-        source = first(stmt.args[2].args)
+        args = stmt.args[2].args
+        source = first(args)
         source isa Symbol && source in prog.composed || return Any[stmt]
         T = get(types, source, Any)
         T isa Type && T <: Union{_CellArray,Array} || return Any[stmt]
+        any(i -> i isa Symbol && get(types, i, Any) isa Type{<:Array{<:Base.BitInteger}},
+            @view args[2:end]) || return Any[stmt]
         return _nonalloc_composed_reader!(prog, types, stmt)
     end
     stmt.args[2].head === :call || return Any[stmt]
@@ -4037,6 +4041,11 @@ function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
     append!(prog.ops, ctx.ops)
     append!(prog.caches, ctx.caches)
     types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), d[2])
+    # Leave the gather next to its reader, without an extra alias.
+    if rhs.head === :ref && !isempty(ctx.stmts) && _assignment_symbol(last(ctx.stmts)) === d[1]
+        last(ctx.stmts).args[1] = lhs
+        return ctx.stmts
+    end
     push!(ctx.stmts, Expr(:(=), lhs, d[1]))
     ctx.stmts
 end
@@ -5219,7 +5228,7 @@ function _nonalloc_linear_leaf(prog, arg, types, definitions, constants)
     _nonalloc_linear_type(_nonalloc_static_type(arg, types, definitions, constants, prog.ops))
 end
 
-# Only a direct operand of these numeric readers can lose its vec header.
+# Only a direct operand of these numeric readers can lose its dense array.
 # Keep ordinary vectors at user dispatch boundaries, in lazy broadcasts that
 # can escape, and anywhere the vector itself could be observed or mutated.
 function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants)
@@ -5356,12 +5365,17 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
         name, rhs = st.args
-        # A named reshape or vec can also be the operand. Its assignment
+        # A named gather, reshape or vec can also be the operand. Its assignment
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
-        if Meta.isexpr(rhs, :call) && length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
-                counts[name] == 2 && _nonalloc_callee(first(rhs.args), prog.ops) isa
-                    Union{typeof(vec),typeof(reshape)}
+        step = _nonalloc_step_index(rhs, length(prog.ops))
+        gather = step !== nothing && prog.ops[step] === _GatherStep() &&
+            length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
+            get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
+            get(types, rhs.args[5], Any) === Vector{Int}
+        if counts[name] == 2 && (gather || Meta.isexpr(rhs, :call) &&
+                length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
+                _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)})
             outer = _nonalloc_next_call(body.args, i)
             if Meta.isexpr(outer, :call, 4) && _sweep_broadcasted(outer.args[4])
                 bc = outer.args[4]
@@ -5371,9 +5385,16 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 reader = outer
             end
         end
+        # A single arithmetic broadcast can read the checked indices
+        # itself. Avoid an intermediate array and its reverse pass.
+        if gather && _sweep_broadcasted(reader) &&
+                _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants)
+            st.args[2] = Expr(:call, GlobalRef(@__MODULE__, :_IndexGather), rhs.args[4], rhs.args[5])
+            prog.caches[step] = nothing
+            continue
+        end
         updated = rewrite(rhs, reader, outer, name)
         updated === rhs || (body.args[i] = Expr(:(=), name, updated))
-        step = _nonalloc_step_index(rhs, length(prog.ops))
         if step !== nothing
             owners[name] = step
         elseif rhs isa Symbol && haskey(owners, rhs)
