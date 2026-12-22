@@ -32,7 +32,7 @@ are recorded in the git history only.
   inside such a loop are mapped too. Running totals, recurrences and other
   dependent loops keep their order, and the module still reports the first
   failed check in the loop's order. See
-  [Loops with independent steps](docs/src/jax-array-loops.md#loops-with-independent-steps).
+  [Loops with independent steps](docs/src/jax-independent-loops.md).
 - On a CPU, steps that contain a loop of their own run one after another, and
   only the inner loops are mapped. A mapped loop can need more memory than the
   loop did, because it holds the intermediate values of all steps at once.

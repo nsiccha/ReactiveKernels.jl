@@ -64,63 +64,8 @@ the column count against the length of `w` and returns one value per row.
 ## Loops with independent steps
 
 A `for` loop that only fills its own entries of new arrays becomes one
-`jax.vmap` over its steps, so a GPU computes them in parallel. Since 0.2.247
-this holds for a loop over an array's length as well as for a padded row's:
-
-```julia
-function draws(seed, n, m)
-    normals = zeros(m, n)
-    heads = fill(false, m, n)
-    for j in 1:n
-        key = random_fold(seed, j)
-        for i in 1:m
-            normals[i, j] = random_normal(key, i - 1)
-            heads[i, j] = random_bool(key, m + i)
-        end
-    end
-    normals, heads
-end
-```
-
-Here both loops are mapped, the inner ones within a step of the outer one. The
-emitted module is the same for every length.
-
-The emitter maps a loop when it can prove all of the following:
-
-- The loop runs over `1:n`, `eachindex(x)` or `enumerate(x)`, from the first
-  entry to the last of the axis it writes. The array's allocation must show
-  that length: `n`, `length(x)` or `size(out, 2)`, for example.
-- Every array it writes is a new vector or matrix of numbers or `Bool`, from
-  `zeros`, `ones`, `fill`, `similar` or `Array{T}(undef, ...)`. Nothing has
-  read or shared the array before the loop.
-- Each write has the loop variable in the same position of that array, such
-  as `out[i]`, `out[i, 2]` or `out[k, i]`. Several writes and writes under an
-  `if` are fine. Entries that no step writes keep their initial values.
-- The loop does not read those arrays, except for their size. It carries no
-  other variable from one step to the next, and has no `break` or `return`.
-
-Any other loop keeps its order, one step after another. That includes a
-running total, a recurrence such as `out[i] = out[i - 1] + x[i]`, a write
-through an index vector, and an array that a caller passes in.
-
-A step may fail a runtime check, such as `sqrt` of a negative number. The
-module still reports the failure that the loop would meet first. If the steps
-have several different checks of values, and one of them is inside a branch or
-a helper function, a loop over an array's length keeps its order. One example
-is a loop that calls `random_gamma`. Use `random_gammas` there. A loop over a
-padded row is mapped even so, because its plate checks all cells together.
-
-On a CPU, the steps of a mapped loop over an array's length run one after
-another if a step contains a mapped loop or a loop whose number of steps
-depends on data, such as a `while` loop or an ODE solve. The inner loops stay
-mapped. The module decides this from `jax.default_backend()` when JAX traces
-it. Side by side, such a `while` loop would repeat for every step until the
-last one has finished, which took up to 11 times as long on one core. On a GPU
-these loops are mapped too, and all measured cases ran at least 10 times
-faster than in order.
-
-Inside a plate over ragged vectors, padding repeats the last valid step
-without writing, and an empty row takes no steps.
+`jax.vmap` over its steps. [Loops with independent steps](jax-independent-loops.md)
+lists what the emitter has to prove, and where such loops still run in order.
 
 ## Random fills
 
