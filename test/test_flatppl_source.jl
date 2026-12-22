@@ -1443,3 +1443,68 @@ end
 end
 
 end
+
+module FlatPPLVectorLiteralTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel scales(phi, r, v1, v2) = begin
+    y = Float64[1.0, 0.5 * sqrt(phi[1] * r / v1), 0.5 * sqrt(phi[2] * r / v2)]
+end
+@kernel inferred(phi, r, v1, v2) = begin
+    y = [1.0, 0.5 * sqrt(phi[1] * r / v1), 0.5 * sqrt(phi[2] * r / v2)]
+end
+@kernel standardize(a, b, x) = y = x ./ Core.Float64[a, b]
+@kernel pick(a, b, i) = y = Float64[a, b, a][i]
+@kernel one_real(a) = y = Float64[a]
+@kernel one_index(a) = y = [a]
+@kernel lookup(Float64, i) = y = Float64[i]
+@kernel nested(a, b) = y = [a, b]
+@kernel perrow(z) = begin
+    y = plate(z) do a
+        [a, a]
+    end
+end
+
+emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:f)
+
+@testset "Computed entries in a real vector literal" begin
+    args = (; phi=[0.3, 0.7], r=0.61, v1=0.33, v2=0.25)
+    typed = emit(scales, args)
+    @test typed.dims == (3,)
+    @test typed.inputs == [:phi, :r, :v1, :v2]
+    @test typed.constants == ["f_c1"=>1.0, "f_c2"=>0.5, "f_c3"=>0.5]
+    @test endswith(typed.text, "[bound.f_c1, (bound.f_c2 * sqrt(((port1[1] * port2) / port3))), " *
+                              "(bound.f_c3 * sqrt(((port1[2] * port2) / port4)))]")
+    for spec in (scales, inferred)
+        for d in (args, (; phi=[0.6, 0.4], r=0.28, v1=1.5, v2=0.83))
+            src = emit(spec, d)
+            @test src.text == typed.text
+            @test src.constants == typed.constants
+            expected = [1.0; 0.5 .* sqrt.(d.phi .* d.r ./ [d.v1, d.v2])]
+            @test RK.prepare(spec; want=:y)(values(d)...) == expected
+        end
+        @test_throws "index outside" emit(spec, (; args..., phi=[1.0]))
+    end
+    @test endswith(emit(standardize, (a=1.0,b=2.0,x=[0.1,-0.5])).text,
+                   "(port3 ./ [port1, port2])")
+    @test_throws "unequal vector lengths" emit(standardize, (a=1.0,b=2.0,x=ones(3)))
+    @test endswith(emit(one_real, (a=1.5,)).text, "[port1]")
+    @test endswith(emit(one_index, (a=2,)).text, "[port1]")
+    @test endswith(emit(lookup, (Float64=[1.0,3.0],i=2)).text, "port1[port2]")
+    short = emit(pick, (a=-0.5,b=0.7,i=[3,2,1,1]))
+    @test endswith(short.text, "[port1, port2, port1][port3]")
+    @test short.dims == (4,)
+    long = emit(pick, (a=0.8,b=-0.2,i=repeat([1,3,2], 200)))
+    @test long.dims == (600,)
+    @test long.text == short.text
+    @test_throws "index outside" emit(pick, (a=1.0,b=2.0,i=[4]))
+    @test_throws ArgumentError emit(nested, (a=[1.0],b=[2.0]))
+    @test_throws ArgumentError emit(nested, (a=1.0,b=2))
+    @test_throws ArgumentError emit(one_real, (a=2,))
+    @test_throws ArgumentError emit(perrow, (z=[1.0,2.0],))
+end
+
+end
