@@ -151,9 +151,13 @@ def loop_bodies(jaxpr):
                 if hasattr(part, "jaxpr") or hasattr(part, "eqns"):
                     bodies.extend(loop_bodies(part))
     return bodies
-traces = [jax.make_jaxpr(matrix.score)(0.4, np.ones(n)) for n in (3, 70)]
-assert [loop_bodies(trace) for trace in traces] == [[], []], traces
-assert len(traces[0].jaxpr.eqns) == len(traces[1].jaxpr.eqns), traces
+# On a CPU the columns are computed in order, each column's rows side by side.
+backend = jax.default_backend
+for jax.default_backend, loops in ((lambda: "cpu", ["scan"]), (lambda: "gpu", [])):
+    traces = [jax.make_jaxpr(matrix.score)(0.4, np.ones(n)) for n in (3, 70)]
+    assert [loop_bodies(trace) for trace in traces] == [loops, loops], traces
+    assert len(traces[0].jaxpr.eqns) == len(traces[1].jaxpr.eqns), traces
+jax.default_backend = backend
 for k, n in enumerate((0, 1, 3, 7)):
     x = np.arange(1., n + 1)
     saved = x.copy()
