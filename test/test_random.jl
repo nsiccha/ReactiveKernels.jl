@@ -183,7 +183,9 @@ end
 end
 
 @testset "Normal quantile, Bool and vector fills" begin
-    quantile = ReactiveKernels._random_normal_quantile
+    # The quantile reads a uniform by its nearer end of (0, 1), as
+    # `_random_signed_uniform` returns it.
+    quantile(u) = ReactiveKernels._random_normal_quantile(u < 0.5 ? u : u - 1.0)
     # SpecialFunctions' inverse complementary error function as the reference,
     # across both regions, their boundary (0.075, 0.925) and the extreme draws.
     reference(p) = -sqrt(2.0) * erfcinv(2.0 * p)
@@ -494,9 +496,6 @@ close_normal(emitted, key, counter) = isapprox(emitted, random_normal(key, count
 @testset "jax_source draws the native numbers" begin
     fold_src = jax_source(random_fold_kernel; have = (:key, :data), want = :folded)
     @test occursin("threefry_2x32", string(fold_src))
-    # 64-bit keys need JAX's x64 mode, which a Float32 module leaves off.
-    @test_throws JAXEmissionError jax_source(random_draw_kernel; have = (:key, :counter), want = :u,
-                                             float_type = Float32)
     # A JAX array's length is static: a fill counted by a runtime integer has none.
     @test_throws JAXEmissionError jax_source(random_tapes; have = (:seed, :start, :count), want = :normals_a)
     @test_throws JAXEmissionError jax_source(random_gamma_count; have = (:seed, :start, :count, :shape),

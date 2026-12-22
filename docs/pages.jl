@@ -31,6 +31,7 @@ const SITE_PAGES = [
         "C++ categorical columns" => "cpp-categorical.md",
         "C++ ODE solves" => "cpp-ode.md",
         "Random draws" => "random.md",
+        "Random draws in 32 bits" => "jax-random.md",
         "FlatPPL source" => "flatppl.md",
         "FlatPPL vectors per cell" => "flatppl-cells.md",
         "JAX source" => "jax.md",
