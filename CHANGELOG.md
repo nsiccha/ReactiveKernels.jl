@@ -34,8 +34,13 @@ are recorded in the git history only.
   with several patches. Sums over `1:n` or `1:min(n, m)` of such reads
   translate too. A scan that computes positions this way carries its whole
   path, so its work grows with the square of the number of steps.
+- A kernel can take a Julia function as an input, such as an infection rule
+  `f(pressure, left, t)`. RK translates its body where the kernel calls it, so
+  the source belongs to that function, and leaves it out of `src.inputs`. A
+  function that holds captured values is refused. Use `compile_helper` for it.
 - Arms also accept `isinf`, `isnan`, `isfinite`, `isodd`, `iseven`, integer
-  arithmetic, chained comparisons, tuples and sums over `1:n`.
+  arithmetic, an integer times a real, chained comparisons, tuples and sums
+  over `1:n`.
   `permutedims(matrix)` translates.
 - An integer that a scan carries no longer keeps the range of its seed.
   `x[k]` with such a carry `k` was accepted and could read outside `x`. It is

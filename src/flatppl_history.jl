@@ -201,9 +201,9 @@ function history_scan!(ctx, op, step, args)
     seed isa Term && seed.n === nothing && seed.element in (Int, Float64) ||
         unsupported("history= needs a scalar carry")
     shared = RK._scan_shared_parameters(op)
-    iterated = setdiff(2:length(args)-1, shared)
+    iterated = [j for j in 2:length(args)-1 if !(j in shared || args[j] isa Function)]
     isempty(iterated) && unsupported("history= needs a step axis")
-    all(j -> args[j] isa MatrixTerm && j in shared ||
+    all(j -> args[j] isa Function || args[j] isa MatrixTerm && j in shared ||
              args[j] isa Term && !args[j].mapped && args[j].element in (Int, Float64), eachindex(args)) &&
         all(j -> args[j].n !== nothing, iterated) ||
         unsupported("history= needs real or integer sequences")
@@ -217,7 +217,10 @@ function history_scan!(ctx, op, step, args)
     columns = ["seed = $prefix"]
     for j in 2:length(args)-1
         a = args[j]
-        if a isa MatrixTerm
+        if a isa Function
+            push!(params, a)
+            continue
+        elseif a isa MatrixTerm
             push!(params, MatrixTerm("data.arg$j", a.rows, a.cols, a.julia_type, nothing))
         elseif j in shared
             formal = formal_arg(ctx, inner, a, "data.arg$j")

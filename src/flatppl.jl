@@ -93,6 +93,9 @@ function input(code, data::Vector{Vector{Float64}})
     Term(code, Vector{Float64}, length(data))
 end
 input(code, data) = unsupported("unsupported $(typeof(data)) input for $code")
+# FlatPPL has no function values. A function stays itself, and each call of it
+# is translated from its body, as for a helper that the kernel names.
+input(code, f::Function) = f
 
 struct MatrixTerm
     code::String
@@ -314,7 +317,9 @@ function helper_source(f, types)
         # Resolve their selected method just like any other package's.
         f isa Function && Base.issingletontype(typeof(f)) &&
             !RK._julia_own_module(parentmodule(typeof(f))) ||
-            unsupported("no recorded source for $f")
+            unsupported(f isa Function && !Base.issingletontype(typeof(f)) ?
+                "the function $f holds captured values. Make them inputs or use compile_helper" :
+                "no recorded source for $f")
         source = RK._lowered_source(f, types)
         source isa String && unsupported(source)
         source === nothing && unsupported("no source for $f")
@@ -324,6 +329,7 @@ function helper_source(f, types)
 end
 
 argument_type(x::MatrixTerm) = x.julia_type
+argument_type(f::Function) = typeof(f)
 function argument_type(x::Term)
     isconcretetype(x.julia_type) || unsupported("unknown helper argument type")
     x.julia_type
@@ -608,6 +614,11 @@ function call!(ctx, f, args; broadcast=false)
         (x.mapped || x.n === nothing) && unsupported("scalar axis")
         f === length && return Term("lengthof($x)", Int, nothing, (x.n, x.n))
         return Term("indicesof($x)", Int, x.n, (1, x.n), false, Base.OneTo{Int})
+    end
+    # A helper can take a function and call it. Julia's own functions cannot.
+    if !broadcast && any(x -> x isa Function, args) && all(x -> x isa Union{Term,Function}, args) &&
+       !RK._julia_own_module(parentmodule(typeof(f)))
+        return helper!(ctx, f, args)
     end
     all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f")
     if !broadcast && any(x -> x.n !== nothing && !x.mapped, args)
@@ -922,11 +933,17 @@ function branch_call!(ctx, f, args, active)
         return mapped(scalar!(ctx, f, args), true)
     end
     any(x -> x.element === Float64, args) && (args = map(real_literal, args))
-    all(x -> x.element === Float64, args) || unsupported("lazy branch: non-real arithmetic in $f($(join(args, ", ")))")
+    # An integer may scale a real, as in 0.1 * t. scalar! promotes the result.
+    mixed = f in (+, *, /) || f === RK._native_mul
+    any(x -> x.element === Float64, args) &&
+        all(x -> x.element === Float64 || mixed && x.element === Int, args) ||
+        unsupported("lazy branch: non-real arithmetic in $f($(join(args, ", ")))")
     if f === (*) || f === RK._native_mul || f === (/) ||
        any(op -> op === f, (exp, RK._native_exp, expm1, tanh, sin, cos, abs, sqrt, log, min, max, sign))
         if active !== nothing
-            args = map(x -> selection(active, x, Term("1.0", Float64)), args)
+            args = map(args) do x
+                x.element === Float64 ? selection(active, x, Term("1.0", Float64)) : guarded_index(x, active)
+            end
         end
     elseif !(f === (+) || f === (-) || (f === float && length(args) == 1))
         unsupported("lazy branch: unsupported call to $f")
@@ -1258,10 +1275,10 @@ end
 
 function scan!(ctx, op, step, args)
     RK._scan_has_history(op) && return history_scan!(ctx, op, step, args)
-    all(x -> x isa Term, Iterators.drop(args, 1)) ||
+    all(x -> x isa Union{Term,Function}, Iterators.drop(args, 1)) ||
         unsupported("scan needs vector sequences and scalar or vector captures")
     shared = RK._scan_shared_parameters(op)
-    iterated = setdiff(2:length(args), shared)
+    iterated = [j for j in 2:length(args) if !(j in shared || args[j] isa Function)]
     isempty(iterated) && unsupported("scan needs a sequence")
     all(j -> args[j] isa Term && args[j].n !== nothing &&
              args[j].element in (Float64, Int) && !args[j].mapped, iterated) ||
@@ -1283,14 +1300,14 @@ function scan!(ctx, op, step, args)
     # A FlatPPL scan consumes one axis. Multiple series share an index
     # and keep the original arrays in the context, in argument order.
     indexed = length(iterated) > 1
-    columns = indexed ? (2:length(args)) : shared
+    columns = filter(j -> !(args[j] isa Function), indexed ? (2:length(args)) : shared)
     series = indexed ? "indicesof($xs)" : xs.code
     inner = local_context(ctx)
     params = Any[firstarg]
     for j in 2:length(args)
         a = args[j]
         item = indexed ? "ctx.arg$j[item]" : "item"
-        push!(params, j in shared ? formal_arg(ctx, inner, a, "ctx.arg$j") :
+        push!(params, a isa Function ? a : j in shared ? formal_arg(ctx, inner, a, "ctx.arg$j") :
                                    step_arg(ctx, inner, a, item))
     end
     state, output = body!(inner, step, params)
@@ -1369,7 +1386,7 @@ function project_rows!(ctx, rows)
 end
 
 function scan_plate!(ctx, body, args, shared)
-    iterated = setdiff(eachindex(args), shared)
+    iterated = [j for j in eachindex(args) if !(j in shared || args[j] isa Function)]
     all(j -> args[j] isa Union{CellSeries,CellInput{Vector{Int}}} ||
              (args[j] isa Term && args[j].n !== nothing), iterated) || unsupported("scan plate needs vector operands")
     n = axis(args[iterated])
@@ -1378,7 +1395,8 @@ function scan_plate!(ctx, body, args, shared)
     cell = (; parent=ctx, shared=IdDict{Term,Term}(), actual, ranges=IdDict{Term,Tuple{Int,Term}}())
     inner = merge(local_context(ctx), (; cell))
     params = map(enumerate(args)) do (j, x)
-        name = "arg$j"
+        x isa Function && return x
+        name = "arg$(length(actual)+1)"
         if x isa CellInput{Vector{Int}} && !x.mapped && !(j in shared)
             blocks, width = uniform_blocks(x, length.(x.data))
             push!(actual, blocks)
@@ -1466,6 +1484,7 @@ function recipe!(ctx, r, args)
                 packed && return mapped(x.packed.values, true)
                 return Term(x.code, Float64, x.rows * x.cols, nothing, true, x.julia_type)
             end
+            x isa Function && return x
             x isa Term || unsupported("non-vector plate argument")
             x.mapped && unsupported("nested plate")
             mapped(x, !(j in shared))
@@ -1501,7 +1520,7 @@ end
 # column represents one scalar in this call, including at a plate of
 # length one. Package shape checks still require the original input.
 contract_type(x::Term) = x.mapped ? x.element : argument_type(x)
-contract_type(x::MatrixTerm) = argument_type(x)
+contract_type(x::Union{MatrixTerm,Function}) = argument_type(x)
 contract_type(x::Tuple) = Tuple{map(contract_type, x)...}
 contract_type(x::BlockRanges) = typeof(x.ranges)
 contract_type(x) = unsupported("unknown operand in an authored argument check")
@@ -1516,7 +1535,7 @@ function keeps_value(S, T)
     Array{eltype(S),ndims(S)} <: T || eltype(S) <: Integer && Array{Float64,ndims(S)} <: T
 end
 has_contract_type(x::Term) = x.mapped || isconcretetype(x.julia_type)
-has_contract_type(::Union{MatrixTerm,BlockRanges}) = true
+has_contract_type(::Union{MatrixTerm,BlockRanges,Function}) = true
 has_contract_type(x::Tuple) = all(has_contract_type, x)
 has_contract_type(x) = false
 check_contract(f, args) = check_contract_types(f, map(contract_type, args))
@@ -1607,10 +1626,10 @@ function emit(plan::RK.Plan, inputs, name)
            offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}(),
            emitted=Dict{Symbol,String}())
     have, bound, checks = bind_inputs(plan, inputs)
-    names = Symbol[v.name for v in have]
-    params = map(enumerate(names)) do (j, port)
-        x = inputs[port]
-        param = input("port$j", x)
+    names = Symbol[v.name for v in have if !(inputs[v.name] isa Function)]
+    params = map(have) do v
+        x = inputs[v.name]
+        param = input("port$(something(findfirst(==(v.name), names), v.name))", x)
         x isa Vector{Int} && (ctx.indices[param] = x)
         x isa Bool && know!(ctx, param, x)
         x isa Vector{Vector{Float64}} && (ctx.lengths[param] = length.(x))
@@ -1634,7 +1653,8 @@ function emit(plan::RK.Plan, inputs, name)
         unsupported("expected one numeric result")
     end
     # FlatPPL has value bindings instead of zero-argument functions.
-    lhs = isempty(params) ? name : "$name($(join(params, ", ")))"
+    formals = filter(x -> !(x isa Function), params)
+    lhs = isempty(formals) ? name : "$name($(join(formals, ", ")))"
     push!(ctx.definitions, "$lhs = $result")
     RK.FlatPPLSource(name, names, join(ctx.definitions, "\n"), ctx.constants, dims)
 end
@@ -1678,6 +1698,8 @@ Only inputs read by a recipe or result appear in `src.inputs`, in plan
 order. Calling the result on a named tuple or dictionary of trusted
 FlatPPL expressions formats the corresponding call, or the bare binding
 name when no value inputs remain.
+A Julia function supplied as an input is translated where the kernel calls
+it and is not listed in `src.inputs`. The text then belongs to that function.
 
 For example, with inputs `(:x, :group)` in that order, the call
 `src((group="bound.group", x="point.x"))` returns the expression
@@ -1709,6 +1731,7 @@ Shared scalar and vector captures stay available to each step.
 A standalone scan with `history=past` accepts a nonempty `Float64` vector
 prefix, a scalar carry and one real output. Use a one-based step index
 and a lag within the prefix, or sum weighted lags over available outputs.
+Any other position must be proven to lie in the prefix or an earlier output.
 Nested calls retain their argument type checks.
 For a per-cell sum or length, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may apply pointwise operations
@@ -1720,7 +1743,9 @@ column with `flatppl_segments` too. Every index cell must be nonempty.
 A vector result from each such cell is concatenated in cell order.
 Inlined child calls retain their local bindings. Scalar guards such as
 `x <= 0 ? -Inf : log(x)` can select between real arithmetic expressions.
-RK protects inputs to the unused calculation before evaluating it.
+RK protects inputs to the unused calculation before evaluating it. An arm
+can read an array when the bound integers prove its position wherever the
+arm can be selected.
 An arm can call another kernel or a Julia helper, which is inlined with
 its argument type checks, or assign local names once before its value.
 Supply valid arguments on the selected path. Guarded array reads, package

@@ -69,13 +69,14 @@ function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
 
     # Pass shared arrays intact and each mapped scalar separately. The
     # accumulator starts at init so that the additions keep Julia's order.
-    vars = sort!([s for s in keys(env) if RK._kernel_mentions_any(term, Set([s]))])
+    vars = sort!([s for s in keys(env) if RK._kernel_mentions_any(term, Set([s])) && !(env[s] isa Function)])
     args = [env[s] for s in vars]
     all(x -> x isa MatrixTerm || x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
     moving(x) = x isa Term && x.mapped
     n = axis(x for x in (start, args...) if moving(x))
     inner = local_context(ctx)
-    localenv = Dict{Symbol,Any}(counter => Term("i", Int, nothing, ids.bounds))
+    localenv = Dict{Symbol,Any}(s => f for (s, f) in env if f isa Function)
+    localenv[counter] = Term("i", Int, nothing, ids.bounds)
     fields = String[]
     for (j,s) in enumerate(vars)
         x = args[j]

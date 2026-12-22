@@ -111,12 +111,12 @@ end
 # reading only one of them has just that operand's shape, so repeat the
 # result over the axes of all of them.
 function grid_plate!(ctx, r, args, shared)
-    iterated = [x for (j, x) in enumerate(args) if !(j in shared)]
+    iterated = [x for (j, x) in enumerate(args) if !(j in shared || x isa Function)]
     all(is_real_grid, iterated) || unsupported("matrix plate requires real vectors or matrices")
     rows, cols = grid_shape(iterated)
     n = rows * cols
     cell = map(enumerate(args)) do (j, x)
-        (j in shared || x isa Term && x.n === nothing) && return x
+        (j in shared || x isa Function || x isa Term && x.n === nothing) && return x
         Term(grid_code(x), Float64, n, nothing, true)
     end
     y = only(body!(ctx, RK.plate_body(r), cell))

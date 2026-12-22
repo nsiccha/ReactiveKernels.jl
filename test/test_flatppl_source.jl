@@ -1939,6 +1939,7 @@ end
 @kernel signs(x) = y = sign.(x)
 @kernel bounded(x) = y = x > 0 ? min(x, log_max()) / log_max() : 0.0
 @kernel integer_arm(x, k) = y = x > 0 ? k * x : x
+@kernel integer_offset(x, k) = y = x > 0 ? x - k : x
 
 emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
 
@@ -2066,8 +2067,9 @@ end
         "ifelse((0 <= x) && !(x <= 0), 1.0, x * 0.0))\n" *
         "kernel(port1) = kernel_sign1.(port1)"
     @test endswith(emit(signed, (; x=-2.0)).text, "port1, 1.0)))")
-    # Only a literal is known to convert exactly.
-    @test_throws "lazy branch: non-real arithmetic" emit(integer_arm, (x=0.5, k=2))
+    # An integer input stays an integer beside a real, as outside of an arm.
+    @test occursin("port2, 1) * ifelse(", emit(integer_arm, (x=0.5, k=2)).text)
+    @test_throws "lazy branch: non-real arithmetic" emit(integer_offset, (x=0.5, k=2))
 end
 
 @testset "Locals of an arm stay inside it" begin
@@ -2405,6 +2407,117 @@ end
     @test emit(row_major, (; M)).dims == (6,)
     # A quotient of two sizes has no sign to correct and keeps a fixed shape.
     @test endswith(emit(by_size, (; x=ones(6), M)).text, "port1[div(lengthof(port1), sizeof(port2)[2])]")
+end
+
+end
+
+module FlatPPLFunctionInputTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel direct(x, f) = y = f(x)
+@kernel dotted(x, f) = y = f.(x)
+@kernel only_function(f) = y = f(2.0)
+@kernel typed(x::Float64, f::Function) = y = f(x)
+@kernel cells(x, i, f) = begin
+    y = plate(x, i) do a, k
+        k > 0 ? f(a, k) : 0.0
+    end
+end
+@kernel grid(x, z, f) = begin
+    y = plate(x, reshape(z, 1, :)) do a, b
+        f(a, b)
+    end
+end
+@kernel terms(x, k, f) = begin
+    y = plate(k) do j
+        j > 0 ? sum(f(x[i], j) for i in 1:length(x); init=0.0) : 0.0
+    end
+end
+@kernel steps(x, f) = begin
+    y = scan(x; init=0.0) do s, v
+        h = f(s, v)
+        (h, h)
+    end
+end
+@kernel paths(starts, x, f) = begin
+    y = plate(starts) do a
+        scan(x; init=a) do s, v
+            h = f(s, v)
+            (h, h)
+        end
+    end
+end
+# One series that writes a pressure and then the infections of its own rule.
+@kernel ruled(w, x, past, infect) = begin
+    H = length(past)
+    G = length(w)
+    path = scan(x, eachindex(x); init=0.0, history=past) do total, rate, t, earlier
+        pressure = rate * sum(w[s] * earlier[H + t - s] for s in 1:min(G, H + t - 1); init=0.0)
+        new = infect(pressure, total, t)
+        (total + new, new)
+    end
+    y = path[H + 1:end]
+end
+call_twice(f, x) = f(f(x))
+@kernel passed_on(x, f) = y = call_twice(f, x)
+@kernel mapping(x, f) = y = map(f, x)
+
+double(a) = 2.0 * a
+power(a, k) = log(a) * k
+decay(s, v) = s * exp(-0.1) + v
+saturate(pressure, total, t) = pressure * exp(-0.1 * total) + 0.01 * t
+integers_only(a::Int) = 2.0
+captured(c) = a -> c * a
+
+emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y)
+native(k, inputs) = RK.prepare(k; want=:y)(values(inputs)...)
+
+@testset "A function input is translated where the kernel calls it" begin
+    a = emit(direct, (x=1.5, f=double))
+    @test a.inputs == [:x]
+    @test a((; x="point.x")) == "kernel(point.x)"
+    @test !occursin("port2", a.text)
+    @test last.(a.constants) == [2.0]
+    # The text belongs to the function. A function of Julia needs no body.
+    @test emit(direct, (x=1.5, f=exp)).text == "kernel(port1) = exp(port1)"
+    @test emit(direct, (x=1.5, f=x -> x * x)).text != a.text
+    @test emit(typed, (x=1.5, f=double)).text == a.text
+    @test emit(dotted, (x=[1.0, 2.0], f=double)).dims == (2,)
+    # The call selects a method by the argument types, as in Julia.
+    @test emit(direct, (x=[1.5, 2.0], f=v -> sum(v))).text == "kernel(port1) = sum(port1)"
+    @test isempty(emit(only_function, (; f=double)).inputs)
+    @test count("kernel_helper", emit(passed_on, (x=1.5, f=double)).text) == 4
+    helper = RK.compile_helper(:(shift(x) = x + offset); mod=@__MODULE__, bindings=(; offset=0.5))
+    @test last.(emit(direct, (x=1.5, f=helper)).constants) == [0.5]
+end
+
+@testset "Loops, branches and sums pass a function through" begin
+    x = [1.0, 2.0, 0.5]
+    cases = ((cells, (; x, i=[2, 0, 1], f=power), [2log(1.0), 0.0, log(0.5)]),
+             (terms, (; x, k=[2, 0], f=power), [0.0, 0.0]),
+             (steps, (; x, f=decay), accumulate((s, v) -> s * exp(-0.1) + v, x; init=0.0)))
+    for (k, d, expected) in cases
+        @test native(k, d) ≈ expected atol=1e-15
+        source = emit(k, d)
+        @test source.dims == (length(expected),)
+        @test source.inputs == collect(filter(!=(:f), keys(d)))
+    end
+    @test emit(grid, (; x, z=[1.0, 2.0], f=decay)).dims == (3, 2)
+    @test emit(paths, (; starts=[1.0, 2.0], x, f=decay)).dims == (6,)
+    d = (w=[0.6, 0.4], x=x, past=[1.0, 2.0], infect=saturate)
+    a = emit(ruled, d)
+    @test a.inputs == [:w, :x, :past]
+    @test a.text == emit(ruled, (; w=ones(4), x=ones(9), past=[1.0], infect=saturate)).text
+    @test a.text != emit(ruled, (; d..., infect=(p, total, t) -> p)).text
+end
+
+@testset "A function without a translation is refused by name" begin
+    @test_throws "no source for integers_only" emit(direct, (x=1.5, f=integers_only))
+    @test_throws "holds captured values" emit(direct, (x=1.5, f=captured(2.0)))
+    @test_throws "non-numeric arguments to map" emit(mapping, (x=[1.0, 2.0], f=double))
 end
 
 end

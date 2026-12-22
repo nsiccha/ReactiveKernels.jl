@@ -95,6 +95,29 @@ way. Bind the inputs again whenever the data change, because the proof holds
 only for the integers you supplied. A matrix read takes one position that
 varies by cell. The other one must be shared.
 
+## Pass a function to a kernel
+
+An input can be a Julia function, for example a rule that each fit chooses.
+FlatPPL has no function values, so RK translates the body of the function at
+each call. The source belongs to that function, and `src.inputs` lists only
+the other inputs.
+
+```@example flatppl_branches
+@kernel responses(dose, rule) = begin
+    y = plate(dose) do d
+        d > 0.0 ? rule(d) : 0.0
+    end
+end
+saturating(d) = d / (1.0 + d)
+rule_src = ReactiveKernels.flatppl_source(responses, (dose=[0.0, 1.0], rule=saturating); want=:y)
+@assert rule_src.inputs == [:dose]
+print(rule_src)
+```
+
+RK refuses a function that holds captured values, because they would be
+missing from the source. Make them inputs of the kernel, or build the function
+with `ReactiveKernels.compile_helper`, whose captures become constants.
+
 ## Several series in one history
 
 A scan with `history=` can hold several series in one vector. Compute each
