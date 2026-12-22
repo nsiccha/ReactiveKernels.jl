@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.226
+
+- `flatppl_source` reads `size(v, 1)` on real and integer vectors. Generated
+  helpers can qualify a call with the module object itself, so a local
+  argument named `size` leaves a qualified call to `Base.size` intact.
+
 ## 0.2.225
 
 - `prepare_nonallocating` reuses every array a `@traceable` helper makes with
