@@ -54,6 +54,27 @@ end
     end
 end
 
+# One callee as a method of its own, against the same function on ordinary arrays.
+@noinline bytes_of(f::F, x, y) where {F} = @allocated f(x, y)
+@testset "expressions over arrays" begin
+    arena = D.Arena((zeros(200), zeros(Int, 20), zeros(Bool, 20)), zeros(Int, 4), 1, 1)
+    into(x) = D.store_all!(D.allocate(arena, eltype(x), size(x)), x)
+    a, b = [0.5, -1.0, 2.0], [1.5, 0.25, 3.0]
+    x, y = into(a), into(b)
+    for f in ((x, y) -> sum(-0.5 .* x .^ 2), (x, y) -> sum(exp.(-(x .- y) .^ 2 ./ 2) .+ abs.(x) .^ 3 .* y),
+            (x, y) -> (x .- y) .^ 2 ./ (1.0 .+ exp.(-x)), (x, y) -> sum(ifelse.(x .> 0.0, x .* y, 0.0)),
+            (x, y) -> -x + 2 * y - x / 4 - y * 0.5, (x, y) -> (sum(-0.5 .* x .^ 2), -y)[1],
+            # Far deeper than one line of a model.
+            (x, y) -> sum(((((((((x .^ 2 .+ y) .^ 2 .- x) .* y .+ 1) .^ 2 .+ x) ./ (1 .+ y .^ 2) .- 2) .^ 2 .+ y) .* x .- y) .^ 2 .+ 1) .^ 2),
+            (x, y) -> prod(x) * prod(abs, y) - minimum(x) + maximum(abs2, y),
+            (x, y) -> maximum(x .* y .- 1) + minimum(abs2, x), (x, y) -> x .* (2, 3, 4) .+ y)
+        @test f(x, y) ≈ f(a, b)
+        bytes_of(f, x, y)
+        @test bytes_of(f, x, y) == 0
+    end
+    @test status(arena) == 0
+end
+
 @testset "a loop's storage does not grow with its passes" begin
     leapfrog = PROCEDURE_CASES[findfirst(c -> c.procedure.name === :leapfrog, PROCEDURE_CASES)]
     p = leapfrog.procedure

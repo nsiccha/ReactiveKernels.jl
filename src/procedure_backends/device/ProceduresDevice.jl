@@ -44,8 +44,11 @@ DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :
     (site, number) -> Expr(:return, number))
 
 _holds_array(@nospecialize(T)) = !isbitstype(T)
+# Inlined where it is called: a call that stays a call passes every array through
+# the memory of the thread's stack, which on a GPU is device memory.
+_inlined(call) = Expr(:macrocall, GlobalRef(Base, Symbol("@inline")), nothing, call)
 call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number) =
-    Fallible(Expr(:call, t.callee(position), arguments...), isempty(sites(c)) ? nothing : number)
+    Fallible(_inlined(Expr(:call, t.callee(position), arguments...)), isempty(sites(c)) ? nothing : number)
 slice_of(::DeviceTarget, array, @nospecialize(T), dimension::Int, position) =
     ndims(T) == 1 ? Expr(:ref, array, position) :
     Fallible(Expr(:call, _own(:read_slice), array, position, Val(dimension)), nothing)
@@ -110,6 +113,7 @@ function device_function(p::Procedure)
     isempty(locals) || pushfirst!(body, Expr(:local, locals...))
     append!(body, (Expr(:call, _own(:deliver!), Expr(:ref, :results, k), w.names[n]) for (k, n) in enumerate(p.outputs)))
     push!(body, Expr(:return, Expr(:call, _own(:status), :arena)))
+    pushfirst!(body, Expr(:meta, :inline))
     Expr(:function, Expr(:tuple, :callees, :arena, :results, (w.names[n] for n in p.inputs)...), Expr(:block, body...))
 end
 
@@ -154,13 +158,22 @@ Run a [`device_function`](@ref) for one slot: an array of `inputs` and
 This is the body of a kernel over the slots.
 """
 @inline function run_slot!(f::F, callees, buffers, counters, slot::Int, slots::Int, results, inputs) where {F}
-    arena = Arena(buffers, counters, slot, slots)
-    for k in 1:length(buffers)+1
-        @inbounds counters[_flat(arena, k)] = 0
+    _run_slot!(f, callees, Arena(buffers, counters, slot, slots), slot, results, inputs)
+end
+@inline function run_slot!(f::F, callees, buffers::NTuple{N,Any}, ::Nothing, slot::Int, slots::Int, results, inputs) where {F,N}
+    own = Ref(ntuple(_ -> 0, Val(N + 1)))
+    GC.@preserve own begin
+        counters = OwnCounters(Ptr{Int}(pointer_from_objref(own)))
+        _run_slot!(f, callees, Arena(buffers, counters, slot, slots), slot, results, inputs)
+    end
+end
+@inline function _run_slot!(f::F, callees, arena, slot, results, inputs) where {F}
+    for k in 1:length(arena.buffers)+1
+        _count!(arena, k, 0)
     end
     arguments = map(x -> load(arena, _on_slot(x, slot)), inputs)
     status(arena) == 0 || return status(arena)
-    f(callees, arena, map(x -> _on_slot(x, slot), results), arguments...)
+    @inline f(callees, arena, map(x -> _on_slot(x, slot), results), arguments...)
 end
 
 end

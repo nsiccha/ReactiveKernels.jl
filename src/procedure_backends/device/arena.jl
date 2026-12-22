@@ -14,7 +14,7 @@
 
 import LinearAlgebra
 
-struct Arena{B<:Tuple,C<:AbstractVector{Int}}
+struct Arena{B<:Tuple,C}
     buffers::B
     # Per slot: the status, then the entries in use of each buffer.
     counters::C
@@ -28,9 +28,19 @@ end
 
 const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY = -1, -2, -3, -4
 
-@inline status(a::Arena) = @inbounds a.counters[_flat(a, 1)]
+# A slot's own few counters: in a vector shared by the slots, or in memory only
+# this slot sees, which the compiler turns into registers.
+struct OwnCounters
+    at::Ptr{Int}
+end
+@inline _count(a::Arena{<:Tuple,<:AbstractVector{Int}}, k::Int) = @inbounds a.counters[_flat(a, k)]
+@inline _count!(a::Arena{<:Tuple,<:AbstractVector{Int}}, k::Int, n::Int) = (@inbounds a.counters[_flat(a, k)] = n; nothing)
+@inline _count(a::Arena{<:Tuple,OwnCounters}, k::Int) = unsafe_load(a.counters.at, k)
+@inline _count!(a::Arena{<:Tuple,OwnCounters}, k::Int, n::Int) = (unsafe_store!(a.counters.at, n, k); nothing)
+
+@inline status(a::Arena) = _count(a, 1)
 @inline function fail!(a::Arena, code::Int)
-    status(a) == 0 && @inbounds a.counters[_flat(a, 1)] = code
+    status(a) == 0 && _count!(a, 1, code)
     nothing
 end
 
@@ -39,10 +49,11 @@ end
 @inline _place(::Type{T}, buffers::Tuple{Any,Vararg{Any}}, j::Int = 1) where {T} = _place(T, Base.tail(buffers), j + 1)
 @inline _buffer(::Type{T}, buffers::Tuple{AbstractVector{T},Vararg{Any}}) where {T} = first(buffers)
 @inline _buffer(::Type{T}, buffers::Tuple{Any,Vararg{Any}}) where {T} = _buffer(T, Base.tail(buffers))
-@inline _capacity(a::Arena, ::Type{T}) where {T} = length(_buffer(T, a.buffers)) ÷ a.slots
-@inline used(a::Arena, ::Type{T}) where {T} = @inbounds a.counters[_flat(a, 1 + _place(T, a.buffers))]
+# Whether a slot has room for `n` entries. Multiplied out: a division can throw.
+@inline _holds(a::Arena, ::Type{T}, n::Int) where {T} = n * a.slots <= length(_buffer(T, a.buffers))
+@inline used(a::Arena, ::Type{T}) where {T} = _count(a, 1 + _place(T, a.buffers))
 @inline _use!(a::Arena, ::Type{T}, n::Int) where {T} =
-    (@inbounds a.counters[_flat(a, 1 + _place(T, a.buffers))] = n; nothing)
+    _count!(a, 1 + _place(T, a.buffers), n)
 
 """
     ArenaArray{T,N}
@@ -60,7 +71,7 @@ end
 
 @inline function allocate(arena::Arena, ::Type{T}, dims::NTuple{N,Int}) where {T,N}
     before, n = used(arena, T), prod(dims; init = 1)
-    if before + n > _capacity(arena, T)
+    if !_holds(arena, T, before + n)
         fail!(arena, OUT_OF_STORAGE)
         return ArenaArray{T}(arena, 0, map(_ -> 0, dims))
     end
@@ -119,21 +130,30 @@ Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.DefaultArrayStyle) = s
 Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.Style{Tuple}) = s
 const ArenaBroadcast = Broadcast.Broadcasted{ArenaStyle}
 
-@inline _arena_of(a::ArenaArray) = a.arena
-@inline _arena_of(bc::Broadcast.Broadcasted) = _arena_among(bc.args)
-@inline _arena_of(x) = nothing
-@inline _arena_among(::Tuple{}) = nothing
-@inline _arena_among(args::Tuple) = _either(_arena_of(first(args)), Base.tail(args))
-@inline _either(arena::Arena, rest) = arena
-@inline _either(::Nothing, rest) = _arena_among(rest)
+# The arena, the size and an entry of a nested expression are written out from its
+# type. As functions that call themselves they stop being inferred at some
+# depth, and a call that is not inferred allocates and does not compile for a GPU.
+_leaves(@nospecialize(T), code) = T <: Broadcast.Broadcasted ?
+    reduce(vcat, (_leaves(A, :($code.args[$k])) for (k, A) in enumerate(fieldtypes(fieldtype(T, :args)))); init = Any[]) :
+    Any[T => code]
+_entry_code(@nospecialize(T), code) = T <: Broadcast.Broadcasted ?
+    Expr(:call, :($code.f), (_entry_code(A, :($code.args[$k])) for (k, A) in enumerate(fieldtypes(fieldtype(T, :args))))...) :
+    :(_entry($code, index))
+
+@generated function _arena_of(bc::Broadcast.Broadcasted)
+    leaves = _leaves(bc, :bc)
+    k = findfirst(leaf -> first(leaf) <: ArenaArray, leaves)
+    Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :($(last(leaves[k])).arena))
+end
+@generated function _shape(arena, bc::Broadcast.Broadcasted)
+    code = foldr((leaf, rest) -> :(_joint(arena, _shape(arena, $(last(leaf))), $rest)), _leaves(bc, :bc); init = :(()))
+    Expr(:block, Expr(:meta, :inline), code)
+end
+@generated _entry(bc::Broadcast.Broadcasted, index) = Expr(:block, Expr(:meta, :inline), _entry_code(bc, :bc))
 
 @inline _shape(arena, x::AbstractArray) = size(x)
 @inline _shape(arena, x::Tuple) = (length(x),)
 @inline _shape(arena, x) = ()
-@inline _shape(arena, bc::Broadcast.Broadcasted) = _shape_among(arena, bc.args)
-@inline _shape_among(arena, ::Tuple{}) = ()
-@inline _shape_among(arena, args::Tuple) =
-    _joint(arena, _shape(arena, first(args)), _shape_among(arena, Base.tail(args)))
 @inline _joint(arena, a::Tuple, ::Tuple{}) = a
 @inline _joint(arena, ::Tuple{}, b::Tuple) = b
 @inline _joint(arena, ::Tuple{}, ::Tuple{}) = ()
@@ -148,9 +168,6 @@ end
 @inline _entry(x::Tuple, index) = length(x) == 1 ? first(x) : @inbounds x[first(index)]
 @inline _entry(x::AbstractArray{T,N}, index) where {T,N} =
     @inbounds x[ntuple(d -> size(x, d) == 1 ? 1 : index[d], Val(N))...]
-@inline _entry(bc::Broadcast.Broadcasted, index) = bc.f(_entries(bc.args, index)...)
-@inline _entries(::Tuple{}, index) = ()
-@inline _entries(args::Tuple, index) = (_entry(first(args), index), _entries(Base.tail(args), index)...)
 
 @inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
 @inline function _evaluate!(out::ArenaArray{T,N}, bc) where {T,N}
@@ -162,8 +179,10 @@ end
 end
 @inline function Base.copy(bc::ArenaBroadcast)
     arena = _arena_of(bc)
-    T = Broadcast.combine_eltypes(bc.f, bc.args)
     dims = _shape(arena, bc)
+    # The type an entry has, from the function that computes it. Base's own
+    # rule stops being inferred for nested expressions over these arrays.
+    T = Base.promote_op(_entry, typeof(bc), typeof(dims))
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
 end
 @inline function Base.copyto!(out::ArenaArray, bc::ArenaBroadcast)
@@ -181,6 +200,12 @@ end
 end
 @inline Base.:+(a::ArenaArray, b::ArenaArray) = (_same_shape(a, b); a .+ b)
 @inline Base.:-(a::ArenaArray, b::ArenaArray) = (_same_shape(a, b); a .- b)
+@inline Base.:+(a::ArenaArray) = copy(a)
+@inline Base.:-(a::ArenaArray) = .-a
+@inline Base.:*(a::ArenaArray, x::Number) = a .* x
+@inline Base.:*(x::Number, a::ArenaArray) = x .* a
+@inline Base.:/(a::ArenaArray, x::Number) = a ./ x
+@inline Base.:\(x::Number, a::ArenaArray) = x .\ a
 # In the order of the entries. Without `init`, a sum or product starts at its
 # neutral element, and any other operation at the first entry.
 @inline Base.mapreduce(f, op, a::ArenaArray; init = nothing) = _reduce(f, op, a, init)
@@ -202,6 +227,10 @@ end
 @inline Base.sum(a::ArenaArray) = mapreduce(identity, Base.add_sum, a)
 @inline Base.sum(f, a::ArenaArray) = mapreduce(f, Base.add_sum, a)
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
+for (name, op) in ((:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
+    @eval @inline Base.$name(a::ArenaArray) = mapreduce(identity, $op, a)
+    @eval @inline Base.$name(f, a::ArenaArray) = mapreduce(f, $op, a)
+end
 @inline function LinearAlgebra.dot(a::ArenaArray, b::ArenaArray)
     total = zero(Base.promote_op(*, eltype(a), eltype(b)))
     _same_shape(a, b) || return total
