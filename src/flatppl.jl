@@ -674,6 +674,26 @@ function dotted_square(args)
         exponent.args[2] === 2
 end
 
+# Julia uses :ref both for indexing and for T[...]. A local value can
+# shadow a type name or the module at the start of a qualified name.
+function real_vector_head(head, env, mod, captures)
+    head isa QuoteNode && (head = head.value)
+    root = head
+    while Meta.isexpr(root, :., 2)
+        root = first(root.args)
+    end
+    root isa Symbol && haskey(env, root) && return false
+    head === Float64 || RK._helper_binding(head, mod, captures) === Float64
+end
+
+function vector_literal(entries)
+    # The number of entries comes from the authored expression.
+    !isempty(entries) && all(x -> x isa Term && x.element === Float64 &&
+                             x.n === nothing, entries) ||
+        unsupported("expected a nonempty vector of real scalars")
+    Term("[$(join(entries, ", "))]", Float64, length(entries))
+end
+
 function expr!(ctx, ex, env, mod, captures)
     if ex isa Symbol && haskey(env, ex)
         env[ex] === nothing && unsupported("uninitialized local $ex")
@@ -721,6 +741,10 @@ function expr!(ctx, ex, env, mod, captures)
         x = lower(only(ex.args))
         x isa Term && x.n === nothing || unsupported("vector of vectors")
         return Term("[$x]", x.element, 1, x.bounds)
+    elseif Meta.isexpr(ex, :vect)
+        return vector_literal(lower.(ex.args))
+    elseif Meta.isexpr(ex, :ref) && real_vector_head(first(ex.args), env, mod, captures)
+        return vector_literal(lower.(ex.args[2:end]))
     elseif Meta.isexpr(ex, :ref, 3)
         return matrix_index(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :ref, 2)

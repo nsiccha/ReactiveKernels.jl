@@ -110,10 +110,11 @@ the value. Use `x^2` for scalar squares and `x .^ 2` for vectors.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
 one vector and a scalar. The derivative is undefined at simultaneous zeros.
 
-Order the real scalars and vectors in `vcat(intercept, slopes)` by
-design matrix column. For helpers built with `compile_helper`, include
-each captured real `field => value` from the current `src.constants`
-in the program's `bound` record.
+Build a vector from computed `Float64` scalars with `[a, sqrt(b)]`
+or `Float64[a, sqrt(b)]`. Use `vcat(intercept, slopes)` to combine
+scalars and vectors in design matrix column order. Include all
+`src.constants` in the program's `bound` record, including real
+captures from `compile_helper`.
 
 ## Iteration and reductions
 

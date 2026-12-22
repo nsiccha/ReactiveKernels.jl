@@ -22,6 +22,11 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.220
+
+- FlatPPL accepts real vector literals with computed scalar entries,
+  including `Float64[1.0, sqrt(a), sqrt(b)]`.
+
 ## 0.2.219
 
 - FlatPPL can add or multiply the entries gathered by each cell
