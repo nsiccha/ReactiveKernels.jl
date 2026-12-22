@@ -212,6 +212,89 @@ end
     total::Float64 = sum(pointwise) + 0.0 * extra
 end
 
+# A bound lookup in the arm of a live branch, invalid on the lanes a bound
+# condition excludes: that condition is nested in the arm, shares its `&&` with
+# the live one, guards a lookup every lane shares, or stands inside a composed
+# kernel. In `live_lookup` nothing bound excludes the invalid lane.
+@kernel excluded_lookup(x::Vector{Float64}, y::Vector{Int}, cuts::Vector{Float64}) = begin
+    pointwise = plate(x, y, Ref(cuts)) do xi, yi, c
+        cell::Float64 = xi > 0 ? (yi < 1 ? 0.0 : c[yi] * xi) : xi
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+@kernel conjunct_lookup(x::Vector{Float64}, y::Vector{Int}, cuts::Vector{Float64}) = begin
+    pointwise = plate(x, y, Ref(cuts)) do xi, yi, c
+        cell::Float64 = xi > 0 && yi >= 1 ? c[yi] * xi : xi
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+@kernel shared_lookup(x::Vector{Float64}, y::Vector{Int}, n::Int, cuts::Vector{Float64}) = begin
+    pointwise = plate(x, y, n, Ref(cuts)) do xi, yi, m, c
+        cell::Float64 = xi > 0 ? (yi < 1 ? 0.0 : c[m] * xi) : xi
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+@kernel width_term(x::Float64, y::Int, cuts::Vector{Float64}) = begin
+    low::Float64 = cuts[y]
+    value::Float64 = low >= cuts[y + 1] ? -Inf : log(cuts[y + 1] - low) * x
+end
+@kernel composed_lookup(x::Vector{Float64}, y::Vector{Int}, cuts::Vector{Float64}) = begin
+    pointwise = plate(x, y, Ref(cuts)) do xi, yi, c
+        cell::Float64 = xi > 0 ? (yi < 1 ? xi : width_term(xi, yi, c)) : xi
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+@kernel live_lookup(x::Vector{Float64}, y::Vector{Int}, cuts::Vector{Float64}) = begin
+    pointwise = plate(x, y, Ref(cuts)) do xi, yi, c
+        cell::Float64 = xi > 0 ? c[yi] * xi : xi
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+# The condition binds a name of its own, so its bound part is not read alone.
+@kernel named_lookup(x::Vector{Float64}, y::Vector{Int}, cuts::Vector{Float64}) = begin
+    pointwise = plate(x, y, Ref(cuts)) do xi, yi, c
+        cell::Float64 = (xi > 0 && (code = yi; code >= 1)) ? c[yi] * xi : xi
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+# Without a plate, and in the cells of a nested plate, where a value must also
+# be finite to be cached.
+@kernel scalar_lookup(x::Float64, n::Int, cuts::Vector{Float64}) = begin
+    total::Float64 = x > 0 ? (n < 1 ? 0.0 : cuts[n] * x) : x
+end
+@kernel lookup_rows(y::Vector{Int}, cuts::Vector{Float64}, x::Float64) = begin
+    cells = plate(y, Ref(cuts), x) do yi, c, xi
+        cell::Float64 = xi > 0 ? (yi < 1 ? xi : c[yi] * xi) : xi
+        cell
+    end
+    total::Float64 = sum(cells)
+end
+@kernel nested_lookup(ys::Vector{Vector{Int}}, cuts::Vector{Vector{Float64}}, x::Float64) = begin
+    terms = plate(ys, cuts, x) do y, c, xi
+        lookup_rows(y, c, xi)
+    end
+    total::Float64 = sum(terms)
+end
+@kernel log_rows(y::Vector{Float64}, x::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        cell::Float64 = xi > 0 ? (yi == 0 ? xi : log(yi) * xi) : xi
+        cell
+    end
+    total::Float64 = sum(cells)
+end
+@kernel nested_logs(ys::Vector{Vector{Float64}}, x::Float64) = begin
+    terms = plate(ys, x) do y, xi
+        log_rows(y, xi)
+    end
+    total::Float64 = sum(terms)
+end
+
 # Three sibling branches the lanes decide, each with a counted `log` arm that
 # is invalid (DomainError) on the lanes that do not take it.
 @kernel sibling_guards(x::Vector{Float64}, a::Vector{Float64}, b::Vector{Float64},

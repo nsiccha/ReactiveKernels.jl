@@ -464,7 +464,9 @@ _type_stability_choices(::Val{:cell_locality}) = (:warn, :error, :ignore)
 #   arm, over no lanes for an arm none takes, so one program serves every
 #   binding, and differentiates a plate program over many cells through its
 #   call (`_inline_plate_programs`); a small censored model pays per call for
-#   its arms no lane takes.
+#   its arms no lane takes. Data that fail a computation only live conditions
+#   guard keep it in its arm, and so prepare a program of their own
+#   (`_GuardedOp`, partial_evaluation.jl).
 _type_stability_choices(::Val{:branch_arms}) = (:taken, :all)
 # - `ad_allocations`: what a native-Enzyme `prepare_ad*` does with allocations
 #   in the derivative Enzyme compiles for the prepared program (snag

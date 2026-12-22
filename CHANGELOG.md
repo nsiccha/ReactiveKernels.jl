@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.216
+
+- The prepared type no longer depends on which rows of the bound data a
+  bound condition excludes. Binding computes the bound-only parts of a live
+  branch's arms for every row, and one that failed anywhere, such as `c[y]`
+  with `y == 0`, used to stay in its arm. In
+  `x > 0 ? (y < 1 ? 0.0 : c[y] - x) : x` a single row with `y == 0` then gave
+  the kernel another type, under `branch_arms = :all` too, and compiled its
+  gradient again. A row that the bound conditions above such a part exclude
+  never reads it, so the part is now cached with a placeholder in that row.
+  This covers nested branches, the bound operands of a live `&&` or `||`
+  condition, composed kernels, nested plates and scalar statements. Values,
+  gradients and errors are unchanged. A row that only live conditions guard
+  still keeps the failing part in its arm, where it throws if the arm is taken.
+
 ## 0.2.215
 
 - FlatPPL checks authored argument types on intermediate results. It
