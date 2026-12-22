@@ -8,11 +8,13 @@
 # has one value per lane (a plate cell or a scan step) or one shared value.
 # `missing` is a value that emission does not know, or one that Julia never
 # computes because its arm is not selected. Only a read asks for them.
-struct Deferred
-    f::Function
-    args::Tuple
+mutable struct Deferred
+    const f::Function
+    const args::Tuple
+    value::Any
 end
-defer!(ctx, result, f, args) = (ctx.values[mapped(result, false)] = Deferred(f, Tuple(args)); result)
+defer!(ctx, result, f, args) =
+    (ctx.values[mapped(result, false)] = Deferred(f, Tuple(args), nothing); result)
 know!(ctx, formal, value) = (ctx.values[mapped(formal, false)] = value; formal)
 
 function known(ctx, x::Term)
@@ -21,8 +23,8 @@ function known(ctx, x::Term)
     key = mapped(x, false)
     value = get(ctx.values, key, nothing)
     if value isa Deferred
-        value = evaluate(ctx, value.f, value.args)
-        ctx.values[key] = value
+        value.value === nothing && (value.value = evaluate(ctx, value.f, value.args))
+        return value.value
     end
     value === nothing || return value
     raw = get(ctx.indices, key, nothing)
@@ -49,6 +51,14 @@ lane(f) = f === (&) || f === (|) ? f :
 select_lane(c, a, b) = c === missing ? (a === b ? a : missing) : c ? a : b
 divide_lane(a, b) = a === missing || b === missing || b == 0 || (b == -1 && a == typemin(Int)) ?
     missing : div(a, b)
+
+# Whether x is computed from array sizes alone, for every binding.
+function is_size(ctx, x)
+    x.element === Int && x.n === nothing || return false
+    startswith(x.code, r"\d+\z|lengthof\(|sizeof\(") && return true
+    source = get(ctx.values, x, nothing)
+    source isa Deferred && source.f in (+, *, div, min) && all(y -> is_size(ctx, y), source.args)
+end
 
 # Whether 1 <= i <= n wherever `active` can be true. The interval of i covers
 # all lanes. The values settle a read which is valid only under its guard.

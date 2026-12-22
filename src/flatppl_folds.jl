@@ -15,6 +15,10 @@ function quotient!(ctx, a, b, n)
     end
     first(a.bounds) == typemin(Int) && lo <= -1 <= hi && unsupported("div may overflow Int")
     bounds = extrema(div(i,j) for i in a.bounds for j in divisors)
+    # Sizes are never negative, so floor and truncation agree. FlatPPL needs
+    # the plain quotient to see that an array of this size has a fixed shape.
+    is_size(ctx, a) && is_size(ctx, b) &&
+        return Term("div($a, $b)", Int, nothing, bounds)
     name = "$(ctx.name)_div$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$name(a, b) = div(a, b) + " *
           "ifelse(((a < 0) != (b < 0)) && (mod(a, b) != 0), 1, 0)")
@@ -22,9 +26,11 @@ function quotient!(ctx, a, b, n)
     Term("$name$dot($a, $b)", Int, n, bounds)
 end
 
+is_fold(body) = Meta.isexpr(body, :block, 2) && Meta.isexpr(first(body.args), :for)
+
 # Check the whole loop produced by _kernel_native_fold_loop. In particular
 # the addend must not refer to an earlier accumulator or shadow a port.
-function fold_sum!(ctx, bindings, body, env, mod, captures)
+function fold_parts(bindings, body, env)
     fail() = unsupported("expected an initialized generator sum")
     Meta.isexpr(bindings, :block, 2) || fail()
     range, seed = bindings.args
@@ -46,6 +52,11 @@ function fold_sum!(ctx, bindings, body, env, mod, captures)
         iter.args[1] === GlobalRef(Base, :(:)) || fail()
     term = add.args[3]
     RK._kernel_mentions_any(term, Set([result, range.args[1]])) && fail()
+    iter, init, counter, term
+end
+
+function fold_sum!(ctx, bindings, body, env, mod, captures)
+    iter, init, counter, term = fold_parts(bindings, body, env)
     lower(x) = expr!(ctx, x, env, mod, captures)
     if iter.args[2] === 0
         init === 0.0 || unsupported("lag sum needs a zero real initializer")

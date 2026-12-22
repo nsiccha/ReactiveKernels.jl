@@ -2215,6 +2215,118 @@ end
 
 end
 
+module FlatPPLPatchHistoryTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+# Several patches in one path. Day t writes P contributions and then P new
+# values. A lag reads a seed or an earlier value, at different strides.
+@kernel coupled(w, R, past, K) = begin
+    H = size(past, 1)
+    P = size(past, 2)
+    T = div(length(R), P)
+    G = length(w)
+    width = 2 * P
+    seeds = vec(permutedims(past))
+    path = scan(1:(T * width); init=0.0, history=seeds) do carry, cell, earlier
+        t = div(cell - 1, width) + 1
+        offset = H * P + (t - 1) * width
+        slot = cell - (t - 1) * width
+        g = slot <= P ? slot : slot - P
+        result = slot <= P ?
+            (0.0, sum(w[s] * earlier[s >= t ? (H + t - s - 1) * P + g : offset - s * width + P + g]
+                      for s in 1:min(G, H + t - 1); init=0.0)) :
+            let z = R[(g - 1) * T + t] * sum(K[g, h] * earlier[offset + h] for h in 1:P; init=0.0)
+                (0.0, z < 0.0 ? 0.0 : (z > 5.0 ? 5.0 : z))
+            end
+        (result[1], result[2])
+    end
+    y = plate(1:(T * P)) do i
+        g = div(i - 1, T) + 1
+        t = i - (g - 1) * T
+        path[H * P + (t - 1) * width + P + g]
+    end
+end
+function coupled_loop(w, R, past, K)
+    H, P = size(past)
+    T = div(length(R), P)
+    x = vcat(past, zeros(T, P))
+    for t in 1:T
+        force = [sum(w[s] * x[H+t-s, g] for s in 1:min(length(w), H + t - 1)) for g in 1:P]
+        x[H+t, :] = [clamp(R[(g-1)*T+t] * sum(K[g, :] .* force), 0.0, 5.0) for g in 1:P]
+    end
+    vec(x[H+1:end, :])
+end
+function data(P, T, H, G)
+    (; w=collect(1.0:G) ./ sum(1:G), R=[1.0 + 0.5cos(i) for i in 1:T*P],
+     past=[0.3 + 0.1h + 0.05g for h in 1:H, g in 1:P], K=[g == h ? 0.8 : 0.2 for g in 1:P, h in 1:P])
+end
+
+@kernel guarded_lag(x, past, k) = begin
+    H = length(past)
+    y = scan(x, eachindex(x); init=0, history=past) do c, v, t, earlier
+        (c, t > k ? v * earlier[H + t - k] : v)
+    end
+end
+@kernel parity(x, i) = begin
+    y = plate(x, i) do a, k
+        isodd(k) ? (isinf(a) ? 0.0 : a) : -a
+    end
+end
+@kernel row_major(M) = y = vec(permutedims(M))
+@kernel by_size(x, M) = y = x[div(length(x), size(M, 2))]
+
+emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y)
+native(k, inputs) = RK.prepare(k; want=:y)(values(inputs)...)
+
+@testset "Reads of a path at computed positions" begin
+    d = data(2, 3, 2, 3)
+    a = emit(coupled, d)
+    @test a.dims == (6,)
+    @test count("scan(", a.text) == 1
+    # One sum over the lags and one over the patches. A local that is used
+    # several times is passed to a function and not written out again.
+    @test count("sum(", a.text) == 2
+    for size in ((2, 3, 2, 3), (3, 5, 1, 2), (1, 4, 3, 6), (4, 12, 2, 1))
+        other = data(size...)
+        @test native(coupled, other) ≈ coupled_loop(values(other)...)
+        b = emit(coupled, other)
+        @test (b.text, b.constants) == (a.text, a.constants)
+        @test b.dims == (size[1] * size[2],)
+    end
+    # Every position is checked against the arrays it reads, here a K that
+    # lacks the second patch.
+    @test emit(coupled, (; d..., R=d.R[1:4])).dims == (4,)
+    @test_throws "is not proven inside 1:1" emit(coupled, (; d..., K=d.K[1:1, :]))
+end
+
+@testset "A guarded lag reads an earlier output or none" begin
+    x, past = [1.0, 1.2, 0.8, 1.1], [0.5]
+    @test native(guarded_lag, (; x, past, k=2)) == [0.5, 1.0, 1.2, 0.8, 1.1 * 1.2]
+    lag = emit(guarded_lag, (; x, past, k=2))
+    @test lag.text == emit(guarded_lag, (; x=ones(9), past=ones(3), k=5)).text
+    @test occursin("state.mem[ifelse(", lag.text)
+    # A lag of zero reads the output of this very step.
+    for k in (0, -1)
+        @test_throws "strictly earlier" emit(guarded_lag, (; x, past, k))
+    end
+end
+
+@testset "Index predicates, row order and sizes" begin
+    d = (x=[1.0, Inf, 2.0, 3.0], i=[1, 3, 2, -1])
+    @test native(parity, d) == [1.0, 0.0, -2.0, 3.0]
+    @test occursin("mod.(", emit(parity, d).text)
+    M = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    @test native(row_major, (; M)) == 1.0:6.0
+    @test emit(row_major, (; M)).dims == (6,)
+    # A quotient of two sizes has no sign to correct and keeps a fixed shape.
+    @test endswith(emit(by_size, (; x=ones(6), M)).text, "port1[div(lengthof(port1), sizeof(port2)[2])]")
+end
+
+end
+
 module FlatPPLScalarPromotionTests
 
 using Test
@@ -2491,7 +2603,11 @@ emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
     @test_throws "strictly earlier" emit(unverified, (; d.x, past=[1.0]))
     # h+t permits a read at zero. Never pad an out-of-domain access.
     @test_throws "history=" emit(unsafe_sum, d)
-    @test_throws "lazy branch" emit(guarded, (; d.x, d.past))
+    # Index t+1 is the first seed's successor. With one seed it is the output
+    # that this step computes.
+    @test RK.prepare(guarded; want=:y)(d.x, d.past) == [1.3, 2.4, 2.4, 2.4, 2.4, 2.4]
+    @test emit(guarded, (; d.x, d.past)).dims == (6,)
+    @test_throws "strictly earlier" emit(guarded, (; d.x, past=[1.3]))
     @test_throws "empty input" emit(weighted, merge(d, (; past=Float64[])))
     @test_throws "empty input" emit(weighted, merge(d, (; x=Float64[])))
 end

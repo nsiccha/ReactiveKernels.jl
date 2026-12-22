@@ -153,6 +153,15 @@ function matrix_index(x, i, cols)
     MatrixTerm(code, i.n, x.cols, Matrix{Float64}, nothing)
 end
 
+# The rows of x one after another are the columns of its transpose.
+function transposed!(ctx, x::MatrixTerm)
+    row = "$(ctx.name)_row$(length(ctx.definitions)+1)"
+    push!(ctx.definitions, "$row(m, i) = m[i, :]")
+    values = Term("joinblocks($row.([$x], indicesof($x[:, 1])))", Float64, x.rows * x.cols)
+    rows = Term("sizeof($x)[2]", Int, nothing, (x.cols, x.cols))
+    stack_columns(values, rows, x.cols, x.rows, Matrix{Float64})
+end
+
 function stack_rows(rows, width, nrows)
     rows isa SelectedRows && !rows.mapped || unsupported("expected a plate of rows")
     matches(x, n) = x isa Term && x.element === Int && x.n === nothing && x.bounds == (n, n)
@@ -277,8 +286,14 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=ex
             # A guard and its arms may reuse a whole lag sum. Pass the
             # arguments once and translate the guard with the usual reader.
             formals = [rename(x, "arg$i") for (i,x) in enumerate(args)]
-            result = source!(ctx, f.call, formals, source; mod)
-            return scalar_helper!(ctx, formals, args, result)
+            scope = local_context(ctx)
+            foreach((x, a) -> know!(scope, x, known(ctx, a)), formals, args)
+            result = source!(scope, f.call, formals, source; mod)
+            y = scalar_helper!(ctx, formals, args, result)
+            return y.element === Int ? know!(ctx, y, known(scope, result)) : y
+        elseif any(x -> !(x isa Term && x.n === nothing), args) &&
+               any(x -> x isa Term && x.n === nothing && compound(x), args)
+            return history_step!(ctx, f, args, source, mod)
         end
     end
     # The call retains the complete source, including the guard and both
@@ -495,6 +510,7 @@ function call!(ctx, f, args; broadcast=false)
                 return Term(v.code, Float64, v.n, nothing, false, Base.promote_op(vec, x.julia_type))
             end
         end
+        f === permutedims && length(args) == 1 && return transposed!(ctx, only(args))
         f === getindex && length(args) == 3 && return matrix_index(args...)
         f === view && length(args) == 3 && return select_column(view, args...)
         if f === (*) || f === RK._native_mul
@@ -692,7 +708,7 @@ end
 # the child's operations in order. Only translate straight-line locals.
 # `read(ex, env)` translates one value. An arm of a branch passes a reader
 # that protects each operation, so its locals stay as lazy as the arm.
-function scoped!(read, bindings, body, outer)
+function scoped!(read, bindings, body, outer; bind=identity)
     env = copy(outer)
     function value(ex)
         isempty(RK._kernel_scope_assignments!(Set{Symbol}(), ex)) ||
@@ -703,7 +719,7 @@ function scoped!(read, bindings, body, outer)
         b isa LineNumberNode && continue
         Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || unsupported("let binding")
         # A binding reads the previous scope before it shadows the name.
-        env[b.args[1]] = value(b.args[2])
+        env[b.args[1]] = bind(value(b.args[2]))
     end
     lines = Meta.isexpr(body, :block) ? body.args : (body,)
     # A local read before its assignment must not resolve to a global.
@@ -732,7 +748,7 @@ function scoped!(read, bindings, body, outer)
                 contract_type(result) <: declarations[name] ||
                     unsupported("local conversion of $name in let")
             end
-            env[name] = result
+            env[name] = result = bind(result)
         elseif Meta.isexpr(line, :call) && first(line.args) === GlobalRef(RK, :_input_check)
             check = line.args[2]
             check isa QuoteNode && RK._authored_check(check.value) ||
@@ -753,13 +769,20 @@ end
 # serve as a Julia condition or as an operand of a scalar branch.
 branch_scalar(x) = x isa Term && (x.n === nothing || x.mapped)
 
-is_predicate(f) = any(op -> op === f, (<, <=, >, >=, ==, !=, &, |, !))
+is_predicate(f) = any(op -> op === f, (<, <=, >, >=, ==, !=, &, |, !,
+                                          isinf, isnan, isfinite, isodd, iseven))
 
 function predicate(f, args)
     n = axis(args)
     dot = n === nothing ? "" : "."
     if f === (!) && length(args) == 1 && only(args).element === Bool
         return Term("($(dot)!$(only(args)))", Bool, n)
+    end
+    if f in (isinf, isnan, isfinite) && length(args) == 1 && only(args).element === Float64
+        return Term("$f$dot($(only(args)))", Bool, n)
+    elseif f in (isodd, iseven) && length(args) == 1 && only(args).element === Int
+        # FlatPPL's mod is 0 or 1 here, for a negative integer too.
+        return Term("(mod$dot($(only(args)), 2) $dot== $(f === isodd ? 1 : 0))", Bool, n)
     end
     length(args) == 2 || unsupported("branch comparison")
     a, b = args
@@ -879,7 +902,7 @@ function branch_call!(ctx, f, args, active)
         return mapped(scalar!(ctx, f, args), true)
     end
     any(x -> x.element === Float64, args) && (args = map(real_literal, args))
-    all(x -> x.element === Float64, args) || unsupported("lazy branch: non-real arithmetic")
+    all(x -> x.element === Float64, args) || unsupported("lazy branch: non-real arithmetic in $f($(join(args, ", ")))")
     if f === (*) || f === RK._native_mul || f === (/) ||
        any(op -> op === f, (exp, RK._native_exp, expm1, tanh, sin, cos, abs, sqrt, log, min, sign))
         if active !== nothing
@@ -909,10 +932,12 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
     arm(x, active) = branch!(ctx, x, env, mod, captures, active)
     child(x) = arm(x, active)
     under(c) = active === nothing ? c : mapped(predicate!(ctx, &, (active, c)), true)
-    scope(bindings, body) = scoped!(bindings, body, env) do x, inner
+    scope(bindings, body) = scoped!(bindings, body, env; bind=x -> bind!(ctx, x)) do x, inner
         branch!(ctx, x, inner, mod, captures, active)
     end
     if Meta.isexpr(ex, :let, 2)
+        is_fold(ex.args[2]) && haskey(ctx, :history) &&
+            return masked_sum!(ctx, ex.args..., env, mod, captures, active)
         # An inlined kernel call: argument bindings, type checks and locals.
         return scope(ex.args...)
     elseif Meta.isexpr(ex, :block)
@@ -1009,10 +1034,13 @@ function expr!(ctx, ex, env, mod, captures)
     end
     if Meta.isexpr(ex, :let, 2)
         body = ex.args[2]
-        if Meta.isexpr(body, :block, 2) && Meta.isexpr(first(body.args), :for)
+        if is_fold(body)
+            reads_history(ctx, body, env) &&
+                return masked_sum!(ctx, ex.args..., env, mod, captures, nothing)
             return fold_sum!(ctx, ex.args..., env, mod, captures)
         end
-        return scoped!((x, inner) -> expr!(ctx, x, inner, mod, captures), ex.args..., env)
+        return scoped!((x, inner) -> expr!(ctx, x, inner, mod, captures), ex.args..., env;
+                       bind=x -> bind!(ctx, x))
     end
     ex isa QuoteNode && ex.value isa Symbol && return ex.value
     ex isa QuoteNode && ex.value isa RK._KernelSourceOp && return ex.value
@@ -1154,7 +1182,7 @@ end
 
 # Reused formal names in different helpers must not share bounds evidence.
 local_context(ctx) = merge(ctx, (; indices=empty(ctx.indices), offsets=empty(ctx.offsets),
-                                   values=empty(ctx.values)))
+                                   values=empty(ctx.values), locals=nothing))
 function formal_arg(ctx, inner, x, name)
     param = rename(x, name)
     haskey(ctx.indices, x) && (inner.indices[param] = ctx.indices[x])
