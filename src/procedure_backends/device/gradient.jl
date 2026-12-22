@@ -17,8 +17,11 @@ that the density closed over would be wrong: its memory is that of the values
 that carry derivatives, and Enzyme would be told that it carries none.
 
 The method needs storage for derivatives, the `shadows` of a
-[`DeviceMethod`](@ref). Without it the call is a failure of its slot. A density
-without temporary arrays allocates nothing. For one with temporary arrays
+[`DeviceMethod`](@ref). Without it the call is a failure of its slot.
+
+The arguments of the density and what elementwise expressions make of them are
+computed where they are read, not stored, and the gradient allocates nothing.
+Such an array cannot be written; `copy(2 .* q)` can. For arrays that are stored,
 Enzyme saves numbers in memory it allocates, which is slow on a GPU.
 """
 struct DeviceGradient{F,A<:Tuple}

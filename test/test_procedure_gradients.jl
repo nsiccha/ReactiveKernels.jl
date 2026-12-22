@@ -50,7 +50,7 @@ end
 # A view of an array nothing else holds, read after that array was written, and
 # an expression that reads one.
 function viewed(q)
-    a = 2 .* q
+    a = copy(2 .* q)
     kept = view(a, 1:2) .* 1.0
     lazy = view(a, :) .* a
     a .= 0.0
@@ -81,6 +81,14 @@ const SLOPE = External(:slope; inputs = (V,), outputs = (Float64, V))
         @test all(b -> all(iszero, b), m.shadows)
         @test bytes(m, (q,)) == 0
     end
+end
+
+# What an elementwise expression gives is not stored, so that Enzyme has nothing
+# to save. Writing into it needs a `copy`, and the error says so.
+@testset "a density that writes into an expression" begin
+    overwritten(q) = (a = 2 .* q; a[1] = 0.0; sum(a))
+    p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), SLOPE, :q)])
+    @test_throws "write `copy(...)` around it" prepare_nonallocating(p; externals = (; slope = DeviceGradient(overwritten)))([1.0, 2.0])
 end
 
 @kernel moved(x::Vector{Float64}, v::Vector{Float64}, h::Float64) = begin

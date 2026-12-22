@@ -60,6 +60,10 @@ Base.@propagate_inbounds function Base.getindex(a::Unstored{T}, i::Int) where {T
 end
 Base.@propagate_inbounds Base.getindex(a::Unstored{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(a.dims, index)]
 Base.@propagate_inbounds Base.getindex(a::Unstored{T,1}, i::Int) where {T} = invoke(getindex, Tuple{Unstored{T},Int}, a, i)
+# `storage_needed` runs the method on the host first, so this is said there.
+@noinline _not_written() = throw(ProcedureError("a density whose gradient is taken inside a method writes into an ",
+    "argument or into the result of an elementwise expression, which is not stored there; write `copy(...)` around it"))
+Base.setindex!(::Unstored, value, ::Vararg{Int}) = _not_written()
 @inline function Base.getindex(a::Unstored{T,1}, part::AbstractUnitRange{Int}) where {T}
     n, before = length(part), first(part) - 1
     n == 0 || (before >= 0 && last(part) <= length(a)) || (fail!(a.arena, OUT_OF_RANGE); n = 0)
