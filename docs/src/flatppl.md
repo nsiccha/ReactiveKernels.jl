@@ -103,16 +103,16 @@ An elementwise plate can mix input and reshaped matrices. Both axes
 must match, including singleton dimensions. A vector of equal length
 has a different axis and cannot be paired directly.
 
-RK reads ordinary helpers from the selected Julia method. An array
-argument selects the whole-array method in a call and the element
-method in a broadcast.
-A helper can square a real scalar with `x^2`. For a coefficient vector
-such as `vcat(intercept, slopes)`, supply real scalars and real vectors
-in the order of the design matrix columns.
-Helpers built with `compile_helper` can also capture real values. For each
-`field => value` in `src.constants`, add a real field of that name and
-value to the program's `bound` data record. Use the constants returned
-for the current binding.
+RK selects the Julia helper method for the whole array in a call
+and for its elements in a broadcast. For `Float64`, `float(x)` preserves
+the value. Use `x^2` for scalar squares and `x .^ 2` for vectors.
+In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
+one vector and a scalar. The derivative is undefined at simultaneous zeros.
+
+Order the real scalars and vectors in `vcat(intercept, slopes)` by
+design matrix column. For helpers built with `compile_helper`, include
+each captured real `field => value` from the current `src.constants`
+in the program's `bound` record.
 
 ## Iteration and reductions
 

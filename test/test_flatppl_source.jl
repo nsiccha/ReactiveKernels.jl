@@ -1120,3 +1120,71 @@ end
 end
 
 end
+
+module FlatPPLBroadcastSquareTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel squares(x) = y = x .^ 2
+@kernel scale(se, sigma) = y = sqrt.(se .^ 2 .+ sigma .^ 2)
+@kernel by_cell(x) = begin
+    y = plate(x) do a
+        a .^ 2
+    end
+end
+@kernel cubes(x) = y = x .^ 3
+@kernel undotted(x) = y = x^2
+@kernel as_float(x) = y = float(x)
+@kernel as_floats(x) = y = float.(x)
+@kernel guarded(x) = y = x >= 0 ? exp(-float(x)) : exp(float(x))
+other(a, b) = a + b
+@kernel different(x) = y = RK._native_broadcasted(Base.literal_pow, other, x, Base.Val(2))
+
+emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:predict)
+
+@testset "Literal squares preserve the broadcast axis" begin
+    x = [-0.5, 0.0, 0.75]
+    s = emit(squares, (; x))
+    @test s.text == emit(by_cell, (; x)).text
+    @test endswith(s.text, "(port1 .* port1)")
+    @test endswith(emit(squares, (; x=-0.5)).text, "(port1 * port1)")
+    @test RK.prepare(squares; want=:y)(x) == x .* x
+    data = (; se=x, sigma=[0.0, -0.5, 0.25])
+    f = emit(scale, data)
+    @test f.inputs == [:se, :sigma]
+    @test isempty(f.constants)
+    @test endswith(f.text, "sqrt.(((port1 .* port1) .+ (port2 .* port2)))")
+    @test endswith(emit(scale, (; se=x, sigma=0.3)).text,
+                   "sqrt.(((port1 .* port1) .+ (port2 * port2)))")
+    native = RK.prepare(scale; want=:y)
+    for n in (1, 2, 37, 5001)
+        se, sigma = sin.(1:n), cos.(1:n)
+        current = emit(scale, (; se, sigma))
+        @test current.text == f.text
+        @test current.dims == (n,)
+        @test native(se, sigma) == sqrt.(se .^ 2 .+ sigma .^ 2)
+    end
+    # The multiplication is valid only for a real square with Base.^.
+    @test_throws ArgumentError emit(different, (; x))
+    @test_throws ArgumentError emit(cubes, (; x))
+    @test_throws "non-real square" emit(undotted, (; x))
+    @test_throws "non-real square" emit(squares, (; x=[1, 2]))
+    @test_throws "empty input" emit(squares, (; x=Float64[]))
+    @test_throws "unequal vector lengths" emit(scale, (; se=x, sigma=ones(2)))
+end
+
+@testset "Float64 already has the requested floating type" begin
+    for (spec, x) in ((as_float, -0.0), (as_floats, [-1.0, 0.0, 1.0]))
+        f = emit(spec, (; x))
+        @test f.text == "predict(port1) = port1"
+        @test f.dims == size(x)
+        @test isequal(RK.prepare(spec; want=:y)(x), x)
+    end
+    # Integer conversion changes type. Deferred calls must stay guarded.
+    @test_throws ArgumentError emit(as_float, (; x=1))
+    @test_throws "lazy branch" emit(guarded, (; x=-1000.0))
+end
+
+end

@@ -503,6 +503,9 @@ function scalar!(ctx, f, args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
     f === RK._native_exp && (f = exp)
+    if f === float && length(args) == 1 && only(args).element === Float64
+        return Term(only(args).code, Float64, n)
+    end
     if f === (*) && length(args) > 2 && all(x -> x.element === Float64, args)
         # Julia multiplies three or more real scalars from the left.
         return foldl((a,b) -> scalar!(ctx, *, (a,b)), args)
@@ -655,6 +658,17 @@ function select!(lower, env, condition, yes, no)
     Term("ifelse$dot($c, $a, $b)", Float64, n, nothing, n !== nothing)
 end
 
+# Julia helpers carry a Val object, but _kernel_native_broadcasts
+# constructs Base.Val(2) inside the broadcast. Recognize it only as
+# the literal exponent of Base.^, never as a general numeric value.
+function dotted_square(args)
+    length(args) == 5 && args[2] === GlobalRef(Base, :literal_pow) &&
+        args[3] === GlobalRef(Base, :^) || return false
+    exponent = args[5]
+    Meta.isexpr(exponent, :call, 2) && exponent.args[1] === GlobalRef(Base, :Val) &&
+        exponent.args[2] === 2
+end
+
 function expr!(ctx, ex, env, mod, captures)
     if ex isa Symbol && haskey(env, ex)
         env[ex] === nothing && unsupported("uninitialized local $ex")
@@ -708,15 +722,14 @@ function expr!(ctx, ex, env, mod, captures)
         return read_index(ctx, lower.(ex.args)...)
     elseif Meta.isexpr(ex, :call)
         f = lower(first(ex.args))
-        # A helper's lowered code carries a Val{2} object and the actual
-        # power function. Only this call has the same meaning as x^2.
-        if (f === (^) && length(ex.args) == 3 && ex.args[3] === 2) ||
+        dotted = f === RK._native_broadcasted && dotted_square(ex.args)
+        if dotted || (f === (^) && length(ex.args) == 3 && ex.args[3] === 2) ||
            (f === Base.literal_pow && length(ex.args) == 4 &&
             ex.args[2] === (^) && ex.args[4] === Val(2))
             x = lower(ex.args[end-1])
-            x isa Term && x.element === Float64 && (x.n === nothing || x.mapped) ||
+            x isa Term && x.element === Float64 && (dotted || x.n === nothing || x.mapped) ||
                 unsupported("non-real square")
-            return call!(ctx, *, (x,x))
+            return call!(ctx, *, (x,x); broadcast=dotted)
         elseif (f === RK._native_mul || f === (*)) && length(ex.args) == 3 &&
                ex.args[2] === 2 && (ex.args[3] === GlobalRef(Base.MathConstants, :π) ||
                                    ex.args[3] === GlobalRef(Base.MathConstants, :pi))
