@@ -77,10 +77,11 @@ _check!(c::_Check, assigned, s::Copy) =
     _assign!(c, assigned, s.destination, (_copy_check(c, _read!(c, assigned, s.source, s), s)), s)
 function _copy_check(c::_Check, @nospecialize(T), step)
     _copies(T) || _refuse(c, "`", _step_label(step), "` cannot copy a value of type ", T,
-        "; arrays, bits values, and tuples and named tuples of these are copied")
+        "; bits values, arrays of bits values, and tuples and named tuples of these are copied")
     T
 end
-_copies(@nospecialize(T)) = isbitstype(T) || T <: AbstractArray ||
+# The types whose copy shares no storage with the original.
+_copies(@nospecialize(T)) = isbitstype(T) || (T <: AbstractArray && isbitstype(eltype(T))) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_copies, fieldtypes(T)))
 
 function _check!(c::_Check, assigned, s::Literal)
@@ -209,4 +210,19 @@ function Procedure(name::Symbol; inputs, outputs, output_names = outputs, body, 
         input_names, out, names, steps)
     _check_hints(p)
     p
+end
+
+"""
+    with_body(procedure, body) -> Procedure
+
+The procedure with other steps, checked again. Every name the new steps
+assign keeps the type it had; a new name takes the type its step gives it.
+"""
+function with_body(p::Procedure, body)
+    steps = _block(body)
+    assigned = Set{Symbol}()
+    foreach(s -> assigned_in(s, assigned), steps)
+    Procedure(p.name; inputs = [n => type_of(p, n) for n in p.inputs], outputs = p.outputs,
+        output_names = p.output_names, body = steps,
+        types = Dict(v.name => v.type for v in p.variables if v.name in assigned && !(v.name in p.inputs)))
 end

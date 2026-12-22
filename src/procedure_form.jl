@@ -212,8 +212,9 @@ end
 """
     Copy(destination, source)
 
-The value of `source` in storage of its own: arrays are copied, also inside
-tuples and named tuples. As a value this is `Assign(destination, source)`.
+The value of `source` in storage of its own: arrays of bits values are
+copied, also inside tuples and named tuples. As a value this is
+`Assign(destination, source)`. Other types are refused.
 """
 struct Copy <: Step
     destination::Symbol
@@ -270,7 +271,8 @@ ReadSlice(destination::Symbol, array::Symbol, index::Symbol; dimension::Integer,
 
 `in_place = true` writes the storage of `array`, which is then `destination`
 too. It gives the same result only where no name that is read later holds
-that storage, and nothing checks that for a step written by hand.
+that storage. [`update_in_place`](@ref) sets it where that holds; nothing
+checks a step written by hand.
 """
 struct ReplaceSlice <: Step
     destination::Symbol

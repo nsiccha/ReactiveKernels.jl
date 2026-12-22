@@ -177,6 +177,121 @@ end
     @test a == [1.0, 2.0, 3.0]
 end
 
+@testset "slice updates are written in place where no later read can see it" begin
+    zero_cols = FunctionCallee(:zero_cols, (col, n) -> zeros(length(col), n))
+    zeros_count = FunctionCallee(:zeros_count, (col, n) -> (zeros(length(col), n), length(col)); outputs = 2)
+    scaled = FunctionCallee(:scaled, (col, s) -> col .* s)
+    flat = FunctionCallee(:flat, buf -> vec(buf))                   # the array's own storage
+    record = FunctionCallee(:record, (buf, total) -> (; buf, total))  # holds the array
+    record_sum = FunctionCallee(:record_sum, rec -> sum(rec.buf) + rec.total)
+    plus = FunctionCallee(:plus, (a, b) -> a + b)
+    write_column(array, index, value) = ReplaceSlice(array, array, index, value; dimension = 2)
+    repeat_i(steps...) = Repeat(:n, Step[steps...]; index = :i)
+    program(outputs, steps...) = Procedure(:storage; inputs = [:col => Vector{Float64}, :n => Int],
+        outputs, body = Step[steps...])
+    col = [1.0, 2.0, 3.0, 4.0]
+    in_place(p) = (found = Set{Symbol}(); each_step(s -> s isa ReplaceSlice && s.in_place && push!(found, s.array), p); found)
+    copied(p) = (found = Symbol[]; each_step(s -> s isa Copy && push!(found, s.destination), p); sort!(found))
+    each_step(f, p::Procedure) = each_step(f, p.body)
+    each_step(f, block::Vector{Step}) = for s in block
+        f(s)
+        foreach(b -> each_step(f, b), P.blocks(s))
+    end
+    # The transformed procedure gives the reference results of the original,
+    # and what filling `n` columns allocates at two sizes.
+    function check(p; n = 3)
+        q = update_in_place(p)
+        f = compiled(q)
+        @test f(col, n) == interpret(p, col, n) == interpret(q, col, n)
+        @test col == [1.0, 2.0, 3.0, 4.0]
+        f(col, 64)
+        q, ((@allocated f(col, 64)), (@allocated f(col, 256)))
+    end
+    linear((small, large)) = large < 8 * small
+
+    start = Call(:buf, zero_cols, (:col, :n))
+    fill = (Call(:tmp, scaled, (:col, :i)), write_column(:buf, :i, :tmp))
+    sum_buf = Call(:total, total, :buf)
+
+    # A read after the loop does not make each write copy.
+    q, cost = check(program((:buf, :total), start, repeat_i(fill...), sum_buf))
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf] && linear(cost)
+    @test isempty(slice_copies(q))
+    # Read between the writes: every pass sees the columns written so far.
+    q, cost = check(program((:buf, :total), start, sum_buf, repeat_i(sum_buf, Call(:sum, plus, (:total, :i)),
+        Call(:tmp, scaled, (:col, :sum)), write_column(:buf, :i, :tmp))))
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf] && linear(cost)
+    # One call that gives several outputs starts the array.
+    q, cost = check(program((:buf, :k), Call((:buf, :k), zeros_count, (:col, :n)), repeat_i(fill...)))
+    @test in_place(q) == Set([:buf]) && linear(cost)
+
+    # `flat` is the array's own storage. Read after more writes, it keeps its
+    # value through one copy where it is assigned.
+    q, cost = check(program((:buf, :flat), start, repeat_i(fill...), Call(:flat, flat, :buf),
+        repeat_i(Call(:tmp, scaled, (:col, :n)), write_column(:buf, :i, :tmp))))
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf, :flat] && linear(cost)
+    # Read only before the next write, it needs no copy.
+    q, _ = check(program((:buf, :total), start, repeat_i(fill...), Call(:flat, flat, :buf),
+        Call(:total, total, :flat), write_column(:buf, :n, :col)))
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf]
+    # Held by a record, and by a value taken from one that shares it.
+    q, cost = check(program((:buf, :total), start, sum_buf, repeat_i(fill...),
+        Call(:rec, record, (:buf, :total)), write_column(:buf, :n, :col), Call(:total, record_sum, :rec)))
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf, :rec] && linear(cost)
+    q, _ = check(program((:buf, :late), start, repeat_i(fill...), Call(:flat, flat, :buf),
+        Call(:late, flat, :flat), write_column(:buf, :n, :col)))
+    @test copied(q) == [:buf, :flat]
+    # Borrowed in one pass of a loop and read in the next, after the write.
+    q, _ = check(program((:buf, :total), start, Call(:flat, flat, :buf), sum_buf,
+        repeat_i(Call(:sum, total, :flat), Call(:total, plus, (:total, :sum)), Call(:flat, flat, :buf), fill...)))
+    # Only the value assigned inside the loop is read after a write.
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf, :flat]
+    @test q.body[2:4] == [Copy(:buf, :buf), Call(:flat, flat, :buf), sum_buf]
+    @test q.body[5].body[3:4] == [Call(:flat, flat, :buf), Copy(:flat, :flat)]
+    # The value written shares the array it is written to.
+    q, _ = check(program(:buf, start, repeat_i(fill...), Call(:flat, flat, :buf),
+        ReadSlice(:x, :flat, :n; dimension = 1), ReplaceSlice(:flat, :flat, :n, :x; dimension = 1),
+        Call(:tmp, scaled, (:col, :n)), Call(:view, FunctionCallee(:first_column, buf -> view(buf, :, 1)), :buf),
+        Call(:tmp, plus, (:tmp, :view)), write_column(:buf, :n, :tmp)))
+    @test in_place(q) == Set([:buf, :flat])
+
+    # Another name for the array, read after a write: one copy cannot separate
+    # the two, so the array keeps its copy per write, and the reason is given.
+    renamed = program((:buf, :other), start, Assign(:other, :buf), repeat_i(fill...))
+    q, _ = check(renamed)
+    @test isempty(in_place(q)) && isempty(copied(q))
+    @test slice_copies(renamed) == slice_copies(q) ==
+        [:buf => "`other` is another name for it (`other = buf`) and is read after a write"]
+    # Read before the next write, the second name changes nothing.
+    q, cost = check(program((:buf, :total), start, repeat_i(fill...), Assign(:other, :buf), Call(:total, total, :other)))
+    @test in_place(q) == Set([:buf]) && linear(cost)
+    # An updated copy under another name leaves the array it came from alone.
+    q, _ = check(program((:buf, :other), start, repeat_i(fill...), Call(:tmp, scaled, (:col, :n)),
+        ReplaceSlice(:other, :buf, :n, :col; dimension = 2), write_column(:other, :n, :tmp),
+        write_column(:buf, :n, :tmp)))
+    @test in_place(q) == Set([:buf, :other]) && copied(q) == [:buf]
+    # An array assigned by a plain assignment keeps its copies.
+    assigned = program(:buf, start, Assign(:kept, :buf), Assign(:buf, :kept), repeat_i(fill...))
+    @test slice_copies(assigned) == [:buf => "`buf = kept` assigns it without a copy"]
+    @test isempty(in_place(first(check(assigned))))
+
+    # An input that is updated is copied once, on entry; in a `while` and in a
+    # branch the writes are in place too.
+    under_n = FunctionCallee(:under_n, (i, n) -> i < n)
+    p = Procedure(:inputs; inputs = [:a => Vector{Float64}, :n => Int, :flag => Bool], outputs = (:a, :i),
+        body = [Literal(:i, 0), Literal(:x, 2.0),
+            While([Call(:go, under_n, (:i, :n))], :go,
+                [Call(:i, plus, (:i, :n)), Literal(:i, 1), If(:flag, [ReplaceSlice(:a, :a, :i, :x; dimension = 1)])])])
+    a = [1.0, 1.0, 1.0]
+    q = update_in_place(p)
+    @test in_place(q) == Set([:a]) && copied(q) == [:a] && q.body[1] == Copy(:a, :a)
+    @test compiled(q)(a, 1, true) == interpret(p, a, 1, true) == (a = [2.0, 1.0, 1.0], i = 1)
+    @test compiled(q)(a, 1, false) == interpret(p, a, 1, false) == (a = [1.0, 1.0, 1.0], i = 1)
+    @test a == [1.0, 1.0, 1.0]
+    # The transform changes nothing it has already decided.
+    @test update_in_place(q).body == [Copy(:a, :a); q.body]
+end
+
 @testset "open calls and mapped callees" begin
     gradient = External(:gradient; inputs = (Vector{Float64},), outputs = (Float64, Vector{Float64}))
     kick = FunctionCallee(:kick, (p, g, h) -> p .+ (h / 2) .* g)
