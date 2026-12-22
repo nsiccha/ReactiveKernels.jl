@@ -190,7 +190,7 @@ gather(::MatrixTerm, _) = unsupported("matrix indexing")
 function constant!(ctx, x::Float64)
     # FlatPPL prints a literal NaN this way. It cannot be stored in JSON.
     isnan(x) && return Term("divide(0.0, 0.0)", Float64)
-    isfinite(x) || unsupported("nonfinite scalar")
+    isinf(x) && return Term(signbit(x) ? "(-inf)" : "inf", Float64)
     name = "$(ctx.name)_c$(length(ctx.constants)+1)"
     push!(ctx.constants, name => x)
     Term("bound.$name", Float64)
@@ -260,10 +260,9 @@ include("flatppl_cells.jl")
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
 function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing)
-    # Split operations retain the complete computation in their call field,
-    # just as for _cpp_source_operation. Leave splitting to the target.
-    f isa Union{RK._KernelSplit,RK._KernelReduction} && (f = f.call)
-    f isa RK._KernelBranch && unsupported("lazy branch")
+    # The call retains the complete source, including the guard and both
+    # arms of a branch. Check those together before emitting a selection.
+    f isa Union{RK._KernelSplit,RK._KernelReduction,RK._KernelBranch} && (f = f.call)
     f isa RK._KernelSource && f.companion !== nothing ||
         unsupported("operation without a generated body")
     names, body, captures = RK._translation_op_body(f, source)
@@ -572,17 +571,10 @@ function scalar!(ctx, f, args)
         # Keep Julia's left-to-right order, including in a broadcast or plate.
         return foldl((a,b) -> scalar!(ctx, f, (a,b)), args)
     end
-    # Only translate eager scalar operations present in the input graph.
-    # A _KernelBranch still requires lazy control flow.
-    if n === nothing
-        if f === (<=) && length(args) == 2 && all(x -> x.element === Float64, args)
-            return Term("($(args[1]) <= $(args[2]))", Bool)
-        elseif f === (&) && length(args) == 2 && all(x -> x.element === Bool, args)
-            return Term("($(args[1]) && $(args[2]))", Bool)
-        elseif f === ifelse && length(args) == 3 && args[1].element === Bool &&
-               args[2].element === args[3].element === Float64
-            return Term("ifelse($(join(args, ", ")))", Float64)
-        end
+    if is_predicate(f)
+        return predicate(f, args)
+    elseif n === nothing && f === ifelse && length(args) == 3 && args[1].element === Bool
+        return selection(args...)
     end
     # Packed positions often combine an offset with an index. Track the
     # extrema, including a negative stride, until the eventual gather.
@@ -687,48 +679,102 @@ function scoped!(ctx, bindings, body, outer, mod, captures)
     result
 end
 
-# Selection is safe only between values already in scope. Never descend
-# into an untaken expression to synthesize its value. A short-circuit
-# comparison may likewise read only existing numbers or literals.
-function select!(lower, env, condition, yes, no)
-    function operand(ex)
-        if Meta.isexpr(ex, :block)
-            lines = filter(x -> !(x isa LineNumberNode), ex.args)
-            length(lines) == 1 || unsupported("lazy branch")
-            return operand(only(lines))
-        end
-        ex isa Float64 || ex === 0 || (ex isa Symbol && haskey(env, ex)) ||
-            unsupported("lazy branch")
-        x = lower(ex)
-        x isa Term && (x.n === nothing || x.mapped) &&
-            (x.element === Float64 || ex === 0) || unsupported("branch operand")
-        x
+# A mapped column supplies one scalar per plate cell. A whole array cannot
+# serve as a Julia condition or as an operand of a scalar branch.
+branch_scalar(x) = x isa Term && (x.n === nothing || x.mapped)
+
+is_predicate(f) = any(op -> op === f, (<, <=, >, >=, ==, !=, &, |, !))
+
+function predicate(f, args)
+    n = axis(args)
+    dot = n === nothing ? "" : "."
+    if f === (!) && length(args) == 1 && only(args).element === Bool
+        return Term("($(dot)!$(only(args)))", Bool, n)
     end
-    function compare(ex)
-        Meta.isexpr(ex, :call, 3) || unsupported("branch comparison")
-        f = lower(ex.args[1])
-        f === (==) || f === (!=) || unsupported("branch comparison")
-        a, b = operand.(ex.args[2:3])
-        n = axis((a,b))
-        dot = n === nothing ? "" : "."
-        # FlatPPL equality accepts discrete values. The two ordered
-        # comparisons also give false if either real operand is NaN.
-        eq = "(($a $dot<= $b) $dot&& ($b $dot<= $a))"
-        Term(f === (==) ? eq : "($(dot)!$eq)", Bool, n)
+    length(args) == 2 || unsupported("branch comparison")
+    a, b = args
+    if (f === (&) || f === (|)) && a.element === b.element === Bool
+        op = f === (&) ? "&&" : "||"
+        return Term("($a $dot$op $b)", Bool, n)
     end
-    c = if Meta.isexpr(condition, :&&, 2)
-        a, b = compare.(condition.args)
-        n = axis((a,b))
-        op = n === nothing ? "&&" : ".&&"
-        Term("($a $op $b)", Bool, n)
-    else
-        compare(condition)
-    end
-    a, b = operand(yes), operand(no)
+    # In a comparison with a real, the integer literal zero is exact.
+    all(x -> x.element === Float64 || (x.element === Int && x.code == "0"), args) ||
+        a.element === b.element === Int || unsupported("branch comparison")
+    # Use the same two ordered comparisons for strict order and real
+    # equality (FlatPPL's == is discrete). Both are false for NaN. Keep
+    # the tie explicit so a strict selection differentiates its false arm
+    # at equality, even when the two values there are equal.
+    ab, ba = "($a $dot<= $b)", "($b $dot<= $a)"
+    f === (<=) && return Term(ab, Bool, n)
+    f === (>=) && return Term(ba, Bool, n)
+    f === (<) && return Term("($ab $dot&& $(dot)!$ba)", Bool, n)
+    f === (>) && return Term("($ba $dot&& $(dot)!$ab)", Bool, n)
+    f === (==) || f === (!=) || unsupported("branch comparison")
+    eq = "($ab $dot&& $ba)"
+    Term(f === (==) ? eq : "($(dot)!$eq)", Bool, n)
+end
+
+function selection(c, a, b)
     a.element === b.element === Float64 || unsupported("non-real selection")
-    n = axis((c,a,b))
+    n = axis((c, a, b))
     dot = n === nothing ? "" : "."
     Term("ifelse$dot($c, $a, $b)", Float64, n, nothing, n !== nothing)
+end
+
+# FlatPPL's ifelse is eager. Supply each partial or nonlinear operation
+# with regular arguments on inactive lanes, *before* evaluating it. For
+# example, merely selecting away log(0) leaves a 0/0 in the reverse pass.
+# Addition, subtraction and float(::Float64) have constant partials.
+function branch_call!(ctx, f, args, active)
+    is_predicate(f) && return mapped(predicate(f, args), true)
+    all(x -> x.element === Float64, args) || unsupported("lazy branch: non-real arithmetic")
+    if f === (*) || f === RK._native_mul || f === (/) ||
+       any(op -> op === f, (exp, RK._native_exp, expm1, tanh, sin, cos, abs, sqrt, log))
+        if active !== nothing
+            args = map(x -> selection(active, x, Term("1.0", Float64)), args)
+        end
+    elseif !(f === (+) || f === (-) || (f === float && length(args) == 1))
+        unsupported("lazy branch: unsupported call to $f")
+    end
+    mapped(scalar!(ctx, f, args), true)
+end
+
+function branch!(ctx, lower, ex, active=nothing)
+    child(x) = branch!(ctx, lower, x, active)
+    under(c) = active === nothing ? c : mapped(predicate(&, (active, c)), true)
+    if Meta.isexpr(ex, :block)
+        lines = filter(x -> !(x isa LineNumberNode), ex.args)
+        length(lines) == 1 || unsupported("lazy branch: multiple statements")
+        return child(only(lines))
+    elseif Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, :&&, 2) || Meta.isexpr(ex, :||, 2)
+        c = child(ex.args[1])
+        c.element === Bool || unsupported("non-Boolean branch condition")
+        neg = mapped(predicate(!, (c,)), true)
+        if ex.head === :if
+            yes = branch!(ctx, lower, ex.args[2], under(c))
+            no = branch!(ctx, lower, ex.args[3], under(neg))
+            return selection(c, yes, no)
+        end
+        conjunction = ex.head === :&&
+        rhs = branch!(ctx, lower, ex.args[2], under(conjunction ? c : neg))
+        return mapped(predicate(conjunction ? (&) : (|), (c, rhs)), true)
+    elseif Meta.isexpr(ex, :call)
+        head = first(ex.args)
+        head isa Union{Symbol,GlobalRef,Function,QuoteNode} || unsupported("lazy branch: callee")
+        f = lower(head)
+        if f === (^) && length(ex.args) == 3 && ex.args[3] === 2
+            x = child(ex.args[2])
+            return branch_call!(ctx, *, (x, x), active)
+        end
+        return branch_call!(ctx, f, child.(ex.args[2:end]), active)
+    end
+    # Do not let a general expression reader speculate a gather, an
+    # assignment, a call through a computed callee, or another effect.
+    ex isa Union{Symbol,GlobalRef,Float64,Int,Bool} ||
+        unsupported("lazy branch: deferred expression")
+    x = lower(ex)
+    branch_scalar(x) || unsupported("lazy branch: non-scalar operand")
+    x
 end
 
 # Julia helpers carry a Val object, but _kernel_native_broadcasts
@@ -789,8 +835,8 @@ function expr!(ctx, ex, env, mod, captures)
         return expr!(ctx, v, env, mod, captures)
     end
     lower(x) = expr!(ctx, x, env, mod, captures)
-    if Meta.isexpr(ex, :if, 3)
-        return select!(lower, env, ex.args...)
+    if Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, :&&, 2) || Meta.isexpr(ex, :||, 2)
+        return branch!(ctx, lower, ex)
     elseif Meta.isexpr(ex, :block)
         result = nothing
         for line in ex.args
@@ -1360,9 +1406,12 @@ products, sums or differences within the same vector. For a plate
 of local gathers from packed vector blocks, bind the integer index
 column with `flatppl_segments` too. Every index cell must be nonempty.
 A vector result from each such cell is concatenated in cell order.
-Inlined child calls retain their local bindings. An equality guard can select between
-existing real values. Branches with deferred computations and empty
-scans are unsupported. The caller supplies data, distributions and queries.
+Inlined child calls retain their local bindings. Scalar guards such as
+`x <= 0 ? -Inf : log(x)` can select between real arithmetic expressions.
+RK protects inputs to the unused calculation before evaluating it.
+Supply valid arguments on the selected path. Guarded array reads,
+arbitrary calls in an arm and empty scans are unsupported.
+The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
                         want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel)

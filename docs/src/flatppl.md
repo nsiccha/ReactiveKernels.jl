@@ -153,13 +153,32 @@ Mapped columns supply individual elements. A child inlined in a `let`
 retains argument checks and local names. Typed locals require compatible
 values without implicit conversions.
 
-An expression such as `(x - m) / (s == 0 && x == m ? 1.0 : s)`
-selects the denominator before division. Here both alternatives are
-available values. The supported comparisons are `==` and `!=` on
-real values, including comparison to zero. A branch that needs to
-defer a calculation or an array access remains unsupported. Supply
-valid arguments to mathematical functions, including positive values
-for a finite logarithm. Recursive helpers and empty scans are unsupported.
+## Guard a density
+
+Keep the support check in the kernel. This exponential log density
+includes zero and returns `-Inf` below zero.
+
+```@example flatppl
+@kernel exponential_score(x, scale) = begin
+    log_scale = log(scale)
+    score = x < 0 ? -Inf : -log_scale - x / scale
+end
+score = ReactiveKernels.flatppl_source(exponential_score, (x=0.0, scale=2.0))
+print(score)
+```
+
+In scalar code and plate cells, nest branches and combine flags or
+real comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) with `&&`, `||`, `&` or `|`.
+Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`), `log`, `sqrt`, `exp`,
+`expm1`, `tanh`, `sin`, `cos` and `abs`.
+
+FlatPPL evaluates both alternatives of `ifelse`. For `x <= 0 ? -Inf : log(x)`,
+RK gives the unused logarithm a positive input, keeping its derivative
+finite at zero. Supply valid arguments on the selected path. Arms with
+array reads, helper calls or multiple statements remain unsupported,
+as do recursion and empty scans.
+
+## Sum a vector per cell
 
 For per-cell sums and lengths, pass the original vectors to
 `flatppl_source`. Pack them with `flatppl_segments` for the model.
