@@ -159,7 +159,12 @@ _ad_name_active(::Val{A}, values) where {A} = A isa Symbol ? values : NamedTuple
 # value it belongs to: a backend pairs each value with a tangent of its type.
 _ad_like_value(value::AbstractArray, tangent::AbstractArray, what) =
     size(value) != size(tangent) ? _ad_like_value_error(value, tangent, what) :
-    tangent isa typeof(value) ? tangent : convert(typeof(value), tangent)
+    tangent isa typeof(value) ? tangent : _ad_converted_tangent(value, tangent, what)
+_ad_converted_tangent(value, tangent, what) = convert(typeof(value), tangent)
+# No other array can be converted to a view of a parent.
+_ad_converted_tangent(value::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose},
+    tangent, what) = throw(ArgumentError("$what cannot be paired with its value, which is a " *
+        "$(nameof(typeof(value))) of another array; make the value an array of its own, as `copy(...)` does"))
 _ad_like_value(value::T, tangent::Number, what) where {T<:Number} = convert(T, tangent)
 _ad_like_value(value::Tuple{}, tangent::Tuple{}, what) = ()
 _ad_like_value(value::Tuple, tangent::Tuple, what) =

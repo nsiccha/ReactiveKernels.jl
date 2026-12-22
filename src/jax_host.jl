@@ -174,8 +174,12 @@ _host_emit_lines!(ctx::_JaxContext, lines, extra::Int = 0) =
 
 # A local read as a value: a list is read as an array.
 _host_tuple_vector(T) = T isa Type && T <: AbstractVector && eltype(T) <: Tuple
+# A list of named tuples, written as one (`[f(x) for x in xs]`). A named scan's
+# outputs have the same type and are held as columns.
+_host_record_list(T) = T isa Type && T <: AbstractVector && eltype(T) <: NamedTuple
+_host_record_list(v::_PyVal) = _host_record_list(v.T) && startswith(v.code, "[") && endswith(v.code, "]")
 _host_read(ctx::_JaxContext, v::_PyVal) = ctx.host !== nothing &&
-    (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) ?
+    (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) && !_host_record_list(v.T) ?
     _PyVal("np.asarray(" * v.code * ", dtype=" * _host_dtype(_jax_eltype(v.T)) * ")", v.T, true) : v
 # A local read in place (appended to, indexed, measured, iterated).
 _host_raw(ctx::_JaxContext, ex) = ex isa Symbol && haskey(ctx.locals, ex) ? ctx.locals[ex] :
@@ -221,7 +225,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     _jax_translation_only(v) && (ctx.locals[lhs] = v; return)
     v.T === Union{} && return
     h = ctx.host
-    listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T)
+    listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T) || _host_record_list(v)
     # A local a loop grows stays a list whatever it is bound to: a fresh one.
     lhs in h.growing && !listed && _jax_is_array(v.T) &&
         (v = _PyVal("list(" * v.code * ")", v.T, true); listed = true)

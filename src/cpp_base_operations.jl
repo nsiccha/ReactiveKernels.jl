@@ -183,11 +183,14 @@ function _cpp_median(ctx, x)
     x, E = _cpp_ordered_values(ctx, "median", x)
     E <: AbstractFloat ? _cpp_call(ctx, _median_of_floats, Any[x, E]) : _cpp_call(ctx, _median_of_integers, Any[x])
 end
-function _cpp_quantile(ctx, x, p, alpha = 1.0, beta = alpha)
-    x, _ = _cpp_ordered_values(ctx, "quantile", x)
+function _cpp_quantile(ctx, x, p)
+    x, E = _cpp_ordered_values(ctx, "quantile", x)
     p isa _CppBroadcast && (p = _cpp_materialize(ctx, p))
-    several = only(_cpp_argtypes(Any[p])) <: AbstractVector
-    _cpp_call(ctx, several ? _quantiles_of : _quantile_of, Any[x, p, alpha, beta])
+    Q = only(_cpp_argtypes(Any[p]))
+    several = Q <: AbstractVector
+    P, near = _quantile_types(E, several ? eltype(Q) : Q)
+    one = _cpp_literal(ctx, 1.0)
+    _cpp_call(ctx, several ? _quantiles_of : _quantile_of, Any[x, p, one, one, P, _cpp_literal(ctx, near)])
 end
 # `repeat(x; inner, outer)` with integer counts (`_cpp_repeat_counts`).
 function _cpp_repeat_keywords(ctx, args, kw)

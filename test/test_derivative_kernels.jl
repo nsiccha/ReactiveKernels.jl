@@ -324,6 +324,22 @@ end
           (34.0, [4.0, 8.0], [2.0, 2.0, 2.0], 17.0)
 end
 
+@testset "a cotangent of a view" begin
+    # Enzyme pairs a value with a cotangent of its type, and only the value's own parent gives one.
+    @kernel leading(x::Vector{Float64}) = begin
+        doubled = 2 .* x
+        y = view(doubled, 1:2)
+    end
+    pulled = ad_value_and_pullback_kernel(leading, AutoEnzyme(); active = :x, want = :y)
+    @test_throws "make the value an array of its own" pulled([1.0, 2.0, 3.0], [1.0, 1.0])
+    @kernel copied(x::Vector{Float64}) = begin
+        doubled = 2 .* x
+        y = copy(view(doubled, 1:2))
+    end
+    pulled = ad_value_and_pullback_kernel(copied, AutoEnzyme(); active = :x, want = :y)
+    @test pulled([1.0, 2.0, 3.0], [1.0, 10.0]) == ([2.0, 4.0], [2.0, 20.0, 0.0])
+end
+
 @testset "authored derivatives inside the differentiated kernel" begin
     @test values_of(weighted_slope, (:total, :dx), [0.0, -Inf, Inf], [4.0, 1.0, 1.0]) == (3.0, [1.0, 0.0, 0.0])
     @test values_of(shifted_slope, (:density, :dz, :dm), [1.0, 1.0], [0.0, 2.0], PRECISION) ==

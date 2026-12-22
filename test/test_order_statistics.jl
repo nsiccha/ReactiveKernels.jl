@@ -37,6 +37,19 @@ end
 @kernel density(x::Vector{Float64}) = begin
     lp::Float64 = median(x .^ 2) + 3 * quantile(x .^ 3, 0.3) - sum(abs2, sort(x)[1:2])
 end
+# Numbers of 32 bits: where two are taken as equal, and what is rounded, is in their type.
+@kernel single_precision(x::Vector{Float32}, p::Float32) = begin
+    y = x .* 2.0f0
+    s = sort(y)
+    result = vcat(quantile(y, p), quantile(y, 0.3), searchsortedfirst(s, 0.2), searchsortedlast(s, 0.4f0))
+    return result
+end
+@kernel of_integers(x::Vector{Int}, p::Float64) = begin
+    y::Float64 = quantile(x .+ 1, p)
+end
+@kernel shaped(x::Vector{Float64}, alpha::Float64, beta::Float64) = begin
+    y::Float64 = quantile(x .* 2.0, 0.4; alpha, beta)
+end
 const VECTORS = ([0.3, -1.0, 2.0, -1.0, 0.0], [4.0, 1.0, 1.0, 3.0], [2.5], [-0.0, 0.0, -0.0, 1.0, 1.0, 1.0])
 ranks(y) = [(count(<(v), y) + 1 + count(<=(v), y)) / 2 for v in y]
 
@@ -57,6 +70,15 @@ if rk_jax_available()
         for x in VECTORS
             @test only(rk_jax_evaluate(source, "kernel", (x,)).value) ≈ prepare(summary)(x)
         end
+        source = jax_source(single_precision)
+        for x in (Float32[0.1, 0.2, 0.15, 0.7], Float32[1, 1 + 1.0f-4, 1 + 3.0f-4, 2]), p in (0.0f0, 0.3f0, 0.77f0)
+            @test only(rk_jax_evaluate(source, "kernel", (x, p)).value) ≈ prepare(single_precision)(x, p) rtol = 1e-7
+        end
+        @test rk_jax_evaluate(jax_source(of_integers; want = :y), "kernel", ([5, 1, 9], 0.4)).value ≈ quantile([6, 2, 10], 0.4)
+        source = jax_source(shaped; want = :y)
+        @test rk_jax_evaluate(source, "kernel", (VECTORS[1], 0.2, 0.7)).value ≈ prepare(shaped)(VECTORS[1], 0.2, 0.7)
+        @test_throws r"alpha parameter out of \[0,1\] range" rk_jax_evaluate(source, "kernel", (VECTORS[1], 1.2, 0.7))
+        @test_throws r"beta parameter out of \[0,1\] range" rk_jax_evaluate(source, "kernel", (VECTORS[1], 0.2, -0.1))
         @test isnan(rk_jax_evaluate(jax_source(middle_only; want = :y), "kernel", ([1.0, NaN, 3.0],)).value)
         @test prepare(middle_only)([1.0, NaN, 3.0]) |> isnan
         x = [0.7, -0.4, 1.9, 0.1, -1.3, 0.9]

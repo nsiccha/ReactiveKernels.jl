@@ -665,14 +665,19 @@ end
 # data matrices (`_rk_matrix_rows`, whose bounds are `:max_rows`) is stored
 # with a common column count, its rows padded (`common_matrix_columns`).
 function _jax_packed_rows_fallback(ctx, x::_PyVal)
-    path = ctx.mod.path
-    if length(path) >= 2
-        key = (last(path[1]).id, last(path[2]).id)
-        key in ctx.mod.cell_data && !haskey(ctx.mod.cell_reasons, key) && return true
-    end
+    _jax_host_first(ctx) && return true
     rows = x.origin.rows
     rows isa _JaxSizeBound && rows.kind === :max_rows &&
         !haskey(ctx.mod.helper_names, :common_matrix_columns)
+end
+
+# Whether what is emitted now is a data-only recipe of a top-level plate's cell
+# that `prepare_data` can compute as far as is known: a refusal moves it there.
+function _jax_host_first(ctx)
+    path = ctx.mod.path
+    length(path) >= 2 || return false
+    key = (last(path[1]).id, last(path[2]).id)
+    key in ctx.mod.cell_data && !haskey(ctx.mod.cell_reasons, key)
 end
 
 function _jax_packed_index(ctx, x, indices; target = false)

@@ -17,6 +17,11 @@ end
     end
     total = sum(powers) * m + sum(table)
 end
+# A string of the data is a Python value while JAX traces too, by a helper of its own.
+@kernel labelled(x::Vector{Float64}, label::String, n::Int) = begin
+    scaled = label == "twice" ? 2 .* x : x
+    result = vcat(scaled, zeros(n - length(x)))
+end
 
 @testset "integer inputs fixed while JAX traces" begin
     # Without the statement the emission is refused, and the message names it.
@@ -34,6 +39,8 @@ end
     both = jax_source(stored; want = :total, static = :n)
     @test occursin("m: ArrayLike", both.text)
     if rk_jax_available()
+        named = jax_source(labelled; want = :result, static = :n, data = (:label,))
+        @test rk_jax_evaluate(named, "kernel", ([1.0, 2.0], "twice", 3); prepare = true).value == [2.0, 4.0, 0.0]
         mktempdir() do dir
             write(joinpath(dir, "padded.py"), source.text)
             write(joinpath(dir, "stored.py"), both.text)

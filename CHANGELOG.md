@@ -50,8 +50,11 @@ are recorded in the git history only.
   a named tuple with one field for each result: `p = pair(x)` and then
   `p.squared`, also in a loop or a comprehension. `p[2]` and
   `(a, b) = pair(x)` work as before. A comparison with a plain tuple is now
-  false. Where a tuple is needed, declare it:
-  `p::Tuple{Float64,Float64} = pair(x)`.
+  false, and a named tuple takes no broadcast (`p .* 2`) or range (`p[1:2]`).
+  Where a tuple is needed, declare it: `p::Tuple{Float64,Float64} = pair(x)`.
+  A branch whose other arm is a plain tuple, or a kernel with results of other
+  names, still gives a tuple, and so does a kernel defined inside a function,
+  which its caller calls as a function.
 - `(; a, b) = child(x)` binds the results of a called kernel by name, in any
   order, and computes no result that nothing reads. `(; a, b) = f(x)` for an
   input `f` is recorded as a call of that input followed by two field reads.
@@ -79,6 +82,10 @@ are recorded in the git history only.
   `quantile` too.
 - Fixed: `prepare(spec; bound)` of a branch that gives several results and
   whose condition is not bound threw `ArgumentError: Tuple contains 2 elements`.
+- Fixed: a kernel called in a loop or a branch wrote the caller's variable where
+  a value inside it had the same name. With `y = x .+ h` in the called kernel,
+  the caller's own `y` was lost without an error, natively and in every
+  generated language, if the called kernel checks its inputs' types.
 - Fixed: `ad_gradient` of a `replica` of a prepared derivative threw
   `UndefVarError: B`.
 - Public ways to read a kernel's structure: `selected_recipe(plan, value)`

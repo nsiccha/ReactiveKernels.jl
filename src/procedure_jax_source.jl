@@ -62,7 +62,9 @@ as for `jax_function`. A kernel that is only ever called with such an integer
 takes it as fixed too, so it can size an array with it. `runtime_checks` is that
 of the kernels. By default their checks are as the method's own: an ordinary
 run is compiled without them, and `jax.experimental.checkify.checkify` of the
-function returns the first failure beside the results.
+function returns the first failure beside the results. Where the map of a
+batch is the only step that can fail, the function returns `(error, results)`
+itself, and `outputs` in the source's `functions` begins with `"error"`.
 """
 function jax_source(p::Procedures.Procedure; name = p.name, externals::NamedTuple = NamedTuple(),
                     static = ProceduresJAX.jax_static(p), runtime_checks = :debug_check, doc = nothing)
@@ -91,11 +93,12 @@ function jax_source(p::Procedures.Procedure; name = p.name, externals::NamedTupl
     end
     doc = "Compute " * join(("`$n`" for n in p.output_names), ", ") * "." *
         (isempty(open_calls) ? "" : " `callees` holds " * join(("`$n`" for n in open_calls), ", ") * ".")
-    text, names = ProceduresJAX.printed_function(p; name, static, bound = passed, doc)
+    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc)
     print(out, "\n\n", text)
     JAXSource(String(take!(out)), [JAXFunction(String(name),
         Pair{String,Any}[i => Procedures.type_of(p, n) for (i, n) in zip(names, p.inputs)],
-        Pair{String,Any}[String(f) => Procedures.type_of(p, n) for (f, n) in zip(p.output_names, p.outputs)])], Dict{Symbol,String}())
+        [returns_error ? Pair{String,Any}["error" => Any] : Pair{String,Any}[];
+            Pair{String,Any}[String(f) => Procedures.type_of(p, n) for (f, n) in zip(p.output_names, p.outputs)]])], Dict{Symbol,String}())
 end
 function _in_module_function(spec::KernelSpec, use::_CalleeUse, runtime_checks)
     have = Tuple(spec.have_names)

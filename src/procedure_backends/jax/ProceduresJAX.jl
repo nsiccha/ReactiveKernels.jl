@@ -688,9 +688,10 @@ map. Outside of one, JAX compiles the function only through `checkify`.
 jax_function(p::Procedure; name = p.name, static = nothing) = first(printed_function(p; name, static))
 
 """
-    printed_function(procedure; name, static, bound = nothing, doc = "") -> (source, inputs)
+    printed_function(procedure; name, static, bound = nothing, doc = "") -> (source, inputs, returns_error)
 
-What [`jax_function`](@ref) prints and the Python names of the inputs. `bound`
+What [`jax_function`](@ref) prints, the Python names of the inputs, and whether
+the function returns an error value before its results. `bound`
 has the Python expression of each callee, in order, for a function that is to
 find them in its module; it takes `callees` only if one of them reads it.
 """
@@ -732,7 +733,7 @@ function printed_function(p::Procedure; name = p.name, static = nothing, bound =
     renamed = p.outputs == p.output_names ? "" : "  # " * _packed(String.(p.output_names))
     results = _ids(w, p.outputs)
     _emit(out, TAB, "return ", w.returns_error ? w.error * ", " * _packed(results) : _listed(results), renamed)
-    join(out, "\n") * "\n", _ids(w, p.inputs)
+    join(out, "\n") * "\n", _ids(w, p.inputs), w.returns_error
 end
 
 end

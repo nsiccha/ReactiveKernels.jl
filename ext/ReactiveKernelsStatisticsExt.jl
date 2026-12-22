@@ -62,8 +62,9 @@ function _jax_quantile(ctx::_JaxContext, args, kw)
     several = p.T isa Type && p.T <: AbstractVector
     several || p.T isa Type && p.T <: Real || _jax_error("`quantile` at a `", p.T,
         "` has no JAX translation; at a number or a vector of numbers it has", _jax_where(ctx))
+    P, near = ReactiveKernels._quantile_types(eltype(x.T), several ? eltype(p.T) : p.T)
     _jax_call_positional(ctx, several ? ReactiveKernels._quantiles_of : ReactiveKernels._quantile_of,
-        [x, p, alpha, keyword(:beta, alpha)])
+        [x, p, alpha, keyword(:beta, alpha), ReactiveKernels._jax_type_value(P), _jax_literal(near)])
 end
 
 const _Reduction = Union{typeof(Statistics.mean),typeof(Statistics.var),typeof(Statistics.std)}

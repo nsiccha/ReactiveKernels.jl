@@ -50,10 +50,14 @@ const COLUMNS = Procedure(:columns; inputs = [:q => M, :precision => V], outputs
     bound = Procedure(:bound; inputs = [:q => V], outputs = (:v, :g),
         body = [Call((:v, :g), KernelCallee(target; want = (:value, :gradient), bound = (; precision = ones(3))), :q)])
     @test_throws "has bound data" jax_source(bound)
+    # A batch whose map is all that can fail returns the error value first, and says so.
+    batch = jax_source(batched(CHECKED))
+    @test first.(only(batch.functions).outputs) == ["error", "y_all"]
+    @test first.(only(jax_source(CHECKED).functions).outputs) == ["y"]
     if rk_jax_available()
         mktempdir() do dir
             for (name, source) in ("closed" => closed, "opened" => open, "supplied" => supplied,
-                    "checked" => jax_source(CHECKED), "columns" => jax_source(COLUMNS))
+                    "checked" => jax_source(CHECKED), "batch" => batch, "columns" => jax_source(COLUMNS))
                 write(joinpath(dir, name * ".py"), source)
             end
             write(joinpath(dir, "check.py"), """
@@ -64,6 +68,7 @@ from opened import climb_open
 from supplied import climb_open as climb_supplied
 from checked import checked
 from columns import columns
+from batch import checked as batch
 
 def target(q, precision):
     gradient = -precision * q
@@ -85,6 +90,8 @@ error, y = jax.jit(checkify.checkify(checked))(2.0)
 error.throw()
 error, _ = jax.jit(checkify.checkify(checked))(-1.0)
 assert error.get() is not None
+error, y = jax.jit(batch, static_argnames=("items",))(3, jnp.array([1.0, -1.0, 2.0]))
+assert error.has_error().tolist() == [False, True, False] and float(y[0]) == 0.0
 values, gradients = jax.jit(columns)(jnp.stack([q, 2 * q], axis=1), precision)
 assert jnp.allclose(gradients[:, 1], -precision * 2 * q) and values.shape == (2,)
 """)

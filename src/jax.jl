@@ -1368,7 +1368,7 @@ function _jax_with_static_inputs(f, static, plans, types, data)
 end
 # A static input as a Python integer, and a traced value refused where it enters:
 # the helper the form's own printer uses.
-_jax_static_input() = replace(rstrip(ProceduresJAX.STATIC_HELPER), "def _static(" => "def _rk_static(")
+_jax_static_input() = replace(rstrip(ProceduresJAX.STATIC_HELPER), "def _static(" => "def _rk_static_input(")
 
 # A translation reads the program through reflection
 # (`Core.Compiler.return_type`, `hasmethod`, `which`, `methods`,
@@ -15726,7 +15726,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             end
             continue
         end
-        fixed && _jax_emit!(ctx, param * " = " * _jax_helper!(ctx, "_rk_static", _jax_static_input()) *
+        fixed && _jax_emit!(ctx, param * " = " * _jax_helper!(ctx, "_rk_static_input", _jax_static_input()) *
             "(" * param * ", \"" * String(v.name) * "\")")
         extent = flat = ""
         record_lengths = names !== nothing && _jax_record_lengths(T)

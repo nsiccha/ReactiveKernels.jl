@@ -12,16 +12,17 @@ def _rk_sort_order(x, reverse=False):
     return jnp.argsort(jnp.where(reverse, ~keys, keys), stable=True)
 """
 const _JAX_SEARCH = """
-def _rk_search(v, x, side):
+def _rk_search(v, x, side, dtype):
     # The number of entries of the sorted vector v before x ("left") or up to
-    # it ("right") in Julia's isless order.
-    dtype = jnp.result_type(v, x)
+    # it ("right") in Julia's isless order of the type both promote to.
     keys = [_rk_order_key(jnp.asarray(value, dtype)) for value in (v, x)]
     return jnp.searchsorted(*keys, side=side)
 """
 
-# A vector of numbers with one length, held by a name.
+# A vector of numbers with one length, held by a name. An order of data alone in
+# a plate's cell is worked out once, by `prepare_data`.
 function _jax_ordered_vector(ctx::_JaxContext, f, args)
+    _jax_host_first(ctx) && _jax_error("`", f, "` of data alone belongs in `prepare_data`", _jax_where(ctx))
     x = isempty(args) ? nothing : first(args)
     x !== nothing && x.T isa Type && _jax_is_array(x.T) && _jax_rank(x.T) == 1 && !_jax_ragged(x.T) &&
         isempty(x.extent) && eltype(x.T) <: _JaxBranchReal ||
@@ -59,6 +60,7 @@ for (f, side, shift) in ((searchsortedfirst, "left", " + 1"), (searchsortedlast,
         v = _jax_ordered_vector(ctx, $f, args)
         _jax_helper!(ctx, "_rk_order_key", _JAX_ORDER_KEY)
         _jax_typed_result(Int, args, _jax_helper!(ctx, "_rk_search", _JAX_SEARCH) *
-            "(" * v.code * ", " * args[2].code * ", " * $(repr(side)) * ")" * $shift)
+            "(" * v.code * ", " * args[2].code * ", " * $(repr(side)) * ", " *
+            _jax_type_value(promote_type(eltype(v.T), args[2].T)).code * ")" * $shift)
     end
 end
