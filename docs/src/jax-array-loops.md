@@ -64,7 +64,7 @@ the column count against the length of `w` and returns one value per row.
 ## Loops with independent steps
 
 A `for` loop that only fills its own entries of new arrays becomes one
-`jax.vmap` over its steps, so a GPU computes them in parallel. Since 0.2.246
+`jax.vmap` over its steps, so a GPU computes them in parallel. Since 0.2.247
 this holds for a loop over an array's length as well as for a padded row's:
 
 ```julia

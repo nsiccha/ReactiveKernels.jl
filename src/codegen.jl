@@ -1232,9 +1232,9 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
                                       pointwise_recycled = nothing,
                                       type_offset = nothing, strips = nothing,
                                       terminals = nothing, columns = nothing,
-                                      element_type = nothing)
+                                      element_type = nothing, typed::Bool = false)
     _scan_has_history(op) && return _lower_authored_scan_history_native!(
-        body, op, callargs, lhs, offset; recycled)
+        body, op, callargs, lhs, offset; recycled, typed)
     indices, index, carry, output, output_type, position = gensym.((:scan_indices,
         :scan_index, :scan_carry, :scan_output, :scan_output_type, :scan_position))
     (; seqs, xs, step_body, prefix, inferred_output_type, inferred_carry_type) =
@@ -1650,10 +1650,14 @@ end
 # is `typeof(h0)`; an empty sequence runs no step and yields an empty vector.
 # A vector `history = leading` starts the result with those entries and writes
 # each output after them (`_scan_history_offset`).
+# A typed local (`typed`) is assigned the finished vector: the steps read what
+# they wrote, not what the local's type makes of it.
 function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callargs,
-                                              lhs, offset; recycled = nothing)
+                                              lhs, offset; recycled = nothing,
+                                              typed::Bool = false)
     lhs === nothing && throw(ArgumentError(
         "a `history =` scan materializes its output vector"))
+    buffer = typed ? gensym(:scan_history_buffer) : lhs
     step = op.kernel
     indices, index, carry, output, earlier = gensym.((:scan_indices,
         :scan_index, :scan_carry, :scan_output, :scan_history))
@@ -1678,12 +1682,12 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
     start = gensym(:scan_history_offset)
     record = Any[
         :($carry = $(module_ref(:_scan_history_carry))($carry)),
-        :($(module_ref(:_scan_history_record!))($lhs, $start, $index, $output))]
+        :($(module_ref(:_scan_history_record!))($buffer, $start, $index, $output))]
     push!(body.args, :($indices = $(GlobalRef(Base, :eachindex))($(seqs...))))
-    push!(body.args, :($lhs = $(module_ref(:_scan_history_buffer))(
+    push!(body.args, :($buffer = $(module_ref(:_scan_history_buffer))(
         $((recycled === nothing ? () : (recycled,))...), $(first(seqs)), $fill_value)))
     push!(body.args, :($start = $(module_ref(:_scan_history_offset))($fill_value)))
-    push!(body.args, :($earlier = $(module_ref(:_scan_history_views))($lhs)))
+    push!(body.args, :($earlier = $(module_ref(:_scan_history_views))($buffer)))
     # The result's element type is the history's, so only the carry needs the
     # peeled first step: none when the step returns the seed's carry type
     # (`_scan_unpeeled`). A step that is not plain has no type chain here and
@@ -1708,6 +1712,7 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
     push!(body.args, Expr(:if, :(!$(GlobalRef(Base, :isempty))($indices)),
         Expr(:block, prefix...,
              Expr(:if, :($carry_type === $typeof_ref($(callargs[1]))), flat, nonempty))))
+    typed && push!(body.args, :($lhs = $buffer))
     body
 end
 
@@ -8582,6 +8587,10 @@ end
 # whether the lowering declares its typed locals.
 _declared_buffer_eltype(declared::Bool, r::Recipe) = declared ?
     first(_declared_array_layout(_assigned_type(r, only(r.outputs)))) : nothing
+# Whether no operand of a plate has axes (`plate(Ref(a))`), as its call and the
+# operands' declared types show, so that it returns its only cell.
+_plate_without_axes(op::_AuthoredPlateOp{K,A}, values) where {K,A} =
+    all(i -> i in A || valtype(values[i]) <: Number, eachindex(values))
 
 # An unannotated outer recipe can still have a provably scalar result. RKPPL
 # uses such values for synthesized distribution arguments (`1 - omega`, for
@@ -9236,12 +9245,16 @@ function _lower_with_ops_collecting(p::Plan;
                     _plate_identity_sum_type(r.op, callvalues, valtype(only(total_recipe.outputs)))
                 end
                 raw_total = sum_type === nothing ? total_lhs : gensym(:group_sum)
+                # A plate without axes returns its cell, so a typed local holds
+                # that cell and never the array the plate fills.
+                lone_cell = pointwise_type !== nothing && _plate_without_axes(r.op, callvalues)
+                filled = lone_cell ? gensym(:plate_lone_cell) : pointwise_lhs
                 _lower_authored_plate_native!(
                     plate_body, runtime_ops, runtime_recipes, r.op, callargs, callvalues,
-                    pointwise_lhs, raw_total; recycled = recycled(pointwise_id),
+                    filled, raw_total; recycled = recycled(pointwise_id),
                     total_fold, contract_types, program = own_program,
                     readonly_slices, batch,
-                    element_type = plate_element_types ?
+                    element_type = lone_cell ? nothing : plate_element_types ?
                         first(_declared_array_layout(valtype(pointwise))) : pointwise_type,
                     input_type_hints = type_hints === nothing ? nothing :
                         Any[type_hints[canon_id(g, v.id)] for v in r.inputs])
@@ -9256,6 +9269,7 @@ function _lower_with_ops_collecting(p::Plan;
                     _has_plate_block(plate_body) ? append!(body.args, plate_body.args) :
                         push!(body.args, _plate_block(plate_body))
                 end
+                lone_cell && push!(body.args, :($pointwise_lhs = $filled))
             end
             continue
         end
@@ -9434,7 +9448,8 @@ function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_scan_native!(body, r.op, callargs, lhs, scan_index;
                     type_offset, recycled = lhs === nm(output) ?
                         recycled(canon_id(g, output.id)) : nothing, columns,
-                    element_type = _declared_buffer_eltype(declare_types, r))
+                    element_type = _declared_buffer_eltype(declare_types, r),
+                    typed = declare_types && _assigned_type(r, output) !== Any)
             else
                 # Emit at the plate, where all its scalar inputs are ready.
                 pending_scans[consumer.id] = (r, callargs, scan_index, type_offset)
