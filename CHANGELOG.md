@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.243
+
+- `flatppl_source` translates array reads inside a branch, such as
+  `t > lag ? x[t - lag] : 0.0`, in scalar code, plates, scans and the terms of
+  a sum. RK computes the integer conditions and positions from the bound
+  inputs and refuses a position outside the array wherever its arm can be
+  selected. The emitted read uses position one where the arm is not selected.
+- A scan with `history=` can read any position of the prefix or an earlier
+  output, so one scan can hold several series, for example a renewal model
+  with several patches. Sums over `1:n` or `1:min(n, m)` of such reads
+  translate too. A scan that computes positions this way carries its whole
+  path, so its work grows with the square of the number of steps.
+- Arms also accept `isinf`, `isnan`, `isfinite`, `isodd`, `iseven`, integer
+  arithmetic, chained comparisons, tuples and sums over `1:n`.
+  `permutedims(matrix)` translates.
+- An integer that a scan carries no longer keeps the range of its seed.
+  `x[k]` with such a carry `k` was accepted and could read outside `x`. It is
+  now refused.
+
 ## 0.2.242
 
 - `cpp_source` with `runtime = :portable` translates a helper that writes

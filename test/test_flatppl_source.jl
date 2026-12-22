@@ -2286,6 +2286,38 @@ function data(P, T, H, G)
      past=[0.3 + 0.1h + 0.05g for h in 1:H, g in 1:P], K=[g == h ? 0.8 : 0.2 for g in 1:P, h in 1:P])
 end
 
+# The same path with the sum as a statement of its own.
+@kernel alternating(w, R, past) = begin
+    H = size(past, 1)
+    P = size(past, 2)
+    G = length(w)
+    seeds = vec(permutedims(past))
+    path = scan(eachindex(R); init=0.0, history=seeds) do carry, cell, earlier
+        t = div(cell - 1, P) + 1
+        g = cell - (t - 1) * P
+        force = sum(w[s] * earlier[(H + t - s - 1) * P + g] for s in 1:min(G, H + t - 1); init=0.0)
+        (0.0, R[cell] * force)
+    end
+    y = path[H * P + 1:end]
+end
+@kernel wrong_tail(w, x, k) = begin
+    path = scan(x; init=0.0, history=w) do c, v, earlier
+        (0.0, v)
+    end
+    y = path[k + 1:end]
+end
+@kernel left_of_pool(pool, past, g) = begin
+    H = size(past, 1)
+    y = plate(pool, g) do s, k
+        s < 0.0 ? 0.0 : s - sum(log(past[h, k]) for h in 1:H; init=0.0)
+    end
+end
+@kernel block_sum(x, n, first) = begin
+    y = plate(first) do k
+        k > 0 ? sum(log(x[k + j - 1]) for j in 1:n; init=0.0) : 0.0
+    end
+end
+
 @kernel guarded_lag(x, past, k) = begin
     H = length(past)
     y = scan(x, eachindex(x); init=0, history=past) do c, v, t, earlier
@@ -2334,6 +2366,34 @@ end
     for k in (0, -1)
         @test_throws "strictly earlier" emit(guarded_lag, (; x, past, k))
     end
+end
+
+@testset "A history sum as a statement of its own" begin
+    d = (w=[0.5, 0.3, 0.2], R=[1.1, 0.9, 1.2, 1.0], past=[1.0 2.0; 1.5 2.5])
+    x = vcat(d.past, zeros(2, 2))
+    for t in 1:2, g in 1:2
+        x[2+t, g] = d.R[(t-1)*2+g] * sum(d.w[s] * x[2+t-s, g] for s in 1:min(3, t + 1))
+    end
+    @test native(alternating, d) ≈ [x[3, 1], x[3, 2], x[4, 1], x[4, 2]]
+    a = emit(alternating, d)
+    @test a.dims == (4,)
+    @test a.text == emit(alternating, (w=[1.0], R=ones(9), past=ones(2, 3))).text
+    # A slice may start at an input, but an input is not the prefix length.
+    @test_throws "after the history= prefix" emit(wrong_tail, (w=[1.0], x=[2.0], k=1))
+end
+
+@testset "A sum inside an arm of a cell" begin
+    d = (pool=[3.0, -1.0, 2.0], past=[1.0 2.0; 1.5 2.5], g=[2, 1, 1])
+    @test native(left_of_pool, d) ≈ [3 - log(2) - log(2.5), 0, 2 - log(1.5)]
+    a = emit(left_of_pool, d)
+    @test occursin("log(ifelse(data.active, data.", a.text)
+    @test a.text == emit(left_of_pool, (pool=ones(2), past=ones(3, 4), g=[4, 1])).text
+    # A real condition can select every cell, an integer one is known.
+    @test_throws "not proven inside" emit(left_of_pool, (; d..., g=[2, 3, 1]))
+    b = (x=[1.0, 2.0, 3.0], n=2, first=[2, 0, 1])
+    @test native(block_sum, b) ≈ [log(6), 0, log(2)]
+    @test emit(block_sum, b).text == emit(block_sum, (x=ones(9), n=4, first=[-7, 6])).text
+    @test_throws "not proven inside" emit(block_sum, (; b..., first=[3, 0, 1]))
 end
 
 @testset "Index predicates, row order and sizes" begin

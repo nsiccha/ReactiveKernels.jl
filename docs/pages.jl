@@ -32,6 +32,7 @@ const SITE_PAGES = [
         "C++ ODE solves" => "cpp-ode.md",
         "Random draws" => "random.md",
         "FlatPPL source" => "flatppl.md",
+        "FlatPPL branches and guarded reads" => "flatppl-branches.md",
         "FlatPPL vectors per cell" => "flatppl-cells.md",
         "JAX source" => "jax.md",
         "JAX helpers" => "jax-helpers.md",

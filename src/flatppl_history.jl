@@ -32,53 +32,51 @@ function read_index(ctx, h::HistoryWindow, i)
     Term("state.mem[(lengthof(data.seed) + t) - $i]", Float64)
 end
 
-function history_call(ex, f)
-    Meta.isexpr(ex, :call, 3) && ex.args[1] === f ||
-        unsupported("unverified history= reduction")
-    ex.args[2], ex.args[3]
-end
+history_call(ex, f) = Meta.isexpr(ex, :call, 3) && ex.args[1] === f ? (ex.args[2], ex.args[3]) : nothing
 
 # Recognize the reduction's recorded iterator, initializer and update,
 # independent of the model's port names. The range must be exactly
-# 1:min(length(w), H+t-1) and the update w[s] * earlier[H+t-s].
-function history_sum!(ctx, f::RK._KernelReduction{II,XI}, args) where {II,XI}
+# 1:min(length(w), H+t-1) and the update w[s] * earlier[H+t-s]. This sum
+# needs only a window of length(w) values. Return nothing for any other sum.
+function aligned_sum!(ctx, f::RK._KernelReduction{II,XI}, args) where {II,XI}
     function parts(op, values)
         names, body, captures = RK._translation_op_body(op, RK._NO_KERNEL_SOURCE)
         env = Dict{Symbol,Any}(zip(names, values))
         lower(x) = expr!(ctx, x, env, RK._kernel_endpoint_source_module(op), captures)
         names, body, lower
     end
+    call(ex, f) = something(history_call(ex, f), (nothing, nothing))
+    # Names and their integer offsets, which translate without a definition.
+    position(x) = x isa Union{Symbol,Int} || Meta.isexpr(x, :call, 3) &&
+        x.args[1] in (GlobalRef(Base, :+), GlobalRef(Base, :-)) && all(position, x.args[2:3])
     _, init, _ = parts(f.init, (args[j] for j in XI))
-    init === 0.0 || unsupported("history= sum needs a zero real initializer")
+    init === 0.0 || return nothing
     _, iter, bound = parts(f.iterator, (args[j] for j in II))
-    lo, stop = history_call(iter, GlobalRef(Base, :(:)))
-    width, available = history_call(stop, GlobalRef(Base, :min))
-    cursor, one = history_call(available, GlobalRef(Base, :-))
-    lo === 1 && one === 1 || unsupported("history= lag range must begin at one")
-    g, write = bound(width), bound(cursor)
+    lo, stop = call(iter, GlobalRef(Base, :(:)))
+    width, available = call(stop, GlobalRef(Base, :min))
+    cursor, one = call(available, GlobalRef(Base, :-))
+    lo === 1 && one === 1 && position(width) && position(cursor) || return nothing
     names, body, lower = parts(f.step, (nothing, nothing, args...))
-    Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block, 1) ||
-        unsupported("history= sum needs one lag variable")
+    Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block, 1) || return nothing
     binding = only(body.args[1].args)
     Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol && binding.args[2] === names[2] ||
-        unsupported("history= sum needs one lag variable")
+        return nothing
     lag = binding.args[1]
-    acc, term = history_call(body.args[2], GlobalRef(Base, :add_sum))
-    weight, value = history_call(term, GlobalRef(RK, :_native_mul))
+    acc, term = call(body.args[2], GlobalRef(Base, :add_sum))
+    weight, value = call(term, GlobalRef(RK, :_native_mul))
     acc === names[1] && Meta.isexpr(weight, :ref, 2) && weight.args[2] === lag &&
-        Meta.isexpr(value, :ref, 2) || unsupported("history= sum needs aligned lag weights")
-    at, index = history_call(value.args[2], GlobalRef(Base, :-))
+        Meta.isexpr(value, :ref, 2) || return nothing
+    at, index = call(value.args[2], GlobalRef(Base, :-))
+    index === lag && position(at) && value.args[1] isa Symbol && weight.args[1] isa Symbol ||
+        return nothing
+    g, write = bound(width), bound(cursor)
     h, w = lower(value.args[1]), lower(weight.args[1])
-    h === ctx.history && index === lag && lower(at) === write &&
+    h === ctx.history && lower(at) === write &&
         write isa Term && write.element === Int && write.n === nothing &&
-        follows_clock(ctx, write, h.clock) &&
-        first(write.bounds) == h.prefix.n + 1 ||
-        unsupported("history= lag must read strictly earlier outputs")
-    w isa Term && haskey(h.shared, w) && w.element === Float64 && w.n !== nothing &&
-        g isa Term && g.n === nothing && g.element === Int && g.bounds == (w.n, w.n) ||
-        unsupported("history= sum needs the length of its shared weight vector")
-    h.weights === nothing || h.weights === h.shared[w] ||
-        unsupported("history= sums need one shared weight vector")
+        follows_clock(ctx, write, h.clock) && first(write.bounds) == h.prefix.n + 1 &&
+        w isa Term && haskey(h.shared, w) && w.element === Float64 && w.n !== nothing &&
+        g isa Term && g.n === nothing && g.element === Int && g.bounds == (w.n, w.n) &&
+        (h.weights === nothing || h.weights === h.shared[w]) || return nothing
     h.weights = h.shared[w]
     # The unfilled tail has no weight. Mask before multiplying so an
     # unused weight, even a nonfinite one, cannot affect the result.
@@ -270,7 +268,8 @@ function history_tail(ctx, x, start)
     prefix, outputs = path
     offset = start isa Term ? get(ctx.offsets, start, nothing) : nothing
     offset !== nothing && offset[1] === (+) &&
-        offset[2] === call!(ctx, length, (prefix,)) &&
+        (offset[2] === call!(ctx, length, (prefix,)) ||
+         is_size(ctx, offset[2]) && offset[2].bounds == (prefix.n, prefix.n)) &&
         offset[3] === Term("1", Int, nothing, (1, 1)) ||
         unsupported("expected the first output after the history= prefix")
     outputs

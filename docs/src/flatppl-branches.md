@@ -1,0 +1,132 @@
+# FlatPPL branches and guarded reads
+
+A kernel can keep its support checks and its bounds checks when RK
+translates it to FlatPPL. This page continues the
+[FlatPPL source guide](flatppl.md).
+
+## Guard a density
+
+Keep support checks in the kernel, as in this exponential log density.
+
+```@example flatppl_branches
+using ReactiveKernels
+@kernel exponential_score(x, scale) = begin
+    log_scale = log(scale)
+    score = x < 0 ? -Inf : -log_scale - x / scale
+end
+score = ReactiveKernels.flatppl_source(exponential_score, (x=0.0, scale=2.0))
+print(score)
+```
+
+In scalar code and plate cells, nest branches and combine flags or
+real comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) with `&&`, `||`, `&` or `|`.
+Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`), `log`, `sqrt`, `exp`,
+`expm1`, `tanh`, `sin`, `cos`, `abs`, binary `min` and `max`, and integer
+`+`, `-`, `*` and `div`. Conditions can use `isinf`, `isnan`, `isfinite`,
+`isodd` and `iseven`.
+
+FlatPPL evaluates both alternatives of `ifelse`. For `x <= 0 ? -Inf : log(x)`,
+RK gives the unused logarithm a positive input, keeping its derivative
+finite at zero. Supply valid arguments on the selected path.
+
+An arm can call a kernel or Julia helper and assign locals first. Assign
+each once and read it only there. RK protects every operation.
+
+```@example flatppl_branches
+@kernel gaussian(x::Float64, mean::Float64, sd::Float64) = begin
+    z::Float64 = (x - mean) / sd
+    value::Float64 = -0.5 * log(2π) - log(sd) - 0.5 * z^2
+    return value
+end
+@kernel pointwise(x, mean, sd) = begin
+    value = plate(x, mean) do xi, mi
+        sd > 0 ? gaussian(xi, mi, sd) : -Inf
+    end
+end
+data = (x=[0.1, 0.2], mean=[0.0, 0.5], sd=0.7)
+guarded = ReactiveKernels.flatppl_source(pointwise, data; name=:guarded)
+@assert guarded.dims == (2,)
+print(guarded)
+```
+
+RK checks the called kernel's argument types for either selection.
+Recursion and empty scans remain unsupported.
+
+## Guard an array read
+
+An arm can read a vector or matrix at a computed position. Here a dose
+starts to act after a lag, and earlier times read nothing.
+
+```@example flatppl_branches
+@kernel lagged(x, lag) = begin
+    y = plate(eachindex(x)) do t
+        t > lag ? x[t - lag] : 0.0
+    end
+end
+lagged_src = ReactiveKernels.flatppl_source(lagged, (x=[1.0, 2.0, 4.0], lag=1); want=:y)
+@assert lagged_src.dims == (3,)
+print(lagged_src)
+```
+
+FlatPPL evaluates both alternatives, so the emitted read uses position one
+where the arm is not selected and then discards that value. The source is
+the same for every lag and length.
+
+RK computes the integer conditions and positions from the inputs you bind.
+It refuses a position outside the array in any cell that can select the
+arm. A condition on real values counts as possibly true. An invalid
+position in an arm that is never selected changes nothing.
+
+```@example flatppl_branches
+@kernel wrong(x, lag) = begin
+    y = plate(eachindex(x)) do t
+        t >= lag ? x[t - lag] : 0.0
+    end
+end
+try
+    ReactiveKernels.flatppl_source(wrong, (x=[1.0, 2.0, 4.0], lag=1); want=:y)
+catch err
+    showerror(stdout, err)
+end
+```
+
+An arm can also hold a sum over `1:n`, whose terms are protected in the same
+way. Bind the inputs again whenever the data change, because the proof holds
+only for the integers you supplied. A matrix read takes one position that
+varies by cell. The other one must be shared.
+
+## Several series in one history
+
+A scan with `history=` can hold several series in one vector. Compute each
+position from the step number. RK checks for every step that the position
+lies in the prefix or in an earlier output.
+
+```@example flatppl_branches
+@kernel patches(w, R, past) = begin
+    H = size(past, 1)
+    P = size(past, 2)
+    G = length(w)
+    seeds = vec(permutedims(past))
+    path = scan(eachindex(R); init=0.0, history=seeds) do carry, cell, earlier
+        t = div(cell - 1, P) + 1
+        g = cell - (t - 1) * P
+        force = sum(w[s] * earlier[(H + t - s - 1) * P + g]
+                    for s in 1:min(G, H + t - 1); init=0.0)
+        (0.0, R[cell] * force)
+    end
+    y = path[H * P + 1:end]
+end
+data = (w=[0.5, 0.3, 0.2], R=[1.1, 0.9, 1.2, 1.0], past=[1.0 2.0; 1.5 2.5])
+patches_src = ReactiveKernels.flatppl_source(patches, data; want=:y)
+@assert patches_src.dims == (4,)
+print(patches_src)
+```
+
+The result alternates between the two series. A sum in such a step runs
+over `1:n` or `1:min(n, m)`, starts at zero, and takes `n` from an array
+size. Terms beyond `m` are masked before they read or multiply.
+
+When the positions are computed this way, the scan carries the whole path
+and shifts it at every step. The work therefore grows with the square of
+the number of steps. A plain lag such as `earlier[h+t-k]` keeps only the
+values it needs.

@@ -276,8 +276,10 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=ex
     # arm_call! does that and passes the condition of the arm along.
     if haskey(ctx, :history) && read === expr!
         if f isa RK._KernelReduction && any(x -> x === ctx.history, args)
-            return history_sum!(ctx, f, args)
-        elseif f isa RK._KernelBranch && all(x -> x isa Term && x.n === nothing, args)
+            aligned = aligned_sum!(ctx, f, args)
+            aligned === nothing || return aligned
+        end
+        if f isa RK._KernelBranch && all(x -> x isa Term && x.n === nothing, args)
             # A guard and its arms may reuse a whole lag sum. Pass the
             # arguments once and translate the guard with the usual reader.
             formals = [rename(x, "arg$i") for (i,x) in enumerate(args)]
@@ -954,8 +956,10 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
         branch!(ctx, x, inner, mod, captures, active)
     end
     if Meta.isexpr(ex, :let, 2)
-        is_fold(ex.args[2]) && haskey(ctx, :history) &&
-            return masked_sum!(ctx, ex.args..., env, mod, captures, active)
+        if is_fold(ex.args[2])
+            sum! = haskey(ctx, :history) ? masked_sum! : fold_sum!
+            return sum!(ctx, ex.args..., env, mod, captures, active)
+        end
         # An inlined kernel call: argument bindings, type checks and locals.
         return scope(ex.args...)
     elseif Meta.isexpr(ex, :block)

@@ -55,10 +55,10 @@ function fold_parts(bindings, body, env)
     iter, init, counter, term
 end
 
-function fold_sum!(ctx, bindings, body, env, mod, captures)
+function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
     iter, init, counter, term = fold_parts(bindings, body, env)
     lower(x) = expr!(ctx, x, env, mod, captures)
-    if iter.args[2] === 0
+    if iter.args[2] === 0 && active === nothing
         init === 0.0 || unsupported("lag sum needs a zero real initializer")
         return lag_sum!(ctx, lower, counter, iter.args[3], term)
     end
@@ -71,25 +71,41 @@ function fold_sum!(ctx, bindings, body, env, mod, captures)
     # accumulator starts at init so that the additions keep Julia's order.
     vars = sort!([s for s in keys(env) if RK._kernel_mentions_any(term, Set([s]))])
     args = [env[s] for s in vars]
-    all(x -> x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
-    n = axis(x for x in (start, args...) if x.mapped)
+    all(x -> x isa MatrixTerm || x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
+    moving(x) = x isa Term && x.mapped
+    n = axis(x for x in (start, args...) if moving(x))
     inner = local_context(ctx)
     localenv = Dict{Symbol,Any}(counter => Term("i", Int, nothing, ids.bounds))
     fields = String[]
     for (j,s) in enumerate(vars)
         x = args[j]
-        localenv[s] = x.mapped ? Term("data.v$j", x.element, nothing, x.bounds) :
+        localenv[s] = x isa MatrixTerm ? MatrixTerm("data.v$j", x.rows, x.cols, x.julia_type, nothing) :
+                      x.mapped ? Term("data.v$j", x.element, nothing, x.bounds) :
                       formal_arg(ctx, inner, x, "data.v$j")
         push!(fields, "v$j = a$j")
     end
-    x = expr!(inner, term, localenv, mod, captures)
+    if active === nothing
+        x = expr!(inner, term, localenv, mod, captures)
+    else
+        # In an arm each term is as lazy as the arm. Lanes are the first
+        # dimension of the known values, terms the second.
+        lanes(v) = v isa AbstractVector ? reshape(v, :, 1) : v
+        know!(inner, localenv[counter], reshape(first(ids.bounds):last(ids.bounds), 1, :))
+        foreach((s, a) -> moving(a) && know!(inner, localenv[s], lanes(known(ctx, a))), vars, args)
+        push!(args, active)
+        push!(fields, "active = a$(length(args))")
+        on = Term("data.active", Bool)
+        know!(inner, on, lanes(known(ctx, active)))
+        n = axis(x for x in (start, args...) if moving(x))
+        x = branch!(inner, term, localenv, mod, captures, on)
+    end
     x isa Term && x.n === nothing && x.element === Float64 || unsupported("non-real summand")
     name = "$(ctx.name)_fold$(length(ctx.definitions)+1)"
-    params = join(["init", "ids", ("a$j" for j in eachindex(vars))...], ", ")
+    params = join(["init", "ids", ("a$j" for j in eachindex(args))...], ", ")
     data = isempty(fields) ? "0" : "record($(join(fields, ", ")))"
     push!(ctx.definitions, "$(name)_step(acc, i, data) = acc + $x")
     push!(ctx.definitions, "$name($params) = scan($(name)_step, init, ids, $data)[lengthof(ids)]")
-    actual(x) = n !== nothing && x.n !== nothing && !x.mapped ? "[$x]" : x.code
+    actual(x) = n !== nothing && !moving(x) && (x isa MatrixTerm || x.n !== nothing) ? "[$x]" : x.code
     inputs = join(actual.((start, ids, args...)), ", ")
     code = n === nothing ? "$name($inputs)" : "broadcast($name, $inputs)"
     Term(code, Float64, n, nothing, n !== nothing)
