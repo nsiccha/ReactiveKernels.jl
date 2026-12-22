@@ -651,7 +651,7 @@ def pulled_method():
     same(jax.jit(lambda *args: pulled((slope, moved), *args))(A, B, S, 0.125, 3), PULLED)
 import traceback
 for check in (spring_pair, spring_relaxed, spring_arm, pooled_slope, cascade_slope, weighted_slope, shifted_slope,
-              tied_slope, scaled_slope, shifted_rows_slope, steered_slope, moments_forward, moments_swept, tiles_jacobian, moments_reverse,
+              tied_slope, scaled_slope, shifted_rows_slope, steered_slope, moments_forward, moments_swept, moments_filled, moments_rows, tiles_jacobian, moments_reverse,
               relaxed_kernel, pulled_kernel, relaxed_method, pulled_method):
     try:
         check()
