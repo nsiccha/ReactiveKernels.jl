@@ -181,21 +181,36 @@ const SHIFTED_ROWS = ad_value_and_gradient_kernel(shifted_at_rows, AutoEnzyme();
     dx = slope.x
     dshift = slope.shift
 end
-# A scalar rule whose primal is a call of a bound kernel.
+# A scalar rule whose primal is a call of another kernel. One of the two has a
+# bound value, which no source translation takes (`jax_source` and `cpp_source`
+# refuse a bound value in any kernel).
 @kernel squashed(logit::Float64, rate::Float64) = begin
     control::Float64 = 1 / (1 + exp(-rate * logit))
 end
-const unit_squashed = prepare(squashed; bound = (; rate = 1.0), want = :control)
-@kernel control_and_slope(logit::Float64) = begin
-    control::Float64 = unit_squashed(logit)
-    slope::Float64 = control * (1 - control)
-    return control, slope
+@kernel unit_squashed(logit::Float64) = begin
+    control::Float64 = 1 / (1 + exp(-logit))
 end
-const control = scalar_derivative_rule(control_and_slope; primal = :control, partials = (logit = :slope,), name = :control)
+function control_rule(squash)
+    @kernel control_and_slope(logit::Float64) = begin
+        control::Float64 = squash(logit)
+        slope::Float64 = control * (1 - control)
+        return control, slope
+    end
+    scalar_derivative_rule(control_and_slope; primal = :control, partials = (logit = :slope,), name = :control)
+end
+const bound_control = control_rule(prepare(squashed; bound = (; rate = 1.0), want = :control))
+const control = control_rule(prepare(unit_squashed; want = :control))
+@kernel bound_steered(x::Vector{Float64}, w::Vector{Float64}) = begin
+    total = dot(w, bound_control.(x))
+end
 @kernel steered(x::Vector{Float64}, w::Vector{Float64}) = begin
     total = dot(w, control.(x))
 end
+const BOUND_STEERED = ad_value_and_gradient_kernel(bound_steered, AutoEnzyme(); active = :x, want = :total)
 const STEERED = ad_value_and_gradient_kernel(steered, AutoEnzyme(); active = :x, want = :total)
+@kernel bound_steered_slope(x::Vector{Float64}, w::Vector{Float64}) = begin
+    total, dx = BOUND_STEERED(x, w)
+end
 @kernel steered_slope(x::Vector{Float64}, w::Vector{Float64}) = begin
     total, dx = STEERED(x, w)
 end
@@ -239,7 +254,7 @@ end
 end
 # A matrix result: one row of the Jacobian per entry, in `vec` order.
 @kernel tiles(x::Vector{Float64}) = begin
-    tile = [x[1] x[1]*x[2] x[2]; x[2] x[1]^2 3.0*x[1]]
+    tile = reshape([x[1], x[2], x[1] * x[2], x[1]^2, x[2], 3.0 * x[1]], 2, 3)
 end
 const TILES = ad_value_and_jacobian_kernel(tiles, AutoEnzyme(); active = :x, want = :tile)
 @kernel tiles_jacobian(x::Vector{Float64}) = begin
@@ -263,6 +278,12 @@ const ROWS_PRECISION = [2.0 0.0 0.0; 0.0 4.0 0.0; 0.0 0.0 1.0]
 const JACOBIAN = [0.5 0.5; 1.0 1.5; 6.0 0.0]
 const TILE = [3.0 6.0 2.0; 2.0 9.0 9.0]
 const TILE_JACOBIAN = [1.0 0.0; 0.0 1.0; 2.0 3.0; 6.0 0.0; 0.0 1.0; 3.0 0.0]
+
+# The kernel's values, prepared and computed without a type-stability warning.
+function values_of(kernel, want, args...)
+    f = @test_logs min_level = Base.CoreLogging.Warn prepare(kernel; want, type_stability_level = :rk)
+    @test_logs min_level = Base.CoreLogging.Warn f(args...)
+end
 
 @testset "a gradient in several inputs" begin
     @test @inferred(SPRING(a, b, s)) == (13.0, (a = [-4.0, -6.0], b = [4.0, 6.0], s = 6.5))
@@ -291,33 +312,34 @@ const TILE_JACOBIAN = [1.0 0.0; 0.0 1.0; 2.0 3.0; 6.0 0.0; 0.0 1.0; 3.0 0.0]
           (34.0, (parts = ([4.0, 8.0], [2.0, 2.0, 2.0]), w = 17.0))
     @test CASCADE([1.0, 2.0], L) == (3.625, (x = [2.25, 2.5], L = [0.0 0.0; 2.5 0.0]))
 
-    pair = @test_logs min_level = Base.CoreLogging.Warn prepare(spring_pair; want = (:energy, :da, :db, :ds),
-                                                                type_stability_level = :rk)
-    @test pair(a, b, s) == (13.0, [-4.0, -6.0], [4.0, 6.0], 6.5)
+    @test values_of(spring_pair, (:energy, :da, :db, :ds), a, b, s) == (13.0, [-4.0, -6.0], [4.0, 6.0], 6.5)
     # a - b is multiplied by 1 - 2 rate s = 0.5 in every step.
-    @test prepare(spring_relaxed; want = :ends)(a, b, s, 0.125, 3) == [-0.25, -0.375]
-    arm = prepare(spring_arm; want = :da)
-    @test arm(a, b, s, true) == [-4.0, -6.0]
-    @test arm(a, b, s, false) == [0.0, 0.0]
-    @test prepare(pooled_slope; want = (:total, :du, :dv, :dw))([1.0, 2.0], [3.0, 4.0, 5.0], 2.0) ==
+    @test values_of(spring_relaxed, :ends, a, b, s, 0.125, 3) == [-0.25, -0.375]
+    @test values_of(spring_arm, :da, a, b, s, true) == [-4.0, -6.0]
+    @test values_of(spring_arm, :da, a, b, s, false) == [0.0, 0.0]
+    @test values_of(pooled_slope, (:total, :du, :dv, :dw), [1.0, 2.0], [3.0, 4.0, 5.0], 2.0) ==
           (34.0, [4.0, 8.0], [2.0, 2.0, 2.0], 17.0)
 end
 
 @testset "authored derivatives inside the differentiated kernel" begin
-    @test prepare(weighted_slope; want = (:total, :dx))([0.0, -Inf, Inf], [4.0, 1.0, 1.0]) == (3.0, [1.0, 0.0, 0.0])
-    @test prepare(shifted_slope; want = (:density, :dz, :dm))([1.0, 1.0], [0.0, 2.0], PRECISION) ==
+    @test values_of(weighted_slope, (:total, :dx), [0.0, -Inf, Inf], [4.0, 1.0, 1.0]) == (3.0, [1.0, 0.0, 0.0])
+    @test values_of(shifted_slope, (:density, :dz, :dm), [1.0, 1.0], [0.0, 2.0], PRECISION) ==
           (-3.0, [-2.0, 4.0], [2.0, -4.0])
     # A function that brings its own slope, as a value the kernel reads and as
     # one a call passes in.
-    @test prepare(tied_slope; want = (:energy, :da, :db))(a, b, s) == (15.5, [-3.0, -4.0], [4.0, 6.0])
+    @test values_of(tied_slope, (:energy, :da, :db), a, b, s) == (15.5, [-3.0, -4.0], [4.0, 6.0])
     fill!(CALLS, 0)
     @test TIED(a, b, s, counted_potential) == (15.5, (a = [-3.0, -4.0], b = [4.0, 6.0]))
     @test CALLS == [0, 1]
-    @test prepare(scaled_slope; want = (:energy, :da, :db))([3.0, 2.0], [1.0, 0.0], s) == (5.0, [1.0, 4.0], [-3.0, -4.0])
+    @test values_of(scaled_slope, (:energy, :da, :db), [3.0, 2.0], [1.0, 0.0], s) == (5.0, [1.0, 4.0], [-3.0, -4.0])
     # Ordered statements in the rule's graph.
-    @test prepare(shifted_rows_slope; want = (:density, :dx, :dshift))(
-        [1.0, 1.0, 3.0], [1.0, 0.5], [0.0, 2.0, 1.0], ROWS_PRECISION, [3, 1]) == (-2.75, [-1.0, 4.0, -1.0], [1.0, 1.0])
-    @test prepare(steered_slope; want = (:total, :dx))([0.0, -Inf, Inf], [4.0, 1.0, 1.0]) == (3.0, [1.0, 0.0, 0.0])
+    @test values_of(shifted_rows_slope, (:density, :dx, :dshift), [1.0, 1.0, 3.0], [1.0, 0.5],
+                    [0.0, 2.0, 1.0], ROWS_PRECISION, [3, 1]) == (-2.75, [-1.0, 4.0, -1.0], [1.0, 1.0])
+    # Calling a kernel compiles that rule's cuts; the others stay plain bits.
+    @test all(isbits, (logistic, gaussian, widths, shifted_rows))
+    for kernel in (steered_slope, bound_steered_slope)
+        @test values_of(kernel, (:total, :dx), [0.0, -Inf, Inf], [4.0, 1.0, 1.0]) == (3.0, [1.0, 0.0, 0.0])
+    end
 end
 
 @testset "a pushforward and a Jacobian" begin
@@ -342,10 +364,9 @@ end
     @test summed(Float64[], [1.0, 2.0]) == ([1.0, 2.0], zeros(2, 0))
     @test summed([1.0, 2.0, 3.0], [1.0, 2.0]) == ([7.0, 14.0], [1.0 1.0 1.0; 2.0 2.0 2.0])
 
-    forward = @test_logs min_level = Base.CoreLogging.Warn prepare(moments_forward;
-        want = (:value, :jacobian, :tangent, :along), type_stability_level = :rk)
-    @test forward(x, weight, along.x, along.weight) == ([2.5, 3.0, 9.0], JACOBIAN, [10.0, 11.5, 6.0], [0.0, -0.5, 6.0])
-    swept = prepare(moments_swept; want = :total)
+    @test values_of(moments_forward, (:value, :jacobian, :tangent, :along), x, weight, along.x, along.weight) ==
+          ([2.5, 3.0, 9.0], JACOBIAN, [10.0, 11.5, 6.0], [0.0, -0.5, 6.0])
+    swept(args...) = values_of(moments_swept, :total, args...)
     @test swept(x, weight, [true, true]) == [1.0, 2.5, 6.0]
     @test swept(x, weight, [false, true]) == [0.5, 1.5, 0.0]
     @test swept(x, weight, [false, false]) == zeros(3)
@@ -355,9 +376,7 @@ end
     bar = [1.0, 0.0, 2.0]
     @test @inferred(MOMENTS_PULLBACK(x, weight, bar)) == ([2.5, 3.0, 9.0], (x = [12.5, 0.5], weight = 5.0))
     @test @inferred(MOMENTS_PULLED_TO_X(x, weight, bar)) == ([2.5, 3.0, 9.0], JACOBIAN' * bar)
-    reverse = @test_logs min_level = Base.CoreLogging.Warn prepare(moments_reverse;
-        want = (:value, :x_bar, :weight_bar, :bare), type_stability_level = :rk)
-    @test reverse(x, weight, bar) == ([2.5, 3.0, 9.0], [12.5, 0.5], 5.0, [12.5, 0.5])
+    @test values_of(moments_reverse, (:value, :x_bar, :weight_bar, :bare), x, weight, bar) == ([2.5, 3.0, 9.0], [12.5, 0.5], 5.0, [12.5, 0.5])
 end
 
 @testset "what a derivative kernel refuses" begin
@@ -419,15 +438,15 @@ def pooled_slope():
 def cascade_slope():
     f, L = jax.jit(kernel("cascade_slope")), np.array([[0., 0.], [.5, 0.]])
     same(f(A, L), (3.625, [2.25, 2.5], [[0., 0.], [2.5, 0.]]))
-    same(jax.vmap(f)(np.stack([A, A]), np.stack([L, 0 * L]))[1], ([2.25, 2.5], [1., 2.]))
+    same(jax.vmap(f)(np.stack([A, A]), np.stack([L, 0 * L]))[1], ([[2.25, 2.5], [1., 2.]],))
 def weighted_slope():
     f, x, w = jax.jit(kernel("weighted_slope")), np.array([0., -np.inf, np.inf]), np.array([4., 1., 1.])
     same(f(x, w), (3.0, [1., 0., 0.]))
-    same(jax.lax.map(lambda x: jax.vmap(f, (None, 0))(x, np.stack([w, 2 * w])), np.stack([x, x]))[0], ([3., 6.], [3., 6.]))
+    same(jax.lax.map(lambda x: jax.vmap(f, (None, 0))(x, np.stack([w, 2 * w])), np.stack([x, x]))[0], ([[3., 6.], [3., 6.]],))
 def shifted_slope():
     f, args = jax.jit(kernel("shifted_slope")), (np.array([1., 1.]), np.array([0., 2.]), np.diag([2., 4.]))
     same(f(*args), (-3.0, [-2., 4.], [2., -4.]))
-    same(jax.vmap(f, (0, None, None))(np.stack([args[0]] * 2), *args[1:])[1], ([-2., 4.], [-2., 4.]))
+    same(jax.vmap(f, (0, None, None))(np.stack([args[0]] * 2), *args[1:])[1], ([[-2., 4.], [-2., 4.]],))
 def tied_slope():
     f = jax.jit(kernel("tied_slope"))
     same(f(A, B, S), (15.5, [-3., -4.], [4., 6.]))
@@ -438,7 +457,7 @@ def shifted_rows_slope():
     f = jax.jit(kernel("shifted_rows_slope"))
     args = (np.array([1., 1., 3.]), np.array([1., .5]), np.array([0., 2., 1.]), np.diag([2., 4., 1.]), np.array([3, 1]))
     same(f(*args), (-2.75, [-1., 4., -1.], [1., 1.]))
-    same(jax.vmap(f, (0, None, None, None, None))(np.stack([args[0]] * 2), *args[1:])[2], ([1., 1.], [1., 1.]))
+    same(jax.vmap(f, (0, None, None, None, None))(np.stack([args[0]] * 2), *args[1:])[2], ([[1., 1.], [1., 1.]],))
 def steered_slope():
     f, x, w = jax.jit(kernel("steered_slope")), np.array([0., -np.inf, np.inf]), np.array([4., 1., 1.])
     same(f(x, w), (3.0, [1., 0., 0.]))
@@ -446,7 +465,7 @@ def moments_forward():
     f = jax.jit(kernel("moments_forward"))
     same(f(X, W, np.array([1., -1.]), 2.0), ([2.5, 3., 9.], J, [10., 11.5, 6.], [0., -.5, 6.]))
     batch = jax.vmap(f, (0, None, None, None))(np.stack([X, 2 * X]), W, np.array([1., -1.]), 2.0)
-    same(batch[1], (J, [[.5, .5], [2., 3.], [12., 0.]]))
+    same(batch[1], ([J, [[.5, .5], [2., 3.], [12., 0.]]],))
 def moments_swept():
     f = jax.jit(kernel("moments_swept"))
     same(jax.vmap(f, (None, None, 0))(X, W, np.array([[True, True], [False, True], [False, False]])),
@@ -457,7 +476,7 @@ def tiles_jacobian():
 def moments_reverse():
     f = jax.jit(kernel("moments_reverse"))
     same(f(X, W, np.array([1., 0., 2.])), ([2.5, 3., 9.], [12.5, .5], 5.0, [12.5, .5]))
-    same(jax.vmap(f, (None, None, 0))(X, W, np.eye(3))[1], ([.5, .5], [1., 1.5], [6., 0.]))
+    same(jax.vmap(f, (None, None, 0))(X, W, np.eye(3))[1], (J,))
 import traceback
 for check in (spring_pair, spring_relaxed, spring_arm, pooled_slope, cascade_slope, weighted_slope, shifted_slope,
               tied_slope, scaled_slope, shifted_rows_slope, steered_slope, moments_forward, moments_swept, tiles_jacobian, moments_reverse):
