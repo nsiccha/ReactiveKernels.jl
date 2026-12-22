@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.229
+
+- `flatppl_source` translates a plate of scans with one scalar seed per
+  cell for each state field and a common nonempty step axis. A later plate
+  can select a named output from each path. Vector results concatenate
+  in cell order. Checked reads from packed arrays can use an offsets
+  column with a final boundary beyond the last cell's starting offset.
+  A scan using `history=` reports that unsupported feature directly.
+- For generated scan arguments, the emitter also accepts explicit
+  `getproperty` on named fields, `last` on a nonempty real vector and
+  a scalar `Int` divided by a `Float64`.
+
 ## 0.2.228
 
 - FlatPPL translates `A[r, cols]` with a scalar row and a vector of

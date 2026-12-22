@@ -116,24 +116,42 @@ in `bound`, including real captures from `compile_helper`.
 
 A prepared kernel needs a retained plan and one output. RK translates
 scalar arithmetic, broadcasts, vector sums, elementwise plates and scans.
-Unary `+` preserves a real scalar.
-A scalar sum or product of an `Int` and a `Float64` is real, as in `0.01 * n`.
-Several real addends or factors keep their order. A scalar expression
-can use `<=`, Boolean `&` and eager `ifelse` on real values.
-For example, a guard inside an exponential must still select a valid
-argument before the exponential is evaluated.
+Unary `+` preserves reals. Combining an `Int` with a `Float64` through
+`+`, `*` or `Int / Float64` yields a real. Real addends and factors keep their order.
+Use `<=`, Boolean `&` and eager `ifelse` to select a valid real argument
+before exponentiation.
 
-A scan reads equal-length sequences at a shared index. Start at two
-to read `x[t - 1]`. A scalar scan returns its new state. For several
-`Float64` fields, keep the same names in the seed and next state.
-Return one new field or a named tuple of new fields. For example,
-after `((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
+Scans read equal-length sequences together. Start at two to read `x[t - 1]`.
+Return the updated scalar. For several `Float64` fields, preserve the
+seed's field names and output one updated field or a named tuple of them. After
+`((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
 
-A plate or scan can call a typed kernel. RK checks the declared types
-of its arguments, including unused ones. Each mapped column supplies
-one element to the call. A child inlined in a `let` block retains
-its argument checks and local names. Its typed locals must already
-have compatible values. Implicit conversions are unsupported.
+Scan steps can capture scalars or vectors. Reading prior outputs with
+`history=` is unsupported. Each plate cell can start from its own seed.
+
+```@example flatppl
+@kernel paths(starts, increments) = begin
+    y = plate(starts) do a
+        scan(increments; init=a) do s, x
+            h = s + x
+            (h, h)
+        end
+    end
+end
+data = (starts=[1.0, 3.0], increments=[0.5, 1.0])
+paths_src = ReactiveKernels.flatppl_source(paths, data; want=:y)
+@assert paths_src.dims == (4,)
+print(paths_src)
+```
+
+A later plate can select a column or call `last` on each real path.
+FlatPPL concatenates paths in cell order as `[1.5, 2.5, 3.5, 4.5]`.
+Companion `flatppl_segments` columns require equal nonempty cells.
+
+Typed calls inside plates and scans check even unused arguments.
+Mapped columns supply individual elements. A child inlined in a `let`
+retains argument checks and local names. Typed locals require compatible
+values without implicit conversions.
 
 An expression such as `(x - m) / (s == 0 && x == m ? 1.0 : s)`
 selects the denominator before division. Here both alternatives are
