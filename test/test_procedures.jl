@@ -47,8 +47,8 @@ end
     cuts = 0
     for case in PROCEDURE_CASES, callee in externals(case.procedure)
         p, name = case.procedure, callee.name
-        if p.name === :advance && name === :under
-            # The call is the test of the `while`.
+        if p.name === :partial || (p.name === :advance && name === :under)
+            # The loop around the call is itself left early; the call is the test of the `while`.
             @test_throws ProcedureError cut_at(p, name)
             continue
         end
@@ -79,7 +79,7 @@ end
             @test_throws P.exception(site) run_cut(enter, c, f, arguments...)
         end
     end
-    @test cuts == 13
+    @test cuts == 14
 end
 
 const add = FunctionCallee(:add, (x, delta) -> x + delta)

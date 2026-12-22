@@ -47,6 +47,7 @@ const PROCEDURE_CASES = let
     negative = ErrorSite(:argument, "repeat count must be nonnegative")
     out_of_range = ErrorSite(:argument, "indexed storage index is out of range")
     wrong_axes = ErrorSite(:dimension, "replacement slice axes")
+    no_case = ErrorSite(:argument, "switch selector is out of range")
     step = Call(:x, add, (:x, :delta))
     q, p = [0.3, -1.2, 0.7], [1.0, 0.5, -0.25]
     bank = [1.0 2 3; 4 5 6]
@@ -105,6 +106,20 @@ const PROCEDURE_CASES = let
                     Repeat(:n, [Call(:last, scale, (:q, :h)), Literal(:found, true)]),
                     If(:found, Assign(:q, :last))]),
             [(q, 0.5, n) for n in (0, 1, 3)]),
+        # One of three blocks chosen by number; the second is empty.
+        ProcedureCase(Procedure(:chosen; inputs = [:k => Int, :x => Float64, :delta => Float64], outputs = :x,
+                body = [Switch(:k, [[Literal(:x, 1.0)], Step[], [step, step]])]),
+            [(k, 5.0, 0.5) for k in 1:3];
+            failures = [(k, 5.0, 0.5) => no_case for k in (0, 4)]),
+        # A counted loop that starts at a given pass, stops in the pass where
+        # `stop` comes to hold, and says which pass to continue with.
+        ProcedureCase(Procedure(:partial;
+                inputs = [:x => Float64, :delta => Float64, :limit => Float64, :n => Int, :from => Int, :stop => Bool],
+                outputs = (:x, :next, :stop),
+                body = [Repeat(:n, [step, Call(:stop, under, (:limit, :x))]; first = :from, until = :stop, next = :next)]),
+            [(0.0, 1.0, 2.5, 5, 1, false), (0.0, 1.0, 9.0, 5, 1, false), (0.0, 1.0, 9.0, 5, 4, false),
+                (0.0, 1.0, 9.0, 5, 6, false), (0.0, 1.0, 9.0, 5, 2, true), (0.0, 1.0, 2.5, 0, 1, false)];
+            failures = [(0.0, 1.0, 9.0, -1, 1, false) => negative]),
         # A check written by the author of the method.
         ProcedureCase(Procedure(:checked; inputs = [:ok => Bool, :x => Float64], outputs = :x,
                 body = [Check(:ok, ErrorSite(:failure, "the step size must be positive"))]),
