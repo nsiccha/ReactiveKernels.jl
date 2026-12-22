@@ -504,7 +504,9 @@ struct _RwContext
     vectorize_cells::Bool       # native preparation, after stable cell rewrites
     named::Vector{Any}          # definitions whose operands were given names (`_RwNamed`)
     program::Any                # the whole body's assignment and read counts and its
-                                # `local` declarations, before rewriting
+                                # `local` declarations, before rewriting; those that
+                                # can round their value (`rounding`), and the names
+                                # defined as such a local so far (`rounded`)
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
@@ -1862,6 +1864,7 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
             # longer reads what that name means inside.
             _rw_drop_stale!(inner, ctx, nothing; also = (a[1],))
             inner[a[1]] = _rw_same_name(a[2], env)
+            inner[a[1]] isa _RwRounding && push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
         return Expr(:let, bindings, _rw_expr(ex.args[2], ctx, inner))
     elseif head in (:if, :elseif, :&&, :||)
@@ -1926,13 +1929,23 @@ _rw_same_name(value, env) = value isa Symbol && get(env, value, nothing) isa _Rw
 # its value as it was, and the call as written otherwise. The test is on types,
 # so it is decided when the program is compiled. `nothing` when no rule applies.
 function _rw_unrounded(ex::Expr, ctx::_RwContext, env::Dict{Symbol,Any})
-    any(d -> d isa _RwRounding, values(env)) || return nothing
-    locals = _rw_rounding_operands!(_RwRounding[], ex, env, Set{Symbol}())
-    isempty(locals) && return nothing
-    read = Dict{Symbol,Any}(name => d isa _RwRounding ? d.rhs : d for (name, d) in env)
-    rewritten = _callable_slot(ex.args[1]) === nothing ? _rw_rules(ex, ctx, read) :
-        _rw_table_rules(ex, ctx, read)
+    held = Pair{Symbol,_RwRounding}[]
+    for name in ctx.program.rounded::Set{Symbol}
+        d = get(env, name, nothing)
+        d isa _RwRounding && push!(held, name => d)
+    end
+    isempty(held) && return nothing
+    # The rules read through these locals for this one call.
+    for (name, d) in held
+        env[name] = d.rhs
+    end
+    rewritten = _callable_slot(ex.args[1]) === nothing ? _rw_rules(ex, ctx, env) :
+        _rw_table_rules(ex, ctx, env)
+    for (name, d) in held
+        env[name] = d
+    end
     rewritten === nothing && return nothing
+    locals = _rw_rounding_operands!(_RwRounding[], ex, env, Set{Symbol}())
     kept = Any[Expr(:call, GlobalRef(Core, :(<:)), Expr(:call, GlobalRef(Core, :typeof), d.raw), d.type)
                for d in locals]
     written = Expr(ex.head, ex.args[1], Any[_rw_expr(a, ctx, env) for a in ex.args[2:end]]...)
@@ -1977,6 +1990,7 @@ function _rw_block(ex::Expr, ctx::_RwContext, env::Dict{Symbol,Any})
             # `_rw_name_operands` named the value before the assignment.
             env[a[1]] = T === nothing ? a[2] :
                 a[2] isa Symbol && haskey(env, a[2]) ? _RwRounding(T, a[2], env[a[2]]) : _RwOuter()
+            T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
     end
     out
@@ -2004,12 +2018,15 @@ struct _RwNamed
 end
 
 # The declared type of local `name` if it can round its value, or `nothing`.
-function _rw_rounding_type(ctx::_RwContext, name::Symbol)
-    for (declared, declaration) in ctx.program.declared::Vector{Pair{Symbol,Any}}
-        declared === name && Meta.isexpr(declaration, :(::), 2) || continue
-        _rounding_local(declaration.args[2]) && return declaration.args[2]
+_rw_rounding_type(ctx::_RwContext, name::Symbol) =
+    get(ctx.program.rounding::Dict{Symbol,Any}, name, nothing)
+function _rw_rounding_types(declared::Vector{Pair{Symbol,Any}})
+    types = Dict{Symbol,Any}()
+    for (name, declaration) in declared
+        Meta.isexpr(declaration, :(::), 2) && _rounding_local(declaration.args[2]) &&
+            (types[name] = declaration.args[2])
     end
-    nothing
+    types
 end
 
 # The statements `st` becomes: itself, or its operands' definitions and `st`
@@ -2311,8 +2328,9 @@ function _stable_rewrites(ast::Expr, recipes::Tuple,
                arg isa Expr && arg.head === :(::) && arg.args[1] isa Symbol ? arg.args[1] : nothing
         name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
+    declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2])
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
-               declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2]))
+               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}())
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     body = _rw_expr(ast.args[2], ctx, copy(definitions))
