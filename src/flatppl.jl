@@ -396,6 +396,13 @@ function call!(ctx, f, args; broadcast=false)
         return SelectedRows("($a .* $b)", a.rows, a.cols, true)
     end
     if any(x -> x isa MatrixTerm, args)
+        if f === size && !broadcast && length(args) == 2
+            x, d = args
+            x isa MatrixTerm && d isa Term && d.element === Int && d.n === nothing &&
+                d.bounds in ((1, 1), (2, 2)) || unsupported("expected matrix dimension 1 or 2")
+            extent = first(d.bounds) == 1 ? x.rows : x.cols
+            return Term("sizeof($x)[$d]", Int, nothing, (extent, extent))
+        end
         if broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2
             a, b = args
             mat, value = a isa MatrixTerm ? (a,b) : (b,a)
@@ -526,7 +533,12 @@ function scalar!(ctx, f, args)
         end
         return result
     end
-    if f === (/) && length(args) == 2 && args[1].element === Float64 &&
+    if f === (^) && n === nothing && length(args) == 2 && all(x -> x.element === Float64, args)
+        # Real exponentiation requires a positive base.
+        return Term("($(args[1]) ^ $(args[2]))", Float64)
+    end
+    if f === (/) && length(args) == 2 &&
+       (args[1].element === Float64 || (n === nothing && args[1].element === Int)) &&
        args[2].element === Int && args[2].n === nothing && args[2].bounds !== nothing &&
        first(args[2].bounds) > 0
         return Term("($(args[1]) $dot/ $(args[2]))", Float64, n)
@@ -652,6 +664,7 @@ function expr!(ctx, ex, env, mod, captures)
     ex isa QuoteNode && ex.value isa Symbol && return ex.value
     ex isa QuoteNode && ex.value isa RK._KernelSourceOp && return ex.value
     ex isa QuoteNode && return expr!(ctx, ex.value, env, mod, captures)
+    ex isa Bool && return Term(string(ex), Bool)
     ex isa Float64 && return constant!(ctx, ex)
     # Literal structural indices, e.g. a first element or a lag-one start.
     # A bound index instead comes from an integer input with checked bounds.
@@ -705,7 +718,8 @@ function expr!(ctx, ex, env, mod, captures)
                 unsupported("non-real square")
             return call!(ctx, *, (x,x))
         elseif (f === RK._native_mul || f === (*)) && length(ex.args) == 3 &&
-               ex.args[2] === 2 && ex.args[3] === GlobalRef(Base.MathConstants, :π)
+               ex.args[2] === 2 && (ex.args[3] === GlobalRef(Base.MathConstants, :π) ||
+                                   ex.args[3] === GlobalRef(Base.MathConstants, :pi))
             return constant!(ctx, 2π)
         end
         return call!(ctx, f, lower.(ex.args[2:end]))

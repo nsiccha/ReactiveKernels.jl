@@ -40,7 +40,8 @@ println(call)
 ## Rebind the inputs
 
 Supply `Float64` or `Int` scalars and nonempty vectors of those types.
-Bind a scalar `Bool` as `booleans` for eager `ifelse(flag, x, y)`.
+For eager `ifelse(flag, x, y)`, use a Boolean literal or bind a scalar
+`Bool` as `booleans`.
 Pass the actual index data so the emitter can check one-based bounds.
 For real-valued draws it needs their types and shapes. Emit again on
 each new binding. Changing the number of rows leaves this function
@@ -56,6 +57,11 @@ again.dims
 For a real matrix times a vector, supply a nonempty `Matrix{Float64}`
 and a `Vector{Float64}` with one entry per column. RK keeps the matrix
 product in the target. JSON matrix data must be nested by row.
+
+Read a matrix dimension with `size(A, d)`, where `d` is 1 or 2.
+For example, `(b * sqrt(2pi)) ^ (size(A, 2) / 2)` uses the current
+column count. Use a strictly positive base for a real exponent.
+The spellings `2pi` and `2π` supply the same entry in `src.constants`.
 
 Select a row with `tau[r, :]`. A plate returning `tau[group[i], :]`
 produces a matrix with one row per cell, including repeats. Resolve

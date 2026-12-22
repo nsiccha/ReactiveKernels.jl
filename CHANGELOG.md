@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.216
+
+- FlatPPL reads matrix dimensions with `size(A, d)` and keeps the
+  selected axis in the target expression. Scalar powers with positive
+  bases can use real exponents such as `size(A, 2) / 2`.
+- Both `2pi` and `2π` bind the same constant. Eager selections can use
+  literal Boolean flags.
+
 ## 0.2.215
 
 - FlatPPL checks authored argument types on intermediate results. It
