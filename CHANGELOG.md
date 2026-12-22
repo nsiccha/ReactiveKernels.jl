@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.249
+
+- `jax_source` writes a matrix through one index, `A[i] = v` or `A[2:5] = v`,
+  as Julia does: the index counts through the columns. The module contained
+  invalid Python before. A write through one array of positions,
+  `A[[2, 5]] = v`, is refused with a `JAXEmissionError` that names it.
+- `jax_source` translates `sum(f, A; dims = d)`, and `prod`, `maximum` and
+  `minimum` likewise. It raised an `ArgumentError` without a location. A padded
+  array is refused by name.
+- On Julia 1.10, a kernel can contain such a reduction, for example
+  `sum(abs2, a .* m; dims = 1)`. Defining it raised
+  `ArgumentError: ===: too few arguments`.
+
 ## 0.2.248
 
 - `rk_try_cholesky_lower(A)` returns `(L, ok)` and
