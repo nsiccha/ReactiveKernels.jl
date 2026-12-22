@@ -256,10 +256,22 @@ function sum!(ctx, x)
 end
 
 include("flatppl_cells.jl")
+include("flatppl_history.jl")
 
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
 function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing)
+    if haskey(ctx, :history)
+        if f isa RK._KernelReduction && any(x -> x === ctx.history, args)
+            return history_sum!(ctx, f, args)
+        elseif f isa RK._KernelBranch && all(x -> x isa Term && x.n === nothing, args)
+            # A guard and its arms may reuse a whole lag sum. Pass the
+            # arguments once and translate the guard with the usual reader.
+            formals = [rename(x, "arg$i") for (i,x) in enumerate(args)]
+            result = source!(ctx, f.call, formals, source; mod)
+            return scalar_helper!(ctx, formals, args, result)
+        end
+    end
     # The call retains the complete source, including the guard and both
     # arms of a branch. Check those together before emitting a selection.
     f isa Union{RK._KernelSplit,RK._KernelReduction,RK._KernelBranch} && (f = f.call)
@@ -312,6 +324,10 @@ function helper!(ctx, f, args; whole=false)
         pop!(ctx.active)
     end
     whole && return result
+    scalar_helper!(ctx, formals, args, result)
+end
+
+function scalar_helper!(ctx, formals, args, result)
     # A scalar identity preserves checked integer bounds (for example
     # a bound length used in the next packed slice).
     length(args) == 1 && result === only(formals) && return only(args)
@@ -378,6 +394,11 @@ function call!(ctx, f, args; broadcast=false)
         record, name = args
         haskey(record, name) || unsupported("unknown record field $name")
         return record[name]
+    end
+    if any(x -> x isa HistoryWindow, args)
+        !broadcast && f === getindex && length(args) == 2 && first(args) isa HistoryWindow ||
+            unsupported("history= requires a checked lag or weighted sum")
+        return read_index(ctx, args...)
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
     f === Base.vect && !broadcast && return vector_literal(args)
@@ -871,7 +892,11 @@ function expr!(ctx, ex, env, mod, captures)
     elseif Meta.isexpr(ex, :ref, 3)
         return matrix_index(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :ref, 2)
-        return read_index(ctx, lower.(ex.args)...)
+        x, i = ex.args
+        if Meta.isexpr(i, :call, 3) && i.args[3] === :end && lower(i.args[1]) === (:)
+            return history_tail(ctx, lower(x), lower(i.args[2]))
+        end
+        return read_index(ctx, lower(x), lower(i))
     elseif Meta.isexpr(ex, :call)
         f = lower(first(ex.args))
         if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
@@ -987,7 +1012,7 @@ function packed_scan_axis!(ctx, xs, item, params, args)
 end
 
 function scan!(ctx, op, step, args)
-    RK._scan_has_history(op) && unsupported("scan with arbitrary history (history=)")
+    RK._scan_has_history(op) && return history_scan!(ctx, op, step, args)
     all(x -> x isa Term, Iterators.drop(args, 1)) ||
         unsupported("scan needs vector sequences and scalar or vector captures")
     shared = RK._scan_shared_parameters(op)
@@ -1315,6 +1340,7 @@ function emit(plan::RK.Plan, inputs, name)
     length(plan.want) == 1 || unsupported("expected one output")
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
            indices=IdDict{Term,Vector{Int}}(), lengths=IdDict{Term,Vector{Int}}(),
+           trajectories=IdDict{Term,Tuple{Term,Term}}(),
            offsets=IdDict{Term,Tuple{Function,Term,Term}}())
     have, bound, checks = bind_inputs(plan, inputs)
     names = Symbol[v.name for v in have]
@@ -1398,7 +1424,9 @@ A plate can run a scan per cell with scalar seeds and a common nonempty
 step axis. A later plate can read each cell's trajectory. When the result
 is a vector of real paths, FlatPPL concatenates them in cell order.
 Shared scalar and vector captures stay available to each step.
-Scans reading previous outputs through `history=` are unsupported.
+A standalone scan with `history=past` accepts a nonempty `Float64` vector
+prefix, a scalar carry and one real output. Use a one-based step index
+and a lag within the prefix, or sum weighted lags over available outputs.
 Nested calls retain their argument type checks.
 For a per-cell sum or length, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
