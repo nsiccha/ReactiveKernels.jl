@@ -3095,6 +3095,7 @@ struct _JsStableScope
 end
 _stable_find(scope::_JsStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
 _stable_link(::_JsStableScope, ::Graph, ::Value) = nothing
+_stable_type(::_JsStableScope, x) = _js_argtype(x)
 function _js_stable_recipe(p::Plan, recipe::Recipe, inputs, values)
     producers, operands = Pair{Int,Recipe}[], copy(inputs)
     for (i, v) in enumerate(recipe.inputs)

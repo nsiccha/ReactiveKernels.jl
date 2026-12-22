@@ -2813,6 +2813,13 @@ function _assigned_type(value::Value)
 end
 _assigned_type(recipe::Recipe, value::Value) =
     recipe.op isa _BoundConstant ? Any : _assigned_type(value)
+# Whether a typed local of type `T` can hold another value than the one
+# computed for it, where that is a `Float64` or an array of them: `Float32` and
+# `Int` round or refuse it. A stable rewrite reads the definition of such a
+# local (`log(v)` of `v = exp(a)`) only where the local left the value as it
+# was, that is where the computed type is a `T`.
+_rounding_local(@nospecialize(T)) = T isa Type && !(Float64 <: T) &&
+    !(T <: AbstractArray && Float64 <: eltype(T))
 
 # Run `emit(check)` for each of the `pending` input checks that is `ready`, in
 # order, and drop it: a lowering calls this wherever more values are known.
