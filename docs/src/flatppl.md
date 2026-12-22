@@ -114,28 +114,43 @@ in `bound`, including real captures from `compile_helper`.
 
 ## Iteration and reductions
 
-A prepared kernel needs a retained plan and one output. RK translates
+Prepared kernels require a retained plan and one output. RK supports
 scalar arithmetic, broadcasts, vector sums, elementwise plates and scans.
 Unary `+` preserves reals. Combining an `Int` with a `Float64` through
 `+`, `*` or `Int / Float64` yields a real. Real addends and factors keep their order.
 Use `<=`, Boolean `&` and eager `ifelse` to select a valid real argument
 before exponentiation.
 
-Scans read equal-length sequences together. Start at two to read `x[t - 1]`.
-Return the updated scalar. For several `Float64` fields, preserve the
-seed's field names and output one updated field or a named tuple of them. After
-`((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
+Scans zip equal-length sequences. Start at two for `x[t - 1]`.
+Return the updated scalar. With multiple `Float64` fields, keep seed
+names and output one updated field or a named tuple of them.
+After `((u=h, v=g), (height=h, total=g))`,
+select `row.total` in a plate.
 
-For a standalone scan with `history=past`, pass a nonempty `Float64`
-vector. Set `h=length(past)` and `g=length(w)` beforehand. With `t` from
-`eachindex(x)`, read `earlier[h+t-k]` for `1 ≤ k ≤ h`, or use
-`sum(w[s] * earlier[h+t-s] for s in 1:min(g, h+t-1); init=0.0)`.
-Return a scalar carry and one real output. Select `path[h+1:end]` to omit the prefix.
+Standalone scans accept a nonempty `Float64` prefix, scalar carry and one
+real output. Read `earlier[h+t-k]` for `1 ≤ k ≤ h`, or weight available
+lags. Slicing omits the prefix.
 
-A step can clamp a value with `z < a ? a : (z > b ? b : z)`.
-At either bound both comparisons are false, so the selected arm is `z`.
+```@example flatppl
+@kernel renewal(w, x, past) = begin
+    h = length(past)
+    g = length(w)
+    path = scan(x, eachindex(x); init=0, history=past) do carry, rate, t, earlier
+        force = sum(w[s] * earlier[h+t-s] for s in 1:min(g, h+t-1); init=0.0)
+        z = rate * force
+        y = z < 0.0 ? 0.0 : (z > 5.0 ? 5.0 : z)
+        (carry, y)
+    end
+    y = path[h+1:end]
+end
+series = (w=[0.1, 0.2, 0.3, 0.4], x=[1.0, 1.3, 1.2, 0.9], past=[1.3, 2.4])
+trajectory = ReactiveKernels.flatppl_source(renewal, series; want=:y)
+@assert trajectory.dims == (4,)
+print(trajectory)
+```
 
-Steps can capture scalars or vectors. Each plate cell can start from its own seed.
+Both limits select `z`. Steps capture scalars or vectors. Each plate cell
+can have its own seed.
 
 ```@example flatppl
 @kernel paths(starts, increments) = begin
@@ -152,8 +167,8 @@ paths_src = ReactiveKernels.flatppl_source(paths, data; want=:y)
 print(paths_src)
 ```
 
-A later plate can select a column or call `last` on each real path.
-FlatPPL concatenates paths in cell order as `[1.5, 2.5, 3.5, 4.5]`.
+A later plate can select columns or call `last` per path.
+FlatPPL concatenates paths in cell order, here `[1.5, 2.5, 3.5, 4.5]`.
 Companion `flatppl_segments` columns require equal nonempty cells.
 
 Typed calls check even unused arguments. Mapped columns supply elements.
