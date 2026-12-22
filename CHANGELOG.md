@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.217
+
+- FlatPPL translates `x .^ 2` for `Float64` scalars and vectors, including
+  squares inside fused broadcasts. Calls to `float` on `Float64` keep
+  the original value.
+
 ## 0.2.216
 
 - FlatPPL reads matrix dimensions with `size(A, d)` and keeps the
