@@ -2207,3 +2207,111 @@ emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
 end
 
 end
+
+module FlatPPLFoldTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel quotient(a, b) = y = div(a, b)
+@kernel quotients(a, b) = y = div.(a, b)
+@kernel shorter(a, b) = y = min(a, b)
+@kernel pairwise_min(a, b) = y = min.(a, b)
+@kernel position(x, a, b) = y = x[min(div(a, b), length(x))]
+@kernel groups(x, h) = begin
+    y = plate(1:(length(x) * h)) do j
+        k = div(j - 1, h) + 1
+        x[k] * (j - (k - 1) * h)
+    end
+end
+
+# Exercise an ordered sum in a nested let, including a mapped initializer
+# and a previous sum used as a parameter in the next loop.
+@kernel moments(x, w) = begin
+    y = plate(eachindex(x)) do j
+        let a = sum(w[i] * exp(-0.2 * i) for i in 1:length(w); init=x[j])
+            let b = sum(-(i * w[i] * exp(-a * i)) for i in 1:length(w); init=0.0)
+                b < -2.0 ? -2.0 : b
+            end
+        end
+    end
+end
+@kernel overrun(x, n) = y = sum(x[i] for i in 1:n; init=0.0)
+@kernel filtered(w, x, past) = begin
+    h = length(past)
+    m = length(w)
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * (t-d >= 1 ? x[t-d] : past[h+(t-d)])
+            for d in 0:min(m-1,h+t-1); init=0.0)
+    end
+end
+@kernel recent(w, x) = begin
+    m = length(w)
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * x[t-d] for d in 0:min(m-1,t-1); init=0.0)
+    end
+end
+@kernel wrong_width(w, x, m) = begin
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * x[t-d] for d in 0:min(m-1,t-1); init=0.0)
+    end
+end
+@kernel wrong_offset(w, x, past) = begin
+    h = length(past)
+    m = length(w)
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * (t-d >= 1 ? x[t-d] : past[h+(t-d)+1])
+            for d in 0:min(m-1,h+t-1); init=0.0)
+    end
+end
+
+emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:f)
+
+@testset "Checked integer quotients and minima" begin
+    src = emit(quotient, (a=7,b=3))
+    @test occursin("mod(a, b)", src.text)
+    @test emit(quotient, (a=-7,b=3)).text == emit(quotient, (a=7,b=-3)).text == src.text
+    @test emit(quotients, (a=[-7,7],b=[3,-3])).dims == (2,)
+    @test_throws "zero" emit(quotient, (a=7,b=0))
+    @test_throws "zero" emit(quotients, (a=[1,2],b=[1,0]))
+    @test_throws "overflow" emit(quotient, (a=typemin(Int),b=-1))
+    @test_throws "two Int" emit(quotient, (a=2.0,b=1))
+    @test_throws "two Int" emit(quotient, (a=2,b=1.0))
+    @test_throws "two Int" emit(quotient, (a=true,b=1))
+    @test endswith(emit(shorter,(a=2,b=-3)).text, "min(port1, port2)")
+    @test occursin("atan2(a - b, -1.0)", emit(shorter,(a=1.3,b=-0.2)).text)
+    tied = emit(pairwise_min, (a=[-0.0,2.0],b=[0.0,2.0]))
+    @test tied.dims == (2,)
+    @test tied.text == emit(pairwise_min,(a=[1.0],b=[2.0])).text
+    @test_throws "min requires" emit(shorter,(a=2,b=0.5))
+    @test emit(position, (x=[0.1,0.2],a=-7,b=-3)).dims == ()
+    @test_throws "index outside" emit(position, (x=[0.1,0.2],a=-7,b=3))
+    @test_throws "index outside" emit(overrun, (x=[1.0,2.0],n=3))
+end
+
+@testset "Ordered sums and lag windows keep their axes" begin
+    small = (w=[0.25,0.5,0.25], x=[1.0,2.0], past=[0.5])
+    large = (w=fill(0.1,10), x=ones(31), past=ones(16))
+    for (k, a, b, steps) in (
+            (filtered, small, large, 1),
+            (recent, (;small.w, small.x), (;large.w, large.x), 1),
+            (moments, (;small.x, small.w), (;large.x, large.w), 2))
+        left, right = emit(k,a), emit(k,b)
+        @test left.text == right.text
+        @test left.dims == (2,)
+        @test right.dims == (31,)
+        @test count("scan(", left.text) == steps
+    end
+    a = emit(groups, (x=[0.5],h=2))
+    b = emit(groups, (x=[0.5,1.5],h=5))
+    @test a.text == b.text
+    @test b.dims == (10,)
+    @test RK.prepare(filtered; want=:y)(small.w,small.x,small.past) == [0.5,1.125]
+    @test RK.prepare(recent; want=:y)(small.w,small.x) == [0.25,1.0]
+    @test_throws "lag sum extent" emit(wrong_width, (;small.w,small.x,m=4))
+    @test_throws "unverified lag sum" emit(wrong_offset,small)
+    @test_throws "empty input" emit(filtered, (;small.w,small.x,past=Float64[]))
+end
+
+end

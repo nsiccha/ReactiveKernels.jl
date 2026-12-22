@@ -257,6 +257,7 @@ end
 
 include("flatppl_cells.jl")
 include("flatppl_history.jl")
+include("flatppl_folds.jl")
 
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
@@ -582,10 +583,32 @@ function scalar!(ctx, f, args; broadcast=false)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
     f === RK._native_exp && (f = exp)
+    if f === div
+        length(args) == 2 || unsupported("div requires two Int operands")
+        return quotient!(ctx, args..., n)
+    elseif f === min && length(args) == 2
+        a, b = args
+        a.element === b.element && a.element in (Int, Float64) ||
+            unsupported("min requires two Int or two Float64 operands")
+        if a.element === Int
+            bounds = a.bounds === nothing || b.bounds === nothing ? nothing : min.(a.bounds, b.bounds)
+            return Term("min$dot($a, $b)", Int, n, bounds)
+        end
+        # FlatPPL min differentiates its first argument on ties. Julia
+        # selects by signbit(a-b), including -0.0. atan2(d,-1) preserves
+        # the sign of either zero and never evaluates at the origin.
+        name = "$(ctx.name)_min$(length(ctx.definitions)+1)"
+        push!(ctx.definitions, "$name(a, b) = ifelse((a <= b) || (b <= a), " *
+              "ifelse(atan2(a - b, -1.0) < 0.0, a, b), a - b)")
+        return Term("$name$dot($a, $b)", Float64, n)
+    end
     if (f === float || f === (+)) && length(args) == 1 && only(args).element === Float64
         return Term(only(args).code, Float64, n)
     end
-    if (f === (+) || f === (*)) && length(args) > 2 && all(x -> x.element === Float64, args)
+    if (f === (+) || f === (*)) && length(args) > 2 &&
+       (all(x -> x.element === Float64, args) ||
+        (f === (*) && n === nothing && first(args).element === Int &&
+         all(x -> x.element === Float64, args[2:end])))
         # Keep Julia's left-to-right order, including in a broadcast or plate.
         return foldl((a,b) -> scalar!(ctx, f, (a,b)), args)
     end
@@ -610,10 +633,10 @@ function scalar!(ctx, f, args; broadcast=false)
     end
     # A real scale or offset promotes the result. Leave the integer input
     # itself available for dimensions and checked indices.
-    if n === nothing && f in (+, *) && length(args) == 2 &&
+    if (f === (*) || (f === (+) && n === nothing)) && length(args) == 2 &&
        ((args[1].element === Int && args[2].element === Float64) ||
         (args[1].element === Float64 && args[2].element === Int))
-        return Term("($(args[1]) $f $(args[2]))", Float64)
+        return Term("($(args[1]) $dot$f $(args[2]))", Float64, n)
     end
     if f === (^) && n === nothing && length(args) == 2 && all(x -> x.element === Float64, args)
         # Real exponentiation requires a positive base.
@@ -648,6 +671,9 @@ end
 # A deferred child call is a let with argument bindings, checks, and
 # the child's operations in order. Only translate straight-line locals.
 function scoped!(ctx, bindings, body, outer, mod, captures)
+    if Meta.isexpr(body, :block, 2) && Meta.isexpr(first(body.args), :for)
+        return fold_sum!(ctx, bindings, body, outer, mod, captures)
+    end
     env = copy(outer)
     function value(ex)
         isempty(RK._kernel_scope_assignments!(Set{Symbol}(), ex)) ||

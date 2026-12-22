@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.234
+
+- `flatppl_source` translates signed integer `div` with truncation toward
+  zero and binary `min` on pairs of integers or pairs of reals. It checks
+  divisors, integer overflow and index ranges at binding time.
+- Initialized real sums over `1:n` keep their addition order. A plate can
+  compute a moving weighted sum over the current series and an optional
+  history vector. The emitted scan uses only the available lags.
+
 ## 0.2.233
 
 - `partition_footprint` and `partition_footprints` report the same positions
