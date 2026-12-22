@@ -90,7 +90,7 @@ error, y = jax.jit(checkify.checkify(checked))(2.0)
 error.throw()
 error, _ = jax.jit(checkify.checkify(checked))(-1.0)
 assert error.get() is not None
-error, y = jax.jit(batch, static_argnames=("items",))(3, jnp.array([1.0, -1.0, 2.0]))
+error, y = jax.jit(batch, static_argnames=("items",))(3, jnp.array([1.0, -1.0, 2.0]), jnp.zeros(3))
 assert error.has_error().tolist() == [False, True, False] and float(y[0]) == 0.0
 values, gradients = jax.jit(columns)(jnp.stack([q, 2 * q], axis=1), precision)
 assert jnp.allclose(gradients[:, 1], -precision * 2 * q) and values.shape == (2,)

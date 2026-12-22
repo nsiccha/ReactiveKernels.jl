@@ -39,7 +39,7 @@ end
 end
 @kernel jax_reverse_order(theta::Float64, x::Vector{Float64}) = begin
     order = sortperm(x; rev = true)
-    total = theta * sum(order .* x)
+    total = theta * sum(order .* (1:length(x)))
     return total
 end
 
@@ -107,7 +107,7 @@ _jax_host_part(src) = split(split(string(src), "def prepare_data")[2], "\ndef ke
         r = rk_jax_evaluate(traced, "kernel", (theta, order); grad = true, prepare = true)
         @test r.value ≈ native(theta, order) rtol = 1e-12
         @test r.grad ≈ rk_fd_gradient(t -> native(t, order), theta) rtol = 1e-6
-        @test rk_jax_evaluate(reversed, "kernel", (0.5, x); prepare = true).value ≈ sum(sortperm(x; rev = true) .* x) / 2
+        @test rk_jax_evaluate(reversed, "kernel", (0.5, x); prepare = true).value ≈ sum(sortperm(x; rev = true) .* (1:length(x))) / 2
         # Not a permutation: Python raises as Julia's `invperm` throws.
         for bad in ([1, 1, 2], [0, 1, 2], [1, 2, 4])
             @test_throws ArgumentError invperm(bad)
