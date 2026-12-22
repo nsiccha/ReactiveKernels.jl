@@ -109,8 +109,10 @@ end
     host_ints = jax_source(jax_integer_buffer_kernel; have=(:a, :x), data=(:x,),
         functions=(array=:output, score=:score))
     ragged = jax_source(jax_ragged_tuple_buffer; have=(:a, :xs), want=:score)
-    @test occursin("jax.lax.fori_loop", string(vector))
-    @test occursin("jax.lax.fori_loop", string(matrix))
+    # Each step writes its own entries of the fresh array.
+    for src in (vector, matrix)
+        @test occursin("_rk_mapped_rows(", string(src)) && !occursin("jax.lax.fori_loop", string(src))
+    end
     @test !occursin("jnp.zeros(((x.size,),)", string(vector))
     @test string(jax_source(jax_host_buffer_kernel; have=(:a, :x), data=(; x=ones(2)),
         functions=(array=:output, score=:score))) ==
@@ -149,9 +151,9 @@ def loop_bodies(jaxpr):
                 if hasattr(part, "jaxpr") or hasattr(part, "eqns"):
                     bodies.extend(loop_bodies(part))
     return bodies
-traces = [loop_bodies(jax.make_jaxpr(matrix.score)(0.4, np.ones(n))) for n in (3, 70)]
-assert len(traces[0]) == len(traces[1]) == 2, traces
-print("retained matrix loops at lengths 3 and 70:", traces)
+traces = [jax.make_jaxpr(matrix.score)(0.4, np.ones(n)) for n in (3, 70)]
+assert [loop_bodies(trace) for trace in traces] == [[], []], traces
+assert len(traces[0].jaxpr.eqns) == len(traces[1].jaxpr.eqns), traces
 for k, n in enumerate((0, 1, 3, 7)):
     x = np.arange(1., n + 1)
     saved = x.copy()
@@ -301,7 +303,7 @@ def loop_count(jaxpr):
                     count += loop_count(part)
     return count
 assert [loop_count(jax.make_jaxpr(device.score)(np.ones(n, np.float32), np.float32(0.5)))
-        for n in (3, 70)] == [1, 1]
+        for n in (3, 70)] == [0, 0]
 for n in (0, 1, 3, 19):
     x = np.arange(1, n + 1, dtype=np.float32)
     saved = x.copy()

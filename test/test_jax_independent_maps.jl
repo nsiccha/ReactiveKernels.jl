@@ -523,4 +523,381 @@ end
         end
     end
 end
+
+# Loops whose steps are independent, and whose length is an array's. Each
+# writes its own entries of fresh arrays and reads none of them.
+module IndependentSteps
+using ReactiveKernels
+using ReactiveKernels: random_fold, random_normal, random_uniform, random_bool
+@traceable function squares(a, x)
+    n = length(x)
+    out = zeros(n)
+    for i in 1:n
+        out[i] = a * x[i]^2
+    end
+    out
+end
+@traceable function some_entries(a, x)
+    out = fill(a, length(x))
+    for i in eachindex(out)
+        x[i] > 0 || continue
+        out[i] = a * log(x[i])
+    end
+    out
+end
+@traceable function numbered_entries(a, x)
+    out = similar(x)
+    @inbounds for (i, v) in enumerate(x)
+        out[i] = a * v + i
+    end
+    out
+end
+@traceable function flags(a, x)
+    above = fill(false, length(x))
+    counts = zeros(Int, length(x))
+    for i in 1:length(x)
+        above[i] = a * x[i] > 0.5
+        counts[i] = i + above_one(x[i])
+    end
+    a .* above .+ counts
+end
+above_one(v) = v > 1 ? 1 : 0
+@traceable function halving(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        r = abs(x[i])
+        s = a
+        while r > 0.25
+            s = s + a * r
+            r = r / 2
+        end
+        out[i] = s
+    end
+    out
+end
+@traceable function table(a, x)
+    out = Matrix{Float64}(undef, length(x), 3)
+    for i in 1:size(out, 1), k in 1:3
+        out[i, k] = a * x[i] * k
+    end
+    vec(sum(out; dims = 2))
+end
+@traceable function work_columns(a, x)
+    out = zeros(2, length(x))
+    for j in 1:length(x)
+        work = zeros(length(x))
+        for i in 1:length(x)
+            work[i] = a * x[i] * x[j]
+        end
+        out[1, j] = sum(work)
+        out[2, j] = a
+    end
+    out[1, :] .+ out[2, :]
+end
+# The array layout of a sampler's random draws: an outer loop over the last
+# index, an inner loop over the first for each array.
+@traceable function draws(a, x)
+    n, m = length(x), 3
+    normals = zeros(m, n)
+    signs = fill(false, m, n)
+    uniforms = zeros(m + 1, n)
+    for j in 1:n
+        key = random_fold(7, j)
+        for i in 1:m
+            normals[i, j] = a * random_normal(key, i - 1)
+            signs[i, j] = random_bool(key, i + 10)
+        end
+        for i in 1:(m + 1)
+            uniforms[i, j] = x[j] * random_uniform(key, i + 20)
+        end
+    end
+    vec(sum(normals .* signs; dims = 1)) .+ vec(sum(uniforms; dims = 1))
+end
+end
+
+# Loops whose steps depend on each other, or that a map would not reproduce.
+module OrderedSteps
+using ReactiveKernels
+@traceable function reads_output(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = a * x[i] + out[max(i - 1, 1)]
+    end
+    out
+end
+@traceable function shares_storage(a, x)
+    out = zeros(length(x))
+    view_of = vec(out)
+    for i in 1:length(x)
+        out[i] = a * x[i] + view_of[1]
+    end
+    out
+end
+@traceable function running_total(a, x)
+    out = zeros(length(x))
+    s = 0.0
+    for i in 1:length(x)
+        s += a * x[i]
+        out[i] = s
+    end
+    out
+end
+@traceable function leaves_early(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        x[i] < 0 && break
+        out[i] = a * x[i]
+    end
+    out
+end
+@traceable function fills!(out, a, x)
+    for i in 1:length(x)
+        out[i] = a * x[i]
+    end
+    out
+end
+@traceable function writes_argument(a, x)
+    out = zeros(length(x))
+    fills!(out, a, x)
+    out
+end
+@traceable function two_positions(a, x)
+    out = zeros(length(x), length(x))
+    for i in 1:length(x)
+        out[i, 1] = a * x[i]
+        out[1, i] = a + x[i]
+    end
+    vec(sum(out; dims = 1))
+end
+end
+
+# Steps that can fail two different checks.
+module CheckedSteps
+using ReactiveKernels
+@traceable function roots_and_logs(x, y)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = sqrt(x[i]) + log(y[i])
+    end
+    out
+end
+@traceable function root_columns(x, y)
+    out = zeros(length(y), length(x))
+    for j in 1:length(x)
+        for i in 1:length(y)
+            out[i, j] = sqrt(x[j] + i) + log(y[i] + j)
+        end
+    end
+    out
+end
+@traceable function scaled_roots(x, y)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = sqrt(x[i]) * y[i]
+    end
+    out
+end
+@traceable function guarded(x, y)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] > 5 ? sqrt(y[i]) + log(y[i] + 1) : x[i]
+    end
+    out
+end
+end
+
+@kernel function independent_steps(a::Float64, x::Vector{Float64})
+    squares = sum(IndependentSteps.squares(a, x))
+    some_entries = sum(IndependentSteps.some_entries(a, x))
+    numbered_entries = sum(IndependentSteps.numbered_entries(a, x))
+    flags = sum(IndependentSteps.flags(a, x))
+    halving = sum(IndependentSteps.halving(a, x))
+    table = sum(IndependentSteps.table(a, x))
+    work_columns = sum(IndependentSteps.work_columns(a, x))
+    draws = sum(IndependentSteps.draws(a, x))
+    return squares, some_entries, numbered_entries, flags, halving, table, work_columns, draws
+end
+@kernel function ordered_steps(a::Float64, x::Vector{Float64})
+    reads_output = sum(OrderedSteps.reads_output(a, x))
+    shares_storage = sum(OrderedSteps.shares_storage(a, x))
+    running_total = sum(OrderedSteps.running_total(a, x))
+    leaves_early = sum(OrderedSteps.leaves_early(a, x))
+    writes_argument = sum(OrderedSteps.writes_argument(a, x))
+    two_positions = sum(OrderedSteps.two_positions(a, x))
+    return reads_output, shares_storage, running_total, leaves_early, writes_argument, two_positions
+end
+@kernel function checked_steps(x::Vector{Float64}, y::Vector{Float64})
+    roots_and_logs = sum(CheckedSteps.roots_and_logs(x, y))
+    root_columns = sum(CheckedSteps.root_columns(x, y))
+    scaled_roots = sum(CheckedSteps.scaled_roots(x, y))
+    guarded = sum(CheckedSteps.guarded(x, y))
+    return roots_and_logs, root_columns, scaled_roots, guarded
+end
+
+const STEP_NAMES = (
+    independent = (:squares, :some_entries, :numbered_entries, :flags, :halving, :table, :work_columns, :draws),
+    ordered = (:reads_output, :shares_storage, :running_total, :leaves_early, :writes_argument, :two_positions))
+const STEP_DATA = (Float64[], [0.7], [0.4, -1.3, 2.5], collect(range(-1.0, 2.6; length = 11)))
+
+# Run `code` in one Python process beside the modules `sources`, and return
+# what it prints. JAX also logs each failed check to the standard error.
+function run_beside(code; sources...)
+    mktempdir() do dir
+        foreach(((name, src),) -> write(joinpath(dir, "$name.py"), string(src)), pairs(sources))
+        write(joinpath(dir, "check.py"), code)
+        errors = joinpath(dir, "stderr.txt")
+        try
+            read(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`; dir); stderr = errors), String)
+        catch e
+            e isa ProcessFailedException || rethrow()
+            error("the Python check failed:\n", join(last(readlines(errors), 12), "\n"))
+        end
+    end
+end
+
+@testset "Independent steps of a known number run side by side" begin
+    have = (:a, :x)
+    loops(text) = count("fori_loop(", text) + count("_rk_while_fori(", text)
+    for name in STEP_NAMES.independent
+        text = string(jax_source(independent_steps; have, want = name))
+        @test loops(text) == 0
+        @test occursin("_rk_mapped_rows(", text)
+        # On a CPU steps with a loop of their own run one after another.
+        @test occursin("jax.default_backend() == \"cpu\")", text) ==
+              (name in (:halving, :table, :work_columns, :draws))
+        # A bound length does not change the module.
+        @test allequal(string(jax_source(independent_steps; have, want = name, data = (; x))) for x in STEP_DATA)
+    end
+    for name in STEP_NAMES.ordered
+        text = string(jax_source(ordered_steps; have, want = name))
+        @test !occursin("_rk_mapped_rows(", text)
+    end
+    if rk_jax_available()
+        functions(names) = NamedTuple{names}(names)
+        output = run_beside("""
+import collections, itertools, re
+import jax, jax.numpy as jnp, numpy as np
+import independent, ordered
+def derivative(f, x):
+    # A loop of unknown length has a forward derivative only.
+    return jax.jvp(lambda a: f(a, x), (0.8,), (1.0,))[1] if f.__name__ in ("halving", "leaves_early") else jax.grad(f)(0.8, x)
+# The schedule on a CPU and the one on a GPU, both computed here.
+backends = [("cpu", lambda: "cpu"), ("gpu", lambda: "gpu")]
+for (backend, jax.default_backend), (module, names) in itertools.product(backends, ((independent, $(collect(string.(STEP_NAMES.independent)))), (ordered, $(collect(string.(STEP_NAMES.ordered)))))):
+    jax.clear_caches()
+    for name in names:
+        f = getattr(module, name)
+        for k, x in enumerate([$(join(map(_rk_py_input, STEP_DATA), ", "))]):
+            print(backend, name, k + 1, repr(float(jax.jit(f)(0.8, x))), repr(float(jax.jit(derivative, static_argnums=0)(f, x))))
+def inventory(name, n):
+    text = str(jax.make_jaxpr(getattr(independent, name))(0.8, jnp.zeros(n)))
+    return collections.Counter(re.findall(r"= ([a-z_0-9]+)", text))
+for (_, jax.default_backend), name in itertools.product(backends, $(collect(string.(STEP_NAMES.independent)))):
+    assert inventory(name, 5) == inventory(name, 700), name
+print("same program for every length")
+"""; independent = jax_source(independent_steps; have, functions = functions(STEP_NAMES.independent)),
+            ordered = jax_source(ordered_steps; have, functions = functions(STEP_NAMES.ordered)))
+        @test occursin("same program for every length", output)
+        rows = [split(line) for line in eachline(IOBuffer(output)) if startswith(line, r"[cg]pu ")]
+        @test length(rows) == 2 * length(STEP_DATA) * sum(length, STEP_NAMES)
+        for (backend, name, k, value, derivative) in rows
+            helpers = Symbol(name) in STEP_NAMES.independent ? IndependentSteps : OrderedSteps
+            f(a) = sum(getfield(helpers, Symbol(name))(a, STEP_DATA[parse(Int, k)]))
+            @testset "$name, dataset $k, $backend schedule" begin
+                @test parse(Float64, value) ≈ f(0.8) rtol = 1e-12
+                @test parse(Float64, derivative) ≈ (f(0.8 + 1e-6) - f(0.8 - 1e-6)) / 2e-6 rtol = 1e-7 atol = 1e-8
+            end
+        end
+    end
+end
+
+@traceable function row_columns(a, x)
+    out = zeros(2, length(x))
+    for i in eachindex(x)
+        out[1, i] = a * x[i]
+        x[i] > 0 && (out[2, i] = x[i])
+    end
+    out
+end
+@kernel function ragged_columns(a::Float64, rows::Vector{Vector{Float64}})
+    scores = plate(rows) do row
+        sum(abs2, row_columns(a, row))
+    end
+    total = sum(scores)
+    return total
+end
+
+@testset "A padded row's steps write along the last axis" begin
+    src = jax_source(ragged_columns; have = (:a, :rows), want = :total)
+    @test occursin("_rk_mapped_rows(", string(src)) && !occursin("fori_loop(", string(src))
+    if rk_jax_available()
+        rows = [[1.0, -2.0, 0.5], Float64[], [3.0]]
+        got = rk_jax_evaluate(src, :kernel, (0.7, rows); grad = true)
+        @test got.value ≈ sum(sum(abs2, row_columns(0.7, row)) for row in rows)
+        @test got.grad ≈ 2 * 0.7 * sum(sum(abs2, row) for row in rows)
+    end
+end
+
+@testset "Side-by-side steps report the failure that a loop meets first" begin
+    have = (:x, :y)
+    names = (:roots_and_logs, :root_columns, :scaled_roots, :guarded)
+    sources = Dict(mode => jax_source(checked_steps; have, functions = NamedTuple{names}(names), runtime_checks = mode,
+                                      rejecting = mode === :nan ? names : ())
+                   for mode in (:raise, :nan, :checkify))
+    for src in values(sources)
+        text = string(src)
+        # Different checks inside a branch keep the loop's own order.
+        @test count("fori_loop(", text) == 1
+        @test occursin("_rk_checked_rows(", text)
+        # Whether `y` is too short is known while JAX traces.
+        @test count("ordered=not ", replace(text, "ordered=(" => "ordered=")) == 1
+    end
+    # Which of the two checks fails in which step: the expected message.
+    cases = ((:roots_and_logs, [1.0, 2.0, -1.0], [1.0, -1.0, 1.0], "log"),
+             (:roots_and_logs, [1.0, -2.0, 1.0], [1.0, 1.0, -1.0], "sqrt"),
+             (:roots_and_logs, [1.0, -2.0, 1.0], [1.0, -1.0, 1.0], "sqrt"),
+             (:root_columns, [1.0, -9.0], [1.0, -9.0], "log"),
+             (:root_columns, [-9.0, 1.0], [1.0, -9.0], "sqrt"),
+             (:scaled_roots, [1.0, -1.0, 1.0], [1.0, 1.0], "sqrt"),
+             (:scaled_roots, [1.0, 1.0, -1.0], [1.0], "index"),
+             (:guarded, [6.0, 6.0], [-0.5, -3.0], "sqrt"))
+    for (name, x, y, message) in cases
+        failure = try
+            getfield(CheckedSteps, name)(x, y); nothing
+        catch e
+            e
+        end
+        @test message == "index" ? failure isa BoundsError :
+              failure isa DomainError && occursin(message, sprint(showerror, failure))
+    end
+    if rk_jax_available()
+        output = run_beside("""
+import itertools, re
+import jax, numpy as np
+from jax.experimental import checkify
+import raising, marking, checking
+def messages(text):
+    return ",".join(sorted(set(re.findall(r"Error: (sqrt|log|index)", text)))) or "none"
+def first_failure(name, x, y):
+    jax.clear_caches()
+    try:
+        jax.block_until_ready(jax.jit(getattr(raising, name))(x, y))
+        raised = "none"
+    except Exception as e:
+        raised = messages(str(e))
+    marked = "nan" if np.isnan(getattr(marking, name)(x, y)) else "finite"
+    error, _ = checkify.checkify(jax.jit(getattr(checking, name)))(x, y)
+    return raised, marked, messages(error.get() or "")
+for jax.default_backend, (name, x, y) in itertools.product((lambda: "cpu", lambda: "gpu"), [$(join(("($(repr(string(n))), $(_rk_py_input(x)), $(_rk_py_input(y)))" for (n, x, y, _) in cases), ", "))]):
+    print(*first_failure(name, x, y))
+ones = np.ones(3)
+for name in $(collect(string.(names))):
+    print(*first_failure(name, ones, ones), *first_failure(name, ones[:0], ones[:0]))
+"""; raising = sources[:raise], marking = sources[:nan], checking = sources[:checkify])
+        lines = split(chomp(output), '\n')
+        expected = ["$message nan $message" for (_, _, _, message) in cases]
+        @test lines[1:2length(cases)] == [expected; expected]
+        @test all(==("none finite none none finite none"), lines[2length(cases)+1:end])
+    end
+end
 end
