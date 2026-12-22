@@ -92,6 +92,9 @@ name the exception Julia 1.10 raises natively:
   `Float64` or `Float32`.
 - `rk_try_cholesky_lower(A)` and `rk_try_triangular_solve(L, b)`, whose
   [failure is a value](dense-linear-algebra.md) and sets no status.
+- `rk_try_symmetric_eigen(A)` and `rk_try_qr(A)`, with
+  [one order and sign](dense-linear-algebra.md#Eigenvectors-and-QR-with-stated-signs)
+  on every target and failure as a value.
 - `Symmetric(A)` and `Symmetric(A, :L)`: the upper (default) or lower
   triangle and its mirror image.
 - `F = qr(A)` of a real matrix, read as `F.R` and `Matrix(F.Q)`, or

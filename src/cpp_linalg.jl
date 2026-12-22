@@ -616,10 +616,23 @@ std::tuple<matrix<R>, bool> linalg_try_solve_matrix(context& ctx, const L& l, co
     return std::make_tuple(filled_matrix<R>(ctx, b.rows, b.cols, std::numeric_limits<R>::quiet_NaN()), false);
   return std::make_tuple(linalg_solved_matrix<R, UpLo, Transposed>(ctx, l, b), true);
 }
+// Divides a column whose largest entry is so large or small that its square
+// may overflow or underflow by 2^e, which rounds nothing, and gives e.
+template<class R> int linalg_scale_column(R* x, int64_t n) {
+  R largest = 0;
+  for (int64_t i = 0; i < n; ++i) largest = std::fabs(x[i]) > largest ? std::fabs(x[i]) : largest;
+  if (largest == R(0) || !std::isfinite(largest)) return 0;
+  const int e = std::ilogb(largest), safe = std::numeric_limits<R>::max_exponent / 4;
+  if (-safe < e && e < safe) return 0;
+  for (int64_t i = 0; i < n; ++i) x[i] = std::ldexp(x[i], -e);
+  return e;
+}
 // `qr(a)` as its thin factors (Q, R): Householder QR in place on a copy of
 // `a`, with LAPACK's reflector signs, Q's first min(m, n) columns and the
 // min(m, n) x n upper triangle. Julia's dense QR refuses a matrix with
-// columns and no rows (status 1).
+// columns and no rows (status 1). Eigen squares the entries where LAPACK
+// scales them, so extreme columns are scaled here: that leaves Q as it is and
+// scales the same column of R.
 template<class R, class A> std::tuple<matrix<R>, matrix<R>> linalg_qr(context& ctx, const A& a) {
   if (RK_CPP_UNLIKELY(ctx.error)) return {};
   const int64_t m = a.rows, n = a.cols, k = m < n ? m : n;
@@ -627,14 +640,19 @@ template<class R, class A> std::tuple<matrix<R>, matrix<R>> linalg_qr(context& c
   auto packed = linalg_matrix<R>(ctx, a, 0);
   auto q = filled_matrix<R>(ctx, m, k, R{});
   auto r = filled_matrix<R>(ctx, k, n, R{});
+  auto exponents = filled<int64_t>(ctx, n, 0);
   if (RK_CPP_UNLIKELY(ctx.error)) return {};
   if (k > 0) {
+    for (int64_t j = 0; j < n; ++j) exponents.data[j] = linalg_scale_column(packed.data + j * m, m);
     Eigen::Map<eigen_matrix<R>> work(packed.data, m, n);
     Eigen::HouseholderQR<Eigen::Ref<eigen_matrix<R>>> factor(work);
     Eigen::Map<eigen_matrix<R>> thin(q.data, m, k);
     thin.setIdentity();
     thin.applyOnTheLeft(factor.householderQ());
     Eigen::Map<eigen_matrix<R>>(r.data, k, n) = work.topRows(k).template triangularView<Eigen::Upper>();
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = 0; exponents.data[j] != 0 && i < k; ++i)
+        r.data[i + j * k] = std::ldexp(r.data[i + j * k], static_cast<int>(exponents.data[j]));
   }
   return std::make_tuple(q, r);
 }
