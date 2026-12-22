@@ -1883,7 +1883,7 @@ function emit(plan::RK.Plan, inputs, name)
     if result isa CellSeries && result.fields === nothing
         result = Term("joinblocks($(result.code))", Float64, result.n * result.width)
     end
-    dims = if result isa MatrixTerm
+    dims = if result isa MatrixTerm || result isa DiscreteMatrix && result.values.element === Int
         (result.rows, result.cols)
     elseif result isa SelectedRows
         (result.rows, result.cols)

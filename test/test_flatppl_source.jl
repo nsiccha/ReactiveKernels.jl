@@ -471,7 +471,10 @@ pick(x::Base.ReshapedArray) = vec(x)[2]
     @test_throws "invalid reshape" RK.flatppl_source(matrix, (; x, m=-2, k=-3))
     @test_throws "incompatible reshape" RK.flatppl_source(matrix, (; x, m=2, k=2))
     @test_throws OverflowError RK.flatppl_source(matrix, (; x, m=typemax(Int), k=2))
-    @test_throws "real vector" RK.flatppl_source(matrix, (x=collect(1:6), m=2, k=3))
+    integers = RK.flatppl_source(matrix, (x=collect(1:6), m=2, k=3))
+    @test integers.dims == (2,3)
+    @test integers.text == src.text
+    @test_throws "real or integer vector" RK.flatppl_source(matrix, (x=trues(6), m=2, k=3))
     sources = String[]
     for (m,k,offset) in ((3,1,1), (2,3,2), (23,3,4))
         u = sin.(1:(offset + m*k + 1))
