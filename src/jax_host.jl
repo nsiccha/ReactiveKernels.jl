@@ -2026,6 +2026,7 @@ end
 function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, mod::Module,
                              args::Vector{_PyVal}, inputs::Vector{_PyVal} = args;
                              kw = Pair{Symbol,_PyVal}[])
+    names, body, mod, captures = _jax_function_source(names, body, mod)
     types = Any[_jax_argument_type(a) for a in args]
     key = (:host_traceable, objectid(f), Tuple(names),
            Tuple(_host_input_key(a) for a in inputs))
@@ -2044,7 +2045,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         scope, inner, v = nothing, nothing, nothing
         for pass in 1:4
             scope, _, _, locals = frame()
-            inner = _JaxContext(ctx.mod, scope, ctx.recipe, mod, locals, nothing; caller = ctx)
+            inner = _JaxContext(ctx.mod, scope, ctx.recipe, mod, locals, captures; caller = ctx)
             h = inner.host = _HostState(Set{String}(params); in_function = true)
             union!(h.params, params)
             for (s, p) in locals
