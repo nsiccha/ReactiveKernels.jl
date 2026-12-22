@@ -28,8 +28,8 @@ permutations, preserving Julia's `ArgumentError: argument is not a permutation`.
 These operations also run in data-only definitions.
 `sort`, `sort!` and `sortperm` accept tuple-field projections
 (`by = r -> (r[2], r[1])`); other `by`, `rev` and `lt` have no translation.
-Parameter-dependent ordering (`theta[sortperm(rows)]`) raises `JAXEmissionError`;
-give the permutation its own data-only definition.
+Give an order of data its own definition; one that depends on a parameter is
+computed [in the functions](jax-base-operations.md#Order-statistics).
 
 `collect(zip(a, b))` is a vector of tuples whose fields keep their types: an integer label beside a float stays an integer. Tuples are dictionary keys, also in a generator (`Dict(key => i for (i, key) in enumerate(keys))`) and a broadcast lookup (`getindex.(Ref(lookup), keys)`); a `Set` takes a generator too. `all(predicate, values)` and `any(predicate, values)` call a `Bool` predicate in order and stop at the first element that decides the result. `==` and `!=` of two numerical arrays compare their shapes and values, integers exactly.
 

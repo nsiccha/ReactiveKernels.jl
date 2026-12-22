@@ -27,6 +27,9 @@ continues [Base operations in helpers](base-operations.md).
   integers. Any NaN entry gives NaN, the order is Julia's (`-0.0` before
   `0.0`), an even count gives `a / 2 + b / 2` of the two middle entries, and
   no entries is an `ArgumentError` (status 1). The copy is sorted whole.
+  `quantile(x, p)` at a number or a vector of numbers is the same source for
+  C++ and JAX (0.2.247 and later); a NaN entry, no entries or a `p` outside
+  `[0, 1]` is an `ArgumentError`.
 - `getfield(r, :a)`, `getproperty(r, :a)` and `getfield(t, 2)` of a tuple or
   named tuple with the field written in the call (0.2.114 and later), also
   broadcast, `getfield.(rows, :a)`. `Tuple(f(q) for q in t)` over a tuple

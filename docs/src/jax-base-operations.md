@@ -54,3 +54,20 @@ integers: `range(start; length)`, `range(; stop, length)`, `range(; length)`,
 `start:stop` or `start:step:stop` that Julia builds. A start, a stop and a
 length together build a floating-point range, which is refused, as are
 non-integer ends.
+
+## Order statistics
+
+`sort(x)` and `sortperm(x)` of a vector of numbers translate in the JAX
+functions (RK 0.2.247), with `rev` and `by`, and so do
+`searchsortedfirst(v, a)` and `searchsortedlast(v, a)`. The order is Julia's:
+`-0.0` before `0.0`, NaN last, equal entries in their order. With `s = sort(x)`,
+`(searchsortedfirst.(Ref(s), x) .+ searchsortedlast.(Ref(s), x)) ./ 2` are the
+average ranks.
+
+With Statistics loaded, `median(x)` and `quantile(x, p; alpha, beta)` of a
+vector or a matrix translate too, where `p` is a number or a vector of them.
+They throw where Statistics' own do (no entries, a NaN entry for `quantile`, a
+probability outside `[0, 1]`), as [runtime checks](jax-runtime-checks.md).
+JAX differentiates all of them: the gradient goes to the entries that the
+result reads. A row stored with padding and an order over `dims` have no
+translation.

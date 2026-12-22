@@ -6,7 +6,9 @@ const SITE_PAGES = [
         "Position batching" => "position-batching.md",
         "Sequential recurrences" => "scan.md",
         "Prepared differentiation" => "automatic-differentiation.md",
+        "Derivatives inside a kernel" => "derivative-kernels.md",
         "Reusable buffers" => "nonallocating.md",
+        "Methods as structured forms" => "procedures.md",
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",
         "C++ translations" => "cpp-translations.md",
@@ -55,6 +57,7 @@ const SITE_PAGES = [
     ],
     "Reference" => [
         "Core API" => "api.md",
+        "Method form API" => "procedures-api.md",
         "Distribution API" => "distribution-api.md",
     ],
 ]

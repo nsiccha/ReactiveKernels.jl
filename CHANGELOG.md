@@ -22,6 +22,71 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.247
+
+- `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
+  data: typed names and a list of steps (calls, assignments, slices, loops,
+  branches), with all arithmetic in the kernels it calls. A form is checked
+  when it is built, and `interpret` runs it step by step. The guide is
+  [Methods as structured forms](docs/src/procedures.md).
+- `KernelCallee(spec; have, want, bound)` makes a kernel something a step can
+  call. `KernelSpec(procedure)` is a whole method as one kernel, so
+  `prepare`, `jax_source` and `cpp_source` take it.
+- `cut_at`, `batched` and `update_in_place` turn a form into another one: cut
+  at an open call and entered again with its results, applied to a batch, and
+  with replaced slices written into the array they replace.
+- `julia_function`, `ProceduresCpp.cpp_function` and
+  `ProceduresJAX.jax_function` print a form without going through a kernel.
+- `ReactiveKernels.ProceduresDevice` runs a method for many items in storage
+  that is set aside first: a run allocates nothing and throws nothing.
+  `prepare_device` and `launch!` do so on the CPU, and on a GPU with
+  KernelAbstractions loaded. `DeviceGradient` takes a gradient with Enzyme
+  inside the kernel; `prepare_device` of a cut method leaves it to a function
+  that is called between the kernels, for all items at once.
+- `prepare_nonallocating(procedure; externals)` is a method for one item in
+  storage it keeps. It allocates nothing after the first call, takes any size
+  and throws what the ordinary function throws.
+- **Breaking:** a kernel with several results that another kernel calls gives
+  a named tuple with one field for each result: `p = pair(x)` and then
+  `p.squared`, also in a loop or a comprehension. `p[2]` and
+  `(a, b) = pair(x)` work as before. A comparison with a plain tuple is now
+  false. Where a tuple is needed, declare it:
+  `p::Tuple{Float64,Float64} = pair(x)`.
+- `(; a, b) = child(x)` binds the results of a called kernel by name, in any
+  order, and computes no result that nothing reads. `(; a, b) = f(x)` for an
+  input `f` is recorded as a call of that input followed by two field reads.
+- `ad_value_and_gradient_kernel` takes several active inputs,
+  `active = (:a, :b)`, and returns their gradients as a named tuple from one
+  sweep. `ad_value_and_pushforward_kernel`, `ad_value_and_jacobian_kernel` and
+  `ad_value_and_pullback_kernel` are the same for a direction, a Jacobian and a
+  cotangent, natively and in `jax_source`. A `derivative_rule` can call a
+  prepared kernel, also one with bound values. The guide is
+  [Derivatives inside a kernel](docs/src/derivative-kernels.md).
+- `jax_source(procedure; externals, static)` is a method made of kernels as one
+  Python module.
+- `jax_source(...; static = :n)` names integer inputs that are Python integers
+  while JAX traces, so `zeros(n - length(x))` translates. The errors about an
+  array or a range of unknown length name the keyword.
+- `jax_source(...; runtime_checks = :debug_check)` makes every runtime check a
+  `checkify.debug_check`. The compiled program is then the one without checks,
+  and the same function through `checkify.checkify` returns the first failure.
+- In `jax_source`, the elements of a comprehension over a range or a vector may
+  be tuples or named tuples of numbers and vectors of one length,
+  `terms = [pair(x) for x in xs]`. Before, `map(xs) do x ... end` was the way.
+- `jax_source` translates `sort`, `sortperm` (with `rev` and `by`),
+  `searchsortedfirst` and `searchsortedlast` of values the functions compute,
+  and with Statistics loaded `median` and `quantile`. `cpp_source` translates
+  `quantile` too.
+- Fixed: `prepare(spec; bound)` of a branch that gives several results and
+  whose condition is not bound threw `ArgumentError: Tuple contains 2 elements`.
+- Fixed: `ad_gradient` of a `replica` of a prepared derivative threw
+  `UndefVarError: B`.
+- Public ways to read a kernel's structure: `selected_recipe(plan, value)`
+  is the recipe a plan chose for a value, `calls_input(recipe)` tells a call of an
+  input, and `ValueId`, the type `canon_id` returns, is exported. The fields
+  `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
+  are part of the interface, and so is the order of `recipe_inventory`.
+
 ## 0.2.246
 
 - A stable rewrite no longer reads through a typed local that rounds its

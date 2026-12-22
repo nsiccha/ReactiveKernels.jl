@@ -28,6 +28,23 @@ the loop carry. For example, with `f = abs` outside the loop, a step can
 build `r = (f = x[i],)` and call `f(r.f)`. Only the field value comes from
 `x[i]`. The function stays outside the carry.
 
+## Lengths that depend on an input
+
+An array needs a length that JAX knows while it traces. `static = :n` names an
+integer input that is fixed then:
+
+```@example lengths
+using ReactiveKernels
+@kernel padded(x::Vector{Float64}, n::Int) = begin
+    y = vcat(x, zeros(n - length(x)))
+end
+source = jax_source(padded; static = :n)
+@assert occursin("n: int", string(source))
+```
+
+Pass `n` to `jax.jit` as one of its `static_argnames`, or close over it. A traced
+value for it is refused with its name.
+
 ## Stacking vectors inside a plate
 
 For a group of vectors, `stack(rows; dims = 1)` puts each vector in a
@@ -137,3 +154,9 @@ flat vector, are not translated in device code.
 
 `collect` of a generator, `collect(f(x) for x in xs)`, is the comprehension
 `[f(x) for x in xs]` and is translated as one (0.2.3 and later).
+
+The elements of a comprehension over one range or vector may be tuples or
+named tuples of numbers and vectors, `terms = [pair(x) for x in xs]` for a
+kernel `pair` with several results. They are held as one array per field, so a
+vector field has the same length in every element. Such a range cannot end at
+data (0.2.247 and later).

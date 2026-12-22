@@ -65,6 +65,29 @@ An exponent supplied at runtime, or a call through an alias such as
 `power.(x, -1)` with `power = ^`, keeps ordinary `^` dispatch. The ordinary
 operator `..` remains an ordinary call when the caller defines it.
 
+## A kernel called by another kernel
+
+A kernel can call another one. The called kernel becomes part of the graph, so
+only what is needed is computed. Several results come back as a named tuple
+with one field for each result:
+
+```@example graphs
+@kernel pair(x::Float64) = begin
+    shifted = x + 1
+    squared = x * x
+end
+@kernel caller(x::Float64) = begin
+    p = pair(x)
+    y = p.squared + p.shifted
+end
+prepare(caller)(3.0)
+```
+
+`(shifted, squared) = pair(x)` binds the results in order and
+`(; squared) = pair(x)` binds them by name. In both, a result that nothing
+reads is not computed. The record of `p = pair(x)` holds all of them. A caller
+that needs a plain tuple declares it, `p::Tuple{Float64,Float64} = pair(x)`.
+
 ## Helpers supplied at runtime
 
 When a provider gives you a function definition as a Julia expression, pass
