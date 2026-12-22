@@ -8255,6 +8255,7 @@ end
 # The JAX scope chain answers the adapter's lookups (`stable_recipes.jl`).
 _stable_find(ctx::_JaxContext, g::Graph, v::Value) = _jax_find(ctx, g, v)
 _stable_link(ctx::_JaxContext, g::Graph, v::Value) = _jax_link(ctx, g, v)
+_stable_type(::_JaxContext, x) = _jax_argument_type(x)
 
 # A dotted stable form (`_rk_one_minus_of.(1, logistic, x)`) broadcasts its
 # numbers. An operand that carries no data, the function a rule matched or a

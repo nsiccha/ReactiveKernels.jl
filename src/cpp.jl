@@ -4011,6 +4011,7 @@ struct _CppStableScope
 end
 _stable_find(scope::_CppStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
 _stable_link(::_CppStableScope, ::Graph, ::Value) = nothing
+_stable_type(::_CppStableScope, x) = _cpp_operand_type(x)
 
 # A recipe's computation through RK's stable algebraic rewrites
 # (`stable_rewrites.jl`, on unless `simplify = false`), as `jax_source`

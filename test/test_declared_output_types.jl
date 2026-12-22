@@ -299,3 +299,71 @@ _dot_dirty(n) = foreach(_ -> fill!(Vector{Float64}(undef, n), 0.3), 1:64)
         @test_throws InexactError f([0.3, 1.0])
     end
 end
+
+# A typed local is assigned the finished value, never the array that is still
+# being filled: the steps of a `history =` scan read what they wrote, and a
+# plate without axes returns its cell.
+@kernel _dot_history(xs::Vector{Float64}) = begin
+    ys::Vector{Float32} = scan(xs; init = 0.0, history = 0.0) do carry, x, earlier
+        next = x + sum(earlier)
+        (next, next)
+    end
+    return ys
+end
+function _dot_history_julia(xs)
+    ys = zeros(length(xs))
+    for i in eachindex(xs)
+        ys[i] = xs[i] + sum(ys)
+    end
+    convert(Vector{Float32}, ys)
+end
+@kernel _dot_history_fill(xs::Vector{Float64}) = begin
+    ys::Vector{Int} = scan(xs; init = 0.0, history = 0.5) do carry, x, earlier
+        (x, x)
+    end
+    return ys
+end
+@kernel _dot_history_same(xs::Vector{Float64}) = begin
+    ys::Vector{Float64} = scan(xs; init = 0.0, history = 0.0) do carry, x, earlier
+        next = x + sum(earlier)
+        (next, next)
+    end
+    return ys
+end
+@kernel _dot_history_undeclared(xs::Vector{Float64}) = begin
+    ys = scan(xs; init = 0.0, history = 0.0) do carry, x, earlier
+        next = x + sum(earlier)
+        (next, next)
+    end
+    return ys
+end
+@kernel _dot_lone_cell(a::Vector{Float64}) = begin
+    y::Vector{Float64} = plate(Ref(a)) do v
+        2.0 .* v
+    end
+    return y
+end
+
+@testset "a typed local is assigned the finished value" begin
+    xs = [0.1, 0.2, 0.3, 0.7, 1.1]
+    whole = [1.0, 2.0, 3.0]
+    @testset "$name" for (name, k, port, x, expected) in (
+            ("history read back", _dot_history, :xs, xs, _dot_history_julia(xs)),
+            ("history of another type", _dot_history_fill, :xs, whole, [1, 2, 3]),
+            ("empty history", _dot_history_fill, :xs, Float64[], Int[]),
+            ("plate without axes", _dot_lone_cell, :a, whole, [2.0, 4.0, 6.0]))
+        result = prepare(k)(x)
+        @test result == expected && typeof(result) === typeof(expected)
+        isempty(x) && continue
+        borrowed = ReactiveKernels.prepare_nonallocating(k, x)
+        @test borrowed(x) == expected
+        @test borrowed(x) == expected
+        batch = ReactiveKernels.prepare_batched(k; batched = port)
+        @test batch([x 2x]) == [expected prepare(k)(2x)]
+    end
+    # A local of the buffer's own type costs no copy.
+    same, undeclared = prepare(_dot_history_same), prepare(_dot_history_undeclared)
+    same(xs); undeclared(xs)
+    @test (@allocated same(xs)) == (@allocated undeclared(xs))
+    @test_throws InexactError prepare(_dot_history_fill)([0.3])
+end

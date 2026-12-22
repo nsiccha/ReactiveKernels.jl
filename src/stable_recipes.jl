@@ -16,7 +16,8 @@
 #   `nothing` where its current scope does not hold it;
 # - `_stable_link(scope, g, v)`: the `(plan, value)` of an enclosing plan that
 #   a nested plan's input `v` is (a branch arm's, a plate cell's unmapped
-#   argument), or `nothing`.
+#   argument), or `nothing`;
+# - `_stable_type(scope, x)`: the Julia type of its translated value `x`.
 # A backend that does not link nested plans answers `nothing` to the second.
 
 # A recipe's computation through the stable rewrites: its expression `view.expr`
@@ -190,7 +191,16 @@ function _stable_producer(scope, p::Plan, v::Value)
         val === nothing && return nothing
         push!(values, val)
     end
+    _stable_rounds(scope, r, values) && return nothing
     r, values
+end
+# Whether the typed local that recipe `r` assigns can hold another value than
+# `r` computes from `values` (`_rounding_local`), so that it defines nothing.
+function _stable_rounds(scope, r::Recipe, values)
+    T = _assigned_type(r, only(r.outputs))
+    _rounding_local(T) || return false
+    S = only(_recipe_inferred_output_types(r, Any[_stable_type(scope, x) for x in values]))
+    !(S isa Type && S !== Union{} && S <: T)
 end
 
 # `ex` with each called name (`f(x)`, `f.(x)`) that `bound` does not bind
