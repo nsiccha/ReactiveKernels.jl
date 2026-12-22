@@ -126,8 +126,16 @@ Return the updated scalar. For several `Float64` fields, preserve the
 seed's field names and output one updated field or a named tuple of them. After
 `((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
 
-Scan steps can capture scalars or vectors. Reading prior outputs with
-`history=` is unsupported. Each plate cell can start from its own seed.
+For a standalone scan with `history=past`, pass a nonempty `Float64`
+vector. Set `h=length(past)` and `g=length(w)` beforehand. With `t` from
+`eachindex(x)`, read `earlier[h+t-k]` for `1 ≤ k ≤ h`, or use
+`sum(w[s] * earlier[h+t-s] for s in 1:min(g, h+t-1); init=0.0)`.
+Return a scalar carry and one real output. Select `path[h+1:end]` to omit the prefix.
+
+A step can clamp a value with `z < a ? a : (z > b ? b : z)`.
+At either bound both comparisons are false, so the selected arm is `z`.
+
+Steps can capture scalars or vectors. Each plate cell can start from its own seed.
 
 ```@example flatppl
 @kernel paths(starts, increments) = begin
@@ -148,10 +156,9 @@ A later plate can select a column or call `last` on each real path.
 FlatPPL concatenates paths in cell order as `[1.5, 2.5, 3.5, 4.5]`.
 Companion `flatppl_segments` columns require equal nonempty cells.
 
-Typed calls inside plates and scans check even unused arguments.
-Mapped columns supply individual elements. A child inlined in a `let`
-retains argument checks and local names. Typed locals require compatible
-values without implicit conversions.
+Typed calls check even unused arguments. Mapped columns supply elements.
+Inlined `let` blocks retain checks and local names. Typed locals disallow
+implicit conversions.
 
 ## Guard a density
 

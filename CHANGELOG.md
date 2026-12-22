@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.231
+
+- `flatppl_source` translates a scan seeded by a real vector. It checks
+  direct lags against the prefix, computes weighted sums over the available
+  lags and can return the trajectory with or without the prefix.
+
 ## 0.2.230
 
 - `flatppl_source` now translates support checks such as
