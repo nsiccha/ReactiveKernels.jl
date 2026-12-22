@@ -536,6 +536,8 @@ function call!(ctx, f, args; broadcast=false)
         end
         f === RK.rk_cholesky_lower && unsupported(
             "lower Cholesky requires lower-triangle semantics and invalid-pivot checks")
+        (f === RK.rk_try_cholesky_lower || f === RK.rk_try_triangular_solve) && unsupported(
+            "$f returns its failure as a value, which FlatPPL's factorizations do not")
         return helper!(ctx, f, args)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))

@@ -1,5 +1,6 @@
 using ReactiveKernels
 using MutatingFunctions
+import Enzyme
 using LinearAlgebra: Hermitian, Symmetric, cholesky, PosDefException
 using Test
 using ReactiveKernels: plate, scan
@@ -128,8 +129,48 @@ end
 const OWNED_LOWER = @kernel ownership_lower(A) = begin
     result = rk_cholesky_lower(A)
 end
+const OWNED_TRY_SOLVE = @kernel ownership_try_solve(A, b) = begin
+    factored = rk_try_cholesky_lower(A)
+    L = factored[1]
+    solved = rk_try_triangular_solve(L, b)
+    z = solved[1]
+    ok = solved[2]
+    loss = ok ? sum(abs2, z) + L[1, 1] : sum(abs2, b) + A[1, 1]
+end
 
 @testset "nonallocating cache ownership and result typing" begin
+    @testset "a failed factorization and solve reuse their arrays" begin
+        run(kernel, A, b) = (kernel(A, b); nothing)
+        for n in (3, 40)
+            good = [i == j ? 2.0 : 0.4 / (n + abs(i - j)) for i in 1:n, j in 1:n]
+            bad = copy(good)
+            bad[n, n] = -1
+            b = collect(1.0:n)
+            kernel = prepare_nonallocating(OWNED_TRY_SOLVE, good, b; want=(:L, :z, :ok))
+            for A in (good, bad, good), rhs in (b, -b)
+                L, z, ok = kernel(A, rhs)
+                expected, factored = rk_try_cholesky_lower(A)
+                @test ok === factored === (A !== bad)
+                @test isequal(Matrix(L), Matrix(expected))
+                @test isequal(z, first(rk_try_triangular_solve(expected, rhs)))
+            end
+            run(kernel, bad, b)
+            @test @allocated(run(kernel, good, b)) == 0
+            @test @allocated(run(kernel, bad, b)) == 0
+            # A failed factor passes a zero derivative, whatever its pivot.
+            loss = prepare_nonallocating(OWNED_TRY_SOLVE, good, b; want=:loss)
+            for pivot in (-1.0, 0.0, NaN)
+                failed = copy(good)
+                failed[n, n] = pivot
+                dA, db = zero(failed), zero(b)
+                Enzyme.autodiff(Enzyme.Reverse, Enzyme.Duplicated(loss, Enzyme.make_zero(loss)), Enzyme.Active,
+                    Enzyme.Duplicated(failed, dA), Enzyme.Duplicated(b, db))
+                @test dA == [i == j == 1 for i in 1:n, j in 1:n] && db == 2b
+            end
+            # Another size reseeds the arrays, and the input is never written.
+            @test last(kernel(bad[1:2, 1:2], b[1:2])) && bad[n, n] == -1
+        end
+    end
     @testset "Cholesky workspaces respect triangle, shape and input ownership" begin
         A = [4.0 1.0; 2.0 5.0]
         chol = prepare_nonallocating(OWNED_CHOLESKY, A, :U; want=:result)

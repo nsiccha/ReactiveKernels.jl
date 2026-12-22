@@ -3,7 +3,7 @@
 Companion to [JAX array operations and loops](jax-array-loops.md).
 
 A `for` loop that only fills its own entries of new arrays becomes one
-`jax.vmap` over its steps, so a GPU computes them in parallel. Since 0.2.247
+`jax.vmap` over its steps, so a GPU computes them in parallel. Since 0.2.249
 this holds for a loop over an array's length as well as for a padded row's:
 
 ```@example independent_loops
@@ -51,8 +51,7 @@ The emitter maps a loop when it can prove all of the following:
 
 Any other loop keeps its order, one step after another. That includes a
 running total, a recurrence such as `out[i] = out[i - 1] + x[i]`, a write
-through an index vector, and an array that a caller passes in. A loop inside a
-`compile_helper` function keeps its order too.
+through an index vector, and an array that a caller passes in.
 
 A step may fail a runtime check, such as `sqrt` of a negative number. The
 module still reports the failure that the loop would meet first. If the steps

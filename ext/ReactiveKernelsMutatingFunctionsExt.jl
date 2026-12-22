@@ -957,6 +957,26 @@ const _LA = ReactiveKernels.LinearAlgebra
     ReactiveKernels._rk_cholesky_lower!(L, A)
 end
 
+# The value forms fill the array the tuple holds, also after a failure.
+@inline function MutatingFunctions.apply!!(
+        cache::Tuple{_LA.LowerTriangular{Float64,Matrix{Float64}},Bool},
+        op::typeof(ReactiveKernels.rk_try_cholesky_lower), A::StridedMatrix{<:Real})
+    L = parent(cache[1])
+    size(L) == size(A) && !Base.mightalias(L, A) || return op(A)
+    ReactiveKernels._rk_try_cholesky_lower!(L, A)
+end
+
+@inline function MutatingFunctions.apply!!(cache::Tuple{Array{E,N},Bool},
+        op::typeof(ReactiveKernels.rk_try_triangular_solve),
+        T::Union{_LA.LowerTriangular{E,Matrix{E}},_LA.UpperTriangular{E,Matrix{E}}},
+        b::StridedArray{E,N}) where {E<:_LA.BlasReal,N}
+    x = cache[1]
+    size(x) == size(b) && size(T, 1) == size(b, 1) && !Base.mightalias(x, b) &&
+        !Base.mightalias(x, parent(T)) || return op(T, b)
+    ReactiveKernels._triangular_regular(T) || return fill!(x, E(NaN)), false
+    _LA.ldiv!(T, copyto!(x, b)), true
+end
+
 @inline function MutatingFunctions.apply!!(cache::_LA.Cholesky{T,Matrix{T}},
         op::ReactiveKernels._CholeskyStep,
         A::ReactiveKernels._StridedSelfAdjoint) where {T<:_LA.BlasFloat}

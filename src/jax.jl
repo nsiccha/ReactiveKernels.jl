@@ -4169,9 +4169,7 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
     key = (typeof(f), k)
     haskey(memo, key) && return memo[key]
     memo[key] = false
-    written = any(_jax_recorded_sources(f)) do record
-        names, body, mod = record[1], record[2], record[3]
-        vararg = record[6] === true
+    written = any(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
@@ -4181,16 +4179,23 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
         # The trailing arguments' tuple is passed on only as a whole.
         trailing && return false
         shadowed = union(Set{Symbol}(names), rebound)
-        formal in _jax_argument_writes!(Set{Symbol}(), body, ==(formal),
-                                        head -> _jax_static_callee(mod, head, shadowed), memo)
+        callee(head) = head isa Symbol && haskey(captures, head) && !(head in shadowed) ?
+            getfield(captures, head) : _jax_static_callee(mod, head, shadowed)
+        formal in _jax_argument_writes!(Set{Symbol}(), body, ==(formal), callee, memo)
     end
     memo[key] = written
 end
 # Each recorded `@traceable` source of `f` (`_traceable_source`, and
 # `_traceable_keyword_source` for a method with keywords), whatever argument
-# types select it. Only a record's constant part (its formal names, body and
-# module) is read, so each registry method is called with `Union{}` for every
-# argument type it matches.
+# types select it, as `(names, body, module, vararg, captures)`. Only a
+# record's constant part (its formal names, body and module) is read, so each
+# registry method is called with `Union{}` for every argument type it matches.
+# A `compile_helper` function has one source, its own body, whose free names
+# read its captures first.
+function _jax_recorded_sources(f::_CompiledHelper)
+    formals, body, captures = _jax_op_body(f.target)
+    ((formals, body, _jax_record_module(f.target), false, captures),)
+end
 function _jax_recorded_sources(f)
     f isa Type && return ()
     records = Tuple[]
@@ -4204,7 +4209,8 @@ function _jax_recorded_sources(f)
             count = Base.isvarargtype(last) && isdefined(last, :N) && last.N isa Int ? last.N : 0
             record = Base.invoke(registry, Base.tuple_type_tail(m.sig), typeof(f),
                                  ntuple(_ -> Union{}, fixed + count)...)
-            record isa Tuple && length(record) >= 6 && push!(records, record)
+            record isa Tuple && length(record) >= 6 &&
+                push!(records, (record[1], record[2], record[3], record[6] === true, (;)))
         end
     end
     records
@@ -7769,17 +7775,29 @@ def _rk_cholesky_lower(A):
 function _jax_function_call(ctx::_JaxContext,
                             f::Union{typeof(rk_cholesky_lower),typeof(_cholesky_lower)},
                             args::Vector{_PyVal})
+    (; matrix, T, host, extent) = _jax_cholesky_operand!(ctx, f, args, _jax_return_type(f, [a.T for a in args]))
+    L = _jax_bind!(ctx, :factor, _PyVal(_jax_cholesky_code!(ctx, matrix, host), T, host, extent, "",
+                                        isempty(extent) ? 0 : 3))
+    failure = f === rk_cholesky_lower ?
+        _PyVal(repr("rk_cholesky_lower: a pivot is not positive definite"), PosDefException) :
+        args[2]
+    _jax_call(ctx, _runtime_check, [_jax_positive_pivots(L.code, host), failure])
+    L
+end
+
+# The matrix a factorization of type `T` reads, checked for its shape and
+# converted, its padding replaced by an independent identity block.
+function _jax_cholesky_operand!(ctx::_JaxContext, f, args::Vector{_PyVal}, @nospecialize(T))
     A = _jax_bind!(ctx, :covariance, first(args))
-    T = _jax_return_type(f, [a.T for a in args])
-    E = eltype(T)
     n = _jax_function_call(ctx, size, [A, _jax_literal(1)])
     m = _jax_function_call(ctx, size, [A, _jax_literal(2)])
+    name = f === rk_try_cholesky_lower ? "rk_try_cholesky_lower" : "rk_cholesky_lower"
     _jax_call(ctx, _runtime_check,
         [_jax_call(ctx, ==, [n, m]),
-         _PyVal(repr("rk_cholesky_lower needs a square matrix"), ArgumentError)])
+         _PyVal(repr(name * " needs a square matrix"), ArgumentError)])
     host = _jax_known(ctx, A)
     api = host ? "np" : "jnp"
-    dtype = host ? _host_dtype(E) : _jax_dtype(E)
+    dtype = host ? _host_dtype(eltype(T)) : _jax_dtype(eltype(T))
     code = api * ".asarray(" * A.code * ", dtype=" * dtype * ")"
     extent = ""
     if ctx.host === nothing && !isempty(A.extent)
@@ -7794,25 +7812,56 @@ function _jax_function_call(ctx::_JaxContext,
                "[None, :], " * code * ", jnp.eye(" * width.code * ", dtype=" * dtype * "))"
         extent = n.code
     end
-    code = if host
-        helper = _host_helper!(ctx, "_rk_cholesky_lower", _HOST_CHOLESKY_LOWER)
-        helper * "(" * code * ")"
-    else
-        "jnp.linalg.cholesky(" * code * ", symmetrize_input=False)"
-    end
-    L = _jax_bind!(ctx, :factor, _PyVal(code, T, host, extent, "", isempty(extent) ? 0 : 3))
-    failure = f === rk_cholesky_lower ?
-        _PyVal(repr("rk_cholesky_lower: a pivot is not positive definite"), PosDefException) :
-        args[2]
-    _jax_call(ctx, _runtime_check,
-        [_PyVal(api * ".all(" * api * ".diagonal(" * L.code * ") > 0)", Bool, host),
-         failure])
-    L
+    (; matrix = code, T, host, extent)
+end
+function _jax_cholesky_code!(ctx::_JaxContext, matrix::AbstractString, host::Bool)
+    host || return "jnp.linalg.cholesky(" * matrix * ", symmetrize_input=False)"
+    _host_helper!(ctx, "_rk_cholesky_lower", _HOST_CHOLESKY_LOWER) * "(" * matrix * ")"
+end
+function _jax_positive_pivots(factor::AbstractString, host::Bool)
+    api = host ? "np" : "jnp"
+    _PyVal(api * ".all(" * api * ".diagonal(" * factor * ") > 0)", Bool, host)
 end
 
-function _jax_function_call(ctx::_JaxContext, ::typeof(\), args::Vector{_PyVal})
-    length(args) == 2 && args[1].T isa Type && args[1].T <: Union{LowerTriangular,UpperTriangular} &&
-        _jax_rank(args[2].T) in (1, 2) || return _jax_traceable_or_lowered(ctx, \, args)
+# The value form decides success from a factorization without a derivative,
+# then factors the matrix, or an identity where that failed. JAX's Cholesky
+# derivative divides by the factor, so selecting the result alone would send
+# NaN to `A` from a lane that failed and whose factor the program never used.
+function _jax_function_call(ctx::_JaxContext, f::typeof(rk_try_cholesky_lower), args::Vector{_PyVal})
+    result = _jax_return_type(f, [a.T for a in args])
+    (; matrix, T, host, extent) = _jax_cholesky_operand!(ctx, f, args, fieldtype(result, 1))
+    padded = isempty(extent) ? 0 : 3
+    if host
+        L = _jax_bind!(ctx, :factor, _PyVal(_jax_cholesky_code!(ctx, matrix, true), T, true))
+        ok = _jax_bind!(ctx, :factored, _jax_positive_pivots(L.code, true))
+        code = L.code * " if " * ok.code * " else np.tril(np.full_like(" * L.code * ", np.nan))"
+        L = _jax_bind!(ctx, :factor, _PyVal("(" * code * ")", T, true))
+        return _jax_record_value((L, ok), result)
+    end
+    A = _jax_bind!(ctx, :matrix, _PyVal(matrix, T, false, extent, "", padded))
+    probe = _jax_cholesky_code!(ctx, "jax.lax.stop_gradient(" * A.code * ")", false)
+    ok = _jax_bind!(ctx, :factored, _jax_positive_pivots(probe, false))
+    safe = "jnp.where(" * ok.code * ", " * A.code * ", jnp.eye(" * A.code * ".shape[0], dtype=" * A.code * ".dtype))"
+    L = _jax_bind!(ctx, :factor, _PyVal(_jax_cholesky_code!(ctx, safe, false), T, false, extent, "", padded))
+    code = "jnp.where(" * ok.code * ", " * L.code * ", jnp.tril(jnp.full_like(" * L.code * ", jnp.nan)))"
+    L = _jax_bind!(ctx, :factor, _PyVal(code, T, false, extent, "", padded))
+    _jax_record_value((L, ok), result)
+end
+
+_jax_triangular_system(args) = length(args) == 2 && args[1].T isa Type &&
+    args[1].T <: Union{LowerTriangular,UpperTriangular} && _jax_rank(args[2].T) in (1, 2)
+_jax_function_call(ctx::_JaxContext, ::typeof(\), args::Vector{_PyVal}) =
+    _jax_triangular_system(args) ? _jax_triangular_solve(ctx, \, args) :
+    _jax_traceable_or_lowered(ctx, \, args)
+function _jax_function_call(ctx::_JaxContext, f::typeof(rk_try_triangular_solve), args::Vector{_PyVal})
+    _jax_triangular_system(args) || _jax_error("`", f, "` needs a `LowerTriangular` or `UpperTriangular` ",
+        "matrix and a vector or matrix", _jax_where(ctx))
+    _jax_triangular_solve(ctx, f, args)
+end
+
+# `L \ b`, whose zero pivot is a runtime check, and `rk_try_triangular_solve`,
+# which returns whether the diagonal has no zero or NaN beside the solution.
+function _jax_triangular_solve(ctx::_JaxContext, f, args::Vector{_PyVal})
     L, b = args
     # One _PyVal extent cannot describe independently padded rows and
     # columns. A padded RHS row axis shares L's extent by the size check.
@@ -7834,10 +7883,21 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(\), args::Vector{_PyVal})
         _jax_rank(b.T) == 2 && (padding = "(" * padding * ", (0, 0))")
         rhs = "jnp.pad(" * rhs * ", " * padding * ")[:" * width * "]"
     end
-    # LAPACK's triangular solve throws on an exact zero pivot. Test the
-    # padded factor after its unused block has become an identity.
-    _jax_call(ctx, _runtime_check, [_PyVal("jnp.all(jnp.diag(" * factor * ") != 0)", Bool),
-        _PyVal(repr("triangular solve: singular matrix"), SingularException)])
+    # Test the padded factor after its unused block has become an identity.
+    ok = nothing
+    if f === (\)
+        # LAPACK's triangular solve throws on an exact zero pivot.
+        _jax_call(ctx, _runtime_check, [_PyVal("jnp.all(jnp.diag(" * factor * ") != 0)", Bool),
+            _PyVal(repr("triangular solve: singular matrix"), SingularException)])
+    else
+        # Solve an identity system where this one has no value, so that its
+        # derivative, which divides by the pivots, stays finite there.
+        factor = _jax_bind!(ctx, :factor, _PyVal(factor, L.T, L.static)).code
+        ok = _jax_bind!(ctx, :solved, _jax_typed_result(Bool, [L],
+            "jnp.all(jnp.abs(jnp.diag(" * factor * ")) > 0)"))
+        factor = "jnp.where(" * ok.code * ", " * factor * ", jnp.eye(" * factor *
+                 ".shape[0], dtype=" * factor * ".dtype))"
+    end
     # SciPy promotes a Float32 factor and an integer RHS to Float64.
     # Julia solves in Float32. Promote both operands as Julia's solve does.
     T = _jax_return_type(\, [L.T, b.T])
@@ -7850,9 +7910,12 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(\), args::Vector{_PyVal})
     lower = L.T <: LowerTriangular ? "True" : "False"
     code = "jax.scipy.linalg.solve_triangular(" * factor * ", " * rhs *
            ", lower=" * lower * ", check_finite=False)"
+    ok === nothing || (code = "jnp.where(" * ok.code * ", " * code * ", jnp.nan)")
     result = _jax_typed_result(T, args, code)
     padded = _jax_padded_axes(b) | (isempty(L.extent) ? 0 : 1)
-    _PyVal(result.code, result.T, result.static, result.extent, "", padded)
+    x = _PyVal(result.code, result.T, result.static, result.extent, "", padded)
+    ok === nothing && return x
+    _jax_record_value((_jax_bind!(ctx, :solution, x), ok), Tuple{T,Bool})
 end
 
 # Materialize the logical symmetric matrix before passing it to a numerical
@@ -11038,8 +11101,7 @@ function _jax_vectorized_named_function!(ctx::_JaxContext, f, types)
     source = _jax_traceable_body(inner, f, args)
     if source !== nothing
         names, body, mod, inputs = source
-        emit(c, arguments) = _jax_source_expr(c, body, names, arguments, mod, nothing;
-                                              function_body = true)
+        emit(c, arguments) = _jax_function_body(c, names, body, mod, arguments)
         defined = _jax_named_function!(inner, f, names, inputs, mod, emit,
                                        "from its authored source")
     elseif !_jax_internal_function(f) &&
@@ -11068,11 +11130,32 @@ end
 # extra extent/bound arguments are the same runtime representation used by
 # plates; none is a value baked into the module from a particular dataset.
 function _jax_authored_function_call(ctx, f, names, body, source_module, inputs)
-    emit(inner, arguments) = _jax_source_expr(inner, body, names, arguments, source_module, nothing;
-                                              function_body = true)
+    emit(inner, arguments) = _jax_function_body(inner, names, body, source_module, arguments)
     inline() = _jax_source_expr(ctx, body, names, inputs, source_module, nothing)
     _jax_named_function_call(ctx, f, names, inputs, source_module, emit, inline,
                              "from its authored source")
+end
+
+# A function's body, translated in the function's own scope.
+function _jax_function_body(ctx::_JaxContext, names, body, mod::Module, arguments)
+    formals, body, mod, captures = _jax_function_source(names, body, mod)
+    _jax_source_expr(ctx, body, formals, arguments, mod, captures; function_body = true)
+end
+# The formals, body, module and captures of a function whose source is `body`
+# over `names`. The source of a `compile_helper` function is only a call of the
+# record that holds its authored body (`_provided_source`). That body is the
+# function's, on the device and on the host, so what holds for a function's
+# body (which arrays are its own, which arguments it writes) is read from the
+# authored statements. A record spliced into another source is no function's
+# body (`_jax_source_call`).
+function _jax_function_source(names, body, mod::Module)
+    Meta.isexpr(body, :call, length(names) + 1) && body.args[1] isa QuoteNode &&
+        body.args[1].value isa _KernelSource && all(body.args[2:end] .=== names) ||
+        return names, body, mod, nothing
+    record = body.args[1].value
+    formals, body, captures = _jax_op_body(record)
+    mod = _jax_record_module(record)
+    formals, _stable_spliced_body(body, formals, captures, mod), mod, captures
 end
 
 # A plain helper without recorded source, outside Julia and ReactiveKernels:
@@ -11591,7 +11674,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         # runtime leaves still need the caller's lexical names.
         (_jax_translation_only(v) || _jax_type_of_value(v) !== nothing) && return nothing
         writes = body === nothing || body.scope !== scope ? Pair{Int,_PyVal}[] :
-            _jax_written_parameters(f, names, arguments, body)
+            _jax_written_parameters(f, body.names, arguments, body)
         written = first.(writes)
         isempty(writes) || (v = _jax_call_positional(inner, tuple, _PyVal[v; last.(writes)]))
         julia_name = nameof_or(f)
