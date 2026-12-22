@@ -33,6 +33,38 @@ ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.besseli), args
     ReactiveKernels._cpp_error(ctx, "`besseli` is not translated to C++; ",
         "`besselix(nu, x)`, its exponentially scaled form exp(-x) besseli(nu, x), is")
 
+# FlatPPL has `loggamma` of a positive real. For a negative one its runtime
+# returns log|gamma(x)|, where Julia throws if gamma(x) is negative. The helper
+# answers NaN there, as FlatPPL's log does for a negative number.
+function ReactiveKernels._flatppl_elementwise(ctx, ::typeof(SpecialFunctions.loggamma))
+    F = ReactiveKernels._FlatPPL
+    F.once!(ctx, :loggamma) do id
+        "$id(x) = ifelse(0.0 <= x, loggamma(ifelse(0.0 <= x, x, 1.0)), $(F.NOT_A_NUMBER))"
+    end
+end
+# FlatPPL has no `logbeta`. The helper is `_rk_logbeta` of the JAX translation
+# below: with y the larger operand, a large y takes loggamma(y) -
+# loggamma(x + y) in Stirling form, without cancellation. FlatPPL evaluates
+# both forms, so each one reads a y of its own range. An ordered selection,
+# unlike min and max, leaves equal operands their own derivatives.
+function ReactiveKernels._flatppl_elementwise(ctx, ::typeof(SpecialFunctions.logbeta))
+    F = ReactiveKernels._FlatPPL
+    loggamma = ReactiveKernels._flatppl_elementwise(ctx, SpecialFunctions.loggamma)
+    F.once!(ctx, :logbeta) do id
+        coefficients = (1 / 12, -1 / 360, 1 / 1260, -1 / 1680, 1 / 1188, -691 / 360360, 1 / 156, -3617 / 122400)
+        series = foldr((c, tail) -> tail == "" ? "$c" : "$c + z * ($tail)", coefficients; init = "")
+        push!(ctx.definitions,
+            "$(id)_series(r, z) = r * ($series)",
+            "$(id)_correction(x) = $(id)_series(1.0 / x, (1.0 / x) * (1.0 / x))",
+            "$(id)_small(x, y) = $loggamma(x) + $loggamma(y) - $loggamma(x + y)",
+            "$(id)_large(x, y) = $loggamma(x) + $(id)_correction(y) - $(id)_correction(x + y) " *
+            "- (x + y - 0.5) * log1p(x / y) - x * log(y) + x",
+            "$(id)_ordered(x, y) = ifelse(y <= 10.0, $(id)_small(x, ifelse(y <= 10.0, y, 1.0)), " *
+            "$(id)_large(x, ifelse(y <= 10.0, 10.0, y)))")
+        "$id(a, b) = $(id)_ordered(ifelse(a <= b, a, b), ifelse(a <= b, b, a))"
+    end
+end
+
 # `logabsbeta` of two floats of one type for `cpp_source`
 # (`ReactiveKernels._cpp_logabsbeta`), as SpecialFunctions computes it: above
 # b = 8 its `loggammadiv` takes `loggamma(b) - loggamma(a + b)` without the
