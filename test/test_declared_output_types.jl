@@ -302,7 +302,8 @@ end
 
 # A typed local is assigned the finished value, never the array that is still
 # being filled: the steps of a `history =` scan read what they wrote, and a
-# plate without axes returns its cell.
+# plate without axes returns its cell. `test_declared_type_nonallocating.jl`
+# holds the same for `prepare_nonallocating`.
 @kernel _dot_history(xs::Vector{Float64}) = begin
     ys::Vector{Float32} = scan(xs; init = 0.0, history = 0.0) do carry, x, earlier
         next = x + sum(earlier)
@@ -355,9 +356,6 @@ end
         result = prepare(k)(x)
         @test result == expected && typeof(result) === typeof(expected)
         isempty(x) && continue
-        borrowed = ReactiveKernels.prepare_nonallocating(k, x)
-        @test borrowed(x) == expected
-        @test borrowed(x) == expected
         batch = ReactiveKernels.prepare_batched(k; batched = port)
         @test batch([x 2x]) == [expected prepare(k)(2x)]
     end

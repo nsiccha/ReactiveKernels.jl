@@ -1987,9 +1987,11 @@ function _rw_block(ex::Expr, ctx::_RwContext, env::Dict{Symbol,Any})
             a = _rw_assignment(part)
             a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 || continue
             T = part.head === :(=) ? _rw_rounding_type(ctx, a[1]) : nothing
-            # `_rw_name_operands` named the value before the assignment.
-            env[a[1]] = T === nothing ? a[2] :
-                a[2] isa Symbol && haskey(env, a[2]) ? _RwRounding(T, a[2], env[a[2]]) : _RwOuter()
+            # `_rw_name_operands` named the value before the assignment. `value`
+            # is a variable so that the lookups see a `Symbol` (`_symbol_get`).
+            value = a[2]
+            env[a[1]] = T === nothing ? value :
+                value isa Symbol && haskey(env, value) ? _RwRounding(T, value, env[value]) : _RwOuter()
             T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
     end
