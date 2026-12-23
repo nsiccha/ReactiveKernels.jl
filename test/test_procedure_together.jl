@@ -59,6 +59,42 @@ near(a, b) = all(map((x, y) -> isapprox(x, y; rtol = 1e-12, atol = 1e-12), value
     end
 end
 
+@testset "a pass without a position" begin
+    # The mask is false where the vector of positions has ended.
+    p, unmasked = TOGETHER[2], TOGETHER[1]
+    q = run_together(p)
+    kernel, stored = prepare(KernelSpec(q)), prepare_nonallocating(q)
+    given(index) = ([1.0 2 3 4 9; 5 6 7 8 9], zeros(2, 5), zeros(3), index, [k <= length(index) for k in 1:3], [1.0 3 5; 2 4 6], 3)
+    for index in ([1, 2], [2, 2], Int[])
+        a = given(index)
+        expected = interpret(p, a...)
+        @test near(interpret(q, a...), expected)
+        @test near(kernel(deepcopy(a)...), expected)
+        @test near(stored(a...), expected)
+    end
+    # Without the mask the plain loop fails there, and so do the rounds.
+    @test_throws ArgumentError interpret(unmasked, given([1, 2])...)
+    @test_throws ArgumentError interpret(run_together(unmasked), given([1, 2])...)
+end
+
+@testset "a loop inside a loop" begin
+    halve = Call(:e, FunctionCallee(:half, x -> x / 2), :e)
+    own = Repeat(:n, [at(:e, :m, :r; d = 1), halve, to(:m, :e, :r; d = 1)]; index = :r)
+    summed = [Literal(:t, 0.0), Repeat(:n, [at(:e, :m, :r; d = 1), Call(:t, FunctionCallee(:plus, +), (:t, :e))]; index = :r),
+              to(:seen, :t, :k; d = 1)]
+    inputs = (reshape(collect(1.0:10.0), 2, 5), zeros(2, 5), zeros(2), [4, 4], [true, true], ones(2, 2), 2)
+    both = method(:halved, [POSITION, at(:m, :mean), own, to(:mean, :m)])
+    q = run_together(both)
+    @test isempty(loops_in_order(both))
+    # The passes of both loops run together, one round after another.
+    @test last(only(loops_in_order(q))) == last(only(loops_in_order(run_together(TOGETHER[1]))))
+    @test near(interpret(q, inputs...), interpret(both, inputs...))
+    # The inner loop carries a sum, and is named although the outer one is mapped.
+    inner = method(:inner, [POSITION; at(:m, :mean); summed; own; to(:mean, :m)])
+    @test occursin("reads the `t` of the pass before", last(only(loops_in_order(inner))))
+    @test near(interpret(run_together(inner), inputs...), interpret(inner, inputs...))
+end
+
 # The results in JAX are in `procedure_table.txt`. This is how the passes are run there.
 @testset "one map for each round in JAX" begin
     printed(p) = string(jax_source(run_together(p); static = :n))
@@ -66,6 +102,15 @@ end
         @test count("fori_loop(", printed(p)) == 1 && occursin("def repeat_last_round(", printed(p))
     end
     @test !occursin("fori_loop(", printed(TOGETHER[4])) && !occursin("rounds", printed(TOGETHER[4]))
+end
+
+# A target may run a branch marked `only_saves_work` in every pass, so every pass
+# then counts as storing.
+@testset "a branch that only saves work" begin
+    p = method(:saves, [POSITION, MASK, If(:taken, STATION, COUNTED; mark = :only_saves_work)])
+    a = arguments([2, 2, 1, 2, 1], [true, false, true, true, false])
+    @test near(interpret(run_together(p), a...), interpret(p, a...))
+    @test !occursin("only_saves_work", sprint(show, MIME("text/plain"), first(filter(s -> s isa Repeat, run_together(p).body))))
 end
 
 @testset "loops that stay in order, and why" begin
@@ -79,7 +124,12 @@ end
     summed = method(:summed, [POSITION, at(:m, :mean), at(:v, :values, :k), halve, to(:mean, :m),
         Call(:t, KernelCallee(added), (:t, :v))]; outputs = (:mean, :t), first = [Literal(:t, 0.0)])
     @test occursin("reads the `t` of the pass before", reason(summed))
-    for p in (two, moved, summed)
+    # The body gives the position another number, and the count.
+    renamed = method(:renamed, [POSITION, at(:v, :values, :k), Repeat(:n, [at(:u, :values, :i)]; index = :i), at(:m, :mean), halve, to(:mean, :m)])
+    @test occursin("the position `i` is not read", first(last.(loops_in_order(renamed))))
+    counted = method(:counted, [POSITION, at(:m, :mean), at(:v, :values, :k), halve, to(:mean, :m), Literal(:n, 1)])
+    @test occursin("the number of its passes, `n`", reason(counted))
+    for p in (two, moved, summed, counted)
         @test sprint(show, MIME("text/plain"), run_together(p)) == sprint(show, MIME("text/plain"), p)
     end
     @test_throws "call `run_together` before `update_in_place`" run_together(update_in_place(first(TOGETHER)))

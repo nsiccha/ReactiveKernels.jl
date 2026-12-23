@@ -64,11 +64,12 @@ def rounds(index, taken):
 
 
 def last_round(rounds):
-    return jnp.max(rounds)
+    return jnp.max(rounds, initial=1)
 
 
-def now(own, round):
-    return own == round
+def now(rounds, number, origin, round):
+    at = number - origin
+    return jnp.where((0 <= at) & (at < rounds.shape[0]), rounds[at], 1) == round
 """
 
 const DTYPE_NAMES = Dict(Bool => "bool", Int8 => "int8", Int32 => "int32", Int64 => "int64", Float64 => "float64")
