@@ -37,12 +37,45 @@ end
     end
 end
 
+# Values that only the cells of `fit` read: a computed scalar, a fixed entry of a
+# value computed by rows, and a gather of that value as RKPPL writes one. A unit
+# without readings needs none of them.
+@kernel selective(q::Vector{Float64}, row::Vector{Int}, y::Vector{Float64},
+                  unit::Vector{Int}, reading::Vector{Int}) = begin
+    units = length(unit)
+    level = view(q, 1:units)
+    prior = plate(level) do a
+        -0.5 * a^2
+    end
+    scale = exp(q[1])
+    rate::AbstractVector{Float64} = exp.(q)
+    chosen = ReactiveKernels._readonly_gather(rate, row)
+    center = chosen .+ y .* rate[2]
+    fit = plate(y, center, scale) do v, m, s
+        -0.5 * ((v - m) / s)^2 - log(s)
+    end
+end
+
 const UNITS = (; scale = 0.7, q = [0.5, 2.0, -1.0, 0.25, 0.1, 0.0, -0.2, 0.3], row = [2, 1, 2, 3, 2, 1],
                  y = [1.0, 2.0, 0.0, 3.0, 1.5, 0.5], unit = [10, 20, 30, 40], reading = [20, 10, 20, 30, 20, 10])
 both = plate_partition(readings, (:prior, :fit); by = (; prior = :unit, fit = :reading), index = :label, name = :total)
 rooted_readings = plate_partition(roots, (:prior, :fit); by = (; prior = :unit, fit = :reading), index = :label, name = :total)
 alone = plate_partition(readings, :prior; by = :unit, index = :label, name = :total, single = true)
 table = plate_partition(grid, :fit; by = :unit, index = :label, name = :total)
+chosen_values = plate_partition(selective, (:prior, :fit); by = (; prior = :unit, fit = :reading), index = :label, name = :total)
+const SELECTIVE_HAVE = (:q, :row, :y, :unit, :reading, :label)
+const SELECTIVE = Base.structdiff(UNITS, (; scale = 0))
+native_selective = prepare(chosen_values; have = SELECTIVE_HAVE, want = :total)
+const SELECTIVE_VALUES = [native_selective(SELECTIVE..., label) for label in UNITS.unit]
+# The partition with its sorted tables as fields of one record of data, as a model's
+# caller passes what `cpp_data_split` prepared.
+const RECORD_DATA = (:row, :y, :unit, :reading)
+const RECORD_SPLIT = cpp_data_split(chosen_values; data = RECORD_DATA, have = SELECTIVE_HAVE, want = :total, types = (; label = Int))
+const RECORDED = ReactiveKernels.record_input(RECORD_SPLIT.varying, :data => (RECORD_DATA..., RECORD_SPLIT.prepared...))
+const RECORD = let given = NamedTuple{RECORD_DATA}(UNITS)
+    (; given..., NamedTuple{Tuple(RECORD_SPLIT.prepared)}(prepare(RECORD_SPLIT.data)(given...))...)
+end
+const RECORD_TYPES = (; q = Vector{Float64}, data = typeof(RECORD), label = Int)
 const HAVE = (:scale, :q, :row, :y, :unit, :reading, :label)
 const ALONE = (:scale, :q, :unit, :label)
 native_partition = prepare(both; have = HAVE, want = :total)

@@ -15,6 +15,32 @@ end
 const TYPES = (scale = Float64, label = Int)
 const DATA = (:row, :y, :unit, :reading)
 
+# A kernel called in one arm of a branch joins arrays as Base's functions do.
+@kernel joined(w::Vector{Float64}) = begin
+    stacked = vcat(w, 0.5)
+    columns = hcat(w, w)
+    square = [w[1] w[2]; 0.0 1.0]
+    s::Float64 = sum(stacked .* stacked) + sum(columns * square)
+end
+@kernel lazily(w::Vector{Float64}, on::Int) = begin
+    r::Float64 = on == 1 ? joined(w) : 0.0
+end
+
+@testset "a kernel called in one arm of a branch joins arrays" begin
+    source = jax_source(lazily)
+    w = [0.5, -2.0]
+    if rk_jax_available()
+        for on in (1, 2)
+            r = rk_jax_evaluate(source, :kernel, (w, on); grad = true)
+            @test r.value ≈ prepare(lazily)(w, on)
+            # The columns times the square sum to s^2 + s, where s = sum(w).
+            @test r.grad ≈ (on == 1 ? 2 .* w .+ 2 * sum(w) .+ 1 : zeros(2))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+
 @testset "JAX sums the cells of one label" begin
     # The last unit has a level and no reading.
     @test PARTITION_VALUES[4] ≈ -0.5 * (0.25 / 0.7)^2 - log(0.7)
@@ -28,7 +54,14 @@ const DATA = (:row, :y, :unit, :reading)
         roots = jax_source(rooted_readings; have = HAVE, want = :total, types = TYPES, data = DATA),
         roots_passed = jax_source(rooted_readings; have = HAVE, want = :total, types = TYPES),
         single_passed = jax_source(alone; have = ALONE, want = :total, types = TYPES),
-        slopes = jax_source(sloped; have = HAVE, want = (:value, :slope), types = TYPES, data = DATA))
+        slopes = jax_source(sloped; have = HAVE, want = (:value, :slope), types = TYPES, data = DATA),
+        selective = jax_source(chosen_values; have = SELECTIVE_HAVE, want = :total, types = TYPES, data = RECORD_DATA),
+        selective_passed = jax_source(chosen_values; have = SELECTIVE_HAVE, want = :total, types = TYPES),
+        # The sorted tables as inputs: fields of a record, or inputs of their own.
+        recorded = jax_source(RECORDED; types = RECORD_TYPES, data = (:data,)),
+        recorded_passed = jax_source(RECORDED; types = RECORD_TYPES),
+        varying = jax_source(RECORD_SPLIT.varying; types = RECORD_SPLIT.types, data = (RECORD_DATA..., RECORD_SPLIT.prepared...)),
+        tables = jax_source(RECORD_SPLIT.data; types = RECORD_SPLIT.types))
     # The text depends on the program alone, not on how many rows there are.
     @test string(sources.prepared) == string(jax_source(both; have = HAVE, want = :total, types = TYPES,
         data = (; row = [1], y = [1.0], unit = [1], reading = [1])))
@@ -43,7 +76,8 @@ const DATA = (:row, :y, :unit, :reading)
                 write(joinpath(dir, "partition_$name.py"), src)
             end
             write(joinpath(dir, "partition_case.py"),
-                  join(["$name = $value\n" for (name, value) in pairs((; UNITS..., values = PARTITION_VALUES))]))
+                  join(["$name = $value\n" for (name, value) in pairs((; UNITS..., values = PARTITION_VALUES,
+                                                                       selective_values = SELECTIVE_VALUES))]))
             driver = joinpath(@__DIR__, "jax_plate_partition.py")
             @test success(pipeline(`$RK_JAX_PYTHON $driver $dir`; stdout, stderr))
         end

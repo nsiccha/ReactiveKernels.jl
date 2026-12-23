@@ -64,6 +64,11 @@ $INPUTS
   shown([&] { return alone(scale, V(q), V(twice), 20); });
   for (int64_t at : {1, 6, 7, 0}) shown([&] { return chosen(scale, V(q), V(row), V(y), V(unit), at); });
   for (int64_t label : {10, 20, 30}) shown([&] { return lazy(V(q), V(y), V(row), V(reading), label); });
+  for (int64_t label : {10, 20, 30, 40, 15}) shown([&] { return selective(V(q), V(row), V(y), V(unit), V(reading), label); });
+  // Unit 40 has no reading, so nothing asks for the second entry of a vector of one.
+  std::vector<double> one = {q[3]};
+  std::vector<int64_t> last = {40};
+  for (int64_t label : {40, 10}) shown([&] { return selective(V(one), V(row), V(y), V(last), V(reading), label); });
 }
 """
 # The structs' arrays point into the vectors `main` holds. The tables are built
@@ -126,6 +131,23 @@ $INPUTS
   for (double m : moved) std::printf(" %.17g", m);
   std::printf("\\n");
 #endif
+  recorded_inputs rec{};
+  set(rec.rk_q, q); set(rec.rk_data.rk_row, row); set(rec.rk_data.rk_y, y);
+  set(rec.rk_data.rk_unit, unit); set(rec.rk_data.rk_reading, reading);
+  set(rec.rk_data.rk__partition_table_prior.item_1, a); set(rec.rk_data.rk__partition_table_prior.item_2, b);
+  set(rec.rk_data.rk__partition_table_fit.item_1, c); set(rec.rk_data.rk__partition_table_fit.item_2, d);
+  for (int64_t label : {10, 20, 30, 40, 15}) {
+    rec.rk_label = label;
+    recorded_outputs rec_out{};
+    int status = recorded(&rec, &rec_out);
+    std::printf("recorded %d %.17g", status, status ? 0.0 : rec_out.rk_total);
+#ifdef GRADIENT
+    double value = 0;
+    std::vector<double> slope(q.size());
+    if (!status && !recorded_gradient(&rec, &value, slope.data())) for (double s : slope) std::printf(" %.17g", s);
+#endif
+    std::printf("\\n");
+  }
 }
 """
 
@@ -133,7 +155,8 @@ function throwing_lines(dir, compiler)
     sources = [cpp_source(both; have = HAVE, want = :total, types = TYPES, name = :total),
                cpp_source(alone; have = ALONE, want = :total, types = TYPES, name = :alone),
                cpp_source(chosen; have = AT, want = :chosen, types = (; at = Int), name = :chosen),
-               cpp_source(lazy; have = LAZY, want = :lazy, types = TYPES, name = :lazy)]
+               cpp_source(lazy; have = LAZY, want = :lazy, types = TYPES, name = :lazy),
+               cpp_source(chosen_values; have = SELECTIVE_HAVE, want = :total, types = TYPES, name = :selective)]
     write(joinpath(dir, "sources.hpp"), join(sources, "\n"))
     write(joinpath(dir, "main.cpp"), THROWING)
     run(`$compiler -std=c++17 -O1 -I$dir $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
@@ -149,6 +172,7 @@ function portable_lines(dir, compiler, plugin, opt)
     @test_throws ArgumentError varying(UNITS..., 15, tables...)
     entries = [cpp_entry(split.data; types = split.types, name = :tables),
                cpp_entry(split.varying; types = split.types, name = :density, gradient = opt === nothing ? () : :q)]
+    push!(entries, cpp_entry(RECORDED; types = RECORD_TYPES, name = :recorded, gradient = opt === nothing ? () : :q))
     opt === nothing || push!(entries, cpp_entry(stepped; want = (:value, :moved), name = :stepped))
     write(joinpath(dir, "entries.hpp"), join(cpp_header.(entries), "\n"))
     file, main, program = (joinpath(dir, name) for name in ("entries.cpp", "portable.cpp", "portable"))
@@ -172,6 +196,13 @@ end
     planned = plate_partition(readings, :prior; by = :unit, index = :label, name = :total, plan = :rows)
     @test_throws "leave `plan` out" cpp_source(planned; have = (:scale, :q, :unit, :rows, :label), want = :total,
         types = (; TYPES..., rows = Vector{Int}))
+    # The record's tables are read, not sorted again.
+    recorded = prepare(RECORDED)
+    @test !any(r -> r.op isa ReactiveKernels._PartitionOrder, recorded.plan.recipes)
+    @test [recorded(UNITS.q, RECORD, label) for label in UNITS.unit] ≈ SELECTIVE_VALUES rtol = 1e-14
+    # Data the caller binds stay inputs of the source; only the program's own indices are literals in it.
+    @test_throws "must remain runtime HAVE inputs" cpp_source(prepare(chosen_values; have = SELECTIVE_HAVE, want = :total,
+        bound = (; reading = UNITS.reading)); types = TYPES, name = :bound)
     prior(k) = -0.5 * (UNITS.q[k] / UNITS.scale)^2 - log(UNITS.scale)
     fit = prepare(readings; want = :fit)(UNITS...)
     number = s -> parse(Float64, s)
@@ -195,7 +226,21 @@ end
         @test number.(lines[13:14]) ≈ fit[[1, 6]] rtol = 1e-14
         @test lines[15:16] == ["outside", "outside"]
         @test number.(lines[17:19]) ≈ [prepare(lazy; have = LAZY)(UNITS.q, UNITS.y, UNITS.row, UNITS.reading, label) for label in (10, 20, 30)]
+        @test number.(lines[20:23]) ≈ SELECTIVE_VALUES rtol = 1e-14
+        @test lines[24] == missing_label
+        @test number(lines[25]) ≈ -0.5 * UNITS.q[4]^2
+        @test lines[26] == "outside"
         lines = mktempdir(dir -> portable_lines(dir, opt === nothing ? compiler : clang, plugin, opt))
+        recorded_lines = [number.(Base.split(l)[2:end]) for l in lines if startswith(l, "recorded ")]
+        @test first.(recorded_lines) == [0, 0, 0, 0, 1]
+        @test [l[2] for l in recorded_lines[1:4]] ≈ SELECTIVE_VALUES rtol = 1e-14
+        if opt !== nothing
+            h = 1e-6
+            for (line, label) in zip(recorded_lines, UNITS.unit)
+                at(j, d) = recorded(UNITS.q .+ d .* (eachindex(UNITS.q) .== j), RECORD, label)
+                @test line[3:end] ≈ [(at(j, h) - at(j, -h)) / 2h for j in eachindex(UNITS.q)] atol = 1e-6
+            end
+        end
         @test number.(lines[1:4]) ≈ PARTITION_VALUES rtol = 1e-14
         @test lines[5:8] == ["status 1", "status 3", "status 0", "status 1"]
         if opt !== nothing
