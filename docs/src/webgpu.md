@@ -108,7 +108,7 @@ wgsl_precision(concentration, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.999
 ```
 
 - **The page calls the module as before.** Inputs bring their 64 bits as a `Float64Array` or an ordinary array; a `Float32Array` has only seven digits to give. Results have 32 bits, as before, and whole numbers too.
-- **The functions keep up:** `exp`, `log`, `sin`, `x^y` and the others were right to 13 digits in tests on both devices below. Near a zero of the sine, and for a small remainder of a large number, the digits of the input are the limit.
+- **The functions keep up:** `exp`, `log`, `sin`, `x^y` and the others were right to 13 digits in tests on both devices below. Near a zero of the sine, and for a small remainder of a large number, the digits of the input are the limit. The sign of a zero can be lost.
 - **It costs time.** The model with two compartments that is described below took 1.6 times as long on an NVIDIA RTX 5060 Ti, for 4,000 subjects. Its largest relative error went from 8e-6 to 6e-8, which is the rounding of the results. A reader's first `prepare` took 2 s in place of 0.1 s, as the driver has more to compile. Later ones took less than 0.1 s, because it keeps what it has compiled.
 - **It depends on the driver.** A pair needs the exact rounding error of each sum, and a compiler may simplify that to 0. The shader hides these steps from it. This was tested in Chrome on Linux only, on its software device and on the NVIDIA card: not on a Mac, an iPhone, Windows or Android, nor on cards of AMD and Intel. Where a driver simplifies the steps all the same, the results are about as good as without pairs.
 

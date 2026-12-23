@@ -9,7 +9,7 @@ tuple or record, for each of its parts):
 - `name`, and the largest `relative` and `absolute` error with the places where they
   are, `relative_at` and `absolute_at`: `(; item, index)`, the index in the result's
   array. A number below 1e-30 counts as 1e-30 in the relative error, since 32 bits end
-  at 1e-38;
+  at 1e-38. An item that succeeds in 64 bits and fails in 32 has an error of `Inf`;
 - `largest`, the size of the largest number in the result;
 - `lost`: the steps at which its digits were lost, the worst first, as
   `(; step, relative, factor)`: a position in `steps`, the largest error of the result
@@ -82,7 +82,8 @@ function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple(
         number, results = _run_twins(run, ledger, code, u, ports, held, p, inputs, wanted...)
         parted = ledger.parted == 0 ? "" : string("the way parts from that of 64 bits at `", first(describe(ledger.parted)), "`")
         number == 0 || push!(failures, (; item = k, number, reason = string("it succeeds in 64 bits", isempty(parted) ? "" : "; ", parted)))
-        number == 0 && foreach(((table, (low, high)),) -> _compare!(table, k, low, high, ledger.parted), zip(tables, results))
+        number == 0 ? foreach(((table, (low, high)),) -> _compare!(table, k, low, high, ledger.parted), zip(tables, results)) :
+            foreach(t -> (t.relative = t.absolute = Inf; t.relative_at = t.absolute_at = (k, Int[])), tables)
     end
     lines = map(eachindex(steps)) do k
         text, value, line = describe(k)
@@ -124,7 +125,14 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
         class = u.types[Symbol("u.", n)]
         push!(words[class], kind == "value_low" ? _second(Double(x)) : _TWINS[class](x))
     end
-    number = run(ledger, words..., (buffers[r] for r in _REGIONS)..., zeros(Int32, length(held) + 1))
+    before = get_zero_subnormals()
+    # As a device does, also inside the functions of pairs.
+    set_zero_subnormals(true)
+    number = try
+        run(ledger, words..., (buffers[r] for r in _REGIONS)..., zeros(Int32, length(held) + 1))
+    finally
+        set_zero_subnormals(before)
+    end
     Int(number), [(view(buffers[(:results, q.class)], start(q) .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
         for q in ports if q.region === :results]
 end
@@ -175,7 +183,8 @@ function Base.show(io::IO, ::MIME"text/plain", r::WGSLPrecision)
     print(io, "32 bits against 64, for ", r.items, " item", r.items == 1 ? "" : "s", ":")
     where_(at) = string("item ", at.item, isempty(at.index) ? "" : string(" at [", join(at.index, ", "), "]"))
     for x in r.results
-        print(io, "\n  ", x.name, ": ", x.relative == 0 ? "no error" : string("relative error up to ", _short(x.relative), " (", where_(x.relative_at),
+        failed = any(f -> f.item == x.relative_at.item, r.failures)
+        print(io, "\n  ", x.name, ": ", failed ? string("item ", x.relative_at.item, " has none") : x.relative == 0 ? "no error" : string("relative error up to ", _short(x.relative), " (", where_(x.relative_at),
             "), absolute up to ", _short(x.absolute), " (", where_(x.absolute_at), "; the largest number is ", _short(x.largest), ")"))
         for (step, relative, factor) in first(x.lost, 3)
             s = r.steps[step]

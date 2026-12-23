@@ -72,6 +72,8 @@ mutable struct Item
     here::Int
     # What a value was before it became one of pairs (`pairs.jl`).
     was::IdDict{Any,Any}
+    # Whether its numbers become pairs, among which a `Float32` keeps its 32 bits.
+    pairs::Bool
 end
 _op(name, operands...) = Expr(:call, name, operands...)
 function _fresh!(item::Item, hint, type::Symbol)
@@ -121,7 +123,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     code isa Core.CodeInfo || _refuse("`", f, "` has no Julia code")
     cfg = CC.compute_basic_blocks(code.code)
     n = length(cfg.blocks)
-    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}(), code, Dict{Symbol,Int}(), 0, IdDict{Any,Any}())
+    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}(), code, Dict{Symbol,Int}(), 0, IdDict{Any,Any}(), methods === PAIR_METHODS)
     append!(item.blocks[1].code, before)
     values = Vector{Any}(undef, length(code.code))
     all_arguments = Any[Known(f), arguments...]
@@ -275,7 +277,8 @@ function _invoke!(item, block, st, @nospecialize(T), read, assign!)
     arguments = Any[_decided(read(a)) for a in st.args[3:end]]
     if f === typeof(entry)
         a, i = arguments
-        return assign!(_op(:load, _region(a.T), _address(a, i)), _scalar(T))
+        x = _op(:load, _region(a.T), _address(a, i))
+        return assign!(item.pairs && T === Float32 ? _op(:single, x) : x, _scalar(T))
     elseif f === typeof(store_entry!)
         a, value, i = arguments
         push!(block.code, Assign(nothing, _op(:store, _region(a.T), _address(a, i), value)))
@@ -378,6 +381,7 @@ function _call!(item::Item, @nospecialize(f), a::Vector{Any}, @nospecialize(T), 
         return assign!(_op(PREFIX[name], a...), result)
     elseif haskey(CONVERT, name)
         x = a[2]
+        item.pairs && name in (:fptrunc, :fpext) && return assign!(_op(name === :fptrunc ? :single : :paired, x), result)
         return assign!(_op(CONVERT[name], result, x), result)
     elseif name in (:and_int, :or_int)
         return assign!(_op(result === :bool ? (name === :and_int ? :&& : :||) : (name === :and_int ? :& : :|), a...), result)

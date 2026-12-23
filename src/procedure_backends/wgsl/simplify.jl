@@ -36,6 +36,8 @@ function _folded(x::Expr, known)
     op, a = x.args[1], Any[_folded(y, known) for y in x.args[2:end]]
     if op === :! && a[1] isa Bool
         return !a[1]
+    elseif op === :taken && a[1] isa Number
+        return a[1]
     elseif op in (:&&, :||) && any(y -> y isa Bool, a)
         k = findfirst(y -> y isa Bool, a)
         return a[k] == (op === :||) ? a[k] : a[3-k]

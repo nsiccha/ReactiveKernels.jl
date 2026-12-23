@@ -56,7 +56,7 @@ end
 # By a power of 2, which leaves all digits.
 @inline pair_scale(a::Pair32, b::Float32) = Pair32(a.high * b, a.low * b)
 @inline pair_negate(a::Pair32) = Pair32(-a.high, -a.low)
-@inline pair_size(a::Pair32) = ifelse(a.high < 0, pair_negate(a), a)
+@inline pair_size(a::Pair32) = Pair32(abs(a.high), ifelse(a.high < 0, -a.low, a.low))
 @inline function pair_divide(a::Pair32, b::Pair32)
     first = a.high / b.high
     left = pair_add(a, pair_negate(pair_multiply(b, first)))
@@ -71,11 +71,11 @@ end
 # `2^n` times the number, in two steps: `2^128` alone would be too large.
 @inline function pair_power(a::Pair32, n::Float32)
     k = unsafe_trunc(Int32, n)
-    half = k >> Int32(1)
+    half = k >> 0x00000001
     f, g = _power(half), _power(k - half)
     Pair32(a.high * f * g, a.low * f * g)
 end
-@inline _power(k::Int32) = reinterpret(Float32, (k + Int32(127)) << 23)
+@inline _power(k::Int32) = reinterpret(Float32, (k + Int32(127)) << 0x00000017)
 @inline pair_high(a::Pair32) = a.high
 @inline pair_low(a::Pair32) = a.low
 @inline function pair_floor(a::Pair32)
@@ -95,8 +95,12 @@ end
 @inline pair_at_most(a::Pair32, b::Pair32) = (a.high < b.high) | ((a.high == b.high) & (a.low <= b.low))
 @inline pair_equal(a::Pair32, b::Pair32) = (a.high == b.high) & (a.low == b.low)
 # Whole numbers, over halves of 16 bits, which 32 bits hold.
-@inline pair_of_whole(n::Int32) = _quick(Float32(n >> Int32(16)) * 65536.0f0, Float32(n & Int32(65535)))
-@inline pair_to_whole(a::Pair32) = (t = pair_trunc(a); unsafe_trunc(Int32, t.high) + unsafe_trunc(Int32, t.low))
+@inline pair_of_whole(n::Int32) = _quick(Float32(n >> 0x00000010) * 65536.0f0, Float32(n & Int32(65535)))
+# The first number of one just below the end of the range is that end, which a device
+# takes for the largest whole number. The sum wraps back into the range.
+@inline pair_to_whole(a::Pair32) = (t = pair_trunc(a); ifelse(t.high == 2.1474836f9, typemin(Int32), unsafe_trunc(Int32, t.high)) + unsafe_trunc(Int32, t.low))
+@inline pair_to_unsigned(a::Pair32) =
+    (t = pair_trunc(a); ifelse(t.high == 4.2949673f9, 0x00000000, unsafe_trunc(UInt32, t.high)) + unsafe_trunc(Int32, t.low) % UInt32)
 
 const _PAIR_FUNCTIONS = Dict{Symbol,Tuple{Any,Tuple,Symbol}}(
     :pair_add => (pair_add, (Pair32, Pair32), :pair), :pair_add_single => (pair_add, (Pair32, Float32), :pair),
@@ -107,7 +111,8 @@ const _PAIR_FUNCTIONS = Dict{Symbol,Tuple{Any,Tuple,Symbol}}(
     :pair_floor => (pair_floor, (Pair32,), :pair), :pair_ceil => (pair_ceil, (Pair32,), :pair), :pair_trunc => (pair_trunc, (Pair32,), :pair),
     :pair_round => (pair_round, (Pair32,), :pair), :pair_less => (pair_less, (Pair32, Pair32), :bool),
     :pair_at_most => (pair_at_most, (Pair32, Pair32), :bool), :pair_equal => (pair_equal, (Pair32, Pair32), :bool),
-    :pair_of_whole => (pair_of_whole, (Int32,), :pair), :pair_to_whole => (pair_to_whole, (Pair32,), :i32))
+    :pair_of_whole => (pair_of_whole, (Int32,), :pair), :pair_to_whole => (pair_to_whole, (Pair32,), :i32),
+    :pair_to_unsigned => (pair_to_unsigned, (Pair32,), :u32))
 
 # The functions of Julia that need more digits than those of `storage.jl` have. They
 # are ordinary code over `Float64`, whose numbers the item then has as pairs. What
@@ -126,7 +131,7 @@ end
 @inline _doubled(e) = 2 * e + e * e
 # `exp(r) - 1` for the rest `r` of `x` after `n` times the logarithm of 2.
 @inline function _exp_parts(x::T) where {T}
-    n = round(_single(x) * T(1.4426950408889634))
+    n = _taken(round(_single(x) * T(1.4426950408889634)))
     r = (x - _paired(n) * T(0.6931471805599453)) / 16
     e = r + r * r * _series(r, (1 / 2, 1 / 6), (1 / 24, 1 / 120, 1 / 720, 1 / 5040))
     _doubled(_doubled(_doubled(_doubled(e)))), n
@@ -155,7 +160,7 @@ end
     # By way of a number that is neither near 1e38 nor near 1e-38.
     scale, shift = ifelse(x > T(2.0^64), (T(2.0^-64), T(44.3614195558365)), ifelse(x < T(2.0^-64), (T(2.0^64), T(-44.3614195558365)), (one(T), zero(T))))
     z = x * scale
-    y = _single(Builtin{:log}()(_single(z)))
+    y = _taken(_single(Builtin{:log}()(_single(z))))
     e = exp(y)
     y + 2 * (z - e) / (z + e) + shift
 end
@@ -170,7 +175,7 @@ const _QUARTER_TURN = let whole = big(pi) / 2, a = Float32(whole), b = Float32(w
     (Float64(a), Float64(b), Float64(c))
 end
 @inline function _sincos_in_pairs(x::T) where {T}
-    turns = round(x * T(0.6366197723675814))
+    turns = _taken(round(x * T(0.6366197723675814)))
     r = ((x - turns * T(_QUARTER_TURN[1])) - turns * T(_QUARTER_TURN[2])) - turns * T(_QUARTER_TURN[3])
     # An angle beyond some 1e13 has no digits left for its last turn.
     _sincos_in_pairs(turns - 4 * floor(turns / 4), ifelse(abs(r) < 1, r, T(NaN)))
@@ -186,7 +191,7 @@ end
 @in_pairs Base.tan(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos_in_pairs(x); isodd(n) ? -c / s : s / c)
 @in_pairs Base.sincos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos_in_pairs(x); (_quarter(n, s, c), _quarter(n + 1, s, c)))
 @inline _sincospi_in_pairs(x::T) where {T} =
-    (y = x - 2 * round(x / 2); turns = round(2 * y); _sincos_in_pairs(turns, T(pi) * (y - turns / 2)))
+    (y = x - 2 * _taken(round(x / 2)); turns = _taken(round(2 * y)); _sincos_in_pairs(turns, T(pi) * (y - turns / 2)))
 @in_pairs Base.sinpi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi_in_pairs(x); _quarter(n, s, c))
 @in_pairs Base.cospi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi_in_pairs(x); _quarter(n + 1, s, c))
 @in_pairs function Base.atan(x::T) where {T<:_Real32}
@@ -194,7 +199,7 @@ end
     # Above 1 by the angle of the inverse, whose tangent is not large.
     a = abs(x)
     r = a > 1 ? 1 / a : a
-    y = _paired(Builtin{:atan}()(_single(r)))
+    y = _taken(_paired(Builtin{:atan}()(_single(r))))
     n, s, c = _sincos_in_pairs(zero(T), y)
     y = y + (r * c - s) / (c + r * s)
     copysign(a > 1 ? T(pi / 2) - y : y, x)
@@ -217,7 +222,7 @@ end
     (x == 0) | !isfinite(x) && return x
     small = abs(x) < T(2.0^-66)
     a = abs(x) * ifelse(small, T(2.0^66), one(T))
-    root = _paired(Builtin{:pow}()(_single(a), T(1 / 3)))
+    root = _taken(_paired(Builtin{:pow}()(_single(a), T(1 / 3))))
     root -= (root * root * root - a) / (3 * root * root)
     root -= (root * root * root - a) / (3 * root * root)
     copysign(root * ifelse(small, T(2.0^-22), one(T)), x)
@@ -232,6 +237,12 @@ end
     size = exp(y * log(-x))
     2 * floor(whole / 2) == whole ? size : -size
 end
+# A literal in `Float32` has too few digits to take an argument apart.
+for f in (:exp, :exp2, :exp10, :expm1, :log, :log1p, :sin, :cos, :tan, :sinpi, :cospi, :atan, :tanh, :asinh, :acosh, :cbrt)
+    @eval @in_pairs Base.$f(x::Float32) = Float32($f(Float64(x)))
+end
+@in_pairs Base.sincos(x::Float32) = map(Float32, sincos(Float64(x)))
+@in_pairs Base.:^(x::Float32, y::Float32) = Float32(Float64(x)^Float64(y))
 
 const _PAIR = Symbol("vec2<f32>")
 function _pair_literal(x)
@@ -277,7 +288,7 @@ function in_pairs!(item::Item, low)
     fixed(x) = x isa Number || get(assigned, x, 0) <= 1 && !(x in item.open)
     # The variables whose second part is 0, with the first.
     ones = Dict{Symbol,Any}()
-    is_pair(x) = x isa Symbol ? types[x] === :pair : x isa Expr && (x.args[1] === _PAIR || x.args[1] === :select && any(is_pair, x.args[2:3]) ||
+    is_pair(x) = x isa Symbol ? types[x] === :pair : x isa Expr && (x.args[1] === _PAIR || x.args[1] === :select && any(is_pair, x.args[2:3]) || x.args[1] === :taken && is_pair(x.args[2]) ||
         haskey(_PAIR_FUNCTIONS, x.args[1]) && _PAIR_FUNCTIONS[x.args[1]][3] === :pair)
     pair(x) = x isa Number ? _pair_literal(x) : is_pair(x) ? x : _op(_PAIR, x, 0.0)
     high(x) = !is_pair(x) ? x : x isa Expr && x.args[1] === _PAIR ? x.args[2] : _op(:pair_high, x)
@@ -308,18 +319,20 @@ function in_pairs!(item::Item, low)
         if op === :to
             to, y = a
             y isa Number && return _op(:to, to, y)
-            is_pair(y) && return to === :f32 ? y : to === :i32 ? _op(:pair_to_whole, y) : _op(:to, to, _op(:pair_high, y))
+            is_pair(y) && return to === :f32 ? y : to === :i32 ? _op(:pair_to_whole, y) : to === :u32 ? _op(:pair_to_unsigned, y) : _op(:to, to, _op(:pair_high, y))
             from = _kind_of(x.args[3], types)
             to === :f32 && from === :i32 && return _op(:pair_of_whole, y)
             to === :f32 && from === :u32 && return joined(:pair_add, _op(:to, :f32, _op(:lshr_int, y, 16)) |> z -> _op(:*, z, 65536.0), _op(:to, :f32, _op(:&, y, 65535)))
             return _op(:to, to, y)
+        elseif op === :select && all(y -> y isa AbstractFloat, a[1:2]) && !all(_one_number, a[1:2])
+            return _op(:select, pair(a[1]), pair(a[2]), a[3])
         elseif op === :bits
             return _op(:bits, a[1], high(a[2]))
         elseif op === :(==) && all(y -> y isa Expr && y.args[1] === :bits && is_pair(lowered(y.args[3])), x.args[2:3])
             b = map(y -> lowered(y.args[3]), x.args[2:3])
-            same(part) = _op(:(==), map(y -> _op(:bits, :u32, _op(part, y)), b)...)
-            return _op(:&&, same(:pair_high), same(:pair_low))
-        elseif !any(is_pair, a)
+            # The sign of a zero is that of the first number.
+            return _op(:&&, _op(:(==), map(y -> _op(:bits, :u32, _op(:pair_high, y)), b)...), _op(:(==), map(y -> _op(:pair_low, y), b)...))
+        elseif !any(is_pair, a) || op === :taken
             return _op(op, a...)
         elseif op === :select
             return _op(:select, pair(a[1]), pair(a[2]), a[3])

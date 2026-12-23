@@ -87,8 +87,12 @@ function _text(p::Printer, x::Expr, type = nothing)
         moved = op === :shl_int ? string("(", x, " << ", n, ")") :
             signed ? string("bitcast<i32>(bitcast<u32>(", x, ") >> ", n, ")") : string("(", x, " >> ", n, ")")
         fixed ? moved : string("select(", signed ? "0i" : "0u", ", ", moved, ", ", n, " < 32u)")
+    elseif op === :taken
+        return text(a[1], type)
     else
-        return string(op, "(", join(map(y -> text(y, type), a), ", "), ")")
+        # The numbers of a pair, and what makes one, have types of their own.
+        own = op === _PAIR || haskey(_PAIR_FUNCTIONS, op)
+        return string(op, "(", join(map(y -> text(y, own ? nothing : type), a), ", "), ")")
     end
 end
 

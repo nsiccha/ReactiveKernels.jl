@@ -105,9 +105,13 @@ end
 # `x` as it was rounded. A driver may work out `(x - n * a) - n * b` as `x - n * (a + b)`,
 # which has more digits on paper and fewer here; of this it does not know what it is.
 _kept(x::T) where {T} = Builtin{:kept}()(x)
+# A number that is only a choice, as the whole turns that an angle loses or the start of an
+# iteration: another one gives the same result. The 64 bits beside a run (`twin.jl`) take
+# it over as they take the way at a branch. A shader has nothing of it.
+@inline _taken(x::T) where {T} = Builtin{:taken}()(x)
 # Quarter turns taken off, and the sine and cosine of what is left.
 @inline function _sincos(x::T) where {T}
-    turns = round(x * T(0.6366197723675814))
+    turns = _taken(round(x * T(0.6366197723675814)))
     _sincos(turns, _kept(_kept(x - turns * T(1.5703125)) - turns * T(4.837512969970703125e-4)) - turns * T(7.54978995489188216e-8))
 end
 @inline function _sincos(turns::T, r::T) where {T}
@@ -121,7 +125,7 @@ end
 @in_singles Base.cos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); _quarter(n + 1, s, c))
 @in_singles Base.tan(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); isodd(n) ? -c / s : s / c)
 @in_singles Base.sincos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); (_quarter(n, s, c), _quarter(n + 1, s, c)))
-@inline _sincospi(x::T) where {T} = (y = x - 2 * round(x / 2); turns = round(2y); _sincos(turns, T(pi) * (y - turns / 2)))
+@inline _sincospi(x::T) where {T} = (y = x - 2 * _taken(round(x / 2)); turns = _taken(round(2y)); _sincos(turns, T(pi) * (y - turns / 2)))
 @in_singles Base.sinpi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n, s, c))
 @in_singles Base.cospi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n + 1, s, c))
 @in_singles function Base.atan(x::T) where {T<:_Real32}
@@ -203,7 +207,7 @@ end
 @in_singles function Base.cbrt(x::T) where {T<:_Real32}
     a = abs(x)
     (a == 0) | !isfinite(x) && return x
-    root = Builtin{:pow}()(a, T(1 / 3))
+    root = _taken(Builtin{:pow}()(a, T(1 / 3)))
     copysign(root - (root * root * root - a) / (3 * root * root), x)
 end
 @in_singles function Base.:^(x::T, y::T) where {T<:_Real32}

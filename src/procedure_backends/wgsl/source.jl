@@ -72,7 +72,7 @@ function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
         return S, Parts(S, Any[value])
     elseif shared
         _is_scalar(T) || _refuse("the input `", key, "` of the type `", T, "`")
-        T === Bool || return T, _uniform!(u, _plain(key), _scalar(T), "value", key)
+        T === Bool || return T, _uniform!(u, _plain(key), _scalar(T), "value", key, (T === Float32 ? ("Float32",) : ())...)
         # WGSL has no `bool` in a buffer.
         flag = Symbol("given_", length(u.before) + 1)
         push!(u.before, Assign(flag, _op(:!=, _uniform!(u, _plain(key), :i32, "value", key), 0)))
@@ -155,7 +155,8 @@ function _in_pairs!(code::Item, u::Uniforms)
     simplify!(code; in_place = false)
     low = Dict{Symbol,Symbol}()
     uniform!(name, type, origin...) = (symbol = _uniform!(u, name, type, origin...); code.types[symbol] = type; symbol)
-    for (name, (kind, key)) in [(n, o) for (n, o) in zip(u.names, u.origins) if first(o) == "value" && u.types[Symbol("u.", n)] === :f32]
+    # A `Float32` has no second part, whatever a page gives.
+    for (name, (kind, key)) in [(n, o) for (n, o) in zip(u.names, u.origins) if first(o) == "value" && length(o) == 2 && u.types[Symbol("u.", n)] === :f32]
         low[Symbol("u.", name)] = uniform!(string(name, "_low"), :f32, "value_low", key)
     end
     for region in (:inputs, :results, :storage)

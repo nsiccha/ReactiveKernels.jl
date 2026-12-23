@@ -69,7 +69,14 @@ end
     @test [(f.item, f.number != 0) for f in report.failures] == [(2, true), (3, true)]
     @test occursin("the way parts from that of 64 bits at `sqrt(0.9 - x * 3)`", report.failures[1].reason)
     @test occursin("fails in 64 bits too", report.failures[2].reason)
+    @test !any(r -> r.relative < 1e-5, report.results) && occursin("r: item 2 has none", sprint(show, MIME"text/plain"(), report))
     @test_throws DomainError wgsl_precision(root, (0.5,))
+    # Beside an odd multiple of pi / 4 the two may count another number of quarter turns.
+    wave = wp_method(:wave, (a, b, x) -> (a - b) * sin(x), [:a => Float64, :b => Float64, :x => Float64], Float64)
+    for pairs in (false, true), k in 1:2:59
+        a, b = pairs ? (1.1, 1.1 - 1e-11) : (1.0, 0.9999)
+        @test first(wp_steps(wgsl_precision(wave, (a, b, k * pi / 4); pairs), "r")) == "a - b"
+    end
     chosen = wgsl_precision(wp_method(:chosen, x -> x * 3 > 0.9 ? 1.0 : 2.0, [:x => Float64], Float64), [(0.3,)])
     @test wp_result(chosen, "r").relative > 0.4 && wp_steps(chosen, "r") == ["0.9 < x * 3"]
     # An input that is a result too stands in two places.

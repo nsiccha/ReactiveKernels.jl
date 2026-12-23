@@ -65,6 +65,66 @@ wq_ends(x) = (exp(x), expm1(x), exp2(x), log(abs(x)), log1p(abs(x)), sqrt(abs(x)
     end
 end
 
+# What one number of 32 bits cannot tell: each result is the rest beside such a number.
+wq_rests(x, y, n) = (ifelse(x > 0, 0.1, 0.3) - 0.1, copysign(0.1, x) - 0.1, atan(1e38 * abs(x) * 1e38) - pi / 2, x - Float32(x), Float64(isequal(-x, y)),
+    1 / abs(-(x - x)), Float64((n & 255) << (n & 3)), Float64((-n) >> (n & 3)), Float64(n) - 2147480000.0)
+wq_whole(x) = (Float64(trunc(Int, x)) - 2147480000.0, Float64(trunc(Int, -x)) + 2147480000.0, Float64(trunc(UInt32, x)) - 16777000.0)
+wq_small(x) = (exp(x), log(x), sin(x), atan(x), x^1.5f0, cbrt(x), tanh(x) / 3)
+@testset "wgsl_source in pairs: choices, whole numbers, Float32" begin
+    cases = [
+        wq_method(:rests, wq_rests, [:x => Float64, :y => Float64, :n => Int], NTuple{9,Float64}) =>
+            (; x = [0.7, -0.7, 0.1, 123.456], y = [-0.7, 0.7, 0.2, -123.456], n = [1, 2, 7, 2147483647]),
+        wq_method(:whole, wq_whole, [:x => Float64], NTuple{3,Float64}) => (; x = [2.9999999999, 16777217.0, 2147483582.5, 2147483584.0, 2147483646.9, 2147483647.0]),
+        wq_method(:small, wq_small, [:x => Float32], NTuple{7,Float32}) => (; x = Float32[0.1, 1.3, 7, 33.3, 80, 88]),
+    ]
+    for (p, inputs) in cases
+        source = wgsl_source(p, map(first, Tuple(inputs))...; pairs = true)
+        rk_wgsl_available(source) || continue
+        n = length(first(inputs))
+        got = rk_wgsl_evaluate(source, inputs, n)
+        @test all(iszero, got["failures"])
+        want = [Procedures.interpret(p, map(x -> x[i], Tuple(inputs))...) for i in 1:n]
+        # A `Float32` that a page gives as an ordinary number has 32 bits all the same.
+        @test [(i, k) for i in 1:n for k in eachindex(want[i]) if !(got["r.$(k - 1)"][i] == want[i][k] || isapprox(got["r.$(k - 1)"][i], want[i][k]; rtol = 1.3e-7))] == []
+    end
+end
+
+@testset "wgsl_source in pairs: a shared Float32 is one number" begin
+    shader(T) = wgsl_source(wq_method(:scaled, (x, y) -> x * y, [:x => T, :y => Float64], Float64), one(T), 1.0; shared = (:x,), pairs = true).shader
+    @test occursin("in_x_low", shader(Float64)) && !occursin("in_x_low", shader(Float32))
+    # Nothing in the arithmetic loops or branches.
+    @test !any(occursin(string(word, " ("), split(shader(Float64), "fn item(")[1]) for word in ("loop", "if", "switch"))
+end
+
+# The functions of pairs are Julia functions too, so this needs no browser.
+@testset "wgsl_precision in pairs: the digits of each function" begin
+    pairs = ReactiveKernels.ProceduresWGSL
+    number = pairs.Pair32
+    exact(x) = big(x.high) + big(x.low)
+    off(x, y) = Float64(abs(exact(x) - y) / abs(y))
+    for k in 1:500
+        a, b = [ldexp(sin(1.3k + j), 7k * (j + 1) % 61 - 30) for j in (0, 1)]
+        x, y = number(a), number(b)
+        @test max(off(pairs.pair_add(x, y), exact(x) + exact(y)), off(pairs.pair_multiply(x, y), exact(x) * exact(y)),
+            off(pairs.pair_divide(x, y), exact(x) / exact(y)), off(pairs.pair_root(pairs.pair_size(x), sqrt(abs(x.high))), sqrt(abs(exact(x))))) < 2.0^-44
+    end
+    for n in Int32[0, 1, -1, 65535, -65536, 16777217, 2147483582, 2147483583, 2147483584, typemax(Int32), typemin(Int32), typemin(Int32) + 1]
+        @test pairs.pair_to_whole(pairs.pair_of_whole(n)) === n
+    end
+    @test [pairs.pair_to_unsigned(number(x)) for x in (2.9999999999, 16777217.0, 4294967295.0, 0.0)] == [2, 16777217, 4294967295, 0]
+    @test pairs.pair_size(number(-0.0)) === number(0.0) && exact(pairs.pair_size(number(-0.1))) == -exact(number(-0.1))
+    for name in keys(WQ_FUNCTIONS)
+        functions = getfield(WQ_FUNCTIONS, name)
+        T = NTuple{length(functions),Float64}
+        far = let name = Val(name)
+            (x, y, want) -> wq_distances(name, x, y, want)
+        end
+        items = [(x, y, map(f -> Float64(f(big(x), big(y))), functions)) for (x, y) in ((30 * abs(sin(1.7k)) + 0.01, 3 * abs(sin(2.3k + 1)) + 0.05) for k in 1:50)]
+        report = wgsl_precision(wq_method(:far, far, [:x => Float64, :y => Float64, :want => T], T), items; pairs = true)
+        @test isempty(report.failures) && maximum(r -> r.absolute, report.results) < 2e-13
+    end
+end
+
 # A literal that one way chooses still has all its digits, and so has a sum in a loop.
 function wq_kept(x, n)
     step = x > 0 ? 0.1 : 0.2

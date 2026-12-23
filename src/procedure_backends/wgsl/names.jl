@@ -67,7 +67,7 @@ end
 # of the code that ReactiveKernels generates.
 function _author_line(origins)
     k = findfirst(origins) do o
-        (isabspath(o.file) || startswith(o.file, "REPL[")) && !startswith(o.file, dirname(dirname(dirname(@__DIR__)))) &&
+        (isabspath(o.file) || startswith(o.file, "REPL[")) && !startswith(o.file, joinpath(dirname(dirname(dirname(@__DIR__))), "")) &&
             !startswith(o.file, Sys.STDLIB) && !occursin("RuntimeGeneratedFunctions", o.file)
     end
     k === nothing ? nothing : origins[k]
@@ -102,6 +102,7 @@ function _named(names::Names, x::Expr, within, depth)
     op === :counter && return _UNNAMED
     inner(y) = _named(names, y, within, depth - 1)
     op in (:to, :bits) && return inner(a[2])
+    op in (:kept, :taken, :single, :paired) && return inner(a[1])
     op === :select && return Expr(:call, :ifelse, inner(a[3]), inner(a[2]), inner(a[1]))
     Expr(:call, get(_WRITTEN, op, op), map(inner, a)...)
 end

@@ -64,6 +64,8 @@ _high(::typeof(^), x::Float64, y::Float64) = x < 0 ? NaN : x^y
 _high(::typeof(log), x::Float64) = x < 0 ? NaN : log(x)
 _high(::typeof(log2), x::Float64) = x < 0 ? NaN : log2(x)
 _high(::typeof(sqrt), x::Float64) = x < 0 ? NaN : sqrt(x)
+# Of a power out of range, which a device gets wrong and the functions then leave aside.
+_low(::typeof(pair_power), x::Pair32, n::Float32) = (f = exp2(floor(n / 2)); g = exp2(n - floor(n / 2)); Pair32(x.high * f * g, x.low * f * g))
 for (f, g) in (:pair_add => +, :pair_multiply => *, :pair_scale => *, :pair_divide => /, :pair_root => sqrt, :pair_floor => floor, :pair_ceil => ceil,
                :pair_trunc => trunc, :pair_round => round, :pair_less => <, :pair_at_most => <=, :pair_equal => ==)
     @eval _high(::typeof($f), x::Vararg{Float64,N}) where {N} = _high($g, x...)
@@ -110,6 +112,7 @@ end
 _negative(x::Twin) = Twin(-x.low, -x.high, x.step, x.lost)
 _negative(x) = -x
 _negative(x::Double) = Twin(pair_negate(x.low), -x.high, x.step, x.lost)
+_agreed(x::Twin) = Twin(x.low, Float64(x.low))
 _size_of(x::Single) = Twin(abs(x.low), abs(x.high), x.step, x.lost)
 _size_of(x::Double) = Twin(pair_size(x.low), abs(x.high), x.step, x.lost)
 _size_of(x) = abs(x)
@@ -126,7 +129,7 @@ _number_of(::Type{T}, x::Union{Bool,Int32,UInt32}) where {T<:Twin} = T(x)
 _number_of(::Type{T}, x::T) where {T<:Twin} = x
 
 const _TWINS = Dict{Symbol,Type}(:f32 => Single, :pair => Double, :i32 => Int32, :u32 => UInt32, :bool => Bool)
-const _FUNCTIONS = Dict{Symbol,Any}(:+ => +, :- => -, :* => *, :/ => /, :exp => exp, :exp2 => exp2, :log => log, :log2 => log2, :pow => ^,
+const _FUNCTIONS = Dict{Symbol,Any}(:+ => +, :- => -, :* => *, :/ => /, :exp => exp, :exp2 => exp2, :log => log, :log2 => log2, :pow => ^, :atan => atan,
     :sqrt => sqrt, :floor => floor, :ceil => ceil, :trunc => trunc, :round => round, :fma => muladd)
 const _WHOLE = Dict{Symbol,Any}(:+ => +, :- => -, :* => *, :/ => div, :% => rem, :& => &, :| => |, :^ => xor, :~ => ~,
     :shl_int => <<, :lshr_int => >>>, :ashr_int => >>, :countTrailingZeros => trailing_zeros,
@@ -194,7 +197,7 @@ function _twin(p::TwinPrinter, target, x::Expr, type)
         same = get(_PAIR_PARTS, op, nothing)
         same === nothing || return _called(same, values...)
         op === :pair_of_whole && return _called(_number_of, Double, values...)
-        op === :pair_to_whole && return _called(whole!, :ledger, _step!(p, target, x), Int32, values...)
+        op in (:pair_to_whole, :pair_to_unsigned) && return _called(whole!, :ledger, _step!(p, target, x), op === :pair_to_whole ? Int32 : UInt32, values...)
         f, _, result = _PAIR_FUNCTIONS[op]
         return _called(result === :bool ? asked! : step!, :ledger, _step!(p, target, x), f, values...)
     end
@@ -205,6 +208,7 @@ function _twin(p::TwinPrinter, target, x::Expr, type)
     op === :neg && return _called(_negative, values...)
     op === :abs && return _called(_size_of, values...)
     op === :kept && return only(values)
+    op === :taken && return _called(_agreed, only(values))
     if haskey(_QUESTIONS, op)
         return t === :f32 ? _called(asked!, :ledger, _step!(p, target, x), _QUESTIONS[op], values...) : _called(_QUESTIONS[op], values...)
     elseif t === :f32 && haskey(_FUNCTIONS, op)
