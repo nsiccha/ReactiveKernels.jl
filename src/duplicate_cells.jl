@@ -539,13 +539,13 @@ Base.@nospecializeinfer function _cell_group_recipe(
     length(inner.have) == length(recipe.inputs) || return nothing
     length(inner.want) == 1 || return nothing
     _plate_cell_ops_length(op) == length(inner.recipes) || return nothing
-    any(r -> r.effectful, inner.recipes) && return nothing
+    _any_of(r -> r.effectful, inner.recipes) && return nothing
 
     # Only the plate's total reads its cells.
     pointwise = only(recipe.outputs)
     pid = canon_id(g, pointwise.id)
-    any(w -> canon_id(g, w.id) == pid, want) && return nothing
-    consumers = [r for r in pending if any(v -> canon_id(g, v.id) == pid, r.inputs)]
+    _any_of(w -> canon_id(g, w.id) == pid, want) && return nothing
+    consumers = [r for r in pending if _any_of(v -> canon_id(g, v.id) == pid, r.inputs)]
     length(consumers) == 1 || return nothing
     total = only(consumers)
     fold = _plate_fold_description(total)
@@ -590,7 +590,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
             continue
         end
         valtype(outer) <: Number && continue
-        at = findlast(q -> any(v -> canon_id(g, v.id) == cid, q.outputs), recipes)
+        at = findlast(q -> _any_of(v -> canon_id(g, v.id) == cid, q.outputs), recipes)
         if at !== nothing && _cell_group_gather(recipes[at])
             q = recipes[at]
             indices = get(known, canon_id(g, q.inputs[2].id), nothing)
@@ -610,7 +610,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
         # error. An indexed gather has its own vector traversal, and so has
         # a row-wise producer over bound vectors.
         isempty(gathers) && isempty(sources.leaves) && isempty(op.axis_checks) || return nothing
-        all(columns) do column
+        _all_of(columns) do column
             id = canon_id(g, recipe.inputs[first(column)].id)
             axes(known[id]) == linear_axes
         end || return nothing
@@ -623,15 +623,15 @@ Base.@nospecializeinfer function _cell_group_recipe(
     n == 0 && return nothing
     # A bound singleton broadcasts to every cell: it is shared, not a column.
     filter!(c -> !(length(last(c)) == 1 && n != 1), columns)
-    all(c -> length(last(c)) == n, columns) || return nothing
-    all(q -> length(index_data(last(q))) == n, gathers) || return nothing
-    all(v -> length(bound_data(v)) == n, sources.leaves) || return nothing
+    _all_of(c -> length(last(c)) == n, columns) || return nothing
+    _all_of(q -> length(index_data(last(q))) == n, gathers) || return nothing
+    _all_of(v -> length(bound_data(v)) == n, sources.leaves) || return nothing
 
     # Rows differ in their gather indices and in the bound vectors the cell
     # reads; a bound vector it does not read only sets the domain.
     read = Set{ValueId}(canon_id(inner.graph, v.id) for v in inner.want)
     for r in Iterators.reverse(inner.recipes)
-        any(v -> canon_id(inner.graph, v.id) in read, r.outputs) &&
+        _any_of(v -> canon_id(inner.graph, v.id) in read, r.outputs) &&
             union!(read, (canon_id(inner.graph, v.id) for v in r.inputs))
     end
     reads(index) = canon_id(inner.graph, inner.have[index].id) in read
@@ -650,7 +650,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     # A plate whose gathers already have runs needs more copies to pay
     # (`_cell_weight_over_runs_pays`): on 12,573 Radon rows with 8,311
     # distinct ones, weighting plus runs cost 9 to 14% in the density.
-    original_runs = any(gathers) do (_, q)
+    original_runs = _any_of(gathers) do (_, q)
         q.op === _readonly_gather_runs && known[canon_id(g, q.inputs[3].id)][4]
     end
     if weighted && original_runs && !_cell_weight_over_runs_pays(n, length(lanes))
@@ -727,7 +727,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     end
     if runs !== nothing
         starts = schedule.starts
-        add_constant!(runs, _index_run_data(starts, [(@view starts[2:end]) .- 1; length(lanes)], length(lanes)))
+        add_constant!(runs, _index_run_data(starts, push!(starts[2:end] .- 1, length(lanes)), length(lanes)))
     end
     emitted = Set{ValueId}()
     stale = Set{ValueId}()

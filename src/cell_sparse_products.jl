@@ -103,7 +103,7 @@ function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set
     factors = Dict{ValueId,Any}()
     for r in p.recipes
         r.op isa _BoundConstant && length(r.outputs) == 1 &&
-            _cell_sparse_type(typeof(r.op.value)) &&
+            _runtime_call(_cell_sparse_type, typeof(r.op.value))::Bool &&
             (factors[cidof(only(r.outputs))] = r.op.value)
     end
     isempty(factors) && return p
@@ -116,8 +116,8 @@ function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set
         j = findfirst(==(:factor), f.roles)
         j !== nothing && j != f.operand && haskey(factors, cidof(r.inputs[j])) || return nothing
         T = get(types, cidof(r.inputs[f.operand]), Any)
-        T <: AbstractVecOrMat && !_cell_sparse_type(T) || return nothing
-        _cell_sparse_rows(factors[cidof(r.inputs[j])]) === nothing && return nothing
+        T <: AbstractVecOrMat && !(_runtime_call(_cell_sparse_type, T)::Bool) || return nothing
+        _runtime_call(_cell_sparse_rows, factors[cidof(r.inputs[j])]) === nothing && return nothing
         (j, r.inputs[f.operand])
     end
     any(r -> product(r) !== nothing, p.recipes) || return p
@@ -134,7 +134,7 @@ function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set
         end
         j, operand = found
         factor = cidof(r.inputs[j])
-        rows = get!(() -> _cell_sparse_rows(factors[factor]), indexed, factor)
+        rows = get!(() -> _runtime_call(_cell_sparse_rows, factors[factor]), indexed, factor)
         i = value!(g, Symbol(r.inputs[j].name, :_stored_rows), typeof(rows))
         push!(recipes, Recipe(next_id, (), (i,), _BoundConstant(rows), 0.0, nothing, false, rows))
         next_id -= 1

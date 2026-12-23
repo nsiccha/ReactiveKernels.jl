@@ -149,6 +149,16 @@ _slice(x, idx) = x[idx]
 """`f(args...)`, dispatched at run time."""
 _runtime_call(f, args...) = Base.inferencebarrier(f)(args...)
 
+"""`Base.code_typed_by_type`, dispatched at run time: it strips line numbers
+with a `resize!` that SparseArrays extends."""
+_code_typed_by_type(@nospecialize(signature); kwargs...) =
+    Base.inferencebarrier(Base.code_typed_by_type)(signature; kwargs...)::Vector{Any}
+
+"""`x` as a struct field of type `T`, converted at run time and only when it
+has another type. A default constructor called with values inference cannot
+type calls `convert(T, ::Any)`, which other packages extend for their types."""
+_field(::Type{T}, x) where {T} = x isa T ? x : _runtime_call(convert, T, x)::T
+
 """`map(f, xs...)`, dispatched at run time."""
 _runtime_map(f, xs...) = Base.inferencebarrier(map)(f, xs...)
 _runtime_map(f, xs::Union{Array,AbstractRange,Base.Iterators.Zip,Base.Iterators.Enumerate}) =

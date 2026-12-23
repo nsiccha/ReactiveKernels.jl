@@ -5,7 +5,26 @@
 # compiled this package code once, and Julia serializes that compilation
 # across threads. The workload authors, prepares and calls a small kernel
 # with an authored plate, the shape generated programs use, and authored
-# `for`/`while` loops.
+# `for`/`while` loops, binds data to a second one, and prints and runs a method.
+
+# A regression with group effects over bound data, for the preparations that
+# start from data. The MutatingFunctions extension prepares it further.
+const _PRECOMPILE_REGRESSION = :(_precompile_regression(
+        coefficients::Vector{Float64}, effects::Vector{Float64}, scale::Float64,
+        design::Matrix{Float64}, group::Vector{Int}, observed::Vector{Float64}) = begin
+    location = design * coefficients .+ effects[group]
+    pointwise = plate(location, observed, scale) do mu, y, sigma
+        z = (y - mu) / sigma
+        term::Float64 = -0.5 * z * z - log(sigma)
+        term
+    end
+    prior::Float64 = -0.5 * sum(abs2, effects) - scale
+    total::Float64 = sum(pointwise) + prior
+    return total
+end)
+_precompile_regression_data() =
+    (; design = [1.0 0.5; 1.0 -0.5; 1.0 1.5], group = [1, 2, 1], observed = [0.2, -0.3, 0.9])
+
 function _precompile_procedure(kernel)
     P = Procedures
     forces = KernelCallee(kernel; have = (:q, :s), want = (:energy, :force))
@@ -56,6 +75,9 @@ end
         workload_spec = _kernel_eval_definition(@__MODULE__, workload_definition)
         workload_kernel = Base.invokelatest(prepare, workload_spec)
         Base.invokelatest(workload_kernel, [1.0, 2.0], 0.5, 2.0)
+        bound_spec = _kernel_eval_definition(@__MODULE__, _PRECOMPILE_REGRESSION)
+        bound_kernel = Base.invokelatest(prepare, bound_spec; bound = _precompile_regression_data())
+        Base.invokelatest(bound_kernel, [0.1, 0.2], [0.3, -0.1], 1.5)
 
         # A method in the structured form, from its kernel to its printed Julia.
         workload_forces = _kernel_eval_definition(@__MODULE__, :(_precompile_forces(

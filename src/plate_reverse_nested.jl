@@ -11,7 +11,7 @@ function _pr_additive_groups(body, totals, terminal, assignments)
         node.head === :local || return
         for arg in node.args
             Meta.isexpr(arg, :(::), 2) && arg.args[1] isa Symbol &&
-                (declared[arg.args[1]] = arg.args[2])
+                (declared[arg.args[1]::Symbol] = arg.args[2])
         end
     end
     covered = Set{Symbol}()
@@ -25,7 +25,7 @@ function _pr_additive_groups(body, totals, terminal, assignments)
         add = last(xs)
         Meta.isexpr(add, :(=), 2) || return
         outer, rhs = add.args
-        outer in terminal && _index_run_call(rhs, GlobalRef(@__MODULE__, :_plate_total_add), 2) &&
+        _symbol_in(outer, terminal) && _index_run_call(rhs, GlobalRef(@__MODULE__, :_plate_total_add), 2) &&
             rhs.args[2] === outer || return
         result = rhs.args[3]
         k = length(xs) - 1
@@ -34,10 +34,10 @@ function _pr_additive_groups(body, totals, terminal, assignments)
             Meta.isexpr(s, :(=), 2) && s.args[1] === result && result isa Symbol &&
                 get(reads, result, 0) == 1 || return
             rhs = s.args[2]
-            if haskey(declared, result)
+            if _symbol_haskey(declared, result)
                 # Typed assignment can call convert. Only a raw value already
                 # asserted to that type is an identity on this path.
-                Meta.isexpr(rhs, :(::), 2) && rhs.args[2] === declared[result] || return
+                Meta.isexpr(rhs, :(::), 2) && rhs.args[2] === declared[result::Symbol] || return
                 rhs = rhs.args[1]
             end
             result = rhs
@@ -45,7 +45,7 @@ function _pr_additive_groups(body, totals, terminal, assignments)
             k -= 1
         end
         inner = _pr_finished_total(result)
-        inner in intermediate && !(inner in covered) || return
+        _symbol_in(inner, intermediate) && !_symbol_in(inner, covered) || return
         prefix = xs[1:k-1]
         # One reset per group, no external uses or updates, and only the
         # accumulator operand of each addition and this final value read.
@@ -58,14 +58,14 @@ function _pr_additive_groups(body, totals, terminal, assignments)
         additions = [v for v in updates if
             _index_run_call(v, GlobalRef(@__MODULE__, :_plate_total_add), 2) && v.args[2] === inner]
         isempty(additions) && return
-        length(updates) == length(additions) + 1 && get(reads, inner, 0) == length(additions) + 1 || return
+        length(updates) == length(additions) + 1 && _symbol_get(reads, inner, 0) == length(additions) + 1 || return
         after = _pr_assignments!(Pair{Symbol,Any}[], Expr(:block, prefix[only(seed)+1:end]...))
         count(p -> first(p) === inner, after) == length(additions) || return
         scope = Expr(:block, prefix...)
-        haskey(_rw_reads!(Dict{Symbol,Int}(), scope), outer) && return
+        _symbol_haskey(_rw_reads!(Dict{Symbol,Int}(), scope), outer) && return
         locals = sort!(collect(_program_bound!(Set{Symbol}(), scope)))
         groups[loop] = _PRAdditiveGroup(prefix, xs[k:end], plate.index, locals)
-        push!(covered, inner)
+        push!(covered, inner::Symbol)
     end
     covered == intermediate || _pr_fail("an intermediate plate total needs a propagated adjoint")
     groups, declared
@@ -122,7 +122,7 @@ function _pr_group_shadows!(reads, groups, params, active, prepared, mod, values
     for group in Base.values(groups), s in group.prefix
         Meta.isexpr(s, :(=), 2) || continue
         name, rhs = s.args
-        name in active && rhs isa Expr || continue
+        _symbol_in(name, active) && rhs isa Expr || continue
         source = Meta.isexpr(rhs, :let, 2) ? _rw_peel_let(rhs, x -> x isa Symbol) : rhs
         isgather = Meta.isexpr(source, :call, 3) &&
             _pr_call_function(source.args[1], mod, values) === _cell_array_gather
@@ -130,13 +130,13 @@ function _pr_group_shadows!(reads, groups, params, active, prepared, mod, values
         parent, indices = source.args[end-1:end]
         parent isa Symbol && parent in params && indices isa Symbol && !(indices in active) ||
             _pr_fail("a group gather needs a parameter and data indices")
-        declaration = get(declared, name, Any)
+        declaration = _symbol_get(declared, name, Any)
         declaration isa Type || _pr_fail("a group read has a dynamic type declaration")
         # Select the projection rule at dispatch for the actual source and
         # index types. A user-defined indexed operation can have a different
         # pullback even if it returns an ordinary vector.
         rows = indices
-        if !(rows in params)
+        if !(_symbol_in(rows, params))
             definition = findfirst(group.prefix) do stmt
                 Meta.isexpr(stmt, :(=), 2) && stmt.args[1] === indices
             end
@@ -146,13 +146,13 @@ function _pr_group_shadows!(reads, groups, params, active, prepared, mod, values
             read = parts === nothing ? expr : parts[2]
             _index_run_read(read) && read.args[3] === group.index ||
                 _pr_fail("unresolved group index projection")
-            rows = get(prepared, read.args[2], nothing)
-            rows in params || _pr_fail("unknown group index operand")
+            rows = _symbol_get(prepared, read.args[2], nothing)
+            _symbol_in(rows, params) || _pr_fail("unknown group index operand")
         end
-        batched = name in Base.values(prepared)
-        push!(projections, _PRGroupProjection{declaration}(findfirst(==(parent), params),
-            findfirst(==(rows), params), rows !== indices, batched, !(parent in Base.values(prepared))))
-        push!(sources, parent)
+        batched = _any_of(p -> p === name, Base.values(prepared))
+        push!(projections, _PRGroupProjection{declaration}(findfirst(p -> p === parent, params),
+            findfirst(p -> p === rows, params), rows !== indices, batched, !_any_of(p -> p === parent, Base.values(prepared))))
+        push!(sources, parent::Symbol)
         reads[rhs] = nothing
         shadow = Symbol(parent, :_shadow)
         if batched

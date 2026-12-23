@@ -48,7 +48,7 @@ function _footprint_access(r::Recipe; typed::Bool = true, checked::Bool = false)
             return nothing
         end
     end
-    alias = _footprint_checked_alias(f)
+    alias = _runtime_call(_footprint_checked_alias, f)::Int
     kind = f === Base.view ? :view : f === Base.getindex ? :read :
            alias > 0 ? :alias : nothing
     kind === nothing && return nothing
@@ -170,7 +170,7 @@ end
 Base.@nospecializeinfer function _footprint_unused(@nospecialize(f), types, position,
                                                   seen = Set{Method}())
     f isa Function && !(f isa Core.Builtin) || return false
-    any(T -> !(T isa Type) || T === Union{}, types) && return false
+    _any_of(T -> !(T isa Type) || T === Union{}, types) && return false
     signature = Tuple{typeof(f), types...}
     world = Base.get_world_counter()
     matches = Base._methods_by_ftype(signature, 1, world)
@@ -180,7 +180,7 @@ Base.@nospecializeinfer function _footprint_unused(@nospecialize(f), types, posi
         Base.hasgenerator(method) || !isdefined(method, :source) || method.source === nothing) &&
         return false
     push!(seen, method)
-    entries = Base.code_typed_by_type(signature; optimize = false, world)
+    entries = _code_typed_by_type(signature; optimize = false, world)
     length(entries) == 1 && last(only(entries)) !== Union{} || return false
     code = first(only(entries))
     code isa Core.CodeInfo || return false
@@ -262,7 +262,7 @@ function _footprint_reshape_op(r, slot, types, cid)
     callee = first(stmt.args)
     at == 2 && (callee = callee === Core.SSAValue(1) ? first(code.code) : nothing)
     _pr_source_literal(callee) === Some(Base.reshape) &&
-        all(i -> stmt.args[i + 1] === Core.SlotNumber(i + 1), eachindex(call.args)) ||
+        _all_of(i -> stmt.args[i + 1] === Core.SlotNumber(i + 1), eachindex(call.args)) ||
         return nothing
     Base.reshape
 end
@@ -411,7 +411,7 @@ function _footprint_packed_reshapes(inner, root, types)
         end
     end
     isempty(reshapes) && return nothing
-    any(v -> cid(v) in blocks || cid(v) in matrices, inner.want) && return nothing
+    _any_of(v -> cid(v) in blocks || cid(v) in matrices, inner.want) && return nothing
     reshapes
 end
 

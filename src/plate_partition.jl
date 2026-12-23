@@ -108,7 +108,8 @@ end
 # The authored source of a recipe for a message: its source expression without
 # line numbers, else its operation's name.
 function _locality_source(r::Recipe)
-    r.source isa Expr && return string(Base.remove_linenums!(deepcopy(r.source)))
+    source = r.source
+    source isa Expr && return string(Base.remove_linenums!(deepcopy(source)::Expr))
     r.source isa Symbol && return string(r.source)
     string(_opname(r.op))
 end
@@ -324,7 +325,7 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
         # reads it whole does not get here: it is `:shared` (`whole_ok`).
         for (k, outputs) in dropped_entries
             any(o -> get(status_of, o, nothing) === :whole, outputs) && continue
-            entries[k] = merge(entries[k], (; reason = :unshaped))
+            entries[k] = _runtime_call(merge, entries[k], (; reason = :unshaped))
         end
     end
     entries
@@ -932,7 +933,8 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
         cid => Dict(1 => copy(entries)) for (cid, entries) in recording.records)
     guard = nothing
     record(group, cid, kind, expr) = push!(
-        get!(Entries, get!(Dict{Int,Entries}, reads, cid), group),
+        get!(() -> Tuple{Symbol,Any}[],
+             get!(() -> Dict{Int,Vector{Tuple{Symbol,Any}}}(), reads, cid), group),
         _footprint_guarded(guard, kind, expr))
     readers(cid) = haskey(reads, cid) ? sort!(collect(keys(reads[cid]))) : Int[]
     entries_for(cid, group) = Expr(:tuple,
@@ -1990,7 +1992,7 @@ _partition_has_loop(@nospecialize(x)) =
 # of its whole inactive base at the return boundary, before any row is read.
 _partition_keeps_inline(@nospecialize(f)) = f === :tuple || f === :getfield ||
     f === :(===) || f === :typeof || (f isa GlobalRef && f.mod === Core) ||
-    (f isa GlobalRef && isdefined(f.mod, f.name) && _cell_lazy_view(getglobal(f.mod, f.name))) ||
+    (f isa GlobalRef && isdefined(f.mod, f.name) && _runtime_call(_cell_lazy_view, getglobal(f.mod, f.name))::Bool) ||
     (f isa Expr && f.head === :. && f.args[1] === :Core)
 function _partition_separate_call(@nospecialize(x))
     x isa Expr || return x

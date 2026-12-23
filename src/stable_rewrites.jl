@@ -1052,7 +1052,7 @@ end
 # reverse stays finite in both tails). The rewritten call names `logistic`
 # (`_rw_ref`), whose helper methods compute the stable form without calling it.
 _rw_logistic(f) = f === LogExpFunctions.logistic ||
-    _metadata_function(f) === LogExpFunctions.logistic
+    _runtime_call(_metadata_function, f) === LogExpFunctions.logistic
 _rw_exp_or_logistic(f) = _rw_is_exp(f) || _rw_logistic(f)
 
 # `log(…)`.
@@ -2017,6 +2017,8 @@ struct _RwNamed
     statements::Vector{Any}
     names::Vector{Symbol}
     authored::Any
+    _RwNamed(statements, names, authored) =
+        new(_field(Vector{Any}, statements), _field(Vector{Symbol}, names), authored)
 end
 
 # The declared type of local `name` if it can round its value, or `nothing`.

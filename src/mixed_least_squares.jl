@@ -167,7 +167,7 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
         end
     end
     isempty(kept) && return _ls_mixed_unusable(n)
-    read = vcat(kept, k + 1)
+    read = push!(copy(kept), k + 1)
     residual = Matrix{Float64}(undef, n, length(read))
     max_column = 0.0
     for i in 1:n

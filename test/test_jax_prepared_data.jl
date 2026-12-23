@@ -61,6 +61,27 @@ for data in (prepared, plain, jax.device_put(prepared), jax.tree_util.tree_map(n
     assert np.isclose(value, expected, rtol=1e-12, atol=1e-12), (value, expected)
     assert np.isclose(grad, slope, rtol=1e-6), (grad, slope)
     np.testing.assert_allclose(jax.jit(jax.vmap(vg, in_axes=(0, None)))(jnp.array([0.3, 0.3]), data)[0], expected, rtol=1e-12)
+# A read inside a branch or a loop body belongs to that body's trace, also when it is
+# the first one: what follows reads the data again (snag `prepared-data-fi-11c6b209`).
+def branches(w, d):
+    w = jax.lax.cond(w > 0, lambda: w + 0.01 * rows.score(w, **d), lambda: w)
+    return jax.lax.cond(w < 9, lambda: w + rows.score(w, **d), lambda: w)
+def loop(w, d):
+    step = lambda s: (s[0] + 1, s[1] + 0.01 * rows.score(s[1], **d))
+    w = jax.lax.while_loop(lambda s: s[0] < 2, step, (0, w))[1]
+    return w + rows.score(w, **d)
+start = jnp.float64(0.3)
+unread = lambda: jax.tree_util.tree_map(np.asarray, prepared)
+for f in (branches, loop):
+    want = jax.jit(f)(start, plain)
+    np.testing.assert_allclose(jax.jit(f)(start, unread()), want, rtol=1e-12)
+    data = unread()
+    np.testing.assert_allclose(jax.jit(f).lower(start, data).compile()(start, data), want, rtol=1e-12)
+    np.testing.assert_allclose(jax.jit(jax.vmap(f, in_axes=(0, None)))(start[None], unread())[0], want, rtol=1e-12)
+# So does a read of device arrays that two jitted functions close over.
+held = jax.device_put(prepared)
+for scale in (1.0, 2.0):
+    np.testing.assert_allclose(jax.jit(lambda w: scale * rows.score(w, **held))(start), scale * expected, rtol=1e-12)
 # Values are the dict's, as read-only views of the packed arrays.
 for name in names:
     for a, b in zip(jax.tree_util.tree_leaves(prepared[name]), jax.tree_util.tree_leaves(plain[name])):

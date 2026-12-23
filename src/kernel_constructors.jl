@@ -822,8 +822,8 @@ _build_node!(flat, x::Expr) = _build_rebuild(x, _build_parts!(flat, _build_parts
 # `a[i...] = v` evaluates `v` before `a` and `i`.
 _build_index_assignment(@nospecialize(x)) = Meta.isexpr(x, :(=), 2) &&
     Meta.isexpr(x.args[1], :ref) && length(x.args[1].args) >= 1 &&
-    !any(a -> Meta.isexpr(a, (:parameters, :kw, :..., :(=))), x.args[1].args) &&
-    !any(_build_mentions_end, x.args[1].args[2:end])
+    !_any_of(a -> Meta.isexpr(a, (:parameters, :kw, :..., :(=))), x.args[1].args) &&
+    !_any_of(_build_mentions_end, x.args[1].args[2:end])
 
 function _build_index_assign!(flat, x)
     leaves = _build_parts!(flat, Any[x.args[2]; x.args[1].args])
