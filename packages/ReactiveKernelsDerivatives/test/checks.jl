@@ -76,6 +76,26 @@ else
     end
 end
 
+# A shader computes with 32 bits. The helpers run it in Chrome, on a device that
+# needs no graphics card.
+include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "2. the same kernel in WebGPU: $(d.name)" for d in D32
+    g = gradient_of(d)
+    source = wgsl_source(g, d.q, d.data...)
+    if rk_wgsl_available(source)
+        for args in points(d)
+            # One item, so a number is an array of one number.
+            inputs = NamedTuple{Tuple(g.have_names)}(map(x -> x isa Number ? [x] : x, args))
+            got = rk_wgsl_evaluate(source, inputs, 1)
+            @test all(iszero, got["failures"])
+            @test agree(d, (only(got["lp"]), got["q_bar"]), REFERENCE[(d.name, Float32)](args...))
+        end
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end
+
 # What is computed is added up, so that none of it can be left out.
 used(value::Number) = value
 used(both) = first(both) + sum(last(Tuple(both)))

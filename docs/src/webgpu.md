@@ -2,7 +2,7 @@
 
 `wgsl_source` prints a kernel as a WebGPU compute shader, so that a browser runs it on the viewer's graphics card for many subjects, draws or settings at once. You write the kernel as usual. ReactiveKernels generates the shader, in WGSL, and the JavaScript that runs it.
 
-It is for simulation: there are no gradients.
+It has no automatic differentiation of its own. The optional package `ReactiveKernelsDerivatives` writes the gradient of a kernel as another kernel, and `wgsl_source` prints that one like any other: `wgsl_source(gradient_kernel(density; active = :q), q, data)`.
 
 ## A kernel
 
@@ -70,4 +70,4 @@ With two compartments, seven doses and 481 times, a kernel in this form had a la
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, a function chosen by a number, whole numbers of 8 or 16 bits, the product of two matrices, text, and gradients. Loops, branches, comprehensions, broadcasts, reductions and the product of a matrix and a vector translate.
+The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, a function chosen by a number, whole numbers of 8 or 16 bits, the product of two matrices, text, and a gradient by automatic differentiation. Loops, branches, comprehensions, broadcasts, reductions and the product of a matrix and a vector translate.
