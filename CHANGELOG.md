@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Unreleased
+
+- The JavaScript module of `wgsl_source` suits a page that runs the same shader
+  again and again. `runner.keep(inputs)` names the inputs that stay on the device,
+  so a later run sends only what has changed. `run` takes three more options:
+  `results` names the results to read back, `signal` stops a run that a newer one
+  replaces, and `milliseconds` is the time that the device computes without a pause.
+  `runner.release()` gives the device's memory back.
+- A long run goes in portions of about 50 ms, so that no browser stops the shader and
+  the display goes on. Before, everything that fitted into one buffer ran at once.
+- `run` says when the device is lost, in an error named `DeviceLostError`.
+- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 10.4 ms
+  instead of 14.3 ms, and 3.4 ms when two numbers per subject are read back.
+  Callers of `run` need no change.
+
 ## 0.2.284
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
