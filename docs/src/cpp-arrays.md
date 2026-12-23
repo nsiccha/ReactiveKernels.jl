@@ -131,7 +131,8 @@ iteration's other temporary arrays. Every cell still runs in a runtime loop.
 
 `stack(rows)` and `stack(rows; dims=2)` place a vector of equally sized
 vectors into a matrix's columns; `stack(rows; dims=1)` places them in its
-rows. `dims` and all extents are runtime inputs. Empty inner vectors are
+rows. From 0.2.261 `rows` may be a generator, `stack(t.slope for t in terms)`.
+`dims` and all extents are runtime inputs. Empty inner vectors are
 valid. An empty outer collection, unequal inner lengths, or a dimension
 other than 1 or 2 returns status 1, corresponding to Julia's error.
 

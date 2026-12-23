@@ -40,6 +40,15 @@ end
         sum(a[:, 1]) + 3.0 * a[1, end]
     end
 end
+# A generator is collected first: vectors that a record holds, one per element.
+@kernel nested_stack_generator(q::Vector{Float64}, n::Int64, d::Int64) = begin
+    result = begin
+        cells = [(; scale = 1.0 * i, row = q .* i) for i in 1:n]
+        a = stack((c.row for c in cells); dims=d)
+        sum(a[:, 1]) + 3.0 * a[1, end] + sum(c.scale for c in cells) +
+            sum(stack(q .+ i for i in 1:n)[:, end])
+    end
+end
 @kernel nested_ragged(n::Int64) = begin
     rows = plate(1:n) do i
         return fill(Float64(i), i)
@@ -150,6 +159,7 @@ const ENTRIES = ((:nested_packed, nested_packed, (:q,)),
     (:nested_at, nested_at, (:q, :i, :j)),
     (:nested_write, nested_write, (:q, :j)),
     (:nested_stack, nested_stack, (:q, :n, :d)),
+    (:nested_stack_generator, nested_stack_generator, (:q, :n, :d)),
     (:nested_ragged, nested_ragged, (:n,)),
     (:nested_empty_width, nested_empty_width, (:n,)),
     (:nested_inactive, nested_inactive, (:q, :n)),
@@ -229,6 +239,9 @@ const ENTRIES = ((:nested_packed, nested_packed, (:q,)),
                         @test call_qnd(:nested_stack, q, n, d) == 0
                         @test out[] ≈ prepare(nested_stack; want=:result)(q, n, d)
                     end
+                    @test call_qnd(:nested_stack_generator, q, 3, 1) == 0
+                    @test out[] ≈ prepare(nested_stack_generator; want=:result)(q, 3, 1)
+                    @test call_qnd(:nested_stack_generator, q, 0, 1) != 0
                     @test call_qnd(:nested_stack, q, 0, 1) != 0
                     @test call_qnd(:nested_stack, q, 1, 3) != 0
                 end

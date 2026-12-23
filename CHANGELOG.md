@@ -47,6 +47,7 @@ are recorded in the git history only.
   comprehension, a generator or `map(e -> …, x)` makes to a local around it, as
   in `[(a[1] += e; e) for e in x]`. It now refuses it and names the local, as it
   did for a function with a name. Write such a kernel as a loop.
+- C++ takes `stack` of a generator, `stack(t.slope for t in terms)`.
 - `KernelSpec(procedure)` of a method that replaces a slice of an input copies
   the input first, so `cpp_source` and `cpp_entry` take the method. They
   refused it as a write to a borrowed input.

@@ -2294,6 +2294,9 @@ function _cpp_expr(ctx, ex)
             return _cpp_generator_sum(ctx, ex.args[generator], initial)
         end
         f === Tuple && generator == 2 && length(ex.args) == 2 && return _cpp_tuple_generator(ctx, ex.args[2])
+        # `stack(f(x) for x in xs)` collects its elements first, as Julia does.
+        f === stack && generator !== nothing && return _cpp_expr(ctx, Expr(:call,
+            (k == generator ? Expr(:comprehension, x) : x for (k, x) in enumerate(ex.args))...))
         if f in (string, join) && length(ex.args) > 2 && !any(x -> Meta.isexpr(x, (:parameters, :kw, :...)), ex.args)
             # `string(a, b)` is what `"$a$b"` lowers to.
             f === string && return _cpp_interpolation(ctx, ex.args[2:end])
