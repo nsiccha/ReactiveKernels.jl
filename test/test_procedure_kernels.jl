@@ -129,8 +129,6 @@ end
     @test occursin("int trajectory", RK.cpp_source(spec; want = :result, runtime = :portable, name = :trajectory))
 end
 
-end
-
 @kernel single_scale(x::Float32) = begin
     y = 2x
     big = x > 1
@@ -150,4 +148,6 @@ end
         body = [Call((:y, :big), Mapped(KernelCallee(single_scale; want = (:y, :big)); mapped = (true,)), :xs)])
     @test interpret(mapped, Float32[0.5, 2.0]) == (Float32[1.0, 4.0], [false, true])
     @test prepare(KernelSpec(mapped); want = (:y, :big))(Float32[0.5, 2.0]) == (Float32[1.0, 4.0], [false, true])
+end
+
 end
