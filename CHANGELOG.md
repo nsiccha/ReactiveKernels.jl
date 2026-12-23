@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.265
+## 0.2.266
 
 - **Breaking:** the declared return type of a method in a kernel converts its
   result, as in Julia. With `moved::Float32`, `state()::Float64 = moved`
@@ -38,6 +38,16 @@ are recorded in the git history only.
 - Documentation: `flatppl_source` reads arrays in a branch and translates
   `rk_try_cholesky_lower` and `rk_try_triangular_solve`. Two statements said
   that it does not.
+
+## 0.2.265
+
+- A sum of `normal(m, s).logpdf(y)` cells whose scale varies by row, such as
+  `sigma .* w`, binds its least-squares statistics again when a cell calls the
+  distribution in a branch, as in `s > 0 ? normal(m, s).logpdf(y) : -Inf`.
+  Since 0.2.261 such a binding ran every row on each call. Values were right.
+- Those statistics follow an assignment in a `let` to a name around it:
+  `c = 1.0; let; c = 2.0; end` leaves `c` at 2. The fitted sum used 1, and so
+  gave a wrong value.
 
 ## 0.2.264
 
