@@ -445,8 +445,8 @@ end
     joined::Vector{Float64} = reduce(vcat, cells)
 end
 @kernel wgsl_lists(x::Vector{Float64}, rows::Vector{Vector{Int64}}, r::@NamedTuple{w::Vector{Vector{Float64}}, scale::Float64}) = begin
-    cells = [[x[i] * r.scale + k for (k, i) in enumerate(row)] for row in rows]
-    joined = reduce(vcat, cells)
+    cells::Vector{Vector{Float64}} = [[x[i] * r.scale + k for (k, i) in enumerate(row)] for row in rows]
+    joined::Vector{Float64} = reduce(vcat, cells)
     weighted = sum(sum, r.w) + sum(length.(r.w)) + length(rows)
     ends = [isempty(v) ? -1.0 : v[end] for v in r.w]
     longest = maximum(length, rows)
@@ -456,7 +456,9 @@ end
     xs = [x .+ i for i in 1:items]
     given = reduce(vcat, xs)
     lists = ([[1, 2], [3, 4]], [[1, 2, 4], Int[], [3]], [[2]], Vector{Int}[])
-    shared, own = [wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]; shared) for shared in ((:rows,), ())]
+    # Longer lists than in the example need more storage than it.
+    storage = [Float64 => 12, Int => 12, Bool => 0]
+    shared, own = [wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]; shared, storage) for shared in ((:rows,), ())]
     # No number and no length of the example stands in the shader.
     @test wgsl_source(wgsl_ragged, x, [[1, 2, 3], Int[], [4]]; shared = (:rows,)).shader == shared.shader
     cells = wgsl_source(wgsl_cells, x, 3; shared = (:n,), want = :joined)
@@ -480,6 +482,9 @@ end
         got = rk_wgsl_evaluate(own, (; x = given, rows = rows_of), items; sizes = "{ total: [2] }")
         @test all(iszero, got["failures"])
         @test got["total"] ≈ reduce(vcat, map(kernel, xs, rows_of)) rtol = 1e-6
+        # With the storage of the example, the items fail that need more.
+        got = rk_wgsl_evaluate(wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]), (; x = given, rows = rows_of), items; sizes = "{ total: [2] }")
+        @test got["failures"] == [-1, -1, 0]
         # A position outside of the vector, and another number of rows than the result has.
         got = rk_wgsl_evaluate(own, (; x = given, rows = [[[4], [1]], [[5], [1]], [[1]]]), items; sizes = "{ total: [2] }")
         @test iszero.(got["failures"]) == [true, false, false]

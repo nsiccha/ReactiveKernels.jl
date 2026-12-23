@@ -102,13 +102,25 @@ end
 @inline no_entries(arena::Arena, ::Type{Vector{T}}, ::Val{1}) where {T<:Number} =
     ArrayList(no_entries(arena, T, Val(1)), no_entries(arena, Int, Val(1)), 0, 0)
 
-# In the order of the list, as over the numbers of an array.
-@inline Base.mapreduce(f, op, l::ArrayList; init = nothing) = _reduce(f, op, l, init)
-@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, l::ArrayList{V}, ::Nothing) where {V} =
-    _fold(f, op, l, _neutral(op, Base.promote_op(f, V)), 1)
-@inline function _reduce(f, op, l::ArrayList, ::Nothing)
+# In the order of the list. `sum(sum, list)` calls `sum` for a vector within that for the
+# list. Julia gives up on the types where a method comes back to itself like that, so
+# those for a list share none with those for a vector.
+@inline Base.mapreduce(f, op, l::ArrayList; init = nothing) = _over_vectors(f, op, l, init)
+@inline Base.sum(f, l::ArrayList; init = nothing) = _over_vectors(f, Base.add_sum, l, init)
+@inline Base.prod(f, l::ArrayList; init = nothing) = _over_vectors(f, Base.mul_prod, l, init)
+@inline Base.maximum(f, l::ArrayList; init = nothing) = _over_vectors(f, max, l, init)
+@inline Base.minimum(f, l::ArrayList; init = nothing) = _over_vectors(f, min, l, init)
+@inline _over_vectors(f, op, l, init) = _next_vectors(f, op, l, init, 1)
+@inline function _over_vectors(f, op, l, ::Nothing)
+    # Julia has no sum of no vectors either.
     length(l) == 0 && fail!(l.arena, EMPTY)
-    _fold(f, op, l, f(l[1]), 2)
+    _next_vectors(f, op, l, Base.reduce_first(op, f(l[1])), 2)
+end
+@inline function _next_vectors(f, op, l, total, from)
+    for k in from:length(l)
+        total = op(total, f(_read(l, k)))
+    end
+    total
 end
 
 # `reduce(vcat, list)`: a new vector. Like Julia it has no answer for an empty list.

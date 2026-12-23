@@ -202,7 +202,10 @@ function _shader(p, body, u, ports, counters, group)
     print(io, body)
     println(io, "@compute @workgroup_size(", group, ")\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {")
     println(io, "  let slot = i32(id.x + id.y * ", group, "u * 65535u) + 1i;")
-    println(io, "  if (slot <= u.items) {\n    results_i32[slot - 1i] = item(slot);\n  }\n}")
+    # Where Julia throws only because something failed before, such as an array that found
+    # no storage, the item's number is that of what failed first.
+    println(io, "  if (slot <= u.items) {\n    let number = item(slot);\n    results_i32[slot - 1i] = select(number, counters[0], number == ", THREW,
+        "i && counters[0] != 0i);\n  }\n}")
     String(take!(io))
 end
 function _layout(p, u, ports, stores, examples)

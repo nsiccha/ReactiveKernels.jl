@@ -279,6 +279,7 @@ end
         sum(j)
     end
     after = sum(joined) + sum(sum, cells)
+    nested = (sum(sum, rows), maximum(sum, w), maximum(r -> maximum(r; init = 0.0), w), prod(length, w; init = 2), mapreduce(sum, +, w), sum(isempty, rows))
     same = [r for r in w]
     ends = [isempty(r) ? 0.0 : r[end] for r in w]
     most = maximum(length, rows)
@@ -286,11 +287,14 @@ end
     direct = reduce(vcat, [x .* k for k in 1:2])
     kept_empty = reduce(vcat, cells; init = Float64[])
 end
+@kernel no_vectors(rows::Vector{Vector{Int64}}) = begin
+    y = sum(sum, rows)
+end
 @testset "lists of vectors" begin
     method(k, want, inputs) = Procedure(:lists; inputs = [n => typeof(a) for (n, a) in zip(k.have_names, inputs)], outputs = want,
         body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(k; want), Tuple(k.have_names))])
     x = [0.3, 0.1, 0.2, 0.4]
-    uses = (:cells, :joined, :changed, :after, :same, :ends, :most, :dotted, :direct, :kept_empty)
+    uses = (:cells, :joined, :changed, :after, :nested, :same, :ends, :most, :dotted, :direct, :kept_empty)
     for (k, want, inputs) in ((ragged, (:total,), (x, [[1, 2], [3, 4]])), (ragged, (:total,), (x, [[1, 2, 4], Int[], [3]])),
             (ragged, (:total,), (x, [[2]])), (ragged, (:total,), (x, Vector{Int}[])), (vector_cells, (:cells, :joined), (x, 2)),
             (list_uses, uses, (x, [[1, 2], Int[], [3, 4, 1]], [[1.0], [2.0, 3.0], Float64[]])))
@@ -311,7 +315,12 @@ end
         launch(m, numbers, (total,), (xs, rows))
         @test all(iszero, numbers) && total == stack(interpret(p, xs[:, s], at(s)) for s in 1:3)
     end
-    @test_throws "to keep" prepare_device(p, 3; storage = [Float64 => 9, Int => 9, Bool => 0], keep = (; list = own[1]))
+    # Julia has no sum of no vectors.
+    p = method(no_vectors, (:y,), ([[1]],))
+    @test prepare_nonallocating(p)([[1, 2], [3]]) == 6
+    @test_throws "the call of `y` failed" prepare_nonallocating(p)(Vector{Int}[])
+    p = method(ragged, (:total,), (x, [[1]]))
+    @test_throws "cannot keep `rows`" prepare_device(p, 3; storage = [Float64 => 9, Int => 9, Bool => 0], keep = (; rows = own[1]))
 end
 
 end
