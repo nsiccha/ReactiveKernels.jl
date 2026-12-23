@@ -2145,7 +2145,52 @@ function _rw_hides_operand(ex, ctx::_RwContext)
         _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__)) &&
             !(ex.args[2] isa Union{Number,Symbol}) && return true
     end
+    _rw_dotted_inner(ex) && _rw_hides_call(ex.args[3]) && return true
     ex.head in (:call, :let, :block, :(=)) && any(a -> _rw_hides_operand(a, ctx), ex.args)
+end
+
+# A dotted call of one of the rules' inner functions.
+_rw_dotted_inner(ex) = Meta.isexpr(ex, :call, 3) &&
+    _rw_is_broadcasted(_rw_resolve(ex.args[1], @__MODULE__)) &&
+    _rw_exp_or_logistic(_rw_resolve(ex.args[2], @__MODULE__))
+# Whether an operand of a dotted call computes something no site can compute
+# again as it is (`_rw_movable_arithmetic`): an undotted call, as the matrix
+# product in `logistic.(a .+ X * b)`.
+function _rw_hides_call(x)
+    x isa Expr && x.head === :call && length(x.args) >= 2 || return false
+    f = _rw_resolve(x.args[1], @__MODULE__)
+    _rw_is_broadcasted(f) && return _any_of(_rw_hides_call, x.args[3:end])
+    f === (+) || f === (-) || f === (*) ? _any_of(_rw_hides_call, x.args[2:end]) :
+        !(f === _lane_gathered || f === _cell_array_gather)
+end
+# The dotted definition `ex` with those calls named, as the author could have
+# named them: `v1 = X * b; p = logistic.(a .+ v1)`. A lazy dotted call
+# evaluates nothing but its operands, in order, so every operand that is an
+# expression, up to the last such call, is named in that order.
+function _rw_lift_dotted!(group::_RwNamed, ex, ctx::_RwContext)
+    leaves = Any[]
+    function visit(x)
+        x isa Expr || return
+        f = x.head === :call && !isempty(x.args) ? _rw_resolve(x.args[1], @__MODULE__) : nothing
+        if _rw_is_broadcasted(f)
+            foreach(visit, x.args[3:end])
+        elseif _rw_wrapper(f) && length(x.args) >= 2
+            visit(last(x.args))
+        else
+            push!(leaves, x)
+        end
+        nothing
+    end
+    visit(ex)
+    last_call = findlast(_rw_hides_call, leaves)
+    last_call === nothing && return nothing
+    named = IdDict{Any,Symbol}()
+    for leaf in leaves[1:last_call]
+        named[leaf] = _rw_name!(group, leaf, ctx)
+    end
+    replace_leaves(x) = haskey(named, x) ? named[x] :
+        x isa Expr ? Expr(x.head, _runtime_map(replace_leaves, x.args)...) : x
+    replace_leaves(ex)
 end
 
 # The call an inlined source `let <param> = <arg>, … ; <call> end` makes, its
@@ -2184,6 +2229,8 @@ _rw_plain_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
 function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
     _rw_hides_operand(ex, ctx) || return ex
     _rw_plain_call(ex) || return nothing
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    (_rw_wrapper(f) || _rw_is_broadcasted(f)) && return _rw_lift_dotted!(group, ex, ctx)
     args = ex.args[2:end]
     if length(args) == 1 && _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__))
         return Expr(:call, ex.args[1], _rw_name!(group, only(args), ctx))

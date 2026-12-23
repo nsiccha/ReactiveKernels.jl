@@ -3903,9 +3903,28 @@ end
 # iterator: a tuple's fold is Base's unrolled one, which a loop over a
 # heterogeneous tuple is not.
 function _kernel_native_body(ex, mod, names)
+    ex = _kernel_expand_dots(ex, mod)
     shadowed = _local_symbols!(Set{Symbol}(names), ex)
     _kernel_native_broadcasts(_kernel_native_calls(
         _kernel_native_folds(ex, mod, shadowed), mod, shadowed))
+end
+
+# Base's `@.` is a purely syntactic rewrite. It is expanded before the passes
+# read the body's calls, so that `@. y * log(p)` is the same kernel as
+# `y .* log.(p)`. A dotted assignment stays as written.
+function _kernel_expand_dots(ex, mod)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert, :meta) && return ex
+    if ex.head === :macrocall
+        mod isa Module || return ex
+        args = Any[a for a in ex.args if !(a isa LineNumberNode)]
+        length(args) == 2 && !(args[2] isa Expr && _kernel_assignment_head(args[2].head)) ||
+            return ex
+        expanded = _lane_expand_dot(Expr(:macrocall, args...), mod)
+        return expanded === nothing ? ex : _kernel_expand_dots(expanded, mod)
+    end
+    args = Any[_kernel_expand_dots(a, mod) for a in ex.args]
+    all(args[i] === ex.args[i] for i in eachindex(args)) ? ex : Expr(ex.head, args...)
 end
 
 # Julia's untyped vector and concatenation literals as ordinary Base calls.

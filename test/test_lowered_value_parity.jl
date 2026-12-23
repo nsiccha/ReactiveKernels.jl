@@ -1,7 +1,7 @@
 module LoweredValueParityTests
 # Kernels whose value differed from Julia's, or that threw where Julia does
 # not. Each kernel is compared with the same calculation in plain Julia.
-using ReactiveKernels, MutatingFunctions, LinearAlgebra, Test
+using ReactiveKernels, MutatingFunctions, LogExpFunctions, LinearAlgebra, Test
 
 # A Boolean mask in front of a partition selects entries; it holds no rows.
 @kernel lvp_masked(x::Vector{Float64}, keep::Vector{Bool}, y::Vector{Float64},
@@ -66,6 +66,26 @@ end
     return c
 end
 
+# A product inside the predictor, and `@.`: the likelihood stays finite as it
+# does with a named predictor and explicit dots.
+@kernel lvp_logistic_named(X::Matrix{Float64}, y::Vector{Float64}, a::Float64, b::Vector{Float64}) = begin
+    eta = a .+ X * b
+    p = logistic.(eta)
+    ll = sum(y .* log.(p) .+ (1 .- y) .* log1p.(.-p))
+    return ll
+end
+@kernel lvp_logistic_inline(X::Matrix{Float64}, y::Vector{Float64}, a::Float64, b::Vector{Float64}) = begin
+    p = logistic.(a .+ X * b)
+    ll = sum(y .* log.(p) .+ (1 .- y) .* log1p.(.-p))
+    return ll
+end
+@kernel lvp_logistic_dot(X::Matrix{Float64}, y::Vector{Float64}, a::Float64, b::Vector{Float64}) = begin
+    eta = a .+ X * b
+    p = logistic.(eta)
+    ll = sum(@. y * log(p) + (1 - y) * log1p(-p))
+    return ll
+end
+
 # Broadcasting collects these arguments: every cell has an element of its own.
 @kernel lvp_enumerated(y::Vector{Float64}, x::Vector{Float64}) = begin
     cells = plate(y, enumerate(x)) do yi, ix
@@ -104,6 +124,19 @@ end
     @test prepare(lvp_above; bound = (; x))(0.5) === 6
     @test prepare(lvp_above; bound = (; x))(1.5) === 3
     @test prepare(lvp_count; bound = (; x))(1.5) === 9
+end
+
+@testset "a product in the predictor, and @." begin
+    y = [1.0, 0.0, 1.0]
+    for scale in (1.0, 40.0, 800.0)
+        X, b = scale .* [1.0 0.5; -1.0 0.2; 0.9 0.1], [1.0, 0.5]
+        want = prepare(lvp_logistic_named)(X, y, 0.1, b)
+        @test isfinite(want)
+        for k in (lvp_logistic_inline, lvp_logistic_dot)
+            @test prepare(k)(X, y, 0.1, b) ≈ want rtol = 1e-14
+            @test prepare_nonallocating(k, X, y, 0.1, b)(X, y, 0.1, b) ≈ want rtol = 1e-14
+        end
+    end
 end
 
 @testset "a plate over an iterator" begin
