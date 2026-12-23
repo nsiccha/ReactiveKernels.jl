@@ -1807,7 +1807,11 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
             "AD preparation over a non-allocating kernel requires the " *
             "active selector to name ports among the " *
             "$(length(inputs(kernel))) positional HAVE arguments"))
-    seeded || _ad_na_seed!(kernel, exemplars)
+    # The plate calls of the exemplar run tell which plates take a rule.
+    recording = plate_reverse ? _pr_marks().recording : nothing
+    record = recording === nothing ? nothing : _PRPlateRecord()
+    threw = seeded ? nothing : _ad_na_seed!(kernel, exemplars, record)
+    recording === nothing || (recording.threw = threw)
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
     length(ops) == length(caches) || throw(ArgumentError(
         "AD preparation over a non-allocating kernel requires aligned " *
@@ -1860,10 +1864,12 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         end
         rewritten = first(_pr_inline_plate_programs(_extract_plate_programs(rewritten),
             (; constants = ad_constants, callables = ops),
-            have_syms[_runtime_collect(_ad_selector_indices(active_selector))]; tape_slot))
+            have_syms[_runtime_collect(_ad_selector_indices(active_selector))]; tape_slot, record))
         # Under the `"vector"` setting, a program none of whose plates takes
         # a rule is the one prepared with the generated reverse disabled.
+        # A build that found that itself prepares it once (`_pr_prepared_call`).
         isempty(slots) && _plate_reverse_setting() === :vector &&
+            (sites.recording === nothing || sites.recording.eligible == 0) &&
             return with_plate_reverse(false) do
                 _ad_na_program(original, active_selector, exemplars)
             end
@@ -1898,10 +1904,12 @@ end
 # The differentiated programs of the kernels sharing one step-program AST, by
 # active selector and seeded cache state. A binding seeds its caches with its
 # own data, so a cache its exemplar call did not reach, or reached with
-# another type, selects another program.
-struct _ADNAPrograms
-    lock::ReentrantLock
-    entries::Dict{Any,_ADNAProgram}
+# another type, selects another program. Also the body their exemplar runs
+# evaluate (`_ad_exemplar_body`), once one has run.
+mutable struct _ADNAPrograms
+    const lock::ReentrantLock
+    const entries::Dict{Any,_ADNAProgram}
+    exemplar::Any
 end
 
 _ad_na_programs_empty(p::_ADNAPrograms) = @lock p.lock isempty(p.entries)
@@ -1926,7 +1934,7 @@ function _ad_na_programs(ast::Expr)
         for (ref, programs) in bucket
             ref.value === ast && return programs
         end
-        programs = _ADNAPrograms(ReentrantLock(), Dict{Any,_ADNAProgram}())
+        programs = _ADNAPrograms(ReentrantLock(), Dict{Any,_ADNAProgram}(), nothing)
         push!(bucket, (WeakRef(ast), programs))
         if (_AD_NA_PROGRAMS_ADDED[] += 1) % 256 == 0
             for (k, b) in _AD_NA_PROGRAMS
@@ -1977,6 +1985,9 @@ using ..ReactiveKernels: RuntimeGeneratedFunctions, _AuthoredPlateOp,
 
 struct Driver{A}
     cache_apply::A
+    # Where the run notes the operands of the body's plate calls, if it does
+    # (`_PRPlateRecord`).
+    visits::Union{Nothing,Vector{Dict{UInt,Tuple}}}
 end
 # As in the kernel's driver, the operands are packed in the caller, which keeps
 # the types of forwarded functions, and passed on one by one.
@@ -1998,16 +2009,42 @@ end
 end
 end
 
+# The body every exemplar run of a kernel evaluates: the kernel's own, with a
+# note of its operands before each plate call where a run asks for them. The
+# runs that do not ask, a table renewal's among them, evaluate the same body,
+# so that preparation compiles it for them. The kernel's plates are compiled
+# as the kernel compiles them, and shared with it.
+struct _ADExemplarBody
+    f::Any
+    calls::Vector{Vector{Any}}   # the operand expressions of each plate call
+end
+Base.@nospecializeinfer function _ad_exemplar_body(@nospecialize(kernel::NonAllocatingKernel))
+    ast = getfield(kernel, :ast)::Expr
+    programs = _ad_na_programs(ast)
+    @lock programs.lock begin
+        programs.exemplar === nothing || return programs.exemplar::_ADExemplarBody
+        f, calls = getfield(kernel, :f), Vector{Any}[]
+        if f isa RuntimeGeneratedFunction && _has_plate_programs(ast)
+            f = compile(_nonallocating_body(_pr_noting_plates!(calls, ast)))
+        end
+        programs.exemplar = _ADExemplarBody(f, calls)
+    end
+end
+
+# With a `record`, the run fills it with the plate calls it makes.
 Base.@nospecializeinfer function _ad_exemplar_run!(
-        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(args::Tuple))
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(args::Tuple), record = nothing)
     length(args) == length(getfield(kernel, :inputs)) || throw(MethodError(kernel, args))
     S = last(typeof(kernel).parameters)
     S === Nothing || args isa S || _nonallocating_argument_types_error(kernel, S, args)
+    body = _ad_exemplar_body(kernel)
+    record === nothing || _pr_begin_record!(record, body.calls)
+    driver = _ADExemplarRun.Driver(getfield(kernel, :cache_apply),
+                                   record === nothing ? nothing : record.visits)
     entries = (getfield(kernel, :constants), getfield(kernel, :callables),
-               getfield(kernel, :caches),
-               _ADExemplarRun.Driver(getfield(kernel, :cache_apply)))
+               getfield(kernel, :caches), driver)
     tables = _kernel_new_instance(_NonallocTables{map(typeof, entries)...}, entries)
-    _ADExemplarRun.run(getfield(kernel, :f), tables, args)
+    _ADExemplarRun.run(body.f, tables, args)
     nothing
 end
 
@@ -2021,9 +2058,11 @@ end
 # Values and gradients are therefore those of a full seeding; only the
 # unreached steps' buffer reuse is lost, and the warning names the error and
 # that cost. An interrupt is not the program's error: it is rethrown.
-function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple)
+# Returns what the program threw, as `Some(error)`, or `nothing`.
+function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple, record = nothing)
     try
-        _ad_exemplar_run!(kernel, exemplars)
+        _ad_exemplar_run!(kernel, exemplars, record)
+        return nothing
     catch err
         err isa InterruptException && rethrow()
         @warn "Non-allocating AD preparation evaluates the program once at " *
@@ -2032,8 +2071,8 @@ function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple)
               "that evaluation did not reach allocate on every gradient call, " *
               "with unchanged values and gradients. Prepare at a point where " *
               "the program evaluates for their buffers to be reused." exception = _ad_exemplar_exception(err, catch_backtrace())
+        return Some{Any}(err)
     end
-    nothing
 end
 
 _ad_na_inline_plate(node, call, declared) = _inline_plate_program(call, declared)
@@ -3405,7 +3444,8 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
     attempt = _ad_split_attempt(backend, kernel)
     splitting = attempt.enabled ? attempt : nothing
-    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend), kernel.ast) do
+    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend), kernel.ast,
+                                         kernel isa NonAllocatingKernel) do
         _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
                  retain, splitting, _ad_operator_seeding(op, seeds, backend)...)
     end
