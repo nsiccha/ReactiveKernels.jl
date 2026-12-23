@@ -5604,13 +5604,11 @@ struct _DropDims{D} end
         return Base.dataids(A) == Base.dataids(B)
     end
 end
+# A `reshape` of bits shares the vector of chunks.
 @inline _same_array_start(A::BitArray, B::BitArray) = A.chunks === B.chunks
 
 # The arrays whose reshape is a new array object over the same storage.
 const _ReshapedByHeader = Union{Array,BitArray}
-
-# A `reshape` of bits shares the vector of chunks.
-@inline _same_array_start(A::BitArray, B::BitArray) = A.chunks === B.chunks
 
 # A dense reshape has its own Array header on Julia 1.11+. Cache that header
 # only over an array in the producer's own slot. In particular a HAVE array,
