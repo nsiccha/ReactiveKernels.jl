@@ -507,8 +507,7 @@ function _batch_call(c::_BatchContext, callee, f, args)
                 return (:scalar, Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_dot_inv), b[2], a[2]), E)
         end
     end
-    f === Base.:* && return foldl((a, b) -> a === nothing ? nothing : _batch_times(c, a, b),
-                                  parts[2:end]; init = parts[1])
+    f === Base.:* && return _batch_product(c, parts)
     if f === Base.:+ || f === Base.:-
         op = f === Base.:+ ? Symbol(".+") : Symbol(".-")
         length(parts) == 1 && return _batch_negate(only(parts), f)
@@ -531,6 +530,20 @@ _batch_number(kind) = kind === :number || kind === :scalar
 
 # The element type `f` gives over two batched operands' elements, or `nothing`.
 _batch_promote(f, a, b) = _batch_result(f, Any[_batch_eltype(a[1], a[3]), _batch_eltype(b[1], b[3])])
+
+# A product of several factors. Shared matrices in front of the cell's vector
+# apply to it from the right, as Julia computes `U * V' * x`: from the left the
+# product of the matrices would be built whole.
+function _batch_product(c::_BatchContext, parts)
+    parts = copy(parts)
+    while length(parts) > 2 && first(parts[end]) === :vector && first(parts[end - 1]) === :invmat
+        x = pop!(parts)
+        product = _batch_times(c, pop!(parts), x)
+        product === nothing && return nothing
+        push!(parts, product)
+    end
+    foldl((a, b) -> a === nothing ? nothing : _batch_times(c, a, b), parts[2:end]; init = parts[1])
+end
 
 function _batch_times(c::_BatchContext, a, b)
     ka, kb = first(a), first(b)
