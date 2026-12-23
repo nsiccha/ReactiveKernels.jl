@@ -860,7 +860,9 @@ Base.@nospecializeinfer function _kernel_add!(
     end
     for (actual, formal) in zip(call_inputs, child_inputs)
         _kernel_inline_alias!(graph, cloned[formal.id], actual, "input")
+        _kernel_follow!(graph, cloned[formal.id], actual)
     end
+    _kernel_clone_definitions!(graph, cloned, child_graph; hidden = true)
     child_read = Set{ValueId}(canon_id(child_graph, value.id)
                           for recipe in child_graph.recipes for value in recipe.inputs)
     cloned_ids = Set{ValueId}(value.id for value in values(cloned))
@@ -904,6 +906,7 @@ Base.@nospecializeinfer function _kernel_add!(
         else
             _kernel_inline_alias!(graph, actual, result, "output")
         end
+        _kernel_follow!(graph, actual, result)
     end
 
     for recipe in child_graph.recipes
@@ -6202,7 +6205,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     push_unique_ref = GlobalRef(@__MODULE__, :_kernel_push_unique!)
     add_ref = GlobalRef(@__MODULE__, :_kernel_add!)
     first_ref = GlobalRef(@__MODULE__, :_kernel_add_first!)
-    alias_ref = GlobalRef(@__MODULE__, :_kernel_alias!)
+    alias_ref = GlobalRef(@__MODULE__, :_kernel_assign_alias!)
     synthesize_ref = GlobalRef(@__MODULE__, :_kernel_synthesize_inverse_edges!)
     spec_ref = GlobalRef(@__MODULE__, :KernelSpec)
     graph_ref = GlobalRef(@__MODULE__, :Graph)
@@ -6579,6 +6582,8 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # Provision automatic reverse edges (InverseFunctions inverses and tuple
     # unpacks) once every authored recipe is in place; see inverse_edges.jl.
     push!(postlude, :($synthesize_ref($graph_var)))
+    isempty(plain_outputs) || push!(postlude, :($(GlobalRef(@__MODULE__, :_kernel_assigned!))(
+        $graph_var, $ports_var, $(QuoteNode(Tuple(name for name in port_order if name in plain_outputs))))))
 
     # CHUNK the recipe emission statements. Each recipe's `_KernelSourceOp` /
     # `_KernelOperation` closure is an inline lambda in the emitted expression;
@@ -7810,19 +7815,25 @@ end
 function _kernel_clone_recipes!(graph::Graph, mapped::Dict{ValueId,Value},
                                 spec::KernelSpec,
                                 keyed::Union{Nothing,_KeyedRecipes} = nothing)
+    # The merged graph's recipe for each of `spec`'s.
+    placed = Int[]
     for recipe in spec.graph.recipes
         ins = Tuple(mapped[value.id] for value in recipe.inputs)
         outs = Tuple(mapped[value.id] for value in recipe.outputs)
-        _add_recipe!(graph, ins, outs, recipe.op, recipe.cost,
-             _kernel_provenance_key(recipe), recipe.effectful, recipe.source, keyed)
+        push!(placed, _add_recipe!(graph, ins, outs, recipe.op, recipe.cost,
+             _kernel_provenance_key(recipe), recipe.effectful, recipe.source, keyed).id)
     end
-    graph
+    placed
 end
 
 # The input checks of `source` (`InputCheck`), on the values `mapped` clones.
-function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source::Graph)
+# A call's check names the values of that call, so a result that `merge`
+# replaced (`old`) stays the call's own.
+function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source::Graph,
+                               old::Dict{ValueId,Value} = Dict{ValueId,Value}())
     for c in source.checks
-        f = c.f isa _AuthoredCallCheck ? typeof(c.f)(Tuple(mapped[v.id] for v in c.f.body)) : c.f
+        f = c.f isa _AuthoredCallCheck ?
+            typeof(c.f)(Tuple(get(old, v.id, mapped[v.id]) for v in c.f.body)) : c.f
         push!(graph.checks, InputCheck(mapped[c.input].id, f,
             map(a -> a isa Value ? mapped[a.id] : a, c.args)))
     end
@@ -7830,13 +7841,9 @@ function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source
 end
 
 function _kernel_clone_aliases!(graph::Graph, mapped::Dict{ValueId,Value},
-                                spec::KernelSpec)
-    relations = Tuple{ValueId,ValueId}[]
-    for alias_id in keys(spec.graph.aliases)
-        canonical_id = canon_id(spec.graph, alias_id)
-        push!(relations, (alias_id, canonical_id))
-    end
-    sort!(relations)
+                                spec::KernelSpec,
+                                relations = sort!([(id, canon_id(spec.graph, id))
+                                                   for id in keys(spec.graph.aliases)]))
     for (source_id, target_id) in relations
         alias = mapped[source_id]
         canonical = mapped[target_id]
@@ -7879,7 +7886,7 @@ function _kernel_reindex_producers!(graph::Graph)
 end
 
 """
-    merge(base::KernelSpec, fragment::KernelSpec; boundary=:base) -> KernelSpec
+    merge(base::KernelSpec, fragment::KernelSpec; boundary=:base, replace=()) -> KernelSpec
 
 Create a fresh composed kernel by unifying same-name, same-type ports and
 copying both recipe sets into a new ordinary graph. Type mismatches are rejected
@@ -7887,11 +7894,34 @@ before construction. The inputs and outputs of `base` remain the default, so a
 fragment that merely adds observables preserves the base kernel's drop-in call
 contract. Use the explicit `boundary=:fragment` option to replace both defaults
 with the fragment boundary.
+
+A name has one computation. If both kernels assign it and compute it
+differently, `merge` throws an `ArgumentError` that names it: the merged kernel
+would use one of the two and ignore the other. Equal computations are fine, and
+so is one that a kernel declares with `@recipe` as another way to compute the
+same value.
+
+`replace = (:y, ...)` names values that `fragment` computes anew. The merged
+kernel computes them as `fragment` does, and everything in `base` that reads
+such a value reads the new one:
+
+    @kernel model(x::Float64) = begin
+        y::Float64 = exp(x)
+        total::Float64 = 2y
+    end
+    @kernel linear(x::Float64) = begin
+        y::Float64 = 1 + x
+    end
+    merge(model, linear; replace = (:y,))   # total = 2 * (1 + x)
+
+To extend a value instead of replacing it, `ReactiveKernels.rename` the old one
+and compute the new one from it.
 """
-function Base.merge(base::KernelSpec, fragment::KernelSpec; boundary::Symbol = :base)
+function Base.merge(base::KernelSpec, fragment::KernelSpec; boundary::Symbol = :base,
+                    replace = ())
     boundary in (:base, :fragment) || throw(ArgumentError(
         "kernel merge boundary must be :base or :fragment, got $(repr(boundary))"))
-    _kernel_merge((base, fragment), boundary === :base ? base : fragment)
+    _kernel_merge((base, fragment), boundary === :base ? base : fragment, replace)
 end
 
 # One fresh graph with the recipes of every spec, in order, and the boundary of
@@ -7899,7 +7929,10 @@ end
 # first again for every later one. A spec's type names its call signature, so
 # this is not compiled again for every combination of specs.
 Base.@nospecializeinfer function _kernel_merge(
-        @nospecialize(specs::Tuple{Vararg{KernelSpec}}), @nospecialize(chosen::KernelSpec))
+        @nospecialize(specs::Tuple{Vararg{KernelSpec}}), @nospecialize(chosen::KernelSpec),
+        @nospecialize(replace = ()))
+    replaced = replace isa Symbol ? Symbol[replace] : Symbol[name for name in replace]
+    cuts = _kernel_replacements(specs, replaced)
     graph = Graph()
     ports = Dict{Symbol,Value}()
     order = Symbol[]
@@ -7938,40 +7971,59 @@ Base.@nospecializeinfer function _kernel_merge(
     for spec in specs
         push!(values, _kernel_clone_value_map!(graph, ports, spec))
     end
+    # The hidden value that takes the result of each computation a spec gives up.
+    olds = Dict{ValueId,Value}[Dict{ValueId,Value}() for _ in specs]
+    for position in eachindex(specs), id in sort!(collect(cuts[position]))
+        v = getfield(specs[position]::KernelSpec, :graph).values[id]
+        olds[position][id] = value!(graph, _kernel_scoped_port(v.name, :replaced), valtype(v))
+    end
     # Boundary/internal aliases must be established before recipe insertion so
     # provenance CSE sees the final canonical inputs.
     for position in eachindex(specs)
-        _kernel_clone_aliases!(graph, values[position], specs[position])
+        isempty(cuts[position]) ?
+            _kernel_clone_aliases!(graph, values[position], specs[position]) :
+            _kernel_clone_aliases!(graph, values[position], specs[position],
+                                   _kernel_kept_aliases(specs[position], cuts[position]))
     end
     # Every recipe of the new graph is cloned here, each under its provenance
     # key: look an earlier recipe with that key up by the key.
     keyed = _KeyedRecipes()
+    placed = Vector{Int}[]
     for position in eachindex(specs)
-        _kernel_clone_recipes!(graph, values[position], specs[position], keyed)
+        spec, cut = specs[position]::KernelSpec, cuts[position]
+        push!(placed, isempty(cut) ?
+            _kernel_clone_recipes!(graph, values[position], spec, keyed) :
+            _kernel_rebuild_recipes!(graph, values[position], spec, keyed, olds[position]))
+        _kernel_clone_definitions!(graph, values[position], getfield(spec, :graph);
+                                   placed = placed[position], cut)
     end
     for position in eachindex(specs)
         _kernel_clone_checks!(graph, values[position],
-            getfield(specs[position]::KernelSpec, :graph))
+            getfield(specs[position]::KernelSpec, :graph), olds[position])
     end
     _kernel_reindex_producers!(graph)
+    _kernel_check_definitions(graph, specs, placed, replaced)
 
     KernelSpec(graph, ports, order, copy(getfield(chosen, :have_names)),
                copy(getfield(chosen, :want_names)), getfield(chosen, :call_signature))
 end
 
 """
-    compose(specs::KernelSpec...; boundary=:base) -> KernelSpec
+    compose(specs::KernelSpec...; boundary=:base, replace=()) -> KernelSpec
 
 Compose declarative specs by named ports. The default preserves the first
 spec's boundary through every merge. `boundary=:fragment` explicitly adopts
 the final spec's boundary. To join a port to a value of another name, rename
 the port first with `ReactiveKernels.rename`.
+
+As for `merge`, a name that two specs assign from different computations is an
+error, and `replace = (:y, ...)` takes the last spec's computation of `y`.
 """
-function compose(first::KernelSpec, rest::KernelSpec...; boundary::Symbol = :base)
+function compose(first::KernelSpec, rest::KernelSpec...; boundary::Symbol = :base, replace = ())
     boundary in (:base, :fragment) || throw(ArgumentError(
         "kernel composition boundary must be :base or :fragment, got $(repr(boundary))"))
-    isempty(rest) && return Base.merge(first, @kernel(begin end); boundary = :base)
-    _kernel_merge((first, rest...), boundary === :base ? first : rest[end])
+    isempty(rest) && return Base.merge(first, @kernel(begin end); boundary = :base, replace)
+    _kernel_merge((first, rest...), boundary === :base ? first : rest[end], replace)
 end
 
 """
@@ -8039,6 +8091,7 @@ Base.@nospecializeinfer function rename(@nospecialize(spec::KernelSpec),
                       recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
     end
     _kernel_clone_checks!(graph, values, spec.graph)
+    _kernel_clone_definitions!(graph, values, spec.graph)
     _kernel_reindex_producers!(graph)
     KernelSpec(graph, new_ports, new_order,
                Symbol[port_name(name) for name in getfield(spec, :have_names)],
@@ -8142,6 +8195,7 @@ Base.@nospecializeinfer function record_input(@nospecialize(spec::KernelSpec),
                       0.0, nothing, false, _NO_KERNEL_SOURCE)
     end
     _kernel_clone_checks!(graph, values, spec.graph)
+    _kernel_clone_definitions!(graph, values, spec.graph)
     _kernel_reindex_producers!(graph)
     new_have = Symbol[]
     for port in have

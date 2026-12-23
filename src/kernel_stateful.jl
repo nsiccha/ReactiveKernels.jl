@@ -650,6 +650,7 @@ function _kernel_scope_spec(spec::KernelSpec, scope::Symbol)
             recipe.op, recipe.cost, recipe.cse_key,
             recipe.effectful, recipe.source)
     end
+    _kernel_clone_definitions!(graph, mapped, spec.graph)
     _reindex_producers!(graph)
     scoped(name) = _kernel_scoped_port(scope, name)
     ports = Dict{Symbol,Value}(

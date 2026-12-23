@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.276
+## 0.2.277
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -142,6 +142,22 @@ are recorded in the git history only.
 - **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
   of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
   Since 0.2.261 that kernel copied it first, which took twice the memory.
+
+## 0.2.276
+
+- **Breaking:** `merge` and `compose` refuse two different computations of one
+  name. If `model` computes `y = exp(x)` and `mine` computes `y = 1 + x`,
+  `merge(model, mine)` kept one of them without a message, and which one could
+  depend on the order of the arguments. It is now an `ArgumentError` that names
+  the value, as a second assignment in one kernel has been since 0.2.0. Give
+  one of the two its own name, pick the later one with `replace`, or declare
+  one with `@recipe` as another way to compute the same value. Equal
+  computations, and a value that is an input of the other kernel, merge as
+  before.
+- `merge(base, fragment; replace = (:y,))` computes `y` as `fragment` does, and
+  everything in `base` that reads `y` reads the new value. `compose` takes the
+  same keyword. An equal computation under another name, and what a called
+  kernel derives from its own result, keep their values.
 
 ## 0.2.275
 

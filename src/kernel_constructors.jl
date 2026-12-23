@@ -1210,6 +1210,7 @@ Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelS
     graph = Graph(values, recipes, producers, aliases, g.version)
     # Inlined calls also name body values in the check itself.
     _kernel_clone_checks!(graph, fresh, g)
+    _kernel_clone_definitions!(graph, fresh, g)
     ports = Dict{Symbol,Value}()
     sizehint!(ports, length(getfield(spec, :ports)))
     for (name, v) in getfield(spec, :ports)
