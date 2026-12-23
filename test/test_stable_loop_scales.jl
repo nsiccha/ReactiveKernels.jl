@@ -228,6 +228,76 @@ end
     end
 end
 
+# The dotted form: one number's exponential divides every entry.
+@kernel dotted_divisor(u::Float64, x::Vector{Float64}) = begin
+    z = (x .- 0.25) ./ exp(u)
+    total = sum(z)
+    return total
+end
+@kernel dotted_unit_divisor(u::Float64, x::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    total = sum((x .- 0.25) ./ s)
+    return total
+end
+@kernel dotted_entries(u::Float64, x::Vector{Float64}) = begin
+    plain = x ./ exp(u)
+    unit = x ./ (1.0 * exp(u))
+    return (plain, unit)
+end
+# An exponential of each entry stays with its entry.
+@kernel dotted_own_divisors(u::Vector{Float64}, x::Vector{Float64}) = begin
+    total = sum(x ./ exp.(u))
+    return total
+end
+calls_of(ex, name) = 0
+calls_of(ex::RK._PlateProgram, name) = calls_of(ex.ast, name)
+calls_of(ex::Expr, name) = (ex.head === :call && first(ex.args) == GlobalRef(RK, name)) +
+    sum(a -> calls_of(a, name), ex.args; init = 0)
+
+@testset "a dotted division takes one number's exponential once" begin
+    x = [0.25 + i / 7 for i in 1:9]
+    for (kernel, part) in ((dotted_divisor, :_rk_half_scale), (dotted_unit_divisor, :_rk_unit_half_scale))
+        k = prepare(kernel)
+        candidates = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) === nothing ?
+            (k,) : (k, prepare_nonallocating(kernel, 0.3, x))
+        for candidate in candidates
+            # The shared part is an operand of the broadcast, which a sum in the
+            # non-allocating form spells twice (its buffer, and the shape it
+            # reduces). No division is left that takes its own exponential.
+            @test calls_of(code_expr(candidate), part) in 1:2
+            @test inventory(code_expr(candidate)).unscaled == 0
+            for u in (-2.0, 0.3, 3.0)
+                dx = zero(x)
+                du = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                    Enzyme.Active(u), Enzyme.Duplicated(copy(x), dx))[1][1]
+                @test candidate(u, x) ≈ sum(x .- 0.25) * exp(-u)
+                @test du ≈ -sum(x .- 0.25) * exp(-u)
+                @test dx ≈ fill(exp(-u), length(x))
+            end
+        end
+    end
+    # Every entry has the value it had when it took its own exponential, also
+    # where `exp(u)` or its reciprocal is not finite.
+    k = prepare(dotted_entries)
+    entries = [0.0, -0.7, 1e-300, -1e300, 5.0e-324, Inf, NaN]
+    for u in (-Inf, -1420.0, -745.2, -709.9, -1.3, 0.0, 36.0, 709.9, 745.2, 1420.0, Inf, NaN)
+        plain, unit = k(u, entries)
+        @test isequal(plain, [RK._rk_div_by_of(xi, exp, u) for xi in entries])
+        @test isequal(unit, [RK._rk_div_by_unit_of(xi, 1.0, exp, u) for xi in entries])
+    end
+    k = prepare(dotted_own_divisors)
+    @test calls_of(code_expr(k), :_rk_half_scale) == 0
+    @test k([0.5, -0.5], [1.0, 2.0]) ≈ exp(-0.5) + 2exp(0.5)
+    # Other numbers and types take the call without a shared part.
+    for u in (0.3f0, 0.3, Float16(0.3), big"0.3"), y in (0.7, 0.7 + 0.2im)
+        half = RK._rk_half_scale(exp, u)
+        @test (half === nothing) == (u isa BigFloat)
+        @test isequal(RK._rk_div_by_half_of(y, exp, u, half), RK._rk_div_by_of(y, exp, u))
+        half = RK._rk_unit_half_scale(1.0, exp, u)
+        @test isequal(RK._rk_div_by_unit_half_of(y, 1.0, exp, u, half), RK._rk_div_by_unit_of(y, 1.0, exp, u))
+    end
+end
+
 @testset "a scale behind an inlined call's argument check is read through it" begin
     x = [0.25, 0.5, 1.0]
     for (kernel, args, oracle) in
