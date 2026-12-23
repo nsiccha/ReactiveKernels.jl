@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.278
+## 0.2.280
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -149,6 +149,23 @@ are recorded in the git history only.
 - **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
   of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
   Since 0.2.261 that kernel copied it first, which took twice the memory.
+## 0.2.279
+
+- `cpp_source` translates `maximum` and `minimum` over one dimension of a
+  matrix of numbers, in both runtimes: `minimum(A; dims = 2)`,
+  `maximum(f, A; dims = 1)`, and either with an `init` of the type of the
+  values. `dims` is written as `1` or `2`, as for `sum`. They raised a
+  `CppEmissionError` before; `jax_source` already translated the forms without
+  `init`.
+
+## 0.2.278
+
+- The device form (`prepare_device`) takes a kernel that divides an array by an
+  exponential, such as `(y .- mu) ./ exp(log_sigma)`. It stopped with a
+  `MethodError` about `_place(::Type{Union{}}, …)` before.
+- New optional package `packages/ReactiveKernelsDerivatives`, with its own
+  changelog: `gradient_kernel` writes the gradient of a kernel without loops as
+  another ordinary kernel. ReactiveKernels itself does not depend on it.
 
 ## 0.2.277
 
