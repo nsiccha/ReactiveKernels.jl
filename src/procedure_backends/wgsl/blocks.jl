@@ -243,10 +243,11 @@ function _alike!(out, item, block, like, x)
     out
 end
 
-# The blocks after which Julia throws whatever follows. What they do before that,
-# such as making the message, has no place in a shader.
+# The blocks from which no way leads to a return: Julia throws there, whatever
+# follows. What they do before that, such as making the message in a loop, has no
+# place in a shader.
 function _failing_blocks(code, cfg, type_of_value)
-    failing = map(cfg.blocks) do block
+    throws = map(cfg.blocks) do block
         any(block.stmts) do i
             st = code[i]
             st isa Core.ReturnNode ? !isdefined(st, :val) :
@@ -254,12 +255,14 @@ function _failing_blocks(code, cfg, type_of_value)
                 type_of_value(i) === Union{}
         end
     end
-    while true
-        more = [b for b in eachindex(failing) if !failing[b] && !isempty(cfg.blocks[b].succs) &&
-                all(s -> failing[s], cfg.blocks[b].succs)]
-        isempty(more) && return failing
-        failing[more] .= true
+    returns = [!throws[b] && code[last(cfg.blocks[b].stmts)] isa Core.ReturnNode for b in eachindex(throws)]
+    queue = findall(returns)
+    while !isempty(queue)
+        for from in cfg.blocks[pop!(queue)].preds
+            from == 0 || throws[from] || returns[from] || (returns[from] = true; push!(queue, from))
+        end
     end
+    map(!, returns)
 end
 
 function _read_value(@nospecialize(x), values, arguments)
@@ -324,6 +327,10 @@ function _statement!(item::Item, block::Block, @nospecialize(st), @nospecialize(
         _decided(f) isa Known || _refuse("a call of a function that is not known")
         return _call!(item, f.value, Any[read(a) for a in st.args[2:end]], T, assign!)
     end
+    # An array on the heap, or another call of C.
+    st.head === :foreigncall && _refuse(T isa DataType && T <: Array ?
+        string("a new `", T, "` that Julia allocates: an item's storage holds arrays of numbers and of records of them, whose size is known before they are filled") :
+        string("a call of the C function `", st.args[1] isa QuoteNode ? st.args[1].value : st.args[1], "`"))
     _refuse("the statement `", st, "`")
 end
 # The type of a choice between two values: a literal has its own.
@@ -359,9 +366,18 @@ function _invoke!(item, block, st, @nospecialize(T), read, assign!)
     elseif f <: Builtin
         return assign!(_op(f.parameters[1], arguments...), _scalar(T))
     end
-    _refuse("the function `", f.instance, "` stays a call for arguments of the types ",
-        join(signature.parameters[2:end], ", "), ", and WGSL has none of that name here. A function marked ",
+    _refuse("the function `", _callable_name(f), "` stays a call for arguments of the types ",
+        join(map(_julia_type, signature.parameters[2:end]), ", "), ", and WGSL has none of that name here. A function marked ",
         "`@noinline`, one that calls itself, and one that calls C cannot be part of a shader")
+end
+_callable_name(@nospecialize(f)) = Base.issingletontype(f) && f <: Function ? f.instance : f
+# A type of the device form as the author of a kernel knows it.
+_julia_type(@nospecialize(T)) = T
+_julia_type(::Type{<:ProceduresDevice.DeviceArray{T,N}}) where {T,N} = Array{T,N}
+function _julia_type(::Type{S}) where {S<:Union{Tuple,NamedTuple}}
+    isconcretetype(S) || return S
+    parts = Tuple{map(_julia_type, fieldtypes(S))...}
+    S <: Tuple ? parts : NamedTuple{fieldnames(S),parts}
 end
 _has_wide(x) = x isa Wide || x isa Parts && any(_has_wide, x.parts)
 _refuse_wide(where) = _refuse("a key of 64 bits, which `random_fold` gives, in ", where isa String ? where : string("`", where, "`"),

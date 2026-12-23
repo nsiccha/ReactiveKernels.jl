@@ -97,7 +97,6 @@ _column_type(::Type{T}) where {T} = T
 _column_type(::Type{<:NTuple{N,T}}) where {N,T<:Number} = Vector{T}
 @generated _stacks(::Arena{B}, ::Type{T}) where {B,T} = (T <: Union{Number,DeviceArray{<:Number}} || T <: NTuple{<:Any,Number}) &&
     isconcretetype(T) && any(V -> eltype(V) === (T <: Tuple ? fieldtype(T, 1) : eltype(T)), B.parameters)
-@generated _holds(::Arena{B}, ::Type{T}) where {B,T} = any(V -> eltype(V) === T, B.parameters)
 # Whether values of type `T`, which may be a union, are the arena's vectors of numbers
 # of one type that it has room for, and that type.
 @generated _makes_list(::Arena{B}, ::Type{T}) where {B,T} = T !== Union{} &&
@@ -123,7 +122,7 @@ _column_type(::Type{<:NTuple{N,T}}) where {N,T<:Number} = Vector{T}
     status(arena) == 0 && ntuple(k -> (_put!(out, values[order(k)], k); nothing), Val(N))
     out
 end
-@inline _put!(out::ArenaArray, value, k) = _write!(out, value, k)
+@inline _put!(out::StoredArray, value, k) = _write!(out, value, k)
 @inline _put!(out::Array, value, k) = (out[k] = value; nothing)
 @inline made(arena::Arena, ::typeof(fill), value::Number, dims::Integer...) = _filled(arena, value, dims)
 @inline made(arena::Arena, ::typeof(fill), value::Number, dims::Dims) = _filled(arena, value, dims)
