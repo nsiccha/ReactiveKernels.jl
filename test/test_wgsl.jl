@@ -294,6 +294,118 @@ end
     end
 end
 
+# What a page does that runs the same shader again and again. `seen` counts what
+# reaches the device: buffers made, writes, submissions, bytes to read back.
+@testset "wgsl_source: a page with sliders" begin
+    times = collect(range(0.0, 48.0; length = 19))
+    source = wgsl_source(wgsl_curve, 1.0, 0.1, 10.0, times; want = (:y, :top), shared = (:v, :times))
+    if rk_wgsl_available(source)
+        items = 700
+        ka, ke = [0.5 + 0.001k for k in 1:items], [0.05 + 0.0001k for k in 1:items]
+        answer = rk_wgsl_script(source, """
+            const seen = {}, count = (what, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
+            const watched = (device, limits = device.limits) => {
+              const bound = (o, f) => typeof o[f] === "function" ? o[f].bind(o) : o[f];
+              const queue = new Proxy(device.queue, { get: (q, f) => f === "writeBuffer" ? (...a) => { count("writes"); q.writeBuffer(...a); } :
+                f === "submit" ? (x) => { count("submits"); q.submit(x); } : bound(q, f) });
+              return new Proxy(device, { get: (d, f) => f === "queue" ? queue : f === "limits" ? limits : f === "createBuffer" ?
+                (b) => { count("buffers"); if (b.usage & GPUBufferUsage.MAP_READ) count("read", b.size); return d.createBuffer(b); } : bound(d, f) });
+            };
+            const lines = [], say = (what, x) => lines.push(what + " = " + x);
+            const did = (what, ...names) => { say(what, names.map((n) => seen[n] ?? 0)); for (const k in seen) delete seen[k]; };
+            const same = (a, b) => ["failures", "y", "top"].every((k) => a[k].length === b[k].length && a[k].every((x, i) => x === b[k][i]));
+            const error = (f) => (async () => f())().then(() => "none", (e) => e.name + ": " + e.message);
+            const items = $items, times = $(rk_wgsl_literal(times)), all = { ka: $(rk_wgsl_literal(ka)), ke: $(rk_wgsl_literal(ke)), times };
+            const plain = await prepare(device), runner = await prepare(watched(device));
+            const want = await plain.run({ items, inputs: { ...all, v: 10 } }), other = await plain.run({ items, inputs: { ...all, v: 20 } });
+            say("top", want.top.join(" "));
+            say("top of twice v", other.top.join(" "));
+            say("y", want.y.join(" "));
+
+            // Runs in one portion, once the first run has shown how long the items take.
+            const long = { items, milliseconds: 1e6 };
+            runner.keep(all);
+            say("kept", same(await runner.run({ ...long, inputs: { v: 10 } }), want));
+            await runner.run({ ...long, inputs: { v: 10 } });
+            did("before", "none");
+            say("only v changes", same(await runner.run({ ...long, inputs: { v: 20 } }), other));
+            did("made, written, submitted", "buffers", "writes", "submits");
+            const ka = all.ke.map((k) => 7 * k), changed = await plain.run({ items, inputs: { ...all, ka, v: 10 } });
+            runner.keep({ ka });
+            say("one is replaced", same(await runner.run({ ...long, inputs: { v: 10 } }), changed));
+            did("made and written", "buffers", "writes");
+            say("one for this run", same(await runner.run({ items, inputs: { ka: all.ka, v: 10 } }), want) && same(await runner.run({ items, inputs: { v: 10 } }), changed));
+            const few = times.slice(0, 7), short = await plain.run({ items, inputs: { ...all, times: few, v: 10 }, sizes: { y: [7] } });
+            runner.keep({ ka: all.ka, times: few });
+            say("fewer times", same(await runner.run({ items, inputs: { v: 10 }, sizes: { y: [7] } }), short));
+            runner.keep(all);
+
+            await runner.release();
+            did("before", "none");
+            const some = await runner.run({ ...long, inputs: { v: 10 }, results: ["top"] });
+            say("one result", Object.keys(some) + " " + some.top.every((x, i) => x === want.top[i]));
+            did("bytes to read", "read");
+            say("no result", Object.keys(await runner.run({ items, inputs: { v: 10 }, results: [] })));
+
+            did("before", "none");
+            say("portions", same(await runner.run({ items, inputs: { v: 10 }, milliseconds: 0 }), want));
+            say("more than one", seen.submits > 2);
+            const small = await prepare(watched(device, { maxStorageBufferBindingSize: 4096, maxBufferSize: 4096 }));
+            small.keep(all);
+            say("small buffers", same(await small.run({ items, inputs: { v: 10 } }), want) && same(await small.run({ items, inputs: { v: 20 } }), other));
+
+            const stop = new AbortController(), old = error(() => runner.run({ items, inputs: { v: 10 }, milliseconds: 0, signal: stop.signal }));
+            const newer = runner.run({ items, inputs: { v: 20 } });
+            const complete = async () => { const late = new AbortController(), r = runner.run({ ...long, inputs: { v: 10 }, signal: late.signal }); await undefined; late.abort(); return r; };
+            stop.abort();
+            say("stopped", (await old).split(":")[0]);
+            say("the newer one", same(await newer, other));
+            await runner.run({ ...long, inputs: { v: 10 } });
+            say("complete before it is stopped", same(await complete(), want));
+            say("stopped before", (await error(() => runner.run({ items, inputs: { v: 10 }, signal: stop.signal }))).split(":")[0]);
+            const dose = Float32Array.of(...all.ka), two = [runner.run({ items, inputs: { ka: dose, v: 10 } }), runner.run({ items, inputs: { ka: dose, v: 20 } })];
+            dose.fill(1);
+            say("changed after the call", same(await two[0], want) && same(await two[1], other));
+
+            say("no such input", await error(() => runner.keep({ kb: [1] })));
+            say("no such result", await error(() => runner.run({ items, inputs: { v: 10 }, results: ["tops"] })));
+            say("missing", await error(() => runner.run({ items })));
+            say("other items", await error(() => runner.run({ items: 3, inputs: { v: 10 } })));
+
+            const last = error(() => runner.run({ items, inputs: { v: 10 } }));
+            device.destroy();
+            say("lost", (await last).split(" (")[0]);
+            say("still lost", (await error(() => runner.run({ items, inputs: { v: 10 } }))).split(" (")[0]);
+            const again = await prepare(await (await navigator.gpu.requestAdapter()).requestDevice());
+            say("prepared again", same(await again.run({ items, inputs: { ...all, v: 10 } }), want));
+            return lines.join("\\n");""")
+        got = Dict(String.(split(line, " = "; limit = 2)) for line in split(answer, '\n'))
+        kernel = prepare(wgsl_curve; want = (:y, :top))
+        native = [kernel(ka[i], ke[i], 10.0, times) for i in 1:items]
+        numbers(name) = parse.(Float64, split(got[name]))
+        @test isapprox(numbers("y"), reduce(vcat, first.(native)); rtol = 2e-6)
+        @test isapprox(numbers("top"), last.(native); rtol = 2e-6)
+        @test isapprox(numbers("top of twice v"), last.(native) ./ 2; rtol = 2e-6)
+        for what in ("kept", "only v changes", "one is replaced", "one for this run", "fewer times", "portions", "more than one",
+                     "small buffers", "the newer one", "complete before it is stopped", "changed after the call", "prepared again")
+            @test (what, got[what]) == (what, "true")
+        end
+        # The shared numbers are the one write; a kept input that is replaced is another.
+        @test got["made, written, submitted"] == "0,1,2"
+        @test got["made and written"] == "0,2"
+        @test got["one result"] == "failures,top true"
+        # The curves, of four bytes a number, are not among them.
+        @test 2 * 4 * items <= parse(Int, got["bytes to read"]) < 4 * items * length(times)
+        @test got["no result"] == "failures"
+        @test got["stopped"] == got["stopped before"] == "AbortError"
+        @test got["no such input"] == "Error: there is no input \"kb\""
+        @test got["no such result"] == "Error: there is no result \"tops\": there are \"y\", \"top\""
+        @test got["missing"] == "Error: the input \"v\" is missing"
+        @test got["other items"] == "Error: \"ka\" has 700 entries, and 3 are needed"
+        @test got["lost"] == got["still lost"] == "DeviceLostError: the device was lost"
+    end
+end
+
 # The kernel and the JavaScript of the guide "WebGPU shaders".
 @kernel wgsl_concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))
@@ -312,6 +424,19 @@ end
         numbers = parse.(Float64, split(answer))
         native = prepare(wgsl_concentration; want = :top)
         @test numbers ≈ [0, 0, native(1.0, 0.1, 10.0, times), native(2.0, 0.2, 10.0, times), 2 * length(times)] rtol = 1e-6
+        slider = read(joinpath(@__DIR__, "..", "docs", "src", "assets", "webgpu-slider.mjs"), String)
+        answer = rk_wgsl_script(source, """
+            const { follow } = await import("./webgpu-slider.mjs");
+            const slider = Object.assign(document.createElement("input"), { type: "range", min: 1, max: 40, value: 10 }), drawn = [];
+            let last; const ended = new Promise((ok) => { last = ok; });
+            const draw = (top) => { drawn.push(top); if (slider.value === "40" && Math.abs(top[0] / drawn[0][0] - 0.25) < 1e-3) last(); };
+            await follow(slider, draw, [1.0, 2.0], [0.1, 0.2], $(rk_wgsl_literal(times)));
+            for (const value of [20, 30, 40]) { slider.value = value; slider.dispatchEvent(new Event("input")); }
+            await ended;
+            return [...drawn[0], ...drawn.at(-1)].join(" ");""";
+            files = ("webgpu-slider.mjs" => slider, "concentration.mjs" => string(source)))
+        tops = [native(1.0, 0.1, 10.0, times), native(2.0, 0.2, 10.0, times)]
+        @test parse.(Float64, split(answer)) ≈ [tops; tops ./ 4] rtol = 1e-6
     end
 end
 
