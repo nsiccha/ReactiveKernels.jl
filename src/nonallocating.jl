@@ -5507,6 +5507,7 @@ end
 
 # The type of a named array: its step's buffer, or else its planned type.
 function _nonalloc_array_type(prog, name, owners, types)
+    name isa Symbol || return Any
     owner = get(owners, name, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
     slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, name, Any)
@@ -5593,8 +5594,8 @@ end
 # reshaped array itself: an undeclared local, or one whose declared type already
 # holds it. Otherwise the assignment converts, and the conversion has to run.
 function _nonalloc_keeps_declared(prog, declared, name, rhs, owners, types, definitions, constants)
-    haskey(declared, name) || return true
-    D = last(declared[name])
+    _symbol_haskey(declared, name) || return true
+    D = last(declared[name::Symbol])
     A = _nonalloc_array_type(prog, rhs.args[2], owners, types)
     D isa Type && A isa DataType || return false
     shape = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops),
@@ -5653,15 +5654,15 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
-        name, rhs = st.args
+        name, rhs = st.args[1]::Symbol, st.args[2]
         # A named gather, reshape or vec can also be the operand. Its assignment
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
         step = _nonalloc_step_index(rhs, length(prog.ops))
         gather = step !== nothing && prog.ops[step] === _GatherStep() && !haskey(declared, name) &&
             length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
-            get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
-            get(types, rhs.args[5], Any) === Vector{Int}
+            _symbol_get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
+            _symbol_get(types, rhs.args[5], Any) === Vector{Int}
         header = counts[name] >= 2 && Meta.isexpr(rhs, :call) &&
                 length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
                 _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)} &&
@@ -5677,7 +5678,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
             elseif header && counts[name] == 2 && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum ||
-                    name in outer.args && (_nonalloc_product_step(prog, outer) ||
+                    _any_of(a -> a === name, outer.args) && (_nonalloc_product_step(prog, outer) ||
                                            _nonalloc_concatenate_step(prog, outer)))
                 reader = outer
             end

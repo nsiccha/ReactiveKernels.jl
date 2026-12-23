@@ -6525,7 +6525,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
            def_count[outputs[1][1]::Symbol] == 1
             op = _kernel_operation(authored_rhs, Symbol[authored_rhs], known; mod = mod)
             cost = 1.0
-            join_ref = (outputs[1][1] => authored_rhs) == converted_argument ?
+            join_ref = _runtime_call(==, outputs[1][1] => authored_rhs, converted_argument)::Bool ?
                        GlobalRef(@__MODULE__, :_kernel_alias_argument!) : alias_ref
             push!(recipe_statements, :($join_ref($graph_var,
                                      $port_values_var[$(port_indices[outputs[1][1]::Symbol])],

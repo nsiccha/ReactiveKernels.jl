@@ -79,8 +79,8 @@ are recorded in the git history only.
   before, until 256 in a row have had the same ones.
 - It also keeps the storage of a kernel with several outputs, or with a plate or
   a scan, that a loop or a comprehension calls, unless a result may be one of its
-  arguments; of a comprehension of arrays or records, `[(; value, slope) for …]`;
-  and of `stack` of such a list.
+  arguments; of a comprehension of arrays or records that it makes itself,
+  `[(; value, slope) for …]`; and of `stack` of a list of arrays.
 - It takes a statement with several results, `value, slope = g(x)`, which it
   refused, loops with `break` and `continue`, and stores of whole columns and
   ranges, `x[:, k] = v`.
@@ -136,6 +136,12 @@ are recorded in the git history only.
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
 - **Fixed:** `js_source` translates a plate whose cells the bound data split
   into groups again. Since 0.2.267 it stopped with `iterate`.
+- **Fixed:** code that builds a kernel, compiled into the package or into a
+  package that uses it, stays in use when a package compares its own type with
+  a `Symbol`, as NLopt does. Since 0.2.271 a part of it was compiled again.
+- **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
+  of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
+  Since 0.2.261 that kernel copied it first, which took twice the memory.
 
 ## 0.2.275
 
