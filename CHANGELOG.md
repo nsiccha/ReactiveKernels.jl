@@ -70,6 +70,13 @@ are recorded in the git history only.
 - In `prepare_nonallocating`, a scan's step may put an array it computed, or its
   state, into an array of arrays, as in `fill(0.5 .* state, 1)`. Later iterations
   no longer overwrite the arrays of earlier ones.
+- `cpp_source` translates a sum over several indices with a condition,
+  `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`.
+- **Fixed, wrong results:** in `cpp_source`, in a sum over several indices such as
+  `sum(i * j for i in 1:n, j in 1:i)`, the second range read the first index. In
+  Julia it reads the variable `i` of the kernel, and so does C++ now. Such a sum
+  also adds its terms in Julia's order, first index fastest, so its last digits
+  agree with the native kernel's.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
 

@@ -71,8 +71,8 @@ end
     y = real.(fft(x))
 end
 
-# `_`, and a named element left unread; the last generator's outer element
-# is read only by the inner sequence.
+# `_`, and named elements left unread: in the last two sums the second index,
+# then the first.
 @kernel unread_loop(n::Int64) = begin
     y = begin
         total = 0.0
@@ -87,7 +87,7 @@ end
 end
 @kernel unread_generator(n::Int64) = begin
     y = sum(1.0 for _ in 1:n) + sum(Float64(i) for i in 1:n, j in 1:2) +
-        sum(Float64(j) for i in 1:n, j in 1:i)
+        sum(Float64(j) for i in 1:n, j in 1:2)
 end
 @kernel unread_comprehension(n::Int64) = begin
     y = [1.0 for j in 1:n]
@@ -194,7 +194,7 @@ const LOCALS = ((local_unread, :y), (tuple_unread, :y), (pair_unread, :y), (reco
                 (array_unread, :y), (chain_unread, :y), (body_unread, :y),
                 (keyword_unread, :y), (keyword_arms_unread, :y))
 const CONDITIONED = ((equal_branch, :y), (equal_while, :steps))
-const UNREAD = ((unread_loop, :y, 2), (unread_generator, :y, 2), (unread_comprehension, :y, 1))
+const UNREAD = ((unread_loop, :y, 2), (unread_generator, :y, 3), (unread_comprehension, :y, 1))
 const TRANSFORMS = ((real_transforms, :y), (complex_transform, :y))
 const EARLY = ((and_early, :y), (or_early, :y), (nested_early, :y), (rising, :y))
 

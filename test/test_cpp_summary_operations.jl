@@ -128,11 +128,25 @@ end
 # A sum over a tuple of a Float64 and an Int64, refused until 0.2.133.
 @form BOTH tuple_mixed_sum [sum((x[1], n))]
 
+# A sum over several indices. Julia evaluates every range before an index
+# exists, so `n` in the range of `j` is the argument, and it runs the first
+# index fastest, which decides the last digits. C++ did neither before 0.2.283,
+# and refused a condition on more than one index.
+@form BOTH sum_order [sum(x[i] / (i + 3j) for i in eachindex(x), j in 1:4; init = 0.0)]
+@form BOTH sum_outer_name [sum(1.0 * n * j for n in 1:3, j in 1:n; init = 0.0)]
+@form BOTH sum_unseeded [isempty(x) || isempty(k) ? 0.0 : sum(x[i] / j for i in eachindex(x), j in k if j < 9)]
+@form BOTH sum_pairs [sum(x[i] * x[j] / 3 for i in eachindex(x), j in eachindex(x) if i < j; init = 0.0)]
+@form BOTH sum_triples [sum(x[i] / j + l for i in eachindex(x), j in 1:n, l in k if i + j > l; init = 0.5)]
+@form BOTH sum_computed [sum(u - w / 3 for u in 2 .* x, w in 0.5 .+ k if u * w > 0; init = 0.0)]
+@form BOTH sum_inner_arrays [sum(sum(x .* j) - i for i in 1:n, j in k if sum(x) > i - j; init = 0.0)]
+@form BOTH sum_out_of_bounds [sum(x[i + j] for i in eachindex(x), j in k if i > j; init = 0.0)]
+
 const REFUSED = Pair{Symbol,Any}[]
 @form REFUSED repeat_tuple repeat(x; inner = (2,))
 @form REFUSED repeat_other repeat(x; inner = 2, dims = 1)
 @form REFUSED nested_rows [x[1:i] for i in k for _ in 1:2]
 @form REFUSED filtered_pairs [x[i] * j for i in 1:n, j in k if i > j]
+@form REFUSED sum_destructured [sum(a * b for (a, b) in zip(x, k); init = 0.0)]
 @form REFUSED tuple_over_vector Tuple(v for v in x)
 @form REFUSED mapped_runtime_count map(+, x, x)
 @form REFUSED float_modulus [mod(v, 2.0) for v in x]
@@ -235,6 +249,7 @@ struct VectorOut{T}; data::Ptr{T}; capacity::Int64; length::Int64; end
     for (name, spec) in REFUSED, runtime in (:portable, :exceptions)
         @test_throws CppEmissionError cpp_source(spec; want = :result, name, runtime)
     end
+    @test_throws r"a sum over a destructured index" cpp_source(sum_destructured; want = :result)
     for (name, spec) in PORTABLE_ONLY
         @test_throws CppEmissionError cpp_source(spec; want = :result, name, runtime = :exceptions)
     end
