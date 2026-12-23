@@ -24,61 +24,39 @@ are recorded in the git history only.
 
 ## 0.2.261
 
-- `cut_at(procedure, names...)` cuts a method at several open calls at once.
-  `Cut` lists them in `calls`, and `waits_for` says which one a phase waits
-  for; a cut at one name keeps `callee`, `request` and `supplied`. `run_cut`,
-  `prepare_device` and `launch!` take one function for each name. A batch
-  makes each call for the items that wait for it.
-- `cut_at` cuts at a call in the test of a `while`, which it refused.
-- `KernelSpec(procedure)` turns a mapped kernel into a loop, so `cpp_source`,
-  `cpp_entry`, `jax_source` and derivative kernels take a method with mapped
-  kernels. Results of different sizes now fail with "replacement slice axes",
-  still a `DimensionMismatch`.
-- `jax_source` translates a comprehension whose elements are matrices or larger
-  arrays, and `stack` of a list of them.
-- `ReplaceSlice(…; add = true)` adds a value to a slice, on every target.
-  Passes of an independent loop may add to the same slice, which JAX does
-  with one operation after the map.
-- **Fixed, wrong results:** `jax_source` lost `A .= x` and `A .op= x` in a loop
-  or a branch of a kernel. A loop with `a .+= x` left `a` as it was, without an
-  error, since 0.1.622. `a = a .+ x` was not affected. `A[:, j] .+= x`, which
-  was refused, now translates.
-- **Fixed, wrong results:** `jax_source` also lost a write that an element of a
-  comprehension, a generator or `map(e -> …, x)` makes to a local around it, as
-  in `[(a[1] += e; e) for e in x]`. It now refuses it and names the local, as it
-  did for a function with a name. Write such a kernel as a loop.
-- C++ takes `stack` of a generator, `stack(t.slope for t in terms)`.
-- JAX takes `collect(T, x)`, which stopped with an internal error.
-- `KernelSpec(procedure)` of a method that replaces a slice of an input copies
-  the input first, so `cpp_source` and `cpp_entry` take the method. They
-  refused it as a write to a borrowed input.
-- In the device form a value may be a tuple of numbers, arrays and further
-  tuples: as an input, as a result, and kept between two entries of a cut.
-
-## 0.2.260
-
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
   branches), with all arithmetic in the kernels it calls. A form is checked
   when it is built, and `interpret` runs it step by step. The guide is
   [Methods as structured forms](docs/src/procedures.md).
 - `KernelCallee(spec; have, want, bound)` makes a kernel something a step can
-  call. `KernelSpec(procedure)` is a whole method as one kernel, so
-  `prepare`, `jax_source` and `cpp_source` take it.
+  call. `KernelSpec(procedure)` is a whole method as one kernel, also when it
+  maps a kernel over a batch, so `prepare`, `jax_source`, `cpp_source`,
+  `cpp_entry` and derivative kernels take it.
 - `cut_at`, `batched` and `update_in_place` turn a form into another one: cut
-  at an open call and entered again with its results, applied to a batch, and
+  at open calls and entered again with their results, applied to a batch, and
   with replaced slices written into the array they replace.
+- `cut_at(procedure, names...)` cuts at one or several open calls, also at one
+  in the test of a `while`. `Cut` lists them in `calls`, and `waits_for` says
+  which one a phase waits for. `run_cut`, `prepare_device` and `launch!` take
+  one function for each name. A batch makes each call for the items that wait
+  for it.
 - `julia_function`, `ProceduresCpp.cpp_function` and
   `ProceduresJAX.jax_function` print a form without going through a kernel.
   In JAX a loop with `independent = true` is one `jax.vmap`. Its passes may
   replace a slice at an index of their own, also in a branch that some of them
   skip: all slices are read, computed and written together.
+- `ReplaceSlice(…; add = true)` adds a value to a slice, on every target.
+  Passes of an independent loop may add to the same slice, which JAX does
+  with one operation after the map.
 - `ReactiveKernels.ProceduresDevice` runs a method for many items in storage
   that is set aside first: a run allocates nothing and throws nothing.
   `prepare_device` and `launch!` do so on the CPU, and on a GPU with
   KernelAbstractions loaded. `DeviceGradient` takes a gradient with Enzyme
   inside the kernel; `prepare_device` of a cut method leaves it to a function
-  that is called between the kernels, for all items at once.
+  that is called between the kernels, for all items at once. A value may be a
+  tuple of numbers, arrays and further tuples: as an input, as a result, and
+  kept between two entries of a cut.
 - `prepare_nonallocating(procedure; externals)` is a method for one item in
   storage it keeps. It allocates nothing after the first call, takes any size
   and throws what the ordinary function throws.
@@ -119,11 +97,22 @@ are recorded in the git history only.
   and further such records, `terms = [f(i, j) for i in a, j in b]`. A generator
   reads an array with several axes, so `[t.value for t in terms]` is a matrix
   and `stack(t.slope for t in terms)` an array with three axes. Before,
-  `map(xs) do x ... end` was the way, for vectors only.
-- Fixed: in `jax_source`, a generator over records made from a padded row, such
-  as `sum(y.a * y.b for y in ys)` after `ys = map(r) do v (; a = v, b = 2v) end`
-  inside a plate over rows of different lengths, also counted the padding. The
-  result was wrong without an error.
+  `map(xs) do x ... end` was the way, for vectors only. The elements may also
+  be matrices or larger arrays, and `stack` takes a list of them.
+- C++ takes `stack` of a generator, `stack(t.slope for t in terms)`.
+- `jax_source` takes `collect(T, x)`, which stopped with an internal error.
+- **Fixed, wrong results:** `jax_source` lost `A .= x` and `A .op= x` in a loop
+  or a branch of a kernel. A loop with `a .+= x` left `a` as it was, without an
+  error, since 0.1.622. `a = a .+ x` was not affected. `A[:, j] .+= x`, which
+  was refused, now translates.
+- **Fixed, wrong results:** `jax_source` also lost a write that an element of a
+  comprehension, a generator or `map(e -> …, x)` makes to a local around it, as
+  in `[(a[1] += e; e) for e in x]`. It now refuses it and names the local, as it
+  did for a function with a name. Write such a kernel as a loop.
+- **Fixed, wrong results:** in `jax_source`, a generator over records made from
+  a padded row, such as `sum(y.a * y.b for y in ys)` after `ys = map(r) do v (;
+  a = v, b = 2v) end` inside a plate over rows of different lengths, also
+  counted the padding. The result was wrong without an error.
 - Fixed: `jax_source` read the shorthand `(; t.slope)` for `(; slope = t.slope)`
   as a field `t`. `cpp_source` refused it and now translates it.
 - `jax_source` translates `sort`, `sortperm` (with `rev` and `by`),
@@ -132,11 +121,12 @@ are recorded in the git history only.
   `quantile` too.
 - Fixed: `prepare(spec; bound)` of a branch that gives several results and
   whose condition is not bound threw `ArgumentError: Tuple contains 2 elements`.
-- Fixed: a kernel called in a loop, a branch or a comprehension wrote the
-  caller's variable where a value inside it had the same name, if the called
-  kernel declares the type of an input or a value. With `y = x .+ h` in the
-  called kernel, the caller's own `y` was lost without an error, natively and
-  in the generated modules. Versions since 0.1.442 are affected.
+- **Fixed, wrong results:** a kernel called in a loop, a branch or a
+  comprehension wrote the caller's variable where a value inside it had the
+  same name, if the called kernel declares the type of an input or a value.
+  With `y = x .+ h` in the called kernel, the caller's own `y` was lost without
+  an error, natively and in the generated modules. Versions since 0.1.442 are
+  affected.
 - Fixed: `ad_gradient` of a `replica` of a prepared derivative threw
   `UndefVarError: B`.
 - `cpp_source` and `jax_source` translate `count_ones`, `count_zeros`,

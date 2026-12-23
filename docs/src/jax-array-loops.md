@@ -152,7 +152,7 @@ field has the same size in every element. A generator can read them, with the
 axes they have: after `terms = [f(i, j) for i in a, j in b]`,
 `[t.value for t in terms]` is a matrix and `stack(t.slope for t in terms)` has
 the axis of `slope` first. No range of such a comprehension can end at data
-(0.2.260 and later).
+(0.2.261 and later).
 
 The elements may also be matrices or larger arrays: with
 `pages = [(x * x') .* c for c in factors]`, `stack(pages)` is the array of

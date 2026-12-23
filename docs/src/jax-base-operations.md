@@ -61,7 +61,7 @@ non-integer ends.
 ## Order statistics
 
 `sort(x)` and `sortperm(x)` of a vector of numbers translate in the JAX
-functions (RK 0.2.260), with `rev` and `by`, and so do
+functions (RK 0.2.261), with `rev` and `by`, and so do
 `searchsortedfirst(v, a)` and `searchsortedlast(v, a)`. The order is Julia's:
 `-0.0` before `0.0`, NaN last, equal entries in their order. With `s = sort(x)`,
 `(searchsortedfirst.(Ref(s), x) .+ searchsortedlast.(Ref(s), x)) ./ 2` are the
