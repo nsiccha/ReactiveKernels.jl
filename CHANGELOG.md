@@ -39,6 +39,8 @@ are recorded in the git history only.
 - **Fixed:** an `@inbounds` around the call of a helper, as in `@inbounds r = pick(x, k)`,
   also switched off the check of `x[k]` in the helper. An index outside the array now
   throws, as in Julia.
+- **Fixed:** a name that holds a vector after one branch and a matrix after the other
+  threw a `MethodError` in some reads, as in `sum(vec(v))` or `z .+ reshape(v, 2, 3)`.
 - In a program of `prepare_nonallocating`, a loop that assigns a name more than
   once keeps the storage of every array it can no longer read. Before, `x = A * x`
   after `x = points[:, k]`, or one name for the results of two kernel calls,
