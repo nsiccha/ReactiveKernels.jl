@@ -391,6 +391,7 @@ end
                          (jax_second_local_apart, (x,)))
         want = Tuple(o.name for o in outputs(spec))
         native = prepare(spec; want)(map(copy, args)...)
+        length(want) == 1 && (native = (native,))
         source = jax_source(spec; want)
         rk_jax_available() || continue
         emitted = rk_jax_evaluate(source, :kernel, args).value
@@ -489,4 +490,137 @@ end
         m, source = [4.0 1.0; 2.0 1.0; 5.0 3.0], jax_source(jax_second_turned_row; want = :y)
         @test_throws Exception rk_jax_evaluate(source, :kernel, (m,))
     end
+end
+
+# Forms that a wrong link would refuse or change.
+@traceable second_normalised(cache, x) = begin
+    v = view(cache.work, :, 1)
+    v .= x ./ sum(x)
+    sum(v .* x)
+end
+@traceable second_pair(a) = (a, 2 .* a)
+@traceable second_inner_view(a) = begin
+    v = view(a, 1:2)
+    v
+end
+@kernel jax_second_forms(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    scratch = second_normalised((; work = zeros(3, 2)), x)
+    rebound = let a = copy(x), b = a, q = 0, n = 0
+        ((b, q), n) = ((copy(x), 2), 1)
+        b .= 0.0
+        a .+ q .* n
+    end
+    # A copy of a column, whichever way the view is written.
+    columns = let a = copy(m), r = [copy(x), copy(x)]
+        for (k, v) in enumerate(eachcol(a))
+            r[k] = v
+            v .= 0.0
+        end
+        r[2] .+ a[:, 1]
+    end
+    named = let a = copy(m), r = [copy(x), copy(x)]
+        v = second_first_column(a)
+        r[1] = v
+        v .= 7.0
+        r[1]
+    end
+    # A view of a record's field, in a loop, with the record read afterwards.
+    field = let st = (; m = copy(m), n = 2.0)
+        for k in 1:2
+            v = view(st.m, :, k)
+            v .= x .* k
+        end
+        st.m[:, 2] .* st.n .+ st.m[:, 1]
+    end
+    later_range = let r = [x .* i for i in 1:2]
+        for row in r, k in eachindex(row)
+            row[k] *= 2
+        end
+        r[1]
+    end
+    own_entry = let a = copy(x), r = (; low = a[1], a)
+        a .= 0.0
+        r.low .+ r.a
+    end
+    # Each pass takes its entry as the passes before left it.
+    running = let a = copy(x), s = 0.0
+        for v in a
+            a .*= 2
+            s += v
+        end
+        s
+    end
+    drawn = let a = copy(x)
+        (b, d) = second_pair(a)
+        d .= 0.0
+        a
+    end
+end
+
+@testset "jax_source: views of fields, columns in lists, nested targets" begin
+    x, m = [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0]
+    want = Tuple(o.name for o in outputs(jax_second_forms))
+    native = prepare(jax_second_forms; want)(copy(x), copy(m))
+    @test native[5] == [5.0, 15.0, 20.0]
+    source = jax_source(jax_second_forms; want)
+    if rk_jax_available()
+        emitted = rk_jax_evaluate(source, :kernel, (x, m)).value
+        for (name, n, e) in zip(want, native, emitted)
+            @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
+        end
+    end
+end
+
+# What the pass leaves as an error for the translation, by the source alone.
+@testset "jax_source: stores that are errors where the other name is read" begin
+    errors(ex) = begin
+        found = Any[]
+        completed = ReactiveKernels._jax_complete_writes(Base.remove_linenums!(ex), [:x, :m],
+            head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ()))
+        ReactiveKernels._jax_each_added(a -> a.statement === nothing && push!(found, a), completed)
+        !isempty(found)
+    end
+    for ex in (
+            # Local functions that write their argument through another name.
+            :(a = copy(x); f = w -> begin v = view(w, 1:2); v .= 0.0; nothing end; f(a); a),
+            :(r = [copy(x)]; f = w -> begin for q in w; q .*= 2; end; nothing end; f(r); r[1]),
+            :(a = copy(x); g = w -> begin w .= 0.0; nothing end; f = u -> g(u); f(a); a),
+            :(a = copy(x); f = function (w); w .= 0.0; nothing; end; f(a); a),
+            # Functions that are handed the arrays.
+            :(r = [copy(x)]; s = mapreduce(q -> begin q .*= 2; sum(q) end, +, r); s + sum(r[1])),
+            :(r = [copy(x)]; s = sum(q -> begin q .*= 2; sum(q) end, r; init = 0.0); s + sum(r[1])),
+            :(r = [copy(x)]; s = map(r) do q; q .*= 2; sum(q); end; sum(s) + sum(r[1])),
+            :(r = (; p = [copy(x)]); s = map(q -> begin q .*= 2; sum(q) end, r.p); sum(r.p[1])),
+            :(a = copy(m); s = map(q -> begin q .*= 2; sum(q) end, eachcol(a)); sum(a)),
+            :(a = copy(x); b = copy(x); for (r, y) in ((a, 2.0), (b, 3.0)); r .*= y; end; a),
+            # Values that share an array.
+            :(a = copy(x); b = let d = a; d end; b .= 0.0; a),
+            :(a = copy(x); (b, d) = second_pair(a); b .= 0.0; a),
+            :(a = copy(x); v = second_inner_view(a); v .= 0.0; a),
+            :(a = copy(m); v = [view(a, :, k) for k in 1:2]; v[1] .= 0.0; a),
+            :(r = [copy(x)]; q = [w for w in r]; q[1] .= 0.0; r[1]),
+            :(r = [copy(x)]; q = vcat(r, [x]); q[1] .= 0.0; r[1]),
+            # The inner `a` hides the array.
+            :(a = copy(x); b = a; let a = a; b .+= 1; sum(a) end; v = view(a, 1:2); v .+= 1.0; sum(a)))
+        @test errors(ex)
+    end
+    for ex in (:(a = copy(x); f = w -> sum(w); f(a); a),
+               :(a = copy(x); b = let d = copy(a); d end; b .= 0.0; a),
+               :(r = [copy(x)]; q = [2 .* w for w in r]; q[1] .= 0.0; r[1]),
+               :(st = (; m = copy(m), n = 2.0); v = view(st.m, :, 1); v .= 0.0; st.n + sum(v)))
+        @test !errors(ex)
+    end
+end
+
+@kernel jax_second_rebound_input(x::Vector{Float64}) = begin
+    z = begin
+        x .+= 1
+        x = x ./ 2
+        sum(x)
+    end
+    y = x .+ z
+end
+@testset "jax_source: an input that a statement writes before it names another array" begin
+    @test_throws "writes into `x`, which the kernel reads afterwards" jax_source(
+        jax_second_rebound_input; want = :y)
 end

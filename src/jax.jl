@@ -4387,8 +4387,10 @@ end
 # `k`th positional argument in place: by index (`w[i] = v`, `w[i] += v`),
 # whole (`w .= v`), or by passing it on to a callee that may. `memo` holds each `(typeof(f), k)`
 # decided, `false` while deciding it (a recursive call adds no write).
-function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
-    key = (typeof(f), k)
+# Where only the types of a call can tell, as in `r = rows[k]; r .= 0`, the
+# answer is `perhaps`.
+function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = false)
+    key = (typeof(f), perhaps ? -k : k)
     haskey(memo, key) && return memo[key]
     memo[key] = false
     written = any(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
@@ -4399,7 +4401,7 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
         completed = _jax_complete_writes(body, names, head -> head isa Symbol &&
             haskey(captures, head) ? getfield(captures, head) : _jax_static_callee(mod, head, ());
             live = names, memo)
-        completed === body || (body = _jax_certain_stores(completed))
+        completed === body || (body = perhaps ? completed : _jax_certain_stores(completed))
         rebound, inplace = Set{Symbol}(), Set{Symbol}()
         _jax_write_targets!(rebound, inplace, body)
         formal in inplace && return true
