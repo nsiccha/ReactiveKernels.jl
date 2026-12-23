@@ -87,10 +87,10 @@ are recorded in the git history only.
   32 bytes per call there.
 - **Fixed:** in `prepare_nonallocating`, a scan with named history columns,
   `history = (a = 0.0, b = 0.0)`, allocated 96 bytes per call.
-- **Fixed:** a method prepared with `prepare_nonallocating(procedure)` allocated
-  on every call when it had 32 inputs or more. An input that the method writes
-  before it reads it is no longer copied in, and a loop that carries many arrays
-  compiles to less code.
+- **Fixed:** a method prepared with `prepare_nonallocating(procedure)` or
+  `prepare_device` allocated on every call when it had about 30 inputs or more,
+  and a GPU refused it. An input that the method writes before it reads it is no
+  longer copied in, and a loop that carries many arrays compiles to less code.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
