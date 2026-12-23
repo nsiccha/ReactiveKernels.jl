@@ -19,6 +19,8 @@ less(n) = n - 1
 positive(n) = n > 0
 opposite(b) = !b
 const FLOATS, COUNTS = (:a, :b), (:n, :k)
+# The test of a `while` asks nothing, always, or in a branch.
+asked(s, x, y) = pick(s, (P.Step[], P.Step[Call(x, ask, y)], P.Step[If(:go, [Call(x, ask, y)])]))
 block(s, depth) = P.Step[t for _ in 1:next_random(s) % 3 + 1 for t in step(s, depth)]
 function step(s, depth)
     kind = next_random(s) % (depth > 0 ? 12 : 7)
@@ -31,7 +33,7 @@ function step(s, depth)
     kind == 6 ? [Assign([x], [y])] :
     kind == 7 ? [If(:go, block(s, depth - 1), next_random(s) % 2 == 0 ? P.Step[] : block(s, depth - 1))] :
     kind == 8 ? [call(n, case_of, k), Switch(n, [block(s, depth - 1) for _ in 1:3])] :
-    kind == 9 ? [Literal(:left, 3), While([call(:left, less, :left), call(:more, positive, :left)], :more, block(s, depth - 1))] :
+    kind == 9 ? [Literal(:left, 3), While([call(:left, less, :left); asked(s, x, y); call(:more, positive, :left)], :more, block(s, depth - 1))] :
     [Repeat(n, block(s, depth - 1); index = pick(s, (nothing, :n, :k)), until = pick(s, (nothing, :go)),
         next = pick(s, (nothing, :n, :k)))]
 end

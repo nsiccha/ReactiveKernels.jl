@@ -184,8 +184,17 @@ end
 # body is entered without the test, which ran before the procedure waited. The
 # loop has a condition of its own, because the one of the original is read
 # elsewhere and holds what the original's steps gave it.
+#
+# A call in the test: the steps of the test become the first steps of the body,
+# and a flag of the loop says whether the rest of the pass runs. No step is
+# written twice, so a call stays one place to continue at.
 function _cut_step!(x::_Cutter, out, run, s::While, flush)
-    any(t -> _has_cut(x, t), s.test) && _cut_refuse(x, "a call is in the test of `", _step_label(s), "`")
+    if any(t -> _has_cut(x, t), s.test)
+        more = _fresh!(x, :more, Bool)
+        push!(run, Literal(more, true))
+        body = [s.test; Assign([more], [s.condition]); If(more, s.body)]
+        return _cut_step!(x, out, run, While(Step[], more, body), flush)
+    end
     flush()
     again = _fresh!(x, :again, Bool)
     _inside!(x) do enter
@@ -217,8 +226,8 @@ entered again with that phase and the results, it continues behind the call.
 See [`Cut`](@ref) for what it takes and returns, and [`run_cut`](@ref) for a
 driver.
 
-Calls in branches and loops are cut where they stand, any number of them.
-Refused: a call in the test of a `while` and a mapped call. Cut before
+Calls in branches, loops and the test of a `while` are cut where they stand,
+any number of them. Refused: a mapped call. Cut before
 [`update_in_place`](@ref): a procedure that already says where storage is
 reused is refused, because the cut changes which names share storage.
 """

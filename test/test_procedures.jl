@@ -48,11 +48,6 @@ end
     cuts = 0
     for case in PROCEDURE_CASES, callee in externals(case.procedure)
         p, name = case.procedure, callee.name
-        if p.name === :advance && name === :under
-            # The call is the test of the `while`.
-            @test_throws ProcedureError cut_at(p, name)
-            continue
-        end
         c = cut_at(p, name)
         cuts += 1
         f = CASE_FUNCTIONS[name]
@@ -691,6 +686,12 @@ end
     # The condition of a `while` that has ended is a result, and a call comes after it.
     @test agrees(Procedure(:after; inputs = [:x => Float64, :n => Int], outputs = (:x, :more), types = (; more = Bool),
         body = [While([Call(:more, f(positive), :n)], :more, [Call(:x, ask, :x), Call(:n, f(less), :n)]), Call(:x, ask, :x)]), 8.0, 3)
+    # A `while` that asks in its test and in its body, and whose test is read after it.
+    big(x) = x > 1
+    asking = Procedure(:asking; inputs = [:x => Float64], outputs = (:x, :y, :more), types = (; more = Bool),
+        body = [While([Call(:y, ask, :x), Call(:more, f(big), :y)], :more, [Call(:x, ask, :y)])])
+    @test cut_at(asking, :ask).sites == 2
+    @test agrees(asking, 64.0) && agrees(asking, 1.0)
     # An index the body assigns after the call.
     @test agrees(Procedure(:index; inputs = [:x => Float64, :n => Int], outputs = (:x, :i, :last), types = (; i = Int, last = Int),
         body = [Literal(:i, 0), Literal(:last, 0), Repeat(:n, [Assign(:last, :i), Call(:x, ask, :x), Call(:i, f(less), :i)]; index = :i)]), 8.0, 3)
@@ -882,7 +883,7 @@ P.choose!(t::Numbered, out, selector, cases, site, number) =
     for case in PROCEDURE_CASES
         p = case.procedure
         for q in (p, update_in_place(p), batched(p), (cut_at(p, c.name).procedure for c in externals(p)
-                if !(p.name === :partial || (p.name === :advance && c.name === :under)))...)
+                if p.name !== :partial)...)
             t = Numbered(P.JuliaTarget(), Pair{Int,ErrorSite}[], Pair{Int,Callee}[])
             statements(t, q)
             all_sites = error_sites(q)
