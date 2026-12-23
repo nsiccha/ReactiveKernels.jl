@@ -27,7 +27,8 @@ The method needs storage for derivatives, the `shadows` of a
 The arguments of the density and what elementwise expressions make of them are
 computed where they are read, not stored, and the gradient allocates nothing.
 Such an array cannot be written; `copy(2 .* q)` can. For arrays that are stored,
-Enzyme saves numbers in memory it allocates, which is slow on a GPU.
+a matrix product among them, Enzyme saves numbers in memory it allocates, which is
+slow on a GPU. `@allocated` does not count that memory.
 """
 struct DeviceGradient{F,A<:Tuple}
     density::F
