@@ -178,9 +178,11 @@ end
 # `Array`s. The declaration goes, and what it did to an assigned value, the
 # conversion, stays (`_arena_local`). The code says that it is to be inlined: an
 # `@inline` at its call does not reach it, and a call hands the arena over in
-# memory, which made a trajectory on a GPU six times slower.
+# memory, which made a trajectory on a GPU six times slower. For the same reason a
+# plate's loop stands where it is called, and not in a function of its own.
 function _arena_code(k::PreparedKernel)
-    code = _with_arena_locals(k.ast, _array_locals!(Dict{Symbol,DataType}(), k.ast))
+    ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
+    code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,DataType}(), ast))
     compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
 end
 # The arena's name in that code, its first argument.
@@ -196,13 +198,6 @@ function _array_locals!(found, ex)
 end
 function _with_arena_locals(ex, types, mod = nothing)
     ex isa Expr && ex.head !== :quote || return ex
-    if ex.head === :call && _program_block(ex.args[1])
-        # A loop in a function of its own, called where it stands: that function gets
-        # the arena as an argument too.
-        f, arguments... = Any[_with_arena_locals(a, types, mod) for a in ex.args]
-        _has_name(f.args[2], _ARENA) || return Expr(:call, f, arguments...)
-        return Expr(:call, Expr(f.head, Expr(:tuple, _ARENA, f.args[1].args...), f.args[2]), _ARENA, arguments...)
-    end
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types, mod) for d in ex.args)...)
     (_sized_comprehension(ex) || _sized_stack(ex)) &&
         return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
@@ -222,8 +217,6 @@ function _with_arena_locals(ex, types, mod = nothing)
     end
     Expr(ex.head, Any[_with_arena_locals(a, types, mod) for a in ex.args]...)
 end
-_program_block(f) = Meta.isexpr(f, (:function, :->), 2) && Meta.isexpr(f.args[1], :tuple)
-_has_name(ex, name) = ex === name || ex isa Expr && !(ex.head in (:quote, :inert)) && any(a -> _has_name(a, name), ex.args)
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
 @inline function _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N}

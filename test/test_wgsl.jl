@@ -294,6 +294,53 @@ end
     end
 end
 
+# Plates: one number per cell, one that reads another's result, a plate in a cell, a
+# table over two axes, records between two plates, and arrays that a cell makes.
+@kernel wgsl_plates(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    doubled = plate(eachindex(x)) do s
+        cell::Float64 = 2.0 * x[s]
+    end
+    shifted = plate(eachindex(x)) do s
+        moved::Float64 = doubled[s] + s
+    end
+    inner = plate(eachindex(x)) do s
+        rows = plate(1:size(m, 1)) do i
+            entry::Float64 = m[i, s] * x[s]
+        end
+        total::Float64 = sum(rows)
+    end
+    table = plate(x, reshape(x, 1, :)) do a, b
+        difference::Float64 = a - 2.0 * b
+    end
+    paired = plate(x) do v
+        (v - 1.0, v + 1.0)
+    end
+    product = plate(paired) do p
+        p[1] * p[2]
+    end
+    listed = plate(eachindex(x)) do s
+        made::Float64 = sum([v * x[s] for v in x])
+    end
+end
+@testset "wgsl_source: plates" begin
+    want = (:doubled, :shifted, :inner, :table, :product, :listed)
+    x, m = [0.3, 0.1, 0.2, 0.4], [1.0 2.0 3.0 4.0; 5.0 6.0 7.0 8.0]
+    source = wgsl_source(wgsl_plates, x, m; want)
+    kernel = prepare(wgsl_plates; want)
+    if rk_wgsl_available(source)
+        for n in (4, 3, 0)
+            given = [(scale .* x[1:n], m[:, 1:n] ./ scale) for scale in (1.0, -2.5)]
+            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(given)), m = reduce(vcat, vec.(last.(given)))), 2;
+                sizes = "{ x: [$n], m: [2, $n], doubled: [$n], shifted: [$n], inner: [$n], table: [$n, $n], product: [$n], listed: [$n] }")
+            @test all(iszero, got["failures"])
+            natives = [kernel(g...) for g in given]
+            for (k, name) in enumerate(want)
+                @test isapprox(get(got, string(name), Float64[]), reduce(vcat, (vec(w[k]) for w in natives)); rtol = 2e-6)
+            end
+        end
+    end
+end
+
 # The kernel and the JavaScript of the guide "WebGPU shaders".
 @kernel wgsl_concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))

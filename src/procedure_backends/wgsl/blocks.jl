@@ -243,10 +243,11 @@ function _alike!(out, item, block, like, x)
     out
 end
 
-# The blocks after which Julia throws whatever follows. What they do before that,
-# such as making the message, has no place in a shader.
+# The blocks from which no way leads to a return: Julia throws there, whatever
+# follows. What they do before that, such as making the message in a loop, has no
+# place in a shader.
 function _failing_blocks(code, cfg, type_of_value)
-    failing = map(cfg.blocks) do block
+    throws = map(cfg.blocks) do block
         any(block.stmts) do i
             st = code[i]
             st isa Core.ReturnNode ? !isdefined(st, :val) :
@@ -254,12 +255,14 @@ function _failing_blocks(code, cfg, type_of_value)
                 type_of_value(i) === Union{}
         end
     end
-    while true
-        more = [b for b in eachindex(failing) if !failing[b] && !isempty(cfg.blocks[b].succs) &&
-                all(s -> failing[s], cfg.blocks[b].succs)]
-        isempty(more) && return failing
-        failing[more] .= true
+    returns = [!throws[b] && code[last(cfg.blocks[b].stmts)] isa Core.ReturnNode for b in eachindex(throws)]
+    queue = findall(returns)
+    while !isempty(queue)
+        for from in cfg.blocks[pop!(queue)].preds
+            from == 0 || throws[from] || returns[from] || (returns[from] = true; push!(queue, from))
+        end
     end
+    map(!, returns)
 end
 
 function _read_value(@nospecialize(x), values, arguments)
