@@ -103,8 +103,8 @@ function jax_check(cases)
     source, calls = IOBuffer(), String[]
     numbers = map(cases) do d
         p = d.procedure
-        text = try
-            jax_function(p; name = :procedure)
+        text, _, returns_error = try
+            ReactiveKernels.ProceduresJAX.printed_function(p; name = :procedure)
         catch e
             e isa ProcedureError || rethrow()
             return nothing
@@ -113,7 +113,7 @@ function jax_check(cases)
             print(source, replace(text, "def procedure(" => "def procedure_$(length(functions) + 1)("; count = 1), "\n\n")
             length(functions) + 1
         end
-        any(s -> s isa Repeat && s.independent, p.body) && push!(returning, "procedure_$k")
+        returns_error && push!(returning, "procedure_$k")
         static = jax_static(p)
         map(sized_runs(d)...) do arguments, expected
             call = string("(procedure_", k, ", ", py_tuple(passed.(callees(p))), ", ",

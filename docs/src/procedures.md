@@ -103,9 +103,25 @@ In JAX such a loop is one `jax.vmap`, and every array is written once after it, 
 
 `interpret` checks the statement as it runs. Printed code does not.
 
+`run_together(procedure)` works this out from the steps, so nobody has to state it. It also takes a loop that may visit one column several times. The passes then run in rounds: the first visit of every column, then the second, and so on. The result is that of the plain loop.
+
+```@example methods
+found = run_together(moving(false))
+twice = ([1.0 2.0 3.0], [1.0 1.0 1.0], [3, 1, 3], [true, true, true], 3, 0.5)
+@assert interpret(found, twice...) == interpret(moving(false), twice...)
+@assert isempty(loops_in_order(found))
+interpret(found, twice...)
+```
+
+`loops_in_order(procedure)` names each loop that has to run in order, and why: a pass reads a value of the pass before, say, or the loop writes the vector of positions.
+
+- In JAX, name the number of passes in `static`. Otherwise every loop runs in order.
+- JAX has no reverse-mode gradient of a method with rounds, because their number is known only when it runs. State `independent = true` where no column repeats.
+- Finding the rounds compares every pass with every other one. That is cheap for thousands of passes, but not for a hundred thousand.
+
 ## Transforms
 
-A transform takes a form and returns a form, so every target gets it. They apply in this order, and each is optional.
+A transform takes a form and returns a form, so every target gets it. They apply in this order, and each is optional. `run_together` from the section above belongs after the first.
 
 1. `cut_at(procedure, names...)` cuts a method at one open call or at several. The cut method returns the arguments of the call and is entered again with its results. A driver can then make the calls, for many chains at once or on another device. A cut at several names returns a phase that says which call it waits for, and a driver takes one function for each: `(; slope = f, scale = g)`.
 2. `batched(procedure; whole)` applies a method to every item of a batch, stacked along a new last axis. Inputs named in `whole` are shared. All items have arrays of the same size.

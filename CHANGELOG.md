@@ -28,6 +28,12 @@ are recorded in the git history only.
   the structured form, as a WebGPU compute shader with the JavaScript module that
   runs it for many items at once. It is for simulation, without gradients, and
   computes with 32 bits. The guide "WebGPU shaders" shows both sides.
+- `run_together(procedure)` finds the loops of a method whose passes a target may
+  run together, and marks them. A loop that stores at positions a vector gives,
+  as `mean[:, index[k]] = next`, runs in rounds: the first visit of every
+  position, then the second. The result is that of the plain loop. In JAX on a
+  GPU, 512 slots of 50 numbers took 0.5 to 1.1 ms instead of 10 to 12 ms.
+  `loops_in_order(procedure)` names the loops that stay in order, with the reason.
 - `KernelCallee(spec; prepared, results)` takes a kernel that was prepared
   already, and the types of its results, so neither is worked out again.
 - `call_arguments(recipe)` gives what an equation passes to an input it calls,

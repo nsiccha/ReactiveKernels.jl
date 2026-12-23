@@ -51,6 +51,24 @@ def zero_columns(col, n):
 
 def scale_index(col, i):
     return col * i
+
+
+# The kernels that `run_together` puts before a loop.
+def taken(index):
+    return jnp.zeros(index.shape[0], bool)
+
+
+def rounds(index, taken):
+    same = (index[:, None] == index[None, :]) & taken[:, None] & taken[None, :]
+    return 1 + jnp.sum(jnp.tril(same, -1), axis=1)
+
+
+def last_round(rounds):
+    return jnp.max(rounds)
+
+
+def now(own, round):
+    return own == round
 """
 
 const DTYPE_NAMES = Dict(Bool => "bool", Int8 => "int8", Int32 => "int32", Int64 => "int64", Float64 => "float64")
@@ -66,7 +84,7 @@ py(x::Array) = string(py(vec(x)), ".reshape(", size(x), ", order=\"F\")")
 py_tuple(items) = isempty(items) ? "()" : "(" * join(items, ", ") * ",)"
 
 # The Python callable a caller passes for a callee.
-passed(c::External) = String(c.name)
+passed(c::Union{External,KernelCallee}) = String(c.name)
 passed(c::Mapped) = passed(c.callee)
 
 # What a Python module that starts with the prelude and the case functions prints.
