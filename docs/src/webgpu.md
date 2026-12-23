@@ -37,7 +37,7 @@ A method in the [structured form](procedures.md) goes in the same way: `wgsl_sou
 print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-curves.mjs"), String))
 ```
 
-It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item. An array input holds the items one after the other, each in Julia's column order, and the results come back in the same way: `curve` has 49 numbers for the first subject, then 49 for the second. A record is an object, `{ rates: { ka, ke } }`, and a tuple is a JavaScript array. A shared input that is a single number is a plain number. Typed arrays (`Float32Array`, `Int32Array`) are used as they are.
+It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item. An array input holds the items one after the other, each in Julia's column order, and the results come back in the same way: `curve` has 49 numbers for the first subject, then 49 for the second. A record is an object, `{ rates: { ka, ke } }`, and a tuple is a JavaScript array. A vector of records is an object too, with one array for each field: `Vector{@NamedTuple{time::Float64, dose::Float64}}` is `{ doses: { time, dose } }`. A shared input that is a single number is a plain number. Typed arrays (`Float32Array`, `Int32Array`) are used as they are.
 
 - **Other sizes than in the example:** the length of a vector input is read off the data. Give the others in `sizes`: `sizes: { curve: [25] }` when there are 25 times.
 - **Many items:** what does not fit into one buffer of the device runs in several parts. Request a device with larger `requiredLimits` to run more at once.
@@ -63,7 +63,7 @@ print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-sl
 
 Several calls of `run` at once are safe: they take turns.
 
-[Populations and lists](webgpu-populations.md) shows items that draw random numbers for a whole population, and inputs of different lengths.
+[Populations, lists and records](webgpu-populations.md) shows items that draw random numbers for a whole population, inputs of different lengths, and arrays of records.
 
 ## Numbers have 32 bits
 
@@ -93,6 +93,21 @@ With two compartments, seven doses and 481 times, a kernel in this form had a la
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, text, and gradients.
+The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and gradients.
 
-Loops, branches, comprehensions, broadcasts and reductions translate. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
+Loops, branches, comprehensions, plates, scans, broadcasts, reductions and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
+
+`wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
+
+```@example webgpu
+@kernel labelled(x::Vector{Float64}) = begin
+    label = length(string(x[1]))
+    place = Dict(k => v for (k, v) in enumerate(x))
+    doubled = 2.0 .* x
+    total = sum(doubled) + place[1] + label
+end
+
+wgsl_refusals(labelled, [0.3, 0.1])
+```
+
+It runs the kernel in Julia and tries each step with the values that it gets there. So a step is tried also when one before it is refused, as `total` is here. A `plate` or a `scan` is one step, and its message names the first thing in it that a shader cannot do.

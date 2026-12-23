@@ -377,6 +377,7 @@ _callable_name(@nospecialize(f)) = Base.issingletontype(f) && f <: Function ? f.
 # A type of the device form as the author of a kernel knows it.
 _julia_type(@nospecialize(T)) = T
 _julia_type(::Type{<:ProceduresDevice.DeviceArray{T,N}}) where {T,N} = Array{T,N}
+_julia_type(::Type{<:ProceduresDevice.ArrayList{V}}) where {V} = Vector{Vector{eltype(V)}}
 function _julia_type(::Type{S}) where {S<:Union{Tuple,NamedTuple}}
     isconcretetype(S) || return S
     parts = Tuple{map(_julia_type, fieldtypes(S))...}

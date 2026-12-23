@@ -1,6 +1,6 @@
-# WebGPU: populations and lists
+# WebGPU: populations, lists and records
 
-[WebGPU shaders](webgpu.md) shows how a page runs a kernel for many items at once. An item can also be large: a whole population, or subjects with different numbers of observations.
+[WebGPU shaders](webgpu.md) shows how a page runs a kernel for many items at once. An item can also be large: a whole population, subjects with different numbers of observations, or a table of records.
 
 ## A population in one item
 
@@ -23,6 +23,7 @@ phi(x) = x == 0 ? one(x) : -expm1(-x) / x
 end
 
 L = [0.3 0.0 0.0; 0.05 0.2 0.0; 0.1 0.0 0.4]
+times = collect(0.0:0.5:24.0)
 source = wgsl_source(population, 1, log.([5.0, 30.0, 1.1]), L, 100.0, times, 100;
                      want = :bands, shared = (:dose, :times, :n))
 source isa WGSLSource
@@ -58,3 +59,23 @@ Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], [4, 3, 
 - **`sizes`:** give the sizes of the results when the lengths are not those of the example. All items have results of one size, and an item whose result has another size fails.
 - **`storage`:** longer lists than in the example can need more memory, and then `failures` is -1. Make the example as long as the longest list, or give `run` the numbers that one item may hold at a time: `storage: { Float64: 200, Int64: 50 }`.
 - **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
+
+## Plates, scans and records
+
+A `plate`, a `scan` and a comprehension can fill an array with numbers, tuples or records:
+
+```@example webgpu
+@kernel by_dose(rate::Float64, times::Vector{Float64}, doses::Vector{Float64}) = begin
+    given = plate(eachindex(times)) do k
+        dose = (at = times[k], amount = doses[k], large = doses[k] > 50.0)
+    end
+    left = plate(times) do t
+        amount::Float64 = sum(g.at <= t ? g.amount * exp(-rate * (t - g.at)) : 0.0 for g in given)
+    end
+end
+
+wgsl_source(by_dose, 0.1, [0.0, 12.0, 24.0], [100.0, 50.0, 50.0];
+            want = (:given, :left), shared = (:times, :doses)) isa WGSLSource
+```
+
+A plate can stand in a plate, and one plate can read what another has made. The fields of a record may have different types, and a field can be a record itself.
