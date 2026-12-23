@@ -134,9 +134,11 @@ function device_function(p::Procedure)
     Expr(:function, Expr(:tuple, :callees, :arena, :results, :inputs), Expr(:block, body...))
 end
 # The names that an assignment gives another name.
-_sources!(found, steps) = foreach(steps) do s
+_sources!(found, steps) = for s in steps
     s isa Assign && union!(found, s.sources)
-    foreach(b -> _sources!(found, b), Procedures.blocks(s))
+    for b in Procedures.blocks(s)
+        _sources!(found, b)
+    end
 end
 
 """
