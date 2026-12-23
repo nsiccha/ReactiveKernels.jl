@@ -467,13 +467,13 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     length(cell.want) == 1 || return nothing
     length(cell.have) == length(plate.inputs) || return nothing
     _plate_cell_ops_length(qop) == length(cell.recipes) || return nothing
-    any(r -> r.effectful, cell.recipes) && return nothing
+    _any_of(r -> r.effectful, cell.recipes) && return nothing
     # Only the plate's total reads its cells.
     pointwise = only(plate.outputs)
     pid = canon_id(enclosing.graph, pointwise.id)
-    any(w -> canon_id(enclosing.graph, w.id) == pid, enclosing.want) && return nothing
+    _any_of(w -> canon_id(enclosing.graph, w.id) == pid, enclosing.want) && return nothing
     consumers = [r for r in enclosing.recipes
-                 if any(v -> canon_id(enclosing.graph, v.id) == pid, r.inputs)]
+                 if _any_of(v -> canon_id(enclosing.graph, v.id) == pid, r.inputs)]
     _partition_sum_consumer(consumers, plate) === nothing && return nothing
 
     # Every per-position operand the cell reads is a bind-time cache; the
@@ -497,7 +497,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     data = Any[data_of[t.position] for t in traced]
     # A level is keyed where some cache varies along its lanes: `keyed[1]` is
     # the bound plate's, `keyed[l]` that of `recipes[l - 1]`.
-    keyed = Bool[any(t -> !t.atomic[level], traced) for level in 1:depth]
+    keyed = Bool[_any_of(t -> !t.atomic[level], traced) for level in 1:depth]
     walked = _nested_group_paths(traced, data, keyed)
     walked === nothing && return nothing
     paths, lengths = walked
@@ -526,14 +526,14 @@ Base.@nospecializeinfer function _nested_cell_group_path(
             push!(sources, s)
         end
         sources === nothing && continue
-        all(1:nlanes) do lane
+        _all_of(1:nlanes) do lane
             _all_of(s -> _nested_rows_constant(outer, s, argument, lane, ctx), sources)
         end || continue
-        all(eachindex(paths)) do p
+        _all_of(eachindex(paths)) do p
             values = leaves[k][p]
             eltype(values) <: Integer || return false
-            all(lanes_of(paths[p])) do lane
-                all(sources) do s
+            _all_of(lanes_of(paths[p])) do lane
+                _all_of(sources) do s
                     rows = _nested_rows(outer, s, argument, lane, types)
                     rows !== nothing && _all_of(i -> 1 <= i <= rows, values)
                 end

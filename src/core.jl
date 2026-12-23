@@ -2904,6 +2904,11 @@ mutable struct Graph
     # Checks of HAVE inputs that every cut taking them runs (`InputCheck`).
     checks::Vector{InputCheck}
     definitions::_Definitions
+    Graph(values, recipes, producers, aliases, version, preparations, checks, definitions) =
+        new(_field(Dict{ValueId,Value}, values), _field(Vector{Recipe}, recipes),
+            _field(Dict{ValueId,Vector{Int}}, producers),
+            _field(Dict{ValueId,ValueId}, aliases), _field(Int, version), preparations,
+            _field(Vector{InputCheck}, checks), _field(_Definitions, definitions))
 end
 Graph(values, recipes, producers, aliases, version, preparations, checks) =
     Graph(values, recipes, producers, aliases, version, preparations, checks, _Definitions())

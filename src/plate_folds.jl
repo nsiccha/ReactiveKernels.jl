@@ -63,7 +63,7 @@ function _plate_fold_description(r::Recipe, array_input = Returns(false))
     r.effectful && return nothing
     length(r.inputs) == 1 && length(r.outputs) == 1 || return nothing
     op = _kernel_operation_identity(r)
-    if op === sum || op === LogExpFunctions.logsumexp || op isa _PlateFolds || _plate_counted_fold(op)
+    if op === sum || op === LogExpFunctions.logsumexp || op isa _PlateFolds || _runtime_call(_plate_counted_fold, op)::Bool
         return _plate_fold_algebra(op)
     end
     # The optional sum producer of a port that also has a direct formula
@@ -83,7 +83,7 @@ function _plate_fold_call(ex, resolve; resolved_recipe = false, array_input = Re
     if f === LogExpFunctions.logsumexp && length(ex.args) == 2
         return _plate_fold_algebra(f)
     end
-    counted = _plate_counted_fold(f)
+    counted = _runtime_call(_plate_counted_fold, f)::Bool
     (counted || f === sum || f === reduce || f === mapreduce) || return nothing
     i = 2
     init = nothing
@@ -236,7 +236,7 @@ function _plate_array_fold(p, r, T)
     plate !== nothing && _is_authored_plate_op(plate.op) || return nothing
     fold = _plate_fold_description(r)
     fold === nothing && return nothing
-    T === Float64 && _plate_counted_fold(fold.reducer) && return :mean
+    T === Float64 && _runtime_call(_plate_counted_fold, fold.reducer)::Bool && return :mean
     _plate_fold_matches_sum(fold, T) ? :sum : nothing
 end
 
@@ -256,7 +256,7 @@ function _additive_plate_fold(p, r)
     fold = _plate_fold_description(r, array_input)
     fold === nothing && return nothing
     fold.combine === (+) || return nothing
-    counted = _plate_counted_fold(fold.reducer)
+    counted = _runtime_call(_plate_counted_fold, fold.reducer)::Bool
     T = fold.reducer === sum && fold.init === nothing ? Any : _fold_cell_type(p, plate)
     same_step = _plate_fold_matches_sum(fold, T) || counted && T in (Float16, Float32, Float64)
     same_step ? (; plate, T, counted) : nothing
