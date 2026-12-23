@@ -141,7 +141,13 @@ function cell_length(x::CellLayout)
     code = x.padded ? "ifelse.($r.starts[$r.ends] .== 2, 0, $widths)" : widths
     Term(code, Int, length(x.lengths), extrema(x.lengths), true)
 end
-cell_length(ctx, x::Union{Term,CellInput{Vector{Int}},CellValues}) = cell_length(cell_layout(ctx, x))
+function cell_length(ctx, x::Union{Term,CellInput{Vector{Int}},CellValues})
+    layout = cell_layout(ctx, x)
+    n = cell_length(layout)
+    # A vector of this length in each cell has the same cells.
+    ctx.layouts[n] = layout
+    n
+end
 cell_length(ctx, x::BlockMap) = cell_length(ctx, first(x.args))
 function cell_length(ctx, x::BlockViews)
     offsets, ids = x.selection.blocks.offsets, x.selection.index

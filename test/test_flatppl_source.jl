@@ -471,7 +471,10 @@ pick(x::Base.ReshapedArray) = vec(x)[2]
     @test_throws "invalid reshape" RK.flatppl_source(matrix, (; x, m=-2, k=-3))
     @test_throws "incompatible reshape" RK.flatppl_source(matrix, (; x, m=2, k=2))
     @test_throws OverflowError RK.flatppl_source(matrix, (; x, m=typemax(Int), k=2))
-    @test_throws "real vector" RK.flatppl_source(matrix, (x=collect(1:6), m=2, k=3))
+    integers = RK.flatppl_source(matrix, (x=collect(1:6), m=2, k=3))
+    @test integers.dims == (2,3)
+    @test integers.text == src.text
+    @test_throws "real or integer vector" RK.flatppl_source(matrix, (x=trues(6), m=2, k=3))
     sources = String[]
     for (m,k,offset) in ((3,1,1), (2,3,2), (23,3,4))
         u = sin.(1:(offset + m*k + 1))
@@ -3275,7 +3278,7 @@ using Test
 import ReactiveKernels as RK
 import LogExpFunctions
 import SpecialFunctions
-using ReactiveKernels: @kernel, @traceable, plate, scalar_derivative_rule
+using ReactiveKernels: @kernel, @traceable, plate, scan, scalar_derivative_rule
 
 emit = RK.flatppl_source
 native(k, d; want=RK._KERNEL_DEFAULT_BOUNDARY) = RK.prepare(k; want)(d...)
@@ -3290,6 +3293,13 @@ function evaluate(src, d)
                    const loggamma = $(SpecialFunctions.loggamma);
                    const logsumexp = $(LogExpFunctions.logsumexp);
                    const lall = all; const lany = any;
+                   const lengthof = length; const indicesof = eachindex;
+                   splitblocks(x, n) = collect(Iterators.partition(x, n));
+                   joinblocks(x) = reduce(vcat, x); colstack(x) = reduce(hcat, x);
+                   record(; fields...) = (; fields...);
+                   scan(f, init, xs, data) = accumulate((s, x) -> f(s, x, data), xs; init);
+                   standard_module(name, version) = (name, version) == ("special-functions", "0.1") ?
+                       $((; SpecialFunctions.erf, SpecialFunctions.erfc, SpecialFunctions.erfcx)) : error(name);
                    const bound = $((; (Symbol(k) => v for (k, v) in src.constants)...))))
     include_string(m, src.text)
     f = Core.eval(m, Symbol(src.name))
@@ -3530,6 +3540,191 @@ end
     @test_throws "broadcast in a cell" emit(per_cell, (x=[1.0, -2.0, 3.0], w=d.x); want=:y)
     @test_throws "non-scalar operand of ==" emit(compared, d)
     @test evaluate(emit(normalized, (; d.x)), (; d.x)) ≈ native(normalized, (; d.x))
+end
+
+# A log CDF as DistributionKernels writes it: each operation of the rule
+# selects a tail, so an arm of the caller reads a branch inside the rule.
+RK.@_record_source scaled_tail(z, w) = z < 0 ? SpecialFunctions.erfcx(w) : 0.0
+RK.@_record_source from_tail(z, w, scaled) =
+    z < 0 ? log(scaled) - w^2 - log(2.0) : log1p(-0.5 * SpecialFunctions.erfc(-w))
+@kernel logcdf_graph(z::Float64) = begin
+    w = -z / sqrt(2.0)
+    scaled = scaled_tail(z, w)
+    y::Float64 = from_tail(z, w, scaled)
+    slope::Float64 = z < 0 ? sqrt(2 / π) / scaled : exp(-0.5 * z^2 - 0.5 * log(2π) - y)
+    return y, slope
+end
+const logcdf = scalar_derivative_rule(logcdf_graph; primal=:y, partials=(z=:slope,), name=:logcdf)
+@kernel censored(y::Vector{Float64}, mu::Float64, low::Float64) = begin
+    p = plate(y) do v
+        v <= low ? logcdf(low - mu) : -0.5 * (v - mu)^2
+    end
+    total::Float64 = sum(p)
+end
+@kernel error_functions(x::Vector{Float64}) = y = SpecialFunctions.erf.(x) .+ SpecialFunctions.erfc.(x) .*
+    SpecialFunctions.erfcx.(x) .+ SpecialFunctions.logerfc.(x)
+
+@testset "An arm calls a derivative rule that selects a tail" begin
+    d = (y=[0.5, -1.0, -3.0], mu=0.2, low=-0.5)
+    src = emit(censored, d; want=:total)
+    # A standard module holds the error functions. The text binds it once.
+    @test count("standard_module(", src.text) == 1
+    for mu in (0.2, -4.0, 40.0)
+        e = (; d..., mu)
+        @test evaluate(src, e) ≈ native(censored, e; want=:total)
+    end
+    @test src.text == emit(censored, (; d..., y=ones(300)); want=:total).text
+    x = [-30.0, -1.0, 0.0, 0.5, 5.0, 30.0]
+    @test evaluate(emit(error_functions, (; x=x[2:end])), (; x=x[2:end])) ≈ native(error_functions, (; x=x[2:end]))
+end
+
+halves(s, n) = fill(0.5 * s, n)
+@traceable gate(s, n, on) = on ? fill(s, n) : fill(2.0, n)
+@kernel filled(s::Float64, y::Vector{Float64}, n::Int, k::Int) =
+    out = sum(fill(s, length(y)) .* y .+ halves(s, n)) + sum(gate(s, n, k > 1) .* y) + s * sum(fill(k, n) .* y)
+@kernel filled_cells(s::Float64, y::Vector{Float64}, rows::Vector{Vector{Int}}) = begin
+    out = plate(rows) do r
+        sum(fill(s, length(r)) .* y[r])
+    end
+end
+
+# An inner plate and a scan read the whole vectors of their cell.
+@kernel cell_series(s::Float64, y::Vector{Float64}, rows::Vector{Vector{Int}}) = begin
+    out = plate(rows) do r
+        v = fill(s, length(r)) .* y[r]
+        first_entry = plate(1:1) do k
+            v[k] * s
+        end
+        tail = scan(2:length(r); init=0.0) do c, i
+            z = c * 0.5 + v[i] - v[i - 1]
+            return z, z
+        end
+        sum(first_entry) + sum(tail)
+    end
+end
+
+@testset "A vector of one repeated scalar takes its length from the inputs" begin
+    d = (s=0.7, y=[0.5, -1.0, 2.0], n=3, k=2)
+    src = emit(filled, d)
+    @test occursin("fill(port1, lengthof(port2))", src.text)
+    for e in (d, (; d..., k=1))
+        @test evaluate(emit(filled, e), e) ≈ native(filled, e)
+    end
+    @test src.text == emit(filled, (; d..., y=ones(40), n=40)).text
+    @test_throws "fill requires one positive length" emit(filled, (; d..., n=0))
+    # Cells of different lengths fill one vector over all their entries.
+    c = (s=0.7, y=d.y, rows=[[1, 3], [2], [3, 3, 1]])
+    cells = emit(filled_cells, c)
+    @test cells.dims == (3,)
+    @test cells.text == emit(filled_cells, (; c..., rows=[[1], [2, 3]])).text
+    @test native(filled_cells, c) ≈ 0.7 .* [2.5, -1.0, 4.5]
+    e = (s=0.7, y=d.y, rows=[[1, 2, 3], [3, 1, 2]])
+    series = emit(cell_series, e)
+    @test series.dims == (2,)
+    @test evaluate(series, (; e..., rows=RK.flatppl_segments(e.rows))) ≈ native(cell_series, e)
+    @test series.text == emit(cell_series, (; e..., rows=[[1, 2], [2, 3], [3, 1]])).text
+end
+
+@kernel transposed(a::Matrix{Float64}, b::Matrix{Float64}) =
+    out = sum(a * transpose(b)) + sum(adjoint(b) * a) + sum(permutedims(a) * b)
+@kernel complement(m::Matrix{Float64}, k::Vector{Int}) = out = (1 .- m) .* k
+@kernel over_rows(m::Matrix{Float64}) = out = plate(eachrow(m)) do r
+    sum(abs2, r) + r[1]
+end
+@kernel over_columns(m::Matrix{Float64}) = out = plate(eachcol(m)) do c
+    c isa Vector ? 0.0 : c[2]
+end
+@kernel kernel_matrix(x::Vector{Float64}) = begin
+    i = collect(eachindex(x))
+    out = plate(x, reshape(x, 1, :), i, reshape(i, 1, :)) do a, b, j, k
+        exp(-(a - b)^2) + ifelse(j == k, 0.1, 0.0)
+    end
+end
+@kernel gathered(w::Matrix{Float64}, i::Vector{Int}) = out = w[1, vec(reshape(i, 1, :))]
+@kernel row_products(v::Vector{Float64}, m::Matrix{Float64}) = begin
+    i = collect(eachindex(v))
+    k = ifelse.(i .== transpose(i), 2.0, 0.3) .* m
+    out = transpose(v) * v + sum(transpose(v) * k) + (transpose(v) * k) * v + sum(permutedims(v) * v)
+end
+
+@testset "Matrices transpose, mix with integers and iterate by row" begin
+    a, b = [0.1 0.2 -0.7; 0.3 0.4 1.1], [1.0 -0.5 0.2; 0.7 0.1 -1.3]
+    @test evaluate(emit(transposed, (; a, b)), (; a, b)) ≈ native(transposed, (; a, b))
+    d = (m=a, k=[2, -3])
+    src = emit(complement, d)
+    @test src.dims == (2, 3)
+    @test evaluate(src, d) ≈ native(complement, d)
+    for (k, n) in ((over_rows, 2), (over_columns, 3))
+        src = emit(k, (; m=a))
+        @test src.dims == (n,)
+        @test evaluate(src, (; m=a)) ≈ native(k, (; m=a))
+        @test src.text == emit(k, (; m=ones(30, 20))).text
+    end
+    x = [0.1, 0.5, 0.9]
+    src = emit(kernel_matrix, (; x))
+    @test src.dims == (3, 3)
+    @test evaluate(src, (; x)) ≈ native(kernel_matrix, (; x))
+    @test src.text == emit(kernel_matrix, (; x=ones(50))).text
+    @test evaluate(emit(gathered, (w=a, i=[3, 1])), (w=a, i=[3, 1])) == [-0.7, 0.1]
+    @test_throws "outside" emit(gathered, (w=a, i=[3, 4]))
+    # transpose(v) * v is a scalar and permutedims(v) * v a vector of one entry.
+    d = (v=[0.5, -1.0], m=[1.0 2.0; 3.0 4.0])
+    src = emit(row_products, d)
+    @test evaluate(src, d) ≈ native(row_products, d)
+    @test src.text == emit(row_products, (v=ones(9), m=ones(9, 9))).text
+end
+
+@traceable seeded(a, r) = a isa Number && r isa AbstractMatrix ? throw(ArgumentError("one seed per column")) :
+    typeof(a) <: Number && typeof(r) <: AbstractVector ? a .* r : r .- sum(a)
+@kernel by_type(a::Float64, r::Vector{Float64}) = out = sum(seeded(a, r)) + sum(seeded(r, r))
+@kernel wrong_type(a::Float64, r::Matrix{Float64}) = out = sum(seeded(a, r))
+@traceable function regrouped(x, z, rate)
+    pair = (z, x, rate)
+    a, b, r = pair
+    return a .* r .+ b .* z[1]
+end
+@kernel tupled(x::Vector{Float64}, z::Vector{Float64}, rate::Float64) = out = regrouped(x, z, rate)
+# Its bound has the type of the argument: x < oftype(float(x), loghalf).
+const log1mexp = RK._FlatPPL.LogExpFunctions.log1mexp
+@kernel typed_bound(x::Float64) = out = log1mexp(x)
+@traceable function nested_uses(x, s)
+    a = exp.(-s .* x) .+ x
+    b = a .* a .+ sqrt.(a .* a .+ 1.0)
+    c = b ./ (b .+ 1.0) .+ b
+    d = c .* c .- c ./ (c .+ 2.0)
+    e = d ./ (d .* d .+ 1.0) .+ d
+    return sum(e .* e .- e) / sum(e)
+end
+@kernel shared_uses(x::Vector{Float64}, s::Float64) = out = nested_uses(x, s)
+@traceable function counted(x)
+    s = 0.0
+    for v in x
+        s += v
+    end
+    return s
+end
+@kernel loop_in_arm(x::Vector{Float64}, s::Float64) = out = s > 0 ? counted(x) : 0.0
+@kernel mapped_sum(x::Vector{Float64}, m::Float64) = out = -sum(abs2, x .- m) / 2 + sum(exp, x)
+
+@testset "A helper asks for types, holds vectors in a tuple and maps a sum" begin
+    d = (a=0.5, r=[1.0, 2.0])
+    @test evaluate(emit(by_type, d), d) ≈ native(by_type, d)
+    @test_throws "one seed per column" emit(wrong_type, (a=0.5, r=[1.0 2.0]))
+    d = (x=[0.1, 0.2], z=[0.3, 0.4], rate=0.5)
+    @test evaluate(emit(tupled, d), d) ≈ native(tupled, d)
+    d = (x=[0.5, -1.0], m=0.3)
+    @test evaluate(emit(mapped_sum, d), d) ≈ native(mapped_sum, d)
+    for x in (-3.0, -0.2)
+        @test evaluate(emit(typed_bound, (; x)), (; x)) ≈ native(typed_bound, (; x))
+    end
+    @test_throws "a for loop" emit(loop_in_arm, (x=[0.5], s=1.0))
+    # A local that many operations read is written once.
+    d = (x=[0.5, -1.0], s=0.3)
+    src = emit(shared_uses, d)
+    @test length(src.text) < 3000
+    @test occursin("kernel_shared1(", src.text)
+    @test evaluate(src, d) ≈ native(shared_uses, d)
+    @test src.text == emit(shared_uses, (; d..., x=ones(50))).text
 end
 
 end
