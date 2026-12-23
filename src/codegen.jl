@@ -7665,8 +7665,10 @@ function _lower_guarded_cell_group!(outer_body::Expr, runtime_ops, runtime_recip
         sorted::Bool, constant::Set{Symbol})
     g = p.graph
     # This group's keys: its guarded members, and sets of them sharing work.
-    sets = Dict{Int,Vector{Int}}(key => set for (key, set) in region_sets
-                                 if issubset(set, guarded))
+    sets = Dict{Int,Vector{Int}}()
+    for (key, set) in region_sets
+        _all_of(in(guarded), set) && (sets[key] = set)
+    end
     keys = Int[guarded; collect(Base.keys(sets))]
     owner = Dict{ValueId,Int}()
     for r in p.recipes
@@ -12015,7 +12017,7 @@ _exact_signature(@nospecialize(kernel::PreparedKernel)) =
 Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
                                                         @nospecialize(k::PreparedKernel))
     recipes = getfield(k, :lowered_recipes)
-    all(r -> r isa Recipe, recipes) || (c.stateful = true; return k)
+    _all_of(r -> r isa Recipe, recipes) || (c.stateful = true; return k)
     _executed_prepared_kernel(
         _execution_copy(c, getfield(k, :f)), _execution_copy(c, getfield(k, :constants)),
         _execution_copy(c, getfield(k, :callables)), _execution_copy(c, getfield(k, :inputs)),
@@ -13354,18 +13356,20 @@ end
         "with $(map(typeof, args)). Prepare another kernel from exemplars of " *
         "the new types"))
 
-# Storage steps require single-output recipes. A statistics region is inlined
-# before step construction, so inspect its retained recipes instead of the
-# tuple of results it returns to the enclosing plan.
-function _nonallocating_unsupported_recipe(p::Plan)
+# Storage steps require single-output recipes. A statement that names several
+# results (`value, slope = f(x)`) is split first (`_plate_cell_plan`), except in
+# a statistics region, which is inlined before step construction: inspect its
+# retained recipes instead of the tuple of results it returns to the enclosing
+# plan.
+function _nonallocating_unsupported_recipe(p::Plan, inlined::Bool = false)
     for r in p.recipes
         arms = _region_arms(r.op)
         if arms !== nothing
             for arm in arms
-                unsupported = _nonallocating_unsupported_recipe(arm)
+                unsupported = _nonallocating_unsupported_recipe(arm, true)
                 unsupported === nothing || return unsupported
             end
-        elseif length(r.outputs) != 1
+        elseif inlined && length(r.outputs) != 1
             return r
         end
     end
@@ -13384,6 +13388,8 @@ function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
         throw(ArgumentError(
             "prepare_nonallocating requires single-output recipes; recipe $(r.id) has $(length(r.outputs)) outputs"))
     end
+    any(r -> length(r.outputs) > 1 && _region_arms(r.op) === nothing, p.recipes) &&
+        (p = _plate_cell_plan(p))
     rewritten, constants, callables, caches, recipes, ordered =
         _nonallocating_program(p; have_types, cache_apply, passes, bound, row_ports)
     lowered_recipes === nothing || (lowered_recipes[] = recipes)

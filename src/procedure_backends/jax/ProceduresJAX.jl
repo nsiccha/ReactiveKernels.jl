@@ -14,6 +14,7 @@ after another. It reads only what `Procedures` exports.
 module ProceduresJAX
 
 using ..Procedures
+import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _unique, _zip
 
 export jax_function, jax_prelude, jax_static
 
@@ -61,6 +62,8 @@ The start of a Python module that holds functions printed by
 - `_check_passes(error)`: the error value of a map among other steps, with one
   entry for each pass, as one check of the function around the map. The host
   reads it back as `error.get_exception().kwargs["error"]`.
+- `_seldom(condition, yes, no, operands...)`: the `jax.lax.cond` of a branch
+  marked `:seldom`. A batch runs `yes` only where some lane takes it.
 
 `x64` turns on JAX's 64-bit mode, which `Float64` and `Int64` values need.
 """
@@ -172,6 +175,13 @@ const PRELUDE_HELPERS = """
         if values.shape != array.shape[:axis] + (max(stop - start, 0),) + array.shape[axis + 1:]:
             raise ValueError($(repr(SLICE_AXES.message)))
         return values if values.shape == array.shape else array.at[index].set(values)
+    """ * "\n\n" * replace(rstrip(_JAX_ANY_ACTIVE), "_rk_any_active" => "_any_active") * """
+
+
+    def _seldom(predicate, yes, no, *operands):
+        \"\"\"`jax.lax.cond` for a branch that is seldom taken. A batch would run both
+        arms for every lane; here `yes` runs only where some lane takes it.\"\"\"
+        return jax.lax.cond(_any_active(predicate), lambda *x: jax.lax.cond(predicate, yes, no, *x), no, *operands)
     """
 
 # --- names and constants ----------------------------------------------------------
@@ -180,7 +190,8 @@ const PRELUDE_HELPERS = """
 # order of `error_sites`; `site` is that count before the current step.
 # `failing` counts what is printed that can fail while the function runs.
 # `returns_error` says that the function returns the error value of its one map,
-# whose Python name is then `error`.
+# whose Python name is then `error`. `total` holds the callees that neither
+# check anything nor loop.
 mutable struct Printer
     const procedure::Procedure
     const names::Dict{Symbol,String}
@@ -191,6 +202,7 @@ mutable struct Printer
     failing::Int
     returns_error::Bool
     error::String
+    const total::Vector{Callee}
 end
 
 # Where a step is printed: inside a branch or loop JAX traces every value,
@@ -275,7 +287,7 @@ end
 # --- steps ------------------------------------------------------------------------
 
 function _print!(w::Printer, out, indent, scope::Scope, block::Vector{Step}, live, known)
-    for (s, l, k) in zip(block, live, known)
+    for (s, l, k) in _zip(block, live, known)
         w.site = w.numbered
         w.numbered += length(sites(s))
         _print!(w, out, indent, scope, s, l, k)
@@ -290,7 +302,7 @@ function _sized(w::Printer, scope::Scope, names, place)
             " and has no sizes; JAX needs `Reserve(:", origin, "; like = …)` or `Reserve(:", origin, "; size = …)`")
     end
 end
-_written!(scope::Scope, names) = foreach(n -> delete!(scope.unsized, n), names)
+_written!(scope::Scope, names) = _each(n -> delete!(scope.unsized, n), names)
 
 # The first failure site of the current step.
 function _check!(w::Printer, out, indent, scope::Scope, condition, site::ErrorSite)
@@ -306,7 +318,7 @@ end
 
 function _print!(w::Printer, out, indent, scope::Scope, s::Call, live, known)
     if s.callee isa Mapped
-        lengths = [_id(w, n) * ".shape[-1]" for (n, flag) in zip(s.inputs, s.callee.mapped) if flag]
+        lengths = [_id(w, n) * ".shape[-1]" for (n, flag) in _zip(s.inputs, s.callee.mapped) if flag]
         length(lengths) > 1 && _require!(out, indent, "not " * join(lengths, " == "), MAPPED_LENGTHS)
         _require!(out, indent, first(lengths) * " < 1", MAPPED_EMPTY)
     end
@@ -317,9 +329,9 @@ end
 
 function _assign!(w::Printer, out, indent, scope::Scope, destinations, sources)
     origins = [get(scope.unsized, n, nothing) for n in sources]
-    moves = [(d, n) for (d, n) in zip(destinations, sources) if d !== n]
+    moves = [(d, n) for (d, n) in _zip(destinations, sources) if d !== n]
     isempty(moves) || _emit(out, indent, join(_ids(w, first.(moves)), ", "), " = ", join(_ids(w, last.(moves)), ", "))
-    for (d, origin) in zip(destinations, origins)
+    for (d, origin) in _zip(destinations, origins)
         origin === nothing ? delete!(scope.unsized, d) : (scope.unsized[d] = origin)
     end
 end
@@ -346,7 +358,7 @@ function _placeholder(w::Printer, @nospecialize(T))
     parts = [_placeholder(w, F) for F in fieldtypes(T)]
     any(isnothing, parts) && return nothing
     T <: Tuple && return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
-    "{" * join((_quoted(String(n)) * ": " * part for (n, part) in zip(fieldnames(T), parts)), ", ") * "}"
+    "{" * join((_quoted(String(n)) * ": " * part for (n, part) in _zip(fieldnames(T), parts)), ", ") * "}"
 end
 
 _size_entry(w::Printer, entry) = entry isa Int ? string(entry) :
@@ -489,12 +501,40 @@ function _arms!(label, w::Printer, out, indent, scope::Scope, s::Union{If,Switch
     results, given, operands, functions
 end
 
+# Whether both arms of a branch may run and one result be selected. That is so
+# for a truth value such as `a && b`, with arms that check nothing and do not
+# loop. `jax.vmap` runs both arms of a `jax.lax.cond` too, and compiles longer:
+# it gives every operand to every lane, and selects the operands as well, for a
+# gradient that stays finite. No gradient passes through a truth value.
+_total(w::Printer, block) = all(s -> _total(w, s), block)
+_total(w::Printer, s::Step) = false
+_total(w::Printer, s::Union{Assign,Copy,Literal}) = true
+_total(w::Printer, s::Call) = any(c -> c === s.callee, w.total)
+_total(w::Printer, s::If) = all(arm -> _total(w, arm), blocks(s))
+function _selects(w::Printer, scope::Scope, s::If, live)
+    results = joined(s, live)
+    !isempty(results) && !any(n -> haskey(scope.written, n), results) &&
+        all(n -> type_of(w.procedure, n) === Bool, results) && _total(w, s)
+end
+
 function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
     condition = _id(w, s.condition)
     results, given, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the branch on `$(s.condition)`") do k
         (k == 1 ? "when_" : "unless_") * condition
     end
-    call = "jax.lax.cond(" * join([condition; functions; _ids(w, operands)], ", ") * ")"
+    if s.mark === :only_saves_work
+        # The first arm may run where the condition is false, so it always does.
+        _emit(out, indent, isempty(given) ? "" : _listed(given) * " = ", "(", functions[1], ")(", join(_ids(w, operands), ", "), ")")
+        return _written!(scope, results)
+    elseif s.mark === nothing && _selects(w, scope, s, live)
+        values = [isempty(arm) ? _packed(given) : string(f, "(", join(_ids(w, operands), ", "), ")")
+                  for (arm, f) in _zip(blocks(s), functions)]
+        text = length(given) == 1 ? "jnp.where(" * join([condition; values], ", ") * ")" :
+            "(jnp.where($condition, *arms) for arms in zip(" * join(values, ", ") * "))"
+        _emit(out, indent, _listed(given), " = ", text)
+        return _written!(scope, results)
+    end
+    call = (s.mark === :seldom ? "_seldom(" : "jax.lax.cond(") * join([condition; functions; _ids(w, operands)], ", ") * ")"
     _emit(out, indent, isempty(given) ? call : _listed(given) * " = " * call)
     _written!(scope, results)
 end
@@ -639,7 +679,7 @@ _is_integer(@nospecialize(T)) = T <: Integer && T !== Bool
 # traces, given the static inputs.
 function _unknown(p::Procedure, static)
     found = length(unknown_sizes(p, static))
-    walk(block, known) = for (s, k) in zip(block, known)
+    walk(block, known) = for (s, k) in _zip(block, known)
         found += s isa Repeat && s.independent && !(s.count in k.before)
         foreach(walk, blocks(s), k.inner)
     end
@@ -692,7 +732,9 @@ or `jax.lax.while_loop`, over the names `joined` finds. A counted loop with
 `until` or `next` is a `while_loop` whose state starts with the number of the
 pass. Every array has a fixed shape: a name that a branch joins or a loop
 threads has the same shape on every path, and a reserved one takes it from
-`like` or `size`. `Copy` and `in_place` change nothing.
+`like` or `size`. `Copy` and `in_place` change nothing. A branch that only
+gives a truth value, as `a && b` does, is `jnp.where` instead, if its arms
+check nothing and call only kernels known to neither check nor loop.
 
 `static` names the integer inputs that are Python integers while JAX traces;
 the default is what the procedure needs ([`jax_static`](@ref)). The sizes of a
@@ -738,18 +780,19 @@ map. Outside of one, JAX compiles the function only through `checkify`.
 jax_function(p::Procedure; name = p.name, static = nothing) = first(printed_function(p; name, static))
 
 """
-    printed_function(procedure; name, static, bound = nothing, doc = "") -> (source, inputs, returns_error)
+    printed_function(procedure; name, static, bound = nothing, doc = "", total = []) -> (source, inputs, returns_error)
 
 What [`jax_function`](@ref) prints, the Python names of the inputs, and whether
 the function returns an error value before its results. `bound`
 has the Python expression of each callee, in order, for a function that is to
 find them in its module; it takes `callees` only if one of them reads it.
+`total` holds the callees whose Python code neither checks anything nor loops.
 """
-function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "")
+function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[])
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
-    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), push!(copy(RESERVED), text), 0, 0, 0, false, "")
+    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), push!(copy(RESERVED), text), 0, 0, 0, false, "", collect(Callee, total))
     static = _static_inputs(w, static)
     for v in p.variables
         spelled = _spelling(v.name)

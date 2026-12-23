@@ -23,15 +23,16 @@ Base.show(io::IO, m::SingleMethod) = print(io, "SingleMethod(", m.name, ")")
     prepare_single(procedure; externals = (;)) -> SingleMethod
 
 A procedure ready to run for one item. After the first call it allocates
-nothing as long as the sizes do not grow: every array it makes is in storage
-it keeps. A call that needs more storage gets it and runs again from its
-inputs, so one preparation serves every size, and what an open call takes from
-`externals` must depend on its arguments alone. That is a function of arrays, a
-`KernelSpec`, a [`DeviceGradient`](@ref), or [`OnArrays`](@ref) for code that
-wants an `Array`.
+nothing until a size changes: every array it makes is in storage it keeps. A
+call that needs more storage gets it and runs again from its inputs, so one
+preparation serves every size, and a result of another size gets a new array.
+What an open call takes from `externals` must depend on its arguments alone.
+That is a function of arrays, a `KernelSpec`, a [`DeviceGradient`](@ref), or
+[`OnArrays`](@ref) for code that wants an `Array`.
 
 An array in the result belongs to the method, and the next call writes over
-it: copy what must survive. Give each thread a method of its own. An array
+it: copy what must survive. Give each thread a method of its own, and one of its
+own to every function in `externals` that keeps storage. An array
 input is copied in; [`Shared`](@ref) leaves a large one where it is, which must
 then not be an array the method returned.
 
@@ -44,7 +45,7 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     buffers = map(T -> zeros(T, 256), types)
     derivatives = any(x -> x isa DeviceGradient, values(externals))
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
-    SingleMethod(compiled(device_function(p)), device_callees(p; externals), buffers,
+    SingleMethod(compiled(device_function(p)), map(_with_own_arrays, device_callees(p; externals)), buffers,
         map(b -> derivatives ? zero(b) : similar(b, 0), buffers), results, error_sites(p), p.name)
 end
 
@@ -70,7 +71,7 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
     end
 end
 @inline _result(results::NamedTuple{<:Any,<:Tuple{Any}}) = _value(first(results))
-@inline _result(results::NamedTuple) = map(_value, results)
+@inline _result(results::NamedTuple) = _value(results)
 @inline _value(r::OwnResult) = r.value
 @inline _value(r::Several) = _entries((_, y) -> _value(y), nothing, r)
 
@@ -86,15 +87,8 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
         end
     end
 end
-@inline function _run_single!(m::SingleMethod{F,C,B}, inputs) where {F,C,M,B<:NTuple{M,Any}}
-    own = Ref(ntuple(_ -> 0, Val(2 * (M + 1))))
-    GC.@preserve own begin
-        counters = OwnCounters{false}(Ptr{Int}(pointer_from_objref(own)), M + 1)
-        arena = Arena(m.buffers, counters, 1, OneSlot(), m.shadows)
-        number = _run_slot!(m.f, m.callees, arena, values(m.results), map(_whole, inputs))
-        (number, status(arena))
-    end
-end
+@inline _run_single!(m::SingleMethod, inputs) =
+    _run_slot_caught!(m.f, m.callees, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
@@ -115,7 +109,7 @@ As an open call of a [`prepare_single`](@ref) method: a function that wants its
 arrays as `Array`s, such as a gradient another package prepared. Each array
 argument is copied into an `Array` kept for it, and each array of the result
 into the method's storage. `examples` has one value per argument, for the types
-of the arrays to keep.
+of the arrays to keep. Every method prepared with it keeps arrays of its own.
 """
 struct OnArrays{F,K<:Tuple}
     f::F
@@ -123,10 +117,13 @@ struct OnArrays{F,K<:Tuple}
     OnArrays(f, examples...) = (kept = map(x -> x isa AbstractArray ? OwnResult(Array(x)) : nothing, examples);
         new{typeof(f),typeof(kept)}(f, kept))
 end
+_with_own_arrays(c) = c
+_with_own_arrays(c::OnArrays) = OnArrays(c.f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
+_with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.mapped)
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
     _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))
 @inline _as_array(::Nothing, x) = x
 @inline _as_array(kept::OwnResult, x) = (_keep!(kept, x); kept.value)
 @inline _stored_in(arena, x) = x
 @inline _stored_in(arena, x::AbstractArray{T}) where {T} = store_all!(allocate(arena, T, size(x)), x)
-@inline _stored_in(arena, x::Union{Tuple,NamedTuple}) = map(y -> _stored_in(arena, y), x)
+@inline _stored_in(arena, x::Several) = _entries(_stored_in, arena, x)

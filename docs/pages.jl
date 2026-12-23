@@ -54,6 +54,7 @@ const SITE_PAGES = [
         "JAX plate layouts" => "jax-plate-layouts.md",
         "JAX compiler options" => "jax-compiler-options.md",
         "JAX ODE solves" => "jax-ode.md",
+        "WebGPU shaders" => "webgpu.md",
         "Derivative graphs" => "manual-derivative-rules.md",
     ],
     "Examples" => [

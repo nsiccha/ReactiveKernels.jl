@@ -347,20 +347,29 @@ struct Positive <: Step
 end
 
 """
-    If(condition, yes, no = Step[]; merged = nothing)
+    If(condition, yes, no = Step[]; merged = nothing, mark = nothing)
 
 Run `yes` when the `Bool` named `condition` holds, else `no`. `merged` may
 list the names the arms join; the procedure checks it against its own
-liveness.
+liveness. `mark` tells the targets something about the branch, and changes no
+result: `:seldom`, that `yes` is seldom taken
+([`seldom`](@ref ReactiveKernels.seldom)), or `:only_saves_work`, that `yes`
+may run where the condition is false
+([`only_saves_work`](@ref ReactiveKernels.only_saves_work)).
 """
 struct If <: Step
     condition::Symbol
     yes::Block
     no::Block
     merged::OptionalNames
+    mark::Union{Nothing,Symbol}
 end
-If(condition::Symbol, yes, no = Step[]; merged = nothing) =
-    If(condition, _block(yes), _block(no), _optional_names(merged))
+const BRANCH_MARKS = (:seldom, :only_saves_work)
+function If(condition::Symbol, yes, no = Step[]; merged = nothing, mark::Union{Nothing,Symbol} = nothing)
+    mark === nothing || mark in BRANCH_MARKS ||
+        throw(ArgumentError("If(:$condition): the mark of a branch is `:seldom` or `:only_saves_work`, not `:$mark`"))
+    If(condition, _block(yes), _block(no), _optional_names(merged), mark)
+end
 
 """
     Repeat(count, body; index = nothing, first = 1, carried = nothing, until = nothing, next = nothing,
@@ -469,7 +478,7 @@ blocks(s::While) = (s.test, s.body)
 blocks(s::Switch) = Tuple(s.cases)
 with_blocks(s::Step) = s
 with_blocks(s::Switch, cases...) = Switch(s.selector, cases)
-with_blocks(s::If, yes, no) = If(s.condition, _block(yes), _block(no), s.merged)
+with_blocks(s::If, yes, no) = If(s.condition, _block(yes), _block(no), s.merged, s.mark)
 with_blocks(s::Repeat, body) =
     Repeat(s.count, s.index, s.first, _block(body), s.carried, s.until, s.next, s.independent)
 with_blocks(s::While, test, body) = While(_block(test), s.condition, _block(body), s.carried)
@@ -576,7 +585,7 @@ sites(s::Check) = [s.site]
 sites(s::Call) = sites(s.callee)
 sites(c::Callee) = [ErrorSite(:failure, string("the call of `", callee_name(c), "` failed"))]
 sites(::FunctionCallee) = ErrorSite[]
-sites(c::Mapped) = [MAPPED_EMPTY; MAPPED_LENGTHS; MAPPED_RESULTS; sites(c.callee)]
+sites(c::Mapped) = append!(ErrorSite[MAPPED_EMPTY, MAPPED_LENGTHS, MAPPED_RESULTS], sites(c.callee))
 
 """
     error_sites(procedure) -> Vector{ErrorSite}

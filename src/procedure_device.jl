@@ -3,6 +3,12 @@
 
 # A declared `Array` input takes the device's array of the same entries and rank.
 (::_AuthoredInputCheck{Array{T,N}})(::ProceduresDevice.DeviceArray{T,N}) where {T,N} = nothing
+# So do the entries of a declared tuple.
+@inline (check::_AuthoredInputCheck{T})(value::Tuple) where {T<:Tuple} =
+    value isa T || _device_tuple(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
+_on_device(@nospecialize(T), @nospecialize(D)) = D <: T || T <: Array && D <: ProceduresDevice.DeviceArray{eltype(T),ndims(T)} ||
+    T <: Tuple && D <: Tuple && isconcretetype(T) && fieldcount(T) == fieldcount(D) && all(map(_on_device, fieldtypes(T), fieldtypes(D)))
+@generated _device_tuple(::Type{T}, ::Type{D}) where {T,D} = _on_device(T, D)
 
 # A prepared kernel as plain data: its generated code, and its bound data, which
 # all slots read.
@@ -11,7 +17,60 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     constants::C
     callables::O
 end
-_DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, k.callables)
+_DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, map(_arena_callable, k.callables, k.lowered_recipes))
+
+# An expression of a kernel that has a function of its own, with its
+# comprehensions in the arena. Others stay as they are.
+struct _InArena{F}
+    f::F
+end
+struct _BoundToArena{F,A}
+    f::F
+    arena::A
+end
+@inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
+function _arena_callable(f, recipe)
+    source, record = recipe.source, _source_record(f)
+    record isa _KernelSource && _has_sized_comprehension(source) || return f
+    names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
+    source = _with_arena_locals(source, Dict{Symbol,DataType}())
+    captures = _source_captures(record)
+    _kernel_source_native_scope(source) &&
+        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return f
+    _InArena(_helper_record(names, source, recipe.op.mod, captures))
+end
+@inline _with_arena(arena, f) = f
+@inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
+# A filtered comprehension or one with nested `for` clauses has no size before
+# it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
+_sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
+    Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
+_has_sized_comprehension(ex) = _sized_comprehension(ex) ||
+    ex isa Expr && !(ex.head in (:quote, :inert)) && any(_has_sized_comprehension, ex.args)
+
+# `[f(a, b) for (a, b) in xs]` with one name per clause: the code of a kernel's
+# expression may not take a value apart where it names it.
+function _plain_clauses(ex)
+    entry, clauses... = ex.args[end].args
+    for (k, clause) in enumerate(clauses)
+        Meta.isexpr(clause.args[1], :tuple) || continue
+        whole = gensym(:entry)
+        names = _entry_names!(Expr[], clause.args[1], whole)
+        names === nothing && continue
+        entry = Expr(:let, Expr(:block, names...), Expr(:block, entry))
+        clauses[k] = Expr(:(=), whole, clause.args[2])
+    end
+    Expr(ex.head, ex.args[1:end-1]..., Expr(:generator, entry, clauses...))
+end
+# `(k, (a, b))` of `value`, name by name; `nothing` for a target of another kind.
+function _entry_names!(names, target, value)
+    target isa Symbol && return push!(names, Expr(:(=), target, value))
+    Meta.isexpr(target, :tuple) || return nothing
+    for (k, part) in enumerate(target.args)
+        _entry_names!(names, part, Expr(:call, GlobalRef(Base, :getindex), value, k)) === nothing && return nothing
+    end
+    names
+end
 
 # The code of a kernel with the arena's arrays in the locals it declares as
 # `Array`s. The declaration goes, and what it did to an assigned value, the
@@ -20,8 +79,10 @@ _DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, k.
 # memory, which made a trajectory on a GPU six times slower.
 function _arena_code(k::PreparedKernel)
     code = _with_arena_locals(k.ast, _array_locals!(Dict{Symbol,DataType}(), k.ast))
-    compile(Expr(code.head, code.args[1], Expr(:block, Expr(:meta, :inline), code.args[2])))
+    compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
 end
+# The arena's name in that code, its first argument.
+const _ARENA = Symbol("#arena")
 _declares_array(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
     (T <: Array || (T <: Union{Tuple,NamedTuple} && any(_declares_array, fieldtypes(T))))
 _array_declaration(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol && _declares_array(ex.args[2])
@@ -34,6 +95,8 @@ end
 function _with_arena_locals(ex, types)
     ex isa Expr && ex.head !== :quote || return ex
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types) for d in ex.args)...)
+    _sized_comprehension(ex) &&
+        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types) for a in _plain_clauses(ex).args)...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
         target, value = ex.args[1], _with_arena_locals(ex.args[2], types)
@@ -53,36 +116,51 @@ end
     parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
+# `generated_callfunc` and not `k.native(…)`: the method's own code is a generated
+# function too, and Julia would take the call of one by the other for a recursion
+# and give up on its type (`_mark_prepared_call_recursion!`).
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
-    @inline k.native(map(c -> _of_all_slots(arena, c), k.constants), k.callables, arguments...)
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
-@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored) =
-    @inline k.native(ProceduresDevice.unstored(map(c -> _of_all_slots(arena, c), k.constants)), k.callables, q)
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, numbers::Vararg{Number}) =
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
+        ProceduresDevice._entries(_with_arena, arena, k.callables), q, numbers...)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
-@inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = map(y -> _of_all_slots(arena, y), x)
+@inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = ProceduresDevice._entries(_of_all_slots, arena, x)
 ProceduresDevice.moved(to, k::_DeviceKernel) =
     _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), k.callables)
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f
-_device_binding(k::PreparedKernel) = _DeviceKernel(k)
-_device_binding(spec::KernelSpec) = _DeviceKernel(KernelCallee(spec).prepared)
-ProceduresDevice.device_callee(c::KernelCallee, externals) = _DeviceKernel(c.prepared)
+function _device_binding(k::PreparedKernel)
+    any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
+        "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
+        "give the kernel itself, as `KernelCallee(spec; bound)`"))
+    _DeviceKernel(k)
+end
+_device_binding(c::KernelCallee) = _DeviceKernel(_device_prepared(c))
+_device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
+ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =
     _device_binding(Procedures.callable(c, externals))
 
-ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) =
-    ProceduresDevice.DeviceGradient(KernelCallee(spec).prepared, data...)
-function ProceduresDevice.DeviceGradient(kernel::PreparedKernel, data...)
+ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) = ProceduresDevice.DeviceGradient(KernelCallee(spec), data...)
+ProceduresDevice.DeviceGradient(kernel::Union{KernelCallee,PreparedKernel}, data...) =
+    _device_gradient(kernel, kernel isa KernelCallee ? kernel.prepared : kernel, data)
+function _device_gradient(given, kernel, data)
     isempty(data) || throw(Procedures.ProcedureError(
         "bind the data of a kernel to it (`bound`); `DeviceGradient` takes arrays beside it only for a function"))
     have, want = length(inputs(kernel)), length(outputs(kernel))
-    have == want == 1 || throw(Procedures.ProcedureError(
-        "the gradient inside a method needs a kernel with one input left and one number wanted, not ",
+    have >= 1 && want == 1 || throw(Procedures.ProcedureError(
+        "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    ProceduresDevice.DeviceGradient(_DeviceKernel(kernel), ())
+    for (k, v) in enumerate(inputs(kernel))
+        k > 1 && valtype(v) <: AbstractArray && throw(Procedures.ProcedureError(
+            "the gradient is taken in the first input; `", v.name, "` is an array and follows it, so bind it (`bound`)"))
+    end
+    ProceduresDevice.DeviceGradient(_device_binding(given), ())
 end
 
 """

@@ -260,14 +260,20 @@ end
 # Check the derivative native Enzyme compiles for `prepared` with the settings
 # of the preparation in progress, or warm it (`warm = true`, a gradient only)
 # where nothing is checked. Returns success or failure, or nothing if unevaluated.
-function _ad_check_derivative(op::Val, prepared, point, seeds, contexts, warm::Bool)
+#
+# Compiled once, as the frame of a preparation is (`_prepare_ad_operator`): the
+# prepared operator, the point and the contexts are only handed on.
+Base.@nospecializeinfer function _ad_check_derivative(
+        op::Val, @nospecialize(prepared), @nospecialize(point), @nospecialize(seeds),
+        @nospecialize(contexts), warm::Bool)
     level, allocations = _type_stability_level(), _ad_allocations()
+    call = getfield(prepared, :call)
     if (level === :all || allocations !== :ignore) &&
-       _ad_native_enzyme(prepared.backend) && !(prepared.call isa _ADConstantCall)
+       _ad_native_enzyme(getfield(prepared, :backend)) && !(call isa _ADConstantCall)
         reporter = _DERIVATIVE_REPORTER[]
         if reporter isa Function
             report = _ad_evaluation_report(reporter, op, prepared, point, seeds, contexts)
-            _report_derivative(report, typeof(prepared.call),
+            _report_derivative(report, typeof(call),
                                level === :all ? _type_stability() : :ignore, allocations)
             return !(report.value isa _ADEvaluationFailure)
         end
@@ -286,7 +292,9 @@ end
 # codegen lock a first call holds (see `_ad_warm!`); `invokelatest` keeps the
 # caller of the preparation from inferring it. An evaluation that throws
 # leaves the rest to compile at the first call, and the preparation is kept.
-function _ad_evaluation_report(reporter, op, prepared, point, seeds, contexts)
+Base.@nospecializeinfer function _ad_evaluation_report(
+        @nospecialize(reporter), op, @nospecialize(prepared), @nospecialize(point),
+        @nospecialize(seeds), @nospecialize(contexts))
     f, args = _ad_operator_evaluation(op, prepared, point, seeds, contexts)
     _ad_infer_evaluation(f, Tuple{map(Core.Typeof, args)...})
     report = reporter() do

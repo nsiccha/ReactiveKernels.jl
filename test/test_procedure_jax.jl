@@ -179,7 +179,7 @@ const SHAPE_FAILURES = ("replacement slice axes", NO_SLICE.message, UNEQUAL_SLIC
 # So does a check of the number of passes of a map, and of the array it maps over.
 const KNOWN_FAILURES = (:columns_of,)
 # Procedures whose failing check is inside a branch or a loop: only `checkify` reports it.
-const CHECK_INSIDE = (:guarded, :binned)
+const CHECK_INSIDE = (:guarded, :binned, :stations)
 # What is one map returns the error value itself; one with a map among other
 # steps is only compiled through `checkify`.
 returns_error(p) = length(p.body) == 1 && only(p.body) isa Repeat && only(p.body).independent

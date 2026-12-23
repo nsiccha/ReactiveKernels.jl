@@ -7,9 +7,12 @@ using ..EnzymeCore: Active, Const, Duplicated, ReverseWithPrimal, autodiff, auto
 
 An open call that gives the value of `density(q, data...)` and its gradient in
 `q`, taken by Enzyme inside the device form. `density` is ordinary array code
-with one number as its value, or a prepared kernel with one input left, `q`,
-and one number wanted; its bound data are shared by all slots. Load Enzyme to
+with one number as its value, or a kernel (a `KernelSpec`, a `KernelCallee` or a
+prepared one) with `q` as its first input and one number wanted; its bound data are shared by all slots. Load Enzyme to
 run it.
+
+A kernel with more inputs is called with them, `slope(q, step, label)`. `q` is
+the first, and the others are numbers, which the derivative takes as constants.
 
 `data` are arrays that all slots share, and the derivative takes them as
 constants. Give every array the density reads this way. An array of an arena
@@ -42,14 +45,14 @@ DeviceGradient(density, data...) = DeviceGradient(density, data)
 end
 # The shared arrays get the arena of `q` inside the derivative: what the density
 # makes from data and parameters carries derivatives.
-@inline _with_data(density::F, q, data...) where {F} =
-    @inline called(q.arena, density, unstored(q), map(d -> unstored(SharedArray(q.arena, d)), data)...)
+@inline _with_data(density::F, q, numbers, data...) where {F} =
+    @inline called(q.arena, density, unstored(q), numbers..., map(d -> unstored(SharedArray(q.arena, d)), data)...)
 moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
 # In a kernel for another device the derivative is compiled with the kernel. On
 # the CPU that form looks its code up at every call, which allocates.
 @inline _autodiff(::Array) = autodiff
 @inline _autodiff(::AbstractArray) = autodiff_deferred
-@inline function (c::DeviceGradient)(q::ArenaArray{T}) where {T}
+@inline function (c::DeviceGradient)(q::ArenaArray{T}, numbers::Vararg{Number}) where {T}
     arena = q.arena
     g = allocate(arena, T, q.dims)
     # Without storage for the derivatives this is a failure, not a wrong gradient.
@@ -57,7 +60,7 @@ moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.
     top = mark(arena)
     status(arena) == 0 || return (zero(T), g)
     dq = ArenaArray{T}(_shadow(arena), q.before, q.dims)
-    _, value = _autodiff(first(arena.buffers))(ReverseWithPrimal, Const(_with_data), Active, Const(c.density), Duplicated(q, dq), map(Const, c.data)...)
+    _, value = _autodiff(first(arena.buffers))(ReverseWithPrimal, Const(_with_data), Active, Const(c.density), Duplicated(q, dq), Const(numbers), map(Const, c.data)...)
     # The density's own arrays are done with, and their derivatives are zero again.
     compact(arena, top, ())
     for i in 1:length(q)

@@ -1211,7 +1211,7 @@ _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_app
 
 function _emit_step!(ctx::_FusedDecomposition, op, ::Type{T}, args...) where {T}
     push!(ctx.ops, op)
-    push!(ctx.caches, _nonalloc_slot(T))
+    push!(ctx.caches, _nonalloc_slot(op, T))
     j = ctx.offset + length(ctx.ops)
     tmp = gensym(:step)
     push!(ctx.stmts, Expr(:(=), tmp, _step_call(j, args...)))
@@ -1254,6 +1254,11 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
     _nonalloc_vect_operand(node) && return _decompose_vcat_numbers(ctx, Any[node])
     if node.head === :call && !isempty(node.args)
         callee = node.args[1]
+        callee isa QuoteNode && callee.value isa _KernelPreparedChild &&
+            return _decompose_child(ctx, callee.value, node.args[2:end])
+        names = _named_tuple_constructor(callee)
+        names === nothing || length(node.args) != 2 ||
+            return _decompose_named_tuple(ctx, names, node.args[2])
         callee isa Symbol || callee isa Expr || callee isa GlobalRef ||
             return nothing
         callee isa Symbol ||
@@ -1285,8 +1290,10 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
     (node.head === :if || node.head === :elseif) && 2 <= length(node.args) <= 3 &&
         return _decompose_branch(ctx, node)
     node.head === :tuple && return _decompose_tuple(ctx, node)
-    (node.head === :comprehension || node.head === :typed_comprehension) &&
-        return _decompose_comprehension(ctx, node)
+    if node.head === :comprehension || node.head === :typed_comprehension
+        d = _decompose_comprehension(ctx, node)
+        return d === nothing ? _decompose_collection(ctx, node) : d
+    end
     nothing
 end
 
@@ -1311,6 +1318,25 @@ function _decompose_tuple(ctx::_FusedDecomposition, node::Expr)
     args, types = decomposed
     all(t -> t isa Type && isconcretetype(t), types) || return nothing
     (Expr(:tuple, args...), Tuple{types...})
+end
+
+# `NamedTuple{names}(values)` of a tuple, as a call of a kernel with several
+# results is spelled.
+function _named_tuple_constructor(callee)
+    Meta.isexpr(callee, :curly, 2) && Meta.isexpr(callee.args[2], :tuple) || return nothing
+    callee.args[1] == GlobalRef(Core, :NamedTuple) ||
+        callee.args[1] == Expr(:., :Core, QuoteNode(:NamedTuple)) || return nothing
+    names = callee.args[2].args
+    all(name -> name isa QuoteNode && name.value isa Symbol, names) || return nothing
+    Tuple(name.value for name in names)
+end
+function _decompose_named_tuple(ctx::_FusedDecomposition, names::Tuple, node)
+    d = _decompose(ctx, node, false)
+    d === nothing && return nothing
+    value, T = d
+    T isa DataType && isconcretetype(T) && T <: Tuple && fieldcount(T) == length(names) || return nothing
+    (Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple), Expr(:tuple, map(QuoteNode, names)...)), value),
+     NamedTuple{names,T})
 end
 
 # The names and the values of a named tuple's syntax, or `nothing` for a tuple
@@ -1458,7 +1484,13 @@ end
 function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
                                   rawargs, lazy_scale::Bool = false)
     if f === Base.collect
-        d = _decompose_comprehension(ctx, Expr(:call, callee, rawargs...))
+        node = Expr(:call, callee, rawargs...)
+        d = _decompose_comprehension(ctx, node)
+        d === nothing && (d = _decompose_collection(ctx, node))
+        d === nothing || return d
+    end
+    if f === stack && length(rawargs) == 1 && !Meta.isexpr(only(rawargs), :parameters)
+        d = _decompose_stack(ctx, only(rawargs))
         d === nothing || return d
     end
     # Scalar sum with runtime `init` keeps the exact keyword call, while its
@@ -1667,6 +1699,9 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
      (f === _native_vcat && T <: Vector && isbitstype(eltype(T)) &&
       all(t -> t isa Type && t <: _NativeColumnOperand, types))) &&
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
+    f === _collect_entries && return _decompose_collect_entries(ctx, args, types)
+    (f === Base.zeros || f === Base.ones) &&
+        ((args, types) = _fill_dimensions(ctx, args, types))
     made = _decompose_body_array(ctx, f, args, types, T)
     made === nothing || return made
     if (f === Base.zeros || f === Base.ones) && !isempty(types) &&
@@ -1701,6 +1736,18 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     # A call without a destination-passing method returns its own result,
     # which may alias an argument: run it inline, never as a cache step.
     (Expr(:call, fref, args...), T)
+end
+
+# The operands of `zeros` and `ones` with sizes given as a tuple
+# (`zeros(size(x))`) as one operand per dimension.
+function _fill_dimensions(ctx::_FusedDecomposition, args, types)
+    isempty(types) && return args, types
+    D = last(types)
+    D isa DataType && D <: Tuple{Vararg{Integer}} && isconcretetype(D) && fieldcount(D) > 0 ||
+        return args, types
+    dims, _ = _traced_value!(ctx, (last(args), D))
+    (Any[args[1:end-1]..., (Expr(:call, GlobalRef(Core, :getfield), dims, i) for i in 1:fieldcount(D))...],
+     Any[types[1:end-1]..., fieldtypes(D)...])
 end
 
 # The result type of `f(A; dims)` for an argument of type `A`, through a
@@ -5476,6 +5523,7 @@ end
 
 # The type of a named array: its step's buffer, or else its planned type.
 function _nonalloc_array_type(prog, name, owners, types)
+    name isa Symbol || return Any
     owner = get(owners, name, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
     slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, name, Any)
@@ -5562,8 +5610,8 @@ end
 # reshaped array itself: an undeclared local, or one whose declared type already
 # holds it. Otherwise the assignment converts, and the conversion has to run.
 function _nonalloc_keeps_declared(prog, declared, name, rhs, owners, types, definitions, constants)
-    haskey(declared, name) || return true
-    D = last(declared[name])
+    _symbol_haskey(declared, name) || return true
+    D = last(declared[name::Symbol])
     A = _nonalloc_array_type(prog, rhs.args[2], owners, types)
     D isa Type && A isa DataType || return false
     shape = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops),
@@ -5622,15 +5670,15 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
-        name, rhs = st.args
+        name, rhs = st.args[1]::Symbol, st.args[2]
         # A named gather, reshape or vec can also be the operand. Its assignment
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
         step = _nonalloc_step_index(rhs, length(prog.ops))
         gather = step !== nothing && prog.ops[step] === _GatherStep() && !haskey(declared, name) &&
             length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
-            get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
-            get(types, rhs.args[5], Any) === Vector{Int}
+            _symbol_get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
+            _symbol_get(types, rhs.args[5], Any) === Vector{Int}
         header = counts[name] >= 2 && Meta.isexpr(rhs, :call) &&
                 length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
                 _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)} &&
@@ -5646,7 +5694,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
             elseif header && counts[name] == 2 && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum ||
-                    name in outer.args && (_nonalloc_product_step(prog, outer) ||
+                    _any_of(a -> a === name, outer.args) && (_nonalloc_product_step(prog, outer) ||
                                            _nonalloc_concatenate_step(prog, outer)))
                 reader = outer
             end

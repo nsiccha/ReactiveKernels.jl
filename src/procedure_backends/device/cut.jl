@@ -143,4 +143,4 @@ function launch!(d::DeviceCut, supply!::F, numbers::AbstractVector{Int}, results
 end
 _fill!(to, x) = (to .= x; nothing)
 _fill!(to, x::Shared) = _fill!(to, x.array)
-_fill!(to::Several, x::Several) = foreach_of(_fill!, Tuple(to), Tuple(x))
+_fill!(to::Several, x::Several) = _each((_, a, b) -> _fill!(a, b), nothing, to, x)

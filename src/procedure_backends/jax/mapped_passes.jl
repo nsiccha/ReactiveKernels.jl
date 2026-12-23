@@ -38,7 +38,7 @@ end
 function _touching(block, name::Symbol, top::Bool = true, found = Tuple{Step,Bool}[])
     for s in block
         (name in reads(s) || name in writes(s)) && push!(found, (s, top))
-        foreach(inner -> _touching(inner, name, false, found), blocks(s))
+        _each(inner -> _touching(inner, name, false, found), blocks(s))
     end
     found
 end
@@ -47,14 +47,14 @@ end
 function _sliced_names(block, found = Symbol[])
     for s in block
         s isa Union{ReadSlice,ReplaceSlice} && !(s.array in found) && push!(found, s.array)
-        foreach(inner -> _sliced_names(inner, found), blocks(s))
+        _each(inner -> _sliced_names(inner, found), blocks(s))
     end
     found
 end
 
 function _sliced(w::Printer, scope::Scope, s::Repeat, carried)
     assigned = Set{Symbol}()
-    foreach(t -> assigned_in(t, assigned), s.body)
+    _each(t -> assigned_in(t, assigned), s.body)
     map(filter(n -> n in carried || !(n in assigned), _sliced_names(s.body))) do name
         steps = _touching(s.body, name)
         at_index(t) = t isa Union{ReadSlice,ReplaceSlice} && t.array === name && t.index === s.index
@@ -92,7 +92,7 @@ function _after_replacing(refuse, name::Symbol, block, state::Symbol, adds::Bool
             state === NOT_YET || state === s.index && !adds || refuse("reads a slice of `", name,
                 adds ? "` after it added to one" : "` after it replaced one, and not the same slice by the same index")
         elseif s isa Union{If,Switch}
-            states = unique(_after_replacing(refuse, name, arm, state, adds) for arm in blocks(s))
+            states = _unique(_after_replacing(refuse, name, arm, state, adds) for arm in blocks(s))
             state = length(states) == 1 ? only(states) : PERHAPS
             continue
         else
@@ -225,7 +225,7 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
         push!(out_axes, _mapped_axis(w, step))
     end
     _emit(out, indent * TAB, "return ", _listed(results))
-    foreach(a -> (w.names[a.name] = a.whole), arrays)
+    _each(a -> (w.names[a.name] = a.whole), arrays)
 
     # A check inside the map has to be a value of its pass before JAX maps the
     # body: `checkify` around the map would also report the arm of a branch
@@ -248,7 +248,7 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
     elseif fails
         _emit(out, indent, "_check_passes(", error, ")")
     end
-    for (a, value) in zip(filter(a -> a.written, arrays), after)
+    for (a, value) in _zip(filter(a -> a.written, arrays), after)
         _emit(out, indent, a.whole, " = ", value)
     end
     _written!(scope, carried)

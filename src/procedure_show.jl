@@ -17,7 +17,7 @@ _step_label(s::ReadSlice) = string(s.destination, " = ", _slice_text(s.array, s.
 _step_label(s::ReplaceSlice) = string(s.destination, " = ", s.array, " with ",
     _slice_text(s.array, s.index, s.dimension, s.origin), s.add ? " += " : " = ", s.value, s.in_place ? " (in place)" : "")
 _step_label(s::Positive) = string(s.destination, " = positive count ", s.count)
-_step_label(s::If) = string("if ", s.condition)
+_step_label(s::If) = string("if ", s.mark === nothing ? s.condition : "$(s.mark)($(s.condition))")
 _step_label(s::Repeat) = string("repeat ", s.count,
     s.index === nothing ? "" : " as $(s.index)", s.first == 1 ? "" : " from $(s.first)",
     s.until === nothing ? "" : " until $(s.until)", s.next === nothing ? "" : ", then $(s.next) = the next pass",
@@ -30,7 +30,7 @@ function _show_block(io::IO, block::Block, indent::Int)
     pad = "  "^indent
     for s in block
         if s isa If
-            println(io, pad, "if ", s.condition)
+            println(io, pad, _step_label(s))
             _show_block(io, s.yes, indent + 1)
             if !isempty(s.no)
                 println(io, pad, "else")

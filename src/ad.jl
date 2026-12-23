@@ -1022,6 +1022,13 @@ Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{S
             have_free, constants, ops, caches, slots, fold_values)
     end
     step = _nonalloc_step_index(node, length(ops))
+    # What the step of a derivative kernel or of a kernel keeps belongs to the
+    # primal program.
+    if step !== nothing && ops[step] isa Union{_KeptGradientStep,_KeptKernelStep}
+        push!(slots.elided, step)
+        return _ad_na_walk(_plain_call(step, node.args[4:end]...), tainted,
+            have_free, constants, ops, caches, slots, fold_values)
+    end
     if step !== nothing
         callargs = node.args[4:end]
         rewritten = Any[]
@@ -2625,7 +2632,7 @@ _ad_arguments(selector, args) = _ad_arguments(selector, args, nothing)
         Expr(:tuple, (:(
             _ad_stored_point_component(getfield(storage, $ordinal), getfield(args, $index)))
             for (ordinal, index) in enumerate(indices))...)
-    :($point, ($(contexts...),))
+    :(_ad_separate_shared_leaves($point), ($(contexts...),))
 end
 
 function _ad_resolve(resolver, args::Tuple, kwargs::NamedTuple)
@@ -3448,11 +3455,21 @@ _ad_prepared_backend(::Val, backend::DifferentiationInterface.SecondOrder) =
         _ad_prepared_backend(Val(:part), DifferentiationInterface.outer(backend)),
         _ad_prepared_backend(Val(:part), DifferentiationInterface.inner(backend)))
 
-function _prepare_ad_operator(op::Val{O}, kernel::_ADKernel, resolver,
-                              requested::DifferentiationInterface.AbstractADType,
-                              seeds::Tuple, args::Tuple, kwargs::NamedTuple,
-                              active; retain::Tuple = (), warm::Bool = false,
-                              allowed_sites = nothing, progress = nothing) where {O}
+# The frame of a preparation, from here to `_ad_prepare_and_check`: these
+# functions hand the kernel, its exemplars and the program to differentiate from
+# one phase to the next, and what they call does the work on the actual types.
+# They are compiled once. Compiled for a kernel's own types, each was compiled
+# again for every kernel, with the operations over the kernel's whole argument
+# list inlined into it, which made them some of the largest functions a
+# preparation compiles. A closure here holds one call and nothing else, because
+# a closure is compiled for the types of what it captures.
+Base.@nospecializeinfer function _prepare_ad_operator(
+        op::Val{O}, @nospecialize(kernel::_ADKernel), @nospecialize(resolver),
+        @nospecialize(requested::DifferentiationInterface.AbstractADType),
+        @nospecialize(seeds::Tuple), @nospecialize(args::Tuple),
+        @nospecialize(kwargs::NamedTuple), @nospecialize(active);
+        @nospecialize(retain::Tuple = ()), warm::Bool = false,
+        @nospecialize(allowed_sites = nothing), @nospecialize(progress = nothing)) where {O}
     result = _ad_operator_attempt(op, kernel, resolver, requested, seeds, args,
                                   kwargs, active, retain, warm, allowed_sites, progress)
     result isa PreparedADOperator && return result
@@ -3471,11 +3488,13 @@ end
 # One preparation attempt, in the phases a `progress` node shows (see
 # `prepare_ad`). Returns the prepared operator, or the call sites the
 # preparation must avoid on a retry.
-function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
-                              requested::DifferentiationInterface.AbstractADType,
-                              seeds::Tuple, args::Tuple, kwargs::NamedTuple,
-                              active, retain::Tuple, warm::Bool, allowed_sites,
-                              progress) where {O}
+Base.@nospecializeinfer function _ad_operator_attempt(
+        op::Val{O}, @nospecialize(kernel::_ADKernel), @nospecialize(resolver),
+        @nospecialize(requested::DifferentiationInterface.AbstractADType),
+        @nospecialize(seeds::Tuple), @nospecialize(args::Tuple),
+        @nospecialize(kwargs::NamedTuple), @nospecialize(active),
+        @nospecialize(retain::Tuple), warm::Bool, @nospecialize(allowed_sites),
+        @nospecialize(progress)) where {O}
     Treebars.@progress_scope progress begin
     Treebars.@progress "build the program to differentiate"
     _ad_require_backend_packages(requested)
@@ -3487,8 +3506,8 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
     attempt = _ad_split_attempt(backend, kernel)
     splitting = attempt.enabled ? attempt : nothing
-    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend), kernel.ast,
-                                         kernel isa NonAllocatingKernel) do
+    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend),
+                                         getfield(kernel, :ast), kernel isa NonAllocatingKernel) do
         _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
                  retain, splitting, _ad_operator_seeding(op, seeds, backend)...)
     end
@@ -3552,29 +3571,42 @@ _ad_refused_choice(err) =
 # Prepare, compile and check the derivative of `call` with `backend`; `chosen`
 # says the preparation chose a setting of `backend` for its caller. Returns as
 # `_ad_operator_attempt` does.
-function _ad_checked_preparation(op::Val{O}, kernel, prepared_resolver, call, backend,
-                                 point, seeds, contexts, active_selector,
-                                 external_values, warm::Bool, sites,
-                                 chosen::Bool, resolved::Tuple) where {O}
+Base.@nospecializeinfer function _ad_checked_preparation(
+        op::Val{O}, @nospecialize(kernel), @nospecialize(prepared_resolver),
+        @nospecialize(call), @nospecialize(backend), @nospecialize(point),
+        @nospecialize(seeds), @nospecialize(contexts), @nospecialize(active_selector),
+        @nospecialize(external_values), warm::Bool, @nospecialize(sites),
+        chosen::Bool, @nospecialize(resolved::Tuple)) where {O}
     task_local_storage(_AD_CHOSEN_BACKEND_SCOPE, chosen) do
         _pr_checking_sites(sites) do
-            preparation = _ad_operator_preparation(op, call, backend, point, seeds, contexts)
-            # Renewal can run a second primal at a new shape. Retention promises
-            # one sweep even there. Keep the exemplar buffers and let steps
-            # whose sizes differ use fresh storage for that call.
-            if !(call isa _ADRetainingCall)
-                preparation = _ad_renewing(op, kernel, preparation, resolved, contexts)
-            end
-            storage = _ad_prepared_storage(op, backend, point, contexts)
-            # Built without compiling the constructor for this program's types.
-            prepared = _kernel_new_instance(PreparedADOperator{
-                active_selector,typeof(kernel),typeof(prepared_resolver),typeof(call),
-                typeof(backend),typeof(preparation),typeof(external_values),O,typeof(storage),
-            }, (kernel, prepared_resolver, call, backend, preparation, external_values, storage))::PreparedADOperator
-            evaluated = _ad_check_derivative(op, prepared, point, seeds, contexts, warm)
-            _pr_verified_preparation(op, prepared, point, seeds, contexts, evaluated, sites)
+            _ad_prepare_and_check(op, kernel, prepared_resolver, call, backend, point,
+                                  seeds, contexts, active_selector, external_values,
+                                  warm, sites, resolved)
         end
     end
+end
+
+Base.@nospecializeinfer function _ad_prepare_and_check(
+        op::Val{O}, @nospecialize(kernel), @nospecialize(prepared_resolver),
+        @nospecialize(call), @nospecialize(backend), @nospecialize(point),
+        @nospecialize(seeds), @nospecialize(contexts), @nospecialize(active_selector),
+        @nospecialize(external_values), warm::Bool, @nospecialize(sites),
+        @nospecialize(resolved::Tuple)) where {O}
+    preparation = _ad_operator_preparation(op, call, backend, point, seeds, contexts)
+    # Renewal can run a second primal at a new shape. Retention promises
+    # one sweep even there. Keep the exemplar buffers and let steps
+    # whose sizes differ use fresh storage for that call.
+    if !(call isa _ADRetainingCall)
+        preparation = _ad_renewing(op, kernel, preparation, resolved, contexts)
+    end
+    storage = _ad_prepared_storage(op, backend, point, contexts)
+    # Built without compiling the constructor for this program's types.
+    prepared = _kernel_new_instance(PreparedADOperator{
+        active_selector,typeof(kernel),typeof(prepared_resolver),typeof(call),
+        typeof(backend),typeof(preparation),typeof(external_values),O,typeof(storage),
+    }, (kernel, prepared_resolver, call, backend, preparation, external_values, storage))::PreparedADOperator
+    evaluated = _ad_check_derivative(op, prepared, point, seeds, contexts, warm)
+    _pr_verified_preparation(op, prepared, point, seeds, contexts, evaluated, sites)
 end
 
 # Both derivative checking and explicit warming need inference before the
@@ -5131,7 +5163,7 @@ thread-safe; use one per concurrent caller.
             "selected HAVE boundary expects " *
             string(length(inputs(prepared.kernel))) *
             " values; got $N"))
-        point = $point
+        point = _ad_separate_shared_leaves($point)
         contexts = ($(contexts...),)
         _ad_renew!(prepared, args, point, contexts)
         _ad_prepared_value_and_gradient!(prepared, gradient, point, contexts)
