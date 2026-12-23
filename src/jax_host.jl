@@ -339,15 +339,16 @@ function _host_nested_write!(ctx::_JaxContext, lhs::Expr, root::Symbol, v::_PyVa
     nothing
 end
 
-# The locals `exs` assign, the arrays they write by index, and the
-# collections whose elements they write by index (`A[i][j] = v`).
+# The locals `exs` assign, the arrays they write by index or whole
+# (`A .= x`), and the collections whose elements they write by index
+# (`A[i][j] = v`).
 function _host_targets(exs)
     assigned, written, nested = Set{Symbol}(), Set{Symbol}(), Set{Symbol}()
     walk(ex) = begin
         ex isa Expr || return
         ex.head in (:quote, :inert, :->, :function) && return
         Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :call) && return
-        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2
+        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
             target = ex.args[1]
             target isa Expr && target.head === :(::) && (target = target.args[1])
             if target isa Expr && target.head === :ref
@@ -355,7 +356,7 @@ function _host_targets(exs)
                 root === nothing || push!(written, root)
                 depth >= 2 && push!(nested, root)
             elseif target isa Symbol
-                push!(assigned, target)
+                push!(_jax_dotted_store(ex) ? written : assigned, target)
             elseif target isa Expr && target.head === :tuple
                 foreach(t -> t isa Symbol && push!(assigned, t), _jax_target_parts(target))
             end

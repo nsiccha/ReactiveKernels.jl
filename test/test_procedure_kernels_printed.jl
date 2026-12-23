@@ -69,6 +69,17 @@ const MAPPED_TWICE = Procedure(:mapped_twice; inputs = [:x => M, :weights => V],
     body = [Call(:x, Mapped(Mapped(k(weighted); mapped = (true, true)); mapped = (true, false)), (:x, :weights)),
         Literal(:one, 1), ReadSlice(:first, :x, :one; dimension = 2)])
 
+# Several passes add to one entry, one column and one row.
+@kernel passes(bin::Vector{Int}) = begin
+    n = length(bin)
+end
+const BINNED = Procedure(:binned; inputs = [:sums => V, :columns => M, :rows => M, :bin => Vector{Int}, :values => M],
+    outputs = (:sums, :columns, :rows),
+    body = [Call(:n, k(passes), :bin), Repeat(:n, [ReadSlice(:j, :bin, :i; dimension = 1), ReadSlice(:v, :values, :i; dimension = 2),
+        Call(:s, k(size_of), :v), ReplaceSlice(:sums, :sums, :j, :s; dimension = 1, add = true),
+        ReplaceSlice(:columns, :columns, :j, :v; dimension = 2, add = true), ReplaceSlice(:rows, :rows, :j, :v; dimension = 1, add = true)]; index = :i)])
+const TO_BIN = ([0.5, 0.0, 1.0], ones(2, 3), zeros(3, 2), [1, 3, 1, 1], [1.0 2 3 4; 5 6 7 8])
+
 # A map around a method with a loop, whose number of passes is mapped.
 @kernel plus(total::F, entry::F) = begin
     sum_so_far = total + entry
@@ -181,7 +192,8 @@ rows(x) = reduce(vcat, map(rows, collect(x)))
     end
     q, precision = [1.0 2 -1; 3 4 0.5], [1.0, 0.5]
     for (p, inputs) in ((COLUMNS, [(q, precision, 0), (q, precision, 3), (q[:, 1:1], precision, 1)]),
-            (TWO_MAPPED, [(q, -q, [0.1, 0.2, 0.3])]), (MAPPED_TWICE, [(q, precision)]), (SUMMED, [(q, -q, [0.1, 0.2, 0.3], [1, 2, 0, 2])]), (COUNTED, [([1.0, 2.0, 3.0], [1, 3, 2])]))
+            (TWO_MAPPED, [(q, -q, [0.1, 0.2, 0.3])]), (MAPPED_TWICE, [(q, precision)]), (SUMMED, [(q, -q, [0.1, 0.2, 0.3], [1, 2, 0, 2])]), (COUNTED, [([1.0, 2.0, 3.0], [1, 3, 2])]),
+            (BINNED, [TO_BIN]))
         expected = [interpret(p, given...) for given in inputs]
         @test all(((given, e),) -> prepare(KernelSpec(p); type_stability = :error)(given...) == e, zip(inputs, expected))
         push!(cases, (p.name, p, inputs, expected))
@@ -214,7 +226,7 @@ end
     @test all(prepare(summed_slope; want = (:total, :slope))(q, -q, h, counts) .≈ (total, slope))
     if rk_jax_available()
         @testset "$(p.name)" for (p, given) in ((COLUMNS, (q, precision, 2)), (TWO_MAPPED, (q, -q, h)), (MAPPED_TWICE, (q, precision)),
-                (COUNTED, ([1.0, 2.0, 3.0], [1, 3, 2])))
+                (COUNTED, ([1.0, 2.0, 3.0], [1, 3, 2])), (BINNED, TO_BIN))
             @test rows(rk_jax_evaluate(jax_source(KernelSpec(p)), "kernel", given).value) ≈ rows(interpret(p, given...))
         end
         got = rk_jax_evaluate(jax_source(summed_slope; want = (:total, :slope)), "kernel", (q, -q, h, counts)).value

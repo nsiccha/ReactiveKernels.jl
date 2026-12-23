@@ -209,7 +209,7 @@ function _jax_readonly_reshape_use(ex, alias, parent)
         return !_kernel_mentions(ex, alias) && !_kernel_mentions(ex, parent)
     elseif Meta.isexpr(ex, :ref) && first(ex.args) === alias
         return all(a -> !_kernel_mentions(a, alias), ex.args[2:end])
-    elseif (_jax_map_assignment(ex) || haskey(_JAX_UPDATING, ex.head)) &&
+    elseif (_jax_map_assignment(ex) || haskey(_JAX_UPDATING, ex.head) || _jax_dotted_store(ex)) &&
             _kernel_mentions(first(ex.args), alias)
         return false
     end

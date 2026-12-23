@@ -36,6 +36,20 @@ are recorded in the git history only.
   still a `DimensionMismatch`.
 - `jax_source` translates a comprehension whose elements are matrices or larger
   arrays, and `stack` of a list of them.
+- `ReplaceSlice(…; add = true)` adds a value to a slice, on every target.
+  Passes of an independent loop may add to the same slice, which JAX does
+  with one operation after the map.
+- **Fixed, wrong results:** `jax_source` lost `A .= x` and `A .op= x` in a loop
+  or a branch of a kernel. A loop with `a .+= x` left `a` as it was, without an
+  error, since 0.1.622. `a = a .+ x` was not affected. `A[:, j] .+= x`, which
+  was refused, now translates.
+- **Fixed, wrong results:** `jax_source` also lost a write that an element of a
+  comprehension, a generator or `map(e -> …, x)` makes to a local around it, as
+  in `[(a[1] += e; e) for e in x]`. It now refuses it and names the local, as it
+  did for a function with a name. Write such a kernel as a loop.
+- `KernelSpec(procedure)` of a method that replaces a slice of an input copies
+  the input first, so `cpp_source` and `cpp_entry` take the method. They
+  refused it as a write to a borrowed input.
 - In the device form a value may be a tuple of numbers, arrays and further
   tuples: as an input, as a result, and kept between two entries of a cut.
 

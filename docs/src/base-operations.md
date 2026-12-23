@@ -109,8 +109,9 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   vector or matrix and return it: each operand must have the destination's
   extent or extent 1 (Julia's `DimensionMismatch`, status 1), a right-hand
   side that reads `A` reads its old entries, and a vector stored into a
-  matrix is a column. An input is read-only, as for an indexed write, and a
-  broadcast into indexed entries (`A[1:2] .= 0`) raises `CppEmissionError`.
+  matrix is a column. An input is read-only, as for an indexed write. A
+  broadcast into indexed entries (`A[1:2] .= 0`) is described in
+  [C++ broadcasts](cpp-broadcasts.md).
 - `for j in a, i in b` is the loop nest Julia runs; a `break` leaves every
   level, as in Julia. A loop, block or statement under `@inbounds`, `@simd` or
   `@boundscheck` (0.2.97 and later) translates as it does without the macro:

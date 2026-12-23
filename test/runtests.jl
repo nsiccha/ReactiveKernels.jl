@@ -169,6 +169,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_cell_destructuring.jl",
     "test_nested_records.jl",
     "test_jax_array_lists.jl",
+    "test_jax_dotted_stores.jl",
     "test_plate_shared_branch.jl",
     "test_plate_shared_value.jl",
     "test_plate_predicate_effects.jl",

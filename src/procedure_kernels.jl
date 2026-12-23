@@ -120,6 +120,17 @@ function _with_mapped_loops(p::Procedures.Procedure)
     Procedures.Procedure(p.name; inputs = [n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
 end
 
+# The inputs of a procedure that some step replaces a slice of.
+function _replaced_inputs(p::Procedures.Procedure)
+    found = Symbol[]
+    walk(block) = for s in block
+        s isa Procedures.ReplaceSlice && s.destination in p.inputs && !(s.destination in found) && push!(found, s.destination)
+        foreach(walk, Procedures.blocks(s))
+    end
+    walk(p.body)
+    found
+end
+
 """
     KernelSpec(procedure::Procedures.Procedure; externals = (;))
 
@@ -137,11 +148,22 @@ function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple(
     p = _with_mapped_loops(p)
     called = Procedures.callees(p)
     names = [Symbol(:callee_, k) for k in eachindex(called)]
-    target = Procedures.JuliaTarget(k -> names[k], [names; :result])
+    # An input whose slices the method replaces is copied first, under a name of
+    # its own: C++ never writes a local that began as an input.
+    written = _replaced_inputs(p)
+    start = something(findfirst(s -> !(s isa Procedures.Copy && s.source === s.destination && s.source in written), p.body),
+        length(p.body) + 1)
+    p = Procedures.with_body(p, p.body[start:end])
+    target = Procedures.JuliaTarget(k -> names[k], [names; :result; written])
     arguments, body, result = Procedures.julia_parts(target, p)
-    for (n, a) in zip(p.inputs, arguments)
-        first(a.args) === n || throw(Procedures.ProcedureError("the input `", n, "` of procedure `", p.name,
+    for (k, n) in enumerate(p.inputs)
+        own, T = arguments[k].args
+        plain = n in written ? Procedures.spelling(target, n) === n && !(n in names) && n !== :result : own === n
+        plain || throw(Procedures.ProcedureError("the input `", n, "` of procedure `", p.name,
             "` cannot name a kernel port; give it a plain identifier that is not `result` or `callee_<k>`"))
+        n in written || continue
+        arguments[k] = Expr(:(::), n, T)
+        pushfirst!(body, Expr(:local, own), Expr(:(=), own, Procedures._call(:copy, n)))
     end
     statement = Expr(:(=), :result, Expr(:block, body..., result))
     KernelSpec(Expr(:(=), Expr(:call, Procedures.spelling(target, p.name), arguments...), Expr(:block, statement));

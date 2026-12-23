@@ -20,7 +20,10 @@ subnormal floats to zero, so `eps` and the bits of a subnormal value can
 differ from Julia's there. `A .= x` and `A .op= x` of a local array of static
 shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
 functionally, as `A[i] = v` does, with entries converted to its element type
-and a vector stored into a matrix as a column; `===` decides while tracing,
+and a vector stored into a matrix as a column. From 0.2.261 the same forms
+write indexed entries, such as `A[:, j] .+= x`, and a dotted store in a loop, a
+branch or a helper reaches the array after it: before, `jax_source` lost it
+there without an error. `===` decides while tracing,
 on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 

@@ -1450,6 +1450,9 @@ function _jax_effect(ctx::_JaxContext, ex)
     _jax_statement(ctx, ex)
 end
 
+# `A .= x` and `A .op= x` write the array `A` holds, as `A[i] = v` does.
+_jax_dotted_store(ex) = ex isa Expr && length(ex.args) == 2 && startswith(String(ex.head), ".") &&
+    _kernel_assignment_head(ex.head)
 const _JAX_UPDATING = Dict{Symbol,Symbol}(:+= => :+, :-= => :-, :*= => :*, :/= => :/,
     :&= => :&, :|= => :|, :⊻= => :⊻,
                                            :^= => :^)
@@ -1502,8 +1505,16 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     head == ".=" || (rhs = Expr(:call, Symbol(head[1:end-1]), lhs, rhs))
     ctx.host === nothing || _jax_error("`", ex, "` in host data preparation has no translation yet",
                                        _jax_where(ctx))
-    Meta.isexpr(lhs, :ref) && _jax_error("`", ex, "`, a broadcast into indexed entries, has no ",
-                                         "JAX translation yet", _jax_where(ctx))
+    if Meta.isexpr(lhs, :ref)
+        # `A[:, j] .= x`: what a store into the entries, as an array of their
+        # own, would hold is stored at their place in `A`.
+        v = _jax_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
+        entries = _jax_expr(ctx, lhs)
+        _jax_is_scalar(entries.T) && _jax_is_scalar(v.T) ||
+            (v = _jax_broadcast_stored(ctx, entries, v, ex))
+        _jax_destructure!(ctx, lhs, v)
+        return _jax_expr(ctx, lhs)
+    end
     if !(lhs isa Symbol)
         # A fresh array (`Matrix{Float64}(undef, m, n) .= 0.0`): stored, then returned.
         value = _jax_expr(ctx, lhs)
@@ -1526,6 +1537,17 @@ function _jax_broadcast_store!(ctx, hint, target, v, ex)
           (target.origin.stored || _jax_borrowed_buffer(ctx, target))) ||
         _jax_error("`", ex, "` into a ", target.T, " of nested or aliased storage has no JAX ",
                    "translation yet; into a local array of static shape it has", _jax_where(ctx))
+    stored = _jax_broadcast_stored(ctx, target, v, ex)
+    name = _jax_fresh(ctx, hint)
+    _jax_emit!(ctx, name * " = " * _py_atom(target.code) * ".at[...].set(" * stored.code * ")")
+    _PyVal(name, target.T, false, target.extent, target.limit, target.padded, _jax_carried_origin(target))
+end
+
+# `v` as `target .= v` stores it: of `target`'s element type, and with an axis
+# of one entry for every axis of `target` that it lacks. JAX lines the axes up
+# from the last one, Julia from the first.
+function _jax_broadcast_stored(ctx, target, v, ex)
+    r = _jax_rank(target.T)
     _jax_translation_only(v) && _jax_error("`", ex, "` stores a callable or type", _jax_where(ctx))
     # A row and its length-sized temporary have the same logical axis.
     # Different logical lengths cannot be compared by their storage widths.
@@ -1536,11 +1558,9 @@ function _jax_broadcast_store!(ctx, hint, target, v, ex)
     s <= r || _jax_error("`", ex, "` stores an array of ", s, " dimensions into one of ", r,
                          _jax_where(ctx))
     stored = _jax_stored(ctx, _jax_eltype(target.T), v)
-    code = s >= 1 && s < r ? _py_atom(stored.code) * "[" * join(fill(":", s), ", ") *
-                             repeat(", None", r - s) * "]" : stored.code
-    name = _jax_fresh(ctx, hint)
-    _jax_emit!(ctx, name * " = " * _py_atom(target.code) * ".at[...].set(" * code * ")")
-    _PyVal(name, target.T, false, target.extent, target.limit, target.padded, _jax_carried_origin(target))
+    1 <= s < r || return stored
+    code = _py_atom(stored.code) * "[" * join(fill(":", s), ", ") * repeat(", None", r - s) * "]"
+    _PyVal(code, target.T, false, target.extent, target.limit, target.padded, nothing)
 end
 for head in (:.=, :.+=, :.-=, :.*=, :./=, :.^=)
     @eval _jax_expr(ctx::_JaxContext, ::Val{$(QuoteNode(head))}, ex) = _jax_broadcast_assign!(ctx, ex)
@@ -2854,6 +2874,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
     f = head isa Symbol && _jax_has_local(ctx, head) ? _jax_local_callable(ctx, head) :
         _jax_resolve(ctx, head)
     f === map || return _jax_expr(ctx, _jax_desugar_do(call, lambda))
+    _jax_lambda_check_writes!(ctx, lambda, lambda, Set{Symbol}())
     # A buffer of rows maps its assigned rows (`_jax_slots_rows` checks them).
     collections = [_jax_slots_rows(ctx, _jax_expr(ctx, a)) for a in call.args[2:end]]
     all(c -> _jax_rank(c.T) == 1, collections) ||
@@ -3170,6 +3191,9 @@ function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condi
 end
 
 function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :element)
+    # The elements are computed at once: a write to what is around them would
+    # be lost.
+    _jax_lambda_check_writes!(ctx, gen, gen, Set{Symbol}())
     body = gen.args[1]
     specs = Any[gen.args[2:end]...]
     condition = nothing
@@ -4065,7 +4089,7 @@ _jax_cast_code(ctx::_JaxContext, code, @nospecialize(T)) =
 function _jax_assigned_names!(names::Set{Symbol}, ex)
     ex isa Expr || return names
     ex.head in (:quote, :inert, :->, :function) && return names
-    if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2
+    if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
         _jax_assigned_target!(names, ex.args[1])
     end
     foreach(a -> _jax_assigned_names!(names, a), _assignment_children(ex))
@@ -4264,8 +4288,8 @@ function _jax_static_callee(mod::Module, head, shadowed)
     nothing
 end
 # Whether a recorded source of `f` (`_jax_recorded_sources`) may write its
-# `k`th positional argument in place: by index (`w[i] = v`, `w[i] += v`), or
-# by passing it on to a callee that may. `memo` holds each `(typeof(f), k)`
+# `k`th positional argument in place: by index (`w[i] = v`, `w[i] += v`),
+# whole (`w .= v`), or by passing it on to a callee that may. `memo` holds each `(typeof(f), k)`
 # decided, `false` while deciding it (a recursive call adds no write).
 function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
     key = (typeof(f), k)
@@ -6007,6 +6031,10 @@ end
 
 const _JAX_MUTATING_CALLS = (:push!, :append!, :union!, :delete!, :sort!, :unique!, :filter!)
 
+# Refuses a write that the body of an anonymous function or of a generator
+# (`outer_ex`) makes to a local around it.
+_jax_writer(outer_ex) =
+    string(Meta.isexpr(outer_ex, :generator) ? "the generator `" : "the anonymous function `", outer_ex)
 function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set{Symbol})
     ex isa Expr || return nothing
     ex.head in (:quote, :inert, :meta, :line) && return nothing
@@ -6091,7 +6119,7 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
         end
         return nothing
     end
-    if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2
+    if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
         lhs, rhs = ex.args
         if ex.head === :(=) && Meta.isexpr(lhs, :call)
             lhs.args[1] isa Symbol && push!(shadowed, lhs.args[1])
@@ -6099,7 +6127,7 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
         end
         _jax_lambda_check_writes!(ctx, rhs, outer_ex, shadowed)
         target = lhs isa Expr && lhs.head === :(::) ? lhs.args[1] : lhs
-        if target isa Expr && target.head === :ref
+        if target isa Expr && target.head === :ref || _jax_dotted_store(ex)
             root = target
             while root isa Expr && root.head === :ref
                 for idx in root.args[2:end]
@@ -6108,14 +6136,14 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
                 root = root.args[1]
             end
             root isa Symbol && !(root in shadowed) && haskey(ctx.locals, root) &&
-                _jax_error("the anonymous function `", outer_ex, "` mutates the outer local `",
+                _jax_error(_jax_writer(outer_ex), "` mutates the outer local `",
                            root, "`, which has no JAX translation", _jax_where(ctx))
             return nothing
         end
         assigned = _jax_binder_names!(Set{Symbol}(), target)
         for s in sort!(collect(assigned))
             !(s in shadowed) && haskey(ctx.locals, s) &&
-                _jax_error("the anonymous function `", outer_ex, "` rebinds the outer local `",
+                _jax_error(_jax_writer(outer_ex), "` rebinds the outer local `",
                            s, "`, which has no JAX translation", _jax_where(ctx))
         end
         union!(shadowed, assigned)
@@ -6124,7 +6152,7 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
     if ex.head === :call && !isempty(ex.args) && ex.args[1] in _JAX_MUTATING_CALLS && length(ex.args) >= 2
         target_arg = ex.args[1] === :filter! && length(ex.args) >= 3 ? ex.args[3] : ex.args[2]
         if target_arg isa Symbol && !(target_arg in shadowed) && haskey(ctx.locals, target_arg)
-            _jax_error("the anonymous function `", outer_ex, "` mutates the outer local `",
+            _jax_error(_jax_writer(outer_ex), "` mutates the outer local `",
                        target_arg, "`, which has no JAX translation", _jax_where(ctx))
         end
     end
@@ -11530,13 +11558,14 @@ function _jax_take_call_arguments!(ctx::_JaxContext, f)
 end
 
 # The names a source rebinds (`x = v`, `x += v`, loop and `let` targets) and
-# those it writes by index (`x[i] = v`, `x[i] += v`), as `_jax_destructure!`
-# translates each; an anonymous function's body keeps its own.
+# those it writes by index (`x[i] = v`, `x[i] += v`) or whole (`x .= v`), as
+# `_jax_destructure!` translates each; an anonymous function's body keeps its own.
 function _jax_write_targets!(rebound::Set{Symbol}, inplace::Set{Symbol}, ex)
     ex isa Expr || return
     ex.head in (:quote, :inert, :->, :function) && return
     (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 &&
         _jax_write_target!(rebound, inplace, ex.args[1])
+    _jax_dotted_store(ex) && _jax_write_target!(inplace, inplace, ex.args[1])
     foreach(a -> _jax_write_targets!(rebound, inplace, a), ex.args)
 end
 function _jax_write_target!(rebound, inplace, target)
