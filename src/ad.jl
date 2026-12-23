@@ -1279,7 +1279,7 @@ Base.@nospecializeinfer function _ad_na_walk_loop(node::Expr, tainted::Set{Symbo
         have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
         @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
     spec, body = node.args
-    assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)
+    assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)::Set{Symbol}
     t_in, f_in = copy(tainted), copy(have_free)
     new_spec = _ad_na_walk_iteration(spec, tainted, have_free, t_in, f_in, constants, ops,
                                      caches, slots, fold_values)
@@ -1288,11 +1288,16 @@ Base.@nospecializeinfer function _ad_na_walk_loop(node::Expr, tainted::Set{Symbo
         _ad_na_walk(body, t, f, constants, ops, caches, _ad_na_trial_slots(slots),
                     copy(fold_values))
         t_next = union(t_in, intersect(t, assigned))
-        f_next = setdiff(f_in, _runtime_call(setdiff, assigned, f)::AbstractSet)
+        # Every set here is a `Set{Symbol}`, so Base's set code is compiled for
+        # exactly that type. Asserted only as an `AbstractSet`, a difference was
+        # iterated as any set might be, and a package's `iterate` method for the
+        # keys of its own dictionary dropped this function and its callers from
+        # the package image.
+        f_next = setdiff(f_in, setdiff(assigned, f))
         t_next == t_in && f_next == f_in && break
         t_in, f_in = t_next, f_next
     end
-    loop_free = _runtime_call(setdiff, f_in, assigned)::AbstractSet
+    loop_free = setdiff(f_in, assigned)
     new_body, _, _ = _ad_na_walk(body, copy(t_in), loop_free, constants, ops, caches,
                                  slots, fold_values)
     copy!(tainted, t_in)
