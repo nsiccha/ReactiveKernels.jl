@@ -61,11 +61,7 @@ wgsl_source(by_subject, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]];
             want = (:total, :joined), shared = (:rows,)) isa WGSLSource
 ```
 
-The page gives a list as an array of arrays. With `shared`, all items read the one list:
-
-```js
-runner.run({ items, inputs: { x, rows: [[1, 2, 4], [3]] }, sizes: { total: [2], joined: [4] } });
-```
+The page gives a list as an array of arrays: `rows: [[1, 2, 4], [3]]` among the `inputs`, and `sizes: { total: [2], joined: [4] }`. With `shared`, all items read the one list.
 
 Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], []]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
 
