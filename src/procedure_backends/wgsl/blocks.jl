@@ -70,6 +70,8 @@ mutable struct Item
     code::Core.CodeInfo
     from::Dict{Symbol,Int}
     here::Int
+    # What a value was before it became one of pairs (`pairs.jl`).
+    was::IdDict{Any,Any}
 end
 _op(name, operands...) = Expr(:call, name, operands...)
 function _fresh!(item::Item, hint, type::Symbol)
@@ -111,14 +113,15 @@ The blocks of `f`'s optimized code. `arguments` are the values as the shader has
 them: names of its inputs, whose types `types` gives, in the shape of the argument
 types. The assignments `before` run first.
 """
-function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::Vector{Any}, types::Dict{Symbol,Symbol}, before = Assign[])
-    results = Base.code_typed_by_type(Tuple{typeof(f),argument_types...}; optimize = true, interp = GPUInference(), debuginfo = :source)
+function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::Vector{Any}, types::Dict{Symbol,Symbol}, before = Assign[];
+                     methods = METHODS)
+    results = Base.code_typed_by_type(Tuple{typeof(f),argument_types...}; optimize = true, interp = GPUInference(methods), debuginfo = :source)
     length(results) == 1 || _refuse("`", f, "` has ", length(results), " methods for these arguments")
     code = first(only(results))
     code isa Core.CodeInfo || _refuse("`", f, "` has no Julia code")
     cfg = CC.compute_basic_blocks(code.code)
     n = length(cfg.blocks)
-    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}(), code, Dict{Symbol,Int}(), 0)
+    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}(), code, Dict{Symbol,Int}(), 0, IdDict{Any,Any}())
     append!(item.blocks[1].code, before)
     values = Vector{Any}(undef, length(code.code))
     all_arguments = Any[Known(f), arguments...]
@@ -145,7 +148,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
             elseif st isa Core.GotoIfNot
                 block.last, ended = Branch(read(st.cond), b + 1, block_of(st.dest)), true
             elseif st isa Core.ReturnNode
-                block.last, ended = Finish(only(_numbers(read(st.val)))), true
+                block.last, ended = Finish(_returned(_numbers(read(st.val)))), true
             else
                 values[i] = _statement!(item, block, st, type_of_value(i), read)
             end
@@ -173,6 +176,9 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     end
     item
 end
+
+# The item gives one number, and a function of pairs both parts of one.
+_returned(numbers) = length(numbers) == 2 ? _op(_PAIR, numbers...) : only(numbers)
 
 # The blocks after which Julia throws whatever follows. What they do before that,
 # such as making the message, has no place in a shader.

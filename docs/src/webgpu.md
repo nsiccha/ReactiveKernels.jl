@@ -4,7 +4,7 @@
 
 The word *shader* is older than this use. A WebGPU *compute shader* draws nothing: it takes arrays and returns arrays, like a CUDA kernel. It is how a web page calculates on the graphics card.
 
-Use it to simulate many items at once in a browser. It has no gradients and only 32-bit numbers. For 64 bits in a browser, or for a few items, generate [WebAssembly](cpp-bindings.md) instead. On your own machine use [JAX](jax.md) or the [device form](procedures.md), which run on a graphics card with 64 bits.
+Use it to simulate many items at once in a browser. It has no gradients, and its numbers have 32 bits, or [pairs of them](#Numbers-have-32-bits). For 64 bits in a browser, or for a few items, generate [WebAssembly](cpp-bindings.md) instead. On your own machine use [JAX](jax.md) or the [device form](procedures.md), which run on a graphics card with 64 bits.
 
 ## A kernel
 
@@ -78,6 +78,20 @@ wgsl_precision(steady, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.9999, 1.0)
 ```
 
 On six kernels, the errors that the check gives were at most 1.8 times off from those measured in Chrome on its software device, for errors above 3e-7. The check follows the code as it is written. A driver may do better: the two measured here (Chrome's software device and an NVIDIA card) cancel the constant in `(400.0 + x) - 400.0` themselves.
+
+**More digits, for a formula that stays as it is.** With `pairs = true`, every number of the shader is the sum of two 32-bit numbers. That gives about 14 digits, in the range of 32 bits:
+
+```@example webgpu
+precise = wgsl_source(concentration, 1.0, 0.1, 10.0, times;
+                      want = (:curve, :top), shared = (:v, :times), pairs = true)
+wgsl_precision(concentration, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.9999)];
+               want = (:curve, :top), pairs = true)
+```
+
+- **The page calls the module as before.** Inputs bring their 64 bits as a `Float64Array` or an ordinary array; a `Float32Array` has only seven digits to give. Results have 32 bits, as before, and whole numbers too.
+- **The functions keep up:** `exp`, `log`, `sin`, `x^y` and the others were right to 13 digits in tests on both devices below. Near a zero of the sine, and for a small remainder of a large number, the digits of the input are the limit.
+- **It costs time.** The model with two compartments that is described below took 20 ms in place of 13 ms on an NVIDIA RTX 5060 Ti, for 4,000 subjects. Its largest relative error went from 8e-6 to 6e-8, which is the rounding of the results. `prepare` took 1.7 s in place of 0.04 s, as the driver has more to compile.
+- **It depends on the driver.** A pair needs the exact rounding error of each sum, and a compiler may simplify that to 0. The shader hides these steps from it. This was tested in Chrome on Linux only, on its software device and on the NVIDIA card: not on a Mac, an iPhone, Windows or Android, nor on cards of AMD and Intel. Where a driver simplifies the steps all the same, the results are about as good as without pairs.
 
 With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 14 ms on an NVIDIA RTX 5060 Ti. The same kernel as WebAssembly took 110 ms on four processor cores.
 

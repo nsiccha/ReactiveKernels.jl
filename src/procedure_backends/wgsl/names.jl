@@ -12,7 +12,7 @@ const _UNNAMED = :unnamed__
 function Names(item::Item, uniforms::Uniforms)
     given, inputs = Dict{Symbol,Vector{Any}}(), Dict{Symbol,Any}()
     for block in item.blocks, s in block.code
-        s.target === nothing || push!(get!(() -> Any[], given, s.target), s.value)
+        s.target === nothing || push!(get!(() -> Any[], given, s.target), get(item.was, s.value, s.value))
     end
     for (n, origin) in zip(uniforms.names, uniforms.origins)
         first(origin) in ("value", "at", "size") && (inputs[Symbol("u.", n)] = (first(origin), _path(origin[2])))
@@ -55,11 +55,12 @@ function _value_name(origins)
     k = findfirst(o -> startswith(o.file, "rk:") && !startswith(o.file, "rk:("), origins)
     k === nothing ? nothing : Symbol(chop(origins[k].file; head = 3, tail = 0))
 end
-# The function of `storage.jl` that a statement is part of, and the calls around it.
-const _STORAGE_FILE = joinpath(@__DIR__, "storage.jl")
+# The function of `storage.jl` or `pairs.jl` that a statement is part of, and the calls
+# around it.
+const _FUNCTION_FILES = (joinpath(@__DIR__, "storage.jl"), joinpath(@__DIR__, "pairs.jl"))
 const _NO_FUNCTIONS = ("item", "_get", "_set!", "_nothing_in", "_count", "_count!")
 function _function_of(origins)
-    k = findlast(o -> basename(o.file) == "storage.jl" && dirname(o.file) == dirname(_STORAGE_FILE) && !(o.name in _NO_FUNCTIONS), origins)
+    k = findlast(o -> any(f -> basename(o.file) == basename(f) && dirname(o.file) == dirname(f), _FUNCTION_FILES) && !(o.name in _NO_FUNCTIONS), origins)
     k === nothing ? nothing : (Symbol(origins[k].name), origins[k+1:end])
 end
 # Where the author wrote it: the innermost line of a file that is neither Julia's nor

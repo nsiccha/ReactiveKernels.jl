@@ -1,0 +1,131 @@
+using ReactiveKernels, ReactiveKernels.Procedures, Test
+
+isdefined(@__MODULE__, :rk_wgsl_available) || include("wgsl_chrome.jl")
+
+# A shader that computes with pairs of 32-bit numbers: `wgsl_source(…; pairs = true)`.
+# Its results have 32 bits, so a shader that also gets the 64-bit value of a function
+# gives the relative distance from it.
+wq_far(have, want) = want == 0 ? have : (have - want) / abs(want)
+wq_part(x) = x / (1 + x)
+const WQ_FUNCTIONS = (
+    arithmetic = ((x, y) -> x + y * y, (x, y) -> x - y * x, (x, y) -> x * y, (x, y) -> x / y, (x, y) -> sqrt(x), (x, y) -> x^7,
+        (x, y) -> hypot(x, y), (x, y) -> max(x, y) - min(-x, y), (x, y) -> floor(100x) + ceil(10y) + trunc(-7x) + round(3y)),
+    powers = ((x, y) -> exp(-x), (x, y) -> exp(2x), (x, y) -> exp2(y), (x, y) -> exp10(-y), (x, y) -> expm1(-y / 50), (x, y) -> expm1(x),
+        (x, y) -> log(x), (x, y) -> log1p(y / 100), (x, y) -> log10(x), (x, y) -> x^y, (x, y) -> cbrt(x)),
+    angles = ((x, y) -> sin(y), (x, y) -> cos(y / 3), (x, y) -> tan(y / 3), (x, y) -> sinpi(y / 7), (x, y) -> atan(y), (x, y) -> atan(-y, x),
+        (x, y) -> asin(wq_part(y)), (x, y) -> acos(wq_part(y)), (x, y) -> sinh(y), (x, y) -> tanh(y), (x, y) -> asinh(x), (x, y) -> acosh(1 + x), (x, y) -> atanh(wq_part(y))))
+wq_distances(::Val{name}, x, y, want) where {name} = map((f, w) -> wq_far(f(x, y), w), getfield(WQ_FUNCTIONS, name), want)
+wq_method(name, f, inputs, output; outputs = (:r,)) = Procedure(name; inputs, outputs, types = (; r = output),
+    body = [Call(:r, FunctionCallee(name, f), Tuple(first.(inputs)))])
+
+@testset "wgsl_source in pairs: 13 digits of each function" begin
+    n = 200
+    xs, ys = [30 * abs(sin(1.7k)) + 0.01 for k in 1:n], [3 * abs(sin(2.3k + 1)) + 0.05 for k in 1:n]
+    for name in keys(WQ_FUNCTIONS)
+        functions = getfield(WQ_FUNCTIONS, name)
+        T = NTuple{length(functions),Float64}
+        far = let name = Val(name)
+            (x, y, want) -> wq_distances(name, x, y, want)
+        end
+        source = wgsl_source(wq_method(:far, far, [:x => Float64, :y => Float64, :want => T], T), 1.0, 1.0, map(_ -> 1.0, functions); pairs = true)
+        @test !occursin("f64", source.shader) && occursin("fn pair_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32>", source.shader)
+        rk_wgsl_available(source) || continue
+        want = map(f -> [Float64(f(big(x), big(y))) for (x, y) in zip(xs, ys)], functions)
+        got = rk_wgsl_evaluate(source, (; x = xs, y = ys, want), n)
+        @test all(iszero, got["failures"])
+        for k in eachindex(functions)
+            @test maximum(abs, got["r.$(k - 1)"]) < 2e-13
+        end
+    end
+end
+
+# What is no ordinary number, and what a number is asked.
+wq_edges(x, n) = (exp(x), log(abs(x)), x + 1, 2x, x / 3, sqrt(abs(x)), max(x, 0.0), Float64(isnan(x)), Float64(isinf(x)), Float64(isfinite(x)),
+    copysign(2.0, x), Float64(x == x), Float64(x < 0), floor(x), atan(x), abs(x), Float64(n) / 3, Float64(isequal(x, -0.0)))
+# A literal that one way chooses still has all its digits, and so has a sum in a loop.
+function wq_kept(x, n)
+    step = x > 0 ? 0.1 : 0.2
+    sum, k = 0.0, 0
+    while k < n
+        sum += step
+        k += 1
+    end
+    (; far = sum - 0.1 * n, whole = floor(Int, sum * 3.0000001), third = step * 3 - 0.3)
+end
+@testset "wgsl_source in pairs: other numbers, loops, whole numbers" begin
+    x, n = [Inf, -Inf, 0.0, -0.0, 1.5, -200.0, 1e30, NaN], [1, -1, 123456789, -123456789, typemax(Int32), typemin(Int32), 0, 7]
+    for pairs in (false, true)
+        source = wgsl_source(wq_method(:edges, wq_edges, [:x => Float64, :n => Int], NTuple{18,Float64}), 1.0, 3; pairs)
+        rk_wgsl_available(source) || continue
+        got = rk_wgsl_evaluate(source, (; x, n), length(x))
+        @test all(iszero, got["failures"])
+        # In 32 bits a driver may ignore NaN; the last question had a wrong answer there.
+        for k in (pairs ? (1:18) : (18:18))
+            want = Float32[wq_edges(x[i], n[i])[k] for i in eachindex(x)]
+            @test all(isequal(a, b) || isapprox(a, b; rtol = 3e-7) for (a, b) in zip(Float32.(got["r.$(k - 1)"]), want))
+        end
+    end
+    output = @NamedTuple{far::Float64, whole::Int, third::Float64}
+    source = wgsl_source(wq_method(:kept, wq_kept, [:x => Float64, :n => Int], output), 1.0, 1000; pairs = true)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x = [1.0, 2.0], n = [10, 1000]), 2)
+        @test all(iszero, got["failures"])
+        @test maximum(abs, got["r.far"]) < 1e-10 && maximum(abs, got["r.third"]) < 1e-14
+        @test got["r.whole"] == [3, 300]
+    end
+end
+
+# Two rates that nearly meet: the curve of the guide's first kernel, a result that is
+# read back for the area, and an input that all items share.
+@kernel wq_curve(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
+    curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))
+    area = sum((curve[k] + curve[k+1]) / 2 * (times[k+1] - times[k]) for k in 1:length(times)-1)
+end
+@testset "wgsl_source in pairs: a kernel whose rates nearly meet" begin
+    times, want = collect(range(0.0, 30.0; length = 9)), (:curve, :area)
+    single, double = map(pairs -> wgsl_source(wq_curve, 1.0, 0.1, 10.0, times; want, shared = (:v, :times), pairs), (false, true))
+    @test !occursin("pair", single.shader) && !occursin("_low", string(single.layout))
+    if rk_wgsl_available(double)
+        ka, ke = fill(1.1, 6), [1.1 - 0.1^k for k in 1:6]
+        # Rates that are equal to six digits leave 64 bits ten.
+        kernel = prepare(wq_curve; want)
+        native = [kernel(a, e, 0.7, times) for (a, e) in zip(ka, ke)]
+        far(got, name, part) = maximum(abs.(got[name] .- part) ./ max.(abs.(part), 1e-30))
+        curve, area = map(k -> reduce(vcat, x[k] for x in native), (1, 2))
+        inputs = (; ka, ke, v = 0.7, times)
+        got = rk_wgsl_evaluate(double, inputs, 6)
+        @test far(got, "curve", curve) < 1e-7 && far(got, "area", area) < 1e-7
+        @test far(rk_wgsl_evaluate(single, inputs, 6), "curve", curve) > 1e-3
+        # The curve is not a result here: it stands in the item's storage.
+        stored = wgsl_source(wq_curve, 1.0, 0.1, 10.0, times; want = :area, shared = (:v, :times), pairs = true)
+        @test occursin("storage_f32[", stored.shader)
+        @test far(rk_wgsl_evaluate(stored, inputs, 6), "area", area) < 1e-7
+        # Numbers that come with 32 bits have no more.
+        text = rk_wgsl_script(double, """
+            const runner = await prepare(device), ka = Float32Array.of($(join(ka, ","))), ke = Float32Array.of($(join(ke, ",")));
+            const run = async (ka, ke) => (await runner.run({ items: 6, inputs: { ka, ke, v: 0.7, times: $(rk_wgsl_literal(times)) } })).curve;
+            const a = await run(ka, ke), b = await run(Float64Array.from(ka), Float64Array.from(ke));
+            return String(a.every((x, k) => x === b[k]));""")
+        @test text == "true"
+    end
+end
+
+@testset "wgsl_precision in pairs: as far off as the shader" begin
+    times, want = collect(range(0.0, 30.0; length = 9)), (:curve, :area)
+    items = [(1.1, 1.1 - 0.1^k, 0.7, times) for k in 1:10]
+    report = wgsl_precision(wq_curve, items[1:6]; want, pairs = true)
+    @test all(r -> 0 < r.relative < 1e-7 && isempty(r.lost), report.results)
+    # Rates that are equal to ten digits leave four of the pairs' fourteen.
+    report = wgsl_precision(wq_curve, items; want, pairs = true)
+    curve = first(report.results)
+    @test 1e-6 < curve.relative < 1e-4 && curve.relative_at.item == 10
+    @test report.steps[first(curve.lost).step].code in ("ka - ke", "exp(-ke * times[…]) - exp(-ka * times[…])")
+    source = wgsl_source(wq_curve, items[1]...; want, shared = (:v, :times), pairs = true)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; ka = first.(items), ke = getindex.(items, 2), v = 0.7, times), 10)["curve"]
+        kernel = prepare(wq_curve; want = :curve)
+        native = reduce(vcat, kernel(x...) for x in items)
+        off = maximum(abs(a - b) / max(abs(b), 1e-30) for (a, b) in zip(got, native) if a != b)
+        @test off <= 3 * curve.relative && curve.relative <= 3 * off
+    end
+end

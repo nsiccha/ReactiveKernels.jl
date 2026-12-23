@@ -27,6 +27,11 @@ are recorded in the git history only.
 - `wgsl_precision(kernel, items; want)` tells how far the results of the WebGPU
   shader of a kernel or method are from those of 64 bits, and names the step where
   the digits are lost, such as `ka - ke`. It needs no browser and no graphics card.
+- `wgsl_source(…; pairs = true)` computes with pairs of 32-bit numbers: about 14
+  digits in place of 7, `exp`, `log`, `sin` and the other functions included. A model
+  with two compartments took 20 ms in place of 13 ms on an NVIDIA card.
+  `wgsl_precision` has the same keyword.
+- `isequal(x, -0.0)` in a WebGPU shader was answered as `isequal(x, 0.0)` in Chrome.
 - `sin`, `cos` and `tan` in a WebGPU shader are right to seven digits on an NVIDIA
   card too. Its driver joined the steps that take whole turns off the angle, and
   `sin(39.0)` had a relative error of 7e-5.

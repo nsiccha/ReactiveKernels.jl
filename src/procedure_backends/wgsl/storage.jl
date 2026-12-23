@@ -39,7 +39,13 @@ const THREW = -5
 @noinline threw() = throw(ArgumentError("the item ends"))
 
 Base.Experimental.@MethodTable METHODS
+# The same for an item whose numbers are pairs of 32-bit ones, `pairs.jl`.
+Base.Experimental.@MethodTable PAIR_METHODS
 macro on_gpu(definition)
+    esc(Expr(:block, :(Base.Experimental.@overlay METHODS $definition), :(Base.Experimental.@overlay PAIR_METHODS $definition)))
+end
+# One that has the digits of 32 bits only.
+macro in_singles(definition)
     esc(:(Base.Experimental.@overlay METHODS $definition))
 end
 # Division of whole numbers throws in Julia where WGSL gives some number.
@@ -68,12 +74,12 @@ const _Real32 = Union{Float32,Float64}
 @noinline is_infinite(x::T) where {T} = Base.compilerbarrier(:const, false)::Bool
 @on_gpu Base.isinf(x::T) where {T<:_Real32} = is_infinite(x)
 @on_gpu Base.isfinite(x::T) where {T<:_Real32} = !is_infinite(x) & (x == x)
-@on_gpu Base.exp(x::T) where {T<:_Real32} = Builtin{:exp}()(x)
-@on_gpu Base.exp2(x::T) where {T<:_Real32} = Builtin{:exp2}()(x)
-@on_gpu Base.exp10(x::T) where {T<:_Real32} = Builtin{:pow}()(T(10), x)
+@in_singles Base.exp(x::T) where {T<:_Real32} = Builtin{:exp}()(x)
+@in_singles Base.exp2(x::T) where {T<:_Real32} = Builtin{:exp2}()(x)
+@in_singles Base.exp10(x::T) where {T<:_Real32} = Builtin{:pow}()(T(10), x)
 @on_gpu Base.sqrt(x::T) where {T<:_Real32} = x < 0 ? threw() : Builtin{:sqrt}()(x)
 
-@on_gpu function Base.log(x::T) where {T<:_Real32}
+@in_singles function Base.log(x::T) where {T<:_Real32}
     x < 0 && threw()
     x == 0 && return T(-Inf)
     isfinite(x) || return x
@@ -83,7 +89,7 @@ end
     s = x / (2 + x)
     2s * evalpoly(s * s, (one(T), T(1 / 3), T(1 / 5), T(1 / 7), T(1 / 9), T(1 / 11)))
 end
-@on_gpu function Base.log1p(x::T) where {T<:_Real32}
+@in_singles function Base.log1p(x::T) where {T<:_Real32}
     x < -1 && threw()
     x == -1 && return T(-Inf)
     isfinite(x) || return x
@@ -91,7 +97,7 @@ end
 end
 @on_gpu Base.log2(x::T) where {T<:_Real32} = log(x) * T(1.4426950408889634)
 @on_gpu Base.log10(x::T) where {T<:_Real32} = log(x) * T(0.4342944819032518)
-@on_gpu function Base.expm1(x::T) where {T<:_Real32}
+@in_singles function Base.expm1(x::T) where {T<:_Real32}
     abs(x) < T(0.5) || return exp(x) - 1
     x * evalpoly(x, (one(T), T(1 / 2), T(1 / 6), T(1 / 24), T(1 / 120), T(1 / 720), T(1 / 5040), T(1 / 40320)))
 end
@@ -111,14 +117,14 @@ end
     (unsafe_trunc(Int, turns), s, c)
 end
 @inline _quarter(turns, s, c) = (v = isodd(turns) ? c : s; turns & 2 == 0 ? v : -v)
-@on_gpu Base.sin(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); _quarter(n, s, c))
-@on_gpu Base.cos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); _quarter(n + 1, s, c))
-@on_gpu Base.tan(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); isodd(n) ? -c / s : s / c)
-@on_gpu Base.sincos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); (_quarter(n, s, c), _quarter(n + 1, s, c)))
+@in_singles Base.sin(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); _quarter(n, s, c))
+@in_singles Base.cos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); _quarter(n + 1, s, c))
+@in_singles Base.tan(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); isodd(n) ? -c / s : s / c)
+@in_singles Base.sincos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); (_quarter(n, s, c), _quarter(n + 1, s, c)))
 @inline _sincospi(x::T) where {T} = (y = x - 2 * round(x / 2); turns = round(2y); _sincos(turns, T(pi) * (y - turns / 2)))
-@on_gpu Base.sinpi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n, s, c))
-@on_gpu Base.cospi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n + 1, s, c))
-@on_gpu function Base.atan(x::T) where {T<:_Real32}
+@in_singles Base.sinpi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n, s, c))
+@in_singles Base.cospi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n + 1, s, c))
+@in_singles function Base.atan(x::T) where {T<:_Real32}
     a = abs(x)
     base, r = a > T(2.414213562373095) ? (T(pi / 2), -1 / a) : a > T(0.41421356237309503) ? (T(pi / 4), (a - 1) / (a + 1)) : (zero(T), a)
     z = r * r
@@ -146,16 +152,16 @@ end
     e = exp(a)
     (e + 1 / e) / 2
 end
-@on_gpu function Base.tanh(x::T) where {T<:_Real32}
+@in_singles function Base.tanh(x::T) where {T<:_Real32}
     abs(x) > 10 && return copysign(one(T), x)
     e = expm1(2x)
     e / (e + 2)
 end
-@on_gpu function Base.asinh(x::T) where {T<:_Real32}
+@in_singles function Base.asinh(x::T) where {T<:_Real32}
     a = abs(x)
     copysign(a > 4096 ? log(a) + T(0.6931471805599453) : log1p(a + a * a / (1 + sqrt(a * a + 1))), x)
 end
-@on_gpu function Base.acosh(x::T) where {T<:_Real32}
+@in_singles function Base.acosh(x::T) where {T<:_Real32}
     x < 1 && threw()
     t = x - 1
     x > 4096 ? log(x) + T(0.6931471805599453) : log1p(t + sqrt(t * (t + 2)))
@@ -194,13 +200,13 @@ end
     (a == 0) | isinf(a) && return a
     a * sqrt(1 + (b / a) * (b / a))
 end
-@on_gpu function Base.cbrt(x::T) where {T<:_Real32}
+@in_singles function Base.cbrt(x::T) where {T<:_Real32}
     a = abs(x)
     (a == 0) | !isfinite(x) && return x
     root = Builtin{:pow}()(a, T(1 / 3))
     copysign(root - (root * root * root - a) / (3 * root * root), x)
 end
-@on_gpu function Base.:^(x::T, y::T) where {T<:_Real32}
+@in_singles function Base.:^(x::T, y::T) where {T<:_Real32}
     y == 0 && return one(T)
     x == 0 && return y > 0 ? zero(T) : T(Inf)
     # Beside 1 a large exponent shows the error of WGSL's logarithm.
@@ -225,7 +231,8 @@ const CC = Core.Compiler
 struct GPUInference <: CC.AbstractInterpreter
     native::CC.NativeInterpreter
     instances::IdDict{Core.MethodInstance,Core.CodeInstance}
-    GPUInference() = new(CC.NativeInterpreter(), IdDict{Core.MethodInstance,Core.CodeInstance}())
+    methods::Core.MethodTable
+    GPUInference(methods = METHODS) = new(CC.NativeInterpreter(), IdDict{Core.MethodInstance,Core.CodeInstance}(), methods)
 end
 CC.InferenceParams(i::GPUInference) = CC.InferenceParams(i.native)
 # Every call is put in its place: a shader has no stack to hand a record over.
@@ -240,6 +247,6 @@ CC.get_inference_cache(i::GPUInference) = CC.get_inference_cache(i.native)
     CC.setindex!(w::CC.WorldView{GPUInference}, c::Core.CodeInstance, m::Core.MethodInstance) = (w.cache.instances[m] = c)
 else
     CC.get_inference_world(i::GPUInference) = i.native.world
-    CC.cache_owner(::GPUInference) = METHODS
+    CC.cache_owner(i::GPUInference) = i.methods
 end
-CC.method_table(i::GPUInference) = CC.OverlayMethodTable(i.native.world, METHODS)
+CC.method_table(i::GPUInference) = CC.OverlayMethodTable(i.native.world, i.methods)

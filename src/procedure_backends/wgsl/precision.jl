@@ -35,13 +35,13 @@ struct WGSLPrecision
 end
 
 """
-    wgsl_precision(kernel, items; have, want, externals = (;)) -> WGSLPrecision
+    wgsl_precision(kernel, items; have, want, externals = (;), pairs = false) -> WGSLPrecision
 
 How far the results of the WebGPU shader of a kernel or method are from those of 64
 bits, and the step where the digits are lost. `items` is the inputs of one item, a
 tuple as [`wgsl_source`](@ref) takes them, or a vector of such tuples. Choose them as
 extreme as they will be: rates that nearly meet, the longest times. `have` and `want`
-choose the inputs and results of a kernel.
+choose the inputs and results of a kernel, and `pairs` is that of [`wgsl_source`](@ref).
 
 It needs no browser and no graphics card. It runs the statements the shader is made
 of with 32-bit numbers, as a device does, and beside each one with 64. The step that is
@@ -54,13 +54,13 @@ report = wgsl_precision(kernel, [(1.0, ke, 10.0, times) for ke in (0.1, 0.999, 1
 ```
 """
 wgsl_precision(p::Procedure, item::Tuple; options...) = wgsl_precision(p, [item]; options...)
-function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple())
+function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple(), pairs::Bool = false)
     all_items = Tuple[Tuple(x) for x in items]
     isempty(all_items) && throw(ProcedureError("no item to check: give a tuple of inputs, or a vector of them"))
     types = map(typeof, first(all_items))
     foreach(x -> map(typeof, x) == types || throw(ProcedureError("the inputs of all items need the same types")), all_items)
-    code, u, ports, held = _one_item(p, first(all_items), Tuple(p.inputs), externals)
-    simplify!(code; in_place = false)
+    code, u, ports, held = _one_item(p, first(all_items), Tuple(p.inputs), externals; pairs)
+    pairs || simplify!(code; in_place = false)
     run, steps = twin_function(code, [Symbol("u.", n) for n in u.names])
     names, ledger = Names(code, u), Ledger(length(steps))
     described = Dict{Int,Any}()
@@ -103,26 +103,30 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
         place(q.key, q.region, q.class, prod(sizes[q.key]))
     end
     foreach(((T, class),) -> place(string("storage ", T), :storage, class, storage[T]), held)
-    buffers = Dict(r => zeros(_TWINS[last(r)], get(next, r, 0)) for r in _REGIONS)
+    # The second numbers of pairs come after the first ones.
+    twice(r) = last(r) === :f32 && any(o -> o == ("low", string(first(r))), u.origins)
+    buffers = Dict(r => zeros(_TWINS[last(r)], get(next, r, 0) * (twice(r) ? 2 : 1)) for r in _REGIONS)
     for q in ports
         q.region === :inputs || continue
-        x = of(q)
-        foreach(((j, y),) -> buffers[(:inputs, q.class)][at[q.key]+j] = _TWINS[q.class](y), enumerate(q.rank == 0 ? (x,) : x))
+        x, r = of(q), (:inputs, q.class)
+        for (j, y) in enumerate(q.rank == 0 ? (x,) : x)
+            buffers[r][at[q.key]+j] = _TWINS[q.class](y)
+            twice(r) && (buffers[r][next[r]+at[q.key]+j] = _second(Double(y)))
+        end
     end
     entries = Dict(string(T) => n for (T, n) in storage)
-    words = (; f32 = Twin[], i32 = Int32[], u32 = UInt32[])
+    words = (; f32 = Single[], i32 = Int32[], u32 = UInt32[])
     for (n, origin) in zip(u.names, u.origins)
         kind, key = origin[1], length(origin) > 1 ? origin[2] : ""
         x = kind == "items" ? 1 : kind == "size" ? sizes[key][origin[3]] : kind == "at" ? at[key] : kind == "storage_at" ? at[string("storage ", key)] :
-            kind == "storage_size" ? entries[key] : _part(values[1], split(key, '.'))
+            kind == "storage_size" ? entries[key] : kind == "low" ? get(next, (Symbol(key), :f32), 0) : _part(values[1], split(key, '.'))
         class = u.types[Symbol("u.", n)]
-        push!(words[class], _TWINS[class](x))
+        push!(words[class], kind == "value_low" ? _second(Double(x)) : _TWINS[class](x))
     end
     number = run(ledger, words..., (buffers[r] for r in _REGIONS)..., zeros(Int32, length(held) + 1))
     Int(number), [(view(buffers[(:results, q.class)], at[q.key] .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
         for q in ports if q.region === :results]
 end
-Base.zero(::Type{Twin}) = Twin(0)
 _part(x, path) = foldl((y, k) -> (n = tryparse(Int, k); getfield(y, n === nothing ? Symbol(k) : n)), path; init = x)
 
 # A result smaller than this counts as of this size: a factor of it may have been so
