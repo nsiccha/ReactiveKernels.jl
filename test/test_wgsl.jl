@@ -389,6 +389,29 @@ end
     end
 end
 
+@kernel wgsl_running(x::Vector{Float64}, counts::Vector{Int}) = begin
+    sums = cumsum(x)
+    seen = cumsum(counts)
+    across = cumsum(reshape(x, 2, :); dims = 2)
+    highest = accumulate(max, x)
+    products = cumprod(x)
+end
+@testset "wgsl_source: running sums" begin
+    want = (:sums, :seen, :across, :highest, :products)
+    x, counts = [1.0 + sin(k) / 100 for k in 1:600], [k % 5 for k in 1:600]
+    source = wgsl_source(wgsl_running, x[1:300], counts[1:300]; want)
+    if rk_wgsl_available(source)
+        natives = [prepare(wgsl_running; want)(x[r], counts[r]) for r in (1:300, 301:600)]
+        got = rk_wgsl_evaluate(source, (; x, counts), 2)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["sums"], reduce(vcat, first.(natives)); rtol = 2e-6)
+        @test got["seen"] == reduce(vcat, getindex.(natives, 2))
+        @test isapprox(got["across"], reduce(vcat, vec.(getindex.(natives, 3))); rtol = 2e-5)
+        @test isapprox(got["highest"], reduce(vcat, getindex.(natives, 4)); rtol = 2e-6)
+        @test isapprox(got["products"], reduce(vcat, last.(natives)); rtol = 2e-5)
+    end
+end
+
 # The kernel and the JavaScript of the guide "WebGPU shaders".
 @kernel wgsl_concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))

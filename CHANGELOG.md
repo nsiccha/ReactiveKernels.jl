@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Unreleased
+
+- `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
+  a plate in a plate, one over two axes, and one that reads what another has made.
+  Before, a plate printed only where its cells went into a sum.
+- Arrays of tuples and records work in the device form of a method and in
+  `wgsl_source`, from a comprehension, a `plate` or a `scan`. A page gives and gets
+  one array for each field. `prepare_nonallocating` runs a method with such a kernel
+  without allocation after the first call.
+- `wgsl_refusals(kernel, inputs...)` lists every step of a kernel that
+  `wgsl_source` refuses, with its code, the line where known, and the reason.
+  `wgsl_source` itself stops at the first.
+- `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
+  `prepare_nonallocating` runs them without allocation.
+
 ## 0.2.285
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with

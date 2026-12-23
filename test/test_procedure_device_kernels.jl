@@ -187,6 +187,30 @@ end
     end
 end
 
+@kernel running(x::Vector{Float64}, counts::Vector{Int}, m::Matrix{Float64}) = begin
+    sums = cumsum(x)
+    seen = cumsum(counts)
+    down = cumsum(m; dims = 1)
+    across = cumsum(m; dims = 2)
+    products = cumprod(x)
+    highest = accumulate(max, x)
+    started = accumulate(+, x; init = 2.0)
+    through = accumulate(+, m)
+end
+@testset "running sums" begin
+    want = (:sums, :seen, :down, :across, :products, :highest, :started, :through)
+    p = Procedure(:running; inputs = [:x => V, :counts => Vector{Int}, :m => Matrix{Float64}], outputs = want,
+        body = [Call(want, KernelCallee(running; want), (:x, :counts, :m))])
+    alone = prepare_nonallocating(p)
+    # Base adds in blocks from 128 entries on.
+    for n in (0, 1, 3, 127, 128, 129, 1000)
+        inputs = ([sin(k) / 3 for k in 1:n], [k % 5 for k in 1:n], [cos(i * k) for i in 1:2, k in 1:n])
+        native = interpret(p, inputs...)
+        @test all(k -> isapprox(alone(inputs...)[k], native[k]; atol = 1e-14, rtol = 1e-14), want)
+        @test bytes_of(alone, inputs) == 0
+    end
+end
+
 @testset "comprehensions" begin
     want = (:y, :table, :whole, :nested, :total)
     p = Procedure(:listed; inputs = [:a => Float64, :xs => V], outputs = want,
