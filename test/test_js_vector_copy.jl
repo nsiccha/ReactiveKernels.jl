@@ -173,6 +173,9 @@ function check_value(actual, expected::Tuple)
     @test length(actual) == length(expected)
     foreach(check_value, actual, expected)
 end
+# A matrix inside a tuple comes back as its rows.
+check_value(actual::Vector{Any}, expected::Matrix) =
+    @test actual == [expected[i, :] for i in axes(expected, 1)]
 function check_value(actual, expected)
     @test typeof(actual) === typeof(expected)
     @test isequal(actual, expected)
