@@ -551,6 +551,7 @@ end
 # inline lambda (`_cpp_parameter_type`).
 function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     length(locals) == length(arguments) && all(name -> haskey(locals, name), arguments) || return nothing
+    any(name -> locals[name] isa _CppCellRows, arguments) && return nothing
     native = _cpp_source_body(body)
     reads = _cpp_last_reads(native, arguments, _cpp_callee_fields(ctx, mod, captures))
     signature = Any[]
@@ -649,6 +650,7 @@ end
 # parameters.
 function _cpp_plan_function_call(ctx, p, args)
     length(args) == length(p.have) || return nothing
+    any(a -> a isa _CppCellRows, args) && return nothing
     # The reads of the plan `_cpp_plan_body!` lowers.
     reads = get!(() -> _cpp_plan_reads(_gathered_sum_plan(p)), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
     keys = _cpp_plan_field_keys(ctx, p)
@@ -2480,6 +2482,7 @@ function _cpp_expr(ctx, ex)
         # `T[x, y, …]` is Julia's typed vector literal, `getindex(T, x, y, …)`.
         head isa Type && return _cpp_vector_literal(ctx, ex.args[2:end], head)
         head isa _CppTransposed && return _cpp_matrix_ref(ctx, head, ex.args[2:end])
+        head isa _CppCellRows && return _cpp_cell_ref(ctx, head, ex.args[2:end])
         array = _cpp_current(ctx, _cpp_value(ctx, head))
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
         _record_struct(array.T) && return _cpp_record_ref(ctx, array, ex.args[2:end])
@@ -4088,6 +4091,11 @@ end
 function _cpp_source_recipe(ctx, scope, plan::Plan, recipe::Recipe, op::_KernelSourceOp, args)
     stable = _cpp_stable_recipe(ctx, scope, plan, recipe, args, _jax_captures(op.f))
     stable === nothing || return stable
+    _cpp_written_recipe(ctx, recipe, op, args)
+end
+# The recipe as its source reads.
+function _cpp_written_recipe(ctx, recipe::Recipe, op, args)
+    op isa _KernelSourceOp || return _cpp_call(ctx, op, args)
     # A split or reduction wraps the source record it decomposes; its recipe
     # source is the whole computation.
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
@@ -4162,6 +4170,8 @@ end
 # computes (`_source_first_cell_values`), with the test for that cell and the
 # lines ahead of the loop, which declare the locals that hold it.
 function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
+    _has_plate_cells(plan) && (plan = _cell_row_plan((parts...) -> _cpp_error(ctx, parts...), plan,
+        Any[_cpp_operand_type(values[canon_id(plan.graph, v.id)]) for v in plan.have]))
     plan = _gathered_sum_plan(plan)
     pending = copy(plan.checks)
     known(a) = haskey(values, canon_id(plan.graph, a.id))
@@ -4208,6 +4218,8 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
             _cpp_plate!(ctx, op.plate, args; split = op.split)
         elseif op isa _AuthoredPlateOp
             _cpp_plate!(ctx, op, args)
+        elseif op isa _CellProducer
+            _cpp_cell_producer!(ctx, plan, recipe, op, args)
         else
             # A call whose operands' definitions compose with it (`log(v)` of
             # `v = exp(a)`): the stable form native computes.
@@ -4818,6 +4830,7 @@ include("cpp_base_operations.jl")
 include("cpp_optional_index.jl")
 include("cpp_linalg.jl")
 include("cpp_transposed.jl")
+include("cpp_plate_cell.jl")
 include("cpp_matvec.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")

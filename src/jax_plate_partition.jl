@@ -17,12 +17,6 @@ struct _JaxPartitionRows
     cells::String
     key::Symbol
 end
-struct _JaxCellSum
-    plate::_AuthoredPlateOp
-end
-_readable_callee(::_JaxCellSum) = :partition_sum
-const _PartitionOps = Union{_PartitionTable,_PartitionCells,_PartitionLabel,_PartitionLanes,_PartitionLane}
-
 const _JAX_PARTITION_TABLE = """
 def _rk_partition_table(key):
     # The rows of a key sorted by label, in order: the labels, where the rows of
@@ -102,7 +96,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::Union{_Parti
     [_PyVal("", _JaxPartitionRows(positions, live, cells.code, op.key))]
 end
 
-function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxCellSum, inputs)
+function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_CellSum, inputs)
     rows = first(inputs).T
     rows isa _JaxPartitionRows ||
         _jax_error("a partition whose rows are not those of a key", _jax_where(ctx))

@@ -415,6 +415,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_stable_rewrites.jl",
     "test_cpp_grouped_sum.jl",
     "test_cpp_gathered_row_sums.jl",
+    "test_cpp_plate_partition.jl",
     "test_cpp_library_calls.jl",
     "test_cpp_transposed_values.jl",
     "test_cpp_linear_algebra.jl",

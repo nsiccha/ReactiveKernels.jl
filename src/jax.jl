@@ -12955,8 +12955,8 @@ end
 # gathered row sum as the one operation the plan rewrite makes of it
 # (`_gathered_sum_plan`); `prepare_data`'s host code keeps the statements.
 function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
-    if ctx.host === nothing && _jax_has_cells(p)
-        p = _jax_cell_plan(p, [_jax_argument_type(_jax_lookup(ctx, p.graph, v)) for v in p.have])
+    if ctx.host === nothing && _has_plate_cells(p)
+        p = _cell_row_plan(_jax_error, p, [_jax_argument_type(_jax_lookup(ctx, p.graph, v)) for v in p.have])
     end
     ctx.host === nothing && (p = _gathered_sum_plan(p))
     pending = copy(p.checks)
@@ -15893,7 +15893,7 @@ function _jax_functions!(mod, bodies, functions, plans, types;
     groups = Vector{eltype(plans)}[]
     for entry in plans
         fname, (p, w) = entry
-        _jax_has_cells(p) && (entry = fname => (_jax_cell_plan(p, _jax_have_types(p, types)), w))
+        _has_plate_cells(p) && (entry = fname => (_cell_row_plan(_jax_error, p, _jax_have_types(p, types)), w))
         index = findfirst(group -> all(_jax_compatible_plans(entry.second[1], e.second[1])
                                        for e in group), groups)
         index === nothing ? push!(groups, [entry]) : push!(groups[index], entry)
