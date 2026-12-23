@@ -344,22 +344,24 @@ end
 # (`A[i][j] = v`).
 function _host_targets(exs)
     assigned, written, nested = Set{Symbol}(), Set{Symbol}(), Set{Symbol}()
+    target!(target, names) = begin
+        target isa Expr && target.head === :(::) && (target = target.args[1])
+        if target isa Expr && target.head === :ref
+            root, depth = _host_ref_depth(target)
+            root === nothing || push!(written, root)
+            depth >= 2 && push!(nested, root)
+        elseif target isa Symbol
+            push!(names, target)
+        elseif target isa Expr && target.head === :tuple
+            foreach(t -> target!(t, names), _jax_target_parts(target))
+        end
+    end
     walk(ex) = begin
         ex isa Expr || return
         ex.head in (:quote, :inert, :->, :function) && return
         Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :call) && return
         if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
-            target = ex.args[1]
-            target isa Expr && target.head === :(::) && (target = target.args[1])
-            if target isa Expr && target.head === :ref
-                root, depth = _host_ref_depth(target)
-                root === nothing || push!(written, root)
-                depth >= 2 && push!(nested, root)
-            elseif target isa Symbol
-                push!(_jax_dotted_store(ex) ? written : assigned, target)
-            elseif target isa Expr && target.head === :tuple
-                foreach(t -> t isa Symbol && push!(assigned, t), _jax_target_parts(target))
-            end
+            target!(ex.args[1], _jax_dotted_store(ex) ? written : assigned)
         end
         foreach(walk, ex.args)
     end

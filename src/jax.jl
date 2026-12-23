@@ -1517,6 +1517,10 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     end
     if !(lhs isa Symbol)
         # A fresh array (`Matrix{Float64}(undef, m, n) .= 0.0`): stored, then returned.
+        # Any other expression may be part of an array that has a name.
+        _jax_makes_array(ctx, lhs) || _jax_error("`", ex, "` writes into the value of an expression, ",
+            "which may share the memory of another array, and has no JAX translation; write into ",
+            "the array by its name, `A[...] ", head, " x`", _jax_where(ctx))
         value = _jax_expr(ctx, lhs)
         lhs = gensym(:broadcast_destination)
         _jax_destructure!(ctx, lhs, value)
@@ -1526,6 +1530,15 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     target = ctx.locals[lhs]
     v = _jax_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
     ctx.locals[lhs] = _jax_broadcast_store!(ctx, lhs, target, v, ex)
+end
+
+# Whether `ex` makes an array of its own, which nothing else can read.
+function _jax_makes_array(ctx::_JaxContext, ex)
+    Meta.isexpr(ex, :call) || return false
+    f = ex.args[1]
+    f isa Symbol && _jax_has_local(ctx, f) && return false
+    f = _jax_resolve(ctx, f)
+    f isa Type ? f <: Array : any(g -> g === f, (zeros, ones, fill, similar, copy, collect))
 end
 
 # Source assignments and lowered materialize! calls have the same store
@@ -1591,7 +1604,8 @@ function _jax_store_position(ctx::_JaxContext, target::_PyVal, lhs, indexed::_Py
     source, N = _py_atom(target.code), ndims(target.T)
     code = indexed.code[ncodeunits(flat)+2:end-1]
     if _jax_written_slice(lhs.args[2])
-        code = "jnp.arange(" * source * ".size)[" * code * "]"
+        code = "jnp.arange(" * source * ".size).at[" * code * "].get(mode=\"fill\", fill_value=" *
+               source * ".size)"
     elseif !_jax_is_scalar(indexed.T)
         _jax_error("`", lhs, " = ...`, a write to a matrix through one array of positions, has no ",
                    "JAX translation yet", _jax_where(ctx))
@@ -2554,7 +2568,13 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
             end
             if _jax_known(ctx, lo) && !isempty(hi.limit) || _jax_trip_bound(ctx, lo, hi) !== nothing
                 i = _jax_call_positional(ctx, Colon(), [lo, hi])
-                return (_py_infix("-", [i.code, "1"]), 1, i)
+                positions = _py_infix("-", [i.code, "1"])
+                # Padding repeats the last entry, which an empty range does not
+                # have: a write then goes past the axis, where JAX drops it.
+                target && !isempty(i.extent) &&
+                    (positions = "jnp.where(" * i.extent * " > 0, " * positions * ", " *
+                                 _jax_dim_code(ctx, x, dim) * ")")
+                return (positions, 1, i)
             end
             # Ends that are data without a bound of their own, read from a
             # vector: the slice lies within the vector, whose stored size
@@ -6127,19 +6147,8 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
         end
         _jax_lambda_check_writes!(ctx, rhs, outer_ex, shadowed)
         target = lhs isa Expr && lhs.head === :(::) ? lhs.args[1] : lhs
-        if target isa Expr && target.head === :ref || _jax_dotted_store(ex)
-            root = target
-            while root isa Expr && root.head === :ref
-                for idx in root.args[2:end]
-                    _jax_lambda_check_writes!(ctx, idx, outer_ex, shadowed)
-                end
-                root = root.args[1]
-            end
-            root isa Symbol && !(root in shadowed) && haskey(ctx.locals, root) &&
-                _jax_error(_jax_writer(outer_ex), "` mutates the outer local `",
-                           root, "`, which has no JAX translation", _jax_where(ctx))
-            return nothing
-        end
+        _jax_lambda_check_entries!(ctx, target, outer_ex, shadowed, _jax_dotted_store(ex))
+        (target isa Expr && target.head === :ref || _jax_dotted_store(ex)) && return nothing
         assigned = _jax_binder_names!(Set{Symbol}(), target)
         for s in sort!(collect(assigned))
             !(s in shadowed) && haskey(ctx.locals, s) &&
@@ -6157,6 +6166,24 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
         end
     end
     foreach(a -> _jax_lambda_check_writes!(ctx, a, outer_ex, shadowed), ex.args)
+    nothing
+end
+# The entries a target writes, `a[i]`, also as one of several, `(a[i], t) = v`;
+# `whole` for a dotted store, which writes a named array too.
+function _jax_lambda_check_entries!(ctx::_JaxContext, target, outer_ex, shadowed, whole)
+    target isa Expr && target.head === :(::) && (target = target.args[1])
+    target isa Expr && target.head === :tuple && return foreach(
+        t -> _jax_lambda_check_entries!(ctx, t, outer_ex, shadowed, whole), _jax_target_parts(target))
+    whole || target isa Expr && target.head === :ref || return nothing
+    while target isa Expr && target.head === :ref
+        for idx in target.args[2:end]
+            _jax_lambda_check_writes!(ctx, idx, outer_ex, shadowed)
+        end
+        target = target.args[1]
+    end
+    target isa Symbol && !(target in shadowed) && haskey(ctx.locals, target) &&
+        _jax_error(_jax_writer(outer_ex), "` mutates the outer local `",
+                   target, "`, which has no JAX translation", _jax_where(ctx))
     nothing
 end
 function _jax_generator_spec_writes!(ctx::_JaxContext, sp, outer_ex, inner::Set{Symbol})
@@ -10011,7 +10038,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
     _jax_is_array(x.T) || _jax_error("`collect` of `", x.T, "`", _jax_where(ctx))
     # An adjoint vector collects to its matrix of one row.
     _jax_adjoint_vector(x.T) && return _jax_row_matrix(x)
-    _PyVal(x.code, Array{eltype(x.T),ndims(x.T)})
+    # A padded row's copy has the row's length.
+    _PyVal(x.code, Array{eltype(x.T),ndims(x.T)}, false, x.extent, x.limit, x.padded)
 end
 _jax_function_call(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_PyVal}) =
     length(args) == 1 && _jax_rank(args[1].T) == 1 ?

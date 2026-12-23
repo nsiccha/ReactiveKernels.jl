@@ -382,6 +382,7 @@ _js_bc2d(bc) = any(_js_bc2d_leaf, _js_leaves!(Any[], bc))
 function _js_materialize2!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
     bc = _js_bcvalues(mod, bc)
+    dest === nothing || (bc = _js_numbers_first!(ir, bc))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)

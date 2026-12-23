@@ -117,6 +117,49 @@ end
         s .+ last
     end
 end
+# An entry written beside a new name, `(a[1], t) = …`.
+@kernel beside_a_name(x::V) = begin
+    y = let a = zeros(1)
+        s = [((a[1], t) = (e, 2e); t) for e in x]
+        s .+ a[1]
+    end
+end
+@kernel beside_a_name_in_a_tuple(x::V) = begin
+    y = let a = zeros(1)
+        t = ntuple(i -> ((a[1], b) = (x[i], 1.0); b), Val(2))
+        a .+ t[1]
+    end
+end
+# A store into the value of an expression may write an array that has a name.
+@kernel through_a_view(x::V) = begin
+    y = let a = zeros(length(x), 2)
+        view(a, :, 1) .= x
+        a
+    end
+end
+@kernel through_a_reshape(x::V) = begin
+    y = let a = zeros(length(x))
+        reshape(a, 1, length(x)) .+= x'
+        a
+    end
+end
+@kernel through_a_field(x::V) = begin
+    y = let r = (; x = copy(x))
+        r.x .+= 1
+        r.x
+    end
+end
+# Entries at a range of data ends, which is empty for a group without members.
+@kernel by_group(mu::V, lo::Vector{Int}, hi::Vector{Int}) = begin
+    y = let a = zeros(5), b = zeros(5), c = zeros(2, 3)
+        for g in 1:length(mu)
+            a[lo[g]:hi[g]] .= mu[g]
+            b[lo[g]:hi[g]] = 2 .* a[lo[g]:hi[g]]
+            c[lo[g]:hi[g]] .= mu[g]
+        end
+        vcat(a, b, vec(c))
+    end
+end
 # What an element makes for itself it may write.
 @kernel own_buffers(x::V, n::Int) = begin
     y = let a = ones(length(x))
@@ -142,7 +185,12 @@ const CASES = [in_a_loop => [(X, n) for n in (0, 1, 3)], in_a_branch => [(X, n) 
             ("a named function", in_a_function, "function `e->begin"), ("map", in_a_map, "mutates the outer local `a`"),
             ("a comprehension", in_a_comprehension, "mutates the outer local `a`"),
             ("a tuple", in_a_tuple, "an `ntuple` lambda mutating its caller"),
-            ("a sum", in_a_sum, "rebinds the outer local `seen`"), ("a new value", rebound, "rebinds the outer local `last`"))
+            ("a sum", in_a_sum, "rebinds the outer local `seen`"), ("a new value", rebound, "rebinds the outer local `last`"),
+            ("an entry beside a name", beside_a_name, "mutates the outer local `a`"),
+            ("the same in a tuple", beside_a_name_in_a_tuple, "an `ntuple` lambda mutating its caller"),
+            ("a view", through_a_view, "writes into the value of an expression"),
+            ("a reshape", through_a_reshape, "writes into the value of an expression"),
+            ("a field", through_a_field, "writes into the value of an expression"))
         @test occursin(message, refusal(spec))
     end
     @test_throws DimensionMismatch prepare(wrong_length; want = :y)([1.0, 2.0, 3.0], Z)
@@ -152,6 +200,12 @@ const CASES = [in_a_loop => [(X, n) for n in (0, 1, 3)], in_a_branch => [(X, n) 
             @testset "$(spec)" for given in inputs
                 @test rk_jax_evaluate(source, "kernel", given).value ≈ native(given...)
             end
+        end
+        native = prepare(by_group; want = :y)
+        for (lo, hi) in (([1, 3, 3], [2, 2, 5]), ([1, 1, 5], [0, 5, 4]), ([2, 4, 6], [3, 5, 5]))
+            given = ([10.0, 20.0, 30.0], lo, hi)
+            source = jax_source(by_group; want = :y, data = (; lo, hi))
+            @test rk_jax_evaluate(source, "kernel", given; prepare = true).value ≈ native(given...)
         end
         @test_throws Exception rk_jax_evaluate(jax_source(wrong_length; want = :y), "kernel", ([1.0, 2.0, 3.0], Z))
     else

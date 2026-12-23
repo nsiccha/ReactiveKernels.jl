@@ -2063,10 +2063,18 @@ function _js_leaves!(leaves, v)
     leaves
 end
 
+# A store into an array computes the numbers it reads before the first entry
+# changes: `w ./= sum(w)` divides every entry by the one sum.
+_js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
+    _JsBroadcast(v.f, Any[_js_numbers_first!(ir, a) for a in v.args], v.T)
+_js_numbers_first!(ir::_JsIR, v) =
+    v isa _JsVal && !v.static && v.T isa Type && v.T <: Number ? _js_simple!(ir, v, "s") : v
+
 function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
     bc = _js_bcvalues(mod, bc)
     dest === nothing && _js_bc2d(bc) && return _js_materialize2!(ir, bc, T)
+    dest === nothing || (bc = _js_numbers_first!(ir, bc))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)

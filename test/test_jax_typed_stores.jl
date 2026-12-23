@@ -79,6 +79,15 @@ end
     return total
 end
 
+# In a plate over rows of different lengths the copy has its row's length.
+@kernel jax_collect_rows(s::Float64, rows::Vector{Vector{Float64}}) = begin
+    sums = plate(rows, Ref(s)) do r, scale
+        scale * (sum(collect(r)) + 10 * sum(collect(Float32, r)) + 100 * length(collect(r)))
+    end
+    total = sum(sums)
+    return total
+end
+
 # The FutureWarning of an implicit scatter cast, raised as an error.
 const JAX_STORE_STRICT = "error:scatter inputs have incompatible types:FutureWarning"
 
@@ -125,4 +134,11 @@ const JAX_STORE_STRICT = "error:scatter inputs have incompatible types:FutureWar
     @test prepare(jax_collect_converted; want = :total)(args...) ≈ 3.5 + 3.5 * sum(x) rtol = 1e-6
     rk_jax_available() && @test rk_jax_evaluate(jax_source(jax_collect_converted; want = :total),
         :kernel, args; grad = true).grad ≈ sum(x)
+    args = (0.5, [[1.0, 2.0, 3.0], [4.0], Float64[]])
+    @test prepare(jax_collect_rows; want = :total)(args...) ≈ 255
+    if rk_jax_available()
+        r = rk_jax_evaluate(jax_source(jax_collect_rows; want = :total), :kernel, args; grad = true)
+        @test r.value ≈ 255
+        @test r.grad ≈ 510
+    end
 end

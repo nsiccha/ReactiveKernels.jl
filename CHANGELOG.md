@@ -108,7 +108,19 @@ are recorded in the git history only.
 - **Fixed, wrong results:** `jax_source` also lost a write that an element of a
   comprehension, a generator or `map(e -> …, x)` makes to a local around it, as
   in `[(a[1] += e; e) for e in x]`. It now refuses it and names the local, as it
-  did for a function with a name. Write such a kernel as a loop.
+  did for a function with a name. Write such a kernel as a loop. The same holds
+  for an entry written beside a new name, `(a[1], t) = v`.
+- **Fixed, wrong results:** `jax_source` lost a store into the value of an
+  expression that shares the memory of an array, such as
+  `view(a, :, 1) .= x`, `reshape(a, 1, n) .= x` or `r.field .+= 1`. It now
+  refuses it: write into the array itself, `a[:, 1] .= x`.
+- **Fixed, wrong results:** in `jax_source`, a store at a range whose ends are
+  prepared data, `a[lo[g]:hi[g]] .= x`, wrote one entry when the range was empty.
+- **Fixed, wrong results:** in `jax_source`, `collect(r)` of a padded row, inside
+  a plate over rows of different lengths, also counted the padding.
+- **Fixed, wrong results:** `js_source` computed a number that a dotted store
+  reads again for every entry, so `w ./= sum(w)` divided the later entries by
+  another sum.
 - **Fixed, wrong results:** in `jax_source`, a generator over records made from
   a padded row, such as `sum(y.a * y.b for y in ys)` after `ys = map(r) do v (;
   a = v, b = 2v) end` inside a plate over rows of different lengths, also
