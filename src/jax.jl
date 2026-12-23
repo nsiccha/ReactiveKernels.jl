@@ -2595,9 +2595,11 @@ end
 
 # A literal colon or a written range `a:b`, which `_jax_index_part` slices
 # from the source expression (never a value it evaluates first).
-_jax_written_colon(index) = index === :(:) || index == :(Colon())
+# A printed method names it `Base.:(:)`.
+_jax_written_colon(index) = _jax_colon_name(index) || index == :(Colon())
+_jax_colon_name(x) = x === :(:) || x == GlobalRef(Base, :(:)) || x == :(Base.:(:))
 _jax_written_slice(index) = _jax_written_colon(index) ||
-    index isa Expr && index.head === :call && index.args[1] === :(:) && length(index.args) == 3
+    index isa Expr && index.head === :call && _jax_colon_name(index.args[1]) && length(index.args) == 3
 
 # The padded axes of a slice of `x` (index parts `parts`, `keeps[d]` whether
 # axis `d` is kept) that reads each padded axis of `x` whole, renumbered among
