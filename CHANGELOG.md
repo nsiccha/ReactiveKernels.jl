@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.271
+
+- The gradient of a `prepare_nonallocating` kernel no longer allocates for a
+  matrix flattened with `vec`, or a vector reshaped to a matrix, in two cases
+  that 0.2.262 left out: beside the unnamed result of another step, as in
+  `X * b .+ vec(sum(W; dims = 2))`, and where the program declares types, as in
+  `s::Vector{Float64} = vec(A)`. Each cost 144 B per gradient on Julia 1.10.
+  A flattened matrix read only by one matrix product, by one `hcat`, or several
+  times by one elementary dotted expression no longer allocates either.
+
 ## 0.2.270
 
 - **Breaking:** the declared return type of a method in a kernel converts its
