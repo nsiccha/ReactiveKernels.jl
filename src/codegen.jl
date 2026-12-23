@@ -480,8 +480,14 @@ Base.@nospecializeinfer function _authored_plate_result_eltype(
     # `Base.promote_op(kernel, element_types...)`: `Union{}` for a `Union{}`
     # argument, otherwise the inferred return type (`_inferred_recipe_type`).
     T = something(_inferred_recipe_type(kernel, element_types), Union{})
-    _plate_result_eltype(T, valtype(only(outputs(kernel))))
+    _plate_result_eltype(T, valtype(only(_kernel_outputs(kernel))))
 end
+
+# A kernel's outputs, for code that holds a kernel of unknown type. A prepared
+# kernel's are read by field: `outputs` would be compiled for the kernel's own
+# type, and every plate's kernel has one.
+Base.@nospecializeinfer _kernel_outputs(@nospecialize(kernel)) =
+    kernel isa PreparedKernel ? getfield(kernel, :outputs) : outputs(kernel)
 
 @inline function _plate_result_eltype(::Type{T}, ::Type{D}) where {T,D}
     isconcretetype(T) && return T
@@ -4968,13 +4974,14 @@ end
 # Primitive argument families for the guard that admits moving an argument
 # computation across another argument of an authored call.
 const _PLATE_MOVABLE_INPUT_TYPES = (Float64, Int64)
-_plate_nothrow(f, Ts) = try
+# Both are compiled once, not for every operation they are asked about.
+Base.@nospecializeinfer _plate_nothrow(@nospecialize(f), @nospecialize(Ts)) = try
     Core.Compiler.is_nothrow(Base.infer_effects(f, Ts))
 catch
     false
 end
 
-_plate_movable_return_type(f, Ts) = try
+Base.@nospecializeinfer _plate_movable_return_type(@nospecialize(f), @nospecialize(Ts)) = try
     Core.Compiler.return_type(f, Tuple{Ts...})
 catch
     Any
@@ -6106,8 +6113,14 @@ end
 # the two it calls are thousands of statements each, and each further
 # combination compiled all three again. The marks are in the signatures, where
 # they also hold for keyword arguments.
+#
+# An argument that has one type, or `nothing` and one type, is declared in all
+# three (`body`, `deferred`). Julia knows nothing of a marked argument that is
+# not declared, and a call of a Base function on such a value is compiled
+# against the methods that exist for any value: a package that adds one drops
+# the caller from the package image (`something`, a `Set` constructor).
 Base.@nospecializeinfer function _lower_authored_plate_native!(
-        @nospecialize(body), @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
+        body::Expr, @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
         @nospecialize(op::_AuthoredPlateOp), @nospecialize(callargs), @nospecialize(callvalues),
         @nospecialize(pointwise_lhs), @nospecialize(total_lhs); @nospecialize(recycled = nothing),
         @nospecialize(input_type_hints = nothing), @nospecialize(contract_types = nothing),
@@ -6284,7 +6297,7 @@ end
 # of it (`_PlateArmVariant`). With `cells = false` the domain is
 # known to be empty: only the empty result is emitted, with no cell work.
 Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
-        @nospecialize(body), @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
+        body::Expr, @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
         @nospecialize(inner_kernel),
         @nospecialize(atomic), @nospecialize(callargs), @nospecialize(callvalues),
         @nospecialize(raw_arguments), @nospecialize(prepared_arguments), @nospecialize(marker),
@@ -6294,8 +6307,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(element_type = nothing), into::Bool = false,
         unswitch::Bool = true, cells::Bool = true, nonempty::Bool = false,
         @nospecialize(types = nothing), @nospecialize(total_fold = sum), program::Bool = false,
-        @nospecialize(deferred = nothing), @nospecialize(readonly_slices = Set{Int}()),
-        @nospecialize(batch = nothing),
+        @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
+        @nospecialize(readonly_slices = Set{Int}()), @nospecialize(batch = nothing),
         @nospecialize(cell = nothing), one::Bool = false, @nospecialize(bound = nothing),
         @nospecialize(total_seed = nothing))
     # One cell (`cell`, or a domain of one cell by construction, `one`): a
@@ -6694,7 +6707,7 @@ _plate_has_loop_control(ex::QuoteNode) = _plate_has_loop_control(ex.value)
 # one argument past that point whose type varies, so it comes before it; each
 # argument after `plate_eltype` has one type.
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
-        @nospecialize(body), inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
+        body::Expr, inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
         @nospecialize(callargs), @nospecialize(callvalues), @nospecialize(raw_arguments),
         @nospecialize(prepared_arguments), @nospecialize(marker), @nospecialize(output_axes),
         @nospecialize(pointwise_lhs), @nospecialize(total_lhs), @nospecialize(recycled),
@@ -6703,7 +6716,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         op_offset, scan_offsets, plate_type_exprs, lane_arms;
         nonempty::Bool = false, @nospecialize(total_fold = sum),
         @nospecialize(runtime_ops), @nospecialize(runtime_recipes), program::Bool = false,
-        @nospecialize(deferred = nothing),
+        @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
         @nospecialize(readonly_slices = Set{Int}()), @nospecialize(batch = nothing),
         @nospecialize(cell = nothing), one::Bool = false,
         @nospecialize(bound = nothing), @nospecialize(total_seed = nothing),
@@ -7090,8 +7103,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # A cell that holds a plate declares its own values; what left it for the
     # front of the cells is declared here, so that it converts as written.
     declarations = Any[]
+    # `nested` is a table of unknown type here, and so is each entry read from it.
     ahead = nested === nothing ? nothing :
-        union(Set{Int}(nested.invariants), Int[i for (i, late) in nested.head if late])
+        union(_runtime_call(Set{Int}, nested.invariants)::Set{Int},
+              Int[i for (i, late) in nested.head if late])
     if ahead === nothing || !isempty(ahead)
         typed = Expr(:block)
         declared = Set{Symbol}()
@@ -11480,23 +11495,25 @@ end
 
 # `ast` with each object it embeds replaced by its execution copy, unless the
 # copy reached state.
-function _canonical_embedded(ast::Expr)
-    function embedded(value)
-        c = _ExecutionCopier()
-        copy = _execution_copy(c, value)
-        c.stateful ? value : copy
+_canonical_embedded(ast::Expr) = _canonical_embedded_node(ast)::Expr
+
+# Neither function below is compiled for the type of an embedded object: a
+# program embeds one of its own type for every plate.
+Base.@nospecializeinfer function _canonical_embedded_value(@nospecialize(value))
+    c = _ExecutionCopier()
+    copy = _execution_copy(c, value)
+    c.stateful ? value : copy
+end
+
+Base.@nospecializeinfer function _canonical_embedded_node(@nospecialize(node))
+    if node isa QuoteNode
+        value = _canonical_embedded_value(node.value)
+        return value === node.value ? node : QuoteNode(value)
     end
-    function walk(node)
-        if node isa QuoteNode
-            value = embedded(node.value)
-            return value === node.value ? node : QuoteNode(value)
-        end
-        node isa Union{Symbol,LineNumberNode,GlobalRef,Number,String,Nothing} && return node
-        node isa Expr || return embedded(node)
-        node.head === :quote && return node
-        Expr(node.head, Any[walk(arg) for arg in node.args]...)
-    end
-    walk(ast)
+    node isa Union{Symbol,LineNumberNode,GlobalRef,Number,String,Nothing} && return node
+    node isa Expr || return _canonical_embedded_value(node)
+    node.head === :quote && return node
+    Expr(node.head, Any[_canonical_embedded_node(arg) for arg in node.args]...)
 end
 
 # `ast`, a body compiled from `source`, with each execution copy it embeds
