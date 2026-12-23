@@ -434,6 +434,30 @@ end
     end
 end
 
+# The caller's `@inbounds` does not reach into a helper it calls.
+@traceable lo_pick(rows, k) = rows[k]
+@traceable function lo_picked(rows, n)
+    x = zeros(length(rows[1]))
+    for k in 1:n
+        @inbounds r = lo_pick(rows, k)
+        x = x .+ r
+    end
+    x
+end
+@traceable function lo_shrunk(x, tol)
+    r = copy(x)
+    @inbounds while sum(r) > tol
+        r = 0.5 .* r
+    end
+    sum(r)
+end
+@kernel lo_shrunk_sum(x::Vector{Float64}, tol::Float64) = begin
+    out = lo_shrunk(x, tol)
+end
+@kernel lo_picked_rows(rows::Vector{Vector{Float64}}, n::Int) = begin
+    out = lo_picked(rows, n)
+end
+
 lo_flat(x) = x isa Tuple ? reduce(vcat, map(lo_flat, x)) : vec(collect(Float64, x))
 lo_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
 const LO_POINTS = [sin(i + 2j) for i in 1:4, j in 1:6]
@@ -542,5 +566,13 @@ end
         @test kept(order([rows[1], held]), LO_MATRIX) ≈ plain(order([rows[1], once]), LO_MATRIX) rtol = 1e-14
         held = kept(rows, LO_MATRIX)
     end
+    plain, kept = prepare(lo_picked_rows; want = :out), prepare_nonallocating(lo_picked_rows; want = :out)
+    @test kept(rows, 3) == plain(rows, 3)
+    @test lo_bytes(kept, rows, 3) == 0
+    @test_throws BoundsError plain(rows, 4)
+    @test_throws BoundsError kept(rows, 4)
+    plain, kept = prepare(lo_shrunk_sum; want = :out), prepare_nonallocating(lo_shrunk_sum; want = :out)
+    @test kept([8.0, 9.0], 1.0) == plain([8.0, 9.0], 1.0)
+    @test lo_bytes(kept, [8.0, 9.0], 1.0) == 0
     @test rows == [LO_POINTS[:, k] for k in 1:3]
 end

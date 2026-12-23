@@ -231,6 +231,9 @@ end
 # The same for a list that only `stack` reads (`_body_entries_kept`).
 @inline _store_stacked_entry(list::Array, entry, position::Vararg{Int,N}) where {N} =
     _store_entry(list, entry, position...)
+_body_stores_entry(ex) = ex isa Expr && (ex.head === :call &&
+    ex.args[1] in (GlobalRef(@__MODULE__, :_store_entry), GlobalRef(@__MODULE__, :_store_stacked_entry)) ||
+    any(_body_stores_entry, ex.args))
 # Only its operand's type is read (`_decompose_collection`).
 _entry_type(entry) = nothing
 
@@ -361,13 +364,39 @@ end
 # input, and Julia's list holds that same array. So does this one's reader see it,
 # unless the reader is `stack`: then only a store that changes the array after the
 # list has taken it would show. No store may reach the list by another name.
-function _body_entries_kept(code, origins, env)
+#
+# A call named with `!`, such as `fill!`, may store into each array it is passed;
+# only its first one may be an input it writes. A function of the program that is not
+# known to write nothing may store into any array the body made.
+function _body_entries_kept(code, origins, env, ctx)
+    _body_stores_entry(code) || return true
+    passed!(steps, args) = (foreach(a -> _body_reached!(steps, a, origins, env), args); steps)
     stored = Set{Int}()
     function stores!(ex)
         ex isa Expr || return
         ex.head in _BODY_STORES && Meta.isexpr(ex.args[1], :ref) &&
             union!(stored, _body_reached(ex.args[1].args[1], origins, env))
+        if ex.head === :call && length(ex.args) > 1
+            callee = _body_callee(ex.args[1], env, ctx)
+            if callee !== nothing && _body_mutating(something(callee))
+                union!(stored, delete!(passed!(Set{Int}(), @view ex.args[3:end]), _BODY_INPUT))
+                _body_reached!(stored, ex.args[2], origins, env)
+            end
+        end
         foreach(stores!, ex.args)
+    end
+    function touches!(touched, ex)
+        ex isa Expr || return touched
+        if ex.head === :call && length(ex.args) > 1
+            callee, args = _body_callee(ex.args[1], env, ctx), @view ex.args[2:end]
+            if callee === nothing || !_body_known_module(something(callee))
+                effects = callee === nothing ? nothing :
+                    _body_effects(something(callee), Any[_update_expr_type(a, env) for a in args])
+                effects !== nothing && Core.Compiler.is_effect_free(effects) || passed!(touched, args)
+            end
+        end
+        foreach(a -> touches!(touched, a), ex.args)
+        touched
     end
     stores!(code)
     made!(steps, ex) = ex isa Expr && (ex.head === :body_step && push!(steps, ex.args[1]::Int);
@@ -378,13 +407,16 @@ function _body_entries_kept(code, origins, env)
         ex isa Expr || return true
         stacked = ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_store_stacked_entry)
         if stacked || ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_store_entry)
-            list = _body_reached(ex.args[2], origins, env)
+            # The operands of the list's step are only compared with its storage.
+            list = delete!(_body_reached(ex.args[2], origins, env), _BODY_INPUT)
             isdisjoint(list, stored) || return false
             taken = _body_reached(ex.args[3], origins, env)
             for steps in inside
                 isdisjoint(steps, list) && (setdiff!(taken, steps); break)
             end
-            return stacked ? isdisjoint(taken, stored) : isempty(taken)
+            stacked && isdisjoint(taken, stored) || return isempty(taken)
+            return issubset(taken, (_BODY_INPUT,)) ||
+                isdisjoint(delete!(taken, _BODY_INPUT), touches!(Set{Int}(), code))
         elseif ex.head === :for || ex.head === :while
             steps = Set{Int}()
             made!(steps, ex)

@@ -2,6 +2,7 @@
 # gradient of an `ad_value_and_gradient_kernel` a program calls, the program of a
 # kernel a loop calls, and the records a comprehension collects.
 using ReactiveKernels, DifferentiationInterface, MutatingFunctions, Test
+using LinearAlgebra: mul!
 import Enzyme
 
 @kernel kv_spring(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
@@ -167,6 +168,34 @@ end
         b
     end
 end
+# The same through a call that writes: Julia's list holds one array twice.
+@kernel kv_refilled(x::Vector{Float64}) = begin
+    out = begin
+        y = 2 .* x
+        stack([begin
+            fill!(y, j)
+            y
+        end for j in 1:2])
+    end
+end
+kv_refill(y, j) = (y .= j; nothing)
+@kernel kv_refilled_by(x::Vector{Float64}) = begin
+    out = begin
+        y = 2 .* x
+        stack([begin
+            kv_refill(y, j)
+            y
+        end for j in 1:2])
+    end
+end
+# An array of the entry's own, written by such a call, which reads the inputs.
+@kernel kv_multiplied(A::Matrix{Float64}, xs::Vector{Vector{Float64}}) = begin
+    out = stack([begin
+        y = zeros(size(A, 1))
+        mul!(y, A, xs[j])
+        y
+    end for j in eachindex(xs)])
+end
 @kernel kv_filled(x::Matrix{Float64}) = begin
     lists = [begin
         a = zeros(size(x, 1))
@@ -204,12 +233,17 @@ end
     @test kv_flat(kept(again, b, 2.0)) ≈ kv_flat(plain(first_slope, b, 2.0))
     @test kv_flat(kept(q, copy(b), 2.0)) ≈ kv_flat(plain(q, b, 2.0))
     for (k, want, args) in ((kv_previous, :out, (KV_POINTS[:, :, 1], b)), (kv_turns, :out, (q, b)),
-                            (kv_changed, :out, (q,)), (kv_filled, :out, (KV_POINTS[:, :, 1],)))
+                            (kv_changed, :out, (q,)), (kv_refilled, :out, (q,)), (kv_refilled_by, :out, (q,)),
+                            (kv_filled, :out, (KV_POINTS[:, :, 1],)))
         plain, kept = prepare(k; want), prepare_nonallocating(k; want)
         for _ in 1:3
             @test kv_flat(kept(args...)) ≈ kv_flat(plain(args...))
         end
     end
+    plain, kept = prepare(kv_multiplied; want = :out), prepare_nonallocating(kv_multiplied; want = :out)
+    A, xs = [1.0 2.0; 3.0 4.0], [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    @test kept(A, xs) == plain(A, xs) == [1.0 2.0 3.0; 3.0 4.0 7.0]
+    @test kv_bytes(kept, A, xs) == 0
     # A list goes back in, whole and entry by entry, and one statement makes the new
     # one and then reads the old. Other numbers in every call, so that an entry
     # overwritten too early shows.

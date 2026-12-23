@@ -533,3 +533,76 @@ ha_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allo
         @test ha_gradient_allocations(ad, grad, (x, y)) == 0
     end
 end
+
+# Sizes that are no integer: a tuple, also in a local, and a range.
+@kernel ha_sized(x) = begin
+    y = begin
+        out = zeros(eltype(x), size(x))
+        for i in eachindex(x)
+            out[i] = 2 * x[i]
+        end
+        out
+    end
+end
+@kernel ha_sized_single(x) = begin
+    y = begin
+        out = zeros(Float32, size(x))
+        for i in eachindex(x)
+            out[i] = 2 * x[i]
+        end
+        out
+    end
+end
+@traceable function ha_sized_local(x)
+    s = size(x)
+    out = ones(Int, s)
+    for i in eachindex(x)
+        out[i] += i
+    end
+    out
+end
+@kernel ha_sized_locally(x) = begin
+    y = ha_sized_local(x)
+end
+@kernel ha_sized_range(x) = begin
+    y = begin
+        out = zeros(Int, eachindex(x))
+        for i in eachindex(x)
+            out[i] = i
+        end
+        out
+    end
+end
+# An element type whose reading can fail.
+@kernel ha_first_type(x, n::Int) = begin
+    total = n + sum(zeros(typeof(x[1]), n))
+end
+
+# One computed from two, in a helper.
+@traceable function ha_wider(x, y)
+    out = zeros(promote_type(eltype(x), eltype(y)), length(x))
+    for i in eachindex(x)
+        out[i] = x[i] + y[i]
+    end
+    2 .* out
+end
+@kernel ha_wider_sum(x, y) = begin
+    total = sum(ha_wider(x, y))
+end
+
+@testset "sizes and element types of fills as Base reads them" begin
+    x, y = Float32[1, 2, 3], [0.5, 1.5, 2.5]
+    plain, kept = prepare(ha_wider_sum; want = :total), prepare_nonallocating(ha_wider_sum, x, y; want = :total)
+    @test kept(x, y) === plain(x, y) === 21.0
+    @test ha_bytes(kept, x, y) == 0
+    for spec in (ha_sized, ha_sized_single, ha_sized_locally, ha_sized_range), T in (Float64, Float32)
+        plain, kept = prepare(spec; want = :y), prepare_nonallocating(spec, T[1, 2, 3]; want = :y)
+        for x in (T[1, 2, 3], T[4, 5], T[1, 2, 3])
+            @test isequal(kept(x), plain(x)) && typeof(kept(x)) === typeof(plain(x))
+        end
+    end
+    plain, kept = prepare(ha_first_type; want = :total), prepare_nonallocating(ha_first_type, [1.0], 2; want = :total)
+    @test kept([1.0], 2) == plain([1.0], 2) == 2.0
+    @test_throws BoundsError plain(Float64[], 2)
+    @test_throws BoundsError kept(Float64[], 2)
+end

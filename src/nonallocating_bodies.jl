@@ -473,12 +473,37 @@ function _body_emit_value!(out::Vector{Any}, ex::Expr, env, inbounds::Bool)
         return translated === nothing ? nothing : Some(translated)
     end
     # An `@inbounds` block of the helper does not reach into the helpers it
-    # calls.
-    checked = inbounds && !isempty(ctx.stmts)
+    # calls, whose value may itself be a read (`pick(rows, k) = rows[k]`).
+    result = d[1]
+    read = inbounds && _body_reads_entry(result) && _body_calls_helper(value)
+    checked = inbounds && (read || !isempty(ctx.stmts))
     checked && push!(out, Expr(:inbounds, false))
     append!(out, ctx.stmts)
+    if read
+        result = gensym(:checked)
+        push!(out, Expr(:(=), result, d[1]))
+    end
     checked && push!(out, Expr(:inbounds, :pop))
-    Some(d[1])
+    Some(result)
+end
+
+_body_reads_entry(ex) = ex isa Expr && (ex.head === :ref ||
+    ex.head === :call && ex.args[1] == GlobalRef(Base, :getindex) || any(_body_reads_entry, ex.args))
+
+# The modules whose functions neither keep nor write an array they are passed, except
+# those named with `!`.
+_body_known_module(f) = Base.moduleroot(parentmodule(f isa Union{Function,Type} ? f : typeof(f))) in
+    (Base, Core, @__MODULE__, LinearAlgebra, LogExpFunctions)
+
+# Whether an expression calls a function that may be a helper, whose body is then
+# part of its translation.
+function _body_calls_helper(value::_BodyValue, ex = value.node)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    if ex.head === :call
+        callee = _update_callee(value.lowering.ctx.mod, first(ex.args), value.scope)
+        callee !== nothing && _body_known_module(first(callee)) || return true
+    end
+    any(a -> _body_calls_helper(value, a), ex.args)
 end
 
 # --- the rule ----------------------------------------------------------------
@@ -582,7 +607,7 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     held = _body_flow!(held, flow, code)
     flow.stores_input[] && return nothing
-    _body_entries_kept(code, flow.origins, env) || return nothing
+    _body_entries_kept(code, flow.origins, env, ctx) || return nothing
     returned, fresh = held[result], flow.fresh
     unsafe = filter(j -> j in returned && !(j in fresh), flow.reads_input)
     if !isdisjoint(unsafe, flow.looped)
@@ -934,20 +959,22 @@ function _body_call_keeps(callee, types)
             types[2:end]) && return false
         return true
     end
-    root = Base.moduleroot(f isa Union{Function,Type} ? parentmodule(f) : parentmodule(typeof(f)))
-    if any(==(root), (Base, Core, @__MODULE__, LinearAlgebra, LogExpFunctions))
-        mutating = f isa Function && endswith(String(nameof(f)), "!")
-        return mutating && !all(_nonalloc_holds_no_references, types)
-    end
-    all(T -> T isa Type, types) || return true
-    effects = try
-        Base.infer_effects(f, Tuple{types...})
-    catch
-        return true
-    end
+    _body_known_module(f) && return _body_mutating(f) && !all(_nonalloc_holds_no_references, types)
+    effects = _body_effects(f, types)
+    effects === nothing && return true
     !(Core.Compiler.is_effect_free(effects) ||
       Core.Compiler.is_inaccessiblemem_or_argmemonly(effects) &&
       all(_nonalloc_holds_no_references, types))
+end
+
+_body_mutating(f) = f isa Function && endswith(String(nameof(f)), "!")
+function _body_effects(f, types)
+    all(T -> T isa Type, types) || return nothing
+    try
+        Base.infer_effects(f, Tuple{types...})
+    catch
+        nothing
+    end
 end
 
 # What `_body_live!` finds for each step.
@@ -1095,6 +1122,7 @@ function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
     elseif f === Base.zeros || f === Base.ones
         sizes = _fill_sizes(args, types, T)
         sizes === nothing && return nothing
+        filltypes = types
         dims, types = sizes
         op = _FillForUpdate(f, Val(length(types)), eltype(T))
     else
@@ -1104,5 +1132,6 @@ function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
     operands = Any[dims..., (g[1] for g in guards)...]
     _nonalloc_destination(ctx.cache_apply, op, T,
                           (types..., (g[2] for g in guards)...)) || return nothing
+    f === Base.copy || _fill_type!(ctx, args, filltypes, T)
     (_emit_step!(ctx, op, T, operands...), T)
 end

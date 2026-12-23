@@ -175,6 +175,31 @@ end
     w = turned_weights(q, limit)
     total = sum(w) + sum(abs2, w)
 end
+# A name that holds a vector or, after the branch, a matrix.
+@kernel turned_either(x::Vector{Float64}, A::Matrix{Float64}, flag::Bool) = begin
+    out = begin
+        v = x .> 0
+        w = 2 .* x
+        if flag
+            v = A .> 0
+            w = 2 .* A
+        end
+        u = v
+        (size(permutedims(v)), size(permutedims(w)), size(permutedims(u)))
+    end
+end
+# The same read in place, by a sum and by a dotted call.
+@kernel turned_either_read(x::Vector{Float64}, A::Matrix{Float64}, z::Matrix{Float64}, flag::Bool) = begin
+    out = begin
+        v = 2 .* A
+        w = 2 .* x
+        if flag
+            v = 2 .* x
+            w = 2 .* A
+        end
+        (sum(vec(v)), sum(z .+ reshape(w, 2, 3)))
+    end
+end
 # The caller's own array.
 @kernel turned_input(q::Vector{Float64}, z::Matrix{Float64}) = begin
     row = permutedims(q)
@@ -350,6 +375,13 @@ end
     for v in (q, collect(1.0:70.0), q), limit in (2, 0, 60)
         @test kept(v, limit) ≈ plain(v, limit)
         @test bytes(kept, v, limit) == 0
+    end
+    either, x2, A2 = prepare_nonallocating(turned_either; want = :out), [1.0, -1.0], [1.0 2.0 3.0; 4.0 5.0 6.0]
+    @test either(x2, A2, true) == ((3, 2), (3, 2), (3, 2))
+    @test either(x2, A2, false) == ((1, 2), (1, 2), (1, 2))
+    plain, kept = prepare(turned_either_read; want = :out), prepare_nonallocating(turned_either_read; want = :out)
+    for flag in (true, false)
+        @test kept(collect(1.0:6.0), A2, -A2, flag) == plain(collect(1.0:6.0), A2, -A2, flag)
     end
     # The row of an input is the caller's array: read, and never written.
     given = copy(q)

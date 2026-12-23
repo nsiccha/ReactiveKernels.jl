@@ -24,7 +24,7 @@ are recorded in the git history only.
 
 ## 0.2.279
 
-- **Fixed, wrong results:** four kinds of programs of `prepare_nonallocating` gave other
+- **Fixed, wrong results:** five kinds of programs of `prepare_nonallocating` gave other
   numbers than `prepare`.
   - In `for i in a, j in b`, a body that assigns `i` changed it for the next `j`
     as well.
@@ -34,6 +34,11 @@ are recorded in the git history only.
     write over that array when it was the result of the last call.
   - `copy(q)` of an array of integers could write over another input of integers that
     was the result of the last call.
+  - `stack` of entries that are one array, which a call such as `fill!(y, j)` changes
+    between them, gave each entry as it was then. Julia's list holds the array itself.
+- **Fixed:** an `@inbounds` around the call of a helper, as in `@inbounds r = pick(x, k)`,
+  also switched off the check of `x[k]` in the helper. An index outside the array now
+  throws, as in Julia.
 - In a program of `prepare_nonallocating`, a loop that assigns a name more than
   once keeps the storage of every array it can no longer read. Before, `x = A * x`
   after `x = points[:, k]`, or one name for the results of two kernel calls,

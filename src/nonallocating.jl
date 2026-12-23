@@ -1718,8 +1718,10 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     made === nothing || return made
     if f === Base.zeros || f === Base.ones
         sizes = _fill_sizes(args, types, T)
-        sizes === nothing ||
+        if sizes !== nothing
+            _fill_type!(ctx, args, types, T)
             return (_emit_step!(ctx, _FillConstructorStep(f, eltype(T)), T, first(sizes)...), T)
+        end
     end
     if f === Base.:* || f === _native_mul
         length(types) == 2 &&
@@ -1773,6 +1775,19 @@ function _fill_sizes(args, types, T)
     !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
         T === Array{eltype(T),length(types)} ? (args, types) : nothing
 end
+
+# The step of such a call takes no element type. One whose reading could fail, as in
+# `zeros(typeof(x[1]), n)`, is read by a statement of its own before the step.
+_fill_type!(ctx::_FusedDecomposition, args, types, T) =
+    first(types) !== Type{eltype(T)} || _fill_type_operand(first(args)) ||
+    _traced_value!(ctx, (first(args), first(types)))
+
+# A type, a name, or `eltype` or `typeof` of names and their fields.
+_fill_type_operand(ex) = !(ex isa Expr) ||
+    ex.head === :. && _fill_type_operand(first(ex.args)) ||
+    ex.head === :call && ex.args[1] isa GlobalRef && isdefined(ex.args[1].mod, ex.args[1].name) &&
+    getglobal(ex.args[1].mod, ex.args[1].name) in (eltype, typeof, getfield, getproperty) &&
+    all(_fill_type_operand, @view ex.args[2:end])
 
 # The result type of `f(A; dims)` for an argument of type `A`, through a
 # function barrier: a closure over a local the caller assigns more than once
@@ -2340,6 +2355,12 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
      Any[argtypes..., (ctx.argtypes[n] for n in names)..., (g[2] for g in guards)...], sizes)
 end
 
+# Whether each computed dimension is one integer, and not the tuple of `size(x)` or a
+# range, which `zeros` takes as well. A local's type is known once all settle.
+_update_sizes_integer(sizes, code, env) =
+    all(st -> _update_expr_type(st.args[2], env) <: Integer, sizes) ||
+    _update_types_settled!(env, code) && all(st -> _update_expr_type(st.args[1], env) <: Integer, sizes)
+
 # What an array of type `T` made inside an enclosing helper's body is also checked
 # against: that body's operands (`guards`), except those the update already passes.
 _update_guards(ctx::_FusedDecomposition, T) = ctx.guards === nothing ? Tuple{Any,Any}[] :
@@ -2450,6 +2471,7 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     code = Any[sizes..., stores]
     preamble === nothing || pushfirst!(code, preamble)
     _update_calls_typed(calls, code, env) || return nothing
+    _update_sizes_integer(sizes, code, env) || return nothing
     preamble === nothing || push!(ctx.stmts, preamble)
     append!(ctx.stmts, sizes)
     tmp = _emit_step!(ctx, op, T, operands...)
@@ -5563,17 +5585,56 @@ end
 @inline _vector_reader(x::Matrix) = Base.ReshapedArray(x, (length(x),), ())
 
 # `permutedims(x)` of a vector, also of bits, gives the vector itself as one row, so
-# it is the `reshape` that Base makes of it. Any other call stays as it is.
-function _nonalloc_row_reshape(prog, call, owners, types)
+# it is the `reshape` that Base makes of it. Any other call stays as it is, and so
+# does one of a name in `unsettled`, which may hold a matrix at another place.
+function _nonalloc_row_reshape(prog, call, owners, types, unsettled)
     Meta.isexpr(call, :call, 2) && call.args[2] isa Symbol &&
+        !(call.args[2] in unsettled) &&
         _nonalloc_callee(first(call.args), prog.ops) === permutedims || return call
     A = _nonalloc_array_type(prog, call.args[2], owners, types)
     A isa DataType && A <: Union{Vector,BitVector} || return call
     Expr(:call, GlobalRef(Base, :reshape), call.args[2], 1, Colon())
 end
 
+# The names whose array may have another type at another place of the program: the
+# assignments reach different kinds of steps, or anything else that differs, also
+# through another name (`u = v`). What a step last gave such a name does not say
+# what it holds.
+function _nonalloc_unsettled(prog, body)
+    held, aliases = Dict{Symbol,Set{Any}}(), Tuple{Symbol,Symbol}[]
+    _index_run_visit(body) do ex
+        ex.head in _BODY_STORES && length(ex.args) == 2 || return
+        lhs, rhs = ex.args
+        j = ex.head === :(=) ? _nonalloc_step_index(rhs, length(prog.ops)) : nothing
+        slot = j === nothing ? nothing : prog.caches[j]
+        for target in (Meta.isexpr(lhs, :tuple) ? lhs.args : (lhs,))
+            name = Meta.isexpr(target, :(::), 2) ? first(target.args) : target
+            name isa Symbol || continue
+            given = get!(Set{Any}, held, name)
+            if ex.head === :(=) && target === lhs && rhs isa Symbol
+                push!(aliases, (name, rhs))
+            else
+                push!(given, target === lhs && slot isa Base.RefValue ?
+                    _nonalloc_slot_value(eltype(slot)) : objectid(ex))
+            end
+        end
+    end
+    changed = true
+    while changed
+        changed = false
+        for (name, source) in aliases
+            # A name the program does not assign is an input.
+            given, more = held[name], get(held, source, (source,))
+            before = length(given)
+            union!(given, more)
+            changed |= length(given) > before
+        end
+    end
+    Set{Symbol}(name for (name, given) in pairs(held) if length(given) > 1)
+end
+
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
-                                reader, outer, operand)
+                                reader, outer, operand, unsettled)
     Meta.isexpr(call, :call) || return call
     f = _nonalloc_callee(first(call.args), prog.ops)
     (f === reshape || f === vec || f === dropdims) || return call
@@ -5596,12 +5657,12 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     slot = owner === nothing ? nothing : prog.caches[owner]
     A = _nonalloc_array_type(prog, parent, owners, types)
     A isa DataType && A <: Union{Array,BitArray} && isconcretetype(A) || return call
-    matrix = f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
+    matrix = !(parent in unsettled) && f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
         (_sweep_broadcasted(reader) ?
             _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) :
             _nonalloc_product_reader(prog, operand, reader, eltype(A), types, definitions, constants))
     matrix || slot isa Base.RefValue || return call
-    if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat}
+    if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat} && !(parent in unsettled)
         _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) &&
             return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
         Meta.isexpr(reader, :call, 5) && last(reader.args) === operand &&
@@ -5676,7 +5737,8 @@ _nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
 # reaches such a loop through its arms.
 function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                             counts = _program_symbol_counts(body; declarations = false),
-                            declared = _nonalloc_typed_locals(body))
+                            declared = _nonalloc_typed_locals(body),
+                            unsettled = _nonalloc_unsettled(prog, body))
     function rewrite(x, reader = nothing, outer = nothing, operand = x)
         if Meta.isexpr(x, :if)
             # The loop rule's choice between a carried step's two buffers.
@@ -5694,9 +5756,9 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             replacement === x && (replacement = Expr(:call, x.args...))
             replacement.args[i] = child
         end
-        call = _nonalloc_row_reshape(prog, replacement, owners, types)
+        call = _nonalloc_row_reshape(prog, replacement, owners, types, unsettled)
         header = _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
-                                        reader, outer, operand)
+                                        reader, outer, operand, unsettled)
         header === call ? replacement : header
     end
     for (i, st) in pairs(body.args)
@@ -5704,17 +5766,17 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             for arm in st.args[2:end]
                 Meta.isexpr(arm, :block) &&
                     _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts,
-                                       declared)
+                                       declared, unsettled)
             end
             continue
         elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
                 _nonalloc_step_loop(prog, st.args[2])
             _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts,
-                               declared)
+                               declared, unsettled)
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
-        name, rhs = st.args[1]::Symbol, _nonalloc_row_reshape(prog, st.args[2], owners, types)
+        name, rhs = st.args[1]::Symbol, _nonalloc_row_reshape(prog, st.args[2], owners, types, unsettled)
         # A named gather, reshape or vec can also be the operand. Its assignment
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
