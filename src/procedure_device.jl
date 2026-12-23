@@ -96,13 +96,13 @@ _makes_arrays(ex) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(e
 # A call that may make an array out of numbers alone, as `(function, arguments...)`
 # for `ProceduresDevice.made`; `nothing` for any other expression. A name decides
 # only that `made` is asked: it gets the function the name has at that place.
-const _MAKES_ARRAYS = (:zeros, :ones, :fill, :vcat, :hcat, :hvcat, :_native_vcat, :_native_hcat, :_native_hvcat,
-                       :_native_broadcast_materialize)
+_may_make_array(name) = name in (:zeros, :ones, :fill, :vcat, :hcat, :hvcat, :_native_vcat, :_native_hcat, :_native_hvcat,
+    :_native_broadcast_materialize, :_plate_similar_output, :_scan_similar_output)
 function _made_call(ex)
     ex isa Expr && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
     ex.head === :vect && return (GlobalRef(Base, :vect), ex.args...)
     ex.head === :ref && _names_number_type(ex.args[1]) && return (GlobalRef(Base, :getindex), ex.args...)
-    ex.head === :call && _last_name(ex.args[1]) in _MAKES_ARRAYS ? Tuple(ex.args) : nothing
+    ex.head === :call && _may_make_array(_last_name(ex.args[1])) ? Tuple(ex.args) : nothing
 end
 _last_name(f) = f isa Symbol ? f : f isa GlobalRef ? f.name :
     Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : nothing
@@ -129,6 +129,14 @@ end
         ProceduresDevice._stored(arena, bc) : _native_broadcast_materialize(bc)
 @inline ProceduresDevice.made(::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) = _native_broadcast_materialize(bc)
+# What a plate or a scan fills. The array that its container and its size come from may
+# be one of no arena, such as the range of `eachindex(x)`.
+@inline ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_plate_similar_output), marker, ::Type{T}, axes::Tuple) where {T} =
+    ProceduresDevice._holds(arena, T) ? ProceduresDevice.allocate(arena, T, map(length, axes)) : f(marker, T, axes)
+@inline ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_scan_similar_output), marker, ::Type{T}) where {T} =
+    ProceduresDevice._holds(arena, T) ? ProceduresDevice.allocate(arena, T, size(marker)) : f(marker, T)
+@inline ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_scan_similar_output), marker, ::Type{T}, n::Int) where {T} =
+    ProceduresDevice._holds(arena, T) ? ProceduresDevice.allocate(arena, T, (n,)) : f(marker, T, n)
 # `[a b; c d]` lists its entries row by row.
 for f in (:hvcat, :_native_hvcat)
     @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), rows::Tuple{Int,Vararg{Int}},
@@ -188,6 +196,13 @@ function _array_locals!(found, ex)
 end
 function _with_arena_locals(ex, types, mod = nothing)
     ex isa Expr && ex.head !== :quote || return ex
+    if ex.head === :call && _program_block(ex.args[1])
+        # A loop in a function of its own, called where it stands: that function gets
+        # the arena as an argument too.
+        f, arguments... = Any[_with_arena_locals(a, types, mod) for a in ex.args]
+        _has_name(f.args[2], _ARENA) || return Expr(:call, f, arguments...)
+        return Expr(:call, Expr(f.head, Expr(:tuple, _ARENA, f.args[1].args...), f.args[2]), _ARENA, arguments...)
+    end
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types, mod) for d in ex.args)...)
     (_sized_comprehension(ex) || _sized_stack(ex)) &&
         return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
@@ -207,6 +222,8 @@ function _with_arena_locals(ex, types, mod = nothing)
     end
     Expr(ex.head, Any[_with_arena_locals(a, types, mod) for a in ex.args]...)
 end
+_program_block(f) = Meta.isexpr(f, (:function, :->), 2) && Meta.isexpr(f.args[1], :tuple)
+_has_name(ex, name) = ex === name || ex isa Expr && !(ex.head in (:quote, :inert)) && any(a -> _has_name(a, name), ex.args)
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
 @inline function _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N}
