@@ -134,6 +134,7 @@ end
     end
 end
 
+@noinline launched_bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @testset "arrays all slots share" begin
     V = Vector{Float64}
     # `x` is only read; `y` is read and then assigned, so each slot needs its own.
@@ -156,6 +157,72 @@ end
     z, w = zeros(3, 2), zeros(3, 2)
     @test launch!(m, fill(-1, 2), (z, w), (Shared(x), [true, false])) == [0, 0]
     @test z == [x x] && w == [x 2x]
+end
+
+# A tape that all slots read, in a tuple that callees make and hand on.
+@testset "a shared array inside a tuple" begin
+    V, M = Vector{Float64}, Matrix{Float64}
+    f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+    pack(tape, n) = (tape, n)
+    after(key) = (key[1], key[2] + 1)
+    draw(key) = key[1][:, key[2]]
+    added(a, b) = a .+ b
+    p = Procedure(:draws; inputs = [:tape => M, :steps => Int], outputs = (:total, :first_of),
+        body = [Call(:total, FunctionCallee(:none, a -> fill!(similar(a, size(a, 1)), 0.0)), :tape), Call(:own, f(pack), (:tape, :steps)),
+            Call(:first_of, f(draw), :own),
+            Repeat(:steps, [Call(:key, f(pack), (:tape, :k)), Call(:later, f(after), :key), Call(:d, f(draw), :later), Call(:total, f(added), (:total, :d))]; index = :k)])
+    tape = [Float64(i * j) for i in 1:3, j in 1:200]
+    entries(x) = last(only(filter(n -> first(n) === Float64, storage_needed(p, x, 5))))
+    # The arena holds vectors of three entries, and never the tape.
+    @test entries(Shared(tape)) <= 18 && entries(tape) >= length(tape)
+    m = prepare_device(p, 3; storage = storage_needed(p, Shared(tape), 5))
+    results = (zeros(3, 3), zeros(3, 3))
+    @test launch!(m, fill(-1, 3), results, (Shared(tape), [5, 1, 2])) == [0, 0, 0]
+    @test all(s -> (results[1][:, s], results[2][:, s]) == Tuple(interpret(p, tape, [5, 1, 2][s])), 1:3)
+end
+
+# Values that stay in the slots' storage from one launch to the next.
+@testset "kept values" begin
+    V, M = Vector{Float64}, Matrix{Float64}
+    f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+    column(x, n) = x .+ n
+    added(a, b) = a .+ b
+    # A table that gets one column, two arrays that trade places, a number and a tuple.
+    p = Procedure(:step; inputs = [:x => V, :y => V, :table => M, :n => Int, :w => Float64, :pair => Tuple{V,Int}],
+        outputs = (:x, :y, :table, :w, :pair, :shown),
+        body = [Call(:c, f(column), (:x, :n)), ReplaceSlice(:table, :table, :n, :c; dimension = 2), Assign((:x, :y), (:y, :x)),
+            Call(:shown, f(added), (:x, :c)), Call(:w, FunctionCallee(:more, +), (:w, :n)), Call(:pair, FunctionCallee(:turned, (t, n) -> (2 .* t[1], n)), (:pair, :n))])
+    slots = 3
+    x, y, t = [i + 10.0s for i in 1:2, s in 1:slots], [-1.0i * s for i in 1:2, s in 1:slots], zeros(2, 4, slots)
+    pairs = ([1.0i * s for i in 1:3, s in 1:slots], fill(7, slots))
+    keep = (; x = x[:, 1], y = y[:, 1], table = t[:, :, 1], w = 0.0, pair = (pairs[1][:, 1], 7))
+    for (form, most) in ((p, 21), (update_in_place(p), 13))
+        first_run = (x[:, 1], y[:, 1], t[:, :, 1], 2, 0.5, (pairs[1][:, 1], 7))
+        storage = storage_needed(form, first_run...; keep = keys(keep))
+        # A table updated in place is not copied at all.
+        @test last(only(filter(n -> first(n) === Float64, storage))) <= most
+        m = prepare_device(form, slots; storage, keep)
+        foreach((n, v) -> keep!(m, n, v), keys(keep), (x, y, t, 0.5, pairs))
+        @test kept(m, :x) == x && kept(m, :table) == t && kept(m, :w) == fill(0.5, slots) && kept(m, :pair) == pairs
+        k, shown, numbers = m.kept, zeros(2, slots), fill(-1, slots)
+        states = Any[(x[:, s], y[:, s], t[:, :, s], 0.5, (pairs[1][:, s], 7)) for s in 1:slots]
+        for n in 1:4
+            @test launch!(m, numbers, (k.x, k.y, k.table, k.w, k.pair, shown), (k.x, k.y, k.table, n, k.w, k.pair)) == zeros(slots)
+            for s in 1:slots
+                e = interpret(form, states[s][1:3]..., n, states[s][4:5]...)
+                states[s] = Tuple(e)[1:5]
+                @test all(((name, value),) -> value isa Tuple ? map(a -> part(a, s), kept(m, name)) == value : part(kept(m, name), s) == value, zip(keys(keep), states[s]))
+                @test shown[:, s] == e.shown
+            end
+        end
+        # The same value for all slots, and what does not fit.
+        keep!(m, :x, Shared([1.0, 2.0])); keep!(m, :w, 3)
+        @test kept(m, :x) == [1.0 1.0 1.0; 2.0 2.0 2.0] && kept(m, :w) == fill(3.0, slots)
+        @test_throws DimensionMismatch keep!(m, :x, x[:, 1:2])
+        @test_throws ArgumentError launch!(m, numbers, (k.x, k.y, k.table, k.w, k.pair, shown), (k.x, k.x, k.table, 1, k.w, k.pair))
+        @test launched_bytes(m, numbers, (k.x, k.y, k.table, k.w, k.pair, shown), (k.x, k.y, k.table, 1, k.w, k.pair)) == 0
+    end
+    @test_throws ProcedureError prepare_device(p, slots; storage = storage_needed(p, x[:, 1], y[:, 1], t[:, :, 1], 2, 0.5, (pairs[1][:, 1], 7)), keep = (; other = 1.0))
 end
 
 @testset "giving storage back" begin
@@ -422,7 +489,10 @@ end
     m = prepare_device(form, slots; storage = storage_needed(form, q[:, 1], p[:, 1], 0.01, 32, 6; externals = (; slope = inside)), externals = (; slope = inside))
     results = blank()
     @test all(iszero, launch!(m, fill(-1, slots), results, (q, p, h, leaves, 6))) && same(results)
-    # The same with the gradients between the kernels.
+    # The same with the gradients between the kernels. A slot holds between two
+    # entries neither the gradient, which is used up, nor what it asked for.
+    held = D.needed_between(cut_at(Subtree.subtree, :slope))
+    @test issubset((:q, :p, :lefts, :sums, :total, :count, :turning), held) && isdisjoint((:g, :slope_argument_1, :left, :before), held)
     d = prepare_device(cut_at(Subtree.subtree, :slope), slots, Subtree.gradient, q[:, 1], p[:, 1], 0.01, 32, 6)
     results, rounds = blank(), Ref(0)
     supply!((values, gradients), (positions,), waiting) = for s in findall(waiting)

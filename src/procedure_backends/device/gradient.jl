@@ -64,7 +64,7 @@ Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
 @inline _constant(x::Number) = x
 @inline _constant(a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
 @inline _constant(a::SharedArray) = a.array
-@inline _constant(a::Wrapped) = _constant(copy(a))
+@inline _constant(a::Wrapped) = _constant(_stored_in(_arena(a), a))
 @inline _constant(x::Several) = _entries((_, y) -> _constant(y), nothing, x)
 # Inside the derivative the constants get the arena of `q`: what the density makes
 # from them and the parameters carries derivatives.

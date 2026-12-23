@@ -120,10 +120,9 @@ end
     inputs = (a[2], xs[:, 2])
     @test all(map(isapprox, values(alone(inputs...)), values(interpret(p, inputs...))))
     @test bytes_of(alone, inputs) == 0
-    extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
     numbers = fill(-1, 3)
     results = map(x -> destination(x, 3), values(interpret(p, a[1], xs[:, 1])))
-    extension.launch_kernel!(m, numbers, results, (a, xs))
+    launch!(KernelAbstractions.CPU(), m, numbers, results, (a, xs))
     @test all(iszero, numbers) && results[5] ≈ [interpret(p, a[s], xs[:, s]).total for s in 1:3]
 end
 
@@ -173,18 +172,17 @@ end
     end
 end
 
-@testset "through KernelAbstractions" begin
+@testset "on a backend of KernelAbstractions that the caller names" begin
     # The kernel over the slots on the CPU: what a GPU runs, with ordinary arrays.
-    extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
-    slots = 5
+    on, slots = KernelAbstractions.CPU(), 5
     target = KernelCallee(spring; want = (:energy, :force))
     p = Procedure(:once; inputs = [:q => V, :k => V], outputs = (:energy, :force), body = [Call((:energy, :force), target, (:q, :k))])
     q, k = [sin(i * s) for i in 1:3, s in 1:slots], [1.0, 4.0, 0.5]
     m = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], k))
     numbers, results = fill(-1, slots), (zeros(slots), zeros(3, slots))
-    extension.launch_kernel!(m, numbers, results, (q, Shared(k)))
+    launch!(on, m, numbers, results, (q, Shared(k)))
     @test all(iszero, numbers) && results[2] ≈ -k .* q && results[1] ≈ vec(sum(k .* q .^ 2; dims = 1)) ./ 2
-    @test_throws DimensionMismatch extension.launch_kernel!(m, numbers, results, (q[:, 1:4], Shared(k)))
+    @test_throws DimensionMismatch launch!(on, m, numbers, results, (q[:, 1:4], Shared(k)))
 end
 
 end
