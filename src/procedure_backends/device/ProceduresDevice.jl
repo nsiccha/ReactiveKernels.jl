@@ -325,7 +325,7 @@ function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple)
         buffers() = map(T -> zeros(T, entries), types)
         number = GC.@preserve numbers begin
             arena = Arena(buffers(), OwnCounters{true}(pointer(numbers), n), 1, 1, buffers())
-            _run_slot!(f, called, arena, map(_ -> Nowhere(), p.outputs), _whole(inputs))
+            _run_slot!(f, called, arena, Tuple(Nowhere() for _ in p.outputs), _whole(inputs))
         end
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE

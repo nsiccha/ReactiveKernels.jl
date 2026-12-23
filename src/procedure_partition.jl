@@ -126,7 +126,10 @@ _not_once(::Nothing, op, label, n) = _partition_lane_error(op.key, label, n)
 
 # The label, where some table holds it.
 struct _PartitionKnownLabel end
-@inline _label_known(label, tables) = any(t -> searchsortedfirst(t[2], label) <= searchsortedlast(t[2], label), tables)
+# One table after another in the code: a loop over the tuple would put it on the heap.
+@inline _label_known(label, ::Tuple{}) = false
+@inline _label_known(label, tables::Tuple) = _in_table(first(tables)[2], label) || _label_known(label, Base.tail(tables))
+@inline _in_table(keys, label) = searchsortedfirst(keys, label) <= searchsortedlast(keys, label)
 (::_PartitionKnownLabel)(label, tables::Vararg{Any,N}) where {N} = _PartitionLabel()(label, tables...)
 _readable_callee(::_PartitionKnownLabel) = :partition_label
 _opname(::_PartitionKnownLabel) = "partition_label"
