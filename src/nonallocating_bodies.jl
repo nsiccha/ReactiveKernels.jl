@@ -825,7 +825,7 @@ function _body_flow!(held::_BodyHeld, flow::_BodyFlow, ex)
         held = _body_flow!(copy(before), flow, ex.args[2])
         _body_join!(held, length(ex.args) == 3 ? _body_flow!(before, flow, ex.args[3]) : before)
     elseif head === :for
-        index, range = ex.args[1].args
+        index, range = ex.args[1].args[1]::Symbol, ex.args[1].args[2]
         held = _body_flow!(held, flow, range)
         # A loop over arrays has one of them as its variable.
         entry = _update_bits_type(get(flow.env, index, Any)) ? _BODY_NOTHING :
@@ -867,7 +867,7 @@ function _body_flow_loop!(held::_BodyHeld, flow::_BodyFlow, condition, variable,
         start = copy(held)
         held = _body_flow!(held, flow, condition)
         done = copy(held)
-        variable === nothing || (held[first(variable)] = last(variable))
+        variable === nothing || (held[first(variable)::Symbol] = last(variable))
         push!(flow.exits, (_BodyHeld(), _BodyHeld()))
         held = _body_flow!(held, flow, body)
         broken, continued = pop!(flow.exits)

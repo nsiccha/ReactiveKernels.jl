@@ -3124,7 +3124,7 @@ function _decompose_scalar_array(ctx::_FusedDecomposition, op, args, types, T,
     BT = _static_type(Base.Broadcast.broadcasted, typeof(op), types...)
     _static_type(Base.Broadcast.materialize, BT) === T || return nothing
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
-              GlobalRef(Base, nameof(op)), args...)
+              GlobalRef(Base, _nameof(op)), args...)
     lazy && return (bc, BT)
     (_emit_step!(ctx, _MaterializeStep(), T, bc), T)
 end
@@ -4474,7 +4474,7 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
             prog.ops[i] = _MaterializeStep()
             prog.caches[i] = _nonalloc_slot(T)
             bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
-                      GlobalRef(Base, nameof(scaled)), callargs...)
+                      GlobalRef(Base, _nameof(scaled)), callargs...)
             return Any[Expr(:(=), lhs, _step_call(i, bc))]
         end
         if r.op isa _KernelSourceOp && !(r.source isa _NoKernelSource)
@@ -5045,7 +5045,7 @@ function _sweep_value_expr(link::_SweepLink, op)
     link.kind === :broadcast && return only(link.args)
     link.kind === :hcat && return Expr(:call, GlobalRef(@__MODULE__, :_SweepHcat), link.args...)
     Expr(:call, GlobalRef(@__MODULE__, :_SweepScan),
-         GlobalRef(Base, nameof(_rk_accumulate_op(op.f))), only(link.args))
+         GlobalRef(Base, _nameof(_rk_accumulate_op(op.f))), only(link.args))
 end
 
 # A sweep can reorder scalar calls, repeat one along a singleton axis, or
@@ -5618,7 +5618,8 @@ end
 # through another name (`u = v`). What a step last gave such a name does not say
 # what it holds.
 function _nonalloc_unsettled(prog, body)
-    held, aliases = Dict{Symbol,Set{Any}}(), Tuple{Symbol,Symbol}[]
+    held, aliases = Dict{Symbol,Vector{Any}}(), Tuple{Symbol,Symbol}[]
+    note!(given, @nospecialize(x)) = _identical_in(x, given) || push!(given, x)
     _index_run_visit(body) do ex
         ex.head in _BODY_STORES && length(ex.args) == 2 || return
         lhs, rhs = ex.args
@@ -5627,12 +5628,12 @@ function _nonalloc_unsettled(prog, body)
         for target in (Meta.isexpr(lhs, :tuple) ? lhs.args : (lhs,))
             name = Meta.isexpr(target, :(::), 2) ? first(target.args) : target
             name isa Symbol || continue
-            given = get!(Set{Any}, held, name)
+            given = get!(Vector{Any}, held, name)
             if ex.head === :(=) && target === lhs && rhs isa Symbol
                 push!(aliases, (name, rhs))
             else
-                push!(given, target === lhs && slot isa Base.RefValue ?
-                    _nonalloc_slot_value(eltype(slot)) : objectid(ex))
+                note!(given, target === lhs && slot isa Base.RefValue ?
+                    _nonalloc_slot_value(eltype(slot)) : ex)
             end
         end
     end
@@ -5641,9 +5642,8 @@ function _nonalloc_unsettled(prog, body)
         changed = false
         for (name, source) in aliases
             # A name the program does not assign is an input.
-            given, more = held[name], get(held, source, (source,))
-            before = length(given)
-            union!(given, more)
+            given, before = held[name], length(held[name])
+            foreach(x -> note!(given, x), haskey(held, source) ? held[source] : Any[source])
             changed |= length(given) > before
         end
     end

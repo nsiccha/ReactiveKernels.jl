@@ -410,7 +410,7 @@ const _PR_DIFFRULE_MODULES = (:Base, :SpecialFunctions, :LogExpFunctions, :NaNMa
 # The module symbol and name DiffRules registers `f` under, if any.
 function _pr_diffrule_key(f, nargs::Int)
     f isa Function || return nothing
-    name = nameof(f)
+    name = _nameof(f)
     for M in _PR_DIFFRULE_MODULES
         mod = M === :Base ? Base : _pr_loaded_module(M)
         mod === nothing && continue
@@ -4387,7 +4387,7 @@ function _pr_recorded_signature(record::_PRPlateRecord, calls, slots, views, ker
                 push!(operands, schedules === nothing ? kernel.callables :
                                 (kernel.callables..., schedules))
             elseif arg isa Symbol
-                i = findfirst(isequal(arg), record.calls[k])
+                i = findfirst(c -> c === arg, record.calls[k])
                 i === nothing && return nothing
                 operand = _pr_finished_operand(seen[i], views)
                 operand === nothing && return nothing

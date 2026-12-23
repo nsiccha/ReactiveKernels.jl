@@ -982,7 +982,7 @@ Base.@nospecializeinfer function _ad_na_write_targets(node::Expr, @nospecialize(
         f = first(node.args)
         name = f isa Symbol ? f : f isa GlobalRef ? f.name :
             (slot = _callable_slot(f); slot !== nothing && 1 <= slot <= length(ops) &&
-             ops[slot] isa Function ? nameof(ops[slot]) : nothing)
+             ops[slot] isa Function ? _nameof(ops[slot]) : nothing)
         return name isa Symbol && endswith(String(name), "!") ? node.args[2:end] : Any[]
     elseif node.head in (:(=), :.=, :+=, :-=, :*=, :/=) && length(node.args) == 2
         lhs = node.args[1]
