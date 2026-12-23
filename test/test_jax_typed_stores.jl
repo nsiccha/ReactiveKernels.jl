@@ -103,7 +103,11 @@ end
 @kernel jax_collect_groups(s::Float64, groups::Vector{Vector{Vector{Float64}}}) = begin
     sums = plate(groups, Ref(s)) do rows, scale
         copied = collect(rows)
-        scale * (sum(copied[1]) + 10 * sum(copied[end]) + 100 * length(copied))
+        written = let c = collect(rows)
+            c[1] = scale .* c[1]
+            sum(c[1]) + length(c)
+        end
+        scale * (sum(copied[1]) + 10 * sum(copied[end]) + 100 * length(copied)) + written
     end
     total = sum(sums)
     return total

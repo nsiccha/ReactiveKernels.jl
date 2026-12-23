@@ -143,6 +143,19 @@ end
         a
     end
 end
+@kernel through_a_local_function(x::V) = begin
+    y = let a = zeros(length(x), 2), column = k -> view(a, :, k)
+        column(1) .= x
+        a
+    end
+end
+const SHARED = zeros(2, 2)
+@kernel through_a_constant(x::V) = begin
+    y = let
+        view(SHARED, :, 1) .= x
+        SHARED .+ x
+    end
+end
 @kernel through_a_field(x::V) = begin
     y = let r = (; x = copy(x))
         r.x .+= 1
@@ -229,6 +242,8 @@ const CASES = [in_a_loop => [(X, n) for n in (0, 1, 3)], in_a_branch => [(X, n) 
             ("the same in a tuple", beside_a_name_in_a_tuple, "an `ntuple` lambda mutating its caller"),
             ("a view", through_a_view, "writes into the value of an expression"),
             ("a reshape", through_a_reshape, "writes into the value of an expression"),
+            ("a local function", through_a_local_function, "writes into the value of an expression"),
+            ("a constant", through_a_constant, "writes into the value of an expression"),
             ("a field", through_a_field, "writes into the value of an expression"))
         @test occursin(message, refusal(spec))
     end

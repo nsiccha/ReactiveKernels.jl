@@ -118,7 +118,12 @@ are recorded in the git history only.
   vector of vectors, `fill_in!(rows[1], x)`.
 - Not fixed yet: `jax_source` loses a store through a second name of an array,
   `v = view(a, :, 1); v .= x` or `b = a; b .+= 1`, without an error when `a` is
-  read afterwards.
+  read afterwards. So does `@views f!(a[:, 1], x)` where `f!` writes its
+  argument.
+- Not fixed yet: in `jax_source`, in a plate over rows of different lengths, a
+  row of one entry that is broadcast after a running sum or a store,
+  `sum(cumsum(r) .+ o)`, gives wrong numbers without an error. So does a store
+  that replaces a row by one of another length.
 - **Fixed, wrong results:** in `jax_source`, a store at positions that are data,
   `a[lo[g]:hi[g]] .= x` or `a[rows[g]] .= x`, wrote one entry when there were no
   positions. With fewer positions than another row has, it could write a value

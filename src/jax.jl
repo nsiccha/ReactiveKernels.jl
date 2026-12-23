@@ -1542,7 +1542,8 @@ function _jax_fresh_array(ctx::_JaxContext, ex)
                 :typed_hcat) && return true
     ex.head === :. && return Meta.isexpr(ex.args[2], :tuple)
     if ex.head === :ref
-        any(_jax_written_slice, ex.args[2:end]) && return true
+        any(i -> _jax_written_slice(i) || i isa Symbol && haskey(ctx.locals, i) &&
+                 _jax_is_array(ctx.locals[i].T), ex.args[2:end]) && return true
         x = ex.args[1] isa Symbol ? get(ctx.locals, ex.args[1], nothing) : nothing
         x === nothing && return !_jax_names_array(ctx, ex.args[1])
         return _jax_eltype(x.T) isa Type && _jax_eltype(x.T) <: Number
@@ -1550,19 +1551,30 @@ function _jax_fresh_array(ctx::_JaxContext, ex)
     ex.head === :call || return false
     f, arguments = ex.args[1], ex.args[2:end]
     f isa Symbol && startswith(String(f), ".") && return true
-    any(a -> _jax_names_array(ctx, a), arguments) || return true
+    # A local function may return a view of an array it closes over.
     f isa Symbol && _jax_has_local(ctx, f) && return false
+    any(a -> _jax_names_array(ctx, a), arguments) || return true
     f isa Union{Symbol,GlobalRef,QuoteNode} || Meta.isexpr(f, (:., :curly)) || return false
     f = _jax_resolve(ctx, f)
     f isa Type && return f <: Array
     any(g -> g === f, (zeros, ones, fill, similar, copy, deepcopy, collect, zero, vcat, hcat)) ||
         length(arguments) > 1 && any(g -> g === f, (+, -, *, /))
 end
-# Whether `ex` hands on a local that is no number; its length and size are.
-_jax_names_array(ctx::_JaxContext, ex) = ex isa Symbol ?
-    haskey(ctx.locals, ex) && !(ctx.locals[ex].T isa Type && ctx.locals[ex].T <: Number) :
+# Whether `ex` hands on a local that is no number, or an array the kernel
+# captured or its module holds; a length and a size are numbers.
+function _jax_names_array(ctx::_JaxContext, ex)
+    if ex isa Symbol && haskey(ctx.locals, ex)
+        T = ctx.locals[ex].T
+        return !(T isa Type && T <: Number)
+    elseif ex isa Union{Symbol,GlobalRef}
+        known = ex isa GlobalRef ? isdefined(ex.mod, ex.name) :
+            ctx.captures isa NamedTuple && haskey(ctx.captures, ex) ||
+            isdefined(ctx.source_module, ex)
+        return known && _jax_resolve(ctx, ex) isa Union{AbstractArray,Tuple,NamedTuple,Module}
+    end
     ex isa Expr && !(ex.head === :call && ex.args[1] in (:length, :size, :ndims)) &&
         any(a -> _jax_names_array(ctx, a), ex.args)
+end
 
 # Source assignments and lowered materialize! calls have the same store
 # semantics. The caller owns the binding that subsequent reads should see.
@@ -1676,7 +1688,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
         update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
         _jax_emit!(ctx, name * " = " * _jax_empty_axis_write(ctx, target, indexed, update))
         ctx.locals[lhs.args[1]] = _PyVal(name, target.T, false, target.extent, target.limit,
-                                         target.padded)
+                                         target.padded, nothing, target.field_extents)
         return
     end
     if _jax_property_destructuring(lhs)
@@ -10068,7 +10080,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
     # An adjoint vector collects to its matrix of one row.
     _jax_adjoint_vector(x.T) && return _jax_row_matrix(x)
     # The copy has the lengths `x` has, of a row, of a group's rows or of
-    # records. It shares no memory, so what marks an alias is not its own.
+    # records. It is a new array, so the mark of a view is not its own.
     _PyVal(x.code, Array{eltype(x.T),ndims(x.T)}, false, x.extent, x.limit, x.padded,
            _jax_row_metadata(x) ? nothing : x.origin, x.field_extents)
 end
