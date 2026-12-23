@@ -380,10 +380,8 @@ end
 _buffer_shapes(x, h::UInt) = hash(h)
 _buffer_shapes(x::AbstractArray, h::UInt) = hash(size(x), h)
 _buffer_shapes(x::LinearAlgebra.Cholesky, h::UInt) = hash(size(x), h)
-_buffer_shapes(x::ReactiveKernels._KeptGradient, h::UInt) =
-    isdefined(x, :args) ? hash(ReactiveKernels._ad_shape(x.args), h) : hash(h)
-_buffer_shapes(x::ReactiveKernels._KeptKernel, h::UInt) =
-    _buffer_shapes(getfield(x.kernel, :caches), h)
+# A kernel or a gradient called in a loop keeps an entry for each set of sizes.
+_buffer_shapes(x::ReactiveKernels._KeptSizes, h::UInt) = hash(h)
 function _buffer_shapes(cache::_NestedPlateCache{W}, h::UInt) where {W}
     h = hash(size(cache.result), h)
     if W isa Int
@@ -679,7 +677,7 @@ end
 # makes the plain call: what a slot keeps belongs to the primal program.
 @inline function cache_apply!(slot::Base.RefValue{Union{Nothing,K}},
         op::ReactiveKernels._KeptGradientStep,
-        args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptGradient,N}
+        args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N}
     ReactiveKernels.EnzymeCore.within_autodiff() && return op(args...)
     kept = slot[]
     if kept === nothing
@@ -692,14 +690,14 @@ end
 # A kernel called in a loop runs a program of its own, with its own slots.
 @inline function cache_apply!(slot::Base.RefValue{Union{Nothing,K}},
         op::ReactiveKernels._KeptKernelStep,
-        args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptKernel,N}
+        args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N}
     ReactiveKernels.EnzymeCore.within_autodiff() && return op(args...)
     kept = slot[]
     if kept === nothing
-        kept = K(ReactiveKernels._ad_na_private_primal(op.kernel))
+        kept = K()
         slot[] = kept
     end
-    ReactiveKernels._kept_kernel!(kept, args)
+    ReactiveKernels._kept_kernel!(kept, op, args)
 end
 
 @inline _keeps_buffers(cache, result) = cache === result
@@ -737,9 +735,9 @@ end
     result
 end
 @inline cache_fill!(::Base.RefValue{Union{Nothing,K}}, op::ReactiveKernels._KeptGradientStep,
-                    args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptGradient,N} = op(args...)
+                    args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N} = op(args...)
 @inline cache_fill!(::Base.RefValue{Union{Nothing,K}}, op::ReactiveKernels._KeptKernelStep,
-                    args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptKernel,N} = op(args...)
+                    args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N} = op(args...)
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
                              op::ReactiveKernels._AccumulateStep, x)
     m, n = map(length, axes(x))
@@ -937,6 +935,16 @@ end
     copyto!(cache, A)
 end
 
+# A step of a loop whose arrays have other lengths in every pass
+# (`ReactiveKernels._ResizedStep`).
+@inline function MutatingFunctions.apply!!(cache::Vector, op::ReactiveKernels._ResizedStep,
+                                           args::Vararg{Any,N}) where {N}
+    n = ReactiveKernels._step_length(op.step, args...)
+    length(cache) == n || n < 0 || ReactiveKernels._replicated_aliases(cache, args) ||
+        ReactiveKernels._resize_buffer!(cache, n)
+    MutatingFunctions.apply!!(cache, op.step, args...)
+end
+
 # A plate's output array inside a loop (`ReactiveKernels._PlateOutputStep`):
 # `similar` gives no contents and the plate writes every cell, so a buffer of
 # the same size stands in for a fresh one. The loop rule offers a buffer only
@@ -991,7 +999,8 @@ end
     instantiated = Base.Broadcast.instantiate(bc)
     if Base.axes(cache) == Base.axes(instantiated) &&
        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
-       eltype(cache)
+       eltype(cache) &&
+       !ReactiveKernels._broadcast_reads_whole(cache, bc)
         ReactiveKernels._direct_broadcast(cache, instantiated) &&
             return ReactiveKernels._materialize_direct!(cache, instantiated)
         return Base.Broadcast.materialize!(cache, instantiated)

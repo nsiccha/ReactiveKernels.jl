@@ -68,6 +68,8 @@ repeated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
 repeated(parts_of, x)
 ```
 
+A loop follows its names in the order it runs. A name that is assigned again keeps no buffer from being used again, `local` names and loop variables such as `(i, x)` of `for (i, x) in enumerate(xs)` count as Julia counts them, and an array that a later pass still reads is a new one. The rows of a loop may have different lengths: a vector that a dotted call, a slice, a product, `zeros`, `copy` or a comprehension makes takes the length it needs in the memory of the longest one. A matrix that changes its size from pass to pass is made anew, and so is the result of `vcat`. If the loop's last array is the result and a later pass reads an input that may be an earlier result, the program returns a copy of it.
+
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
 With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation visits each scan in column order. A scan that feeds another directly can run one column ahead and reuse two buffer columns. Gradient terms keep their order, but a plate cell first totals its terms for a shared scalar.

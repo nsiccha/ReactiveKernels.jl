@@ -125,6 +125,8 @@ bytes(f, args...) = (f(args...); f(args...); @allocated f(args...))
 @assert kept(points, anchor, 0.5) ≈ prepare(settle; want=:settled)(points, anchor, 0.5)
 ```
 
+The rows of a loop may have different lengths. The program then keeps one prepared gradient for each set of array sizes, for up to 64 of them. The first sizes have one from the first call on. Preparing for others costs as much as hundreds of plain calls, so they have it after 256 calls and allocate until then. Calls of a loop over more than 64 sets of sizes allocate for the sets that found no room.
+
 A kernel called in a loop or a comprehension keeps its storage in the same way, and so does a list of records, `[(; value, slope) for …]`, with the arrays of its entries. The derivative stays the backend's. Three calls stay as they are and allocate: one with a backend other than reverse-mode Enzyme, one in a program that is itself differentiated, and one whose earlier derivative the loop still reads.
 
 ## Functions that bring their own slope

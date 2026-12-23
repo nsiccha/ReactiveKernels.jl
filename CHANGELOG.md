@@ -22,6 +22,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.274
+
+- **Fixed, wrong results:** four kinds of programs of `prepare_nonallocating` gave other
+  numbers than `prepare`.
+  - In `for i in a, j in b`, a body that assigns `i` changed it for the next `j`
+    as well.
+  - In `for x in y`, a body that assigns `y` could write over the array the loop
+    still ran over.
+  - A broadcast that reads a whole array, as `f.(q, Ref(q))` or `sum.(rows)`, could
+    write over that array when it was the result of the last call.
+  - `copy(q)` of an array of integers could write over another input of integers that
+    was the result of the last call.
+- In a program of `prepare_nonallocating`, a loop that assigns a name more than
+  once keeps the storage of every array it can no longer read. Before, `x = A * x`
+  after `x = points[:, k]`, or one name for the results of two kernel calls,
+  allocated in every pass.
+- A loop whose last array is the result, as in `x = x .- rate .* slope` followed by
+  `x`, also keeps its storage. If a later pass reads an input that may be an earlier
+  result, the program copies the array once at the end.
+- Such a loop may declare names `local` and take tuples apart, as in
+  `for (i, x) in enumerate(xs)`. Before, either one made the whole block allocate.
+- A loop over rows of different lengths keeps more storage. A gradient or a kernel
+  called there has its own for each of up to 64 sets of array sizes. A gradient has
+  it for the first sizes at once and for others after 256 calls, which need not
+  follow each other any more. A vector made there by a dotted call, a slice, a
+  product, `zeros`, `copy` or a comprehension changes its length in place. Matrices
+  of changing size and `vcat` still allocate.
+
 ## 0.2.273
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to

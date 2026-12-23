@@ -1324,13 +1324,19 @@ end
 
 # Only the primal uses the appended sweeps.
 # Seed and copy just the original steps for differentiation.
-_ad_na_ordered(k::NonAllocatingKernel) = k
+_ad_na_ordered(k::NonAllocatingKernel) = _ad_na_unresized(k)
 function _ad_na_ordered(k::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where
         {F<:_SweptBody,K,O,C,A,IN,OUT,S}
     n = k.f.steps
-    _nonallocating_kernel(S, k.f.ordered, k.constants,
+    _ad_na_unresized(_nonallocating_kernel(S, k.f.ordered, k.constants,
         _ad_na_step_prefix(k.callables, n), _ad_na_step_prefix(k.caches, n),
-        k.cache_apply, k.inputs, k.outputs, k.plan, k.f.ordered_ast)
+        k.cache_apply, k.inputs, k.outputs, k.plan, k.f.ordered_ast))
+end
+# A buffer that changes its length has a derivative of another length.
+function _ad_na_unresized(k::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where {F,K,O,C,A,IN,OUT,S}
+    any(T -> T <: _ResizedStep, fieldtypes(O)) || return k
+    _nonallocating_kernel(S, k.f, k.constants, _unresized(k.callables), k.caches,
+        k.cache_apply, k.inputs, k.outputs, k.plan, k.ast)
 end
 
 # A plate whose cells return arrays keeps its cell kernel in its slot (the

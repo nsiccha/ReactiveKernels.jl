@@ -885,6 +885,23 @@ broadcast over sweep values. Called, it fills a fresh matrix.
 struct _SweepStep end
 (::_SweepStep)(x) = _sweep!(Matrix{_sweep_eltype(x)}(undef, map(length, axes(x))...), x)
 
+# Whether the cells of a broadcast read a whole array, as `f.(x, Ref(q))`, a list
+# of arrays or a function that captured one do, and that array is the destination
+# `cache`. Julia copies an operand that shares memory with the destination, but
+# does not look into these.
+_broadcast_holds_array(::Type{<:Base.Broadcast.Broadcasted{<:Any,<:Any,F,A}}) where {F,A} =
+    _broadcast_holds_array(F) || !(A isa DataType) || any(_broadcast_holds_array, fieldtypes(A))
+_broadcast_holds_array(T) = T <: Union{AbstractArray,Base.RefValue} ? !isbitstype(eltype(T)) :
+    !isbitstype(T) && !(T <: Type)
+@generated function _broadcast_reads_whole(cache, bc::Base.Broadcast.Broadcasted{S,X,F,A}) where {S,X,F,A}
+    reads = Any[:(_broadcast_reads_whole(cache, bc.args[$i]))
+                for (i, T) in enumerate(fieldtypes(A)) if _broadcast_holds_array(T)]
+    _broadcast_holds_array(F) && push!(reads, :(_replicated_alias(cache, bc.f)))
+    foldr((a, b) -> :($a || $b), reads; init = false)
+end
+_broadcast_reads_whole(cache, x::Base.RefValue) = isassigned(x) && _replicated_alias(cache, x[])
+_broadcast_reads_whole(cache, x) = _replicated_alias(cache, x)
+
 # The extra operands are live during the stores that follow the copy. They
 # let the destination driver protect a previous result passed back as a view.
 struct _CopyForUpdate end
@@ -2255,7 +2272,7 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
             return nothing
         which(copy, Tuple{T}) === which(copy, Tuple{Array}) || return nothing
         others = filter(n -> n !== array, names)
-        guards = _update_guards(ctx)
+        guards = _update_guards(ctx, T)
         return (_CopyForUpdate(), T,
                 Any[ctx.argmap[array], (ctx.argmap[n] for n in others)..., (g[1] for g in guards)...],
                 Any[T, (ctx.argtypes[n] for n in others)..., (g[2] for g in guards)...], Any[])
@@ -2296,16 +2313,16 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
     end
     T = Array{Float64,length(dims)}
     _static_type(f, types...) === T || return nothing
-    guards = _update_guards(ctx)
+    guards = _update_guards(ctx, T)
     (_FillForUpdate(init, Val(length(dims))), T,
      Any[operands..., (ctx.argmap[n] for n in names)..., (g[1] for g in guards)...],
      Any[argtypes..., (ctx.argtypes[n] for n in names)..., (g[2] for g in guards)...], sizes)
 end
 
-# What an array made inside an enclosing helper's body is also checked against:
-# that body's operands (`guards`), except those the update already passes.
-_update_guards(ctx::_FusedDecomposition) = ctx.guards === nothing ? Tuple{Any,Any}[] :
-    filter(g -> !any(operand -> operand === g[1], values(ctx.argmap)), ctx.guards)
+# What an array of type `T` made inside an enclosing helper's body is also checked
+# against: that body's operands (`guards`), except those the update already passes.
+_update_guards(ctx::_FusedDecomposition, T) = ctx.guards === nothing ? Tuple{Any,Any}[] :
+    filter(g -> !any(operand -> operand === g[1], values(ctx.argmap)), _body_guards(ctx.guards, T))
 
 # The stores of a helper whose early returns `@traceable` moved into its
 # branches (`_traceable_tail_body`), so that its body ends in an `if` each path
@@ -4006,7 +4023,7 @@ function _nonalloc_number_stores(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any
     ex isa Expr || return true
     if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && Meta.isexpr(ex.args[1], :ref)
         reached = _symbol_get(origins, first(ex.args[1].args), ())
-        !isempty(reached) && all(j -> j isa Int && ops[j] isa _CollectStep, reached) ||
+        !isempty(reached) && all(j -> j isa Int && _unresized(ops[j]) isa _CollectStep, reached) ||
             return false
     end
     all(arg -> _nonalloc_number_stores(origins, ops, arg), ex.args)
@@ -5445,7 +5462,7 @@ function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, 
     end
     if _sweep_broadcasted(reader)
         j = _nonalloc_step_index(outer, length(prog.ops))
-        j !== nothing && prog.ops[j] isa _MaterializeStep || return false
+        j !== nothing && _unresized(prog.ops[j]) isa _MaterializeStep || return false
         gather && !(_nonalloc_callee(reader.args[2], prog.ops) isa _NativeBroadcastArithmetic) &&
             return false
         F, isentries = gather ? (_NativeBroadcastArithmetic, _nonalloc_linear_type) :
@@ -5472,7 +5489,7 @@ end
 
 function _nonalloc_product_step(prog, ex)
     j = _nonalloc_step_index(ex, length(prog.ops))
-    j !== nothing && prog.ops[j] === _MatMulStep()
+    j !== nothing && _unresized(prog.ops[j]) === _MatMulStep()
 end
 
 function _nonalloc_concatenate_step(prog, ex)
@@ -5658,7 +5675,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
         step = _nonalloc_step_index(rhs, length(prog.ops))
-        gather = step !== nothing && prog.ops[step] === _GatherStep() && !haskey(declared, name) &&
+        gather = step !== nothing && _unresized(prog.ops[step]) === _GatherStep() && !haskey(declared, name) &&
             length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
             get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
             get(types, rhs.args[5], Any) === Vector{Int}
