@@ -55,6 +55,13 @@ _module_named(x, mod) = nothing
 _calls_fill(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _names_fill(ex.args[1], mod) || any(a -> _calls_fill(a, mod), ex.args))
 
+# `fs[k](x)`, which may call one function of several (`ProceduresDevice.called_at`).
+# `end` and `begin` have a meaning only inside the brackets: such a call stays as it is.
+_call_at(ex) = Meta.isexpr(ex, :call) && Meta.isexpr(ex.args[1], :ref, 2) && !_counts_from_an_end(ex.args[1].args[2]) &&
+    !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args)
+_counts_from_an_end(ex) = ex === :end || ex === :begin || Meta.isexpr(ex, :call) && any(_counts_from_an_end, ex.args)
+_calls_one_of(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (_call_at(ex) || any(_calls_one_of, ex.args))
+
 # An expression of a kernel that has a function of its own, with the arrays it
 # makes in the arena. Others stay as they are.
 struct _InArena{F}
@@ -67,7 +74,7 @@ end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
-    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod)) || return f
+    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)) || return f
     names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
     source = _with_arena_locals(source, Dict{Symbol,DataType}(), recipe.op.mod)
     captures = _source_captures(record)
@@ -81,7 +88,9 @@ end
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
     Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
-_makes_arrays(ex) = _sized_comprehension(ex) || _made_call(ex) !== nothing ||
+_sized_stack(ex) = Meta.isexpr(ex, :call, 2) && _last_name(ex.args[1]) === :stack && Meta.isexpr(ex.args[2], :generator) &&
+    all(s -> Meta.isexpr(s, :(=)), ex.args[2].args[2:end])
+_makes_arrays(ex) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex) !== nothing ||
     ex isa Expr && !(ex.head in (:quote, :inert)) && any(_makes_arrays, ex.args)
 
 # A call that may make an array out of numbers alone, as `(function, arguments...)`
@@ -180,10 +189,12 @@ end
 function _with_arena_locals(ex, types, mod = nothing)
     ex isa Expr && ex.head !== :quote || return ex
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types, mod) for d in ex.args)...)
-    _sized_comprehension(ex) &&
-        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
+    (_sized_comprehension(ex) || _sized_stack(ex)) &&
+        return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
     ex.head === :call && _names_fill(ex.args[1], mod) &&
         return Expr(:call, GlobalRef(ProceduresDevice, :called), _ARENA, ex.args[1], (_with_arena_locals(a, types, mod) for a in ex.args[2:end])...)
+    _call_at(ex) &&
+        return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, (_with_arena_locals(a, types, mod) for a in (ex.args[1].args..., ex.args[2:end]...))...)
     made = _made_call(ex)
     made === nothing ||
         return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, (_with_arena_locals(a, types, mod) for a in made)...)
