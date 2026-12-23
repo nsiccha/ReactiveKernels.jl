@@ -18,7 +18,14 @@ defer!(ctx, result, f, args) =
 know!(ctx, formal, value) = (ctx.values[mapped(formal, false)] = value; formal)
 
 function known(ctx, x::Term)
+    if x.element === Float64
+        # Real data that the caller fixed, or a literal of the source.
+        value = get(ctx.values, mapped(x, false), nothing)
+        value isa Union{Float64,Vector{Float64}} && return value
+        return something(literal_value(ctx, x), missing)
+    end
     x.element === Int || x.element === Bool || return missing
+    x.element === Bool && x.code in ("true", "false") && return x.code == "true"
     x.bounds !== nothing && first(x.bounds) == last(x.bounds) && return first(x.bounds)
     key = mapped(x, false)
     value = get(ctx.values, key, nothing)
@@ -54,15 +61,16 @@ divide_lane(a, b) = a === missing || b === missing || b == 0 || (b == -1 && a ==
 
 # A real that is never a negative number, for every value of the inputs. It can
 # be NaN or infinite: then the calculation failed, or left the range of reals.
-# Real inputs are arguments of the target, so only operations settle this.
+# A real input is an argument of the target, so only an operation or the caller
+# settles this.
 struct NeverNegative end
 function never_negative(ctx, x)
     x isa Term || return false
     x.element === Int && return x.bounds !== nothing && first(x.bounds) >= 0
     x.element === Float64 || return false
     get(ctx.values, mapped(x, false), nothing) === NeverNegative() && return true
-    value = literal_value(ctx, x)
-    value !== nothing && value >= 0
+    value = known(ctx, x)
+    value !== missing && all(v -> v >= 0 || !isfinite(v), value)
 end
 function keeps_nonnegative(ctx, f, args)
     any(g -> g === f, (exp, RK._native_exp, abs, abs2, sqrt)) && return true
@@ -71,10 +79,14 @@ function keeps_nonnegative(ctx, f, args)
     any(g -> g === f, (+, *, RK._native_mul, /, inv, min, max, float)) &&
         all(x -> never_negative(ctx, x), args)
 end
-nonnegative!(ctx, y) =
-    (y isa Term && y.element === Float64 && (ctx.values[mapped(y, false)] = NeverNegative()); y)
-# What a function may know of its argument: `known` for an integer or a flag.
-fact(ctx, x) = x isa Term && x.element === Float64 && never_negative(ctx, x) ? NeverNegative() : known(ctx, x)
+# A known value says more than its sign, so keep it.
+nonnegative!(ctx, y) = y isa Term && y.element === Float64 && known(ctx, y) === missing ?
+    know!(ctx, y, NeverNegative()) : y
+# What a function may know of its argument.
+function fact(ctx, x)
+    value = known(ctx, x)
+    value === missing && x.element === Float64 && never_negative(ctx, x) ? NeverNegative() : value
+end
 
 # Whether x is computed from array sizes alone, for every binding.
 function is_size(ctx, x)

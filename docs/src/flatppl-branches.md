@@ -80,6 +80,31 @@ and flags decide it. A check that fails stops the translation, and one that
 holds leaves no text. RK refuses a check that reads a real, because the target
 could not raise the error.
 
+A real input that is data can be named in `fixed`. RK then settles the checks
+that read it, and the text belongs to that value.
+
+Distribution parameters computed from the trial point have a check of their
+own. Where the value is NaN, negative infinity or a forbidden zero, Julia
+throws a `DistributionParameterFailure` and a sampler rejects the point. The
+target answers NaN there. Any other negative value stops Julia with a
+`DomainError`, so RK translates this check only if the source shows that the
+value is never a negative number. It follows `exp`, `abs`, `sqrt` and squares
+through sums, products, quotients and selections of such values. Name a real
+input in `nonnegative` if you guarantee it, for example for a scale parameter.
+
+```@example flatppl_branches
+using ReactiveKernelsDistributionKernels.DistributionKernelSources:
+    _checked_distribution_parameter, _checked_trial_distribution_parameter
+@kernel shapes(a, b) = begin
+    w = exp(a)
+    alpha = _checked_trial_distribution_parameter(w / (1.0 + w), false)
+    beta = _checked_distribution_parameter(b, false)
+    total = alpha + beta
+end
+shapes_src = ReactiveKernels.flatppl_source(shapes, (a=0.3, b=2.0); want=:total, fixed=(:b,))
+print(shapes_src)
+```
+
 A helper can also choose by the types of its arguments, as in
 `a isa Number ? a .* r : r .- sum(a)`. The bound inputs fix the types, so only
 the arm that Julia takes appears in the text.

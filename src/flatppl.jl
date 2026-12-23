@@ -1877,7 +1877,7 @@ function bind_inputs(plan, inputs)
     have, bound, checks
 end
 
-function emit(plan::RK.Plan, inputs, name)
+function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
     occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
     length(plan.want) == 1 || unsupported("expected one output")
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
@@ -1886,6 +1886,9 @@ function emit(plan::RK.Plan, inputs, name)
            offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}(),
            emitted=Dict{Symbol,String}(), layouts=IdDict{Term,CellLayout}())
     have, bound, checks = bind_inputs(plan, inputs)
+    for name in (fixed..., nonnegative...)
+        any(v -> v.name === name, plan.have) || unsupported("$name is not an input")
+    end
     has_text(x) = !(x isa Function || is_constant(x))
     names = Symbol[v.name for v in have if has_text(inputs[v.name])]
     params = map(have) do v
@@ -1894,6 +1897,15 @@ function emit(plan::RK.Plan, inputs, name)
         x isa Vector{Int} && (ctx.indices[param] = x)
         x isa Union{Bool,Vector{Bool},BitVector} && know!(ctx, param, x)
         x isa Vector{Vector{Float64}} && (ctx.lengths[param] = length.(x))
+        real = x isa Union{Float64,Vector{Float64}}
+        if v.name in nonnegative
+            real && all(>=(0), x) || unsupported("$(v.name) is not a real input that is never negative")
+            nonnegative!(ctx, param)
+        end
+        if v.name in fixed && !(x isa Union{Int,Bool,AbstractVector{Bool},Vector{Int}})
+            real || unsupported("$(v.name) is not a real number or vector, so it cannot be fixed")
+            know!(ctx, param, x)
+        end
         param
     end
     result = only(body!(ctx, plan, params; inputs=bound, have, checks))
@@ -1928,8 +1940,9 @@ end # module _FlatPPL
 using ._FlatPPL: _flatppl_function_call, _flatppl_elementwise
 
 """
-    ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel)
-    ReactiveKernels.flatppl_source(plan::Plan, inputs; name=:kernel)
+    ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel,
+                                   fixed=(), nonnegative=())
+    ReactiveKernels.flatppl_source(plan::Plan, inputs; name=:kernel, fixed=(), nonnegative=())
 
 Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
@@ -2025,16 +2038,21 @@ A helper that branches on `isa`, `typeof` or `<:` keeps only the arm that
 the types of the bound inputs select.
 A check that throws holds or fails during translation if bound integers and
 flags decide it. A check that reads a real is refused, because FlatPPL has no
-exceptions.
+exceptions. List a real input in `fixed` when its value is data. Checks then
+read that value, and the text belongs to it. A parameter check of
+DistributionKernels that makes a sampler reject the trial point answers NaN
+instead. RK must see that the parameter is never a negative number, as with
+`exp(x)`, since Julia stops with an error there. List a real input in
+`nonnegative` if the caller guarantees this for it.
 Supply valid arguments on the selected path. Guarded array reads, package
 translations in an arm and empty scans are unsupported.
 The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
-                        want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel)
+                        want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel, fixed=(), nonnegative=())
     p = want === _KERNEL_DEFAULT_BOUNDARY ? plan(spec; have) :
         plan(spec; have, want=_kernel_want_leaves(want))
-    flatppl_source(p, inputs; name)
+    flatppl_source(p, inputs; name, fixed, nonnegative)
 end
-flatppl_source(p::Plan, inputs; name=:kernel) =
-    _translate_in_latest_world(() -> _FlatPPL.emit(p, inputs, String(name)), FlatPPLSource)
+flatppl_source(p::Plan, inputs; name=:kernel, fixed=(), nonnegative=()) =
+    _translate_in_latest_world(() -> _FlatPPL.emit(p, inputs, String(name); fixed, nonnegative), FlatPPLSource)
