@@ -7899,7 +7899,7 @@ end
 Base.@nospecializeinfer function _kernel_merge(
         @nospecialize(specs::Tuple{Vararg{KernelSpec}}), @nospecialize(chosen::KernelSpec),
         @nospecialize(replace = ()))
-    replaced = replace isa Symbol ? Symbol[replace] : collect(Symbol, replace)
+    replaced = replace isa Symbol ? Symbol[replace] : Symbol[name for name in replace]
     cuts = _kernel_replacements(specs, replaced)
     graph = Graph()
     ports = Dict{Symbol,Value}()
@@ -7940,11 +7940,10 @@ Base.@nospecializeinfer function _kernel_merge(
         push!(values, _kernel_clone_value_map!(graph, ports, spec))
     end
     # The hidden value that takes the result of each computation a spec gives up.
-    olds = map(eachindex(specs)) do position
-        graph_values = getfield(specs[position]::KernelSpec, :graph).values
-        Dict{ValueId,Value}(id => value!(graph, _kernel_scoped_port(graph_values[id].name, :replaced),
-                                         valtype(graph_values[id]))
-                            for id in sort!(collect(cuts[position])))
+    olds = Dict{ValueId,Value}[Dict{ValueId,Value}() for _ in specs]
+    for position in eachindex(specs), id in sort!(collect(cuts[position]))
+        v = getfield(specs[position]::KernelSpec, :graph).values[id]
+        olds[position][id] = value!(graph, _kernel_scoped_port(v.name, :replaced), valtype(v))
     end
     # Boundary/internal aliases must be established before recipe insertion so
     # provenance CSE sees the final canonical inputs.

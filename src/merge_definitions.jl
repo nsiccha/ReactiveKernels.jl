@@ -278,7 +278,7 @@ Base.@nospecializeinfer function _kernel_same_captures(@nospecialize(a), @nospec
 end
 
 # The cells of two plates or scans: the same recipes over corresponding values.
-Base.@nospecializeinfer function _kernel_same_cell(@nospecialize(a), @nospecialize(b))
+function _kernel_same_cell(a::Plan, b::Plan)
     length(a.recipes) == length(b.recipes) && length(a.have) == length(b.have) || return false
     partner = Dict{ValueId,ValueId}(u.id => v.id for (u, v) in zip(a.have, b.have))
     for (r, s) in zip(a.recipes, b.recipes)
