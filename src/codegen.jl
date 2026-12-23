@@ -2716,7 +2716,7 @@ end
 # of a matrix: its cells run over vectors, and the reader's over a declared
 # array of more dimensions. It then keeps its own loop and its result.
 function _plate_repeats(producer::Recipe, consumer::Recipe)
-    consumer.op isa _AuthoredPlateCellLike && return false
+    consumer.op isa _AuthoredPlateLike && !(consumer.op isa _AuthoredPlateCellLike) || return false
     lanes(r) = Any[valtype(v) for (i, v) in enumerate(r.inputs) if !(i in _plate_atomic(r.op))]
     _any_of(T -> T <: AbstractArray{<:Any,2} || T <: AbstractArray{<:Any,3}, lanes(consumer)) &&
         _all_of(T -> T <: Union{AbstractVector,Number,Tuple}, lanes(producer))

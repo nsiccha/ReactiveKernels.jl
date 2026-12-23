@@ -73,7 +73,7 @@ x = collect(range(-2.0, 3.0; length = 1000))
 end
 @testset "the complement of the logistic function" begin
     f(x) = ReactiveKernels._rk_one_minus_of(1, logistic, x)
-    for T in (Float32, Float64), x in T.(vcat(range(-60, 60; length = 481), (0.0, 80.0)))
+    for T in (Float32, Float64), x in T.([range(-60, 60; length = 481); 0.0; 80.0])
         want = 1 / (1 + exp(big(x)))
         @test f(x) isa T
         @test abs(f(x) - want) <= 2eps(T) * want

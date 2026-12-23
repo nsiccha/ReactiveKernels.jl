@@ -333,7 +333,8 @@ end
     plain_products(theta) = dot(theta, gram * theta) - 2 * dot(theta, moment)
     for (spec, plain) in ((bound_solve, plain_solve), (bound_products, plain_products))
         k = prepare(spec; bound = (; K, y))
-        @test k(theta) ≈ prepare(spec)(theta, K, y) ≈ plain(theta) rtol = 1e-10
+        @test k(theta) ≈ plain(theta) rtol = 1e-10
+        @test prepare(spec)(theta, K, y) ≈ plain(theta) rtol = 1e-10
         # The solve took thousands of times as long as the product with its result.
         @test least_ratio(k, plain, theta) < 5
     end
