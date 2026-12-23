@@ -17,6 +17,62 @@ end
     r = (y .- q[1]) ./ exp(q[2])
     lp::Float64 = -sum(ifelse.(abs.(r) .< 1, r .^ 2 ./ 2, abs.(r) .- 0.5)) - length(y) * q[2]
 end
+# Sums that run only sometimes, several times, or after a write.
+@kernel joined_guarded(x::Vector{Float64}, y::Vector{Float64}) = begin
+    z = 2 .* x
+    lp::Float64 = sum(z) + sum(abs2, z) + (length(x) == length(y) ? dot(x, y) : -1.0)
+end
+@kernel joined_repeated(x::Vector{Float64}, n::Int) = begin
+    z = 2 .* x
+    lp::Float64 = sum(z) + sum(abs2, z)
+    partial = [i * sum(z) + dot(z, x) for i in 1:n]
+end
+function halve_sum!(z)
+    z ./= 2
+    sum(z)
+end
+@kernel joined_written(x::Vector{Float64}) = begin
+    z = 2 .* x
+    lp::Float64 = sum(z) + sum(abs2, z)
+    late::Float64 = begin
+        w = copy(z)
+        before = sum(w)
+        s = 0.0
+        for i in eachindex(w)
+            w[i] = 0.0
+            s += sum(w)
+        end
+        halve_sum!(w) + s + 100 * before
+    end
+end
+# Read in one arm only.
+@kernel joined_in_arm(x::Vector{Float64}, flag::Bool) = begin
+    z = 2 .* x
+    lp::Float64 = flag ? sum(z) - sum(abs2, z) : 0.0
+end
+# Base has no sum of `inv` over nothing.
+@kernel joined_inverse(x::Vector{Float64}) = begin
+    z = 2 .* x
+    lp::Float64 = sum(z) + sum(inv, z)
+end
+# A stored array that repeats a vector of length 1, and one read as a matrix.
+@kernel joined_repeats(x::Vector{Float64}, m::Vector{Float64}) = begin
+    z = x .- m
+    w = 2 .* m
+    lp::Float64 = sum(z) + sum(abs2, z) + sum(w) + z[2] * w[1]
+end
+@kernel joined_reshaped(x::Vector{Float64}) = begin
+    z = 2 .* x
+    m = reshape(z, 2, :)
+    lp::Float64 = sum(z) + sum(abs2, z) + m[1, 2]
+end
+# Two calls that `==` takes for one.
+by_kind(a, ::Int) = a
+by_kind(a, ::Float64) = 3a
+@kernel joined_two_numbers(x::Vector{Float64}, a::Float64) = begin
+    z = x .* by_kind(a, 1) .+ x .* by_kind(a, 1.0)
+    lp::Float64 = sum(z) + sum(abs2, z)
+end
 # A total that the next loop reads: two loops.
 @kernel joined_levels(q::Vector{Float64}, y::Vector{Float64}) = begin
     centred = y .- sum(y) / length(y)
@@ -106,6 +162,41 @@ end
     @test k(a, b) ≈ dot(2a, b) + 2sum(a)
     @test_throws DimensionMismatch k(a, [1.0])
     @test_throws DimensionMismatch k([1.0], a)
+end
+
+@testset "joined loops: sums that stay where they are" begin
+    x, y = [1.0, 2.0, 3.0], [0.5, -1.0, 4.0]
+    k, reference = prepare_nonallocating(joined_guarded, x, y), prepare(joined_guarded)
+    @test joined_loops(k) == 1
+    @test close_to(k(x, y), reference(x, y))
+    # The condition keeps `dot` from running, and from throwing.
+    @test close_to(k(x, [1.0, 2.0]), reference(x, [1.0, 2.0]))
+    k, reference = prepare_nonallocating(joined_repeated, x, 3), prepare(joined_repeated)
+    @test joined_loops(k) == 1
+    @test close_to(k(x, 3), reference(x, 3)) && close_to(k(x, 0), reference(x, 0))
+    k, reference = prepare_nonallocating(joined_in_arm, x, true), prepare(joined_in_arm)
+    @test close_to(k(x, true), reference(x, true)) && k(x, false) == 0
+    k = prepare_nonallocating(joined_inverse, x)
+    @test close_to(k(x), prepare(joined_inverse)(x))
+    # Whatever this version of Base throws.
+    @test_throws Union{ArgumentError,MethodError} k(Float64[])
+    k, reference = prepare_nonallocating(joined_two_numbers, x, 1.5), prepare(joined_two_numbers)
+    @test close_to(k(x, 1.5), reference(x, 1.5))
+    k, reference = prepare_nonallocating(joined_written, x), prepare(joined_written)
+    @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
+end
+
+@testset "joined loops: stored arrays keep their buffers" begin
+    x, m = [1.0, 2.0, 3.0, 4.0], [0.5]
+    k, reference = prepare_nonallocating(joined_repeats, x, m), prepare(joined_repeats)
+    @test joined_loops(k) == 1
+    @test close_to(k(x, m), reference(x, m))
+    @test warm_bytes(k, x, m) == 0
+    @test close_to(k(x, 2x), reference(x, 2x))
+    k, reference = prepare_nonallocating(joined_reshaped, x), prepare(joined_reshaped)
+    @test joined_loops(k) == 1
+    @test close_to(k(x), reference(x)) && close_to(k(2x), reference(2x))
+    @test warm_bytes(k, x) == 0
 end
 
 @testset "joined loops: the previous result is not read" begin

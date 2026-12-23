@@ -64,26 +64,19 @@ const _JOINED_BLOCK = 1024
     _joined_run!(loop, n, arrays..., operands...) -> (arrays..., totals...)
 
 Run the steps of `loop` and add up its sums in one loop over `1:n`. `arrays`
-has a vector of length `n` for each step whose entries are stored, and
-`nothing` for the others. When the vectors among `operands` have no common
-length (`n < 0`), a vector of length 1 is repeated, as in a broadcast, and the
-steps are stored in new vectors.
+has a buffer for each step whose entries are stored, and `nothing` for the
+others. When the vectors among `operands` have no common length (`n < 0`), a
+vector of length 1 is repeated, as in a broadcast, and each step has a length
+of its own (`_joined_rows_of`).
 
 The `!` is what tells prepared differentiation that a buffer among the
 arguments is written (`_ad_na_write_targets`).
 """
-@generated function _joined_run!(loop::_JoinedLoop{Steps,Elements}, n::Int,
-                                xs::Vararg{Any,N}) where {Steps,Elements,N}
-    S = fieldcount(Steps)
+@generated function _joined_run!(loop::_JoinedLoop{Steps}, n::Int, xs::Vararg{Any,N}) where {Steps,N}
     x(k) = :(getfield(xs, $k))
-    kept = [xs[k] !== Nothing for k in 1:S]
-    array(k) = Symbol(:array_, k)
     quote
         $(Expr(:meta, :inline))
-        $(any(kept) ? :(lengths = n < 0 ? _joined_lengths(loop, $(map(x, S+1:N)...)) : $(ntuple(_ -> 0, S))) : nothing)
-        $((:($(array(k)) = n < 0 ? $(Vector{fieldtype(Elements, k)})(undef, lengths[$k]) : $(x(k))) for k in 1:S if kept[k])...)
-        ($((kept[k] ? array(k) : nothing for k in 1:S)...),
-         _joined_rows!(loop, n, $((kept[k] ? array(k) : nothing for k in 1:S)...), $(map(x, S+1:N)...))...)
+        ($(map(x, 1:fieldcount(Steps))...), _joined_rows!(loop, n, $(map(x, 1:N)...))...)
     end
 end
 
@@ -141,11 +134,14 @@ function _joined_lengths_source(steps, sums, operand, rows)
         foldl((n, m) -> :(_joined_common($(f === _joined_product), $n, $m)), map(count, fieldtypes(Args)))
     [:($(rows(k)) = $(count(E))) for (k, E) in enumerate((steps..., sums...))]
 end
-@noinline @generated function _joined_lengths(::_JoinedLoop{Steps,Elements,Sums}, xs::Vararg{Any,N}) where {Steps,Elements,Sums,N}
+# The length of step `K`. `xs` has the loop's vectors, and `nothing` for a number.
+@inline _joined_rows_of(loop, step, n::Int, xs::Vararg{Any,N}) where {N} =
+    n < 0 ? _joined_own_rows(loop, step, xs...) : n
+@noinline @generated function _joined_own_rows(::_JoinedLoop{Steps}, ::Val{K}, xs::Vararg{Any,N}) where {Steps,K,N}
     rows(k) = Symbol(:rows_, k)
     quote
-        $(_joined_lengths_source(fieldtypes(Steps), fieldtypes(Sums), k -> :(getfield(xs, $k)), rows)...)
-        $(Expr(:tuple, map(rows, 1:fieldcount(Steps))...))
+        $(_joined_lengths_source(fieldtypes(Steps)[1:K], (), k -> :(getfield(xs, $k)), rows)...)
+        $(rows(K))
     end
 end
 @inline _joined_count(x) = 1
@@ -186,6 +182,8 @@ struct _JoinedContext
     typed::Dict{Symbol,Any}
     # `v = step` names a step's value a second time.
     same::Dict{Symbol,Symbol}
+    # The step that now holds the buffer of a stored one.
+    moved::Dict{Int,Int}
 end
 _joined_name(ctx::_JoinedContext, x) = x
 _joined_name(ctx::_JoinedContext, x::Symbol) =
@@ -252,15 +250,27 @@ function _joined_step(ctx::_JoinedContext, statement)
     _JoinedNode(name, value.args[4], statement, A, eltype(A), unique!(vectors), reads)
 end
 
-# The sums in `ex` become nodes of their own, read by a new name.
+# The sums in `ex` become nodes of their own, read by a new name. Only sums that
+# run exactly once: not those in a branch, a loop or a function, where `dot` may
+# also throw what the author's condition keeps from running. And not beside an
+# operand that may write what they read.
 _joined_sums!(nodes, ctx::_JoinedContext, ex) = ex
 function _joined_sums!(nodes, ctx::_JoinedContext, ex::Expr)
-    ex.head in (:quote, :inert, :function, :->) && return ex
+    ex.head in (:(=), :return, :call, :ref, :tuple, :., :parameters, :kw, :vect) || return ex
     node = _joined_sum(ctx, ex)
     node === nothing || (push!(nodes, node); return node.name)
+    any(a -> _joined_writes(ctx, a), ex.args) && return ex
     # A step's own operands: a broadcast there is lazy.
     Expr(ex.head, map(a -> _joined_sums!(nodes, ctx, a), ex.args)...)
 end
+# Whether an operand may write memory. A branch does only if a part of it does.
+function _joined_writes(ctx::_JoinedContext, ex)
+    parts = Any[]
+    _sweep_effects(_joined_unbranched!(parts, ex), ctx.prog, ctx.recipes) || any(a -> _joined_writes(ctx, a), parts)
+end
+_joined_unbranched!(parts, ex) = ex
+_joined_unbranched!(parts, ex::Expr) = ex.head in (:if, :elseif, :&&, :||, :block) ?
+    (append!(parts, ex.args); nothing) : Expr(ex.head, map(a -> _joined_unbranched!(parts, a), ex.args)...)
 function _joined_sum(ctx::_JoinedContext, ex)
     Meta.isexpr(ex, :call) && length(ex.args) in 2:3 && ex.args[1] isa GlobalRef || return nothing
     f = _nonalloc_callee(ex.args[1], ctx.prog.ops)
@@ -273,8 +283,8 @@ function _joined_sum(ctx::_JoinedContext, ex)
         vectors = Symbol[_joined_name(ctx, x)]
         value = only(vectors)
     elseif f === Base.sum && length(ex.args) == 3 && ex.args[3] isa Symbol &&
-            _nonalloc_callee(ex.args[2], ctx.prog.ops) in _JOINED_ARITHMETIC
-        # `sum(abs2, x)`
+            _nonalloc_callee(ex.args[2], ctx.prog.ops) in (abs2, abs, identity)
+        # `sum(abs2, x)`. For any other function the sum over nothing throws.
         vectors = Symbol[_joined_name(ctx, ex.args[3])]
         value = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), ex.args[2], only(vectors))
     elseif f === LinearAlgebra.dot && length(ex.args) == 3 && all(a -> a isa Symbol, ex.args[2:3])
@@ -312,9 +322,14 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
         T = _nonalloc_slot_value(eltype(prog.caches[j]))
         T isa Type && isconcretetype(T) && (typed[name] = T)
     end
-    same = Dict{Symbol,Symbol}(name => value for (name, value) in definitions if value isa Symbol)
+    assigned = Set{Symbol}()
+    _index_run_visit(body) do ex
+        ex.head === :(=) && ex.args[1] isa Symbol && push!(assigned, ex.args[1])
+    end
+    same = Dict{Symbol,Symbol}(name => value for (name, value) in definitions
+        if value isa Symbol && (haskey(definitions, value) || !(value in assigned)))
     ctx = _JoinedContext(prog, recipes,
-        ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same)
+        ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same, Dict{Int,Int}())
     written = _joined_early_sums(ctx, body.args, definitions)
     statements, joined = Any[], false
     first_ = 1
@@ -324,8 +339,14 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
         first_ = k + 1
     end
     joined || return body
-    # A step that is now an entry of a loop holds no buffer.
     body = Expr(:block, statements...)
+    # A cached reshape reads the slot of its owner's buffer.
+    _index_run_visit(body) do ex
+        ex.head === :call && first(ex.args) == GlobalRef(@__MODULE__, :_array_header!) || return
+        i = _table_slot(ex.args[4], _CACHES_ARG)
+        haskey(ctx.moved, i) && (ex.args[4] = Expr(:ref, _CACHES_ARG, ctx.moved[i]))
+    end
+    # A step that is now an entry of a loop holds no buffer.
     read = _nonalloc_cache_reads!(Set{Int}(), body)
     for j in eachindex(prog.caches)
         j in read || (prog.caches[j] = nothing)
@@ -370,6 +391,7 @@ function _joined_early_sums(ctx::_JoinedContext, statements, definitions)
             at <= length(barriers) && barriers[at] < k || continue
             push!(get!(Vector{Any}, before, barriers[at]), Expr(:(=), node.name, node.statement))
             delete!(stay, node.name)
+            definitions[node.name] = node.statement
         end
         length(stay) == length(sums) || (out[k] = _joined_replace(rest, stay))
     end
@@ -501,31 +523,37 @@ function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNo
     names = keys(ctx.typed)
     others = sort!([v for v in union((node.reads for node in group)...) if v in names && !(v in vectors)])
     rows, result = gensym(:joined_rows), gensym(:joined)
-    push!(statements, Expr(:(=), rows, Expr(:call, here(:_joined_length), vectors...)))
-    arrays = map(steps) do node
-        node.name in stored || return nothing
-        j = _step!(ctx.prog, _CollectStep{node.T,1}(), _nonalloc_slot(node.array))
-        buffer = gensym(:joined_array)
-        push!(statements, Expr(:(=), buffer, _step_call(j,
-            Expr(:call, GlobalRef(Base, :max), rows, 0), vectors..., others...)))
-        buffer
-    end
     operands = Any[]
     types(nodes) = Tuple{(_joined_type!(operands, statements, ctx, node.value, place) for node in nodes)...}
     loop = _JoinedLoop{types(steps),Tuple{(node.T for node in steps)...},
                        types(sums),Tuple{(node.T for node in sums)...}}()
+    push!(statements, Expr(:(=), rows, Expr(:call, here(:_joined_length), vectors...)))
+    sized = map(x -> x in vectors ? x : nothing, operands)
+    arrays = map(enumerate(steps)) do (k, node)
+        node.name in stored || return nothing
+        j = _step!(ctx.prog, _CollectStep{node.T,1}(), _nonalloc_slot(node.array))
+        ctx.moved[_nonalloc_step_index(node.statement.args[2], length(ctx.prog.ops))] = j
+        buffer = gensym(:joined_array)
+        push!(statements, Expr(:(=), buffer, _step_call(j,
+            Expr(:call, here(:_joined_rows_of), loop, Val(k), rows, sized...), vectors..., others...)))
+        buffer
+    end
     push!(statements, Expr(:(=), result, Expr(:call, here(:_joined_run!), loop, rows, arrays..., operands...)))
     for (k, node) in pairs([steps; sums])
         node.array === nothing || node.name in stored || continue
         push!(statements, Expr(:(=), node.name, Expr(:call, GlobalRef(Core, :getfield), result, k)))
     end
 end
+# Not `==`, for which `f(1)` and `f(1.0)` are one expression.
+_joined_alike(a, b) = a === b
+_joined_alike(a::Expr, b::Expr) = a.head === b.head && length(a.args) == length(b.args) &&
+    all(splat(_joined_alike), zip(a.args, b.args))
 # The type of an elementwise expression in a loop whose steps are at `place`.
 # Its vectors and numbers join `operands`; `statements` compute what comes first.
 function _joined_type!(operands, statements, ctx::_JoinedContext, ex, place)
     type(x) = _joined_type!(operands, statements, ctx, x, place)
     function operand(x)
-        k = findfirst(y -> typeof(y) === typeof(x) && y == x, operands)
+        k = findfirst(y -> _joined_alike(y, x), operands)
         k === nothing && (push!(operands, x); k = length(operands))
         _JoinedOperand{k}
     end
