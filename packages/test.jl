@@ -1,6 +1,7 @@
 using Pkg, Test
 
 const EXAMPLE_PACKAGES = (
+    "ReactiveKernelsDerivatives",
     "ReactiveKernelsDistributionKernels",
     "ReactiveKernelsKernelExamples",
     "ReactiveKernelsBatchingExamples",

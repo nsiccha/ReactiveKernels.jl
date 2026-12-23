@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.279
+## 0.2.282
 
 - **Fixed, wrong results:** five kinds of programs of `prepare_nonallocating` gave other
   numbers than `prepare`.
@@ -70,7 +70,7 @@ are recorded in the git history only.
 - A loop reads an array of a list in place inside a larger expression, as in
   `x .+ rows[k]` or `A * rows[k]`. Before, that expression allocated its result.
 
-## 0.2.278
+## 0.2.281
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -143,10 +143,6 @@ are recorded in the git history only.
 - **Fixed:** `prepare_nonallocating(procedure)`, `prepare_single` and
   `prepare_device` compiled a method with a loop again each time it was prepared.
   For a NUTS step that took 7 s. The compiled code is used again now.
-- **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
-  two computations when a kernel came from an object, as `extract(object; want = :y)`
-  or `object.y` gives it. They used one and ignored the other. They refuse it now,
-  as for any other kernel.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
@@ -197,6 +193,37 @@ are recorded in the git history only.
 - **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
   of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
   Since 0.2.261 that kernel copied it first, which took twice the memory.
+
+## 0.2.280
+
+- `flatppl_source`: a derivative rule translates in a plain call, a dotted call
+  or a plate cell if an operation of its graph has parts that read only some
+  arguments, or is a sum. `rk_affine_logistic(lo, hi, u)`, the transform to an
+  interval, translated only inside a branch.
+- `flatppl_source`: `min(1, n)` is written as 1 and `max(1, n)` as `n` if `n` is
+  the length of a vector or a size of a matrix, since no array is empty. FlatPPL
+  could not compile `view(u, 1:min(1, length(u)))`, which starts an ordered vector.
+- `flatppl_source`: a plate over the rows of a ragged cell can read a scalar that
+  all cells share, such as one `sigma` for series of different lengths. It
+  stopped with `unaligned ragged inputs`.
+
+## 0.2.279
+
+- `cpp_source` translates `maximum` and `minimum` over one dimension of a
+  matrix of numbers, in both runtimes: `minimum(A; dims = 2)`,
+  `maximum(f, A; dims = 1)`, and either with an `init` of the type of the
+  values. `dims` is written as `1` or `2`, as for `sum`. They raised a
+  `CppEmissionError` before; `jax_source` already translated the forms without
+  `init`.
+
+## 0.2.278
+
+- The device form (`prepare_device`) takes a kernel that divides an array by an
+  exponential, such as `(y .- mu) ./ exp(log_sigma)`. It stopped with a
+  `MethodError` about `_place(::Type{Union{}}, …)` before.
+- New optional package `packages/ReactiveKernelsDerivatives`, with its own
+  changelog: `gradient_kernel` writes the gradient of a kernel without loops as
+  another ordinary kernel. ReactiveKernels itself does not depend on it.
 
 ## 0.2.277
 
