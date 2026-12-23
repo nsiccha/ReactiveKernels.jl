@@ -14592,6 +14592,21 @@ function jax_data_inputs(src::JAXSource)
     Pair{String,Symbol}[]
 end
 
+# Every runtime check of a kernel calls one of these two helpers, and one of a
+# method's own steps names its site by number.
+_jax_text_checks(text::AbstractString) = occursin(r"\b_rk_(check|reject)\(|\bsite=\d+\)", text)
+"""
+    jax_has_checks(src::JAXSource) -> Bool
+
+Whether a function of the module can report a failed check while it runs, such
+as an index out of range. A check of a shape is made while JAX traces and does
+not count.
+
+A tool that calls the functions can run both arms of a branch and select one
+result only if neither can fail.
+"""
+jax_has_checks(src::JAXSource) = _jax_text_checks(src.text)
+
 # The host-side helper that turns a ragged input (one array per group) into
 # the padded array and lengths vector the functions take.
 function _jax_pad_ragged_source(types)

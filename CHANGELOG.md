@@ -34,6 +34,10 @@ are recorded in the git history only.
   position, then the second. The result is that of the plain loop. In JAX on a
   GPU, 512 slots of 50 numbers took 0.5 to 1.1 ms instead of 10 to 12 ms.
   `loops_in_order(procedure)` names the loops that stay in order, with the reason.
+- `jax_source` of a method writes a branch that only gives a truth value, as
+  `a && b` does, as `jnp.where`, if its kernels neither check nor loop. Under
+  `jax.vmap` a `jax.lax.cond` computes both sides as well, and compiles longer.
+  `jax_has_checks(source)` says whether a module can report a failed check.
 - `KernelCallee(spec; prepared, results)` takes a kernel that was prepared
   already, and the types of its results, so neither is worked out again.
 - `call_arguments(recipe)` gives what an equation passes to an input it calls,

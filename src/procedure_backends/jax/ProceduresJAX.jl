@@ -180,7 +180,8 @@ const PRELUDE_HELPERS = """
 # order of `error_sites`; `site` is that count before the current step.
 # `failing` counts what is printed that can fail while the function runs.
 # `returns_error` says that the function returns the error value of its one map,
-# whose Python name is then `error`.
+# whose Python name is then `error`. `total` holds the callees that neither
+# check anything nor loop.
 mutable struct Printer
     const procedure::Procedure
     const names::Dict{Symbol,String}
@@ -191,6 +192,7 @@ mutable struct Printer
     failing::Int
     returns_error::Bool
     error::String
+    const total::Vector{Callee}
 end
 
 # Where a step is printed: inside a branch or loop JAX traces every value,
@@ -489,10 +491,34 @@ function _arms!(label, w::Printer, out, indent, scope::Scope, s::Union{If,Switch
     results, given, operands, functions
 end
 
+# Whether both arms of a branch may run and one result be selected. That is so
+# for a truth value such as `a && b`, with arms that check nothing and do not
+# loop. `jax.vmap` runs both arms of a `jax.lax.cond` too, and compiles longer:
+# it gives every operand to every lane, and selects the operands as well, for a
+# gradient that stays finite. No gradient passes through a truth value.
+_total(w::Printer, block) = all(s -> _total(w, s), block)
+_total(w::Printer, s::Step) = false
+_total(w::Printer, s::Union{Assign,Copy,Literal}) = true
+_total(w::Printer, s::Call) = any(c -> c === s.callee, w.total)
+_total(w::Printer, s::If) = all(arm -> _total(w, arm), blocks(s))
+function _selects(w::Printer, scope::Scope, s::If, live)
+    results = joined(s, live)
+    !isempty(results) && !any(n -> haskey(scope.written, n), results) &&
+        all(n -> type_of(w.procedure, n) === Bool, results) && _total(w, s)
+end
+
 function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
     condition = _id(w, s.condition)
     results, given, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the branch on `$(s.condition)`") do k
         (k == 1 ? "when_" : "unless_") * condition
+    end
+    if _selects(w, scope, s, live)
+        values = [isempty(arm) ? _packed(given) : string(f, "(", join(_ids(w, operands), ", "), ")")
+                  for (arm, f) in zip(blocks(s), functions)]
+        text = length(given) == 1 ? "jnp.where(" * join([condition; values], ", ") * ")" :
+            "(jnp.where($condition, *arms) for arms in zip(" * join(values, ", ") * "))"
+        _emit(out, indent, _listed(given), " = ", text)
+        return _written!(scope, results)
     end
     call = "jax.lax.cond(" * join([condition; functions; _ids(w, operands)], ", ") * ")"
     _emit(out, indent, isempty(given) ? call : _listed(given) * " = " * call)
@@ -692,7 +718,9 @@ or `jax.lax.while_loop`, over the names `joined` finds. A counted loop with
 `until` or `next` is a `while_loop` whose state starts with the number of the
 pass. Every array has a fixed shape: a name that a branch joins or a loop
 threads has the same shape on every path, and a reserved one takes it from
-`like` or `size`. `Copy` and `in_place` change nothing.
+`like` or `size`. `Copy` and `in_place` change nothing. A branch that only
+gives a truth value, as `a && b` does, is `jnp.where` instead, if its arms
+check nothing and call only kernels known to neither check nor loop.
 
 `static` names the integer inputs that are Python integers while JAX traces;
 the default is what the procedure needs ([`jax_static`](@ref)). The sizes of a
@@ -738,18 +766,19 @@ map. Outside of one, JAX compiles the function only through `checkify`.
 jax_function(p::Procedure; name = p.name, static = nothing) = first(printed_function(p; name, static))
 
 """
-    printed_function(procedure; name, static, bound = nothing, doc = "") -> (source, inputs, returns_error)
+    printed_function(procedure; name, static, bound = nothing, doc = "", total = []) -> (source, inputs, returns_error)
 
 What [`jax_function`](@ref) prints, the Python names of the inputs, and whether
 the function returns an error value before its results. `bound`
 has the Python expression of each callee, in order, for a function that is to
 find them in its module; it takes `callees` only if one of them reads it.
+`total` holds the callees whose Python code neither checks anything nor loops.
 """
-function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "")
+function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[])
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
-    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), push!(copy(RESERVED), text), 0, 0, 0, false, "")
+    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), push!(copy(RESERVED), text), 0, 0, 0, false, "", collect(Callee, total))
     static = _static_inputs(w, static)
     for v in p.variables
         spelled = _spelling(v.name)

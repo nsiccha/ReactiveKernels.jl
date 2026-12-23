@@ -132,6 +132,9 @@ check of any of its functions is then a
 check of the program that calls it, and JAX drops the checks of a branch a
 chain does not take.
 
+`jax_has_checks(source)` is `false` for a module without any check. Its
+functions need none of this, and both arms of a branch may run.
+
 1. Write the program for one chain, here `step(state)`, with its branches
    and loops.
 2. Map the checked program:
