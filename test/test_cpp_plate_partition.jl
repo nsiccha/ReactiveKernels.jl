@@ -3,11 +3,33 @@
 # gradient runs where `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin.
 module CppPlatePartitionTests
 using ReactiveKernels, Test
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
 include("plate_partition_cases.jl")
 
 const TYPES = (; label = Int)
 const DATA = (:row, :y, :unit, :reading)
 const chosen = plate_cell(readings, :fit; index = :at, name = :chosen, locality = :error)
+# A kernel that calls the derivative of a partition.
+const partition_slope = ad_value_and_gradient_kernel(both, AutoEnzyme(); active = :q, want = :total)
+@kernel stepped(scale::Float64, q::Vector{Float64}, row::Vector{Int}, y::Vector{Float64},
+                unit::Vector{Int}, reading::Vector{Int}, label::Int) = begin
+    (value, slope) = partition_slope(scale, q, row, y, unit, reading, label)
+    moved = q .+ 0.1 .* slope
+end
+# A cell that calls a kernel in one branch: its square root of a negative rate is
+# an error, so the other branch must not reach it.
+@kernel rooted(v::Float64) = begin
+    root = sqrt(v)
+end
+@kernel guarded(q::Vector{Float64}, y::Vector{Float64}, row::Vector{Int}, reading::Vector{Int}) = begin
+    level = q[row]
+    fit = plate(y, level) do v, r
+        r > 0 ? v * rooted(r) : -(v - r)^2
+    end
+end
+const lazy = plate_partition(guarded, :fit; by = :reading, index = :label, name = :lazy)
+const LAZY = (:q, :y, :row, :reading, :label)
 const AT = (:scale, :q, :row, :y, :unit, :at)
 braced(x::AbstractVector) = "{" * join(x, ", ") * "}"
 
@@ -41,6 +63,7 @@ $INPUTS
   for (int64_t label : {20, 40}) shown([&] { return alone(scale, V(q), V(unit), label); });
   shown([&] { return alone(scale, V(q), V(twice), 20); });
   for (int64_t at : {1, 6, 7, 0}) shown([&] { return chosen(scale, V(q), V(row), V(y), V(unit), at); });
+  for (int64_t label : {10, 20, 30}) shown([&] { return lazy(V(q), V(y), V(row), V(reading), label); });
 }
 """
 # The structs' arrays point into the vectors `main` holds. The tables are built
@@ -80,6 +103,15 @@ $INPUTS
     for (double s : slope) std::printf(" %.17g", s);
     std::printf("\\n");
   }
+  stepped_inputs step{};
+  step.rk_scale = scale; set(step.rk_q, q); set(step.rk_row, row); set(step.rk_y, y); set(step.rk_unit, unit); set(step.rk_reading, reading);
+  step.rk_label = 20;
+  std::vector<double> moved(q.size());
+  stepped_outputs step_out{};
+  room(step_out.rk_moved, moved);
+  std::printf("%d %.17g", stepped(&step, &step_out), step_out.rk_value);
+  for (double m : moved) std::printf(" %.17g", m);
+  std::printf("\\n");
 #endif
 }
 """
@@ -87,7 +119,8 @@ $INPUTS
 function throwing_lines(dir, compiler)
     sources = [cpp_source(both; have = HAVE, want = :total, types = TYPES, name = :total),
                cpp_source(alone; have = ALONE, want = :total, types = TYPES, name = :alone),
-               cpp_source(chosen; have = AT, want = :chosen, types = (; at = Int), name = :chosen)]
+               cpp_source(chosen; have = AT, want = :chosen, types = (; at = Int), name = :chosen),
+               cpp_source(lazy; have = LAZY, want = :lazy, types = TYPES, name = :lazy)]
     write(joinpath(dir, "sources.hpp"), join(sources, "\n"))
     write(joinpath(dir, "main.cpp"), THROWING)
     run(`$compiler -std=c++17 -O1 -I$dir $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
@@ -103,6 +136,7 @@ function portable_lines(dir, compiler, plugin, opt)
     @test_throws ArgumentError varying(UNITS..., 15, tables...)
     entries = [cpp_entry(split.data; types = split.types, name = :tables),
                cpp_entry(split.varying; types = split.types, name = :density, gradient = opt === nothing ? () : :q)]
+    opt === nothing || push!(entries, cpp_entry(stepped; want = (:value, :moved), name = :stepped))
     write(joinpath(dir, "entries.hpp"), join(cpp_header.(entries), "\n"))
     file, main, program = (joinpath(dir, name) for name in ("entries.cpp", "portable.cpp", "portable"))
     write(file, join((e.source for e in entries), "\n"))
@@ -147,6 +181,7 @@ end
         @test startswith(lines[12], "invalid: ")
         @test number.(lines[13:14]) ≈ fit[[1, 6]] rtol = 1e-14
         @test lines[15:16] == ["outside", "outside"]
+        @test number.(lines[17:19]) ≈ [prepare(lazy; have = LAZY)(UNITS.q, UNITS.y, UNITS.row, UNITS.reading, label) for label in (10, 20, 30)]
         lines = mktempdir(dir -> portable_lines(dir, opt === nothing ? compiler : clang, plugin, opt))
         @test number.(lines[1:4]) ≈ PARTITION_VALUES rtol = 1e-14
         @test lines[5] == "status 1"
@@ -161,6 +196,9 @@ end
                 end
                 @test slope ≈ central atol = 1e-7
             end
+            status, value, moved... = number.(Base.split(lines[10]))
+            expected = prepare(stepped; want = (:value, :moved))(UNITS..., 20)
+            @test status == 0 && value ≈ expected[1] && moved ≈ expected[2]
         else
             @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         end
