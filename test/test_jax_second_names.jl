@@ -632,6 +632,106 @@ end
     @test native.copies == ones(3)
 end
 
+@traceable second_centred(st, j) = begin
+    c = st.m[:, j]
+    c .-= sum(c) / 3
+    sum(abs2, c)
+end
+@traceable second_scaled(cache, x) = begin
+    v = view(cache.work, :, 1)
+    v .= x
+    sum(2 .* v)
+end
+@traceable second_counted(cache, x) = begin
+    d = cache.work
+    for i in eachindex(d)
+        d[i] = i * x[i]
+    end
+    sum(d)
+end
+@traceable second_total(a, rest...) = sum(a) + sum(rest[end].q)
+@kernel jax_second_helpers(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    # A function that changes a copy of a part of a field changes no field.
+    centred = let st = (; m = copy(m), n = 2.0)
+        second_centred(st, 1) + second_centred(st, 2) + st.n * sum(st.m)
+    end
+    # Scratch that each call overwrites, through a view and by index.
+    scratch = let c = (; work = zeros(3, 1)), d = (; work = zeros(3)), t = 0.0
+        for i in 1:3
+            t += second_scaled(c, i .* x) + second_counted(d, i .* x)
+        end
+        t
+    end
+    looped = let c = (; work = zeros(3), grid = copy(x)), t = 0.0
+        for v in c.grid
+            t += second_overwritten(c, v .* x)
+        end
+        t
+    end
+    merged = let c = (; work = zeros(3), q = copy(x)), t = second_overwritten(c, x)
+        c = merge(c, (; q = c.q .+ 1.0))
+        t + sum(c.q)
+    end
+    splat = let w = zeros(3), st = (; q = w, n = 1)
+        w .= x
+        second_total(x, 2.0, st)
+    end
+    numbered_rows = let rows = [x .* i for i in 1:3], t = 0.0
+        for (k, r) in enumerate(rows)
+            r .+= k
+            k < 3 && (rows[k + 1] .+= 1.0)
+            t += sum(r)
+        end
+        t + sum(rows[1])
+    end
+    plain_rebound = let r = copy(x), t = 0.0
+        for v in r
+            r = r .- v
+            t += v
+        end
+        t
+    end
+    chains = let ch = [(; q = copy(x), n = 0.0), (; q = copy(x), n = 1.0)]
+        q = ch[1].q
+        q .+= 1.0
+        sum(ch[2].q) + sum(q)
+    end
+    own_field = let st = (; q = copy(x), n = 1.0), t = 0.0
+        for v in st.q
+            st.q[3] = 0.0
+            t += v
+        end
+        t
+    end
+    # The names of a `let` are gone after it, not what they share.
+    shared = let r = let a = zeros(3), b = copy(x)
+            for k in 1:2
+                a = a .+ k
+                b = b .* k
+            end
+            (; p = a, q = a, b)
+        end
+        r.p[1] + sum(r.b)
+    end
+end
+@testset "jax_source: functions that write fields, scratch, copies of parts" begin
+    x, m = [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0]
+    native = second_compared(jax_second_helpers, x, m)
+    @test native.splat == 16.0
+    @test native.plain_rebound == 8.0
+    @test native.own_field == 4.0
+    @test native.chains == 19.0
+    # Many names in a `let`: the links are of names, not of every way to spell them.
+    names = [Symbol(:v, k) for k in 1:20]
+    many = :(r = let $([:($n = copy(x)) for n in names]...)
+        for k in 1:2; $([:($n = $n .+ k) for n in names]...); end
+        (; $(names...))
+    end; q = r.v1; q .= 0.0; r.v2)
+    pass() = ReactiveKernels._jax_complete_writes(many, [:x], head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ()))
+    pass()
+    @test (@elapsed pass()) < 5
+end
+
 # What the pass leaves as an error for the translation, by the source alone.
 @testset "jax_source: stores that are errors where the other name is read" begin
     errors(ex) = begin
@@ -669,6 +769,16 @@ end
             # A field that a function writes through a view.
             :(st = (; m = copy(m)); second_centred!(st); sum(abs2, st.m)),
             :(w = zeros(3); cache = (; work = w); second_overwritten(cache, x); w),
+            :(c = (; work = zeros(3, 1)); second_scaled(c, x); c.work),
+            :(c = (; work = zeros(3), q = x); second_overwritten(c, x); d = merge(c, (; q = 2 .* x)); d.work),
+            # The value a fold holds may be a row.
+            :(r = [x .* i for i in 1:3]; t = foldl((held, q) -> begin held .*= 0.5; sum(q) > sum(held) ? q : held end, r;
+                                                  init = zero(x)); r[1]),
+            :(r = [x .* i for i in 1:3]; t = foldl((held, q) -> sum(q) > sum(held) ? q : held, r; init = x); t .= 0.0; r[1]),
+            # Two arrays of one name in a loop that a `break` leaves with the one around it.
+            :(a = copy(x); s = 0.0; for i in 1:2, v in a; a = a .+ 1; s += v; s > 100 && break; end; s),
+            :(rows = [x .* i for i in 1:3]; for (k, r) in enumerate(rows); k = 1; r .+= k; end; rows[3]),
+            :(r = let a = copy(x); (; p = a, q = a) end; b = r.p; b .= 0.0; r.q),
             # The inner `a` hides the array.
             :(a = copy(x); b = a; let a = a; b .+= 1; sum(a) end; v = view(a, 1:2); v .+= 1.0; sum(a)))
         @test errors(ex)
@@ -679,7 +789,10 @@ end
                :(a = copy(m); r = [copy(x), copy(x)]; for (k, v) in enumerate(eachcol(a)); r[k] = v; v .= 0.0; end; r[2]),
                :(st = (; m = copy(m), n = 2.0); v = view(st.m, :, 1); v .= 0.0; st.n + sum(v)),
                :(st = (; q = copy(x), p = copy(x)); n = second_leapt(st, 0.1); p = n.p; p .*= -1.0; st.q),
-               :(s = foldl((held, v) -> begin held .+= v; held end, [x, x]; init = zeros(3)); s .+ x))
+               :(s = foldl((held, v) -> begin held .+= v; held end, [x, x]; init = zeros(3)); s .+ x),
+               :(a = copy(m); r = a'[:, 1]; r .= 0.0; a),
+               :(a = copy(m); r = vec(a[1:2, :]); r .= 0.0; a),
+               :(r = [copy(x)]; q = first(r)[1:2]; q .= 0.0; r[1]))
         @test !errors(ex)
     end
 end
@@ -711,8 +824,37 @@ end
     end
     y = x .+ z
 end
+@kernel jax_second_own_let(x::Vector{Float64}) = begin
+    z = begin
+        s = let x = copy(x)
+            x .-= 1.0
+            sum(x)
+        end
+        x .+= s
+        s
+    end
+    y = x .+ z
+end
+# Each arm and each pass writes an array it made.
+@kernel jax_second_own_arrays(x::Vector{Float64}) = begin
+    z = begin
+        s = 0.0
+        if sum(x) > 1
+            x = copy(x)
+            x ./= sum(x)
+            s += x[1]
+        end
+        for k in 1:2
+            x = 2 .* x
+            x[1] = 0.0
+        end
+        s + sum(x)
+    end
+    y = x .+ z
+end
 @testset "jax_source: an input that a statement writes before it names another array" begin
-    for spec in (jax_second_rebound_input, jax_second_perhaps_input, jax_second_perhaps_rebound)
+    second_compared(jax_second_own_arrays, [1.0, 3.0, 4.0])
+    for spec in (jax_second_rebound_input, jax_second_perhaps_input, jax_second_perhaps_rebound, jax_second_own_let)
         @test_throws "writes into `x`, which the kernel reads afterwards" jax_source(spec; want = :y)
     end
 end
