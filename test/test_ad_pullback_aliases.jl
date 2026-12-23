@@ -39,6 +39,11 @@ function disjoint_bytes(p, dx, s, args::Vararg{Any,N}) where {N}
     @allocated ad_value_and_pullback!(p, dx, s, args...)
 end
 
+function check_point(point)
+    RK._ad_separate_shared_leaves(point)
+    @allocated RK._ad_separate_shared_leaves(point)
+end
+
 const n = 16
 const x0 = sin.(1.0:n) ./ 2
 const x1 = cos.(1.0:n) ./ 3
@@ -305,6 +310,52 @@ end
         @test (@inferred RK._ad_shares_memory(x, held, ids)) == shared
         @test check_bytes(x, held, ids) == 0
     end
+end
+
+# One array, or two views that overlap, given for two active inputs: the point's
+# shadow would alias too, and both partial derivatives would be their sum.
+@kernel shared_inputs(x::AbstractVector{Float64}, y::AbstractVector{Float64}) = begin
+    total::Float64 = sum(x .* x .* y)
+    return total
+end
+@kernel shared_fields(r) = begin
+    total = sum(r.a .* r.a .* r.b)
+    return total
+end
+@testset "active inputs that share memory" begin
+    d, active, want = collect(0.1:0.1:0.4), (:x, :y), :total
+    partials(x, y) = (2 .* x .* y, x .* x)
+    for (x, y) in ((x0, x0), (view(d, 1:3), view(d, 2:4)), (view(d, 1:2), view(d, 3:4)), (x0, x1))
+        known, near = partials(x, y), ≈
+        same(g) = all(map(near, values(g), known))
+        @test same(ad_gradient(shared_inputs, REV, x, y; active, want))
+        # Prepared with inputs that share nothing, and with these.
+        for (a, b) in ((deepcopy(x), deepcopy(y)), (x, y))
+            p = prepare_ad(shared_inputs, REV, a, b; active, want)
+            @test same(ad_gradient(p, x, y))
+            @test same(last(ad_value_and_gradient(p, x, y)))
+            into = (zeros(length(x)), zeros(length(y)))
+            x isa Array && @test same(last(ad_value_and_gradient!(p, into, x, y)))
+        end
+        q = prepare_ad_pullback(shared_inputs, REV, 1.0, x, y; active, want)
+        value, cotangents = ad_value_and_pullback(q, 2.0, x, y)
+        @test value ≈ sum(x .* x .* y)
+        @test all(map((c, k) -> c ≈ 2 .* k, cotangents, known))
+    end
+    # The second derivatives, in one direction for each input.
+    second = DifferentiationInterface.SecondOrder(REV, AutoEnzyme(; mode = Enzyme.Forward))
+    u, v = s0, x1
+    h = prepare_ad_hvp(shared_inputs, second, ((u, v),), copy(x0), copy(x0); active, want)
+    curved, linear = only(ad_hvp(h, ((u, v),), x0, x0))
+    @test curved ≈ 2 .* x0 .* (u .+ v) && linear ≈ 2 .* x0 .* u
+    @test d == collect(0.1:0.1:0.4)
+    r = (; a = x0, b = x0)
+    g = ad_gradient(shared_fields, REV, r; active = :r, want)
+    @test g.a ≈ 2 .* x0 .* x0 && g.b ≈ x0 .* x0
+    # Inputs that share nothing are not copied.
+    point = (x0, view(d, 1:2), Ref(1.0), (; x1, n))
+    @test all(map(===, RK._ad_separate_shared_leaves(point), point))
+    @test check_point(point) == 0
 end
 
 @testset "dataflow pullbacks own no storage and take no copy" begin
