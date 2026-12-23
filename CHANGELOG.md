@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.281
+
+- `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
+  `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
+  work in the device form of a method. The positions are `CartesianIndex`es, as in
+  Julia: `getindex.(vec(at), 2)` and `B[at]` read them. `argmin`, `findmin` and
+  `findmax` of a vector translate to JAX and C++ too, where they were refused.
+- `prepare_nonallocating` keeps the storage of these six functions, positions
+  included. Before, each call allocated their results.
+- The device form takes `sum`, `prod`, `maximum` and `minimum` along `dims`.
+
 ## 0.2.280
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
