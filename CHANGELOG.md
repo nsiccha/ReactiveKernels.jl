@@ -49,6 +49,10 @@ are recorded in the git history only.
   follow each other any more. A vector made there by a dotted call, a slice, a
   product, `zeros`, `copy` or a comprehension changes its length in place. Matrices
   of changing size and `vcat` still allocate.
+- `permutedims(x)` of a computed vector takes the same step as
+  `reshape(x, 1, length(x))`: its row reads the vector's own storage, and a warm call
+  allocates nothing. Before, it allocated the header of the row, 48 bytes, in every
+  call.
 
 ## 0.2.273
 

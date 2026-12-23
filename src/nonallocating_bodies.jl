@@ -890,7 +890,7 @@ function _body_call_keeps!(flow::_BodyFlow, held::_BodyHeld, ex::Expr)
         # A call of numbers alone has no array to keep.
         any(T -> !_update_bits_type(T), types) || return (false, false)
         _body_call_keeps(callee, types),
-        callee !== nothing && something(callee) in (reshape, vec, dropdims)
+        callee !== nothing && something(callee) in (reshape, vec, dropdims, permutedims)
     end
     keeps || reshapes || return
     reached = Set{Int}()

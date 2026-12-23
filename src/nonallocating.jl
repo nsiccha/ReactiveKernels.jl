@@ -5532,6 +5532,16 @@ end
 # A BLAS product reads a flattened matrix by its address too.
 @inline _vector_reader(x::Matrix) = Base.ReshapedArray(x, (length(x),), ())
 
+# `permutedims(x)` of a vector gives the vector itself as one row, so it is the
+# `reshape` that Base makes of it. Any other call stays as it is.
+function _nonalloc_row_reshape(prog, call, owners, types)
+    Meta.isexpr(call, :call, 2) && call.args[2] isa Symbol &&
+        _nonalloc_callee(first(call.args), prog.ops) === permutedims || return call
+    A = _nonalloc_array_type(prog, call.args[2], owners, types)
+    A isa DataType && A <: Vector || return call
+    Expr(:call, GlobalRef(Base, :reshape), call.args[2], 1, Colon())
+end
+
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
                                 reader, outer, operand)
     Meta.isexpr(call, :call) || return call
@@ -5652,8 +5662,10 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             replacement === x && (replacement = Expr(:call, x.args...))
             replacement.args[i] = child
         end
-        _nonalloc_header_call!(prog, replacement, owners, types, definitions, constants,
-                               reader, outer, operand)
+        call = _nonalloc_row_reshape(prog, replacement, owners, types)
+        header = _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
+                                        reader, outer, operand)
+        header === call ? replacement : header
     end
     for (i, st) in pairs(body.args)
         if Meta.isexpr(st, :if) && !_has_plate_block(st)
@@ -5670,7 +5682,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
-        name, rhs = st.args
+        name, rhs = st.args[1], _nonalloc_row_reshape(prog, st.args[2], owners, types)
         # A named gather, reshape or vec can also be the operand. Its assignment
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing

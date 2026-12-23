@@ -137,6 +137,38 @@ end
     total = sum(abs2, a) + sum(abs2, b) + sum(abs2, c)
 end
 
+# `permutedims` of a computed vector: beside a matrix, inside a nested broadcast,
+# read twice, in a product and as a result. `transpose` and `adjoint` of one are
+# wrappers, which cost nothing.
+@kernel turned(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    s = exp.(q)
+    a = z .+ permutedims(s)
+    b = z .* sin.(permutedims(q .* 2.0))
+    d = z .- transpose(s) .+ s'
+    total = sum(abs2, a) + sum(b) + sum(abs2, d)
+end
+@kernel turned_twice(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(exp.(q))
+    a = z .+ row
+    total = sum(a) + sum(abs2, row)
+end
+@kernel turned_product(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(cos.(q))
+    c = q * row
+    e = row * permutedims(row)
+    total = sum(abs2, c) + e[1, 1]
+end
+@kernel turned_result(q::Vector{Float64}) = begin
+    s = 2.0 .* q
+    row = permutedims(s)
+end
+# The caller's own array.
+@kernel turned_input(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(q)
+    a = row .* 3.0
+    total = sum(z .+ a) + sum(row)
+end
+
 # This declaration converts, so the assignment has to run.
 @kernel converted_column(q::Vector{Float64}, z::Matrix{Float64}) = begin
     w = q[1] .* z
@@ -270,6 +302,43 @@ calls(x, f) = x isa Expr ?
     else
         @test_skip "warm product gradients without a copy of the constant matrix"
     end
+end
+
+@testset "permutedims of a vector" begin
+    q = [0.61, -0.23, 1.2, 2.4]
+    x = collect(0.3:0.1:0.8)
+    z = [0.3 -0.2 1.1 0.4; 0.7 0.5 -0.6 0.9; -1.0 0.2 0.1 0.8]
+    check(turned, (:q, :z),
+          [(q, z), (-q, z[1:1, :]), (q[1:1], z[:, 1:1]), (repeat(x, 20), repeat(z, 10, 30))])
+    bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+    # A row that is read twice has a header of its own, which a call keeps. A
+    # gradient makes it anew, as for `reshape`.
+    for spec in (turned_twice, turned_product)
+        plain = prepare(spec; have = (:q, :z), want = :total)
+        kept = prepare_nonallocating(spec; have = (:q, :z), want = :total)
+        # Another length, and back.
+        for (v, m) in ((q, z), (q[1:2], z[:, 1:2]), (q, z))
+            @test kept(v, m) ≈ plain(v, m)
+            @test bytes(kept, v, m) == 0
+        end
+        g, ref = similar(q), similar(q)
+        ad_value_and_gradient!(prepare_ad(kept, backend, q, z; active = :q), g, q, z)
+        ad_value_and_gradient!(prepare_ad(plain, backend, q, z; active = :q), ref, q, z)
+        @test g ≈ ref
+    end
+    plain, kept = prepare(turned_result; want = :row), prepare_nonallocating(turned_result; want = :row)
+    for v in (q, x, -q, x)
+        @test kept(v)::Matrix{Float64} == plain(v)
+        @test bytes(kept, v) == 0
+        @test !Base.mightalias(kept(v), v)
+    end
+    # The row of an input is the caller's array: read, and never written.
+    given = copy(q)
+    plain, kept = prepare(turned_input; want = :total), prepare_nonallocating(turned_input; want = :total)
+    for scale in (1.0, -2.0)
+        @test kept(q, scale .* z) ≈ plain(q, scale .* z)
+    end
+    @test q == given
 end
 
 @testset "declared types keep the in-place readers" begin
