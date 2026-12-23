@@ -2731,6 +2731,12 @@ end
 @inline _plate_simd_cells(axes::Tuple{Any}) = only(axes)
 @inline _plate_simd_cells(axes::Tuple) = CartesianIndices(axes)
 
+# The one axis of a plate over arrays of several dimensions that all have its
+# axes: the cells in memory order, read by linear index. Base's `@simd` over
+# `CartesianIndices` starts a new vector loop at every column, 24 times slower
+# than this one where a column has four rows.
+@inline _plate_linear_axes(axes::Tuple) = (Base.OneTo(prod(map(length, axes))),)
+
 # The leftover cells of a vector-softplus plate (vector_tails.jl). `width` is
 # the cells one vector step holds (`_vector_doubles`). A primal call runs the
 # loop over whole steps and the leftover cells as one more step of `width`

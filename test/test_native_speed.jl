@@ -148,8 +148,8 @@ end
     end
 end
 
-@testset "a plate over matrices against a plain loop" begin
-    A, B = [sin(i * j) for i in 1:100, j in 1:20], [cos(i + j) for i in 1:100, j in 1:20]
+@testset "a plate over matrices against a plain loop, $m rows" for (m, n) in ((100, 20), (4, 500))
+    A, B = [sin(i * j) for i in 1:m, j in 1:n], [cos(i + j) for i in 1:m, j in 1:n]
     for k in (prepare(plate_matrices), prepare_nonallocating(plate_matrices, A, B))
         @test k(A, B) ≈ plain_matrices(A, B) rtol = 1e-12
         @test least_ratio(k, plain_matrices, A, B) < LIMIT

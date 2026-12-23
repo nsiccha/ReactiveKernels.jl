@@ -927,7 +927,7 @@ end
 const _PR_PROGRAM_INERT = Any[Base.typeof, Base.eltype, Base.axes, Base.size,
     Base.length, Base.eachindex, Base.isempty, Base.CartesianIndices, Base.CartesianIndex, Base.:!,
     _promote_op, _plate_result_eltype, _plate_require_axes, _plate_broadcast_shape,
-    _plate_simd_cells, _plate_spans_axis, _plate_total_seed,
+    _plate_simd_cells, _plate_linear_axes, _plate_spans_axis, _plate_total_seed,
     Base.zero, Base.one, Base.:<, Base.:(==)]
 
 function _pr_call_function(head, mod::Module, values::Dict{Symbol,Any})

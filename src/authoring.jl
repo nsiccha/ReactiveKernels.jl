@@ -6580,6 +6580,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             nothing : get(branch_arm_specs, outputs[1][1], nothing)
         branch_arms === nothing &&
             (branch_arms = get(ordinary_branch_arms, authored_rhs, nothing))
+        # The recorded source is what every later reader sees, so an `@.` in it
+        # is expanded here, as it is in the operation's own body.
+        plate_expr === nothing && (rhs = _kernel_expand_dots(rhs, mod))
         op = plate_expr === nothing ? _kernel_operation(
             rhs, deps, known; pure = !effectful, mod = mod,
             nested_specs = nested_specs, branch_arms = branch_arms) :

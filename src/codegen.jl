@@ -7480,18 +7480,47 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
     end
     isempty(checks) && return cell_loop
     direct = Set{Symbol}(raw for (prepared, raw) in mapping if _any_of(a -> a === prepared, prepared_arguments))
+    arrays = [valtype(callvalues[position]) for (position, prepared) in enumerate(prepared_arguments)
+              if prepared !== nothing && haskey(mapping, prepared)]
     # One batched argument: the plate's axes are its own, so broadcasting never
     # extrudes it, and the one loop reads it directly with no check.
     if count(!isnothing, raw_arguments) == 1
         reads = Dict{Symbol,Symbol}(prepared => raw for (prepared, raw) in mapping
                                     if _any_of(a -> a === prepared, prepared_arguments))
-        return _plate_direct_reads(_substitute_symbols(cell_loop, reads), direct)
+        loop = _plate_direct_reads(_substitute_symbols(cell_loop, reads), direct)
+        return _plate_linear_arrays(arrays) ? _plate_linear_loop(loop, direct) : loop
     end
     copy || return cell_loop
     spans = foldl((left, right) -> Expr(:&&, left, right), checks)
-    Expr(:if, spans,
-         Expr(:block, _plate_direct_reads(_substitute_symbols(cell_loop, mapping), direct)),
-         Expr(:block, cell_loop))
+    direct_loop = _plate_direct_reads(_substitute_symbols(cell_loop, mapping), direct)
+    length(arrays) == length(checks) && _plate_linear_arrays(arrays) &&
+        (direct_loop = _plate_linear_loop(direct_loop, direct))
+    Expr(:if, spans, Expr(:block, direct_loop), Expr(:block, cell_loop))
+end
+
+# Dense arrays with one-based axes and the same number of dimensions, at least
+# two: with equal axes, one linear index names the same cell in each.
+_plate_linear_arrays(types) = !isempty(types) &&
+    _all_of(T -> T isa DataType && T <: Array && ndims(T) > 1, types) &&
+    allequal(map(ndims, types))
+
+# The direct `@simd` loop over linear indices (`_plate_linear_axes`), or `loop`
+# itself where it is another loop or its cells read their index elsewhere.
+function _plate_linear_loop(loop, direct::Set{Symbol})
+    plate = _index_run_simd_plate(loop)
+    plate === nothing && return loop
+    _, index, cellbody = plate
+    only_reads(x) = x === index ? false : !(x isa Expr) ||
+        (x.head === :call && length(x.args) == 3 &&
+         x.args[1] == GlobalRef(@__MODULE__, :_plate_read) && x.args[3] === index &&
+         x.args[2] isa Symbol && _symbol_in(x.args[2], direct)) || _all_of(only_reads, x.args)
+    only_reads(cellbody) || return loop
+    cells = GlobalRef(@__MODULE__, :_plate_simd_cells)
+    linear(x) = !(x isa Expr) || x.head === :quote ? x :
+        _index_run_call(x, cells, 1) ?
+            Expr(:call, cells, Expr(:call, GlobalRef(@__MODULE__, :_plate_linear_axes), x.args[2])) :
+            Expr(x.head, Any[linear(a) for a in x.args]...)
+    linear(loop)
 end
 
 # `node` with each cell read `_broadcast_getindex(arg, index)` of an argument

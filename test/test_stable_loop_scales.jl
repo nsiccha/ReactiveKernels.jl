@@ -318,7 +318,8 @@ mentions(ex::GlobalRef, name) = ex == GlobalRef(RK, name) ? 1 : 0
     @test k([2.0, 0.3], x) ≈ x .* exp(-0.6)
     @test EXPONENTS[] == 1
     if Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
-        warm_bytes(k, args...) = (k(args...); k(args...); @allocated k(args...))
+        warm_bytes(k::K, args::Vararg{Any,N}) where {K,N} =
+            (k(args...); k(args...); @allocated k(args...))
         # A whole number has no shared part; its operand must not allocate either.
         for (kernel, args) in ((dotted_divisor, (0.3, x)), (dotted_unit_divisor, (0.3, x)),
                                (dotted_read_divisor, ([0.1, 0.3], x)), (dotted_whole_divisor, (2, x)))

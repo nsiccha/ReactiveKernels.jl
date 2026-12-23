@@ -954,8 +954,11 @@ _slot_holds_arrays(T) = !isbitstype(T) &&
     (!isconcretetype(T) || T <: Union{AbstractArray,Tuple,NamedTuple})
 
 _copy_slot_value!(destination, source) = _copy_slot_value(source)
-_copy_slot_value!(destination::T, source::T) where {T<:Union{Tuple,NamedTuple}} =
+# Inlined, so that a slot's tuple of arrays is not boxed for the call.
+@inline _copy_slot_value!(destination::T, source::T) where {T<:Tuple} =
     map(_copy_slot_value!, destination, source)
+@inline _copy_slot_value!(destination::T, source::T) where {T<:NamedTuple} =
+    T(map(_copy_slot_value!, Tuple(destination), Tuple(source)))
 function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
     axes(destination) == axes(source) || return _copy_slot_value(source)
     _slot_holds_arrays(eltype(source)) || return copyto!(destination, source)
