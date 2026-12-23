@@ -86,7 +86,8 @@ end
     for x in g.iter
         (j += 1) == 1 && continue
         top = mark(arena)
-        _stack!(out, _column(arena, g.f(x)), j)
+        column = _column(arena, g.f(x))
+        size(column) == size(one) ? _stack!(out, column, j) : fail!(arena, WRONG_SHAPE)
         compact(arena, top, ())
     end
     out
@@ -95,8 +96,13 @@ end
 @inline _column(arena, r::NTuple{N,T}) where {N,T<:Number} = _made_of(arena, T, (N,), r)
 _column_type(::Type{T}) where {T} = T
 _column_type(::Type{<:NTuple{N,T}}) where {N,T<:Number} = Vector{T}
-@generated _stacks(::Arena{B}, ::Type{T}) where {B,T} = (T <: Union{Number,DeviceArray{<:Number}} || T <: NTuple{<:Any,Number}) &&
-    isconcretetype(T) && any(V -> eltype(V) === (T <: Tuple ? fieldtype(T, 1) : eltype(T)), B.parameters)
+# A tuple of different types makes a matrix of abstract numbers in Julia, which has no place here.
+@generated function _stacks(::Arena{B}, ::Type{T}) where {B,T}
+    isconcretetype(T) || return false
+    entry = T <: Union{Number,DeviceArray{<:Number}} ? eltype(T) :
+        T <: Tuple{Number,Vararg{Number}} && allequal(fieldtypes(T)) ? fieldtype(T, 1) : return false
+    any(V -> eltype(V) === entry, B.parameters)
+end
 # Whether values of type `T`, which may be a union, are the arena's vectors of numbers
 # of one type that it has room for, and that type.
 @generated _makes_list(::Arena{B}, ::Type{T}) where {B,T} = T !== Union{} &&

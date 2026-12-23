@@ -29,9 +29,10 @@ const DeviceVector{T} = Union{DeviceArray{T,1}, SubArray{T,1,<:DeviceArray}, Bas
 @inline _in_column(m::_Upper, j::Int) = (1, j)
 
 @inline function _product(a, b, dims)
-    arena, S = _arena(a), Base.promote_op(*, eltype(a), eltype(b))
+    # `promote_op` would leave its loop over the types in a shader.
+    arena, product = _arena(a), zero(eltype(a)) * zero(eltype(b))
     size(a, 2) == size(b, 1) || (fail!(arena, WRONG_SHAPE); dims = map(_ -> 0, dims))
-    out = allocate(arena, Base.promote_op(+, S, S), dims)
+    out = allocate(arena, typeof(product + product), dims)
     length(out) == 0 && return out
     for j in 1:size(b, 2), i in 1:size(a, 1)
         (from, to), (top, bottom) = _in_row(a, i), _in_column(b, j)

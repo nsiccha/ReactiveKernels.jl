@@ -205,6 +205,7 @@ end
     gammas = random_gammas(folded, 0, 4, shape)
     picks = [random_index(folded, i, n) for i in 1:5]
     coin = random_bool(folded, 3)
+    either = random_uniform(ifelse(again, folded, key), 1) + (folded == key ? 1.0 : 0.0) + random_uniform(folded % UInt64, 2)
     chained = let k = key, state = (key, 0.0)
         for i in 1:n
             k = random_fold(k, i)
@@ -216,11 +217,25 @@ end
 @kernel wgsl_fold(key::Int) = begin
     y = random_fold(key, 1)
 end
+@kernel wgsl_unsigned(key::Int) = begin
+    y = random_uniform(key % UInt64, 0)
+end
 @kernel wgsl_fold_sum(key::Int) = begin
     y = random_uniform(random_fold(key, 1) + 1, 0)
 end
 @testset "wgsl_source: random draws" begin
-    want = (:uniform, :normals, :uniforms, :gammas, :picks, :coin, :chained)
+    want = (:uniform, :normals, :uniforms, :gammas, :picks, :coin, :chained, :either)
+    # The ends of the 32-bit words of a block, where rounding would reach 0, 1/2 or 1.
+    unit(high, low) = ReactiveKernels.ProceduresWGSL._unit32(high, low)
+    signed(high, low) = ReactiveKernels.ProceduresWGSL._signed_unit32(high, low)
+    for high in (0x00000000, 0x00000001, 0x000000ff, 0x00000100, 0x7fffffff, 0x80000000, 0xffffffff), low in (0x00000000, 0x00000fff, 0x00001000, 0xffffffff)
+        u = ReactiveKernels._random_unit((UInt64(high) << 32) | low)
+        @test unit(high, low) == Float32(u, RoundToZero) && 0 < unit(high, low) < 1
+        @test signed(high, low) == Float32(u < 0.5 ? u : u - 1.0, RoundToZero)
+    end
+    index(word, n) = ReactiveKernels.ProceduresWGSL._index32((word >> 32) % UInt32, word % UInt32, n % UInt32) % Int
+    @test all(index(w, n) == ReactiveKernels._random_index_candidate(w % Int64, n) for n in (1, 2, 3, 1000, 2^31 - 1)
+              for w in (UInt64(0), UInt64(1), UInt64(3), UInt64(615), UInt64(616), typemax(UInt64), 0x0000000100000000, 0x123456789abcdef0))
     source = wgsl_source(wgsl_draws, 1, 3, 2.5, true; want)
     @test occursin("Copyright (c) 2021: JuliaRandom", source.shader)
     # Keys and counters of either sign, up to the ends of 32 bits.
@@ -235,19 +250,9 @@ end
             @test isapprox(got[string(name)], expected; rtol = 1e-6, atol = 3e-7)
         end
         @test got["picks"] == reduce(vcat, getindex.(native, 5)) && got["coin"] == getindex.(native, 6)
-        # The ends of the 32-bit words of a block, where rounding would reach 0, 1/2 or 1.
-        unit(high, low) = ReactiveKernels.ProceduresWGSL._unit32(high, low)
-        signed(high, low) = ReactiveKernels.ProceduresWGSL._signed_unit32(high, low)
-        for high in (0x00000000, 0x00000001, 0x000000ff, 0x00000100, 0x7fffffff, 0x80000000, 0xffffffff), low in (0x00000000, 0x00000fff, 0x00001000, 0xffffffff)
-            u = ReactiveKernels._random_unit((UInt64(high) << 32) | low)
-            @test unit(high, low) == Float32(u, RoundToZero) && 0 < unit(high, low) < 1
-            @test signed(high, low) == Float32(u < 0.5 ? u : u - 1.0, RoundToZero)
-        end
-        index(word, n) = ReactiveKernels.ProceduresWGSL._index32((word >> 32) % UInt32, word % UInt32, n % UInt32) % Int
-        @test all(index(w, n) == ReactiveKernels._random_index_candidate(w % Int64, n) for n in (1, 2, 3, 1000, 2^31 - 1)
-                  for w in (UInt64(0), UInt64(1), UInt64(3), UInt64(615), UInt64(616), typemax(UInt64), 0x0000000100000000, 0x123456789abcdef0))
     end
     @test_throws "a key of 64 bits, which `random_fold` gives, in an array or a result" wgsl_source(wgsl_fold, 1)
+    @test_throws "a key of the type `UInt64`" wgsl_source(wgsl_unsigned, 1)
     @test_throws "a key of 64 bits, which `random_fold` gives, in `add_int`" wgsl_source(wgsl_fold_sum, 1)
 end
 
