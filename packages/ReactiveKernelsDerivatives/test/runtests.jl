@@ -4,7 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot
-import Enzyme
+import Enzyme, LogExpFunctions
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module In64
@@ -97,6 +97,35 @@ end
         round(1e9slope; digits = 1), " ns (", round(slope / density; digits = 2), " times), Enzyme ",
         round(1e9reference; digits = 1), " ns")
     @test slope <= 5 * density
+end
+
+# The gradient in the form that runs on a GPU, called once.
+function on_device(g, q::V, z::V) where {T,V<:Vector{T}}
+    once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :z => V], outputs = (:lp, :slope),
+        body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :z))])
+    p = update_in_place(once)
+    m = prepare_device(p, 1; storage = storage_needed(p, q, z))
+    value, slope = zeros(T, 1), zeros(T, length(q), 1)
+    @test all(iszero, launch!(m, [-1], (value, slope), (reshape(q, :, 1), reshape(z, :, 1))))
+    value[1], slope[:, 1]
+end
+@testset "derivatives with branches: $name, $T" for T in (Float64, Float32), name in keys(In64.BRANCHING)
+    kernel = (T === Float64 ? In64 : In32).BRANCHING[name]
+    g = gradient_kernel(kernel; active = :q)
+    ours, theirs = prepare(g), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    close(a, b) = all(@. abs(a - b) <= 32 * eps(T) * max(1, abs(b)))
+    for (q, z) in ((T[0.5, 0.25, 0.75], T[0, 2, 3]), (T[0.5, 2, 0.75], T[0.5, 0, 0.25]))
+        name === :with_logsubexp && (z = z .+ 1)
+        value, slopes = theirs(q, z)
+        # Where both arguments are equal, Enzyme 0.13 gives one of them the whole
+        # derivative of `logaddexp`, and the other nothing. It is a half for each.
+        name === :with_logaddexp && (slopes = @. 1 / (1 + exp(z - q)) + 2 / (1 + exp(z - 2q)))
+        agrees((v, s)) = close(v, value) && close(s, slopes)
+        @test agrees(ours(q, z)) && eltype(last(ours(q, z))) === T
+        @test agrees(on_device(g, q, z))
+        T === Float64 && ReactiveKernels._js_default_node() !== nothing &&
+            @test agrees(only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, z)])).value)
+    end
 end
 
 # A loop written by the author, in each of the ways one can be written.

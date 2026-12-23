@@ -2,6 +2,7 @@
 # file is included in. Together they use everything the first version covers.
 
 using LinearAlgebra: dot
+using LogExpFunctions: logaddexp, logsubexp, xlog1py, xlogy
 using ReactiveKernels
 
 const V, M, HALF = Vector{T}, Matrix{T}, T(1) / 2
@@ -58,6 +59,25 @@ end
     fit = normal(y, level, precision)
     lp::T = fit - sum(cos, q) - sum(q .^ 2) / 2
 end
+
+# Derivatives that the table writes with branches, at the places where they branch.
+# `z` is also a name that the table gives to steps of its own.
+@kernel with_xlogy(q::V, z::V) = begin
+    lp::T = sum(xlogy.(z, q)) + sum(xlogy.(q, z .+ 1))
+end
+@kernel with_xlog1py(q::V, z::V) = begin
+    lp::T = sum(xlog1py.(z, q)) + sum(xlog1py.(q, z))
+end
+@kernel with_powers(q::V, z::V) = begin
+    lp::T = sum(z .^ q) + sum(q .^ q)
+end
+@kernel with_logaddexp(q::V, z::V) = begin
+    lp::T = sum(logaddexp.(q, z)) + sum(logaddexp.(z, 2 .* q))
+end
+@kernel with_logsubexp(q::V, z::V) = begin
+    lp::T = sum(logsubexp.(q, z))
+end
+const BRANCHING = (; with_xlogy, with_xlog1py, with_powers, with_logaddexp, with_logsubexp)
 
 const N, GROUPS, COLUMNS = 24, 4, 3
 noise(i) = T(sin(12.9898 * i) / 2)

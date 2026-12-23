@@ -50,45 +50,82 @@ plus!(b::Builder, T::Type, c, p) = over_entries!(b, +, c, p)
 over!(b::Builder, T::Type, c::Number, y::Number) = literal(T, T(c) / T(y))
 over!(b::Builder, T::Type, c, y) = over_entries!(b, /, c, floating!(b, T, y))
 
+"""
+The derivatives of one call as the table gives them: `call` is the call for a
+message, and `names` holds what the names in the table's expressions stand for.
+The operands get names of their own there, as an expression can set a name, such
+as `z`, that an operand of the kernel has too.
+"""
+struct Rule
+    call::String
+    names::Dict{Symbol,Any}
+end
+unknown(rule::Rule, x) = refuse("the derivative of ", rule.call, ", as it is written with `", x, "`")
+
+function rule_of(s::Statement)
+    rule = Rule(show_call(s.ref, s.dotted), Dict{Symbol,Any}())
+    stand_in(x) = x
+    stand_in(x::Symbol) = (name = Symbol("#", length(rule.names) + 1); rule.names[name] = x; name)
+    rule, scalar_partials(s.f, stand_in(s.name), Any[stand_in(a) for a in s.args])
+end
+
 # A function in an expression of the table: named there, a name of Base, or the
 # function itself.
-table_name(x::GlobalRef) = x
-function table_name(x::Function)
+table_name(::Rule, x::GlobalRef) = x
+function table_name(rule::Rule, x::Function)
     mod, name = parentmodule(x), nameof(x)
-    isdefined(mod, name) && getglobal(mod, name) === x || refuse("the derivative `", x, "`, a function without a name")
+    isdefined(mod, name) && getglobal(mod, name) === x || unknown(rule, x)
     GlobalRef(mod, name)
 end
-table_name(x::Symbol) = GlobalRef(Base, x)
-table_name(x) = refuse("the derivative `", x, "`")
+table_name(rule::Rule, x::Symbol) = isdefined(Base, x) ? GlobalRef(Base, x) : unknown(rule, x)
+table_name(rule::Rule, x) = unknown(rule, x)
 named(ref::GlobalRef) = getglobal(ref.mod, ref.name)
 
 "An expression over numbers, as the table of derivatives gives it, over entries."
-partial!(b::Builder, T::Type, x) = floating!(b, T, x)
-function partial!(b::Builder, T::Type, ex::Expr)
-    ex.head === :let && return partial!(b, T, ex.args[2])
-    ex.head === :block && return partial!(b, T, only(a for a in ex.args if !(a isa LineNumberNode)))
-    ex.head === :if && return over_entries!(b, ifelse, (partial!(b, T, a) for a in ex.args)...)
-    ex.head === :call || refuse("the derivative `", ex, "`")
-    ref = table_name(ex.args[1])
-    args = Any[partial!(b, T, a) for a in ex.args[2:end]]
+partial!(b::Builder, T::Type, x, rule::Rule) = floating!(b, T, x)
+function partial!(b::Builder, T::Type, x::Symbol, rule::Rule)
+    haskey(rule.names, x) && return floating!(b, T, rule.names[x])
+    constant = isdefined(Base, x) ? getglobal(Base, x) : nothing
+    constant isa Number ? literal(T, constant) : unknown(rule, x)
+end
+function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
+    ex.head === :let && return partial!(b, T, ex.args[2], rule)
+    if ex.head === :block
+        steps, rule = filter(a -> !(a isa LineNumberNode), ex.args), Rule(rule.call, copy(rule.names))
+        for step in steps[1:end-1]
+            Meta.isexpr(step, :(=), 2) && step.args[1] isa Symbol || unknown(rule, step)
+            rule.names[step.args[1]] = partial!(b, T, step.args[2], rule)
+        end
+        return partial!(b, T, last(steps), rule)
+    elseif ex.head === :comparison
+        pairs = [Expr(:call, ex.args[i+1], ex.args[i], ex.args[i+2]) for i in 1:2:length(ex.args)-2]
+        return partial!(b, T, foldl((x, y) -> Expr(:&&, x, y), pairs), rule)
+    end
+    # Both sides are computed for every entry. A rule with a side that can throw is
+    # a function of its own, like `by_exponent`.
+    f = ex.head === :if ? ifelse : ex.head === :&& ? (&) : ex.head === :|| ? (|) : nothing
+    f === nothing || return over_entries!(b, f, (partial!(b, T, a, rule) for a in ex.args)...)
+    ex.head === :call || unknown(rule, ex)
+    ref = table_name(rule, ex.args[1])
+    args = Any[partial!(b, T, a, rule) for a in ex.args[2:end]]
     named(ref) === (/) ? over!(b, T, args...) : call!(b, named(ref), ref, args; dotted = true)
 end
 
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
-function scaled!(b::Builder, T::Type, c, p)
+function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     p isa Number && iszero(p) && return nothing
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
     end
     if Meta.isexpr(p, :call)
-        f = named(table_name(p.args[1]))
-        f === inv && return over!(b, T, c, partial!(b, T, p.args[2]))
-        f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3]))
+        f = named(table_name(rule, p.args[1]))
+        f === inv && return over!(b, T, c, partial!(b, T, p.args[2], rule))
+        f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3], rule))
         # Two numbers in a row are one: `-0.5 * (2 * x)`.
         f === (*) && length(p.args) == 3 && c isa Number && p.args[2] isa Number &&
-            return scaled!(b, T, times!(b, T, c, p.args[2]), p.args[3])
+            return scaled!(b, T, times!(b, T, c, p.args[2]), p.args[3], rule)
     end
-    times!(b, T, c, partial!(b, T, p))
+    times!(b, T, c, partial!(b, T, p, rule))
 end
 
 "The cotangent `c` of the array `x` as an array."
@@ -151,12 +188,12 @@ function entry_rule!(w::Sweep, s::Statement, c)
     end
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
-    partials = scalar_partials(s.f, s.name, s.args)
-    partials === nothing && refuse("no derivative is known for ", show_call(s.ref, s.dotted))
+    rule, partials = rule_of(s)
+    partials === nothing && refuse("no derivative is known for ", rule.call)
     for (x, p) in zip(s.args, partials)
         is_active(b, x) || continue
-        p === nothing && refuse(show_call(s.ref, s.dotted), " has no derivative in `", x, "`")
-        hand_entries!(w, s, x, scaled!(b, T, c, p))
+        p === nothing && refuse(rule.call, " has no derivative in `", x, "`")
+        hand_entries!(w, s, x, scaled!(b, T, c, p, rule))
     end
 end
 

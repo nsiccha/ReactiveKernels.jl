@@ -60,7 +60,10 @@ function scalar_partials(f, result::Symbol, args::Vector{Any})
     # The table's `signbit` has no JavaScript.
     f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
     try
-        RK._pr_partials(f, result, args)
+        partials = RK._pr_partials(f, result, args)
+        # The table's is `NaN` for every power of 0.
+        f === (^) && args[2] isa Symbol && (partials[2] = :($by_exponent($(args[1]), $(args[2]), $result)))
+        partials
     catch e
         e isa RK._PRIneligible || rethrow()
         nothing

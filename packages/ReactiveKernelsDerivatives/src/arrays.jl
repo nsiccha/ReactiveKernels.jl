@@ -45,3 +45,8 @@ sizes_differ(x, y) = throw(DimensionMismatch(
 
 # The cotangent of `x` in `A * x`, given that of the product.
 @inline transposed_times(A, c) = transpose(A) * c
+
+# The derivative of `power = x^y` in `y`. A positive power of 0 stays 0. A power of
+# a negative number exists only for whole `y`, so that it has no derivative.
+@inline by_exponent(x, y, power) = x > 0 ? power * oftype(power, log(x)) :
+    x == 0 && y > 0 ? zero(power) : oftype(power, NaN)
