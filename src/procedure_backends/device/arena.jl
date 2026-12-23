@@ -281,7 +281,7 @@ end
 
 @generated function _arena_of(bc::Broadcast.Broadcasted)
     leaves = _leaves(bc, :bc)
-    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped}, leaves)
+    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped,Positions}, leaves)
     Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :(_arena($(last(leaves[k])))))
 end
 @generated function _shape(arena, bc::Broadcast.Broadcasted)
@@ -446,13 +446,8 @@ end
 end
 @inline _neutral(op::Union{typeof(+),typeof(Base.add_sum)}, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
 @inline _neutral(op::Union{typeof(*),typeof(Base.mul_prod)}, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
-@inline Base.sum(a::DeviceArray) = mapreduce(identity, Base.add_sum, a)
-@inline Base.sum(f, a::DeviceArray) = mapreduce(f, Base.add_sum, a)
+include("along.jl")
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
-for (name, op) in ((:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
-    @eval @inline Base.$name(a::DeviceArray) = mapreduce(identity, $op, a)
-    @eval @inline Base.$name(f, a::DeviceArray) = mapreduce(f, $op, a)
-end
 @inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)
     total = zero(Base.promote_op(*, eltype(a), eltype(b)))
     _same_shape(a, b) || return total
