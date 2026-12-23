@@ -4317,9 +4317,10 @@ end
 # rewrite folded, or a bound array.
 function _pr_constant_slots!(slots::Dict{Symbol,Int}, node)
     node isa Expr && node.head !== :quote || return slots
-    if node.head === :(=) && node.args[1] isa Symbol
-        slot = haskey(slots, node.args[1]) ? nothing : _constant_slot(node.args[2])
-        slots[node.args[1]] = slot === nothing ? 0 : slot
+    name = node.head === :(=) ? node.args[1] : nothing
+    if name isa Symbol
+        slot = haskey(slots, name) ? nothing : _constant_slot(node.args[2])
+        slots[name] = slot === nothing ? 0 : slot
     end
     foreach(arg -> _pr_constant_slots!(slots, arg), node.args)
     slots
