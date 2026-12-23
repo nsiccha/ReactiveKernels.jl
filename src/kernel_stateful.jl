@@ -951,6 +951,12 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
         authored_declarations = Tuple{Symbol,Any}[
             (get(renames, local_name, local_name), T) for (local_name, T) in
             _kernel_enclosing_declarations(original_statements, endpoint_formals[name])]
+        # `f(x)::T = …` converts its result to `T`, as a Julia method does, so
+        # the endpoint's result is a typed local too. Where the result already
+        # is a value declared with a builtin scalar `T`, or a caller declares it
+        # so again, `_kernel_assignment_identity` keeps the two one value.
+        endpoint_returns[name] == GlobalRef(Core, :Any) ||
+            push!(authored_declarations, (name, endpoint_returns[name]))
         endpoint_exprs[name] = _kernel_expand(
             body, signature, nothing, mod; nested_specs = copy(state.nested_specs),
             authored_declarations)

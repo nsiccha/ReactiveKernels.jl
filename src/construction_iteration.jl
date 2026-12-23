@@ -107,6 +107,14 @@ function _all_of(f, itr)
     return true
 end
 
+"""`foreach(f, itr)` as a loop. JSON extends `foreach` for its lazy values."""
+function _each(f, itr)
+    for x in itr
+        f(x)
+    end
+    return nothing
+end
+
 """`sum(f, itr; init = 0)` as a loop."""
 function _sum_of(f, itr)
     total = 0

@@ -196,7 +196,7 @@ function _jax_checking_helpers(helpers)
         end
     end
     while !isempty(pending)
-        foreach(reach!, readers[pop!(pending)])
+        _each(reach!, readers[pop!(pending)])
     end
     checking
 end

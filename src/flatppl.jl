@@ -2117,8 +2117,9 @@ DistributionKernels that makes a sampler reject the trial point answers NaN
 instead. RK must see that the parameter is never a negative number, as with
 `exp(x)`, since Julia stops with an error there. List a real input in
 `nonnegative` if the caller guarantees this for it.
-Supply valid arguments on the selected path. Guarded array reads, package
-translations in an arm and empty scans are unsupported.
+Supply valid arguments on the selected path. An arm can read an array and call
+an elementwise function such as `loggamma`. A call that a package translates
+with `_flatppl_function_call` is refused in an arm, and an empty scan anywhere.
 The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,

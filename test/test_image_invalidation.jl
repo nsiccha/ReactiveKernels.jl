@@ -66,15 +66,41 @@ shapes = Any[
         :(RGF.generated_callfunc(f::RGF.RuntimeGeneratedFunction{A,GuardTag,B,C}, args...) where
             {A,B,C} = nothing),
 ]
-for (name, definition) in shapes
-    log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
-    try
-        Core.eval(Main, definition)
-    finally
-        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+function count_drops(shapes)
+    for (name, definition) in shapes
+        log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+        try
+            Core.eval(Main, definition)
+        finally
+            ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+        end
+        println("SHAPE\t", name, "\t", length(dropped(log)))
     end
-    println("SHAPE\t", name, "\t", length(dropped(log)))
 end
+count_drops(shapes)
+# The code that prints JAX is compiled by the first text of a process, here. A
+# package that prints one in its own image would lose it when JSON or
+# DataStructures loads later.
+struct LaterValue end
+@kernel guard_text(x::Vector{Float64}, group::Vector{Int64}, scale::Float64) = begin
+    centred = plate(x, Ref(scale)) do value, s
+        value > 0 ? log1p(value) * s : value^2
+    end
+    sums = begin
+        totals = zeros(4)
+        for i in eachindex(group)
+            totals[group[i]] += centred[i]
+        end
+        totals
+    end
+    total = sum(sums .^ 2) + maximum(centred)
+end
+RK.jax_source(guard_text; want = :total)
+count_drops([
+    "JAX, DataStructures zip" => :(Base.zip(a::LaterValue, b::LaterValue...) = a),
+    "JAX, JSON foreach" => :(Base.foreach(f, ::LaterValue) = nothing),
+    "JAX, JSON merge" => :(Base.merge(a::NamedTuple, ::LaterValue) = a),
+])
 """
 
 # This reads the Julia 1.10 log of dropped method instances, as
@@ -90,7 +116,7 @@ if VERSION < v"1.11-"
         _, name, n = split(line, '\t')
         counts[name] = parse(Int, n)
     end
-    @test length(counts) == 23
+    @test length(counts) == 26
     # The count sees RK's own dropped functions at all.
     @test get(counts, "control", 0) > 0
     for (name, n) in counts

@@ -117,14 +117,15 @@ end
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
-    @inline k.native(arena, map(c -> _of_all_slots(arena, c), k.constants), map(f -> _with_arena(arena, f), k.callables), arguments...)
+    @inline k.native(arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, numbers::Vararg{Number}) =
-    @inline k.native(arena, ProceduresDevice.unstored(map(c -> _of_all_slots(arena, c), k.constants)), map(f -> _with_arena(arena, f), k.callables), q, numbers...)
+    @inline k.native(arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
+        ProceduresDevice._entries(_with_arena, arena, k.callables), q, numbers...)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
-@inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = map(y -> _of_all_slots(arena, y), x)
+@inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = ProceduresDevice._entries(_of_all_slots, arena, x)
 ProceduresDevice.moved(to, k::_DeviceKernel) =
     _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), k.callables)
 

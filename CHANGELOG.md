@@ -40,9 +40,8 @@ are recorded in the git history only.
   arm may run where the condition is false, because nobody reads its results
   there. `jax_source` then prints the arm without a branch. Every other target
   prints an ordinary branch and skips the work.
-
-## 0.2.270
-
+- The code that prints JAX stays compiled when JSON or DataStructures loads after
+  this package. Before, the next text of the process took 31 s instead of 4 s.
 - `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in
   the structured form, as a WebGPU compute shader with the JavaScript module that
   runs it for many items at once. It is for simulation, without gradients, and
@@ -86,6 +85,10 @@ are recorded in the git history only.
   32 bytes per call there.
 - **Fixed:** in `prepare_nonallocating`, a scan with named history columns,
   `history = (a = 0.0, b = 0.0)`, allocated 96 bytes per call.
+- **Fixed:** a method prepared with `prepare_nonallocating(procedure)` allocated
+  on every call when it had 32 inputs or more. An input that the method writes
+  before it reads it is no longer copied in, and a loop that carries many arrays
+  compiles to less code.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
@@ -130,6 +133,23 @@ are recorded in the git history only.
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
 - **Fixed:** `js_source` translates a plate whose cells the bound data split
   into groups again. Since 0.2.267 it stopped with `iterate`.
+
+## 0.2.270
+
+- **Breaking:** the declared return type of a method in a kernel converts its
+  result, as in Julia. With `moved::Float32`, `state()::Float64 = moved`
+  returned a `Float32` before, and the lost type carried into later
+  statements, branches, plate cells and scan steps on every target. A value
+  that does not fit, such as `2.5` for a method that returns an `Int`, throws
+  an `InexactError` natively and is an error in the generated modules. Drop the
+  return type of a method that relied on it being ignored. The return type of
+  an inverse, `inv(f, z)::T`, is still ignored.
+- A call whose child returns a typed value reads that value directly. Before,
+  `y = child(x)` kept a second step that only copied it, and
+  `y::Float64 = child(x)` converted it again.
+- Documentation: `flatppl_source` reads arrays in a branch and translates
+  `rk_try_cholesky_lower` and `rk_try_triangular_solve`. Two statements said
+  that it does not.
 
 ## 0.2.269
 

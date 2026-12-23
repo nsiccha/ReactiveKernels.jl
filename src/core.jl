@@ -2801,7 +2801,7 @@ end
 # The checks an authored check makes, one for each argument, in argument order.
 _authored_argument_checks(check::_AuthoredInputCheck) = Any[check]
 _authored_argument_checks(::_AuthoredCallCheck{Types,Names}) where {Types,Names} =
-    Any[_AuthoredInputCheck{T,name}() for (T, name) in zip(Types.parameters, Names)]
+    Any[_AuthoredInputCheck{T,name}() for (T, name) in _zip(Types.parameters, Names)]
 @generated function (::_AuthoredCallCheck{Types,Names})(args::Vararg{Any,N}) where {Types,Names,N}
     checks = _authored_argument_checks(_AuthoredCallCheck{Types,Names}(()))
     Expr(:block, [:($(checks[i])(args[$i])) for i in 1:N]..., :(nothing))

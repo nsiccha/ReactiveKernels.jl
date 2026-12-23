@@ -112,7 +112,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_CellSum, in
     arm = _jax_arm_function(ctx, :cell, function ()
         _jax_with_guard(ctx.scope, live) do
             coords = [_jax_integer_interval(_PyVal(position, Int), "1", only(domain))]
-            only(_jax_scalar_plate(ctx, op.plate, [_jax_cell_entry(ctx, v, s, coords) for (v, s) in zip(args, shapes)]))
+            only(_jax_scalar_plate(ctx, op.plate, [_jax_cell_entry(ctx, v, s, coords) for (v, s) in _zip(args, shapes)]))
         end
     end)
     T = arm.value.T

@@ -44,7 +44,7 @@ struct DeviceTarget{F,G} <: JuliaStatements
     reserved::Vector{Symbol}
     fail::G
 end
-DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results],
+DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results, :inputs],
     (site, number) -> Expr(:return, number))
 
 _holds_array(@nospecialize(T)) = !isbitstype(T)
@@ -103,12 +103,12 @@ _takes_storage(x::GlobalRef) = x === _own(:status)
     device_function(procedure) -> Expr
 
 The procedure as an anonymous Julia function `(callees, arena, results,
-inputs...) -> number`. Every array input is an [`ArenaArray`](@ref) of
-`arena`, and `results` holds one destination per output (see
-`deliver!`), written only when nothing failed and every result fits. The number is 0, the
-place of the failure in `error_sites(procedure)`, or the arena's own negative
-status for a step that has no number there, such as a copy that found no
-storage.
+inputs) -> number`. `inputs` is a tuple with one entry per input, and `load`
+takes each into the `arena`, except one that the procedure writes before it
+reads it. `results` holds one destination per output (see `deliver!`), written
+only when nothing failed and every result fits. The number is 0, the place of
+the failure in `error_sites(procedure)`, or the arena's own negative status for
+a step that has no number there, such as a copy that found no storage.
 
 `callees` is the tuple [`device_callees`](@ref) gives. They are ordinary Julia
 functions of arrays: their array operations take storage from the arena of
@@ -116,24 +116,29 @@ their arguments.
 """
 function device_function(p::Procedure)
     w = statements(DeviceTarget(), p)
-    locals = [w.names[v.name] for v in p.variables if !(v.name in p.inputs)]
-    body = Any[w.body...]
     own = reduce(union!, (Procedures.assigned_in(s) for s in p.body); init = Set{Symbol}())
     _sources!(own, p.body)
-    for n in Iterators.reverse(p.inputs)
-        n in own && pushfirst!(body, Expr(:(=), w.names[n], Expr(:call, _own(:owned), w.names[n])), _leave(nothing))
+    read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
+    body = Any[]
+    isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
+    for (k, n) in enumerate(p.inputs)
+        given = Expr(:call, _own(n in own ? :load_own : :load_input), :arena, Expr(:call, GlobalRef(Core, :getfield), :inputs, k))
+        push!(body, Expr(:(=), w.names[n], n in read ? given : _placeholder(type_of(p, n))))
     end
-    isempty(locals) || pushfirst!(body, Expr(:local, locals...))
+    push!(body, _leave(nothing))
+    append!(body, w.body)
     delivered(f) = (Expr(:call, _own(f), :arena, Expr(:ref, :results, k), w.names[n]) for (k, n) in enumerate(p.outputs))
     append!(body, (delivered(:fits_result!)..., _leave(nothing), delivered(:deliver!)...))
     push!(body, Expr(:return, 0))
     pushfirst!(body, Expr(:meta, :inline))
-    Expr(:function, Expr(:tuple, :callees, :arena, :results, (w.names[n] for n in p.inputs)...), Expr(:block, body...))
+    Expr(:function, Expr(:tuple, :callees, :arena, :results, :inputs), Expr(:block, body...))
 end
 # The names that an assignment gives another name.
-_sources!(found, steps) = foreach(steps) do s
+_sources!(found, steps) = for s in steps
     s isa Assign && union!(found, s.sources)
-    foreach(b -> _sources!(found, b), Procedures.blocks(s))
+    for b in Procedures.blocks(s)
+        _sources!(found, b)
+    end
 end
 
 """
@@ -156,20 +161,23 @@ const Several = Union{Tuple,NamedTuple}
         _set!(s.array, _read(value, i), before + i)
     end
 end
-@inline deliver!(arena::Arena, s::Several, value::Several) = _each(deliver!, arena, Tuple(s), Tuple(value))
-# What is done to every entry of a tuple, tuples inside it included: `map` with
-# a closure would call itself for those, which Julia then compiles to a call
-# that allocates.
-@inline _entries(f::F, y, x::NamedTuple{N}) where {F,N} = NamedTuple{N}(_entries(f, y, Tuple(x)))
-@inline _entries(f, y, ::Tuple{}) = ()
-@inline _entries(f::F, y, x::Tuple) where {F} = (f(y, first(x)), _entries(f, y, Base.tail(x))...)
-@inline _each(f, arena, ::Tuple{}, ::Tuple{}) = nothing
-@inline _each(f::F, arena, s::Tuple, value::Tuple) where {F} =
-    (f(arena, first(s), first(value)); _each(f, arena, Base.tail(s), Base.tail(value)))
+@inline deliver!(arena::Arena, s::Several, value::Several) = _each(deliver!, arena, s, value)
+# `f(y, entry)` for every entry of a tuple, and `f(arena, a, b)` for the entries
+# of two, written out for their number. `map` goes through a `Vector{Any}` from
+# 32 entries on, and a method can have more inputs. With a closure it would also
+# call itself for a tuple inside, which Julia compiles to a call that allocates.
+@generated function _entries(f, y, x::Several)
+    made = Expr(:tuple, (:(f(y, getfield(x, $k))) for k in 1:fieldcount(x))...)
+    Expr(:block, Expr(:meta, :inline), x <: NamedTuple ? :(NamedTuple{$(fieldnames(x))}($made)) : made)
+end
+@generated function _each(f, arena, a::Several, b::Several)
+    fieldcount(a) == fieldcount(b) || return :(throw(DimensionMismatch("tuples of different lengths meet")))
+    Expr(:block, Expr(:meta, :inline), (:(f(arena, getfield(a, $k), getfield(b, $k))) for k in 1:fieldcount(a))..., nothing)
+end
 # Whether a result has the size of its destination. An array that is only
 # reserved has no entries yet and leaves the destination as it is.
 @inline fits_result!(arena::Arena, destination, value) = nothing
-@inline fits_result!(arena::Arena, s::Several, value::Several) = _each(fits_result!, arena, Tuple(s), Tuple(value))
+@inline fits_result!(arena::Arena, s::Several, value::Several) = _each(fits_result!, arena, s, value)
 @inline fits_result!(arena::Arena, s::Slot{<:AbstractArray{<:Any,M}}, value::AbstractArray{<:Any,N}) where {M,N} =
     _reserved(value) || (M == N + 1 && size(value) == ntuple(d -> size(s.array, d), Val(N))) || fail!(arena, WRONG_SHAPE)
 @inline load(arena::Arena, s::Slot{<:AbstractVector}) = _get(s.array, s.slot)
@@ -201,6 +209,9 @@ end
 @inline owned(x::Several) = _entries((_, y) -> owned(y), nothing, x)
 @inline own_result(x) = owned(x)
 
+@inline load_input(arena::Arena, x) = load(arena, _on_slot(x, arena.slot))
+@inline load_own(arena::Arena, x) = owned(load_input(arena, x))
+
 @inline _on_slot(x::AbstractArray, slot) = Slot(x, slot)
 @inline _on_slot(x::Several, slot) = _entries((s, y) -> _on_slot(y, s), slot, x)
 @inline _on_slot(x, slot) = x
@@ -227,9 +238,7 @@ end
     for k in 1:length(arena.buffers)+1
         _count!(arena, k, 0)
     end
-    arguments = map(x -> load(arena, _on_slot(x, arena.slot)), inputs)
-    status(arena) == 0 || return status(arena)
-    @inline f(callees, arena, map(x -> _on_slot(x, arena.slot), results), arguments...)
+    @inline f(callees, arena, _on_slot(results, arena.slot), inputs)
 end
 
 """
@@ -316,7 +325,7 @@ function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple)
         buffers() = map(T -> zeros(T, entries), types)
         number = GC.@preserve numbers begin
             arena = Arena(buffers(), OwnCounters{true}(pointer(numbers), n), 1, 1, buffers())
-            _run_slot!(f, called, arena, map(_ -> Nowhere(), p.outputs), map(_whole, inputs))
+            _run_slot!(f, called, arena, Tuple(Nowhere() for _ in p.outputs), _whole(inputs))
         end
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE

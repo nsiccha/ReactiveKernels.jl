@@ -853,7 +853,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
         merge!(frame.owned_rows, Dict(owned))
         names = [_jax_identifier(inner.used, A) for (A, _) in arrays]
         _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") * " = " * buffers)
-        for ((A, _), name, v) in zip(arrays, names, initial)
+        for ((A, _), name, v) in _zip(arrays, names, initial)
             E = eltype(v.T)
             ctx.locals[first(rows[A])] = _PyVal(name, ndims(v.T) == 1 ? E : Vector{E}, false, "", "", 0,
                                                 ndims(v.T) == 1 ? nothing : _jax_carried_origin(v))
@@ -883,7 +883,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
         e isa JAXEmissionError || rethrow()
         nothing
     finally
-        foreach(row -> delete!(frame.owned_rows, first(row)), owned)
+        _each(row -> delete!(frame.owned_rows, first(row)), owned)
         frame.source = source
         ctx.scope = outer
         empty!(ctx.locals); merge!(ctx.locals, saved)
@@ -917,7 +917,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
             _jax_emit!(ctx, "if " * holds * " is not None: " * replace(check, _JAX_HOLDS => holds))
         end
     end
-    for (k, ((A, _), v)) in enumerate(zip(arrays, initial))
+    for (k, ((A, _), v)) in enumerate(_zip(arrays, initial))
         ctx.locals[A] = _jax_loop_carried(ctx, mapped, k, v)
     end
     _PyVal("None", Nothing, true)
@@ -1037,7 +1037,7 @@ function _jax_empty_accesses(ctx, line, hi::AbstractString)
     messages = [String(m.match) for m in eachmatch(_PY_EMPTY_MESSAGE, line)]
     length(accesses) == length(messages) == calls ||
         return push!(found, (nothing, String(line)))
-    for (m, message) in zip(accesses, messages)
+    for (m, message) in _zip(accesses, messages)
         sizes = [chopsuffix(part, " != 0") for part in split(m[1], " and ")]
         filter!(n -> !_jax_covers(ctx, hi, [n]), sizes)
         isempty(sizes) || push!(found, (join((n * " == 0" for n in sizes), " or "), message))
