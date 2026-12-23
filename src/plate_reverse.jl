@@ -4317,9 +4317,10 @@ end
 # rewrite folded, or a bound array.
 function _pr_constant_slots!(slots::Dict{Symbol,Int}, node)
     node isa Expr && node.head !== :quote || return slots
-    if node.head === :(=) && node.args[1] isa Symbol
-        slot = haskey(slots, node.args[1]) ? nothing : _constant_slot(node.args[2])
-        slots[node.args[1]] = slot === nothing ? 0 : slot
+    name = node.head === :(=) ? node.args[1] : nothing
+    if name isa Symbol
+        slot = haskey(slots, name) ? nothing : _constant_slot(node.args[2])
+        slots[name] = slot === nothing ? 0 : slot
     end
     foreach(arg -> _pr_constant_slots!(slots, arg), node.args)
     slots
@@ -4387,7 +4388,7 @@ function _pr_recorded_signature(record::_PRPlateRecord, calls, slots, views, ker
                 push!(operands, schedules === nothing ? kernel.callables :
                                 (kernel.callables..., schedules))
             elseif arg isa Symbol
-                i = findfirst(isequal(arg), record.calls[k])
+                i = findfirst(x -> x === arg, record.calls[k])
                 i === nothing && return nothing
                 operand = _pr_finished_operand(seen[i], views)
                 operand === nothing && return nothing
