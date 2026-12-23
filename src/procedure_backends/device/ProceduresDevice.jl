@@ -14,6 +14,7 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
+import .._canonical_locals, .._displaces
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
 
@@ -323,12 +324,16 @@ end
 # The failure is then what the slot reports.
 @inline function _run_caught!(f::F, callees, arena, results, inputs, taken = map(_ -> 0, arena.buffers)) where {F}
     try
-        _run_slot!(f, callees, arena, results, inputs, taken)
+        _run_apart!(f, callees, arena, results, inputs, taken)
     catch
         status(arena) == 0 && rethrow()
         status(arena)
     end
 end
+# A function of its own: Julia keeps what lives across a `try` in memory, which
+# would slow every step of a method inlined there.
+@noinline _run_apart!(f::F, callees::C, arena, results::R, inputs::I, taken) where {F,C,R,I} =
+    _run_slot!(f, callees, arena, results, inputs, taken)
 # `run_slot!` with that rule.
 @inline function _run_slot_caught!(f::F, callees, buffers::B, shadows::B, slot::Int, slots, results, inputs, taken = map(_ -> 0, buffers)) where {F,N,B<:NTuple{N,Any}}
     own = Ref(ntuple(_ -> 0, Val(2 * (N + 1))))
@@ -375,7 +380,10 @@ device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
 device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
 
-compiled(code) = RuntimeGeneratedFunctions.drop_expr(RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, code))
+# The names of loops are numbered from one, so preparing a method again gives the
+# function that is compiled already.
+compiled(code) = RuntimeGeneratedFunctions.drop_expr(
+    RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _canonical_locals(code)))
 
 """
     prepare_device(procedure, slots; storage, keep = (;), externals = (;), derivatives = false, to = identity) -> DeviceMethod
@@ -524,15 +532,12 @@ end
 
 # Nothing checks an index inside a slot, so the arrays are checked before.
 function check_slots(slots::Int, numbers, results::Tuple, inputs::Tuple)
-    _check_slots(slots, numbers)
-    _check_slots(slots, results)
-    _check_slots(slots, inputs)
+    _check_slots(slots, (numbers, results, inputs))
     _once_each(results)
     _once_each(inputs)
 end
-@inline foreach_of(f, x::Tuple...) = (map(f, x...); nothing)
 _check_slots(slots::Int, x) = nothing
-_check_slots(slots::Int, x::Several) = (_entries((n, y) -> _check_slots(n, y), slots, x); nothing)
+_check_slots(slots::Int, x::Several) = (_entries(_check_slots, slots, x); nothing)
 _check_slots(slots::Int, x::AbstractArray) = size(x, ndims(x)) == slots || throw(DimensionMismatch(
     "a method of $slots slots got an array of the size $(size(x)), whose last axis is not the slots"))
 

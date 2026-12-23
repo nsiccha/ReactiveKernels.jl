@@ -36,7 +36,7 @@ end
 struct Undecided end
 const UNDECIDED = Known(Undecided())
 _decided(x) = x isa Known && x.value isa Undecided ?
-    _refuse("a function or a type chosen from several by a number that only the item knows") : x
+    _refuse("a function, a type or an array chosen from several of different types by a number that only the item knows") : x
 _parts_type(@nospecialize(T)) = T isa DataType && isconcretetype(T) && isbitstype(T) && !_is_scalar(T)
 
 struct Assign
@@ -95,7 +95,7 @@ function _shaped(f, @nospecialize(T), what)
 end
 _refuse_number(@nospecialize(T)) = _refuse("a number of the type `", T, "`: the whole numbers of WGSL have 32 bits, as `Int32` and `UInt32` have")
 _numbers!(out, x) = push!(out, x)
-_numbers!(out, x::Known) = out
+_numbers!(out, x::Known) = (_decided(x); out)
 _numbers!(out, x::Parts) = (foreach(p -> _numbers!(out, p), x.parts); out)
 _numbers(x) = _numbers!(Any[], x)
 
@@ -261,7 +261,7 @@ function _invoke!(item, block, st, @nospecialize(T), read, assign!)
     info = st.args[1]
     signature = (info isa Core.MethodInstance ? info : info.def).specTypes
     f = signature.parameters[1]
-    arguments = Any[read(a) for a in st.args[3:end]]
+    arguments = Any[_decided(read(a)) for a in st.args[3:end]]
     if f === typeof(entry)
         a, i = arguments
         return assign!(_op(:load, _region(a.T), _address(a, i)), _scalar(T))
@@ -419,7 +419,9 @@ function _field(x, k, assign!, checked)
     end
 end
 function _chosen(condition, yes, no, assign!)
-    yes isa Known && return no isa Known && yes.value === no.value ? yes : UNDECIDED
+    yes isa Known && no isa Known && yes.value === no.value && return yes
+    # Entries of different types have no numbers in common.
+    (yes isa Known || no isa Known || (yes isa Parts ? !(no isa Parts && yes.T === no.T) : no isa Parts)) && return UNDECIDED
     yes isa Parts && return Parts(yes.T, Any[_chosen(condition, a, b, assign!) for (a, b) in zip(yes.parts, no.parts)])
     yes === no ? yes : assign!(_op(:select, no, yes, condition), (yes, no))
 end

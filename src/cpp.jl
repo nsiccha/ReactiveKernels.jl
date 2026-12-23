@@ -35,11 +35,12 @@ _cpp_common_owned(T, values) = _cpp_is_record(T) ?
 # A value held as a `std::tuple`: a tuple or named tuple, its own fields; a
 # kernel object's value, its parameters (`_cpp_kernel_object_value`); or a
 # factorization or an immutable struct, its factors or fields
-# (`_cpp_factor_types`, cpp_linalg.jl).
-_cpp_is_record(T) = T <: Union{Tuple,NamedTuple} || T <: KernelObjectValue ||
+# (`_cpp_factor_types`, cpp_linalg.jl); or a position in an array, its integers.
+_cpp_is_record(T) = T <: Union{Tuple,NamedTuple} || T <: KernelObjectValue || _cpp_position(T) ||
     _cpp_factor_types(T) !== nothing
 _cpp_record_types(T) = T <: Union{Tuple,NamedTuple} ? fieldtypes(T) :
-    T <: KernelObjectValue ? fieldtypes(T.parameters[2]) : _cpp_factor_types(T)
+    T <: KernelObjectValue ? fieldtypes(T.parameters[2]) :
+    _cpp_position(T) ? ntuple(_ -> Int64, length(T)) : _cpp_factor_types(T)
 _cpp_record_type(T, i) = _cpp_record_types(T)[i]
 _cpp_tuple(values) = _CppValue("std::make_tuple(" * join((v.T === Nothing ? "nullptr" : v.code for v in values), ", ") * ")",
     Tuple{(v.T for v in values)...}, Tuple(v.owned for v in values))
@@ -926,8 +927,9 @@ _cpp_field_indices(reads::_CppLastReads, name, T) = _cpp_field_indices(T, get(re
 const _CPP_REPEATED_HEADS = (:for, :while, :function, :(->), :do, :generator, :comprehension,
                              :typed_comprehension, :flatten)
 # How `body` reads its names (`_CppLastReads`). Every occurrence of a name
-# but its assignments and the accesses above, a declaration included, counts
-# as a read. A declared-type check (`_cpp_type_check`) reads no runtime value,
+# but its assignments and the accesses above counts as a read. A declaration
+# (`local buf`, as a called kernel's spliced body declares its names before it
+# assigns them: `_kernel_own_locals`) reads nothing. A declared-type check (`_cpp_type_check`) reads no runtime value,
 # and a keyword's or named tuple field's name is no read of a local: neither
 # is counted. `callee_fields(f, j)` names the fields of its `j`-th argument a
 # call of `f` reads, or `nothing`.
@@ -1001,7 +1003,11 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             nested |= !(ex.head in (:for, :while))
         end
         if ex.head === :block
-            foreach(x -> statement(x, region, nested), ex.args)
+            _each(x -> statement(x, region, nested), ex.args)
+        elseif ex.head === :local
+            for x in ex.args
+                x isa Symbol || (Meta.isexpr(x, :(::)) ? visit(x.args[2], region, nested) : statement(x, region, nested))
+            end
         elseif ex.head === :let
             header = ex.args[1]
             header isa Expr && header.head === :block ?
@@ -2396,6 +2402,9 @@ function _cpp_expr(ctx, ex)
             f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
             f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
+            f in (maximum, minimum) && any(k -> first(k) === :dims, kw) ? _cpp_dims_extremum(ctx, f, args, kw) :
+            f in (argmin, argmax, findmin, findmax) ? _cpp_dims_extreme(ctx, f, args, kw) :
+            f in (any, all) ? _cpp_dims_truth(ctx, f, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
             f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,NamedTuple,Number} ?
                 _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
@@ -2485,6 +2494,8 @@ function _cpp_expr(ctx, ex)
         head isa _CppCellRows && return _cpp_cell_ref(ctx, head, ex.args[2:end])
         array = _cpp_current(ctx, _cpp_value(ctx, head))
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
+        _cpp_position(array.T) && length(ex.args) == 2 &&
+            return _cpp_position_entry(ctx, array, _cpp_expr(ctx, ex.args[2]))
         _record_struct(array.T) && return _cpp_record_ref(ctx, array, ex.args[2:end])
         _cpp_is_number(array) && return _cpp_number_ref(ctx, array, ex.args[2:end])
         _cpp_is_table(array.T) && length(ex.args) == 2 &&
@@ -3316,6 +3327,7 @@ function _cpp_call(ctx, f, args)
     elseif f === getindex
         a = _cpp_value(ctx, args[1])
         index = args[2]
+        _cpp_position(a.T) && length(args) == 2 && return _cpp_position_entry(ctx, a, index)
         if a.T <: Union{Tuple,NamedTuple}
             lit = index isa _CppValue ? index.literal : nothing
             if lit === nothing
@@ -4828,6 +4840,7 @@ include("cpp_ode.jl")
 include("cpp_rules.jl")
 include("cpp_calls.jl")
 include("cpp_base_operations.jl")
+include("cpp_positions.jl")
 include("cpp_optional_index.jl")
 include("cpp_linalg.jl")
 include("cpp_transposed.jl")

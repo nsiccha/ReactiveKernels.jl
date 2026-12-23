@@ -953,7 +953,8 @@ function _ad_na_reached!(reached::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node
     reached
 end
 # Every step whose buffer a statement of the program may write.
-function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
+Base.@nospecializeinfer function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}},
+        @nospecialize(node), @nospecialize(ops::Tuple))
     node isa Expr || return stored
     for target in _ad_na_write_targets(node, ops)
         _ad_na_reached!(stored, buffers, target, length(ops))
@@ -965,7 +966,8 @@ function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, 
 end
 
 # The steps whose buffers `node` may write, when the active input reaches it.
-function _ad_na_writes!(slots::_ADNASlots, node::Expr, ops::Tuple)
+Base.@nospecializeinfer function _ad_na_writes!(slots::_ADNASlots, node::Expr,
+        @nospecialize(ops::Tuple))
     for target in _ad_na_write_targets(node, ops)
         _ad_na_reached!(slots.writes, slots.buffers, target, length(ops))
     end
@@ -974,7 +976,7 @@ end
 # What `node` itself may write: the arrays passed to a call named with `!`, as
 # `_nonalloc_has_store` and `_sweep_effects` read such a call, and the array an
 # indexed or broadcast assignment writes. `x += y` of a name binds a new value.
-function _ad_na_write_targets(node::Expr, ops::Tuple)
+Base.@nospecializeinfer function _ad_na_write_targets(node::Expr, @nospecialize(ops::Tuple))
     if node.head === :call
         _nonalloc_step_index(node, length(ops)) === nothing || return Any[]
         f = first(node.args)
@@ -1003,9 +1005,14 @@ _ad_na_swept_cell(slot) = false
 # only costs it. Folding is the dual conservative choice: only positively
 # proven HAVE-free steps fold, and zero-argument steps (already constant loads)
 # keep their plain call.
-function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
-                     constants::Tuple, ops::Tuple, caches::Tuple, slots::_ADNASlots,
-                     fold_values::Vector{Any})
+#
+# The walk and its helpers are not specialized on the program's tables. Each
+# table is a tuple with a type of its own for every program, of as many entry
+# types as the program has steps: compiled for it, every read of an entry by a
+# step's number made Julia join all of those types.
+Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{Symbol},
+        have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
     if Meta.isexpr(node, :call) && first(node.args) == GlobalRef(@__MODULE__, :_array_header!)
         # Differentiate Base's reshape of the active parent. A header left
         # over from a primal evaluation has no independent adjoint.
@@ -1182,9 +1189,9 @@ end
 # condition reads the active input, and free of the inputs only if the
 # condition and every arm, and the state before when there is no else arm,
 # leave it free: as for the branch's one operation over all its inputs.
-function _ad_na_walk_branch(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
-                            constants::Tuple, ops::Tuple, caches::Tuple,
-                            slots::_ADNASlots, fold_values::Vector{Any})
+Base.@nospecializeinfer function _ad_na_walk_branch(node::Expr, tainted::Set{Symbol},
+        have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
     condition, condition_tainted, condition_free =
         _ad_na_walk(node.args[1], tainted, have_free, constants, ops, caches,
                     slots, fold_values)
@@ -1245,35 +1252,59 @@ end
 #   begins, since the loop may run any number of times.
 #
 # A loop variable is tainted or free as the collection it iterates is.
-function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
-                          constants::Tuple, ops::Tuple, caches::Tuple,
-                          slots::_ADNASlots, fold_values::Vector{Any})
-    spec, body = node.args
-    assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)
-    t_in, f_in = copy(tainted), copy(have_free)
-    # The iterated collections are evaluated once, before the first iteration.
-    function walk_iteration(x)
-        Meta.isexpr(x, :block) && return Expr(:block, _runtime_map(walk_iteration, x.args)...)
-        Meta.isexpr(x, :(=), 2) || return x
-        collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
-            tainted, have_free, constants, ops, caches, slots, fold_values)
-        for name in _lhs_names!(Set{Symbol}(), x.args[1])
-            collection_tainted ? push!(t_in, name) : delete!(t_in, name)
-            collection_free ? push!(f_in, name) : delete!(f_in, name)
+#
+# The iteration specification of a loop: `i = collection`, or a block of them.
+# The collections are evaluated once, before the first iteration, so they are
+# walked with what holds before the loop (`tainted`, `have_free`), and each
+# loop variable enters the first iteration (`t_in`, `f_in`) as its collection
+# is. A function of its own and not a closure of `_ad_na_walk_loop`: a closure
+# is compiled for the types of what it holds, and it would hold the tables.
+Base.@nospecializeinfer function _ad_na_walk_iteration(@nospecialize(x),
+        tainted::Set{Symbol}, have_free::Set{Symbol}, t_in::Set{Symbol}, f_in::Set{Symbol},
+        @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
+    if Meta.isexpr(x, :block)
+        # A loop, not a comprehension: that is a closure too.
+        block = Expr(:block)
+        for arg in x.args
+            push!(block.args, _ad_na_walk_iteration(arg, tainted, have_free, t_in, f_in,
+                constants, ops, caches, slots, fold_values))
         end
-        Expr(:(=), x.args[1], collection)
+        return block
     end
-    new_spec = walk_iteration(spec)
+    Meta.isexpr(x, :(=), 2) || return x
+    collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
+        tainted, have_free, constants, ops, caches, slots, fold_values)
+    for name in _lhs_names!(Set{Symbol}(), x.args[1])
+        collection_tainted ? push!(t_in, name) : delete!(t_in, name)
+        collection_free ? push!(f_in, name) : delete!(f_in, name)
+    end
+    Expr(:(=), x.args[1], collection)
+end
+
+Base.@nospecializeinfer function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol},
+        have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
+    spec, body = node.args
+    assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)::Set{Symbol}
+    t_in, f_in = copy(tainted), copy(have_free)
+    new_spec = _ad_na_walk_iteration(spec, tainted, have_free, t_in, f_in, constants, ops,
+                                     caches, slots, fold_values)
     while true
         t, f = copy(t_in), copy(f_in)
         _ad_na_walk(body, t, f, constants, ops, caches, _ad_na_trial_slots(slots),
                     copy(fold_values))
         t_next = union(t_in, intersect(t, assigned))
-        f_next = setdiff(f_in, _runtime_call(setdiff, assigned, f)::AbstractSet)
+        # Every set here is a `Set{Symbol}`, so Base's set code is compiled for
+        # exactly that type. Asserted only as an `AbstractSet`, a difference was
+        # iterated as any set might be, and a package's `iterate` method for the
+        # keys of its own dictionary dropped this function and its callers from
+        # the package image.
+        f_next = setdiff(f_in, setdiff(assigned, f))
         t_next == t_in && f_next == f_in && break
         t_in, f_in = t_next, f_next
     end
-    loop_free = _runtime_call(setdiff, f_in, assigned)::AbstractSet
+    loop_free = setdiff(f_in, assigned)
     new_body, _, _ = _ad_na_walk(body, copy(t_in), loop_free, constants, ops, caches,
                                  slots, fold_values)
     copy!(tainted, t_in)
@@ -1304,7 +1335,10 @@ Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefV
     _ad_na_owned_seed(seeded)
 end
 
-_ad_na_owned_seed(x) = x
+# The fallbacks that return their argument are not specialized: called for a
+# slot of unknown type, each was compiled again for every type of value a
+# program's slots hold.
+_ad_na_owned_seed(@nospecialize(x)) = x
 _ad_na_owned_seed(x::Array) = copy(x)
 _ad_na_owned_seed(x::AbstractArray) = collect(x)
 _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
@@ -1384,12 +1418,12 @@ end
 # A cell can seed an empty slot on first use, so an owned slot keeps the
 # slot's declared type where the copy has it. A nested plate's copy has a
 # cell kernel of another type.
-_ad_na_owned_slot(slot) = slot
+_ad_na_owned_slot(@nospecialize(slot)) = slot
 function _ad_na_owned_slot(slot::Base.RefValue{T}) where {T}
     owned = _ad_na_owned_cell_value(slot[])
     owned isa T ? Base.RefValue{T}(owned) : Base.RefValue{typeof(owned)}(owned)
 end
-_ad_na_owned_cell_value(x) = x
+_ad_na_owned_cell_value(@nospecialize(x)) = x
 _ad_na_owned_cell_value(x::Array) = copy(x)
 _ad_na_owned_cell_value(x::Tuple) = map(_ad_na_owned_cell_value, x)
 _ad_na_owned_cell_value(x::LinearAlgebra.Cholesky) = _ad_na_owned_seed(x)
@@ -1476,16 +1510,25 @@ Base.@nospecializeinfer function _ad_na_cell_cache(@nospecialize(slot), inactive
     Ref(_ad_na_owned_seed(slot[], inactive))
 end
 
-function _ad_na_caches(kernel, slots, expanded)
-    _ntuple(length(kernel.caches)) do i
-        i in slots.elided && return nothing
-        if haskey(slots.inactive, i)
-            return _ad_na_cell_cache(kernel.caches[i], slots.inactive[i])
+# Not specialized on the kernel, whose cache and operation tables are tuples
+# with one entry type per step (as `_ad_na_walk`): a closure over the kernel
+# that reads entry `i` of each was compiled for those tuples.
+Base.@nospecializeinfer function _ad_na_caches(@nospecialize(kernel), slots::_ADNASlots,
+                                               @nospecialize(expanded))
+    caches = getfield(kernel, :caches)::Tuple
+    callables = getfield(kernel, :callables)::Tuple
+    entries = Vector{Any}(undef, nfields(caches))
+    for i in eachindex(entries)
+        entries[i] = if i in slots.elided
+            nothing
+        elseif haskey(slots.inactive, i)
+            _ad_na_cell_cache(getfield(caches, i), slots.inactive[i])
+        else
+            slot = _ad_na_concretize_cache(getfield(caches, i), i, getfield(callables, i))
+            i in expanded ? Ref(_ad_scan_buffers(slot[])) : slot
         end
-        slot = _ad_na_concretize_cache(kernel.caches[i], i, kernel.callables[i])
-        i in expanded && return Ref(_ad_scan_buffers(slot[]))
-        slot
     end
+    Tuple(entries)
 end
 
 _ad_scan_buffers(a) = _ADScanBuffers(a, similar(a, 1, size(a, 2)),
@@ -1648,7 +1691,7 @@ end
     end
     kernel = _ad_na_ordered(renewing.primal)
     try
-        kernel(args...)
+        _ad_exemplar_run!(kernel, args)
     catch err
         err isa InterruptException && rethrow()
         # The gradient call raises the program's own error.
@@ -1814,7 +1857,11 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
             "AD preparation over a non-allocating kernel requires the " *
             "active selector to name ports among the " *
             "$(length(inputs(kernel))) positional HAVE arguments"))
-    seeded || _ad_na_seed!(kernel, exemplars)
+    # The plate calls of the exemplar run tell which plates take a rule.
+    recording = plate_reverse ? _pr_marks().recording : nothing
+    record = recording === nothing ? nothing : _PRPlateRecord()
+    threw = seeded ? nothing : _ad_na_seed!(kernel, exemplars, record)
+    recording === nothing || (recording.threw = threw)
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
     length(ops) == length(caches) || throw(ArgumentError(
         "AD preparation over a non-allocating kernel requires aligned " *
@@ -1867,10 +1914,12 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         end
         rewritten = first(_pr_inline_plate_programs(_extract_plate_programs(rewritten),
             (; constants = ad_constants, callables = ops),
-            have_syms[_runtime_collect(_ad_selector_indices(active_selector))]; tape_slot))
+            have_syms[_runtime_collect(_ad_selector_indices(active_selector))]; tape_slot, record))
         # Under the `"vector"` setting, a program none of whose plates takes
         # a rule is the one prepared with the generated reverse disabled.
+        # A build that found that itself prepares it once (`_pr_prepared_call`).
         isempty(slots) && _plate_reverse_setting() === :vector &&
+            (sites.recording === nothing || sites.recording.eligible == 0) &&
             return with_plate_reverse(false) do
                 _ad_na_program(original, active_selector, exemplars)
             end
@@ -1905,10 +1954,12 @@ end
 # The differentiated programs of the kernels sharing one step-program AST, by
 # active selector and seeded cache state. A binding seeds its caches with its
 # own data, so a cache its exemplar call did not reach, or reached with
-# another type, selects another program.
-struct _ADNAPrograms
-    lock::ReentrantLock
-    entries::Dict{Any,_ADNAProgram}
+# another type, selects another program. Also the body their exemplar runs
+# evaluate (`_ad_exemplar_body`), once one has run.
+mutable struct _ADNAPrograms
+    const lock::ReentrantLock
+    const entries::Dict{Any,_ADNAProgram}
+    exemplar::Any
 end
 
 _ad_na_programs_empty(p::_ADNAPrograms) = @lock p.lock isempty(p.entries)
@@ -1933,7 +1984,7 @@ function _ad_na_programs(ast::Expr)
         for (ref, programs) in bucket
             ref.value === ast && return programs
         end
-        programs = _ADNAPrograms(ReentrantLock(), Dict{Any,_ADNAProgram}())
+        programs = _ADNAPrograms(ReentrantLock(), Dict{Any,_ADNAProgram}(), nothing)
         push!(bucket, (WeakRef(ast), programs))
         if (_AD_NA_PROGRAMS_ADDED[] += 1) % 256 == 0
             for (k, b) in _AD_NA_PROGRAMS
@@ -1963,6 +2014,90 @@ function _ad_exemplar_exception(err, bt)
     CapturedException(err, Base.process_backtrace(frames))
 end
 
+# An exemplar run: one evaluation of a non-allocating kernel for what its steps
+# leave in their slots. Preparation and a table renewal (`_ad_renew_table!`)
+# read the types, shapes and folded values from there. No later call enters this
+# code, so it is compiled for little compile time, not for speed:
+#
+# - At a lower optimization level. Julia takes the level from the module that
+#   defines the compiled code, which is this one because the kernel's body is
+#   inlined into `run`. The kernel itself is compiled as usual when it is called.
+# - Without the code that refills an existing buffer. The kernel's own driver
+#   compiles that beside the first evaluation of every step (`cache_apply`).
+#
+# Every step stores a new result in its slot, whatever the slot held. A plate
+# keeps the kernel's own driver: its slot holds the storage its cells run in,
+# which that driver sets up and the differentiated program copies.
+module _ADExemplarRun
+Base.Experimental.@compiler_options optimize=1
+using ..ReactiveKernels: RuntimeGeneratedFunctions, _AuthoredPlateOp,
+    _native_body_call_expr, _operand_fields
+
+struct Driver{A}
+    cache_apply::A
+    # Where the run notes the operands of the body's plate calls, if it does
+    # (`_PRPlateRecord`).
+    visits::Union{Nothing,Vector{Dict{UInt,Tuple}}}
+end
+# As in the kernel's driver, the operands are packed in the caller, which keeps
+# the types of forwarded functions, and passed on one by one.
+@inline (::Driver)(slot::Base.RefValue, op, args::Vararg{Any,N}) where {N} =
+    fresh!(slot, op, args)
+@generated (driver::Driver)(slot::Base.RefValue, op::_AuthoredPlateOp,
+                            args::Vararg{Any,N}) where {N} = quote
+    $(Expr(:meta, :inline))
+    getfield(driver, :cache_apply)(slot, op, $((:(getfield(args, $i)) for i in 1:N)...))
+end
+@generated fresh!(slot::Base.RefValue, op::F, args::Tuple) where {F} = quote
+    $(Expr(:meta, :noinline))
+    slot[] = op($(_operand_fields(args)...))
+end
+
+@generated run(f::F, tables, args::Tuple) where {F} = quote
+    $(Expr(:meta, :noinline))
+    $(_native_body_call_expr(F, :f, Any[:tables, _operand_fields(args)...]))
+end
+end
+
+# The body every exemplar run of a kernel evaluates: the kernel's own, with a
+# note of its operands before each plate call where a run asks for them. The
+# runs that do not ask, a table renewal's among them, evaluate the same body,
+# so that preparation compiles it for them. The kernel's plates are compiled
+# as the kernel compiles them, and shared with it.
+struct _ADExemplarBody
+    f::Any
+    calls::Vector{Vector{Any}}   # the operand expressions of each plate call
+end
+Base.@nospecializeinfer function _ad_exemplar_body(@nospecialize(kernel::NonAllocatingKernel))
+    ast = getfield(kernel, :ast)::Expr
+    programs = _ad_na_programs(ast)
+    @lock programs.lock begin
+        programs.exemplar === nothing || return programs.exemplar::_ADExemplarBody
+        f, calls = getfield(kernel, :f), Vector{Any}[]
+        if f isa RuntimeGeneratedFunction && _has_plate_programs(ast)
+            f = compile(_nonallocating_body(_pr_noting_plates!(calls, ast)))
+        end
+        programs.exemplar = _ADExemplarBody(f, calls)
+    end
+end
+
+# With a `record`, the run fills it with the plate calls it makes.
+Base.@nospecializeinfer function _ad_exemplar_run!(
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(args::Tuple), record = nothing)
+    length(args) == length(getfield(kernel, :inputs)) || throw(MethodError(kernel, args))
+    S = last(typeof(kernel).parameters)
+    S === Nothing || args isa S || _nonallocating_argument_types_error(kernel, S, args)
+    body = _ad_exemplar_body(kernel)
+    record === nothing || _pr_begin_record!(record, body.calls)
+    driver = _ADExemplarRun.Driver(getfield(kernel, :cache_apply),
+                                   record === nothing ? nothing : record.visits)
+    entries = (getfield(kernel, :constants), getfield(kernel, :callables),
+               getfield(kernel, :caches), driver)
+    tables = _kernel_new_instance(_NonallocTables{map(typeof, entries)...}, entries)
+    _ADExemplarRun.run(body.f, tables, args)
+    nothing
+end
+
 # Seed the primal caches with one call at the exemplars. Preparation needs the
 # exemplars' types and shapes, not a point where the program evaluates: a call
 # that throws (an ODE that does not integrate at the exemplar, a domain error)
@@ -1973,9 +2108,11 @@ end
 # Values and gradients are therefore those of a full seeding; only the
 # unreached steps' buffer reuse is lost, and the warning names the error and
 # that cost. An interrupt is not the program's error: it is rethrown.
-function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple)
+# Returns what the program threw, as `Some(error)`, or `nothing`.
+function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple, record = nothing)
     try
-        kernel(exemplars...)
+        _ad_exemplar_run!(kernel, exemplars, record)
+        return nothing
     catch err
         err isa InterruptException && rethrow()
         @warn "Non-allocating AD preparation evaluates the program once at " *
@@ -1984,8 +2121,8 @@ function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple)
               "that evaluation did not reach allocate on every gradient call, " *
               "with unchanged values and gradients. Prepare at a point where " *
               "the program evaluates for their buffers to be reused." exception = _ad_exemplar_exception(err, catch_backtrace())
+        return Some{Any}(err)
     end
-    nothing
 end
 
 _ad_na_inline_plate(node, call, declared) = _inline_plate_program(call, declared)
@@ -2194,8 +2331,7 @@ function _ad_active_downstream(kernel::_ADKernel, active_selector)
     while changed
         changed = false
         for recipe in Iterators.flatten((graph.recipes, kernel.plan.recipes))
-            any(input -> canon_id(graph, input.id) in downstream,
-                recipe.inputs) || continue
+            _any_of(in(downstream), _operand_ids(graph, recipe.inputs)) || continue
             for output in recipe.outputs
                 id = canon_id(graph, output.id)
                 if !(id in downstream)
@@ -3358,7 +3494,8 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
     attempt = _ad_split_attempt(backend, kernel)
     splitting = attempt.enabled ? attempt : nothing
-    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend), kernel.ast) do
+    candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend), kernel.ast,
+                                         kernel isa NonAllocatingKernel) do
         _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
                  retain, splitting, _ad_operator_seeding(op, seeds, backend)...)
     end

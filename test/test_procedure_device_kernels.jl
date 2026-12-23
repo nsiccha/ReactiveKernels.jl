@@ -56,6 +56,12 @@ end
     pairs_of = sum(first, [(x, 2x) for x in xs])
     small = sum([Int32(2) for x in xs])
 end
+# A division by an exponential is rewritten to a call that takes the exponential
+# as an argument.
+@kernel log_scale(x::Vector{Float64}, s::Float64) = begin
+    z = (x .- 1) ./ exp(s)
+    lp = -sum(abs2, z) / 2 - length(x) * s
+end
 @noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 
@@ -92,6 +98,14 @@ end
     end
 end
 
+# From 32 entries on Base's `map` over the inputs would allocate at every launch.
+@testset "a method with many inputs, most of them written before they are read" begin
+    unread = [Symbol(:b, k) for k in 1:40]
+    p = Procedure(:many; inputs = [:q => V; [n => V for n in unread]; :h => Float64], outputs = (:q, :b40),
+        body = [Assign(unread, fill(:q, 40)), Call(:q, KernelCallee(moved), (:q, :b7, :h))])
+    check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], (fill(NaN, 2, 3) for _ in unread)..., 0.5))
+end
+
 @testset "a matrix product, a plate and bound data" begin
     X, y = [1.0 2.0; 0.5 -1.0; 3.0 0.25], [0.5, -1.0, 2.0]
     p = Procedure(:densities; inputs = [:beta => V, :m => Float64], outputs = (:a, :b, :c),
@@ -100,6 +114,12 @@ end
             Call(:c, External(:cells; inputs = (Float64,), outputs = (Float64,)), :m)])
     check(p, 3, ([0.5 1.0 -1.0; -0.2 0.3 0.4], [0.4, 0.0, -2.0]);
         externals = (; cells = prepare(plated; bound = (; x = y), want = :lp)))
+end
+
+@testset "a division by an exponential" begin
+    p = Procedure(:scaled; inputs = [:x => V, :s => Float64], outputs = :lp,
+        body = [Call(:lp, KernelCallee(log_scale; want = :lp), (:x, :s))])
+    check(p, 2, ([1.0 2.0; 3.0 -1.0], [0.5, -0.2]))
 end
 
 @testset "locals declared as arrays" begin
@@ -215,6 +235,30 @@ end
     launch!(on, m, numbers, results, (q, Shared(k)))
     @test all(iszero, numbers) && results[2] ≈ -k .* q && results[1] ≈ vec(sum(k .* q .^ 2; dims = 1)) ./ 2
     @test_throws DimensionMismatch launch!(on, m, numbers, results, (q[:, 1:4], Shared(k)))
+end
+
+# Arrays made from numbers and reductions along a dimension, in the kernel a GPU
+# runs, for a state that stays, with the storage worked out from the steps.
+@kernel centred(q::Vector{Float64}, a::Float64, n::Int64) = begin
+    table = q .* [1.0 a] .+ zeros(n, 2)
+    q_new = q .- vec(sum(table; dims = 2)) ./ 4 .+ vcat(a, ones(n - 1))
+    low = sum(table[argmin(table; dims = 2)])
+end
+@testset "arrays made from numbers, in a state that stays" begin
+    p = Procedure(:centring; inputs = [:q => V, :low => Float64, :a => Float64, :n => Int, :steps => Int], outputs = (:q, :low),
+        body = [Repeat(:steps, [Call((:q, :low), KernelCallee(centred; want = (:q_new, :low)), (:q, :a, :n))])])
+    q, a, steps, keep = [sin(i * s) for i in 1:3, s in 1:4], [0.5, -1.0, 2.0, 0.0], [2, 0, 1, 3], (; q = zeros(3))
+    storage = storage_bound(p, q[:, 1], 0.0, a[1], 3, 1; keep)
+    @test all(last.(storage) .>= last.(storage_needed(p, q[:, 1], 0.0, a[1], 3, 3; keep)))
+    m = prepare_device(p, 4; storage, keep)
+    keep!(m, :q, q)
+    numbers, low, expected = fill(-1, 4), zeros(4), [(; q = q[:, s], low = 0.0) for s in 1:4]
+    for _ in 1:2
+        launch!(KernelAbstractions.CPU(), m, numbers, (m.kept.q, low), (m.kept.q, copy(low), a, 3, steps))
+        expected = [interpret(p, x.q, x.low, a[s], 3, steps[s]) for (s, x) in enumerate(expected)]
+        @test all(iszero, numbers)
+        @test kept(m, :q) ≈ stack(x.q for x in expected) && low ≈ [x.low for x in expected]
+    end
 end
 
 end

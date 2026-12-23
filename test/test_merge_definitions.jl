@@ -1,0 +1,278 @@
+# One name, one computation, across merged kernels: `merge` and `compose` refuse
+# two different computations of a name (user decision
+# 2026-12-23T10-28-49-692-10qox43), and `replace` picks the later one.
+module MergeDefinitionsTests
+using ReactiveKernels, Test
+import ReactiveKernels as RK
+
+module Other
+using ReactiveKernels
+scale(x) = 3x
+@kernel written(x::Float64) = begin
+    y::Float64 = scale(x) + 1
+end
+end
+scale(x) = 2x
+
+@kernel model(x::Float64) = begin
+    y::Float64 = exp(x)
+    total::Float64 = 2y
+end
+@kernel linear(x::Float64) = begin
+    y::Float64 = 1 + x
+end
+@kernel linear_steps(x::Float64) = begin
+    half::Float64 = 0.5x
+    y::Float64 = 1 + 2half
+end
+@kernel pair(x::Float64) = begin
+    p::Float64 = exp(x)
+    q::Float64 = p
+    k::Float64 = 2q
+    return p, k, q
+end
+value(k, want, args...; kw...) = prepare(k; want, kw...)(args...)
+message(f) = try f(); "" catch e; e isa ArgumentError ? e.msg : rethrow() end
+
+@testset "a name computed in two ways is refused" begin
+    for (a, b) in ((model, linear), (linear, model), (model, linear_steps), (linear_steps, model))
+        @test_throws ArgumentError merge(a, b)
+        @test_throws ArgumentError compose(a, b)
+    end
+    text = message(() -> merge(model, linear))
+    @test occursin("`y` is `exp(x)` in the first kernel and `1 + x` in the second", text)
+    @test occursin("replace = (:y,)", text)
+    @kernel third(x::Float64) = begin
+        z::Float64 = x
+    end
+    @test occursin("in the third", message(() -> compose(model, third, linear)))
+    # The unnamed result is a value like any other.
+    @kernel double(x::Float64) = begin
+        return 2x
+    end
+    @kernel triple(x::Float64) = begin
+        return 3x
+    end
+    @test occursin("the unnamed result", message(() -> merge(double, triple)))
+    # Aliases of two inputs, which joining would have made one input.
+    @kernel from_a(a::Float64, b::Float64) = begin
+        y::Float64 = a
+    end
+    @kernel from_b(a::Float64, b::Float64) = begin
+        y::Float64 = b
+    end
+    @test_throws ArgumentError merge(from_a, from_b)
+    # Results of two called kernels.
+    @kernel calls_double(x::Float64) = begin
+        y = double(x)
+    end
+    @kernel calls_triple(x::Float64) = begin
+        y = triple(x)
+    end
+    @test_throws ArgumentError merge(calls_double, calls_triple)
+    # The names of a merged, renamed or record-reading kernel stay assigned.
+    @kernel extra(x::Float64) = begin
+        w::Float64 = x - 1
+    end
+    @test_throws ArgumentError merge(merge(model, extra), linear)
+    @kernel other(x::Float64) = begin
+        v::Float64 = 1 + x
+    end
+    @test_throws ArgumentError merge(RK.rename(model, :y => :v), other)
+    @test_throws ArgumentError merge(RK.record_input(model, :data => (:x,)), linear)
+    # The same text means something else in another module.
+    @kernel written(x::Float64) = begin
+        y::Float64 = scale(x) + 1
+    end
+    @test_throws ArgumentError merge(written, Other.written)
+end
+
+@testset "equal computations, declared alternatives and inputs are not a clash" begin
+    @kernel again(x::Float64) = begin
+        y::Float64 = exp(x)
+        more::Float64 = y + 1
+    end
+    @test value(merge(model, again), (:total, :more), 0.5) == (2exp(0.5), exp(0.5) + 1)
+    @test merge(model, model) isa RK.KernelSpec
+    # Written the same, though structural CSE cannot join them.
+    @kernel formula_a(x::Float64, xs::Vector{Float64}) = begin
+        y::Float64 = exp(x) + 1
+        s = plate(xs) do u
+            u * x + 1
+        end
+    end
+    @kernel formula_b(x::Float64, xs::Vector{Float64}) = begin
+        y::Float64 = exp(x) + 1
+        s = plate(xs) do u
+            u * x + 1
+        end
+    end
+    @test value(merge(formula_a, formula_b), (:y, :s), 0.5, [1.0, 2.0]) == (exp(0.5) + 1, [1.5, 2.0])
+    @kernel formula_c(x::Float64, xs::Vector{Float64}) = begin
+        s = plate(xs) do u
+            u * x + 2
+        end
+    end
+    @test_throws ArgumentError merge(formula_a, formula_c)
+    @kernel cheaper(x::Float64) = begin
+        @recipe (cost = 0.25) y::Float64 = exp(x)
+    end
+    @test plan(merge(model, cheaper)).cost < plan(model).cost
+    @kernel bare(x::Float64) = begin
+        @recipe y::Float64 = 1 + x - 1 + exp(x) - x
+    end
+    @test merge(model, bare) isa RK.KernelSpec
+    # `y` is an input of one of them.
+    @kernel reads(y::Float64) = begin
+        shifted::Float64 = y + 1
+    end
+    @test value(merge(model, reads), :shifted, 0.5) == exp(0.5) + 1
+    @kernel aliased(z::Float64) = begin
+        y::Float64 = z
+    end
+    @kernel computed(x::Float64) = begin
+        z::Float64 = exp(x)
+        y::Float64 = z
+    end
+    @test value(merge(computed, aliased), :y, 0.5) == exp(0.5)
+end
+
+@testset "replace takes the later computation" begin
+    for new in (linear, linear_steps)
+        for merged in (merge(model, new; replace = (:y,)), compose(model, new; replace = :y),
+                       merge(model, new; replace = [:y]))
+            @test value(merged, (:y, :total), 0.5) == (1.5, 3.0)
+            @test merged.want_names == model.want_names
+        end
+        @test value(model, :total, 0.5) == 2exp(0.5)
+    end
+    @test value(merge(linear, model; replace = (:y,)), (:y, :total), 0.5) == (exp(0.5), 2exp(0.5))
+    @kernel cubic(x::Float64) = begin
+        y::Float64 = x^3
+    end
+    @test value(compose(model, linear, cubic; replace = (:y,)), :total, 0.5) == 2 * 0.5^3
+    # Replaced twice, once in each merge.
+    @test value(merge(merge(model, linear; replace = :y), cubic; replace = :y), :total, 0.5) == 2 * 0.5^3
+    # The replaced computation is gone from the graph.
+    @test !any(r -> r.op === exp, kernel_graph(merge(model, linear; replace = :y)).recipes)
+    @test occursin("only the first kernel computes it", message(() -> merge(model, linear; replace = :total)))
+    @test occursin("none of the merged kernels", message(() -> merge(model, linear; replace = :x)))
+    @test occursin("none of the merged kernels", message(() -> merge(model, linear; replace = :nope)))
+end
+
+@testset "replace follows assignments in their direction" begin
+    @kernel forward(x::Float64) = begin
+        y::Float64 = exp(x)
+        z::Float64 = y
+        w::Float64 = z + 1
+    end
+    @test value(merge(forward, linear; replace = :y), (:z, :w), 0.5) == (1.5, 2.5)
+    @kernel backward(x::Float64) = begin
+        z::Float64 = exp(x)
+        y::Float64 = z
+        total::Float64 = 2y
+        w::Float64 = z + 1
+    end
+    @test value(merge(backward, linear; replace = :y), (:y, :z, :total, :w), 0.5) ==
+          (1.5, exp(0.5), 3.0, exp(0.5) + 1)
+end
+
+@testset "replace leaves a called kernel's own values alone" begin
+    @kernel step(a::Float64) = begin
+        r::Float64 = exp(a)
+        d::Float64 = r + 1
+        return r, d
+    end
+    @kernel shift(r::Float64) = r + 1
+    @kernel twice(u::Float64) = 2u
+    @kernel parent(x::Float64) = begin
+        (y::Float64, e::Float64) = step(x)
+        total::Float64 = twice(y)
+        s::Float64 = shift(y)
+    end
+    # `e` is derived inside the call from the call's own result.
+    @test value(merge(parent, linear; replace = :y), (:y, :e, :total, :s), 0.5) ==
+          (1.5, exp(0.5) + 1, 3.0, 2.5)
+    # Two equal calls are joined. Only one of the two names is replaced, and so
+    # are only the calls that read it.
+    @kernel single(a::Float64) = exp(a)
+    @kernel joined(x::Float64) = begin
+        y::Float64 = single(x)
+        b::Float64 = single(x)
+        c::Float64 = twice(y)
+        d::Float64 = twice(b)
+        f::Float64 = twice(d)
+        g::Float64 = twice(c)
+    end
+    @test value(joined, (:c, :d, :f, :g), 0.5) == (2exp(0.5), 2exp(0.5), 4exp(0.5), 4exp(0.5))
+    replaced = merge(joined, linear; replace = :y)
+    @test value(replaced, (:y, :b, :c, :d, :f, :g), 0.5) ==
+          (1.5, exp(0.5), 3.0, 2exp(0.5), 4exp(0.5), 6.0)
+    @kernel other_b(x::Float64) = begin
+        b::Float64 = x - 1
+    end
+    @test value(merge(joined, other_b; replace = :b), (:y, :b, :c, :d, :f, :g), 0.5) ==
+          (exp(0.5), -0.5, 2exp(0.5), -1.0, -2.0, 4exp(0.5))
+    # The same through a kernel that was itself merged, and called again.
+    wrapped = merge(joined, @kernel(begin
+        x::Float64
+        extra::Float64 = x + 10
+    end))
+    @test value(merge(wrapped, linear; replace = :y), (:c, :d, :extra), 0.5) == (3.0, 2exp(0.5), 10.5)
+    @kernel outer(x::Float64) = begin
+        (y::Float64, k::Float64, l::Float64) = pair(x)
+        t::Float64 = twice(y)
+    end
+    @test value(merge(outer, linear; replace = :y), (:k, :l, :t), 0.5) == (2exp(0.5), exp(0.5), 3.0)
+end
+
+@testset "replace drops the old value's inverse and keeps its readers'" begin
+    @kernel logs(x::Float64) = begin
+        y::Float64 = log(x)
+        z::Float64 = exp(y)
+        t = (y, x)
+    end
+    @kernel shifted(x::Float64) = begin
+        y::Float64 = x + 100
+    end
+    merged = merge(logs, shifted; replace = :y)
+    @test value(merged, (:y, :z), 2.0) == (102.0, exp(102.0))
+    # `x = exp(y)` undid `y = log(x)`, which no longer holds.
+    @test value(logs, :x, 0.3; have = :y) == exp(0.3)
+    @test_throws Exception value(merged, :x, 0.3; have = :y)
+    # `y = log(z)` undoes `z = exp(y)`, which still does.
+    @test value(merged, :y, exp(3.0); have = :z) == 3.0
+end
+
+@testset "replace keeps the argument checks of the calls that remain" begin
+    @kernel strict(v::Int) = v + 1
+    @kernel guarded(x) = begin
+        y = strict(x)
+        z = strict(y)
+    end
+    @kernel plain(x) = begin
+        y = 2x
+    end
+    merged = merge(guarded, plain; replace = :y)
+    @test value(merged, :z, 3) == 7
+    @test_throws Exception value(merged, :z, 3.5)
+    @test value(merged, :y, 3.5) == 7.0
+end
+
+# An object keeps one assembled kernel and hands out copies of its graph; a copy
+# keeps the record of what each statement assigned.
+@kernel object(x::Float64) = begin
+    y::Float64 = exp(x)
+    scaled(a::Float64)::Float64 = a * y
+end
+@testset "a kernel taken from an object" begin
+    for _ in 1:2    # built, then taken from the kept one
+        taken = extract(object; want = :y)
+        @test occursin("`y` is `exp(x)` in the first kernel and `1 + x` in the second",
+                       message(() -> merge(taken, linear)))
+        @test value(merge(taken, linear; replace = :y), :y, 0.5) == 1.5
+        @test value(taken, :y, 0.5) == exp(0.5)
+    end
+end
+
+end

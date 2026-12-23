@@ -2,9 +2,8 @@
 
 Base operations that an `@traceable` helper writes in plain Julia, translated
 as Julia computes them (0.1.625 and later). This page continues
-[C++ translations](cpp-translations.md) and [JAX translations](jax-translations.md);
-the JAX translations of the other operations are in
-[Base operations in JAX helpers](jax-base-operations.md).
+[C++ translations](cpp-translations.md) and [JAX translations](jax-translations.md).
+More for JAX: [Base operations in JAX helpers](jax-base-operations.md).
 
 ## Checked singleton extraction
 
@@ -102,7 +101,7 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   vectors; a negative count is Julia's `ArgumentError`. `sum(A; dims = d)` and
   `prod(A; dims = d)` of a matrix, with `d` written as `1` or `2`, give its
   one-row or one-column matrix, each entry combined in index order from the
-  operation's identity.
+  operation's identity. [`any`, `argmin` and the like](reductions-along-a-dimension.md).
 - `Vector{T}(undef, n)`, `Matrix{T}(undef, m, n)` and `Array{T,N}(undef, ...)`
   of numbers allocate fresh storage; Julia leaves its entries undefined, and
   here they are zeros. `A .= x` and `A .op= x` store into a local or fresh

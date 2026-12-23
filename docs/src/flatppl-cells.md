@@ -118,7 +118,8 @@ against that block's length. Rebind to check each new data set.
 Use `a .+ w .* z[g]` inside a cell with shared or per-cell real
 scalars. RK reads each per-cell value at `g.cells`. A ragged
 column must match each cell's length. A pointwise plate can also
-sum the entries within each cell.
+sum the entries within each cell. Its body can read scalars that all
+cells share, such as one `sigma` for every series.
 
 For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
 `length.(shapes)` as a column of nonnegative integers in the target.

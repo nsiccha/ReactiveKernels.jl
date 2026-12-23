@@ -177,7 +177,8 @@ function _indexed_source(rhs, recipes)
         slot = _callable_slot(first(rhs.args))
         if slot !== nothing
             op = recipes[slot].op
-            op in (axes, eachindex, length, size) &&
+            # By identity: `in` would compile `==` for every operation type.
+            (op === axes || op === eachindex || op === length || op === size) &&
                 return Expr(:call, GlobalRef(Base, nameof(op)), rhs.args[2:end]...)
         end
     end

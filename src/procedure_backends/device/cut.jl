@@ -168,4 +168,4 @@ _fill!(to, x) = (to .= x; nothing)
 # An input that no entry reads: the method assigns it first.
 _fill!(::Nowhere, x) = nothing
 _fill!(to, x::Shared) = _fill!(to, x.array)
-_fill!(to::Several, x::Several) = foreach_of(_fill!, Tuple(to), Tuple(x))
+_fill!(to::Several, x::Several) = _each((_, a, b) -> _fill!(a, b), nothing, to, x)
