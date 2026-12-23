@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.273
+
+- `flatppl_source` accepts a `NamedTuple`, a tuple, an immutable struct and a
+  vector of structs as an input, also nested and with integer fields. Before,
+  it refused them, and `jax_source` did not. The program holds the value as a
+  record, so the kernel reads `table.x` as `port1.x`. A call with a record runs
+  the method that Julia selects for the original type.
+- New: `ReactiveKernels._flatppl_input(x)`. A package adds a method for its own
+  type to give the form that a FlatPPL program reads, such as a `NamedTuple` of
+  plain arrays.
+- `flatppl_source` translates dotted calls in an ordinary Julia helper, such as
+  `f(x, b) = sum(b .* x)`. Before, only a kernel or an `@traceable` helper could
+  use them.
+- Documentation: `register_source_provider!` also gives `flatppl_source` a
+  kernel to translate in place of a package function.
+
 ## 0.2.272
 
 - `jax_source` writes a broadcast of `zero`, `one`, `oneunit`, `inv`, `float`,

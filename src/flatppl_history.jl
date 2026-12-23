@@ -203,7 +203,7 @@ function history_scan!(ctx, op, step, args)
     shared = RK._scan_shared_parameters(op)
     iterated = [j for j in 2:length(args)-1 if !(j in shared || args[j] isa Function)]
     isempty(iterated) && unsupported("history= needs a step axis")
-    all(j -> args[j] isa Function || args[j] isa MatrixTerm && j in shared ||
+    all(j -> args[j] isa Function || args[j] isa Union{MatrixTerm,Group} && j in shared ||
              args[j] isa Term && !args[j].mapped && args[j].element in (Int, Float64), eachindex(args)) &&
         all(j -> args[j].n !== nothing, iterated) ||
         unsupported("history= needs real or integer sequences")
@@ -215,10 +215,19 @@ function history_scan!(ctx, op, step, args)
     know!(inner, clock, 1:n)
     params = Any[Term("state.carry", seed.element)]
     columns = ["seed = $prefix"]
+    passed = Pair{String,Any}[]
+    before = length(ctx.definitions)
     for j in 2:length(args)-1
         a = args[j]
         if a isa Function
             push!(params, a)
+            continue
+        elseif a isa Group
+            known_fields = length(passed)
+            push!(params, pass_fields!(ctx, inner, passed, a, "data", "arg$j"))
+            for (f, x) in passed[known_fields+1:end]
+                x isa Term && (h.shared[rename(x, "data.$f")] = x)
+            end
             continue
         elseif a isa MatrixTerm
             push!(params, MatrixTerm("data.arg$j", a.rows, a.cols, a.julia_type, nothing))
@@ -240,6 +249,8 @@ function history_scan!(ctx, op, step, args)
         value isa Term && value.n === nothing && value.element === Float64 ||
         unsupported("history= needs a fixed scalar carry and one real output")
     mem = "$prefix[(lengthof($prefix) + 1) .- indicesof($prefix)]"
+    append!(columns, "$f = $x" for (f, x) in
+            read_fields(passed, "data", ["$state $value"; ctx.definitions[before+1:end]]))
     append!(columns, ("$name = $code" for (name, code) in h.axes))
     if h.whole
         # No size of a shorter window follows from the shapes alone.
