@@ -132,6 +132,39 @@ const PROCEDURE_CASES = let
                 for bin in ([1, 3, 1, 1], [2, 2, 3, 1]) for n in (0, 1, 4)];
             failures = [(zeros(3), zeros(2, 3), zeros(3, 2), zeros(Int, 3), [1, k], [1.0 2; 3 4], 2.0, 2) => out_of_range
                 for k in (0, 4)]),
+        # Columns at positions that a vector gives, some of them several times,
+        # with passes that count for nothing: two arrays at one position, and one
+        # entry at the pass's own number.
+        ProcedureCase(Procedure(:stations;
+                inputs = [:level => M, :drift => M, :skipped => Vector{Int}, :index => Vector{Int}, :use => Vector{Bool},
+                    :values => M, :h => Float64, :n => Int],
+                outputs = (:level, :drift, :skipped),
+                body = [Repeat(:n, [ReadSlice(:taken, :use, :k; dimension = 1), If(:taken,
+                    [ReadSlice(:i, :index, :k; dimension = 1), ReadSlice(:x, :values, :k; dimension = 2),
+                        ReadSlice(:l, :level, :i; dimension = 2), ReadSlice(:d, :drift, :i; dimension = 2),
+                        Call(:l, kick, (:l, :x, :h)), Call(:l, scale, (:l, :h)), Call(:d, kick, (:d, :l, :h)),
+                        ReplaceSlice(:level, :level, :i, :l; dimension = 2), ReplaceSlice(:drift, :drift, :i, :d; dimension = 2)],
+                    [Literal(:one, 1), ReplaceSlice(:skipped, :skipped, :k, :one; dimension = 1)])]; index = :k)]),
+            [([1.0 2 3; 4 5 6], zeros(2, 3), zeros(Int, 4), index, use, [1.0 2 3 4; 5 6 7 8], 0.5, n)
+                for (index, use, n) in (([3, 1, 2, 9], [true, true, true, false], 4), ([2, 2, 1, 2], fill(true, 4), 4),
+                    ([2, 2, 1, 2], [true, false, true, true], 4), ([1, 1, 1, 1], fill(false, 4), 4),
+                    ([1, 1, 2, 2], fill(true, 4), 3), ([1, 1, 2, 2], fill(true, 4), 0))];
+            failures = [([1.0 2 3; 4 5 6], zeros(2, 3), zeros(Int, 2), [1, 4], [true, true], [1.0 2; 3 4], 0.5, 2) => out_of_range]),
+        # A column stored at one position from the column at another: a pass needs
+        # the one before.
+        ProcedureCase(Procedure(:crossed; inputs = [:m => M, :from => Vector{Int}, :to => Vector{Int}, :factor => Float64, :n => Int],
+                outputs = :m,
+                body = [Repeat(:n, [ReadSlice(:i, :from, :k; dimension = 1), ReadSlice(:j, :to, :k; dimension = 1),
+                    ReadSlice(:v, :m, :i; dimension = 2), Call(:v, scale, (:v, :factor)),
+                    ReplaceSlice(:m, :m, :j, :v; dimension = 2)]; index = :k)]),
+            [(bank, [1, 2, 3], [2, 3, 1], 2.0, n) for n in (0, 3)]),
+        # Positions that the loop itself writes.
+        ProcedureCase(Procedure(:moving; inputs = [:m => M, :index => Vector{Int}, :factor => Float64, :n => Int],
+                outputs = (:m, :index),
+                body = [Repeat(:n, [ReadSlice(:i, :index, :k; dimension = 1), ReadSlice(:v, :m, :i; dimension = 2),
+                    Call(:v, scale, (:v, :factor)), ReplaceSlice(:m, :m, :i, :v; dimension = 2),
+                    ReplaceSlice(:index, :index, :i, :k; dimension = 1)]; index = :k)]),
+            [(bank, index, 2.0, 3) for index in ([1, 2, 3], [3, 3, 1])]),
         # A leapfrog trajectory: an open value-and-gradient call inside a loop.
         ProcedureCase(Procedure(:leapfrog; inputs = [:q => V, :p => V, :h => Float64, :steps => Int],
                 outputs = (:q, :p, :value),
@@ -206,6 +239,20 @@ function transformed(::Val{:in_place}, d::Derived)
     [Derived(q, d.arguments, d.expected)], 0
 end
 
+function transformed(::Val{:together}, d::Derived)
+    q = try
+        run_together(d.procedure)
+    catch e
+        e isa ProcedureError || rethrow()
+        return Derived[], 1
+    end
+    for (arguments, expected) in zip(d.arguments, d.expected)
+        interpret(q, arguments...; externals = CASE_FUNCTIONS) == expected ||
+            error("`$(q.name)` with loops run together gives other results")
+    end
+    [Derived(q, d.arguments, d.expected)], 0
+end
+
 function transformed(::Val{:cut}, d::Derived)
     out, refused = Derived[], 0
     for callee in externals(d.procedure)
@@ -262,11 +309,13 @@ end
     TRANSFORM_ORDERS
 
 The orders of transforms that the table of every target has a row for. The
-one order that is meant is cut, then batched, then in place; the last three
-rows are orders that are refused wherever they would matter.
+one order that is meant is cut, then together, then batched, then in place; the
+last rows are orders that are refused wherever they would matter.
 """
 const TRANSFORM_ORDERS = [Symbol[], [:in_place], [:cut], [:cut, :in_place], [:batched], [:batched, :in_place],
-    [:cut, :batched], [:cut, :batched, :in_place], [:in_place, :cut], [:in_place, :batched], [:batched, :cut]]
+    [:cut, :batched], [:cut, :batched, :in_place], [:together], [:together, :in_place], [:cut, :together, :in_place],
+    [:together, :batched, :in_place], [:cut, :together, :batched, :in_place],
+    [:in_place, :cut], [:in_place, :together], [:in_place, :batched], [:batched, :cut]]
 
 """
     derived_cases(order) -> (cases, refused)
