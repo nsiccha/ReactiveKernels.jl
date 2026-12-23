@@ -5,23 +5,26 @@
 const DRIVER_NAMES = ("enter", "supply", "kept", "typed", "sized", "waits", "contextlib", "int", "all", "isinstance")
 
 # The value of a name on the first entry, which the method does not read. An
-# array has its rank and no entries.
-function _blank(w::Printer, @nospecialize(T))
+# array has its rank and no entries, and `key` is what a `UInt64` looks like.
+function _blank(w::Printer, @nospecialize(T), key::Union{String,Nothing})
+    T === UInt64 && key !== nothing && return key
     T <: Number && return string("np.", _dtype(w, T)[5:end], "(0)")
     T <: AbstractArray && return string("np.zeros(", _packed(fill("0", ndims(T))), ", ", _dtype(w, eltype(T)), ")")
     T <: Union{Tuple,NamedTuple} || _refuse(w, "a Python driver cannot make a value of type ", T, " for the first entry")
-    parts = [_blank(w, F) for F in fieldtypes(T)]
-    T <: Tuple && return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
+    parts = [_blank(w, F, key) for F in fieldtypes(T)]
+    T <: Tuple && return _tuple_text(parts)
     "{" * join((_quoted(String(n)) * ": " * part for (n, part) in _zip(fieldnames(T), parts)), ", ") * "}"
 end
+_tuple_text(parts) = "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
 _has_array(@nospecialize(T)) = T <: AbstractArray || T <: Union{Tuple,NamedTuple} && any(_has_array, fieldtypes(T))
+_has_key(@nospecialize(T)) = T === UInt64 || T <: Union{Tuple,NamedTuple} && any(_has_key, fieldtypes(T))
 
 # `value`, a Python expression without side effects, as JAX would trace it.
 function _typed(w::Printer, value::String, @nospecialize(T))
     T <: Union{Number,AbstractArray} && return string("typed(", value, ", ", _dtype(w, T <: Number ? T : eltype(T)), ")")
     parts = [_typed(w, string(value, "[", T <: Tuple ? k - 1 : _quoted(String(n)), "]"), F)
         for (k, (n, F)) in enumerate(_zip(fieldnames(T), fieldtypes(T)))]
-    T <: Tuple && return _packed(parts)
+    T <: Tuple && return _tuple_text(parts)
     "{" * join((_quoted(String(n)) * ": " * part for (n, part) in _zip(fieldnames(T), parts)), ", ") * "}"
 end
 
@@ -50,9 +53,10 @@ can also be filled by hand. That is needed where `enter` cannot run uncompiled,
 as under `checkify`. A run in which such an array stays empty, because no entry
 makes it or because it has no entries, is not compiled.
 
-A name of type `UInt64` may be the key of a JAX random number generator. The
-first input of that type then says what a key looks like. Give a key that the
-method makes from something else in `kept`.
+A name of type `UInt64`, also inside a tuple, may be the key of a JAX random number generator. The
+first input of that type then says what a key looks like. Where that is wrong
+for another name of the type, such as a plain number, give a value of the right
+kind for it in `kept`.
 """
 function jax_driver(c::Cut; name = _spelling(Symbol(:run_, c.procedure.name)))
     p, text = c.procedure, String(name)
@@ -74,7 +78,9 @@ function jax_driver(c::Cut; name = _spelling(Symbol(:run_, c.procedure.name)))
     _emit(out, TAB^2, "# one that can be a static argument.")
     _emit(out, TAB^2, "if isinstance(value, jax.Array):")
     _emit(out, TAB^3, "return value")
-    _emit(out, TAB^2, "value = np.asarray(value, dtype if isinstance(value, int) else None).astype(dtype, casting=\"same_kind\")")
+    _emit(out, TAB^2, "value = np.asarray(value, dtype if isinstance(value, int) else None)")
+    _emit(out, TAB^2, "# An empty list has no type of its own.")
+    _emit(out, TAB^2, "value = value.astype(dtype, casting=\"same_kind\" if value.size else \"unsafe\")")
     _emit(out, TAB^2, "return jnp.asarray(value) if value.ndim else value[()]")
     _emit(out, "")
     _emit(out, TAB, "kept = {} if kept is None else kept")
@@ -83,11 +89,11 @@ function jax_driver(c::Cut; name = _spelling(Symbol(:run_, c.procedure.name)))
     _emit(out, TAB, phase, " = np.int64(1)")
     # A key of a random number generator is stated as `UInt64` and has a type of
     # its own in JAX, so an input that may be one stands for every other.
-    keys = filter(n -> type_of(p, n) === UInt64, c.inputs)
-    returned = filter(n -> _has_array(type_of(p, n)) || type_of(p, n) === UInt64, blanks)
+    first_key = findfirst(n -> type_of(p, n) === UInt64, c.inputs)
+    key = first_key === nothing ? nothing : _id(w, c.inputs[first_key])
+    returned = filter(n -> _has_array(type_of(p, n)) || _has_key(type_of(p, n)), blanks)
     for n in blanks
-        T = type_of(p, n)
-        blank = T === UInt64 && !isempty(keys) ? _id(w, first(keys)) : _blank(w, T)
+        blank = _blank(w, type_of(p, n), key)
         _emit(out, TAB, _id(w, n), " = ", n in returned ? string("kept.get(", _quoted(_id(w, n)), ", ", blank, ")") : blank)
     end
     convert_all(TAB, filter(n -> _has_array(type_of(p, n)), blanks))

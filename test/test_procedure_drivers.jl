@@ -211,6 +211,50 @@ for make in (jax.random.key, jax.random.PRNGKey):
     end
 end
 
+@testset "a tuple of one, keys in a tuple and an empty list in the Python loop" begin
+    F, KEYS = Float64, Tuple{KEY,KEY}
+    one = Procedure(:one; inputs = [:x => F, :n => Int], outputs = :x, body = [Repeat(:n, [
+        Call(:t, External(:wrap; inputs = (F,), outputs = (Tuple{F},)), :x), Call(:x, External(:unwrap; inputs = (Tuple{F},), outputs = (F,)), :t)])])
+    keys = Procedure(:keys; inputs = [:key => KEY, :x => F, :n => Int], outputs = :x, body = [Repeat(:n, [
+        Call(:pair, External(:split; inputs = (KEY,), outputs = (KEYS,)), :key), Call(:v, External(:ask; inputs = (F,), outputs = (F,)), :x),
+        Call((:key, :x), External(:noise; inputs = (KEYS, F), outputs = (KEY, F)), (:pair, :v))])])
+    list = Procedure(:list; inputs = [:x => F, :n => Int], outputs = :x, body = [Repeat(:n, [
+        Call(:t, External(:find; inputs = (F,), outputs = (Vector{Int},)), :x), Call(:x, External(:grow; inputs = (F, Vector{Int}), outputs = (F,)), (:x, :t))])])
+    if python_available()
+        parts = [string(jax_function(c.procedure; name = "m_$n"), "\n\n", jax_driver(c; name = "r_$n"), "\n\n")
+            for (n, c) in (("one", cut_at(one, :wrap)), ("keys", cut_at(keys, :ask)), ("list", cut_at(list, :find)))]
+        run_python(parts..., raw"""
+enter = jax.jit(functools.partial(m_one, (lambda t: t[0] + 1,)))
+assert r_one(enter, {"wrap": lambda x: (float(x) / 2,)}, 1.0, 2) == 1.75
+
+
+def split(key):
+    return tuple(jax.random.split(key))
+
+
+def noise(keys, x):
+    return keys[0], x + jax.random.normal(keys[1])
+
+
+enter = jax.jit(functools.partial(m_keys, (split, noise)))
+for make in (jax.random.key, jax.random.PRNGKey):
+    key, x = make(3), 1.0
+    for _ in range(3):
+        pair = split(key)
+        key, x = noise(pair, x / 2)
+    got = r_keys(enter, {"ask": lambda x: x / 2}, make(3), 1.0, 3)
+    assert np.allclose(got, x, rtol=1e-12), (got, x)
+
+enter = jax.jit(functools.partial(m_list, (lambda x, t: x + 1 + t.shape[0],)))
+for found, want in (([], 3.0), ([4, 5], 7.0), (np.array([4, 5]), 7.0)):
+    assert r_list(enter, {"find": lambda x: found}, 1.0, 2) == want
+""")
+        @test true
+    else
+        @test_skip "no Python with JAX"
+    end
+end
+
 @testset "a call keeps its own name in `supply`" begin
     double = External(:double; inputs = (Float64,), outputs = (Float64,))
     grown = External(:grown!; inputs = (Float64,), outputs = (Float64,))

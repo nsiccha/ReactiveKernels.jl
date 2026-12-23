@@ -773,7 +773,9 @@ The error value has one entry for each pass, and its message names every pass
 that failed by its index in the map, counted from zero. Do not put `checkify`
 around such a function: JAX then refuses a loop whose passes end at different
 times. The failures of a map among other steps that can fail are one check of
-the function, which is run through `checkify`, with that limit.
+the function, which is run through `checkify`, with that limit. A batch with
+calls made `at_once` is such a function: a loop inside one item then needs the
+same number of passes for all items.
 
 A callee whose own checks are `checkify` checks, as those of
 `jax_source(…; runtime_checks = :checkify)`, needs nothing more in the body of a

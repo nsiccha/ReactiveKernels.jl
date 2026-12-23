@@ -137,7 +137,7 @@ result = run_cut(enter, cut, supplied, [1.0, -2.0], 0.5, 3)
 (; result, calls = calls[])
 ```
 
-`test/procedure_table.txt` in the repository lists every order of these transforms against the targets. A test rebuilds it, so it states what holds today. An order that loses something is refused with the reason, such as a cut after batching.
+`test/procedure_table.txt` in the repository lists every order of these transforms against the targets. A test rebuilds it, so it states what holds today. An order that loses something is refused with the reason, such as a cut after `batched` without `at_once`.
 
 [Cut methods and batches](procedure-drivers.md) prints such a driver for Python and JavaScript.
 

@@ -49,9 +49,10 @@ of any callee. The loops and branches around such a call have to be the same
 for all items: name what they count or test in `whole`. Where they differ,
 the batch is refused; cut the procedure at the call instead.
 
-With `at_once`, a value that is the same for all items is computed once. A call
-whose arguments are all the same is then made with the callee that the procedure
-has, so an open call may need both functions. A value that an item keeps across a
+With `at_once`, a step whose values are all the same for every item is done once,
+unless it is in a branch or loop of one item. A call whose arguments are all the
+same is then made with the callee that the procedure has, so an open call may
+need both functions. A value that an item keeps across a
 call made at once is held in an array for all items: an input `x_all` as for a
 result, unless the call itself returns that array. Its entries are not read before they
 are written, and the value has the same size at every such call. Between two calls
@@ -179,12 +180,22 @@ end
 function _one_use_each(p::Procedure, own, used::Set{Symbol})
     uses = Dict{Symbol,Vector{Symbol}}()
     use!(n) = (k = get!(uses, n, Symbol[]); push!(k, Symbol(n, "#", length(k) + 1)); last(k))
-    outside = Dict{Symbol,Symbol}(n => use!(n) for n in unique([p.inputs; p.outputs]))
-    body = _uses(p.body, liveness(p), outside, use!)
-    # A result that is reserved may be returned without a value: only an item's own array has one.
-    reserved = Set{Symbol}()
-    foreach(s -> _reserved_in!(reserved, s), body)
-    varies = _varying(body, [[outside[n] for n in own]; [outside[n] for n in p.outputs if outside[n] in reserved]])
+    facts = liveness(p)
+    given = Dict{Symbol,Symbol}(n => use!(n) for n in p.inputs)
+    # A result is the input of that name only if the input is needed all the way.
+    returned = Dict{Symbol,Symbol}(n => haskey(given, n) && all(f -> n in f.before, facts) ? given[n] : use!(n) for n in unique(p.outputs))
+    body = _uses(p.body, facts, given, use!, returned)
+    varies = _varying(body, [given[n] for n in own])
+    # A reserved value has no entries, and what an item puts into its array has to
+    # have them: from a reserve whose value may get there, the value is the item's own.
+    reserved, handed = Set{Symbol}(), Pair{Symbol,Symbol}[]
+    foreach(s -> _reserved_in!(reserved, handed, s), body)
+    _reach!(reserved, handed)
+    while true
+        own_too = [n for n in reserved if !(n in varies) && (n in values(returned) || any(((from, to),) -> from === n && to in varies, handed))]
+        isempty(own_too) && break
+        varies = _varying(body, union(varies, own_too))
+    end
     names = Dict{Symbol,Symbol}()
     for (n, found) in uses
         free = !any(in(varies), found)
@@ -193,7 +204,7 @@ function _one_use_each(p::Procedure, own, used::Set{Symbol})
             use in varies || (free = false)
         end
     end
-    final(n) = names[outside[n]]
+    final(n) = names[returned[n]]
     body = _renamed(body, names)
     assigned = Set{Symbol}()
     foreach(s -> assigned_in(s, assigned), body)
@@ -202,10 +213,24 @@ function _one_use_each(p::Procedure, own, used::Set{Symbol})
         output_names = p.output_names, body, types)
     q, Set{Symbol}(names[use] for use in varies)
 end
-function _reserved_in!(found::Set{Symbol}, s::Step)
+# The reserved names, and the pairs `from => to` of names whose value is passed
+# on as it is. No other step takes a value that was not written.
+function _reserved_in!(found::Set{Symbol}, handed, s::Step)
     s isa Reserve && push!(found, s.destination)
+    append!(handed, _handed(s))
     for block in blocks(s), t in block
-        _reserved_in!(found, t)
+        _reserved_in!(found, handed, t)
+    end
+end
+_handed(s::Step) = Pair{Symbol,Symbol}[]
+_handed(s::Assign) = Pair{Symbol,Symbol}[from => to for (from, to) in zip(s.sources, s.destinations)]
+function _reach!(found::Set{Symbol}, handed)
+    before = -1
+    while length(found) > before
+        before = length(found)
+        for (from, to) in handed
+            from in found && push!(found, to)
+        end
     end
 end
 function _fresh_name!(used::Set{Symbol}, name::Symbol)
@@ -218,8 +243,8 @@ function _fresh_name!(used::Set{Symbol}, name::Symbol)
 end
 
 # `block` with a name for every use. `outside` has the uses of the names whose
-# value comes from before the block, or is needed after it.
-function _uses(block::Block, facts::Vector{Live}, outside::Dict{Symbol,Symbol}, use!)
+# value comes from before the block, and `later` those of the names needed after it.
+function _uses(block::Block, facts::Vector{Live}, outside::Dict{Symbol,Symbol}, use!, later::Dict{Symbol,Symbol} = outside)
     isempty(block) && return block
     points = [first(facts).before; [f.after for f in facts]]
     # The step with which the last use of a name begins, if the block hands it on.
@@ -229,7 +254,7 @@ function _uses(block::Block, facts::Vector{Live}, outside::Dict{Symbol,Symbol}, 
     for (i, (s, f)) in enumerate(zip(block, facts))
         here = Dict{Symbol,Symbol}()
         for n in sort!(collect(_touched_in!(Set{Symbol}(), s)))
-            here[n] = n in f.before ? current[n] : get(from, n, typemax(Int)) <= i ? outside[n] : use!(n)
+            here[n] = n in f.before ? current[n] : get(from, n, typemax(Int)) <= i ? later[n] : use!(n)
             current[n] = here[n]
         end
         push!(out, _renamed(with_blocks(s, (_uses(b, g, here, use!) for (b, g) in zip(blocks(s), f.inner))...), here, false))
@@ -330,21 +355,61 @@ function _each_item!(b::_Batch, steps::Block, after::Set{Symbol})
     order = [v.name for v in b.procedure.variables if v.name in b.varies]
     kept = [n for n in order if n in assigned && n in after]
     # Between two such loops an array has entries, also where the value is only reserved.
-    isempty(b.at_once) || (steps = Step[_unreserved(b, s, kept) for s in steps])
+    isempty(b.at_once) || (steps = _unreserved!(b, steps, Dict{Symbol,Symbol}(n => n for n in kept)))
     needed = _live_block(steps, Set{Symbol}(kept), nothing)
     Repeat(b.count, Step[[_take(b, n) for n in order if n in needed]; steps; [_put(b, n, n) for n in kept]];
         index = b.item, independent = true)
 end
-function _take(b::_Batch, name::Symbol)
+function _take(b::_Batch, name::Symbol, into::Symbol = name)
     all = _stacked!(b, name)
-    ReadSlice(name, all, b.item; dimension = ndims(b.stacked[all]))
+    ReadSlice(into, all, b.item; dimension = ndims(b.stacked[all]))
 end
 function _put(b::_Batch, name::Symbol, value::Symbol)
     all = _stacked!(b, name, value)
     ReplaceSlice(all, all, b.item, value; dimension = ndims(b.stacked[all]))
 end
-_unreserved(b::_Batch, s::Step, kept) = with_blocks(s, (Step[_unreserved(b, t, kept) for t in block] for block in blocks(s))...)
-_unreserved(b::_Batch, s::Reserve, kept) = s.destination in kept ? _take(b, s.destination) : s
+# `block` where a value that is only reserved, and may still be so when an item
+# puts it into its array, is what the array has there. `goes` says for a name
+# whose array its value gets into, first after the block and then before it.
+function _unreserved!(b::_Batch, block::Block, goes::Dict{Symbol,Symbol})
+    out = Step[]
+    for s in Iterators.reverse(block)
+        pushfirst!(out, _unreserved!(b, s, goes))
+    end
+    out
+end
+function _unreserved!(b::_Batch, s::Step, goes::Dict{Symbol,Symbol})
+    there = [from => goes[to] for (from, to) in _handed(s) if haskey(goes, to)]
+    foreach(n -> delete!(goes, n), writes(s))
+    _add_new!(goes, there)
+    s
+end
+_unreserved!(b::_Batch, s::Reserve, goes::Dict{Symbol,Symbol}) =
+    haskey(goes, s.destination) ? _take(b, pop!(goes, s.destination), s.destination) : s
+function _unreserved!(b::_Batch, s::Union{If,Switch}, goes::Dict{Symbol,Symbol})
+    after = copy(goes)
+    empty!(goes)
+    with_blocks(s, map(blocks(s)) do block
+        before = copy(after)
+        inner = _unreserved!(b, block, before)
+        _add_new!(goes, before)
+        inner
+    end...)
+end
+# After a block of a loop comes another one, or what is after the loop.
+function _unreserved!(b::_Batch, s::Union{Repeat,While}, goes::Dict{Symbol,Symbol})
+    while true
+        known = length(goes)
+        inner = map(blocks(s)) do block
+            before = copy(goes)
+            steps = _unreserved!(b, block, before)
+            _add_new!(goes, before)
+            steps
+        end
+        length(goes) == known && return with_blocks(s, inner...)
+    end
+end
+_add_new!(goes::Dict{Symbol,Symbol}, found) = foreach(((n, array),) -> get!(goes, n, array), found)
 
 # A call made once for all items, or a branch or loop around what is done for all
 # at once. What a branch joins and a loop threads has other names now. The passes

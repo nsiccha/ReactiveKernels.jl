@@ -165,6 +165,44 @@ end
     @test same([Call(:up, more, (:h, :h)), If(:up, step[], [Call(:x, ask, :x)]), Call(:up, more, (:x, :h)), If(:up, [Call(:x, inc, :x)])])
     # A count that is the same for all, and a result.
     @test same([Call(:k, rounds, :h), Repeat(:k, [Call(:x, ask, :x)])]; outputs = (:x, :k), extra = ([0, 0],))
+    # A count of each item, then under the same name one of all that is returned.
+    @test same([Call(:x, f(:add, (a, b) -> a + b), (:x, :m)), Call(:m, rounds, :h), Repeat(:m, [Call(:x, ask, :x)])]; outputs = (:x, :m))
+end
+
+@testset "a value that is only reserved may be handed on" begin
+    step = P.Step
+    plus = FunctionCallee(:plus, (a, b) -> a .+ 2 .* b)
+    for (T, Ts, xs, blank) in ((Float64, V, [1.0, 2.0], [NaN, NaN]), (V, M, [1.0 2; 3 4], fill(NaN, 2, 2)))
+        ask, asks = External(:ask; inputs = (T,), outputs = (T,)), External(:asks; inputs = (Ts,), outputs = (Ts,))
+        externals = (; ask = x -> 10x, asks = x -> 10x)
+        item(a, k) = T === V ? a[:, k] : a[k]
+        handed = Dict(
+            "by an assignment" => step[Assign(:last, :k)],
+            "by two assignments" => step[Assign(:mid, :k), Assign(:last, :mid)],
+            "by a loop" => step[Reserve(:last; like = :x), Repeat(:n, [Assign((:last, :mid), (:mid, :k))])],
+            "by one arm of a branch" => step[If(:go, [Assign(:last, :k)], [Assign(:last, :x)])])
+        @testset "$T, $how" for (how, steps) in handed
+            mid = how == "by a loop" ? step[Reserve(:mid; like = :x)] : step[]
+            # Only an item that has written `last` reads it.
+            p = Procedure(:handed; inputs = [:x => T, :up => Bool, :n => Int, :go => Bool], outputs = :x, body = step[
+                Reserve(:k; like = :x); mid; steps; If(:up, [Assign(:last, :x)]); Call(:x, ask, :x); If(:up, [Call(:x, plus, (:x, :last))])])
+            b = batched(p; whole = (:n, :go), at_once = (; ask = asks))
+            for q in (b, update_in_place(b)), n in 0:3, go in (false, true)
+                given = Dict{Symbol,Any}(:items => 2, :x_all => copy(xs), :up_all => [false, true], :n => n, :go => go)
+                r = interpret(q, (get(() -> copy(blank), given, name) for name in q.inputs)...; externals)
+                @test all(k -> item(r, k) == interpret(p, item(xs, k), k == 2, n, go; externals), 1:2)
+                f = Core.eval(Module(:Printed), julia_function(q))
+                printed = Base.invokelatest(f, callables(q; externals), (get(() -> copy(blank), given, name) for name in q.inputs)...)
+                @test isequal(printed, r)
+            end
+        end
+        # The same for all items, and a result that may have no value.
+        p = Procedure(:returned; inputs = [:x => T, :h => T, :go => Bool], outputs = (:x, :last), body = [
+            Reserve(:k; like = :h), If(:go, [Assign(:k, :h)]), Assign(:last, :k), Call(:x, ask, :x)])
+        b = batched(p; whole = (:h, :go), at_once = (; ask = asks))
+        @test interpret(b, 2, xs, item(xs, 1), true, copy(blank); externals).last == (T === V ? [1.0 1; 3 3] : [1.0, 1.0])
+        @test interpret(b, 2, xs, item(xs, 1), false, copy(blank); externals).x == 10xs
+    end
 end
 
 @testset "without calls made at once an item runs all steps itself" begin
@@ -191,13 +229,16 @@ above(a, b) = a > b
 next_count(n) = mod(n, 3)
 const OWN, SAME = (:a, :b, :c), (:u, :v)
 block(s, depth, asking) = S[t for _ in 1:next(s) % 3 + 1 for t in step(s, depth, asking)]
+# A value that some items reserve only, handed on over a call, and read by the others.
+handed_on(s, x, y, asking) = S[call(:has, above, x, y), Reserve(:kept; like = x), If(:has, [call(:kept, mix, x, y)]),
+    Assign(:held, :kept), (asking ? [Call(y, ask, y)] : S[])..., If(:has, [Assign(x, :held)])]
 function step(s, depth, asking)
     kind, x, y, u = next(s) % (depth > 0 ? 14 : 8), pick(s, OWN), pick(s, OWN), pick(s, SAME)
     kind <= 1 ? (asking ? [Call(x, ask, pick(s, (y, y, y, u)))] : [call(x, mix, y, x)]) :
     kind == 2 ? [call(x, mix, x, pick(s, (y, u)))] :
     kind == 3 ? [Assign([x, y == x ? :d : y], [y, x])] :
     kind == 4 ? (asking ? [call(:u, mix, u, u)] : [Literal(x, 0.25)]) :
-    kind == 5 ? [Reserve(:kept; like = x), call(:kept, mix, x, y), Assign(x, :kept)] :
+    kind == 5 ? handed_on(s, x, y, asking) :
     kind == 6 ? [Assign(x, u)] :
     kind == 7 ? (asking ? [call(:n, next_count, :n)] : [call(x, mix, x, x)]) :
     # The same for all items, as long as nothing around it differs.

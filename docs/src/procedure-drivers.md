@@ -79,7 +79,7 @@ alone = [interpret(ascent, starts[:, k], 0.1, 4) for k in 1:3]
 together
 ```
 
-A printed JAX function has no bound data. For JAX, make the data inputs of the method and name them in `whole`.
+A printed JAX function has no bound data. For JAX, make the data inputs of the method and name them in `whole`. Run the function through `jax.experimental.checkify.checkify`. JAX then refuses a loop inside one item whose number of passes differs between items.
 
 A result, or a value that an item keeps from before such a call to after it, needs an array for all items. Where no call returns that array, it is one more input `x_all`, which the caller provides and the method writes into. Each item takes its value out of the array and puts it back whole between two calls. That is cheap for a position or a gradient. A table of all draws would be copied at every step, so leave it out of a method that is batched this way.
 
