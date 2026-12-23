@@ -19,13 +19,20 @@ const NO_SLICE, SLICE_COUNTS, RESULT_SIZES = -5, -6, -7
 end
 @inline _stack!(out::Tuple, r::Tuple, j::Int) = (map((o, x) -> _stack!(o, x, j), out, r); nothing)
 
+# What `_stack` gives for results of a type, without entries: the callee has no
+# slice to run on.
+@inline _no_stack(arena::Arena, ::Type{T}) where {T<:Number} = ArenaArray{T}(arena, 0, (0,))
+@inline _no_stack(arena::Arena, ::Type{<:AbstractArray{T,N}}) where {T,N} = ArenaArray{T}(arena, 0, ntuple(_ -> 0, Val(N + 1)))
+@generated _no_stack(arena::Arena, ::Type{T}) where {T<:Tuple} =
+    Expr(:block, Expr(:meta, :inline), Expr(:tuple, (:(_no_stack(arena, $F)) for F in fieldtypes(T))...))
+
 @inline function called(arena::Arena, m::MappedFunction, arguments::Vararg{Any,N}) where {N}
     counts = map(_slices, arguments, m.mapped)
     n = max(counts...)
     all(map(c -> c == -1 || c == n, counts)) || fail!(arena, SLICE_COUNTS)
     n >= 1 || fail!(arena, NO_SLICE)
     result(j) = @inline called(arena, m.f, map((a, flag) -> _slice(a, flag, j), arguments, m.mapped)...)
-    # Also after a failure, for the types: reads out of range give zeros.
+    status(arena) == 0 || return _no_stack(arena, Base.promote_op(result, Int))
     first_result = result(1)
     out = _stack(arena, first_result, status(arena) == 0 ? n : 0)
     status(arena) == 0 || return out

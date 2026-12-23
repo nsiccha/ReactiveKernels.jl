@@ -69,6 +69,8 @@ _code(x::Fallible) = x.code
 store!(::DeviceTarget, out, array, @nospecialize(T), dimension::Int, position, value, add::Bool) =
     push!(out, Expr(:call, _own(add ? :add_slice! : :write_slice!), array, position, value, Val(dimension)))
 placeholder(::DeviceTarget, @nospecialize(T)) = _placeholder(T)
+_can_reserve(@nospecialize(T)) = T <: Union{Bool,Integer,AbstractFloat,Array} ||
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_can_reserve, fieldtypes(T))
 function _placeholder(@nospecialize(T))
     T <: Union{Bool,Integer,AbstractFloat} && return zero(T)
     T <: Array && return Expr(:call, _own(:no_entries), :arena, eltype(T), Val(ndims(T)))
@@ -119,11 +121,12 @@ function device_function(p::Procedure)
     own = reduce(union!, (Procedures.assigned_in(s) for s in p.body); init = Set{Symbol}())
     _sources!(own, p.body)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
-    body = Any[]
+    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         given = Expr(:call, _own(n in own ? :load_own : :load_input), :arena, Expr(:call, GlobalRef(Core, :getfield), :inputs, k))
-        push!(body, Expr(:(=), w.names[n], n in read ? given : _placeholder(type_of(p, n))))
+        T = type_of(p, n)
+        push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
     push!(body, _leave(nothing))
     append!(body, w.body)
@@ -133,6 +136,10 @@ function device_function(p::Procedure)
     pushfirst!(body, Expr(:meta, :inline))
     Expr(:function, Expr(:tuple, :callees, :arena, :results, :inputs), Expr(:block, body...))
 end
+# Settled when the code is compiled, so a run does not check it.
+@inline _takes(::NTuple{N,Any}, ::Val{N}, name) where {N} = nothing
+@noinline _takes(inputs::Tuple, ::Val{N}, name) where {N} =
+    throw(ArgumentError("procedure `$name` takes $N arguments, not $(length(inputs))"))
 # The names that an assignment gives another name.
 _sources!(found, steps) = for s in steps
     s isa Assign && union!(found, s.sources)
@@ -241,6 +248,27 @@ end
     @inline f(callees, arena, _on_slot(results, arena.slot), inputs)
 end
 
+# On the CPU the code of a callee can throw, also because of an earlier failure:
+# an array that found no storage has no entries, and `view(x, 1:3)` of it throws.
+# The failure is then what the slot reports.
+@inline function _run_caught!(f::F, callees, arena, results, inputs) where {F}
+    try
+        _run_slot!(f, callees, arena, results, inputs)
+    catch
+        status(arena) == 0 && rethrow()
+        status(arena)
+    end
+end
+# `run_slot!` with that rule.
+@inline function _run_slot_caught!(f::F, callees, buffers::B, shadows::B, slot::Int, slots, results, inputs) where {F,N,B<:NTuple{N,Any}}
+    own = Ref(ntuple(_ -> 0, Val(2 * (N + 1))))
+    GC.@preserve own begin
+        arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(pointer_from_objref(own)), N + 1), slot, slots, shadows)
+        number = _run_caught!(f, callees, arena, results, inputs)
+        (number, status(arena))
+    end
+end
+
 """
     DeviceMethod
 
@@ -312,7 +340,8 @@ The entries of each element type one slot needs for these inputs, by running
 the method once on the CPU: `[Float64 => 40, Int => 0, Bool => 0]`. Give
 inputs whose loops run at least twice: from the second pass on a loop needs no
 more. A slot that takes another branch or has larger arrays can need more. One
-that finds no storage reports it as a failure and leaves the other slots alone.
+that finds no storage reports it as a failure and leaves the other slots alone,
+on a GPU as long as no callee throws over an array without entries.
 Inputs for which the method fails give no measure: the failure is thrown.
 """
 storage_needed(p::Procedure, inputs...; externals::NamedTuple = NamedTuple()) =
@@ -325,7 +354,7 @@ function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple)
         buffers() = map(T -> zeros(T, entries), types)
         number = GC.@preserve numbers begin
             arena = Arena(buffers(), OwnCounters{true}(pointer(numbers), n), 1, 1, buffers())
-            _run_slot!(f, called, arena, Tuple(Nowhere() for _ in p.outputs), _whole(inputs))
+            _run_caught!(f, called, arena, Tuple(Nowhere() for _ in p.outputs), _whole(inputs))
         end
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE
@@ -361,7 +390,7 @@ returns when the device has finished.
 function launch!(m::DeviceMethod, numbers::Array{Int}, results::Tuple, inputs::Tuple)
     check_slots(m.slots, numbers, results, inputs)
     for slot in 1:m.slots
-        numbers[slot] = run_slot!(m.f, m.callees, m.buffers, m.shadows, slot, m.slots, results, inputs)
+        numbers[slot], _ = _run_slot_caught!(m.f, m.callees, m.buffers, m.shadows, slot, m.slots, results, inputs)
     end
     numbers
 end
