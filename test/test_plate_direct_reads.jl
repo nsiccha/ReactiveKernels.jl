@@ -160,6 +160,70 @@ end
     @test grid(a, column) ≈ sum(cells(a, column))
 end
 
+# A law whose location each row reads from its group, checked once per call.
+@kernel row_law(y::Float64, mu::Float64, s::Float64) = begin
+    ls = log(s)
+    return -ls - 0.5 * ((y - mu) / s)^2
+end
+@kernel row_effects(y::Vector{Float64}, x::Vector{Float64}, g::Vector{Int}, alpha, beta::Vector{Float64}, s::Float64) = begin
+    cells = plate(y, x, g) do yi, xi, gi
+        row_law(yi, alpha[gi] + beta[gi] * xi, s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel row_effects_alone(g::Vector{Int}, alpha::Vector{Float64}) = begin
+    cells = plate(g) do gi
+        alpha[gi]^2
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "a row reads its group's entry" begin
+    n, groups = 41, 6
+    y, x = sin.(1:n), cos.(1:n)
+    g = [mod1(5i, groups) for i in 1:n]
+    alpha, beta, s = sin.(1.0:groups), cos.(1.0:groups), 0.8
+    expected(y, x, g, alpha, beta, s) =
+        sum((-log(s) - ((y[i] - alpha[g[i]] - beta[g[i]] * x[i]) / s)^2 / 2 for i in eachindex(y)); init = 0.0)
+    k = prepare(row_effects)
+    program = string(code_expr(k))
+    @test occursin("_plate_rows_inside", program)
+    # The law's logarithm is shared, and its types are tested ahead of the rows.
+    @test !occursin("_AuthoredCallCheck", string(code_expr(prepare(row_effects; exemplars = (y, x, g, alpha, beta, s)))))
+    longer = [0.0; alpha; 0.0]
+    for a in (alpha, view(longer, 2:groups+1), view(longer, [2, 3, 4, 5, 6, 7]), Tuple(alpha))
+        @test k(y, x, g, a, beta, s) ≈ expected(y, x, g, alpha, beta, s)
+    end
+    @test k(Float64[], Float64[], Int[], alpha, beta, s) == 0
+    alone = prepare(row_effects_alone)
+    @test alone(g, alpha) ≈ sum(abs2, alpha[g])
+    @test alone(Int[], Float64[]) == 0
+    # An index outside raises where Julia raises it: the row's argument comes
+    # ahead of the law, and an earlier row's law ahead of a later row.
+    for outside in (0, groups + 1, typemin(Int), typemax(Int)), at in (1, n)
+        wrong = copy(g); wrong[at] = outside
+        @test_throws BoundsError k(y, x, wrong, alpha, beta, s)
+        @test_throws BoundsError alone(wrong, alpha)
+        @test_throws (at == 1 ? BoundsError : DomainError) k(y, x, wrong, alpha, beta, -1.0)
+    end
+    @test_throws DomainError k(y, x, g, alpha, beta, -1.0)
+    # Gradients, with the rows as arguments and bound.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for bound in (false, true)
+        kernel = bound ? prepare(row_effects; bound = (; y, x, g)) : k
+        args = bound ? (alpha, beta, s) : (y, x, g, alpha, beta, s)
+        ad = prepare_ad(kernel, backend, args...; active = (:alpha, :beta, :s))
+        value, (da, db, ds) = ad_value_and_gradient(ad, args...)
+        z = [(y[i] - alpha[g[i]] - beta[g[i]] * x[i]) / s for i in 1:n]
+        @test value ≈ expected(y, x, g, alpha, beta, s)
+        @test da ≈ [sum(z[g.==j]) / s for j in 1:groups]
+        @test db ≈ [sum((z.*x)[g.==j]) / s for j in 1:groups]
+        @test ds ≈ sum(abs2, z) / s - n / s
+    end
+end
+
 @testset "native Reverse through the direct and the extruded loop" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     y = collect(range(-1.0, 2.0; length = 29))

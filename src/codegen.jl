@@ -545,6 +545,16 @@ Base.@propagate_inbounds _plate_read(arg::AbstractArray, index) = arg[index]
 Base.@propagate_inbounds _plate_read(arg, index) =
     Base.Broadcast._broadcast_getindex(arg, index)
 
+# Whether every cell's own entry of `rows`, an argument with the plate's axes,
+# is an index of the vector `x` that all cells share, asked once ahead of the
+# cells (`_plate_row_reads`). `false`, for other containers too, keeps the loop
+# that checks each read and raises where Julia does.
+@inline _plate_rows_inside(x::Array{T,1}, rows::Array{Int}) where {T} =
+    _indices_in_bounds(rows, 1, length(x))
+@inline _plate_rows_inside(x::SubArray{T,1,Array{T,N},<:Tuple,true}, rows::Array{Int}) where {T,N} =
+    _indices_in_bounds(rows, 1, length(x))
+@inline _plate_rows_inside(x, rows) = false
+
 # Base's `combine_axes(a1, a2, …)` for a lowered plate's batched operands. The
 # lowered body reads each operand's `axes` and passes only those integer axis
 # tuples to `_plate_broadcast_shape`, which folds them exactly as Base does.
@@ -4982,8 +4992,7 @@ end
 
 # A passing isa check has no effect. Its argument computations still belong
 # to the selected plan. A computed argument must already precede every body
-# recipe through ordinary data dependencies; otherwise the dimensional
-# scheduler could hoist a body calculation before that argument throws.
+# recipe, through ordinary data dependencies or by its place in the plan.
 # Primitive argument families for the guard that admits moving an argument
 # computation across another argument of an authored call.
 const _PLATE_MOVABLE_INPUT_TYPES = (Float64, Int64)
@@ -5151,7 +5160,8 @@ _plate_movable_guard(inner::Plan, type_of) =
         for cid in _plate_movable_roots(inner)]
 function _plate_movable_roots(inner::Plan)
     seen = ValueId[]
-    _plate_guards_ordered(inner; movable = Dict{ValueId,Vector{ValueId}}()) && return seen
+    _plate_guards_ordered(inner; movable = Dict{ValueId,Vector{ValueId}}(),
+                          by_place = false) && return seen
     g = inner.graph
     movable = _plate_movable_args(inner)
     for check in inner.checks, a in check.args
@@ -5185,17 +5195,22 @@ end
 
 # Whether every computed argument of an authored check runs before the body
 # that check guards, as authored execution orders them (above
-# `_PLATE_MOVABLE_INPUT_TYPES`). A branch arm spliced into the cell
-# (`_native_plate_inline_arm`) has no dimensional scheduler: its recipes over
-# shared values alone, `once`, run first and the others after them, each in
-# plan order, so there an argument may also precede the body by its place.
+# `_PLATE_MOVABLE_INPUT_TYPES`). A cell runs its recipes in plan order, except
+# that work shared by all cells moves ahead of them; where that could change
+# which error a cell raises first, the shared work stays behind the first cell's
+# own (`_split_plate_invariants`) or a guard raises that cell's error
+# (`_plate_hoist_guard_call`), as in a cell without checks. So an argument may
+# precede the body by its place in the plan. A branch arm spliced into the cell
+# (`_native_plate_inline_arm`) has neither: there its recipes over shared values
+# alone, `once`, run first and the others after them, each in plan order.
+# `by_place = false` asks for the order the dependencies alone give.
 function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner),
-                               once = nothing)
+                               once = nothing, by_place::Bool = true)
     g = inner.graph
     place = Dict{ValueId,Tuple{Bool,Int}}()
-    once === nothing || for (i, r) in enumerate(inner.recipes), v in r.outputs
+    by_place && for (i, r) in enumerate(inner.recipes), v in r.outputs
         cid = canon_id(g, v.id)
-        get!(place, cid, (!(cid in once), i))
+        get!(place, cid, (once !== nothing && !(cid in once), i))
     end
     runs_before(a, b) = haskey(place, a) && haskey(place, b) && place[a] < place[b]
     have = Set(canon_id(g, v.id) for v in inner.have)
@@ -7480,6 +7495,15 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
     end
     isempty(checks) && return cell_loop
     direct = Set{Symbol}(raw for (prepared, raw) in mapping if _any_of(a -> a === prepared, prepared_arguments))
+    # The direct copy, and where its cells read `x[i]` at a row index `i` of
+    # their own, the checks that let them do so without one of their own.
+    function direct_copy()
+        loop = _plate_direct_reads(_substitute_symbols(cell_loop, mapping), direct)
+        _plate_row_reads(loop, direct, shared)
+    end
+    either(checks, direct_loop, loop) = Expr(:if,
+        foldl((left, right) -> Expr(:&&, left, right), checks),
+        Expr(:block, direct_loop), Expr(:block, loop))
     arrays = [valtype(callvalues[position]) for (position, prepared) in enumerate(prepared_arguments)
               if prepared !== nothing && haskey(mapping, prepared)]
     # One batched argument: the plate's axes are its own, so broadcasting never
@@ -7488,14 +7512,67 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
         reads = Dict{Symbol,Symbol}(prepared => raw for (prepared, raw) in mapping
                                     if _any_of(a -> a === prepared, prepared_arguments))
         loop = _plate_direct_reads(_substitute_symbols(cell_loop, reads), direct)
-        return _plate_linear_arrays(arrays) ? _plate_linear_loop(loop, direct) : loop
+        _plate_linear_arrays(arrays) && return _plate_linear_loop(loop, direct)
+        copy || return loop
+        inside, rows = direct_copy()
+        return isempty(rows) ? loop : either(rows, inside, loop)
     end
     copy || return cell_loop
-    spans = foldl((left, right) -> Expr(:&&, left, right), checks)
-    direct_loop = _plate_direct_reads(_substitute_symbols(cell_loop, mapping), direct)
+    direct_loop, rows = direct_copy()
     length(arrays) == length(checks) && _plate_linear_arrays(arrays) &&
         (direct_loop = _plate_linear_loop(direct_loop, direct))
-    Expr(:if, spans, Expr(:block, direct_loop), Expr(:block, cell_loop))
+    either(Any[checks; rows], direct_loop, cell_loop)
+end
+
+# `loop`, the direct copy of a plate's cell loop, with each read `x[i]` of a
+# vector from outside the loop at the cell's own entry `i` of an argument (the
+# group effect `alpha[g]` of a cell over the rows' groups) made without a
+# bounds check, and the calls of `_plate_rows_inside` that allow it. A check in
+# every cell can raise, which keeps the loop from becoming vector code.
+function _plate_row_reads(loop, direct::Set{Symbol}, shared)
+    definitions = Dict{Symbol,Any}()
+    _index_run_visit(loop) do ex
+        ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
+        definitions[ex.args[1]] = haskey(definitions, ex.args[1]) ? nothing : ex.args[2]
+    end
+    bound = _local_symbols!(Set{Symbol}(), loop)
+    checks = Any[]
+    # What a name stands for: through its one definition, `identity` and the
+    # block of an unchecked read (`_inbounds_value`).
+    function meaning(x, depth = 0)
+        depth > 16 && return nothing
+        if x isa Symbol
+            haskey(definitions, x) && return meaning(definitions[x], depth + 1)
+            return _symbol_in(x, bound) || _symbol_in(x, shared) ? nothing : x
+        end
+        x isa Expr || return nothing
+        x.head === :call && length(x.args) == 2 && x.args[1] == GlobalRef(Base, :identity) &&
+            return meaning(x.args[2], depth + 1)
+        x.head === :block && last(x.args) isa Symbol && _all_of(@view x.args[1:end-1]) do a
+                a isa LineNumberNode || Meta.isexpr(a, :inbounds) || Meta.isexpr(a, :local, 1)
+            end && return meaning(last(x.args), depth + 1)
+        x
+    end
+    function row(x)
+        read = meaning(x)
+        Meta.isexpr(read, :call, 3) && read.args[1] == GlobalRef(@__MODULE__, :_plate_read) &&
+            read.args[2] isa Symbol && _symbol_in(read.args[2], direct) ? read.args[2] : nothing
+    end
+    function inside(node)
+        node isa Expr && !(node.head in (:quote, :inert)) || return node
+        if node.head === :ref && length(node.args) == 2
+            x = meaning(node.args[1])
+            rows = x isa Symbol ? row(node.args[2]) : nothing
+            if rows !== nothing
+                check = Expr(:call, GlobalRef(@__MODULE__, :_plate_rows_inside), x, rows)
+                _any_of(==(check), checks) || push!(checks, check)
+                return _inbounds_value(node)
+            end
+        end
+        Expr(node.head, Any[inside(a) for a in node.args]...)
+    end
+    result = inside(loop)
+    isempty(checks) ? (loop, checks) : (result, checks)
 end
 
 # Dense arrays with one-based axes and the same number of dimensions, at least

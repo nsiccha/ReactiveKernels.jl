@@ -783,7 +783,7 @@ function _cell_array_lane_reads(fn, x, names)
     if fn === _authored_plate_is_axis || fn === _plate_unconditional_root
         return length(x.args) == 2 && named(x.args[2])
     elseif fn === _plate_dependency_changed || fn === _plate_total_seed ||
-            fn === _plate_spans_axis
+            fn === _plate_spans_axis || fn === _plate_rows_inside
         return length(x.args) >= 3 && named(last(x.args)) && free(x.args[2:end-1])
     elseif fn === _plate_finish_output || fn === _plate_finish_total
         # The plate's finished value or total: the axis marker only selects

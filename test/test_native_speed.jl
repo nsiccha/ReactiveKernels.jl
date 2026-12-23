@@ -179,6 +179,54 @@ end
     @test (@allocated k(y, g, u)) <= 16
 end
 
+# A law whose arguments each row reads from its group.
+@kernel row_law(y::Float64, mu::Float64, s::Float64) = begin
+    ls = log(s)
+    return -ls - 0.5 * ((y - mu) / s)^2
+end
+@kernel row_location(y::Vector{Float64}, g::Vector{Int}, a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    cells = plate(y, g) do yi, gi
+        row_law(yi, a[gi], s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel row_line(y::Vector{Float64}, g::Vector{Int}, a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    cells = plate(y, g) do yi, gi
+        row_law(yi, a[gi] + b[gi] * yi, s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel row_named(y::Vector{Float64}, g::Vector{Int}, a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    mu = a[g]
+    cells = plate(y, mu) do yi, mi
+        row_law(yi, mi, s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+plain_law(y, mu, s, ls) = -ls - 0.5 * ((y - mu) / s)^2
+function plain_rows(f::F, y, g, a, b, s) where {F}
+    ls, total = log(s), 0.0
+    @inbounds @simd for i in eachindex(y, g)
+        total += plain_law(y[i], f(a, b, y[i], g[i]), s, ls)
+    end
+    total
+end
+plain_location(args...) = plain_rows((a, b, y, g) -> @inbounds(a[g]), args...)
+plain_line(args...) = plain_rows((a, b, y, g) -> @inbounds(a[g] + b[g] * y), args...)
+@testset "a law over the rows' groups: $name" for (name, spec, plain) in (
+        ("location", row_location, plain_location), ("line", row_line, plain_line),
+        ("location gathered first", row_named, plain_location))
+    y, a, b, s = [sin(3i) for i in 1:1000], cos.(1.0:20), sin.(1.0:20), 0.7
+    g = [mod1(7i, 20) for i in 1:1000]
+    for k in (prepare(spec), prepare_nonallocating(spec, y, g, a, b, s))
+        @test k(y, g, a, b, s) ≈ plain(y, g, a, b, s) rtol = 1e-12
+        @test least_ratio(k, plain, y, g, a, b, s) < LIMIT
+    end
+end
+
 @testset "a plate over matrices against a plain loop, $m rows" for (m, n) in ((100, 20), (4, 500))
     A, B = [sin(i * j) for i in 1:m, j in 1:n], [cos(i + j) for i in 1:m, j in 1:n]
     for k in (prepare(plate_matrices), prepare_nonallocating(plate_matrices, A, B))

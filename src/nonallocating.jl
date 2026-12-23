@@ -4828,7 +4828,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
         end
         if length(node.args) >= 3 && named(last(node.args)) &&
                 (fn === _plate_dependency_changed || fn === _plate_total_seed ||
-                 fn === _plate_spans_axis)
+                 fn === _plate_spans_axis || fn === _plate_rows_inside)
             return sum(a -> _nonalloc_entry_reads(a, names), node.args[2:end-1]; init = 0)
         end
         callee = node.args[1]
