@@ -379,6 +379,9 @@ function _julia_type(::Type{S}) where {S<:Union{Tuple,NamedTuple}}
     parts = Tuple{map(_julia_type, fieldtypes(S))...}
     S <: Tuple ? parts : NamedTuple{fieldnames(S),parts}
 end
+_has_wide(x) = x isa Wide || x isa Parts && any(_has_wide, x.parts)
+_refuse_wide(where) = _refuse("a key of 64 bits, which `random_fold` gives, in ", where isa String ? where : string("`", where, "`"),
+    ": a whole number of WGSL has 32. Such a key can only be the key of a draw or of another `random_fold`, chosen by a branch, or kept by a loop")
 # The buffer of an array and its class of numbers; a `Bool` is stored as a number.
 _region(@nospecialize(A)) = (T = _scalar(eltype(A)); (A.parameters[3], T === :bool ? :i32 : T, T === :bool))
 _address(a::Parts, i) = _sum(_sum(a.parts[1], i), -1)
