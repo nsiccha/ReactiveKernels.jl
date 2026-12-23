@@ -1260,6 +1260,24 @@ function _rw_rule_inv(outer::_RwView, ctx, env)
     unit === nothing && return nothing
     _rw_emit(ctx, outer, :_rk_inv_of, unit.f, unit.x, unit.c, unit.unit_first)
 end
+# A dotted division by one number's exponential, with what its entries share as
+# one more operand of the broadcast, computed once. The operands are written in
+# that part again where that repeats no work; the value of any other exponent
+# (`exp(q[2])`, `exp(dot(a, b))`) goes to `_rw_shared`, which reads it twice.
+function _rw_shared_emit(ctx::_RwContext, env, outer::_RwView, helper::Symbol, part::Symbol, operands...)
+    x = last(operands)
+    _rw_site_operand(x) || _rw_movable_arithmetic(x, ctx, env) ||
+        return Expr(:call, GlobalRef(@__MODULE__, :_rw_shared), _rw_helper(helper), _rw_helper(part),
+                    _rw_fresh(ctx, outer.args[1]), operands...)
+    once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn),
+                Expr(:call, _rw_helper(part), map(a -> _rw_fresh(ctx, a), operands)...))
+    _rw_emit(ctx, outer, helper, outer.args[1], operands..., once)
+end
+@inline _rw_shared(helper, part, y, operands...) =
+    _native_broadcasted(helper, y, map(_rw_shared_operand, operands)..., _RwFn(part(operands...)))
+@inline _rw_shared_operand(x) = x
+@inline _rw_shared_operand(f::Function) = _RwFn(f)
+
 # `x`, or when it is `nothing` what `alternative()` gives.
 _rw_or(x, alternative) = x === nothing ? alternative() : x
 # `lazy` is the context around a lazy denominator's choice
@@ -1273,10 +1291,8 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
         unit = _rw_unit_exp(outer.args[2], ctx, env, outer)
         unit === nothing && return nothing
         (; c, f, x) = unit
-        # One number's exponential, taken once for all entries.
-        ctx.parts && outer.broadcast && !unit.dotted &&
-            return _rw_emit(ctx, outer, :_rk_div_by_unit_half_of, outer.args[1], c, f, x,
-                            Expr(:call, _rw_helper(:_rk_unit_half_scale), c, f, x))
+        ctx.parts && outer.broadcast && !unit.dotted && return _rw_shared_emit(
+            ctx, env, outer, :_rk_div_by_unit_half_of, :_rk_unit_half_scale, c, f, x)
         # The reciprocal before the nearest plate's cells, read by the cells
         # of that plate's copy where it is finite (`_rk_div_by_unit_scale`,
         # `_rw_loop_version`): in a lazy denominator's arm or a branch arm of
@@ -1295,9 +1311,8 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x, part)
     end
     f, x = _rw_ref(hit[1].f), hit[2]
-    ctx.parts && outer.broadcast && !hit[1].broadcast &&
-        return _rw_emit(ctx, outer, :_rk_div_by_half_of, outer.args[1], f, x,
-                        Expr(:call, _rw_helper(:_rk_half_scale), f, x))
+    ctx.parts && outer.broadcast && !hit[1].broadcast && return _rw_shared_emit(
+        ctx, env, outer, :_rk_div_by_half_of, :_rk_half_scale, f, x)
     # Before the nearest plate's cells, as for a unit-scaled reciprocal above.
     scale = outer.broadcast ? nothing :
         lazy === nothing ? (ctx.parts ?

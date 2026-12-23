@@ -249,10 +249,27 @@ end
     total = sum(x ./ exp.(u))
     return total
 end
-calls_of(ex, name) = 0
-calls_of(ex::RK._PlateProgram, name) = calls_of(ex.ast, name)
-calls_of(ex::Expr, name) = (ex.head === :call && first(ex.args) == GlobalRef(RK, name)) +
-    sum(a -> calls_of(a, name), ex.args; init = 0)
+# An exponent that is not a name: read from a vector, or computed in place.
+@kernel dotted_read_divisor(q::Vector{Float64}, x::Vector{Float64}) = begin
+    z = x ./ exp(q[2])
+    total::Float64 = sum(z)
+    return total
+end
+const EXPONENTS = Ref(0)
+computed_exponent(q) = (EXPONENTS[] += 1; q[1] * q[2])
+@kernel dotted_computed_divisor(q::Vector{Float64}, x::Vector{Float64}) = begin
+    z = x ./ exp(computed_exponent(q))
+    return z
+end
+@kernel dotted_whole_divisor(u::Int, x::Vector{Float64}) = begin
+    z = x ./ exp(u)
+    total::Float64 = sum(z)
+    return total
+end
+mentions(ex, name) = 0
+mentions(ex::RK._PlateProgram, name) = mentions(ex.ast, name)
+mentions(ex::Expr, name) = sum(a -> mentions(a, name), ex.args; init = 0)
+mentions(ex::GlobalRef, name) = ex == GlobalRef(RK, name) ? 1 : 0
 
 @testset "a dotted division takes one number's exponential once" begin
     x = [0.25 + i / 7 for i in 1:9]
@@ -264,7 +281,7 @@ calls_of(ex::Expr, name) = (ex.head === :call && first(ex.args) == GlobalRef(RK,
             # The shared part is an operand of the broadcast, which a sum in the
             # non-allocating form spells twice (its buffer, and the shape it
             # reduces). No division is left that takes its own exponential.
-            @test calls_of(code_expr(candidate), part) in 1:2
+            @test mentions(code_expr(candidate), part) in 1:2
             @test inventory(code_expr(candidate)).unscaled == 0
             for u in (-2.0, 0.3, 3.0)
                 dx = zero(x)
@@ -286,8 +303,31 @@ calls_of(ex::Expr, name) = (ex.head === :call && first(ex.args) == GlobalRef(RK,
         @test isequal(unit, [RK._rk_div_by_unit_of(xi, 1.0, exp, u) for xi in entries])
     end
     k = prepare(dotted_own_divisors)
-    @test calls_of(code_expr(k), :_rk_half_scale) == 0
+    @test mentions(code_expr(k), :_rk_half_scale) == 0
     @test k([0.5, -0.5], [1.0, 2.0]) ≈ exp(-0.5) + 2exp(0.5)
+    k = prepare(dotted_read_divisor)
+    @test mentions(code_expr(k), :_rk_half_scale) == 1
+    @test k([0.1, 0.3], x) ≈ sum(x) * exp(-0.3)
+    dq = zeros(2)
+    Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+        Enzyme.Duplicated([0.1, 0.3], dq), Enzyme.Const(x))
+    @test dq ≈ [0.0, -sum(x) * exp(-0.3)]
+    # What gives the exponent runs once, as it is written once.
+    k = prepare(dotted_computed_divisor)
+    EXPONENTS[] = 0
+    @test k([2.0, 0.3], x) ≈ x .* exp(-0.6)
+    @test EXPONENTS[] == 1
+    if Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
+        warm_bytes(k, args...) = (k(args...); k(args...); @allocated k(args...))
+        # A whole number has no shared part; its operand must not allocate either.
+        for (kernel, args) in ((dotted_divisor, (0.3, x)), (dotted_unit_divisor, (0.3, x)),
+                               (dotted_read_divisor, ([0.1, 0.3], x)), (dotted_whole_divisor, (2, x)))
+            k = prepare_nonallocating(kernel, args...)
+            @test k(args...) ≈ prepare(kernel)(args...)
+            warm_bytes(k, args...)
+            @test warm_bytes(k, args...) == 0
+        end
+    end
     # Other numbers and types take the call without a shared part.
     for u in (0.3f0, 0.3, Float16(0.3), big"0.3"), y in (0.7, 0.7 + 0.2im)
         half = RK._rk_half_scale(exp, u)
