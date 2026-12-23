@@ -1,0 +1,193 @@
+using ReactiveKernels, Test
+
+# Setup code that reads a model's structure is compiled once, not once for
+# every operand tuple, operation, key or table type of the model being
+# prepared. A large model has thousands of such types, and each compiled
+# version costs milliseconds to seconds of its preparation.
+
+const _PC = ReactiveKernels
+
+# The versions Julia holds of the methods of `f` (one per signature it
+# compiled or inferred them for).
+_pc_versions(f) = sum(m -> length(collect(Base.specializations(m))), methods(f))
+_pc_versions(m::Method) = length(collect(Base.specializations(m)))
+
+@testset "a recipe's operand ids are read by one compiled method" begin
+    g = _PC.Graph()
+    a = _PC.value!(g, :a, Float64)
+    b = _PC.value!(g, :b, Vector{Int})
+    c = _PC.value!(g, :c, Matrix{Float64})
+    id(v) = _PC.canon_id(g, v.id)
+    @test _PC._operand_ids(g, (a, b, c)) == [id(a), id(b), id(c)]
+    @test _PC._operand_ids(g, (c, a)) == [id(c), id(a)]
+    @test _PC._operand_ids(g, (b,)) == [id(b)]
+    @test _PC._operand_ids(g, ()) == _PC.ValueId[]
+    @test _PC._operand_ids(g, (a, a)) isa Vector{_PC.ValueId}
+    @test _pc_versions(_PC._operand_ids) == 1
+end
+
+@testset "an unresolved call head costs no message" begin
+    # A call head can be a whole plate program. Naming it in a message prints
+    # it, and printing the types in it scans the names of several modules; the
+    # lenient lookups discard that message.
+    body = Expr(:block, [:($(Symbol(:x, i)) = muladd($(Symbol(:x, i - 1)), 1.5, sin($(Symbol(:x, i - 1)))))
+                         for i in 1:60]...)
+    program = _PC._PlateProgram(Expr(:function, Expr(:tuple, :x0), body))
+    values = Dict{Symbol,Any}()
+    @test _PC._pr_try_resolve(program, _PC) === nothing
+    @test _PC._pr_call_function(program, _PC, values) === nothing
+    @test _PC._pr_call_function(:sin, Base, values) === sin
+    @test _PC._pr_call_function(:(Base.sin), _PC, values) === sin
+    @test _PC._pr_call_function(:(Base.nothere), _PC, values) === nothing
+    @test (@allocated _PC._pr_call_function(program, _PC, values)) == 0
+    # The strict lookup still says what it could not resolve.
+    for (head, message) in ((program, "opaque call head"),
+                            (:nothere, "unresolved call `nothere`"),
+                            (:(Base.nothere), "unresolved call `Base.nothere`"),
+                            (:(sin.cos), "call head `sin.cos` is not a module member"),
+                            (:(nothere.x), "unresolved call `nothere`"))
+        err = try
+            _PC._pr_resolve(head, _PC)
+            nothing
+        catch caught
+            caught
+        end
+        @test err isa _PC._PRIneligible && occursin(message, err.reason)
+    end
+end
+
+# A callable whose comparison and hash must not be needed to ask whether it is
+# one of a list of functions.
+struct _PCUncomparable
+    table::Vector{Int}
+end
+Base.:(==)(::_PCUncomparable, ::_PCUncomparable) = error("compared")
+Base.hash(::_PCUncomparable, ::UInt) = error("hashed")
+
+@testset "membership in a list of functions is by identity" begin
+    list = Any[Base.:<, Base.length, Base.size, Base.axes, Float64]
+    @test _PC._identical_in(length, list)
+    @test _PC._identical_in(Float64, list)
+    @test !_PC._identical_in(sin, list)
+    @test !_PC._identical_in(_PCUncomparable([1]), list)
+    @test !_PC._identical_in(_PCUncomparable([1]), Any[_PCUncomparable([1])])
+    held = _PCUncomparable([2])
+    @test _PC._identical_in(held, Any[sin, held])
+    @test _pc_versions(_PC._identical_in) == 1
+end
+
+@testset "a shape key is hashed and compared by one walk" begin
+    leaves = (1, 2.0, :a, Float64, Vector{Float64}, (1, 2), Set([1]), true)
+    keys = Any[]
+    for i in 0:39
+        entries = Any[leaves[1 + (i >> (3j)) % 8] for j in 0:(2 + i % 4)]
+        push!(keys, (Tuple(entries), i % 5, (name = :k, at = Tuple(entries[1:2]))))
+    end
+    table = Dict{_PC._ShapeKey,Any}()
+    for (i, key) in enumerate(keys)
+        table[_PC._ShapeKey(key)] = i
+    end
+    # An equal key that is not the stored object finds its entry.
+    @test all(table[_PC._ShapeKey(deepcopy(key))] == i for (i, key) in enumerate(keys))
+    @test !haskey(table, _PC._ShapeKey((:other,)))
+    # Keys are equal exactly when the wrapped values are `isequal`, and equal
+    # keys have equal hashes.
+    for (x, y) in (((1, 2.0), (1.0, 2)), ((1, (2, 3)), (1, (2, 3))), ((a = 1,), (a = 1.0,)),
+                   ((1, 2), (1, 3)), ((a = 1,), (b = 1,)), ((1, 2), (1, 2, 3)), ((1,), [1]))
+        @test isequal(_PC._ShapeKey(x), _PC._ShapeKey(y)) == isequal(x, y)
+        isequal(x, y) && @test hash(_PC._ShapeKey(x)) == hash(_PC._ShapeKey(y))
+    end
+    @test _pc_versions(_PC._shape_hash) == 1
+end
+
+@testset "a tuple is deep-copied by one compiled method" begin
+    makers = (i -> i, i -> float(i), i -> [float(i)], i -> Symbol(:s, i), i -> (i, 2.0), i -> [i],
+              i -> Ref(i), i -> "t$i")
+    tuples = Any[Tuple(Any[makers[1 + ((j * (i + 3)) ÷ (1 + i % 5)) % 8](j) for j in 1:24]) for i in 1:12]
+    same(a, b) = a isa Ref ? b isa Ref && a[] == b[] : isequal(a, b)
+    for t in tuples
+        copied = _PC._deepcopy_code(t, IdDict())
+        @test typeof(copied) === typeof(t)
+        @test all(same(x, y) for (x, y) in zip(copied, t))
+        @test all(x !== y for (x, y) in zip(copied, t) if y isa Union{Array,Base.RefValue})
+    end
+    # A mutable entry is copied, and an entry met twice is copied once.
+    shared = [1.0]
+    copied = _PC._deepcopy_code((shared, shared, :a), IdDict())
+    @test copied[1] == shared && copied[1] !== shared && copied[1] === copied[2]
+    # An expression in a tuple keeps a module it names, as one outside a tuple does.
+    code = (Expr(:call, GlobalRef(Base, :sin), Base), 1)
+    @test _PC._deepcopy_code(code, IdDict())[1].args[2] === Base
+    @test _pc_versions(which(_PC._deepcopy_code, (Tuple, IdDict))) == 1
+end
+
+struct _PCScale
+    factor::Float64
+end
+(s::_PCScale)(x) = s.factor * x
+
+@testset "a call's return type is asked without a version per operation" begin
+    for (f, types) in ((+, (Int, Float64)), (getindex, (Vector{Float64}, Int)), (sin, (Float64,)),
+                       (error, (String,)), (_PCScale(2.0), (Int,)), (_PCScale(2.0), (Vector{Float64},)),
+                       (length, (Any,)), (map, (typeof(sin), Vector{Float64})))
+        @test _PC._inferred_return_type(f, types) === Base.promote_op(f, types...)
+    end
+    @test _pc_versions(_PC._inferred_return_type) == 1
+end
+
+@kernel _pc_plate_kernel(x::Vector{Float64}, s::Float64) = begin
+    cells = plate(x) do xi
+        s * xi
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "a plate's result is typed by methods compiled once for every plate" begin
+    graph = only(getfield(_pc_plate_kernel, name) for name in fieldnames(typeof(_pc_plate_kernel))
+                 if getfield(_pc_plate_kernel, name) isa _PC.Graph)
+    recipe = first(r for r in graph.recipes if r.op isa _PC._AuthoredPlateOp)
+    types = Any[_PC.valtype(v) for v in recipe.inputs]
+    @test Vector{Float64} in types
+    # The vector form used while a program is prepared answers as the form a
+    # plate call uses.
+    element = _PC._authored_plate_result_eltype(recipe.op, types)
+    @test element === _PC._authored_plate_result_eltype(recipe.op, Tuple(types))
+    @test element === Float64
+    @test _PC._plate_result_type(recipe.op, types) === Vector{Float64}
+    @test _PC._nonalloc_recipe_type(recipe.op, types) === Vector{Float64}
+    # None of them is compiled for this plate's own type.
+    for f in (_PC._plate_result_type, _PC._nonalloc_plate_eltype, _PC._nonalloc_plate_rank),
+            m in methods(f), version in Base.specializations(m)
+        @test !any(T -> T isa Type && T <: _PC._AuthoredPlateOp && isconcretetype(T),
+                   Base.unwrap_unionall(version.specTypes).parameters)
+    end
+end
+
+@testset "a recipe is registered by one compiled method" begin
+    g = _PC.Graph()
+    types = (Float64, Int, Bool, Vector{Float64}, Matrix{Float64}, Symbol)
+    output() = _PC.value!(g, gensym(:out), Float64)
+    operands(i) = Tuple(Any[_PC.value!(g, gensym(:in), types[1 + (i ÷ 6^k) % 6]) for k in 0:(i % 3)])
+    add(inputs) = _PC._add_recipe!(g, inputs, (output(),), +, 1.0, nothing, false, nothing)
+    versions() = _pc_versions(_PC._add_recipe!) + _pc_versions(_PC._push_recipe!)
+    add(operands(0))
+    before = versions()
+    recipes = [add(operands(i)) for i in 1:40]
+    @test length(unique(typeof(r.inputs) for r in recipes)) > 20
+    @test versions() == before
+    # A value, a tuple and a vector of values name the same operands.
+    a, b, c = (_PC.value!(g, name, Float64) for name in (:a, :b, :c))
+    @test _PC._add_recipe!(g, a, c, sin, 1.0, nothing, false, nothing).inputs === (a,)
+    both = _PC._add_recipe!(g, _PC.Value[a, b], (c,), +, 1.0, nothing, false, nothing)
+    @test both.inputs === (a, b) && both.outputs === (c,)
+    # The same keyed computation again makes its output an alias, not a recipe.
+    first_sum = _PC.value!(g, :first_sum, Float64)
+    second_sum = _PC.value!(g, :second_sum, Float64)
+    kept = _PC._add_recipe!(g, (a, b), (first_sum,), +, 1.0, (:sum, 1), false, nothing)
+    count = length(g.recipes)
+    @test _PC._add_recipe!(g, (a, b), (second_sum,), +, 1.0, (:sum, 1), false, nothing) === kept
+    @test length(g.recipes) == count
+    @test _PC.canon_id(g, second_sum.id) == _PC.canon_id(g, first_sum.id)
+    @test_throws ArgumentError _PC._add_recipe!(g, (a,), (c,), +, -1.0, nothing, false, nothing)
+end
