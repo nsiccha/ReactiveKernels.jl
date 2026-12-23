@@ -41,6 +41,27 @@ are recorded in the git history only.
   the problem where an item chooses between arrays of different types. Both
   stopped with an error about a missing field.
 - `js_source` translates `vcat` with a `BitVector`, such as `vcat(x .> 0, y .> 0)`.
+- `DeviceGradient` takes arrays, and tuples and named tuples of them, after the
+  parameters, one value per item: `slope(q, control)`. They are constants of the
+  derivative. A density that writes into one is refused.
+- `prepare_device(…; keep = (; q = zeros(3)))` keeps named values in the items'
+  storage from one launch to the next. `method.kept.q` stands for the value among
+  the inputs and the results of `launch!`, `keep!` sets it and `kept` reads it.
+- A method cut at a gradient (`cut_at`) copies less between the gradients: it
+  keeps its arrays in the items' storage, and none that no later step reads. For
+  an HMC transition with 100 parameters, a launch copies 3.2 kB per chain instead
+  of 8.9 kB, and 40,000 chains on an RTX 5060 Ti take 71 ms instead of 121 ms.
+- A `Shared` array inside a tuple that a method's kernels hand on stays shared.
+  Before, every item got a copy.
+- `launch!(backend, method, …)` runs on the KernelAbstractions backend you name.
+  `launch!(CPU(), …)` runs the kernel of a GPU on the threads of the CPU.
+- `storage_bound(procedure, inputs…)` works out the storage an item can need from
+  the steps, for every branch of the method and any number of passes.
+  `storage_needed` still measures one run.
+- `random_uniforms`, `random_normals` and `random_gammas` draw into an item's
+  storage in the device form, as a call of a method and inside a kernel. Before,
+  they allocated a vector on every call, which a GPU refuses.
+- The guide has a page on this form, "Methods for many items at once".
 - **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
   two computations when a kernel came from an object, as `extract(object; want = :y)`
   or `object.y` gives it. They used one and ignored the other. They refuse it now,
