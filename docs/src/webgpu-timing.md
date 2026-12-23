@@ -25,14 +25,14 @@ async function start() {
 }
 const ms = (x) => x === undefined ? '–' : `${x < 100 ? x.toFixed(1) : x.toFixed(0)}\u00a0ms`
 const ratio = (x) => x >= 10 ? x.toFixed(0) : x.toFixed(1)
-const against = (x, y) => y >= x ? `is ${ratio(y / x)} times as fast as` : `takes ${ratio(x / y)} times as long as`
+const against = (x, y) => y >= x ? `${ratio(y / x)} times as fast as` : `${ratio(x / y)} times as slow as`
 </script>
 <div class="rk-timing">
 <VPButton tag="button" theme="brand" :text="busy ? 'Measuring …' : found.done || found.error ? 'Measure again' : 'Measure this device'" :disabled="busy" @click="start" />
 <p v-if="busy" role="status">{{ found.now ?? 'Loading' }} …</p>
 <p v-if="found.missing"><strong>{{ found.missing }}</strong> The table shows WebAssembly alone.</p>
 <p v-if="found.error" role="alert"><strong>The measurement stopped:</strong> {{ found.error }}</p>
-<p v-if="found.done && found.shader"><strong>On this device the shader {{ against(found.shader, found.single) }} WebAssembly with one worker<template v-if="found.cores > 1">, and {{ against(found.shader, found.all) }} with {{ found.cores }}</template>.</strong></p>
+<p v-if="found.done && found.shader"><strong>On this device the shader is {{ against(found.shader, found.single) }} WebAssembly with one worker<template v-if="found.cores > 1">, and {{ against(found.shader, found.all) }} with {{ found.cores }}</template>.</strong></p>
 <table>
 <thead><tr><th></th><th>This device</th><th>A server, measured once</th></tr></thead>
 <tbody>

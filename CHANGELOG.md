@@ -33,6 +33,10 @@ are recorded in the git history only.
   and runs in 0.6 times the time, with equal results. A small density with
   seven checks is as fast as before. Every check stays where it was and
   raises as before. Export a module again to get this.
+- The guide has a page, [WebGPU on your device](docs/src/webgpu-timing.md),
+  with a button that times one kernel in the reader's browser: as a shader, and
+  as WebAssembly on one core and on all of them. The documentation build
+  compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
 
 ## 0.2.283
 
