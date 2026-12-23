@@ -42,3 +42,24 @@ end
     s = status(arena)
     s == NO_SLICE ? first : s == SLICE_COUNTS ? first + 1 : s == RESULT_SIZES ? first + 2 : plain ? s : first + 3
 end
+
+# A comprehension over values of known number, `[f(x) for x in xs]`, in the arena.
+# What one entry takes is given back before the next. Others are Julia's own: those
+# whose number only a run tells, and those of entries that the arena has no room for.
+@inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, eltype(g.iter)), g)
+@inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
+    _holds(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape} || return collect(T, g)
+    out = allocate(arena, T, _dims_of(Base.IteratorSize(g.iter), g.iter))
+    status(arena) == 0 || return out
+    i = 0
+    for x in g.iter
+        top = mark(arena)
+        value = convert(T, g.f(x))
+        compact(arena, top, ())
+        _write!(out, value, i += 1)
+    end
+    out
+end
+@generated _holds(::Arena{B}, ::Type{T}) where {B,T} = any(V -> eltype(V) === T, B.parameters)
+@inline _dims_of(::Base.HasShape, iter) = size(iter)
+@inline _dims_of(::Base.IteratorSize, iter) = (length(iter),)

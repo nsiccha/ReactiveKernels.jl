@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.264
+
+- `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in
+  the structured form, as a WebGPU compute shader with the JavaScript module that
+  runs it for many items at once. It is for simulation, without gradients, and
+  computes with 32 bits. The guide "WebGPU shaders" shows both sides.
+- The device form of a method takes comprehensions: `prepare_device` and
+  `prepare_nonallocating(procedure)` keep the storage of `[f(x) for x in xs]`,
+  also inside a kernel that a step calls. Before, it was allocated on every
+  call, which a GPU refuses.
+
 ## 0.2.263
 
 - `prepare_nonallocating` keeps the storage of an `ad_value_and_gradient_kernel`

@@ -38,6 +38,24 @@ end
     z::Vector{Float64} = counts .* 1
     total = sum(y .* z)
 end
+# Comprehensions: in the kernel's own code, in an expression with a function of
+# its own, over two ranges, converted to a stated type, and one in another.
+@kernel comprehended(a::Float64, xs::Vector{Float64}) = begin
+    y = [a * x + sum(exp.(-x .* xs)) for x in xs]
+    table = [a * x + k for x in xs, k in 1:2]
+    whole = Float64[k for k in eachindex(xs)]
+    nested = [sum([x * z for z in xs]) for x in xs]
+    total = sum(y) + sum(table) + sum([x^2 for x in xs])
+end
+# Pairs of values; entries that the arena has no room for, and a number of them
+# that only a run tells, which stay Julia's own arrays.
+@kernel listed(xs::Vector{Float64}, both::Tuple{Vector{Float64},Vector{Float64}}) = begin
+    paired = [a * k + b for (k, (a, b)) in enumerate(zip(xs, 1:3))]
+    summed = sum(both[1]) - 2 * sum(both[2])
+    large = [x for x in Iterators.filter(>(1), xs)]
+    pairs_of = sum(first, [(x, 2x) for x in xs])
+    small = sum([Int32(2) for x in xs])
+end
 @noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 
@@ -89,6 +107,37 @@ end
         body = [Call((:y, :z, :total), KernelCallee(declared; want = (:y, :z, :total)), (:x, :counts, :h))])
     @test type_of(p, :z) === V
     check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], [1 2 3; 4 5 6], [0.5, 1.0, 2.0]))
+end
+
+@testset "comprehensions" begin
+    want = (:y, :table, :whole, :nested, :total)
+    p = Procedure(:listed; inputs = [:a => Float64, :xs => V], outputs = want,
+        body = [Call(want, KernelCallee(comprehended; want), (:a, :xs))])
+    a, xs = [2.0, -1.0, 0.5], [0.5 1.0 2.0; 1.5 0.0 -1.0; 3.0 4.0 0.25]
+    m = check(p, 3, (a, xs))
+    @test interpret(p, a[1], xs[:, 1]).whole == [1.0, 2.0, 3.0]
+    alone = prepare_nonallocating(p)
+    inputs = (a[2], xs[:, 2])
+    @test all(map(isapprox, values(alone(inputs...)), values(interpret(p, inputs...))))
+    @test bytes_of(alone, inputs) == 0
+    extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
+    numbers = fill(-1, 3)
+    results = map(x -> destination(x, 3), values(interpret(p, a[1], xs[:, 1])))
+    extension.launch_kernel!(m, numbers, results, (a, xs))
+    @test all(iszero, numbers) && results[5] ≈ [interpret(p, a[s], xs[:, s]).total for s in 1:3]
+end
+
+@testset "comprehensions over pairs, and those the arena leaves to Julia" begin
+    want = (:paired, :summed, :large, :pairs_of, :small)
+    call(want) = Procedure(:pairs; inputs = [:xs => V, :both => Tuple{V,V}], outputs = want,
+        body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(listed; want), (:xs, :both))])
+    inputs = ([1.0, 2.0, 3.0], ([1.0, 2.0], [0.5, 0.25]))
+    got = prepare_nonallocating(call(want))(inputs...)
+    @test got == interpret(call(want), inputs...)
+    @test got.paired == [2.0, 6.0, 12.0] && got.large == [2.0, 3.0] && got.pairs_of == 6.0 && got.small == 6
+    alone = prepare_nonallocating(call((:paired, :summed)))
+    alone(inputs...)
+    @test bytes_of(alone, inputs) == 0
 end
 
 @testset "one item in storage the method keeps" begin
