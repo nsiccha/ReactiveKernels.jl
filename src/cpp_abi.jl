@@ -112,12 +112,14 @@ pointer arguments to generated input/output records; array extents and output
 capacities are runtime fields. The header is also retained by the maintained
 C exporter as `kernel.h`.
 """
-function cpp_header(source::AbstractString)
+cpp_header
+
+function Emission.emission(::CppTarget, ::typeof(cpp_header), source::AbstractString)
     header = match(r"/\* RK_CPP_C_HEADER\n(.*?)\*/"s, source)
     header === nothing && throw(ArgumentError("source has no generated C header"))
     String(header.captures[1])
 end
-cpp_header(spec::Union{KernelSpec,Plan}; kwargs...) = cpp_header(cpp_source(spec; kwargs...))
+Emission.emission(::CppTarget, ::typeof(cpp_header), spec::Union{KernelSpec,Plan}; kwargs...) = cpp_header(cpp_source(spec; kwargs...))
 
 function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # These entry-point bindings are referenced while reconstructing inputs.

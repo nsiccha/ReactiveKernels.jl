@@ -1,10 +1,9 @@
 # C++ source emission from RK plans. This first target deliberately emits ordinary
 # source, with runtime lengths and lazy control flow, for an external AOT compiler.
 
-struct CppEmissionError <: Exception
-    message::String
-end
-Base.showerror(io::IO, e::CppEmissionError) = print(io, "CppEmissionError: ", e.message)
+# The target C++ requests are answered by (`Emission.emit`).
+struct CppTarget <: Emission.Target end
+Emission.register_target!(:cpp, CppTarget())
 
 # Portable exceptions use only a status. Their interpolated message keeps
 # the source template, whose bytes cannot stand in for the computed text.
@@ -162,6 +161,8 @@ _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
 _cpp_error_text(ctx, parts...) = string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")
 _cpp_error(ctx, parts...) = throw(CppEmissionError(_cpp_error_text(ctx, parts...)))
+# `_cpp_error` in the form the readers shared by all targets take (`Emission.operation_body`).
+_cpp_refusal(ctx) = (parts...) -> _cpp_error(ctx, parts...)
 # The portable runtime reports an error through `rk_context.error`. A statement
 # that may set it is followed by a check that leaves the function or lambda, so
 # nothing after it runs on an invalid value. Only a statement that reaches the
@@ -2253,7 +2254,7 @@ function _cpp_expr(ctx, ex)
     if ex.head === :call
         f = _cpp_expr(ctx, ex.args[1])
         if f === _KernelSource
-            lifted = _translation_lambda(ex.args[2:end])
+            lifted = Emission.recorded_lambda(_cpp_refusal(ctx), ex.args[2:end])
             lifted === nothing && _cpp_error(ctx, "unrecognized source record constructor")
             lambda, captures, mod = lifted
             locals = Dict{Symbol,Any}(n => _cpp_expr(ctx, x) for (n, x) in pairs(captures))
@@ -2623,7 +2624,7 @@ function _cpp_expr(ctx, ex)
         return _cpp_closure(ctx, ex)
     elseif Meta.isexpr(ex, :do, 2)
         # `g(x) do v … end` is `g(v -> …, x)`.
-        return _cpp_expr(ctx, _jax_desugar_do(ex.args...))
+        return _cpp_expr(ctx, Emission.desugar_do(ex.args...))
     elseif ex.head === :curly
         return _cpp_curly(ctx, ex)
     elseif ex.head === :string
@@ -3618,7 +3619,7 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
     arguments = collect(Symbol, names)
     # The `where` parameters the call binds, as `jax_source` reads them:
     # `exp(k * float(x))` of a `::Val{k}` argument reads the literal `k`.
-    length(source) >= 5 && (body = _jax_static_parameters(body, source[5]))
+    length(source) >= 5 && (body = Emission.splice_static_parameters(body, source[5]))
     if length(source) >= 7
         body = _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
     elseif !isempty(kw)
@@ -3635,7 +3636,7 @@ end
 # A function of a package, neither Julia's nor ReactiveKernels': its
 # translation is its recorded, provided or lowered source, never one of
 # Julia's or this package's own.
-_cpp_package_function(f) = f isa Function && Base.issingletontype(typeof(f)) && !_jax_internal_function(f)
+_cpp_package_function(f) = f isa Function && Base.issingletontype(typeof(f)) && !Emission.is_internal_function(f)
 
 # A Vararg method's trailing arguments that its lowered code reads as one
 # tuple holding an array, in the exception runtime. That runtime's tuples copy
@@ -3743,7 +3744,7 @@ function _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
         name = typed ? formal.args[1] : formal
         name isa Symbol || _cpp_error(ctx, "the keyword declaration `", declaration,
                                       "` of `", f, "` is not translated yet")
-        annotation = typed ? _jax_static_parameters(formal.args[2], statics) : nothing
+        annotation = typed ? Emission.splice_static_parameters(formal.args[2], statics) : nothing
         if haskey(remaining, name)
             value = pop!(remaining, name)
             if typed
@@ -3755,7 +3756,7 @@ function _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
             locals[name] = value
             push!(arguments, name)
         elseif defaulted
-            expression = _jax_static_parameters(declaration.args[2], statics)
+            expression = Emission.splice_static_parameters(declaration.args[2], statics)
             typed && (expression = Expr(:(::), expression, annotation))
             push!(prologue, Expr(:(=), name, expression))
         else
@@ -3763,7 +3764,7 @@ function _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
         end
     end
     isempty(remaining) || _cpp_error(ctx, "`", f, "` has no keyword ", join(keys(remaining), ", "))
-    body = _jax_static_parameters(source[2], statics)
+    body = Emission.splice_static_parameters(source[2], statics)
     isempty(prologue) ? body : Expr(:block, prologue..., body)
 end
 
@@ -3778,7 +3779,7 @@ function _cpp_default_forward(ctx, f, source, args, kw)
     for declaration in source[9]
         formal = declaration.args[1]
         name = formal isa Symbol ? formal : formal.args[1]
-        push!(body.args, Expr(:(=), name, _jax_static_parameters(declaration.args[2], source[5])))
+        push!(body.args, Expr(:(=), name, Emission.splice_static_parameters(declaration.args[2], source[5])))
         push!(positional, name)
     end
     parameters = Expr(:parameters)
@@ -4029,7 +4030,7 @@ function _cpp_branch_recipe(ctx, scope, plan::Plan, recipe::Recipe, op::_KernelS
     names = _recipe_source_names(recipe)
     source isa Expr && source.head in (:if, :&&, :||) && length(names) == length(args) ||
         return _cpp_call(ctx, op.f, args)
-    captures = _jax_captures(op.f.call)
+    captures = Emission.captured_values(op.f.call)
     stable = _cpp_stable_recipe(ctx, scope, plan, recipe, args, captures)
     stable === nothing || return stable
     _cpp_lambda(ctx, source; locals = Dict{Symbol,Any}(_zip(names, args)),
@@ -4045,9 +4046,9 @@ end
 struct _CppStableScope
     values::Dict
 end
-_stable_find(scope::_CppStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
-_stable_link(::_CppStableScope, ::Graph, ::Value) = nothing
-_stable_type(::_CppStableScope, x) = _cpp_operand_type(x)
+Emission.translated_value(scope::_CppStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
+Emission.enclosing_value(::_CppStableScope, ::Graph, ::Value) = nothing
+Emission.translated_type(::_CppStableScope, x) = _cpp_operand_type(x)
 
 # A recipe's computation through RK's stable algebraic rewrites
 # (`stable_rewrites.jl`, on unless `simplify = false`), as `jax_source`
@@ -4087,7 +4088,7 @@ function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURC
     getfield(f, :companion) === nothing && !(source isa Expr) && _cpp_error(ctx, "an embedded operation whose source ",
         "Julia owns (a comprehension, a generator, a local function or an exception scope) ",
         "has no generated body, and no recipe source reached it")
-    params, body, captures = _translation_op_body(f, source)
+    params, body, captures = Emission.operation_body(_cpp_refusal(ctx), f, source)
     mod = _kernel_endpoint_source_module(f)
     body = _stable_spliced_body(body, params, captures, mod)
     _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(_zip(params, args)),
@@ -4103,7 +4104,7 @@ end
 # copy replaced by its object (`_embedded_originals`). The lowered code is
 # otherwise the generated body's, as before.
 function _cpp_source_recipe(ctx, scope, plan::Plan, recipe::Recipe, op::_KernelSourceOp, args)
-    stable = _cpp_stable_recipe(ctx, scope, plan, recipe, args, _jax_captures(op.f))
+    stable = _cpp_stable_recipe(ctx, scope, plan, recipe, args, Emission.captured_values(op.f))
     stable === nothing || return stable
     _cpp_written_recipe(ctx, recipe, op, args)
 end
@@ -4126,7 +4127,7 @@ end
 
 function _cpp_source_operation(ctx, op::_KernelSourceOp, args, source)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
-    f isa _KernelBranch && _translate_whole_branch(f, source) && (f = f.call)
+    f isa _KernelBranch && Emission.translates_whole_branch(f, source) && (f = f.call)
     f isa _KernelSource || return _cpp_call(ctx, op.f, args)
     _cpp_source_call(ctx, f, args, source)
 end
@@ -4386,7 +4387,7 @@ end
 function _cpp_source_op_field_keys(ctx, op::_KernelSourceOp, source, j)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
     f isa _KernelSource && getfield(f, :companion) !== nothing || return nothing
-    names, body, captures = _translation_op_body(f, source)
+    names, body, captures = Emission.operation_body(_cpp_refusal(ctx), f, source)
     mod = _kernel_endpoint_source_module(f)
     _cpp_body_field_keys(ctx, _stable_spliced_body(body, names, captures, mod), names, mod, captures, j)
 end
@@ -4813,7 +4814,9 @@ overflow errors above (statuses 1, 4 and 8). What a right-hand side
 allocates in the portable runtime is released after each evaluation.
 `rk_ode_bdf_tol` has no C++ translation yet.
 """
-function cpp_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
+cpp_source
+
+function Emission.emission(::CppTarget, ::typeof(cpp_source), spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
                     want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, name = :kernel,
                     runtime = :exceptions, gradient = ())
     p = want === _KERNEL_DEFAULT_BOUNDARY ? plan(spec; have) :
@@ -4857,8 +4860,8 @@ include("cpp_value_and_gradient.jl")
 include("cpp_records.jl")
 include("cpp_int128.jl")
 include("cpp_labels.jl")
-cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
-    _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
+Emission.emission(::CppTarget, ::typeof(cpp_source), p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
+    Emission.in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
 # A portable translation records its entry (`CppEntry`); `entry = true` returns
 # that, and `cpp_source` its source.
 function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false)
