@@ -15,7 +15,7 @@ _step_label(s::Reserve) = string(s.destination, " = reserve", s.like !== nothing
     s.size === nothing ? "" : " of size (" * join(map(_size_text, s.size), ", ") * ")")
 _step_label(s::ReadSlice) = string(s.destination, " = ", _slice_text(s.array, s.index, s.dimension, s.origin))
 _step_label(s::ReplaceSlice) = string(s.destination, " = ", s.array, " with ",
-    _slice_text(s.array, s.index, s.dimension, s.origin), " = ", s.value, s.in_place ? " (in place)" : "")
+    _slice_text(s.array, s.index, s.dimension, s.origin), s.add ? " += " : " = ", s.value, s.in_place ? " (in place)" : "")
 _step_label(s::Positive) = string(s.destination, " = positive count ", s.count)
 _step_label(s::If) = string("if ", s.condition)
 _step_label(s::Repeat) = string("repeat ", s.count,

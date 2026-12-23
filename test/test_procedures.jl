@@ -75,7 +75,7 @@ end
             @test_throws P.exception(site) run_cut(enter, c, f, arguments...)
         end
     end
-    @test cuts == 17
+    @test cuts == 19
 end
 
 const add = FunctionCallee(:add, (x, delta) -> x + delta)
@@ -764,6 +764,25 @@ end
     @test_throws broken interpret(r, m, [2, 1, 3], 3)
     @test_throws broken interpret(r, m, [3, 3, 3], 3)
     @test_throws broken interpret(r, m, [1, 1, 3], 3)
+
+    # Any number of passes may add to one slice. None may also read or replace it.
+    adding(extra...; add = true) = Procedure(:adding; inputs = [:m => M, :where => Vector{Int}, :v => M, :n => Int],
+        outputs = :m,
+        body = [Repeat(:n, Step[ReadSlice(:k, :where, :j; dimension = 1), ReadSlice(:col, :v, :j; dimension = 2),
+            ReplaceSlice(:m, :m, :k, :col; dimension = 2, add), extra...]; index = :j, independent = true)])
+    v = [10.0 20 30; 1 2 3]
+    @test interpret(adding(), m, [2, 2, 1], v, 3) == compiled(adding())(m, [2, 2, 1], v, 3) ==
+        compiled(update_in_place(adding()))(m, [2, 2, 1], v, 3) == [31.0 32 3; 7 8 6]
+    @test m == [1.0 2 3; 4 5 6]
+    @test_throws broken interpret(adding(; add = false), m, [2, 2, 1], v, 3)
+    read_own, replace_own = ReadSlice(:seen, :m, :k; dimension = 2), ReplaceSlice(:m, :m, :k, :col; dimension = 2)
+    @test_throws broken interpret(adding(read_own), m, [2, 2, 1], v, 3)
+    @test_throws broken interpret(adding(replace_own), m, [2, 2, 1], v, 3)
+    @test interpret(adding(read_own), m, [2, 3, 1], v, 3) == [31.0 12 23; 7 6 8]
+    @test_throws broken interpret(adding(ReadSlice(:seen, :m, :j; dimension = 2)), m, [2, 3, 3], v, 3)
+    @test occursin("m = m with m[k; dimension 2] += col", sprint(show, MIME"text/plain"(), adding()))
+    @test_throws ProcedureError Procedure(:flags; inputs = [:a => Vector{Bool}, :i => Int, :x => Bool], outputs = :a,
+        body = [ReplaceSlice(:a, :a, :i, :x; dimension = 1, add = true)])
 
     refused(body; outputs = :m, inputs = [:m => M, :v => Vector{Float64}, :x => Float64, :n => Int, :factor => Float64,
             :stop => Bool]) =

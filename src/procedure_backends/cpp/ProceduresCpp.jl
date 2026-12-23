@@ -231,9 +231,11 @@ check!(::CppTarget, out, condition, site::ErrorSite, number) =
 
 # The walk writes an array only where one name holds its storage, which a call
 # of this function allocated.
-store!(::CppTarget, out, array, @nospecialize(T), dimension::Int, position, value) = line!(out, ndims(T) == 1 ?
-    "rk_cpp::writable($array).data[$position - 1] = $value;" :
-    "rk_procedure::store_$(dimension == 1 ? "row" : "column")($array, $position, $value);")
+function store!(::CppTarget, out, array, @nospecialize(T), dimension::Int, position, value, add::Bool)
+    entry = "rk_cpp::writable($array).data[$position - 1]"
+    line!(out, ndims(T) > 1 ? "rk_procedure::$(add ? "add_to" : "store")_$(dimension == 1 ? "row" : "column")($array, $position, $value);" :
+        add ? "$entry = rk_procedure::sum($entry, $value);" : "$entry = $value;")
+end
 
 function branch!(::CppTarget, out, condition, yes, no)
     line!(out, "if ($(code(condition))) {")
@@ -380,6 +382,22 @@ template <class T>
 void store_row(const rk_cpp::matrix_view<T>& a, int64_t i, const rk_cpp::view<T>& value) {
   T* out = const_cast<T*>(a.data) + i - 1;
   for (int64_t j = 0; j < a.cols; ++j) out[j * a.rows] = value.data[j];
+}
+// Integers wrap, as Julia's do.
+template <class T>
+T sum(T a, T b) {
+  if constexpr (std::is_integral<T>::value) return rk_cpp::add<T>(a, b);
+  else return a + b;
+}
+template <class T>
+void add_to_column(const rk_cpp::matrix_view<T>& a, int64_t j, const rk_cpp::view<T>& value) {
+  T* out = const_cast<T*>(a.data) + (j - 1) * a.rows;
+  for (int64_t i = 0; i < a.rows; ++i) out[i] = sum<T>(out[i], value.data[i]);
+}
+template <class T>
+void add_to_row(const rk_cpp::matrix_view<T>& a, int64_t i, const rk_cpp::view<T>& value) {
+  T* out = const_cast<T*>(a.data) + i - 1;
+  for (int64_t j = 0; j < a.cols; ++j) out[j * a.rows] = sum<T>(out[j * a.rows], value.data[j]);
 }
 }
 #endif

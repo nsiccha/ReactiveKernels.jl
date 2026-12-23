@@ -300,11 +300,15 @@ ReadSlice(destination::Symbol, array::Symbol, index::Symbol; dimension::Integer,
     ReadSlice(destination, array, index, Int(dimension), Int(origin))
 
 """
-    ReplaceSlice(destination, array, index, value; dimension, origin = 1, in_place = false)
+    ReplaceSlice(destination, array, index, value; dimension, origin = 1, in_place = false, add = false)
 
 `array` with the slice at `index - origin + 1` along `dimension` replaced by
 `value`. Fails with `ArgumentError` when the index is out of range and with
 `DimensionMismatch` when `value` does not have the slice's size.
+
+`add = true` adds `value` to the slice instead. In a loop with `independent = true`
+several passes may add to the same slice, so a target may make all additions at
+once, in an order of its own.
 
 `in_place = true` writes the storage of `array`, which is then `destination`
 too. It gives the same result only where no name that is read later holds
@@ -319,16 +323,17 @@ struct ReplaceSlice <: Step
     dimension::Int
     origin::Int
     in_place::Bool
+    add::Bool
     function ReplaceSlice(destination::Symbol, array::Symbol, index::Symbol, value::Symbol,
-                          dimension::Integer, origin::Integer, in_place::Bool)
+                          dimension::Integer, origin::Integer, in_place::Bool, add::Bool)
         in_place && destination !== array && throw(ProcedureError(
             "`ReplaceSlice(…; in_place = true)` writes `", array, "` and cannot name `", destination, "` as its result"))
-        new(destination, array, index, value, Int(dimension), Int(origin), in_place)
+        new(destination, array, index, value, Int(dimension), Int(origin), in_place, add)
     end
 end
 ReplaceSlice(destination::Symbol, array::Symbol, index::Symbol, value::Symbol;
-             dimension::Integer, origin::Integer = 1, in_place::Bool = false) =
-    ReplaceSlice(destination, array, index, value, dimension, origin, in_place)
+             dimension::Integer, origin::Integer = 1, in_place::Bool = false, add::Bool = false) =
+    ReplaceSlice(destination, array, index, value, dimension, origin, in_place, add)
 
 """
     Positive(destination, count)
@@ -377,8 +382,9 @@ count must be below the largest number of its type.
 `independent = true` states that the passes do not depend on each other, so
 that a target may run them in any order or all at once. What such a loop
 hands on must be arrays that its body touches only by reading and replacing
-slices; the procedure checks that. That no pass reads or replaces a slice
-which another pass replaces is the promise of whoever builds the step.
+slices; the procedure checks that. That no pass touches a slice which another
+pass replaces or adds to is the promise of whoever builds the step. Passes
+that all add to a slice keep it.
 [`interpret`](@ref) checks it as it runs. Printed code that runs the passes in
 order does not.
 """

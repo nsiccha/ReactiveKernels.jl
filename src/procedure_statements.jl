@@ -37,7 +37,8 @@ Statements, each appended to the block `out`:
 - `assign_all!(target, out, destinations, call, types)`: the results of one call.
 - `check!(target, out, condition, site, number)`: fail with the
   [`ErrorSite`](@ref) unless `condition`.
-- `store!(target, out, array, T, dimension, position, value)`: write one slice.
+- `store!(target, out, array, T, dimension, position, value, add)`: write one slice,
+  or add to it.
 - `branch!(target, out, condition, yes, no)`; `no` is `nothing` when empty.
 - `counted!(target, out, pass, first, last, T, body)`: `body` for `pass` from
   `first` to `last`, both of the integer type `T`.
@@ -249,7 +250,7 @@ function _walk!(w::Statements, out, s::ReplaceSlice)
     position = _position!(w, out, s)
     ndims(A) == 1 || check!(t, out, fits(t, array, A, value, s.dimension), SLICE_AXES, _number(w, 2))
     s.in_place || assign!(t, out, destination, copied(t, array, A), A)
-    store!(t, out, destination, A, s.dimension, position, value)
+    store!(t, out, destination, A, s.dimension, position, value, s.add)
 end
 
 # A count read once into a temporary and checked.

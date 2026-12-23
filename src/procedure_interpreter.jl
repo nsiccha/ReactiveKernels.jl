@@ -20,6 +20,8 @@ end
     copyto!(slice, value)
     a
 end
+@inline add_slice!(a::AbstractArray, position::Int, value, dimension::Val) =
+    write_slice!(a, position, read_slice(a, position, dimension) .+ value, dimension)
 @inline slice_fits(a::AbstractArray, value::AbstractArray, ::Val{D}) where {D} =
     size(value) == ntuple(d -> size(a, d < D ? d : d + 1), Val(ndims(a) - 1))
 
@@ -116,13 +118,13 @@ it puts there.
 struct Reserved end
 
 # What the passes of one independent loop did to the arrays the loop hands
-# on: per array and slice, the pass that touched it (0 for several that only
-# read) and whether it replaced it.
+# on: per array and slice, the pass that touched it (0 for several) and how:
+# `:read`, `:add`, or `:replace` for anything else.
 mutable struct _Passes
     arrays::Vector{Symbol}
     pass::Int
     dimension::Dict{Symbol,Int}
-    touched::Dict{Tuple{Symbol,Int},Tuple{Int,Bool}}
+    touched::Dict{Tuple{Symbol,Int},Tuple{Int,Symbol}}
 end
 
 struct _Machine
@@ -133,13 +135,13 @@ struct _Machine
 end
 
 # Hold a slice access against the promise of every independent loop around it.
-function _touch!(m::_Machine, array::Symbol, dimension::Int, position::Int, replaces::Bool)
+function _touch!(m::_Machine, array::Symbol, dimension::Int, position::Int, how::Symbol)
     for passes in m.independent
         array in passes.arrays || continue
         get!(passes.dimension, array, dimension) == dimension || throw(exception(INDEPENDENT_PASSES))
-        pass, replaced = get(passes.touched, (array, position), (passes.pass, false))
-        pass == passes.pass || (!replaces && !replaced) || throw(exception(INDEPENDENT_PASSES))
-        passes.touched[(array, position)] = (pass == passes.pass ? pass : 0, replaced || replaces)
+        pass, before = get(passes.touched, (array, position), (passes.pass, how))
+        pass == passes.pass || how === before !== :replace || throw(exception(INDEPENDENT_PASSES))
+        passes.touched[(array, position)] = (pass == passes.pass ? pass : 0, how === before ? how : :replace)
     end
 end
 
@@ -182,15 +184,15 @@ _run!(m::_Machine, s::Reserve) = m.values[s.destination] = Reserved()
 function _run!(m::_Machine, s::ReadSlice)
     a = _value(m, s.array, s)
     position = slice_position(_value(m, s.index, s), s.origin, size(a, s.dimension))
-    _touch!(m, s.array, s.dimension, position, false)
+    _touch!(m, s.array, s.dimension, position, :read)
     m.values[s.destination] = read_slice(a, position, Val(s.dimension))
 end
 function _run!(m::_Machine, s::ReplaceSlice)
     a, value = _value(m, s.array, s), _value(m, s.value, s)
     position = slice_position(_value(m, s.index, s), s.origin, size(a, s.dimension))
     ndims(a) == 1 || slice_fits(a, value, Val(s.dimension)) || throw(exception(SLICE_AXES))
-    _touch!(m, s.array, s.dimension, position, true)
-    m.values[s.destination] = write_slice!(copy(a), position, value, Val(s.dimension))
+    _touch!(m, s.array, s.dimension, position, s.add ? :add : :replace)
+    m.values[s.destination] = (s.add ? add_slice! : write_slice!)(copy(a), position, value, Val(s.dimension))
 end
 _run!(m::_Machine, s::Positive) = m.values[s.destination] = loop_count(_value(m, s.count, s)) > 0
 _run!(m::_Machine, s::Check) = _value(m, s.condition, s) || throw(exception(s.site))
@@ -200,7 +202,7 @@ function _run!(m::_Machine, s::Repeat)
     pass = s.first isa Symbol ? _value(m, s.first, s) : oftype(count, s.first)
     left() = s.until !== nothing && _value(m, s.until, s)
     passes = s.independent ?
-        _Passes(_sliced_arrays(s), 0, Dict{Symbol,Int}(), Dict{Tuple{Symbol,Int},Tuple{Int,Bool}}()) : nothing
+        _Passes(_sliced_arrays(s), 0, Dict{Symbol,Int}(), Dict{Tuple{Symbol,Int},Tuple{Int,Symbol}}()) : nothing
     s.independent && push!(m.independent, passes)
     while pass <= count && !left()
         s.index === nothing || (m.values[s.index] = pass)

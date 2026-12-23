@@ -9,6 +9,8 @@
 # the index it has, and returns the position and the slice it writes; those of
 # all passes are written at once, after the map. A pass that replaces a slice
 # only in a branch it may skip returns a position behind the last slice then.
+# Slices the passes add to are the second way too, and several passes may have
+# the same position.
 
 # A loop is one map when JAX knows the number of its passes.
 _is_map(s::Step, known::Known) = s isa Repeat && s.independent && s.count in known.before
@@ -73,29 +75,31 @@ function _replacement(w::Printer, scope::Scope, s::Repeat, a::Sliced)
     haskey(scope.own, a.name) && refuse("replaces a slice of `", a.name, "`, which is one slice of the loop around it")
     steps = [t for (t, _) in a.steps if t isa ReplaceSlice]
     allequal(t.dimension for t in steps) || refuse("replaces slices of `", a.name, "` along two dimensions")
-    first(steps), _after_replacing(refuse, a.name, s.body, NOT_YET) === PERHAPS
+    allequal(t.add for t in steps) || refuse("replaces a slice of `", a.name, "` in one step and adds to one in another")
+    first(steps), _after_replacing(refuse, a.name, s.body, NOT_YET, first(steps).add) === PERHAPS
 end
 
 # What `block` did to the array `name`: the index of the slice it replaced, or
 # one of these.
 const NOT_YET, PERHAPS = Symbol("not yet"), Symbol("perhaps")
-function _after_replacing(refuse, name::Symbol, block, state::Symbol)
+function _after_replacing(refuse, name::Symbol, block, state::Symbol, adds::Bool)
     for s in block
         if s isa ReplaceSlice && s.array === name
-            state === NOT_YET || refuse("replaces slices of `", name, "` in two steps that do not all use the index of the loop")
+            state === NOT_YET || refuse(s.add ? "adds to" : "replaces", " slices of `", name,
+                "` in two steps that do not all use the index of the loop")
             state = s.index
         elseif s isa ReadSlice && s.array === name
-            state === NOT_YET || state === s.index || refuse("reads a slice of `", name,
-                "` after it replaced one, and not the same slice by the same index")
+            state === NOT_YET || state === s.index && !adds || refuse("reads a slice of `", name,
+                adds ? "` after it added to one" : "` after it replaced one, and not the same slice by the same index")
         elseif s isa Union{If,Switch}
-            states = unique(_after_replacing(refuse, name, arm, state) for arm in blocks(s))
+            states = unique(_after_replacing(refuse, name, arm, state, adds) for arm in blocks(s))
             state = length(states) == 1 ? only(states) : PERHAPS
             continue
         else
             for inner in blocks(s)
-                any(t -> t isa ReplaceSlice, first.(_touching(inner, name))) && refuse("replaces a slice of `", name,
-                    "` in a loop inside it, and not every step that touches `", name, "` uses the index of the loop")
-                _after_replacing(refuse, name, inner, state)
+                any(t -> t isa ReplaceSlice, first.(_touching(inner, name))) && refuse(
+                    adds ? "adds to" : "replaces", " a slice of `", name, "` in a loop inside it, and not every step that touches `", name, "` uses the index of the loop")
+                _after_replacing(refuse, name, inner, state, adds)
             end
         end
         state in assigned_in(s) && (state = PERHAPS)    # the index moved on
@@ -154,7 +158,7 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
     # of the mapped function, and the last ones that only replace them its
     # results: `taken` and `given` have the name of the slice by array.
     stop, given = length(body), Dict{Symbol,Symbol}()
-    while stop >= 1 && body[stop] isa ReplaceSlice && body[stop].array in own && !haskey(given, body[stop].array)
+    while stop >= 1 && body[stop] isa ReplaceSlice && !body[stop].add && body[stop].array in own && !haskey(given, body[stop].array)
         given[body[stop].array] = body[stop].value
         stop -= 1
     end
@@ -184,7 +188,7 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
             end
             # A slice that is replaced before it is read does not come in.
             step, top = first(a.steps)
-            top && step isa ReplaceSlice || parameter!(_id(w, get(taken, a.name, a.name)),
+            top && step isa ReplaceSlice && !step.add || parameter!(_id(w, get(taken, a.name, a.name)),
                 string("_slices(", a.whole, ", ", step.dimension - 1, ", ", _pass_positions(w, s, step.origin), ")"),
                 _mapped_axis(w, step))
         elseif a.written
@@ -215,7 +219,7 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
             append!(results, inner.written[a.name])
             push!(stacked, positions)
             push!(out_axes, nothing)
-            push!(after, string(skipped ? "_replace_some_slices(" : "_replace_slice(", a.whole, ", ", step.dimension - 1, ", ", positions, ", ", slices, ")"))
+            push!(after, string(step.add ? "_add_to_slice(" : skipped ? "_replace_some_slices(" : "_replace_slice(", a.whole, ", ", step.dimension - 1, ", ", positions, ", ", slices, ")"))
         end
         push!(stacked, slices)
         push!(out_axes, _mapped_axis(w, step))

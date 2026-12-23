@@ -510,6 +510,15 @@ end
         a[_with(Tuple(index), position, Val(D))...] = value[i += 1]
     end
 end
+@inline add_slice!(a, position::OtherInteger, value, dimension::Val) = add_slice!(a, position % Int, value, dimension)
+@inline add_slice!(a::ArenaArray{T,1}, position::Int, value, ::Val{1}) where {T} = (a[position] += value; nothing)
+@inline function add_slice!(a::ArenaArray{T,N}, position::Int, value, ::Val{D}) where {T,N,D}
+    1 <= position <= a.dims[D] || return fail!(a.arena, OUT_OF_RANGE)
+    i = 0
+    for index in CartesianIndices(_without(a.dims, Val(D)))
+        a[_with(Tuple(index), position, Val(D))...] += value[i += 1]
+    end
+end
 @inline _without(dims::NTuple{N,Int}, ::Val{D}) where {N,D} = ntuple(d -> dims[d < D ? d : d + 1], Val(N - 1))
 @inline _with(index::NTuple{M,Int}, position::Int, ::Val{D}) where {M,D} =
     ntuple(d -> d < D ? index[d] : d == D ? position : index[d-1], Val(M + 1))

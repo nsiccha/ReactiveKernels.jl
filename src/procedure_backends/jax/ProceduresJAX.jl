@@ -144,6 +144,15 @@ const PRELUDE_HELPERS = """
         return array.at[(slice(None),) * axis + (positions,)].set(values, mode="drop")
 
 
+    def _add_to_slice(array, axis, position, value):
+        \"\"\"`array` with `value` added to the slice at `position` along `axis`.
+        After a map both have one entry for each pass, several of which may add
+        to one slice; behind the last slice, where `_no_slice` is, nothing is added.\"\"\"
+        if array.shape[axis] == 0:
+            return array
+        return array.at[(slice(None),) * axis + (position,)].add(value, mode="drop")
+
+
     def _passes(array, axis, start, stop):
         \"\"\"The index of the slices `start:stop` of `array` along `axis`.\"\"\"
         if start < stop and not (0 <= start and stop <= array.shape[axis]):
@@ -397,12 +406,15 @@ function _print!(w::Printer, out, indent, scope::Scope, s::ReplaceSlice, live, k
     rank = ndims(type_of(w.procedure, s.array))
     position = haskey(scope.own, s.array) ? nothing : _position!(w, out, indent, scope, s)
     rank == 1 || _require!(out, indent, "jnp.shape($value) != " * _slice_shape(array, rank, s.dimension), SLICE_AXES)
-    position === nothing && return _assign!(w, out, indent, scope, (s.array,), (s.value,))
+    if position === nothing
+        s.add || return _assign!(w, out, indent, scope, (s.array,), (s.value,))
+        return _emit(out, indent, _id(w, s.array), " = ", _id(w, s.array), " + ", value)
+    end
     if haskey(scope.written, s.array)
         push!(scope.replaced, s.array)
         return _emit(out, indent, join(scope.written[s.array], ", "), " = ", position, ", ", value)
     end
-    _emit(out, indent, _id(w, s.destination), " = _replace_slice(", array, ", ", s.dimension - 1, ", ", position, ", ", value, ")")
+    _emit(out, indent, _id(w, s.destination), s.add ? " = _add_to_slice(" : " = _replace_slice(", array, ", ", s.dimension - 1, ", ", position, ", ", value, ")")
     _written!(scope, (s.destination,))
 end
 

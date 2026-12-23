@@ -90,8 +90,8 @@ assign_all!(::JuliaStatements, out, destinations, call, types) =
     push!(out, Expr(:(=), Expr(:tuple, destinations...), call))
 check!(t::JuliaStatements, out, condition, site::ErrorSite, number) =
     push!(out, Expr(:||, condition, t.fail(site, number)))
-store!(::JuliaStatements, out, array, @nospecialize(T), dimension::Int, position, value) =
-    push!(out, Expr(:(=), _julia_slice(array, position, dimension, ndims(T)), value))
+store!(::JuliaStatements, out, array, @nospecialize(T), dimension::Int, position, value, add::Bool) =
+    push!(out, Expr(!add ? :(=) : ndims(T) == 1 ? :(+=) : :(.+=), _julia_slice(array, position, dimension, ndims(T)), value))
 branch!(::JuliaStatements, out, condition, yes, no) = push!(out, no === nothing ?
     Expr(:if, condition, Expr(:block, yes...)) : Expr(:if, condition, Expr(:block, yes...), Expr(:block, no...)))
 counted!(::JuliaStatements, out, pass, first, last, @nospecialize(T), body) =

@@ -94,7 +94,8 @@ end
 # a branch; in `:again` the map is inside an ordinary loop. In `:chosen_active`
 # and `:chosen_twice_active` a pass may replace none, whatever its index is, and
 # in `:either_column` each arm replaces one; `:chosen_active` and
-# `:either_column` read back what they replaced.
+# `:either_column` read back what they replaced. In `:binned_active` several
+# passes add to one slice, and some to none; each also adds to a slice of its own.
 const MAP_CASES = let
     V, M = Vector{Float64}, Matrix{Float64}
     scale = External(:scale; inputs = (V, Float64), outputs = (V,))
@@ -141,6 +142,13 @@ const MAP_CASES = let
                     If(:go, chosen, [ReadSlice(:k, :other, :j; dimension = 1), ReplaceSlice(:m, :m, :k, :spare; dimension = 2)]),
                     ReadSlice(:back, :m, :k; dimension = 2), ReplaceSlice(:read, :read, :j, :back; dimension = 2))]),
             [(m, [7.0 8; 9 10], [3, 1], [2, 2], [true, false], n, 2.0) for n in (0, 2)]),
+        ProcedureCase(Procedure(:binned_active; inputs = [:m => M, :sums => V, :own => V, :values => M, :values_1 => V, :bin => Vector{Int}, :active => Vector{Bool}, :n => Int],
+                outputs = (:m, :sums, :own), body = [each(ReadSlice(:go, :active, :j; dimension = 1), If(:go, [
+                    ReadSlice(:k, :bin, :j; dimension = 1), ReadSlice(:col, :values, :j; dimension = 2), ReadSlice(:part, :values_1, :j; dimension = 1),
+                    ReplaceSlice(:m, :m, :k, :col; dimension = 2, add = true), ReplaceSlice(:sums, :sums, :k, :part; dimension = 1, add = true),
+                    ReplaceSlice(:own, :own, :j, :part; dimension = 1, add = true)]))]),
+            [(m, [1.0, 2, 3], ones(4), [1.0 2 3 4; 5 6 7 8], [0.5, 1.5, 2.5, 3.5], [3, 3, 9, 1], [true, true, false, true], n) for n in (0, 2, 4)];
+            failures = [(m, [1.0, 2, 3], ones(4), [1.0 2 3 4; 5 6 7 8], [0.5, 1.5, 2.5, 3.5], [3, 4, 9, 1], [true, true, false, true], 4) => out_of_range]),
         # An index of a narrow type, and one arm of three that replaces nothing.
         ProcedureCase(Procedure(:switched_column; inputs = [:m => M, :other => M, :which => Vector{Int8}, :kind => Vector{Int}, :n => Int, :factor => Float64],
                 outputs = :m, body = [each(ReadSlice(:way, :kind, :j; dimension = 1), ReadSlice(:k, :which, :j; dimension = 1),
@@ -170,8 +178,8 @@ end
 const SHAPE_FAILURES = ("replacement slice axes", NO_SLICE.message, UNEQUAL_SLICES.message)
 # So does a check of the number of passes of a map, and of the array it maps over.
 const KNOWN_FAILURES = (:columns_of,)
-# A procedure whose failing check is inside a branch: only `checkify` reports it.
-const CHECK_IN_BRANCH = (:guarded,)
+# Procedures whose failing check is inside a branch or a loop: only `checkify` reports it.
+const CHECK_INSIDE = (:guarded, :binned)
 # What is one map returns the error value itself; one with a map among other
 # steps is only compiled through `checkify`.
 returns_error(p) = length(p.body) == 1 && only(p.body) isa Repeat && only(p.body).independent
@@ -522,6 +530,11 @@ end
             running_all = _replace_slices(running_all, 0, 0, items, running_all_slices)
             return error, (x_all, running_all)  # (x, running)
         """
+    # What passes add to one slice is one operation, a skipped pass included.
+    binned = printed(:binned_active)
+    @test count("jax.vmap(", binned) == 1 && !occursin("fori_loop", binned) && !occursin("_replace_some", binned)
+    @test occursin("    m = _add_to_slice(m, 1, m_positions, m_slices)\n    sums = _add_to_slice(sums, 0, sums_positions, sums_slices)\n", binned)
+    @test occursin("own_slice = own_slice + part\n", binned)
     # Arrays are mapped along the axis they are sliced on. Where storage is
     # reused changes nothing.
     @test occursin("jax.vmap(checkify.checkify(each_item), in_axes=-1, out_axes=(0, -1))(",
@@ -689,7 +702,7 @@ else
                 @test not_compiled(r.eager) && not_compiled(r.jit)
             else
                 # Outside every branch and loop a value JAX knows raises at once.
-                @test name in CHECK_IN_BRANCH ? hasproperty(r.eager, :value) : raised(r.eager, site)
+                @test name in CHECK_INSIDE ? hasproperty(r.eager, :value) : raised(r.eager, site)
                 # A traced value: plain `jax.jit` reports nothing, `checkify` the failure.
                 @test hasproperty(r.jit, :value)
             end

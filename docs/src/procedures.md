@@ -97,7 +97,11 @@ batch = ([1.0 2.0 3.0], [1.0 1.0 1.0], [3, 1, 1], [true, true, false], 3, 0.5)
 interpret(moving(true), batch...)
 ```
 
-In JAX such a loop is one `jax.vmap`, and every array is written once after it, without the slots that are skipped. The other targets run the passes in order. `interpret` checks the statement as it runs. Printed code does not.
+In JAX such a loop is one `jax.vmap`, and every array is written once after it, without the slots that are skipped. The other targets run the passes in order.
+
+`ReplaceSlice(…; add = true)` adds to a slice, as in `total[bin[k]] += value[k]`. Any number of passes may add to one slice, and JAX makes all additions with one operation. Their order is then the device's, so the last digits can differ. No other pass may read or replace that slice.
+
+`interpret` checks the statement as it runs. Printed code does not.
 
 ## Transforms
 

@@ -66,8 +66,8 @@ copied(t::DeviceTarget, x, @nospecialize(T)) =
 copied_array(::DeviceTarget, x) = Expr(:call, _own(:own_copy), x)
 _code(x) = x
 _code(x::Fallible) = x.code
-store!(::DeviceTarget, out, array, @nospecialize(T), dimension::Int, position, value) =
-    push!(out, Expr(:call, _own(:write_slice!), array, position, value, Val(dimension)))
+store!(::DeviceTarget, out, array, @nospecialize(T), dimension::Int, position, value, add::Bool) =
+    push!(out, Expr(:call, _own(add ? :add_slice! : :write_slice!), array, position, value, Val(dimension)))
 placeholder(::DeviceTarget, @nospecialize(T)) = _placeholder(T)
 function _placeholder(@nospecialize(T))
     T <: Union{Bool,Integer,AbstractFloat} && return zero(T)

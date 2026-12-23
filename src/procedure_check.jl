@@ -157,6 +157,7 @@ function _check!(c::_Check, assigned, s::ReplaceSlice)
         V <: AbstractArray && eltype(V) === eltype(A) && ndims(V) == ndims(A) - 1 || _refuse(c, "`",
             _step_label(s), "` stores `", s.value, "`, which is ", V, ", in a slice of ", A)
     end
+    s.add && eltype(A) === Bool && _refuse(c, "`", _step_label(s), "` adds to a slice of ", A)
     _assign!(c, assigned, s.destination, A, s)
 end
 

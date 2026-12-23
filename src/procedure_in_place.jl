@@ -231,7 +231,7 @@ function _in_place_block(x::_Sharing, block::Block, path::Site)
         site = [path; i]
         if s isa ReplaceSlice
             push!(out, ReplaceSlice(s.destination, s.array, s.index, s.value, s.dimension, s.origin,
-                _updates_in_place(x, s)))
+                _updates_in_place(x, s), s.add))
         else
             push!(out, with_blocks(s, (_in_place_block(x, b, [site; k]) for (k, b) in enumerate(blocks(s)))...))
         end

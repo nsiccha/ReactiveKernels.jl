@@ -116,6 +116,22 @@ const PROCEDURE_CASES = let
                 body = [ReplaceSlice(:m, :m, :j, :v; dimension = 2)]),
             [(zeros(2, 3), j, [1.0, 2.0]) for j in 1:3];
             failures = [(zeros(2, 3), 1, [1.0, 2.0, 3.0]) => wrong_axes, (zeros(2, 3), 4, [1.0, 2.0]) => out_of_range]),
+        # Totals by bin: several passes add to one entry, one column and one
+        # row, and to an integer count.
+        ProcedureCase(Procedure(:binned;
+                inputs = [:sums => V, :columns => M, :rows => M, :hits => Vector{Int}, :bin => Vector{Int}, :values => M,
+                    :factor => Float64, :n => Int],
+                outputs = (:sums, :columns, :rows, :hits),
+                body = [Literal(:one, 1), Repeat(:n, [ReadSlice(:k, :bin, :j; dimension = 1),
+                    ReadSlice(:v, :values, :j; dimension = 2), Call(:v, scale, (:v, :factor)), Call(:part, total, :v),
+                    ReplaceSlice(:sums, :sums, :k, :part; dimension = 1, add = true),
+                    ReplaceSlice(:columns, :columns, :k, :v; dimension = 2, add = true),
+                    ReplaceSlice(:rows, :rows, :k, :v; dimension = 1, add = true),
+                    ReplaceSlice(:hits, :hits, :k, :one; dimension = 1, add = true)]; index = :j)]),
+            [([0.5, 0.0, 1.0], ones(2, 3), zeros(3, 2), [0, 0, 7], bin, [1.0 2 3 4; 5 6 7 8], 2.0, n)
+                for bin in ([1, 3, 1, 1], [2, 2, 3, 1]) for n in (0, 1, 4)];
+            failures = [(zeros(3), zeros(2, 3), zeros(3, 2), zeros(Int, 3), [1, k], [1.0 2; 3 4], 2.0, 2) => out_of_range
+                for k in (0, 4)]),
         # A leapfrog trajectory: an open value-and-gradient call inside a loop.
         ProcedureCase(Procedure(:leapfrog; inputs = [:q => V, :p => V, :h => Float64, :steps => Int],
                 outputs = (:q, :p, :value),
