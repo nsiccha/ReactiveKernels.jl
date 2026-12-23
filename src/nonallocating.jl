@@ -2362,11 +2362,12 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
      Any[argtypes..., (ctx.argtypes[n] for n in names)..., (g[2] for g in guards)...], sizes)
 end
 
-# Whether each computed dimension is one integer, and not the tuple of `size(x)` or a
-# range, which `zeros` takes as well. A local's type is known once all settle.
-_update_sizes_integer(sizes, code, env) =
-    all(st -> _update_expr_type(st.args[2], env) <: Integer, sizes) ||
-    _update_types_settled!(env, code) && all(st -> _update_expr_type(st.args[1], env) <: Integer, sizes)
+# Whether each computed dimension is one number, and not the tuple of `size(x)` or a
+# range, which `zeros` takes as well. The step refuses a number that is no integer, as
+# `zeros` does. A local's type is known once all settle.
+_update_sizes_scalar(sizes, code, env) =
+    all(st -> _update_expr_type(st.args[2], env) <: Number, sizes) ||
+    _update_types_settled!(env, code) && all(st -> _update_expr_type(st.args[1], env) <: Number, sizes)
 
 # What an array of type `T` made inside an enclosing helper's body is also checked
 # against: that body's operands (`guards`), except those the update already passes.
@@ -2482,7 +2483,7 @@ Base.@nospecializeinfer function _decompose_copy_update!(
     code = Any[sizes..., stores]
     preamble === nothing || pushfirst!(code, preamble)
     _update_calls_typed(calls, code, env) || return nothing
-    _update_sizes_integer(sizes, code, env) || return nothing
+    _update_sizes_scalar(sizes, code, env) || return nothing
     preamble === nothing || push!(ctx.stmts, preamble)
     append!(ctx.stmts, sizes)
     tmp = _emit_step!(ctx, op, T, operands...)
