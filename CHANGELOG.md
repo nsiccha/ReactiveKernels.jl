@@ -36,8 +36,8 @@ are recorded in the git history only.
 - Fixed: the module of a kernel with an input that is also a result, as with
   `want = (:z, :x)` for an input `x`, gave wrong numbers and no failure.
 - `run` says when the device is lost, in an error named `DeviceLostError`.
-- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 9.7 ms
-  instead of 13.1 ms, and 3.3 ms when only the dose is sent and two numbers per
+- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 7.7 ms
+  instead of 11.1 ms, and 3.0 ms when only the dose is sent and two numbers per
   subject are read back.
   Callers of `run` need no change.
 

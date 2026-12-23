@@ -313,9 +313,9 @@ async function run(runner, work) {
   const out = { failures: new Int32Array(items) };
   const results = asked.map((p) => [p, new ARRAYS[p.type](length[p.id] * items)]);
   // The first items show how long they take, unless a run like this one has shown it.
-  if (runner.pace.like !== like) runner.pace = { like, start: FIRST, once: 0, since: 0 };
+  if (runner.pace.like !== like) runner.pace = { like, start: FIRST, once: 0 };
   const { pace } = runner, portions = [];
-  pace.wish = pace.start;
+  Object.assign(pace, { wish: pace.start, last: undefined, other: undefined, since: 0 });
   let reading;
   try {
     // Two buffers to read from take turns, and the larger one comes first.
@@ -362,14 +362,15 @@ function following(last, other, again, milliseconds) {
   // `k` times the items take at most `k` times as long, if they are alike.
   const safe = Math.min(milliseconds / last.took, 8) * last.now;
   if (last.took < milliseconds / 2) return safe;
-  // Where one item alone takes that long, few items take as long as many, and small
-  // portions only waste time. A portion of another size shows whether it is so.
-  if (!other || again) {
+  // Where one item alone takes that long, few items take as long as many, up to as many
+  // as the device computes at once, and smaller portions only waste time. A portion of
+  // another size shows whether it is so, unless its items were of another kind.
+  const { few, many, each, once } = other ? parts(last, other) : {}, alike = other && many.took >= 0.7 * few.took;
+  if (!alike || again) {
     if (last.now > GROUP) return Math.min(safe, last.now / 2);
-    if (!other || 2 * last.took <= LONGEST) return 2 * last.now;
+    if (!alike || 2 * last.took <= LONGEST) return 2 * last.now;
   }
-  const { few, many, each, once } = parts(last, other);
-  if (2 * once <= few.took || many.took < 0.7 * few.took) return safe;
+  if (2 * once <= few.took) return safe;
   // The items of the two may differ, so the next one has at most twice as many as the last.
   return Math.min(2 * last.now, (longest(once, milliseconds) - once) / each);
 }
@@ -381,22 +382,30 @@ function parts(a, b) {
 // How long a portion may take where one item alone takes `once`.
 const longest = (once, milliseconds) => Math.max(milliseconds, Math.min(2 * once, LONGEST), 1.1 * once);
 // The next run like this one starts with as many items as the first portions of this
-// one show to be right: together they take as long as each did, less what they share.
+// one show to be right: together they take at most as long as each did, less what they
+// share. That holds for as many items as the device computes at once, so the start is
+// no larger than one of these portions, or than two if the whole run was short. A
+// portion that took less than what they share has items of another kind.
 function begin(pace, portions, milliseconds) {
+  const [{ now, took: first }] = portions, before = longest(pace.once, milliseconds);
+  // A run of a few items that took as long as expected says nothing about many.
+  if (portions.length === 1 && now < pace.start && first <= 1.5 * (pace.once + (before - pace.once) * now / pace.start)) return;
   const shared = portions.slice(1).flatMap((p, k) => apart(portions[k], p) ? [parts(portions[k], p).once] : []).sort((a, b) => a - b);
   if (shared.length > 0) pace.once = shared[Math.floor(shared.length / 2)];
   const limit = longest(pace.once, milliseconds);
-  let items = 0, took = 0;
+  let items = 0, took = 0, largest = { now: 0, took: 0 };
   for (const p of portions) {
-    const more = items ? Math.max(0, p.took - pace.once) : p.took;
-    if (took + more > limit) {
-      pace.start = items + p.now * (limit - took) / more;
+    const other = p.took < 0.7 * pace.once, more = items ? Math.max(0, p.took - pace.once) : p.took;
+    if (other || took + more > limit) {
+      const part = other ? 0 : p.now * (limit - took) / more;
+      pace.start = Math.min(items + part, Math.max(largest.now, part));
       return;
     }
     items += p.now;
     took += more;
+    if (p.now > largest.now) largest = p;
   }
-  pace.start = items * Math.min(limit / took, 8);
+  pace.start = Math.min(items * Math.min(limit / took, 8), 2 * largest.took <= Math.max(LONGEST, milliseconds) ? 2 * largest.now : largest.now);
 }
 
 // Throws when a run must not start or go on. One that is complete counts.
