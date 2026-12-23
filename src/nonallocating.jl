@@ -2315,7 +2315,11 @@ end
 # name (a `@traceable` helper's formals, a `@kernel` statement's inputs);
 # `shadowed` are names that hide a global function without being arguments (a
 # helper's static parameters).
-function _decompose_copy_update!(ctx, statements, result, f, types, names, shadowed)
+# Compiled once, not once per helper or statement operation `f` (a type of its
+# own each) and count of names.
+Base.@nospecializeinfer function _decompose_copy_update!(
+        ctx, statements, result, @nospecialize(f), types, @nospecialize(names),
+        @nospecialize(shadowed))
     if Meta.isexpr(result, :if)
         name = _update_tail_name(result)
         stores = name === nothing ? nothing : _update_tail_stores(result, name)
@@ -3259,8 +3263,10 @@ end
 # be (`_decompose_copy_update!`), over the statement's inputs: the array is
 # owned storage the program refills on every call, and the stores run where
 # the statement ran them. Any other block keeps its whole-recipe step.
-function _decompose_fused_update!(ctx::_FusedDecomposition, source::Expr, op,
-                                  input_types, params)
+# One compiled method for every statement: its operation has a type of its own.
+Base.@nospecializeinfer function _decompose_fused_update!(
+        ctx::_FusedDecomposition, source::Expr, @nospecialize(op), input_types,
+        @nospecialize(params))
     lines = _nonalloc_straight_line(source)
     lines === nothing && return nothing
     statements, body = lines
