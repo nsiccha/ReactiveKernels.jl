@@ -2,6 +2,7 @@ const SITE_PAGES = [
     "Start" => ["ReactiveKernels" => "index.md"],
     "Guides" => [
         "Graphs and queries" => "graphs.md",
+        "Merged kernels" => "merging.md",
         "Bound data" => "bound-data.md",
         "Position batching" => "position-batching.md",
         "Sequential recurrences" => "scan.md",
@@ -36,6 +37,7 @@ const SITE_PAGES = [
         "Random draws" => "random.md",
         "Random draws in 32 bits" => "jax-random.md",
         "FlatPPL source" => "flatppl.md",
+        "FlatPPL inputs with fields" => "flatppl-records.md",
         "FlatPPL branches and guarded reads" => "flatppl-branches.md",
         "FlatPPL vectors per cell" => "flatppl-cells.md",
         "JAX source" => "jax.md",

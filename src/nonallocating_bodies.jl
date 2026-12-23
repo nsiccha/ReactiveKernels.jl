@@ -582,7 +582,7 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     held = _body_flow!(held, flow, code)
     flow.stores_input[] && return nothing
-    _body_entries_stored(code, flow.origins, env) && return nothing
+    _body_entries_kept(code, flow.origins, env) || return nothing
     returned, fresh = held[result], flow.fresh
     unsafe = filter(j -> j in returned && !(j in fresh), flow.reads_input)
     if !isdisjoint(unsafe, flow.looped)

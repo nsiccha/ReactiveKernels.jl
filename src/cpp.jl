@@ -926,8 +926,9 @@ _cpp_field_indices(reads::_CppLastReads, name, T) = _cpp_field_indices(T, get(re
 const _CPP_REPEATED_HEADS = (:for, :while, :function, :(->), :do, :generator, :comprehension,
                              :typed_comprehension, :flatten)
 # How `body` reads its names (`_CppLastReads`). Every occurrence of a name
-# but its assignments and the accesses above, a declaration included, counts
-# as a read. A declared-type check (`_cpp_type_check`) reads no runtime value,
+# but its assignments and the accesses above counts as a read. A declaration
+# (`local buf`, as a called kernel's spliced body declares its names before it
+# assigns them: `_kernel_own_locals`) reads nothing. A declared-type check (`_cpp_type_check`) reads no runtime value,
 # and a keyword's or named tuple field's name is no read of a local: neither
 # is counted. `callee_fields(f, j)` names the fields of its `j`-th argument a
 # call of `f` reads, or `nothing`.
@@ -1001,7 +1002,11 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             nested |= !(ex.head in (:for, :while))
         end
         if ex.head === :block
-            foreach(x -> statement(x, region, nested), ex.args)
+            _each(x -> statement(x, region, nested), ex.args)
+        elseif ex.head === :local
+            for x in ex.args
+                x isa Symbol || (Meta.isexpr(x, :(::)) ? visit(x.args[2], region, nested) : statement(x, region, nested))
+            end
         elseif ex.head === :let
             header = ex.args[1]
             header isa Expr && header.head === :block ?

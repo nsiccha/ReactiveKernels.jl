@@ -50,8 +50,15 @@ _placed_code(::Type{_MadeAtRow{F,A,L}}, node) where {F,A,L} = Expr(:call, :_rows
 _placed_code(::Type{_BlockOf{X,A,B}}, node) where {X,A,B} = Expr(:call, :_block_at, :at,
     _placed_code(X, :($node.array)), _placed_code(A, :($node.first)), _placed_code(B, :($node.last)))
 @generated _placed(at, tree, shared) = Expr(:block, Expr(:meta, :inline), _placed_code(tree, :tree))
-# The one length of the operands read at the row, where one entry repeats.
+# The axes of what is read at the row. A key counts the cells of one axis.
+_axes_at_row(::Type{<:_RowsAt{F,A,L}}) where {F,A,L} = maximum(Int[_axes_at_row(fieldtype(A, j)) for j in eachindex(L) if L[j]]; init = 0)
+_axes_at_row(::Type{<:AbstractArray{T,N}}) where {T,N} = N
+_axes_at_row(::Type) = 0
+@generated _axes_of(rows) = _axes_at_row(rows)
+# The one length of the operands read at the row, where one entry repeats. A plate
+# over a matrix has none: `_partition_loop` refuses it for its axes.
 @generated function _row_count(at, operands, ::Val{L}) where {L}
+    any(j -> L[j] && _axes_at_row(fieldtype(operands, j)) > 1, eachindex(L)) && return 0
     steps = [:(n = _common_count(at, n, operands[$j])) for j in eachindex(L) if L[j]]
     Expr(:block, Expr(:meta, :inline), :(n = 1), steps..., :n)
 end
@@ -61,11 +68,6 @@ end
     n == 1 || m == 1 || n == m || _uneven(at, n, m)
     n == 1 ? m : n
 end
-# The axes of what is read at the row. A key counts the cells of one axis.
-_axes_at_row(::Type{<:_RowsAt{F,A,L}}) where {F,A,L} = maximum(Int[_axes_at_row(fieldtype(A, j)) for j in eachindex(L) if L[j]]; init = 0)
-_axes_at_row(::Type{<:AbstractArray{T,N}}) where {T,N} = N
-_axes_at_row(::Type) = 0
-@generated _axes_of(rows) = _axes_at_row(rows)
 # One entry, written out for the same reason: the operands read at the row are
 # computed in place, and the others go to the function whole.
 function _entry_code(::Type{<:_RowsAt{F,A,L}}, node, i) where {F,A,L}
