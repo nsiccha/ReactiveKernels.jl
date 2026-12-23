@@ -4226,22 +4226,23 @@ function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::
     for (k, at) in enumerate(clauses)
         stop = k == length(clauses) ? length(lines) : first(clauses[k+1]) - 1
         statement = lines[first(at):stop]
-        m = length(statement) == 1 ? match(_PY_CHECK_STATEMENT, only(statement)) : nothing
-        if m !== nothing && m[3] == "_rk_check" && !_jax_reports(m[4], reporting) &&
-           (m[2] === nothing || !_jax_reports(m[2], reporting))
-            push!(out, only(statement))
-            push!(run, (; at = length(out), holds = m[4], shape = m[2], message = m[5], access = false))
-            continue
-        end
         if length(statement) == 1
-            bare, checks = _jax_empty_access_checks(only(statement))
-            if !isempty(checks) && !_jax_reports(bare, reporting) && !occursin(_PY_RETURN, bare)
+            line = only(statement)
+            m = match(_PY_CHECK_STATEMENT, line)
+            check = m !== nothing && m[3] == "_rk_check" &&
+                (m[2] === nothing || !_jax_reports(m[2], reporting))
+            bare, checks = _jax_empty_access_checks(check ? String(m[4]) : line)
+            if !_jax_reports(bare, reporting) &&
+               (check || !isempty(checks) && !occursin(_PY_RETURN, bare))
                 for (shape, holds, message) in checks
+                    empty = "not (" * shape * ")"
+                    check && m[2] !== nothing && (empty = "(" * m[2] * ") and " * empty)
                     push!(out, "")
-                    push!(run, (; at = length(out), holds, shape = "not (" * shape * ")", message, access = true))
+                    push!(run, (; at = length(out), holds, shape = empty, message, access = true))
                 end
-                push!(out, only(statement))
-                push!(accesses, length(out) => bare)
+                push!(out, line)
+                check ? push!(run, (; at = length(out), holds = bare, shape = m[2], message = m[5], access = false)) :
+                        push!(accesses, length(out) => bare)
                 continue
             end
         end

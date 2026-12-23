@@ -61,7 +61,7 @@ reports(text) = count("_rk_check(", text)
     source = jax_source(gathered; have = (:x, :y, :w), want = :total)
     text = body(source, "kernel")
     @test reports(text) == 1
-    @test occursin("\"x is not positive\", \"ArgumentError: y is not above one\"", replace(text, "ArgumentError: x" => "x"))
+    @test occursin(r"_rk_check\(\(holds[^\n]*\(\"x is not positive\", \"y is not above one\", \"DomainError", text)
     @test jax_has_checks(source)
     counted_source = jax_source(counted; have = (:n, :x), want = :total)
     # Two before the loop, two after it.
@@ -102,7 +102,7 @@ reports(text) = count("_rk_check(", text)
             rows(ps, es) = "[" * join(("(" * join(_rk_py.((p..., e)), ", ") * ")" for (p, e) in zip(ps, es)), ", ") * "]"
             write(joinpath(dir, "cases.py"), "POINTS = " * rows(points, expected) * "\nRUNS = " * rows(runs, counts) * "\n")
             write(joinpath(dir, "driver.py"), raw"""
-import re
+import faulthandler, re
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -118,9 +118,9 @@ def outcome(run, *args):
         jax.effects_barrier()
         return value
     except Exception as e:
-        found = re.findall(r"ArgumentError: ([\w ]+)|(BoundsError|InexactError|DomainError)", str(e))
+        found = re.search(r"ValueError: (\w+Error|[\w ]+)", str(e))
         assert found, str(e)
-        return found[0][0] or found[0][1]
+        return found[1]
 
 def callbacks(x):
     if hasattr(x, "eqns"):
@@ -176,6 +176,8 @@ for v, u, i, expected in ((some, some, 1, 6.0), (some, some, 2, "outside"), (som
         got = indexed_outcome(run, v, u, i)
         assert got == expected, (v, u, i, got, expected)
 
+# An endless loop that starts must not keep the tests waiting.
+faulthandler.dump_traceback_later(300, exit=True)
 for n, x, expected in RUNS:
     # Without `jax.jit` a check raises where it stands, before an endless loop.
     for run in (counted.kernel, jax.jit(counted.kernel)) if n < 50 else (counted.kernel,):
