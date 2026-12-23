@@ -1327,6 +1327,24 @@ function _jax_int_dtype(@nospecialize(T))
     end
     "jnp." * name
 end
+# The `min` or `max` (`field`) of the integer type `T`, as the dtype
+# `_jax_int_dtype` gives `T` holds it. In a float32 module that dtype has 32
+# bits unless JAX's 64-bit mode is on, and JAX refuses a Python integer the
+# dtype beside it cannot hold.
+_jax_wide_integer(@nospecialize(T)) = _jax_float_type() === Float32 &&
+    _jax_dtype_name(T) in ("int64", "uint64")
+function _jax_integer_limit(@nospecialize(T), field::Symbol)
+    T <: Unsigned && field === :min && return "0"
+    _jax_wide_integer(T) || return string(field === :min ? typemin(T) : typemax(T))
+    "jnp.iinfo(jnp.result_type(" * (T <: Unsigned ? "jnp.uint64" : "int") * "))." * string(field)
+end
+# An integer operand of a comparison with such a limit, in the dtype of its
+# type `T`: a caller's int32 array beside a 64-bit Python integer would wrap
+# that integer to 32 bits. Host values and values known while tracing are
+# Python or NumPy integers, which compare exactly.
+_jax_limited_integer(ctx, x::_PyVal, @nospecialize(T)) =
+    ctx.host !== nothing || x.static ? _py_atom(x.code) :
+    "jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(T) * ")"
 function _jax_with_float_type(f, float_type)
     float_type in (Float64, Float32) || throw(ArgumentError(
         "jax_source: `float_type` is `Float64` or `Float32`; got `$float_type`"))
@@ -5200,14 +5218,24 @@ function _jax_declared_conversion(ctx, T, x::_PyVal)
         valid = if E === Bool
             "(" * value * " == 0) | (" * value * " == 1)"
         elseif F <: Integer && isconcretetype(F)
+            value = _jax_limited_integer(ctx, x, F)
+            lower, upper = _jax_integer_limit(E, :min), _jax_integer_limit(E, :max)
+            # `UInt32` reaches past an `Int64` that JAX holds in 32 bits.
+            E === UInt32 && F === Int64 && _jax_wide_integer(F) && ctx.host === nothing && !x.static &&
+                (upper = "min(" * upper * ", " * _jax_integer_limit(F, :max) * ")")
             bounds = String[]
-            typemin(E) > typemin(F) && push!(bounds, "(" * value * " >= " * string(typemin(E)) * ")")
-            typemax(E) < typemax(F) && push!(bounds, "(" * value * " <= " * string(typemax(E)) * ")")
+            typemin(E) > typemin(F) && push!(bounds, "(" * value * " >= " * lower * ")")
+            typemax(E) < typemax(F) && push!(bounds, "(" * value * " <= " * upper * ")")
             join(bounds, " & ")
         else
+            # The integers of `E` lie in [typemin, typemax + 1), whose ends are
+            # powers of two (or 0): exact as floats.
+            wide = _jax_wide_integer(E)
+            lower = wide ? "float(" * _jax_integer_limit(E, :min) * ")" : repr(Float64(typemin(E)))
+            upper = wide ? "(" * _jax_integer_limit(E, :max) * " + 1.0)" :
+                repr(Float64(big(typemax(E)) + 1))
             "jnp.isfinite(" * value * ") & (jnp.trunc(" * value * ") == " * value *
-            ") & (" * value * " >= " * repr(Float64(typemin(E))) * ") & (" * value *
-            " < " * repr(Float64(big(typemax(E)) + 1)) * ")"
+            ") & (" * value * " >= " * lower * ") & (" * value * " < " * upper * ")"
         end
         mask = _jax_padded_mask(x)
         mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
@@ -7544,7 +7572,10 @@ function _jax_integer_divisor!(ctx, f, x, y; broadcast = nothing)
     u, v = _py_atom(x.code), _py_atom(y.code)
     valid = "($v != 0)"
     if overflow
-        valid = "($valid & (($u != $(typemin(X))) | ($v != -1)))"
+        # `typemin(X) ÷ -1`, in the integers `div` divides.
+        dividend = api == "np" ? u : _jax_limited_integer(ctx, x, X)
+        lowest = api == "np" ? string(typemin(X)) : _jax_integer_limit(X, :min)
+        valid = "($valid & (($dividend != $lowest) | ($v != -1)))"
     elseif broadcast !== nothing && _jax_is_array(x.T)
         valid = "$api.broadcast_arrays($u, $valid)[1]"
     end

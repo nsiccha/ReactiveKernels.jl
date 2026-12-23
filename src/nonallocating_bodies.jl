@@ -373,7 +373,9 @@ end
 # statement: `statements`, then the value `result`. `statics` holds the values
 # of a helper's static parameters. `nothing`, with no step left behind, when
 # the body is outside the grammar or no array it makes can be reused.
-function _decompose_body!(ctx::_FusedDecomposition, statements, result, f, types, statics)
+Base.@nospecializeinfer function _decompose_body!(
+        ctx::_FusedDecomposition, statements, result, @nospecialize(f), types,
+        @nospecialize(statics))
     S = _static_type(f, types...)
     S isa Type && isconcretetype(S) || return nothing
     nested = ctx.guards !== nothing

@@ -51,6 +51,7 @@ const _MATRIX_CORE_TESTS = (
     "test_bound_recipe_ids.jl",
     "test_shared_preparation.jl",
     "test_wide_prepared_call.jl",
+    "test_preparation_compiles.jl",
     "test_index_runs.jl",
     "test_indexed_invariants.jl",
     "test_duplicate_cells.jl",
