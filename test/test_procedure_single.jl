@@ -69,6 +69,25 @@ end
     @test_throws MethodError prepare_single(HMC; externals = (; slope = wants_arrays))(ones(2), ones(2), 0.5, 0.1, 1)
 end
 
+# Forty arrays that every pass exchanges, a hundred inputs that are written before
+# they are read. Base's `map`, `min` and splatting of so many box their values.
+@generated direct(f, t::Tuple) = :(f($((:(getfield(t, $k)) for k in 1:fieldcount(t))...)))
+@noinline direct_bytes(m::M, inputs::I) where {M,I} = @allocated direct(m, inputs)
+plus(x, y) = x .+ y
+@testset "a method with many inputs and many arrays in its loop" begin
+    kept, unread = [Symbol(:a, k) for k in 1:40], [Symbol(:b, k) for k in 1:100]
+    p = Procedure(:many; inputs = [[n => V for n in kept]; [n => V for n in unread]; :steps => Int], outputs = (:a1, :a40, :last),
+        body = [Assign(unread, fill(:a1, 100)), Assign([:last], [:a2]),
+            Repeat(:steps, [Call(:sum, f(plus), (:a1, :b7)), Assign(kept, [kept[2:end]; :sum]), Assign([:last], [:sum])])])
+    m = prepare_single(p)
+    for n in (3, 200), steps in (0, 1, 50)
+        given = ((fill(Float64(k), n) for k in 1:40)..., (fill(NaN, k % 3) for k in 1:100)..., steps)
+        @test same(m(given...), interpret(p, given...))
+        direct_bytes(m, given)
+        @test direct_bytes(m, given) == 0
+    end
+end
+
 @testset "what goes wrong inside a callee, and shared data" begin
     beyond(x, n) = x[n]
     joined(x, y) = x .+ y

@@ -40,6 +40,10 @@ are recorded in the git history only.
   arm may run where the condition is false, because nobody reads its results
   there. `jax_source` then prints the arm without a branch. Every other target
   prints an ordinary branch and skips the work.
+- **Fixed:** a method prepared with `prepare_nonallocating(procedure)` allocated
+  on every call when it had 32 inputs or more. An input that the method writes
+  before it reads it is no longer copied in, and a loop that carries many arrays
+  compiles to less code.
 
 ## 0.2.270
 

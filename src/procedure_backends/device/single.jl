@@ -70,7 +70,7 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
     end
 end
 @inline _result(results::NamedTuple{<:Any,<:Tuple{Any}}) = _value(first(results))
-@inline _result(results::NamedTuple) = map(_value, results)
+@inline _result(results::NamedTuple) = _value(results)
 @inline _value(r::OwnResult) = r.value
 @inline _value(r::Several) = _entries((_, y) -> _value(y), nothing, r)
 
@@ -91,7 +91,7 @@ end
     GC.@preserve own begin
         counters = OwnCounters{false}(Ptr{Int}(pointer_from_objref(own)), M + 1)
         arena = Arena(m.buffers, counters, 1, OneSlot(), m.shadows)
-        number = _run_slot!(m.f, m.callees, arena, values(m.results), map(_whole, inputs))
+        number = _run_slot!(m.f, m.callees, arena, values(m.results), _whole(inputs))
         (number, status(arena))
     end
 end
@@ -129,4 +129,4 @@ end
 @inline _as_array(kept::OwnResult, x) = (_keep!(kept, x); kept.value)
 @inline _stored_in(arena, x) = x
 @inline _stored_in(arena, x::AbstractArray{T}) where {T} = store_all!(allocate(arena, T, size(x)), x)
-@inline _stored_in(arena, x::Union{Tuple,NamedTuple}) = map(y -> _stored_in(arena, y), x)
+@inline _stored_in(arena, x::Several) = _entries(_stored_in, arena, x)
