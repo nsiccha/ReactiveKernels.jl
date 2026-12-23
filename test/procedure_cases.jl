@@ -236,7 +236,10 @@ struct Derived
     procedure::Procedure
     arguments::Vector{Tuple}
     expected::Vector{Any}
+    # The call it was last cut at.
+    cut::Union{Nothing,Symbol}
 end
+Derived(procedure, arguments, expected) = Derived(procedure, arguments, expected, nothing)
 
 # A result that the reference holds as reserved and never written may be
 # anything on a target.
@@ -272,9 +275,13 @@ end
 
 function transformed(::Val{:cut}, d::Derived)
     out, refused = Derived[], 0
+    # A second cut has a phase of its own beside the first one's. Two calls are cut
+    # in one order only.
+    phase = d.cut === nothing ? :phase : :second_phase
     for callee in externals(d.procedure)
+        d.cut === nothing || callee.name > d.cut || continue
         c = try
-            cut_at(d.procedure, callee.name)
+            cut_at(d.procedure, callee.name; phase)
         catch e
             e isa ProcedureError || rethrow()
             refused += 1
@@ -294,7 +301,7 @@ function transformed(::Val{:cut}, d::Derived)
             run_cut(enter, c, CASE_FUNCTIONS[callee.name], arguments...) == expected ||
                 error("`$(c.procedure.name)` driven to its end gives other results")
         end
-        push!(out, Derived(c.procedure, entries, returned))
+        push!(out, Derived(c.procedure, entries, returned, callee.name))
     end
     out, refused
 end
@@ -326,12 +333,15 @@ end
     TRANSFORM_ORDERS
 
 The orders of transforms that the table of every target has a row for. The
-one order that is meant is cut, then together, then batched, then in place; the
-last rows are orders that are refused wherever they would matter.
+one order that is meant is cut, then together, then batched, then in place. Two
+cuts stand for a method that is cut at one call and later at another; one
+`cut_at` with both names does it at once. The last rows are orders that are
+refused wherever they would matter.
 """
-const TRANSFORM_ORDERS = [Symbol[], [:in_place], [:cut], [:cut, :in_place], [:batched], [:batched, :in_place],
+const TRANSFORM_ORDERS = [Symbol[], [:in_place], [:cut], [:cut, :in_place], [:cut, :cut], [:batched], [:batched, :in_place],
     [:cut, :batched], [:cut, :batched, :in_place], [:together], [:together, :in_place], [:cut, :together, :in_place],
     [:together, :batched, :in_place], [:cut, :together, :batched, :in_place],
+    [:cut, :cut, :together, :batched, :in_place],
     [:in_place, :cut], [:in_place, :together], [:in_place, :batched], [:batched, :cut]]
 
 """
