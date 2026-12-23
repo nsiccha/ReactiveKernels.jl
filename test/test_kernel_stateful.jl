@@ -368,7 +368,7 @@ end
     end
 
     @testset "(7) methodless expansion identity (normalized macroexpand)" begin
-        # The methodless macro path is `esc(Expr(:(=), name, _kernel_expand(...)))`,
+        # The methodless macro path is `esc(Expr(:(=), name, _kernel_expand(...; authored_order = true)))`,
         # unchanged by the stateful routing guard. Compare the macro's expansion to
         # the stateless helper's output built from the SAME parsed definition parts,
         # with line numbers stripped and per-expansion gensym counters normalized.
@@ -385,7 +385,7 @@ end
             y = f(x)
         end
         nm, inp, sig, posn, rawsig, blk = RKS._kernel_definition_parts(def)
-        ref = Expr(:(=), nm, RKS._kernel_expand(blk, inp, sig, @__MODULE__))
+        ref = Expr(:(=), nm, RKS._kernel_expand(blk, inp, sig, @__MODULE__; authored_order = true))
         @test norm(actual) == norm(ref)
         # and no stateful codegen leaked into the methodless expansion
         @test !occursin("_StatefulKernelSkeleton", string(actual))
