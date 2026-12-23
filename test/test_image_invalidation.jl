@@ -121,9 +121,13 @@ count_drops([
 ])
 """
 
-# DataStructures still drops a part of the code that prints JAX. These two of its
-# methods reach it through calls whose argument types inference cannot know.
-const _KNOWN_DROPS = ("JAX, DataStructures IteratorSize", "JAX, DataStructures keys")
+# Methods of JSON and DataStructures that still drop a part of the code that prints
+# JAX or C++. They reach it through calls whose argument types inference cannot
+# know. `IteratorSize` and `keys` reach both printers, the others that of C++. A
+# definition before it in the list may have dropped the same code already, so a
+# count of zero is no proof that a method of this list is harmless.
+const _KNOWN_DROPS = ("texts, DataStructures IteratorSize", "texts, DataStructures keys",
+    "texts, JSON append!", "texts, JSON lastindex", "texts, DataStructures resize!")
 
 # This reads the Julia 1.10 log of dropped method instances, as
 # `test_symbol_invalidation.jl` does.
@@ -143,7 +147,8 @@ if VERSION < v"1.11-"
     @test get(counts, "control", 0) > 0
     for (name, n) in counts
         name == "control" && continue
-        if name in _KNOWN_DROPS
+        if name in _KNOWN_DROPS && n > 0
+            println("dropped by ", name, ": ", n)
             @test_broken (name, n) == (name, 0)
         else
             @test (name, n) == (name, 0)

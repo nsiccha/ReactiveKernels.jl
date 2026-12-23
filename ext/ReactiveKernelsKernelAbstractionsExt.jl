@@ -6,7 +6,7 @@ module ReactiveKernelsKernelAbstractionsExt
 using KernelAbstractions
 using KernelAbstractions: Adapt, synchronize
 using ReactiveKernels.ProceduresDevice
-import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, Shared, launch!
+import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, launch!
 using ReactiveKernels: _DeviceKernel
 using ReactiveKernels.Procedures: MappedFunction
 
@@ -14,6 +14,8 @@ Adapt.adapt_structure(to, c::DeviceGradient) = DeviceGradient(Adapt.adapt(to, c.
 Adapt.adapt_structure(to, k::_DeviceKernel) = _DeviceKernel(k.native, Adapt.adapt(to, k.constants), k.callables)
 Adapt.adapt_structure(to, m::MappedFunction) = MappedFunction(Adapt.adapt(to, m.f), m.mapped)
 Adapt.adapt_structure(to, s::Shared) = Shared(Adapt.adapt(to, s.array))
+Adapt.adapt_structure(to, l::FlatLists) = FlatLists(Adapt.adapt(to, l.entries), Adapt.adapt(to, l.ends))
+Adapt.adapt_structure(to, l::SlotLists) = SlotLists(Adapt.adapt(to, l.lists), Adapt.adapt(to, l.before), Adapt.adapt(to, l.count))
 Adapt.adapt_structure(to, b::Both) = Both(b.kept, Adapt.adapt(to, b.array))
 
 @kernel function over_slots!(numbers, run, f, callees, buffers, shadows, results, inputs, slots, taken)

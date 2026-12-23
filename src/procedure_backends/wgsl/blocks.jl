@@ -229,8 +229,11 @@ end
 # The two words of a number, which may be one of 32 bits with its sign.
 _words_of(@nospecialize(T), x::Wide) = (x.high, x.low)
 _words_of(@nospecialize(T), x::Integer) = (((x % Int64) >> 32) % UInt32, x % UInt32)
-_words_of(@nospecialize(T), x) =
-    T === Int64 ? (_op(:bits, :u32, _op(:ashr_int, x, UInt32(31))), _op(:bits, :u32, x)) : (UInt32(0), x)
+function _words_of(@nospecialize(T), x)
+    T === Int64 || _refuse("a key of the type `", T, "`: the shader has 32 of its 64 bits, and `x % UInt64` of a number below 0 has more. ",
+        "Give the key of a draw as an `Int`")
+    (_op(:bits, :u32, _op(:ashr_int, x, UInt32(31))), _op(:bits, :u32, x))
+end
 function _two_words!(item, block, @nospecialize(T), x)
     word(w) = w isa Expr ? (name = _fresh!(item, :w, :u32); push!(block.code, Assign(name, w)); name) : w
     Wide(T, map(word, _words_of(T, x))...)
@@ -374,6 +377,7 @@ _callable_name(@nospecialize(f)) = Base.issingletontype(f) && f <: Function ? f.
 # A type of the device form as the author of a kernel knows it.
 _julia_type(@nospecialize(T)) = T
 _julia_type(::Type{<:ProceduresDevice.DeviceArray{T,N}}) where {T,N} = Array{T,N}
+_julia_type(::Type{<:ProceduresDevice.ArrayList{V}}) where {V} = Vector{Vector{eltype(V)}}
 function _julia_type(::Type{S}) where {S<:Union{Tuple,NamedTuple}}
     isconcretetype(S) || return S
     parts = Tuple{map(_julia_type, fieldtypes(S))...}

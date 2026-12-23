@@ -55,6 +55,8 @@ end
 # whose number only a run tells, and those of entries that the arena has no room for.
 @inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, eltype(g.iter)), g)
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
+    _makes_list(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} &&
+        return _collected_list(arena, _vectors_of(T), g)
     _holds(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape} || return collect(T, g)
     out = allocate(arena, T, _dims_of(Base.IteratorSize(g.iter), g.iter))
     status(arena) == 0 || return out
@@ -84,7 +86,8 @@ end
     for x in g.iter
         (j += 1) == 1 && continue
         top = mark(arena)
-        _stack!(out, _column(arena, g.f(x)), j)
+        column = _column(arena, g.f(x))
+        size(column) == size(one) ? _stack!(out, column, j) : fail!(arena, WRONG_SHAPE)
         compact(arena, top, ())
     end
     out
@@ -93,8 +96,19 @@ end
 @inline _column(arena, r::NTuple{N,T}) where {N,T<:Number} = _made_of(arena, T, (N,), r)
 _column_type(::Type{T}) where {T} = T
 _column_type(::Type{<:NTuple{N,T}}) where {N,T<:Number} = Vector{T}
-@generated _stacks(::Arena{B}, ::Type{T}) where {B,T} = (T <: Union{Number,DeviceArray{<:Number}} || T <: NTuple{<:Any,Number}) &&
-    isconcretetype(T) && any(V -> eltype(V) === (T <: Tuple ? fieldtype(T, 1) : eltype(T)), B.parameters)
+# A tuple of different types makes a matrix of abstract numbers in Julia, which has no place here.
+@generated function _stacks(::Arena{B}, ::Type{T}) where {B,T}
+    isconcretetype(T) || return false
+    entry = T <: Union{Number,DeviceArray{<:Number}} ? eltype(T) :
+        T <: Tuple{Number,Vararg{Number}} && allequal(fieldtypes(T)) ? fieldtype(T, 1) : return false
+    any(V -> eltype(V) === entry, B.parameters)
+end
+# Whether values of type `T`, which may be a union, are the arena's vectors of numbers
+# of one type that it has room for, and that type.
+@generated _makes_list(::Arena{B}, ::Type{T}) where {B,T} = T !== Union{} &&
+    all(V -> isconcretetype(V) && V <: DeviceVector{<:Number}, Base.uniontypes(T)) &&
+    length(unique(map(eltype, Base.uniontypes(T)))) == 1 && any(b -> eltype(b) === eltype(first(Base.uniontypes(T))), B.parameters)
+@generated _vectors_of(::Type{T}) where {T} = eltype(first(Base.uniontypes(T)))
 @inline _dims_of(::Base.HasShape, iter) = size(iter)
 @inline _dims_of(::Base.IteratorSize, iter) = (length(iter),)
 

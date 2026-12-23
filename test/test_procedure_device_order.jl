@@ -16,14 +16,14 @@ plain(x::AbstractArray) = collect(x)
 plain(x) = x
 
 # `f` of arrays in one slot's storage, against `f` of Julia's own.
-function agrees(f, inputs...; exact = true)
+function agrees(f, inputs...; exact = true, allocates = false)
     numbers = zeros(Int, 16)
     arena = D.Arena((zeros(2000), zeros(Int, 600), zeros(Bool, 10)), D.OwnCounters{false}(pointer(numbers), 4), 1, 1)
     GC.@preserve numbers begin
         given = map(x -> x isa AbstractArray ? D.store_all!(D.allocate(arena, eltype(x), size(x)), x) : x, inputs)
         found, expected = plain(f(given...)), f(inputs...)
         bytes_of(f, given)
-        status(arena) == 0 && bytes_of(f, given) == 0 &&
+        status(arena) == 0 && (allocates || bytes_of(f, given) == 0) &&
             (isequal(found, expected) || !exact && all(isapprox.(found, expected; rtol = 1e-14)))
     end
 end
@@ -44,8 +44,11 @@ end
             @test agrees(f, x)
         end
         @test agrees(sort, round.(Int, 2 .* x))
+        @test agrees(x -> sort(x; alg = QuickSort), x) && agrees(x -> sortperm(x; alg = MergeSort), x)
     end
-    @test agrees(sort, [0.0, NaN, -0.0, 1.0, -Inf, NaN, 0.0, -0.0])
+    for f in (sort, x -> sort(x; rev = true), sortperm, x -> sortperm(x; rev = true))
+        @test agrees(f, [0.0, NaN, -0.0, 1.0, -Inf, NaN, 0.0, -0.0])
+    end
     # The second array is given back: only the result takes storage.
     numbers = zeros(Int, 16)
     arena = D.Arena((zeros(24), zeros(Int, 1), zeros(Bool, 1)), D.OwnCounters{false}(pointer(numbers), 4), 1, 1)
@@ -70,6 +73,10 @@ end
     end
     @test agrees(median, [3.0 1.0; 2.0 7.0])
     @test agrees(median, [1.0, NaN, 0.0])
+    # Along a dimension it is still Statistics' own, which allocates.
+    @test agrees(x -> median(x; dims = 1), [3.0 1.0; 2.0 7.0]; allocates = true)
+    # In an order that is the author's word, a NaN can stand anywhere.
+    @test status_of(x -> quantile(x, 0.5; sorted = true), [NaN, 1.0, 2.0]) == D.UNORDERED
     @test status_of(x -> quantile(x, 0.5), [1.0, NaN, 0.0]) == D.UNORDERED
     @test status_of(x -> quantile(x, 1.5), [1.0, 0.0]) == D.OUT_OF_RANGE
     @test status_of(x -> quantile(x, 0.5), Float64[]) == status_of(median, Float64[]) == D.EMPTY
@@ -90,13 +97,26 @@ triangular(::Type{T}, q, a, b, x) where {T} = agrees((q, x) -> T(q) * x, q, x; e
     @test agrees((a, b) -> a * view(b, :, 2), a, b; exact = false)
     @test agrees((a, b) -> a * b, zeros(2, 0), zeros(0, 3))
     @test status_of(*, a, a) == D.WRONG_SHAPE
+    # A whole-number matrix with one of floats, and the conjugates of an adjoint.
+    @test agrees((a, k) -> a * k, a, [1 2; 3 4; 5 6]; exact = false) && agrees((k, x) -> LowerTriangular(k) * x, [1 2 3; 3 4 5; 5 6 7], x; exact = false)
+    numbers = zeros(Int, 16)
+    arena = D.Arena((zeros(ComplexF64, 60),), D.OwnCounters{false}(pointer(numbers), 2), 1, 1)
+    GC.@preserve numbers begin
+        c, d = [complex(i, j) for i in 1.0:2, j in 1.0:3], [complex(j, -i) for i in 1.0:2, j in 1.0:2]
+        held = map(x -> D.store_all!(D.allocate(arena, ComplexF64, size(x)), x), (c, d))
+        @test held[1]' * held[2] == c' * d && transpose(held[1]) * held[2] == transpose(c) * d &&
+            LowerTriangular(held[2]') * held[1] == LowerTriangular(d') * c && status(arena) == 0
+    end
 end
 
 @kernel chosen(x::Float64, k::Int) = begin
     # Of more than three functions Julia does not infer the result.
     y::Float64 = (sin, cos, exp, abs, v -> v / 3)[k](x)
     z = sum([(+, *)[1 + isodd(i)](x, i) for i in 1:4])
-    last_one = (sin, cos)[end](x) + (sin, cos)[end - 1](x)
+    last_one = (sin, cos)[end](x) + (sin, cos)[end - 1](x) + (sin, cos)[k > 1 ? end : 1](x) + (sin, cos)[2](x)
+    of_block = (sum, prod)[isodd(k) ? 1 : 2]((x, 2.0)) do v
+        v + 1
+    end
 end
 @kernel summary(x::Vector{Float64}, L::Matrix{Float64}) = begin
     spread = quantile(x, (0.05, 0.5, 0.95))
@@ -106,13 +126,27 @@ end
     rows = stack(x .* k for k in 1:3)
     singles = stack(sum(product[:, j]) for j in 1:3)
 end
+# The author's own function of that name, and columns of different sizes or types.
+module OwnStack
+    using ReactiveKernels
+    stack(xs) = 2 * sum(xs)
+    @kernel own(n::Int) = begin
+        y = stack(1.0 * i for i in 1:n)
+    end
+end
+@kernel uneven(n::Int) = begin
+    y = stack(ones(i) for i in 1:n)
+end
+@kernel mixed(n::Int) = begin
+    y = 10 * size(stack((i, 0.5) for i in 1:n), 1) + n
+end
 @kernel nothing_stacked(n::Int) = begin
     y = stack((1.0 * i, 2.0) for i in 1:n)
 end
 @testset "in a method that allocates nothing" begin
     method(name, kernel, given, want) = Procedure(name; inputs = [Symbol(:x, k) => typeof(x) for (k, x) in enumerate(given)], outputs = want,
         body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(kernel; want), Tuple(Symbol(:x, k) for k in eachindex(given)))])
-    held, native = prepare_nonallocating(method(:chosen, chosen, (1.0, 1), (:y, :z, :last_one))), prepare(chosen; want = (:y, :z, :last_one))
+    held, native = prepare_nonallocating(method(:chosen, chosen, (1.0, 1), (:y, :z, :last_one, :of_block))), prepare(chosen; want = (:y, :z, :last_one, :of_block))
     for k in 1:5
         @test all(isapprox.(Tuple(held(-0.7, k)), native(-0.7, k); rtol = 1e-14))
         bytes_of(held, (-0.7, k))
@@ -120,12 +154,18 @@ end
     end
     @test_throws Exception held(-0.7, 6)
     given, want = ([3.0, -1.0, 2.0, 0.5, 7.0, 1.0], [1.0 9.0; 0.5 2.0]), (:spread, :moved, :product, :bands, :rows, :singles)
-    held = prepare_nonallocating(method(:summary, summary, given, want))
+    p = method(:summary, summary, given, want)
+    bound, needed = Dict(storage_bound(p, given...)), Dict(storage_needed(p, given...))
+    @test all(bound[T] >= needed[T] > 0 for T in (Float64,))
+    held = prepare_nonallocating(p)
     @test all(isapprox.(collect.(Tuple(held(given...))), collect.(prepare(summary; want)(given...))))
     bytes_of(held, given)
     @test bytes_of(held, given) == 0
     held = prepare_nonallocating(method(:nothing_stacked, nothing_stacked, (2,), (:y,)))
     @test held(3) == [1.0 2.0 3.0; 2.0 2.0 2.0]
-    @test_throws Exception held(0)
+    @test_throws "the call of `y` failed" held(0)
+    @test prepare_nonallocating(method(:own, OwnStack.own, (2,), (:y,)))(3) == 12.0
+    @test prepare_nonallocating(method(:mixed, mixed, (2,), (:y,)))(3) == 23
+    @test_throws "the call of `y` failed" prepare_nonallocating(method(:uneven, uneven, (2,), (:y,)))(3)
 end
 end

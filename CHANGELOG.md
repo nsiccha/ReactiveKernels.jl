@@ -22,8 +22,43 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## Unreleased
+## 0.2.286
 
+- `wgsl_source` and the device form take lists of vectors of different lengths,
+  `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
+  an array of arrays. A kernel can also make such a list with a comprehension and join
+  it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
+  method with such a kernel without allocation after the first call.
+  `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- `wgsl_source` names an input whose type a shader cannot take, in a
+  `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
+- The JavaScript module of `wgsl_source` suits a page that runs the same shader
+  again and again. `runner.keep(inputs)` names the inputs that stay on the device,
+  so a later run sends only what has changed. `run` takes three more options:
+  `results` names the results to read back, `signal` stops a run that a newer one
+  replaces, and `milliseconds` is about how long the device computes without a pause.
+  The runner keeps its buffers for the next run; `runner.release()` gives the
+  device's memory back.
+- A long run goes in portions of about 50 ms, so that no browser stops the shader and
+  the display goes on. Before, everything that fitted into one buffer ran at once.
+- Fixed: the module of a kernel with an input that is also a result, as with
+  `want = (:z, :x)` for an input `x`, gave wrong numbers and no failure.
+- `run` says when the device is lost, in an error named `DeviceLostError`.
+- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 7.7 ms
+  instead of 11.1 ms, and 3.0 ms when only the dose is sent and two numbers per
+  subject are read back.
+  Callers of `run` need no change.
+- A WebGPU shader takes random draws: `random_uniform`, `random_normal`,
+  `random_gamma`, `random_index`, `random_bool` and those that draw several give
+  Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
+  of a draw.
+- The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
+  `sortperm`, `median` and `quantile`, products of matrices, also with
+  `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
+  chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
+  simulate a whole population and give percentiles across its subjects.
+- `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
+  printed a shader in which every item failed.
 - `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
   a plate in a plate, one over two axes, and one that reads what another has made.
   Before, a plate printed only where its cells went into a sum.

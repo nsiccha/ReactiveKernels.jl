@@ -25,6 +25,7 @@ include("simplify.jl")
 include("structure.jl")
 include("print.jl")
 include("source.jl")
+include("lists.jl")
 include("refusals.jl")
 
 end

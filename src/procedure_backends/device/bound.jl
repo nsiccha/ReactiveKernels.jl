@@ -135,6 +135,8 @@ function _other(x::ArenaArray, l::_Look)
     foreach(i -> out[i] = _other(x[i], l), eachindex(x))
     out
 end
+# The lengths of a list's vectors are sizes, and stay.
+_other(x::ArrayList, l::_Look) = ArrayList(_other(x.entries, l), x.ends, x.before, length(x))
 _other(x::SharedArray, l::_Look) = _changes(l, eltype(x)) ? SharedArray(x.arena, map(y -> _other(y, l), Array(x.array))) : x
 _other(x::Several, l::_Look) = map(y -> _other(y, l), x)
 _sizes(x) = map(a -> _reserved(a) ? nothing : size(a), _arrays_in(x))
@@ -227,6 +229,7 @@ _in_range(w::_Walk, s, array, index) = (n = size(array, s.dimension);
     n > 0 ? clamp(Int(index) + 1 - s.origin, 1, n) : _no_bound(w, _step_name(s), " finds no entries on a path that the examples do not take"))
 function _walk!(w::_Walk, at::_Point, s::ReadSlice, facts)
     a, k = at.held[s.array], at.held[s.index]
+    a.value isa ArrayList && _no_bound(w, "the vectors of `", s.array, "` can have different lengths")
     position = _in_range(w, s, a.value, k.value)
     _makes!(() -> ndims(a.value) == 1 ? a.value[position] : read_slice(a.value, position, Val(s.dimension)), w, at, s, s.destination, [a])
 end
