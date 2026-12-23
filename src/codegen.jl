@@ -3130,10 +3130,10 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
     # every other cell keeps its codegen-time invariant grouping.
     any(q -> q.op isa _AuthoredPlateOp, inner.recipes) || return nothing
     all_types = arguments !== nothing && length(arguments) == length(inner.have) ?
-        Tuple(arguments) :
-        Tuple(_plate_contract_argument_type(valtype(v), pos in atomic)
-              for (pos, v) in enumerate(callvalues))
-    shared_types = Tuple(
+        _tuple(arguments) :
+        _tuple(_plate_contract_argument_type(valtype(v), pos in atomic)
+               for (pos, v) in enumerate(callvalues))
+    shared_types = _tuple(
         (pos in atomic || valtype(callvalues[pos]) <: Number) ? all_types[pos] : nothing
         for pos in eachindex(inner.have))
     split = _split_plate_invariants(inner, shared_types; all_types, proven,

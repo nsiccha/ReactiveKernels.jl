@@ -269,9 +269,10 @@ function _pr_expand_stable_helper(f, argexprs, ctx::_PRCtx)
         return nothing
     types = Any[_pr_operand_type(a, ctx) for a in argexprs]
     match = Base._which(Tuple{typeof(f),types...})
-    cis = Base.code_lowered(f, Tuple{types...})
+    # Base's `code_lowered` maps over methods it cannot type.
+    cis = _runtime_call(Base.code_lowered, f, Tuple{types...})::Vector
     length(cis) == 1 || return nothing
-    ci = only(cis)
+    ci = only(cis)::Core.CodeInfo
     block = Any[]
     slots = Dict{Int,Any}(1 => f)
     for (i, a) in enumerate(argexprs)
@@ -439,9 +440,9 @@ function _pr_resolve_heads(ex)
         else
             head
         end
-        return Expr(:call, newhead, map(_pr_resolve_heads, ex.args[2:end])...)
+        return Expr(:call, newhead, Any[_pr_resolve_heads(a) for a in @view ex.args[2:end]]...)
     elseif ex isa Expr
-        return Expr(ex.head, map(_pr_resolve_heads, ex.args)...)
+        return Expr(ex.head, Any[_pr_resolve_heads(a) for a in ex.args]...)
     end
     ex
 end
@@ -2868,7 +2869,7 @@ function _pr_quotient_bounds!(q, stmts, st, external, invariant)
             _pr_is_read(s, st) && return (1, 0, 0)
             s.f === identity && length(s.args) == 1 && return bound(only(s.args))
             if s.f in (+, -) && length(s.args) in (1, 2)
-                parts = map(bound, s.args)
+                parts = NTuple{3,Int}[bound(a) for a in s.args]
                 return (maximum(p -> p[1], parts), maximum(p -> p[2], parts),
                         maximum(p -> p[3], parts) + 53)
             end
@@ -3095,7 +3096,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             c = s.cond
             if c isa Symbol && c in invariant && haskey(defs, c)
                 d = defs[c]
-                key = (d.fref, Tuple(_pr_outer_atom(a, aliases, cellvars) for a in d.args))
+                key = (d.fref, _tuple(_pr_outer_atom(a, aliases, cellvars) for a in d.args))
                 any(isnothing, key[2]) || push!(get!(conds, key, Symbol[]), c)
             end
             collect_conds(s.then_stmts); collect_conds(s.else_stmts)

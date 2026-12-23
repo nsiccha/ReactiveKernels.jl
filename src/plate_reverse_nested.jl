@@ -250,7 +250,7 @@ end
 @inline _pr_broadcast_type(::Val{T}) where {T} = T
 
 function _pr_expand_group_reads(ast, positions)
-    params = ast.args[1].args
+    params = ast.args[1].args::Vector{Any}
     shifts = Dict(params[i] => gensym(:broadcast_shift) for i in positions)
     scales = Dict(params[i] => gensym(:broadcast_scale) for i in positions)
     original_types = Dict(params[i] => gensym(:broadcast_type) for i in positions)
@@ -284,7 +284,10 @@ function _pr_expand_group_reads(ast, positions)
         end
         Expr(ex.head, map(expand, ex.args)...)
     end
-    scalars = [[shifts[params[i]] for i in positions]; [scales[params[i]] for i in positions]]
+    scalars = Symbol[shifts[params[i]] for i in positions]
+    for i in positions
+        push!(scalars, scales[params[i]])
+    end
     types = [original_types[params[i]] for i in positions]
     Expr(:function, Expr(:tuple, params..., types..., scalars...), expand(ast.args[2])), scalars
 end

@@ -4418,7 +4418,8 @@ function _traceable_arguments(source, args, group)
     values = collect(args)
     (vararg ? length(values) >= fixed : length(values) == fixed) || return nothing
     vararg || return values
-    vcat(values[1:fixed], [group(values[fixed+1:end])])
+    bound = Any[values[i] for i in 1:fixed]
+    push!(bound, group(values[fixed+1:end]))
 end
 
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
