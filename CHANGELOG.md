@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.275
+## 0.2.276
 
 - **Breaking:** `merge` and `compose` refuse two different computations of one
   name. If `model` computes `y = exp(x)` and `mine` computes `y = 1 + x`,
@@ -38,7 +38,7 @@ are recorded in the git history only.
   same keyword. An equal computation under another name, and what a called
   kernel derives from its own result, keep their values.
 
-## 0.2.274
+## 0.2.275
 
 - `jax_source`: `floor`, `ceil`, `round` and `trunc` to an integer type raise
   an `InexactError` where the rounded value does not fit the type, as in Julia
@@ -57,7 +57,7 @@ are recorded in the git history only.
   an index check took 480 us and take 60. The error is still the one Julia
   throws. `while` loops and scans still report at each step.
 
-## 0.2.273
+## 0.2.274
 
 - **Breaking:** a method of a kernel object returns the value for its own
   arguments, whatever the other methods call. Before, all calls of one method,
@@ -77,6 +77,22 @@ are recorded in the git history only.
   `Float32`; the type was ignored before. A value that does not fit throws an
   `InexactError`. Drop the return type of an inverse that relied on it being
   ignored.
+
+## 0.2.273
+
+- `flatppl_source` accepts a `NamedTuple`, a tuple, an immutable struct and a
+  vector of structs as an input, also nested and with integer fields. Before,
+  it refused them, and `jax_source` did not. The program holds the value as a
+  record, so the kernel reads `table.x` as `port1.x`. A call with a record runs
+  the method that Julia selects for the original type.
+- New: `ReactiveKernels._flatppl_input(x)`. A package adds a method for its own
+  type to give the form that a FlatPPL program reads, such as a `NamedTuple` of
+  plain arrays.
+- `flatppl_source` translates dotted calls in an ordinary Julia helper, such as
+  `f(x, b) = sum(b .* x)`. Before, only a kernel or an `@traceable` helper could
+  use them.
+- Documentation: `register_source_provider!` also gives `flatppl_source` a
+  kernel to translate in place of a package function.
 
 ## 0.2.272
 

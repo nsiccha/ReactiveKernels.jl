@@ -96,6 +96,7 @@ const _MATRIX_CORE_TESTS = (
     "test_runtime_helpers.jl",
     "test_runtime_helper_exports.jl",
     "test_flatppl_source.jl",
+    "test_flatppl_records.jl",
     "test_nested_helper_inference.jl",
     "test_julia_syntax_bindings.jl",
     "test_symbol_invalidation.jl",
