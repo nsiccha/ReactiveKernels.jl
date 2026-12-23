@@ -71,10 +71,11 @@ are recorded in the git history only.
   `v = view(a, :, 1); v .= x`, `v = r.field; v[1] = x`,
   `v = view(r.field, :, k); v .= x`, `for r in rows; r .*= 2; end`. Before, only
   the name that was written had the new values. A loop over `a` that writes into
-  `a` takes each entry as the passes before left it. Four forms still keep the
+  `a` takes each entry as the passes before left it. Five forms still keep the
   old values under the other name: one array given to a function for two
-  arguments, the array a local function returns, and a loop over `zip(a, b)` or
-  `pairs(a)` that writes into `a`.
+  arguments, the array a local function returns, a loop over `zip(a, b)` or
+  `pairs(a)` that writes into `a`, and `map` with a function that writes into
+  the rows of a list that holds one array twice.
 - **Breaking:** in `jax_source`, reading the other name after such a store is an
   error where the names may share an array but need not, as after
   `b = flag ? a : c`, or where the store has no spelling through the other name:
