@@ -130,6 +130,93 @@ function converted_history_julia(x)
     Float64(Float32(ys[4]))
 end
 
+# A method's declared return type converts its result, as a Julia method's does:
+# where the result is a value of the object, an expression, or another method's,
+# and where the call stands in a statement, a branch, a plate cell or a scan step.
+@kernel counter(n::Int64) = begin
+    total = n + 1
+    state()::Float64 = total
+    root()::Float64 = total * 1
+    chained()::Float64 = root()
+    whole(x::Float64)::Int64 = 2x
+end
+function counter_julia(n)
+    state()::Float64 = n + 1
+    whole(x)::Int64 = 2x
+    (; state, whole)
+end
+@kernel method_state(n::Int64) = begin
+    y = counter(n).state()
+    z = y * y
+    return z
+end
+@kernel method_expression(n::Int64) = begin
+    y = counter(n).root()
+    z = y * y
+    return z
+end
+@kernel method_chained(n::Int64) = begin
+    y = counter(n).chained()
+    z = y * y
+    return z
+end
+method_state_julia(n) = (y = counter_julia(n).state(); y * y)
+@kernel method_whole(x::Float64) = begin
+    y = counter(1).whole(x)
+    z = y / 2
+    return z
+end
+method_whole_julia(x) = counter_julia(1).whole(x) / 2
+@kernel method_branch(n::Int64) = begin
+    y = n > 0 ? counter(n).state() : 0.0
+    z = y * y
+    return z
+end
+@kernel method_cell(n::Vector{Int64}) = begin
+    cells = plate(n) do k
+        a = counter(k).state()
+        a * a
+    end
+    z = sum(cells)
+    return z
+end
+method_cell_julia(n) = sum(map(method_state_julia, n))
+@kernel method_step(n::Vector{Int64}) = begin
+    out = scan(n; init = 0.0) do carry, k
+        a = counter(k).state()
+        next = carry + a * a
+        (next, next)
+    end
+    z = out[end]
+    return z
+end
+@kernel rounding(value::Float64, delta::Float64) = begin
+    moved::Float32 = value + delta
+    state()::Float64 = moved
+    single(x::Float64)::Float32 = x / 3
+end
+@kernel method_widened(a::Float64, b::Float64) = begin
+    y = rounding(a, b).state()
+    z = 3y
+    return z
+end
+method_widened_julia(a, b) = (moved::Float32 = a + b; state()::Float64 = moved; 3 * state())
+@kernel method_rounded(a::Float64) = begin
+    y = rounding(a, a).single(a)
+    z = Float64(y)
+    return z
+end
+method_rounded_julia(a) = (single(x)::Float32 = x / 3; Float64(single(a)))
+@kernel method_rounded_step(x::Vector{Float64}) = begin
+    out = scan(x; init = 0.0) do carry, xi
+        next = 3 * rounding(carry^2, xi).state()
+        (next, next)
+    end
+    z = out[end]
+    return z
+end
+method_rounded_step_julia(x) = foldl((carry, xi) -> method_widened_julia(carry^2, xi), x; init = 0.0)
+
 const LARGE = 2^40 # `LARGE * LARGE` overflows an `Int64`
 const CASES = [
     (:scalar_local, scalar_local, scalar_local_julia, (; n = LARGE)),
@@ -143,6 +230,13 @@ const CASES = [
     (:composed_statements, composed_statements, composed_statements_stable,
      (; a = 1000.0, b = 0.5)),
     (:kept_statements, kept_statements, composed_statements_stable, (; a = 1000.0, b = 0.5)),
+    (:method_state, method_state, method_state_julia, (; n = LARGE)),
+    (:method_expression, method_expression, method_state_julia, (; n = LARGE)),
+    (:method_chained, method_chained, method_state_julia, (; n = LARGE)),
+    (:method_whole, method_whole, method_whole_julia, (; x = 2.5)),
+    (:method_branch, method_branch, method_state_julia, (; n = LARGE)),
+    (:method_cell, method_cell, method_cell_julia, (; n = [LARGE, 3])),
+    (:method_step, method_step, method_cell_julia, (; n = [LARGE, 3])),
 ]
 # `js_source` takes no `Float32`.
 const SINGLE_CASES = [
@@ -150,6 +244,9 @@ const SINGLE_CASES = [
     (:overflowed_statements, rounded_statements, rounded_statements_julia, (; a = 99.0, b = 1.0)),
     (:kept_single, kept_single, kept_single_stable, (; a = 100f0)),
     (:converted_history, converted_history, converted_history_julia, (; x = [0.1, 0.2, 0.3, 0.7, 1.1])),
+    (:method_widened, method_widened, method_widened_julia, (; a = 0.1, b = 0.2)),
+    (:method_rounded, method_rounded, method_rounded_julia, (; a = 0.1)),
+    (:method_rounded_step, method_rounded_step, method_rounded_step_julia, (; x = [0.1, 0.2, 0.3])),
 ]
 types(args) = map(typeof, args)
 
@@ -207,6 +304,8 @@ end
         end
         @test_throws InexactError prepare(integer_local; want = :z)(2.5)
         @test_throws InexactError prepare(converted_cells; want = :z)([1.25])
+        @test_throws InexactError prepare(method_whole; want = :z)(2.25)
+        @test prepare(counter.state)(2) === 3.0 && prepare(rounding.single)(0.0, 0.0, 1.0) === 1f0 / 3
         @test_throws InexactError prepare(integer_statements; want = :z)(1.0)
         @test prepare(integer_statements; want = :z)(0.0) === integer_statements_julia(0.0)
     end
@@ -224,6 +323,7 @@ end
             end
             @test evaluate(integer_local, (; x = 2.5)).error == "InexactError"
             @test evaluate(converted_cells, (; x = [1.25])).error == "InexactError"
+            @test evaluate(method_whole, (; x = 2.25)).error == "InexactError"
             @test evaluate(integer_statements, (; a = 1.0)).error == "InexactError"
         end
     end
@@ -240,6 +340,7 @@ end
             end
             @test_throws ErrorException evaluate(integer_local, (; x = 2.5))
             @test_throws ErrorException evaluate(converted_cells, (; x = [1.25]))
+            @test_throws ErrorException evaluate(method_whole, (; x = 2.25))
         else
             @test_skip "RK_JAX_PYTHON names no Python with jax"
         end
@@ -273,6 +374,7 @@ end
                     # Status 7: an inexact conversion.
                     @test first(portable_call(handle, :rules_integer_local, (2.5,), Float64)) == 7
                     @test first(portable_call(handle, :rules_converted_cells, ([1.25],), Int64)) == 7
+                    @test first(portable_call(handle, :rules_method_whole, (2.25,), Float64)) == 7
                 finally
                     Libdl.dlclose(handle)
                 end

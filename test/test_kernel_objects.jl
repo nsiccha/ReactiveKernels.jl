@@ -77,6 +77,15 @@ end
     return logdensity
 end
 
+@kernel plain_method() = begin
+    halved(x) = x / 2
+end
+
+@kernel typed_caller(x) = begin
+    result::Float64 = plain_method.halved(x)
+    return result
+end
+
 @kernel basis_methods(t) = begin
     basis_matrix()::Vector{Float64} = t
 end
@@ -253,23 +262,24 @@ end
         @test prepare(F.typed_data_owner)(data) == data
 
         # The endpoint's own values are named under the caller's result
-        # `logdensity`. The caller's typed assignment retains a conversion
-        # from the endpoint's `logpdf` to `logdensity`, so that result is a
-        # value of its own, named under `logdensity` too, as the endpoint's
-        # typed local `z` retains one from `standardized` (`logpdf__z`).
+        # `logdensity`, and its typed local `z` too (`logpdf__z`). `logpdf`
+        # returns a `Float64`, so its result is the caller's
+        # `logdensity::Float64`: one value, converted once.
         named_plan = plan(F.named_constructed_logpdf)
-        named_outputs = outputs_of(named_plan)
-        @test named_outputs == [Symbol("logdensity.standardized"),
-                                Symbol("logdensity.logpdf__z"),
-                                Symbol("logdensity.standard.logpdf"),
-                                Symbol("logdensity.logpdf"), :logdensity]
-        # Supplying the endpoint result directly must still perform the
-        # caller's Float64 assignment; graph type metadata is not a declaration.
-        endpoint_result = only(last(named_plan.recipes).inputs)
-        named_result = prepare(kernel_graph(F.named_constructed_logpdf);
-            have = (endpoint_result,), want = F.named_constructed_logpdf[:logdensity])
-        @test named_result(2) === 2.0
-        @test named_result(2.5f0) === 2.5
+        @test outputs_of(named_plan) == [Symbol("logdensity.standardized"),
+                                         Symbol("logdensity.logpdf__z"),
+                                         Symbol("logdensity.standard.logpdf"), :logpdf]
+        # A method without a return type leaves the conversion to the caller's
+        # typed assignment, also where its result is supplied directly; graph
+        # type metadata is not a declaration.
+        plain_plan = plan(F.typed_caller)
+        @test outputs_of(plain_plan) == [Symbol("result.halved"), :result]
+        endpoint_result = only(last(plain_plan.recipes).inputs)
+        plain_result = prepare(kernel_graph(F.typed_caller);
+            have = (endpoint_result,), want = F.typed_caller[:result])
+        @test plain_result(2) === 2.0
+        @test plain_result(2.5f0) === 2.5
+        @test prepare(F.typed_caller)(5f0) === 2.5
         @test length(plan(F.compatibility_factor_logpdf).recipes) == 1
         @test only(plan(F.compatibility_factor_logpdf).recipes).op isa PreparedKernel
         @test all(!(recipe.op isa PreparedKernel)
