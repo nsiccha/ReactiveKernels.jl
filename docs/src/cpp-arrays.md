@@ -19,8 +19,7 @@ unchanged. Every index is checked before anything is read: an integer index
 must lie in its axis even when the kept axis is empty, and an empty range may
 lie anywhere, so `v[5:4]` is empty and `v[0:1]` is a `BoundsError` (status 3).
 
-[Arrays with three axes](cpp-cubes.md) are read, written and broadcast by the same
-rules.
+[Arrays with three axes](cpp-cubes.md) follow these rules.
 
 Trailing axes have extent one, as in Julia: `v[:, j]` copies the vector when
 `j == 1`, and `v[i, j]` reads its `i`th element. A later scalar index other
