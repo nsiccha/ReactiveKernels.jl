@@ -141,7 +141,7 @@ print(Base.remove_linenums!(julia_function(descent)))
 
 ## One run in reused storage
 
-`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing, and one preparation takes arrays of every size.
+`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)

@@ -193,6 +193,10 @@ end
     y = f(x)
     z = y + x
 end
+const INVENTORY_OFFSET = 1.5
+@kernel inventory_arguments(f, x::Float64, h::Float64) = begin
+    y = f(x, x, 4h * x, 3; scale = h / 2, offset = INVENTORY_OFFSET)
+end
 """
 Core.eval(@__MODULE__, Meta.parseall(INVENTORY_SOURCE))
 
@@ -223,6 +227,13 @@ _body(entry) = entry.kind === :plate ? plate_body(entry.recipe) : scan_body(entr
         @test [v.name for v in named(:y).inputs] == [:f, :x]
         p = plan(inventory_calls)
         @test selected_recipe(p, port(inventory_calls, :y)) === named(:y)
+        @test call_arguments(named(:y)) == [port(inventory_calls, :x)]
+        @test_throws "reads a recipe that calls an input" call_arguments(named(:z))
+        given = call_arguments(only(filter(calls_input, kernel_graph(inventory_arguments).recipes)))
+        @test given[1] === port(inventory_arguments, :x) && given[2] === given[1] && given[4] === 3
+        @test Set(v.name for v in inputs(given[3])) == Set((:h, :x)) && prepare(given[3])(0.5, 2.0) == 4 * 0.5 * 2.0
+        @test first(given[5]) === :scale && prepare(last(given[5]))(0.5) == 0.25
+        @test first(given[6]) === :offset && prepare(last(given[6]))() == INVENTORY_OFFSET
         @test selected_recipe(p, port(inventory_calls, :x)) === nothing
         @test canon_id(g, port(inventory_calls, :y).id) isa ValueId
         @test [entry.recipe for entry in recipe_inventory(g)] == g.recipes

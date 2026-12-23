@@ -22,19 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.264
+## 0.2.266
 
 - `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in
   the structured form, as a WebGPU compute shader with the JavaScript module that
   runs it for many items at once. It is for simulation, without gradients, and
   computes with 32 bits. The guide "WebGPU shaders" shows both sides.
+- `KernelCallee(spec; prepared, results)` takes a kernel that was prepared
+  already, and the types of its results, so neither is worked out again.
+- `call_arguments(recipe)` gives what an equation passes to an input it calls,
+  as in `force = f(q, 2h)`: the values of the graph, and a kernel for each
+  computed argument. With `calls_input` a tool can put its own kernel there.
+- The first method of a process compiles less: its form, its printer and
+  `KernelCallee` are in the package image, and a kernel with other argument
+  names no longer compiles `extract` and `KernelCallee` again.
 - The device form of a method takes comprehensions: `prepare_device` and
   `prepare_nonallocating(procedure)` keep the storage of `[f(x) for x in xs]`,
   also inside a kernel that a step calls. Before, it was allocated on every
   call, which a GPU refuses.
-
-## 0.2.263
-
 - `prepare_nonallocating` keeps the storage of an `ad_value_and_gradient_kernel`
   that a program calls, also in a loop: the arrays of the sub-kernel, their
   shadows and the gradient. A warm call allocates nothing. The derivative is
@@ -49,9 +54,6 @@ are recorded in the git history only.
   ranges, `x[:, k] = v`.
 - A slice of an array with three or more axes, `x[:, j, k]`, no longer allocates
   32 bytes per call there.
-
-## 0.2.262
-
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
@@ -69,14 +71,17 @@ are recorded in the git history only.
   `v = view(a, :, 1); v .= x`, `v = r.field; v[1] = x`,
   `v = view(r.field, :, k); v .= x`, `for r in rows; r .*= 2; end`. Before, only
   the name that was written had the new values. A loop over `a` that writes into
-  `a` takes each entry as the passes before left it. Three forms are still not
-  seen: one array given to a function for two arguments, the array a local
-  function returns, and such a loop over `zip(a, b)`.
+  `a` takes each entry as the passes before left it. Four forms still keep the
+  old values under the other name: one array given to a function for two
+  arguments, the array a local function returns, and a loop over `zip(a, b)` or
+  `pairs(a)` that writes into `a`.
 - **Breaking:** in `jax_source`, reading the other name after such a store is an
   error where the names may share an array but need not, as after
   `b = flag ? a : c`, or where the store has no spelling through the other name:
-  a row that `zip` or `map` hands out, an array held in two places of a list, or
-  one that a local function wrote into. Some of these gave right values before:
+  a row that `zip` or `map` hands out, an array held in two places of a list or
+  a record, one that a local function wrote into, two views that a function
+  returns, or scratch that a function fills by `d[i] = d[i-1] + x[i]` and that
+  is read or handed on afterwards. Some of these gave right values before:
   read the name that was written, or write into a `copy`.
 - **Breaking:** `jax_source` refuses a kernel statement that writes into one of
   its inputs, `x .+= 1`, when a later statement reads `x`. It used the old
@@ -90,6 +95,46 @@ are recorded in the git history only.
   and `a .= x` could make `a` longer.
 - **Fixed, wrong results:** in `js_source`, `v = vec(m)` shares the entries of
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
+
+## 0.2.265
+
+- A sum of `normal(m, s).logpdf(y)` cells whose scale varies by row, such as
+  `sigma .* w`, binds its least-squares statistics again when a cell calls the
+  distribution in a branch, as in `s > 0 ? normal(m, s).logpdf(y) : -Inf`.
+  Since 0.2.261 such a binding ran every row on each call. Values were right.
+- Those statistics follow an assignment in a `let` to a name around it:
+  `c = 1.0; let; c = 2.0; end` leaves `c` at 2. The fitted sum used 1, and so
+  gave a wrong value.
+
+## 0.2.264
+
+- A typed local of a `scan` step fixes the element type of the result, as one
+  of an eager recipe or a plate cell does: `moved::Float64 = carry + x` over
+  integers gives a `Vector{Float64}`. The scan used the undeclared type before
+  and converted each output back to it. The whole result, `out[end]`, slices,
+  `include_init = true` and an empty sequence agree.
+- A plate that reads a scan and is only summed converts its cell's typed
+  locals. It ignored them when it ran in the scan's loop, so
+  `cell::Float32 = o / 3` summed unrounded `Float64` values.
+
+## 0.2.263
+
+- A scan of which only one output or a slice is read (`out[end]`, `last(out)`,
+  `out[k]`, `out[a:b]`) prepares when its step calls a child kernel, such as
+  the `logpdf` of a distribution object, or when the step or a cell of its
+  plate assigns a typed local. `prepare` threw "multiple type declarations"
+  for such steps before.
+
+## 0.2.262
+
+- The gradient of a `prepare_nonallocating` kernel no longer allocates for a
+  floating-point vector reshaped to a matrix beside another matrix, as in
+  `z .+ reshape(g.(x), 1, :)`, inside nested dotted calls, or as a factor of a
+  product, `z * reshape(g.(x), 1, :)`. Each such `reshape` cost 160 B per
+  reverse sweep on Julia 1.10: an array header and its shadow. The same holds
+  for `vec` of a matrix in such a dotted expression. `-`, `/`, `log`, `sqrt` and
+  other elementary functions count, not only `+`, `*` and `exp`
+  ([guide](docs/src/nonallocating.md)).
 
 ## 0.2.261
 

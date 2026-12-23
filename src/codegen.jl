@@ -1012,12 +1012,16 @@ function _authored_scan_step_types(step, input_types, offset; type_offset = noth
             return (nothing, nothing)
         T = _slot_type_expr(recipe, offset + i,
                             (types[canon_id(p.graph, v.id)] for v in recipe.inputs))
+        # The step's body assigns its typed locals, so each has its declared
+        # type here, as in `_body_types!`.
         if length(recipe.outputs) == 1
-            types[canon_id(p.graph, only(recipe.outputs).id)] = T
+            types[canon_id(p.graph, only(recipe.outputs).id)] =
+                _declared_body_type(true, recipe, only(recipe.outputs), T)
         else
             for (j, output) in enumerate(recipe.outputs)
-                types[canon_id(p.graph, output.id)] =
-                    Expr(:call, GlobalRef(Base, :fieldtype), T, j)
+                types[canon_id(p.graph, output.id)] = _declared_body_type(
+                    true, recipe, output,
+                    Expr(:call, GlobalRef(Base, :fieldtype), T, j))
             end
         end
     end
@@ -1567,8 +1571,14 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
             # it, so `output` holds it afterwards.
             peeled = Expr(:block, step_at(1).args...,
                 Expr(:for, :($slot = 2:$last_step), step_at(slot)))
+            # `peeled` and `flat` both hold a step outside a loop, and the arms
+            # of an `if` share one scope, so one of the two takes typed locals
+            # of its own.
+            final_step = step_at(last_step)
+            final_step = _rename_locals(final_step,
+                                        _typed_local_names!(Set{Symbol}(), final_step))
             flat = Expr(:block, Expr(:for, :($slot = 1:($last_step - 1)), step_at(slot)),
-                step_at(last_step).args...)
+                final_step.args...)
             push!(steps.args, Expr(:if, unpeeled, flat, peeled))
         end
         push!(steps.args, :($lhs = $convert_ref($element_type, $output)))
@@ -1622,6 +1632,26 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
               $xs isa $(Union{AbstractRange,Vector}))
     push!(body.args, Expr(:if, ready, demanded, ordinary))
     body
+end
+
+# `block` with fresh names for the locals `names`. Julia accepts one typed
+# declaration of a local per scope, so a second copy of statements that declare
+# typed locals (`_typed_local_names!`) needs names of its own there.
+_rename_locals(block, names) = isempty(names) ? block :
+    _rewrite_embedded(block, Dict{Symbol,Any}(name => gensym(name) for name in names), 0)
+# The typed locals `node` declares in the scope that holds it. A loop body or
+# any other scope inside `node` keeps its declarations to itself.
+function _typed_local_names!(found::Set{Symbol}, node)
+    node isa Expr || return found
+    (node.head in _INLINE_OPAQUE_HEADS || node.head in _INLINE_SCOPE_HEADS) && return found
+    if node.head === :local
+        for declaration in node.args
+            target = Meta.isexpr(declaration, :(=), 2) ? declaration.args[1] : declaration
+            Meta.isexpr(target, :(::), 2) && _program_bound_target!(found, target)
+        end
+    end
+    foreach(child -> _typed_local_names!(found, child), node.args)
+    found
 end
 
 # The step body with each hoisted statement, named by its output local
@@ -1739,11 +1769,15 @@ function _authored_scan_cell_statements(cell, args, positions, output, offset;
         result = gensym(Symbol(:scan_cell_, value.name))
         inputs = Any[locals[canon_id(inner.graph, v.id)] for v in recipe.inputs]
         statement = Expr(:(=), result, _slot_call_expr(recipe, offset + i, inputs))
-        push!(isempty(dependencies[i]) ? invariant : dynamic, statement)
+        statements = isempty(dependencies[i]) ? invariant : dynamic
+        # A typed local of the cell converts here as in a loop of the cell's own.
+        T = _assigned_type(recipe, value)
+        T === Any || push!(statements, Expr(:local, Expr(:(::), result, T)))
+        push!(statements, statement)
         locals[canon_id(inner.graph, value.id)] = result
         input_types = Any[types[canon_id(inner.graph, v.id)] for v in recipe.inputs]
-        types[canon_id(inner.graph, value.id)] =
-            _slot_type_expr(recipe, offset + i, input_types)
+        types[canon_id(inner.graph, value.id)] = _declared_body_type(true, recipe, value,
+            _slot_type_expr(recipe, offset + i, input_types))
     end
     push!(dynamic, :($output = $(locals[canon_id(inner.graph, only(inner.want).id)])))
     invariant, dynamic, types[canon_id(inner.graph, only(inner.want).id)]
@@ -8271,18 +8305,27 @@ end
 function _inline_plate_programs(ast; expand = _plate_program_or_inline)
     declared = Set{Symbol}()
     _program_local_declarations!(declared, ast)
-    _inline_plate_programs(ast, declared, expand)
+    _inline_plate_programs(ast, declared, expand, Set{Symbol}())
 end
-function _inline_plate_programs(node, declared::Set{Symbol}, expand)
-    if node isa Expr && node.head === :(=) && node.args[2] isa Expr &&
-            node.args[2].head === :call && first(node.args[2].args) isa _PlateProgram
-        return expand(node, node.args[2], declared)
-    elseif node isa Expr && node.head === :call && first(node.args) isa _PlateProgram
-        return expand(node, node, declared)
-    elseif node isa Expr && node.head !== :quote
-        return Expr(node.head, Any[_inline_plate_programs(arg, declared, expand) for arg in node.args]...)
+# `inlined` collects the typed locals of the programs inlined so far. A body
+# holds one program several times where it holds copies of a scan step (its
+# first step and its loop, say). Inline, two copies can share a scope, so a
+# later one names its typed locals afresh. A program's results keep the names
+# the body reads.
+function _inline_plate_programs(node, declared::Set{Symbol}, expand, inlined::Set{Symbol})
+    node isa Expr && node.head !== :quote || return node
+    call = node.head === :(=) ? node.args[2] : node
+    if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
+        expanded = expand(node, call, declared)
+        results = last((first(call.args)::_PlateProgram).ast.args[2].args)
+        typed = filter!(name -> !_mentions_symbol(results, name),
+                        _typed_local_names!(Set{Symbol}(), expanded))
+        repeated = intersect(typed, inlined)
+        union!(inlined, typed)
+        return _rename_locals(expanded, repeated)
     end
-    node
+    Expr(node.head, Any[_inline_plate_programs(arg, declared, expand, inlined)
+                        for arg in node.args]...)
 end
 # A program over a plate's cells is differentiated through its call when the
 # plate has many cells and inline when it has few: through the call its loop

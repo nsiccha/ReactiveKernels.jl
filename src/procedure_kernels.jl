@@ -25,28 +25,38 @@ struct KernelCallee <: Procedures.Callee
     inputs::Tuple{Vararg{Symbol}}
     bound::NamedTuple
     results::Union{Nothing,Tuple}
+    # The types of a kernel, of its cut and of its data have its names. Nothing
+    # here is compiled again for each of them.
+    KernelCallee(name::Symbol, @nospecialize(spec::KernelSpec), @nospecialize(prepared), @nospecialize(inputs::Tuple),
+                 @nospecialize(bound::NamedTuple), @nospecialize(results)) = new(name, spec, prepared, inputs, bound, results)
 end
-function KernelCallee(spec::KernelSpec; bound::NamedTuple = NamedTuple(),
-                      have = Tuple(n for n in spec.have_names if !haskey(bound, n)), want = Tuple(spec.want_names),
-                      name::Union{Symbol,Nothing} = nothing, prepared = nothing,
-                      results::Union{Nothing,Tuple{Vararg{Type}}} = nothing)
-    ports = (have..., keys(bound)...)
+KernelCallee(@nospecialize(spec::KernelSpec); bound::NamedTuple = NamedTuple(), have = nothing, want = nothing,
+             name::Union{Symbol,Nothing} = nothing, prepared = nothing,
+             results::Union{Nothing,Tuple{Vararg{Type}}} = nothing) =
+    _kernel_callee(spec, bound, have, want, name, prepared, results)
+_port_list(@nospecialize(ports)) = ports isa Union{Symbol,Value} ? Any[ports] : collect(Any, ports)
+function _kernel_callee(@nospecialize(spec::KernelSpec), @nospecialize(bound::NamedTuple), @nospecialize(have),
+                        @nospecialize(want), name::Union{Symbol,Nothing}, @nospecialize(prepared), @nospecialize(results))
+    data = collect(Symbol, keys(bound))
+    all_have, all_want = getfield(spec, :have_names), getfield(spec, :want_names)
+    ports = append!(have === nothing ? filter(!in(data), all_have) : _port_list(have), data)
+    wanted = want === nothing ? all_want : _port_list(want)
     # A kernel that is this cut already is not cut again.
-    view = ports == Tuple(spec.have_names) && Tuple(want) == Tuple(spec.want_names) ? spec : extract(spec; have = ports, want)
-    wanted = Tuple(view.want_names)
+    view = ports == all_have && wanted == all_want ? spec : _extract(_without_signature(spec), ports, wanted)
+    ports, wanted = getfield(view, :have_names), getfield(view, :want_names)
     isempty(wanted) && throw(Procedures.ProcedureError("a kernel callee needs at least one WANT name"))
-    free = Tuple(n for n in view.have_names if !haskey(bound, n))
+    free = filter(!in(data), ports)
     name = something(name, Symbol(join(wanted, "_")))
     if prepared === nothing
-        prepared = prepare(view; have = Tuple(view.have_names), bound, want = length(wanted) == 1 ? only(wanted) : wanted)
-    elseif !(prepared isa PreparedKernel && Tuple(v.name for v in inputs(prepared)) == free &&
-             Tuple(v.name for v in outputs(prepared)) == wanted)
-        throw(Procedures.ProcedureError("the kernel `", name, "` takes ", free, " and gives ", wanted,
+        prepared = prepare(view; have = ports, bound, want = length(wanted) == 1 ? only(wanted) : wanted)
+    elseif !(prepared isa PreparedKernel && Symbol[v.name for v in inputs(prepared)] == free &&
+             Symbol[v.name for v in outputs(prepared)] == wanted)
+        throw(Procedures.ProcedureError("the kernel `", name, "` takes ", Tuple(free), " and gives ", Tuple(wanted),
             "; `prepared` is not `prepare` of that cut"))
     end
     results === nothing || length(results) == length(wanted) || throw(Procedures.ProcedureError(
         "the kernel `", name, "` gives ", length(wanted), " values, and `results` has ", length(results), " types"))
-    KernelCallee(name, view, prepared, free, bound, results)
+    KernelCallee(name, view, prepared, Tuple(free), bound, results)
 end
 Base.show(io::IO, c::KernelCallee) = print(io, "KernelCallee(", c.name, ": ", c.spec, ")")
 

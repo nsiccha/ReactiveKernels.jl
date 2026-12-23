@@ -6,6 +6,26 @@
 # across threads. The workload authors, prepares and calls a small kernel
 # with an authored plate, the shape generated programs use, and authored
 # `for`/`while` loops.
+function _precompile_procedure(kernel)
+    P = Procedures
+    forces = KernelCallee(kernel; have = (:q, :s), want = (:energy, :force))
+    halved, added = P.FunctionCallee(:halved, x -> x / 2), P.FunctionCallee(:added, +)
+    p = P.Procedure(:_precompile_steps;
+        inputs = [:start => Matrix{Float64}, :s => Vector{Float64}, :n => Int, :flip => Bool],
+        outputs = (:q, :total),
+        body = [P.Literal(:total, 0.0), P.Copy(:q, :start),
+            P.Repeat(:n, [P.ReadSlice(:column, :q, :k; dimension = 2), P.Call((:energy, :force), forces, (:column, :s)),
+                P.If(:flip, [P.Call(:part, halved, :energy)], [P.Assign(:part, :energy)]),
+                P.Call(:total, added, (:total, :part)), P.ReplaceSlice(:q, :q, :k, :force; dimension = 2)]; index = :k)])
+    P.liveness(p)
+    p = P.update_in_place(p)
+    P.julia_function(p)
+    sprint(show, MIME("text/plain"), p)
+    run = prepare(KernelSpec(p))
+    Base.invokelatest(run, [1.0 2.0; 3.0 4.0], [1.0, 2.0], 2, true)
+    nothing
+end
+
 @setup_workload begin
     workload_definition = :(_precompile_workload(
             x::Vector{Float64}, a::Float64, b::Float64) = begin
@@ -36,6 +56,15 @@
         workload_spec = _kernel_eval_definition(@__MODULE__, workload_definition)
         workload_kernel = Base.invokelatest(prepare, workload_spec)
         Base.invokelatest(workload_kernel, [1.0, 2.0], 0.5, 2.0)
+
+        # A method in the structured form, from its kernel to its printed Julia.
+        workload_forces = _kernel_eval_definition(@__MODULE__, :(_precompile_forces(
+                q::Vector{Float64}, s::Vector{Float64}) = begin
+            force = -s .* q
+            energy = -sum(q .* force)
+            return energy, force
+        end))
+        Base.invokelatest(_precompile_procedure, workload_forces)
 
         symbols = Set{Symbol}
         bindings = Dict{Symbol,Any}

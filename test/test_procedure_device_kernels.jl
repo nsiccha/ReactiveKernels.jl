@@ -154,6 +154,25 @@ end
     end
 end
 
+@testset "names that hold arrays of earlier passes" begin
+    # As in NUTS: a candidate and an end keep what the next pass computes anew.
+    target, move = KernelCallee(spring; want = (:energy, :force)), KernelCallee(moved)
+    p = Procedure(:keeps; inputs = [:q => V, :stiffness => V, :h => Float64, :steps => Int],
+        outputs = (:candidate, :candidate_force, :last_end, :q),
+        body = [Call((:energy, :force), target, (:q, :stiffness)),
+            Assign((:candidate, :candidate_force, :last_end), (:q, :force, :q)),
+            Repeat(:steps, [Call(:q, move, (:q, :force, :h)), Call((:energy, :force), target, (:q, :stiffness)),
+                Call(:odd, FunctionCallee(:isodd, isodd), :k),
+                If(:odd, [Assign((:candidate, :candidate_force), (:q, :force))], [Assign(:last_end, :q)])]; index = :k)])
+    inputs = ([sin(i) for i in 1:10], [1.0 + i % 3 for i in 1:10], 0.1, 7)
+    for method in (p, update_in_place(p))
+        m = prepare_nonallocating(method)
+        result, expected = m(inputs...), interpret(p, inputs...)
+        @test all(map(isapprox, values(result), values(expected)))
+        @test bytes_of(m, inputs) == 0
+    end
+end
+
 @testset "through KernelAbstractions" begin
     # The kernel over the slots on the CPU: what a GPU runs, with ordinary arrays.
     extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
