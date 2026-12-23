@@ -17,6 +17,17 @@ end
     r = (y .- q[1]) ./ exp(q[2])
     lp::Float64 = -sum(ifelse.(abs.(r) .< 1, r .^ 2 ./ 2, abs.(r) .- 0.5)) - length(y) * q[2]
 end
+# A division by one number's exponential, plain and with a factor `c`.
+@kernel joined_divided(q::Vector{Float64}, y::Vector{Float64}) = begin
+    z = (y .- q[1]) ./ exp(q[2])
+    lp::Float64 = -sum(abs2, z) / 2 + sum(z)
+    kept::Vector{Float64} = z
+end
+@kernel joined_divided_unit(q::Vector{Float64}, y::Vector{Float64}, c::Float64) = begin
+    z = (y .- q[1]) ./ (c * exp(q[2]))
+    lp::Float64 = -sum(abs2, z) / 2 + sum(z)
+    kept::Vector{Float64} = z
+end
 # Sums that run only sometimes, several times, or after a write.
 @kernel joined_guarded(x::Vector{Float64}, y::Vector{Float64}) = begin
     z = 2 .* x
@@ -275,5 +286,39 @@ end
         end
         gradient!(g, x, m) = (ad_value_and_gradient!(p, g, x, m); nothing)
         @test warm_bytes(gradient!, g, x, m) == 0
+    end
+end
+
+# Each row multiplies by `exp(-s)` where that is a normal number, and by two
+# halves of it elsewhere: `y / exp(s)` can be an ordinary number there too.
+@testset "joined loops: division by an exponential" begin
+    exact(q, y, c) = (big.(y) .- big(q[1])) ./ (big(c) * exp(big(q[2])))
+    near(a, e) = (E = Float64(e); isnan(E) ? isnan(a) : E == a || abs(a - e) <= 1e-12 * abs(e) + 4 * floatmin(Float64) * eps())
+    scales = [0.0, 1.0, -300.5, 700.0, -700.0, 709.5, -709.5, 720.0, -720.0, 745.5, 1200.0, -1200.0, Inf, -Inf, NaN]
+    for (kernel, constants) in ((joined_divided, ()), (joined_divided_unit, (3.0,)), (joined_divided_unit, (-1e-10,))), size in (1e-300, 1.0, 1e300)
+        c = isempty(constants) ? 1.0 : only(constants)
+        y = [size * sin(3i) for i in 1:5]
+        k = prepare_nonallocating(kernel, [0.0, 0.0], y, constants...)
+        @test joined_loops(k) == 1
+        # Two halves lose digits where only the small `c` makes an ordinary number.
+        @test all(filter(s -> abs(c) >= 1 || !(720 < s < Inf), scales)) do s
+            q = [size / 3, s]
+            setprecision(() -> all(splat(near), zip(k(q, y, constants...).kept, exact(q, y, c))), 2000)
+        end
+    end
+    # The reverse of both loops.
+    for s in (0.8, 720.0, -720.0)
+        size = s == 0.8 ? 1.0 : s > 0 ? 1e305 : 1e-305
+        q, y = [size / 3, s], [size * (2 + sin(3i)) for i in 1:1500]
+        k = prepare_nonallocating(joined_divided, q, y; want = :lp)
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), q, y; active = :q)
+        g = similar(q)
+        ad_value_and_gradient!(p, g, q, y)
+        z = exact(q, y, 1.0)
+        for (a, e) in zip(g, (sum(z .- 1) / exp(big(s)), sum(z .* (z .- 1))))
+            @test isapprox(a, Float64(e); rtol = 1e-9)
+        end
+        gradient!(g, q, y) = (ad_value_and_gradient!(p, g, q, y); nothing)
+        @test warm_bytes(gradient!, g, q, y) == 0
     end
 end

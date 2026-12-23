@@ -38,6 +38,7 @@ struct _JoinedEntry{K} end              # the entry of the loop's `K`-th step, c
 struct _JoinedOperand{K} end            # the `K`-th operand: a vector's entry, or a number
 struct _JoinedLiteral{x} end            # `x`, known when the loop is compiled: `z < 1` compares a
                                         # float with an integer, which vectorizes only for a known one
+struct _JoinedFactor{K} end             # the `K`-th number to multiply by (`_joined_once!`)
 struct _JoinedLoop{Steps<:Tuple,Elements<:Tuple,Sums<:Tuple,Totals<:Tuple} end
 
 # The source of an expression; `leaf` gives that of an operand or an entry.
@@ -45,6 +46,27 @@ _joined_source(::Type{_JoinedLiteral{x}}, leaf) where {x} = x isa Symbol ? Quote
 _joined_source(::Type{_JoinedCall{f,Args}}, leaf) where {f,Args} =
     Expr(:call, f, map(A -> _joined_source(A, leaf), fieldtypes(Args))...)
 _joined_source(L::Type, leaf) = leaf(L)
+
+# A dotted division by one number's exponential multiplies each row by two equal
+# factors (`_rk_half_scale`), and so gives the quotient where their product is no
+# normal number. Where it is one, that product is the only factor: `E` with
+# those. `factors` gets the operands of each; `number` tells whether an operand
+# is a number in this loop.
+_joined_once!(factors, E, number) = E
+function _joined_once!(factors, ::Type{_JoinedCall{f,Args}}, number) where {f,Args}
+    args = fieldtypes(Args)
+    parts = f === _rk_div_by_half_of ? (args[4],) : f === _rk_div_by_unit_half_of ? (args[5], args[2]) : ()
+    if !isempty(parts) && all(number, parts)
+        k = findfirst(==(parts), factors)
+        k === nothing && (push!(factors, parts); k = length(factors))
+        return _JoinedCall{*,Tuple{_joined_once!(factors, args[1], number),_JoinedFactor{k}}}
+    end
+    _JoinedCall{f,Tuple{map(A -> _joined_once!(factors, A, number), args)...}}
+end
+@inline _joined_factor(half) = half * half
+# `half * half` may lose digits that a small `c` would bring back.
+@inline _joined_factor(half, c) = half / c * half
+@inline _joined_normal(x::Base.IEEEFloat) = floatmin(x) <= abs(x) <= floatmax(x)
 
 # The entry of a `dot`.
 @inline _joined_product(x, y) = x * y
@@ -67,7 +89,8 @@ Run the steps of `loop` and add up its sums in one loop over `1:n`. `arrays`
 has a buffer for each step whose entries are stored, and `nothing` for the
 others. When the vectors among `operands` have no common length (`n < 0`), a
 vector of length 1 is repeated, as in a broadcast, and each step has a length
-of its own (`_joined_rows_of`).
+of its own (`_joined_rows_of`). The same plain loop runs where one factor cannot
+stand for a division (`_joined_once!`).
 
 The `!` is what tells prepared differentiation that a buffer among the
 arguments is written (`_ad_na_write_targets`).
@@ -86,10 +109,15 @@ end
                                            xs::Vararg{Any,N}) where {Steps,Elements,Sums,Totals,N}
     steps, sums, S = fieldtypes(Steps), fieldtypes(Sums), fieldcount(Steps)
     name(prefix) = k -> Symbol(prefix, k)
-    x, entry, total, part, rows = map(name, (:x_, :entry_, :total_, :part_, :rows_))
-    source(read) = E -> _joined_source(E, L -> L <: _JoinedEntry ? entry(only(L.parameters)) :
-        :($read($(x(S + only(L.parameters))), i)))
-    each, spread = source(:_joined_at), source(:_joined_spread)
+    x, entry, total, part, rows, factor = map(name, (:x_, :entry_, :total_, :part_, :rows_, :factor_))
+    source(read, i = :i) = E -> _joined_source(E, L -> L <: _JoinedEntry ? entry(only(L.parameters)) :
+        L <: _JoinedFactor ? factor(only(L.parameters)) : :($read($(x(S + only(L.parameters))), $i)))
+    each, spread, number = source(:_joined_at), source(:_joined_spread), source(:_joined_at, 1)
+    factors = Any[]
+    isnumber(L) = L <: _JoinedLiteral ? only(L.parameters) isa _JoinedNumber :
+        L <: _JoinedOperand && xs[S+only(L.parameters)] <: Union{_JoinedNumber,_RwFn{<:Base.IEEEFloat}}
+    once(E) = _joined_once!(factors, E, isnumber)
+    fast_steps, fast_sums = map(once, steps), map(once, sums)
     stored = [k for k in 1:S if xs[k] !== Nothing]
     none(k) = -zero(fieldtype(Totals, k))     # adds nothing, not even a sign
     # An empty sum is `0.0`. Chosen where the total starts, from the length alone:
@@ -98,7 +126,8 @@ end
     totals = Expr(:tuple, map(total, eachindex(sums))...)
     quote
         $((:($(x(k)) = getfield(xs, $k)) for k in 1:N)...)
-        if n < 0
+        $((:($(factor(k)) = _joined_factor($(map(number, parts)...))) for (k, parts) in enumerate(factors))...)
+        if $(foldl((a, k) -> :($a || !_joined_normal($(factor(k)))), eachindex(factors); init = :(n < 0)))
             $(_joined_lengths_source(steps, sums, k -> x(S + k), rows)...)
             $(start(k -> :($(rows(S + k)) == 0))...)
             for i in 1:max($(map(rows, 1:S+length(sums))...))
@@ -115,9 +144,9 @@ end
             $((:($(part(k)) = $(none(k))) for k in eachindex(sums))...)
             # Without `ivdep`, which doubles the time of Enzyme's reverse.
             @simd for i in from:to
-                $((:($(entry(k)) = $(each(steps[k]))) for k in 1:S)...)
+                $((:($(entry(k)) = $(each(fast_steps[k]))) for k in 1:S)...)
                 $((:(@inbounds $(x(k))[i] = $(entry(k))) for k in stored)...)
-                $((:($(part(k)) += $(each(sums[k]))) for k in eachindex(sums))...)
+                $((:($(part(k)) += $(each(fast_sums[k]))) for k in eachindex(sums))...)
             end
             $((:($(total(k)) += $(part(k))) for k in eachindex(sums))...)
         end
