@@ -848,7 +848,7 @@ function _jax_names_call!(w, ex)
             _jax_names_store!(w, a, nothing, true)
     end
     # A field that `f` writes through a view: its translation hands none back.
-    _jax_returned_arguments!(w.returned, f)
+    _jax_returned_arguments!(w.returned, f, w.memo)
     for (k, field, container) in get(w.returned, (f, :fields), ())
         k <= length(positional) || continue
         a, path = _jax_store_path(positional[k])
@@ -961,7 +961,7 @@ function _jax_names_view(w, ex)
         f = w.callee(ex.args[1])
         any(g -> g === f, (view, transpose, adjoint)) && return true
         any(g -> g === f, (vec, reshape, identity)) && return _jax_names_view(w, ex.args[2])
-        f === nothing || _jax_returned_arguments!(w.returned, f)
+        f === nothing || _jax_returned_arguments!(w.returned, f, w.memo)
         return get(w.returned, (f, :view), false)
     end
     false
@@ -1253,7 +1253,7 @@ function _jax_returned_links(w, name, f, ex, field = nothing)
     positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
     any(a -> Meta.isexpr(a, :...), positional) && return _JaxLink[]
     links = _JaxLink[]
-    for (k, key, held) in _jax_returned_arguments!(w.returned, f)
+    for (k, key, held) in _jax_returned_arguments!(w.returned, f, w.memo)
         k <= length(positional) && (key === nothing || key isa Pair || field === nothing || key == field) || continue
         given = positional[k]
         part = _jax_names_part!(w, held === nothing || key isa Pair ? given :
@@ -1284,7 +1284,7 @@ function _jax_link_root(w, name, kind, container, args, read)
     if root isa Expr
         kind === :rows && return _JaxLink[]
         f = Meta.isexpr(root, :call) ? w.callee(root.args[1]) : nothing
-        isempty(path) && kind === :field && f !== nothing && !isempty(_jax_returned_arguments!(w.returned, f)) &&
+        isempty(path) && kind === :field && f !== nothing && !isempty(_jax_returned_arguments!(w.returned, f, w.memo)) &&
             return _jax_returned_links(w, name, f, root, only(args))
         inner = _jax_names_part!(w, root)
         inner === nothing && return _JaxLink[]
@@ -1340,8 +1340,10 @@ end
 
 # The arguments that a function's recorded sources may return: the position,
 # the field of the result that holds it, `nothing` for the whole or a view of
-# it, and which field of the argument it is.
-function _jax_returned_arguments!(returned, f)
+# it, and which field of the argument it is. `memo` is that of `_jax_may_write`,
+# which asks for these in turn: with one of its own, a function that calls itself
+# would be followed without end.
+function _jax_returned_arguments!(returned, f, memo)
     haskey(returned, f) && return returned[f]
     # A call of itself adds none.
     found = returned[f] = Tuple{Int,Any,Any}[]
@@ -1349,7 +1351,7 @@ function _jax_returned_arguments!(returned, f)
     views, fields = Bool[], Tuple{Int,Any,Any}[]
     for (names, body, mod, vararg, captures) in _jax_recorded_sources(f)
         vararg && continue
-        w = _JaxNamesPass(_jax_source_callee(mod, captures), Dict{Tuple{Any,Int},Bool}(), names, names,
+        w = _JaxNamesPass(_jax_source_callee(mod, captures), memo, names, names,
                           _jax_all_symbols!(Set{Symbol}(names), body), body; returned)
         _jax_names_statement!(w, body, true)
         for (k, n) in enumerate(names), name in (n, _jax_caller_name(n))
@@ -1898,6 +1900,9 @@ end
 function _jax_check_statement_stores(ctx::_JaxContext, p::Plan, recipe::Recipe, inputs)
     source = recipe.source
     source isa Expr && _jax_stores_or_calls(source) || return
+    # A statement that makes a function writes nothing. The call that runs the
+    # function refuses what it writes (`_jax_lambda_check_writes!`).
+    source.head === :-> && return
     at = findfirst(r -> r === recipe, p.recipes)
     at === nothing && return
     later = Set{ValueId}(canon_id(p.graph, v.id) for v in p.want)

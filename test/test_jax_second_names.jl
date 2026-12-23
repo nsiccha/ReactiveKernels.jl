@@ -868,3 +868,31 @@ end
         @test_throws "writes into `x`, which the kernel reads afterwards" jax_source(spec; want = :y)
     end
 end
+
+# A helper that calls itself, through its method for the entries of the rows, and
+# one that returns an empty literal.
+@traceable function jax_second_added(cells::AbstractVector{<:Number}, w)
+    for (k, c) in enumerate(cells)
+        w[k] += c
+    end
+    sum(w)
+end
+@traceable function jax_second_added(rows::AbstractVector{<:AbstractVector}, w)
+    out = zeros(length(first(rows)))
+    for i in eachindex(out)
+        cells = map(r -> r[i], rows)
+        out[i] = jax_second_added(cells, w)
+    end
+    out
+end
+@traceable jax_second_none(x) = Float64[]
+@kernel jax_second_self_call(x::Vector{Float64}) = begin
+    y = let w = copy(x)
+        v = w
+        s = jax_second_added([x, 2 .* x], w)
+        [s; v; jax_second_none(x)]
+    end
+end
+@testset "jax_source: helpers that call themselves or return nothing" begin
+    second_compared(jax_second_self_call, [1.0, 3.0, 4.0])
+end
