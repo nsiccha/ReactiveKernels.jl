@@ -29,7 +29,9 @@ are recorded in the git history only.
   every step of a loop. The checks in one straight run of a function's code are
   now one conditional. 64 gradient steps of a small density with seven checks
   (512 chains, RTX 5060 Ti) take 11.4 ms instead of 14.3 ms, and 9.5 ms without
-  any checks. Results do not change.
+  any checks. Results do not change. Checks of different functions are still
+  read separately, so a program of many small functions gains little: a sampler's
+  warm-up round went from 24 conditionals to 18, and its time did not change.
   If several of these checks fail, the error is now always that of the first
   one, as in Julia. Before, JAX reported them in no fixed order. The code
   between a failed check and the end of its run still computes. A check is
