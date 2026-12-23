@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.260
+
+- A scan of which only one output or a slice is read (`out[end]`, `last(out)`,
+  `out[k]`, `out[a:b]`) prepares when its step calls a child kernel, such as
+  the `logpdf` of a distribution object, or when the step or a cell of its
+  plate assigns a typed local. `prepare` threw "multiple type declarations"
+  for such steps before.
+
 ## 0.2.259
 
 - `flatppl_source` translates `rk_try_cholesky_lower` and
