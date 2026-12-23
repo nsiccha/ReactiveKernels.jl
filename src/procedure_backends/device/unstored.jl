@@ -27,7 +27,7 @@ end
 @inline Unstored{T}(arena::A, dims::NTuple{N,Int}, source::S) where {T,N,S,A<:Arena} = Unstored{T,N,S,A}(arena, dims, source)
 @inline unstored(x) = x
 @inline unstored(x::Union{ArenaArray{T},SharedArray{T}}) where {T} = Unstored{T}(x.arena, size(x), x)
-@inline unstored(x::Union{Tuple,NamedTuple}) = map(unstored, x)
+@inline unstored(x::Union{Tuple,NamedTuple}) = _entries((_, y) -> unstored(y), nothing, x)
 
 # What the entries come from: an array, a part of one from `before + 1` on, the
 # entries of one at given positions, a matrix product, or a function of entries.

@@ -81,6 +81,7 @@ include("cell_factors.jl")
 include("plate_partition.jl")
 include("cell_footprints.jl")
 include("lane_sources.jl")
+include("cell_row_plan.jl")
 include("readonly_slices.jl")
 include("inline_sources.jl")
 include("plate_batching.jl")
@@ -94,6 +95,8 @@ include("ad_accumulation.jl")
 include("ad_cost.jl")
 include("ad_derivative_kernels.jl")
 include("ad_value_and_gradient_kernel.jl")
+include("kept_gradients.jl")
+include("kept_values.jl")
 include("plate_reverse.jl")
 include("derivative_rules.jl")
 include("kernel_stateful.jl")
@@ -136,6 +139,7 @@ include("order_statistics.jl")
 include("lowered_source.jl")
 include("jax.jl")
 include("jax_plate_cell.jl")
+include("jax_plate_partition.jl")
 include("jax_records.jl")
 include("jax_packed_matrices.jl")
 include("jax_empty_axes.jl")
@@ -149,6 +153,7 @@ include("jax_value_ports.jl")
 include("jax_derivative_rules.jl")
 include("jax_value_and_gradient.jl")
 include("jax_buffers.jl")
+include("jax_second_names.jl")
 include("jax_regions.jl")
 include("jax_history.jl")
 include("jax_scan_rows.jl")
@@ -181,8 +186,13 @@ include(joinpath("procedure_backends", "cpp", "ProceduresCpp.jl"))
 include(joinpath("procedure_backends", "jax", "ProceduresJAX.jl"))
 include(joinpath("procedure_backends", "device", "ProceduresDevice.jl"))
 include("procedure_kernels.jl")
+include("procedure_together.jl")
 include("procedure_device.jl")
+include("procedure_partition.jl")
 include("procedure_jax_source.jl")
+include(joinpath("procedure_backends", "wgsl", "ProceduresWGSL.jl"))
+using .ProceduresWGSL: wgsl_source, WGSLSource, WGSLEmissionError
+include("procedure_wgsl.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, DerivativeAllocationError
@@ -210,6 +220,7 @@ export rk_expm, rk_symmetric_eigvals, rk_symmetric_eigvecs
 export rk_affine_logistic
 export rk_log1pexp, rk_log1pexp_nonpositive, rk_expm1, rk_logbesselix
 export rk_cholesky_lower, rk_try_cholesky_lower, rk_try_triangular_solve
+export seldom, only_saves_work
 export rk_try_symmetric_eigen, rk_try_qr, rk_try_svd, rk_try_least_squares
 export rk_ode_bdf_tol, rk_ode_rk45_tol
 export random_fold, random_uniform, random_normal, random_bool, random_index,
@@ -228,11 +239,12 @@ export batched_ports, scalar_kernel
 export explain, code_expr, inputs, required_input_names, outputs, valtype
 export compose, extract, PreparationCache, BindingCache, prepare!, canon_id, ValueId
 export KernelSpec, KernelObjectSpec, KernelObjectValue, kernel_from_expr, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
-export jax_source, jax_data_inputs, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
+export jax_source, jax_data_inputs, jax_has_checks, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
+export wgsl_source, WGSLSource, WGSLEmissionError
 export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_split, CppDataSplit, cpp_r_bindings,
     cpp_r_registration, cpp_wasm_bindings
 export DAGVisualization, visualize, dot_source, save_visualization
-export recipe_kind, recipe_inventory, calls_input, selected_recipe
+export recipe_kind, recipe_inventory, calls_input, call_arguments, selected_recipe
 export KernelCallee
 # Reactive layer
 export ReactiveState, set!, get!, freeze!, unfreeze!, checkpoint, materialize!

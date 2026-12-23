@@ -5,7 +5,7 @@
 # compiled this package code once, and Julia serializes that compilation
 # across threads. The workload authors, prepares and calls a small kernel
 # with an authored plate, the shape generated programs use, and authored
-# `for`/`while` loops, and binds data to a second one.
+# `for`/`while` loops, binds data to a second one, and prints and runs a method.
 
 # A regression with group effects over bound data, for the preparations that
 # start from data. The MutatingFunctions extension prepares it further.
@@ -24,6 +24,26 @@ const _PRECOMPILE_REGRESSION = :(_precompile_regression(
 end)
 _precompile_regression_data() =
     (; design = [1.0 0.5; 1.0 -0.5; 1.0 1.5], group = [1, 2, 1], observed = [0.2, -0.3, 0.9])
+
+function _precompile_procedure(kernel)
+    P = Procedures
+    forces = KernelCallee(kernel; have = (:q, :s), want = (:energy, :force))
+    halved, added = P.FunctionCallee(:halved, x -> x / 2), P.FunctionCallee(:added, +)
+    p = P.Procedure(:_precompile_steps;
+        inputs = [:start => Matrix{Float64}, :s => Vector{Float64}, :n => Int, :flip => Bool],
+        outputs = (:q, :total),
+        body = [P.Literal(:total, 0.0), P.Copy(:q, :start),
+            P.Repeat(:n, [P.ReadSlice(:column, :q, :k; dimension = 2), P.Call((:energy, :force), forces, (:column, :s)),
+                P.If(:flip, [P.Call(:part, halved, :energy)], [P.Assign(:part, :energy)]),
+                P.Call(:total, added, (:total, :part)), P.ReplaceSlice(:q, :q, :k, :force; dimension = 2)]; index = :k)])
+    P.liveness(p)
+    p = P.update_in_place(p)
+    P.julia_function(p)
+    sprint(show, MIME("text/plain"), p)
+    run = prepare(KernelSpec(p))
+    Base.invokelatest(run, [1.0 2.0; 3.0 4.0], [1.0, 2.0], 2, true)
+    nothing
+end
 
 @setup_workload begin
     workload_definition = :(_precompile_workload(
@@ -58,6 +78,15 @@ _precompile_regression_data() =
         bound_spec = _kernel_eval_definition(@__MODULE__, _PRECOMPILE_REGRESSION)
         bound_kernel = Base.invokelatest(prepare, bound_spec; bound = _precompile_regression_data())
         Base.invokelatest(bound_kernel, [0.1, 0.2], [0.3, -0.1], 1.5)
+
+        # A method in the structured form, from its kernel to its printed Julia.
+        workload_forces = _kernel_eval_definition(@__MODULE__, :(_precompile_forces(
+                q::Vector{Float64}, s::Vector{Float64}) = begin
+            force = -s .* q
+            energy = -sum(q .* force)
+            return energy, force
+        end))
+        Base.invokelatest(_precompile_procedure, workload_forces)
 
         symbols = Set{Symbol}
         bindings = Dict{Symbol,Any}

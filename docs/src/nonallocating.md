@@ -25,7 +25,7 @@ next_result = run([4.0, 5.0, 6.0])
 (; saved, next_result=copy(next_result), input_unchanged=input == [1.0, 2.0, 3.0])
 ```
 
-Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call.
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as an input.
 
 A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, except for an array read once, by a product or elementary dotted expression: `z .+ reshape(v, 1, :)`. Reshaping an input keeps Julia's aliasing.
 
@@ -105,7 +105,7 @@ write_center!(a, b)
 
 The writer evaluates `sum(x)` once on the whole vector. A final numeric
 broadcast such as `x .+ (h / 2) .* g` on dense vectors can fill the destination
-directly. With MutatingFunctions loaded, pass representative inputs to reuse
+directly. With MutatingFunctions, pass representative inputs to reuse
 private scratch for straight-line dense numerical computations such as matrix
 products and nested arithmetic broadcasts. Concrete declared input types also
 supply this information. The writer copies the result into the destination
@@ -152,16 +152,14 @@ machine integers takes the loop. Other types, offset axes, a one-row matrix and
 mismatched sizes keep the literal operations and their errors, and so does a
 value a plate cell reads at its own rows.
 
-The plan rewrite that recognizes this form is the one every target lowers
-(0.1.615 and later): `jax_source` reads a prepared index's rows in blocks
+Every target recognizes this form: `jax_source` reads a prepared index's rows in blocks
 ([JAX translations](jax-translations.md#Rows-read-at-a-prepared-index)) and
 `cpp_source` emits one loop ([C++ broadcasts](cpp-broadcasts.md#Rows-read-at-an-index)).
 Those source emitters also fuse a sum whose gathered rows another value reads,
 a source region's output included, keeping the gather for that reader; a
 native program keeps the literal operations there. Rows with a declared type
 (`rows::Matrix{Float64} = table[k, :]`) keep them on every target, since the
-conversion can change what the sum reads; before 0.1.615 `jax_source` read
-those in blocks without it.
+conversion can change what the sum reads.
 
 ## Generated program
 

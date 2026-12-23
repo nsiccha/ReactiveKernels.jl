@@ -94,6 +94,7 @@ store!(::JuliaStatements, out, array, @nospecialize(T), dimension::Int, position
     push!(out, Expr(!add ? :(=) : ndims(T) == 1 ? :(+=) : :(.+=), _julia_slice(array, position, dimension, ndims(T)), value))
 branch!(::JuliaStatements, out, condition, yes, no) = push!(out, no === nothing ?
     Expr(:if, condition, Expr(:block, yes...)) : Expr(:if, condition, Expr(:block, yes...), Expr(:block, no...)))
+marked(::JuliaStatements, condition, mark::Symbol) = Expr(:call, GlobalRef(parentmodule(@__MODULE__), mark), condition)
 counted!(::JuliaStatements, out, pass, first, last, @nospecialize(T), body) =
     push!(out, Expr(:for, Expr(:(=), pass, _call(:(:), first, last)), Expr(:block, body...)))
 forever!(::JuliaStatements, out, body) = push!(out, Expr(:while, true, Expr(:block, body...)))

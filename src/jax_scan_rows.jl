@@ -8,7 +8,7 @@ const _JAX_REQUESTED_CELL_ROWS = read(joinpath(@__DIR__, "jax_requested_rows.py"
 # read as the default, so every other caller retains the same cell program.
 function _jax_cell_record_inputs!(ctx, scope, p, mapped, names, active)
     tables, selectors = Dict{String,Int}(), Dict{String,Int}()
-    for (port, maps) in zip(p.have, mapped)
+    for (port, maps) in _zip(p.have, mapped)
         v = scope.values[canon_id(p.graph, port.id)]
         at = findfirst(==(v.code), names)
         if maps && v.T isa Type && v.T <: Integer && v.T !== Bool

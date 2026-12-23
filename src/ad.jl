@@ -1022,6 +1022,13 @@ Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{S
             have_free, constants, ops, caches, slots, fold_values)
     end
     step = _nonalloc_step_index(node, length(ops))
+    # What the step of a derivative kernel or of a kernel keeps belongs to the
+    # primal program.
+    if step !== nothing && ops[step] isa Union{_KeptGradientStep,_KeptKernelStep}
+        push!(slots.elided, step)
+        return _ad_na_walk(_plain_call(step, node.args[4:end]...), tainted,
+            have_free, constants, ops, caches, slots, fold_values)
+    end
     if step !== nothing
         callargs = node.args[4:end]
         rewritten = Any[]
@@ -2625,7 +2632,7 @@ _ad_arguments(selector, args) = _ad_arguments(selector, args, nothing)
         Expr(:tuple, (:(
             _ad_stored_point_component(getfield(storage, $ordinal), getfield(args, $index)))
             for (ordinal, index) in enumerate(indices))...)
-    :($point, ($(contexts...),))
+    :(_ad_separate_shared_leaves($point), ($(contexts...),))
 end
 
 function _ad_resolve(resolver, args::Tuple, kwargs::NamedTuple)
@@ -5131,7 +5138,7 @@ thread-safe; use one per concurrent caller.
             "selected HAVE boundary expects " *
             string(length(inputs(prepared.kernel))) *
             " values; got $N"))
-        point = $point
+        point = _ad_separate_shared_leaves($point)
         contexts = ($(contexts...),)
         _ad_renew!(prepared, args, point, contexts)
         _ad_prepared_value_and_gradient!(prepared, gradient, point, contexts)

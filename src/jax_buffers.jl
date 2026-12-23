@@ -15,7 +15,7 @@ end
 struct _JaxDenseRows end
 
 _jax_slots(v::_PyVal) = v.origin isa _JaxSlotLayout
-_jax_carried_origin(v::_PyVal) = v.origin isa Union{_JaxSlotLayout,_JaxRowShape,_JaxRowView} ? v.origin : nothing
+_jax_carried_origin(v::_PyVal) = v.origin isa Union{_JaxSlotLayout,_JaxRowShape,_JaxRowView,_JaxDenseRows} ? v.origin : nothing
 _jax_row_metadata(v::_PyVal) = v.origin isa Union{_JaxRowShape,_JaxRowView}
 function _jax_row_alias(f, args, result)
     f in (view, Base.maybeview, reshape, vec, dropdims, transpose, adjoint) &&

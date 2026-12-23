@@ -22,11 +22,14 @@ export Procedure, Variable, ProcedureError, ErrorSite,
        callees, externals, callables, interpret, Reserved, blank_value, liveness, joined, julia_function,
        assigned_in, while_state, Known, static_names, unknown_sizes, sites, error_sites,
        REPEAT_COUNT, SLICE_RANGE, SLICE_AXES, SWITCH_RANGE, MAPPED_EMPTY, MAPPED_LENGTHS, MAPPED_RESULTS, INDEPENDENT_PASSES,
-       with_body, update_in_place, slice_copies, cut_at, Cut, CutCall, run_cut, batched,
+       with_body, update_in_place, slice_copies, cut_at, Cut, CutCall, run_cut, batched, run_together, loops_in_order,
        # What a printer reads besides the steps themselves.
        blocks, reads, writes, type_of, callee_name, output_types,
        StatementTarget, Statements, statements
 
+# Lists state their element type and names are looked up as Symbols, for the
+# reasons in `construction_iteration.jl`: otherwise a package that loads later
+# drops this module's code from the image (`test/test_image_invalidation.jl`).
 include("procedure_form.jl")
 include("procedure_show.jl")
 include("procedure_liveness.jl")
@@ -38,5 +41,31 @@ include("procedure_batched.jl")
 include("procedure_interpreter.jl")
 include("procedure_statements.jl")
 include("procedure_julia.jl")
+
+"""
+    run_together(procedure) -> Procedure
+
+`procedure` with `independent = true` on every counted loop whose passes a
+target may run together with the result of the plain loop. The steps decide it;
+nothing is declared. Two kinds of loop qualify:
+
+- Each pass stores at its own number, or only adds to slices.
+- Each pass stores at a position it reads from a vector, as in `i = index[k]`
+  and `mean[:, i] = next`. Several passes may have the same position. The loop
+  then becomes rounds: a pass whose position an earlier pass had runs in a later
+  round. With all positions different there is one round.
+
+Every other loop stays as it is, and [`loops_in_order`](@ref) says why. Apply it
+after [`cut_at`](@ref) and before [`update_in_place`](@ref).
+"""
+function run_together end
+
+"""
+    loops_in_order(procedure) -> Vector{Pair{String,String}}
+
+The loops that [`run_together`](@ref) leaves to run one pass after another, each
+with the reason.
+"""
+function loops_in_order end
 
 end

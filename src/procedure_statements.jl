@@ -40,6 +40,8 @@ Statements, each appended to the block `out`:
 - `store!(target, out, array, T, dimension, position, value, add)`: write one slice,
   or add to it.
 - `branch!(target, out, condition, yes, no)`; `no` is `nothing` when empty.
+- `marked(target, condition, mark)`, the condition of a branch with a mark; by
+  default `condition` itself.
 - `counted!(target, out, pass, first, last, T, body)`: `body` for `pass` from
   `first` to `last`, both of the integer type `T`.
 - `forever!(target, out, body)` and `leave_unless!(target, body, condition)`.
@@ -89,6 +91,7 @@ function assign_all! end
 function check! end
 function store! end
 function branch! end
+marked(target, condition, mark::Symbol) = condition
 function counted! end
 function forever! end
 function leave_unless! end
@@ -166,12 +169,12 @@ _number(w::Statements, k::Int) = w.before + k
 
 function _walk!(w::Statements, out, s::Call)
     t = w.target
-    call = call_of(t, w.positions[s.callee], s.callee, [_operand(w, n) for n in s.inputs], _number(w, 1))
+    call = call_of(t, w.positions[s.callee], s.callee, Any[_operand(w, n) for n in s.inputs], _number(w, 1))
     if length(s.outputs) == 1
         n = only(s.outputs)
         assign!(t, out, _operand(w, n), call, type_of(w.procedure, n))
     else
-        assign_all!(t, out, [_operand(w, n) for n in s.outputs], call, [type_of(w.procedure, n) for n in s.outputs])
+        assign_all!(t, out, Any[_operand(w, n) for n in s.outputs], call, Type[type_of(w.procedure, n) for n in s.outputs])
     end
 end
 
@@ -272,7 +275,8 @@ _walk!(w::Statements, out, s::Check) = check!(w.target, out, _operand(w, s.condi
 function _walk!(w::Statements, out, s::If)
     t, (yes_facts, no_facts) = w.target, w.facts.inner
     yes = _walk!(w, block(t), s.yes, yes_facts)
-    branch!(t, out, _operand(w, s.condition), yes, isempty(s.no) ? nothing : _walk!(w, block(t), s.no, no_facts))
+    condition = _operand(w, s.condition)
+    branch!(t, out, s.mark === nothing ? condition : marked(t, condition, s.mark), yes, isempty(s.no) ? nothing : _walk!(w, block(t), s.no, no_facts))
 end
 
 # The names a loop threads that may hold arrays, with their types.

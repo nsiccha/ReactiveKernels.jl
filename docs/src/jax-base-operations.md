@@ -24,9 +24,15 @@ and a vector stored into a matrix as a column. From 0.2.261 the same forms
 write indexed entries, such as `A[:, j] .+= x`, and a dotted store in a loop, a
 branch or a helper reaches the array after it: before, `jax_source` lost it
 there without an error. A store into an expression that may share the memory
-of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. A
-store through a second name, `v = view(A, :, j); v .= x`, does not reach `A`,
-and there is no error yet: write into `A` itself. `===` decides while tracing,
+of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. From
+0.2.262 a store through a second name, `v = view(A, :, j); v .= x` or
+`b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
+share an array but need not (`b = flag ? A : C`), or no store spells the entry
+(`for (r, s) in zip(rows, y)`), a later read of the other name is refused. So is
+one of an array that a local function (`f = w -> …`) wrote into. Not seen, so still
+without the new values and without an error: one array given to a function for two of
+its arguments, the array that a local function returns (`b = f(A)`), and the numbers
+that `zip(A, B)` gives a loop whose body writes into `A`. `===` decides while tracing,
 on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 

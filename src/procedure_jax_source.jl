@@ -18,7 +18,7 @@ function _callee_uses(p::Procedures.Procedure, static)
             types = Tuple(Procedures.type_of(p, n) for n in s.inputs)
             c, use = _unmapped(s.callee, _CalleeUse(types, Tuple(T <: Integer && n in k.before for (T, n) in zip(types, s.inputs))))
             earlier = get(found, c, use)
-            earlier.types == use.types || throw(Procedures.ProcedureError("procedure `", p.name, "` calls `",
+            earlier.types === use.types || throw(Procedures.ProcedureError("procedure `", p.name, "` calls `",
                 Procedures.callee_name(c), "` with ", earlier.types, " and with ", use.types, "; give each its own callee"))
             found[c] = _CalleeUse(use.types, map(&, earlier.known, use.known))
         end
@@ -73,7 +73,7 @@ function jax_source(p::Procedures.Procedure; name = p.name, externals::NamedTupl
     out = IOBuffer()
     println(out, _jax_docstring(_jax_module_docstring(doc, nothing), ""))
     print(out, ProceduresJAX.jax_prelude())
-    passed, open_calls = String[], String[]
+    passed, open_calls, total = String[], String[], Procedures.Callee[]
     for (k, callee) in enumerate(Procedures.callees(p))
         c, use = _unmapped(callee, _CalleeUse((), ()))
         use = uses[c]
@@ -84,6 +84,7 @@ function jax_source(p::Procedures.Procedure; name = p.name, externals::NamedTupl
             continue
         end
         source = _in_module_function(spec, use, runtime_checks)
+        _jax_text_checks(source) || occursin(r"\bjax\.lax\.(while_loop|fori_loop|scan|map)\(", source) || push!(total, callee)
         println(out, "\n\ndef _kernel_$k():\n    \"\"\"The kernel `", Procedures.callee_name(c), "`, in a scope of its own.\"\"\"")
         for line in split(chomp(source), '\n')
             println(out, isempty(line) ? "" : "    " * line)
@@ -93,7 +94,7 @@ function jax_source(p::Procedures.Procedure; name = p.name, externals::NamedTupl
     end
     doc = "Compute " * join(("`$n`" for n in p.output_names), ", ") * "." *
         (isempty(open_calls) ? "" : " `callees` holds " * join(("`$n`" for n in open_calls), ", ") * ".")
-    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc)
+    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc, total)
     print(out, "\n\n", text)
     JAXSource(String(take!(out)), [JAXFunction(String(name),
         Pair{String,Any}[i => Procedures.type_of(p, n) for (i, n) in zip(names, p.inputs)],

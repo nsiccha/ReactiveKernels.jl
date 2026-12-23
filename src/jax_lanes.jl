@@ -113,7 +113,7 @@ function _jax_lane_decided!(decided, ex)
     for d in Iterators.reverse(_JAX_LANE_DECISIONS)
         haskey(d, ex) && (push!(decided, ex => d[ex]); break)
     end
-    ex.head in _JAX_LANE_OPAQUE || foreach(a -> _jax_lane_decided!(decided, a), ex.args)
+    ex.head in _JAX_LANE_OPAQUE || _each(a -> _jax_lane_decided!(decided, a), ex.args)
 end
 
 # One data condition: branch node `node`'s condition, read through the
@@ -230,7 +230,7 @@ function _jax_lane_points!(points, r::Recipe, cg::Graph, port_of::Dict{ValueId,I
     names = _recipe_source_names(r)
     length(names) == length(r.inputs) || return points
     ports = Int[get(port_of, canon_id(cg, v.id), 0) for v in r.inputs]
-    data = Set{Symbol}(n for (n, p) in zip(names, ports) if p in data_ports)
+    data = Set{Symbol}(n for (n, p) in _zip(names, ports) if p in data_ports)
     isempty(data) && return points
     mod = _jax_source_module(r.op)
     captures = _jax_source_captures(r.op)
@@ -251,7 +251,7 @@ function _jax_lane_points!(points, r::Recipe, cg::Graph, port_of::Dict{ValueId,I
         if ex.head in (:if, :elseif, :&&, :||) && length(ex.args) >= 2
             if _jax_lane_data_condition(ex.args[1], data, allnames, mod)
                 push!(points, (ex, _JaxLaneCondition(ex, names,
-                    Int[n in data ? p : 0 for (n, p) in zip(names, ports)], mod, captures)))
+                    Int[n in data ? p : 0 for (n, p) in _zip(names, ports)], mod, captures)))
             else
                 visit(ex.args[1], false)
             end
@@ -262,7 +262,7 @@ function _jax_lane_points!(points, r::Recipe, cg::Graph, port_of::Dict{ValueId,I
             return
         end
         ex.head in _JAX_LANE_OPAQUE && return
-        foreach(a -> visit(a, false), ex.args)
+        _each(a -> visit(a, false), ex.args)
     end
     visit(r.source, f isa _KernelBranch)
     points
@@ -335,7 +335,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     if nested !== nothing
         body = first(body.recipes).op.kernel.plan
         cg = body.graph
-        port_of = Dict(canon_id(cg, v.id) => i for (v, i) in zip(body.have, nested))
+        port_of = Dict(canon_id(cg, v.id) => i for (v, i) in _zip(body.have, nested))
         atomic_inputs = _jax_ragged_atomic(op, nested, valtype.(r.inputs))
     end
     # Each argument is shared (passed whole: a `Ref`, or a number), a lane
@@ -416,7 +416,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxLanePref
     fname, _ = _host_nested_function!(ctx, :lane_conditions, params, types, () -> begin
         codes = String[]
         for c in op.conditions
-            names = Symbol[n for (n, port) in zip(c.names, c.ports) if port != 0]
+            names = Symbol[n for (n, port) in _zip(c.names, c.ports) if port != 0]
             values = _PyVal[ctx.locals[params[position[port]]] for port in c.ports if port != 0]
             v = _jax_source_expr(ctx, _jax_lane_unwrap(c.node.args[1]), names, values,
                                  c.mod, c.captures)

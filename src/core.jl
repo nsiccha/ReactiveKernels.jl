@@ -1501,6 +1501,9 @@ _scan_history_buffer(xs, columns::NamedTuple) =
 # Every call starts a history buffer the same way, fresh or recycled: the
 # outputs not yet written read `fill`, or the leading entries and then zeros.
 _scan_history_refill!(buffer, fill::Number) = fill!(buffer, fill)
+# Over tuples: Base's `map` of two named tuples allocates where it is not inlined.
+_scan_history_refill!(buffers::NamedTuple{names}, columns::NamedTuple{names}) where {names} =
+    NamedTuple{names}(map(_scan_history_refill!, values(buffers), values(columns)))
 function _scan_history_refill!(buffer, leading::AbstractVector)
     fill!(buffer, zero(eltype(leading)))
     copyto!(buffer, firstindex(buffer), leading, firstindex(leading), length(leading))
@@ -2069,7 +2072,7 @@ _scan_history_buffer(recycled, xs, leading::AbstractVector) = _scan_history_refi
 # named tuple of its column vectors in one lane slot, and each column is
 # refilled as a one-column history's buffer is.
 _scan_history_buffer(recycled, xs, columns::NamedTuple) =
-    map(_scan_history_refill!, _scan_history_columns(recycled, xs, columns), columns)
+    _scan_history_refill!(_scan_history_columns(recycled, xs, columns), columns)
 _scan_history_buffer(recycled, xs, fill) = _scan_history_buffer(xs, fill)
 
 # The type `_scan_history_buffer(xs, columns)` returns for a vector `xs`, as a
@@ -2798,7 +2801,7 @@ end
 # The checks an authored check makes, one for each argument, in argument order.
 _authored_argument_checks(check::_AuthoredInputCheck) = Any[check]
 _authored_argument_checks(::_AuthoredCallCheck{Types,Names}) where {Types,Names} =
-    Any[_AuthoredInputCheck{T,name}() for (T, name) in zip(Types.parameters, Names)]
+    Any[_AuthoredInputCheck{T,name}() for (T, name) in _zip(Types.parameters, Names)]
 @generated function (::_AuthoredCallCheck{Types,Names})(args::Vararg{Any,N}) where {Types,Names,N}
     checks = _authored_argument_checks(_AuthoredCallCheck{Types,Names}(()))
     Expr(:block, [:($(checks[i])(args[$i])) for i in 1:N]..., :(nothing))
@@ -2890,6 +2893,7 @@ struct _Definitions
     joins::Vector{_Joined}
 end
 _Definitions() = _Definitions(Set{ValueId}(), Dict{ValueId,ValueId}(), _Joined[])
+Base.copy(d::_Definitions) = _Definitions(copy(d.assigned), copy(d.links), copy(d.joins))
 
 mutable struct Graph
     values::Dict{ValueId,Value}          # id => Value

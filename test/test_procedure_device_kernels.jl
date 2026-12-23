@@ -38,6 +38,24 @@ end
     z::Vector{Float64} = counts .* 1
     total = sum(y .* z)
 end
+# Comprehensions: in the kernel's own code, in an expression with a function of
+# its own, over two ranges, converted to a stated type, and one in another.
+@kernel comprehended(a::Float64, xs::Vector{Float64}) = begin
+    y = [a * x + sum(exp.(-x .* xs)) for x in xs]
+    table = [a * x + k for x in xs, k in 1:2]
+    whole = Float64[k for k in eachindex(xs)]
+    nested = [sum([x * z for z in xs]) for x in xs]
+    total = sum(y) + sum(table) + sum([x^2 for x in xs])
+end
+# Pairs of values; entries that the arena has no room for, and a number of them
+# that only a run tells, which stay Julia's own arrays.
+@kernel listed(xs::Vector{Float64}, both::Tuple{Vector{Float64},Vector{Float64}}) = begin
+    paired = [a * k + b for (k, (a, b)) in enumerate(zip(xs, 1:3))]
+    summed = sum(both[1]) - 2 * sum(both[2])
+    large = [x for x in Iterators.filter(>(1), xs)]
+    pairs_of = sum(first, [(x, 2x) for x in xs])
+    small = sum([Int32(2) for x in xs])
+end
 # A division by an exponential is rewritten to a call that takes the exponential
 # as an argument.
 @kernel log_scale(x::Vector{Float64}, s::Float64) = begin
@@ -80,6 +98,14 @@ end
     end
 end
 
+# From 32 entries on Base's `map` over the inputs would allocate at every launch.
+@testset "a method with many inputs, most of them written before they are read" begin
+    unread = [Symbol(:b, k) for k in 1:40]
+    p = Procedure(:many; inputs = [:q => V; [n => V for n in unread]; :h => Float64], outputs = (:q, :b40),
+        body = [Assign(unread, fill(:q, 40)), Call(:q, KernelCallee(moved), (:q, :b7, :h))])
+    check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], (fill(NaN, 2, 3) for _ in unread)..., 0.5))
+end
+
 @testset "a matrix product, a plate and bound data" begin
     X, y = [1.0 2.0; 0.5 -1.0; 3.0 0.25], [0.5, -1.0, 2.0]
     p = Procedure(:densities; inputs = [:beta => V, :m => Float64], outputs = (:a, :b, :c),
@@ -103,6 +129,37 @@ end
     check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], [1 2 3; 4 5 6], [0.5, 1.0, 2.0]))
 end
 
+@testset "comprehensions" begin
+    want = (:y, :table, :whole, :nested, :total)
+    p = Procedure(:listed; inputs = [:a => Float64, :xs => V], outputs = want,
+        body = [Call(want, KernelCallee(comprehended; want), (:a, :xs))])
+    a, xs = [2.0, -1.0, 0.5], [0.5 1.0 2.0; 1.5 0.0 -1.0; 3.0 4.0 0.25]
+    m = check(p, 3, (a, xs))
+    @test interpret(p, a[1], xs[:, 1]).whole == [1.0, 2.0, 3.0]
+    alone = prepare_nonallocating(p)
+    inputs = (a[2], xs[:, 2])
+    @test all(map(isapprox, values(alone(inputs...)), values(interpret(p, inputs...))))
+    @test bytes_of(alone, inputs) == 0
+    extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
+    numbers = fill(-1, 3)
+    results = map(x -> destination(x, 3), values(interpret(p, a[1], xs[:, 1])))
+    extension.launch_kernel!(m, numbers, results, (a, xs))
+    @test all(iszero, numbers) && results[5] ≈ [interpret(p, a[s], xs[:, s]).total for s in 1:3]
+end
+
+@testset "comprehensions over pairs, and those the arena leaves to Julia" begin
+    want = (:paired, :summed, :large, :pairs_of, :small)
+    call(want) = Procedure(:pairs; inputs = [:xs => V, :both => Tuple{V,V}], outputs = want,
+        body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(listed; want), (:xs, :both))])
+    inputs = ([1.0, 2.0, 3.0], ([1.0, 2.0], [0.5, 0.25]))
+    got = prepare_nonallocating(call(want))(inputs...)
+    @test got == interpret(call(want), inputs...)
+    @test got.paired == [2.0, 6.0, 12.0] && got.large == [2.0, 3.0] && got.pairs_of == 6.0 && got.small == 6
+    alone = prepare_nonallocating(call((:paired, :summed)))
+    alone(inputs...)
+    @test bytes_of(alone, inputs) == 0
+end
+
 @testset "one item in storage the method keeps" begin
     target = KernelCallee(spring; want = (:energy, :force))
     p = Procedure(:descent; inputs = [:q => V, :stiffness => V, :h => Float64, :steps => Int], outputs = (:q, :energy),
@@ -113,6 +170,25 @@ end
         inputs = ([sin(i) for i in 1:n], [1.0 + i % 3 for i in 1:n], 0.1, 7)
         result, expected = m(inputs...), interpret(p, inputs...)
         @test keys(result) == keys(expected) && all(map(isapprox, values(result), values(expected)))
+        @test bytes_of(m, inputs) == 0
+    end
+end
+
+@testset "names that hold arrays of earlier passes" begin
+    # As in NUTS: a candidate and an end keep what the next pass computes anew.
+    target, move = KernelCallee(spring; want = (:energy, :force)), KernelCallee(moved)
+    p = Procedure(:keeps; inputs = [:q => V, :stiffness => V, :h => Float64, :steps => Int],
+        outputs = (:candidate, :candidate_force, :last_end, :q),
+        body = [Call((:energy, :force), target, (:q, :stiffness)),
+            Assign((:candidate, :candidate_force, :last_end), (:q, :force, :q)),
+            Repeat(:steps, [Call(:q, move, (:q, :force, :h)), Call((:energy, :force), target, (:q, :stiffness)),
+                Call(:odd, FunctionCallee(:isodd, isodd), :k),
+                If(:odd, [Assign((:candidate, :candidate_force), (:q, :force))], [Assign(:last_end, :q)])]; index = :k)])
+    inputs = ([sin(i) for i in 1:10], [1.0 + i % 3 for i in 1:10], 0.1, 7)
+    for method in (p, update_in_place(p))
+        m = prepare_nonallocating(method)
+        result, expected = m(inputs...), interpret(p, inputs...)
+        @test all(map(isapprox, values(result), values(expected)))
         @test bytes_of(m, inputs) == 0
     end
 end

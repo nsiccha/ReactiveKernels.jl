@@ -3,7 +3,7 @@
 # `Base`; this file is the part that knows both.
 
 """
-    KernelCallee(spec::KernelSpec; have, want, bound = (;), name)
+    KernelCallee(spec::KernelSpec; have, want, bound = (;), name, prepared, results)
 
 A kernel as a callee of a [`Procedures.Procedure`](@ref): the cut of `spec`
 from the ports `have` to the ports `want`, by default its own boundary. A
@@ -11,6 +11,12 @@ from the ports `have` to the ports `want`, by default its own boundary. A
 name in order. The result types are those of the prepared kernel for the
 types of the arguments. `bound` gives inputs their values once and for all, as
 in [`prepare`](@ref): a model with its data.
+
+A caller that has the kernel prepared already passes it as `prepared`: the
+[`prepare`](@ref) of the same cut and the same `bound`, so nothing is prepared
+again. `results`, a tuple of one type per WANT name, says what it returns for
+the arguments it is called with. The types are then not inferred, and nothing
+checks them.
 """
 struct KernelCallee <: Procedures.Callee
     name::Symbol
@@ -18,16 +24,41 @@ struct KernelCallee <: Procedures.Callee
     prepared::Any
     inputs::Tuple{Vararg{Symbol}}
     bound::NamedTuple
+    results::Union{Nothing,Tuple}
+    # The types of a kernel, of its cut and of its data have its names. Nothing
+    # here is compiled again for each of them.
+    KernelCallee(name::Symbol, @nospecialize(spec::KernelSpec), @nospecialize(prepared), @nospecialize(inputs::Tuple),
+                 @nospecialize(bound::NamedTuple), @nospecialize(results)) = new(name, spec, prepared, inputs, bound, results)
 end
-function KernelCallee(spec::KernelSpec; bound::NamedTuple = NamedTuple(),
-                      have = Tuple(n for n in spec.have_names if !haskey(bound, n)), want = Tuple(spec.want_names),
-                      name::Union{Symbol,Nothing} = nothing)
-    view = extract(spec; have = (have..., keys(bound)...), want)
-    isempty(view.want_names) && throw(Procedures.ProcedureError("a kernel callee needs at least one WANT name"))
-    free = Tuple(n for n in view.have_names if !haskey(bound, n))
-    prepared = prepare(view; have = Tuple(view.have_names), bound,
-        want = length(view.want_names) == 1 ? only(view.want_names) : Tuple(view.want_names))
-    KernelCallee(something(name, Symbol(join(view.want_names, "_"))), view, prepared, free, bound)
+KernelCallee(@nospecialize(spec::KernelSpec); bound::NamedTuple = NamedTuple(), have = nothing, want = nothing,
+             name::Union{Symbol,Nothing} = nothing, prepared = nothing,
+             results::Union{Nothing,Tuple{Vararg{Type}}} = nothing) =
+    _kernel_callee(spec, bound, have, want, name, prepared, results)
+_same_ports(ports, names::Vector{Symbol}) =
+    length(ports) == length(names) && _all_of(k -> ports[k] === names[k], eachindex(names))
+_port_list(@nospecialize(ports)) = ports isa Union{Symbol,Value} ? Any[ports] : collect(Any, ports)
+function _kernel_callee(@nospecialize(spec::KernelSpec), @nospecialize(bound::NamedTuple), @nospecialize(have),
+                        @nospecialize(want), name::Union{Symbol,Nothing}, @nospecialize(prepared), @nospecialize(results))
+    data = collect(Symbol, keys(bound))
+    all_have, all_want = getfield(spec, :have_names), getfield(spec, :want_names)
+    ports = append!((have === nothing ? Any[n for n in all_have if !(n in data)] : _port_list(have))::Vector{Any}, data)
+    wanted = want === nothing ? all_want : _port_list(want)
+    # A kernel that is this cut already is not cut again.
+    view = _same_ports(ports, all_have) && _same_ports(wanted, all_want) ? spec : _extract(_without_signature(spec), ports, wanted)
+    ports, wanted = getfield(view, :have_names), getfield(view, :want_names)
+    isempty(wanted) && throw(Procedures.ProcedureError("a kernel callee needs at least one WANT name"))
+    free = filter(!in(data), ports)
+    name = something(name, Symbol(join(wanted, "_")))
+    if prepared === nothing
+        prepared = prepare(view; have = ports, bound, want = length(wanted) == 1 ? only(wanted) : wanted)
+    elseif !(prepared isa PreparedKernel && Symbol[v.name for v in inputs(prepared)] == free &&
+             Symbol[v.name for v in outputs(prepared)] == wanted)
+        throw(Procedures.ProcedureError("the kernel `", name, "` takes ", Tuple(free), " and gives ", Tuple(wanted),
+            "; `prepared` is not `prepare` of that cut"))
+    end
+    results === nothing || length(results) == length(wanted) || throw(Procedures.ProcedureError(
+        "the kernel `", name, "` gives ", length(wanted), " values, and `results` has ", length(results), " types"))
+    KernelCallee(name, view, prepared, Tuple(free), bound, results)
 end
 Base.show(io::IO, c::KernelCallee) = print(io, "KernelCallee(", c.name, ": ", c.spec, ")")
 
@@ -36,6 +67,7 @@ Procedures.callable(c::KernelCallee, externals) = c.prepared
 function Procedures.output_types(c::KernelCallee, inputs::Tuple)
     length(inputs) == length(c.inputs) || throw(Procedures.ProcedureError("the kernel `", c.name,
         "` takes ", length(c.inputs), " values (", join(c.inputs, ", "), "), not ", length(inputs)))
+    c.results === nothing || return c.results
     Procedures._split_outputs(c.name, Base.promote_op(c.prepared, inputs...), length(c.spec.want_names), inputs)
 end
 
@@ -44,9 +76,12 @@ end
 _procedure_binding(c::KernelCallee, externals) = isempty(c.bound) ? c.spec : c.prepared
 _procedure_binding(c::Procedures.FunctionCallee, externals) = c.f
 _procedure_binding(c::Procedures.Mapped, externals) = Procedures.MappedFunction(
-    _mapped_binding(_procedure_binding(c.callee, externals)), c.mapped)
-_mapped_binding(spec::KernelSpec) = KernelCallee(spec).prepared
-_mapped_binding(f) = f
+    _mapped_binding(c.callee, externals), c.mapped)
+_mapped_binding(c::KernelCallee, externals) = c.prepared
+function _mapped_binding(c, externals)
+    f = _procedure_binding(c, externals)
+    f isa KernelSpec ? KernelCallee(f).prepared : f
+end
 function _procedure_binding(c::Procedures.External, externals)
     haskey(externals, c.name) || throw(Procedures.ProcedureError("the open call `", c.name,
         "` needs a kernel or a function: pass `externals = (; ", c.name, " = …)`"))
@@ -103,8 +138,9 @@ function _with_mapped_loops(p::Procedures.Procedure)
         stores = [Procedures.ReplaceSlice(all, all, position, r; dimension = ndims(T), in_place = true)
             for (all, r, T) in zip(all_results, results, stacked)]
         # Results that are arrays have the sizes of the first slice's, which runs
-        # ahead of the loop: a target whose shapes are fixed knows them by then.
-        ahead = any(T -> ndims(T) > 1, stacked)
+        # ahead of the loop: a target whose shapes are fixed knows them by then. So
+        # do numbers that no literal gives, such as a `Float32`.
+        ahead = any(T -> ndims(T) > 1 || !(eltype(T) <: Union{Bool,Int,Float64}), stacked)
         if ahead
             push!(steps, Procedures.Literal(position, 1))
             append!(steps, pass)
@@ -117,7 +153,7 @@ function _with_mapped_loops(p::Procedures.Procedure)
     end
     any(c -> c isa Procedures.Mapped, Procedures.callees(p)) || return p
     body = lowered(p.body)
-    Procedures.Procedure(p.name; inputs = [n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
+    Procedures.Procedure(p.name; inputs = Pair{Symbol,Type}[n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
 end
 
 # The inputs of a procedure that some step replaces a slice of.
@@ -168,5 +204,5 @@ function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple(
     statement = Expr(:(=), :result, Expr(:block, body..., result))
     KernelSpec(Expr(:(=), Expr(:call, Procedures.spelling(target, p.name), arguments...), Expr(:block, statement));
         mod = @__MODULE__,
-        bindings = NamedTuple{Tuple(names)}(Tuple(_procedure_binding(c, externals) for c in called)))
+        bindings = NamedTuple{Tuple(names)}(_tuple(_procedure_binding(c, externals) for c in called)))
 end

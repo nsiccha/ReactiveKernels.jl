@@ -116,7 +116,7 @@ function _jax_padded_reshape(ctx, x, dims, types)
     shape = _jax_fresh(ctx, :block_shape)
     valid = _jax_fresh(ctx, :valid_shape)
     helper = _jax_helper!(ctx, "_rk_block_shape", _JAX_BLOCK_SHAPE)
-    args = [T === Colon ? "None" : d.code for (T, d) in zip(types, sizes)]
+    args = [T === Colon ? "None" : d.code for (T, d) in _zip(types, sizes)]
     _jax_emit!(ctx, shape * ", " * valid * " = " * helper * "(" *
                     join([block.extent; args], ", ") * ")")
     _jax_masked_check(ctx, _PyVal(valid, Bool),
@@ -532,7 +532,7 @@ function _jax_packed_broadcast(ctx, f, args)
     _jax_masked_check(ctx, _PyVal(fits, Bool), repr("broadcast: no operand has the result's " *
         "shape, and a broadcast with a packed matrix stores only as many entries as its " *
         "largest operand (a row against a column of another length gives more)"))
-    storage = unique(o.storage for o in arrays)
+    storage = _unique(o.storage for o in arrays)
     width = _jax_bind!(ctx, :width, _PyVal(length(storage) == 1 ? only(storage) :
                                            "max(" * join(storage, ", ") * ")", Int, true))
     entries = "(" * shape * "[0] * " * shape * "[1])"

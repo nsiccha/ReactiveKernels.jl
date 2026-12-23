@@ -82,16 +82,23 @@ function _kernel_definers(spec::KernelSpec, name::Symbol)
            producers_of(graph, getfield(spec, :ports)[name].id))
 end
 
+# Whether `spec` computes port `name`, or assigns it from another value.
+function _kernel_computes(spec::KernelSpec, name::Symbol)
+    ports = getfield(spec, :ports)
+    haskey(ports, name) || return false
+    !isempty(_kernel_definers(spec, name)) ||
+        haskey(getfield(spec, :graph).definitions.links, ports[name].id)
+end
+
 # For each kernel, the ids of the values whose computation it gives up: of the
 # kernels that compute a name in `names`, the last one keeps it.
-function _kernel_replacements(@nospecialize(specs::Tuple), names)
-    cuts = [Set{ValueId}() for _ in specs]
+function _kernel_replacements(@nospecialize(specs::Tuple), names::Vector{Symbol})
+    cuts = Set{ValueId}[Set{ValueId}() for _ in specs]
     for name in names
-        computing = Int[p for p in eachindex(specs)
-                        if haskey(getfield(specs[p]::KernelSpec, :ports), name) &&
-                           (!isempty(_kernel_definers(specs[p]::KernelSpec, name)) ||
-                            haskey(getfield(specs[p]::KernelSpec, :graph).definitions.links,
-                                   getfield(specs[p]::KernelSpec, :ports)[name].id))]
+        computing = Int[]
+        for p in eachindex(specs)
+            _kernel_computes(specs[p]::KernelSpec, name) && push!(computing, p)
+        end
         length(computing) > 1 || throw(ArgumentError(string(
             "cannot replace `", name, "`: ",
             isempty(computing) ? "none of the merged kernels computes it" :
