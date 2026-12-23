@@ -43,7 +43,8 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
   Enzyme's `dogfood` line at `4f4f8d68` or later, with the libEnzyme build it
   declares. Without this repair (`failed_potrf_zero_adjoint`) it passes NaN to `A`.
 - **FlatPPL**: [`flatppl_source`](flatppl.md) translates both, with `diag(L)`,
-  `L'`, `Matrix(L)`, `LowerTriangular(A)` and `UpperTriangular(A)`. The flag is
+  `L'`, `Matrix(L)`, `LowerTriangular(A)` and `UpperTriangular(A)`. A plate can
+  factor [one matrix per cell](flatppl-cells.md#Form-a-matrix-in-each-cell). The flag is
   that of Julia, except for an infinite entry on the diagonal of `A`: there the
   factorization fails in FlatPPL, and Julia's can succeed. A solve with an
   infinite or NaN entry in `T` or `b` keeps its flag and answers NaN throughout.
