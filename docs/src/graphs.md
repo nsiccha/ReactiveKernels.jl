@@ -88,37 +88,7 @@ prepare(caller)(3.0)
 reads is not computed. The record of `p = pair(x)` holds all of them. A caller
 that needs a plain tuple declares it, `p::Tuple{Float64,Float64} = pair(x)`.
 
-## Two kernels merged into one
-
-`merge` joins two kernels by the names of their values. The result has the
-inputs and outputs of the first one, and can compute the values of both.
-
-```@example graphs
-@kernel growth(x::Float64) = begin
-    y::Float64 = exp(x)
-    total::Float64 = 2y
-end
-@kernel margin(total::Float64) = begin
-    above::Float64 = total - 3
-end
-prepare(merge(growth, margin); want=(:total, :above))(0.5)
-```
-
-A name has one computation. To change one value of an existing kernel, compute
-it in a second kernel and name it in `replace`. Everything that reads the value
-then reads the new one:
-
-```@example graphs
-@kernel linear(x::Float64) = begin
-    y::Float64 = 1 + x
-end
-prepare(merge(growth, linear; replace=(:y,)))(0.5)
-```
-
-Without `replace`, `merge` throws an error that names `y`, since the merged
-kernel could only use one of the two computations. A kernel that declares its
-computation with `@recipe`, as another way to compute the same value, merges
-without it. `compose` does the same for any number of kernels.
+To extend or change an existing kernel, [merge it with another one](merging.md).
 
 ## Helpers supplied at runtime
 
