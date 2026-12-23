@@ -102,10 +102,15 @@ _reported_findings(derivative) = something(derivative.findings, ())
 # accepts. The primal audit exempts it (`_code_logging`), and so does this one.
 _derivative_logging(finding) = any(finding.frames) do frame
     frame.func === Symbol("macro expansion") || return false
-    # Debug info names Base's file `./logging.jl` where its methods say
-    # `logging.jl`.
-    file = chopprefix(String(frame.file), "./")
-    any(source -> file == chopprefix(String(source), "./"), _LOGGING_SOURCES)
+    file = _base_source_name(String(frame.file))
+    any(source -> file == _base_source_name(String(source)), _LOGGING_SOURCES)
+end
+
+# The name Base's methods give one of Base's files, `logging.jl`: debug info
+# says `./logging.jl`, or from GPUCompiler 2.33 on the file's installed path.
+function _base_source_name(file::AbstractString)
+    base = joinpath(normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base"), "")
+    chopprefix(chopprefix(file, base), "./")
 end
 
 # Whether the loaded Enzyme marks the code of a function only called on an
