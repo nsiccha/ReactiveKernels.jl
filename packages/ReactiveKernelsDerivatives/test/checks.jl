@@ -256,6 +256,15 @@ end
 @kernel counts_twice(q::Vector{Float64}, k) = begin
     lp = dot(k, q) + sum(k .* q)
 end
+@kernel minus_counts_times(a::Float64, k) = begin
+    lp = -sum(a .* k)
+end
+@kernel squared_counts_times(a::Float64, k) = begin
+    lp = sum(k .* (k .* a))
+end
+@kernel one_entry_times_counts(q::Vector{Float64}, k) = begin
+    lp = sum((q[1] .* k) .* (1.0 .* k) .^ 2)
+end
 @kernel count_of_three(q::Vector{Float64}, k) = begin
     lp = sum(q) * k * k
 end
@@ -289,6 +298,13 @@ end
     @test of(squared_counts, Vector{Int32}, [0.5, 1.0], Int32[50_000, 3]) == [2.5e9, 9.0]
     @test of(counts_twice, Vector{Int8}, [0.5, 1.0], Int8[100, 3]) == [200.0, 6.0]
     @test of(count_of_three, Int32, [0.5, 1.0], Int32(50_000)) == [2.5e9, 2.5e9]
+    for (K, summed, squared) in ((UInt8, 30.0, 458.0), (Int32, 50_010.0, 2.500000058e9), (UInt64, 30.0, 458.0))
+        k = K[K === Int32 ? 50_000 : 20, 3, 7]
+        of_number(kernel) = prepare(gradient_kernel(kernel; active = :a, types = (; k = Vector{K})); want = :a_bar)(0.5, k)
+        @test of_number(minus_counts_times) == -summed
+        @test of_number(squared_counts_times) == squared
+        @test of(one_entry_times_counts, Vector{K}, [0.5, 1.0], k) == [sum(Float64.(k) .^ 3), 0.0]
+    end
     @test of(angle_to_count, Int32, [1.0], Int32(50_000)) ≈ [50_000 / (1 + 50_000.0^2)]
     @test slope(large_constants, [0.5, 1.0]) ≈ [1e27, 1e27]
 end

@@ -82,8 +82,11 @@ function summed!(b::Builder, T::Type, c)
     write!(b, sum, c)
 end
 function summed_product!(b::Builder, T::Type, x, y)
-    is_number(atom_type(b, x)) && return times!(b, T, summed!(b, T, y), x)
-    is_number(atom_type(b, y)) && return times!(b, T, summed!(b, T, x), y)
+    # A number stays with whole numbers, which it makes floating-point ones: a sum
+    # of whole numbers can wrap around.
+    leaves(n, rest) = is_number(atom_type(b, n)) && !(eltype(atom_type(b, rest)) <: Integer)
+    leaves(x, y) && return times!(b, T, summed!(b, T, y), x)
+    leaves(y, x) && return times!(b, T, summed!(b, T, x), y)
     for (a, other) in ((x, y), (y, x))
         s = made_by(b, a)
         s === nothing && continue
@@ -92,7 +95,7 @@ function summed_product!(b::Builder, T::Type, x, y)
             return over!(b, T, summed_product!(b, T, s.args[1], other), s.args[2])
         s.f === (*) && length(s.args) == 2 || continue
         for (n, rest) in (s.args, reverse(s.args))
-            is_number(atom_type(b, n)) && return times!(b, T, summed_product!(b, T, rest, other), n)
+            leaves(n, rest) && return times!(b, T, summed_product!(b, T, rest, other), n)
         end
     end
     all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, x, y))
