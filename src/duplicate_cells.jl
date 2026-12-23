@@ -545,7 +545,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     pointwise = only(recipe.outputs)
     pid = canon_id(g, pointwise.id)
     _any_of(w -> canon_id(g, w.id) == pid, want) && return nothing
-    consumers = [r for r in pending if _any_of(v -> canon_id(g, v.id) == pid, r.inputs)]
+    consumers = [r for r in pending if pid in _operand_ids(g, r.inputs)]
     length(consumers) == 1 || return nothing
     total = only(consumers)
     fold = _plate_fold_description(total)
