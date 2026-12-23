@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.278
+
+- The runtime checks of a `jax_source` module cost less on a GPU when the
+  caller maps its functions over chains with `jax.vmap`. The compiler put the
+  arithmetic that decides a check into the kernel that combines the chains'
+  answers, which made a few very large kernels. The answers are now stored
+  first. A sampler's warm-up round with 23 such checks (512 chains, 20
+  parameters, RTX 5060 Ti) compiles in half the time and runs in 0.6 times
+  the time, with equal results. Every check stays where it was and raises as
+  before. Export a module again to get this.
+
 ## 0.2.277
 
 - KernelAbstractions 0.10 is accepted beside 0.9.34 and later 0.9 versions.

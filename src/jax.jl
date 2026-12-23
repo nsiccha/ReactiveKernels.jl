@@ -5075,7 +5075,9 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
     @checked.def_vmap
     def checked_batch(axis_size, in_batched, v):
         if axis_size:
-            checked(jnp.all(v))
+            # The lanes' flags are stored first. Without the barrier the GPU
+            # compiler puts what computes them into the reducing kernel.
+            checked(jnp.all(jax.lax.optimization_barrier(v)))
         return (), ()
     # Indexed reads may batch this call: every lane shares its failure guard.
     checked_batch._rk_checks_all_lanes = True
