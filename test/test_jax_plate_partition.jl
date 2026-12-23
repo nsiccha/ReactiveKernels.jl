@@ -2,6 +2,7 @@
 # prepared data (`prepare_data` sorts its rows once) or an argument.
 module JAXPlatePartitionTests
 using ReactiveKernels, Test
+import Enzyme
 using DifferentiationInterface: AutoEnzyme
 include("jax_python.jl")
 include("plate_partition_cases.jl")
