@@ -393,19 +393,41 @@ end
 # Decompose a helper's body, or the `begin … end` block of a `@kernel`
 # statement: `statements`, then the value `result`. `statics` holds the values
 # of a helper's static parameters. `nothing`, with no step left behind, when
-# the body is outside the grammar or no array it makes can be reused.
+# the body is outside the grammar or no array it makes can be reused. Without a
+# helper `f`, the body's own type counts.
 function _decompose_body!(ctx::_FusedDecomposition, statements, result, f, types, statics)
-    S = _static_type(f, types...)
+    S = f === nothing ? nothing : _static_type(f, types...)
+    f === nothing || S isa Type && isconcretetype(S) || return nothing
+    translated = _body_code(ctx, statements, result, statics)
+    translated === nothing && return nothing
+    code, env, value = translated
+    f === nothing && (S = env[value])
     S isa Type && isconcretetype(S) || return nothing
     nested = ctx.guards !== nothing
-    guards = nested ? copy(ctx.guards) : Tuple{Any,Any}[]
+    marks = (length(ctx.ops), length(ctx.caches))
+    out = Any[]
+    if !all(st -> _body_emit!(out, st, env, false), code) ||
+       !nested && !_body_buffers!(out, ctx, marks[1], env, value)
+        resize!(ctx.ops, marks[1])
+        resize!(ctx.caches, marks[2])
+        return nothing
+    end
+    append!(ctx.stmts, out)
+    (value, S)
+end
+
+# A body's translation, the types of its names and the name of its result, or
+# `nothing` for a body outside the grammar.
+function _body_code(ctx::_FusedDecomposition, statements, result, statics)
+    guards = ctx.guards !== nothing ? copy(ctx.guards) : Tuple{Any,Any}[]
     scope, env = Dict{Symbol,Any}(), Dict{Symbol,Any}()
     for (name, value) in pairs(statics)
         scope[name] = value isa Type || isbits(value) && !(value isa Nothing) ? value : nothing
     end
     for (name, operand) in ctx.argmap
         T = get(ctx.argtypes, name, Any)
-        _update_readable_type(T) || _comprehension_operand(T) || return nothing
+        _update_readable_type(T) || _comprehension_operand(T) || _kept_type(T) || _kept_list(T) ||
+            return nothing
         scope[name] = operand
         operand isa Symbol && (env[operand] = T)
         _body_guard(T) && !any(g -> first(g) === operand, guards) && push!(guards, (operand, T))
@@ -438,17 +460,7 @@ function _decompose_body!(ctx::_FusedDecomposition, statements, result, f, types
     end
     value = gensym(:result)
     _body_assign!(code, b, value, result, scope) || return nothing
-    _update_types_settled!(env, code) || return nothing
-    marks = (length(ctx.ops), length(ctx.caches))
-    out = Any[]
-    if !all(st -> _body_emit!(out, st, env, false), code) ||
-       !nested && !_body_buffers!(out, ctx, marks[1], env, value)
-        resize!(ctx.ops, marks[1])
-        resize!(ctx.caches, marks[2])
-        return nothing
-    end
-    append!(ctx.stmts, out)
-    (value, S)
+    _update_types_settled!(env, code) ? (code, env, value) : nothing
 end
 
 # Whether an input of type `T` can be, or hold, an earlier result. An array the
@@ -485,6 +497,7 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     fresh = Set{Int}()
     _body_kept!(fresh, code, origins, env, ctx) || return false
+    _body_entries_stored(code, origins, env) && return false
     reads = _BodyLiveness()
     _body_live!(Set{Symbol}(), reads, code, false)
     for (j, names) in reads.repeated
@@ -510,6 +523,7 @@ end
 # sharing memory with it.
 _body_step_operands(::_FillForUpdate{F,N}, operands) where {F,N} = N
 _body_step_operands(::_CopyForUpdate, operands) = 1
+_body_step_operands(::_CollectEntriesStep{E,N}, operands) where {E,N} = N
 _body_step_operands(op, operands) = length(operands)
 
 
@@ -529,7 +543,7 @@ function _body_unguarded!(fresh::Set{Int}, ex, reads, origins, returned::Set{Int
         may_be_input(name) = j in returned &&
             _BODY_INPUT in get(origins, name, (_BODY_INPUT,)) &&
             _body_may_share(get(env, name, Any), T)
-        if !(op isa Union{_FillForUpdate,_CopyForUpdate})
+        if !(op isa Union{_FillForUpdate,_CopyForUpdate,_CollectEntriesStep})
             operands = op isa Union{_MaterializeStep,_CollectStep} ? Set{Symbol}() :
                 _symbol_refs!(Set{Symbol}(), Expr(:tuple, ex.args[3:end]...))
             own(name) = haskey(reads.repeated, j) && j in get(origins, name, ())

@@ -1014,8 +1014,9 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
             have_free, constants, ops, caches, slots, fold_values)
     end
     step = _nonalloc_step_index(node, length(ops))
-    # The prepared gradient a step keeps belongs to the primal program.
-    if step !== nothing && ops[step] isa _KeptGradientStep
+    # What the step of a derivative kernel or of a kernel keeps belongs to the
+    # primal program.
+    if step !== nothing && ops[step] isa Union{_KeptGradientStep,_KeptKernelStep}
         push!(slots.elided, step)
         return _ad_na_walk(_plain_call(step, node.args[4:end]...), tainted,
             have_free, constants, ops, caches, slots, fold_values)

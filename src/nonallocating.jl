@@ -1248,6 +1248,11 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
     _nonalloc_vect_operand(node) && return _decompose_vcat_numbers(ctx, Any[node])
     if node.head === :call && !isempty(node.args)
         callee = node.args[1]
+        callee isa QuoteNode && callee.value isa _KernelPreparedChild &&
+            return _decompose_child(ctx, callee.value, node.args[2:end])
+        names = _named_tuple_constructor(callee)
+        names === nothing || length(node.args) != 2 ||
+            return _decompose_named_tuple(ctx, names, node.args[2])
         callee isa Symbol || callee isa Expr || callee isa GlobalRef ||
             return nothing
         callee isa Symbol ||
@@ -1279,8 +1284,10 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
     (node.head === :if || node.head === :elseif) && 2 <= length(node.args) <= 3 &&
         return _decompose_branch(ctx, node)
     node.head === :tuple && return _decompose_tuple(ctx, node)
-    (node.head === :comprehension || node.head === :typed_comprehension) &&
-        return _decompose_comprehension(ctx, node)
+    if node.head === :comprehension || node.head === :typed_comprehension
+        d = _decompose_comprehension(ctx, node)
+        return d === nothing ? _decompose_collection(ctx, node) : d
+    end
     nothing
 end
 
@@ -1305,6 +1312,25 @@ function _decompose_tuple(ctx::_FusedDecomposition, node::Expr)
     args, types = decomposed
     all(t -> t isa Type && isconcretetype(t), types) || return nothing
     (Expr(:tuple, args...), Tuple{types...})
+end
+
+# `NamedTuple{names}(values)` of a tuple, as a call of a kernel with several
+# results is spelled.
+function _named_tuple_constructor(callee)
+    Meta.isexpr(callee, :curly, 2) && Meta.isexpr(callee.args[2], :tuple) || return nothing
+    callee.args[1] == GlobalRef(Core, :NamedTuple) ||
+        callee.args[1] == Expr(:., :Core, QuoteNode(:NamedTuple)) || return nothing
+    names = callee.args[2].args
+    all(name -> name isa QuoteNode && name.value isa Symbol, names) || return nothing
+    Tuple(name.value for name in names)
+end
+function _decompose_named_tuple(ctx::_FusedDecomposition, names::Tuple, node)
+    d = _decompose(ctx, node, false)
+    d === nothing && return nothing
+    value, T = d
+    T isa DataType && isconcretetype(T) && T <: Tuple && fieldcount(T) == length(names) || return nothing
+    (Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple), Expr(:tuple, map(QuoteNode, names)...)), value),
+     NamedTuple{names,T})
 end
 
 # The names and the values of a named tuple's syntax, or `nothing` for a tuple
@@ -1452,9 +1478,13 @@ end
 function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
                                   rawargs, lazy_scale::Bool = false)
     if f === Base.collect
-        d = _decompose_comprehension(ctx, Expr(:call, callee, rawargs...))
+        node = Expr(:call, callee, rawargs...)
+        d = _decompose_comprehension(ctx, node)
+        d === nothing && (d = _decompose_collection(ctx, node))
         d === nothing || return d
     end
+    f === stack && length(rawargs) == 1 && !Meta.isexpr(only(rawargs), :parameters) &&
+        return _decompose_stack(ctx, only(rawargs))
     # Scalar sum with runtime `init` keeps the exact keyword call, while its
     # array operands can use the ordinary reusable steps. Dimensional
     # reductions use `_RowReduceStep` below. Other keyword shapes retain the
@@ -1661,6 +1691,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
      (f === _native_vcat && T <: Vector && isbitstype(eltype(T)) &&
       all(t -> t isa Type && t <: _NativeColumnOperand, types))) &&
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
+    f === _collect_entries && return _decompose_collect_entries(ctx, args, types)
     (f === Base.zeros || f === Base.ones) &&
         ((args, types) = _fill_dimensions(ctx, args, types))
     made = _decompose_body_array(ctx, f, args, types, T)
