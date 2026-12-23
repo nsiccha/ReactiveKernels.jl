@@ -4189,6 +4189,17 @@ const _PR_REFUSAL_SCOPE = :ReactiveKernels_plate_reverse_refusal
     nothing
 end
 
+# A build that finds each site's call signature itself, in the plate calls of
+# the exemplar run (`_PRPlateRecord`), and so needs no probe: how many sites a
+# probe would have checked, whether every signature was found, and what the
+# exemplar run threw (`_ad_na_seed!`).
+mutable struct _PRRecording
+    eligible::Int
+    complete::Bool
+    threw::Union{Nothing,Some{Any}}
+end
+_PRRecording() = _PRRecording(0, true, nothing)
+
 # Site numbers follow the structural plate walk, including candidates omitted
 # on a retry. Usually the clean program carries its allowed signature types.
 # With all arms retained, the checked signatures are data of this preparation
@@ -4199,9 +4210,10 @@ struct _PRSites
     selected::Union{Nothing,Vector{Type}}
     slots::Vector{Pair{Int,_PlateTapeSlot}}
     schedules::Union{Nothing,Vector{Vector{DataType}}}
+    recording::Union{Nothing,_PRRecording}
 end
-_PRSites(marks, allowed, selected, schedules = nothing) =
-    _PRSites(marks, allowed, selected, Pair{Int,_PlateTapeSlot}[], schedules)
+_PRSites(marks, allowed, selected, schedules = nothing, recording = nothing) =
+    _PRSites(marks, allowed, selected, Pair{Int,_PlateTapeSlot}[], schedules, recording)
 
 const _PR_MARKS_SCOPE = :ReactiveKernels_plate_reverse_marks
 _pr_marks() = get(task_local_storage(), _PR_MARKS_SCOPE, nothing)::Union{Nothing,_PRSites}
@@ -4254,9 +4266,183 @@ Base.Experimental.@compiler_options optimize=1
 @noinline run(f::F, args::Vararg{Any,N}) where {F,N} = Base.@inline f(args...)
 end
 
-function _pr_prepared_call(build, allowed, check_visits, ast = nothing)
+# The plate calls an exemplar run made (`_ad_exemplar_run!`): for each plate
+# program call of the body, in order, the operands of its calls, one entry for
+# each combination of operand types and sizes.
+struct _PRPlateRecord
+    calls::Vector{Vector{Any}}          # the operand expressions
+    visits::Vector{Dict{UInt,Tuple}}    # the operands
+end
+_PRPlateRecord() = _PRPlateRecord(Vector{Any}[], Dict{UInt,Tuple}[])
+function _pr_begin_record!(record::_PRPlateRecord, calls)
+    append!(empty!(record.calls), calls)
+    empty!(record.visits)
+    foreach(_ -> push!(record.visits, Dict{UInt,Tuple}()), calls)
+end
+
+# The sizes a rule's choice can depend on (`_pr_rule_applies`): an operand's
+# own, those of its elements (a plate's axes), and that of the array it reads
+# from (a gathered operand).
+Base.@nospecializeinfer function _pr_size_key(@nospecialize(x), key::UInt)
+    if x isa Union{Tuple,NamedTuple}
+        for i in 1:nfields(x)
+            key = _pr_size_key(getfield(x, i), key)
+        end
+    elseif x isa AbstractArray
+        key = hash(size(x), key)::UInt
+        parent(x) === x || (key = _pr_size_key(parent(x), key))
+    end
+    key
+end
+Base.@nospecializeinfer @noinline function _pr_note_plate!(
+        record::Vector{Dict{UInt,Tuple}}, k::Int, @nospecialize(operands...))
+    visits = record[k]
+    key = _pr_size_key(operands, hash(typeof(operands)))
+    haskey(visits, key) || (visits[key] = operands)
+    nothing
+end
+
+# `node` with a note of its operands before each plate program call, for a run
+# whose driver keeps them (`_ADExemplarRun.Driver`). `calls` collects each
+# call's operand expressions.
+function _pr_noting_plates!(calls::Vector{Vector{Any}}, node)
+    node isa Expr && node.head !== :quote || return node
+    call = node.head === :(=) ? node.args[2] : node
+    if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
+        push!(calls, call.args[2:end])
+        visits = Expr(:call, GlobalRef(Core, :getfield), _CACHE_APPLY_ARG, QuoteNode(:visits))
+        note = Expr(:call, GlobalRef(@__MODULE__, :_pr_note_plate!), visits, length(calls),
+                    call.args[2:end]...)
+        return Expr(:block,
+            Expr(:||, Expr(:call, GlobalRef(Core, :(===)), visits, nothing), note), node)
+    end
+    Expr(node.head, Any[_pr_noting_plates!(calls, arg) for arg in node.args]...)
+end
+
+function _pr_program_calls!(found::Vector{Any}, node)
+    node isa Expr && node.head !== :quote || return found
+    node.head === :call && first(node.args) isa _PlateProgram && push!(found, node)
+    foreach(arg -> _pr_program_calls!(found, arg), node.args)
+    found
+end
+
+# The names `node` binds once, to an entry of the constants table: a step the
+# rewrite folded, or a bound array.
+function _pr_constant_slots!(slots::Dict{Symbol,Int}, node)
+    node isa Expr && node.head !== :quote || return slots
+    if node.head === :(=) && node.args[1] isa Symbol
+        slot = haskey(slots, node.args[1]) ? nothing : _constant_slot(node.args[2])
+        slots[node.args[1]] = slot === nothing ? 0 : slot
+    end
+    foreach(arg -> _pr_constant_slots!(slots, arg), node.args)
+    slots
+end
+
+# The views among a kernel's bound and folded values. Each reaches the backend
+# as a copy (`_externalize_bound_value`), so a plate that reads one, by whatever
+# name, meets an array of the copy's type in the finished program.
+Base.@nospecializeinfer function _pr_bound_views!(views::Vector{Any}, @nospecialize(value))
+    if value isa SubArray
+        push!(views, value)
+    elseif value isa Union{Tuple,NamedTuple}
+        for i in 1:nfields(value)
+            _pr_bound_views!(views, getfield(value, i))
+        end
+    end
+    views
+end
+_pr_bound_views(constants) = _pr_bound_views!(Any[], constants)
+
+# An operand of the exemplar run as the finished program has it, or `nothing`
+# for one made from a bound view: its type there is not known here.
+Base.@nospecializeinfer function _pr_finished_operand(@nospecialize(x), views::Vector{Any})
+    isempty(views) && return Some{Any}(x)
+    if x isa Union{Tuple,NamedTuple}
+        parts = _runtime_map(v -> _pr_finished_operand(v, views), x)
+        for i in 1:nfields(parts)
+            getfield(parts, i) === nothing && return nothing
+        end
+        return Some{Any}(_runtime_map(something, parts))
+    elseif x isa AbstractArray
+        _identical_in(x, views) && return Some{Any}(_externalize_bound_value(x, true))
+        outer = x
+        while parent(outer) !== outer
+            outer = parent(outer)
+            for v in views
+                (v === outer || parent(v) === outer) && return nothing
+            end
+        end
+    end
+    Some{Any}(x)
+end
+
+# The signatures the program call `call` of the rewritten body takes its rule
+# with (`Union{}` if it takes none), as a probe of that body would record them:
+# from the operands `record` holds for the same call of the original body.
+# `nothing` if they do not tell. A wrong signature cannot give a wrong
+# derivative: the prepared program checks each call against it and runs the
+# plate inline where it does not match.
+function _pr_recorded_signature(record::_PRPlateRecord, calls, slots, views, kernel,
+                                schedules, call::Expr, rule)
+    # Both bodies hold the same calls in the same order unless the rewrite kept
+    # a plate's statements inline.
+    length(calls) == length(record.calls) || return nothing
+    k = findfirst(c -> c === call, calls)
+    selected = Type[Union{}]
+    probe = _PRObserveSchedule(selected, 1)
+    for seen in values(record.visits[k])
+        operands = Any[]
+        for arg in call.args[2:end]
+            slot = arg isa Symbol ? get(slots, arg, 0) : something(_constant_slot(arg), 0)
+            if slot > 0
+                push!(operands, _externalize_bound_value(kernel.constants[slot], true))
+            elseif arg === _CALLABLES_ARG
+                push!(operands, schedules === nothing ? kernel.callables :
+                                (kernel.callables..., schedules))
+            elseif arg isa Symbol
+                i = findfirst(isequal(arg), record.calls[k])
+                i === nothing && return nothing
+                operand = _pr_finished_operand(seen[i], views)
+                operand === nothing && return nothing
+                push!(operands, something(operand))
+            else
+                i = _callable_slot(arg)
+                i === nothing && return nothing
+                push!(operands, kernel.callables[i])
+            end
+        end
+        push!(operands, _PlateTapeSlot())
+        Base.invokelatest(_PRProbe.run, _pr_rule_applies, rule, _tuple(operands), probe)
+    end
+    only(selected)
+end
+
+function _pr_without_rules(build, err)
+    @warn "The native plate-rule check threw at the exemplar. Preparing the plates inline." exception = err
+    with_plate_reverse(build, false), nothing
+end
+
+# `recorded` says that the build evaluates the program at the exemplar and
+# notes its plate calls, as a non-allocating kernel's does. It then finds the
+# signatures while it builds, and no probe runs. Where it cannot (an operand
+# exists only in the rewritten body), a probe does.
+function _pr_prepared_call(build, allowed, check_visits, ast = nothing, recorded::Bool = false)
     _plate_reverse_enabled() || return build(), nothing
     schedules = check_visits && _has_all_arm_plates(ast) ? Vector{DataType}[] : nothing
+    if allowed === nothing && check_visits && recorded
+        recording = _PRRecording()
+        sites = _PRSites(_PlateRuleMark[], Dict{Int,Type}(), nothing, schedules, recording)
+        candidate = _pr_collecting_marks(build, sites)
+        recording.eligible == 0 && return candidate, nothing
+        # A probe would evaluate the same steps at the same exemplar.
+        recording.threw === nothing || return _pr_without_rules(build, something(recording.threw))
+        if recording.complete
+            schedules === nothing && isempty(sites.marks) &&
+                return with_plate_reverse(build, false), nothing
+            return candidate, sites
+        end
+        schedules === nothing || empty!(schedules)
+    end
     if allowed === nothing && check_visits
         selected = Type[]
         probe = _PRSites(_PlateRuleMark[], nothing, selected, schedules)
@@ -4269,8 +4455,7 @@ function _pr_prepared_call(build, allowed, check_visits, ast = nothing)
                               map(DifferentiationInterface.unwrap, contexts)...)
         catch err
             err isa InterruptException && rethrow()
-            @warn "The native plate-rule check threw at the exemplar. Preparing the plates inline." exception = err
-            return with_plate_reverse(build, false), nothing
+            return _pr_without_rules(build, err)
         end
         allowed = Dict{Int,Type}(i => types for (i, types) in pairs(selected) if types !== Union{})
         schedules === nothing && isempty(allowed) && return with_plate_reverse(build, false), nothing
@@ -4927,7 +5112,8 @@ function _pr_finished_names(body)
     finished
 end
 
-function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing)
+function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing,
+                                   record::Union{Nothing,_PRPlateRecord} = nothing)
     outer_active = _pr_body_activity(ast.args[2], Set{Symbol}(active_ports))
     lazy = _pr_lazy_cell_arrays(ast.args[2])
     report = Any[]
@@ -4942,6 +5128,10 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
     # A tape slot belongs to one preparation and can keep what a rule measures
     # of its constants; a mark cannot (`_pr_cached_exponents`).
     constants = tape_slot === nothing ? nothing : _pr_constant_names(ast.args[2])
+    calls = record === nothing ? Any[] : _pr_program_calls!(Any[], ast.args[2])
+    slots = record === nothing ? Dict{Symbol,Int}() :
+        _pr_constant_slots!(Dict{Symbol,Int}(), ast.args[2])
+    views = record === nothing ? Any[] : _pr_bound_views(kernel.constants)
     function replace(node, checked::Bool = false)
         if node isa Expr && node.head === :(=) && node.args[2] isa Expr &&
                 node.args[2].head === :call && first(node.args[2].args) isa _PlateProgram
@@ -4959,6 +5149,18 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
                            for (i, a) in enumerate(node.args[2].args[2:end])]
             sites !== nothing &&
                 length(operands) < _PLATE_CALL_MAX_ARGUMENTS || return node
+            recording = sites.recording
+            if recording !== nothing
+                recording.eligible += 1
+                signature = recording.complete && record !== nothing ?
+                    _pr_recorded_signature(record, calls, slots, views, kernel, sites.schedules,
+                                           node.args[2], rule) : nothing
+                if signature === nothing
+                    recording.complete = false
+                    return node
+                end
+                signature === Union{} || (sites.allowed[ordinal[]] = signature)
+            end
             allowed = sites.allowed === nothing ? Any : get(sites.allowed, ordinal[], Union{})
             allowed === Union{} && sites.schedules === nothing && return node
             mark = _PlateRuleMark(ordinal[])
