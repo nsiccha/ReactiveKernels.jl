@@ -255,3 +255,238 @@ end
     @test occursin("writes into `x`, which the kernel reads afterwards", refused(jax_second_input))
     @test refused(jax_second_own_input) == ""
 end
+
+# A helper that names the fields as they are named, one that writes its first
+# row, and one that takes another array for its argument in a loop.
+@traceable second_same_names(cache, x) = begin
+    d = cache.d
+    e = cache.e
+    d .= x
+    e .= d ./ 2
+    sum(d) + sum(e)
+end
+@traceable second_clear_first!(rows) = begin
+    r = rows[1]
+    r .= 0.0
+    nothing
+end
+@traceable second_shrunk(x, at) = begin
+    for k in 1:3
+        z = x[at]
+        z[1] = 0.0
+        x = x .- sum(z)
+    end
+    x
+end
+
+# Names that share no array where they are read, and longer ways to share one.
+@kernel jax_second_apart(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    # A view stored into a vector of arrays is copied.
+    snapshots = let a = copy(m), r = [copy(x), copy(x)]
+        v = view(a, :, 1)
+        for k in 1:2
+            v .= x .* k
+            r[k] = v
+        end
+        r[1] .+ a[:, 1]
+    end
+    # So is an array of integers among vectors of floats.
+    converted = let a = [1, 2, 3], r = [a, x]
+        r[1] .= 0.0
+        a
+    end
+    swapped = let now = copy(x), next = zeros(3)
+        for k in 1:3
+            next .= 2 .* now
+            now, next = next, now
+        end
+        now
+    end
+    turned = let now = copy(x), next = zeros(3)
+        for k in 1:3
+            next .= 2 .* now
+            old = now
+            now = next
+            next = old
+        end
+        now
+    end
+    # The inner `c` is a number.
+    reused = let a = copy(m), c = view(a, :, 1)
+        for k in 1:2
+            for c in 1:3
+                a[c, 1] += x[c]
+            end
+        end
+        a[:, 1]
+    end
+    slice = let c = m[:, 1]
+        c .-= 1.0
+        sum(c)
+    end
+    slices = [begin
+        z = x[1:2]
+        z[1] = 0.0
+        sum(z) + k
+    end for k in 1:3]
+    shrunk = second_shrunk(x, [1, 2])
+    fields = second_same_names((; d = zeros(3), e = zeros(3)), x)
+    replaced = let s = (; a = copy(x), n = 1)
+        t = merge(s, (; a = copy(s.a)))
+        v = t.a
+        v .= 0.0
+        s.a
+    end
+    parts = let p = copy(x)
+        u = p[1:1]
+        w = p[2:3]
+        p = (; u, w)
+        u[1] = 0.0
+        p.w
+    end
+    again = sum(m) + sum(x) + slice
+end
+@kernel jax_second_shared(x::Vector{Float64}) = begin
+    first_row = let r = [x .* i for i in 1:2]
+        second_clear_first!(r)
+        r[1]
+    end
+    float_of = let a = copy(x)
+        b = float(a)
+        b .= 0.0
+        a
+    end
+    gathered = let a = copy(x), at = [1, 2]
+        z = @views a[at]
+        z .= 0.0
+        a
+    end
+    skipped = let a = copy(x), b = copy(x)
+        for k in 1:3
+            b = a
+            b .+= k
+        end
+        a
+    end
+end
+
+# A local function that writes its own argument, a copy that is not read later.
+@kernel jax_second_local_apart(x::Vector{Float64}) = begin
+    y = let a = copy(x), s = 0.0, f = (w, c) -> begin
+            w .+= c
+            sum(w)
+        end
+        for k in 1:2
+            s += f(2 .* a, k) + k
+            b = copy(a)
+            s += f(b, k) * k
+        end
+        a .+ s
+    end
+end
+
+@testset "jax_source: names that share no array, and longer ways to share one" begin
+    x, m = [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0]
+    for (spec, args) in ((jax_second_apart, (x, m)), (jax_second_shared, (x,)),
+                         (jax_second_local_apart, (x,)))
+        want = Tuple(o.name for o in outputs(spec))
+        native = prepare(spec; want)(map(copy, args)...)
+        source = jax_source(spec; want)
+        rk_jax_available() || continue
+        emitted = rk_jax_evaluate(source, :kernel, args).value
+        for (name, n, e) in zip(want, native, emitted)
+            @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
+        end
+    end
+end
+
+# A link the translation cannot follow is an error where it was a silent loss.
+@kernel jax_second_zip(x::Vector{Float64}) = begin
+    y = let a = [x .* i for i in 1:2]
+        for (row, s) in zip(a, [2.0, 3.0])
+            row .*= s
+        end
+        a[1]
+    end
+end
+@kernel jax_second_mapped(x::Vector{Float64}) = begin
+    y = let a = [x .* i for i in 1:2]
+        s = map(q -> begin
+            q .*= 2
+            sum(q)
+        end, a)
+        a[1] .+ s[1]
+    end
+end
+@kernel jax_second_moved(x::Vector{Float64}) = begin
+    y = let a = zeros(3, 2), p = [1, 1]
+        v = view(a, :, p[1])
+        p[1] = 2
+        v .= x
+        a[:, 2]
+    end
+end
+@kernel jax_second_twice(x::Vector{Float64}) = begin
+    y = let a = copy(x), rows = [a, a]
+        a .+= 1
+        rows[2]
+    end
+end
+@kernel jax_second_local(x::Vector{Float64}) = begin
+    y = let a = copy(x), f = w -> begin
+            w .+= 1
+            sum(w)
+        end
+        s = f(a)
+        a .+ s
+    end
+end
+@kernel jax_second_nested(x::Vector{Float64}) = begin
+    y = let a = copy(x), s = (; inner = (; a))
+        a .+= 1
+        s.inner.a
+    end
+end
+@kernel jax_second_reshaped(x::Vector{Float64}) = begin
+    y = let v = zeros(6), n = 2
+        a = reshape(v, n, :)
+        n = 3
+        v .= 1.0
+        a[1, :]
+    end
+end
+@kernel jax_second_branch_input(x::Vector{Float64}) = begin
+    z = if x[1] > 0
+        x .+= 1
+        sum(x)
+    else
+        0.0
+    end
+    y = x .+ z
+end
+@kernel jax_second_turned_row(m::Matrix{Float64}) = begin
+    y = let r = [m .* i for i in 1:2]
+        r[1] = permutedims(r[1])
+        r[1]
+    end
+end
+@testset "jax_source: a store that cannot be followed is refused" begin
+    refused(spec) = try
+        jax_source(spec; want = :y)
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+    for spec in (jax_second_zip, jax_second_mapped, jax_second_moved, jax_second_nested,
+                 jax_second_reshaped)
+        @test occursin(r"shares, and `[as]` is read afterwards|mutates the outer local `a`", refused(spec))
+    end
+    @test occursin("writes into an array that `rows` shares", refused(jax_second_twice))
+    @test occursin("passes `a` to a local function that writes into it", refused(jax_second_local))
+    @test occursin("writes into `x`, which the kernel reads afterwards", refused(jax_second_branch_input))
+    # The shapes are known when the module is traced.
+    if rk_jax_available()
+        m, source = [4.0 1.0; 2.0 1.0; 5.0 3.0], jax_source(jax_second_turned_row; want = :y)
+        @test_throws Exception rk_jax_evaluate(source, :kernel, (m,))
+    end
+end

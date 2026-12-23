@@ -1711,9 +1711,10 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
         if dense && _jax_is_array(v.T) && !_jax_ragged(v.T)
             isempty(v.extent) || _jax_error("`", lhs, " = ...` stores a row with a length of its own ",
                 "among rows of one length, which has no JAX translation yet", _jax_where(ctx))
-            # A row of another length fails here: `.set` would repeat one entry.
-            stored = _PyVal("jnp.reshape(" * stored.code * ", " * _py_atom(target.code) * ".shape[1:])",
-                            stored.T)
+            # A row of another shape fails here: `.set` would repeat one entry.
+            row, rows = stored.code, _py_atom(target.code)
+            stored = _PyVal(_jax_rank(v.T) == 1 ? "jnp.reshape(" * row * ", " * rows * ".shape[1:])" :
+                "jnp.concatenate((" * _py_atom(row) * "[None], " * rows * "[:0]))[0]", stored.T)
         end
         update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
         _jax_emit!(ctx, name * " = " * _jax_empty_axis_write(ctx, target, indexed, update))
@@ -4212,7 +4213,7 @@ end
 function _jax_carried_names!(ctx::_JaxContext, names::Set{Symbol}, ex)
     _jax_assigned_names!(names, ex)
     _jax_argument_writes!(names, ex, s -> haskey(ctx.locals, s),
-                          head -> _jax_call_callee(ctx, head), Dict{Tuple{Any,Int},Bool}())
+                          head -> _jax_call_callee(ctx, head), _jax_written_arguments(ctx))
 end
 
 # Julia's conditional opens no scope: a local first assigned in its arms is
@@ -6142,6 +6143,15 @@ _jax_writer(outer_ex) =
 function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set{Symbol})
     ex isa Expr || return nothing
     ex.head in (:quote, :inert, :meta, :line) && return nothing
+    if ex.head === :macrocall && ex.args[1] === _JAX_ADDED_STORE
+        a = ex.args[2].value
+        (a.name in shadowed || !haskey(ctx.locals, a.name)) && return nothing
+        # The types of the names inside are not known here.
+        type(x) = x isa Symbol && !(x in shadowed) && haskey(ctx.locals, x) ? _jax_source_type(ctx, x) : nothing
+        any(((l, _),) -> _jax_link_apart(type, l, a.missed.through), a.missed.steps) && return nothing
+        _jax_error(_jax_writer(outer_ex), "` mutates the outer local `", a.name,
+                   "`, which has no JAX translation", _jax_where(ctx))
+    end
     if ex.head === :-> && length(ex.args) == 2
         inner = _jax_binder_names!(copy(shadowed), ex.args[1])
         return _jax_lambda_check_writes!(ctx, ex.args[2], outer_ex, inner)
@@ -11709,7 +11719,8 @@ end
 # the body left it, or as it was when the body rebound the name.
 function _jax_written_parameters(f, names, arguments, frame::_JaxFrame)
     rebound, inplace = Set{Symbol}(), Set{Symbol}()
-    _jax_write_targets!(rebound, inplace, frame.source)
+    # The translation notes the stores it added (`_jax_added_store`).
+    _jax_write_targets!(rebound, inplace, _jax_kept_stores(a -> false, frame.source))
     written = Pair{Int,_PyVal}[]
     for (k, (n, a)) in enumerate(zip(names, arguments))
         _jax_is_array(a.T) && !_jax_slots(a) && haskey(frame.locals, n) || continue
@@ -13132,10 +13143,10 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourc
 end
 function _jax_source_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourceOp, inputs)
     f = op.f
+    _has_source(recipe) && _jax_check_statement_stores(ctx, p, recipe, inputs)
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
-    _jax_check_statement_stores(ctx, p, recipe)
     # The JAX plate is already a batched array. Use its native reduction
     # when the resolved mapper, operator and seed have the same sum type.
     length(inputs) == 1 && _jax_is_array(only(inputs).T) &&

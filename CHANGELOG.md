@@ -55,8 +55,13 @@ are recorded in the git history only.
   array reaches the array, and the other way round: `b = a; b .+= 1`,
   `v = view(a, :, 1); v .= x`, `v = r.field; v[1] = x`,
   `for r in rows; r .*= 2; end`. Before, only the name that was written had the
-  new values. Where the names may share an array but need not, as after
-  `b = flag ? a : c`, reading the other name later is an error that names it.
+  new values.
+- **Breaking:** in `jax_source`, reading the other name after such a store is an
+  error where the names may share an array but need not, as after
+  `b = flag ? a : c`, or where the store has no spelling through the other name:
+  a row that `zip` or `map` hands out, an array held in two places of a list, or
+  one that a local function wrote into. Some of these gave right values before:
+  read the name that was written, or write into a `copy`.
 - **Breaking:** `jax_source` refuses a kernel statement that writes into one of
   its inputs, `x .+= 1`, when a later statement reads `x`. It used the old
   values there. Write into `copy(x)`.
@@ -67,6 +72,8 @@ are recorded in the git history only.
   to the type its destination holds, and throws `DimensionMismatch` when the
   lengths do not fit. `b .= x ./ 2` stored fractions into a vector of integers,
   and `a .= x` could make `a` longer.
+- **Fixed, wrong results:** in `js_source`, `v = vec(m)` shares the entries of
+  the matrix `m`, so a store into either reaches the other. `v` was a copy.
 
 ## 0.2.261
 

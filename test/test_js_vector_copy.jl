@@ -118,6 +118,41 @@ end
     y = stored_rows(x)
     return y
 end
+# `vec` shares the matrix's entries: each sees the other's stores.
+function stored_through_vec(m)
+    a = copy(m)
+    v = vec(a)
+    v .+= 1
+    v[2] = 9.0
+    a, copy(v)
+end
+function stored_under_vec(m)
+    a = copy(m)
+    v = vec(a)
+    a[2, 1] = 9.0
+    a[:, 1] = 2 .* a[:, 1]
+    a .+= 1
+    v .* 1.0, v
+end
+@kernel store_through_vec(m) = begin
+    y = stored_through_vec(m)
+    return y
+end
+@kernel store_under_vec(m) = begin
+    y = stored_under_vec(m)
+    return y
+end
+@kernel store_in_totals(m) = begin
+    y = let v = vec(sum(m; dims = 1))
+        v .+= 1
+        v
+    end
+    return y
+end
+@kernel read_vec(m) = begin
+    y = vec(m)
+    return y
+end
 copy_loss_reference(x) = sum(abs2, Vector{Float64}(x))
 @kernel copy_loss(x) = begin
     y = copy_loss_reference(x)
@@ -182,6 +217,12 @@ end
     for spec in (store_in_two, store_in_matrix)
         check(spec, (; x = Vector{Float64}), [([1.0, 3.0],), ([8.0],), ([1.0, 2.0, 3.0],), (Float64[],)])
     end
+    matrices = [([1.0 3.0; 2.0 4.0; 5.0 7.0],), ([1.0 3.0; 2.0 4.0],), ([1.0; 2.0;;],)]
+    for spec in (store_through_vec, store_under_vec, store_in_totals)
+        @test occursin("_rk_vec_shared", check(spec, (; m = Matrix{Float64}), matrices))
+    end
+    # Without a store in the module a copy gives the same numbers.
+    @test !occursin("_rk_vec_shared", check(read_vec, (; m = Matrix{Float64}), matrices))
     check(copy_owned, (; x = Vector{Float64}),
         [(Float64[],), ([2.0],), ([2.0, 3.0, 4.0],)])
     check(copy_guarded, (; x = Vector{Float64}, enabled = Bool),
