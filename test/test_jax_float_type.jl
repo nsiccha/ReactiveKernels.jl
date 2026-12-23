@@ -537,3 +537,141 @@ end
         @test_skip false
     end
 end
+
+# The limits of 64-bit integers in the checks of an integer division and of a
+# conversion to an integer. Without its 64-bit mode JAX holds those integers
+# in 32 bits and refuses a wider Python integer beside them; with it, a wider
+# one beside a caller's int32 value wraps (snag jax-float32-modu-3086c326).
+@kernel jax_limit_division(a::Int, b::Int) = begin
+    result = div(a, b)
+    return result
+end
+@kernel jax_limit_int(x::Float64) = begin
+    result = Int(x)
+    return result
+end
+@kernel jax_limit_entries(x::Float64) = begin
+    result = sum(Int.([x, 1.0]))
+    return result
+end
+@kernel jax_limit_uint32(n::Int) = begin
+    result = UInt32(n)
+    return result
+end
+@kernel jax_limit_signed(n::Int) = begin
+    result = Int(UInt64(n))
+    return result
+end
+# Inputs of no declared type: a `Float64` module takes a caller's int32 there.
+@kernel jax_limit_open_division(a, b) = begin
+    result = div(a, b)
+    return result
+end
+@kernel jax_limit_open_uint32(n) = begin
+    result = UInt32(n)
+    return result
+end
+# A division by a run-time number in a loop, of a dividend the loop carries.
+@traceable function jax_digit_sum(x, n, base)
+    total = 0
+    while n > 0
+        rest = div(n, base)
+        total += n - rest * base
+        n = rest
+    end
+    return x * total
+end
+@kernel jax_limit_loop(x::Float64, n::Int, base::Int) = begin
+    result = jax_digit_sum(x, n, base)
+    return result
+end
+
+const _JAX_LIMIT_DRIVER = raw"""
+import importlib.util, logging, sys
+import jax
+import numpy as np
+jax.config.update("jax_enable_x64", sys.argv[2] == "64")
+logging.getLogger("jax._src.debugging").disabled = True
+exec(open(sys.argv[1] + "/cases.py").read())
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, sys.argv[1] + "/" + name + ".py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+def spellings(x, name):
+    # A `Float64` module refuses a narrower value for a declared input.
+    exact = name.endswith("_64") and "_open_" not in name
+    if isinstance(x, float):
+        return [np.float64(x) if exact else np.float32(x)]
+    narrow = [np.int32(x)] if -2**31 <= x < 2**31 and not exact else []
+    return [x] + narrow + ([np.int64(x)] if sys.argv[2] == "64" else [])
+modules, failures = {}, []
+for name, args, expected in CASES[sys.argv[2]]:
+    f = modules.setdefault(name, jax.jit(load(name).kernel))
+    for inputs in zip(*(spellings(a, name) for a in args)):
+        try:
+            got = np.asarray(jax.block_until_ready(f(*inputs))).item()
+        except Exception as e:
+            got = str(e)
+        if not (expected in got if isinstance(expected, str) and isinstance(got, str) else got == expected):
+            failures.append((name, [(type(i).__name__, i) for i in inputs], expected, got[-200:] if isinstance(got, str) else got))
+assert jax.config.read("jax_enable_x64") == (sys.argv[2] == "64")
+assert not failures, "\n".join(map(str, failures))
+"""
+
+@testset "jax_source: integer limits with and without JAX's 64-bit mode" begin
+    lowest = Int(typemin(Int32))
+    cases = ((:jax_limit_division, (:a, :b), "DivideError",
+              ((7, 2), (-7, 2), (7, 0), (0, -1), (lowest, -1), (lowest, 1), (typemin(Int), -1))),
+             (:jax_limit_int, (:x,), "InexactError",
+              ((7.0,), (2.5,), (NaN,), (-2.0^31,), (2.0^31,), (3e9,), (2.0^63,), (-2.0^63,))),
+             (:jax_limit_entries, (:x,), "InexactError", ((7.0,), (2.5,), (3e9,))),
+             (:jax_limit_uint32, (:n,), "InexactError", ((7,), (-1,), (3_000_000_000,), (2^32,))),
+             (:jax_limit_signed, (:n,), "InexactError", ((7,), (-1,))),
+             (:jax_limit_open_division, (:a, :b), "DivideError", ((7, 2), (0, -1), (lowest, -1))),
+             (:jax_limit_open_uint32, (:n,), "InexactError", ((7,), (-1,))))
+    narrow(v) = !(v isa Integer) || typemin(Int32) <= v <= typemax(Int32)
+    rows = Dict("32" => String[], "64" => String[])
+    sources = Pair{String,Any}[]
+    for (name, have, error, argss) in cases
+        spec = getfield(@__MODULE__, name)
+        types = NamedTuple{have}(map(typeof, first(argss)))
+        src32 = jax_source(spec; want = :result, types, float_type = Float32)
+        @test !occursin(r"9223372036854775|9\.22337", string(src32))
+        push!(sources, "$(name)_32" => src32, "$(name)_64" => jax_source(spec; want = :result, types))
+        native = prepare(spec; want = :result)
+        for args in argss
+            value = try native(args...) catch e; string(nameof(typeof(e))) end
+            value isa String && @test value == error
+            row(module_name, v) = "(" * join((repr(module_name),
+                "[" * join(map(_rk_py, args), ", ") * "]", _rk_py(v)), ", ") * ")"
+            push!(rows["64"], row("$(name)_32", value), row("$(name)_64", value))
+            # An integer JAX cannot hold in 32 bits is the check's error.
+            all(narrow, args) && push!(rows["32"], row("$(name)_32", narrow(value) ? value : error))
+        end
+    end
+    if rk_jax_available()
+        mktempdir() do dir
+            foreach(((name, src),) -> write(joinpath(dir, name * ".py"), src), sources)
+            write(joinpath(dir, "cases.py"), "CASES = {" *
+                join((repr(k) * ": [" * join(v, ",\n") * "]" for (k, v) in rows), ",\n") * "}\n")
+            driver = joinpath(dir, "driver.py")
+            write(driver, _JAX_LIMIT_DRIVER)
+            for bits in ("32", "64")
+                @test success(pipeline(`$RK_JAX_PYTHON $driver $dir $bits`; stdout, stderr))
+            end
+        end
+        args = (1.5, 12345, 10)
+        have = (:x, :n, :base)
+        src32 = jax_source(jax_limit_loop; have, want = :result, float_type = Float32)
+        src64 = jax_source(jax_limit_loop; have, want = :result)
+        for reference in (nothing, src64)
+            r = rk_jax_float32(src32, reference, :kernel, args)
+            @test r.x64 == (reference !== nothing) && !r.f64
+            @test r.value == prepare(jax_limit_loop; have, want = :result)(args...) == 22.5
+            @test r.grad == 15
+        end
+    else
+        @test_skip rk_jax_available()
+    end
+end
