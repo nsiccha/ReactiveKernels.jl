@@ -38,6 +38,12 @@ end
     z::Vector{Float64} = counts .* 1
     total = sum(y .* z)
 end
+# A division by an exponential is rewritten to a call that takes the exponential
+# as an argument.
+@kernel log_scale(x::Vector{Float64}, s::Float64) = begin
+    z = (x .- 1) ./ exp(s)
+    lp = -sum(abs2, z) / 2 - length(x) * s
+end
 @noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 
@@ -82,6 +88,12 @@ end
             Call(:c, External(:cells; inputs = (Float64,), outputs = (Float64,)), :m)])
     check(p, 3, ([0.5 1.0 -1.0; -0.2 0.3 0.4], [0.4, 0.0, -2.0]);
         externals = (; cells = prepare(plated; bound = (; x = y), want = :lp)))
+end
+
+@testset "a division by an exponential" begin
+    p = Procedure(:scaled; inputs = [:x => V, :s => Float64], outputs = :lp,
+        body = [Call(:lp, KernelCallee(log_scale; want = :lp), (:x, :s))])
+    check(p, 2, ([1.0 2.0; 3.0 -1.0], [0.5, -0.2]))
 end
 
 @testset "locals declared as arrays" begin
