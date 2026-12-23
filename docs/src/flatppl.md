@@ -52,6 +52,7 @@ again = ReactiveKernels.flatppl_source(plan(lookup), other; name=:predict)
 again.dims
 ```
 
+An input can also be a [named tuple or struct](flatppl-records.md).
 Supply a nonempty `Matrix{Float64}`, nested by row in JSON. RK retains
 products `X * b` with a `Vector{Float64}` and `X * B` with a matrix.
 Use `sum(A; dims=2)` with a literal axis for a
@@ -112,6 +113,7 @@ print(pairs_src)
 `hcat(ones(n), x)` puts vectors and matrices side by side, and `vec(A)`
 reads any matrix in column order. [Factorizations that report failure](dense-linear-algebra.md)
 translate, but `rk_cholesky_lower` does not, because it throws.
+A plate can [form a matrix in each cell](flatppl-cells.md#Form-a-matrix-in-each-cell).
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `_flatppl_function_call`.

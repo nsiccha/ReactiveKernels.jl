@@ -587,6 +587,9 @@ mutable struct _KernelEndpointBuildState
     binding_prelude::Vector{Any}
     nested_specs::Dict{Symbol,Any}
     lifted_names::Dict{Symbol,Int}
+    # Each call the object's methods make, its callee and arguments, and the
+    # port of its result (`_kernel_endpoint_named_output!`).
+    call_ports::Dict{Any,Symbol}
     current_method::Symbol
     # In-place endpoint calls (`_kernel_endpoint_in_place_call!`): callee key =>
     # (builder local, spec expression, input count, display name), and the keys
@@ -595,10 +598,29 @@ mutable struct _KernelEndpointBuildState
     method_arm_keys::Vector{Any}
 end
 
-function _kernel_endpoint_named_output!(st::_KernelEndpointBuildState, base::Symbol)
-    count = get(st.lifted_names, base, 0) + 1
-    st.lifted_names[base] = count
-    count == 1 ? base : Symbol(st.current_method, "__", base, "__", count)
+# The port that takes the result of a call in the current method. The object's
+# graph joins its methods' ports by name, so two methods share the port only
+# where they make the same call: `standardized(x)` is the port `standardized`
+# in every method with an argument `x`. A method's locals carry its name
+# (`_kernel_endpoint_local_renames`), so calls that take them differ. Any other
+# call of a method, or of an inverse, is the calling method's own value: under
+# the callee's name it would be a second computation of that port, and the
+# planner would use one of the two for both.
+function _kernel_endpoint_named_output!(st::_KernelEndpointBuildState, base::Symbol,
+                                        callee, args)
+    call = (callee, args...)
+    shared = get(st.call_ports, call, nothing)
+    if shared !== nothing && !haskey(st.lifted_names, shared)
+        st.lifted_names[shared] = 1
+        return shared
+    end
+    own = Symbol(st.current_method, "__", base)
+    count = st.lifted_names[own] = get(st.lifted_names, own, 0) + 1
+    name = count > 1 ? Symbol(own, "__", count) :
+           base in values(st.call_ports) ? own : base
+    st.lifted_names[name] = max(count, get(st.lifted_names, name, 0))
+    get!(st.call_ports, call, name)
+    name
 end
 
 _kernel_scoped_port(scope::Symbol, name::Symbol) = Symbol(scope, ".", name)
@@ -628,6 +650,7 @@ function _kernel_scope_spec(spec::KernelSpec, scope::Symbol)
             recipe.op, recipe.cost, recipe.cse_key,
             recipe.effectful, recipe.source)
     end
+    _kernel_clone_definitions!(graph, mapped, spec.graph)
     _reindex_producers!(graph)
     scoped(name) = _kernel_scoped_port(scope, name)
     ports = Dict{Symbol,Value}(
@@ -684,7 +707,7 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
             spec = st.endpoint_vars[callee]
             placeholder = _kernel_gensym(Symbol(callee, :_call))
             st.nested_specs[placeholder] = spec
-            out = _kernel_endpoint_named_output!(st, callee)
+            out = _kernel_endpoint_named_output!(st, callee, callee, args)
             out_type = st.endpoint_returns[callee]
             actuals = Any[st.residual_owner_names...; args...]
             push!(lifted, Expr(:(=), Expr(:(::), out, out_type),
@@ -706,7 +729,8 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
                 "inv($target, value) in :$(st.current_method) requires a named value port"))
             placeholder = _kernel_gensym(Symbol(target, :_inverse_call))
             st.nested_specs[placeholder] = inverse_spec()
-            out = _kernel_endpoint_named_output!(st, input_name)
+            out = _kernel_endpoint_named_output!(
+                st, _kernel_endpoint_inverse_result(target), (:inv, target), (value,))
             actuals = Any[st.residual_owner_names...; value]
             push!(lifted, Expr(:(=), Expr(:(::), out, input_type),
                                Expr(:call, placeholder, actuals...)))
@@ -724,7 +748,7 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
             placeholder = _kernel_gensym(Symbol(root, :_, method, :_call))
             st.nested_specs[placeholder] = spec
             out = _kernel_endpoint_named_output!(
-                st, _kernel_scoped_port(root, method))
+                st, _kernel_scoped_port(root, method), (root, method), args)
             out_type = Expr(:call, GlobalRef(@__MODULE__, :_kernel_endpoint_output_type), spec)
             push!(lifted, Expr(:(=), Expr(:(::), out, out_type),
                                Expr(:call, placeholder, args...)))
@@ -806,18 +830,29 @@ function _kernel_endpoint_let_assigned!(names::Set{Symbol}, x)
 end
 
 # The endpoint's own locals, each renamed under the endpoint's name so that two
-# endpoints' locals of one name stay apart in the owner's graph; owner names,
-# endpoint names and the endpoint's formals keep theirs.
+# endpoints' locals of one name stay apart in the owner's graph; owner names
+# and the endpoint's formals keep theirs. So does the name of an endpoint that
+# only `@recipe` assigns here, which declares another way to compute it; a plain
+# assignment to such a name is a local, as in a Julia method.
 function _kernel_endpoint_local_renames(m::_KernelMethod, st::_KernelEndpointBuildState,
                                         statements)
     formals = Set(first.(st.endpoint_formals[m.name]))
-    protected = union(st.owner_set, st.endpoint_names, formals)
+    plain = Set{Symbol}()
+    for raw in statements
+        assignment, _ = _kernel_recipe(raw)
+        assignment === raw && union!(plain, _kernel_assignment_targets(assignment))
+    end
+    protected = union(st.owner_set, setdiff(st.endpoint_names, plain), formals)
     renames = Dict{Symbol,Symbol}()
     for name in _kernel_endpoint_assignment_names(statements)
         name in protected || (renames[name] = Symbol(m.name, "__", name))
     end
     renames
 end
+
+# The converted result of `inv(f, z)::T`, before it becomes `f`'s argument. No
+# local of `f` can have this name.
+_kernel_endpoint_inverse_result(name::Symbol) = Symbol("inv(", name, ")")
 
 function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildState,
                                      inverse)
@@ -860,6 +895,15 @@ function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildS
         inv_lifted = Any[]
         inv_result = _kernel_endpoint_lift!(st, inv_result, inv_lifted)
         append!(block, inv_lifted)
+        # `f`'s argument checks a value and converts none, so a declared return
+        # type of the inverse is a typed local that becomes the argument
+        # (`_kernel_alias_argument!`).
+        inverse_type = _kernel_endpoint_return_type(inverse_arg.signature)
+        if inverse_type != GlobalRef(Core, :Any)
+            converted = _kernel_endpoint_inverse_result(m.name)
+            push!(block, Expr(:(=), Expr(:(::), converted, inverse_type), inv_result))
+            inv_result = converted
+        end
         push!(block, Expr(:(=), Expr(:(::), input_name, input_type), inv_result))
     end
     push!(block, Expr(:return, m.name))
@@ -915,11 +959,18 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
     owner_var = _kernel_gensym(:endpoint_owner_spec)
     bindings_var = _kernel_gensym(:endpoint_bindings)
     endpoint_vars = Dict(name => _kernel_gensym(Symbol(name, :_endpoint_spec)) for name in endpoint_names)
+    # A method's own port is its result for its own arguments. The graph of a
+    # method with an inverse has a port `inv(f)` too, which no call shares.
+    call_ports = Dict{Any,Symbol}((name, first.(formals)...) => name
+                                  for (name, formals) in endpoint_formals)
+    for name in keys(inverse_targets)
+        call_ports[(:inv, name)] = _kernel_endpoint_inverse_result(name)
+    end
     state = _KernelEndpointBuildState(
         owner_names, Set(owner_names), residual_owner_names, endpoint_names,
         endpoint_vars, endpoint_formals, endpoint_returns, inverse_targets,
         bindings_var, Dict{Tuple{Symbol,Symbol},Symbol}(), Any[],
-        Dict{Symbol,Any}(), Dict{Symbol,Int}(), :none,
+        Dict{Symbol,Any}(), Dict{Symbol,Int}(), call_ports, :none,
         Dict{Any,Tuple{Symbol,Any,Int,Symbol}}(), Any[],
     )
 
@@ -951,9 +1002,24 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
         authored_declarations = Tuple{Symbol,Any}[
             (get(renames, local_name, local_name), T) for (local_name, T) in
             _kernel_enclosing_declarations(original_statements, endpoint_formals[name])]
+        # `f(x)::T = …` converts its result to `T`, as a Julia method does, so
+        # the endpoint's result is a typed local too. Where the result already
+        # is a value declared with a builtin scalar `T`, or a caller declares it
+        # so again, `_kernel_assignment_identity` keeps the two one value.
+        endpoint_returns[name] == GlobalRef(Core, :Any) ||
+            push!(authored_declarations, (name, endpoint_returns[name]))
+        converted_argument = nothing
+        if haskey(inverses, name)
+            inverse_type = _kernel_endpoint_return_type(inverses[name].signature)
+            if inverse_type != GlobalRef(Core, :Any)
+                converted = _kernel_endpoint_inverse_result(name)
+                push!(authored_declarations, (converted, inverse_type))
+                converted_argument = first(state.inverse_targets[name]) => converted
+            end
+        end
         endpoint_exprs[name] = _kernel_expand(
             body, signature, nothing, mod; nested_specs = copy(state.nested_specs),
-            authored_declarations)
+            authored_declarations, converted_argument)
     end
 
     builder_body = Any[state.binding_prelude...]

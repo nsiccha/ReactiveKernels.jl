@@ -54,6 +54,41 @@ cell is empty. The same holds for `vcat(a, a .* xs)` within a cell, which
 joins scalars and vectors. Per-cell sums of the other operations accept
 empty cells beside nonempty ones.
 
+## Form a matrix in each cell
+
+A cell can form a matrix from its own values, or from a shared matrix and a
+number of its own, and use it as a kernel does outside a plate. Here each cell
+turns a row of distances into a correlation matrix and factors it:
+
+```@example flatppl_cells
+using LinearAlgebra: diag
+@kernel local_fields(D::Matrix{Float64}, Y::Matrix{Float64}, len::Float64) = begin
+    m = size(Y, 2)
+    logp = plate(axes(Y, 1)) do p
+        K = exp.(reshape(D[p, :], m, m) ./ (-len))
+        (L, factored) = ReactiveKernels.rk_try_cholesky_lower(K)
+        (z, ok) = ReactiveKernels.rk_try_triangular_solve(L, Y[p, :])
+        half = sum(log.(diag(L)))
+        ok ? -0.5 * sum(abs2.(z)) - half : -Inf
+    end
+end
+near = [0.0 1.0; 1.0 0.0]
+fields = (D=[vec(near)'; vec(2near)'], Y=[0.3 -0.2; 0.6 -0.4], len=1.0)
+blocks = ReactiveKernels.flatppl_source(local_fields, fields)
+@assert blocks.dims == (2,)
+print(blocks)
+```
+
+The cell is a FlatPPL function of its own, broadcast over the cells, so the text
+is the same for every number of cells. A matrix that has no factor sets the flag
+of its own cell only.
+
+All cells need matrices of one size. Pad smaller ones, for example with the rows
+of an identity matrix. Take the size from an array, a literal or an integer that
+the cells share, because FlatPPL fixes array sizes when it compiles. A cell
+returns a number or a vector, and the vectors are joined in cell order. Matrices supplied as a vector of matrices
+are not translated, so supply their entries as the rows of one matrix.
+
 ## Gather positions from shared or packed vectors
 
 Pass the original integer vectors to `flatppl_source` and pack them

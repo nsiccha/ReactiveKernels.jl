@@ -1,0 +1,102 @@
+# FlatPPL inputs with fields
+
+An input of [`flatppl_source`](flatppl.md) can be a `NamedTuple` or an immutable
+struct of your own (0.2.273 and later). FlatPPL reads it as a record. Fields can
+be numbers, vectors, matrices and further records.
+
+```@example flatpplrecords
+using ReactiveKernels
+
+struct Table
+    x::Vector{Float64}
+    index::Vector{Int}
+    rows::Int
+end
+@kernel weighted(table, b) = begin
+    y = sum(plate(table.index) do i
+        b * table.x[i]
+    end)
+end
+table = Table([0.5, 1.5, 2.5], [3, 1, 3], 3)
+weighted_src = ReactiveKernels.flatppl_source(weighted, (; table, b=2.0); want=:y)
+@assert weighted_src((table="bound.table", b="point.b")) == "kernel(bound.table, point.b)"
+print(weighted_src)
+```
+
+Declare the record as `cartprod(x = ..., index = ...)` in the data of your
+program. The entries of a tuple, and of a vector of structs, are the fields
+`v1`, `v2` and so on. The kernel reads them at literal positions.
+
+FlatPPL needs array sizes when it compiles. If the kernel uses an integer field
+as a size, as in `reshape(v, table.rows, 2)`, build the record in the program and
+supply that field as a dimension:
+`kernel(record(x = bound.table.x, index = bound.table.index, rows = n_rows), point.b)`
+with `n_rows = external(posintegers)`.
+
+A call with a record runs the method that Julia selects for the original type,
+also your own method of a Julia function such as `*`. A field without a FlatPPL
+form, such as a `Dict`, stops the translation only if the kernel reads it. RK
+refuses a plate over a vector of structs, a mutable struct, and a field of a type
+that defines `getproperty`.
+
+## Choose the form that a program reads
+
+A package can store its data in another form than a program should read. It then
+adds a method of `ReactiveKernels._flatppl_input` for its own type:
+
+```@example flatpplrecords
+struct Neighbours
+    lists::Dict{Int,Vector{Int}}
+    weight::Float64
+end
+function ReactiveKernels._flatppl_input(g::Neighbours)
+    own = sort!(collect(keys(g.lists)))
+    (; own, nearest=[first(g.lists[k]) for k in own], g.weight)
+end
+nothing # hide
+```
+
+`flatppl_source` calls it on each input and on each field below one. Write the
+value that it returns to the data of the program. If the original has a property
+of the same name, its value must be the same. An array must keep the size and
+the element type of the array it stands for. Julia, JAX and C++ do not use this
+method.
+
+## Translate a function as one of your graphs
+
+The function that reads such data can loop over the original form, which FlatPPL
+cannot do. Give RK a prepared kernel for it with `register_source_provider!`.
+RK then translates the kernel wherever FlatPPL calls the function. Julia still
+runs the function.
+
+```@example flatpplrecords
+function density(g::Neighbours, x, b)
+    total = 0.0
+    for (own, list) in g.lists
+        total -= g.weight * (x[own] - b * x[first(list)])^2
+    end
+    total
+end
+@kernel density_graph(g, x, b) = begin
+    y = -sum(plate(g.own, g.nearest) do i, j
+        g.weight * (x[i] - b * x[j])^2
+    end)
+end
+const density_kernel = prepare(density_graph; want=:y)
+register_source_provider!() do f, types
+    f === density || return nothing
+    TraceableSource((:g, :x, :b), :(density_kernel(g, x, b)), @__MODULE__)
+end
+
+@kernel model(g, x, b) = y = density(g, x, b)
+g = Neighbours(Dict(1 => [2], 3 => [1]), 0.7)
+model_src = ReactiveKernels.flatppl_source(model, (; g, x=[1.0, 2.0, 4.0], b=0.5))
+@assert occursin("port1.nearest", model_src.text)
+print(model_src)
+```
+
+The graph and the function must agree, so test one against the other. In a
+package, register the provider in `__init__`. FlatPPL asks the providers before
+it reads any other source. JAX and C++ use the same providers, but prefer an
+`@traceable` source and do not call `_flatppl_input`. Return `nothing` for
+argument types that the graph does not fit.
