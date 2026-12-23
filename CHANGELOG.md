@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.284
+## 0.2.285
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
   `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
@@ -37,6 +37,9 @@ are recorded in the git history only.
   `fill(a, n)`, `vcat(1, x)` and a dotted call over ranges. Each call allocated
   it before, although a method prepared with `prepare_nonallocating` should not,
   and `wgsl_source` refused such a kernel.
+- A kernel that calls a kernel with a comprehension in it works in the device form
+  and in `wgsl_source`. Both stopped with an `UndefVarError` before when the called
+  kernel names its inputs differently.
 - `wgsl_source` prints `vcat` of vectors with different element types, and names
   the problem where an item chooses between arrays of different types. Both
   stopped with an error about a missing field.
@@ -71,8 +74,8 @@ are recorded in the git history only.
   `@traceable` helper with a loop in it, passes it an expression or a field of the
   state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
   it returns as the next state or as an output. The next step could then write over
-  that array while it was still read. Versions 0.2.281, 0.2.282 and 0.2.283 have
-  this error, and earlier ones may have it too. A call with plain names, as in
+  that array while it was still read. Versions 0.2.281 to 0.2.284 have this
+  error, and earlier ones may have it too. A call with plain names, as in
   `damped(s, n)`, was right there.
 - `cpp_source` translates arrays with three axes inside a kernel, in both
   runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
@@ -108,6 +111,18 @@ are recorded in the git history only.
   agree with the native kernel's.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
+
+## 0.2.284
+
+- The runtime checks of a large `jax_source` module cost less on a GPU when
+  the caller maps its functions over chains with `jax.vmap`. The compiler put
+  the arithmetic that decides a check into the kernel that combines the
+  chains' answers, which in a large program made a few very large kernels.
+  The answers are now stored first. A sampler's warm-up round with 23 such
+  checks (512 chains, 20 parameters, RTX 5060 Ti) compiles in half the time
+  and runs in 0.6 times the time, with equal results. A small density with
+  seven checks is as fast as before. Every check stays where it was and
+  raises as before. Export a module again to get this.
 
 ## 0.2.283
 
