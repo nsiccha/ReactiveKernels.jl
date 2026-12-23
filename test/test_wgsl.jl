@@ -133,6 +133,10 @@ function wgsl_twice(x, n)
     end
     s + a
 end
+# An input that is also a result, and one with the name that the codes of the items have.
+@kernel wgsl_through(x::Float64, failures::Float64) = begin
+    z = x / 2 + failures
+end
 wgsl_errors(kind, n, x) = kind == 1 ? 1.0 * div(7, n) : kind == 2 ? 1.0 * mod(7, n) : kind == 3 ? (x, 2x, 3x)[n] : 1.0 * trunc(Int, x)
 wgsl_numbers(x, y, n) = (sin(x), cos(x), tan(x), atan(x), atan(x, y), asin(x / 40), acos(x / 40), sinh(x / 2), cosh(x / 2), tanh(x),
     asinh(x), acosh(1 + abs(x)), atanh(x / 40), expm1(x / 9), log(abs(y)), log1p(abs(x)), log10(abs(y)), cbrt(x), hypot(x, y),
@@ -174,6 +178,15 @@ wgsl_numbers(x, y, n) = (sin(x), cos(x), tan(x), atan(x), atan(x, y), asin(x / 4
             @test got["r.$(k - 1)"][i] ≈ w rtol = 3e-6 atol = 3e-7
         end
         @test rk_wgsl_evaluate(word, (; target = 5.0, var"k₁" = [1.0, 2.0]), 2)["r"] == [4.0, 3.0]
+        # `x` stands first among the inputs and second among the results, and the items go
+        # in several portions.
+        xs, fs = Float64.(1:1500), Float64.(mod.(1:1500, 7))
+        got = rk_wgsl_evaluate(wgsl_source(wgsl_through, 1.0, 2.0; want = (:z, :x)), (; x = xs, failures = fs), 1500)
+        @test all(iszero, got["failures"]) && got["x"] == xs && got["z"] == xs ./ 2 .+ fs
+        # An assignment to an input, whose name then stands for both.
+        halved = wgsl_source(Procedure(:halved; inputs = [:x => Float64, :y => Float64], outputs = (:x,),
+            body = [Call(:x, FunctionCallee(:halve, (x, y) -> x / 2 + y), (:x, :y))]), 1.0, 2.0)
+        @test rk_wgsl_evaluate(halved, (; x = xs, y = fs), 1500)["x"] == xs ./ 2 .+ fs
         # What the caller gave wrongly, and a device out of memory, is an error of the run.
         @test_throws "is one number for all items" rk_wgsl_evaluate(word, (; target = [5.0, 6.0], var"k₁" = [1.0, 2.0]), 2)
         refusing = """new Proxy(device, { get: (d, f) => f === "createBuffer" ? (b) => d.createBuffer(b.usage & GPUBufferUsage.STORAGE ?
@@ -304,10 +317,13 @@ end
         ka, ke = [0.5 + 0.001k for k in 1:items], [0.05 + 0.0001k for k in 1:items]
         answer = rk_wgsl_script(source, """
             const seen = {}, count = (what, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
-            const watched = (device, limits = device.limits) => {
+            // With `slow`, a portion takes that many milliseconds longer, for few items as for many.
+            const watched = (device, { limits = device.limits, slow } = {}) => {
+              let marks = 0;
               const bound = (o, f) => typeof o[f] === "function" ? o[f].bind(o) : o[f];
               const queue = new Proxy(device.queue, { get: (q, f) => f === "writeBuffer" ? (...a) => { count("writes"); q.writeBuffer(...a); } :
-                f === "submit" ? (x) => { count("submits"); q.submit(x); } : bound(q, f) });
+                f === "submit" ? (x) => { count("submits"); q.submit(x); } :
+                slow && f === "onSubmittedWorkDone" ? () => q.onSubmittedWorkDone().then(marks++ % 2 ? () => new Promise((ok) => setTimeout(ok, slow)) : () => {}) : bound(q, f) });
               return new Proxy(device, { get: (d, f) => f === "queue" ? queue : f === "limits" ? limits : f === "createBuffer" ?
                 (b) => { count("buffers"); if (b.usage & GPUBufferUsage.MAP_READ) count("read", b.size); return d.createBuffer(b); } : bound(d, f) });
             };
@@ -350,9 +366,19 @@ end
             did("before", "none");
             say("portions", same(await runner.run({ items, inputs: { v: 10 }, milliseconds: 0 }), want));
             say("more than one", seen.submits > 2);
-            const small = await prepare(watched(device, { maxStorageBufferBindingSize: 4096, maxBufferSize: 4096 }));
+            const small = await prepare(watched(device, { limits: { maxStorageBufferBindingSize: 4096, maxBufferSize: 4096 } }));
             small.keep(all);
             say("small buffers", same(await small.run({ items, inputs: { v: 10 } }), want) && same(await small.run({ items, inputs: { v: 20 } }), other));
+
+            // One item takes 30 ms, and so do all: small portions would only take longer.
+            const one = await prepare(watched(device, { slow: 30 })), many = 20 * items, times20 = (a) => Array.from({ length: many }, (_, i) => a[i % items]);
+            const wide = { ka: times20(all.ka), ke: times20(all.ke), times, v: 10 };
+            did("before", "none");
+            const first = await one.run({ items: many, inputs: wide, results: ["top"] });
+            did("portions of a slow kernel", "submits");
+            const second = await one.run({ items: many, inputs: wide, results: ["top"] });
+            did("and of its next run", "submits");
+            say("a slow kernel", [first, second].every((r) => r.top.every((x, i) => x === want.top[i % items])));
 
             const stop = new AbortController(), old = error(() => runner.run({ items, inputs: { v: 10 }, milliseconds: 0, signal: stop.signal }));
             const newer = runner.run({ items, inputs: { v: 20 } });
@@ -387,7 +413,7 @@ end
         @test isapprox(numbers("top"), last.(native); rtol = 2e-6)
         @test isapprox(numbers("top of twice v"), last.(native) ./ 2; rtol = 2e-6)
         for what in ("kept", "only v changes", "one is replaced", "one for this run", "fewer times", "portions", "more than one",
-                     "small buffers", "the newer one", "complete before it is stopped", "changed after the call", "prepared again")
+                     "small buffers", "a slow kernel", "the newer one", "complete before it is stopped", "changed after the call", "prepared again")
             @test (what, got[what]) == (what, "true")
         end
         # The shared numbers are the one write; a kept input that is replaced is another.
@@ -397,6 +423,9 @@ end
         # The curves, of four bytes a number, are not among them.
         @test 2 * 4 * items <= parse(Int, got["bytes to read"]) < 4 * items * length(times)
         @test got["no result"] == "failures"
+        # Two submissions a portion. With 64 items in each there would be 438.
+        @test parse(Int, got["portions of a slow kernel"]) <= 24
+        @test parse(Int, got["and of its next run"]) <= 12
         @test got["stopped"] == got["stopped before"] == "AbortError"
         @test got["no such input"] == "Error: there is no input \"kb\""
         @test got["no such result"] == "Error: there is no result \"tops\": there are \"y\", \"top\""

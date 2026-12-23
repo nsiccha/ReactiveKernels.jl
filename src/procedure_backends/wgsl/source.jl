@@ -58,7 +58,7 @@ function _region_value!(u::Uniforms, ports, key, @nospecialize(T), rank, region,
     dims = Any[_uniform!(u, string(name, "_size", d), :i32, "size", key, d) for d in 1:rank]
     shared || push!(dims, Symbol("u.items"))
     A = GPUArray{T,length(dims),region}
-    A, Parts(A, Any[_uniform!(u, string(name, "_at"), :i32, "at", key), Parts(NTuple{length(dims),Int}, dims)])
+    A, Parts(A, Any[_uniform!(u, string(name, "_at"), :i32, "at", key, region), Parts(NTuple{length(dims),Int}, dims)])
 end
 function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
     if T <: Union{Tuple,NamedTuple}
@@ -101,8 +101,8 @@ item that succeeded. `sizes` gives the size of one item's array for each input
 or result that is one, unless it is as in `inputs` here.
 `keep(inputs)` names inputs that stay on the device, so that later runs need not
 give them. With `results`, a run reads back only those named, with an `AbortSignal`
-as `signal` it can be stopped, and `milliseconds` is how long the device computes
-without a pause. `release()` gives the device's memory back.
+as `signal` it can be stopped, and `milliseconds` is about how long the device
+computes without a pause. `release()` gives the device's memory back.
 
 WGSL has numbers of 32 bits. `Float64` and `Int` are computed as those, with
 their rounding and their range. A whole number that leaves the range wraps, with
@@ -218,20 +218,21 @@ function _layout(p, u, ports, stores, examples)
 end
 
 const _RUNNER = raw"""
-const INPUT = ["inputs_f32", "inputs_i32"], OUTPUT = ["results_f32", "results_i32", "storage_f32", "storage_i32"], REGIONS = INPUT.concat(OUTPUT);
-// Where a part of a buffer may start on every device, and the bytes up to which a
-// buffer is made before it is certain that it is needed.
-const ALIGNED = 256, LARGE = 2 ** 26;
+const REGIONS = ["inputs_f32", "inputs_i32", "results_f32", "results_i32", "storage_f32", "storage_i32"];
 const ARRAYS = { f32: Float32Array, i32: Int32Array, u32: Uint32Array };
 const GROUP = Number(/@workgroup_size\((\d+)\)/.exec(SHADER)[1]);
-// The items of a first portion, and the milliseconds up to which a portion may
-// grow at once where its time does not depend on its items.
-const FIRST = 512, LONGEST = 500;
-const RESULTS = LAYOUT.ports.filter((p) => p.region === "results");
+// The items of a first portion, and the milliseconds that no portion is meant to
+// take: Windows takes the device away from a shader that computes for two seconds.
+const FIRST = 512, LONGEST = 1500;
+// The bytes up to which buffers are made before it is certain that they are needed.
+const LITTLE = 2 ** 26;
+// An input and a result may have the same name: `id` tells them apart.
+const PORTS = LAYOUT.ports.map((p) => ({ ...p, id: p.region + " " + p.key, name: p.region + "_" + p.type }));
+const OWN = new Set(PORTS.filter((p) => p.region === "inputs" && !p.shared).map((p) => p.id));
+const RESULTS = PORTS.filter((p) => p.region === "results");
 // The inputs by name: arrays, and the numbers that all items share.
-const INPUTS = LAYOUT.ports.filter((p) => p.region === "inputs").concat(
+const INPUTS = PORTS.filter((p) => p.region === "inputs").concat(
   LAYOUT.uniforms.filter((u) => u.from[0] === "value").map((u) => ({ key: u.from[1], type: u.type, single: true })));
-const OWN_INPUTS = new Set(INPUTS.filter((p) => !p.single && !p.shared).map((p) => p.key));
 
 // The shader ready to run on a `GPUDevice`.
 export async function prepare(device) {
@@ -248,24 +249,27 @@ export async function prepare(device) {
       buffer: { type: name.startsWith("inputs") ? "read-only-storage" : "storage" } })));
   const layout = device.createBindGroupLayout({ entries });
   const compiled = device.createComputePipelineAsync({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint: "main" } });
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint: "main" } })
+    .then((pipeline) => { runner.pipeline = pipeline; }, (fault) => fault);
   // `kept` has the inputs that stay, `buffers` the device's memory by name,
   // `held` which kept inputs stand in it, and `pace` the time that items took.
   const runner = { device, layout, used, kept: {}, buffers: {}, held: {}, pace: {}, pipeline: undefined, lost: undefined };
   device.lost?.then((info) => { runner.lost = info; });
   // While the browser compiles, there is time for the buffers of a first portion.
-  const product = (key) => (LAYOUT.sizes[key] ?? []).reduce((a, b) => a * b, 1);
-  const { start, end } = places(Object.fromEntries(LAYOUT.ports.map((p) => [p.key, product(p.key)])), Object.fromEntries(LAYOUT.storage.map((s) => [s.type, s.entries])), FIRST, FIRST);
-  const refused = end <= LARGE ? faultsOf(device, () => {
+  const length = Object.fromEntries(PORTS.map((p) => [p.id, (LAYOUT.sizes[p.key] ?? []).reduce((a, b) => a * b, 1)]));
+  const { bytes } = places(length, Object.fromEntries(LAYOUT.storage.map((s) => [s.type, s.entries])), FIRST, FIRST);
+  const refused = total(bytes) > LITTLE / 4 ? [] : faultsOf(device, () => {
     buffer(runner, "uniforms", 4 * LAYOUT.uniforms.length + 16);
-    buffer(runner, "output", end);
-    buffer(runner, "read 0", start.storage_f32);
-    for (const [name] of used) if (INPUT.includes(name)) buffer(runner, `${name} 0`, 2 ** 20);
-  }) : [];
-  runner.pipeline = await compiled;
+    for (const [name] of used) buffer(runner, name.startsWith("inputs") ? name + " 0" : name, name.startsWith("inputs") ? 2 ** 20 : bytes[name]);
+    for (const name of ["results_f32", "results_i32"]) buffer(runner, `read ${name} 0`, bytes[name]);
+  });
+  const failed = await compiled;
   if ((await Promise.all(refused)).some((e) => e)) release(runner);
-  const wrong = await device.popErrorScope();
-  if (wrong) throw new Error(wrong.message);
+  const wrong = (await device.popErrorScope()) ?? failed;
+  if (wrong) {
+    release(runner);
+    throw new Error(wrong.message);
+  }
   // The runs share the buffers: one after the other, and the first at once.
   let last;
   const turn = (f) => {
@@ -302,9 +306,11 @@ function taken({ key, type, single }, x, copied) {
   return { array: x instanceof ARRAYS[type] && !copied ? x : new ARRAYS[type](x) };
 }
 
-// What a run needs to know, from the inputs as they are when it is called.
+// What a run needs to know. One that `waits` for another takes copies of its arrays,
+// which the caller may change meanwhile.
 function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, results, signal, milliseconds = 50 }, waits) {
   if (!(Number.isInteger(items) && items >= 0)) throw new Error(`"items" is the number of items, not ${items}`);
+  if (!(milliseconds >= 0)) throw new Error(`"milliseconds" is a time, not ${milliseconds}`);
   const given = {}, flat = flatLists(inputs);
   for (const p of INPUTS) {
     const x = flat[p.key] ?? find(inputs, p.key);
@@ -315,21 +321,20 @@ function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, 
   // The entries that one item has in each buffer, and those that all items share.
   const own = { results_i32: 1 }, shared = {}, length = {};
   const add = (counts, name, n) => { counts[name] = (counts[name] ?? 0) + n; };
-  for (const p of LAYOUT.ports) {
-    length[p.key] = p.rank ? size(p.key).reduce((a, b) => a * b, 1) : 1;
-    add(p.shared ? shared : own, p.region + "_" + p.type, length[p.key]);
+  for (const p of PORTS) {
+    length[p.id] = p.rank ? size(p.key).reduce((a, b) => a * b, 1) : 1;
+    add(p.shared ? shared : own, p.name, length[p.id]);
     if (p.region !== "inputs") continue;
-    const n = length[p.key] * (p.shared ? 1 : items), found = given[p.key].array.length;
+    const n = length[p.id] * (p.shared ? 1 : items), found = given[p.key].array.length;
     if (found !== n) throw new Error(`"${p.key}" has ${found} entries, and ${n} are needed`);
   }
   const entries = Object.fromEntries(LAYOUT.storage.map((s) => [s.type, storage[s.type] ?? s.entries]));
   for (const s of LAYOUT.storage) add(own, "storage_" + s.class, entries[s.type]);
   // As many items as the buffers of the device can hold: their inputs, and the
   // results and storage of those that run at once.
-  const { maxBufferSize, maxStorageBufferBindingSize } = device.limits, room = Math.floor(Math.min(maxBufferSize, maxStorageBufferBindingSize) / 4);
+  const room = Math.floor(Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize) / 4);
   const most = (names) => Math.min(items, ...names.filter((name) => own[name]).map((name) => Math.floor((room - (shared[name] ?? 0)) / own[name])));
-  const held = most(INPUT), whole = OUTPUT.reduce((n, name) => n + (own[name] ?? 0), 0);
-  const atOnce = Math.min(most(OUTPUT), Math.floor((maxBufferSize - OUTPUT.length * ALIGNED) / 4 / whole));
+  const held = most(REGIONS.slice(0, 2)), atOnce = most(REGIONS.slice(2));
   if (items > 0 && Math.min(held, atOnce) < 1)
     throw new Error("one item needs more than a buffer of this device holds: request a device with a larger maxStorageBufferBindingSize and maxBufferSize");
   for (const name of results ?? [])
@@ -343,51 +348,78 @@ function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, 
 }
 
 async function run(runner, work) {
-  const { items, length, held, atOnce, asked, signal, milliseconds, like } = work;
+  const { items, length, held, atOnce, asked, signal, milliseconds, like } = work, { buffers } = runner;
   go(runner, signal);
   const out = { failures: new Int32Array(items) };
-  const results = asked.map((p) => [p, new ARRAYS[p.type](length[p.key] * items)]);
-  // The first items of a run show how long they take, unless a run like this one
-  // has shown it: as this one can still take longer, it then starts with a fifth.
-  if (runner.pace.like !== like) runner.pace = { like, wish: 5 * FIRST };
-  const { pace, buffers } = runner;
-  let wish = pace.wish / 5, reading;
+  const results = asked.map((p) => [p, new ARRAYS[p.type](length[p.id] * items)]);
+  // The first items show how long they take, unless a run like this one has shown it.
+  if (runner.pace.like !== like) runner.pace = { like, wish: FIRST, known: 0, since: 0 };
+  else begin(runner.pace, items);
+  const { pace } = runner;
+  let reading;
   try {
     // Two buffers to read from take turns, and the larger one comes first.
-    for (let done = 0, turn = buffers["read 1"]?.size > buffers["read 0"]?.size ? 1 : 0, now; done < items; done += now, turn = 1 - turn) {
-      now = Math.min(Math.max(1, Math.floor(wish / GROUP)) * GROUP, atOnce, items - done, held - done % held);
+    for (let done = 0, turn = buffers["read results_f32 1"]?.size > buffers["read results_f32 0"]?.size ? 1 : 0, now; done < items; done += now, turn = 1 - turn) {
+      const wish = Math.max(1, Math.floor(pace.wish / GROUP)) * GROUP;
+      now = Math.min(wish, atOnce, items - done, held - done % held);
       const start = performance.now(), { begun, computed, read } = portion(runner, work, done, now, turn, out.failures, results);
       await check(runner, now, computed);
       // The time without that for new buffers, and at least a quarter of the whole.
       const end = performance.now(), took = Math.max(end - (await begun), (end - start) / 4, 0.5);
+      learn(pace, now, took, milliseconds, now < wish);
       // The results of a portion are read while the next one runs.
       await check(runner, now, reading);
       reading = read;
-      wish = Math.max(now < wish - GROUP ? wish : 0, following(now, took, pace.other, milliseconds));
-      if (pace.last && pace.last.now !== now) pace.other = pace.last;
-      pace.last = { now, took };
       if (done + now < items) go(runner, signal);
     }
     await check(runner, items, reading);
-    pace.wish = Math.max(wish, FIRST);
   } finally {
     await reading;
   }
   for (const [p, array] of results) place(out, p.key, array);
   return out;
 }
-// How many items may follow `now` items that took `took` milliseconds. No portion
-// may take so long that the browser stops it, or that the display stands still, and
-// `k` times the items take at most `k` times as long. Where one item alone takes
-// longer than asked, few items take as long as many: `other` shows it, a portion
-// of another size. Then so many follow that they take half of the time.
-function following(now, took, other, milliseconds) {
-  const wish = now * milliseconds / took;
-  if (took <= milliseconds || !other || other.now === now) return wish;
-  const each = Math.max(0, (took - other.took) / (now - other.now)), once = took - each * now;
-  const most = Math.max(...[{ now, took }, other].map((p) => p.now * Math.max(2, LONGEST / p.took)));
-  return Math.min(Math.max(wish, Math.max(milliseconds - once, once) / each), most);
+
+// How many items a portion has. It may not take so long that the browser stops it,
+// or that the display stands still. `wish` is the size of the next portion, `last`
+// and `other` are two portions of clearly different sizes with their times, `since`
+// counts the portions since then, and `known` is the largest one that went well.
+function learn(pace, now, took, milliseconds, short) {
+  const apart = (p) => p && Math.max(p.now, now) >= 1.5 * Math.min(p.now, now);
+  if (apart(pace.last)) [pace.other, pace.since] = [pace.last, 0];
+  pace.last = { now, took };
+  pace.since += 1;
+  // What was true of other items may have changed: look again after 8, 16, 32, … .
+  const again = pace.since >= 8 && Number.isInteger(Math.log2(pace.since));
+  const { wish, flat = false } = following(pace.last, !again && apart(pace.other) ? pace.other : undefined, milliseconds);
+  const well = took <= milliseconds;
+  pace.known = well || flat ? Math.max(pace.known, now) : pace.known < now ? pace.known : 0;
+  pace.flat = flat;
+  // A portion that was shorter than wished, because no more items were left or
+  // fitted, says nothing against the wish if it went well.
+  pace.wish = short && well ? Math.max(pace.wish, wish) : wish;
 }
+function following(last, other, milliseconds) {
+  // `k` times the items take at most `k` times as long, if they are alike.
+  const safe = Math.min(milliseconds / last.took, 8) * last.now;
+  if (last.took < milliseconds / 2) return { wish: safe };
+  // Where one item alone takes that long, few items take as long as many, and small
+  // portions only waste time. A portion of another size shows whether it is so.
+  if (!other) return { wish: last.now > GROUP ? Math.min(safe, last.now / 2) : 2 * last.took <= LONGEST ? 2 * last.now : last.now };
+  const [few, many] = last.now < other.now ? [last, other] : [other, last];
+  const each = Math.max(0, (many.took - few.took) / (many.now - few.now)), once = many.took - each * many.now;
+  if (2 * once <= few.took || many.took < 0.7 * few.took) return { wish: safe };
+  // Then a portion may take twice as long as one item. The items of the two may differ,
+  // so the next one has at most twice as many as the last.
+  const limit = Math.max(milliseconds, Math.min(2 * once, LONGEST));
+  return { wish: Math.min(2 * last.now, limit > once ? (limit - once) / each : many.now), flat: true };
+}
+// A later run can take longer than those before it, for other inputs. It starts with a
+// size that went well if all its items fit, or if fewer would take as long.
+function begin(pace, items) {
+  pace.wish = pace.flat || pace.known >= items ? Math.ceil(pace.known / GROUP) * GROUP : pace.wish / 5;
+}
+
 // Throws when a run must not start or go on. One that is complete counts.
 function go({ lost }, signal) {
   if (lost) throw Object.assign(new Error(`the device was lost${lost.message ? ` (${lost.message})` : ""}: request an adapter and a device again, and call "prepare" with it`),
@@ -412,58 +444,59 @@ function portion(runner, work, done, now, turn, failures, results) {
   const { device, used } = runner, { items, given, length, entries, held, atOnce, stays } = work;
   // The inputs of a buffer full of items, and the results and storage of these.
   const from = done - done % held, count = Math.min(held, items - from), number = stays ? from / held : 0;
-  const { at, size, start, end } = places(length, entries, count, now);
+  const { at, bytes } = places(length, entries, count, now);
   const words = new DataView(new ArrayBuffer(Math.ceil(LAYOUT.uniforms.length / 4) * 16));
-  LAYOUT.uniforms.forEach(({ type, from: [kind, key, d] }, k) => {
-    const x = kind === "items" ? now : kind === "size" ? work.size(key)[d - 1] : kind === "storage_at" ? at["storage " + key] :
-      kind === "storage_size" ? entries[key] * now : kind === "value" ? given[key] :
-      at[key] + (OWN_INPUTS.has(key) ? (done - from) * length[key] : 0);
+  LAYOUT.uniforms.forEach(({ type, from: [kind, key, ...more] }, k) => {
+    const id = more.at(-1) + " " + key;
+    const x = kind === "items" ? now : kind === "size" ? work.size(key)[more[0] - 1] : kind === "storage_at" ? at["storage " + key] :
+      kind === "storage_size" ? entries[key] * now : kind === "value" ? given[key] : at[id] + (OWN.has(id) ? (done - from) * length[id] : 0);
     if (type === "f32") words.setFloat32(4 * k, x, true); else words.setInt32(4 * k, x, true);
   });
-  // What is read back, one after the other in one buffer.
-  let read = 0;
-  const pieces = [{ key: "failures", type: "i32", n: 1, into: failures }].concat(results.map(([p, into]) => ({ key: p.key, type: p.type, n: length[p.key], into })))
-    .map((r) => ({ ...r, name: "results_" + r.type })).filter((r) => r.n > 0 && used.some(([name]) => name === r.name));
+  // What is read back, one after the other in a buffer for each type of number.
+  const read = {}, copies = {};
+  const pieces = [{ id: "failures", type: "i32", name: "results_i32", n: 1, into: failures }].concat(results.map(([p, into]) => ({ ...p, n: length[p.id], into })))
+    .filter((r) => r.n > 0 && used.some(([name]) => name === r.name));
   for (const r of pieces) {
-    r.to = read;
-    read += 4 * r.n * now;
+    r.to = read[r.name] ?? 0;
+    read[r.name] = r.to + 4 * r.n * now;
   }
-  let begun, computed, copy, mapped;
+  const names = Object.keys(read);
+  let begun, computed, mapped;
   const refused = faultsOf(device, () => {
-    const output = buffer(runner, "output", end), uniforms = buffer(runner, "uniforms", words.byteLength);
-    const made = Object.fromEntries(used.map(([name]) => [name, INPUT.includes(name) ? buffer(runner, `${name} ${number}`, size[name]) : output]));
-    copy = buffer(runner, `read ${turn}`, read);
+    const made = Object.fromEntries(used.map(([name]) => [name, buffer(runner, name.startsWith("inputs") ? `${name} ${number}` : name, bytes[name])]));
+    const uniforms = buffer(runner, "uniforms", words.byteLength);
+    for (const name of names) copies[name] = buffer(runner, `read ${name} ${turn}`, read[name]);
     if (done === from) send(runner, work, from, count, at, number);
     device.queue.writeBuffer(uniforms, 0, words.buffer);
     // An item that fails leaves zeros, and not the numbers of an earlier run.
     const before = device.createCommandEncoder();
-    before.clearBuffer(output, 0, start.storage_f32);
+    for (const [name] of used) if (name.startsWith("results")) before.clearBuffer(made[name], 0, bytes[name]);
     device.queue.submit([before.finish()]);
     begun = device.queue.onSubmittedWorkDone().then(() => performance.now(), () => 0);
     const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
     pass.setPipeline(runner.pipeline);
     pass.setBindGroup(0, device.createBindGroup({ layout: runner.layout, entries: [{ binding: 0, resource: { buffer: uniforms } }].concat(
-      used.map(([name, binding]) => ({ binding, resource: { buffer: made[name], offset: start[name], size: size[name] } }))) }));
+      used.map(([name, binding]) => ({ binding, resource: { buffer: made[name], size: bytes[name] } }))) }));
     const groups = Math.ceil(now / GROUP), wide = 65535;
     pass.dispatchWorkgroups(Math.min(groups, wide), Math.ceil(groups / wide));
     pass.end();
-    for (const r of pieces) encoder.copyBufferToBuffer(output, start[r.name] + 4 * at[r.key], copy, r.to, 4 * r.n * now);
+    for (const r of pieces) encoder.copyBufferToBuffer(made[r.name], 4 * at[r.id], copies[r.name], r.to, 4 * r.n * now);
     device.queue.submit([encoder.finish()]);
     computed = device.queue.onSubmittedWorkDone();
-    mapped = copy.mapAsync(GPUMapMode.READ, 0, read);
+    mapped = names.map((name) => copies[name].mapAsync(GPUMapMode.READ, 0, read[name]));
     // A large buffer takes longer to make than a few items to compute: those for all
     // items are made meanwhile, if they are not too large to be there in vain.
-    const all = (bytes) => 4 * Math.ceil(bytes / now / 4 * Math.min(items, atOnce));
-    if (done === 0 && now < items && all(end) <= LARGE) {
-      buffer(runner, "output", all(end) + OUTPUT.length * ALIGNED);
-      buffer(runner, `read ${1 - turn}`, all(read));
+    const whole = places(length, entries, 0, Math.min(items, atOnce)).bytes;
+    if (done === 0 && now < items && total(whole) <= LITTLE) {
+      for (const [name] of used) if (!name.startsWith("inputs")) buffer(runner, name, whole[name]);
+      for (const name of names) buffer(runner, `read ${name} ${1 - turn}`, read[name] / now * Math.min(items, atOnce));
     }
   });
   const faults = (promises) => Promise.all(promises).catch((e) => [e]);
-  return { begun, computed: faults([...refused, computed]), read: faults([mapped.then(() => {
-    const range = copy.getMappedRange(0, read);
-    for (const r of pieces) r.into.set(new ARRAYS[r.type](range, r.to, r.n * now), done * r.n);
-    copy.unmap();
+  return { begun, computed: faults([...refused, computed]), read: faults([Promise.all(mapped).then(() => {
+    const ranges = Object.fromEntries(names.map((name) => [name, copies[name].getMappedRange(0, read[name])]));
+    for (const r of pieces) r.into.set(new ARRAYS[r.type](ranges[r.name], r.to, r.n * now), done * r.n);
+    for (const name of names) copies[name].unmap();
   })]) };
 }
 
@@ -481,30 +514,25 @@ function faultsOf(device, f) {
   return found;
 }
 
-// Where the inputs of `count` items and the results and storage of `now` stand:
-// `at` in numbers from the start of their region, which has a `start` and `size` in
-// bytes. The results and storage stand in one buffer, of `end` bytes.
+// Where the inputs of `count` items and the results and storage of `now` stand: `at`
+// in numbers from the start of their buffer, which has so many `bytes`.
 function places(length, entries, count, now) {
-  const at = {}, start = {}, size = Object.fromEntries(REGIONS.map((name) => [name, 0]));
-  const put = (name, key, n) => { at[key] = size[name] / 4; size[name] += 4 * n; };
+  const at = {}, bytes = Object.fromEntries(REGIONS.map((name) => [name, 0]));
+  const put = (name, id, n) => { at[id] = bytes[name] / 4; bytes[name] += 4 * n; };
   put("results_i32", "failures", now);
-  for (const p of LAYOUT.ports) put(p.region + "_" + p.type, p.key, length[p.key] * (p.shared ? 1 : p.region === "inputs" ? count : now));
+  for (const p of PORTS) put(p.name, p.id, length[p.id] * (p.shared ? 1 : p.region === "inputs" ? count : now));
   for (const s of LAYOUT.storage) put("storage_" + s.class, "storage " + s.type, entries[s.type] * now);
-  let end = 0;
-  for (const name of REGIONS) {
-    size[name] = Math.max(16, size[name]);
-    start[name] = INPUT.includes(name) ? 0 : end;
-    if (OUTPUT.includes(name)) end += Math.ceil(size[name] / ALIGNED) * ALIGNED;
-  }
-  return { at, start, size, end };
+  for (const name of REGIONS) bytes[name] = Math.max(16, bytes[name]);
+  return { at, bytes };
 }
+const total = (bytes) => Object.values(bytes).reduce((a, b) => a + b, 0);
 
 // Writes the inputs of `count` items, except what stands there from an earlier run.
 function send({ device, buffers, held, kept }, { given, length }, from, count, at, number) {
-  for (const p of LAYOUT.ports) {
-    const name = `${p.region}_${p.type} ${number}`, n = length[p.key], x = given[p.key];
-    if (p.region !== "inputs" || !buffers[name]) continue;
-    const now = { x, at: at[p.key], from: p.shared ? 0 : n * from, n: p.shared ? n : n * count };
+  for (const p of INPUTS) {
+    const name = `${p.name} ${number}`, n = length[p.id], x = given[p.key];
+    if (p.single || !buffers[name]) continue;
+    const now = { x, at: at[p.id], from: p.shared ? 0 : n * from, n: p.shared ? n : n * count };
     const there = held[name], old = there[p.key];
     if (old && Object.keys(now).every((k) => old[k] === now[k])) continue;
     for (const [key, h] of Object.entries(there))
@@ -518,10 +546,11 @@ function send({ device, buffers, held, kept }, { given, length }, from, count, a
 function buffer({ device, buffers, held }, name, bytes) {
   if (buffers[name]?.size >= bytes) return buffers[name];
   buffers[name]?.destroy();
+  delete buffers[name];
   held[name] = {};
   const { STORAGE, UNIFORM, MAP_READ, COPY_SRC, COPY_DST } = GPUBufferUsage;
-  const usage = COPY_DST | (name === "uniforms" ? UNIFORM : name === "output" ? STORAGE | COPY_SRC : name.startsWith("read") ? MAP_READ : STORAGE);
-  return (buffers[name] = device.createBuffer({ size: Math.max(16, bytes), usage }));
+  const usage = name === "uniforms" ? UNIFORM : name.startsWith("read") ? MAP_READ : name.startsWith("results") ? STORAGE | COPY_SRC : STORAGE;
+  return (buffers[name] = device.createBuffer({ size: Math.max(16, bytes), usage: usage | COPY_DST }));
 }
 function release(runner) {
   for (const b of Object.values(runner.buffers)) b.destroy();
@@ -534,7 +563,7 @@ function release(runner) {
 function sizesOf(items, given, sizes) {
   const all = {};
   let asInExample = likeExample(given);
-  for (const p of LAYOUT.ports) {
+  for (const p of PORTS) {
     if (p.region !== "inputs" || !p.rank) continue;
     if (p.key.includes(" ")) {
       all[p.key] = [given[p.key].array.length];
