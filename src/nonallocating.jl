@@ -4079,15 +4079,19 @@ function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int,
     reached
 end
 
+# Whether `ex` may store a value it reads: an indexed or dotted store, or a call
+# of a function whose name ends in `!`. `s += v` gives the local `s` a new value,
+# and `!x` negates.
 function _nonalloc_has_store(ex)
     ex isa Expr || return false
     ex.head === :(=) && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :ref) &&
         return true
-    ex.head in (:.=, :+=, :-=, :*=, :/=) && return true
+    ex.head === :.= && return true
+    ex.head in (:+=, :-=, :*=, :/=) && !(ex.args[1] isa Symbol) && return true
     if ex.head === :call && _nonalloc_step_index(ex, typemax(Int)) === nothing
         f = first(ex.args)
         name = f isa Symbol ? f : f isa GlobalRef ? f.name : nothing
-        name === nothing || endswith(String(name), "!") && return true
+        name === nothing || name !== :! && endswith(String(name), "!") && return true
     end
     any(_nonalloc_has_store, ex.args)
 end

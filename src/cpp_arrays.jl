@@ -277,8 +277,8 @@ function _cpp_slice_broadcast!(ctx, array, indices, rhs; op = nothing)
         source = _cpp_value(ctx, source)
         _cpp_is_bottom(source) && return _cpp_bottom!(ctx, source)
         fresh = source.code in ctx.ownership.fresh
-        # A number is computed once, before any entry is stored.
-        source = _cpp_hoist_operands(ctx, source)
+        # It is computed once, before any entry is stored.
+        source = source.T <: AbstractArray ? _cpp_matrix_operand!(ctx, source) : _cpp_hoist_operands(ctx, source)
     end
     if op !== nothing
         # `a[I...] .op= x` reads the slice's old entries: `a[I...] .= a[I...] .op x`.

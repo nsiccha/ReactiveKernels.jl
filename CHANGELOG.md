@@ -31,13 +31,13 @@ are recorded in the git history only.
   results. An input or result of the C++ function still has at most two axes.
 - A kernel that stores into the array a call gives and uses the result, as in
   `(zeros(n) .= x) .+ 1`, runs natively. It threw an `UndefVarError` before.
-- In the portable runtime of `cpp_source`, an array made in the call of another
-  kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again. Since
-  0.2.261 that kernel copied it first, which took twice the memory.
 - In the exception runtime of `cpp_source`, a Boolean read from a matrix the
   kernel owns (`old = A[i, j]`) keeps its value when that entry is written later.
 - In `cpp_source`, `A[:, j] .= sum(A)` computes the number once, before it stores
   an entry. Before, each entry computed it again and read entries already stored.
+  An array on the right, as in `A[:, j] .+= cumsum(x)`, is computed once as well.
+- `(; values) = x` in a block of a kernel works where Julia exports a function of
+  that name. `prepare` refused it with a syntax error.
 - In `prepare_nonallocating`, `zero(x)` of an array reuses one array, as
   `zero.(x)` did. So does a line of a scan's step that is a single call, such as
   `z = cumsum(state)`, `-state`, or `copy(state)` and `sort(state)` of a vector,

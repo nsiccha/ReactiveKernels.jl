@@ -769,6 +769,19 @@ end
             @test k(x, 7) == prepare(spec)(x, 7) && x == [2.0, -1.0, 0.5]
             @test steady(k, x, 3) == steady(k, x, 60) == 0
         end
+        # Outputs that only read the state: `!` negates, and `s += v` gives a local a new value.
+        for output in (:(!any(isnan, state)), :(let s = 0.0; for v in state; s += v; end; s end))
+            spec = @eval @kernel $(gensym(:read_only))(x::Vector{Float64}, n::Int) = begin
+                read = scan(1:n; init = x) do state, t
+                    next = 0.5 .* state .+ t
+                    (next, $output)
+                end
+                total::Float64 = sum(read)
+            end
+            k, x = prepare_nonallocating(spec), [2.0, -1.0, 0.5]
+            @test k(x, 7) == prepare(spec)(x, 7) && x == [2.0, -1.0, 0.5]
+            @test steady(k, x, 3) == steady(k, x, 60) == 0
+        end
     end
 
     @testset "qualified callees decompose like bare names" begin

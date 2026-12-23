@@ -153,6 +153,8 @@ function _inline_source_form(r::Recipe, callargs, slot::Int)
     end
     _kernel_source_native_scope(body) && return nothing
     _inline_contains_return(body) && return nothing
+    # `(; values) = x` spells a label and a local as one name: keep the call.
+    _destructures_properties(body) && return nothing
     scoped = Set{Symbol}()
     bound = _inline_bound_names!(Set{Symbol}(), body, scoped, false)
     bound === nothing && return nothing
