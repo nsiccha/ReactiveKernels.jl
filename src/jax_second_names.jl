@@ -1116,7 +1116,8 @@ function _jax_names_links(w, name::Symbol, ex)
         # An entry of a field, a view of a view: the name it starts from.
         _jax_link_root(w, name, kind, whole, args, read)
     ex isa Symbol && return link(:same, ex, Any[])
-    ex isa Expr || return _JaxLink[]
+    # `Vector{Float64}[]` and `()` hold no array.
+    ex isa Expr && !isempty(ex.args) || return _JaxLink[]
     head = ex.head
     if head === :(::) || ex.args[1] isa Symbol &&
             (head === :(=) || haskey(_JAX_UPDATING, head) || _jax_dotted_store(ex))
