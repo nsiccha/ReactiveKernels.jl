@@ -993,6 +993,7 @@ end
     @test_throws "scalar field of a cell shape" RK.flatppl_source(scalar_shape, one; want=:means)
 end
 
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
 include("flatppl_target.jl")
 
 @kernel passed(z::Vector{Float64}, sigma::Real, t::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
@@ -4055,7 +4056,7 @@ end
     out = cumsum(vcat(view(u, 1:min(1, n)), exp.(view(u, 2:n))))
 end
 @kernel leading(u::Vector{Float64}) = out = sum(view(u, 1:min(length(u), 1)))
-@kernel whole(u::Vector{Float64}) = out = sum(view(u, 1:max(1, length(u))))
+@kernel all_entries_of(u::Vector{Float64}) = out = sum(view(u, 1:max(1, length(u))))
 @kernel leading_row(A::Matrix{Float64}) = out = sum(A[1:min(1, size(A, 1)), 1])
 @kernel leading_two(u::Vector{Float64}) = out = sum(view(u, 1:min(2, length(u))))
 @kernel leading_some(u::Vector{Float64}, m::Int) = out = sum(view(u, 1:min(m, length(u))))
@@ -4064,7 +4065,7 @@ end
     # FlatPPL cannot compile an array whose size is a min or a max.
     for (k, inputs) in ((ordered_values, [(; u=[0.3, -0.2, 0.5]), (; u=ones(7))]),
                         (leading, [(; u=[0.3, -0.2]), (; u=[2.0])]),
-                        (whole, [(; u=[0.3, -0.2]), (; u=[2.0])]),
+                        (all_entries_of, [(; u=[0.3, -0.2]), (; u=[2.0])]),
                         (leading_row, [(; A=[1.0 2.0; 3.0 4.0]), (; A=[5.0 6.0])]))
         texts = map(d -> emit(k, d; want=:out), inputs)
         @test allequal(src.text for src in texts)
