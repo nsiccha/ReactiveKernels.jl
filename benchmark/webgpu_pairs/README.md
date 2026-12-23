@@ -1,7 +1,8 @@
 # Pairs of 32-bit numbers in WebGPU
 
 Two probes, written by hand to decide whether `wgsl_source` should offer numbers with
-more digits. Nothing in the package uses them.
+more digits. It does since: `pairs = true`, whose arithmetic is generated
+(`src/procedure_backends/wgsl/pairs.jl`). Nothing in the package uses the probes.
 
 - `arithmetic.mjs`: how far a device's `exp`, `exp2`, `log`, `x^y`, division and root
   are from 64 bits, and whether the correction of a sum or product survives its compiler.
