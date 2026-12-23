@@ -155,17 +155,20 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
                      op::_CellProducer, inputs)
     r, form = op.recipe, op.form
     form.kind === :range_view && return _jax_cell_range(ctx, form, inputs)
-    _pointwise_cell_form(form) ||
+    one_part = _one_part_cell_form(form)
+    one_part || _pointwise_cell_form(form) ||
         _jax_error("no JAX row translation for ", form.kind, " of ", only(r.outputs).name,
                    _jax_where(ctx))
     shapes = [i in form.leaves ? _jax_cell_shape(ctx, v) : String[]
               for (i, v) in enumerate(inputs)]
     shape = _jax_cell_domain(ctx, shapes)
+    one_part && isempty(shape) && (shape = ["1"])
     length(shape) == 1 || _jax_error("a non-vector cell producer", _jax_where(ctx))
     function read(at)
         # A gather alone has a finite derivative: its entry is cut where it is read.
         alone = _cell_gather_alone(r)
         args = _PyVal[alone && isempty(s) ? v : _jax_cell_entry(ctx, v, s, at) for (v, s) in _zip(inputs, shapes)]
+        one_part && return args[only(form.leaves)]
         if r.op isa _AuthoredPlateOp
             return only(_jax_scalar_plate(ctx, r.op, args))
         end
