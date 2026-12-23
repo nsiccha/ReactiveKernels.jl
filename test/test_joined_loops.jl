@@ -228,3 +228,21 @@ end
         @test warm_bytes(gradient!, g, q, y) == 0
     end
 end
+
+@testset "joined loops: gradients where a vector of length 1 repeats" begin
+    x, m = [1.0, 2.0, 3.0, 4.0], [0.5]
+    reference = prepare(joined_repeats; want = :lp)
+    k = prepare_nonallocating(joined_repeats, x, m; want = :lp)
+    for (active, at) in ((:x, x), (:m, m))
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), x, m; active)
+        g = similar(at)
+        value, _ = ad_value_and_gradient!(p, g, x, m)
+        @test close_to(value, reference(x, m))
+        for i in eachindex(at)
+            moved(h) = (v = copy(at); v[i] += h; active === :x ? reference(v, m) : reference(x, v))
+            @test isapprox(g[i], (moved(1e-5) - moved(-1e-5)) / 2e-5; rtol = 1e-5, atol = 1e-6)
+        end
+        gradient!(g, x, m) = (ad_value_and_gradient!(p, g, x, m); nothing)
+        @test warm_bytes(gradient!, g, x, m) == 0
+    end
+end
