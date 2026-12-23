@@ -230,9 +230,12 @@ function _inline_bound_names!(names::Set{Symbol}, ex, scoped::Set{Symbol}, insco
     head === :global && return nothing
     head === :macrocall && return nothing
     local_names = Set{Symbol}()
-    if head === :(=) || _kernel_assignment_head(head)
+    if _kernel_assignment_head(head)
         lhs = ex.args[1]
-        if lhs isa Expr && lhs.head in (:call, :where)
+        if startswith(String(head), ".")
+            # A dotted store (`zeros(n) .= x`, `B .+= x`) writes into the array
+            # its left side gives: it defines no function and binds no name.
+        elseif lhs isa Expr && lhs.head in (:call, :where)
             # A local function definition binds its name and its parameters.
             _kernel_function_name!(local_names, lhs)
             _inline_parameter_names!(local_names, lhs) === nothing && return nothing

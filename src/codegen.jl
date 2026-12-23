@@ -742,7 +742,7 @@ const _LoweredOnlyOp = Union{_AuthoredPlateOp,_AuthoredPlateCellOp,_AuthoredScan
 function _lhs_symbols!(symbols::Set{Symbol}, lhs)
     lhs isa Symbol && return push!(symbols, lhs)
     lhs isa Expr || return symbols
-    if lhs.head === :(::)
+    if lhs.head === :(::) || lhs.head === :...
         _lhs_symbols!(symbols, lhs.args[1])
     elseif lhs.head === :tuple
         foreach(item -> _lhs_symbols!(symbols, item), lhs.args)
