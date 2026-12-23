@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.285
+
+- The host reads the runtime checks of a `jax_source` module less often on a
+  GPU. Each check was a conditional of its own, whose outcome the host read at
+  every step of a loop. The checks in one straight run of a function's code are
+  now one conditional. 64 gradient steps of a small density with seven checks
+  (512 chains, RTX 5060 Ti) take 11.4 ms instead of 14.3 ms, and 9.5 ms without
+  any checks. Results do not change.
+  If several of these checks fail, the error is now always that of the first
+  one, as in Julia. Before, JAX reported them in no fixed order. The code
+  between a failed check and the end of its run still computes. A check is
+  reported before a call that can fail itself and before a loop whose number of
+  steps depends on values. This holds for the default
+  `runtime_checks = :raise`; the text of the other modes is the same as before.
+  Export a module again to get this.
+
 ## 0.2.284
 
 - The runtime checks of a large `jax_source` module cost less on a GPU when

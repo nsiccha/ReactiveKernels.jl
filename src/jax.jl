@@ -4164,7 +4164,7 @@ end
 # The runtime checks of a function, reported once for each straight run of its
 # code. A check is a branch on a value of the device: on a GPU the host reads
 # the outcome of every check, at every step of a loop around them (64 gradient
-# steps with seven checks took 14.9 ms, and 11.7 with one read for all).
+# steps with seven checks took 14.3 ms, and take 11.4 with one read for all).
 #
 # `text` is a block of the finished module. The checks at the indentation of a
 # function's body, of a nested function's or of an `if` block's become flags,
@@ -4172,8 +4172,8 @@ end
 # and its checks are reported, before a statement that
 #   - can report a failure itself, or while JAX traces: an earlier check that
 #     failed has to come first;
-#   - starts a loop whose number of steps is data: a failed check can make that
-#     number garbage, and the loop endless;
+#   - starts a loop whose number of steps is data: after a failed check that
+#     number can be anything, and a report that waits for the loop never comes;
 #   - returns.
 # `reporting` names the module's helpers that do one of these.
 function _jax_gathered_checks(text::AbstractString, reporting::Set{String})
