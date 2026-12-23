@@ -26,13 +26,25 @@ are recorded in the git history only.
 
 - `cpp_source` translates arrays with three axes inside a kernel, in both
   runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
-  and reading, replacing and adding to a slice along each axis. A method may
-  carry one, and an open call may return one beside other results. An input or
-  result of the C++ function still has at most two axes.
+  and reading, replacing and adding to a slice along each axis. In the portable
+  runtime a method may carry one, and an open call may return one beside other
+  results. An input or result of the C++ function still has at most two axes.
+- A kernel that stores into the array a call gives and uses the result, as in
+  `(zeros(n) .= x) .+ 1`, runs natively. It threw an `UndefVarError` before.
+- In the portable runtime of `cpp_source`, an array made in the call of another
+  kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again. Since
+  0.2.261 that kernel copied it first, which took twice the memory.
+- In the exception runtime of `cpp_source`, a Boolean read from a matrix the
+  kernel owns (`old = A[i, j]`) keeps its value when that entry is written later.
+- In `cpp_source`, `A[:, j] .= sum(A)` computes the number once, before it stores
+  an entry. Before, each entry computed it again and read entries already stored.
 - In `prepare_nonallocating`, `zero(x)` of an array reuses one array, as
   `zero.(x)` did. So does a line of a scan's step that is a single call, such as
-  `z = cumsum(state)`, `-state`, `copy(state)` or `sort(state)`, which made a new
-  array at every iteration.
+  `z = cumsum(state)`, `-state`, or `copy(state)` and `sort(state)` of a vector,
+  which made a new array at every iteration.
+- In `prepare_nonallocating`, a scan's step may put an array it computed, or its
+  state, into an array of arrays, as in `fill(0.5 .* state, 1)`. Later iterations
+  no longer overwrite the arrays of earlier ones.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
 
