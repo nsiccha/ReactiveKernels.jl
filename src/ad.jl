@@ -1641,7 +1641,7 @@ end
     end
     kernel = _ad_na_ordered(renewing.primal)
     try
-        kernel(args...)
+        _ad_exemplar_run!(kernel, args)
     catch err
         err isa InterruptException && rethrow()
         # The gradient call raises the program's own error.
@@ -1956,6 +1956,61 @@ function _ad_exemplar_exception(err, bt)
     CapturedException(err, Base.process_backtrace(frames))
 end
 
+# An exemplar run: one evaluation of a non-allocating kernel for what its steps
+# leave in their slots. Preparation and a table renewal (`_ad_renew_table!`)
+# read the types, shapes and folded values from there. No later call enters this
+# code, so it is compiled for little compile time, not for speed:
+#
+# - At a lower optimization level. Julia takes the level from the module that
+#   defines the compiled code, which is this one because the kernel's body is
+#   inlined into `run`. The kernel itself is compiled as usual when it is called.
+# - Without the code that refills an existing buffer. The kernel's own driver
+#   compiles that beside the first evaluation of every step (`cache_apply`).
+#
+# Every step stores a new result in its slot, whatever the slot held. A plate
+# keeps the kernel's own driver: its slot holds the storage its cells run in,
+# which that driver sets up and the differentiated program copies.
+module _ADExemplarRun
+Base.Experimental.@compiler_options optimize=1
+using ..ReactiveKernels: RuntimeGeneratedFunctions, _AuthoredPlateOp,
+    _native_body_call_expr, _operand_fields
+
+struct Driver{A}
+    cache_apply::A
+end
+# As in the kernel's driver, the operands are packed in the caller, which keeps
+# the types of forwarded functions, and passed on one by one.
+@inline (::Driver)(slot::Base.RefValue, op, args::Vararg{Any,N}) where {N} =
+    fresh!(slot, op, args)
+@generated (driver::Driver)(slot::Base.RefValue, op::_AuthoredPlateOp,
+                            args::Vararg{Any,N}) where {N} = quote
+    $(Expr(:meta, :inline))
+    getfield(driver, :cache_apply)(slot, op, $((:(getfield(args, $i)) for i in 1:N)...))
+end
+@generated fresh!(slot::Base.RefValue, op::F, args::Tuple) where {F} = quote
+    $(Expr(:meta, :noinline))
+    slot[] = op($(_operand_fields(args)...))
+end
+
+@generated run(f::F, tables, args::Tuple) where {F} = quote
+    $(Expr(:meta, :noinline))
+    $(_native_body_call_expr(F, :f, Any[:tables, _operand_fields(args)...]))
+end
+end
+
+Base.@nospecializeinfer function _ad_exemplar_run!(
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(args::Tuple))
+    length(args) == length(getfield(kernel, :inputs)) || throw(MethodError(kernel, args))
+    S = last(typeof(kernel).parameters)
+    S === Nothing || args isa S || _nonallocating_argument_types_error(kernel, S, args)
+    entries = (getfield(kernel, :constants), getfield(kernel, :callables),
+               getfield(kernel, :caches),
+               _ADExemplarRun.Driver(getfield(kernel, :cache_apply)))
+    tables = _kernel_new_instance(_NonallocTables{map(typeof, entries)...}, entries)
+    _ADExemplarRun.run(getfield(kernel, :f), tables, args)
+    nothing
+end
+
 # Seed the primal caches with one call at the exemplars. Preparation needs the
 # exemplars' types and shapes, not a point where the program evaluates: a call
 # that throws (an ODE that does not integrate at the exemplar, a domain error)
@@ -1968,7 +2023,7 @@ end
 # that cost. An interrupt is not the program's error: it is rethrown.
 function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple)
     try
-        kernel(exemplars...)
+        _ad_exemplar_run!(kernel, exemplars)
     catch err
         err isa InterruptException && rethrow()
         @warn "Non-allocating AD preparation evaluates the program once at " *
