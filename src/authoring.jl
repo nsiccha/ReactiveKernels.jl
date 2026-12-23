@@ -3715,7 +3715,7 @@ function _scan_split_shared(kernel, atomic, history::Bool)
                           for i in 2:(length(p.have) - history) if i in atomic)
     isempty(shared) && return kernel
     readable = Dict{Int,Any}(q.id => source for (q, source) in
-                             zip(p.recipes, kernel.lowered_recipes))
+                             _zip(p.recipes, kernel.lowered_recipes))
     split = _partial_split_recipes(p, shared, Set{Int}(), readable)
     split === p && return kernel
     _position_cell_kernel(split, readable)
