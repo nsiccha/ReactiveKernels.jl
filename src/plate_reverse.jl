@@ -410,7 +410,7 @@ const _PR_DIFFRULE_MODULES = (:Base, :SpecialFunctions, :LogExpFunctions, :NaNMa
 # The module symbol and name DiffRules registers `f` under, if any.
 function _pr_diffrule_key(f, nargs::Int)
     f isa Function || return nothing
-    name = nameof(f)
+    name = _nameof(f)
     for M in _PR_DIFFRULE_MODULES
         mod = M === :Base ? Base : _pr_loaded_module(M)
         mod === nothing && continue
@@ -899,14 +899,14 @@ Base.@nospecializeinfer function _pr_expression_cut(ex, mod, args, flags, @nospe
     # Use Julia's lexical bindings: a let can shadow an argument, and a
     # free name belongs to the program's defining module.
     ex = _julia_hygiene(mod, ex)
-    params = ex.args[1].args
+    params = ex.args[1].args::Vector{Any}
     length(params) == length(known) + length(args) || return nothing
     all(p -> _pr_param_name(p) isa Symbol, params) || return nothing
     names = Symbol[_pr_param_name(p) for p in params]
     body = _pr_tail_value(ex.args[2])
     _inline_contains_return(body) && return nothing
     body = _pr_source_body(body, Dict{Symbol,Symbol}(n => n for n in names), Dict{Symbol,Any}(), mod)
-    values = Dict{Symbol,Any}(n => v for (n,(v,_)) in zip(names, known))
+    values = Dict{Symbol,Any}(n => v for (n,(v,_)) in _zip(names, known))
     inputs = names[length(known)+1:end][collect(flags)]
     seed = gensym(:seed)
     sweep = _pr_scalar_reverse(body, inputs, mod; seed, values, prefix = gensym(:source))
@@ -1446,6 +1446,7 @@ struct _PRTerm
     num::Float64
     inv::Vector{Any}
     var::Any                     # a symbol, or `nothing` for 1
+    _PRTerm(num, inv, var) = new(_field(Float64, num), _field(Vector{Any}, inv), var)
 end
 
 mutable struct _PRFactored
@@ -1463,6 +1464,14 @@ mutable struct _PRFactored
     counts::Dict{Any,Any}        # (value, coefficient key) => (value, term, unit contributions per cell)
     readof::Dict{Symbol,Symbol}  # a gathered read's value (or an alias of it) => the read
     deferred::Dict{Symbol,Vector{Any}}  # read => (shared value, num, inv, other factor) products
+    _PRFactored(st, cellvars, invariant, shared, active, linear, ncells, pre, post, coefs,
+                sums, counts, readof, deferred) =
+        new(_field(_PRProgramState, st), _field(Set{Symbol}, cellvars),
+            _field(Set{Symbol}, invariant), _field(Set{Symbol}, shared),
+            _field(Set{Symbol}, active), _field(Symbol, linear), _field(Symbol, ncells),
+            _field(Vector{Any}, pre), _field(Vector{Any}, post), _field(Dict{Any,Any}, coefs),
+            _field(Dict{Any,Symbol}, sums), _field(Dict{Any,Any}, counts),
+            _field(Dict{Symbol,Symbol}, readof), _field(Dict{Symbol,Vector{Any}}, deferred))
 end
 
 _pr_fresh!(fc::_PRFactored, base) = (fc.st.counter += 1; Symbol("_pr_", base, fc.st.counter))
@@ -1511,7 +1520,8 @@ function _pr_split_partial(fc::_PRFactored, p, toplevel::Bool)
     num[], inv, vars
 end
 
-_pr_coef_key(num, inv) = (num, sort!(map(string, inv)))
+_pr_coef_key(num, inv) = (num, _pr_sorted_strings(inv))
+_pr_sorted_strings(inv) = sort!(String[string(x)::String for x in inv::Vector{Any}])
 
 # The coefficient `num · ∏ inv` as an atom, computed once above the loop.
 function _pr_coef!(fc::_PRFactored, num::Float64, inv::Vector{Any})
@@ -1549,7 +1559,7 @@ function _pr_normalize!(out, fc::_PRFactored, terms::Vector{_PRTerm})
     groups = Dict{Any,Vector{_PRTerm}}()
     order = Any[]
     for t in terms
-        k = sort!(map(string, t.inv))
+        k = _pr_sorted_strings(t.inv)
         haskey(groups, k) || push!(order, k)
         push!(get!(groups, k, _PRTerm[]), t)
     end
@@ -3091,8 +3101,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         end
     end
     collect_conds(stmts)
-    keys_ = collect(keys(conds))
-    length(keys_) > _PR_MAX_UNSWITCH && (keys_ = Any[])
+    keys_ = length(conds) > _PR_MAX_UNSWITCH ? Any[] : collect(keys(conds))
     cond_syms = [gensym(:shared_condition) for _ in keys_]
     pre = Any[:($(cs) = $(Expr(:call, k[1], k[2]...))::Bool) for (cs, k) in zip(cond_syms, keys_)]
     function variant(assignment)

@@ -1657,7 +1657,7 @@ function _cell_checked_form(r::Recipe, native, params, mod)
     f = _cell_binding(native.args[1], mod)
     k = _runtime_call(_footprint_checked_alias, f)::Int
     k > 0 || return nothing
-    validator = _checked_alias_validator(f)
+    validator = _runtime_call(_checked_alias_validator, f)
     validator === nothing && return nothing
     reference = GlobalRef(parentmodule(validator), nameof(validator))
     isdefined(reference.mod, reference.name) &&

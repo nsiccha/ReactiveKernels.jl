@@ -1199,7 +1199,7 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     la = _rw_view(a, ctx, env)
     lb = _rw_view(b, ctx, env)
     if la !== nothing && lb !== nothing && la.f === lb.f &&
-            (fref = _rw_loggamma(la.f)) !== nothing &&
+            (fref = _runtime_call(_rw_loggamma, la.f)) !== nothing &&
             length(la.args) == length(lb.args) == 1 &&
             _rw_fits(outer, la) && _rw_fits(outer, lb)
         step = _rw_gamma_step(outer, la, lb, fref, false, ctx, env)
@@ -1727,7 +1727,7 @@ function _rw_rules(ex::Expr, ctx::_RwContext, env)
     g === (^) && return _rw_rule_pow(outer, ctx, env)
     g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
-    _rk_log_abs_form(g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
+    _runtime_call(_rk_log_abs_form, g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
     _rk_shared_part(g) === nothing || return _rw_rule_shared_part(ex, outer, ctx, env)
     nothing
 end
@@ -1758,7 +1758,7 @@ function _rw_resolve_view_rule(outer::_RwView, ctx, env)
     g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === (/) && return _rw_rule_div(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
-    _rk_log_abs_form(g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
+    _runtime_call(_rk_log_abs_form, g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
     nothing
 end
 

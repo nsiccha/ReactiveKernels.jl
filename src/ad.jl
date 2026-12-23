@@ -465,18 +465,18 @@ function _hidden_operand_leaf_names(
     _unique_symbols(canonical.args)
 end
 
-_bound_leaf_paths(value::NamedTuple) = Tuple(
+_bound_leaf_paths(value::NamedTuple) = _tuple(
     (key, path...) for (key, field) in pairs(value)
     for path in _bound_leaf_paths(field))
-_bound_leaf_paths(value::Tuple) = Tuple(
+_bound_leaf_paths(value::Tuple) = _tuple(
     (index, path...) for (index, field) in enumerate(value)
     for path in _bound_leaf_paths(field))
 _bound_leaf_paths(::AbstractArray) = ((),)
 _bound_leaf_paths(value) =
     _bound_value_leaf(value) ? ((),) :
-    _bound_record(value) ? Tuple(
+    _bound_record(value) ? _tuple(
         (name, path...) for (name, field) in
-            zip(_bound_record_fieldnames(value), _bound_record_fields(value))
+            _zip(_bound_record_fieldnames(value), _bound_record_fields(value))
         for path in _bound_leaf_paths(field)) : ()
 
 function _unique_symbols(names)

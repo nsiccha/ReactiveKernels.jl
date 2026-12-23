@@ -1509,6 +1509,9 @@ struct _PlateAnalysisKey
     inputs::Vector{Int}
     types::Vector{Any}
     refused::Set{Any}
+    _PlateAnalysisKey(recipe, inputs, types, refused) =
+        new(_field(Int, recipe), _field(Vector{Int}, inputs), _field(Vector{Any}, types),
+            _field(Set{Any}, refused))
 end
 Base.hash(k::_PlateAnalysisKey, h::UInt) =
     hash(k.refused, hash(k.types, hash(k.inputs, hash(k.recipe, h))))

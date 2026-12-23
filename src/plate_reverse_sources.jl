@@ -8,10 +8,10 @@ _pr_contains_source_guard(x) = x isa Expr && (Meta.isexpr(x, :return, 1) &&
     any(_pr_contains_source_guard, x.args))
 
 Base.@nospecializeinfer function _pr_source_cut(@nospecialize(f::Function), ref, args, flags)
-    types = Tuple(_pr_source_argtype(a) for a in args)
+    types = _tuple(_pr_source_argtype(a) for a in args)
     stack = get(task_local_storage(), _PR_SOURCE_STACK, ())
     key = (f, types)
-    key in stack && _pr_fail("recursive scalar source for `$(nameof(f))`")
+    key in stack && _pr_fail("recursive scalar source for `$(_nameof(f))`")
     source = _traceable_source(typeof(f), types...)
     if source !== nothing
         selected = Base._which(Tuple{typeof(f),types...})
@@ -40,7 +40,7 @@ Base.@nospecializeinfer function _pr_source_cut(@nospecialize(f::Function), ref,
     end
     cut === nothing && return nothing
     matches = foldl((a, b) -> Expr(:&&, a, b),
-                    (:($x isa $T) for (x, T) in zip(args, types)); init = true)
+                    (:($x isa $T) for (x, T) in _zip(args, types)); init = true)
     result = gensym(:source_result)
     quote
         if !$matches
