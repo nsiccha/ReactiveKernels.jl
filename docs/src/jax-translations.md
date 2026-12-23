@@ -29,7 +29,9 @@ instead of running a check.
 
 Use `LowerTriangular(A) \ b` or `UpperTriangular(A) \ b` with a square
 matrix and a vector or matrix right-hand side. Only the selected triangle
-contributes. `norm(v)` computes a real vector's Euclidean norm with scaling
+contributes. For its inverse, solve against an
+[identity matrix](dense-linear-algebra.md#Identity-matrices).
+`norm(v)` computes a real vector's Euclidean norm with scaling
 for large and small magnitudes.
 
 ## Symmetric eigendecomposition
