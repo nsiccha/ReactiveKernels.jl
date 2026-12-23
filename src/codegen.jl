@@ -2368,9 +2368,8 @@ function _plate_shares_array_work(record)
     isempty(arrays) && return false
     for r in inner.recipes
         _all_of(v -> cid(v) in shared, r.inputs) || continue
-        source = _source_record(r.op)
         _any_of(v -> cid(v) in arrays, r.inputs) &&
-            !(source !== nothing && Meta.isexpr(source.source, :ref)) && return true
+            !(_has_source(r) && Meta.isexpr(r.source, :ref)) && return true
         foreach(v -> push!(shared, cid(v)), r.outputs)
     end
     false
