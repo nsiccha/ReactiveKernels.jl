@@ -193,7 +193,7 @@ include("procedure_device.jl")
 include("procedure_partition.jl")
 include("procedure_jax_source.jl")
 include(joinpath("procedure_backends", "wgsl", "ProceduresWGSL.jl"))
-using .ProceduresWGSL: wgsl_source, WGSLSource, WGSLEmissionError
+using .ProceduresWGSL: wgsl_source, wgsl_precision, WGSLSource, WGSLPrecision, WGSLEmissionError
 include("procedure_wgsl.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
@@ -242,7 +242,7 @@ export explain, code_expr, inputs, required_input_names, outputs, valtype
 export compose, extract, PreparationCache, BindingCache, prepare!, canon_id, ValueId
 export KernelSpec, KernelObjectSpec, KernelObjectValue, kernel_from_expr, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, jax_data_inputs, jax_has_checks, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
-export wgsl_source, WGSLSource, WGSLEmissionError
+export wgsl_source, wgsl_precision, WGSLSource, WGSLPrecision, WGSLEmissionError
 export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_split, CppDataSplit, cpp_r_bindings,
     cpp_r_registration, cpp_wasm_bindings
 export DAGVisualization, visualize, dot_source, save_visualization

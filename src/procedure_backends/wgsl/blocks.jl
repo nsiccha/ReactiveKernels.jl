@@ -66,11 +66,16 @@ mutable struct Item
     # Variables that some way into their block leaves as they were. In a loop such
     # a one holds a value of an earlier pass.
     open::Set{Symbol}
+    # The typed code, and the statement of it that each variable comes from.
+    code::Core.CodeInfo
+    from::Dict{Symbol,Int}
+    here::Int
 end
 _op(name, operands...) = Expr(:call, name, operands...)
 function _fresh!(item::Item, hint, type::Symbol)
     name = Symbol(hint, "_", item.next += 1)
     item.types[name] = type
+    item.from[name] = item.here
     name
 end
 
@@ -107,13 +112,13 @@ them: names of its inputs, whose types `types` gives, in the shape of the argume
 types. The assignments `before` run first.
 """
 function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::Vector{Any}, types::Dict{Symbol,Symbol}, before = Assign[])
-    results = Base.code_typed_by_type(Tuple{typeof(f),argument_types...}; optimize = true, interp = GPUInference())
+    results = Base.code_typed_by_type(Tuple{typeof(f),argument_types...}; optimize = true, interp = GPUInference(), debuginfo = :source)
     length(results) == 1 || _refuse("`", f, "` has ", length(results), " methods for these arguments")
     code = first(only(results))
     code isa Core.CodeInfo || _refuse("`", f, "` has no Julia code")
     cfg = CC.compute_basic_blocks(code.code)
     n = length(cfg.blocks)
-    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}())
+    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}(), code, Dict{Symbol,Int}(), 0)
     append!(item.blocks[1].code, before)
     values = Vector{Any}(undef, length(code.code))
     all_arguments = Any[Known(f), arguments...]
@@ -123,7 +128,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     # The variables of the phi nodes first: a loop reads one before its block ends.
     for (i, st) in enumerate(code.code)
         st isa Core.PhiNode && !failing[block_of(i)] || continue
-        T = type_of_value(i)
+        T, item.here = type_of_value(i), i
         values[i] = T === Union{} ? Known(nothing) : _shaped(t -> _fresh!(item, :p, t), T, "a branch or a loop")
     end
     read(x) = _read_value(x, values, all_arguments)
@@ -132,7 +137,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
         failing[b] && (block.last = Finish(THREW); continue)
         ended = false
         for i in first(range):last(range)
-            st = code.code[i]
+            st, item.here = code.code[i], i
             if st isa Core.PhiNode || st === nothing || st isa LineNumberNode
                 st isa Core.PhiNode || (values[i] = Known(nothing))
             elseif st isa Core.GotoNode

@@ -54,7 +54,16 @@ WGSL has no 64-bit numbers, so `Float64` and `Int` are computed with 32 bits. Co
 - **Whole numbers** go up to 2,147,483,647. Beyond that they wrap around, and `failures` does not tell. A `Float64` that is too large for an `Int` does fail, as `trunc(Int, 1e30)` does in Julia.
 - **Infinities and NaN** are kept by most drivers, but WGSL lets a driver ignore them.
 
-**A difference of nearly equal numbers loses more, and rewriting it is up to the author of the kernel.** The curve above divides by `ka - ke`: where the two rates nearly meet, few correct digits remain. ReactiveKernels does not rewrite formulas. This form of the same curve has no such difference:
+**A difference of nearly equal numbers loses more.** The curve above divides by `ka - ke`: where the two rates nearly meet, few correct digits remain. `wgsl_precision` finds such a step before a reader sees a wrong curve. Give it the inputs of one item, or a vector of several, as extreme as they will be:
+
+```@example webgpu
+report = wgsl_precision(concentration, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.9999)];
+                        want = (:curve, :top))
+```
+
+It runs the statements of the shader with 32-bit numbers, and beside each one with 64. It needs no browser and no graphics card. A step is named when it multiplies the error of the numbers it works on: here the two rates are right to 6e-8, and `ka - ke` is not. `report.results` and `report.steps` hold the numbers, for example for a test: `all(r -> r.relative < 1e-5, report.results)`.
+
+Rewriting such a formula is up to the author of the kernel. This form of the same curve has no such difference:
 
 ```@example webgpu
 phi(x) = x == 0 ? one(x) : -expm1(-x) / x
@@ -65,8 +74,10 @@ end
 
 curve = prepare(concentration; want = :curve)(1.0, 0.1, 10.0, times)
 @assert steady(1.0, 0.1, 10.0, times) ≈ curve
-wgsl_source(steady, 1.0, 0.1, 10.0, times; shared = (:v, :times)) isa WGSLSource
+wgsl_precision(steady, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.9999, 1.0)])
 ```
+
+On six kernels, the errors that the check gives were at most 1.8 times off from those measured in Chrome on its software device, for errors above 3e-7. The check follows the code as it is written. A driver may do better: the two measured here (Chrome's software device and an NVIDIA card) cancel the constant in `(400.0 + x) - 400.0` themselves.
 
 With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 14 ms on an NVIDIA RTX 5060 Ti. The same kernel as WebAssembly took 110 ms on four processor cores.
 

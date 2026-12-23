@@ -14,7 +14,7 @@ module ProceduresWGSL
 using ..Procedures, ..ProceduresDevice
 using ..ProceduresDevice: Arena
 
-export WGSLEmissionError, WGSLSource, wgsl_source
+export WGSLEmissionError, WGSLSource, WGSLPrecision, wgsl_source, wgsl_precision
 
 include("storage.jl")
 include("blocks.jl")
@@ -22,5 +22,8 @@ include("simplify.jl")
 include("structure.jl")
 include("print.jl")
 include("source.jl")
+include("twin.jl")
+include("names.jl")
+include("precision.jl")
 
 end

@@ -96,10 +96,13 @@ end
     x * evalpoly(x, (one(T), T(1 / 2), T(1 / 6), T(1 / 24), T(1 / 120), T(1 / 720), T(1 / 5040), T(1 / 40320)))
 end
 
+# `x` as it was rounded. A driver may work out `(x - n * a) - n * b` as `x - n * (a + b)`,
+# which has more digits on paper and fewer here; of this it does not know what it is.
+_kept(x::T) where {T} = Builtin{:kept}()(x)
 # Quarter turns taken off, and the sine and cosine of what is left.
 @inline function _sincos(x::T) where {T}
     turns = round(x * T(0.6366197723675814))
-    _sincos(turns, ((x - turns * T(1.5703125)) - turns * T(4.837512969970703125e-4)) - turns * T(7.54978995489188216e-8))
+    _sincos(turns, _kept(_kept(x - turns * T(1.5703125)) - turns * T(4.837512969970703125e-4)) - turns * T(7.54978995489188216e-8))
 end
 @inline function _sincos(turns::T, r::T) where {T}
     z = r * r

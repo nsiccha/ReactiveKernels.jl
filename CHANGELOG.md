@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Unreleased
+
+- `wgsl_precision(kernel, items; want)` tells how far the results of the WebGPU
+  shader of a kernel or method are from those of 64 bits, and names the step where
+  the digits are lost, such as `ka - ke`. It needs no browser and no graphics card.
+- `sin`, `cos` and `tan` in a WebGPU shader are right to seven digits on an NVIDIA
+  card too. Its driver joined the steps that take whole turns off the angle, and
+  `sin(39.0)` had a relative error of 7e-5.
+
 ## 0.2.284
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with

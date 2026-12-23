@@ -61,7 +61,8 @@ function _folded(x::Expr, known)
     Expr(:call, op, a...)
 end
 
-function simplify!(item::Item)
+# `in_place = false` leaves every operation a statement of its own.
+function simplify!(item::Item; in_place::Bool = true)
     while true
         changed = _propagate!(item)
         changed |= _shorten!(item)
@@ -69,7 +70,7 @@ function simplify!(item::Item)
         changed |= _join_copies!(item)
         changed || break
     end
-    _put_in_place!(item)
+    in_place ? _put_in_place!(item) : item
 end
 
 # Variables that get the same values in the same places are one, the first of them.

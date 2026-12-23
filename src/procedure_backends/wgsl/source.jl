@@ -17,15 +17,15 @@ Base.print(io::IO, s::WGSLSource) =
 _in_backticks(text) = replace(text, '\\' => "\\\\", '`' => "\\`", '$' => "\\\$")
 
 # The shader's inputs that are single numbers: a uniform buffer of 32-bit words.
-# `origin` says in JavaScript's terms where each comes from.
+# `origin` says where each comes from, as `("size", "times", 1)`.
 struct Uniforms
     names::Vector{Symbol}
     types::Dict{Symbol,Symbol}
-    origins::Vector{String}
+    origins::Vector{Tuple}
     # What the item works out of them first.
     before::Vector{Assign}
 end
-Uniforms() = Uniforms(Symbol[], Dict{Symbol,Symbol}(), String[], Assign[])
+Uniforms() = Uniforms(Symbol[], Dict{Symbol,Symbol}(), Tuple[], Assign[])
 # An input's name as WGSL can have it: `in_` keeps it from being a word of WGSL.
 _plain(key) = string("in_", replace(key, r"[^A-Za-z0-9]" => "_"))
 function _uniform!(u::Uniforms, name, type::Symbol, origin...)
@@ -36,7 +36,7 @@ function _uniform!(u::Uniforms, name, type::Symbol, origin...)
     push!(u.names, name)
     symbol = Symbol("u.", name)
     u.types[symbol] = type
-    push!(u.origins, string("[", join((o isa Integer ? string(o) : repr(string(o)) for o in origin), ", "), "]"))
+    push!(u.origins, map(o -> o isa Integer ? Int(o) : string(o), origin))
     symbol
 end
 
@@ -102,6 +102,16 @@ no failure. A driver may ignore infinities and NaN.
 """
 function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple = NamedTuple(), group::Integer = 64,
                      storage = ProceduresDevice.storage_needed(p, inputs...; externals))
+    code, u, ports, held = _one_item(p, inputs, shared, externals)
+    entries = Dict{Type,Int}(storage)
+    stores = [string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries[T], " }") for (T, class) in held]
+    WGSLSource(_shader(p, item_text(simplify!(code)), u, ports, length(held) + 1, group),
+        _layout(p, u, ports, stores, Iterators.flatten((zip(p.inputs, inputs), _results(p, inputs, externals)))))
+end
+
+# The code of one item, the numbers and the arrays it reads and writes, and the
+# element types of its storage with their classes.
+function _one_item(p::Procedure, inputs::Tuple, shared, externals)
     names = collect(Symbol, p.inputs)
     length(names) == length(inputs) || throw(ProcedureError("`", p.name, "` takes ", length(names), " inputs, not ", length(inputs)))
     unknown = setdiff(shared, names)
@@ -109,13 +119,12 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     types = Dict{Symbol,Any}(v.name => v.type for v in p.variables)
     u = Uniforms()
     _uniform!(u, "items", :i32, "items")
-    ports, stores = Port[], String[]
+    ports, held = Port[], Pair{Type,Symbol}[]
     buffers = map(ProceduresDevice.storage_types(p)) do T
         A = GPUArray{T,1,:storage}
         class = _scalar(T) === :bool ? :i32 : _scalar(T)
         class in (:f32, :i32) || _refuse("an array of `", T, "`")
-        entries = Dict{Type,Int}(storage)[T]
-        push!(stores, string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries, " }"))
+        push!(held, T => class)
         A, Parts(A, Any[_uniform!(u, string("storage_", T, "_at"), :i32, "storage_at", T),
             Parts(Tuple{Int}, Any[_uniform!(u, string("storage_", T, "_size"), :i32, "storage_size", T)])])
     end
@@ -127,8 +136,7 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
         (Int, Symbol("u.items")), together(made), together(given)]
     code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before)
-    WGSLSource(_shader(p, item_text(simplify!(code)), u, ports, length(buffers) + 1, group),
-        _layout(p, u, ports, stores, Iterators.flatten((zip(names, inputs), _results(p, inputs, externals)))))
+    code, u, ports, held
 end
 
 # The results of the example, by name: the sizes of those that are arrays.
@@ -156,6 +164,8 @@ function _shader(p, body, u, ports, counters, group)
     # By the bits: a compiler of WGSL may take it that no number is infinite or NaN.
     occursin("is_nan(", body) && println(io, "fn is_nan(x: f32) -> bool {\n  return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;\n}")
     occursin("is_inf(", body) && println(io, "fn is_inf(x: f32) -> bool {\n  return (bitcast<u32>(x) & 0x7fffffffu) == 0x7f800000u;\n}")
+    # No compiler knows that the number of items is not negative.
+    occursin("kept(", body) && println(io, "fn kept(x: f32) -> f32 {\n  return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(u.items) >> 31u));\n}")
     print(io, body)
     println(io, "@compute @workgroup_size(", group, ")\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {")
     println(io, "  let slot = i32(id.x + id.y * ", group, "u * 65535u) + 1i;")
@@ -170,7 +180,7 @@ function _layout(p, u, ports, stores, examples)
     port(q) = string("{ key: ", repr(q.key), ", region: ", repr(string(q.region)), ", type: ", repr(string(q.class)),
         ", rank: ", q.rank, ", shared: ", q.shared, " }")
     string("{\n  name: ", repr(string(p.name)), ",\n  uniforms: [", join((string("{ type: ", repr(string(u.types[Symbol("u.", n)])),
-        ", from: ", o, " }") for (n, o) in zip(u.names, u.origins)), ", "), "],\n  ports: [", join(map(port, ports), ", "),
+        ", from: [", join(map(repr, o), ", "), "] }") for (n, o) in zip(u.names, u.origins)), ", "), "],\n  ports: [", join(map(port, ports), ", "),
         "],\n  storage: [", join(stores, ", "), "],\n  sizes: { ", join(sizes, ", "), " },\n}")
 end
 
