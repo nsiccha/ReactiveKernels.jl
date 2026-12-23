@@ -4161,6 +4161,153 @@ function _jax_report_checks!(ctx, checks, result::AbstractString)
     end
 end
 
+# The runtime checks of a function, reported once for each straight run of its
+# code. A check is a branch on a value of the device: on a GPU the host reads
+# the outcome of every check, at every step of a loop around them (64 gradient
+# steps with seven checks took 14.9 ms, and 11.7 with one read for all).
+#
+# `text` is a block of the finished module. The checks at the indentation of a
+# function's body, of a nested function's or of an `if` block's become flags,
+# and one `_rk_check` of all of them raises the first that failed. A run ends,
+# and its checks are reported, before a statement that
+#   - can report a failure itself, or while JAX traces: an earlier check that
+#     failed has to come first;
+#   - starts a loop whose number of steps is data: a failed check can make that
+#     number garbage, and the loop endless;
+#   - returns.
+# `reporting` names the module's helpers that do one of these.
+function _jax_gathered_checks(text::AbstractString, reporting::Set{String})
+    count(_PY_CHECK_CALL, text) > 1 || return text
+    used = Set{String}(m.match for m in eachmatch(_PY_NAME, text))
+    lines = _jax_gather_block(String.(split(text, '\n')), copy(reporting), used)
+    join(lines, '\n')
+end
+function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::Set{String})
+    first_line = findfirst(!isempty, lines)
+    first_line === nothing && return lines
+    margin = _py_indent(lines[first_line])
+    # Each statement's lines at the margin: more than one with an `else:`.
+    clauses = Vector{Int}[]
+    for i in first_line:length(lines)
+        (isempty(lines[i]) || _py_indent(lines[i]) > margin) && continue
+        if isempty(clauses) || !occursin(_PY_CONTINUES, lines[i])
+            push!(clauses, [i])
+        else
+            push!(last(clauses), i)
+        end
+    end
+    out = lines[1:first_line-1]
+    # The run's checks: the line of each in `out`, and its parts.
+    run = Tuple{Int,RegexMatch}[]
+    function report!()
+        length(run) > 1 || return empty!(run)
+        flags = String[]
+        for (i, m) in run
+            flag = _jax_identifier(used, :holds)
+            push!(flags, flag)
+            out[i] = m[1] * flag * " = " * (m[2] === nothing ? m[4] :
+                "(" * m[4] * ") if " * m[2] * " else None")
+        end
+        push!(out, " "^margin * "_rk_check((" * join(flags, ", ") * "), (" *
+                   join((m[5] for (_, m) in run), ", ") * "))")
+        empty!(run)
+    end
+    for (k, at) in enumerate(clauses)
+        stop = k == length(clauses) ? length(lines) : first(clauses[k+1]) - 1
+        statement = lines[first(at):stop]
+        m = length(statement) == 1 ? match(_PY_CHECK_STATEMENT, only(statement)) : nothing
+        if m !== nothing && m[3] == "_rk_check" && !_jax_reports(m[4], reporting) &&
+           (m[2] === nothing || !_jax_reports(m[2], reporting))
+            push!(out, only(statement))
+            push!(run, (length(out), m))
+            continue
+        end
+        reports = _jax_reports(join(statement, '\n'), reporting)
+        defined = match(_PY_NESTED_DEFINITION, first(statement))
+        if defined !== nothing
+            # Defining a function runs none of it. Its uses do.
+            reports && push!(reporting, defined[1])
+        elseif reports || occursin(_PY_RETURN, first(statement))
+            report!()
+        end
+        for (j, i) in enumerate(at)
+            push!(out, lines[i])
+            block = lines[i+1:(j == length(at) ? stop : at[j+1] - 1)]
+            isempty(block) || append!(out, _jax_gather_block(block, copy(reporting), used))
+        end
+    end
+    report!()
+    out
+end
+_py_indent(line::AbstractString) = length(line) - length(lstrip(line, ' '))
+const _PY_NESTED_DEFINITION = r"^ *def ([A-Za-z_]\w*)\("
+const _PY_CONTINUES = r"^ *(?:(?:else|elif|except|finally)\b|[)\]}])"
+const _PY_RETURN = r"^ *return\b"
+const _PY_REPORTS = r"\braise\b|\b_rk_(?:check|reject)\(|callback\(|\bwhile_loop\(|\bdiffrax\."
+const _PY_COUNTED_LOOP = r"\b(?:fori_loop|_rk_prefix_fori|_rk_chain_fori)\("
+# The bounds of a loop that tracing knows: literals and the sizes of arrays.
+const _PY_STATIC_BOUND = r"^(?:\d+|\w+\.shape\[\d+\]|\w+\.size|\bmin\b|\bmax\b|[-+*(), ]|//)*$"
+const _JAX_COUNTED_LOOPS = ("_rk_prefix_fori", "_rk_chain_fori")
+# Whether code ends a run of checks, by what it calls itself or by a name.
+function _jax_reports(code::AbstractString, reporting::Set{String})
+    occursin(_PY_REPORTS, code) && return true
+    for m in eachmatch(_PY_COUNTED_LOOP, code)
+        bounds = _py_call_arguments(code, m.offset + ncodeunits(m.match), 2)
+        length(bounds) == 2 && all(b -> occursin(_PY_STATIC_BOUND, b), bounds) || return true
+    end
+    any(m -> m.match in reporting, eachmatch(_PY_NAME, code))
+end
+# The first `n` arguments of the call whose arguments start at `from`.
+function _py_call_arguments(code::AbstractString, from::Int, n::Int)
+    found, depth, start, i = String[], 0, from, from
+    while i <= lastindex(code) && length(found) < n
+        c = code[i]
+        if c in "([{"
+            depth += 1
+        elseif depth == 0 && c in ",)"
+            push!(found, strip(code[start:prevind(code, i)]))
+            c == ')' && break
+            start = nextind(code, i)
+        elseif c in ")]}"
+            depth -= 1
+        end
+        i = nextind(code, i)
+    end
+    found
+end
+# The names that the module's helpers define, where using one can end a run.
+function _jax_reporting_names(helpers)
+    defined = [String[m[1] for m in eachmatch(_PY_DEFINITION, text)] for text in helpers]
+    reporting = Set{String}()
+    pending = true
+    while pending
+        pending = false
+        for (names, text) in _zip(defined, helpers)
+            all(in(reporting), names) && continue
+            any(in(_JAX_COUNTED_LOOPS), names) && continue
+            _jax_reports(text, reporting) || continue
+            union!(reporting, names)
+            pending = true
+        end
+    end
+    reporting
+end
+# Gathers the checks of the finished module. In the other modes of
+# `runtime_checks` a check reads nothing on the host.
+function _jax_gather_checks!(mod, bodies::Vector{String})
+    _jax_runtime_checks() === :raise && !_jax_checkified(mod) || return nothing
+    reporting = _jax_reporting_names(mod.helpers)
+    gathered = false
+    for texts in (mod.helpers, bodies), i in eachindex(texts)
+        text = _jax_gathered_checks(texts[i], reporting)
+        text == texts[i] && continue
+        texts[i] = text
+        gathered = true
+    end
+    gathered && replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_GATHERED))
+    nothing
+end
+
 function _jax_fori_call(ctx, args, carried, running; last_step = nothing)
     isnothing(running) && isnothing(last_step) && return "jax.lax.fori_loop(" * args * ")"
     _jax_helper!(ctx, "_rk_prefix_fori", _JAX_PREFIX_FORI)
@@ -5169,6 +5316,41 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
             # The lanes' flags are stored first. Without the barrier the GPU
             # compiler puts what computes them into the reducing kernel.
             checked(jnp.all(jax.lax.optimization_barrier(v)))
+        return (), ()
+    # Indexed reads may batch this call: every lane shares its failure guard.
+    checked_batch._rk_checks_all_lanes = True
+    checked(valid)
+"""
+# `_rk_check` in a module where a function reports several checks at once
+# (`_jax_gather_checks!`).
+const _JAX_CHECK_GATHERED = """
+def _rk_check(valid: ArrayLike, message: str) -> None:
+    # ReactiveKernels._runtime_check: raises when the program runs on values
+    # that fail the check. Tuples hold the checks of one run of code in their
+    # order, and the first that fails raises. None is a check that cannot fail.
+    several = isinstance(message, tuple)
+    if several:
+        held = [(jnp.all(v), m) for v, m in zip(valid, message) if v is not None]
+        if not held:
+            return
+        valid, message = jnp.stack([v for v, _ in held]), tuple(m for _, m in held)
+    def check(v):
+        import numpy as np
+        if not np.all(v):
+            raise ValueError(message[int(np.argmin(v))] if several else message)
+    # A plate checks all active lanes together. Re-entering checked
+    # batches outer vmap axes too; an empty axis executes no checks.
+    @jax.custom_batching.custom_vmap
+    def checked(v):
+        # Keep a successful check on the device, including inside scans.
+        jax.lax.cond(jnp.all(v), lambda: None, lambda: jax.debug.callback(check, v))
+        return ()
+    @checked.def_vmap
+    def checked_batch(axis_size, in_batched, v):
+        if axis_size:
+            # The lanes' flags are stored first. Without the barrier the GPU
+            # compiler puts what computes them into the reducing kernel.
+            checked(jnp.all(jax.lax.optimization_barrier(v), axis=0 if several else None))
         return (), ()
     # Indexed reads may batch this call: every lane shares its failure guard.
     checked_batch._rk_checks_all_lanes = True
@@ -15616,6 +15798,7 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
     _jax_checkified(mod) && _jax_checkify_helpers!(mod)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
+    _jax_gather_checks!(mod, bodies)
     for block in [mod.helpers; bodies]
         push!(lines, "")
         push!(lines, "")
