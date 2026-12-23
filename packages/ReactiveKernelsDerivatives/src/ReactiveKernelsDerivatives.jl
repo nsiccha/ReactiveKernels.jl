@@ -1,0 +1,41 @@
+"""
+    ReactiveKernelsDerivatives
+
+The gradient of a kernel, written as another ordinary kernel. Every printer of
+ReactiveKernels then prints it like a kernel somebody wrote by hand, also for
+JavaScript and WebGPU, which have no automatic differentiation.
+
+[`gradient_kernel`](@ref) is the one entry. The package adds no method to a
+function of another package, so loading it changes nothing that is compiled.
+
+Where a target has automatic differentiation of its own (Enzyme, JAX), that
+stays the way to take a gradient: `ReactiveKernels.ad_value_and_gradient_kernel`.
+"""
+module ReactiveKernelsDerivatives
+
+using LinearAlgebra: LinearAlgebra, dot
+import ReactiveKernels
+using ReactiveKernels: KernelSpec, Recipe, canon_id, plan, recipe_kind, valtype
+
+export gradient_kernel, GradientError
+
+"""
+    GradientError(message)
+
+`gradient_kernel` has no reverse for something the kernel does. The message
+names it. A kernel is refused as a whole; no gradient is left out silently.
+"""
+struct GradientError <: Exception
+    message::String
+end
+Base.showerror(io::IO, e::GradientError) = print(io, "GradientError: ", e.message)
+refuse(parts...) = throw(GradientError(string(parts...)))
+
+include("arrays.jl")
+include("core_access.jl")
+include("statements.jl")
+include("lowering.jl")
+include("reverse.jl")
+include("gradient.jl")
+
+end

@@ -1,0 +1,185 @@
+"""
+    gradient_kernel(kernel::KernelSpec; active, want, types = (;)) -> KernelSpec
+
+A kernel that returns the value `want` of `kernel` and its gradient in the inputs
+`active`, for the same inputs as `kernel`. `active` is one name or several, and
+`want` a floating-point number, by default the kernel's only result. The gradient
+in `x` is named `x_bar`.
+
+The gradient is taken by reverse mode, and written in the same terms as the
+kernel. It can be prepared, called from another kernel, used as a step of a
+method and printed for every target a kernel can be printed for.
+
+```jldoctest
+julia> using ReactiveKernels, ReactiveKernelsDerivatives
+
+julia> @kernel spring(x::Vector{Float64}, rest::Vector{Float64}, stiffness::Float64) = begin
+           energy = stiffness * sum(abs2, x .- rest) / 2
+       end;
+
+julia> slope = prepare(gradient_kernel(spring; active = :x));
+
+julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
+(energy = 13.0, x_bar = [-4.0, -6.0])
+```
+
+It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
+and a vector or a matrix, reads such as `effect[group]`, branches, and kernels
+called from the kernel. Loops, plates, scans, matrix factorizations and functions
+without a known derivative raise a [`GradientError`](@ref) that names them. The
+arrays of one elementwise expression must have one size: where Julia would
+repeat an axis of length 1, the kernel throws a `DimensionMismatch`.
+
+The gradient follows from the inputs' types. `types` gives those that the kernel
+does not declare, such as `types = (; x = Vector{Float64})`.
+"""
+function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} = nothing,
+                         types::NamedTuple = NamedTuple())
+    result = want !== nothing ? want : length(spec.want_names) == 1 ? only(spec.want_names) :
+        refuse("the kernel has the results ", join(spec.want_names, ", "), "; name one with `want`")
+    wrt = active isa Symbol ? (active,) : Tuple(active)
+    isempty(wrt) && refuse("`active` names no input")
+    allunique(wrt) || refuse("`active` names an input twice")
+    foreach(n -> n in spec.have_names || refuse("`", n, "` is not an input of the kernel"), wrt)
+
+    p = plan(spec; want = (result,))
+    mods = unique!(Module[s.module_ for s in map(recipe_statement, p.recipes) if s !== nothing])
+    b = Builder(length(mods) == 1 ? only(mods) : @__MODULE__)
+    values = Dict{Any,Any}()       # what each value of the graph is called here
+    signature = Any[]
+    names = Dict{Symbol,Symbol}()
+    for (name, v) in zip(spec.have_names, p.have)
+        T = haskey(types, name) ? types[name] : typical_type(name, valtype(v))
+        n = names[name] = fresh!(b, name)
+        n === name || refuse("the input name `", name, "`")
+        b.types[n] = T
+        values[canon_id(p.graph, v.id)] = n
+        push!(signature, valtype(v) === Any ? n : Expr(:(::), n, valtype(v)))
+        name in wrt || continue
+        carries(T) || refuse("the input `", name, "` is a ", T, ", not a floating-point number or array")
+        push!(b.active, n)
+    end
+    foreach(r -> recipe!(b, p, values, r), p.recipes)
+
+    total = values[canon_id(p.graph, only(p.want).id)]
+    is_number(atom_type(b, total)) && carries(atom_type(b, total)) ||
+        refuse("the result `", result, "` is a ", atom_type(b, total), ", not a floating-point number")
+    total = sized!(b, total)
+    b.forward = false
+    w = Sweep(b)
+    # One is written as a number, so it takes part in no product.
+    give!(w, total, 1)
+    backwards!(w, copy(b.steps))
+
+    outputs = Any[total]
+    for name in wrt
+        x = names[name]
+        c = of_type!(b, x, total!(w, x))
+        # A result never shares an array with an input or with another result.
+        is_array(b.types[x]) && (c in outputs || !haskey(b.definitions, c)) && !made_here(b, c) &&
+            (c = write!(b, copy, c))
+        push!(outputs, c)
+    end
+    kernel_of(b, signature, result, wrt, outputs)
+end
+
+made_here(b::Builder, c) = any(s -> s isa Written && s.name === c, b.steps)
+
+# The assignments as a kernel's definition. The results get their names last.
+function kernel_of(b::Builder, signature, result::Symbol, wrt, outputs)
+    steps, atoms = written(b, Block(b.steps, outputs))
+    published = Symbol[result; (Symbol(x, "_bar") for x in wrt)...]
+    # A name the kernel already uses inside gives way to a result's name.
+    renamed = Dict{Symbol,Any}()
+    for (name, a) in zip(published, atoms)
+        name in b.used && a !== name && !haskey(b.bindings, name) || continue
+        any(x -> x === name || Meta.isexpr(x, :(::)) && x.args[1] === name, signature) &&
+            refuse("`", name, "` is an input and would be the name of a result")
+        renamed[name] = fresh!(b, name)
+    end
+    rename(x) = x
+    rename(x::Symbol) = get(renamed, x, x)
+    rename(x::Expr) = Expr(x.head, map(rename, x.args)...)
+    body = Any[rename(s) for s in steps]
+    foreach((name, a) -> rename(a) === name || push!(body, Expr(:(=), name, rename(a))), published, atoms)
+    definition = Expr(:(=), Expr(:call, :gradient, signature...),
+        Expr(:block, body..., Expr(:return, Expr(:tuple, published...))))
+    KernelSpec(definition; mod = b.mod, bindings = (; b.bindings...))
+end
+
+"A concrete type that stands for the declared type `T` while the reverse is written."
+function typical_type(name, T::Type)
+    isconcretetype(T) && return T
+    T === Any || for typical in (Float64, Vector{Float64}, Matrix{Float64})
+        typical <: T && return typical
+    end
+    refuse("the type of the input `", name, "` is not declared; give it in `types`")
+end
+
+# One recipe of the plan: taken apart when the gradient flows through it or when
+# that is simple, else called as it is.
+function recipe!(b::Builder, p, values, r::Recipe)
+    inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
+    flows = any(a -> is_active(b, a), inputs)
+    steps = length(b.steps)
+    results = try
+        statement = recipe_statement(r)
+        if statement !== nothing
+            names = Dict{Symbol,Any}(zip(statement.names, inputs))
+            for (name, value) in pairs(statement.captures)
+                names[name] = bound!(b, name, value)
+            end
+            taken_apart!(b, Scope(names, statement.module_), statement.source, r)
+        elseif recipe_kind(r) !== :ordinary
+            refuse("a ", recipe_kind(r))
+        elseif r.op isa Function
+            Any[apply!(b, r.op, GlobalRef(parentmodule(r.op), nameof(r.op)), inputs, false)]
+        else
+            refuse("an operation of type ", typeof(r.op))
+        end
+    catch e
+        e isa GradientError || rethrow()
+        flows && refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
+        # No gradient flows through this one, so it can stay whole.
+        resize!(b.steps, steps)
+        called_whole!(b, r, inputs)
+    end
+    for (v, a) in zip(r.outputs, results)
+        T = valtype(v)
+        if isconcretetype(T) && atom_type(b, a) !== T
+            a = write!(b, convert, GlobalRef(parentmodule(T), nameof(T)), a)
+        end
+        values[canon_id(p.graph, v.id)] = a
+    end
+end
+
+function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
+    if length(r.outputs) == 1
+        return Any[lower!(b, s, source)]
+    end
+    Meta.isexpr(source, :tuple, length(r.outputs)) || refuse("one expression with several results")
+    Any[lower!(b, s, a) for a in source.args]
+end
+
+function bound!(b::Builder, name, value)
+    for (n, v) in b.bindings
+        v === value && return n
+    end
+    n = fresh!(b, name)
+    b.bindings[n] = value
+    b.types[n] = Core.Typeof(value)
+    n
+end
+
+function called_whole!(b::Builder, r::Recipe, inputs)
+    op = bound!(b, string("whole_", only_name(r)), r.op)
+    types = Type[atom_type(b, a) for a in inputs]
+    T = Base.promote_op(r.op, types...)
+    length(r.outputs) == 1 || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
+    isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")
+    name = fresh!(b, only_name(r))
+    b.types[name] = T
+    push!(b.steps, Written(name, Expr(:call, op, inputs...)))
+    Any[name]
+end
+only_name(r::Recipe) = first(r.outputs).name

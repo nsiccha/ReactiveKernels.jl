@@ -1,0 +1,213 @@
+# What the first version promises, on five small densities with toy data. One
+# process on one CPU.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, Test
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
+using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+
+module In64
+const T = Float64
+include("densities.jl")
+end
+module In32
+const T = Float32
+include("densities.jl")
+end
+const D64, D32 = In64.DENSITIES, In32.DENSITIES
+
+gradient_of(d) = gradient_kernel(d.kernel; active = :q)
+both(d) = extract(d.kernel; want = :lp)
+# As many roundings as numbers are added, each of the size of what is added.
+tolerance(d) = 4 * d.terms * eps(eltype(d.q)) * d.size
+function agree(d, (value, slope), (reference, slopes))
+    length(slope) == length(slopes) || return false
+    largest = max(abs(value - reference), maximum(abs.(slope .- slopes)))
+    push!(DIFFERENCES, (d.name, eltype(d.q), Float64(largest), tolerance(d)))
+    largest <= tolerance(d)
+end
+const DIFFERENCES = Any[]
+enzyme(d) = ad_value_and_gradient_kernel(d.kernel, AutoEnzyme(); active = :q, want = :lp)
+# Both sides of each branch.
+points(d) = d.name === :branches ? ((d.q, d.data...), (d.q, d.data[1], false), (-d.q, d.data...)) : ((d.q, d.data...),)
+
+# How long the first gradient takes, compilation included. The first line also
+# compiles this package and Enzyme themselves.
+println("first gradient, seconds (this package | Enzyme):")
+const PREPARED, REFERENCE = Dict{Tuple{Symbol,DataType},Any}(), Dict{Tuple{Symbol,DataType},Any}()
+for d in (D64..., D32...)
+    key = (d.name, eltype(d.q))
+    ours = @elapsed begin
+        PREPARED[key] = prepare(gradient_of(d))
+        Base.invokelatest(PREPARED[key], d.q, d.data...)
+    end
+    theirs = @elapsed begin
+        REFERENCE[key] = enzyme(d)
+        Base.invokelatest(REFERENCE[key], d.q, d.data...)
+    end
+    println("  ", rpad(join(key, " "), 22), round(ours; digits = 2), " | ", round(theirs; digits = 2))
+end
+
+agrees_with_enzyme(d, prepared) = all(points(d)) do args
+    agree(d, Tuple(prepared(args...)), REFERENCE[(d.name, eltype(d.q))](args...))
+end
+
+@testset "1. every entry of the gradient agrees with Enzyme: $(d.name), $(eltype(d.q))" for d in (D64..., D32...)
+    prepared = PREPARED[(d.name, eltype(d.q))]
+    @test agrees_with_enzyme(d, prepared)
+    value, slope = prepared(d.q, d.data...)
+    @test (typeof(value), typeof(slope)) == (eltype(d.q), typeof(d.q))
+end
+
+foreach(d -> println("  largest difference ", d), DIFFERENCES)
+
+if ReactiveKernels._js_default_node() === nothing
+    @warn "no Node.js: the JavaScript check did not run"
+    @test_broken false
+else
+    @testset "2. the same kernel in JavaScript: $(d.name)" for d in D64
+        g = gradient_of(d)
+        source = ReactiveKernels.js_source(g; name = :f)
+        for args in points(d)
+            outcome = only(ReactiveKernels.js_run(source, :f, [args]))
+            @test agree(d, Tuple(outcome.value), REFERENCE[(d.name, Float64)](args...))
+        end
+    end
+end
+
+# The best of many runs: what else the machine does only adds time.
+@noinline function seconds(f::F, args::A) where {F,A}
+    f(args...)
+    minimum(1:40) do _
+        (@elapsed for _ in 1:200
+            f(args...)
+        end) / 200
+    end
+end
+@testset "3. a gradient takes at most five times as long as the density: $(d.name)" for d in D64
+    args = (d.q, d.data...)
+    density, slope = seconds(prepare(both(d)), args), seconds(PREPARED[(d.name, Float64)], args)
+    reference = seconds(REFERENCE[(d.name, Float64)], args)
+    println("  ", rpad(d.name, 12), "density ", round(1e9density; digits = 1), " ns, gradient ",
+        round(1e9slope; digits = 1), " ns (", round(slope / density; digits = 2), " times), Enzyme ",
+        round(1e9reference; digits = 1), " ns")
+    @test slope <= 5 * density
+end
+
+# A loop written by the author, in each of the ways one can be written.
+function total_by_loop(x)
+    total = zero(eltype(x))
+    for v in x
+        total += v^2
+    end
+    total
+end
+@kernel calls_a_loop(q::Vector{Float64}) = begin
+    lp = -total_by_loop(q)
+end
+@kernel sums_a_generator(q::Vector{Float64}) = begin
+    lp = -sum(v^2 for v in q)
+end
+@kernel over_a_plate(q::Vector{Float64}, m::Float64) = begin
+    cells::Vector{Float64} = plate(q) do v
+        -(v - m)^2 / 2
+    end
+    lp = sum(cells)
+end
+@kernel repeats_one_entry(q::Vector{Float64}, y::Vector{Float64}) = begin
+    lp = -sum(abs2, y .- q[1:1])
+end
+@testset "4. what has no reverse is refused by name" begin
+    for (kernel, named) in ((calls_a_loop, "total_by_loop"), (sums_a_generator, "generator"), (over_a_plate, "cells"))
+        message = try
+            gradient_kernel(kernel; active = :q)
+            "no error"
+        catch e
+            e isa GradientError ? sprint(showerror, e) : rethrow()
+        end
+        println("  ", message)
+        @test occursin(named, message)
+    end
+    # The size of an array is known only when the kernel runs, and so is this.
+    @test_throws DimensionMismatch prepare(gradient_kernel(repeats_one_entry; active = :q))([1.0, 2.0], [1.0, 2.0, 3.0])
+end
+
+# As a sampler calls it: the gradient many times in a loop, for many chains.
+@kernel moved(q, slope, h) = begin
+    next = q .+ h .* slope
+end
+@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+@testset "5. a method for many chains calls the gradient in a loop: $(d.name), $(eltype(d.q))" for d in (D64..., D32...)
+    T = eltype(d.q)
+    V = Vector{T}
+    data = Tuple(Symbol(:data, k) for k in 1:length(d.data))
+    target = KernelCallee(gradient_of(d); want = (:lp, :q_bar))
+    climb = Procedure(:climb; inputs = Pair{Symbol,DataType}[:q => V, :h => T, :steps => Int, (data .=> map(typeof, d.data))...],
+        outputs = (:q, :lp, :slope),
+        body = [Call((:lp, :slope), target, (:q, data...)),
+            Repeat(:steps, [Call(:q, KernelCallee(moved), (:q, :slope, :h)), Call((:lp, :slope), target, (:q, data...))])])
+    p, h, chains = update_in_place(climb), T(1) / 1024, 3
+    storage(steps) = storage_needed(p, d.q, h, steps, d.data...)
+    @test storage(2) == storage(200)
+    @test T === Float64 || all(((K, _),) -> K !== Float64, storage(2))
+    m = prepare_device(p, chains; storage = storage(2))
+    q = T[d.q[i] * (1 + (s - 1) // 8) for i in eachindex(d.q), s in 1:chains]
+    shared = map(x -> x isa AbstractArray ? Shared(x) : x, d.data)
+    results = (zero(q), zeros(T, chains), zero(q))
+    inputs = (q, h, [0, 3, 40], shared...)
+    @test all(iszero, launch!(m, fill(-1, chains), results, inputs))
+    for (s, steps) in enumerate((0, 3, 40))
+        x = q[:, s]
+        for _ in 1:steps
+            x = x .+ h .* last(REFERENCE[(d.name, T)](x, d.data...))
+        end
+        value, slope = REFERENCE[(d.name, T)](x, d.data...)
+        # Each step adds its own rounding to the position.
+        near(a, b) = all(abs.(a .- b) .<= (1 + steps) * tolerance(d))
+        @test near(results[1][:, s], x) && near(results[2][s], value) && near(results[3][:, s], slope)
+    end
+    numbers = fill(-1, chains)
+    bytes(m, numbers, results, inputs)
+    @test bytes(m, numbers, results, inputs) == 0
+end
+
+# Loading must leave what ReactiveKernels compiled in place. The count is that
+# of `test/test_image_invalidation.jl`, with its control.
+const LOADING = raw"""
+using ReactiveKernels
+const RK = ReactiveKernels
+guard_predicate(x::Int) = x > 0
+struct GuardValue end
+RK._any_of(guard_predicate, Any[1, 2])
+rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && Base.moduleroot(mi.def.module) === RK
+dropped(log) = length(unique(log[i] for i in 1:length(log)-1 if log[i+1] isa Integer && rk_owned(log[i])))
+function count_dropped(ex)
+    log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+    try
+        Core.eval(Main, ex)
+    finally
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+    end
+    dropped(log)
+end
+print(count_dropped(:(using ReactiveKernelsDerivatives)), " ", count_dropped(:(guard_predicate(::GuardValue) = false)))
+"""
+if VERSION < v"1.11-"
+    @testset "6. loading the package drops nothing ReactiveKernels compiled" begin
+        loading, control = parse.(Int, split(readchomp(
+            `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $LOADING`)))
+        println("  dropped by loading: ", loading, ", by the control: ", control)
+        @test loading == 0
+        @test control > 0
+    end
+end
+
+# One derivative made wrong on purpose: that of `exp` gets one part in a
+# thousand too large. The first check has to see it.
+ReactiveKernelsDerivatives.scalar_partials(::typeof(exp), result::Symbol, args::Vector{Any}) =
+    Any[Expr(:call, GlobalRef(Base, :*), 1.001, result)]
+const WRONG = [(d, prepare(gradient_of(d))) for d in D64]
+Base.delete_method(which(ReactiveKernelsDerivatives.scalar_partials, (typeof(exp), Symbol, Vector{Any})))
+@testset "7. the first check sees a wrong derivative" begin
+    @test !any(((d, prepared),) -> agrees_with_enzyme(d, prepared), WRONG)
+end

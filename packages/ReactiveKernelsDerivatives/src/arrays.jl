@@ -1,0 +1,43 @@
+# What a generated kernel calls beside the functions its author called. These
+# are plain Julia on purpose: a printer translates them like any other helper.
+
+# A number of the kind of `like`. Broadcast over an array, it gives an array of
+# the size of `like` filled with `value`.
+@inline of_kind(like::T, value) where {T<:Number} = convert(T, value)::T
+
+# Add to one entry, or to the entries at `index` in turn. `out` is an array the
+# calling expression has just made, so nobody else sees it change. An index may
+# occur more than once: its cotangents add up.
+@inline function add_at!(out::AbstractVector, value::Number, index::Integer)
+    out[index] += value
+    out
+end
+@inline function add_at!(out::AbstractMatrix, value::Number, i::Integer, j::Integer)
+    out[i, j] += value
+    out
+end
+function add_at!(out::AbstractVector, values::AbstractVector, index::AbstractVector{<:Integer})
+    for k in 1:length(index)
+        out[index[k]] += values[k]
+    end
+    out
+end
+function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Integer})
+    for k in 1:length(index)
+        out[index[k]] += value
+    end
+    out
+end
+
+# `value`, once the two arrays of an elementwise expression are known to have
+# one size. Julia also accepts an axis of length 1 there and repeats it. The
+# reverse does not, so this stops instead of giving a wrong gradient.
+@inline function with_one_size(value, x, y)
+    size(x) == size(y) || sizes_differ(x, y)
+    value
+end
+sizes_differ(x, y) = throw(DimensionMismatch(
+    "the gradient of an elementwise expression needs arrays of one size"))
+
+# The cotangent of `x` in `A * x`, given that of the product.
+@inline transposed_times(A, c) = transpose(A) * c

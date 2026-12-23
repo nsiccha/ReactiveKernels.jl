@@ -1,0 +1,246 @@
+# The kernel as a list of small steps, each one call with named operands. The
+# reverse is written in the same steps. An operand (an "atom") is a name, a
+# number written in the source, or a `GlobalRef`.
+
+"One call. `dotted` says that it runs over the entries of its arrays."
+struct Statement
+    name::Symbol
+    f::Any
+    ref::Any
+    args::Vector{Any}
+    dotted::Bool
+end
+
+"An expression that is kept as written; nothing looks inside it."
+struct Written
+    name::Symbol
+    expression::Any
+end
+
+struct Block
+    steps::Vector{Any}
+    results::Vector{Any}
+end
+
+"A branch. Only the chosen block runs; `names` take its results."
+struct Choice
+    names::Vector{Symbol}
+    condition::Any
+    yes::Block
+    no::Block
+end
+results_of(s::Union{Statement,Written}) = (s.name,)
+results_of(s::Choice) = s.names
+
+"""
+    Builder
+
+Where steps are written. `types` holds the type of every name, `active` the
+names the gradient flows through, and `bindings` the values the kernel closed
+over. `parent` links arrays known to have one size; `sizes` are the pairs whose
+sizes this block still has to compare. `forward` is off while the reverse is
+written.
+"""
+mutable struct Builder
+    const mod::Module
+    const types::Dict{Symbol,Type}
+    const active::Set{Symbol}
+    const bindings::Dict{Symbol,Any}
+    const definitions::Dict{Symbol,Any}
+    const used::Set{Symbol}
+    const parent::Dict{Symbol,Symbol}
+    const sizes::Vector{Tuple{Symbol,Symbol}}
+    const steps::Vector{Any}
+    forward::Bool
+end
+Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
+    Dict{Symbol,Any}(), Set{Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+# A block of a branch. What it finds out about sizes holds only inside it.
+nested(b::Builder) = Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.used,
+    copy(b.parent), Tuple{Symbol,Symbol}[], Any[], b.forward)
+
+function fresh!(b::Builder, base)
+    text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
+    isempty(text) || isdigit(first(text)) || all(==('_'), text) ? (text = string("v", text)) : nothing
+    name, k = Symbol(text), 1
+    while name in b.used
+        name = Symbol(text, "_", k += 1)
+    end
+    push!(b.used, name)
+    name
+end
+
+atom_type(b::Builder, a::Symbol) = b.types[a]
+atom_type(::Builder, a::GlobalRef) = Core.Typeof(getglobal(a.mod, a.name))
+atom_type(::Builder, a::QuoteNode) = Core.Typeof(a.value)
+atom_type(::Builder, a) = Core.Typeof(a)
+
+is_array(T::Type) = T <: AbstractArray
+is_number(T::Type) = T <: Number
+"Whether a value of this type can carry a derivative."
+carries(T::Type) = T <: AbstractFloat || T <: AbstractArray{<:AbstractFloat}
+is_active(b::Builder, a) = a isa Symbol && a in b.active
+
+# Functions whose result does not move with their argument, except in jumps.
+const FLAT = Set{Any}(Any[zero, one, oneunit, floor, ceil, round, trunc, sign, eps, typemin, typemax])
+
+# The name that stands for the size of `a`.
+function size_name(b::Builder, a::Symbol)
+    while haskey(b.parent, a)
+        a = b.parent[a]
+    end
+    a
+end
+
+show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted ? "." : "", "`")
+
+"Write one call and return the name of its result."
+function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
+    types = Type[atom_type(b, a) for a in args]
+    # A dot over numbers alone is an ordinary call.
+    dotted = dotted && any(is_array, types)
+    T = dotted ? Base.promote_op(broadcast, Core.Typeof(f), types...) :
+        f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
+        Base.promote_op(f, types...)
+    T === Union{} && refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    isconcretetype(T) || refuse("the type of the result of ", show_call(ref, dotted),
+        " does not follow from its arguments' types ", join(types, ", "))
+    name = fresh!(b, base)
+    b.types[name] = T
+    b.forward && carries(T) && !(f in FLAT) && any(a -> is_active(b, a), args) && push!(b.active, name)
+    dotted && is_array(T) && one_size!(b, name, ref, args, types)
+    s = Statement(name, f, ref, args, dotted)
+    b.definitions[name] = s
+    push!(b.steps, s)
+    name
+end
+write!(b::Builder, f::Function, args...; kw...) =
+    call!(b, f, GlobalRef(parentmodule(f), nameof(f)), Any[args...]; kw...)
+
+# Whether to run over entries follows from the operands.
+over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; dotted = true, kw...)
+
+# The arrays of an elementwise expression the gradient flows through must have
+# one size. Their number of axes is known here, their lengths when it runs.
+function one_size!(b::Builder, name, ref, args, types)
+    arrays = Symbol[a for (a, T) in zip(args, types) if is_array(T) && a isa Symbol]
+    same = all(a -> ndims(b.types[a]) == ndims(b.types[name]), arrays)
+    if name in b.active
+        same && length(arrays) == count(is_array, types) || refuse(show_call(ref, true),
+            " combines arrays with different numbers of axes, or an array that has no name")
+        all(T -> is_array(T) || is_number(T), types) ||
+            refuse(show_call(ref, true), " runs over something that is neither a number nor an array")
+        first_size = size_name(b, first(arrays))
+        for a in arrays[2:end]
+            other = size_name(b, a)
+            other === first_size && continue
+            push!(b.sizes, (first_size, other))
+            b.parent[other] = first_size
+        end
+    elseif !same || b.forward && length(arrays) > 1
+        return
+    end
+    isempty(arrays) || (b.parent[name] = size_name(b, first(arrays)))
+    nothing
+end
+
+"The result `a` of a block, handed on only when the sizes met in it agree."
+function sized!(b::Builder, a)
+    for (x, y) in b.sizes
+        checked = write!(b, with_one_size, a, x, y; base = a isa Symbol ? a : :v)
+        a isa Symbol && haskey(b.parent, a) && (b.parent[checked] = b.parent[a])
+        a = checked
+    end
+    empty!(b.sizes)
+    a
+end
+
+# --- writing the steps out as source ---------------------------------------------
+
+count_names!(uses, x) = nothing
+count_names!(uses, x::Symbol) = (uses[x] = get(uses, x, 0) + 1; nothing)
+count_names!(uses, x::Expr) = foreach(a -> count_names!(uses, a), x.args)
+count_names!(uses, s::Statement) = (count_names!(uses, s.ref); foreach(a -> count_names!(uses, a), s.args))
+count_names!(uses, s::Written) = count_names!(uses, s.expression)
+function count_names!(uses, s::Choice)
+    count_names!(uses, s.condition)
+    foreach(block -> count_names!(uses, block), (s.yes, s.no))
+end
+function count_names!(uses, block::Block)
+    foreach(a -> count_names!(uses, a), block.results)
+    foreach(s -> count_names!(uses, s), live(block))
+end
+
+"The steps of a block that its results need."
+function live(block::Block)
+    uses = Dict{Symbol,Int}()
+    foreach(a -> count_names!(uses, a), block.results)
+    kept = Any[]
+    for s in Iterators.reverse(block.steps)
+        any(n -> haskey(uses, n), results_of(s)) || continue
+        pushfirst!(kept, s)
+        count_names!(uses, s)
+    end
+    kept
+end
+
+# A name in the module the kernel is built in when it means the same there.
+function spelled(b::Builder, ref::GlobalRef)
+    n = ref.name
+    n in b.used || !isdefined(b.mod, n) || getglobal(b.mod, n) !== getglobal(ref.mod, n) ? ref : n
+end
+spelled(::Builder, x) = x
+function spelled(b::Builder, s::Statement, args)
+    head = spelled(b, s.ref)
+    s.dotted || return Expr(:call, head, args...)
+    head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
+        return Expr(:call, Symbol(".", head), args...)
+    Expr(:., head, Expr(:tuple, args...))
+end
+
+size_of(x) = 1
+size_of(x::Expr) = 1 + sum(size_of, x.args; init = 0)
+# An expression longer than this gets a name of its own, for the compiler's sake.
+const LONGEST = 80
+
+"""
+    written(builder, block) -> (assignments, results)
+
+The block as Julia assignments. A step that is read once goes where it is read,
+so that elementwise steps become one loop, as an author would write them.
+"""
+function written(b::Builder, block::Block)
+    steps = live(block)
+    uses = Dict{Symbol,Int}()
+    count_names!(uses, Block(steps, block.results))
+    kept = Set{Symbol}(a for a in block.results if a isa Symbol)
+    # Only a call's operand is a place to write another call.
+    read_by_calls = Dict{Symbol,Int}()
+    for s in steps
+        s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
+    end
+    moved = Dict{Symbol,Any}()
+    operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
+    assignments = Any[]
+    for s in steps
+        if s isa Statement
+            ex = spelled(b, s, Any[operand(a) for a in s.args])
+            if uses[s.name] == 1 == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
+                moved[s.name] = ex
+            else
+                push!(assignments, Expr(:(=), s.name, ex))
+            end
+        elseif s isa Written
+            push!(assignments, Expr(:(=), s.name, s.expression))
+        else
+            chosen = Expr(:if, s.condition, inner(b, s.yes), inner(b, s.no))
+            names = length(s.names) == 1 ? only(s.names) : Expr(:tuple, s.names...)
+            push!(assignments, Expr(:(=), names, chosen))
+        end
+    end
+    assignments, Any[spelled(b, a) for a in block.results]
+end
+function inner(b::Builder, block::Block)
+    assignments, results = written(b, block)
+    Expr(:block, assignments..., length(results) == 1 ? only(results) : Expr(:tuple, results...))
+end

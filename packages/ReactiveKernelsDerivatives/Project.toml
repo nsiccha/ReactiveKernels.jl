@@ -1,0 +1,22 @@
+name = "ReactiveKernelsDerivatives"
+uuid = "fa88d159-6ba8-4c00-a26d-76e1401565a9"
+authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
+version = "0.1.0"
+
+[deps]
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+
+[compat]
+DifferentiationInterface = "0.7"
+Enzyme = "0.13"
+ReactiveKernels = "0.2.272"
+julia = "1.10"
+
+[extras]
+DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["DifferentiationInterface", "Enzyme", "Test"]
