@@ -43,6 +43,39 @@ end
     end
 end
 
+# Methods that call one method, one inverse or one bound child with different
+# values, and one that makes the same call as another.
+@kernel shifts(standard, n::Float64) = begin
+    moved(x::Float64) = x + n
+    inv(moved, z::Float64) = z - n
+    scaled(x::Float64)::Float64 = x * n
+    inv(scaled, z::Float64)::Float64 = z / n
+    plain(a::Float64) = moved(a)
+    again(a::Float64) = 10 * moved(a)
+    doubled(a::Float64) = begin
+        w = 2a
+        r = moved(w)
+        moved(r) + r
+    end
+    # A local variable with the name of another method, and of its own.
+    named(a::Float64) = begin
+        moved = 3a
+        named = moved + 1
+        return named
+    end
+    unmoved(z::Float64) = inv(moved, z)
+    unscaled(z::Float64) = inv(scaled, z)
+    density(a::Float64) = standard.logpdf(a)
+    far_density(a::Float64) = begin
+        w = 3a
+        standard.logpdf(w)
+    end
+    ratio(a::Float64) = begin
+        w = 2a
+        standard.logpdf(w) - standard.logpdf(a)
+    end
+end
+
 @kernel normal = location_scale(standard_normal)
 @kernel cauchy = location_scale(standard_cauchy)
 
@@ -75,6 +108,15 @@ end
         x::Float64, μ::Float64, log_σ::Float64) = begin
     logdensity::Float64 = normal(μ + 0.25, exp(log_σ)).logpdf(x)
     return logdensity
+end
+
+@kernel plain_method() = begin
+    halved(x) = x / 2
+end
+
+@kernel typed_caller(x) = begin
+    result::Float64 = plain_method.halved(x)
+    return result
 end
 
 @kernel basis_methods(t) = begin
@@ -253,23 +295,24 @@ end
         @test prepare(F.typed_data_owner)(data) == data
 
         # The endpoint's own values are named under the caller's result
-        # `logdensity`. The caller's typed assignment retains a conversion
-        # from the endpoint's `logpdf` to `logdensity`, so that result is a
-        # value of its own, named under `logdensity` too, as the endpoint's
-        # typed local `z` retains one from `standardized` (`logpdf__z`).
+        # `logdensity`, and its typed local `z` too (`logpdf__z`). `logpdf`
+        # returns a `Float64`, so its result is the caller's
+        # `logdensity::Float64`: one value, converted once.
         named_plan = plan(F.named_constructed_logpdf)
-        named_outputs = outputs_of(named_plan)
-        @test named_outputs == [Symbol("logdensity.standardized"),
-                                Symbol("logdensity.logpdf__z"),
-                                Symbol("logdensity.standard.logpdf"),
-                                Symbol("logdensity.logpdf"), :logdensity]
-        # Supplying the endpoint result directly must still perform the
-        # caller's Float64 assignment; graph type metadata is not a declaration.
-        endpoint_result = only(last(named_plan.recipes).inputs)
-        named_result = prepare(kernel_graph(F.named_constructed_logpdf);
-            have = (endpoint_result,), want = F.named_constructed_logpdf[:logdensity])
-        @test named_result(2) === 2.0
-        @test named_result(2.5f0) === 2.5
+        @test outputs_of(named_plan) == [Symbol("logdensity.standardized"),
+                                         Symbol("logdensity.logpdf__z"),
+                                         Symbol("logdensity.standard.logpdf"), :logpdf]
+        # A method without a return type leaves the conversion to the caller's
+        # typed assignment, also where its result is supplied directly; graph
+        # type metadata is not a declaration.
+        plain_plan = plan(F.typed_caller)
+        @test outputs_of(plain_plan) == [Symbol("result.halved"), :result]
+        endpoint_result = only(last(plain_plan.recipes).inputs)
+        plain_result = prepare(kernel_graph(F.typed_caller);
+            have = (endpoint_result,), want = F.typed_caller[:result])
+        @test plain_result(2) === 2.0
+        @test plain_result(2.5f0) === 2.5
+        @test prepare(F.typed_caller)(5f0) === 2.5
         @test length(plan(F.compatibility_factor_logpdf).recipes) == 1
         @test only(plan(F.compatibility_factor_logpdf).recipes).op isa PreparedKernel
         @test all(!(recipe.op isa PreparedKernel)
@@ -344,6 +387,33 @@ end
             have = (:x, :standardized, :location, :scale, :log_scale),
             want = :logpdf)
         @test !(:standardized in [only(r.outputs).name for r in authoritative.recipes])
+    end
+
+    @testset "a method's result depends on its own arguments" begin
+        shifts, n = F.shifts(F.standard_normal), 2.0
+        logpdf(z) = -0.5 * log(2π) - 0.5z^2
+        expected = (; moved = x -> x + n, scaled = x -> x * n, plain = a -> a + n,
+            again = a -> 10 * (a + n), doubled = a -> (r = 2a + n; r + n + r),
+            named = a -> 3a + 1,
+            unmoved = z -> z - n, unscaled = z -> z / n, density = logpdf,
+            far_density = a -> logpdf(3a), ratio = a -> logpdf(2a) - logpdf(a))
+        for (name, f) in pairs(expected)
+            @test prepare(getproperty(shifts, name))(n, 5.0) === f(5.0)
+        end
+        # Together too, whatever the other methods' arguments are.
+        argument(name) = name in (:moved, :scaled) ? :x : name in (:unmoved, :unscaled) ? :z : :a
+        values = (; x = 1.0, a = 5.0, z = 7.0)
+        together = prepare(extract(shifts; have = (:n, :x, :a, :z), want = keys(expected)))
+        @test together(n, values...) ===
+              Tuple(f(values[argument(name)]) for (name, f) in pairs(expected))
+        # The same call in two methods is one value.
+        same = plan(extract(shifts; have = (:n, :a), want = (:plain, :again)))
+        @test length(same.recipes) == 2
+        # A quantile next to a density: `x` is the density's argument only.
+        both = prepare(extract(F.normal; have = (:location, :scale, :x, :p),
+                               want = (:logpdf, :quantile)))
+        @test both(3.0, 2.0, 1.0, 0.75) === (prepare(F.normal.logpdf)(3.0, 2.0, 1.0),
+                                             prepare(F.normal.quantile)(3.0, 2.0, 0.75))
     end
 
     @testset "endpoint call sites admit no cross-method producers" begin

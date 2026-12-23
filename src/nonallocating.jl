@@ -5350,10 +5350,12 @@ end
     op(A, args...)
 end
 
-# Look through one local assignment only when its consumer is adjacent.
+# Look through one local assignment only when its consumer is adjacent. The
+# declaration of the consumer's own typed local may stand between them.
 function _nonalloc_next_call(stmts, i)
-    i < length(stmts) || return nothing
-    reader = stmts[i + 1]
+    i = findnext(st -> !Meta.isexpr(st, :local), stmts, i + 1)
+    i === nothing && return nothing
+    reader = stmts[i]
     Meta.isexpr(reader, :(=), 2) && reader.args[1] isa Symbol ? reader.args[2] : nothing
 end
 
@@ -5381,16 +5383,15 @@ _nonalloc_entries_type(T) = T isa DataType &&
     T <: Union{_NativeBroadcastNumber,StridedArray{<:_NativeBroadcastNumber},
                LinearAlgebra.AdjOrTrans{<:_NativeBroadcastNumber,<:StridedVecOrMat}}
 
-# A nested broadcast beside vec can read an integer gather. Its generated
-# temporary, unlike a planned value, has its type on the destination slot.
-function _nonalloc_linear_leaf(isentries, prog, arg, types, definitions, constants)
-    if arg isa Symbol && haskey(definitions, arg)
-        j = _nonalloc_step_index(definitions[arg], length(prog.ops))
-        if j !== nothing && prog.ops[j] isa _GatherStep && prog.caches[j] isa Base.RefValue
-            return _nonalloc_slot_value(eltype(prog.caches[j])) <: Vector{<:_NativeBroadcastNumber}
-        end
-    end
-    isentries(_nonalloc_static_type(arg, types, definitions, constants, prog.ops))
+# The type of a reader's operand. The generated temporary of a step, unlike a
+# planned value, has no type of its own: it has the type of the step's buffer.
+function _nonalloc_operand_type(prog, arg, types, definitions, constants)
+    T = _nonalloc_static_type(arg, types, definitions, constants, prog.ops)
+    T === nothing && arg isa Symbol && haskey(definitions, arg) || return T
+    j = _nonalloc_step_index(definitions[arg], length(prog.ops))
+    j !== nothing && prog.caches[j] isa Base.RefValue || return nothing
+    T = _nonalloc_slot_value(eltype(prog.caches[j]))
+    isconcretetype(T) ? T : nothing
 end
 
 # How often a broadcast tree reads a name as an operand.
@@ -5420,17 +5421,20 @@ function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, 
             (_EntrywiseFunction, _nonalloc_entries_type)
         return _nonalloc_numeric_broadcast(last(outer.args), prog.ops, F) do leaf
             leaf === call ||
-                _nonalloc_linear_leaf(isentries, prog, leaf, types, definitions, constants)
+                isentries(_nonalloc_operand_type(prog, leaf, types, definitions, constants))
         end
     end
     j = _nonalloc_step_index(reader, length(prog.ops))
     j === nothing && return false
     op = prog.ops[j]
-    op isa _ConcatenateStep && (op.f === vcat || op.f === _native_vcat) || return false
+    op isa _ConcatenateStep || return false
+    columns = op.f === hcat || op.f === _native_hcat
+    columns || op.f === vcat || op.f === _native_vcat || return false
     for i in 4:length(reader.args)
         reader.args[i] === call && continue
-        T = _nonalloc_static_type(reader.args[i], types, definitions, constants, prog.ops)
-        _nonalloc_linear_type(T) || return false
+        T = _nonalloc_operand_type(prog, reader.args[i], types, definitions, constants)
+        _nonalloc_linear_type(T) || columns && T isa DataType &&
+            T <: Matrix{<:_NativeBroadcastNumber} || return false
     end
     true
 end
@@ -5440,13 +5444,18 @@ function _nonalloc_product_step(prog, ex)
     j !== nothing && prog.ops[j] === _MatMulStep()
 end
 
+function _nonalloc_concatenate_step(prog, ex)
+    j = _nonalloc_step_index(ex, length(prog.ops))
+    j !== nothing && prog.ops[j] isa _ConcatenateStep
+end
+
 # Whether `reader` multiplies a reshaped vector `call` with a dense factor of
 # the same element type. BLAS takes both by address and strides.
 function _nonalloc_product_reader(prog, call, reader, E, types, definitions, constants)
     _nonalloc_product_step(prog, reader) && E <: LinearAlgebra.BlasReal || return false
     _all_of(@view reader.args[4:end]) do arg
         arg === call && return true
-        T = _nonalloc_static_type(arg, types, definitions, constants, prog.ops)
+        T = _nonalloc_operand_type(prog, arg, types, definitions, constants)
         T isa DataType && T <: Union{StridedVecOrMat{E},LinearAlgebra.AdjOrTrans{E,<:StridedMatrix{E}}}
     end
 end
@@ -5464,6 +5473,16 @@ end
     end
     Base.ReshapedArray(x, dims, ())
 end
+
+# The type of a named array: its step's buffer, or else its planned type.
+function _nonalloc_array_type(prog, name, owners, types)
+    owner = get(owners, name, nothing)
+    slot = owner === nothing ? nothing : prog.caches[owner]
+    slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, name, Any)
+end
+
+# A BLAS product reads a flattened matrix by its address too.
+@inline _vector_reader(x::Matrix) = Base.ReshapedArray(x, (length(x),), ())
 
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
                                 reader, outer, operand)
@@ -5487,16 +5506,19 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     parent isa Symbol || return call
     owner = get(owners, parent, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
-    A = slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, parent, Any)
+    A = _nonalloc_array_type(prog, parent, owners, types)
     A isa DataType && A <: Array && isconcretetype(A) || return call
     matrix = f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
         (_sweep_broadcasted(reader) ?
             _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) :
             _nonalloc_product_reader(prog, operand, reader, eltype(A), types, definitions, constants))
     matrix || slot isa Base.RefValue || return call
-    if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat} &&
-            _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants)
-        return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
+    if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat}
+        _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) &&
+            return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
+        Meta.isexpr(reader, :call, 5) && last(reader.args) === operand &&
+            _nonalloc_product_reader(prog, operand, reader, eltype(A), types, definitions, constants) &&
+            return Expr(:call, GlobalRef(@__MODULE__, :_vector_reader), parent)
     end
     shape_types = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops), args)
     shape_type = Union{Int,Colon}
@@ -5516,6 +5538,45 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
         Expr(:ref, _CALLABLES_ARG, j), Expr(:ref, _CACHES_ARG, owner), parent, args...)
 end
 
+# The typed locals a program body declares once, `local name::T`, with the block
+# and position of each declaration. A name declared again elsewhere is left out
+# of the rewrite: `T` is then `nothing`.
+function _nonalloc_typed_locals(body)
+    declared = Dict{Symbol,Tuple{Expr,Int,Any}}()
+    _index_run_visit(body) do ex
+        for (i, st) in pairs(ex.args)
+            Meta.isexpr(st, :local) || continue
+            for target in st.args
+                name = Meta.isexpr(target, :(::), 2) ? first(target.args) : target
+                name isa Symbol || continue
+                T = length(st.args) == 1 && target isa Expr && !haskey(declared, name) ?
+                    last(target.args) : nothing
+                declared[name] = (ex, i, T)
+            end
+        end
+    end
+    declared
+end
+
+# Whether assigning the `vec` or `reshape` call `rhs` to `name` stores the
+# reshaped array itself: an undeclared local, or one whose declared type already
+# holds it. Otherwise the assignment converts, and the conversion has to run.
+function _nonalloc_keeps_declared(prog, declared, name, rhs, owners, types, definitions, constants)
+    haskey(declared, name) || return true
+    D = last(declared[name])
+    A = _nonalloc_array_type(prog, rhs.args[2], owners, types)
+    D isa Type && A isa DataType || return false
+    shape = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops),
+                         rhs.args[3:end])
+    all(T -> T isa Type, shape) || return false
+    T = _static_type(_nonalloc_callee(first(rhs.args), prog.ops), A, shape...)
+    isconcretetype(T) && T <: D
+end
+
+_nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
+    first(ex.args) in (GlobalRef(@__MODULE__, :_LinearColumn), GlobalRef(@__MODULE__, :_matrix_reader),
+                       GlobalRef(@__MODULE__, :_vector_reader))
+
 # Only straight-line storage is shared between calls. A loop iteration may
 # retain its own array results, and its body and nested lexical scopes stay
 # intact, except in the body of a loop the loop rule rewrote, whose steps
@@ -5524,7 +5585,8 @@ end
 # long as the buffer it reads, which the rule has already checked. A branch
 # reaches such a loop through its arms.
 function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
-                            counts = _program_symbol_counts(body))
+                            counts = _program_symbol_counts(body; declarations = false),
+                            declared = _nonalloc_typed_locals(body))
     function rewrite(x, reader = nothing, outer = nothing, operand = x)
         if Meta.isexpr(x, :if)
             # The loop rule's choice between a carried step's two buffers.
@@ -5549,12 +5611,14 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         if Meta.isexpr(st, :if) && !_has_plate_block(st)
             for arm in st.args[2:end]
                 Meta.isexpr(arm, :block) &&
-                    _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts)
+                    _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts,
+                                       declared)
             end
             continue
         elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
                 _nonalloc_step_loop(prog, st.args[2])
-            _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts)
+            _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts,
+                               declared)
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
@@ -5563,13 +5627,14 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
         step = _nonalloc_step_index(rhs, length(prog.ops))
-        gather = step !== nothing && prog.ops[step] === _GatherStep() &&
+        gather = step !== nothing && prog.ops[step] === _GatherStep() && !haskey(declared, name) &&
             length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
             get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
             get(types, rhs.args[5], Any) === Vector{Int}
-        header = counts[name] == 2 && Meta.isexpr(rhs, :call) &&
+        header = counts[name] >= 2 && Meta.isexpr(rhs, :call) &&
                 length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
-                _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)}
+                _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)} &&
+                _nonalloc_keeps_declared(prog, declared, name, rhs, owners, types, definitions, constants)
         if gather || header
             outer = _nonalloc_next_call(body.args, i)
             if Meta.isexpr(outer, :call, 4) && _sweep_broadcasted(outer.args[4])
@@ -5579,9 +5644,10 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 reads = header ? _nonalloc_broadcast_reads(bc, name) :
                     count(a -> a === name, @view bc.args[3:end])
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
-            elseif header && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
+            elseif header && counts[name] == 2 && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum ||
-                    name in outer.args && _nonalloc_product_step(prog, outer))
+                    name in outer.args && (_nonalloc_product_step(prog, outer) ||
+                                           _nonalloc_concatenate_step(prog, outer)))
                 reader = outer
             end
         end
@@ -5596,6 +5662,12 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         end
         updated = rewrite(rhs, reader, outer, name)
         updated === rhs || (body.args[i] = Expr(:(=), name, updated))
+        # An in-place reader is not the declared array, and its one consumer
+        # does not need one: keep the declaration's scope without its type.
+        if reader !== nothing && haskey(declared, name) && _nonalloc_in_place_reader(updated)
+            block, at, _ = declared[name]
+            block.args[at] = Expr(:local, name)
+        end
         if step !== nothing
             owners[name] = step
         elseif rhs isa Symbol && haskey(owners, rhs)
