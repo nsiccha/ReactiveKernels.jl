@@ -3040,7 +3040,7 @@ function _scalar_array_op(f, types)
 end
 
 _bits_number_array(T) = T isa DataType && isconcretetype(T) && T <: Array && ndims(T) >= 1 &&
-    eltype(T) <: Number && isbitstype(eltype(T))
+    eltype(T) <: Number && isbitstype(eltype(T)) && eltype(T) !== Bool  # `zero.(x)` of Booleans is a `BitArray`.
 
 _scale_operator(f) = f === Base.:* || f === _native_mul || f === Base.:/ || f === Base.:\
 
@@ -3731,7 +3731,8 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
     # says a lookup must not.
     origins = Dict{Symbol,Set{Any}}(name => Set{Any}(Any[:carried]) for name in carried)
     escaped = Set{Any}()
-    _nonalloc_loop_origins!(origins, escaped, localtypes, prog.ops, new_body)
+    holders = _nonalloc_holder_steps(prog.caches, steps)
+    _nonalloc_loop_origins!(origins, escaped, localtypes, prog.ops, holders, new_body)
     carried_steps = Set{Int}()
     recurrent = false
     for name in carried
@@ -3742,7 +3743,9 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
         end
     end
     fresh = Set{Int}(j for j in escaped if j isa Int)
-    recurrent && union!(fresh, carried_steps)
+    # A carried value that is stored lives on: two buffers in turn would
+    # overwrite it two iterations later.
+    (recurrent || any(j -> j === :carried, escaped)) && union!(fresh, carried_steps)
     alternating = setdiff(carried_steps, fresh)
     parity = gensym(:loop_parity)
     _nonalloc_map_steps!(new_body, length(prog.ops)) do j, call
@@ -3871,6 +3874,10 @@ end
 # slot of the same type can stand in for.
 _nonalloc_value_slot(slot) = false
 _nonalloc_value_slot(slot::Base.RefValue{Union{Nothing,T}}) where {T} = slot[] === nothing
+# The `steps` whose value may hold references. A slot of `nothing` belongs to a
+# step that keeps no buffer; its value may hold anything.
+_nonalloc_holder_steps(caches, steps) = Set{Int}(j for j in steps
+    if caches[j] === nothing || !_nonalloc_holds_no_references(_nonalloc_slot_value(eltype(caches[j]))))
 
 # Rewrite every step call `__cache_apply__(__caches__[j], __callables__[j], …)`
 # in `ex`, innermost first, by `f(j, call)`.
@@ -3932,7 +3939,8 @@ end
 # The storage a loop body's locals may share, statement by statement:
 # `origins[name]` holds the steps whose buffers the value of `name` may be, or
 # share memory with, and `:carried` for the value a carried local entered the
-# iteration with. A value of a step is its own buffer; any other value may
+# iteration with. A value of a step is its own buffer, with its operands' storage
+# where it can hold references (`holders`); any other value may
 # share the storage of everything its expression reads, unless its type is a
 # bits type. `escaped` collects what a store or an unknown statement may keep.
 # A plate's program (`_PlateProgram`) writes its cells into the output buffer
@@ -3941,13 +3949,14 @@ end
 # a scan's step that builds its next state with a plate, reading the previous
 # state, keeps neither state.
 function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{Any},
-                                 types::Dict{Symbol,Any}, ops::Vector{Any}, ex)
+                                 types::Dict{Symbol,Any}, ops::Vector{Any},
+                                 holders::Set{Int}, ex)
     ex isa Expr || return origins
     ops_length = length(ops)
     if ex.head === :block
-        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops, st), ex.args)
+        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops, holders, st), ex.args)
     elseif ex.head === :local && length(ex.args) == 1 && Meta.isexpr(ex.args[1], :(=), 2)
-        _nonalloc_loop_origins!(origins, escaped, types, ops, ex.args[1])
+        _nonalloc_loop_origins!(origins, escaped, types, ops, holders, ex.args[1])
     elseif ex.head === :local
         # A declaration alone reads and keeps nothing.
     elseif ex.head === :(=) && length(ex.args) == 2
@@ -3956,30 +3965,30 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         # stores, and so may a mutating call (`push!(v, x)`) or a plate's
         # program that may store a reference.
         (_nonalloc_has_store(rhs) || _nonalloc_program_retains(types, ops, rhs)) &&
-            union!(escaped, _nonalloc_reached(origins, ops_length, rhs))
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, rhs))
         if lhs isa Symbol
             origins[lhs] = _nonalloc_bits_local(types, lhs) ? Set{Any}() :
-                _nonalloc_reached(origins, ops_length, rhs)
+                _nonalloc_reached(origins, ops_length, holders, rhs)
         elseif Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple, length(lhs.args))
-            values = [_nonalloc_reached(origins, ops_length, v) for v in rhs.args]
+            values = [_nonalloc_reached(origins, ops_length, holders, v) for v in rhs.args]
             for (name, reached) in zip(lhs.args, values)
                 name isa Symbol || (union!(escaped, reached); continue)
                 origins[name] = _nonalloc_bits_local(types, name) ? Set{Any}() : reached
             end
         elseif Meta.isexpr(lhs, :tuple)
-            reached = _nonalloc_reached(origins, ops_length, rhs)
+            reached = _nonalloc_reached(origins, ops_length, holders, rhs)
             for name in lhs.args
                 name isa Symbol ? (origins[name] = copy(reached)) : union!(escaped, reached)
             end
         else
             # `x[i] = v` and anything else that writes into a value.
-            union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
         end
     elseif ex.head === :if
         arms = Dict{Symbol,Set{Any}}[]
         for arm in ex.args[2:end]
             inner = Dict(k => copy(v) for (k, v) in origins)
-            _nonalloc_loop_origins!(inner, escaped, types, ops, arm)
+            _nonalloc_loop_origins!(inner, escaped, types, ops, holders, arm)
             push!(arms, inner)
         end
         length(arms) == 1 && push!(arms, origins)
@@ -3992,9 +4001,9 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         # keeps no storage they read.
     elseif _nonalloc_program_call(ex)
         _nonalloc_program_retains(types, ops, ex) &&
-            union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
     elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck))
-        union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+        union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
     end
     origins
 end
@@ -4039,7 +4048,7 @@ end
 function _nonalloc_holds_no_references(@nospecialize(T), depth::Int = 0)
     T isa DataType && isconcretetype(T) && depth <= 8 || return false
     isbitstype(T) && return true
-    (T <: Array || T <: Base.RefValue) && return isbitstype(eltype(T))
+    (T <: Array || T <: BitArray || T <: Base.RefValue) && return isbitstype(eltype(T))
     @static if isdefined(Core, :GenericMemory)
         T <: Core.GenericMemory && return isbitstype(eltype(T))
     end
@@ -4048,22 +4057,24 @@ function _nonalloc_holds_no_references(@nospecialize(T), depth::Int = 0)
 end
 
 # The storage the value of `ex` may share: its own buffer for a step's call,
-# everything its operands may share for any other expression.
-function _nonalloc_reached(origins::Dict{Symbol,Set{Any}}, ops_length::Int, ex)
+# everything its operands may share for any other expression. A step of `holders`
+# gives a value that can hold references, such as the vector of arrays
+# `fill(z, 1)`: its value may share its operands' storage as well.
+function _nonalloc_reached(origins::Dict{Symbol,Set{Any}}, ops_length::Int,
+                           holders::Set{Int}, ex)
     reached = Set{Any}()
-    _nonalloc_reached!(reached, origins, ops_length, ex)
+    _nonalloc_reached!(reached, origins, ops_length, holders, ex)
     reached
 end
-function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int, ex)
+function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int,
+                            holders::Set{Int}, ex)
     if ex isa Symbol
         union!(reached, get(origins, ex, ()))
     elseif ex isa Expr
         j = _nonalloc_step_index(ex, ops_length)
-        if j !== nothing
-            push!(reached, j)
-        else
-            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, a), ex.args)
-        end
+        j === nothing || push!(reached, j)
+        (j === nothing || j in holders) &&
+            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, holders, a), ex.args)
     end
     reached
 end

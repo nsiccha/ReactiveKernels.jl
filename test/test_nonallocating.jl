@@ -710,6 +710,41 @@ end
         end
     end
 
+    @testset "the zero of Booleans keeps its type" begin
+        spec = @kernel zero_flags(x) = z = zero(x)
+        k = prepare_nonallocating(spec, [true, false])
+        for _ in 1:2
+            @test k([true, true]) == [false, false] && typeof(k([true, true])) === Vector{Bool}
+        end
+    end
+
+    @testset "an array of arrays keeps what a scan's step put in it" begin
+        # `held` is stored, and `z` lives on in it: neither may be refilled.
+        holding(z, held) = @eval @kernel $(gensym(:holding))(x::Vector{Float64}, n::Int) = begin
+            kept = scan(1:n; init = x) do state, t
+                z = $z
+                held = $held
+                next = 0.5 .* z
+                (next, held)
+            end
+        end
+        for z in (:(cumsum(state)), :(state .+ t)), held in (:(fill(z, 1)), :(copy(fill(z, 2))), :(reverse(fill(z, 2))))
+            spec, x = holding(z, held), [2.0, -1.0, 0.5]
+            k, expected = prepare_nonallocating(spec), prepare(spec)(x, 5)
+            @test k(x, 5) == expected && k(x, 5) == expected && allunique(first.(expected))
+        end
+        # So does the state itself, which the next two iterations would refill.
+        for held in (:(fill(state, 1)), :state, :([state, x]))
+            spec, x = @eval(@kernel $(gensym(:holding_state))(x::Vector{Float64}, n::Int) = begin
+                kept = scan(1:n; init = x) do state, t
+                    (0.5 .* state .+ t, $held)
+                end
+            end), [2.0, -1.0, 0.5]
+            k, expected = prepare_nonallocating(spec), prepare(spec)(x, 5)
+            @test k(x, 5) == expected && k(x, 5) == expected && allunique(expected)
+        end
+    end
+
     @testset "a line of a scan's step that is one call refills its buffer" begin
         steady(k::F, x, n) where {F} = (k(x, n); k(x, n); @allocated k(x, n))
         # The result of `f(state)` is read in its own iteration, and becomes
