@@ -37,6 +37,9 @@ are recorded in the git history only.
   `fill(a, n)`, `vcat(1, x)` and a dotted call over ranges. Each call allocated
   it before, although a method prepared with `prepare_nonallocating` should not,
   and `wgsl_source` refused such a kernel.
+- A kernel that calls a kernel with a comprehension in it works in the device form
+  and in `wgsl_source`. Both stopped with an `UndefVarError` before when the called
+  kernel names its inputs differently.
 - `wgsl_source` prints `vcat` of vectors with different element types, and names
   the problem where an item chooses between arrays of different types. Both
   stopped with an error about a missing field.

@@ -68,7 +68,11 @@ end
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
     record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod)) || return f
-    names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
+    # The source reads its inputs by the names of the kernel it stands in, which
+    # need not be those of the values a calling kernel gives it.
+    params = _source_params(record, length(recipe.inputs))
+    params === nothing && return f
+    names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
     source = _with_arena_locals(source, Dict{Symbol,DataType}(), recipe.op.mod)
     captures = _source_captures(record)
     _kernel_source_native_scope(source) &&
