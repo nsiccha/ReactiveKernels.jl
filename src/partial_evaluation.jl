@@ -1534,7 +1534,25 @@ Base.isequal(a::_PlateAnalysisKey, b::_PlateAnalysisKey) =
 struct _ShapeKey
     key::Any
     hash::UInt
-    _ShapeKey(@nospecialize(key)) = new(key, hash(key))
+    _ShapeKey(@nospecialize(key)) = new(key, _shape_hash(key, zero(UInt)))
+end
+# The hash of a key, by the walk `_shape_isequal` compares with: `hash` of a
+# tuple is compiled once per concrete tuple type, as its `isequal` is, and a
+# key's type follows a model's structure (one per plate). Keys that
+# `_shape_isequal` have equal hashes: tuples and named tuples field by field,
+# any other value by its own `hash`.
+Base.@nospecializeinfer function _shape_hash(@nospecialize(a), h::UInt)
+    if a isa Tuple
+        h = hash(nfields(a), h)
+    elseif a isa NamedTuple
+        h = hash(objectid(fieldnames(typeof(a))), h)
+    else
+        return hash(a, h)::UInt
+    end
+    for i in 1:nfields(a)
+        h = _shape_hash(getfield(a, i), h)
+    end
+    h
 end
 Base.hash(k::_ShapeKey, h::UInt) = hash(k.hash, h)
 Base.isequal(a::_ShapeKey, b::_ShapeKey) = a.hash === b.hash && _shape_isequal(a.key, b.key)
