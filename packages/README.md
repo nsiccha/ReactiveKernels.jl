@@ -6,6 +6,7 @@ the one integration sink and still builds one Documenter/VitePress site.
 
 ```text
 ReactiveKernels
+├── ReactiveKernelsDerivatives
 ├── ReactiveKernelsDistributionKernels
 │   ├── ReactiveKernelsKernelExamples
 │   └── ReactiveKernelsPPLExamples
@@ -24,6 +25,13 @@ The general kernel-example package owns the distribution gallery, bijectors,
 and runnable core walkthrough. Batching remains a separate
 package because its public boundary includes DifferentiationInterface cache
 semantics. Compatibility examples are isolated from current authoring examples.
+
+## ReactiveKernelsDerivatives
+
+An optional package, not an example: `gradient_kernel` writes the gradient of a
+kernel without loops as another ordinary kernel, by reverse mode. It serves the
+targets that have no automatic differentiation, such as JavaScript. The core does
+not depend on it.
 
 ## ReactiveKernelsPPL
 
