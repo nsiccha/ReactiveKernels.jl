@@ -439,9 +439,10 @@ end
     quantile(p::Float64)::Float64 = begin
         lower::Bool = p < 0.5
         tail::Float64 = ifelse(lower, p, 1 - p)
-        beta_x::Float64 = first(beta_inc_inv(nu / 2, 0.5, 2 * tail, 1 - 2 * tail))
+        # The incomplete beta's inverse does not return at an infinite shape.
+        beta_x::Float64 = first(beta_inc_inv(ifelse(nu == Inf, 1.0, nu) / 2, 0.5, 2 * tail, 1 - 2 * tail))
         z_magnitude::Float64 = sqrt(nu * (1 - beta_x) / beta_x)
-        ifelse(lower, -z_magnitude, z_magnitude)
+        nu == Inf ? -sqrt(2) * erfcinv(2p) : ifelse(lower, -z_magnitude, z_magnitude)
     end
 end
 
@@ -1459,11 +1460,11 @@ import LogExpFunctions
     cdf(observed::Int)::Float64 =
         observed < 0 ? 0.0 :
             (observed >= n ? 1.0 :
-             first(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+             last(beta_inc(observed + 1.0, float(n - observed), p)))
     ccdf(observed::Int)::Float64 =
         observed < 0 ? 1.0 :
             (observed >= n ? 0.0 :
-             last(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+             first(beta_inc(observed + 1.0, float(n - observed), p)))
 
 end
 """
@@ -2014,10 +2015,10 @@ import LogExpFunctions
 
     cdf(observed::Int)::Float64 = observed < 0 ? 0.0 :
         (observed >= n ? 1.0 :
-         zi + (1 - zi) * first(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+         zi + (1 - zi) * last(beta_inc(observed + 1.0, float(n - observed), p)))
     ccdf(observed::Int)::Float64 = observed < 0 ? 1.0 :
         (observed >= n ? 0.0 :
-         (1 - zi) * last(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+         (1 - zi) * first(beta_inc(observed + 1.0, float(n - observed), p)))
 
 end
 """

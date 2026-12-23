@@ -1705,6 +1705,17 @@ function _kernel_normalize_call_kwargs(ex)
             return Expr(:call,
                 (_kernel_normalize_call_kwargs(arg) for arg in call_args)...)
         end
+    elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+        # `round.(x, digits = 2)`: the same for a dotted call's arguments.
+        keywords = Any[arg for arg in ex.args[2].args if Meta.isexpr(arg, :kw)]
+        if !isempty(keywords)
+            positional = Any[arg for arg in ex.args[2].args if !Meta.isexpr(arg, :kw)]
+            given = !isempty(positional) && Meta.isexpr(first(positional), :parameters) ?
+                popfirst!(positional).args : Any[]
+            dotted = Any[Expr(:parameters, keywords..., given...), positional...]
+            return Expr(:., _kernel_normalize_call_kwargs(ex.args[1]),
+                Expr(:tuple, (_kernel_normalize_call_kwargs(arg) for arg in dotted)...))
+        end
     end
     return Expr(ex.head,
         (_kernel_normalize_call_kwargs(arg) for arg in ex.args)...)

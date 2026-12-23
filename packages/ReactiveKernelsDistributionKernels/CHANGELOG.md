@@ -8,6 +8,10 @@
   observations that share them.
 - `geometric(1.0).logpdf(0)` is 0 (it was NaN), and `lkj_corr_cholesky` of a
   1 x 1 factor is 0.
+- The tails of `binomial` and its zero-inflated form keep a success probability
+  below 1e-16: `binomial(10, 1e-17).ccdf(0)` is 1e-16 (it was 0).
+- `standard_student_t(Inf).quantile(p)` is the normal quantile (it never
+  returned).
 
 ## 0.1.45
 

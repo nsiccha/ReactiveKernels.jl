@@ -231,6 +231,23 @@ end
     end
 end
 
+# A dotted call takes a keyword after a comma too.
+@kernel lvp_rounded(x::Vector{Float64}) = begin
+    y = round.(x, digits = 2)
+end
+@kernel lvp_rounded_more(x::Vector{Float64}, k::Int) = begin
+    y = round.(2 .* x, RoundDown, digits = k; base = 10) .+ 1.0
+end
+@testset "keywords of a dotted call" begin
+    x = [0.123456, -4.5678, 9.999]
+    for k in (prepare(lvp_rounded), prepare_nonallocating(lvp_rounded, x))
+        @test k(x) == round.(x, digits = 2)
+    end
+    for k in (prepare(lvp_rounded_more), prepare_nonallocating(lvp_rounded_more, x, 1))
+        @test k(x, 1) == round.(2 .* x, RoundDown, digits = 1; base = 10) .+ 1.0
+    end
+end
+
 @testset "a checkpoint keeps its values" begin
     state = prepare_reactive_nonallocating(lvp_chain)([1.0, 2.0, 3.0])
     get!(state, lvp_chain.b)

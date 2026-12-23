@@ -646,6 +646,11 @@ _sweep_reads_value(@nospecialize(X)) = any(fieldtypes(fieldtype(X, :args))) do A
     A <: _SweepValue || A <: Base.Broadcast.Broadcasted && _sweep_reads_value(A)
 end
 
+# Whether a sweep of `X` carries a running scan's value along each row.
+_sweep_scans(@nospecialize(X)) = X <: _SweepScan ||
+    X <: _SweepHcat && any(_sweep_scans, fieldtypes(fieldtype(X, :pieces))) ||
+    X <: Base.Broadcast.Broadcasted && any(_sweep_scans, fieldtypes(fieldtype(X, :args)))
+
 # An index of an operand that a broadcast may extrude (`_sweep_code!`):
 # `index` where the operand keeps the axis, else 1; `index` itself in the
 # loop that runs when the check before it found no extruded sweep value.
@@ -855,17 +860,18 @@ end
 # When none is, which a check before the loop establishes, a second copy of
 # the loop reads each sweep value at the indices it is given, avoiding the
 # per-entry index selection in both the forward pass and its reverse.
+#
+# Without a running scan nothing is carried along a row, and the loop runs
+# down the columns, in storage order.
 @generated function _sweep_rows!(dest::AbstractMatrix, x, rows::AbstractUnitRange{Int},
                                  n::Int)
     code = _SweepCode(Any[], Any[], 0, nothing)
     body, v = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
-    loop(mode) = quote
-        for i in rows
-            for j in 1:n
-                $(map(s -> _sweep_indices(s, mode), body)...)
-                @inbounds dest[i - i0 + 1, j] = $v
-            end
-        end
+    function loop(mode)
+        entry = Expr(:block, map(s -> _sweep_indices(s, mode), body)...,
+                     :(@inbounds dest[i - i0 + 1, j] = $v))
+        _sweep_scans(x) ? :(for i in rows, j in 1:n; $entry; end) :
+            :(for j in 1:n; @simd for i in rows; $entry; end; end)
     end
     sweep = isempty(code.checks) ? loop(:general) :
         Expr(:if, foldl((a, b) -> :($a && $b), code.checks), loop(:direct), loop(:general))

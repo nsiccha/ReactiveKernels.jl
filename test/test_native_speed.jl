@@ -319,6 +319,31 @@ plain_plate_scales(u, Y) = (s = exp.(u); t = 0.0; for j in axes(Y, 2); @inbounds
     end
 end
 
+# A matrix joined from columns is written down its columns. The kernel adds up
+# the matrix it keeps, which `plain_joined!` does as well.
+@kernel joined_columns(X::Matrix{Float64}, w::Vector{Float64}) = begin
+    P = hcat(ones(size(X, 1)), X)
+    Z = P .* w
+    total = sum(Z)
+    return total
+end
+function plain_joined!(Z, X, w)
+    @inbounds for j in axes(Z, 2)
+        @simd for i in axes(Z, 1)
+            Z[i, j] = (j == 1 ? 1.0 : X[i, j - 1]) * w[i]
+        end
+    end
+    sum(Z)
+end
+@testset "a matrix joined from columns, $n rows" for n in (300, 10_000)
+    X, w = [sin(i + 7j) for i in 1:n, j in 1:8], [cos(i) for i in 1:n]
+    Z = zeros(n, 9)
+    plain(X, w) = plain_joined!(Z, X, w)
+    k = prepare_nonallocating(joined_columns, X, w)
+    @test k(X, w) == plain(X, w) == prepare(joined_columns)(X, w)
+    @test least_ratio(k, plain, X, w) < LIMIT
+end
+
 # With its matrix bound, a solve inside an expression runs once.
 @kernel bound_solve(theta::Vector{Float64}, K::Matrix{Float64}, y::Vector{Float64}) = begin
     v = dot(theta, K \ y)
