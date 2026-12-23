@@ -12,12 +12,12 @@
 # translates as it translates any recorded source.
 #
 # A backend answers two questions through its scope:
-# - `_stable_find(scope, g, v)`: its translated value of graph value `v`, or
+# - `Emission.translated_value(scope, g, v)`: its translated value of graph value `v`, or
 #   `nothing` where its current scope does not hold it;
-# - `_stable_link(scope, g, v)`: the `(plan, value)` of an enclosing plan that
+# - `Emission.enclosing_value(scope, g, v)`: the `(plan, value)` of an enclosing plan that
 #   a nested plan's input `v` is (a branch arm's, a plate cell's unmapped
 #   argument), or `nothing`;
-# - `_stable_type(scope, x)`: the Julia type of its translated value `x`.
+# - `Emission.translated_type(scope, x)`: the Julia type of its translated value `x`.
 # A backend that does not link nested plans answers `nothing` to the second.
 
 # A recipe's computation through the stable rewrites: its expression `view.expr`
@@ -45,7 +45,7 @@ function _stable_rewrite(scope, p::Plan, view, operands, inputs; alone::Bool)
     body === nothing ? nothing : (expr = body, names = params, values = values, mod = view.mod)
 end
 
-# An embedded operation's generated body (`_jax_op_body`) over its formals
+# An embedded operation's generated body (`Emission.operation_body`) over its formals
 # `params`, through the stable rewrites, or the body itself when no rule
 # applies. A spliced endpoint calls its scalar operations directly, including
 # the arms of a nested branch, so these calls bypass recipe-level
@@ -159,7 +159,7 @@ end
 # its input names renamed apart (the `k`-th definition), with those names and
 # their values; else `nothing`. A source operation's lazy branch or split is no
 # definition. An input of a nested plan (an arm's, a cell's unmapped argument)
-# is the enclosing plan's value it is linked to (`_stable_link`), whose
+# is the enclosing plan's value it is linked to (`Emission.enclosing_value`), whose
 # operands the nested function reads where the backend's scope holds them.
 # Its dotted calls are spelled as the rules read them (`_stable_lazy`).
 function _stable_definition(scope, p::Plan, v::Value, k::Int)
@@ -175,7 +175,7 @@ end
 function _stable_producer(scope, p::Plan, v::Value)
     r = get(p.producer, canon_id(p.graph, v.id), nothing)
     if r === nothing
-        link = _stable_link(scope, p.graph, v)
+        link = Emission.enclosing_value(scope, p.graph, v)
         return link === nothing ? nothing : _stable_producer(scope, link[1], link[2])
     end
     r isa Recipe && length(r.outputs) == 1 || return nothing
@@ -187,7 +187,7 @@ function _stable_producer(scope, p::Plan, v::Value)
         return _stable_producer(scope, p, only(r.inputs))
     values = Any[]
     for u in r.inputs
-        val = _stable_find(scope, p.graph, u)
+        val = Emission.translated_value(scope, p.graph, u)
         val === nothing && return nothing
         push!(values, val)
     end
@@ -199,7 +199,7 @@ end
 function _stable_rounds(scope, r::Recipe, values)
     T = _assigned_type(r, only(r.outputs))
     _rounding_local(T) || return false
-    S = only(_recipe_inferred_output_types(r, Any[_stable_type(scope, x) for x in values]))
+    S = only(_recipe_inferred_output_types(r, Any[Emission.translated_type(scope, x) for x in values]))
     !(S isa Type && S !== Union{} && S <: T)
 end
 
