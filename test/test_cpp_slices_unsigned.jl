@@ -117,6 +117,19 @@ end
 @kernel u_lshr(u::UInt64, n::Int64) = begin result = u >>> n end
 @kernel s_lshr(a::Int64, n::Int64) = begin result = a >>> n end
 @kernel s_lshr32(a::Int32, n::Int64) = begin result = a >>> n end
+# The four bit counts of one integer, each in its own digits of the result.
+@kernel s_bits(a::Int64) = begin
+    result = count_ones(a) + 100 * count_zeros(a) + 10_000 * trailing_ones(a) + 1_000_000 * trailing_zeros(a)
+end
+@kernel s_bits32(a::Int32) = begin
+    result = count_ones(a) + 100 * count_zeros(a) + 10_000 * trailing_ones(a) + 1_000_000 * trailing_zeros(a)
+end
+@kernel u_bits(u::UInt64) = begin
+    result = count_ones(u) + 100 * count_zeros(u) + 10_000 * trailing_ones(u) + 1_000_000 * trailing_zeros(u)
+end
+@kernel u_bits32(u::UInt32) = begin
+    result = count_ones(u) + 100 * count_zeros(u) + 10_000 * trailing_ones(u) + 1_000_000 * trailing_zeros(u)
+end
 @kernel u_shr32(u::UInt32, n::Int64) = begin result = u >> n end
 @kernel u_shr_unsigned_count(a::Int64, n::UInt64) = begin result = a >> n end
 @kernel u_to_signed(u::UInt64) = begin result = Int64(u) end
@@ -199,6 +212,10 @@ const FLAT = (
     (s_lshr, :s_lshr, (Int64, Int64), Int64),
     (s_lshr32, :s_lshr32, (Int32, Int64), Int32),
     (u_shr32, :u_shr32, (UInt32, Int64), UInt32),
+    (s_bits, :s_bits, (Int64,), Int64),
+    (s_bits32, :s_bits32, (Int32,), Int64),
+    (u_bits, :u_bits, (UInt64,), Int64),
+    (u_bits32, :u_bits32, (UInt32,), Int64),
     (u_shr_unsigned_count, :u_shr_unsigned_count, (Int64, UInt64), Int64),
     (u_to_signed, :u_to_signed, (UInt64,), Int64),
     (u_to_unsigned, :u_to_unsigned, (Int64,), UInt64),
@@ -427,6 +444,8 @@ function check_flat(handle, runtime)
                 check(fn(:u_lshr), runtime, u_lshr, :u_lshr, u, n)
                 check(fn(:u_shr32), runtime, u_shr32, :u_shr32, u % UInt32, n)
             end
+            check(fn(:u_bits), runtime, u_bits, :u_bits, u)
+            check(fn(:u_bits32), runtime, u_bits32, :u_bits32, u % UInt32)
             for v in UINT64S
                 check(fn(:u_div), runtime, u_div, :u_div, u, v)
                 check(fn(:u_rem), runtime, u_rem, :u_rem, u, v)
@@ -439,6 +458,8 @@ function check_flat(handle, runtime)
                                  (u_rem_bool, :u_rem_bool), (u_signedness, :u_signedness))
                 check(fn(name), runtime, spec, name, a)
             end
+            check(fn(:s_bits), runtime, s_bits, :s_bits, a)
+            check(fn(:s_bits32), runtime, s_bits32, :s_bits32, a % Int32)
             for n in COUNTS
                 check(fn(:s_lshr), runtime, s_lshr, :s_lshr, a, n)
                 check(fn(:s_lshr32), runtime, s_lshr32, :s_lshr32, a % Int32, n)

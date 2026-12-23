@@ -7282,6 +7282,50 @@ for f in (<<, >>, >>>)
         _jax_shift(ctx, $f, args)
 end
 
+# Julia's `count_ones`, `count_zeros`, `trailing_ones` and `trailing_zeros` of
+# an integer, as `_cpp_bit_count` translates them for C++. An operand known
+# while tracing keeps the count static.
+const _BIT_COUNTS = (count_ones, count_zeros, trailing_ones, trailing_zeros)
+const _JAX_BIT_COUNT_STATIC = raw"""
+def _rk_bit_count_int(x, kind, bits):
+    # `kind` of an integer of `bits` bits known while tracing.
+    mask = (1 << bits) - 1
+    x = int(x) & mask
+    if kind in ("count_zeros", "trailing_zeros"):
+        x = ~x & mask
+    if kind in ("trailing_ones", "trailing_zeros"):
+        x = x & ~(x + 1)
+    return bin(x).count("1")
+"""
+const _JAX_BIT_COUNT = raw"""
+def _rk_bit_count(x, kind, dtype, count_dtype):
+    # `kind` of integers of dtype `dtype`, elementwise. The bits are counted
+    # as unsigned ones: `bitwise_count` takes a signed integer's absolute value.
+    x = jnp.asarray(x, dtype=dtype)
+    u = x.astype(jnp.dtype("uint%d" % jnp.iinfo(x.dtype).bits))
+    if kind in ("count_zeros", "trailing_zeros"):
+        u = ~u
+    if kind in ("trailing_ones", "trailing_zeros"):
+        u = u & ~(u + 1)
+    return jnp.bitwise_count(u).astype(count_dtype)
+"""
+function _jax_bit_count(ctx::_JaxContext, f, args::Vector{_PyVal})
+    length(args) == 1 && only(args).T in _JAX_SHIFT_TYPES || return nothing
+    x = only(args)
+    kind = repr(string(nameof(f)))
+    if x.static
+        name = _jax_helper!(ctx, "_rk_bit_count_int", _JAX_BIT_COUNT_STATIC)
+        return _jax_result(f, args, name * "(" * x.code * ", " * kind * ", " * string(8 * sizeof(x.T)) * ")")
+    end
+    name = _jax_helper!(ctx, "_rk_bit_count", _JAX_BIT_COUNT)
+    dtype = ctx.host === nothing ? _jax_dtype : _host_dtype
+    _jax_result(f, args, name * "(" * x.code * ", " * kind * ", " * dtype(x.T) * ", " * dtype(Int) * ")")
+end
+for f in _BIT_COUNTS
+    @eval _jax_elementwise_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal}) =
+        _jax_bit_count(ctx, $f, args)
+end
+
 function _jax_elementwise_name(ctx::_JaxContext, f, args::Vector{_PyVal})
     length(args) == 2 && haskey(_JAX_BINARY_NAMES, f) && return _JAX_BINARY_NAMES[f]
     translation = _jax_elementwise(f)

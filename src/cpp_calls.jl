@@ -356,6 +356,46 @@ function _cpp_shift(ctx, f, args)
     _CppValue("rk_cpp::$name<$(_cpp_type(x.T))>($(x.code), $(n.code))", x.T)
 end
 
+# How many bits of an integer are set or clear, in all or before the first one
+# that is not, as Julia counts them: over the bits of the type, the sign's
+# included. `u & ~(u + 1)` keeps the set bits below the lowest clear one.
+_cpp_bit_count_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_BIT_COUNT_HPP
+#define REACTIVEKERNELS_CPP_BIT_COUNT_HPP
+namespace rk_cpp {
+template<class T> int64_t count_ones(T x) {
+  uint64_t v = static_cast<typename std::make_unsigned<T>::type>(x);
+  v -= (v >> 1) & uint64_t(0x5555555555555555);
+  v = (v & uint64_t(0x3333333333333333)) + ((v >> 2) & uint64_t(0x3333333333333333));
+  v = (v + (v >> 4)) & uint64_t(0x0f0f0f0f0f0f0f0f);
+  return static_cast<int64_t>((v * uint64_t(0x0101010101010101)) >> 56);
+}
+template<class T> int64_t count_zeros(T x) {
+  return static_cast<int64_t>(sizeof(T) * 8) - count_ones(x);
+}
+template<class T> int64_t trailing_ones(T x) {
+  using U = typename std::make_unsigned<T>::type;
+  const U u = static_cast<U>(x);
+  return count_ones(static_cast<U>(u & ~(u + 1)));
+}
+template<class T> int64_t trailing_zeros(T x) {
+  return trailing_ones(static_cast<T>(~x));
+}
+}
+#endif
+"""
+
+function _cpp_bit_count(ctx, f, args)
+    x = length(args) == 1 ? _cpp_value(ctx, only(args)) : _cpp_error(ctx, "`", f, "` takes one operand")
+    x.T in _CPP_INTEGER_TYPES || _cpp_error(ctx,
+        "`", f, "` is translated for an Int64, Int32, UInt64 or UInt32 operand, got ", x.T)
+    get!(ctx.helpers.cache, :bit_count_runtime) do
+        push!(ctx.helpers.definitions, _cpp_bit_count_runtime())
+        true
+    end
+    _CppValue("rk_cpp::$(nameof(f))<$(_cpp_type(x.T))>($(x.code))", Int)
+end
+
 # Whether integer operands mix signed and unsigned types. Julia's arithmetic
 # on them wraps in the promoted type, as C++'s does, but its comparisons are
 # exact and its `div`, `rem`, `min` and `max` follow their own rules.
@@ -829,6 +869,7 @@ function _cpp_library_call(ctx, f, args)
     f === permutedims && return _cpp_permutedims(ctx, args)
     f in (_readonly_gather, _readonly_gather_runs, _gather_copy) && return _cpp_gather_call(ctx, f, args)
     f in (<<, >>, >>>) && return _cpp_shift(ctx, f, args)
+    f in _BIT_COUNTS && return _cpp_bit_count(ctx, f, args)
     f === div && return _cpp_integer_division(ctx, div, args)
     f === rem && return _cpp_rem(ctx, rem, args)
     # Of other operands (floats), these stay a recorded or provided source's.

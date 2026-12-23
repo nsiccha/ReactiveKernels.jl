@@ -106,6 +106,8 @@ are recorded in the git history only.
   in the generated modules. Versions since 0.1.442 are affected.
 - Fixed: `ad_gradient` of a `replica` of a prepared derivative threw
   `UndefVarError: B`.
+- `cpp_source` and `jax_source` translate `count_ones`, `count_zeros`,
+  `trailing_ones` and `trailing_zeros` of integers.
 - Fixed: `prepare_into` of a kernel that declares the types of its array inputs
   allocated its result on every call. It reuses its storage again.
 - Public ways to read a kernel's structure: `selected_recipe(plan, value)`

@@ -183,3 +183,82 @@ end
         end
     end
 end
+
+# The four bit counts of integers, in one array.
+@traceable jax_bit_counts(x) = [count_ones(x), count_zeros(x), trailing_ones(x), trailing_zeros(x)]
+@kernel jax_bit_count_scalar(x::Int64) = begin
+    counts = jax_bit_counts(x)
+end
+jax_bit_count_columns(x) = hcat(count_ones.(x), count_zeros.(x), trailing_ones.(x), trailing_zeros.(x))
+@kernel jax_bit_count_broadcast(x) = begin
+    counts = jax_bit_count_columns(x)
+    return counts
+end
+# Known while tracing: the count sizes an array.
+@traceable jax_bit_count_sizes(n) =
+    zeros(count_ones(n) + trailing_ones(n) + (n > 0 ? trailing_zeros(n) : 0) + (64 - count_zeros(n)))
+@kernel jax_bit_count_static(x::Vector{Float64}) = begin
+    r = jax_bit_count_sizes(length(x))
+end
+
+const JAX_BIT_COUNT_HELPERS = raw"""
+import importlib.util, sys
+import numpy as np
+import jax
+jax.config.update("jax_enable_x64", True)
+def load(path, tag):
+    s = importlib.util.spec_from_file_location(tag, path)
+    m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+    return m
+device, static, host = (load(p, "m%d" % i) for i, p in enumerate(sys.argv[1:4]))
+exec(open(sys.argv[4]).read())
+out = []
+for kind, dtype, xs in CASES:
+    X = np.array(xs, dtype=dtype)
+    traced = jax.jit(lambda a: device._rk_bit_count(a, kind, dtype, "int64"))(X)
+    eager = host._rk_bit_count_np(X, kind, dtype, "int64")
+    exact = [static._rk_bit_count_int(x, kind, np.iinfo(dtype).bits) for x in xs]
+    assert np.asarray(traced).dtype == np.asarray(eager).dtype == np.dtype("int64")
+    out.append("[" + ", ".join("[" + ", ".join(str(int(v)) for v in np.asarray(vs)) + "]"
+                               for vs in (traced, eager, exact)) + "]")
+print("[" + ", ".join(out) + "]")
+"""
+
+@testset "jax_source: bit counts of integers follow Julia" begin
+    scalar = jax_source(jax_bit_count_scalar; have = (:x,), want = :counts)
+    static = jax_source(jax_bit_count_static; have = (:x,), want = :r)
+    vectors(T) = (x = Vector{T},)
+    host = jax_source(jax_bit_count_broadcast; have = (:x,), want = :counts, types = vectors(Int64), data = (:x,))
+    @test occursin("def _rk_bit_count(", string(scalar)) && !occursin("def _rk_bit_count_int(", string(scalar))
+    @test occursin("def _rk_bit_count_int(", string(static)) && !occursin("def _rk_bit_count(", string(static))
+    @test occursin("def _rk_bit_count_np(", string(host))
+    if !rk_jax_available()
+        @test_skip false
+    else
+        # Every integer width: under `jax.jit`, in NumPy and as Python integers.
+        cases = [(f, T) for f in (count_ones, count_zeros, trailing_ones, trailing_zeros) for T in JAX_SHIFT_TYPES]
+        dir = mktempdir()
+        paths = [joinpath(dir, "m$i.py") for i in 1:3]
+        foreach(write, paths, (scalar, static, host))
+        cases_path, driver = joinpath(dir, "cases.py"), joinpath(dir, "helpers.py")
+        write(cases_path, "CASES = [" * join(("(" * repr(string(f)) * ", " * repr(lowercase(string(T))) * ", " *
+            _rk_py(Int128.(jax_shift_values(T))) * ")" for (f, T) in cases), ", ") * "]\n")
+        write(driver, JAX_BIT_COUNT_HELPERS)
+        results = Base.eval(Module(), Meta.parse(read(`$RK_JAX_PYTHON $driver $paths $cases_path`, String)))
+        @test length(results) == length(cases)
+        for ((f, T), found) in zip(cases, results)
+            @test all(==(f.(jax_shift_values(T))), found)
+        end
+
+        for x in (typemin(Int64), -7, -1, 0, 1, 7, 8, typemax(Int64))
+            @test rk_jax_evaluate(scalar, :kernel, (x,)).value == jax_bit_counts(x)
+        end
+        for n in 0:4
+            @test rk_jax_evaluate(static, :kernel, (zeros(n),)).value == jax_bit_count_sizes(n)
+        end
+        x = Int32[typemin(Int32), -2, -1, 0, 5, typemax(Int32)]
+        device = jax_source(jax_bit_count_broadcast; have = (:x,), want = :counts, types = vectors(Int32))
+        # A matrix comes back as its rows.
+        @test rk_jax_evaluate(device, :kernel, (x,)).value == collect.(eachrow(jax_bit_count_columns(x)))
+    end
+end

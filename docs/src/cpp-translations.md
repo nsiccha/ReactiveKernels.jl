@@ -130,7 +130,9 @@ Integer `<<`, `>>` and `>>>` of `Int64`, `Int32`, `UInt64` or `UInt32` keep
 Julia's semantics: a count at or beyond the width shifts every bit out (`<<`
 and `>>>` give zero, `>>` the sign, which is zero for an unsigned integer),
 and a negative count shifts the other way; `>>>` shifts in zeros whatever the
-sign. Integer `div` and `rem` (also `a % b`) truncate toward zero; a zero
+sign. `count_ones`, `count_zeros`, `trailing_ones` and `trailing_zeros` of
+these types count over the bits of the type, as in Julia. Integer `div` and
+`rem` (also `a % b`) truncate toward zero; a zero
 divisor, or for `div` the signed minimum divided by `-1`, is Julia's
 `DivideError`, a math domain error, and `rem` of the minimum by `-1` is 0.
 `div`, `rem`, `min` and `max` of a signed and an unsigned integer follow
