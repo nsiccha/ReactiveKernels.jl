@@ -95,10 +95,6 @@ are recorded in the git history only.
 - **Fixed:** `prepare_nonallocating(procedure)`, `prepare_single` and
   `prepare_device` compiled a method with a loop again each time it was prepared.
   For a NUTS step that took 7 s. The compiled code is used again now.
-- **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
-  two computations when a kernel came from an object, as `extract(object; want = :y)`
-  or `object.y` gives it. They used one and ignored the other. They refuse it now,
-  as for any other kernel.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
@@ -149,6 +145,7 @@ are recorded in the git history only.
 - **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
   of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
   Since 0.2.261 that kernel copied it first, which took twice the memory.
+
 ## 0.2.279
 
 - `cpp_source` translates `maximum` and `minimum` over one dimension of a
