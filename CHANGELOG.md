@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.259
+## 0.2.260
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -115,6 +115,18 @@ are recorded in the git history only.
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
+
+## 0.2.259
+
+- `flatppl_source` translates `rk_try_cholesky_lower` and
+  `rk_try_triangular_solve`, with a vector or matrix on the right-hand side,
+  and `diag`, `L'`, `Matrix`, `LowerTriangular` and `UpperTriangular` of a
+  square matrix. `rk_cholesky_lower` stays refused, because it throws.
+- `(a, b) = f(x)` translates for a call that returns a tuple.
+- If an input is a scalar integer, such as `J` in `u[1:J]`, `flatppl_source`
+  writes its constants into the text and `src.constants` is empty. Before,
+  FlatPPL could not compile such a program if a helper or a scan step read a
+  constant.
 
 ## 0.2.258
 

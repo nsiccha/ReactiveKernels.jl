@@ -42,6 +42,14 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
   decide `ok`. In native Julia a failed factor whose pivot is zero or NaN needs
   Enzyme's `dogfood` line at `4f4f8d68` or later, with the libEnzyme build it
   declares. Without this repair (`failed_potrf_zero_adjoint`) it passes NaN to `A`.
+- **FlatPPL**: [`flatppl_source`](flatppl.md) translates both, with `diag(L)`,
+  `L'`, `Matrix(L)`, `LowerTriangular(A)` and `UpperTriangular(A)`. The flag is
+  that of Julia, except for an infinite entry on the diagonal of `A`: there the
+  factorization fails in FlatPPL, and Julia's can succeed. A solve with an
+  infinite or NaN entry in `T` or `b` keeps its flag and answers NaN throughout.
+  Use the result in the branch that `ok` selects. A matrix cannot be read in a
+  branch, so reduce it before. As in JAX, a reduction such as `sum(L * y)` of a
+  failed factor then passes a NaN derivative to `y`.
 - **Reused buffers**: [`prepare_nonallocating`](nonallocating.md) takes no
   statement with two results. Write `factored = rk_try_cholesky_lower(A)`,
   then `L = factored[1]` and `ok = factored[2]`.

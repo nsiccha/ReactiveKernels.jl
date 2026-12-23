@@ -28,7 +28,7 @@ function literal_value(ctx, x::Term)
     x.element === Float64 || return tryparse(x.element, x.code)
     x.code == "inf" && return Inf
     x.code == "(-inf)" && return -Inf
-    startswith(x.code, "bound.") || return tryparse(Float64, x.code)
+    startswith(x.code, "bound.") || return tryparse(Float64, strip(x.code, ('(', ')')))
     i = findfirst(c -> "bound.$(first(c))" == x.code, ctx.constants)
     i === nothing ? nothing : last(ctx.constants[i])
 end

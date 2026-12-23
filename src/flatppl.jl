@@ -60,6 +60,7 @@ end
 module _FlatPPL
 
 import ..ReactiveKernels as RK
+import LinearAlgebra
 import LogExpFunctions
 
 unsupported(message) = throw(ArgumentError("FlatPPL kernel: $message"))
@@ -217,6 +218,7 @@ function constant!(ctx, x::Float64)
     # FlatPPL prints a literal NaN this way. It cannot be stored in JSON.
     isnan(x) && return Term(NOT_A_NUMBER, Float64)
     isinf(x) && return Term(signbit(x) ? "(-inf)" : "inf", Float64)
+    ctx.literals && return Term(signbit(x) ? "($x)" : "$x", Float64)
     name = "$(ctx.name)_c$(length(ctx.constants)+1)"
     push!(ctx.constants, name => x)
     Term("bound.$name", Float64)
@@ -502,6 +504,7 @@ number(ctx, f, _) = unsupported("$f of a non-scalar value")
 
 function call!(ctx, f, args; broadcast=false)
     f isa Constant && (f = f.value)
+    f isa RK._TypeOperation && (f = RK._type_operation_type(f))
     f === RK._native_broadcast_materialize && return only(args)
     f === RK._native_broadcasted && return call!(ctx, first(args), args[2:end]; broadcast=true)
     f === identity && return only(args)
@@ -658,10 +661,15 @@ function call!(ctx, f, args; broadcast=false)
             length(args) == 2 || unsupported("matrix product arity")
             return matrix_product(args...)
         end
-        f === RK.rk_cholesky_lower && unsupported(
-            "lower Cholesky requires lower-triangle semantics and invalid-pivot checks")
-        (f === RK.rk_try_cholesky_lower || f === RK.rk_try_triangular_solve) && unsupported(
-            "$f returns its failure as a value, which FlatPPL's factorizations do not")
+        f === RK.rk_cholesky_lower && unsupported("rk_cholesky_lower throws where a matrix has no " *
+            "factor, and FlatPPL has no exceptions. rk_try_cholesky_lower returns a flag instead")
+        f === RK.rk_try_cholesky_lower && return try_cholesky!(ctx, args)
+        f === RK.rk_try_triangular_solve && return try_solve!(ctx, args)
+        f === LinearAlgebra.diag && return diagonal(args)
+        (f === LinearAlgebra.LowerTriangular || f === LinearAlgebra.UpperTriangular) &&
+            return triangle!(ctx, f, args)
+        f === Matrix && length(args) == 1 &&
+            return MatrixTerm(only(args).code, only(args).rows, only(args).cols, Matrix{Float64}, only(args).packed)
         return helper!(ctx, f, args)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
@@ -1040,6 +1048,7 @@ end
 # Addition, subtraction and float(::Float64) have constant partials.
 function branch_call!(ctx, f, args, active)
     f isa Constant && (f = f.value)
+    f isa RK._TypeOperation && (f = RK._type_operation_type(f))
     f === RK._native_broadcast_materialize && return only(args)
     f === RK._native_broadcasted && return arm_broadcast!(ctx, first(args), args[2:end], active)
     # The entries were computed under the condition of the arm.
@@ -1394,6 +1403,8 @@ function expr!(ctx, ex, env, mod, captures)
             return constant!(ctx, floatmax(Float64))
         end
         return call!(ctx, f, lower.(ex.args[2:end]))
+    elseif Meta.isexpr(ex, Symbol("'"), 1)
+        return call!(ctx, adjoint, (lower(only(ex.args)),))
     elseif Meta.isexpr(ex, (:<:, :>:), 2)
         return subtype_test(ctx, ex.head, lower.(ex.args)...)
     elseif Meta.isexpr(ex, (:for, :while))
@@ -1821,12 +1832,15 @@ function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.chec
     values = Dict{RK.ValueId,Any}(key(v) => a for (v,a) in zip(have, args))
     for r in plan.recipes
         r.effectful && unsupported("effectful recipe")
-        length(r.outputs) == 1 || unsupported("multiple outputs in a recipe")
         result = recipe(ctx, r, [values[key(v)] for v in r.inputs])
-        out = only(r.outputs)
-        assignable(result, RK._assigned_type(r, out)) ||
-            unsupported("local conversion of $(out.name)")
-        values[key(out)] = result
+        # A statement such as (L, ok) = f(x) takes the fields of a tuple, named or not.
+        results = length(r.outputs) == 1 ? (result,) : result
+        results isa Union{Tuple,NamedTuple} && length(results) == length(r.outputs) ||
+            unsupported("multiple outputs in a recipe")
+        for (out, x) in zip(r.outputs, results)
+            assignable(x, RK._assigned_type(r, out)) || unsupported("local conversion of $(out.name)")
+            values[key(out)] = x
+        end
     end
     for check in checks
         # Authored argument checks only ask whether each argument isa T.
@@ -1883,12 +1897,15 @@ end
 function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
     occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
     length(plan.want) == 1 || unsupported("expected one output")
+    have, bound, checks = bind_inputs(plan, inputs)
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
            indices=IdDict{Term,Vector{Int}}(), lengths=IdDict{Term,Vector{Int}}(),
            trajectories=IdDict{Term,Tuple{Term,Term}}(),
            offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}(),
-           emitted=Dict{Symbol,String}(), layouts=IdDict{Term,CellLayout}())
-    have, bound, checks = bind_inputs(plan, inputs)
+           emitted=Dict{Symbol,String}(), layouts=IdDict{Term,CellLayout}(),
+           # An engine that reads a size such as J in a[1:J] from the data can
+           # do so only if no function reads another field of that record.
+           literals=any(v -> inputs[v.name] isa Int, have))
     for name in (fixed..., nonnegative...)
         any(v -> v.name === name, plan.have) || unsupported("$name is not an input")
     end
@@ -1975,7 +1992,9 @@ in column-major order.
 The result's `text` contains function definitions and, where it calls an error
 function, a binding of FlatPPL's `special-functions` module. Reserve `name` and its
 underscore prefix in the calling program. Declare each pair in `constants`
-as a real field of the program's `bound` data record. `dims` gives the output
+as a real field of the program's `bound` data record. If an input is a scalar
+integer, such as `J` in `u[1:J]`, the text holds the constants itself and
+`constants` is empty. `dims` gives the output
 shape for this binding. Supply every HAVE input for the original checks.
 Only inputs read by a recipe or result appear in `src.inputs`, in plan
 order. Calling the result on a named tuple or dictionary of trusted
@@ -2037,6 +2056,8 @@ scalar condition can reduce a whole vector.
 A derivative rule translates as the calculation it differentiates. With
 SpecialFunctions loaded, so do `erf`, `erfc`, `erfcx`, `logerfc`, and
 `loggamma` and `logbeta`, which answer NaN for a negative argument.
+`rk_try_cholesky_lower` and `rk_try_triangular_solve` translate with their flag.
+`rk_cholesky_lower` throws and is refused.
 A helper that branches on `isa`, `typeof` or `<:` keeps only the arm that
 the types of the bound inputs select.
 A check that throws holds or fails during translation if bound integers and
