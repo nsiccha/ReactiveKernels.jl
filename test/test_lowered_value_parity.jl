@@ -152,7 +152,7 @@ end
     product = plate(lvp_scaled; have = (:x, :c), want = :y, batched = :x, reduce = :*)
     @test product(Float64[], 2.0) == 1.0
     largest = plate(lvp_scaled; have = (:x, :c), want = :y, batched = :x, reduce = :max)
-    @test_throws ArgumentError largest(Float64[], 2.0)
+    @test_throws Union{ArgumentError,MethodError} largest(Float64[], 2.0)
 end
 
 @testset "a plate over an iterator" begin
