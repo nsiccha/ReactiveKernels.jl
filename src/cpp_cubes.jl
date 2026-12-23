@@ -10,6 +10,10 @@
 
 _cpp_is_cube(T) = T isa DataType && T <: Array && ndims(T) == 3 && eltype(T) in _CPP_SCALAR_TYPES
 
+# Julia reads `A[i, j]` of such an array only where its third axis has extent 1.
+_cpp_check_cube_positions(ctx, array, indices) = _cpp_is_cube(array.T) && length(indices) == 2 && _cpp_error(ctx,
+    "an array with three axes is read and written at three positions or at one, not at two")
+
 # The runtime's allocation of an array with `rank` axes, whose header `ctx` then needs.
 function _cpp_filled!(ctx, rank)
     rank >= 2 && push!(ctx.features, :matrix)

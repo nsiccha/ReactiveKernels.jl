@@ -192,6 +192,13 @@ end
 @kernel cube_input(A::Array{Float64,3}) = total = sum(A)
 @kernel cube_output(x::V) = A = reshape(x, 2, 2, :)
 @kernel cube_two_positions(x::V) = total = reshape(x, 2, 2, :)[1, 2]
+@kernel cube_two_called(x::V) = total = getindex(reshape(x, 2, 2, :), 1, 2)
+@kernel cube_two_sliced(x::V) = total = sum(getindex(reshape(x, 2, 2, :), :, 1))
+@kernel cube_two_stored(x::V) = total = begin
+    A = zeros(2, 2, 2)
+    A[1, 2] = x[1]
+    sum(A)
+end
 
 @testset "cpp_source: a cube stays inside the kernel" begin
     for runtime in (:exceptions, :portable)
@@ -199,7 +206,9 @@ end
             text = try cpp_source(spec; want, runtime); "" catch error; sprint(showerror, error) end
             @test occursin("Array{Float64, 3}", text) && occursin("`$port`", text)
         end
-        @test_throws r"three positions or at one, not at two" cpp_source(cube_two_positions; want = :total, runtime)
+        for spec in (cube_two_positions, cube_two_called, cube_two_sliced, cube_two_stored)
+            @test_throws r"three positions or at one, not at two" cpp_source(spec; want = :total, runtime)
+        end
     end
 end
 

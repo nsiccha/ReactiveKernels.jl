@@ -13,8 +13,6 @@ _cpp_array_extent(array, d) = d > ndims(array.T) ? "int64_t(1)" :
 _cpp_array_length(array) = "rk_cpp::length($(array.code))"
 function _cpp_matrix_indices(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
-    _cpp_is_cube(array.T) && length(indices) == 2 && _cpp_error(ctx,
-        "an array with three axes is read and written at three positions or at one, not at two")
     array = _cpp_matrix_operand!(ctx, array)
     values = Any[]
     for (d, index) in enumerate(indices)
@@ -48,6 +46,7 @@ function _cpp_matrix_at(ctx, array, indices)
               eltype(array.T))
 end
 function _cpp_scalar_indices(ctx, array, indices)
+    _cpp_check_cube_positions(ctx, array, indices)
     all(index -> index isa _CppValue && index.T <: Integer && index.T !== Bool, indices) ||
         _cpp_error(ctx, "a matrix is read at integers, unit ranges, colons, integer vectors or Boolean ",
                    "vectors, and written at integers, unit ranges or colons; indexing by ",
@@ -113,6 +112,7 @@ end
 # `gather`, which a read passes, a vector of positions or Booleans is an index
 # too: `gathers` names the positions it selects along its kept axis.
 function _cpp_slice_axes!(ctx, array, indices; gather = false)
+    _cpp_check_cube_positions(ctx, array, indices)
     array = _cpp_matrix_operand!(ctx, array)
     linear = length(indices) == 1
     firsts, lasts, kept, checks = String[], String[], Int[], String[]
