@@ -53,7 +53,7 @@ def scale_index(col, i):
     return col * i
 """
 
-const DTYPE_NAMES = Dict(Bool => "bool", Int32 => "int32", Int64 => "int64", Float64 => "float64")
+const DTYPE_NAMES = Dict(Bool => "bool", Int8 => "int8", Int32 => "int32", Int64 => "int64", Float64 => "float64")
 
 # A Julia value as a NumPy expression of the same element type and shape.
 py_number(x::Bool) = x ? "True" : "False"

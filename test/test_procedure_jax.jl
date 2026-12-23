@@ -93,7 +93,8 @@ end
 # slices at indices from an array; `:active_columns` replaces its own slice in
 # a branch; in `:again` the map is inside an ordinary loop. In `:chosen_active`
 # and `:chosen_twice_active` a pass may replace none, whatever its index is, and
-# in `:either_column` each arm replaces one; both read back what they replaced.
+# in `:either_column` each arm replaces one; `:chosen_active` and
+# `:either_column` read back what they replaced.
 const MAP_CASES = let
     V, M = Vector{Float64}, Matrix{Float64}
     scale = External(:scale; inputs = (V, Float64), outputs = (V,))
@@ -140,6 +141,12 @@ const MAP_CASES = let
                     If(:go, chosen, [ReadSlice(:k, :other, :j; dimension = 1), ReplaceSlice(:m, :m, :k, :spare; dimension = 2)]),
                     ReadSlice(:back, :m, :k; dimension = 2), ReplaceSlice(:read, :read, :j, :back; dimension = 2))]),
             [(m, [7.0 8; 9 10], [3, 1], [2, 2], [true, false], n, 2.0) for n in (0, 2)]),
+        # An index of a narrow type, and one arm of three that replaces nothing.
+        ProcedureCase(Procedure(:switched_column; inputs = [:m => M, :other => M, :which => Vector{Int8}, :kind => Vector{Int}, :n => Int, :factor => Float64],
+                outputs = :m, body = [each(ReadSlice(:way, :kind, :j; dimension = 1), ReadSlice(:k, :which, :j; dimension = 1),
+                    Switch(:way, [scaled(:k), Step[], [ReadSlice(:col, :other, :j; dimension = 2), ReplaceSlice(:m, :m, :k, :col; dimension = 2)]]))]),
+            [(m, 10 .* m, Int8[3, 9, 1], [1, 2, 3], 3, 2.0), (m, 10 .* m, Int8[2, 1, 3], [3, 3, 1], 3, 2.0)];
+            failures = [(m, 10 .* m, Int8[3, 9, 1], [1, 1, 3], 3, 2.0) => out_of_range]),
         ProcedureCase(Procedure(:again; inputs = [:m => M, :which => Vector{Int}, :n => Int, :factor => Float64, :times => Int],
                 outputs = :m, body = [Repeat(:times, [each(chosen...)])]),
             [(m, [3, 1], 2, 2.0, times) for times in (0, 2)];
