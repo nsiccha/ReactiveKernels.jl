@@ -29,6 +29,12 @@ Public = true
 Private = false
 ```
 
+## JavaScript driver
+
+```@docs
+ReactiveKernels.js_driver
+```
+
 ## Device form
 
 ```@autodocs

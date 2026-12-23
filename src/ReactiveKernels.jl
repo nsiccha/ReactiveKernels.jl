@@ -192,6 +192,7 @@ include("procedure_together.jl")
 include("procedure_device.jl")
 include("procedure_partition.jl")
 include("procedure_jax_source.jl")
+include("procedure_js_driver.jl")
 include(joinpath("procedure_backends", "wgsl", "ProceduresWGSL.jl"))
 using .ProceduresWGSL: wgsl_source, WGSLSource, WGSLEmissionError
 include("procedure_wgsl.jl")
