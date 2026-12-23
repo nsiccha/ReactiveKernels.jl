@@ -24,7 +24,7 @@ are recorded in the git history only.
 
 ## 0.2.286
 
-- **Fixed, wrong results:** three kinds of programs of `cpp_source` gave other
+- **Fixed, wrong results:** four kinds of programs of `cpp_source` gave other
   numbers than Julia.
   - A Bool times a float that is infinite or NaN gave NaN. As in Julia, `false * x`
     is now zero, so `sum((y .== 0) .* log.(p))` leaves out the entries where `p`
@@ -35,6 +35,8 @@ are recorded in the git history only.
     wrap before they meet a float, as in Julia.
   - A loop over `zip(y, ...)`, or over `enumerate(y)` with one name for the pair,
     did not see what its body wrote into `y`.
+  - `b[f(s)] += v` called `f` twice, which showed where `f` changes `s`. It now calls
+    it once.
 - **Fixed:** in the default runtime of `cpp_source`, a loop whose body assigns the
   name of the array it runs over, as in `for v in y; y = y .+ 1.0; end`, read
   freed memory. The loop now reads a copy. It is refused where the body also

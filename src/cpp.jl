@@ -1383,6 +1383,31 @@ end
 # `value` once assigned to a local of type `T`, which converts it (`x::T = value`).
 _cpp_assigned(ctx, @nospecialize(T), value) =
     _cpp_operand_type(value) <: T ? value : _cpp_call(ctx, T, Any[value])
+# The target of `a[i] += v`, which is read and then written. Julia evaluates each
+# index once, so one that calls a function is held in a local. Names, entries and
+# plain arithmetic of them stay as written, which the bounds proof reads.
+function _cpp_update_target!(ctx, lhs)
+    Meta.isexpr(lhs, :ref) || return lhs
+    indices = lhs.args[2:end]
+    held = map(enumerate(indices)) do (d, index)
+        _cpp_plain_index(ctx, index) && return index
+        child = _cpp_subcontext(ctx)
+        if _cpp_mentions(index, (:begin, :end))
+            array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+            child.locals[:begin] = _cpp_literal(ctx, Int64(1))
+            child.locals[:end] = _CppValue(length(indices) == 1 ? _cpp_array_length(array) :
+                _cpp_array_extent(array, d), Int64)
+        end
+        value = _cpp_expr(child, index)
+        append!(ctx.lines, child.lines)
+        value isa _CppValue ? _cpp_argument!(ctx, value, false) : value
+    end
+    Expr(:ref, _cpp_update_target!(ctx, lhs.args[1]), held...)
+end
+_cpp_plain_index(ctx, ex) = !(ex isa Expr) || ex.head in (:ref, :.) && all(x -> _cpp_plain_index(ctx, x), ex.args) ||
+    ex.head === :call && _cpp_global_operation(ctx, ex.args[1]) in (+, -, *, :, min, max, length, lastindex) &&
+    all(x -> _cpp_plain_index(ctx, x), @view ex.args[2:end])
+
 function _cpp_assign!(ctx, lhs, value)
     # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
     # type) is known while translating: later reads see the type, as they see
@@ -2080,7 +2105,8 @@ function _cpp_statement!(ctx, ex)
             return _cpp_assign!(ctx, ex.args[1], value)
         elseif ex.head in (:(+=), :(-=), :(*=), :(/=))
             op = Symbol(first(String(ex.head)))
-            return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, Expr(:call, op, ex.args...)))
+            target = _cpp_update_target!(ctx, ex.args[1])
+            return _cpp_assign!(ctx, target, _cpp_expr(ctx, Expr(:call, op, target, ex.args[2])))
         elseif ex.head === :block
             return _cpp_body!(ctx, ex)
         elseif _cpp_is_broadcast_assignment(ex)

@@ -1,7 +1,7 @@
 module CppLoopSequenceTests
 
-# What a `for` loop over arrays reads while its body changes them, in both C++
-# runtimes. Julia's loop runs over the arrays it started with: it sees each write
+# What a `for` loop over arrays reads while its body changes them, and how often
+# `a[f(s)] += v` evaluates its index, in both C++ runtimes. Julia's loop runs over the arrays it started with: it sees each write
 # into them, also through `zip` and `enumerate`, which read their parts as an
 # iteration starts, and it goes on with them where the body assigns their name
 # another array. The exception runtime frees such an array, so its loop reads a
@@ -169,6 +169,25 @@ end
     t + sum(y)
 end
 
+# --- `b[f(s)] += v` evaluates its index once ---
+@traceable function next_slot!(s)
+    s[1] += 1.0
+    Int64(s[1])
+end
+@traceable function updated_effect(x)
+    s, b = zeros(1), zeros(length(x) + 1)
+    for v in x
+        b[next_slot!(s)] += v
+    end
+    sum(b .* (1:length(b))) + 100.0 * s[1]
+end
+@traceable function updated_end(x)
+    b = vcat(x, 100.0)
+    b[min(end, searchsortedfirst(b, 2.5))] += 10.0
+    b[max(1, end - 1)] *= 3.0
+    sum(b .* (1:length(b)))
+end
+
 @kernel k_zip_write(x::V) = begin r = zip_write(x) end
 @kernel k_zip_entry(x::V) = begin r = zip_entry(x) end
 @kernel k_zip_nested(x::V) = begin r = zip_nested(x) end
@@ -183,10 +202,12 @@ end
 @kernel k_assigned_inner(x::V) = begin r = assigned_inner(x) end
 @kernel k_assigned_after(x::V) = begin r = assigned_after(x) end
 @kernel k_assigned_written(x::V) = begin r = assigned_written(x) end
+@kernel k_updated_effect(x::V) = begin r = updated_effect(x) end
+@kernel k_updated_end(x::V) = begin r = updated_end(x) end
 
 const KERNELS = (; k_zip_write, k_zip_entry, k_zip_nested, k_zip_unequal, k_zip_exits, k_enumerate_write,
                  k_enumerate_entry, k_assigned, k_assigned_enumerate, k_assigned_zip, k_assigned_arm,
-                 k_assigned_inner, k_assigned_after)
+                 k_assigned_inner, k_assigned_after, k_updated_effect, k_updated_end)
 const INPUTS = (V[], [3.0], [0.0, 10.0, 20.0], collect(-2.0:8.0))
 
 # A program that runs every kernel at every input and prints the values, so that
