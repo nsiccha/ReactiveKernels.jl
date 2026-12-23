@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.259
+
+- `flatppl_source` translates `rk_try_cholesky_lower` and
+  `rk_try_triangular_solve`, with a vector or matrix on the right-hand side,
+  and `diag`, `L'`, `Matrix`, `LowerTriangular` and `UpperTriangular` of a
+  square matrix. `rk_cholesky_lower` stays refused, because it throws.
+- `(a, b) = f(x)` translates for a call that returns a tuple.
+- If an input is a scalar integer, such as `J` in `u[1:J]`, `flatppl_source`
+  writes its constants into the text and `src.constants` is empty. Before,
+  FlatPPL could not compile such a program if a helper or a scan step read a
+  constant.
+
 ## 0.2.258
 
 - `rk_try_svd(A)` gives the thin singular value decomposition with descending
