@@ -136,6 +136,9 @@ Combining `Int` and `Float64` with `+`, `-`, `*` or `Int / Float64` yields a rea
 Real sums and products keep their order. `min` and `max` take operands
 of one type, `Int` or `Float64`. On equal reals `min` selects the second
 argument and `max` the first, with negative zero below positive zero.
+If `n` is an array size, `min(1, n)` is written as 1 and `max(1, n)` as `n`,
+because no array is empty. The FlatPPL compiler does not accept any other `min`
+or `max` as an array size, such as the end of `x[1:min(2, n)]`.
 `ifelse(class == 2, a, b)` selects by an integer class in a plate.
 Use `div(a,b)` on two `Int` operands.
 It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible

@@ -535,7 +535,10 @@ function call!(ctx, f, args; broadcast=false)
         broadcast && unsupported("broadcast of an inlined operation")
         return source!(ctx, f.f, args, f.source; mod=RK._kernel_endpoint_source_module(f))
     end
-    f isa RK._KernelSource && return source!(ctx, f, args)
+    # A derivative rule keeps the operations of its graph, one of which can be
+    # split, a reduction or a branch. Each has the whole expression as source.
+    f isa Union{RK._KernelSource,RK._KernelSplit,RK._KernelReduction,RK._KernelBranch} &&
+        return source!(ctx, f, args)
     f isa RK.ADDerivativeKernel && unsupported("an $(RK._ad_kernel_constructor(f)) has no FlatPPL " *
         "translation: a FlatPPL module has no automatic differentiation; jax_source translates it")
     if !broadcast
@@ -923,6 +926,8 @@ function extremum!(ctx, f, a, b)
     n = axis((a, b))
     dot = n === nothing ? "" : "."
     if a.element === Int
+        settled = size_extremum(f, a, b)
+        settled === nothing || return settled
         bounds = a.bounds === nothing || b.bounds === nothing ? nothing : f.(a.bounds, b.bounds)
         return defer!(ctx, Term("$f$dot($a, $b)", Int, n, bounds), f, (a, b))
     end
@@ -932,6 +937,17 @@ function extremum!(ctx, f, a, b)
         "ifelse(atan2(a - b, -1.0) < 0.0, $negative, $other), a - b)"
     end
     Term("$name$dot($a, $b)", Float64, n)
+end
+
+# No array is empty, so its size is at least one for every binding. This settles
+# min(1, n) and max(1, n), and leaves an array of that size a fixed shape.
+function size_extremum(f, a, b)
+    for (k, n) in ((a, b), (b, a))
+        bound = k.n === nothing ? tryparse(Int, k.code) : nothing
+        bound !== nothing && bound <= 1 && n.n === nothing &&
+            startswith(n.code, r"lengthof\(|sizeof\(") && return f === min ? k : n
+    end
+    nothing
 end
 
 # A mapped column supplies one scalar per plate cell. A whole array cannot

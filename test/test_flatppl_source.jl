@@ -3983,4 +3983,62 @@ end
     @test length(emit(all_entries, (; d.u); want=:out).constants) == 2
 end
 
+@kernel interval(lo::Real, hi::Real, u::Float64) = out = RK.rk_affine_logistic(lo, hi, u)
+@kernel interval_dotted(lo::Vector{Float64}, u::Vector{Float64}) =
+    out = sum(RK.rk_affine_logistic.(lo, 1.5, u))
+@kernel interval_cells(lo::Float64, u::Vector{Float64}) = begin
+    y = plate(u) do v
+        RK.rk_affine_logistic(lo, 1.5, v)
+    end
+    out = sum(y)
+end
+@kernel weighted_graph(u::Float64) = begin
+    y::Float64 = sum(u * k for k in 1:3; init=0.0)
+    dy::Float64 = 6.0
+    return y, dy
+end
+const weighted = scalar_derivative_rule(weighted_graph; primal=:y, partials=(u=:dy,), name=:weighted)
+@kernel weighted_call(u::Float64) = out = weighted(u)
+@kernel weighted_dotted(u::Vector{Float64}) = out = sum(weighted.(u))
+
+@testset "A derivative rule with a split or summed operation" begin
+    u = [0.3, -0.2, 0.5]
+    for (k, d) in ((interval, (lo=-1.0, hi=1.5, u=0.3)), (interval, (lo=0, hi=2, u=-40.0)),
+                   (interval_dotted, (lo=[-1.0, 0.0, 1.0], u)), (interval_cells, (lo=-1.0, u)),
+                   (weighted_call, (; u=0.3)), (weighted_dotted, (; u)))
+        @test evaluate(emit(k, d; want=:out), d) ≈ native(k, d; want=:out)
+    end
+end
+
+@kernel ordered_values(u::Vector{Float64}) = begin
+    n = length(u)
+    out = cumsum(vcat(view(u, 1:min(1, n)), exp.(view(u, 2:n))))
+end
+@kernel leading(u::Vector{Float64}) = out = sum(view(u, 1:min(length(u), 1)))
+@kernel whole(u::Vector{Float64}) = out = sum(view(u, 1:max(1, length(u))))
+@kernel leading_row(A::Matrix{Float64}) = out = sum(A[1:min(1, size(A, 1)), 1])
+@kernel leading_two(u::Vector{Float64}) = out = sum(view(u, 1:min(2, length(u))))
+@kernel leading_some(u::Vector{Float64}, m::Int) = out = sum(view(u, 1:min(m, length(u))))
+
+@testset "An array has at least one entry, so min(1, n) is a fixed size" begin
+    # FlatPPL cannot compile an array whose size is a min or a max.
+    for (k, inputs) in ((ordered_values, [(; u=[0.3, -0.2, 0.5]), (; u=ones(7))]),
+                        (leading, [(; u=[0.3, -0.2]), (; u=[2.0])]),
+                        (whole, [(; u=[0.3, -0.2]), (; u=[2.0])]),
+                        (leading_row, [(; A=[1.0 2.0; 3.0 4.0]), (; A=[5.0 6.0])]))
+        texts = map(d -> emit(k, d; want=:out), inputs)
+        @test allequal(src.text for src in texts)
+        @test !occursin(r"min|max", first(texts).text)
+        for (src, d) in zip(texts, inputs)
+            @test evaluate(src, d) ≈ native(k, d; want=:out)
+        end
+    end
+    # The length decides these, so the text keeps the calculation.
+    for (k, d) in ((leading_two, (; u=[0.3, -0.2, 0.5])), (leading_some, (u=[0.3, -0.2, 0.5], m=1)))
+        src = emit(k, d; want=:out)
+        @test occursin("min(", src.text)
+        @test evaluate(src, d) ≈ native(k, d; want=:out)
+    end
+end
+
 end
