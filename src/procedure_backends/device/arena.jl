@@ -276,7 +276,7 @@ function _entry_code(@nospecialize(T), code, index = :index)
     T <: Broadcast.Broadcasted || T <: Applied ?
         Expr(:call, :($code.f), (_entry_code(A, :($code.args[$k]), index) for (k, A) in enumerate(fieldtypes(fieldtype(T, :args))))...) :
     T <: Unstored && fieldtype(T, :source) <: Applied ?
-        (own = gensym(:index); Expr(:let, :($own = _clipped($code.dims, $index)), _entry_code(fieldtype(T, :source), :($code.source), own))) :
+        (own = Symbol(index, :_); Expr(:let, :($own = _clipped($code.dims, $index)), _entry_code(fieldtype(T, :source), :($code.source), own))) :
     T <: Held ? :($code.value) : :(_entry($code, $index))
 end
 

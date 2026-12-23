@@ -45,9 +45,13 @@ struct DeviceTarget{F,G} <: JuliaStatements
     fail::G
     # The identifiers whose arrays are always the slot's own (`_own_names`).
     own::Set{Symbol}
+    # The loops entered so far. The names made here are counted, so that a method
+    # printed twice is one function to Julia and compiles once. They begin with
+    # `_`, as no identifier of a method's own name does (`spelling`).
+    loops::Base.RefValue{Int}
 end
 DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results, :inputs],
-    (site, number) -> Expr(:return, number), Set{Symbol}())
+    (site, number) -> Expr(:return, number), Set{Symbol}(), Ref(0))
 
 _holds_array(@nospecialize(T)) = !isbitstype(T)
 # Inlined where it is called: a call that stays a call passes every array through
@@ -99,7 +103,7 @@ function assign_all!(t::DeviceTarget, out, destinations, call, types)
     _checked!(push!(out, Expr(:(=), Expr(:tuple, destinations...), code)), call)
 end
 
-enter_loop!(t::DeviceTarget, out) = (name = gensym(:mark);
+enter_loop!(t::DeviceTarget, out) = (name = Symbol("_mark", t.loops[] += 1);
     push!(out, Expr(:(=), name, Expr(:call, _own(:mark), :arena))); name)
 function end_pass!(::DeviceTarget, out, entered, kept)
     any(_takes_storage, out) || return
@@ -144,7 +148,7 @@ function device_function(p::Procedure)
     append!(body, w.body)
     # What is kept in the arena is written last: a result can still be in the
     # place of another one, and `ready_result!` has moved it out of the way.
-    ready = [gensym(n) for n in p.outputs]
+    ready = [Symbol("_result", k) for k in eachindex(p.outputs)]
     call(f, k, x) = Expr(:call, _own(f), :arena, Expr(:ref, :results, k), x)
     append!(body, (Expr(:(=), ready[k], call(:ready_result!, k, w.names[n])) for (k, n) in enumerate(p.outputs)))
     push!(body, _leave(nothing))

@@ -225,6 +225,15 @@ end
     @test_throws ProcedureError prepare_device(p, slots; storage = storage_needed(p, x[:, 1], y[:, 1], t[:, :, 1], 2, 0.5, (pairs[1][:, 1], 7)), keep = (; other = 1.0))
 end
 
+# Julia compiles a method once, however often it is prepared.
+@testset "a method printed twice is one function" begin
+    for case in PROCEDURE_CASES
+        p = case.procedure
+        @test device_function(p) == device_function(p)
+        @test typeof(D.compiled(device_function(p))) === typeof(D.compiled(device_function(p)))
+    end
+end
+
 @testset "giving storage back" begin
     numbers = zeros(Int, 16)
     arena = D.Arena((zeros(60), zeros(Int, 20), zeros(Bool, 4)), D.OwnCounters{false}(pointer(numbers), 4), 1, 1)

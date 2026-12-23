@@ -57,7 +57,9 @@ function _plain_clauses(ex)
     entry, clauses... = ex.args[end].args
     for (k, clause) in enumerate(clauses)
         Meta.isexpr(clause.args[1], :tuple) || continue
-        whole = gensym(:entry)
+        # Counted, so that a kernel's code is the same each time. A comprehension
+        # inside this one may take the name again: `names` are read before it.
+        whole = Symbol("#entry", k)
         names = _entry_names!(Expr[], clause.args[1], whole)
         names === nothing && continue
         entry = Expr(:let, Expr(:block, names...), Expr(:block, entry))
