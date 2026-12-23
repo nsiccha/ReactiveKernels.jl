@@ -14,9 +14,10 @@ after another. It reads only what `Procedures` exports.
 module ProceduresJAX
 
 using ..Procedures
+import ..Procedures: first_blanks, waiting_phases
 import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _unique, _zip
 
-export jax_function, jax_prelude, jax_static
+export jax_function, jax_prelude, jax_static, jax_driver
 
 const TAB = "    "
 const CALLEES, CARRIED, STATE, PASS = "callees", "carried", "state", "iteration"
@@ -92,8 +93,9 @@ const PRELUDE_HELPERS = """
 
     def _check_traced(valid, message, site):
         \"\"\"A check carried to where the function runs. `checkify.checkify`
-        reports its failure, numbered `site`; without it nothing does.\"\"\"
-        checkify.debug_check(valid, message.replace("{", "{{").replace("}", "}}"), site=jnp.int32(site))
+        reports its failure, numbered `site`; without it nothing does. A run that is
+        not compiled gives a NumPy truth value, which `checkify` does not take.\"\"\"
+        checkify.debug_check(jnp.asarray(valid), message.replace("{", "{{").replace("}", "}}"), site=jnp.int32(site))
 
 
     def _check(valid, message, site):
@@ -828,5 +830,7 @@ function printed_function(p::Procedure; name = p.name, static = nothing, bound =
     _emit(out, TAB, "return ", w.returns_error ? w.error * ", " * _packed(results) : _listed(results), renamed)
     join(out, "\n") * "\n", _ids(w, p.inputs), w.returns_error
 end
+
+include("driver.jl")
 
 end

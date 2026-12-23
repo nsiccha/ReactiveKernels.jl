@@ -483,6 +483,7 @@ const _MATRIX_CORE_TESTS = (
     "test_procedure_cpp.jl",
     "test_procedure_jax.jl",
     "test_procedure_jax_source.jl",
+    "test_procedure_drivers.jl",
     "test_procedure_device.jl",
     "test_procedure_device_kernels.jl",
     "test_procedure_single.jl",
