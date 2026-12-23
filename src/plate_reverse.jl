@@ -1520,7 +1520,8 @@ function _pr_split_partial(fc::_PRFactored, p, toplevel::Bool)
     num[], inv, vars
 end
 
-_pr_coef_key(num, inv) = (num, _pr_sorted_strings(inv))
+# A key of a `Dict{Any}`: compared at run time (`_untyped`).
+_pr_coef_key(num, inv) = _untyped((num, _pr_sorted_strings(inv)))
 _pr_sorted_strings(inv) = sort!(String[string(x)::String for x in inv::Vector{Any}])
 
 # The coefficient `num · ∏ inv` as an atom, computed once above the loop.
@@ -1559,7 +1560,7 @@ function _pr_normalize!(out, fc::_PRFactored, terms::Vector{_PRTerm})
     groups = Dict{Any,Vector{_PRTerm}}()
     order = Any[]
     for t in terms
-        k = _pr_sorted_strings(t.inv)
+        k = _untyped(_pr_sorted_strings(t.inv))
         haskey(groups, k) || push!(order, k)
         push!(get!(groups, k, _PRTerm[]), t)
     end

@@ -3982,13 +3982,14 @@ _native_function_replacement(fn) =
     fn === Base.:* ? :_native_mul : nothing
 function _native_callee_replacement(callee, mod)
     if callee isa GlobalRef
-        return _native_function_replacement(_kernel_global_binding(callee.mod, callee.name))
+        return _runtime_call(_native_function_replacement,
+                             _kernel_global_binding(callee.mod, callee.name))
     end
     # Only a resolved binding is rewritten: a module that does not bind the
     # name, or source lowered without a module, keeps the call as written.
     mod isa Module || return nothing
     fn = _kernel_resolve_binding(mod, callee)
-    fn === nothing ? nothing : _native_function_replacement(fn)
+    fn === nothing ? nothing : _runtime_call(_native_function_replacement, fn)
 end
 
 # Whether `head` assigns: `=` and every updating form such as `+=` or `.=`.

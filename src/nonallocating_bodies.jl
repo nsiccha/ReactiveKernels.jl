@@ -631,7 +631,7 @@ function _body_call_keeps(callee, types)
             types[2:end]) && return false
         return true
     end
-    root = Base.moduleroot(f isa Union{Function,Type} ? parentmodule(f) : parentmodule(typeof(f)))
+    root = Base.moduleroot(f isa Union{Function,Type} ? _parentmodule(f) : parentmodule(typeof(f)))
     if any(==(root), (Base, Core, @__MODULE__, LinearAlgebra, LogExpFunctions))
         mutating = f isa Function && endswith(String(_nameof(f)), "!")
         return mutating && !all(_nonalloc_holds_no_references, types)

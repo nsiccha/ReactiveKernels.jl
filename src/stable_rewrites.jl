@@ -1694,11 +1694,16 @@ end
 # written, where an operation on a value every row shares already runs once.
 function _rw_rule_shared_part(ex::Expr, outer::_RwView, ctx, env)
     ctx.parts && !outer.broadcast || return nothing
-    form = _rk_shared_part(outer.f)
-    length(outer.args) == form.arity && length(ex.args) == form.arity + 1 || return nothing
+    form = _runtime_call(_rk_shared_part, outer.f)
+    arity = form.arity::Int
+    length(outer.args) == arity && length(ex.args) == arity + 1 || return nothing
     reference = _rw_callable_ref(form.part)
     reference === nothing && return nothing
-    name = _rw_loop_part(ctx, env, reference, Any[outer.args[i] for i in form.positions])
+    shared = Any[]
+    for i in form.positions
+        push!(shared, outer.args[i::Int])
+    end
+    name = _rw_loop_part(ctx, env, reference, shared)
     name === nothing && return nothing
     Expr(:call, ex.args..., name)
 end
@@ -1728,7 +1733,8 @@ function _rw_rules(ex::Expr, ctx::_RwContext, env)
     g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
     _runtime_call(_rk_log_abs_form, g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
-    _rk_shared_part(g) === nothing || return _rw_rule_shared_part(ex, outer, ctx, env)
+    _runtime_call(_rk_shared_part, g) === nothing ||
+        return _rw_rule_shared_part(ex, outer, ctx, env)
     nothing
 end
 
@@ -1744,8 +1750,8 @@ function _rw_table_rules(ex::Expr, ctx::_RwContext, env)
     # An exact bare call keeps the function itself in the table: the same
     # entry is called with its shared part.
     recipe = ctx.recipes[slot]
-    recipe isa Recipe && recipe.op === view.f && _rk_shared_part(view.f) !== nothing ||
-        return nothing
+    recipe isa Recipe && recipe.op === view.f &&
+        _runtime_call(_rk_shared_part, view.f) !== nothing || return nothing
     _rw_rule_shared_part(ex, view, ctx, env)
 end
 function _rw_resolve_view_rule(outer::_RwView, ctx, env)

@@ -1662,8 +1662,8 @@ function _cell_checked_form(r::Recipe, native, params, mod)
     reference = GlobalRef(parentmodule(validator), nameof(validator))
     isdefined(reference.mod, reference.name) &&
         getglobal(reference.mod, reference.name) === validator || return nothing
-    arguments = native.args[2:end]
-    length(arguments) >= k && all(a -> a isa Symbol && a in params, arguments) ||
+    arguments = (native.args::Vector{Any})[2:end]
+    length(arguments) >= k && _all_of(a -> _symbol_in(a, params), arguments) ||
         return nothing
     slots = Int[findfirst(p -> p === a, params) for a in arguments]
     alias = slots[k]
