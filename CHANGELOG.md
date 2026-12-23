@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.268
+## 0.2.269
 
 - `jax_source`: `floor`, `ceil`, `round` and `trunc` to an integer type raise
   an `InexactError` where the rounded value does not fit the type, as in Julia
@@ -30,6 +30,8 @@ are recorded in the git history only.
   9223372036854775807. In a `Float32` module without JAX's 64-bit mode, a value
   beyond 32 bits raises too. Rounding an integer keeps every digit; it went
   through a float before.
+- `jax_source`: a broadcast over the type, `floor.(Int, x)`, translates. The
+  module it gave before was not valid Python.
 - `jax_source`: a loop whose two bounds are run-time integers of different
   widths runs. With JAX's 64-bit mode on, a caller's int32 value beside an
   int64 bound stopped with a `TypeError` from `fori_loop`.

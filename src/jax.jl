@@ -10449,6 +10449,11 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     # while tracing, as `nlags - 1` does.
     !isempty(args) && all(a -> a.T isa Type && a.T <: Number, args) &&
         return _jax_call(ctx, f, args)
+    # `floor.(Int, x)`: the rule of `floor(Int, x)` takes an array's entries too.
+    if f in (trunc, floor, ceil, round) && length(args) == 2
+        T = _jax_type_of_value(args[1])
+        T isa Type && T <: Integer && return _jax_function_call(ctx, f, args)
+    end
     single_row = _jax_only_adjoint_vectors(args)
     single_row && (args = _jax_row_matrices(args))
     # A packed row computes each element only when a consumer visits it.
