@@ -3841,7 +3841,15 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
                lo.static && hi.static ? _jax_nonempty(lo.code, hi.code) : true
     init = _jax_initial_carry(ctx, initial, nonempty)
     result = _jax_fresh(ctx, :loop_carry)
-    args = join((lo.code, _jax_plus_one(hi), fname, init), ", ")
+    # `fori_loop` takes bounds of one integer type, as Julia's range has one. A
+    # caller's int32 for an `Int` input would differ from a bound computed as int64.
+    first_step, stop = lo.code, _jax_plus_one(hi)
+    if !lo.static && !hi.static && lo.T isa Type && hi.T isa Type && lo.T <: Integer && hi.T <: Integer
+        T = promote_type(lo.T, hi.T)
+        first_step = _jax_limited_integer(ctx, lo, T)
+        stop = _jax_limited_integer(ctx, _PyVal(stop, hi.T), T)
+    end
+    args = join((first_step, stop, fname, init), ", ")
     call = if exact
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         slot = running === nothing ? "" : ", " * string(_jax_running_slot(carried, running))
@@ -5176,7 +5184,9 @@ function _jax_call_positional(ctx::_JaxContext, check::_AuthoredCallCheck, args:
     _PyVal("None", Nothing, true)
 end
 
-function _jax_declared_conversion(ctx, T, x::_PyVal)
+# `whole` states that `x` holds whole numbers, NaN or infinities: a rounded float
+# needs only the range check, which NaN and the infinities fail too.
+function _jax_declared_conversion(ctx, T, x::_PyVal; whole::Bool = false)
     if x.T isa _JaxCellRows && T <: AbstractVector
         read(at) = _jax_declared_conversion(ctx, eltype(T), x.T.read(at))
         return _PyVal("", _JaxCellRows(x.T.shape, read))
@@ -5234,8 +5244,9 @@ function _jax_declared_conversion(ctx, T, x::_PyVal)
             lower = wide ? "float(" * _jax_integer_limit(E, :min) * ")" : repr(Float64(typemin(E)))
             upper = wide ? "(" * _jax_integer_limit(E, :max) * " + 1.0)" :
                 repr(Float64(big(typemax(E)) + 1))
-            "jnp.isfinite(" * value * ") & (jnp.trunc(" * value * ") == " * value *
-            ") & (" * value * " >= " * lower * ") & (" * value * " < " * upper * ")"
+            in_range = "(" * value * " >= " * lower * ") & (" * value * " < " * upper * ")"
+            whole ? in_range : "jnp.isfinite(" * value * ") & (jnp.trunc(" * value * ") == " *
+                               value * ") & " * in_range
         end
         mask = _jax_padded_mask(x)
         mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
@@ -9130,7 +9141,9 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(rem), args::Vector{_PyVal
     _jax_result(rem, args, code)
 end
 
-# Rounding to an integer type, `floor(Int, x)`.
+# Rounding to an integer type, `floor(Int, x)`: Julia rounds, then converts, and
+# raises an `InexactError` for a value the type does not hold. An integer is
+# converted as it is, since a float does not hold every `Int64`.
 for (f, name) in ((trunc, "jnp.trunc"), (floor, "jnp.floor"), (ceil, "jnp.ceil"),
                   (round, "jnp.round"))
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
@@ -9138,9 +9151,13 @@ for (f, name) in ((trunc, "jnp.trunc"), (floor, "jnp.floor"), (ceil, "jnp.ceil")
         T isa Type && T <: Integer ||
             return _jax_traceable_or_lowered(ctx, $f, args)
         x = args[2]
-        _PyVal("jnp.asarray(" * $name * "(" * x.code * "), dtype=" * _jax_dtype(T) * ")",
-               _jax_is_array(x.T) ? Array{T,ndims(x.T)} : T, false, x.extent, "",
-               _jax_padded_like(x))
+        result = _jax_is_array(x.T) ? Array{T,ndims(x.T)} : T
+        E = _jax_is_array(x.T) ? eltype(x.T) : x.T
+        E isa Type && E <: Integer && return _jax_declared_conversion(ctx, result, x)
+        E isa Type && E <: AbstractFloat || (E = Float64)
+        rounded = _jax_bind!(ctx, :rounded, _PyVal($name * "(" * x.code * ")",
+            _jax_is_array(x.T) ? Array{E,ndims(x.T)} : E, false, x.extent, "", _jax_padded_like(x)))
+        _jax_declared_conversion(ctx, result, rounded; whole = true)
     end
 end
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeassert), args::Vector{_PyVal}) = args[1]
