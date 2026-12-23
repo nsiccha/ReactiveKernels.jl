@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.272
+
+- `jax_source` writes a broadcast of `zero`, `one`, `oneunit`, `inv`, `float`,
+  `iszero`, `isone`, `deg2rad` or `rad2deg` as one array expression: `zero.(x)`
+  is `jnp.zeros_like(x)`, as `zero(x)` is. Before, the module got a second
+  function and the call was `jnp.vectorize(_zero)(x)`. `prepare_data` and the
+  `:chains` plate layout do the same. The values are unchanged.
+
 ## 0.2.271
 
 - The gradient of a `prepare_nonallocating` kernel no longer allocates for a
