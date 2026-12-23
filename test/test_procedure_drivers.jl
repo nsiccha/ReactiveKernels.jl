@@ -144,7 +144,7 @@ def check(got, want):
         """
         # Uncompiled entries say `False`, compilations `True`; an entry that runs compiled says nothing.
         # The first run compiles once, and none does that knows the sizes.
-        lines = split(run_python(source.text[findfirst("def _kernel_1", source.text)[1]:end], "\n\n", driver, "\n\n", PYTHON_RUNS, "\n\n", text), "\n")
+        lines = split(run_python(source.text, "\n\n", driver, "\n\n", PYTHON_RUNS, "\n\n", text), "\n")
         @test count("True", join(lines)) == 1 && all(isempty, lines[8:9])
     else
         @test_skip "no Python with JAX"
