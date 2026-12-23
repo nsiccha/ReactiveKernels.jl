@@ -109,7 +109,7 @@ In JAX such a loop is one `jax.vmap`, and every array is written once after it, 
 found = run_together(moving(false))
 twice = ([1.0 2.0 3.0], [1.0 1.0 1.0], [3, 1, 3], [true, true, true], 3, 0.5)
 @assert interpret(found, twice...) == interpret(moving(false), twice...)
-@assert isempty(loops_in_order(found))
+@assert isempty(loops_in_order(moving(false)))
 interpret(found, twice...)
 ```
 
