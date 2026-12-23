@@ -14,7 +14,7 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
-import .._canonical_locals, .._displaces
+import .._canonical_locals, .._displaces, .._quantile_between, .._quantile_types
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
 
@@ -23,6 +23,8 @@ export device_function, device_callees, run_slot!, prepare_device, storage_neede
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
 include("arena.jl")
+include("products.jl")
+include("order.jl")
 
 _own(name::Symbol) = GlobalRef(@__MODULE__, name)
 

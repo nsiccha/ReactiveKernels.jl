@@ -52,14 +52,16 @@ _nothing_in(b::AbstractVector) = similar(b, 0)
 @inline _flat(i::Int, ::Int, ::OneSlot) = i
 const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
 
-const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY = -1, -2, -3, -4
+# -5 to -7 belong to `mapped.jl`.
+const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY, UNORDERED = -1, -2, -3, -4, -8
 
 """
     status(arena::Arena) -> Int
 
 0, or what went wrong first in an array operation of this slot: -1 when the
 storage ran out, -2 for an index out of range, -3 for shapes that do not fit
-together, -4 for a reduction of nothing that has no value.
+together, -4 for a reduction of nothing that has no value, -8 for a quantile of
+entries of which one is NaN.
 """
 function status end
 
