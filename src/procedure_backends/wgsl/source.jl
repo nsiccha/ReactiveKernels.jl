@@ -313,9 +313,9 @@ async function run(runner, work) {
   const out = { failures: new Int32Array(items) };
   const results = asked.map((p) => [p, new ARRAYS[p.type](length[p.id] * items)]);
   // The first items show how long they take, unless a run like this one has shown it.
-  if (runner.pace.like !== like) runner.pace = { like, wish: FIRST, known: 0, since: 0 };
-  else begin(runner.pace, items);
-  const { pace } = runner;
+  if (runner.pace.like !== like) runner.pace = { like, start: FIRST, once: 0, since: 0 };
+  const { pace } = runner, portions = [];
+  pace.wish = pace.start;
   let reading;
   try {
     // Two buffers to read from take turns, and the larger one comes first.
@@ -327,6 +327,7 @@ async function run(runner, work) {
       // The time without that for new buffers, and at least a quarter of the whole.
       const end = performance.now(), took = Math.max(end - (await begun), (end - start) / 4, 0.5);
       learn(pace, now, took, milliseconds, now < wish);
+      portions.push(pace.last);
       // The results of a portion are read while the next one runs.
       await check(runner, now, reading);
       reading = read;
@@ -334,6 +335,7 @@ async function run(runner, work) {
     }
     await check(runner, items, reading);
   } finally {
+    if (portions.length > 0) begin(pace, portions, milliseconds);
     await reading;
   }
   for (const [p, array] of results) place(out, p.key, array);
@@ -342,42 +344,59 @@ async function run(runner, work) {
 
 // How many items a portion has. It may not take so long that the browser stops it,
 // or that the display stands still. `wish` is the size of the next portion, `last`
-// and `other` are two portions of clearly different sizes with their times, `since`
-// counts the portions since then, and `known` is the largest one that went well.
+// and `other` are the last two of clearly different sizes with their times, and
+// `since` counts the portions since then.
+const apart = (a, b) => a && b && Math.max(a.now, b.now) >= 1.5 * Math.min(a.now, b.now);
 function learn(pace, now, took, milliseconds, short) {
-  const apart = (p) => p && Math.max(p.now, now) >= 1.5 * Math.min(p.now, now);
-  if (apart(pace.last)) [pace.other, pace.since] = [pace.last, 0];
-  pace.last = { now, took };
+  const last = { now, took };
+  if (apart(pace.last, last)) [pace.other, pace.since] = [pace.last, 0];
+  pace.last = last;
   pace.since += 1;
-  // What was true of other items may have changed: look again after 8, 16, 32, … .
-  const again = pace.since >= 8 && Number.isInteger(Math.log2(pace.since));
-  const { wish, flat = false } = following(pace.last, !again && apart(pace.other) ? pace.other : undefined, milliseconds);
-  const well = took <= milliseconds;
-  pace.known = well || flat ? Math.max(pace.known, now) : pace.known < now ? pace.known : 0;
-  pace.flat = flat;
-  // A portion that was shorter than wished, because no more items were left or
-  // fitted, says nothing against the wish if it went well.
-  pace.wish = short && well ? Math.max(pace.wish, wish) : wish;
+  // What was true of other items may have changed: look again after eight portions.
+  const next = following(last, apart(pace.other, last) ? pace.other : undefined, pace.since >= 8, milliseconds);
+  // A portion shorter than wished, because no more items were left or fitted, says
+  // little against the wish if it went well.
+  pace.wish = short && took <= milliseconds ? Math.max(next, Math.min(pace.wish, 5 * milliseconds / took * now)) : next;
 }
-function following(last, other, milliseconds) {
+function following(last, other, again, milliseconds) {
   // `k` times the items take at most `k` times as long, if they are alike.
   const safe = Math.min(milliseconds / last.took, 8) * last.now;
-  if (last.took < milliseconds / 2) return { wish: safe };
+  if (last.took < milliseconds / 2) return safe;
   // Where one item alone takes that long, few items take as long as many, and small
   // portions only waste time. A portion of another size shows whether it is so.
-  if (!other) return { wish: last.now > GROUP ? Math.min(safe, last.now / 2) : 2 * last.took <= LONGEST ? 2 * last.now : last.now };
-  const [few, many] = last.now < other.now ? [last, other] : [other, last];
-  const each = Math.max(0, (many.took - few.took) / (many.now - few.now)), once = many.took - each * many.now;
-  if (2 * once <= few.took || many.took < 0.7 * few.took) return { wish: safe };
-  // Then a portion may take twice as long as one item. The items of the two may differ,
-  // so the next one has at most twice as many as the last.
-  const limit = Math.max(milliseconds, Math.min(2 * once, LONGEST));
-  return { wish: Math.min(2 * last.now, limit > once ? (limit - once) / each : many.now), flat: true };
+  if (!other || again) {
+    if (last.now > GROUP) return Math.min(safe, last.now / 2);
+    if (!other || 2 * last.took <= LONGEST) return 2 * last.now;
+  }
+  const { few, many, each, once } = parts(last, other);
+  if (2 * once <= few.took || many.took < 0.7 * few.took) return safe;
+  // The items of the two may differ, so the next one has at most twice as many as the last.
+  return Math.min(2 * last.now, (longest(once, milliseconds) - once) / each);
 }
-// A later run can take longer than those before it, for other inputs. It starts with a
-// size that went well if all its items fit, or if fewer would take as long.
-function begin(pace, items) {
-  pace.wish = pace.flat || pace.known >= items ? Math.ceil(pace.known / GROUP) * GROUP : pace.wish / 5;
+// The time that two portions share, however many items they have, and that of each item.
+function parts(a, b) {
+  const [few, many] = a.now < b.now ? [a, b] : [b, a], each = Math.max(0, (many.took - few.took) / (many.now - few.now));
+  return { few, many, each, once: Math.max(0, many.took - each * many.now) };
+}
+// How long a portion may take where one item alone takes `once`.
+const longest = (once, milliseconds) => Math.max(milliseconds, Math.min(2 * once, LONGEST), 1.1 * once);
+// The next run like this one starts with as many items as the first portions of this
+// one show to be right: together they take as long as each did, less what they share.
+function begin(pace, portions, milliseconds) {
+  const shared = portions.slice(1).flatMap((p, k) => apart(portions[k], p) ? [parts(portions[k], p).once] : []).sort((a, b) => a - b);
+  if (shared.length > 0) pace.once = shared[Math.floor(shared.length / 2)];
+  const limit = longest(pace.once, milliseconds);
+  let items = 0, took = 0;
+  for (const p of portions) {
+    const more = items ? Math.max(0, p.took - pace.once) : p.took;
+    if (took + more > limit) {
+      pace.start = items + p.now * (limit - took) / more;
+      return;
+    }
+    items += p.now;
+    took += more;
+  }
+  pace.start = items * Math.min(limit / took, 8);
 }
 
 // Throws when a run must not start or go on. One that is complete counts.

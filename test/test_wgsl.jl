@@ -266,9 +266,15 @@ end
             did("portions of a slow kernel", "submits");
             const second = await one.run({ items: many, inputs: wide, results: ["top"] });
             did("and of its next run", "submits");
-            say("a slow kernel", [first, second].every((r) => r.top.every((x, i) => x === want.top[i % items])));
+            // A run of a few items says little about how long many take.
+            await one.run({ items: 40, inputs: { ...wide, ka: wide.ka.slice(0, 40), ke: wide.ke.slice(0, 40) }, results: ["top"] });
+            did("before", "none");
+            const third = await one.run({ items: many, inputs: wide, results: ["top"] });
+            did("and of one after a small run", "submits");
+            say("a slow kernel", [first, second, third].every((r) => r.top.every((x, i) => x === want.top[i % items])));
 
-            const stop = new AbortController(), old = error(() => runner.run({ items, inputs: { v: 10 }, milliseconds: 0, signal: stop.signal }));
+            // The first run with these `milliseconds`, which has a portion of 512 items and more.
+            const stop = new AbortController(), old = error(() => runner.run({ items, inputs: { v: 10 }, milliseconds: 0.001, signal: stop.signal }));
             const newer = runner.run({ items, inputs: { v: 20 } });
             const complete = async () => { const late = new AbortController(), r = runner.run({ ...long, inputs: { v: 10 }, signal: late.signal }); await undefined; late.abort(); return r; };
             stop.abort();
@@ -314,6 +320,7 @@ end
         # Two submissions a portion. With 64 items in each there would be 438.
         @test parse(Int, got["portions of a slow kernel"]) <= 24
         @test parse(Int, got["and of its next run"]) <= 12
+        @test parse(Int, got["and of one after a small run"]) <= 30
         @test got["stopped"] == got["stopped before"] == "AbortError"
         @test got["no such input"] == "Error: there is no input \"kb\""
         @test got["no such result"] == "Error: there is no result \"tops\": there are \"y\", \"top\""
