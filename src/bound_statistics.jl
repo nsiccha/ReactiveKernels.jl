@@ -626,11 +626,12 @@ end
 # The same expression evaluates a bound design column and reads a literal row.
 _ls_coefficient_expr(x::Real) = x
 function _ls_coefficient_expr(x::Tuple)
-    op, args... = x
+    # `op, args... = x` collects the rest through `ntuple`.
+    op, args = first(x), Base.tail(x)
     op === :data && return :(_ls_at(data[$(only(args))], i))
     op === :live_product && return Expr(:call, GlobalRef(@__MODULE__, :_ls_bound_product),
-        map(_ls_coefficient_expr, args)...)
-    Expr(:call, GlobalRef(Base, op), map(_ls_coefficient_expr, args)...)
+        _tuple(_ls_coefficient_expr(arg) for arg in args)...)
+    Expr(:call, GlobalRef(Base, op), _tuple(_ls_coefficient_expr(arg) for arg in args)...)
 end
 _ls_coefficient_expr(c, x) = c == 1 ? x : :($(_ls_coefficient_expr(c)) * $x)
 _ls_live_expr(slot::Int) = :(live[$slot])
@@ -895,7 +896,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
         end)
     end
     columns = Symbol[Symbol(:column_, k) for k in eachindex(terms)]
-    for ((c, _, m), column) in zip(terms, columns)
+    for ((c, _, m), column) in _zip(terms, columns)
         push!(body, :($column = $(_ls_column_expr(c))), :($column === nothing && return $unusable))
         if m != 0
             push!(body, _ls_has_live_product(c) ?
@@ -905,8 +906,8 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     end
     # Every design is decided before the response or a column is copied, so a
     # design the binding does not read costs nothing that grows with the rows.
-    designs = [:(_ls_design_matrix(data[$m], n) || return $unusable)
-               for m in unique(m for (_, _, m) in terms if m != 0)]
+    designs = Expr[:(_ls_design_matrix(data[$m], n) || return $unusable)
+                   for m in unique(Int[m for (_, _, m) in terms if m != 0])]
     if S == _LS_DIRECT_PRODUCT
         pushfirst!(designs, :(if scales === nothing && !_native_mul_operand(data[1])
             return _ls_bind_product(data[1], response, n)
@@ -915,7 +916,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     result = if _ls_mixed(S)
         gathered = length(grouped) == 1 ? columns[only(grouped)] :
             Expr(:tuple, (columns[j] for j in grouped)...)
-        shared = [v for (i, v) in enumerate(columns) if i ∉ grouped]
+        shared = Symbol[v for (i, v) in enumerate(columns) if i ∉ grouped]
         quote
             _ls_index_data(data[$index], n) || return $unusable
             _ls_statistics_mixed(data[$index], $gathered, hcat($(shared...)), b, scales)
@@ -924,7 +925,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
         quote
             _ls_index_data(data[$index], n) || return $unusable
             _ls_statistics_grouped(data[$index], ($(columns...),), b, scales,
-                $(!all(term -> _ls_product_coefficient(first(term)), terms)))
+                $(!_all_of(term -> _ls_product_coefficient(first(term)), terms)))
         end
     else
         :(_ls_statistics_dense(hcat($(columns...)), b, scales))
@@ -1036,6 +1037,9 @@ _ls_read_owner((id, _)) = id
 struct _LSLinearForm
     terms::Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}
     offsets::Vector{_LSCoefficient}
+    _LSLinearForm(terms, offsets) =
+        new(_field(Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}, terms),
+            _field(Vector{_LSCoefficient}, offsets))
 end
 # A location linear in live values whose terms no binding's blocks hold
 # (`_ls_consistent`): no later sum or multiple of it has usable terms either,
@@ -1497,7 +1501,7 @@ function _ls_outline_products(p, candidates, bound)
     for r in Iterators.reverse(residual)
         length(r.outputs) == 1 && !r.effectful && id(only(r.outputs)) in needed || continue
         union!(needed, (id(v) for v in r.inputs))
-        any(design, r.inputs) || continue
+        _any_of(design, r.inputs) || continue
         parts = _partial_split_parts(r; factors = true)
         parts === nothing && continue
         ports = first(_kernel_split_spec(parts.native))
@@ -1511,7 +1515,7 @@ function _ls_outline_products(p, candidates, bound)
             left !== nothing && design(r.inputs[left]) || continue
             for i in part.kids
                 ex.args[3] === _kernel_split_placeholder(i) || continue
-                any(j -> !(id(r.inputs[j]) in dataonly), nodes[i].own) || continue
+                _any_of(j -> !(id(r.inputs[j]) in dataonly), nodes[i].own) || continue
                 types = (valtype(r.inputs[j]) for j in nodes[i].own)
                 T = _promote_op(parts.native.wholes[i], types...)
                 typeintersect(T, AbstractVector) === Union{} && continue

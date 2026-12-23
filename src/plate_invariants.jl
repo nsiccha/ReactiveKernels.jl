@@ -88,7 +88,7 @@ end
 _plate_shared_region(r::Recipe) = r.op isa _LoweredOnlyOp && !r.effectful &&
     !isempty(r.inputs) && length(r.outputs) == 1 && !_plate_region_effectful(r.op)
 _plate_region_effectful(op::Union{_AuthoredPlateOp,_AuthoredScanOp}) =
-    any(q -> q.effectful || _plate_region_effectful(q.op), op.kernel.plan.recipes)
+    _any_of(q -> q.effectful || _plate_region_effectful(q.op), op.kernel.plan.recipes)
 _plate_region_effectful(op::_AuthoredPlateCellOp) = _plate_region_effectful(op.plate)
 _plate_region_effectful(op) = false
 _plate_recipe_pure(r::Recipe, input_types) = _plate_recipe_pure_nothrow(r, input_types; nothrow = false)

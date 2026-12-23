@@ -121,6 +121,9 @@ struct _PlateBatchStep
     names::Vector{Symbol}
     body::Any
     products::Int
+    _PlateBatchStep(recipe, output, kind, names, body, products) =
+        new(_field(Int, recipe), _field(ValueId, output), _field(Symbol, kind),
+            _field(Vector{Symbol}, names), body, _field(Int, products))
 end
 
 # The batched form of one plate: its cell plan (`inner`, the identity the

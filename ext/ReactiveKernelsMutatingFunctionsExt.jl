@@ -4,6 +4,7 @@ using ReactiveKernels
 # The name the core's body entry (`ReactiveKernels._native_body_call_expr`)
 # emits, for the nested plate driver below.
 using ReactiveKernels: RuntimeGeneratedFunctions
+using ReactiveKernels: @setup_workload, @compile_workload
 import LinearAlgebra
 import MutatingFunctions
 
@@ -1726,6 +1727,27 @@ function ReactiveKernels._bound_prepare_nonallocating(vectorizations,
         have_types, exact_signature = have_types !== nothing, passes)
     ReactiveKernels._check_nonallocating(kernel, have_types)
     kernel
+end
+
+# `prepare_nonallocating` needs this extension, so its code, and the code that
+# builds the program a derivative differentiates, are cached here
+# (precompile.jl). The backend's own preparation is not run.
+@setup_workload begin
+    coefficients, effects, scale = [0.1, 0.2], [0.3, -0.1], 1.5
+    @compile_workload begin
+        spec = ReactiveKernels._kernel_eval_definition(
+            @__MODULE__, ReactiveKernels._PRECOMPILE_REGRESSION)
+        bound = Base.invokelatest(prepare, spec;
+                                  bound = ReactiveKernels._precompile_regression_data())
+        kernel = Base.invokelatest(prepare_nonallocating, bound, coefficients, effects, scale)
+        Base.invokelatest(kernel, coefficients, effects, scale)
+        with_plate_reverse(true) do
+            ReactiveKernels._pr_prepared_call(nothing, true) do
+                ReactiveKernels._ad_call(kernel, (coefficients, effects, scale),
+                                         (:coefficients, :effects))
+            end
+        end
+    end
 end
 
 end # module ReactiveKernelsMutatingFunctionsExt

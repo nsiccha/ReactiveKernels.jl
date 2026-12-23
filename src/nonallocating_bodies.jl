@@ -523,7 +523,6 @@ end
 # sharing memory with it.
 _body_step_operands(::_FillForUpdate{F,N}, operands) where {F,N} = N
 _body_step_operands(::_CopyForUpdate, operands) = 1
-_body_step_operands(::_CollectEntriesStep{E,N}, operands) where {E,N} = N
 _body_step_operands(op, operands) = length(operands)
 
 

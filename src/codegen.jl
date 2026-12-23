@@ -1490,11 +1490,11 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
         push!(body.args, :($argument = $(reader_args[at])))
         arguments = Any[reader_args...]
         arguments[at] = argument
-        element = merge(demand, (; index_position = nothing))
+        element = _runtime_call(merge, demand, (; index_position = nothing))::NamedTuple
         parameter = demand.params[at]
-        window = merge(element, (; scalar = false,
+        window = _runtime_call(merge, element, (; scalar = false,
             lo = Expr(:call, GlobalRef(Base, :first), parameter),
-            hi = Expr(:call, GlobalRef(Base, :last), parameter)))
+            hi = Expr(:call, GlobalRef(Base, :last), parameter)))::NamedTuple
         range_body, element_body = Expr(:block), Expr(:block)
         _lower_authored_scan_slice_native!(range_body, op, callargs, offset,
             window, arguments, lhs, reader_call; type_offset)
@@ -5789,7 +5789,7 @@ end
     # promote_op leaves runtime inference once Julia's tuple-splat limit is hit.
     # An operand inferred as bottom has no axes to type: it comes from the cell
     # of an empty plate, whose element access can only throw.
-    any(j -> !(j in A) && args[j] === Type{Union{}}, 1:N) && return :(Any)
+    _any_of(j -> !(j in A) && args[j] === Type{Union{}}, 1:N) && return :(Any)
     batched = Any[:(getfield(args, $j)) for j in 1:N if !(j in A)]
     shapes = Any[:(_promote_op(axes, $arg)) for arg in batched]
     quote
@@ -6513,7 +6513,7 @@ function _plate_has_sum(ex)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return false
     ex.head === :call && length(ex.args) in (2, 3) &&
         _kernel_split_callee_name(first(ex.args)) === :sum && return true
-    any(_plate_has_sum, ex.args)
+    _any_of(_plate_has_sum, ex.args)
 end
 _plate_sum_candidate(r) = !r.effectful && length(r.outputs) == 1 &&
     (r.op === sum && length(r.inputs) == 1 ||
@@ -6717,7 +6717,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     if cell_slots !== nothing
         emitted = Set(i for (_, indices) in groups for i in indices)
         nested === nothing || union!(emitted, (i for (i, late) in nested.head
-            if late && !any(region -> i in region.indices, nested.regions)))
+            if late && !_any_of(region -> i in region.indices, nested.regions)))
         excluded = Set(canon_id(inner.graph, v.id) for v in inner.have)
         # What a shared call keeps stays in its table for the whole plate, so
         # it keeps its own allocation (`_shared_keyed_values`). What it
@@ -6816,10 +6816,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     last_late = findlast(((roots, indices),) -> is_late_group(roots, indices), groups)
     prologue = last_late !== nothing && late_split.late_prologue && cells && !one &&
         !parallel_cells && cell_slots === nothing && !stores_cells &&
-        all(groups[1:last_late]) do (roots, indices)
+        _all_of(groups[1:last_late]) do (roots, indices)
             (isempty(roots) || _authored_plate_unconditional_group(
                 roots, root_positions, atomic, callvalues)) &&
-            all(indices) do i
+            _all_of(indices) do i
                 op = inner.recipes[i].op
                 !haskey(slices, i) && !(i in sliced_scans) &&
                     slot_of(i) === nothing && sum_form(i) === nothing &&
@@ -6827,7 +6827,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             end
         end
     looped_late(roots, indices) = !prologue && is_late_group(roots, indices)
-    has_scheduled_groups = any(groups) do (roots, indices)
+    has_scheduled_groups = _any_of(groups) do (roots, indices)
         looped_late(roots, indices) ||
             (!isempty(roots) && !_authored_plate_unconditional_group(
                 roots, root_positions, atomic, callvalues))
@@ -6912,7 +6912,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     first_cell = gensym(:plate_head_cell)
     head_locals = copy(locals)
     checks = nested === nothing ? InputCheck[] : nested.checks
-    if !isempty(checks) || !all(last, head)
+    if !isempty(checks) || !_all_of(last, head)
         # Ahead of the invariants too, which the checks precede in the cell.
         entry = Any[:($first_cell = $(GlobalRef(Base, :first))(
             $(GlobalRef(Base, :CartesianIndices))($output_axes)))]
@@ -7059,7 +7059,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         end
         append!(declarations, typed.args)
     end
-    shared(v) = all(get(dependencies, canon_id(inner.graph, v.id), Set{ValueId}())) do root
+    shared(v) = _all_of(get(dependencies, canon_id(inner.graph, v.id), Set{ValueId}())) do root
         root_positions[root] in atomic ||
             valtype(callvalues[root_positions[root]]) <: Number
     end
@@ -7215,7 +7215,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # A cell that fills lane slots carries state from one cell to the next.
     simple_sum = !one && accumulator !== nothing && pointwise_lhs === nothing &&
         total_fold === sum && !has_scheduled_groups && nested === nothing &&
-        isempty(released) && all(r -> !r.effectful, inner.recipes) &&
+        isempty(released) && _all_of(r -> !r.effectful, inner.recipes) &&
         !_plate_has_loop_control(loopbody)
     if simple_sum && sum_forms === nothing
         linear = gensym(:plate_linear)
@@ -7229,7 +7229,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         # with the vector softplus in place, as it would run, and only where
         # it holds a softplus at all.
         vector_cells = isempty(slotted) && isempty(table_entries) && isempty(shares) &&
-            !any(r -> r.op isa _AuthoredScanOp, inner.recipes)
+            !_any_of(r -> r.op isa _AuthoredScanOp, inner.recipes)
         table_function(callee) = (k = _callable_slot(callee);
             k === nothing || !(k in eachindex(runtime_ops)) ? nothing : Some(runtime_ops[k]))
         vector_body = vector_cells ? _vector_softplus_calls(loopbody, table_function) : loopbody
@@ -7296,7 +7296,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         # loop as it is.
         direct_reads = !parallel_cells && nested === nothing && !one &&
             !has_scheduled_groups && isempty(slotted) && isempty(table_entries) &&
-            isempty(shares) && !any(r -> r.op isa _AuthoredScanOp, inner.recipes)
+            isempty(shares) && !_any_of(r -> r.op isa _AuthoredScanOp, inner.recipes)
         if reduction === nothing && !batched && direct_reads
             shared_names = _mentioned_symbols!(Set{Symbol}(), Expr(:block, declarations...))
             for name in (accumulator, pointwise_lhs, total_lhs)
@@ -7404,12 +7404,12 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
                            output_axes, raw_arguments[position]))
     end
     isempty(checks) && return cell_loop
-    direct = Set{Symbol}(raw for (prepared, raw) in mapping if any(a -> a === prepared, prepared_arguments))
+    direct = Set{Symbol}(raw for (prepared, raw) in mapping if _any_of(a -> a === prepared, prepared_arguments))
     # One batched argument: the plate's axes are its own, so broadcasting never
     # extrudes it, and the one loop reads it directly with no check.
     if count(!isnothing, raw_arguments) == 1
         reads = Dict{Symbol,Symbol}(prepared => raw for (prepared, raw) in mapping
-                                    if any(a -> a === prepared, prepared_arguments))
+                                    if _any_of(a -> a === prepared, prepared_arguments))
         return _plate_direct_reads(_substitute_symbols(cell_loop, reads), direct)
     end
     copy || return cell_loop
@@ -8633,7 +8633,7 @@ _declared_buffer_eltype(declared::Bool, r::Recipe) = declared ?
 # Whether no operand of a plate has axes (`plate(Ref(a))`), as its call and the
 # operands' declared types show, so that it returns its only cell.
 _plate_without_axes(op::_AuthoredPlateOp{K,A}, values) where {K,A} =
-    all(i -> i in A || valtype(values[i]) <: Number, eachindex(values))
+    _all_of(i -> i in A || valtype(values[i]) <: Number, eachindex(values))
 
 # An unannotated outer recipe can still have a provably scalar result. RKPPL
 # uses such values for synthesized distribution arguments (`1 - omega`, for
@@ -8650,7 +8650,7 @@ function _plate_inferred_input_types(p::Plan; exemplar_types = nothing,
     target = Set(canon_id(g, v.id) for r in p.recipes
         if r.op isa _AuthoredPlateOp &&
            (infer_ranks ||
-            any(q -> _plate_branch_operation(q.op), r.op.kernel.plan.recipes))
+            _any_of(q -> _plate_branch_operation(q.op), r.op.kernel.plan.recipes))
         for v in r.inputs if infer_ranks || valtype(v) === Any)
     # A region's arms (a statistics region, `_ls_region_exemplar_types`, or a
     # lazy branch's, branch_regions.jl) are lowered from its inputs, which are
@@ -8679,7 +8679,7 @@ function _plate_inferred_input_types(p::Plan; exemplar_types = nothing,
         # analysis as the native type audit. Its semantic fallback call is not
         # the emitted program, and discarding the result type would hide scalar
         # reads from that array (such as a mixture's shared scale aliases).
-        outputs = if recipe.op isa _AuthoredPlateOp && all(_concrete_value_type, inputs)
+        outputs = if recipe.op isa _AuthoredPlateOp && _all_of(_concrete_value_type, inputs)
             T = _checked_recipe_type!(_UninferredValue[], recipe.op, inputs, Symbol[])
             _recipe_output_types(recipe, something(T, Any))
         else
@@ -8748,6 +8748,9 @@ struct _PlateLanes
     lanes::Vector{Pair{Symbol,Type}}
     types::Dict{ValueId,Any}
     graph::Graph
+    _PlateLanes(lanes, types, graph) =
+        new(_field(Vector{Pair{Symbol,Type}}, lanes), _field(Dict{ValueId,Any}, types),
+            _field(Graph, graph))
 end
 # The lanes of a nested lowering of `p`, whose values have `types`.
 _PlateLanes(outer::_PlateLanes, p::Plan, types::Dict{ValueId,Any}) =
@@ -9041,8 +9044,10 @@ function _lower_with_ops_collecting(p::Plan;
     # members as the loop reaches them.
     cell_groups = inline_embedded && cells !== nothing ? _cell_lowering_groups(p, cells) :
         Dict{Int,Vector{Int}}()
-    cell_pending = IdDict{Vector{Int},Vector{Any}}(group => Any[]
-        for group in unique(values(cell_groups)))
+    cell_pending = IdDict{Vector{Int},Vector{Any}}()
+    for group in unique(values(cell_groups))
+        _runtime_call(setindex!, cell_pending, Any[], group)
+    end
     regions, region_sets = _cell_partition_regions(p, cells, cell_groups)
     region_bodies = Dict(id => Expr(:block) for id in unique(values(regions)))
     region_guards = Dict{Int,Any}(r.id => Expr(:call, GlobalRef(Base, :!),
@@ -9058,7 +9063,7 @@ function _lower_with_ops_collecting(p::Plan;
     checking = !_footprint_recording() && !isempty(input_checks)
     if checking
         have_cids = Set(canon_id(g, v.id) for v in p.have)
-        at_entry(c) = all(a -> !(a isa Value) || canon_id(g, a.id) in have_cids, c.args)
+        at_entry(c) = _all_of(a -> !(a isa Value) || canon_id(g, a.id) in have_cids, c.args)
         check_call(c) = _input_check_call(c, (a isa Value ? nm(a) : a for a in c.args)...)
         for c in input_checks
             at_entry(c) && push!(body.args, check_call(c))
@@ -9067,7 +9072,7 @@ function _lower_with_ops_collecting(p::Plan;
     # The others run as soon as the body has computed their arguments.
     pending_checks = checking ? InputCheck[c for c in input_checks if !at_entry(c)] :
         InputCheck[]
-    check_ready(c) = all(a -> !(a isa Value) || canon_id(g, a.id) in assigned, c.args)
+    check_ready(c) = _all_of(a -> !(a isa Value) || canon_id(g, a.id) in assigned, c.args)
     # A partition member's region (`region_bodies`) is placed under the
     # member's nonempty-row guard only when its group lowers, so a value it
     # computes is not bound in the outer body before then, and not at all for
@@ -9092,7 +9097,7 @@ function _lower_with_ops_collecting(p::Plan;
         filter!(!=(0), check_keys)
         isempty(check_keys) && return push!(outer_body.args, check_call(c))
         innermost = findfirst(check_keys) do k
-            all(o -> issubset(region_members(k), region_members(o)), check_keys)
+            _all_of(o -> issubset(region_members(k), region_members(o)), check_keys)
         end
         if innermost !== nothing && !(check_keys[innermost] in placed_regions)
             push!(region_bodies[check_keys[innermost]].args, check_call(c))
@@ -9136,7 +9141,7 @@ function _lower_with_ops_collecting(p::Plan;
             contract_types = nothing
             if _plate_checks_authored(r.op.kernel.plan) ||
                     (length(r.op.kernel.plan.recipes) > 1 &&
-                     any(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs),
+                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs),
                          eachindex(r.inputs)))
                 contract_value_types === nothing && (contract_value_types =
                     _plate_contract_value_types(p; have_types = contract_have_types))
@@ -9640,7 +9645,7 @@ function _lower_with_ops_collecting(p::Plan;
     end
     body = outer_body
     recording === nothing || (recording.guard = nothing)
-    all(((group, pending),) -> length(pending) == length(group), cell_pending) ||
+    _all_of(((group, pending),) -> length(pending) == length(group), cell_pending) ||
         error("internal: a group of plate cells was not lowered completely")
     foreach(place_check!, pending_checks)
     for (c, check_keys) in guarded_checks
@@ -10296,7 +10301,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     for (output_index, v) in enumerate(p.want)
         cid = canon_id(g, v.id)
         cid in have_ids && continue
-        any(pair -> first(pair) == cid, recycle) && continue
+        _any_of(pair -> first(pair) == cid, recycle) && continue
         producer = get(parts.residual.producer, cid, nothing)
         producer isa Recipe && _replicated_lane_producer(producer) || continue
         push!(recycle, cid => gensym(Symbol(v.name, :_recycled)))
@@ -10466,7 +10471,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
         value = first_vars[output_index]
         # A later scalar recipe can dispatch on the concrete column view
         # produced by a plate or scan (including the type of its parent).
-        observed_column = output_index in column_wants && any(parts.residual.recipes) do r
+        observed_column = output_index in column_wants && _any_of(parts.residual.recipes) do r
             _any_of(input -> canon_id(g, input.id) == cid, r.inputs)
         end
         allocation = reuse ?
@@ -11096,7 +11101,7 @@ function _distinguish_module_generations(ast::Expr)
     ast.head in (:->, :function) && length(ast.args) == 2 || throw(ArgumentError(
         "cannot compile `$(ast.head)` expression: expected a function expression"))
     Expr(ast.head, ast.args[1],
-         Expr(:block, _ModuleGenerations(Tuple(sort!(generations))), ast.args[2]))
+         Expr(:block, _ModuleGenerations(Tuple(sort!(generations; alg = InsertionSort))), ast.args[2]))
 end
 
 # The expression of the compiled program `f` as it was lowered, without the
@@ -11153,8 +11158,8 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     _record_image_program!(cache_module, f, native)
     # Only functions prepared before the new context method becomes visible
     # need this barrier, e.g. a builder that immediately warms its first kernel.
-    applicable(RuntimeGeneratedFunctions.generated_callfunc, native) ? native :
-        _PrecompileWarmFunction(native)
+    _runtime_call(applicable, RuntimeGeneratedFunctions.generated_callfunc, native)::Bool ?
+        native : _PrecompileWarmFunction(native)
 end
 
 macro _native_context(ast)
@@ -11750,8 +11755,10 @@ Base.@nospecializeinfer function _image_program(@nospecialize(f::RuntimeGenerate
     for table in tables
         native = get(table.functions, key, nothing)
         # A caller whose world predates the image cannot call its function.
+        # Asked at run time: each package that caches generated functions adds
+        # a method to `generated_callfunc`, which would invalidate this one.
         native !== nothing &&
-            applicable(RuntimeGeneratedFunctions.generated_callfunc, native) &&
+            _runtime_call(applicable, RuntimeGeneratedFunctions.generated_callfunc, native)::Bool &&
             return native
     end
     nothing
@@ -12299,7 +12306,7 @@ function _externalize_bound_array_body(
         node.head === :quote && return node
         slot = _constant_slot(node)
         slot === nothing || return get(loads, slot, node)
-        Expr(node.head,map(replace_load,node.args)...)
+        Expr(node.head, _tuple(replace_load(arg) for arg in node.args)...)
     end
     body = replace_load(ast.args[2])
     valid || return nothing
@@ -13992,7 +13999,8 @@ function _recipe_source_names(recipe::Recipe)::Vector{Symbol}
     spelled = Set{Symbol}()
     _source_symbols!(spelled, recipe.source)
     names = _source_parameter_names(recipe.op, recipe.source, length(recipe.inputs))
-    names === nothing || return _spelled_parameter_names(names, spelled, recipe.inputs)
+    names === nothing ||
+        return _spelled_parameter_names(names, spelled, recipe.inputs)::Vector{Symbol}
     Symbol[_unscoped_source_name(value.name, spelled) for value in recipe.inputs]
 end
 # Julia's lowering reports a gensym parameter (`##endpoint_value#7`) without

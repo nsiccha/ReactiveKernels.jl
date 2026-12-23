@@ -34,6 +34,11 @@ struct Plan
     candidates::Vector{Recipe}       # all backward-reachable candidates (for explain)
     # The graph's input checks this plan runs at entry (`_plan_checks`).
     checks::Vector{InputCheck}
+    Plan(graph, have, want, recipes, producer, cost, candidates, checks) =
+        new(_field(Graph, graph), _field(Vector{Value}, have),
+            _field(Vector{Value}, want), _field(Vector{Recipe}, recipes),
+            _field(Dict{ValueId,Recipe}, producer), _field(Float64, cost),
+            _field(Vector{Recipe}, candidates), _field(Vector{InputCheck}, checks))
 end
 # Every plan, a derived one included, runs the input checks that apply to it.
 function Plan(g::Graph, have, want, recipes, producer, cost, candidates)

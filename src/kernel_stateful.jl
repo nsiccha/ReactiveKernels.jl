@@ -314,7 +314,7 @@ function _kernel_endpoint_has_nonstraight(x, mod::Module = @__MODULE__)
         call, lambda = x.args
         lambda isa Expr && lambda.head === :(->) && length(lambda.args) == 2 ||
             return true
-        return any(a -> _kernel_endpoint_has_nonstraight(a, mod), call.args[2:end]) ||
+        return _any_of(a -> _kernel_endpoint_has_nonstraight(a, mod), call.args[2:end]) ||
                _kernel_endpoint_has_nonstraight(lambda.args[2], mod)
     end
     x.head in (:for, :while, :try, :function, :->,
@@ -328,7 +328,7 @@ function _kernel_endpoint_has_nonstraight(x, mod::Module = @__MODULE__)
         end
         return false
     end
-    any(a -> _kernel_endpoint_has_nonstraight(a, mod), x.args)
+    _any_of(a -> _kernel_endpoint_has_nonstraight(a, mod), x.args)
 end
 
 function _kernel_endpoint_has_mutation(x)

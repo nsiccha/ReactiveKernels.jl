@@ -1690,7 +1690,7 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
         cid = canon_id(inner.graph, only(q.outputs).id)
         types[cid] = _partial_prefix_type(q.op,
             Any[get(types, canon_id(inner.graph, v.id), Any) for v in q.inputs])
-        all(v -> canon_id(inner.graph, v.id) in shared, _unguarded_inputs(q)) &&
+        _all_of(v -> canon_id(inner.graph, v.id) in shared, _unguarded_inputs(q)) &&
             push!(shared, cid)
     end
     # Only the arrays introduced by the recursive lift cross this boundary.
@@ -1711,7 +1711,7 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
                           selected)
         # A speculative arm's value cannot be reconstructed eagerly in its
         # residual cell. Leave this lift under the authored guards instead.
-        any(q -> haskey(speculative, q.id), repeated) && return nothing
+        _any_of(q -> haskey(speculative, q.id), repeated) && return nothing
         union!(residual_ids, (q.id for q in repeated))
         setdiff!(owned, uncached)
         residual = filter(q -> q.id in residual_ids, inner.recipes)
@@ -1805,7 +1805,7 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         want_id = canon_id(inner.graph, only(inner.want).id)
         derived = copy(bound)
         for r in selected
-            any(v -> canon_id(inner.graph, v.id) in derived, _unguarded_inputs(r)) &&
+            _any_of(v -> canon_id(inner.graph, v.id) in derived, _unguarded_inputs(r)) &&
                 push!(derived, canon_id(inner.graph, only(r.outputs).id))
         end
         frontier_ids = Set(canon_id(inner.graph, v.id) for v in frontier)
@@ -1854,10 +1854,10 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     # native-reverse-r-79fb001d). A live non-atomic input therefore keeps the
     # authored cell, its runtime domain check and a result allocated per
     # evaluation.
-    want_cached = any(v -> canon_id(inner.graph, v.id) == want_id, frontier)
+    want_cached = _any_of(v -> canon_id(inner.graph, v.id) == want_id, frontier)
     whole = want_cached && isempty(residual) && length(recipe.outputs) == 1 &&
-        all(!isempty, op.axis_checks) &&
-        all(index -> index in atomic_inputs || index in key.inputs,
+        _all_of(!isempty, op.axis_checks) &&
+        _all_of(index -> index in atomic_inputs || index in key.inputs,
             eachindex(recipe.inputs))
     want_cached && !whole && cell_types[want_id] <: AbstractArray && return nothing
     field_reads = Set{Int}(r.id for r in selected if _shared_field_read(_unguarded_recipe(r)))
@@ -1991,7 +1991,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # reads, as the original plate visits no cell and skips its shared work.
     # A shared value without a placeholder keeps the original plate.
     bound_axes = _partial_bound_axes(bound_arguments)
-    empty_domain = any(isempty, bound_axes)
+    empty_domain = _any_of(isempty, bound_axes)
     fixed_domain = _all_of(enumerate(recipe.inputs)) do (index, input)
         index in atomic_inputs || haskey(known, canon_id(g, input.id)) ||
             _partial_plate_live_domain(valtype(input), bound_axes)
@@ -2135,7 +2135,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         elseif _partial_held_value(analysis.speculative, inner, v, data)
             # Whether any cell takes a support check (`_partial_held_branch`).
             push!(cache_names, v.name)
-            push!(cache_data, any(data))
+            push!(cache_data, _any_of(identity, data))
             push!(atomic, length(keep) + length(cache_data))
         elseif _partial_nested_cacheable(eltype(data))
             push!(cache_names, v.name)
@@ -2162,7 +2162,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         readable = copy(analysis.readable)
         # The cell reads each cached record through recipes rebuilding it from
         # its leaf values, which live in a copy of the inner graph.
-        cell_inputs = Value[v for v in frontier if !any(r -> first(r) == v, records)]
+        cell_inputs = Value[v for v in frontier if !_any_of(r -> first(r) == v, records)]
         cell_recipes = residual
         if !isempty(records)
             leaves = Value[]
@@ -2355,7 +2355,7 @@ function (::_LaneAssemble{true})(order, parts::Vararg{Any,N}) where {N}
     n <= 1 || _lane_whole_part(n, parts...) ? joined : joined[order]
 end
 _lane_whole_part(n, parts::Vararg{Any,N}) where {N} =
-    any(part -> length(part) == n, parts)
+    _any_of(part -> length(part) == n, parts)
 _readable_callee(::_LaneAssemble) = :lane_assemble
 _opname(::_LaneAssemble) = "lane_assemble"
 

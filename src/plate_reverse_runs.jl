@@ -64,7 +64,7 @@ function _pr_index_run_arm(ex)
         operand, index = node.args[2:3]
         operand isa Symbol && Meta.isexpr(index, :call, 2) &&
             _pr_is_ref(index.args[1], Base, :CartesianIndex) && index.args[2] === low[] || return
-        operand in operands || push!(operands, operand)
+        _symbol_in(operand, operands) || push!(operands, operand::Symbol)
     end
     isempty(operands) && return nothing
     loop = _pr_cell_loop(ex.args[3])
@@ -87,8 +87,8 @@ function _pr_index_run_source(ast)
         refusal = _PR_INDEX_RUN_REFUSAL[]
         refusal === nothing || _pr_fail(refusal)
         flat, linear, run = arm
-        haskey(runs, linear) && _pr_fail("ambiguous index-run cell binding")
-        runs[linear] = run
+        _symbol_haskey(runs, linear) && _pr_fail("ambiguous index-run cell binding")
+        runs[linear::Symbol] = run
         deepcopy(flat)
     end
     source, runs
@@ -129,9 +129,9 @@ function _pr_index_run_schedule(reverse, runs, prepared, shadow, params, batched
     _index_run_replace(reverse) do ex
         Meta.isexpr(ex, :for, 2) && Meta.isexpr(ex.args[1], :(=), 2) || return ex
         linear, cells = ex.args[1].args
-        haskey(runs, linear) && cells isa Symbol && startswith(string(cells), "_pr_cells") ||
+        _symbol_haskey(runs, linear) && cells isa Symbol && startswith(string(cells), "_pr_cells") ||
             return ex
-        spec = runs[linear]
+        spec = runs[linear::Symbol]
         all(op -> haskey(prepared, op), spec.operands) ||
             _pr_fail("unmapped index-run operand")
         metadata = spec.metadata
@@ -150,7 +150,7 @@ function _pr_index_run_schedule(reverse, runs, prepared, shadow, params, batched
             elseif Meta.isexpr(node, :call, 4) &&
                     _pr_is_ref(node.args[1], @__MODULE__, :_pr_shadow_add!) &&
                     haskey(sums, node.args[2]) && node.args[3] === linear
-                push!(used, node.args[2])
+                push!(used, node.args[2]::Symbol)
                 sumvar = sums[node.args[2]]
                 return :($sumvar = $sumvar + $(node.args[4]))
             end
