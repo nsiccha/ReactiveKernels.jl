@@ -24,8 +24,9 @@
 # - `vcat` and `hcat` become `_ConcatenateStep`, with vector literals of
 #   numbers (`vcat([a], [b], v)`) concatenated as their elements, and
 #   `zeros`/`ones` become `_FillConstructorStep`; `sum`/`prod`/`minimum`/
-#   `maximum` with a preparation-constant `dims` keyword become
-#   `_RowReduceStep`, and `cumsum`/`cumprod` with one become `_AccumulateStep`;
+#   `maximum`/`any`/`all` with a preparation-constant `dims` keyword become
+#   `_RowReduceStep`, `argmin`/`argmax`/`findmin`/`findmax` with one become
+#   `_RowPositionStep`, and `cumsum`/`cumprod` with one `_AccumulateStep`;
 # - `end` and `begin` in an index read the indexed array's `lastindex` and
 #   `firstindex` along that axis, as Julia lowers them, and a tuple `(a, b)`
 #   holds its decomposed values;
@@ -309,6 +310,90 @@ end
     b = entries.bc
     out = Matrix{_sweep_eltype(b)}(undef, length(first(axes(b))), 1)
     _sum_columns!(out, b)
+end
+
+# `any` and `all` over a broadcast read each entry where their loop needs it, so
+# a mask such as `x .> c` takes no array of its own. Called, the step builds the
+# mask and reduces it, as the source does.
+const _Truth = Union{typeof(any),typeof(all)}
+@inline (op::_RowReduceStep{<:_Truth})(bc::Base.Broadcast.Broadcasted) =
+    op.f(Base.Broadcast.materialize(bc); dims = op.dims)
+
+# The index of the entry that `I`'s lane collects in, along the reduced `dims`.
+@inline _lane_start(I::CartesianIndex{N}, dims, offset = 0) where {N} =
+    CartesianIndex(ntuple(d -> _reduces_axis(d + offset, dims) ? 1 : I[d], Val(N)))
+@inline _reduces_axis(d, dims::Integer) = d == dims
+@inline _reduces_axis(d, dims::Tuple) = d in dims
+@inline _reduces_axis(d, ::Colon) = true
+
+# `any(entries; dims)` or `all(entries; dims)` into `out`, which has the reduced
+# axes. `entries` is an array or a broadcast that `Broadcast.preprocess` prepared.
+@inline function _fill_truth!(f::_Truth, out::AbstractArray{Bool}, entries, dims)
+    decided = f === any
+    fill!(out, !decided)
+    @inbounds for I in CartesianIndices(axes(entries))
+        _entry_at(entries, I) === decided && (out[_lane_start(I, dims)] = decided)
+    end
+    out
+end
+Base.@propagate_inbounds _entry_at(a::AbstractArray, I) = a[I]
+Base.@propagate_inbounds _entry_at(bc::Base.Broadcast.Broadcasted, I) =
+    Base.Broadcast._broadcast_getindex(bc, I)
+
+"""
+The positions of the smallest or largest entries along a preparation-constant
+`dims` (`argmin`/`argmax`): integers for a vector, `CartesianIndex`es for an
+array of more axes. The callable is the exact allocating semantics; the
+MutatingFunctions extension fills its own array of positions
+(`_fill_positions!`). `findmin` and `findmax` are this step and a gather of the
+entries at its positions.
+"""
+struct _RowPositionStep{F,D}
+    f::F
+    dims::D
+end
+@inline (op::_RowPositionStep)(A) = op.f(A; dims = op.dims)
+
+# Base's order for these functions: the first entry stays unless a later one is
+# strictly smaller (larger), `-0.0` is smaller than `0.0`, and a `NaN` is both
+# the smallest and the largest.
+@inline _displaces(::typeof(argmin), held, entry) = Base.isgreater(held, entry)
+@inline _displaces(::typeof(argmax), held, entry) = isless(held, entry)
+
+@inline _position(::Type{Int}, i, ::CartesianIndex{0}) = i
+@inline _position(::Type{<:CartesianIndex}, i, J) = CartesianIndex(i, J)
+
+# Into `at`, which has the axes of `A` reduced along `dims`, visiting `A` in
+# memory order. A lane begins with its first entry. Along the first axis the
+# entry it holds stays in a register, and otherwise it is read at the position
+# found so far. `A` has at least one entry.
+@inline function _fill_positions!(f, at::Array{K}, A::AbstractArray, dims) where {K}
+    along = _reduces_axis(1, dims)
+    @inbounds for J in CartesianIndices(Base.tail(axes(A)))
+        R = _lane_start(J, dims, 1)
+        starts = R == J
+        if along
+            k = starts ? _position(K, 1, J) : at[1, R]
+            held = A[k]
+            for i in (starts ? 2 : 1):size(A, 1)
+                entry = A[i, J]
+                if _displaces(f, held, entry)
+                    held = entry
+                    k = _position(K, i, J)
+                end
+            end
+            at[1, R] = k
+        elseif starts
+            for i in 1:size(A, 1)
+                at[i, R] = _position(K, i, J)
+            end
+        else
+            for i in 1:size(A, 1)
+                _displaces(f, A[at[i, R]], A[i, J]) && (at[i, R] = _position(K, i, J))
+            end
+        end
+    end
+    at
 end
 
 """
@@ -974,7 +1059,7 @@ _StepProgram(ops, caches, cache_apply) =
 _nonalloc_fresh_step(op) = false
 _nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
                              _ConcatenateStep,_FillConstructorStep,
-                             _RowReduceStep,_AccumulateStep,_LogSumExpPass,
+                             _RowReduceStep,_RowPositionStep,_AccumulateStep,_LogSumExpPass,
                              _SweepStep,_CollectStep}) = true
 
 # The output array of a plate inside a loop's body, such as the next state a
@@ -1052,8 +1137,14 @@ Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospec
         end
         hit === nothing || return something(hit)
     end
+    # `Base.promote_op(f, argtypes...)` without the instance of it Julia would
+    # compile for every operation type asked about: its own two steps.
     T = try
-        Base.promote_op(f, argtypes...)
+        bottom = false
+        for index in 1:nfields(argtypes)
+            bottom |= getfield(argtypes, index) === Union{}
+        end
+        bottom ? Union{} : Base._return_type(f, Core.apply_type(Tuple, argtypes...))
     catch
         Any
     end
@@ -1581,6 +1672,17 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
                                GlobalRef(Base, g), xs...)
         finish = lanes(:+, lanes(:first, pairs), lanes(:log1p, lanes(:last, pairs)))
         return (_emit_step!(ctx, _MaterializeStep(), T, finish), T)
+    end
+    if kwargs !== nothing && (f === Base.any || f === Base.all)
+        dimsval = _nonalloc_dims_const(only(kwargs))
+        dimsval === nothing && return nothing
+        return _decompose_truth(ctx, f, something(dimsval), positional)
+    end
+    if kwargs !== nothing && length(positional) == 1 &&
+       (f === Base.argmin || f === Base.argmax || f === Base.findmin || f === Base.findmax)
+        dimsval = _nonalloc_dims_const(only(kwargs))
+        dimsval === nothing && return nothing
+        return _decompose_positions(ctx, f, something(dimsval), only(positional))
     end
     if kwargs !== nothing
         (f === Base.sum || f === Base.prod ||
@@ -2356,7 +2458,11 @@ end
 # name (a `@traceable` helper's formals, a `@kernel` statement's inputs);
 # `shadowed` are names that hide a global function without being arguments (a
 # helper's static parameters).
-function _decompose_copy_update!(ctx, statements, result, f, types, names, shadowed)
+# Compiled once, not once per helper or statement operation `f` (a type of its
+# own each) and count of names.
+Base.@nospecializeinfer function _decompose_copy_update!(
+        ctx, statements, result, @nospecialize(f), types, @nospecialize(names),
+        @nospecialize(shadowed))
     if Meta.isexpr(result, :if)
         name = _update_tail_name(result)
         stores = name === nothing ? nothing : _update_tail_stores(result, name)
@@ -2757,6 +2863,51 @@ function _traced_value!(ctx::_FusedDecomposition, (expr, T))
     (tmp, T)
 end
 
+# `any(mask; dims)`, `any(p, x; dims)` and the same of `all`: one pass that reads
+# the mask's entries, or `p` of `x`'s, without building an array of them.
+function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
+    if length(positional) == 2
+        p = _update_callee(ctx.mod, positional[1], ctx.argmap)
+        p === nothing && return nothing
+        d = _decompose_broadcast(ctx, p[1], p[2], Any[positional[2]], true)
+        d === nothing && return nothing
+        entries, B = d
+        P = _nonalloc_constant_type(p[1])
+        X = _static_type(Base.Broadcast.materialize, _static_type(Base.Broadcast.broadcasted,
+            typeof(identity), fieldtype(fieldtype(B, :args), 1)))
+        T = _static_type((p, x) -> f(p, x; dims), P, X)
+    elseif length(positional) == 1
+        d = _decompose(ctx, only(positional), true)
+        d === nothing && return nothing
+        entries, B = d
+        M = B isa DataType && B <: Base.Broadcast.Broadcasted ?
+            _static_type(Base.Broadcast.materialize, B) : B
+        M isa Type && M <: AbstractArray{Bool} || return nothing
+        T = _static_dims_type(f, dims, M)
+    else
+        return nothing
+    end
+    T isa DataType && isconcretetype(T) && T <: Union{Array{Bool},BitArray} || return nothing
+    (_emit_step!(ctx, _RowReduceStep(f, dims), T, entries), T)
+end
+
+# `argmin`/`argmax(A; dims)`, and `findmin`/`findmax` as the entries of `A` at
+# those positions beside them.
+function _decompose_positions(ctx::_FusedDecomposition, f, dims, operand)
+    d = _decompose(ctx, operand, false)
+    d === nothing && return nothing
+    A, TA = _traced_value!(ctx, d)
+    TA isa DataType && isconcretetype(TA) && TA <: StridedArray{<:Real} || return nothing
+    place = f === Base.findmin || f === Base.argmin ? argmin : argmax
+    K = _static_dims_type(place, dims, TA)
+    K isa DataType && isconcretetype(K) && K <: Array || return nothing
+    at = _emit_step!(ctx, _RowPositionStep(place, dims), K, A)
+    f === place && return (at, K)
+    T = _static_type(getindex, TA, K)
+    T isa DataType && isconcretetype(T) && T <: Array || return nothing
+    (Expr(:tuple, _emit_step!(ctx, _GatherStep(), T, A, at), at), Tuple{T,K})
+end
+
 # A preparation-constant reduction axis: an `Int`, `Colon`, or a tuple of
 # `Int`s written as a literal in the source. Anything computed (a port read,
 # a call) would freeze a preparation-time value into the step table and is
@@ -3063,11 +3214,13 @@ function _decompose_scalar_array(ctx::_FusedDecomposition, op, args, types, T,
 end
 
 # An index a gather step reads: a scalar, range, colon or integer vector
-# (`_LaneIndex`), or an integer array of any rank, whose shape the result
+# (`_LaneIndex`), or an array of any rank of integers or `CartesianIndex`es (the
+# positions `argmin(A; dims)` gives), whose shape the result
 # takes (`haz[lagwin]` for an index matrix `lagwin`). Before, an index matrix
 # left the whole statement to one opaque allocating call, so a `cumsum` or
 # `cumprod(…; dims)` beside it never reached its own destination step.
-_gather_index_type(t) = t isa Type && (t <: _LaneIndex || t <: AbstractArray{<:Integer})
+_gather_index_type(t) = t isa Type && (t <: _LaneIndex ||
+    t <: AbstractArray{<:Union{Integer,CartesianIndex}})
 
 function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     dx = _decompose(ctx, xraw, false)
@@ -3304,8 +3457,10 @@ end
 # be (`_decompose_copy_update!`), over the statement's inputs: the array is
 # owned storage the program refills on every call, and the stores run where
 # the statement ran them. Any other block keeps its whole-recipe step.
-function _decompose_fused_update!(ctx::_FusedDecomposition, source::Expr, op,
-                                  input_types, params)
+# One compiled method for every statement: its operation has a type of its own.
+Base.@nospecializeinfer function _decompose_fused_update!(
+        ctx::_FusedDecomposition, source::Expr, @nospecialize(op), input_types,
+        @nospecialize(params))
     lines = _nonalloc_straight_line(source)
     lines === nothing && return nothing
     statements, body = lines
@@ -3398,7 +3553,10 @@ function _nonalloc_recipe_type(op::_AuthoredScanOp{K,A,I,H}, types,
                                               _scan_step_argument_types(op, types)))
     _scan_result_type(op, types, output)
 end
-_nonalloc_recipe_type(op::_AuthoredPlateOp, types, declared::Type = Any) =
+# A plate's type names its body kernel, so every plate has a type of its own:
+# these four are compiled once, not once per plate of the program being typed.
+Base.@nospecializeinfer _nonalloc_recipe_type(@nospecialize(op::_AuthoredPlateOp), types,
+                                              @nospecialize(declared::Type = Any)) =
     _plate_result_type(op, types, declared)
 
 # A declared array output (`y::Vector{Float64} = plate(...)`) fixes the
@@ -3412,8 +3570,9 @@ function _declared_array_layout(::Type{D}) where {D}
     (isconcretetype(E) ? E : nothing, rank === nothing ? nothing : rank - 1)
 end
 
-function _nonalloc_plate_eltype(op::_AuthoredPlateOp{K,A}, argtypes,
-                                declared::Type = Any) where {K,A}
+Base.@nospecializeinfer function _nonalloc_plate_eltype(
+        @nospecialize(op::_AuthoredPlateOp), argtypes, @nospecialize(declared::Type = Any))
+    A = _plate_atomic_positions(op)
     T = _authored_plate_result_eltype(op, argtypes)
     # A zero-axis broadcast returns the cell itself. Its array declaration
     # therefore describes that cell, not an outer array's element type.
@@ -3423,16 +3582,16 @@ function _nonalloc_plate_eltype(op::_AuthoredPlateOp{K,A}, argtypes,
     isconcretetype(T) && return T
     elements = _runtime_collect((i in A || argtypes[i] <: Number) ? argtypes[i] : eltype(argtypes[i])
         for i in eachindex(argtypes))
-    only(_nonalloc_plan_result_types(op.kernel, elements))
+    only(_nonalloc_plan_result_types(getfield(op, :kernel), elements))
 end
-function _nonalloc_plate_rank(op::_AuthoredPlateOp{K,A}, argtypes,
-                              declared::Type) where {K,A}
-    N = _plate_broadcast_rank(Val(A), argtypes)
+Base.@nospecializeinfer function _nonalloc_plate_rank(
+        @nospecialize(op::_AuthoredPlateOp), argtypes, @nospecialize(declared::Type))
+    N = _plate_broadcast_rank(Val(_plate_atomic_positions(op)), argtypes)
     N === nothing ? last(_declared_array_layout(declared)) : N
 end
 
-function _plate_result_type(op::_AuthoredPlateOp{K,A}, argtypes,
-                            declared::Type = Any) where {K,A}
+Base.@nospecializeinfer function _plate_result_type(
+        @nospecialize(op::_AuthoredPlateOp), argtypes, @nospecialize(declared::Type = Any))
     T = _nonalloc_plate_eltype(op, argtypes, declared)
     N = _nonalloc_plate_rank(op, argtypes, declared)
     N === 0 ? T : N === nothing ? Array{T} : Array{T,N}
@@ -5378,6 +5537,10 @@ struct _DropDims{D} end
         return Base.dataids(A) == Base.dataids(B)
     end
 end
+@inline _same_array_start(A::BitArray, B::BitArray) = A.chunks === B.chunks
+
+# The arrays whose reshape is a new array object over the same storage.
+const _ReshapedByHeader = Union{Array,BitArray}
 
 # A dense reshape has its own Array header on Julia 1.11+. Cache that header
 # only over an array in the producer's own slot. In particular a HAVE array,
@@ -5533,6 +5696,7 @@ end
 
 # The type of a named array: its step's buffer, or else its planned type.
 function _nonalloc_array_type(prog, name, owners, types)
+    name isa Symbol || return Any
     owner = get(owners, name, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
     slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, name, Any)
@@ -5564,7 +5728,7 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     owner = get(owners, parent, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
     A = _nonalloc_array_type(prog, parent, owners, types)
-    A isa DataType && A <: Array && isconcretetype(A) || return call
+    A isa DataType && A <: _ReshapedByHeader && isconcretetype(A) || return call
     matrix = f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
         (_sweep_broadcasted(reader) ?
             _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) :
@@ -5586,8 +5750,10 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     end
     slot isa Base.RefValue || return call
     f === dropdims && !(1 <= axis <= ndims(A)) && return call
-    R = f === dropdims ? Array{eltype(A),ndims(A) - 1} : _static_type(f, A, shape_types...)
-    R isa DataType && isconcretetype(R) && R <: Array && ndims(R) != ndims(A) || return call
+    R = f !== dropdims ? _static_type(f, A, shape_types...) :
+        A <: BitArray ? BitArray{ndims(A) - 1} : Array{eltype(A),ndims(A) - 1}
+    R isa DataType && isconcretetype(R) && R <: _ReshapedByHeader && ndims(R) != ndims(A) ||
+        return call
     entry = Tuple{A,NTuple{ndims(A),Int},Tuple{shape_types...},R}
     op = f === dropdims ? _DropDims{axis}() : f
     j = _step!(prog, op, Ref{Union{Nothing,entry}}(nothing))
@@ -5619,8 +5785,8 @@ end
 # reshaped array itself: an undeclared local, or one whose declared type already
 # holds it. Otherwise the assignment converts, and the conversion has to run.
 function _nonalloc_keeps_declared(prog, declared, name, rhs, owners, types, definitions, constants)
-    haskey(declared, name) || return true
-    D = last(declared[name])
+    _symbol_haskey(declared, name) || return true
+    D = last(declared[name::Symbol])
     A = _nonalloc_array_type(prog, rhs.args[2], owners, types)
     D isa Type && A isa DataType || return false
     shape = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops),
@@ -5679,15 +5845,15 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
-        name, rhs = st.args
+        name, rhs = st.args[1]::Symbol, st.args[2]
         # A named gather, reshape or vec can also be the operand. Its assignment
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
         step = _nonalloc_step_index(rhs, length(prog.ops))
         gather = step !== nothing && prog.ops[step] === _GatherStep() && !haskey(declared, name) &&
             length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
-            get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
-            get(types, rhs.args[5], Any) === Vector{Int}
+            _symbol_get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
+            _symbol_get(types, rhs.args[5], Any) === Vector{Int}
         header = counts[name] >= 2 && Meta.isexpr(rhs, :call) &&
                 length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
                 _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)} &&
@@ -5703,7 +5869,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
             elseif header && counts[name] == 2 && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum ||
-                    name in outer.args && (_nonalloc_product_step(prog, outer) ||
+                    _any_of(a -> a === name, outer.args) && (_nonalloc_product_step(prog, outer) ||
                                            _nonalloc_concatenate_step(prog, outer)))
                 reader = outer
             end

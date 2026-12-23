@@ -292,6 +292,69 @@ end
     end
     return out
 end
+# `maximum(f, A; dims = d)` and `minimum`'s of a matrix (`f` is `identity`
+# without one): the same shapes, each entry `f` of its column's or row's
+# entries in index order, combined from the first one's by `op`, `max` or
+# `min`, which propagate a NaN and order -0.0 below 0.0. A reduced dimension
+# without entries has no extremum, whatever the other one holds: Julia's
+# ArgumentError. A kept dimension without entries gives an empty matrix. `R` is
+# the type of `f`'s values.
+@_record_source function _cpp_extremum_columns(op, f, A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    rows > 0 || throw(ArgumentError(_CPP_EMPTY_REDUCTION))
+    out = zeros(R, 1, cols)
+    for j in 1:cols
+        m = f(A[1, j])
+        for i in 2:rows
+            m = op(m, f(A[i, j]))
+        end
+        out[1, j] = m
+    end
+    return out
+end
+@_record_source function _cpp_extremum_rows(op, f, A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    cols > 0 || throw(ArgumentError(_CPP_EMPTY_REDUCTION))
+    out = zeros(R, rows, 1)
+    for i in 1:rows
+        out[i, 1] = f(A[i, 1])
+    end
+    for j in 2:cols
+        for i in 1:rows
+            out[i, 1] = op(out[i, 1], f(A[i, j]))
+        end
+    end
+    return out
+end
+# The same from `init`, which no entries give: `maximum(f, A; dims, init)` and
+# `minimum`'s, and `maximum` of `abs` or `abs2`, which Julia starts from zero.
+# `init` has the result's type, to which `op` converts each value of `f`.
+@_record_source function _cpp_extremum_columns_init(op, f, A, init)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = fill(init, 1, cols)
+    for j in 1:cols
+        m = init
+        for i in 1:rows
+            m = op(m, oftype(m, f(A[i, j])))
+        end
+        out[1, j] = m
+    end
+    return out
+end
+@_record_source function _cpp_extremum_rows_init(op, f, A, init)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = fill(init, rows, 1)
+    for j in 1:cols
+        for i in 1:rows
+            out[i, 1] = op(out[i, 1], oftype(init, f(A[i, j])))
+        end
+    end
+    return out
+end
 
 # The translation of one of these Base calls, or `nothing` for any other.
 function _cpp_base_call(ctx, f, args)
@@ -311,6 +374,11 @@ function _cpp_base_call(ctx, f, args)
         folded === nothing || return folded
     end
     f === sizehint! && length(args) == 2 && return _cpp_sizehint(ctx, args...)
+    if f in (argmin, argmax, findmin, findmax)
+        found = _cpp_extreme(ctx, f, args)
+        found === nothing || return found
+    end
+    f isa Type && f <: CartesianIndex && !isempty(args) && return _cpp_position_of(ctx, args)
     if f === only && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractArray || return nothing
@@ -1298,25 +1366,60 @@ end
 # `logsumexp(A; dims = d)` of a matrix, for a dimension `d` written as an
 # integer: the translation, or `nothing` for any other keyword call.
 function _cpp_dims_reduction(ctx, f, args, kw)
-    f in (sum, prod, LogExpFunctions.logsumexp) && length(args) == 1 && length(kw) == 1 &&
-        first(only(kw)) === :dims || return nothing
-    A = only(args)
-    A isa _CppTransposed && (A = _cpp_transposed_copy(ctx, A))
-    # Any other operand keeps the keyword call's own translation or refusal.
-    A isa _CppValue && A.T <: AbstractMatrix && !_cpp_is_wrapper(A.T) && eltype(A.T) in _CPP_SCALAR_TYPES ||
-        return nothing
-    d = last(only(kw))
-    d isa _CppValue && d.literal isa Integer && d.literal in (1, 2) || _cpp_error(ctx, "`", f,
-        "(A; dims)` is translated for `dims` written as 1 or 2")
+    f in (sum, prod, LogExpFunctions.logsumexp) && length(args) == 1 && first.(kw) == [:dims] || return nothing
+    A = _cpp_dims_operand(ctx, only(args))
+    A === nothing && return nothing
+    d = _cpp_written_dimension(ctx, f, last(only(kw)))
     E = eltype(A.T)
     f === LogExpFunctions.logsumexp && return _cpp_call(ctx,
-        d.literal == 1 ? _cpp_logsumexp_columns : _cpp_logsumexp_rows,
+        d == 1 ? _cpp_logsumexp_columns : _cpp_logsumexp_rows,
         Any[A, _cpp_literal(ctx, float(E)(-Inf))])
     R = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, E, E)
     R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "(A; dims)` of a ", A.T, " is not translated yet")
-    helper = f === sum ? (d.literal == 1 ? _cpp_sum_columns : _cpp_sum_rows) :
-                         (d.literal == 1 ? _cpp_prod_columns : _cpp_prod_rows)
+    helper = f === sum ? (d == 1 ? _cpp_sum_columns : _cpp_sum_rows) :
+                         (d == 1 ? _cpp_prod_columns : _cpp_prod_rows)
     _cpp_call(ctx, helper, Any[A, R])
+end
+# The matrix of numbers a reduction over `dims` reads. `nothing` for any other
+# operand, which keeps the keyword call's own translation or refusal.
+function _cpp_dims_operand(ctx, A)
+    A isa _CppTransposed && (A = _cpp_transposed_copy(ctx, A))
+    A isa _CppValue && A.T <: AbstractMatrix && !_cpp_is_wrapper(A.T) && eltype(A.T) in _CPP_SCALAR_TYPES ?
+        A : nothing
+end
+function _cpp_written_dimension(ctx, f, d)
+    d isa _CppValue && d.literal isa Integer && d.literal in (1, 2) || _cpp_error(ctx, "`", f,
+        "(A; dims)` is translated for `dims` written as 1 or 2")
+    d.literal
+end
+# `maximum(A; dims = d)`, `maximum(f, A; dims = d)` and `minimum`'s of such a
+# matrix, with or without an `init`. Julia's result has the type of `init`,
+# into which it stores each step: an `init` that `f`'s values would widen
+# (`init = 0` of floats, an InexactError for most of them) is refused.
+function _cpp_dims_extremum(ctx, f, args, kw)
+    f in (maximum, minimum) && length(args) in (1, 2) && first.(kw) in ([:dims], [:dims, :init], [:init, :dims]) ||
+        return nothing
+    g, A = length(args) == 1 ? (identity, args[1]) : (args[1], args[2])
+    g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
+    A = _cpp_dims_operand(ctx, A)
+    A === nothing && return nothing
+    keywords = Dict(kw)
+    d = _cpp_written_dimension(ctx, f, keywords[:dims])
+    op = f === maximum ? max : min
+    R = Core.Compiler.return_type(g, Tuple{eltype(A.T)})
+    R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "(f, A; dims)` with values of type ", R,
+                                         " is not translated yet")
+    if haskey(keywords, :init)
+        init = _cpp_value(ctx, keywords[:init])
+        init.T in _CPP_SCALAR_TYPES && Base.promote_op(op, init.T, R) === init.T || _cpp_error(ctx, "`", f,
+            "(A; dims, init)` with an `init` of type ", init.T, " and values of type ", R,
+            " is not translated; an `init` whose type holds those values is")
+    elseif f === maximum && g in (abs, abs2)
+        init = _cpp_literal(ctx, zero(R))
+    else
+        return _cpp_call(ctx, d == 1 ? _cpp_extremum_columns : _cpp_extremum_rows, Any[op, g, A, R])
+    end
+    _cpp_call(ctx, d == 1 ? _cpp_extremum_columns_init : _cpp_extremum_rows_init, Any[op, g, A, init])
 end
 
 # `T{P, ...}`, a type applied to parameters known while translating

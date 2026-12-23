@@ -226,6 +226,10 @@ struct _ChildSnapshot{S}
     producers::Tuple{Vararg{Tuple{ValueId,Tuple{Vararg{Int}}}}}
     aliases::Tuple{Vararg{Pair{ValueId,ValueId}}}
     checks::Tuple{Vararg{InputCheck}}
+    # How the values were defined, which `merge` reads (`_Definitions`).
+    assigned::Tuple{Vararg{ValueId}}
+    links::Tuple{Vararg{Pair{ValueId,ValueId}}}
+    joins::Tuple{Vararg{_Joined}}
     version::Int
     ports::Tuple{Vararg{Pair{Symbol,ValueId}}}
     port_order::Tuple{Vararg{Symbol}}
@@ -247,6 +251,9 @@ function _kernel_capture_child(name::Symbol, child::KernelSpec)
         Tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
         Tuple(k => v for (k, v) in g.aliases),
         Tuple(g.checks),
+        Tuple(sort!(collect(g.definitions.assigned))),
+        Tuple(k => v for (k, v) in g.definitions.links),
+        Tuple(g.definitions.joins),
         g.version,
         Tuple(k => v.id for (k, v) in child.ports),
         Tuple(child.port_order),
@@ -263,7 +270,10 @@ function _kernel_reconstruct(snap::_ChildSnapshot)
     producers = Dict{ValueId,Vector{Int}}(id => collect(idxs) for (id, idxs) in snap.producers)
     aliases = Dict{ValueId,ValueId}(p.first => p.second for p in snap.aliases)
     graph = Graph(values, recipes, producers, aliases, snap.version, nothing,
-                  InputCheck[snap.checks...])
+                  InputCheck[snap.checks...],
+                  _Definitions(Set{ValueId}(snap.assigned),
+                               Dict{ValueId,ValueId}(p.first => p.second for p in snap.links),
+                               _Joined[snap.joins...]))
     ports = Dict{Symbol,Value}(p.first => values[p.second] for p in snap.ports)
     # `collect(Symbol, …)` (not bare `collect`) so an EMPTY boundary rebuilds as a
     # `Vector{Symbol}`, not a `Vector{Union{}}` — a ports-only Mode-2 spec has no wants.
@@ -609,7 +619,7 @@ end
 function _kernel_endpoint_named_output!(st::_KernelEndpointBuildState, base::Symbol,
                                         callee, args)
     call = (callee, args...)
-    shared = get(st.call_ports, call, nothing)
+    shared = get(st.call_ports, _untyped(call), nothing)::Union{Nothing,Symbol}
     if shared !== nothing && !haskey(st.lifted_names, shared)
         st.lifted_names[shared] = 1
         return shared
@@ -619,7 +629,7 @@ function _kernel_endpoint_named_output!(st::_KernelEndpointBuildState, base::Sym
     name = count > 1 ? Symbol(own, "__", count) :
            base in values(st.call_ports) ? own : base
     st.lifted_names[name] = max(count, get(st.lifted_names, name, 0))
-    get!(st.call_ports, call, name)
+    shared === nothing && (st.call_ports[_untyped(call)] = name)
     name
 end
 
@@ -650,6 +660,7 @@ function _kernel_scope_spec(spec::KernelSpec, scope::Symbol)
             recipe.op, recipe.cost, recipe.cse_key,
             recipe.effectful, recipe.source)
     end
+    _kernel_clone_definitions!(graph, mapped, spec.graph)
     _reindex_producers!(graph)
     scoped(name) = _kernel_scoped_port(scope, name)
     ports = Dict{Symbol,Value}(
@@ -925,7 +936,7 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
     end
     binding_names = _kernel_endpoint_binding_names(endpoints, owner_names)
     residual_owner_names = Symbol[n for n in owner_names if !(n in binding_names)]
-    endpoint_names = Set(m.name for m in endpoints)
+    endpoint_names = Set{Symbol}(m.name for m in endpoints)
 
     inverses = Dict{Symbol,_KernelMethod}()
     for m in methods
@@ -941,11 +952,12 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
         inverses[target] = m
     end
 
-    endpoint_formals = Dict(m.name => _kernel_endpoint_formals(m) for m in endpoints)
+    endpoint_formals = _symbol_dict(Vector{Tuple{Symbol,Any}},
+                                    (m.name => _kernel_endpoint_formals(m) for m in endpoints))
     for m in endpoints
         _kernel_check_endpoint_statements(m, endpoint_formals[m.name], residual_owner_names, mod)
     end
-    endpoint_returns = Dict(m.name => _kernel_endpoint_return_type(m.signature) for m in endpoints)
+    endpoint_returns = _symbol_dict(Any, (m.name => _kernel_endpoint_return_type(m.signature) for m in endpoints))
     inverse_targets = Dict{Symbol,Tuple{Symbol,Any}}()
     for m in endpoints
         haskey(inverses, m.name) || continue
@@ -957,13 +969,16 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
 
     owner_var = _kernel_gensym(:endpoint_owner_spec)
     bindings_var = _kernel_gensym(:endpoint_bindings)
-    endpoint_vars = Dict(name => _kernel_gensym(Symbol(name, :_endpoint_spec)) for name in endpoint_names)
+    endpoint_vars = _symbol_dict(Symbol,
+        (name => _kernel_gensym(Symbol(name, :_endpoint_spec)) for name in endpoint_names))
     # A method's own port is its result for its own arguments. The graph of a
     # method with an inverse has a port `inv(f)` too, which no call shares.
-    call_ports = Dict{Any,Symbol}((name, first.(formals)...) => name
-                                  for (name, formals) in endpoint_formals)
+    call_ports = Dict{Any,Symbol}()
+    for (name, formals) in endpoint_formals
+        call_ports[_untyped((name, first.(formals)...))] = name
+    end
     for name in keys(inverse_targets)
-        call_ports[(:inv, name)] = _kernel_endpoint_inverse_result(name)
+        call_ports[_untyped((:inv, name))] = _kernel_endpoint_inverse_result(name)
     end
     state = _KernelEndpointBuildState(
         owner_names, Set(owner_names), residual_owner_names, endpoint_names,
@@ -1232,7 +1247,7 @@ Base.@nospecializeinfer function _kernel_spec_own_containers(@nospecialize(spec:
     g = spec.graph
     graph = Graph(copy(g.values), copy(g.recipes),
                   Dict{ValueId,Vector{Int}}(id => copy(indices) for (id, indices) in g.producers),
-                  copy(g.aliases), g.version, nothing, copy(g.checks))
+                  copy(g.aliases), g.version, nothing, copy(g.checks), copy(g.definitions))
     signature = spec.call_signature
     _kernel_new_instance(KernelSpec{typeof(signature)},
         (graph, copy(spec.ports), copy(spec.port_order), copy(spec.have_names),

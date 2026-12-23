@@ -19,8 +19,8 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
 end
 _DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, map(_arena_callable, k.callables, k.lowered_recipes))
 
-# An expression of a kernel that has a function of its own, with its
-# comprehensions in the arena. Others stay as they are.
+# An expression of a kernel that has a function of its own, with the arrays it
+# makes in the arena. Others stay as they are.
 struct _InArena{F}
     f::F
 end
@@ -31,7 +31,7 @@ end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
-    record isa _KernelSource && _has_sized_comprehension(source) || return f
+    record isa _KernelSource && _makes_arrays(source) || return f
     names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
     source = _with_arena_locals(source, Dict{Symbol,DataType}())
     captures = _source_captures(record)
@@ -45,8 +45,55 @@ end
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
     Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
-_has_sized_comprehension(ex) = _sized_comprehension(ex) ||
-    ex isa Expr && !(ex.head in (:quote, :inert)) && any(_has_sized_comprehension, ex.args)
+_makes_arrays(ex) = _sized_comprehension(ex) || _made_call(ex) !== nothing ||
+    ex isa Expr && !(ex.head in (:quote, :inert)) && any(_makes_arrays, ex.args)
+
+# A call that may make an array out of numbers alone, as `(function, arguments...)`
+# for `ProceduresDevice.made`; `nothing` for any other expression. A name decides
+# only that `made` is asked: it gets the function the name has at that place.
+const _MAKES_ARRAYS = (:zeros, :ones, :fill, :vcat, :hcat, :hvcat, :_native_vcat, :_native_hcat, :_native_hvcat,
+                       :_native_broadcast_materialize)
+function _made_call(ex)
+    ex isa Expr && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
+    ex.head === :vect && return (GlobalRef(Base, :vect), ex.args...)
+    ex.head === :ref && _names_number_type(ex.args[1]) && return (GlobalRef(Base, :getindex), ex.args...)
+    ex.head === :call && _last_name(ex.args[1]) in _MAKES_ARRAYS ? Tuple(ex.args) : nothing
+end
+_last_name(f) = f isa Symbol ? f : f isa GlobalRef ? f.name :
+    Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : nothing
+_names_number_type(x) = (name = _last_name(x); name isa Symbol && isdefined(Base, name) &&
+    (T = getglobal(Base, name); T isa Type && T <: Number))
+# What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
+const _DeviceColumn = Union{Number,ProceduresDevice.DeviceArray{<:Number,1},Base.ReshapedArray{<:Number,1,<:ProceduresDevice.DeviceArray}}
+for f in (:vcat, :_native_vcat)
+    @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Number...) =
+        ProceduresDevice.made(arena, Base.vect, a, others...)
+    # Base goes through the vectors in a loop, and each may have a type of its own.
+    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::_DeviceColumn, others::_DeviceColumn...)
+        T = Base.promote_eltypeof(a, others...)
+        ProceduresDevice._holds(arena, T) ? ProceduresDevice._joined(arena, T, (a, others...)) : $f(a, others...)
+    end
+end
+for f in (:hcat, :_native_hcat)
+    @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Vararg{Number,N}) where {N} =
+        ProceduresDevice._made_of(arena, Base.promote_typeof(a, others...), (1, N + 1), (a, others...))
+end
+@inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
+                              bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
+    ProceduresDevice._ranges_only(bc) && ProceduresDevice._holds(arena, Base.promote_op(ProceduresDevice._entry, typeof(bc), typeof(ProceduresDevice._shape(arena, bc)))) ?
+        ProceduresDevice._stored(arena, bc) : _native_broadcast_materialize(bc)
+@inline ProceduresDevice.made(::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
+                              bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) = _native_broadcast_materialize(bc)
+# `[a b; c d]` lists its entries row by row.
+for f in (:hvcat, :_native_hvcat)
+    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), rows::Tuple{Int,Vararg{Int}},
+                                                 a::Number, others::Vararg{Number,N}) where {N}
+        columns, height = rows[1], length(rows)
+        all(map(==(columns), rows)) && columns * height == N + 1 || return $f(rows, a, others...)
+        ProceduresDevice._made_of(arena, Base.promote_typeof(a, others...), (height, columns), (a, others...),
+                                  k -> mod(k - 1, height) * columns + div(k - 1, height) + 1)
+    end
+end
 
 # `[f(a, b) for (a, b) in xs]` with one name per clause: the code of a kernel's
 # expression may not take a value apart where it names it.
@@ -97,6 +144,9 @@ function _with_arena_locals(ex, types)
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types) for d in ex.args)...)
     _sized_comprehension(ex) &&
         return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types) for a in _plain_clauses(ex).args)...)
+    made = _made_call(ex)
+    made === nothing ||
+        return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, (_with_arena_locals(a, types) for a in made)...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
         target, value = ex.args[1], _with_arena_locals(ex.args[2], types)

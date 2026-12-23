@@ -70,3 +70,51 @@ end
 @generated _holds(::Arena{B}, ::Type{T}) where {B,T} = any(V -> eltype(V) === T, B.parameters)
 @inline _dims_of(::Base.HasShape, iter) = size(iter)
 @inline _dims_of(::Base.IteratorSize, iter) = (length(iter),)
+
+# What makes an array out of numbers alone, such as `zeros(n)` and `[a, b]`, in the
+# arena. None of its arguments says that it belongs there, so the code of a kernel
+# calls `made`, with the function its name stands for. An array of entries that the
+# arena has no room for is Julia's own.
+@inline made(::Arena, f::F, arguments...) where {F} = f(arguments...)
+@inline made(arena::Arena, ::typeof(Base.vect), a::Number, others::Vararg{Number,N}) where {N} =
+    _made_of(arena, Base.promote_typeof(a, others...), (N + 1,), (a, others...))
+@inline made(arena::Arena, ::typeof(getindex), ::Type{T}, entries::Vararg{Number,N}) where {T<:Number,N} =
+    _made_of(arena, T, (N,), entries)
+# `order` gives the position in `entries` of the entry stored at `k`.
+@inline function _made_of(arena::Arena, ::Type{T}, dims::Dims, entries::NTuple{N,Number}, order = identity) where {T,N}
+    out = _holds(arena, T) ? allocate(arena, T, dims) : Array{T}(undef, dims)
+    values = _entries((_, x) -> convert(T, x), nothing, entries)
+    status(arena) == 0 && ntuple(k -> (_put!(out, values[order(k)], k); nothing), Val(N))
+    out
+end
+@inline _put!(out::ArenaArray, value, k) = _write!(out, value, k)
+@inline _put!(out::Array, value, k) = (out[k] = value; nothing)
+@inline made(arena::Arena, ::typeof(fill), value::Number, dims::Integer...) = _filled(arena, value, dims)
+@inline made(arena::Arena, ::typeof(fill), value::Number, dims::Dims) = _filled(arena, value, dims)
+for (f, entry) in ((:zeros, :zero), (:ones, :one))
+    @eval @inline made(arena::Arena, ::typeof($f), dims::Integer...) = _filled(arena, $entry(Float64), dims)
+    @eval @inline made(arena::Arena, ::typeof($f), dims::Dims) = _filled(arena, $entry(Float64), dims)
+    @eval @inline made(arena::Arena, ::typeof($f), ::Type{T}, dims::Integer...) where {T<:Number} = _filled(arena, $entry(T), dims)
+    @eval @inline made(arena::Arena, ::typeof($f), ::Type{T}, dims::Dims) where {T<:Number} = _filled(arena, $entry(T), dims)
+end
+@inline function _filled(arena::Arena, value::T, sizes::Tuple{Vararg{Integer}}) where {T}
+    _holds(arena, T) || return fill(value, sizes...)
+    dims = map(n -> n % Int, sizes)
+    all(map(>=(0), dims)) || fail!(arena, WRONG_SHAPE)
+    fill!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), value)
+end
+# Numbers and vectors one after the other, `vcat(1.0, x)`.
+@inline function _joined(arena::Arena, ::Type{T}, parts::Tuple) where {T}
+    n = sum(_entries((_, x) -> length(x), nothing, parts))
+    out = allocate(arena, T, (status(arena) == 0 ? n : 0,))
+    status(arena) == 0 && _join!(out, 0, parts...)
+    out
+end
+@inline _join!(out, before::Int) = nothing
+@inline _join!(out, before::Int, x::Number, others...) = (_write!(out, convert(eltype(out), x), before + 1); _join!(out, before + 1, others...))
+@inline function _join!(out, before::Int, x::AbstractVector, others...)
+    for i in 1:length(x)
+        _write!(out, convert(eltype(out), _read(x, i)), before + i)
+    end
+    _join!(out, before + length(x), others...)
+end

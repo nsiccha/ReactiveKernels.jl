@@ -2,6 +2,7 @@ const SITE_PAGES = [
     "Start" => ["ReactiveKernels" => "index.md"],
     "Guides" => [
         "Graphs and queries" => "graphs.md",
+        "Merged kernels" => "merging.md",
         "Bound data" => "bound-data.md",
         "Position batching" => "position-batching.md",
         "Sequential recurrences" => "scan.md",
@@ -48,6 +49,7 @@ const SITE_PAGES = [
         "JAX host preparation" => "jax-host.md",
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",
+        "Positions and truth values along a dimension" => "reductions-along-a-dimension.md",
         "Base operations in JAX helpers" => "jax-base-operations.md",
         "JAX runtime and derivatives" => "jax-runtime.md",
         "JAX runtime checks without host callbacks" => "jax-runtime-checks.md",

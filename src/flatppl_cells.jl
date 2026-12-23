@@ -390,10 +390,13 @@ end
 # Map each cell's scalar operands to its own rows. Lower the pointwise
 # program once. Its checks and branch restrictions apply unchanged.
 function inner_cells!(ctx, r, args, shared)
-    isempty(shared) || unsupported("shared inner plate operand")
+    # A scalar that all cells share has one value for every row.
+    common(a) = a isa Static || a isa Term && a.n === nothing
+    all(j -> common(args[j]), shared) || unsupported("shared inner plate operand")
     layout = common_layout(ctx, args)
     n = entry_count(layout)
     cell = map(args) do a
+        common(a) && return a
         Term(cell_entries(ctx, layout, a), Float64, n, nothing, true)
     end
     y = only(body!(ctx, RK.plate_body(r), cell))

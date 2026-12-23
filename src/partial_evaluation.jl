@@ -238,7 +238,7 @@ residual whatever their inputs, and so do their data-only consumers.
 """
 function _partial_split(p::Plan, bound::Set{ValueId}, excluded::Set{Int} = Set{Int}())
     _partial_split(p, bound, excluded) do r, owned
-        all(inp -> canon_id(p.graph, inp.id) in owned, r.inputs)
+        _all_of(in(owned), _operand_ids(p.graph, r.inputs))
     end
 end
 
@@ -1534,7 +1534,25 @@ Base.isequal(a::_PlateAnalysisKey, b::_PlateAnalysisKey) =
 struct _ShapeKey
     key::Any
     hash::UInt
-    _ShapeKey(@nospecialize(key)) = new(key, hash(key))
+    _ShapeKey(@nospecialize(key)) = new(key, _shape_hash(key, zero(UInt)))
+end
+# The hash of a key, by the walk `_shape_isequal` compares with: `hash` of a
+# tuple is compiled once per concrete tuple type, as its `isequal` is, and a
+# key's type follows a model's structure (one per plate). Keys that
+# `_shape_isequal` have equal hashes: tuples and named tuples field by field,
+# any other value by its own `hash`.
+Base.@nospecializeinfer function _shape_hash(@nospecialize(a), h::UInt)
+    if a isa Tuple
+        h = hash(nfields(a), h)
+    elseif a isa NamedTuple
+        h = hash(objectid(fieldnames(typeof(a))), h)
+    else
+        return hash(a, h)::UInt
+    end
+    for i in 1:nfields(a)
+        h = _shape_hash(getfield(a, i), h)
+    end
+    h
 end
 Base.hash(k::_ShapeKey, h::UInt) = hash(k.hash, h)
 Base.isequal(a::_ShapeKey, b::_ShapeKey) = a.hash === b.hash && _shape_isequal(a.key, b.key)
@@ -1992,9 +2010,16 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # A shared value without a placeholder keeps the original plate.
     bound_axes = _partial_bound_axes(bound_arguments)
     empty_domain = _any_of(isempty, bound_axes)
-    fixed_domain = _all_of(enumerate(recipe.inputs)) do (index, input)
-        index in atomic_inputs || haskey(known, canon_id(g, input.id)) ||
-            _partial_plate_live_domain(valtype(input), bound_axes)
+    # By position: `_all_of` over the operands is compiled per operand tuple.
+    fixed_domain = true
+    operands = recipe.inputs::Tuple
+    for index in 1:length(operands)
+        input = operands[index]
+        if !(index in atomic_inputs || haskey(known, canon_id(g, getfield(input, :id))) ||
+             _partial_plate_live_domain(valtype(input), bound_axes))
+            fixed_domain = false
+            break
+        end
     end
     # No possible batched axis: preserve the ordinary rejection. Bound
     # scalars beside a live array (a law's shared degrees of freedom) have no

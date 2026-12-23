@@ -40,6 +40,8 @@ function _cpp_matrix_ref(ctx, array, indices)
 end
 function _cpp_matrix_at(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
+    entries = length(indices) == 1 ? _cpp_read_at_position(ctx, array, only(indices)) : nothing
+    entries === nothing || return entries
     any(_cpp_keeps_axis, indices) && return _cpp_slice(ctx, array, indices)
     indices = _cpp_scalar_indices(ctx, array, indices)
     read = "rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")"
