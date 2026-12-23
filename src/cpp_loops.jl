@@ -397,45 +397,50 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) wher
     end
 end
 
+# `sum(f(i, j) for i in a, j in b if p; init)`. Julia evaluates every sequence
+# once, before any index exists, and runs the first index fastest: the last
+# iterator is the outermost loop. The condition is tested in the innermost one.
 function _cpp_generator_sum(ctx, generator, initial)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx, "expected a generator")
+    element, iterators, condition = generator.args[1], generator.args[2:end], nothing
+    if length(iterators) == 1 && Meta.isexpr(only(iterators), :filter)
+        condition, iterators = only(iterators).args[1], only(iterators).args[2:end]
+    end
     child = _cpp_subcontext(ctx)
-    loops = Tuple{String,String,Vector{String},Symbol,Any}[]
-    sequences = Any[]
-    condition = nothing
-    for iterator in generator.args[2:end]
-        if Meta.isexpr(iterator, :filter, 2) && length(generator.args) == 2
-            condition, iterator = iterator.args
-        end
-        iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
-            _cpp_error(ctx, "a multi-clause filter or destructured generator is not translated yet")
-        start = length(child.lines)
+    several = length(iterators) > 1
+    sequences = _CppValue[]
+    for iterator in iterators
+        Meta.isexpr(iterator, :(=), 2) && iterator.args[1] isa Symbol ||
+            _cpp_error(ctx, "a sum over a destructured index, `for (a, b) in x`, is not translated yet")
         sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
-        setup = splice!(child.lines, (start + 1):length(child.lines))
-        index = _cpp_name!(child, iterator.args[1])
-        parent = _cpp_subcontext(child)
-        child.locals[iterator.args[1]] = _CppValue(index, eltype(sequence.T))
-        code = sequence.code
-        # A number is its one entry (`_cpp_number_entries`), which C++'s range
-        # loop reads from a list of it.
-        _cpp_is_number(sequence) && (code = "std::initializer_list<$(_cpp_type(sequence.T))>{$code}")
-        if _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
-            code = _cpp_name!(child, :sequence)
-            line = "const auto $code = $(sequence.code);"
-            push!(setup, line)
-            _cpp_may_set_error(line) && push!(setup, _cpp_error_check())
-            _cpp_bounds_loop!(child, parent, iterator.args[1], child.locals[iterator.args[1]],
-                              sequence.T, code, generator.args[1])
+        # An inner loop runs over its sequence again, and a range's bounds
+        # proof reads its ends, so both need a name.
+        ranged = _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
+        if several || ranged
+            name = _cpp_name!(child, :sequence)
+            _cpp_line!(child, "const auto$(ranged ? "" : "&") $name = $(sequence.code);")
+            sequence = _CppValue(name, sequence.T, sequence.owned)
         end
-        proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
         push!(sequences, sequence)
-        push!(loops, (index, code, setup, iterator.args[1], proof))
+    end
+    setup = splice!(child.lines, eachindex(child.lines))
+    # Outermost first: the index, its sequence, its name in Julia and the proof
+    # that an access at it stays in range.
+    loops = Tuple{String,_CppValue,Symbol,Any}[]
+    for (iterator, sequence) in Iterators.reverse(collect(_zip(iterators, sequences)))
+        symbol = iterator.args[1]
+        index = _cpp_name!(child, symbol)
+        parent = _cpp_subcontext(child)
+        child.locals[symbol] = _CppValue(index, eltype(sequence.T))
+        _cpp_bounds_loop!(child, parent, symbol, child.locals[symbol], sequence.T, sequence.code, element)
+        proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
+        push!(loops, (index, sequence, symbol, proof))
     end
     predicate = _cpp_subcontext(child)
     body = _cpp_subcontext(child)
     test, value = _cpp_repeated_once(ctx, sequences) do
         (condition === nothing ? nothing : _cpp_boolean(predicate, _cpp_expr(predicate, condition)),
-         _cpp_value(body, _cpp_expr(body, generator.args[1])))
+         _cpp_value(body, _cpp_expr(body, element)))
     end
     T = Base.promote_op(Base.add_sum, initial === nothing ? value.T : initial.T, value.T)
     name = _cpp_name!(ctx, :sum)
@@ -445,19 +450,18 @@ function _cpp_generator_sum(ctx, generator, initial)
     # negative zero. Only a generator of its own variable has an empty sum.
     seeded = initial === nothing ? _cpp_name!(ctx, :seeded) : nothing
     seeded === nothing || _cpp_line!(child, "bool $seeded = false;")
-    marks = Any[]
-    heads = Int[]
-    setups = [setup for (_, _, setup, _, _) in loops]
-    # An inner iterator's sequence can read an outer element.
-    reads = (generator.args[1], condition, (iterator.args[2] for iterator in generator.args[2:end])...)
-    for ((index, sequence, setup, symbol, proof), values) in _zip(loops, sequences)
-        append!(child.lines, setup)
+    append!(child.lines, setup)
+    mark, head = nothing, 0
+    for (k, (index, sequence, symbol, proof)) in enumerate(loops)
         proof === nothing || append!(child.lines, proof.lines)
-        push!(heads, length(child.lines))
+        head = length(child.lines)
         # A record or an array is read where it is stored, a number as itself.
-        type = eltype(values.T) <: Union{AbstractFloat,Integer} ? "auto" : "auto&"
-        _cpp_line!(child, "for (" * _cpp_range_element(type, index, symbol, reads...) * " : $sequence) {")
-        push!(marks, _cpp_loop_mark!(child, predicate.lines, something(test, ""), body.lines, value.code, setups...))
+        type = eltype(sequence.T) <: Union{AbstractFloat,Integer} ? "auto" : "auto&"
+        # A number is its one entry (`_cpp_number_entries`), which C++'s range
+        # loop reads from a list of it.
+        code = _cpp_is_number(sequence) ? "std::initializer_list<$(_cpp_type(sequence.T))>{$(sequence.code)}" : sequence.code
+        _cpp_line!(child, "for (" * _cpp_range_element(type, index, symbol, element, condition) * " : $code) {")
+        k == length(loops) && (mark = _cpp_loop_mark!(child, predicate.lines, something(test, ""), body.lines, value.code))
     end
     if test !== nothing
         append!(child.lines, predicate.lines)
@@ -475,14 +479,11 @@ function _cpp_generator_sum(ctx, generator, initial)
         "$name += $term;")
     seeded === nothing || _cpp_line!(child, "}")
     test === nothing || _cpp_line!(child, "}")
-    # Each level's mark follows its index, so the next level's setup is freed
-    # with the iteration that allocated it.
-    for (i, mark) in Iterators.reverse(enumerate(marks))
-        mark === nothing || push!(child.lines, _cpp_loop_release(mark))
-        _cpp_line!(child, "}")
-        i == length(loops) && _cpp_bounds_version!(child, heads[i], loops[i][5], generator.args[1])
-    end
-    if seeded !== nothing && !(length(loops) == 1 && generator.args[1] === only(loops)[4])
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+    _cpp_line!(child, "}")
+    _cpp_bounds_version!(child, head, last(loops)[4], element)
+    _each(_ -> _cpp_line!(child, "}"), 2:length(loops))
+    if seeded !== nothing && (several || element !== only(loops)[3])
         _cpp_guard!(child, "!$seeded", 10, "std::runtime_error(\"$(_CPP_EMPTY_REDUCTION)\")")
     end
     _cpp_line!(child, "return $name;")

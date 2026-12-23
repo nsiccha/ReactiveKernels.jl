@@ -80,6 +80,14 @@ are recorded in the git history only.
   two computations when a kernel came from an object, as `extract(object; want = :y)`
   or `object.y` gives it. They used one and ignored the other. They refuse it now,
   as for any other kernel.
+- **Fixed, wrong results:** a `scan` in a program of `prepare_nonallocating` could
+  give other numbers than in `prepare`. Affected is a step that calls a
+  `@traceable` helper with a loop in it, passes it an expression or a field of the
+  state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
+  it returns as the next state or as an output. The next step could then write over
+  that array while it was still read. Versions 0.2.281, 0.2.282 and 0.2.283 have
+  this error, and earlier ones may have it too. A call with plain names, as in
+  `damped(s, n)`, was right there.
 - `cpp_source` translates arrays with three axes inside a kernel, in both
   runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
   and reading, replacing and adding to a slice along each axis. In the portable
@@ -105,8 +113,32 @@ are recorded in the git history only.
 - In `prepare_nonallocating`, a scan's step may put an array it computed, or its
   state, into an array of arrays, as in `fill(0.5 .* state, 1)`. Later iterations
   no longer overwrite the arrays of earlier ones.
+- `cpp_source` translates a sum over several indices with a condition,
+  `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`.
+- **Fixed, wrong results:** in `cpp_source`, in a sum over several indices such as
+  `sum(i * j for i in 1:n, j in 1:i)`, the second range read the first index. In
+  Julia it reads the variable `i` of the kernel, and so does C++ now. Such a sum
+  also adds its terms in Julia's order, first index fastest, so its last digits
+  agree with the native kernel's.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
+
+## 0.2.283
+
+- `ReactiveKernels.ProceduresJAX.jax_driver(cut)` prints the loop of `run_cut`
+  in Python, and `ReactiveKernels.js_driver(cut)` in JavaScript. A method cut at
+  the calls of host functions then runs without Julia: the loop enters the
+  method, makes the call it waits for, and enters it again. In Python the loop
+  is outside of `jax.jit`, so there is no callback.
+- `batched(procedure; whole, at_once = (; fit = fits))` makes a call once for all
+  items of a batch, with the callee that takes all of them, such as a model with
+  its data and one matrix product. Loops and branches around such a call have to
+  be the same for all items; otherwise the batch is refused, and the method is
+  cut at the call instead. Values an item keeps between two such calls are
+  copied, so a large table that a loop fills does not belong in such a batch.
+  In JAX, a loop inside one item needs the same number of passes for all items.
+- A printed JAX method that runs without `jax.jit` can check a NumPy number
+  inside a branch or a loop. `checkify` refused it with a `TypeError`.
 
 ## 0.2.282
 

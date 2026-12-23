@@ -43,6 +43,10 @@ sequence evaluated for every element of the earlier ones, each element
 appended to a fresh vector. A clause of two iterators beside a filter or a
 nested clause, and elements that are not numbers, raise `CppEmissionError`.
 
+A sum needs no vector and takes several iterators beside a filter (0.2.284 and
+later): `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`. As in
+Julia, no range reads another's index, and the first index runs fastest.
+
 ## One name while it grows
 
 A C++ array value holds its own length, so a second name would miss later
