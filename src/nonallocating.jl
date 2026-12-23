@@ -5606,12 +5606,13 @@ end
 # it is the `reshape` that Base makes of it. Any other call stays as it is, and so
 # does one of a name in `unsettled`, which may hold a matrix at another place.
 function _nonalloc_row_reshape(prog, call, owners, types, unsettled)
-    Meta.isexpr(call, :call, 2) && call.args[2] isa Symbol &&
-        !(call.args[2] in unsettled) &&
+    Meta.isexpr(call, :call, 2) || return call
+    name = call.args[2]
+    name isa Symbol && !(name in unsettled) &&
         _nonalloc_callee(first(call.args), prog.ops) === permutedims || return call
-    A = _nonalloc_array_type(prog, call.args[2], owners, types)
+    A = _nonalloc_array_type(prog, name, owners, types)
     A isa DataType && A <: Union{Vector,BitVector} || return call
-    Expr(:call, GlobalRef(Base, :reshape), call.args[2], 1, Colon())
+    Expr(:call, GlobalRef(Base, :reshape), name, 1, Colon())
 end
 
 # The names whose array may have another type at another place of the program: the
