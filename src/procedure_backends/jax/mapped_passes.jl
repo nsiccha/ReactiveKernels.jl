@@ -92,7 +92,7 @@ function _after_replacing(refuse, name::Symbol, block, state::Symbol, adds::Bool
             state === NOT_YET || state === s.index && !adds || refuse("reads a slice of `", name,
                 adds ? "` after it added to one" : "` after it replaced one, and not the same slice by the same index")
         elseif s isa Union{If,Switch}
-            states = unique(_after_replacing(refuse, name, arm, state, adds) for arm in blocks(s))
+            states = _unique(_after_replacing(refuse, name, arm, state, adds) for arm in blocks(s))
             state = length(states) == 1 ? only(states) : PERHAPS
             continue
         else

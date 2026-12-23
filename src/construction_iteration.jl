@@ -115,6 +115,34 @@ function _each(f, itr)
     return nothing
 end
 
+# DataStructures also extends `iterate` of a dictionary's keys and `IteratorSize`
+# of a set. Base's `unique(itr)` over elements of unknown type iterates a set
+# whose element type only the run knows, and so does `==`, `copy` or `convert`
+# of a set that inference knows as a `Set` alone.
+
+"""`unique(itr)` as a loop, for elements inference cannot type."""
+function _unique(itr)
+    found, seen = Any[], Set{Any}()
+    for x in itr
+        x in seen && continue
+        push!(seen, x)
+        push!(found, x)
+    end
+    return found
+end
+
+"""`unique!(f, list)` as a loop, for keys inference cannot type."""
+function _unique!(f, list::Vector)
+    kept, seen = 0, Set{Any}()
+    for k in eachindex(list)
+        key = f(list[k])
+        key in seen && continue
+        push!(seen, key)
+        list[kept += 1] = list[k]
+    end
+    return resize!(list, kept)
+end
+
 """`sum(f, itr; init = 0)` as a loop."""
 function _sum_of(f, itr)
     total = 0

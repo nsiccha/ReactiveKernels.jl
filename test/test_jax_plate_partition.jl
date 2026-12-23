@@ -24,6 +24,8 @@ const DATA = (:row, :y, :unit, :reading)
         prepared = jax_source(both; have = HAVE, want = :total, types = TYPES, data = DATA),
         passed = jax_source(both; have = HAVE, want = :total, types = TYPES),
         single = jax_source(alone; have = ALONE, want = :total, types = TYPES, data = (:unit,)),
+        roots = jax_source(rooted_readings; have = HAVE, want = :total, types = TYPES, data = DATA),
+        roots_passed = jax_source(rooted_readings; have = HAVE, want = :total, types = TYPES),
         single_passed = jax_source(alone; have = ALONE, want = :total, types = TYPES),
         slopes = jax_source(sloped; have = HAVE, want = (:value, :slope), types = TYPES, data = DATA))
     # The text depends on the program alone, not on how many rows there are.

@@ -449,8 +449,8 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
             return aligned
         end
     end
-    several = length(unique(a.extent for a in padded)) > 1
-    masks = unique(_jax_padded_axes(a) for a in padded)
+    several = length(_unique(a.extent for a in padded)) > 1
+    masks = _unique(_jax_padded_axes(a) for a in padded)
     if !(length(masks) == 1 && only(masks) != 0)
         return args
     end
@@ -464,7 +464,7 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
         # One extent pads two axes: an unpadded length along either must be
         # one or that extent, since the padded operands are not read wider.
         (several || equal_sizes) && return args
-        extent = only(unique(a.extent for a in padded))
+        extent = only(_unique(a.extent for a in padded))
         for i in beside, k in 1:2
             axes & (1 << (k - 1)) == 0 && continue
             n = _jax_unpadded_length(ctx, args[i], k)
@@ -508,7 +508,7 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
     # widest, as padding does, before JAX broadcasts their storage.
     codes = Dict{String,String}()
     if all(a -> a.T isa Type && a.T <: AbstractVector{<:Number}, padded)
-        rows = unique((a.code, a.extent) for a in padded)
+        rows = _unique((a.code, a.extent) for a in padded)
         widened = _jax_fresh(ctx, :rows)
         _jax_emit!(ctx, widened * " = " * _jax_helper!(ctx, "_rk_same_width", _JAX_SAME_WIDTH) *
             "((" * join((first(r) for r in rows), ", ") * ",), (" *
@@ -4919,7 +4919,7 @@ function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal)
         return _PyVal(value.code, value.T, value.static, value.extent, value.limit,
                       value.padded, origin, value.field_extents)
     end
-    types = unique((_jax_authored_type_alternatives(a)..., _jax_authored_type_alternatives(b)...))
+    types = _unique((_jax_authored_type_alternatives(a)..., _jax_authored_type_alternatives(b)...))
     length(types) > 1 && all(T -> T isa Type && T <: Union{Number,AbstractArray}, types) || return value
     # The branch constructors (including array-port unpacking) create a new
     # value without an origin. Bounds live in `limit` and remain unchanged.
@@ -6856,7 +6856,7 @@ function _jax_result(f, args::Vector{_PyVal}, code::AbstractString)
     value.T isa Type && value.T <: Union{Number,AbstractArray} || return value
     # Keep only source type information needed by a later authored contract.
     # The product enumerates structural Julia types, never values or lengths.
-    types = unique([_jax_return_type(f, Any[ts...]) for ts in Iterators.product(choices...)])
+    types = _unique([_jax_return_type(f, Any[ts...]) for ts in Iterators.product(choices...)])
     length(types) > 1 || return value
     # `_jax_typed_result` has no origin. Do not replace an array alias or an
     # integer bound's existing origin to add this declaration provenance.
@@ -9754,7 +9754,7 @@ function _jax_padded_dims(ctx::_JaxContext, f, dims::Vector{_PyVal})
     all(d -> d.T isa Type && d.T <: Integer, dims) || return nothing
     all(d -> _jax_known(ctx, d), dims) && return nothing
     sizes = [_jax_allocation_size(ctx, d) for d in dims]
-    extents = unique(last(s) for s in sizes if !isempty(last(s)))
+    extents = _unique(last(s) for s in sizes if !isempty(last(s)))
     length(extents) == 1 ||
         _jax_error("an allocation with independently padded dimensions", _jax_where(ctx))
     extent = only(extents)
@@ -10173,7 +10173,7 @@ function _jax_eachindex_length(ctx::_JaxContext, args)
     # second storage axis. Only trace reads that fit every operand's storage.
     # For equal logical axes their common length fits all these capacities.
     ctx.host !== nothing && return n
-    widths = unique(l.static ? l.code : l.limit for l in lengths)
+    widths = _unique(l.static ? l.code : l.limit for l in lengths)
     capacity = length(widths) == 1 ? only(widths) : "min(" * join(widths, ", ") * ")"
     all(l -> l.static, lengths) ? _PyVal(capacity, Int, true) :
         _PyVal(n.code, Int, false, "", capacity)
@@ -10544,7 +10544,7 @@ def _rk_if_nonempty(active, compute):
 """
 
 function _jax_nonempty_condition(args)
-    lengths = unique(a.extent for a in args if !_jax_ragged(a.T) && _jax_padded_axes(a) != 0)
+    lengths = _unique(a.extent for a in args if !_jax_ragged(a.T) && _jax_padded_axes(a) != 0)
     join(("(" * n * " > 0)" for n in lengths), " & ")
 end
 
@@ -12471,7 +12471,16 @@ function _jax_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
     end
 end
 
-_jax_lowered_code(f, types) = Base.code_lowered(f, Tuple{types...})
+# `Base.code_lowered(f, Tuple{types...})`, without code of this package that hangs
+# on the methods Base calls there (DataStructures extends one).
+function _jax_lowered_code(f, types)
+    signature = Base.signature_type(f, Tuple{types...})
+    found = Base._methods_by_ftype(signature, -1, Base.get_world_counter())
+    found isa Vector && length(found) == 1 || return Core.CodeInfo[]
+    m = (only(found)::Core.MethodMatch).method
+    Base.hasgenerator(m) && return _runtime_call(Base.code_lowered, f, Tuple{types...})
+    [Base.uncompressed_ast(m)]
+end
 function _jax_lowered_code(f::_JaxClosure, types)
     m = which(Tuple{f.F, types...})
     Base.hasgenerator(m) && return Core.CodeInfo[]
@@ -13648,7 +13657,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     inputs = [_jax_full_rows(ctx, v) ? _jax_without_lengths(v) : v for v in inputs]
     mapped = Bool[!(i in A) && _jax_is_array(v.T) for (i, v) in enumerate(inputs)]
     any(mapped) || _jax_error("a plate without a batched array argument", _jax_where(ctx))
-    ranks = unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
+    ranks = _unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
     length(ranks) == 1 || _jax_error("a plate over arrays of different ranks (",
         join(string.(ranks), ", "), ") has no JAX translation yet", _jax_where(ctx))
     R = only(ranks)
@@ -14514,7 +14523,7 @@ end
 # the module, or `nothing` when the sequences share their lengths or are not
 # all numerical vectors or ranges.
 function _jax_scan_width(ctx::_JaxContext, inputs, iterated)
-    extents = unique(inputs[i].extent for i in iterated if !isempty(inputs[i].extent))
+    extents = _unique(inputs[i].extent for i in iterated if !isempty(inputs[i].extent))
     length(extents) > 1 || return nothing
     all(i -> inputs[i].T isa Type && (inputs[i].T <: AbstractVector{<:Number} ||
                                       inputs[i].T <: AbstractUnitRange), iterated) || return nothing
@@ -14762,7 +14771,7 @@ function _jax_pad_ragged_source(types)
     nested = any(_jax_nested_rows, types)
     option = nested ? ", *, nested=" * (all(_jax_nested_rows, types) ? "True" : "False") : ""
     nested_doc = nested ? "\n    For groups of vectors, nested=True returns (values, (group_lengths, row_lengths))." : ""
-    leaves = unique(_jax_nested_eltype(T) for T in types if _jax_nested_rows(T))
+    leaves = _unique(_jax_nested_eltype(T) for T in types if _jax_nested_rows(T))
     dtype = length(leaves) == 1 ? _host_dtype(only(leaves)) : "None"
     select = nested ? "    if nested:\n        return _rk_pad_nested(arrays, " * dtype * ")\n" : ""
     source = """
@@ -15119,7 +15128,7 @@ function _jax_function_plans(spec::KernelSpec, have, functions)
              for (fname, w) in pairs(functions)]
     g = first(plans).second[1].graph
     all(entry -> entry.second[1].graph === g, plans) && return plans
-    want = Tuple(unique(n for w in values(functions) for n in _jax_want_names(w)))
+    want = Tuple(_unique(n for w in values(functions) for n in _jax_want_names(w)))
     joint = plan(spec; have, want)
     [fname => (plan(joint.graph; have = joint.have, want = p.want), w)
      for (fname, (p, w)) in plans]

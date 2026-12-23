@@ -2013,7 +2013,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     refused, guarded = Set{Any}(), Set{Any}()
     local analysis
     while true
-    analysis_key = _PlateAnalysisKey(recipe.id, known_indices, known_types, refused)
+    analysis_key = _PlateAnalysisKey(recipe.id, known_indices, known_types, _field(Set{Any}, refused))
     analysis = _plate_analysis(rewrites, analysis_key, recipe, op, original_excluded,
                                bound, bound_types)
     analysis === nothing && return nothing

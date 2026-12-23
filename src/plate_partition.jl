@@ -401,11 +401,12 @@ _partition_rows(rows) = throw(ArgumentError(
     "plate_partition: the partition's rows must be an integer vector of linear " *
     "positions in the plate's domain; got $(typeof(rows))"))
 
+@noinline _partition_domain_error(n) = throw(ArgumentError(
+    "plate_partition: a partition runs over a one-dimensional plate domain; " *
+    "this plate's domain has $n dimensions"))
 # The rows must lie in the plate's one-dimensional domain.
 @inline function _partition_check_rows(shape::Tuple, rows::Vector{Int})
-    length(shape) == 1 || throw(ArgumentError(
-        "plate_partition: a partition runs over a one-dimensional plate domain; " *
-        "this plate's domain has $(length(shape)) dimensions"))
+    length(shape) == 1 || _partition_domain_error(length(shape))
     _cell_check_row(shape, rows)
 end
 # A key holds one entry per cell of its plate: a shorter key would leave cells in
@@ -559,9 +560,7 @@ end
 @noinline _partition_row_error(rows) = throw(ArgumentError(
     "plate_partition: a partition of one cell per label has $(length(rows)) cells"))
 @inline function _partition_check_rows(shape::Tuple, row::Int)
-    length(shape) == 1 || throw(ArgumentError(
-        "plate_partition: a partition runs over a one-dimensional plate domain; " *
-        "this plate's domain has $(length(shape)) dimensions"))
+    length(shape) == 1 || _partition_domain_error(length(shape))
     _cell_check_row(shape, row)
 end
 @inline function _partition_check_rows(shape::Tuple, row::Int, cells::Int, key::Symbol)

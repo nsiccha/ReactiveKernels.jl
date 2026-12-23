@@ -153,6 +153,10 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
+    for (k, v) in enumerate(inputs(kernel))
+        k > 1 && valtype(v) <: AbstractArray && throw(Procedures.ProcedureError(
+            "the gradient is taken in the first input; `", v.name, "` is an array and follows it, so bind it (`bound`)"))
+    end
     ProceduresDevice.DeviceGradient(_device_binding(given), ())
 end
 

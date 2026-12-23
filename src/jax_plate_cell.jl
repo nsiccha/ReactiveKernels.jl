@@ -88,8 +88,29 @@ function _jax_cell_position(ctx, shape, row)
     coords
 end
 
+# The label of a partition can have no row in one of its plates. The cells then
+# run at a row of another label, their sum is dropped, and a derivative that is
+# infinite there would leave NaN in the gradient (0 times infinity). So a cell
+# reads its numbers without a derivative where `rows` is false, as `jax.lax.cond`
+# does for the branch it does not take. One entry is cut, not the array it
+# comes from: a cut array is a copy for every label.
+const _JAX_CELL_ROWS = Ref{Union{Nothing,String}}(nothing)
+const _JAX_WITH_ROWS = """
+def _rk_with_rows(rows, x):
+    # `x`, whose derivative is zero where the label has no row.
+    return jnp.where(rows, x, jax.lax.stop_gradient(x))
+"""
+function _jax_with_rows(ctx, v)
+    rows = _JAX_CELL_ROWS[]
+    (rows === nothing || v.static || !(v.T isa Type)) && return v
+    T = _jax_argument_type(v)
+    (T <: AbstractArray ? eltype(T) : T) <: Union{AbstractFloat,Complex} && !_jax_ragged(T) || return v
+    _PyVal(_jax_helper!(ctx, "_rk_with_rows", _JAX_WITH_ROWS) * "(" * rows * ", " * v.code * ")",
+           v.T, false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
+end
+
 function _jax_cell_entry(ctx, v, shape, coords)
-    isempty(shape) && return v
+    isempty(shape) && return v.T isa _JaxCellRows ? v : _jax_with_rows(ctx, v)
     # The domain check and successful broadcast prove these bounds. Keep
     # them on the index so _jax_index need not emit a callback per operand.
     at = map(shape, coords[1:length(shape)]) do width, i
@@ -98,7 +119,7 @@ function _jax_cell_entry(ctx, v, shape, coords)
         _jax_integer_interval(index, "1", width)
     end
     entry = v.T isa _JaxCellRows ? v.T.read(at) : _jax_index(ctx, v, at)
-    _jax_bind!(ctx, :cell_entry, entry)
+    _jax_bind!(ctx, :cell_entry, _jax_with_rows(ctx, entry))
 end
 
 # A range into a packed vector (for example a block of parameters) is
@@ -142,7 +163,9 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     shape = _jax_cell_domain(ctx, shapes)
     length(shape) == 1 || _jax_error("a non-vector cell producer", _jax_where(ctx))
     function read(at)
-        args = _PyVal[_jax_cell_entry(ctx, v, s, at) for (v, s) in _zip(inputs, shapes)]
+        # A gather alone has a finite derivative: its entry is cut where it is read.
+        alone = _cell_gather_alone(r)
+        args = _PyVal[alone && isempty(s) ? v : _jax_cell_entry(ctx, v, s, at) for (v, s) in _zip(inputs, shapes)]
         if r.op isa _AuthoredPlateOp
             return only(_jax_scalar_plate(ctx, r.op, args))
         end

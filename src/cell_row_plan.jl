@@ -48,3 +48,5 @@ end
 _pointwise_cell_form(form) = form.kind in (:pointwise, :identity) && form.rowmap === nothing &&
     isempty(_cell_extra_parts(form)) &&
     all(role -> role in (:leaf, :index, :whole, :scalar, :gather, :linear_gather), form.roles)
+# Whether a recipe is a gather `x[i]` and nothing else.
+_cell_gather_alone(r::Recipe) = _has_source(r) && Meta.isexpr(r.source, :ref, 2)

@@ -4,7 +4,8 @@
 # vector gives. Passes with different positions do not touch each other. A pass
 # whose position an earlier one had must come after it. So the passes run in
 # rounds: first those whose position no earlier pass has, then those with one
-# earlier pass, and so on. The result is that of the plain loop.
+# earlier pass, and so on. Every slice is read and replaced in the order of the
+# plain loop. Only additions (`add = true`) may come in another order.
 
 # The round of each pass. A pass that is not `taken` touches no position: it runs
 # in the first round and holds nobody up.
@@ -12,19 +13,22 @@
     rounds = [1 + sum((j < k) & taken[j] & taken[k] & (index[j] == index[k]) ? 1 : 0 for j in eachindex(index))
               for k in eachindex(index)]
 end
+# A pass past the last position reads none, or fails as in the plain loop: in the
+# first round.
 @kernel _last_round(rounds) = begin
-    last_round = isempty(rounds) ? 0 : maximum(rounds)
+    last_round = isempty(rounds) ? 1 : maximum(rounds)
 end
 @kernel _none_taken(index) = begin
     taken = [false for k in eachindex(index)]
 end
-@kernel _same_round(own, round) = begin
-    now = own == round
+@kernel _in_round(rounds, pass, origin, round) = begin
+    at = pass - origin + 1
+    now = ((1 <= at) & (at <= length(rounds)) ? rounds[at] : 1) == round
 end
 # Prepared once in a process, by the first method that needs them.
 const _ROUND_CALLEES = Ref{Union{Nothing,NTuple{4,KernelCallee}}}(nothing)
 function _round_callees()
-    _ROUND_CALLEES[] === nothing && (_ROUND_CALLEES[] = map(KernelCallee, (_none_taken, _rounds_of, _last_round, _same_round)))
+    _ROUND_CALLEES[] === nothing && (_ROUND_CALLEES[] = map(KernelCallee, (_none_taken, _rounds_of, _last_round, _in_round)))
     _ROUND_CALLEES[]
 end
 
@@ -34,9 +38,10 @@ struct _InOrder <: Exception
 end
 _in_order(parts...) = throw(_InOrder(string(parts...)))
 
+_assigns(s, name) = name in Procedures.writes(s) || s isa Procedures.Repeat && s.index === name
 function _reads_or_writes(block, name, found = Procedures.Step[])
     for s in block
-        (name in Procedures.reads(s) || name in Procedures.writes(s)) && push!(found, s)
+        (name in Procedures.reads(s) || _assigns(s, name)) && push!(found, s)
         foreach(inner -> _reads_or_writes(inner, name, found), Procedures.blocks(s))
     end
     found
@@ -71,7 +76,8 @@ function _pass_position(p::Procedures.Procedure, s::Procedures.Repeat, facts)
         append!(touching, steps)
     end
     key === nothing && return nothing, touching
-    givers = [t for t in _reads_or_writes(s.body, key) if key in Procedures.writes(t)]
+    s.count in assigned && _in_order("its body assigns the number of its passes, `", s.count, "`")
+    givers = [t for t in _reads_or_writes(s.body, key) if _assigns(t, key)]
     read = length(givers) == 1 ? only(givers) : nothing
     read isa Procedures.ReadSlice && read.index === s.index && Procedures.type_of(p, read.array) <: AbstractVector{<:Integer} ||
         _in_order("the position `", key, "` is not read from a vector at the number of the pass")
@@ -82,11 +88,12 @@ end
 _holds(block, steps) = any(s -> any(t -> t === s, steps) || any(b -> _holds(b, steps), Procedures.blocks(s)), block)
 
 # The steps that decide whether a pass gets to `touching`, with `there` where it
-# does. Whatever cannot be decided before the loop counts as getting there.
+# does. Whatever cannot be decided before the loop counts as getting there, and
+# so does a branch that a target may run in any case (`only_saves_work`).
 function _way_to(block, touching, there, assigned)
     at = findall(s -> _holds((s,), touching), block)
     s = length(at) == 1 ? block[only(at)] : nothing
-    s isa Procedures.If && count(b -> _holds(b, touching), Procedures.blocks(s)) == 1 || return there
+    s isa Procedures.If && s.mark !== :only_saves_work && count(b -> _holds(b, touching), Procedures.blocks(s)) == 1 || return there
     arms = map(b -> _holds(b, touching) ? _way_to(b, touching, there, assigned) : Procedures.Step[], Procedures.blocks(s))
     needed, steps = Set{Symbol}((s.condition,)), Procedures.Step[Procedures.If(s.condition, arms...)]
     union!(needed, _needed_by(arms))
@@ -112,10 +119,12 @@ function _needed_by(blocks, found = Set{Symbol}())
     found
 end
 
-function _in_rounds(s::Procedures.Repeat, read::Procedures.ReadSlice, touching, used)
+# `body` is the loop's own body, or the one with its inner loops in rounds.
+function _in_rounds(s::Procedures.Repeat, body, read::Procedures.ReadSlice, touching, used)
     new(name) = (n = Symbol(name); k = 1; while n in used; n = Symbol(name, "_", k += 1); end; push!(used, n); n)
-    taken, yes, rounds, last_round, round, own, now = map(new, ("taken", "yes", "rounds", "last_round", "round", "own_round", "now"))
-    none_taken, rounds_of, last_of, same_round = _round_callees()
+    taken, yes, rounds, last_round, origin, round, now =
+        map(new, ("taken", "yes", "rounds", "last_round", "first_position", "round", "now"))
+    none_taken, rounds_of, last_of, in_round = _round_callees()
     assigned = Set{Symbol}()
     foreach(t -> Procedures.assigned_in(t, assigned), s.body)
     takes = Procedures.Step[Procedures.Literal(yes, true),
@@ -125,33 +134,37 @@ function _in_rounds(s::Procedures.Repeat, read::Procedures.ReadSlice, touching, 
         Procedures.Repeat(s.count, _way_to(s.body, touching, takes, assigned); s.index, s.first, independent = true),
         Procedures.Call(rounds, rounds_of, (read.array, taken)),
         Procedures.Call(last_round, last_of, rounds),
+        Procedures.Literal(origin, read.origin),
         Procedures.Repeat(last_round, [Procedures.Repeat(s.count, [
-            Procedures.ReadSlice(own, rounds, s.index; dimension = 1, origin = read.origin),
-            Procedures.Call(now, same_round, (own, round)),
-            Procedures.If(now, s.body)]; s.index, s.first, independent = true)]; index = round)]
+            Procedures.Call(now, in_round, (rounds, s.index, origin, round)),
+            Procedures.If(now, body)]; s.index, s.first, independent = true)]; index = round)]
 end
 
-# `block` with its loops in rounds. `ordered` collects the others, with the reasons.
+# `block` with its loops in rounds, also those inside others. `ordered` collects
+# the loops that stay in order, with the reasons.
 function _together(p, block, facts, used, ordered)
     out = Procedures.Step[]
     for (s, f) in zip(block, facts)
+        position = nothing
         if s isa Procedures.Repeat && !s.independent
-            steps = try
-                read, touching = _pass_position(p, s, f)
-                read === nothing ? Procedures.Step[Procedures.Repeat(s.count, s.body; s.index, s.first, independent = true)] :
-                    _in_rounds(s, read, touching, used)
+            position = try
+                _pass_position(p, s, f)
             catch e
                 e isa _InOrder || rethrow()
                 push!(ordered, Procedures._step_label(s) => e.reason)
                 nothing
             end
-            steps === nothing || (append!(out, steps); continue)
         elseif s isa Procedures.While
             push!(ordered, Procedures._step_label(s) => "its number of passes is not known before it")
         end
-        s isa Procedures.Repeat && s.independent ? push!(out, s) :
-            push!(out, Procedures.with_blocks(s, (_together(p, b, g, used, ordered)
-                                                  for (b, g) in zip(Procedures.blocks(s), f.inner))...))
+        inner = [_together(p, b, g, used, ordered) for (b, g) in zip(Procedures.blocks(s), f.inner)]
+        if position === nothing
+            push!(out, Procedures.with_blocks(s, inner...))
+        elseif first(position) === nothing
+            push!(out, Procedures.Repeat(s.count, only(inner); s.index, s.first, independent = true))
+        else
+            append!(out, _in_rounds(s, only(inner), position..., used))
+        end
     end
     out
 end

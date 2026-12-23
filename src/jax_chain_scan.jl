@@ -619,7 +619,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
     if guarded
         # A lifted operand may only span a subset of the outer broadcast. Use
         # subject order for mismatched domains or any failed prefix proof.
-        sizes = unique(_py_atom(_jax_mapped_array(v)) * ".shape[0]" for (v,m) in _zip(inputs,mapped) if m)
+        sizes = _unique(_py_atom(_jax_mapped_array(v)) * ".shape[0]" for (v,m) in _zip(inputs,mapped) if m)
         length(sizes) > 1 && push!(guards, join(sizes, " == "))
         condition = _PyVal(join(unique(guards), " and "), Bool, true)
         fast = () -> begin

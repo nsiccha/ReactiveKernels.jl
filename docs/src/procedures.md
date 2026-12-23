@@ -103,7 +103,7 @@ In JAX such a loop is one `jax.vmap`, and every array is written once after it, 
 
 `interpret` checks the statement as it runs. Printed code does not.
 
-`run_together(procedure)` works this out from the steps, so nobody has to state it. It also takes a loop that may visit one column several times. The passes then run in rounds: the first visit of every column, then the second, and so on. The result is that of the plain loop.
+`run_together(procedure)` works this out from the steps, so nobody has to state it. It also takes a loop that may visit one column several times. The passes then run in rounds: the first visit of every column, then the second, and so on. The result is that of the plain loop, except that `add = true` adds in another order, which can change the last digits. Where several passes fail, another one may be reported.
 
 ```@example methods
 found = run_together(moving(false))
@@ -157,7 +157,7 @@ print(Base.remove_linenums!(julia_function(descent)))
 
 ## One run in reused storage
 
-`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
+`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)
@@ -166,7 +166,7 @@ short = repeatedly([1.0, 0.0], [0.0, 0.0], stiffness, 0.1, 5)
 short.energy
 ```
 
-The next call writes over the arrays it returned, so copy what must survive, and give each thread a method of its own. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`.
+The next call writes over the arrays it returned, so copy what must survive, and give each thread a method of its own, with its own copy of a function in `externals` that keeps storage. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`.
 
 ## Many runs at once, without allocation
 

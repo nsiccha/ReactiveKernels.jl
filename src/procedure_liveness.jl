@@ -19,11 +19,11 @@ const Live = Facts{Set{Symbol}}
 
 # The names live before `block`, given those live after it; `facts` receives
 # one entry per step when it is not `nothing`.
-function _live_block(block::Block, after::Set{Symbol}, facts)
+function _live_block(block::Block, after::Set{Symbol}, facts)::Set{Symbol}
     live = after
     collected = facts === nothing ? nothing : Vector{Live}(undef, length(block))
     for i in length(block):-1:1
-        entry = _live_step(block[i], live, facts !== nothing)
+        entry = _live_step(block[i], live, facts !== nothing)::Live
         collected === nothing || (collected[i] = entry)
         live = entry.before
     end
@@ -32,7 +32,7 @@ function _live_block(block::Block, after::Set{Symbol}, facts)
 end
 
 function _simple(step::Step, after::Set{Symbol})
-    before = setdiff(after, writes(step))
+    before = setdiff(after, writes(step))::Set{Symbol}
     union!(before, reads(step))
     Live(before, after, Vector{Live}[])
 end
@@ -41,7 +41,7 @@ _live_step(step::Step, after::Set{Symbol}, keep::Bool) = _simple(step, after)
 function _live_step(s::If, after::Set{Symbol}, keep::Bool)
     yes, no = Live[], Live[]
     before = union(_live_block(s.yes, after, keep ? yes : nothing),
-                   _live_block(s.no, after, keep ? no : nothing))
+                   _live_block(s.no, after, keep ? no : nothing))::Set{Symbol}
     push!(before, s.condition)
     Live(before, after, keep ? [yes, no] : Vector{Live}[])
 end
@@ -66,7 +66,7 @@ function _repeat_head(s::Repeat, after::Set{Symbol})
     while true
         top = _live_block(s.body, head, nothing)
         # An empty body gives `head` itself back, so nothing is deleted in place.
-        next = union(head, s.index === nothing ? top : setdiff(top, (s.index,)))
+        next = union(head, s.index === nothing ? top : setdiff(top, (s.index,)))::Set{Symbol}
         next == head && return head
         head = next
     end
@@ -86,7 +86,7 @@ end
 function _while_head(s::While, after::Set{Symbol})
     head = Set{Symbol}()
     while true
-        tested = union(after, _live_block(s.body, head, nothing))
+        tested = union(after, _live_block(s.body, head, nothing))::Set{Symbol}
         push!(tested, s.condition)
         next = union(head, _live_block(s.test, tested, nothing))
         next == head && return head
