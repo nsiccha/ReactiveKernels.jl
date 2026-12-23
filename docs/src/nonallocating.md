@@ -25,7 +25,7 @@ next_result = run([4.0, 5.0, 6.0])
 (; saved, next_result=copy(next_result), input_unchanged=input == [1.0, 2.0, 3.0])
 ```
 
-Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call.
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as an input.
 
 For a dense intermediate held in a kernel-owned buffer, a rank-changing `reshape` can also reuse the array header on repeated calls. Changing the requested shape or replacing the underlying storage creates a new header. Reshaping a caller's input preserves Julia's usual aliasing with that input.
 

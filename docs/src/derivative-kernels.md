@@ -94,6 +94,39 @@ A refusal names the constructor and what is missing. C++ has Enzyme's reverse en
 
 JAX takes no gradient or pullback through a loop whose number of passes is data. Loop over the length of an array and branch on `k <= n` in the body, or use the pushforward. The number of passes may be the length of an array.
 
+## In a loop, without allocating
+
+A gradient kernel called in a loop makes the arrays of its sub-kernel, their shadows and the gradient anew each time. From 0.2.263 a program of [`prepare_nonallocating`](nonallocating.md) keeps them: the call runs the prepared gradient of the sub-kernel's own non-allocating program and writes into arrays the program owns.
+
+```@example derivatives
+using MutatingFunctions
+
+const pull = ad_value_and_gradient_kernel(spring, AutoEnzyme(); active=:a, want=:energy)
+@kernel settle(points::Matrix{Float64}, anchor::Vector{Float64}, rate::Float64) = begin
+    settled = begin
+        settled = copy(points)
+        for k in axes(points, 2)
+            x = points[:, k]
+            for trial in 1:20
+                energy, slope = pull(x, anchor, 1.0)
+                energy < 1e-3 && break
+                x = x .- rate .* slope
+            end
+            settled[:, k] = x
+        end
+        settled
+    end
+end
+
+kept = prepare_nonallocating(settle; want=:settled)
+points, anchor = [1.0 0.0; 2.0 0.0], [3.0, 5.0]
+bytes(f, args...) = (f(args...); f(args...); @allocated f(args...))
+@assert bytes(kept, points, anchor, 0.5) == 0
+@assert kept(points, anchor, 0.5) ≈ prepare(settle; want=:settled)(points, anchor, 0.5)
+```
+
+A kernel called in a loop or a comprehension keeps its storage in the same way, and so does a list of records, `[(; value, slope) for …]`, with the arrays of its entries. The derivative stays the backend's. Three calls stay as they are and allocate: one with a backend other than reverse-mode Enzyme, one in a program that is itself differentiated, and one whose earlier derivative the loop still reads.
+
 ## Functions that bring their own slope
 
 A sub-kernel can call a function whose derivative its author supplies, such as a tabulated potential or an external solver. State the value and the slope in one [derivative graph](manual-derivative-rules.md) and call the rule built from it. Each backend then uses the supplied slope and does not differentiate the function.
