@@ -64,6 +64,11 @@ A call runs the method Julia selects for the struct.
   `sum(PHI)`, `PHI .* 2`, `PHI[:, 1]` and a product you did not define
   therefore run on the entries your two methods give.
 
+## FlatPPL
+
+`flatppl_source` reads the fields of a struct that is an input, and a package
+can choose the form it reads. See [FlatPPL inputs with fields](flatppl-records.md).
+
 ## Limits
 
 Arrays held in a struct need `runtime=:portable` in C++. Mutable structs,

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.273
+## 0.2.275
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -135,6 +135,43 @@ are recorded in the git history only.
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
 - **Fixed:** `js_source` translates a plate whose cells the bound data split
   into groups again. Since 0.2.267 it stopped with `iterate`.
+
+## 0.2.274
+
+- **Breaking:** a method of a kernel object returns the value for its own
+  arguments, whatever the other methods call. Before, all calls of one method,
+  one inverse or one bound child could silently get the result of one of them:
+  - Two methods with an argument `a`, one calling `moved(a)` and the other
+    `moved(w)` with `w = 2a`, both returned `moved(a)`.
+  - `extract(normal; want = (:logpdf, :quantile))` returned the supplied `x` as
+    the quantile. An `x` is now the argument of the density alone, so a kernel
+    that supplied only `p` and wanted both has to supply `x` as well.
+  - A local variable of a method with the name of another method was taken for
+    that method's result.
+
+  Methods that make the same call, such as `standardized(x)`, still share it.
+- **Breaking:** the declared return type of an inverse converts its result, as
+  that of any other method does since 0.2.270. With
+  `inv(reduced, z::Float64)::Float32 = z * factor`, `inv(reduced, z)` is a
+  `Float32`; the type was ignored before. A value that does not fit throws an
+  `InexactError`. Drop the return type of an inverse that relied on it being
+  ignored.
+
+## 0.2.273
+
+- `flatppl_source` accepts a `NamedTuple`, a tuple, an immutable struct and a
+  vector of structs as an input, also nested and with integer fields. Before,
+  it refused them, and `jax_source` did not. The program holds the value as a
+  record, so the kernel reads `table.x` as `port1.x`. A call with a record runs
+  the method that Julia selects for the original type.
+- New: `ReactiveKernels._flatppl_input(x)`. A package adds a method for its own
+  type to give the form that a FlatPPL program reads, such as a `NamedTuple` of
+  plain arrays.
+- `flatppl_source` translates dotted calls in an ordinary Julia helper, such as
+  `f(x, b) = sum(b .* x)`. Before, only a kernel or an `@traceable` helper could
+  use them.
+- Documentation: `register_source_provider!` also gives `flatppl_source` a
+  kernel to translate in place of a package function.
 
 ## 0.2.272
 

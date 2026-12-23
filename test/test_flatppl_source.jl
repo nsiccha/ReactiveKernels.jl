@@ -3294,35 +3294,7 @@ using ReactiveKernels: @kernel, @traceable, plate, scan, scalar_derivative_rule
 emit = RK.flatppl_source
 native(k, d; want=RK._KERNEL_DEFAULT_BOUNDARY) = RK.prepare(k; want)(d...)
 
-# The text uses a part of FlatPPL that Julia reads the same way, with an
-# ifelse that evaluates both arms. A log of an unprotected operand in an arm
-# that is not selected therefore throws here, where the target would return a
-# NaN derivative.
-evaluate(src, d) = target(src)(d)
-function target(src)
-    m = Module()
-    Core.eval(m, :(const inf = Inf; divide(a, b) = a / b;
-                   const loggamma = $(SpecialFunctions.loggamma);
-                   const logsumexp = $(LogExpFunctions.logsumexp);
-                   const lall = all; const lany = any;
-                   const lengthof = length; const indicesof = eachindex; const sizeof = size;
-                   splitblocks(x, n) = collect(Iterators.partition(x, n));
-                   joinblocks(x) = reduce(vcat, x); colstack(x) = reduce(hcat, x);
-                   rowstack(x) = permutedims(reduce(hcat, x)); const diag = $(LinearAlgebra.diag);
-                   # FlatPPL averages the triangles, and stops at a singular matrix.
-                   lower_cholesky(m) = Matrix($(LinearAlgebra.cholesky)(
-                       $(LinearAlgebra.Symmetric)((m .+ m') ./ 2, :L); check=false).L);
-                   linsolve(m, b) = all(isfinite, m) && $(LinearAlgebra.det)(m) != 0 ? m \ b :
-                       error("linsolve requires a nonsingular matrix");
-                   record(; fields...) = (; fields...);
-                   scan(f, init, xs, data) = accumulate((s, x) -> f(s, x, data), xs; init);
-                   standard_module(name, version) = (name, version) == ("special-functions", "0.1") ?
-                       $((; SpecialFunctions.erf, SpecialFunctions.erfc, SpecialFunctions.erfcx)) : error(name);
-                   const bound = $((; (Symbol(k) => v for (k, v) in src.constants)...))))
-    include_string(m, src.text)
-    f = Core.eval(m, Symbol(src.name))
-    d -> isempty(src.inputs) ? f : Base.invokelatest(f, (d[n] for n in src.inputs)...)
-end
+include("flatppl_target.jl")
 
 @kernel lgamma_graph(x::Float64) = begin
     y::Float64 = SpecialFunctions.loggamma(x)
