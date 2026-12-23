@@ -11,50 +11,78 @@
 const CUT_ENTRY = ErrorSite(:argument, "a cut procedure was entered at a call it does not wait at")
 
 """
+    CutCall
+
+An open call that a [`Cut`](@ref) hands out: the `callee`, the names of the
+arguments the procedure returns for it (`request`), and the names it takes the
+results under (`supplied`).
+"""
+struct CutCall
+    callee::External
+    request::Vector{Symbol}
+    supplied::Vector{Symbol}
+end
+
+"""
     Cut
 
 What [`cut_at`](@ref) returns: `procedure`, and how to drive it.
 
-`procedure` takes `phase`, the `supplied` results of the call, the `inputs`
-of the original, and the values it keeps between entries. It returns
-`phase`, the `request` (the arguments of the call it waits at), the `results`
-of the original, and the values it keeps. `carried` lists every name that is
-both returned and taken, the request among them: pass each one back as it was
+`procedure` takes `phase`, the `supplied` results of each of the `calls`, the
+`inputs` of the original, and the values it keeps between entries. It returns
+`phase`, the `request` of each call (its arguments), the `results` of the
+original, and the values it keeps. `carried` lists every name that is both
+returned and taken, the requests among them: pass each one back as it was
 returned. On the first entry such a value is not read; an array then only has
 to have the type.
 
 `phase` is 1 on the first entry. Returned, it is `finished` when the results
-hold, and any other number when the procedure waits for `callee`. Entered
-when finished, the procedure does nothing, so that many can be driven side by
-side until the last one has finished. [`run_cut`](@ref) is this protocol as
-code.
+hold. Any other number `k` says that the procedure waits for
+`calls[waits_for[k - 1]]`; there is one such number for every place that
+calls. Entered when finished, the procedure does nothing, so that many can be
+driven side by side until the last one has finished. [`run_cut`](@ref) is this
+protocol as code.
+
+A cut at one name also has that call's `callee`, `request` and `supplied` as
+its own properties.
 """
 struct Cut
     procedure::Procedure
-    callee::External
     phase::Symbol
-    request::Vector{Symbol}
-    supplied::Vector{Symbol}
+    calls::Vector{CutCall}
+    waits_for::Vector{Int}
     carried::Vector{Symbol}
     inputs::Vector{Symbol}
     results::Vector{Symbol}
     result_names::Vector{Symbol}
-    sites::Int
     finished::Int
 end
+"The same cut with `procedure` transformed, for example by [`update_in_place`](@ref)."
+Cut(c::Cut, procedure::Procedure) =
+    Cut(procedure, c.phase, c.calls, c.waits_for, c.carried, c.inputs, c.results, c.result_names, c.finished)
+
+function Base.getproperty(c::Cut, name::Symbol)
+    name in fieldnames(CutCall) || return getfield(c, name)
+    calls = getfield(c, :calls)
+    length(calls) == 1 || throw(ArgumentError(string("a cut at ", _call_names(calls), " has a `", name,
+        "` for each of them: read `calls`")))
+    getfield(only(calls), name)
+end
+Base.propertynames(c::Cut) = (fieldnames(Cut)..., (length(getfield(c, :calls)) == 1 ? fieldnames(CutCall) : ())...)
+_call_names(calls) = join((string("`", c.callee.name, "`") for c in calls), ", ", " and ")
 
 mutable struct _Cutter
     procedure::Procedure
-    callee::External
+    calls::Vector{CutCall}
     used::Set{Symbol}
     types::Dict{Symbol,Type}
     added::Vector{Symbol}
     phase::Symbol
     running::Symbol
     waiting::Symbol
-    request::Vector{Symbol}
-    supplied::Vector{Symbol}
-    # Per call that is cut: its flag, and the flags of the steps around it.
+    # Per place that is cut: the call made there, its flag, and the flags of the
+    # steps around it.
+    waits_for::Vector{Int}
     continued::Vector{Symbol}
     around::Vector{Vector{Symbol}}
     entered::Vector{Symbol}
@@ -62,7 +90,7 @@ mutable struct _Cutter
 end
 
 _cut_refuse(x::_Cutter, parts...) = throw(ProcedureError("procedure `", x.procedure.name,
-    "` cannot be cut at `", x.callee.name, "`: ", parts...))
+    "` cannot be cut at ", _call_names(x.calls), ": ", parts...))
 
 function _fresh!(x::_Cutter, base, @nospecialize(T))
     name = Symbol(base)
@@ -75,7 +103,7 @@ function _fresh!(x::_Cutter, base, @nospecialize(T))
     name
 end
 
-_cuts(x::_Cutter, c::Callee) = c === x.callee
+_cuts(x::_Cutter, c::Callee) = any(call -> call.callee === c, x.calls)
 _cuts(x::_Cutter, c::Mapped) = _cuts(x, c.callee) && _cut_refuse(x,
     "`", callee_name(c), "` calls it once for every slice; write that as a loop")
 _is_cut(x::_Cutter, s::Step) = s isa Call && _cuts(x, s.callee)
@@ -102,12 +130,15 @@ end
 # While steps run, a cut call hands out its arguments and waits. When the
 # procedure is entered for this call, it takes the results and steps run on.
 function _cut_call!(x::_Cutter, out, run, s::Call)
+    j = findfirst(call -> call.callee === s.callee, x.calls)
+    call = x.calls[j]
+    push!(x.waits_for, j)
     continued = _fresh!(x, string("continued_", length(x.continued) + 1), Bool)
     push!(x.continued, continued)
     push!(x.around, copy(x.open))
-    wait = Step[Assign(x.request, s.inputs), Literal(x.phase, length(x.continued) + 1),
+    wait = Step[Assign(call.request, s.inputs), Literal(x.phase, length(x.continued) + 1),
         Literal(x.waiting, true), Literal(x.running, false)]
-    take = Step[Assign(s.outputs, x.supplied), Literal(continued, false), Literal(x.running, true)]
+    take = Step[Assign(s.outputs, call.supplied), Literal(continued, false), Literal(x.running, true)]
     push!(out, If(x.running, [run; wait], Step[If(continued, take)]))
     empty!(run)
 end
@@ -218,12 +249,13 @@ function _has_storage(block::Block)
 end
 
 """
-    cut_at(procedure, name; phase = :phase) -> Cut
+    cut_at(procedure, names...; phase = :phase) -> Cut
 
-`procedure` cut at its calls of the open call `name`. The cut procedure makes
-no such call. Where the original would, it returns the arguments and a phase;
-entered again with that phase and the results, it continues behind the call.
-See [`Cut`](@ref) for what it takes and returns, and [`run_cut`](@ref) for a
+`procedure` cut at its calls of the open calls `names`, one or several. The
+cut procedure makes no such call. Where the original would, it returns the
+arguments and a phase, which also says which call it waits for; entered again
+with that phase and the results, it continues behind the call. See
+[`Cut`](@ref) for what it takes and returns, and [`run_cut`](@ref) for a
 driver.
 
 Calls in branches, loops and the test of a `while` are cut where they stand,
@@ -231,24 +263,26 @@ any number of them. Refused: a mapped call. Cut before
 [`update_in_place`](@ref): a procedure that already says where storage is
 reused is refused, because the cut changes which names share storage.
 """
-function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
-    found = [c for c in externals(p) if c.name === name]
-    isempty(found) && throw(ProcedureError("procedure `", p.name, "` has no open call `", name,
-        "`; its open calls are ", [c.name for c in externals(p)]))
-    length(found) == 1 || throw(ProcedureError("procedure `", p.name, "` has ", length(found),
-        " open calls named `", name, "`"))
-    x = _Cutter(p, only(found), Set{Symbol}(v.name for v in p.variables), Dict{Symbol,Type}(), Symbol[],
-        phase, :running, :waiting, Symbol[], Symbol[], Symbol[], Vector{Symbol}[], Symbol[], Symbol[])
-    phase in x.used && _cut_refuse(x, "it already has a value named `", phase, "`")
+function cut_at(p::Procedure, name::Symbol, more::Symbol...; phase::Symbol = :phase)
+    names = (name, more...)
+    allunique(names) || throw(ProcedureError("procedure `", p.name, "` cannot be cut twice at one name: ", join(names, ", ")))
+    x = _Cutter(p, [CutCall(_open_call(p, n), Symbol[], Symbol[]) for n in names], Set{Symbol}(v.name for v in p.variables),
+        Dict{Symbol,Type}(), Symbol[], phase, :running, :waiting, Int[], Symbol[], Vector{Symbol}[], Symbol[], Symbol[])
+    phase in x.used && _cut_refuse(x, "it already has a value named `", phase, "`; pass another name as `phase`")
     _has_storage(p.body) && _cut_refuse(x, "it already says where storage is reused; cut first")
     push!(x.used, phase)
     x.running, x.waiting = _fresh!(x, :running, Bool), _fresh!(x, :waiting, Bool)
-    x.request = [_fresh!(x, string(name, "_argument_", j), T) for (j, T) in enumerate(x.callee.inputs)]
-    x.supplied = [_fresh!(x, string(name, "_result_", j), T) for (j, T) in enumerate(x.callee.outputs)]
-    filter!(n -> !(n in x.supplied), x.added)
+    for (c, n) in zip(x.calls, names)
+        append!(c.request, [_fresh!(x, string(n, "_argument_", j), T) for (j, T) in enumerate(c.callee.inputs)])
+        append!(c.supplied, [_fresh!(x, string(n, "_result_", j), T) for (j, T) in enumerate(c.callee.outputs)])
+    end
+    supplied = reduce(vcat, (c.supplied for c in x.calls))
+    filter!(n -> !(n in supplied), x.added)
 
     steps = _cut_block(x, p.body)
-    isempty(x.continued) && _cut_refuse(x, "no step calls it")
+    for (j, c) in enumerate(x.calls)
+        j in x.waits_for || _cut_refuse(x, "no step calls `", c.callee.name, "`")
+    end
     # Entry: phase 1 runs from the top; the phases after it continue one call
     # each, inside the steps around it; the last phase is finished and idles.
     sites = length(x.continued)
@@ -261,8 +295,8 @@ function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
     assigned = Set{Symbol}()
     foreach(s -> assigned_in(s, assigned), body)
     order = [[v.name for v in p.variables]; x.added]
-    fixed = Set{Symbol}([phase; x.supplied])
-    outputs = [phase; x.request; unique(p.outputs)]
+    fixed = Set{Symbol}([phase; supplied])
+    outputs = [phase; reduce(vcat, (c.request for c in x.calls)); unique(p.outputs)]
     kept = Symbol[]
     while true
         live = _live_block(body, Set{Symbol}(outputs), nothing)
@@ -272,13 +306,22 @@ function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
         append!(outputs, more)
     end
     type(n) = haskey(x.types, n) ? x.types[n] : type_of(p, n)
-    inputs = [phase => Int; [n => type(n) for n in x.supplied]; [n => type(n) for n in p.inputs];
+    inputs = [phase => Int; [n => type(n) for n in supplied]; [n => type(n) for n in p.inputs];
         [n => type(n) for n in kept]]
     taken = Set{Symbol}(first.(inputs))
-    q = Procedure(Symbol(p.name, :_at_, name); inputs, outputs, body,
+    q = Procedure(Symbol(p.name, :_at_, join(names, "_and_")); inputs, outputs, body,
         types = Dict(n => type(n) for n in order if n in assigned && !(n in taken)))
-    Cut(q, x.callee, phase, x.request, x.supplied, [n for n in q.outputs if n in taken && n !== phase],
-        copy(p.inputs), copy(p.outputs), copy(p.output_names), sites, sites + 2)
+    Cut(q, phase, x.calls, x.waits_for, [n for n in q.outputs if n in taken && n !== phase],
+        copy(p.inputs), copy(p.outputs), copy(p.output_names), sites + 2)
+end
+
+function _open_call(p::Procedure, name::Symbol)
+    found = [c for c in externals(p) if c.name === name]
+    isempty(found) && throw(ProcedureError("procedure `", p.name, "` has no open call `", name,
+        "`; its open calls are ", [c.name for c in externals(p)]))
+    length(found) == 1 || throw(ProcedureError("procedure `", p.name, "` has ", length(found),
+        " open calls named `", name, "`"))
+    only(found)
 end
 
 """
@@ -286,7 +329,8 @@ end
 
 Drive a cut procedure to its end, and return what the original returns for
 `arguments`. `enter(inputs...)` runs `cut.procedure` once; `supply(request...)`
-makes the call that was cut. `blank(T)` gives the value to pass, on the first
+makes the call that was cut. A cut at several names takes one function for
+each, `(; slope = f, scale = g)`. `blank(T)` gives the value to pass, on the first
 entry, for a value of type `T` that the procedure keeps between entries.
 """
 function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
@@ -310,14 +354,28 @@ end
 
 # Enter a cut procedure until it has finished, and make its calls between.
 function drive!(enter, c::Cut, supply, values::Dict{Symbol,Any})
-    q = c.procedure
+    q, suppliers = c.procedure, suppliers_of(c, supply)
     while true
         returned = enter((values[n] for n in q.inputs)...)
         foreach((n, v) -> values[n] = v, q.outputs, length(q.outputs) == 1 ? (returned,) : Tuple(returned))
         values[c.phase] == c.finished && return values
-        supplied = supply((values[n] for n in c.request)...)
-        foreach((n, v) -> values[n] = v, c.supplied, length(c.supplied) == 1 ? (supplied,) : Tuple(supplied))
+        j = c.waits_for[values[c.phase]-1]
+        call = c.calls[j]
+        supplied = suppliers[j]((values[n] for n in call.request)...)
+        foreach((n, v) -> values[n] = v, call.supplied, length(call.supplied) == 1 ? (supplied,) : Tuple(supplied))
     end
+end
+
+# What makes each call of a cut, in the order of `calls`: one function, or a
+# named tuple with one for each name.
+function suppliers_of(c::Cut, supply)
+    length(c.calls) == 1 && return (supply isa NamedTuple ? _supplier(c, supply, only(c.calls)) : supply,)
+    supply isa NamedTuple || throw(ArgumentError(string("procedure `", c.procedure.name, "` waits for ",
+        _call_names(c.calls), ": pass one function for each, as a named tuple")))
+    Tuple(_supplier(c, supply, call) for call in c.calls)
+end
+_supplier(c::Cut, supply::NamedTuple, call::CutCall) = get(supply, call.callee.name) do
+    throw(ArgumentError(string("procedure `", c.procedure.name, "` waits for `", call.callee.name, "`, which no function was given for")))
 end
 
 """

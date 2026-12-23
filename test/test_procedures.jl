@@ -601,7 +601,7 @@ end
         ])
     f = t -> 1 + abs(t) / 2
     c = cut_at(p, :slope)
-    @test c.sites == 3
+    @test length(c.waits_for) == 3
     @test c.callee === slope
     @test c.request == [:slope_argument_1] && c.supplied == [:slope_result_1]
     @test c.procedure.inputs[1:2] == [:phase, :slope_result_1]
@@ -653,26 +653,60 @@ end
 # Methods nobody wrote by hand: what a cut one reads, writes and asks for is
 # what the original does, also where a branch or loop around the call is entered
 # again and its own names have changed.
-@testset "random methods cut at a call" begin
-    same, cuts = 0, 0
+@testset "random methods cut at one call or at two" begin
+    same, cuts, both = 0, 0, 0
+    calls = Tuple{Symbol,Float64}[]
+    answers = map((name, f) -> (x -> (push!(calls, (name, x)); f(x))), (; ask = :ask, tell = :tell), RandomPrograms.ANSWERS)
+    # What a run returns, and which calls it made with which arguments, in order.
+    logged(run) = (empty!(calls); result = run(); (result, copy(calls)))
     for seed in 1:120
         p = RandomPrograms.program(seed)
-        isempty(externals(p)) && continue
-        c, cuts = cut_at(p, :ask), cuts + 1
-        runs = Any[((a...) -> interpret(c.procedure, a...), _ -> P.Reserved())]
-        cuts <= 6 && push!(runs, (compiled(update_in_place(c.procedure)), P.blank_value))
+        names = [c.name for c in externals(p)]
+        isempty(names) && continue
+        cuts, both = cuts + 1, both + (length(names) == 2)
+        c, one = cut_at(p, names...), cut_at(p, first(names))
+        @test isempty(externals(c.procedure)) && [e.name for e in externals(one.procedure)] == names[2:end]
+        runs = Any[(c, (a...) -> interpret(c.procedure, a...), _ -> P.Reserved()),
+            (one, (a...) -> interpret(one.procedure, a...; externals = answers), _ -> P.Reserved())]
+        cuts <= 6 && push!(runs, (c, compiled(update_in_place(c.procedure)), P.blank_value))
         same += all(RandomPrograms.ARGUMENTS) do arguments
-            asked = Ref(0)
-            answer(x) = (asked[] += 1; RandomPrograms.answer(x))
-            expected = interpret(p, arguments...; externals = (; ask = answer))
-            calls = asked[]
-            all(runs) do (enter, blank)
-                asked[] = 0
-                isequal(run_cut(enter, c, answer, arguments...; blank), expected) && asked[] == calls
-            end
+            expected = logged(() -> interpret(p, arguments...; externals = answers))
+            all(((c, enter, blank),) -> isequal(logged(() -> run_cut(enter, c, answers, arguments...; blank)), expected), runs)
         end
     end
-    @test cuts > 100 && same == cuts
+    @test cuts > 100 && both > 50 && same == cuts
+end
+
+@testset "a cut at two calls says which one it waits for" begin
+    V = Vector{Float64}
+    slope, scale = External(:slope; inputs = (V,), outputs = (Float64, V)), External(:scale; inputs = (Float64,), outputs = (Float64,))
+    f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+    moved(x, g, h) = x .- h .* g
+    beyond(value, limit) = value > limit
+    p = Procedure(:scaled; inputs = [:x => V, :h => Float64, :limit => Float64, :n => Int], outputs = (:x, :value, :h), types = (; far = Bool),
+        body = [Call((:value, :g), slope, :x), Repeat(:n, [Call(:far, f(beyond), (:value, :limit)),
+            If(:far, [Call(:h, scale, :h)], Step[]), Call(:x, f(moved), (:x, :g, :h)), Call((:value, :g), slope, :x)])])
+    given = (; scale = h -> h / 2, slope = x -> (sum(abs2, x) / 2, x))
+    c = cut_at(p, :slope, :scale)
+    @test c.procedure.name === :scaled_at_slope_and_scale
+    @test [call.callee for call in c.calls] == [slope, scale] && c.waits_for == [1, 2, 1] && c.finished == 5
+    @test c.calls[1].request == [:slope_argument_1] && c.calls[1].supplied == [:slope_result_1, :slope_result_2]
+    @test c.calls[2].request == [:scale_argument_1] && c.calls[2].supplied == [:scale_result_1]
+    arguments = ([3.0, -4.0], 0.5, 2.0, 4)
+    expected = interpret(p, arguments...; externals = given)
+    @test all(enter -> run_cut(enter, c, given, arguments...) == expected,
+        ((a...) -> interpret(c.procedure, a...), compiled(c.procedure), compiled(update_in_place(c.procedure))))
+    enter(a...) = interpret(c.procedure, a...)
+    @test_throws "waits for `slope` and `scale`: pass one function for each" run_cut(enter, c, given.slope, arguments...)
+    @test_throws "waits for `scale`, which no function was given for" run_cut(enter, c, (; given.slope), arguments...)
+    @test_throws "has a `request` for each of them: read `calls`" c.request
+    @test_throws "cannot be cut twice at one name" cut_at(p, :slope, :slope)
+    @test_throws "has no open call `gradient`" cut_at(p, :slope, :gradient)
+    # One name: its own request and results, and one function or a named one.
+    alone = cut_at(p, :scale)
+    @test alone.callee === scale && alone.request == [:scale_argument_1] && alone.supplied == [:scale_result_1]
+    @test all(supply -> run_cut((a...) -> interpret(alone.procedure, a...; externals = given), alone, supply, arguments...) == expected,
+        (given.scale, given))
 end
 
 @testset "a cut leaves alone what it does not run" begin
@@ -690,7 +724,7 @@ end
     big(x) = x > 1
     asking = Procedure(:asking; inputs = [:x => Float64], outputs = (:x, :y, :more), types = (; more = Bool),
         body = [While([Call(:y, ask, :x), Call(:more, f(big), :y)], :more, [Call(:x, ask, :y)])])
-    @test cut_at(asking, :ask).sites == 2
+    @test length(cut_at(asking, :ask).waits_for) == 2
     @test agrees(asking, 64.0) && agrees(asking, 1.0)
     # An index the body assigns after the call.
     @test agrees(Procedure(:index; inputs = [:x => Float64, :n => Int], outputs = (:x, :i, :last), types = (; i = Int, last = Int),

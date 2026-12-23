@@ -9,7 +9,8 @@ function next_random(state)
 end
 pick(state, choices) = choices[next_random(state) % length(choices) + 1]
 const ask = External(:ask; inputs = (Float64,), outputs = (Float64,))
-answer(x) = cos(3x) + 0.1
+const tell = External(:tell; inputs = (Float64,), outputs = (Float64,))
+const ANSWERS = (; ask = x -> cos(3x) + 0.1, tell = x -> sin(x) - 0.2)
 call(out, f, args...) = Call(out, FunctionCallee(nameof(f), f), args)
 mix(a, b) = sin(a + 2b)
 count_of(n, a) = mod(n + (a > 0), 4)
@@ -20,12 +21,12 @@ positive(n) = n > 0
 opposite(b) = !b
 const FLOATS, COUNTS = (:a, :b), (:n, :k)
 # The test of a `while` asks nothing, always, or in a branch.
-asked(s, x, y) = pick(s, (P.Step[], P.Step[Call(x, ask, y)], P.Step[If(:go, [Call(x, ask, y)])]))
+asked(s, x, y) = pick(s, (P.Step[], P.Step[Call(x, ask, y)], P.Step[If(:go, [Call(x, tell, y)])]))
 block(s, depth) = P.Step[t for _ in 1:next_random(s) % 3 + 1 for t in step(s, depth)]
 function step(s, depth)
     kind = next_random(s) % (depth > 0 ? 12 : 7)
     x, y, n, k = pick(s, FLOATS), pick(s, FLOATS), pick(s, COUNTS), pick(s, COUNTS)
-    kind <= 1 ? [Call(x, ask, y)] :
+    kind <= 1 ? [Call(x, kind == 0 ? ask : tell, y)] :
     kind == 2 ? [call(x, mix, x, y)] :
     kind == 3 ? [call(n, count_of, k, x)] :
     kind == 4 ? [call(:go, above, :a, :b)] :

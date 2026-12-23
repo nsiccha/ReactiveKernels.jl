@@ -250,7 +250,7 @@ end
         values .= vec(sum(abs2, positions; dims = 1)) ./ 2
         gradients .= .-positions
     end
-    for c in (cut, Cut(update_in_place(cut.procedure), cut.callee, cut.phase, cut.request, cut.supplied, cut.carried, cut.inputs, cut.results, cut.result_names, cut.sites, cut.finished))
+    for c in (cut, Cut(cut, update_in_place(cut.procedure)))
         empty!(asked)
         m = prepare_device(c, slots, downhill, x[:, 1], 0.5, 3, true)
         numbers, results, before = fill(-9, slots), (zero(x), zeros(slots), fill(false, slots)), copy(x)
@@ -267,6 +267,80 @@ end
         again = map(zero, results)
         @test launch!(m, supply!, numbers, again, (x, 0.5, steps, allowed))[1:4] == zeros(4) && all(s -> again[1][:, s] == results[1][:, s], 1:4)
     end
+end
+
+@testset "slots that wait for different calls between the kernels" begin
+    V = Vector{Float64}
+    slope, scale = External(:slope; inputs = (V,), outputs = (Float64, V)), External(:scale; inputs = (Float64,), outputs = (Float64,))
+    p = Procedure(:scaled; inputs = [:x => V, :h => Float64, :limit => Float64, :n => Int], outputs = (:x, :value, :h), types = (; far = Bool),
+        body = [Call((:value, :g), slope, :x), Repeat(:n, [Call(:far, FunctionCallee(:beyond, >), (:value, :limit)),
+            If(:far, [Call(:h, scale, :h)], Step[]), Call(:x, FunctionCallee(:moved, (x, g, h) -> x .- h .* g), (:x, :g, :h)),
+            Call((:value, :g), slope, :x)])])
+    given = (; slope = x -> (sum(abs2, x) / 2, 1x), scale = h -> h / 2)
+    slots = 5
+    x = [s * sin(i + s) for i in 1:3, s in 1:slots]
+    h, n = [0.5, 0.4, 0.3, 0.2, 0.1], [3, 0, 5, 1, 4]
+    c = cut_at(p, :slope, :scale)
+    masks = Pair{Symbol,Vector{Bool}}[]
+    supply = (; slope = ((values, gradients), (positions,), waiting) -> (push!(masks, :slope => copy(waiting));
+            values .= vec(sum(abs2, positions; dims = 1)) ./ 2; gradients .= positions),
+        scale = ((halves,), (steps,), waiting) -> (push!(masks, :scale => copy(waiting)); halves .= steps ./ 2))
+    for c in (c, Cut(c, update_in_place(c.procedure)))
+        empty!(masks)
+        m = prepare_device(c, slots, given, 4 .* x[:, 1], 0.5, 1.0, 2)
+        numbers, results = fill(-9, slots), (zero(x), zeros(slots), zeros(slots))
+        @test launch!(m, supply, numbers, results, (x, h, 1.0, n)) == zeros(slots)
+        for s in 1:slots
+            e = interpret(p, x[:, s], h[s], 1.0, n[s]; externals = given)
+            @test results[1][:, s] ≈ e.x && results[2][s] ≈ e.value && results[3][s] ≈ e.h
+        end
+        # No function is called without a slot that waits for it, and some calls serve a part of the slots.
+        @test all(any ∘ last, masks) && any(!all ∘ last, masks) && Set(first.(masks)) == Set([:slope, :scale])
+    end
+    @test_throws "pass one function for each" prepare_device(c, slots, given.slope, x[:, 1], 0.5, 1.0, 2)
+end
+
+@noinline bytes_of(m::M, inputs::I) where {M,I} = @allocated m(inputs...)
+# A tuple that is made before a call and read after it, with a tuple inside it.
+@testset "a method that takes, keeps and returns tuples" begin
+    V = Vector{Float64}
+    slope = External(:slope; inputs = (V,), outputs = (V,))
+    pack(x, h) = (2 .* x, (; h, sizes = (length(x), x .+ h)))
+    use(pair, g) = pair[1] .* pair[2].h .+ pair[2].sizes[2] .- g
+    p = Procedure(:packed; inputs = [:x => V, :h => Float64, :n => Int], outputs = (:x, :pair),
+        body = [Call(:pair, FunctionCallee(:pack, pack), (:x, :h)), Repeat(:n, [Call(:g, slope, :x),
+            Call(:x, FunctionCallee(:use, use), (:pair, :g)), Call(:pair, FunctionCallee(:pack, pack), (:x, :h))])])
+    given = (; slope = x -> x ./ 4)
+    slots = 3
+    x, h, n = [sin(i + 2s) for i in 1:4, s in 1:slots], [0.1, 0.2, 0.3], [2, 0, 3]
+    fields(t) = (t[1], t[2].h, t[2].sizes...)
+    room() = (zeros(4, slots), (; h = zeros(slots), sizes = (zeros(Int, slots), zeros(4, slots))))
+    right((states, pairs), items = 1:slots) = all(items) do s
+        e = interpret(p, x[:, s], h[s], n[s]; externals = given)
+        states[:, s] ≈ e.x && all(map((r, v) -> part(r, s) ≈ v, fields(pairs), fields(e.pair)))
+    end
+    c = cut_at(p, :slope)
+    @test :pair in c.carried
+    supply!((gradients,), (positions,), waiting) = gradients .= positions ./ 4
+    for c in (c, Cut(c, update_in_place(c.procedure)))
+        m, results = prepare_device(c, slots, given.slope, x[:, 1], 0.1, 2), (zero(x), room())
+        @test launch!(m, supply!, fill(-1, slots), results, (x, h, n)) == zeros(slots) && right(results)
+    end
+    # Whole, for a batch and for one item, and as an input.
+    m = prepare_device(p, slots; storage = storage_needed(p, x[:, 1], 0.1, 3; externals = given), externals = given)
+    results = (zero(x), room())
+    @test launch!(m, fill(-1, slots), results, (x, h, n)) == zeros(slots) && right(results)
+    one, arguments = prepare_single(p; externals = given), (x[:, 1], 0.1, 2)
+    @test one(arguments...) == interpret(p, arguments...; externals = given)
+    bytes_of(one, arguments)
+    @test bytes_of(one, arguments) == 0
+    q = Procedure(:unpacked; inputs = [:pair => typeof(pack(x[:, 1], 0.1)), :g => V], outputs = :y,
+        body = [Call(:y, FunctionCallee(:use, use), (:pair, :g))])
+    m, y = prepare_device(q, slots; storage = storage_needed(q, pack(x[:, 1], 0.1), x[:, 1])), zero(x)
+    @test launch!(m, fill(-1, slots), (y,), (results[2], x)) == zeros(slots)
+    @test all(s -> y[:, s] ≈ use(pack(results[1][:, s], h[s]), x[:, s]), 1:slots)
+    # A part with another number of slots is refused like any other array.
+    @test_throws DimensionMismatch launch!(m, fill(-1, slots), (y,), ((results[2][1][:, 1:2], results[2][2]), x))
 end
 
 # Arrays that are reserved before the call and written after it.

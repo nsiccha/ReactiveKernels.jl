@@ -717,6 +717,27 @@ else
             "at mapped index 1: Error(at mapped index 2: the value must be allowed")
         @test startswith(reported(run(:again, :failure).checked), "Error(at mapped index 1: indexed storage index is out of range")
     end
+
+    # The key of a random number generator is an integer natively and a JAX key here.
+    @testset "a value that only open calls read has the type of its target" begin
+        draw = External(:draw; inputs = (UInt64, Vector{Float64}), outputs = (UInt64, Vector{Float64}))
+        walk = Procedure(:walk; inputs = [:key => UInt64, :x => Vector{Float64}, :n => Int], outputs = (:x, :key),
+            body = [Repeat(:n, [Call((:key, :x), draw, (:key, :x))])])
+        @test interpret(walk, UInt64(3), [1.0], 2; externals = (; draw = (key, x) -> (key + 1, x .+ key))) == (; x = [8.0], key = UInt64(5))
+        @test run_python(jax_function(walk), """
+
+            def draw(key, x):
+                key, used = jax.random.split(key)
+                return key, x + jax.random.normal(used, x.shape)
+
+            key = first = jax.random.key(1)
+            x = start = jnp.arange(3.0)
+            for _ in range(4):
+                key, x = draw(key, x)
+            moved, last = jax.jit(lambda key, x: walk((draw,), key, x, 4))(first, start)
+            print(bool(jnp.allclose(moved, x)), bool(jnp.all(jax.random.key_data(last) == jax.random.key_data(key))))
+            """) == "True True\n"
+    end
     end
 end
 

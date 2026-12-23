@@ -147,6 +147,8 @@ struct Slot{A<:AbstractArray}
     array::A
     slot::Int
 end
+# A value that is a tuple has an array for each of its parts.
+const Several = Union{Tuple,NamedTuple}
 @inline deliver!(arena::Arena, s::Slot{<:AbstractVector}, value::Number) = _set!(s.array, value, s.slot)
 @inline function deliver!(arena::Arena, s::Slot, value::AbstractArray)
     before = (s.slot - 1) * length(value)
@@ -154,9 +156,20 @@ end
         _set!(s.array, _read(value, i), before + i)
     end
 end
+@inline deliver!(arena::Arena, s::Several, value::Several) = _each(deliver!, arena, Tuple(s), Tuple(value))
+# What is done to every entry of a tuple, tuples inside it included: `map` with
+# a closure would call itself for those, which Julia then compiles to a call
+# that allocates.
+@inline _entries(f::F, y, x::NamedTuple{N}) where {F,N} = NamedTuple{N}(_entries(f, y, Tuple(x)))
+@inline _entries(f, y, ::Tuple{}) = ()
+@inline _entries(f::F, y, x::Tuple) where {F} = (f(y, first(x)), _entries(f, y, Base.tail(x))...)
+@inline _each(f, arena, ::Tuple{}, ::Tuple{}) = nothing
+@inline _each(f::F, arena, s::Tuple, value::Tuple) where {F} =
+    (f(arena, first(s), first(value)); _each(f, arena, Base.tail(s), Base.tail(value)))
 # Whether a result has the size of its destination. An array that is only
 # reserved has no entries yet and leaves the destination as it is.
 @inline fits_result!(arena::Arena, destination, value) = nothing
+@inline fits_result!(arena::Arena, s::Several, value::Several) = _each(fits_result!, arena, Tuple(s), Tuple(value))
 @inline fits_result!(arena::Arena, s::Slot{<:AbstractArray{<:Any,M}}, value::AbstractArray{<:Any,N}) where {M,N} =
     _reserved(value) || (M == N + 1 && size(value) == ntuple(d -> size(s.array, d), Val(N))) || fail!(arena, WRONG_SHAPE)
 @inline load(arena::Arena, s::Slot{<:AbstractVector}) = _get(s.array, s.slot)
@@ -169,6 +182,7 @@ end
     out
 end
 @inline load(arena::Arena, value::Number) = value
+@inline load(arena::Arena, values::Several) = _entries(load, arena, values)
 
 """
     Shared(array)
@@ -184,18 +198,19 @@ end
 # then has one type.
 @inline owned(x) = x
 @inline owned(x::SharedArray) = copy(x)
+@inline owned(x::Several) = _entries((_, y) -> owned(y), nothing, x)
 @inline own_result(x) = owned(x)
-@inline own_result(x::Tuple) = map(owned, x)
 
 @inline _on_slot(x::AbstractArray, slot) = Slot(x, slot)
+@inline _on_slot(x::Several, slot) = _entries((s, y) -> _on_slot(y, s), slot, x)
 @inline _on_slot(x, slot) = x
 
 """
     run_slot!(f, callees, buffers, shadows, slot, slots, results, inputs) -> number
 
 Run a [`device_function`](@ref) for one slot: an array of `inputs` and
-`results` has the slots as its last axis; a number and a [`Shared`](@ref) array
-are the same for all. This is the body of a kernel over the slots. `buffers` is a tuple of flat
+`results` has the slots as its last axis, also inside a tuple; a number and a
+[`Shared`](@ref) array are the same for all. This is the body of a kernel over the slots. `buffers` is a tuple of flat
 vectors, one per element type, each with room for all slots. `shadows` is a
 second such tuple: all zero for a method that takes a derivative inside, and
 of vectors without entries for any other.
@@ -301,7 +316,7 @@ function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple)
         buffers() = map(T -> zeros(T, entries), types)
         number = GC.@preserve numbers begin
             arena = Arena(buffers(), OwnCounters{true}(pointer(numbers), n), 1, 1, buffers())
-            _run_slot!(f, called, arena, map(_ -> Nowhere(), p.outputs), map(x -> x isa AbstractArray ? Whole(x) : x, inputs))
+            _run_slot!(f, called, arena, map(_ -> Nowhere(), p.outputs), map(_whole, inputs))
         end
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE
@@ -317,6 +332,9 @@ struct Whole{A<:AbstractArray}
     array::A
 end
 struct Nowhere end
+@inline _whole(x) = x
+@inline _whole(x::AbstractArray) = Whole(x)
+@inline _whole(x::Several) = _entries((_, y) -> _whole(y), nothing, x)
 @inline _on_slot(x::Union{Whole,Nowhere}, slot) = x
 @inline load(arena::Arena, w::Whole) = store_all!(allocate(arena, eltype(w.array), size(w.array)), w.array)
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
@@ -326,7 +344,7 @@ struct Nowhere end
 
 Run a method for every slot. An array of `inputs` has the slots as its last
 axis; a number and a [`Shared`](@ref) array are the same for all. `results` holds one array per
-output, with the slots as its last axis. `numbers` gets each slot's number: 0,
+output, with the slots as its last axis. A value that is a tuple is a tuple of such arrays. `numbers` gets each slot's number: 0,
 or where it failed ([`device_function`](@ref)), and a slot that failed writes
 no result. An array with another number of slots is a `DimensionMismatch`. For arrays of another device, load KernelAbstractions; the call
 returns when the device has finished.
@@ -343,8 +361,9 @@ end
 function check_slots(slots::Int, numbers, results::Tuple, inputs::Tuple)
     foreach_of(x -> _check_slots(slots, x), (numbers, results..., inputs...))
 end
-@inline foreach_of(f, x::Tuple) = (map(f, x); nothing)
+@inline foreach_of(f, x::Tuple...) = (map(f, x...); nothing)
 _check_slots(slots::Int, x) = nothing
+_check_slots(slots::Int, x::Several) = foreach_of(y -> _check_slots(slots, y), Tuple(x))
 _check_slots(slots::Int, x::AbstractArray) = size(x, ndims(x)) == slots || throw(DimensionMismatch(
     "a method of $slots slots got an array of the size $(size(x)), whose last axis is not the slots"))
 

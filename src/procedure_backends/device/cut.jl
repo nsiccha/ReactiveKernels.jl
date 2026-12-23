@@ -20,9 +20,10 @@ end
 
 A cut method ready to run for `slots` items at once, with its calls made
 between the kernels. One item runs first on the CPU, with the arguments
-`inputs` and `supply(request...)` for the calls. That run measures the storage
+`inputs` and `supply(request...)` for the calls; a cut at several names takes
+one function for each, `(; slope = f, scale = g)`. That run measures the storage
 one slot needs and the sizes of the arrays the method keeps, which are the
-same for every slot. `storage` can ask for more.
+same for every slot, so it has to make each call. `storage` can ask for more.
 """
 function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pair{Type,Int}[],
                         externals::NamedTuple = NamedTuple(), to = identity)
@@ -35,37 +36,58 @@ function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pai
     f, called = compiled(device_function(q)), device_callees(q; externals)
     values = Procedures.first_values(c, inputs)
     for (n, size) in sizes
-        n in c.inputs || size === () || (values[n] = zeros(eltype(Procedures.type_of(q, n)), size))
+        n in c.inputs || n === c.phase || (values[n] = _zeros(Procedures.type_of(q, n), size))
     end
-    # The size of a value for one slot, and none for an array nothing is written to.
-    size_of(n) = get(sizes, n, ntuple(_ -> 0, ndims(Procedures.type_of(q, n))))
-    blank(n, more...) = (T = Procedures.type_of(q, n); zeros(T <: AbstractArray ? eltype(T) : T, size_of(n)..., more...))
+    # A value for one slot or for `more` of them, without entries where nothing is written to.
+    blank(n, more...) = _zeros(Procedures.type_of(q, n), get(sizes, n, nothing), more...)
     # What is only reserved when a slot waits has an array all the same.
-    held_as(n, x) = !(x isa Procedures.Reserved) ? x : ndims(Procedures.type_of(q, n)) == 0 ? blank(n)[] : blank(n)
+    held_as(n, x) = x isa Procedures.Reserved ? blank(n) : x
     Procedures.drive!(c, supply, values) do arguments...
         for (T, n) in storage_used(q, f, called, arguments)
             entries[T] = max(n, get(entries, T, 0))
         end
         Tuple(map(held_as, q.outputs, collect(Any, interpret(q, arguments...; externals))))
     end
-    array(n) = to(blank(n, Int(slots)))
+    array(n) = moved(to, blank(n, Int(slots)))
     # The results of the call have the sizes `supply` gave them.
-    foreach(n -> sizes[n] = _size(values[n]), c.supplied)
-    held = Dict{Symbol,Any}(n => array(n) for n in unique([q.outputs; c.supplied]) if !(n in c.results))
+    supplied = reduce(vcat, (call.supplied for call in c.calls))
+    foreach(n -> sizes[n] = _sizes(values[n], nothing), supplied)
+    held = Dict{Symbol,Any}(n => array(n) for n in unique([q.outputs; supplied]) if !(n in c.results))
     DeviceCut(c, prepare_device(q, slots; storage = entries, externals, to), to(zeros(Int, slots)), to(fill(false, slots)), held)
 end
-_size(x) = x isa AbstractArray ? size(x) : ()
+# The size of a kept value: `()` for a number, and for a tuple one size for each
+# part. `before` is the size it had at an earlier entry, or `nothing`. An array
+# that is not assigned yet has no entries, and does not count.
+_sizes(x::Number, before) = ()
+function _sizes(x::AbstractArray, before)
+    before === nothing || prod(before) == 0 || before == size(x) || (isempty(x) && return before) ||
+        throw(DimensionMismatch(string("in the sizes ", before, " and ", size(x))))
+    size(x)
+end
+_sizes(x::Several, before) = map(_sizes, Tuple(x), before === nothing ? map(_ -> nothing, Tuple(x)) : before)
+# Zeros for a value of a type and such a size, for one slot or for `more` of them.
+_zeros(::Type{T}, size) where {T<:Number} = zero(T)
+_zeros(::Type{T}, size, slots::Int) where {T<:Number} = zeros(T, slots)
+_zeros(::Type{A}, size, more...) where {A<:AbstractArray} =
+    zeros(eltype(A), (size === nothing ? ntuple(_ -> 0, ndims(A)) : size)..., more...)
+_zeros(::Type{T}, size, more...) where {T<:Tuple} = Tuple(_zeros(F, size === nothing ? nothing : size[k], more...)
+    for (k, F) in enumerate(fieldtypes(T)))
+_zeros(::Type{NamedTuple{names,T}}, size, more...) where {names,T} = NamedTuple{names}(_zeros(T, size, more...))
+_can_keep(@nospecialize(T)) = T <: Several ? all(_can_keep, fieldtypes(T)) : T <: Union{Number,AbstractArray}
+
 function _record_sizes!(sizes, q, returned)
     for (n, x) in zip(q.outputs, length(q.outputs) == 1 ? (returned,) : Tuple(returned))
-        Procedures.type_of(q, n) <: Union{Number,AbstractArray} || throw(ProcedureError("procedure `", q.name,
-            "` keeps `", n, "` between two entries, which is neither a number nor an array"))
-        # An array that is not assigned yet has no entries, and one that is only reserved no size.
+        T = Procedures.type_of(q, n)
+        _can_keep(T) || throw(ProcedureError("procedure `", q.name, "` keeps `", n,
+            "` between two entries, which is no number, no array and no tuple of them: ", T))
+        # What is only reserved has no size.
         x isa Procedures.Reserved && continue
-        now, before = _size(x), get(sizes, n, nothing)
-        x isa AbstractArray && isempty(x) && before !== nothing && continue
-        before === nothing || prod(before) == 0 || before == now || throw(ProcedureError("procedure `", q.name,
-            "` keeps `", n, "` between two entries in the sizes ", before, " and ", now, "; a slot's arrays keep their size"))
-        sizes[n] = now
+        sizes[n] = try
+            _sizes(x, get(sizes, n, nothing))
+        catch e
+            e isa DimensionMismatch || rethrow()
+            throw(ProcedureError("procedure `", q.name, "` keeps `", n, "` between two entries ", e.msg, "; a slot's arrays keep their size"))
+        end
     end
     returned
 end
@@ -77,7 +99,10 @@ Run a cut method for every slot to its end. Between two kernels
 `supply!(supplied, request, waiting)` makes the call for all slots at once: it
 reads the arrays of the tuple `request` and writes those of `supplied`, each
 with the slots as its last axis. `waiting` says which slots wait for the call;
-the others need no result. The arrays are the same ones at every call.
+the others need no result. The arrays are the same ones at every call. A cut
+at several names takes one such function for each, `(; slope = f!, scale = g!)`;
+between two kernels each is called at most once, and only when a slot waits
+for it.
 
 `numbers` gets 0 or the first failure of each slot, as an entry of
 `error_sites(cut.procedure)`. A slot that failed is not run further, and its
@@ -91,22 +116,31 @@ function launch!(d::DeviceCut, supply!::F, numbers::AbstractVector{Int}, results
     at = merge(d.values, Dict{Symbol,Any}(zip(c.results, results)))
     for (n, x) in zip(c.inputs, inputs)
         # An input the method assigns is kept in an array of its own.
-        haskey(at, n) ? (at[n] .= _everywhere(x)) : (at[n] = x)
+        haskey(at, n) ? _fill!(at[n], x) : (at[n] = x)
     end
     phase = at[c.phase]
     fill!(phase, 1)
     fill!(numbers, 0)
     taken, given = Tuple(at[n] for n in q.inputs), Tuple(at[n] for n in q.outputs)
-    supplied, request = Tuple(at[n] for n in c.supplied), Tuple(at[n] for n in c.request)
+    suppliers = Procedures.suppliers_of(c, supply!)
+    arrays = map(call -> (Tuple(at[n] for n in call.supplied), Tuple(at[n] for n in call.request)), Tuple(c.calls))
+    # The call each phase waits for: none on the first entry and when finished.
+    waits_for = (0, c.waits_for..., 0)
     while true
         launch!(d.method, d.numbers, given, taken)
         # A slot that failed idles from here on, and its first number stays.
         numbers .= ifelse.(numbers .== 0, d.numbers, numbers)
         phase .= ifelse.(numbers .== 0, phase, c.finished)
-        d.waiting .= phase .!= c.finished
-        any(d.waiting) || return numbers
-        supply!(supplied, request, d.waiting)
+        waited = false
+        for (j, (supplied, request)) in enumerate(arrays)
+            d.waiting .= getindex.(Ref(waits_for), phase) .== j
+            any(d.waiting) || continue
+            suppliers[j](supplied, request, d.waiting)
+            waited = true
+        end
+        waited || return numbers
     end
 end
-_everywhere(x) = x
-_everywhere(x::Shared) = x.array
+_fill!(to, x) = (to .= x; nothing)
+_fill!(to, x::Shared) = _fill!(to, x.array)
+_fill!(to::Several, x::Several) = foreach_of(_fill!, Tuple(to), Tuple(x))

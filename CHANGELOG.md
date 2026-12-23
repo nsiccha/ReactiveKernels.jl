@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.261
+
+- `cut_at(procedure, names...)` cuts a method at several open calls at once.
+  `Cut` lists them in `calls`, and `waits_for` says which one a phase waits
+  for; a cut at one name keeps `callee`, `request` and `supplied`. `run_cut`,
+  `prepare_device` and `launch!` take one function for each name. A batch
+  makes each call for the items that wait for it.
+- `cut_at` cuts at a call in the test of a `while`, which it refused.
+- `KernelSpec(procedure)` turns a mapped kernel into a loop, so `cpp_source`,
+  `cpp_entry`, `jax_source` and derivative kernels take a method with mapped
+  kernels. Results of different sizes now fail with "replacement slice axes",
+  still a `DimensionMismatch`.
+- `jax_source` translates a comprehension whose elements are matrices or larger
+  arrays, and `stack` of a list of them.
+- In the device form a value may be a tuple of numbers, arrays and further
+  tuples: as an input, as a result, and kept between two entries of a cut.
+
 ## 0.2.260
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as

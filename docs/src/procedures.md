@@ -73,6 +73,8 @@ downhill(x) = (sum(abs2, x) / 2, -x)
 interpret(descent, [1.0, -2.0], 0.5, 3; externals = (; slope = downhill))
 ```
 
+A value that only open calls read may have another type on another target. State the type it has in native Julia, such as `UInt64` for the key of a random number generator. A printed JAX function hands on what it is given, so its caller passes a JAX key.
+
 ## Loops that can run together
 
 A loop runs in order. `independent = true` states that no pass reads or replaces a slice that another pass replaces, so a target may run all passes at once. Here each slot of a batch moves the column that `which` names, and a slot that is not `active` is padding.
@@ -101,7 +103,7 @@ In JAX such a loop is one `jax.vmap`, and every array is written once after it, 
 
 A transform takes a form and returns a form, so every target gets it. They apply in this order, and each is optional.
 
-1. `cut_at(procedure, name)` cuts a method at an open call. The cut method returns the arguments of the call and is entered again with its results. A driver can then make the calls, for many chains at once or on another device.
+1. `cut_at(procedure, names...)` cuts a method at one open call or at several. The cut method returns the arguments of the call and is entered again with its results. A driver can then make the calls, for many chains at once or on another device. A cut at several names returns a phase that says which call it waits for, and a driver takes one function for each: `(; slope = f, scale = g)`.
 2. `batched(procedure; whole)` applies a method to every item of a batch, stacked along a new last axis. Inputs named in `whole` are shared. All items have arrays of the same size.
 3. `update_in_place(procedure)` writes replaced slices into the existing array, and adds the copies that keep the results the same. Use it for a method that fills a table in a loop: prepared without allocation on a CPU, a NUTS subtree in 1,000 dimensions then took 25 µs instead of 56 µs.
 

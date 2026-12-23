@@ -54,7 +54,9 @@ mutable struct OwnResult{T}
 end
 own_result(p, ::Type{Array{T,N}}) where {T,N} = OwnResult(Array{T,N}(undef, ntuple(_ -> 0, Val(N))))
 own_result(p, ::Type{T}) where {T} = isbitstype(T) ? OwnResult{T}(_nothing_yet(T)) :
-    throw(ProcedureError("a result of type ", T, " of procedure `", p.name, "` is neither an `Array` nor plain data"))
+    T <: Tuple && isconcretetype(T) ? map(F -> own_result(p, F), fieldtypes(T)) :
+    T <: NamedTuple && isconcretetype(T) ? NamedTuple{fieldnames(T)}(map(F -> own_result(p, F), fieldtypes(T))) :
+    throw(ProcedureError("a result of type ", T, " of procedure `", p.name, "` is neither an `Array`, nor plain data, nor a tuple of them"))
 _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(map(_nothing_yet, fieldtypes(T))) :
     T <: Tuple ? map(_nothing_yet, fieldtypes(T)) : throw(ProcedureError("cannot keep a result of type ", T))
 @inline _on_slot(x::OwnResult, slot) = x
@@ -67,8 +69,10 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
         @inbounds into[i] = _read(value, i)
     end
 end
-@inline _result(results::NamedTuple{<:Any,<:Tuple{Any}}) = first(results).value
-@inline _result(results::NamedTuple) = map(r -> r.value, results)
+@inline _result(results::NamedTuple{<:Any,<:Tuple{Any}}) = _value(first(results))
+@inline _result(results::NamedTuple) = map(_value, results)
+@inline _value(r::OwnResult) = r.value
+@inline _value(r::Several) = _entries((_, y) -> _value(y), nothing, r)
 
 function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
     while true
@@ -91,8 +95,6 @@ end
         (number, status(arena))
     end
 end
-@inline _whole(x::AbstractArray) = Whole(x)
-@inline _whole(x) = x
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
