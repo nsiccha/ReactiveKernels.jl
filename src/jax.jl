@@ -4783,12 +4783,15 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
     ctx.host === nothing || return _host_conditional(ctx, condition, then_build, else_build)
     # A prepared Bool deciding a branch decides it while tracing.
     condition = _jax_static_scalar!(ctx, condition)
+    seldom = !condition.static && condition.origin === _JaxBranchMark(:seldom)
+    always = !condition.static && condition.origin === _JaxBranchMark(:only_saves_work)
     # A condition known while emitting (`n === nothing` on a singleton) takes
-    # its arm alone: the other is not translated, as Julia never runs it.
-    if condition.code in ("True", "False")
+    # its arm alone: the other is not translated, as Julia never runs it. So
+    # does a branch that only saves work.
+    if always || condition.code in ("True", "False")
         saved = copy(ctx.locals)
         try
-            return (condition.code == "True" ? then_build : else_build)()
+            return (always || condition.code == "True" ? then_build : else_build)()
         finally
             empty!(ctx.locals); merge!(ctx.locals, saved)
         end
@@ -4822,7 +4825,7 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
     # Logical array lengths cross a branch as runtime values alongside the
     # physical arrays. A local length name cannot escape either arm's scope.
     if A !== Union{} && B !== Union{}
-        port = _jax_conditional_ports(ctx, condition, then_built, else_built, T)
+        port = _jax_conditional_ports(ctx, condition, then_built, else_built, T, seldom)
         port === nothing || return condition.static ? port :
             _jax_authored_branch_types(port, then_built.value, else_built.value)
     end
@@ -4847,12 +4850,12 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
         return _jax_bind!(ctx, :value, _PyVal(value, T, v.static, v.extent,
             v.limit, v.padded, v.origin, v.field_extents))
     end
-    selected = _jax_selection(ctx, condition, then_built, else_built, T)
+    selected = seldom ? nothing : _jax_selection(ctx, condition, then_built, else_built, T)
     selected === nothing || return bounded(selected)
     then_arm = _jax_emit_arm!(ctx, then_built, T)
     else_arm = _jax_emit_arm!(ctx, else_built, T)
-    branch = _PyVal("jax.lax.cond(" * condition.code * ", " * _jax_typed_arm(then_arm, T) * ", " *
-                    _jax_typed_arm(else_arm, T) * ")", T)
+    branch = _PyVal(_jax_branch_call(ctx, "jax.lax.cond", condition, _jax_typed_arm(then_arm, T),
+                                     _jax_typed_arm(else_arm, T), seldom), T)
     # An arm with a runtime check runs even when the branch value is unused.
     bounded(_JAX_EFFECTS[] == effects ? branch : _jax_bind!(ctx, :branch, branch))
 end
@@ -8052,6 +8055,30 @@ def _rk_any_active_batch(axis_size, in_batched, active):
     # Re-enter the reduction so enclosing maps also contribute their flags.
     return _rk_any_active(active), False
 """
+# A branch whose first arm the author calls `seldom` taken. Under `jax.vmap` a
+# condition per lane runs both arms for every lane. Here the arm runs only
+# where some lane of the enclosing maps takes it.
+# A condition marked `only_saves_work` prints the first arm alone.
+struct _JaxBranchMark
+    name::Symbol
+end
+const _JAX_SELDOM = """
+def _rk_seldom(branch, predicate, yes, no):
+    # A false predicate runs `no` alone, in the shapes `branch` gives it.
+    return jax.lax.cond(_rk_any_active(predicate), lambda: branch(predicate, yes, no),
+                        no if branch is jax.lax.cond else lambda: branch(False, yes, no))
+"""
+function _jax_function_call(::_JaxContext, f::Union{typeof(seldom),typeof(only_saves_work)}, args::Vector{_PyVal})
+    c = only(args)
+    c.static || c.origin isa _JaxPreparedScalar ? c :
+        _PyVal(c.code, c.T, false, c.extent, c.limit, c.padded, _JaxBranchMark(nameof(f)), c.field_extents)
+end
+function _jax_branch_call(ctx, branch, condition, yes, no, seldom)
+    arguments = condition.code * ", " * yes * ", " * no * ")"
+    seldom || return branch * "(" * arguments
+    _jax_helper!(ctx, "_rk_any_active", _JAX_ANY_ACTIVE)
+    _jax_helper!(ctx, "_rk_seldom", _JAX_SELDOM) * "(" * branch * ", " * arguments
+end
 Base.include_dependency(joinpath(@__DIR__, "jax_guarded_expm.py"))
 const _JAX_GUARDED_EXPM = read(joinpath(@__DIR__, "jax_guarded_expm.py"), String)
 

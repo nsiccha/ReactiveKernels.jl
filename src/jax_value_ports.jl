@@ -58,7 +58,7 @@ function _jax_port_pack_as(ctx, v, layout)
     "(" * v.code * ", jnp.asarray(" * extent * ", dtype=jnp.int64))"
 end
 
-function _jax_conditional_ports(ctx, condition, a, b, T)
+function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
     any(arm -> !isempty(arm.value.extent) || any(!isempty, arm.value.field_extents), (a, b)) ||
         return nothing
     converted = map((a, b)) do arm
@@ -134,7 +134,7 @@ function _jax_conditional_ports(ctx, condition, a, b, T)
         op = mixed ? _jax_helper!(ctx, "_rk_matrix_cond", _JAX_MATRIX_COND) :
              layout == 1 && T isa Type && T <: Union{AbstractVector{<:Number},Matrix{<:Number}} ?
              _jax_helper!(ctx, "_rk_row_cond", _JAX_ROW_COND) : "jax.lax.cond"
-        _PyVal(op * "(" * condition.code * ", " * yes.callable * ", " * no.callable * ")", Any)
+        _PyVal(_jax_branch_call(ctx, op, condition, yes.callable, no.callable, seldom), Any)
     end
     result = _jax_bind!(ctx, :branch, value)
     mixed && return _PyVal(result.code * "[0]", T, false, result.code * "[1]",

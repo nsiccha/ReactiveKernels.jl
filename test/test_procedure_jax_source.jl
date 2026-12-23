@@ -91,7 +91,7 @@ end
 
 @testset "a truth value is selected, not branched on" begin
     onward, rooted, number = jax_source(ONWARD), jax_source(ROOTED), jax_source(NUMBER)
-    @test count("jnp.where(first, when_first(", onward.text) == 1 && !occursin("jax.lax.cond", onward.text)
+    @test count("jnp.where(first, when_first(", onward.text) == 1 && !occursin("jax.lax.cond(first", onward.text)
     # A kernel that may fail, and a result a gradient passes through, stay branches.
     @test occursin("jax.lax.cond(first", rooted.text) && occursin("jax.lax.cond(first", number.text)
     @test !jax_has_checks(onward) && jax_has_checks(rooted) && !jax_has_checks(number)

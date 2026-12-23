@@ -174,7 +174,7 @@ end
 
 function _cut_step!(x::_Cutter, out, run, s::If, flush)
     condition = _saved!(x, run, s, s.condition, :taken)
-    _enter!(() -> If(condition, _cut_block(x, s.yes), _cut_block(x, s.no)), x, out, run, flush)
+    _enter!(() -> If(condition, _cut_block(x, s.yes), _cut_block(x, s.no); mark = _cut_mark(s)), x, out, run, flush)
 end
 
 function _cut_step!(x::_Cutter, out, run, s::Switch, flush)
@@ -237,7 +237,10 @@ end
 
 # What a branch joins and a loop threads changes with the cut.
 _without_hints(s::Step) = with_blocks(s, (map(_without_hints, b) for b in blocks(s))...)
-_without_hints(s::If) = If(s.condition, map(_without_hints, s.yes), map(_without_hints, s.no))
+_without_hints(s::If) = If(s.condition, map(_without_hints, s.yes), map(_without_hints, s.no); mark = _cut_mark(s))
+# What an arm that only saves work gives where the condition is false would be in
+# the state a cut procedure returns, and a call in it would keep a lane waiting.
+_cut_mark(s::If) = s.mark === :only_saves_work ? nothing : s.mark
 _without_hints(s::Repeat) =
     Repeat(s.count, s.index, s.first, map(_without_hints, s.body), nothing, s.until, s.next, s.independent)
 _without_hints(s::While) = While(map(_without_hints, s.test), s.condition, map(_without_hints, s.body))
@@ -261,7 +264,9 @@ driver.
 Calls in branches, loops and the test of a `while` are cut where they stand,
 any number of them. Refused: a mapped call. Cut before
 [`update_in_place`](@ref): a procedure that already says where storage is
-reused is refused, because the cut changes which names share storage.
+reused is refused, because the cut changes which names share storage. A branch
+marked `:only_saves_work` becomes an ordinary one, because the cut procedure
+returns its state.
 """
 function cut_at(p::Procedure, name::Symbol, more::Symbol...; phase::Symbol = :phase)
     names = (name, more...)
