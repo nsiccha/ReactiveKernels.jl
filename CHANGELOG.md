@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.262
+
+- The gradient of a `prepare_nonallocating` kernel no longer allocates for a
+  floating-point vector reshaped to a matrix beside another matrix, as in
+  `z .+ reshape(g.(x), 1, :)`, inside nested dotted calls, or as a factor of a
+  product, `z * reshape(g.(x), 1, :)`. Each such `reshape` cost 160 B per
+  reverse sweep on Julia 1.10: an array header and its shadow. The same holds
+  for `vec` of a matrix in such a dotted expression. `-`, `/`, `log`, `sqrt` and
+  other elementary functions count, not only `+`, `*` and `exp`
+  ([guide](docs/src/nonallocating.md)).
+
 ## 0.2.261
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
