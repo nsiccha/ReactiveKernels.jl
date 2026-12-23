@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.263
+
+- `prepare_nonallocating` keeps the storage of an `ad_value_and_gradient_kernel`
+  that a program calls, also in a loop: the arrays of the sub-kernel, their
+  shadows and the gradient. A warm call allocates nothing. The derivative is
+  Enzyme's as before.
+- It also keeps the storage of a kernel called in a loop or a comprehension, of a
+  comprehension of arrays or records, `[(; value, slope) for …]`, and of `stack`
+  of such a list.
+- It takes a statement with several results, `value, slope = g(x)`, which it
+  refused, loops with `break` and `continue`, and stores of whole columns and
+  ranges, `x[:, k] = v`.
+- A slice of an array with three or more axes, `x[:, j, k]`, no longer allocates
+  32 bytes per call there.
+
 ## 0.2.262
 
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
