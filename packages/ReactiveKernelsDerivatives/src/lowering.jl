@@ -7,13 +7,18 @@ struct Scope
     mod::Module
 end
 Base.copy(s::Scope) = Scope(copy(s.names), s.mod)
+"What a name holds after a branch that assigned it: one of two values."
+struct SetInBranch end
 
 const LOOPS = (:for, :while, :generator, :comprehension, :typed_comprehension, :flatten)
 
 lower!(b::Builder, s::Scope, x) = x
 lower!(b::Builder, s::Scope, ::LineNumberNode) = nothing
 function lower!(b::Builder, s::Scope, x::Symbol)
-    haskey(s.names, x) && return s.names[x]
+    if haskey(s.names, x)
+        s.names[x] isa SetInBranch && refuse("`", x, "` is assigned inside a branch and read after it")
+        return s.names[x]
+    end
     isdefined(s.mod, x) || refuse("`", x, "` is not defined in ", s.mod)
     GlobalRef(s.mod, x)
 end
@@ -39,7 +44,15 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         inside = copy(s)
         bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
         foreach(a -> lower!(b, inside, a), bindings)
-        lower!(b, inside, args[2])
+        # What the head of the `let` binds is new. Any other name of the outside
+        # is the same variable inside.
+        own = Set{Any}(Meta.isexpr(a, :(=), 2) ? (Meta.isexpr(a.args[1], :(::), 2) ? a.args[1].args[1] : a.args[1]) : a
+                       for a in bindings)
+        result = lower!(b, inside, args[2])
+        for (name, value) in inside.names
+            haskey(s.names, name) && !(name in own) && (s.names[name] = value)
+        end
+        result
     elseif head === :(::) && length(args) == 2
         lower!(b, s, args[1])
     elseif head === :if || head === :elseif
@@ -63,6 +76,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
         write!(b, Base.vect, (lower!(b, s, a) for a in args)...)
+    elseif head === :tuple && !any(a -> Meta.isexpr(a, (:(=), :parameters, :...)), args)
+        write!(b, tuple, (lower!(b, s, a) for a in args)...)
     elseif head === Symbol("'")
         write!(b, adjoint, lower!(b, s, args[1]))
     elseif head === :macrocall
@@ -95,16 +110,18 @@ end
 
 # Both blocks are written apart from each other, so that only one of them runs.
 function choice!(b::Builder, s::Scope, condition, yes, no)
+    assigned = Set{Symbol}()
     blocks = map((yes, no)) do ex
         arm, inside = nested(b), copy(s)
         result = lower!(arm, inside, ex)
         for (name, value) in inside.names
-            haskey(s.names, name) && s.names[name] !== value &&
-                refuse("`", name, "` is assigned again inside a branch")
+            haskey(s.names, name) && s.names[name] === value || push!(assigned, name)
         end
         checked = sized!(arm, result, arm.sizes)
         Block(arm.steps, Any[checked], arm.sizes)
     end
+    # An `if` has no names of its own, so these are seen after it.
+    foreach(name -> s.names[name] = SetInBranch(), assigned)
     types = Type[atom_type(b, only(block.results)) for block in blocks]
     allequal(types) || refuse("a branch gives ", join(types, " or "))
     name = fresh!(b, :chosen)

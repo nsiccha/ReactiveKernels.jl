@@ -11,7 +11,7 @@ struct Statement
     dotted::Bool
 end
 
-"An expression that is kept as written; nothing looks inside it."
+"An expression of calls that is kept as written; nothing looks inside it."
 struct Written
     name::Symbol
     expression::Any
@@ -138,9 +138,9 @@ over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; d
 # one size. Their number of axes is known here, their lengths when it runs.
 function one_size!(b::Builder, name, ref, args, types)
     arrays = Symbol[a for (a, T) in zip(args, types) if is_array(T) && a isa Symbol]
-    same = all(a -> ndims(b.types[a]) == ndims(b.types[name]), arrays)
     if name in b.active
-        same && length(arrays) == count(is_array, types) || refuse(show_call(ref, true),
+        length(arrays) == count(is_array, types) &&
+            all(a -> ndims(b.types[a]) == ndims(b.types[name]), arrays) || refuse(show_call(ref, true),
             " combines arrays with different numbers of axes, or an array that has no name")
         all(T -> is_array(T) || is_number(T), types) ||
             refuse(show_call(ref, true), " runs over something that is neither a number nor an array")
@@ -151,10 +151,11 @@ function one_size!(b::Builder, name, ref, args, types)
             push!(b.sizes, (first_size, other))
             b.parent[other] = first_size
         end
-    elseif !same || b.forward && length(arrays) > 1
+    elseif length(arrays) != 1 || count(!is_number, types) != 1
+        # The result can be larger than any one operand: it has a size of its own.
         return
     end
-    isempty(arrays) || (b.parent[name] = size_name(b, first(arrays)))
+    b.parent[name] = size_name(b, first(arrays))
     nothing
 end
 
@@ -162,7 +163,7 @@ end
 function sized!(b::Builder, a, sizes)
     for (x, y) in sizes
         checked = write!(b, with_one_size, a, x, y; base = a isa Symbol ? a : :v)
-        a isa Symbol && haskey(b.parent, a) && (b.parent[checked] = b.parent[a])
+        a isa Symbol && is_array(b.types[a]) && (b.parent[checked] = size_name(b, a))
         a = checked
     end
     a
@@ -231,6 +232,7 @@ function written(b::Builder, block::Block)
     read_by_calls = Dict{Symbol,Int}()
     for s in steps
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
+        s isa Written && count_names!(read_by_calls, s.expression)
     end
     moved = Dict{Symbol,Any}()
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
@@ -244,7 +246,7 @@ function written(b::Builder, block::Block)
                 push!(assignments, Expr(:(=), s.name, ex))
             end
         elseif s isa Written
-            push!(assignments, Expr(:(=), s.name, s.expression))
+            push!(assignments, Expr(:(=), s.name, with_moved(s.expression, moved)))
         else
             chosen = Expr(:if, s.condition, inner(b, s.yes), inner(b, s.no))
             names = length(s.names) == 1 ? only(s.names) : Expr(:tuple, s.names...)
@@ -253,6 +255,9 @@ function written(b::Builder, block::Block)
     end
     assignments, Any[spelled(b, a) for a in block.results]
 end
+with_moved(x, moved) = x
+with_moved(x::Symbol, moved) = get(moved, x, x)
+with_moved(x::Expr, moved) = Expr(x.head, (with_moved(a, moved) for a in x.args)...)
 function inner(b::Builder, block::Block)
     assignments, results = written(b, block)
     Expr(:block, assignments..., length(results) == 1 ? only(results) : Expr(:tuple, results...))

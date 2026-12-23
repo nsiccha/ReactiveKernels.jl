@@ -86,10 +86,10 @@ function total!(w::Sweep, x::Symbol)
     sum_ = isempty(whole) ? nothing : foldl((a, c) -> over_entries!(b, +, a, c), whole)
     entries = get(w.entries, x, nothing)
     entries === nothing && return sum_
-    # One new array, then each entry's part added to it, in one expression.
+    # One new array of the kind of `x`, then each entry's part added to it, in
+    # one expression.
     new = sum_ === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) :
-        is_number(atom_type(b, sum_)) ? Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, sum_)) :
-        Expr(:call, GlobalRef(Base, :copy), sum_)
+        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, sum_))
     for (c, index) in entries
         new = Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
     end

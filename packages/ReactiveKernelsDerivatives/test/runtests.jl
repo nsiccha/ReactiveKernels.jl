@@ -3,6 +3,7 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using DifferentiationInterface: AutoEnzyme
+using LinearAlgebra: dot
 import Enzyme
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
@@ -75,12 +76,16 @@ else
     end
 end
 
-# The best of many runs: what else the machine does only adds time.
+# The best of many runs: what else the machine does only adds time. What is
+# computed is added up, so that none of it can be left out.
+used(value::Number) = value
+used(both) = first(both) + sum(last(Tuple(both)))
+const USED = Ref(0.0)
 @noinline function seconds(f::F, args::A) where {F,A}
-    f(args...)
+    USED[] += used(f(args...))
     minimum(1:40) do _
         (@elapsed for _ in 1:200
-            f(args...)
+            USED[] += used(f(args...))
         end) / 200
     end
 end
@@ -141,6 +146,63 @@ end
     end
 end
 
+# Each of these once gave a wrong gradient without an error, an array that
+# somebody else holds, or an error for data that is allowed.
+const OFFSETS, scale = [1.0, 2.0, 3.0], 100.0
+@kernel larger_than_its_input(q::Vector{Float64}, z::Vector{Float64}) = begin
+    lp = sum(q[1] .+ (z .+ OFFSETS))
+end
+@kernel larger_beside_q(q::Vector{Float64}, z::Vector{Float64}) = begin
+    lp = sum(q .* (z .+ OFFSETS))
+end
+@kernel tuple_as_data(q::Vector{Float64}, z::Vector{Float64}) = begin
+    lp = sum(q[1] .+ (z .+ (1, 2, 3)))
+end
+@kernel set_in_a_let(q::Vector{Float64}) = begin
+    lp = begin
+        s = q[1]
+        let t = 2.0
+            s = s * t
+        end
+        s
+    end
+end
+@kernel set_in_a_branch(q::Vector{Float64}, first_one::Bool) = begin
+    lp = begin
+        if first_one
+            scale = q[1]
+        else
+            scale = 2 * q[1]
+        end
+        scale * q[2]
+    end
+end
+@kernel two_inputs(x::Vector{Float64}, y::Vector{Float64}) = begin
+    lp = sum(abs2, x .+ y)
+end
+const Record = @NamedTuple{y::Vector{Float64}}
+@kernel from_a_field(q::Vector{Float64}, rec::Record) = begin
+    lp = dot(rec.y, q)
+end
+@kernel counts_as_data(q::Vector{Float64}, k::Vector{Int}) = begin
+    lp = dot(k, q) + q[1]^2
+end
+@testset "found by review" begin
+    slope(kernel, args...) = prepare(gradient_kernel(kernel; active = :q); want = :q_bar)(args...)
+    @test slope(larger_than_its_input, [0.3], [0.5]) == [3.0]
+    @test_throws DimensionMismatch slope(larger_beside_q, [0.3], [0.5])
+    @test slope(larger_beside_q, [0.3, 0.1, 0.2], [0.5]) == [1.5, 2.5, 3.5]
+    @test slope(tuple_as_data, [0.3], [0.5]) == [3.0]
+    @test prepare(gradient_kernel(set_in_a_let; active = :q))([0.3]) == (lp = 0.6, q_bar = [2.0])
+    @test_throws "`scale` is assigned inside a branch" gradient_kernel(set_in_a_branch; active = :q)
+    _, x_bar, y_bar = prepare(gradient_kernel(two_inputs; active = (:x, :y)))([1.0, 2.0], [3.0, 4.0])
+    @test x_bar == y_bar == [8.0, 12.0] && x_bar !== y_bar
+    rec = (; y = [1.0, 2.0])
+    given = slope(from_a_field, [3.0, 4.0], rec)
+    @test given == rec.y && given !== rec.y
+    @test slope(counts_as_data, [0.5, 1.0], [1, 2]) == [2.0, 2.0]
+end
+
 # As a sampler calls it: the gradient many times in a loop, for many chains.
 @kernel moved(q, slope, h) = begin
     next = q .+ h .* slope
@@ -170,10 +232,11 @@ end
         for _ in 1:steps
             x = x .+ h .* last(REFERENCE[(d.name, T)](x, d.data...))
         end
-        value, slope = REFERENCE[(d.name, T)](x, d.data...)
-        # Each step adds its own rounding to the position.
-        near(a, b) = all(abs.(a .- b) .<= (1 + steps) * tolerance(d))
-        @test near(results[1][:, s], x) && near(results[2][s], value) && near(results[3][:, s], slope)
+        # Each step adds its own rounding to the position. The gradient is
+        # compared at the position the method itself reached.
+        reached = results[1][:, s]
+        @test all(abs.(reached .- x) .<= (1 + steps) * tolerance(d))
+        @test agree(d, (results[2][s], results[3][:, s]), REFERENCE[(d.name, T)](reached, d.data...))
     end
     numbers = fill(-1, chains)
     bytes(m, numbers, results, inputs)

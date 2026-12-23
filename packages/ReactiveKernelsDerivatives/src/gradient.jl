@@ -72,19 +72,25 @@ function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} =
     give!(w, total, 1)
     backwards!(w, copy(b.steps))
 
-    outputs = Any[total]
+    outputs, given = Any[total], Set{Any}()
     for name in wrt
         x = names[name]
         c = of_type!(b, x, total!(w, x))
         # A result never shares an array with an input or with another result.
-        is_array(b.types[x]) && (c in outputs || !haskey(b.definitions, c)) && !made_here(b, c) &&
-            (c = write!(b, copy, c))
+        is_array(b.types[x]) && (c in given || !made_here(b, c)) && (c = write!(b, copy, c))
+        push!(given, c)
         push!(outputs, sized!(b, c, b.sizes))
     end
     kernel_of(b, signature, result, wrt, outputs)
 end
 
-made_here(b::Builder, c) = any(s -> s isa Written && s.name === c, b.steps)
+# Whether `c` is an array that the kernel itself has just made. An unknown case
+# counts as not, which costs a copy.
+function made_here(b::Builder, c)
+    s = get(b.definitions, c, nothing)
+    s isa Statement ? s.dotted || s.f === transposed_times || s.f === (*) :
+        any(s -> s isa Written && s.name === c, b.steps)
+end
 
 # The assignments as a kernel's definition. The results get their names last.
 function kernel_of(b::Builder, signature, result::Symbol, wrt, outputs)
