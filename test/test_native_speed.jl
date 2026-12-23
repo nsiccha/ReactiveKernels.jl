@@ -7,7 +7,7 @@ module NativeSpeedTests
 # Both sides run on this machine in turn, and the least of many short samples
 # counts, so other work on the machine slows neither side alone. A case fails
 # only if every one of several attempts finds it slower than `LIMIT` times.
-using ReactiveKernels, MutatingFunctions, LogExpFunctions, Test
+using ReactiveKernels, MutatingFunctions, LogExpFunctions, LinearAlgebra, Test
 
 const LIMIT = 1.6
 const SINK = Ref(0.0)
@@ -224,6 +224,107 @@ plain_line(args...) = plain_rows((a, b, y, g) -> @inbounds(a[g] + b[g] * y), arg
     for k in (prepare(spec), prepare_nonallocating(spec, y, g, a, b, s))
         @test k(y, g, a, b, s) ≈ plain(y, g, a, b, s) rtol = 1e-12
         @test least_ratio(k, plain, y, g, a, b, s) < LIMIT
+    end
+end
+
+# The same law with a Boolean column.
+@kernel row_flags(y::Vector{Float64}, x::Vector{Bool}, a::Float64, b::Float64, s::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        row_law(yi, a + b * xi, s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+function plain_flags(y, x, a, b, s)
+    ls, total = log(s), 0.0
+    @inbounds @simd for i in eachindex(y, x)
+        total += plain_law(y[i], a + b * x[i], s, ls)
+    end
+    total
+end
+@testset "a law over a Boolean column" begin
+    args = ([sin(3i) for i in 1:1000], [isodd(i ÷ 3) for i in 1:1000], 0.1, 0.2, 0.7)
+    for k in (prepare(row_flags), prepare_nonallocating(row_flags, args...))
+        @test k(args...) ≈ plain_flags(args...) rtol = 1e-12
+        @test least_ratio(k, plain_flags, args...) < LIMIT
+    end
+end
+
+# A matrix with one scale per row: one exponential per row.
+@kernel matrix_divided(Y::Matrix{Float64}, m::Float64, u::Vector{Float64}) = begin
+    sigma = exp.(u)
+    Z = (Y .- m) ./ sigma
+    total = sum(abs2, Z)
+    return total
+end
+@kernel matrix_scaled(Y::Matrix{Float64}, m::Float64, u::Vector{Float64}) = begin
+    sigma = exp.(u)
+    Z = sigma .* (Y .- m)
+    total = sum(abs2, Z)
+    return total
+end
+plain_divided(Y, m, u) = (sigma = exp.(u); sum(abs2, (Y .- m) ./ sigma))
+plain_scaled(Y, m, u) = (sigma = exp.(u); sum(abs2, sigma .* (Y .- m)))
+@testset "a matrix with one scale per row: $name" for (name, spec, plain) in (
+        ("divided", matrix_divided, plain_divided), ("multiplied", matrix_scaled, plain_scaled))
+    Y, u = [sin(i + 7j) for i in 1:40, j in 1:50], [cos(i) for i in 1:40]
+    for k in (prepare(spec), prepare_nonallocating(spec, Y, 0.3, u))
+        @test k(Y, 0.3, u) ≈ plain(Y, 0.3, u) rtol = 1e-12
+        @test k(Y[1:1, :], 0.3, u) ≈ plain(Y[1:1, :], 0.3, u) rtol = 1e-12
+        @test k(Y[:, 1:0], 0.3, u) == 0
+        @test_throws DimensionMismatch k(Y, 0.3, u[1:39])
+        @test least_ratio(k, plain, Y, 0.3, u) < LIMIT
+    end
+    k = prepare_nonallocating(spec, Y, 0.3, u)
+    k(Y, 0.3, u)
+    @test (@allocated k(Y, 0.3, u)) <= 16
+end
+
+# With its matrix bound, a solve inside an expression runs once.
+@kernel bound_solve(theta::Vector{Float64}, K::Matrix{Float64}, y::Vector{Float64}) = begin
+    v = dot(theta, K \ y)
+end
+@kernel bound_products(theta::Vector{Float64}, K::Matrix{Float64}, y::Vector{Float64}) = begin
+    v = dot(theta, (K' * K) * theta) - 2 * dot(theta, K' * y)
+end
+@testset "bound matrix work inside an expression" begin
+    K, y, theta = [sin(i * j) + 50 * (i == j) for i in 1:50, j in 1:50], cos.(1.0:50), sin.(1.0:50)
+    solved, gram, moment = K \ y, K' * K, K' * y
+    plain_solve(theta) = dot(theta, solved)
+    plain_products(theta) = dot(theta, gram * theta) - 2 * dot(theta, moment)
+    for (spec, plain) in ((bound_solve, plain_solve), (bound_products, plain_products))
+        k = prepare(spec; bound = (; K, y))
+        @test k(theta) ≈ prepare(spec)(theta, K, y) ≈ plain(theta) rtol = 1e-10
+        # The solve took thousands of times as long as the product with its result.
+        @test least_ratio(k, plain, theta) < 5
+    end
+end
+
+# A plate of a reactive state whose cells also read a whole operand.
+@kernel shares(x::Vector{Float64}, logs::Float64) = begin
+    p::Vector{Float64} = plate(x) do xi
+        xi * exp(logs) / sum(x)
+    end
+    total::Float64 = sum(p)
+    return total
+end
+plain_shares!(p, x, logs) = (c = exp(logs); s = sum(x); p .= x .* c ./ s; sum(p))
+@testset "a plate of a reactive state" begin
+    x = [1.5 + sin(3i) for i in 1:1000]
+    p = similar(x)
+    plain(x, logs) = plain_shares!(p, x, logs)
+    for state in (prepare_reactive(shares)(x, 0.3), prepare_reactive_nonallocating(shares)(x, 0.3))
+        update(x, logs) = (set!(state, shares.logs, logs); get!(state, shares.total))
+        @test update(x, 0.4) ≈ plain(x, 0.4) rtol = 1e-12
+        # The state's own bookkeeping, and `prepare_reactive`'s new array, count too.
+        @test least_ratio(update, plain, x, 0.5) < 5
+        # A longer input, and one that lies in the slot's own memory.
+        set!(state, shares.x, [x; x])
+        @test get!(state, shares.total) ≈ exp(0.5) rtol = 1e-12
+        previous = get!(state, shares.p)
+        expected = copy(previous)
+        set!(state, shares.x, previous)
+        @test get!(state, shares.p) ≈ expected .* exp(0.5) ./ sum(expected) rtol = 1e-12
     end
 end
 

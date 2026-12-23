@@ -830,6 +830,11 @@ ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
         A::ReactiveKernels._SolveOperand, B::ReactiveKernels._SolveOperand) =
     MutatingFunctions.apply!!(cache, ReactiveKernels._SolveStep(op), A, B)
 
+# A plate prepared to write the slot it is given (`_reactive_native_op`).
+@inline reactive_cache_apply(cache, op::Union{ReactiveKernels._PlateSlotOp,
+        ReactiveKernels._DistinctInputs{I,<:ReactiveKernels._PlateSlotOp} where {I}},
+        args::Vararg{Any,N}) where {N} = ReactiveKernels._plate_slot_fill(op, cache, args...)
+
 # An authored plate's pointwise result is one ordinary single-output recipe.
 # Reuse that recipe's borrowed cache after the first call while preserving the
 # exact broadcast/Ref argument semantics used by allocating execution.

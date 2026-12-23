@@ -749,6 +749,9 @@ end
     # site; the descriptor stays lazy until this materialization boundary.
     # Respect axes supplied by a specialized broadcasted implementation.
     bc.axes === nothing || return Base.materialize(bc)
+    _native_broadcast_fill(_spreads_operands(bc) ? _spread_operands(bc) : bc)
+end
+@inline function _native_broadcast_fill(bc)
     if _native_broadcast_wide(bc)
         # Computing these axes already checks every pair, just as Base's
         # instantiate does when the original descriptor has no axes.

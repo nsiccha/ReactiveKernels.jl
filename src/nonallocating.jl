@@ -2983,9 +2983,33 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         # Whether its loop folds (`_materialize_direct!`), read before it runs.
         _vector_folds()
     end
+    BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
+    # A costly vector operand of a matrix's broadcast is stored first
+    # (`_spread_expr`), in a buffer of its own.
+    if _spread_matrix(BT)
+        store(ex, B) = (S = _static_type(Base.Broadcast.materialize, B);
+            S isa Type && _cell_broadcast_tree_eltype(B, Base.get_world_counter(), Any[]) !== nothing ?
+                (_materialize_broadcast!(ctx, ex, S), S) : nothing)
+        for i in eachindex(args)
+            _spread_costly(types[i]) || continue
+            stored = store(args[i], types[i])
+            stored === nothing || ((args[i], types[i]) = stored)
+        end
+        division = _spread_division(ftype)
+        if division !== nothing && _spread_column(last(types))
+            part, helper = division
+            ref(g) = GlobalRef(@__MODULE__, nameof(g))
+            stored = store(Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), ref(part), args[2:end]...),
+                _static_type(Base.Broadcast.broadcasted, typeof(part), types[2:end]...))
+            if stored !== nothing
+                push!(args, stored[1]); push!(types, stored[2])
+                f, fref, ftype = helper, ref(helper), typeof(helper)
+            end
+        end
+        BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
+    end
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
               fref, args...)
-    BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
     T isa Type || return nothing

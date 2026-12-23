@@ -413,6 +413,57 @@ function _cell_costly(@nospecialize(T))
     T <: Tuple && return any(_cell_costly, T.parameters)
     false
 end
+# A matrix's broadcast reads an entry of a vector operand once per column. A
+# nested broadcast over vectors is then computed again for each column: the
+# exponential of `(Y .- m) ./ exp.(log_sigma)`, which Julia computes once per
+# row where `sigma = exp.(log_sigma)` has a name. One that costs more than a
+# read, and cannot raise, is stored first; so are the two factors of a stable
+# division by an exponential (`_rk_div_by_half_of`).
+function _spread_column(@nospecialize(T))
+    T isa DataType || return false
+    T <: Base.Broadcast.Broadcasted || return T <: AbstractVector
+    length(T.parameters) == 4 && T.parameters[1] <: Base.Broadcast.DefaultArrayStyle{1}
+end
+_spread_costly(@nospecialize(T)) = T isa DataType && T <: Base.Broadcast.Broadcasted &&
+    _spread_column(T) && _cell_costly(T)
+# The shared part of a division's helper and the helper that reads it.
+_spread_division(@nospecialize(F)) =
+    F === typeof(_rk_div_by_of) ? (_rk_half_scale, _rk_div_by_half_of) :
+    F === typeof(_rk_div_by_unit_of) ? (_rk_unit_half_scale, _rk_div_by_unit_half_of) : nothing
+_spread_matrix(@nospecialize(T)) = T isa DataType && T <: Base.Broadcast.Broadcasted &&
+    length(T.parameters) == 4 && T.parameters[1] isa DataType &&
+    T.parameters[1] <: Base.Broadcast.DefaultArrayStyle &&
+    T.parameters[1].parameters[1] isa Int && T.parameters[1].parameters[1] >= 2
+function _spread_expr(@nospecialize(T), x)
+    F, Args = T.parameters[3], T.parameters[4].parameters
+    changed = false
+    items = Any[]
+    for (i, A) in enumerate(Args)
+        a = :(getfield($x.args, $i))
+        if _spread_costly(A)
+            changed = true
+            a = :(_spread_operand($a))
+        elseif _spread_matrix(A)
+            inner = _spread_expr(A, a)
+            inner === nothing || (changed = true; a = inner)
+        end
+        push!(items, a)
+    end
+    f = :($x.f)
+    division = _spread_division(F)
+    if division !== nothing && _spread_column(last(Args))
+        part, helper = division
+        push!(items, :(_spread_operand(Base.Broadcast.broadcasted($part, $(items[2:end]...)), _RwFn(nothing))))
+        f, changed = helper, true
+    end
+    changed || return nothing
+    :(Base.Broadcast.Broadcasted($x.style, $f, ($(items...),), $x.axes))
+end
+@generated _spreads_operands(bc) = _spread_matrix(bc) && _spread_expr(bc, :bc) !== nothing
+@inline @generated _spread_operands(bc) = _spread_expr(bc, :bc)
+@inline _spread_operand(bc, other = bc) =
+    _cell_broadcast_composable(bc) ? _native_broadcast_materialize(bc) : other
+
 # Decided from the type alone, so the branch it selects folds at compile time.
 @generated _cell_recomputes(a) = _cell_costly(a)
 

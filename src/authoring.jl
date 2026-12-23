@@ -5395,6 +5395,23 @@ function _kernel_split_worthwhile(ex)
     _any_of(_kernel_split_worthwhile, ex.args)
 end
 
+# Whether evaluating `ex` does the work of a matrix although each name in it is
+# a cheap one: a solve `K \ y`, or a product, quotient or inverse of a
+# transposed value (`X' * X`). Between numbers, `\` and `'` are hardly written.
+function _kernel_split_matrix_work(ex)
+    ex isa Expr || return false
+    ex.head in (:quote, :inert) && return false
+    if ex.head === :call && length(ex.args) > 1
+        name = _kernel_split_callee_name(ex.args[1])
+        name === :\ && return true
+        (name === :* || name === :/ || name === :inv) &&
+            _any_of(_kernel_split_transposed, @view(ex.args[2:end])) && return true
+    end
+    _any_of(_kernel_split_matrix_work, _kernel_split_children(ex))
+end
+_kernel_split_transposed(ex) = Meta.isexpr(ex, Symbol("'"), 1) || Meta.isexpr(ex, :call, 2) &&
+    _symbol_in(_kernel_split_callee_name(ex.args[1]), (:adjoint, :transpose))
+
 # A subexpression that can be evaluated on its own: a call (whose callee does
 # not end in `!`), a field read, a dotted call or an index.
 _kernel_split_liftable(ex) = ex isa Expr && (
@@ -5609,7 +5626,8 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false, m
                 literal = isempty(reads) && !factors && _kernel_literal_scalar_call(child, mod)
                 if !fused_child && (!isempty(reads) || literal) && issubset(reads, enclosing) &&
                    (reduction || (length(reads) < length(enclosing) &&
-                                  _kernel_split_worthwhile(child)))
+                                  (_kernel_split_worthwhile(child) ||
+                                   !factors && _kernel_split_matrix_work(child))))
                     inner = walk(child, reads, in_sum)
                     push!(found, (child, reads, inner))
                     push!(kids, length(found))

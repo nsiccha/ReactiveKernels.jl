@@ -5291,11 +5291,14 @@ function _plate_guards_proven(inner::Plan, argument_types; once = nothing)
     argument_types === nothing && return false
     length(argument_types) == length(inner.have) || return false
     _plate_guards_ordered(inner; once) || return false
+    # Whether the order holds only because an argument may move. It then holds
+    # for the types that proof covers; by place in the plan, for any types.
+    moves = !_plate_guards_ordered(inner; once, movable = Dict{ValueId,Vector{ValueId}}())
     g = inner.graph
     actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types))
     types = _plate_contract_value_types(inner; have_types = actual)
     # A moved argument's inputs must have the types its proof covers.
-    all(_plate_movable_guard(inner, cid -> get(types, cid, Any))) do term
+    !moves || all(_plate_movable_guard(inner, cid -> get(types, cid, Any))) do term
         T = term.args[2]
         T isa Type && T !== Union{} && T <: term.args[3]
     end || return false
