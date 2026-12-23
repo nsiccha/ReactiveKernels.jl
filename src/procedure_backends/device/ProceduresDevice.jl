@@ -14,6 +14,7 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
+import .._canonical_locals
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
 
@@ -305,7 +306,10 @@ device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
 device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
 
-compiled(code) = RuntimeGeneratedFunctions.drop_expr(RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, code))
+# The names of loops are numbered from one, so preparing a method again gives the
+# function that is compiled already.
+compiled(code) = RuntimeGeneratedFunctions.drop_expr(
+    RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _canonical_locals(code)))
 
 """
     prepare_device(procedure, slots; storage, externals = (;), derivatives = false, to = identity) -> DeviceMethod
