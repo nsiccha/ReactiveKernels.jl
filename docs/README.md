@@ -21,6 +21,7 @@ by other packages is linked from the relevant example.
 - `visualization.md`: inspect a live plan and export its graph or generated expression.
 - `cpp.md`: emit C++17 source with a scalar or pointer-and-length interface.
 - `jax.md`: emit a Python/JAX module and identify the execution boundary.
+- `webgpu-timing.md`: time one kernel as a WebGPU shader and as WebAssembly on the reader's own device.
 - `manual-derivative-rules.md`: derive an owned primitive's AD adapters from one mathematical graph.
 
 ### Examples
@@ -43,7 +44,9 @@ dependencies recorded in the committed `docs/Manifest.toml`, then
 `julia --project=docs docs/make.jl`. The build executes every runnable example, checks exported
 docstrings, runs the documentation lint, and fails on warnings. It writes
 figures, generated views and execution receipts into the build directory.
-It does not fit statistical models or rerun performance benchmarks.
+It does not fit statistical models or rerun performance benchmarks. For
+`webgpu-timing.md` it compiles WebAssembly with the wasi-sdk that
+`docs/Artifacts.toml` pins (Linux and macOS; about 190 MB, downloaded once).
 
 Research history and reproduction commands live under `benchmark/`, outside
 the site navigation. They are linked from an example's Reproduce footer when

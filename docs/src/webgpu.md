@@ -66,7 +66,7 @@ curve = prepare(concentration; want = :curve)(1.0, 0.1, 10.0, times)
 wgsl_source(steady, 1.0, 0.1, 10.0, times; shared = (:v, :times)) isa WGSLSource
 ```
 
-With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 14 ms on an NVIDIA RTX 5060 Ti. The same kernel as WebAssembly took 110 ms on four processor cores.
+With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 11 ms on an NVIDIA RTX 5060 Ti. The same kernel as WebAssembly took 74 ms with four workers. [Time it on your own device](webgpu-timing.md).
 
 ## What is refused
 
