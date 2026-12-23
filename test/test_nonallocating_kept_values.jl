@@ -252,3 +252,87 @@ end
     @test value ≈ 2 * 3 * 34 && slope ≈ fill(2 * 34.0, 2)
     @test DifferentiationInterface.gradient(x -> outer(x, b), AutoEnzyme(; function_annotation = Enzyme.Const), q) ≈ slope
 end
+
+# A kernel that gives back what it was given: its result is the caller's own array.
+@kernel kv_same(x::Vector{Float64}) = begin
+    y = x
+    s = sum(x)
+end
+@kernel kv_same_or_new(x::Vector{Float64}, limit::Float64) = begin
+    y = sum(x) > limit ? x : 2 .* x
+    s = sum(x)
+end
+@kernel kv_best(points::Matrix{Float64}) = begin
+    out = begin
+        best = kv_same(points[:, 1])
+        for k in axes(points, 2)
+            r = kv_same(points[:, k])
+            r.s > best.s && (best = r)
+        end
+        (best.y, best.s)
+    end
+end
+@kernel kv_best_or_new(points::Matrix{Float64}, limit::Float64) = begin
+    out = begin
+        best = kv_same_or_new(points[:, 1], limit)
+        for k in axes(points, 2)
+            r = kv_same_or_new(points[:, k], limit)
+            r.s > best.s && (best = r)
+        end
+        (best.y, best.s)
+    end
+end
+@kernel kv_changed_after(x::Vector{Float64}) = begin
+    out = begin
+        total = 0.0
+        for k in 1:3
+            y = x .* k
+            r = kv_same(y)
+            y[1] += 1
+            total += sum(r.y)
+        end
+        total
+    end
+end
+@kernel kv_replaced(rows::Vector{@NamedTuple{a::Float64, b::Float64}}) = begin
+    out = [(; a = rows[end + 1 - k].a, b = rows[1].a + k) for k in eachindex(rows)]
+end
+@testset "a result that is an argument, a list passed back in" begin
+    points = [0.1 2.0 -1.0 0.7; 1.1 -0.4 0.3 0.6]
+    for (k, args) in ((kv_best, (points,)), (kv_best_or_new, (points, 1.25)), (kv_changed_after, (points[:, 1],)))
+        plain, kept = prepare(k; want = :out), prepare_nonallocating(k; want = :out)
+        for a in (args, (2 .* args[1], args[2:end]...), args)
+            @test kept(a...) == plain(a...)
+        end
+    end
+    plain, kept = prepare(kv_replaced; want = :out), prepare_nonallocating(kv_replaced; want = :out)
+    rows = [(; a = Float64(k), b = 0.0) for k in 1:3]
+    @test kept(kept(rows)) == plain(plain(rows))
+end
+
+# The number of entries is an input of each pass.
+@kernel kv_rows_of_lengths(x::Vector{Float64}, b::Vector{Float64}, lengths::Vector{Int}) = begin
+    out = begin
+        out = zeros(length(lengths))
+        for k in eachindex(lengths)
+            value, slope = kv_slope(x[1:lengths[k]], b[1:lengths[k]], 2.0)
+            out[k] = value + sum(abs2, slope)
+        end
+        out
+    end
+end
+@testset "a kept gradient and other sizes, dispatch, and values that are not finite" begin
+    x, b = collect(0.5:0.5:3.0), collect(3.0:-0.5:0.5)
+    plain, kept = prepare(kv_rows_of_lengths; want = :out), prepare_nonallocating(kv_rows_of_lengths; want = :out)
+    for lengths in ([4, 4, 4], [4, 1, 6, 6, 0, 4], fill(2, 300), [2, 2, 4])
+        @test kept(x, b, lengths) == plain(x, b, lengths)
+    end
+    @test kv_bytes(kept, x, b, fill(4, 300)) < 10_000 < kv_bytes(plain, x, b, fill(4, 300))
+    # No call of the program is dispatched while it runs.
+    checked = prepare_nonallocating(kv_rows_of_lengths; want = :out, type_stability = :error, type_stability_level = :rk)
+    @test checked(x, b, [4, 4]) == plain(x, b, [4, 4])
+    for x1 in (NaN, Inf, 0.5)
+        y = [x1; x[2:end]]
+        @test isequal(kept(y, b, [4, 4]), plain(y, b, [4, 4]))
+    end
+end

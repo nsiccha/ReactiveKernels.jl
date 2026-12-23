@@ -27,10 +27,12 @@ are recorded in the git history only.
 - `prepare_nonallocating` keeps the storage of an `ad_value_and_gradient_kernel`
   that a program calls, also in a loop: the arrays of the sub-kernel, their
   shadows and the gradient. A warm call allocates nothing. The derivative is
-  Enzyme's as before.
-- It also keeps the storage of a kernel called in a loop or a comprehension, of a
-  comprehension of arrays or records, `[(; value, slope) for …]`, and of `stack`
-  of such a list.
+  Enzyme's as before. Calls with other array sizes than the first allocate as
+  before, until 256 in a row have had the same ones.
+- It also keeps the storage of a kernel with several outputs, or with a plate or
+  a scan, that a loop or a comprehension calls, unless a result may be one of its
+  arguments; of a comprehension of arrays or records, `[(; value, slope) for …]`;
+  and of `stack` of such a list.
 - It takes a statement with several results, `value, slope = g(x)`, which it
   refused, loops with `break` and `continue`, and stores of whole columns and
   ranges, `x[:, k] = v`.

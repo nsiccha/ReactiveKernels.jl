@@ -77,8 +77,46 @@ function _decompose_child(ctx::_FusedDecomposition, child::_KernelPreparedChild,
     # that keeps nothing, has no use.
     _static_type(kernel, types...) === R || return nothing
     all(isnothing, getfield(kernel, :caches)) && isbitstype(R) && return nothing
+    # A result that is an argument is that same array for the caller.
+    _nonalloc_results_owned(kernel, types, R) || return nothing
     step = _KeptKernelStep{R,typeof(kernel),typeof(child)}(kernel, child)
     (_emit_step!(ctx, step, R, args...), R)
+end
+
+# Whether a call of `kernel` for arguments of `types` returns only arrays it made:
+# each result is a step's own array, by the statements before the one `return`.
+# Everything else counts as an argument, or as a part of one.
+function _nonalloc_results_owned(kernel::NonAllocatingKernel, types, @nospecialize(R))
+    signature, body = kernel.ast.args
+    formals = signature.args[end-length(types)+1:end]
+    ops = Any[getfield(kernel, :callables)...]
+    foreign() = Set{Any}(Any[:argument])
+    origins = Dict{Symbol,Set{Any}}(_CONSTANTS_ARG => foreign())
+    known = Dict{Symbol,Any}()
+    for (formal, T) in zip(formals, types)
+        name = Meta.isexpr(formal, :(::)) ? formal.args[1] : formal
+        name isa Symbol || return false
+        origins[name], known[name] = foreign(), T
+    end
+    statements = filter(st -> !(st isa LineNumberNode), body.args)
+    isempty(statements) && return false
+    for st in statements[1:end-1]
+        plain = Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+        plain && (known[st.args[1]] = _nonalloc_expr_type(known, st.args[2], ops))
+        _nonalloc_loop_origins!(origins, Set{Any}(), known, ops, st)
+        # What a loop or a branch assigns may be anything it read.
+        plain || foreach(name -> union!(get!(foreign, origins, name), foreign()),
+                         _body_assigned_anywhere!(Set{Symbol}(), st))
+    end
+    value = last(statements)
+    Meta.isexpr(value, :return) && (value = only(value.args))
+    several = Meta.isexpr(value, :tuple) && R <: Union{Tuple,NamedTuple} && fieldcount(R) == length(value.args)
+    all(several ? collect(zip(value.args, fieldtypes(R))) : [(value, R)]) do (ex, T)
+        isbitstype(T) && return true
+        reached = _nonalloc_reached(origins, length(ops), ex)
+        !isempty(reached) && all(j -> j isa Int && kernel.caches[j] !== nothing, reached) &&
+            _nonalloc_holds_no_references(T)
+    end
 end
 
 # --- a list ----------------------------------------------------------------------
@@ -201,8 +239,8 @@ end
 function _decompose_collect_entries(ctx::_FusedDecomposition, args, types)
     ctx.guards === nothing && return nothing
     E, N = first(types).parameters[1], length(types) - 2
-    held = isbitstype(E) ? Any[] : ctx.guards
     op, A = _CollectEntriesStep{E,N}(), Array{E,N}
+    held = isbitstype(E) ? filter(g -> _body_may_share(g[2], A), ctx.guards) : ctx.guards
     (_emit_step!(ctx, op, A, args[3:end]..., (g[1] for g in held)...), A)
 end
 

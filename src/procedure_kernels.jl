@@ -3,7 +3,7 @@
 # `Base`; this file is the part that knows both.
 
 """
-    KernelCallee(spec::KernelSpec; have, want, bound = (;), name)
+    KernelCallee(spec::KernelSpec; have, want, bound = (;), name, prepared, results)
 
 A kernel as a callee of a [`Procedures.Procedure`](@ref): the cut of `spec`
 from the ports `have` to the ports `want`, by default its own boundary. A
@@ -11,6 +11,12 @@ from the ports `have` to the ports `want`, by default its own boundary. A
 name in order. The result types are those of the prepared kernel for the
 types of the arguments. `bound` gives inputs their values once and for all, as
 in [`prepare`](@ref): a model with its data.
+
+A caller that has the kernel prepared already passes it as `prepared`: the
+[`prepare`](@ref) of the same cut and the same `bound`, so nothing is prepared
+again. `results`, a tuple of one type per WANT name, says what it returns for
+the arguments it is called with. The types are then not inferred, and nothing
+checks them.
 """
 struct KernelCallee <: Procedures.Callee
     name::Symbol
@@ -18,16 +24,29 @@ struct KernelCallee <: Procedures.Callee
     prepared::Any
     inputs::Tuple{Vararg{Symbol}}
     bound::NamedTuple
+    results::Union{Nothing,Tuple}
 end
 function KernelCallee(spec::KernelSpec; bound::NamedTuple = NamedTuple(),
                       have = Tuple(n for n in spec.have_names if !haskey(bound, n)), want = Tuple(spec.want_names),
-                      name::Union{Symbol,Nothing} = nothing)
-    view = extract(spec; have = (have..., keys(bound)...), want)
-    isempty(view.want_names) && throw(Procedures.ProcedureError("a kernel callee needs at least one WANT name"))
+                      name::Union{Symbol,Nothing} = nothing, prepared = nothing,
+                      results::Union{Nothing,Tuple{Vararg{Type}}} = nothing)
+    ports = (have..., keys(bound)...)
+    # A kernel that is this cut already is not cut again.
+    view = ports == Tuple(spec.have_names) && Tuple(want) == Tuple(spec.want_names) ? spec : extract(spec; have = ports, want)
+    wanted = Tuple(view.want_names)
+    isempty(wanted) && throw(Procedures.ProcedureError("a kernel callee needs at least one WANT name"))
     free = Tuple(n for n in view.have_names if !haskey(bound, n))
-    prepared = prepare(view; have = Tuple(view.have_names), bound,
-        want = length(view.want_names) == 1 ? only(view.want_names) : Tuple(view.want_names))
-    KernelCallee(something(name, Symbol(join(view.want_names, "_"))), view, prepared, free, bound)
+    name = something(name, Symbol(join(wanted, "_")))
+    if prepared === nothing
+        prepared = prepare(view; have = Tuple(view.have_names), bound, want = length(wanted) == 1 ? only(wanted) : wanted)
+    elseif !(prepared isa PreparedKernel && Tuple(v.name for v in inputs(prepared)) == free &&
+             Tuple(v.name for v in outputs(prepared)) == wanted)
+        throw(Procedures.ProcedureError("the kernel `", name, "` takes ", free, " and gives ", wanted,
+            "; `prepared` is not `prepare` of that cut"))
+    end
+    results === nothing || length(results) == length(wanted) || throw(Procedures.ProcedureError(
+        "the kernel `", name, "` gives ", length(wanted), " values, and `results` has ", length(results), " types"))
+    KernelCallee(name, view, prepared, free, bound, results)
 end
 Base.show(io::IO, c::KernelCallee) = print(io, "KernelCallee(", c.name, ": ", c.spec, ")")
 
@@ -36,6 +55,7 @@ Procedures.callable(c::KernelCallee, externals) = c.prepared
 function Procedures.output_types(c::KernelCallee, inputs::Tuple)
     length(inputs) == length(c.inputs) || throw(Procedures.ProcedureError("the kernel `", c.name,
         "` takes ", length(c.inputs), " values (", join(c.inputs, ", "), "), not ", length(inputs)))
+    c.results === nothing || return c.results
     Procedures._split_outputs(c.name, Base.promote_op(c.prepared, inputs...), length(c.spec.want_names), inputs)
 end
 
@@ -44,9 +64,12 @@ end
 _procedure_binding(c::KernelCallee, externals) = isempty(c.bound) ? c.spec : c.prepared
 _procedure_binding(c::Procedures.FunctionCallee, externals) = c.f
 _procedure_binding(c::Procedures.Mapped, externals) = Procedures.MappedFunction(
-    _mapped_binding(_procedure_binding(c.callee, externals)), c.mapped)
-_mapped_binding(spec::KernelSpec) = KernelCallee(spec).prepared
-_mapped_binding(f) = f
+    _mapped_binding(c.callee, externals), c.mapped)
+_mapped_binding(c::KernelCallee, externals) = c.prepared
+function _mapped_binding(c, externals)
+    f = _procedure_binding(c, externals)
+    f isa KernelSpec ? KernelCallee(f).prepared : f
+end
 function _procedure_binding(c::Procedures.External, externals)
     haskey(externals, c.name) || throw(Procedures.ProcedureError("the open call `", c.name,
         "` needs a kernel or a function: pass `externals = (; ", c.name, " = …)`"))
@@ -103,8 +126,9 @@ function _with_mapped_loops(p::Procedures.Procedure)
         stores = [Procedures.ReplaceSlice(all, all, position, r; dimension = ndims(T), in_place = true)
             for (all, r, T) in zip(all_results, results, stacked)]
         # Results that are arrays have the sizes of the first slice's, which runs
-        # ahead of the loop: a target whose shapes are fixed knows them by then.
-        ahead = any(T -> ndims(T) > 1, stacked)
+        # ahead of the loop: a target whose shapes are fixed knows them by then. So
+        # do numbers that no literal gives, such as a `Float32`.
+        ahead = any(T -> ndims(T) > 1 || !(eltype(T) <: Union{Bool,Int,Float64}), stacked)
         if ahead
             push!(steps, Procedures.Literal(position, 1))
             append!(steps, pass)

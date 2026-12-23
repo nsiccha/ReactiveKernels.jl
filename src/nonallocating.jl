@@ -1483,8 +1483,10 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         d === nothing && (d = _decompose_collection(ctx, node))
         d === nothing || return d
     end
-    f === stack && length(rawargs) == 1 && !Meta.isexpr(only(rawargs), :parameters) &&
-        return _decompose_stack(ctx, only(rawargs))
+    if f === stack && length(rawargs) == 1 && !Meta.isexpr(only(rawargs), :parameters)
+        d = _decompose_stack(ctx, only(rawargs))
+        d === nothing || return d
+    end
     # Scalar sum with runtime `init` keeps the exact keyword call, while its
     # array operands can use the ordinary reusable steps. Dimensional
     # reductions use `_RowReduceStep` below. Other keyword shapes retain the
