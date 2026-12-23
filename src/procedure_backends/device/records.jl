@@ -1,8 +1,9 @@
 # Arrays of tuples, named tuples and other plain records in an arena: one array per
 # field, since the arena has a buffer only for each type of number.
 
-# A plain value made of others: it is stored field by field.
-_is_record(@nospecialize(T)) = isbitstype(T) && !isprimitivetype(T) && fieldcount(T) > 0
+# A plain value made of others: it is stored field by field. A number is stored whole,
+# also a complex one.
+_is_record(@nospecialize(T)) = isbitstype(T) && !(T <: Number) && !isprimitivetype(T) && fieldcount(T) > 0
 # Whether buffers of the entry types of `B` have room for entries of type `T`. A
 # field without content, such as `nothing`, takes none.
 _has_room(@nospecialize(B), @nospecialize(T)) = any(V -> eltype(V) === T, B.parameters) ||

@@ -30,6 +30,8 @@ are recorded in the git history only.
   it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
   method with such a kernel without allocation after the first call.
   `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- An item of a shader that needs more storage than it has always gives -1. Before, it
+  gave another number where that happened inside a kernel.
 - `wgsl_source` names an input whose type a shader cannot take, in a
   `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
 - The JavaScript module of `wgsl_source` suits a page that runs the same shader
@@ -59,6 +61,18 @@ are recorded in the git history only.
   simulate a whole population and give percentiles across its subjects.
 - `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
   printed a shader in which every item failed.
+- `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
+  a plate in a plate, one over two axes, and one that reads what another has made.
+  Before, a plate printed only where its cells went into a sum.
+- Arrays of tuples and records work in the device form of a method and in
+  `wgsl_source`, from a comprehension, a `plate` or a `scan`. A page gives and gets
+  one array for each field. `prepare_nonallocating` runs a method with such a kernel
+  without allocation after the first call.
+- `wgsl_refusals(kernel, inputs...)` lists every step of a kernel that
+  `wgsl_source` refuses, with its code, the line where known, and the reason.
+  `wgsl_source` itself stops at the first.
+- `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
+  `prepare_nonallocating` runs them without allocation.
 
 ## 0.2.285
 
