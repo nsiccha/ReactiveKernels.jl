@@ -310,6 +310,31 @@ end
     @test kept(kept(rows)) == plain(plain(rows))
 end
 
+# An entry that the comprehension did not make stays the array it is.
+@kernel kv_given(rows::Vector{Vector{Float64}}) = begin
+    turned = [rows[end + 1 - k] for k in eachindex(rows)]
+    named = [(; row = rows[k], total = sum(rows[k])) for k in eachindex(rows)]
+    some = [sum(r) > 0 ? r : 2 .* r for r in rows]
+    twice = 2 .* rows[1]
+    shared = [twice for k in 1:2]
+    stacked = stack(rows[k] for k in eachindex(rows))
+end
+@testset "a list of arrays that were given" begin
+    rows = [[1.0, 2.0], [-3.0, 1.0], [5.0, 0.5]]
+    turned, named = prepare_nonallocating(kv_given; want = :turned), prepare_nonallocating(kv_given; want = :named)
+    some, shared = prepare_nonallocating(kv_given; want = :some), prepare_nonallocating(kv_given; want = :shared)
+    stacked = prepare_nonallocating(kv_given; want = :stacked)
+    @test kv_steps(stacked, ReactiveKernels._CollectEntriesStep) == 1
+    for given in (rows, reverse(rows), rows)
+        @test all(splat(===), zip(turned(given), reverse(given)))
+        @test all(((entry, row),) -> entry.row === row && entry.total == sum(row), zip(named(given), given))
+        @test all(((entry, row),) -> sum(row) > 0 ? entry === row : entry == 2 .* row, zip(some(given), given))
+        a, b = shared(given)
+        @test a === b == 2 .* given[1]
+        @test stacked(given) == stack(given)
+    end
+end
+
 # The number of entries is an input of each pass.
 @kernel kv_rows_of_lengths(x::Vector{Float64}, b::Vector{Float64}, lengths::Vector{Int}) = begin
     out = begin

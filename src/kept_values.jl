@@ -137,6 +137,9 @@ _collect_entries(::Type{E}, ::Val{N}, sizes::Vararg{Integer,N}) where {E,N} =
         _kept_copy(entry) : _kept_store(list[position...], entry)
     nothing
 end
+# The same for a list that only `stack` reads (`_body_entries_kept`).
+@inline _store_stacked_entry(list::Array, entry, position::Vararg{Int,N}) where {N} =
+    _store_entry(list, entry, position...)
 # Only its operand's type is read (`_decompose_collection`).
 _entry_type(entry) = nothing
 
@@ -161,8 +164,9 @@ _collection_iterator(T) = T isa DataType && isconcretetype(T) &&
 # loop per iterator, the first innermost, whose body stores its entry. The entry
 # of a first translation gives the list its type. `nothing`, with no step left
 # behind, for a filter, nested `for`s, a destructured loop variable, a body that
-# assigns a name of the program, or a value outside the grammar.
-function _decompose_collection(ctx::_FusedDecomposition, node)
+# assigns a name of the program, or a value outside the grammar. `stacked` states
+# that only `stack` reads the list.
+function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = false)
     node = _comprehension_syntax(ctx, node)
     node === nothing && return nothing
     generator = last(node.args)
@@ -209,7 +213,7 @@ function _decompose_collection(ctx::_FusedDecomposition, node)
     sizes = length(specs) == 1 ? Any[base(:size, only(iterators), d) for d in 1:N] :
         Any[base(:length, iterator) for iterator in iterators]
     made = Expr(:(=), list, Expr(:call, own(:_collect_entries), E, Val(N), sizes...))
-    store = Expr(:call, own(:_store_entry), list, entry, positions...)
+    store = Expr(:call, own(stacked ? :_store_stacked_entry : :_store_entry), list, entry, positions...)
     _decompose_body!(outer, Any[before..., made, loops(store)], list, nothing, nothing, Dict{Symbol,Any}())
 end
 
@@ -245,11 +249,13 @@ function _decompose_collect_entries(ctx::_FusedDecomposition, args, types)
     (_emit_step!(ctx, op, A, args[3:end]..., (g[1] for g in held)...), A)
 end
 
-# Whether a store of the body changes an array after a list has taken it as an
-# entry: the list holds a copy, where the entry itself would show the change. An
-# entry made by the pass that stores it is safe, because a later pass makes
-# another one. So is the list, whose entries no store reaches by another name.
-function _body_entries_stored(code, origins, env)
+# Whether the lists of the body may hold copies of their entries. An entry that
+# the pass storing it has made is safe, because a later pass makes another one.
+# Any other entry is an array that somebody else has too, such as `rows[k]` of an
+# input, and Julia's list holds that same array. So does this one's reader see it,
+# unless the reader is `stack`: then only a store that changes the array after the
+# list has taken it would show. No store may reach the list by another name.
+function _body_entries_kept(code, origins, env)
     stored = Set{Int}()
     function stores!(ex)
         ex isa Expr || return
@@ -258,27 +264,27 @@ function _body_entries_stored(code, origins, env)
         foreach(stores!, ex.args)
     end
     stores!(code)
-    isempty(stored) && return false
     made!(steps, ex) = ex isa Expr && (ex.head === :body_step && push!(steps, ex.args[1]::Int);
                                        foreach(a -> made!(steps, a), ex.args); nothing)
     # `inside` holds the steps of the loops around a store of an entry, from the
     # outermost one that does not make the list.
     function visit(ex, inside)
-        ex isa Expr || return false
-        if ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_store_entry)
+        ex isa Expr || return true
+        stacked = ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_store_stacked_entry)
+        if stacked || ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_store_entry)
             list = _body_reached(ex.args[2], origins, env)
-            isdisjoint(list, stored) || return true
+            isdisjoint(list, stored) || return false
             taken = _body_reached(ex.args[3], origins, env)
             for steps in inside
                 isdisjoint(steps, list) && (setdiff!(taken, steps); break)
             end
-            return !isdisjoint(taken, stored)
+            return stacked ? isdisjoint(taken, stored) : isempty(taken)
         elseif ex.head === :for || ex.head === :while
             steps = Set{Int}()
             made!(steps, ex)
             inside = Any[inside..., steps]
         end
-        any(a -> visit(a, inside), ex.args)
+        all(a -> visit(a, inside), ex.args)
     end
     visit(code, Any[])
 end
@@ -292,7 +298,9 @@ _nonalloc_fresh_step(::_StackStep) = true
 _stack_operand(T) = T isa DataType && isconcretetype(T) && T <: Array && eltype(T) <: Array &&
     isconcretetype(eltype(T)) && isbitstype(eltype(eltype(T)))
 function _decompose_stack(ctx::_FusedDecomposition, operand)
-    d = _decompose(ctx, Meta.isexpr(operand, :generator) ? Expr(:comprehension, operand) : operand, false)
+    Meta.isexpr(operand, :generator) && (operand = Expr(:comprehension, operand))
+    d = operand isa Expr ? _decompose_collection(ctx, operand; stacked = true) : nothing
+    d === nothing && (d = _decompose(ctx, operand, false))
     d !== nothing && _stack_operand(d[2]) || return nothing
     T = _static_type(stack, d[2])
     T isa DataType && isconcretetype(T) && T <: Array || return nothing

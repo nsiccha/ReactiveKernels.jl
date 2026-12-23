@@ -497,7 +497,7 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     fresh = Set{Int}()
     _body_kept!(fresh, code, origins, env, ctx) || return false
-    _body_entries_stored(code, origins, env) && return false
+    _body_entries_kept(code, origins, env) || return false
     reads = _BodyLiveness()
     _body_live!(Set{Symbol}(), reads, code, false)
     for (j, names) in reads.repeated
