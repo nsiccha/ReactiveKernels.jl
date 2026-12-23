@@ -8647,17 +8647,31 @@ _plate_without_axes(op::_AuthoredPlateOp{K,A}, values) where {K,A} =
 function _plate_inferred_input_types(p::Plan; exemplar_types = nothing,
                                      have_types = nothing, infer_ranks = exemplar_types !== nothing)
     g = p.graph
-    target = Set(canon_id(g, v.id) for r in p.recipes
-        if r.op isa _AuthoredPlateOp &&
-           (infer_ranks ||
-            _any_of(q -> _plate_branch_operation(q.op), r.op.kernel.plan.recipes))
-        for v in r.inputs if infer_ranks || valtype(v) === Any)
+    # By position and through `_operand_ids`: a generator over a recipe's
+    # operands is compiled once per operand tuple type.
+    target = Set{ValueId}()
+    for r in p.recipes
+        r.op isa _AuthoredPlateOp &&
+            (infer_ranks ||
+             _any_of(q -> _plate_branch_operation(q.op), r.op.kernel.plan.recipes)) || continue
+        operands = r.inputs::Tuple
+        for position in 1:length(operands)
+            v = operands[position]
+            (infer_ranks || valtype(v) === Any) && push!(target, canon_id(g, getfield(v, :id)))
+        end
+    end
     # A region's arms (a statistics region, `_ls_region_exemplar_types`, or a
     # lazy branch's, branch_regions.jl) are lowered from its inputs, which are
     # no plate's operands here.
-    exemplar_types === nothing || union!(target, (canon_id(g, v.id) for r in p.recipes
-        if _region_arms(r.op) !== nothing for v in r.inputs))
-    producer = Dict(canon_id(g, v.id) => r for r in p.recipes for v in r.outputs)
+    if exemplar_types !== nothing
+        for r in p.recipes
+            _region_arms(r.op) === nothing || union!(target, _operand_ids(g, r.inputs))
+        end
+    end
+    producer = Dict{ValueId,Recipe}()
+    for r in p.recipes, id in _operand_ids(g, r.outputs)
+        producer[id] = r
+    end
     needed = Set{Int}()
     while !isempty(target)
         cid = pop!(target)
