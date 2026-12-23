@@ -128,6 +128,8 @@ shapes = Any[
      for f in (:_nested_plate_result_type, :_rw_loggamma, :_rk_log_abs_form,
                :_checked_alias_validator, :_rk_shared_part,
                :_native_function_replacement))...,
+    "ReactiveKernels _cell_lazy_rows" =>
+        :(RK._cell_lazy_rows(::typeof(guard_predicate), inputs, rows, bind, constant) = nothing),
 ]
 for (name, definition) in shapes
     extended = startswith(name, "ReactiveKernels ") ? Symbol(last(split(name))) : nothing
@@ -145,7 +147,7 @@ end
         _, name, n = split(line, '\t')
         counts[name] = parse(Int, n)
     end
-    @test length(counts) == 22
+    @test length(counts) == 23
     # The count sees RK's own invalidated method instances at all.
     @test get(counts, "control", 0) > 0
     for (name, n) in counts

@@ -4529,7 +4529,7 @@ function _cell_lazy_rows_expr(e::_CellEmitter, icid::ValueId, rows;
     r = length(ids) == 1 ? d.graph.recipes[only(ids)] : nothing
     r !== nothing && _runtime_call(_cell_lazy_view, r.op)::Bool || return nothing
     inputs = _input_list(v -> e.names[canon_id(d.graph, v.id)], r.inputs)
-    _cell_lazy_rows(r.op, inputs, rows, bind, name -> name in e.constant)
+    _runtime_call(_cell_lazy_rows, r.op, inputs, rows, bind, name -> name in e.constant)
 end
 _cell_lazy_source(d::_CellPushdowns, icid::ValueId) = (ids = producers_of(d.graph, icid);
     length(ids) == 1 && _runtime_call(_cell_lazy_view, d.graph.recipes[only(ids)].op)::Bool)
