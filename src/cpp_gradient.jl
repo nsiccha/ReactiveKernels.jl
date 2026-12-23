@@ -121,7 +121,7 @@ end
 # record. An active port is a top-level `Float64` or `Float32` scalar or
 # vector field.
 function _cpp_record_gradient_entry(ctx, name, inputs::_CppABI, outputs::_CppABI, have, leaves, ports, result_T, value)
-    for ((_, layout), port) in zip(inputs.fields, have)
+    for ((_, layout), port) in _zip(inputs.fields, have)
         port in ports && !_cpp_gradient_port_type(layout.T) && _cpp_gradient_port_error(ctx, port, layout.T)
     end
     result = _cpp_name!(ctx, :gradient_outputs)

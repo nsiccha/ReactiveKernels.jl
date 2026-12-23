@@ -1,4 +1,4 @@
-using ReactiveKernels, ReactiveKernels.Procedures, Test
+using ReactiveKernels, ReactiveKernels.Procedures, LinearAlgebra, Statistics, Test
 
 isdefined(@__MODULE__, :rk_wgsl_available) || include("wgsl_chrome.jl")
 
@@ -133,6 +133,10 @@ function wgsl_twice(x, n)
     end
     s + a
 end
+# An input that is also a result, and one with the name that the codes of the items have.
+@kernel wgsl_through(x::Float64, failures::Float64) = begin
+    z = x / 2 + failures
+end
 wgsl_errors(kind, n, x) = kind == 1 ? 1.0 * div(7, n) : kind == 2 ? 1.0 * mod(7, n) : kind == 3 ? (x, 2x, 3x)[n] : 1.0 * trunc(Int, x)
 wgsl_numbers(x, y, n) = (sin(x), cos(x), tan(x), atan(x), atan(x, y), asin(x / 40), acos(x / 40), sinh(x / 2), cosh(x / 2), tanh(x),
     asinh(x), acosh(1 + abs(x)), atanh(x / 40), expm1(x / 9), log(abs(y)), log1p(abs(x)), log10(abs(y)), cbrt(x), hypot(x, y),
@@ -174,11 +178,448 @@ wgsl_numbers(x, y, n) = (sin(x), cos(x), tan(x), atan(x), atan(x, y), asin(x / 4
             @test got["r.$(k - 1)"][i] ≈ w rtol = 3e-6 atol = 3e-7
         end
         @test rk_wgsl_evaluate(word, (; target = 5.0, var"k₁" = [1.0, 2.0]), 2)["r"] == [4.0, 3.0]
+        # `x` stands first among the inputs and second among the results, and the items go
+        # in several portions.
+        xs, fs = Float64.(1:1500), Float64.(mod.(1:1500, 7))
+        got = rk_wgsl_evaluate(wgsl_source(wgsl_through, 1.0, 2.0; want = (:z, :x)), (; x = xs, failures = fs), 1500)
+        @test all(iszero, got["failures"]) && got["x"] == xs && got["z"] == xs ./ 2 .+ fs
+        # An assignment to an input, whose name then stands for both.
+        halved = wgsl_source(Procedure(:halved; inputs = [:x => Float64, :y => Float64], outputs = (:x,),
+            body = [Call(:x, FunctionCallee(:halve, (x, y) -> x / 2 + y), (:x, :y))]), 1.0, 2.0)
+        @test rk_wgsl_evaluate(halved, (; x = xs, y = fs), 1500)["x"] == xs ./ 2 .+ fs
         # What the caller gave wrongly, and a device out of memory, is an error of the run.
         @test_throws "is one number for all items" rk_wgsl_evaluate(word, (; target = [5.0, 6.0], var"k₁" = [1.0, 2.0]), 2)
         refusing = """new Proxy(device, { get: (d, f) => f === "createBuffer" ? (b) => d.createBuffer(b.usage & GPUBufferUsage.STORAGE ?
             { size: b.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.MAP_READ } : b) : typeof d[f] === "function" ? d[f].bind(d) : d[f] })"""
         @test_throws "the device did not run 2 items" rk_wgsl_evaluate(word, (; target = 5.0, var"k₁" = [1.0, 2.0]), 2; device = refusing)
+    end
+end
+
+# A key that `random_fold` gives has 64 bits: made in a branch, and kept by a loop
+# as a number of its own and in a tuple.
+@kernel wgsl_draws(key::Int, n::Int, shape::Float64, again::Bool) = begin
+    folded = random_fold(key, n)
+    uniform = random_uniform(key, n)
+    normals = random_normals(folded, -2, 6)
+    uniforms = random_uniforms(again ? random_fold(folded, 1) : key, 0, 3)
+    gammas = random_gammas(folded, 0, 4, shape)
+    picks = [random_index(folded, i, n) for i in 1:5]
+    coin = random_bool(folded, 3)
+    either = random_uniform(ifelse(again, folded, key), 1) + (folded == key ? 1.0 : 0.0) + random_uniform(folded % UInt64, 2)
+    chained = let k = key, state = (key, 0.0)
+        for i in 1:n
+            k = random_fold(k, i)
+            state = (i == 2 ? key : random_fold(state[1], k == state[1] ? 0 : i), state[2] + random_uniform(k, i))
+        end
+        random_uniform(state[1], 0) + state[2]
+    end
+end
+@kernel wgsl_fold(key::Int) = begin
+    y = random_fold(key, 1)
+end
+@kernel wgsl_unsigned(key::Int) = begin
+    y = random_uniform(key % UInt64, 0)
+end
+@kernel wgsl_fold_sum(key::Int) = begin
+    y = random_uniform(random_fold(key, 1) + 1, 0)
+end
+@testset "wgsl_source: random draws" begin
+    want = (:uniform, :normals, :uniforms, :gammas, :picks, :coin, :chained, :either)
+    # The ends of the 32-bit words of a block, where rounding would reach 0, 1/2 or 1.
+    unit(high, low) = ReactiveKernels.ProceduresWGSL._unit32(high, low)
+    signed(high, low) = ReactiveKernels.ProceduresWGSL._signed_unit32(high, low)
+    for high in (0x00000000, 0x00000001, 0x000000ff, 0x00000100, 0x7fffffff, 0x80000000, 0xffffffff), low in (0x00000000, 0x00000fff, 0x00001000, 0xffffffff)
+        u = ReactiveKernels._random_unit((UInt64(high) << 32) | low)
+        @test unit(high, low) == Float32(u, RoundToZero) && 0 < unit(high, low) < 1
+        @test signed(high, low) == Float32(u < 0.5 ? u : u - 1.0, RoundToZero)
+    end
+    index(word, n) = ReactiveKernels.ProceduresWGSL._index32((word >> 32) % UInt32, word % UInt32, n % UInt32) % Int
+    @test all(index(w, n) == ReactiveKernels._random_index_candidate(w % Int64, n) for n in (1, 2, 3, 1000, 2^31 - 1)
+              for w in (UInt64(0), UInt64(1), UInt64(3), UInt64(615), UInt64(616), typemax(UInt64), 0x0000000100000000, 0x123456789abcdef0))
+    source = wgsl_source(wgsl_draws, 1, 3, 2.5, true; want)
+    @test occursin("Copyright (c) 2021: JuliaRandom", source.shader)
+    # Keys and counters of either sign, up to the ends of 32 bits.
+    given = [(7, 3, 2.5, true), (0, 1, 0.3, false), (-1, 5, 1.0, true), (2^31 - 1, 1000, 40.0, false), (-2^31, 2, 0.9, true), (12345, 7, 3.0, false)]
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; key = getindex.(given, 1), n = getindex.(given, 2), shape = getindex.(given, 3), again = getindex.(given, 4)), length(given))
+        native = map(g -> prepare(wgsl_draws; want)(g...), given)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            expected = reduce(vcat, (vec(collect(Float64, w[k])) for w in native))
+            # A normal near 0 is right to the last digit that a uniform near 1/2 has.
+            @test isapprox(got[string(name)], expected; rtol = 1e-6, atol = 3e-7)
+        end
+        @test got["picks"] == reduce(vcat, getindex.(native, 5)) && got["coin"] == getindex.(native, 6)
+    end
+    @test_throws "a key of 64 bits, which `random_fold` gives, in an array or a result" wgsl_source(wgsl_fold, 1)
+    @test_throws "a key of the type `UInt64`" wgsl_source(wgsl_unsigned, 1)
+    @test_throws "a key of 64 bits, which `random_fold` gives, in `add_int`" wgsl_source(wgsl_fold_sum, 1)
+end
+
+@kernel wgsl_ordered(x::Vector{Float64}, p::Vector{Float64}, m::Matrix{Float64}, k::Int) = begin
+    up = sort(x)
+    down = sort(x; rev = true)
+    places = sortperm(x; by = abs)
+    half = median(x)
+    several = quantile(x, p)
+    three = quantile(x, (0.05, 0.5, 0.95))
+    square = m * m'
+    lower = LowerTriangular(m[1:2, 1:2]) * m
+    moved = LowerTriangular(m[1:2, 1:2]) * m[:, 3]
+    picked::Float64 = (sin, cos, exp, sqrt, v -> v / 3)[k](x[1])
+end
+@testset "wgsl_source: sorting, products of matrices, a function by its position" begin
+    want = (:up, :down, :places, :half, :several, :three, :square, :lower, :moved, :picked)
+    p, m = [0.0, 0.3, 1.0], [0.5 -1.0 2.0; 3.0 0.25 7.0]
+    source = wgsl_source(wgsl_ordered, ones(9), p, m, 1; want, shared = (:p,))
+    if rk_wgsl_available(source)
+        given = [([mod(7k * j, 11) / 2 + 0.125 for k in 1:9], j .* m, j) for j in 1:5]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(given)), p, m = reduce(vcat, vec.(getindex.(given, 2))), k = last.(given)), 5)
+        native = [prepare(wgsl_ordered; want)(x, p, m, k) for (x, m, k) in given]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            values = name === :three ? [got["three.$j"][i] for j in 0:2, i in 1:5] : got[string(name)]
+            @test isapprox(vec(values), reduce(vcat, (vec(collect(Float64, w[k])) for w in native)); rtol = 2e-6)
+        end
+        # Only the items fail for which Julia throws: a NaN has no place in a quantile, and there is no function 6.
+        x = [ones(9); NaN; ones(8); ones(9)]
+        got = rk_wgsl_evaluate(source, (; x, p, m = repeat(vec(m), 3), k = [1, 1, 6]), 3)
+        @test iszero.(got["failures"]) == [true, false, false]
+    end
+end
+
+# A whole population in one item: random effects from a Cholesky factor, a curve for
+# each subject, and percentiles across subjects at every time.
+wgsl_phi(x) = x == 0 ? one(x) : -expm1(-x) / x
+wgsl_absorbed(dose, ka, ke, v, t) = dose * ka / v * t * exp(-min(ka, ke) * t) * wgsl_phi(abs(ka - ke) * t)
+@kernel wgsl_population(key::Int, typical::Vector{Float64}, L::Matrix{Float64}, dose::Float64, times::Vector{Float64}, n::Int) = begin
+    effects = L * reshape(random_normals(key, 0, 3n), 3, n)
+    cl = exp.(typical[1] .+ effects[1, :])
+    v = exp.(typical[2] .+ effects[2, :])
+    ka = exp.(typical[3] .+ effects[3, :])
+    curves = [wgsl_absorbed(dose, ka[i], cl[i] / v[i], v[i], t) for i in 1:n, t in times]
+    bands = stack(quantile(curves[:, k], (0.05, 0.5, 0.95)) for k in eachindex(times))
+end
+@testset "wgsl_source: a population with percentiles across its subjects" begin
+    times, L, n, items = collect(0.0:4.0:48.0), [0.3 0.0 0.0; 0.05 0.2 0.0; 0.1 0.0 0.4], 30, 4
+    typical = [[log(5.0) + 0.1i, log(30.0), log(1.1) - 0.2i] for i in 1:items]
+    source = wgsl_source(wgsl_population, 1, typical[1], L, 100.0, times, n; want = :bands, shared = (:L, :dose, :times, :n))
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; key = collect(1:items), typical = reduce(vcat, typical), L, dose = 100.0, times, n), items)
+        native = prepare(wgsl_population; want = :bands)
+        @test all(iszero, got["failures"])
+        @test got["bands"] ≈ reduce(vcat, (vec(native(i, typical[i], L, 100.0, times, n)) for i in 1:items)) rtol = 2e-6
+    end
+end
+
+# What a page does that runs the same shader again and again. `seen` counts what
+# reaches the device: buffers made, writes, submissions, bytes to read back.
+@testset "wgsl_source: a page with sliders" begin
+    times = collect(range(0.0, 48.0; length = 19))
+    source = wgsl_source(wgsl_curve, 1.0, 0.1, 10.0, times; want = (:y, :top), shared = (:v, :times))
+    if rk_wgsl_available(source)
+        items = 700
+        ka, ke = [0.5 + 0.001k for k in 1:items], [0.05 + 0.0001k for k in 1:items]
+        answer = rk_wgsl_script(source, """
+            const seen = {}, count = (what, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
+            // With `slow`, a portion takes that many milliseconds longer, for few items as for many.
+            const watched = (device, { limits = device.limits, slow } = {}) => {
+              let marks = 0;
+              const bound = (o, f) => typeof o[f] === "function" ? o[f].bind(o) : o[f];
+              const queue = new Proxy(device.queue, { get: (q, f) => f === "writeBuffer" ? (...a) => { count("writes"); q.writeBuffer(...a); } :
+                f === "submit" ? (x) => { count("submits"); q.submit(x); } :
+                slow && f === "onSubmittedWorkDone" ? () => q.onSubmittedWorkDone().then(marks++ % 2 ? () => new Promise((ok) => setTimeout(ok, slow)) : () => {}) : bound(q, f) });
+              return new Proxy(device, { get: (d, f) => f === "queue" ? queue : f === "limits" ? limits : f === "createBuffer" ?
+                (b) => { count("buffers"); if (b.usage & GPUBufferUsage.MAP_READ) count("read", b.size); return d.createBuffer(b); } : bound(d, f) });
+            };
+            const lines = [], say = (what, x) => lines.push(what + " = " + x);
+            const did = (what, ...names) => { say(what, names.map((n) => seen[n] ?? 0)); for (const k in seen) delete seen[k]; };
+            const same = (a, b) => ["failures", "y", "top"].every((k) => a[k].length === b[k].length && a[k].every((x, i) => x === b[k][i]));
+            const error = (f) => (async () => f())().then(() => "none", (e) => e.name + ": " + e.message);
+            const items = $items, times = $(rk_wgsl_literal(times)), all = { ka: $(rk_wgsl_literal(ka)), ke: $(rk_wgsl_literal(ke)), times };
+            const plain = await prepare(device), runner = await prepare(watched(device));
+            const want = await plain.run({ items, inputs: { ...all, v: 10 } }), other = await plain.run({ items, inputs: { ...all, v: 20 } });
+            say("top", want.top.join(" "));
+            say("top of twice v", other.top.join(" "));
+            say("y", want.y.join(" "));
+
+            // Runs in one portion, once the first run has shown how long the items take.
+            const long = { items, milliseconds: 1e6 };
+            runner.keep(all);
+            say("kept", same(await runner.run({ ...long, inputs: { v: 10 } }), want));
+            await runner.run({ ...long, inputs: { v: 10 } });
+            did("before", "none");
+            say("only v changes", same(await runner.run({ ...long, inputs: { v: 20 } }), other));
+            did("made, written, submitted", "buffers", "writes", "submits");
+            const ka = all.ke.map((k) => 7 * k), changed = await plain.run({ items, inputs: { ...all, ka, v: 10 } });
+            runner.keep({ ka });
+            say("one is replaced", same(await runner.run({ ...long, inputs: { v: 10 } }), changed));
+            did("made and written", "buffers", "writes");
+            say("one for this run", same(await runner.run({ items, inputs: { ka: all.ka, v: 10 } }), want) && same(await runner.run({ items, inputs: { v: 10 } }), changed));
+            const few = times.slice(0, 7), short = await plain.run({ items, inputs: { ...all, times: few, v: 10 }, sizes: { y: [7] } });
+            runner.keep({ ka: all.ka, times: few });
+            say("fewer times", same(await runner.run({ items, inputs: { v: 10 }, sizes: { y: [7] } }), short));
+            runner.keep(all);
+
+            await runner.release();
+            did("before", "none");
+            const some = await runner.run({ ...long, inputs: { v: 10 }, results: ["top"] });
+            say("one result", Object.keys(some) + " " + some.top.every((x, i) => x === want.top[i]));
+            did("bytes to read", "read");
+            say("no result", Object.keys(await runner.run({ items, inputs: { v: 10 }, results: [] })));
+
+            did("before", "none");
+            say("portions", same(await runner.run({ items, inputs: { v: 10 }, milliseconds: 0 }), want));
+            say("more than one", seen.submits > 2);
+            const small = await prepare(watched(device, { limits: { maxStorageBufferBindingSize: 4096, maxBufferSize: 4096 } }));
+            small.keep(all);
+            say("small buffers", same(await small.run({ items, inputs: { v: 10 } }), want) && same(await small.run({ items, inputs: { v: 20 } }), other));
+
+            // One item takes 30 ms, and so do all: small portions would only take longer.
+            const one = await prepare(watched(device, { slow: 30 })), many = 20 * items, times20 = (a) => Array.from({ length: many }, (_, i) => a[i % items]);
+            const wide = { ka: times20(all.ka), ke: times20(all.ke), times, v: 10 };
+            did("before", "none");
+            const first = await one.run({ items: many, inputs: wide, results: ["top"] });
+            did("portions of a slow kernel", "submits");
+            const second = await one.run({ items: many, inputs: wide, results: ["top"] });
+            did("and of its next run", "submits");
+            // A run of a few items says little about how long many take.
+            await one.run({ items: 40, inputs: { ...wide, ka: wide.ka.slice(0, 40), ke: wide.ke.slice(0, 40) }, results: ["top"] });
+            did("before", "none");
+            const third = await one.run({ items: many, inputs: wide, results: ["top"] });
+            did("and of one after a small run", "submits");
+            say("a slow kernel", [first, second, third].every((r) => r.top.every((x, i) => x === want.top[i % items])));
+
+            // The first run with these `milliseconds`, which has a portion of 512 items and more.
+            const stop = new AbortController(), old = error(() => runner.run({ items, inputs: { v: 10 }, milliseconds: 0.001, signal: stop.signal }));
+            const newer = runner.run({ items, inputs: { v: 20 } });
+            const complete = async () => { const late = new AbortController(), r = runner.run({ ...long, inputs: { v: 10 }, signal: late.signal }); await undefined; late.abort(); return r; };
+            stop.abort();
+            say("stopped", (await old).split(":")[0]);
+            say("the newer one", same(await newer, other));
+            await runner.run({ ...long, inputs: { v: 10 } });
+            say("complete before it is stopped", same(await complete(), want));
+            say("stopped before", (await error(() => runner.run({ items, inputs: { v: 10 }, signal: stop.signal }))).split(":")[0]);
+            const dose = Float32Array.of(...all.ka), two = [runner.run({ items, inputs: { ka: dose, v: 10 } }), runner.run({ items, inputs: { ka: dose, v: 20 } })];
+            dose.fill(1);
+            say("changed after the call", same(await two[0], want) && same(await two[1], other));
+
+            say("no such input", await error(() => runner.keep({ kb: [1] })));
+            say("no such result", await error(() => runner.run({ items, inputs: { v: 10 }, results: ["tops"] })));
+            say("missing", await error(() => runner.run({ items })));
+            say("other items", await error(() => runner.run({ items: 3, inputs: { v: 10 } })));
+
+            const last = error(() => runner.run({ items, inputs: { v: 10 } }));
+            device.destroy();
+            say("lost", (await last).split(" (")[0]);
+            say("still lost", (await error(() => runner.run({ items, inputs: { v: 10 } }))).split(" (")[0]);
+            const again = await prepare(await (await navigator.gpu.requestAdapter()).requestDevice());
+            say("prepared again", same(await again.run({ items, inputs: { ...all, v: 10 } }), want));
+            return lines.join("\\n");""")
+        got = Dict(String.(split(line, " = "; limit = 2)) for line in split(answer, '\n'))
+        kernel = prepare(wgsl_curve; want = (:y, :top))
+        native = [kernel(ka[i], ke[i], 10.0, times) for i in 1:items]
+        numbers(name) = parse.(Float64, split(got[name]))
+        @test isapprox(numbers("y"), reduce(vcat, first.(native)); rtol = 2e-6)
+        @test isapprox(numbers("top"), last.(native); rtol = 2e-6)
+        @test isapprox(numbers("top of twice v"), last.(native) ./ 2; rtol = 2e-6)
+        for what in ("kept", "only v changes", "one is replaced", "one for this run", "fewer times", "portions", "more than one",
+                     "small buffers", "a slow kernel", "the newer one", "complete before it is stopped", "changed after the call", "prepared again")
+            @test (what, got[what]) == (what, "true")
+        end
+        # The shared numbers are the one write; a kept input that is replaced is another.
+        @test got["made, written, submitted"] == "0,1,2"
+        @test got["made and written"] == "0,2"
+        @test got["one result"] == "failures,top true"
+        # The curves, of four bytes a number, are not among them.
+        @test 2 * 4 * items <= parse(Int, got["bytes to read"]) < 4 * items * length(times)
+        @test got["no result"] == "failures"
+        # Two submissions a portion. With 64 items in each there would be 438.
+        @test parse(Int, got["portions of a slow kernel"]) <= 24
+        @test parse(Int, got["and of its next run"]) <= 12
+        @test parse(Int, got["and of one after a small run"]) <= 30
+        @test got["stopped"] == got["stopped before"] == "AbortError"
+        @test got["no such input"] == "Error: there is no input \"kb\""
+        @test got["no such result"] == "Error: there is no result \"tops\": there are \"y\", \"top\""
+        @test got["missing"] == "Error: the input \"v\" is missing"
+        @test got["other items"] == "Error: \"ka\" has 700 entries, and 3 are needed"
+        @test got["lost"] == got["still lost"] == "DeviceLostError: the device was lost"
+    end
+end
+
+# Lists of vectors of different lengths, for all items and one for each, also in a
+# record, and vectors that a kernel makes and joins.
+@kernel wgsl_ragged(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+end
+@kernel wgsl_cells(x::Vector{Float64}, n::Int64) = begin
+    cells::Vector{Vector{Float64}} = [[x[s] * k for k in 1:n] for s in eachindex(x)]
+    joined::Vector{Float64} = reduce(vcat, cells)
+end
+@kernel wgsl_lists(x::Vector{Float64}, rows::Vector{Vector{Int64}}, r::@NamedTuple{w::Vector{Vector{Float64}}, scale::Float64}) = begin
+    cells::Vector{Vector{Float64}} = [[x[i] * r.scale + k for (k, i) in enumerate(row)] for row in rows]
+    joined::Vector{Float64} = reduce(vcat, cells)
+    weighted = sum(sum, r.w) + sum(length.(r.w)) + length(rows)
+    ends = [isempty(v) ? -1.0 : v[end] for v in r.w]
+    longest = maximum(length, rows)
+end
+@testset "wgsl_source: lists of vectors" begin
+    x, items = [0.3, 0.1, 0.2, 0.4], 3
+    xs = [x .+ i for i in 1:items]
+    given = reduce(vcat, xs)
+    lists = ([[1, 2], [3, 4]], [[1, 2, 4], Int[], [3]], [[2]], Vector{Int}[])
+    # Longer lists than in the example need more storage than it.
+    storage = [Float64 => 12, Int => 12, Bool => 0]
+    shared, own = [wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]; shared, storage) for shared in ((:rows,), ())]
+    # No number and no length of the example stands in the shader.
+    @test wgsl_source(wgsl_ragged, x, [[1, 2, 3], Int[], [4]]; shared = (:rows,)).shader == shared.shader
+    cells = wgsl_source(wgsl_cells, x, 3; shared = (:n,), want = :joined)
+    want = (:joined, :weighted, :ends, :longest)
+    w = [[[1.0], [2.0, 3.0], Float64[]], [Float64[], [0.5], [7.0, 1.0]], [[1.0, 1.0, 1.0], Float64[], [4.0]]]
+    rows = [[[1, 2], [3], [4, 1]], [[1], Int[], [4, 3, 2, 1]], [[2, 2, 2, 2, 2]]]
+    several = wgsl_source(wgsl_lists, x, rows[1], (; w = w[1], scale = 2.0); want, storage = [Float64 => 60, Int => 40, Bool => 0])
+    if rk_wgsl_available(shared)
+        kernel = prepare(wgsl_ragged)
+        for rows in lists
+            got = rk_wgsl_evaluate(shared, (; x = given, rows), items; sizes = "{ total: [$(length(rows))] }")
+            @test all(iszero, got["failures"])
+            @test got["total"] ≈ reduce(vcat, (kernel(x, rows) for x in xs)) rtol = 1e-6
+        end
+        # The size of the result is that of the example where the lists are as there.
+        for (source, rows) in ((shared, lists[1]), (own, fill(lists[1], items)))
+            @test rk_wgsl_evaluate(source, (; x = given, rows), items)["total"] ≈ reduce(vcat, (kernel(x, lists[1]) for x in xs)) rtol = 1e-6
+        end
+        rows_of = [[[4], [1, 2, 3]], [Int[], [3, 3, 3]], [[1, 1], [2]]]
+        @test_throws "\"sizes\" lacks \"total\"" rk_wgsl_evaluate(own, (; x = given, rows = rows_of), items)
+        got = rk_wgsl_evaluate(own, (; x = given, rows = rows_of), items; sizes = "{ total: [2] }")
+        @test all(iszero, got["failures"])
+        @test got["total"] ≈ reduce(vcat, map(kernel, xs, rows_of)) rtol = 1e-6
+        # With the storage of the example, the items fail that need more.
+        got = rk_wgsl_evaluate(wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]), (; x = given, rows = rows_of), items; sizes = "{ total: [2] }")
+        @test got["failures"] == [-1, -1, 0]
+        # A position outside of the vector, and another number of rows than the result has.
+        got = rk_wgsl_evaluate(own, (; x = given, rows = [[[4], [1]], [[5], [1]], [[1]]]), items; sizes = "{ total: [2] }")
+        @test iszero.(got["failures"]) == [true, false, false]
+        @test_throws "\"rows\" is an array with one array for each item, each of arrays of numbers" rk_wgsl_evaluate(own, (; x = given, rows = lists[1]), items)
+        @test_throws "\"rows\" is one array of arrays of numbers" rk_wgsl_evaluate(shared, (; x = given, rows = rows_of), items)
+        for n in (3, 1, 2)
+            got = rk_wgsl_evaluate(cells, (; x = given, n), items; sizes = "{ joined: [$(4n)] }")
+            @test all(iszero, got["failures"])
+            @test got["joined"] ≈ reduce(vcat, (prepare(wgsl_cells; want = :joined)(x, n) for x in xs)) rtol = 1e-6
+        end
+        got = rk_wgsl_evaluate(several, (; x = given, rows, r = (; w, scale = [2.0, 3.0, 0.5])), items; sizes = "{ joined: [5], ends: [3] }")
+        native = [prepare(wgsl_lists; want)(xs[i], rows[i], (; w = w[i], scale = [2.0, 3.0, 0.5][i])) for i in 1:items]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test got[string(name)] ≈ reduce(vcat, (vec(collect(Float64, v[k])) for v in native)) rtol = 1e-6
+        end
+    end
+    @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_cells, x, 3; want = (:cells, :joined))
+end
+@kernel wgsl_other_input(x::Float64, r) = begin
+    y = 2x
+end
+@testset "wgsl_source: an input of another type is named" begin
+    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1.0im])
+        for shared in ((), (:r,))
+            @test_throws "the input `r` is a `$(typeof(other))`" wgsl_source(wgsl_other_input, 1.0, other; shared)
+        end
+    end
+    @test_throws "the input `r.b` is a `$(typeof([:a]))`" wgsl_source(wgsl_other_input, 1.0, (; a = 1.0, b = [:a]))
+end
+
+# Plates: one number per cell, one that reads another's result, a plate in a cell, a
+# table over two axes, records between two plates, and arrays that a cell makes.
+@kernel wgsl_plates(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    doubled = plate(eachindex(x)) do s
+        cell::Float64 = 2.0 * x[s]
+    end
+    shifted = plate(eachindex(x)) do s
+        moved::Float64 = doubled[s] + s
+    end
+    inner = plate(eachindex(x)) do s
+        rows = plate(1:size(m, 1)) do i
+            entry::Float64 = m[i, s] * x[s]
+        end
+        total::Float64 = sum(rows)
+    end
+    table = plate(x, reshape(x, 1, :)) do a, b
+        difference::Float64 = a - 2.0 * b
+    end
+    paired = plate(x) do v
+        (v - 1.0, v + 1.0)
+    end
+    product = plate(paired) do p
+        p[1] * p[2]
+    end
+    listed = plate(eachindex(x)) do s
+        made::Float64 = sum([v * x[s] for v in x])
+    end
+end
+@testset "wgsl_source: plates" begin
+    want = (:doubled, :shifted, :inner, :table, :product, :listed)
+    x, m = [0.3, 0.1, 0.2, 0.4], [1.0 2.0 3.0 4.0; 5.0 6.0 7.0 8.0]
+    source = wgsl_source(wgsl_plates, x, m; want)
+    kernel = prepare(wgsl_plates; want)
+    if rk_wgsl_available(source)
+        for n in (4, 3, 0)
+            given = [(scale .* x[1:n], m[:, 1:n] ./ scale) for scale in (1.0, -2.5)]
+            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(given)), m = reduce(vcat, vec.(last.(given)))), 2;
+                sizes = "{ x: [$n], m: [2, $n], doubled: [$n], shifted: [$n], inner: [$n], table: [$n, $n], product: [$n], listed: [$n] }")
+            @test all(iszero, got["failures"])
+            natives = [kernel(g...) for g in given]
+            for (k, name) in enumerate(want)
+                @test isapprox(get(got, string(name), Float64[]), reduce(vcat, (vec(w[k]) for w in natives)); rtol = 2e-6)
+            end
+        end
+    end
+end
+
+# Records and tuples per cell, that stand in the item's storage: of a comprehension and of
+# a plate, read by a scan at a place, the steps of a scan, one record in another, with
+# fields of different types, and as an input and a result of the shader.
+@traceable function wgsl_four(r)
+    a = exp(-r)
+    b = (1 - a) / 2
+    (a, b, 0.0, 1 - b)
+end
+@kernel wgsl_cells(x::Vector{Float64}, at::Vector{Int}, given::Vector{@NamedTuple{low::Float64, n::Int}}) = begin
+    cells::Vector{@NamedTuple{low::Float64, high::Float64}} = [(low = v - 1.0, high = v + 1.0) for v in x]
+    tops::Vector{Float64} = [c.high * c.low for c in cells]
+    table = plate(x) do v
+        wgsl_four(0.7 * v)
+    end
+    walk = scan(at; init = (0.0, 1.0)) do carry, i
+        p = table[i]
+        next = (p[1] * carry[1] + p[3] * carry[2] + 1.0, p[2] * carry[1] + p[4] * carry[2])
+        (next, (next[2], next[1] / 2.0))
+    end
+    ends = [w[1] - w[2] for w in walk]
+    mixed = [(at = k, big = v > 0.2, pair = (v, (half = v / 2, none = nothing))) for (k, v) in enumerate(x)]
+    sums = [c.big ? c.pair[1] + c.pair[2].half : 1.0 * c.at for c in mixed]
+    read = [g.low * g.n for g in given]
+end
+@testset "wgsl_source: records per cell" begin
+    want = (:cells, :tops, :walk, :ends, :sums, :read)
+    x, at, given = [0.3, 0.1, 0.2, 0.4], [1, 2, 4, 4, 1], [(low = 0.5, n = 2), (low = -1.5, n = 3)]
+    source = wgsl_source(wgsl_cells, x, at, given; want)
+    if rk_wgsl_available(source)
+        kernel = prepare(wgsl_cells; want)
+        items = [(x, at, given), (2 .* x, reverse(at), reverse(given))]
+        natives = [kernel(i...) for i in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, getindex.(items, 1)), at = reduce(vcat, getindex.(items, 2)),
+            given = (low = [g.low for i in items for g in i[3]], n = [g.n for i in items for g in i[3]])), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in ((2, "tops"), (4, "ends"), (5, "sums"), (6, "read"))
+            @test isapprox(got[name], reduce(vcat, getindex.(natives, k)); rtol = 2e-6)
+        end
+        @test isapprox(got["cells.low"], [c.low for w in natives for c in w[1]]; rtol = 2e-6)
+        @test isapprox(got["cells.high"], [c.high for w in natives for c in w[1]]; rtol = 2e-6)
+        @test isapprox(got["walk.0"], [c[1] for w in natives for c in w[3]]; rtol = 2e-6)
+        @test isapprox(got["walk.1"], [c[2] for w in natives for c in w[3]]; rtol = 2e-6)
+        # An index out of the table fails its own item.
+        got = rk_wgsl_evaluate(source, (; x = [x; x], at = [at; 1; 2; 5; 1; 1], given = (low = zeros(4), n = zeros(Int, 4))), 2)
+        @test iszero.(got["failures"]) == [true, false]
     end
 end
 
@@ -200,22 +641,74 @@ end
         numbers = parse.(Float64, split(answer))
         native = prepare(wgsl_concentration; want = :top)
         @test numbers ≈ [0, 0, native(1.0, 0.1, 10.0, times), native(2.0, 0.2, 10.0, times), 2 * length(times)] rtol = 1e-6
+        slider = read(joinpath(@__DIR__, "..", "docs", "src", "assets", "webgpu-slider.mjs"), String)
+        answer = rk_wgsl_script(source, """
+            const { follow } = await import("./webgpu-slider.mjs");
+            const slider = Object.assign(document.createElement("input"), { type: "range", min: 1, max: 40, value: 10 }), drawn = [];
+            let last; const ended = new Promise((ok) => { last = ok; });
+            const draw = (top) => { drawn.push(top); if (slider.value === "40" && Math.abs(top[0] / drawn[0][0] - 0.25) < 1e-3) last(); };
+            await follow(slider, draw, [1.0, 2.0], [0.1, 0.2], $(rk_wgsl_literal(times)));
+            for (const value of [20, 30, 40]) { slider.value = value; slider.dispatchEvent(new Event("input")); }
+            await ended;
+            return [...drawn[0], ...drawn.at(-1)].join(" ");""";
+            files = ("webgpu-slider.mjs" => slider, "concentration.mjs" => string(source)))
+        tops = [native(1.0, 0.1, 10.0, times), native(2.0, 0.2, 10.0, times)]
+        @test parse.(Float64, split(answer)) ≈ [tops; tops ./ 4] rtol = 1e-6
     end
 end
 
 @kernel wgsl_text(x::Float64) = begin
     y = length(string(x))
 end
+wgsl_choose(x, n) = (f = (sin, cos)[n]; f(x))
 @kernel wgsl_chosen(x::Float64, n::Int) = begin
-    y = (sin, cos)[n](x)
+    y = wgsl_choose(x, n)
 end
 @kernel wgsl_small(x::Int) = begin
     y = 1.0 * Int8(x)
 end
 @testset "wgsl_source: what it refuses" begin
-    @test_throws "chosen from several by a number" wgsl_source(wgsl_chosen, 1.0, 1)
+    @test_throws "chosen from several of different types by a number" wgsl_source(wgsl_chosen, 1.0, 1)
     @test_throws "a number of the type `Int8`" wgsl_source(wgsl_small, 1)
     @test_throws WGSLEmissionError wgsl_source(wgsl_text, 1.0)
     @test_throws "the kernel takes 4 inputs" wgsl_source(wgsl_curve, 1.0, 0.1)
     @test_throws "has no input `speed`" wgsl_source(wgsl_curve, 1.0, 0.1, 10.0, [1.0]; shared = (:speed,))
+end
+
+# Everything that is refused, at once: steps that print stand between those that do not.
+@kernel wgsl_scaled(v::Vector{Float64}, k) = begin
+    made = [k * a for a in v]
+    top = maximum(made)
+end
+@kernel wgsl_mixed(x::Vector{Float64}, n::Int) = begin
+    text = length(string(x[1]))
+    names = Dict(k => v for (k, v) in enumerate(x))
+    top = wgsl_scaled(2.0 .* x, 2.0)
+    records = [(at = k, value = 2.0 * v, none = nothing) for (k, v) in enumerate(x)]
+    span = 1:n
+    half = plate(eachindex(x)) do s
+        cell::Float64 = x[s] / 2 + length(span)
+    end
+    named = plate(eachindex(x)) do s
+        other::Float64 = x[s] * names[s]
+    end
+    chosen = (sin, cos)[n](x[1])
+    total = sum(named) + top + text + sum(r -> r.value, records) + sum(half) + chosen
+end
+@testset "wgsl_refusals: every refused step of a kernel" begin
+    x = [0.3, 0.1, 0.2]
+    refused = wgsl_refusals(wgsl_mixed, x, 2)
+    # `named` gets the refused `names`, and is tried nevertheless.
+    @test [r.step for r in refused] == ["text", "names", "named"]
+    @test refused.steps > length(refused)
+    @test occursin("Dict{Int64, Float64}", refused[2].message)
+    @test occursin("its input `names`", refused[3].message)
+    @test refused[3].line isa LineNumberNode && occursin("x[s] * names[s]", refused[3].source)
+    @test !any(r -> occursin("could not be translated", r.message), refused)
+    text = sprint(show, MIME"text/plain"(), refused)
+    @test occursin("3 refused", text) && all(r -> occursin(r.message, text), refused)
+    # Only the part that is asked for counts, and what prints is not listed.
+    @test isempty(wgsl_refusals(wgsl_mixed, x, 2; want = (:records, :half, :top)))
+    @test isempty(wgsl_refusals(wgsl_cells, x, [1, 2], [(low = 0.5, n = 2)]))
+    @test_throws "the kernel takes 2 inputs" wgsl_refusals(wgsl_mixed, x)
 end

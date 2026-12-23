@@ -1,0 +1,98 @@
+# Methods for many items at once
+
+`ReactiveKernels.ProceduresDevice` runs a [method](procedures.md) for many items, such as the chains of a sampler, in storage that is set aside first. A run allocates nothing and throws nothing, which is what a GPU kernel needs. It is optional: ordinary Julia stays the default.
+
+## Set the storage aside, then launch
+
+This random walk is pulled towards a target. Each step draws its noise from a key and the number of the step.
+
+```@example devices
+using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+
+@kernel pulled(q::Vector{Float64}, target::Vector{Float64}, key::Int64, step::Int64, h::Float64) = begin
+    noise = random_normals(random_fold(key, step), 0, length(q))
+    q_new = q .+ h .* (target .- q) .+ sqrt(2h) .* noise
+    energy = sum(abs2, q_new .- target) / 2
+end
+
+V = Vector{Float64}
+walk = Procedure(:walk;
+    inputs = [:q => V, :energy => Float64, :target => V, :key => Int, :h => Float64, :steps => Int],
+    outputs = (:q, :energy),
+    body = [Repeat(:steps, [
+        Call((:q, :energy), KernelCallee(pulled; want = (:q_new, :energy)), (:q, :target, :key, :k, :h))]; index = :k)])
+```
+
+`storage_needed` runs the method once and measures how many entries one item takes. `prepare_device` sets that aside for every item, here four. `launch!` runs them all.
+
+```@example devices
+items, target = 4, [1.0, -1.0]
+qs, energies, keys = zeros(2, items), zeros(items), [11, 12, 13, 14]
+storage = storage_needed(walk, qs[:, 1], 0.0, target, 11, 0.1, 5)
+many = prepare_device(walk, items; storage)
+failures = zeros(Int, items)
+results = (zeros(2, items), zeros(items))
+launch!(many, failures, results, (qs, energies, Shared(target), keys, 0.1, [5, 1, 0, 9]))
+@assert all(iszero, failures)
+@assert results[1][:, 1] ≈ interpret(walk, qs[:, 1], 0.0, target, 11, 0.1, 5).q
+results[1]
+```
+
+- An array holds one item per column: its last axis is the items. A vector of numbers holds one number per item, and each item here takes its own number of steps.
+- A plain number is the same for all items, and so is an array marked `Shared`. It is read where it is, also where the method passes it on inside a tuple. An item gets a copy only if a branch or a loop gives the array's name another value, or a step writes into it.
+- A value that is a tuple is given as a tuple of such arrays, and a named tuple by its names.
+
+`failures` holds 0 for an item that succeeded, a position in `error_sites(walk)` for a failure the method states, and a negative number when an array operation failed. -1 means that the storage ran out. Where that happens in a call that has a position in `error_sites`, the item reports the position.
+
+## Arrays inside a kernel
+
+A kernel that a method calls writes its arrays into the item's storage. That goes for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, products of matrices and vectors, `sort`, `sortperm`, and, with Statistics loaded, `median` and `quantile`. What a sort needs besides its result is given back at once, and so is what an entry of a `stack` or a comprehension needs, except for the first entry of a `stack`, which tells the size. Where Julia throws, the item fails: -2 for a position or a probability out of range, -3 for shapes that do not fit together, -4 for a median or a quantile of nothing, and -8 for a quantile of entries of which one is NaN.
+
+## How much storage
+
+`storage_needed` measures one run, so it sees only the branches that run takes. `storage_bound` takes the same arguments and works from the steps: it covers every branch of the method and any number of passes, for arrays of these sizes and with these integers.
+
+```@example devices
+@assert last.(storage_bound(walk, qs[:, 1], 0.0, target, 11, 0.1, 1)) >= last.(storage)
+storage_bound(walk, qs[:, 1], 0.0, target, 11, 0.1, 1)
+```
+
+Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
+
+## State that stays between launches
+
+A sampler launches the same method again and again on its own state. Name that state in `keep`, with an example for one item, and it stays in the items' storage.
+
+```@example devices
+keep = (; q = zeros(2), energy = 0.0)
+arguments = (qs[:, 1], 0.0, target, 11, 0.1, 5)
+staying = prepare_device(walk, items; keep, storage = storage_needed(walk, arguments...; keep))
+keep!(staying, :q, qs)
+keep!(staying, :energy, 0.0)
+state = staying.kept
+for launch in 1:3
+    launch!(staying, failures, (state.q, state.energy), (state.q, state.energy, Shared(target), keys .+ 100launch, 0.1, 5))
+end
+@assert all(iszero, failures)
+kept(staying, :q)
+```
+
+`staying.kept.q` stands for the value among the inputs and the results. As an input it is read where it is. As a result it is written only if the method changed it, so a state that no step touches costs nothing. `keep!` sets a value for all items and `kept` reads it. After a failure, the kept values that an item was to return mean nothing.
+
+## On a GPU, or on a backend you name
+
+Load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. To choose the backend yourself, name it first: `launch!(CPU(), many, failures, results, inputs)` runs the items on the threads of the CPU, with ordinary arrays. That is the kernel a GPU runs, so it is a test of one on a machine without a GPU.
+
+If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
+
+## Gradients inside the method
+
+`DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density, which Enzyme takes inside the kernel. It needs `derivatives = true` in `prepare_device`. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
+
+Elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. An array that the density stores, a matrix product among them, is different: Enzyme saves its entries in memory that it allocates. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
+
+## Gradients between the kernels
+
+A gradient can also be made for all items at once, by a function that takes and fills arrays: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. Of the arrays, only the positions and the gradients leave the items' storage. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside. For 40,000 chains with 10 parameters and a simple density on an RTX 5060 Ti, an HMC transition of up to 20 steps took 4 ms this way.
+
+The [reference page](procedures-api.md) lists every function.

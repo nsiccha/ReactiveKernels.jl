@@ -40,12 +40,17 @@ function _cpp_matrix_ref(ctx, array, indices)
 end
 function _cpp_matrix_at(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
+    entries = length(indices) == 1 ? _cpp_read_at_position(ctx, array, only(indices)) : nothing
+    entries === nothing || return entries
     any(_cpp_keeps_axis, indices) && return _cpp_slice(ctx, array, indices)
     indices = _cpp_scalar_indices(ctx, array, indices)
-    _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
-              eltype(array.T))
+    read = "rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")"
+    # `std::vector<bool>` gives a reference, which would follow later writes.
+    eltype(array.T) === Bool && (read = "static_cast<bool>($read)")
+    _CppValue(read, eltype(array.T))
 end
 function _cpp_scalar_indices(ctx, array, indices)
+    _cpp_check_cube_positions(ctx, array, indices)
     all(index -> index isa _CppValue && index.T <: Integer && index.T !== Bool, indices) ||
         _cpp_error(ctx, "a matrix is read at integers, unit ranges, colons, integer vectors or Boolean ",
                    "vectors, and written at integers, unit ranges or colons; indexing by ",
@@ -86,10 +91,8 @@ function _cpp_slice(ctx, array, indices)
         push!(counts, n)
     end
     out = _cpp_name!(ctx, :slice)
-    matrix = length(kept) == 2
-    (matrix || array.T <: AbstractMatrix) && push!(ctx.features, :matrix)
-    _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
-               "<$type>(" * join(counts, ", ") * ", $type{});")
+    array.T <: AbstractMatrix && push!(ctx.features, :matrix)
+    _cpp_line!(child, "auto $out = rk_cpp::$(_cpp_filled!(ctx, length(kept)))<$type>(" * join(counts, ", ") * ", $type{});")
     positions = String[]
     source = copy(firsts)
     for (k, d) in Iterators.reverse(collect(enumerate(kept)))
@@ -101,10 +104,9 @@ function _cpp_slice(ctx, array, indices)
     read = "rk_cpp::at($(array.code), " * join(source[1:min(ndims(array.T), end)], ", ") * ")"
     E === Bool && (read = "static_cast<bool>($read)")
     _cpp_store!(child, out, join(positions, ", "), read)
-    foreach(_ -> _cpp_line!(child, "}"), kept)
+    _each(_ -> _cpp_line!(child, "}"), kept)
     _cpp_line!(child, "return $out;")
-    R = matrix ? Matrix{E} : Vector{E}
-    _cpp_built(ctx, child.lines, R)
+    _cpp_built(ctx, child.lines, Array{E,length(kept)})
 end
 
 # The axes of `a[I...]` with a colon or unit range among its indices, shared by
@@ -114,6 +116,7 @@ end
 # `gather`, which a read passes, a vector of positions or Booleans is an index
 # too: `gathers` names the positions it selects along its kept axis.
 function _cpp_slice_axes!(ctx, array, indices; gather = false)
+    _cpp_check_cube_positions(ctx, array, indices)
     array = _cpp_matrix_operand!(ctx, array)
     linear = length(indices) == 1
     firsts, lasts, kept, checks = String[], String[], Int[], String[]
@@ -151,7 +154,8 @@ function _cpp_slice_axes!(ctx, array, indices; gather = false)
             push!(firsts, i); push!(lasts, i)
         end
     end
-    length(kept) <= 2 || _cpp_error(ctx, "array slices with rank greater than two are not translated yet")
+    length(kept) <= max(2, ndims(array.T)) || _cpp_error(ctx, "a slice of a ", array.T, " with ", length(kept),
+        " axes is not translated yet")
     isempty(checks) || _cpp_guard!(ctx, join(checks, " || "), 3, "std::out_of_range(\"RK slice index\")")
     array, firsts, lasts, kept, gathers
 end
@@ -166,10 +170,10 @@ end
 # that is not a fresh result is copied before anything is stored.
 function _cpp_slice_target!(ctx, array, indices)
     E = eltype(array.T)
-    E in _CPP_SCALAR_TYPES && array.T <: Union{AbstractVector,AbstractMatrix} && !(array.T <: AbstractRange) ||
-        _cpp_error(ctx, "writing a slice of a ", array.T, " is not translated yet; ",
+    E in _CPP_SCALAR_TYPES && (array.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(array.T)) &&
+        !(array.T <: AbstractRange) || _cpp_error(ctx, "writing a slice of a ", array.T, " is not translated yet; ",
                    "of a numerical vector or matrix it is")
-    length(indices) <= 2 || _cpp_error(ctx, "a slice write with more than two indices is not translated yet")
+    length(indices) <= max(2, ndims(array.T)) || _cpp_error(ctx, "a slice write with more than two indices is not translated yet")
     array, firsts, lasts, kept = _cpp_slice_axes!(ctx, array, indices)
     # Each index's length: a kept axis's count, 1 for an integer index.
     lengths = fill("int64_t(1)", length(indices))
@@ -180,7 +184,7 @@ function _cpp_slice_target!(ctx, array, indices)
         push!(counts, n)
         lengths[d] = n
     end
-    array.T <: AbstractMatrix && push!(ctx.features, :matrix)
+    ndims(array.T) >= 2 && _cpp_filled!(ctx, ndims(array.T))
     (; array, firsts, kept, counts, lengths)
 end
 # The value of `a[I...] .= x`, Julia's view of `a`'s slice, which the
@@ -205,7 +209,7 @@ function _cpp_slice_loops!(ctx, target, body)
     end
     append!(ctx.lines, "  " .* cell.lines)
     mark === nothing || push!(ctx.lines, "  " * _cpp_loop_release(mark))
-    foreach(_ -> _cpp_line!(ctx, "}"), kept)
+    _each(_ -> _cpp_line!(ctx, "}"), kept)
     nothing
 end
 # Store `value` (an entry, a number) at `index` of the target, converted.
@@ -232,12 +236,12 @@ function _cpp_slice_store!(ctx, array, indices, value; fresh::Bool)
     target = _cpp_slice_target!(ctx, array, indices)
     if !(value.T <: AbstractArray)
         # The indices are checked first, as in Julia; the slice's extents go unread.
-        foreach(n -> _cpp_line!(ctx, "static_cast<void>($n);"), target.counts)
+        _each(n -> _cpp_line!(ctx, "static_cast<void>($n);"), target.counts)
         _cpp_guard!(ctx, "true", 1, "std::invalid_argument(\"indexed assignment with a single value to " *
                     "possibly many locations is not supported; perhaps use broadcasting `.=` instead?\")")
         return value
     end
-    value.T <: Union{AbstractVector,AbstractMatrix} && eltype(value.T) in _CPP_SCALAR_TYPES ||
+    (value.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(value.T)) && eltype(value.T) in _CPP_SCALAR_TYPES ||
         _cpp_error(ctx, "storing a ", value.T, " into a slice is not translated yet; ",
                    "a numerical vector or matrix is")
     lengths = target.lengths
@@ -245,11 +249,7 @@ function _cpp_slice_store!(ctx, array, indices, value; fresh::Bool)
     condition = if value.T <: AbstractVector || length(lengths) == 1
         "rk_cpp::length($(source.code)) != " * join(lengths, " * ")
     else
-        # A matrix into two indices: Julia's walk over both shapes, which
-        # matches their axes in order and skips an axis of extent 1.
-        r, c = "rk_cpp::size($(source.code), int64_t(1))", "rk_cpp::size($(source.code), int64_t(2))"
-        l1, l2 = lengths
-        "!($r == $l1 ? $c == $l2 : $r == 1 ? $c == $l1 * $l2 : $l1 == 1 ? $r * $c == $l2 : false)"
+        "!($(_cpp_shapes_match(["rk_cpp::size($(source.code), int64_t($d))" for d in 1:ndims(source.T)], lengths)))"
     end
     _cpp_guard!(ctx, condition, 1, "std::invalid_argument(\"RK slice assignment dimensions differ\")")
     linear = _cpp_name!(ctx, :slice_entry)
@@ -279,6 +279,8 @@ function _cpp_slice_broadcast!(ctx, array, indices, rhs; op = nothing)
         source = _cpp_value(ctx, source)
         _cpp_is_bottom(source) && return _cpp_bottom!(ctx, source)
         fresh = source.code in ctx.ownership.fresh
+        # It is computed once, before any entry is stored.
+        source = source.T <: AbstractArray ? _cpp_matrix_operand!(ctx, source) : _cpp_hoist_operands(ctx, source)
     end
     if op !== nothing
         # `a[I...] .op= x` reads the slice's old entries: `a[I...] .= a[I...] .op x`.
@@ -835,13 +837,14 @@ function _cpp_matrix_size(ctx, args)
         _cpp_guard!(ctx, "$d < 1", 3, "std::out_of_range(\"RK array dimension\")")
         return _CppValue("($d == 1 ? $n : int64_t(1))", Int64)
     end
-    array.T <: AbstractMatrix || _cpp_error(ctx, "size of a ", array.T, " is not translated yet")
+    array.T <: AbstractMatrix || _cpp_is_cube(array.T) || _cpp_error(ctx, "size of a ", array.T, " is not translated yet")
     if length(args) == 2
         return _CppValue("rk_cpp::size(" * array.code * ", " * _cpp_index(ctx, args[2]) * ")", Int64)
     end
     array = _cpp_matrix_operand!(ctx, array)
-    _CppValue("std::make_tuple(rk_cpp::size($(array.code), int64_t(1)), rk_cpp::size($(array.code), int64_t(2)))",
-              Tuple{Int64,Int64})
+    rank = ndims(array.T)
+    _CppValue("std::make_tuple(" * join(("rk_cpp::size($(array.code), int64_t($d))" for d in 1:rank), ", ") * ")",
+              NTuple{rank,Int64})
 end
 # `axes(x, d)` is `Base.OneTo(size(x, d))`, the range `1:size(x, d)`: its
 # extent is `size`'s, read at run time, and a dimension below 1 is `size`'s
@@ -850,7 +853,7 @@ end
 function _cpp_axes(ctx, args)
     length(args) in (1, 2) || _cpp_error(ctx, "axes takes a value and at most one dimension")
     array = _cpp_value(ctx, first(args))
-    rank = array.T <: AbstractVector ? 1 : array.T <: AbstractMatrix ? 2 :
+    rank = array.T <: AbstractVector ? 1 : array.T <: AbstractMatrix ? 2 : _cpp_is_cube(array.T) ? 3 :
         _cpp_error(ctx, "axes of a ", array.T, " is not translated yet")
     if length(args) == 2
         extent = _cpp_matrix_size(ctx, Any[array, args[2]])

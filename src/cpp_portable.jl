@@ -19,7 +19,8 @@ function _cpp_portable_type(T, owned)
         (_cpp_record_type(T, i) === Nothing ? "std::nullptr_t" :
          _cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
     if (T <: AbstractArray && !(T <: AbstractUnitRange)) || _cpp_is_qr_q(T)
-        kind = T <: AbstractMatrix || _cpp_is_qr_q(T) ? (owned ? "matrix" : "matrix_view") : (owned ? "array" : "view")
+        kind = T <: AbstractMatrix || _cpp_is_qr_q(T) ? (owned ? "matrix" : "matrix_view") :
+            _cpp_is_cube(T) ? (owned ? "cube" : "cube_view") : (owned ? "array" : "view")
         return "rk_cpp::$kind<$(_cpp_portable_type(eltype(T), false))>"
     end
     _cpp_type(T)
@@ -46,7 +47,7 @@ function _cpp_array_element(ctx, T)
     if _cpp_label(T)
         _cpp_array_element(ctx, _cpp_label_level(T))
     elseif _cpp_is_record(T)
-        foreach(S -> _cpp_array_element(ctx, S), _cpp_record_types(T))
+        _each(S -> _cpp_array_element(ctx, S), _cpp_record_types(T))
     elseif T <: Union{AbstractVector,AbstractMatrix}
         T <: AbstractMatrix && push!(ctx.features, :matrix)
         _cpp_array_element(ctx, eltype(T))
@@ -658,7 +659,7 @@ end
 # lowering pass over emitter-owned names, before the source leaves RK.
 const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "uninitialized", "copy", "prefix", "broadcast_length",
     "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "convert_int128", "sin", "cos", "tan", "loggamma", "checked_size_add",
-    "size", "filled_matrix", "ode_rk45", "dict_insert", "dict_set", "dict_get_set", "dict_get",
+    "size", "filled_matrix", "filled_cube", "ode_rk45", "dict_insert", "dict_set", "dict_get_set", "dict_get",
     "dict_sorted_keys", "dict_sorted_values")
 function _cpp_portable_body(body)
     for name in _CPP_CONTEXT_HELPERS

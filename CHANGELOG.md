@@ -22,6 +22,138 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.286
+
+- `wgsl_source` and the device form take lists of vectors of different lengths,
+  `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
+  an array of arrays. A kernel can also make such a list with a comprehension and join
+  it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
+  method with such a kernel without allocation after the first call.
+  `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- `wgsl_source` names an input whose type a shader cannot take, in a
+  `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
+- The JavaScript module of `wgsl_source` suits a page that runs the same shader
+  again and again. `runner.keep(inputs)` names the inputs that stay on the device,
+  so a later run sends only what has changed. `run` takes three more options:
+  `results` names the results to read back, `signal` stops a run that a newer one
+  replaces, and `milliseconds` is about how long the device computes without a pause.
+  The runner keeps its buffers for the next run; `runner.release()` gives the
+  device's memory back.
+- A long run goes in portions of about 50 ms, so that no browser stops the shader and
+  the display goes on. Before, everything that fitted into one buffer ran at once.
+- Fixed: the module of a kernel with an input that is also a result, as with
+  `want = (:z, :x)` for an input `x`, gave wrong numbers and no failure.
+- `run` says when the device is lost, in an error named `DeviceLostError`.
+- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 7.7 ms
+  instead of 11.1 ms, and 3.0 ms when only the dose is sent and two numbers per
+  subject are read back.
+  Callers of `run` need no change.
+- A WebGPU shader takes random draws: `random_uniform`, `random_normal`,
+  `random_gamma`, `random_index`, `random_bool` and those that draw several give
+  Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
+  of a draw.
+- The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
+  `sortperm`, `median` and `quantile`, products of matrices, also with
+  `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
+  chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
+  simulate a whole population and give percentiles across its subjects.
+- `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
+  printed a shader in which every item failed.
+- The guide has a page, [WebGPU on your device](docs/src/webgpu-timing.md),
+  with a button that times one kernel in the reader's browser: as a shader, and
+  as WebAssembly on one core and on all of them. The documentation build
+  compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
+
+## 0.2.285
+
+- `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
+  `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
+  work in the device form of a method. The positions are `CartesianIndex`es, as in
+  Julia: `getindex.(vec(at), 2)` and `B[at]` read them. `argmin`, `findmin` and
+  `findmax` of a vector translate to JAX and C++ too, where they were refused.
+- `prepare_nonallocating` keeps the storage of these six functions, positions
+  included. Before, each call allocated their results.
+- The device form takes `sum`, `prod`, `maximum` and `minimum` along `dims`.
+- In the device form, an array that a kernel makes out of numbers alone stands in
+  the arena too: `[a, b]`, `Float64[a, b]`, `[a b; c d]`, `zeros(n)`, `ones(n)`,
+  `fill(a, n)`, `vcat(1, x)` and a dotted call over ranges. Each call allocated
+  it before, although a method prepared with `prepare_nonallocating` should not,
+  and `wgsl_source` refused such a kernel.
+- A kernel that calls a kernel with a comprehension in it works in the device form
+  and in `wgsl_source`. Both stopped with an `UndefVarError` before when the called
+  kernel names its inputs differently.
+- `wgsl_source` prints `vcat` of vectors with different element types, and names
+  the problem where an item chooses between arrays of different types. Both
+  stopped with an error about a missing field.
+- `js_source` translates `vcat` with a `BitVector`, such as `vcat(x .> 0, y .> 0)`.
+- `DeviceGradient` takes arrays, and tuples and named tuples of them, after the
+  parameters, one value per item: `slope(q, control)`. They are constants of the
+  derivative. A density that writes into one is refused.
+- `prepare_device(…; keep = (; q = zeros(3)))` keeps named values in the items'
+  storage from one launch to the next. `method.kept.q` stands for the value among
+  the inputs and the results of `launch!`, `keep!` sets it and `kept` reads it.
+- A method cut at a gradient (`cut_at`) copies less between the gradients: it
+  keeps its arrays in the items' storage, and none that no later step reads. For
+  an HMC transition with 100 parameters, a launch copies 3.2 kB per chain instead
+  of 8.9 kB, and 40,000 chains on an RTX 5060 Ti take 71 ms instead of 121 ms.
+- A `Shared` array inside a tuple that a method's kernels hand on stays shared.
+  Before, every item got a copy.
+- `launch!(backend, method, …)` runs on the KernelAbstractions backend you name.
+  `launch!(CPU(), …)` runs the kernel of a GPU on the threads of the CPU.
+- `storage_bound(procedure, inputs…)` works out the storage an item can need from
+  the steps, for every branch of the method and any number of passes.
+  `storage_needed` still measures one run.
+- `random_uniforms`, `random_normals` and `random_gammas` draw into an item's
+  storage in the device form, as a call of a method and inside a kernel. Before,
+  they allocated a vector on every call, which a GPU refuses.
+- The guide has a page on this form, "Methods for many items at once".
+- **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
+  two computations when a kernel came from an object, as `extract(object; want = :y)`
+  or `object.y` gives it. They used one and ignored the other. They refuse it now,
+  as for any other kernel.
+- **Fixed, wrong results:** a `scan` in a program of `prepare_nonallocating` could
+  give other numbers than in `prepare`. Affected is a step that calls a
+  `@traceable` helper with a loop in it, passes it an expression or a field of the
+  state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
+  it returns as the next state or as an output. The next step could then write over
+  that array while it was still read. Versions 0.2.281 to 0.2.284 have this
+  error, and earlier ones may have it too. A call with plain names, as in
+  `damped(s, n)`, was right there.
+- `cpp_source` translates arrays with three axes inside a kernel, in both
+  runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
+  and reading, replacing and adding to a slice along each axis. In the portable
+  runtime a method may carry one, and an open call may return one beside other
+  results. An input or result of the C++ function still has at most two axes.
+- A kernel that stores into the array a call gives and uses the result, as in
+  `(zeros(n) .= x) .+ 1`, runs natively. It threw an `UndefVarError` before.
+- A slurped name in a kernel, such as `rest` in `a, rest... = x`, is a local
+  variable of the kernel. Before, it was a global variable of a module: calls on
+  several threads shared it, and a name such as `values`, which Julia exports,
+  could not be assigned.
+- In the exception runtime of `cpp_source`, a Boolean read from a matrix the
+  kernel owns (`old = A[i, j]`) keeps its value when that entry is written later.
+- In `cpp_source`, `A[:, j] .= sum(A)` computes the number once, before it stores
+  an entry. Before, each entry computed it again and read entries already stored.
+  An array on the right, as in `A[:, j] .+= cumsum(x)`, is computed once as well.
+- `(; values) = x` in a block of a kernel works where Julia exports a function of
+  that name. `prepare` refused it with a syntax error.
+- In `prepare_nonallocating`, `zero(x)` of an array reuses one array, as
+  `zero.(x)` did. So does a line of a scan's step that is a single call, such as
+  `z = cumsum(state)`, `-state`, or `copy(state)` and `sort(state)` of a vector,
+  which made a new array at every iteration.
+- In `prepare_nonallocating`, a scan's step may put an array it computed, or its
+  state, into an array of arrays, as in `fill(0.5 .* state, 1)`. Later iterations
+  no longer overwrite the arrays of earlier ones.
+- `cpp_source` translates a sum over several indices with a condition,
+  `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`.
+- **Fixed, wrong results:** in `cpp_source`, in a sum over several indices such as
+  `sum(i * j for i in 1:n, j in 1:i)`, the second range read the first index. In
+  Julia it reads the variable `i` of the kernel, and so does C++ now. Such a sum
+  also adds its terms in Julia's order, first index fastest, so its last digits
+  agree with the native kernel's.
+- The compiled code of the C++ printer survives loading packages that add
+  methods to `zip` and `foreach`, such as JSON and DataStructures.
+
 ## 0.2.284
 
 - The runtime checks of a large `jax_source` module cost less on a GPU when
@@ -33,10 +165,6 @@ are recorded in the git history only.
   and runs in 0.6 times the time, with equal results. A small density with
   seven checks is as fast as before. Every check stays where it was and
   raises as before. Export a module again to get this.
-- The guide has a page, [WebGPU on your device](docs/src/webgpu-timing.md),
-  with a button that times one kernel in the reader's browser: as a shader, and
-  as WebAssembly on one core and on all of them. The documentation build
-  compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
 
 ## 0.2.283
 
