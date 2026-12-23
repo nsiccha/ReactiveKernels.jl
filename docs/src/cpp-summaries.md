@@ -30,6 +30,17 @@ continues [Base operations in helpers](base-operations.md).
   `quantile(x, p)` at a number or a vector of numbers (0.2.261 and later) is
   the same source for C++ and JAX; a NaN entry, no entries or a `p` outside
   `[0, 1]` is an `ArgumentError`.
+- `maximum(A; dims = d)` and `minimum(A; dims = d)` of a matrix of numbers,
+  also of a function of its entries, `maximum(f, A; dims = d)` (0.2.278 and
+  later), with `d` written as `1` or `2`. The result is the matrix with one
+  row or one column that Julia gives: `vec(minimum(A; dims = 2))` holds the
+  lowest entry of each row. A NaN wins, and `-0.0` is below `0.0`. If the
+  reduced dimension has no entries, that is an `ArgumentError` (status 1),
+  except that `maximum` of `abs` or `abs2` is zero there. With an `init` of
+  the values' type, `maximum(A; dims = 2, init = 0.0)`, the reduction starts
+  from it, and a row without entries gives `init`. Julia stores the result in
+  the type of `init`, so `init = 0` for a matrix of floats, an `InexactError`
+  for most of them, is refused.
 - `getfield(r, :a)`, `getproperty(r, :a)` and `getfield(t, 2)` of a tuple or
   named tuple with the field written in the call (0.2.114 and later), also
   broadcast, `getfield.(rows, :a)`. `Tuple(f(q) for q in t)` over a tuple

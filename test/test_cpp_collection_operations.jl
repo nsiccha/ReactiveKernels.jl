@@ -79,6 +79,48 @@ end
 @form BOTH transposed_stacked flat(vcat((reshape(x, n, 2)')[:, k], (reshape(x, n, 2)')[:, k]))
 @form BOTH transposed_clamped flat(clamp.(reshape(x, n, 2)', -0.5, 1.0))
 
+# `maximum` and `minimum` over one dimension of a matrix, refused until 0.2.278
+# (snag cpp-source-has-n-08da5313): a NaN wins, -0.0 is below 0.0, a reduced
+# dimension without entries is Julia's ArgumentError unless `init` or the
+# zero of `maximum` of `abs` or `abs2` stands for it, and a kept one without
+# entries gives none.
+@form BOTH lowest_rows vec(minimum(reshape(x, n, 2); dims = 2))
+@form BOTH highest_rows vec(maximum(reshape(x, n, 2); dims = 2))
+@form BOTH lowest_columns flat(minimum(reshape(x, n, 2); dims = 1))
+@form BOTH highest_columns flat(maximum(reshape(x, n, 2); dims = 1))
+@form BOTH lowest_at_rows flat(minimum(reshape(x, n, 2)[k, :]; dims = 1))
+@form BOTH lowest_at_columns flat(minimum(reshape(x, n, 2)[:, k]; dims = 2))
+@form BOTH highest_no_columns flat(maximum(reshape(x, n, 2)[:, 1:0]; dims = 1))
+@form BOTH extrema_zeros begin
+    A = reshape(x, n, 2) .* 0.0
+    [vec(minimum(A; dims = 2)); vec(maximum(A; dims = 2)); vec(maximum(A[:, k]; dims = 1))]
+end
+@form BOTH extrema_nan begin
+    A = reshape([v > 0.9 ? 0.0 / 0.0 : v for v in x], n, 2)
+    [vec(minimum(A; dims = 2)); vec(maximum(A; dims = 2))]
+end
+# The rows' lowest entries among the columns a mask keeps.
+@form BOTH lowest_masked vec(minimum(ifelse.(reshape([j > 1 for j in 1:2], 1, 2), reshape(x, n, 2), 1.0e300); dims = 2))
+@form BOTH highest_integers 1.0 .* vec(maximum(reshape(k, 1, length(k)); dims = 2))
+@form BOTH lowest_narrow 1.0 .* vec(minimum(Float32.(reshape(x, n, 2)); dims = 2))
+@form BOTH highest_transposed flat(maximum(reshape(x, n, 2)'; dims = 1))
+@form BOTH highest_magnitudes [vec(maximum(abs, reshape(x, n, 2); dims = 2)); vec(maximum(abs2, reshape(x, n, 2); dims = 2))]
+@form BOTH highest_magnitude_at flat(maximum(abs, reshape(x, n, 2)[k, :]; dims = 1))
+@form BOTH lowest_magnitude_at flat(minimum(abs, reshape(x, n, 2)[k, :]; dims = 1))
+@form BOTH highest_signs [v ? 1.0 : 0.0 for v in vec(maximum(signbit, reshape(x, n, 2); dims = 2))]
+@form BOTH lowest_init flat(minimum(reshape(x, n, 2)[k, :]; dims = 1, init = 0.5))
+@form BOTH highest_init flat(maximum(abs, reshape(x, n, 2)[:, k]; init = 1.0, dims = 2))
+@form BOTH highest_init_wider flat(maximum(Float32.(reshape(x, n, 2)); dims = 2, init = 0.6))
+@form BOTH extrema_in_loop begin
+    A = reshape(x, n, 2)
+    total = 0.0
+    for j in 1:3
+        B = A .* j .- minimum(A; dims = 1)
+        total += sum(maximum(B; dims = 2)) + minimum(maximum(B; dims = 1))
+    end
+    [total]
+end
+
 # Fresh arrays of one loop iteration, whose storage the portable runtime reuses.
 @form BOTH read_in_loop begin
     A = reshape(x, n, 2)
@@ -159,6 +201,10 @@ end
 end
 @form REFUSED masked_readonly ReactiveKernels._readonly_gather(x, x .> 0.5)
 @form REFUSED masked_copy ReactiveKernels._gather_copy(x, x .> 0.5)
+@form REFUSED lowest_runtime_dimension vec(minimum(reshape(x, n, 2); dims = n))
+@form REFUSED lowest_vector minimum(x; dims = 1)
+# Julia stores each step into the type of `init`, an InexactError for most floats.
+@form REFUSED highest_integer_init vec(maximum(reshape(x, n, 2); dims = 2, init = 0))
 @form REFUSED vector_of_matrix Vector(reshape(x, n, 2))
 @form REFUSED reduced_numbers reduce(vcat, x)
 
@@ -188,6 +234,17 @@ end
         S = vcat(A, 3.0 .* A)
         joined = reduce(vcat, [x[1:i] for i in k])
         picked + kept + clamped + sum(abs2, S) + sum(abs2, joined) + first(x) * last(x) + sum(abs2, Vector(x))
+    end
+end
+
+# A loss of the lowest and highest entries of rows and columns, whose gradient
+# reaches the chosen entries alone.
+@kernel extrema_loss(x::Vector{Float64}, n::Int64, k::Vector{Int64}) = begin
+    result = begin
+        A = reshape(x, n, 2)
+        low, high = vec(minimum(A; dims = 2)), vec(maximum(A[k, :]; dims = 1))
+        sum(low .* low) + 3.0 * sum(high .* high) + sum(maximum(abs2, A; dims = 2)) +
+            sum(minimum(A; dims = 1)) + sum(maximum(A; dims = 2, init = 0.9))
     end
 end
 
@@ -308,18 +365,19 @@ struct MatrixOut{T}; data::Ptr{T}; capacity::Int64; rows::Int64; cols::Int64; en
             mktempdir() do dir
                 unit, primal, reverse, library =
                     (joinpath(dir, f) for f in ("unit.cpp", "unit.ll", "unit.bc", "unit." * Libdl.dlext))
-                write(unit, cpp_source(reads_loss; want = :result, name = :reads_loss, runtime = :portable, gradient = :x))
+                losses = pairs((; reads_loss, extrema_loss))
+                write(unit, join(cpp_source(spec; want = :result, name, runtime = :portable, gradient = :x)
+                                 for (name, spec) in losses))
                 run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $unit -o $primal`)
                 run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
                 run(`$clang -O2 -shared -fPIC $reverse -o $library`)
                 handle = Libdl.dlopen(library)
                 try
-                    native = prepare(reads_loss; want = :result)
-                    for (x, n, k) in ((X, 3, [3, 1, 1]), (X, 3, [2]), ([1.0, 2.0], 1, [1, 1]))
-                        expected = zero(x)
+                    for (name, spec) in losses, (x, n, k) in ((X, 3, [3, 1, 1]), (X, 3, [2]), ([1.0, 2.0], 1, [1, 1]))
+                        native, expected = prepare(spec; want = :result), zero(x)
                         Enzyme.autodiff(Reverse, Const(native), Active, Duplicated(copy(x), expected), Const(n), Const(k))
                         value, slopes = Ref(NaN), fill(NaN, length(x))
-                        status = ccall(Libdl.dlsym(handle, :reads_loss_gradient), Cint,
+                        status = ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
                                        (Ptr{Float64}, Int64, Int64, Ptr{Int64}, Int64, Ref{Float64}, Ptr{Float64}),
                                        x, length(x), n, k, length(k), value, slopes)
                         @test status == 0 && value[] ≈ native(x, n, k)

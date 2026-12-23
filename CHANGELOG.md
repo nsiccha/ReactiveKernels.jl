@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.278
+
+- `cpp_source` translates `maximum` and `minimum` over one dimension of a
+  matrix of numbers, in both runtimes: `minimum(A; dims = 2)`,
+  `maximum(f, A; dims = 1)`, and either with an `init` of the type of the
+  values. `dims` is written as `1` or `2`, as for `sum`. They raised a
+  `CppEmissionError` before; `jax_source` already translated the forms without
+  `init`.
+
 ## 0.2.277
 
 - KernelAbstractions 0.10 is accepted beside 0.9.34 and later 0.9 versions.
