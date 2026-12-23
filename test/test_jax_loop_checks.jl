@@ -53,12 +53,36 @@ end
     end
     total
 end
+# Whether `steps[i]` can fail is decided by the length of `x`, while JAX traces:
+# the loop's report of it stays under that condition.
+@traceable function picked_shape(x, w)
+    steps = (10.0, 20.0, 40.0)
+    total = 0.0
+    for i in 1:length(x)
+        total += steps[i] * w[floor(Int, x[i])]
+    end
+    total
+end
+# The length is that of a value of the outer loop, unknown after that loop.
+@traceable function picked_row(x, w)
+    steps = (10.0, 20.0, 40.0)
+    total = 0.0
+    for i in 1:2
+        row = x[1:length(x)] .* i
+        for j in 1:length(row)
+            total += steps[j] * row[j]
+        end
+    end
+    total + w[floor(Int, x[1])]
+end
 @kernel picked(x::Vector{Float64}, w::Vector{Float64}) = begin
     plain = picked_sum(x, w)
     until = picked_until(x, w)
     nest = picked_nest(x, w)
     store = picked_store(x, w)
     mixed = picked_mixed(x, w)
+    shape = picked_shape(x, w)
+    row = picked_row(x, w)
     return plain
 end
 # Rows of different lengths: the loop takes lazy steps to the padded width.
@@ -77,9 +101,10 @@ end
     return result
 end
 
-const names = (:plain, :until, :nest, :store, :mixed)
+const names = (:plain, :until, :nest, :store, :mixed, :shape, :row)
 const weights = [1.0, 2.0, 4.0]
-const inputs = ([1.5, 2.5], [1.5, NaN], [9.5, NaN], [NaN, 9.5], [1.5, 0.25], [-1.0, NaN], [2.5, -1.0, Inf])
+const inputs = ([1.5, 2.5], [1.5, NaN], [9.5, NaN], [NaN, 9.5], [1.5, 0.25], [-1.0, NaN], [2.5, -1.0, Inf],
+                fill(1.5, 4), [1.5, NaN, 1.5, 1.5])
 outcome(f, args...) = try f(args...) catch e; string(nameof(typeof(e))) end
 
 @testset "a loop reports its first failed check once" begin
@@ -97,6 +122,10 @@ outcome(f, args...) = try f(args...) catch e; string(nameof(typeof(e))) end
         text = body(string(source), name)
         @test !occursin("failed", text) && all(>(4), depths(text))
     end
+    text = body(string(source), :picked_shape)
+    @test occursin(r"^    if not \(\(x\.size\) <= 3\): _rk_check\(\w+\[-1\] != \d, \"BoundsError: tuple index"m, text)
+    @test occursin(r"^    _rk_check\(\w+\[-1\] != \d, \"InexactError"m, text)
+    @test occursin(r"^    _rk_check\(\w+\[-1\] != \d, \"BoundsError: tuple index"m, body(string(source), :picked_row))
     @test occursin("failed = jnp.where((failed == 0) & ", string(rows_source))
 
     expected = [(name, x, outcome(prepare(picked; have = (:x, :w), want = name), x, weights))
@@ -150,7 +179,8 @@ for name, x, expected in CASES:
         if name in ("until", "store", "mixed") and isinstance(expected, str):
             assert isinstance(got, str), (name, x, got, expected)
         else:
-            assert got == expected, (name, x, got, expected)
+            both_nan = got != got and expected != expected
+            assert got == expected or both_nan, (name, x, got, expected)
 
 # The number carried for the checks has no derivative, and each lane its own.
 x = jnp.array([[1.5, 2.5], [2.5, 3.5]])

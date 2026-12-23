@@ -4043,11 +4043,16 @@ _jax_running_slot(carried, running) = (findfirst(==(running), carried)::Int) - 1
 # The body carries `failed` instead, the number of the first of `checks` that
 # did not hold, so the loop reports the error that Julia throws.
 #
-# Collects the checks of `body` (each its function and message), whose lines
-# start by unpacking the carried `names`, if any. `nothing` where there are
-# none, or where one is inside a nested function or a helper: that one reports
-# at its own step, before an earlier failure the loop would report at its end.
-function _jax_loop_checks!(ctx, body::_JaxScope, names::Vector{String}, carry::AbstractString)
+# Collects the checks of `body`, whose lines start by unpacking the carried
+# `names`, if any: each check's function, its message and, for one that runs
+# only where tracing cannot rule the failure out, that condition, so the loop's
+# report runs only there too. A condition on a name of the loop (of `body` or
+# of `around`, the lines between the loop and `body`) is unknown after it, and
+# left out. `nothing` where there are none, or where one is inside a nested
+# function or a helper: that one reports at its own step, before an earlier
+# failure the loop would report at its end.
+function _jax_loop_checks!(ctx, body::_JaxScope, names::Vector{String}, carry::AbstractString,
+                           around::Vector{String} = String[])
     margin = "    "^body.indent
     found = [i => match(_PY_CHECK_STATEMENT, line) for (i, line) in enumerate(body.lines)
              if startswith(line, margin) && !startswith(line, margin * " ") && occursin(_PY_CHECK_CALL, line)]
@@ -4058,9 +4063,11 @@ function _jax_loop_checks!(ctx, body::_JaxScope, names::Vector{String}, carry::A
     any(text -> any(line -> occursin(_PY_CHECK_CALL, line), eachsplit(text, '\n')),
         [rest; _jax_reached_helpers(ctx.mod, rest)]) && return nothing
     failed = _jax_identifier(body.used, :failed)
-    checks = Tuple{String,String}[]
+    checks = NTuple{3,String}[]
+    inside = [around; body.lines]
     for (i, m) in found
-        check = (String(m[3]), String(m[5]))
+        known = m[2] !== nothing && _jax_reads_outside(inside, m[2])
+        check = (String(m[3]), String(m[5]), known ? "if " * m[2] * ": " : "")
         check in checks || push!(checks, check)
         body.lines[i] = margin * (m[2] === nothing ? "" : "if " * m[2] * ": ") * failed *
             " = jnp.where((" * failed * " == 0) & " * _jax_not(_jax_all(m[4])) * ", " *
@@ -4074,8 +4081,8 @@ end
 _jax_checks_start(checks) = checks === nothing ? _PyVal[] : [_PyVal("jnp.int32(0)", Int32)]
 function _jax_report_checks!(ctx, checks, result::AbstractString)
     checks === nothing && return nothing
-    for (k, (check, message)) in enumerate(checks.checks)
-        _jax_emit!(ctx, check * "(" * result * " != " * string(k) * ", " * message * ")")
+    for (k, (check, message, condition)) in enumerate(checks.checks)
+        _jax_emit!(ctx, condition * check * "(" * result * " != " * string(k) * ", " * message * ")")
     end
 end
 
@@ -4161,7 +4168,7 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
         end
         updated = _PyVal[_jax_carry_value(ctx, _PyVal(ctx.locals[n].code, v.T))
                          for (n, v) in zip(carried, initial)]
-        checks = _jax_loop_checks!(ctx, run, names, run_carry)
+        checks = _jax_loop_checks!(ctx, run, names, run_carry, inner.lines)
         checks === nothing || push!(updated, checks.failed)
         ctx.scope = inner
         push!(inner.lines, "    "^inner.indent * "def " * run_name * "(" * run_carry * "):")
