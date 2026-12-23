@@ -231,7 +231,8 @@ _jax_callable_type(f) = Core.Typeof(f)
 _jax_callable_type(f::_JaxClosure) = f.F
 _jax_argument_type(v::_PyVal) = v.T isa _JaxCallable ? _jax_callable_type(v.T.f) :
     v.T isa _JaxAggregate ? v.T.T : v.T
-_jax_translation_only(v::_PyVal) = v.T isa Union{_JaxCallable,_JaxAggregate,_JaxCellRows}
+_jax_translation_only(v::_PyVal) =
+    v.T isa Union{_JaxCallable,_JaxAggregate,_JaxCellRows,_JaxPartitionKey,_JaxPartitionRows}
 _PyVal(code::AbstractString, @nospecialize(T)) = _PyVal(String(code), T, false, "", "", 0)
 _PyVal(code::AbstractString, @nospecialize(T), static::Bool) =
     _PyVal(String(code), T, static, "", "", 0)
@@ -15748,7 +15749,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound) ||
+    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound) ||
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
@@ -16222,7 +16223,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             for (bn, kind, _) in _jax_prepared_bounds(mod)
                 occursin(Regex("\\b" * bn * "\\b"), body) || continue
                 push!(inputs, bn => _jax_prepared_aux_type(kind)); push!(input_locals, bn)
-                kind in (:row_layout, :map_rows, :padded_map_rows, :scan_rows, :subject_scan, :record_rows, :requested_rows) && push!(schedules, bn)
+                kind in (:row_layout, :map_rows, :padded_map_rows, :scan_rows, :subject_scan, :record_rows, :requested_rows, :partition_rows) && push!(schedules, bn)
                 kind in (:record_rows, :requested_rows) && push!(optional_schedules, bn)
             end
             for ((pn, _), local_name) in zip(inputs[keyword_from+1:end], input_locals[keyword_from+1:end])

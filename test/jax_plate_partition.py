@@ -1,0 +1,80 @@
+"""One label's cells against the native sums, for every label and in a map."""
+import contextlib
+import io
+import sys
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+jax.config.update("jax_enable_x64", True)
+sys.path.insert(0, sys.argv[1])
+import partition_case as case
+import partition_passed, partition_prepared, partition_single, partition_single_passed
+
+
+def fails(text, f, *args, **kwargs):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            jax.block_until_ready(f(*args, **kwargs))
+            jax.effects_barrier()
+    except Exception as error:
+        assert text in str(error), error
+    else:
+        raise AssertionError("accepted: " + text)
+
+
+level, labels, scale = jnp.array(case.level), jnp.array(case.unit), jnp.asarray(0.7)
+data = dict(row=case.row, y=case.y, unit=case.unit, reading=case.reading)
+prepared = partition_prepared.prepare_data(**data)
+arrays = {k: jnp.array(v) for k, v in data.items()}
+
+
+def of_prepared(level, label):
+    return partition_prepared.kernel(scale, level, label, **prepared)
+
+
+def of_passed(level, label):
+    return partition_passed.kernel(scale, level, arrays["row"], arrays["y"], arrays["unit"], arrays["reading"], label)
+
+
+def whole(level):
+    rate = level[arrays["row"] - 1]
+    safe = jnp.where(rate > 0, rate, 1.0)
+    fit = jnp.where(rate > 0, arrays["y"] * jnp.log(safe) - rate, -((arrays["y"] - rate) ** 2))
+    return jnp.sum(-0.5 * (level / scale) ** 2) + jnp.sum(fit)
+
+
+for f in (of_prepared, of_passed):
+    one = jax.jit(jax.value_and_grad(f))
+    values, grads = jax.jit(jax.vmap(jax.value_and_grad(f), (None, 0)))(level, labels)
+    np.testing.assert_allclose(values, case.values, rtol=1e-14)
+    np.testing.assert_allclose(jnp.sum(grads, 0), jax.grad(whole)(level), rtol=1e-13)
+    for k, label in enumerate(case.unit):
+        value, grad = one(level, label)
+        np.testing.assert_allclose(value, case.values[k], rtol=1e-14)
+        # A label's gradient is its own unit's alone, and finite.
+        assert np.flatnonzero(grad).tolist() == [k], grad
+    fails("no cell has this key", one, level, 15)
+
+# No array as long as the readings: only the largest label's rows are read.
+many = partition_prepared.prepare_data(row=[1 + i % 4 for i in range(400)], y=[1.0] * 400, unit=case.unit,
+                                       reading=[case.unit[i % 4] for i in range(400)])
+largest = max(v.aval.size for e in jax.make_jaxpr(
+    lambda a, l: partition_prepared.kernel(scale, a, l, **many))(level, 20).jaxpr.eqns for v in e.outvars
+    if e.primitive.name not in ("pjit", "jit", "convert_element_type", "copy"))
+assert largest <= 100, largest
+
+# A plate without cells adds nothing; a key of another length is refused.
+empty = partition_prepared.prepare_data(**{**data, "row": np.zeros(0, int), "y": np.zeros(0), "reading": np.zeros(0, int)})
+np.testing.assert_allclose(partition_prepared.kernel(scale, level, 20, **empty), -0.5 * (2.0 / 0.7) ** 2)
+fails("needs one entry per cell", partition_prepared.kernel, scale, level, 20,
+      **partition_prepared.prepare_data(**{**data, "reading": case.reading[:-1]}))
+
+for label, a in zip(case.unit, case.level):
+    expected = -0.5 * (a / 0.7) ** 2
+    np.testing.assert_allclose(partition_single.kernel(scale, level, label, **partition_single.prepare_data(unit=case.unit)), expected)
+    np.testing.assert_allclose(partition_single_passed.kernel(scale, level, labels, label), expected)
+twice = [10, 20, 20, 40]
+fails("exactly once", partition_single.kernel, scale, level, 20, **partition_single.prepare_data(unit=twice))
+fails("exactly once", partition_single_passed.kernel, scale, level, jnp.array(twice), 20)

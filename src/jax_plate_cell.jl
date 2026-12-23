@@ -15,14 +15,16 @@ struct _JaxCellRows
     read::Function
 end
 
-_jax_has_cells(p) = any(r -> r.op isa _AuthoredPlateCellOp && !r.op.rows, p.recipes)
+_jax_has_cells(p) = any(r -> r.op isa _AuthoredPlateCellOp, p.recipes)
 
 function _jax_cell_plan(p::Plan, types)
     q, cells = _lowering_cell_rewrites(p, Tuple(types); folds = false, pushdowns = true,
                                        outline = true)
     recipes = map(q.recipes) do r
-        op = if r.op isa _AuthoredPlateCellOp && !r.op.rows
-            _JaxCellSelection(r.op.plate)
+        op = if r.op isa _AuthoredPlateCellOp
+            r.op.plan === nothing || _jax_error("a partition with a plan (`plan = $(repr(r.op.plan))`) has no JAX ",
+                "translation: leave `plan` out, `prepare_data` finds the rows of each label")
+            r.op.rows ? _JaxCellSum(r.op.plate) : _JaxCellSelection(r.op.plate)
         elseif r.id in cells.recipes
             _JaxCellProducer(r, cells.forms[r.id])
         else
@@ -182,15 +184,21 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     [_PyVal("", _JaxCellRows(shape, read))]
 end
 
+# The arguments of a plate as its cells read them, and the shape each gives
+# the plate's domain.
+function _jax_cell_arguments(ctx, plate, inputs)
+    A = _plate_atomic(plate)
+    args = [i in A ? v : _jax_numeric_tuple(v.T) ?
+            _PyVal("jnp.stack(" * v.code * ")", Vector{eltype(v.T)}) :
+            _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs)]
+    args, [i in A ? String[] : _jax_cell_shape(ctx, v) for (i, v) in enumerate(args)]
+end
+
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxCellSelection, inputs)
-    A = _plate_atomic(op.plate)
     row = first(inputs)
     row.T <: Integer && row.T !== Bool ||
         _jax_error("a JAX plate cell needs an integer linear position", _jax_where(ctx))
-    args = [i in A ? v : _jax_numeric_tuple(v.T) ?
-            _PyVal("jnp.stack(" * v.code * ")", Vector{eltype(v.T)}) :
-            _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs[2:end])]
-    shapes = [i in A ? String[] : _jax_cell_shape(ctx, v) for (i, v) in enumerate(args)]
+    args, shapes = _jax_cell_arguments(ctx, op.plate, inputs[2:end])
     coords = _jax_cell_position(ctx, _jax_cell_domain(ctx, shapes), row)
     selected = [_jax_cell_entry(ctx, v, s, coords) for (v, s) in zip(args, shapes)]
     _jax_scalar_plate(ctx, op.plate, selected)

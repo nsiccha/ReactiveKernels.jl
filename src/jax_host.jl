@@ -2577,6 +2577,7 @@ def _rk_match_count(values, lengths, target):
     return StaticInt(int(np.count_nonzero(matches, axis=-1).max(initial=0)))
 """),
     :row_groups => ("_rk_row_groups", _JAX_ROW_GROUPS),
+    :partition_rows => ("_rk_partition_table", _JAX_PARTITION_TABLE),
     :sign_groups => ("_rk_sign_groups", """
 def _rk_sign_groups(values):
     x = np.asarray(values)
@@ -3312,7 +3313,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         if _jax_has_cells(p)
             p = _jax_cell_plan(p, [have_types[v.name] for v in p.have])
             omit = union!(copy(excluded), (r.id for r in p.recipes
-                                           if r.op isa Union{_JaxCellProducer,_JaxCellSelection}))
+                                           if r.op isa Union{_JaxCellProducer,_JaxCellSelection,_JaxCellSum,_PartitionOps}))
         end
         pre, residual, _ = _partial_split(p, ids, omit)
         # A recipe of the prefix that reads no data (a literal, a prior's
