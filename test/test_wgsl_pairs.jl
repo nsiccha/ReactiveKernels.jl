@@ -42,6 +42,29 @@ end
 # What is no ordinary number, and what a number is asked.
 wq_edges(x, n) = (exp(x), log(abs(x)), x + 1, 2x, x / 3, sqrt(abs(x)), max(x, 0.0), Float64(isnan(x)), Float64(isinf(x)), Float64(isfinite(x)),
     copysign(2.0, x), Float64(x == x), Float64(x < 0), floor(x), atan(x), abs(x), Float64(n) / 3, Float64(isequal(x, -0.0)))
+# The ends of the range, where a part of a pair may be too small or a step too large.
+wq_ends(x) = (exp(x), expm1(x), exp2(x), log(abs(x)), log1p(abs(x)), sqrt(abs(x)), atan(x), atan(x, -1.0), tanh(x), sinh(x), cosh(x), asinh(x), cbrt(x),
+    abs(x)^0.3, (-abs(x))^3.0, 1.0001^x, x^3, 1 / x, x / 3, x * x, x - 1, hypot(x, 1.0), round(x), floor(x), ceil(x), trunc(x))
+@testset "wgsl_source in pairs: large and small numbers" begin
+    x = [3e-38, 1e-37, 1e-30, 1e-25, 1e-20, 5e-20, 2.0^-64, 1e-10, 1e-7, 2.4e-4, 0.5, 0.7, 1 - 1e-9, 1.0, 1 + 1e-9, 1.4, 1.5, 2.5, 3.5, 40.5, 87.0, 87.3, 87.4, 88.6, 88.72,
+        88.73, 103.0, 8388607.5, 8388608.5, 16777217.0, 2147483647.0, 4294967297.5, 1e15, 2.0^64, 2e19, 1e30, 1e38, 3.3e38]
+    append!(x, -x)
+    push!(x, NaN)
+    source = wgsl_source(wq_method(:ends, wq_ends, [:x => Float64], NTuple{26,Float64}), 1.0; pairs = true)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x), length(x))
+        @test all(iszero, got["failures"])
+        for k in 1:26
+            # A device takes a result below 1.2e-38 for 0.
+            want = [abs(w) < floatmin(Float32) ? 0.0f0 : w for w in Float32[wq_ends(y)[k] for y in x]]
+            # The parts that it loses are as large, which a number below 1e-30 shows.
+            near(y, a, b) = isequal(a, b) || isapprox(a, b; rtol = abs(y) < 1e-30 ? 5e-4 : 1.3e-7, atol = 5e-38)
+            wrong = [(k, y, a, b) for (y, a, b) in zip(x, Float32.(got["r.$(k - 1)"]), want) if !near(y, a, b)]
+            @test isempty(wrong)
+        end
+    end
+end
+
 # A literal that one way chooses still has all its digits, and so has a sum in a loop.
 function wq_kept(x, n)
     step = x > 0 ? 0.1 : 0.2

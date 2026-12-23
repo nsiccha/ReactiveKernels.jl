@@ -22,7 +22,9 @@ Base.Float64(x::Pair32) = Float64(x.high) + Float64(x.low)
 # `a + b` and what its rounding took away, for `abs(a) >= abs(b)` and for any.
 @inline _quick(a::Float32, b::Float32) = (s = _kept(a + b); Pair32(s, b - _kept(s - a)))
 @inline _two(a::Float32, b::Float32) = (s = _kept(a + b); v = _kept(s - a); Pair32(s, _kept(a - _kept(s - v)) + _kept(b - v)))
-# The product and its error, over halves of 12 bits, whose products are exact.
+# The product and its error, over halves of 12 bits, whose products are exact. A device
+# takes a part below 1.2e-38 for 0, so a number below some 1e-30 has fewer digits. A
+# choice by size here would mend that, and the shader of a model took twice as long.
 @inline _half(a::Float32) = reinterpret(Float32, reinterpret(UInt32, a) & 0xfffff000)
 @inline function _product(a::Float32, b::Float32)
     p, ah, bh = _kept(a * b), _half(a), _half(b)
@@ -137,7 +139,9 @@ end
 @in_pairs Base.exp10(x::T) where {T<:_Real32} = exp(x * T(2.302585092994046))
 @in_pairs function Base.expm1(x::T) where {T<:_Real32}
     e, n = _exp_parts(x)
-    ifelse(x > T(88.72283), T(Inf), ifelse(x < -40, -one(T), _times_power(e, n) + (_times_power(one(T), n) - 1)))
+    near = _times_power(e, n) + (_times_power(one(T), n) - 1)
+    value = ifelse(x > T(88.72283), T(Inf), ifelse(x > 40, _times_power(1 + e, n), ifelse(x < -40, -one(T), near)))
+    ifelse(abs(x) < T(1e-20), x, value)
 end
 @inline function _log_beside_one_in_pairs(x::T) where {T}
     s = x / (2 + x)
@@ -148,9 +152,12 @@ end
     x == 0 && return T(-Inf)
     isfinite(x) || return x
     T(0.7) < x < T(1.4) && return _log_beside_one_in_pairs(x - 1)
-    y = _single(Builtin{:log}()(_single(x)))
+    # By way of a number that is neither near 1e38 nor near 1e-38.
+    scale, shift = ifelse(x > T(2.0^64), (T(2.0^-64), T(44.3614195558365)), ifelse(x < T(2.0^-64), (T(2.0^64), T(-44.3614195558365)), (one(T), zero(T))))
+    z = x * scale
+    y = _single(Builtin{:log}()(_single(z)))
     e = exp(y)
-    y + 2 * (x - e) / (x + e)
+    y + 2 * (z - e) / (z + e) + shift
 end
 @in_pairs function Base.log1p(x::T) where {T<:_Real32}
     x < -1 && threw()
@@ -163,8 +170,10 @@ const _QUARTER_TURN = let whole = big(pi) / 2, a = Float32(whole), b = Float32(w
     (Float64(a), Float64(b), Float64(c))
 end
 @inline function _sincos_in_pairs(x::T) where {T}
-    turns = _paired(round(_single(x) * T(0.6366197723675814)))
-    _sincos_in_pairs(turns, ((x - turns * T(_QUARTER_TURN[1])) - turns * T(_QUARTER_TURN[2])) - turns * T(_QUARTER_TURN[3]))
+    turns = round(x * T(0.6366197723675814))
+    r = ((x - turns * T(_QUARTER_TURN[1])) - turns * T(_QUARTER_TURN[2])) - turns * T(_QUARTER_TURN[3])
+    # An angle beyond some 1e13 has no digits left for its last turn.
+    _sincos_in_pairs(turns - 4 * floor(turns / 4), ifelse(abs(r) < 1, r, T(NaN)))
 end
 @inline function _sincos_in_pairs(turns::T, r::T) where {T}
     z = r * r
@@ -205,15 +214,17 @@ end
     x > T(1.6e7) ? log(x) + T(0.6931471805599453) : log1p(t + sqrt(t * (t + 2)))
 end
 @in_pairs function Base.cbrt(x::T) where {T<:_Real32}
-    a = abs(x)
-    (a == 0) | !isfinite(x) && return x
+    (x == 0) | !isfinite(x) && return x
+    small = abs(x) < T(2.0^-66)
+    a = abs(x) * ifelse(small, T(2.0^66), one(T))
     root = _paired(Builtin{:pow}()(_single(a), T(1 / 3)))
     root -= (root * root * root - a) / (3 * root * root)
     root -= (root * root * root - a) / (3 * root * root)
-    copysign(root, x)
+    copysign(root * ifelse(small, T(2.0^-22), one(T)), x)
 end
 @in_pairs function Base.:^(x::T, y::T) where {T<:_Real32}
     y == 0 && return one(T)
+    (x != x) | (y != y) && return x + y
     x == 0 && return y > 0 ? zero(T) : T(Inf)
     x > 0 && return exp(y * log(x))
     whole = floor(y)

@@ -98,7 +98,7 @@ wgsl_precision(steady, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.9999, 1.0)
 
 On six kernels, the errors that the check gives were at most 1.8 times off from those measured in Chrome on its software device, for errors above 3e-7. The check follows the code as it is written. A driver may do better: the two measured here (Chrome's software device and an NVIDIA card) cancel the constant in `(400.0 + x) - 400.0` themselves.
 
-**More digits, for a formula that stays as it is.** With `pairs = true`, every number of the shader is the sum of two 32-bit numbers. That gives about 14 digits, in the range of 32 bits:
+**More digits, for a formula that stays as it is.** With `pairs = true`, every number of the shader is the sum of two 32-bit numbers. That gives about 14 digits for numbers between 1e-24 and 1e38, and fewer below:
 
 ```@example webgpu
 precise = wgsl_source(concentration, 1.0, 0.1, 10.0, times;

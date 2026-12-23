@@ -208,6 +208,7 @@ end
 end
 @in_singles function Base.:^(x::T, y::T) where {T<:_Real32}
     y == 0 && return one(T)
+    (x != x) | (y != y) && return x + y
     x == 0 && return y > 0 ? zero(T) : T(Inf)
     # Beside 1 a large exponent shows the error of WGSL's logarithm.
     T(0.7) < x < T(1.4) && return exp(y * _log_beside_one(x - 1))
