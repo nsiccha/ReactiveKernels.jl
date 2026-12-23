@@ -313,7 +313,7 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=ex
             # arguments once and translate the guard with the usual reader.
             formals = [rename(x, "arg$i") for (i,x) in enumerate(args)]
             scope = local_context(ctx)
-            foreach((x, a) -> know!(scope, x, known(ctx, a)), formals, args)
+            foreach((x, a) -> know!(scope, x, fact(ctx, a)), formals, args)
             result = source!(scope, f.call, formals, source; mod)
             y = scalar_helper!(ctx, formals, args, result)
             return y.element === Int ? know!(ctx, y, known(scope, result)) : y
@@ -777,6 +777,10 @@ _flatppl_elementwise(ctx, f) = nothing
 const NOT_A_NUMBER = "divide(0.0, 0.0)"
 
 function scalar!(ctx, f, args; broadcast=false)
+    y = scalar_call!(ctx, f, args; broadcast)
+    keeps_nonnegative(ctx, f, args) ? nonnegative!(ctx, y) : y
+end
+function scalar_call!(ctx, f, args; broadcast=false)
     n = axis(args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
@@ -862,12 +866,12 @@ function scalar!(ctx, f, args; broadcast=false)
     # The body keeps what the binding fixes about an integer or a flag, so it
     # can settle a check such as `n >= 0 || throw(...)`.
     inner = local_context(ctx)
-    formals = [know!(inner, Term("arg$i", x.element, nothing, x.bounds), known(ctx, x))
+    formals = [know!(inner, Term("arg$i", x.element, nothing, x.bounds), fact(ctx, x))
                for (i,x) in enumerate(args)]
     result = broadcast ? _flatppl_function_call(inner, f, formals) : nothing
     result === nothing && (result = helper!(inner, f, formals))
     y = scalar_helper!(ctx, formals, args, result)
-    y isa Term && result isa Term && y.element in (Int, Bool) ? know!(ctx, y, known(inner, result)) : y
+    y isa Term && result isa Term ? know!(ctx, y, fact(inner, result)) : y
 end
 
 # Julia's functions of one real number that FlatPPL has under the same name,
@@ -1004,7 +1008,7 @@ function arm_call!(translate, ctx, args, active)
             i += 1
             literal(x) && return x
             push!(actual, x)
-            push!(names, know!(inner, Term("arg$i", x.element, nothing, x.bounds), known(ctx, x)))
+            push!(names, know!(inner, Term("arg$i", x.element, nothing, x.bounds), fact(ctx, x)))
             last(names)
         end
     end
@@ -1018,7 +1022,7 @@ function arm_call!(translate, ctx, args, active)
     active === nothing || (push!(names, condition); push!(actual, active))
     lifted = scalar_helper!(ctx, names, actual, result)
     result isa Term || return each_term(place, lifted)
-    know!(ctx, place(lifted), known(inner, result))
+    know!(ctx, place(lifted), fact(inner, result))
 end
 
 is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
@@ -1444,7 +1448,7 @@ local_context(ctx) = merge(ctx, (; indices=empty(ctx.indices), offsets=empty(ctx
 function formal_arg(ctx, inner, x, name)
     param = rename(x, name)
     haskey(ctx.indices, x) && (inner.indices[param] = ctx.indices[x])
-    x.n === nothing && know!(inner, param, known(ctx, x))
+    x.n === nothing && know!(inner, param, fact(ctx, x))
     param
 end
 
@@ -1876,7 +1880,7 @@ function bind_inputs(plan, inputs)
     have, bound, checks
 end
 
-function emit(plan::RK.Plan, inputs, name)
+function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
     occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
     length(plan.want) == 1 || unsupported("expected one output")
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
@@ -1885,6 +1889,9 @@ function emit(plan::RK.Plan, inputs, name)
            offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}(),
            emitted=Dict{Symbol,String}(), layouts=IdDict{Term,CellLayout}())
     have, bound, checks = bind_inputs(plan, inputs)
+    for name in (fixed..., nonnegative...)
+        any(v -> v.name === name, plan.have) || unsupported("$name is not an input")
+    end
     has_text(x) = !(x isa Function || is_constant(x))
     names = Symbol[v.name for v in have if has_text(inputs[v.name])]
     params = map(have) do v
@@ -1893,6 +1900,15 @@ function emit(plan::RK.Plan, inputs, name)
         x isa Vector{Int} && (ctx.indices[param] = x)
         x isa Union{Bool,Vector{Bool},BitVector} && know!(ctx, param, x)
         x isa Vector{Vector{Float64}} && (ctx.lengths[param] = length.(x))
+        real = x isa Union{Float64,Vector{Float64}}
+        if v.name in nonnegative
+            real && all(>=(0), x) || unsupported("$(v.name) is not a real input that is never negative")
+            nonnegative!(ctx, param)
+        end
+        if v.name in fixed && !(x isa Union{Int,Bool,AbstractVector{Bool},Vector{Int}})
+            real || unsupported("$(v.name) is not a real number or vector, so it cannot be fixed")
+            know!(ctx, param, x)
+        end
         param
     end
     result = only(body!(ctx, plan, params; inputs=bound, have, checks))
@@ -1927,8 +1943,9 @@ end # module _FlatPPL
 using ._FlatPPL: _flatppl_function_call, _flatppl_elementwise
 
 """
-    ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel)
-    ReactiveKernels.flatppl_source(plan::Plan, inputs; name=:kernel)
+    ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel,
+                                   fixed=(), nonnegative=())
+    ReactiveKernels.flatppl_source(plan::Plan, inputs; name=:kernel, fixed=(), nonnegative=())
 
 Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
@@ -2024,16 +2041,21 @@ A helper that branches on `isa`, `typeof` or `<:` keeps only the arm that
 the types of the bound inputs select.
 A check that throws holds or fails during translation if bound integers and
 flags decide it. A check that reads a real is refused, because FlatPPL has no
-exceptions.
+exceptions. List a real input in `fixed` when its value is data. Checks then
+read that value, and the text belongs to it. A parameter check of
+DistributionKernels that makes a sampler reject the trial point answers NaN
+instead. RK must see that the parameter is never a negative number, as with
+`exp(x)`, since Julia stops with an error there. List a real input in
+`nonnegative` if the caller guarantees this for it.
 Supply valid arguments on the selected path. Guarded array reads, package
 translations in an arm and empty scans are unsupported.
 The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
-                        want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel)
+                        want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel, fixed=(), nonnegative=())
     p = want === _KERNEL_DEFAULT_BOUNDARY ? plan(spec; have) :
         plan(spec; have, want=_kernel_want_leaves(want))
-    flatppl_source(p, inputs; name)
+    flatppl_source(p, inputs; name, fixed, nonnegative)
 end
-flatppl_source(p::Plan, inputs; name=:kernel) =
-    _translate_in_latest_world(() -> _FlatPPL.emit(p, inputs, String(name)), FlatPPLSource)
+flatppl_source(p::Plan, inputs; name=:kernel, fixed=(), nonnegative=()) =
+    _translate_in_latest_world(() -> _FlatPPL.emit(p, inputs, String(name); fixed, nonnegative), FlatPPLSource)

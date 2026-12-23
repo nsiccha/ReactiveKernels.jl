@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.257
+## 0.2.258
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -115,6 +115,19 @@ are recorded in the git history only.
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
+
+## 0.2.257
+
+- `flatppl_source` translates the check of a distribution parameter that is
+  computed from the trial point, for example a shape of
+  `BetaBinomial(5, exp(a), b)`. Where Julia rejects the point (NaN, negative
+  infinity or a forbidden zero), the target answers NaN. The source must show
+  that the parameter is never a negative number, because Julia stops with an
+  error there. Otherwise the translation is refused, as before.
+- `flatppl_source` takes `fixed` and `nonnegative`, tuples of real input names.
+  A check that reads a `fixed` input is settled with its value, and the text
+  then belongs to that value. `nonnegative` inputs are guaranteed by the caller
+  to be never negative.
 
 ## 0.2.256
 

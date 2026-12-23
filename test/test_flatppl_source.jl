@@ -3427,6 +3427,32 @@ end
     @test_throws "FlatPPL has no exceptions" emit(ranged_real, (strict=true, a=0.3))
 end
 
+@kernel each_real(x::Vector{Float64}) = y = plate(x) do v
+    needs_positive(v)
+end
+@kernel both_checked(x::Float64, m::Matrix{Float64}) = y = needs_positive(x) * sum(m)
+
+@testset "The caller fixes a real input or states that it is never negative" begin
+    fix(k, d; kw...) = RK.flatppl_source(k, d; want=:y, kw...)
+    d = (; a=0.3)
+    @test evaluate(fix(unknown_check, d; fixed=(:a,)), d) ≈ native(unknown_check, d)
+    @test_throws "a check fails for these inputs" fix(unknown_check, (; a=-0.3); fixed=(:a,))
+    d = (; x=[0.3, 2.0])
+    @test_throws "FlatPPL has no exceptions" fix(each_real, d)
+    @test evaluate(fix(each_real, d; fixed=(:x,)), d) ≈ native(each_real, d)
+    @test_throws "a check fails for these inputs" fix(each_real, (; x=[0.3, -2.0]); fixed=(:x,))
+    # Zero is not negative, so this alone does not settle `a > 0`.
+    @test_throws "FlatPPL has no exceptions" fix(unknown_check, (; a=0.3); nonnegative=(:a,))
+    @test_throws "never negative" fix(unknown_check, (; a=-0.3); nonnegative=(:a,))
+    @test_throws "b is not an input" fix(unknown_check, (; a=0.3); fixed=(:b,))
+    @test_throws "b is not an input" fix(unknown_check, (; a=0.3); nonnegative=(:b,))
+    d = (x=0.3, m=ones(2, 2))
+    @test_throws "m is not a real number or vector" fix(both_checked, d; fixed=(:x, :m))
+    @test evaluate(fix(both_checked, d; fixed=(:x,)), d) ≈ native(both_checked, d)
+    # Integers and flags are fixed already.
+    @test evaluate(fix(ranged, (n=2, strict=true, a=0.3); fixed=(:n, :strict)), (n=2, strict=true, a=0.3)) ≈ 0.6
+end
+
 @traceable pick(::Val{:exp}, x) = exp.(x)
 @traceable pick(::Val{:twice}, x) = 2.0 .* x
 @traceable power(::Val{K}, x) where {K} = K * x
