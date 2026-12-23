@@ -6,8 +6,8 @@
 # A lazy `transpose`/`adjoint` of a real matrix is its transpose's rows, made
 # when it is taken; of a real vector it is the vector itself, read as a row.
 # Products and broadcasts read both; indexing and `size` of a wrapper are not
-# translated. `vec(m)` returns a fresh vector in Julia's column order, where
-# Julia's shares the matrix's memory.
+# translated. `vec(m)` is a vector in Julia's column order whose entries read and
+# write the matrix's, or a copy in a module that writes into no array.
 #
 # `_js_function_call` reaches `_js_linalg_call` through `js_calls.jl`, which asks
 # each family of array translations in turn, then the general table (`js.jl`).
@@ -97,6 +97,18 @@ function _rk_vec(m) {
   for (let i = 0; i < rows; i++) {
     const r = m[i];
     for (let j = 0; j < cols; j++) out[j * rows + i] = r[j];
+  }
+  return out;
+}""", [:_rk_ncols]),
+    # `vec(m)` in a module that writes into an array; `_rk_vec` in others.
+    :_rk_vec_shared => ("""
+function _rk_vec_shared(m) {
+  const rows = m.length, cols = _rk_ncols(m), out = new Array(rows * cols);
+  for (let j = 0; j < cols; j++) {
+    for (let i = 0; i < rows; i++) {
+      Object.defineProperty(out, j * rows + i, { enumerable: true, configurable: true,
+        get() { return m[i][j]; }, set(value) { m[i][j] = value; } });
+    }
   }
   return out;
 }""", [:_rk_ncols]),
@@ -257,9 +269,9 @@ function _js_linalg_call(ir, f, args, T)
         # nested vectors; it does not flatten its entries or copy them.
         return _js_runtime(mod, args[1])
     elseif f === vec && n == 1 && _js_rowlike(args[1])
-        return fresh(:_rk_vec, Any[_js_row_matrix(mod, args[1])])
+        return fresh(:_rk_vec_shared, Any[_js_row_matrix(mod, args[1])])
     elseif f === vec && n == 1 && _js_matlike(args[1])
-        return fresh(:_rk_vec, args)
+        return fresh(:_rk_vec_shared, args)
     elseif f === LinearAlgebra.diag && n == 1 && _js_matlike(args[1])
         # the main diagonal, a fresh vector
         return fresh(:_rk_diag, args)
