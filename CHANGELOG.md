@@ -33,8 +33,9 @@ are recorded in the git history only.
   `sum(cumsum(r) .+ o)`, read values stored after its end.
 - **Fixed, wrong results:** in `jax_source`, a store that replaces a row of a
   vector of rows by one of another length kept the old length. It fails a
-  runtime check now. A loop that stores into the copy of a group of rows keeps
-  the lengths of those rows.
+  runtime check now.
+- **Fixed:** in `jax_source`, a loop that stores into the copy of a group of
+  rows, `c = collect(rows)` and then `c[k] = …`, failed in Python.
 - **Fixed, wrong results:** in `js_source`, a dotted store converts each entry
   to the type its destination holds, and throws `DimensionMismatch` when the
   lengths do not fit. `b .= x ./ 2` stored fractions into a vector of integers,
