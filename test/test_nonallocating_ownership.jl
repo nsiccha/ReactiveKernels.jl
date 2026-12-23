@@ -605,6 +605,10 @@ end
     @test declared(similar(x), A, x) == kept
     writer_bytes(declared, similar(x), (A, x))
     @test writer_bytes(declared, similar(x), (A, x)) == 0
+    # The checks of declared inputs still run, and an error leaves the storage usable.
+    @test_throws DimensionMismatch declared(similar(x), A, ones(7))
+    @test declared(zeros(3), ones(3, 3), ones(3)) == fill(3.0, 3)
+    @test declared(similar(x), A, x) == kept && writer_bytes(declared, similar(x), (A, x)) == 0
     for n in (0, 1, 5, 64, 8)
         m, a = reshape(collect(1.:n^2), n, n), ones(n)
         @test w(similar(a), m, a) == m * a

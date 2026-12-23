@@ -106,6 +106,8 @@ are recorded in the git history only.
   in the generated modules. Versions since 0.1.442 are affected.
 - Fixed: `ad_gradient` of a `replica` of a prepared derivative threw
   `UndefVarError: B`.
+- Fixed: `prepare_into` of a kernel that declares the types of its array inputs
+  allocated its result on every call. It reuses its storage again.
 - Public ways to read a kernel's structure: `selected_recipe(plan, value)`
   is the recipe a plan chose for a value, `calls_input(recipe)` tells a call of an
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
