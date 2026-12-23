@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.281
+
+- **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
+  two computations when a kernel came from an object, as `extract(object; want = :y)`
+  or `object.y` gives it. They used one and ignored the other. They refuse it now,
+  as for any other kernel.
+
 ## 0.2.280
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
