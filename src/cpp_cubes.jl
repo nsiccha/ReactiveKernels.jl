@@ -48,6 +48,11 @@ inline int64_t cube_length(int64_t rows, int64_t cols, int64_t slices) {
   if (rows == 0 || cols == 0 || slices == 0) return 0;
   return cols > INT64_MAX / rows || slices > INT64_MAX / (rows * cols) ? -1 : rows * cols * slices;
 }
+// The number of elements of an array that has these extents. Where one is 0, the
+// product of the other two may leave int64_t, so it is taken modulo 2^64.
+inline int64_t cube_count(int64_t rows, int64_t cols, int64_t slices) {
+  return static_cast<int64_t>(static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * static_cast<uint64_t>(slices));
+}
 """
 
 _cpp_cube_runtime(portable) = "#ifndef REACTIVEKERNELS_CPP_CUBE_HPP\n#define REACTIVEKERNELS_CPP_CUBE_HPP\n" *
@@ -98,23 +103,23 @@ template<class T> struct cube_view {
   cube_view(const T* p, int64_t r, int64_t c, int64_t s) : data(p), rows(r), cols(c), slices(s) {}
   cube_view(const cube<T>& a);
   const T* begin() const { return data; }
-  const T* end() const { return rows * cols * slices == 0 ? data : data + rows * cols * slices; }
+  const T* end() const { const int64_t n = cube_count(rows, cols, slices); return n == 0 ? data : data + n; }
 };
 template<class T> struct cube {
   T* data; int64_t rows, cols, slices;
   T* begin() const { return data; }
-  T* end() const { return rows * cols * slices == 0 ? data : data + rows * cols * slices; }
+  T* end() const { const int64_t n = cube_count(rows, cols, slices); return n == 0 ? data : data + n; }
 };
 template<class T> cube_view<T>::cube_view(const cube<T>& a) : data(a.data), rows(a.rows), cols(a.cols), slices(a.slices) {}
 template<class T> struct has_storage<cube<T>> : std::true_type {};
 template<class T> struct has_storage<cube_view<T>> : std::true_type {};
 template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const cube_view<T>& a) { return a.data; }
 template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const cube<T>& a) { return a.data; }
-template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const cube_view<T>& a) { return a.rows * a.cols * a.slices; }
-template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const cube<T>& a) { return a.rows * a.cols * a.slices; }
+template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const cube_view<T>& a) { return cube_count(a.rows, a.cols, a.slices); }
+template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const cube<T>& a) { return cube_count(a.rows, a.cols, a.slices); }
 // The element's offset, or -1 out of range.
 template<class A> RK_CPP_ALWAYS_INLINE int64_t cube_offset(const A& a, int64_t i) {
-  return i < 1 || i > a.rows * a.cols * a.slices ? -1 : i - 1;
+  return i < 1 || i > cube_count(a.rows, a.cols, a.slices) ? -1 : i - 1;
 }
 template<class A> RK_CPP_ALWAYS_INLINE int64_t cube_offset(const A& a, int64_t i, int64_t j, int64_t k) {
   return i < 1 || i > a.rows || j < 1 || j > a.cols || k < 1 || k > a.slices ? -1 :
@@ -158,7 +163,8 @@ template<class T> cube<T> filled_cube(context& ctx, int64_t rows, int64_t cols, 
 }
 template<class T> cube<T> copy(context& ctx, const cube_view<T>& a) {
   auto result = filled_cube<T>(ctx, a.rows, a.cols, a.slices, T{});
-  if (!ctx.error) for (int64_t i = 0; i < a.rows * a.cols * a.slices; ++i) result.data[i] = a.data[i];
+  const int64_t n = cube_count(a.rows, a.cols, a.slices);
+  if (!ctx.error) for (int64_t i = 0; i < n; ++i) result.data[i] = a.data[i];
   return result;
 }
 template<class T> cube<T> copy(context& ctx, const cube<T>& a) { return copy(ctx, cube_view<T>{a}); }

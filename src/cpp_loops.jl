@@ -206,6 +206,8 @@ function _cpp_broadcast_array(ctx, cells; setup = (), writable = ())
     end
     child = _cpp_subcontext(ctx)
     T = value.T
+    rank == 3 && !(T in _CPP_SCALAR_TYPES) && _cpp_error(ctx,
+        "a broadcast over three axes with elements of type ", T, " is not translated yet; with real numbers or Booleans it is")
     type = _cpp_array_element(ctx, T)
     _cpp_broadcast_axes!(child, cells)
     _cpp_give_deferred!(child, cells.arrays, rank == 1 ? only(lengths) : "")
@@ -251,6 +253,9 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     isempty(iterated) && _cpp_error(ctx, "a scan needs an iterated operand")
     any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
         "a matrix operand of a scan is not translated yet")
+    # Its outputs would take the array's three axes.
+    any(j -> args[j] isa _CppValue && _cpp_is_cube(args[j].T), iterated) && _cpp_error(ctx,
+        "a scan over an array with three axes is not translated yet; as a shared operand it is")
     any(j -> !(j in shared) && args[j] isa _CppTransposed, eachindex(args)) && _cpp_error(ctx,
         "a scan over a transposed array is not translated yet; as a shared operand it is")
     child = _cpp_subcontext(ctx)
@@ -538,7 +543,7 @@ function _cpp_comprehension(ctx, generator, T)
     type = _cpp_array_element(ctx, E)
     rank = several ? length(sequences) : ndims(only(sequences).T)
     rank == 3 && !(E in _CPP_SCALAR_TYPES) && _cpp_error(ctx,
-        "a comprehension over three axes whose elements are no numbers is not translated yet")
+        "a comprehension over three axes with elements of type ", E, " is not translated yet; with real numbers or Booleans it is")
     out = _cpp_name!(ctx, :comprehension)
     dims = several || rank == 1 ? ["rk_cpp::length($(s.code))" for s in sequences] :
         ["rk_cpp::size($(only(sequences).code), int64_t($d))" for d in 1:rank]

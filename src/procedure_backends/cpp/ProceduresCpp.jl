@@ -28,6 +28,7 @@ are. This module names those C++ types and nothing else of ReactiveKernels.
 module ProceduresCpp
 
 using ..Procedures
+import ..ReactiveKernels: _each, _zip
 import ..Procedures: spelling, reserved_names, variable, temporary, literal, shifted, extent, within,
     at_least, more_than, at_most, negated, successor, fits, call_of, slice_of, copied, placeholder,
     block, assign!, assign_all!, check!, store!, branch!, counted!, forever!, leave_unless!, choose!
@@ -92,7 +93,7 @@ mutable struct CppTarget <: StatementTarget
     marks::Int
 end
 function CppTarget(p::Procedure)
-    foreach(callees(p)) do c
+    _each(callees(p)) do c
         c isa External || throw(ProcedureError("the callee `", callee_name(c), "` of `", p.name, "` is a ",
             nameof(typeof(c)), "; C++ is printed for open calls (`External`)"))
     end
@@ -221,7 +222,7 @@ function assign!(t::CppTarget, out, destination, value, @nospecialize(T))
 end
 function assign_all!(::CppTarget, out, destinations, call, types)
     line!(out, "std::tie($(join(destinations, ", "))) = $(code(call));")
-    foreach((n, T) -> assigned!(out, n, T), destinations, types)
+    _each(((n, T),) -> assigned!(out, n, T), _zip(destinations, types))
     checked!(out, call)
 end
 
@@ -334,7 +335,7 @@ function cpp_function(p::Procedure; name::Union{Symbol,AbstractString} = cpp_spe
     else
         result, value = "$(name)_result", "{" * join((w.names[n] for n in p.outputs), ", ") * "}"
         push!(lines, "struct $result {")
-        for (n, field) in zip(p.outputs, distinct(map(cpp_spelling, p.output_names)))
+        for (n, field) in _zip(p.outputs, distinct(map(cpp_spelling, p.output_names)))
             push!(lines, "  $(types[n]) $field;")
         end
         push!(lines, "};")
@@ -430,6 +431,7 @@ rk_cpp::matrix<T> plane(rk_cpp::context& context, const rk_cpp::cube_view<T>& a,
 template <int D, class T>
 void store_plane(const rk_cpp::cube_view<T>& a, int64_t k, const rk_cpp::matrix_view<T>& value) {
   const steps s = plane_steps<D>(a, k);
+  if (s.rows == 0 || s.columns == 0) return;
   T* out = const_cast<T*>(a.data) + s.first;
   for (int64_t j = 0; j < s.columns; ++j)
     for (int64_t i = 0; i < s.rows; ++i) out[j * s.column + i * s.row] = value.data[j * s.rows + i];
@@ -437,6 +439,7 @@ void store_plane(const rk_cpp::cube_view<T>& a, int64_t k, const rk_cpp::matrix_
 template <int D, class T>
 void add_to_plane(const rk_cpp::cube_view<T>& a, int64_t k, const rk_cpp::matrix_view<T>& value) {
   const steps s = plane_steps<D>(a, k);
+  if (s.rows == 0 || s.columns == 0) return;
   T* out = const_cast<T*>(a.data) + s.first;
   for (int64_t j = 0; j < s.columns; ++j)
     for (int64_t i = 0; i < s.rows; ++i) {

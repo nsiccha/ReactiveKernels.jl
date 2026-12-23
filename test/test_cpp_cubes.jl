@@ -84,6 +84,52 @@ end
         vcat(vec(kept.matrix .+ 0.0), vec(kept.cube .+ 0.0))
     end
 end
+# The value of `.=` is the array it wrote, a Boolean element is a value that later
+# writes leave alone, and elements may be of any number type.
+@kernel cube_values(x::V, r::Int64, c::Int64, s::Int64, i::Int64, j::Int64, k::Int64) = begin
+    y = begin
+        A = reshape(x, r, c, s)
+        flags = fill(false, r, c, s)
+        corner = fill(false, r, c)
+        before = flags[i, j, k]
+        beside = corner[i, j]
+        flags[i, j, k] = true
+        corner[i, j] = true
+        B = similar(A)
+        doubled = sum(B .= 2 .* A)
+        moved = sum(B .+= 1.0)
+        # The destination and the number are computed once, before any store.
+        made = sum(similar(A) .= 2 .* A)
+        C = copy(A)
+        C .= sum(C)
+        C ./= sum(C)
+        P = A[:, :, k]
+        P[:, 1] .= sum(P)
+        vcat(doubled, moved, made, vec(C .+ 0.0), vec(P .+ 0.0), before ? 1.0 : 0.0, beside ? 1.0 : 0.0, Float64(sum(flags)),
+            Float64.(vec(Array{Float32}(A))), Float64.(vec(fill(i, r, c, s))), vec(A[[i, 1], :, k]))
+    end
+end
+# Stores of arrays whose shapes fit at some positions alone.
+@kernel cube_fits(x::V, r::Int64, c::Int64, s::Int64, i::Int64, j::Int64, k::Int64) = begin
+    y = begin
+        A = reshape(x, r, c, s)
+        B = zeros(r, c, s)
+        B[:, :, 1:k] = A
+        B[i:i, :, :] = 2 .* reshape(A[i, :, :], c, 1, s)
+        vec(B .+ 0.0)
+    end
+end
+# `reshape` and `vec` share the array's storage, which the portable runtime alone can.
+@kernel cube_shared(x::V, r::Int64, c::Int64, s::Int64, i::Int64, j::Int64, k::Int64) = begin
+    y = begin
+        B = copy(reshape(x, r, c, s))
+        pages = reshape(B, r * c, s)
+        flat = vec(B)
+        B[i, j, k] = 5.0
+        flat[1] = 9.0
+        vcat(vec(pages .+ 0.0), flat, vec(B .+ 0.0))
+    end
+end
 
 
 # A method whose open call gives a matrix and its derivatives, an array with three
@@ -108,9 +154,10 @@ const CUBE_METHOD = let open = External(:geometry; inputs = (V,), outputs = (Mat
 end
 const cube_method = KernelSpec(CUBE_METHOD; externals = (; geometry = metric_and_slope))
 
-const SPECS = (; cube_read, cube_made, cube_slices, cube_written, cube_loops, cube_shapes, cube_kept, cube_method)
-# A record holds a cube in the portable runtime alone.
-const PORTABLE_ONLY = (:cube_kept, :cube_method)
+const SPECS = (; cube_read, cube_made, cube_slices, cube_written, cube_loops, cube_shapes, cube_kept, cube_values,
+    cube_fits, cube_shared, cube_method)
+# A record holds a cube, and two names share one, in the portable runtime alone.
+const PORTABLE_ONLY = (:cube_kept, :cube_shared, :cube_method)
 answer(name) = name === :cube_method ? :result : :y
 
 const CHECKED_RUNTIME = raw"""
@@ -200,7 +247,21 @@ end
     sum(A)
 end
 
+# A scan's outputs would take the three axes, and so would tuples.
+@kernel cube_scanned(x::V) = begin
+    A = reshape(x, 2, 2, :)
+    sums = scan(A; init = 0.0) do carry, a
+        (carry + a, carry + a)
+    end
+    total = sum(sums)
+end
+@kernel cube_of_complex(x::V) = total = begin
+    numbers = complex.(reshape(x, 2, 2, :), 1.0)
+    real(numbers[1, 1, 1])
+end
+
 @testset "cpp_source: a cube stays inside the kernel" begin
+    @test_throws r"shares its storage in Julia" cpp_source(cube_shared; want = :y, runtime = :exceptions)
     for runtime in (:exceptions, :portable)
         for (spec, want, port) in ((cube_input, :total, "A"), (cube_output, :A, "A"))
             text = try cpp_source(spec; want, runtime); "" catch error; sprint(showerror, error) end
@@ -209,6 +270,8 @@ end
         for spec in (cube_two_positions, cube_two_called, cube_two_sliced, cube_two_stored)
             @test_throws r"three positions or at one, not at two" cpp_source(spec; want = :total, runtime)
         end
+        @test_throws r"a scan over an array with three axes" cpp_source(cube_scanned; want = :total, runtime)
+        @test_throws r"over three axes with elements of type Complex" cpp_source(cube_of_complex; want = :total, runtime)
     end
 end
 

@@ -272,7 +272,8 @@ const OWN_CASES = let
                 body = [ReadSlice(:page, :a, :i; dimension = d), ReplaceSlice(:a, :a, :i, :m; dimension = d),
                     ReplaceSlice(:a, :a, :j, :page; dimension = d, add = true)]),
             [(cube, plane, i, j) for i in 1:2, j in 1:2][:];
-            failures = [(cube, plane, 9, 1) => out_of_range, (cube, plane[:, 1:1], 1, 1) => Procedures.SLICE_AXES])
+            failures = [(cube, plane, 9, 1) => out_of_range, (cube, plane[:, 1:1], 1, 1) => Procedures.SLICE_AXES,
+                (cube, plane[1:1, :], 1, 1) => Procedures.SLICE_AXES])
          for (d, plane) in ((1, 10 .+ cube[1, :, :]), (2, 10 .+ cube[:, 1, :]), (3, 10 .+ cube[:, :, 1])))...,
         # An open call that fails in a later pass.
         ProcedureCase(Procedure(:refused; inputs = [:x => Float64, :limit => Float64, :n => Int], outputs = :x,

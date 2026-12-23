@@ -168,7 +168,8 @@ end
 @form REFUSED vector_splat [splat_vector(v)]
 
 @form REFUSED nested_elements [1.0 * length(similar([v, v], n))]
-@form REFUSED three_axes [1.0 * length(similar(v, 2, 2, n))]
+@form REFUSED four_axes [1.0 * length(similar(v, 2, 2, 2, n))]
+@form SIMILAR three_axes [1.0 * length(similar(v, 2, 2, n))]
 @form REFUSED range_extents [1.0 * length(similar(v, axes(v)))]
 
 const CASES = [([0.5, 2.0, -1.0], 3, [1, 3]), ([1.5, -0.5, 3.0], 1, [2]), ([1.5, -0.5, 3.0], 2, [2]),

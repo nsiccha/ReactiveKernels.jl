@@ -42,8 +42,10 @@ function _cpp_matrix_at(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
     any(_cpp_keeps_axis, indices) && return _cpp_slice(ctx, array, indices)
     indices = _cpp_scalar_indices(ctx, array, indices)
-    _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
-              eltype(array.T))
+    read = "rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")"
+    # `std::vector<bool>` gives a reference, which would follow later writes.
+    eltype(array.T) === Bool && (read = "static_cast<bool>($read)")
+    _CppValue(read, eltype(array.T))
 end
 function _cpp_scalar_indices(ctx, array, indices)
     _cpp_check_cube_positions(ctx, array, indices)
@@ -275,6 +277,8 @@ function _cpp_slice_broadcast!(ctx, array, indices, rhs; op = nothing)
         source = _cpp_value(ctx, source)
         _cpp_is_bottom(source) && return _cpp_bottom!(ctx, source)
         fresh = source.code in ctx.ownership.fresh
+        # A number is computed once, before any entry is stored.
+        source = _cpp_hoist_operands(ctx, source)
     end
     if op !== nothing
         # `a[I...] .op= x` reads the slice's old entries: `a[I...] .= a[I...] .op x`.
