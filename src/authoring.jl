@@ -518,7 +518,8 @@ _record_names(::_KernelRecord{names}) where {names} = names
 # one result, a name given twice, or one that no source can spell.
 Base.@nospecializeinfer function _kernel_record_names(@nospecialize(spec::KernelSpec))
     names = Tuple(getfield(spec, :want_names))::Tuple{Vararg{Symbol}}
-    length(names) > 1 && allunique(names) && !any(_generated_value_name, names) ? names : nothing
+    length(names) > 1 && length(Set{Symbol}(names)) == length(names) &&
+        !_any_of(_generated_value_name, names) ? names : nothing
 end
 
 # A branch keeps one type: where another arm gives a plain tuple, or a record of
@@ -531,19 +532,24 @@ _kernel_arm_values(ex) = !(ex isa Expr) ? Any[ex] :
     ex.head in (:if, :elseif) ? reduce(vcat, (_kernel_arm_values(a) for a in ex.args[2:end]); init = Any[]) :
     ex.head === :block ? (k = findlast(a -> !_kernel_is_line(a), ex.args); k === nothing ? Any[] : _kernel_arm_values(ex.args[k])) : Any[ex]
 # A declared type that is spelled as a tuple's.
-_kernel_tuple_type(T) = T isa Type ? T <: Tuple : Meta.isexpr(T, :curly) ? _kernel_tuple_type(T.args[1]) : T in (:Tuple, :NTuple)
+_kernel_tuple_type(T) = T isa Type ? T <: Tuple : Meta.isexpr(T, :curly) ? _kernel_tuple_type(T.args[1]) : _symbol_in(T, (:Tuple, :NTuple))
 # The call of a prepared kernel, whose several results are a tuple, as a record.
 _kernel_record_value(names, call) = names === nothing ? call :
     Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple), Expr(:tuple, map(QuoteNode, names)...)), call)
-_kernel_plain_tuple(ex) = Meta.isexpr(ex, :tuple) && !any(a -> Meta.isexpr(a, (:parameters, :(=), :kw)), ex.args)
+_kernel_plain_tuple(ex) = Meta.isexpr(ex, :tuple) && !_any_of(a -> Meta.isexpr(a, (:parameters, :(=), :kw)), ex.args)
 function _kernel_arms_disagree(values, record_of)
-    records = unique(Any[r for r in map(record_of, values) if r !== nothing])
-    length(records) > 1 || (length(records) == 1 && any(_kernel_plain_tuple, values))
+    records = Any[]
+    for value in values
+        r = record_of(value)
+        r === nothing || push!(records, r)
+    end
+    records = unique(records)
+    length(records) > 1 || (length(records) == 1 && _any_of(_kernel_plain_tuple, values))
 end
 function _kernel_plain_results(ex)
     ex isa Expr || return ex
     _kernel_record_call(ex) === nothing || return ex.args[2]
-    ex.head in (:if, :elseif) && return Expr(ex.head, ex.args[1], map(_kernel_plain_results, ex.args[2:end])...)
+    ex.head in (:if, :elseif) && return Expr(ex.head, ex.args[1], Any[_kernel_plain_results(a) for a in ex.args[2:end]]...)
     ex.head === :block || return ex
     k = findlast(a -> !_kernel_is_line(a), ex.args)
     k === nothing ? ex : Expr(:block, ex.args[1:k-1]..., _kernel_plain_results(ex.args[k]), ex.args[k+1:end]...)
@@ -2205,7 +2211,7 @@ function _kernel_own_locals(statements)
     for s in statements
         Meta.isexpr(s, :(=)) || continue
         for name in (s.args[1] isa Symbol ? (s.args[1],) : s.args[1].args)
-            name in typed || name in own || push!(own, name)
+            _symbol_in(name, typed) || _symbol_in(name, own) || push!(own, name::Symbol)
         end
     end
     (Expr(:local, name) for name in own)
@@ -2777,7 +2783,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         push!(child_types, child_type)
     end
     rewritten_ex = Expr(ex.head, rewritten...)
-    ex.head in (:if, :elseif) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
+    _symbol_in(ex.head, (:if, :elseif)) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
         (rewritten_ex = _kernel_plain_results(rewritten_ex))
     # A local declared as a tuple holds a called kernel's results as one, as a
     # value of the kernel does.
@@ -3068,7 +3074,7 @@ end
 _kernel_property_statement_form(ex) = _property_binding(
     _kernel_recipe_wrapper(ex) ? ex.args[findlast(a -> !_kernel_is_line(a), ex.args)] : ex)
 function _kernel_property_statements(statements, mod, ports, unread)
-    any(_kernel_property_statement_form, statements) || return statements
+    _any_of(_kernel_property_statement_form, statements) || return statements
     out = Any[]
     for s in statements
         append!(out, _property_binding(s) ? _kernel_property_call(s, mod, ports, unread) :
@@ -3086,18 +3092,22 @@ function _kernel_property_call(ex, mod, ports, unread)
     targets, rhs = _property_targets(ex.args[1]), ex.args[2]
     Meta.isexpr(rhs, :call) || return Any[_kernel_property_statement(ex)]
     name(t) = t isa Symbol ? t : t.args[1]
-    if rhs.args[1] isa Symbol && rhs.args[1] in ports
+    if _symbol_in(rhs.args[1], ports)
         slot = _kernel_gensym(:destructured)
         return Any[Expr(:(=), slot, rhs); (Expr(:(=), t, Expr(:., slot, QuoteNode(name(t)))) for t in targets)...]
     end
     spec = _kernel_called_spec(rhs, mod, ports, Dict{Symbol,Any}())
     results = spec === nothing ? nothing : _kernel_record_names(spec)
     results === nothing && return Any[_kernel_property_statement(ex)]
-    missing_names = setdiff(map(name, targets), results)
+    names = Any[name(t) for t in targets]
+    missing_names = unique(Any[n for n in names if !_symbol_in(n, results)])
     isempty(missing_names) || throw(ArgumentError(string("@kernel: `", ex, "` reads `", join(missing_names, "`, `"),
         "`, but the kernel's results are `", join(results, "`, `"), "`")))
-    bound = Any[_kernel_gensym(n) for n in results[1:maximum(t -> findfirst(==(name(t)), results), targets)]]
-    foreach(t -> bound[findfirst(==(name(t)), results)] = t, targets)
+    positions = Int[findfirst(result -> result === n, results)::Int for n in names]
+    bound = Any[_kernel_gensym(n) for n in results[1:maximum(positions)]]
+    for (k, t) in enumerate(targets)
+        bound[positions[k]] = t
+    end
     union!(unread, (b for b in bound if !(b in targets)))
     Any[Expr(:(=), Expr(:tuple, bound...), rhs)]
 end
@@ -6125,7 +6135,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     raw_statements = block isa Expr && block.head === :block ? block.args : Any[block]
     unread = Set{Symbol}()
     raw_statements = _kernel_property_statements(_kernel_desugar_loops(raw_statements, mod), mod,
-        union(authored_names, (first(f) for f in signature_inputs)), unread)
+        _push_each!(Set{Symbol}(authored_names), (first(f) for f in signature_inputs)), unread)
     normalized = _kernel_normalize_return_expressions(raw_statements)
     lifted = _kernel_lift_plate_expressions(normalized, mod, authored_names)
     statements = _kernel_lift_plate_folds(lifted, mod, authored_names)
