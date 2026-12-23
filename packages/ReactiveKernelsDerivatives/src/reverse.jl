@@ -33,22 +33,70 @@ literal(T::Type, x::Number) = (y = Float64(x); isinteger(y) && abs(y) < 2.0^31 ?
 floating!(b::Builder, T::Type, x::Number) = literal(T, x)
 floating!(b::Builder, T::Type, x) = eltype(atom_type(b, x)) <: Integer ? over_entries!(b, *, one(T), x) : x
 
+# The step of the reverse that made `x`, one entry at a time, or `nothing`.
+function made_by(b::Builder, x)
+    s = x isa Symbol && !(x in b.own) ? get(b.definitions, x, nothing) : nothing
+    s isa Statement && (s.dotted || is_number(b.types[x])) ? s : nothing
+end
+# A minus sign goes to the outside, where it meets others and is part of one sum.
+function unsigned(b::Builder, x)
+    s = made_by(b, x)
+    s !== nothing && s.f === (-) && length(s.args) == 1 ? (true, only(s.args)) : (false, x)
+end
 function negative!(b::Builder, T::Type, c)
     c isa Number && return literal(T, -Float64(c))
-    s = get(b.definitions, c, nothing)
-    s isa Statement && s.f === (-) && length(s.args) == 1 ? only(s.args) : over_entries!(b, -, c)
+    minus, x = unsigned(b, c)
+    minus ? x : over_entries!(b, -, c)
 end
 times!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) * Float64(p))
 function times!(b::Builder, T::Type, c, p)
     p = floating!(b, T, p)
-    is_one(p) ? c : is_one(c) ? p :
-        p isa Number && p == -1 ? negative!(b, T, c) : c isa Number && c == -1 ? negative!(b, T, p) :
-        over_entries!(b, *, c, p)
+    is_one(p) && return c
+    is_one(c) && return p
+    p isa Number && p == -1 && return negative!(b, T, c)
+    c isa Number && c == -1 && return negative!(b, T, p)
+    (minus, c), (other, p) = unsigned(b, c), unsigned(b, p)
+    product = over_entries!(b, *, c, p)
+    minus == other ? product : negative!(b, T, product)
 end
 plus!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) + Float64(p))
-plus!(b::Builder, T::Type, c, p) = over_entries!(b, +, c, p)
+function plus!(b::Builder, T::Type, c, p)
+    (minus, x), (other, y) = unsigned(b, c), unsigned(b, p)
+    other ? (minus ? negative!(b, T, over_entries!(b, +, x, y)) : over_entries!(b, -, x, y)) :
+        minus ? over_entries!(b, -, y, x) : over_entries!(b, +, x, y)
+end
 over!(b::Builder, T::Type, c::Number, y::Number) = literal(T, T(c) / T(y))
-over!(b::Builder, T::Type, c, y) = over_entries!(b, /, c, floating!(b, T, y))
+function over!(b::Builder, T::Type, c, y)
+    minus, x = unsigned(b, c)
+    quotient = over_entries!(b, /, x, floating!(b, T, y))
+    minus ? negative!(b, T, quotient) : quotient
+end
+
+"The sum of the array `c`. Signs and numbers move out of it, and a product needs no array."
+function summed!(b::Builder, T::Type, c)
+    s = made_by(b, c)
+    s === nothing && return write!(b, sum, c)
+    s.f === (-) && length(s.args) == 1 && return negative!(b, T, summed!(b, T, only(s.args)))
+    s.f === (/) && is_number(atom_type(b, s.args[2])) && return over!(b, T, summed!(b, T, s.args[1]), s.args[2])
+    s.f === (*) && length(s.args) == 2 && return summed_product!(b, T, s.args...)
+    write!(b, sum, c)
+end
+function summed_product!(b::Builder, T::Type, x, y)
+    is_number(atom_type(b, x)) && return times!(b, T, summed!(b, T, y), x)
+    is_number(atom_type(b, y)) && return times!(b, T, summed!(b, T, x), y)
+    for (a, other) in ((x, y), (y, x))
+        s = made_by(b, a)
+        s === nothing && continue
+        s.f === (-) && length(s.args) == 1 && return negative!(b, T, summed_product!(b, T, only(s.args), other))
+        s.f === (/) && is_number(atom_type(b, s.args[2])) &&
+            return over!(b, T, summed_product!(b, T, s.args[1], other), s.args[2])
+        s.f === (*) && length(s.args) == 2 || continue
+        for (n, rest) in (s.args, reverse(s.args))
+            is_number(atom_type(b, n)) && return times!(b, T, summed_product!(b, T, rest, other), n)
+        end
+    end
+    all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, x, y))
+end
 
 """
 The derivatives of one call as the table gives them: `call` is the call for a
@@ -108,6 +156,7 @@ function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
     ex.head === :call || unknown(rule, ex)
     ref = table_name(rule, ex.args[1])
     args = Any[partial!(b, T, a, rule) for a in ex.args[2:end]]
+    named(ref) === ifelse && (args[2:3] = [a isa Number ? T(a) : a for a in args[2:3]])
     named(ref) === (/) ? over!(b, T, args...) : call!(b, named(ref), ref, args; dotted = true)
 end
 
@@ -121,6 +170,10 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
         f = named(table_name(rule, p.args[1]))
         f === inv && return over!(b, T, c, partial!(b, T, p.args[2], rule))
         f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3], rule))
+        # `(c / 2) * (2 * x)`, as in the reverse of `x^2 / 2`, is `c * x`.
+        half = made_by(b, c)
+        f === (*) && length(p.args) == 3 && p.args[2] isa Number && half !== nothing && half.f === (/) &&
+            half.args[2] isa Number && half.args[2] == p.args[2] && return scaled!(b, T, half.args[1], p.args[3], rule)
         # Two numbers in a row are one: `-0.5 * (2 * x)`.
         f === (*) && length(p.args) == 3 && c isa Number && p.args[2] isa Number &&
             return scaled!(b, T, times!(b, T, c, p.args[2]), p.args[3], rule)
@@ -202,7 +255,7 @@ hand_entries!(w::Sweep, s::Statement, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s::Statement, x, c)
     b = w.b
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
-        c = is_array(atom_type(b, c)) ? write!(b, sum, c) :
+        c = is_array(atom_type(b, c)) ? summed!(b, eltype(b.types[x]), c) :
             times!(b, eltype(b.types[x]), c, write!(b, length, size_name(b, s.name)))
     end
     give!(w, x, c)

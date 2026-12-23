@@ -42,7 +42,8 @@ results_of(s::Choice) = s.names
 
 Where steps are written. `types` holds the type of every name, `active` the
 names the gradient flows through, and `bindings` the values the kernel closed
-over. `parent` links arrays known to have one size; `sizes` are the pairs whose
+over. `own` holds the names of the density's own steps: the reverse reads those
+and does not take them apart. `parent` links arrays known to have one size; `sizes` are the pairs whose
 sizes this block still has to compare. `forward` is off while the reverse is
 written.
 """
@@ -52,6 +53,7 @@ mutable struct Builder
     const active::Set{Symbol}
     const bindings::Dict{Symbol,Any}
     const definitions::Dict{Symbol,Any}
+    const own::Set{Symbol}
     const used::Set{Symbol}
     const parent::Dict{Symbol,Symbol}
     const sizes::Vector{Tuple{Symbol,Symbol}}
@@ -59,9 +61,9 @@ mutable struct Builder
     forward::Bool
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
 # A block of a branch. What it finds out about sizes holds only inside it.
-nested(b::Builder) = Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.used,
+nested(b::Builder) = Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
     copy(b.parent), Tuple{Symbol,Symbol}[], Any[], b.forward)
 
 function fresh!(b::Builder, base)
@@ -127,6 +129,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     dotted && is_array(T) && one_size!(b, name, ref, args, types)
     s = Statement(name, f, ref, args, dotted)
     b.definitions[name] = s
+    b.forward && push!(b.own, name)
     push!(b.steps, s)
     name
 end
@@ -219,11 +222,16 @@ size_of(x::Expr) = 1 + sum(size_of, x.args; init = 0)
 # An expression longer than this gets a name of its own, for the compiler's sake.
 const LONGEST = 80
 
+# What costs less to compute again than to keep in an array of its own.
+const CHEAP = (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan)
+
 """
     written(builder, block) -> (assignments, results)
 
 The block as Julia assignments. A step that is read once goes where it is read,
-so that elementwise steps become one loop, as an author would write them.
+so that elementwise steps become one loop, as an author would write them. So does
+a comparison of entries each time it is read: an array of `Bool` packs its bits,
+and that takes longer than comparing again.
 """
 function written(b::Builder, block::Block)
     steps = live(block)
@@ -236,13 +244,16 @@ function written(b::Builder, block::Block)
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
     end
-    moved = Dict{Symbol,Any}()
+    moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
+    again(s) = s.dotted && s.f in CHEAP && all(a -> !haskey(moved, a) || a in cheap, s.args)
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
     assignments = Any[]
     for s in steps
         if s isa Statement
             ex = spelled(b, s, Any[operand(a) for a in s.args])
-            if uses[s.name] == 1 == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
+            once = uses[s.name] == 1 || again(s) && eltype(b.types[s.name]) === Bool
+            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
+                again(s) && push!(cheap, s.name)
                 moved[s.name] = ex
             else
                 push!(assignments, Expr(:(=), s.name, ex))
