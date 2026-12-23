@@ -1,38 +1,8 @@
-# Keep the native plan's decision about which producers to evaluate at a
-# row. An entry requesting the whole plate may share the same graph, so
-# rewrite each entry before looking for shareable recipes.
-struct _JaxCellProducer
-    recipe::Recipe
-    form::_CellForm
-end
-
-struct _JaxCellSelection
-    plate::_AuthoredPlateOp
-end
-
+# `plate_cell` in JAX: the plan of `_cell_row_plan`, whose producers are read at
+# the cell's position.
 struct _JaxCellRows
     shape::Vector{String}
     read::Function
-end
-
-_jax_has_cells(p) = any(r -> r.op isa _AuthoredPlateCellOp && !r.op.rows, p.recipes)
-
-function _jax_cell_plan(p::Plan, types)
-    q, cells = _lowering_cell_rewrites(p, Tuple(types); folds = false, pushdowns = true,
-                                       outline = true)
-    recipes = map(q.recipes) do r
-        op = if r.op isa _AuthoredPlateCellOp && !r.op.rows
-            _JaxCellSelection(r.op.plate)
-        elseif r.id in cells.recipes
-            _JaxCellProducer(r, cells.forms[r.id])
-        else
-            return r
-        end
-        Recipe(r.id, r.inputs, r.outputs, op, r.cost, nothing, r.effectful, r.source)
-    end
-    by_id = Dict(r.id => r for r in recipes)
-    producer = Dict(id => by_id[r.id] for (id, r) in q.producer)
-    Plan(q.graph, q.have, q.want, recipes, producer, q.cost, q.candidates, q.checks)
 end
 
 # A zero-dimensional plate and a selected cell both call the scalar body
@@ -161,11 +131,10 @@ end
 # are read at that position, and the original source performs the gather,
 # including its bounds check, on those selected indices alone.
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
-                     op::_JaxCellProducer, inputs)
+                     op::_CellProducer, inputs)
     r, form = op.recipe, op.form
     form.kind === :range_view && return _jax_cell_range(ctx, form, inputs)
-    form.kind in (:pointwise, :identity) && form.rowmap === nothing && isempty(_cell_extra_parts(form)) &&
-        all(role -> role in (:leaf, :index, :whole, :scalar, :gather, :linear_gather), form.roles) ||
+    _pointwise_cell_form(form) ||
         _jax_error("no JAX row translation for ", form.kind, " of ", only(r.outputs).name,
                    _jax_where(ctx))
     shapes = [i in form.leaves ? _jax_cell_shape(ctx, v) : String[]
@@ -182,15 +151,21 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     [_PyVal("", _JaxCellRows(shape, read))]
 end
 
-function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxCellSelection, inputs)
-    A = _plate_atomic(op.plate)
+# The arguments of a plate as its cells read them, and the shape each gives
+# the plate's domain.
+function _jax_cell_arguments(ctx, plate, inputs)
+    A = _plate_atomic(plate)
+    args = [i in A ? v : _jax_numeric_tuple(v.T) ?
+            _PyVal("jnp.stack(" * v.code * ")", Vector{eltype(v.T)}) :
+            _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs)]
+    args, [i in A ? String[] : _jax_cell_shape(ctx, v) for (i, v) in enumerate(args)]
+end
+
+function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_CellSelection, inputs)
     row = first(inputs)
     row.T <: Integer && row.T !== Bool ||
         _jax_error("a JAX plate cell needs an integer linear position", _jax_where(ctx))
-    args = [i in A ? v : _jax_numeric_tuple(v.T) ?
-            _PyVal("jnp.stack(" * v.code * ")", Vector{eltype(v.T)}) :
-            _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs[2:end])]
-    shapes = [i in A ? String[] : _jax_cell_shape(ctx, v) for (i, v) in enumerate(args)]
+    args, shapes = _jax_cell_arguments(ctx, op.plate, inputs[2:end])
     coords = _jax_cell_position(ctx, _jax_cell_domain(ctx, shapes), row)
     selected = [_jax_cell_entry(ctx, v, s, coords) for (v, s) in zip(args, shapes)]
     _jax_scalar_plate(ctx, op.plate, selected)

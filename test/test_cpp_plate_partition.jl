@@ -1,0 +1,169 @@
+# `plate_partition` and `plate_cell` in C++, in both runtimes: the cells one
+# label holds, summed in one loop, and one cell at a run-time position. The
+# gradient runs where `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin.
+module CppPlatePartitionTests
+using ReactiveKernels, Test
+include("plate_partition_cases.jl")
+
+const TYPES = (; label = Int)
+const DATA = (:row, :y, :unit, :reading)
+const chosen = plate_cell(readings, :fit; index = :at, name = :chosen, locality = :error)
+const AT = (:scale, :q, :row, :y, :unit, :at)
+braced(x::AbstractVector) = "{" * join(x, ", ") * "}"
+
+const INPUTS = """
+  const double scale = $(UNITS.scale);
+  std::vector<double> q = $(braced(UNITS.q)), y = $(braced(UNITS.y));
+  std::vector<int64_t> row = $(braced(UNITS.row)), unit = $(braced(UNITS.unit)), reading = $(braced(UNITS.reading));
+"""
+const THROWING = """
+#include <cstdio>
+#include <stdexcept>
+#include <vector>
+#include "sources.hpp"
+#define V(x) x.data(), (int64_t)x.size()
+template<class F> void shown(F f) {
+  try { std::printf("%.17g\\n", (double)f()); }
+  catch (const std::invalid_argument& e) { std::printf("invalid: %s\\n", e.what()); }
+  catch (const std::out_of_range&) { std::printf("outside\\n"); }
+}
+int main() {
+$INPUTS
+  std::vector<int64_t> none, twice = {10, 20, 20, 40}, far = $(braced([UNITS.row[1:5]; 99]));
+  std::vector<int64_t> cut(reading.begin(), reading.end() - 1);
+  std::vector<double> silent;
+  for (int64_t label : {10, 20, 30, 40, 15}) shown([&] { return total(scale, V(q), V(row), V(y), V(unit), V(reading), label); });
+  shown([&] { return total(scale, V(q), V(none), V(silent), V(unit), V(none), 20); });
+  shown([&] { return total(scale, V(q), V(row), V(y), V(unit), V(cut), 20); });
+  // Row 6 reads past the units, and only label 10 holds it.
+  shown([&] { return total(scale, V(q), V(far), V(y), V(unit), V(reading), 20); });
+  shown([&] { return total(scale, V(q), V(far), V(y), V(unit), V(reading), 10); });
+  for (int64_t label : {20, 40}) shown([&] { return alone(scale, V(q), V(unit), label); });
+  shown([&] { return alone(scale, V(q), V(twice), 20); });
+  for (int64_t at : {1, 6, 7, 0}) shown([&] { return chosen(scale, V(q), V(row), V(y), V(unit), at); });
+}
+"""
+# The structs' arrays point into the vectors `main` holds. The tables are built
+# once, then every label reads them.
+const PORTABLE = """
+#include <cstdio>
+#include <vector>
+#include "entries.hpp"
+template<class S, class T> void set(S& s, std::vector<T>& v) { s.data = v.data(); s.length = (int64_t)v.size(); }
+template<class S, class T> void room(S& s, std::vector<T>& v) { s.data = v.data(); s.capacity = (int64_t)v.size(); }
+int main() {
+$INPUTS
+  tables_inputs data{};
+  set(data.rk_unit, unit); set(data.rk_reading, reading); set(data.rk_row, row); set(data.rk_y, y);
+  std::vector<int64_t> a(4), b(4), c(6), d(6);
+  tables_outputs out{};
+  room(out.rk__partition_table_prior.item_1, a); room(out.rk__partition_table_prior.item_2, b);
+  room(out.rk__partition_table_fit.item_1, c); room(out.rk__partition_table_fit.item_2, d);
+  if (int status = tables(&data, &out)) { std::printf("tables failed: %d\\n", status); return 1; }
+  density_inputs in{};
+  in.rk_scale = scale; set(in.rk_q, q); set(in.rk_row, row); set(in.rk_y, y); set(in.rk_unit, unit); set(in.rk_reading, reading);
+  set(in.rk__partition_table_prior.item_1, a); set(in.rk__partition_table_prior.item_2, b);
+  set(in.rk__partition_table_fit.item_1, c); set(in.rk__partition_table_fit.item_2, d);
+  for (int64_t label : {10, 20, 30, 40, 15}) {
+    in.rk_label = label;
+    density_outputs density_out{};
+    int status = density(&in, &density_out);
+    if (status) std::printf("status %d\\n", status); else std::printf("%.17g\\n", density_out.rk_total);
+  }
+#ifdef GRADIENT
+  for (int64_t label : {10, 20, 30, 40}) {
+    in.rk_label = label;
+    double value = 0;
+    std::vector<double> slope(q.size());
+    int status = density_gradient(&in, &value, slope.data());
+    std::printf("%d %.17g", status, value);
+    for (double s : slope) std::printf(" %.17g", s);
+    std::printf("\\n");
+  }
+#endif
+}
+"""
+
+function throwing_lines(dir, compiler)
+    sources = [cpp_source(both; have = HAVE, want = :total, types = TYPES, name = :total),
+               cpp_source(alone; have = ALONE, want = :total, types = TYPES, name = :alone),
+               cpp_source(chosen; have = AT, want = :chosen, types = (; at = Int), name = :chosen)]
+    write(joinpath(dir, "sources.hpp"), join(sources, "\n"))
+    write(joinpath(dir, "main.cpp"), THROWING)
+    run(`$compiler -std=c++17 -O1 -I$dir $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
+    readlines(`$(joinpath(dir, "main"))`)
+end
+function portable_lines(dir, compiler, plugin, opt)
+    split = cpp_data_split(both; data = DATA, have = HAVE, want = :total, types = TYPES)
+    @test split.prepared == [:_partition_table_prior, :_partition_table_fit]
+    # Both halves run in Julia too, on the same tables.
+    tables = prepare(split.data)(UNITS.row, UNITS.y, UNITS.unit, UNITS.reading)
+    varying = prepare(split.varying)
+    @test [varying(UNITS..., label, tables...) for label in UNITS.unit] ≈ PARTITION_VALUES rtol = 1e-14
+    @test_throws ArgumentError varying(UNITS..., 15, tables...)
+    entries = [cpp_entry(split.data; types = split.types, name = :tables),
+               cpp_entry(split.varying; types = split.types, name = :density, gradient = opt === nothing ? () : :q)]
+    write(joinpath(dir, "entries.hpp"), join(cpp_header.(entries), "\n"))
+    file, main, program = (joinpath(dir, name) for name in ("entries.cpp", "portable.cpp", "portable"))
+    write(file, join((e.source for e in entries), "\n"))
+    write(main, PORTABLE)
+    if opt === nothing
+        run(`$compiler -std=c++17 -O1 -fno-exceptions -I$dir $file $main -o $program`)
+    else
+        ll, bc = joinpath(dir, "entries.ll"), joinpath(dir, "entries.bc")
+        run(`$compiler -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
+        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $ll -o $bc`)
+        run(`$compiler -std=c++17 -DGRADIENT -I$dir $main $bc -o $program`)
+    end
+    readlines(`$program`)
+end
+
+@testset "C++ sums the cells of one label" begin
+    # As in Julia, the cells of a partition are those of a vector.
+    @test_throws "over vectors it is" cpp_source(table; have = (:level, :x, :unit, :label), want = :total, types = TYPES,
+        runtime = :portable)
+    planned = plate_partition(readings, :prior; by = :unit, index = :label, name = :total, plan = :rows)
+    @test_throws "leave `plan` out" cpp_source(planned; have = (:scale, :q, :unit, :rows, :label), want = :total,
+        types = (; TYPES..., rows = Vector{Int}))
+    prior(k) = -0.5 * (UNITS.q[k] / UNITS.scale)^2 - log(UNITS.scale)
+    fit = prepare(readings; want = :fit)(UNITS...)
+    number = s -> parse(Float64, s)
+    compiler = Sys.which("c++")
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = isempty(plugin) || clang === nothing ? nothing : Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if compiler === nothing
+        @test_skip "no C++ compiler"
+    else
+        lines = mktempdir(dir -> throwing_lines(dir, compiler))
+        missing_label = "invalid: plate_partition: no cell has this key"
+        @test number.(lines[1:4]) ≈ PARTITION_VALUES rtol = 1e-14
+        @test lines[5] == missing_label
+        @test number(lines[6]) ≈ prior(2)
+        @test startswith(lines[7], "invalid: ")
+        @test number(lines[8]) ≈ PARTITION_VALUES[2] rtol = 1e-14
+        @test lines[9] == "outside"
+        @test number.(lines[10:11]) ≈ prior.([2, 4])
+        @test startswith(lines[12], "invalid: ")
+        @test number.(lines[13:14]) ≈ fit[[1, 6]] rtol = 1e-14
+        @test lines[15:16] == ["outside", "outside"]
+        lines = mktempdir(dir -> portable_lines(dir, opt === nothing ? compiler : clang, plugin, opt))
+        @test number.(lines[1:4]) ≈ PARTITION_VALUES rtol = 1e-14
+        @test lines[5] == "status 1"
+        if opt !== nothing
+            for (k, line) in enumerate(lines[6:9])
+                status, value, slope... = number.(Base.split(line))
+                @test status == 0 && value ≈ PARTITION_VALUES[k]
+                h = 1e-6
+                central = map(eachindex(UNITS.q)) do j
+                    at(d) = native_partition(UNITS.scale, UNITS.q .+ d .* (eachindex(UNITS.q) .== j), Base.tail(Base.tail(Tuple(UNITS)))..., UNITS.unit[k])
+                    (at(h) - at(-h)) / 2h
+                end
+                @test slope ≈ central atol = 1e-7
+            end
+        else
+            @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+        end
+    end
+end
+end

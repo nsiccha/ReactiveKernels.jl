@@ -14,6 +14,7 @@ after another. It reads only what `Procedures` exports.
 module ProceduresJAX
 
 using ..Procedures
+import ..ReactiveKernels: _JAX_ANY_ACTIVE
 
 export jax_function, jax_prelude, jax_static
 
@@ -61,6 +62,8 @@ The start of a Python module that holds functions printed by
 - `_check_passes(error)`: the error value of a map among other steps, with one
   entry for each pass, as one check of the function around the map. The host
   reads it back as `error.get_exception().kwargs["error"]`.
+- `_seldom(condition, yes, no, operands...)`: the `jax.lax.cond` of a branch
+  marked `:seldom`. A batch runs `yes` only where some lane takes it.
 
 `x64` turns on JAX's 64-bit mode, which `Float64` and `Int64` values need.
 """
@@ -172,6 +175,13 @@ const PRELUDE_HELPERS = """
         if values.shape != array.shape[:axis] + (max(stop - start, 0),) + array.shape[axis + 1:]:
             raise ValueError($(repr(SLICE_AXES.message)))
         return values if values.shape == array.shape else array.at[index].set(values)
+    """ * "\n\n" * replace(rstrip(_JAX_ANY_ACTIVE), "_rk_any_active" => "_any_active") * """
+
+
+    def _seldom(predicate, yes, no, *operands):
+        \"\"\"`jax.lax.cond` for a branch that is seldom taken. A batch would run both
+        arms for every lane; here `yes` runs only where some lane takes it.\"\"\"
+        return jax.lax.cond(_any_active(predicate), lambda *x: jax.lax.cond(predicate, yes, no, *x), no, *operands)
     """
 
 # --- names and constants ----------------------------------------------------------
@@ -512,7 +522,11 @@ function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
     results, given, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the branch on `$(s.condition)`") do k
         (k == 1 ? "when_" : "unless_") * condition
     end
-    if _selects(w, scope, s, live)
+    if s.mark === :only_saves_work
+        # The first arm may run where the condition is false, so it always does.
+        _emit(out, indent, isempty(given) ? "" : _listed(given) * " = ", "(", functions[1], ")(", join(_ids(w, operands), ", "), ")")
+        return _written!(scope, results)
+    elseif s.mark === nothing && _selects(w, scope, s, live)
         values = [isempty(arm) ? _packed(given) : string(f, "(", join(_ids(w, operands), ", "), ")")
                   for (arm, f) in zip(blocks(s), functions)]
         text = length(given) == 1 ? "jnp.where(" * join([condition; values], ", ") * ")" :
@@ -520,7 +534,7 @@ function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
         _emit(out, indent, _listed(given), " = ", text)
         return _written!(scope, results)
     end
-    call = "jax.lax.cond(" * join([condition; functions; _ids(w, operands)], ", ") * ")"
+    call = (s.mark === :seldom ? "_seldom(" : "jax.lax.cond(") * join([condition; functions; _ids(w, operands)], ", ") * ")"
     _emit(out, indent, isempty(given) ? call : _listed(given) * " = " * call)
     _written!(scope, results)
 end

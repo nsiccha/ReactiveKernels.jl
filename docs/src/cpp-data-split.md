@@ -93,6 +93,10 @@ Give the sum a name of its own, `total = sum(log.(w))`, and write
 `lp = q * total` to prepare it. A plate's cell and a scan's step are parts of
 such a statement as well.
 
+A kernel made by [`plate_partition`](@ref) sums the rows that belong to one
+label. If its key is data, the table that lists the rows of every label is
+prepared, and the varying kernel only looks its label up.
+
 ## Keeping chosen values
 
 `keep` names values the data determine that should be prepared whether or not

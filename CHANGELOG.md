@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.271
+
+- A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
+  JAX and to the device form of a method, with the label as a run-time argument.
+  The rows of each label are sorted once per data set: `jax_source` does it in
+  `prepare_data`, `cpp_data_split` in its data half, and `KernelCallee(spec;
+  bound)` when it is bound. `plate_cell` translates to C++ as well.
+- `DeviceGradient` takes a kernel with more inputs than the parameters, and a
+  `KernelCallee`. The call gives them after the parameters, as numbers:
+  `slope(q, step, label)`.
+- `seldom(condition)`, and `If(condition, steps; mark = :seldom)` in a method,
+  say that a branch is seldom taken. Under `jax.vmap` the module of `jax_source`
+  then runs its first arm only if some lane takes it. An ordinary branch
+  computes both arms for every lane. No result changes.
+- `only_saves_work(condition)`, and `mark = :only_saves_work`, say that the first
+  arm may run where the condition is false, because nobody reads its results
+  there. `jax_source` then prints the arm without a branch. Every other target
+  prints an ordinary branch and skips the work.
+
 ## 0.2.270
 
 - `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in

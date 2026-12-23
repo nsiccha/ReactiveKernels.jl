@@ -75,7 +75,7 @@ end
             @test_throws P.exception(site) run_cut(enter, c, f, arguments...)
         end
     end
-    @test cuts == 23
+    @test cuts == 28
 end
 
 const add = FunctionCallee(:add, (x, delta) -> x + delta)

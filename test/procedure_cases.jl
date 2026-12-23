@@ -199,6 +199,23 @@ const PROCEDURE_CASES = let
             [(0.0, 1.0, 2.5, 5, 1, false), (0.0, 1.0, 9.0, 5, 1, false), (0.0, 1.0, 9.0, 5, 4, false),
                 (0.0, 1.0, 9.0, 5, 6, false), (0.0, 1.0, 9.0, 5, 2, true), (0.0, 1.0, 2.5, 0, 1, false)];
             failures = [(0.0, 1.0, 9.0, -1, 1, false) => negative]),
+        # A value kept between passes and seldom made anew: an arm that JAX runs
+        # only where some lane takes it, with an `else` and without one.
+        ProcedureCase(Procedure(:refreshed;
+                inputs = [:q => V, :p => V, :kept => V, :h => Float64, :changed => Vector{Bool}, :n => Int],
+                outputs = (:q, :p, :kept),
+                body = [Repeat(:n, [ReadSlice(:now, :changed, :k; dimension = 1),
+                    If(:now, Call(:kept, scale, (:q, :h)); mark = :seldom), Call(:p, kick, (:p, :kept, :h)),
+                    If(:now, Call(:q, drift, (:q, :p, :h)), Call(:q, scale, (:q, :h)); mark = :seldom)]; index = :k)]),
+            [(q, p, zeros(3), 0.5, changed, n) for changed in ([false, true, false], [true, true, true], fill(false, 3))
+                for n in (0, 3)]),
+        # A branch that only saves work: nobody reads `joined` where `join` is
+        # false, so a target may compute it always.
+        ProcedureCase(Procedure(:joined; inputs = [:q => V, :p => V, :h => Float64, :joins => Vector{Bool}, :n => Int], outputs = (:q, :p),
+                body = [Assign(:joined, :p), Repeat(:n, [ReadSlice(:join, :joins, :k; dimension = 1),
+                    If(:join, Call(:joined, drift, (:q, :p, :h)); mark = :only_saves_work),
+                    If(:join, Assign(:q, :joined)), Call(:p, kick, (:p, :q, :h))]; index = :k)]),
+            [(q, p, 0.5, joins, n) for joins in ([false, true, false], fill(true, 3), fill(false, 3)) for n in (0, 3)]),
         # A check written by the author of the method.
         ProcedureCase(Procedure(:checked; inputs = [:ok => Bool, :x => Float64], outputs = :x,
                 body = [Check(:ok, ErrorSite(:failure, "the step size must be positive"))]),

@@ -88,6 +88,8 @@ reverse pass. In a mixed batch, JAX evaluates the exponential in a batch,
 using zero matrices for inactive lanes. The original branch selects each
 lane's result. Reverse AD can recompute the exponential from its input matrix.
 
+For such a test at a branch of your own, see [`seldom`](@ref ReactiveKernels.seldom).
+
 A sampler that advances several chains as one batch, `jax.vmap` over its
 transition (BlackJAX's NUTS, for example), runs each of its while loops until
 the last chain is done. JAX runs a batched loop's body for every lane and keeps

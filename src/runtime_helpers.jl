@@ -205,3 +205,50 @@ function _provided_source(f::Union{_CompiledHelper{F,S},_KernelSignatureCallable
     body = Expr(:call, QuoteNode(f.target), names...)
     (p[1:n], body, @__MODULE__, nothing, NamedTuple(), false, keywords, nothing, defaults)
 end
+
+"""
+    seldom(condition::Bool)
+
+`condition` itself, saying that the branch it decides is seldom taken:
+
+    factor = seldom(changed) ? rk_cholesky_lower(metric) : factor
+
+[`jax_source`](@ref) reads it. Under `jax.vmap` a branch whose condition differs
+between the lanes runs both arms for every lane. With `seldom` the module first
+tests whether any lane takes the first arm, and otherwise runs the second arm
+alone. A lane that takes the arm makes every lane compute it, and the test costs
+time of its own, so state it only for an expensive arm that most evaluations
+skip for the whole batch. A step with a Cholesky factor of 100 by 100 numbers took,
+on a CPU with 16 lanes, 0.06 ms instead of 0.51 ms if no lane took the arm, and
+0.63 ms instead of 0.56 ms if one did; on a GPU with 512 lanes, 0.29 ms instead of
+2.73 ms, and 3.03 ms instead of 2.75 ms. Values and derivatives do not change.
+Every other target ignores it.
+
+The condition of the branch must be the call itself: write `seldom(a && b)`, not
+`seldom(a) && b`. In a [method's form](@ref ReactiveKernels.Procedures.If) write
+`If(condition, yes, no; mark = :seldom)`. For a cheap arm that may as well always
+run, see [`only_saves_work`](@ref).
+"""
+@_record_source @inline seldom(condition::Bool) = condition
+
+"""
+    only_saves_work(condition::Bool)
+
+`condition` itself, saying that the branch it decides only saves work: the first
+arm may run where the condition is false, and nothing that is read changes.
+
+    joined = only_saves_work(height > 0) ? join(left, right) : left
+
+Here nobody reads `joined` at height 0. [`jax_source`](@ref) then computes the
+first arm always and prints no branch: under `jax.vmap` both arms would run
+anyway, and a `jax.lax.cond` takes time to compile. A condition known while JAX
+traces the module still picks its arm. Every other target runs an ordinary
+branch, and skips the work.
+
+It is a promise of the author, and nothing checks it. The first arm must also run
+without an error where the condition is false. The condition of the branch must be the
+call itself, as for [`seldom`](@ref). In a
+[method's form](@ref ReactiveKernels.Procedures.If) write
+`If(condition, yes, no; mark = :only_saves_work)`.
+"""
+@_record_source @inline only_saves_work(condition::Bool) = condition

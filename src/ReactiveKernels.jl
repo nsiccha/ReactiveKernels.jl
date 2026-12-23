@@ -80,6 +80,7 @@ include("cell_factors.jl")
 include("plate_partition.jl")
 include("cell_footprints.jl")
 include("lane_sources.jl")
+include("cell_row_plan.jl")
 include("readonly_slices.jl")
 include("inline_sources.jl")
 include("plate_batching.jl")
@@ -137,6 +138,7 @@ include("order_statistics.jl")
 include("lowered_source.jl")
 include("jax.jl")
 include("jax_plate_cell.jl")
+include("jax_plate_partition.jl")
 include("jax_records.jl")
 include("jax_packed_matrices.jl")
 include("jax_empty_axes.jl")
@@ -185,6 +187,7 @@ include(joinpath("procedure_backends", "device", "ProceduresDevice.jl"))
 include("procedure_kernels.jl")
 include("procedure_together.jl")
 include("procedure_device.jl")
+include("procedure_partition.jl")
 include("procedure_jax_source.jl")
 include(joinpath("procedure_backends", "wgsl", "ProceduresWGSL.jl"))
 using .ProceduresWGSL: wgsl_source, WGSLSource, WGSLEmissionError
@@ -216,6 +219,7 @@ export rk_expm, rk_symmetric_eigvals, rk_symmetric_eigvecs
 export rk_affine_logistic
 export rk_log1pexp, rk_log1pexp_nonpositive, rk_expm1, rk_logbesselix
 export rk_cholesky_lower, rk_try_cholesky_lower, rk_try_triangular_solve
+export seldom, only_saves_work
 export rk_try_symmetric_eigen, rk_try_qr, rk_try_svd, rk_try_least_squares
 export rk_ode_bdf_tol, rk_ode_rk45_tol
 export random_fold, random_uniform, random_normal, random_bool, random_index,
