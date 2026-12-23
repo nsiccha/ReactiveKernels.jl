@@ -97,8 +97,9 @@ end
 end
 @noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int)
     number > 0 && throw(exception(sites[number]))
-    number == WRONG_SHAPE && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$name`"))
+    number in (WRONG_SHAPE, RESULT_SIZES) && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$name`"))
     throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$name`" :
+        number == UNORDERED ? "a quantile of entries of which one is NaN is undefined, in a call of procedure `$name`" :
         "a reduction of no entries has no value in a call of procedure `$name`"))
 end
 

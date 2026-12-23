@@ -56,10 +56,12 @@ _calls_fill(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _names_fill(ex.args[1], mod) || any(a -> _calls_fill(a, mod), ex.args))
 
 # `fs[k](x)`, which may call one function of several (`ProceduresDevice.called_at`).
-# `end` and `begin` have a meaning only inside the brackets: such a call stays as it is.
-_call_at(ex) = Meta.isexpr(ex, :call) && Meta.isexpr(ex.args[1], :ref, 2) && !_counts_from_an_end(ex.args[1].args[2]) &&
+# Of a position that the text gives, Julia knows the function. `end` and `begin` have
+# a meaning only inside the brackets: such a call stays as it is, too.
+_call_at(ex) = Meta.isexpr(ex, :call) && Meta.isexpr(ex.args[1], :ref, 2) && _found_later(ex.args[1].args[2]) &&
     !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args)
-_counts_from_an_end(ex) = ex === :end || ex === :begin || Meta.isexpr(ex, :call) && any(_counts_from_an_end, ex.args)
+_found_later(k) = !(k isa Integer || Meta.isexpr(k, :...) || _counts_from_an_end(k))
+_counts_from_an_end(ex) = ex === :end || ex === :begin || ex isa Expr && ex.head !== :ref && any(_counts_from_an_end, ex.args)
 _calls_one_of(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (_call_at(ex) || any(_calls_one_of, ex.args))
 
 # An expression of a kernel that has a function of its own, with the arrays it
@@ -193,6 +195,9 @@ function _with_arena_locals(ex, types, mod = nothing)
         return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
     ex.head === :call && _names_fill(ex.args[1], mod) &&
         return Expr(:call, GlobalRef(ProceduresDevice, :called), _ARENA, ex.args[1], (_with_arena_locals(a, types, mod) for a in ex.args[2:end])...)
+    # `fs[k](x) do … end` is a call whose first argument is the block.
+    ex.head === :do && _call_at(ex.args[1]) &&
+        return _with_arena_locals(Expr(:call, ex.args[1].args[1], ex.args[2], ex.args[1].args[2:end]...), types, mod)
     _call_at(ex) &&
         return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, (_with_arena_locals(a, types, mod) for a in (ex.args[1].args..., ex.args[2:end]...))...)
     made = _made_call(ex)
