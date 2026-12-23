@@ -897,3 +897,109 @@ end
     @test only(Base.return_types(k, Tuple{Vector{Float64},Vector{Float64}})) ==
         Vector{Float64}
 end
+
+# A step's typed local is a Julia typed local: it converts, and the result has
+# the type it gives, for every reader and for a sequence without elements.
+@kernel _typed_step_whole(xs, start) = begin
+    out = scan(xs; init = start) do carry, x
+        moved::Float64 = carry + x
+        (moved, moved)
+    end
+    return out
+end
+@kernel _typed_step_seeded(xs, start) = begin
+    out = scan(xs; init = start, include_init = true) do carry, x
+        moved::Float64 = carry + x
+        (moved, moved)
+    end
+    return out
+end
+@kernel _typed_step_last(xs, start) = begin
+    out = scan(xs; init = start) do carry, x
+        moved::Float64 = carry + x
+        (moved, moved)
+    end
+    return out[end]
+end
+@kernel _typed_step_slice(xs, start) = begin
+    out = scan(xs; init = start) do carry, x
+        moved::Float64 = carry + x
+        (moved, moved)
+    end
+    return out[2:3]
+end
+@kernel _typed_step_int(xs, start) = begin
+    out = scan(xs; init = start) do carry, x
+        moved::Int = carry + x
+        (moved, moved)
+    end
+    return out
+end
+# The carry keeps the undeclared type; only the output is declared.
+@kernel _typed_step_output(xs, start) = begin
+    out = scan(xs; init = start) do carry, x
+        single::Float32 = (carry + x) / 3
+        (carry + x, single)
+    end
+    return out
+end
+@kernel _typed_step_tuple(xs, start) = begin
+    out = scan(xs; init = start) do carry, x
+        a::Float64, b::Int = carry + x, 2.0x
+        (b, (; a, b))
+    end
+    return out
+end
+
+# A plate that reads the scan runs in its loop when only the plate's sum is
+# read. Its cell's typed locals convert there too, those that read only a
+# shared operand included.
+@kernel _typed_consumer(xs, s) = begin
+    out = scan(xs; init = 0) do carry, x
+        (carry + x, carry + x)
+    end
+    cells = plate(out, Ref(s)) do o, s
+        third::Float32 = s / 3
+        cell::Float64 = o * third
+        cell
+    end
+    total = sum(cells)
+    return total
+end
+_typed_consumer_reference(xs, s) =
+    sum(Float64(o * Float32(s / 3)) for o in cumsum(xs); init = 0.0)
+
+@testset "typed locals of a scan step fix the result's element type" begin
+    identical(a, b) = typeof(a) === typeof(b) && isequal(a, b)
+    whole, seeded = prepare(_typed_step_whole), prepare(_typed_step_seeded)
+    @test identical(whole([1, 2, 3], 3), [4.0, 6.0, 9.0])
+    @test identical(whole(Int[], 3), Float64[])
+    @test identical(seeded([1, 2, 3], 3), [3.0, 4.0, 6.0, 9.0])
+    @test identical(seeded(Int[], 3), [3.0])
+    @test identical(prepare(_typed_step_last)([1, 2, 3], 3), 9.0)
+    slice = prepare(_typed_step_slice)
+    @test identical(slice([1, 2, 3], 3), [6.0, 9.0])
+    @test_throws BoundsError slice(Int[], 3)
+
+    narrowed = prepare(_typed_step_int)
+    @test identical(narrowed([1.0, 2.0], 3.0), [4, 6])
+    @test identical(narrowed(Float64[], 3.0), Int[])
+    @test_throws InexactError narrowed([0.5], 3.0)
+
+    output = prepare(_typed_step_output)
+    @test identical(output([1.0, 2.0], 3.0), Float32[4 / 3, 6 / 3])
+    @test identical(prepare(_typed_step_tuple)([1, 2], 0),
+                    [(a = 1.0, b = 2), (a = 4.0, b = 4)])
+
+    # The first step changes the carry's type, and inference still finds the result's.
+    @test only(Base.return_types(whole, Tuple{Vector{Int},Int})) == Vector{Float64}
+    @test only(Base.return_types(narrowed, Tuple{Vector{Float64},Float64})) == Vector{Int}
+end
+
+@testset "a plate fused with its scan converts its cell's typed locals" begin
+    k = prepare(_typed_consumer)
+    @test occursin("scan_cell", string(code_expr(k)))
+    for xs in ([1, 2, 3], [4], Int[]), s in (1.0, 0.1)
+        @test k(xs, s) === _typed_consumer_reference(xs, s)
+    end
+end

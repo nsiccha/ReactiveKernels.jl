@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.261
+
+- A typed local of a `scan` step fixes the element type of the result, as one
+  of an eager recipe or a plate cell does: `moved::Float64 = carry + x` over
+  integers gives a `Vector{Float64}`. The scan used the undeclared type before
+  and converted each output back to it. The whole result, `out[end]`, slices,
+  `include_init = true` and an empty sequence agree.
+- A plate that reads a scan and is only summed converts its cell's typed
+  locals. It ignored them when it ran in the scan's loop, so
+  `cell::Float32 = o / 3` summed unrounded `Float64` values.
+
 ## 0.2.260
 
 - A scan of which only one output or a slice is read (`out[end]`, `last(out)`,
