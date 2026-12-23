@@ -1012,12 +1012,16 @@ function _authored_scan_step_types(step, input_types, offset; type_offset = noth
             return (nothing, nothing)
         T = _slot_type_expr(recipe, offset + i,
                             (types[canon_id(p.graph, v.id)] for v in recipe.inputs))
+        # The step's body assigns its typed locals, so each has its declared
+        # type here, as in `_body_types!`.
         if length(recipe.outputs) == 1
-            types[canon_id(p.graph, only(recipe.outputs).id)] = T
+            types[canon_id(p.graph, only(recipe.outputs).id)] =
+                _declared_body_type(true, recipe, only(recipe.outputs), T)
         else
             for (j, output) in enumerate(recipe.outputs)
-                types[canon_id(p.graph, output.id)] =
-                    Expr(:call, GlobalRef(Base, :fieldtype), T, j)
+                types[canon_id(p.graph, output.id)] = _declared_body_type(
+                    true, recipe, output,
+                    Expr(:call, GlobalRef(Base, :fieldtype), T, j))
             end
         end
     end
@@ -1765,11 +1769,15 @@ function _authored_scan_cell_statements(cell, args, positions, output, offset;
         result = gensym(Symbol(:scan_cell_, value.name))
         inputs = Any[locals[canon_id(inner.graph, v.id)] for v in recipe.inputs]
         statement = Expr(:(=), result, _slot_call_expr(recipe, offset + i, inputs))
-        push!(isempty(dependencies[i]) ? invariant : dynamic, statement)
+        statements = isempty(dependencies[i]) ? invariant : dynamic
+        # A typed local of the cell converts here as in a loop of the cell's own.
+        T = _assigned_type(recipe, value)
+        T === Any || push!(statements, Expr(:local, Expr(:(::), result, T)))
+        push!(statements, statement)
         locals[canon_id(inner.graph, value.id)] = result
         input_types = Any[types[canon_id(inner.graph, v.id)] for v in recipe.inputs]
-        types[canon_id(inner.graph, value.id)] =
-            _slot_type_expr(recipe, offset + i, input_types)
+        types[canon_id(inner.graph, value.id)] = _declared_body_type(true, recipe, value,
+            _slot_type_expr(recipe, offset + i, input_types))
     end
     push!(dynamic, :($output = $(locals[canon_id(inner.graph, only(inner.want).id)])))
     invariant, dynamic, types[canon_id(inner.graph, only(inner.want).id)]

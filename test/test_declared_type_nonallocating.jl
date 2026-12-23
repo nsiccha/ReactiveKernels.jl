@@ -98,4 +98,20 @@ end
         @test borrowed(x) == expected
     end
 end
+
+@kernel typed_step(xs, start) = begin
+    states = scan(xs; init = start) do carry, x
+        next::Float64 = carry + x
+        (next, next)
+    end
+    return states
+end
+
+@testset "a scan step's typed local types the buffer" begin
+    k = prepare_nonallocating(typed_step, [1, 2], 3)
+    for xs in ([1, 2], Int[])
+        states = k(xs, 3)
+        @test states isa AbstractVector{Float64} && states == 3 .+ cumsum(xs)
+    end
+end
 end

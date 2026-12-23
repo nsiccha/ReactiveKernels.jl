@@ -454,4 +454,30 @@ end
         @test isequal((us, xs), original)
     end
 end
+
+# A step and a cell of the plate that reads its scan each declare typed locals,
+# and an integer seed takes the declared type in the first step.
+@kernel typed_locals(xs::Vector{Float64}, w::Vector{Float64}) = begin
+    states = scan(xs; init = 0) do carry, x
+        next::Float64 = carry + w[1] * x
+        (next, next)
+    end
+    cells = plate(states) do s
+        cell::Float64 = w[2] * abs2(s)
+        cell
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "typed locals of a scan step and its plate differentiate" begin
+    k = prepare(typed_locals)
+    w = [0.5, 1.5]
+    for xs in (Float64[], [0.3], [1.0, 2.0, -0.5])
+        squares = sum(abs2, cumsum(xs); init = 0.0)
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), xs, w; active = :w)
+        @test k(xs, w) ≈ w[2] * w[1]^2 * squares
+        @test ad_gradient(ad, xs, w) ≈ [2w[2] * w[1] * squares, w[1]^2 * squares]
+    end
+end
 end
