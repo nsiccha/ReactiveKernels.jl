@@ -221,6 +221,7 @@ const _MATRIX_CORE_TESTS = (
     "test_weighted_runtime_types.jl",
     "test_plate_program_markers.jl",
     "test_ad_split.jl",
+    "test_ad_preparation_compiles.jl",
     "test_type_stability_declarations.jl",
     "test_partition_guarded_plan.jl",
     "test_partition_prefix.jl",

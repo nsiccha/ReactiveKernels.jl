@@ -125,6 +125,10 @@ bytes(f, args...) = (f(args...); f(args...); @allocated f(args...))
 @assert kept(points, anchor, 0.5) ≈ prepare(settle; want=:settled)(points, anchor, 0.5)
 ```
 
+These rules hold for every loop, also one without a gradient. A buffer is used again once no later pass can read its array, also if the loop assigns a name twice, declares it `local` or runs over `(i, x) in enumerate(xs)`. If the last array is the result and a later pass reads an input that may be an earlier result, the program returns a copy.
+
+The rows of a loop may have different lengths. A vector made by a dotted call, a slice, a product, `zeros`, `copy` or a comprehension then uses the memory of the longest one. A matrix whose size changes from pass to pass is made anew, and so is the result of `vcat`. The program keeps one prepared gradient for each set of array sizes, for up to 64 of them. The first sizes have one from the first call on. Preparing for others costs as much as hundreds of plain calls, so they have it after 256 calls and allocate until then. Calls of a loop over more than 64 sets of sizes allocate for the sets that found no room.
+
 A kernel called in a loop or a comprehension keeps its storage in the same way, and so does a list of records, `[(; value, slope) for …]`, with the arrays of its entries. The derivative stays the backend's. Three calls stay as they are and allocate: one with a backend other than reverse-mode Enzyme, one in a program that is itself differentiated, and one whose earlier derivative the loop still reads.
 
 ## Functions that bring their own slope
