@@ -2870,6 +2870,27 @@ EnzymeCore.EnzymeRules.inactive(::typeof(_input_check), args...) = nothing
 A mutable builder collecting `Value`s and `Recipe`s plus the producer index the
 planner needs. Building executes nothing.
 """
+# How a graph's values were defined, which its recipes and aliases alone do not
+# say. `merge` and `compose` read it (merge_definitions.jl); nothing else does.
+# A graph copied without it still plans and runs the same.
+#
+# A computation that structural CSE joined with an earlier equal one: the recipe
+# as it was added, with the number of recipes the graph then had as its id, and
+# the outputs of the earlier one, `into`.
+struct _Joined
+    recipe::Recipe
+    into::Tuple{Vararg{Value}}
+end
+struct _Definitions
+    # The ports an ordinary statement assigns, not only `@recipe`.
+    assigned::Set{ValueId}
+    # An alias => the value it was assigned from. The graph's aliases have no
+    # direction: `z = y` and `y = z` give the same class.
+    links::Dict{ValueId,ValueId}
+    joins::Vector{_Joined}
+end
+_Definitions() = _Definitions(Set{ValueId}(), Dict{ValueId,ValueId}(), _Joined[])
+
 mutable struct Graph
     values::Dict{ValueId,Value}          # id => Value
     recipes::Vector{Recipe}
@@ -2882,12 +2903,15 @@ mutable struct Graph
     preparations::Any
     # Checks of HAVE inputs that every cut taking them runs (`InputCheck`).
     checks::Vector{InputCheck}
-    Graph(values, recipes, producers, aliases, version, preparations, checks) =
+    definitions::_Definitions
+    Graph(values, recipes, producers, aliases, version, preparations, checks, definitions) =
         new(_field(Dict{ValueId,Value}, values), _field(Vector{Recipe}, recipes),
             _field(Dict{ValueId,Vector{Int}}, producers),
             _field(Dict{ValueId,ValueId}, aliases), _field(Int, version), preparations,
-            _field(Vector{InputCheck}, checks))
+            _field(Vector{InputCheck}, checks), _field(_Definitions, definitions))
 end
+Graph(values, recipes, producers, aliases, version, preparations, checks) =
+    Graph(values, recipes, producers, aliases, version, preparations, checks, _Definitions())
 Graph(values, recipes, producers, aliases, version) =
     Graph(values, recipes, producers, aliases, version, nothing, InputCheck[])
 Graph(values, recipes, producers, aliases, version, preparations) =
@@ -2898,6 +2922,12 @@ Graph() = Graph(Dict{ValueId,Value}(), Recipe[], Dict{ValueId,Vector{Int}}(),
 # One method for every value type: a cached plate rewrite registers its cache
 # values, whatever their types, at every rebinding (`_partial_plate_recipe`).
 _register!(g::Graph, @nospecialize(v::Value)) = (g.values[v.id] = v; v)
+Base.@nospecializeinfer function _register_operands!(g::Graph, @nospecialize(values::Tuple))
+    for index in 1:nfields(values)
+        _register!(g, getfield(values, index)::Value)
+    end
+    nothing
+end
 
 """
     canon_id(g, id) -> ValueId
@@ -2907,6 +2937,21 @@ Absent any structural CSE this is the identity.
 """
 canon_id(g::Graph, id::ValueId) =
     haskey(g.aliases, id) ? canon_id(g, g.aliases[id]) : id
+
+# The canonical ids of a recipe's operands (`r.inputs`, `r.outputs`), in order.
+# A recipe holds its operands as a tuple whose type names every operand's type,
+# so `any(v -> …, r.inputs)`, a generator or a comprehension over them is
+# compiled again for every such tuple type: thousands of versions while a large
+# model is prepared. Most readers only ask which values a recipe reads or
+# makes; over this vector each of them is compiled once. (`_input_list` in
+# codegen.jl does the same for a reader that needs more than the ids.)
+Base.@nospecializeinfer function _operand_ids(g::Graph, @nospecialize(values::Tuple))
+    ids = Vector{ValueId}(undef, nfields(values))
+    for index in eachindex(ids)
+        ids[index] = canon_id(g, getfield(getfield(values, index)::Value, :id))
+    end
+    ids
+end
 
 # The canonical identity of `v` in `g` as one `Int` (`_canon_int(::ValueId)`).
 _canon_int(g::Graph, v::Value) = _canon_int(canon_id(g, v.id))
@@ -2972,11 +3017,16 @@ Base.@nospecializeinfer function _bound_list(@nospecialize(bound))
     list
 end
 
-function _cse_alias_plan(g::Graph, new_outputs::Tuple, old_outputs::Tuple, cse_key)
+# Not specialized on the output tuples: each combination of output types is a
+# tuple type of its own, and `zip` over two of them is compiled for the pair.
+Base.@nospecializeinfer function _cse_alias_plan(g::Graph, @nospecialize(new_outputs::Tuple),
+        @nospecialize(old_outputs::Tuple), @nospecialize(cse_key))
     targets = Dict{ValueId,ValueId}()
     edges = Pair{ValueId,ValueId}[]
 
-    for (position, (new_output, old_output)) in enumerate(zip(new_outputs, old_outputs))
+    for position in 1:min(nfields(new_outputs), nfields(old_outputs))
+        new_output = getfield(new_outputs, position)::Value
+        old_output = getfield(old_outputs, position)::Value
         new_type = valtype(new_output)
         old_type = valtype(old_output)
         new_type === old_type || throw(ArgumentError(
@@ -3034,9 +3084,10 @@ function _index_producers!(g::Graph, recipe::Recipe)
     g
 end
 
-function _output_class_before(g::Graph, outputs::Tuple, canonical::ValueId, position::Int)
+Base.@nospecializeinfer function _output_class_before(g::Graph, @nospecialize(outputs::Tuple),
+        canonical::ValueId, position::Int)
     for earlier in 1:position-1
-        canon_id(g, outputs[earlier].id) == canonical && return true
+        canon_id(g, getfield(getfield(outputs, earlier)::Value, :id)) == canonical && return true
     end
     false
 end
@@ -3070,10 +3121,13 @@ end
 
 # Compare canonical value ids elementwise. `==` on tuples of unknown length is an
 # abstract call that any package method on tuples invalidates.
-function _canonical_ids_equal(g::Graph, values::Tuple{Vararg{Value}}, ids::Vector{ValueId})
-    length(values) == length(ids) || return false
-    for (value, id) in zip(values, ids)
-        canon_id(g, value.id) == id || return false
+# Not specialized on the tuple either: a recipe's inputs have a tuple type of
+# their own for every combination of operand types.
+Base.@nospecializeinfer function _canonical_ids_equal(g::Graph,
+        @nospecialize(values::Tuple{Vararg{Value}}), ids::Vector{ValueId})
+    nfields(values) == length(ids) || return false
+    for index in eachindex(ids)
+        canon_id(g, getfield(getfield(values, index)::Value, :id)) == ids[index] || return false
     end
     true
 end
@@ -3133,14 +3187,25 @@ Base.@nospecializeinfer function _cse_recipe(g::Graph, @nospecialize(cse_key),
     nothing
 end
 
+# A recipe's operands as the tuple it stores them in, from a value, a tuple or
+# a vector of values. One compiled method for every combination of operand
+# types, each of which is a tuple type of its own.
+Base.@nospecializeinfer function _recipe_operands(@nospecialize(values))
+    values isa Tuple{Vararg{Value}} && return values
+    values isa Value && return (values,)
+    convert(Tuple{Vararg{Value}}, _astuple(values))::Tuple{Vararg{Value}}
+end
+
 # Registration stores callable and provenance values as graph metadata. Its body
-# does not need a new inferred executable for every numerical operation type.
+# does not need a new inferred executable for every numerical operation type,
+# nor for every combination of operand types: building one large model
+# compiled it for 159 input tuple types.
 Base.@nospecializeinfer function _add_recipe!(g::Graph,
-        inputs, outputs, @nospecialize(op),
+        @nospecialize(inputs), @nospecialize(outputs), @nospecialize(op),
         cost::Real, @nospecialize(cse_key), effectful::Bool, @nospecialize(source),
         keyed::Union{Nothing,_KeyedRecipes} = nothing)
-    ins = _astuple(inputs)
-    outs = _astuple(outputs)
+    ins = _recipe_operands(inputs)
+    outs = _recipe_operands(outputs)
     recipe_cost = Float64(cost)
     if !isfinite(recipe_cost) || recipe_cost < 0
         throw(ArgumentError("recipe cost must be finite and non-negative, got $cost"))
@@ -3151,20 +3216,22 @@ Base.@nospecializeinfer function _add_recipe!(g::Graph,
     # arity, it computes the same thing. Alias the new outputs onto the existing
     # producer's outputs instead of adding a duplicate recipe.
     if cse_key !== nothing && !effectful
-        canon_ins = ValueId[canon_id(g, v.id) for v in ins]
+        canon_ins = _operand_ids(g, ins)
         keyed === nothing && (keyed = _assembly_table(g))
         positions = keyed === nothing ? nothing : _keyed_positions(g, keyed, cse_key)
         r = keyed !== nothing && positions === nothing ? nothing :
             _cse_recipe(g, cse_key, canon_ins, length(outs), positions)
         if r !== nothing
             alias_plan = _cse_alias_plan(g, outs, r.outputs, cse_key)
-            for v in ins; _register!(g, v); end
-            for v in outs; _register!(g, v); end
+            _register_operands!(g, ins)
+            _register_operands!(g, outs)
             for (source, target) in alias_plan
                 g.aliases[source] = target
             end
             isempty(alias_plan) || _reindex_producers!(g)
             g.version += 1
+            push!(g.definitions.joins, _Joined(Recipe(length(g.recipes), ins, outs, op,
+                recipe_cost, cse_key, false, source), r.outputs))
             return r
         end
     end
@@ -3176,12 +3243,14 @@ end
 # graph (`rename`) keeps apart the recipes its source keeps apart: its aliases
 # are copied first, so a lookup could join two recipes that the source added
 # before an alias made their inputs one class.
-Base.@nospecializeinfer function _push_recipe!(g::Graph, ins::Tuple, outs::Tuple,
-        @nospecialize(op), cost::Float64, @nospecialize(cse_key), effectful::Bool,
-        @nospecialize(source))
-    for v in ins; _register!(g, v); end
-    for v in outs; _register!(g, v); end
-    r = Recipe(length(g.recipes) + 1, ins, outs, op, cost, cse_key,
+Base.@nospecializeinfer function _push_recipe!(g::Graph, @nospecialize(ins::Tuple),
+        @nospecialize(outs::Tuple), @nospecialize(op), cost::Float64, @nospecialize(cse_key),
+        effectful::Bool, @nospecialize(source))
+    inputs = _recipe_operands(ins)
+    outputs = _recipe_operands(outs)
+    _register_operands!(g, inputs)
+    _register_operands!(g, outputs)
+    r = Recipe(length(g.recipes) + 1, inputs, outputs, op, cost, cse_key,
                effectful, source)
     push!(g.recipes, r)
     _index_producers!(g, r)

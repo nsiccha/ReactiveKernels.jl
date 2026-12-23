@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.276
+## 0.2.278
 
 - The device form (`prepare_device`) takes a kernel that divides an array by an
   exponential, such as `(y .- mu) ./ exp(log_sigma)`. It stopped with a
@@ -30,6 +30,28 @@ are recorded in the git history only.
 - New optional package `packages/ReactiveKernelsDerivatives`, with its own
   changelog: `gradient_kernel` writes the gradient of a kernel without loops as
   another ordinary kernel. ReactiveKernels itself does not depend on it.
+
+## 0.2.277
+
+- KernelAbstractions 0.10 is accepted beside 0.9.34 and later 0.9 versions.
+  Since 0.2.247 an environment that held 0.10 was refused when it resolved,
+  also when it never loaded the extension.
+
+## 0.2.276
+
+- **Breaking:** `merge` and `compose` refuse two different computations of one
+  name. If `model` computes `y = exp(x)` and `mine` computes `y = 1 + x`,
+  `merge(model, mine)` kept one of them without a message, and which one could
+  depend on the order of the arguments. It is now an `ArgumentError` that names
+  the value, as a second assignment in one kernel has been since 0.2.0. Give
+  one of the two its own name, pick the later one with `replace`, or declare
+  one with `@recipe` as another way to compute the same value. Equal
+  computations, and a value that is an input of the other kernel, merge as
+  before.
+- `merge(base, fragment; replace = (:y,))` computes `y` as `fragment` does, and
+  everything in `base` that reads `y` reads the new value. `compose` takes the
+  same keyword. An equal computation under another name, and what a called
+  kernel derives from its own result, keep their values.
 
 ## 0.2.275
 
