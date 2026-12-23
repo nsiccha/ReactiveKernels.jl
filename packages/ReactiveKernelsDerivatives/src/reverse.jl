@@ -23,40 +23,47 @@ give_entry!(w::Sweep, x, c, index::Vector{Any}) =
 
 # --- numbers and products, with what is known left out --------------------------------
 
+# A cotangent is a number written in the source or a floating-point value, never a
+# whole-number value: those wrap around when they get too large. `T` is the number
+# type of the value the derivative belongs to.
+
 is_one(x) = x isa Number && isone(x)
-function negative!(b::Builder, c)
-    c isa Number && return -c
+# A small whole number stays whole, as it takes on the type of what it meets.
+literal(T::Type, x::Number) = (y = Float64(x); isinteger(y) && abs(y) < 2.0^31 ? Int(y) : T(y))
+floating!(b::Builder, T::Type, x::Number) = literal(T, x)
+floating!(b::Builder, T::Type, x) = eltype(atom_type(b, x)) <: Integer ? over_entries!(b, *, one(T), x) : x
+
+function negative!(b::Builder, T::Type, c)
+    c isa Number && return literal(T, -Float64(c))
     s = get(b.definitions, c, nothing)
     s isa Statement && s.f === (-) && length(s.args) == 1 ? only(s.args) : over_entries!(b, -, c)
 end
-times!(b::Builder, c::Number, p::Number) = c * p
-times!(b::Builder, c, p) = is_one(p) ? c : is_one(c) ? p :
-    p isa Number && p == -1 ? negative!(b, c) : c isa Number && c == -1 ? negative!(b, p) :
-    over_entries!(b, *, c, p)
-plus!(b::Builder, c::Number, p::Number) = c + p
-plus!(b::Builder, c, p) = over_entries!(b, +, c, p)
-
-# Whole numbers stay whole, as they take on the type of what they meet. Only a
-# quotient of two of them is a 64-bit number in Julia, and is written in the
-# number type `T` of the value the derivative belongs to.
-is_whole(b::Builder, x) = eltype(atom_type(b, x)) <: Integer
-over!(b::Builder, T::Type, c::Number, y::Number) = T(c / y)
-over!(b::Builder, T::Type, c, y) = over_entries!(b, /, !is_whole(b, y) || !is_whole(b, c) ? c :
-    c isa Number ? T(c) : over_entries!(b, *, one(T), c), y)
-
-plain_number(T::Type, x) = x
-plain_number(T::Type, x::Float64) = isinteger(x) && abs(x) < 2.0^31 ? Int(x) : T(x)
+times!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) * Float64(p))
+function times!(b::Builder, T::Type, c, p)
+    p = floating!(b, T, p)
+    is_one(p) ? c : is_one(c) ? p :
+        p isa Number && p == -1 ? negative!(b, T, c) : c isa Number && c == -1 ? negative!(b, T, p) :
+        over_entries!(b, *, c, p)
+end
+plus!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) + Float64(p))
+plus!(b::Builder, T::Type, c, p) = over_entries!(b, +, c, p)
+over!(b::Builder, T::Type, c::Number, y::Number) = literal(T, T(c) / T(y))
+over!(b::Builder, T::Type, c, y) = over_entries!(b, /, c, floating!(b, T, y))
 
 # A function in an expression of the table: named there, a name of Base, or the
 # function itself.
 table_name(x::GlobalRef) = x
-table_name(x::Function) = GlobalRef(parentmodule(x), nameof(x))
+function table_name(x::Function)
+    mod, name = parentmodule(x), nameof(x)
+    isdefined(mod, name) && getglobal(mod, name) === x || refuse("the derivative `", x, "`, a function without a name")
+    GlobalRef(mod, name)
+end
 table_name(x::Symbol) = GlobalRef(Base, x)
 table_name(x) = refuse("the derivative `", x, "`")
 named(ref::GlobalRef) = getglobal(ref.mod, ref.name)
 
 "An expression over numbers, as the table of derivatives gives it, over entries."
-partial!(b::Builder, T::Type, x) = plain_number(T, x)
+partial!(b::Builder, T::Type, x) = floating!(b, T, x)
 function partial!(b::Builder, T::Type, ex::Expr)
     ex.head === :let && return partial!(b, T, ex.args[2])
     ex.head === :block && return partial!(b, T, only(a for a in ex.args if !(a isa LineNumberNode)))
@@ -69,7 +76,6 @@ end
 
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
 function scaled!(b::Builder, T::Type, c, p)
-    p = plain_number(T, p)
     p isa Number && iszero(p) && return nothing
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
@@ -80,9 +86,9 @@ function scaled!(b::Builder, T::Type, c, p)
         f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3]))
         # Two numbers in a row are one: `-0.5 * (2 * x)`.
         f === (*) && length(p.args) == 3 && c isa Number && p.args[2] isa Number &&
-            return scaled!(b, T, c * plain_number(T, p.args[2]), p.args[3])
+            return scaled!(b, T, times!(b, T, c, p.args[2]), p.args[3])
     end
-    times!(b, c, partial!(b, T, p))
+    times!(b, T, c, partial!(b, T, p))
 end
 
 "The cotangent `c` of the array `x` as an array."
@@ -95,7 +101,7 @@ end
 function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
-    sum_ = isempty(whole) ? nothing : foldl((a, c) -> plus!(b, a, c), whole)
+    sum_ = isempty(whole) ? nothing : foldl((a, c) -> plus!(b, eltype(b.types[x]), a, c), whole)
     entries = get(w.entries, x, nothing)
     entries === nothing && return sum_
     # One new array of the kind of `x`, then each entry's part added to it, in
@@ -160,7 +166,7 @@ function hand_entries!(w::Sweep, s::Statement, x, c)
     b = w.b
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         c = is_array(atom_type(b, c)) ? write!(b, sum, c) :
-            times!(b, c, write!(b, length, size_name(b, s.name)))
+            times!(b, eltype(b.types[x]), c, write!(b, length, size_name(b, s.name)))
     end
     give!(w, x, c)
 end
@@ -179,9 +185,10 @@ array_rule!(w::Sweep, ::typeof(with_one_size), s::Statement, c) = give!(w, s.arg
 function array_rule!(w::Sweep, ::typeof(dot), s::Statement, c)
     x, y = s.args
     all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || refuse("`dot` of anything but two vectors")
-    x === y && return give!(w, x, times!(w.b, times!(w.b, c, 2), x))
-    is_active(w.b, x) && give!(w, x, times!(w.b, c, y))
-    is_active(w.b, y) && give!(w, y, times!(w.b, c, x))
+    T = w.b.types[s.name]
+    x === y && return give!(w, x, times!(w.b, T, times!(w.b, T, c, 2), x))
+    is_active(w.b, x) && give!(w, x, times!(w.b, T, c, y))
+    is_active(w.b, y) && give!(w, y, times!(w.b, T, c, x))
 end
 
 function array_rule!(w::Sweep, ::typeof(*), s::Statement, c)

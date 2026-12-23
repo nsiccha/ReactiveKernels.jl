@@ -189,10 +189,11 @@ end
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
     types = Type[atom_type(b, a) for a in args]
-    if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
-        if f === (*) && length(args) > 2
-            return apply!(b, f, ref, Any[apply!(b, f, ref, args[1:end-1], false), args[end]], false)
-        elseif f === (*) && length(args) == 2 && all(is_array, types)
+    if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
+        first_ones = apply!(b, f, ref, args[1:end-1], dotted)
+        return apply!(b, f, ref, Any[first_ones, args[end]], dotted)
+    elseif !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
+        if f === (*) && length(args) == 2 && all(is_array, types)
             row = get(b.definitions, args[1], nothing)
             if row isa Statement && row.f in (adjoint, transpose) && all(T -> T <: AbstractVector,
                     (atom_type(b, only(row.args)), types[2]))

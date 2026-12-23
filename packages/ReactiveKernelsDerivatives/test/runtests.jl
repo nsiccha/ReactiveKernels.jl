@@ -201,6 +201,24 @@ end
 @kernel counts_as_data(q::Vector{Float64}, k::Vector{Int}) = begin
     lp = dot(k, q) + q[1]^2
 end
+@kernel minus_counts(q::Vector{Float64}, k) = begin
+    lp = -dot(k, q)
+end
+@kernel squared_counts(q::Vector{Float64}, k) = begin
+    lp = sum(k .* (k .* q))
+end
+@kernel counts_twice(q::Vector{Float64}, k) = begin
+    lp = dot(k, q) + sum(k .* q)
+end
+@kernel count_of_three(q::Vector{Float64}, k) = begin
+    lp = sum(q) * k * k
+end
+@kernel angle_to_count(q::Vector{Float64}, k) = begin
+    lp = atan(q[1], k)
+end
+@kernel large_constants(q::Vector{Float64}) = begin
+    lp = 1.0e9 * (1.0e9 * (1.0e9 * sum(q)))
+end
 @testset "found by review" begin
     slope(kernel, args...) = prepare(gradient_kernel(kernel; active = :q); want = :q_bar)(args...)
     @test slope(larger_than_its_input, [0.3], [0.5]) == [3.0]
@@ -218,6 +236,15 @@ end
         @test given == rec.y && given !== rec.y
     end
     @test slope(counts_as_data, [0.5, 1.0], [1, 2]) == [2.0, 2.0]
+    # Whole numbers wrap around when they get too large, and gradients must not.
+    of(kernel, K, args...) = prepare(gradient_kernel(kernel; active = :q, types = (; k = K)); want = :q_bar)(args...)
+    @test of(minus_counts, Vector{UInt64}, [0.5, 1.0], UInt64[3, 5]) == [-3.0, -5.0]
+    @test of(squared_counts, Vector{UInt8}, [0.5, 1.0], UInt8[20, 3]) == [400.0, 9.0]
+    @test of(squared_counts, Vector{Int32}, [0.5, 1.0], Int32[50_000, 3]) == [2.5e9, 9.0]
+    @test of(counts_twice, Vector{Int8}, [0.5, 1.0], Int8[100, 3]) == [200.0, 6.0]
+    @test of(count_of_three, Int32, [0.5, 1.0], Int32(50_000)) == [2.5e9, 2.5e9]
+    @test of(angle_to_count, Int32, [1.0], Int32(50_000)) ≈ [50_000 / (1 + 50_000.0^2)]
+    @test slope(large_constants, [0.5, 1.0]) ≈ [1e27, 1e27]
 end
 
 # As a sampler calls it: the gradient many times in a loop, for many chains.
