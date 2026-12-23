@@ -46,33 +46,6 @@ It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item
 
 `prepare` compiles the shader. That took 0.1 seconds for a shader of 500 lines and 0.3 seconds for one of 1,800, on an NVIDIA RTX 5060 Ti. Call it when the page opens, not when the reader first asks for a result.
 
-### Lists of different lengths
-
-An input can be a list of vectors, `Vector{Vector{Int}}` or `Vector{Vector{Float64}}`, and the vectors may have different lengths, also none at all. A kernel can make such a list too, and join it:
-
-```@example webgpu
-@kernel by_subject(x::Vector{Float64}, rows::Vector{Vector{Int}}) = begin
-    total::Vector{Float64} = [sum(x[r]) for r in rows]
-    parts::Vector{Vector{Float64}} = [x[r] ./ sum(x[r]) for r in rows]
-    joined::Vector{Float64} = reduce(vcat, parts)
-end
-
-wgsl_source(by_subject, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]];
-            want = (:total, :joined), shared = (:rows,)) isa WGSLSource
-```
-
-The page gives a list as an array of arrays. With `shared`, all items read the one list:
-
-```js
-runner.run({ items, inputs: { x, rows: [[1, 2, 4], [3]] }, sizes: { total: [2], joined: [4] } });
-```
-
-Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], [4, 3, 1]]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
-
-- **`sizes`:** give the sizes of the results when the lengths are not those of the example. All items have results of one size, and an item whose result has another size fails.
-- **`storage`:** longer lists than in the example can need more memory, and then `failures` is -1. Make the example as long as the longest list, or give `run` the numbers that one item may hold at a time: `storage: { Float64: 200, Int64: 50 }`.
-- **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
-
 ### A page with sliders
 
 A page that runs the same shader again sends only what has changed, and reads back only what it shows:
@@ -84,11 +57,13 @@ print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-sl
 - **`keep`** names the inputs that stay on the device. A run takes from there what it is not given. `runner.keep({ times })` replaces one of them, and an input given to `run` counts for that run only.
 - **`results`** names the results to read back. `failures` always comes. Reading is often the longest part of a run.
 - **`signal`** stops a run that a newer one replaces. It ends with an `AbortError` before its next portion.
-- **Portions:** a browser may stop a shader that computes for seconds, and the display stands still meanwhile. So a run measures how long its first items take and hands the rest over in portions of about 50 milliseconds. `milliseconds: 16` makes them shorter. The first portions can take longer, and so can one whose items cost much more than those before them. One item is never split: where one item takes longer than `milliseconds`, a portion can take up to twice as long as that item.
+- **Portions:** a browser may stop a shader that computes for seconds, and the display stands still meanwhile. So a run measures how long its first items take and hands the rest over in portions of about 50 milliseconds. `milliseconds: 16` makes them shorter. The first portions can take longer, and so can one whose items cost much more than those before them or in the last run. One item is never split, and a graphics card computes many at once: where one item alone takes more than half of `milliseconds`, a portion can take up to twice as long as that item.
 - **Memory:** the runner keeps its buffers for the next run. `await runner.release()` gives them back to the device, and the next run makes new ones.
 - **A lost device:** a browser can take the device away, for example when a laptop sleeps. `run` then throws an error with the name `DeviceLostError`. Request an adapter and a device again, and call `prepare` and `keep` as at the start.
 
 Several calls of `run` at once are safe: they take turns.
+
+[Populations and lists](webgpu-populations.md) shows items that draw random numbers for a whole population, and inputs of different lengths.
 
 ## Numbers have 32 bits
 
@@ -114,8 +89,10 @@ curve = prepare(concentration; want = :curve)(1.0, 0.1, 10.0, times)
 wgsl_source(steady, 1.0, 0.1, 10.0, times; shared = (:v, :times)) isa WGSLSource
 ```
 
-With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 10 ms on an NVIDIA RTX 5060 Ti. With the other inputs kept, a new dose took 3 ms until the area and the maximum of every curve were back. The same kernel as WebAssembly took 110 ms on four processor cores.
+With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 8 to 10 ms on an NVIDIA RTX 5060 Ti. With the other inputs kept, a new dose took 3 ms until the area and the maximum of every curve were back. The same kernel as WebAssembly took 110 ms on four processor cores.
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, a function chosen by a number, whole numbers of 8 or 16 bits, the product of two matrices, text, and gradients. Loops, branches, comprehensions, broadcasts, reductions and the product of a matrix and a vector translate.
+The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, text, and gradients.
+
+Loops, branches, comprehensions, broadcasts and reductions translate. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.

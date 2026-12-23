@@ -205,6 +205,7 @@ end
     gammas = random_gammas(folded, 0, 4, shape)
     picks = [random_index(folded, i, n) for i in 1:5]
     coin = random_bool(folded, 3)
+    either = random_uniform(ifelse(again, folded, key), 1) + (folded == key ? 1.0 : 0.0) + random_uniform(folded % UInt64, 2)
     chained = let k = key, state = (key, 0.0)
         for i in 1:n
             k = random_fold(k, i)
@@ -216,11 +217,25 @@ end
 @kernel wgsl_fold(key::Int) = begin
     y = random_fold(key, 1)
 end
+@kernel wgsl_unsigned(key::Int) = begin
+    y = random_uniform(key % UInt64, 0)
+end
 @kernel wgsl_fold_sum(key::Int) = begin
     y = random_uniform(random_fold(key, 1) + 1, 0)
 end
 @testset "wgsl_source: random draws" begin
-    want = (:uniform, :normals, :uniforms, :gammas, :picks, :coin, :chained)
+    want = (:uniform, :normals, :uniforms, :gammas, :picks, :coin, :chained, :either)
+    # The ends of the 32-bit words of a block, where rounding would reach 0, 1/2 or 1.
+    unit(high, low) = ReactiveKernels.ProceduresWGSL._unit32(high, low)
+    signed(high, low) = ReactiveKernels.ProceduresWGSL._signed_unit32(high, low)
+    for high in (0x00000000, 0x00000001, 0x000000ff, 0x00000100, 0x7fffffff, 0x80000000, 0xffffffff), low in (0x00000000, 0x00000fff, 0x00001000, 0xffffffff)
+        u = ReactiveKernels._random_unit((UInt64(high) << 32) | low)
+        @test unit(high, low) == Float32(u, RoundToZero) && 0 < unit(high, low) < 1
+        @test signed(high, low) == Float32(u < 0.5 ? u : u - 1.0, RoundToZero)
+    end
+    index(word, n) = ReactiveKernels.ProceduresWGSL._index32((word >> 32) % UInt32, word % UInt32, n % UInt32) % Int
+    @test all(index(w, n) == ReactiveKernels._random_index_candidate(w % Int64, n) for n in (1, 2, 3, 1000, 2^31 - 1)
+              for w in (UInt64(0), UInt64(1), UInt64(3), UInt64(615), UInt64(616), typemax(UInt64), 0x0000000100000000, 0x123456789abcdef0))
     source = wgsl_source(wgsl_draws, 1, 3, 2.5, true; want)
     @test occursin("Copyright (c) 2021: JuliaRandom", source.shader)
     # Keys and counters of either sign, up to the ends of 32 bits.
@@ -235,19 +250,9 @@ end
             @test isapprox(got[string(name)], expected; rtol = 1e-6, atol = 3e-7)
         end
         @test got["picks"] == reduce(vcat, getindex.(native, 5)) && got["coin"] == getindex.(native, 6)
-        # The ends of the 32-bit words of a block, where rounding would reach 0, 1/2 or 1.
-        unit(high, low) = ReactiveKernels.ProceduresWGSL._unit32(high, low)
-        signed(high, low) = ReactiveKernels.ProceduresWGSL._signed_unit32(high, low)
-        for high in (0x00000000, 0x00000001, 0x000000ff, 0x00000100, 0x7fffffff, 0x80000000, 0xffffffff), low in (0x00000000, 0x00000fff, 0x00001000, 0xffffffff)
-            u = ReactiveKernels._random_unit((UInt64(high) << 32) | low)
-            @test unit(high, low) == Float32(u, RoundToZero) && 0 < unit(high, low) < 1
-            @test signed(high, low) == Float32(u < 0.5 ? u : u - 1.0, RoundToZero)
-        end
-        index(word, n) = ReactiveKernels.ProceduresWGSL._index32((word >> 32) % UInt32, word % UInt32, n % UInt32) % Int
-        @test all(index(w, n) == ReactiveKernels._random_index_candidate(w % Int64, n) for n in (1, 2, 3, 1000, 2^31 - 1)
-                  for w in (UInt64(0), UInt64(1), UInt64(3), UInt64(615), UInt64(616), typemax(UInt64), 0x0000000100000000, 0x123456789abcdef0))
     end
     @test_throws "a key of 64 bits, which `random_fold` gives, in an array or a result" wgsl_source(wgsl_fold, 1)
+    @test_throws "a key of the type `UInt64`" wgsl_source(wgsl_unsigned, 1)
     @test_throws "a key of 64 bits, which `random_fold` gives, in `add_int`" wgsl_source(wgsl_fold_sum, 1)
 end
 
@@ -378,9 +383,15 @@ end
             did("portions of a slow kernel", "submits");
             const second = await one.run({ items: many, inputs: wide, results: ["top"] });
             did("and of its next run", "submits");
-            say("a slow kernel", [first, second].every((r) => r.top.every((x, i) => x === want.top[i % items])));
+            // A run of a few items says little about how long many take.
+            await one.run({ items: 40, inputs: { ...wide, ka: wide.ka.slice(0, 40), ke: wide.ke.slice(0, 40) }, results: ["top"] });
+            did("before", "none");
+            const third = await one.run({ items: many, inputs: wide, results: ["top"] });
+            did("and of one after a small run", "submits");
+            say("a slow kernel", [first, second, third].every((r) => r.top.every((x, i) => x === want.top[i % items])));
 
-            const stop = new AbortController(), old = error(() => runner.run({ items, inputs: { v: 10 }, milliseconds: 0, signal: stop.signal }));
+            // The first run with these `milliseconds`, which has a portion of 512 items and more.
+            const stop = new AbortController(), old = error(() => runner.run({ items, inputs: { v: 10 }, milliseconds: 0.001, signal: stop.signal }));
             const newer = runner.run({ items, inputs: { v: 20 } });
             const complete = async () => { const late = new AbortController(), r = runner.run({ ...long, inputs: { v: 10 }, signal: late.signal }); await undefined; late.abort(); return r; };
             stop.abort();
@@ -426,6 +437,7 @@ end
         # Two submissions a portion. With 64 items in each there would be 438.
         @test parse(Int, got["portions of a slow kernel"]) <= 24
         @test parse(Int, got["and of its next run"]) <= 12
+        @test parse(Int, got["and of one after a small run"]) <= 30
         @test got["stopped"] == got["stopped before"] == "AbortError"
         @test got["no such input"] == "Error: there is no input \"kb\""
         @test got["no such result"] == "Error: there is no result \"tops\": there are \"y\", \"top\""
@@ -532,6 +544,101 @@ end
     @test_throws "the input `r.b` is a `$(typeof([:a]))`" wgsl_source(wgsl_other_input, 1.0, (; a = 1.0, b = [:a]))
 end
 
+# Plates: one number per cell, one that reads another's result, a plate in a cell, a
+# table over two axes, records between two plates, and arrays that a cell makes.
+@kernel wgsl_plates(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    doubled = plate(eachindex(x)) do s
+        cell::Float64 = 2.0 * x[s]
+    end
+    shifted = plate(eachindex(x)) do s
+        moved::Float64 = doubled[s] + s
+    end
+    inner = plate(eachindex(x)) do s
+        rows = plate(1:size(m, 1)) do i
+            entry::Float64 = m[i, s] * x[s]
+        end
+        total::Float64 = sum(rows)
+    end
+    table = plate(x, reshape(x, 1, :)) do a, b
+        difference::Float64 = a - 2.0 * b
+    end
+    paired = plate(x) do v
+        (v - 1.0, v + 1.0)
+    end
+    product = plate(paired) do p
+        p[1] * p[2]
+    end
+    listed = plate(eachindex(x)) do s
+        made::Float64 = sum([v * x[s] for v in x])
+    end
+end
+@testset "wgsl_source: plates" begin
+    want = (:doubled, :shifted, :inner, :table, :product, :listed)
+    x, m = [0.3, 0.1, 0.2, 0.4], [1.0 2.0 3.0 4.0; 5.0 6.0 7.0 8.0]
+    source = wgsl_source(wgsl_plates, x, m; want)
+    kernel = prepare(wgsl_plates; want)
+    if rk_wgsl_available(source)
+        for n in (4, 3, 0)
+            given = [(scale .* x[1:n], m[:, 1:n] ./ scale) for scale in (1.0, -2.5)]
+            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(given)), m = reduce(vcat, vec.(last.(given)))), 2;
+                sizes = "{ x: [$n], m: [2, $n], doubled: [$n], shifted: [$n], inner: [$n], table: [$n, $n], product: [$n], listed: [$n] }")
+            @test all(iszero, got["failures"])
+            natives = [kernel(g...) for g in given]
+            for (k, name) in enumerate(want)
+                @test isapprox(get(got, string(name), Float64[]), reduce(vcat, (vec(w[k]) for w in natives)); rtol = 2e-6)
+            end
+        end
+    end
+end
+
+# Records and tuples per cell, that stand in the item's storage: of a comprehension and of
+# a plate, read by a scan at a place, the steps of a scan, one record in another, with
+# fields of different types, and as an input and a result of the shader.
+@traceable function wgsl_four(r)
+    a = exp(-r)
+    b = (1 - a) / 2
+    (a, b, 0.0, 1 - b)
+end
+@kernel wgsl_cells(x::Vector{Float64}, at::Vector{Int}, given::Vector{@NamedTuple{low::Float64, n::Int}}) = begin
+    cells::Vector{@NamedTuple{low::Float64, high::Float64}} = [(low = v - 1.0, high = v + 1.0) for v in x]
+    tops::Vector{Float64} = [c.high * c.low for c in cells]
+    table = plate(x) do v
+        wgsl_four(0.7 * v)
+    end
+    walk = scan(at; init = (0.0, 1.0)) do carry, i
+        p = table[i]
+        next = (p[1] * carry[1] + p[3] * carry[2] + 1.0, p[2] * carry[1] + p[4] * carry[2])
+        (next, (next[2], next[1] / 2.0))
+    end
+    ends = [w[1] - w[2] for w in walk]
+    mixed = [(at = k, big = v > 0.2, pair = (v, (half = v / 2, none = nothing))) for (k, v) in enumerate(x)]
+    sums = [c.big ? c.pair[1] + c.pair[2].half : 1.0 * c.at for c in mixed]
+    read = [g.low * g.n for g in given]
+end
+@testset "wgsl_source: records per cell" begin
+    want = (:cells, :tops, :walk, :ends, :sums, :read)
+    x, at, given = [0.3, 0.1, 0.2, 0.4], [1, 2, 4, 4, 1], [(low = 0.5, n = 2), (low = -1.5, n = 3)]
+    source = wgsl_source(wgsl_cells, x, at, given; want)
+    if rk_wgsl_available(source)
+        kernel = prepare(wgsl_cells; want)
+        items = [(x, at, given), (2 .* x, reverse(at), reverse(given))]
+        natives = [kernel(i...) for i in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, getindex.(items, 1)), at = reduce(vcat, getindex.(items, 2)),
+            given = (low = [g.low for i in items for g in i[3]], n = [g.n for i in items for g in i[3]])), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in ((2, "tops"), (4, "ends"), (5, "sums"), (6, "read"))
+            @test isapprox(got[name], reduce(vcat, getindex.(natives, k)); rtol = 2e-6)
+        end
+        @test isapprox(got["cells.low"], [c.low for w in natives for c in w[1]]; rtol = 2e-6)
+        @test isapprox(got["cells.high"], [c.high for w in natives for c in w[1]]; rtol = 2e-6)
+        @test isapprox(got["walk.0"], [c[1] for w in natives for c in w[3]]; rtol = 2e-6)
+        @test isapprox(got["walk.1"], [c[2] for w in natives for c in w[3]]; rtol = 2e-6)
+        # An index out of the table fails its own item.
+        got = rk_wgsl_evaluate(source, (; x = [x; x], at = [at; 1; 2; 5; 1; 1], given = (low = zeros(4), n = zeros(Int, 4))), 2)
+        @test iszero.(got["failures"]) == [true, false]
+    end
+end
+
 # The kernel and the JavaScript of the guide "WebGPU shaders".
 @kernel wgsl_concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))
@@ -582,4 +689,42 @@ end
     @test_throws WGSLEmissionError wgsl_source(wgsl_text, 1.0)
     @test_throws "the kernel takes 4 inputs" wgsl_source(wgsl_curve, 1.0, 0.1)
     @test_throws "has no input `speed`" wgsl_source(wgsl_curve, 1.0, 0.1, 10.0, [1.0]; shared = (:speed,))
+end
+
+# Everything that is refused, at once: steps that print stand between those that do not.
+@kernel wgsl_scaled(v::Vector{Float64}, k) = begin
+    made = [k * a for a in v]
+    top = maximum(made)
+end
+@kernel wgsl_mixed(x::Vector{Float64}, n::Int) = begin
+    text = length(string(x[1]))
+    names = Dict(k => v for (k, v) in enumerate(x))
+    top = wgsl_scaled(2.0 .* x, 2.0)
+    records = [(at = k, value = 2.0 * v, none = nothing) for (k, v) in enumerate(x)]
+    span = 1:n
+    half = plate(eachindex(x)) do s
+        cell::Float64 = x[s] / 2 + length(span)
+    end
+    named = plate(eachindex(x)) do s
+        other::Float64 = x[s] * names[s]
+    end
+    chosen = (sin, cos)[n](x[1])
+    total = sum(named) + top + text + sum(r -> r.value, records) + sum(half) + chosen
+end
+@testset "wgsl_refusals: every refused step of a kernel" begin
+    x = [0.3, 0.1, 0.2]
+    refused = wgsl_refusals(wgsl_mixed, x, 2)
+    # `named` gets the refused `names`, and is tried nevertheless.
+    @test [r.step for r in refused] == ["text", "names", "named"]
+    @test refused.steps > length(refused)
+    @test occursin("Dict{Int64, Float64}", refused[2].message)
+    @test occursin("its input `names`", refused[3].message)
+    @test refused[3].line isa LineNumberNode && occursin("x[s] * names[s]", refused[3].source)
+    @test !any(r -> occursin("could not be translated", r.message), refused)
+    text = sprint(show, MIME"text/plain"(), refused)
+    @test occursin("3 refused", text) && all(r -> occursin(r.message, text), refused)
+    # Only the part that is asked for counts, and what prints is not listed.
+    @test isempty(wgsl_refusals(wgsl_mixed, x, 2; want = (:records, :half, :top)))
+    @test isempty(wgsl_refusals(wgsl_cells, x, [1, 2], [(low = 0.5, n = 2)]))
+    @test_throws "the kernel takes 2 inputs" wgsl_refusals(wgsl_mixed, x)
 end

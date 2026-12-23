@@ -56,6 +56,27 @@ end
     pairs_of = sum(first, [(x, 2x) for x in xs])
     small = sum([Int32(2) for x in xs])
 end
+# Kernels that call one with comprehensions, whose code has names of its own: other
+# names than the caller's, the same ones in another order, and called twice.
+@kernel reads_at(steps::Vector{Float64}, k::Float64) = begin
+    lengths = [2.0 * s for s in steps]
+    reads = [exp(-k * l) for l in lengths]
+    return reads
+end
+@kernel steps_down(p::Float64, q::Float64) = begin
+    out = [p - q * i for i in 1:3]
+    return out
+end
+@kernel calls_reads(x::Vector{Float64}, rate::Float64) = begin
+    out = reads_at(x, rate) .* 1.5
+end
+@kernel calls_swapped(q::Float64, p::Float64) = begin
+    out = steps_down(q, p) .* 1.0
+end
+@kernel calls_twice(k::Float64, steps::Vector{Float64}) = begin
+    once = reads_at(steps, k)
+    out = once .+ reads_at(once, 2.0 * k)
+end
 # A division by an exponential is rewritten to a call that takes the exponential
 # as an argument.
 @kernel log_scale(x::Vector{Float64}, s::Float64) = begin
@@ -129,6 +150,43 @@ end
     check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], [1 2 3; 4 5 6], [0.5, 1.0, 2.0]))
 end
 
+# Arrays that plates and scans fill, and arrays of records: numbers, tuples and records
+# in records, one array per field in a slot's storage.
+@kernel filled(x::Vector{Float64}, at::Vector{Int}) = begin
+    cells = plate(eachindex(x)) do s
+        cell::Float64 = 2.0 * x[s]
+    end
+    table = plate(x, reshape(x, 1, :)) do a, b
+        difference::Float64 = a - 2.0 * b
+    end
+    records = plate(eachindex(x)) do s
+        r = (low = x[s] - 1.0, more = (s, x[s] > 0.2, nothing), pair = (x[s], cells[s]))
+    end
+    walk = scan(at; init = (0.0, 1.0)) do carry, i
+        next = (carry[1] + records[i].pair[2], carry[2] * records[i].low)
+        (next, (next[2],))
+    end
+    lows::Vector{Float64} = [r.more[2] ? r.low : 1.0 * r.more[1] for r in records]
+    ends = [w[1] for w in walk]
+    total = sum(r -> r.pair[1], records)
+end
+@testset "arrays that plates and scans fill, and records in them" begin
+    want = (:cells, :table, :lows, :ends, :total)
+    p = Procedure(:filled; inputs = [:x => V, :at => Vector{Int}], outputs = want,
+        body = [Call(want, KernelCallee(filled; want), (:x, :at))])
+    check(p, 3, ([0.3 0.1 0.2; 0.5 0.25 -1.0], [1 2 2; 2 2 1; 1 1 1]))
+    # An array of records that the method returns.
+    returned = Procedure(:returned; inputs = [:x => V, :at => Vector{Int}], outputs = (:records,),
+        body = [Call(:records, KernelCallee(filled; want = :records), (:x, :at))])
+    # More cells than the storage has room for at first: the plate must not write past it.
+    x = collect(range(-1.0, 1.0; length = 1000))
+    for (q, inputs) in ((p, (x[1:40], [3, 40, 7])), (returned, (x, [1])), (returned, (Float64[], Int[])))
+        alone, native = prepare_nonallocating(q), interpret(q, inputs...)
+        @test isequal(alone(inputs...), native)
+        @test bytes_of(alone, inputs) == 0
+    end
+end
+
 @testset "comprehensions" begin
     want = (:y, :table, :whole, :nested, :total)
     p = Procedure(:listed; inputs = [:a => Float64, :xs => V], outputs = want,
@@ -144,6 +202,20 @@ end
     results = map(x -> destination(x, 3), values(interpret(p, a[1], xs[:, 1])))
     launch!(KernelAbstractions.CPU(), m, numbers, results, (a, xs))
     @test all(iszero, numbers) && results[5] ≈ [interpret(p, a[s], xs[:, s]).total for s in 1:3]
+end
+
+@testset "a kernel with comprehensions, called by a kernel" begin
+    x = [1.0 2.0; 0.5 1.5]
+    for (kernel, inputs, types) in ((calls_reads, (x, [0.3, 0.7]), (V, Float64)),
+                                    (calls_swapped, ([10.0, 4.0], [1.0, 0.5]), (Float64, Float64)),
+                                    (calls_twice, ([0.3, 0.7], x), (Float64, V)))
+        p = Procedure(:outer; inputs = [:a => types[1], :b => types[2]], outputs = :out,
+            body = [Call(:out, KernelCallee(kernel; want = :out), (:a, :b))])
+        check(p, 2, inputs)
+        first_item = map(i -> i isa Matrix ? i[:, 1] : i[1], inputs)
+        @test only(values_of(interpret(p, first_item...))) ≈ prepare(kernel; want = :out)(first_item...)
+        @test occursin("fn ", string(wgsl_source(kernel, first_item...; want = :out)))
+    end
 end
 
 @testset "comprehensions over pairs, and those the arena leaves to Julia" begin

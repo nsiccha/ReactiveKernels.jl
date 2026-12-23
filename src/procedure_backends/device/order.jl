@@ -62,23 +62,23 @@ struct LessAt{O<:Base.Order.Ordering,A}
 end
 @inline (l::LessAt)(i, j) = Base.Order.lt(l.order, _read(l.entries, i), _read(l.entries, j))
 
+# `alg` and `scratch` choose how Julia sorts, not what comes out.
 @inline function Base.sort(a::DeviceVector{T}; lt = isless, by = identity, rev::Union{Bool,Nothing} = nothing,
-                           order::Base.Order.Ordering = Base.Order.Forward) where {T}
+                           order::Base.Order.Ordering = Base.Order.Forward, alg = nothing, scratch = nothing) where {T}
     out = allocate(_arena(a), T, size(a))
     status(out.arena) == 0 ? _sorted!(out, a, Less(Base.Order.ord(lt, by, rev, order))) : out
 end
 @inline Base.sort!(a::ArenaArray{T,1}; lt = isless, by = identity, rev::Union{Bool,Nothing} = nothing,
-                   order::Base.Order.Ordering = Base.Order.Forward) where {T} =
+                   order::Base.Order.Ordering = Base.Order.Forward, alg = nothing, scratch = nothing) where {T} =
     _sorted!(a, a, Less(Base.Order.ord(lt, by, rev, order)))
 @inline function Base.sortperm(a::DeviceVector; lt = isless, by = identity, rev::Union{Bool,Nothing} = nothing,
-                               order::Base.Order.Ordering = Base.Order.Forward)
+                               order::Base.Order.Ordering = Base.Order.Forward, alg = nothing, scratch = nothing)
     out = allocate(_arena(a), Int, size(a))
     status(out.arena) == 0 ? _sorted!(out, 1:length(a), LessAt(Base.Order.ord(lt, by, rev, order), a)) : out
 end
 
 # `median` and `quantile` of Statistics, whose extension gives them their names. What
 # Julia throws for is the slot's status here.
-const _Numbers = Union{DeviceVector{<:Real}, DeviceArray{<:Real,2}}
 @inline _median(a::DeviceArray{<:Real,2}) = _median(vec(a))
 @inline function _median(a::DeviceVector{T}) where {T}
     s, n = sort(a), length(a)
@@ -89,16 +89,24 @@ const _Numbers = Union{DeviceVector{<:Real}, DeviceArray{<:Real,2}}
     middle = isodd(n) ? _read(s, h) / 1 : _read(s, h) / 2 + _read(s, h + 1) / 2
     isnan(_read(s, n)) ? oftype(middle, NaN) : middle
 end
-@inline _quantile(a::DeviceArray{<:Real,2}, p, alpha, beta, sorted::Bool) = _quantile(vec(a), p, alpha, beta, sorted)
-@inline _quantile(a::DeviceVector, p, alpha, beta, sorted::Bool) =
-    sorted ? _at_quantiles(a, p, alpha, beta) : _at_quantiles(sort(a), p, alpha, beta)
+@inline function _quantile(a::DeviceVector, p, alpha, beta, sorted::Bool)
+    s, n = sorted ? a : sort(a), length(a)
+    # Sorted here, a NaN stands last. The author's order need not have it there.
+    status(_arena(a)) == 0 && n > 0 && (sorted ? _has_nan(s) : isnan(_read(s, n))) && fail!(_arena(a), UNORDERED)
+    _at_quantiles(s, p, alpha, beta)
+end
+@inline function _has_nan(s)
+    for i in 1:length(s)
+        isnan(_read(s, i)) && return true
+    end
+    false
+end
 @inline function _at_quantiles(s, p::Real, alpha, beta)
     arena, n = _arena(s), length(s)
     n == 0 && fail!(arena, EMPTY)
     (0 <= p <= 1) & (0 <= alpha <= 1) & (0 <= beta <= 1) || fail!(arena, OUT_OF_RANGE)
     P, near = _quantile_types(eltype(s), typeof(p))
     status(arena) == 0 || return zero(Base.promote_op(_quantile_between, typeof(s), typeof(p), typeof(alpha), typeof(beta), Type{P}, typeof(near)))
-    isnan(_read(s, n)) && fail!(arena, UNORDERED)
     _quantile_between(s, p, alpha, beta, P, near)
 end
 @inline _at_quantiles(s, p::Tuple, alpha, beta) = _entries((_, q) -> _at_quantiles(s, q, alpha, beta), nothing, p)

@@ -50,6 +50,17 @@ struct Port
     shared::Bool
 end
 function _region_value!(u::Uniforms, ports, key, @nospecialize(T), rank, region, shared)
+    if ProceduresDevice._is_record(T)
+        # One array per field, by the field's name or place.
+        fields = [Base.issingletontype(fieldtype(T, k)) ? (ProceduresDevice.SameEntries{fieldtype(T, k)}, Known(ProceduresDevice.SameEntries{fieldtype(T, k)}())) :
+            _region_value!(u, ports, string(key, ".", k), fieldtype(T, k), rank, region, shared) for k in fieldnames(T)]
+        sized = findfirst(f -> last(f) isa Parts, fields)
+        sized === nothing && _refuse("`", key, "` holds entries of the type `", T, "`, which have no number in them")
+        P, n = Tuple{first.(fields)...}, rank + !shared
+        dims = _first_dims(last(fields[sized]))
+        A = GPURecords{T,n,P}
+        return A, Parts(A, Any[Parts(P, Any[last.(fields)...]), dims])
+    end
     class = _scalar(T) === :bool ? :i32 : _scalar(T)
     class in (:f32, :i32) || _refuse("`", key, "` holds entries of the type `", T, "`; those of an input, a result or the storage of an item are ",
         "`Float64`, `Float32`, `Int64`, `Int32` or `Bool`")
@@ -60,6 +71,8 @@ function _region_value!(u::Uniforms, ports, key, @nospecialize(T), rank, region,
     A = GPUArray{T,length(dims),region}
     A, Parts(A, Any[_uniform!(u, string(name, "_at"), :i32, "at", key, region), Parts(NTuple{length(dims),Int}, dims)])
 end
+# The size of an array, which the shader's names have: the last part of its value.
+_first_dims(a::Parts) = last(a.parts)
 function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
     if T <: Union{Tuple,NamedTuple}
         parts = [_port!(u, ports, string(key, ".", k), fieldtype(T, k), region, shared) for k in fieldnames(T)]
@@ -117,26 +130,12 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     foreach((n, x) -> _check_input(string(n), typeof(x), n in shared), names, inputs)
     storage === nothing && (storage = ProceduresDevice.storage_needed(p, inputs...; externals))
     types = Dict{Symbol,Any}(v.name => v.type for v in p.variables)
-    u = Uniforms()
+    u, ports = Uniforms(), Port[]
     _uniform!(u, "items", :i32, "items")
-    ports, stores = Port[], String[]
-    buffers = map(ProceduresDevice.storage_types(p)) do T
-        A = GPUArray{T,1,:storage}
-        class = _scalar(T) === :bool ? :i32 : _scalar(T)
-        class in (:f32, :i32) || _refuse("an array of `", T, "`")
-        entries = Dict{Type,Int}(storage)[T]
-        push!(stores, string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries, " }"))
-        A, Parts(A, Any[_uniform!(u, string("storage_", T, "_at"), :i32, "storage_at", T),
-            Parts(Tuple{Int}, Any[_uniform!(u, string("storage_", T, "_size"), :i32, "storage_size", T)])])
-    end
+    buffers, stores = _storage_values(p, u, storage)
     given = [_port!(u, ports, string(n), typeof(x), :inputs, n in shared) for (n, x) in zip(names, inputs)]
     made = [_port!(u, ports, string(n), types[n], :results, false) for n in p.outputs]
-    together(parts) = (P = Tuple{first.(parts)...}; (P, Parts(P, Any[last.(parts)...])))
-    callees = ProceduresDevice.device_callees(p; externals)
-    f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
-    arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
-        (Int, Symbol("u.items")), together(made), together(given)]
-    code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before)
+    code = _item_code(p, u, buffers, given, made, externals)
     simplify!(code)
     # Such a shader would only give failures.
     any(b -> any(_stores_result, b.code), code.blocks) || _refuse("`", p.name, "` never gets to its results: as Julia's compiler sees it, a step ",
@@ -146,6 +145,30 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
 end
 
 _stores_result(s) = s.target === nothing && s.value.args[1] === :store && first(s.value.args[2]) === :results
+
+# The storage of all items as the shader sees it, and what the JavaScript has to know of it.
+function _storage_values(p, u, storage)
+    stores = String[]
+    buffers = map(ProceduresDevice.storage_types(p)) do T
+        A = GPUArray{T,1,:storage}
+        class = _scalar(T) === :bool ? :i32 : _scalar(T)
+        class in (:f32, :i32) || _refuse("an array of `", T, "`")
+        entries = Dict{Type,Int}(storage)[T]
+        push!(stores, string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries, " }"))
+        A, Parts(A, Any[_uniform!(u, string("storage_", T, "_at"), :i32, "storage_at", T),
+            Parts(Tuple{Int}, Any[_uniform!(u, string("storage_", T, "_size"), :i32, "storage_size", T)])])
+    end
+    buffers, stores
+end
+# The code of one item. Each of `buffers`, `given` and `made` is a type and a value.
+function _item_code(p, u, buffers, given, made, externals)
+    together(parts) = (P = Tuple{first.(parts)...}; (P, Parts(P, Any[last.(parts)...])))
+    callees = ProceduresDevice.device_callees(p; externals)
+    f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
+    arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
+        (Int, Symbol("u.items")), together(made), together(given)]
+    item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before)
+end
 
 # The results of the example, by name: the sizes of those that are arrays.
 function _results(p, inputs, externals)
@@ -211,7 +234,9 @@ function _shader(p, body, u, ports, counters, group)
 end
 function _layout(p, u, ports, stores, examples)
     sizes, lists = String[], String[]
-    note(key, x) = x isa _ListOfVectors ? push!(lists, _list_layout(ports, key, x)) : x isa AbstractArray ? push!(sizes, string(repr(key), ": [", join(size(x), ", "), "]")) :
+    note(key, x) = x isa _ListOfVectors ? push!(lists, _list_layout(ports, key, x)) :
+        x isa AbstractArray && ProceduresDevice._is_record(eltype(x)) ? foreach(k -> note(string(key, ".", k), map(r -> getfield(r, k), x)), filter(k -> !Base.issingletontype(fieldtype(eltype(x), k)), collect(Any, fieldnames(eltype(x))))) :
+        x isa AbstractArray ? push!(sizes, string(repr(key), ": [", join(size(x), ", "), "]")) :
         x isa Union{Tuple,NamedTuple} ? foreach(k -> note(string(key, ".", k), x[k]), keys(x)) : nothing
     foreach(((n, x),) -> note(string(n), x), examples)
     port(q) = string("{ key: ", repr(q.key), ", region: ", repr(string(q.region)), ", type: ", repr(string(q.class)),
@@ -357,9 +382,9 @@ async function run(runner, work) {
   const out = { failures: new Int32Array(items) };
   const results = asked.map((p) => [p, new ARRAYS[p.type](length[p.id] * items)]);
   // The first items show how long they take, unless a run like this one has shown it.
-  if (runner.pace.like !== like) runner.pace = { like, wish: FIRST, known: 0, since: 0 };
-  else begin(runner.pace, items);
-  const { pace } = runner;
+  if (runner.pace.like !== like) runner.pace = { like, start: FIRST, once: 0 };
+  const { pace } = runner, portions = [];
+  Object.assign(pace, { wish: pace.start, last: undefined, other: undefined, since: 0 });
   let reading;
   try {
     // Two buffers to read from take turns, and the larger one comes first.
@@ -371,6 +396,7 @@ async function run(runner, work) {
       // The time without that for new buffers, and at least a quarter of the whole.
       const end = performance.now(), took = Math.max(end - (await begun), (end - start) / 4, 0.5);
       learn(pace, now, took, milliseconds, now < wish);
+      portions.push(pace.last);
       // The results of a portion are read while the next one runs.
       await check(runner, now, reading);
       reading = read;
@@ -378,6 +404,7 @@ async function run(runner, work) {
     }
     await check(runner, items, reading);
   } finally {
+    if (portions.length > 0) begin(pace, portions, milliseconds);
     await reading;
   }
   for (const [p, array] of results) place(out, p.key, array);
@@ -386,42 +413,68 @@ async function run(runner, work) {
 
 // How many items a portion has. It may not take so long that the browser stops it,
 // or that the display stands still. `wish` is the size of the next portion, `last`
-// and `other` are two portions of clearly different sizes with their times, `since`
-// counts the portions since then, and `known` is the largest one that went well.
+// and `other` are the last two of clearly different sizes with their times, and
+// `since` counts the portions since then.
+const apart = (a, b) => a && b && Math.max(a.now, b.now) >= 1.5 * Math.min(a.now, b.now);
 function learn(pace, now, took, milliseconds, short) {
-  const apart = (p) => p && Math.max(p.now, now) >= 1.5 * Math.min(p.now, now);
-  if (apart(pace.last)) [pace.other, pace.since] = [pace.last, 0];
-  pace.last = { now, took };
+  const last = { now, took };
+  if (apart(pace.last, last)) [pace.other, pace.since] = [pace.last, 0];
+  pace.last = last;
   pace.since += 1;
-  // What was true of other items may have changed: look again after 8, 16, 32, … .
-  const again = pace.since >= 8 && Number.isInteger(Math.log2(pace.since));
-  const { wish, flat = false } = following(pace.last, !again && apart(pace.other) ? pace.other : undefined, milliseconds);
-  const well = took <= milliseconds;
-  pace.known = well || flat ? Math.max(pace.known, now) : pace.known < now ? pace.known : 0;
-  pace.flat = flat;
-  // A portion that was shorter than wished, because no more items were left or
-  // fitted, says nothing against the wish if it went well.
-  pace.wish = short && well ? Math.max(pace.wish, wish) : wish;
+  // What was true of other items may have changed: look again after eight portions.
+  const next = following(last, apart(pace.other, last) ? pace.other : undefined, pace.since >= 8, milliseconds);
+  // A portion shorter than wished, because no more items were left or fitted, says
+  // little against the wish if it went well.
+  pace.wish = short && took <= milliseconds ? Math.max(next, Math.min(pace.wish, 5 * milliseconds / took * now)) : next;
 }
-function following(last, other, milliseconds) {
+function following(last, other, again, milliseconds) {
   // `k` times the items take at most `k` times as long, if they are alike.
   const safe = Math.min(milliseconds / last.took, 8) * last.now;
-  if (last.took < milliseconds / 2) return { wish: safe };
-  // Where one item alone takes that long, few items take as long as many, and small
-  // portions only waste time. A portion of another size shows whether it is so.
-  if (!other) return { wish: last.now > GROUP ? Math.min(safe, last.now / 2) : 2 * last.took <= LONGEST ? 2 * last.now : last.now };
-  const [few, many] = last.now < other.now ? [last, other] : [other, last];
-  const each = Math.max(0, (many.took - few.took) / (many.now - few.now)), once = many.took - each * many.now;
-  if (2 * once <= few.took || many.took < 0.7 * few.took) return { wish: safe };
-  // Then a portion may take twice as long as one item. The items of the two may differ,
-  // so the next one has at most twice as many as the last.
-  const limit = Math.max(milliseconds, Math.min(2 * once, LONGEST));
-  return { wish: Math.min(2 * last.now, limit > once ? (limit - once) / each : many.now), flat: true };
+  if (last.took < milliseconds / 2) return safe;
+  // Where one item alone takes that long, few items take as long as many, up to as many
+  // as the device computes at once, and smaller portions only waste time. A portion of
+  // another size shows whether it is so, unless its items were of another kind.
+  const { few, many, each, once } = other ? parts(last, other) : {}, alike = other && many.took >= 0.7 * few.took;
+  if (!alike || again) {
+    if (last.now > GROUP) return Math.min(safe, last.now / 2);
+    if (!alike || 2 * last.took <= LONGEST) return 2 * last.now;
+  }
+  if (2 * once <= few.took) return safe;
+  // The items of the two may differ, so the next one has at most twice as many as the last.
+  return Math.min(2 * last.now, (longest(once, milliseconds) - once) / each);
 }
-// A later run can take longer than those before it, for other inputs. It starts with a
-// size that went well if all its items fit, or if fewer would take as long.
-function begin(pace, items) {
-  pace.wish = pace.flat || pace.known >= items ? Math.ceil(pace.known / GROUP) * GROUP : pace.wish / 5;
+// The time that two portions share, however many items they have, and that of each item.
+function parts(a, b) {
+  const [few, many] = a.now < b.now ? [a, b] : [b, a], each = Math.max(0, (many.took - few.took) / (many.now - few.now));
+  return { few, many, each, once: Math.max(0, many.took - each * many.now) };
+}
+// How long a portion may take where one item alone takes `once`.
+const longest = (once, milliseconds) => Math.max(milliseconds, Math.min(2 * once, LONGEST), 1.1 * once);
+// The next run like this one starts with as many items as the first portions of this
+// one show to be right: together they take at most as long as each did, less what they
+// share. That holds for as many items as the device computes at once, so the start is
+// no larger than one of these portions, or than two if the whole run was short. A
+// portion that took less than what they share has items of another kind.
+function begin(pace, portions, milliseconds) {
+  const [{ now, took: first }] = portions, before = longest(pace.once, milliseconds);
+  // A run of a few items that took as long as expected says nothing about many.
+  if (portions.length === 1 && now < pace.start && first <= 1.5 * (pace.once + (before - pace.once) * now / pace.start)) return;
+  const shared = portions.slice(1).flatMap((p, k) => apart(portions[k], p) ? [parts(portions[k], p).once] : []).sort((a, b) => a - b);
+  if (shared.length > 0) pace.once = shared[Math.floor(shared.length / 2)];
+  const limit = longest(pace.once, milliseconds);
+  let items = 0, took = 0, largest = { now: 0, took: 0 };
+  for (const p of portions) {
+    const other = p.took < 0.7 * pace.once, more = items ? Math.max(0, p.took - pace.once) : p.took;
+    if (other || took + more > limit) {
+      const part = other ? 0 : p.now * (limit - took) / more;
+      pace.start = Math.min(items + part, Math.max(largest.now, part));
+      return;
+    }
+    items += p.now;
+    took += more;
+    if (p.now > largest.now) largest = p;
+  }
+  pace.start = Math.min(items * Math.min(limit / took, 8), 2 * largest.took <= Math.max(LONGEST, milliseconds) ? 2 * largest.now : largest.now);
 }
 
 // Throws when a run must not start or go on. One that is complete counts.

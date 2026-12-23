@@ -379,7 +379,7 @@ struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N}
 end
 
 # The element types that ordinary code over a procedure's values makes arrays of.
-_eltypes(@nospecialize(T)) = T <: Array ? (eltype(T) <: Array ? _eltypes(eltype(T)) : Any[eltype(T)]) : T <: Number ? Any[T] :
+_eltypes(@nospecialize(T)) = T <: Array ? (eltype(T) <: Array ? _eltypes(eltype(T)) : _number_types(eltype(T))) : T <: Number ? Any[T] :
     T <: Union{Tuple,NamedTuple} ? reduce(vcat, map(_eltypes, fieldtypes(T)); init = Any[]) : Any[]
 storage_types(p::Procedure) = (unique(Any[reduce(vcat, (_eltypes(v.type) for v in p.variables); init = Any[]); Int; Bool])...,)
 

@@ -16,7 +16,7 @@ using ..ProceduresDevice: Arena
 import ..Random123
 import ..random_fold, ..random_uniform, .._random_signed_uniform, .._random_index_candidate
 
-export WGSLEmissionError, WGSLSource, wgsl_source
+export WGSLEmissionError, WGSLSource, wgsl_source, WGSLRefusal, WGSLRefusals, wgsl_refusals
 
 include("storage.jl")
 include("words.jl")
@@ -26,5 +26,6 @@ include("structure.jl")
 include("print.jl")
 include("source.jl")
 include("lists.jl")
+include("refusals.jl")
 
 end
