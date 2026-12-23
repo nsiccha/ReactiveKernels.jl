@@ -2893,6 +2893,7 @@ struct _Definitions
     joins::Vector{_Joined}
 end
 _Definitions() = _Definitions(Set{ValueId}(), Dict{ValueId,ValueId}(), _Joined[])
+Base.copy(d::_Definitions) = _Definitions(copy(d.assigned), copy(d.links), copy(d.joins))
 
 mutable struct Graph
     values::Dict{ValueId,Value}          # id => Value

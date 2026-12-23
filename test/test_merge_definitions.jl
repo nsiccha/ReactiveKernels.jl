@@ -258,4 +258,21 @@ end
     @test_throws Exception value(merged, :z, 3.5)
     @test value(merged, :y, 3.5) == 7.0
 end
+
+# An object keeps one assembled kernel and hands out copies of its graph; a copy
+# keeps the record of what each statement assigned.
+@testset "a kernel taken from an object" begin
+    @kernel object(x::Float64) = begin
+        y::Float64 = exp(x)
+        scaled(a::Float64)::Float64 = a * y
+    end
+    for _ in 1:2    # built, then taken from the kept one
+        taken = extract(object; want = :y)
+        @test occursin("`y` is `exp(x)` in the first kernel and `1 + x` in the second",
+                       message(() -> merge(taken, linear)))
+        @test value(merge(taken, linear; replace = :y), :y, 0.5) == 1.5
+        @test value(taken, :y, 0.5) == exp(0.5)
+    end
+end
+
 end
