@@ -166,7 +166,7 @@ function _pr_index_run_schedule(reverse, runs, prepared, shadow, params, batched
                      Expr(:for, :($linear = $lo:$hi), cell))
         initial = Any[:($(cached[op]) = $(GlobalRef(Base.Broadcast, :_broadcast_getindex))(
             $op, Base.CartesianIndex($lo))) for op in spec.operands]
-        append!(initial, [:($(sums[shadow[p]]) = 0.0) for p in affected])
+        append!(initial, Any[:($(sums[shadow[p]]) = 0.0) for p in affected])
         final = Any[:($(GlobalRef(@__MODULE__, :_pr_shadow_add!))(
             $(shadow[p]), $lo, $(sums[shadow[p]]))) for p in affected]
         runbody = quote

@@ -251,16 +251,20 @@ end
 
 function _pr_expand_group_reads(ast, positions)
     params = ast.args[1].args::Vector{Any}
-    shifts = Dict(params[i] => gensym(:broadcast_shift) for i in positions)
-    scales = Dict(params[i] => gensym(:broadcast_scale) for i in positions)
-    original_types = Dict(params[i] => gensym(:broadcast_type) for i in positions)
+    shifts, scales, original_types = Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}()
+    for i in positions
+        param = params[i::Int]::Symbol
+        shifts[param] = gensym(:broadcast_shift)
+        scales[param] = gensym(:broadcast_scale)
+        original_types[param] = gensym(:broadcast_type)
+    end
     function expand(ex)
         ex isa Symbol && haskey(shifts, ex) && _pr_fail(
             "a group broadcast has a use other than a scalar index")
         ex isa Expr && ex.head !== :quote || return ex
         if Meta.isexpr(ex, :call, 2) &&
                 ex.args[1] in (typeof, GlobalRef(Base, :typeof), GlobalRef(Core, :typeof)) &&
-                haskey(original_types, ex.args[2])
+                _symbol_haskey(original_types, ex.args[2])
             return Expr(:call, GlobalRef(@__MODULE__, :_pr_broadcast_type), original_types[ex.args[2]])
         end
         if ex.head === :block
@@ -269,7 +273,7 @@ function _pr_expand_group_reads(ast, positions)
                 if Meta.isexpr(stmt, :(=), 2) && Meta.isexpr(stmt.args[2], :ref, 2)
                     rhs = stmt.args[2]
                     parent, index = rhs.args
-                    if haskey(shifts, parent) && index isa Symbol
+                    if _symbol_haskey(shifts, parent) && index isa Symbol
                         entry = gensym(:group_entry)
                         scaled = gensym(:group_scaled)
                         push!(stmts, :($entry = $parent[$index]),
@@ -282,13 +286,16 @@ function _pr_expand_group_reads(ast, positions)
             end
             return Expr(:block, stmts...)
         end
-        Expr(ex.head, map(expand, ex.args)...)
+        Expr(ex.head, Any[expand(arg) for arg in ex.args]...)
     end
-    scalars = Symbol[shifts[params[i]] for i in positions]
+    scalars, types = Symbol[], Symbol[]
     for i in positions
-        push!(scalars, scales[params[i]])
+        push!(scalars, shifts[params[i::Int]::Symbol])
+        push!(types, original_types[params[i::Int]::Symbol])
     end
-    types = [original_types[params[i]] for i in positions]
+    for i in positions
+        push!(scalars, scales[params[i::Int]::Symbol])
+    end
     Expr(:function, Expr(:tuple, params..., types..., scalars...), expand(ast.args[2])), scalars
 end
 

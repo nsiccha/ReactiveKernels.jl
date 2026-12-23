@@ -13666,8 +13666,11 @@ _selects(selection::_NonallocatingSelection, p::Plan) = selection.select(p)::Boo
 function _prepare_selected_nonallocating(selection::_NonallocatingSelection, plan::Plan,
                                          @nospecialize(exemplars), @nospecialize(passes))
     task_local_storage(_PARTIAL_EXEMPLARS, nothing) do
-        _bound_prepare_nonallocating(selection.vectorizations, plan,
-                                     something(exemplars, ()); passes)
+        # Dispatched at run time: the MutatingFunctions extension replaces this
+        # hook, which would otherwise drop every caller up to the binding entry
+        # from the image.
+        Base.inferencebarrier(_bound_prepare_nonallocating)(
+            selection.vectorizations, plan, something(exemplars, ()); passes)
     end
 end
 

@@ -3295,10 +3295,12 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 reverse_v = reverse
                 eager = false
                 if st.scalar === nothing
-                    reverse_e, st.scalar = _pr_row_stores(reverse, linear)
+                    reverse_e, scalar = _pr_row_stores(reverse, linear)
+                    st.scalar = scalar::Union{Nothing,String,Bool}
                     reverse_e = Any[_pr_eager_branches(ex, st) for ex in reverse_e]
                     st.scalar === nothing &&
-                        (st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse_e...), st))
+                        (st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse_e...),
+                                                     st)::Union{Nothing,String,Bool})
                     eager = st.scalar === nothing
                     eager && (reverse_v = reverse_e)
                 end
