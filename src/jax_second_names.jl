@@ -1493,15 +1493,18 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
                 (inside || another) && !isequal(get(ways, other, nothing), _jax_link_key(l)) || continue
                 inside && push!(several, other)
                 passed = other === s || any(((o, u),) -> (u ? o.whole : o.part) === other, steps)
-                passed && other !== s && continue
+                # `r = (; p = a, q = a); b = r.p`: from `b` through `r` to `a`, and
+                # back to `r` at its other field.
+                back = up && _jax_one_field(l)
+                passed && other !== s && !back && continue
                 _jax_store_reaches(l, at, through, up) && get(visits, other, 0) < 3 || continue
                 visits[other] = get(visits, other, 0) + 1
                 way = [steps; (_jax_unsure(l), up)]
                 there = _jax_missing_field(l, up, field)
-                passed || push!(queue, (other, _jax_path_there(l, at, up), way, there, true))
+                passed && !back || push!(queue, (other, _jax_path_there(l, at, up), way, there, true))
                 get(w.unnamed, other, true) &&
                     _jax_miss!(get!(() -> _JaxMissed[], w.state.missed, other),
-                               _JaxMissed(w.site, s, way, through, other === s ? nothing : there, start))
+                               _JaxMissed(w.site, s, way, through, other === s && !back ? nothing : there, start))
                 continue
             end
             if !_jax_store_reaches(l, at, through, up)

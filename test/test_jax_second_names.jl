@@ -554,11 +554,13 @@ end
 function second_compared(spec, inputs...)
     want = Tuple(o.name for o in outputs(spec))
     native = prepare(spec; want)(map(copy, inputs)...)
+    length(want) == 1 && (native = (native,))
     source = jax_source(spec; want)
     if rk_jax_available()
         emitted = rk_jax_evaluate(source, :kernel, inputs).value
         for (name, n, e) in zip(want, native, emitted)
-            @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
+            # XLA may add in another order.
+            @test (name, isapprox(vec(collect(Float64, e)), vec(collect(Float64, n)); rtol = 1e-14)) == (name, true)
         end
     end
     NamedTuple{want}(native)
@@ -691,14 +693,15 @@ end
         end
         t
     end
-    chains = let ch = [(; q = copy(x), n = 0.0), (; q = copy(x), n = 1.0)]
+    chains = let ch = ((; q = copy(x), n = 0.0), (; q = copy(x), n = 1.0))
         q = ch[1].q
         q .+= 1.0
         sum(ch[2].q) + sum(q)
     end
     own_field = let st = (; q = copy(x), n = 1.0), t = 0.0
+        w = st.q
         for v in st.q
-            st.q[3] = 0.0
+            w[3] = 0.0
             t += v
         end
         t
@@ -779,6 +782,11 @@ end
             :(a = copy(x); s = 0.0; for i in 1:2, v in a; a = a .+ 1; s += v; s > 100 && break; end; s),
             :(rows = [x .* i for i in 1:3]; for (k, r) in enumerate(rows); k = 1; r .+= k; end; rows[3]),
             :(r = let a = copy(x); (; p = a, q = a) end; b = r.p; b .= 0.0; r.q),
+            :(a = copy(x); r = (; p = a, q = a); b = r.p; b .= 0.0; r.q),
+            :(a = copy(x); r = (; p = a, q = a); b = r.p; d = r.q; b .= 0.0; d),
+            :(a = copy(x); r = (; p = a, q = a); d = r.q; r.p .= 0.0; d),
+            :(a = copy(x); r = [a, a]; b = r[1]; b .= 0.0; r[2]),
+            :(a = copy(x); r = [a, a]; d = r[2]; r[1] .= 0.0; d),
             # The inner `a` hides the array.
             :(a = copy(x); b = a; let a = a; b .+= 1; sum(a) end; v = view(a, 1:2); v .+= 1.0; sum(a)))
         @test errors(ex)
@@ -791,6 +799,8 @@ end
                :(st = (; q = copy(x), p = copy(x)); n = second_leapt(st, 0.1); p = n.p; p .*= -1.0; st.q),
                :(s = foldl((held, v) -> begin held .+= v; held end, [x, x]; init = zeros(3)); s .+ x),
                :(a = copy(m); r = a'[:, 1]; r .= 0.0; a),
+               :(a = copy(x); r = (; p = a, q = a, n = 2.0); b = r.p; b .= 0.0; r.n),
+               :(r = (; p = copy(x), q = copy(x)); b = r.p; d = r.q; b .= 0.0; r.q .+ d),
                :(a = copy(m); r = vec(a[1:2, :]); r .= 0.0; a),
                :(r = [copy(x)]; q = first(r)[1:2]; q .= 0.0; r[1]))
         @test !errors(ex)
