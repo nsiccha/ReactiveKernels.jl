@@ -3803,10 +3803,9 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
     push!(inner.used, index, carry)
     saved = copy(ctx.locals)
     ctx.scope = inner
+    names = String[_jax_identifier(inner.used, n) for n in carried]
     updated = try
-        names = [_jax_identifier(inner.used, n) for n in carried]
-        isempty(names) || _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") *
-                                         " = " * carry)
+        isempty(names) || _jax_emit!(ctx, _jax_tuple_code([_PyVal(n, Any) for n in names]) * " = " * carry)
         for (n, name, v) in zip(carried, names, initial)
             ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v))
         end
@@ -3831,17 +3830,26 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
     end
     any(_jax_translation_only, updated) &&
         _jax_error("carrying a callable or type across a loop has no JAX translation", _jax_where(ctx))
+    checks = _jax_loop_checks!(ctx, inner, names, carry)
     push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * index * ", " * carry * "):")
     append!(outer.lines, inner.lines)
-    push!(outer.lines, "    "^inner.indent * "return (" * join((v.code for v in updated), ", ") *
-                       (length(updated) == 1 ? ",)" : ")"))
+    results = checks === nothing ? updated : [updated; checks.failed]
+    push!(outer.lines, "    "^inner.indent * "return " * _jax_tuple_code(results))
     # An empty range runs no loop: the carry keeps its initial values
     # (`_jax_nonempty`).
     nonempty = exact ? _jax_nonempty(lo.code, hi.limit) :
                lo.static && hi.static ? _jax_nonempty(lo.code, hi.code) : true
-    init = _jax_initial_carry(ctx, initial, nonempty)
+    init = _jax_initial_carry(ctx, [initial; _jax_checks_start(checks)], nonempty)
     result = _jax_fresh(ctx, :loop_carry)
-    args = join((lo.code, _jax_plus_one(hi), fname, init), ", ")
+    # `fori_loop` takes bounds of one integer type, as Julia's range has one. A
+    # caller's int32 for an `Int` input would differ from a bound computed as int64.
+    first_step, stop = lo.code, _jax_plus_one(hi)
+    if !lo.static && !hi.static && lo.T isa Type && hi.T isa Type && lo.T <: Integer && hi.T <: Integer
+        T = promote_type(lo.T, hi.T)
+        first_step = _jax_limited_integer(ctx, lo, T)
+        stop = _jax_limited_integer(ctx, _PyVal(stop, hi.T), T)
+    end
+    args = join((first_step, stop, fname, init), ", ")
     call = if exact
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         slot = running === nothing ? "" : ", " * string(_jax_running_slot(carried, running))
@@ -3850,6 +3858,7 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
         _jax_fori_call(ctx, args, carried, running)
     end
     _jax_emit_unless_empty!(ctx, result, call, init, nonempty)
+    _jax_report_checks!(ctx, checks, result * "[-1]")
     for (k, (n, v)) in enumerate(zip(carried, initial))
         ctx.locals[n] = _jax_loop_carried(ctx, result, k, v, updated[k])
     end
@@ -4028,6 +4037,48 @@ const _JAX_PREFIX_FORI = read(joinpath(@__DIR__, "jax_prefix_loop.py"), String)
 
 _jax_running_slot(carried, running) = (findfirst(==(running), carried)::Int) - 1
 
+# The runtime checks of a loop's body, reported once after the loop. A check is a
+# branch with a host callback: at every step it keeps XLA from optimizing the
+# loop (ten thousand steps with one index check took 480 us, and take 60 so).
+# The body carries `failed` instead, the number of the first of `checks` that
+# did not hold, so the loop reports the error that Julia throws.
+#
+# Collects the checks of `body` (each its function and message), whose lines
+# start by unpacking the carried `names`, if any. `nothing` where there are
+# none, or where one is inside a nested function or a helper: that one reports
+# at its own step, before an earlier failure the loop would report at its end.
+function _jax_loop_checks!(ctx, body::_JaxScope, names::Vector{String}, carry::AbstractString)
+    margin = "    "^body.indent
+    found = [i => match(_PY_CHECK_STATEMENT, line) for (i, line) in enumerate(body.lines)
+             if startswith(line, margin) && !startswith(line, margin * " ") && occursin(_PY_CHECK_CALL, line)]
+    isempty(found) && return nothing
+    all(((_, m),) -> m !== nothing && !occursin(_PY_CHECK_CALL, m[4]), found) || return nothing
+    rest = [body.lines[setdiff(eachindex(body.lines), first.(found))];
+            [String(m[4]) for (_, m) in found]]
+    any(text -> any(line -> occursin(_PY_CHECK_CALL, line), eachsplit(text, '\n')),
+        [rest; _jax_reached_helpers(ctx.mod, rest)]) && return nothing
+    failed = _jax_identifier(body.used, :failed)
+    checks = Tuple{String,String}[]
+    for (i, m) in found
+        check = (String(m[3]), String(m[5]))
+        check in checks || push!(checks, check)
+        body.lines[i] = margin * (m[2] === nothing ? "" : "if " * m[2] * ": ") * failed *
+            " = jnp.where((" * failed * " == 0) & " * _jax_not(_jax_all(m[4])) * ", " *
+            string(findfirst(==(check), checks)) * ", " * failed * ")"
+    end
+    line = margin * _jax_tuple_code([_PyVal(n, Any) for n in [names; failed]]) * " = " * carry
+    isempty(names) ? pushfirst!(body.lines, line) : (body.lines[1] = line)
+    (; failed = _PyVal(failed, Int32), checks)
+end
+# The carried number before the first step, and the checks after the last one.
+_jax_checks_start(checks) = checks === nothing ? _PyVal[] : [_PyVal("jnp.int32(0)", Int32)]
+function _jax_report_checks!(ctx, checks, result::AbstractString)
+    checks === nothing && return nothing
+    for (k, (check, message)) in enumerate(checks.checks)
+        _jax_emit!(ctx, check * "(" * result * " != " * string(k) * ", " * message * ")")
+    end
+end
+
 function _jax_fori_call(ctx, args, carried, running; last_step = nothing)
     isnothing(running) && isnothing(last_step) && return "jax.lax.fori_loop(" * args * ")"
     _jax_helper!(ctx, "_rk_prefix_fori", _JAX_PREFIX_FORI)
@@ -4074,6 +4125,7 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
     push!(inner.used, step, carry)
     saved = copy(ctx.locals)
     ctx.scope = inner
+    local checks
     try
         kept = _jax_fresh(ctx, :kept)
         _jax_emit!(ctx, kept * " = " * _py_infix("<=", [step, reach.code]))
@@ -4084,9 +4136,8 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
         run.indent = inner.indent + 1
         push!(run.used, run_carry)
         ctx.scope = run
-        names = [_jax_identifier(run.used, n) for n in carried]
-        isempty(names) || _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") *
-                                         " = " * run_carry)
+        names = String[_jax_identifier(run.used, n) for n in carried]
+        isempty(names) || _jax_emit!(ctx, _jax_tuple_code([_PyVal(n, Any) for n in names]) * " = " * run_carry)
         for (n, name, v) in zip(carried, names, initial)
             ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v))
         end
@@ -4108,13 +4159,14 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
                 _jax_error("carrying a callable or type across a loop has no JAX translation",
                            _jax_where(ctx))
         end
-        updated = [_jax_carry_value(ctx, _PyVal(ctx.locals[n].code, v.T)).code
-                   for (n, v) in zip(carried, initial)]
+        updated = _PyVal[_jax_carry_value(ctx, _PyVal(ctx.locals[n].code, v.T))
+                         for (n, v) in zip(carried, initial)]
+        checks = _jax_loop_checks!(ctx, run, names, run_carry)
+        checks === nothing || push!(updated, checks.failed)
         ctx.scope = inner
         push!(inner.lines, "    "^inner.indent * "def " * run_name * "(" * run_carry * "):")
         append!(inner.lines, run.lines)
-        push!(inner.lines, "    "^run.indent * "return (" * join(updated, ", ") *
-                           (length(updated) == 1 ? ",)" : ")"))
+        push!(inner.lines, "    "^run.indent * "return " * _jax_tuple_code(updated))
         _jax_emit!(ctx, "return jax.lax.cond(" * kept * ", " * run_name * ", lambda c: c, " *
                         carry * ")")
     finally
@@ -4124,10 +4176,11 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
     push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * step * ", " * carry * "):")
     append!(outer.lines, inner.lines)
     nonempty = _jax_nonempty("1", steps)
-    init = _jax_initial_carry(ctx, initial, nonempty)
+    init = _jax_initial_carry(ctx, [initial; _jax_checks_start(checks)], nonempty)
     result = _jax_fresh(ctx, :loop_carry)
     args = join(("0", steps, fname, init), ", ")
     _jax_emit_unless_empty!(ctx, result, _jax_fori_call(ctx, args, carried, running; last_step = reach.code), init, nonempty)
+    _jax_report_checks!(ctx, checks, result * "[-1]")
     for (k, (n, v)) in enumerate(zip(carried, initial))
         ctx.locals[n] = _jax_loop_carried(ctx, result, k, v)
     end
@@ -5176,7 +5229,9 @@ function _jax_call_positional(ctx::_JaxContext, check::_AuthoredCallCheck, args:
     _PyVal("None", Nothing, true)
 end
 
-function _jax_declared_conversion(ctx, T, x::_PyVal)
+# `whole` states that `x` holds whole numbers, NaN or infinities: a rounded float
+# needs only the range check, which NaN and the infinities fail too.
+function _jax_declared_conversion(ctx, T, x::_PyVal; whole::Bool = false)
     if x.T isa _JaxCellRows && T <: AbstractVector
         read(at) = _jax_declared_conversion(ctx, eltype(T), x.T.read(at))
         return _PyVal("", _JaxCellRows(x.T.shape, read))
@@ -5234,8 +5289,9 @@ function _jax_declared_conversion(ctx, T, x::_PyVal)
             lower = wide ? "float(" * _jax_integer_limit(E, :min) * ")" : repr(Float64(typemin(E)))
             upper = wide ? "(" * _jax_integer_limit(E, :max) * " + 1.0)" :
                 repr(Float64(big(typemax(E)) + 1))
-            "jnp.isfinite(" * value * ") & (jnp.trunc(" * value * ") == " * value *
-            ") & (" * value * " >= " * lower * ") & (" * value * " < " * upper * ")"
+            in_range = "(" * value * " >= " * lower * ") & (" * value * " < " * upper * ")"
+            whole ? in_range : "jnp.isfinite(" * value * ") & (jnp.trunc(" * value * ") == " *
+                               value * ") & " * in_range
         end
         mask = _jax_padded_mask(x)
         mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
@@ -5582,6 +5638,9 @@ function _jax_check_held(ctx::_JaxContext, valid::Union{Nothing,_PyVal})
         taken === nothing ? valid.code : "jnp.logical_or(" * valid.code * ", " * _jax_not(taken) * ")"
     end
 end
+# `jnp.all` of `code`, unless it already is one.
+_jax_all(code::AbstractString) = startswith(code, "jnp.all(") && endswith(code, ")") &&
+    _jax_balanced(chop(code; head = length("jnp.all("), tail = 1)) ? code : "jnp.all(" * code * ")"
 # `jnp.logical_not` of `code`, cancelling a negation `code` already is (the
 # mask of an `else` arm, whose guard is the negated condition).
 function _jax_not(code::AbstractString)
@@ -9130,7 +9189,9 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(rem), args::Vector{_PyVal
     _jax_result(rem, args, code)
 end
 
-# Rounding to an integer type, `floor(Int, x)`.
+# Rounding to an integer type, `floor(Int, x)`: Julia rounds, then converts, and
+# raises an `InexactError` for a value the type does not hold. An integer is
+# converted as it is, since a float does not hold every `Int64`.
 for (f, name) in ((trunc, "jnp.trunc"), (floor, "jnp.floor"), (ceil, "jnp.ceil"),
                   (round, "jnp.round"))
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
@@ -9138,9 +9199,13 @@ for (f, name) in ((trunc, "jnp.trunc"), (floor, "jnp.floor"), (ceil, "jnp.ceil")
         T isa Type && T <: Integer ||
             return _jax_traceable_or_lowered(ctx, $f, args)
         x = args[2]
-        _PyVal("jnp.asarray(" * $name * "(" * x.code * "), dtype=" * _jax_dtype(T) * ")",
-               _jax_is_array(x.T) ? Array{T,ndims(x.T)} : T, false, x.extent, "",
-               _jax_padded_like(x))
+        result = _jax_is_array(x.T) ? Array{T,ndims(x.T)} : T
+        E = _jax_is_array(x.T) ? eltype(x.T) : x.T
+        E isa Type && E <: Integer && return _jax_declared_conversion(ctx, result, x)
+        E isa Type && E <: AbstractFloat || (E = Float64)
+        rounded = _jax_bind!(ctx, :rounded, _PyVal($name * "(" * x.code * ")",
+            _jax_is_array(x.T) ? Array{E,ndims(x.T)} : E, false, x.extent, "", _jax_padded_like(x)))
+        _jax_declared_conversion(ctx, result, rounded; whole = true)
     end
 end
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeassert), args::Vector{_PyVal}) = args[1]
@@ -10450,6 +10515,11 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     # while tracing, as `nlags - 1` does.
     !isempty(args) && all(a -> a.T isa Type && a.T <: Number, args) &&
         return _jax_call(ctx, f, args)
+    # `floor.(Int, x)`: the rule of `floor(Int, x)` takes an array's entries too.
+    if f in (trunc, floor, ceil, round) && length(args) == 2
+        T = _jax_type_of_value(args[1])
+        T isa Type && T <: Integer && return _jax_function_call(ctx, f, args)
+    end
     single_row = _jax_only_adjoint_vectors(args)
     single_row && (args = _jax_row_matrices(args))
     # A packed row computes each element only when a consumer visits it.

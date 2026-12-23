@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.271
+
+- `jax_source`: `floor`, `ceil`, `round` and `trunc` to an integer type raise
+  an `InexactError` where the rounded value does not fit the type, as in Julia
+  and as `Int(x)` does. `floor(Int, NaN)` gave 0 and `floor(Int, 1e19)` gave
+  9223372036854775807. In a `Float32` module without JAX's 64-bit mode, a value
+  beyond 32 bits raises too. Rounding an integer keeps every digit; it went
+  through a float before.
+- `jax_source`: a broadcast over the type, `floor.(Int, x)`, translates. The
+  module it gave before was not valid Python.
+- `jax_source`: a loop whose two bounds are run-time integers of different
+  widths runs. With JAX's 64-bit mode on, a caller's int32 value beside an
+  int64 bound stopped with a `TypeError` from `fori_loop`.
+- `jax_source`: a `for` loop makes its runtime checks as it steps and reports
+  the first one that failed after its last step, once. Each step reported its
+  own before, which kept XLA from optimizing the loop: ten thousand steps with
+  an index check took 480 us and take 60. The error is still the one Julia
+  throws. `while` loops and scans still report at each step.
+
 ## 0.2.270
 
 - **Breaking:** the declared return type of a method in a kernel converts its
