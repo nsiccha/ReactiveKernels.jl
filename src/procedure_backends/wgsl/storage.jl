@@ -20,6 +20,18 @@ Base.IndexStyle(::Type{<:GPUArray}) = IndexLinear()
 @inline ProceduresDevice._set!(a::GPUArray{T}, value, i::Int) where {T} = store_entry!(a, convert(T, value), i)
 @inline ProceduresDevice._nothing_in(a::GPUArray{T,1,R}) where {T,R} = GPUArray{T,1,R}(0, (0,))
 
+# An array of records of all items: an array of the buffers for each field.
+struct GPURecords{T,N,P<:Tuple} <: AbstractArray{T,N}
+    fields::P
+    dims::NTuple{N,Int}
+end
+Base.size(a::GPURecords) = a.dims
+Base.IndexStyle(::Type{<:GPURecords}) = IndexLinear()
+@generated ProceduresDevice._get(a::GPURecords{T}, i::Int) where {T} = Expr(:block, Expr(:meta, :inline),
+    Expr(:new, T, (:(ProceduresDevice._get(getfield(a.fields, $k), i)) for k in 1:fieldcount(T))...))
+@generated ProceduresDevice._set!(a::GPURecords{T}, value, i::Int) where {T} = Expr(:block, Expr(:meta, :inline), :(record = convert(T, value)),
+    (:(ProceduresDevice._set!(getfield(a.fields, $k), getfield(record, $k), i)) for k in 1:fieldcount(T))..., nothing)
+
 # The item's status and its storage in use, in memory of the invocation's own.
 struct GPUCounters end
 @noinline counter(k::Int) = Base.compilerbarrier(:const, 0)::Int

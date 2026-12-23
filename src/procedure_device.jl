@@ -208,6 +208,9 @@ function _with_arena_locals(ex, types, mod = nothing)
     made = _made_call(ex)
     made === nothing ||
         return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, (_with_arena_locals(a, types, mod) for a in made)...)
+    _unchecked_store(ex) &&
+        return Expr(:block, map(a -> Meta.isexpr(a, :(=)) ? Expr(:call, GlobalRef(ProceduresDevice, :write_in!), a.args[1].args[1],
+            _with_arena_locals(a.args[2], types, mod), _with_arena_locals(a.args[1].args[2], types, mod)) : a, ex.args)...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
         target, value = ex.args[1], _with_arena_locals(ex.args[2], types, mod)
@@ -217,6 +220,10 @@ function _with_arena_locals(ex, types, mod = nothing)
     end
     Expr(ex.head, Any[_with_arena_locals(a, types, mod) for a in ex.args]...)
 end
+# `@inbounds y[i] = value`, as a plate's or a scan's loop fills its array.
+_unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbounds) && a.args[1] === true, ex.args) &&
+    any(a -> Meta.isexpr(a, :(=)) && Meta.isexpr(a.args[1], :ref), ex.args) &&
+    all(a -> !(a isa Expr) || a.head === :inbounds || a.head === :(=) && Meta.isexpr(a.args[1], :ref, 2) && a.args[1].args[1] isa Symbol, ex.args)
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
 @inline function _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N}

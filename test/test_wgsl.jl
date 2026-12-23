@@ -341,6 +341,54 @@ end
     end
 end
 
+# Records and tuples per cell, that stand in the item's storage: of a comprehension and of
+# a plate, read by a scan at a place, the steps of a scan, one record in another, with
+# fields of different types, and as an input and a result of the shader.
+@traceable function wgsl_four(r)
+    a = exp(-r)
+    b = (1 - a) / 2
+    (a, b, 0.0, 1 - b)
+end
+@kernel wgsl_cells(x::Vector{Float64}, at::Vector{Int}, given::Vector{@NamedTuple{low::Float64, n::Int}}) = begin
+    cells::Vector{@NamedTuple{low::Float64, high::Float64}} = [(low = v - 1.0, high = v + 1.0) for v in x]
+    tops::Vector{Float64} = [c.high * c.low for c in cells]
+    table = plate(x) do v
+        wgsl_four(0.7 * v)
+    end
+    walk = scan(at; init = (0.0, 1.0)) do carry, i
+        p = table[i]
+        next = (p[1] * carry[1] + p[3] * carry[2] + 1.0, p[2] * carry[1] + p[4] * carry[2])
+        (next, (next[2], next[1] / 2.0))
+    end
+    ends = [w[1] - w[2] for w in walk]
+    mixed = [(at = k, big = v > 0.2, pair = (v, (half = v / 2, none = nothing))) for (k, v) in enumerate(x)]
+    sums = [c.big ? c.pair[1] + c.pair[2].half : 1.0 * c.at for c in mixed]
+    read = [g.low * g.n for g in given]
+end
+@testset "wgsl_source: records per cell" begin
+    want = (:cells, :tops, :walk, :ends, :sums, :read)
+    x, at, given = [0.3, 0.1, 0.2, 0.4], [1, 2, 4, 4, 1], [(low = 0.5, n = 2), (low = -1.5, n = 3)]
+    source = wgsl_source(wgsl_cells, x, at, given; want)
+    if rk_wgsl_available(source)
+        kernel = prepare(wgsl_cells; want)
+        items = [(x, at, given), (2 .* x, reverse(at), reverse(given))]
+        natives = [kernel(i...) for i in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, getindex.(items, 1)), at = reduce(vcat, getindex.(items, 2)),
+            given = (low = [g.low for i in items for g in i[3]], n = [g.n for i in items for g in i[3]])), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in ((2, "tops"), (4, "ends"), (5, "sums"), (6, "read"))
+            @test isapprox(got[name], reduce(vcat, getindex.(natives, k)); rtol = 2e-6)
+        end
+        @test isapprox(got["cells.low"], [c.low for w in natives for c in w[1]]; rtol = 2e-6)
+        @test isapprox(got["cells.high"], [c.high for w in natives for c in w[1]]; rtol = 2e-6)
+        @test isapprox(got["walk.0"], [c[1] for w in natives for c in w[3]]; rtol = 2e-6)
+        @test isapprox(got["walk.1"], [c[2] for w in natives for c in w[3]]; rtol = 2e-6)
+        # An index out of the table fails its own item.
+        got = rk_wgsl_evaluate(source, (; x = [x; x], at = [at; 1; 2; 5; 1; 1], given = (low = zeros(4), n = zeros(Int, 4))), 2)
+        @test iszero.(got["failures"]) == [true, false]
+    end
+end
+
 # The kernel and the JavaScript of the guide "WebGPU shaders".
 @kernel wgsl_concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))

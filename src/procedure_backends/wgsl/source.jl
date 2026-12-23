@@ -50,6 +50,14 @@ struct Port
     shared::Bool
 end
 function _region_value!(u::Uniforms, ports, key, @nospecialize(T), rank, region, shared)
+    if ProceduresDevice._is_record(T)
+        # One array per field, by the field's name or place.
+        fields = [_region_value!(u, ports, string(key, ".", k), fieldtype(T, k), rank, region, shared) for k in fieldnames(T)]
+        P, n = Tuple{first.(fields)...}, rank + !shared
+        dims = _first_dims(last(first(fields)))
+        A = GPURecords{T,n,P}
+        return A, Parts(A, Any[Parts(P, Any[last.(fields)...]), dims])
+    end
     class = _scalar(T) === :bool ? :i32 : _scalar(T)
     class in (:f32, :i32) || _refuse("`", key, "` holds entries of the type `", T, "`; those of an input, a result or the storage of an item are ",
         "`Float64`, `Float32`, `Int64`, `Int32` or `Bool`")
@@ -60,6 +68,8 @@ function _region_value!(u::Uniforms, ports, key, @nospecialize(T), rank, region,
     A = GPUArray{T,length(dims),region}
     A, Parts(A, Any[_uniform!(u, string(name, "_at"), :i32, "at", key), Parts(NTuple{length(dims),Int}, dims)])
 end
+# The size of an array, which the shader's names have: the last part of its value.
+_first_dims(a::Parts) = last(a.parts)
 function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
     if T <: Union{Tuple,NamedTuple}
         parts = [_port!(u, ports, string(key, ".", k), fieldtype(T, k), region, shared) for k in fieldnames(T)]
@@ -197,7 +207,8 @@ function _shader(p, body, u, ports, counters, group)
 end
 function _layout(p, u, ports, stores, examples)
     sizes = String[]
-    note(key, x) = x isa AbstractArray ? push!(sizes, string(repr(key), ": [", join(size(x), ", "), "]")) :
+    note(key, x) = x isa AbstractArray && ProceduresDevice._is_record(eltype(x)) ? foreach(k -> note(string(key, ".", k), map(r -> getfield(r, k), x)), fieldnames(eltype(x))) :
+        x isa AbstractArray ? push!(sizes, string(repr(key), ": [", join(size(x), ", "), "]")) :
         x isa Union{Tuple,NamedTuple} ? foreach(k -> note(string(key, ".", k), x[k]), keys(x)) : nothing
     foreach(((n, x),) -> note(string(n), x), examples)
     port(q) = string("{ key: ", repr(q.key), ", region: ", repr(string(q.region)), ", type: ", repr(string(q.class)),
