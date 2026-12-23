@@ -27,8 +27,9 @@ there without an error. A store into an expression that may share the memory
 of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. From
 0.2.262 a store through a second name, `v = view(A, :, j); v .= x` or
 `b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
-share an array but need not (`b = flag ? A : C`), a later read of the other name
-is refused. `===` decides while tracing,
+share an array but need not (`b = flag ? A : C`), or no store spells the entry
+(`for (r, s) in zip(rows, y)`), a later read of the other name is refused. So is
+one of an array that a local function (`f = w -> …`) wrote into. `===` decides while tracing,
 on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 
