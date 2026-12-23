@@ -347,6 +347,30 @@ end
     end
 end
 
+# Shared work inside a statement runs once for all positions and all cells.
+@kernel shared_solve(S::Matrix{Float64}, b::Vector{Float64}) = begin
+    y::Vector{Float64} = cholesky(Symmetric(S)) \ b
+end
+@kernel shared_terms(x::Float64, s::Float64) = begin
+    y::Float64 = x * exp(-s) + log1p(exp(s))
+end
+@testset "shared work of a vectorized kernel" begin
+    S = [(i == j) * 60 + sin(i * j) + sin(j * i) for i in 1:60, j in 1:60]
+    b = [cos(i + 3j) for i in 1:60, j in 1:64]
+    k = vectorize(prepare(shared_solve); batched = :b)
+    plain(S, b) = cholesky(Symmetric(S)) \ b
+    @test k(S, b) ≈ plain(S, b) rtol = 1e-12
+    @test size(k(S, b[:, 1:0])) == (60, 0)
+    @test least_ratio(k, plain, S, b) < 4
+    x = sin.(1.0:1000)
+    summed = plate(shared_terms; have = (:x, :s), want = :y, batched = :x)
+    terms(x, s) = (a = exp(-s); c = log1p(exp(s)); t = 0.0; (@inbounds @simd for i in eachindex(x); t += x[i] * a + c; end); t)
+    @test summed(x, 0.3) ≈ terms(x, 0.3) rtol = 1e-12
+    @test least_ratio(summed, terms, x, 0.3) < LIMIT
+    cells = plate(shared_terms; have = (:x, :s), want = :y, batched = :x, reduce = nothing)
+    @test cells(x, 0.3) ≈ x .* exp(-0.3) .+ log1p(exp(0.3)) rtol = 1e-12
+end
+
 # A child kernel in `mapreduce` was looked up again for every element.
 @kernel folded_child(x::Float64) = exp(-x) + x^2
 @kernel folded_terms(xs::Vector{Float64}) = begin

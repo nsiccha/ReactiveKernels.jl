@@ -10466,6 +10466,11 @@ function _replicated_parts(p::Plan, analysis)
     mapped_have = Value[v for v in p.have if canon_id(g, v.id) in analysis.mapped_ids]
     shared_have = Value[v for v in p.have if !(canon_id(g, v.id) in analysis.mapped_ids)]
     shared = Set(canon_id(g, v.id) for v in shared_have)
+    # A statement that reads a batched port is split around its parts that read
+    # shared values alone, as `bound=` splits it: `cholesky(S) \ b` factors a
+    # shared `S` once. New values live in a copy of the graph.
+    p = _partial_split_recipes(p, shared, Set{Int}(), Dict{Int,Any}())
+    g = p.graph
     # Position-invariant cell values of position-dependent plates join the
     # prefix as plates of their own (`_replicated_shared_cells`).
     p = _replicated_shared_cells(p, shared)
@@ -13318,6 +13323,9 @@ function _prepare_batched(p::Plan; batched, reduce = :+, simplify = nothing)
         throw(ArgumentError(
         "lower_batched: none of the have ports are batched (batched = $(sort(collect(batched_names))))"))
 
+    # Shared work inside a statement of the cell runs once too.
+    shared = Set{ValueId}(canon_id(p.graph, v.id) for v in p.have if !(v.name in batched_names))
+    p = _partial_split_recipes(p, shared, Set{Int}(), Dict{Int,Any}())
     native_ast = lower_batched(p; batched = batched, reduce = reduce)
     recipes = Tuple(p.recipes)
     _with_simplify(simplify) do
