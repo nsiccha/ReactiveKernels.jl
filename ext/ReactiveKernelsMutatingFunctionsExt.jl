@@ -1698,7 +1698,7 @@ end
         kernel = Base.invokelatest(prepare_nonallocating, bound, coefficients, effects, scale)
         Base.invokelatest(kernel, coefficients, effects, scale)
         with_plate_reverse(true) do
-            ReactiveKernels._pr_prepared_call(nothing, true) do
+            ReactiveKernels._pr_prepared_call(nothing, true, kernel.ast, true) do
                 ReactiveKernels._ad_call(kernel, (coefficients, effects, scale),
                                          (:coefficients, :effects))
             end
