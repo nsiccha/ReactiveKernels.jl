@@ -510,14 +510,7 @@ end
         b .= 0.0
         a .+ q .* n
     end
-    # A copy of a column, whichever way the view is written.
-    columns = let a = copy(m), r = [copy(x), copy(x)]
-        for (k, v) in enumerate(eachcol(a))
-            r[k] = v
-            v .= 0.0
-        end
-        r[2] .+ a[:, 1]
-    end
+    # A copy of a column, also of a view that a helper made.
     named = let a = copy(m), r = [copy(x), copy(x)]
         v = second_first_column(a)
         r[1] = v
@@ -557,18 +550,86 @@ end
     end
 end
 
-@testset "jax_source: views of fields, columns in lists, nested targets" begin
-    x, m = [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0]
-    want = Tuple(o.name for o in outputs(jax_second_forms))
-    native = prepare(jax_second_forms; want)(copy(x), copy(m))
-    @test native[5] == [5.0, 15.0, 20.0]
-    source = jax_source(jax_second_forms; want)
+# Every result of `spec` in JAX and in Julia, and Julia's.
+function second_compared(spec, inputs...)
+    want = Tuple(o.name for o in outputs(spec))
+    native = prepare(spec; want)(map(copy, inputs)...)
+    source = jax_source(spec; want)
     if rk_jax_available()
-        emitted = rk_jax_evaluate(source, :kernel, (x, m)).value
+        emitted = rk_jax_evaluate(source, :kernel, inputs).value
         for (name, n, e) in zip(want, native, emitted)
             @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
         end
     end
+    NamedTuple{want}(native)
+end
+@testset "jax_source: views of fields, columns in lists, nested targets" begin
+    native = second_compared(jax_second_forms, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.field == [5.0, 15.0, 20.0]
+end
+
+@traceable second_overwritten(cache, x) = begin
+    d = cache.work
+    d .= x
+    d .*= 2.0
+    sum(d)
+end
+@traceable second_centred!(st) = begin
+    for j in axes(st.m, 2)
+        v = view(st.m, :, j)
+        v .-= sum(v) / 3
+    end
+    nothing
+end
+@traceable second_leapt(st, h) = merge(st, (; q = st.q .+ h .* st.p))
+@traceable second_picked(a, b, k) = begin
+    c = (a, b)
+    c[k]
+end
+@kernel jax_second_loops(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    # Julia's loop goes on over the array it began with.
+    own_array = let r = copy(x), t = 0.0
+        for v in r
+            r = r .- v
+            r[1] = 0.0
+            t += v
+        end
+        t
+    end
+    numbered = let a = copy(x), b = a, t = 0.0
+        for (k, v) in enumerate(a)
+            b .*= 2.0
+            t += k * v
+        end
+        t
+    end
+    columns = let a = copy(m), t = 0.0
+        for v in eachcol(a)
+            a .*= 2.0
+            t += sum(v)
+        end
+        t
+    end
+    # A field that each call writes before it reads it, and one no store reaches.
+    scratch_twice = let c = (; work = zeros(3), n = 2.0)
+        second_overwritten(c, x) + second_overwritten(c, 2 .* x) + c.n
+    end
+    leapt = let st = (; q = copy(x), p = 2 .* x)
+        next = second_leapt(st, 0.5)
+        q = next.q
+        q .+= 1.0
+        sum(st.q) + sum(next.p) + sum(q)
+    end
+    copies = let rows = [copy(x), copy(x)], r = rows[1]
+        r .+= 1.0
+        rows[1] .- rows[2]
+    end
+end
+@testset "jax_source: loops over arrays their bodies write, scratch fields, copies" begin
+    native = second_compared(jax_second_loops, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.own_array == 8.0
+    @test native.numbered == 1.0 + 2 * 6.0 + 3 * 16.0
+    @test native.copies == ones(3)
 end
 
 # What the pass leaves as an error for the translation, by the source alone.
@@ -600,6 +661,14 @@ end
             :(a = copy(m); v = [view(a, :, k) for k in 1:2]; v[1] .= 0.0; a),
             :(r = [copy(x)]; q = [w for w in r]; q[1] .= 0.0; r[1]),
             :(r = [copy(x)]; q = vcat(r, [x]); q[1] .= 0.0; r[1]),
+            :(a = copy(x); b = copy(x); (c, d) = x[1] > 0 ? (a, b) : (b, a); c .= 0.0; a),
+            :(a = copy(x); d = second_picked(a, 2 .* x, 1); d .= 0.0; a),
+            :(a = copy(x); d = reshape(view(a, 1:2), 2, 1); d .= 0.0; a),
+            :(r = [zero(x)]; c = copy(x); v = view(m, :, 1); b = x[1] > 0 ? v : c; v = view(m, :, 2);
+              r[1] = b; b .= 0.0; r[1]),
+            # A field that a function writes through a view.
+            :(st = (; m = copy(m)); second_centred!(st); sum(abs2, st.m)),
+            :(w = zeros(3); cache = (; work = w); second_overwritten(cache, x); w),
             # The inner `a` hides the array.
             :(a = copy(x); b = a; let a = a; b .+= 1; sum(a) end; v = view(a, 1:2); v .+= 1.0; sum(a)))
         @test errors(ex)
@@ -607,7 +676,10 @@ end
     for ex in (:(a = copy(x); f = w -> sum(w); f(a); a),
                :(a = copy(x); b = let d = copy(a); d end; b .= 0.0; a),
                :(r = [copy(x)]; q = [2 .* w for w in r]; q[1] .= 0.0; r[1]),
-               :(st = (; m = copy(m), n = 2.0); v = view(st.m, :, 1); v .= 0.0; st.n + sum(v)))
+               :(a = copy(m); r = [copy(x), copy(x)]; for (k, v) in enumerate(eachcol(a)); r[k] = v; v .= 0.0; end; r[2]),
+               :(st = (; m = copy(m), n = 2.0); v = view(st.m, :, 1); v .= 0.0; st.n + sum(v)),
+               :(st = (; q = copy(x), p = copy(x)); n = second_leapt(st, 0.1); p = n.p; p .*= -1.0; st.q),
+               :(s = foldl((held, v) -> begin held .+= v; held end, [x, x]; init = zeros(3)); s .+ x))
         @test !errors(ex)
     end
 end
@@ -620,7 +692,27 @@ end
     end
     y = x .+ z
 end
+@kernel jax_second_perhaps_input(x::Vector{Float64}) = begin
+    z = begin
+        w = zeros(3)
+        u = sum(x) > 0 ? x : w
+        u .+= 1.0
+        sum(u)
+    end
+    y = x .+ z
+end
+@kernel jax_second_perhaps_rebound(x::Vector{Float64}) = begin
+    z = begin
+        if x[1] > 0
+            x = copy(x)
+        end
+        x .+= 1.0
+        sum(x)
+    end
+    y = x .+ z
+end
 @testset "jax_source: an input that a statement writes before it names another array" begin
-    @test_throws "writes into `x`, which the kernel reads afterwards" jax_source(
-        jax_second_rebound_input; want = :y)
+    for spec in (jax_second_rebound_input, jax_second_perhaps_input, jax_second_perhaps_rebound)
+        @test_throws "writes into `x`, which the kernel reads afterwards" jax_source(spec; want = :y)
+    end
 end

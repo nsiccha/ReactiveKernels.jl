@@ -43,7 +43,7 @@ are recorded in the git history only.
   the name that was written had the new values. A loop over `a` that writes into
   `a` takes each entry as the passes before left it. Three forms are still not
   seen: one array given to a function for two arguments, the array a local
-  function returns, and such a loop over `enumerate(a)` or `zip(a, b)`.
+  function returns, and such a loop over `zip(a, b)`.
 - **Breaking:** in `jax_source`, reading the other name after such a store is an
   error where the names may share an array but need not, as after
   `b = flag ? a : c`, or where the store has no spelling through the other name:
