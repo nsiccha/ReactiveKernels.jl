@@ -98,6 +98,53 @@ end
     total = sum(abs2, a) + sum(abs2, b) + sum(abs2, c) + sum(abs2, d)
 end
 
+# A generated program declares its values' types. The declarations change no
+# value here, so each flattened matrix is read in place: by a broadcast, inside
+# a nested broadcast, by a concatenation of rows or of columns, and by a product.
+@kernel declared_columns(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    w::Matrix{Float64} = exp.(q[1] .* z)
+    s::Vector{Float64} = vec(sum(w; dims = 2))
+    a::Vector{Float64} = q[2] .+ s
+    v::Matrix{Float64} = q[1] .+ z
+    t::Vector{Float64} = vec(v)
+    b::Vector{Float64} = 2.0 .* log1p.(t .* t)
+    h::Matrix{Float64} = sum(v; dims = 2)
+    u::Vector{Float64} = vec(h)
+    c::Matrix{Float64} = hcat(a, u)
+    p::Matrix{Float64} = reshape(q, :, 1) .* q[2]
+    e::Vector{Float64} = vec(p)
+    f::Vector{Float64} = vcat(e, a)
+    r::Vector{Float64} = q .* q
+    m::Matrix{Float64} = reshape(r, 1, :)
+    d::Matrix{Float64} = z .+ m
+    total::Float64 = sum(abs2, a) + sum(b) + sum(abs2, c) + sum(abs2, d) + sum(abs2, f)
+end
+
+@kernel declared_product(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    w::Matrix{Float64} = exp.(reshape(q .* q, :, 1))
+    s::Vector{Float64} = vec(w)
+    a::Vector{Float64} = z * s
+    b::Vector{Float64} = z * vec(w)
+    total::Float64 = sum(abs2, a) + sum(b)
+end
+
+# The other operand of each sum is the result of a step without a name.
+@kernel beside_steps(q::Vector{Float64}, z::Matrix{Float64}, A::Matrix{Float64}) = begin
+    w = exp.(q[1] .* z)
+    a::Vector{Float64} = z * q .+ vec(sum(w; dims = 2))
+    b = reshape(cos.(q), 1, :) .+ A * reshape(exp.(q), 1, :)
+    c = hcat(z * sin.(q), vec(sum(w .* w; dims = 2)))
+    total = sum(abs2, a) + sum(abs2, b) + sum(abs2, c)
+end
+
+# This declaration converts, so the assignment has to run.
+@kernel converted_column(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    w = q[1] .* z
+    s::Vector{Float32} = vec(w)
+    a = 2.0 .* s
+    total = sum(a)
+end
+
 const backend = AutoEnzyme(mode = Enzyme.Reverse)
 const audit = (; type_stability = :error, type_stability_level = :all)
 
@@ -223,6 +270,37 @@ calls(x, f) = x isa Expr ?
     else
         @test_skip "warm product gradients without a copy of the constant matrix"
     end
+end
+
+@testset "declared types keep the in-place readers" begin
+    q = [0.61, -0.23, 1.2, 2.4]
+    x = collect(0.3:0.1:0.8)
+    z = [0.3 -0.2 1.1 0.4; 0.7 0.5 -0.6 0.9; -1.0 0.2 0.1 0.8]
+    examples = [(q, z), (-q, z[1:1, :]), (q, zeros(0, 4)), (repeat(x, 20), repeat(z, 10, 30))]
+    k = prepare_nonallocating(declared_columns, q, z; have = (:q, :z), want = :total)
+    @test calls(code_expr(k), :_array_header!) == 0
+    @test calls(code_expr(k), :_LinearColumn) == 4
+    check(declared_columns, (:q, :z), examples)
+    p = prepare_nonallocating(declared_product, q, z; have = (:q, :z), want = :total)
+    @test calls(code_expr(p), :_array_header!) == 0
+    @test calls(code_expr(p), :_vector_reader) == 2
+    check(declared_product, (:q, :z), examples)
+
+    # A step's result without a name has the type of its buffer.
+    b = prepare_nonallocating(beside_steps, q, z, z[:, 1:1]; have = (:q, :z, :A), want = :total)
+    @test calls(code_expr(b), :_array_header!) == 0
+    @test calls(code_expr(b), :_LinearColumn) == 2
+    @test calls(code_expr(b), :_matrix_reader) == 2
+    check(beside_steps, (:q, :z, :A), [(q, z, z[:, 1:1]), (-q, z[1:1, :], z[1:1, 1:1]),
+          (q, zeros(0, 4), zeros(0, 1)), (repeat(x, 20), repeat(z, 10, 30), repeat(z[:, 1:1], 10))])
+
+    # A value the caller asks for is still the declared array.
+    a, s = prepare_nonallocating(declared_columns, q, z; have = (:q, :z), want = (:a, :s))(q, z)
+    @test s isa Vector{Float64} && s ≈ vec(sum(exp.(q[1] .* z); dims = 2)) && a ≈ q[2] .+ s
+
+    c = prepare_nonallocating(converted_column, q, z; have = (:q, :z), want = :total)
+    @test c(q, z) === sum(2.0 .* Float32.(vec(q[1] .* z)))
+    @test calls(code_expr(c), :_LinearColumn) == 0
 end
 
 struct CountedShift end
