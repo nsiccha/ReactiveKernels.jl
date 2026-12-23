@@ -953,7 +953,8 @@ function _ad_na_reached!(reached::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node
     reached
 end
 # Every step whose buffer a statement of the program may write.
-function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
+Base.@nospecializeinfer function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}},
+        @nospecialize(node), @nospecialize(ops::Tuple))
     node isa Expr || return stored
     for target in _ad_na_write_targets(node, ops)
         _ad_na_reached!(stored, buffers, target, length(ops))
@@ -965,7 +966,8 @@ function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, 
 end
 
 # The steps whose buffers `node` may write, when the active input reaches it.
-function _ad_na_writes!(slots::_ADNASlots, node::Expr, ops::Tuple)
+Base.@nospecializeinfer function _ad_na_writes!(slots::_ADNASlots, node::Expr,
+        @nospecialize(ops::Tuple))
     for target in _ad_na_write_targets(node, ops)
         _ad_na_reached!(slots.writes, slots.buffers, target, length(ops))
     end
@@ -974,7 +976,7 @@ end
 # What `node` itself may write: the arrays passed to a call named with `!`, as
 # `_nonalloc_has_store` and `_sweep_effects` read such a call, and the array an
 # indexed or broadcast assignment writes. `x += y` of a name binds a new value.
-function _ad_na_write_targets(node::Expr, ops::Tuple)
+Base.@nospecializeinfer function _ad_na_write_targets(node::Expr, @nospecialize(ops::Tuple))
     if node.head === :call
         _nonalloc_step_index(node, length(ops)) === nothing || return Any[]
         f = first(node.args)
@@ -1003,9 +1005,14 @@ _ad_na_swept_cell(slot) = false
 # only costs it. Folding is the dual conservative choice: only positively
 # proven HAVE-free steps fold, and zero-argument steps (already constant loads)
 # keep their plain call.
-function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
-                     constants::Tuple, ops::Tuple, caches::Tuple, slots::_ADNASlots,
-                     fold_values::Vector{Any})
+#
+# The walk and its helpers are not specialized on the program's tables. Each
+# table is a tuple with a type of its own for every program, of as many entry
+# types as the program has steps: compiled for it, every read of an entry by a
+# step's number made Julia join all of those types.
+Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{Symbol},
+        have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
     if Meta.isexpr(node, :call) && first(node.args) == GlobalRef(@__MODULE__, :_array_header!)
         # Differentiate Base's reshape of the active parent. A header left
         # over from a primal evaluation has no independent adjoint.
@@ -1175,9 +1182,9 @@ end
 # condition reads the active input, and free of the inputs only if the
 # condition and every arm, and the state before when there is no else arm,
 # leave it free: as for the branch's one operation over all its inputs.
-function _ad_na_walk_branch(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
-                            constants::Tuple, ops::Tuple, caches::Tuple,
-                            slots::_ADNASlots, fold_values::Vector{Any})
+Base.@nospecializeinfer function _ad_na_walk_branch(node::Expr, tainted::Set{Symbol},
+        have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
     condition, condition_tainted, condition_free =
         _ad_na_walk(node.args[1], tainted, have_free, constants, ops, caches,
                     slots, fold_values)
@@ -1238,9 +1245,9 @@ end
 #   begins, since the loop may run any number of times.
 #
 # A loop variable is tainted or free as the collection it iterates is.
-function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
-                          constants::Tuple, ops::Tuple, caches::Tuple,
-                          slots::_ADNASlots, fold_values::Vector{Any})
+Base.@nospecializeinfer function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol},
+        have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
     spec, body = node.args
     assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)
     t_in, f_in = copy(tainted), copy(have_free)
@@ -1297,7 +1304,10 @@ Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefV
     _ad_na_owned_seed(seeded)
 end
 
-_ad_na_owned_seed(x) = x
+# The fallbacks that return their argument are not specialized: called for a
+# slot of unknown type, each was compiled again for every type of value a
+# program's slots hold.
+_ad_na_owned_seed(@nospecialize(x)) = x
 _ad_na_owned_seed(x::Array) = copy(x)
 _ad_na_owned_seed(x::AbstractArray) = collect(x)
 _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
@@ -1377,12 +1387,12 @@ end
 # A cell can seed an empty slot on first use, so an owned slot keeps the
 # slot's declared type where the copy has it. A nested plate's copy has a
 # cell kernel of another type.
-_ad_na_owned_slot(slot) = slot
+_ad_na_owned_slot(@nospecialize(slot)) = slot
 function _ad_na_owned_slot(slot::Base.RefValue{T}) where {T}
     owned = _ad_na_owned_cell_value(slot[])
     owned isa T ? Base.RefValue{T}(owned) : Base.RefValue{typeof(owned)}(owned)
 end
-_ad_na_owned_cell_value(x) = x
+_ad_na_owned_cell_value(@nospecialize(x)) = x
 _ad_na_owned_cell_value(x::Array) = copy(x)
 _ad_na_owned_cell_value(x::Tuple) = map(_ad_na_owned_cell_value, x)
 _ad_na_owned_cell_value(x::LinearAlgebra.Cholesky) = _ad_na_owned_seed(x)
@@ -1469,16 +1479,25 @@ Base.@nospecializeinfer function _ad_na_cell_cache(@nospecialize(slot), inactive
     Ref(_ad_na_owned_seed(slot[], inactive))
 end
 
-function _ad_na_caches(kernel, slots, expanded)
-    _ntuple(length(kernel.caches)) do i
-        i in slots.elided && return nothing
-        if haskey(slots.inactive, i)
-            return _ad_na_cell_cache(kernel.caches[i], slots.inactive[i])
+# Not specialized on the kernel, whose cache and operation tables are tuples
+# with one entry type per step (as `_ad_na_walk`): a closure over the kernel
+# that reads entry `i` of each was compiled for those tuples.
+Base.@nospecializeinfer function _ad_na_caches(@nospecialize(kernel), slots::_ADNASlots,
+                                               @nospecialize(expanded))
+    caches = getfield(kernel, :caches)::Tuple
+    callables = getfield(kernel, :callables)::Tuple
+    entries = Vector{Any}(undef, nfields(caches))
+    for i in eachindex(entries)
+        entries[i] = if i in slots.elided
+            nothing
+        elseif haskey(slots.inactive, i)
+            _ad_na_cell_cache(getfield(caches, i), slots.inactive[i])
+        else
+            slot = _ad_na_concretize_cache(getfield(caches, i), i, getfield(callables, i))
+            i in expanded ? Ref(_ad_scan_buffers(slot[])) : slot
         end
-        slot = _ad_na_concretize_cache(kernel.caches[i], i, kernel.callables[i])
-        i in expanded && return Ref(_ad_scan_buffers(slot[]))
-        slot
     end
+    Tuple(entries)
 end
 
 _ad_scan_buffers(a) = _ADScanBuffers(a, similar(a, 1, size(a, 2)),
