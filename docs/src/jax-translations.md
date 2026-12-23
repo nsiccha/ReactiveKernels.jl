@@ -51,12 +51,8 @@ contribute additional eigenvalues.
 
 ## Index of a vector maximum
 
-Use `grid[argmax(signal)]` to select the grid entry at the first maximum of a
-nonempty real vector. `argmax` returns a one-based integer index in both
-device code and host preparation. The grid can be in any order. For example,
-`signal = [1.0, 4.0, 4.0]` selects the second grid entry. As in Julia, the
-first NaN wins and positive zero sorts above negative zero. An evaluated
-`argmax` on an empty vector raises an error.
+`grid[argmax(signal)]` and its relatives are in
+[Positions and truth values](reductions-along-a-dimension.md#Of-a-vector).
 
 ## Integer shifts
 

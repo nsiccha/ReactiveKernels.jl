@@ -3,6 +3,8 @@ module ReductionsAlongDimensionTests
 # expected values are Base's: the first of equal entries, `-0.0` below `0.0`,
 # and a `NaN` as both the smallest and the largest entry.
 using ReactiveKernels, MutatingFunctions, Test
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
 
 const M, V, F = Matrix{Float64}, Vector{Float64}, Float64
 
@@ -86,5 +88,25 @@ end
     held = prepare_nonallocating(any_above, TIES, 1.5; want = :rows)
     @test held(zeros(3, 0), 1.0) == falses(3)
     @test held(zeros(0, 3), 1.0) == falses(0)
+end
+
+@kernel lowest_squares(x::M) = begin
+    (low, at) = findmin(x; dims = 2)
+    out = sum(abs2, low)
+end
+@kernel chosen_squares(value::M, cost::M) = begin
+    out = sum(abs2, value[argmin(cost; dims = 1)])
+end
+# The entries at positions have a derivative; the positions have none.
+@testset "derivatives of the entries at positions" begin
+    x = [3.0 1.0; 2.0 5.0; -4.0 0.5]
+    for (kernel, given, expected) in ((lowest_squares, (x,), [0.0 2.0; 4.0 0.0; -8.0 0.0]),
+                                      (chosen_squares, (x, [1.0 2.0; 0.5 0.0; 3.0 1.0]), [0.0 0.0; 4.0 10.0; 0.0 0.0]))
+        for prepared in (prepare(kernel; want = :out), prepare_nonallocating(kernel, given...; want = :out))
+            slope = prepare_ad(prepared, AutoEnzyme(), given...; active = first(inputs(prepared)))
+            value, gradient = ad_value_and_gradient(slope, given...)
+            @test value == prepare(kernel; want = :out)(given...) && gradient == expected
+        end
+    end
 end
 end
