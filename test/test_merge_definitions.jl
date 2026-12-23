@@ -261,11 +261,11 @@ end
 
 # An object keeps one assembled kernel and hands out copies of its graph; a copy
 # keeps the record of what each statement assigned.
+@kernel object(x::Float64) = begin
+    y::Float64 = exp(x)
+    scaled(a::Float64)::Float64 = a * y
+end
 @testset "a kernel taken from an object" begin
-    @kernel object(x::Float64) = begin
-        y::Float64 = exp(x)
-        scaled(a::Float64)::Float64 = a * y
-    end
     for _ in 1:2    # built, then taken from the kept one
         taken = extract(object; want = :y)
         @test occursin("`y` is `exp(x)` in the first kernel and `1 + x` in the second",
