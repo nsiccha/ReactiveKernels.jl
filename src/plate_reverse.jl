@@ -4414,7 +4414,11 @@ end
 # notes its plate calls, as a non-allocating kernel's does. It then finds the
 # signatures while it builds, and no probe runs. Where it cannot (an operand
 # exists only in the rewritten body), a probe does.
-function _pr_prepared_call(build, allowed, check_visits, ast = nothing, recorded::Bool = false)
+#
+# Compiled once: `build` is only called. Compiled for its type, this function
+# was compiled again for every kernel a derivative was prepared for.
+Base.@nospecializeinfer function _pr_prepared_call(@nospecialize(build), allowed, check_visits,
+                                                   ast = nothing, recorded::Bool = false)
     _plate_reverse_enabled() || return build(), nothing
     schedules = check_visits && _has_all_arm_plates(ast) ? Vector{DataType}[] : nothing
     if allowed === nothing && check_visits && recorded
@@ -4465,7 +4469,7 @@ end
 # A successful trial returns the prepared operator. A refused trial returns
 # the sites to rebuild, then the new derivative is checked from the start.
 # Only a refusal reads the verifier's task-local flag.
-function _pr_checking_sites(f, sites)
+Base.@nospecializeinfer function _pr_checking_sites(@nospecialize(f), sites)
     (sites === nothing || isempty(sites.marks)) && return f()
     try
         task_local_storage(f, _PR_REFUSAL_SCOPE, true)
@@ -4490,7 +4494,9 @@ function _pr_checking_sites(f, sites)
     end
 end
 
-function _pr_verified_preparation(op, prepared, point, seeds, contexts, evaluated, sites)
+Base.@nospecializeinfer function _pr_verified_preparation(
+        op, @nospecialize(prepared), @nospecialize(point), @nospecialize(seeds),
+        @nospecialize(contexts), evaluated, sites)
     (sites === nothing || isempty(sites.marks)) && return prepared
     if evaluated === nothing
         f, args = _ad_operator_evaluation(op, prepared, point, seeds, contexts)
