@@ -2350,6 +2350,32 @@ end
 @inline _scan_hoisted_numbers(::Type{T}, rest...) where {T} =
     isconcretetype(T) && T <: Number && _scan_hoisted_numbers(rest...)
 
+# Whether the cells of a strip region's plate share work on a whole array
+# (`sum(M * v)` of captured `M` and `v`). Every strip would run it again, so
+# that plate runs once ahead of the scan. A shared number's work, repeated once
+# per strip, costs less than leaving the strips; so does one entry of an array.
+function _plate_shares_array_work(record)
+    inner = _plate_body(record.op).plan
+    atomic = _plate_atomic(record.op)
+    cid(v) = canon_id(inner.graph, v.id)
+    shared, arrays = Set{ValueId}(), Set{ValueId}()
+    for (i, v) in enumerate(inner.have)
+        T = valtype(record.callvalues[i])
+        i in atomic || T <: Number || continue
+        push!(shared, cid(v))
+        T <: AbstractArray && push!(arrays, cid(v))
+    end
+    isempty(arrays) && return false
+    for r in inner.recipes
+        _all_of(v -> cid(v) in shared, r.inputs) || continue
+        source = _source_record(r.op)
+        _any_of(v -> cid(v) in arrays, r.inputs) &&
+            !(source !== nothing && Meta.isexpr(source.source, :ref)) && return true
+        foreach(v -> push!(shared, cid(v)), r.outputs)
+    end
+    false
+end
+
 # Lower a scan together with its strip region: the plates of
 # `_authored_scan_strip_region` and the hoisted step statements of
 # `_authored_scan_hoistable`. Each record names a plate operation, its call
@@ -2403,7 +2429,7 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
         end
         block
     end
-    if isempty(outer)
+    if isempty(outer) || _any_of(_plate_shares_array_work, records)
         emit_plates!(body, false, false; ordinary = true)
         return _lower_authored_scan_native!(body, op, callargs, lhs, offset;
                                             type_offset, recycled, columns, element_type)

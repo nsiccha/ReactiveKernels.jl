@@ -319,6 +319,49 @@ plain_plate_scales(u, Y) = (s = exp.(u); t = 0.0; for j in axes(Y, 2); @inbounds
     end
 end
 
+# The cells' product runs once, not once for each strip of the scan.
+@kernel weighted_path(x::Vector{Float64}, M::Matrix{Float64}, v::Vector{Float64}) = begin
+    xs = plate(x) do xi
+        w = sum(M * v)
+        xi * w
+    end
+    path = scan(xs; init = 0.0) do c, u
+        n = 0.9c + u
+        (n, n)
+    end
+    return path
+end
+function plain_path(x, M, v)
+    w, c, out = sum(M * v), 0.0, similar(x)
+    for i in eachindex(x)
+        c = 0.9c + x[i] * w
+        out[i] = c
+    end
+    out
+end
+@testset "a plate that feeds a scan" begin
+    args = (sin.(1.0:2000), [cos(i + 3j) for i in 1:100, j in 1:100], cos.(1.0:100))
+    for k in (prepare(weighted_path), prepare_nonallocating(weighted_path, args...))
+        @test k(args...) ≈ plain_path(args...) rtol = 1e-12
+        @test least_ratio(k, plain_path, args...) < 2
+    end
+end
+
+# A child kernel in `mapreduce` was looked up again for every element.
+@kernel folded_child(x::Float64) = exp(-x) + x^2
+@kernel folded_terms(xs::Vector{Float64}) = begin
+    total = mapreduce(folded_child, +, xs)
+    return total
+end
+@testset "a kernel in mapreduce" begin
+    xs = [sin(3i) for i in 1:1000]
+    plain(xs) = mapreduce(x -> exp(-x) + x^2, +, xs)
+    for k in (prepare(folded_terms), prepare_nonallocating(folded_terms, xs))
+        @test k(xs) ≈ plain(xs) rtol = 1e-12
+        @test least_ratio(k, plain, xs) < LIMIT
+    end
+end
+
 # A matrix joined from columns is written down its columns. The kernel adds up
 # the matrix it keeps, which `plain_joined!` does as well.
 @kernel joined_columns(X::Matrix{Float64}, w::Vector{Float64}) = begin

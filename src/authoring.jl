@@ -2333,7 +2333,7 @@ end
 
 # The function a recipe applies to elements when it names a child kernel there:
 # the callee of `child.(xs, ...)`, or `child` in `map(child, xs)` and in the
-# reductions of `_kernel_applies_to_elements`. Left as written, the function was
+# other functions of `_kernel_applied_functions`. Left as written, the function was
 # the `KernelSpec` itself, whose positional call looks its prepared kernel up
 # in the graph's cache for every element. Inference cannot see through that
 # lookup, so an empty input gave a `Vector{Any}`, and native Enzyme refused to
@@ -2366,12 +2366,27 @@ function _kernel_element_function(callee, operands, mod, locals, nested_specs,
     Expr(:->, Expr(:tuple, elements...), _kernel_record_value(record, Expr(:call, child, elements...)))
 end
 
-# Julia's functions that apply their first argument to elements of the others:
-# to one of each for `map` and `broadcast`, to one of a single collection for
-# the reductions.
-_kernel_applies_to_elements(f) =
-    f === map || f === broadcast || f === sum || f === prod || f === maximum ||
-    f === minimum || f === any || f === all || f === count
+# The functions that Julia's `f` applies to elements, given the positional
+# arguments of its call: the position of each and the arguments of one
+# application. One element of each collection for `map`, one of a single
+# collection for the reductions and searches, and two for an operation that
+# combines elements.
+function _kernel_applied_functions(@nospecialize(f), arguments)
+    pair(x) = Any[x, x]
+    if f === map || f === broadcast || f === sum || f === prod || f === maximum ||
+       f === minimum || f === any || f === all || f === count || f === extrema ||
+       f === findfirst || f === findlast || f === findall || f === filter ||
+       f === argmax || f === argmin ||
+       f isa Function && nameof(f) === :mean && nameof(parentmodule(f)) === :Statistics
+        length(arguments) >= 2 && return Any[(1, arguments[2:end])]
+    elseif f === mapreduce || f === mapfoldl || f === mapfoldr
+        length(arguments) >= 3 &&
+            return Any[(1, arguments[3:end]), (2, pair(arguments[3]))]
+    elseif f === reduce || f === foldl || f === foldr || f === accumulate
+        length(arguments) >= 2 && return Any[(1, pair(arguments[2]))]
+    end
+    Any[]
+end
 
 # `ex` with the child kernel it applies to elements lowered
 # (`_kernel_element_function`), or `nothing` where it applies none.
@@ -2385,17 +2400,25 @@ function _kernel_elementwise_child(ex::Expr, mod, locals, nested_specs, scoped, 
     # The keywords of `sum(child, xs; init = 0.0)` are the reduction's.
     at = Meta.isexpr(ex.args[2], :parameters) ? 3 : 2
     child = ex.args[at]
-    # Most calls end here: their first argument is a value of the body.
-    child isa Symbol && (child in locals || child in scoped) && return nothing
+    # Most calls end here: their first argument is a value of the body, and the
+    # second is no name of another function (`mapreduce(f, child, xs)`).
+    isvalue(arg) = arg isa Symbol && (arg in locals || arg in scoped)
+    isvalue(child) && (length(ex.args) == at || !(ex.args[at+1] isa Symbol) ||
+                       isvalue(ex.args[at+1])) && return nothing
     # A name the body binds is not Julia's function of that name.
     applied = _kernel_call_binding(mod, ex, locals)
-    _kernel_applies_to_elements(applied) &&
-        _kernel_call_binding(mod, ex, scoped) === applied || return nothing
-    operands = Any[arg for arg in ex.args[at+1:end] if !Meta.isexpr(arg, :kw)]
-    isempty(operands) && return nothing
-    f = _kernel_element_function(child, operands, mod, locals, nested_specs, scoped, context)
-    f === nothing && return nothing
-    Expr(:call, ex.args[1:at-1]..., f, ex.args[at+1:end]...)
+    positions = Int[i for i in at:length(ex.args) if !Meta.isexpr(ex.args[i], :kw)]
+    applications = _kernel_applied_functions(applied, Any[ex.args[i] for i in positions])
+    isempty(applications) && return nothing
+    _kernel_call_binding(mod, ex, scoped) === applied || return nothing
+    args = copy(ex.args)
+    for (i, operands) in applications
+        isvalue(args[positions[i]]) && continue
+        f = _kernel_element_function(args[positions[i]], operands, mod, locals,
+                                     nested_specs, scoped, context)
+        f === nothing || (args[positions[i]] = f)
+    end
+    args == ex.args ? nothing : Expr(:call, args...)
 end
 
 # Whether a child's planned recipes hold an authored plate or scan, or a recipe

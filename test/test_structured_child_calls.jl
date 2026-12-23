@@ -1,6 +1,7 @@
 module StructuredChildCallTests
 
 using ReactiveKernels, Test, Enzyme, Libdl
+import Statistics
 include("jax_python.jl")
 
 @kernel pair(x, y) = begin
@@ -456,6 +457,30 @@ end
 @kernel elem_reduced_init(xs::Vector{Float64}, a::Float64) = begin
     result = sum(elem_square, xs; init = 0.0) * a
 end
+@kernel elem_folded(xs::Vector{Float64}, a::Float64) = begin
+    result = mapreduce(elem_square, +, xs; init = 0.0) * a
+end
+# Functions that search, compare or combine elements.
+@kernel elem_add(x, y) = begin
+    z = x + 2y
+    return z
+end
+@kernel elem_above(x) = begin
+    above = x > 0
+    return above
+end
+@kernel elem_searches(xs::Vector{Float64}) = begin
+    range = extrema(elem_square, xs)
+    found = findfirst(elem_above, xs)
+    all_found = findall(elem_above, xs)
+    kept = filter(elem_above, xs)
+    best = argmax(elem_square, xs)
+    average = Statistics.mean(elem_square, xs)
+    left = foldl(elem_add, xs; init = 1.0)
+    right = foldr(elem_add, xs)
+    both = mapreduce(elem_square, elem_add, xs)
+    running = accumulate(elem_add, xs)
+end
 @kernel elem_in_helper(xs::Vector{Float64}, a::Float64) = begin
     result = elem_helper(xs) * a
 end
@@ -478,6 +503,7 @@ const ELEMENT_CASES = (
     (:elem_mapped, elem_mapped, (xs, a) -> a * sum(abs2, xs; init = 0.0), (xs, a) -> 2a .* xs),
     (:elem_reduced, elem_reduced, (xs, a) -> sum(abs2, xs; init = a^2), (xs, a) -> 2xs),
     (:elem_reduced_init, elem_reduced_init, (xs, a) -> a * sum(abs2, xs; init = 0.0), (xs, a) -> 2a .* xs),
+    (:elem_folded, elem_folded, (xs, a) -> a * sum(abs2, xs; init = 0.0), (xs, a) -> 2a .* xs),
     (:elem_in_helper, elem_in_helper, (xs, a) -> 2a * sum(abs2, xs; init = 0.0), (xs, a) -> 4a .* xs),
     (:elem_regions, elem_regions, (xs, a) -> a * sum(xs)^2, (xs, a) -> fill(2a * sum(xs), length(xs))),
     (:elem_keywords, elem_keywords, (xs, a) -> 2(a + 1) * sum(xs), (xs, a) -> fill(2(a + 1), length(xs))),
@@ -495,6 +521,22 @@ const ELEMENT_POINTS = [(xs, a) for xs in (Float64[], [0.5], [1.0, -2.0, 3.0]) f
             @test dxs ≈ gradient(xs, a)
         end
     end
+end
+
+@testset "a child kernel in $name" for (name, f) in (
+        (:range, xs -> extrema(abs2, xs)), (:found, xs -> findfirst(>(0), xs)),
+        (:all_found, xs -> findall(>(0), xs)), (:kept, xs -> filter(>(0), xs)),
+        (:best, xs -> argmax(abs2, xs)), (:average, xs -> Statistics.mean(abs2, xs)),
+        (:left, xs -> foldl((x, y) -> x + 2y, xs; init = 1.0)),
+        (:right, xs -> foldr((x, y) -> x + 2y, xs)),
+        (:both, xs -> mapreduce(abs2, (x, y) -> x + 2y, xs)),
+        (:running, xs -> accumulate((x, y) -> x + 2y, xs)))
+    k = prepare(elem_searches; want = name)
+    xs = [1.0, -2.0, 3.0, 0.5]
+    @test k(xs) == f(xs)
+    # The specification itself looked its kernel up for every element, which
+    # inference cannot see through.
+    @test only(Base.return_types(k, (Vector{Float64},))) == only(Base.return_types(f, (Vector{Float64},)))
 end
 
 @testset "the elements' types, and names that are not Julia's functions" begin
