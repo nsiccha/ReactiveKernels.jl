@@ -1624,7 +1624,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     BT = dotted === nothing ? nothing : types[dotted]
     dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
     T = _static_type(f, types...)
-    if product && T isa DataType && isconcretetype(T) && T <: Array
+    if (product || f === Base.zero) && T isa DataType && isconcretetype(T) && T <: Array
         op = _scalar_array_op(f, types)
         if op !== nothing
             scaled = _decompose_scalar_array(ctx, op, args, types, T, dotted, BT, lazy_scale)
@@ -3028,8 +3028,9 @@ end
 # a call of `f` (`*`, `/`, `\` or `_native_mul`) with arguments of the
 # concrete `types` is that method, else `nothing`. Callers also require the
 # result to be an `Array`, as the broadcast of a range or of an adjoint vector
-# is not.
+# is not. `zero(x)` of an array of numbers is `zero.(x)` in the same way.
 function _scalar_array_op(f, types)
+    f === Base.zero && return length(types) == 1 && _bits_number_array(types[1]) ? f : nothing
     op = f === _native_mul ? Base.:* : f
     length(types) == 2 && all(t -> t isa DataType && isconcretetype(t), types) &&
         _scalar_array_method(op, types...) || return nothing
@@ -3037,6 +3038,9 @@ function _scalar_array_op(f, types)
     f === _native_mul && !_native_mul_forwards(types) && return nothing
     op
 end
+
+_bits_number_array(T) = T isa DataType && isconcretetype(T) && T <: Array && ndims(T) >= 1 &&
+    eltype(T) <: Number && isbitstype(eltype(T))
 
 _scale_operator(f) = f === Base.:* || f === _native_mul || f === Base.:/ || f === Base.:\
 
@@ -4217,7 +4221,8 @@ end
 function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
                                     stmt::Expr)
     lhs, rhs = stmt.args
-    _cell_array_has(rhs, prog.composed) || return Any[stmt]
+    _cell_array_has(rhs, prog.composed) || prog.loop_depth > 0 && _nonalloc_authored_call(rhs) ||
+        return Any[stmt]
     all(name -> haskey(types, name), _nonalloc_value_names!(Set{Symbol}(), rhs)) ||
         return Any[stmt]
     ctx = _FusedDecomposition(@__MODULE__, Dict{Symbol,Any}(s => s for s in keys(types)),
@@ -4235,6 +4240,12 @@ function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
     push!(ctx.stmts, Expr(:(=), lhs, d[1]))
     ctx.stmts
 end
+
+# A recipe that is one call of a function (`z = cumsum(c)`), as a scan's step
+# spells it: the call itself, with no table entry. Inside a loop it takes the
+# decomposition above too, so its array is filled again at every iteration.
+_nonalloc_authored_call(rhs) = Meta.isexpr(rhs, :call) && rhs.args[1] isa GlobalRef &&
+    rhs.args[1].mod !== (@__MODULE__)
 
 # The bare names an expression reads as values: not a keyword's name
 # (`dims` in `cumprod(x; dims = 2)`), nor indexing syntax (`end`, `begin`,
@@ -4384,7 +4395,7 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
             j = _step!(prog, _row_product_parent, _nonalloc_slot(Vector{eltype(argtypes[1])}))
             return Any[Expr(:(=), lhs, Expr(:call, wrap, _step_call(j, callargs...)))]
         end
-        # `a * x`, `x / a` and `a \ x` are broadcasts (`_scalar_array_op`). The
+        # `a * x`, `x / a`, `a \ x` and `zero(x)` are broadcasts (`_scalar_array_op`). The
         # in-place layer's `/` and `\` instead require a pre-sized destination,
         # which a plate cell of another length does not have.
         scaled = _scalar_array_op(op, argtypes)

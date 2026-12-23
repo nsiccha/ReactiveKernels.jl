@@ -698,6 +698,44 @@ end
         @test viewed([1.0, 2.0, 3.0]) == -5.0
     end
 
+    @testset "the zero of an array fills a buffer of its own" begin
+        # On a line of its own and inside an expression.
+        steady(k, args...) = (k(args...); k(args...); @allocated k(args...))
+        alone = @kernel zero_alone(x) = z = zero(x)
+        inside = @kernel zero_inside(x) = z = zero(x) .+ x
+        for x in ([1.0, 2.0], [1.0 2.0; 3.0 4.0], [1, 2, 3], Float64[]), spec in (alone, inside)
+            k = prepare_nonallocating(spec, x)
+            @test k(x) == prepare(spec)(x) && typeof(k(x)) === typeof(x)
+            @test steady(k, x) == 0
+        end
+    end
+
+    @testset "a line of a scan's step that is one call refills its buffer" begin
+        steady(k::F, x, n) where {F} = (k(x, n); k(x, n); @allocated k(x, n))
+        # The result of `f(state)` is read in its own iteration, and becomes
+        # the next state in the second kernel, whose step needs two buffers.
+        within(f) = @eval @kernel $(gensym(:called_within))(x::Vector{Float64}, n::Int) = begin
+            first_entries = scan(1:n; init = x) do state, t
+                changed = $f(state)
+                next = 0.5 .* changed .+ t .+ state
+                (next, next[1])
+            end
+            total::Float64 = sum(first_entries)
+        end
+        carried(f) = @eval @kernel $(gensym(:called_carried))(x::Vector{Float64}, n::Int) = begin
+            first_entries = scan(1:n; init = x) do state, t
+                next = $f(state)
+                (next, next[1] + t)
+            end
+            total::Float64 = sum(first_entries)
+        end
+        for f in (:zero, :cumsum, :-, :copy, :sort), spec in (within(f), carried(f))
+            k, x = prepare_nonallocating(spec), [2.0, -1.0, 0.5]
+            @test k(x, 7) == prepare(spec)(x, 7) && x == [2.0, -1.0, 0.5]
+            @test steady(k, x, 3) == steady(k, x, 60) == 0
+        end
+    end
+
     @testset "qualified callees decompose like bare names" begin
         spec = @kernel qualified_calls(x::Vector{Float64}) = begin
             l::Vector{Float64} = QualifiedCalleeFixture.logistic.(x)

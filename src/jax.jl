@@ -10677,6 +10677,12 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
         return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                       _jax_broadcast_padded(meta, R))
     end
+    # `zero.(x)` and `one.(x)` read no entry.
+    if (f === zero || f === one) && R > 0 && length(padded) == 1 && ctx.host === nothing &&
+       _jax_is_array(only(padded).T) && eltype(only(padded).T) <: Number && !_jax_ragged(only(padded).T)
+        return _PyVal((f === one ? "jnp.ones_like(" : "jnp.zeros_like(") * only(padded).code * ")", T, false,
+                      _jax_extent(meta), "", _jax_broadcast_padded(meta, R))
+    end
     # A function of each vector of a padded vector of vectors (`Diagonal.(rows)`
     # of a ragged plate's per-cell arguments) maps over the rows, each a padded
     # vector of its length, as a plate maps its cells: Julia applies `f` to
