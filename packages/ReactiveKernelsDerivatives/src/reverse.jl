@@ -34,8 +34,10 @@ times!(b::Builder, c, p) = is_one(p) ? c : is_one(c) ? p :
 plain_number(x) = x
 plain_number(x::Float64) = isinteger(x) && abs(x) < 2.0^31 ? Int(x) : x
 
-# A function in an expression of the table: named there, or a name of Base.
+# A function in an expression of the table: named there, a name of Base, or the
+# function itself.
 table_name(x::GlobalRef) = x
+table_name(x::Function) = GlobalRef(parentmodule(x), nameof(x))
 table_name(x::Symbol) = GlobalRef(Base, x)
 table_name(x) = refuse("the derivative `", x, "`")
 named(ref::GlobalRef) = getglobal(ref.mod, ref.name)
