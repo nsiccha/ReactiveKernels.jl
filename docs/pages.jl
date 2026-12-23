@@ -59,7 +59,7 @@ const SITE_PAGES = [
         "JAX compiler options" => "jax-compiler-options.md",
         "JAX ODE solves" => "jax-ode.md",
         "WebGPU shaders" => "webgpu.md",
-        "WebGPU: populations and lists" => "webgpu-populations.md",
+        "WebGPU: populations, lists and records" => "webgpu-populations.md",
         "WebGPU on your device" => "webgpu-timing.md",
         "Derivative graphs" => "manual-derivative-rules.md",
     ],

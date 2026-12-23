@@ -60,6 +60,37 @@ for (name, op, start) in ((:any, :_some, false), (:all, :_every, true))
     @eval @inline Base.$name(a::DeviceArray{Bool}; dims = :) = $name(identity, a; dims)
 end
 
+# Running results, `cumsum(a; dims = 2)` and `accumulate(max, x)`. Base finds the axis
+# with types that Julia knows only while it runs, which allocates. Without `dims` the
+# entries follow each other as in memory.
+@inline function Base.accumulate(op, a::DeviceArray{T}; dims = nothing, init = nothing) where {T}
+    R = Base.promote_op(op, init === nothing ? T : typeof(init), T)
+    accumulate!(op, similar(a, R), a; dims, init)
+end
+@inline function Base.accumulate!(op, out::DeviceArray, a::AbstractArray; dims = nothing, init = nothing)
+    size(out) == size(a) || (fail!(out.arena, WRONG_SHAPE); return out)
+    side, n, blocks = dims === nothing ? (1, length(a), 1) : _lanes(size(a), dims)
+    for block in 1:blocks, k in 1:n, i in 1:side
+        at = i + side * (k - 1 + n * (block - 1))
+        out[at] = k > 1 ? op(out[at-side], a[at]) : init === nothing ? Base.reduce_first(op, a[at]) : op(init, a[at])
+    end
+    out
+end
+# The sum of a vector adds in blocks, as Base does by a method that calls itself, so that
+# an entry far down is not off by the rounding of every sum before it.
+@inline function Base.cumsum!(out::DeviceArray{R}, v::AbstractVector; dims::Integer = 1) where {R}
+    size(out) == size(v) || (fail!(out.arena, WRONG_SHAPE); return out)
+    dims == 1 || return copyto!(out, v)
+    before = part = _neutral(Base.add_sum, R)
+    for i in 1:length(out)
+        part = Base.add_sum(part, convert(R, v[i]))
+        value = Base.add_sum(before, part)
+        out[i] = value
+        i % 128 == 0 && ((before, part) = (value, _neutral(Base.add_sum, R)))
+    end
+    out
+end
+
 """
     Positions{N}
 
