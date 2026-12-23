@@ -355,14 +355,16 @@ def _rk_broadcast_cell_axis(value: Any, shape: tuple) -> Any:
     return jax.tree.map(widen, value)
 """
 const _JAX_SAME_WIDTH = """
-def _rk_same_width(rows, lengths):
+def _rk_same_width(rows, lengths, stretch=False):
     # Padded rows whose stored widths differ: each is widened to the widest,
     # its last valid entry repeated, as padding repeats it. Rows of one
-    # stored width are returned as they are.
+    # stored width are returned as they are. With `stretch`, a row of one
+    # entry stands beside longer ones: that entry fills it, since a running
+    # sum or a store leaves other values after the end.
     width = max(row.shape[0] for row in rows)
     def widen(row, n):
         if row.shape[0] == width:
-            return row
+            return jnp.where(n == 1, row[:1], row) if stretch else row
         if row.shape[0] == 0:
             return jnp.zeros((width,), dtype=row.dtype)
         return row[jnp.minimum(jnp.arange(width), jnp.maximum(n - 1, 0))]
@@ -483,7 +485,7 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
         widened = _jax_fresh(ctx, :rows)
         _jax_emit!(ctx, widened * " = " * _jax_helper!(ctx, "_rk_same_width", _JAX_SAME_WIDTH) *
             "((" * join((first(r) for r in rows), ", ") * ",), (" *
-            join((last(r) for r in rows), ", ") * ",))")
+            join((last(r) for r in rows), ", ") * ",)" * (several && !equal_sizes ? ", True)" : ")"))
         for (k, row) in enumerate(rows)
             codes[first(row)] = widened * "[" * string(k - 1) * "]"
         end
@@ -1542,11 +1544,11 @@ function _jax_fresh_array(ctx::_JaxContext, ex)
                 :typed_hcat) && return true
     ex.head === :. && return Meta.isexpr(ex.args[2], :tuple)
     if ex.head === :ref
-        any(i -> _jax_written_slice(i) || i isa Symbol && haskey(ctx.locals, i) &&
-                 _jax_is_array(ctx.locals[i].T), ex.args[2:end]) && return true
-        x = ex.args[1] isa Symbol ? get(ctx.locals, ex.args[1], nothing) : nothing
-        x === nothing && return !_jax_names_array(ctx, ex.args[1])
-        return _jax_eltype(x.T) isa Type && _jax_eltype(x.T) <: Number
+        # Chosen rows of a vector of rows are still the rows of that vector.
+        T = _jax_source_type(ctx, ex.args[1])
+        T === nothing && return !_jax_names_array(ctx, ex.args[1]) ||
+            any(_jax_written_slice, ex.args[2:end])
+        return _jax_eltype(T) isa Type && _jax_eltype(T) <: Number
     end
     ex.head === :call || return false
     f, arguments = ex.args[1], ex.args[2:end]
@@ -1559,6 +1561,13 @@ function _jax_fresh_array(ctx::_JaxContext, ex)
     f isa Type && return f <: Array
     any(g -> g === f, (zeros, ones, fill, similar, copy, deepcopy, collect, zero, vcat, hcat)) ||
         length(arguments) > 1 && any(g -> g === f, (+, -, *, /))
+end
+# The type of a local, or of a field of one; `nothing` where source does not tell.
+function _jax_source_type(ctx::_JaxContext, ex)
+    ex isa Symbol && return haskey(ctx.locals, ex) ? ctx.locals[ex].T : nothing
+    Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol || return nothing
+    T, field = _jax_source_type(ctx, ex.args[1]), ex.args[2].value
+    T isa DataType && hasfield(T, field) ? fieldtype(T, field) : nothing
 end
 # Whether `ex` hands on a local that is no number, or an array the kernel
 # captured or its module holds; a length and a size are numbers.
@@ -1683,6 +1692,14 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
             _jax_error("mutation through a row alias or helper argument needs reference writeback", _jax_where(ctx))
         indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
         position = _jax_store_position(ctx, target, lhs, indexed)
+        if _jax_ragged(target.T) && _jax_vector_like(v.T) && !isempty(_jax_row_lengths(target))
+            # The rows keep their lengths, which a loop could not carry.
+            v = _jax_bind!(ctx, :row, v)
+            n = isempty(v.extent) ? "jnp.shape(" * v.code * ")[0]" : v.extent
+            kept = _jax_row_lengths(target) * position
+            n == kept || _jax_masked_check(ctx, _PyVal("(" * n * " == " * kept * ")", Bool),
+                repr("a store cannot replace a row by one of another length in JAX"))
+        end
         name = _jax_fresh(ctx, lhs.args[1])
         stored = _jax_stored(ctx, _jax_eltype(target.T), v)
         update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
@@ -3542,7 +3559,7 @@ end
 function _jax_loop_carried(ctx::_JaxContext, result::AbstractString, k::Int, v::_PyVal,
                            after::_PyVal = v)
     carried = _PyVal(result * "[" * string(k - 1) * "]", v.T, false, v.extent, v.limit,
-                     v.padded, _jax_carried_origin(v))
+                     v.padded, _jax_carried_origin(v), v.field_extents)
     if carried.origin === nothing
         carried = _jax_authored_branch_types(carried, v, after)
         if carried.origin isa NamedTuple && haskey(carried.origin, :authored_type_alternatives)
@@ -3790,7 +3807,8 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
         isempty(names) || _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") *
                                          " = " * carry)
         for (n, name, v) in zip(carried, names, initial)
-            ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v))
+            ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v),
+                                    v.field_extents)
         end
         # A range with a data end may take no step where the loop runs.
         take_step() = _jax_with_data_reach(!(lo.static && hi.static)) do
@@ -4070,7 +4088,8 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
         isempty(names) || _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") *
                                          " = " * run_carry)
         for (n, name, v) in zip(carried, names, initial)
-            ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v))
+            ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v),
+                                    v.field_extents)
         end
         index = _jax_fresh(ctx, _jax_loop_hint(var))
         _jax_emit!(ctx, index * " = jnp.minimum(" * _py_infix("+", [lo.code, step]) * ", " *

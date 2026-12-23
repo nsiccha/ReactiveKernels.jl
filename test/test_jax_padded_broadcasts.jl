@@ -180,3 +180,83 @@ end
             (0.7, [[1.0, 2.0, 3.0]], [1], base, shift); prepare = :arguments)
     end
 end
+
+# A running sum and a store change a row and leave other values after its end.
+# A row of one entry is still stretched to its own entry, on either side.
+@kernel jax_stretched_running(a::Float64, A::Vector{Vector{Float64}}, B::Vector{Vector{Float64}}) = begin
+    lp = plate(A, B, Ref(a)) do r, o, scale
+        t = cumsum(scale .* r)
+        sum(t .+ o) + sum(abs2, o .- t) + sum(o .* t .* r)
+    end
+    total = sum(lp)
+    return total
+end
+@kernel jax_stretched_store(a::Float64, A::Vector{Vector{Float64}}, B::Vector{Vector{Float64}}) = begin
+    lp = plate(A, B, Ref(a)) do r, o, scale
+        let b = copy(r)
+            b[1] = scale
+            sum(b .* o)
+        end
+    end
+    total = sum(lp)
+    return total
+end
+# A row replaced by one of its own length, and by one of another.
+@kernel jax_replaced_row(a::Float64, rows::Vector{Vector{Float64}}, x::Vector{Float64}) = begin
+    total = let b = copy(rows)
+        b[2] = a .* x
+        sum(b[1]) + 10 * sum(b[2]) + 100 * sum(b[3])
+    end
+    return total
+end
+# A loop that stores into the copy of a group keeps the lengths of its rows.
+@kernel jax_loop_group(a::Float64, groups::Vector{Vector{Vector{Float64}}}) = begin
+    lp = plate(groups, Ref(a)) do rows, scale
+        let c = collect(rows)
+            for k in 1:length(c)
+                c[k] = (scale + k) .* c[k]
+            end
+            sum(c[1]) + 10 * sum(c[end])
+        end
+    end
+    total = sum(lp)
+    return total
+end
+
+@testset "jax_source: a changed row of one entry is stretched to that entry" begin
+    A = [[1.0], [1.0, 2.0, 3.0], [2.0, 4.0], [5.0]]
+    B = [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [7.0], [6.0]]
+    @test prepare(jax_stretched_store; want = :total)(2.0, A, B) == 12 + 15 + 42 + 12
+    for spec in (jax_stretched_running, jax_stretched_store)
+        native = prepare(spec; want = :total)
+        rk_jax_available() || continue
+        r = rk_jax_evaluate(jax_source(spec; want = :total), :kernel, (0.5, A, B); grad = true)
+        @test r.value ≈ native(0.5, A, B)
+        # At most quadratic in `a`, so this difference is the derivative.
+        @test r.grad ≈ (native(1.5, A, B) - native(-0.5, A, B)) / 2
+    end
+end
+
+@testset "jax_source: a loop over a copied group keeps its rows' lengths" begin
+    groups = [[[1.0, 2.0, 3.0], [4.0]], [[5.0, 6.0]]]
+    native = prepare(jax_loop_group; want = :total)
+    if rk_jax_available()
+        src = jax_source(jax_loop_group; want = :total, data = (; groups))
+        r = rk_jax_evaluate(src, :kernel, (0.5, groups); grad = true, prepare = true)
+        @test r.value ≈ native(0.5, groups)
+        @test r.grad ≈ native(1.5, groups) - native(0.5, groups)
+    end
+end
+
+@testset "jax_source: a store keeps the length of the row it replaces" begin
+    rows = [[1.0, 2.0], [3.0, 4.0, 5.0], [6.0]]
+    if rk_jax_available()
+        src = jax_source(jax_replaced_row; want = :total)
+        x = [7.0, 8.0, 9.0]
+        r = rk_jax_evaluate(src, :kernel, (2.0, rows, x); grad = true)
+        @test r.value ≈ 3 + 10 * 48 + 600
+        @test r.grad ≈ 240
+        # One entry would have filled the whole row.
+        @test_throws "another length" rk_jax_evaluate(src, :kernel, (2.0, rows, [7.0]))
+    end
+end
