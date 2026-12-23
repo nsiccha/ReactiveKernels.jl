@@ -89,6 +89,32 @@ function plain_matrices(A, B)
     total
 end
 
+# A whole-number exponent.
+@kernel whole_number(s::Int, x::Vector{Float64}) = begin
+    r = x ./ exp(s)
+    total = sum(r)
+    return total
+end
+@kernel whole_number_plate(s::Int, x::Vector{Float64}) = begin
+    scale = exp(s)
+    r = plate(x) do xi
+        xi / scale
+    end
+    total = sum(r)
+    return total
+end
+plain_whole_number(s, x) = sum(x ./ exp(s))
+
+@testset "a whole-number exponent" begin
+    x = [sin(3i) for i in 1:1000]
+    for kernel in (whole_number, whole_number_plate)
+        for k in (prepare(kernel), prepare_nonallocating(kernel, 2, x))
+            @test k(2, x) ≈ plain_whole_number(2, x) rtol = 1e-12
+            @test least_ratio(k, plain_whole_number, 2, x) < LIMIT
+        end
+    end
+end
+
 @testset "a plate over matrices against a plain loop" begin
     A, B = [sin(i * j) for i in 1:100, j in 1:20], [cos(i + j) for i in 1:100, j in 1:20]
     for k in (prepare(plate_matrices), prepare_nonallocating(plate_matrices, A, B))

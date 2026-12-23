@@ -244,8 +244,10 @@ end
 @_record_source @inline _rk_div_by_unit_of(y::Real, c::Real, ::_RwExp, x::Real) =
     _rk_times_exp(y, -convert(_rw_float(c, x), x)) / c
 
+# The numbers whose exponential is a built-in float's: `exp(2)` is `exp(2.0)`.
+const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 # The parameter-only part of a rewritten division can run before a loop.
-# Only built-in floats have a pure, total reciprocal exponential: the generic
+# Only built-in floats and integers have a pure, total reciprocal exponential: the generic
 # method does no work, so a matrix or a user number keeps the original helper
 # at its original call site (including its exceptions and dispatch).
 # The lowering keeps this work inside the nonempty-plate guard. A cell reads
@@ -254,26 +256,26 @@ end
 # overflowed one is NaN, in a cell's value, and in reverse mode for an arm no
 # cell takes (a lazy denominator's, or a law's guard on its parameters).
 @_record_source @inline _rk_div_by_scale(f, x) = nothing
-@_record_source @inline _rk_div_by_scale(f::_RwExp, x::Base.IEEEFloat) = _rk_inv_of(f, x)
+@_record_source @inline _rk_div_by_scale(f::_RwExp, x::_RwPlainNumber) = _rk_inv_of(f, x)
 @_record_source @inline _rk_div_by_of(y, f, x, scale) = _rk_div_by_of(y, f, x)
-@_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
+@_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::_RwPlainNumber,
                                     scale::Base.IEEEFloat) = y * scale
 
 # A dotted division by one number's exponential (`y ./ exp(x)`) takes the two
 # equal factors of `_rk_times_exp` once for all entries. Each entry multiplies
 # by them as it would by its own, so its value is the same, and no copy of the
-# broadcast is needed for an overflowed reciprocal. Built-in floats only: for
+# broadcast is needed for an overflowed reciprocal. Built-in numbers only: for
 # any other `x` the part is `nothing` and the helper runs as it does without it.
 @_record_source @inline _rk_half_scale(f, x) = nothing
-@_record_source @inline _rk_half_scale(::_RwExp, x::Base.IEEEFloat) = exp(-x / 2)
+@_record_source @inline _rk_half_scale(::_RwExp, x::_RwPlainNumber) = exp(-float(x) / 2)
 @_record_source @inline _rk_div_by_half_of(y, f, x, half) = _rk_div_by_of(y, f, x)
-@_record_source @inline _rk_div_by_half_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
+@_record_source @inline _rk_div_by_half_of(y::Real, ::_RwExp, x::_RwPlainNumber,
                                          half::Base.IEEEFloat) = y * half * half
 @_record_source @inline _rk_unit_half_scale(c, f, x) = nothing
-@_record_source @inline _rk_unit_half_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+@_record_source @inline _rk_unit_half_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
     exp(-convert(_rw_float(c, x), x) / 2)
 @_record_source @inline _rk_div_by_unit_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
-@_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::Base.IEEEFloat,
+@_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::_RwPlainNumber,
                                               half::Base.IEEEFloat) = y * half * half / c
 
 # A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
@@ -293,10 +295,10 @@ end
 # condition the loop never changes (`_plate_shared_branch`). Built-in floats
 # only.
 @_record_source @inline _rk_div_by_unit_scale(c, f, x) = nothing
-@_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+@_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
     _rk_finite_exp(-convert(_rw_float(c, x), x))
 @_record_source @inline _rk_div_by_finite_scale(f, x) = nothing
-@_record_source @inline _rk_div_by_finite_scale(::_RwExp, x::Base.IEEEFloat) = _rk_finite_exp(-x)
+@_record_source @inline _rk_div_by_finite_scale(::_RwExp, x::_RwPlainNumber) = _rk_finite_exp(-float(x))
 # `exp(t)` where it is finite: `log(floatmax)` itself may round up, so the
 # bound is strict, and a NaN `t` is not below it.
 @_record_source @inline _rk_finite_exp(t::Base.IEEEFloat) =
@@ -304,7 +306,7 @@ end
 # The reciprocal the cells of that copy read, for a unit division as
 # `_rk_div_by_scale` is for `_rk_div_by_of` (`_rw_part_value`).
 @_record_source @inline _rk_div_by_unit_inv(c, f, x) = nothing
-@_record_source @inline _rk_div_by_unit_inv(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+@_record_source @inline _rk_div_by_unit_inv(c::Real, ::_RwExp, x::_RwPlainNumber) =
     exp(-convert(_rw_float(c, x), x))
 # Whether such a part selects the copy whose cells read it, and what they read.
 @_record_source @inline _rk_part_ok(part) = false
