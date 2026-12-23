@@ -207,6 +207,18 @@ _runtime_collect(itr) = Base.inferencebarrier(collect)(itr)::Array
 _runtime_broadcast(f, xs) = Base.inferencebarrier(broadcast)(f, xs)
 _runtime_broadcast(f, xs::Array) = Base.inferencebarrier(broadcast)(f, xs)::Array
 
+# Whether a callable or a type is one of a few known ones is asked by identity.
+# `x in (axes, size)` and a hashed set compare with `==` and `hash` instead,
+# which Julia compiles for the candidate's own type: one version per operation
+# type of a model, and for a callable that holds a program a hash of all of it,
+# which then also runs. Generic functions and types are identical when equal.
+Base.@nospecializeinfer function _identical_in(@nospecialize(x), items::Vector{Any})
+    for item in items
+        item === x && return true
+    end
+    false
+end
+
 # A package may give its own callable type a name and a module:
 # BayesianRegressionModels defines `nameof` and `parentmodule` for its
 # components, which are `Function`s. A caller that asks `nameof(::Function)`

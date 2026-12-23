@@ -138,6 +138,13 @@ are recorded in the git history only.
   `prepare_device` allocated on every call when it had about 30 inputs or more.
   An input that the method writes before it reads it is no longer copied in, and
   a loop that carries many arrays compiles to less code.
+- **Fixed:** `prepare_nonallocating(procedure)`, `prepare_single` and
+  `prepare_device` compiled a method with a loop again each time it was prepared.
+  For a NUTS step that took 7 s. The compiled code is used again now.
+- **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
+  two computations when a kernel came from an object, as `extract(object; want = :y)`
+  or `object.y` gives it. They used one and ignored the other. They refuse it now,
+  as for any other kernel.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.

@@ -65,25 +65,43 @@ _PRCtx(mod::Module, counter::Int) = _PRCtx(mod, counter, Dict{Symbol,Any}())
 _pr_tmp!(ctx::_PRCtx, base = :t) = (ctx.counter += 1; Symbol(ctx.prefix, base, ctx.counter))
 
 # Resolve a call head to its function object and the reference the emitted
-# code calls. A head that does not resolve to a constant global is opaque.
-function _pr_resolve(head, mod::Module)
+# code calls, or `nothing` for a head that does not resolve to a constant
+# global. Nothing is spelled out here: the lenient callers ask about every call
+# head of a program, and a head can be a whole plate program.
+function _pr_try_resolve(head, mod::Module)
     if head isa Symbol
-        isdefined(mod, head) && isconst(mod, head) || _pr_fail("unresolved call `$head`")
+        isdefined(mod, head) && isconst(mod, head) || return nothing
         return getglobal(mod, head), GlobalRef(mod, head)
     elseif head isa GlobalRef
-        isdefined(head.mod, head.name) && isconst(head.mod, head.name) ||
-            _pr_fail("unresolved call `$head`")
+        isdefined(head.mod, head.name) && isconst(head.mod, head.name) || return nothing
         return getglobal(head.mod, head.name), head
     elseif Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode
-        parent, _ = _pr_resolve(head.args[1], mod)
-        parent isa Module || _pr_fail("call head `$head` is not a module member")
+        resolved = _pr_try_resolve(head.args[1], mod)
+        resolved === nothing && return nothing
+        parent = first(resolved)
+        parent isa Module || return nothing
         name = head.args[2].value
-        isdefined(parent, name) && isconst(parent, name) || _pr_fail("unresolved call `$head`")
+        isdefined(parent, name) && isconst(parent, name) || return nothing
         return getglobal(parent, name), GlobalRef(parent, name)
     elseif head isa Function || head isa Type
         return head, head
     end
-    _pr_fail("opaque call head `$head`")
+    nothing
+end
+
+# The same, for a caller that needs the function: a head that does not resolve
+# is opaque, and only this failure prints the head.
+function _pr_resolve(head, mod::Module)
+    resolved = _pr_try_resolve(head, mod)
+    resolved === nothing || return resolved
+    member = Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode
+    if member
+        # A parent that does not resolve fails as itself.
+        parent, _ = _pr_resolve(head.args[1], mod)
+        parent isa Module || _pr_fail("call head `$head` is not a module member")
+    end
+    head isa Symbol || head isa GlobalRef || member ?
+        _pr_fail("unresolved call `$head`") : _pr_fail("opaque call head `$head`")
 end
 
 # A head that resolves is its function; any other head (a program-local
@@ -93,13 +111,10 @@ end
 function _pr_resolve_lenient(head, ctx)
     value = _pr_known_value(head, ctx)
     value === nothing || return something(value), head
-    try
-        return _pr_resolve(head, ctx.mod)
-    catch err
-        err isa _PRIneligible || rethrow()
-        h = head isa Expr ? _pr_flatten_head(head, ctx) : head
-        return nothing, h
-    end
+    resolved = _pr_try_resolve(head, ctx.mod)
+    resolved === nothing || return resolved
+    h = head isa Expr ? _pr_flatten_head(head, ctx) : head
+    nothing, h
 end
 _pr_flatten_head(head, ctx) = head
 
@@ -334,12 +349,12 @@ end
 # ---------------------------------------------------------------- partials
 
 # Calls whose result carries no derivative: predicates, integer and Boolean
-# arithmetic, shape and conversion queries.
-const _PR_NONDIFF = Set{Any}(Any[Base.:<, Base.:>, Base.:<=, Base.:>=, Base.:(==), Base.:!=,
+# arithmetic, shape and conversion queries. Asked by identity (`_identical_in`).
+const _PR_NONDIFF = Any[Base.:<, Base.:>, Base.:<=, Base.:>=, Base.:(==), Base.:!=,
     Base.:!, Base.isfinite, Base.isnan, Base.isinf, Base.iszero, Base.isone, Base.signbit,
     Base.length, Base.size, Base.axes, Base.eachindex, Base.firstindex, Base.lastindex,
     Base.eltype, Base.typeof, Base.zero, Base.one, Base.oneunit, Base.:&, Base.:|, Base.xor,
-    Base.isodd, Base.iseven, Base.Int, Base.round, Base.floor, Base.ceil, Base.trunc, Base.sign])
+    Base.isodd, Base.iseven, Base.Int, Base.round, Base.floor, Base.ceil, Base.trunc, Base.sign]
 
 # Calls whose partials are better spelled through their own result `y` than by
 # DiffRules' recomputation (`exp′(x) = exp(x)` would call `exp` twice).
@@ -481,7 +496,7 @@ function _pr_activity!(active::Set{Symbol}, stmts)
             _symbol_in(s.rhs, active) && push!(active, s.lhs)
         elseif s isa _PRCall
             # `_rw_float` computes a stable form's float type.
-            (s.f in _PR_NONDIFF || s.f === _rw_float) && continue
+            (_identical_in(s.f, _PR_NONDIFF) || s.f === _rw_float) && continue
             any(a -> a isa Symbol && a in active, s.args) && push!(active, s.lhs)
         elseif s isa _PRBranch
             _pr_activity!(active, s.then_stmts)
@@ -909,20 +924,16 @@ end
 
 # Calls whose results carry no derivative at the program level: type, shape
 # and schedule queries, and the plate's own scaffolding.
-const _PR_PROGRAM_INERT = Set{Any}(Any[Base.typeof, Base.eltype, Base.axes, Base.size,
+const _PR_PROGRAM_INERT = Any[Base.typeof, Base.eltype, Base.axes, Base.size,
     Base.length, Base.eachindex, Base.isempty, Base.CartesianIndices, Base.CartesianIndex, Base.:!,
     _promote_op, _plate_result_eltype, _plate_require_axes, _plate_broadcast_shape,
     _plate_simd_cells, _plate_spans_axis, _plate_total_seed,
-    Base.zero, Base.one, Base.:<, Base.:(==)])
+    Base.zero, Base.one, Base.:<, Base.:(==)]
 
 function _pr_call_function(head, mod::Module, values::Dict{Symbol,Any})
     head isa Symbol && haskey(values, head) && return values[head]
-    try
-        first(_pr_resolve(head, mod))
-    catch err
-        err isa _PRIneligible || rethrow()
-        nothing
-    end
+    resolved = _pr_try_resolve(head, mod)
+    resolved === nothing ? nothing : first(resolved)
 end
 
 # Symbols an expression reads, outside inert calls.
@@ -950,7 +961,7 @@ function _pr_reads!(found::Set{Symbol}, ex, mod, values;
         end
         if ex.head === :call
             f = _pr_call_function(ex.args[1], mod, values)
-            f !== nothing && f in _PR_PROGRAM_INERT && return found
+            f !== nothing && _identical_in(f, _PR_PROGRAM_INERT) && return found
             for a in ex.args[2:end]
                 _pr_reads!(found, a, mod, values; ignore_bindings, cell_reads)
             end

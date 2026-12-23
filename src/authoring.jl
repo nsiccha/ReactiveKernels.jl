@@ -7931,7 +7931,10 @@ end
 Base.@nospecializeinfer function _kernel_merge(
         @nospecialize(specs::Tuple{Vararg{KernelSpec}}), @nospecialize(chosen::KernelSpec),
         @nospecialize(replace = ()))
-    replaced = replace isa Symbol ? Symbol[replace] : Symbol[name for name in replace]
+    replaced = Symbol[]
+    for name in (replace isa Symbol ? (replace,) : replace)
+        push!(replaced, name::Symbol)
+    end
     cuts = _kernel_replacements(specs, replaced)
     graph = Graph()
     ports = Dict{Symbol,Value}()

@@ -883,6 +883,12 @@ end
                        reuse = true, schedule = NativeScheduling(chunk_size = 2))
     @test reader(q, b, amount) ==
           vectorize(unbound; batched)(q, b, amount, later.subjects, later.d)
+    # A worker thread stays on the last task it finished until it gets another
+    # one, and that task holds the reader it ran. Every thread gets a task of
+    # its own, so that only the package could still hold the first data.
+    Threads.@threads :static for _ in 1:Threads.nthreads()
+        sum(abs2, rand(8))
+    end
     GC.gc(); GC.gc()
     @test data.value === nothing
 end

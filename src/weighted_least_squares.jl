@@ -72,8 +72,15 @@ end
 # name the body declares is a new variable: it has neither the value nor the
 # declared type of a variable of that name around it, and no value (`nothing`)
 # before the body assigns one.
+#
+# `own` is declared: this function and `_ls_poly` call each other, and there
+# Julia widens an undeclared argument of a recursive call to `Set`. A loop over
+# a `Set` of unknown element type is compiled against whatever `iterate` methods
+# exist for a key set, so a package that adds one (DataStructures does) dropped
+# both functions from the package image.
 function _ls_scope(body, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any},
-        declarations::Dict{Symbol,Any}, own::Set{Symbol} = _ls_own_names!(Set{Symbol}(), body))
+        declarations::Dict{Symbol,Any},
+        own::Set{Symbol} = _ls_own_names!(Set{Symbol}(), body))
     for name in own
         env[name], types[name] = nothing, Any
         delete!(declarations, name)

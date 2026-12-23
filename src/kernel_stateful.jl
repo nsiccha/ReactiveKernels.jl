@@ -1237,7 +1237,7 @@ Base.@nospecializeinfer function _kernel_spec_own_containers(@nospecialize(spec:
     g = spec.graph
     graph = Graph(copy(g.values), copy(g.recipes),
                   Dict{ValueId,Vector{Int}}(id => copy(indices) for (id, indices) in g.producers),
-                  copy(g.aliases), g.version, nothing, copy(g.checks))
+                  copy(g.aliases), g.version, nothing, copy(g.checks), copy(g.definitions))
     signature = spec.call_signature
     _kernel_new_instance(KernelSpec{typeof(signature)},
         (graph, copy(spec.ports), copy(spec.port_order), copy(spec.have_names),
