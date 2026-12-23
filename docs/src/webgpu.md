@@ -46,28 +46,6 @@ It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item
 
 `prepare` compiles the shader. That took 0.1 seconds for a shader of 500 lines and 0.3 seconds for one of 1,800, on an NVIDIA RTX 5060 Ti. Call it when the page opens, not when the reader first asks for a result.
 
-### Lists of different lengths
-
-An input can be a list of vectors, `Vector{Vector{Int}}` or `Vector{Vector{Float64}}`, and the vectors may have different lengths, also none at all. A kernel can make such a list too, and join it:
-
-```@example webgpu
-@kernel by_subject(x::Vector{Float64}, rows::Vector{Vector{Int}}) = begin
-    total::Vector{Float64} = [sum(x[r]) for r in rows]
-    parts::Vector{Vector{Float64}} = [x[r] ./ sum(x[r]) for r in rows]
-    joined::Vector{Float64} = reduce(vcat, parts)
-end
-
-wgsl_source(by_subject, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]];
-            want = (:total, :joined), shared = (:rows,)) isa WGSLSource
-```
-
-The page gives a list as an array of arrays: `rows: [[1, 2, 4], [3]]` among the `inputs`, and `sizes: { total: [2], joined: [4] }`. With `shared`, all items read the one list.
-
-Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], []]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
-
-- **`sizes`:** give the sizes of the results when the lengths are not those of the example. All items have results of one size, and an item whose result has another size fails.
-- **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
-
 ### A page with sliders
 
 A page that runs the same shader again sends only what has changed, and reads back only what it shows:
@@ -85,39 +63,7 @@ print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-sl
 
 Several calls of `run` at once are safe: they take turns.
 
-## A population in one item
-
-An item can simulate a whole population: draw the random effects, compute each subject's curve and give percentiles across the subjects. With one item per posterior draw, a page gets the uncertainty of those percentiles:
-
-```@example webgpu
-using Statistics
-
-absorbed(dose, ka, ke, v, t) = dose * ka / v * t * exp(-min(ka, ke) * t) * phi(abs(ka - ke) * t)
-phi(x) = x == 0 ? one(x) : -expm1(-x) / x
-
-@kernel population(key::Int, typical::Vector{Float64}, L::Matrix{Float64},
-                   dose::Float64, times::Vector{Float64}, n::Int) = begin
-    effects = L * reshape(random_normals(key, 0, 3n), 3, n)
-    cl = exp.(typical[1] .+ effects[1, :])
-    v = exp.(typical[2] .+ effects[2, :])
-    ka = exp.(typical[3] .+ effects[3, :])
-    bands = stack(quantile([absorbed(dose, ka[i], cl[i] / v[i], v[i], t) for i in 1:n],
-                           (0.05, 0.5, 0.95)) for t in times)
-end
-
-L = [0.3 0.0 0.0; 0.05 0.2 0.0; 0.1 0.0 0.4]
-source = wgsl_source(population, 1, log.([5.0, 30.0, 1.1]), L, 100.0, times, 100;
-                     want = :bands, shared = (:dose, :times, :n))
-source isa WGSLSource
-```
-
-`bands` has a row for each percentile and a column for each time. Taking one time after the other keeps the memory of an item small: it holds one number per subject, not all curves.
-
-For 1,000 draws of 100 subjects at 481 times, this took 160 ms on an NVIDIA RTX 5060 Ti, from the inputs in JavaScript to the results in JavaScript. The same kernel as WebAssembly took 490 ms with four workers. The largest relative difference between the two was 1.2e-5.
-
-A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 75 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time.
-
-[Random draws](random.md) are those of Julia for the same key, rounded to 32 bits: `random_uniform`, `random_normal`, `random_gamma`, `random_index`, `random_bool` and the functions that draw several. A key that `random_fold` gives has 64 bits. It can be the key of a draw or of another `random_fold`, be chosen by a branch, or be kept by a loop, but it cannot be a result or an entry of an array.
+[Populations and lists](webgpu-populations.md) shows items that draw random numbers for a whole population, and inputs of different lengths.
 
 ## Numbers have 32 bits
 
@@ -132,6 +78,8 @@ WGSL has no 64-bit numbers, so `Float64` and `Int` are computed with 32 bits. Co
 **A difference of nearly equal numbers loses more, and rewriting it is up to the author of the kernel.** The curve above divides by `ka - ke`: where the two rates nearly meet, few correct digits remain. ReactiveKernels does not rewrite formulas. This form of the same curve has no such difference:
 
 ```@example webgpu
+phi(x) = x == 0 ? one(x) : -expm1(-x) / x
+
 @kernel steady(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = [ka / v * t * exp(-min(ka, ke) * t) * phi(abs(ka - ke) * t) for t in times]
 end
