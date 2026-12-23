@@ -149,6 +149,12 @@ are recorded in the git history only.
 - **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
   of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
   Since 0.2.261 that kernel copied it first, which took twice the memory.
+- `cpp_source` translates `maximum` and `minimum` over one dimension of a
+  matrix of numbers, in both runtimes: `minimum(A; dims = 2)`,
+  `maximum(f, A; dims = 1)`, and either with an `init` of the type of the
+  values. `dims` is written as `1` or `2`, as for `sum`. They raised a
+  `CppEmissionError` before; `jax_source` already translated the forms without
+  `init`.
 
 ## 0.2.277
 
