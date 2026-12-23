@@ -1,7 +1,7 @@
 name = "ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.276"
+version = "0.2.277"
 
 [deps]
 DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
@@ -74,7 +74,7 @@ Enzyme_jll = "0.0.0 - 0.0.301, 0.0.303 - 0.0"
 FFTA = "0.3"
 FourierTools = "0.5.2"
 InverseFunctions = "0.1"
-KernelAbstractions = "0.9.34"
+KernelAbstractions = "0.9.34, 0.10"
 LambertW = "1"
 LogExpFunctions = "0.3.6, 1.0.2"
 OutputSignatures = "0.1.6, 0.2"

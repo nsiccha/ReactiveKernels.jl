@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.277
+
+- KernelAbstractions 0.10 is accepted beside 0.9.34 and later 0.9 versions.
+  Since 0.2.247 an environment that held 0.10 was refused when it resolved,
+  also when it never loaded the extension.
+
 ## 0.2.276
 
 - **Breaking:** `merge` and `compose` refuse two different computations of one
