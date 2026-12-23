@@ -25,9 +25,9 @@ next_result = run([4.0, 5.0, 6.0])
 (; saved, next_result=copy(next_result), input_unchanged=input == [1.0, 2.0, 3.0])
 ```
 
-Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call.
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as an input.
 
-A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, except for an array read once, by a product or elementary dotted expression: `z .+ reshape(v, 1, :)`. Reshaping an input keeps Julia's aliasing.
+A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, except for an array read once, by a product or elementary dotted expression: `z .+ reshape(v, 1, :)`. `permutedims(v)` of a vector follows the same rules. Reshaping an input keeps Julia's aliasing.
 
 The program runs the same recipes as ordinary preparation and routes supported operations through reusable buffers. Operations without an in-place form can still allocate. After the first call, the arrays an authored `scan`'s step builds, such as a carry computed by a dotted call, a comprehension or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while writing the next. A step whose value outlives its iteration allocates afresh at every step instead: an array the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step with a loop statement (not a generator's `sum`), or a plate whose cells are arrays. Any other plate's array follows these rules; a first step run before the loop allocates it once per call. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled, not allocated, on each call.
 
@@ -68,6 +68,8 @@ repeated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
 repeated(parts_of, x)
 ```
 
+[Loops reuse buffers](derivative-kernels.md) too.
+
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
 With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation visits each scan in column order. A scan that feeds another directly can run one column ahead and reuse two buffer columns. Gradient terms keep their order, but a plate cell first totals its terms for a shared scalar.
@@ -105,7 +107,7 @@ write_center!(a, b)
 
 The writer evaluates `sum(x)` once on the whole vector. A final numeric
 broadcast such as `x .+ (h / 2) .* g` on dense vectors can fill the destination
-directly. With MutatingFunctions loaded, pass representative inputs to reuse
+directly. With MutatingFunctions, pass representative inputs to reuse
 private scratch for straight-line dense numerical computations such as matrix
 products and nested arithmetic broadcasts. Concrete declared input types also
 supply this information. The writer copies the result into the destination
@@ -152,16 +154,14 @@ machine integers takes the loop. Other types, offset axes, a one-row matrix and
 mismatched sizes keep the literal operations and their errors, and so does a
 value a plate cell reads at its own rows.
 
-The plan rewrite that recognizes this form is the one every target lowers
-(0.1.615 and later): `jax_source` reads a prepared index's rows in blocks
+Every target recognizes this form: `jax_source` reads a prepared index's rows in blocks
 ([JAX translations](jax-translations.md#Rows-read-at-a-prepared-index)) and
 `cpp_source` emits one loop ([C++ broadcasts](cpp-broadcasts.md#Rows-read-at-an-index)).
 Those source emitters also fuse a sum whose gathered rows another value reads,
 a source region's output included, keeping the gather for that reader; a
 native program keeps the literal operations there. Rows with a declared type
 (`rows::Matrix{Float64} = table[k, :]`) keep them on every target, since the
-conversion can change what the sum reads; before 0.1.615 `jax_source` read
-those in blocks without it.
+conversion can change what the sum reads.
 
 ## Generated program
 

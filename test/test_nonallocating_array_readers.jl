@@ -137,6 +137,76 @@ end
     total = sum(abs2, a) + sum(abs2, b) + sum(abs2, c)
 end
 
+# `permutedims` of a computed vector: beside a matrix, inside a nested broadcast,
+# read twice, in a product and as a result. `transpose` and `adjoint` of one are
+# wrappers, which cost nothing.
+@kernel turned(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    s = exp.(q)
+    a = z .+ permutedims(s)
+    b = z .* sin.(permutedims(q .* 2.0))
+    d = z .- transpose(s) .+ s'
+    total = sum(abs2, a) + sum(b) + sum(abs2, d)
+end
+@kernel turned_twice(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(exp.(q))
+    a = z .+ row
+    total = sum(a) + sum(abs2, row)
+end
+@kernel turned_product(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(cos.(q))
+    c = q * row
+    e = row * permutedims(row)
+    total = sum(abs2, c) + e[1, 1]
+end
+@kernel turned_result(q::Vector{Float64}) = begin
+    s = 2.0 .* q
+    row = permutedims(s)
+end
+# Integers and bits, in a helper: the row of a `BitVector` shares its bits.
+@traceable function turned_weights(q, limit)
+    place = eachindex(q)
+    valid = place .<= limit
+    row = permutedims(valid)
+    low = div.(place .* 2, 3)
+    inside = ifelse.((place .> permutedims(low)) .& row, 1.0, 0.0)
+    ifelse.(row, inside .* q, -1.0)
+end
+@kernel turned_bits(q::Vector{Float64}, limit::Int) = begin
+    w = turned_weights(q, limit)
+    total = sum(w) + sum(abs2, w)
+end
+# A name that holds a vector or, after the branch, a matrix.
+@kernel turned_either(x::Vector{Float64}, A::Matrix{Float64}, flag::Bool) = begin
+    out = begin
+        v = x .> 0
+        w = 2 .* x
+        if flag
+            v = A .> 0
+            w = 2 .* A
+        end
+        u = v
+        (size(permutedims(v)), size(permutedims(w)), size(permutedims(u)))
+    end
+end
+# The same read in place, by a sum and by a dotted call.
+@kernel turned_either_read(x::Vector{Float64}, A::Matrix{Float64}, z::Matrix{Float64}, flag::Bool) = begin
+    out = begin
+        v = 2 .* A
+        w = 2 .* x
+        if flag
+            v = 2 .* x
+            w = 2 .* A
+        end
+        (sum(vec(v)), sum(z .+ reshape(w, 2, 3)))
+    end
+end
+# The caller's own array.
+@kernel turned_input(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(q)
+    a = row .* 3.0
+    total = sum(z .+ a) + sum(row)
+end
+
 # This declaration converts, so the assignment has to run.
 @kernel converted_column(q::Vector{Float64}, z::Matrix{Float64}) = begin
     w = q[1] .* z
@@ -270,6 +340,56 @@ calls(x, f) = x isa Expr ?
     else
         @test_skip "warm product gradients without a copy of the constant matrix"
     end
+end
+
+@testset "permutedims of a vector" begin
+    q = [0.61, -0.23, 1.2, 2.4]
+    x = collect(0.3:0.1:0.8)
+    z = [0.3 -0.2 1.1 0.4; 0.7 0.5 -0.6 0.9; -1.0 0.2 0.1 0.8]
+    check(turned, (:q, :z),
+          [(q, z), (-q, z[1:1, :]), (q[1:1], z[:, 1:1]), (repeat(x, 20), repeat(z, 10, 30))])
+    bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+    # A row that is read twice has a header of its own, which a call keeps. A
+    # gradient makes it anew, as for `reshape`.
+    for spec in (turned_twice, turned_product)
+        plain = prepare(spec; have = (:q, :z), want = :total)
+        kept = prepare_nonallocating(spec; have = (:q, :z), want = :total)
+        # Another length, and back.
+        for (v, m) in ((q, z), (q[1:2], z[:, 1:2]), (q, z))
+            @test kept(v, m) ≈ plain(v, m)
+            @test bytes(kept, v, m) == 0
+        end
+        g, ref = similar(q), similar(q)
+        ad_value_and_gradient!(prepare_ad(kept, backend, q, z; active = :q), g, q, z)
+        ad_value_and_gradient!(prepare_ad(plain, backend, q, z; active = :q), ref, q, z)
+        @test g ≈ ref
+    end
+    plain, kept = prepare(turned_result; want = :row), prepare_nonallocating(turned_result; want = :row)
+    for v in (q, x, -q, x)
+        @test kept(v)::Matrix{Float64} == plain(v)
+        @test bytes(kept, v) == 0
+        @test !Base.mightalias(kept(v), v)
+    end
+    plain, kept = prepare(turned_bits; want = :total), prepare_nonallocating(turned_bits; want = :total)
+    # 70 entries need two words of bits.
+    for v in (q, collect(1.0:70.0), q), limit in (2, 0, 60)
+        @test kept(v, limit) ≈ plain(v, limit)
+        @test bytes(kept, v, limit) == 0
+    end
+    either, x2, A2 = prepare_nonallocating(turned_either; want = :out), [1.0, -1.0], [1.0 2.0 3.0; 4.0 5.0 6.0]
+    @test either(x2, A2, true) == ((3, 2), (3, 2), (3, 2))
+    @test either(x2, A2, false) == ((1, 2), (1, 2), (1, 2))
+    plain, kept = prepare(turned_either_read; want = :out), prepare_nonallocating(turned_either_read; want = :out)
+    for flag in (true, false)
+        @test kept(collect(1.0:6.0), A2, -A2, flag) == plain(collect(1.0:6.0), A2, -A2, flag)
+    end
+    # The row of an input is the caller's array: read, and never written.
+    given = copy(q)
+    plain, kept = prepare(turned_input; want = :total), prepare_nonallocating(turned_input; want = :total)
+    for scale in (1.0, -2.0)
+        @test kept(q, scale .* z) ≈ plain(q, scale .* z)
+    end
+    @test q == given
 end
 
 @testset "declared types keep the in-place readers" begin

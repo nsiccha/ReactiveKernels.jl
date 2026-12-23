@@ -50,6 +50,24 @@ group_means(independent, name) = Procedure(name;
         ReplaceSlice(:count, :count, :g, :c; dimension = 1), ReadSlice(:m, :mean, :g; dimension = 2), ReadSlice(:v, :value, :k; dimension = 2),
         Call(:m, KernelCallee(moved_mean), (:m, :v, :c)), ReplaceSlice(:mean, :mean, :g, :m; dimension = 2)])]; index = :k, independent)])
 
+# Whether a trajectory goes on: `s && turning(…)`, and the same with a kernel
+# that checks its argument, and a branch that gives a number.
+@kernel apart(p::Vector{Float64}, q::Vector{Float64}) = begin
+    onward = sum(p .* q) > 0
+end
+@kernel rooted(p::Vector{Float64}, q::Vector{Float64}) = begin
+    onward = log(sum(p .* q)) > 0
+end
+@kernel product(p::Vector{Float64}, q::Vector{Float64}) = begin
+    total = sum(p .* q)
+end
+goes_on(name, body, T) = Procedure(name; inputs = [:p => V, :q => V, :first => Bool, :second => Bool, :start => T], outputs = :go,
+    body = [Assign(:go, :start); body])
+const ONWARD = goes_on(:onward, [If(:first, [Call(:go, KernelCallee(apart), (:p, :q)),
+        If(:go, [Assign(:go, :second)])], [Literal(:go, false)])], Bool)
+const ROOTED = goes_on(:rooted, [If(:first, [Call(:go, KernelCallee(rooted), (:p, :q))], [Literal(:go, false)])], Bool)
+const NUMBER = goes_on(:number, [If(:first, [Call(:go, KernelCallee(product), (:p, :q))])], Float64)
+
 const IN_ORDER, TOGETHER = group_means(false, :in_order), group_means(true, :together)
 const BATCHES = (distinct = ([3, 1, 4], [true, true, false]) =>
         ([7.333333333333333 2.0 4.0 4.0; -0.33333333333333337 0.0 -0.75 -1.0], [3, 0, 6, 1]),
@@ -69,6 +87,17 @@ const BATCHES = (distinct = ([3, 1, 4], [true, true, false]) =>
     @test occursin("fori_loop", ordered) && !occursin("jax.vmap(", ordered)
     @test !occursin("fori_loop", together) && count("jax.vmap(", together) == 1
     @test count("= _replace_some_slices(", together) == 2
+end
+
+@testset "a truth value is selected, not branched on" begin
+    onward, rooted, number = jax_source(ONWARD), jax_source(ROOTED), jax_source(NUMBER)
+    @test count("jnp.where(first, when_first(", onward.text) == 1 && !occursin("jax.lax.cond(first", onward.text)
+    # A kernel that may fail, and a result a gradient passes through, stay branches.
+    @test occursin("jax.lax.cond(first", rooted.text) && occursin("jax.lax.cond(first", number.text)
+    @test !jax_has_checks(onward) && jax_has_checks(rooted) && !jax_has_checks(number)
+    # So does an open call: nothing is known of it.
+    open = goes_on(:open, [If(:first, [Call(:go, External(:ask; inputs = (V,), outputs = (Bool,)), :p)])], Bool)
+    @test occursin("jax.lax.cond(first", jax_source(open).text)
 end
 
 @testset "a method and its kernels in one module" begin
@@ -94,6 +123,7 @@ end
         mktempdir() do dir
             for (name, source) in ("closed" => closed, "opened" => open, "supplied" => supplied,
                     "checked" => jax_source(CHECKED), "batch" => batch, "columns" => jax_source(COLUMNS),
+                    "onward" => jax_source(ONWARD),
                     "in_order" => jax_source(IN_ORDER; static = :slots), "together" => jax_source(TOGETHER; static = :slots))
                 write(joinpath(dir, name * ".py"), source)
             end
@@ -108,6 +138,7 @@ from columns import columns
 from batch import checked_batched as batch
 from in_order import in_order
 from together import together
+from onward import onward
 
 def target(q, precision):
     gradient = -precision * q
@@ -125,6 +156,12 @@ many = jax.vmap(lambda q, steps: climb(q, precision, 0.1, steps, 4))(jnp.stack([
 batched, alone = jnp.array(flat([x[1] for x in many])), jnp.array(flat(runs[0]))
 assert jnp.allclose(batched, alone, rtol=1e-12, atol=1e-12), (batched, alone)
 assert (many[0][0] == q).all()
+lanes = [(s, f, t) for s in (1.0, -1.0) for f in (True, False) for t in (True, False)]
+answers = [s > 0 and f and t for s, f, t in lanes]
+sign, first, second = (jnp.array(x) for x in zip(*lanes))
+one = lambda s, f, t: onward(q, s * q, f, t, True)
+assert jax.jit(jax.vmap(one))(sign, first, second).tolist() == answers
+assert [bool(one(*lane)) for lane in lanes] == answers
 error, y = jax.jit(checkify.checkify(checked))(2.0)
 error.throw()
 error, _ = jax.jit(checkify.checkify(checked))(-1.0)

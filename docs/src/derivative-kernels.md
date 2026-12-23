@@ -94,6 +94,43 @@ A refusal names the constructor and what is missing. C++ has Enzyme's reverse en
 
 JAX takes no gradient or pullback through a loop whose number of passes is data. Loop over the length of an array and branch on `k <= n` in the body, or use the pushforward. The number of passes may be the length of an array.
 
+## In a loop, without allocating
+
+A gradient kernel called in a loop makes the arrays of its sub-kernel, their shadows and the gradient anew each time. From 0.2.263 a program of [`prepare_nonallocating`](nonallocating.md) keeps them: the call runs the prepared gradient of the sub-kernel's own non-allocating program and writes into arrays the program owns.
+
+```@example derivatives
+using MutatingFunctions
+
+const pull = ad_value_and_gradient_kernel(spring, AutoEnzyme(); active=:a, want=:energy)
+@kernel settle(points::Matrix{Float64}, anchor::Vector{Float64}, rate::Float64) = begin
+    settled = begin
+        settled = copy(points)
+        for k in axes(points, 2)
+            x = points[:, k]
+            for trial in 1:20
+                energy, slope = pull(x, anchor, 1.0)
+                energy < 1e-3 && break
+                x = x .- rate .* slope
+            end
+            settled[:, k] = x
+        end
+        settled
+    end
+end
+
+kept = prepare_nonallocating(settle; want=:settled)
+points, anchor = [1.0 0.0; 2.0 0.0], [3.0, 5.0]
+bytes(f, args...) = (f(args...); f(args...); @allocated f(args...))
+@assert bytes(kept, points, anchor, 0.5) == 0
+@assert kept(points, anchor, 0.5) ≈ prepare(settle; want=:settled)(points, anchor, 0.5)
+```
+
+These rules hold for every loop, also one without a gradient. A buffer is used again once no later pass can read its array, also if the loop assigns a name twice, declares it `local` or runs over `(i, x) in enumerate(xs)`. If the last array is the result and a later pass reads an input that may be an earlier result, the program returns a copy.
+
+The rows of a loop may have different lengths. A vector made by a dotted call, a slice, a product, `zeros`, `copy` or a comprehension then uses the memory of the longest one. A matrix whose size changes from pass to pass is made anew, and so is the result of `vcat`. The program keeps one prepared gradient for each set of array sizes, for up to 64 of them. The first sizes have one from the first call on. Preparing for others costs as much as hundreds of plain calls, so they have it after 256 calls and allocate until then. Calls of a loop over more than 64 sets of sizes allocate for the sets that found no room.
+
+A kernel called in a loop or a comprehension keeps its storage in the same way, and so does a list of records, `[(; value, slope) for …]`, with the arrays of its entries. The derivative stays the backend's. Three calls stay as they are and allocate: one with a backend other than reverse-mode Enzyme, one in a program that is itself differentiated, and one whose earlier derivative the loop still reads.
+
 ## Functions that bring their own slope
 
 A sub-kernel can call a function whose derivative its author supplies, such as a tabulated potential or an external solver. State the value and the slope in one [derivative graph](manual-derivative-rules.md) and call the rule built from it. Each backend then uses the supplied slope and does not differentiate the function.

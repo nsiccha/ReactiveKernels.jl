@@ -898,6 +898,19 @@ function ReactiveKernels._require_loaded_enzyme_repairs(
     nothing
 end
 
+# Whether this Enzyme has the dogfood repair `blas_overwritten_output`
+# (cb2b2b1e): without it a non-finite adjoint stays in a reused buffer.
+function ReactiveKernels._backend_clears_adjoints(::ReactiveKernels.DifferentiationInterface.AutoEnzyme)
+    isdefined(Enzyme, :require_dogfood_repairs) || return false
+    try
+        Enzyme.require_dogfood_repairs(:blas_overwritten_output; requester = "kept gradients")
+        true
+    catch err
+        err isa InterruptException && rethrow()
+        false
+    end
+end
+
 # A native Enzyme reverse gradient that runs while another thread of the process
 # allocates can use memory the collector freed: Julia 1.10 processes crashed and
 # Julia 1.12 ones returned wrong gradients silently, while one-thread processes

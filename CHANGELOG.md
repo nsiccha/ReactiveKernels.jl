@@ -22,6 +22,207 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.284
+
+- The runtime checks of a large `jax_source` module cost less on a GPU when
+  the caller maps its functions over chains with `jax.vmap`. The compiler put
+  the arithmetic that decides a check into the kernel that combines the
+  chains' answers, which in a large program made a few very large kernels.
+  The answers are now stored first. A sampler's warm-up round with 23 such
+  checks (512 chains, 20 parameters, RTX 5060 Ti) compiles in half the time
+  and runs in 0.6 times the time, with equal results. A small density with
+  seven checks is as fast as before. Every check stays where it was and
+  raises as before. Export a module again to get this.
+
+## 0.2.283
+
+- `ReactiveKernels.ProceduresJAX.jax_driver(cut)` prints the loop of `run_cut`
+  in Python, and `ReactiveKernels.js_driver(cut)` in JavaScript. A method cut at
+  the calls of host functions then runs without Julia: the loop enters the
+  method, makes the call it waits for, and enters it again. In Python the loop
+  is outside of `jax.jit`, so there is no callback.
+- `batched(procedure; whole, at_once = (; fit = fits))` makes a call once for all
+  items of a batch, with the callee that takes all of them, such as a model with
+  its data and one matrix product. Loops and branches around such a call have to
+  be the same for all items; otherwise the batch is refused, and the method is
+  cut at the call instead. Values an item keeps between two such calls are
+  copied, so a large table that a loop fills does not belong in such a batch.
+  In JAX, a loop inside one item needs the same number of passes for all items.
+- A printed JAX method that runs without `jax.jit` can check a NumPy number
+  inside a branch or a loop. `checkify` refused it with a `TypeError`.
+
+## 0.2.282
+
+- **Fixed, wrong results:** five kinds of programs of `prepare_nonallocating` gave other
+  numbers than `prepare`.
+  - In `for i in a, j in b`, a body that assigns `i` changed it for the next `j`
+    as well.
+  - In `for x in y`, a body that assigns `y` could write over the array the loop
+    still ran over.
+  - A broadcast that reads a whole array, as `f.(q, Ref(q))` or `sum.(rows)`, could
+    write over that array when it was the result of the last call.
+  - `copy(q)` of an array of integers could write over another input of integers that
+    was the result of the last call.
+  - `stack` of entries that are one array, which a call such as `fill!(y, j)` changes
+    between them, gave each entry as it was then. Julia's list holds the array itself.
+- **Fixed:** an `@inbounds` around the call of a helper, as in `@inbounds r = pick(x, k)`,
+  also switched off the check of `x[k]` in the helper. An index outside the array now
+  throws, as in Julia.
+- **Fixed:** a name that holds a vector after one branch and a matrix after the other
+  threw a `MethodError` in some reads, as in `sum(vec(v))` or `z .+ reshape(v, 2, 3)`.
+- In a program of `prepare_nonallocating`, a loop that assigns a name more than
+  once keeps the storage of every array it can no longer read. Before, `x = A * x`
+  after `x = points[:, k]`, or one name for the results of two kernel calls,
+  allocated in every pass.
+- A loop whose last array is the result, as in `x = x .- rate .* slope` followed by
+  `x`, also keeps its storage. If a later pass reads an input that may be an earlier
+  result, the program copies the array once at the end.
+- Such a loop may declare names `local` and take tuples apart, as in
+  `for (i, x) in enumerate(xs)`. Before, either one made the whole block allocate.
+- A loop over rows of different lengths keeps more storage. A gradient or a kernel
+  called there has its own for each of up to 64 sets of array sizes. A gradient has
+  it for the first sizes at once and for others after 256 calls, which need not
+  follow each other any more. A vector made there by a dotted call, a slice, a
+  product, `zeros`, `copy` or a comprehension changes its length in place. Matrices
+  of changing size and `vcat` still allocate.
+- `permutedims(x)` of a computed vector takes the same step as
+  `reshape(x, 1, length(x))`: its row reads the vector's own storage, and a warm call
+  allocates nothing, also for a vector of bits such as `x .> 0`. Before, it allocated
+  the header of the row in every call.
+- `zeros(T, n)` and `ones(T, n)` with an element type, as in
+  `ones(eltype(x), length(x))`, keep their array as `zeros(n)` does. Before, a
+  program for `Float32` or for integers allocated it in every call. So the array
+  now belongs to the program: copy it before passing it back in, like any result.
+- An index in a loop or in an entry of a comprehension may use `end` and `begin` to
+  read an array of a list, as in `stack(rows[end + 1 - k] for k in eachindex(rows))`,
+  or to store, as in `x[end] = 0`. Before, either one made the whole block allocate.
+- A loop reads an array of a list in place inside a larger expression, as in
+  `x .+ rows[k]` or `A * rows[k]`. Before, that expression allocated its result.
+
+## 0.2.281
+
+- A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
+  JAX and to the device form of a method, with the label as a run-time argument.
+  The rows of each label are sorted once per data set: `jax_source` does it in
+  `prepare_data`, `cpp_data_split` in its data half, and `KernelCallee(spec;
+  bound)` when it is bound. `plate_cell` translates to C++ as well.
+- `DeviceGradient` takes a kernel with more inputs than the parameters, and a
+  `KernelCallee`. The call gives them after the parameters, as numbers:
+  `slope(q, step, label)`.
+- `seldom(condition)`, and `If(condition, steps; mark = :seldom)` in a method,
+  say that a branch is seldom taken. Under `jax.vmap` the module of `jax_source`
+  then runs its first arm only if some lane takes it. An ordinary branch
+  computes both arms for every lane. No result changes.
+- `only_saves_work(condition)`, and `mark = :only_saves_work`, say that the first
+  arm may run where the condition is false, because nobody reads its results
+  there. `jax_source` then prints the arm without a branch. Every other target
+  prints an ordinary branch and skips the work.
+- The code that prints JAX stays compiled when JSON loads after this package, and
+  most of it when DataStructures does. With both, the next text of the process
+  took 30 s. It takes 6 s now, against 2 s without them.
+- `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in
+  the structured form, as a WebGPU compute shader with the JavaScript module that
+  runs it for many items at once. It is for simulation, without gradients, and
+  computes with 32 bits. The guide "WebGPU shaders" shows both sides.
+- `run_together(procedure)` finds the loops of a method whose passes a target may
+  run together, and marks them. A loop that stores at positions a vector gives,
+  as `mean[:, index[k]] = next`, runs in rounds: the first visit of every
+  position, then the second. The result is that of the plain loop. In JAX on a
+  GPU, 512 slots of 50 numbers took 0.5 to 1.1 ms instead of 10 to 12 ms.
+  `loops_in_order(procedure)` names the loops that stay in order, with the reason.
+- `jax_source` of a method writes a branch that only gives a truth value, as
+  `a && b` does, as `jnp.where`, if its kernels neither check nor loop. Under
+  `jax.vmap` a `jax.lax.cond` computes both sides as well, and compiles longer.
+  `jax_has_checks(source)` says whether a module can report a failed check.
+- C++ and JAX take a kernel written as a comprehension, `y = [f(x) for x in xs]`,
+  where a method calls it. `cpp_source(KernelSpec(method))` refused it.
+- `KernelCallee(spec; prepared, results)` takes a kernel that was prepared
+  already, and the types of its results, so neither is worked out again.
+- `call_arguments(recipe)` gives what an equation passes to an input it calls,
+  as in `force = f(q, 2h)`: the values of the graph, and a kernel for each
+  computed argument. With `calls_input` a tool can put its own kernel there.
+- The first method of a process compiles less: its form, its printer and
+  `KernelCallee` are in the package image, and a kernel with other argument
+  names no longer compiles `extract` and `KernelCallee` again. That code stays
+  in use when SparseArrays, StaticArrays or CategoricalArrays loads later.
+- The device form of a method takes comprehensions: `prepare_device` and
+  `prepare_nonallocating(procedure)` keep the storage of `[f(x) for x in xs]`,
+  also inside a kernel that a step calls. Before, it was allocated on every
+  call, which a GPU refuses.
+- `prepare_nonallocating` keeps the storage of an `ad_value_and_gradient_kernel`
+  that a program calls, also in a loop: the arrays of the sub-kernel, their
+  shadows and the gradient. A warm call allocates nothing. The derivative is
+  Enzyme's as before. Calls with other array sizes than the first allocate as
+  before, until 256 in a row have had the same ones.
+- It also keeps the storage of a kernel with several outputs, or with a plate or
+  a scan, that a loop or a comprehension calls, unless a result may be one of its
+  arguments; of a comprehension of arrays or records that it makes itself,
+  `[(; value, slope) for …]`; and of `stack` of a list of arrays.
+- It takes a statement with several results, `value, slope = g(x)`, which it
+  refused, loops with `break` and `continue`, and stores of whole columns and
+  ranges, `x[:, k] = v`.
+- A slice of an array with three or more axes, `x[:, j, k]`, no longer allocates
+  32 bytes per call there.
+- **Fixed:** in `prepare_nonallocating`, a scan with named history columns,
+  `history = (a = 0.0, b = 0.0)`, allocated 96 bytes per call.
+- **Fixed:** a method prepared with `prepare_nonallocating(procedure)` or
+  `prepare_device` allocated on every call when it had about 30 inputs or more.
+  An input that the method writes before it reads it is no longer copied in, and
+  a loop that carries many arrays compiles to less code.
+- **Fixed:** `prepare_nonallocating(procedure)`, `prepare_single` and
+  `prepare_device` compiled a method with a loop again each time it was prepared.
+  For a NUTS step that took 7 s. The compiled code is used again now.
+- **Fixed, wrong results:** a gradient whose caller passes one array for two
+  active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
+  for each. Inputs that share memory are now copied before the reverse pass.
+  `ad_value_and_gradient_kernel` was right.
+- **Fixed, wrong results:** in `jax_source`, in a plate over rows of different
+  lengths, a row of one entry that is broadcast after a running sum or a store,
+  `sum(cumsum(r) .+ o)`, read values stored after its end.
+- **Fixed, wrong results:** in `jax_source`, a store that replaces a row of a
+  vector of rows by one of another length kept the old length. It fails a
+  runtime check now.
+- **Fixed:** in `jax_source`, a loop that stores into the copy of a group of
+  rows, `c = collect(rows)` and then `c[k] = …`, failed in Python.
+- **Fixed, wrong results:** in `jax_source`, a store through a second name of an
+  array reaches the array, and the other way round: `b = a; b .+= 1`,
+  `v = view(a, :, 1); v .= x`, `v = r.field; v[1] = x`,
+  `v = view(r.field, :, k); v .= x`, `for r in rows; r .*= 2; end`. Before, only
+  the name that was written had the new values. A loop over `a` that writes into
+  `a` takes each entry as the passes before left it. Five forms still keep the
+  old values under the other name: one array given to a function for two
+  arguments, the array a local function returns, a loop over `zip(a, b)` or
+  `pairs(a)` that writes into `a`, and `map` with a function that writes into
+  the rows of a list that holds one array twice.
+- **Breaking:** in `jax_source`, reading the other name after such a store is an
+  error where the names may share an array but need not, as after
+  `b = flag ? a : c`, or where the store has no spelling through the other name:
+  a row that `zip` or `map` hands out, an array held in two places of a list or
+  a record, one that a local function wrote into, two views that a function
+  returns, or scratch that a function fills by `d[i] = d[i-1] + x[i]` and that
+  is read or handed on afterwards. Some of these gave right values before:
+  read the name that was written, or write into a `copy`.
+- **Breaking:** `jax_source` refuses a kernel statement that writes into one of
+  its inputs, `x .+= 1`, when a later statement reads `x`. It used the old
+  values there. Write into `copy(x)`.
+- In `jax_source`, a store into a named view of a local matrix of known size, and
+  one that replaces a row of a vector made by a comprehension, translate. Both
+  were refused.
+- **Fixed, wrong results:** in `js_source`, a dotted store converts each entry
+  to the type its destination holds, and throws `DimensionMismatch` when the
+  lengths do not fit. `b .= x ./ 2` stored fractions into a vector of integers,
+  and `a .= x` could make `a` longer.
+- **Fixed, wrong results:** in `js_source`, `v = vec(m)` shares the entries of
+  the matrix `m`, so a store into either reaches the other. `v` was a copy.
+- **Fixed:** `js_source` translates a plate whose cells the bound data split
+  into groups again. Since 0.2.267 it stopped with `iterate`.
+- **Fixed:** code that builds a kernel, compiled into the package or into a
+  package that uses it, stays in use when a package compares its own type with
+  a `Symbol`, as NLopt does. Since 0.2.271 a part of it was compiled again.
+- **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
+  of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
+  Since 0.2.261 that kernel copied it first, which took twice the memory.
+
 ## 0.2.280
 
 - `flatppl_source`: a derivative rule translates in a plain call, a dotted call

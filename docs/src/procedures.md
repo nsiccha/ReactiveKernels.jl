@@ -103,9 +103,25 @@ In JAX such a loop is one `jax.vmap`, and every array is written once after it, 
 
 `interpret` checks the statement as it runs. Printed code does not.
 
+`run_together(procedure)` works this out from the steps, so nobody has to state it. It also takes a loop that may visit one column several times. The passes then run in rounds: the first visit of every column, then the second, and so on. The result is that of the plain loop, except that `add = true` adds in another order, which can change the last digits. Where several passes fail, another one may be reported.
+
+```@example methods
+found = run_together(moving(false))
+twice = ([1.0 2.0 3.0], [1.0 1.0 1.0], [3, 1, 3], [true, true, true], 3, 0.5)
+@assert interpret(found, twice...) == interpret(moving(false), twice...)
+@assert isempty(loops_in_order(moving(false)))
+interpret(found, twice...)
+```
+
+`loops_in_order(procedure)` names each loop that has to run in order, and why: a pass reads a value of the pass before, say, or the loop writes the vector of positions.
+
+- In JAX, name the number of passes in `static`. Otherwise every loop runs in order.
+- JAX has no reverse-mode gradient of a method with rounds, because their number is known only when it runs. State `independent = true` where no column repeats.
+- Finding the rounds compares every pass with every other one. That is cheap for thousands of passes, but not for a hundred thousand.
+
 ## Transforms
 
-A transform takes a form and returns a form, so every target gets it. They apply in this order, and each is optional.
+A transform takes a form and returns a form, so every target gets it. They apply in this order, and each is optional. `run_together` from the section above belongs after the first.
 
 1. `cut_at(procedure, names...)` cuts a method at one open call or at several. The cut method returns the arguments of the call and is entered again with its results. A driver can then make the calls, for many chains at once or on another device. A cut at several names returns a phase that says which call it waits for, and a driver takes one function for each: `(; slope = f, scale = g)`.
 2. `batched(procedure; whole)` applies a method to every item of a batch, stacked along a new last axis. Inputs named in `whole` are shared. All items have arrays of the same size.
@@ -121,7 +137,9 @@ result = run_cut(enter, cut, supplied, [1.0, -2.0], 0.5, 3)
 (; result, calls = calls[])
 ```
 
-`test/procedure_table.txt` in the repository lists every order of these transforms against the targets. A test rebuilds it, so it states what holds today. An order that loses something is refused with the reason, such as a cut after batching.
+`test/procedure_table.txt` in the repository lists every order of these transforms against the targets. A test rebuilds it, so it states what holds today. An order that loses something is refused with the reason, such as a cut after `batched` without `at_once`.
+
+[Cut methods and batches](procedure-drivers.md) prints such a driver for Python and JavaScript.
 
 ## Printing a method directly
 
@@ -141,7 +159,7 @@ print(Base.remove_linenums!(julia_function(descent)))
 
 ## One run in reused storage
 
-`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing, and one preparation takes arrays of every size.
+`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)
@@ -150,7 +168,7 @@ short = repeatedly([1.0, 0.0], [0.0, 0.0], stiffness, 0.1, 5)
 short.energy
 ```
 
-The next call writes over the arrays it returned, so copy what must survive, and give each thread a method of its own. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`.
+The next call writes over the arrays it returned, so copy what must survive, and give each thread a method of its own, with its own copy of a function in `externals` that keeps storage. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`.
 
 ## Many runs at once, without allocation
 
@@ -175,7 +193,7 @@ results[3]
 
 Each item takes its own number of steps. `failures` holds 0 for an item that succeeded, a position in `error_sites(trajectory)` for a failure the method states, and a negative number when an array operation failed: -1 means that the storage ran out, so measure with the largest inputs.
 
-On a GPU, load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density, which Enzyme takes inside the kernel. It needs `derivatives = true`. Its elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
+On a GPU, load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density, which Enzyme takes inside the kernel. It needs `derivatives = true`. A density with more inputs is called with them, as in `slope(q, step, label)`: `q` comes first, and the others are numbers. Its elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
 
 A gradient can also be made between the kernels, for all items at once: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside: an HMC transition of up to 20 steps took 52 ms that way and 3 ms with `DeviceGradient`.
 

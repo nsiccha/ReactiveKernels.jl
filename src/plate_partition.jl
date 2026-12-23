@@ -401,11 +401,12 @@ _partition_rows(rows) = throw(ArgumentError(
     "plate_partition: the partition's rows must be an integer vector of linear " *
     "positions in the plate's domain; got $(typeof(rows))"))
 
+@noinline _partition_domain_error(n) = throw(ArgumentError(
+    "plate_partition: a partition runs over a one-dimensional plate domain; " *
+    "this plate's domain has $n dimensions"))
 # The rows must lie in the plate's one-dimensional domain.
 @inline function _partition_check_rows(shape::Tuple, rows::Vector{Int})
-    length(shape) == 1 || throw(ArgumentError(
-        "plate_partition: a partition runs over a one-dimensional plate domain; " *
-        "this plate's domain has $(length(shape)) dimensions"))
+    length(shape) == 1 || _partition_domain_error(length(shape))
     _cell_check_row(shape, rows)
 end
 # A key holds one entry per cell of its plate: a shorter key would leave cells in
@@ -446,6 +447,24 @@ function (::_PartitionTable)(key)
     table
 end
 _readable_callee(::_PartitionTable) = :partition_table
+
+# The same table without a `Dict`, for the source targets: the positions sorted
+# by key, stable within a key, and the key at each of them.
+struct _PartitionOrder end
+@_record_source function _partition_order(key)
+    order = sortperm(key)
+    return (order, key[order])
+end
+(::_PartitionOrder)(key) = _partition_order(vec(key))
+_readable_callee(::_PartitionOrder) = :partition_order
+_opname(::_PartitionOrder) = "partition_order"
+const _PartitionSorted{K} = Tuple{Vector{Int},Vector{K}}
+_partition_lookup(table::Dict{K,Vector{Int}}, label) where {K} = get(table, label, _PARTITION_NO_ROWS)
+_partition_lookup(table::_PartitionSorted, label) = table[1][searchsorted(table[2], label)]
+_partition_labels(table::Dict) = keys(table)
+_partition_labels(table::_PartitionSorted) = unique(table[2])
+_partition_has(table::Dict, label) = haskey(table, label)
+_partition_has(table::_PartitionSorted, label) = !isempty(searchsorted(table[2], label))
 _opname(::_PartitionTable) = "partition_table"
 
 """
@@ -475,8 +494,7 @@ struct _PartitionLanes
     key::Symbol
 end
 const _PARTITION_NO_ROWS = Int[]
-@inline (::_PartitionLanes)(table::Dict{K,Vector{Int}}, label, ::Int) where {K} =
-    get(table, label, _PARTITION_NO_ROWS)
+@inline (::_PartitionLanes)(table, label, ::Int) = _partition_lookup(table, label)
 _readable_callee(::_PartitionLanes) = :partition_lanes
 _opname(::_PartitionLanes) = "partition_lanes"
 
@@ -493,8 +511,8 @@ reads this recipe to run the partition as that one cell, at an `Int` row
 struct _PartitionLane
     key::Symbol
 end
-@inline function (lane::_PartitionLane)(table::Dict{K,Vector{Int}}, label, ::Int) where {K}
-    rows = get(table, label, _PARTITION_NO_ROWS)
+@inline function (lane::_PartitionLane)(table, label, ::Int)
+    rows = _partition_lookup(table, label)
     length(rows) == 1 || _partition_lane_error(lane.key, label, length(rows))
     rows
 end
@@ -542,9 +560,7 @@ end
 @noinline _partition_row_error(rows) = throw(ArgumentError(
     "plate_partition: a partition of one cell per label has $(length(rows)) cells"))
 @inline function _partition_check_rows(shape::Tuple, row::Int)
-    length(shape) == 1 || throw(ArgumentError(
-        "plate_partition: a partition runs over a one-dimensional plate domain; " *
-        "this plate's domain has $(length(shape)) dimensions"))
+    length(shape) == 1 || _partition_domain_error(length(shape))
     _cell_check_row(shape, row)
 end
 @inline function _partition_check_rows(shape::Tuple, row::Int, cells::Int, key::Symbol)
@@ -562,11 +578,11 @@ throws `ArgumentError` naming the keys otherwise.
 """
 struct _PartitionLabel end
 @inline function (::_PartitionLabel)(label, tables::Vararg{Any,N}) where {N}
-    any(table -> haskey(table, label), tables) || _partition_missing_label(label, tables)
+    any(table -> _partition_has(table, label), tables) || _partition_missing_label(label, tables)
     label
 end
 @noinline function _partition_missing_label(label, tables)
-    labels = unique!(sort!(String[string(k) for table in tables for k in keys(table)]))
+    labels = unique!(sort!(String[string(k) for table in tables for k in _partition_labels(table)]))
     throw(ArgumentError("plate_partition: no cell has the key $(repr(label)); the keys " *
                         "are $(join(labels, ", "))"))
 end
@@ -668,6 +684,15 @@ as [`plate_cell`](@ref) does: the values it reads at rows are computed at that
 row only, and values of one element per row can stay numbers instead of
 one-element arrays. A label that a key holds once is unchanged; a key that
 holds a label zero or several times throws `ArgumentError` at evaluation.
+
+The kernel translates to C++ and WebAssembly ([`cpp_source`](@ref)), to JAX
+([`jax_source`](@ref)) and to the device form of a method
+([`prepare_device`](@ref ReactiveKernels.ProceduresDevice.prepare_device)), with
+the label as a run-time argument, so `jax.vmap` maps over labels. Leave `plan`
+out there. The positions of each label are sorted once per data set if the key
+is data: name it in `data` for `jax_source` and [`cpp_data_split`](@ref), and
+bind it with [`KernelCallee`](@ref) for the device form, which needs it so. In
+the device form a label that no table holds is a failure of its item alone.
 
 The default boundary of the result is the original HAVE ports plus `index`,
 and the WANT `name`. `spec` is unchanged. `index` may name an existing HAVE

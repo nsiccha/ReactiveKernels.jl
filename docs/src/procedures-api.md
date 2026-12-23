@@ -29,10 +29,25 @@ Public = true
 Private = false
 ```
 
+## JavaScript driver
+
+```@docs
+ReactiveKernels.js_driver
+```
+
 ## Device form
 
 ```@autodocs
 Modules = [ReactiveKernels.ProceduresDevice]
+Order = [:module, :type, :function]
+Public = true
+Private = false
+```
+
+## WebGPU printer
+
+```@autodocs
+Modules = [ReactiveKernels.ProceduresWGSL]
 Order = [:module, :type, :function]
 Public = true
 Private = false

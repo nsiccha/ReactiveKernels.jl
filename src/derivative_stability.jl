@@ -102,10 +102,15 @@ _reported_findings(derivative) = something(derivative.findings, ())
 # accepts. The primal audit exempts it (`_code_logging`), and so does this one.
 _derivative_logging(finding) = any(finding.frames) do frame
     frame.func === Symbol("macro expansion") || return false
-    # Debug info names Base's file `./logging.jl` where its methods say
-    # `logging.jl`.
-    file = chopprefix(String(frame.file), "./")
-    any(source -> file == chopprefix(String(source), "./"), _LOGGING_SOURCES)
+    file = _base_source_name(String(frame.file))
+    any(source -> file == _base_source_name(String(source)), _LOGGING_SOURCES)
+end
+
+# The name Base's methods give one of Base's files, `logging.jl`: debug info
+# says `./logging.jl`, or from GPUCompiler 2.33 on the file's installed path.
+function _base_source_name(file::AbstractString)
+    base = joinpath(normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base"), "")
+    chopprefix(chopprefix(file, base), "./")
 end
 
 # Whether the loaded Enzyme marks the code of a function only called on an
@@ -260,14 +265,20 @@ end
 # Check the derivative native Enzyme compiles for `prepared` with the settings
 # of the preparation in progress, or warm it (`warm = true`, a gradient only)
 # where nothing is checked. Returns success or failure, or nothing if unevaluated.
-function _ad_check_derivative(op::Val, prepared, point, seeds, contexts, warm::Bool)
+#
+# Compiled once, as the frame of a preparation is (`_prepare_ad_operator`): the
+# prepared operator, the point and the contexts are only handed on.
+Base.@nospecializeinfer function _ad_check_derivative(
+        op::Val, @nospecialize(prepared), @nospecialize(point), @nospecialize(seeds),
+        @nospecialize(contexts), warm::Bool)
     level, allocations = _type_stability_level(), _ad_allocations()
+    call = getfield(prepared, :call)
     if (level === :all || allocations !== :ignore) &&
-       _ad_native_enzyme(prepared.backend) && !(prepared.call isa _ADConstantCall)
+       _ad_native_enzyme(getfield(prepared, :backend)) && !(call isa _ADConstantCall)
         reporter = _DERIVATIVE_REPORTER[]
         if reporter isa Function
             report = _ad_evaluation_report(reporter, op, prepared, point, seeds, contexts)
-            _report_derivative(report, typeof(prepared.call),
+            _report_derivative(report, typeof(call),
                                level === :all ? _type_stability() : :ignore, allocations)
             return !(report.value isa _ADEvaluationFailure)
         end
@@ -286,7 +297,9 @@ end
 # codegen lock a first call holds (see `_ad_warm!`); `invokelatest` keeps the
 # caller of the preparation from inferring it. An evaluation that throws
 # leaves the rest to compile at the first call, and the preparation is kept.
-function _ad_evaluation_report(reporter, op, prepared, point, seeds, contexts)
+Base.@nospecializeinfer function _ad_evaluation_report(
+        @nospecialize(reporter), op, @nospecialize(prepared), @nospecialize(point),
+        @nospecialize(seeds), @nospecialize(contexts))
     f, args = _ad_operator_evaluation(op, prepared, point, seeds, contexts)
     _ad_infer_evaluation(f, Tuple{map(Core.Typeof, args)...})
     report = reporter() do

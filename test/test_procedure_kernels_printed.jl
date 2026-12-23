@@ -78,7 +78,38 @@ const BINNED = Procedure(:binned; inputs = [:sums => V, :columns => M, :rows => 
     body = [Call(:n, k(passes), :bin), Repeat(:n, [ReadSlice(:j, :bin, :i; dimension = 1), ReadSlice(:v, :values, :i; dimension = 2),
         Call(:s, k(size_of), :v), ReplaceSlice(:sums, :sums, :j, :s; dimension = 1, add = true),
         ReplaceSlice(:columns, :columns, :j, :v; dimension = 2, add = true), ReplaceSlice(:rows, :rows, :j, :v; dimension = 1, add = true)]; index = :i)])
+# Columns that several passes replace: the rounds `run_together` runs them in.
+@kernel halfway(m::V, v::V) = begin
+    next = (m .+ v) ./ 2
+end
+const MOVED = Procedure(:moved; inputs = [:means => M, :bin => Vector{Int}, :values => M, :n => Int], outputs = :means,
+    body = [Repeat(:n, [ReadSlice(:j, :bin, :i; dimension = 1), ReadSlice(:m, :means, :j; dimension = 2),
+        ReadSlice(:v, :values, :i; dimension = 2), Call(:m, k(halfway), (:m, :v)),
+        ReplaceSlice(:means, :means, :j, :m; dimension = 2)]; index = :i)])
+# A column that is read, and used after another column is replaced: it is a copy.
+const SHIFTED = Procedure(:shifted; inputs = [:x => M, :from => Int, :to => Int], outputs = (:x, :s),
+    body = [ReadSlice(:column, :x, :from; dimension = 2), ReadSlice(:other, :x, :to; dimension = 2),
+        ReplaceSlice(:x, :x, :from, :other; dimension = 2, add = true), Call(:s, k(size_of), :column)])
+const TO_MOVE = [([1.0 2 3; 4 5 6], [2, 2, 1, 2], [1.0 2 3 4; 5 6 7 8], n) for n in (4, 0)]
 const TO_BIN = ([0.5, 0.0, 1.0], ones(2, 3), zeros(3, 2), [1, 3, 1, 1], [1.0 2 3 4; 5 6 7 8])
+
+# Kernels whose statement is a sum over an index, which Julia compiles itself:
+# with a start value, over two indices, and over two with a condition, which C++
+# does not take. Each method returns `x` as well: the C++ entry of one number
+# takes its arguments one by one, and the program below passes records.
+@kernel scaled_sum(x::V, w::F, start::F) = begin
+    total = sum(w * x[i]^2 for i in eachindex(x); init = start)
+end
+@kernel pair_sum(x::V) = begin
+    total = sum(x[i] * i * x[j] for i in eachindex(x), j in eachindex(x); init = 0.0)
+end
+@kernel ordered_sum(x::V) = begin
+    total = sum(x[i] * x[j] for i in eachindex(x), j in eachindex(x) if i < j; init = 0.0)
+end
+const REDUCED = Procedure(:reduced; inputs = [:x => V, :w => F, :start => F, :n => Int], outputs = (:start, :x),
+    body = [Repeat(:n, [Call(:start, k(scaled_sum), (:x, :w, :start))])])
+const PAIRS = Procedure(:pairs; inputs = [:x => V], outputs = (:total, :x), body = [Call(:total, k(pair_sum), :x)])
+const ORDERED = Procedure(:ordered; inputs = [:x => V], outputs = (:total, :x), body = [Call(:total, k(ordered_sum), :x)])
 
 # A map around a method with a loop, whose number of passes is mapped.
 @kernel plus(total::F, entry::F) = begin
@@ -193,11 +224,13 @@ rows(x) = reduce(vcat, map(rows, collect(x)))
     q, precision = [1.0 2 -1; 3 4 0.5], [1.0, 0.5]
     for (p, inputs) in ((COLUMNS, [(q, precision, 0), (q, precision, 3), (q[:, 1:1], precision, 1)]),
             (TWO_MAPPED, [(q, -q, [0.1, 0.2, 0.3])]), (MAPPED_TWICE, [(q, precision)]), (SUMMED, [(q, -q, [0.1, 0.2, 0.3], [1, 2, 0, 2])]), (COUNTED, [([1.0, 2.0, 3.0], [1, 3, 2])]),
-            (BINNED, [TO_BIN]))
+            (BINNED, [TO_BIN]), (SHIFTED, [(q, 1, 3)]), (run_together(MOVED), TO_MOVE),
+            (REDUCED, [([1.0, 2.0, 3.0], 0.5, 4.0, 2), (Float64[], 0.5, 4.0, 1)]), (PAIRS, [([1.0, 2.0, 3.0],)]))
         expected = [interpret(p, given...) for given in inputs]
         @test all(((given, e),) -> prepare(KernelSpec(p); type_stability = :error)(given...) == e, zip(inputs, expected))
         push!(cases, (p.name, p, inputs, expected))
     end
+    @test [interpret(run_together(MOVED), given...) for given in TO_MOVE] == [interpret(MOVED, given...) for given in TO_MOVE]
     # No slice, and slices of different numbers: refused by both.
     none, uneven = (zeros(2, 0), precision, 1), (q, -q, [0.1, 0.2])
     @test_throws MAPPED_EMPTY.message prepare(KernelSpec(COLUMNS))(none...)
@@ -226,7 +259,8 @@ end
     @test all(prepare(summed_slope; want = (:total, :slope))(q, -q, h, counts) .≈ (total, slope))
     if rk_jax_available()
         @testset "$(p.name)" for (p, given) in ((COLUMNS, (q, precision, 2)), (TWO_MAPPED, (q, -q, h)), (MAPPED_TWICE, (q, precision)),
-                (COUNTED, ([1.0, 2.0, 3.0], [1, 3, 2])), (BINNED, TO_BIN))
+                (COUNTED, ([1.0, 2.0, 3.0], [1, 3, 2])), (BINNED, TO_BIN), (SHIFTED, (q, 1, 3)),
+                (REDUCED, ([1.0, 2.0, 3.0], 0.5, 4.0, 2)), (PAIRS, ([1.0, 2.0, 3.0],)), (ORDERED, ([1.0, 2.0, 3.0],)))
             @test rows(rk_jax_evaluate(jax_source(KernelSpec(p)), "kernel", given).value) ≈ rows(interpret(p, given...))
         end
         got = rk_jax_evaluate(jax_source(summed_slope; want = (:total, :slope)), "kernel", (q, -q, h, counts)).value

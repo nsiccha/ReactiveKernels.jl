@@ -180,6 +180,55 @@ _calls_input(op::_KernelSourceOp) = kernel_sourceop_form(op) === :portcall
 _calls_input(op) = false
 
 """
+    call_arguments(recipe::Recipe) -> Vector
+
+What a `recipe` that [`calls_input`](@ref) passes to that input, in the order
+of the call. An argument that is a value of the graph is that `Value`, and a
+literal is itself. Any other, as `2x` in `y = f(x, 2x)`, is a
+[`KernelSpec`](@ref) with one output, whose inputs have the names of the values
+it reads. A keyword argument is a pair `name => argument`. The names and
+constants of the module that wrote the equation keep their meaning.
+
+With it a tool rebuilds the equation as calls of its own, for example of a
+kernel it supplies for the input.
+"""
+function call_arguments(recipe::Recipe)
+    call = recipe.source
+    calls_input(recipe) && Meta.isexpr(call, :call) || throw(ArgumentError(
+        "`call_arguments` reads a recipe that calls an input, and `$(_display_line(call))` does not"))
+    names, op = _recipe_source_names(recipe), recipe.op
+    record = _source_record(op.f)
+    captures = record === nothing ? NamedTuple() : _source_captures(record)
+    bindings = map(x -> x isa Core.Box ? x.contents : x, captures)
+    argument(x) = x isa QuoteNode ? x.value : x isa Expr || x isa Symbol ? computed(x) : x
+    function computed(x)
+        at = findfirst(==(x), names)
+        at === nothing || return recipe.inputs[at]
+        spelled = _source_symbols!(Set{Symbol}(), x)
+        read = [k for k in eachindex(names) if names[k] in spelled]
+        formals = [Expr(:(::), names[k], valtype(recipe.inputs[k])) for k in read]
+        result = :argument
+        while result in spelled
+            result = Symbol(result, :_)
+        end
+        spec = KernelSpec(Expr(:(=), Expr(:call, :call_argument, formals...),
+            Expr(:block, Expr(:(=), result, x))); mod = op.mod, bindings)
+        renamed = [names[k] => recipe.inputs[k].name for k in read if names[k] !== recipe.inputs[k].name]
+        isempty(renamed) ? spec : rename(spec, renamed...)
+    end
+    found = Any[]
+    for x in Iterators.drop(call.args, 1)
+        if Meta.isexpr(x, :parameters)
+            append!(found, (a isa Symbol ? a => computed(a) : a.args[1] => argument(a.args[2]) for a in x.args))
+        else
+            push!(found, Meta.isexpr(x, :kw) ? x.args[1] => argument(x.args[2]) : argument(x))
+        end
+    end
+    # Keywords after the others, wherever the call writes them.
+    [filter(a -> !(a isa Pair), found); filter(a -> a isa Pair, found)]
+end
+
+"""
     selected_recipe(plan::Plan, value::Value) -> Union{Recipe,Nothing}
 
 The recipe that `plan` selected to compute `value`, or `nothing` when the plan

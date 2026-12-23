@@ -1784,21 +1784,17 @@ end
         @test small <= 512
     end
 
-    @testset "multi-output recipes fail at preparation" begin
+    @testset "a recipe with several outputs" begin
         g = Graph()
         x = value!(g, :x, Float64)
         y = value!(g, :y, Float64)
         z = value!(g, :z, Float64)
         add!(g; inputs = x, outputs = (y, z), op = x -> (x + 1, x + 2))
-        p = plan(g; have = (x,), want = (y, z))
-        err = try
-            prepare_nonallocating(p)
-        catch e
-            e
-        end
-        @test err isa ArgumentError
-        @test occursin("single-output recipes", sprint(showerror, err))
-        @test occursin("recipe 1", sprint(showerror, err))
+        k = prepare_nonallocating(plan(g; have = (x,), want = (y, z)))
+        @test k(1.5) == (2.5, 3.5)
+        both(k, x) = sum(k(x))
+        steady(k, x) = (both(k, x); both(k, x); @allocated both(k, x))
+        @test steady(k, 1.5) == 0
     end
 
     @testset "partitioned lane gathers reuse their cache" begin
