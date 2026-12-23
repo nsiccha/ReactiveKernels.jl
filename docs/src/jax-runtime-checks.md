@@ -10,6 +10,29 @@ call through JAX's Python dispatch path.
 | `:raise` (default) | raises through the callback | you call module functions directly |
 | `:nan` | gives NaN in the functions `rejecting` names | your sampler handles nonfinite densities |
 | `:checkify` | reaches your own `checkify` | you call module functions inside your own `jax.lax.cond` or `jax.lax.while_loop`, under `jax.vmap` |
+| `:debug_check` | goes unnoticed, or reaches your own `checkify` where you use one | the checks must not slow down compiled loops |
+
+## Checks only on request
+
+A check in a loop can cost more than the arithmetic around it. With
+`runtime_checks = :debug_check` (0.2.261 and later) each check is a
+`checkify.debug_check`. `jax.jit` and `jax.vmap` of a module function then
+compile as if the program had no checks, and a failed one goes unnoticed:
+an index out of range reads another entry, as in any JAX program.
+
+JAX still counts a debug check as an effect, so each compiled call goes
+through its Python dispatch path, as with a callback: about 30 µs on a CPU,
+whatever the program does. Where that matters, put the loop over many
+evaluations inside the compiled function.
+
+To look for a failure, run the same function through `checkify`:
+`error, value = jax.jit(checkify.checkify(f))(...)`, then `error.throw()`.
+It names the first failed check, a numerical failure too. Under `jax.vmap`
+put `checkify` inside, as [below](#Module-functions-inside-your-own-branches),
+and collect the checks of a gradient [inside it](#Gradients).
+
+This mode takes no `rejecting`, and it does not report a check inside a
+custom derivative rule.
 
 ## Choosing the failure policy
 
@@ -142,8 +165,10 @@ computes `error, value = checkify.checkify(f)(q)` and returns
 `(value, error)`. Then differentiate it with
 `(value, error), grad = jax.value_and_grad(collected, has_aux=True)(q)`.
 
-Loops inside a module function are not affected, and neither is a scan
-whose steps each take a gradient, as a sampler's do.
+Loops inside a module function are not affected with `:checkify`, and neither
+is a scan whose steps each take a gradient, as a sampler's do. With
+`:debug_check` a loop inside a module function counts as your own: collect the
+checks inside the gradient.
 
 ## Runtime requirements
 

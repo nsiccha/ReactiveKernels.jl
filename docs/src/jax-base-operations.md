@@ -20,7 +20,13 @@ subnormal floats to zero, so `eps` and the bits of a subnormal value can
 differ from Julia's there. `A .= x` and `A .op= x` of a local array of static
 shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
 functionally, as `A[i] = v` does, with entries converted to its element type
-and a vector stored into a matrix as a column; `===` decides while tracing,
+and a vector stored into a matrix as a column. From 0.2.261 the same forms
+write indexed entries, such as `A[:, j] .+= x`, and a dotted store in a loop, a
+branch or a helper reaches the array after it: before, `jax_source` lost it
+there without an error. A store into an expression that may share the memory
+of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. A
+store through a second name, `v = view(A, :, j); v .= x`, does not reach `A`,
+and there is no error yet: write into `A` itself. `===` decides while tracing,
 on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 
@@ -54,3 +60,20 @@ integers: `range(start; length)`, `range(; stop, length)`, `range(; length)`,
 `start:stop` or `start:step:stop` that Julia builds. A start, a stop and a
 length together build a floating-point range, which is refused, as are
 non-integer ends.
+
+## Order statistics
+
+`sort(x)` and `sortperm(x)` of a vector of numbers translate in the JAX
+functions (RK 0.2.261), with `rev` and `by`, and so do
+`searchsortedfirst(v, a)` and `searchsortedlast(v, a)`. The order is Julia's:
+`-0.0` before `0.0`, NaN last, equal entries in their order. With `s = sort(x)`,
+`(searchsortedfirst.(Ref(s), x) .+ searchsortedlast.(Ref(s), x)) ./ 2` are the
+average ranks.
+
+With Statistics loaded, `median(x)` and `quantile(x, p; alpha, beta)` of a
+vector or a matrix translate too, where `p` is a number or a vector of them.
+They throw where Statistics' own do (no entries, a NaN entry for `quantile`, a
+probability outside `[0, 1]`), as [runtime checks](jax-runtime-checks.md).
+JAX differentiates all of them: the gradient goes to the entries that the
+result reads. A row stored with padding and an order over `dims` have no
+translation.

@@ -1739,12 +1739,13 @@ end
 
 function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     mod = ir.fn.mod
-    # A sub-kernel's value and gradient needs the backend's own AD, which no
-    # JavaScript module has (`ad_value_and_gradient_kernel`).
-    f isa ADValueAndGradientKernel && throw(JSEmissionError(
-        "an ad_value_and_gradient_kernel has no JavaScript translation: a JavaScript " *
-        "module has no automatic differentiation; jax_source and " *
-        "cpp_source(runtime = :portable) translate it"))
+    # A sub-kernel's derivative needs the backend's own AD, which no JavaScript
+    # module has (`ad_derivative_kernels.jl`).
+    f isa ADDerivativeKernel && throw(JSEmissionError(
+        "an $(_ad_kernel_constructor(f)) has no JavaScript translation: a JavaScript " *
+        "module has no automatic differentiation; jax_source" *
+        (f isa ADValueAndGradientKernel ? " and cpp_source(runtime = :portable) translate it" :
+                                          " translates it")))
     _js_check_bigint_and_params!(ir, f, args)
     v = _js_record_call(ir, f, args, T)
     v === nothing || return v
@@ -2062,10 +2063,18 @@ function _js_leaves!(leaves, v)
     leaves
 end
 
+# A store into an array computes the numbers it reads before the first entry
+# changes: `w ./= sum(w)` divides every entry by the one sum.
+_js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
+    _JsBroadcast(v.f, Any[_js_numbers_first!(ir, a) for a in v.args], v.T)
+_js_numbers_first!(ir::_JsIR, v) =
+    v isa _JsVal && !v.static && v.T isa Type && v.T <: Number ? _js_simple!(ir, v, "s") : v
+
 function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
     bc = _js_bcvalues(mod, bc)
     dest === nothing && _js_bc2d(bc) && return _js_materialize2!(ir, bc, T)
+    dest === nothing || (bc = _js_numbers_first!(ir, bc))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)
@@ -2398,11 +2407,16 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         # `oftype(x, loghalf)`: an irrational constant becomes the number it rounds to.
         args[2].static && return _js_static(convert(_js_type(args[1]), args[2].value))
         return _js_convert(ir, _js_type(args[1]), args[2])
-    elseif f === getindex && length(args) == 2 && _js_istuple(args[1]) && args[2] isa _JsVal &&
-           args[2].static && args[2].value isa Int
-        # A tuple read at a position known while translating, such as the
-        # operation table of an RK derivative rule: a field read.
+    elseif f === getindex && length(args) == 2 && (_js_istuple(args[1]) || _js_type(args[1]) <: NamedTuple) &&
+           args[2] isa _JsVal && args[2].static && args[2].value isa Int
+        # A tuple or a record read at a position known while translating, such as
+        # the operation table of an RK derivative rule: a field read.
         return _js_function_call(ir, Core.getfield, args, T)
+    elseif f === getindex && length(args) == 2 && _js_type(args[1]) <: NamedTuple && _js_isint(args[2])
+        # At a position computed at run time a record is the tuple of its fields.
+        S = _js_type(args[1])
+        fields = Any[_js_function_call(ir, Core.getfield, Any[args[1], _js_static(k)], fieldtype(S, k)) for k in 1:fieldcount(S)]
+        return _js_function_call(ir, getindex, Any[_JsTuple(fields, Tuple{fieldtypes(S)...}), args[2]], T)
     elseif f === getindex && length(args) == 2 && _js_istuple(args[1]) && _js_isint(args[2]) &&
            _js_uniform_tuple(_js_type(args[1]), T)
         # A tuple of values of one type read at a position computed at run time: as an array.

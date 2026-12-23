@@ -107,3 +107,10 @@ function _record_entries(@nospecialize(T))
     end
     N == 1 ? _record_entries_vector : _record_entries_matrix
 end
+
+# A field of a named tuple literal, its name and its value: `a = x`, and the
+# shorthands `a` and `x.a` for `a = a` and `a = x.a`. `nothing` for anything
+# else in the literal, such as a splat.
+_literal_field(x) = x isa Symbol ? (x, x) :
+    Meta.isexpr(x, (:(=), :kw), 2) && x.args[1] isa Symbol ? (x.args[1], x.args[2]) :
+    Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol ? (x.args[2].value, x) : nothing

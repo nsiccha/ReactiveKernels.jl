@@ -65,7 +65,7 @@ Supply example arguments to `prepare_nonallocating` for a fixed signature. Witho
 
 ## A sub-kernel's gradient in a kernel
 
-A kernel body can use the value and gradient of another kernel, as a sampler's transition uses its target's. `ad_value_and_gradient_kernel` returns a callable for one scalar WANT and one active HAVE port. Define it once as a constant, then call it with the sub-kernel's HAVE values in order; it returns `(value, gradient)`, and every other argument is constant.
+A kernel body can use the value and gradient of another kernel, as a sampler's transition uses its target's. `ad_value_and_gradient_kernel` returns a callable for one scalar WANT and one active HAVE port, or [several, or another derivative](derivative-kernels.md). Define it once as a constant, then call it with the sub-kernel's HAVE values in order; it returns `(value, gradient)`, and every other argument is constant.
 
 ```@example gradients
 const density_gradient = ad_value_and_gradient_kernel(objective, backend;

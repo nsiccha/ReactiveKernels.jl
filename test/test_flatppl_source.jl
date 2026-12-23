@@ -778,6 +778,10 @@ end
     @test env[:x] === x && !haskey(env, :z)
     @test_throws "uninitialized local" read_scope(:(let; t = t; t end))
     @test_throws "reassignment" read_scope(:(let; x = y; x end))
+    # A name the body declares is its own, and has no value before it is given one.
+    @test read_scope(:(let; local x; x = y; x end)) === y
+    @test env[:x] === x
+    @test_throws "uninitialized local" read_scope(:(let; local x; x = x; x end))
     @test_throws "local conversion" read_scope(:(let; local t::$(Float64); t = y; t end))
     check = RK._AuthoredCallCheck{Tuple{Float64,Int},(:left,:right)}(())
     checked(f) = Expr(:let, Expr(:block), Expr(:block,
@@ -3800,6 +3804,21 @@ end
 @kernel throwing_factor(K::Matrix{Float64}) = begin
     L = RK.rk_cholesky_lower(K)
     out = L[1, 1]
+end
+
+@kernel two_sums(x::Vector{Float64}) = begin
+    total = sum(x)
+    squares = sum(abs2.(x))
+end
+@kernel taken_apart(x::Vector{Float64}) = begin
+    both = two_sums(x)
+    (a, b) = both
+    out = a - b / 2
+end
+
+@testset "A kernel's named results are taken apart" begin
+    d = (; x=[0.5, -1.5, 2.0])
+    @test evaluate(emit(taken_apart, d; want=:out), d) ≈ native(taken_apart, d; want=:out) ≈ 1 - 6.5 / 2
 end
 
 @testset "A factorization returns Julia's flag" begin

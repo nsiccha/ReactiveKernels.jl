@@ -79,5 +79,6 @@ end
         values, gradients = replica(prepared; batched = name)(effects, 2.0)
         @test values ≈ expected_totals
         @test gradients ≈ 4.0 .* effects
+        @test ad_gradient(replica(prepared; batched = name), effects, 2.0) == gradients
     end
 end

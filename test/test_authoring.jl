@@ -609,22 +609,22 @@ end
         end
         @test prepare(nested_bad_output)(2.0) === 3
         @test_throws InexactError prepare(nested_bad_output)(2.5)
-        # A multi-output call bound to one name is the tuple `nested_piece(x)`
-        # returns at runtime: the child is spliced and its outputs packed.
+        # A multi-output call bound to one name is a record of the results: the
+        # child is spliced and its outputs packed. A declared tuple stays one.
         # (`nested_piece` is a testset local, so the splice happens when the
         # recipe is added rather than while the macro expands.)
         @kernel nested_tuple_value(x::Float64) = begin
             packed = nested_piece(x)
             return packed
         end
-        @test @inferred(prepare(nested_tuple_value)(2.0)) == (3.0, 9.0)
+        @test @inferred(prepare(nested_tuple_value)(2.0)) === (shifted = 3.0, squared = 9.0)
         @test !occursin("nested_piece",
                         sprint(show, code_expr(plan(nested_tuple_value))))
         @kernel nested_tuple_typed(x::Float64) = begin
             packed::Tuple{Float64,Float64} = nested_piece(x)
             return packed
         end
-        @test @inferred(prepare(nested_tuple_typed)(2.0)) == (3.0, 9.0)
+        @test @inferred(prepare(nested_tuple_typed)(2.0)) === (3.0, 9.0)
         @kernel nested_tuple_read(x::Float64) = begin
             packed = nested_piece(x)
             total::Float64 = packed[1] + packed[2]
@@ -634,16 +634,16 @@ end
         produces(p, name) = any(r -> any(o -> o.name === name, r.outputs), p.recipes)
 
         # A module binding resolves while the macro expands: the one-name port
-        # takes the child's tuple type, and a strict subexpression lifts the
-        # call to its tuple value. The pack reads every output, so the whole
+        # takes the type of the child's record, and a strict subexpression
+        # lifts the call to its record. The pack reads every output, so the whole
         # child boundary is computed though one element is used.
         @kernel qualified_tuple_value(x::Float64) = begin
             packed = AuthoringNestedKernelFixture.qualified_pair(x)
             return packed
         end
         @test ReactiveKernels.valtype(qualified_tuple_value[:packed]) ==
-              Tuple{Float64,Float64}
-        @test @inferred(prepare(qualified_tuple_value)(2.0)) == (3.0, 9.0)
+              @NamedTuple{shifted::Float64, squared::Float64}
+        @test @inferred(prepare(qualified_tuple_value)(2.0)) === (shifted = 3.0, squared = 9.0)
         @kernel qualified_tuple_projection(x::Float64) = begin
             lead::Float64 = AuthoringNestedKernelFixture.qualified_pair(x)[1] + 1
             return lead

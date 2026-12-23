@@ -151,7 +151,7 @@ identical and 31 of 6663 gradient coordinates differed, by at most
 A body that calls an `ad_value_and_gradient_kernel` callable, translated with
 `runtime = :portable`, emits the sub-kernel as a function of its own with the
 same kind of static Enzyme entry, and calls that entry where the body calls
-the callable (ReactiveKernels 0.1.553 and later). The active port is
+the callable (ReactiveKernels 0.1.553 and later). The active ports are
 `enzyme_dup`, every other argument `enzyme_const`, so Enzyme differentiates
 only the sub-kernel, also inside the caller's loops. The other arguments,
 including a record of model data, cross by pointer without a copy. A nonzero
@@ -163,8 +163,9 @@ primal, gradient adapter and derivative-rule registrations. Public entry ABIs
 are unchanged; each source also compiles independently. Such a
 source compiles only with the Enzyme plugin, and `export.py` turns it into C
 that compiles without one. A source with its own `gradient` entry cannot call
-the callable: Enzyme would differentiate a nested Enzyme call. The active port
-and the WANT are `Float64` or `Float32` scalars or vectors, as for the entry.
+the callable: Enzyme would differentiate a nested Enzyme call. An active port
+is a `Float64` or `Float32` scalar or vector, the WANT a scalar. The
+[other derivative kernels](derivative-kernels.md) are refused.
 
 A constant record holding a matrix that the sub-kernel multiplies by the
 active vector needs libEnzyme `8a4cb8fc` or later. Earlier builds add the

@@ -2139,7 +2139,7 @@ function _cpp_statement!(ctx, ex)
             iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
             _cpp_is_bottom(iterable) && return _cpp_bottom!(ctx, iterable)
             iterable = _cpp_number_entries(iterable)
-            iterable.T <: Tuple && return _cpp_tuple_loop!(ctx, iterator.args[1], iterable, ex.args[2])
+            iterable.T <: Union{Tuple,NamedTuple} && return _cpp_tuple_loop!(ctx, iterator.args[1], iterable, ex.args[2])
             _cpp_is_table(iterable.T) && _cpp_table_call(ctx, iterate, Any[iterable])
             _cpp_check_grown_loop(ctx, ex, iterable)
             taken = _cpp_views_mark(ctx)
@@ -2294,6 +2294,9 @@ function _cpp_expr(ctx, ex)
             return _cpp_generator_sum(ctx, ex.args[generator], initial)
         end
         f === Tuple && generator == 2 && length(ex.args) == 2 && return _cpp_tuple_generator(ctx, ex.args[2])
+        # `stack(f(x) for x in xs)` collects its elements first, as Julia does.
+        f === stack && generator !== nothing && return _cpp_expr(ctx, Expr(:call,
+            (k == generator ? Expr(:comprehension, x) : x for (k, x) in enumerate(ex.args))...))
         if f in (string, join) && length(ex.args) > 2 && !any(x -> Meta.isexpr(x, (:parameters, :kw, :...)), ex.args)
             # `string(a, b)` is what `"$a$b"` lowers to.
             f === string && return _cpp_interpolation(ctx, ex.args[2:end])
@@ -2392,7 +2395,7 @@ function _cpp_expr(ctx, ex)
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
             f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
-            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,Number} ?
+            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,NamedTuple,Number} ?
                 _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         result === nothing || return result
         result = _cpp_source_call(ctx, f, args, kw)
@@ -2525,11 +2528,10 @@ function _cpp_expr(ctx, ex)
         alone = true
         for x in elements
             if named
-                x isa Symbol && (x = Expr(:kw, x, x))
-                x isa Expr && x.head in (:(=), :kw) && x.args[1] isa Symbol ||
-                    _cpp_error(ctx, "named tuple fields must be structural names")
-                push!(names, x.args[1])
-                x = x.args[2]
+                field = _literal_field(x)
+                field === nothing && _cpp_error(ctx, "named tuple fields must be structural names")
+                push!(names, first(field))
+                x = last(field)
             end
             value = _cpp_value(ctx, _cpp_expr(ctx, x))
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
@@ -3059,6 +3061,10 @@ function _cpp_call(ctx, f, args)
     f === _native_mul && return _cpp_call(ctx, *, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
     f === _kernel_tuple_pack && return _cpp_tuple(_cpp_value.(Ref(ctx), args))
+    if f isa _KernelRecord
+        fields = _cpp_tuple(_cpp_value.(Ref(ctx), args))
+        return _CppValue(fields.code, NamedTuple{_record_names(f),fields.T}, fields.owned)
+    end
     f === stack && return _cpp_stack(ctx, args, Pair{Symbol,Any}[])
     f === cumsum && return _cpp_cumsum(ctx, args, Pair{Symbol,Any}[])
     (f === _native_vcat || f === vcat) && return _cpp_cat(ctx, :vcat, args)
@@ -3182,7 +3188,7 @@ function _cpp_call(ctx, f, args)
             push!(names, name)
         end
         return _CppValue("($(names[1]) ? $(names[2]) : $(names[3]))", left.T)
-    elseif f in (floor, ceil) && length(args) == 2
+    elseif f in (floor, ceil, trunc) && length(args) == 2
         T, value = args
         T isa Type && T <: Integer || _cpp_error(ctx,
             "typed rounding with result type ", T, " is not translated yet")
@@ -3194,13 +3200,13 @@ function _cpp_call(ctx, f, args)
         # Julia's `x == 0` (`x == 1`): -0.0 is zero, NaN is neither.
         value = _cpp_value(ctx, only(args))
         return _CppValue("(" * value.code * (f === iszero ? " == 0)" : " == 1)"), Bool)
-    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, isfinite, isnan, isinf)
+    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, trunc, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
         name = f === abs ? "abs" : name
         T = f in (isfinite, isnan, isinf) ? Bool :
-            f in (abs, floor, ceil) ? value.T : float(value.T)
-        f in (floor, ceil) && value.T <: Integer && return value
+            f in (abs, floor, ceil, trunc) ? value.T : float(value.T)
+        f in (floor, ceil, trunc) && value.T <: Integer && return value
         f === abs && value.T <: Unsigned && return value
         if value.T === Int128
             f === abs || _cpp_error(ctx, "`", f, "` of an Int128 is not translated yet; convert it with a checked `Int(x)` first")
@@ -3420,8 +3426,8 @@ function _cpp_call(ctx, f, args)
         _cpp_error(ctx, "`rk_ode_bdf_tol` (FBDF) has no C++ translation yet; `rk_ode_rk45_tol` has one")
     elseif f isa Union{ScalarDerivativeRule,DerivativeRule}
         return _cpp_derivative_rule_call(ctx, f, args)
-    elseif f isa ADValueAndGradientKernel
-        return _cpp_value_and_gradient(ctx, f, args)
+    elseif f isa ADDerivativeKernel
+        return _cpp_derivative(ctx, f, args)
     end
     external = _cpp_external_call(ctx, f, args)
     external === nothing || return external

@@ -40,7 +40,7 @@ function _cpp_complex_operand(ctx, a::_CppValue, T)
     "static_cast<" * _cpp_type(real(T)) * ">(" * a.code * ")"
 end
 
-const _CPP_COMPLEX_REFUSED = (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, floor, ceil,
+const _CPP_COMPLEX_REFUSED = (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, floor, ceil, trunc,
     isfinite, isnan, isinf, ^, min, max, <, <=, >, >=, inv, &, |, xor)
 
 function _cpp_complex_call(ctx, f, args)

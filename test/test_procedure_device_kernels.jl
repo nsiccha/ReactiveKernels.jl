@@ -1,0 +1,122 @@
+module ProcedureDeviceKernelTests
+
+# Kernels as `ReactiveKernels` generates them, called by a method in its device
+# form: the same results as the interpreter and no allocation.
+
+using ReactiveKernels
+using ReactiveKernels.Procedures
+using ReactiveKernels.ProceduresDevice
+using KernelAbstractions: KernelAbstractions
+using Test
+
+const V, M = Vector{Float64}, Matrix{Float64}
+
+@kernel spring(q::Vector{Float64}, stiffness::Vector{Float64}) = begin
+    force = -stiffness .* q
+    energy = -sum(q .* force) / 2
+end
+@kernel moved(x::Vector{Float64}, v::Vector{Float64}, h::Float64) = begin
+    y = x .+ h .* v
+end
+@kernel halved(h::Float64) = begin
+    half = h / 2
+end
+@kernel regression(beta::Vector{Float64}, X::Matrix{Float64}, y::Vector{Float64}, s::Float64) = begin
+    eta = X * beta
+    r = (y .- eta) ./ s
+    lp = -sum(abs2, r) / 2 - length(y) * log(s)
+end
+@kernel plated(x::Vector{Float64}, m::Float64) = begin
+    cells::Vector{Float64} = plate(x) do xi
+        -(xi - m)^2 / 2
+    end
+    lp = sum(cells)
+end
+# Locals the author gave an array type: in the arena too, converted as declared.
+@kernel declared(x::Vector{Float64}, counts::Vector{Int}, h::Float64) = begin
+    y::Vector{Float64} = x .+ h
+    z::Vector{Float64} = counts .* 1
+    total = sum(y .* z)
+end
+@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+@noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
+
+destination(x::Number, slots) = zeros(typeof(x), slots)
+destination(x::AbstractArray, slots) = zeros(eltype(x), size(x)..., slots)
+part(x, s) = ndims(x) == 1 ? x[s] : Array(selectdim(x, ndims(x), s))
+values_of(x) = x isa NamedTuple ? Tuple(x) : (x,)
+
+# Every slot against the interpreter; a vector of numbers is one per slot.
+function check(p, slots, inputs; externals = (;))
+    at(s) = map(x -> x isa Shared ? x.array : x isa AbstractArray ? part(x, s) : x, inputs)
+    expected = [values_of(interpret(p, at(s)...; externals)) for s in 1:slots]
+    storage = storage_needed(p, at(1)...; externals)
+    m = prepare_device(p, slots; storage, externals)
+    results = map(x -> destination(x, slots), expected[1])
+    numbers = launch!(m, fill(-1, slots), results, inputs)
+    @test all(iszero, numbers)
+    @test all(s -> all(((r, e),) -> part(r, s) ≈ e, zip(results, expected[s])), 1:slots)
+    bytes(m, numbers, results, inputs)
+    @test bytes(m, numbers, results, inputs) == 0
+    m
+end
+
+@testset "a trajectory made of kernels" begin
+    move, target = KernelCallee(moved), KernelCallee(spring; want = (:energy, :force))
+    p = Procedure(:trajectory; inputs = [:q => V, :p => V, :stiffness => V, :h => Float64, :steps => Int], outputs = (:q, :p, :energy),
+        body = [Call(:half, KernelCallee(halved), :h), Call((:energy, :force), target, (:q, :stiffness)),
+            Repeat(:steps, [Call(:p, move, (:p, :force, :half)), Call(:q, move, (:q, :p, :h)),
+                Call((:energy, :force), target, (:q, :stiffness)), Call(:p, move, (:p, :force, :half))])])
+    slots = 4
+    q, v = [sin(i * s) for i in 1:3, s in 1:slots], [cos(i + s) for i in 1:3, s in 1:slots]
+    for form in (p, update_in_place(p))
+        check(form, slots, (q, v, Shared([1.0, 4.0, 0.5]), 0.1, [5, 2, 0, 9]))
+    end
+end
+
+@testset "a matrix product, a plate and bound data" begin
+    X, y = [1.0 2.0; 0.5 -1.0; 3.0 0.25], [0.5, -1.0, 2.0]
+    p = Procedure(:densities; inputs = [:beta => V, :m => Float64], outputs = (:a, :b, :c),
+        body = [Call(:a, KernelCallee(regression; bound = (; X, y, s = 1.3)), :beta),
+            Call(:b, KernelCallee(plated), (:beta, :m)),
+            Call(:c, External(:cells; inputs = (Float64,), outputs = (Float64,)), :m)])
+    check(p, 3, ([0.5 1.0 -1.0; -0.2 0.3 0.4], [0.4, 0.0, -2.0]);
+        externals = (; cells = prepare(plated; bound = (; x = y), want = :lp)))
+end
+
+@testset "locals declared as arrays" begin
+    p = Procedure(:typed; inputs = [:x => V, :counts => Vector{Int}, :h => Float64], outputs = (:y, :z, :total),
+        body = [Call((:y, :z, :total), KernelCallee(declared; want = (:y, :z, :total)), (:x, :counts, :h))])
+    @test type_of(p, :z) === V
+    check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], [1 2 3; 4 5 6], [0.5, 1.0, 2.0]))
+end
+
+@testset "one item in storage the method keeps" begin
+    target = KernelCallee(spring; want = (:energy, :force))
+    p = Procedure(:descent; inputs = [:q => V, :stiffness => V, :h => Float64, :steps => Int], outputs = (:q, :energy),
+        body = [Call((:energy, :force), target, (:q, :stiffness)),
+            Repeat(:steps, [Call(:q, KernelCallee(moved), (:q, :force, :h)), Call((:energy, :force), target, (:q, :stiffness))])])
+    m = prepare_nonallocating(p)
+    for n in (3, 500, 4)
+        inputs = ([sin(i) for i in 1:n], [1.0 + i % 3 for i in 1:n], 0.1, 7)
+        result, expected = m(inputs...), interpret(p, inputs...)
+        @test keys(result) == keys(expected) && all(map(isapprox, values(result), values(expected)))
+        @test bytes_of(m, inputs) == 0
+    end
+end
+
+@testset "through KernelAbstractions" begin
+    # The kernel over the slots on the CPU: what a GPU runs, with ordinary arrays.
+    extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
+    slots = 5
+    target = KernelCallee(spring; want = (:energy, :force))
+    p = Procedure(:once; inputs = [:q => V, :k => V], outputs = (:energy, :force), body = [Call((:energy, :force), target, (:q, :k))])
+    q, k = [sin(i * s) for i in 1:3, s in 1:slots], [1.0, 4.0, 0.5]
+    m = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], k))
+    numbers, results = fill(-1, slots), (zeros(slots), zeros(3, slots))
+    extension.launch_kernel!(m, numbers, results, (q, Shared(k)))
+    @test all(iszero, numbers) && results[2] ≈ -k .* q && results[1] ≈ vec(sum(k .* q .^ 2; dims = 1)) ./ 2
+    @test_throws DimensionMismatch extension.launch_kernel!(m, numbers, results, (q[:, 1:4], Shared(k)))
+end
+
+end

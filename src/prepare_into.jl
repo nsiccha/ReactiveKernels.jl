@@ -164,6 +164,11 @@ end
 _into_direct_result(T) = false
 _into_direct_result(::Type{<:_IntoBroadcast{B}}) where {B} = _into_direct_operand_type(B)
 
+# Whether `stmt` checks inputs (`_input_check_call`) and reads nothing else.
+_into_input_check(stmt, ctx) = Meta.isexpr(stmt, :call) &&
+    first(stmt.args) == GlobalRef(@__MODULE__, :_input_check) &&
+    all(a -> !(a isa Union{Symbol,Expr}) || haskey(ctx.argmap, a), @view stmt.args[2:end])
+
 function _into_scratch(k, direct, types, cache_apply)
     all(T -> isconcretetype(T) && T <: _IntoNumeric, types) || return nothing
     ast = k.ast
@@ -183,7 +188,9 @@ function _into_scratch(k, direct, types, cache_apply)
         ctx.argmap[name], ctx.argtypes[name] = name, T
     end
     for stmt in @view body.args[1:end-1]
-        stmt isa LineNumberNode || _into_bind!(ctx, stmt, k) || return nothing
+        stmt isa LineNumberNode && continue
+        # A check of the inputs runs before anything is computed, as it is.
+        _into_input_check(stmt, ctx) ? push!(ctx.stmts, stmt) : _into_bind!(ctx, stmt, k) || return nothing
     end
     d = _into_expression!(ctx, only(last(body.args).args), k)
     d === nothing && return nothing

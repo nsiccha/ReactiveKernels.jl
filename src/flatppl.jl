@@ -517,6 +517,8 @@ function call!(ctx, f, args; broadcast=false)
         return source!(ctx, f.f, args, f.source; mod=RK._kernel_endpoint_source_module(f))
     end
     f isa RK._KernelSource && return source!(ctx, f, args)
+    f isa RK.ADDerivativeKernel && unsupported("an $(RK._ad_kernel_constructor(f)) has no FlatPPL " *
+        "translation: a FlatPPL module has no automatic differentiation; jax_source translates it")
     if !broadcast
         value = _flatppl_function_call(ctx, f, args)
         value === nothing || return value
@@ -592,6 +594,7 @@ function call!(ctx, f, args; broadcast=false)
         return stack_rows(args...)
     end
     f === tuple && !broadcast && return fields(args)
+    f isa RK._KernelRecord && !broadcast && return NamedTuple{RK._record_names(f)}(Tuple(args))
     if !broadcast
         value = value_call!(ctx, f, args)
         value === nothing || return value
@@ -1830,9 +1833,9 @@ function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.chec
     for r in plan.recipes
         r.effectful && unsupported("effectful recipe")
         result = recipe(ctx, r, [values[key(v)] for v in r.inputs])
-        # A statement such as (L, ok) = f(x) takes the fields of a tuple.
+        # A statement such as (L, ok) = f(x) takes the fields of a tuple, named or not.
         results = length(r.outputs) == 1 ? (result,) : result
-        results isa Tuple && length(results) == length(r.outputs) ||
+        results isa Union{Tuple,NamedTuple} && length(results) == length(r.outputs) ||
             unsupported("multiple outputs in a recipe")
         for (out, x) in zip(r.outputs, results)
             assignable(x, RK._assigned_type(r, out)) || unsupported("local conversion of $(out.name)")

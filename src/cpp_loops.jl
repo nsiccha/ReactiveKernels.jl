@@ -446,11 +446,13 @@ function _cpp_generator_sum(ctx, generator, initial)
     setups = [setup for (_, _, setup, _, _) in loops]
     # An inner iterator's sequence can read an outer element.
     reads = (generator.args[1], condition, (iterator.args[2] for iterator in generator.args[2:end])...)
-    for (index, sequence, setup, symbol, proof) in loops
+    for ((index, sequence, setup, symbol, proof), values) in zip(loops, sequences)
         append!(child.lines, setup)
         proof === nothing || append!(child.lines, proof.lines)
         push!(heads, length(child.lines))
-        _cpp_line!(child, "for (" * _cpp_range_element("auto", index, symbol, reads...) * " : $sequence) {")
+        # A record or an array is read where it is stored, a number as itself.
+        type = eltype(values.T) <: Union{AbstractFloat,Integer} ? "auto" : "auto&"
+        _cpp_line!(child, "for (" * _cpp_range_element(type, index, symbol, reads...) * " : $sequence) {")
         push!(marks, _cpp_loop_mark!(child, predicate.lines, something(test, ""), body.lines, value.code, setups...))
     end
     if test !== nothing

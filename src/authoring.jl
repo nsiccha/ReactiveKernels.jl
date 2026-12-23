@@ -502,19 +502,60 @@ Base.@nospecializeinfer function _kernel_add_first!(graph::Graph, whole::Value,
                  1.0, nothing, false, source)
 end
 
-# A multi-output nested call bound to one name is the tuple a runtime
-# `child(args...)` returns. The child outputs stay separate hidden graph values,
-# packed by one ordinary recipe, so the planner still sees every child recipe
-# and `_kernel_synthesize_pack_edges!` adds the positional unpack edges.
+# A multi-output nested call bound to one name is a record: a named tuple with
+# one field per WANT name of the child. The child outputs stay separate hidden
+# graph values, packed by one ordinary recipe, so the planner still sees every
+# child recipe and `_kernel_synthesize_pack_edges!` adds the unpack edges. A
+# caller that declares a tuple type gets the plain tuple.
 @inline _kernel_tuple_pack(values...) = values
+struct _KernelRecord{names} <: Function end
+@inline (::_KernelRecord{names})(values...) where {names} = NamedTuple{names}(values)
+_record_names(::_KernelRecord{names}) where {names} = names
 
-# The tuple type of a multi-output child, or `nothing` when an output boundary
-# is unannotated: like a single `Any` output, that is no type contract, and a
-# `Tuple{Any,...}` annotation would box the caller's value.
-function _kernel_output_tuple_type(spec::KernelSpec)
+# The field names of a child's results, or `nothing` where they name no record:
+# one result, a name given twice, or one that no source can spell.
+Base.@nospecializeinfer function _kernel_record_names(@nospecialize(spec::KernelSpec))
+    names = Tuple(getfield(spec, :want_names))::Tuple{Vararg{Symbol}}
+    length(names) > 1 && allunique(names) && !any(_generated_value_name, names) ? names : nothing
+end
+
+# A branch keeps one type: where another arm gives a plain tuple, or a record of
+# other names, a kernel's results stay a tuple there, and so they do under a
+# declared tuple type. `_kernel_record_call` finds the call of a kernel that
+# `_kernel_constructed_endpoint` made a record of, and gives its names.
+_kernel_record_call(ex) = Meta.isexpr(ex, :call, 2) && Meta.isexpr(ex.args[1], :curly, 2) &&
+    ex.args[1].args[1] === GlobalRef(Core, :NamedTuple) ? ex.args[1].args[2] : nothing
+_kernel_arm_values(ex) = !(ex isa Expr) ? Any[ex] :
+    ex.head in (:if, :elseif) ? reduce(vcat, (_kernel_arm_values(a) for a in ex.args[2:end]); init = Any[]) :
+    ex.head === :block ? (k = findlast(a -> !_kernel_is_line(a), ex.args); k === nothing ? Any[] : _kernel_arm_values(ex.args[k])) : Any[ex]
+# A declared type that is spelled as a tuple's.
+_kernel_tuple_type(T) = T isa Type ? T <: Tuple : Meta.isexpr(T, :curly) ? _kernel_tuple_type(T.args[1]) : T in (:Tuple, :NTuple)
+# The call of a prepared kernel, whose several results are a tuple, as a record.
+_kernel_record_value(names, call) = names === nothing ? call :
+    Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple), Expr(:tuple, map(QuoteNode, names)...)), call)
+_kernel_plain_tuple(ex) = Meta.isexpr(ex, :tuple) && !any(a -> Meta.isexpr(a, (:parameters, :(=), :kw)), ex.args)
+function _kernel_arms_disagree(values, record_of)
+    records = unique(Any[r for r in map(record_of, values) if r !== nothing])
+    length(records) > 1 || (length(records) == 1 && any(_kernel_plain_tuple, values))
+end
+function _kernel_plain_results(ex)
+    ex isa Expr || return ex
+    _kernel_record_call(ex) === nothing || return ex.args[2]
+    ex.head in (:if, :elseif) && return Expr(ex.head, ex.args[1], map(_kernel_plain_results, ex.args[2:end])...)
+    ex.head === :block || return ex
+    k = findlast(a -> !_kernel_is_line(a), ex.args)
+    k === nothing ? ex : Expr(:block, ex.args[1:k-1]..., _kernel_plain_results(ex.args[k]), ex.args[k+1:end]...)
+end
+
+# The type of a multi-output child's value: a record with the fields `names`,
+# or a tuple for `nothing`. No type when an output boundary is unannotated:
+# like a single `Any` output, that is no type contract, and a `Tuple{Any,...}`
+# annotation would box the caller's value.
+function _kernel_outputs_type(spec::KernelSpec, names)
     types = Any[valtype(value) for value in outputs(spec)]
     any(T -> T === Any, types) && return nothing
-    Core.apply_type(Tuple, types...)
+    T = Core.apply_type(Tuple, types...)
+    names === nothing ? T : Core.apply_type(NamedTuple, names, T)
 end
 
 # A definition-stable structural key for compiler-owned source operations.  It
@@ -707,25 +748,28 @@ Base.@nospecializeinfer function _kernel_add!(
     _kernel_check_nested_call(spec, length(call_inputs))
 
     # A multi-output child bound to ONE name (`t = child(x)`, or a strict
-    # subexpression `child(x)[1]` lifted into a generated port) is the tuple
-    # the runtime call returns. Splice the child into hidden output values and
-    # pack them into the caller's port. The pack reads every output, so the
-    # complete child WANT boundary is computed even when a later projection
-    # reads one element; destructuring keeps per-output pruning.
+    # subexpression `child(x).a` lifted into a generated port) is a record of
+    # its results. Splice the child into hidden output values and pack them
+    # into the caller's port. The pack reads every output, so the complete
+    # child WANT boundary is computed even when a later projection reads one
+    # field; destructuring keeps per-output pruning.
     if !destructured && length(outs) == 1 && length(child_outputs) > 1
         packed = only(outs)
         tuple_type = Core.apply_type(Tuple, Any[valtype(value) for value in child_outputs]...)
         declared = valtype(packed)
-        typeintersect(tuple_type, declared) === Union{} && throw(ArgumentError(
-            "nested KernelSpec call returns a $(length(child_outputs))-output tuple " *
-            "$tuple_type, but :$(packed.name) is declared $declared; destructure the " *
-            "outputs, e.g. `(a, b) = f(x)`, or declare a tuple type"))
+        names = declared <: Tuple ? nothing : _kernel_record_names(spec)
+        packed_type = names === nothing ? tuple_type : Core.apply_type(NamedTuple, names, tuple_type)
+        typeintersect(packed_type, declared) === Union{} && throw(ArgumentError(
+            "nested KernelSpec call returns the $(length(child_outputs)) results " *
+            "$packed_type, but :$(packed.name) is declared $declared; destructure the " *
+            "results, e.g. `(a, b) = f(x)`, or declare a named tuple or a tuple type"))
         hidden = Tuple(value!(graph, gensym(:nested_output), valtype(value))
                        for value in child_outputs)
         _kernel_add!(graph, call_inputs, hidden, spec, cost, cse_key, effectful, source,
                      true)
-        pack_source = Expr(:tuple, (value.name for value in hidden)...)
-        _add_recipe!(graph, hidden, (packed,), _kernel_tuple_pack,
+        pack_source = names === nothing ? Expr(:tuple, (value.name for value in hidden)...) :
+            Expr(:tuple, Expr(:parameters, (Expr(:kw, n, value.name) for (n, value) in zip(names, hidden))...))
+        _add_recipe!(graph, hidden, (packed,), names === nothing ? _kernel_tuple_pack : _KernelRecord{names}(),
                      cost, nothing, false, pack_source)
         return _reindex_rerooted_producers!(graph)
     end
@@ -2146,9 +2190,23 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
     if isempty(p.checks) && !typed_locals && !isempty(statements) && last(statements).args[1] === result
         result = pop!(statements).args[2]
     end
-    isempty(statements) ? result : isempty(p.checks) && !typed_locals ?
+    # A `let` header binds one name each: several results of one call are declared.
+    isempty(statements) ? result : isempty(p.checks) && !typed_locals && all(s -> s.args[1] isa Symbol, statements) ?
         Expr(:let, Expr(:block, statements...), result) :
-        Expr(:let, Expr(:block), Expr(:block, statements..., result))
+        Expr(:let, Expr(:block), Expr(:block, _kernel_own_locals(statements)..., statements..., result))
+end
+# The names a spliced child assigns, declared as its own: in the body of a `let`
+# an assignment writes a variable of that name around it.
+function _kernel_own_locals(statements)
+    typed = Set{Symbol}(only(s.args).args[1] for s in statements if Meta.isexpr(s, :local))
+    own = Symbol[]
+    for s in statements
+        Meta.isexpr(s, :(=)) || continue
+        for name in (s.args[1] isa Symbol ? (s.args[1],) : s.args[1].args)
+            name in typed || name in own || push!(own, name)
+        end
+    end
+    (Expr(:local, name) for name in own)
 end
 
 # Every bare name in a recipe source, including quoted and label positions.
@@ -2241,7 +2299,12 @@ function _kernel_element_function(callee, operands, mod, locals, nested_specs,
         return Expr(:->, Expr(:tuple, formals...),
                     _kernel_inline_endpoint_call(spec, name, formals, context))
     end
-    QuoteNode(Base.inferencebarrier(_kernel_prepare_child)(name, spec))
+    child = QuoteNode(Base.inferencebarrier(_kernel_prepare_child)(name, spec))
+    # Several results are the record that a call at the same place gives.
+    record = _kernel_record_names(spec)
+    record === nothing && return child
+    elements = Any[_kernel_gensym(:element) for _ in operands]
+    Expr(:->, Expr(:tuple, elements...), _kernel_record_value(record, Expr(:call, child, elements...)))
 end
 
 # Julia's functions that apply their first argument to elements of the others:
@@ -2697,8 +2760,8 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         # graph used as a strict subexpression into its own caller recipe,
         # including generated object endpoints. Otherwise a module KernelSpec
         # becomes an opaque runtime call, or an endpoint's generated name has
-        # no callable binding. A multi-output child lifts to its tuple value
-        # (`child(x)[1]`). Lazy arms and deferred lexical scopes retain their
+        # no callable binding. A multi-output child lifts to its record
+        # (`child(x).a`). Lazy arms and deferred lexical scopes retain their
         # evaluation position (`_kernel_straight_child`).
         child_spec = _kernel_called_spec(child, mod, locals, nested_specs, scoped)
         if straight && _kernel_straight_child(ex, i) && child_spec !== nothing
@@ -2712,10 +2775,17 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         push!(child_types, child_type)
     end
     rewritten_ex = Expr(ex.head, rewritten...)
+    ex.head in (:if, :elseif) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
+        (rewritten_ex = _kernel_plain_results(rewritten_ex))
+    # A local declared as a tuple holds a called kernel's results as one, as a
+    # value of the kernel does.
+    Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :(::), 2) && _kernel_tuple_type(ex.args[1].args[2]) &&
+        (rewritten_ex = Expr(:(=), rewritten_ex.args[1], _kernel_plain_results(rewritten_ex.args[2])))
     elementwise = _kernel_elementwise_child(
         rewritten_ex, mod, locals, nested_specs, scoped, context)
     elementwise === nothing || return elementwise, nothing
     spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs, scoped)
+    record = nothing
     if straight && spec !== nothing &&
        all(arg -> !(arg isa Expr && arg.head in (:parameters, :kw, :(...))),
            rewritten[2:end])
@@ -2727,6 +2797,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         # argument. A computed argument's port takes that type, and a bare
         # caller port records it for the caller's declaration pass
         # (`boundary_types`), so the boundary needs no `identity` recipe.
+        record = _kernel_record_names(spec)
         formals = inputs(spec)
         typed = length(formals) == length(rewritten) - 1
         for i in 2:length(rewritten)
@@ -2761,6 +2832,10 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
                 spec, name, Any[rewritten_ex.args[2:end]...], context) :
             Expr(:call, QuoteNode(Base.inferencebarrier(_kernel_prepare_child)(name, spec)),
                  rewritten_ex.args[2:end]...)
+        # The prepared child returns several results as a tuple; at a call
+        # position they are the same record a spliced child gives.
+        lowering === :prepared && (record = _kernel_record_names(spec))
+        rewritten_ex = _kernel_record_value(record, rewritten_ex)
     end
     inferred = if ex.head === :block
         index = findlast(i -> !_kernel_is_line(ex.args[i]), eachindex(ex.args))
@@ -2772,7 +2847,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
             # the caller result (notably a vector-valued plate cell).
             output_type === Any ? nothing : output_type
         else
-            _kernel_output_tuple_type(spec)
+            _kernel_outputs_type(spec, record)
         end
     else
         nothing
@@ -2990,8 +3065,40 @@ function _kernel_property_statement(ex)
 end
 _kernel_property_statement_form(ex) = _property_binding(
     _kernel_recipe_wrapper(ex) ? ex.args[findlast(a -> !_kernel_is_line(a), ex.args)] : ex)
-_kernel_property_statements(statements) = any(_kernel_property_statement_form, statements) ?
-    Any[_kernel_property_statement(s) for s in statements] : statements
+function _kernel_property_statements(statements, mod, ports, unread)
+    any(_kernel_property_statement_form, statements) || return statements
+    out = Any[]
+    for s in statements
+        append!(out, _property_binding(s) ? _kernel_property_call(s, mod, ports, unread) :
+                     Any[_kernel_property_statement(s)])
+    end
+    out
+end
+
+# A call of a kernel (`(; a, b) = child(x)`) binds its results by name, as
+# the positional statement in the kernel's own order does, so a result nothing
+# reads is not computed; `unread` collects the names given to those between.
+# A call through a port (`(; a, b) = f(x)` with `f` a port) stays a recipe of its
+# own whose value the targets read, as `r = f(x); a = r.a` does.
+function _kernel_property_call(ex, mod, ports, unread)
+    targets, rhs = _property_targets(ex.args[1]), ex.args[2]
+    Meta.isexpr(rhs, :call) || return Any[_kernel_property_statement(ex)]
+    name(t) = t isa Symbol ? t : t.args[1]
+    if rhs.args[1] isa Symbol && rhs.args[1] in ports
+        slot = _kernel_gensym(:destructured)
+        return Any[Expr(:(=), slot, rhs); (Expr(:(=), t, Expr(:., slot, QuoteNode(name(t)))) for t in targets)...]
+    end
+    spec = _kernel_called_spec(rhs, mod, ports, Dict{Symbol,Any}())
+    results = spec === nothing ? nothing : _kernel_record_names(spec)
+    results === nothing && return Any[_kernel_property_statement(ex)]
+    missing_names = setdiff(map(name, targets), results)
+    isempty(missing_names) || throw(ArgumentError(string("@kernel: `", ex, "` reads `", join(missing_names, "`, `"),
+        "`, but the kernel's results are `", join(results, "`, `"), "`")))
+    bound = Any[_kernel_gensym(n) for n in results[1:maximum(t -> findfirst(==(name(t)), results), targets)]]
+    foreach(t -> bound[findfirst(==(name(t)), results)] = t, targets)
+    union!(unread, (b for b in bound if !(b in targets)))
+    Any[Expr(:(=), Expr(:tuple, bound...), rhs)]
+end
 
 # The enclosing names whose every annotation names a `Number` type. Julia
 # broadcasts a number as one value, so such a name passed to `plate` is the
@@ -6014,7 +6121,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # for bodies with no `@node` (or only foreign `@node`).
     block = _kernel_normalize_call_kwargs(_kernel_lift_nodes(block, mod))
     raw_statements = block isa Expr && block.head === :block ? block.args : Any[block]
-    raw_statements = _kernel_property_statements(_kernel_desugar_loops(raw_statements, mod))
+    unread = Set{Symbol}()
+    raw_statements = _kernel_property_statements(_kernel_desugar_loops(raw_statements, mod), mod,
+        union(authored_names, (first(f) for f in signature_inputs)), unread)
     normalized = _kernel_normalize_return_expressions(raw_statements)
     lifted = _kernel_lift_plate_expressions(normalized, mod, authored_names)
     statements = _kernel_lift_plate_folds(lifted, mod, authored_names)
@@ -6238,6 +6347,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                 lift_scope = length(outputs) == 1 && !destructured ?
                     _kernel_lift_scope(outputs[1][1]) : nothing,
                 boundary_types = boundary_types)
+            if length(outputs) == 1 && !destructured && _kernel_tuple_type(outputs[1][2])
+                rewritten = _kernel_plain_results(rewritten)
+            end
             materialized_names = Set{Symbol}()
             for (name, T, rhs) in materialized
                 register!(name, T)
@@ -6403,7 +6515,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     end
     if !saw_return
         for name in produced_names
-            name in consumed_names || _kernel_push_unique!(want_names, name)
+            name in consumed_names || name in unread || _kernel_push_unique!(want_names, name)
         end
     end
     postlude = Any[]

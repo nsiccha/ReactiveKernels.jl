@@ -418,6 +418,11 @@ end
     b = 3x
     return a, b
 end
+@kernel elem_shifted(x; by = 1.0) = begin
+    a = x + by
+    b = 2x
+    return a, b
+end
 @kernel elem_typed(x::Float64) = begin
     y::Float64 = x > 0 ? log1p(x) : x * x
 end
@@ -502,8 +507,20 @@ end
     for xs in (Float64[], [1.0, -2.0])
         squares, pairs, typed = @inferred dotted(xs)
         @test squares isa Vector{Float64} && squares == xs .^ 2
-        @test pairs isa Vector{Tuple{Float64,Float64}} && pairs == [(x^2, 3x) for x in xs]
+        @test pairs isa Vector{@NamedTuple{a::Float64, b::Float64}} && pairs == [(a = x^2, b = 3x) for x in xs]
         @test typed isa Vector{Float64}
+    end
+    # Each function that applies the child gives the record of a call in a
+    # comprehension, also where the child fills a default of its own.
+    for (body, value) in ((:(sum(p.a - p.b for p in map(elem_pair, xs); init = 0.0)), xs -> sum(x^2 - 3x for x in xs; init = 0.0)),
+                          (:(sum(p.a - p.b for p in broadcast(elem_pair, xs); init = 0.0)), xs -> sum(x^2 - 3x for x in xs; init = 0.0)),
+                          (:(sum(p.a - p.b for p in elem_shifted.(xs); init = 0.0)), xs -> sum(1 - x for x in xs; init = 0.0)))
+        read = prepare(@eval @kernel $(gensym(:elem_read))(xs) = begin
+            r = $body
+        end)
+        for xs in (Float64[], [1.0, -2.0])
+            @test @inferred(read(xs)) == value(xs)
+        end
     end
     # The child's own input declaration checks each element.
     @test_throws MethodError dotted([1, 2])

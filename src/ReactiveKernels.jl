@@ -91,6 +91,7 @@ include("ad_workers.jl")
 include("derivative_stability.jl")
 include("ad_accumulation.jl")
 include("ad_cost.jl")
+include("ad_derivative_kernels.jl")
 include("ad_value_and_gradient_kernel.jl")
 include("plate_reverse.jl")
 include("derivative_rules.jl")
@@ -129,6 +130,7 @@ include("streaming_helpers.jl")
 include("stable_recipes.jl")
 include("collection_sources.jl")
 include("records.jl")
+include("order_statistics.jl")
 include("lowered_source.jl")
 include("jax.jl")
 include("jax_plate_cell.jl")
@@ -152,6 +154,7 @@ include("jax_cell_verdicts.jl")
 include("jax_grouped_rowdot.jl")
 include("jax_host.jl")
 include("jax_host_collections.jl")
+include("jax_order.jl")
 include("jax_lanes.jl")
 include("jax_layout.jl")
 include("jax_independent_maps.jl")
@@ -171,6 +174,13 @@ include("js_records.jl")
 include("js_complex.jl")
 include("cpp.jl")
 include("flatppl.jl")
+include("procedures.jl")
+include(joinpath("procedure_backends", "cpp", "ProceduresCpp.jl"))
+include(joinpath("procedure_backends", "jax", "ProceduresJAX.jl"))
+include(joinpath("procedure_backends", "device", "ProceduresDevice.jl"))
+include("procedure_kernels.jl")
+include("procedure_device.jl")
+include("procedure_jax_source.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, DerivativeAllocationError
@@ -182,7 +192,8 @@ export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
 export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan
 export partial_evaluation
 export prepare_ad, prepare_workers, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
-    ad_value_and_gradient_kernel
+    ad_value_and_gradient_kernel, ad_value_and_pushforward_kernel,
+    ad_value_and_jacobian_kernel, ad_value_and_pullback_kernel
 export ad_cost_profile, ADCostProfile, ADCostPart
 export ad_split_report
 export ad_derivative_report, ADDerivativeReport
@@ -213,13 +224,14 @@ export prepare_batched, vectorize
 export NativeScheduling
 export batched_ports, scalar_kernel
 export explain, code_expr, inputs, required_input_names, outputs, valtype
-export compose, extract, PreparationCache, BindingCache, prepare!, canon_id
+export compose, extract, PreparationCache, BindingCache, prepare!, canon_id, ValueId
 export KernelSpec, KernelObjectSpec, KernelObjectValue, kernel_from_expr, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, jax_data_inputs, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
 export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_split, CppDataSplit, cpp_r_bindings,
     cpp_r_registration, cpp_wasm_bindings
 export DAGVisualization, visualize, dot_source, save_visualization
-export recipe_kind, recipe_inventory
+export recipe_kind, recipe_inventory, calls_input, selected_recipe
+export KernelCallee
 # Reactive layer
 export ReactiveState, set!, get!, freeze!, unfreeze!, checkpoint, materialize!
 export ReactiveProgram, CompiledReactiveState, ReactiveValue

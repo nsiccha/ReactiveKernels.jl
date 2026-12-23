@@ -54,7 +54,7 @@ in_band_source(; xs = [0.5, 1.5], ys = [3.0, 4.0], kwargs...) =
                        rejecting = (:density,), runtime_checks = :nan)
     @test occursin("def explain(", plain.text) && !occursin("checkify", plain.text)
 
-    @test_throws r"`runtime_checks` is `:raise`, `:nan` or `:checkify`" in_band_source(
+    @test_throws r"`runtime_checks` is `:raise`, `:nan`, `:checkify` or `:debug_check`" in_band_source(
         rejecting = (:density,), runtime_checks = :quiet)
     # Necessary: the setting changes only the functions `rejecting` names.
     @test_throws r"names none" in_band_source(runtime_checks = :nan)

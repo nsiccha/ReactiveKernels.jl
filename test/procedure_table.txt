@@ -1,0 +1,12 @@
+order of transforms     procedures  refused  runs  julia  jax
+none                    12          0        46    same   same
+in place                12          0        46    same   same
+cut                     19          0        213   same   same
+cut, in place           19          0        213   same   same
+batched                 12          0        14    same   same, 1 not printed
+batched, in place       12          0        14    same   same, 1 not printed
+cut, batched            19          0        48    same   same, 3 not printed
+cut, batched, in place  19          0        48    same   same, 3 not printed
+in place, cut           11          8        140   same   same
+in place, batched       8           4        8     same   same
+batched, cut            0           19       0     -      -
