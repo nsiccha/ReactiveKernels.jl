@@ -164,6 +164,67 @@ end
     end
 end
 
+@kernel _pc_plate_kernel_pairs(x::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(x, y) do xi, yi
+        sin(xi) + yi
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "a plate is lowered by methods compiled once for every plate" begin
+    @test prepare(_pc_plate_kernel)([1.0, 2.0], 3.0) == 9.0
+    @test prepare(_pc_plate_kernel_pairs)([0.0, 0.0], [1.0, 2.0]) == 3.0
+    # The functions that hold the bodies of the three lowering functions, which
+    # take keywords: Julia names them `#<function>#<number>`.
+    bodies = [getfield(_PC, name) for name in names(_PC; all = true)
+              if occursin(r"^#_lower_authored_plate_(native|cells_native|loop_native)!#\d+$",
+                          String(name))]
+    @test length(bodies) == 3
+    versions = [version for body in bodies for m in methods(body)
+                for version in Base.specializations(m)]
+    @test length(versions) >= 3
+    # No version is compiled for one plate's own operation or kernel type.
+    for version in versions
+        @test !any(T -> T isa Type && isconcretetype(T) &&
+                        (T <: _PC._AuthoredPlateOp || T <: _PC.PreparedKernel),
+                   Base.unwrap_unionall(version.specTypes).parameters)
+    end
+end
+
+@testset "the questions asked about a plate's body are compiled once" begin
+    # Whether a body's call may be moved or dropped, its return type, the outputs
+    # of a body kernel, and the embedding of a program's objects: one compiled
+    # version each, however many plates are prepared.
+    prepare(_pc_plate_kernel)([1.0, 2.0], 3.0)
+    prepare(_pc_plate_kernel_pairs)([0.0, 0.0], [1.0, 2.0])
+    for f in (_PC._plate_nothrow, _PC._plate_movable_return_type, _PC._kernel_outputs,
+              _PC._plate_pure_nothrow, _PC._canonical_embedded_node,
+              _PC._canonical_embedded_value)
+        for m in methods(f)
+            @test _pc_versions(m) <= 1
+        end
+    end
+    # `_plate_pure_nothrow` takes a keyword, so its body is a function of its own.
+    bodies = [getfield(_PC, name) for name in names(_PC; all = true)
+              if occursin(r"^#_plate_pure_nothrow#\d+$", String(name))]
+    @test length(bodies) == 1
+    @test _pc_versions(only(bodies)) <= 1
+    @test !_PC._plate_nothrow(sin, (Float64,))
+    @test _PC._plate_nothrow(abs, (Float64,))
+    @test _PC._plate_movable_return_type(sin, (Float64,)) === Float64
+    @test _PC._plate_movable_return_type(+, (Int, Float64)) === Float64
+    @test _PC._plate_pure_nothrow(abs, (Float64,))
+    @test !_PC._plate_pure_nothrow(sin, (Float64,))
+    @test _PC._plate_pure_nothrow(sin, (Float64,); nothrow = false)
+    kernel = prepare(_pc_plate_kernel)
+    @test _PC._kernel_outputs(kernel) === kernel.outputs
+    # An embedded object is replaced by its copy, and code without one is kept.
+    code = :(f(x, $(QuoteNode(:name)), 1.5))
+    @test _PC._canonical_embedded(code) == code
+    @test _PC._canonical_embedded(:(g($(QuoteNode(kernel))))).args[2] isa QuoteNode
+end
+
 @testset "a recipe is registered by one compiled method" begin
     g = _PC.Graph()
     types = (Float64, Int, Bool, Vector{Float64}, Matrix{Float64}, Symbol)

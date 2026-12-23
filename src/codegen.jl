@@ -480,8 +480,14 @@ Base.@nospecializeinfer function _authored_plate_result_eltype(
     # `Base.promote_op(kernel, element_types...)`: `Union{}` for a `Union{}`
     # argument, otherwise the inferred return type (`_inferred_recipe_type`).
     T = something(_inferred_recipe_type(kernel, element_types), Union{})
-    _plate_result_eltype(T, valtype(only(outputs(kernel))))
+    _plate_result_eltype(T, valtype(only(_kernel_outputs(kernel))))
 end
+
+# A kernel's outputs, for code that holds a kernel of unknown type. A prepared
+# kernel's are read by field: `outputs` would be compiled for the kernel's own
+# type, and every plate's kernel has one.
+Base.@nospecializeinfer _kernel_outputs(@nospecialize(kernel)) =
+    kernel isa PreparedKernel ? getfield(kernel, :outputs) : outputs(kernel)
 
 @inline function _plate_result_eltype(::Type{T}, ::Type{D}) where {T,D}
     isconcretetype(T) && return T
@@ -4968,13 +4974,14 @@ end
 # Primitive argument families for the guard that admits moving an argument
 # computation across another argument of an authored call.
 const _PLATE_MOVABLE_INPUT_TYPES = (Float64, Int64)
-_plate_nothrow(f, Ts) = try
+# Both are compiled once, not for every operation they are asked about.
+Base.@nospecializeinfer _plate_nothrow(@nospecialize(f), @nospecialize(Ts)) = try
     Core.Compiler.is_nothrow(Base.infer_effects(f, Ts))
 catch
     false
 end
 
-_plate_movable_return_type(f, Ts) = try
+Base.@nospecializeinfer _plate_movable_return_type(@nospecialize(f), @nospecialize(Ts)) = try
     Core.Compiler.return_type(f, Tuple{Ts...})
 catch
     Any
@@ -11480,23 +11487,25 @@ end
 
 # `ast` with each object it embeds replaced by its execution copy, unless the
 # copy reached state.
-function _canonical_embedded(ast::Expr)
-    function embedded(value)
-        c = _ExecutionCopier()
-        copy = _execution_copy(c, value)
-        c.stateful ? value : copy
+_canonical_embedded(ast::Expr) = _canonical_embedded_node(ast)::Expr
+
+# Neither function below is compiled for the type of an embedded object: a
+# program embeds one of its own type for every plate.
+Base.@nospecializeinfer function _canonical_embedded_value(@nospecialize(value))
+    c = _ExecutionCopier()
+    copy = _execution_copy(c, value)
+    c.stateful ? value : copy
+end
+
+Base.@nospecializeinfer function _canonical_embedded_node(@nospecialize(node))
+    if node isa QuoteNode
+        value = _canonical_embedded_value(node.value)
+        return value === node.value ? node : QuoteNode(value)
     end
-    function walk(node)
-        if node isa QuoteNode
-            value = embedded(node.value)
-            return value === node.value ? node : QuoteNode(value)
-        end
-        node isa Union{Symbol,LineNumberNode,GlobalRef,Number,String,Nothing} && return node
-        node isa Expr || return embedded(node)
-        node.head === :quote && return node
-        Expr(node.head, Any[walk(arg) for arg in node.args]...)
-    end
-    walk(ast)
+    node isa Union{Symbol,LineNumberNode,GlobalRef,Number,String,Nothing} && return node
+    node isa Expr || return _canonical_embedded_value(node)
+    node.head === :quote && return node
+    Expr(node.head, Any[_canonical_embedded_node(arg) for arg in node.args]...)
 end
 
 # `ast`, a body compiled from `source`, with each execution copy it embeds
