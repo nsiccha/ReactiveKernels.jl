@@ -426,8 +426,10 @@ kernel_graph(spec::KernelSpec) = spec.graph
 "Look up a named graph port. Equivalent to `spec[name]`."
 port(spec::KernelSpec, name::Symbol) = spec[name]
 
+# `label` names the value in plans and generated code.
 function _kernel_declare!(graph::Graph, ports::Dict{Symbol,Value},
-                          order::Vector{Symbol}, name::Symbol, T, declaration = nothing)
+                          order::Vector{Symbol}, name::Symbol, T, declaration = nothing,
+                          label::Symbol = name)
     T isa Type || throw(ArgumentError(
         "kernel port :$name must be declared with a Julia type, got $(repr(T))"))
     if haskey(ports, name)
@@ -436,7 +438,7 @@ function _kernel_declare!(graph::Graph, ports::Dict{Symbol,Value},
             "kernel port :$name has type $(valtype(existing)); cannot redeclare it as $T"))
         return existing
     end
-    value = value!(graph, name, T; declaration)
+    value = value!(graph, label, T; declaration)
     ports[name] = value
     push!(order, name)
     value
@@ -969,6 +971,23 @@ function _kernel_join!(graph::Graph, from::Value, to::Value)
     src == dst && return graph
     graph.aliases[src] = dst
     graph.version += 1                               # a real canonical mutation (like CSE/merge)
+    graph
+end
+
+# `argument = result`, where `result` is the converted value of an inverse
+# (`inv(f, z)::T`) and `argument` is `f`'s own. The argument stays the value of
+# the pair: a caller supplies it by name, and a plan reports it. Of two
+# different types each keeps its value, so the argument's check still runs.
+function _kernel_alias_argument!(graph::Graph, argument::Value, result::Value,
+                                 @nospecialize(op), cost,
+                                 @nospecialize(source = _NO_KERNEL_SOURCE))
+    type(v) = valtype(graph.values[canon_id(graph, v.id)])
+    if type(argument) == type(result)
+        _kernel_join!(graph, result, argument)
+        _reindex_rerooted_producers!(graph)          # `result` already has its recipe
+    else
+        _add_recipe!(graph, (result,), (argument,), op, cost, nothing, false, source)
+    end
     graph
 end
 
@@ -6131,7 +6150,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                         nested_specs = Dict{Symbol,Any}(),
                         endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
                         branch_arm_specs = nothing, authored_declarations = nothing,
-                        authored_order::Bool = false)
+                        converted_argument = nothing, authored_order::Bool = false)
     if authored_declarations === nothing
         original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
@@ -6446,10 +6465,13 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         declaration = haskey(authored_types, name) ? Expr(:call,
             GlobalRef(@__MODULE__, :_AuthoredDeclaration), authored_types[name],
             QuoteNode(name in have_names ? :input : :local)) : nothing
+        # The converted value of an inverse is the argument it computes.
+        label = converted_argument !== nothing && name === last(converted_argument) ?
+                (QuoteNode(first(converted_argument)),) : ()
         for type_expr in type_exprs
             push!(prelude, :($port_values_var[$(port_indices[name])] = $declare_ref(
                 $graph_var, $ports_var, $order_var, $(QuoteNode(name)), $type_expr,
-                $declaration)))
+                $declaration, $(label...))))
         end
     end
     for name in have_names
@@ -6497,7 +6519,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
            def_count[outputs[1][1]::Symbol] == 1
             op = _kernel_operation(authored_rhs, Symbol[authored_rhs], known; mod = mod)
             cost = 1.0
-            push!(recipe_statements, :($alias_ref($graph_var,
+            join_ref = (outputs[1][1] => authored_rhs) == converted_argument ?
+                       GlobalRef(@__MODULE__, :_kernel_alias_argument!) : alias_ref
+            push!(recipe_statements, :($join_ref($graph_var,
                                      $port_values_var[$(port_indices[outputs[1][1]::Symbol])],
                                      $port_values_var[$(port_indices[authored_rhs])],
                                      $op, $cost,
