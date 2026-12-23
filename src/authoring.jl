@@ -2933,9 +2933,12 @@ end
 # skips it when the plate has no cells.
 #
 # Only strict positions are entered, as for `@node`: call and broadcast
-# arguments, field reads, indexing and tuple elements. A branch, loop,
+# arguments, field reads, indexing, adjoints and tuple elements. A branch, loop,
 # generator, closure or macro call keeps its own evaluation (its whole call may
-# still be lifted when it reads only shared values), a mutating (`!`) call
+# still be lifted when it reads only shared values). A branch's condition always
+# runs, so costly shared work in one that also reads the cell is lifted; a
+# condition over shared values alone stays, as the lowering decides it once
+# for all cells. A mutating (`!`) call
 # keeps its arguments, and an index expression reading `end`/`begin` stays in
 # its brackets. A subexpression that reads no shared value (`2 * pi`) is left
 # to Julia. Returns `body` itself when nothing is lifted.
@@ -2990,10 +2993,10 @@ function _kernel_hoist_cell_invariants(body, varying::Set{Symbol},
 end
 
 function _kernel_lift_invariant_operands!(lifted, ex, variant, invariant,
-                                          indexing::Bool)
+                                          indexing::Bool, costly::Bool = false)
     ex isa Expr || return ex
     head = ex.head
-    liftable = (head === :call && !_kernel_mutating_callee(ex.args[1])) ||
+    liftable = head === Symbol("'") || (head === :call && !_kernel_mutating_callee(ex.args[1])) ||
                (head === :. && length(ex.args) == 2 &&
                 (ex.args[2] isa QuoteNode ||
                  (Meta.isexpr(ex.args[2], :tuple) &&
@@ -3001,13 +3004,14 @@ function _kernel_lift_invariant_operands!(lifted, ex, variant, invariant,
                head === :ref
     if liftable && isempty(_kernel_free_ports(ex, variant)) &&
        !isempty(_kernel_free_ports(ex, invariant)) &&
-       !(indexing && _kernel_reads_index_bound(ex))
+       !(indexing && _kernel_reads_index_bound(ex)) &&
+       (!costly || _kernel_split_worthwhile(ex) || _kernel_split_matrix_work(ex))
         name = _kernel_gensym(:cell_invariant)
         push!(lifted, Expr(:(=), name, ex))
         return name
     end
-    lift(arg, indexing = indexing) =
-        _kernel_lift_invariant_operands!(lifted, arg, variant, invariant, indexing)
+    lift(arg, indexing = indexing, costly = costly) =
+        _kernel_lift_invariant_operands!(lifted, arg, variant, invariant, indexing, costly)
     if head === :call
         _kernel_mutating_callee(ex.args[1]) && return ex
         return Expr(:call, ex.args[1], Any[lift(arg) for arg in ex.args[2:end]]...)
@@ -3030,6 +3034,10 @@ function _kernel_lift_invariant_operands!(lifted, ex, variant, invariant,
         return Expr(:kw, ex.args[1], lift(ex.args[2]))
     elseif head in (:(::), :(...)) && !isempty(ex.args)
         return Expr(head, lift(ex.args[1]), ex.args[2:end]...)
+    elseif head === Symbol("'") && length(ex.args) == 1
+        return Expr(head, lift(ex.args[1]))
+    elseif head in (:if, :&&, :||) && !isempty(_kernel_free_ports(ex.args[1], variant))
+        return Expr(head, lift(ex.args[1], indexing, true), ex.args[2:end]...)
     end
     ex
 end
@@ -5436,6 +5444,8 @@ function _kernel_split_children(ex)
     elseif head === :ref && !isempty(ex.args)
         return Any[ex.args[1],
                    (arg for arg in ex.args[2:end] if !_kernel_reads_index_bound(arg))...]
+    elseif head === Symbol("'") && length(ex.args) == 1
+        return (ex.args[1],)
     elseif head in (:tuple, :vect, :parameters)
         return Any[arg isa Expr && arg.head in (:(=), :kw) && length(arg.args) == 2 ?
                        arg.args[2] : arg for arg in ex.args]

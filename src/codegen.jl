@@ -2712,6 +2712,16 @@ function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe;
            producer.cost + consumer.cost, nothing, false, consumer.source)
 end
 
+# Whether joining `producer` into its reader would run it once for every column
+# of a matrix: its cells run over vectors, and the reader's over a declared
+# array of more dimensions. It then keeps its own loop and its result.
+function _plate_repeats(producer::Recipe, consumer::Recipe)
+    consumer.op isa _AuthoredPlateCellLike && return false
+    lanes(r) = Any[valtype(v) for (i, v) in enumerate(r.inputs) if !(i in _plate_atomic(r.op))]
+    _any_of(T -> T <: AbstractArray{<:Any,2} || T <: AbstractArray{<:Any,3}, lanes(consumer)) &&
+        _all_of(T -> T <: Union{AbstractVector,Number,Tuple}, lanes(producer))
+end
+
 # A plate whose cell returns a tuple (`(a, b, c)`) that other plates read only
 # through constant entries (`t[2]`) keeps, in one query's plan, only the work of
 # the entries that plan reads: a query computes a value only when asked, and a
@@ -3061,6 +3071,7 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
             cid, consumers = found
             length(consumers) == 1 || continue
             cells_only && !(recipes[only(consumers)].op isa _AuthoredPlateCellLike) && continue
+            _plate_repeats(recipes[index], recipes[only(consumers)]) && continue
             composed = _compose_plate_into(p.graph, recipes[index], recipes[only(consumers)], cid;
                 value_types)
             composed === nothing && continue

@@ -280,6 +280,45 @@ plain_scaled(Y, m, u) = (sigma = exp.(u); sum(abs2, sigma .* (Y .- m)))
     @test (@allocated k(Y, 0.3, u)) <= 16
 end
 
+# What the cells share in a branch's condition or under an adjoint runs once.
+@kernel shared_condition(y::Vector{Float64}, theta::Vector{Float64}) = begin
+    cells = plate(y) do yi
+        yi > sum(abs2, theta) ? log(yi) : yi
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+plain_condition(y, theta) = (c = sum(abs2, theta); sum(yi > c ? log(yi) : yi for yi in y))
+@kernel shared_adjoint(X::Matrix{Float64}, raw::Vector{Float64}, s::Float64) = begin
+    cells::Vector{Float64} = plate(eachcol(X)) do x
+        (raw .* exp(s))' * x
+    end
+    total = sum(cells)
+    return total
+end
+plain_adjoint(X, raw, s) = (w = raw .* exp(s); t = 0.0; (for x in eachcol(X); t += dot(w, x); end); t)
+# A vector's plate read by a matrix's plate runs once per entry of the vector.
+@kernel plate_scales(u::Vector{Float64}, Y::Matrix{Float64}) = begin
+    s = plate(u) do ui
+        exp(ui)
+    end
+    cells = plate(Y, s) do yi, si
+        yi / si
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+plain_plate_scales(u, Y) = (s = exp.(u); t = 0.0; for j in axes(Y, 2); @inbounds @simd for i in axes(Y, 1); t += Y[i, j] / s[i]; end; end; t)
+@testset "work the cells share: $name" for (name, spec, plain, args) in (
+        ("condition", shared_condition, plain_condition, ([1.5 + sin(3i) for i in 1:500], [cos(i) / 10 for i in 1:100])),
+        ("adjoint", shared_adjoint, plain_adjoint, ([sin(i + 7j) for i in 1:50, j in 1:100], cos.(1.0:50), 0.3)),
+        ("vector plate", plate_scales, plain_plate_scales, (cos.(1.0:40), [sin(i + 7j) for i in 1:40, j in 1:50])))
+    for k in (prepare(spec), prepare_nonallocating(spec, args...))
+        @test k(args...) ≈ plain(args...) rtol = 1e-12
+        @test least_ratio(k, plain, args...) < 2
+    end
+end
+
 # With its matrix bound, a solve inside an expression runs once.
 @kernel bound_solve(theta::Vector{Float64}, K::Matrix{Float64}, y::Vector{Float64}) = begin
     v = dot(theta, K \ y)
