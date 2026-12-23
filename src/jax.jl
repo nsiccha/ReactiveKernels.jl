@@ -4395,8 +4395,10 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
         # A store through a second name of the argument writes it too.
-        body = _jax_complete_writes(body, names, head -> head isa Symbol && haskey(captures, head) ?
-            getfield(captures, head) : _jax_static_callee(mod, head, ()); live = names, memo)
+        completed = _jax_complete_writes(body, names, head -> head isa Symbol &&
+            haskey(captures, head) ? getfield(captures, head) : _jax_static_callee(mod, head, ());
+            live = names, memo)
+        completed === body || (body = _jax_certain_stores(completed))
         rebound, inplace = Set{Symbol}(), Set{Symbol}()
         _jax_write_targets!(rebound, inplace, body)
         formal in inplace && return true
@@ -11749,8 +11751,8 @@ function _jax_writeback!(ctx::_JaxContext, f, param, argument, final::_PyVal)
                        "there", _jax_where(ctx))
         name = _jax_fresh(ctx, s)
         _jax_emit!(ctx, name * " = " * final.code)
-        ctx.locals[s] = _PyVal(name, l.T, false, l.extent, l.limit, l.padded, nothing,
-                               l.field_extents)
+        ctx.locals[s] = _PyVal(name, l.T, false, l.extent, l.limit, l.padded,
+                               l.origin isa _JaxDenseRows ? l.origin : nothing, l.field_extents)
         frame === nothing || push!(frame.written, s)
         return
     end

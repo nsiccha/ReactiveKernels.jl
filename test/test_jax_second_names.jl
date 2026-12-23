@@ -14,6 +14,24 @@ end
     nothing
 end
 @traceable second_first_column(a) = view(a, :, 1)
+@traceable second_halve!(rows) = begin
+    for r in rows
+        r .*= 0.5
+    end
+    nothing
+end
+# `z` holds copies of the entries, so `x` keeps its values.
+@traceable second_gathered(x, at) = begin
+    z = x[at]
+    z[1] = 0.0
+    sum(z)
+end
+# A field of an argument as scratch memory.
+@traceable second_scratch(cache, x) = begin
+    buffer = cache.tmp
+    buffer .= 2 .* x
+    sum(buffer)
+end
 
 # Every form in one module: `x` has three entries.
 @kernel jax_second_names(x::Vector{Float64}) = begin
@@ -62,6 +80,22 @@ end
         end
         r[1] .+ r[3]
     end
+    positions = let r = [x .* i for i in 1:3]
+        for k in 1:3
+            row = r[k]
+            row .*= 2
+        end
+        r[1] .+ r[3]
+    end
+    halved = let r = [x .* i for i in 1:3]
+        second_halve!(r)
+        r[2]
+    end
+    tuple = let a = copy(x), t = (a, 2.0)
+        b = t[1]
+        b .+= 1
+        a .+ t[1] .* t[2]
+    end
     one_row = let r = [x .* i for i in 1:3]
         row = r[2]
         row .= 0.0
@@ -101,6 +135,15 @@ end
         second_clear_start!(a)
         a
     end
+    gathered = let a = copy(x)
+        b = a
+        s = second_gathered(a, [1, 2])
+        b .+ s
+    end
+    scratch = let cache = (; tmp = zeros(3), n = 2)
+        s = second_scratch(cache, x)
+        x .+ s .* cache.n
+    end
     # Names that share no memory, or whose old array nobody reads.
     renewed = let c = copy(x), best = c
         c = c .+ 1
@@ -123,7 +166,8 @@ end
         v .+ sum(w)
     end
     all = vcat(same, entry, part, column, sized, flat, field, record, rows, one_row, read_again,
-               columns, branch, swapped, overlapping, helper, renewed, number, slice, other_column)
+               columns, branch, swapped, overlapping, helper, positions, halved, tuple,
+               gathered, scratch, renewed, number, slice, other_column)
 end
 
 @testset "jax_source: a store reaches every name of its array" begin
@@ -145,7 +189,12 @@ end
                :(a = zeros(3, 2); for k in 1:2; a[:, k] = x; end; sum(a)))
         @test complete(ex) === ex
     end
-    @test complete(:(a = copy(x); b = a; b .+= 1; a)) !== nothing
+    ex = :(a = copy(x); b = a; b .+= 1; a)
+    @test complete(ex) !== ex
+    # Whether a helper writes an argument is asked before its type is known.
+    writes(f, k) = ReactiveKernels._jax_may_write(f, k, Dict{Tuple{Any,Int},Bool}())
+    @test writes(second_clear_start!, 1) && writes(second_halve!, 1)
+    @test !writes(second_gathered, 1) && !writes(second_scratch, 1)
 end
 
 @kernel jax_second_either(x::Vector{Float64}) = begin
