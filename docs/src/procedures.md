@@ -103,7 +103,7 @@ A transform takes a form and returns a form, so every target gets it. They apply
 
 1. `cut_at(procedure, name)` cuts a method at an open call. The cut method returns the arguments of the call and is entered again with its results. A driver can then make the calls, for many chains at once or on another device.
 2. `batched(procedure; whole)` applies a method to every item of a batch, stacked along a new last axis. Inputs named in `whole` are shared. All items have arrays of the same size.
-3. `update_in_place(procedure)` writes replaced slices into the existing array, and adds the copies that keep the results the same.
+3. `update_in_place(procedure)` writes replaced slices into the existing array, and adds the copies that keep the results the same. Use it for a method that fills a table in a loop: prepared without allocation on a CPU, a NUTS subtree in 1,000 dimensions then took 25 µs instead of 56 µs.
 
 ```@example methods
 cut = cut_at(descent, :slope)
