@@ -3067,7 +3067,7 @@ function _jax_filtered_element(ctx::_JaxContext, body, condition)
         end, () -> _jax_literal(zero(E[] === Union{} ? Bool : E[])))
     value, keep
 end
-# An element every generator maps: a number, or with `arrays` also a vector or
+# An element every generator maps: a number, or with `arrays` also an array or
 # a record (`_jax_element_record`), nothing of which is padded.
 function _jax_generator_element(ctx::_JaxContext, body, arrays::Bool = false)
     value = _jax_expr(ctx, body)
@@ -3075,23 +3075,25 @@ function _jax_generator_element(ctx::_JaxContext, body, arrays::Bool = false)
         _jax_error("storing a callable or type in a comprehension or generator has no JAX translation",
                    _jax_where(ctx))
     E = _jax_typeof(value)
-    arrays && isempty(value.extent) && (_jax_element_vector(E) || _jax_element_record(E)) ||
+    arrays && isempty(value.extent) && (_jax_element_array(E) || _jax_element_record(E)) ||
         _jax_number_element(ctx, E)
     value
 end
 _jax_element_vector(@nospecialize(E)) = E isa Type && E <: AbstractVector{<:Number} && isconcretetype(E) &&
     !(E <: AbstractRange)
+_jax_element_array(@nospecialize(E)) = _jax_element_vector(E) ||
+    E isa Type && E <: Array{<:Number} && isconcretetype(E) && ndims(E) > 0
 # A tuple or named tuple of numbers, numerical arrays and further such records.
 _jax_element_record(@nospecialize(E)) = E isa Type && E <: Union{Tuple,NamedTuple} && isconcretetype(E) &&
     fieldcount(E) > 0 && all(fieldtypes(E)) do F
-        F <: Number || _jax_element_vector(F) || F <: Array{<:Number} && isconcretetype(F) || _jax_element_record(F)
+        F <: Number || _jax_element_array(F) || _jax_element_record(F)
     end
 # What `code` holds, the values of a generator with elements `E` and `rank`
-# axes: an array of numbers, vectors as dense rows, or records as the tuple of
+# axes: an array of numbers, arrays as dense rows, or records as the tuple of
 # their fields' arrays, the generator's axes first.
 function _jax_generated(code, @nospecialize(E), rank::Int)
     T = Array{E,rank}
-    origin = _jax_element_vector(E) ? _JaxDenseRows() :
+    origin = _jax_element_array(E) ? _JaxDenseRows() :
         _jax_element_record(E) && !_jax_columns(T) ? _jax_element_layout(E) : nothing
     _PyVal(code, T, false, "", "", 0, origin)
 end
@@ -3401,13 +3403,13 @@ function _jax_expr(ctx::_JaxContext, ::Val{:comprehension}, ex)
 end
 # The JAX value of the comprehension `[gen]`, its element function named
 # from `hint`. `collect(gen)` is the same array, and `stack(gen)` stacks it: with
-# `stacked` the elements may also be vectors over several axes.
+# `stacked` the elements may also be arrays over several axes.
 function _jax_device_comprehension(ctx::_JaxContext, gen::Expr, hint::Symbol; stacked::Bool = false)
     gen.args[2] isa Expr && gen.args[2].head === :filter &&
         _jax_error("a filtered comprehension has a data-dependent length", _jax_where(ctx))
     values, masks, count = _jax_generator_values(ctx, gen, hint)
-    stacked || _jax_rank(values.T) == 1 || !_jax_element_vector(eltype(values.T)) ||
-        _jax_error("an array of vectors with ", _jax_rank(values.T), " axes has no JAX translation. ",
+    stacked || _jax_rank(values.T) == 1 || !_jax_element_array(eltype(values.T)) ||
+        _jax_error("an array of ", _jax_element_vector(eltype(values.T)) ? "vectors" : "arrays", " with ", _jax_rank(values.T), " axes has no JAX translation. ",
                    "`stack(generator)` gives one array", _jax_where(ctx))
     isempty(masks) && return values
     # A padded array carries one length (`_PyVal`'s `extent`), so a matrix
@@ -6484,16 +6486,23 @@ end
 
 # `stack(rows; dims)` of a vector of equal-length vectors, held as the 2-D
 # array of its rows: a matrix with those rows (`dims = 1`) or columns. On the
-# host a plate of vectors is a list of arrays, which `np.stack` joins.
+# host a plate of vectors is a list of arrays, which `np.stack` joins. Without
+# `dims` the entries may be arrays of any rank, whose own axes come first.
 function _jax_call_keywords(ctx::_JaxContext, ::typeof(stack), args::Vector{_PyVal}, kw)
     x = only(args)
     T = x.T
     if T isa Type && T <: Array && ndims(T) > 1 && x.origin isa _JaxDenseRows && isempty(kw)
-        # The vectors of a generator over several axes: their axis comes first.
+        # The arrays of a generator over several axes: their axes come first.
         x = _jax_bind!(ctx, :rows, x)
         _jax_call(ctx, _runtime_check, [_PyVal("0 not in " * x.code * ".shape[:" * string(ndims(T)) * "]", Bool, true),
             _PyVal(repr("stack: stacking an empty collection is not allowed"), ArgumentError)])
-        return _PyVal("jnp.moveaxis(" * x.code * ", -1, 0)", Array{eltype(eltype(T)),ndims(T)+1})
+        return _jax_entries_first(x, ndims(T))
+    end
+    if ctx.host === nothing && isempty(kw) && T isa Type && T <: AbstractVector && eltype(T) <: Array{<:Number} && ndims(eltype(T)) > 1
+        rows = _jax_dense_rows(ctx, x)
+        rows === nothing || !isempty(rows.extent) ||
+            return _jax_entries_first(first(_jax_uniform_rows(ctx, rows, "stack: the arrays differ in size",
+                "stack: stacking an empty collection is not allowed"; vectors = false)), 1)
     end
     T isa Type && T <: AbstractVector && eltype(T) <: AbstractVector{<:Number} ||
         _jax_error("`stack` of a `", T, "`", _jax_where(ctx))
@@ -6506,6 +6515,15 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(stack), args::Vector{_PyV
     rows, width = _jax_uniform_rows(ctx, x, "stack: the vectors differ in length",
                                     "stack: stacking an empty collection is not allowed")
     _jax_stacked_vectors(ctx, rows, dims == "1", width)
+end
+
+# The array of dense rows `x` over `n` leading axes, as Julia stacks them: the
+# axes of an entry first.
+function _jax_entries_first(x::_PyVal, n::Int)
+    E = eltype(x.T)
+    r = ndims(E)
+    order = r == 1 ? ", -1, 0)" : ", " * join(("(" * join(axes, ", ") * ")" for axes in (n:n+r-1, 0:r-1)), ", ") * ")"
+    _PyVal("jnp.moveaxis(" * x.code * order, Array{eltype(E),n+r})
 end
 
 # The group's count is the logical size of the new axis. A common vector
