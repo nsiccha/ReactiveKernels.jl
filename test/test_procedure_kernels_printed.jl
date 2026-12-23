@@ -95,7 +95,8 @@ const TO_BIN = ([0.5, 0.0, 1.0], ones(2, 3), zeros(3, 2), [1, 3, 1, 1], [1.0 2 3
 
 # Kernels whose statement is a sum over an index, which Julia compiles itself:
 # with a start value, over two indices, and over two with a condition, which C++
-# does not take.
+# does not take. Each method returns `x` as well: the C++ entry of one number
+# takes its arguments one by one, and the program below passes records.
 @kernel scaled_sum(x::V, w::F, start::F) = begin
     total = sum(w * x[i]^2 for i in eachindex(x); init = start)
 end
@@ -105,10 +106,10 @@ end
 @kernel ordered_sum(x::V) = begin
     total = sum(x[i] * x[j] for i in eachindex(x), j in eachindex(x) if i < j; init = 0.0)
 end
-const REDUCED = Procedure(:reduced; inputs = [:x => V, :w => F, :start => F, :n => Int], outputs = :start,
+const REDUCED = Procedure(:reduced; inputs = [:x => V, :w => F, :start => F, :n => Int], outputs = (:start, :x),
     body = [Repeat(:n, [Call(:start, k(scaled_sum), (:x, :w, :start))])])
-const PAIRS = Procedure(:pairs; inputs = [:x => V], outputs = :total, body = [Call(:total, k(pair_sum), :x)])
-const ORDERED = Procedure(:ordered; inputs = [:x => V], outputs = :total, body = [Call(:total, k(ordered_sum), :x)])
+const PAIRS = Procedure(:pairs; inputs = [:x => V], outputs = (:total, :x), body = [Call(:total, k(pair_sum), :x)])
+const ORDERED = Procedure(:ordered; inputs = [:x => V], outputs = (:total, :x), body = [Call(:total, k(ordered_sum), :x)])
 
 # A map around a method with a loop, whose number of passes is mapped.
 @kernel plus(total::F, entry::F) = begin
