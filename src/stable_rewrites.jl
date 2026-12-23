@@ -139,13 +139,20 @@ _cell_array_plain_operand(::_RwFn) = true
 # `c - f(x)` with `c` a literal one: the complement of a probability (the second
 # shape of a mean-precision Beta, `(1 - logistic(eta)) * kappa`) and of an
 # exponential (the cloglog link's `1 - exp(-exp(eta))`). `1 - logistic(x)` is
-# `logistic(-x)`, spelled `exp(-log1pexp(x))`: LogExpFunctions' `logistic`
-# computes `exp(x)` before it branches, so under an Enzyme release without
-# its rule its ordinary reverse is `0 * Inf = NaN` above x = 709
+# `logistic(-x)`, in the one exponential that cannot overflow: LogExpFunctions'
+# `logistic` computes `exp(x)` before it branches, so under an Enzyme release
+# without its rule its ordinary reverse is `0 * Inf = NaN` above x = 709
 # (`reactivekernels-use` §7ac), where this form's derivative stays finite.
+# `exp(-log1pexp(x))` says the same, 3.6 times slower and with 13 times the
+# rounding error.
 @_record_source @inline _rk_one_minus_of(c, f::F, x) where {F} = c - f(x)
 @_record_source @inline _rk_one_minus_of(c::Real, ::typeof(LogExpFunctions.logistic), x::Real) =
-    exp(-LogExpFunctions.log1pexp(convert(_rw_float(c, x), x)))
+    _rk_logistic_complement(convert(_rw_float(c, x), x))
+@_record_source @inline function _rk_logistic_complement(x)
+    upper = x >= 0
+    odds = exp(ifelse(upper, -x, x))
+    ifelse(upper, odds, one(odds)) / (one(odds) + odds)
+end
 @_record_source @inline _rk_one_minus_of(c::Real, ::_RwExp, x::Real) =
     -expm1(convert(_rw_float(c, x), x))
 
@@ -485,7 +492,7 @@ _rk_shared_part(f) = nothing
 # The helpers record their sources (`@_record_source`), so `jax_source`
 # translates the same stable forms native execution runs.
 const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p_neg_of, _rk_log_one_minus_of,
-    _rk_one_minus_of, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
+    _rk_one_minus_of, _rk_logistic_complement, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_unit_of,
     _rk_times_exp, _rk_div_by_scale, _rk_div_by_unit_inv, _rk_half_scale, _rk_div_by_half_of,
     _rk_unit_half_scale, _rk_div_by_unit_half_of, _rk_pow_of,

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.46
+
+- `categorical_logit` and `categorical_logit_ref` compute their normalizer once
+  for all observations that share the logits.
+- `beta` from a mean logit and a precision computes its normalizer once for all
+  observations that share them.
+- `geometric(1.0).logpdf(0)` is 0 (it was NaN), and `lkj_corr_cholesky` of a
+  1 x 1 factor is 0.
+
 ## 0.1.45
 
 - `ReactiveKernels.flatppl_source` translates the check of a parameter that

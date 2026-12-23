@@ -69,6 +69,8 @@ end
 @case log.(exp.(x) .+ exp.(y))
 @case y ./ exp.(x)
 @case exp.(x) .- 1
+@case 1 .- logistic.(x)
+@case y .* (1 .- exp.(x))
 @case exp.(x) .^ 2
 @case sqrt.(exp.(x))
 @case x ./ (2 .* exp.(y))

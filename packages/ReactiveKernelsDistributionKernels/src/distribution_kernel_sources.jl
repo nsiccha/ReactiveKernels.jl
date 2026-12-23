@@ -947,7 +947,7 @@ using LogExpFunctions: log1pexp
     log1mp::Float64 = -log1pexp(logitp)
 
     logpdf(observed::Int)::Float64 =
-        ifelse(observed >= 0, logp + observed * log1mp, -Inf)
+        ifelse(observed >= 0, logp + ifelse(observed == 0, 0.0, observed * log1mp), -Inf)
     cdf(observed::Int)::Float64 =
         ifelse(observed >= 0, -expm1((observed + 1) * log1mp), 0.0)
     quantile(q::Float64)::Int =
@@ -1037,7 +1037,8 @@ const CATEGORICAL_LOGIT_KERNEL_SOURCE = raw"""
 using LogExpFunctions: logsumexp
 
 @kernel categorical_logit(logits::AbstractVector{Float64}) = begin
-    logpdf(observed::Int)::Float64 = logits[observed] - logsumexp(logits)
+    log_normalizer::Float64 = logsumexp(logits)
+    logpdf(observed::Int)::Float64 = logits[observed] - log_normalizer
 end
 """
 
@@ -1051,9 +1052,9 @@ const CATEGORICAL_LOGIT_REF_KERNEL_SOURCE = raw"""
 using LogExpFunctions: logaddexp, logsumexp
 
 @kernel categorical_logit_ref(nonreference_logits::AbstractVector{Float64}) = begin
+    log_normalizer::Float64 = logaddexp(0.0, logsumexp(nonreference_logits))
     logpdf(observed::Int)::Float64 =
-        (observed == 1 ? 0.0 : nonreference_logits[observed - 1]) -
-        logaddexp(0.0, logsumexp(nonreference_logits))
+        (observed == 1 ? 0.0 : nonreference_logits[observed - 1]) - log_normalizer
 end
 """
 
@@ -1336,7 +1337,10 @@ const _MIN_NORMAL_SHAPE = floatmin(Float64)
     log_x::Float64 = inside ? log(x) : 0.0
     log1m_x::Float64 = inside ? log1p(-x) : 0.0
     value::Float64 = if inside && precision > 0
-        linked_a, linked_b, odds = _beta_logit_shapes(logit_mu, precision)
+        shapes = _beta_logit_shapes(logit_mu, precision)
+        linked_a = shapes[1]
+        linked_b = shapes[2]
+        odds = shapes[3]
         # B(a+1,b+1) = B(a,b) a b / (precision (1+precision)).
         normalization = if min(linked_a, linked_b) < _MIN_NORMAL_SHAPE
             log_odds = ifelse(logit_mu > 0, -logit_mu, logit_mu)
@@ -1843,7 +1847,8 @@ using LinearAlgebra: diag
             logbeta(alpha, alpha) -
             (Kf - 2) * loggamma(eta + 0.5 * (Kf - 1)) +
             sum(loggamma.(eta .+ 0.5 .* collect(0:(size(L, 1) - 3))); init = 0.0)
-        kernel_term - loginvconst
+        # A 1x1 factor is the constant 1, with density 1.
+        ifelse(Kf > 1, kernel_term - loginvconst, 0.0)
     end
 end
 """

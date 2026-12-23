@@ -159,4 +159,12 @@ end
     end
 end
 
+@testset "a certain success, and a 1 x 1 correlation factor" begin
+    @test S.geometric(1.0).logpdf(0) == 0
+    @test S.geometric(1.0).logpdf(1) == -Inf
+    @test S.geometric(0.25).logpdf(3) ≈ log(0.25) + 3 * log(0.75)
+    for eta in (1.0, 2.5)
+        @test S.lkj_corr_cholesky(eta).logpdf([1.0;;]) == 0
+    end
+end
 end

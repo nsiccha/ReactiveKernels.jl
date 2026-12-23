@@ -71,6 +71,15 @@ x = collect(range(-2.0, 3.0; length = 1000))
         @test prepare(son_mix)(s, x, 2 .* x) ≈ p .* x .+ (1 - p) .* 2 .* x rtol = 1e-14
     end
 end
+@testset "the complement of the logistic function" begin
+    f(x) = ReactiveKernels._rk_one_minus_of(1, logistic, x)
+    for T in (Float32, Float64), x in T.(vcat(range(-60, 60; length = 481), (0.0, 80.0)))
+        want = 1 / (1 + exp(big(x)))
+        @test f(x) isa T
+        @test abs(f(x) - want) <= 2eps(T) * want
+    end
+    @test (f(Inf), f(-Inf), f(0.0)) == (0.0, 1.0, 0.5) && isnan(f(NaN))
+end
 @testset "one number: computed once" begin
     a, b = rand(10_000), rand(10_000)
     k = prepare_nonallocating(son_mix, 0.3, a, b)
