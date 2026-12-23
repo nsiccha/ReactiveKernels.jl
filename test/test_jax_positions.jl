@@ -30,7 +30,7 @@ end
         x = [3.0 1.0; 2.0 5.0]
         @test rk_jax_evaluate(jax_source(along_position; want = :out), :kernel, (x, 2)).value == 3.0
         @test rk_jax_evaluate(jax_source(along_slope; want = :out), :kernel, (x,); grad = true).grad ==
-            [0.0 2.0; 4.0 0.0]
+            [[0.0, 2.0], [4.0, 0.0]]    # row by row
     end
     @test_throws "writing at a `Matrix{CartesianIndex{2}}`" jax_source(along_written; want = :out)
 end

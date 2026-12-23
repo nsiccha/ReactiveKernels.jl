@@ -30,6 +30,13 @@ function called(fn, args)
     end
 end
 
+# A kernel of vectors only takes each one's pointer and length.
+function called(fn, (x,)::Tuple{Vector{Float64}})
+    buffer, n = fill(NaN, 64), Ref{Int64}(-1)
+    status = ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Int64}), x, length(x), buffer, 64, n)
+    status, status == 0 ? buffer[1:n[]] : nothing
+end
+
 @testset "reductions along a dimension in C++" begin
     @test_throws CppEmissionError cpp_source(along_axis_given; want = :out, name = :given, runtime = :portable)
     kernels = Dict{Symbol,Any}(name => kernel for (name, kernel, _) in ALONG_CASES)

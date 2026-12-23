@@ -284,6 +284,9 @@ end
     k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped,Positions}, leaves)
     Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :(_arena($(last(leaves[k])))))
 end
+# Whether it reads ranges and numbers alone, so that nothing in it names an arena.
+@generated _ranges_only(bc::Broadcast.Broadcasted) =
+    all(leaf -> first(leaf) <: Union{Number,AbstractRange}, _leaves(bc, :bc))
 @generated function _shape(arena, bc::Broadcast.Broadcasted)
     code = foldr((leaf, rest) -> :(_joint(arena, _shape(arena, $(last(leaf))), $rest)), _leaves(bc, :bc); init = :(()))
     Expr(:block, Expr(:meta, :inline), code)
@@ -347,8 +350,8 @@ end
     out
 end
 @inline Base.copy(bc::ArenaBroadcast) = _value(bc)
-@inline function _stored(bc)
-    arena = _arena_of(bc)
+@inline _stored(bc) = _stored(_arena_of(bc), bc)
+@inline function _stored(arena, bc)
     dims = _shape(arena, bc)
     # The type an entry has, from the function that computes it. Base's own
     # rule stops being inferred for nested expressions over these arrays.

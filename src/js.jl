@@ -768,6 +768,7 @@ _js_isvector_type(::Any) = false
 _js_isvector_type(::Type{BitVector}) = true
 _js_isvector_type(::Type{Vector{E}}) where {E} = E in (Float64, Int64, Bool) || _js_isvector_type(E)
 _js_isvector(v) = _js_isvector_type(_js_type(v))
+_js_same_vector(@nospecialize(A), @nospecialize(B)) = A === B || A in (BitVector, Vector{Bool}) && B in (BitVector, Vector{Bool})
 # Numerical array helpers operate on scalar elements; indexing and iteration
 # also accept nested vectors, whose entries remain arrays (possibly ragged).
 _js_isflatvector(v) = _js_isvector(v) && eltype(_js_type(v)) <: _JsMatrixElement
@@ -2678,10 +2679,10 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         parts = join((_js_runtime(mod, a).code for a in args), " + ")
         return _js_rt("throw new JuliaError(\"ErrorException\", " *
                       (isempty(args) ? "\"\"" : "\"\" + " * parts) * ")", Union{}; pure = false)
-    elseif f in (vcat, _native_vcat) && T isa Type && T <: Vector && _js_isvector_type(T) &&
-           !isempty(args) && all(a -> _js_type(a) === eltype(T) || _js_type(a) === T, args)
+    elseif f in (vcat, _native_vcat) && _js_isvector_type(T) &&
+           !isempty(args) && all(a -> _js_type(a) === eltype(T) || _js_same_vector(_js_type(a), T), args)
         # a vector concatenated from vectors and numbers of its element type: a new array
-        items = (_js_type(a) === T ? "..." * _js_code(mod, a, _JS_UNARY) : _js_runtime(mod, a).code for a in args)
+        items = (_js_type(a) === eltype(T) ? _js_runtime(mod, a).code : "..." * _js_code(mod, a, _JS_UNARY) for a in args)
         return _js_rt("[" * join(items, ", ") * "]", T; pure = false, bigint = any(_js_isbigint, args))
     elseif f in (vcat, _native_vcat) && T isa Type && T <: Vector && eltype(T) <: _JsNumber &&
            !isempty(args) && all(a -> _js_isflatvector(a) || _js_isnumber(a) || _js_isbool(a), args)

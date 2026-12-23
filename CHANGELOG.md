@@ -32,6 +32,15 @@ are recorded in the git history only.
 - `prepare_nonallocating` keeps the storage of these six functions, positions
   included. Before, each call allocated their results.
 - The device form takes `sum`, `prod`, `maximum` and `minimum` along `dims`.
+- In the device form, an array that a kernel makes out of numbers alone stands in
+  the arena too: `[a, b]`, `Float64[a, b]`, `[a b; c d]`, `zeros(n)`, `ones(n)`,
+  `fill(a, n)`, `vcat(1, x)` and a dotted call over ranges. Each call allocated
+  it before, although a method prepared with `prepare_nonallocating` should not,
+  and `wgsl_source` refused such a kernel.
+- `wgsl_source` prints `vcat` of vectors with different element types, and names
+  the problem where an item chooses between arrays of different types. Both
+  stopped with an error about a missing field.
+- `js_source` translates `vcat` with a `BitVector`, such as `vcat(x .> 0, y .> 0)`.
 
 ## 0.2.280
 

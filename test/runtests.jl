@@ -491,6 +491,7 @@ const _MATRIX_CORE_TESTS = (
     "test_procedure_device.jl",
     "test_procedure_device_kernels.jl",
     "test_procedure_device_along.jl",
+    "test_procedure_device_made.jl",
     "test_procedure_single.jl",
     "test_wgsl.jl",
     "test_procedure_gradients.jl",

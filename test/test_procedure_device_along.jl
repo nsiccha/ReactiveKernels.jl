@@ -60,7 +60,7 @@ end
     p = Procedure(name; inputs = [n => typeof(x) for (n, x) in zip(names, given)], outputs = (:out,),
         body = [Call(:out, KernelCallee(kernel; want = :out), names)])
     held = prepare_nonallocating(p)
-    @test isequal(held(given...).out, prepare(kernel; want = :out)(given...))
+    @test isequal(held(given...), prepare(kernel; want = :out)(given...))
     @test bytes_with(held, given) == 0
 end
 end
