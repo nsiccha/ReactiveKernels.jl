@@ -295,6 +295,9 @@ end
 
 # A batch of matrices is an array of three axes, which the runtime does not have.
 too_many_axes(p) = any(v -> v.type <: AbstractArray && ndims(v.type) > 2, p.variables)
+# A method that calls kernels, as those `run_together` puts before a loop, is
+# printed by `cpp_source(KernelSpec(p))`: `test_procedure_kernels_printed.jl`.
+calls_kernels(p) = any(c -> c isa KernelCallee, callees(p))
 
 @testset "every case under every order of transforms gives the reference results in C++" begin
     procedures, runs, expected = Procedure[], Tuple{Int,Tuple}[], Tuple{Int,Any}[]
@@ -307,6 +310,9 @@ too_many_axes(p) = any(v -> v.type <: AbstractArray && ndims(v.type) > 2, p.vari
     for order in TRANSFORM_ORDERS, d in first(derived_cases(order))
         if too_many_axes(d.procedure)
             @test_throws "no C++ type for Array{Float64, 3}" cpp_function(d.procedure)
+            unprinted += 1
+        elseif calls_kernels(d.procedure)
+            @test_throws "C++ is printed for open calls" cpp_function(d.procedure)
             unprinted += 1
         else
             add!(d.procedure, d.arguments, [(0, r) for r in d.expected])
