@@ -24,15 +24,28 @@ give_entry!(w::Sweep, x, c, index::Vector{Any}) =
 # --- numbers and products, with what is known left out --------------------------------
 
 is_one(x) = x isa Number && isone(x)
-negative!(b::Builder, c) = c isa Number ? -c : over_entries!(b, -, c)
+function negative!(b::Builder, c)
+    c isa Number && return -c
+    s = get(b.definitions, c, nothing)
+    s isa Statement && s.f === (-) && length(s.args) == 1 ? only(s.args) : over_entries!(b, -, c)
+end
+times!(b::Builder, c::Number, p::Number) = c * p
 times!(b::Builder, c, p) = is_one(p) ? c : is_one(c) ? p :
     p isa Number && p == -1 ? negative!(b, c) : c isa Number && c == -1 ? negative!(b, p) :
     over_entries!(b, *, c, p)
+plus!(b::Builder, c::Number, p::Number) = c + p
+plus!(b::Builder, c, p) = over_entries!(b, +, c, p)
 
-# A whole number written as `2.0` is written as `2`, so that a gradient of
-# 32-bit numbers has 32 bits.
-plain_number(x) = x
-plain_number(x::Float64) = isinteger(x) && abs(x) < 2.0^31 ? Int(x) : x
+# Whole numbers stay whole, as they take on the type of what they meet. Only a
+# quotient of two of them is a 64-bit number in Julia, and is written in the
+# number type `T` of the value the derivative belongs to.
+is_whole(b::Builder, x) = eltype(atom_type(b, x)) <: Integer
+over!(b::Builder, T::Type, c::Number, y::Number) = T(c / y)
+over!(b::Builder, T::Type, c, y) = over_entries!(b, /, !is_whole(b, y) || !is_whole(b, c) ? c :
+    c isa Number ? T(c) : over_entries!(b, *, one(T), c), y)
+
+plain_number(T::Type, x) = x
+plain_number(T::Type, x::Float64) = isinteger(x) && abs(x) < 2.0^31 ? Int(x) : T(x)
 
 # A function in an expression of the table: named there, a name of Base, or the
 # function itself.
@@ -43,36 +56,33 @@ table_name(x) = refuse("the derivative `", x, "`")
 named(ref::GlobalRef) = getglobal(ref.mod, ref.name)
 
 "An expression over numbers, as the table of derivatives gives it, over entries."
-partial!(b::Builder, x) = plain_number(x)
-function partial!(b::Builder, ex::Expr)
-    ex.head === :let && return partial!(b, ex.args[2])
-    ex.head === :block && return partial!(b, only(a for a in ex.args if !(a isa LineNumberNode)))
-    ex.head === :if && return over_entries!(b, ifelse, (partial!(b, a) for a in ex.args)...)
+partial!(b::Builder, T::Type, x) = plain_number(T, x)
+function partial!(b::Builder, T::Type, ex::Expr)
+    ex.head === :let && return partial!(b, T, ex.args[2])
+    ex.head === :block && return partial!(b, T, only(a for a in ex.args if !(a isa LineNumberNode)))
+    ex.head === :if && return over_entries!(b, ifelse, (partial!(b, T, a) for a in ex.args)...)
     ex.head === :call || refuse("the derivative `", ex, "`")
     ref = table_name(ex.args[1])
-    f, args = named(ref), ex.args[2:end]
-    # `0.5 / y` as `1 / (2y)`, for the same reason.
-    if f === (/) && args[1] isa Float64 && !isinteger(args[1]) && isinteger(64 * args[1])
-        n, d = Int(64 * args[1]), 64
-        n, d = n ÷ gcd(n, d), d ÷ gcd(n, d)
-        return over_entries!(b, /, n, over_entries!(b, *, d, partial!(b, args[2])))
-    end
-    call!(b, f, ref, Any[partial!(b, a) for a in args]; dotted = true)
+    args = Any[partial!(b, T, a) for a in ex.args[2:end]]
+    named(ref) === (/) ? over!(b, T, args...) : call!(b, named(ref), ref, args; dotted = true)
 end
 
-"The cotangent `c` times the derivative `p`."
-function scaled!(b::Builder, c, p)
-    p = plain_number(p)
+"The cotangent `c` times the derivative `p` of a value with entries of type `T`."
+function scaled!(b::Builder, T::Type, c, p)
+    p = plain_number(T, p)
     p isa Number && iszero(p) && return nothing
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
     end
     if Meta.isexpr(p, :call)
         f = named(table_name(p.args[1]))
-        f === inv && return over_entries!(b, /, c, partial!(b, p.args[2]))
-        f === (/) && is_one(p.args[2]) && return over_entries!(b, /, c, partial!(b, p.args[3]))
+        f === inv && return over!(b, T, c, partial!(b, T, p.args[2]))
+        f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3]))
+        # Two numbers in a row are one: `-0.5 * (2 * x)`.
+        f === (*) && length(p.args) == 3 && c isa Number && p.args[2] isa Number &&
+            return scaled!(b, T, c * plain_number(T, p.args[2]), p.args[3])
     end
-    times!(b, c, partial!(b, p))
+    times!(b, c, partial!(b, T, p))
 end
 
 "The cotangent `c` of the array `x` as an array."
@@ -85,7 +95,7 @@ end
 function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
-    sum_ = isempty(whole) ? nothing : foldl((a, c) -> over_entries!(b, +, a, c), whole)
+    sum_ = isempty(whole) ? nothing : foldl((a, c) -> plus!(b, a, c), whole)
     entries = get(w.entries, x, nothing)
     entries === nothing && return sum_
     # One new array of the kind of `x`, then each entry's part added to it, in
@@ -124,9 +134,11 @@ end
 
 function entry_rule!(w::Sweep, s::Statement, c)
     b = w.b
+    T = eltype(b.types[s.name])
     if s.f === ifelse
         condition, x, y = s.args
-        nought = over_entries!(b, zero, c)
+        c isa Number && (c = T(c))
+        nought = c isa Number ? zero(c) : over_entries!(b, zero, c)
         is_active(b, x) && hand_entries!(w, s, x, over_entries!(b, ifelse, condition, c, nought))
         is_active(b, y) && hand_entries!(w, s, y, over_entries!(b, ifelse, condition, nought, c))
         return
@@ -138,7 +150,7 @@ function entry_rule!(w::Sweep, s::Statement, c)
     for (x, p) in zip(s.args, partials)
         is_active(b, x) || continue
         p === nothing && refuse(show_call(s.ref, s.dotted), " has no derivative in `", x, "`")
-        hand_entries!(w, s, x, scaled!(b, c, p))
+        hand_entries!(w, s, x, scaled!(b, T, c, p))
     end
 end
 
@@ -167,6 +179,7 @@ array_rule!(w::Sweep, ::typeof(with_one_size), s::Statement, c) = give!(w, s.arg
 function array_rule!(w::Sweep, ::typeof(dot), s::Statement, c)
     x, y = s.args
     all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || refuse("`dot` of anything but two vectors")
+    x === y && return give!(w, x, times!(w.b, times!(w.b, c, 2), x))
     is_active(w.b, x) && give!(w, x, times!(w.b, c, y))
     is_active(w.b, y) && give!(w, y, times!(w.b, c, x))
 end

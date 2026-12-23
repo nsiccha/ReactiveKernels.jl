@@ -187,6 +187,7 @@ end
 # `*`, `+`, `-` and `/` of arrays that work entry by entry are written that way,
 # and a product of several factors two at a time.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
+    f === identity && !dotted && return only(args)
     types = Type[atom_type(b, a) for a in args]
     if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
         if f === (*) && length(args) > 2

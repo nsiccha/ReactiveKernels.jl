@@ -57,6 +57,8 @@ argument has none. It is the table of the generated plate reverse, with DiffRule
 behind it, so that ReactiveKernels has one table.
 """
 function scalar_partials(f, result::Symbol, args::Vector{Any})
+    # The table's `signbit` has no JavaScript.
+    f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
     try
         RK._pr_partials(f, result, args)
     catch e
