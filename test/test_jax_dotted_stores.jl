@@ -160,6 +160,44 @@ end
         vcat(a, b, vec(c))
     end
 end
+# The same through a name for the range.
+@kernel by_named_group(mu::V, lo::Vector{Int}, hi::Vector{Int}) = begin
+    y = let a = zeros(5), b = zeros(5), c = ones(5)
+        for g in 1:length(mu)
+            r = lo[g]:hi[g]
+            a[r] .= mu[g]
+            b[r] = 2 .* a[r]
+            c[r] .+= a[r]
+        end
+        vcat(a, b, c)
+    end
+end
+# Entries at positions that are data, in a plate over rows of different
+# lengths. The padding of a row's running sum is not its last entry.
+@kernel at_positions(v::V, at::Vector{Vector{Int}}) = begin
+    y = plate(at, Ref(v)) do i, w
+        let a = zeros(length(w)), b = ones(length(w))
+            a[i] = cumsum(w[i])
+            b[i] .+= w[i]
+            sum(a .* w) + sum(b .* b)
+        end
+    end
+end
+# A store into a new array, in the forms that make one.
+buffer(n) = fill(0.5, n)
+@kernel into_new_arrays(x::V) = begin
+    y = let n = length(x)
+        a = (zero(x) .+= 1)
+        b = ([0.0, 0.0] .= x)
+        c = (vcat(a, b) .*= 2)
+        d = ((x .* 2) .+= 1)
+        e = ([2v for v in x] .+= x)
+        f = (buffer(length(x)) .+= x)
+        g = (Matrix{Float64}(undef, n, 2) .= x)
+        h = ((x + b) .-= 1)
+        vcat(a, b, c, d, e, f, vec(g), h)
+    end
+end
 # What an element makes for itself it may write.
 @kernel own_buffers(x::V, n::Int) = begin
     y = let a = ones(length(x))
@@ -177,7 +215,8 @@ end
 const X, Z = [1.5, -2.0], [1.0 2 3; 4 5 6]
 const CASES = [in_a_loop => [(X, n) for n in (0, 1, 3)], in_a_branch => [(X, n) for n in 1:3],
     by_bin => [(Z, [3, 1, 3], ones(2, 3)), (Z, [2, 2, 2], zeros(2, 4))], blocks => [(X, Z)], pages => [(Z,)],
-    through_a_helper => [(X, n) for n in (0, 2)], own_buffers => [(X, 1)]]
+    through_a_helper => [(X, n) for n in (0, 2)], own_buffers => [(X, 1)], into_new_arrays => [(X,)],
+    at_positions => [([1.0, 2.0, 4.0, 8.0], [[1, 3, 2], [4], Int[], [2, 1]]), ([1.0, 2.0], [Int[], [2]])]]
 
 @testset "a dotted store reaches the array it writes in JAX" begin
     refusal(spec) = try string(jax_source(spec; want = :y)); "" catch e; sprint(showerror, e) end
@@ -201,11 +240,11 @@ const CASES = [in_a_loop => [(X, n) for n in (0, 1, 3)], in_a_branch => [(X, n) 
                 @test rk_jax_evaluate(source, "kernel", given).value ≈ native(given...)
             end
         end
-        native = prepare(by_group; want = :y)
-        for (lo, hi) in (([1, 3, 3], [2, 2, 5]), ([1, 1, 5], [0, 5, 4]), ([2, 4, 6], [3, 5, 5]))
+        for spec in (by_group, by_named_group), (lo, hi) in (([1, 3, 3], [2, 2, 5]), ([1, 1, 5], [0, 5, 4]),
+                                                             ([2, 4, 6], [3, 5, 5]))
             given = ([10.0, 20.0, 30.0], lo, hi)
-            source = jax_source(by_group; want = :y, data = (; lo, hi))
-            @test rk_jax_evaluate(source, "kernel", given; prepare = true).value ≈ native(given...)
+            source = jax_source(spec; want = :y, data = (; lo, hi))
+            @test rk_jax_evaluate(source, "kernel", given; prepare = true).value ≈ prepare(spec; want = :y)(given...)
         end
         @test_throws Exception rk_jax_evaluate(jax_source(wrong_length; want = :y), "kernel", ([1.0, 2.0, 3.0], Z))
     else

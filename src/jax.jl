@@ -1518,7 +1518,7 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     if !(lhs isa Symbol)
         # A fresh array (`Matrix{Float64}(undef, m, n) .= 0.0`): stored, then returned.
         # Any other expression may be part of an array that has a name.
-        _jax_makes_array(ctx, lhs) || _jax_error("`", ex, "` writes into the value of an expression, ",
+        _jax_fresh_array(ctx, lhs) || _jax_error("`", ex, "` writes into the value of an expression, ",
             "which may share the memory of another array, and has no JAX translation; write into ",
             "the array by its name, `A[...] ", head, " x`", _jax_where(ctx))
         value = _jax_expr(ctx, lhs)
@@ -1532,14 +1532,37 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     ctx.locals[lhs] = _jax_broadcast_store!(ctx, lhs, target, v, ex)
 end
 
-# Whether `ex` makes an array of its own, which nothing else can read.
-function _jax_makes_array(ctx::_JaxContext, ex)
-    Meta.isexpr(ex, :call) || return false
-    f = ex.args[1]
+# Whether the value of `ex` is a new array (`copy(x)`, `zeros(n)`, `x[r]`,
+# `x .* y`), so that a write to it reaches no other value. `r.field`, an entry
+# of a vector of arrays and a view may share the memory of a named array, and
+# so may what a function returns that is given one.
+function _jax_fresh_array(ctx::_JaxContext, ex)
+    ex isa Expr || return false
+    ex.head in (:comprehension, :typed_comprehension, :vect, :vcat, :hcat, :typed_vcat,
+                :typed_hcat) && return true
+    ex.head === :. && return Meta.isexpr(ex.args[2], :tuple)
+    if ex.head === :ref
+        any(_jax_written_slice, ex.args[2:end]) && return true
+        x = ex.args[1] isa Symbol ? get(ctx.locals, ex.args[1], nothing) : nothing
+        x === nothing && return !_jax_names_array(ctx, ex.args[1])
+        return _jax_eltype(x.T) isa Type && _jax_eltype(x.T) <: Number
+    end
+    ex.head === :call || return false
+    f, arguments = ex.args[1], ex.args[2:end]
+    f isa Symbol && startswith(String(f), ".") && return true
+    any(a -> _jax_names_array(ctx, a), arguments) || return true
     f isa Symbol && _jax_has_local(ctx, f) && return false
+    f isa Union{Symbol,GlobalRef,QuoteNode} || Meta.isexpr(f, (:., :curly)) || return false
     f = _jax_resolve(ctx, f)
-    f isa Type ? f <: Array : any(g -> g === f, (zeros, ones, fill, similar, copy, collect))
+    f isa Type && return f <: Array
+    any(g -> g === f, (zeros, ones, fill, similar, copy, deepcopy, collect, zero, vcat, hcat)) ||
+        length(arguments) > 1 && any(g -> g === f, (+, -, *, /))
 end
+# Whether `ex` hands on a local that is no number; its length and size are.
+_jax_names_array(ctx::_JaxContext, ex) = ex isa Symbol ?
+    haskey(ctx.locals, ex) && !(ctx.locals[ex].T isa Type && ctx.locals[ex].T <: Number) :
+    ex isa Expr && !(ex.head === :call && ex.args[1] in (:length, :size, :ndims)) &&
+        any(a -> _jax_names_array(ctx, a), ex.args)
 
 # Source assignments and lowered materialize! calls have the same store
 # semantics. The caller owns the binding that subsequent reads should see.
@@ -2568,13 +2591,7 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
             end
             if _jax_known(ctx, lo) && !isempty(hi.limit) || _jax_trip_bound(ctx, lo, hi) !== nothing
                 i = _jax_call_positional(ctx, Colon(), [lo, hi])
-                positions = _py_infix("-", [i.code, "1"])
-                # Padding repeats the last entry, which an empty range does not
-                # have: a write then goes past the axis, where JAX drops it.
-                target && !isempty(i.extent) &&
-                    (positions = "jnp.where(" * i.extent * " > 0, " * positions * ", " *
-                                 _jax_dim_code(ctx, x, dim) * ")")
-                return (positions, 1, i)
+                return (_jax_index_positions(ctx, x, dim, i; target), 1, i)
             end
             # Ends that are data without a bound of their own, read from a
             # vector: the slice lies within the vector, whose stored size
@@ -2583,7 +2600,7 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
                 i = _jax_window(ctx, x, lo, hi)
                 return (_py_infix("-", [i.code, "1"]), 1, i)
             end
-        elseif !target && ctx.host === nothing && !isempty(x.extent) &&
+        elseif ctx.host === nothing && !isempty(x.extent) &&
                x.T isa Type && x.T <: AbstractVector{<:Number}
             # Ends known while tracing, read from a padded vector: a slice of
             # its static length. Within the vector's length it holds valid
@@ -2594,7 +2611,9 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
                 [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
                         lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
                  _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
-            return (_jax_minus_one(lo) * ":" * hi.code, 1,
+            # A negative Python stop counts from the end; Julia's range is empty.
+            stop = occursin(r"^[0-9]+$", hi.code) ? hi.code : "max(" * hi.code * ", 0)"
+            return (_jax_minus_one(lo) * ":" * stop, 1,
                     _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")",
                            UnitRange{Int}, true))
         end
@@ -2627,16 +2646,26 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         r >= 1 || _jax_error("a gather by a rank-0 index array", _jax_where(ctx))
         r == 1 || isempty(i.extent) ||
             _jax_error("a gather by a padded rank-", r, " index array", _jax_where(ctx))
-        return (ctx.host === nothing ? _py_infix("-", [i.code, "1"]) : _host_position(ctx, i), r, i)
+        return (ctx.host === nothing ? _jax_index_positions(ctx, x, dim, i; target) :
+                _host_position(ctx, i), r, i)
     end
     if i.T isa Type && i.T <: AbstractUnitRange
         m = match(r"^jnp\.arange\((.*), (.*)\)$", i.code)
-        m === nothing || return (_jax_minus_one(_PyVal(m.captures[1], Int)) * ":" *
+        m === nothing || target && !isempty(i.extent) || return (_jax_minus_one(_PyVal(m.captures[1], Int)) * ":" *
                                  _jax_minus_one(_PyVal(m.captures[2], Int)), 1, i)
-        return (_py_infix("-", [i.code, "1"]), 1, i)
+        return (_jax_index_positions(ctx, x, dim, i; target), 1, i)
     end
     _jax_error("the index `", index, "` (of type `", i.T, "`) has no JAX translation",
                _jax_where(ctx))
+end
+# The zero-based positions of the one-based index vector `i` along `x`'s axis
+# `dim`. A read may use the padding of `i`, which repeats a position; an empty
+# index has none to repeat, and the values stored there may be others. So a
+# write's padding goes past the axis, where JAX drops the update.
+function _jax_index_positions(ctx::_JaxContext, x::_PyVal, dim::Int, i::_PyVal; target::Bool)
+    positions = _py_infix("-", [i.code, "1"])
+    target && ctx.host === nothing && !isempty(i.extent) || return positions
+    "jnp.where(" * _jax_mask(i) * ", " * positions * ", " * _jax_dim_code(ctx, x, dim) * ")"
 end
 
 # The positions of a slice `x[lo:hi]` of a vector whose ends are data. The
@@ -10038,8 +10067,10 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
     _jax_is_array(x.T) || _jax_error("`collect` of `", x.T, "`", _jax_where(ctx))
     # An adjoint vector collects to its matrix of one row.
     _jax_adjoint_vector(x.T) && return _jax_row_matrix(x)
-    # A padded row's copy has the row's length.
-    _PyVal(x.code, Array{eltype(x.T),ndims(x.T)}, false, x.extent, x.limit, x.padded)
+    # The copy has the lengths `x` has, of a row, of a group's rows or of
+    # records. It shares no memory, so what marks an alias is not its own.
+    _PyVal(x.code, Array{eltype(x.T),ndims(x.T)}, false, x.extent, x.limit, x.padded,
+           _jax_row_metadata(x) ? nothing : x.origin, x.field_extents)
 end
 _jax_function_call(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_PyVal}) =
     length(args) == 1 && _jax_rank(args[1].T) == 1 ?
@@ -11642,14 +11673,6 @@ function _jax_written_parameters(f, names, arguments, frame::_JaxFrame)
     written
 end
 
-# An argument expression whose value is a new array (`copy(x)`, `zeros(n)`,
-# `x[r]`, `x .* y`): a write to it reaches no other value.
-_jax_fresh_argument(ex) = ex isa Expr && (
-    ex.head in (:ref, :comprehension, :vect, :vcat, :hcat, :.) ||
-    ex.head === :call && (ex.args[1] in (:copy, :deepcopy, :similar, :zeros, :ones, :fill,
-                                         :collect, :vcat, :hcat) ||
-                          ex.args[1] isa Symbol && startswith(String(ex.args[1]), ".")))
-
 # The caller's side of a helper that wrote array argument `param` (passed as
 # the authored expression `argument`; `nothing` when unknown): the local it
 # names takes the written value `final`, as Julia's caller reads its array.
@@ -11678,7 +11701,7 @@ function _jax_writeback!(ctx::_JaxContext, f, param, argument, final::_PyVal)
         frame === nothing || push!(frame.written, s)
         return
     end
-    _jax_fresh_argument(argument) && return
+    _jax_fresh_array(ctx, argument) && return
     argument === nothing && _jax_error("the helper `", f, "` writes its argument `", param,
         "` in place, and this call (a kernel statement, or lowered code) has no local its JAX ",
         "translation can rebind; write a local array (`w = copy(...)`) inside a `@traceable` ",

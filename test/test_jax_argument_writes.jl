@@ -30,6 +30,15 @@ end
 end
 # A new array passed directly: the write reaches nothing else.
 @traceable write_fresh(x, w0) = write_bump!(copy(w0), x) + sum(w0)
+# A field, or an entry of a vector of vectors, is an array that others read.
+@traceable function write_field(x, w0)
+    r = (; w = copy(w0))
+    return write_bump!(r.w, x) + sum(r.w)
+end
+@traceable function write_entry(x, w0)
+    rows = [w0 .* k for k in 1:3]
+    return write_bump!(rows[2], x) + sum(rows[2])
+end
 # A helper that rebinds its argument to a copy first writes only the copy;
 # one that writes, then rebinds, wrote the caller's array until the rebinding.
 @traceable function write_own_copy!(w, x)
@@ -78,7 +87,8 @@ end
 end
 
 for (name, helper) in ((:jax_write_reader, :write_reader), (:jax_write_nested, :write_nested),
-                       (:jax_write_fresh, :write_fresh), (:jax_write_rebinding, :write_rebinding))
+                       (:jax_write_fresh, :write_fresh), (:jax_write_rebinding, :write_rebinding),
+                       (:jax_write_field, :write_field), (:jax_write_entry, :write_entry))
     @eval @kernel $name(x::Float64, w0::Vector{Float64}) = begin
         value = $helper(x, w0)
         return value
@@ -308,6 +318,10 @@ end
     @test message !== nothing && occursin("inside a loop or branch that does not carry `w`", message)
     message = emission_error(jax_write_branch_rebinding, (:x, :w0))
     @test message !== nothing && occursin("rebinds it inside a loop, branch or `let`", message)
+    for spec in (jax_write_field, jax_write_entry)
+        message = emission_error(spec, (:x, :w0))
+        @test message !== nothing && occursin("which another expression may share", message)
+    end
     message = emission_error(jax_write_recipe_value, (:x, :w0))
     @test message !== nothing &&
           occursin("this call (a kernel statement, or lowered code) has no local", message)

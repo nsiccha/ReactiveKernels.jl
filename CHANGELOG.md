@@ -113,11 +113,19 @@ are recorded in the git history only.
 - **Fixed, wrong results:** `jax_source` lost a store into the value of an
   expression that shares the memory of an array, such as
   `view(a, :, 1) .= x`, `reshape(a, 1, n) .= x` or `r.field .+= 1`. It now
-  refuses it: write into the array itself, `a[:, 1] .= x`.
-- **Fixed, wrong results:** in `jax_source`, a store at a range whose ends are
-  prepared data, `a[lo[g]:hi[g]] .= x`, wrote one entry when the range was empty.
-- **Fixed, wrong results:** in `jax_source`, `collect(r)` of a padded row, inside
-  a plate over rows of different lengths, also counted the padding.
+  refuses it: write into the array itself, `a[:, 1] .= x`. It also refuses a
+  helper that writes such an argument, `fill_in!(r.field, x)`, or an entry of a
+  vector of vectors, `fill_in!(rows[1], x)`.
+- Not fixed yet: `jax_source` loses a store through a second name of an array,
+  `v = view(a, :, 1); v .= x` or `b = a; b .+= 1`, without an error when `a` is
+  read afterwards.
+- **Fixed, wrong results:** in `jax_source`, a store at positions that are data,
+  `a[lo[g]:hi[g]] .= x` or `a[rows[g]] .= x`, wrote one entry when there were no
+  positions. With fewer positions than another row has, it could write a value
+  of the padding at the last one.
+- **Fixed, wrong results:** in `jax_source`, `collect` of a padded row or of
+  records made from one, inside a plate over rows of different lengths, also
+  counted the padding.
 - **Fixed, wrong results:** `js_source` computed a number that a dotted store
   reads again for every entry, so `w ./= sum(w)` divided the later entries by
   another sum.

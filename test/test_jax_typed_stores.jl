@@ -87,6 +87,38 @@ end
     total = sum(sums)
     return total
 end
+# The copy of a row takes a store at known positions.
+@kernel jax_collect_stores(s::Float64, rows::Vector{Vector{Float64}}) = begin
+    sums = plate(rows, Ref(s)) do r, scale
+        let b = collect(r)
+            b[1:2] .= scale
+            b[2:1] .= 9.0
+            sum(b)
+        end
+    end
+    total = sum(sums)
+    return total
+end
+# The copy of a group of rows, and of records made from a row.
+@kernel jax_collect_groups(s::Float64, groups::Vector{Vector{Vector{Float64}}}) = begin
+    sums = plate(groups, Ref(s)) do rows, scale
+        copied = collect(rows)
+        scale * (sum(copied[1]) + 10 * sum(copied[end]) + 100 * length(copied))
+    end
+    total = sum(sums)
+    return total
+end
+@kernel jax_collect_records(s::Float64, rows::Vector{Vector{Float64}}) = begin
+    sums = plate(rows, Ref(s)) do r, scale
+        records = map(r) do v
+            (; a = v, b = scale * v)
+        end
+        copied = collect(records)
+        sum(t.b for t in copied) + 100 * scale * length(copied)
+    end
+    total = sum(sums)
+    return total
+end
 
 # The FutureWarning of an implicit scatter cast, raised as an error.
 const JAX_STORE_STRICT = "error:scatter inputs have incompatible types:FutureWarning"
@@ -134,11 +166,21 @@ const JAX_STORE_STRICT = "error:scatter inputs have incompatible types:FutureWar
     @test prepare(jax_collect_converted; want = :total)(args...) ≈ 3.5 + 3.5 * sum(x) rtol = 1e-6
     rk_jax_available() && @test rk_jax_evaluate(jax_source(jax_collect_converted; want = :total),
         :kernel, args; grad = true).grad ≈ sum(x)
-    args = (0.5, [[1.0, 2.0, 3.0], [4.0], Float64[]])
-    @test prepare(jax_collect_rows; want = :total)(args...) ≈ 255
-    if rk_jax_available()
-        r = rk_jax_evaluate(jax_source(jax_collect_rows; want = :total), :kernel, args; grad = true)
-        @test r.value ≈ 255
-        @test r.grad ≈ 510
+    # Each total is linear in `s`, so the native kernel gives its derivative.
+    rows = [[1.0, 2.0, 3.0], [4.0], Float64[]]
+    @testset "collect of a padded row: $(spec)" for (spec, data) in (
+            (jax_collect_rows, rows), (jax_collect_records, rows[1:2]),
+            (jax_collect_stores, [[1.0, 2.0, 3.0], [4.0, 5.0], [6.0, 7.0, 8.0, 9.0]]),
+            (jax_collect_groups, [[[1.0, 2.0, 3.0], [4.0]], [[5.0, 6.0]]]))
+        native = prepare(spec; want = :total)
+        spec === jax_collect_rows && @test native(0.5, data) ≈ 255
+        rk_jax_available() || continue
+        # Three levels of rows reach a module as prepared data.
+        prepared = spec === jax_collect_groups
+        source = prepared ? jax_source(spec; want = :total, data = (; groups = data)) :
+                            jax_source(spec; want = :total)
+        r = rk_jax_evaluate(source, :kernel, (0.5, data); grad = true, prepare = prepared)
+        @test r.value ≈ native(0.5, data)
+        @test r.grad ≈ native(1.5, data) - native(0.5, data)
     end
 end
