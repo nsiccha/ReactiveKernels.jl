@@ -44,6 +44,25 @@ It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item
 - **Failures:** `failures` holds 0 for each item that succeeded. An error that Julia would throw, such as `log(-1.0)`, a position outside an array or a division of whole numbers by 0, gives another number, and the other items go on. -1 means that the item needed more memory than the example.
 - **Errors of the whole run:** `run` throws when an input is missing or has the wrong length, and when the device refuses the memory.
 
+`prepare` compiles the shader. That took 0.1 seconds for a shader of 500 lines and 0.3 seconds for one of 1,800, on an NVIDIA RTX 5060 Ti. Call it when the page opens, not when the reader first asks for a result.
+
+### A page with sliders
+
+A page that runs the same shader again sends only what has changed, and reads back only what it shows:
+
+```@example webgpu
+print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-slider.mjs"), String))
+```
+
+- **`keep`** names the inputs that stay on the device. A run takes from there what it is not given. `runner.keep({ times })` replaces one of them, and an input given to `run` counts for that run only.
+- **`results`** names the results to read back. `failures` always comes. Reading is often the longest part of a run.
+- **`signal`** stops a run that a newer one replaces. It ends with an `AbortError` before its next portion.
+- **Portions:** a browser may stop a shader that computes for seconds, and the display stands still meanwhile. So a run measures how long its first items take and hands the rest over in portions of about 50 milliseconds. `milliseconds: 16` makes them shorter. One item is never split, so a kernel that takes a second for one item takes that long without a pause.
+- **Memory:** the runner uses its buffers again. `await runner.release()` gives them back to the device, and the next run makes new ones.
+- **A lost device:** a browser can take the device away, for example when a laptop sleeps. `run` then throws an error with the name `DeviceLostError`. Request an adapter and a device again, and call `prepare` and `keep` as at the start.
+
+Several calls of `run` at once are safe: they take turns.
+
 ## Numbers have 32 bits
 
 WGSL has no 64-bit numbers, so `Float64` and `Int` are computed with 32 bits. Constants that 32 bits cannot hold are refused.
