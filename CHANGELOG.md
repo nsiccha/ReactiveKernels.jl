@@ -22,6 +22,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.267
+
+- A `jax_source(...; float_type = Float32)` module that divides integers by a
+  run-time number (`div(a, b)`), or converts an `Int` to `UInt32` or a `UInt64`
+  to `Int`, runs without JAX's 64-bit mode. JAX raised an `OverflowError` while
+  tracing it: the check held a 64-bit limit where JAX's integers have 32 bits.
+- In that mode a conversion to `Int` of a float beyond 32 bits, `Int(3e9)`,
+  raises the `InexactError` of the conversion. It gave 2147483647 before.
+- With the 64-bit mode on, `div(a, b)` and `UInt32(n)` of a caller's `int32`
+  values follow Julia. `div(0, -1)` raised a `DivideError` and `UInt32(7)` an
+  `InexactError`, in a `Float64` module only for an input of no declared type.
+
+## 0.2.266
+
+- A generated JAX module's `PreparedData` can be read for the first time inside
+  a `jax.lax.cond` branch or a `while_loop` body and again outside it. The first
+  read's slices were kept and returned to later reads, which JAX refused with
+  `UnexpectedTracerError`, or, for a function compiled ahead of time, with
+  `Computation compiled for 136 inputs but called with 134`. The same holds for
+  device arrays that two jitted functions close over. Generate a module again
+  to get the repair.
+
 ## 0.2.265
 
 - A sum of `normal(m, s).logpdf(y)` cells whose scale varies by row, such as
