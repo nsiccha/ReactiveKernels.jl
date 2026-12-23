@@ -188,11 +188,15 @@ end
 # Whether every step of `block` that touches the array `name` reads a slice
 # of it or replaces one in it.
 function _only_sliced(block::Block, name::Symbol)
-    all(block) do s
+    for s in block
         sliced = (s isa ReadSlice && s.array === name && s.destination !== name && s.index !== name) ||
             (s isa ReplaceSlice && s.array === name && s.destination === name && s.value !== name && s.index !== name)
-        (sliced || !(name in reads(s) || name in writes(s))) && all(b -> _only_sliced(b, name), blocks(s))
+        sliced || !(name in reads(s) || name in writes(s)) || return false
+        for b in blocks(s)
+            _only_sliced(b, name) || return false
+        end
     end
+    true
 end
 
 # The arrays an independent loop hands on: assigned in its body, and there

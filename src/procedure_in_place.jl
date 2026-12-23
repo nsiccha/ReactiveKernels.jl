@@ -61,7 +61,12 @@ _shared(x::_Sharing, s::ReplaceSlice) =
     _fresh_slices(x, s.array) ? _none(s.destination) : [s.destination => Symbol[s.array, s.value]]
 _shared(x::_Sharing, s::Step) = Pair{Symbol,Vector{Symbol}}[]
 # A step whose results are new storage whatever it read.
-_fresh(x::_Sharing, s::Step) = all(isempty ∘ last, _shared(x, s))
+function _fresh(x::_Sharing, s::Step)
+    for (_, arrays) in _shared(x, s)
+        isempty(arrays) || return false
+    end
+    true
+end
 _fresh(x::_Sharing, s::Call) = false
 
 function _why_kept(x::_Sharing, s::Step, array, output)

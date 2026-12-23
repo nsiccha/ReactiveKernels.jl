@@ -51,7 +51,7 @@ function _check!(c::_Check, assigned, block::Block)
 end
 
 function _check!(c::_Check, assigned, s::Call)
-    inputs = Tuple(_read!(c, assigned, n, s) for n in s.inputs)
+    inputs = Tuple(Type[_read!(c, assigned, n, s) for n in s.inputs])
     outputs = try
         output_types(s.callee, inputs)
     catch err
@@ -67,7 +67,7 @@ function _check!(c::_Check, assigned, s::Call)
 end
 
 function _check!(c::_Check, assigned, s::Assign)
-    types = [_read!(c, assigned, n, s) for n in s.sources]
+    types = Type[_read!(c, assigned, n, s) for n in s.sources]
     for (n, T) in zip(s.destinations, types)
         _assign!(c, assigned, n, T, s)
     end
@@ -225,14 +225,14 @@ function Procedure(name::Symbol; inputs, outputs, output_names = outputs, body, 
         push!(input_names, n)
         push!(assigned, n)
     end
-    steps = _block(body)
+    steps = _block(body)::Block
     _check!(c, assigned, steps)
-    out = _names(outputs)
+    out = _names(outputs)::Vector{Symbol}
     isempty(out) && _refuse(c, "a procedure needs at least one output")
     for n in out
         n in assigned || _refuse(c, "the output `", n, "` is not assigned on every path")
     end
-    names = _names(output_names)
+    names = _names(output_names)::Vector{Symbol}
     length(names) == length(out) && allunique(names) || _refuse(c,
         "`output_names` must give one distinct name for each output")
     for n in keys(declared)
@@ -256,7 +256,7 @@ function with_body(p::Procedure, body)
     steps = _block(body)
     assigned = Set{Symbol}()
     foreach(s -> assigned_in(s, assigned), steps)
-    Procedure(p.name; inputs = [n => type_of(p, n) for n in p.inputs], outputs = p.outputs,
+    Procedure(p.name; inputs = Pair{Symbol,Type}[n => type_of(p, n) for n in p.inputs], outputs = p.outputs,
         output_names = p.output_names, body = steps,
         types = Dict(v.name => v.type for v in p.variables if v.name in assigned && !(v.name in p.inputs)))
 end

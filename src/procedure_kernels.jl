@@ -153,7 +153,7 @@ function _with_mapped_loops(p::Procedures.Procedure)
     end
     any(c -> c isa Procedures.Mapped, Procedures.callees(p)) || return p
     body = lowered(p.body)
-    Procedures.Procedure(p.name; inputs = [n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
+    Procedures.Procedure(p.name; inputs = Pair{Symbol,Type}[n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
 end
 
 # The inputs of a procedure that some step replaces a slice of.
@@ -204,5 +204,5 @@ function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple(
     statement = Expr(:(=), :result, Expr(:block, body..., result))
     KernelSpec(Expr(:(=), Expr(:call, Procedures.spelling(target, p.name), arguments...), Expr(:block, statement));
         mod = @__MODULE__,
-        bindings = NamedTuple{Tuple(names)}(Tuple(_procedure_binding(c, externals) for c in called)))
+        bindings = NamedTuple{Tuple(names)}(_tuple(_procedure_binding(c, externals) for c in called)))
 end

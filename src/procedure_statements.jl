@@ -166,12 +166,12 @@ _number(w::Statements, k::Int) = w.before + k
 
 function _walk!(w::Statements, out, s::Call)
     t = w.target
-    call = call_of(t, w.positions[s.callee], s.callee, [_operand(w, n) for n in s.inputs], _number(w, 1))
+    call = call_of(t, w.positions[s.callee], s.callee, Any[_operand(w, n) for n in s.inputs], _number(w, 1))
     if length(s.outputs) == 1
         n = only(s.outputs)
         assign!(t, out, _operand(w, n), call, type_of(w.procedure, n))
     else
-        assign_all!(t, out, [_operand(w, n) for n in s.outputs], call, [type_of(w.procedure, n) for n in s.outputs])
+        assign_all!(t, out, Any[_operand(w, n) for n in s.outputs], call, Type[type_of(w.procedure, n) for n in s.outputs])
     end
 end
 

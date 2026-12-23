@@ -27,6 +27,9 @@ export Procedure, Variable, ProcedureError, ErrorSite,
        blocks, reads, writes, type_of, callee_name, output_types,
        StatementTarget, Statements, statements
 
+# Lists state their element type and names are looked up as Symbols, for the
+# reasons in `construction_iteration.jl`: otherwise a package that loads later
+# drops this module's code from the image (`test/test_image_invalidation.jl`).
 include("procedure_form.jl")
 include("procedure_show.jl")
 include("procedure_liveness.jl")

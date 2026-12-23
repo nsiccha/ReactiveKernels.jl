@@ -576,7 +576,7 @@ sites(s::Check) = [s.site]
 sites(s::Call) = sites(s.callee)
 sites(c::Callee) = [ErrorSite(:failure, string("the call of `", callee_name(c), "` failed"))]
 sites(::FunctionCallee) = ErrorSite[]
-sites(c::Mapped) = [MAPPED_EMPTY; MAPPED_LENGTHS; MAPPED_RESULTS; sites(c.callee)]
+sites(c::Mapped) = append!(ErrorSite[MAPPED_EMPTY, MAPPED_LENGTHS, MAPPED_RESULTS], sites(c.callee))
 
 """
     error_sites(procedure) -> Vector{ErrorSite}

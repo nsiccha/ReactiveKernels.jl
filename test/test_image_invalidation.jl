@@ -14,7 +14,8 @@ for name in ARGS
     Core.eval(Main, :(using $(Symbol(name))))
 end
 const RK = ReactiveKernels
-rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && mi.def.module === RK
+# In the package or in a module inside it, as `Procedures`.
+rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && RK in (mi.def.module, parentmodule(mi.def.module))
 # A dropped caller is followed by its depth in the log; the callee whose method
 # table changed is not, and it is the package's to extend.
 dropped(log) = unique(log[i] for i in 1:length(log)-1 if log[i+1] isa Integer && rk_owned(log[i]))

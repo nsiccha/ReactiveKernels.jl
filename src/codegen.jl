@@ -11926,7 +11926,7 @@ _exact_signature(@nospecialize(kernel::PreparedKernel)) =
 Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
                                                         @nospecialize(k::PreparedKernel))
     recipes = getfield(k, :lowered_recipes)
-    all(r -> r isa Recipe, recipes) || (c.stateful = true; return k)
+    _all_of(r -> r isa Recipe, recipes) || (c.stateful = true; return k)
     _executed_prepared_kernel(
         _execution_copy(c, getfield(k, :f)), _execution_copy(c, getfield(k, :constants)),
         _execution_copy(c, getfield(k, :callables)), _execution_copy(c, getfield(k, :inputs)),
