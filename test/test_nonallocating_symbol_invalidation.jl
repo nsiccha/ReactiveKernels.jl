@@ -44,23 +44,39 @@ if VERSION < v"1.11-"
                 end
                 (b, c)
             end
+            # A loop with a function of the program, and a list with one named `!`.
+            shifted(x, k) = x[k] + 1.0
+            @traceable function looped(x, n)
+                s = zeros(length(x))
+                for k in 1:n
+                    s = s .+ shifted(x, k)
+                end
+                s
+            end
             @kernel preparation(D, x::Vector{Float64}) = begin
                 a::Vector{Float64} = filled(D, x)
                 b::Vector{Float64} = branched(D, x)
                 c::Vector{Float64} = Float64[2v for v in x]
                 d::Vector{Float64} = Base.collect(v + 1 for v in x)
                 e = several(D, x)
-                total::Float64 = sum(a) + sum(b) + sum(c) + sum(d) + sum(e[1]) + sum(e[2])
+                f::Vector{Float64} = looped(x, 2)
+                g::Matrix{Float64} = stack([begin
+                    y = zeros(2)
+                    fill!(y, j)
+                    y
+                end for j in 1:2])
+                total::Float64 = sum(a) + sum(b) + sum(c) + sum(d) + sum(e[1]) + sum(e[2]) + sum(f) + sum(g)
             end
             D, x = (; n = 2, mode = Val(:double)), [1.0, 2.0]
             kernel = prepare_nonallocating(prepare(preparation; want = :total), D, x)
-            @assert kernel(D, x) == 6.0 + 8.0 + 6.0 + 5.0 + 9.0 + 5.0
+            @assert kernel(D, x) == 6.0 + 8.0 + 6.0 + 5.0 + 9.0 + 5.0 + 10.0 + 6.0
             # The fixture must reach the lookups, or this log cannot show them.
             @assert any(op -> op isa RK._FillForUpdate, kernel.callables)
             @assert count(op -> op isa RK._CollectStep, kernel.callables) == 2
             @assert any(op -> op isa RK._CopyForUpdate, kernel.callables)
             for f in (RK._update_callee, RK._update_initial_step, RK._body_buffers!,
-                      RK._traced_static_condition, RK._traced_singleton_type)
+                      RK._traced_static_condition, RK._traced_singleton_type,
+                      RK._body_known_module, RK._body_mutating, RK._body_entries_kept)
                 @assert any(!isnothing, Base.specializations(only(methods(f))))
             end
 
@@ -68,12 +84,16 @@ if VERSION < v"1.11-"
             # A deliberately untyped comparison must appear in this very log.
             control(xs) = (isequal(xs[1], :name), isequal(:name, xs[1]))
             @assert control(Any[:name]) == (true, true)
+            struct Component <: Function end
+            named(xs) = (nameof(xs[1]::Function), parentmodule(xs[1]::Function))
+            @assert named(Any[sum]) == (:sum, Base)
             records = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
             """
         check = raw"""
             ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
             invalidated = [mi.def for mi in records if mi isa Core.MethodInstance && mi.def isa Method]
-            @assert which(control, (Vector{Any},)) in invalidated
+            @assert which(control, (Vector{Any},)) in invalidated ||
+                    which(named, (Vector{Any},)) in invalidated
             for m in unique(invalidated)
                 parentmodule(m) === ReactiveKernels && println(m)
             end
@@ -83,6 +103,9 @@ if VERSION < v"1.11-"
             "Base.:(==)(::Symbol, ::Status) = false",
             "Base.isequal(::Status, ::Symbol) = false",
             "Base.isequal(::Symbol, ::Status) = false",
+            # BayesianRegressionModels does this for its components.
+            "Base.nameof(::Component) = :component",
+            "Base.parentmodule(::Component) = Main",
         )
             script = fixture * definition * "\n" * check
             out = read(`$(Base.julia_cmd()) --startup-file=no

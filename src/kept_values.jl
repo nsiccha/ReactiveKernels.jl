@@ -34,13 +34,92 @@ _kept_list(T) = T isa DataType && isconcretetype(T) && T <: Array && _kept_type(
 @inline _kept_fill(old::NamedTuple{N}, x::NamedTuple{N}) where {N} =
     NamedTuple{N}(_kept_map(_kept_fill, values(old), values(x)))
 
+# --- one entry for each set of sizes ---------------------------------------------
+
+# What a call keeps fits arguments of one set of array sizes (`_ad_shape`). A loop
+# over rows of different lengths meets several in every call of its program, and
+# would make everything anew each time they change. So a slot has an entry for each
+# set of sizes. An entry is `nothing` until its sizes have had enough calls to pay
+# for one.
+mutable struct _KeptSizes{S,E}
+    const shapes::Vector{S}
+    const entries::Vector{Union{Nothing,E}}
+    const calls::Vector{Int}
+    # Whether a call has had the sizes since the table last gave some up, and how
+    # many calls it had no room for since.
+    const used::Vector{Bool}
+    refused::Int
+    at::Int
+    _KeptSizes{S,E}() where {S,E} = new{S,E}(S[], Union{Nothing,E}[], Int[], Bool[], 0, 0)
+end
+
+# A program that meets new sizes in every call must not grow without end. A full
+# table gives up sizes only after this many calls it had no room for: a loop over
+# more sizes than it holds would otherwise make every entry anew in every call.
+const _KEPT_SIZES = 64
+const _KEPT_REFUSALS = 1024
+
+# The entry for `shape`, or `nothing`: the call is then made as it stands. The
+# first sizes have an entry at once, others from their call number `calls` on, by
+# `new()`.
+@inline function _kept_entry!(new::F, sizes::_KeptSizes{S,E}, shape::S, calls::Int) where {F,S,E}
+    at = _kept_position(sizes, shape)
+    if at != 0
+        entry = @inbounds sizes.entries[at]
+        entry === nothing || return entry
+    end
+    _kept_new_entry!(new, sizes, shape, at, calls)
+end
+
+# Where `shape` stands, or 0. Calls often have the sizes of the last one, or the
+# same sizes in the same order again, so the search starts there.
+@inline function _kept_position(sizes::_KeptSizes{S}, shape::S) where {S}
+    shapes, at = sizes.shapes, sizes.at
+    for _ in eachindex(shapes)
+        if _ad_same_shape(@inbounds(shapes[at]), shape)
+            sizes.at = at
+            @inbounds sizes.used[at] = true
+            return at
+        end
+        at = at == length(shapes) ? 1 : at + 1
+    end
+    0
+end
+@noinline function _kept_new_entry!(new::F, sizes::_KeptSizes{S,E}, shape::S, at::Int,
+                                    calls::Int)::Union{Nothing,E} where {F,S,E}
+    if at == 0
+        _kept_room!(sizes) || return nothing
+        push!(sizes.shapes, shape)
+        push!(sizes.entries, nothing)
+        push!(sizes.calls, sizes.at == 0 ? calls : 0)
+        push!(sizes.used, true)
+        at = sizes.at = length(sizes.shapes)
+    end
+    (sizes.calls[at] += 1) < calls && return nothing
+    sizes.entries[at] = new()
+end
+# Whether the table has room for new sizes. A full one gives up those no call has
+# had for `_KEPT_REFUSALS` calls it had no room for, and keeps the others. Until
+# then new sizes stay without an entry.
+function _kept_room!(sizes::_KeptSizes)
+    length(sizes.shapes) < _KEPT_SIZES && return true
+    (sizes.refused += 1) < _KEPT_REFUSALS && return false
+    sizes.refused = 0
+    idle = findall(!, sizes.used)
+    fill!(sizes.used, false)
+    isempty(idle) && return false
+    foreach(list -> deleteat!(list, idle), (sizes.shapes, sizes.entries, sizes.calls, sizes.used))
+    sizes.at = 1
+    true
+end
+
 # --- a kernel called in a loop ---------------------------------------------------
 
 # A kernel that a loop or a comprehension calls is applied as a kernel prepared
 # on its own (`_KernelPreparedChild`), and this step applies its non-allocating
-# program instead. `kernel` is that program as it was prepared: each slot runs a
-# copy with slots of its own.
-struct _KeptKernelStep{R,K<:NonAllocatingKernel,C}
+# program instead. `kernel` is that program as it was prepared: each slot runs
+# copies with slots of their own, one for each set of argument sizes, of type `S`.
+struct _KeptKernelStep{R,S,K<:NonAllocatingKernel,C}
     kernel::K
     child::C
 end
@@ -50,12 +129,22 @@ mutable struct _KeptKernel{K,R}
     result::R
     _KeptKernel{K,R}(kernel) where {K,R} = new{K,R}(kernel)
 end
-_nonalloc_slot(::_KeptKernelStep{R,K}, ::Type) where {R,K} =
-    Ref{Union{Nothing,_KeptKernel{K,R}}}(nothing)
-_nonalloc_slot_value(::Type{Union{Nothing,_KeptKernel{K,R}}}) where {K,R} = R
+const _KeptKernels{S,K,R} = _KeptSizes{S,_KeptKernel{K,R}}
+_nonalloc_slot(::_KeptKernelStep{R,S,K}, ::Type) where {R,S,K} =
+    Ref{Union{Nothing,_KeptKernels{S,K,R}}}(nothing)
+_nonalloc_slot_value(::Type{Union{Nothing,_KeptKernels{S,K,R}}}) where {S,K,R} = R
 _nonalloc_fresh_step(::_KeptKernelStep) = true
 
-@inline function _kept_kernel!(kept::_KeptKernel{K,R}, args::Tuple) where {K,R}
+# Sizes that come once are not worth a copy of the program.
+const _KEPT_KERNEL_CALLS = 2
+struct _NewKeptKernel{K,R}
+    kernel::K
+end
+(new::_NewKeptKernel{K,R})() where {K,R} = _KeptKernel{K,R}(_ad_na_private_primal(new.kernel))
+@inline function _kept_kernel!(sizes::_KeptKernels{S,K,R}, step::_KeptKernelStep,
+                               args::Tuple) where {S,K,R}
+    kept = _kept_entry!(_NewKeptKernel{K,R}(step.kernel), sizes, _ad_shape(args), _KEPT_KERNEL_CALLS)
+    kept === nothing && return _operands_call(step, args)
     result = _operands_call(kept.kernel, args)::R
     isbitstype(R) && return result
     kept.result = isdefined(kept, :result) ? _kept_store(kept.result, result) : _kept_copy(result)
@@ -79,7 +168,9 @@ function _decompose_child(ctx::_FusedDecomposition, child::_KernelPreparedChild,
     all(isnothing, getfield(kernel, :caches)) && isbitstype(R) && return nothing
     # A result that is an argument is that same array for the caller.
     _nonalloc_results_owned(kernel, types, R) || return nothing
-    step = _KeptKernelStep{R,typeof(kernel),typeof(child)}(kernel, child)
+    S = _static_type(_ad_shape, Tuple{types...})
+    S isa DataType && isconcretetype(S) || return nothing
+    step = _KeptKernelStep{R,S,typeof(kernel),typeof(child)}(kernel, child)
     (_emit_step!(ctx, step, R, args...), R)
 end
 
@@ -140,6 +231,9 @@ end
 # The same for a list that only `stack` reads (`_body_entries_kept`).
 @inline _store_stacked_entry(list::Array, entry, position::Vararg{Int,N}) where {N} =
     _store_entry(list, entry, position...)
+_body_stores_entry(ex) = ex isa Expr && (ex.head === :call &&
+    ex.args[1] in (GlobalRef(@__MODULE__, :_store_entry), GlobalRef(@__MODULE__, :_store_stacked_entry)) ||
+    any(_body_stores_entry, ex.args))
 # Only its operand's type is read (`_decompose_collection`).
 _entry_type(entry) = nothing
 
@@ -163,17 +257,18 @@ _collection_iterator(T) = T isa DataType && isconcretetype(T) &&
 # helper's body (`_decompose_body!`): its iterators, the list, and one retained
 # loop per iterator, the first innermost, whose body stores its entry. The entry
 # of a first translation gives the list its type. `nothing`, with no step left
-# behind, for a filter, nested `for`s, a destructured loop variable, a body that
-# assigns a name of the program, or a value outside the grammar. `stacked` states
-# that only `stack` reads the list.
+# behind, for a filter, nested `for`s, a destructured loop variable other than
+# `(i, x)` of an `enumerate`, a body that assigns a name of the program, or a value
+# outside the grammar. `stacked` states that only `stack` reads the list.
 function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = false)
     node = _comprehension_syntax(ctx, node)
     node === nothing && return nothing
     generator = last(node.args)
     Meta.isexpr(generator, :generator) && length(generator.args) >= 2 || return nothing
     specs = generator.args[2:end]
-    all(s -> Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol, specs) || return nothing
-    variables = Symbol[s.args[1] for s in specs]
+    parts = Any[_collection_spec(ctx, s) for s in specs]
+    any(isnothing, parts) && return nothing
+    variables = Symbol[name for part in parts for name in part[1:2] if name !== nothing]
     allunique(variables) || return nothing
     lines = _nonalloc_straight_line(first(generator.args))
     lines === nothing && return nothing
@@ -189,12 +284,13 @@ function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = f
     list, entry = gensym(:list), gensym(:entry)
     own(name) = GlobalRef(@__MODULE__, name)
     base(name, args...) = Expr(:call, GlobalRef(Base, name), args...)
-    before = Any[Expr(:(=), iterator, s.args[2]) for (iterator, s) in _zip(iterators, specs)]
+    before = Any[Expr(:(=), iterator, part[3]) for (iterator, part) in _zip(iterators, parts)]
     function loops(statement)
         ex = Expr(:block, statements..., Expr(:(=), entry, value), statement)
-        for (name, iterator, position) in _zip(variables, iterators, positions)
+        for ((name, count, _), iterator, position) in _zip(parts, iterators, positions)
+            counted = count === nothing ? () : (Expr(:(=), count, position),)
             ex = Expr(:for, Expr(:(=), position, base(:OneTo, base(:length, iterator))),
-                      Expr(:block, Expr(:(=), name, Expr(:ref, iterator, position)), ex))
+                      Expr(:block, counted..., Expr(:(=), name, Expr(:ref, iterator, position)), ex))
         end
         ex
     end
@@ -215,6 +311,19 @@ function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = f
     made = Expr(:(=), list, Expr(:call, own(:_collect_entries), E, Val(N), sizes...))
     store = Expr(:call, own(stacked ? :_store_stacked_entry : :_store_entry), list, entry, positions...)
     _decompose_body!(outer, Any[before..., made, loops(store)], list, nothing, nothing, Dict{Symbol,Any}())
+end
+
+# A comprehension's `x in xs` as its variable, that of its count and what it runs
+# over: `(:x, nothing, :xs)`, and `(:x, :i, :xs)` for `(i, x) in enumerate(xs)`.
+function _collection_spec(ctx::_FusedDecomposition, spec)
+    Meta.isexpr(spec, :(=), 2) || return nothing
+    variable, source = spec.args
+    variable isa Symbol && return (variable, nothing, source)
+    Meta.isexpr(variable, :tuple, 2) && all(v -> v isa Symbol, variable.args) &&
+        Meta.isexpr(source, :call, 2) || return nothing
+    callee = _update_callee(ctx.mod, first(source.args), ctx.argmap)
+    callee !== nothing && first(callee) === enumerate || return nothing
+    (variable.args[2], variable.args[1], source.args[2])
 end
 
 # The names of the program a comprehension mentions, with their types.
@@ -255,13 +364,37 @@ end
 # input, and Julia's list holds that same array. So does this one's reader see it,
 # unless the reader is `stack`: then only a store that changes the array after the
 # list has taken it would show. No store may reach the list by another name.
-function _body_entries_kept(code, origins, env)
+#
+# A call named with `!`, such as `fill!`, may store into each array it is passed, and
+# so may a function of the program that is not known to write nothing. An entry must be
+# none of these arrays, also if it is an input.
+function _body_entries_kept(code, origins, env, ctx)
+    _body_stores_entry(code) || return true
+    passed!(steps, args) = (foreach(a -> _body_reached!(steps, a, origins, env), args); steps)
     stored = Set{Int}()
     function stores!(ex)
         ex isa Expr || return
         ex.head in _BODY_STORES && Meta.isexpr(ex.args[1], :ref) &&
             union!(stored, _body_reached(ex.args[1].args[1], origins, env))
+        if ex.head === :call && length(ex.args) > 1
+            callee = _body_callee(ex.args[1], env, ctx)
+            callee !== nothing && _body_mutating(something(callee)) &&
+                passed!(stored, @view ex.args[2:end])
+        end
         foreach(stores!, ex.args)
+    end
+    function touches!(touched, ex)
+        ex isa Expr || return touched
+        if ex.head === :call && length(ex.args) > 1
+            callee, args = _body_callee(ex.args[1], env, ctx), @view ex.args[2:end]
+            if callee === nothing || !_body_known_module(something(callee))
+                effects = callee === nothing ? nothing :
+                    _body_effects(something(callee), Any[_update_expr_type(a, env) for a in args])
+                effects !== nothing && Core.Compiler.is_effect_free(effects) || passed!(touched, args)
+            end
+        end
+        foreach(a -> touches!(touched, a), ex.args)
+        touched
     end
     stores!(code)
     made!(steps, ex) = ex isa Expr && (ex.head === :body_step && push!(steps, ex.args[1]::Int);
@@ -272,13 +405,15 @@ function _body_entries_kept(code, origins, env)
         ex isa Expr || return true
         stacked = ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_store_stacked_entry)
         if stacked || ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_store_entry)
-            list = _body_reached(ex.args[2], origins, env)
+            # The operands of the list's step are only compared with its storage.
+            list = delete!(_body_reached(ex.args[2], origins, env), _BODY_INPUT)
             isdisjoint(list, stored) || return false
             taken = _body_reached(ex.args[3], origins, env)
             for steps in inside
                 isdisjoint(steps, list) && (setdiff!(taken, steps); break)
             end
-            return stacked ? isdisjoint(taken, stored) : isempty(taken)
+            return isempty(taken) || stacked && isdisjoint(taken, stored) &&
+                isdisjoint(taken, touches!(Set{Int}(), code))
         elseif ex.head === :for || ex.head === :while
             steps = Set{Int}()
             made!(steps, ex)

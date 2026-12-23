@@ -11,7 +11,7 @@ Base.@nospecializeinfer function _pr_source_cut(@nospecialize(f::Function), ref,
     types = Tuple(_pr_source_argtype(a) for a in args)
     stack = get(task_local_storage(), _PR_SOURCE_STACK, ())
     key = (f, types)
-    key in stack && _pr_fail("recursive scalar source for `$(nameof(f))`")
+    key in stack && _pr_fail("recursive scalar source for `$(_nameof(f))`")
     source = _traceable_source(typeof(f), types...)
     if source !== nothing
         selected = Base._which(Tuple{typeof(f),types...})
