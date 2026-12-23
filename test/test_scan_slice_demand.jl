@@ -280,6 +280,100 @@ end
     return finals
 end
 
+# A step that calls a child kernel, or holds a plate, declares its typed
+# locals. An element read runs such a step outside a loop in two places. The
+# `Float32` local rounds, so a copy that lost its type would change the value.
+@kernel advance(delta, value) = begin
+    moved::Float32 = value + delta
+    state()::Float64 = 2.0moved
+    twice()::Float64 = 4.0moved
+end
+@kernel typed_step_last(xs, start) = begin
+    trajectory = scan(xs; init = start) do carry, x
+        next = advance(x^2, carry).state()
+        (next, 3next)
+    end
+    return trajectory[end]
+end
+@kernel typed_step_last_reference(xs, start) = begin
+    trajectory = scan(xs; init = start) do carry, x
+        next = advance(x^2, carry).state()
+        (next, 3next)
+    end
+    return getindex(trajectory, lastindex(trajectory))
+end
+@kernel typed_step_at(xs, start, k::Int) = begin
+    trajectory = scan(xs; init = start, include_init = true) do carry, x
+        next = x > 0 ? advance(x, carry).twice() : advance(carry, x).state()
+        (next, next)
+    end
+    return trajectory[k]
+end
+@kernel typed_step_at_reference(xs, start, k::Int) = begin
+    trajectory = scan(xs; init = start, include_init = true) do carry, x
+        next = x > 0 ? advance(x, carry).twice() : advance(carry, x).state()
+        (next, next)
+    end
+    return getindex(trajectory, k)
+end
+@kernel typed_step_cells(xs, scale) = begin
+    finals = plate(scale) do s
+        trajectory = scan(xs; init = s) do carry, x
+            cells = plate(scale, x, carry) do w, x, c
+                cell::Float64 = w * x + 0.5c
+                cell
+            end
+            next::Float64 = sum(cells)
+            (next, next)
+        end
+        last(trajectory)
+    end
+    return finals
+end
+@kernel typed_step_cells_reference(xs, scale) = begin
+    finals = plate(scale) do s
+        trajectory = scan(xs; init = s) do carry, x
+            cells = plate(scale, x, carry) do w, x, c
+                cell::Float64 = w * x + 0.5c
+                cell
+            end
+            next::Float64 = sum(cells)
+            (next, next)
+        end
+        getindex(trajectory, lastindex(trajectory))
+    end
+    return finals
+end
+
+# The one plate of a step stays a loop of its own, which every copy of the
+# step holds.
+@kernel typed_cell_total(xs, weights) = begin
+    trajectory = scan(xs; init = 0.0) do carry, x
+        cells = plate(weights, x, carry) do w, x, c
+            cell::Float64 = w * x + 0.5c
+            cell
+        end
+        next = sum(cells)
+        (next, next)
+    end
+    final = trajectory[end]
+    window = trajectory[1:2]
+    return final
+end
+@kernel typed_cell_total_reference(xs, weights) = begin
+    trajectory = scan(xs; init = 0.0) do carry, x
+        cells = plate(weights, x, carry) do w, x, c
+            cell::Float64 = w * x + 0.5c
+            cell
+        end
+        next = sum(cells)
+        (next, next)
+    end
+    final = getindex(trajectory, lastindex(trajectory))
+    window = getindex(trajectory, 1:2)
+    return final
+end
+
 @testset "element-only scan readers keep one output" begin
     xs = collect(range(-1.0, 2.0; length = 9))
     pairs = ((prepare(last_free), prepare(last_free_reference)),
@@ -344,6 +438,50 @@ end
     @test isequal(cells(xs, scale), cells_ref(xs, scale))
     @test sprint(showerror, thrown(cells, Float64[], scale)) ==
           sprint(showerror, thrown(cells_ref, Float64[], scale))
+end
+
+@testset "element-only readers of a scan step with typed locals" begin
+    xs = collect(range(-1.0, 2.0; length = 9))
+    final, final_ref = prepare(typed_step_last), prepare(typed_step_last_reference)
+    @test element_demanded(final) && !demanded(final_ref)
+    # An integer start changes the carry's type in the first step, which then
+    # runs on its own ahead of the loop. A `Float64` start keeps it.
+    for start in (0.25, 1), n in (1, 2, 9)
+        @test final(xs[1:n], start) === final_ref(xs[1:n], start)
+    end
+    @test final([0.1], 0.2) === 3 * (2.0 * Float32(0.1^2 + 0.2))
+    @test sprint(showerror, thrown(final, Float64[], 0.25)) ==
+          sprint(showerror, thrown(final_ref, Float64[], 0.25))
+
+    at, at_ref = prepare(typed_step_at), prepare(typed_step_at_reference)
+    @test element_demanded(at) && !demanded(at_ref)
+    for start in (0.25, 1), k in 1:10
+        @test at(xs, start, k) === at_ref(xs, start, k)
+    end
+    @test thrown(at, xs, 0.25, 11) isa BoundsError
+
+    long = collect(range(0.0, 1.0; length = 10_000))
+    final(long, 0.25)
+    at(long, 0.25, 5_000)
+    @test allocated(final, long, 0.25) == 0
+    @test allocated(at, long, 0.25, 5_000) == 0
+
+    for want in (:final, :window)
+        total = prepare(typed_cell_total; want)
+        total_ref = prepare(typed_cell_total_reference; want)
+        @test demanded(total) || element_demanded(total)
+        @test !demanded(total_ref) && !element_demanded(total_ref)
+        for n in (2, 9), weights in ([0.5, -1.0, 0.25], [2.0], Float64[])
+            @test isequal(total(xs[1:n], weights), total_ref(xs[1:n], weights))
+        end
+    end
+
+    cells, cells_ref = prepare(typed_step_cells), prepare(typed_step_cells_reference)
+    @test element_demanded(cells) && !demanded(cells_ref)
+    scale = [0.5, -1.0, 0.25]
+    for n in (1, 2, 9)
+        @test isequal(cells(xs[1:n], scale), cells_ref(xs[1:n], scale))
+    end
 end
 
 @testset "plate cells read their own scan windows" begin
