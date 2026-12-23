@@ -5805,6 +5805,9 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         j = _step!(prog, _NonallocPlateLane(), Base.RefValue{Union{Nothing,A}}(nothing))
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
+    # In the program that differentiation reads as well: a gradient of the
+    # same sums runs one loop too.
+    body = _nonalloc_joined_loops!(prog, types, recipe_list, constants, body)
     prepend!(body.args, lanes)
     # Sweep last, so both bodies keep the same linear reads and the
     # original steps occupy the same slots in both tables.

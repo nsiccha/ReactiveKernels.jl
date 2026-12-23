@@ -924,8 +924,12 @@ end
 end
 
 # A comprehension's array (`ReactiveKernels._CollectStep`): the buffer as it
-# is, since the loops after the step write every entry.
-@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+# is, since the loops after the step write every entry. It is never resized, so
+# the fixed form, which a differentiated program calls, is the same.
+@inline MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._CollectStep{T,N}, args::Vararg{Any,M}) where {T,N,M} =
+    MutatingFunctions.apply_fixed!!(cache, op, args...)
+@inline function MutatingFunctions.apply_fixed!!(cache::Array{T,N},
         op::ReactiveKernels._CollectStep{T,N}, args::Vararg{Any,M}) where {T,N,M}
     size(cache) == ReactiveKernels._fill_update_dims(Val(N), args) &&
         !ReactiveKernels._replicated_aliases(cache, args) || return op(args...)
