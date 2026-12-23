@@ -539,16 +539,17 @@ end
 # under a condition.
 function _spf_product_term(f, terms::Vector{_SPFTerm}, ctx::_SPFCtx)
     ctx.guarded == 0 || return nothing
-    form = _rk_shared_part(f)
+    form = _runtime_call(_rk_shared_part, f)
     form === nothing && return nothing
     product = get(form, :product, nothing)
     product === nothing && return nothing
-    length(terms) == form.arity || return nothing
-    x = terms[product.cell]
-    !_spf_isshared(x) && _all_of(i -> _spf_isshared(terms[i]), form.positions) || return nothing
+    length(terms) == form.arity::Int || return nothing
+    x = terms[product.cell::Int]
+    positions = _shared_part_positions(form)
+    !_spf_isshared(x) && _all_of(i -> _spf_isshared(terms[i]), positions) || return nothing
     part, condition = _rw_callable_ref(form.part), _rw_callable_ref(product.condition)
     (part === nothing || condition === nothing) && return nothing
-    shared = Any[terms[i].orig for i in form.positions]
+    shared = Any[terms[i].orig for i in positions]
     push!(ctx.atoms, Expr(:call, condition, shared...) => true)
     call = Expr(:call, part, shared...)
     k = findfirst(p -> first(p) == call, ctx.parts)

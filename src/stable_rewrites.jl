@@ -458,6 +458,15 @@ function _rk_log_abs_apply end
 # factor does. A law's standardization by a log scale declares its reciprocal
 # scale this way (`DistributionKernelSources._scaled_residual`).
 _rk_shared_part(f) = nothing
+# The `positions` of such a declaration. Its type is unknown to inference: the
+# hook is called at run time (`_runtime_call`).
+function _shared_part_positions(form)
+    positions = Int[]
+    for i in form.positions
+        push!(positions, i::Int)
+    end
+    positions
+end
 
 # Every helper the pass emits, by identity, for code that reads a rewritten
 # program: the generated plate reverse expands each call into the method its
@@ -1699,11 +1708,8 @@ function _rw_rule_shared_part(ex::Expr, outer::_RwView, ctx, env)
     length(outer.args) == arity && length(ex.args) == arity + 1 || return nothing
     reference = _rw_callable_ref(form.part)
     reference === nothing && return nothing
-    shared = Any[]
-    for i in form.positions
-        push!(shared, outer.args[i::Int])
-    end
-    name = _rw_loop_part(ctx, env, reference, shared)
+    name = _rw_loop_part(ctx, env, reference,
+                         Any[outer.args[i] for i in _shared_part_positions(form)])
     name === nothing && return nothing
     Expr(:call, ex.args..., name)
 end
