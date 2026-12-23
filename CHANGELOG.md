@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.267
+
+- **Breaking:** `merge` and `compose` refuse two different computations of one
+  name. If `model` computes `y = exp(x)` and `mine` computes `y = 1 + x`,
+  `merge(model, mine)` kept one of them without a message, and which one could
+  depend on the order of the arguments. It is now an `ArgumentError` that names
+  the value, as a second assignment in one kernel has been since 0.2.0. Give
+  one of the two its own name, pick the later one with `replace`, or declare
+  one with `@recipe` as another way to compute the same value. Equal
+  computations, and a value that is an input of the other kernel, merge as
+  before.
+- `merge(base, fragment; replace = (:y,))` computes `y` as `fragment` does, and
+  everything in `base` that reads `y` reads the new value. `compose` takes the
+  same keyword. An equal computation under another name, and what a called
+  kernel derives from its own result, keep their values.
+
 ## 0.2.266
 
 - **Breaking:** the declared return type of a method in a kernel converts its

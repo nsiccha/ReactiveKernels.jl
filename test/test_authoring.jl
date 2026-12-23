@@ -1909,10 +1909,11 @@ end
                 kernel_graph(shared_cat), shared_cat.result.id,
             )) == 1
             @test prepare(shared_cat)([1.0, 2.0], [3.0, 4.0]) == [1.0 3.0; 2.0 4.0]
-            ordered_cat = merge(cats, reversed_cat)
-            @test length(ReactiveKernels.producers_of(
-                kernel_graph(ordered_cat), ordered_cat.result.id,
-            )) == 2
+            # Another argument order is another computation, which `merge`
+            # refuses for one name (test_merge_definitions.jl).
+            @test_throws ArgumentError merge(cats, reversed_cat)
+            ordered_cat = merge(cats, reversed_cat; replace = (:result,))
+            @test prepare(ordered_cat)([1.0, 2.0], [3.0, 4.0]) == [3.0 1.0; 4.0 2.0]
 
             cheaper = @kernel begin
                 x::Float64

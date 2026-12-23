@@ -2870,6 +2870,27 @@ EnzymeCore.EnzymeRules.inactive(::typeof(_input_check), args...) = nothing
 A mutable builder collecting `Value`s and `Recipe`s plus the producer index the
 planner needs. Building executes nothing.
 """
+# How a graph's values were defined, which its recipes and aliases alone do not
+# say. `merge` and `compose` read it (merge_definitions.jl); nothing else does.
+# A graph copied without it still plans and runs the same.
+#
+# A computation that structural CSE joined with an earlier equal one: the recipe
+# as it was added, with the number of recipes the graph then had as its id, and
+# the outputs of the earlier one, `into`.
+struct _Joined
+    recipe::Recipe
+    into::Tuple{Vararg{Value}}
+end
+struct _Definitions
+    # The ports an ordinary statement assigns, not only `@recipe`.
+    assigned::Set{ValueId}
+    # An alias => the value it was assigned from. The graph's aliases have no
+    # direction: `z = y` and `y = z` give the same class.
+    links::Dict{ValueId,ValueId}
+    joins::Vector{_Joined}
+end
+_Definitions() = _Definitions(Set{ValueId}(), Dict{ValueId,ValueId}(), _Joined[])
+
 mutable struct Graph
     values::Dict{ValueId,Value}          # id => Value
     recipes::Vector{Recipe}
@@ -2882,7 +2903,10 @@ mutable struct Graph
     preparations::Any
     # Checks of HAVE inputs that every cut taking them runs (`InputCheck`).
     checks::Vector{InputCheck}
+    definitions::_Definitions
 end
+Graph(values, recipes, producers, aliases, version, preparations, checks) =
+    Graph(values, recipes, producers, aliases, version, preparations, checks, _Definitions())
 Graph(values, recipes, producers, aliases, version) =
     Graph(values, recipes, producers, aliases, version, nothing, InputCheck[])
 Graph(values, recipes, producers, aliases, version, preparations) =
@@ -3160,6 +3184,8 @@ Base.@nospecializeinfer function _add_recipe!(g::Graph,
             end
             isempty(alias_plan) || _reindex_producers!(g)
             g.version += 1
+            push!(g.definitions.joins, _Joined(Recipe(length(g.recipes), ins, outs, op,
+                recipe_cost, cse_key, false, source), r.outputs))
             return r
         end
     end
