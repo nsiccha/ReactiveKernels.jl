@@ -43,6 +43,14 @@ end
     total = sum(logs)
     return total
 end
+# Whether an array has entries is decided while JAX traces. A read of an empty
+# one fails in its place among the other checks.
+@kernel indexed(v::Vector{Float64}, w::Vector{Float64}, i::Int) = begin
+    a = v[i]
+    b = w[i + 1]
+    total = a * b
+    return total
+end
 
 message(f, args...) = try f(args...) catch e; e isa ArgumentError ? e.msg : string(nameof(typeof(e))) end
 # The function `name` of a module, and how many reports of checks it has.
@@ -65,6 +73,9 @@ reports(text) = count("_rk_check(", text)
     # Reported before the plate, whose cells report their own check.
     text = body(nested_source, "kernel")
     @test first(findfirst("_rk_check((holds", text)) < first(findfirst("logs = ", text))
+    indexed_source = jax_source(indexed; have = (:v, :w, :i), want = :total)
+    text = body(indexed_source, "kernel")
+    @test reports(text) == 1 && !occursin("_rk_empty_access(", text)
     # The other modes read nothing on the host, and keep each check.
     for mode in (:checkify, :debug_check)
         other = string(jax_source(gathered; have = (:x, :y, :w), want = :total, runtime_checks = mode))
@@ -87,6 +98,7 @@ reports(text) = count("_rk_check(", text)
         mktempdir() do dir
             write(joinpath(dir, "gathered.py"), source)
             write(joinpath(dir, "counted.py"), counted_source)
+            write(joinpath(dir, "indexed.py"), indexed_source)
             rows(ps, es) = "[" * join(("(" * join(_rk_py.((p..., e)), ", ") * ")" for (p, e) in zip(ps, es)), ", ") * "]"
             write(joinpath(dir, "cases.py"), "POINTS = " * rows(points, expected) * "\nRUNS = " * rows(runs, counts) * "\n")
             write(joinpath(dir, "driver.py"), raw"""
@@ -94,7 +106,7 @@ import re
 import jax
 import jax.numpy as jnp
 import numpy as np
-import gathered, counted
+import gathered, counted, indexed
 from cases import POINTS, RUNS
 
 w = jnp.array([0.5, 0.25])
@@ -147,6 +159,22 @@ assert callbacks(jax.make_jaxpr(jax.vmap(jax.grad(f)))(jnp.ones(3), jnp.full(3, 
 assert outcome(jax.jit(jax.vmap(f)), jnp.array([1.0, -1.0]), jnp.array([0.5, 1.5])) == "x is not positive"
 # Without lanes nothing is checked.
 assert jax.vmap(f)(jnp.zeros(0), jnp.zeros(0)).shape == (0,)
+
+def indexed_outcome(run, *args):
+    try:
+        value = jax.block_until_ready(run(*args))
+        jax.effects_barrier()
+        return float(value)
+    except Exception as e:
+        return "empty" if "empty axis" in str(e) else "outside" if "index outside" in str(e) else str(e)
+
+some, none = jnp.array([2.0, 3.0]), jnp.zeros(0)
+assert callbacks(jax.make_jaxpr(indexed.kernel)(some, some, 1)) == 1
+for v, u, i, expected in ((some, some, 1, 6.0), (some, some, 2, "outside"), (some, none, 1, "empty"),
+                          (some, none, 5, "outside"), (none, some, 5, "empty")):
+    for run in (indexed.kernel, jax.jit(indexed.kernel)):
+        got = indexed_outcome(run, v, u, i)
+        assert got == expected, (v, u, i, got, expected)
 
 for n, x, expected in RUNS:
     # Without `jax.jit` a check raises where it stands, before an endless loop.

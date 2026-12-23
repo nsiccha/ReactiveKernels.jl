@@ -4175,6 +4175,7 @@ end
 #   - starts a loop whose number of steps is data: after a failed check that
 #     number can be anything, and a report that waits for the loop never comes;
 #   - returns.
+# An access in its empty-axis form (`_jax_empty_axis_select`) becomes a flag too.
 # `reporting` names the module's helpers that do one of these.
 function _jax_gathered_checks(text::AbstractString, reporting::Set{String})
     count(_PY_CHECK_CALL, text) > 1 || return text
@@ -4197,20 +4198,30 @@ function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::
         end
     end
     out = lines[1:first_line-1]
-    # The run's checks: the line of each in `out`, and its parts.
-    run = Tuple{Int,RegexMatch}[]
+    # The run's checks: the place of each in `out`, what it tests, the shape
+    # test it runs under, if any, and its message. `accesses` holds the lines
+    # of `out` with an access whose check is a flag of the run (`access`).
+    run = @NamedTuple{at::Int, holds::String, shape::Union{Nothing,String}, message::String, access::Bool}[]
+    accesses = Pair{Int,String}[]
+    dropped = Int[]
     function report!()
-        length(run) > 1 || return empty!(run)
-        flags = String[]
-        for (i, m) in run
-            flag = _jax_identifier(used, :holds)
-            push!(flags, flag)
-            out[i] = m[1] * flag * " = " * (m[2] === nothing ? m[4] :
-                "(" * m[4] * ") if " * m[2] * " else None")
+        # An access alone fails only on a shape: no value is read for it.
+        if count(c -> !c.access, run) > 1
+            flags = map(run) do c
+                flag = _jax_identifier(used, :holds)
+                out[c.at] = " "^margin * flag * " = " *
+                    (c.shape === nothing ? c.holds : "(" * c.holds * ") if " * c.shape * " else None")
+                flag
+            end
+            push!(out, " "^margin * "_rk_check((" * join(flags, ", ") * "), (" *
+                       join((c.message for c in run), ", ") * "))")
+            for (i, line) in accesses
+                out[i] = line
+            end
+        else
+            append!(dropped, (c.at for c in run if c.access))
         end
-        push!(out, " "^margin * "_rk_check((" * join(flags, ", ") * "), (" *
-                   join((m[5] for (_, m) in run), ", ") * "))")
-        empty!(run)
+        empty!(run); empty!(accesses)
     end
     for (k, at) in enumerate(clauses)
         stop = k == length(clauses) ? length(lines) : first(clauses[k+1]) - 1
@@ -4219,8 +4230,20 @@ function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::
         if m !== nothing && m[3] == "_rk_check" && !_jax_reports(m[4], reporting) &&
            (m[2] === nothing || !_jax_reports(m[2], reporting))
             push!(out, only(statement))
-            push!(run, (length(out), m))
+            push!(run, (; at = length(out), holds = m[4], shape = m[2], message = m[5], access = false))
             continue
+        end
+        if length(statement) == 1
+            bare, checks = _jax_empty_access_checks(only(statement))
+            if !isempty(checks) && !_jax_reports(bare, reporting) && !occursin(_PY_RETURN, bare)
+                for (shape, holds, message) in checks
+                    push!(out, "")
+                    push!(run, (; at = length(out), holds, shape = "not (" * shape * ")", message, access = true))
+                end
+                push!(out, only(statement))
+                push!(accesses, length(out) => bare)
+                continue
+            end
         end
         reports = _jax_reports(join(statement, '\n'), reporting)
         defined = match(_PY_NESTED_DEFINITION, first(statement))
@@ -4237,7 +4260,27 @@ function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::
         end
     end
     report!()
-    out
+    deleteat!(out, dropped)
+end
+# A statement without the checks of its accesses in their empty-axis form
+# (`_jax_empty_axis_select`), and those checks: the shape test under which an
+# access has entries, where its check holds, and its message. None where the
+# statement decides anything else in Python, as an access may then not run.
+function _jax_empty_access_checks(line::String)
+    checks = NTuple{3,String}[]
+    tests = count(r"\bif\b", line)
+    (tests == 0 || tests != count(_PY_EMPTY_ACCESS, line) || occursin(r"\b(?:lambda|for)\b", line)) &&
+        return line, checks
+    bare = line
+    while (m = match(_PY_EMPTY_ACCESS, bare)) !== nothing
+        from = m.offset + ncodeunits(m.match)
+        arguments, stop = _py_call_arguments(bare, from, 3)
+        length(arguments) == 3 && bare[stop] == ')' || return line, empty!(checks)
+        push!(checks, (m[1], arguments[2], arguments[3]))
+        bare = bare[1:prevind(bare, from - ncodeunits("_rk_empty_access("))] * arguments[1] *
+               bare[nextind(bare, stop):end]
+    end
+    bare, checks
 end
 _py_indent(line::AbstractString) = length(line) - length(lstrip(line, ' '))
 const _PY_NESTED_DEFINITION = r"^ *def ([A-Za-z_]\w*)\("
@@ -4252,28 +4295,33 @@ const _JAX_COUNTED_LOOPS = ("_rk_prefix_fori", "_rk_chain_fori")
 function _jax_reports(code::AbstractString, reporting::Set{String})
     occursin(_PY_REPORTS, code) && return true
     for m in eachmatch(_PY_COUNTED_LOOP, code)
-        bounds = _py_call_arguments(code, m.offset + ncodeunits(m.match), 2)
+        bounds, _ = _py_call_arguments(code, m.offset + ncodeunits(m.match), 2)
         length(bounds) == 2 && all(b -> occursin(_PY_STATIC_BOUND, b), bounds) || return true
     end
     any(m -> m.match in reporting, eachmatch(_PY_NAME, code))
 end
-# The first `n` arguments of the call whose arguments start at `from`.
+# The first `n` arguments of the call whose arguments start at `from`, and
+# where the last of them ends.
 function _py_call_arguments(code::AbstractString, from::Int, n::Int)
-    found, depth, start, i = String[], 0, from, from
-    while i <= lastindex(code) && length(found) < n
+    found, depth, start, i, quoted = String[], 0, from, from, false
+    while i <= lastindex(code)
         c = code[i]
-        if c in "([{"
+        if quoted
+            c == '\\' ? (i = nextind(code, i)) : c == '"' && (quoted = false)
+        elseif c == '"'
+            quoted = true
+        elseif c in "([{"
             depth += 1
         elseif depth == 0 && c in ",)"
             push!(found, strip(code[start:prevind(code, i)]))
-            c == ')' && break
+            (c == ')' || length(found) == n) && return found, i
             start = nextind(code, i)
         elseif c in ")]}"
             depth -= 1
         end
         i = nextind(code, i)
     end
-    found
+    found, i
 end
 # The names that the module's helpers define, where using one can end a run.
 function _jax_reporting_names(helpers)
