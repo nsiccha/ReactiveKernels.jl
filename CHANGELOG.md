@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.277
+## 0.2.278
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -142,6 +142,12 @@ are recorded in the git history only.
 - **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
   of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
   Since 0.2.261 that kernel copied it first, which took twice the memory.
+
+## 0.2.277
+
+- KernelAbstractions 0.10 is accepted beside 0.9.34 and later 0.9 versions.
+  Since 0.2.247 an environment that held 0.10 was refused when it resolved,
+  also when it never loaded the extension.
 
 ## 0.2.276
 
