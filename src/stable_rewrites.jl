@@ -1502,8 +1502,9 @@ end
 # `x` than the authored power's operands do, so where the program discards
 # the power (an unselected arm, a factor its plate does not use), reverse mode
 # would multiply its zero adjoint by an infinite slope, NaN where the authored
-# derivative is 0; and it extends no range there.
-_rw_fused_power(k::Real) = k < 1
+# derivative is 0; and it extends no range there. The power 0 is 1 for every
+# `x`, where `0 * x` is NaN at an infinite or NaN one.
+_rw_fused_power(k::Real) = k < 1 && !iszero(k)
 function _rw_rule_pow(outer::_RwView, ctx, env)
     length(outer.args) == 2 || return nothing
     k = outer.args[2]

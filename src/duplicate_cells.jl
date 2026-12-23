@@ -541,6 +541,8 @@ Base.@nospecializeinfer function _cell_group_recipe(
     _plate_cell_ops_length(op) == length(inner.recipes) || return nothing
     _any_of(r -> r.effectful, inner.recipes) && return nothing
 
+    _plate_output_holds_counts(valtype, recipe) || return nothing
+
     # Only the plate's total reads its cells.
     pointwise = only(recipe.outputs)
     pid = canon_id(g, pointwise.id)

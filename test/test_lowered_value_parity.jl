@@ -1,0 +1,149 @@
+module LoweredValueParityTests
+# Kernels whose value differed from Julia's, or that threw where Julia does
+# not. Each kernel is compared with the same calculation in plain Julia.
+using ReactiveKernels, MutatingFunctions, LinearAlgebra, Test
+
+# A Boolean mask in front of a partition selects entries; it holds no rows.
+@kernel lvp_masked(x::Vector{Float64}, keep::Vector{Bool}, y::Vector{Float64},
+                   subject::Vector{Int}, a::Float64) = begin
+    mu = a .* x
+    kept = mu[keep]
+    ll = plate(kept, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    return ll
+end
+
+# Rows that repeat in bound data are grouped; a declared local still holds the
+# cells, not a count times a cell.
+@kernel lvp_above(cut::Float64, x::Vector{Float64}) = begin
+    over::Vector{Bool} = plate(x) do xi
+        xi > cut
+    end
+    n = sum(over)
+    return n
+end
+@kernel lvp_count(cut::Float64, x::Vector{Float64}) = begin
+    over::Vector{Int} = plate(x) do xi
+        xi > cut ? 2 : 1
+    end
+    n = sum(over)
+    return n
+end
+
+@kernel lvp_zeroth(x::Float64) = begin
+    y = exp(x)^0
+    return y
+end
+
+# The batched row sum of a function that rejects zero.
+lvp_checked_log(z) = z > 0 ? log(z) : throw(DomainError(z, "must be positive"))
+@kernel lvp_logs(W::Matrix{Float64}, x::Vector{Vector{Float64}}) = begin
+    out = plate(x) do v
+        sum(lvp_checked_log, W * v)
+    end
+    total = sum(out)
+    return total
+end
+
+@kernel lvp_energy(p::@NamedTuple{pos::Vector{Float64}, mom::Vector{Float64}}) = begin
+    e::Float64 = sum(abs2, p.pos) + sum(abs2, p.mom)
+    return e
+end
+@kernel lvp_ragged(rows::Vector{Vector{Float64}}) = begin
+    e::Float64 = sum(sum, rows)
+    return e
+end
+@kernel lvp_chain(x::Vector{Float64}) = begin
+    a::Vector{Float64} = copy(x)
+    b::Vector{Float64} = reverse(a)
+    return b
+end
+@kernel lvp_cells(x::Vector{Float64}) = begin
+    c::Vector{Float64} = plate(x) do xi
+        2.0 * xi
+    end
+    return c
+end
+
+lvp_copyto_bytes(a, b) = (copyto!(a, b); @allocated copyto!(a, b))
+
+@testset "a mask in front of a partition" begin
+    x, y, subject = [1.0, 2.0, 3.0, 4.0], zeros(4), [1, 1, 2, 2]
+    keep = fill(true, 4)
+    plain(label) = (rows = findall(==(label), subject); sum(-(y[rows] .- (2.0 .* x)[keep][rows]) .^ 2 ./ 2))
+    k = prepare(plate_partition(lvp_masked, :ll; by = :subject, index = :label); want = :partition_total)
+    @test k(x, keep, y, subject, 2.0, 1) == plain(1)
+    @test k(x, keep, y, subject, 2.0, 2) == plain(2)
+end
+
+@testset "grouped rows and a declared element type" begin
+    x = [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+    @test prepare(lvp_above; bound = (; x))(0.5) === 6
+    @test prepare(lvp_above; bound = (; x))(1.5) === 3
+    @test prepare(lvp_count; bound = (; x))(1.5) === 9
+end
+
+@testset "the power 0 of an exponential" begin
+    for x in (NaN, Inf, -Inf, 0.0, 800.0)
+        @test prepare(lvp_zeroth)(x) === exp(x)^0
+    end
+end
+
+@testset "a batched sum calls its function on the entries only" begin
+    W = [1.0 2.0; 0.5 0.25; 3.0 1.0]
+    for n in (1, 15, 16, 40)
+        x = [[1.0 + i, 0.5 * i] for i in 1:n]
+        @test prepare(lvp_logs)(W, x) ≈ sum(sum(log, W * v) for v in x) rtol = 1e-14
+    end
+end
+
+@testset "instances of a reactive program share no array" begin
+    for make in (prepare_reactive, prepare_reactive_nonallocating)
+        state = make(lvp_energy)((pos = [1.0], mom = [2.0]))
+        @test get!(state, lvp_energy.e) == 5.0
+        other = copy(state)
+        mutate!(q -> (q.pos[1] = 9.0), other, lvp_energy.p)
+        @test get!(state, lvp_energy.p).pos == [1.0]
+        @test get!(other, lvp_energy.e) == 85.0
+        copyto!(other, state)
+        mutate!(q -> (q.mom[1] = 7.0), other, lvp_energy.p)
+        @test get!(state, lvp_energy.p).mom == [2.0]
+        @test lvp_copyto_bytes(other, state) == 0
+
+        rows = make(lvp_ragged)([[1.0, 2.0], [3.0]])
+        other = copy(rows)
+        mutate!(q -> (q[2][1] = 10.0), other, lvp_ragged.rows)
+        @test get!(rows, lvp_ragged.rows) == [[1.0, 2.0], [3.0]]
+        @test get!(other, lvp_ragged.e) == 13.0
+    end
+end
+
+@testset "a checkpoint keeps its values" begin
+    state = prepare_reactive_nonallocating(lvp_chain)([1.0, 2.0, 3.0])
+    get!(state, lvp_chain.b)
+    saved = checkpoint(state, (lvp_chain.a,))
+    set!(state, lvp_chain.x, [7.0, 8.0, 9.0])
+    @test get!(state, lvp_chain.b) == [9.0, 8.0, 7.0]
+    @test only(values(saved)) == [1.0, 2.0, 3.0]
+    # An installed value is not overwritten once the slot is unfrozen.
+    installed = [4.0, 5.0, 6.0]
+    freeze!(state, lvp_chain.a, installed)
+    @test get!(state, lvp_chain.b) == [6.0, 5.0, 4.0]
+    unfreeze!(state, lvp_chain.a)
+    @test get!(state, lvp_chain.b) == [9.0, 8.0, 7.0]
+    @test installed == [4.0, 5.0, 6.0]
+end
+
+@testset "a mask in touch! marks the elements it selects" begin
+    x = [1.0, 2.0, 3.0]
+    state = prepare_reactive(lvp_cells)(x)
+    @test get!(state, lvp_cells.c) == [2.0, 4.0, 6.0]
+    held = get!(state, lvp_cells.x)
+    held[1], held[3] = 10.0, 30.0
+    touch!(state, lvp_cells.x, [true, false, true])
+    @test get!(state, lvp_cells.c) == [20.0, 4.0, 60.0]
+    @test_throws BoundsError touch!(state, lvp_cells.x, [true, false])
+    @test_throws ArgumentError touch!(state, lvp_cells.x, true)
+end
+end

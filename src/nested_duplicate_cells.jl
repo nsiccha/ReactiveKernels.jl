@@ -475,6 +475,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     consumers = [r for r in enclosing.recipes
                  if _any_of(v -> canon_id(enclosing.graph, v.id) == pid, r.inputs)]
     _partition_sum_consumer(consumers, plate) === nothing && return nothing
+    _plate_output_holds_counts(valtype, plate) || return nothing
 
     # Every per-position operand the cell reads is a bind-time cache; the
     # others only set the domain.

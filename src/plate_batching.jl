@@ -600,6 +600,21 @@ function _batch_divide(a, b)
     nothing
 end
 
+# The row sums of `f.(A)`. Base starts `sum(f, A; dims = 2)` from
+# `f(zero(eltype(A)))`, a call that no cell's own `sum(f, v)` makes and that
+# may throw.
+function _plate_batch_row_sums(f::F, A::AbstractMatrix) where {F}
+    isempty(A) && return vec(sum(f, A; dims = 2))
+    columns = axes(A, 2)
+    out = map(x -> Base.reduce_first(Base.add_sum, f(x)), view(A, :, first(columns)))
+    for j in Iterators.drop(columns, 1)
+        @inbounds @simd for i in eachindex(out)
+            out[i] = Base.add_sum(out[i], f(A[i, j]))
+        end
+    end
+    out
+end
+
 # `sum(v)` and `sum(f, v)` of a cell's vector: the tile's row sums.
 function _batch_sum(c::_BatchContext, args)
     rows(arguments...) = Expr(:call, GlobalRef(Base, :vec), Expr(:call, GlobalRef(Base, :sum),
@@ -611,7 +626,8 @@ function _batch_sum(c::_BatchContext, args)
     length(args) == 1 && return (:scalar, rows(v[2]), E)
     g = _batch_callee(c, first(args))
     g === nothing && return nothing
-    (:scalar, rows(first(args), v[2]), _batch_result(g, Any[E]))
+    (:scalar, Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_row_sums), first(args), v[2]),
+     _batch_result(g, Any[E]))
 end
 
 # A read of a shared array at the cell's integer, or of a cell's vector at a

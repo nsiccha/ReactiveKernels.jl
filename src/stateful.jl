@@ -887,7 +887,8 @@ function freeze!(state::CompiledReactiveState, handle::ReactiveValue{I}, value) 
         "ReactiveProgram HAVE values are already authoritative; use set!",
     ))
     _invalidate_dependents!(state, I)
-    _tuple_slot(state.slots, Val(I))[] = value
+    # A copy: once unfrozen, a slot reused in place is overwritten.
+    _tuple_slot(state.slots, Val(I))[] = _copy_slot_value(value)
     state.valid[I] = true
     state.frozen[I] = true
     _note_override!(state, I)
@@ -928,20 +929,43 @@ function checkpoint(state::CompiledReactiveState, values)
         state.program.sources[_slot_index(handle)] && throw(ArgumentError(
             "checkpoint stores derived cut points; pass HAVE values to the new program instance",
         ))
-        result[canon_id(state.program.graph, handle.value.id)] = get!(state, handle)
+        # A copy: a slot reused in place is overwritten by its next value.
+        result[canon_id(state.program.graph, handle.value.id)] =
+            _copy_slot_value(get!(state, handle))
     end
     result
 end
 
-_copy_slot_value(value::AbstractArray) = copy(value)
+# An instance's own copy of a slot's value: of an array and of the arrays that
+# an array, a tuple or a named tuple holds, so that no write to one instance
+# reaches another.
 _copy_slot_value(value) = value
+_copy_slot_value(value::Union{Tuple,NamedTuple}) = map(_copy_slot_value, value)
+function _copy_slot_value(value::AbstractArray)
+    result = copy(value)
+    _slot_holds_arrays(eltype(value)) || return result
+    for i in eachindex(result, value)
+        isassigned(value, i) && (result[i] = _copy_slot_value(value[i]))
+    end
+    result
+end
+# Whether an array of this element type can hold an array.
+_slot_holds_arrays(T) = !isbitstype(T) &&
+    (!isconcretetype(T) || T <: Union{AbstractArray,Tuple,NamedTuple})
 
+_copy_slot_value!(destination, source) = _copy_slot_value(source)
+_copy_slot_value!(destination::T, source::T) where {T<:Union{Tuple,NamedTuple}} =
+    map(_copy_slot_value!, destination, source)
 function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
-    axes(destination) == axes(source) || return copy(source)
-    copyto!(destination, source)
+    axes(destination) == axes(source) || return _copy_slot_value(source)
+    _slot_holds_arrays(eltype(source)) || return copyto!(destination, source)
+    for i in eachindex(destination, source)
+        isassigned(source, i) || continue
+        destination[i] = isassigned(destination, i) ?
+            _copy_slot_value!(destination[i], source[i]) : _copy_slot_value(source[i])
+    end
     destination
 end
-_copy_slot_value!(destination, source) = source
 
 @generated function _copy_slots(slots::S, valid::BitVector) where {S<:Tuple}
     body = Expr(:tuple)

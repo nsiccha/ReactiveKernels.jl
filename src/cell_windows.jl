@@ -1974,17 +1974,18 @@ end
 # Boolean vector is a logical mask, not positions (`_cell_index_type`): a read
 # through one is not a read at rows.
 _cell_positions_type(T) =
-    T <: AbstractArray{<:Integer} ||
-    T <: AbstractArray{<:AbstractVector{<:Integer}} &&
-        typeintersect(eltype(eltype(T)), Bool) === Union{}
+    T <: AbstractArray{<:Integer} && !_cell_may_mask(eltype(T)) ||
+    T <: AbstractArray{<:AbstractVector{<:Integer}} && !_cell_may_mask(eltype(eltype(T)))
+# Whether an index of this element type can be a logical mask.
+_cell_may_mask(T) = typeintersect(T, Bool) !== Union{}
 
 # An ordinary gather takes one integer per output row. A plate's element
 # can itself hold a vector of positions, including a bound per-cell cache.
 # A Boolean vector is a logical mask, not a vector of linear positions.
-_cell_index_type(op, T) = T <: AbstractVector{<:Integer}
-_cell_index_type(::_AuthoredPlateOp, T) = T <: AbstractVector{<:Integer} ||
-    T <: AbstractVector{<:AbstractVector{<:Integer}} &&
-    typeintersect(eltype(eltype(T)), Bool) === Union{}
+_cell_index_type(op, T) = T <: AbstractVector{<:Integer} && !_cell_may_mask(eltype(T))
+_cell_index_type(::_AuthoredPlateOp, T) =
+    T <: AbstractVector{<:Integer} && !_cell_may_mask(eltype(T)) ||
+    T <: AbstractVector{<:AbstractVector{<:Integer}} && !_cell_may_mask(eltype(eltype(T)))
 
 # Resolve an unchanged outer-cell argument, including a linear index alias.
 function _cell_capture_root(inner::Plan, roots, input)

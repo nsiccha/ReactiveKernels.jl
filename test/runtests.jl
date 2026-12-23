@@ -571,6 +571,7 @@ const _MATRIX_ACCEPTANCE_RUNTIME_TESTS = (
     "test_deterministic_ast.jl",
     "test_reactive.jl",
     "test_stateful.jl",
+    "test_lowered_value_parity.jl",
     "test_stateful_shared_dependencies.jl",
     "test_visualization.jl",
     "test_adversarial.jl",
