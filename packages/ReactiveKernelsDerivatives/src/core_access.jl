@@ -40,11 +40,10 @@ function recipe_statement(r::Recipe)
     r.source isa RK._NoKernelSource && return nothing
     mod = RK._kernel_endpoint_source_module(op)
     mod isa Module || return nothing
-    record = getfield(op, :f)
-    while !(record isa RK._KernelSource)
-        record isa Union{RK._KernelBranch,RK._KernelSplit,RK._KernelReduction} || return nothing
-        record = getfield(record, :call)
-    end
+    # A part of a split source runs less than its record says.
+    getfield(op, :f) isa RK._KernelSplitApply && return nothing
+    record = RK._source_record(getfield(op, :f))
+    record isa RK._KernelSource || return nothing
     (; source = r.source, names = RK._recipe_source_names(r), module_ = mod,
        captures = RK._source_captures(record))
 end
