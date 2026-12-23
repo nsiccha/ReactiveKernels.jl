@@ -62,15 +62,18 @@ both = plate_partition(readings, (:prior, :fit); by = (; prior = :unit, fit = :r
 rooted_readings = plate_partition(roots, (:prior, :fit); by = (; prior = :unit, fit = :reading), index = :label, name = :total)
 alone = plate_partition(readings, :prior; by = :unit, index = :label, name = :total, single = true)
 table = plate_partition(grid, :fit; by = :unit, index = :label, name = :total)
-chosen_values = plate_partition(selective, (:prior, :fit); by = (; prior = :unit, fit = :reading), index = :label, name = :total)
+chosen_values, unchecked_values = map((:error, :ignore)) do locality
+    plate_partition(selective, (:prior, :fit); by = (; prior = :unit, fit = :reading), index = :label, name = :total, locality)
+end
 const SELECTIVE_HAVE = (:q, :row, :y, :unit, :reading, :label)
 const SELECTIVE = Base.structdiff(UNITS, (; scale = 0))
 native_selective = prepare(chosen_values; have = SELECTIVE_HAVE, want = :total)
 const SELECTIVE_VALUES = [native_selective(SELECTIVE..., label) for label in UNITS.unit]
 # The partition with its sorted tables as fields of one record of data, as a model's
-# caller passes what `cpp_data_split` prepared.
+# caller passes what `cpp_data_split` prepared. Julia's locality check has no row
+# form for the read of a record's field and refuses it, so this one goes without.
 const RECORD_DATA = (:row, :y, :unit, :reading)
-const RECORD_SPLIT = cpp_data_split(chosen_values; data = RECORD_DATA, have = SELECTIVE_HAVE, want = :total, types = (; label = Int))
+const RECORD_SPLIT = cpp_data_split(unchecked_values; data = RECORD_DATA, have = SELECTIVE_HAVE, want = :total, types = (; label = Int))
 const RECORDED = ReactiveKernels.record_input(RECORD_SPLIT.varying, :data => (RECORD_DATA..., RECORD_SPLIT.prepared...))
 const RECORD = let given = NamedTuple{RECORD_DATA}(UNITS)
     (; given..., NamedTuple{Tuple(RECORD_SPLIT.prepared)}(prepare(RECORD_SPLIT.data)(given...))...)

@@ -27,12 +27,12 @@ end
 end
 
 @testset "a kernel called in one arm of a branch joins arrays" begin
-    source = jax_source(lazily)
+    source = jax_source(lazily; want = :r)
     w = [0.5, -2.0]
     if rk_jax_available()
         for on in (1, 2)
             r = rk_jax_evaluate(source, :kernel, (w, on); grad = true)
-            @test r.value ≈ prepare(lazily)(w, on)
+            @test r.value ≈ prepare(lazily; want = :r)(w, on)
             # The columns times the square sum to s^2 + s, where s = sum(w).
             @test r.grad ≈ (on == 1 ? 2 .* w .+ 2 * sum(w) .+ 1 : zeros(2))
         end
@@ -58,9 +58,10 @@ end
         selective = jax_source(chosen_values; have = SELECTIVE_HAVE, want = :total, types = TYPES, data = RECORD_DATA),
         selective_passed = jax_source(chosen_values; have = SELECTIVE_HAVE, want = :total, types = TYPES),
         # The sorted tables as inputs: fields of a record, or inputs of their own.
-        recorded = jax_source(RECORDED; types = RECORD_TYPES, data = (:data,)),
-        recorded_passed = jax_source(RECORDED; types = RECORD_TYPES),
-        varying = jax_source(RECORD_SPLIT.varying; types = RECORD_SPLIT.types, data = (RECORD_DATA..., RECORD_SPLIT.prepared...)),
+        recorded = jax_source(RECORDED; want = :total, types = RECORD_TYPES, data = (:data,)),
+        recorded_passed = jax_source(RECORDED; want = :total, types = RECORD_TYPES),
+        varying = jax_source(RECORD_SPLIT.varying; want = :total, types = RECORD_SPLIT.types,
+                             data = (RECORD_DATA..., RECORD_SPLIT.prepared...)),
         tables = jax_source(RECORD_SPLIT.data; types = RECORD_SPLIT.types))
     # The text depends on the program alone, not on how many rows there are.
     @test string(sources.prepared) == string(jax_source(both; have = HAVE, want = :total, types = TYPES,

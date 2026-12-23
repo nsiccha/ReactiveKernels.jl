@@ -200,9 +200,10 @@ end
     recorded = prepare(RECORDED)
     @test !any(r -> r.op isa ReactiveKernels._PartitionOrder, recorded.plan.recipes)
     @test [recorded(UNITS.q, RECORD, label) for label in UNITS.unit] ≈ SELECTIVE_VALUES rtol = 1e-14
-    # Data the caller binds stay inputs of the source; only the program's own indices are literals in it.
+    # Only the program's own indices are literals of the source: data bound to a kernel are
+    # refused there (CONTRIBUTING.md, numerical data stay run-time inputs).
     @test_throws "must remain runtime HAVE inputs" cpp_source(prepare(chosen_values; have = SELECTIVE_HAVE, want = :total,
-        bound = (; reading = UNITS.reading)); types = TYPES, name = :bound)
+        bound = (; row = UNITS.row)).plan; types = TYPES, name = :bound)
     prior(k) = -0.5 * (UNITS.q[k] / UNITS.scale)^2 - log(UNITS.scale)
     fit = prepare(readings; want = :fit)(UNITS...)
     number = s -> parse(Float64, s)
