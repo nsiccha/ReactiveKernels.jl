@@ -17,7 +17,7 @@ import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedF
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
 
-export device_function, device_callees, run_slot!, prepare_device, storage_needed, DeviceMethod, launch!, Shared, DeviceGradient, DeviceCut, keep!, kept, Slot, Arena, ArenaArray, allocate, status, prepare_single, OnArrays, OneSlot
+export device_function, device_callees, run_slot!, prepare_device, storage_needed, storage_bound, DeviceMethod, launch!, Shared, DeviceGradient, DeviceCut, keep!, kept, Slot, Arena, ArenaArray, allocate, status, prepare_single, OnArrays, OneSlot
 
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
@@ -480,6 +480,7 @@ _check_slots(slots::Int, x::AbstractArray) = size(x, ndims(x)) == slots || throw
 include("kept.jl")
 include("mapped.jl")
 include("gradient.jl")
+include("bound.jl")
 include("needs.jl")
 include("cut.jl")
 include("single.jl")

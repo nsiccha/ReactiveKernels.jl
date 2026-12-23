@@ -225,6 +225,58 @@ end
     @test_throws ProcedureError prepare_device(p, slots; storage = storage_needed(p, x[:, 1], y[:, 1], t[:, :, 1], 2, 0.5, (pairs[1][:, 1], 7)), keep = (; other = 1.0))
 end
 
+# The bound from the steps against what the runs of a case need: runs whose arrays
+# have the same sizes share one bound, and one of them comes near it.
+@testset "a bound on the storage from the form" begin
+    refused = Symbol[]
+    for case in PROCEDURE_CASES, p in (case.procedure, update_in_place(case.procedure))
+        # The integer of `filled` is the number of columns it makes.
+        sizes(arguments) = map(x -> x isa AbstractArray ? size(x) : p.name === :filled ? x : (), arguments)
+        needs = Dict{Any,Vector{Int}}()
+        measured(arguments) = last.(storage_needed(p, arguments...; externals = DEVICE_FUNCTIONS))
+        foreach(a -> mergewith!((x, y) -> max.(x, y), needs, Dict(sizes(a) => measured(a))), case.arguments)
+        for arguments in case.arguments
+            bound = try
+                last.(storage_bound(p, arguments...; externals = DEVICE_FUNCTIONS))
+            catch e
+                e isa ProcedureError || rethrow()
+                push!(refused, p.name)
+                continue
+            end
+            need = needs[sizes(arguments)]
+            @test all(bound .>= need) && all(bound .<= 2 .* need)
+        end
+    end
+    # A table without columns, on a path that writes one.
+    @test all(==(:filled), refused) && length(refused) <= 2
+
+    V = Vector{Float64}
+    f(g) = FunctionCallee(nameof(g), g)
+    longer(x) = vcat(x, x)
+    first_ones(x, n) = x[1:n]
+    whole(x) = round(Int, sum(x))
+    total(x) = sum(x)
+    twice(x) = 2 .* x
+    # The branch that takes more is not the one these inputs take, nor the longer loop.
+    p = Procedure(:either; inputs = [:x => V, :b => Bool, :n => Int], outputs = (:x,),
+        body = [If(:b, [Call(:y, f(longer), :x), Call(:s, f(total), :y), Call(:x, f(twice), :x)], []), Repeat(:n, [Call(:x, f(twice), :x)])],
+        types = (; y = V, s = Float64))
+    entries(found) = last(first(found))
+    x = [1.0, 2.0, 3.0]
+    for (b, n) in Iterators.product((false, true), 0:3)
+        @test entries(storage_needed(p, x, b, n)) <= entries(storage_bound(p, x, false, 0))
+    end
+    @test entries(storage_bound(p, x, false, 0)) == entries(storage_needed(p, x, true, 3))
+    # Refused: a size from a value, and a loop whose array grows.
+    from_value = Procedure(:from_value; inputs = [:x => V], outputs = (:y,), body = [Call(:n, f(whole), :x), Call(:y, f(first_ones), (:x, :n))])
+    @test_throws "`first_ones` takes depends on the values" storage_bound(from_value, [1.0, 1.0, 0.0, 0.0])
+    grows = Procedure(:grows; inputs = [:x => V, :n => Int], outputs = (:x,), body = [Repeat(:n, [Call(:x, f(longer), :x)])])
+    @test_throws "`x` has another size" storage_bound(grows, x, 3)
+    # An integer among the inputs has the size it sets.
+    taken = Procedure(:taken; inputs = [:x => V, :n => Int], outputs = (:y,), body = [Call(:y, f(first_ones), (:x, :n))])
+    @test storage_bound(taken, x, 2) == storage_needed(taken, x, 2)
+end
+
 # Julia compiles a method once, however often it is prepared.
 @testset "a method printed twice is one function" begin
     for case in PROCEDURE_CASES
