@@ -247,6 +247,8 @@ function _joined_step(ctx::_JoinedContext, statement)
         ctx.prog.caches[j] isa Base.RefValue || return nothing
     A = _nonalloc_slot_value(eltype(ctx.prog.caches[j]))
     A isa DataType && A <: Vector{<:Base.IEEEFloat} && isconcretetype(A) || return nothing
+    # A number among its operands may come from a call that writes.
+    _joined_writes(ctx, value.args[4]) && return nothing
     vectors, reads = Symbol[], Set{Symbol}()
     _joined_operand!(vectors, reads, ctx, value.args[4]) && !isempty(vectors) || return nothing
     _JoinedNode(name, value.args[4], statement, A, eltype(A), unique!(vectors), reads)

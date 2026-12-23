@@ -86,6 +86,13 @@ end
     lp::Float64 = sum(z) + sum(abs2, z)
     late::Float64 = first(bump!(w, 1.0)) + sum(w)
 end
+# The number a step multiplies by comes from a call that writes into another step.
+bump_sum!(z) = (z[1] += 1; sum(z))
+@kernel joined_writing_step(x::Vector{Float64}) = begin
+    z = 2 .* x
+    w = x .* bump_sum!(z)
+    lp::Float64 = sum(w) + sum(abs2, w) + sum(z)
+end
 # A total that the next loop reads: two loops.
 @kernel joined_levels(q::Vector{Float64}, y::Vector{Float64}) = begin
     centred = y .- sum(y) / length(y)
@@ -204,8 +211,10 @@ end
     k, reference = prepare_nonallocating(joined_beside, x), prepare(joined_beside)
     @test joined_loops(k) == 1 && !occursin("dot(", string(code_expr(k)))
     @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
-    k, reference = prepare_nonallocating(joined_after_write, x), prepare(joined_after_write)
-    @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
+    for kernel in (joined_after_write, joined_writing_step)
+        k, reference = prepare_nonallocating(kernel, x), prepare(kernel)
+        @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
+    end
 end
 
 @testset "joined loops: stored arrays keep their buffers" begin
