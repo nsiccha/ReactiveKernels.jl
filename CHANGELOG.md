@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.262
+
+- **Fixed, wrong results:** a gradient whose caller passes one array for two
+  active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
+  for each. Inputs that share memory are now copied before the reverse pass.
+  `ad_value_and_gradient_kernel` was right.
+- **Fixed, wrong results:** in `jax_source`, in a plate over rows of different
+  lengths, a row of one entry that is broadcast after a running sum or a store,
+  `sum(cumsum(r) .+ o)`, read values stored after its end.
+- **Fixed, wrong results:** in `jax_source`, a store that replaces a row of a
+  vector of rows by one of another length kept the old length. It fails a
+  runtime check now. A loop that stores into the copy of a group of rows keeps
+  the lengths of those rows.
+- **Fixed, wrong results:** in `js_source`, a dotted store converts each entry
+  to the type its destination holds, and throws `DimensionMismatch` when the
+  lengths do not fit. `b .= x ./ 2` stored fractions into a vector of integers,
+  and `a .= x` could make `a` longer.
+
 ## 0.2.261
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
