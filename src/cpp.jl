@@ -3362,6 +3362,7 @@ function _cpp_call(ctx, f, args)
         a = only(args)
         T = a isa Type ? a : _cpp_value(ctx, a).T
         f === zero && !(a isa Type) && T <: AbstractArray && return _cpp_zero_array(ctx, _cpp_value(ctx, a))
+        f === one && !(a isa Type) && T <: AbstractMatrix && return _cpp_identity_of(ctx, _cpp_value(ctx, a))
         supported = f === floatmax ? (Float32, Float64) : (_CPP_SCALAR_TYPES..., Int128)
         T in supported || _cpp_error(ctx, "", f, " operand representation for ", T,
             " is not translated yet")

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.268
+## 0.2.270
 
 - `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in
   the structured form, as a WebGPU compute shader with the JavaScript module that
@@ -106,6 +106,37 @@ are recorded in the git history only.
   and `a .= x` could make `a` longer.
 - **Fixed, wrong results:** in `js_source`, `v = vec(m)` shares the entries of
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
+- **Fixed:** `js_source` translates a plate whose cells the bound data split
+  into groups again. Since 0.2.267 it stopped with `iterate`.
+
+## 0.2.269
+
+- `flatppl_source` translates a plate whose cell forms a matrix and factors it,
+  as in `K = exp.(reshape(D[p, :], m, m) ./ (-len))` followed by
+  `rk_try_cholesky_lower(K)` and `rk_try_triangular_solve(L, Y[p, :])`. The flag
+  is one per cell. A cell can also combine a shared matrix with a number of its
+  own, use a matrix row as a vector and form a vector or matrix from its
+  numbers. All cells need matrices of one size, taken from an array, a literal
+  or an integer that the cells share. Before, the call stopped with
+  `reshape requires a real or integer vector` or `operation on selected rows`.
+- A cell that returns a shared vector times its own number, as in
+  `plate(a) do s; x .* s; end`, gives one vector per cell. If `x` had as many
+  entries as there were cells, the text multiplied the two vectors entry by
+  entry and so gave wrong values. Generate such a source again.
+- A helper that takes only numbers and returns a matrix, as in
+  `(L, ok) = pair_factor(r, s)`, translates. Within a tuple the matrix kept the
+  helper's own argument names, which FlatPPL refused as unresolvable.
+
+## 0.2.268
+
+- `one(A)` of a square matrix is the identity matrix in `jax_source`, as in
+  Julia, and `cpp_source` translates it too. The JAX module held the number
+  `1.0` in its place: `sum(one(A))` gave 1 for every size, and
+  `transpose(L) \ one(A)` failed when it ran. A matrix that is not square raises
+  Julia's `DimensionMismatch`, and `one` of a vector is refused when the source
+  is emitted.
+- `cpp_source` translates `Matrix{T}(I, m, n)`, `Matrix(I, m, n)` and their
+  forms with a tuple of sizes, as `jax_source` does.
 
 ## 0.2.267
 
