@@ -77,6 +77,27 @@ end
     total = sum(abs2, flat)
 end
 
+# One row of a dotted call repeated over the rows of a matrix, in the spellings
+# a model can use for it: beside the matrix, inside nested broadcasts, under a
+# name, and as a reshape of the input itself.
+@kernel repeated_row(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    a = z .- reshape(exp.(q), 1, :)
+    b = log1p.(z .* z .+ 2.0 .* abs2.(reshape(q .* q, 1, :)))
+    r = reshape(sin.(q), 1, :)
+    c = 0.5 .* (z .+ r)
+    d = z .+ reshape(q, 1, :)
+    total = sum(abs2, a) + sum(b) + sum(abs2, c) + sum(abs2, d)
+end
+
+@kernel row_products(q::Vector{Float64}, z::Matrix{Float64}, A::Matrix{Float64}) = begin
+    a = z * reshape(cos.(q), 1, :)
+    r = reshape(exp.(q), 1, :)
+    b = z * r
+    c = A * reshape(q .* q, :, 1)
+    d = z * transpose(sin.(q))
+    total = sum(abs2, a) + sum(abs2, b) + sum(abs2, c) + sum(abs2, d)
+end
+
 const backend = AutoEnzyme(mode = Enzyme.Reverse)
 const audit = (; type_stability = :error, type_stability_level = :all)
 
@@ -162,6 +183,66 @@ end
           [(q, x[1:2], 2), (x, q[1:3], 3), (Float64[], q, 4), (repeat(x, 20), q, 4)])
     check(flatten, (:q, :rows),
           [(q, ids), (-q, changed), (x, [Int[], Int[]]), (q, repeat(ids, 8))])
+end
+
+calls(x, f) = x isa Expr ?
+    Int(Meta.isexpr(x, :call) && first(x.args) == GlobalRef(ReactiveKernels, f)) +
+    sum(y -> calls(y, f), x.args; init = 0) : 0
+
+@testset "a reshaped vector beside a matrix and in a product" begin
+    q = [0.61, -0.23, 1.2, 2.4]
+    x = collect(0.3:0.1:0.8)
+    z = [0.3 -0.2 1.1 0.4; 0.7 0.5 -0.6 0.9; -1.0 0.2 0.1 0.8]
+    check(repeated_row, (:q, :z),
+          [(q, z), (-q, z[1:1, :]), (q[1:1], z[:, 1:1]), (q, zeros(0, 4)),
+           (repeat(x, 20), repeat(z, 10, 30))])
+    k = prepare_nonallocating(repeated_row, q, z; have = (:q, :z), want = :total)
+    @test calls(code_expr(k), :_matrix_reader) == 4
+    @test calls(code_expr(k), :_array_header!) == 0
+    # The dimensions of the broadcast are still checked, and an earlier result
+    # can be the next input.
+    @test_throws DimensionMismatch k(q, z[:, 1:3])
+    m = prepare_nonallocating(repeated_row, q, z; have = (:q, :z), want = :a)
+    first_result = m(q, z)
+    saved = copy(first_result)
+    @test m(q, first_result) == saved .- transpose(exp.(q))
+
+    # Enzyme without this repair copies the constant matrix of a product on
+    # every reverse call.
+    column = z[:, 1:1]
+    have = (:q, :z, :A)
+    p = prepare_nonallocating(row_products, q, column, z; have, want = :total)
+    @test calls(code_expr(p), :_matrix_reader) == 3
+    @test calls(code_expr(p), :_array_header!) == 0
+    @test_throws DimensionMismatch p(q, z, z)
+    if isdefined(Enzyme, :has_dogfood_repair) &&
+            Enzyme.has_dogfood_repair(:constant_shared_callees)
+        check(row_products, have,
+              [(q, column, z), (-q, z[1:1, 1:1], z[1:2, :]), (q[1:1], column, column),
+               (q, zeros(0, 1), zeros(0, 4)), (repeat(x, 20), repeat(column, 10), repeat(z, 10, 30))])
+    else
+        @test_skip "warm product gradients without a copy of the constant matrix"
+    end
+end
+
+struct CountedShift end
+(::CountedShift)(v) = v + 1.0
+const whole_arrays = Ref(0)
+Base.Broadcast.broadcasted(f::CountedShift, m::Matrix) =
+    (whole_arrays[] += 1; Base.Broadcast.broadcasted(identity, m .+ 1.0))
+const shift = CountedShift()
+
+@kernel dispatched(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    a = z .+ shift.(reshape(exp.(q), 1, :))
+end
+
+@testset "a function with its own broadcast still receives the matrix" begin
+    q, z = [0.61, -0.23], ones(3, 2)
+    k = prepare_nonallocating(dispatched, q, z; have = (:q, :z), want = :a)
+    @test calls(code_expr(k), :_matrix_reader) == 0
+    whole_arrays[] = 0
+    @test k(q, z) ≈ z .+ transpose(exp.(q)) .+ 1.0
+    @test whole_arrays[] == 1
 end
 
 const RK = ReactiveKernels
