@@ -121,8 +121,9 @@ error, as for `rk_try_qr`.
 
 ## Targets without these calls
 
-`js_source`, `flatppl_source` and the C++ exception runtime do not translate
-the calls above.
+`js_source` and the C++ exception runtime do not translate the calls above.
+`flatppl_source` translates `rk_try_cholesky_lower` and
+`rk_try_triangular_solve` only.
 
 ## Identity matrices
 
