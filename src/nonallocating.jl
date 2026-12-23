@@ -4176,11 +4176,12 @@ end
 # state, keeps neither state.
 function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{Any},
                                  types::Dict{Symbol,Any}, ops::Vector{Any},
-                                 holders::Set{Int}, ex)
+                                 holders::Set{Int}, ex,
+                                 exits::Vector{Dict{Symbol,Set{Any}}} = Dict{Symbol,Set{Any}}[])
     ex isa Expr || return origins
     ops_length = length(ops)
     if ex.head === :block
-        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops, holders, st), ex.args)
+        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops, holders, st, exits), ex.args)
     elseif ex.head === :local && length(ex.args) == 1 && Meta.isexpr(ex.args[1], :(=), 2)
         _nonalloc_loop_origins!(origins, escaped, types, ops, holders, ex.args[1])
     elseif ex.head === :local
@@ -4206,15 +4207,22 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
             for name in lhs.args
                 name isa Symbol ? (origins[name] = copy(reached)) : union!(escaped, reached)
             end
-        else
+        elseif !_nonalloc_number_store(origins, ops, lhs)
             # `x[i] = v` and anything else that writes into a value.
             union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
         end
-    elseif ex.head === :if
+    elseif ex.head === :&& || ex.head === :||
+        # `a && b` as a statement is `if a; b; end`.
+        arms = ex.head === :&& ? (ex.args[2],) : (nothing, ex.args[2])
+        _nonalloc_loop_origins!(origins, escaped, types, ops, holders,
+                                Expr(:if, ex.args[1], arms...), exits)
+    elseif ex.head === :if || ex.head === :elseif
+        (_nonalloc_has_store(ex.args[1]) || _nonalloc_program_retains(types, ops, ex.args[1])) &&
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex.args[1]))
         arms = Dict{Symbol,Set{Any}}[]
         for arm in ex.args[2:end]
             inner = Dict(k => copy(v) for (k, v) in origins)
-            _nonalloc_loop_origins!(inner, escaped, types, ops, holders, arm)
+            _nonalloc_loop_origins!(inner, escaped, types, ops, holders, arm, exits)
             push!(arms, inner)
         end
         length(arms) == 1 && push!(arms, origins)
@@ -4222,9 +4230,33 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
             origins[name] = union(get(arms[1], name, Set{Any}(Any[:carried])),
                                   get(arms[2], name, Set{Any}(Any[:carried])))
         end
-    elseif ex.head === :for && _nonalloc_number_stores(origins, ops, ex)
-        # A comprehension's loops write numbers into its own array, which
-        # keeps no storage they read.
+    elseif ex.head in (:+=, :-=, :*=, :/=) && length(ex.args) == 2
+        # `s += v` is `s = s + v`.
+        f = Symbol(chop(String(ex.head)))
+        _nonalloc_loop_origins!(origins, escaped, types, ops, holders,
+                                Expr(:(=), ex.args[1], Expr(:call, f, ex.args...)))
+    elseif ex.head === :for && length(ex.args) == 2
+        # The loop of a helper or a comprehension. A name leaves it with the
+        # value it entered with, or with the one it has at the end of any pass
+        # or at a jump (`exits`), and the next pass reads the same: follow the
+        # passes until no name gains a buffer.
+        pass, grew = Expr(:block, ex.args...), true
+        while grew
+            grew = false
+            inner = Dict(k => copy(v) for (k, v) in origins)
+            left = Dict{Symbol,Set{Any}}[inner]
+            _nonalloc_loop_origins!(inner, escaped, types, ops, holders, pass, left)
+            for ends in left, (name, reached) in ends
+                known = get!(Set{Any}, origins, name)
+                issubset(reached, known) && continue
+                union!(known, reached)
+                grew = true
+            end
+        end
+    elseif ex.head === :break || ex.head === :continue
+        push!(exits, Dict(k => copy(v) for (k, v) in origins))
+    elseif _body_stores_entry(ex) && ex.head === :call
+        # A list of kept values holds copies of its entries (`_store_entry`).
     elseif _nonalloc_program_call(ex)
         _nonalloc_program_retains(types, ops, ex) &&
             union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
@@ -4234,21 +4266,12 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
     origins
 end
 
-# Whether `ex`, a loop inside a loop's body, is one that a comprehension there
-# retained (`_decompose_comprehension`): its stores all go into the array of
-# numbers that the comprehension's step made. What such a loop calls keeps no
-# argument, and its locals are not read after the statement. A body authored
-# with a loop of its own as a statement does not take the loop rule
-# (`_nonalloc_loop_supported`); a loop inside a statement's value, such as a
-# generator's `sum`, is part of that statement here.
-function _nonalloc_number_stores(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, ex)
-    ex isa Expr || return true
-    if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && Meta.isexpr(ex.args[1], :ref)
-        reached = _symbol_get(origins, first(ex.args[1].args), ())
-        !isempty(reached) && all(j -> j isa Int && _unresized(ops[j]) isa _CollectStep, reached) ||
-            return false
-    end
-    all(arg -> _nonalloc_number_stores(origins, ops, arg), ex.args)
+# Whether `target` is an entry of an array that a comprehension's step made
+# (`_CollectStep`): a number goes in there, which keeps no storage.
+function _nonalloc_number_store(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, target)
+    Meta.isexpr(target, :ref) || return false
+    reached = _symbol_get(origins, first(target.args), ())
+    !isempty(reached) && all(j -> j isa Int && _unresized(ops[j]) isa _CollectStep, reached)
 end
 
 _nonalloc_program_call(ex) =
