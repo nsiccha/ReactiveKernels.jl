@@ -23,6 +23,7 @@ phi(x) = x == 0 ? one(x) : -expm1(-x) / x
 end
 
 L = [0.3 0.0 0.0; 0.05 0.2 0.0; 0.1 0.0 0.4]
+times = collect(0.0:0.5:24.0)
 source = wgsl_source(population, 1, log.([5.0, 30.0, 1.1]), L, 100.0, times, 100;
                      want = :bands, shared = (:dose, :times, :n))
 source isa WGSLSource
@@ -32,7 +33,7 @@ source isa WGSLSource
 
 For 1,000 draws of 100 subjects at 481 times, this took 160 ms on an NVIDIA RTX 5060 Ti, from the inputs in JavaScript to the results in JavaScript. The same kernel as WebAssembly took 490 ms with four workers. The largest relative difference between the two was 1.2e-5.
 
-A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 75 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time.
+A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 25 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time.
 
 [Random draws](random.md) are those of Julia for the same key, rounded to 32 bits: `random_uniform`, `random_normal`, `random_gamma`, `random_index`, `random_bool` and the functions that draw several. A key that `random_fold` gives has 64 bits. It can be the key of a draw or of another `random_fold`, be chosen by a branch, or be kept by a loop, but it cannot be a result or an entry of an array.
 

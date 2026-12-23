@@ -126,6 +126,13 @@ end
     rows = stack(x .* k for k in 1:3)
     singles = stack(sum(product[:, j]) for j in 1:3)
 end
+# Records in the order of one of their fields, which stand in an array per field.
+@kernel by_time(dose::Vector{Float64}, time::Vector{Float64}) = begin
+    given = [(; dose = dose[i], time = time[i], number = i) for i in eachindex(dose)]
+    ordered = sort(given; by = d -> d.time)
+    doses = [d.dose for d in ordered]
+    numbers = [d.number for d in ordered]
+end
 # The author's own function of that name, and columns of different sizes or types.
 module OwnStack
     using ReactiveKernels
@@ -159,6 +166,11 @@ end
     @test all(bound[T] >= needed[T] > 0 for T in (Float64,))
     held = prepare_nonallocating(p)
     @test all(isapprox.(collect.(Tuple(held(given...))), collect.(prepare(summary; want)(given...))))
+    bytes_of(held, given)
+    @test bytes_of(held, given) == 0
+    given, want = ([10.0, 20.0, 30.0, 40.0, 50.0], [3.0, 1.0, 3.0, 0.0, 1.0]), (:doses, :numbers)
+    held = prepare_nonallocating(method(:by_time, by_time, given, want))
+    @test Tuple(held(given...)) == ([40.0, 20.0, 50.0, 10.0, 30.0], [4, 2, 5, 1, 3])
     bytes_of(held, given)
     @test bytes_of(held, given) == 0
     held = prepare_nonallocating(method(:nothing_stacked, nothing_stacked, (2,), (:y,)))
