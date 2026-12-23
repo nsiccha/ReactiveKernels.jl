@@ -128,6 +128,7 @@ struct _CollectEntriesStep{E,N} end
 @inline (::_CollectEntriesStep{E,N})(args::Vararg{Any,M}) where {E,N,M} =
     Array{E,N}(undef, _fill_update_dims(Val(N), args)...)
 _nonalloc_fresh_step(::_CollectEntriesStep) = true
+_body_step_operands(::_CollectEntriesStep{E,N}, operands) where {E,N} = N
 
 _collect_entries(::Type{E}, ::Val{N}, sizes::Vararg{Integer,N}) where {E,N} =
     _CollectEntriesStep{E,N}()(sizes...)
