@@ -400,6 +400,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_field_ownership.jl",
     "test_cpp_broadcast.jl",
     "test_cpp_matrix_broadcast.jl",
+    "test_cpp_cubes.jl",
     "test_cpp_slice_writes.jl",
     "test_cpp_bool_operators.jl",
     "test_cpp_authored_errors.jl",

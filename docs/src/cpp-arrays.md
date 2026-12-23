@@ -15,9 +15,12 @@ From 0.1.544, indexing a vector or matrix with colons and unit ranges
 (`a[:, j]`, `a[i, :]`, `a[2:end, 1:j]`, `a[:]`, `v[i:j]`) gives a fresh array
 holding a copy of the selected elements, as Julia's `getindex` does: a vector
 when one axis is kept, a matrix when two are. Writing it leaves the source
-unchanged. [Arrays with three axes](cpp-cubes.md) have a page. Every index is checked before anything is read: an integer index
+unchanged. Every index is checked before anything is read: an integer index
 must lie in its axis even when the kept axis is empty, and an empty range may
 lie anywhere, so `v[5:4]` is empty and `v[0:1]` is a `BoundsError` (status 3).
+
+[Arrays with three axes](cpp-cubes.md) are read, written and broadcast by the same
+rules.
 
 Trailing axes have extent one, as in Julia: `v[:, j]` copies the vector when
 `j == 1`, and `v[i, j]` reads its `i`th element. A later scalar index other
