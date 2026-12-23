@@ -124,6 +124,25 @@ end
 # `E`, with Julia's InexactError where one has no value there.
 @_record_source _cpp_converted_vector(x, E) = [E(x[i]) for i in 1:length(x)]
 @_record_source _cpp_converted_matrix(A, E) = [E(A[i, j]) for i in 1:size(A, 1), j in 1:size(A, 2)]
+# `Matrix{E}(I, m, n)`: `scale` converted to `E` on the diagonal of zeros.
+@_record_source function _cpp_diagonal_filled(E, m, n, scale)
+    out = zeros(E, m, n)
+    value = E(scale)
+    for i in 1:min(m, n)
+        out[i, i] = value
+    end
+    return out
+end
+# `one(A)` of a matrix: the identity of its size, where it is square.
+@_record_source function _cpp_identity_like(A, E)
+    n = size(A, 1)
+    n == size(A, 2) || throw(DimensionMismatch(_NO_IDENTITY_MATRIX))
+    out = zeros(E, n, n)
+    for i in 1:n
+        out[i, i] = one(E)
+    end
+    return out
+end
 # `clamp(x, lo, hi)` in Base's order of tests, so a NaN `x` stays NaN and
 # bounds out of order give `hi` before `lo`. `T` is the operands' promoted
 # type; only the chosen operand is converted, and it receives the cotangent.
@@ -420,6 +439,8 @@ function _cpp_base_call(ctx, f, args)
         return decided === nothing ? _CppValue("(!" * same.code * ")", Bool) : _cpp_static_bool(!decided)
     elseif f isa Type && f <: Array && !isempty(args) && args[1] isa UndefInitializer
         return _cpp_undef_array(ctx, f, args[2:end])
+    elseif f isa Type && f <: Array && !isempty(args) && args[1] isa LinearAlgebra.UniformScaling
+        return _cpp_scaled_identity(ctx, f, args[1], args[2:end])
     elseif f === similar && !isempty(args) && _cpp_indexed(args[1])
         return _cpp_similar(ctx, args)
     end
@@ -1109,6 +1130,30 @@ function _cpp_undef_array(ctx, A, dims)
         " extents, got ", rank)
     rank in (1, 2) || _cpp_error(ctx, "an array of ", rank, " dimensions is not translated yet")
     _cpp_call(ctx, zeros, Any[E, dims...])
+end
+
+# `Matrix{E}(I, m, n)`, `Matrix(2I, size(A))`: the scaling's factor on the
+# diagonal of a fresh matrix of zeros (`_cpp_diagonal_filled`).
+function _cpp_scaled_identity(ctx, A, J, dims)
+    E = _identity_array_eltype(A, J)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", A, "` of a ", typeof(J), " is not translated yet; ",
+        "a matrix of numbers is")
+    if length(dims) == 1 && dims[1] isa _CppValue && dims[1].T <: Tuple
+        shape = _cpp_held_record(ctx, dims[1])
+        dims = Any[_cpp_call(ctx, getindex, Any[shape, _cpp_literal(ctx, k)]) for k in 1:fieldcount(shape.T)]
+    end
+    length(dims) == 2 || _cpp_error(ctx, "`", A, "` of a ", typeof(J), " takes two extents, got ", length(dims))
+    _cpp_call(ctx, _cpp_diagonal_filled, Any[E, dims..., _cpp_literal(ctx, J.λ)])
+end
+# `one(A)` of a matrix (`_cpp_identity_like`), as the triangle Julia returns
+# for a triangular `A`.
+function _cpp_identity_of(ctx, A)
+    E = eltype(A.T)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "one of a ", A.T, " is not translated yet; ",
+        "one of a matrix of numbers is")
+    identity = _cpp_call(ctx, _cpp_identity_like, Any[_cpp_matrix_operand!(ctx, A), E])
+    A.T <: LowerTriangular ? _cpp_call(ctx, LowerTriangular, Any[identity]) :
+    A.T <: UpperTriangular ? _cpp_call(ctx, UpperTriangular, Any[identity]) : identity
 end
 
 # `similar(A)`, `similar(A, T)`, `similar(A, dims...)` and

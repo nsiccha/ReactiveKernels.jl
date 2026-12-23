@@ -88,6 +88,8 @@ prepare(caller)(3.0)
 reads is not computed. The record of `p = pair(x)` holds all of them. A caller
 that needs a plain tuple declares it, `p::Tuple{Float64,Float64} = pair(x)`.
 
+To extend or change an existing kernel, [merge it with another one](merging.md).
+
 ## Helpers supplied at runtime
 
 When a provider gives you a function definition as a Julia expression, pass

@@ -88,7 +88,9 @@ name the exception Julia 1.10 raises natively:
   factor solves in place: `transpose(L) \ (L \ b)` solves with
   `L * transpose(L)` without copying `L`. A right-hand side with other rows
   is status 1 (`DimensionMismatch`), a zero on the diagonal status 4
-  (`LAPACKException`). The solution has the element type Julia promotes to,
+  (`LAPACKException`). `b` may be an
+  [identity matrix](dense-linear-algebra.md#Identity-matrices). The solution
+  has the element type Julia promotes to,
   `Float64` or `Float32`.
 - `rk_try_cholesky_lower(A)` and `rk_try_triangular_solve(L, b)`, whose
   [failure is a value](dense-linear-algebra.md) and sets no status.
