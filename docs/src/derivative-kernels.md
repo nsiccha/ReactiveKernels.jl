@@ -92,6 +92,8 @@ Each target differentiates with its own automatic differentiation:
 
 A refusal names the constructor and what is missing. C++ has Enzyme's reverse entry of one scalar result, and no entry yet for forward mode or for the cotangent of an array. A `derivative_rule` without a forward branch has no forward derivative on any target, so a pushforward or Jacobian of a kernel that calls one raises the backend's own error.
 
+JAX takes no gradient or pullback through a loop whose number of passes is data. Loop over the length of an array and branch on `k <= n` in the body, or use the pushforward. The number of passes may be the length of an array.
+
 ## Functions that bring their own slope
 
 A sub-kernel can call a function whose derivative its author supplies, such as a tabulated potential or an external solver. State the value and the slope in one [derivative graph](manual-derivative-rules.md) and call the rule built from it. Each backend then uses the supplied slope and does not differentiate the function.

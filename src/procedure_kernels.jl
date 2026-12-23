@@ -53,6 +53,73 @@ function _procedure_binding(c::Procedures.External, externals)
     externals[c.name]
 end
 
+# A mapped call as the loop it stands for: every slice is read, the callee is
+# called on it, and its results are stored. A kernel's generators take a loop
+# with a kernel in it, and know no function that maps another one. A callee that
+# returns a tuple as one value stays a mapped function, which is native Julia only.
+@traceable _column_count(x) = size(x, 2)
+@traceable _page_count(x) = size(x, 3)
+@traceable _volume_count(x) = size(x, 4)
+const _SLICE_COUNTS = map(f -> Procedures.FunctionCallee(nameof(f), f), (length, _column_count, _page_count, _volume_count))
+@traceable _numbers_like(r, n) = fill(zero(r), n)
+@traceable _columns_like(r, n) = zeros(eltype(r), length(r), n)
+@traceable _pages_like(r, n) = zeros(eltype(r), size(r, 1), size(r, 2), n)
+@traceable _volumes_like(r, n) = zeros(eltype(r), size(r, 1), size(r, 2), size(r, 3), n)
+const _STACKS_LIKE = map(f -> Procedures.FunctionCallee(nameof(f), f), (_numbers_like, _columns_like, _pages_like, _volumes_like))
+const _SAME_COUNT = Procedures.FunctionCallee(:same_count, ==)
+
+function _with_mapped_loops(p::Procedures.Procedure)
+    types = Dict{Symbol,Type}(v.name => v.type for v in p.variables)
+    function fresh(base, @nospecialize(T))
+        name = Symbol(base)
+        while haskey(types, name)
+            name = Symbol(name, :_)
+        end
+        types[name] = T
+        name
+    end
+    lowered(block::Procedures.Block) = Procedures.Block(reduce(vcat, map(lowered, block); init = Procedures.Step[]))
+    lowered(s::Procedures.Step) = Procedures.Step[Procedures.with_blocks(s, map(lowered, Procedures.blocks(s))...)]
+    function lowered(s::Procedures.Call)
+        s.callee isa Procedures.Mapped || return Procedures.Step[s]
+        flags, stacked = s.callee.mapped, [types[n] for n in s.outputs]
+        any(T -> T <: Tuple, stacked) && return Procedures.Step[s]
+        steps, mapped = Procedures.Step[], [n for (n, m) in zip(s.inputs, flags) if m]
+        counts = [fresh(string(n, "_slices"), Int) for n in mapped]
+        for (c, n) in zip(counts, mapped)
+            push!(steps, Procedures.Call(c, _SLICE_COUNTS[ndims(types[n])], n))
+        end
+        for c in counts[2:end]
+            same = fresh("same_slices", Bool)
+            push!(steps, Procedures.Call(same, _SAME_COUNT, (counts[1], c)), Procedures.Check(same, Procedures.MAPPED_LENGTHS))
+        end
+        count, some, position = counts[1], fresh("some_slices", Bool), fresh("slice", Int)
+        push!(steps, Procedures.Positive(some, count), Procedures.Check(some, Procedures.MAPPED_EMPTY))
+        given = [m ? fresh(string(n, "_slice"), Procedures._slice_type(types[n])) : n for (n, m) in zip(s.inputs, flags)]
+        results = [fresh(string(n, "_result"), Procedures._slice_type(T)) for (n, T) in zip(s.outputs, stacked)]
+        all_results = [fresh(string(n, "_all"), T) for (n, T) in zip(s.outputs, stacked)]
+        pass = Procedures.Step[[Procedures.ReadSlice(g, n, position; dimension = ndims(types[n])) for (g, n, m) in zip(given, s.inputs, flags) if m];
+            lowered(Procedures.Call(results, s.callee.callee, given))]
+        stores = [Procedures.ReplaceSlice(all, all, position, r; dimension = ndims(T), in_place = true)
+            for (all, r, T) in zip(all_results, results, stacked)]
+        # Results that are arrays have the sizes of the first slice's, which runs
+        # ahead of the loop: a target whose shapes are fixed knows them by then.
+        ahead = any(T -> ndims(T) > 1, stacked)
+        if ahead
+            push!(steps, Procedures.Literal(position, 1))
+            append!(steps, pass)
+        else
+            append!(steps, [Procedures.Literal(r, zero(types[r])) for r in results])
+        end
+        append!(steps, [Procedures.Call(all, _STACKS_LIKE[ndims(T)], (r, count)) for (all, r, T) in zip(all_results, results, stacked)])
+        ahead && append!(steps, stores)
+        [steps; Procedures.Repeat(count, [pass; stores]; index = position, first = ahead ? 2 : 1); Procedures.Assign(s.outputs, all_results)]
+    end
+    any(c -> c isa Procedures.Mapped, Procedures.callees(p)) || return p
+    body = lowered(p.body)
+    Procedures.Procedure(p.name; inputs = [n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
+end
+
 """
     KernelSpec(procedure::Procedures.Procedure; externals = (;))
 
@@ -62,11 +129,12 @@ several. The steps become one statement of ordinary array code, so every
 generator that takes a kernel takes the method. Building it evaluates no
 Julia code.
 
-A [`KernelCallee`](@ref) is a child kernel of that statement. An open call
-takes a `KernelSpec` or a function from `externals`, keyed by its name. A
-function is native Julia only, and so is a mapped call for now.
+A [`KernelCallee`](@ref) is a child kernel of that statement, and a mapped
+one is called in a loop. An open call takes a `KernelSpec` or a function from
+`externals`, keyed by its name. A function is native Julia only.
 """
 function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple())
+    p = _with_mapped_loops(p)
     called = Procedures.callees(p)
     names = [Symbol(:callee_, k) for k in eachindex(called)]
     target = Procedures.JuliaTarget(k -> names[k], [names; :result])
