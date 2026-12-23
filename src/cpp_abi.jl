@@ -46,7 +46,7 @@ function _cpp_abi_layout(ctx, T, cname, label = cname; input = false)
 end
 function _cpp_abi_record(ctx, names, types, cname; input = false)
     fields = [n => _cpp_abi_layout(ctx, _cpp_abi_wire_type(T), cname * "_" * n, String(name); input)
-              for (n, name, T) in zip(_cpp_abi_fields(names), names, types)]
+              for (n, name, T) in _zip(_cpp_abi_fields(names), names, types)]
     _CppABI(Tuple{(layout.T for (_,layout) in fields)...}, cname, fields)
 end
 _cpp_abi_nested(layout) = layout.T <: AbstractArray && !isempty(layout.fields)
@@ -63,14 +63,14 @@ function _cpp_abi_pools(layout)
             name = isempty(pools) ? "values" : "values_$(length(pools) + 1)"
             push!(pools, name => node)
         end
-        foreach(f -> visit(last(f)), node.fields)
+        _each(f -> visit(last(f)), node.fields)
     end
     _cpp_abi_nested(layout) && visit(last(only(layout.fields)))
     pools
 end
 function _cpp_abi_declarations!(lines, layout, output)
     _cpp_abi_scalar(layout.T) && return
-    foreach(f -> _cpp_abi_declarations!(lines, last(f), output && !(layout.T <: AbstractArray)), layout.fields)
+    _each(f -> _cpp_abi_declarations!(lines, last(f), output && !(layout.T <: AbstractArray)), layout.fields)
     push!(lines, "typedef struct $(layout.cname) {")
     if _cpp_abi_span(layout)
         element = layout.T === String ? "uint8_t" : _cpp_abi_element(layout)
@@ -124,7 +124,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # A user port called `inputs` must not shadow the record pointer.
     union!(ctx.taken, ("rk_inputs", "rk_outputs", "rk_pending", "rk_result_value", "rk_spans",
                        "rk_workspace", _cpp_abi_body_name(name)))
-    for (v, T) in zip(p.have, input_types)
+    for (v, T) in _zip(p.have, input_types)
         refusal = _cpp_label_refusal(T)
         refusal === nothing || _cpp_error(ctx, "HAVE `", v.name, "`: ", refusal)
     end
@@ -132,7 +132,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     values = Dict{ValueId,Any}()
     names = String[]
     leaves = _CppGradientArgument[] # the record body's parameters
-    for (v, T, (field, layout)) in zip(p.have, input_types, inputs.fields)
+    for (v, T, (field, layout)) in _zip(p.have, input_types, inputs.fields)
         isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
         n = _cpp_name!(ctx, v.name)
         push!(names, n)
@@ -149,11 +149,11 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     legacy_output = length(outs) == 1 && (_cpp_abi_scalar(only(outs).T) ||
         (_stored_array(only(outs).T) && only(outs).T <: AbstractVector && _cpp_abi_scalar(eltype(only(outs).T))))
     wire_types = Any[_cpp_abi_wire_type(T) for T in input_types]
-    labels = Symbol[v.name for (v, T) in zip(p.have, input_types) if _cpp_label(T) || _cpp_label_column(T)]
+    labels = Symbol[v.name for (v, T) in _zip(p.have, input_types) if _cpp_label(T) || _cpp_label_column(T)]
     if all(_cpp_abi_legacy, wire_types) && legacy_output
         # Preserve the established scalar/vector ABI, using the same body.
         child = _cpp_subcontext(ctx)
-        entry_inputs = [_CppEntryInput(v.name, n, T) for (v, n, T) in zip(p.have, names, wire_types)]
+        entry_inputs = [_CppEntryInput(v.name, n, T) for (v, n, T) in _zip(p.have, names, wire_types)]
         for input in entry_inputs
             cname, T = input.cname, input.T
             T <: Vector || continue
@@ -454,7 +454,7 @@ end
 function _cpp_abi_walk_definition!(lines, layout, dest, source, n, id, pools)
     walk = "rk_walk_$id"
     cursors = [("rk_cursor_$(id)_$j", "$dest.$field") for (j, (field, _)) in enumerate(pools)]
-    for ((cursor, _), (_, child)) in zip(cursors, pools)
+    for ((cursor, _), (_, child)) in _zip(cursors, pools)
         push!(lines, "rk_cpp::abi_cursor<$(_cpp_abi_element(child))> $cursor;")
     end
     push!(lines, "auto $walk = [&](rk_cpp::abi_pass pass, const rk_cpp::abi_span* spans, size_t count) {",

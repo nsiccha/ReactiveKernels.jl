@@ -47,7 +47,7 @@ function _cpp_array_element(ctx, T)
     if _cpp_label(T)
         _cpp_array_element(ctx, _cpp_label_level(T))
     elseif _cpp_is_record(T)
-        foreach(S -> _cpp_array_element(ctx, S), _cpp_record_types(T))
+        _each(S -> _cpp_array_element(ctx, S), _cpp_record_types(T))
     elseif T <: Union{AbstractVector,AbstractMatrix}
         T <: AbstractMatrix && push!(ctx.features, :matrix)
         _cpp_array_element(ctx, eltype(T))

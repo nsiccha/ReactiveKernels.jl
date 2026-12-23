@@ -104,17 +104,17 @@ function _cpp_closure_assigned(body, params)
             end
             visit(ex.args[2], inner)
         elseif ex.head === :while
-            foreach(x -> visit(x, copy(bound)), ex.args)
+            _each(x -> visit(x, copy(bound)), ex.args)
         elseif ex.head === :generator
-            foreach(x -> visit(Meta.isexpr(x, :(=), 2) ? x.args[2] : x, copy(bound)), ex.args)
+            _each(x -> visit(Meta.isexpr(x, :(=), 2) ? x.args[2] : x, copy(bound)), ex.args)
         elseif ex.head in (:tuple, :parameters)
             # A named tuple's fields are spelled as assignments.
-            foreach(x -> visit(Meta.isexpr(x, (:(=), :kw), 2) ? x.args[2] : x, bound), ex.args)
+            _each(x -> visit(Meta.isexpr(x, (:(=), :kw), 2) ? x.args[2] : x, bound), ex.args)
         else
             if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=))
-                foreach(name -> name in bound || push!(names, name), _cpp_local_names(ex.args[1]))
+                _each(name -> name in bound || push!(names, name), _cpp_local_names(ex.args[1]))
             end
-            foreach(x -> visit(x, bound), ex.args)
+            _each(x -> visit(x, bound), ex.args)
         end
     end
     # Declarations hold for the whole body, wherever they are written.
@@ -131,13 +131,13 @@ _cpp_takes_storage(::_CppClosure) = true
 function _cpp_closure_call(ctx, f::_CppClosure, args)
     length(args) == length(f.params) || _cpp_error(ctx, "the function `", f, "` of ", length(f.params),
         " arguments is called with ", length(args))
-    for (name, T, value) in zip(f.params, f.param_types, args)
+    for (name, T, value) in _zip(f.params, f.param_types, args)
         T === nothing && continue
         S = _cpp_operand_type(value)
         S <: T || _cpp_error(ctx, "argument `", name, "` of the function `", f, "` must have type ", T, "; got ", S)
     end
-    locals = Dict{Symbol,Any}(zip(f.names, f.captures))
-    for (name, value) in zip(f.params, args)
+    locals = Dict{Symbol,Any}(_zip(f.names, f.captures))
+    for (name, value) in _zip(f.params, args)
         locals[name] = value
     end
     push!(ctx.stack, "(" * join(f.params, ", ") * ") -> …")

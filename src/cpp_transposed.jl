@@ -149,7 +149,7 @@ end
 function _cpp_matrix_at(ctx, x::_CppRowVector, indices)
     length(indices) == 1 && return _cpp_call(ctx, getindex, Any[x.vector; indices])
     i, j = indices[1], indices[2]
-    foreach(k -> _cpp_unit_index!(ctx, x, k), indices[3:end])
+    _each(k -> _cpp_unit_index!(ctx, x, k), indices[3:end])
     if i === Colon()
         if _cpp_is_slice_index(j)
             slice = _cpp_slice(ctx, x.vector, Any[j])

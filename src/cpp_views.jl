@@ -302,7 +302,7 @@ function _cpp_took_view!(ctx, codes, roots; copied, source = nothing, among = no
         parent = _cpp_mentioned(ctx, first(codes))
         _CppHeld(parent.storage, _CppTakenView[parent.taken; view], parent.names, view)
     end
-    foreach(code -> views.known[code] = held, codes)
+    _each(code -> views.known[code] = held, codes)
     _cpp_note_roots!(ctx, view)
     source === nothing || for x in source, name in _cpp_trace(ctx, x.code).names
         push!(get!(() -> _CppTakenView[], views.through, name), view)
@@ -357,7 +357,7 @@ end
 # storage that has ended, unless that was `kept`.
 function _cpp_rebound!(ctx, name, own; kept = false)
     views = ctx.ownership.views
-    foreach(view -> _cpp_cut!(views, view), get(views.through, name, ()))
+    _each(view -> _cpp_cut!(views, view), get(views.through, name, ()))
     filter!(entry -> !occursin(name, first(entry)), views.again)
     (kept || _cpp_is_portable(ctx)) && return nothing
     for view in get(views.roots, own, ())
@@ -554,7 +554,7 @@ end
 # Undoes what lowering a body since `entry` recorded, before it is lowered again.
 function _cpp_restore_views!(ctx, entry)
     views = ctx.ownership.views
-    foreach(view -> view.current = true, @view views.lost[entry.lost+1:end])
+    _each(view -> view.current = true, @view views.lost[entry.lost+1:end])
     for (view, source) in Iterators.reverse(@view views.cut[entry.cut+1:end])
         view.source = source
     end
@@ -612,7 +612,7 @@ function _cpp_reach(ctx, before)
         value isa _CppValue && value.T isa Type && _cpp_holds_array(value.T) && _cpp_lasting_name(name) || continue
         binding = get(views.bindings, value.code, nothing)
         held = haskey(before, binding) ? first(before[binding]) : _cpp_trace(ctx, value.code)
-        foreach(array -> push!(get!(() -> Symbol[], reach, array), name), held.storage)
+        _each(array -> push!(get!(() -> Symbol[], reach, array), name), held.storage)
     end
     reach
 end
@@ -654,7 +654,7 @@ function _cpp_repeated_once(lower, ctx, sequences = ())
     lowered, new = _cpp_lower_run(lower, ctx, _CppLoopViews(), true, _ -> nothing, true)
     lost = @view ctx.ownership.views.lost[mark.lost+1:end]
     new === false || _cpp_repeated_error(ctx, isempty(lost) ? ctx.ownership.views.reads : lost)
-    foreach(sequence -> _cpp_check_iterated(ctx, sequence, mark), sequences)
+    _each(sequence -> _cpp_check_iterated(ctx, sequence, mark), sequences)
     lowered
 end
 _cpp_repeated_error(ctx, views) = _cpp_is_portable(ctx) || any(view -> view isa _CppTakenView && view.copied, views) ?
@@ -807,7 +807,7 @@ function _cpp_function_views(ctx, params, values)
     roots = Set{String}()
     for value in values
         value isa _CppValue && _cpp_borrows(value) || continue
-        foreach(view -> view.copied && union!(roots, view.roots), _cpp_trace(ctx, value.code).taken)
+        _each(view -> view.copied && union!(roots, view.roots), _cpp_trace(ctx, value.code).taken)
     end
     copied = Set{String}(p.name for (storage, p) in views.parameters if storage in roots)
     (; writes = findall(in(views.written), names), copies = findall(in(copied), names))
@@ -833,6 +833,6 @@ function _cpp_note_called!(ctx, called, parameters, code)
         isempty(called.copies) || _cpp_took_view!(ctx, (code,),
             _cpp_view_roots(ctx, (parameters[i].code for i in called.copies)...); copied = true, among = held)
     end
-    foreach(i -> _cpp_wrote!(ctx, parameters[i].code), called.writes)
+    _each(i -> _cpp_wrote!(ctx, parameters[i].code), called.writes)
     nothing
 end

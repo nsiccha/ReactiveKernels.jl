@@ -1738,7 +1738,7 @@ function _cpp_string_product(ctx, args)
     texts = [v.literal isa String ? v.literal : nothing for v in values]
     all(v -> v.T === String && v.literal isa String, values) && return _cpp_literal(ctx, join(texts))
     if _cpp_is_portable(ctx)
-        for (value, text) in zip(values, texts)
+        for (value, text) in _zip(values, texts)
             text === nothing && !_cpp_is_local_name(ctx, value.code) &&
                 _cpp_line!(ctx, "static_cast<void>($(value.code));")
         end

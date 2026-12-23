@@ -580,7 +580,7 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     append!(signature, ((:captured, v.T, v.owned) for (_, v) in captured))
     append!(parameters, last.(captured))
     # The function takes the fields it reads one by one; a whole read takes all.
-    for (name, entry) in zip(arguments, signature)
+    for (name, entry) in _zip(arguments, signature)
         entry[2] === :constant && continue
         _cpp_take_fields!(ctx, locals[name], haskey(reads.fields, name) ? entry[5] : nothing)
     end
@@ -607,7 +607,7 @@ end
 function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature, sole, captured)
     sub = _cpp_helper_context(ctx; mod, captures)
     params = String["rk_cpp::context& rk_context"]
-    for (argument, entry, alone) in zip(arguments, signature, sole)
+    for (argument, entry, alone) in _zip(arguments, signature, sole)
         operand = locals[argument]
         entry[2] === :constant && continue
         binding = _cpp_name!(sub, argument)
@@ -615,11 +615,11 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
         _cpp_note_parameter!(sub, binding, operand.T; sole = alone, fields = entry[5])
         sub.locals[argument] = _CppValue(binding, operand.T, operand.owned)
         entry[4] && push!(sub.ownership.expiring, binding)
-        foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[5])
+        _each(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[5])
         entry[6] && push!(sub.ownership.dotted, binding)
     end
     bound = _cpp_captured_parameters!(sub, params, captured)
-    for (argument, entry) in zip(arguments, signature)
+    for (argument, entry) in _zip(arguments, signature)
         entry[2] === :constant || continue
         sub.locals[argument] = _cpp_is_nothing(locals[argument]) ? locals[argument] : _cpp_unlift(entry[3], bound)
     end
@@ -658,7 +658,7 @@ function _cpp_plan_function_call(ctx, p, args)
     signature = Any[]
     sole = Bool[]
     captured = Pair{Symbol,_CppValue}[]
-    for (v, a) in zip(p.have, args)
+    for (v, a) in _zip(p.have, args)
         if _cpp_unstored(a)
             push!(signature, (:constant, _cpp_lift(a, captured)))
             push!(sole, false)
@@ -674,7 +674,7 @@ function _cpp_plan_function_call(ctx, p, args)
     map!(c -> first(c) => _cpp_current(ctx, last(c)), captured, captured)
     all(c -> _cpp_parameter_type(ctx, last(c)) !== nothing, captured) || return nothing
     append!(signature, ((:captured, v.T, v.owned) for (_, v) in captured))
-    for (v, a, entry) in zip(p.have, args, signature)
+    for (v, a, entry) in _zip(p.have, args, signature)
         a isa _CppValue || continue
         _cpp_take_fields!(ctx, a, get(keys, canon_id(p.graph, v.id), nothing) === nothing ? nothing : entry[4])
     end
@@ -683,17 +683,17 @@ function _cpp_plan_function_call(ctx, p, args)
         sub = _cpp_helper_context(ctx)
         params = String["rk_cpp::context& rk_context"]
         values = Dict{ValueId,Any}()
-        for (v, a, entry, alone) in zip(p.have, args, signature, sole)
+        for (v, a, entry, alone) in _zip(p.have, args, signature, sole)
             a isa _CppValue || continue
             binding = _cpp_name!(sub, v.name)
             push!(params, _cpp_parameter_type(ctx, a) * " " * binding)
             _cpp_note_parameter!(sub, binding, a.T; sole = alone, fields = entry[4])
             entry[3] && push!(sub.ownership.expiring, binding)
-            foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[4])
+            _each(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[4])
             values[canon_id(p.graph, v.id)] = _CppValue(binding, a.T, a.owned)
         end
         bound = _cpp_captured_parameters!(sub, params, captured)
-        for (v, a, entry) in zip(p.have, args, signature)
+        for (v, a, entry) in _zip(p.have, args, signature)
             a isa _CppValue || (values[canon_id(p.graph, v.id)] = _cpp_unlift(entry[2], bound))
         end
         outs = _cpp_plan_body!(sub, p, values)
@@ -726,7 +726,7 @@ end
 # order first. The call stays an expression, so it stays lazy in a
 # conditional's arm.
 function _cpp_called(ctx, called, parameters)
-    foreach(p -> delete!(ctx.ownership.expiring, p.code), parameters)
+    _each(p -> delete!(ctx.ownership.expiring, p.code), parameters)
     _cpp_check_written_arguments(ctx, called, parameters)
     codes = String[p.code for p in parameters]
     effects = findall(_cpp_may_set_error, codes)
@@ -858,7 +858,7 @@ _cpp_held_fields(ctx, value::_CppValue, indices) =
 # every field when the reader reads it whole, `taken === nothing`).
 function _cpp_take_fields!(ctx, value, taken)
     taken === nothing && return _cpp_end_field_expiry!(ctx, value)
-    foreach(i -> delete!(ctx.ownership.expiring, _cpp_field_code(value.code, i)), taken)
+    _each(i -> delete!(ctx.ownership.expiring, _cpp_field_code(value.code, i)), taken)
     nothing
 end
 
@@ -979,7 +979,7 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             # Destructuring `(a, b) = x` assigns each name a field of `x`.
             if target isa Expr && target.head === :tuple && all(x -> x isa Symbol, target.args)
                 visit(ex.args[2], region, nested)
-                return foreach(x -> note!(x, :assign, region, nested), target.args)
+                return _each(x -> note!(x, :assign, region, nested), target.args)
             end
         end
         visit(ex, region, nested)
@@ -1002,15 +1002,15 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             nested |= !(ex.head in (:for, :while))
         end
         if ex.head === :block
-            foreach(x -> statement(x, region, nested), ex.args)
+            _each(x -> statement(x, region, nested), ex.args)
         elseif ex.head === :let
             header = ex.args[1]
             header isa Expr && header.head === :block ?
-                foreach(x -> statement(x, region, nested), header.args) : statement(header, region, nested)
-            foreach(x -> visit(x, region, nested), ex.args[2:end])
+                _each(x -> statement(x, region, nested), header.args) : statement(header, region, nested)
+            _each(x -> visit(x, region, nested), ex.args[2:end])
         elseif ex.head === :kw
             # A keyword's name is not a read of a local of that name.
-            foreach(x -> visit(x, region, nested), ex.args[2:end])
+            _each(x -> visit(x, region, nested), ex.args[2:end])
         elseif ex.head === :tuple
             # Nor is a named tuple's field name: `(positions = p,)` reads `p`.
             for x in ex.args
@@ -1020,7 +1020,7 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
         elseif ex.head === :ref && length(ex.args) >= 2 && ex.args[1] isa Symbol
             key = length(ex.args) == 2 && ex.args[2] isa Integer ? Int(ex.args[2]) : nothing
             note!(ex.args[1], :element, region, nested, key)
-            foreach(x -> visit(x, region, nested), ex.args[2:end])
+            _each(x -> visit(x, region, nested), ex.args[2:end])
         elseif ex.head === :. && length(ex.args) == 2 && ex.args[1] isa Symbol &&
                ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
             note!(ex.args[1], :element, region, nested, ex.args[2].value)
@@ -1031,7 +1031,7 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
                 x isa Symbol ? note!(x, :call, region, nested, (ex.args[1], j)) : visit(x, region, nested)
             end
         else
-            foreach(x -> visit(x, region, nested), ex.args)
+            _each(x -> visit(x, region, nested), ex.args)
         end
     end
     statement(body, nothing, false)
@@ -1120,11 +1120,11 @@ function _cpp_sole_elements(body, params)
     element(ex) = Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol
     entry(ex) = Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && element(ex.args[1])
     # The index expressions of an element or an entry, read in order.
-    indices(ex, region, nested) = foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+    indices(ex, region, nested) = _each(x -> visit(x, region, nested), @view ex.args[2:end])
     function statement(ex, region, nested)
         ex = _cpp_unwrapped(ex)
         if Meta.isexpr(ex, :local)
-            return foreach(x -> x isa Symbol || statement(x, region, nested), ex.args)
+            return _each(x -> x isa Symbol || statement(x, region, nested), ex.args)
         elseif Meta.isexpr(ex, :(=)) && !Meta.isexpr(ex.args[1], (:call, :where))
             target = ex.args[1]
             Meta.isexpr(target, :(::)) && (visit(target.args[2], region, nested); target = target.args[1])
@@ -1146,14 +1146,14 @@ function _cpp_sole_elements(body, params)
             nested |= !(head in (:for, :while))
         end
         if head === :block
-            foreach(x -> statement(x, region, nested), ex.args)
+            _each(x -> statement(x, region, nested), ex.args)
         elseif head === :let
             header = ex.args[1]
-            Meta.isexpr(header, :block) ? foreach(x -> statement(x, region, nested), header.args) :
+            Meta.isexpr(header, :block) ? _each(x -> statement(x, region, nested), header.args) :
                 statement(header, region, nested)
-            foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+            _each(x -> visit(x, region, nested), @view ex.args[2:end])
         elseif head === :kw
-            foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+            _each(x -> visit(x, region, nested), @view ex.args[2:end])
         elseif head === :tuple
             for x in ex.args
                 Meta.isexpr(x, :(=)) && x.args[1] isa Symbol ? visit(x.args[2], region, nested) :
@@ -1185,7 +1185,7 @@ function _cpp_sole_elements(body, params)
             note!(ex.args[1], :other, region)
             indices(ex, region, nested)
         else
-            foreach(x -> visit(x, region, nested), ex.args)
+            _each(x -> visit(x, region, nested), ex.args)
         end
     end
     statement(body, nothing, false)
@@ -1507,7 +1507,7 @@ function _cpp_local_names(body)
         if ex.head in (:(::), :(=))
             visit(ex.args[1])
         elseif ex.head === :tuple
-            foreach(visit, ex.args)
+            _each(visit, ex.args)
         end
     end
     visit(body)
@@ -1527,7 +1527,7 @@ function _cpp_shadow_locals!(ctx, body; keep = Set{Symbol}())
             delete!(ctx.pending, name)
         end
     end
-    foreach(x -> _cpp_shadow_locals!(ctx, x; keep), body.args)
+    _each(x -> _cpp_shadow_locals!(ctx, x; keep), body.args)
     nothing
 end
 function _cpp_local_declaration!(ctx, declaration)
@@ -1547,11 +1547,11 @@ function _cpp_collect_declarations!(ctx, body)
     body isa Expr || return
     body.head in _CPP_SCOPE_HEADS && return
     if body.head === :local
-        foreach(x -> _cpp_local_declaration!(ctx, x), body.args)
+        _each(x -> _cpp_local_declaration!(ctx, x), body.args)
     elseif body.head === :(=) && body.args[1] isa Expr && body.args[1].head === :(::)
         _cpp_local_declaration!(ctx, body.args[1])
     end
-    foreach(x -> _cpp_collect_declarations!(ctx, x), body.args)
+    _each(x -> _cpp_collect_declarations!(ctx, x), body.args)
     nothing
 end
 # The names a body assigns in its own scope, in source order. A conditional's
@@ -1565,7 +1565,7 @@ function _cpp_assigned_names!(names, ex)
     for target in targets, name in _cpp_local_names(target)
         name in names || push!(names, name)
     end
-    foreach(x -> _cpp_assigned_names!(names, x), _assignment_children(ex))
+    _each(x -> _cpp_assigned_names!(names, x), _assignment_children(ex))
     names
 end
 # Whether a statement arm always leaves its block by `return`, `break` or
@@ -1659,7 +1659,7 @@ const _CPP_SOME_PATHS = "is assigned on only some paths through a conditional an
 # its declaration's token before the conditional; the arms see them pending.
 function _cpp_branch_open!(ctx, arms)
     names = Symbol[]
-    foreach(arm -> _cpp_assigned_names!(names, arm), arms)
+    _each(arm -> _cpp_assigned_names!(names, arm), arms)
     slots = _CppBranchLocal[]
     for name in names
         haskey(ctx.locals, name) && continue
@@ -1667,7 +1667,7 @@ function _cpp_branch_open!(ctx, arms)
         push!(ctx.lines, _cpp_branch_token('d', slot))
         push!(slots, slot)
     end
-    foreach(slot -> ctx.pending[slot.name] = slot, slots)
+    _each(slot -> ctx.pending[slot.name] = slot, slots)
     slots
 end
 # Where an arm completes, each of the conditional's locals it assigned is stored
@@ -1790,8 +1790,8 @@ function _cpp_mark_unread(code::String)
     for m in eachmatch(r"(?<![A-Za-z0-9_])rk_[A-Za-z0-9_]*", code)
         reads[m.match] = get(reads, m.match, 0) + 1
     end
-    foreach(d -> reads[last(d)] -= 1, declarations)
-    foreach(m -> reads[m[1]] -= 1, eachmatch(_CPP_LOCAL_STORE, code))
+    _each(d -> reads[last(d)] -= 1, declarations)
+    _each(m -> reads[m[1]] -= 1, eachmatch(_CPP_LOCAL_STORE, code))
     out = IOBuffer(; sizehint = ncodeunits(code))
     i = 1
     for (m, name) in declarations
@@ -1952,7 +1952,7 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
     union!(ctx.growing, keys(grown))
     i = 1
     while i < length(statements)
-        foreach(p -> p[2] < i && delete!(ctx.growing, p[1]), grown)
+        _each(p -> p[2] < i && delete!(ctx.growing, p[1]), grown)
         if _cpp_first_positions!(ctx, statements[i], statements[i + 1])
             i += 2
             continue
@@ -1965,7 +1965,7 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
         completed === nothing || completed(ctx)
         return _CppValue("", Nothing)
     end
-    foreach(p -> p[2] < i && delete!(ctx.growing, p[1]), grown)
+    _each(p -> p[2] < i && delete!(ctx.growing, p[1]), grown)
     last = statements[i]
     if result && !(last isa Expr && last.head in (:return, :for, :while, :break, :continue))
         value = _cpp_result_expr(ctx, last)
@@ -2337,14 +2337,14 @@ function _cpp_expr(ctx, ex)
                 value = try
                     _cpp_expr(ctx, x.args[2])
                 finally
-                    foreach(e -> delete!(ctx.ownership.deferrable, e), marked)
+                    _each(e -> delete!(ctx.ownership.deferrable, e), marked)
                 end
                 _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
                 push!(args, value)
                 continue
             end
             if x isa Expr && x.head === :parameters
-                foreach(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
+                _each(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
                 continue
             elseif x isa Expr && x.head === :kw
                 push!(keywords, _cpp_keyword_argument(ctx, x))
@@ -3041,7 +3041,7 @@ function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
     # Only a package's function takes trailing arguments it may not read.
     any(a -> a isa _CppTrailing, args) && !_cpp_package_function(f) &&
-        foreach(a -> a isa _CppTrailing && _cpp_value(ctx, a), args)
+        _each(a -> a isa _CppTrailing && _cpp_value(ctx, a), args)
     if any(_cpp_labelled, args)
         labelled = _cpp_label_call(ctx, f, args)
         labelled === nothing || return labelled
@@ -3481,7 +3481,7 @@ function _cpp_named_tuple(ctx, F, args)
         "pass values of the field types")
     t = _cpp_held_record(ctx, t)
     values = Any[]
-    for (i, (S, T)) in enumerate(zip(fieldtypes(t.T), types))
+    for (i, (S, T)) in enumerate(_zip(fieldtypes(t.T), types))
         value = _cpp_call(ctx, getindex, Any[t, _cpp_literal(ctx, i)])
         S === T || (value = _cpp_call(ctx, T, Any[value]))
         push!(values, _cpp_value(ctx, value))
@@ -3602,7 +3602,7 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
     inputs === nothing && _cpp_error(ctx, "the call of `$f` passes ", length(args),
                                      " arguments to a source with formals ", join(names, ", "))
     length(source) >= 9 && !isempty(source[9]) && return _cpp_default_forward(ctx, f, source, args, kw)
-    locals = Dict{Symbol,Any}(zip(names, inputs))
+    locals = Dict{Symbol,Any}(_zip(names, inputs))
     arguments = collect(Symbol, names)
     # The `where` parameters the call binds, as `jax_source` reads them:
     # `exp(k * float(x))` of a `::Val{k}` argument reads the literal `k`.
@@ -3675,7 +3675,7 @@ function _cpp_lowered_call(ctx, f, args, argtypes, (names, body, mod, trailing))
         deferred = nothing
         if trailing !== nothing
             whole, rest = trailing
-            values = Any[arg for (name, arg) in zip(names, args) if name in rest]
+            values = Any[arg for (name, arg) in _zip(names, args) if name in rest]
             if !_cpp_is_portable(ctx) && any(v -> v isa _CppValue && _stored_array(v.T), values)
                 deferred = whole => _CppTrailing(Tuple(values))
             else
@@ -3684,7 +3684,7 @@ function _cpp_lowered_call(ctx, f, args, argtypes, (names, body, mod, trailing))
         end
         # An argument the code never reads, such as a Vararg method's trailing
         # `_...`, gets no local: -Wall reports an unread one.
-        read = Pair{Symbol,Any}[name => arg for (name, arg) in zip(names, args)
+        read = Pair{Symbol,Any}[name => arg for (name, arg) in _zip(names, args)
                                 if _kernel_mentions_any(body, Set([name]))]
         deferred === nothing || push!(read, deferred)
         result = _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(read), mod,
@@ -3760,7 +3760,7 @@ end
 # own body and defaults, so translate that call.
 function _cpp_default_forward(ctx, f, source, args, kw)
     names = collect(Symbol, source[1])
-    locals = Dict{Symbol,Any}(zip(names, args))
+    locals = Dict{Symbol,Any}(_zip(names, args))
     positional = Any[names...]
     body = Expr(:block)
     for declaration in source[9]
@@ -3849,10 +3849,10 @@ function _cpp_rule_region!(child, region::_RuleRegion, outputs, operands)
     length(names) == length(p.want) || _cpp_error(child,
         "a derivative region's output count differs from its source plan")
     body = _cpp_subcontext(child; locals = Dict{Symbol,Any}())
-    values = Dict(canon_id(p.graph, v.id) => a for (v, a) in zip(p.have, operands))
+    values = Dict(canon_id(p.graph, v.id) => a for (v, a) in _zip(p.have, operands))
     outs = _cpp_plan_body!(body, p, values)
     append!(child.lines, body.lines)
-    for (name, value) in zip(names, outs)
+    for (name, value) in _zip(names, outs)
         child.locals[name] = value
     end
     child
@@ -3876,7 +3876,7 @@ _cpp_takes_storage(f::Union{_KernelSplit,_KernelReduction}) = _cpp_takes_storage
 function _cpp_hold_pending!(ctx, f, args, positional)
     expiring = ctx.ownership.expiring
     marks = String[a.code for a in args if a isa _CppValue && a.code in expiring]
-    foreach(c -> delete!(expiring, c), marks)
+    _each(c -> delete!(expiring, c), marks)
     positional && !isempty(marks) || return nothing
     pending = (f, _cpp_argument_codes(args), marks)
     push!(ctx.ownership.pending, pending)
@@ -3897,7 +3897,7 @@ end
 function _cpp_end_pending!(ctx, pending)
     pending === nothing && return nothing
     filter!(p -> p !== pending, ctx.ownership.pending)
-    foreach(c -> delete!(ctx.ownership.expiring, c), pending[3])
+    _each(c -> delete!(ctx.ownership.expiring, c), pending[3])
     nothing
 end
 
@@ -3913,7 +3913,7 @@ end
 
 function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal}, args) where {Name,N,Inputs,Primal}
     names, steps, returned = Primal
-    locals = Dict{Symbol,Any}(zip(names, args))
+    locals = Dict{Symbol,Any}(_zip(names, args))
     order = ctx.ownership.views.count
     child = _cpp_subcontext(ctx; locals)
     _cpp_cut_steps!(child, steps, rule.primal_ops)
@@ -4020,7 +4020,7 @@ function _cpp_branch_recipe(ctx, scope, plan::Plan, recipe::Recipe, op::_KernelS
     captures = _jax_captures(op.f.call)
     stable = _cpp_stable_recipe(ctx, scope, plan, recipe, args, captures)
     stable === nothing || return stable
-    _cpp_lambda(ctx, source; locals = Dict{Symbol,Any}(zip(names, args)),
+    _cpp_lambda(ctx, source; locals = Dict{Symbol,Any}(_zip(names, args)),
                 mod = _kernel_endpoint_source_module(op), captures, arguments = names)
 end
 
@@ -4061,7 +4061,7 @@ function _cpp_stable_recipe(ctx, scope, plan::Plan, recipe::Recipe, args, captur
     reads = _rw_reads!(Dict{Symbol,Int}(), stable.expr)
     read = [get(reads, name, 0) > 0 for name in stable.names]
     names = stable.names[read]
-    _cpp_lambda(ctx, stable.expr; locals = Dict{Symbol,Any}(zip(names, stable.values[read])),
+    _cpp_lambda(ctx, stable.expr; locals = Dict{Symbol,Any}(_zip(names, stable.values[read])),
                 mod = stable.mod, captures, arguments = names)
 end
 
@@ -4078,7 +4078,7 @@ function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURC
     params, body, captures = _translation_op_body(f, source)
     mod = _kernel_endpoint_source_module(f)
     body = _stable_spliced_body(body, params, captures, mod)
-    _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
+    _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(_zip(params, args)),
                 mod, captures, arguments = params)
 end
 
@@ -4105,7 +4105,7 @@ function _cpp_written_recipe(ctx, recipe::Recipe, op, args)
         names = _recipe_source_names(recipe)
         length(names) == length(args) || _cpp_error(ctx,
             "a recipe source's names differ in number from its inputs")
-        return _cpp_lambda(ctx, recipe.source; locals = Dict{Symbol,Any}(zip(names, args)),
+        return _cpp_lambda(ctx, recipe.source; locals = Dict{Symbol,Any}(_zip(names, args)),
                            mod = _kernel_endpoint_source_module(op), captures = getfield(f, :captures),
                            arguments = names)
     end
@@ -4143,7 +4143,7 @@ end
 function _cpp_authored_check(ctx, check::_AuthoredCallCheck{Types}, args) where {Types}
     length(args) == length(Types.parameters) || _cpp_error(ctx,
         "authored call check argument count differs from its declaration")
-    for (each, value) in zip(_authored_argument_checks(check), args)
+    for (each, value) in _zip(_authored_argument_checks(check), args)
         _cpp_authored_check(ctx, each, Any[value])
     end
     nothing
@@ -4201,7 +4201,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         # (`_cpp_hold_pending!`).
         callee = op isa _KernelSourceOp ? op.f : op
         provisional = !_cpp_takes_storage(op) && _cpp_is_portable(ctx) && callee isa Function
-        _cpp_takes_storage(op) || provisional || foreach(a -> _cpp_end_expiry!(ctx, a), args)
+        _cpp_takes_storage(op) || provisional || _each(a -> _cpp_end_expiry!(ctx, a), args)
         marks = provisional ? _cpp_hold_pending!(ctx, callee, args, true) : nothing
         held = first_cell !== nothing && length(recipe.outputs) == 1 &&
             canon_id(plan.graph, only(recipe.outputs).id) in first_cell.values
@@ -4322,8 +4322,8 @@ end
 function _cpp_plan_reads(plan)
     reads = Dict{ValueId,Int}()
     read!(v) = (id = canon_id(plan.graph, v.id); reads[id] = get(reads, id, 0) + 1)
-    foreach(r -> foreach(read!, r.inputs), plan.recipes)
-    foreach(read!, plan.want)
+    _each(r -> _each(read!, r.inputs), plan.recipes)
+    _each(read!, plan.want)
     reads
 end
 # For each HAVE input of `plan`, the fields its recipes read, each once and
@@ -4335,7 +4335,7 @@ function _cpp_plan_field_keys(ctx, plan)
         p = _gathered_sum_plan(plan)
         keys = Dict{ValueId,Any}(canon_id(p.graph, v.id) => Any[] for v in p.have)
         whole!(id) = (haskey(keys, id) && (keys[id] = nothing); nothing)
-        foreach(v -> whole!(canon_id(p.graph, v.id)), p.want)
+        _each(v -> whole!(canon_id(p.graph, v.id)), p.want)
         for check in p.checks, a in check.args
             a isa Value && whole!(canon_id(p.graph, a.id))
         end
@@ -4421,7 +4421,7 @@ function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
     end
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
     order = ctx.ownership.views.count
-    values = Dict{ValueId,Any}(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
+    values = Dict{ValueId,Any}(canon_id(plan.graph, v.id) => a for (v, a) in _zip(plan.have, args))
     outs = _cpp_plan_body!(child, plan, values; first_cell)
     any(_cpp_is_bottom, outs) && return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
     if !_cpp_is_portable(ctx)
@@ -4869,7 +4869,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     end
     args = String[]
     values = Dict{ValueId,Any}()
-    for (v, T) in zip(p.have, input_types)
+    for (v, T) in _zip(p.have, input_types)
         isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
         _cpp_int128_port(ctx, T, v.name)
         n = _cpp_name!(ctx, v.name)

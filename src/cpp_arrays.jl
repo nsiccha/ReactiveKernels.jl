@@ -101,7 +101,7 @@ function _cpp_slice(ctx, array, indices)
     read = "rk_cpp::at($(array.code), " * join(source[1:min(ndims(array.T), end)], ", ") * ")"
     E === Bool && (read = "static_cast<bool>($read)")
     _cpp_store!(child, out, join(positions, ", "), read)
-    foreach(_ -> _cpp_line!(child, "}"), kept)
+    _each(_ -> _cpp_line!(child, "}"), kept)
     _cpp_line!(child, "return $out;")
     _cpp_built(ctx, child.lines, Array{E,length(kept)})
 end
@@ -205,7 +205,7 @@ function _cpp_slice_loops!(ctx, target, body)
     end
     append!(ctx.lines, "  " .* cell.lines)
     mark === nothing || push!(ctx.lines, "  " * _cpp_loop_release(mark))
-    foreach(_ -> _cpp_line!(ctx, "}"), kept)
+    _each(_ -> _cpp_line!(ctx, "}"), kept)
     nothing
 end
 # Store `value` (an entry, a number) at `index` of the target, converted.
@@ -232,7 +232,7 @@ function _cpp_slice_store!(ctx, array, indices, value; fresh::Bool)
     target = _cpp_slice_target!(ctx, array, indices)
     if !(value.T <: AbstractArray)
         # The indices are checked first, as in Julia; the slice's extents go unread.
-        foreach(n -> _cpp_line!(ctx, "static_cast<void>($n);"), target.counts)
+        _each(n -> _cpp_line!(ctx, "static_cast<void>($n);"), target.counts)
         _cpp_guard!(ctx, "true", 1, "std::invalid_argument(\"indexed assignment with a single value to " *
                     "possibly many locations is not supported; perhaps use broadcasting `.=` instead?\")")
         return value

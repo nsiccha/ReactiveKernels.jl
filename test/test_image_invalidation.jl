@@ -78,8 +78,8 @@ function count_drops(shapes)
     end
 end
 count_drops(shapes)
-# The code that prints JAX is compiled by the first text of a process, here. A
-# package that prints one in its own image would lose it when JSON or
+# The code that prints JAX and C++ is compiled by the first text of a process,
+# here. A package that prints one in its own image would lose it when JSON or
 # DataStructures loads later.
 struct LaterValue end
 @kernel guard_text(x::Vector{Float64}, group::Vector{Int64}, scale::Float64) = begin
@@ -96,10 +96,12 @@ struct LaterValue end
     total = sum(sums .^ 2) + maximum(centred)
 end
 RK.jax_source(guard_text; want = :total)
+RK.cpp_source(guard_text; want = :total)
+RK.cpp_source(guard_text; want = :total, runtime = :portable)
 count_drops([
-    "JAX, DataStructures zip" => :(Base.zip(a::LaterValue, b::LaterValue...) = a),
-    "JAX, JSON foreach" => :(Base.foreach(f, ::LaterValue) = nothing),
-    "JAX, JSON merge" => :(Base.merge(a::NamedTuple, ::LaterValue) = a),
+    "texts, DataStructures zip" => :(Base.zip(a::LaterValue, b::LaterValue...) = a),
+    "texts, JSON foreach" => :(Base.foreach(f, ::LaterValue) = nothing),
+    "texts, JSON merge" => :(Base.merge(a::NamedTuple, ::LaterValue) = a),
 ])
 """
 

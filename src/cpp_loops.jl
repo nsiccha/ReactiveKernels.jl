@@ -27,7 +27,7 @@ function _cpp_broadcast_arrays!(ctx, arrays, x::_CppValue)
     end
 end
 function _cpp_broadcast_arrays!(ctx, arrays, x::_CppBroadcast)
-    foreach(a -> _cpp_broadcast_arrays!(ctx, arrays, a), x.args)
+    _each(a -> _cpp_broadcast_arrays!(ctx, arrays, a), x.args)
 end
 # The rank and the runtime extent of axis `d` of an array operand. A lazily
 # transposed vector or matrix (`cpp_linalg.jl`) has its own.
@@ -129,7 +129,7 @@ end
 function _cpp_dotted_operands!(writable, names, syn, low)
     _cpp_is_broadcasted(syn) && low isa _CppBroadcast && length(syn.args) == length(low.args) + 2 || return false
     _cpp_mentions(syn.args[2], names) && return false
-    for (x, value) in zip(@view(syn.args[3:end]), low.args)
+    for (x, value) in _zip(@view(syn.args[3:end]), low.args)
         if x isa Symbol && x in names
             value isa _CppValue && value.T <: Vector || return false
             push!(writable, value.code)
@@ -182,7 +182,7 @@ function _cpp_broadcast_fill!(ctx, cells, out, position; in_range = false)
     (; cell, value) = cells
     # Julia visits the first axis fastest. Rank fixes this nest; every extent
     # stays a runtime value, including singleton and empty axes.
-    for (i, n) in Iterators.reverse(collect(zip(cells.indices, cells.lengths)))
+    for (i, n) in Iterators.reverse(collect(_zip(cells.indices, cells.lengths)))
         _cpp_line!(ctx, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     end
     mark = _cpp_loop_mark!(ctx, cell.lines, value.code)
@@ -193,7 +193,7 @@ function _cpp_broadcast_fill!(ctx, cells, out, position; in_range = false)
     # Older outputs precede this iteration's mark. Keep only this cell's
     # roots to avoid scanning all previous cells on every iteration.
     mark === nothing || push!(ctx.lines, _cpp_loop_release(mark, [held]))
-    foreach(_ -> _cpp_line!(ctx, "}"), cells.indices)
+    _each(_ -> _cpp_line!(ctx, "}"), cells.indices)
 end
 # `writable` holds operands whose storage the result may take
 # (`_cpp_dotted_writable`): a vector of the result's type and length.
@@ -340,7 +340,7 @@ function _cpp_plate_split(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     arg_types = Tuple(a isa Union{_CppValue,_CppTransposed} ? _cpp_operand_type(a) : Any for a in args)
     all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
     shared_types = Tuple(a isa _CppValue && _cpp_plate_shares(T, j in A) ? all_types[j] : nothing
-                         for (j, (a, T)) in enumerate(zip(args, arg_types)))
+                         for (j, (a, T)) in enumerate(_zip(args, arg_types)))
     get!(ctx.helpers.cache, (:plate_split, _CppSame(p), shared_types, all_types)) do
         _source_plate_split(p, shared_types; all_types,
             output_allowed = T -> T in _CPP_SCALAR_TYPES)
@@ -357,7 +357,7 @@ function _cpp_plate_inputs!(ctx, op::_AuthoredPlateOp{K,A}, args; split) where {
     first_cell = ("int64_t(1)", "int64_t(1)")
     values = Dict{ValueId,Any}(canon_id(p.graph, v.id) =>
             (j in A ? a : _cpp_broadcast_element(ctx, a, first_cell))
-        for (j, (v, a)) in enumerate(zip(p.have, args)) if canon_id(p.graph, v.id) in shared_ids)
+        for (j, (v, a)) in enumerate(_zip(p.have, args)) if canon_id(p.graph, v.id) in shared_ids)
     _cpp_plan_body!(ctx, split.shared, values)
     shared = Any[values[canon_id(p.graph, v.id)] for v in split.outputs]
     split.row, Any[args; shared]
@@ -445,7 +445,7 @@ function _cpp_generator_sum(ctx, generator, initial)
     setups = [setup for (_, _, setup, _, _) in loops]
     # An inner iterator's sequence can read an outer element.
     reads = (generator.args[1], condition, (iterator.args[2] for iterator in generator.args[2:end])...)
-    for ((index, sequence, setup, symbol, proof), values) in zip(loops, sequences)
+    for ((index, sequence, setup, symbol, proof), values) in _zip(loops, sequences)
         append!(child.lines, setup)
         proof === nothing || append!(child.lines, proof.lines)
         push!(heads, length(child.lines))
@@ -522,7 +522,7 @@ function _cpp_comprehension(ctx, generator, T)
     body = _cpp_subcontext(child)
     _cpp_shadow_locals!(body, generator.args[1])
     elements = String[]
-    for (iterator, sequence) in zip(iterators, sequences)
+    for (iterator, sequence) in _zip(iterators, sequences)
         element = _cpp_name!(ctx, iterator.args[1])
         push!(elements, element)
         delete!(body.declarations, iterator.args[1])
