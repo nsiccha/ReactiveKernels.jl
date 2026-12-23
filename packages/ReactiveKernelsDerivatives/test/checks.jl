@@ -76,27 +76,44 @@ else
     end
 end
 
-# The best of many runs: what else the machine does only adds time. What is
-# computed is added up, so that none of it can be left out.
+# What is computed is added up, so that none of it can be left out.
 used(value::Number) = value
 used(both) = first(both) + sum(last(Tuple(both)))
 const USED = Ref(0.0)
 @noinline function seconds(f::F, args::A) where {F,A}
-    USED[] += used(f(args...))
-    minimum(1:40) do _
-        (@elapsed for _ in 1:200
-            USED[] += used(f(args...))
-        end) / 200
-    end
+    (@elapsed for _ in 1:200
+        USED[] += used(f(args...))
+    end) / 200
+end
+# Timed in turn, as a busy machine runs slower for a while and then faster again.
+# The best of many runs counts: what else the machine does only adds time.
+function in_turn(fs, args)
+    foreach(f -> seconds(f, args), fs)
+    times = [seconds(f, args) for f in fs, _ in 1:200]
+    minimum(times; dims = 2)
 end
 @testset "3. a gradient takes at most five times as long as the density: $(d.name)" for d in D64
-    args = (d.q, d.data...)
-    density, slope = seconds(prepare(both(d)), args), seconds(PREPARED[(d.name, Float64)], args)
-    reference = seconds(REFERENCE[(d.name, Float64)], args)
+    fs = (prepare(both(d)), PREPARED[(d.name, Float64)], REFERENCE[(d.name, Float64)])
+    density, slope, reference = in_turn(fs, (d.q, d.data...))
     println("  ", rpad(d.name, 12), "density ", round(1e9density; digits = 1), " ns, gradient ",
         round(1e9slope; digits = 1), " ns (", round(slope / density; digits = 2), " times), Enzyme ",
         round(1e9reference; digits = 1), " ns")
     @test slope <= 5 * density
+end
+
+# The reverse moves signs and numbers out of sums and lets signs cancel.
+@kernel quadratic(q::Vector{Float64}, A::Matrix{Float64}) = begin
+    lp = -(q' * (A * q)) / 2 - sum(-q ./ 3) + sum(-(q .* 2.0) .* q)
+end
+@kernel signs(q::Vector{Float64}, A::Matrix{Float64}) = begin
+    w = .-q
+    lp = -sum(-w .* (-q)) - sum((w .- 1) .^ 2 ./ 2) - q[1] * sum(-(A * w) ./ q[2])
+end
+@testset "signs and numbers in front of sums" for kernel in (quadratic, signs)
+    q, A = [0.4, -0.7, 1.2], [2.0 0.3 0.1; 0.4 1.5 -0.2; 0.7 0.0 1.1]
+    value, slope = prepare(gradient_kernel(kernel; active = :q))(q, A)
+    reference, slopes = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, A)
+    @test abs(value - reference) <= 1e-14 && all(abs.(slope .- slopes) .<= 1e-14)
 end
 
 # The gradient in the form that runs on a GPU, called once.
