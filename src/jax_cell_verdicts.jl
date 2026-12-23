@@ -28,6 +28,8 @@ struct _JaxShadow
     code::String
     cells::Bool
     rank::Int
+    _JaxShadow(code, cells, rank) =
+        new(_field(String, code), _field(Bool, cells), _field(Int, rank))
 end
 
 const _JAX_HOST_SHADOW = """

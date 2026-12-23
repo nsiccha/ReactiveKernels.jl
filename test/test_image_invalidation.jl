@@ -27,6 +27,22 @@ guard_reducer() = 1
 guard_predicate(x::Int) = x > 0
 RK._any_of(guard_predicate, Any[1, 2])
 const RGF = RK.RuntimeGeneratedFunctions
+# The code that prints a kernel as JAX is compiled by the first text of a
+# process, here, and loading a package later must not drop it either.
+@kernel guard_text(x::Vector{Float64}, group::Vector{Int64}, scale::Float64) = begin
+    centred = plate(x, Ref(scale)) do value, s
+        value > 0 ? log1p(value) * s : value^2
+    end
+    sums = begin
+        totals = zeros(4)
+        for i in eachindex(group)
+            totals[group[i]] += centred[i]
+        end
+        totals
+    end
+    total = sum(sums .^ 2) + maximum(centred)
+end
+RK.jax_source(guard_text; want = :total)
 shapes = Any[
     # Positive control: an RK method instance whose call the new method matches.
     "control" => :(guard_predicate(::GuardValue) = false),
@@ -49,6 +65,8 @@ shapes = Any[
     "SparseArrays vcat" =>
         :(Base.vcat(a::Union{GuardMatrix,GuardVector}, b::Union{GuardMatrix,GuardVector}...) = a),
     "OrderedCollections merge" => :(Base.merge(a::GuardValue, b...) = a),
+    "JSON foreach" => :(Base.foreach(f, ::GuardValue) = nothing),
+    "JSON merge" => :(Base.merge(a::NamedTuple, ::GuardValue) = a),
     "Statistics reducer" => :(ReactiveKernels._plate_counted_fold(::typeof(guard_reducer)) = true),
     # RK's own extension points: its SparseArrays extension and
     # ReactiveKernelsPPL add methods to them, which dropped 600 functions.
@@ -90,7 +108,7 @@ if VERSION < v"1.11-"
         _, name, n = split(line, '\t')
         counts[name] = parse(Int, n)
     end
-    @test length(counts) == 23
+    @test length(counts) == 25
     # The count sees RK's own dropped functions at all.
     @test get(counts, "control", 0) > 0
     for (name, n) in counts

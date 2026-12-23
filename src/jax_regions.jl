@@ -34,9 +34,9 @@ function _jax_region_members(p, region)
         r === nothing && return
         r.id in selected && !(r.id in members) || return
         push!(members, r.id)
-        foreach(visit, r.inputs)
+        _each(visit, r.inputs)
     end
-    foreach(visit, (v for v in values(g.values) if v.name in region.outputs))
+    _each(visit, (v for v in values(g.values) if v.name in region.outputs))
     members
 end
 
@@ -217,13 +217,13 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     push!(scope.used, "outputs", "results")
     params, passed = String[], String[]
     argument_slots = UnitRange{Int}[]
-    for (v, a) in zip(have, inputs)
+    for (v, a) in _zip(have, inputs)
         start = length(passed) + 1
         value = _jax_function_input!(ctx, scope, params, passed, hint(v), a)
         scope.values[canon_id(g, v.id)] = value
         push!(argument_slots, start:length(passed))
     end
-    for (param, arg) in zip(params, passed)
+    for (param, arg) in _zip(params, passed)
         key = get(ctx.scope.prepared_keys, arg, nothing)
         key === nothing || (scope.prepared_keys[param] = key)
     end
@@ -240,7 +240,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     # Its dependencies guard the body and the caller's optional arguments.
     local_demand = Dict(r.id => String[] for r in recipes)
     input_demand = Dict(canon_id(g, v.id) => String[] for v in have)
-    for (v, key) in zip(want, keys)
+    for (v, key) in _zip(want, keys)
         seen = Set{Int}()
         function visit(value)
             id = canon_id(g, value.id)
@@ -260,7 +260,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
             (r === nothing || !(r.id in unit.members) || r.id in seen) && return
             push!(seen, r.id)
             push!(local_demand[r.id], key)
-            foreach(visit, r.inputs)
+            _each(visit, r.inputs)
         end
         visit(v)
     end
@@ -278,7 +278,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     end
     results = _PyVal[]
     flat_results = Union{Nothing,Vector{Pair{String,_JaxFlatRows}}}[]
-    for (v, key) in zip(want, keys)
+    for (v, key) in _zip(want, keys)
         _jax_emit!(inner, "if " * repr(key) * " in outputs:")
         scope.indent += 1
         result = _jax_returned(inner, _jax_lookup(inner, g, v))
@@ -313,8 +313,8 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
             _jax_docstring(region.doc, "    ")]; scope.lines], "\n"))
     end
     output_demand = Dict(key => demand[p.producer[canon_id(g, v.id)].id]
-                        for (v, key) in zip(want, keys))
-    for (v, slots) in zip(have, argument_slots)
+                        for (v, key) in _zip(want, keys))
+    for (v, slots) in _zip(have, argument_slots)
         needed = [label for label in labels if any(label in output_demand[key]
                     for key in input_demand[canon_id(g, v.id)])]
         if needed != labels || mode === Val(true)
@@ -326,7 +326,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     end
     result = _PyVal(_jax_fresh(ctx, first(region.outputs)), Any)
     _jax_emit!(ctx, result.code * " = " * name * "(")
-    for (parameter, argument) in zip([params[used_params]; bounds], [passed[used_params]; bounds])
+    for (parameter, argument) in _zip([params[used_params]; bounds], [passed[used_params]; bounds])
         _jax_emit!(ctx, "    " * parameter * "=" * argument * ",")
     end
     _jax_emit!(ctx, "    outputs=tuple(")
@@ -339,7 +339,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     _jax_emit!(ctx, "        if " * condition)
     _jax_emit!(ctx, "    ),")
     _jax_emit!(ctx, ")")
-    for (v, key, value, flat) in zip(want, keys, results, flat_results)
+    for (v, key, value, flat) in _zip(want, keys, results, flat_results)
         id = canon_id(g, v.id)
         code = result.code * "[" * repr(key) * "]"
         # The same test `_jax_function_result` applied to the returned value:

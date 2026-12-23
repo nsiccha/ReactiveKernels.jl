@@ -226,7 +226,7 @@ function _jax_written_names(body, names, callee, memo, writers)
     _jax_argument_writes!(inplace, completed, in(names), callee, memo)
     _jax_stored_records!(inplace, completed)
     _jax_each_added(completed) do a
-        foreach(n -> a.name in (n, _jax_caller_name(n)) && push!(inplace, n), names)
+        _each(n -> a.name in (n, _jax_caller_name(n)) && push!(inplace, n), names)
     end
     intersect(inplace, names)
 end
@@ -237,12 +237,12 @@ function _jax_stored_records!(names, ex)
         root, path = _jax_store_path(ex.args[1])
         root isa Symbol && any(step -> step isa QuoteNode, path) && push!(names, root)
     end
-    foreach(a -> _jax_stored_records!(names, a), ex.args)
+    _each(a -> _jax_stored_records!(names, a), ex.args)
 end
 function _jax_each_added(f, ex)
     ex isa Expr || return
     Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_ADDED_STORE ? f(ex.args[2].value) :
-        foreach(a -> _jax_each_added(f, a), ex.args)
+        _each(a -> _jax_each_added(f, a), ex.args)
 end
 
 # Whether `ex` has a store into an array or a call, which may make one.
@@ -253,7 +253,7 @@ _jax_stores_or_calls(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 _jax_names_writer(f) = !(f isa Symbol && Base.isoperator(f))
 function _jax_all_symbols!(names, ex)
     ex isa Symbol && push!(names, ex)
-    ex isa Expr && foreach(a -> _jax_all_symbols!(names, a), ex.args)
+    ex isa Expr && _each(a -> _jax_all_symbols!(names, a), ex.args)
     names
 end
 function _jax_unused_name(symbols, hint)
@@ -310,7 +310,7 @@ function _jax_names_statement!(w::_JaxNamesPass, ex, used::Bool)
         w.site = ex
         w.used[ex] = used || get(w.used, ex, false)
         _jax_names_read!(w, ex)
-        foreach(a -> _jax_names_added!(w, a), get(w.added, ex, ()))
+        _each(a -> _jax_names_added!(w, a), get(w.added, ex, ()))
         w.site = site
     end
     nothing
@@ -407,7 +407,7 @@ function _jax_names_element(w, iteration, variable, over)
             _jax_names_element(w, iteration, element, over)
     elseif f === zip && Meta.isexpr(variable, :tuple, length(over.args) - 1)
         # No position spells such an element: a store into it cannot be handed on.
-        for (v, a) in zip(variable.args, over.args[2:end])
+        for (v, a) in _zip(variable.args, over.args[2:end])
             merge!(none, _jax_names_element(w, iteration, v, a))
         end
         return Dict(n => map(_jax_unsure, links) for (n, links) in none)
@@ -416,7 +416,7 @@ function _jax_names_element(w, iteration, variable, over)
         # `for (r, y) in ((a, 2.0), (b, 3.0))`: no position spells `r`.
         items = Meta.isexpr(over, (:tuple, :vect)) ? map(_labeled_value, over.args) :
             Any[_jax_loop_step(f, over, _JAX_SOME_ENTRY)[1]]
-        for item in items, (n, links) in zip(_jax_names_target_links(w, variable, item)...)
+        for item in items, (n, links) in _zip(_jax_names_target_links(w, variable, item)...)
             append!(get!(() -> _JaxLink[], none, n), map(_jax_unsure, links))
         end
         return none
@@ -451,7 +451,7 @@ function _jax_names_let!(w, ex, used)
     bindings, body = ex.args
     list = Meta.isexpr(bindings, :block) ? bindings.args : Any[bindings]
     bound = Set{Symbol}()
-    foreach(b -> b isa LineNumberNode ||
+    _each(b -> b isa LineNumberNode ||
                 _jax_binder_names!(bound, Meta.isexpr(b, :(=)) ? b.args[1] : b), list)
     inner = Set{Symbol}()
     outer = Pair{Symbol,Symbol}[]
@@ -657,7 +657,7 @@ function _jax_names_read!(w::_JaxNamesPass, ex)
     ex isa Expr || return
     head = ex.head
     if head in (:quote, :inert, :function, :local, :global)
-        head === :local && foreach(a -> Meta.isexpr(a, :(=)) && _jax_names_read!(w, a), ex.args)
+        head === :local && _each(a -> Meta.isexpr(a, :(=)) && _jax_names_read!(w, a), ex.args)
     elseif head === :(=) || haskey(_JAX_UPDATING, head) || _jax_dotted_store(ex)
         _jax_names_assignment!(w, ex)
     elseif head in (:block, :if, :elseif, :&&, :||, :let, :for, :while, :return)
@@ -684,7 +684,7 @@ function _jax_names_read!(w::_JaxNamesPass, ex)
         end
         _jax_names_closure!(w, bound, ex.args[1], elements)
     elseif head in (:tuple, :parameters)
-        foreach(a -> _jax_names_read!(w, _labeled_value(a)), ex.args)
+        _each(a -> _jax_names_read!(w, _labeled_value(a)), ex.args)
     elseif head === :kw
         _jax_names_read!(w, ex.args[2])
     elseif head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
@@ -698,7 +698,7 @@ function _jax_names_read!(w::_JaxNamesPass, ex)
         call = ex.args[1].args
         _jax_names_call!(w, Expr(:call, call[1], ex.args[2], call[2:end]...))
     else
-        foreach(a -> _jax_names_read!(w, a), ex.args)
+        _each(a -> _jax_names_read!(w, a), ex.args)
     end
     nothing
 end
@@ -807,8 +807,8 @@ function _jax_names_call!(w, ex)
         fields = plain && a isa Symbol && any(m -> m.field !== nothing, get(w.state.missed, a, ())) ?
             _jax_read_fields(w.returned, f, k) : nothing
         fields === nothing ? _jax_names_read!(w, a) :
-            foreach(m -> m.field === nothing && _jax_give_stores!(w, a, [m]), copy(w.state.missed[a]))
-        fields === nothing || foreach(field -> _jax_names_value!(w, a, field), sort!(collect(fields); by = string))
+            _each(m -> m.field === nothing && _jax_give_stores!(w, a, [m]), copy(w.state.missed[a]))
+        fields === nothing || _each(field -> _jax_names_value!(w, a, field), sort!(collect(fields); by = string))
     end
     if closure !== nothing
         # `map(q -> ..., rows)`: the function takes elements of the arrays, in
@@ -905,16 +905,16 @@ function _jax_names_assignment!(w, ex)
                 append!(taken, filter(m -> !((m.field isa Int ? m.field : QuoteNode(m.field)) in links[k].args), list))
         end
         _jax_names_bind!(w, [lhs], [links])
-        isempty(taken) || foreach(m -> _jax_miss!(get!(() -> _JaxMissed[], w.state.missed, lhs), m), taken)
+        isempty(taken) || _each(m -> _jax_miss!(get!(() -> _JaxMissed[], w.state.missed, lhs), m), taken)
         view && push!(w.state.views, lhs)
         return
     elseif Meta.isexpr(lhs, :tuple)
         _jax_names_bind!(w, _jax_names_target_links(w, lhs, rhs)...)
-        return foreach(t -> Meta.isexpr(t, :ref) && _jax_names_assignment!(w, Expr(:(=), t, nothing)),
+        return _each(t -> Meta.isexpr(t, :ref) && _jax_names_assignment!(w, Expr(:(=), t, nothing)),
                        lhs.args)
     end
     root, path = _jax_store_path(lhs)
-    foreach(step -> step isa Vector && foreach(i -> _jax_names_read!(w, i), step), path)
+    _each(step -> step isa Vector && _each(i -> _jax_names_read!(w, i), step), path)
     root isa Symbol || return _jax_names_read!(w, root)
     union!(get!(() -> Set{Symbol}(), w.followed, lhs isa Symbol ? ex : lhs), _jax_names_wholes(w, root))
     whole = dotted && isempty(path) && ex.head === Symbol(".=")
@@ -1079,7 +1079,7 @@ function _jax_names_bind!(w, targets, links, outer = nothing)
         old = _jax_names_rebind!(w, t)
         outer === nothing && (before[t] = old)
     end
-    for (t, list) in zip(targets, links), l in list
+    for (t, list) in _zip(targets, links), l in list
         end_name(n) = n === _JAX_NEW_NAME ? t : get(before, n, n)
         # The position of `enumerate` is the new one that is bound here too.
         fits = !any(n -> !(n in values(w.counters)) && any(a -> _jax_reads_name(a, n), l.args), keys(before))
@@ -1104,7 +1104,7 @@ end
 function _jax_values_of!(values, ex, n)
     ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) || return values
     ex.head === :(=) && ex.args[1] === n && push!(values, ex.args[2])
-    foreach(a -> _jax_values_of!(values, a, n), ex.args)
+    _each(a -> _jax_values_of!(values, a, n), ex.args)
     values
 end
 
@@ -1311,7 +1311,7 @@ function _jax_merged_links(w, name, records)
         push!(links, _JaxLink(name, r, :rest, copy(taken), nothing, r, false))
     for r in reverse(records)
         Meta.isexpr(r, :tuple) || (rest(r); continue)
-        for (key, item) in reverse(collect(zip(_jax_record_keys(r), _jax_record_items(r))))
+        for (key, item) in reverse(collect(_zip(_jax_record_keys(r), _jax_record_items(r))))
             Meta.isexpr(item, :...) && rest(item.args[1])
             key in taken && continue
             key === nothing || push!(taken, key)
@@ -1406,7 +1406,7 @@ function _jax_returned_values!(values, ex, tail = true)
             _jax_returned_values!(values, s, tail && k == last)
         end
     elseif Meta.isexpr(ex, (:if, :elseif, :for, :while, :let)) && any(a -> _jax_mentions_head(a, :return), ex.args)
-        foreach(a -> _jax_returned_values!(values, a, tail && ex.head in (:if, :elseif, :let) && a !== ex.args[1]), ex.args)
+        _each(a -> _jax_returned_values!(values, a, tail && ex.head in (:if, :elseif, :let) && a !== ex.args[1]), ex.args)
     elseif tail
         push!(values, ex)
     end
@@ -1430,7 +1430,7 @@ function _jax_names_reached(w, links)
         whole = _jax_same_array(w, l.whole)
         for o in w.state.links
             o.whole in whole && o.part !== _JAX_NEW_NAME && inside(o) && length(o.args) == length(l.args) &&
-                !any(((i, j),) -> _jax_other_place(i, j), zip(o.args, l.args)) &&
+                !any(((i, j),) -> _jax_other_place(i, j), _zip(o.args, l.args)) &&
                 push!(queue, (o.part, nothing, false, false, nothing))
         end
     end
@@ -1531,7 +1531,7 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
     unsure(m) = m.site === w.site && m.written === s &&
         any(((l, up),) -> (up ? l.whole : l.part) in several, m.steps) ?
             _JaxMissed(m.site, s, [(_jax_unsure(l), up) for (l, up) in m.steps], m.through, m.field, m.start) : m
-    isempty(several) || foreach(list -> unique!(_jax_missed_key, map!(unsure, list, list)),
+    isempty(several) || _each(list -> unique!(_jax_missed_key, map!(unsure, list, list)),
                                 values(w.state.missed))
     isempty(cut) || filter!(l -> !(_jax_link_key(l) in cut), w.state.links)
     for (k, l) in enumerate(w.state.links)
@@ -1580,9 +1580,9 @@ function _jax_store_reaches(l::_JaxLink, at, through, up)
     true
 end
 _jax_disjoint(a, b) = a isa Vector && length(a) == length(b) &&
-    any(((i, j),) -> i isa Int && j isa Int && i != j, zip(a, b))
+    any(((i, j),) -> i isa Int && j isa Int && i != j, _zip(a, b))
 # `rows[k + 1]` is not `rows[k]`, as long as `k` is the same (a sure link).
-_jax_shifted(a, b) = a isa Vector && length(a) == length(b) && any(zip(a, b)) do (i, j)
+_jax_shifted(a, b) = a isa Vector && length(a) == length(b) && any(_zip(a, b)) do (i, j)
     from(i, j) = Meta.isexpr(i, :call, 3) && i.args[1] in (:+, :-) && i.args[2] == j && i.args[3] isa Int && i.args[3] != 0
     from(i, j) || from(j, i)
 end
@@ -1878,7 +1878,7 @@ function _jax_writes_given(ex, n, given = true)
         iterations = ex.head === :for ? list(ex.args[1]) :
             [Meta.isexpr(a, :filter) ? a.args[end] : a for a in ex.args[2:end]]
         iterations = filter(a -> Meta.isexpr(a, :(=), 2), iterations)
-        foreach(a -> perhaps(a.args[2]), iterations)
+        _each(a -> perhaps(a.args[2]), iterations)
         any(a -> binds(a.args[1]), iterations) || perhaps(ex.args[ex.head === :for ? 2 : 1])
     elseif ex.head === :let
         for b in list(ex.args[1])
@@ -1889,7 +1889,7 @@ function _jax_writes_given(ex, n, given = true)
     elseif ex.head === :->
         binds(ex.args[1]) || perhaps(ex.args[2])
     else
-        foreach(step, ex.args)
+        _each(step, ex.args)
     end
     stores, given
 end
@@ -1911,12 +1911,12 @@ function _jax_check_statement_stores(ctx::_JaxContext, p::Plan, recipe::Recipe, 
     end
     names = _recipe_source_names(recipe)
     length(names) == length(recipe.inputs) == length(inputs) || return
-    live = Set{Symbol}(n for (n, v) in zip(names, recipe.inputs) if canon_id(p.graph, v.id) in later)
+    live = Set{Symbol}(n for (n, v) in _zip(names, recipe.inputs) if canon_id(p.graph, v.id) in later)
     isempty(live) && return
     mod = _jax_source_module(recipe.op)
     completed = _jax_complete_writes(source, names, head -> _jax_static_callee(mod, head, ()); live,
                                      memo = _jax_written_arguments(ctx))
-    types = Dict{Symbol,Any}(n => v.T for (n, v) in zip(names, inputs))
+    types = Dict{Symbol,Any}(n => v.T for (n, v) in _zip(names, inputs))
     type(ex) = ex isa Symbol ? get(types, ex, nothing) : nothing
     completed = _jax_kept_stores(completed) do a
         !any(((l, _),) -> _jax_link_apart(type, l, a.missed.through), a.missed.steps)
@@ -1924,7 +1924,7 @@ function _jax_check_statement_stores(ctx::_JaxContext, p::Plan, recipe::Recipe, 
     # A store that has no spelling, `z = c ? y : w; z .+= 1`, may be one into `y`.
     lost = Set{Symbol}()
     _jax_each_added(completed) do a
-        a.statement === nothing && foreach(n -> a.name in (n, _jax_caller_name(n)) && push!(lost, n), live)
+        a.statement === nothing && _each(n -> a.name in (n, _jax_caller_name(n)) && push!(lost, n), live)
     end
     for n in sort!(collect(live))
         n in lost || first(_jax_writes_given(completed, n)) || continue

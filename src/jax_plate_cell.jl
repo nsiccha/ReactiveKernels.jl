@@ -26,7 +26,7 @@ function _jax_scalar_plate(ctx, op::_AuthoredPlateOp{K,A}, inputs) where {K,A}
     end
     function build()
         # Two cells composed into one can use the same formal names.
-        for (i, (port, value)) in enumerate(zip(body.have, inputs))
+        for (i, (port, value)) in enumerate(_zip(body.have, inputs))
             ctx.scope.values[canon_id(body.graph, port.id)] = argument(i, value)
         end
         _jax_arm_result(ctx, body)
@@ -142,7 +142,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     shape = _jax_cell_domain(ctx, shapes)
     length(shape) == 1 || _jax_error("a non-vector cell producer", _jax_where(ctx))
     function read(at)
-        args = _PyVal[_jax_cell_entry(ctx, v, s, at) for (v, s) in zip(inputs, shapes)]
+        args = _PyVal[_jax_cell_entry(ctx, v, s, at) for (v, s) in _zip(inputs, shapes)]
         if r.op isa _AuthoredPlateOp
             return only(_jax_scalar_plate(ctx, r.op, args))
         end
@@ -167,6 +167,6 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_CellSelecti
         _jax_error("a JAX plate cell needs an integer linear position", _jax_where(ctx))
     args, shapes = _jax_cell_arguments(ctx, op.plate, inputs[2:end])
     coords = _jax_cell_position(ctx, _jax_cell_domain(ctx, shapes), row)
-    selected = [_jax_cell_entry(ctx, v, s, coords) for (v, s) in zip(args, shapes)]
+    selected = [_jax_cell_entry(ctx, v, s, coords) for (v, s) in _zip(args, shapes)]
     _jax_scalar_plate(ctx, op.plate, selected)
 end

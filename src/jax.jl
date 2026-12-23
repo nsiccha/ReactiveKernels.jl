@@ -63,6 +63,9 @@ _jax_error(message...) = throw(JAXEmissionError(string(message...)))
 # `origin` records where a data integer comes from (`_JaxOrigin`), so a loop
 # over a range whose ends are entries of the prepared data has a static
 # number of steps (`_jax_trip_bound`).
+# The constructor converts a field only where it has another type (`_field`): a default
+# constructor calls `convert(String, ::Any)`, which other packages extend, and loading
+# one then drops the printer's compiled code. The structs below do the same.
 struct _PyVal
     code::String
     T::Any
@@ -75,6 +78,11 @@ struct _PyVal
     # projection retain a field's prepared-input provenance, even when other
     # fields have different ragged lengths. Empty for non-tuple values.
     field_extents::Tuple{Vararg{String}}
+    _PyVal(code, @nospecialize(T), static, extent, limit, padded, @nospecialize(origin),
+           field_extents) =
+        new(_field(String, code), T, _field(Bool, static), _field(String, extent),
+            _field(String, limit), _field(Int, padded), origin,
+            _field(Tuple{Vararg{String}}, field_extents))
 end
 _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractString,
        limit::AbstractString, padded::Int, origin) =
@@ -95,6 +103,9 @@ struct _JaxOrigin
     offset::String
     path::String
     scale::String
+    _JaxOrigin(key, position, offset, path, scale) =
+        new(_field(String, key), _field(Union{Nothing,String}, position),
+            _field(String, offset), _field(String, path), _field(String, scale))
 end
 _JaxOrigin(key::String, position::Union{Nothing,String}, offset::String, path::String = "") =
     _JaxOrigin(key, position, offset, path, "1")
@@ -187,6 +198,8 @@ end
 struct _JaxClosure <: Function
     F::Type
     captures::Vector{_PyVal}
+    _JaxClosure(@nospecialize(F), captures) =
+        new(_field(Type, F), _field(Vector{_PyVal}, captures))
 end
 # An anonymous function written in source (`i -> w[i]`, a desugared `do`
 # block), carrying its lexical module and the outer locals and recipe captures
@@ -201,10 +214,18 @@ struct _JaxLambda <: Function
     captures::Vector{_PyVal}
     source_captures::Any
     write_error::Union{Nothing,String}
+    _JaxLambda(params, param_types, @nospecialize(body), source_module, capture_names,
+               captures, @nospecialize(source_captures), write_error) =
+        new(_field(Vector{Symbol}, params), _field(Vector{Any}, param_types), body,
+            _field(Module, source_module), _field(Vector{Symbol}, capture_names),
+            _field(Vector{_PyVal}, captures), source_captures,
+            _field(Union{Nothing,String}, write_error))
 end
 struct _JaxAggregate
     T::Type
     fields::Vector{_PyVal}
+    _JaxAggregate(@nospecialize(T), fields) =
+        new(_field(Type, T), _field(Vector{_PyVal}, fields))
 end
 # `value.endpoint` of a `KernelObjectValue`: the endpoint's kernel over the
 # value's parameters (`_kernel_object_value_endpoint`), called with the
@@ -212,6 +233,8 @@ end
 struct _JaxKernelObjectEndpoint
     spec::KernelSpec
     parameters::Vector{_PyVal}
+    _JaxKernelObjectEndpoint(spec, parameters) =
+        new(_field(KernelSpec, spec), _field(Vector{_PyVal}, parameters))
 end
 # Field names are structural values, even after a Python local or helper
 # renames their expression. This metadata never stores numerical values.
@@ -226,6 +249,9 @@ struct _JaxRecordLayout
     fields::Vector{_PyVal}
     axis_extent::String
     padded_axes::Int
+    _JaxRecordLayout(fields, axis_extent, padded_axes) =
+        new(_field(Vector{_PyVal}, fields), _field(String, axis_extent),
+            _field(Int, padded_axes))
 end
 _jax_callable_type(f) = Core.Typeof(f)
 _jax_callable_type(f::_JaxClosure) = f.F
@@ -624,6 +650,8 @@ const _JAX_RESERVED = Set{String}(split("""
 struct _JaxFlatRows
     total::String
     prefix::Int
+    _JaxFlatRows(total, prefix) =
+        new(_field(String, total), _field(Int, prefix))
 end
 # The length of a `vcat` by its parts: how many numbers it joins, the stored
 # lengths of its unpadded vectors, and the lengths of its padded rows.
@@ -631,6 +659,9 @@ struct _JaxJoinedLength
     numbers::Int
     widths::Vector{String}
     rows::Vector{String}
+    _JaxJoinedLength(numbers, widths, rows) =
+        new(_field(Int, numbers), _field(Vector{String}, widths),
+            _field(Vector{String}, rows))
 end
 
 # A one-dimensional plate with a pure numeric cell. A scan over the same
@@ -642,6 +673,10 @@ struct _JaxPlateCell
     mapped::BitVector
     axis_inputs::Vector{ValueId}
     record_reads::Vector{Tuple{Int,Int}}
+    _JaxPlateCell(name, args, mapped, axis_inputs, record_reads) =
+        new(_field(String, name), _field(Vector{String}, args), _field(BitVector, mapped),
+            _field(Vector{ValueId}, axis_inputs),
+            _field(Vector{Tuple{Int,Int}}, record_reads))
 end
 
 struct _JaxScanRowRead
@@ -656,6 +691,10 @@ struct _JaxScanRowRead
     # a hoisted row's check in place (`_jax_scan_row_inputs!`); `nothing`
     # where no check can be emitted there.
     step_held::Union{Nothing,String}
+    _JaxScanRowRead(token, table, index, guard, fallback, checked_fallback, step_held) =
+        new(_field(String, token), _field(_PyVal, table), _field(String, index),
+            _field(String, guard), _field(String, fallback), _field(Bool, checked_fallback),
+            _field(Union{Nothing,String}, step_held))
 end
 
 # `stacked` names, for each uniform record table a step reads one row of, the
@@ -1382,7 +1421,7 @@ function _jax_with_static_inputs(f, static, plans, types, data)
         n in prepared && throw(ArgumentError(
             "jax_source: `static` names `$n`, which is prepared data (`data`); `prepare_data` fixes such an integer itself"))
         found = false
-        for (_, (p, _)) in plans, (v, T) in zip(p.have, _jax_have_types(p, types))
+        for (_, (p, _)) in plans, (v, T) in _zip(p.have, _jax_have_types(p, types))
             v.name === n || continue
             found = true
             T <: Integer || throw(ArgumentError("jax_source: `static` names `$n`, a `$T`, not an integer"))
@@ -1754,7 +1793,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     if lhs isa Expr && lhs.head === :tuple
         bound = _jax_bind!(ctx, :tuple, v)
         fields = _jax_destructure_elements(ctx, bound, eachindex(lhs.args))
-        for (target, field) in zip(lhs.args, fields)
+        for (target, field) in _zip(lhs.args, fields)
             _jax_destructure!(ctx, target, field)
         end
         return
@@ -1766,8 +1805,8 @@ end
 function _jax_declared_locals!(names::Set{Symbol}, ex)
     ex isa Expr && !(ex.head in (:quote, :inert, :->, :function, :let, :for, :while,
                                  :generator, :comprehension)) || return names
-    ex.head === :local || (foreach(a -> _jax_declared_locals!(names, a), ex.args); return names)
-    foreach(a -> _jax_binder_names!(names, a isa Expr && a.head !== :(::) && a.head !== :tuple ?
+    ex.head === :local || (_each(a -> _jax_declared_locals!(names, a), ex.args); return names)
+    _each(a -> _jax_binder_names!(names, a isa Expr && a.head !== :(::) && a.head !== :tuple ?
                                            a.args[1] : a), ex.args)
     names
 end
@@ -1793,10 +1832,10 @@ function _jax_expr(ctx::_JaxContext, ::Val{:let}, ex)
             lhs, rhs = binding.args
             name = Meta.isexpr(lhs, :(::)) ? lhs.args[1] : lhs
             v = _jax_with_target(() -> _jax_expr(ctx, rhs), ctx, rhs, name)
-            foreach(hide!, _jax_binder_names!(Set{Symbol}(), lhs))
+            _each(hide!, _jax_binder_names!(Set{Symbol}(), lhs))
             _jax_destructure!(ctx, lhs, v)
         end
-        foreach(hide!, _jax_declared_locals!(Set{Symbol}(), body))
+        _each(hide!, _jax_declared_locals!(Set{Symbol}(), body))
         # Its locals are Python names of this function, so its value is an
         # expression as any other: its caller names it or reads it once.
         result = _jax_expr(ctx, body)
@@ -2999,7 +3038,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
     elements = _PyVal[]
     params_code = String[]
     args_code = String[]
-    for (n, c) in zip(names, collections)
+    for (n, c) in _zip(names, collections)
         push!(elements, _jax_mapped_element!(ctx, params_code, args_code, n, c, _jax_entry_lengths(c)))
     end
     hint = _jax_element_hint(ctx, ex)
@@ -3016,7 +3055,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
     saved = copy(ctx.locals)
     ctx.scope = inner
     result = try
-        for (n, e) in zip(names, elements)
+        for (n, e) in _zip(names, elements)
             ctx.locals[n] = e
         end
         body() = _jax_expr(ctx, lambda.args[2])
@@ -3380,7 +3419,7 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
         (; lo, hi, bound, steps, stepped, reach, masked = stepped || !isempty(bound))
     end
     masked = any(a -> a.masked, axes)
-    indices_names = [_jax_fresh(ctx, a.stepped ? :step : _jax_loop_hint(var)) for (a, var) in zip(axes, vars)]
+    indices_names = [_jax_fresh(ctx, a.stepped ? :step : _jax_loop_hint(var)) for (a, var) in _zip(axes, vars)]
     outer = ctx.scope
     inner = _JaxScope(outer)
     inner.indent = outer.indent + 1
@@ -3392,13 +3431,13 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
         if masked
             kept = _jax_fresh(ctx, :kept)
             within = [_py_infix("<=", [index, a.stepped ? a.reach.code : a.bound])
-                      for (a, index) in zip(axes, indices_names) if a.masked]
+                      for (a, index) in _zip(axes, indices_names) if a.masked]
             _jax_emit!(ctx, kept * " = " * (length(within) == 1 ? only(within) : _py_infix("&", within)))
             run_name = _jax_fresh(ctx, :element_body)
             run.indent = inner.indent + 1
             ctx.scope = run
         end
-        element_indices = map(zip(axes, vars, indices_names)) do (a, var, index)
+        element_indices = map(_zip(axes, vars, indices_names)) do (a, var, index)
             a.stepped || return index
             element_index = _jax_fresh(ctx, _jax_loop_hint(var))
             _jax_emit!(ctx, element_index * " = jnp.minimum(" * _py_infix("+", [a.lo.code, index]) *
@@ -3473,7 +3512,7 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
     end
     # A data-dependent range masks the indices past its end, along its own
     # axis of several.
-    for (k, (axis, index)) in enumerate(zip(axes, indices))
+    for (k, (axis, index)) in enumerate(_zip(axes, indices))
         axis.masked || continue
         mask = _py_infix("<=", [index, axis.stepped ? axis.reach.code : axis.bound])
         rank == 1 || (mask = _py_atom(mask) * "[" * join((j == k ? ":" : "None" for j in 1:rank), ", ") * "]")
@@ -3598,7 +3637,7 @@ function _jax_loop_carried(ctx::_JaxContext, result::AbstractString, k::Int, v::
         carried = _jax_authored_branch_types(carried, v, after)
         if carried.origin isa NamedTuple && haskey(carried.origin, :authored_type_alternatives)
             carried = _PyVal(carried.code, carried.T, carried.static, carried.extent, carried.limit,
-                carried.padded, merge(carried.origin, (; authored_direct_branch = false)), carried.field_extents)
+                carried.padded, merge(carried.origin::NamedTuple, (; authored_direct_branch = false)), carried.field_extents)
         end
     end
     ctx.host === nothing && _jax_is_array(v.T) && !_jax_ragged(v.T) && !isempty(v.extent) ||
@@ -3651,7 +3690,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:while}, ex)
             running = _jax_identifier(inner.used, :running)
             unpacked = "(" * join(names, ", ") * ", " * running * ") = " * carry
             _jax_emit!(ctx, unpacked)
-            for (n, name, v) in zip(carried, names, initial)
+            for (n, name, v) in _zip(carried, names, initial)
                 ctx.locals[n] = _jax_slots(v) ?
                     _PyVal(name, v.T, false, v.extent, v.limit, v.padded, v.origin) :
                     _PyVal(name, v.T, false, "", "", 0, _jax_carried_origin(v))
@@ -3680,7 +3719,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:while}, ex)
     result = _jax_fresh(ctx, :loop_carry)
     call = "jax.lax.while_loop(lambda carry: carry[-1], " * body_f * ", " * carry_code * ")"
     _jax_emit_unless_empty!(ctx, result, call, carry_code, condition.static ? condition.code : true)
-    for (k, (n, v)) in enumerate(zip(carried, initial))
+    for (k, (n, v)) in enumerate(_zip(carried, initial))
         code = result * "[" * string(k - 1) * "]"
         ctx.locals[n] = _jax_slots(v) ?
             _PyVal(code, v.T, false, v.extent, v.limit, v.padded, v.origin) :
@@ -3708,7 +3747,7 @@ function _jax_counted_while(ctx::_JaxContext, ex)
     step = statements[last]
     step == :($i = $i + 1) || step == :($i += 1) || return nothing
     assigned = Set{Symbol}()
-    foreach(st -> _jax_carried_names!(ctx, assigned, st), statements[1:last-1])
+    _each(st -> _jax_carried_names!(ctx, assigned, st), statements[1:last-1])
     i in assigned && return nothing
     # A body that changes the limit is not counted: the `while` reads it at
     # every step, a range only once.
@@ -3840,7 +3879,7 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
         names = [_jax_identifier(inner.used, n) for n in carried]
         isempty(names) || _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") *
                                          " = " * carry)
-        for (n, name, v) in zip(carried, names, initial)
+        for (n, name, v) in _zip(carried, names, initial)
             ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v),
                                     v.field_extents)
         end
@@ -3884,7 +3923,7 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
         _jax_fori_call(ctx, args, carried, running)
     end
     _jax_emit_unless_empty!(ctx, result, call, init, nonempty)
-    for (k, (n, v)) in enumerate(zip(carried, initial))
+    for (k, (n, v)) in enumerate(_zip(carried, initial))
         ctx.locals[n] = _jax_loop_carried(ctx, result, k, v, updated[k])
     end
     _PyVal("None", Nothing, true)
@@ -3956,7 +3995,7 @@ function _jax_with_loop_element(f, ctx::_JaxContext, binding::Expr)
         n, element = _jax_loop_element(ctx, binding, iter, position, temporaries)
         f(_JaxLoopElement(target, element, position), n)
     finally
-        foreach(t -> delete!(ctx.locals, t), temporaries)
+        _each(t -> delete!(ctx.locals, t), temporaries)
     end
 end
 
@@ -4121,7 +4160,7 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
         names = [_jax_identifier(run.used, n) for n in carried]
         isempty(names) || _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") *
                                          " = " * run_carry)
-        for (n, name, v) in zip(carried, names, initial)
+        for (n, name, v) in _zip(carried, names, initial)
             ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v),
                                     v.field_extents)
         end
@@ -4144,7 +4183,7 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
                            _jax_where(ctx))
         end
         updated = [_jax_carry_value(ctx, _PyVal(ctx.locals[n].code, v.T)).code
-                   for (n, v) in zip(carried, initial)]
+                   for (n, v) in _zip(carried, initial)]
         ctx.scope = inner
         push!(inner.lines, "    "^inner.indent * "def " * run_name * "(" * run_carry * "):")
         append!(inner.lines, run.lines)
@@ -4163,7 +4202,7 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
     result = _jax_fresh(ctx, :loop_carry)
     args = join(("0", steps, fname, init), ", ")
     _jax_emit_unless_empty!(ctx, result, _jax_fori_call(ctx, args, carried, running; last_step = reach.code), init, nonempty)
-    for (k, (n, v)) in enumerate(zip(carried, initial))
+    for (k, (n, v)) in enumerate(_zip(carried, initial))
         ctx.locals[n] = _jax_loop_carried(ctx, result, k, v)
     end
     _PyVal("None", Nothing, true)
@@ -4206,7 +4245,7 @@ function _jax_assigned_names!(names::Set{Symbol}, ex)
     if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
         _jax_assigned_target!(names, ex.args[1])
     end
-    foreach(a -> _jax_assigned_names!(names, a), _assignment_children(ex))
+    _each(a -> _jax_assigned_names!(names, a), _assignment_children(ex))
     names
 end
 # The local an assignment target writes, as `_jax_destructure!` binds it: a
@@ -4219,7 +4258,7 @@ function _jax_assigned_target!(names::Set{Symbol}, target)
     end
     target isa Symbol && push!(names, target)
     target isa Expr && target.head === :tuple &&
-        foreach(t -> _jax_assigned_target!(names, t), _jax_target_parts(target))
+        _each(t -> _jax_assigned_target!(names, t), _jax_target_parts(target))
     names
 end
 
@@ -4292,7 +4331,7 @@ function _jax_bound_target!(names::Set{Symbol}, target)
     target isa Expr && target.head === :(::) && (target = target.args[1])
     target isa Symbol && push!(names, target)
     target isa Expr && target.head === :tuple &&
-        foreach(t -> _jax_bound_target!(names, t), _jax_target_parts(target))
+        _each(t -> _jax_bound_target!(names, t), _jax_target_parts(target))
     names
 end
 # The names `ex` may assign in its own scope: not in a loop, `let`, `try`,
@@ -4305,7 +4344,7 @@ function _jax_scope_assigned!(names::Set{Symbol}, ex)
             !Meta.isexpr(ex.args[1], :call)
         _jax_bound_target!(names, ex.args[1])
     end
-    foreach(a -> _jax_scope_assigned!(names, a), _assignment_children(ex))
+    _each(a -> _jax_scope_assigned!(names, a), _assignment_children(ex))
     names
 end
 # The names `ex` assigns on every path through it that completes, or `nothing`
@@ -4374,7 +4413,7 @@ function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo)
             end
         end
     end
-    foreach(a -> _jax_argument_writes!(names, a, candidate, callee, memo), ex.args)
+    _each(a -> _jax_argument_writes!(names, a, candidate, callee, memo), ex.args)
     names
 end
 # The function a call's head names before translation: a local's singleton
@@ -4652,7 +4691,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
     # Outer locals an arm assigns leave the branch with it: each arm returns
     # its value followed by those locals, and the branch rebinds them.
     assigned = Set{Symbol}()
-    foreach(a -> _jax_carried_names!(ctx, assigned, a), ex.args[2:end])
+    _each(a -> _jax_carried_names!(ctx, assigned, a), ex.args[2:end])
     _jax_slot_aliases!(ctx, assigned)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n)])
     # So do the locals every completing arm assigns first (`_jax_branch_locals!`).
@@ -5220,7 +5259,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(_input_check), args::Ve
     _jax_traceable_or_lowered(ctx, _input_check, args)
 end
 function _jax_call_positional(ctx::_JaxContext, check::_AuthoredCallCheck, args::Vector{_PyVal})
-    for (each, x) in zip(_authored_argument_checks(check), args)
+    for (each, x) in _zip(_authored_argument_checks(check), args)
         _jax_call_positional(ctx, each, _PyVal[x])
     end
     _PyVal("None", Nothing, true)
@@ -5798,7 +5837,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(join), args::Vector{_Py
     1 <= length(args) <= 3 || _jax_error("`join` expects an iterable and up to two delimiters", _jax_where(ctx))
     any(a -> _jax_eltype(a.T) === Char, args) &&
         return _jax_traceable_or_lowered(ctx, join, args)
-    foreach(a -> _jax_python_value(ctx, a), args)
+    _each(a -> _jax_python_value(ctx, a), args)
     delimiter = length(args) >= 2 ? args[2].code : "\"\""
     values = "(str(_rk_item) for _rk_item in " * args[1].code * ")"
     if length(args) < 3
@@ -6079,7 +6118,7 @@ function _jax_inline_lambda(ctx::_JaxContext, params::Vector{Symbol}, body,
     saved = ctx.locals
     try
         ctx.locals = copy(saved)
-        for (p, v) in zip(params, values)
+        for (p, v) in _zip(params, values)
             ctx.locals[p] = v
         end
         return _jax_expr(ctx, body)
@@ -6293,14 +6332,14 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
                        target_arg, "`, which has no JAX translation", _jax_where(ctx))
         end
     end
-    foreach(a -> _jax_lambda_check_writes!(ctx, a, outer_ex, shadowed), ex.args)
+    _each(a -> _jax_lambda_check_writes!(ctx, a, outer_ex, shadowed), ex.args)
     nothing
 end
 # The entries a target writes, `a[i]`, also as one of several, `(a[i], t) = v`;
 # `whole` for a dotted store, which writes a named array too.
 function _jax_lambda_check_entries!(ctx::_JaxContext, target, outer_ex, shadowed, whole)
     target isa Expr && target.head === :(::) && (target = target.args[1])
-    target isa Expr && target.head === :tuple && return foreach(
+    target isa Expr && target.head === :tuple && return _each(
         t -> _jax_lambda_check_entries!(ctx, t, outer_ex, shadowed, whole), _jax_target_parts(target))
     whole || target isa Expr && target.head === :ref || return nothing
     while target isa Expr && target.head === :ref
@@ -6381,7 +6420,7 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
     length(args) == length(f.params) ||
         _jax_error("an anonymous function of ", length(f.params), " arguments called with ",
                    length(args), _jax_where(ctx))
-    for (p, T, a) in zip(f.params, f.param_types, args)
+    for (p, T, a) in _zip(f.params, f.param_types, args)
         T === nothing && continue
         S = _jax_argument_type(a)
         T isa Type && S isa Type && S <: T ||
@@ -6391,12 +6430,12 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
     host_args = ctx.host === nothing ? args :
         _PyVal[_jax_translation_only(a) ? a : _host_read(ctx, a) for a in args]
     bound_args = _PyVal[_jax_translation_only(a) ? a : _jax_bind!(ctx, p, a)
-                        for (p, a) in zip(f.params, host_args)]
+                        for (p, a) in _zip(f.params, host_args)]
     locals = Dict{Symbol,_PyVal}()
-    for (n, v) in zip(f.capture_names, f.captures)
+    for (n, v) in _zip(f.capture_names, f.captures)
         locals[n] = v
     end
-    for (p, a) in zip(f.params, bound_args)
+    for (p, a) in _zip(f.params, bound_args)
         locals[p] = a
     end
     saved = (ctx.locals, ctx.source_module, ctx.captures, ctx.host, ctx.unbound)
@@ -9455,7 +9494,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVa
     extent = _py_infix("+", counts)
     length(args) > 1 && _jax_record_joined!(ctx.scope, extent, _JaxJoinedLength(
         count(a -> !_jax_is_array(a.T), args),
-        [n for (n, a) in zip(counts, args) if isempty(a.extent) && _jax_is_array(a.T)],
+        [n for (n, a) in _zip(counts, args) if isempty(a.extent) && _jax_is_array(a.T)],
         counts[padded]))
     _PyVal(v.code, v.T, v.static, extent, "", rank == 1 ? 0 : 1)
 end
@@ -10058,7 +10097,7 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(range), args::Vector{_PyV
     length(args) <= 2 ||
         _jax_error("`range` with ", length(args), " positional arguments and keywords has no ",
                    "JAX translation", _jax_where(ctx))
-    given = Dict{Symbol,_PyVal}(zip((:start, :stop), args))
+    given = Dict{Symbol,_PyVal}(_zip((:start, :stop), args))
     for (name, v) in kw
         name in (:start, :stop, :step, :length) ||
             _jax_error("the keyword `", name, "` to `range` has no JAX translation", _jax_where(ctx))
@@ -10174,7 +10213,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(map), args::Vector{_PyVal
     saved = ctx.locals
     ctx.locals = copy(saved)
     try
-        for (name, value) in zip((fun, collections...), args)
+        for (name, value) in _zip((fun, collections...), args)
             ctx.locals[name] = value
         end
         return _jax_expr(ctx, Val(:do), Expr(:do, Expr(:call, GlobalRef(Base, :map), collections...),
@@ -10570,7 +10609,7 @@ end
 function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     R = maximum((_jax_rank(a.T) for a in args); init = 0)
     referenced = [a.T isa _JaxAggregate && a.T.T <: Ref for a in args]
-    values = [ref ? only(a.T.fields) : a for (a, ref) in zip(args, referenced)]
+    values = [ref ? only(a.T.fields) : a for (a, ref) in _zip(args, referenced)]
     # A numeric type broadcast over a value converts it, `Float64.(x)`.
     # `Complex.(x)` names no dtype: its rule picks one from `x`, as Julia does.
     if f isa Type && f <: Number && f !== Complex && length(args) == 1 && !any(referenced)
@@ -10585,14 +10624,14 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     # and are read at one stored width.
     values = [ref || m.code == a.code ? a :
               _PyVal(m.code, a.T, a.static, a.extent, a.limit, a.padded, a.origin, a.field_extents)
-              for (a, m, ref) in zip(values, meta, referenced)]
+              for (a, m, ref) in _zip(values, meta, referenced)]
     padded = map(values, referenced) do a, ref
         r = _jax_rank(a.T)
         !ref && 0 < r < R ? _PyVal(_py_atom(a.code) * "[" * join(fill("...", 1), "") *
                            repeat(", None", R - r) * "]", a.T) : a
     end
     eltypes = Any[ref ? _jax_argument_type(a) : _jax_eltype(_jax_argument_type(a))
-                 for (a, ref) in zip(values, referenced)]
+                 for (a, ref) in _zip(values, referenced)]
     E = _jax_return_type(f, eltypes)
     T = R == 0 ? E : Array{E,R}
     if f isa _JaxRealDomainFunction && length(meta) == 1 && only(eltypes) <: Real && !any(referenced)
@@ -10601,7 +10640,7 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
                       _jax_broadcast_padded(meta, R))
     end
     scalars = [ref || _jax_translation_only(p) ? p : _PyVal(p.code, eltype_or_self(p.T))
-               for (p, ref) in zip(padded, referenced)]
+               for (p, ref) in _zip(padded, referenced)]
     # Ref arguments are whole scalar objects even when their payload is an
     # array. A captured callable and these objects live in the enclosing
     # Python scope, so their values and padding metadata are not lost in a
@@ -10703,7 +10742,7 @@ function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, reference
     name = _jax_fresh(ctx, :elementwise)
     params = [_jax_identifier(inner.used, Symbol(:element, k)) for k in findall(!, excluded)]
     inputs = copy(scalars)
-    for (k, param) in zip(findall(!, excluded), params)
+    for (k, param) in _zip(findall(!, excluded), params)
         inputs[k] = _PyVal(param, scalars[k].T, ctx.host !== nothing)
     end
     saved = copy(ctx.locals)
@@ -10761,7 +10800,7 @@ function _jax_scalar_function!(ctx::_JaxContext, f, types)
                         Dict{Symbol,_PyVal}(), nothing; caller = ctx)
     host && (inner.host = _HostState(Set{String}(params)))
     v = _jax_shared_function(ctx, name) do
-        _jax_call(inner, f, [_PyVal(p, T) for (p, T) in zip(params, types)])
+        _jax_call(inner, f, [_PyVal(p, T) for (p, T) in _zip(params, types)])
     end
     lines = String["def " * name * "(" * join(params, ", ") * "):"]
     append!(lines, scope.lines)
@@ -10818,7 +10857,7 @@ function _jax_source_call(ctx::_JaxContext,
     # the body reads more than once is bound first, under the body's own name
     # for it, so its expression is not repeated.
     args = _PyVal[_jax_reads(body, p) > 1 && !_jax_atom(a) ? _jax_bind!(ctx, p, a) : a
-                  for (p, a) in zip(params, args)]
+                  for (p, a) in _zip(params, args)]
     _jax_source_expr(ctx, body, params, args, mod, captures)
 end
 # A lazy branch called as a value (a cell's branch spliced into its plate's
@@ -10953,7 +10992,7 @@ end
 function _jax_rule_call_checks!(ctx::_JaxContext, specs, args::Vector{_PyVal})
     emitted = Set{Any}()
     for spec in specs
-        env = Dict{Symbol,_PyVal}(zip(spec[1], args))
+        env = Dict{Symbol,_PyVal}(_zip(spec[1], args))
         for k in _jax_rule_entry_checks(spec)
             _, index, arguments = spec[2][k]
             (index, arguments) in emitted && continue
@@ -10966,7 +11005,7 @@ end
 function _jax_rule_body(ctx::_JaxContext, spec, ops, args::Vector{_PyVal};
                         entry_checks::Bool = true)
     signature, steps, ret = spec
-    env = Dict{Symbol,_PyVal}(zip(signature, args))
+    env = Dict{Symbol,_PyVal}(_zip(signature, args))
     # The rule's authored declarations (`_rule_step_declared_type`): a
     # declared local converts its assignment, as a plan's declared local does.
     declared = Dict{Symbol,Any}()
@@ -11013,8 +11052,8 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
                         Dict{Symbol,_PyVal}(), nothing; caller = ctx)
     inner.traced_branches = ctx.traced_branches
     function emit()
-        arguments = layouts === nothing ? [_PyVal(p, T) for (p, T) in zip(params, types)] :
-            [_jax_port_unpack(inner, p, T, layout) for (p, T, layout) in zip(params, types, layouts)]
+        arguments = layouts === nothing ? [_PyVal(p, T) for (p, T) in _zip(params, types)] :
+            [_jax_port_unpack(inner, p, T, layout) for (p, T, layout) in _zip(params, types, layouts)]
         # A guarded helper masks its own checks with its caller's activity.
         # A scalar rule's callers check its arguments (`_jax_rule_call_checks!`),
         # guarded or not; a derivative rule's helpers check them themselves.
@@ -11253,14 +11292,14 @@ function _host_plan_call(ctx, owner, p::Plan, args, hint)
     scope = _JaxScope()
     params, passed = String[], _PyVal[]
     arguments = _PyVal[_host_function_input!(scope, params, passed, v.name, a)
-                       for (v, a) in zip(p.have, args)]
+                       for (v, a) in _zip(p.have, args)]
     name = get(ctx.mod.helper_names, key, nothing)
     if name === nothing
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", hint, "_np"))
         inner = _JaxContext(ctx.mod, scope, ctx.recipe, Main, Dict{Symbol,_PyVal}(), nothing;
                             caller = ctx)
         inner.host = _HostState(Set{String}(params); in_function = true)
-        for (v, arg) in zip(p.have, arguments)
+        for (v, arg) in _zip(p.have, arguments)
             if !_jax_translation_only(arg)
                 for declaration in _authored_boundary_declarations(p.graph, v)
                     _jax_authored_argument(inner, declaration.type, arg; boundary = true)
@@ -11298,7 +11337,7 @@ function _jax_plan_call(ctx, owner, p::Plan, args, hint = nothing)
     ctx.host === nothing ||
         return _host_plan_call(ctx, owner, p, args, something(hint, nameof_or(owner)))
     function emit(inner, arguments)
-        for (input, argument) in zip(p.have, arguments)
+        for (input, argument) in _zip(p.have, arguments)
             _jax_define!(inner, p.graph, input, argument; bind=false)
         end
         _jax_plan!(inner, p)
@@ -11498,7 +11537,7 @@ end
 # runtime array extents and keyword values that differ between calls.
 function _jax_bind_keywords!(ctx, f, source, names, inputs, kw)
     saved = (ctx.locals, ctx.source_module, ctx.captures)
-    ctx.locals = Dict{Symbol,_PyVal}(zip(names, inputs))
+    ctx.locals = Dict{Symbol,_PyVal}(_zip(names, inputs))
     ctx.source_module = source[3]
     ctx.captures = nothing
     remaining = Dict(kw)
@@ -11570,7 +11609,7 @@ function _jax_vectorized_named_function!(ctx::_JaxContext, f, types)
     inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module,
                         Dict{Symbol,_PyVal}(), nothing; caller = ctx)
     params = [_jax_identifier(scope.used, Symbol(:x, i)) for i in eachindex(types)]
-    args = [_PyVal(p, T) for (p, T) in zip(params, types)]
+    args = [_PyVal(p, T) for (p, T) in _zip(params, types)]
     defined = nothing
     source = _jax_traceable_body(inner, f, args)
     if source !== nothing
@@ -11777,7 +11816,7 @@ function _jax_write_targets!(rebound::Set{Symbol}, inplace::Set{Symbol}, ex)
     (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 &&
         _jax_write_target!(rebound, inplace, ex.args[1])
     _jax_dotted_store(ex) && _jax_write_target!(inplace, inplace, ex.args[1])
-    foreach(a -> _jax_write_targets!(rebound, inplace, a), ex.args)
+    _each(a -> _jax_write_targets!(rebound, inplace, a), ex.args)
 end
 function _jax_write_target!(rebound, inplace, target)
     target isa Expr && target.head === :(::) && (target = target.args[1])
@@ -11789,7 +11828,7 @@ function _jax_write_target!(rebound, inplace, target)
         end
         target isa Symbol && push!(inplace, target)
     elseif target isa Expr && target.head === :tuple
-        foreach(t -> _jax_write_target!(rebound, inplace, t), _jax_target_parts(target))
+        _each(t -> _jax_write_target!(rebound, inplace, t), _jax_target_parts(target))
     end
 end
 
@@ -11801,7 +11840,7 @@ function _jax_written_parameters(f, names, arguments, frame::_JaxFrame)
     # The translation notes the stores it added (`_jax_added_store`).
     _jax_write_targets!(rebound, inplace, _jax_kept_stores(a -> false, frame.source))
     written = Pair{Int,_PyVal}[]
-    for (k, (n, a)) in enumerate(zip(names, arguments))
+    for (k, (n, a)) in enumerate(_zip(names, arguments))
         _jax_is_array(a.T) && !_jax_slots(a) && haskey(frame.locals, n) || continue
         if n in frame.ambiguous
             (n in inplace || n in frame.written) &&
@@ -11911,7 +11950,7 @@ end
 function _jax_literal_child_boundary!(lines, ctx, f, name, v, arguments, params, contextual)
     f isa PreparedKernel && !f.simplify && !contextual && !v.static || return
     length(arguments) == length(params) || return
-    all(zip(arguments, params)) do (a, param)
+    all(_zip(arguments, params)) do (a, param)
         a.code == param && a.T isa Type &&
             (a.static ? a.T <: Number : a.T <: Union{Number,AbstractArray{<:Number}})
     end || return
@@ -11963,7 +12002,7 @@ def _rk_jit_static_scalars(function, positions):
 # known.
 function _jax_identity_extents(scope, v, result)
     out = Pair{String,_JaxJoinedLength}[]
-    for (e, p) in zip((v.extent, v.field_extents...), (result.extent, result.field_extents...))
+    for (e, p) in _zip((v.extent, v.field_extents...), (result.extent, result.field_extents...))
         isempty(e) || isempty(p) || push!(out, p => _jax_joined_length(scope, e))
     end
     out
@@ -11971,7 +12010,7 @@ end
 # Each length expression of a function's arguments (`inner`, its parameters)
 # mapped to the caller's for the same length (`outer`, what it passed).
 function _jax_argument_extents!(out, inner::_PyVal, outer::_PyVal)
-    for (a, b) in zip((inner.extent, inner.limit, inner.field_extents...),
+    for (a, b) in _zip((inner.extent, inner.limit, inner.field_extents...),
                       (outer.extent, outer.limit, outer.field_extents...))
         isempty(a) || isempty(b) || (out[a] = b)
     end
@@ -12119,7 +12158,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
     scope = _JaxScope(contextual ? ctx.scope : nothing; same_step = contextual)
     params, passed = String[], String[]
     arguments = contextual ? inputs :
-        [_jax_function_input!(ctx, scope, params, passed, n, a) for (n, a) in zip(names, inputs)]
+        [_jax_function_input!(ctx, scope, params, passed, n, a) for (n, a) in _zip(names, inputs)]
     guard = contextual ? nothing : _jax_function_guard!(ctx, scope, params, passed)
     running = lane === nothing ? nothing : _jax_identifier(scope.used, :running)
     if cached === nothing
@@ -12169,7 +12208,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         push!(lines, "    return " * returned)
         _jax_literal_child_boundary!(lines, ctx, f, name, v, arguments, params, contextual)
         if contextual
-            foreach(line -> _jax_emit!(ctx, line), lines)
+            _each(line -> _jax_emit!(ctx, line), lines)
         else
             push!(ctx.mod.helpers, join(lines, "\n"))
         end
@@ -12215,7 +12254,7 @@ function _jax_function_result(ctx, v)
     flat = Pair{String,_JaxFlatRows}[]
     extents = isempty(v.field_extents) ? (v.extent,) : v.field_extents
     returned_extents = isempty(v.field_extents) ? (result.extent,) : result.field_extents
-    for (extent, returned_extent) in zip(extents, returned_extents)
+    for (extent, returned_extent) in _zip(extents, returned_extents)
         isempty(extent) && continue
         rows = _jax_flat_positions(ctx, extent)
         rows === nothing || push!(flat, returned_extent => _JaxFlatRows(pack(rows.total), rows.prefix))
@@ -12353,7 +12392,7 @@ function _jax_function_input!(ctx, scope, params, passed, hint, v::_PyVal, T::_J
         return _PyVal(v.code, _JaxCallable(_JaxClosure(T.f.F, captures)), v.static)
     elseif T.f isa _JaxLambda
         captures = [_jax_function_input!(ctx, scope, params, passed, Symbol(hint, :_, n), a)
-                    for (n, a) in zip(T.f.capture_names, T.f.captures)]
+                    for (n, a) in _zip(T.f.capture_names, T.f.captures)]
         return _PyVal(v.code, _JaxCallable(_JaxLambda(
             T.f.params, T.f.param_types, T.f.body, T.f.source_module,
             T.f.capture_names, captures, T.f.source_captures, T.f.write_error)), v.static)
@@ -12442,7 +12481,7 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
     # bound. An assignment binds the authored local's name.
     uses = zeros(Int, length(ci.code))
     count_uses(x) = x isa Core.SSAValue ? (uses[x.id] += 1; nothing) :
-        x isa Expr ? foreach(count_uses, x.args) : nothing
+        x isa Expr ? _each(count_uses, x.args) : nothing
     for st in ci.code
         st isa Core.ReturnNode ? (isdefined(st, :val) && count_uses(st.val)) :
         st isa Core.GotoIfNot ? count_uses(st.cond) : count_uses(st)
@@ -12617,7 +12656,7 @@ function _jax_lowered_kwcall(ctx::_JaxContext, args, value, fields)
     names = fieldnames(nt.T)
     values = args[1] isa Core.SSAValue && haskey(fields, args[1].id) ? fields[args[1].id] :
         [_jax_tuple_element(ctx, nt, _PyVal(string(k), Int, true)) for k in eachindex(names)]
-    kw = Pair{Symbol,_PyVal}[n => v for (n, v) in zip(names, values)]
+    kw = Pair{Symbol,_PyVal}[n => v for (n, v) in _zip(names, values)]
     _jax_call(ctx, _jax_function_of(value(args[2])), _PyVal[value(a) for a in args[3:end]], kw)
 end
 # The values a lowered `Core.tuple(...)` call (and a `NamedTuple{names}` of
@@ -13029,7 +13068,7 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
     end
     # The plan's input checks (`InputCheck`), once its values are known: each
     # translates as its function's JAX translation, usually a runtime check.
-    foreach(run_check!, pending)
+    _each(run_check!, pending)
 end
 # An input check of a plan over `g`, and whether the scope holds its arguments.
 _jax_input_check!(ctx::_JaxContext, g::Graph, c::InputCheck) =
@@ -13092,7 +13131,7 @@ function _jax_plan_recipe_body!(ctx::_JaxContext, p::Plan, recipe::Recipe)
     length(outputs) == length(recipe.outputs) ||
         _jax_error("recipe produced ", length(outputs), " values for ",
                    length(recipe.outputs), " outputs", _jax_where(ctx))
-    for (v, val) in zip(recipe.outputs, outputs)
+    for (v, val) in _zip(recipe.outputs, outputs)
         id = canon_id(p.graph, v.id)
         # A collateral output never replaces a value already computed.
         any(s -> haskey(s.values, id), _jax_scope_chain(ctx.scope)) && continue
@@ -13263,7 +13302,7 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
                           function_body::Bool = false)
     saved = (ctx.locals, ctx.source_module, ctx.captures, ctx.host, ctx.unbound)
     ctx.unbound = Dict{Symbol,_JaxScope}()
-    ctx.locals = Dict{Symbol,_PyVal}(zip(names, inputs))
+    ctx.locals = Dict{Symbol,_PyVal}(_zip(names, inputs))
     _jax_slots_inputs!(ctx, inputs)
     ctx.source_module = mod
     ctx.captures = captures
@@ -13302,7 +13341,7 @@ function _jax_branch(ctx::_JaxContext, p::Plan, recipe::Recipe, b::_KernelBranch
         _jax_error("a branch whose source is not an `if`, `&&` or `||`", _jax_where(ctx))
     then_ex, else_ex = source.head === :if ? (source.args[2], source.args[3]) :
         source.head === :&& ? (source.args[2], false) : (true, source.args[2])
-    env = Dict{Symbol,_PyVal}(zip(names, inputs))
+    env = Dict{Symbol,_PyVal}(_zip(names, inputs))
     mod = _jax_source_module(recipe.op)
     # The branch's source closes over the values its record captured (a
     # distribution's `prepared standardized` child, say).
@@ -13311,7 +13350,7 @@ function _jax_branch(ctx::_JaxContext, p::Plan, recipe::Recipe, b::_KernelBranch
     condition === nothing &&
         (condition = _jax_source_expr(ctx, source.args[1], names, inputs, mod, captures))
     # Each arm input is the branch's input of its name, for the stable rewrites.
-    links = Dict{Symbol,Any}(n => (p, v) for (n, v) in zip(names, recipe.inputs)
+    links = Dict{Symbol,Any}(n => (p, v) for (n, v) in _zip(names, recipe.inputs)
                              if count(==(n), names) == 1)
     arm(spec, ex) = spec isa Plan ? () -> _jax_arm_plan(ctx, spec, env, links) :
         () -> _jax_arm_expr(ctx, p, recipe, ex, names, inputs, mod, captures)
@@ -13417,7 +13456,7 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
     if guarded_axes !== nothing
         tables = Set{_PyVal}()
         selectors = Set{String}()
-        for (port, mapped) in zip(p.have, guarded_axes)
+        for (port, mapped) in _zip(p.have, guarded_axes)
             v = inner.values[canon_id(p.graph, port.id)]
             v.T isa Type || continue
             if mapped && v.T <: Integer && v.T !== Bool
@@ -13736,7 +13775,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         # (a scan's tuple step outputs: their first column), so each cell
         # receives one flag.
         masks = ["jnp.broadcast_to(" * mask * ", " * _py_atom(_jax_mapped_array(v)) *
-                 ".shape[:" * string(R) * "])" for (v, mask) in zip(axis_inputs[padded], masks)]
+                 ".shape[:" * string(R) * "])" for (v, mask) in _zip(axis_inputs[padded], masks)]
         push!(axes, "0")
         push!(args, foldl((a, b) -> "jnp.logical_and(" * a * ", " * b * ")", masks))
     end
@@ -13759,7 +13798,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         if ctx.mod.layout !== :chains
             widen = _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
             call_args = [axis == "0" ? widen * "(" * arg * ", " * shape * ")" : arg
-                         for (arg, axis) in zip(args, axes)]
+                         for (arg, axis) in _zip(args, axes)]
         end
         shapes = [shape]
     end
@@ -13772,7 +13811,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
        (E <: Number || _jax_numeric_tuple(E) || _jax_numeric_namedtuple(E)) && !only(with_length) &&
        all(i -> !mapped[i] || eltype(inputs[i].T) <: Number, eachindex(inputs)) &&
        !recipe.effectful && !any(r -> r.effectful, body.recipes) && _JAX_EFFECTS[] == effects_before
-        axis_ids = ValueId[canon_id(p.graph, v.id) for (v, maps) in zip(recipe.inputs, mapped) if maps]
+        axis_ids = ValueId[canon_id(p.graph, v.id) for (v, maps) in _zip(recipe.inputs, mapped) if maps]
         record_reads = get(ctx.mod.helper_names, (:cell_record_reads, cell_scope), nothing)
         reads = record_reads === nothing ? Tuple{Int,Int}[] :
             [(table, selector) for (_, table, selector) in record_reads.reads]
@@ -14077,7 +14116,7 @@ end
 # by more than its value (`row.shape`, `row[i]`).
 function _jax_outer_extent(extent::AbstractString, params, args, axes;
                            field_lengths = Dict{String,Tuple{String,String}}())
-    mapping = Dict(zip(params, zip(args, axes)))
+    mapping = Dict(_zip(params, _zip(args, axes)))
     out = IOBuffer()
     last = 1
     for m in eachmatch(r"(?<![.\w])[A-Za-z_]\w*", extent)
@@ -14147,7 +14186,7 @@ function _jax_scan_plate_read(ctx, x, i)
     E = eltype(x.T)
     code = if cell !== nothing
         args = [mapped ? _py_atom(arg) * "[" * at * "]" : arg
-                for (arg, mapped) in zip(cell.args, cell.mapped)]
+                for (arg, mapped) in _zip(cell.args, cell.mapped)]
         # vmap turns scalar literals returned by a cell into array leaves too.
         "jax.tree_util.tree_map(jnp.asarray, " * cell.name * "(" * join(args, ", ") * "))"
     elseif E <: Number
@@ -14623,6 +14662,10 @@ struct JAXFunction
     # Only the emitted host preparation has raw data ports. Keep their symbols
     # with the function when a caller extends the module with more functions.
     data_symbols::Union{Nothing,Vector{Symbol}}
+    JAXFunction(name, inputs, outputs, data_symbols) =
+        new(_field(String, name), _field(Vector{Pair{String,Any}}, inputs),
+            _field(Vector{Pair{String,Any}}, outputs),
+            _field(Union{Nothing,Vector{Symbol}}, data_symbols))
 end
 JAXFunction(name, inputs, outputs) = JAXFunction(name, inputs, outputs, nothing)
 
@@ -15230,7 +15273,7 @@ function _jax_promoted_recipes(p::Plan, values::Vector{Value}, promoted)
         for r in Iterators.reverse(recipes)
             any(o -> canon_id(g, o.id) in needed, r.outputs) || continue
             push!(read, r.id)
-            foreach(v -> (cid = canon_id(g, v.id); cid in inputs || push!(needed, cid)), r.inputs)
+            _each(v -> (cid = canon_id(g, v.id); cid in inputs || push!(needed, cid)), r.inputs)
         end
         read
     end
@@ -15267,7 +15310,7 @@ function _jax_definition_cover(p::Plan, r::Recipe, defined)
             if _jax_promotable(defined, q)
                 q.id in cover || push!(cover, q.id)
             else
-                foreach(o -> push!(queue, canon_id(g, o.id)), q.outputs)
+                _each(o -> push!(queue, canon_id(g, o.id)), q.outputs)
             end
         end
     end
@@ -15297,7 +15340,7 @@ function _jax_reads_data_alone(plans, ports, id::Int)
             else
                 q = get(p.producer, cid, nothing)
                 q === nothing && return false
-                foreach(v -> push!(queue, canon_id(g, v.id)), q.inputs)
+                _each(v -> push!(queue, canon_id(g, v.id)), q.inputs)
             end
         end
     end
@@ -15324,7 +15367,7 @@ function _jax_upstream_recipes(plans, name::Symbol, excluded, defined)
             r = get(producer, id, nothing)
             r === nothing && continue
             r.id in excluded && (defined === nothing || _jax_promotable(defined, r)) && push!(found, r.id)
-            foreach(v -> push!(queue, canon_id(g, v.id)), r.inputs)
+            _each(v -> push!(queue, canon_id(g, v.id)), r.inputs)
         end
     end
     found
@@ -15486,9 +15529,9 @@ function _jax_binder_names!(out::Set{Symbol}, target)
         if target.head === :(::) && length(target.args) == 2
             _jax_binder_names!(out, target.args[1])
         elseif target.head === :tuple
-            foreach(t -> _jax_binder_names!(out, t), target.args)
+            _each(t -> _jax_binder_names!(out, t), target.args)
         elseif target.head === :parameters
-            foreach(t -> _jax_binder_names!(out, t isa Expr && t.head in (:(=), :kw) ? t.args[1] : t),
+            _each(t -> _jax_binder_names!(out, t isa Expr && t.head in (:(=), :kw) ? t.args[1] : t),
                     target.args)
         elseif target.head === :kw && length(target.args) == 2
             _jax_binder_names!(out, target.args[1])
@@ -15504,7 +15547,7 @@ function _jax_target_type_reads!(out::Vector{Symbol}, target, bound::Set{Symbol}
         _jax_symbols_read!(out, target.args[end], bound)
         length(target.args) == 2 && _jax_target_type_reads!(out, target.args[1], bound)
     elseif target.head in (:tuple, :parameters)
-        foreach(t -> _jax_target_type_reads!(out, t, bound), target.args)
+        _each(t -> _jax_target_type_reads!(out, t, bound), target.args)
     elseif target.head === :kw && length(target.args) == 2
         _jax_target_type_reads!(out, target.args[1], bound)
         _jax_symbols_read!(out, target.args[2], bound)
@@ -15643,7 +15686,7 @@ function _jax_symbols_read!(out::Vector{Symbol}, ex, bound::Set{Symbol} = Set{Sy
             end
             return out
         end
-        foreach(a -> _jax_symbols_read!(out, a, bound), ex.args)
+        _each(a -> _jax_symbols_read!(out, a, bound), ex.args)
     end
     out
 end
@@ -15776,7 +15819,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             values = isempty(computed_natively) ? () :
                 _prepare_plan(native_plan)((data[v.name] for v in split.raw)...)
             found = Dict{ValueId,Any}(canon_id(g, v.id) => typeof(x) for (v, x) in
-                zip(computed_natively, _partial_prefix_values(computed_natively, values)))
+                _zip(computed_natively, _partial_prefix_values(computed_natively, values)))
             Any[get(found, canon_id(g, v.id), nothing) for v in split.constants]
         catch
             nothing
@@ -15836,20 +15879,20 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
     # Record the complete boundary once the functions have requested their
     # bounds. The raw keys and symbols follow the same final parameter order.
     pushfirst!(functions, JAXFunction("prepare_data",
-        [n => T for (n, T) in zip(param_names, raw_types)],
-        [n => T for (n, T) in zip(prepared_names, prepared_types)],
+        [n => T for (n, T) in _zip(param_names, raw_types)],
+        [n => T for (n, T) in _zip(prepared_names, prepared_types)],
         Symbol[v.name for v in params]))
     bodies[prepare_body] = _jax_packed_return(mod, bodies[prepare_body],
                                               _jax_prepared_scalars(prepared_names, prepared_types))
     meta = (INPUTS = Tuple(first(io) for io in functions[2].inputs),
             PREPARED = [n => _jax_input_metadata(T)
-                        for (n, T) in zip(prepared_names, prepared_types)])
+                        for (n, T) in _zip(prepared_names, prepared_types)])
     defs === nothing && return meta
     # With definitions, `DATA` describes `prepare_data`'s own parameters, and
     # `UNTRANSLATED` the definitions it takes as inputs (none when every
     # definition has a host translation).
     merge(meta, (DATA = [n => _jax_input_metadata(T)
-                         for (n, T) in zip(param_names, raw_types)],
+                         for (n, T) in _zip(param_names, raw_types)],
                  UNTRANSLATED = Dict{String,String}(String(n) => untranslated[n].message
                      for (n, _) in defs if haskey(untranslated, n) &&
                          any(v -> v.name === n, params))))
@@ -15921,7 +15964,7 @@ end
 
 function _jax_nested_results!(mod, plan, types)
     g = plan.graph
-    inputs = Set{ValueId}(canon_id(g, v.id) for (v, T) in zip(plan.have, types) if _jax_nested_rows(T))
+    inputs = Set{ValueId}(canon_id(g, v.id) for (v, T) in _zip(plan.have, types) if _jax_nested_rows(T))
     isempty(inputs) && return
     deps = _plate_dependencies(plan, inputs).values
     for v in plan.want
@@ -16031,7 +16074,7 @@ function _jax_functions!(mod, bodies, functions, plans, types;
                 _jax_docstring(something(get(function_docs, fname, nothing), _jax_default_doc(w)), "    ")]
             push!(blocks, _JaxEntry(fname, wrapper, shared.name, [repr(String(fname)); args]))
             emitted[fname] = JAXFunction(name, copy(shared.inputs),
-                [String(v.name) => x.T for (v, x) in zip(q.want, wants)])
+                [String(v.name) => x.T for (v, x) in _zip(q.want, wants)])
         end
     end
     for b in blocks
@@ -16069,7 +16112,7 @@ function _jax_record_entry(code::AbstractString, @nospecialize(T))
         "jnp.asarray(" * code * _jax_input_dtype(T) * ")"
     _jax_is_tuple(T) || return nothing
     reads = [code * "[" * string(k - 1) * "]" for k in 1:fieldcount(T)]
-    fields = [_jax_record_entry(r, F) for (r, F) in zip(reads, fieldtypes(T))]
+    fields = [_jax_record_entry(r, F) for (r, F) in _zip(reads, fieldtypes(T))]
     all(isnothing, fields) && return nothing
     "(" * join(map(something, fields, reads), ", ") * (length(fields) == 1 ? ",)" : ")")
 end
@@ -16137,7 +16180,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
     # (after the first `keyword_from`) is read from `**prepared` by its key
     # (`_jax_key_name`) into a local, respelled when Python reserves the key.
     input_locals = String[]
-    for (k, (v, T)) in enumerate(zip(p.have, argtypes))
+    for (k, (v, T)) in enumerate(_zip(p.have, argtypes))
         keyed = names !== nothing && keyword_from !== nothing && k > keyword_from
         key = names === nothing ? _jax_identifier(scope.used, v.name) :
             keyed ? names[k] : (push!(scope.used, names[k]); names[k])
@@ -16302,7 +16345,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
                 kind in (:row_layout, :map_rows, :padded_map_rows, :scan_rows, :subject_scan, :record_rows, :requested_rows, :partition_rows) && push!(schedules, bn)
                 kind in (:record_rows, :requested_rows) && push!(optional_schedules, bn)
             end
-            for ((pn, _), local_name) in zip(inputs[keyword_from+1:end], input_locals[keyword_from+1:end])
+            for ((pn, _), local_name) in _zip(inputs[keyword_from+1:end], input_locals[keyword_from+1:end])
                 value = "prepared[\"" * pn * "\"]"
                 pn in optional_schedules && (value = "prepared.get(\"" * pn * "\")")
                 # Closed-over host arrays have to support traced indexing as
@@ -16320,7 +16363,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
     end
     append!(lines, scope.lines)
     returned === nothing || push!(lines, "    return " * returned)
-    lines, JAXFunction(name, inputs, [String(v.name) => x.T for (v, x) in zip(p.want, wants)])
+    lines, JAXFunction(name, inputs, [String(v.name) => x.T for (v, x) in _zip(p.want, wants)])
 end
 
 function _jax_result_code(ctx, w, wants, plan; public_arrays)
@@ -16468,7 +16511,7 @@ function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
                                arrays = true) for i in 1:fieldcount(v.T)]
         code = v.T <: NamedTuple ?
             "{" * join((repr(string(n)) * ": " * x.code
-                        for (n, x) in zip(fieldnames(v.T), fields)), ", ") * "}" :
+                        for (n, x) in _zip(fieldnames(v.T), fields)), ", ") * "}" :
             _jax_tuple_code(fields)
         return _PyVal(code, v.T, false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
     end

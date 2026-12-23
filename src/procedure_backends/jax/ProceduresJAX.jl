@@ -14,7 +14,7 @@ after another. It reads only what `Procedures` exports.
 module ProceduresJAX
 
 using ..Procedures
-import ..ReactiveKernels: _JAX_ANY_ACTIVE
+import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _zip
 
 export jax_function, jax_prelude, jax_static
 
@@ -287,7 +287,7 @@ end
 # --- steps ------------------------------------------------------------------------
 
 function _print!(w::Printer, out, indent, scope::Scope, block::Vector{Step}, live, known)
-    for (s, l, k) in zip(block, live, known)
+    for (s, l, k) in _zip(block, live, known)
         w.site = w.numbered
         w.numbered += length(sites(s))
         _print!(w, out, indent, scope, s, l, k)
@@ -302,7 +302,7 @@ function _sized(w::Printer, scope::Scope, names, place)
             " and has no sizes; JAX needs `Reserve(:", origin, "; like = …)` or `Reserve(:", origin, "; size = …)`")
     end
 end
-_written!(scope::Scope, names) = foreach(n -> delete!(scope.unsized, n), names)
+_written!(scope::Scope, names) = _each(n -> delete!(scope.unsized, n), names)
 
 # The first failure site of the current step.
 function _check!(w::Printer, out, indent, scope::Scope, condition, site::ErrorSite)
@@ -318,7 +318,7 @@ end
 
 function _print!(w::Printer, out, indent, scope::Scope, s::Call, live, known)
     if s.callee isa Mapped
-        lengths = [_id(w, n) * ".shape[-1]" for (n, flag) in zip(s.inputs, s.callee.mapped) if flag]
+        lengths = [_id(w, n) * ".shape[-1]" for (n, flag) in _zip(s.inputs, s.callee.mapped) if flag]
         length(lengths) > 1 && _require!(out, indent, "not " * join(lengths, " == "), MAPPED_LENGTHS)
         _require!(out, indent, first(lengths) * " < 1", MAPPED_EMPTY)
     end
@@ -329,9 +329,9 @@ end
 
 function _assign!(w::Printer, out, indent, scope::Scope, destinations, sources)
     origins = [get(scope.unsized, n, nothing) for n in sources]
-    moves = [(d, n) for (d, n) in zip(destinations, sources) if d !== n]
+    moves = [(d, n) for (d, n) in _zip(destinations, sources) if d !== n]
     isempty(moves) || _emit(out, indent, join(_ids(w, first.(moves)), ", "), " = ", join(_ids(w, last.(moves)), ", "))
-    for (d, origin) in zip(destinations, origins)
+    for (d, origin) in _zip(destinations, origins)
         origin === nothing ? delete!(scope.unsized, d) : (scope.unsized[d] = origin)
     end
 end
@@ -358,7 +358,7 @@ function _placeholder(w::Printer, @nospecialize(T))
     parts = [_placeholder(w, F) for F in fieldtypes(T)]
     any(isnothing, parts) && return nothing
     T <: Tuple && return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
-    "{" * join((_quoted(String(n)) * ": " * part for (n, part) in zip(fieldnames(T), parts)), ", ") * "}"
+    "{" * join((_quoted(String(n)) * ": " * part for (n, part) in _zip(fieldnames(T), parts)), ", ") * "}"
 end
 
 _size_entry(w::Printer, entry) = entry isa Int ? string(entry) :
@@ -528,7 +528,7 @@ function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
         return _written!(scope, results)
     elseif s.mark === nothing && _selects(w, scope, s, live)
         values = [isempty(arm) ? _packed(given) : string(f, "(", join(_ids(w, operands), ", "), ")")
-                  for (arm, f) in zip(blocks(s), functions)]
+                  for (arm, f) in _zip(blocks(s), functions)]
         text = length(given) == 1 ? "jnp.where(" * join([condition; values], ", ") * ")" :
             "(jnp.where($condition, *arms) for arms in zip(" * join(values, ", ") * "))"
         _emit(out, indent, _listed(given), " = ", text)
@@ -679,7 +679,7 @@ _is_integer(@nospecialize(T)) = T <: Integer && T !== Bool
 # traces, given the static inputs.
 function _unknown(p::Procedure, static)
     found = length(unknown_sizes(p, static))
-    walk(block, known) = for (s, k) in zip(block, known)
+    walk(block, known) = for (s, k) in _zip(block, known)
         found += s isa Repeat && s.independent && !(s.count in k.before)
         foreach(walk, blocks(s), k.inner)
     end

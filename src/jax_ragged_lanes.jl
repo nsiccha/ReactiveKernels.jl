@@ -86,7 +86,7 @@ def _rk_lane_domain(columns, condition, nconditions):
 
 function _jax_ragged_lane_prefix(ctx, op, inputs, mapped, condition)
     domain = _jax_helper!(ctx, "_rk_lane_domain", _JAX_RAGGED_LANE_DOMAIN)
-    columns = join((v.code for (v, m) in zip(inputs, mapped) if m), ", ")
+    columns = join((v.code for (v, m) in _zip(inputs, mapped) if m), ", ")
     entries = _jax_fresh(ctx, :entries)
     indices = cumsum(mapped) .- 1
     args = [mapped[i] ? "$entries[$(indices[i])]" : v.code for (i, v) in enumerate(inputs)]
@@ -324,7 +324,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     any(mapped) || return whole()
     scalar_rows = [mapped[i] && _jax_lane_scalar_row_type(v.T) && isempty(v.extent)
                    for (i, v) in enumerate(base)]
-    for (i, (v, per_row)) in enumerate(zip(base, mapped))
+    for (i, (v, per_row)) in enumerate(_zip(base, mapped))
         supported = per_row ? (scalar_rows[i] || _jax_lane_row_type(v.T) && !_jax_outer_rows(v)) :
                               v.T isa Type && v.T <: Real && isempty(v.extent)
         supported || return whole()

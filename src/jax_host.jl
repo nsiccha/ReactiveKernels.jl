@@ -353,7 +353,7 @@ function _host_targets(exs)
         elseif target isa Symbol
             push!(names, target)
         elseif target isa Expr && target.head === :tuple
-            foreach(t -> target!(t, names), _jax_target_parts(target))
+            _each(t -> target!(t, names), _jax_target_parts(target))
         end
     end
     walk(ex) = begin
@@ -363,9 +363,9 @@ function _host_targets(exs)
         if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
             target!(ex.args[1], _jax_dotted_store(ex) ? written : assigned)
         end
-        foreach(walk, ex.args)
+        _each(walk, ex.args)
     end
-    foreach(walk, exs)
+    _each(walk, exs)
     assigned, written, nested
 end
 
@@ -385,9 +385,9 @@ function _host_grown(exs)
             s = root(ex.args[2])
             s === nothing || push!(grown, s)
         end
-        foreach(walk, ex.args)
+        _each(walk, ex.args)
     end
-    foreach(walk, exs)
+    _each(walk, exs)
     grown
 end
 
@@ -696,11 +696,11 @@ function _host_iterable(ctx::_JaxContext, iter)
         args = iter.args[2:end]
         if f === Colon() && length(args) == 2
             lo, hi = _jax_expr(ctx, args[1]), _jax_expr(ctx, args[2])
-            foreach(v -> _jax_python_value(ctx, v), (lo, hi))
+            _each(v -> _jax_python_value(ctx, v), (lo, hi))
             return "range(" * lo.code * ", " * _jax_plus_one(hi) * ")", Int
         elseif f === Colon() && length(args) == 3
             lo, step, hi = (_jax_expr(ctx, a) for a in args)
-            foreach(v -> _jax_python_value(ctx, v), (lo, step, hi))
+            _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
             stop = "(" * hi.code * ") + (1 if " * step.code * " > 0 else -1)"
             return "range(" * lo.code * ", " * stop * ", " * step.code * ")", Int
         elseif f === eachindex && length(args) > 1
@@ -869,7 +869,7 @@ function _host_nested_function!(ctx::_JaxContext, hint, params::Vector{Symbol}, 
     ctx.host = saved[2] === nothing ? nothing : _HostState(Set{String}(names); in_function = true)
     ctx.scope = inner
     v = try
-        for (p, n, T) in zip(params, names, types)
+        for (p, n, T) in _zip(params, names, types)
             ctx.locals[p] = _PyVal(n, T, true)
         end
         _jax_python_value(ctx, _host_read(ctx, build()))
@@ -1910,7 +1910,7 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     end
     out_var = _jax_fresh(ctx, :plate_out)
     shared_vars = String[]
-    for (o, has_ext) in zip(split.outputs, setup_extents)
+    for (o, has_ext) in _zip(split.outputs, setup_extents)
         push!(shared_vars, _jax_fresh(ctx, o.name))
         has_ext && push!(shared_vars, _jax_fresh(ctx, Symbol(o.name, :_n)))
     end
@@ -1993,7 +1993,7 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxCa
         return _PyVal(v.code, _JaxCallable(_JaxClosure(T.f.F, captures)), true)
     elseif T.f isa _JaxLambda
         captures = [_host_function_input!(scope, params, passed, Symbol(hint, :_, n), a)
-                    for (n, a) in zip(T.f.capture_names, T.f.captures)]
+                    for (n, a) in _zip(T.f.capture_names, T.f.captures)]
         return _PyVal(v.code, _JaxCallable(_JaxLambda(
             T.f.params, T.f.param_types, T.f.body, T.f.source_module,
             T.f.capture_names, captures, T.f.source_captures, T.f.write_error)), true)
@@ -2041,7 +2041,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         scope = _JaxScope()
         params, passed = String[], _PyVal[]
         locals = Dict{Symbol,_PyVal}(n => _host_function_input!(scope, params, passed, n, a)
-                                    for (n, a) in zip(names, inputs))
+                                    for (n, a) in _zip(names, inputs))
         scope, params, passed, locals
     end
     _, params, passed, _ = frame()
@@ -2101,7 +2101,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
     T = ctx.mod.helper_names[(:host_traceable_type, name)]
     owned = ctx.mod.helper_names[(:host_traceable_owned, name)]::Dict{String,Symbol}
     passed = [haskey(owned, p) ? _host_mutable_argument!(ctx, f, a, owned[p]) : a
-              for (p, a) in zip(params, passed)]
+              for (p, a) in _zip(params, passed)]
     symbols = ctx.mod.helper_names[(:host_traceable_symbols, name)]
     _jax_bind!(ctx, :value, _PyVal(name * "(" * _jax_args(passed) * ")", T, true,
                                  "", "", 0, symbols))
@@ -2404,7 +2404,7 @@ end
 # The prepared scalars a Python number can pack into: `PREPARED`'s entries of
 # rank 0 whose type is a Julia `Bool`, integer or float, with their dtypes.
 _jax_prepared_scalars(names, types) = Pair{String,String}[
-    n => _jax_dtype_name(T) for (n, T) in zip(names, types)
+    n => _jax_dtype_name(T) for (n, T) in _zip(names, types)
     if T isa Type && T <: Union{Bool,Integer,AbstractFloat} && _jax_dtype_name(T) != "object"]
 
 # Static bounds of prepared integer arrays, for ranges whose ends are their
@@ -2989,7 +2989,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
         x.id in selected && continue
         any(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
         push!(selected, x.id)
-        foreach(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
+        _each(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
     end
     computed = Recipe[x for x in pre if x.id in selected]
     # The rest of the cell, without the recipes only the targets read.
@@ -2999,7 +2999,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
         x.id in target_ids && continue
         any(o -> canon_id(cg, o.id) in need, x.outputs) || continue
         push!(rest, x)
-        foreach(v -> push!(need, canon_id(cg, v.id)), x.inputs)
+        _each(v -> push!(need, canon_id(cg, v.id)), x.inputs)
     end
     reverse!(rest)
     # The targets' values the rest reads, in order of first use.
@@ -3188,7 +3188,7 @@ function _jax_cell_refused(mod::_JaxModule, op::_JaxCellPrefix, e::JAXEmissionEr
     for x in op.plan.recipes
         any(v -> canon_id(g, v.id) in failed, x.inputs) || continue
         push!(refused, x.id)
-        foreach(o -> push!(failed, canon_id(g, o.id)), x.outputs)
+        _each(o -> push!(failed, canon_id(g, o.id)), x.outputs)
     end
     targets = Int[t for t in op.targets if t in refused]
     isempty(targets) ? copy(op.targets) : targets
@@ -3324,7 +3324,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         independent = Recipe[]
         for r in pre
             if r.id in host_constants || any(v -> canon_id(g, v.id) in dependent, r.inputs)
-                foreach(o -> push!(dependent, canon_id(g, o.id)), r.outputs)
+                _each(o -> push!(dependent, canon_id(g, o.id)), r.outputs)
             else
                 push!(independent, r)
             end
@@ -3338,7 +3338,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         for r in Iterators.reverse(independent)
             any(o -> canon_id(g, o.id) in needed, r.outputs) || continue
             push!(kept, r)
-            foreach(v -> push!(needed, canon_id(g, v.id)), r.inputs)
+            _each(v -> push!(needed, canon_id(g, v.id)), r.inputs)
         end
         residual = [reverse!(kept); residual]
         # A derivative kernel's call whose constant arguments read data:
@@ -3389,12 +3389,12 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                 # shared structural constant belongs to the compiled program.
                 body = r.op.kernel.plan
                 bound = Set{ValueId}(canon_id(body.graph, port.id)
-                    for (port, input) in zip(body.have, r.inputs)
+                    for (port, input) in _zip(body.have, r.inputs)
                     if canon_id(g, input.id) in dependent)
                 refused = Set{Int}(id for ((plate, id), _) in cell_reasons if plate == r.id)
                 pre_cell, _, _ = _partial_split(body, bound, refused)
                 types = Dict{ValueId,Any}()
-                for (port, T, iterated) in zip(body.have, input_types, mapped)
+                for (port, T, iterated) in _zip(body.have, input_types, mapped)
                     types[canon_id(body.graph, port.id)] = iterated ? eltype(T) : _jax_unref(T)
                 end
                 for producer in pre_cell
@@ -3479,7 +3479,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     for r in Iterators.reverse(prefix)
         any(o -> canon_id(g, o.id) in needed, r.outputs) || continue
         push!(kept, r)
-        foreach(v -> push!(needed, canon_id(g, v.id)), r.inputs)
+        _each(v -> push!(needed, canon_id(g, v.id)), r.inputs)
     end
     prefix = reverse!(kept)
     raw = Value[v for v in p1.have if v.name in data_ports]
@@ -3626,7 +3626,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
                         ", (" * py_tuple(repr.(param_names[keyword])) * "))")
     end
     known = Dict{Symbol,_PyVal}()
-    for (v, T, param) in zip(params, raw_types, input_locals)
+    for (v, T, param) in _zip(params, raw_types, input_locals)
         known[v.name] = _PyVal(param, T, true)
         code = _host_input!(ctx, param, T)
         code == param || _jax_emit!(ctx, param * " = " * code)
@@ -3691,9 +3691,9 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     # A value without a binding's type (`types[i] === nothing`, one only
     # `prepare_data` computes) takes the translation's.
     types = types === nothing ? Any[v.T for v in values] :
-        Any[T === nothing ? v.T : T for (v, T) in zip(values, types)]
+        Any[T === nothing ? v.T : T for (v, T) in _zip(values, types)]
     entries = String[]
-    for (constant, v, T, name) in zip(split.constants, values, types, names)
+    for (constant, v, T, name) in _zip(split.constants, values, types, names)
         if _jax_translation_only(v)
             err = JAXEmissionError("returning a callable or reference from `prepare_data` has no host translation")
             producer = get(p.producer, canon_id(p.graph, constant.id), nothing)
@@ -3736,7 +3736,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
             label = chains ? "_rows" : "_padded"
             outputs = [_jax_fresh(ctx, Symbol(name, isempty(s) ? label : s)) for s in suffixes]
             _jax_emit!(ctx, join(outputs, ", ") * " = " * call)
-            append!(entries, (repr(name * s) * ": " * out for (s, out) in zip(suffixes, outputs)))
+            append!(entries, (repr(name * s) * ": " * out for (s, out) in _zip(suffixes, outputs)))
         elseif _host_is_numeric_array(T) || T isa Type && T <: AbstractArray{Char}
             push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
                            _host_dtype(eltype(T)) * ")")
@@ -3796,7 +3796,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         end
     end
     annotation(T) = _jax_ragged(T) ? "list" : T isa Type && T <: NamedTuple ? "dict" : _jax_annotation(T)
-    signature = String[n * ": " * annotation(T) for (k, (n, T)) in enumerate(zip(param_names, raw_types))
+    signature = String[n * ": " * annotation(T) for (k, (n, T)) in enumerate(_zip(param_names, raw_types))
                        if !(k in keyword)]
     if !isempty(keyword)
         kinds = unique(annotation(T) for T in raw_types[keyword])

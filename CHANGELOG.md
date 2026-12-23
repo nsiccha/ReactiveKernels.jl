@@ -44,6 +44,8 @@ are recorded in the git history only.
   on every call when it had 32 inputs or more. An input that the method writes
   before it reads it is no longer copied in, and a loop that carries many arrays
   compiles to less code.
+- The code that prints JAX stays compiled when JSON or DataStructures loads after
+  this package. The next text of the process took 31 s instead of 4 s.
 
 ## 0.2.270
 

@@ -116,7 +116,7 @@ function _jax_padded_reshape(ctx, x, dims, types)
     shape = _jax_fresh(ctx, :block_shape)
     valid = _jax_fresh(ctx, :valid_shape)
     helper = _jax_helper!(ctx, "_rk_block_shape", _JAX_BLOCK_SHAPE)
-    args = [T === Colon ? "None" : d.code for (T, d) in zip(types, sizes)]
+    args = [T === Colon ? "None" : d.code for (T, d) in _zip(types, sizes)]
     _jax_emit!(ctx, shape * ", " * valid * " = " * helper * "(" *
                     join([block.extent; args], ", ") * ")")
     _jax_masked_check(ctx, _PyVal(valid, Bool),

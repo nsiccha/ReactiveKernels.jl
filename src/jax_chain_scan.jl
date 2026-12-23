@@ -75,7 +75,7 @@ end
 # recipe consumes it. The same generated function also accepts regular rows.
 function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     names = ["x" * string(i) for i in eachindex(args)]
-    scalars = [_PyVal(n, _jax_eltype(a.T)) for (n, a) in zip(names, args)]
+    scalars = [_PyVal(n, _jax_eltype(a.T)) for (n, a) in _zip(names, args)]
     E = _jax_return_type(f, Any[v.T for v in scalars])
     E isa Type && E <: Number || return nothing
     scalar_fn = false
@@ -149,7 +149,7 @@ function _jax_chain_lookup_cell(p, types, each)
     ports = Dict(canon_id(p.graph, v.id) => i for (i, v) in enumerate(p.have))
     names = _recipe_source_names(r)
     length(names) == length(r.inputs) || return false
-    inputs = Dict(n => get(ports, canon_id(p.graph, v.id), 0) for (n, v) in zip(names, r.inputs))
+    inputs = Dict(n => get(ports, canon_id(p.graph, v.id), 0) for (n, v) in _zip(names, r.inputs))
     event_int(n) = get(inputs, n, 0) in each && types[inputs[n]] <: Integer
     mod = _jax_source_module(r.op)
     captures = _jax_source_captures(r.op)
@@ -353,7 +353,7 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     E <: Number || _jax_number_fields(E) || return nothing
     layout = if padded
         operands = String[]
-        for (i, lengths) in zip(each, keys)
+        for (i, lengths) in _zip(each, keys)
             push!(operands, lengths, something(_jax_ragged_port(ctx, args[i]), ""))
         end
         key = _jax_prepared_bound!(ctx, :padded_map_rows, operands...)
@@ -460,7 +460,7 @@ end
 function _jax_prefix_checks(ctx, inner, plan, inputs, mapped, guards)
     ports = Dict{String,Tuple{_PyVal,Bool}}()
     lengths = Dict{String,String}()
-    for (port, input, each) in zip(plan.have, inputs, mapped)
+    for (port, input, each) in _zip(plan.have, inputs, mapped)
         param = inner.values[canon_id(plan.graph, port.id)]
         ports[param.code] = (input, each)
         key = _jax_chain_key(ctx, input)
@@ -617,7 +617,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
     if guarded
         # A lifted operand may only span a subset of the outer broadcast. Use
         # subject order for mismatched domains or any failed prefix proof.
-        sizes = unique(_py_atom(_jax_mapped_array(v)) * ".shape[0]" for (v,m) in zip(inputs,mapped) if m)
+        sizes = unique(_py_atom(_jax_mapped_array(v)) * ".shape[0]" for (v,m) in _zip(inputs,mapped) if m)
         length(sizes) > 1 && push!(guards, join(sizes, " == "))
         condition = _PyVal(join(unique(guards), " and "), Bool, true)
         fast = () -> begin
@@ -660,7 +660,7 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     ports = Dict(id(v) => i for (i, v) in enumerate(body.have))
     inputs, mapped = copy(inputs), copy(mapped)
     cellports = copy(body.have)
-    shapes = [_py_atom(_jax_mapped_array(x)) * ".shape[:1]" for (x,m) in zip(inputs,mapped) if m]
+    shapes = [_py_atom(_jax_mapped_array(x)) * ".shape[:1]" for (x,m) in _zip(inputs,mapped) if m]
     domain = _PyVal("jnp.arange(np.broadcast_shapes(" * join(shapes, ", ") * ")[0])", Vector{Int})
     for r in body.recipes[1:pos-1]
         length(r.outputs) == 1 && all(v -> haskey(ports, id(v)), r.inputs) || return nothing
