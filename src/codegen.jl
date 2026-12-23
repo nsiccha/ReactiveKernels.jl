@@ -458,6 +458,31 @@ function _authored_plate_result_eltype(op::_AuthoredPlateOp{K,A},
     _plate_result_eltype(T, valtype(only(outputs(op.kernel))))
 end
 
+# The positions of a plate's atomic arguments (its second type parameter), for
+# code that holds a plate operation of unknown type.
+_plate_atomic_positions(@nospecialize(op::_AuthoredPlateOp)) = typeof(op).parameters[2]
+
+# The same answer while a program is prepared, where the argument types come as
+# a vector: one compiled method for every plate. A plate's kernel has a type of
+# its own, so the method above, which a plate call needs compiled for its own
+# types, was compiled once more for every plate of a program being typed, and
+# `Base.promote_op` with it.
+Base.@nospecializeinfer function _authored_plate_result_eltype(
+        @nospecialize(op::_AuthoredPlateOp), argtypes::Vector{Any})
+    A = _plate_atomic_positions(op)
+    element_types = Vector{Any}(undef, length(argtypes))
+    for position in eachindex(argtypes)
+        argtype = argtypes[position]
+        element_types[position] =
+            (position in A || argtype <: Number) ? argtype : eltype(argtype)
+    end
+    kernel = getfield(op, :kernel)
+    # `Base.promote_op(kernel, element_types...)`: `Union{}` for a `Union{}`
+    # argument, otherwise the inferred return type (`_inferred_recipe_type`).
+    T = something(_inferred_recipe_type(kernel, element_types), Union{})
+    _plate_result_eltype(T, valtype(only(outputs(kernel))))
+end
+
 @inline function _plate_result_eltype(::Type{T}, ::Type{D}) where {T,D}
     isconcretetype(T) && return T
     isconcretetype(D) && return D
@@ -8726,7 +8751,13 @@ function _recipe_inferred_output_types(recipe::Recipe, inputs)
     elseif recipe.op isa _LoweredOnlyOp
         Any
     elseif _all_of(t -> t isa Type, inputs)
-        _promote_op(recipe.op, inputs...)
+        # `_promote_op(recipe.op, inputs...)` by the one query every operation
+        # type shares (`_inferred_recipe_type`): called with an operation of
+        # unknown type, `_promote_op` is generated and compiled again for every
+        # operation type and input types asked about. A derivative rule keeps
+        # its own method, which answers with the type the rule was built with.
+        recipe.op isa DerivativeRule ? _promote_op(recipe.op, inputs...) :
+            something(_inferred_recipe_type(recipe.op, inputs), Union{})
     else
         Any
     end
