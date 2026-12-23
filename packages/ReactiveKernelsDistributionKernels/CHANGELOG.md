@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.45
+
+- `ReactiveKernels.flatppl_source` translates the check of a parameter that
+  depends on the trial point. The target answers NaN where Julia throws a
+  `DistributionParameterFailure`. This needs ReactiveKernels 0.2.257.
+
 ## 0.1.44
 
 - `flatppl_law` accepts selected mean and linked ports for negative

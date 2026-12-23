@@ -102,4 +102,73 @@ end
     @test_throws ArgumentError flatppl_law(D.gamma, ("s", "x"); ports=(:shape, :mu))
     @test_throws ArgumentError flatppl_law(normal, ("x", "y"); ports=(:mu, :phi))
 end
+
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+using .D: _checked_trial_distribution_parameter, _checked_distribution_parameter
+
+@kernel shape(a) = begin
+    w = exp(a)
+    y = _checked_trial_distribution_parameter(w / (1.0 + w), false)
+end
+@kernel shapes(a, b) = begin
+    w = exp.(a)
+    y = plate(w, b) do w, b
+        _checked_trial_distribution_parameter(w * (b * b), true)
+    end
+end
+@kernel square(a) = begin
+    y = _checked_trial_distribution_parameter(a * a, true)
+end
+@kernel selected(a) = begin
+    y = _checked_trial_distribution_parameter(ifelse(a > 0, sqrt(abs(a)), 2.0), false)
+end
+@kernel open_shape(a) = begin
+    y = _checked_trial_distribution_parameter(a, false)
+end
+@kernel shifted(a) = begin
+    y = _checked_trial_distribution_parameter(exp(a) - 1.0, false)
+end
+@kernel half_selected(a) = begin
+    y = _checked_trial_distribution_parameter(ifelse(a > 0, exp(a), a), false)
+end
+@kernel ordinary(a) = begin
+    y = _checked_distribution_parameter(exp(a), false)
+end
+
+@testset "A trial parameter check answers NaN where Julia rejects the point" begin
+    emit(k, d; kw...) = RK.flatppl_source(k, d; want=:y, kw...)
+    native(k, d) = RK.prepare(k; want=:y)(values(d)...)
+    # These texts use only operations that Julia spells the same way.
+    function target(src, d)
+        m = Module()
+        Core.eval(m, :(bound = $((; (Symbol(c) => v for (c, v) in src.constants)...))))
+        Core.eval(m, Meta.parseall(src.text))
+        Base.invokelatest(getfield(m, :kernel), (d[i] for i in src.inputs)...)
+    end
+    src = emit(shape, (; a=0.3))
+    for a in (0.3, -300.0, -700.0, 30.0)
+        @test target(src, (; a)) == native(shape, (; a)) > 0
+    end
+    for a in (-800.0, 800.0, NaN)
+        @test_throws RK.DistributionParameterFailure native(shape, (; a))
+        @test isnan(target(src, (; a)))
+    end
+    d = (a=[0.3, -1.0], b=[-2.0, 0.0])
+    @test target(emit(shapes, d), d) == native(shapes, d) == [exp(0.3) * 4, 0.0]
+    @test isequal(target(emit(shapes, d), (a=[0.3, NaN], b=d.b)), [exp(0.3) * 4, NaN])
+    @test target(emit(square, (; a=0.0)), (; a=-3.0)) == 9.0
+    for a in (4.0, -4.0)
+        @test target(emit(selected, (; a)), (; a)) == native(selected, (; a)) == 2.0
+    end
+    # Julia stops with an error at a negative number, which NaN would hide.
+    for k in (open_shape, shifted, half_selected)
+        @test_throws DomainError native(k, (; a=-0.3))
+        @test_throws "could be negative" emit(k, (; a=0.3))
+    end
+    @test_throws "FlatPPL has no exceptions" emit(ordinary, (; a=0.3))
+    src = emit(open_shape, (; a=0.3); nonnegative=(:a,))
+    @test target(src, (; a=0.3)) == 0.3
+    @test isnan(target(src, (; a=0.0)))
+end
 end
