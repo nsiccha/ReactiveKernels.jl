@@ -259,7 +259,7 @@ end
     @test src.text == RK.flatppl_source(same_name, data).text
     @test_throws "incompatible matrix" RK.flatppl_source(project, (X=data.X, b=x))
     @test_throws "empty input" RK.flatppl_source(project, (X=zeros(0,2), b=data.b))
-    @test_throws "lower-triangle semantics" RK.flatppl_source(actual_factor, (X=[4.0 0.0;1.0 2.0], b=data.b))
+    @test_throws "rk_cholesky_lower throws" RK.flatppl_source(actual_factor, (X=[4.0 0.0;1.0 2.0], b=data.b))
     window(offset,n) = RK.flatppl_source(packed, (; x, offset, n))
     @test window(0, 3).dims == (3,)
     @test window(0, 3).text == window(1, 2).text
@@ -2093,7 +2093,8 @@ end
     F = RK._FlatPPL
     ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
              active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
-             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}())
+             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}(),
+             literals=false)
     x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
     function read_arm(ex; context=ctx())
         F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
@@ -2561,8 +2562,9 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:scale)
     s = emit(scale, (; n=4))
     @test s.dims == ()
     @test s.inputs == [:n]
-    @test s.constants == ["scale_c1" => 0.01]
-    @test endswith(s.text, "(bound.scale_c1 * port1)")
+    # An integer input puts the constants into the text.
+    @test isempty(s.constants)
+    @test endswith(s.text, "(0.01 * port1)")
     @test emit(scale, (; n=23)).text == s.text
     for (k, expr) in ((left, "(port1 * port2)"), (right, "(port2 * port1)"),
                       (add, "(port1 + port2)"), (add_right, "(port2 + port1)"))
@@ -3280,6 +3282,7 @@ module FlatPPLDensityTermTests
 
 using Test
 import ReactiveKernels as RK
+import LinearAlgebra
 import LogExpFunctions
 import SpecialFunctions
 using ReactiveKernels: @kernel, @traceable, plate, scan, scalar_derivative_rule
@@ -3291,7 +3294,8 @@ native(k, d; want=RK._KERNEL_DEFAULT_BOUNDARY) = RK.prepare(k; want)(d...)
 # ifelse that evaluates both arms. A log of an unprotected operand in an arm
 # that is not selected therefore throws here, where the target would return a
 # NaN derivative.
-function evaluate(src, d)
+evaluate(src, d) = target(src)(d)
+function target(src)
     m = Module()
     Core.eval(m, :(const inf = Inf; divide(a, b) = a / b;
                    const loggamma = $(SpecialFunctions.loggamma);
@@ -3300,6 +3304,12 @@ function evaluate(src, d)
                    const lengthof = length; const indicesof = eachindex;
                    splitblocks(x, n) = collect(Iterators.partition(x, n));
                    joinblocks(x) = reduce(vcat, x); colstack(x) = reduce(hcat, x);
+                   rowstack(x) = permutedims(reduce(hcat, x)); const diag = $(LinearAlgebra.diag);
+                   # FlatPPL averages the triangles, and stops at a singular matrix.
+                   lower_cholesky(m) = Matrix($(LinearAlgebra.cholesky)(
+                       $(LinearAlgebra.Symmetric)((m .+ m') ./ 2, :L); check=false).L);
+                   linsolve(m, b) = all(isfinite, m) && $(LinearAlgebra.det)(m) != 0 ? m \ b :
+                       error("linsolve requires a nonsingular matrix");
                    record(; fields...) = (; fields...);
                    scan(f, init, xs, data) = accumulate((s, x) -> f(s, x, data), xs; init);
                    standard_module(name, version) = (name, version) == ("special-functions", "0.1") ?
@@ -3307,7 +3317,7 @@ function evaluate(src, d)
                    const bound = $((; (Symbol(k) => v for (k, v) in src.constants)...))))
     include_string(m, src.text)
     f = Core.eval(m, Symbol(src.name))
-    isempty(src.inputs) ? f : Base.invokelatest(f, (d[n] for n in src.inputs)...)
+    d -> isempty(src.inputs) ? f : Base.invokelatest(f, (d[n] for n in src.inputs)...)
 end
 
 @kernel lgamma_graph(x::Float64) = begin
@@ -3755,6 +3765,119 @@ end
     @test occursin("kernel_shared1(", src.text)
     @test evaluate(src, d) ≈ native(shared_uses, d)
     @test src.text == emit(shared_uses, (; d..., x=ones(50))).text
+end
+
+@kernel factor_density(K::Matrix{Float64}, y::Vector{Float64}) = begin
+    (L, factored) = RK.rk_try_cholesky_lower(K)
+    (z, ok) = RK.rk_try_triangular_solve(L, y)
+    half = sum(log.(LinearAlgebra.diag(L)))
+    out = ok ? -0.5 * sum(abs2.(z)) - half : -Inf
+end
+@kernel factor_twice(K::Matrix{Float64}, y::Vector{Float64}) = begin
+    factor = RK.rk_try_cholesky_lower(K)
+    L = factor[1]
+    forward = RK.rk_try_triangular_solve(L, y)
+    back = RK.rk_try_triangular_solve(L', forward[1])
+    out = back[1]
+end
+@kernel factor_columns(K::Matrix{Float64}, B::Matrix{Float64}) = begin
+    (L, ok) = RK.rk_try_cholesky_lower(K)
+    (X, solved) = RK.rk_try_triangular_solve(L, B)
+    out = X
+end
+@kernel factor_matrix(K::Matrix{Float64}) = begin
+    (L, ok) = RK.rk_try_cholesky_lower(K)
+    out = Matrix(L)
+end
+@kernel solve_lower(K::Matrix{Float64}, y::Vector{Float64}) = begin
+    (x, ok) = RK.rk_try_triangular_solve(LinearAlgebra.LowerTriangular(K), y)
+    out = ok ? sum(x) : -Inf
+end
+@kernel solve_upper(K::Matrix{Float64}, y::Vector{Float64}) = begin
+    (x, ok) = RK.rk_try_triangular_solve(LinearAlgebra.UpperTriangular(K), y)
+    out = ok ? sum(x) : -Inf
+end
+@kernel solve_full(K::Matrix{Float64}, y::Vector{Float64}) = begin
+    (x, ok) = RK.rk_try_triangular_solve(K, y)
+    out = x
+end
+@kernel throwing_factor(K::Matrix{Float64}) = begin
+    L = RK.rk_cholesky_lower(K)
+    out = L[1, 1]
+end
+
+@kernel two_sums(x::Vector{Float64}) = begin
+    total = sum(x)
+    squares = sum(abs2.(x))
+end
+@kernel taken_apart(x::Vector{Float64}) = begin
+    both = two_sums(x)
+    (a, b) = both
+    out = a - b / 2
+end
+
+@testset "A kernel's named results are taken apart" begin
+    d = (; x=[0.5, -1.5, 2.0])
+    @test evaluate(emit(taken_apart, d; want=:out), d) ≈ native(taken_apart, d; want=:out) ≈ 1 - 6.5 / 2
+end
+
+@testset "A factorization returns Julia's flag" begin
+    text(k, d) = emit(k, d; want=:out)
+    agree(a, b) = size(a) == size(b) && all(isequal.(a, b) .| isapprox.(a, b; rtol=1e-12))
+    # One program and one native kernel serve every matrix of a size.
+    function compare(k, inputs)
+        flat, julia = target(text(k, first(inputs))), RK.prepare(k; want=:out)
+        for d in inputs
+            @test agree(flat(d), julia(d...))
+        end
+    end
+    T = [2.0 0 0; 0.3 1.5 0; 0.1 0.2 1.0]
+    A = T * T'
+    with(i, j, v) = (C = copy(A); C[i, j] = v; C)
+    y, B = [1.0, 2.0, 3.0], [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    good = [A, with(1, 3, 7.0), with(1, 2, NaN)]
+    bad = [with(2, 2, -1.0), ones(3, 3), with(3, 1, NaN), with(2, 2, 0.0), with(1, 1, NaN)]
+    density = RK.prepare(factor_density; want=:out)
+    @test all(K -> isfinite(density(K, y)), good)
+    @test all(K -> density(K, y) == -Inf, bad)
+    compare(factor_density, [(; K, y) for K in [good; bad]])
+    compare(factor_twice, [(; K, y) for K in [good; bad]])
+    compare(factor_columns, [(; K, B) for K in [good; bad]])
+    compare(factor_matrix, [(; K) for K in [good; bad]])
+    # A solve reads one triangle, and fails where a diagonal entry is zero or NaN.
+    for k in (solve_lower, solve_upper)
+        compare(k, [(; K, y) for K in (A, with(2, 2, -1.0), with(2, 2, 0.0), with(3, 3, NaN))])
+    end
+    # Julia can compute some entries here. The target must not stop.
+    d = (K=with(1, 1, Inf), y)
+    @test isnan(evaluate(text(solve_lower, d), d))
+    @test_throws "LowerTriangular or UpperTriangular" text(solve_full, (K=A, y))
+    @test_throws "square" text(factor_matrix, (; K=ones(2, 3)))
+    @test_throws "incompatible" text(factor_density, (K=A, y=[1.0, 2.0]))
+    @test_throws "rk_try_cholesky_lower returns a flag" text(throwing_factor, (; K=A))
+end
+
+@traceable scaled(v) = v * 0.25 - 1.0e-3
+@kernel first_entries(u::Vector{Float64}, J::Int) = out = sum(scaled.(u[1:J]))
+@kernel all_entries(u::Vector{Float64}) = out = sum(scaled.(u))
+@kernel stepped(u::Vector{Float64}, J::Int) = begin
+    path = scan(1:J; init=0.0) do carry, i
+        y = carry * -0.5 + u[i]
+        (y, y)
+    end
+    out = sum(path)
+end
+
+@testset "Constants are in the text if an input is an integer" begin
+    # The engine reads J as a size only if no function reads the data record.
+    d = (u=[0.3, -0.2, 0.5], J=2)
+    for k in (first_entries, stepped)
+        src = emit(k, d; want=:out)
+        @test isempty(src.constants)
+        @test !occursin("bound.", src.text)
+        @test evaluate(src, d) ≈ native(k, d; want=:out)
+    end
+    @test length(emit(all_entries, (; d.u); want=:out).constants) == 2
 end
 
 end

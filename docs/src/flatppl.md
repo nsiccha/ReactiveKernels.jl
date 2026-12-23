@@ -110,8 +110,8 @@ print(pairs_src)
 ```
 
 `hcat(ones(n), x)` puts vectors and matrices side by side, and `vec(A)`
-reads any matrix in column order. The Cholesky factor of a computed
-matrix, `rk_cholesky_lower`, is unsupported.
+reads any matrix in column order. [Factorizations that report failure](dense-linear-algebra.md)
+translate, but `rk_cholesky_lower` does not, because it throws.
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `_flatppl_function_call`.
@@ -124,6 +124,8 @@ Build a `Float64` vector with `[a, sqrt(b)]`, `Float64[a, sqrt(b)]` or
 `Base.vect(a, sqrt(b))`. Use `vcat(intercept, slopes)` to combine scalars
 and vectors and `cumsum(x)` for cumulative sums. Include all `src.constants`
 in `bound`, including real captures from `compile_helper`.
+If an input is a scalar integer, such as `J` in `u[1:J]`, the text holds the
+constants itself and `src.constants` is empty.
 
 ## Iteration and reductions
 

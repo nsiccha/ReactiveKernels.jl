@@ -28,7 +28,7 @@ continues [Base operations in helpers](base-operations.md).
   `0.0`), an even count gives `a / 2 + b / 2` of the two middle entries, and
   no entries is an `ArgumentError` (status 1). The copy is sorted whole.
   `quantile(x, p)` at a number or a vector of numbers is the same source for
-  C++ and JAX (0.2.259 and later); a NaN entry, no entries or a `p` outside
+  C++ and JAX (0.2.260 and later); a NaN entry, no entries or a `p` outside
   `[0, 1]` is an `ArgumentError`.
 - `getfield(r, :a)`, `getproperty(r, :a)` and `getfield(t, 2)` of a tuple or
   named tuple with the field written in the call (0.2.114 and later), also
