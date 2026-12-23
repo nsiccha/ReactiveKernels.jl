@@ -1,0 +1,39 @@
+# Method form API
+
+The [guide](procedures.md) introduces these with examples.
+
+## Steps, callees and transforms
+
+```@autodocs
+Modules = [ReactiveKernels.Procedures]
+Order = [:module, :type, :function]
+Public = true
+Private = false
+```
+
+## C++ printer
+
+```@autodocs
+Modules = [ReactiveKernels.ProceduresCpp]
+Order = [:module, :type, :function]
+Public = true
+Private = false
+```
+
+## JAX printer
+
+```@autodocs
+Modules = [ReactiveKernels.ProceduresJAX]
+Order = [:module, :type, :function]
+Public = true
+Private = false
+```
+
+## Device form
+
+```@autodocs
+Modules = [ReactiveKernels.ProceduresDevice]
+Order = [:module, :type, :function]
+Public = true
+Private = false
+```

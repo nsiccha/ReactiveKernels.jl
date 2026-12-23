@@ -1,0 +1,594 @@
+# Arrays without a heap: the values of ordinary array code, in storage that was
+# there before the code runs. The same generated function then allocates
+# nothing, and it is the body of a GPU kernel.
+#
+# An `Arena` is one slot's share of a few flat vectors, one per element type,
+# and the slot's own few counters. It is plain bits when those vectors are (as
+# a GPU kernel sees them). A new array takes the next free entries; nothing is
+# freed one by one, and a loop gives back at the end of each pass what the
+# pass made and no name still holds (`compact`).
+#
+# Nothing throws. The first failure is recorded as the slot's status, a read
+# out of range gives zero and a write out of range does nothing, so the code
+# runs on to where the status is looked at.
+
+import LinearAlgebra
+
+"""
+    OneSlot()
+
+The number of slots of a method that runs for one item. It is known when the
+code is compiled, so an array's entries are neighbours in memory and a loop over
+them uses the processor's vector instructions.
+"""
+struct OneSlot end
+@inline _times(n::Int, slots::Int) = n * slots
+@inline _times(n::Int, ::OneSlot) = n
+
+"""
+    Arena
+
+One slot's storage while it runs: its share of the flat vectors of a
+[`DeviceMethod`](@ref), how much of it is in use, and the slot's
+[`status`](@ref). [`run_slot!`](@ref) makes it.
+"""
+struct Arena{B<:Tuple,C,S<:Union{Int,OneSlot}}
+    buffers::B
+    # Per slot: the status, then the entries in use of each buffer.
+    counters::C
+    slot::Int
+    slots::S
+    # The derivatives of the entries of `buffers`, all zero between two uses, or
+    # vectors without entries when the method takes no derivative inside.
+    shadows::B
+end
+Arena(buffers::Tuple, counters, slot::Int, slots) = Arena(buffers, counters, slot, slots, map(_nothing_in, buffers))
+_nothing_in(b::AbstractVector) = similar(b, 0)
+
+# Entry `i` of a slot. Neighbouring slots hold the same entry side by side:
+# that is the order in which the threads of a GPU read together.
+@inline _flat(a::Arena, i::Int) = (i - 1) * a.slots + a.slot
+const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
+@inline _flat(::SingleArena, i::Int) = i
+
+const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY = -1, -2, -3, -4
+
+"""
+    status(arena::Arena) -> Int
+
+0, or what went wrong first in an array operation of this slot: -1 when the
+storage ran out, -2 for an index out of range, -3 for shapes that do not fit
+together, -4 for a reduction of nothing that has no value.
+"""
+function status end
+
+# A slot's own few counters, in memory only this slot sees. In memory shared by
+# the slots, a GPU waits for each of them. `Watched` ones also keep the largest
+# value each has had, for `storage_needed`: `n` counters, `n` more for a
+# derivative, and the largest values after both.
+struct OwnCounters{Watched}
+    at::Ptr{Int}
+    n::Int
+end
+_own_numbers(n::Int) = 4n
+# With the alignment said: `unsafe_load` promises none, and a GPU then reads a
+# number byte by byte.
+@inline _number(at::Ptr{Int}, k::Int) = Core.Intrinsics.pointerref(at, k, 8)
+@inline _number!(at::Ptr{Int}, k::Int, n::Int) = (Core.Intrinsics.pointerset(at, n, k, 8); nothing)
+@inline _count(a::Arena, k::Int) = _number(a.counters.at, k)
+@inline function _count!(a::Arena{B,OwnCounters{Watched}}, k::Int, n::Int) where {B<:Tuple,Watched}
+    _number!(a.counters.at, k, n)
+    if Watched
+        most = 2 * a.counters.n + k
+        # Not `max`: Enzyme cannot tell that its result is no pointer.
+        _number(a.counters.at, most) < n && _number!(a.counters.at, most, n)
+    end
+    nothing
+end
+
+@inline status(a::Arena) = _count(a, 1)
+@inline function fail!(a::Arena, code::Int)
+    status(a) == 0 && _count!(a, 1, code)
+    nothing
+end
+
+# The place of the buffer that holds entries of type `T`.
+@inline _place(::Type{T}, ::Tuple{AbstractVector{T},Vararg{Any}}, j::Int = 1) where {T} = j
+@inline _place(::Type{T}, buffers::Tuple{Any,Vararg{Any}}, j::Int = 1) where {T} = _place(T, Base.tail(buffers), j + 1)
+@inline _buffer(::Type{T}, buffers::Tuple{AbstractVector{T},Vararg{Any}}) where {T} = first(buffers)
+@inline _buffer(::Type{T}, buffers::Tuple{Any,Vararg{Any}}) where {T} = _buffer(T, Base.tail(buffers))
+# Whether a slot has room for `n` entries. Multiplied out: a division can throw.
+@inline _holds(a::Arena, ::Type{T}, n::Int) where {T} = _times(n, a.slots) <= length(_buffer(T, a.buffers))
+@inline used(a::Arena, ::Type{T}) where {T} = _count(a, 1 + _place(T, a.buffers))
+@inline _use!(a::Arena, ::Type{T}, n::Int) where {T} =
+    _count!(a, 1 + _place(T, a.buffers), n)
+
+"""
+    ArenaArray{T,N}
+
+An array in an [`Arena`](@ref): the entries after the first `before` of the
+slot's buffer for `T`, in column order.
+"""
+struct ArenaArray{T,N,A<:Arena} <: AbstractArray{T,N}
+    arena::A
+    before::Int
+    dims::NTuple{N,Int}
+end
+@inline ArenaArray{T}(arena::A, before::Int, dims::NTuple{N,Int}) where {T,N,A<:Arena} =
+    ArenaArray{T,N,A}(arena, before, dims)
+
+"""
+    allocate(arena::Arena, T, dims) -> ArenaArray
+
+A new array in the free storage of the slot, its entries not set. Without
+enough storage it is an array without entries, and the slot's
+[`status`](@ref) says so.
+"""
+@inline function allocate(arena::Arena, ::Type{T}, dims::NTuple{N,Int}) where {T,N}
+    before, n = used(arena, T), prod(dims; init = 1)
+    if !_holds(arena, T, before + n)
+        fail!(arena, OUT_OF_STORAGE)
+        return ArenaArray{T}(arena, 0, map(_ -> 0, dims))
+    end
+    _use!(arena, T, before + n)
+    ArenaArray{T}(arena, before, dims)
+end
+
+const SingleArray{T,N} = ArenaArray{T,N,<:SingleArena}
+Base.size(a::ArenaArray) = a.dims
+Base.IndexStyle(::Type{<:ArenaArray}) = IndexLinear()
+# An entry whose position is known to be in range. The loops below use these: they
+# check sizes once, before the first entry. A check inside a loop can write the
+# status, and then a derivative has to save every number the loop reads.
+@inline _read(a::ArenaArray{T}, i::Int) where {T} = _get(_buffer(T, a.arena.buffers), _flat(a.arena, a.before + i))
+@inline _read(a::AbstractArray, i::Int) = _get(a, i)
+@inline _write!(a::ArenaArray{T}, value, i::Int) where {T} =
+    _set!(_buffer(T, a.arena.buffers), convert(T, value), _flat(a.arena, a.before + i))
+
+# An array of a GPU is read and written through its pointer. Outside a kernel its
+# own `getindex` is an error by type, and Enzyme asks for types there. The
+# alignment is said for the reason given at the counters.
+@inline _get(a::AbstractArray, i::Int) = @inbounds a[i]
+@inline _get(a::DenseArray, i::Int) = _get_at(pointer(a, i), a, i)
+@inline _get(a::Array, i::Int) = @inbounds a[i]
+@inline _get_at(p, a, i::Int) = @inbounds a[i]
+@inline _get_at(p::Core.LLVMPtr{T}, a, i::Int) where {T} = unsafe_load(p, 1, Val(Base.datatype_alignment(T)))
+@inline _set!(a::AbstractArray, value, i::Int) = (@inbounds a[i] = value; nothing)
+@inline _set!(a::DenseArray, value, i::Int) = _set_at!(pointer(a, i), a, value, i)
+@inline _set!(a::Array, value, i::Int) = (@inbounds a[i] = value; nothing)
+@inline _set_at!(p, a, value, i::Int) = (@inbounds a[i] = value; nothing)
+@inline _set_at!(p::Core.LLVMPtr{T}, a, value, i::Int) where {T} =
+    (unsafe_store!(p, value, 1, Val(Base.datatype_alignment(T))); nothing)
+
+Base.@propagate_inbounds function Base.getindex(a::ArenaArray{T}, i::Int) where {T}
+    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return zero(T))
+    _read(a, i)
+end
+Base.@propagate_inbounds function Base.setindex!(a::ArenaArray{T}, value, i::Int) where {T}
+    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return a)
+    _write!(a, value, i)
+    a
+end
+# The position of a cartesian index, or 0 out of range in any direction.
+@inline _linear(::Tuple{}, ::Tuple{}) = 1
+@inline function _linear(dims::Tuple, index::Tuple)
+    rest = _linear(Base.tail(dims), Base.tail(index))
+    1 <= first(index) <= first(dims) && rest > 0 ? first(index) + first(dims) * (rest - 1) : 0
+end
+Base.@propagate_inbounds Base.getindex(a::ArenaArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(a.dims, index)]
+Base.@propagate_inbounds Base.setindex!(a::ArenaArray{T,N}, value, index::Vararg{Int,N}) where {T,N} =
+    a[_linear(a.dims, index)] = value
+# One index into a vector is both of the above.
+Base.@propagate_inbounds Base.getindex(a::ArenaArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{ArenaArray{T},Int}, a, i)
+Base.@propagate_inbounds Base.setindex!(a::ArenaArray{T,1}, value, i::Int) where {T} =
+    invoke(setindex!, Tuple{ArenaArray{T},Any,Int}, a, value, i)
+
+"""
+    SharedArray{T,N}
+
+An array that all slots read and none writes, such as a model's data. It stays
+where it is, outside every arena; new arrays made from it are in the slot's.
+"""
+struct SharedArray{T,N,D<:AbstractArray{T,N},A<:Arena} <: AbstractArray{T,N}
+    arena::A
+    array::D
+end
+Base.size(a::SharedArray) = size(a.array)
+Base.IndexStyle(::Type{<:SharedArray}) = IndexLinear()
+Base.@propagate_inbounds function Base.getindex(a::SharedArray{T}, i::Int) where {T}
+    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return zero(T))
+    _get(a.array, i)
+end
+Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(size(a), index)]
+Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{SharedArray{T},Int}, a, i)
+@inline _read(a::SharedArray, i::Int) = _get(a.array, i)
+@inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
+@inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+include("unstored.jl")
+const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N}}
+
+# An index of another integer type, as an `Array` takes it.
+const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128), (Int,))...}
+Base.@propagate_inbounds Base.getindex(a::DeviceArray, i::OtherInteger) = a[i % Int]
+Base.@propagate_inbounds Base.setindex!(a::ArenaArray, value, i::OtherInteger) = a[i % Int] = value
+
+# Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
+# of them belongs in the same arena.
+const Wrapped = Union{SubArray{<:Any,<:Any,<:DeviceArray}, Base.ReshapedArray{<:Any,<:Any,<:DeviceArray},
+    PermutedDimsArray{<:Any,<:Any,<:Any,<:Any,<:DeviceArray}, LinearAlgebra.Adjoint{<:Any,<:DeviceArray},
+    LinearAlgebra.Transpose{<:Any,<:DeviceArray}}
+@inline _arena(x::DeviceArray) = x.arena
+@inline _arena(x::Wrapped) = _arena(parent(x))
+
+@inline Base.similar(a::ArenaArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline function Base.fill!(a::ArenaArray, value)
+    for i in 1:length(a)
+        _write!(a, value, i)
+    end
+    a
+end
+# Entry by entry from any array of the same size.
+@inline function store_all!(a::ArenaArray, source::AbstractArray)
+    size(a) == size(source) || (fail!(a.arena, WRONG_SHAPE); return a)
+    _store_each!(a, source)
+end
+@inline function _store_each!(a::ArenaArray, source)
+    for i in 1:length(a)
+        _write!(a, _read(source, i), i)
+    end
+    a
+end
+@inline function _store_each!(a::SingleArray, source)
+    @simd ivdep for i in 1:length(a)
+        _write!(a, _read(source, i), i)
+    end
+    a
+end
+@inline Base.copy(a::ArenaArray{T}) where {T} = store_all!(allocate(a.arena, T, a.dims), a)
+@inline Base.copyto!(a::ArenaArray, source::ArenaArray) = store_all!(a, source)
+# A name that is only reserved has an array at no place, and so has its copy.
+@inline _reserved(a) = false
+@inline _reserved(a::ArenaArray) = a.before < 0
+@inline own_copy(a) = copy(a)
+@inline own_copy(a::ArenaArray) = _reserved(a) ? a : copy(a)
+
+# --- broadcasts -----------------------------------------------------------------
+
+struct ArenaStyle <: Broadcast.BroadcastStyle end
+Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped}}) = ArenaStyle()
+Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.DefaultArrayStyle) = s
+Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.Style{Tuple}) = s
+const ArenaBroadcast = Broadcast.Broadcasted{ArenaStyle}
+
+# The position itself, for an array as large as the result.
+struct Direct
+    i::Int
+end
+
+# The arena, the size and an entry of a nested expression are written out from its
+# type. As functions that call themselves they stop being inferred at some
+# depth, and a call that is not inferred allocates and does not compile for a GPU.
+_leaves(@nospecialize(T), code) = T <: Broadcast.Broadcasted || T <: Applied ?
+    reduce(vcat, (_leaves(A, :($code.args[$k])) for (k, A) in enumerate(fieldtypes(fieldtype(T, :args)))); init = Any[]) :
+    Any[T => code]
+function _entry_code(@nospecialize(T), code, index = :index)
+    T <: Broadcast.Broadcasted || T <: Applied ?
+        Expr(:call, :($code.f), (_entry_code(A, :($code.args[$k]), index) for (k, A) in enumerate(fieldtypes(fieldtype(T, :args))))...) :
+    T <: Unstored && fieldtype(T, :source) <: Applied ?
+        (own = gensym(:index); Expr(:let, :($own = _clipped($code.dims, $index)), _entry_code(fieldtype(T, :source), :($code.source), own))) :
+    T <: Held ? :($code.value) : :(_entry($code, $index))
+end
+
+@generated function _arena_of(bc::Broadcast.Broadcasted)
+    leaves = _leaves(bc, :bc)
+    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped}, leaves)
+    Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :(_arena($(last(leaves[k])))))
+end
+@generated function _shape(arena, bc::Broadcast.Broadcasted)
+    code = foldr((leaf, rest) -> :(_joint(arena, _shape(arena, $(last(leaf))), $rest)), _leaves(bc, :bc); init = :(()))
+    Expr(:block, Expr(:meta, :inline), code)
+end
+@generated _entry(bc::Union{Broadcast.Broadcasted,Unstored{<:Any,1,<:Applied}}, index) =
+    Expr(:block, Expr(:meta, :inline), _entry_code(bc, :bc))
+@inline _clipped(dims::Tuple{Int}, index) = (first(dims) == 1 ? 1 : first(index),)
+@inline _clipped(dims::Tuple{Int}, index::Direct) = index
+
+@inline _shape(arena, x::AbstractArray) = size(x)
+@inline _shape(arena, x::Tuple) = (length(x),)
+@inline _shape(arena, x) = ()
+@inline _joint(arena, a::Tuple, ::Tuple{}) = a
+@inline _joint(arena, ::Tuple{}, b::Tuple) = b
+@inline _joint(arena, ::Tuple{}, ::Tuple{}) = ()
+@inline function _joint(arena, a::Tuple, b::Tuple)
+    m, n = first(a), first(b)
+    m == n || m == 1 || n == 1 || fail!(arena, WRONG_SHAPE)
+    (m == 1 ? n : m, _joint(arena, Base.tail(a), Base.tail(b))...)
+end
+
+@generated _all_fit(bc, dims) = Expr(:block, Expr(:meta, :inline),
+    foldr((leaf, rest) -> :(_fits($(last(leaf)), dims) && $rest), _leaves(bc, :bc); init = true))
+@inline _fits(x, dims) = true
+@inline _fits(x::AbstractArray, dims) = size(x) == dims
+@inline _fits(x::Tuple, dims) = (length(x),) == dims
+@inline _fits(x::Unstored{<:Any,1,<:Applied}, dims) = x.dims == dims && _all_fit(x.source, dims)
+@inline _position(::Tuple{}, ::Direct) = 1
+@inline _position(::Tuple, index::Direct) = index.i
+@inline _entry(x::Tuple, index::Direct) = @inbounds x[index.i]
+
+@inline _entry(x, index) = x
+@inline _entry(x::Base.RefValue, index) = x[]
+@inline _entry(x::Tuple, index) = length(x) == 1 ? first(x) : @inbounds x[first(index)]
+@inline _entry(x::AbstractArray{T,N}, index) where {T,N} = _read(x, _position(size(x), index))
+# Along an axis of one entry the entry repeats.
+@inline _position(::Tuple{}, index) = 1
+@inline _position(dims::Tuple, index) = (first(dims) == 1 ? 1 : first(index)) +
+    first(dims) * (_position(Base.tail(dims), Base.tail(index)) - 1)
+
+@inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
+@inline _evaluate!(out::ArenaArray, bc) = _evaluate_each!(out, bc)
+# For one item, when every array has the size of the result, entry `i` comes from
+# the entries `i`: a loop for the processor's vector instructions. Nothing it reads
+# is written by another pass: `out` is new, or read at the same position, or in
+# no wrapper that the expression reads (`_reads_through`).
+@inline function _evaluate!(out::SingleArray, bc)
+    _all_fit(bc, out.dims) || return _evaluate_each!(out, bc)
+    @simd ivdep for i in 1:length(out)
+        _write!(out, _entry(bc, Direct(i)), i)
+    end
+    out
+end
+@inline function _evaluate_each!(out::ArenaArray{T,N}, bc) where {T,N}
+    i = 0
+    for index in CartesianIndices(out.dims)
+        _write!(out, _entry(bc, Tuple(index)), i += 1)
+    end
+    out
+end
+@inline Base.copy(bc::ArenaBroadcast) = _value(bc)
+@inline function _stored(bc)
+    arena = _arena_of(bc)
+    dims = _shape(arena, bc)
+    # The type an entry has, from the function that computes it. Base's own
+    # rule stops being inferred for nested expressions over these arrays.
+    T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
+end
+@inline function Base.copyto!(out::ArenaArray, bc::ArenaBroadcast)
+    dims = _joint(out.arena, out.dims, _shape(out.arena, bc))
+    dims == out.dims || fail!(out.arena, WRONG_SHAPE)
+    status(out.arena) == 0 || return out
+    _reads_through(bc, out) ? store_all!(out, _stored(bc)) : _evaluate!(out, bc)
+end
+# Whether an expression reads the array it is written to through a view or
+# another wrapper: at other positions, some of them written by then.
+@generated function _reads_through(bc, out::ArenaArray{T}) where {T}
+    inside = Any[code for (L, leaf) in _leaves(bc, :bc) if !(L <: ArenaArray) for (A, code) in _arrays(L, leaf) if A <: ArenaArray{T}]
+    Expr(:block, Expr(:meta, :inline), foldr((a, rest) -> :(_overlap($a, out) || $rest), inside; init = false))
+end
+@inline _overlap(a::ArenaArray, b::ArenaArray) = a.before < b.before + length(b) && b.before < a.before + length(a)
+@inline Base.copyto!(out::ArenaArray, bc::Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle{0}}) = _evaluate!(out, bc)
+
+# --- expressions that are not stored (`unstored.jl`) ------------------------------------
+
+# As large as an expression gets before it is stored. One that is used twice in the
+# next is there twice, so this also bounds how often anything is computed again.
+const LARGEST_UNSTORED = 48
+_size_of(@nospecialize(T)) = T <: Broadcast.Broadcasted || T <: Applied ?
+        1 + sum(Any[_size_of(A) for A in fieldtypes(fieldtype(T, :args))]; init = 0) :
+    T <: Unstored ? _size_of(fieldtype(T, :source)) :
+    T <: Product ? 8 : T <: Picked ? 2 + _size_of(fieldtype(T, :array)) : T <: Part ? _size_of(fieldtype(T, :array)) : 0
+
+_applied_code(@nospecialize(T), code) = T <: Broadcast.Broadcasted ?
+    :(Applied($code.f, $(Expr(:tuple, (_applied_code(A, :($code.args[$k])) for (k, A) in enumerate(fieldtypes(fieldtype(T, :args))))...)))) :
+    T <: Base.RefValue ? :(Held($code[])) : code
+@generated _applied(bc::Broadcast.Broadcasted) = Expr(:block, Expr(:meta, :inline), _applied_code(bc, :bc))
+
+# Whether a value of type `T` reaches storage that code may write: an array of
+# the arena or of the heap, inside a wrapper, a tuple or a function as well.
+_writable(@nospecialize(T)) = T <: ArenaArray ? true : T <: Union{Unstored,SharedArray,Arena,Type,Symbol} ? false :
+    T <: Broadcast.Broadcasted ? _writable(fieldtype(T, :f)) || _writable(fieldtype(T, :args)) :
+    T <: Base.RefValue ? _writable(eltype(T)) :
+    !isconcretetype(T) || ismutabletype(T) || (isstructtype(T) && any(_writable, fieldtypes(T)))
+
+# How an expression's value is made: `:stored` as anywhere, `:unstored`, or
+# `:kept`, stored and never written.
+function _way(@nospecialize(T))
+    leaves = Any[first(leaf) for leaf in _leaves(T, :bc)]
+    any(L -> L <: Unstored, leaves) && !_writable(T) || return :stored
+    maximum(L -> L <: AbstractArray ? ndims(L) : L <: Tuple ? 1 : 0, leaves) == 1 && _size_of(T) <= LARGEST_UNSTORED ? :unstored : :kept
+end
+@generated _value(bc::ArenaBroadcast) = Expr(:block, Expr(:meta, :inline),
+    Expr(:call, (; stored = :_stored, unstored = :_unstored, kept = :_kept)[_way(bc)], :bc))
+@inline _kept(bc) = unstored(_stored(bc))
+@inline function _unstored(bc)
+    arena = _arena_of(bc)
+    dims = _shape(arena, bc)
+    T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    Unstored{T}(arena, status(arena) == 0 ? dims : map(_ -> 0, dims), _applied(bc))
+end
+
+# --- the operations whose Base methods report errors by text ------------------------
+
+@inline function _same_shape(a::DeviceArray, b)
+    size(a) == size(b) || fail!(a.arena, WRONG_SHAPE)
+    status(a.arena) == 0
+end
+@inline Base.:+(a::DeviceArray, b::DeviceArray) = (_same_shape(a, b); a .+ b)
+@inline Base.:-(a::DeviceArray, b::DeviceArray) = (_same_shape(a, b); a .- b)
+@inline Base.:+(a::DeviceArray) = copy(a)
+@inline Base.:-(a::DeviceArray) = .-a
+@inline Base.:*(a::DeviceArray, x::Number) = a .* x
+@inline Base.:*(x::Number, a::DeviceArray) = x .* a
+@inline Base.:/(a::DeviceArray, x::Number) = a ./ x
+@inline Base.:\(x::Number, a::DeviceArray) = x .\ a
+# In the order of the entries. Without `init`, a sum or product starts at its
+# neutral element, and any other operation at the first entry.
+@inline Base.mapreduce(f, op, a::DeviceArray; init = nothing) = _reduce(f, op, a, init)
+@inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
+@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a::DeviceArray{T}, ::Nothing) where {T} =
+    _fold(f, op, a, _neutral(op, Base.promote_op(f, T)), 1)
+@inline function _reduce(f, op, a::DeviceArray, ::Nothing)
+    length(a) == 0 && fail!(a.arena, EMPTY)
+    _fold(f, op, a, f(a[1]), 2)
+end
+# The sum of one item's entries in any order, as `sum` of an `Array` takes it.
+@inline function _fold(f, op::Union{typeof(+),typeof(Base.add_sum)}, a::SingleArray, total, from)
+    @simd for i in from:length(a)
+        total = op(total, f(_read(a, i)))
+    end
+    total
+end
+@inline function _fold(f, op, a, total, from)
+    for i in from:length(a)
+        total = op(total, f(_read(a, i)))
+    end
+    total
+end
+@inline _neutral(op::Union{typeof(+),typeof(Base.add_sum)}, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
+@inline _neutral(op::Union{typeof(*),typeof(Base.mul_prod)}, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
+@inline Base.sum(a::DeviceArray) = mapreduce(identity, Base.add_sum, a)
+@inline Base.sum(f, a::DeviceArray) = mapreduce(f, Base.add_sum, a)
+@inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
+for (name, op) in ((:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
+    @eval @inline Base.$name(a::DeviceArray) = mapreduce(identity, $op, a)
+    @eval @inline Base.$name(f, a::DeviceArray) = mapreduce(f, $op, a)
+end
+@inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)
+    total = zero(Base.promote_op(*, eltype(a), eltype(b)))
+    _same_shape(a, b) || return total
+    for i in 1:length(a)
+        total += _read(a, i) * _read(b, i)
+    end
+    total
+end
+@inline function Base.:*(m::DeviceArray{T,2}, x::DeviceArray{S,1}) where {T,S}
+    R = Base.promote_op(+, Base.promote_op(*, T, S), Base.promote_op(*, T, S))
+    rows, columns = size(m)
+    columns == length(x) || (fail!(m.arena, WRONG_SHAPE); return allocate(m.arena, R, (0,)))
+    out = fill!(allocate(m.arena, R, (rows,)), zero(R))
+    for j in 1:columns, i in 1:length(out)
+        _write!(out, _read(out, i) + _read(m, i + rows * (j - 1)) * _read(x, j), i)
+    end
+    out
+end
+
+# --- slices -------------------------------------------------------------------------
+
+# The entries of an array from `before + 1` on.
+struct Stretch{A<:AbstractArray}
+    array::A
+    before::Int
+end
+@inline _read(b::Stretch, i::Int) = _read(b.array, b.before + i)
+
+@inline read_slice(a, position::OtherInteger, dimension::Val) = read_slice(a, position % Int, dimension)
+@inline write_slice!(a, position::OtherInteger, value, dimension::Val) = write_slice!(a, position % Int, value, dimension)
+@inline read_slice(a::DeviceArray{T,1}, position::Int, ::Val{1}) where {T} = a[position]
+@inline function read_slice(a::DeviceArray{T,N}, position::Int, ::Val{D}) where {T,N,D}
+    out = allocate(a.arena, T, _without(size(a), Val(D)))
+    if D == N
+        # Along the last axis a slice is one block of neighbours.
+        1 <= position <= size(a, N) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, zero(T)))
+        return _store_each!(out, Stretch(a, (position - 1) * length(out)))
+    end
+    i = 0
+    for index in CartesianIndices(out.dims)
+        out[i += 1] = a[_with(Tuple(index), position, Val(D))...]
+    end
+    out
+end
+@inline write_slice!(a::ArenaArray{T,1}, position::Int, value, ::Val{1}) where {T} = (a[position] = value; nothing)
+@inline function write_slice!(a::ArenaArray{T,N}, position::Int, value, ::Val{D}) where {T,N,D}
+    if D == N
+        1 <= position <= a.dims[N] || return fail!(a.arena, OUT_OF_RANGE)
+        block = ArenaArray{T}(a.arena, a.before + (position - 1) * length(value), size(value))
+        _store_each!(block, value)
+        return nothing
+    end
+    i = 0
+    for index in CartesianIndices(_without(a.dims, Val(D)))
+        a[_with(Tuple(index), position, Val(D))...] = value[i += 1]
+    end
+end
+@inline add_slice!(a, position::OtherInteger, value, dimension::Val) = add_slice!(a, position % Int, value, dimension)
+@inline add_slice!(a::ArenaArray{T,1}, position::Int, value, ::Val{1}) where {T} = (a[position] += value; nothing)
+@inline function add_slice!(a::ArenaArray{T,N}, position::Int, value, ::Val{D}) where {T,N,D}
+    1 <= position <= a.dims[D] || return fail!(a.arena, OUT_OF_RANGE)
+    i = 0
+    for index in CartesianIndices(_without(a.dims, Val(D)))
+        a[_with(Tuple(index), position, Val(D))...] += value[i += 1]
+    end
+end
+@inline _without(dims::NTuple{N,Int}, ::Val{D}) where {N,D} = ntuple(d -> dims[d < D ? d : d + 1], Val(N - 1))
+@inline _with(index::NTuple{M,Int}, position::Int, ::Val{D}) where {M,D} =
+    ntuple(d -> d < D ? index[d] : d == D ? position : index[d-1], Val(M + 1))
+
+# --- giving storage back --------------------------------------------------------------
+
+@inline mark(a::Arena) = map(b -> used(a, eltype(b)), a.buffers)
+
+# Every array in a value, at any depth of tuples, views and other plain
+# structures, and the value with each array at its new place.
+function _arrays(@nospecialize(T), code)
+    T <: ArenaArray && return Any[(T, code)]
+    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray}) || return Any[]
+    parts = T <: Array ? (eltype(T),) : fieldtypes(T)
+    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(parts)); init = Any[])
+    ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
+        " holds an array that the device form moves; hold it in a tuple or another immutable value"))
+    found
+end
+function _placed(@nospecialize(T), code, place)
+    T <: ArenaArray && return :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims))
+    isempty(_arrays(T, code)) && return code
+    parts = (_placed(F, :(getfield($code, $k)), place) for (k, F) in enumerate(fieldtypes(T)))
+    T <: Tuple ? Expr(:tuple, parts...) : Expr(:new, T, parts...)
+end
+
+"""
+    compact(arena, mark, values) -> values
+
+Give back every array made since `mark` that is not in `values`, a tuple. The
+arrays of `values` made since then move down to the mark, in their order, and
+the returned tuple names them where they are now; two names of one array stay
+two names of one array.
+"""
+@generated function compact(arena::Arena{B}, marks::Tuple, values) where {B}
+    # The new positions are worked out as plain numbers, and only entries move.
+    # Array values that move through a loop would go through the stack.
+    arrays = _arrays(values, :values)
+    body, place = Any[Expr(:meta, :inline)], Dict{Any,Symbol}()
+    for (b, buffer) in enumerate(fieldtypes(B))
+        T = eltype(buffer)
+        mine = [code for (A, code) in arrays if A <: ArenaArray{T}]
+        at, n, to = (map(k -> Symbol(name, b, :_, k), eachindex(mine)) for name in (:at, :n, :to))
+        for (k, code) in enumerate(mine)
+            place[code] = to[k]
+            push!(body, :($(at[k]) = $code.before), :($(n[k]) = length($code)), :($(to[k]) = $(at[k])))
+        end
+        push!(body, :(top = marks[$b]), :(from = top))
+        for _ in mine
+            push!(body, :(next = min($((:(ifelse($a >= from, $a, typemax(Int))) for a in at)...), typemax(Int))),
+                :(if next != typemax(Int)
+                    count = max($((:(ifelse($(at[k]) == next, $(n[k]), 0)) for k in eachindex(mine))...), 0)
+                    next == top || _move_down!(arena, $T, next, top, count)
+                    $((:($(to[k]) = ifelse($(at[k]) == next, top, $(to[k]))) for k in eachindex(mine))...)
+                    from = next + 1
+                    top += count
+                end))
+        end
+        push!(body, :(_use!(arena, $T, top)))
+    end
+    push!(body, _placed(values, :values, place))
+    Expr(:block, body...)
+end
+@inline _move_down!(arena::SingleArena, ::Type{T}, at::Int, to::Int, n::Int) where {T} =
+    (buffer = _buffer(T, arena.buffers); unsafe_copyto!(buffer, to + 1, buffer, at + 1, n); nothing)
+@inline function _move_down!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T}
+    buffer = _buffer(T, arena.buffers)
+    for i in 1:n
+        @inbounds buffer[_flat(arena, to + i)] = buffer[_flat(arena, at + i)]
+    end
+end
+# An array without entries at no place, for a name that is written before it is read.
+@inline no_entries(arena::Arena, ::Type{T}, ::Val{N}) where {T,N} = ArenaArray{T}(arena, -1, ntuple(_ -> 0, Val(N)))

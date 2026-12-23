@@ -22,8 +22,7 @@ end
     total = sum(theta[pos] .* theta) + sum(theta[order] .* theta)
     return total
 end
-# `sortperm` in a recipe that reads a parameter runs in the JAX functions,
-# which have no translation of it: the refusal names it.
+# `sortperm` in a recipe that reads a parameter runs in the JAX functions.
 @kernel jax_traced_order(theta::Vector{Float64}, rows::Vector{Int}) = begin
     total = sum(theta[sortperm(rows)] .* theta)
     return total
@@ -40,7 +39,7 @@ end
 end
 @kernel jax_reverse_order(theta::Float64, x::Vector{Float64}) = begin
     order = sortperm(x; rev = true)
-    total = theta * sum(order)
+    total = theta * sum(order .* (1:length(x)))
     return total
 end
 
@@ -75,24 +74,12 @@ _jax_host_part(src) = split(split(string(src), "def prepare_data")[2], "\ndef ke
     helper = split(split(string(ranked), "def _jax_ranks_np")[2], "\ndef ")[1]
     @test all(h -> occursin(h, helper), ("= _rk_sortperm_np(", "= _rk_invperm_np("))
 
-    # Keyword orders have no host translation; the error names the keyword.
-    err = try
-        jax_source(jax_reverse_order; have = (:theta, :x), want = :total, data = (; x))
-        nothing
-    catch e
-        e
-    end
-    @test err isa JAXEmissionError
-    @test occursin("keyword arguments to `sortperm`", err.message)
-    err = try
-        jax_source(jax_traced_order; have = (:theta, :rows), want = :total,
-                   data = (; rows = [2, 1, 3]))
-        nothing
-    catch e
-        e
-    end
-    @test err isa JAXEmissionError
-    @test occursin("`sortperm` has no translation in the JAX functions", err.message)
+    # A keyword order has no host translation: the functions work it out.
+    reversed = jax_source(jax_reverse_order; have = (:theta, :x), want = :total, data = (; x))
+    @test occursin("_rk_sort_order(", split(string(reversed), "\ndef kernel")[2])
+    traced = jax_source(jax_traced_order; have = (:theta, :rows), want = :total,
+                        data = (; rows = [2, 1, 3]))
+    @test occursin("_rk_sort_order(", split(string(traced), "\ndef kernel")[2])
 
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON not set"
@@ -115,6 +102,12 @@ _jax_host_part(src) = split(split(string(src), "def prepare_data")[2], "\ndef ke
         native = prepare(jax_rank_weights; have = (:theta, :x), want = :total)
         @test rk_jax_evaluate(ranked, "kernel", (theta, x); prepare = true).value ≈
               native(theta, x) rtol = 1e-12
+        theta, order = [0.5, -2.0, 3.0], [3, 1, 2]
+        native = prepare(jax_traced_order; have = (:theta, :rows), want = :total)
+        r = rk_jax_evaluate(traced, "kernel", (theta, order); grad = true, prepare = true)
+        @test r.value ≈ native(theta, order) rtol = 1e-12
+        @test r.grad ≈ rk_fd_gradient(t -> native(t, order), theta) rtol = 1e-6
+        @test rk_jax_evaluate(reversed, "kernel", (0.5, x); prepare = true).value ≈ sum(sortperm(x; rev = true) .* (1:length(x))) / 2
         # Not a permutation: Python raises as Julia's `invperm` throws.
         for bad in ([1, 1, 2], [0, 1, 2], [1, 2, 4])
             @test_throws ArgumentError invperm(bad)

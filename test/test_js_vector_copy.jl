@@ -73,6 +73,26 @@ end
     y = (at_end ? last(records) : first(records)).row
     return y
 end
+# A store computes the numbers it reads before it changes an entry.
+@kernel copy_normalized(x) = begin
+    y = let w = Vector{Float64}(x)
+        w ./= sum(w)
+        w .= w .* maximum(w) .+ length(w)
+        w
+    end
+    return y
+end
+function normalized_columns(x)
+    w = zeros(length(x), 2)
+    w[:, 1] = x
+    w[:, 2] = 2 .* x
+    w ./= sum(w)
+    w[:, 2]
+end
+@kernel copy_normalized_matrix(x) = begin
+    y = normalized_columns(x)
+    return y
+end
 copy_loss_reference(x) = sum(abs2, Vector{Float64}(x))
 @kernel copy_loss(x) = begin
     y = copy_loss_reference(x)
@@ -128,6 +148,9 @@ end
                  S === Int64 ? [Int64[], [0, 1], [-3, 8], [2^53], collect(1:37)] :
                  [Bool[], [false, true], trues(37)]
         check(spec, (; x = Vector{S}), [(Vector{S}(x),) for x in values])
+    end
+    for spec in (copy_normalized, copy_normalized_matrix)
+        check(spec, (; x = Vector{Float64}), [([1.0, 3.0],), ([2.0, 2.0, 4.0],), ([8.0],)])
     end
     check(copy_owned, (; x = Vector{Float64}),
         [(Float64[],), ([2.0],), ([2.0, 3.0, 4.0],)])

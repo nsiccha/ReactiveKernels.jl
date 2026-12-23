@@ -174,8 +174,12 @@ _host_emit_lines!(ctx::_JaxContext, lines, extra::Int = 0) =
 
 # A local read as a value: a list is read as an array.
 _host_tuple_vector(T) = T isa Type && T <: AbstractVector && eltype(T) <: Tuple
+# A list of named tuples, written as one (`[f(x) for x in xs]`). A named scan's
+# outputs have the same type and are held as columns.
+_host_record_list(T) = T isa Type && T <: AbstractVector && eltype(T) <: NamedTuple
+_host_record_list(v::_PyVal) = _host_record_list(v.T) && startswith(v.code, "[") && endswith(v.code, "]")
 _host_read(ctx::_JaxContext, v::_PyVal) = ctx.host !== nothing &&
-    (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) ?
+    (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) && !_host_record_list(v.T) ?
     _PyVal("np.asarray(" * v.code * ", dtype=" * _host_dtype(_jax_eltype(v.T)) * ")", v.T, true) : v
 # A local read in place (appended to, indexed, measured, iterated).
 _host_raw(ctx::_JaxContext, ex) = ex isa Symbol && haskey(ctx.locals, ex) ? ctx.locals[ex] :
@@ -221,7 +225,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     _jax_translation_only(v) && (ctx.locals[lhs] = v; return)
     v.T === Union{} && return
     h = ctx.host
-    listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T)
+    listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T) || _host_record_list(v)
     # A local a loop grows stays a list whatever it is bound to: a fresh one.
     lhs in h.growing && !listed && _jax_is_array(v.T) &&
         (v = _PyVal("list(" * v.code * ")", v.T, true); listed = true)
@@ -335,26 +339,29 @@ function _host_nested_write!(ctx::_JaxContext, lhs::Expr, root::Symbol, v::_PyVa
     nothing
 end
 
-# The locals `exs` assign, the arrays they write by index, and the
-# collections whose elements they write by index (`A[i][j] = v`).
+# The locals `exs` assign, the arrays they write by index or whole
+# (`A .= x`), and the collections whose elements they write by index
+# (`A[i][j] = v`).
 function _host_targets(exs)
     assigned, written, nested = Set{Symbol}(), Set{Symbol}(), Set{Symbol}()
+    target!(target, names) = begin
+        target isa Expr && target.head === :(::) && (target = target.args[1])
+        if target isa Expr && target.head === :ref
+            root, depth = _host_ref_depth(target)
+            root === nothing || push!(written, root)
+            depth >= 2 && push!(nested, root)
+        elseif target isa Symbol
+            push!(names, target)
+        elseif target isa Expr && target.head === :tuple
+            foreach(t -> target!(t, names), _jax_target_parts(target))
+        end
+    end
     walk(ex) = begin
         ex isa Expr || return
         ex.head in (:quote, :inert, :->, :function) && return
         Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :call) && return
-        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2
-            target = ex.args[1]
-            target isa Expr && target.head === :(::) && (target = target.args[1])
-            if target isa Expr && target.head === :ref
-                root, depth = _host_ref_depth(target)
-                root === nothing || push!(written, root)
-                depth >= 2 && push!(nested, root)
-            elseif target isa Symbol
-                push!(assigned, target)
-            elseif target isa Expr && target.head === :tuple
-                foreach(t -> t isa Symbol && push!(assigned, t), _jax_target_parts(target))
-            end
+        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
+            target!(ex.args[1], _jax_dotted_store(ex) ? written : assigned)
         end
         foreach(walk, ex.args)
     end
@@ -1495,12 +1502,11 @@ for (f, which) in ((sort, :sort), (unique, :unique))
         _host_order_call(ctx, $f, $(QuoteNode(which)), args)
     end
 end
-# `sortperm` and `invperm` have host translations only. In the JAX functions
+# `issorted` and `invperm` have host translations only. In the JAX functions
 # they take the generic route (a `_jax_function_call` method, then recorded
 # source, then lowered code), and its refusal names the function: Julia's own
-# methods have loops and branches, and `sortperm`'s lowered code fails on
-# building its keyword defaults (a `NamedTuple`), a refusal that would not
-# name `sortperm` otherwise.
+# methods have loops and branches. `sortperm` has a translation in the
+# functions too (`jax_order.jl`).
 function _jax_host_only(ctx::_JaxContext, f, args::Vector{_PyVal})
     try
         invoke(_jax_call_positional, Tuple{_JaxContext,Function,Vector{_PyVal}}, ctx, f, args)
@@ -1512,7 +1518,8 @@ function _jax_host_only(ctx::_JaxContext, f, args::Vector{_PyVal})
     end
 end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(sortperm), args::Vector{_PyVal})
-    ctx.host === nothing && return _jax_host_only(ctx, sortperm, args)
+    ctx.host === nothing &&
+        return invoke(_jax_call_positional, Tuple{_JaxContext,Function,Vector{_PyVal}}, ctx, sortperm, args)
     _host_order_call(ctx, sortperm, :sortperm, args)
 end
 # `issorted(v)` in Julia's default order (no keywords).
@@ -3333,13 +3340,13 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             foreach(v -> push!(needed, canon_id(g, v.id)), r.inputs)
         end
         residual = [reverse!(kept); residual]
-        # A value-and-gradient call whose constant arguments read data:
+        # A derivative kernel's call whose constant arguments read data:
         # `prepare_data` computes the sub-kernel's recipes that read them
         # alone, and the call differentiates the rest (`_jax_ad_split`,
         # jax_value_and_gradient.jl). Without a host translation of those
         # recipes the call stays whole.
         for (k, r) in enumerate(residual)
-            r.op isa ADValueAndGradientKernel || continue
+            r.op isa ADDerivativeKernel || continue
             _jax_ad_prefix_id(r.id) in excluded && continue
             rewrite = get!(() -> _jax_ad_split(g, r, dependent, helper_names), ad_rewrites, r.id)
             rewrite === nothing && continue

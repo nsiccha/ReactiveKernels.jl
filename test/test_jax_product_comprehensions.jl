@@ -148,4 +148,82 @@ product_matrix_value(rows, m, n) =
     end
 end
 
+# Elements that are vectors or records with records in them, over one range or
+# several, and generators over what they give. Each is held as one array per
+# field, the axes of the comprehension first.
+@kernel element_terms(x::Vector{Float64}, s::Float64) = begin
+    value = s * sum(abs2, x)
+    slope = (; x = 2 .* s .* x, s = sum(abs2, x))
+end
+@kernel element_records(points::Array{Float64,3}, s::Float64) = begin
+    terms = [element_terms(points[:, j, k], s) for j in axes(points, 2), k in axes(points, 3)]
+    values = [t.value for t in terms]
+    slopes = stack(t.slope.x for t in terms)
+    scales = [t.slope.s + t.value for t in terms]
+    nested = [(; twice = 2 * t.value, t.slope) for t in terms]
+    twice = sum(n.twice for n in nested; init = 0.0) + sum(n.slope.s for n in nested if n.twice > 3; init = 0.0)
+    entries = size(terms, 2) + 10 * length(terms) + maximum(abs(p) for p in points)
+end
+@kernel element_row(points::Matrix{Float64}, s::Float64) = begin
+    terms = [element_terms(points[:, j], s) for j in axes(points, 2)]
+    slopes = stack([t.slope.x for t in terms]; dims = 1)
+    second = terms[2].slope.x[1] + terms[end].value + length(terms)
+    rows = [points[:, j] .* j for j in axes(points, 2)]
+    joined = reduce(hcat, rows) .+ sum(rows) .+ rows[2][1]
+    squares = [p^2 for p in points]
+end
+@kernel element_stack(points::Matrix{Float64}, n::Int) = begin
+    cube = stack(points[:, j] .+ k for j in 1:n, k in 1:2)
+end
+@kernel element_vectors(points::Matrix{Float64}) = begin
+    cube = [points[:, j] .+ k for j in axes(points, 2), k in 1:2]
+    total = length(cube)
+end
+# Records over a padded row: its padding is no element, and neither is what
+# pads a record's own vector.
+@kernel element_padded(R::Vector{Vector{Float64}}) = begin
+    cells = plate(R) do r
+        flat = map(r) do v
+            (; a = v + 1, b = 2v)
+        end
+        nested = map(r) do v
+            (; a = v + 1, c = (; b = 2v))
+        end
+        products = [y.a * y.b for y in flat]
+        sum(y.a * y.b for y in flat) + 10 * sum(y.a * y.c.b for y in nested) + 100 * sum(products) + 1000 * length(products)
+    end
+    padded = map(R) do r
+        (; a = r .+ 1, b = length(r))
+    end
+    total = sum(cells) + sum(sum(y.a) * y.b for y in padded)
+end
+element_parts(x) = x isa Union{Tuple,NamedTuple} ? reduce(vcat, map(element_parts, values(x))) :
+    x isa Vector && !(eltype(x) <: Number) ? reduce(vcat, map(element_parts, x); init = Float64[]) : vec(collect(Float64, x isa Number ? [x] : x))
+# The driver returns an array as nested rows, the last axis fastest.
+element_rows(x::AbstractArray{<:Number}) = vec(permutedims(x, ndims(x):-1:1))
+element_rows(x::Number) = [x]
+
+@testset "jax_source: comprehensions of vectors and nested records" begin
+    points = [sin(i + 2j + 3k) for i in 1:2, j in 1:3, k in 1:4]
+    runs = ((element_records, (:values, :slopes, :scales, :twice, :entries), (points, 1.5)),
+        (element_records, (:values, :scales, :twice), (zeros(2, 0, 4), 1.5)),
+        (element_row, (:slopes, :second, :joined, :squares), (points[:, :, 1], 1.5)),
+        (element_padded, :total, ([[1.0, 2, 3], [4.0], [5.0, 6]],)),
+        (element_stack, :cube, (points[:, :, 1], 3)))
+    sources = [jax_source(k; want, (k === element_stack ? (; static = (:n,)) : (;))...) for (k, want, _) in runs]
+    @test occursin("jax.vmap(jax.vmap(", string(sources[1])) && !occursin("fori_loop", string(sources[1]))
+    @test_throws "`stack(generator)` gives one array" jax_source(element_vectors; want = :total)
+    if rk_jax_available()
+        for ((k, want, arguments), source) in zip(runs, sources)
+            expected = prepare(k; want)(arguments...)
+            expected = expected isa Tuple ? expected : (expected,)
+            got = rk_jax_evaluate(source, "kernel", arguments)
+            @test element_parts(got) ≈ reduce(vcat, map(element_rows, expected)) rtol = 1e-12
+        end
+        @test_throws "stacking an empty collection is not allowed" rk_jax_evaluate(sources[end], "kernel", (points[:, :, 1], 0))
+    else
+        @test_skip "RK_JAX_PYTHON is not set"
+    end
+end
+
 end

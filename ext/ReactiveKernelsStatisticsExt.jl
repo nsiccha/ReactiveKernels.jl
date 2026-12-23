@@ -1,4 +1,4 @@
-# JAX translations of Statistics' `mean`, `var` and `std` for `jax_source`
+# JAX translations of Statistics' `mean`, `var`, `std`, `median` and `quantile` for `jax_source`
 # (`src/jax.jl`). Statistics' own methods branch (on an empty argument, on
 # `dims`), so the generic route refuses their lowered code. Each translation
 # here is composed from the core translations of `sum`, `length`, `size` and
@@ -14,8 +14,9 @@
 # `max(n - corrected, 0)` keeps Statistics' NaN for an empty argument (and for
 # one entry, corrected) instead of `0 / -1`.
 #
-# For `cpp_source`, `median(x)` of a vector or a matrix of numbers is the core's
-# recorded translation (`_cpp_median`, src/cpp_base_operations.jl).
+# `median(x)` and `quantile(x, p; alpha, beta)` of a vector or a matrix of
+# numbers are recorded sources over `sort` (src/order_statistics.jl), in JAX as
+# for `cpp_source` (`_cpp_median`, `_cpp_quantile`, src/cpp_base_operations.jl).
 module ReactiveKernelsStatisticsExt
 
 using Statistics: Statistics
@@ -27,6 +28,44 @@ _plate_counted_fold(::typeof(Statistics.mean)) = true
 
 ReactiveKernels._cpp_external_call(ctx, ::typeof(Statistics.median), args) =
     length(args) == 1 ? ReactiveKernels._cpp_median(ctx, only(args)) : nothing
+ReactiveKernels._cpp_external_call(ctx, ::typeof(Statistics.quantile), args) =
+    length(args) == 2 ? ReactiveKernels._cpp_quantile(ctx, args...) : nothing
+
+# `median` and `quantile` of values computed in a JAX function: the recorded
+# sources of the core (src/order_statistics.jl), as for `cpp_source`.
+function _jax_ordered_values(ctx::_JaxContext, f, x::_PyVal)
+    x.T isa Type && x.T <: AbstractMatrix && (x = _jax_call(ctx, vec, [x]))
+    x.T isa Type && x.T <: AbstractVector && eltype(x.T) <: Real && eltype(x.T) !== Bool ||
+        _jax_error("`", f, "` of a `", x.T, "` has no JAX translation; of a vector or a matrix of numbers it has",
+                   _jax_where(ctx))
+    x
+end
+function _jax_function_call(ctx::_JaxContext, ::typeof(Statistics.median), args::Vector{_PyVal})
+    length(args) == 1 || _jax_error("`median` with ", length(args), " arguments has no JAX translation", _jax_where(ctx))
+    x = _jax_ordered_values(ctx, Statistics.median, only(args))
+    E = eltype(x.T)
+    E <: AbstractFloat ? _jax_call_positional(ctx, ReactiveKernels._median_of_floats, [x, ReactiveKernels._jax_type_value(E)]) :
+                         _jax_call_positional(ctx, ReactiveKernels._median_of_integers, [x])
+end
+_jax_function_call(ctx::_JaxContext, ::typeof(Statistics.quantile), args::Vector{_PyVal}) =
+    _jax_quantile(ctx, args, Pair{Symbol,_PyVal}[])
+_jax_call(ctx::_JaxContext, ::typeof(Statistics.quantile), args::Vector{_PyVal}, kw) =
+    isempty(kw) ? _jax_call_positional(ctx, Statistics.quantile, args) : _jax_quantile(ctx, args, kw)
+function _jax_quantile(ctx::_JaxContext, args, kw)
+    names = first.(kw)
+    length(args) == 2 && issubset(names, (:alpha, :beta)) && allunique(names) || _jax_error(
+        "`quantile` with ", length(args), " arguments and the keywords (", join(names, ", "),
+        ") has no JAX translation; `quantile(x, p; alpha, beta)` has", _jax_where(ctx))
+    x, p = _jax_ordered_values(ctx, Statistics.quantile, args[1]), args[2]
+    keyword(k, default) = (i = findfirst(==(k), names); i === nothing ? default : last(kw[i]))
+    alpha = keyword(:alpha, _jax_literal(1.0))
+    several = p.T isa Type && p.T <: AbstractVector
+    several || p.T isa Type && p.T <: Real || _jax_error("`quantile` at a `", p.T,
+        "` has no JAX translation; at a number or a vector of numbers it has", _jax_where(ctx))
+    P, near = ReactiveKernels._quantile_types(eltype(x.T), several ? eltype(p.T) : p.T)
+    _jax_call_positional(ctx, several ? ReactiveKernels._quantiles_of : ReactiveKernels._quantile_of,
+        [x, p, alpha, keyword(:beta, alpha), ReactiveKernels._jax_type_value(P), _jax_literal(near)])
+end
 
 const _Reduction = Union{typeof(Statistics.mean),typeof(Statistics.var),typeof(Statistics.std)}
 

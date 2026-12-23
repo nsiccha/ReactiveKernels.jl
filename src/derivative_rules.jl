@@ -251,8 +251,11 @@ function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol)
     # A branch's compiled companion can embed execution-only prepared
     # children. Keep its authored region for source backends, just as for a
     # plate or scan; a linear operation table has lost that source boundary.
+    # A kernel the graph calls is spliced into the body as its own lowered
+    # source, with the values it was bound to; neither is an operation call.
     (_owns_array_regions(p) || any(r -> r.op isa _KernelSourceOp &&
-        r.op.f isa _KernelBranch, p.recipes)) && return _rule_region_cut(p, name)
+        r.op.f isa _KernelBranch || _spliced_kernel(r.op), p.recipes)) &&
+        return _rule_region_cut(p, name)
     # The cut is encoded from the operation calls (`_encode_cut_body`), so
     # this lowering keeps every recipe's call in the table; a cut holds no
     # constants (`_partial_apply(p, ())`).
@@ -261,11 +264,19 @@ function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol)
     (cut_spec, callables, cut_spec)
 end
 
-# A cut that runs a plate, a scan or an embedded kernel lowers to loops, which
-# the type-level grammar below does not encode. Its native body is compiled as
-# `prepare` lowers it, so its values are the prepared kernel's, and the cut
-# calls it as its only operation (`_RuleRegion`). The body reads only the
-# inputs the plan reads, so `reverse_residuals` still names exactly those.
+# Whether the lowering splices this operation's body into its caller's. A
+# literal child stays one call of the table (`_literal_body_call`).
+function _spliced_kernel(op)
+    kernel = _embedded_kernel(op)
+    kernel !== nothing && kernel.simplify
+end
+
+# A cut that runs a plate or a scan lowers to loops, and one that calls a
+# kernel to that kernel's body, which the type-level grammar below does not
+# encode. Its native body is compiled as `prepare` lowers it, so its values are
+# the prepared kernel's, and the cut calls it as its only operation
+# (`_RuleRegion`). The body reads only the inputs the plan reads, so
+# `reverse_residuals` still names exactly those.
 # The structure lists the plan's top-level recipes, so the reverse staging
 # still retains an intermediate (a plate's output, say) rather than
 # recomputing it from the inputs.

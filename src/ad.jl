@@ -3957,7 +3957,7 @@ function ad_value_and_gradient(
 end
 
 function ad_gradient(
-        k::_ReplicatedADKernel, args...)
+        k::_ReplicatedADKernel{B}, args...) where {B}
     last(_replica_ad_call(k, args, getfield(args, first(B))))
 end
 

@@ -167,6 +167,26 @@ _recipe_kind(::_AuthoredScanOp) = :scan
 _recipe_kind(op) = :ordinary
 
 _is_body_op(op) = _recipe_kind(op) !== :ordinary
+
+"""
+    calls_input(recipe::Recipe) -> Bool
+
+Whether an authored `recipe` calls a value of the graph, as in
+`y = f(x)` where `f` is an input of the kernel. The first of `recipe.inputs`
+is then the value that is called, and the others are its arguments.
+"""
+calls_input(recipe::Recipe) = _calls_input(recipe.op)
+_calls_input(op::_KernelSourceOp) = kernel_sourceop_form(op) === :portcall
+_calls_input(op) = false
+
+"""
+    selected_recipe(plan::Plan, value::Value) -> Union{Recipe,Nothing}
+
+The recipe that `plan` selected to compute `value`, or `nothing` when the plan
+takes it as given or does not compute it. Where several recipes of a graph
+compute one value, it tells which one the plan chose.
+"""
+selected_recipe(p::Plan, v::Value) = get(p.producer, canon_id(p.graph, v.id), nothing)
 # The body plan `plate_body`/`scan_body` return for a plate or scan recipe.
 _body_plan(op::_AuthoredPlateOp) = op.kernel.plan
 _body_plan(op::_AuthoredScanOp) = op.kernel.plan
@@ -183,7 +203,9 @@ Every recipe of a program and, recursively, of each plate and scan body, as a
 plate or scan entry is followed by the entries of its body. `kind` is
 [`recipe_kind`](@ref)`(recipe)`; `depth` is `0` for a top-level recipe and one
 more for each enclosing plate or scan; `parent` is the index in the returned
-vector of the enclosing plate or scan entry, or `0` at top level.
+vector of the enclosing plate or scan entry, or `0` at top level. The entries
+of depth `0` are the recipes of a graph in the order they were added, and those
+of a plan in the order it runs them.
 
 A `KernelSpec` is inventoried through its graph ([`kernel_graph`](@ref)), so
 every registered recipe is listed. A `Plan` lists the recipes it selected. A

@@ -17,13 +17,21 @@ function scoped!(read, bindings, body, outer; bind=identity, statement=nothing, 
         # A binding reads the previous scope before it shadows the name.
         env[b.args[1]] = bind(value(b.args[2]))
     end
-    # A local read before its assignment must not resolve to a global.
+    lines = statements(body)
+    # A local read before its assignment must not resolve to a global. A name
+    # the body declares is its own, whatever is around it.
     for name in RK._kernel_scope_assignments!(Set{Symbol}(), body)
-        get(env, name, nothing) === nothing || arm || unsupported("reassignment of $name in let")
+        get(env, name, nothing) === nothing || arm || any(x -> declares(x, name), lines) ||
+            unsupported("reassignment of $name in let")
         get!(env, name, nothing)
     end
-    run!(read, statements(body), env; bind, statement)
+    for line in lines
+        Meta.isexpr(line, :local, 1) && only(line.args) isa Symbol && (env[only(line.args)] = nothing)
+    end
+    run!(read, lines, env; bind, statement)
 end
+
+declares(line, name) = Meta.isexpr(line, :local, 1) && only(line.args) === name
 
 # An `if` or a block can hold assignments of its own. A later read of such a
 # name is refused, because this reader does not follow which arm ran.
@@ -57,7 +65,9 @@ function run!(read, lines, env; bind=identity, statement=nothing)
     declarations = Dict{Symbol,Type}()
     result = nothing
     for (k, line) in enumerate(lines)
-        if Meta.isexpr(line, :local, 1)
+        if Meta.isexpr(line, :local, 1) && only(line.args) isa Symbol
+            result = nothing
+        elseif Meta.isexpr(line, :local, 1)
             decl = only(line.args)
             Meta.isexpr(decl, :(::), 2) && decl.args[1] isa Symbol &&
                 decl.args[2] isa Type || unsupported("local declaration in let")

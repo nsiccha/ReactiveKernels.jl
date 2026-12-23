@@ -98,6 +98,11 @@ _has_linenumber(x) = x isa LineNumberNode ||
     end
 
     @testset "the executable expression preserves scopes and eager arguments" begin
+        # A plate's function stands in the expression as one object that prints as
+        # its code, and preparation compiles it. Here its code takes its place.
+        _with_plate_code(x) = x
+        _with_plate_code(x::ReactiveKernels._PlateProgram) = _with_plate_code(x.ast)
+        _with_plate_code(x::Expr) = Expr(x.head, map(_with_plate_code, x.args)...)
         @kernel display_rebind_child(rows, vals) = begin
             cells = plate(rows) do r
                 y = vals[r]
@@ -111,7 +116,7 @@ _has_linenumber(x) = x isa LineNumberNode ||
             return t
         end
         rebind = prepare(display_rebind_parent)
-        rendered_rebind = Core.eval(@__MODULE__, code_expr(rebind))
+        rendered_rebind = Core.eval(@__MODULE__, _with_plate_code(code_expr(rebind)))
         rows = [[1, 2], [3]]
         ys = [1.0, 2.0, 4.0]
         @test Base.invokelatest(rendered_rebind, rebind.constants, rebind.callables, rows, ys) ==
@@ -126,7 +131,7 @@ _has_linenumber(x) = x isa LineNumberNode ||
             return q
         end
         arm = prepare(display_arm_parent)
-        rendered_arm = Core.eval(@__MODULE__, code_expr(arm))
+        rendered_arm = Core.eval(@__MODULE__, _with_plate_code(code_expr(arm)))
         @test Base.invokelatest(rendered_arm, arm.constants, arm.callables, [2.0], -1.0) ==
               arm([2.0], -1.0) == -Inf
         @test_throws BoundsError Base.invokelatest(rendered_arm, arm.constants, arm.callables,
@@ -184,6 +189,10 @@ end
     total = sum(totals)
     return total
 end
+@kernel inventory_calls(f, x::Float64) = begin
+    y = f(x)
+    z = y + x
+end
 """
 Core.eval(@__MODULE__, Meta.parseall(INVENTORY_SOURCE))
 
@@ -205,6 +214,20 @@ _body(entry) = entry.kind === :plate ? plate_body(entry.recipe) : scan_body(entr
         @test count(recipe -> recipe_kind(recipe) === :scan, body) == 1
         @test recipe_kind(only(filter(recipe -> recipe.outputs[1].name === :total, recipes))) ===
               :ordinary
+    end
+
+    @testset "a called input, and the recipe a plan chose" begin
+        g = kernel_graph(inventory_calls)
+        named(name) = only(recipe for recipe in g.recipes if recipe.outputs[1].name === name)
+        @test calls_input(named(:y)) && !calls_input(named(:z))
+        @test [v.name for v in named(:y).inputs] == [:f, :x]
+        p = plan(inventory_calls)
+        @test selected_recipe(p, port(inventory_calls, :y)) === named(:y)
+        @test selected_recipe(p, port(inventory_calls, :x)) === nothing
+        @test canon_id(g, port(inventory_calls, :y).id) isa ValueId
+        @test [entry.recipe for entry in recipe_inventory(g)] == g.recipes
+        @test [entry.recipe for entry in recipe_inventory(p)] == p.recipes
+        @test [v.name for v in inputs(inventory_calls)] == [:f, :x]
     end
 
     @testset "entries are depth-first, with depth and parent" begin

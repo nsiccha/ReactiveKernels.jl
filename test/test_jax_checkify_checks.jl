@@ -82,7 +82,7 @@ end
     @test occursin("return _rk_carrying_rejecting(", sources.order.text)
     # A module without a check is the same in every mode.
     @test square(runtime_checks = :checkify).text == square().text
-    @test_throws r"`runtime_checks` is `:raise`, `:nan` or `:checkify`" store(runtime_checks = :quiet)
+    @test_throws r"`runtime_checks` is `:raise`, `:nan`, `:checkify` or `:debug_check`" store(runtime_checks = :quiet)
 
     native = prepare(carried_density; have = (:a, :xs, :ys), want = :total)
     xs, ys = [0.5, 1.5], [3.0, 4.0]
@@ -230,6 +230,94 @@ end
                 fails(error.throw, 'reverse check failed')
                 """
             @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
+end
+
+@testset "runtime_checks = :debug_check: checks only a caller's checkify asks for" begin
+    emit(spec; kwargs...) = jax_source(spec; runtime_checks = :debug_check, kwargs...)
+    sources = (; store = emit(carried_store; have = (:x, :i, :v), functions = (store = :y,)),
+               density = emit(carried_density; have = (:a, :xs, :ys), functions = (density = :total,),
+                              data = (; xs = [0.5, 1.5], ys = [3.0, 4.0])),
+               order = emit(carried_order; functions = (value = :lp,)))
+    for source in sources
+        @test occursin("checkify.debug_check(", source.text)
+        # The functions stay unwrapped, and nothing calls the host.
+        @test !occursin("_rk_carrying", source.text) && !occursin("callback", source.text)
+        @test !occursin("checkify.check(", source.text)
+    end
+    @test emit(carried_square; want = :squared).text == jax_source(carried_square; want = :squared).text
+    @test_throws "use `:nan` or `:checkify`" emit(carried_order; functions = (density = :lp,), rejecting = (:density,))
+
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            foreach(((name, source),) -> write(joinpath(dir, "$name.py"), source), pairs(sources))
+            write(joinpath(dir, "check.py"), """
+import re
+import jax, jax.numpy as jnp, numpy as np
+from jax.experimental import checkify
+import store, density, order
+
+def lanes(f):
+    return jax.jit(jax.vmap(checkify.checkify(f)))
+def failed(error):
+    return np.asarray(error.has_error()).tolist()
+def fails(error, message):
+    assert message in (error.get() or ''), error.get()
+
+# An ordinary call, compiled, mapped or neither, checks nothing, and compiles
+# to the program of a module whose check helper does nothing.
+x = jnp.array([1., 2.])
+for f in (store.store, jax.jit(store.store)):
+    np.testing.assert_array_equal(f(x, 2, 9.), [1., 9.])
+    f(x, 3, 9.)
+jax.jit(jax.vmap(store.store))(jnp.stack([x, x]), jnp.array([2, 3]), x)
+def compiled():
+    text = jax.jit(lambda *args: store.store(*args)).lower(x, 3, 9.).compile().as_text()
+    return re.sub(r', metadata=\\{[^}]*\\}', '', text[text.index('%'):])
+checked, helper = compiled(), store._rk_check
+store._rk_check = lambda valid, message: None
+unchecked = compiled()
+store._rk_check = helper
+assert checked == unchecked, checked + unchecked
+
+# The caller's checkify gets the first failure, also from a loop, a plate's
+# cell and a numerical method, and only for a lane that takes the branch.
+error, _ = jax.jit(checkify.checkify(store.store))(x, 3, 9.)
+fails(error, 'BoundsError')
+def keep(x, write, i, v):
+    return jax.lax.cond(write, lambda: store.store(x, i, v), lambda: x)
+two, i, v = jnp.stack([x, x]), jnp.array([2, 3]), jnp.array([9., 9.])
+assert failed(lanes(keep)(two, jnp.array([True, False]), i, v)[0]) == [False, False]
+assert failed(lanes(keep)(two, jnp.array([True, True]), i, v)[0]) == [False, True]
+data = density.prepare_data(xs=np.array([0.5, 1.5]), ys=np.array([3.0, 4.0]))
+f = lambda a: density.density(a, **data)
+assert failed(lanes(f)(jnp.array([2.0, 3.5, 1.2]))[0]) == [False, True, True]
+fails(jax.jit(checkify.checkify(f))(3.5)[0], 'the {cell} bound must exceed a')
+fails(jax.jit(checkify.checkify(f))(1.2)[0], 'DomainError')
+points = jnp.array([[1.], [-4.5], [-3.5], [-6.]])
+assert failed(lanes(order.value)(points)[0]) == [False, True, True, True]
+for lane, message in ((1, 'numerical rejection'), (2, 'late check'), (3, 'early check')):
+    fails(checkify.checkify(order.value)(points[lane])[0], message)
+
+# A gradient is the same with and without checks, and its checks are
+# collected inside it.
+def collected(a):
+    error, value = checkify.checkify(f)(a)
+    return value, error
+(value, error), slope = jax.jit(jax.vmap(jax.value_and_grad(collected, has_aux=True)))(jnp.array([2.0, 1.2]))
+assert failed(error) == [False, True]
+assert (value[0], slope[0]) == jax.jit(jax.value_and_grad(f))(2.0)
+# A check only a derivative rule runs is reported around the gradient.
+error, (y, g) = checkify.checkify(jax.value_and_grad(order.value))(jnp.array([-1.]))
+fails(error, 'reverse check failed')
+assert y == -1. and g[0] == 1.
+error, _ = jax.jit(jax.vmap(checkify.checkify(jax.value_and_grad(order.value))))(jnp.array([[1.], [-1.]]))
+assert failed(error) == [False, True]
+""")
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON check.py`; dir); stdout, stderr))
         end
     end
 end

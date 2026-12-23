@@ -129,7 +129,7 @@ vectors and records containing vectors or matrices. Their storage retains
 each element's arrays, including a view into an array, while freeing that
 iteration's other temporary arrays. Every cell still runs in a runtime loop.
 
-`stack(rows)` and `stack(rows; dims=2)` place a vector of equally sized
+`stack(rows)` and `stack(rows; dims=2)` place a vector or generator of equal-length
 vectors into a matrix's columns; `stack(rows; dims=1)` places them in its
 rows. `dims` and all extents are runtime inputs. Empty inner vectors are
 valid. An empty outer collection, unequal inner lengths, or a dimension

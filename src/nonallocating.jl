@@ -5343,34 +5343,53 @@ end
 
 # Require a tree of Base numeric broadcasts down to the actual operands.
 # A user-defined broadcasted method could inspect the array it receives.
-function _nonalloc_numeric_broadcast(leaf, ex, @nospecialize(ops))
+function _nonalloc_numeric_broadcast(leaf, ex, @nospecialize(ops), F = _NativeBroadcastArithmetic)
     _sweep_broadcasted(ex) || return leaf(ex)
     length(ex.args) >= 3 || return false
     f = _nonalloc_callee(ex.args[2], ops)
-    f isa _NativeBroadcastArithmetic ||
-        (length(ex.args) == 3 && (f === sin || f === cos || f === exp)) || return false
-    _all_of(a -> _nonalloc_numeric_broadcast(leaf, a, ops), @view ex.args[3:end])
+    f isa F || (length(ex.args) == 3 && (f === sin || f === cos || f === exp)) || return false
+    _all_of(a -> _nonalloc_numeric_broadcast(leaf, a, ops, F), @view ex.args[3:end])
 end
+
+# Scalar functions without a broadcasted method of their own for dense arrays:
+# their broadcast reads an array by its entries, whatever holds them.
+const _EntrywiseFunction = Union{map(typeof, (+, -, *, /, min, max, abs, abs2, inv, sqrt,
+    exp, expm1, log, log1p, sin, cos, tanh, LogExpFunctions.logistic, LogExpFunctions.logit,
+    LogExpFunctions.log1pexp))...}
 
 _nonalloc_linear_type(T) =
     T isa DataType && T <: Union{_NativeBroadcastNumber,Vector{<:_NativeBroadcastNumber}}
 
+# A broadcast also reads a dense matrix, a view or a transpose entry by entry.
+_nonalloc_entries_type(T) = T isa DataType &&
+    T <: Union{_NativeBroadcastNumber,StridedArray{<:_NativeBroadcastNumber},
+               LinearAlgebra.AdjOrTrans{<:_NativeBroadcastNumber,<:StridedVecOrMat}}
+
 # A nested broadcast beside vec can read an integer gather. Its generated
 # temporary, unlike a planned value, has its type on the destination slot.
-function _nonalloc_linear_leaf(prog, arg, types, definitions, constants)
+function _nonalloc_linear_leaf(isentries, prog, arg, types, definitions, constants)
     if arg isa Symbol && haskey(definitions, arg)
         j = _nonalloc_step_index(definitions[arg], length(prog.ops))
         if j !== nothing && prog.ops[j] isa _GatherStep && prog.caches[j] isa Base.RefValue
             return _nonalloc_slot_value(eltype(prog.caches[j])) <: Vector{<:_NativeBroadcastNumber}
         end
     end
-    _nonalloc_linear_type(_nonalloc_static_type(arg, types, definitions, constants, prog.ops))
+    isentries(_nonalloc_static_type(arg, types, definitions, constants, prog.ops))
 end
 
-# Only a direct operand of these numeric readers can lose its dense array.
+# How often a broadcast tree reads a name as an operand.
+_nonalloc_broadcast_reads(ex, name) = _sweep_broadcasted(ex) ?
+    sum(a -> _nonalloc_broadcast_reads(a, name), @view(ex.args[3:end]); init = 0) :
+    Int(ex === name)
+
+# Only an operand of these numeric readers can lose its dense array. `outer` is
+# the call that reads the whole broadcast tree `reader` belongs to.
 # Keep ordinary vectors at user dispatch boundaries, in lazy broadcasts that
 # can escape, and anywhere the vector itself could be observed or mutated.
-function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants)
+# A gather keeps its buffer beside a matrix, which would repeat its indexed
+# reads for every column, and under a function that is not arithmetic.
+function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants;
+                                 gather = false)
     if Meta.isexpr(reader, :call) && last(reader.args) === call &&
             _nonalloc_callee(first(reader.args), prog.ops) === sum
         return length(reader.args) == 2 || length(reader.args) == 3 &&
@@ -5379,13 +5398,13 @@ function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, 
     if _sweep_broadcasted(reader)
         j = _nonalloc_step_index(outer, length(prog.ops))
         j !== nothing && prog.ops[j] isa _MaterializeStep || return false
-        _nonalloc_callee(reader.args[2], prog.ops) isa _NativeBroadcastArithmetic ||
+        gather && !(_nonalloc_callee(reader.args[2], prog.ops) isa _NativeBroadcastArithmetic) &&
             return false
-        return _all_of(@view reader.args[3:end]) do arg
-            arg === call && return true
-            _nonalloc_numeric_broadcast(arg, prog.ops) do leaf
-                _nonalloc_linear_leaf(prog, leaf, types, definitions, constants)
-            end
+        F, isentries = gather ? (_NativeBroadcastArithmetic, _nonalloc_linear_type) :
+            (_EntrywiseFunction, _nonalloc_entries_type)
+        return _nonalloc_numeric_broadcast(last(outer.args), prog.ops, F) do leaf
+            leaf === call ||
+                _nonalloc_linear_leaf(isentries, prog, leaf, types, definitions, constants)
         end
     end
     j = _nonalloc_step_index(reader, length(prog.ops))
@@ -5400,10 +5419,27 @@ function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, 
     true
 end
 
-# A numeric broadcast reads a reshaped vector by its entries alone. Keep
-# the parent and the two dimensions together on the stack, so reverse mode
-# reads the same parent's shadow. Base resolves a missing dimension and
-# handles invalid shapes, including products that would overflow Int.
+function _nonalloc_product_step(prog, ex)
+    j = _nonalloc_step_index(ex, length(prog.ops))
+    j !== nothing && prog.ops[j] === _MatMulStep()
+end
+
+# Whether `reader` multiplies a reshaped vector `call` with a dense factor of
+# the same element type. BLAS takes both by address and strides.
+function _nonalloc_product_reader(prog, call, reader, E, types, definitions, constants)
+    _nonalloc_product_step(prog, reader) && E <: LinearAlgebra.BlasReal || return false
+    _all_of(@view reader.args[4:end]) do arg
+        arg === call && return true
+        T = _nonalloc_static_type(arg, types, definitions, constants, prog.ops)
+        T isa DataType && T <: Union{StridedVecOrMat{E},LinearAlgebra.AdjOrTrans{E,<:StridedMatrix{E}}}
+    end
+end
+
+# A numeric broadcast reads a reshaped vector by its entries alone, and a
+# BLAS product by its address. Keep the parent and the two dimensions
+# together on the stack, so reverse mode reads the same parent's shadow. Base
+# resolves a missing dimension and handles invalid shapes, including products
+# that would overflow Int.
 @inline function _matrix_reader(x::Vector, m, n)
     dims = m isa Int && n isa Int ? (m, n) : Base._reshape_uncolon(x, (m, n))
     len, overflow = Base.Checked.mul_with_overflow(dims...)
@@ -5438,7 +5474,9 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     A = slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, parent, Any)
     A isa DataType && A <: Array && isconcretetype(A) || return call
     matrix = f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
-        _sweep_broadcasted(reader)
+        (_sweep_broadcasted(reader) ?
+            _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) :
+            _nonalloc_product_reader(prog, operand, reader, eltype(A), types, definitions, constants))
     matrix || slot isa Base.RefValue || return call
     if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat} &&
             _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants)
@@ -5448,8 +5486,7 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     shape_type = Union{Int,Colon}
     all(T -> T isa DataType && isconcretetype(T) &&
         (T <: shape_type || T <: Tuple{Vararg{shape_type}}), shape_types) || return call
-    if matrix && all(T -> T <: shape_type, shape_types) && Int in shape_types &&
-            _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants)
+    if matrix && all(T -> T <: shape_type, shape_types) && Int in shape_types
         return Expr(:call, GlobalRef(@__MODULE__, :_matrix_reader), parent, args...)
     end
     slot isa Base.RefValue || return call
@@ -5481,8 +5518,10 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         end
         Meta.isexpr(x, :call) || return x
         replacement = x
+        # The operands of a nested broadcast are read where the whole tree is.
+        whole = _sweep_broadcasted(x) && _sweep_broadcasted(reader) ? outer : reader
         for i in 2:length(x.args)
-            child = rewrite(x.args[i], x, reader)
+            child = rewrite(x.args[i], x, whole)
             child === x.args[i] && continue
             replacement === x && (replacement = Expr(:call, x.args...))
             replacement.args[i] = child
@@ -5521,17 +5560,20 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 bc = outer.args[4]
                 # The same element can occur twice, e.g. x .* x. A read
                 # outside this one broadcast still needs the stored array.
-                reads = count(a -> a === name, @view bc.args[3:end])
+                reads = header ? _nonalloc_broadcast_reads(bc, name) :
+                    count(a -> a === name, @view bc.args[3:end])
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
-            elseif header && Meta.isexpr(outer, :call) && last(outer.args) === name &&
-                    _nonalloc_callee(first(outer.args), prog.ops) === sum
+            elseif header && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
+                    _nonalloc_callee(first(outer.args), prog.ops) === sum ||
+                    name in outer.args && _nonalloc_product_step(prog, outer))
                 reader = outer
             end
         end
         # A single arithmetic broadcast can read the checked indices
         # itself. Avoid an intermediate array and its reverse pass.
         if gather && _sweep_broadcasted(reader) &&
-                _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants)
+                _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants;
+                                        gather = true)
             st.args[2] = Expr(:call, GlobalRef(@__MODULE__, :_IndexGather), rhs.args[4], rhs.args[5])
             prog.caches[step] = nothing
             continue
