@@ -412,7 +412,8 @@ function _js_materialize2!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
         unique!(rows)
         unique!(cols)
     end
-    extent(ls) = isempty(ls) ? "1" : length(ls) == 1 ? ls[1] : use(:_rk_bclen) * "(" * join(ls, ", ") * ")"
+    extent(ls) = isempty(ls) ? "1" : length(ls) == 1 ? ls[1] :
+        use(dest === nothing ? :_rk_bclen : :_rk_storelen) * "(" * join(ls, ", ") * ")"
     nr, nc = _js_local!(ir.fn, "nr"), _js_local!(ir.fn, "nc")
     _js_line!(ir.fn, "const " * nr * " = " * extent(rows) * ", " * nc * " = " * extent(cols) * ";")
     out = dest === nothing ? _js_local!(ir.fn, "out") : dest.code
@@ -441,6 +442,7 @@ function _js_materialize2!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
         end
     end
     e = _js_element!(ir, bc, elements, i)
+    dest === nothing || (e = _js_convert(ir, eltype(dest.T), e))
     _js_line!(ir.fn, row * "[" * j * "] = " * _js_runtime(mod, e).code * ";")
     ir.fn.indent -= 1
     _js_line!(ir.fn, "}")

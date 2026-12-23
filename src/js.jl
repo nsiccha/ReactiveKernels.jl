@@ -478,6 +478,13 @@ function _rk_bclen(...lengths) {
   }
   return n;
 }""", [:JuliaError]),
+    :_rk_storelen => ("""
+function _rk_storelen(n, ...lengths) {
+  const m = _rk_bclen(...lengths);
+  if (m !== 1 && m !== n)
+    throw new JuliaError("DimensionMismatch", "array could not be broadcast to match destination; a dimension of length " + n + " cannot hold " + m + " entries");
+  return n;
+}""", [:JuliaError, :_rk_bclen]),
     :_rk_samelen => ("""
 function _rk_samelen(x, y) {
   if (x.length !== y.length)
@@ -2097,11 +2104,11 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     # statements would otherwise bind it inside the loop's block.
     _js_flush!(ir)
     lengths = unique([_js_isrange(l) ? _js_range_length(names[l]) : names[l].code * ".length" for l in arrays])
-    dest === nothing || pushfirst!(lengths, dest.code * ".length")
+    dest === nothing || (lengths = unique!(pushfirst!(lengths, dest.code * ".length")))
     single = length(lengths) == 1
     n = _js_local!(ir.fn, "n")
     _js_line!(ir.fn, "const " * n * " = " * (single ? lengths[1] :
-              _js_use!(mod, :_rk_bclen) * "(" * join(lengths, ", ") * ")") * ";")
+              _js_use!(mod, dest === nothing ? :_rk_bclen : :_rk_storelen) * "(" * join(lengths, ", ") * ")") * ";")
     out = dest === nothing ? _js_local!(ir.fn, "out") : dest.code
     dest === nothing && _js_line!(ir.fn, "const " * out * " = new Array(" * n * ");")
     i = _js_local!(ir.fn, "i")
@@ -2117,6 +2124,7 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
             single ? a.code * "[" * i * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * i * ")"
     end
     e = _js_element!(ir, bc, elements, i)
+    dest === nothing || (e = _js_convert(ir, eltype(dest.T), e))
     _js_line!(ir.fn, out * "[" * i * "] = " * _js_runtime(mod, e).code * ";")
     ir.fn.indent -= 1
     _js_line!(ir.fn, "}")

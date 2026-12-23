@@ -93,6 +93,31 @@ end
     y = normalized_columns(x)
     return y
 end
+# A store converts each entry to the type its destination holds, and keeps the
+# destination's size.
+@kernel store_halves(x) = begin
+    y = let b = fill(0, 3)
+        b .= x ./ 2
+        b
+    end
+    return y
+end
+@kernel store_in_two(x) = begin
+    y = let a = zeros(2)
+        a .= x .+ 1
+        a
+    end
+    return y
+end
+function stored_rows(x)
+    w = zeros(2, 2)
+    w .= x .* [1.0 2.0; 3.0 4.0]
+    w[2, :]
+end
+@kernel store_in_matrix(x) = begin
+    y = stored_rows(x)
+    return y
+end
 copy_loss_reference(x) = sum(abs2, Vector{Float64}(x))
 @kernel copy_loss(x) = begin
     y = copy_loss_reference(x)
@@ -151,6 +176,11 @@ end
     end
     for spec in (copy_normalized, copy_normalized_matrix)
         check(spec, (; x = Vector{Float64}), [([1.0, 3.0],), ([2.0, 2.0, 4.0],), ([8.0],)])
+    end
+    check(store_halves, (; x = Vector{Float64}),
+        [([2.0, 4.0, 6.0],), ([8.0],), ([1.0, 3.0, 4.0],), ([2.0, 4.0],)])
+    for spec in (store_in_two, store_in_matrix)
+        check(spec, (; x = Vector{Float64}), [([1.0, 3.0],), ([8.0],), ([1.0, 2.0, 3.0],), (Float64[],)])
     end
     check(copy_owned, (; x = Vector{Float64}),
         [(Float64[],), ([2.0],), ([2.0, 3.0, 4.0],)])
