@@ -92,6 +92,14 @@ end
     end
 end
 
+# From 32 entries on Base's `map` over the inputs would allocate at every launch.
+@testset "a method with many inputs, most of them written before they are read" begin
+    unread = [Symbol(:b, k) for k in 1:40]
+    p = Procedure(:many; inputs = [:q => V; [n => V for n in unread]; :h => Float64], outputs = (:q, :b40),
+        body = [Assign(unread, fill(:q, 40)), Call(:q, KernelCallee(moved), (:q, :b7, :h))])
+    check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], (fill(NaN, 2, 3) for _ in unread)..., 0.5))
+end
+
 @testset "a matrix product, a plate and bound data" begin
     X, y = [1.0 2.0; 0.5 -1.0; 3.0 0.25], [0.5, -1.0, 2.0]
     p = Procedure(:densities; inputs = [:beta => V, :m => Float64], outputs = (:a, :b, :c),

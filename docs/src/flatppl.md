@@ -52,6 +52,7 @@ again = ReactiveKernels.flatppl_source(plan(lookup), other; name=:predict)
 again.dims
 ```
 
+An input can also be a [named tuple or struct](flatppl-records.md).
 Supply a nonempty `Matrix{Float64}`, nested by row in JSON. RK retains
 products `X * b` with a `Vector{Float64}` and `X * B` with a matrix.
 Use `sum(A; dims=2)` with a literal axis for a
