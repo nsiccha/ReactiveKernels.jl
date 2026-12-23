@@ -406,6 +406,82 @@ end
     end
 end
 
+# Lists of vectors of different lengths, for all items and one for each, also in a
+# record, and vectors that a kernel makes and joins.
+@kernel wgsl_ragged(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+end
+@kernel wgsl_cells(x::Vector{Float64}, n::Int64) = begin
+    cells::Vector{Vector{Float64}} = [[x[s] * k for k in 1:n] for s in eachindex(x)]
+    joined::Vector{Float64} = reduce(vcat, cells)
+end
+@kernel wgsl_lists(x::Vector{Float64}, rows::Vector{Vector{Int64}}, r::@NamedTuple{w::Vector{Vector{Float64}}, scale::Float64}) = begin
+    cells = [[x[i] * r.scale + k for (k, i) in enumerate(row)] for row in rows]
+    joined = reduce(vcat, cells)
+    weighted = sum(sum, r.w) + sum(length.(r.w)) + length(rows)
+    ends = [isempty(v) ? -1.0 : v[end] for v in r.w]
+    longest = maximum(length, rows)
+end
+@testset "wgsl_source: lists of vectors" begin
+    x, items = [0.3, 0.1, 0.2, 0.4], 3
+    xs = [x .+ i for i in 1:items]
+    given = reduce(vcat, xs)
+    lists = ([[1, 2], [3, 4]], [[1, 2, 4], Int[], [3]], [[2]], Vector{Int}[])
+    shared, own = [wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]; shared) for shared in ((:rows,), ())]
+    # No number and no length of the example stands in the shader.
+    @test wgsl_source(wgsl_ragged, x, [[1, 2, 3], Int[], [4]]; shared = (:rows,)).shader == shared.shader
+    cells = wgsl_source(wgsl_cells, x, 3; shared = (:n,), want = :joined)
+    want = (:joined, :weighted, :ends, :longest)
+    w = [[[1.0], [2.0, 3.0], Float64[]], [Float64[], [0.5], [7.0, 1.0]], [[1.0, 1.0, 1.0], Float64[], [4.0]]]
+    rows = [[[1, 2], [3], [4, 1]], [[1], Int[], [4, 3, 2, 1]], [[2, 2, 2, 2, 2]]]
+    several = wgsl_source(wgsl_lists, x, rows[1], (; w = w[1], scale = 2.0); want, storage = [Float64 => 60, Int => 40, Bool => 0])
+    if rk_wgsl_available(shared)
+        kernel = prepare(wgsl_ragged)
+        for rows in lists
+            got = rk_wgsl_evaluate(shared, (; x = given, rows), items; sizes = "{ total: [$(length(rows))] }")
+            @test all(iszero, got["failures"])
+            @test got["total"] ≈ reduce(vcat, (kernel(x, rows) for x in xs)) rtol = 1e-6
+        end
+        # The size of the result is that of the example where the lists are as there.
+        for (source, rows) in ((shared, lists[1]), (own, fill(lists[1], items)))
+            @test rk_wgsl_evaluate(source, (; x = given, rows), items)["total"] ≈ reduce(vcat, (kernel(x, lists[1]) for x in xs)) rtol = 1e-6
+        end
+        rows_of = [[[4], [1, 2, 3]], [Int[], [3, 3, 3]], [[1, 1], [2]]]
+        @test_throws "\"sizes\" lacks \"total\"" rk_wgsl_evaluate(own, (; x = given, rows = rows_of), items)
+        got = rk_wgsl_evaluate(own, (; x = given, rows = rows_of), items; sizes = "{ total: [2] }")
+        @test all(iszero, got["failures"])
+        @test got["total"] ≈ reduce(vcat, map(kernel, xs, rows_of)) rtol = 1e-6
+        # A position outside of the vector, and another number of rows than the result has.
+        got = rk_wgsl_evaluate(own, (; x = given, rows = [[[4], [1]], [[5], [1]], [[1]]]), items; sizes = "{ total: [2] }")
+        @test iszero.(got["failures"]) == [true, false, false]
+        @test_throws "\"rows\" is an array with one array for each item, each of arrays of numbers" rk_wgsl_evaluate(own, (; x = given, rows = lists[1]), items)
+        @test_throws "\"rows\" is one array of arrays of numbers" rk_wgsl_evaluate(shared, (; x = given, rows = rows_of), items)
+        for n in (3, 1, 2)
+            got = rk_wgsl_evaluate(cells, (; x = given, n), items; sizes = "{ joined: [$(4n)] }")
+            @test all(iszero, got["failures"])
+            @test got["joined"] ≈ reduce(vcat, (prepare(wgsl_cells; want = :joined)(x, n) for x in xs)) rtol = 1e-6
+        end
+        got = rk_wgsl_evaluate(several, (; x = given, rows, r = (; w, scale = [2.0, 3.0, 0.5])), items; sizes = "{ joined: [5], ends: [3] }")
+        native = [prepare(wgsl_lists; want)(xs[i], rows[i], (; w = w[i], scale = [2.0, 3.0, 0.5][i])) for i in 1:items]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test got[string(name)] ≈ reduce(vcat, (vec(collect(Float64, v[k])) for v in native)) rtol = 1e-6
+        end
+    end
+    @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_cells, x, 3; want = (:cells, :joined))
+end
+@kernel wgsl_other_input(x::Float64, r) = begin
+    y = 2x
+end
+@testset "wgsl_source: an input of another type is named" begin
+    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1.0im])
+        for shared in ((), (:r,))
+            @test_throws "the input `r` is a `$(typeof(other))`" wgsl_source(wgsl_other_input, 1.0, other; shared)
+        end
+    end
+    @test_throws "the input `r.b` is a `$(typeof([:a]))`" wgsl_source(wgsl_other_input, 1.0, (; a = 1.0, b = [:a]))
+end
+
 # The kernel and the JavaScript of the guide "WebGPU shaders".
 @kernel wgsl_concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))

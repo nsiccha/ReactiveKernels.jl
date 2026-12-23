@@ -286,10 +286,8 @@ Shared(lists::HeapLists{<:Number}) = (flat = lists isa FlatLists ? lists : FlatL
 @inline _shared_list(arena::Arena, l::FlatLists, before::Int, n::Int) =
     ArrayList(SharedArray(arena, l.entries), SharedArray(arena, l.ends), before, n)
 # A slot's own list is read where it is as well.
-@inline function load(arena::Arena, s::Slot{<:SlotLists})
-    before = s.slot == 1 ? 0 : _get(s.array.slots, s.slot - 1)
-    _shared_list(arena, s.array.lists, before, _get(s.array.slots, s.slot) - before)
-end
+@inline load(arena::Arena, s::Slot{<:SlotLists}) =
+    _shared_list(arena, s.array.lists, _get(s.array.before, s.slot), _get(s.array.count, s.slot))
 # A value with an array of the slot's own for every one that all slots share.
 @inline owned(x) = x
 @inline owned(x::SharedArray) = copy(x)

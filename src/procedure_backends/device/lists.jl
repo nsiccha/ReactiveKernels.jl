@@ -147,17 +147,20 @@ Base.getindex(l::FlatLists, k::Int) = view(l.entries, (k == 1 ? 0 : l.ends[k-1])
     SlotLists(lists)
 
 As an input of [`launch!`](@ref): `lists[slot]` is the list of vectors of one slot.
-The vectors of all slots stand one after the other, and `slots` says how many
-those up to each slot have together.
+The vectors of all slots stand one after the other. `before` says how many of them
+stand before those of each slot, and `count` how many it has.
 """
 struct SlotLists{T,L<:FlatLists{T},P<:AbstractVector{Int}} <: AbstractVector{AbstractVector{AbstractVector{T}}}
     lists::L
-    slots::P
+    before::P
+    count::P
 end
-SlotLists(lists::AbstractVector{<:HeapLists{T}}) where {T<:Number} =
-    SlotLists(FlatLists(reduce(vcat, lists; init = Vector{T}[])), cumsum(Int[length(x) for x in lists]))
-Base.size(l::SlotLists) = size(l.slots)
-Base.getindex(l::SlotLists, slot::Int) = [l.lists[k] for k in (slot == 1 ? 0 : l.slots[slot-1])+1:l.slots[slot]]
+function SlotLists(lists::AbstractVector{<:HeapLists{T}}) where {T<:Number}
+    count = Int[length(x) for x in lists]
+    SlotLists(FlatLists(reduce(vcat, lists; init = Vector{T}[])), cumsum(count) .- count, count)
+end
+Base.size(l::SlotLists) = size(l.count)
+Base.getindex(l::SlotLists, slot::Int) = [l.lists[l.before[slot]+k] for k in 1:l.count[slot]]
 
 # --- a list from a comprehension -------------------------------------------------------
 
