@@ -33,9 +33,13 @@ end
 # one size. Julia also accepts an axis of length 1 there and repeats it. The
 # reverse does not, so this stops instead of giving a wrong gradient.
 @inline function with_one_size(value, x, y)
-    size(x) == size(y) || sizes_differ(x, y)
+    one_size(x, y) || sizes_differ(x, y)
     value
 end
+# By axis, as the JavaScript printer has no tuple of sizes.
+@inline one_size(x::AbstractVector, y::AbstractVector) = length(x) == length(y)
+@inline one_size(x::AbstractMatrix, y::AbstractMatrix) = size(x, 1) == size(y, 1) && size(x, 2) == size(y, 2)
+@inline one_size(x, y) = size(x) == size(y)
 sizes_differ(x, y) = throw(DimensionMismatch(
     "the gradient of an elementwise expression needs arrays of one size"))
 

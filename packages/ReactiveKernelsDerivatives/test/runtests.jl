@@ -207,7 +207,7 @@ end
     @test_throws DimensionMismatch slope(larger_beside_q, [0.3], [0.5])
     @test slope(larger_beside_q, [0.3, 0.1, 0.2], [0.5]) == [1.5, 2.5, 3.5]
     @test slope(tuple_as_data, [0.3], [0.5]) == [3.0]
-    @test prepare(gradient_kernel(set_in_a_let; active = :q))([0.3]) == (lp = 0.6, q_bar = [2.0])
+    @test prepare(gradient_kernel(set_in_a_let; active = :q))([0.3]) == (0.6, [2.0])
     @test slope(local_to_a_let, [-0.4, 0.3]) ≈ [0.3, -0.4]
     @test_throws "`scale` is assigned inside a branch" gradient_kernel(set_in_a_branch; active = :q)
     _, x_bar, y_bar = prepare(gradient_kernel(two_inputs; active = (:x, :y)))([1.0, 2.0], [3.0, 4.0])

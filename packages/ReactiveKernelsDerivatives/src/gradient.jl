@@ -20,7 +20,7 @@ julia> @kernel spring(x::Vector{Float64}, rest::Vector{Float64}, stiffness::Floa
 julia> slope = prepare(gradient_kernel(spring; active = :x));
 
 julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
-(energy = 13.0, x_bar = [-4.0, -6.0])
+(13.0, [-4.0, -6.0])
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
