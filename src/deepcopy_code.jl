@@ -11,9 +11,11 @@
 # Everything else is copied as `deepcopy` copies it.
 _deepcopy_code(@nospecialize(x), stackdict::IdDict) = Base.deepcopy_internal(x, stackdict)
 _deepcopy_code(x::Module, ::IdDict) = x
-# A tuple entry by entry, as `deepcopy` copies it. Base compiles its copy once
-# per tuple type, and a kernel's tables (operations, buffers, constants) are
-# tuples as wide as the model has steps, each of a type of its own.
+# A tuple entry by entry. Base compiles its copy once per tuple type, and a
+# kernel's tables (operations, buffers, constants) are tuples as wide as the
+# model has steps, each of a type of its own. Each entry is copied as this
+# function copies it, so an expression or a module in a tuple is treated as one
+# outside a tuple: `deepcopy` of such a tuple refuses the module.
 Base.@nospecializeinfer function _deepcopy_code(@nospecialize(x::Tuple), stackdict::IdDict)
     entries = Vector{Any}(undef, nfields(x))
     for i in eachindex(entries)

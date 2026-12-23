@@ -12,6 +12,24 @@ const _PC = ReactiveKernels
 _pc_versions(f) = sum(m -> length(collect(Base.specializations(m))), methods(f))
 _pc_versions(m::Method) = length(collect(Base.specializations(m)))
 
+# The arguments Julia may compile a method again for: those neither declared
+# with one type nor marked `@nospecialize`. Julia records the mark for the
+# first 32 arguments of a method only.
+function _pc_open_arguments(m::Method)
+    names = Base.method_argnames(m)[2:end]
+    types = Base.unwrap_unionall(m.sig).parameters[2:end]
+    Symbol[name for (i, (name, T)) in enumerate(zip(names, types))
+           if !(T isa Type && isconcretetype(T)) &&
+              (i > 32 || iszero((m.nospecialize >> (i - 1)) & 1))]
+end
+
+# The function that holds the body of a function with keywords: Julia names it
+# `#<function>#<number>`.
+function _pc_keyword_body(name::Symbol)
+    pattern = Regex("^#" * replace(String(name), "!" => "\\!") * "#\\d+\$")
+    only(getfield(_PC, n) for n in names(_PC; all = true) if occursin(pattern, String(n)))
+end
+
 @testset "a recipe's operand ids are read by one compiled method" begin
     g = _PC.Graph()
     a = _PC.value!(g, :a, Float64)
@@ -126,6 +144,11 @@ struct _PCScale
 end
 (s::_PCScale)(x) = s.factor * x
 
+# An operation with a type of its own for every `N`, as a plate's body or a
+# kernel is an operation of its own type.
+struct _PCShift{N} end
+(::_PCShift{N})(x) where {N} = x + N
+
 @testset "a call's return type is asked without a version per operation" begin
     for (f, types) in ((+, (Int, Float64)), (getindex, (Vector{Float64}, Int)), (sin, (Float64,)),
                        (error, (String,)), (_PCScale(2.0), (Int,)), (_PCScale(2.0), (Vector{Float64},)),
@@ -133,6 +156,14 @@ end
         @test _PC._inferred_return_type(f, types) === Base.promote_op(f, types...)
     end
     @test _pc_versions(_PC._inferred_return_type) == 1
+    # Each of these operations has a type of its own. Asking about them compiles
+    # no version of `Base.promote_op`, which Julia compiles for every operation
+    # that is not a `Function`.
+    operations = Any[_PCShift{1}(), _PCShift{2}(), _PCShift{3}(), _PCShift{4.5}()]
+    before = _pc_versions(Base.promote_op)
+    answers = Any[_PC._inferred_return_type(f, (Int,)) for f in operations]
+    @test answers == Any[Int, Int, Int, Float64]
+    @test _pc_versions(Base.promote_op) == before
 end
 
 @kernel _pc_plate_kernel(x::Vector{Float64}, s::Float64) = begin
@@ -175,14 +206,19 @@ end
 @testset "a plate is lowered by methods compiled once for every plate" begin
     @test prepare(_pc_plate_kernel)([1.0, 2.0], 3.0) == 9.0
     @test prepare(_pc_plate_kernel_pairs)([0.0, 0.0], [1.0, 2.0]) == 3.0
-    # The functions that hold the bodies of the three lowering functions, which
-    # take keywords: Julia names them `#<function>#<number>`.
-    bodies = [getfield(_PC, name) for name in names(_PC; all = true)
-              if occursin(r"^#_lower_authored_plate_(native|cells_native|loop_native)!#\d+$",
-                          String(name))]
-    @test length(bodies) == 3
-    versions = [version for body in bodies for m in methods(body)
-                for version in Base.specializations(m)]
+    # The functions that hold the bodies of the three lowering functions.
+    native, cells, loop = (only(methods(_pc_keyword_body(name))) for name in
+        (:_lower_authored_plate_native!, :_lower_authored_plate_cells_native!,
+         :_lower_authored_plate_loop_native!))
+    # Julia may compile none of them again for an argument's type: each argument
+    # is declared with one type or marked. The loop's body takes more than the
+    # 32 arguments Julia records a mark for; those past them have one type each,
+    # and `nested`, a table or `nothing`, is not among them.
+    @test isempty(_pc_open_arguments(native))
+    @test isempty(_pc_open_arguments(cells))
+    @test _pc_open_arguments(loop) == [:index, :previous, :first_coordinate, :root_positions,
+        :dependencies, :locals, :op_offset, :scan_offsets, :plate_type_exprs, :lane_arms]
+    versions = [version for m in (native, cells, loop) for version in Base.specializations(m)]
     @test length(versions) >= 3
     # No version is compiled for one plate's own operation or kernel type.
     for version in versions
@@ -196,20 +232,13 @@ end
     # Whether a body's call may be moved or dropped, its return type, the outputs
     # of a body kernel, and the embedding of a program's objects: one compiled
     # version each, however many plates are prepared.
-    prepare(_pc_plate_kernel)([1.0, 2.0], 3.0)
-    prepare(_pc_plate_kernel_pairs)([0.0, 0.0], [1.0, 2.0])
-    for f in (_PC._plate_nothrow, _PC._plate_movable_return_type, _PC._kernel_outputs,
-              _PC._plate_pure_nothrow, _PC._canonical_embedded_node,
-              _PC._canonical_embedded_value)
-        for m in methods(f)
-            @test _pc_versions(m) <= 1
-        end
-    end
-    # `_plate_pure_nothrow` takes a keyword, so its body is a function of its own.
-    bodies = [getfield(_PC, name) for name in names(_PC; all = true)
-              if occursin(r"^#_plate_pure_nothrow#\d+$", String(name))]
-    @test length(bodies) == 1
-    @test _pc_versions(only(bodies)) <= 1
+    kernel = prepare(_pc_plate_kernel)
+    pairs = prepare(_pc_plate_kernel_pairs)
+    @test kernel([1.0, 2.0], 3.0) == 9.0
+    @test pairs([0.0, 0.0], [1.0, 2.0]) == 3.0
+    @test typeof(kernel) !== typeof(pairs)
+    # Each is asked here about two operations, kernels or objects of different
+    # types, after the two preparations above asked on their own.
     @test !_PC._plate_nothrow(sin, (Float64,))
     @test _PC._plate_nothrow(abs, (Float64,))
     @test _PC._plate_movable_return_type(sin, (Float64,)) === Float64
@@ -217,12 +246,34 @@ end
     @test _PC._plate_pure_nothrow(abs, (Float64,))
     @test !_PC._plate_pure_nothrow(sin, (Float64,))
     @test _PC._plate_pure_nothrow(sin, (Float64,); nothrow = false)
-    kernel = prepare(_pc_plate_kernel)
     @test _PC._kernel_outputs(kernel) === kernel.outputs
+    @test _PC._kernel_outputs(pairs) === pairs.outputs
     # An embedded object is replaced by its copy, and code without one is kept.
     code = :(f(x, $(QuoteNode(:name)), 1.5))
     @test _PC._canonical_embedded(code) == code
     @test _PC._canonical_embedded(:(g($(QuoteNode(kernel))))).args[2] isa QuoteNode
+    @test _PC._canonical_embedded(:(g($(QuoteNode(pairs))))).args[2] isa QuoteNode
+    # One compiled version of each method that was called, and no more of any.
+    for f in (_PC._plate_nothrow, _PC._plate_movable_return_type, _PC._kernel_outputs,
+              _PC._plate_pure_nothrow, _PC._canonical_embedded_node,
+              _PC._canonical_embedded_value, _pc_keyword_body(:_plate_pure_nothrow))
+        @test _pc_versions(f) >= 1
+        for m in methods(f)
+            @test _pc_versions(m) <= 1
+        end
+    end
+end
+
+@testset "the walk of a differentiated program is not compiled for its tables" begin
+    # The tables of a program (constants, operations, caches) are tuples of a
+    # type of their own for every program. No function of the walk may be
+    # compiled again for them, and none takes an argument Julia may compile it
+    # again for.
+    for f in (_PC._ad_na_walk, _PC._ad_na_walk_branch, _PC._ad_na_walk_loop,
+              _PC._ad_na_walk_iteration), m in methods(f)
+        @test issubset((:constants, :ops, :caches), Base.method_argnames(m))
+        @test isempty(_pc_open_arguments(m))
+    end
 end
 
 @testset "a recipe is registered by one compiled method" begin

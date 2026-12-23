@@ -6113,8 +6113,14 @@ end
 # the two it calls are thousands of statements each, and each further
 # combination compiled all three again. The marks are in the signatures, where
 # they also hold for keyword arguments.
+#
+# An argument that has one type, or `nothing` and one type, is declared in all
+# three (`body`, `deferred`). Julia knows nothing of a marked argument that is
+# not declared, and a call of a Base function on such a value is compiled
+# against the methods that exist for any value: a package that adds one drops
+# the caller from the package image (`something`, a `Set` constructor).
 Base.@nospecializeinfer function _lower_authored_plate_native!(
-        @nospecialize(body), @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
+        body::Expr, @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
         @nospecialize(op::_AuthoredPlateOp), @nospecialize(callargs), @nospecialize(callvalues),
         @nospecialize(pointwise_lhs), @nospecialize(total_lhs); @nospecialize(recycled = nothing),
         @nospecialize(input_type_hints = nothing), @nospecialize(contract_types = nothing),
@@ -6291,7 +6297,7 @@ end
 # of it (`_PlateArmVariant`). With `cells = false` the domain is
 # known to be empty: only the empty result is emitted, with no cell work.
 Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
-        @nospecialize(body), @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
+        body::Expr, @nospecialize(runtime_ops), @nospecialize(runtime_recipes),
         @nospecialize(inner_kernel),
         @nospecialize(atomic), @nospecialize(callargs), @nospecialize(callvalues),
         @nospecialize(raw_arguments), @nospecialize(prepared_arguments), @nospecialize(marker),
@@ -6301,8 +6307,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(element_type = nothing), into::Bool = false,
         unswitch::Bool = true, cells::Bool = true, nonempty::Bool = false,
         @nospecialize(types = nothing), @nospecialize(total_fold = sum), program::Bool = false,
-        @nospecialize(deferred = nothing), @nospecialize(readonly_slices = Set{Int}()),
-        @nospecialize(batch = nothing),
+        @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
+        @nospecialize(readonly_slices = Set{Int}()), @nospecialize(batch = nothing),
         @nospecialize(cell = nothing), one::Bool = false, @nospecialize(bound = nothing),
         @nospecialize(total_seed = nothing))
     # One cell (`cell`, or a domain of one cell by construction, `one`): a
@@ -6701,7 +6707,7 @@ _plate_has_loop_control(ex::QuoteNode) = _plate_has_loop_control(ex.value)
 # one argument past that point whose type varies, so it comes before it; each
 # argument after `plate_eltype` has one type.
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
-        @nospecialize(body), inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
+        body::Expr, inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
         @nospecialize(callargs), @nospecialize(callvalues), @nospecialize(raw_arguments),
         @nospecialize(prepared_arguments), @nospecialize(marker), @nospecialize(output_axes),
         @nospecialize(pointwise_lhs), @nospecialize(total_lhs), @nospecialize(recycled),
@@ -6710,7 +6716,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         op_offset, scan_offsets, plate_type_exprs, lane_arms;
         nonempty::Bool = false, @nospecialize(total_fold = sum),
         @nospecialize(runtime_ops), @nospecialize(runtime_recipes), program::Bool = false,
-        @nospecialize(deferred = nothing),
+        @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
         @nospecialize(readonly_slices = Set{Int}()), @nospecialize(batch = nothing),
         @nospecialize(cell = nothing), one::Bool = false,
         @nospecialize(bound = nothing), @nospecialize(total_seed = nothing),
@@ -7097,8 +7103,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # A cell that holds a plate declares its own values; what left it for the
     # front of the cells is declared here, so that it converts as written.
     declarations = Any[]
+    # `nested` is a table of unknown type here, and so is each entry read from it.
     ahead = nested === nothing ? nothing :
-        union(Set{Int}(nested.invariants), Int[i for (i, late) in nested.head if late])
+        union(_runtime_call(Set{Int}, nested.invariants)::Set{Int},
+              Int[i for (i, late) in nested.head if late])
     if ahead === nothing || !isempty(ahead)
         typed = Expr(:block)
         declared = Set{Symbol}()

@@ -1245,25 +1245,44 @@ end
 #   begins, since the loop may run any number of times.
 #
 # A loop variable is tainted or free as the collection it iterates is.
+#
+# The iteration specification of a loop: `i = collection`, or a block of them.
+# The collections are evaluated once, before the first iteration, so they are
+# walked with what holds before the loop (`tainted`, `have_free`), and each
+# loop variable enters the first iteration (`t_in`, `f_in`) as its collection
+# is. A function of its own and not a closure of `_ad_na_walk_loop`: a closure
+# is compiled for the types of what it holds, and it would hold the tables.
+Base.@nospecializeinfer function _ad_na_walk_iteration(@nospecialize(x),
+        tainted::Set{Symbol}, have_free::Set{Symbol}, t_in::Set{Symbol}, f_in::Set{Symbol},
+        @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
+        @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
+    if Meta.isexpr(x, :block)
+        # A loop, not a comprehension: that is a closure too.
+        block = Expr(:block)
+        for arg in x.args
+            push!(block.args, _ad_na_walk_iteration(arg, tainted, have_free, t_in, f_in,
+                constants, ops, caches, slots, fold_values))
+        end
+        return block
+    end
+    Meta.isexpr(x, :(=), 2) || return x
+    collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
+        tainted, have_free, constants, ops, caches, slots, fold_values)
+    for name in _lhs_names!(Set{Symbol}(), x.args[1])
+        collection_tainted ? push!(t_in, name) : delete!(t_in, name)
+        collection_free ? push!(f_in, name) : delete!(f_in, name)
+    end
+    Expr(:(=), x.args[1], collection)
+end
+
 Base.@nospecializeinfer function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol},
         have_free::Set{Symbol}, @nospecialize(constants::Tuple), @nospecialize(ops::Tuple),
         @nospecialize(caches::Tuple), slots::_ADNASlots, fold_values::Vector{Any})
     spec, body = node.args
     assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)
     t_in, f_in = copy(tainted), copy(have_free)
-    # The iterated collections are evaluated once, before the first iteration.
-    function walk_iteration(x)
-        Meta.isexpr(x, :block) && return Expr(:block, _runtime_map(walk_iteration, x.args)...)
-        Meta.isexpr(x, :(=), 2) || return x
-        collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
-            tainted, have_free, constants, ops, caches, slots, fold_values)
-        for name in _lhs_names!(Set{Symbol}(), x.args[1])
-            collection_tainted ? push!(t_in, name) : delete!(t_in, name)
-            collection_free ? push!(f_in, name) : delete!(f_in, name)
-        end
-        Expr(:(=), x.args[1], collection)
-    end
-    new_spec = walk_iteration(spec)
+    new_spec = _ad_na_walk_iteration(spec, tainted, have_free, t_in, f_in, constants, ops,
+                                     caches, slots, fold_values)
     while true
         t, f = copy(t_in), copy(f_in)
         _ad_na_walk(body, t, f, constants, ops, caches, _ad_na_trial_slots(slots),
