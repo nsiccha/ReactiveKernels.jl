@@ -84,7 +84,7 @@ end
 
 # For each kernel, the ids of the values whose computation it gives up: of the
 # kernels that compute a name in `names`, the last one keeps it.
-function _kernel_replacements(@nospecialize(specs::Tuple), names)
+function _kernel_replacements(@nospecialize(specs::Tuple), names::Vector{Symbol})
     cuts = [Set{ValueId}() for _ in specs]
     for name in names
         computing = Int[p for p in eachindex(specs)
