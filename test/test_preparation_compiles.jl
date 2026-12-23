@@ -329,6 +329,17 @@ _pc_equal(@nospecialize(a), @nospecialize(b)) = a == b
     @test Base.deepcopy_internal(ops[2], memo) === Base.deepcopy_internal(ops[2], memo)
 end
 
+@testset "an object that holds code is deep-copied by one compiled method" begin
+    # Each of these types has a concrete type for every kernel or recipe. The
+    # table of copies made so far has one type in every copy.
+    for T in (_PC.PreparedKernel, _PC.NonAllocatingKernel, _PC.GraphReplicatedKernel,
+              _PC.BorrowedBatchedKernel, _PC._KernelSourceOp)
+        method = which(Base.deepcopy_internal, (T, IdDict))
+        @test method.module === _PC && !isconcretetype(T)
+        @test issubset(_pc_open_arguments(method), (:stackdict,))
+    end
+end
+
 @testset "two input checks are compared by one compiled method" begin
     checks = Any[_PC._AuthoredInputCheck{T,name}()
                  for T in (Float64, Int, Vector{Float64}), name in (:a, :b, :c, :d)]
@@ -337,6 +348,11 @@ end
     _pc_equal(checks[1], checks[2])
     before = _pc_versions(method)
     @test all(_pc_equal(a, b) == (a === b) for a in checks, b in checks)
+    @test _pc_versions(method) == before
+    # Nor is it inferred for the types of two checks a caller knows.
+    for a in checks, b in checks
+        Base.return_types(==, Tuple{typeof(a),typeof(b)})
+    end
     @test _pc_versions(method) == before
     # As parts of two programs, which is where they are compared.
     program(check) = Expr(:block, Expr(:call, check, :x), :(x + 1))
