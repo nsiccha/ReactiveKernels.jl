@@ -379,6 +379,8 @@ end
 _buffer_shapes(x, h::UInt) = hash(h)
 _buffer_shapes(x::AbstractArray, h::UInt) = hash(size(x), h)
 _buffer_shapes(x::LinearAlgebra.Cholesky, h::UInt) = hash(size(x), h)
+_buffer_shapes(x::ReactiveKernels._KeptGradient, h::UInt) =
+    isdefined(x, :args) ? hash(ReactiveKernels._ad_shape(x.args), h) : hash(h)
 function _buffer_shapes(cache::_NestedPlateCache{W}, h::UInt) where {W}
     h = hash(size(cache.result), h)
     if W isa Int
@@ -669,6 +671,21 @@ end
     result
 end
 
+# A call of a derivative kernel keeps its prepared gradient
+# (`ReactiveKernels._KeptGradientStep`). A program that is itself differentiated
+# makes the plain call: what a slot keeps belongs to the primal program.
+@inline function cache_apply!(slot::Base.RefValue{Union{Nothing,K}},
+        op::ReactiveKernels._KeptGradientStep,
+        args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptGradient,N}
+    ReactiveKernels.EnzymeCore.within_autodiff() && return op(args...)
+    kept = slot[]
+    if kept === nothing
+        kept = K()
+        slot[] = kept
+    end
+    ReactiveKernels._kept_gradient!(kept, op.gradient, args)
+end
+
 @inline _keeps_buffers(cache, result) = cache === result
 @inline _keeps_buffers(cache::T, result::T) where {T<:Tuple} =
     all(_tuple_map(_keeps_buffer, cache, result))
@@ -703,6 +720,8 @@ end
         (slot[] = result)
     result
 end
+@inline cache_fill!(::Base.RefValue{Union{Nothing,K}}, op::ReactiveKernels._KeptGradientStep,
+                    args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptGradient,N} = op(args...)
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
                              op::ReactiveKernels._AccumulateStep, x)
     m, n = map(length, axes(x))

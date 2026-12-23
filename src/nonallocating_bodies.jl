@@ -114,6 +114,9 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
     st isa Expr || return true
     if st.head === :block
         return all(s -> _body_statement!(out, b, s, scope), st.args)
+    elseif st.head === :break || st.head === :continue
+        push!(out, Expr(st.head))
+        return true
     elseif st.head in _BODY_STORES && length(st.args) == 2
         lhs, rhs = st.args
         if lhs isa Symbol
@@ -133,8 +136,9 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
     elseif Meta.isexpr(st, :for, 2)
         spec, body = st.args
         if Meta.isexpr(spec, :block)
-            # `for i in a, j in b` is a loop over `j` in a loop over `i`; no
-            # `break`, which would leave both, is in the grammar.
+            # `for i in a, j in b` is a loop over `j` in a loop over `i`, whose
+            # `break` would leave both.
+            _body_breaks(body) && return false
             specs = filter(s -> !(s isa LineNumberNode), spec.args)
             nest = foldr((s, inner) -> Expr(:for, s, inner), specs; init = body)
             return _body_statement!(out, b, nest, scope)
@@ -166,6 +170,10 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
     end
     false
 end
+
+# Whether a loop with this body has a `break` of its own.
+_body_breaks(ex) = ex isa Expr && (ex.head === :break ||
+    !(ex.head in (:for, :while, :->, :function, :quote)) && any(_body_breaks, ex.args))
 
 _body_operator(head::Symbol) = GlobalRef(Base, head === :(+=) ? :+ : head === :(-=) ? :- :
                                                head === :(*=) ? :* : :/)
@@ -229,7 +237,8 @@ function _body_destructure!(out::Vector{Any}, b::_BodyLowering, names, rhs, scop
     true
 end
 
-# `x[i, j] = value` or `x[i, j] += value`.
+# `x[i, j] = value` or `x[i, j] += value`, where an index may also be a range or
+# `:`, as in `x[:, k] = column`.
 function _body_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, lhs, rhs, scope::Dict{Symbol,Any})
     Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 || return false
     array = _symbol_get(scope, lhs.args[1], nothing)
@@ -303,6 +312,9 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         _body_emit!(body.args, ex.args[2], env, inbounds) || return false
         push!(out, Expr(:for, Expr(:(=), index, something(range)), body))
         return true
+    elseif ex.head === :break || ex.head === :continue
+        push!(out, ex)
+        return true
     elseif ex.head === :while
         # The condition is read before every pass, so it holds no step.
         before = Any[]
@@ -318,13 +330,20 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         A = _symbol_get(env, lhs.args[1], Any)
         A isa DataType && A <: StridedArray && isbitstype(eltype(A)) || return false
         indices = Any[]
+        block = false
         for i in lhs.args[2:end]
-            _update_expr_type(i, env) <: Integer || return false
+            I = _update_expr_type(i, env)
+            I <: Integer || (block = I === Colon || I isa DataType && I <: AbstractUnitRange{Int}) ||
+                return false
             index = _body_emit_value!(out, i, env, inbounds)
             index === nothing && return false
             push!(indices, something(index))
         end
         lhs = Expr(:ref, lhs.args[1], indices...)
+        # A block takes an array of numbers, whose entries the store copies;
+        # `x[:, k] += v` would make the sum anew.
+        block && !(ex.head === :(=) && _body_block_value(_update_expr_type(rhs, env))) &&
+            return false
     end
     if Meta.isexpr(rhs, :body_value)
         value = _body_emit_value!(out, rhs, env, inbounds)
@@ -338,6 +357,8 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
     push!(out, Expr(ex.head, lhs, rhs))
     true
 end
+
+_body_block_value(T) = T isa DataType && T <: StridedArray && isbitstype(eltype(T))
 
 # The expression of a value, as `Some`, after the statements it needs: the
 # update grammar's translation for a number computed from numbers, and
@@ -464,7 +485,7 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     fresh = Set{Int}()
     _body_kept!(fresh, code, origins, env, ctx) || return false
-    reads = _BodyReads(Dict{Int,Set{Symbol}}(), Dict{Int,Set{Symbol}}())
+    reads = _BodyLiveness()
     _body_live!(Set{Symbol}(), reads, code, false)
     for (j, names) in reads.repeated
         any(name -> j in get(origins, name, ()), names) && push!(fresh, j)
@@ -646,17 +667,21 @@ function _body_call_keeps(callee, types)
 end
 
 # What `_body_live!` finds for each step.
-struct _BodyReads
+struct _BodyLiveness
     after::Dict{Int,Set{Symbol}}
     repeated::Dict{Int,Set{Symbol}}
+    # For each loop around the code walked, outermost first, the names read
+    # after its `break` and after its `continue`.
+    exits::Vector{NTuple{2,Set{Symbol}}}
 end
+_BodyLiveness() = _BodyLiveness(Dict{Int,Set{Symbol}}(), Dict{Int,Set{Symbol}}(), NTuple{2,Set{Symbol}}[])
 
 # Which names are read after `ex`, given those read later (`live`), walked
 # backwards in evaluation order: afterwards `live` holds the names read from
 # `ex` on. `reads.after[j]` collects the names read after step `j` has written
 # its buffer, and `reads.repeated[j]` the same for a step inside a loop, which
 # has written it before.
-function _body_live!(live::Set{Symbol}, reads::_BodyReads, ex, looped::Bool)
+function _body_live!(live::Set{Symbol}, reads::_BodyLiveness, ex, looped::Bool)
     ex isa Symbol && return push!(live, ex)
     ex isa Expr || return live
     if ex.head === :block
@@ -679,7 +704,9 @@ function _body_live!(live::Set{Symbol}, reads::_BodyReads, ex, looped::Bool)
         after = copy(live)
         ex.head === :while && _body_live!(live, reads, head, true)
         while true
+            push!(reads.exits, (after, copy(live)))
             start = _body_live!(copy(live), reads, ex.args[2], true)
+            pop!(reads.exits)
             if ex.head === :for
                 delete!(start, head.args[1]::Symbol)
             else
@@ -690,6 +717,11 @@ function _body_live!(live::Set{Symbol}, reads::_BodyReads, ex, looped::Bool)
             union!(live, start)
         end
         ex.head === :for && _body_live!(live, reads, head.args[2], looped)
+    elseif ex.head === :break || ex.head === :continue
+        # Nothing after it in the block runs.
+        broken, continued = last(reads.exits)
+        empty!(live)
+        union!(live, ex.head === :break ? broken : continued)
     elseif ex.head === :body_step
         j = ex.args[1]::Int
         union!(get!(Set{Symbol}, reads.after, j), live)
@@ -703,7 +735,7 @@ end
 
 # Operands are all evaluated before they are used, so an array read by one is
 # still in use while a step in another runs.
-function _body_live_operands!(live::Set{Symbol}, reads::_BodyReads, operands, looped::Bool)
+function _body_live_operands!(live::Set{Symbol}, reads::_BodyLiveness, operands, looped::Bool)
     foreach(a -> _symbol_refs!(live, a), operands)
     foreach(a -> _body_live!(live, reads, a, looped), Iterators.reverse(operands))
     foreach(a -> _symbol_refs!(live, a), operands)

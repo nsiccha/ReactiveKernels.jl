@@ -1205,7 +1205,7 @@ _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_app
 
 function _emit_step!(ctx::_FusedDecomposition, op, ::Type{T}, args...) where {T}
     push!(ctx.ops, op)
-    push!(ctx.caches, _nonalloc_slot(T))
+    push!(ctx.caches, _nonalloc_slot(op, T))
     j = ctx.offset + length(ctx.ops)
     tmp = gensym(:step)
     push!(ctx.stmts, Expr(:(=), tmp, _step_call(j, args...)))
@@ -1661,6 +1661,8 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
      (f === _native_vcat && T <: Vector && isbitstype(eltype(T)) &&
       all(t -> t isa Type && t <: _NativeColumnOperand, types))) &&
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
+    (f === Base.zeros || f === Base.ones) &&
+        ((args, types) = _fill_dimensions(ctx, args, types))
     made = _decompose_body_array(ctx, f, args, types, T)
     made === nothing || return made
     if (f === Base.zeros || f === Base.ones) && !isempty(types) &&
@@ -1695,6 +1697,18 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     # A call without a destination-passing method returns its own result,
     # which may alias an argument: run it inline, never as a cache step.
     (Expr(:call, fref, args...), T)
+end
+
+# The operands of `zeros` and `ones` with sizes given as a tuple
+# (`zeros(size(x))`) as one operand per dimension.
+function _fill_dimensions(ctx::_FusedDecomposition, args, types)
+    isempty(types) && return args, types
+    D = last(types)
+    D isa DataType && D <: Tuple{Vararg{Integer}} && isconcretetype(D) && fieldcount(D) > 0 ||
+        return args, types
+    dims, _ = _traced_value!(ctx, (last(args), D))
+    (Any[args[1:end-1]..., (Expr(:call, GlobalRef(Core, :getfield), dims, i) for i in 1:fieldcount(D))...],
+     Any[types[1:end-1]..., fieldtypes(D)...])
 end
 
 # The result type of `f(A; dims)` for an argument of type `A`, through a
