@@ -43,7 +43,10 @@ _unwrap_plate_op(op::_HoistedPlateOp) = op.plate
 # unobservable but for the exception it raises. Its value is not read then, so
 # it need not be proven consistent, which reading an array (`alpha[g]`) never is.
 # The termination proof leaves out loops, whose work would not be small.
-function _plate_pure_nothrow(f, Ts; nothrow::Bool = true)
+# Compiled once: the operation and its argument types are only handed to Julia's
+# inference, and every plate body is an operation type of its own.
+Base.@nospecializeinfer function _plate_pure_nothrow(@nospecialize(f), @nospecialize(Ts);
+                                                     nothrow::Bool = true)
     try
         eff = Base.infer_effects(f, Ts)
         Core.Compiler.is_effect_free(eff) && Core.Compiler.is_terminates(eff) &&
