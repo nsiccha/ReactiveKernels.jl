@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.272
+
+- `cpp_source` translates arrays with three axes inside a kernel, in both
+  runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
+  and reading, replacing and adding to a slice along each axis. A method may
+  carry one, and an open call may return one beside other results. An input or
+  result of the C++ function still has at most two axes.
+- In `prepare_nonallocating`, `zero(x)` of an array reuses one array, as
+  `zero.(x)` did. So does a line of a scan's step that is a single call, such as
+  `z = cumsum(state)`, `-state`, `copy(state)` or `sort(state)`, which made a new
+  array at every iteration.
+- `jax_source` prints `zero.(x)` as `jnp.zeros_like(x)` and `one.(x)` as
+  `jnp.ones_like(x)`, instead of a function mapped over the entries.
+- The compiled code of the C++ printer survives loading packages that add
+  methods to `zip` and `foreach`, such as JSON and DataStructures.
+
 ## 0.2.271
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
