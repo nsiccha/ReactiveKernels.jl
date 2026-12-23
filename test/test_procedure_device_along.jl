@@ -27,7 +27,7 @@ plain(x) = x
         for f in (x -> sum(x; dims = d), x -> prod(x; dims = d), x -> maximum(abs, x; dims = d),
                 x -> minimum(x; dims = d), x -> any(x .> 1.5; dims = d), x -> all(isfinite, x; dims = d),
                 x -> argmin(x; dims = d), x -> argmax(x; dims = d), x -> findmin(x; dims = d), x -> findmax(x; dims = d),
-                x -> x[argmin(x; dims = d)])
+                x -> x[argmin(x; dims = d)], x -> sum(abs2, x; dims = d, init = 1.0), x -> maximum(x; dims = d, init = 3.5))
             ndims(x) == 1 && f(x) isa Vector{Int} && continue
             y = into(x)
             found, expected = plain(f(y)), f(x)
@@ -39,7 +39,8 @@ plain(x) = x
         end
     end
     # Of a whole array: an integer for a vector, a `CartesianIndex` for a matrix.
-    for x in (ALONG_X, cube, [2.0, 0.0, -0.0, 7.0, 7.0]), f in (argmin, argmax, findmin, findmax, x -> x[argmin(x)])
+    for x in (ALONG_X, cube, [2.0, 0.0, -0.0, 7.0, 7.0]), f in (argmin, argmax, findmin, findmax, x -> x[argmin(x)],
+            x -> count(>(1.5), x), x -> minimum(x; init = 0.5))
         y = into(x)
         @test isequal(f(y), f(x))
         @test bytes_of(f, y) == 0
