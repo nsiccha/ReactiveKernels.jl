@@ -147,14 +147,25 @@ function _propagate!(item::Item)
         end
     end
     for block in item.blocks
+        # Within a block also what a variable of several assignments holds there.
+        here = copy(known)
         for (k, s) in enumerate(block.code)
-            value = _folded(s.value, known)
+            value = _folded(s.value, here)
             value == s.value && typeof(value) === typeof(s.value) || (block.code[k] = Assign(s.target, value); changed = true)
+            s.target === nothing || haskey(known, s.target) || _holds!(here, known, s.target, value, once)
         end
-        last = _with_value(x -> _folded(x, known), block.last)
+        last = _with_value(x -> _folded(x, here), block.last)
         last == block.last || (block.last = last; changed = true)
     end
     changed
+end
+
+# From here on in its block, `name` holds `value`.
+function _holds!(here, known, name, value, once)
+    for (n, x) in collect(here)
+        x === name && !haskey(known, n) && delete!(here, n)
+    end
+    once(value) ? (here[name] = value) : delete!(here, name)
 end
 
 function _drop_unread!(item::Item)

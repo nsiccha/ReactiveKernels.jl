@@ -27,7 +27,7 @@ _type(p::Printer, x::Symbol) = p.types[x]
 _type(p::Printer, x::Number) = _scalar(typeof(x))
 function _type(p::Printer, x::Expr)
     op, a = x.args[1], x.args[2:end]
-    op in (:<, :<=, :(==), :!=, :&&, :||, :!) && return :bool
+    op in (:<, :<=, :(==), :!=, :&&, :||, :!, :is_nan, :is_inf) && return :bool
     op in (:to, :bits) && return a[1]
     op === :counter && return :i32
     op === :load && return a[1][3] ? :bool : a[1][2]

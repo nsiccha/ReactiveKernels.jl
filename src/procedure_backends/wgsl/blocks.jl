@@ -238,6 +238,8 @@ function _invoke!(item, block, st, @nospecialize(T), read, assign!)
     elseif f === typeof(set_counter!)
         push!(block.code, Assign(nothing, _op(:set_counter, arguments[1], arguments[2])))
         return Known(nothing)
+    elseif f === typeof(is_infinite)
+        return assign!(_op(:is_inf, arguments[1]), :bool)
     elseif f <: Builtin
         return assign!(_op(f.parameters[1], arguments...), _scalar(T))
     end
@@ -282,7 +284,11 @@ function _call!(@nospecialize(f), a::Vector{Any}, @nospecialize(T), assign!)
     f isa Core.IntrinsicFunction || _refuse("the function `", f, "` stays a call whose method Julia looks up while it runs")
     name = Symbol(string(f))
     result = _is_scalar(T) ? _scalar(T) : nothing
-    if haskey(INFIX, name)
+    if haskey(INFIX, name) && length(a) == 2 && a[1] === a[2] && a[1] isa Symbol && name in (:ne_float, :eq_float, :ne_float_fast, :eq_float_fast)
+        # Julia asks so whether a number is NaN.
+        nan = assign!(_op(:is_nan, a[1]), :bool)
+        return INFIX[name] === :!= ? nan : assign!(_op(:!, nan), :bool)
+    elseif haskey(INFIX, name)
         return assign!(_op(INFIX[name], a...), result)
     elseif haskey(PREFIX, name)
         return assign!(_op(PREFIX[name], a...), result)

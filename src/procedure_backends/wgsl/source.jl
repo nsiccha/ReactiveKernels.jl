@@ -136,6 +136,9 @@ function _shader(p, body, u, ports, counters, group)
     println(io, "var<private> counters: array<i32, ", counters, ">;")
     occursin("special(", body) &&
         println(io, "var<private> bits: u32;\n// An infinity or NaN, which WGSL lets no constant be.\nfn special(x: u32) -> f32 {\n  bits = x;\n  return bitcast<f32>(bits);\n}")
+    # By the bits: a compiler of WGSL may take it that no number is infinite or NaN.
+    occursin("is_nan(", body) && println(io, "fn is_nan(x: f32) -> bool {\n  return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;\n}")
+    occursin("is_inf(", body) && println(io, "fn is_inf(x: f32) -> bool {\n  return (bitcast<u32>(x) & 0x7fffffffu) == 0x7f800000u;\n}")
     print(io, body)
     println(io, "@compute @workgroup_size(", group, ")\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {")
     println(io, "  let slot = i32(id.x + id.y * ", group, "u * 65535u) + 1i;")
@@ -175,71 +178,93 @@ export async function prepare(device) {
 }
 
 async function run(device, pipeline, layout, used, { items, inputs, sizes = {}, storage = {} }) {
-  const count = Object.fromEntries(REGIONS.map((name) => [name, 0])), at = {}, length = {};
-  // The first numbers of `results_i32` are the items' failures.
-  count.results_i32 = items;
   const size = sizesOf(items, inputs, sizes);
+  // The entries that one item has in each buffer, and those that all items share.
+  const own = { results_i32: 1 }, shared = {}, length = {}, given = {};
+  const add = (counts, name, n) => { counts[name] = (counts[name] ?? 0) + n; };
   for (const p of LAYOUT.ports) {
-    const name = p.region + "_" + p.type;
-    length[p.key] = (p.rank ? size(p.key).reduce((a, b) => a * b, 1) : 1) * (p.shared ? 1 : items);
-    at[p.key] = count[name];
-    count[name] += length[p.key];
+    length[p.key] = p.rank ? size(p.key).reduce((a, b) => a * b, 1) : 1;
+    add(p.shared ? shared : own, p.region + "_" + p.type, length[p.key]);
+    if (p.region !== "inputs") continue;
+    const x = find(inputs, p.key), n = length[p.key] * (p.shared ? 1 : items);
+    given[p.key] = x instanceof ARRAYS[p.type] ? x : ARRAYS[p.type].from(x);
+    if (given[p.key].length !== n) throw new Error(`"${p.key}" has ${given[p.key].length} entries, and ${n} are needed`);
   }
-  const entriesOf = Object.fromEntries(LAYOUT.storage.map((s) => [s.type, (storage[s.type] ?? s.entries) * items]));
-  const storageAt = {};
+  const entries = Object.fromEntries(LAYOUT.storage.map((s) => [s.type, storage[s.type] ?? s.entries]));
+  for (const s of LAYOUT.storage) add(own, "storage_" + s.class, entries[s.type]);
+  // As many items at once as the buffers of the device can hold.
+  const room = Math.floor(Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize) / 4);
+  const most = Math.min(items, ...REGIONS.map((name) => own[name] ? Math.floor((room - (shared[name] ?? 0)) / own[name]) : items));
+  if (items > 0 && most < 1)
+    throw new Error("one item needs more than a buffer of this device holds: request a device with a larger maxStorageBufferBindingSize and maxBufferSize");
+  const out = { failures: new Int32Array(items) };
+  const results = LAYOUT.ports.filter((p) => p.region === "results").map((p) => [p, new ARRAYS[p.type](length[p.key] * items)]);
+  for (let from = 0; from < items; from += most) {
+    const count = Math.min(most, items - from);
+    await part({ device, pipeline, layout, used, inputs, size, length, given, entries, own, shared, from, count, out, results });
+  }
+  for (const [p, array] of results) place(out, p.key, array);
+  return out;
+}
+
+// The items `from`, …, `from + count - 1`.
+async function part({ device, pipeline, layout, used, inputs, size, length, given, entries, own, shared, from, count, out, results }) {
+  const next = Object.fromEntries(REGIONS.map((name) => [name, 0])), at = {}, storageAt = {};
+  // The first numbers of `results_i32` are the items' failures.
+  next.results_i32 = count;
+  for (const p of LAYOUT.ports) {
+    at[p.key] = next[p.region + "_" + p.type];
+    next[p.region + "_" + p.type] += length[p.key] * (p.shared ? 1 : count);
+  }
   for (const s of LAYOUT.storage) {
-    storageAt[s.type] = count["storage_" + s.class];
-    count["storage_" + s.class] += entriesOf[s.type];
+    storageAt[s.type] = next["storage_" + s.class];
+    next["storage_" + s.class] += entries[s.type] * count;
   }
   const words = new DataView(new ArrayBuffer(Math.ceil(LAYOUT.uniforms.length / 4) * 16));
   LAYOUT.uniforms.forEach(({ type, from: [kind, key, d] }, k) => {
-    const x = kind === "items" ? items : kind === "size" ? size(key)[d - 1] : kind === "at" ? at[key] :
-      kind === "storage_at" ? storageAt[key] : kind === "storage_size" ? entriesOf[key] : Number(find(inputs, key));
+    const x = kind === "items" ? count : kind === "size" ? size(key)[d - 1] : kind === "at" ? at[key] :
+      kind === "storage_at" ? storageAt[key] : kind === "storage_size" ? entries[key] * count : Number(find(inputs, key));
     if (type === "f32") words.setFloat32(4 * k, x, true); else words.setInt32(4 * k, x, true);
   });
-  const buffers = [], made = {};
+  const buffers = [], made = {}, copies = {};
   const buffer = (bytes, usage) => {
-    const b = device.createBuffer({ size: Math.max(16, bytes), usage });
-    buffers.push(b);
-    return b;
+    buffers.push(device.createBuffer({ size: Math.max(16, bytes), usage }));
+    return buffers.at(-1);
   };
   try {
     const uniforms = buffer(words.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     device.queue.writeBuffer(uniforms, 0, words.buffer);
     for (const [name] of used)
-      made[name] = buffer(4 * count[name], GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+      made[name] = buffer(4 * next[name], GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     for (const p of LAYOUT.ports) {
-      if (p.region !== "inputs" || !made["inputs_" + p.type]) continue;
-      const x = find(inputs, p.key), a = x instanceof ARRAYS[p.type] ? x : ARRAYS[p.type].from(x);
-      if (a.length !== length[p.key])
-        throw new Error(`"${p.key}" has ${a.length} entries, and ${length[p.key]} are needed`);
-      device.queue.writeBuffer(made["inputs_" + p.type], 4 * at[p.key], a);
+      const n = length[p.key], x = given[p.key];
+      if (p.region === "inputs" && made["inputs_" + p.type])
+        device.queue.writeBuffer(made["inputs_" + p.type], 4 * at[p.key], p.shared ? x : x.subarray(from * n, (from + count) * n));
     }
     const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: uniforms } }].concat(
       used.map(([name, binding]) => ({ binding, resource: { buffer: made[name] } }))) }));
-    const groups = Math.ceil(items / GROUP), most = 65535;
-    pass.dispatchWorkgroups(Math.min(groups, most), Math.ceil(groups / most));
+    const groups = Math.ceil(count / GROUP), wide = 65535;
+    pass.dispatchWorkgroups(Math.min(groups, wide), Math.ceil(groups / wide));
     pass.end();
-    const copies = {};
     for (const name of ["results_f32", "results_i32"]) {
       if (!made[name]) continue;
-      copies[name] = buffer(4 * count[name], GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
-      encoder.copyBufferToBuffer(made[name], 0, copies[name], 0, 4 * count[name]);
+      copies[name] = buffer(4 * next[name], GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      encoder.copyBufferToBuffer(made[name], 0, copies[name], 0, 4 * next[name]);
     }
     device.queue.submit([encoder.finish()]);
     await Promise.all(Object.values(copies).map((b) => b.mapAsync(GPUMapMode.READ)));
-    const all = { results_f32: copies.results_f32 && new Float32Array(copies.results_f32.getMappedRange()),
-      results_i32: new Int32Array(copies.results_i32.getMappedRange()) };
-    const out = { failures: all.results_i32.slice(0, items) };
-    for (const p of LAYOUT.ports)
-      if (p.region === "results") place(out, p.key, all["results_" + p.type].slice(at[p.key], at[p.key] + length[p.key]));
-    return out;
+    const read = Object.fromEntries(Object.entries(copies).map(([name, b]) => [name, b.getMappedRange()]));
+    out.failures.set(new Int32Array(read.results_i32, 0, count), from);
+    for (const [p, array] of results)
+      if (length[p.key] > 0)
+        array.set(new ARRAYS[p.type](read["results_" + p.type], 4 * at[p.key], length[p.key] * count), from * length[p.key]);
   } finally {
     for (const b of buffers) b.destroy();
   }
 }
+
 // The size of one item's array: as given, as the length of a vector's input
 // shows, or as in the example that the shader was generated from.
 function sizesOf(items, inputs, sizes) {

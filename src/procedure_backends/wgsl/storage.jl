@@ -71,6 +71,20 @@ end
 # A number that is not one wins, as in Julia; the two zeros are alike.
 @on_gpu Base.max(x::T, y::T) where {T<:Union{Float32,Float64}} = ifelse((y > x) | (y != y), y, x)
 @on_gpu Base.min(x::T, y::T) where {T<:Union{Float32,Float64}} = ifelse((y < x) | (y != y), y, x)
+@noinline is_infinite(x::T) where {T} = Base.compilerbarrier(:const, false)::Bool
+@on_gpu Base.isinf(x::T) where {T<:Union{Float32,Float64}} = is_infinite(x)
+@on_gpu Base.isfinite(x::T) where {T<:Union{Float32,Float64}} = !is_infinite(x) & (x == x)
+# Julia's own forms of these work on the 64 bits of a number.
+@on_gpu Base.rem(x::T, y::T) where {T<:Union{Float32,Float64}} = x - y * trunc(x / y)
+@on_gpu Base.hypot(x::T, y::T) where {T<:Union{Float32,Float64}} = sqrt(x * x + y * y)
+@on_gpu Base.cbrt(x::T) where {T<:Union{Float32,Float64}} = x == 0 ? x : copysign(Builtin{:pow}()(abs(x), T(1 / 3)), x)
+@on_gpu Base.exp10(x::T) where {T<:Union{Float32,Float64}} = Builtin{:pow}()(T(10), x)
+@on_gpu Base.log10(x::T) where {T<:Union{Float32,Float64}} = log(x) * T(0.4342944819032518)
+@on_gpu Base.sincos(x::T) where {T<:Union{Float32,Float64}} = (sin(x), cos(x))
+@on_gpu Base.sinpi(x::T) where {T<:Union{Float32,Float64}} = sin(T(pi) * (x - 2 * round(x / 2)))
+@on_gpu Base.cospi(x::T) where {T<:Union{Float32,Float64}} = cos(T(pi) * (x - 2 * round(x / 2)))
+@on_gpu Base.acosh(x::T) where {T<:Union{Float32,Float64}} = x < 1 ? threw() : Builtin{:acosh}()(x)
+@on_gpu Base.atanh(x::T) where {T<:Union{Float32,Float64}} = abs(x) > 1 ? threw() : Builtin{:atanh}()(x)
 @on_gpu function Base.:^(x::T, y::T) where {T<:Union{Float32,Float64}}
     y == 0 && return one(T)
     x == 0 && return y > 0 ? zero(T) : one(T) / zero(T)
