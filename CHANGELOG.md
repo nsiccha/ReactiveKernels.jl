@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.277
+
+- `ReactiveKernels.ProceduresJAX.jax_driver(cut)` prints the loop of `run_cut`
+  in Python, and `ReactiveKernels.js_driver(cut)` in JavaScript. A method cut at
+  the calls of host functions then runs without Julia: the loop enters the
+  method, makes the call it waits for, and enters it again. In Python the loop
+  is outside of `jax.jit`, so there is no callback.
+- `batched(procedure; whole, at_once = (; fit = fits))` makes a call once for all
+  items of a batch, with the callee that takes all of them, such as a model with
+  its data and one matrix product. Loops and branches around such a call have to
+  be the same for all items; otherwise the batch is refused, and the method is
+  cut at the call instead. Values an item keeps between two such calls are
+  copied, so a large table that a loop fills does not belong in such a batch.
+  In JAX, a loop inside one item needs the same number of passes for all items.
+- A printed JAX method that runs without `jax.jit` can check a NumPy number
+  inside a branch or a loop. `checkify` refused it with a `TypeError`.
+
 ## 0.2.273
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
