@@ -546,7 +546,7 @@ end
 # `Vector{E}(x)`: a fresh array of `x`'s entries, as Julia's constructors give
 # it, where the type names an array of `x`'s dimensions.
 function _cpp_array_copy(ctx, A, x)
-    x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES || _cpp_error(ctx,
+    (x.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(x.T)) && eltype(x.T) in _CPP_SCALAR_TYPES || _cpp_error(ctx,
         "`", A, "` of a ", x.T, " is not translated yet; of a numerical vector, matrix or unit range it is")
     N = ndims(x.T)
     Array{eltype(x.T),N} <: A &&
@@ -880,7 +880,7 @@ void gather_ordered(const X& x, const Indices& indices, Out& out, int64_t n) {
 function _cpp_reduced_collection(ctx, f, x; text = false)
     x isa _CppValue || return false
     x.T <: Union{Tuple,NamedTuple} && return false
-    x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES && return true
+    (x.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(x.T)) && eltype(x.T) in _CPP_SCALAR_TYPES && return true
     _cpp_label_column(x.T) && return true
     text && x.T <: AbstractVector{String} && return true
     _cpp_error(ctx, "`", f, "` over a ", x.T, " is not translated yet; over a numerical vector, ",
@@ -1128,7 +1128,7 @@ function _cpp_undef_array(ctx, A, dims)
     rank = length(dims) == 1 && dims[1] isa _CppValue && dims[1].T <: Tuple ? fieldcount(dims[1].T) : length(dims)
     A isa DataType && ndims(A) != rank && _cpp_error(ctx, "`", A, "(undef, ...)` takes ", ndims(A),
         " extents, got ", rank)
-    rank in (1, 2) || _cpp_error(ctx, "an array of ", rank, " dimensions is not translated yet")
+    rank in 1:3 || _cpp_error(ctx, "an array of ", rank, " dimensions is not translated yet")
     _cpp_call(ctx, zeros, Any[E, dims...])
 end
 
@@ -1380,6 +1380,11 @@ function _cpp_broadcast_assign!(ctx, ex)
     end
     destination = element === nothing ? _cpp_value(ctx, _cpp_expr(ctx, lhs)) : element
     _cpp_is_bottom(destination) && return _cpp_bottom!(ctx, destination)
+    if _cpp_is_cube(destination.T) && element === nothing
+        # The slice with every axis whole.
+        _cpp_indexed_broadcast_assign!(ctx, Expr(ex.head, Expr(:ref, lhs, :(:), :(:), :(:)), last(ex.args)))
+        return destination
+    end
     destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
         _cpp_error(ctx, "`.=` into a ", destination.T, " is not translated yet; into a vector or matrix it is")
     destination.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")

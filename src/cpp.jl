@@ -269,6 +269,7 @@ function _cpp_type(T)
     _cpp_is_table(T) && return _cpp_table_type(T)
     (_stored_array(T) && T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     _stored_array(T) && T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
+    _cpp_is_cube(T) && return "rk_cpp::cube<" * _cpp_type(eltype(T)) * ">"
     _cpp_is_record(T) && return "std::tuple<" * join(
         (F === Nothing ? "std::nullptr_t" : _cpp_type(F) for F in _cpp_record_types(T)), ", ") * ">"
     throw(CppEmissionError("no C++ representation of `$T` yet"))
@@ -766,7 +767,7 @@ _cpp_parameter_representable(T) =
     (_cpp_label(T) || _cpp_label_column(T)) && _cpp_parameter_representable(_cpp_label_storage(T)) ||
     T in _CPP_SCALAR_TYPES || T === Vector{String} || T === Vector{Symbol} ||
     T === UnitRange{Int64} || T === Base.OneTo{Int64} || _cpp_exception_info(T) !== nothing ||
-    ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
+    ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) || _cpp_is_cube(T) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T))) ||
     (_record_struct(T) && all(F -> F === Nothing || _cpp_parameter_representable(F), _cpp_record_types(T)))
 # One number per distinct body, found by the body object first; bodies equal
@@ -1255,6 +1256,7 @@ function _cpp_stored(ctx, name, storage, value)
                    "the exception runtime has no C++ local for both yet")
     end
     (value.T <: AbstractMatrix || _cpp_is_qr_q(value.T)) && push!(ctx.features, :matrix)
+    _cpp_is_cube(value.T) && push!(ctx.features, :matrix, :cube)
     "rk_cpp::copy(" * value.code * ")"
 end
 # Paths not merged one by one (a lambda's body, a let, a loop's iterations) may
@@ -1434,7 +1436,7 @@ function _cpp_assign!(ctx, lhs, value)
         # A right-hand side in storage nothing else holds needs no copy before
         # a slice write (`_cpp_slice_store!`).
         fresh = value.code in ctx.ownership.fresh
-        if array.T <: AbstractMatrix || array.T <: AbstractVector && length(lhs.args) > 2
+        if array.T <: AbstractMatrix || _cpp_is_cube(array.T) || array.T <: AbstractVector && length(lhs.args) > 2
             array, indices = _cpp_matrix_indices(ctx, array, lhs.args[2:end])
             any(_cpp_is_slice_index, indices) && return _cpp_slice_store!(ctx, array, indices, value; fresh)
             indices = _cpp_scalar_indices(ctx, array, indices)
@@ -2489,7 +2491,7 @@ function _cpp_expr(ctx, ex)
         _cpp_is_number(array) && return _cpp_number_ref(ctx, array, ex.args[2:end])
         _cpp_is_table(array.T) && length(ex.args) == 2 &&
             return _cpp_table_call(ctx, getindex, Any[array, _cpp_expr(ctx, ex.args[2])])
-        array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
+        (array.T <: AbstractMatrix || _cpp_is_cube(array.T)) && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         array.T <: AbstractVector && length(ex.args) > 2 &&
             return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
@@ -3279,19 +3281,18 @@ function _cpp_call(ctx, f, args)
             shape = only(dims)
             dims = [_CppValue("std::get<$(i-1)>($(shape.code))", fieldtype(shape.T, i)) for i in 1:fieldcount(shape.T)]
         end
-        length(dims) in (1, 2) || _cpp_error(ctx, "array allocation supports one or two dimensions")
+        length(dims) in 1:3 || _cpp_error(ctx, "array allocation supports one, two or three dimensions")
+        length(dims) == 3 && !(T in _CPP_SCALAR_TYPES) && _cpp_error(ctx, "an array of `", T, "` with three axes is not translated yet; one of numbers is")
         n = join((_cpp_index(ctx, d) for d in dims), ", ")
-        matrix = length(dims) == 2
-        matrix && push!(ctx.features, :matrix)
-        operation = matrix ? "filled_matrix" : "filled"
+        operation = _cpp_filled!(ctx, length(dims))
         code = "rk_cpp::$operation<" * _cpp_array_element(ctx, T) * ">(" * n * ", " * value.code * ")"
         push!(ctx.ownership.fresh, code)
-        return _CppValue(code, matrix ? Matrix{T} : Vector{T}, true)
+        return _CppValue(code, Array{T,length(dims)}, true)
     elseif f === copy
         a = _cpp_value(ctx, only(args))
         a.T <: AbstractUnitRange && return a
         a.T <: AbstractMatrix && push!(ctx.features, :matrix)
-        T = a.T <: AbstractMatrix ? Matrix{eltype(a.T)} : Vector{eltype(a.T)}
+        T = _cpp_is_cube(a.T) ? a.T : a.T <: AbstractMatrix ? Matrix{eltype(a.T)} : Vector{eltype(a.T)}
         # Storage nothing else holds, read for the last time, is already the
         # copy: a callee copying a fresh argument before writing it takes it.
         a.owned === true && a.code in ctx.ownership.expiring && return _CppValue(a.code, T, true)
@@ -3347,7 +3348,7 @@ function _cpp_call(ctx, f, args)
             a = _cpp_held_record(ctx, a)
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
-        a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
+        (a.T <: AbstractMatrix || _cpp_is_cube(a.T)) && return _cpp_matrix_at(ctx, a, args[2:end])
         a.T <: AbstractVector && length(args) > 2 && return _cpp_matrix_at(ctx, a, args[2:end])
         _cpp_is_optional_index(index) && (index = _cpp_present_index(ctx, index))
         length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
@@ -4071,7 +4072,7 @@ end
 # its recipe source is lowered instead (`_cpp_source_recipe`), as `jax_source`
 # lowers every recipe source.
 function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURCE)
-    getfield(f, :companion) === nothing && _cpp_error(ctx, "an embedded operation whose source ",
+    getfield(f, :companion) === nothing && !(source isa Expr) && _cpp_error(ctx, "an embedded operation whose source ",
         "Julia owns (a comprehension, a generator, a local function or an exception scope) ",
         "has no generated body, and no recipe source reached it")
     params, body, captures = _translation_op_body(f, source)
@@ -4820,6 +4821,7 @@ include("cpp_complex.jl")
 include("cpp_fft.jl")
 include("cpp_errors.jl")
 include("cpp_arrays.jl")
+include("cpp_cubes.jl")
 include("cpp_cumulative.jl")
 include("cpp_abi.jl")
 include("cpp_abi_values.jl")
@@ -4910,7 +4912,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
         _cpp_line!(ctx, "return " * result.code * ";")
         return_type = _cpp_type(result.T)
     else
-        _cpp_error(ctx, "the C ABI output must be a numerical scalar or vector")
+        _cpp_error(ctx, "the C ABI output must be a numerical scalar or vector; `", only(p.want).name, "` is a ", result.T)
     end
     prototype = return_type * " " * string(name) * "(" * join(args, ", ") * ")"
     header = _cpp_c_header("", prototype, name)

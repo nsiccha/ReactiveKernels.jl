@@ -117,6 +117,20 @@ template <class T> struct wire<rk_cpp::matrix_view<T>> {
     put_bytes(x.data, x.rows * x.cols * sizeof(T));
   }
 };
+template <class T> struct wire<rk_cpp::cube_view<T>> {
+  static rk_cpp::cube_view<T> get() {
+    auto rows = wire<int64_t>::get();
+    auto cols = wire<int64_t>::get();
+    auto slices = wire<int64_t>::get();
+    return {get_entries<T>(rows * cols * slices), rows, cols, slices};
+  }
+  static void put(rk_cpp::cube_view<T> x) {
+    wire<int64_t>::put(x.rows);
+    wire<int64_t>::put(x.cols);
+    wire<int64_t>::put(x.slices);
+    put_bytes(x.data, x.rows * x.cols * x.slices * sizeof(T));
+  }
+};
 template <class... T> struct wire<std::tuple<T...>> {
   static std::tuple<T...> get() { return std::tuple<T...>{wire<T>::get()...}; }
   static void put(const std::tuple<T...>& x) { std::apply([](const auto&... field) { (wire<T>::put(field), ...); }, x); }
@@ -156,7 +170,8 @@ function run_function(k, p::Procedure)
 end
 
 program(procedures) = join([
-    ReactiveKernels._cpp_portable_runtime(), ReactiveKernels._cpp_portable_matrix_runtime(), cpp_prelude(),
+    ReactiveKernels._cpp_portable_runtime(), ReactiveKernels._cpp_portable_matrix_runtime(),
+    ReactiveKernels._cpp_cube_runtime(true), cpp_prelude(),
     CPP_FUNCTIONS, PROGRAM_HEAD,
     (cpp_function(p; name = "procedure_$k") * run_function(k, p) for (k, p) in enumerate(procedures))...,
     """
@@ -230,6 +245,7 @@ const OWN_CASES = let
     kick = open_call(:kick, (V, V, Float64), V)
     out_of_range = ErrorSite(:argument, "indexed storage index is out of range")
     x, y, z = [1.0, 2.0], [3.0, 4.0], [5.0, 6.0]
+    cube = reshape(collect(1.0:24.0), 3, 2, 4)
     ProcedureCase[
         # A named tuple with an array in it, copied, carried and returned with others.
         ProcedureCase(Procedure(:nudged; inputs = [:state => State, :by => Float64, :n => Int], outputs = (:first, :state),
@@ -249,6 +265,15 @@ const OWN_CASES = let
         ProcedureCase(Procedure(:entry; inputs = [:v => V, :i => Int], outputs = :e,
                 body = [ReadSlice(:e, :v, :i; dimension = 1, origin = 0)]),
             [(x, 0), (x, 1)]; failures = [(x, i) => out_of_range for i in (typemax(Int), typemin(Int), -1, 2)]),
+        # The matrix that an array with three axes has at a position along each
+        # axis: read, replaced and added to.
+        (ProcedureCase(Procedure(Symbol(:planes_, d); inputs = [:a => Array{Float64,3}, :m => M, :i => Int, :j => Int],
+                outputs = (:page, :a),
+                body = [ReadSlice(:page, :a, :i; dimension = d), ReplaceSlice(:a, :a, :i, :m; dimension = d),
+                    ReplaceSlice(:a, :a, :j, :page; dimension = d, add = true)]),
+            [(cube, plane, i, j) for i in 1:2, j in 1:2][:];
+            failures = [(cube, plane, 9, 1) => out_of_range, (cube, plane[:, 1:1], 1, 1) => Procedures.SLICE_AXES])
+         for (d, plane) in ((1, 10 .+ cube[1, :, :]), (2, 10 .+ cube[:, 1, :]), (3, 10 .+ cube[:, :, 1])))...,
         # An open call that fails in a later pass.
         ProcedureCase(Procedure(:refused; inputs = [:x => Float64, :limit => Float64, :n => Int], outputs = :x,
                 body = [Repeat(:n, [Call(:x, refuses, (:x, :limit))])]),
@@ -293,8 +318,8 @@ end
 
 # --- the tests ----------------------------------------------------------------------
 
-# A batch of matrices is an array of three axes, which the runtime does not have.
-too_many_axes(p) = any(v -> v.type <: AbstractArray && ndims(v.type) > 2, p.variables)
+# The runtime has arrays with up to three axes, as a batch of matrices is.
+too_many_axes(p) = any(v -> v.type <: AbstractArray && ndims(v.type) > 3, p.variables)
 # A method that calls kernels, as those `run_together` puts before a loop, is
 # printed by `cpp_source(KernelSpec(p))`: `test_procedure_kernels_printed.jl`.
 calls_kernels(p) = any(c -> c isa KernelCallee, callees(p))
@@ -309,7 +334,7 @@ calls_kernels(p) = any(c -> c isa KernelCallee, callees(p))
     unprinted = 0
     for order in TRANSFORM_ORDERS, d in first(derived_cases(order))
         if too_many_axes(d.procedure)
-            @test_throws "no C++ type for Array{Float64, 3}" cpp_function(d.procedure)
+            @test_throws "no C++ type for Array{Float64, 4}" cpp_function(d.procedure)
             unprinted += 1
         elseif calls_kernels(d.procedure)
             @test_throws "C++ is printed for open calls" cpp_function(d.procedure)
@@ -392,6 +417,8 @@ end
     @test_throws "`total` of `of` is a FunctionCallee" cpp_function(of(FunctionCallee(:total, sum)))
     @test_throws "is a Mapped" cpp_function(of(Mapped(External(:add; inputs = (Float64,), outputs = (Float64,)); mapped = [true])))
     @test_throws "no C++ type for String" cpp_function(Procedure(:s; inputs = [:x => String], outputs = :x, body = Step[]))
+    @test_throws "no C++ type for Array{Float64, 4}" cpp_function(Procedure(:four; inputs = [:x => Array{Float64,4}],
+        outputs = :x, body = Step[]))
     @test_throws "a counted loop over UInt64" cpp_function(Procedure(:u; inputs = [:n => UInt64], outputs = :n,
         body = [Repeat(:n, Step[])]))
     @test_throws "is not a name" cpp_function(PROCEDURE_CASES[1].procedure; name = "a b")

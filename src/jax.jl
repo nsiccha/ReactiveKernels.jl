@@ -2556,9 +2556,11 @@ end
 
 # A literal colon or a written range `a:b`, which `_jax_index_part` slices
 # from the source expression (never a value it evaluates first).
-_jax_written_colon(index) = index === :(:) || index == :(Colon())
+# A printed method names it `Base.:(:)`.
+_jax_written_colon(index) = _jax_colon_name(index) || index == :(Colon())
+_jax_colon_name(x) = x === :(:) || x == GlobalRef(Base, :(:)) || x == :(Base.:(:))
 _jax_written_slice(index) = _jax_written_colon(index) ||
-    index isa Expr && index.head === :call && index.args[1] === :(:) && length(index.args) == 3
+    index isa Expr && index.head === :call && _jax_colon_name(index.args[1]) && length(index.args) == 3
 
 # The padded axes of a slice of `x` (index parts `parts`, `keeps[d]` whether
 # axis `d` is kept) that reads each padded axis of `x` whole, renumbered among
@@ -10876,6 +10878,15 @@ _translate_whole_branch(b::_KernelBranch, source) =
     _has_generator(source) && b.call isa _KernelSource && b.call.companion !== nothing
 
 function _translation_op_body(f, source)
+    record = _source_record(f)
+    if source isa Expr && record !== nothing && getfield(record, :companion) === nothing
+        # A source Julia owns has no generated body: its own text, under the
+        # names of its native closure's parameters.
+        names = Base.method_argnames(only(methods(_source_native(record))))[2:end]
+        spelled = Set{Symbol}()
+        _source_symbols!(spelled, source)
+        return Symbol[_spelled_parameter_name(p, spelled) for p in names], source, getfield(record, :captures)
+    end
     params, body, captures = _jax_op_body(f)
     source isa _NoKernelSource && return params, body, captures
     if _has_generator(source) && _has_unseeded_sum(body)

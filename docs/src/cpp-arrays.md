@@ -15,7 +15,7 @@ From 0.1.544, indexing a vector or matrix with colons and unit ranges
 (`a[:, j]`, `a[i, :]`, `a[2:end, 1:j]`, `a[:]`, `v[i:j]`) gives a fresh array
 holding a copy of the selected elements, as Julia's `getindex` does: a vector
 when one axis is kept, a matrix when two are. Writing it leaves the source
-unchanged. Every index is checked before anything is read: an integer index
+unchanged. [Arrays with three axes](cpp-cubes.md) have a page. Every index is checked before anything is read: an integer index
 must lie in its axis even when the kept axis is empty, and an empty range may
 lie anywhere, so `v[5:4]` is empty and `v[0:1]` is a `BoundsError` (status 3).
 
@@ -30,7 +30,7 @@ gives a fresh array of the sequence's shape; two iterators,
 `[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
 first iterator. The element type is the element expression's, or `T`, also
 for an empty comprehension. Each axis is a runtime loop over a vector, a
-matrix or a unit range. More than two iterators raise `CppEmissionError`.
+matrix or a unit range.
 
 A vector literal `[x, y]` gives a fresh vector of its elements, converted to
 their promoted type as Julia converts them. The typed literal `T[x, y]`
@@ -154,5 +154,5 @@ The replacement of an element containing arrays also raises `CppEmissionError`:
 retaining allocations that escape through arbitrary indexed writes is not
 implemented yet. The exception runtime rejects nested arrays because its `std::vector` elements
 would copy arrays and lose those aliases. Array-valued scan outputs,
-array-valued `sum`/`prod` results and arrays of rank greater than two remain
+array-valued `sum`/`prod` results and arrays of rank greater than three remain
 unsupported.

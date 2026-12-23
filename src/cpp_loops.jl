@@ -20,7 +20,7 @@ end
 _cpp_broadcast_arrays!(ctx, arrays, x) = nothing
 _cpp_broadcast_arrays!(ctx, arrays, x::_CppBroadcastScalar) = nothing
 function _cpp_broadcast_arrays!(ctx, arrays, x::_CppValue)
-    if x.T <: Union{AbstractVector,AbstractMatrix}
+    if x.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(x.T)
         push!(arrays, x)
     elseif !(x.T <: Number)
         _cpp_error(ctx, "broadcast operand representation for ", x.T, " is not translated yet")
@@ -49,7 +49,7 @@ Base.print(io::IO, i::_CppAxisIndex) = print(io, i.name)
 _cpp_broadcast_position(x, d, i) = "$(_cpp_array_extent(x, d)) == 1 ? 1 : $i"
 _cpp_broadcast_position(x, d, i::_CppAxisIndex) = i.sole ? i.name : "$(_cpp_array_extent(x, d)) == 1 ? 1 : $(i.name)"
 function _cpp_broadcast_element(ctx, x::_CppValue, indices)
-    x.T <: Union{AbstractVector,AbstractMatrix} || return x
+    x.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(x.T) || return x
     i = first(indices)
     i isa _CppAxisIndex && _cpp_is_portable(ctx) && _cpp_in_range_vector(x) &&
         return _cpp_in_range_read(x, i.name; repeat = !i.sole)
@@ -209,9 +209,8 @@ function _cpp_broadcast_array(ctx, cells; setup = (), writable = ())
     type = _cpp_array_element(ctx, T)
     _cpp_broadcast_axes!(child, cells)
     _cpp_give_deferred!(child, cells.arrays, rank == 1 ? only(lengths) : "")
-    rank == 2 && push!(ctx.features, :matrix)
     # The fill below writes every entry of the result.
-    allocated = rank == 2 ? "rk_cpp::filled_matrix<$type>(" * join(lengths, ", ") * ", $type{})" :
+    allocated = rank >= 2 ? "rk_cpp::$(_cpp_filled!(ctx, rank))<$type>(" * join(lengths, ", ") * ", $type{})" :
         "rk_cpp::uninitialized<$type>($(only(lengths)))"
     target = rank == 1 ? findfirst(a -> a isa _CppValue && a.code in writable && a.owned === true &&
                                         a.T === Vector{T}, cells.arrays) : nothing
@@ -493,7 +492,7 @@ end
 # type is the element expression's (converted to `T` in the typed form), as
 # Julia infers it for a type-stable body, so an empty comprehension has it
 # too. Every axis stays a runtime loop. A filter or nested `for` clauses give
-# a length the data decide (`_cpp_grown_comprehension`); more than two
+# a length the data decide (`_cpp_grown_comprehension`); more than three
 # iterators are not translated yet.
 function _cpp_comprehension(ctx, generator, T)
     (Meta.isexpr(generator, :flatten) ||
@@ -503,8 +502,9 @@ function _cpp_comprehension(ctx, generator, T)
         "a comprehension of the form `", generator, "` is not translated yet")
     generator = _cpp_destructured_generator(generator)
     iterators = generator.args[2:end]
-    length(iterators) in (1, 2) || _cpp_error(ctx,
-        "a comprehension over more than two iterators is not translated yet")
+    several = length(iterators) > 1
+    length(iterators) in 1:3 || _cpp_error(ctx,
+        "a comprehension over more than three iterators is not translated yet")
     child = _cpp_subcontext(ctx)
     sequences = _CppValue[]
     for iterator in iterators
@@ -513,8 +513,8 @@ function _cpp_comprehension(ctx, generator, T)
         sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
         sequence.T <: AbstractArray || _cpp_error(ctx, "a comprehension over a ", sequence.T,
             " is not translated yet; one over a vector, a matrix or a unit range is")
-        length(iterators) == 2 && sequence.T <: AbstractMatrix && _cpp_error(ctx,
-            "a comprehension over two iterators of which one is a matrix is not translated yet")
+        several && !(sequence.T <: AbstractVector) && _cpp_error(ctx, "a comprehension over ",
+            length(iterators) == 2 ? "two" : "three", " iterators of which one is a matrix is not translated yet")
         name = _cpp_name!(ctx, :sequence)
         _cpp_line!(child, "const auto& $name = $(sequence.code);")
         push!(sequences, _CppValue(name, sequence.T, sequence.owned))
@@ -536,15 +536,13 @@ function _cpp_comprehension(ctx, generator, T)
     end
     E = value.T
     type = _cpp_array_element(ctx, E)
-    matrix = length(sequences) == 2 || first(sequences).T <: AbstractMatrix
-    matrix && push!(ctx.features, :matrix)
+    rank = several ? length(sequences) : ndims(only(sequences).T)
+    rank == 3 && !(E in _CPP_SCALAR_TYPES) && _cpp_error(ctx,
+        "a comprehension over three axes whose elements are no numbers is not translated yet")
     out = _cpp_name!(ctx, :comprehension)
-    dims = length(sequences) == 2 ?
-        ["rk_cpp::length($(s.code))" for s in sequences] :
-        matrix ? ["rk_cpp::size($(only(sequences).code), int64_t($d))" for d in 1:2] :
-        ["rk_cpp::length($(only(sequences).code))"]
-    _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
-               "<$type>(" * join(dims, ", ") * ", $type{});")
+    dims = several || rank == 1 ? ["rk_cpp::length($(s.code))" for s in sequences] :
+        ["rk_cpp::size($(only(sequences).code), int64_t($d))" for d in 1:rank]
+    _cpp_line!(child, "auto $out = rk_cpp::$(_cpp_filled!(ctx, rank))<$type>(" * join(dims, ", ") * ", $type{});")
     positions = String[_cpp_name!(ctx, :comprehension_position) for _ in sequences]
     # All sequences are held before the loops. A mark at the innermost cell
     # frees its temporaries while keeping the result stored in the output.
@@ -563,17 +561,16 @@ function _cpp_comprehension(ctx, generator, T)
     append!(child.lines, body.lines)
     held = _cpp_name!(ctx, :comprehension_value)
     _cpp_line!(child, "auto $held = $(value.code);")
-    _cpp_store!(child, out, length(sequences) == 2 ? join(positions, ", ") : only(positions), held)
+    _cpp_store!(child, out, join(positions, ", "), held)
     for mark in reverse(marks)
         mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
         _cpp_line!(child, "}")
     end
     _cpp_line!(child, "return $out;")
-    R = matrix ? Matrix{E} : Vector{E}
-    built = _cpp_new_array(ctx, child.lines, R)
+    built = _cpp_new_array(ctx, child.lines, Array{E,rank})
     # An element expression that allocates new storage each time it runs
     # fills the vector with arrays no name holds (`_cpp_hold_elements!`).
-    !matrix && E <: Vector && eltype(E) in _CPP_SCALAR_TYPES && value.code in ctx.ownership.fresh &&
+    rank == 1 && E <: Vector && eltype(E) in _CPP_SCALAR_TYPES && value.code in ctx.ownership.fresh &&
         _cpp_is_portable(ctx) && push!(ctx.ownership.fresh_elements, built.code)
     built
 end

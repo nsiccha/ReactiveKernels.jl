@@ -16,6 +16,7 @@ const SITE_PAGES = [
         "C++ function arguments" => "cpp-functions.md",
         "C++ special functions" => "cpp-special-functions.md",
         "C++ arrays" => "cpp-arrays.md",
+        "C++ arrays with three axes" => "cpp-cubes.md",
         "C++ views" => "cpp-views.md",
         "C++ vectors that grow" => "cpp-growth.md",
         "C++ tables, tuples and local helpers" => "cpp-tables.md",
