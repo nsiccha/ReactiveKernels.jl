@@ -31,7 +31,8 @@ end
         end
     end
     @test only(js_run(single, :along_position, [([3.0 1.0; 2.0 5.0], 2)])).value == 3.0
-    # A row or vector without entries has no smallest one: Julia's ArgumentError.
-    @test only(js_run(sources[:along_vector], :along_vector, [(Float64[],)])).error == "ArgumentError"
+    # A vector without entries has no smallest one: the error Julia raises.
+    raised = try findmin(Float64[]) catch e; string(nameof(typeof(e))) end
+    @test only(js_run(sources[:along_vector], :along_vector, [(Float64[],)])).error == raised
 end
 end

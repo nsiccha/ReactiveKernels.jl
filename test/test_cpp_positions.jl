@@ -41,9 +41,11 @@ end
     @test_throws CppEmissionError cpp_source(along_axis_given; want = :out, name = :given, runtime = :portable)
     kernels = Dict{Symbol,Any}(name => kernel for (name, kernel, _) in ALONG_CASES)
     kernels[:along_position] = along_position
-    for (name, kernel) in kernels, runtime in (:portable, :exceptions)
-        @test occursin(string(name), cpp_source(kernel; want = :out, name, runtime))
+    for (name, kernel) in kernels
+        @test occursin(string(name), cpp_source(kernel; want = :out, name, runtime = :portable))
     end
+    # The runtime with exceptions takes vectors only.
+    @test occursin("along_vector", cpp_source(along_vector; want = :out, name = :along_vector, runtime = :exceptions))
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for numerical checks"
         return
@@ -58,7 +60,7 @@ end
             @test isequal(called(symbol(name), args), (0, prepare(kernel; want = :out)(args...)))
         end
         @test called(symbol(:along_position), ([3.0 1.0; 2.0 5.0], 2)) == (0, [3.0])
-        # A row or vector without entries has no smallest one: Julia's ArgumentError.
+        # A row or vector without entries has no smallest one: an error in Julia too.
         @test called(symbol(:along_positions), (zeros(3, 0),))[1] == 1
         @test called(symbol(:along_vector), (Float64[],))[1] == 1
         @test called(symbol(:along_positions), (zeros(0, 0),)) == (0, Float64[])
