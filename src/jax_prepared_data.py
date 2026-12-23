@@ -23,7 +23,7 @@ class PreparedData(collections.abc.Mapping):
     keep it packed.
     """
 
-    __slots__ = ("_buffers", "_others", "_layout", "_values")
+    __slots__ = ("_buffers", "_others", "_layout", "_index", "_values")
 
     def __init__(self, values=(), scalars=None, /, **named):
         values = dict(values, **named)
@@ -55,14 +55,14 @@ class PreparedData(collections.abc.Mapping):
             buffers.append(buffer)
         self._buffers, self._others = tuple(buffers), tuple(others)
         self._layout = (names, tree, dtypes, tuple(spec))
-        self._values = None
+        self._index, self._values = None, {}
 
     @classmethod
     def _unflatten(cls, layout, children):
         self = object.__new__(cls)
         count = len(layout[2])
         self._buffers, self._others = tuple(children[:count]), tuple(children[count:])
-        self._layout, self._values = layout, None
+        self._layout, self._index, self._values = layout, None, {}
         return self
 
     def _flatten(self):
@@ -95,15 +95,19 @@ class PreparedData(collections.abc.Mapping):
         from jax.experimental.layout import Layout, with_layout_constraint
         return with_layout_constraint(value, Layout(major_to_minor=tuple(range(len(shape)))))
 
-    def _dict(self):
-        if self._values is None:
-            names, tree, _, spec = self._layout
-            values = jax.tree_util.tree_unflatten(tree, [self._read(entry) for entry in spec])
-            self._values = {name: values[name] for name in names}
-        return self._values
-
     def __getitem__(self, name):
-        return self._dict()[name]
+        if name in self._values:
+            return self._values[name]
+        _, tree, _, spec = self._layout
+        if self._index is None:
+            self._index = jax.tree_util.tree_unflatten(tree, range(len(spec)))
+        value = jax.tree_util.tree_map(lambda leaf: self._read(spec[leaf]), self._index[name])
+        # A tracer belongs to the trace that made it, which may be one branch
+        # or loop body of the caller's, so only a value without one is kept.
+        # Each read builds its own name alone: `**prepared` reads every name.
+        if not any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves(value)):
+            self._values[name] = value
+        return value
 
     def __iter__(self):
         return iter(self._layout[0])

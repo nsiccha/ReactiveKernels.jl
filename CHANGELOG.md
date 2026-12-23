@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.266
+
+- A generated JAX module's `PreparedData` can be read for the first time inside
+  a `jax.lax.cond` branch or a `while_loop` body and again outside it. The first
+  read's slices were kept and returned to later reads, which JAX refused with
+  `UnexpectedTracerError`, or, for a function compiled ahead of time, with
+  `Computation compiled for 136 inputs but called with 134`. The same holds for
+  device arrays that two jitted functions close over. Generate a module again
+  to get the repair.
+
 ## 0.2.265
 
 - A sum of `normal(m, s).logpdf(y)` cells whose scale varies by row, such as
