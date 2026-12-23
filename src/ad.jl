@@ -2488,7 +2488,7 @@ _ad_arguments(selector, args) = _ad_arguments(selector, args, nothing)
         Expr(:tuple, (:(
             _ad_stored_point_component(getfield(storage, $ordinal), getfield(args, $index)))
             for (ordinal, index) in enumerate(indices))...)
-    :($point, ($(contexts...),))
+    :(_ad_separate_shared_leaves($point), ($(contexts...),))
 end
 
 function _ad_resolve(resolver, args::Tuple, kwargs::NamedTuple)
@@ -4993,7 +4993,7 @@ thread-safe; use one per concurrent caller.
             "selected HAVE boundary expects " *
             string(length(inputs(prepared.kernel))) *
             " values; got $N"))
-        point = $point
+        point = _ad_separate_shared_leaves($point)
         contexts = ($(contexts...),)
         _ad_renew!(prepared, args, point, contexts)
         _ad_prepared_value_and_gradient!(prepared, gradient, point, contexts)
