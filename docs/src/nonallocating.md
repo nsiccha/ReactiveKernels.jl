@@ -27,7 +27,7 @@ next_result = run([4.0, 5.0, 6.0])
 
 Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as an input.
 
-A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, except for an array read once, by a product or elementary dotted expression: `z .+ reshape(v, 1, :)`. `permutedims(v)` of a vector, also one of bits such as `x .> 0`, is the same row and follows the same rules; `transpose(v)` and `v'` have no header. Reshaping an input keeps Julia's aliasing.
+A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, except for an array read once, by a product or elementary dotted expression: `z .+ reshape(v, 1, :)`. `permutedims(v)` of a vector follows the same rules. Reshaping an input keeps Julia's aliasing.
 
 The program runs the same recipes as ordinary preparation and routes supported operations through reusable buffers. Operations without an in-place form can still allocate. After the first call, the arrays an authored `scan`'s step builds, such as a carry computed by a dotted call, a comprehension or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while writing the next. A step whose value outlives its iteration allocates afresh at every step instead: an array the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step with a loop statement (not a generator's `sum`), or a plate whose cells are arrays. Any other plate's array follows these rules; a first step run before the loop allocates it once per call. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled, not allocated, on each call.
 
@@ -68,7 +68,7 @@ repeated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
 repeated(parts_of, x)
 ```
 
-A loop follows its names in the order it runs. A name that is assigned again keeps no buffer from being used again, `local` names and loop variables such as `(i, x)` of `for (i, x) in enumerate(xs)` count as Julia counts them, and an array that a later pass still reads is a new one. The rows of a loop may have different lengths: a vector that a dotted call, a slice, a product, `zeros`, `copy` or a comprehension makes takes the length it needs in the memory of the longest one. A matrix that changes its size from pass to pass is made anew, and so is the result of `vcat`. If the loop's last array is the result and a later pass reads an input that may be an earlier result, the program returns a copy of it.
+[Loops reuse buffers](derivative-kernels.md) too.
 
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
