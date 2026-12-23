@@ -658,7 +658,7 @@ Base.@nospecializeinfer function _partial_shared_by_value(
         arg = args[i]
         by_value[i] = !(arg isa Ref) && (package || !(canon_id(g, r.inputs[i].id) in shared))
         per_cell |= arg isa AbstractArray
-        worthwhile |= by_value[i] && arg isa AbstractArray && !_shared_scalar(eltype(arg))
+        worthwhile |= by_value[i] && arg isa AbstractArray && !_shared_scalar(_runtime_call(eltype, arg))
     end
     worthwhile || (per_cell && !any(by_value)) ? Tuple(by_value) : nothing
 end

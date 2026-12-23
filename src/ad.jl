@@ -493,9 +493,10 @@ function _unique_symbols(names)
 end
 
 @generated function (call::_PackedOperandCall)(args::Vararg{Any,N}) where {N}
-    forwarded = Any[[:(getfield(args, $index)) for index in 1:N-1];
-                    [:(getfield(getfield(args, $N), $field))
-                     for field in 1:fieldcount(args[N])]]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N-1]
+    for field in 1:fieldcount(args[N])
+        push!(forwarded, :(getfield(getfield(args, $N), $field)))
+    end
     :(Base.@inline getfield(getfield(call, :call), :value)($(forwarded...)))
 end
 
@@ -3549,7 +3550,7 @@ function _reads_lazy_view_rows(ast::Expr)
     !isempty(lazy) && _reads_rows_of(lazy, ast)
 end
 _lazy_view_callee(@nospecialize(f)) = f isa GlobalRef && isdefined(f.mod, f.name) &&
-    _cell_lazy_view(getglobal(f.mod, f.name))
+    _runtime_call(_cell_lazy_view, getglobal(f.mod, f.name))::Bool
 _is_ref_to(@nospecialize(f), name::Symbol) = f isa GlobalRef && f.mod === (@__MODULE__) &&
     f.name === name
 # Names bound to a lazy view's result, and the names they are rebound to (`x = v`,

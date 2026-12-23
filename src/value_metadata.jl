@@ -47,7 +47,7 @@ function _call_metadata(ex::Expr, args::Vector{OutputSignatures.ValueInfo},
         return unknown("no call syntax")
     end
     f === nothing && return unknown("callee is not a resolved binding")
-    f = _metadata_function(f)
+    f = _runtime_call(_metadata_function, f)
     # Julia lowers a literal exponent in x^n / x.^n to literal_pow. In
     # particular integer bases with negative literal powers produce floats;
     # the ordinary ^ call can throw instead. Normalize syntax, not a guessed

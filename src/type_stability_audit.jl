@@ -48,6 +48,9 @@ struct _CodeCall
     arguments::String
     location::Vector{_CodeFrame} # innermost first
     index::Int # source statement in the caller's inferred body
+    _CodeCall(method, statement, arguments, location, index) =
+        new(_field(String, method), _field(String, statement), _field(String, arguments),
+            _field(Vector{_CodeFrame}, location), _field(Int, index))
 end
 
 _CodeCall(method, statement, arguments, location) =
@@ -67,6 +70,10 @@ struct _CodeFinding
     statement::String
     location::Vector{_CodeFrame} # innermost first
     calls::Vector{_CodeCall} # from the audited call to `method`, outermost first
+    _CodeFinding(kind, method, index, type, statement, location, calls) =
+        new(_field(Symbol, kind), _field(String, method), _field(Int, index), type,
+            _field(String, statement), _field(Vector{_CodeFrame}, location),
+            _field(Vector{_CodeCall}, calls))
 end
 
 _CodeFinding(kind, method, index, type, statement, location) =
@@ -362,7 +369,7 @@ _code_findings(@nospecialize(f), @nospecialize(argtypes); recurse = _rk_or_gener
 function _code_audit!(found, seen, @nospecialize(tt), where, recurse)
     tt in seen && return found
     push!(seen, tt)
-    for (ci, _) in Base.code_typed_by_type(tt; optimize = true, debuginfo = :source)
+    for (ci, _) in _code_typed_by_type(tt; optimize = true, debuginfo = :source)
         ci isa Core.CodeInfo || continue
         live, reads = _code_returning(ci), _code_used(ci)
         for (i, statement) in enumerate(ci.code)
