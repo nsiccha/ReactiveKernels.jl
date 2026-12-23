@@ -10796,11 +10796,16 @@ function lower_batched(p::Plan; batched, reduce = :+)
                  broadcast_arguments, valtype(want), output_axes)))
         push!(loopbody.args,
               Expr(:(=), Expr(:ref, result, index), nm(want)))
-    else
+    elseif reduce === :+
         push!(body.args, Expr(:(=), result,
             Expr(:call, GlobalRef(Base, :zero), valtype(want))))
         push!(loopbody.args, Expr(:(=), result,
             Expr(:call, reduce, result, nm(want))))
+    else
+        # Any other operator starts from the first cell, as Julia's `reduce`.
+        push!(body.args, Expr(:local, Expr(:(::), result, valtype(want))))
+        push!(loopbody.args, Expr(:(=), result,
+            Expr(:if, first_coordinate, nm(want), Expr(:call, reduce, result, nm(want)))))
     end
 
     push!(loopbody.args, Expr(:(=), previous, index))
@@ -10811,6 +10816,9 @@ function lower_batched(p::Plan; batched, reduce = :+)
     push!(body.args, Expr(:(=), first_coordinate, true))
     iteration = Expr(:call, GlobalRef(Base, :CartesianIndices), output_axes)
     push!(body.args, Expr(:for, Expr(:(=), index, iteration), loopbody))
+    # Without a cell: what Julia's `reduce` gives or throws.
+    reduce === nothing || reduce === :+ || push!(body.args, Expr(:if, first_coordinate,
+        Expr(:(=), result, Expr(:call, GlobalRef(Base, :reduce_empty), reduce, valtype(want)))))
     push!(body.args, Expr(:return, result))
     Expr(:function, Expr(:tuple, argexprs...), body)
 end

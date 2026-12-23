@@ -86,6 +86,10 @@ end
     return ll
 end
 
+@kernel lvp_scaled(x::Float64, c::Float64) = begin
+    y::Float64 = x * c
+end
+
 # Broadcasting collects these arguments: every cell has an element of its own.
 @kernel lvp_enumerated(y::Vector{Float64}, x::Vector{Float64}) = begin
     cells = plate(y, enumerate(x)) do yi, ix
@@ -137,6 +141,18 @@ end
             @test prepare_nonallocating(k, X, y, 0.1, b)(X, y, 0.1, b) ≈ want rtol = 1e-14
         end
     end
+end
+
+@testset "a batched plate reduces from its first cell" begin
+    x = [-2.0, -3.0, -0.5]
+    for (op, f) in ((:+, +), (:*, *), (:max, max), (:min, min))
+        k = plate(lvp_scaled; have = (:x, :c), want = :y, batched = :x, reduce = op)
+        @test k(x, 2.0) == reduce(f, 2 .* x)
+    end
+    product = plate(lvp_scaled; have = (:x, :c), want = :y, batched = :x, reduce = :*)
+    @test product(Float64[], 2.0) == 1.0
+    largest = plate(lvp_scaled; have = (:x, :c), want = :y, batched = :x, reduce = :max)
+    @test_throws ArgumentError largest(Float64[], 2.0)
 end
 
 @testset "a plate over an iterator" begin
