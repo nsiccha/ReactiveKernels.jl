@@ -120,7 +120,6 @@ end
     externals = (; slope = DeviceGradient(density))
     none = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], 0.05, 3; externals), externals)
     @test all(!iszero, launch!(none, zeros(Int, slots), (zeros(10, slots), zeros(slots)), (q, 0.05, 2)))
-    @test_throws ProcedureError DeviceGradient(schools)
     @test_throws ProcedureError DeviceGradient(density, Y)
 end
 

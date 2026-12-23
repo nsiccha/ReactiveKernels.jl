@@ -22,6 +22,28 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
 end
 _DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, map(_arena_callable, k.callables, k.lowered_recipes))
 
+# The package's functions that make a vector from an index. In a slot they take the
+# arena's storage, as a callee of a method and inside a kernel (`_with_arena_locals`).
+const _Fill = Union{typeof(random_uniforms),typeof(random_normals),typeof(random_gammas)}
+_draw_of(::typeof(random_uniforms)) = random_uniform
+_draw_of(::typeof(random_normals)) = random_normal
+_draw_of(::typeof(random_gammas)) = random_gamma
+@inline function ProceduresDevice.called(arena::ProceduresDevice.Arena, fill::_Fill, key, start, n, law...)
+    n < 0 && ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
+    out = ProceduresDevice.allocate(arena, Float64, (max(Int(n), 0),))
+    for i in 1:length(out)
+        ProceduresDevice._write!(out, _draw_of(fill)(key, start + (i - 1), law...), i)
+    end
+    out
+end
+# Whether `f` in a kernel's code names one: in the printed code with its module, in
+# an expression with a function of its own as that expression has it.
+_names_fill(f::GlobalRef, mod) = isdefined(f.mod, f.name) && getglobal(f.mod, f.name) isa _Fill
+_names_fill(f::Symbol, mod) = mod !== nothing && _names_fill(GlobalRef(mod, f), mod)
+_names_fill(f, mod) = f isa _Fill
+_calls_fill(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (ex.head === :call && _names_fill(ex.args[1], mod) || any(a -> _calls_fill(a, mod), ex.args))
+
 # An expression of a kernel that has a function of its own, with its
 # comprehensions in the arena. Others stay as they are.
 struct _InArena{F}
@@ -34,9 +56,9 @@ end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
-    record isa _KernelSource && _has_sized_comprehension(source) || return f
+    record isa _KernelSource && (_has_sized_comprehension(source) || _calls_fill(source, recipe.op.mod)) || return f
     names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
-    source = _with_arena_locals(source, Dict{Symbol,DataType}())
+    source = _with_arena_locals(source, Dict{Symbol,DataType}(), recipe.op.mod)
     captures = _source_captures(record)
     _kernel_source_native_scope(source) &&
         _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return f
@@ -97,19 +119,21 @@ function _array_locals!(found, ex)
     foreach(a -> _array_locals!(found, a), ex.args)
     found
 end
-function _with_arena_locals(ex, types)
+function _with_arena_locals(ex, types, mod = nothing)
     ex isa Expr && ex.head !== :quote || return ex
-    ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types) for d in ex.args)...)
+    ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types, mod) for d in ex.args)...)
     _sized_comprehension(ex) &&
-        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types) for a in _plain_clauses(ex).args)...)
+        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
+    ex.head === :call && _names_fill(ex.args[1], mod) &&
+        return Expr(:call, GlobalRef(ProceduresDevice, :called), _ARENA, ex.args[1], (_with_arena_locals(a, types, mod) for a in ex.args[2:end])...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
-        target, value = ex.args[1], _with_arena_locals(ex.args[2], types)
+        target, value = ex.args[1], _with_arena_locals(ex.args[2], types, mod)
         target isa Symbol && haskey(types, target) && return Expr(:(=), target, converted(target, value))
         names = Meta.isexpr(target, :tuple) ? filter(n -> n isa Symbol && haskey(types, n), target.args) : ()
         isempty(names) || return Expr(:block, Expr(:(=), target, value), (Expr(:(=), n, converted(n, n)) for n in names)...)
     end
-    Expr(ex.head, Any[_with_arena_locals(a, types) for a in ex.args]...)
+    Expr(ex.head, Any[_with_arena_locals(a, types, mod) for a in ex.args]...)
 end
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
@@ -121,11 +145,14 @@ end
     parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
+# `generated_callfunc` and not `k.native(…)`: the method's own code is a generated
+# function too, and Julia would take the call of one by the other for a recursion
+# and give up on its type (`_mark_prepared_call_recursion!`).
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
-    @inline k.native(arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, constants...) =
-    @inline k.native(arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
         ProceduresDevice._entries(_with_arena, arena, k.callables), q, constants...)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
