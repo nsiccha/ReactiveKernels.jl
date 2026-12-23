@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Unreleased
+
+- A WebGPU shader takes random draws: `random_uniform`, `random_normal`,
+  `random_gamma`, `random_index`, `random_bool` and those that draw several give
+  Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
+  of a draw.
+- The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
+  `sortperm`, `median` and `quantile`, products of matrices, also with
+  `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
+  chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
+  simulate a whole population and give percentiles across its subjects.
+- `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
+  printed a shader in which every item failed.
+
 ## 0.2.284
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with

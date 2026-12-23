@@ -44,6 +44,40 @@ It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item
 - **Failures:** `failures` holds 0 for each item that succeeded. An error that Julia would throw, such as `log(-1.0)`, a position outside an array or a division of whole numbers by 0, gives another number, and the other items go on. -1 means that the item needed more memory than the example.
 - **Errors of the whole run:** `run` throws when an input is missing or has the wrong length, and when the device refuses the memory.
 
+## A population in one item
+
+An item can simulate a whole population: draw the random effects, compute each subject's curve and give percentiles across the subjects. With one item per posterior draw, a page gets the uncertainty of those percentiles:
+
+```@example webgpu
+using Statistics
+
+absorbed(dose, ka, ke, v, t) = dose * ka / v * t * exp(-min(ka, ke) * t) * phi(abs(ka - ke) * t)
+phi(x) = x == 0 ? one(x) : -expm1(-x) / x
+
+@kernel population(key::Int, typical::Vector{Float64}, L::Matrix{Float64},
+                   dose::Float64, times::Vector{Float64}, n::Int) = begin
+    effects = L * reshape(random_normals(key, 0, 3n), 3, n)
+    cl = exp.(typical[1] .+ effects[1, :])
+    v = exp.(typical[2] .+ effects[2, :])
+    ka = exp.(typical[3] .+ effects[3, :])
+    bands = stack(quantile([absorbed(dose, ka[i], cl[i] / v[i], v[i], t) for i in 1:n],
+                           (0.05, 0.5, 0.95)) for t in times)
+end
+
+L = [0.3 0.0 0.0; 0.05 0.2 0.0; 0.1 0.0 0.4]
+source = wgsl_source(population, 1, log.([5.0, 30.0, 1.1]), L, 100.0, times, 100;
+                     want = :bands, shared = (:dose, :times, :n))
+source isa WGSLSource
+```
+
+`bands` has a row for each percentile and a column for each time. Taking one time after the other keeps the memory of an item small: it holds one number per subject, not all curves.
+
+For 1,000 draws of 100 subjects at 481 times, this took 160 ms on an NVIDIA RTX 5060 Ti, from the inputs in JavaScript to the results in JavaScript. The same kernel as WebAssembly took 490 ms with four workers. The largest relative difference between the two was 1.2e-5.
+
+A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 75 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time.
+
+[Random draws](random.md) are those of Julia for the same key, rounded to 32 bits: `random_uniform`, `random_normal`, `random_gamma`, `random_index`, `random_bool` and the functions that draw several. A key that `random_fold` gives has 64 bits. It can be the key of a draw or of another `random_fold`, be chosen by a branch, or be kept by a loop, but it cannot be a result or an entry of an array.
+
 ## Numbers have 32 bits
 
 WGSL has no 64-bit numbers, so `Float64` and `Int` are computed with 32 bits. Constants that 32 bits cannot hold are refused.
@@ -57,8 +91,6 @@ WGSL has no 64-bit numbers, so `Float64` and `Int` are computed with 32 bits. Co
 **A difference of nearly equal numbers loses more, and rewriting it is up to the author of the kernel.** The curve above divides by `ka - ke`: where the two rates nearly meet, few correct digits remain. ReactiveKernels does not rewrite formulas. This form of the same curve has no such difference:
 
 ```@example webgpu
-phi(x) = x == 0 ? one(x) : -expm1(-x) / x
-
 @kernel steady(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = [ka / v * t * exp(-min(ka, ke) * t) * phi(abs(ka - ke) * t) for t in times]
 end
@@ -72,4 +104,6 @@ With two compartments, seven doses and 481 times, a kernel in this form had a la
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, a function chosen by a number, whole numbers of 8 or 16 bits, the product of two matrices, text, and gradients. Loops, branches, comprehensions, broadcasts, reductions and the product of a matrix and a vector translate.
+The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, text, and gradients.
+
+Loops, branches, comprehensions, broadcasts and reductions translate. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
