@@ -216,6 +216,51 @@ method_rounded_julia(a) = (single(x)::Float32 = x / 3; Float64(single(a)))
     return z
 end
 method_rounded_step_julia(x) = foldl((carry, xi) -> method_widened_julia(carry^2, xi), x; init = 0.0)
+# The declared type of an inverse converts as well. The argument it computes
+# can have the same type, another one or none.
+@kernel inverses(n::Int64, factor::Float64) = begin
+    shifted(v::Float64)::Int64 = v - n
+    inv(shifted, k::Int64)::Float64 = k + n
+    unshifted(k::Int64) = inv(shifted, k)
+    reduced(x::Float32)::Float64 = x / factor
+    inv(reduced, z::Float64)::Float32 = z * factor
+    original(z::Float64) = inv(reduced, z)
+    scaled(u) = u / factor
+    inv(scaled, z::Float64)::Float32 = z * factor
+    unscaled(z::Float64) = inv(scaled, z)
+    # Another call of the same inverse than that of `unshifted`.
+    unshifted_twice(k::Int64) = begin
+        twice = 2k
+        inv(shifted, twice)
+    end
+end
+@kernel method_inverse(n::Int64) = begin
+    y = inverses(n, 1.0).unshifted(n)
+    z = y * y
+    return z
+end
+method_inverse_julia(n) = (unshifted(k)::Float64 = k + n; unshifted(n) * unshifted(n))
+@kernel method_inverse_twice(n::Int64) = begin
+    y = inverses(n, 1.0).unshifted_twice(n)
+    z = y * y
+    return z
+end
+method_inverse_twice_julia(n) = (unshifted(k)::Float64 = k + n; unshifted(2n) * unshifted(2n))
+@kernel method_inverse_rounded(a::Float64) = begin
+    y = inverses(1, a).original(a)
+    z = Float64(y)
+    return z
+end
+@kernel method_inverse_cell(x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        y = inverses(1, xi).unscaled(xi)
+        3 * Float64(y)
+    end
+    z = sum(cells)
+    return z
+end
+method_inverse_rounded_julia(a) = (original(z)::Float32 = z * a; Float64(original(a)))
+method_inverse_cell_julia(x) = sum(xi -> 3 * method_inverse_rounded_julia(xi), x)
 
 const LARGE = 2^40 # `LARGE * LARGE` overflows an `Int64`
 const CASES = [
@@ -234,6 +279,8 @@ const CASES = [
     (:method_expression, method_expression, method_state_julia, (; n = LARGE)),
     (:method_chained, method_chained, method_state_julia, (; n = LARGE)),
     (:method_whole, method_whole, method_whole_julia, (; x = 2.5)),
+    (:method_inverse, method_inverse, method_inverse_julia, (; n = LARGE)),
+    (:method_inverse_twice, method_inverse_twice, method_inverse_twice_julia, (; n = LARGE)),
     (:method_branch, method_branch, method_state_julia, (; n = LARGE)),
     (:method_cell, method_cell, method_cell_julia, (; n = [LARGE, 3])),
     (:method_step, method_step, method_cell_julia, (; n = [LARGE, 3])),
@@ -247,6 +294,8 @@ const SINGLE_CASES = [
     (:method_widened, method_widened, method_widened_julia, (; a = 0.1, b = 0.2)),
     (:method_rounded, method_rounded, method_rounded_julia, (; a = 0.1)),
     (:method_rounded_step, method_rounded_step, method_rounded_step_julia, (; x = [0.1, 0.2, 0.3])),
+    (:method_inverse_rounded, method_inverse_rounded, method_inverse_rounded_julia, (; a = 0.1)),
+    (:method_inverse_cell, method_inverse_cell, method_inverse_cell_julia, (; x = [0.1, 0.2, 0.3])),
 ]
 types(args) = map(typeof, args)
 

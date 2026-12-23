@@ -22,6 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.274
+
+- **Breaking:** a method of a kernel object returns the value for its own
+  arguments, whatever the other methods call. Before, all calls of one method,
+  one inverse or one bound child could silently get the result of one of them:
+  - Two methods with an argument `a`, one calling `moved(a)` and the other
+    `moved(w)` with `w = 2a`, both returned `moved(a)`.
+  - `extract(normal; want = (:logpdf, :quantile))` returned the supplied `x` as
+    the quantile. An `x` is now the argument of the density alone, so a kernel
+    that supplied only `p` and wanted both has to supply `x` as well.
+  - A local variable of a method with the name of another method was taken for
+    that method's result.
+
+  Methods that make the same call, such as `standardized(x)`, still share it.
+- **Breaking:** the declared return type of an inverse converts its result, as
+  that of any other method does since 0.2.270. With
+  `inv(reduced, z::Float64)::Float32 = z * factor`, `inv(reduced, z)` is a
+  `Float32`; the type was ignored before. A value that does not fit throws an
+  `InexactError`. Drop the return type of an inverse that relied on it being
+  ignored.
+
 ## 0.2.273
 
 - `flatppl_source` accepts a `NamedTuple`, a tuple, an immutable struct and a
