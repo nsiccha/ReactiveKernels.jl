@@ -3,11 +3,14 @@
 
 # A declared `Array` input takes the device's array of the same entries and rank.
 (::_AuthoredInputCheck{Array{T,N}})(::ProceduresDevice.DeviceArray{T,N}) where {T,N} = nothing
-# So do the entries of a declared tuple.
-@inline (check::_AuthoredInputCheck{T})(value::Tuple) where {T<:Tuple} =
+# So do the entries of a declared tuple or named tuple.
+@inline (check::_AuthoredInputCheck{T})(value::Tuple) where {T<:Tuple} = _tuple_check(check, T, value)
+@inline (check::_AuthoredInputCheck{T})(value::NamedTuple) where {T<:NamedTuple} = _tuple_check(check, T, value)
+@inline _tuple_check(check, ::Type{T}, value) where {T} =
     value isa T || _device_tuple(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
 _on_device(@nospecialize(T), @nospecialize(D)) = D <: T || T <: Array && D <: ProceduresDevice.DeviceArray{eltype(T),ndims(T)} ||
-    T <: Tuple && D <: Tuple && isconcretetype(T) && fieldcount(T) == fieldcount(D) && all(map(_on_device, fieldtypes(T), fieldtypes(D)))
+    (T <: Tuple && D <: Tuple || T <: NamedTuple && D <: NamedTuple) && isconcretetype(T) && fieldnames(T) == fieldnames(D) &&
+        all(map(_on_device, fieldtypes(T), fieldtypes(D)))
 @generated _device_tuple(::Type{T}, ::Type{D}) where {T,D} = _on_device(T, D)
 
 # A prepared kernel as plain data: its generated code, and its bound data, which
@@ -119,9 +122,9 @@ end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
     @inline k.native(arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
-@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, numbers::Vararg{Number}) =
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, constants...) =
     @inline k.native(arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
-        ProceduresDevice._entries(_with_arena, arena, k.callables), q, numbers...)
+        ProceduresDevice._entries(_with_arena, arena, k.callables), q, constants...)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
@@ -153,10 +156,6 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    for (k, v) in enumerate(inputs(kernel))
-        k > 1 && valtype(v) <: AbstractArray && throw(Procedures.ProcedureError(
-            "the gradient is taken in the first input; `", v.name, "` is an array and follows it, so bind it (`bound`)"))
-    end
     ProceduresDevice.DeviceGradient(_device_binding(given), ())
 end
 

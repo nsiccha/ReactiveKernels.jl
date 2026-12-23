@@ -124,4 +124,59 @@ end
     @test_throws ProcedureError DeviceGradient(density, Y)
 end
 
+# Arguments after the first are constants: here a vector that the method changes
+# between two gradients, and a record, one of each per slot.
+const Settings = @NamedTuple{scale::V, shift::Tuple{Float64,V}, table::Matrix{Float64}}
+function steered(q, control, settings, y)
+    z = q .* exp.(control)
+    w = copy(z .* settings.scale)
+    w[1] += settings.shift[1] * q[2]
+    -sum(abs2, w .- y) / 2 + sum(settings.shift[2] .* q) - sum(abs2, settings.table * q) / 3 + sum(copy(control) .* q)
+end
+@kernel steered_kernel(q::Vector{Float64}, control::Vector{Float64}, settings::Settings, y::Vector{Float64}) = begin
+    z = q .* exp.(control)
+    r = z .* settings.scale .- y
+    lp = -sum(abs2, r) / 2 + settings.shift[1] * sum(settings.shift[2] .* q) - sum(abs2, settings.table * q) / 3
+end
+
+@testset "constant arrays and records beside the parameters" begin
+    y, slots, steps = [0.3, -0.2, 0.9], 4, [4, 0, 7, 1]
+    steer = External(:slope; inputs = (V, V, Settings), outputs = (Float64, V))
+    calmer = FunctionCallee(:calmer, (c, x) -> c .* 0.9 .+ 0.01 .* x)
+    p = Procedure(:steer; inputs = [:q => V, :control => V, :settings => Settings, :steps => Int],
+        outputs = (:q, :value, :control, :settings), types = (; h = Float64),
+        body = [Call((:value, :g), steer, (:q, :control, :settings)), Literal(:h, 0.01),
+            Repeat(:steps, [Call(:q, FunctionCallee(:move, (x, g, h) -> x .+ h .* g), (:q, :g, :h)), Call(:control, calmer, (:control, :q)),
+                Call((:value, :g), steer, (:q, :control, :settings))])])
+    q, control = [0.3 * sin(i * s) for i in 1:3, s in 1:slots], [0.1i - 0.05s for i in 1:3, s in 1:slots]
+    settings = (; scale = [1 + i / s for i in 1:3, s in 1:slots], shift = (collect(1.0:slots), [cos(i + s) for i in 1:3, s in 1:slots]),
+        table = [sin(i * j * s) for i in 1:2, j in 1:3, s in 1:slots])
+    of(s) = (; scale = settings.scale[:, s], shift = (settings.shift[1][s], settings.shift[2][:, s]), table = settings.table[:, :, s])
+    bound = prepare(steered_kernel; bound = (; y), want = :lp)
+    for (inside, slope) in ((DeviceGradient(steered, y), (q, c, r) -> (g = zero(q);
+                (autodiff(ReverseWithPrimal, Const(steered), Active, Duplicated(q, g), Const(c), Const(r), Const(y))[2], g))),
+            (DeviceGradient(bound), (q, c, r) -> (g = zero(q); (autodiff(ReverseWithPrimal, Const(bound), Active, Duplicated(q, g), Const(c), Const(r))[2], g))))
+        externals = (; slope = inside)
+        m = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], control[:, 1], of(1), 3; externals), externals, derivatives = true)
+        results = (zero(q), zeros(slots), zero(control), (; scale = zero(q), shift = (zeros(slots), zero(q)), table = zero(settings.table)))
+        numbers, inputs = fill(-1, slots), (q, control, settings, steps)
+        @test all(iszero, launch!(m, numbers, results, inputs))
+        expected = [interpret(p, q[:, s], control[:, s], of(s), steps[s]; externals = (; slope)) for s in 1:slots]
+        @test all(s -> results[1][:, s] ≈ expected[s].q && results[2][s] ≈ expected[s].value && results[3][:, s] ≈ expected[s].control, 1:slots)
+        # The constants are as they were, and the derivatives' storage is zero again.
+        @test results[4] == settings && all(b -> all(iszero, b), m.shadows)
+        @test launch_bytes(m, numbers, results, inputs) == 0
+        one = prepare_nonallocating(p; externals)
+        @test one(q[:, 3], control[:, 3], of(3), 7).q ≈ expected[3].q && bytes(one, (q[:, 3], control[:, 3], of(3), 7)) == 0
+        # A constant that all slots share.
+        launch!(m, numbers, results, (q, Shared(control[:, 1]), settings, 0))
+        @test results[2] ≈ [slope(q[:, s], control[:, 1], of(s))[1] for s in 1:slots]
+    end
+    # A density that writes into one is refused.
+    for writes in ((q, c, r, y) -> (c[1] = 0.0; sum(q)), (q, c, r, y) -> (c .= q; sum(c)), (q, c, r, y) -> (r.scale .*= 2; sum(q .* r.scale)),
+            (q, c, r, y) -> (fill!(r.table, 0.0); sum(q)), (q, c, r, y) -> (view(c, 1:2) .= 1.0; sum(q .* c)))
+        @test_throws "write `copy(...)` around it" storage_needed(p, q[:, 1], control[:, 1], of(1), 3; externals = (; slope = DeviceGradient(writes, y)))
+    end
+end
+
 end

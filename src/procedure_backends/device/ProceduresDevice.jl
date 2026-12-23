@@ -397,11 +397,13 @@ end
 
 # Nothing checks an index inside a slot, so the arrays are checked before.
 function check_slots(slots::Int, numbers, results::Tuple, inputs::Tuple)
-    foreach_of(x -> _check_slots(slots, x), (numbers, results..., inputs...))
+    _check_slots(slots, numbers)
+    _check_slots(slots, results)
+    _check_slots(slots, inputs)
 end
 @inline foreach_of(f, x::Tuple...) = (map(f, x...); nothing)
 _check_slots(slots::Int, x) = nothing
-_check_slots(slots::Int, x::Several) = foreach_of(y -> _check_slots(slots, y), Tuple(x))
+_check_slots(slots::Int, x::Several) = (_entries((n, y) -> _check_slots(n, y), slots, x); nothing)
 _check_slots(slots::Int, x::AbstractArray) = size(x, ndims(x)) == slots || throw(DimensionMismatch(
     "a method of $slots slots got an array of the size $(size(x)), whose last axis is not the slots"))
 

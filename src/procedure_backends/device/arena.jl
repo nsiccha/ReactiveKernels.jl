@@ -47,9 +47,10 @@ _nothing_in(b::AbstractVector) = similar(b, 0)
 
 # Entry `i` of a slot. Neighbouring slots hold the same entry side by side:
 # that is the order in which the threads of a GPU read together.
-@inline _flat(a::Arena, i::Int) = (i - 1) * a.slots + a.slot
+@inline _flat(a::Arena, i::Int) = _flat(i, a.slot, a.slots)
+@inline _flat(i::Int, slot::Int, slots::Int) = (i - 1) * slots + slot
+@inline _flat(i::Int, ::Int, ::OneSlot) = i
 const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
-@inline _flat(::SingleArena, i::Int) = i
 
 const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY = -1, -2, -3, -4
 
