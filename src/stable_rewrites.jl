@@ -1016,6 +1016,24 @@ _rw_emit(ctx::_RwContext, outer::_RwView, helper::Symbol, args...) = outer.broad
     Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), _rw_helper(helper),
          map(a -> _rw_dotted_operand(_rw_fresh(ctx, a)), args)...) :
     Expr(:call, _rw_helper(helper), map(a -> _rw_fresh(ctx, a), args)...)
+# A dotted call around the undotted `f(x)`, as `1 .- exp(s)`, reads one value.
+# Of a number, the stable form is computed once for all entries, as Julia
+# computes `exp(s)` once. Of a matrix, `f(x)` is the matrix function, whose
+# entries the call reads: the call stays as written. `before` and `after` are
+# the operands around `f(x)`, in the outer call and in the helper's.
+function _rw_emit_of(ctx::_RwContext, outer::_RwView, inner::_RwView, helper::Symbol,
+                     before, x, after; f = _rw_ref(inner.f), g = _rw_callable_ref(outer.f), authored = after)
+    ctx.parts && outer.broadcast && !inner.broadcast && g !== nothing ||
+        return _rw_emit(ctx, outer, helper, before..., f, x, after...)
+    Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
+         Expr(:call, GlobalRef(@__MODULE__, :_rw_once), _rw_helper(helper), g,
+              Expr(:tuple, before...), f, _rw_fresh(ctx, x), Expr(:tuple, after...),
+              Expr(:tuple, authored...)))
+end
+@inline _rw_once(helper, g, before::Tuple, f, x::Number, after::Tuple, authored::Tuple) =
+    helper(before..., f, x, after...)
+@inline _rw_once(helper, g, before::Tuple, f, x, after::Tuple, authored::Tuple) =
+    _native_broadcasted(g, before..., f(x), authored...)
 # A function operand (`_rw_ref`) of a dotted helper call as an immutable `_RwFn`.
 _rw_dotted_operand(a) = a isa GlobalRef && _rw_resolve(a, @__MODULE__) isa Function ?
     Expr(:call, GlobalRef(@__MODULE__, :_RwFn), a) : a
@@ -1121,6 +1139,14 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         g = _rw_resolve(_rw_unwrap_fn(g), @__MODULE__)
         _rw_exp_or_logistic(g) && _rw_movable(x, def, ctx, env) || return nothing
         return _rw_emit(ctx, outer, :_rk_log_one_minus_of, c, _rw_ref(g), x)
+    elseif inner.f === identity && inner.broadcast && length(inner.args) == 1
+        # The same for one number's `1 .- logistic(x)`, computed once (`_rw_once`).
+        once = _rw_view(only(inner.args), ctx, env)
+        once !== nothing && once.f === _rw_once &&
+            _rw_resolve(once.args[1], @__MODULE__) === _rk_one_minus_of || return nothing
+        g, x = _rw_resolve(once.args[4], @__MODULE__), once.args[5]
+        _rw_exp_or_logistic(g) && _rw_movable(x, def, ctx, env) || return nothing
+        return _rw_emit(ctx, outer, :_rk_log_one_minus_of, only(once.args[3].args), _rw_ref(g), x)
     elseif inner.f === (/) && length(inner.args) == 2
         # log(1 / (1 + exp(-u)))
         s = _rw_sigmoid(a, ctx, env, outer)
@@ -1137,7 +1163,7 @@ function _rw_rule_log(outer::_RwView, ctx, env)
     elseif length(inner.args) == 1 && _rw_exp_or_logistic(inner.f)
         x = only(inner.args)
         _rw_movable(x, def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_of, _rw_ref(inner.f), x)
+        return _rw_emit_of(ctx, outer, inner, :_rk_log_of, (), x, ())
     end
     nothing
 end
@@ -1147,7 +1173,7 @@ function _rw_rule_log1p(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     a = only(outer.args)
     hit = _rw_unary(a, ctx, env, outer, _rw_is_exp)
-    hit === nothing || return _rw_emit(ctx, outer, :_rk_log1p_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_log1p_of, (), hit[2], ())
     neg, def = _rw_operand(a, ctx, env)
     neg !== nothing && _rw_fits(outer, neg) && neg.f === (-) && length(neg.args) == 1 ||
         return nothing
@@ -1167,7 +1193,7 @@ end
 function _rw_rule_logit(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_logistic)
-    hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_logit_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing ? nothing : _rw_emit_of(ctx, outer, hit[1], :_rk_logit_of, (), hit[2], ())
 end
 
 # `exp(log(p))` with `p` from a non-negative producer.
@@ -1208,11 +1234,11 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     a, b = outer.args
     if _rw_one(b)
         hit = _rw_unary(a, ctx, env, outer, _rw_is_exp)
-        hit === nothing || return _rw_emit(ctx, outer, :_rk_minus_one_of, _rw_ref(hit[1].f), hit[2], b)
+        hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_minus_one_of, (), hit[2], (b,))
     end
     if _rw_one(a)
         hit = _rw_unary(b, ctx, env, outer, _rw_exp_or_logistic)
-        hit === nothing || return _rw_emit(ctx, outer, :_rk_one_minus_of, a, _rw_ref(hit[1].f), hit[2])
+        hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_one_minus_of, (a,), hit[2], ())
     end
     la = _rw_view(a, ctx, env)
     lb = _rw_view(b, ctx, env)
@@ -1255,7 +1281,7 @@ end
 function _rw_rule_inv(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
-    hit === nothing || return _rw_emit(ctx, outer, :_rk_inv_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_inv_of, (), hit[2], ())
     unit = _rw_unit_exp(only(outer.args), ctx, env, outer)
     unit === nothing && return nothing
     _rw_emit(ctx, outer, :_rk_inv_of, unit.f, unit.x, unit.c, unit.unit_first)
@@ -1512,7 +1538,7 @@ function _rw_rule_pow(outer::_RwView, ctx, env)
     hit = _rw_unary(outer.args[1], ctx, env, outer, _rw_is_exp)
     hit === nothing && return nothing
     power = k isa Int ? Expr(:call, GlobalRef(Base, :Val), k) : k
-    _rw_emit(ctx, outer, :_rk_pow_of, _rw_ref(hit[1].f), hit[2], power)
+    _rw_emit_of(ctx, outer, hit[1], :_rk_pow_of, (), hit[2], (power,); authored = (k,))
 end
 function _rw_rule_literal_pow(outer::_RwView, ctx, env)
     length(outer.args) == 3 || return nothing
@@ -1522,12 +1548,13 @@ function _rw_rule_literal_pow(outer::_RwView, ctx, env)
         _rw_resolve(power.args[1], @__MODULE__) === Val || return nothing
     hit = _rw_unary(outer.args[2], ctx, env, outer, _rw_is_exp)
     hit === nothing && return nothing
-    _rw_emit(ctx, outer, :_rk_pow_of, _rw_ref(hit[1].f), hit[2], power)
+    _rw_emit_of(ctx, outer, hit[1], :_rk_pow_of, (), hit[2], (power,);
+                g = GlobalRef(Base, :^), authored = (power.args[2],))
 end
 function _rw_rule_sqrt(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
-    hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_sqrt_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing ? nothing : _rw_emit_of(ctx, outer, hit[1], :_rk_sqrt_of, (), hit[2], ())
 end
 
 # A reference the rewritten program calls `f` by: the binding it is the
