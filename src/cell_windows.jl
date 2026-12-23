@@ -851,6 +851,14 @@ _cell_existing_positions(indices, positions) =
     Int[row + first(dims) * (j - 1) for j in 1:prod(Base.tail(dims); init = 1)]
 @inline _cell_reshape_rows(dims::Tuple, rows::Vector{Int}) =
     Int[row + first(dims) * (j - 1) for j in 1:prod(Base.tail(dims); init = 1) for row in rows]
+# The same for a source with axes `shape`, which must have as many entries as
+# the reshaped array: the error Julia's `reshape` of the whole source raises.
+@inline function _cell_reshape_rows(dims::Tuple, rows, shape::Tuple)
+    count = prod(length, shape; init = 1)
+    prod(dims) == count || throw(DimensionMismatch(string("new dimensions ", dims,
+        " must be consistent with array size ", count)))
+    _cell_reshape_rows(dims, rows)
+end
 @inline _cell_reshape_window(data, row::Integer, dims::Tuple) =
     reshape(data, 1, Base.tail(dims)...)
 # A matrix's one row: the row itself, not a reshaped copy of its header.
@@ -4497,8 +4505,9 @@ function _cell_request_inputs!(e::_CellEmitter, cid::ValueId)
                 Expr(:call, _cell_ref(:_cell_range_rows), _cell_literal!(e, r, f), U))
             icid in d.pushed && _cell_request!(e, icid, reads[j])
         elseif role === :reshape_source
+            shape = icid in d.pushed ? _cell_shape!(e, icid) : _cell_leaf_shape_expr(e, icid)
             reads[j] = _cell_bind!(e, :cell_row,
-                Expr(:call, _cell_ref(:_cell_reshape_rows), _cell_literal!(e, r, f), U))
+                Expr(:call, _cell_ref(:_cell_reshape_rows), _cell_literal!(e, r, f), U, shape))
             icid in d.pushed && _cell_request!(e, icid, reads[j])
         elseif role === :vec_source
             # The rows of the source that the requested positions lie in.

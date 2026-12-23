@@ -86,6 +86,14 @@ end
     return ll
 end
 
+@kernel lvp_reshaped(y::Vector{Float64}, g::Vector{Int}, v::Vector{Float64}) = begin
+    Z = reshape(v, 4, 2)
+    mu = Z[g, 1]
+    ll = plate(y, mu) do yi, m
+        -(yi - m)^2 / 2
+    end
+    return ll
+end
 @kernel lvp_shapes(A::Matrix{Float64}, B::Matrix{Float64}) = begin
     cells = plate(A, B) do a, b
         shared = exp(a)
@@ -160,6 +168,13 @@ end
     @test product(Float64[], 2.0) == 1.0
     largest = plate(lvp_scaled; have = (:x, :c), want = :y, batched = :x, reduce = :max)
     @test_throws Union{ArgumentError,MethodError} largest(Float64[], 2.0)
+end
+
+@testset "a reshape one cell reads checks its length" begin
+    k = prepare(plate_cell(lvp_reshaped, :ll; index = :i); want = :ll_cell)
+    y, g = [0.5, 1.5], [2, 4]
+    @test k(y, g, collect(1.0:8.0), 2) ≈ -(1.5 - 4.0)^2 / 2
+    @test_throws DimensionMismatch k(y, g, collect(1.0:10.0), 2)
 end
 
 @testset "matrices of different shapes in one plate" begin
