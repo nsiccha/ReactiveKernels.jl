@@ -5003,11 +5003,136 @@ function _split_property_destructuring(ex)
     Expr(head, Any[_split_property_destructuring(a) for a in ex.args]...)
 end
 
+# `(a, rest...) = x` binds `rest` to what is left of `x`. Julia's macro hygiene
+# does not bind a slurped name as a local either: 1.10 makes it a global of the
+# module, which every call on every thread then writes, or refuses it where the
+# module imports the name; 1.11 refuses it; 1.12 writes a global that has the
+# name. A name assigned alone is a local. So `_julia_hygiene` and `compile` first
+# slurp into a local of its own, which the name then takes. A generator's or a
+# function argument's slurp stays: Julia lowers those sources itself.
+_slurps(lhs) = Meta.isexpr(lhs, :tuple) && _any_of(t -> Meta.isexpr(t, :..., 1) || _slurps(t), lhs.args)
+_slurping_binding(ex) = Meta.isexpr(ex, :(=), 2) && _slurps(ex.args[1])
+_has_slurping(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (_slurping_binding(ex) || any(_has_slurping, ex.args))
+
+# The statements of `lhs = value` for a slurping `lhs` and the name `value`. From
+# the first target that slurps, each takes its value from a local, in order: a
+# later target may read an earlier one, as in `(r..., v[length(r)]) = x`.
+function _slurping_statements(lhs, value::Symbol)
+    targets, locals, later = Any[], Any[], Any[]
+    for t in lhs.args
+        slurped = Meta.isexpr(t, :..., 1)
+        if isempty(later) && !slurped && !_slurps(t)
+            push!(targets, t)
+            continue
+        end
+        slot = gensym(:slurped)
+        push!(locals, Expr(:local, slot))
+        push!(targets, slurped ? Expr(:..., slot) : slot)
+        target = slurped ? t.args[1] : t
+        _slurps(target) ? append!(later, _slurping_statements(target, slot)) :
+            push!(later, Expr(:(=), target, slot))
+    end
+    Any[locals; Expr(:(=), Expr(:tuple, targets...), value); later]
+end
+# The names that a loop, a `let` or `local` declares for `lhs`: Julia declares
+# no slurped name. Such a name is the enclosing scope's where that has one. A
+# name of underscores holds no value.
+function _slurping_declared!(names, lhs)
+    if lhs isa Symbol
+        _all_of(c -> c === '_', String(lhs)) || push!(names, lhs)
+    elseif Meta.isexpr(lhs, :(::), 2)
+        _slurping_declared!(names, lhs.args[1])
+    elseif Meta.isexpr(lhs, :tuple)
+        for t in lhs.args
+            _slurping_declared!(names, t)
+        end
+    end
+    names
+end
+function _slurping_declaration(lhs, value::Symbol)
+    names = _slurping_declared!(Any[], lhs)
+    statements = _slurping_statements(lhs, value)
+    isempty(names) ? statements : Any[Expr(:local, names...); statements]
+end
+
+function _split_slurping(ex)
+    _has_slurping(ex) || return ex
+    head = ex.head
+    if _slurping_binding(ex)
+        value = gensym(:slurping)
+        return Expr(:block, Expr(:(=), value, _split_slurping(ex.args[2])),
+                    _slurping_statements(ex.args[1], value)..., value)
+    elseif head === :local
+        length(ex.args) == 1 ||
+            return Expr(:block, Any[_split_slurping(Expr(:local, a)) for a in ex.args]...)
+        _slurping_binding(ex.args[1]) || return Expr(:local, _split_slurping_value(ex.args[1]))
+        lhs, x = ex.args[1].args
+        value = gensym(:slurping)
+        return Expr(:block, Expr(:(=), value, _split_slurping(x)), _slurping_declaration(lhs, value)..., value)
+    elseif head === :let && length(ex.args) == 2
+        body = _split_slurping(ex.args[2])
+        bindings = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
+        _any_of(_slurping_binding, bindings) ||
+            return Expr(:let, Expr(:block, Any[_split_slurping_value(b) for b in bindings]...), body)
+        # Later bindings and the body see the names: one nested `let` for each
+        # binding, its slurp the first statements of the next.
+        for b in reverse(bindings)
+            b isa LineNumberNode && continue
+            if _slurping_binding(b)
+                value = gensym(:slurping)
+                body = Expr(:let, Expr(:(=), value, _split_slurping(b.args[2])),
+                            Expr(:block, _slurping_declaration(b.args[1], value)..., body))
+            else
+                body = Expr(:let, _split_slurping_value(b), Expr(:block, body))
+            end
+        end
+        return body
+    elseif head === :for && length(ex.args) == 2
+        specs = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
+        out, reads = Any[], Any[]
+        for (i, spec) in enumerate(specs)
+            if !_slurping_binding(spec)
+                push!(out, _split_slurping_value(spec))
+                continue
+            end
+            entry = gensym(:entry)
+            push!(out, Expr(:(=), entry, _split_slurping(spec.args[2])))
+            statements = _slurping_declaration(spec.args[1], entry)
+            if i == length(specs)
+                append!(reads, statements)
+                continue
+            end
+            # Once per entry, before the later ranges, which may read the names:
+            # a loop of one pass whose range slurps. `break` still ends them all.
+            # That loop binds the declared names, so each pass of a later one
+            # starts with their values, as in Julia.
+            names = _slurping_declared!(Any[], spec.args[1])
+            push!(out, Expr(:(=), isempty(names) ? gensym(:once) : Expr(:tuple, names...),
+                Expr(:block, statements..., Expr(:tuple, isempty(names) ? nothing : Expr(:tuple, names...)))))
+        end
+        return Expr(:for, Meta.isexpr(ex.args[1], :block) ? Expr(:block, out...) : only(out),
+                    Expr(:block, reads..., _split_slurping(ex.args[2])))
+    elseif head in (:generator, :filter)
+        return Expr(head, _split_slurping(ex.args[1]), Any[_split_slurping_value(a) for a in ex.args[2:end]]...)
+    elseif head === :global && length(ex.args) == 1 && _slurping_binding(ex.args[1])
+        names = _slurping_declared!(Any[], ex.args[1].args[1])
+        assignment = _split_slurping(ex.args[1])
+        return isempty(names) ? assignment : Expr(:block, Expr(:global, names...), assignment)
+    elseif head in (:global, :const)
+        return Expr(head, Any[_split_slurping_value(a) for a in ex.args]...)
+    end
+    Expr(head, Any[_split_slurping(a) for a in ex.args]...)
+end
+# A binding whose target stays: only its value is rewritten.
+_split_slurping_value(b) = Meta.isexpr(b, :(=), 2) ?
+    Expr(:(=), b.args[1], _split_slurping(b.args[2])) : _split_slurping(b)
+
 # Julia's own hygiene for `ex` in `mod`: locals renamed and free names
 # qualified in `mod`.
 _julia_hygiene(mod::Module, ex) =
     macroexpand(mod, Expr(Symbol("hygienic-scope"),
-                          _qualify_outer_reads(mod, _split_property_destructuring(ex)), mod))
+                          _split_slurping(_qualify_outer_reads(mod, _split_property_destructuring(ex))), mod))
 
 function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module)
     retained = ccall(:jl_generating_output, Cint, ()) == 0 && !_has_macrocall(source)

@@ -31,6 +31,10 @@ are recorded in the git history only.
   results. An input or result of the C++ function still has at most two axes.
 - A kernel that stores into the array a call gives and uses the result, as in
   `(zeros(n) .= x) .+ 1`, runs natively. It threw an `UndefVarError` before.
+- A slurped name in a kernel, such as `rest` in `a, rest... = x`, is a local
+  variable of the kernel. Before, it was a global variable of a module: calls on
+  several threads shared it, and a name such as `values`, which Julia exports,
+  could not be assigned.
 - In the exception runtime of `cpp_source`, a Boolean read from a matrix the
   kernel owns (`old = A[i, j]`) keeps its value when that entry is written later.
 - In `cpp_source`, `A[:, j] .= sum(A)` computes the number once, before it stores
