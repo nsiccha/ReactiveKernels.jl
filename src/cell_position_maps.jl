@@ -66,6 +66,11 @@ struct _CellPositionMap
     # Whether every source must share one axis length (`eachindex(x, y...)`),
     # throwing `DimensionMismatch` on mismatch instead of `zip`'s minimum.
     equal_sources::Bool
+    _CellPositionMap(sources, checks, matrices, extents, equal_sources) =
+        new(_field(Vector{Int}, sources), _field(Vector{Tuple{Int,Symbol}}, checks),
+            _field(Vector{Int}, matrices),
+            _field(Vector{Tuple{Symbol,Vararg{Int}}}, extents),
+            _field(Bool, equal_sources))
 end
 _CellPositionMap(sources, checks, matrices, extents) =
     _CellPositionMap(sources, checks, matrices, extents, false)

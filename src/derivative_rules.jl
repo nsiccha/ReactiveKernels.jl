@@ -218,8 +218,8 @@ function scalar_derivative_rule(spec::KernelSpec; primal::Symbol,
     generator = :scalar_derivative_rule
     primal_spec, primal_ops = _derivative_cut_lowering(spec, name, inputs, primal;
                                                        generator)
-    cuts = ntuple(2^N - 1) do mask
-        selected = Tuple(partials[i] for i in 1:N if (mask >> (i - 1)) & 1 == 1)
+    cuts = _ntuple(2^N - 1) do mask
+        selected = _tuple(partials[i] for i in 1:N if (mask >> (i - 1)) & 1 == 1)
         _derivative_cut_lowering(spec, name, inputs, (primal, selected...); generator)
     end
     cut_specs = map(cut -> cut[1], cuts)
@@ -773,8 +773,8 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
             "a reverse branch needs both `covector::Symbol` and `cotangents::NamedTuple`")
         _symbol_in(covector, haves) || fail("covector port :$(covector) is not a HAVE port; HAVE ports are $(haves)")
     end
-    direction_names = has_forward ? Tuple(d for d in values(directions) if d !== nothing) : ()
-    inputs = Tuple(h for h in haves if !any(d -> d === h, direction_names) && h !== covector)
+    direction_names = has_forward ? _tuple(d for d in values(directions) if d !== nothing) : ()
+    inputs = _tuple(h for h in haves if !_any_of(d -> d === h, direction_names) && h !== covector)
     isempty(inputs) && fail("no input port remains once directions and the covector are removed from $(haves)")
     N = length(inputs)
     if has_forward
@@ -796,7 +796,7 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
             _symbol_in(cotangent, wants) || fail("cotangent port :$(cotangent) (for :$(input)) is not a WANT port; WANT ports are $(wants)")
             cotangent === primal && fail("cotangent port :$(cotangent) (for :$(input)) is the primal port")
         end
-        cotangent_names = Tuple(c for c in values(cotangents) if c !== nothing)
+        cotangent_names = _tuple(c for c in values(cotangents) if c !== nothing)
         length(Set{Symbol}(cotangent_names)) == length(cotangent_names) || fail("cotangent ports must be distinct; got $(cotangent_names)")
     end
     if has_forward && has_reverse
@@ -811,9 +811,9 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     forward_spec, forward_ops = has_forward ?
         cut((inputs..., direction_names...), (primal, tangent)) : (nothing, nothing)
     reverse = if has_reverse
-        ntuple(2^N - 1) do mask
+        _ntuple(2^N - 1) do mask
             mask & ~differentiable == 0 || return nothing
-            active = Tuple(cotangents[i] for i in 1:N if (mask >> (i - 1)) & 1 == 1)
+            active = _tuple(cotangents[i] for i in 1:N if (mask >> (i - 1)) & 1 == 1)
             want = length(active) == 1 ? active[1] : active
             cut_spec, ops, structure = cut((inputs..., covector), want)
             used = _cut_referenced_names(cut_spec)
@@ -827,9 +827,9 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     reverse_specs = reverse === nothing ? nothing : map(r -> r === nothing ? nothing : first(r), reverse)
     reverse_ops = reverse === nothing ? nothing : map(r -> r === nothing ? nothing : r[2], reverse)
     staged = if has_reverse
-        ntuple(2^N - 1) do mask
+        _ntuple(2^N - 1) do mask
             mask & ~differentiable == 0 || return nothing
-            active = Tuple(cotangents[i] for i in 1:N if (mask >> (i - 1)) & 1 == 1)
+            active = _tuple(cotangents[i] for i in 1:N if (mask >> (i - 1)) & 1 == 1)
             joint = _derivative_joint_stages(spec, name, inputs, primal, covector,
                                               active; generator)
             joint === nothing || return joint
@@ -837,7 +837,7 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
             # cannot run in the augmented forward stage. Keep the existing
             # independently executable staging for that graph.
             frontier = _reverse_frontier(reverse[mask][3], covector, inputs)
-            extra = Tuple(n for n in frontier if !(n in inputs) && n !== primal)
+            extra = _tuple(n for n in frontier if !(n in inputs) && n !== primal)
             stage_want = isempty(extra) ? primal : (primal, extra...)
             stage_spec, stage_ops = cut(inputs, stage_want)
             want = length(active) == 1 ? active[1] : active
