@@ -1052,8 +1052,14 @@ Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospec
         end
         hit === nothing || return something(hit)
     end
+    # `Base.promote_op(f, argtypes...)` without the instance of it Julia would
+    # compile for every operation type asked about: its own two steps.
     T = try
-        Base.promote_op(f, argtypes...)
+        bottom = false
+        for index in 1:nfields(argtypes)
+            bottom |= getfield(argtypes, index) === Union{}
+        end
+        bottom ? Union{} : Base._return_type(f, Core.apply_type(Tuple, argtypes...))
     catch
         Any
     end

@@ -8931,7 +8931,12 @@ function _lowering_cell_rewrites(p::Plan, exemplar_types; folds::Bool, pushdowns
     p, nothing
 end
 
-function _lower_with_ops_collecting(p::Plan;
+# The optional tables are declared and not specialized on: Julia otherwise
+# compiles this whole lowering once for every combination of tables a caller
+# gives or leaves out (five versions for one bound model). The mark is in the
+# signature, where it also holds for a keyword argument; `@nospecialize` in the
+# body does not. The declared types keep each table's uses inferred.
+Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                          inline_embedded::Bool = true,
                          native_passes::Bool = true,
                          declare::Bool = inline_embedded && _owns_array_regions(p),
@@ -8939,16 +8944,17 @@ function _lower_with_ops_collecting(p::Plan;
                          pushdowns::Bool = isempty(recycle),
                          outline::Bool = pushdowns,
                          plate_element_types::Bool = false,
-                         type_hints = nothing, exemplar_types = nothing,
-                         value_ids = nothing,
+                         @nospecialize(type_hints::Union{Nothing,Vector{Pair{ValueId,Symbol}}} = nothing),
+                         @nospecialize(exemplar_types::Union{Nothing,Vector{Any}} = nothing),
+                         @nospecialize(value_ids::Union{Nothing,Dict{Symbol,ValueId}} = nothing),
                          footprint::Bool = false,
-                         footprint_selection = nothing,
+                         @nospecialize(footprint_selection = nothing),
                          footprint_per_output::Bool = false,
                          partition_plan::Bool = false,
                          inline_sources::Bool = _inline_sources_enabled(),
                          shares::Vector{Pair{Int,Symbol}} = Pair{Int,Symbol}[],
-                         cell_have_types = nothing,
-                         contract_have_types = nothing,
+                         @nospecialize(cell_have_types::Union{Nothing,Dict{ValueId,Any}} = nothing),
+                         @nospecialize(contract_have_types::Union{Nothing,Dict{ValueId,Any}} = nothing),
                          plate_programs::Bool = false)
     # The footprint variant (`partition_footprint`, plate_partition.jl): the
     # body records every read of a HAVE port and returns them instead of the
