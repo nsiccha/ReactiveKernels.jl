@@ -235,8 +235,11 @@ function _in_place_block(x::_Sharing, block::Block, path::Site)
         else
             push!(out, with_blocks(s, (_in_place_block(x, b, [site; k]) for (k, b) in enumerate(blocks(s)))...))
         end
-        _updates_in_place(x, s) || _fresh(x, s) || for n in writes(s)
-            (n in x.in_place || n in get(x.copied, site, ())) && push!(out, Copy(n, n))
+        # Names are looked up as Symbols: an untyped lookup in a set of Symbols
+        # is compiled again once a package compares its own type with `Symbol`.
+        _updates_in_place(x, s) || _fresh(x, s) || for written in writes(s)
+            n = written::Symbol
+            (n in x.in_place || haskey(x.copied, site) && n in x.copied[site]) && push!(out, Copy(n, n))
         end
     end
     out

@@ -573,7 +573,7 @@ function _runtime_kernel_object(parts, mod, bindings)
     (; spec_expr, endpoints, methods) =
         _kernel_object_parts(inputs, _kernel_source_functions(signature, mod), block, mod)
     for method in methods
-        method.name === :inv || method.name in endpoints.method_names ||
+        method.name === :inv || _symbol_in(method.name, endpoints.method_names::Tuple{Vararg{Symbol}}) ||
             throw(ArgumentError("kernel_from_expr requires a pure endpoint for :$(method.name)"))
     end
     (_has_macrocall(spec_expr) || _has_macrocall(endpoints.body)) && _runtime_macro_error()

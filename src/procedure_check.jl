@@ -215,6 +215,7 @@ function Procedure(name::Symbol; inputs, outputs, output_names = outputs, body, 
     assigned = Set{Symbol}()
     input_names = Symbol[]
     for (n, T) in inputs
+        n isa Symbol || _refuse(c, "an input is named by a `Symbol`, not by `", n, "`")
         n in input_names && _refuse(c, "the input `", n, "` is named twice")
         T isa Type && isconcretetype(T) || _refuse(c, "the input `", n, "` needs a concrete type, not ", T)
         haskey(declared, n) && declared[n] !== T && _refuse(c, "the input `", n, "` is ", T,

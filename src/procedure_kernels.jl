@@ -34,6 +34,8 @@ KernelCallee(@nospecialize(spec::KernelSpec); bound::NamedTuple = NamedTuple(), 
              name::Union{Symbol,Nothing} = nothing, prepared = nothing,
              results::Union{Nothing,Tuple{Vararg{Type}}} = nothing) =
     _kernel_callee(spec, bound, have, want, name, prepared, results)
+_same_ports(ports, names::Vector{Symbol}) =
+    length(ports) == length(names) && _all_of(k -> ports[k] === names[k], eachindex(names))
 _port_list(@nospecialize(ports)) = ports isa Union{Symbol,Value} ? Any[ports] : collect(Any, ports)
 function _kernel_callee(@nospecialize(spec::KernelSpec), @nospecialize(bound::NamedTuple), @nospecialize(have),
                         @nospecialize(want), name::Union{Symbol,Nothing}, @nospecialize(prepared), @nospecialize(results))
@@ -42,7 +44,7 @@ function _kernel_callee(@nospecialize(spec::KernelSpec), @nospecialize(bound::Na
     ports = append!(have === nothing ? filter(!in(data), all_have) : _port_list(have), data)
     wanted = want === nothing ? all_want : _port_list(want)
     # A kernel that is this cut already is not cut again.
-    view = ports == all_have && wanted == all_want ? spec : _extract(_without_signature(spec), ports, wanted)
+    view = _same_ports(ports, all_have) && _same_ports(wanted, all_want) ? spec : _extract(_without_signature(spec), ports, wanted)
     ports, wanted = getfield(view, :have_names), getfield(view, :want_names)
     isempty(wanted) && throw(Procedures.ProcedureError("a kernel callee needs at least one WANT name"))
     free = filter(!in(data), ports)
