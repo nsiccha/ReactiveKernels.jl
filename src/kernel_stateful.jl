@@ -819,6 +819,10 @@ function _kernel_endpoint_local_renames(m::_KernelMethod, st::_KernelEndpointBui
     renames
 end
 
+# The converted result of `inv(f, z)::T`, before it becomes `f`'s argument. No
+# local of `f` can have this name.
+_kernel_endpoint_inverse_result(name::Symbol) = Symbol("inv(", name, ")")
+
 function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildState,
                                      inverse)
     statements, result = _kernel_endpoint_body_parts(m.body, m.name)
@@ -860,6 +864,15 @@ function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildS
         inv_lifted = Any[]
         inv_result = _kernel_endpoint_lift!(st, inv_result, inv_lifted)
         append!(block, inv_lifted)
+        # `f`'s argument checks a value and converts none, so a declared return
+        # type of the inverse is a typed local that becomes the argument
+        # (`_kernel_alias_argument!`).
+        inverse_type = _kernel_endpoint_return_type(inverse_arg.signature)
+        if inverse_type != GlobalRef(Core, :Any)
+            converted = _kernel_endpoint_inverse_result(m.name)
+            push!(block, Expr(:(=), Expr(:(::), converted, inverse_type), inv_result))
+            inv_result = converted
+        end
         push!(block, Expr(:(=), Expr(:(::), input_name, input_type), inv_result))
     end
     push!(block, Expr(:return, m.name))
@@ -957,9 +970,18 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
         # so again, `_kernel_assignment_identity` keeps the two one value.
         endpoint_returns[name] == GlobalRef(Core, :Any) ||
             push!(authored_declarations, (name, endpoint_returns[name]))
+        converted_argument = nothing
+        if haskey(inverses, name)
+            inverse_type = _kernel_endpoint_return_type(inverses[name].signature)
+            if inverse_type != GlobalRef(Core, :Any)
+                converted = _kernel_endpoint_inverse_result(name)
+                push!(authored_declarations, (converted, inverse_type))
+                converted_argument = first(state.inverse_targets[name]) => converted
+            end
+        end
         endpoint_exprs[name] = _kernel_expand(
             body, signature, nothing, mod; nested_specs = copy(state.nested_specs),
-            authored_declarations)
+            authored_declarations, converted_argument)
     end
 
     builder_body = Any[state.binding_prelude...]

@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.271
+
+- **Breaking:** the declared return type of an inverse converts its result, as
+  that of any other method does since 0.2.270. With
+  `inv(reduced, z::Float64)::Float32 = z * factor`, `inv(reduced, z)` is a
+  `Float32`; the type was ignored before. A value that does not fit throws an
+  `InexactError`. Drop the return type of an inverse that relied on it being
+  ignored.
+
 ## 0.2.270
 
 - **Breaking:** the declared return type of a method in a kernel converts its
