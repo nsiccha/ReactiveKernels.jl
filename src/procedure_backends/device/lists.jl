@@ -8,11 +8,11 @@
 One vector of an [`ArrayList`](@ref): `dims` entries of `whole` after the first
 `before`. It is read where it stands. `copy` gives an array of its own.
 """
-struct Row{T,X<:Union{ArenaArray{T,1},SharedArray{T,1}},A<:Arena} <: AbstractVector{T}
+struct Row{T,N,X<:Union{ArenaArray{T,N},SharedArray{T,N}},A<:Arena} <: AbstractArray{T,N}
     arena::A
     whole::X
     before::Int
-    dims::Tuple{Int}
+    dims::NTuple{N,Int}
 end
 Base.size(r::Row) = r.dims
 Base.IndexStyle(::Type{<:Row}) = IndexLinear()
@@ -22,7 +22,7 @@ Base.@propagate_inbounds function Base.getindex(r::Row{T}, i::Int) where {T}
     _read(r, i)
 end
 # As in Julia, what is written to a vector of a list is in the list.
-Base.@propagate_inbounds function Base.setindex!(r::Row{T,<:ArenaArray}, value, i::Int) where {T}
+Base.@propagate_inbounds function Base.setindex!(r::Row{T,1,<:ArenaArray}, value, i::Int) where {T}
     @boundscheck 1 <= i <= length(r) || (fail!(r.arena, OUT_OF_RANGE); return r)
     _write!(r.whole, value, r.before + i)
     r
@@ -31,7 +31,8 @@ end
 @inline Base.similar(r::Row, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(r.arena, T, dims)
 @inline unstored(r::Row) = _row(unstored(r.whole), r.before, length(r))
 
-@inline _row(x::Union{ArenaArray,SharedArray}, before::Int, n::Int) = Row(x.arena, x, before, (n,))
+@inline _row(x::X, before::Int, n::Int) where {T,X<:Union{ArenaArray{T,1},SharedArray{T,1}}} =
+    Row{T,1,X,typeof(x.arena)}(x.arena, x, before, (n,))
 @inline _row(x::Unstored{T}, before::Int, n::Int) where {T} = Unstored{T}(x.arena, (n,), Part(x, before))
 
 """
@@ -56,8 +57,8 @@ end
 end
 Base.size(l::ArrayList) = l.dims
 Base.IndexStyle(::Type{<:ArrayList}) = IndexLinear()
-_entry_type(::Type{<:AbstractVector{T}}) where {T} = T
-_entry_type(::ArrayList{V}) where {V} = eltype(V)
+@inline _arena(l::ArrayList) = l.arena
+@inline _entry_type(::ArrayList{V}) where {V} = eltype(V)
 # How many entries the vectors before the `k`-th one have together, and up to it.
 @inline _end_of(l::ArrayList, k::Int) = (g = l.before + k; g == 0 ? 0 : _read(l.ends, g))
 @inline _read(l::ArrayList, k::Int) = (from = _end_of(l, k - 1); _row(l.entries, from, _end_of(l, k) - from))
@@ -93,9 +94,70 @@ end
 @inline _vector_of(l::ArrayList, k::Int) = _read(l, k)
 @inline _vector_of(l::AbstractVector, k::Int) = @inbounds l[k]
 @inline Base.copy(l::ArrayList) = _stored_list(l.arena, _entry_type(l), l)
+# A list and a vector of one that are the slot's own, for a name that holds either.
+@inline owned(r::Row) = copy(r)
+@inline owned(l::ArrayList) = l.entries isa ArenaArray ? l : copy(l)
+@inline read_slice(l::ArrayList, k::Int, ::Val{1}) = l[k]
+# One that is written before it is read.
+@inline no_entries(arena::Arena, ::Type{Vector{T}}, ::Val{1}) where {T<:Number} =
+    ArrayList(no_entries(arena, T, Val(1)), no_entries(arena, Int, Val(1)), 0, 0)
 
-# What a list of vectors in ordinary memory is as an input.
+# In the order of the list, as over the numbers of an array.
+@inline Base.mapreduce(f, op, l::ArrayList; init = nothing) = _reduce(f, op, l, init)
+@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, l::ArrayList{V}, ::Nothing) where {V} =
+    _fold(f, op, l, _neutral(op, Base.promote_op(f, V)), 1)
+@inline function _reduce(f, op, l::ArrayList, ::Nothing)
+    length(l) == 0 && fail!(l.arena, EMPTY)
+    _fold(f, op, l, f(l[1]), 2)
+end
+
+# `reduce(vcat, list)`: a new vector. Like Julia it has no answer for an empty list.
+@inline function Base.reduce(::typeof(vcat), l::ArrayList; init = nothing)
+    init === nothing || return _joined(l.arena, promote_type(eltype(init), _entry_type(l)), (init, _all_entries(l)))
+    length(l) == 0 && fail!(l.arena, EMPTY)
+    copy(_all_entries(l))
+end
+# The same where nobody writes to the result: the entries stand in it already.
+@inline joined(f, op, x) = f(op, x)
+@inline joined(::typeof(reduce), ::typeof(vcat), l::ArrayList) = (length(l) == 0 && fail!(l.arena, EMPTY); _in_place(l.entries, l))
+# A list in the arena has no other list beside it in its arrays.
+@inline _in_place(entries::ArenaArray, l) = entries
+@inline _in_place(entries, l) = _all_entries(l)
+
+# --- lists as inputs --------------------------------------------------------------------
+
+# Vectors of numbers in ordinary memory.
 const HeapLists{T} = AbstractVector{<:AbstractVector{T}}
+
+"""
+    FlatLists(lists)
+
+Vectors of different lengths as two vectors, `entries` and `ends`, which a device
+can hold. [`Shared`](@ref) makes it of a `Vector{Vector{T}}`.
+"""
+struct FlatLists{T,E<:AbstractVector{T},P<:AbstractVector{Int}} <: AbstractVector{AbstractVector{T}}
+    entries::E
+    ends::P
+end
+FlatLists(lists::HeapLists{T}) where {T<:Number} = FlatLists(reduce(vcat, lists; init = T[]), cumsum(Int[length(x) for x in lists]))
+Base.size(l::FlatLists) = size(l.ends)
+Base.getindex(l::FlatLists, k::Int) = view(l.entries, (k == 1 ? 0 : l.ends[k-1])+1:l.ends[k])
+
+"""
+    SlotLists(lists)
+
+As an input of [`launch!`](@ref): `lists[slot]` is the list of vectors of one slot.
+The vectors of all slots stand one after the other, and `slots` says how many
+those up to each slot have together.
+"""
+struct SlotLists{T,L<:FlatLists{T},P<:AbstractVector{Int}} <: AbstractVector{AbstractVector{AbstractVector{T}}}
+    lists::L
+    slots::P
+end
+SlotLists(lists::AbstractVector{<:HeapLists{T}}) where {T<:Number} =
+    SlotLists(FlatLists(reduce(vcat, lists; init = Vector{T}[])), cumsum(Int[length(x) for x in lists]))
+Base.size(l::SlotLists) = size(l.slots)
+Base.getindex(l::SlotLists, slot::Int) = [l.lists[k] for k in (slot == 1 ? 0 : l.slots[slot-1])+1:l.slots[slot]]
 
 # --- a list from a comprehension -------------------------------------------------------
 
