@@ -89,6 +89,6 @@ Elementwise expressions over the parameters and the data are computed where they
 
 ## Gradients between the kernels
 
-A gradient can also be made for all items at once, by a function that takes and fills arrays: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. Of the arrays, only the positions and the gradients leave the items' storage. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside.
+A gradient can also be made for all items at once, by a function that takes and fills arrays: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. Of the arrays, only the positions and the gradients leave the items' storage. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside. For 40,000 chains with 10 parameters and a simple density on an RTX 5060 Ti, an HMC transition of up to 20 steps took 4 ms this way.
 
 The [reference page](procedures-api.md) lists every function.
