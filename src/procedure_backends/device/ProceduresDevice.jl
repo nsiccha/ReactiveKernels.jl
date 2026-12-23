@@ -253,12 +253,16 @@ end
 # The failure is then what the slot reports.
 @inline function _run_caught!(f::F, callees, arena, results, inputs) where {F}
     try
-        _run_slot!(f, callees, arena, results, inputs)
+        _run_apart!(f, callees, arena, results, inputs)
     catch
         status(arena) == 0 && rethrow()
         status(arena)
     end
 end
+# A function of its own: Julia keeps what lives across a `try` in memory, which
+# would slow every step of a method inlined there.
+@noinline _run_apart!(f::F, callees::C, arena, results::R, inputs::I) where {F,C,R,I} =
+    _run_slot!(f, callees, arena, results, inputs)
 # `run_slot!` with that rule.
 @inline function _run_slot_caught!(f::F, callees, buffers::B, shadows::B, slot::Int, slots, results, inputs) where {F,N,B<:NTuple{N,Any}}
     own = Ref(ntuple(_ -> 0, Val(2 * (N + 1))))
