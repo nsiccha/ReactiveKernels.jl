@@ -953,6 +953,13 @@ struct _CellForm
     reduction::Any
     # An ordinary helper's recovered element program, emitted at these rows.
     rowmap::Any
+    _CellForm(kind, roles, gather_index, leaves, operand, indices, parts, vias, literal,
+              tails, reduction, rowmap) =
+        new(_field(Symbol, kind), _field(Vector{Symbol}, roles),
+            _field(Vector{Int}, gather_index), _field(Vector{Int}, leaves),
+            _field(Int, operand), _field(Vector{Vector{Int}}, indices),
+            _field(Vector{Any}, parts), _field(Vector{Vector{Int}}, vias), literal,
+            _field(Vector{Any}, tails), reduction, rowmap)
 end
 _CellForm(kind, roles, gather_index, leaves, operand, indices, parts, vias,
           literal, tails, reduction) =
@@ -998,7 +1005,7 @@ end
 # The form of a call of a function with a row method, its arguments as
 # `_cell_row_method` describes them; `nothing` when they do not fit.
 function _cell_row_method_form(r::Recipe, f, arguments)
-    method = _cell_row_method(f)
+    method = _runtime_call(_cell_row_method, f)
     method === nothing && return nothing
     at = GlobalRef(parentmodule(method.at), nameof(method.at))
     isdefined(at.mod, at.name) && getglobal(at.mod, at.name) === method.at || return nothing
@@ -1163,7 +1170,7 @@ function _cell_form(r::Recipe; outlined::Bool = false)
     checked === nothing || return checked
     if Meta.isexpr(native, :call) && !_native_callee_shadowed(native.args[1], params)
         callee = _cell_binding(native.args[1], mod)
-        if _cell_row_method(callee) !== nothing
+        if _runtime_call(_cell_row_method, callee) !== nothing
             slots = Dict{Symbol,Int}(name => j for (j, name) in enumerate(params))
             return _cell_row_method_form(r, callee, Any[
                 a isa Symbol && haskey(slots, a) ? _CellInputLiteral(slots[a]) : a
@@ -1648,7 +1655,7 @@ function _cell_checked_form(r::Recipe, native, params, mod)
     Meta.isexpr(native, :call) && !_native_callee_shadowed(native.args[1], params) ||
         return nothing
     f = _cell_binding(native.args[1], mod)
-    k = _footprint_checked_alias(f)
+    k = _runtime_call(_footprint_checked_alias, f)::Int
     k > 0 || return nothing
     validator = _checked_alias_validator(f)
     validator === nothing && return nothing
@@ -2130,7 +2137,7 @@ function _cell_capture_reads!(reads, ex, captured, mod; tails = nothing,
     ex.head in _CELL_PLAIN_HEADS || return false
     read = ex.head === :ref && length(ex.args) >= 2 ? ex.args :
         ex.head === :call && length(ex.args) == 3 && ex.args[1] isa GlobalRef &&
-            _cell_gather_call(_cell_binding(ex.args[1], mod)) ? ex.args[2:3] : nothing
+            _runtime_call(_cell_gather_call, _cell_binding(ex.args[1], mod))::Bool ? ex.args[2:3] : nothing
     if read !== nothing && read[1] isa Symbol && _symbol_in(read[1], captured)
         index = read[2]
         name(x) = x isa Symbol && !_symbol_in(x, captured)
@@ -2161,7 +2168,8 @@ _cell_gather_call(@nospecialize(f)) = false
 # Whether a call `f(A, I)` of the callee `f` reads `A` as the linear gather
 # `A[I]` (`_cell_form`).
 _cell_readonly_gather_callee(@nospecialize(f)) =
-    f === _readonly_gather || f === Base.view || _cell_gather_call(f)
+    f === _readonly_gather || f === Base.view ||
+    _runtime_call(_cell_gather_call, f)::Bool
 
 # Retained branches may request both arms' capture rows only when those
 # requests cannot introduce an inactive invalid access. Prove their indices
@@ -2331,7 +2339,7 @@ function _cell_bound_capture_check(p::Plan, producers, static_type, known, outli
         shared = via == 0 ? nothing : bound(r.inputs[1 + via])
         via == 0 || shared !== nothing &&
             _cell_positions_type(typeof(something(shared))) || return false
-        all(indices) do qs
+        _all_of(indices) do qs
             if via != 0
                 source = something(shared)
                 checkbounds(Bool, source, qs) || return false
@@ -2475,7 +2483,7 @@ function _cell_input_views(p::Plan; types = nothing)
                     _cell_field_projection(type_of(only(r.inputs)))
             end
         end
-        if _cell_lazy_view(r.op) || projection
+        if _runtime_call(_cell_lazy_view, r.op)::Bool || projection
             union!(views, (cid(v) for v in r.outputs))
             union!(storage, (cid(v) for v in r.outputs))
         end
@@ -2731,7 +2739,7 @@ function _cell_named_operand(parent::Expr, child)
     parent.head === :call && !isempty(parent.args) || return false
     # A row method's source names its function: its arguments are read by name.
     parent.args[1] isa GlobalRef &&
-        _cell_row_method(_cell_binding(parent.args[1], nothing)) !== nothing && return true
+        _runtime_call(_cell_row_method, _cell_binding(parent.args[1], nothing)) !== nothing && return true
     name = _kernel_split_callee_name(parent.args[1])
     # Undotted `+`, `-`, `/` and `\` read their operands by name too: Base's
     # array arithmetic (`_cell_arithmetic_form`), as in `-((t ./ theta) .^ omega)`.
@@ -2850,7 +2858,7 @@ function _cell_expand_selected(p::Plan, blocked, types)
         !(get(types, canon_id(p.graph, only(r.outputs).id), Any) <: Number) &&
         length(_plate_atomic(r.op.plate)) < length(r.op.plate.kernel.plan.have) &&
         !isempty(r.op.plate.kernel.plan.recipes) &&
-        all(q -> !q.effectful, r.op.plate.kernel.plan.recipes))
+        _all_of(q -> !q.effectful, r.op.plate.kernel.plan.recipes))
     isempty(selected) && return p
     old = p.graph
     g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
@@ -4175,14 +4183,14 @@ function _cell_scalar_eligible(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cel
     # An authored plate at one row runs its one cell and keeps that cell's
     # value (`_lower_authored_plate_native!(…; cell)`): its batched arguments
     # are read at the row as numbers or one-row arrays.
-    r.op isa _AuthoredPlateOp && return all(enumerate(f.roles)) do (j, role)
+    r.op isa _AuthoredPlateOp && return _all_of(enumerate(f.roles)) do (j, role)
         role === :leaf || return true
         get(d.types, canon_id(d.graph, r.inputs[j].id), Any) <: Union{Number,AbstractVector}
     end
     f.rowmap === nothing || return false
     type_of(j) = get(d.types, canon_id(d.graph, r.inputs[j].id), Any)
     # A `vcat` of numbers and vectors: its row is one of its operands' entries.
-    f.kind === :vcat && return all(f.parts) do part
+    f.kind === :vcat && return _all_of(f.parts) do part
         part isa _CellInputLiteral || return part isa Number
         type_of(part.input) <: Union{Number,AbstractVector}
     end
@@ -4207,7 +4215,7 @@ function _cell_scalar_eligible(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cel
             type_of(only(f.indices[j])) <: AbstractVector{<:Integer} || return false
             role === :linear_gather && !(type_of(j) <: AbstractVector) && return false
             f.tails[j] === nothing ||
-                all(part -> !_any_of(t -> t isa Colon, last(part)), f.tails[j]) || return false
+                _all_of(part -> !_any_of(t -> t isa Colon, last(part)), f.tails[j]) || return false
         elseif !(role in (:whole, :scalar))
             return false
         end
@@ -4519,12 +4527,12 @@ function _cell_lazy_rows_expr(e::_CellEmitter, icid::ValueId, rows;
     # the pushed values' only).
     ids = producers_of(d.graph, icid)
     r = length(ids) == 1 ? d.graph.recipes[only(ids)] : nothing
-    r !== nothing && _cell_lazy_view(r.op) || return nothing
+    r !== nothing && _runtime_call(_cell_lazy_view, r.op)::Bool || return nothing
     inputs = _input_list(v -> e.names[canon_id(d.graph, v.id)], r.inputs)
     _cell_lazy_rows(r.op, inputs, rows, bind, name -> name in e.constant)
 end
 _cell_lazy_source(d::_CellPushdowns, icid::ValueId) = (ids = producers_of(d.graph, icid);
-    length(ids) == 1 && _cell_lazy_view(d.graph.recipes[only(ids)].op))
+    length(ids) == 1 && _runtime_call(_cell_lazy_view, d.graph.recipes[only(ids)].op)::Bool)
 
 # A partition's batched lane that views a vector at a range (`view(u, lo:hi)`,
 # RKPPL's packed parameter block; bounds literal or read whole) is read at the

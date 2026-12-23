@@ -243,7 +243,7 @@ Base.@nospecializeinfer function _ad_split_profile(ast::Expr, statements::Vector
         end
     end
     locals = Dict{Symbol,Vector{Any}}()
-    for (name, T) in zip(inferred.slotnames, inferred.slottypes)
+    for (name, T) in _zip(inferred.slotnames, inferred.slottypes)
         push!(get!(Vector{Any}, locals, get(original, name, name)), T)
     end
     (; code, locals)

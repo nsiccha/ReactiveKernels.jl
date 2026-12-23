@@ -188,7 +188,7 @@ function _scope_walk!(check::_ScopeCheck, fn::_ScopeFunction, flow::_ScopeFlow,
     elseif head === :generator
         _scope_generator!(check, fn, flow, env, ex)
     elseif head === :let
-        all(b -> Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol, _scope_let_bindings(ex)) ||
+        _all_of(b -> Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol, _scope_let_bindings(ex)) ||
             return _scope_problem!(check, "it has a `let` that does more than bind names to values")
         _scope_let!(check, fn, flow, env, _scope_let_bindings(ex), 1, ex.args[2])
     elseif head === :local

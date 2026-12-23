@@ -169,7 +169,7 @@ function _pr_flatten!(stmts::Vector{Any}, ex, ctx::_PRCtx)
         lhs = ex.args[1] isa Symbol ? ex.args[1] : ex.args[1].args[1]
         rhs = _pr_flatten!(stmts, ex.args[2], ctx)
         push!(stmts, _PRAlias(lhs, rhs))
-        rhs isa Symbol && haskey(ctx.values, rhs) && (ctx.values[lhs] = ctx.values[rhs])
+        rhs isa Symbol && haskey(ctx.values, rhs) && (ctx.values[lhs::Symbol] = ctx.values[rhs])
         return lhs
     elseif Meta.isexpr(ex, :let, 2)
         # `let a = x, b = y; body end`: the bindings are aliases (the inline
@@ -478,7 +478,7 @@ end
 function _pr_activity!(active::Set{Symbol}, stmts)
     for s in stmts
         if s isa _PRAlias
-            s.rhs isa Symbol && s.rhs in active && push!(active, s.lhs)
+            _symbol_in(s.rhs, active) && push!(active, s.lhs)
         elseif s isa _PRCall
             # `_rw_float` computes a stable form's float type.
             (s.f in _PR_NONDIFF || s.f === _rw_float) && continue
@@ -486,8 +486,8 @@ function _pr_activity!(active::Set{Symbol}, stmts)
         elseif s isa _PRBranch
             _pr_activity!(active, s.then_stmts)
             _pr_activity!(active, s.else_stmts)
-            (s.then_result isa Symbol && s.then_result in active ||
-             s.else_result isa Symbol && s.else_result in active) && push!(active, s.lhs)
+            (_symbol_in(s.then_result, active) ||
+             _symbol_in(s.else_result, active)) && push!(active, s.lhs)
         end
     end
     active
@@ -543,15 +543,15 @@ end
 function _pr_touched!(found::Set{Symbol}, stmts, active)
     for s in stmts
         if s isa _PRAlias
-            s.rhs isa Symbol && s.rhs in active && push!(found, s.rhs)
+            _symbol_in(s.rhs, active) && push!(found, s.rhs::Symbol)
         elseif s isa _PRCall
             for a in s.args
                 a isa Symbol && a in active && push!(found, a)
             end
         elseif s isa _PRBranch
             _pr_touched!(found, s.then_stmts, active); _pr_touched!(found, s.else_stmts, active)
-            s.then_result isa Symbol && s.then_result in active && push!(found, s.then_result)
-            s.else_result isa Symbol && s.else_result in active && push!(found, s.else_result)
+            _symbol_in(s.then_result, active) && push!(found, s.then_result::Symbol)
+            _symbol_in(s.else_result, active) && push!(found, s.else_result::Symbol)
         end
     end
     found
@@ -693,7 +693,7 @@ function _pr_reverse_exprs!(out, stmts, active::Set{Symbol}, defined::Set{Symbol
     for s in Iterators.reverse(stmts)
         if s isa _PRAlias
             s.lhs in active && _pr_bar(s.lhs) in defined || continue
-            s.rhs isa Symbol && s.rhs in active || continue
+            _symbol_in(s.rhs, active) || continue
             _pr_accumulate!(out, defined, s.rhs, _pr_bar(s.lhs); touched)
         elseif s isa _PRCall
             s.lhs in active && _pr_bar(s.lhs) in defined || continue
@@ -823,7 +823,7 @@ end
 # Each branch exports its value, and each local in the scalar sweep has one
 # primal and adjoint. Keep let bindings distinct, preserve conversions, and
 # require a definition on the path where the local is read.
-function _pr_source_body(ex, bound, types, mod; binding = false)
+function _pr_source_body(ex, bound::Dict{Symbol}, types::Dict{Symbol}, mod; binding = false)
     ex isa Symbol && return get(() -> _pr_fail("unbound scalar source local `$ex`"), bound, ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert, :meta, :inbounds, :loopinfo) && return ex
@@ -890,12 +890,12 @@ Base.@nospecializeinfer function _pr_expression_cut(ex, mod, args, flags, @nospe
     names = Symbol[_pr_param_name(p) for p in params]
     body = _pr_tail_value(ex.args[2])
     _inline_contains_return(body) && return nothing
-    body = _pr_source_body(body, Dict(n => n for n in names), Dict{Symbol,Any}(), mod)
+    body = _pr_source_body(body, Dict{Symbol,Symbol}(n => n for n in names), Dict{Symbol,Any}(), mod)
     values = Dict{Symbol,Any}(n => v for (n,(v,_)) in zip(names, known))
     inputs = names[length(known)+1:end][collect(flags)]
     seed = gensym(:seed)
     sweep = _pr_scalar_reverse(body, inputs, mod; seed, values, prefix = gensym(:source))
-    result = Expr(:tuple, sweep.result, (get(sweep.bars, n, 0.0) for n in inputs)...)
+    result = Expr(:tuple, sweep.result, (_symbol_get(sweep.bars, n, 0.0) for n in inputs)...)
     code = Expr(:block, :($seed = 1.0), sweep.forward..., sweep.reverse..., result)
     actuals = Any[(ref for (_, ref) in known)..., args...]
     bindings = map(params, names, actuals) do p, name, value
@@ -1212,11 +1212,11 @@ function _pr_read_counts(body, prepared, mod, values)
             end
             return mergewith!(+, counts, arms)
         end
-        if Meta.isexpr(ex, :call) && length(ex.args) >= 2 && ex.args[2] isa Symbol &&
-                haskey(prepared, ex.args[2])
+        if Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
+                _symbol_haskey(prepared, ex.args[2])
             f = _pr_call_function(ex.args[1], mod, values)
             if f === Base.Broadcast._broadcast_getindex || f === _plate_read
-                p = prepared[ex.args[2]]
+                p = prepared[ex.args[2]::Symbol]
                 counts[p] = get(counts, p, 0) + 1
             end
         end
@@ -1244,9 +1244,9 @@ function _pr_prepared_operands(body, params = Symbol[])
         if Meta.isexpr(rhs, :call, 3) && _pr_is_ref(rhs.args[1], Base.Broadcast, :preprocess) &&
                 rhs.args[3] isa Symbol
             a = rhs.args[3]
-            if haskey(broadcastables, a)
-                prepared[lhs] = broadcastables[a]
-            elseif a in params
+            if _symbol_haskey(broadcastables, a)
+                prepared[lhs] = broadcastables[a::Symbol]
+            elseif _symbol_in(a, params)
                 # The body already made the operand broadcastable and passes it in.
                 prepared[lhs] = a
             end
@@ -1265,8 +1265,8 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
     reads = IdDict{Expr,Nothing}()
     function read(ex, indices)
         ex isa Expr && !(ex.head in (:quote, :for, :while)) || return
-        if Meta.isexpr(ex, :call, 3) && ex.args[2] isa Symbol && ex.args[3] in indices
-            operand = ex.args[2]
+        if Meta.isexpr(ex, :call, 3) && ex.args[2] isa Symbol && _symbol_in(ex.args[3], indices)
+            operand = ex.args[2]::Symbol
             f = _pr_call_function(ex.args[1], mod, values)
             if f === _plate_read && haskey(operands, operand)
                 prepared[operand] = operands[operand]
@@ -1297,7 +1297,7 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
         statements = Any[s for s in cell.args if !(s isa LineNumberNode)]
         isempty(statements) && return
         if Meta.isexpr(node, :for, 2)
-            linear in _program_bound!(Set{Symbol}(), cell) && return
+            _symbol_in(linear, _program_bound!(Set{Symbol}(), cell)) && return
             foreach(stmt -> read(stmt, (linear,)), statements)
             return
         end
@@ -1307,7 +1307,7 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
         Meta.isexpr(rhs, :call, 2) && rhs.args[2] === linear &&
             _pr_call_function(rhs.args[1], mod, values) === Base.CartesianIndex || return
         rebound = _program_bound!(Set{Symbol}(), Expr(:block, statements[2:end]...))
-        (index in rebound || linear in rebound) && return
+        (_symbol_in(index, rebound) || _symbol_in(linear, rebound)) && return
         foreach(stmt -> read(stmt, (index, linear)), statements[2:end])
     end
     visit(body)
@@ -1315,10 +1315,10 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
         node isa Expr && node.head !== :quote || return
         if Meta.isexpr(node, :call, 3) && !haskey(reads, node)
             f = _pr_call_function(node.args[1], mod, values)
-            if f === _plate_read && get(operands, node.args[2], nothing) in active_params
+            if f === _plate_read && _symbol_in(_symbol_get(operands, node.args[2], nothing), active_params)
                 _pr_fail("a direct plate read does not use its cell index")
             elseif f === Base.Broadcast._broadcast_getindex &&
-                    get(prepared, node.args[2], nothing) in active_params
+                    _symbol_in(_symbol_get(prepared, node.args[2], nothing), active_params)
                 _pr_fail("a prepared plate read does not use its cell index")
             end
         end
@@ -1330,12 +1330,12 @@ end
 
 _pr_is_read(s, st) = s isa _PRCall &&
     s.f in (Base.Broadcast._broadcast_getindex, _plate_read) &&
-    s.args[1] isa Symbol && haskey(st.prepared, s.args[1])
+    _symbol_haskey(st.prepared, s.args[1])
 
 # Reads of active batched operands are active.
 function _pr_mark_reads!(active, stmts, st)
     for s in stmts
-        if _pr_is_read(s, st) && st.prepared[s.args[1]] in st.active
+        if _pr_is_read(s, st) && st.prepared[s.args[1]::Symbol] in st.active
             push!(active, s.lhs)
         elseif s isa _PRBranch
             _pr_mark_reads!(active, s.then_stmts, st); _pr_mark_reads!(active, s.else_stmts, st)
@@ -1384,14 +1384,14 @@ end
 function _pr_fold(stmts, known::Dict{Symbol,Bool})
     out = Any[]
     for s in stmts
-        if s isa _PRAlias && s.rhs isa Symbol && haskey(known, s.rhs)
-            known[s.lhs] = known[s.rhs]
-            push!(out, _PRAlias(s.lhs, known[s.rhs]))
+        if s isa _PRAlias && _symbol_haskey(known, s.rhs)
+            known[s.lhs] = known[s.rhs::Symbol]
+            push!(out, _PRAlias(s.lhs, known[s.rhs::Symbol]))
         elseif s isa _PRAlias && s.rhs isa Bool
             known[s.lhs] = s.rhs
             push!(out, s)
-        elseif s isa _PRBranch && s.cond isa Symbol && haskey(known, s.cond)
-            taken = known[s.cond]
+        elseif s isa _PRBranch && _symbol_haskey(known, s.cond)
+            taken = known[s.cond::Symbol]
             arm = _pr_fold(taken ? s.then_stmts : s.else_stmts, known)
             append!(out, arm)
             res = taken ? s.then_result : s.else_result
@@ -1566,7 +1566,7 @@ function _pr_contribute!(out, fc::_PRFactored, adj, mutable, a::Symbol, terms, t
     if a in fc.shared
         push!(fc.st.touched, a)
         for t in terms
-            key = (a, _pr_coef_key(t.num, t.inv))
+            key = _untyped((a, _pr_coef_key(t.num, t.inv)))
             if t.var === nothing && toplevel
                 _, _, n = get(fc.counts, key, (a, t, 0))
                 fc.counts[key] = (a, t, n + 1)
@@ -1675,7 +1675,7 @@ function _pr_factored_quotient!(out, fc, terms, partial, toplevel, q)
     _PRTerm(negative ? -1.0 : 1.0, Any[], _pr_bind!(out, fc, value))
 end
 
-function _pr_quotient_contribution!(out, fc, adj, mutable, a, terms, p, toplevel, q)
+function _pr_quotient_contribution!(out, fc, adj, mutable, a::Symbol, terms, p, toplevel, q)
     if !(a in fc.shared)
         scaled = _pr_factored_quotient!(out, fc, terms, p, toplevel, q)
         _pr_contribute!(out, fc, adj, mutable, a, [scaled], toplevel)
@@ -1711,7 +1711,7 @@ function _pr_factored_sweep!(out, fc::_PRFactored, stmts, adj, mutable, toplevel
     st = fc.st; active = fc.active
     for s in Iterators.reverse(stmts)
         if s isa _PRAlias
-            s.rhs isa Symbol && s.rhs in active || continue
+            _symbol_in(s.rhs, active) || continue
             terms = _pr_adjoint_terms!(out, fc, adj, mutable, s.lhs)
             terms === nothing && continue
             _pr_contribute!(out, fc, adj, mutable, s.rhs, terms, toplevel)
@@ -1765,10 +1765,10 @@ function _pr_factored_sweep!(out, fc::_PRFactored, stmts, adj, mutable, toplevel
                 # A shared value's partial that is a gathered read: its sum over
                 # the cells can run per group, through the read's own scatter
                 # (see the read below), so it waits for the read.
-                if toplevel && a in fc.shared && length(vars) == 1 && vars[1] isa Symbol &&
-                        haskey(fc.readof, vars[1]) &&
+                if toplevel && _symbol_in(a, fc.shared) && length(vars) == 1 &&
+                        _symbol_haskey(fc.readof, vars[1]) &&
                         all(t -> t.var === nothing || t.var isa Symbol, terms)
-                    r = fc.readof[vars[1]]
+                    r = fc.readof[vars[1]::Symbol]
                     for t in terms
                         push!(get!(fc.deferred, r, Any[]),
                               (a, t.num * num, vcat(t.inv, inv), t.var, vars[1]))
@@ -1820,19 +1820,19 @@ function _pr_single_reads(stmts, st::_PRProgramState, active)
     counts = Dict{Symbol,Int}()
     function count!(ss)
         for s in ss
-            _pr_is_read(s, st) && (counts[s.args[1]] = get(counts, s.args[1], 0) + 1)
+            _pr_is_read(s, st) && (counts[s.args[1]::Symbol] = _symbol_get(counts, s.args[1], 0) + 1)
             s isa _PRBranch && (count!(s.then_stmts); count!(s.else_stmts))
         end
     end
     count!(stmts)
     readof = Dict{Symbol,Symbol}()
     for s in stmts
-        if _pr_is_read(s, st) && counts[s.args[1]] == 1 && st.prepared[s.args[1]] in active &&
-                haskey(st.shadow, st.prepared[s.args[1]]) &&
-                get(st.reads, st.prepared[s.args[1]], 0) == 1
+        if _pr_is_read(s, st) && counts[s.args[1]::Symbol] == 1 && st.prepared[s.args[1]::Symbol] in active &&
+                haskey(st.shadow, st.prepared[s.args[1]::Symbol]) &&
+                get(st.reads, st.prepared[s.args[1]::Symbol], 0) == 1
             readof[s.lhs] = s.lhs
-        elseif s isa _PRAlias && s.rhs isa Symbol && haskey(readof, s.rhs)
-            readof[s.lhs] = readof[s.rhs]
+        elseif s isa _PRAlias && _symbol_haskey(readof, s.rhs)
+            readof[s.lhs] = readof[s.rhs::Symbol]
         end
     end
     readof
@@ -1847,7 +1847,7 @@ end
 # per group instead of one per cell.
 function _pr_read_reverse!(out, fc::_PRFactored, adj, mutable, s, terms, toplevel)
     st = fc.st
-    shadow = st.shadow[st.prepared[s.args[1]]]
+    shadow = st.shadow[st.prepared[s.args[1]::Symbol]]
     prepared = s.args[1]
     deferred = toplevel ? pop!(fc.deferred, s.lhs, Any[]) : Any[]
     terms = terms === nothing ? _PRTerm[] : terms
@@ -1879,7 +1879,7 @@ function _pr_read_reverse!(out, fc::_PRFactored, adj, mutable, s, terms, topleve
         Expr(:block, plain...)))
     post = Any[]
     for (a, num, inv, _, _) in deferred
-        push!(fc.st.touched, a)
+        push!(fc.st.touched, a::Symbol)
         push!(post, :($(_pr_bar(a)) = $(_pr_bar(a)) + $(GlobalRef(@__MODULE__, :_pr_scaled))(
             $(_pr_coef!(fc, num, inv)),
             $(GlobalRef(@__MODULE__, :_pr_gather_dot))($prepared, $shadow))))
@@ -2068,7 +2068,7 @@ end
 function _pr_vector_stmts(stmts, cuts, st::_PRProgramState, types::Set{Symbol})
     for s in stmts
         if s isa _PRAlias
-            s.rhs isa Symbol && s.rhs in types && push!(types, s.lhs)
+            _symbol_in(s.rhs, types) && push!(types, s.lhs)
             continue
         end
         if s isa _PRBranch
@@ -2086,7 +2086,7 @@ function _pr_vector_stmts(stmts, cuts, st::_PRProgramState, types::Set{Symbol})
                 return "a cell differentiates `$(s.fref)` through a rule without a vector form"
         elseif s.f === _rw_float
             push!(types, s.lhs)
-        elseif s.f === convert && length(s.args) == 2 && s.args[1] in types
+        elseif s.f === convert && length(s.args) == 2 && _symbol_in(s.args[1], types)
             continue
         elseif !(s.f === _pr_direct_read || _pr_vector_call(Expr(:call, s.fref, s.args...), s.f, st))
             return "a cell calls `$(s.fref)`, which keeps a loop scalar"
@@ -2215,7 +2215,7 @@ _pr_static_test(c, st::_PRProgramState) =
     Meta.isexpr(c, :&&, 2) ? all(t -> _pr_static_test(t, st), c.args) :
     Meta.isexpr(c, :call, 2) && _pr_vector_callee(c.args[1], st) === (!) ? _pr_static_test(c.args[2], st) :
     Meta.isexpr(c, :call, 3) && _pr_vector_callee(c.args[1], st) === isa &&
-        (c.args[2] === _PR_WANT_VALUE || c.args[2] in Base.values(st.shadow))
+        (c.args[2] === _PR_WANT_VALUE || _any_of(p -> p === c.args[2], Base.values(st.shadow)))
 
 # The reverse expressions `exprs` of the SIMD copy with every store of an
 # operand's cotangent at the cell's own index `linear` a row store
@@ -2268,7 +2268,7 @@ function _pr_direct_reads(stmts, st::_PRProgramState, found::Vector{Symbol} = Sy
     out = Any[]
     for s in stmts
         if _pr_is_read(s, st)
-            s.args[1] in found || push!(found, s.args[1])
+            _symbol_in(s.args[1], found) || push!(found, s.args[1]::Symbol)
             push!(out, _PRCall(s.lhs, _pr_direct_read, GlobalRef(@__MODULE__, :_pr_direct_read),
                                s.args))
         elseif s isa _PRBranch
@@ -2398,8 +2398,8 @@ function _pr_normal_sums(stmts, reverse, normal, sums, fast = nothing)
     updates = Dict{Symbol,Int}()
     function count_updates(node)
         node isa Expr || return
-        if Meta.isexpr(node, :(=), 2) && node.args[1] isa Symbol && node.args[1] in sums
-            updates[node.args[1]] = get(updates, node.args[1], 0) + 1
+        if Meta.isexpr(node, :(=), 2) && _symbol_in(node.args[1], sums)
+            updates[node.args[1]::Symbol] = _symbol_get(updates, node.args[1], 0) + 1
         end
         foreach(count_updates, node.args)
     end
@@ -2412,12 +2412,12 @@ function _pr_normal_sums(stmts, reverse, normal, sums, fast = nothing)
         for stmt in node.args[2].args
             Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || continue
             lhs, rhs = stmt.args
-            if lhs in sums
-                get(updates, lhs, 0) == 1 && Meta.isexpr(rhs, :call, 3) && rhs.args[1] === :+ &&
+            if _symbol_in(lhs, sums)
+                _symbol_get(updates, lhs, 0) == 1 && Meta.isexpr(rhs, :call, 3) && rhs.args[1] === :+ &&
                     rhs.args[2] === lhs || continue
                 get!(found, _pr_summand_key(rhs.args[3], defs, bound, normal, fast), lhs)
             else
-                bound[lhs] = rhs
+                bound[lhs::Symbol] = rhs
             end
         end
     end
@@ -2565,7 +2565,7 @@ function _pr_span_loop(linear, cells, value, shadow, operands, cellbody, prepare
         # The direct-operand check proved each active read uses its cell's
         # index. Inactive operands may also be read at other indices.
         if Meta.isexpr(node, :call, 3) && _pr_is_ref(node.args[1], @__MODULE__, :_plate_read) &&
-                get(prepared, node.args[2], nothing) === value
+                _symbol_get(prepared, node.args[2], nothing) === value
             return :(parent($value)[$address])
         elseif Meta.isexpr(node, :call, 4) && _pr_is_ref(node.args[1], @__MODULE__, :_pr_shadow_add!) &&
                 node.args[2] === shadow && node.args[3] === linear
@@ -2885,17 +2885,17 @@ function _pr_checked_reads(stmts, st, linear, written)
     constant_reads = Symbol[]
     for s in stmts
         if s isa _PRAlias
-            s.rhs in indices && push!(indices, s.lhs)
+            _symbol_in(s.rhs, indices) && push!(indices, s.lhs)
         elseif _pr_is_read(s, st)
-            s.args[2] in indices || return nothing
-            operand = s.args[1]
+            _symbol_in(s.args[2], indices) || return nothing
+            operand = s.args[1]::Symbol
             if st.prepared[operand] === written
             elseif st.prepared[operand] in st.bound
                 operand in constant_reads || push!(constant_reads, operand)
             else
                 push!(reads, s.lhs)
             end
-        elseif s isa _PRCall && s.f === Base.CartesianIndex && s.args == [linear]
+        elseif s isa _PRCall && s.f === Base.CartesianIndex && length(s.args) == 1 && s.args[1] === linear
             push!(indices, s.lhs)
         elseif !(s isa _PRCall && (s.f in (+, -, *, /, _native_mul, abs, abs2) ||
                 (s.f === (^) && length(s.args) == 2 && s.args[2] isa Int && s.args[2] >= 0)))
@@ -2908,11 +2908,11 @@ end
 # The checked sweep measures the exponents of its own reads, beside those of
 # `range` (the scalars and the gather's storage, measured above the loop), and
 # repeats itself in the separate-exponent form if they do not fit.
-function _pr_checked_loop(ordinary, exceptional, visible, reads, check, shadow,
+function _pr_checked_loop(ordinary, exceptional, visible::Set{Symbol}, reads, check, shadow,
                           coefficients, value_pre, normal, range, targets)
     low, high = gensym(:low_exponent), gensym(:high_exponent)
     inspected = _index_run_replace(ordinary) do node
-        if Meta.isexpr(node, :(=), 2) && node.args[1] in reads
+        if Meta.isexpr(node, :(=), 2) && _symbol_in(node.args[1], reads)
             lhs = node.args[1]
             return Expr(:block, node,
                 :($low = min($low, $(GlobalRef(@__MODULE__, :_pr_low_exponent))($lhs))),
@@ -2944,7 +2944,7 @@ function _pr_quotient_loop(body, visible)
     writes = _pr_assignments!(Pair{Symbol,Any}[], body)
     carried = sort!(collect(intersect(Set(first.(writes)), visible)))
     for name in carried
-        name in inputs || push!(inputs, name)
+        _symbol_in(name, inputs) || push!(inputs, name::Symbol)
     end
     length(inputs) <= _PLATE_CALL_MAX_ARGUMENTS || return body
     program = _PlateProgram(Expr(:function, Expr(:tuple, inputs...),
@@ -3030,7 +3030,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
     isempty(body) && _pr_fail("empty cell")
     body, first_cell = _pr_first_cell_schedule(body)
     last_stmt = body[end]
-    Meta.isexpr(last_stmt, :(=), 2) && last_stmt.args[1] in st.totals ||
+    Meta.isexpr(last_stmt, :(=), 2) && _symbol_in(last_stmt.args[1], st.totals) ||
         _pr_fail("cell loop does not end by accumulating the total")
     total = last_stmt.args[1]
     acc = last_stmt.args[2]
@@ -3059,7 +3059,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
     # Symbols the cell binds (at any depth), and its top-level aliases.
     cellvars = _pr_bound!(Set{Symbol}(), stmts)
     # The loop index varies by cell, and so does everything computed from it.
-    push!(cellvars, linear)
+    push!(cellvars, linear::Symbol)
     aliases = Dict{Symbol,Any}(s.lhs => s.rhs for s in stmts if s isa _PRAlias)
     invariant = _pr_invariant_statements(stmts, st, cellvars)
     # Shared conditions: invariant branch conditions, deduplicated by their
@@ -3093,13 +3093,13 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         folded = _pr_fold(Any[s isa _PRCall && haskey(known, s.lhs) ? _PRAlias(s.lhs, known[s.lhs]) : s
                               for s in stmts], known)
         inv2 = _pr_invariant_statements(folded, st, cellvars)
-        hoisted = Any[s for s in folded if (s isa _PRAlias || s isa _PRCall) && s.lhs in inv2]
-        inloop = Any[s for s in folded if !((s isa _PRAlias || s isa _PRCall) && s.lhs in inv2)]
+        hoisted = Any[s for s in folded if (s isa _PRAlias || s isa _PRCall) && _symbol_in(s.lhs, inv2)]
+        inloop = Any[s for s in folded if !((s isa _PRAlias || s isa _PRCall) && _symbol_in(s.lhs, inv2))]
         # The shared work computed at the first cell stays there in the
         # forward; the rest of the shared work runs above the loop.
         late_now = _pr_first_cell_names(folded, inv2, late)
-        early = Any[s for s in hoisted if !(s.lhs in late_now)]
-        first_work = Any[s for s in hoisted if s.lhs in late_now]
+        early = Any[s for s in hoisted if !_symbol_in(s.lhs, late_now)]
+        first_work = Any[s for s in hoisted if _symbol_in(s.lhs, late_now)]
         active = copy(st.active)
         for _ in 1:2
             _pr_mark_reads!(active, folded, st)
@@ -3111,7 +3111,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         # A hoisted invariant is a shared value of the loop: its adjoint
         # accumulates across cells from its in-loop uses, and its own reverse
         # runs once, after the loop.
-        hoisted_active = Symbol[s.lhs for s in hoisted if s.lhs in active]
+        hoisted_active = Symbol[s.lhs for s in hoisted if _symbol_in(s.lhs, active)]
         init = Any[:($(_pr_bar(h)) = 0.0) for h in hoisted_active]
         defined = Set{Symbol}(_pr_bar(s) for s in st.outer if !(s in st.totals))
         union!(defined, (_pr_bar(h) for h in hoisted_active))
@@ -3132,7 +3132,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         fast_divisions = Dict{Symbol,Expr}()
         for s in inloop
             if s isa _PRAlias
-                s.rhs isa Symbol && haskey(q.fast, s.rhs) && (q.fast[s.lhs] = q.fast[s.rhs])
+                _symbol_haskey(q.fast, s.rhs) && (q.fast[s.lhs] = q.fast[s.rhs::Symbol])
                 continue
             end
             s isa _PRCall && s.f === Base.:/ && length(s.args) == 2 || continue
@@ -3145,12 +3145,12 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 push!(coefficients, :($r = $(q.normal) ? inv($d) : 0.0))
                 r
             end
-            fast_divisions[s.lhs] = :($x * $r)
-            q.fast[s.lhs] = (x, d)
+            fast_divisions[s.lhs::Symbol] = :($x * $r)
+            q.fast[s.lhs::Symbol] = (x, d)
         end
         flush = Any[]
         partial_sums = Set{Symbol}()
-        if result isa Symbol && result in active
+        if _symbol_in(result, active)
             shared = Set{Symbol}(s for s in st.outer if !(s in st.totals))
             union!(shared, hoisted_active)
             fc = _PRFactored(st, cellvars, inv2, shared, active, linear, ncells,
@@ -3187,8 +3187,8 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         # The first-cell work and its cuts are bound in the loop and read after it.
         first_names = Symbol[]
         for s in first_work
-            push!(first_names, s.lhs)
-            haskey(cuts, s.lhs) && push!(first_names, first(cuts[s.lhs]))
+            push!(first_names, s.lhs::Symbol)
+            _symbol_haskey(cuts, s.lhs) && push!(first_names, first(cuts[s.lhs::Symbol]))
         end
         early_forward = _pr_forward_exprs(early, cuts)
         forward_pre = Any[early_forward..., (Expr(:local, name) for name in first_names)...]
@@ -3309,8 +3309,8 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 _index_run_replace(body) do node
                     if Meta.isexpr(node, :if, 3) && node.args[1] === q.normal
                         return specialize(node.args[arm], arm)
-                    elseif arm == 2 && Meta.isexpr(node, :(=), 2) && haskey(fast_divisions, node.args[1])
-                        return Expr(:(=), node.args[1], fast_divisions[node.args[1]])
+                    elseif arm == 2 && Meta.isexpr(node, :(=), 2) && _symbol_haskey(fast_divisions, node.args[1])
+                        return Expr(:(=), node.args[1], fast_divisions[node.args[1]::Symbol])
                     end
                     node
                 end
@@ -3363,9 +3363,9 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 # sweep reads, all of it bound before the call: the first-cell
                 # work, bound in the loop, keeps the loops inline.
                 if !indexed && isempty(late_now)
-                    visible = union(st.outer, keys(st.prepared), Base.values(st.prepared),
+                    visible = union!(copy(st.outer), keys(st.prepared), Base.values(st.prepared),
                                     Base.values(st.shadow), keys(st.values), scalars,
-                                    (cells, ncells, _PR_WANT_VALUE, total, _pr_bar(total)))
+                                    (cells, ncells, _PR_WANT_VALUE, total::Symbol, _pr_bar(total)))
                     for init_block in (forward_pre, coefficients, value_pre, init)
                         writes = _pr_assignments!(Pair{Symbol,Any}[], Expr(:block, init_block...))
                         union!(visible, first.(writes))
@@ -3507,7 +3507,7 @@ function _pr_program_block(stmts, st::_PRProgramState, indexed_cells; group_inde
             emit = Expr(:if, :(!($_PR_WANT_VALUE isa Val{false})), Expr(:block, group.finish...))
             push!(fwd, Expr(:for, s.args[1], Expr(:block, reset..., inner..., emit)))
         elseif loop !== nothing
-            fused = _pr_fused_loop(loop..., st, loop[2] in indexed_cells)
+            fused = _pr_fused_loop(loop..., st, _symbol_in(loop[2], indexed_cells))
             # A group may have no cells. Even a newly hoisted scalar partial
             # must only run when the original cell has an iteration.
             push!(fwd, group_index === nothing ? fused :
@@ -3555,7 +3555,7 @@ function _pr_program_block(stmts, st::_PRProgramState, indexed_cells; group_inde
                 if lhs === st.output
                     # `output = _plate_finish_total(marker, total, sum)`: the
                     # total's adjoint is the seed, set before the body.
-                    _pr_finished_total(rhs) in st.totals ||
+                    _symbol_in(_pr_finished_total(rhs), st.totals) ||
                         _pr_fail("unsupported program result `$rhs`")
                     continue
                 end
@@ -3596,7 +3596,7 @@ function _pr_outer_reverse(record, st, group_index = nothing)
                 _pr_is_read(call, st) || return nothing
                 prepared, index = call.args
                 index === group_index || _pr_fail("group operand read at another index")
-                shadow = st.shadow[st.prepared[prepared]]
+                shadow = st.shadow[st.prepared[prepared::Symbol]]
                 cot = :($(GlobalRef(@__MODULE__, :_pr_read_cotangent))($shadow, $(call.lhs), $(_pr_bar(call.lhs))))
                 :($(GlobalRef(@__MODULE__, :_pr_shadow_add!))($shadow, $index, $cot))
             end
@@ -3711,7 +3711,7 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
     for (lhs, rhs) in assignments
         lhs === output || continue
         total = _pr_finished_total(rhs)
-        total in totals && push!(terminal_totals, total)
+        _symbol_in(total, totals) && push!(terminal_totals, total::Symbol)
     end
     isempty(terminal_totals) && _pr_fail("the program's result is not its plate total")
     # A factored reduction also has a partial total whose adjoint is scaled
@@ -3727,9 +3727,9 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
                                      broadcastables, mod, values, groups)
     sources, group_shadows, scatters, projections = _pr_group_shadows!(
         cell_reads, groups, params, active, prepared, mod, values, declared)
-    batched = Symbol[p for p in params if p in active_params &&
-                     (p in Base.values(prepared) || p in sources)]
-    scalar = Symbol[p for p in params if p in active_params && !(p in batched)]
+    batched = Symbol[p for p in params if _symbol_in(p, active_params) &&
+                     (p::Symbol in Base.values(prepared) || p::Symbol in sources)]
+    scalar = Symbol[p for p in params if _symbol_in(p, active_params) && !(p::Symbol in batched)]
     # A marker returns an operand alias, not detached metadata. Permit it
     # only when its result is read exclusively by derivative-inert queries.
     # Keep the call and its checks in the program; a numerical read, another
@@ -3756,7 +3756,7 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
     seed = gensym(:ybar)
     shadow = Dict{Symbol,Symbol}(p => Symbol(p, :_shadow) for p in batched)
     for assignment in keys(group_shadows)
-        p = assignment.args[1]
+        p = assignment.args[1]::Symbol
         shadow[p] = Symbol(p, :_shadow)
     end
     # An active operand the program computes itself, such as an inner array of
@@ -4220,6 +4220,16 @@ _pr_unprobed(::Type{Union{}}, ::Type{A}) where {A} = A
 _pr_unprobed(::Type{C}, ::Type{A}) where {C<:Tuple,A<:Tuple} =
     Tuple{(P === C ? Tuple{collect(Any, C.parameters)[1:end-1]...} : P for P in A.parameters)...}
 
+# The probe runs once and only its recorded types are read, so its program is
+# compiled at a lower optimization level: the level of the module that holds
+# the compiled code, which is this one because the program is inlined into it.
+# Native code of a kernel with many plates costs less than half as much here
+# (48 plates: 3.5 s instead of 8.6 s). The prepared program is compiled as usual.
+module _PRProbe
+Base.Experimental.@compiler_options optimize=1
+@noinline run(f::F, args::Vararg{Any,N}) where {F,N} = Base.@inline f(args...)
+end
+
 function _pr_prepared_call(build, allowed, check_visits, ast = nothing)
     _plate_reverse_enabled() || return build(), nothing
     schedules = check_visits && _has_all_arm_plates(ast) ? Vector{DataType}[] : nothing
@@ -4231,7 +4241,8 @@ function _pr_prepared_call(build, allowed, check_visits, ast = nothing)
         call, point, contexts = candidate
         fill!(selected, Union{})
         try
-            Base.invokelatest(call, point, map(DifferentiationInterface.unwrap, contexts)...)
+            Base.invokelatest(_PRProbe.run, call, point,
+                              map(DifferentiationInterface.unwrap, contexts)...)
         catch err
             err isa InterruptException && rethrow()
             @warn "The native plate-rule check threw at the exemplar. Preparing the plates inline." exception = err
@@ -4659,7 +4670,7 @@ function _pr_constant_names(body)
         Meta.isexpr(rhs, :ref, 2) && rhs.args[1] === _CONSTANTS_ARG && rhs.args[2] isa Integer)
     for (lhs, rhs) in pairs
         writes[lhs] == 1 && _index_run_call(rhs, GlobalRef(Base, :broadcastable), 1) &&
-            rhs.args[2] isa Symbol && rhs.args[2] in constants && push!(constants, lhs)
+            _symbol_in(rhs.args[2], constants) && push!(constants, lhs)
     end
     constants
 end
@@ -4734,11 +4745,11 @@ function _pr_zero_cotangents(rexpr, names)
     function walk(node)
         node isa Expr && node.head !== :quote || return
         if node.head === :(=) && node.args[1] isa Symbol
-            push!(get!(Vector{Any}, sources, node.args[1]), node.args[2])
+            push!(get!(Vector{Any}, sources, node.args[1]::Symbol), node.args[2])
         elseif node.head === :+= && node.args[1] isa Symbol
-            push!(get!(Vector{Any}, sources, node.args[1]), Expr(:call, :+, node.args[1], node.args[2]))
+            push!(get!(Vector{Any}, sources, node.args[1]::Symbol), Expr(:call, :+, node.args[1], node.args[2]))
         elseif node.head === :(=) || (node.head isa Symbol && endswith(String(node.head), "="))
-            union!(live, targets!(Set{Symbol}(), node.args[1]))
+            union!(live, targets!(Set{Symbol}(), node.args[1])::Set{Symbol})
         end
         foreach(walk, node.args)
     end
@@ -4782,9 +4793,9 @@ function _pr_compile_sum_rule(ast, active_params, values, bound::Vector{Symbol} 
     # The `"vector"` setting takes only a reverse whose sweep is vector code.
     vector isa String && _pr_fail("its sweep is not vector code: $vector")
     params = ast.args[1].args
-    S = Tuple(findfirst(==(p), params) for p in scalar)
-    B = Tuple(findfirst(==(p), params) for p in batched)
-    inert = Tuple(findfirst(==(p), params) for p in _pr_zero_cotangents(rexpr, scalar))
+    S = Tuple(findfirst(q -> q === p, params) for p in scalar)
+    B = Tuple(findfirst(q -> q === p, params) for p in batched)
+    inert = Tuple(findfirst(q -> q === p, params) for p in _pr_zero_cotangents(rexpr, scalar))
     primal = _PlateCall(_compile_as_written(ast))
     rev = _PlateCall(_compile_as_written(rexpr))
     checked = _pr_contains_source_guard(rexpr)
@@ -4806,12 +4817,12 @@ function _pr_rule_for(call::Expr, outer_active::Set{Symbol}, kernel,
     for (p, a) in zip(params, args)
         tv = _pr_table_value(a, kernel)
         if tv !== nothing
-            values[p] = tv[2]
-            constants !== nothing && a.args[1] === _CONSTANTS_ARG && push!(bound, p)
+            values[p::Symbol] = tv[2]
+            constants !== nothing && a.args[1] === _CONSTANTS_ARG && push!(bound, p::Symbol)
         elseif a isa Symbol && a in outer_active
-            push!(active_params, p)
+            push!(active_params, p::Symbol)
         elseif a isa Symbol && constants !== nothing && a in constants
-            push!(bound, p)
+            push!(bound, p::Symbol)
         end
     end
     isempty(active_params) && return nothing, "no active operand", ()
@@ -4820,7 +4831,7 @@ function _pr_rule_for(call::Expr, outer_active::Set{Symbol}, kernel,
         isempty(inert) || _PR_INERT_REFUSAL[] === nothing || _pr_fail(
             "its cells read `$(args[first(inert)])` only where nothing is differentiated, and " *
             _PR_INERT_REFUSAL[])
-        positions = Tuple(i for i in _pr_batched_positions(rule) if args[i] in lazy)
+        positions = Tuple(i for i in _pr_batched_positions(rule) if _symbol_in(args[i], lazy))
         isempty(positions) && return rule, rexpr, inert
         _plate_reverse_setting() === :vector &&
             _pr_fail("its sweep is not vector code: the cells read a lazy cell array by group")
@@ -4831,7 +4842,7 @@ function _pr_rule_for(call::Expr, outer_active::Set{Symbol}, kernel,
         length(args) + 2length(positions) <= _PLATE_CALL_MAX_ARGUMENTS ||
             _pr_fail("the expanded group broadcast exceeds the plate call's operand limit")
         ast, shared = _pr_expand_group_reads(program.ast, positions)
-        expanded, info, _, expanded_inert = _pr_compile_sum_rule(ast, [active_params; shared], values, bound)
+        expanded, info, _, expanded_inert = _pr_compile_sum_rule(ast, Symbol[active_params; shared], values, bound)
         # Either rule may run: an operand reaches them as a constant only
         # where neither adds to its cotangent.
         kept = Set{Symbol}(ast.args[1].args[i] for i in expanded_inert)

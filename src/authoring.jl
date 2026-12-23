@@ -67,7 +67,7 @@ function _kernel_gensym(base)
 end
 
 _kernel_source_fingerprint(source) =
-    lpad(_kernel_source_hash(source, Dict{Symbol,Int}(), UInt(0)) % UInt(10)^12, 12, '0')
+    lpad(_kernel_source_hash(source, Dict{Symbol,Int}(), UInt(0))::UInt % UInt(10)^12, 12, '0')
 
 # What a definition's fingerprint reads: its structure and authored names. A
 # generator's own generated names count by first occurrence and a fresh module
@@ -118,7 +118,9 @@ struct KernelSpec{S}
     call_signature::S
     _revision_identity::_KernelSpecIdentity
     KernelSpec{S}(g, p, order, have, want, signature) where {S} =
-        new(g, p, order, have, want, signature, _KernelSpecIdentity())
+        new(_field(Graph, g), _field(Dict{Symbol,Value}, p), _field(Vector{Symbol}, order),
+            _field(Vector{Symbol}, have), _field(Vector{Symbol}, want), signature,
+            _KernelSpecIdentity())
 end
 KernelSpec(g, p, order, have, want, signature::S) where {S} =
     KernelSpec{S}(g, p, order, have, want, signature)
@@ -670,7 +672,7 @@ Base.@nospecializeinfer function _kernel_inline_call_inputs(ins, source,
     source isa Expr && source.head === :call || return _tuple(ins)
     available = Dict{Symbol,Any}(value.name => value for value in ins)
     args = source.args[2:end]
-    all(arg -> arg isa Symbol && haskey(available, arg), args) || return _tuple(ins)
+    _all_of(arg -> arg isa Symbol && haskey(available, arg), args) || return _tuple(ins)
     _tuple(available[arg] for arg in args)
 end
 
@@ -4873,7 +4875,7 @@ _has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocal
 function _property_targets(lhs)
     Meta.isexpr(lhs, :tuple, 1) && Meta.isexpr(lhs.args[1], :parameters) || return nothing
     targets = lhs.args[1].args
-    !isempty(targets) && all(t -> t isa Symbol || Meta.isexpr(t, :(::), 2) && t.args[1] isa Symbol,
+    !isempty(targets) && _all_of(t -> t isa Symbol || Meta.isexpr(t, :(::), 2) && t.args[1] isa Symbol,
                              targets) || return nothing
     targets
 end
@@ -4931,7 +4933,7 @@ function _split_property_destructuring(ex)
             # `for (; n) in xs, j in 1:n` reads `n` in a later range, before
             # the body: that one stays.
             if _property_binding(spec) &&
-                    !any(s -> _kernel_mentions_any(s, _property_names(spec.args[1])), specs[i+1:end])
+                    !_any_of(s -> _kernel_mentions_any(s, _property_names(spec.args[1])), specs[i+1:end])
                 slot = gensym(:entry)
                 push!(out, Expr(:(=), slot, _split_property_destructuring(spec.args[2])))
                 append!(reads, Any[Expr(:local, r) for r in _property_reads(spec.args[1], slot)])
@@ -5859,7 +5861,7 @@ function _kernel_resolve_binding(mod::Module, callee)
         spec = if _runtime_expansion() === nothing
             Base.invokelatest(_kernel_resolve_graph_constructor, f, callee.args[2:end], mod)
         else
-            _kernel_resolve_graph_constructor(f, callee.args[2:end], mod)
+            _runtime_call(_kernel_resolve_graph_constructor, f, callee.args[2:end], mod)
         end
         spec isa KernelSpec ? spec : nothing
     elseif callee isa Expr && callee.head === :(.) && length(callee.args) == 2 &&

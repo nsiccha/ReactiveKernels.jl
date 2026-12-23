@@ -399,7 +399,7 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         stop = findfirst(==(total), p.recipes)
         # Begin after every input to the guard and bound fit is available.
         required = Set([shared; ids[y]; live; data])
-        lastinput = findlast(q -> any(v -> canon_id(p.graph, v.id) in required, q.outputs), p.recipes)
+        lastinput = findlast(q -> _any_of(v -> canon_id(p.graph, v.id) in required, q.outputs), p.recipes)
         # A common scale already factors out of the authored row reduction.
         # If an exclusive producer must run before the guard, the fit would
         # pay for that location twice. Keep the factored reduction in this case.
@@ -411,8 +411,8 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         # arms. Escape values (e.g. coefficient tuples shared with a prior)
         # remain ordinary outputs. Other summed regions keep their own guard.
         checked = Set(canon_id(p.graph, a.id) for check in p.checks for a in check.args if a isa Value)
-        any(q -> any(v -> canon_id(p.graph,v.id) in checked, q.outputs), selected) && continue
-        any(q -> q.effectful || (q !== plate && q.op isa _AuthoredPlateOp &&
+        _any_of(q -> _any_of(v -> canon_id(p.graph,v.id) in checked, q.outputs), selected) && continue
+        _any_of(q -> q.effectful || (q !== plate && q.op isa _AuthoredPlateOp &&
             _authored_plate_sum_recipe(p, q) !== nothing), selected) && continue
         slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
         scalars = Tuple(slot(l) for (_, l, matrix, index) in loc.terms if l isa ValueId &&
@@ -421,7 +421,7 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         _ls_has_live_product(c.tree) && pushfirst!(product_slots, 1)
         products = Tuple(product_slots)
         factor = _ls_row_factor(isempty(_ls_data_ids(c)),
-            all(t -> t[3] === nothing && t[4] === nothing, loc.terms))
+            _all_of(t -> t[3] === nothing && t[4] === nothing, loc.terms))
         return (; plate, total, selected, response, sigma, law, runtime, data, live, scalars, products,
             factor, S = _ls_structure(loc, data, live), W = _ls_slots(c.tree, data))
     end
@@ -457,6 +457,9 @@ struct _LSPendingStatistics
     # Live values whose rearranged products must be magnitude-checked at region
     # entry (`_ls_product_argument`, bound_statistics.jl).
     guarded::Vector{Value}
+    _LSPendingStatistics(guard, fast, output, factor, guarded) =
+        new(_field(Union{Nothing,Recipe}, guard), _field(Vector{Recipe}, fast),
+            _field(ValueId, output), _field(Int, factor), _field(Vector{Value}, guarded))
 end
 _LSPendingStatistics(guard, fast, output, factor) =
     _LSPendingStatistics(guard, fast, output, factor, Value[])
