@@ -93,6 +93,19 @@ $INPUTS
     int status = density(&in, &density_out);
     if (status) std::printf("status %d\\n", status); else std::printf("%.17g\\n", density_out.rk_total);
   }
+  // Tables of six readings, and five readings: label 10 holds the sixth, label 30 does not.
+  // Then a table whose two arrays have different lengths.
+  std::vector<double> less_y(y.begin(), y.end() - 1);
+  std::vector<int64_t> less_row(row.begin(), row.end() - 1), less_reading(reading.begin(), reading.end() - 1), less_c(c.begin(), c.end() - 1);
+  set(in.rk_y, less_y); set(in.rk_row, less_row); set(in.rk_reading, less_reading);
+  for (int64_t label : {10, 30}) {
+    in.rk_label = label;
+    density_outputs density_out{};
+    std::printf("status %d\\n", density(&in, &density_out));
+  }
+  set(in.rk__partition_table_fit.item_1, less_c);
+  { density_outputs density_out{}; std::printf("status %d\\n", density(&in, &density_out)); }
+  set(in.rk_y, y); set(in.rk_row, row); set(in.rk_reading, reading); set(in.rk__partition_table_fit.item_1, c);
 #ifdef GRADIENT
   for (int64_t label : {10, 20, 30, 40}) {
     in.rk_label = label;
@@ -184,9 +197,9 @@ end
         @test number.(lines[17:19]) ≈ [prepare(lazy; have = LAZY)(UNITS.q, UNITS.y, UNITS.row, UNITS.reading, label) for label in (10, 20, 30)]
         lines = mktempdir(dir -> portable_lines(dir, opt === nothing ? compiler : clang, plugin, opt))
         @test number.(lines[1:4]) ≈ PARTITION_VALUES rtol = 1e-14
-        @test lines[5] == "status 1"
+        @test lines[5:8] == ["status 1", "status 3", "status 0", "status 1"]
         if opt !== nothing
-            for (k, line) in enumerate(lines[6:9])
+            for (k, line) in enumerate(lines[9:12])
                 status, value, slope... = number.(Base.split(line))
                 @test status == 0 && value ≈ PARTITION_VALUES[k]
                 h = 1e-6
@@ -196,7 +209,7 @@ end
                 end
                 @test slope ≈ central atol = 1e-7
             end
-            status, value, moved... = number.(Base.split(lines[10]))
+            status, value, moved... = number.(Base.split(lines[13]))
             expected = prepare(stepped; want = (:value, :moved))(UNITS..., 20)
             @test status == 0 && value ≈ expected[1] && moved ≈ expected[2]
         else

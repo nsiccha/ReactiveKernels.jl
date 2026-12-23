@@ -54,6 +54,40 @@ end
     @test_throws "has 5 entries, but its plate has 6 cells" ReactiveKernels._device_prepared(short)(UNITS.q, 0.7, 20)
 end
 
+# The sum has the type of the cells.
+@kernel shifted(y::Vector, m::Vector, unit::Vector{Int}) = begin
+    cells = plate(y, m) do a, b
+        a - b
+    end
+end
+# `scaled` is a matrix that the cells read by row and by column.
+@kernel looked_up(X::Matrix{Float64}, s::Float64, row::Vector{Int}, y::V, unit::Vector{Int}) = begin
+    scaled = X .* s
+    mu = scaled[row, 2]
+    fit = plate(y, mu) do a, b
+        (a - b)^2
+    end
+end
+@testset "types and shapes of the cells" begin
+    unit = [1, 2, 1, 1]
+    p = plate_partition(shifted, :cells; by = :unit, index = :label, name = :total)
+    for T in (Float32, Int, Float64)
+        c = KernelCallee(p; have = (:m, :label), want = :total, bound = (; y = T[1, 2, 3, 4], unit))
+        sums = ReactiveKernels._device_prepared(c)
+        total = sums(T[1, 1, 1, 1], 1)
+        @test total === T(5) && total == c.prepared(T[1, 1, 1, 1], 1)
+    end
+    q = plate_partition(looked_up, :fit; by = :unit, index = :label, name = :total)
+    X, y, row = [1.0 2.0 3.0; 4.0 5.0 6.0], [1.0, 2.0, 3.0, 4.0], [2, 1, 1, 2]
+    c = KernelCallee(q; have = (:X, :s, :label), want = :total, bound = (; row, y, unit))
+    @test ReactiveKernels._device_prepared(c)(X, 0.5, 1) ≈ c.prepared(X, 0.5, 1) ≈
+        sum(abs2, y[[1, 3, 4]] .- 0.5 .* X[row[[1, 3, 4]], 2])
+    # A plate over a matrix, also where the key has as many entries as it has cells.
+    c = KernelCallee(table; have = (:level, :label), want = :total, bound = (; x = ones(2, 2), unit = [1, 2, 1, 2]))
+    @test_throws "domain has 2 dimensions" c.prepared([1.0, 2.0], 1)
+    @test_throws "domain has 2 dimensions" ReactiveKernels._device_prepared(c)([1.0, 2.0], 1)
+end
+
 @testset "the gradient of a label's cells, in the slot" begin
     slope = External(:slope, (V, Float64, Int), (Float64, V))
     p = Procedure(:slopes; inputs = [:q => V, :scale => Float64, :label => Int], outputs = (:value, :g),

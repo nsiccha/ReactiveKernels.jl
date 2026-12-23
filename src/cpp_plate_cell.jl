@@ -12,13 +12,14 @@ end
 struct _CppPartitionTable
     parts::Vector{_CppValue}
 end
-# The rows of one label: positions `first` to `last` of the sorted `rows`, and
-# the number of cells the key says its plate has.
+# The rows of one label: positions `first` to `last` of the sorted `rows`, the
+# number of cells the key says its plate has, and whether the table is an input.
 struct _CppPartitionRows
     rows::_CppValue
     first::String
     last::String
     cells::String
+    given::Bool
 end
 _cpp_unstored(::Union{_CppCellRows,_CppPartitionTable,_CppPartitionRows}) = true
 _cpp_operand_type(a::_CppCellRows) = a.T
@@ -122,6 +123,8 @@ function _cpp_call(ctx, op::_CellSum, args)
     cell = _cpp_subcontext(child)
     at = _cpp_name_value!(cell, :partition_row,
                           _cpp_broadcast_element(cell, rows.rows, (_CppAxisIndex(k, true),)).code)
+    # Of a table that the caller gives, the rows can be those of other data.
+    rows.given && _cpp_guard!(cell, "$at < 1 || $at > $n", 3, "std::out_of_range(\"RK partition row\")")
     value = _cpp_repeated_once(() -> _cpp_value(cell, _cpp_cell_at(cell, op.plate, inputs, at)), ctx,
                                filter(a -> a isa _CppValue, inputs))
     value.T in _CPP_SCALAR_TYPES && value.T <: Number || _cpp_error(ctx, "a partition sums numbers, not ", value.T)
@@ -176,7 +179,10 @@ function _cpp_call(ctx, op::Union{_PartitionLanes,_PartitionLane}, args)
     last = _cpp_name_value!(ctx, :rows_last, _cpp_call(ctx, searchsortedlast, Any[keys, label]).code)
     op isa _PartitionLane && _cpp_guard!(ctx, "$first != $last", 1,
         "std::invalid_argument(\"plate_partition: the key does not hold this label exactly once\")")
-    _CppPartitionRows(_cpp_partition_part(table, 1), first, last, cells.code)
+    rows, given = _cpp_partition_part(table, 1), table isa _CppValue
+    given && _cpp_guard!(ctx, "$(_cpp_broadcast_extent(rows, 1)) != $(_cpp_broadcast_extent(keys, 1))", 1,
+        "std::invalid_argument(\"plate_partition: a table's rows and keys have one entry per cell each\")")
+    _CppPartitionRows(rows, first, last, cells.code, given)
 end
 
 # `spec` with the sorted table in place of the `Dict`: a value both halves of

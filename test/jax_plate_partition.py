@@ -10,7 +10,8 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 sys.path.insert(0, sys.argv[1])
 import partition_case as case
-import partition_passed, partition_prepared, partition_single, partition_single_passed, partition_slopes
+import partition_passed, partition_prepared, partition_roots, partition_roots_passed
+import partition_single, partition_single_passed, partition_slopes
 
 
 def fails(text, f, *args, **kwargs):
@@ -69,6 +70,20 @@ for k, label in enumerate(case.unit):
     value, slope = jax.jit(partition_slopes.kernel)(scale, q, label, **slopes)
     np.testing.assert_allclose(value, case.values[k], rtol=1e-14)
     np.testing.assert_allclose(slope, grads[k], rtol=1e-13)
+
+# Unit 40 has no reading. In its place the cells of another unit run, whose square
+# root is of 0: that infinite derivative does not reach the gradient of unit 40.
+rooted = partition_roots.prepare_data(**data)
+zeros = q.at[units:].set(jnp.array([0.0, 0.0, 4.0, 0.0]))
+for f in (lambda q, label: partition_roots.kernel(scale, q, label, **rooted),
+          lambda q, label: partition_roots_passed.kernel(scale, q, *arrays.values(), label)):
+    slope = jax.grad(f)
+    expected = np.zeros(2 * units)
+    expected[3] = -case.q[3] / case.scale**2
+    np.testing.assert_allclose(slope(zeros, 40), expected, rtol=1e-14)
+    every = jax.jit(jax.vmap(slope, (None, 0)))(zeros, labels)
+    np.testing.assert_allclose(every[3], expected, rtol=1e-14)
+    assert np.isfinite(every[2]).all() and every[2][units + 2] != 0
 
 # No array as long as the readings: only the largest label's rows are read.
 many = partition_prepared.prepare_data(row=[1 + i % 4 for i in range(400)], y=[1.0] * 400, unit=case.unit,

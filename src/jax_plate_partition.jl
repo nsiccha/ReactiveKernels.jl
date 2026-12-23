@@ -16,6 +16,7 @@ struct _JaxPartitionRows
     live::String
     cells::String
     key::Symbol
+    rows::Union{Nothing,String} # whether there is one, where another plate's key can hold the label alone
 end
 const _JAX_PARTITION_TABLE = """
 def _rk_partition_table(key):
@@ -28,7 +29,8 @@ def _rk_partition_table(key):
     return labels, starts, counts, order + 1, np.arange(counts.max(initial=0))
 """
 # A slot past the label's last row repeats its first: it then has a finite
-# gradient wherever the label's own rows have.
+# gradient wherever the label's own rows have. For a label without rows, see
+# `_jax_with_rows`.
 const _JAX_PARTITION_ROWS = """
 def _rk_partition_rows(table, label):
     # The rows that hold `label`, and which of the slots have one.
@@ -93,7 +95,12 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::Union{_Parti
         # The first slot has the label's first row, whichever slots are live.
         positions, live = positions * "[:1]", "jnp.any(" * live * ", keepdims=True)"
     end
-    [_PyVal("", _JaxPartitionRows(positions, live, cells.code, op.key))]
+    rows = nothing
+    if op isa _PartitionLanes && count(r -> r.op isa _PartitionTable, p.recipes) > 1
+        rows = _jax_fresh(ctx, :has_rows)
+        _jax_emit!(ctx, rows * " = jnp.any(" * live * ")")
+    end
+    [_PyVal("", _JaxPartitionRows(positions, live, cells.code, op.key, rows))]
 end
 
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_CellSum, inputs)
@@ -112,7 +119,14 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_CellSum, in
     arm = _jax_arm_function(ctx, :cell, function ()
         _jax_with_guard(ctx.scope, live) do
             coords = [_jax_integer_interval(_PyVal(position, Int), "1", only(domain))]
-            only(_jax_scalar_plate(ctx, op.plate, [_jax_cell_entry(ctx, v, s, coords) for (v, s) in _zip(args, shapes)]))
+            outer = _JAX_CELL_ROWS[]
+            _JAX_CELL_ROWS[] = rows.rows
+            entries = try
+                [_jax_cell_entry(ctx, v, s, coords) for (v, s) in _zip(args, shapes)]
+            finally
+                _JAX_CELL_ROWS[] = outer
+            end
+            only(_jax_scalar_plate(ctx, op.plate, entries))
         end
     end)
     T = arm.value.T

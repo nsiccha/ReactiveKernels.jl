@@ -61,6 +61,11 @@ end
     n == 1 || m == 1 || n == m || _uneven(at, n, m)
     n == 1 ? m : n
 end
+# The axes of what is read at the row. A key counts the cells of one axis.
+_axes_at_row(::Type{<:_RowsAt{F,A,L}}) where {F,A,L} = maximum(Int[_axes_at_row(fieldtype(A, j)) for j in eachindex(L) if L[j]]; init = 0)
+_axes_at_row(::Type{<:AbstractArray{T,N}}) where {T,N} = N
+_axes_at_row(::Type) = 0
+@generated _axes_of(rows) = _axes_at_row(rows)
 # One entry, written out for the same reason: the operands read at the row are
 # computed in place, and the others go to the function whole.
 function _entry_code(::Type{<:_RowsAt{F,A,L}}, node, i) where {F,A,L}
@@ -100,7 +105,8 @@ end
 _outside(::Nothing, x, i) = throw(BoundsError(x, i))
 _uneven(::Nothing, n, m) = throw(DimensionMismatch("arrays could not be broadcast to a common size: $n and $m"))
 
-# The cells of a plate summed over the rows of `label`.
+# The cells of a plate summed over the rows of `label`. `T` is the type the
+# plate's body declares for its value, or `Any`: then the cells say it.
 struct _PartitionLoop{T,R}
     rows::R
     single::Bool
@@ -109,8 +115,15 @@ end
 _PartitionLoop{T}(rows::R, single, key) where {T,R} = _PartitionLoop{T,R}(rows, single, key)
 _readable_callee(::_PartitionLoop) = :partition_sum
 _opname(::_PartitionLoop) = "partition_sum"
-@inline function _partition_loop(at, op::_PartitionLoop{T}, rows, (order, keys), label, cells, shared) where {T}
+@inline _sum_type(::Type{T}, plate) where {T} = T
+@inline function _sum_type(::Type{Any}, plate)
+    cell = Base.promote_op(getindex, typeof(plate), Int)
+    Base.promote_op(+, cell, cell)
+end
+@inline function _partition_loop(at, op::_PartitionLoop{D}, rows, (order, keys), label, cells, shared) where {D}
     plate = _placed(at, rows, shared)
+    T = _sum_type(D, plate)
+    _axes_of(plate) == 1 || (_not_a_vector(at, _axes_of(plate)); return zero(T))
     plate.n == cells || (_wrong_key(at, op, cells, plate.n); return zero(T))
     first, last = searchsortedfirst(keys, label), searchsortedlast(keys, label)
     op.single && first != last && (_not_once(at, op, label, last - first + 1); return zero(T))
@@ -123,6 +136,7 @@ end
 (op::_PartitionLoop)(table, label, cells, shared::Vararg{Any,N}) where {N} = _partition_loop(nothing, op, op.rows, table, label, cells, shared)
 _wrong_key(::Nothing, op, cells, n) = _partition_cells_error(cells, n, op.key)
 _not_once(::Nothing, op, label, n) = _partition_lane_error(op.key, label, n)
+_not_a_vector(::Nothing, n) = _partition_domain_error(n)
 
 # The label, where some table holds it.
 struct _PartitionKnownLabel end
@@ -156,9 +170,11 @@ function _partition_loops(p::Plan)
         shared = Value[]
         # A value computed at rows is made where a pass reads it; any other is
         # computed once, before the loop.
-        function node(v)
+        # Of a matrix, a pass knows the entries by their number alone: one read
+        # by its row and its column (`:gather`) is also computed before.
+        function node(v, role = :leaf)
             made = get(producer, cid(v), nothing)
-            if made === nothing || !(made.id in cells.recipes)
+            if made === nothing || !(made.id in cells.recipes) || role === :gather
                 at = findfirst(w -> cid(w) == cid(v), shared)
                 at === nothing && (push!(shared, g.values[cid(v)]); at = length(shared))
                 return _Given{at}()
@@ -170,12 +186,12 @@ function _partition_loops(p::Plan)
             end
             _pointwise_cell_form(form) || _loop_refusal("no loop for `", only(made.outputs).name,
                 "`, a value of the form ", form.kind)
-            _MadeAtRow(_row_callable(made.op), map(node, Tuple(made.inputs)), [j in form.leaves for j in eachindex(made.inputs)])
+            _MadeAtRow(_row_callable(made.op), map(node, Tuple(made.inputs), Tuple(form.roles)), [j in form.leaves for j in eachindex(made.inputs)])
         end
         atomic, inputs = typeof(op.plate).parameters[2], Base.tail(Tuple(r.inputs))
         rows = _MadeAtRow(op.plate.kernel, map(node, inputs), [!(j in atomic) for j in eachindex(inputs)])
         T = valtype(only(op.plate.kernel.plan.want))
-        isconcretetype(T) && T <: Number || (T = Float64)
+        isconcretetype(T) && T <: Number || (T = Any)
         _with_op(r, (lanes.inputs..., shared...), _PartitionLoop{T}(rows, lanes.op isa _PartitionLane, lanes.op.key))
     end
     # What only the passes read is not computed before them.
@@ -212,6 +228,7 @@ _arena_row_callable(f) = f
 _arena_row_callable(f::PreparedKernel) = _DeviceKernel(f)
 @inline _outside(arena::ProceduresDevice.Arena, x, i) = ProceduresDevice.fail!(arena, ProceduresDevice.OUT_OF_RANGE)
 @inline _uneven(arena::ProceduresDevice.Arena, n, m) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
+@inline _not_a_vector(arena::ProceduresDevice.Arena, n) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
 @inline _wrong_key(arena::ProceduresDevice.Arena, op, cells, n) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
 @inline _not_once(arena::ProceduresDevice.Arena, op, label, n) = ProceduresDevice.fail!(arena, ProceduresDevice.OUT_OF_RANGE)
 struct _LoopInArena{O,R}
