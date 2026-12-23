@@ -10917,6 +10917,15 @@ _translate_whole_branch(b::_KernelBranch, source) =
     _has_generator(source) && b.call isa _KernelSource && b.call.companion !== nothing
 
 function _translation_op_body(f, source)
+    record = _source_record(f)
+    if source isa Expr && record !== nothing && getfield(record, :companion) === nothing
+        # A source Julia owns has no generated body: its own text, under the
+        # names of its native closure's parameters.
+        names = Base.method_argnames(only(methods(_source_native(record))))[2:end]
+        spelled = Set{Symbol}()
+        _source_symbols!(spelled, source)
+        return Symbol[_spelled_parameter_name(p, spelled) for p in names], source, getfield(record, :captures)
+    end
     params, body, captures = _jax_op_body(f)
     source isa _NoKernelSource && return params, body, captures
     if _has_generator(source) && _has_unseeded_sum(body)

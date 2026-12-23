@@ -56,6 +56,8 @@ are recorded in the git history only.
   `a && b` does, as `jnp.where`, if its kernels neither check nor loop. Under
   `jax.vmap` a `jax.lax.cond` computes both sides as well, and compiles longer.
   `jax_has_checks(source)` says whether a module can report a failed check.
+- C++ and JAX take a kernel written as a comprehension, `y = [f(x) for x in xs]`,
+  where a method calls it. `cpp_source(KernelSpec(method))` refused it.
 - `KernelCallee(spec; prepared, results)` takes a kernel that was prepared
   already, and the types of its results, so neither is worked out again.
 - `call_arguments(recipe)` gives what an equation passes to an input it calls,

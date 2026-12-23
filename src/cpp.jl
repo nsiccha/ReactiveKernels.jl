@@ -4071,7 +4071,7 @@ end
 # its recipe source is lowered instead (`_cpp_source_recipe`), as `jax_source`
 # lowers every recipe source.
 function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURCE)
-    getfield(f, :companion) === nothing && _cpp_error(ctx, "an embedded operation whose source ",
+    getfield(f, :companion) === nothing && !(source isa Expr) && _cpp_error(ctx, "an embedded operation whose source ",
         "Julia owns (a comprehension, a generator, a local function or an exception scope) ",
         "has no generated body, and no recipe source reached it")
     params, body, captures = _translation_op_body(f, source)
