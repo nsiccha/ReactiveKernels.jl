@@ -8007,6 +8007,30 @@ function _jax_function_call(ctx::_JaxContext, f::Union{typeof(eigen),typeof(Line
     f === eigen ? _jax_bind!(ctx, :eigenpairs, result) : result
 end
 
+# The thin factorization, held as Julia's fields `U`, `S` and `Vt`. Signs are
+# each library's own.
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.svd), args::Vector{_PyVal})
+    length(args) == 1 && only(args).T isa Type && only(args).T !== Union{} &&
+        only(args).T <: AbstractMatrix{<:Union{Float32,Float64,Integer}} ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.svd, args)
+    A = _jax_bind!(ctx, :matrix, only(args))
+    isempty(A.extent) || _jax_error("the singular values of a padded matrix with a variable extent",
+                                    _jax_where(ctx))
+    # Julia gives a `Vt` of another shape there.
+    rows, cols = (_jax_dim_code(ctx, A, d) for d in (1, 2))
+    _jax_call(ctx, _runtime_check, [_PyVal("(" * rows * " != 0 or " * cols * " == 0)", Bool, true),
+        _PyVal(repr("svd needs a row for nonempty columns"), ArgumentError)])
+    T = _jax_return_type(LinearAlgebra.svd, [A.T])
+    T <: LinearAlgebra.SVD && eltype(T) in (Float32, Float64) ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.svd, args)
+    host = _jax_known(ctx, A)
+    api = host ? "np" : "jnp"
+    _jax_call(ctx, _runtime_check, [_PyVal(api * ".all(" * api * ".isfinite(" * A.code * "))", Bool, host),
+        _PyVal(repr("matrix contains Infs or NaNs"), ArgumentError)])
+    matrix = api * ".asarray(" * A.code * ", dtype=" * (host ? _host_dtype : _jax_dtype)(eltype(T)) * ")"
+    _jax_bind!(ctx, :singular, _PyVal(api * ".linalg.svd(" * matrix * ", full_matrices=False)", T, host))
+end
+
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.diag), args::Vector{_PyVal})
     length(args) == 1 && _jax_rank(args[1].T) == 2 ||
         return _jax_traceable_or_lowered(ctx, LinearAlgebra.diag, args)
@@ -12322,7 +12346,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
 end
 
 _jax_record_fields(T) = T isa Type && T !== Union{} &&
-    (T <: Union{NamedTuple,LinearAlgebra.Eigen} || _record_struct(T)) ? fieldnames(T) : nothing
+    (T <: Union{NamedTuple,LinearAlgebra.Eigen,LinearAlgebra.SVD} || _record_struct(T)) ? fieldnames(T) : nothing
 
 function _jax_property(ctx, x::_PyVal, name)
     x.T isa _JaxAggregate && x.T.T <: KernelObjectValue &&

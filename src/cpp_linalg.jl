@@ -30,6 +30,7 @@
 _cpp_is_qr(T) = T isa DataType && T <: LinearAlgebra.QRCompactWY
 _cpp_is_qr_q(T) = T isa DataType && T <: LinearAlgebra.QRCompactWYQ
 _cpp_is_eigen(T) = T isa DataType && T <: LinearAlgebra.Eigen
+_cpp_is_svd(T) = T isa DataType && T <: LinearAlgebra.SVD
 _cpp_is_triangular(T) = T isa DataType && T <: Union{LowerTriangular,UpperTriangular}
 _cpp_is_wrapper(T) = T isa DataType &&
     T <: Union{LowerTriangular,UpperTriangular,Symmetric,Transpose,Adjoint}
@@ -38,7 +39,7 @@ _cpp_is_wrapper(T) = T isa DataType &&
 # both held as a tuple, or `nothing`.
 function _cpp_factor_types(T)
     _cpp_is_qr(T) && return (LinearAlgebra.QRCompactWYQ{T.parameters...}, Matrix{eltype(T)})
-    _cpp_is_eigen(T) && return fieldtypes(T)
+    (_cpp_is_eigen(T) || _cpp_is_svd(T)) && return fieldtypes(T)
     _record_struct(T) && return fieldtypes(T)
     nothing
 end
@@ -124,6 +125,7 @@ function _cpp_linalg_call(ctx, f, args)
     f === (\) && return _cpp_left_division(ctx, args)
     f === qr && return _cpp_qr(ctx, args)
     (f === eigen || f === eigvals) && return _cpp_symmetric_eigen(ctx, f, args)
+    f === svd && return _cpp_svd(ctx, args)
     (f === Matrix || (f isa Type && f <: Matrix)) && length(args) == 1 &&
         return _cpp_matrix_conversion(ctx, f, args)
     f === getproperty && length(args) == 2 && args[1] isa _CppValue && args[2] isa Symbol &&
@@ -272,6 +274,19 @@ function _cpp_symmetric_eigen(ctx, f, args)
     S = _cpp_matrix_operand!(ctx, S)
     operation = f === eigen ? "linalg_symmetric_eigen" : "linalg_symmetric_eigvals"
     _cpp_linalg_bind(ctx, :spectrum, "rk_cpp::$operation<$E>(rk_context, $(S.code))", T)
+end
+
+# `svd(A)`: the thin singular value decomposition, held as Julia's fields `U`,
+# `S` and `Vt`, with Eigen's choice of signs. A non-finite entry is status 1
+# (ArgumentError).
+function _cpp_svd(ctx, args)
+    length(args) == 1 || _cpp_error(ctx, "`svd` is translated for one matrix and no options: `svd(A)`")
+    _cpp_linalg!(ctx, svd)
+    A = _cpp_linalg_matrix(ctx, svd, only(args))
+    T = _cpp_linalg_type(ctx, svd, A.T)
+    _cpp_is_svd(T) || _cpp_error(ctx, "`svd` of ", A.T, " gives a ", T, "; the translation computes an `SVD`")
+    E = _cpp_linalg_element(ctx, svd, eltype(T))
+    _cpp_linalg_bind(ctx, :singular, "rk_cpp::linalg_svd<$E>(rk_context, $(A.code))", T)
 end
 
 # `Matrix(x)`: a fresh dense copy of a matrix, a wrapper, a transposed matrix,
@@ -441,7 +456,7 @@ _cpp_eigen_notice() = raw"""
 /* RK_CPP_THIRD_PARTY_NOTICE
 The dense Cholesky factorization, triangular solves, Householder QR and
 symmetric eigensolver of this source are Eigen's (https://eigen.tuxfamily.org),
-from its headers Eigen/Cholesky, Eigen/QR and Eigen/Eigenvalues. Eigen is
+from its headers Eigen/Cholesky, Eigen/QR, Eigen/Eigenvalues and Eigen/SVD. Eigen is
 licensed under the Mozilla Public License, version 2.0, which is available at
 https://mozilla.org/MPL/2.0/. Eigen's source code is available at
 https://gitlab.com/libeigen/eigen.
@@ -455,6 +470,7 @@ _cpp_linalg_runtime() = raw"""
 #include <Eigen/Cholesky>
 #include <Eigen/QR>
 #include <Eigen/Eigenvalues>
+#include <Eigen/SVD>
 namespace rk_cpp {
 // Dense factorizations and solves through Eigen, over RK's column-major
 // storage (`Eigen::Map`). Each operation first checks what Julia checks, with
@@ -655,6 +671,34 @@ template<class R, class A> std::tuple<matrix<R>, matrix<R>> linalg_qr(context& c
         r.data[i + j * k] = std::ldexp(r.data[i + j * k], static_cast<int>(exponents.data[j]));
   }
   return std::make_tuple(q, r);
+}
+// `svd(a)` as (U, S, Vt): with k = min(m, n), m x k, k and k x n, singular
+// values descending. Eigen scales `a` itself. A non-finite entry is status 1
+// (Julia's ArgumentError), and so is a matrix with columns and no rows, for
+// which Julia gives a Vt of another shape; the solver failing is status 4.
+template<class R, class A> std::tuple<matrix<R>, array<R>, matrix<R>> linalg_svd(context& ctx, const A& a) {
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  const int64_t m = a.rows, n = a.cols, k = m < n ? m : n;
+  if (RK_CPP_UNLIKELY(m == 0 && n != 0)) { ctx.error = 1; return {}; }
+  for (int64_t i = 0; i < m * n; ++i)
+    if (RK_CPP_UNLIKELY(!std::isfinite(static_cast<double>(a.data[i])))) { ctx.error = 1; return {}; }
+  auto u = filled_matrix<R>(ctx, m, k, R{});
+  auto s = filled<R>(ctx, k, R{});
+  auto vt = filled_matrix<R>(ctx, k, n, R{});
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (k > 0) {
+    Eigen::Map<const eigen_matrix<linalg_element<A>>> input(a.data, m, n);
+#if EIGEN_VERSION_AT_LEAST(3, 4, 90)
+    Eigen::BDCSVD<eigen_matrix<R>, Eigen::ComputeThinU | Eigen::ComputeThinV> solver(input.template cast<R>());
+#else
+    Eigen::BDCSVD<eigen_matrix<R>> solver(input.template cast<R>(), Eigen::ComputeThinU | Eigen::ComputeThinV);
+#endif
+    if (RK_CPP_UNLIKELY(solver.info() != Eigen::Success)) { ctx.error = 4; return {}; }
+    Eigen::Map<eigen_matrix<R>>(u.data, m, k) = solver.matrixU();
+    Eigen::Map<eigen_vector<R>>(s.data, k) = solver.singularValues();
+    Eigen::Map<eigen_matrix<R>>(vt.data, k, n) = solver.matrixV().transpose();
+  }
+  return std::make_tuple(u, s, vt);
 }
 // The ascending eigenvalues, and with `vectors` the eigenvectors, of the
 // symmetric matrix `a` holds in full. A non-finite entry is status 1 (Julia's

@@ -40,8 +40,8 @@ real matrix. `F.values` contains ascending eigenvalues and the columns of
 The default and `:U` use the upper triangle, and `:L` uses the lower triangle.
 When comparing Julia and JAX, compare reconstructed matrices or eigenspace
 projectors because signs and bases within repeated eigenspaces can differ.
-[`rk_try_symmetric_eigen(A)`](dense-linear-algebra.md#Eigenvectors-and-QR-with-stated-signs)
-fixes the signs.
+[`rk_try_symmetric_eigen(A)`](dense-linear-algebra.md#Factors-with-stated-signs)
+fixes the signs. `F = svd(A)` is translated too, read as `F.U`, `F.S` and `F.Vt`.
 The RK-owned `rk_symmetric_eigvals` and `rk_symmetric_eigvecs` use the upper
 triangle and retain their authored derivative rules. A dynamically padded
 matrix cannot be passed to the eigensolver because the padding would

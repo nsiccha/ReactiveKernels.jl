@@ -1,8 +1,8 @@
 module TryFactorizationTests
 
 # `rk_try_cholesky_lower` and `rk_try_triangular_solve` (src/cholesky.jl),
-# `rk_try_symmetric_eigen` and `rk_try_qr` (src/dense_factorizations.jl): one
-# set of cases on every target. Native Julia is checked against LinearAlgebra,
+# `rk_try_symmetric_eigen`, `rk_try_qr`, `rk_try_svd` and `rk_try_least_squares`
+# (src/dense_factorizations.jl): one set of cases on every target. Native Julia is checked against LinearAlgebra,
 # then JAX (one matrix, a batch with failed lanes, host preparation), the
 # portable C++ runtime and WebAssembly are compared with native Julia: the same
 # `ok`, the same entries after a failure, and the same factor and solution to
@@ -52,6 +52,16 @@ end
     loss = ok ? R[1, 1] * Q[1, 1] + sum(R) : A[1, 1]
 end
 
+@kernel try_svd(A::Matrix{Float64}) = begin
+    (U, S, V, ok) = rk_try_svd(A)
+    loss = ok ? S[1] * U[1, 1] + V[1, 1] + sum(abs2, S) : A[1, 1]
+end
+
+@kernel try_lsq(A::Matrix{Float64}, b::Vector{Float64}) = begin
+    (x, ok) = rk_try_least_squares(A, b)
+    loss = ok ? sum(abs2, x) + x[1] : A[1, 1] + b[1]
+end
+
 # Symmetric and well conditioned, with a NaN in every upper entry, which the
 # factorization must not read. `n = 40` takes the libraries' blocked code.
 function spd(n)
@@ -77,6 +87,11 @@ same(ok, a, b) = ok ? close(a, b) : isequal(a, b)
 failed_factor(n) = [i >= j ? NaN : 0.0 for i in 1:n, j in 1:n]
 # The derivative of the branch `try_loss` takes after a failure.
 fallback_gradient(A, b) = ([i == j == 1 ? 1.0 : 0.0 for i in axes(A, 1), j in axes(A, 2)], 2b)
+# Without this Enzyme repair the reverse of a failed `potrf!` turns the discarded
+# factor's zero adjoint into NaN where the pivot is zero or NaN
+# (`benchmark/enzyme_failed_potrf_mwe.jl`).
+const FAILED_POTRF_REPAIRED = isdefined(Enzyme, :has_dogfood_repair) &&
+    Enzyme.has_dogfood_repair(:failed_potrf_zero_adjoint)
 # Whether elimination meets a pivot that is exactly zero, or NaN.
 function zero_or_nan_pivot(A)
     F = [i >= j ? A[i, j] : 0.0 for i in axes(A, 1), j in axes(A, 2)]
@@ -99,6 +114,17 @@ const QR_FULL = [fill(-2.0, 1, 1), [3.0 4; 0 5], qr_case(5, 3), qr_case(4, 4), q
 # A zero column and a repeated one: `Q * R`, not the factors, is determined.
 const QR_DEFICIENT = [[0.0 1; 0 2; 0 3], [1.0 1 2; 2 2 0; 3 3 1; 4 4 5]]
 const QR_FAIL = [fill(Inf, 1, 1), [1.0 2; NaN 3; 4 5], [1.0 2 3; 4 5 -Inf]]
+const SVD_DISTINCT = [fill(-2.0, 1, 1), [2.0 1; 1 -3], qr_case(5, 3), qr_case(3, 5), qr_case(4, 4), qr_case(40, 6),
+                      1e200 .* qr_case(5, 3), 1e-200 .* qr_case(3, 5)]
+# Singular values 2, 2 and 1, then sqrt(10) and 0, then 0 and 0.
+const SVD_REPEATED = [[2.0 0 0; 0 0 2; 0 1 0], [1.0 2; 1 2], zeros(3, 2)]
+const LSQ_CASES = [[(A, vector(size(A, 1))) for A in [QR_FULL; QR_DEFICIENT; QR_FAIL]];
+                   [(qr_case(5, 3), [1.0, 2, NaN, 4, 5]), ([1.0 2 3; 2 1 3; 1 1 2; 0 5 5], vector(4))]]
+# Whether the columns are independent, each scaled to length one unless it is zero.
+unit(x) = iszero(x) ? x : x / norm(x)
+lsq_determined(A, b) = all(isfinite, A) && all(isfinite, b) && size(A, 1) >= size(A, 2) &&
+    rank(mapslices(unit, A; dims = 1)) == size(A, 2)
+same_lsq(got, (x, ok)) = ok ? all(isapprox.(got, x; rtol = 1e-9)) && length(got) == length(x) : isequal(got, x)
 projector(values, vectors, value) = (V = vectors[:, abs.(values .- value) .< 1e-8]; V * V')
 # Equal factors where the rule determines them, else what is determined.
 relative(a, b) = size(a) == size(b) && isapprox(a, b; rtol = 1e-10, atol = 1e-11 * maximum(abs, b; init = 0.0))
@@ -115,6 +141,13 @@ function same_qr(A, got, expected)
     any(isequal(A), QR_DEFICIENT) || return close(Q, Q0) && columns(R, R0)
     close(Q' * Q, Q0' * Q0) && close(Q * R, A) && all(>=(0), diag(R))
 end
+function same_svd(A, got, expected)
+    (U, s, V), (U0, s0, V0, ok) = got, expected
+    ok || return isequal(U, U0) && isequal(s, s0) && isequal(V, V0)
+    any(isequal(A), SVD_REPEATED) || return relative(s, s0) && close(U, U0) && close(V, V0)
+    close(s, s0) && close(U * Diagonal(s) * V', A) && close(U'U, U0'U0) && close(V'V, V0'V0) &&
+        all(close(projector(s, U, x), projector(s0, U0, x)) for x in s0 if x > 1e-8)
+end
 # The same for the numbers of all outputs in one row, `ok` last.
 function same_eigen_row(A, row)
     n, expected = size(A, 1), rk_try_symmetric_eigen(A)
@@ -125,6 +158,12 @@ function same_qr_row(A, row)
     (m, n), k, expected = size(A), minimum(size(A)), rk_try_qr(A)
     length(row) == m * k + k * n + 1 && row[end] == expected[3] &&
         same_qr(A, (reshape(row[1:(m * k)], m, k), reshape(row[(m * k + 1):(end - 1)], k, n)), expected)
+end
+function same_svd_row(A, row)
+    (m, n), k, expected = size(A), minimum(size(A)), rk_try_svd(A)
+    length(row) == m * k + k + n * k + 1 && row[end] == expected[4] &&
+        same_svd(A, (reshape(row[1:(m * k)], m, k), row[(m * k + 1):(m * k + k)],
+                     reshape(row[(m * k + k + 1):(end - 1)], n, k)), expected)
 end
 # `loss` by central differences in the entries of `A` that it reads.
 function differences(loss, A, reads)
@@ -141,6 +180,8 @@ const metric = prepare(try_metric; want = :loss)
 const loss = prepare(try_loss; want = :loss)
 const eigen_loss = prepare(try_eigen; want = :loss)
 const qr_loss = prepare(try_qr; want = :loss)
+const svd_loss = prepare(try_svd; want = :loss)
+const lsq_loss = prepare(try_lsq; want = :loss)
 
 @testset "success as a value: native Julia" begin
     for A in CASES
@@ -200,6 +241,30 @@ end
         @test isequal(@inferred(rk_try_qr(A)), (fill(NaN, m, k), [i <= j ? NaN : 0.0 for i in 1:k, j in 1:n], false))
         @test isequal(qr_loss(A), A[1, 1])
     end
+    for A in [SVD_DISTINCT; SVD_REPEATED]
+        (m, n), k, before = size(A), minimum(size(A)), copy(A)
+        U, S, V, ok = @inferred rk_try_svd(A)
+        @test ok && A == before && size(U) == (m, k) && size(V) == (n, k)
+        @test issorted(S; rev = true) && all(>=(0), S) && all(leading, eachcol(U)) && S == svd(A).S
+        @test relative(U * Diagonal(S) * V', A) && close(U'U, Matrix(I, k, k)) && close(V'V, Matrix(I, k, k))
+        @test isequal(prepare(try_svd; want = (:U, :S, :V, :ok))(A), (U, S, V, ok))
+    end
+    for A in QR_FAIL
+        (m, n), k = size(A), minimum(size(A))
+        @test isequal(@inferred(rk_try_svd(A)), (fill(NaN, m, k), fill(NaN, k), fill(NaN, n, k), false))
+        @test isequal(svd_loss(A), A[1, 1])
+    end
+    for (A, b) in LSQ_CASES
+        n, before = size(A, 2), (copy(A), copy(b))
+        x, ok = @inferred rk_try_least_squares(A, b)
+        @test ok === lsq_determined(A, b) && isequal((A, b), before)
+        @test ok ? same_lsq(qr(A) \ b, (x, ok)) : isequal(x, fill(NaN, n)) && isequal(lsq_loss(A, b), A[1, 1] + b[1])
+        @test isequal(prepare(try_lsq; want = (:x, :ok))(A, b), (x, ok))
+    end
+    @test rk_try_least_squares(zeros(4, 0), ones(4)) == (zeros(0), true)
+    @test_throws DimensionMismatch rk_try_least_squares(ones(3, 2), ones(2))
+    @test rk_try_svd(zeros(4, 0)) == (zeros(4, 0), zeros(0), zeros(0, 0), true)
+    @test_throws ArgumentError rk_try_svd(zeros(0, 3))
     @test rk_try_symmetric_eigen(zeros(0, 0)) == (zeros(0), zeros(0, 0), true)
     @test rk_try_qr(zeros(4, 0)) == (zeros(4, 0), zeros(0, 0), true)
     @test_throws DimensionMismatch rk_try_symmetric_eigen(zeros(2, 3))
@@ -223,14 +288,7 @@ end
         else
             # The other branch's derivative, with nothing from the factor.
             @test isequal(loss(A, b), sum(abs2, b) + A[1, 1]) && gb == 2b
-            if zero_or_nan_pivot(A)
-                # Enzyme's reverse of a failed `potrf!` turns the discarded
-                # factor's zero adjoint into NaN
-                # (`benchmark/enzyme_failed_potrf_mwe.jl`).
-                @test_broken g == first(fallback_gradient(A, b))
-            else
-                @test g == first(fallback_gradient(A, b))
-            end
+            @test g == first(fallback_gradient(A, b)) broken = !FAILED_POTRF_REPAIRED && zero_or_nan_pivot(A)
         end
     end
 end
@@ -244,6 +302,7 @@ end
     # One decomposition, inside the branch a failed matrix does not take.
     @test count("jnp.linalg.eigh(", jax_source(try_eigen; want = (:values, :vectors, :ok)).text) == 1
     @test count("jnp.linalg.qr(", jax_source(try_qr; want = (:Q, :R, :ok)).text) == 1
+    @test count("jnp.linalg.svd(", jax_source(try_svd; want = (:U, :S, :V, :ok)).text) == 1
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON not set"
     else
@@ -255,7 +314,9 @@ end
                        hosted = first(hosted),
                        eigen = jax_source(try_eigen; want = (:values, :vectors, :ok)),
                        eigen_loss = jax_source(try_eigen; want = :loss),
-                       qr = jax_source(try_qr; want = (:Q, :R, :ok)), qr_loss = jax_source(try_qr; want = :loss))
+                       qr = jax_source(try_qr; want = (:Q, :R, :ok)), qr_loss = jax_source(try_qr; want = :loss),
+                       svd = jax_source(try_svd; want = (:U, :S, :V, :ok)), svd_loss = jax_source(try_svd; want = :loss),
+                       lsq = jax_source(try_lsq; want = (:x, :ok)), lsq_loss = jax_source(try_lsq; want = :loss))
             for (name, src) in pairs(sources)
                 write(joinpath(dir, string(name) * ".py"), src)
             end
@@ -267,9 +328,9 @@ end
                     m = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(m)
                     return m
-                factor, solve, upper, transposed, metric, loss, hosted, eigen, eigen_loss, qr, qr_loss = map(load,
+                factor, solve, upper, transposed, metric, loss, hosted, eigen, eigen_loss, qr, qr_loss, svd, svd_loss, lsq, lsq_loss = map(load,
                     ('factor', 'solve', 'upper', 'transposed', 'metric', 'loss', 'hosted',
-                     'eigen', 'eigen_loss', 'qr', 'qr_loss'))
+                     'eigen', 'eigen_loss', 'qr', 'qr_loss', 'svd', 'svd_loss', 'lsq', 'lsq_loss'))
                 def same(got, expected, ok):
                     got, expected = np.asarray(got), np.asarray(expected)
                     assert got.shape == expected.shape, (got.shape, expected.shape)
@@ -340,12 +401,18 @@ end
             # of the lane alone.
             eigens = [EIGEN_DISTINCT; EIGEN_REPEATED; EIGEN_FAIL]
             qrs = [QR_FULL; QR_DEFICIENT; QR_FAIL]
+            svds = [SVD_DISTINCT; SVD_REPEATED; QR_FAIL]
             eigen_lanes = [EIGEN_FAIL[2], eigen_case(2), EIGEN_FAIL[3], [2.0 1; NaN 2]]
             qr_lanes = [QR_FAIL[2], qr_case(3, 2), [1.0 2; 3 Inf; 0 1], 2 .* qr_case(3, 2)]
             first_only(A) = [i == j == 1 ? 1.0 : 0.0 for i in axes(A, 1), j in axes(A, 2)]
             eigen_gradients = [last(rk_try_symmetric_eigen(A)) ? differences(eigen_loss, A, <=) : first_only(A)
                                for A in eigen_lanes]
             qr_gradients = [last(rk_try_qr(A)) ? differences(qr_loss, A, (i, j) -> true) : first_only(A) for A in qr_lanes]
+            svd_gradients = [last(rk_try_svd(A)) ? differences(svd_loss, A, (i, j) -> true) : first_only(A) for A in qr_lanes]
+            lsq_gradients = [last(rk_try_least_squares(A, vector(3))) ?
+                (differences(A -> lsq_loss(A, vector(3)), A, (i, j) -> true),
+                 vec(differences(b -> lsq_loss(A, vec(b)), reshape(vector(3), 3, 1), (i, j) -> true))) :
+                (first_only(A), [1.0, 0, 0]) for A in qr_lanes]
             program *= """
                 def show(*arrays):
                     print('FACTORS', *(repr(float(x)) for a in arrays for x in np.asarray(a).ravel(order='F')))
@@ -353,19 +420,35 @@ end
                     show(*jax.jit(eigen.kernel)(A))
                 for A in ($(join(_rk_py_input.(qrs), ", ")),):
                     show(*jax.jit(qr.kernel)(A))
+                for A in ($(join(_rk_py_input.(svds), ", ")),):
+                    show(*jax.jit(svd.kernel)(A))
+                for A, b in ($(join(("($(_rk_py_input(A)), $(_rk_py_input(b)))" for (A, b) in LSQ_CASES), ", ")),):
+                    show(*jax.jit(lsq.kernel)(A, b))
+                As, b = np.stack([$(join(_rk_py_input.(qr_lanes), ", "))]), $(_rk_py_input(vector(3)))
+                x, got = jax.jit(jax.vmap(lsq.kernel, in_axes=(0, None)))(As, b)
+                assert got.tolist() == [False, True, False, True]
+                for i, A in enumerate(As):
+                    same(x[i], jax.jit(lsq.kernel)(A, b)[0], bool(got[i]))
+                gA, gb = jax.jit(jax.vmap(jax.grad(lsq_loss.kernel, argnums=(0, 1)), in_axes=(0, None)))(As, b)
+                np.testing.assert_allclose(gA, np.stack([$(join(_rk_py_input.(first.(lsq_gradients)), ", "))]), rtol=1e-6, atol=1e-7)
+                np.testing.assert_allclose(gb, np.stack([$(join(_rk_py_input.(last.(lsq_gradients)), ", "))]), rtol=1e-6, atol=1e-7)
+                assert [x.shape for x in lsq.kernel(np.zeros((4, 0)), np.ones(4))] == [(0,), ()]
                 for f, g, As, expected in (
                         (eigen, eigen_loss, np.stack([$(join(_rk_py_input.(eigen_lanes), ", "))]),
                          np.stack([$(join(_rk_py_input.(eigen_gradients), ", "))])),
                         (qr, qr_loss, np.stack([$(join(_rk_py_input.(qr_lanes), ", "))]),
-                         np.stack([$(join(_rk_py_input.(qr_gradients), ", "))]))):
+                         np.stack([$(join(_rk_py_input.(qr_gradients), ", "))])),
+                        (svd, svd_loss, np.stack([$(join(_rk_py_input.(qr_lanes), ", "))]),
+                         np.stack([$(join(_rk_py_input.(svd_gradients), ", "))]))):
                     batch = jax.jit(jax.vmap(f.kernel))(As)
-                    assert batch[2].tolist() == [False, True, False, True]
+                    assert batch[-1].tolist() == [False, True, False, True]
                     for i, A in enumerate(As):
                         for got, one in zip(batch, jax.jit(f.kernel)(A)):
                             same(got[i], one, False if i % 2 == 0 else True)
                     np.testing.assert_allclose(jax.jit(jax.vmap(jax.grad(g.kernel)))(As), expected, rtol=1e-6, atol=1e-7)
                 assert [x.shape for x in eigen.kernel(np.zeros((0, 0)))] == [(0,), (0, 0), ()]
                 assert [x.shape for x in qr.kernel(np.zeros((4, 0)))] == [(4, 0), (0, 0), ()]
+                assert [x.shape for x in svd.kernel(np.zeros((4, 0)))] == [(4, 0), (0,), (0, 0), ()]
                 """
             program *= """
                 try:
@@ -382,7 +465,14 @@ end
             output = IOBuffer()
             @test success(pipeline(`$RK_JAX_PYTHON $script`; stdout = output, stderr))
             rows = [parse.(Float64, split(line)[2:end]) for line in eachline(seekstart(output)) if startswith(line, "FACTORS")]
-            @test length(rows) == length(eigens) + length(qrs)
+            @test length(rows) == length(eigens) + length(qrs) + length(svds) + length(LSQ_CASES)
+            for ((A, b), row) in zip(LSQ_CASES, rows[(end - length(LSQ_CASES) + 1):end])
+                expected = rk_try_least_squares(A, b)
+                @test row[end] == last(expected) && same_lsq(row[1:(end - 1)], expected)
+            end
+            for (A, row) in zip(svds, rows[(length(eigens) + length(qrs) + 1):end])
+                @test same_svd_row(A, row)
+            end
             for (A, row) in zip(eigens, rows)
                 @test same_eigen_row(A, row)
             end
@@ -428,7 +518,8 @@ const ENTRIES = [cpp_entry(spec; want, name) for (spec, want, name) in (
     (try_factor, (:L, :ok), :try_factor), (try_solve, (:z, :ok), :try_solve),
     (try_upper, (:Z, :ok), :try_upper), (try_transposed, (:z, :ok), :try_transposed),
     (try_loss, :loss, :try_loss), (try_metric, :loss, :try_metric),
-    (try_eigen, (:values, :vectors, :ok), :try_eigen), (try_qr, (:Q, :R, :ok), :try_qr))]
+    (try_eigen, (:values, :vectors, :ok), :try_eigen), (try_qr, (:Q, :R, :ok), :try_qr),
+    (try_svd, (:U, :S, :V, :ok), :try_svd), (try_lsq, (:x, :ok), :try_lsq))]
 
 @testset "success as a value: C++" begin
     @test_throws CppEmissionError cpp_source(try_factor; want = :L, runtime = :exceptions)
@@ -470,6 +561,18 @@ const ENTRIES = [cpp_entry(spec; want, name) for (spec, want, name) in (
                 expected = rk_try_qr(A)
                 @test status == 0 && got === expected[3] && same_qr(A, (Q, R), expected)
             end
+            for A in [SVD_DISTINCT; SVD_REPEATED; QR_FAIL; [zeros(4, 0)]]
+                status, U, S, V, got = call(handle, :try_svd, (MatrixOut, VectorOut, MatrixOut), A)
+                expected = rk_try_svd(A)
+                @test status == 0 && got === expected[4] && same_svd(A, (U, S, V), expected)
+            end
+            for (A, b) in [LSQ_CASES; [(zeros(4, 0), ones(4))]]
+                status, x, got = call(handle, :try_lsq, VectorOut, A, b)
+                expected = rk_try_least_squares(A, b)
+                @test status == 0 && got === last(expected) && same_lsq(x, expected)
+            end
+            @test first(call(handle, :try_lsq, VectorOut, ones(3, 2), ones(2))) == 1
+            @test first(call(handle, :try_svd, (MatrixOut, VectorOut, MatrixOut), zeros(0, 3))) == 1
             @test first(call(handle, :try_eigen, (VectorOut, MatrixOut), zeros(2, 3))) == 1
             # A wrong shape is an argument error, status 1, not a failure.
             @test first(call(handle, :try_factor, MatrixOut, zeros(2, 3))) == 1
@@ -507,6 +610,7 @@ end
             cases = [A for A in CASES if size(A, 1) <= 8]
             eigens = [EIGEN_DISTINCT; EIGEN_REPEATED; EIGEN_FAIL]
             qrs = [QR_FULL; QR_DEFICIENT; QR_FAIL]
+            svds = [SVD_DISTINCT; SVD_REPEATED; QR_FAIL]
             write(joinpath(dir, "driver.mjs"), """
             import { readFileSync } from 'node:fs';
             import { bind } from './bindings.mjs';
@@ -525,12 +629,29 @@ end
               const e = rk.try_eigen({ A });
               console.log([...e.values, ...e.vectors.data, Number(e.ok)].map(v => v.toPrecision(17)).join(' '));
             }
+            for (const [A, b] of [$(join(("[$(js(A)), $(js(b))]" for (A, b) in LSQ_CASES), ", "))]) {
+              const f = rk.try_lsq({ A, b });
+              console.log(['LSQ', ...[...f.x, Number(f.ok)].map(v => v.toPrecision(17))].join(' '));
+            }
+            for (const A of [$(join(js.(svds), ", "))]) {
+              const f = rk.try_svd({ A });
+              console.log(['SVD', ...[...f.U.data, ...f.S, ...f.V.data, Number(f.ok)].map(v => v.toPrecision(17))].join(' '));
+            }
             for (const A of [$(join(js.(qrs), ", "))]) {
               const f = rk.try_qr({ A });
               console.log([...f.Q.data, ...f.R.data, Number(f.ok)].map(v => v.toPrecision(17)).join(' '));
             }
             """)
             lines = readlines(`$node $(joinpath(dir, "driver.mjs")) $wasm`)
+            svd_rows = [parse.(Float64, split(line)[2:end]) for line in lines if startswith(line, "SVD")]
+            lsq_rows = [parse.(Float64, split(line)[2:end]) for line in lines if startswith(line, "LSQ")]
+            for ((A, b), row) in zip(LSQ_CASES, lsq_rows)
+                expected = rk_try_least_squares(A, b)
+                @test row[end] == last(expected) && same_lsq(row[1:(end - 1)], expected)
+            end
+            for (A, row) in zip(svds, svd_rows)
+                @test same_svd_row(A, row)
+            end
             for (A, line) in zip(cases, lines)
                 n = size(A, 1)
                 L, ok = rk_try_cholesky_lower(A)
@@ -539,8 +660,8 @@ end
                 @test values[1] == values[2] == ok
                 @test same(ok, reshape(values[3:(2 + n^2)], n, n), Matrix(L)) && same(ok, values[(3 + n^2):end], z)
             end
-            @test length(lines) == length(cases) + length(eigens) + length(qrs)
-            rows = [parse.(Float64, split(line)) for line in lines[(length(cases) + 1):end]]
+            @test length(lines) == length(cases) + length(eigens) + length(qrs) + length(svds) + length(LSQ_CASES)
+            rows = [parse.(Float64, split(line)) for line in lines[(length(cases) + 1):end] if !startswith(line, r"SVD|LSQ")]
             for (A, row) in zip(eigens, rows)
                 @test same_eigen_row(A, row)
             end
