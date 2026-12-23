@@ -73,6 +73,30 @@ end
 @case sqrt.(exp.(x))
 @case x ./ (2 .* exp.(y))
 
+# Plates: a cell over matrices, and one that reads a group's entry.
+@kernel plate_matrices(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    cells = plate(A, B) do a, b
+        (a - b)^2
+    end
+    total = sum(cells)
+    return total
+end
+function plain_matrices(A, B)
+    total = 0.0
+    @inbounds @simd for i in eachindex(A, B)
+        total += (A[i] - B[i])^2
+    end
+    total
+end
+
+@testset "a plate over matrices against a plain loop" begin
+    A, B = [sin(i * j) for i in 1:100, j in 1:20], [cos(i + j) for i in 1:100, j in 1:20]
+    for k in (prepare(plate_matrices), prepare_nonallocating(plate_matrices, A, B))
+        @test k(A, B) ≈ plain_matrices(A, B) rtol = 1e-12
+        @test least_ratio(k, plain_matrices, A, B) < LIMIT
+    end
+end
+
 @testset "speed against plain Julia" begin
     args = (0.3, 0.6, [sin(3i) for i in 1:1000], [1.5 + sin(5i) for i in 1:1000])
     @testset "$name" for (name, kernel, plain) in CASES

@@ -3463,6 +3463,13 @@ function _authored_plate_unconditional_group(
         position in atomic && return false
         type = valtype(callvalues[position])
         type <: AbstractVector || type <: Tuple
+    end && return true
+    # A recipe that reads every argument the plate runs over: from one
+    # coordinate to the next, at least one of them moves to another entry,
+    # whatever their shapes.
+    read = Set{Int}(positions[root] for root in roots)
+    !isempty(roots) && _all_of(eachindex(callvalues)) do position
+        position in read || position in atomic || valtype(callvalues[position]) <: Number
     end
 end
 

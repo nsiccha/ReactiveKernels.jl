@@ -86,6 +86,13 @@ end
     return ll
 end
 
+@kernel lvp_shapes(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    cells = plate(A, B) do a, b
+        shared = exp(a)
+        shared * b + b^2
+    end
+    return sum(cells)
+end
 @kernel lvp_scaled(x::Float64, c::Float64) = begin
     y::Float64 = x * c
 end
@@ -153,6 +160,13 @@ end
     @test product(Float64[], 2.0) == 1.0
     largest = plate(lvp_scaled; have = (:x, :c), want = :y, batched = :x, reduce = :max)
     @test_throws Union{ArgumentError,MethodError} largest(Float64[], 2.0)
+end
+
+@testset "matrices of different shapes in one plate" begin
+    k = prepare(lvp_shapes)
+    for (A, B) in ((rand(3, 4), rand(3, 4)), (rand(1, 4), rand(3, 4)), (rand(3, 1), rand(1, 4)))
+        @test k(A, B) ≈ sum(exp.(A) .* B .+ B .^ 2) rtol = 1e-12
+    end
 end
 
 @testset "a plate over an iterator" begin
