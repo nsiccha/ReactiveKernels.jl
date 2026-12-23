@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.285
+## 0.2.286
 
 - **Fixed, wrong results:** three kinds of programs of `cpp_source` gave other
   numbers than Julia.
@@ -39,6 +39,24 @@ are recorded in the git history only.
   name of the array it runs over, as in `for v in y; y = y .+ 1.0; end`, read
   freed memory. The loop now reads a copy. It is refused where the body also
   writes entries of that array. The portable runtime was not affected.
+
+## 0.2.285
+
+- **Fixed:** `cpp_source` and `jax_source` refused these kernels made by `plate_partition`,
+  which run in Julia. All of them now translate.
+  - One of the plates reads a computed scalar, or a fixed entry `z[1]` of a value that is
+    computed by rows.
+  - The cells gather from a value computed by rows with `_readonly_gather`, as
+    ReactiveKernelsPPL writes it (only C++ refused this one).
+  - The sorted tables that `cpp_data_split` prepares are inputs of the kernel, or fields of a
+    record of data (only JAX refused this one). For prepared data, `prepare_data` checks that
+    a table has each row once, and each label costs only its own rows.
+- **Fixed:** `jax_source` refused a kernel that is called in one arm of a branch and
+  concatenates arrays, as in `on ? tail(w) : 0.0` with `vcat(w, 0.0)` in `tail`.
+- **Changed:** `ReactiveKernels.record_input` leaves out the recipes that compute a listed
+  port. Before, the kernel could compute the port again and ignore the field, and so
+  sorted the tables of a partition in every call. A cut of the new kernel that has
+  neither the record nor that port can no longer compute the port.
 
 ## 0.2.284
 

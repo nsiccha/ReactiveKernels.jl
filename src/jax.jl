@@ -8531,9 +8531,12 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.diagm), arg
     _PyVal(result.code, result.T, result.static, result.extent, "", isempty(result.extent) ? 0 : 3)
 end
 
-# The native body's product companion computes Base's `*` (core.jl).
-_jax_function_call(ctx::_JaxContext, ::typeof(_native_mul), args::Vector{_PyVal}) =
-    _jax_function_call(ctx, *, args)
+# The native body's companions of Base's `*` and concatenations compute what
+# those do (core.jl). A kernel called in an arm of a branch is read as that body.
+for (native, f) in ((_native_mul, *), (_native_vcat, vcat), (_native_hcat, hcat), (_native_hvcat, hvcat))
+    @eval _jax_function_call(ctx::_JaxContext, ::typeof($native), args::Vector{_PyVal}) =
+        _jax_function_call(ctx, $f, args)
+end
 # A transposed padded matrix is padded along the swapped axes.
 for f in (adjoint, transpose)
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})

@@ -766,6 +766,8 @@ end
 function _cpp_gather_call(ctx, f, args)
     length(args) == (f === _readonly_gather_runs ? 3 : 2) || _cpp_error(ctx,
         "`", f, "` takes ", f === _readonly_gather_runs ? "three" : "two", " operands")
+    # A value computed by rows is read at one row, as `x[i]` of it is.
+    args[1] isa _CppCellRows && return _cpp_cell_read(ctx, args[1], _cpp_value(ctx, args[2]))
     array, index = _cpp_value(ctx, args[1]), _cpp_value(ctx, args[2])
     readonly = f !== _gather_copy
     _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index; owned = !readonly)
