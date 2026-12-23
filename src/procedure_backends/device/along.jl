@@ -97,7 +97,8 @@ end
 @inline _reshaped(a::ArenaArray{T}, dims::Dims) where {T} = ArenaArray{T}(a.arena, a.before, dims)
 Broadcast.BroadcastStyle(::Type{<:Positions}) = ArenaStyle()
 
-# The entries at positions.
+# The entry at a position, and the entries at several.
+Base.@propagate_inbounds Base.getindex(a::DeviceArray{T,N}, at::CartesianIndex{N}) where {T,N} = a[Tuple(at)...]
 @inline function Base.getindex(a::DeviceArray{T,N}, at::Positions{N}) where {T,N}
     out = allocate(a.arena, T, status(a.arena) == 0 ? size(at) : map(_ -> 0, size(at)))
     for i in 1:length(out)
@@ -122,14 +123,18 @@ end
 end
 @inline _positions(places::DeviceArray{Int,1}, axis::Int) = places
 @inline _positions(places::DeviceArray, axis::Int) = Positions(places, size(places), axis)
-@inline function _extremes(f, a::DeviceArray{T,1}, ::Colon) where {T}
+# Of the whole array: an integer for a vector, as in Julia, else a `CartesianIndex`.
+@inline function _extremes(f, a::DeviceArray, ::Colon)
     length(a) == 0 && fail!(a.arena, EMPTY)
     at = 1
     for i in 2:length(a)
         at = ifelse(_displaces(f, _read(a, at), _read(a, i)), i, at)
     end
-    at
+    _position_of(a, at)
 end
+@inline _position_of(a::DeviceArray{T,1}, at::Int) where {T} = at
+@inline _position_of(a::DeviceArray{T,N}, at::Int) where {T,N} =
+    CartesianIndex(ntuple(k -> _coordinate(size(a), k, at - 1), Val(N)))
 @inline Base.argmin(a::DeviceArray; dims = :) = _extremes(argmin, a, dims)
 @inline Base.argmax(a::DeviceArray; dims = :) = _extremes(argmax, a, dims)
 @inline Base.findmin(a::DeviceArray; dims = :) = (at = argmin(a; dims); (a[at], at))

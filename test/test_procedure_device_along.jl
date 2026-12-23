@@ -38,6 +38,13 @@ plain(x) = x
             fill!(numbers, 0)
         end
     end
+    # Of a whole array: an integer for a vector, a `CartesianIndex` for a matrix.
+    for x in (ALONG_X, cube, [2.0, 0.0, -0.0, 7.0, 7.0]), f in (argmin, argmax, findmin, findmax, x -> x[argmin(x)])
+        y = into(x)
+        @test isequal(f(y), f(x))
+        @test bytes_of(f, y) == 0
+        fill!(numbers, 0)
+    end
     y = into(ALONG_X)
     at = argmin(y; dims = 2)
     @test getindex.(vec(at), 2) == ALONG_LOWEST && at[3] == at[3, 1] == CartesianIndex(3, 2)
