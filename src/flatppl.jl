@@ -313,7 +313,7 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=ex
             # arguments once and translate the guard with the usual reader.
             formals = [rename(x, "arg$i") for (i,x) in enumerate(args)]
             scope = local_context(ctx)
-            foreach((x, a) -> know!(scope, x, known(ctx, a)), formals, args)
+            foreach((x, a) -> know!(scope, x, fact(ctx, a)), formals, args)
             result = source!(scope, f.call, formals, source; mod)
             y = scalar_helper!(ctx, formals, args, result)
             return y.element === Int ? know!(ctx, y, known(scope, result)) : y
@@ -774,6 +774,10 @@ _flatppl_elementwise(ctx, f) = nothing
 const NOT_A_NUMBER = "divide(0.0, 0.0)"
 
 function scalar!(ctx, f, args; broadcast=false)
+    y = scalar_call!(ctx, f, args; broadcast)
+    keeps_nonnegative(ctx, f, args) ? nonnegative!(ctx, y) : y
+end
+function scalar_call!(ctx, f, args; broadcast=false)
     n = axis(args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
@@ -859,12 +863,12 @@ function scalar!(ctx, f, args; broadcast=false)
     # The body keeps what the binding fixes about an integer or a flag, so it
     # can settle a check such as `n >= 0 || throw(...)`.
     inner = local_context(ctx)
-    formals = [know!(inner, Term("arg$i", x.element, nothing, x.bounds), known(ctx, x))
+    formals = [know!(inner, Term("arg$i", x.element, nothing, x.bounds), fact(ctx, x))
                for (i,x) in enumerate(args)]
     result = broadcast ? _flatppl_function_call(inner, f, formals) : nothing
     result === nothing && (result = helper!(inner, f, formals))
     y = scalar_helper!(ctx, formals, args, result)
-    y isa Term && result isa Term && y.element in (Int, Bool) ? know!(ctx, y, known(inner, result)) : y
+    y isa Term && result isa Term ? know!(ctx, y, fact(inner, result)) : y
 end
 
 # Julia's functions of one real number that FlatPPL has under the same name,
@@ -1001,7 +1005,7 @@ function arm_call!(translate, ctx, args, active)
             i += 1
             literal(x) && return x
             push!(actual, x)
-            push!(names, know!(inner, Term("arg$i", x.element, nothing, x.bounds), known(ctx, x)))
+            push!(names, know!(inner, Term("arg$i", x.element, nothing, x.bounds), fact(ctx, x)))
             last(names)
         end
     end
@@ -1015,7 +1019,7 @@ function arm_call!(translate, ctx, args, active)
     active === nothing || (push!(names, condition); push!(actual, active))
     lifted = scalar_helper!(ctx, names, actual, result)
     result isa Term || return each_term(place, lifted)
-    know!(ctx, place(lifted), known(inner, result))
+    know!(ctx, place(lifted), fact(inner, result))
 end
 
 is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
@@ -1441,7 +1445,7 @@ local_context(ctx) = merge(ctx, (; indices=empty(ctx.indices), offsets=empty(ctx
 function formal_arg(ctx, inner, x, name)
     param = rename(x, name)
     haskey(ctx.indices, x) && (inner.indices[param] = ctx.indices[x])
-    x.n === nothing && know!(inner, param, known(ctx, x))
+    x.n === nothing && know!(inner, param, fact(ctx, x))
     param
 end
 

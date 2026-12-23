@@ -52,6 +52,30 @@ select_lane(c, a, b) = c === missing ? (a === b ? a : missing) : c ? a : b
 divide_lane(a, b) = a === missing || b === missing || b == 0 || (b == -1 && a == typemin(Int)) ?
     missing : div(a, b)
 
+# A real that is never a negative number, for every value of the inputs. It can
+# be NaN or infinite: then the calculation failed, or left the range of reals.
+# Real inputs are arguments of the target, so only operations settle this.
+struct NeverNegative end
+function never_negative(ctx, x)
+    x isa Term || return false
+    x.element === Int && return x.bounds !== nothing && first(x.bounds) >= 0
+    x.element === Float64 || return false
+    get(ctx.values, mapped(x, false), nothing) === NeverNegative() && return true
+    value = literal_value(ctx, x)
+    value !== nothing && value >= 0
+end
+function keeps_nonnegative(ctx, f, args)
+    any(g -> g === f, (exp, RK._native_exp, abs, abs2, sqrt)) && return true
+    (f === (*) || f === RK._native_mul) && length(args) == 2 && args[1] === args[2] && return true
+    f === ifelse && return length(args) == 3 && all(x -> never_negative(ctx, x), args[2:3])
+    any(g -> g === f, (+, *, RK._native_mul, /, inv, min, max, float)) &&
+        all(x -> never_negative(ctx, x), args)
+end
+nonnegative!(ctx, y) =
+    (y isa Term && y.element === Float64 && (ctx.values[mapped(y, false)] = NeverNegative()); y)
+# What a function may know of its argument: `known` for an integer or a flag.
+fact(ctx, x) = x isa Term && x.element === Float64 && never_negative(ctx, x) ? NeverNegative() : known(ctx, x)
+
 # Whether x is computed from array sizes alone, for every binding.
 function is_size(ctx, x)
     x.element === Int && x.n === nothing || return false
@@ -120,7 +144,7 @@ function select!(ctx, c, a::Term, b::Term)
     # Two whole vectors stay one, where two scalars of a cell are one per cell.
     is_vector(a) && is_vector(b) && (y = mapped(y, false))
     y.element === Int && defer!(ctx, y, ifelse, (c, a, b))
-    y
+    keeps_nonnegative(ctx, ifelse, (c, a, b)) ? nonnegative!(ctx, y) : y
 end
 select!(ctx, c, a, b) = unsupported("lazy branch: arms with different results")
 # Julia returns one of the arms, but FlatPPL's ifelse repeats a scalar along
