@@ -166,7 +166,10 @@ end
         @test results[4] == settings && all(b -> all(iszero, b), m.shadows)
         @test launch_bytes(m, numbers, results, inputs) == 0
         one = prepare_nonallocating(p; externals)
-        @test one(q[:, 3], control[:, 3], of(3), 7).q ≈ expected[3].q && bytes(one, (q[:, 3], control[:, 3], of(3), 7)) == 0
+        given = (q[:, 3], control[:, 3], of(3), 7)
+        @test one(given...).q ≈ expected[3].q
+        bytes(one, given)
+        @test bytes(one, given) == 0
         # A constant that all slots share.
         launch!(m, numbers, results, (q, Shared(control[:, 1]), settings, 0))
         @test results[2] ≈ [slope(q[:, s], control[:, 1], of(s))[1] for s in 1:slots]
