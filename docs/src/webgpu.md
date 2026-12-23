@@ -67,9 +67,10 @@ The page gives a list as an array of arrays. With `shared`, all items read the o
 runner.run({ items, inputs: { x, rows: [[1, 2, 4], [3]] }, sizes: { total: [2], joined: [4] } });
 ```
 
-Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], []]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
+Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], [4, 3, 1]]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
 
 - **`sizes`:** give the sizes of the results when the lengths are not those of the example. All items have results of one size, and an item whose result has another size fails.
+- **`storage`:** longer lists than in the example can need more memory, and then `failures` is -1. Make the example as long as the longest list, or give `run` the numbers that one item may hold at a time: `storage: { Float64: 200, Int64: 50 }`.
 - **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
 
 ### A page with sliders

@@ -30,6 +30,8 @@ are recorded in the git history only.
   it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
   method with such a kernel without allocation after the first call.
   `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- An item of a shader that needs more storage than it has always gives -1. Before, it
+  gave another number where that happened inside a kernel.
 - `wgsl_source` names an input whose type a shader cannot take, in a
   `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
 - The JavaScript module of `wgsl_source` suits a page that runs the same shader

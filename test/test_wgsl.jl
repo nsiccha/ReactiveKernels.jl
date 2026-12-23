@@ -451,6 +451,12 @@ end
     ends = [isempty(v) ? -1.0 : v[end] for v in r.w]
     longest = maximum(length, rows)
 end
+# Every vector is made after another array, so it moves to where the one before ends.
+@kernel wgsl_shares(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+    shares::Vector{Vector{Float64}} = [x[r] ./ sum(x[r]) for r in rows]
+    joined::Vector{Float64} = reduce(vcat, shares)
+end
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
     xs = [x .+ i for i in 1:items]
@@ -490,6 +496,16 @@ end
         @test iszero.(got["failures"]) == [true, false, false]
         @test_throws "\"rows\" is an array with one array for each item, each of arrays of numbers" rk_wgsl_evaluate(own, (; x = given, rows = lists[1]), items)
         @test_throws "\"rows\" is one array of arrays of numbers" rk_wgsl_evaluate(shared, (; x = given, rows = rows_of), items)
+        # Its inputs find storage and its vectors do not, and then with enough of it.
+        long, want_of = [[1, 2, 3, 4], [4, 3, 2, 1], [1, 1, 1]], (:total, :joined)
+        shares = wgsl_source(wgsl_shares, x, [[1, 2, 4], [3]]; want = want_of, shared = (:rows,))
+        sizes = "{ total: [3], joined: [11] }"
+        @test rk_wgsl_evaluate(shares, (; x = given, rows = long), items; sizes)["failures"] == fill(-1, items)
+        got = rk_wgsl_evaluate(shares, (; x = given, rows = long), items; sizes = sizes * ", storage: { Float64: 60, Int64: 20 }")
+        native = [prepare(wgsl_shares; want = want_of)(x, long) for x in xs]
+        @test all(iszero, got["failures"])
+        @test got["total"] ≈ reduce(vcat, first.(native)) rtol = 1e-6
+        @test got["joined"] ≈ reduce(vcat, last.(native)) rtol = 1e-6
         for n in (3, 1, 2)
             got = rk_wgsl_evaluate(cells, (; x = given, n), items; sizes = "{ joined: [$(4n)] }")
             @test all(iszero, got["failures"])

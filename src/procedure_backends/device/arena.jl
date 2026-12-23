@@ -607,7 +607,7 @@ end
 @inline function _move_down!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T}
     buffer = _buffer(T, arena.buffers)
     for i in 1:n
-        @inbounds buffer[_flat(arena, to + i)] = buffer[_flat(arena, at + i)]
+        _set!(buffer, _get(buffer, _flat(arena, at + i)), _flat(arena, to + i))
     end
 end
 # An array without entries at no place, for a name that is written before it is read.
