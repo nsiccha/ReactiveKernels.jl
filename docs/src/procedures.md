@@ -73,6 +73,30 @@ downhill(x) = (sum(abs2, x) / 2, -x)
 interpret(descent, [1.0, -2.0], 0.5, 3; externals = (; slope = downhill))
 ```
 
+## Loops that can run together
+
+A loop runs in order. `independent = true` states that no pass reads or replaces a slice that another pass replaces, so a target may run all passes at once. Here each slot of a batch moves the column that `which` names, and a slot that is not `active` is padding.
+
+```@example methods
+moving(independent) = Procedure(:moving;
+    inputs = [:x => Matrix{Float64}, :step => Matrix{Float64}, :which => Vector{Int},
+        :active => Vector{Bool}, :slots => Int, :h => Float64],
+    outputs = :x,
+    body = [Repeat(:slots, [
+        ReadSlice(:go, :active, :k; dimension = 1),
+        If(:go, [
+            ReadSlice(:i, :which, :k; dimension = 1),
+            ReadSlice(:column, :x, :i; dimension = 2),
+            ReadSlice(:v, :step, :k; dimension = 2),
+            Call(:column, move, (:column, :v, :h)),
+            ReplaceSlice(:x, :x, :i, :column; dimension = 2)])]; index = :k, independent)])
+batch = ([1.0 2.0 3.0], [1.0 1.0 1.0], [3, 1, 1], [true, true, false], 3, 0.5)
+@assert interpret(moving(true), batch...) == interpret(moving(false), batch...)
+interpret(moving(true), batch...)
+```
+
+In JAX such a loop is one `jax.vmap`, and every array is written once after it, without the slots that are skipped. The other targets run the passes in order. `interpret` checks the statement as it runs. Printed code does not.
+
 ## Transforms
 
 A transform takes a form and returns a form, so every target gets it. They apply in this order, and each is optional.
