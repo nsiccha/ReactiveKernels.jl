@@ -181,6 +181,12 @@ end
     parts = [sum(random_normals(key, 10 * j, 2)) for j in 1:3]
     e = sum(abs2, p) / 2 + sum(parts)
 end
+@kernel jittered(key::Int64, q::Vector{Float64}) = begin
+    q_new = q .+ ReactiveKernels.random_normals(key, 3, length(q))
+end
+@kernel positives(key::Int64, n::Int64) = begin
+    above = count(>(0.0), random_normals(key, 0, n))
+end
 @testset "draws in a slot's storage" begin
     draw(f) = FunctionCallee(nameof(f), f)
     p = Procedure(:drawn; inputs = [:key => Int, :step => Int, :q => V, :n => Int, :shape => Float64, :e => Float64], outputs = (:q, :e, :z, :u, :g),
@@ -189,6 +195,13 @@ end
             Call(:g, draw(random_gammas), (:key, :step, :n, :shape))])
     # The numbers of ordinary Julia for the same key and counter, one key per slot.
     check(p, 3, ([7, -8, 2^40 + 9], [2, 1, 3], [0.1 0.2 0.3; 1.0 2.0 3.0; 0.0 0.5 -0.5], 4, 1.5, 0.0))
+    # Called with the module, and in a method that holds no number of their type.
+    named = Procedure(:named; inputs = [:key => Int, :q => V], outputs = (:q,), body = [Call(:q, KernelCallee(jittered; want = :q_new), (:key, :q))])
+    check(named, 3, ([7, -8, 9], [0.1 0.2 0.3; 1.0 2.0 3.0]))
+    counting = Procedure(:counting; inputs = [:key => Int, :n => Int], outputs = (:above,), body = [Call(:above, KernelCallee(positives; want = :above), (:key, :n))])
+    numbers, above = fill(-1, 3), zeros(Int, 3)
+    launch!(prepare_device(counting, 3; storage = storage_needed(counting, 7, 4)), numbers, (above,), ([7, -8, 9], 4))
+    @test all(iszero, numbers) && above == [interpret(counting, key, 4) for key in (7, -8, 9)]
 end
 
 @testset "on a backend of KernelAbstractions that the caller names" begin

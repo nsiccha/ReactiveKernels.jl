@@ -225,6 +225,64 @@ end
     @test_throws ProcedureError prepare_device(p, slots; storage = storage_needed(p, x[:, 1], y[:, 1], t[:, :, 1], 2, 0.5, (pairs[1][:, 1], 7)), keep = (; other = 1.0))
 end
 
+@testset "what is kept and given back elsewhere" begin
+    V, M, R = Vector{Float64}, Matrix{Float64}, @NamedTuple{a::Vector{Float64}, b::Vector{Float64}}
+    f(name, g; outputs = 1) = FunctionCallee(name, g; outputs)
+    run!(m, results, inputs) = (n = fill(-1, m.slots); launch!(m, n, results, inputs); n)
+    # An input that the method updates in place, but does not return, stays as it was.
+    p = Procedure(:tabled; inputs = [:x => V, :table => M, :n => Int], outputs = (:s,),
+        body = [Call(:c, f(:column, (x, n) -> x .+ n), (:x, :n)), ReplaceSlice(:table, :table, :n, :c; dimension = 2), Call(:s, f(:total, sum), :table)])
+    x, zero_table = [1.0, 2.0], zeros(2, 3)
+    for form in (p, update_in_place(p))
+        storage = storage_needed(form, x, zero_table, 2; keep = (:table,))
+        @test all(last.(storage_bound(form, x, zero_table, 2; keep = (:table,))) .>= last.(storage))
+        m, s = prepare_device(form, 2; storage, keep = (; table = zero_table)), zeros(2)
+        for n in (1, 2)
+            @test run!(m, (s,), ([1.0 1.0; 2.0 2.0], m.kept.table, n)) == [0, 0] && s == fill(3.0 + 2n, 2) && all(iszero, kept(m, :table))
+        end
+    end
+    # Named tuples by their names, in the example, in `keep!` and in a launch.
+    turned = Procedure(:turned; inputs = [:r => R], outputs = (:r,), body = [Call(:r, f(:turn, r -> (; a = 2 .* r.a, b = r.b)), :r)])
+    given = (; b = [20.0 30.0], a = [1.0 2.0])
+    for example in ((; a = zeros(1), b = zeros(1)), (; b = [0], a = [0]))
+        m = prepare_device(turned, 2; storage = storage_needed(turned, (; a = [1.0], b = [1.0]); keep = (; r = example)), keep = (; r = example))
+        keep!(m, :r, given)
+        @test kept(m, :r) == (; a = [1.0 2.0], b = [20.0 30.0]) && run!(m, (m.kept.r,), (m.kept.r,)) == [0, 0] && kept(m, :r).a == [2.0 4.0]
+        out = (; b = zeros(1, 2), a = zeros(1, 2))
+        @test run!(m, (out,), (m.kept.r,)) == [0, 0] && out == (; b = [20.0 30.0], a = [4.0 8.0])
+        @test_throws "1 parts for one with the names" keep!(m, :r, ([1.0 2.0],))
+        @test_throws "the names (:a, :c)" keep!(m, :r, (; a = [1.0 2.0], c = [1.0 2.0]))
+    end
+    # A value that is only a result, and one whose example is another kind of number.
+    last_one = Procedure(:last_one; inputs = [:q => V, :e => Float64], outputs = (:q, :e, :last),
+        body = [Assign(:last, :q), Call(:q, f(:twice, q -> 2 .* q), :q), Call(:e, f(:total, sum), :q)])
+    keep = (; q = zeros(2), e = 0, last = zeros(2))
+    storage = storage_needed(last_one, x, 0.0; keep)
+    @test storage == storage_needed(last_one, x, 0.0; keep = keys(keep)) && all(last.(storage_bound(last_one, x, 0.0; keep)) .>= last.(storage))
+    m = prepare_device(last_one, 2; storage, keep)
+    keep!(m, :q, [1.0 2.0; 0.5 0.25])
+    @test run!(m, (m.kept.q, m.kept.e, m.kept.last), (m.kept.q, m.kept.e)) == [0, 0]
+    @test kept(m, :last) == [1.0 2.0; 0.5 0.25] && kept(m, :q) == 2 .* kept(m, :last) && kept(m, :e) == [3.0, 4.5]
+    @test_throws "cannot keep `q`" prepare_device(last_one, 2; storage, keep = (; q = 1.0))
+    @test_throws "no input and no result `other`" storage_needed(last_one, x, 0.0; keep = (:other,))
+end
+
+@testset "a callee that gives one of two arrays" begin
+    V = Vector{Float64}
+    # One of them is shared by all slots, the other one is the slot's own.
+    pick, pair = FunctionCallee(:pick, (b, x, y) -> b ? x : y), FunctionCallee(:pair, (b, x, y) -> (b ? x : y, b ? y : x); outputs = 2)
+    p = Procedure(:picked; inputs = [:x => V, :b => Bool], outputs = (:w, :u, :v),
+        body = [Call(:y, FunctionCallee(:twice, x -> 2 .* x), :x), Call(:w, pick, (:b, :x, :y)), Call((:u, :v), pair, (:b, :x, :y))])
+    x, b, slots = [1.0, 2.0], [true, false, true], 3
+    # The slot copies the shared one, so it needs more where that is the one given.
+    @test_throws "`pick` takes depends on" storage_bound(p, Shared(x), false)
+    m = prepare_device(p, slots; storage = storage_needed(p, Shared(x), true))
+    numbers, results = fill(-1, slots), ntuple(_ -> zeros(2, slots), 3)
+    @test launch!(m, numbers, results, (Shared(x), b)) == zeros(slots)
+    @test all(s -> map(r -> r[:, s], results) == Tuple(interpret(p, x, b[s])), 1:slots)
+    @test launched_bytes(m, numbers, results, (Shared(x), b)) == 0
+end
+
 # The bound from the steps against what the runs of a case need: runs whose arrays
 # have the same sizes share one bound, and one of them comes near it.
 @testset "a bound on the storage from the form" begin
@@ -275,6 +333,30 @@ end
     # An integer among the inputs has the size it sets.
     taken = Procedure(:taken; inputs = [:x => V, :n => Int], outputs = (:y,), body = [Call(:y, f(first_ones), (:x, :n))])
     @test storage_bound(taken, x, 2) == storage_needed(taken, x, 2)
+    # Refused as well: what a callee takes depends on a value that these inputs hide.
+    both(x) = copy(x) .* copy(x)
+    heavy(x, b) = b ? sum(both(x)) : sum(x)
+    beyond(x, h) = h > 1 ? sum(both(x)) : sum(x)
+    segment(x, at, k) = sum(copy(x[at[k]:at[k+1]-1]))
+    between(x, a, b) = x[a:b]
+    powers(x, n) = (n in (2, 4, 8) || throw(ArgumentError("a power of two")); sum(copy(x[1:n])))
+    rounded(k) = x -> round(Int, x[k])
+    called(name, inputs, g, names = first.(inputs); before = []) = Procedure(name; inputs, outputs = (:s,), body = [before; Call(:s, FunctionCallee(name, g), Tuple(names))])
+    @test_throws "`heavy` takes depends on" storage_bound(called(:heavy, [:x => V, :b => Bool], heavy), x, false)
+    @test_throws "`heavy` takes depends on" storage_bound(called(:heavy, [:x => V], heavy, (:x, :b); before = [Call(:b, FunctionCallee(:large, x -> sum(x) > 100), :x)]), x)
+    @test_throws "`beyond` takes depends on" storage_bound(called(:beyond, [:x => V, :h => Float64], beyond), x, 0.1)
+    @test_throws "`segment` takes depends on" storage_bound(called(:segment, [:x => V, :at => Vector{Int}, :k => Int], segment), x, [1, 2, 3, 4], 1)
+    @test_throws "`between` takes depends on" storage_bound(Procedure(:between; inputs = [:x => V], outputs = (:y,),
+        body = [Call(:a, FunctionCallee(:first, rounded(1)), :x), Call(:b, FunctionCallee(:second, rounded(2)), :x), Call(:y, f(between), (:x, :a, :b))]), [2.0, 3.0, 0.0, 0.0])
+    @test_throws "`powers`" storage_bound(called(:powers, [:x => V, :levels => Vector{Int}], powers, (:x, :n);
+        before = [Literal(:i, 1), ReadSlice(:n, :levels, :i; dimension = 1)]), collect(1.0:8), [4])
+    # A name that nothing reads after two paths meet may differ between them.
+    scratch = Procedure(:scratch; inputs = [:x => V, :b => Bool], outputs = (:s,),
+        body = [If(:b, [Call(:y, f(longer), :x), Call(:s, f(total), :y)], [Call(:y, f(twice), :x), Call(:s, f(total), :y)])])
+    @test storage_bound(scratch, x, false) == storage_needed(scratch, x, true)
+    # Two kept arrays that trade places are moved out of each other's way.
+    trade = Procedure(:trade; inputs = [:pair => Tuple{V,V}], outputs = (:pair,), body = [Call(:pair, FunctionCallee(:turned, reverse), :pair)])
+    @test entries(storage_bound(trade, (x, 2 .* x); keep = (:pair,))) >= entries(storage_needed(trade, (x, 2 .* x); keep = (:pair,))) == 6
 end
 
 # Julia compiles a method once, however often it is prepared.
@@ -469,6 +551,21 @@ end
     @test all(s -> y[:, s] ≈ use(pack(results[1][:, s], h[s]), x[:, s]), 1:slots)
     # A part with another number of slots is refused like any other array.
     @test_throws DimensionMismatch launch!(m, fill(-1, slots), (y,), ((results[2][1][:, 1:2], results[2][2]), x))
+end
+
+# An input that the method assigns before it reads it is not kept.
+@testset "a cut method that overwrites an input first" begin
+    V = Vector{Float64}
+    slope, half = External(:slope; inputs = (V,), outputs = (Float64, V)), FunctionCallee(:half, (p, g) -> p .+ 0.5 .* g)
+    p = Procedure(:step; inputs = [:q => V, :p => V, :g => V, :value => Float64], outputs = (:q, :p, :value),
+        body = [Call((:value, :g), slope, :q), Call(:p, half, (:p, :g)), Call(:q, half, (:q, :p)), Call((:value, :g), slope, :q), Call(:p, half, (:p, :g))])
+    down(q) = (-sum(abs2, q) / 2, -q)
+    down!((v, g), (q,), waiting) = foreach(s -> waiting[s] && ((v[s], g[:, s]) = down(q[:, s])), axes(q, 2))
+    q, v, g = [1.0 2.0; 3.0 4.0], [0.5 0.1; -0.5 0.2], fill(NaN, 2, 2)
+    m = prepare_device(cut_at(p, :slope), 2, down, q[:, 1], v[:, 1], g[:, 1], 0.0)
+    results = (zero(q), zero(q), zeros(2))
+    @test launch!(m, down!, fill(-1, 2), results, (q, v, g, zeros(2))) == [0, 0]
+    @test all(s -> map(r -> part(r, s), results) == Tuple(interpret(p, q[:, s], v[:, s], g[:, s], 0.0; externals = (; slope = down))), 1:2)
 end
 
 # Arrays that are reserved before the call and written after it.

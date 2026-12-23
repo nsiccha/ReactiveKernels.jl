@@ -39,21 +39,21 @@ results[1]
 ```
 
 - An array holds one item per column: its last axis is the items. A vector of numbers holds one number per item, and each item here takes its own number of steps.
-- A plain number is the same for all items, and so is an array marked `Shared`. It is not copied, also where the method passes it on inside a tuple.
-- A value that is a tuple is given as a tuple of such arrays.
+- A plain number is the same for all items, and so is an array marked `Shared`. It is read where it is, also where the method passes it on inside a tuple. An item gets a copy only if a branch or a loop gives the array's name another value, or a step writes into it.
+- A value that is a tuple is given as a tuple of such arrays, and a named tuple by its names.
 
-`failures` holds 0 for an item that succeeded, a position in `error_sites(walk)` for a failure the method states, and a negative number when an array operation failed. -1 means that the storage ran out.
+`failures` holds 0 for an item that succeeded, a position in `error_sites(walk)` for a failure the method states, and a negative number when an array operation failed. -1 means that the storage ran out. Where that happens in a call that has a position in `error_sites`, the item reports the position.
 
 ## How much storage
 
-`storage_needed` measures one run, so it sees only the branches that run takes. `storage_bound` takes the same arguments and works from the steps: it covers every branch and any number of passes, for arrays of these sizes.
+`storage_needed` measures one run, so it sees only the branches that run takes. `storage_bound` takes the same arguments and works from the steps: it covers every branch of the method and any number of passes, for arrays of these sizes and with these integers.
 
 ```@example devices
 @assert last.(storage_bound(walk, qs[:, 1], 0.0, target, 11, 0.1, 1)) >= last.(storage)
 storage_bound(walk, qs[:, 1], 0.0, target, 11, 0.1, 1)
 ```
 
-It refuses a method in which the size of an array depends on a computed value, and names the step. Then measure with the inputs that need most.
+Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
 
 ## State that stays between launches
 
@@ -62,7 +62,7 @@ A sampler launches the same method again and again on its own state. Name that s
 ```@example devices
 keep = (; q = zeros(2), energy = 0.0)
 arguments = (qs[:, 1], 0.0, target, 11, 0.1, 5)
-staying = prepare_device(walk, items; keep, storage = storage_needed(walk, arguments...; keep = (:q, :energy)))
+staying = prepare_device(walk, items; keep, storage = storage_needed(walk, arguments...; keep))
 keep!(staying, :q, qs)
 keep!(staying, :energy, 0.0)
 state = staying.kept
@@ -73,7 +73,7 @@ end
 kept(staying, :q)
 ```
 
-`staying.kept.q` stands for the value among the inputs and the results. As an input it is read where it is. As a result it is written only if the method changed it, so a state that no step touches costs nothing. `keep!` sets a value for all items and `kept` reads it. After a failure, an item's kept values mean nothing.
+`staying.kept.q` stands for the value among the inputs and the results. As an input it is read where it is. As a result it is written only if the method changed it, so a state that no step touches costs nothing. `keep!` sets a value for all items and `kept` reads it. After a failure, the kept values that an item was to return mean nothing.
 
 ## On a GPU, or on a backend you name
 
@@ -89,6 +89,6 @@ Elementwise expressions over the parameters and the data are computed where they
 
 ## Gradients between the kernels
 
-A gradient can also be made for all items at once, by a function that takes and fills arrays: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. Only the positions and the gradients leave the items' storage. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside.
+A gradient can also be made for all items at once, by a function that takes and fills arrays: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. Of the arrays, only the positions and the gradients leave the items' storage. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside.
 
 The [reference page](procedures-api.md) lists every function.

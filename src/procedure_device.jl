@@ -29,6 +29,8 @@ _draw_of(::typeof(random_uniforms)) = random_uniform
 _draw_of(::typeof(random_normals)) = random_normal
 _draw_of(::typeof(random_gammas)) = random_gamma
 @inline function ProceduresDevice.called(arena::ProceduresDevice.Arena, fill::_Fill, key, start, n, law...)
+    # A method without a value of this type has no storage for one.
+    ProceduresDevice._holds(arena, Float64) || return fill(key, start, n, law...)
     n < 0 && ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
     out = ProceduresDevice.allocate(arena, Float64, (max(Int(n), 0),))
     for i in 1:length(out)
@@ -41,6 +43,15 @@ end
 _names_fill(f::GlobalRef, mod) = isdefined(f.mod, f.name) && getglobal(f.mod, f.name) isa _Fill
 _names_fill(f::Symbol, mod) = mod !== nothing && _names_fill(GlobalRef(mod, f), mod)
 _names_fill(f, mod) = f isa _Fill
+# With its module written out, as `ReactiveKernels.random_normals`.
+_names_fill(f::Expr, mod) = Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode && f.args[2].value isa Symbol &&
+    (within = _module_named(f.args[1], mod); within !== nothing && _names_fill(GlobalRef(within, f.args[2].value), within))
+_module_named(x::Module, mod) = x
+_module_named(x::GlobalRef, mod) = isdefined(x.mod, x.name) ? _module_named(getglobal(x.mod, x.name), mod) : nothing
+_module_named(x::Symbol, mod) = mod === nothing ? nothing : _module_named(GlobalRef(mod, x), mod)
+_module_named(x::Expr, mod) = Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol ?
+    (within = _module_named(x.args[1], mod); within === nothing ? nothing : _module_named(GlobalRef(within, x.args[2].value), within)) : nothing
+_module_named(x, mod) = nothing
 _calls_fill(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _names_fill(ex.args[1], mod) || any(a -> _calls_fill(a, mod), ex.args))
 

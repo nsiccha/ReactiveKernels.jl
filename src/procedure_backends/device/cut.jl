@@ -6,7 +6,7 @@
 
 A cut method ready to run for a number of slots at once. The arrays it needs
 again after a call stay in the slots' storage between two entries; `values` has
-an array of all slots for every other value. [`launch!`](@ref) runs it.
+an array of all slots for every other value, the numbers among them. [`launch!`](@ref) runs it.
 """
 struct DeviceCut{M<:DeviceMethod,V<:AbstractVector{Int},B<:AbstractVector{Bool}}
     cut::Cut
@@ -24,7 +24,9 @@ between the kernels. One item runs first on the CPU, with the arguments
 `inputs` and `supply(request...)` for the calls; a cut at several names takes
 one function for each, `(; slope = f, scale = g)`. That run measures the storage
 one slot needs and the sizes of the arrays the method keeps, which are the
-same for every slot, so it has to make each call. `storage` can ask for more.
+same for every slot. So it has to make each call and to assign each of those
+arrays: a slot that assigns one that the run did not fails with the number -3.
+`storage` can ask for more.
 """
 function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pair{Type,Int}[],
                         externals::NamedTuple = NamedTuple(), to = identity)
@@ -163,5 +165,7 @@ function _launch_cut!(run!, d::DeviceCut, supply!::F, numbers::AbstractVector{In
     numbers
 end
 _fill!(to, x) = (to .= x; nothing)
+# An input that no entry reads: the method assigns it first.
+_fill!(::Nowhere, x) = nothing
 _fill!(to, x::Shared) = _fill!(to, x.array)
 _fill!(to::Several, x::Several) = foreach_of(_fill!, Tuple(to), Tuple(x))

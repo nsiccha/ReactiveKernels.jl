@@ -171,6 +171,14 @@ end
         launch!(m, numbers, results, (q, Shared(control[:, 1]), settings, 0))
         @test results[2] ≈ [slope(q[:, s], control[:, 1], of(s))[1] for s in 1:slots]
     end
+    # Parameters that all slots share: the slot's own copy carries the derivative.
+    start = Procedure(:start; inputs = [:q => V, :control => V, :settings => Settings], outputs = (:value, :g), body = [Assign(:x, :q), Call((:value, :g), steer, (:x, :control, :settings))])
+    externals = (; slope = DeviceGradient(steered, y))
+    m = prepare_device(start, slots; storage = storage_needed(start, q[:, 1], control[:, 1], of(1); externals) .|> (n -> first(n) => 2last(n)), externals, derivatives = true)
+    shared, own = (zeros(slots), zero(q)), (zeros(slots), zero(q))
+    @test all(iszero, launch!(m, fill(-1, slots), shared, (Shared(q[:, 2]), control, settings)))
+    launch!(m, fill(-1, slots), own, (repeat(q[:, 2], 1, slots), control, settings))
+    @test shared == own
     # A density that writes into one is refused.
     for writes in ((q, c, r, y) -> (c[1] = 0.0; sum(q)), (q, c, r, y) -> (c .= q; sum(c)), (q, c, r, y) -> (r.scale .*= 2; sum(q .* r.scale)),
             (q, c, r, y) -> (fill!(r.table, 0.0); sum(q)), (q, c, r, y) -> (view(c, 1:2) .= 1.0; sum(q .* c)))

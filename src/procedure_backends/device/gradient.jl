@@ -74,6 +74,8 @@ Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
 @inline _with_data(density::F, q, constants, data...) where {F} =
     @inline called(q.arena, density, unstored(q), _given(q.arena, constants)..., _given(q.arena, data)...)
 moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
+# The derivative is written beside the values of `q`, so `q` is the slot's own.
+@inline (c::DeviceGradient)(q::SharedArray, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {N} = c(copy(q), constants...)
 # In a kernel for another device the derivative is compiled with the kernel. On
 # the CPU that form looks its code up at every call, which allocates.
 @inline _autodiff(::Array) = autodiff

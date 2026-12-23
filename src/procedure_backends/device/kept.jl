@@ -2,7 +2,8 @@
 # first entries of its share of each buffer, at places that are the same in every
 # slot, and a run takes its storage after them. An input that is kept is read
 # where it is. A result that is kept moves to its place, unless it is there: an
-# array the method did not touch, or updated in place, costs nothing.
+# array the method did not touch costs nothing, nor does one that it updated in
+# place, if the array's place is where a result goes.
 
 """
     Kept{T,N}
@@ -21,6 +22,14 @@ const KeptNumber{T} = Kept{T,0}
 @inline _kept_array(arena::Arena, k::Kept{T}) where {T} = ArenaArray{T}(arena, k.before, k.dims)
 @inline load(arena::Arena, k::Kept) = _kept_array(arena, k)
 @inline load(arena::Arena, k::KeptNumber) = _read(_kept_array(arena, k), 1)
+# Updated in place where it is kept only if that is the place of a result as well.
+# Otherwise the launch would change a value that it was only given to read.
+@inline load_updated(arena::Arena, k::KeptNumber, results) = load(arena, k)
+@inline load_updated(arena::Arena, k::Kept, results) = (a = load(arena, k); _is_written(k, results) ? a : own_copy(a))
+@inline _is_written(k::Kept, result) = false
+@inline _is_written(k::Kept{T}, result::Kept{T}) where {T} = result.before == k.before
+@generated _is_written(k::Kept, results::Several) = Expr(:block, Expr(:meta, :inline),
+    foldr((j, rest) -> :(_is_written(k, getfield(results, $j)) || $rest), 1:fieldcount(results); init = false))
 
 # A result that is in the place of another one, which may be written first, is
 # copied to the storage after all places. So is one that Base has wrapped.
@@ -36,8 +45,9 @@ const KeptNumber{T} = Kept{T,0}
 end
 @inline ready_result!(arena::Arena, s::Several, value::Several) = _ready_each!(arena, s, value)
 @generated function _ready_each!(arena, s::Several, value::Several)
-    fieldcount(s) == fieldcount(value) || return :(throw(DimensionMismatch("tuples of different lengths meet")))
-    made = Expr(:tuple, (:(ready_result!(arena, getfield(s, $k), getfield(value, $k))) for k in 1:fieldcount(s))...)
+    partners = _partners(s, value)
+    partners === nothing && return _no_partners(s, value)
+    made = Expr(:tuple, (:(ready_result!(arena, getfield(s, $j), getfield(value, $k))) for (k, j) in enumerate(partners))...)
     Expr(:block, Expr(:meta, :inline), value <: NamedTuple ? :(NamedTuple{$(fieldnames(value))}($made)) : made)
 end
 
@@ -57,6 +67,7 @@ struct Both{K,A}
     array::A
 end
 @inline _on_slot(b::Both, slot) = Both(b.kept, _on_slot(b.array, slot))
+@inline _is_written(k::Kept, b::Both) = _is_written(k, b.kept)
 @inline ready_result!(arena::Arena, b::Both, value) =
     (fits_result!(arena, b.array, value); ready_result!(arena, b.kept, value))
 @inline deliver!(arena::Arena, b::Both, value) = deliver!(arena, b.array, value)
@@ -65,26 +76,47 @@ _check_slots(slots::Int, b::Both) = _check_slots(slots, b.array)
 
 # --- before a launch, and between two ----------------------------------------------
 
-# The places of the values in `keep`, one example each, and the entries of each
-# type they take in all.
+# The places of the values in `keep` and the entries of each type they take in all.
+# The types are the declared ones, so only the size of an example counts.
+struct _Room
+    type::DataType
+    dims::Tuple
+    before::Int
+end
 function _places(p::Procedure, types::Tuple, keep::NamedTuple)
     counts = zeros(Int, length(types))
-    of(T) = something(findfirst(==(T), types), 0)
-    take(name, x::Union{Number,AbstractArray}) = (k = of(eltype(x)); k == 0 && _not_kept(p, name, x);
-        before = counts[k]; counts[k] += length(x); (x, before))
-    take(name, x::Several) = map(y -> take(name, y), x)
-    take(name, x) = _not_kept(p, name, x)
-    placed(t::Tuple{Union{Number,AbstractArray},Int}) = Kept{eltype(t[1]),ndims(t[1])}(t[2], size(t[1]), counts[of(eltype(t[1]))])
-    placed(t) = map(placed, t)
+    of(T) = findfirst(==(T), types)::Int
+    function take(name, @nospecialize(T), x)
+        if T <: Number && x isa Number || T <: Array && x isa AbstractArray && ndims(x) == ndims(T)
+            k = of(eltype(T))
+            counts[k] += length(x)
+            return _Room(eltype(T), size(x), counts[k] - length(x))
+        end
+        T <: Several && x isa Several && isconcretetype(T) || _not_kept(p, name, T, x)
+        partners = _partners(typeof(x), T)
+        partners === nothing && _not_kept(p, name, T, x)
+        rooms = Tuple(take(name, F, x[j]) for (F, j) in zip(fieldtypes(T), partners))
+        T <: NamedTuple ? NamedTuple{fieldnames(T)}(rooms) : rooms
+    end
+    placed(r::_Room) = Kept{r.type,length(r.dims)}(r.before, r.dims, counts[of(r.type)])
+    placed(rooms) = map(placed, rooms)
     names = keys(keep)
     for n in names
         any(v -> v.name === n, p.variables) || throw(ProcedureError("procedure `", p.name, "` has no value `", n, "` to keep"))
     end
-    taken = map(take, names, values(keep))
+    taken = map((n, x) -> take(n, Procedures.type_of(p, n), x), names, values(keep))
     NamedTuple{names}(map(placed, taken)), Tuple(counts)
 end
-_not_kept(p, name, x) = throw(ProcedureError("procedure `", p.name, "` cannot keep `", name, "`, a ", typeof(x),
-    ": only numbers, arrays and tuples of them"))
+_not_kept(p, name, @nospecialize(T), x) = throw(ProcedureError("procedure `", p.name, "` cannot keep `", name, "`, a ", T,
+    ", with an example of the type ", typeof(x), ": it keeps numbers, arrays and tuples of them, and the example has the same form"))
+_parts(x::NamedTuple) = string("the names ", keys(x))
+_parts(x::Tuple) = string(length(x), " parts")
+# The entries of `x` in the order of `k`: by name for two named tuples.
+function _in_order(k::Several, x::Several)
+    partners = _partners(typeof(x), typeof(k))
+    partners === nothing && throw(DimensionMismatch(string("a value with ", _parts(x), " for one with ", _parts(k))))
+    Tuple(x[j] for j in partners)
+end
 
 # What all slots keep in one place: a matrix with one row per slot.
 function _kept_block(buffers::Tuple, slots::Int, k::Kept{T}) where {T}
@@ -109,20 +141,20 @@ function _keep_everywhere!(buffers::Tuple, slots::Int, k::Kept, x::AbstractArray
     nothing
 end
 _keep_everywhere!(buffers::Tuple, slots::Int, k::Several, x::Several) =
-    foreach((j, y) -> _keep_everywhere!(buffers, slots, j, y), Tuple(k), Tuple(x))
-_keep!(buffers::Tuple, slots::Int, k::Several, x::Several) = foreach((j, y) -> _keep!(buffers, slots, j, y), Tuple(k), Tuple(x))
+    foreach((j, y) -> _keep_everywhere!(buffers, slots, j, y), Tuple(k), _in_order(k, x))
+_keep!(buffers::Tuple, slots::Int, k::Several, x::Several) = foreach((j, y) -> _keep!(buffers, slots, j, y), Tuple(k), _in_order(k, x))
 function _read_kept!(to::AbstractArray, buffers::Tuple, slots::Int, k::Kept)
     _entries_of(k) == 0 || permutedims!(reshape(to, _entries_of(k), slots), _kept_block(buffers, slots, k), (2, 1))
     to
 end
 _read_kept!(to::Several, buffers::Tuple, slots::Int, k::Several) =
-    (foreach((a, j) -> _read_kept!(a, buffers, slots, j), Tuple(to), Tuple(k)); to)
+    (foreach((a, j) -> _read_kept!(a, buffers, slots, j), _in_order(k, to), Tuple(k)); to)
 # Whether an array can take what the slots keep. One without a size to keep is an
 # array that the method only reserved, and leaves its destination as it is.
 _check_room(to, slots, k) = nothing
 _check_room(to::AbstractArray, slots, k::Kept) = _entries_of(k) == 0 || size(to) == (k.dims..., slots) || throw(DimensionMismatch(
     "an array of the size $(size(to)) for a value of the size $(k.dims) that each of $slots slots keeps"))
-_check_room(to::Several, slots, k::Several) = foreach((a, j) -> _check_room(a, slots, j), Tuple(to), Tuple(k))
+_check_room(to::Several, slots, k::Several) = foreach((a, j) -> _check_room(a, slots, j), _in_order(k, to), Tuple(k))
 _room_for(buffers, slots, k::Kept{T}) where {T} = similar(_buffer(T, buffers), T, (k.dims..., slots))
 _room_for(buffers, slots, k::Several) = map(j -> _room_for(buffers, slots, j), k)
 

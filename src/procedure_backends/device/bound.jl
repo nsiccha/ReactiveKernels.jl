@@ -2,16 +2,17 @@
 # runs the method, so it sees the branches those inputs take. Here every arm of
 # every branch is walked, with arrays of the right sizes, and the entries in use
 # are counted as the device function would count them. Each callee runs on what
-# reaches it, and again with other numbers: a size that changes then depends on
-# a value, and no bound follows from the form.
+# reaches it, and again with several other sets of values: a size that changes then
+# depends on a value, and no bound follows from the form.
 
 # What a name holds on the walk.
 struct _Held
     value::Any
     # For each array in `value`, the step that made it, the latest over all arms.
     made::Vector{Int}
-    # The inputs that are kept and in whose place `value` may be.
-    places::Set{Symbol}
+    # For each of them, the arrays of kept inputs in whose place it may be, each as
+    # the input's name and its position there.
+    places::Vector{Set{Tuple{Symbol,Int}}}
     # A value that is the same in every run with these sizes and integers.
     fixed::Bool
 end
@@ -49,7 +50,8 @@ _arrays_in!(found, x) = (isstructtype(typeof(x)) && foreach(k -> _arrays_in!(fou
 
 _in_use(w::_Walk) = [_count(w.arena, k + 1) for k in eachindex(w.arena.buffers)]
 # The value of `run()`, the entries it leaves in use and the most it had in use.
-function _measured(run, w::_Walk)
+# `nothing` if that is more than there is room for, unless the storage may `grow`.
+function _measured(run, w::_Walk; grow = true)
     start, n = _in_use(w), length(w.arena.buffers) + 1
     while true
         fill!(w.numbers, 0)
@@ -61,15 +63,21 @@ function _measured(run, w::_Walk)
             nothing
         end
         if status(w.arena) == OUT_OF_STORAGE
-            for (b, s) in zip(w.arena.buffers, w.arena.shadows)
-                length(b) > 2^30 && throw(ProcedureError("procedure `", w.procedure.name, "` finds no storage for these inputs"))
-                resize!(b, 4 * length(b)); fill!(resize!(s, length(b)), 0)
-            end
+            grow || return nothing
+            foreach(k -> _room!(w, k, 4 * length(w.arena.buffers[k])), eachindex(w.arena.buffers))
             continue
         end
         status(w.arena) == 0 || throw(ArgumentError("an array operation failed with the status $(status(w.arena))"))
         return value, _in_use(w) .- start, w.numbers[2n+2:3n] .- start
     end
+end
+function _room!(w::_Walk, k::Int, entries::Int)
+    b, shadow = w.arena.buffers[k], w.arena.shadows[k]
+    length(b) >= entries && return
+    entries > 2^32 && throw(ProcedureError("procedure `", w.procedure.name, "` finds no storage for these inputs"))
+    resize!(b, entries)
+    fill!(resize!(shadow, entries), 0)
+    nothing
 end
 function _try_step(run, w::_Walk, s)
     try
@@ -84,22 +92,51 @@ function _hold!(w::_Walk, at::_Point, name::Symbol, value, start, given; fixed =
     arrays = _arrays_in(value)
     fresh = [_reserved(a) || a.before >= start[_place(eltype(a), w.arena.buffers)] for a in arrays]
     earlier = maximum((maximum(g.made; init = 0) for g in given); init = 0)
-    places = all(fresh) ? Set{Symbol}() : reduce(union!, (g.places for g in given); init = Set{Symbol}())
-    at.held[name] = _Held(value, [f ? w.steps : earlier for f in fresh], places, fixed)
+    # An array that is not new is one of the given ones, of the same type.
+    from(a) = reduce(union!, (q for g in given for (b, q) in zip(_arrays_in(g.value), g.places) if eltype(b) === eltype(a)); init = Set{Tuple{Symbol,Int}}())
+    at.held[name] = _Held(value, [f ? w.steps : earlier for f in fresh], [f ? Set{Tuple{Symbol,Int}}() : from(a) for (a, f) in zip(arrays, fresh)], fixed)
 end
 function _used!(w::_Walk, at::_Point, left, most)
     w.most .= max.(w.most, at.use .+ most)
     at.use .+= left
 end
 
-# Another value of the same type and size, for a second look at a callee.
-_other(x::Bool, ::Int) = !x
-_other(x::Integer, j::Int) = j == 1 ? x + one(x) : x - one(x)
-_other(x::AbstractFloat, j::Int) = j == 1 ? x / 2 + oftype(x, 0.1) : -x
-_other(x, ::Int) = x
-_other(x::ArenaArray, j::Int) = _reserved(x) ? x : (out = allocate(x.arena, eltype(x), size(x)); foreach(i -> out[i] = _other(x[i], j), eachindex(x)); out)
-_other(x::SharedArray, j::Int) = SharedArray(x.arena, map(y -> _other(y, j), Array(x.array)))
-_other(x::Several, j::Int) = map(y -> _other(y, j), x)
+# Other values of the same types and sizes, for more looks at a callee. Numbers of
+# one kind change at a time, and then all: integers that no longer name an entry
+# must not hide what the other numbers do. Within a look every number changes by
+# another amount, so that differences and orders change as well.
+mutable struct _Look
+    const kinds::Any
+    const way::Int
+    # The numbers changed so far.
+    n::Int
+end
+const _LOOKS = ((AbstractFloat, 4), (Integer, 7), (Bool, 3), (Number, 4))
+_changes(l::_Look, @nospecialize(T)) = T <: l.kinds && !(l.kinds === Integer && T === Bool)
+_other(x, l::_Look) = x
+_other(x::Number, l::_Look) = _changes(l, typeof(x)) ? (l.n += 1; _changed(x, l.way, l.n)) : x
+_changed(x, way, n) = x
+_changed(x::Bool, way, n) = way == 1 || way == 4 || iseven(n + way) ? !x : x
+function _changed(x::Integer, way, n)
+    by = way == 1 ? 1 : way == 2 ? -1 : way == 3 ? n % 3 : way == 4 ? -(n % 3) : way == 5 ? (isodd(n) ? 1 : -1) : way == 6 ? Int(x) : -(Int(x) ÷ 2)
+    y = Int(x) + by
+    typemin(x) <= y <= typemax(x) ? oftype(x, y) : x
+end
+# Two ways leave a positive number positive: some callees have no answer for others.
+_changed(x::AbstractFloat, way, n) = oftype(x, way == 1 ? x / 2 + 0.05 * (n % 7) : way == 2 ? 40x + n % 7 :
+    way == 3 ? -x : iseven(n) ? 3x + n % 7 : -3x - n % 7)
+# A number that is an argument of its own keeps its sign: a loop with a negative
+# step in place of a positive one might not end.
+_other_argument(x, l::_Look) = _other(x, l)
+_other_argument(x::AbstractFloat, l::_Look) = _changes(l, typeof(x)) ? (l.n += 1; _changed(x, 1, l.n) * oftype(x, (1, 40, 0.05, 3)[l.way])) : x
+function _other(x::ArenaArray, l::_Look)
+    _reserved(x) || !_changes(l, eltype(x)) && return x
+    out = allocate(x.arena, eltype(x), size(x))
+    foreach(i -> out[i] = _other(x[i], l), eachindex(x))
+    out
+end
+_other(x::SharedArray, l::_Look) = _changes(l, eltype(x)) ? SharedArray(x.arena, map(y -> _other(y, l), Array(x.array))) : x
+_other(x::Several, l::_Look) = map(y -> _other(y, l), x)
 _sizes(x) = map(a -> _reserved(a) ? nothing : size(a), _arrays_in(x))
 
 _walk!(w::_Walk, at::_Point, steps, facts) =
@@ -109,36 +146,49 @@ function _walk!(w::_Walk, at::_Point, s::Call, facts)
     given, f = [at.held[n] for n in s.inputs], w.callees[s.callee]
     owns = map(n -> n in w.own, Tuple(s.outputs))
     several = length(s.outputs) > 1
-    run(arguments) = () -> (r = called(w.arena, f, arguments...); several ? owned_where(Val(owns), r) : only(owns) ? owned(r) : r)
+    run(arguments) = () -> (r = result_of(w.arena, f, arguments...); several ? owned_where(Val(owns), r) : only(owns) ? owned(r) : r)
     start = _in_use(w)
     value, left, most = _try_step(run(Tuple(g.value for g in given)), w, s)
-    after = _in_use(w)
-    fixed = map(_ -> all(g -> g.fixed, given), s.outputs)
     results = several ? Tuple(value) : (value,)
-    if !all(g -> g.fixed, given)
-        seen = 0
-        for j in 1:2
-            # Values the callee has no answer for say nothing about sizes.
+    fixed = all(g -> g.fixed, given) ? fill(true, length(results)) : _look_again(w, s, run, given, results, left, most)
+    _used!(w, at, left, most)
+    foreach((n, r, k) -> _hold!(w, at, n, r, start, given; fixed = k), s.outputs, results, fixed)
+end
+# The callee on other values, each time from what is in use now. Whether each result
+# is an integer that never changed, and so may set a size further on.
+function _look_again(w::_Walk, s::Call, run, given, results, left, most)
+    after = _in_use(w)
+    fixed = Bool[r isa Integer && !(r isa Bool) for r in results]
+    for (kinds, ways) in _LOOKS
+        changed = seen = 0
+        for way in 1:ways
+            look = _Look(kinds, way, 0)
+            others = first(_measured(() -> Tuple(g.fixed ? g.value : _other_argument(g.value, look) for g in given), w))
+            look.n == 0 && break
+            changed += 1
+            foreach(k -> _room!(w, k, _count(w.arena, k + 1) + most[k]), eachindex(after))
             again = try
-                others = first(_measured(() -> Tuple(g.fixed ? g.value : _other(g.value, j) for g in given), w))
-                _measured(run(others), w)
+                _measured(run(others), w; grow = false)
             catch e
+                # Values the callee has no answer for say nothing about sizes.
                 e isa InterruptException && rethrow()
-                nothing
+                missing
             end
-            if again !== nothing
-                (again[2] == left && again[3] == most && _sizes(again[1]) == _sizes(value)) ||
+            if again !== missing
+                again !== nothing && again[2] == left && again[3] == most && _sizes(again[1]) == _sizes(results) ||
                     _no_bound(w, "what ", _step_name(s), " takes depends on the values it gets")
                 seen += 1
-                others = several ? Tuple(again[1]) : (again[1],)
-                fixed = [(seen == 1 || k) && r isa Integer && r === o for (k, r, o) in zip(fixed, results, others)]
+                foreach((k, r, o) -> fixed[k] &= r === o, eachindex(fixed), results, length(results) > 1 ? Tuple(again[1]) : (again[1],))
             end
             foreach(k -> _count!(w.arena, k + 1, after[k]), eachindex(after))
         end
-        seen == 0 && (fixed = map(_ -> false, s.outputs))
+        # A callee with an answer for these values alone may take more for others.
+        changed > 0 && seen == 0 && kinds !== Number &&
+            _no_bound(w, _step_name(s), " fails for every other ", kinds === Integer ? "integer" : kinds === Bool ? "truth value" : "number",
+                " that was tried, so what it takes for them is not known")
+        foreach(k -> _count!(w.arena, k + 1, after[k]), eachindex(after))
     end
-    _used!(w, at, left, most)
-    foreach((n, r, k) -> _hold!(w, at, n, r, start, given; fixed = k), s.outputs, results, fixed)
+    fixed
 end
 function _walk!(w::_Walk, at::_Point, s::Assign, facts)
     given, start = [at.held[n] for n in s.sources], _in_use(w)
@@ -193,17 +243,20 @@ end
 # --- where paths meet -----------------------------------------------------------------
 
 # One point for two paths. The numbers are those of `a`, the path that is taken.
-function _meet(w::_Walk, a::_Point, b::_Point, s)
+# A name that nothing reads from here on, one not in `needed`, may differ.
+function _meet(w::_Walk, a::_Point, b::_Point, s, needed)
     held = Dict{Symbol,_Held}()
     for (n, x) in a.held
         haskey(b.held, n) || continue
         y = b.held[n]
         x === y && (held[n] = x; continue)
         xs, ys = _sizes(x.value), _sizes(y.value)
-        length(xs) == length(ys) && all(((p, q),) -> p === nothing || q === nothing || p == q, zip(xs, ys)) ||
-            _no_bound(w, "`", n, "` has another size on another path through the ", nameof(typeof(s)))
+        if !(length(xs) == length(ys) && all(((p, q),) -> p === nothing || q === nothing || p == q, zip(xs, ys)))
+            n in needed && _no_bound(w, "`", n, "` has another size on another path through the ", nameof(typeof(s)))
+            continue
+        end
         value = any(isnothing, xs) ? y.value : x.value
-        held[n] = _Held(value, max.(x.made, y.made), union(x.places, y.places), x.fixed && y.fixed && x.value === y.value)
+        held[n] = _Held(value, max.(x.made, y.made), map(union, x.places, y.places), x.fixed && y.fixed && x.value === y.value)
     end
     _Point(held, max.(a.use, b.use))
 end
@@ -212,18 +265,19 @@ _become!(at::_Point, other::_Point) = (merge!(empty!(at.held), other.held); at.u
 function _walk!(w::_Walk, at::_Point, s::If, facts)
     yes, no = facts.inner
     a, b = _walk!(w, _fork(at), s.yes, yes), _walk!(w, _fork(at), s.no, no)
-    _become!(at, at.held[s.condition].value ? _meet(w, a, b, s) : _meet(w, b, a, s))
+    _become!(at, at.held[s.condition].value ? _meet(w, a, b, s, facts.after) : _meet(w, b, a, s, facts.after))
 end
 function _walk!(w::_Walk, at::_Point, s::Switch, facts)
     ends = [_walk!(w, _fork(at), case, f) for (case, f) in zip(s.cases, facts.inner)]
     k = clamp(Int(at.held[s.selector].value), 1, length(ends))
-    _become!(at, foldl((a, b) -> _meet(w, a, b, s), [ends[k]; ends[[1:k-1; k+1:end]]]))
+    _become!(at, foldl((a, b) -> _meet(w, a, b, s, facts.after), [ends[k]; ends[[1:k-1; k+1:end]]]))
 end
 
 # Passes until another one changes nothing. A pass gives back what it made, but
 # for the arrays that the loop threads, which are counted one by one.
 function _passes!(pass, w::_Walk, at::_Point, s, facts)
     threaded = [n for n in Procedures.joined(s, facts) if !isbitstype(type_of(w.procedure, n))]
+    needed = union(facts.after, s isa Repeat ? Procedures._repeat_head(s, facts.after) : facts.before)
     mark, before, head, earlier = w.steps, copy(at.use), _fork(at), nothing
     for _ in 1:length(threaded)+8
         most, w.most = w.most, copy(head.use)
@@ -237,7 +291,7 @@ function _passes!(pass, w::_Walk, at::_Point, s, facts)
             end
         end
         after.use .= min.(after.use, live)
-        next = _meet(w, after, head, s)
+        next = _meet(w, after, head, s, needed)
         same = next.use == head.use && all(((n, x),) -> x.fixed == head.held[n].fixed && (x.made .> mark) == (head.held[n].made .> mark) &&
             x.places == head.held[n].places, next.held)
         same && earlier == taken && return _become!(at, next)
@@ -250,7 +304,7 @@ function _walk!(w::_Walk, at::_Point, s::Repeat, facts)
     C, count = type_of(w.procedure, s.count), at.held[s.count].value
     from = s.first isa Symbol ? at.held[s.first].value : convert(C, s.first)
     k = 0
-    number(x) = _Held(convert(C, x), Int[], Set{Symbol}(), false)
+    number(x) = _Held(convert(C, x), Int[], Set{Tuple{Symbol,Int}}[], false)
     _passes!(w, at, s, facts) do inside
         s.index === nothing || (inside.held[s.index] = number(max(from, min(from + k, count))))
         k += 1
@@ -265,7 +319,7 @@ function _walk!(w::_Walk, at::_Point, s::While, facts)
 end
 
 # An integer among the inputs may set a size: the bound is for its value.
-_sets_sizes(x) = x isa Integer
+_sets_sizes(x) = x isa Integer && !(x isa Bool)
 _sets_sizes(x::Several) = all(_sets_sizes, x)
 
 # --- the bound ------------------------------------------------------------------------
@@ -273,21 +327,27 @@ _sets_sizes(x::Several) = all(_sets_sizes, x)
 """
     storage_bound(procedure, inputs...; keep = (), externals = (;)) -> Vector{Pair}
 
-The entries of each element type that one slot can need, whichever branches it
-takes and however often its loops run: a bound for every run whose arrays have
-the sizes of these inputs, and whose integers have their values where one sets
-a size. It has the form of [`storage_needed`](@ref), and at times more entries.
+The entries of each element type that one slot can need, whichever branches of
+the method it takes and however often its loops run, for arrays of the sizes of
+these inputs and for the integers among them as they are. It has the form of
+[`storage_needed`](@ref), takes `keep` as that does, and at times gives more
+entries.
 
 The steps are walked with these inputs, every arm of a branch too, and each
-callee runs on what reaches it, then with other numbers. A size that changes
-with a number, or a step that fails on such a path, is a `ProcedureError` that
-names the step. Measure the storage with `storage_needed` then. A size that only
-some special value changes is not seen; a slot that meets one reports that it
-ran out of storage.
+callee runs on what reaches it, then with several other sets of numbers. If what
+it takes changes, or if it fails for all of them, that is a `ProcedureError` that
+names the step, and so is a loop whose arrays grow. Measure the storage with
+`storage_needed` then.
+
+The method's own branches and loops are followed through its steps. A branch
+inside a callee, `h > 1 ? f(x) : g(x)`, is not: if none of the numbers tried
+takes the arm that needs more, the bound is too small for it. A slot that finds
+no storage fails and says so, whatever its storage came from. Write such a
+branch as an `If` of the method to have it counted.
 """
 function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple())
     length(inputs) == length(p.inputs) || throw(ArgumentError("procedure `$(p.name)` takes $(length(p.inputs)) arguments, not $(length(inputs))"))
-    foreach(n -> _input_position(p, n), keep)
+    keep, updated = _kept_names(p, keep), _updated_inputs(p)
     p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     types = storage_types(p)
     n = length(types) + 1
@@ -302,15 +362,20 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
             value, left, most = _measured(w) do
                 name in read || !_can_reserve(T) ? (name in w.own ? load_own : load_input)(arena, _whole(x)) : _nothing_of(arena, T)
             end
-            # What is kept has its place outside of the storage counted here.
-            name in keep || _used!(w, at, left, most)
-            at.held[name] = _Held(value, map(_ -> 0, _arrays_in(value)), Set{Symbol}(name in keep ? (name,) : ()), _sets_sizes(x))
+            # What is kept has its place outside of the storage counted here, but for
+            # the copy of one that is updated in place and not a result.
+            stays = name in keep && (!(name in updated) || name in p.outputs)
+            stays || _used!(w, at, left, most)
+            places = [Set{Tuple{Symbol,Int}}(stays ? ((name, k),) : ()) for k in eachindex(_arrays_in(value))]
+            at.held[name] = _Held(value, map(_ -> 0, places), places, _sets_sizes(x))
         end
         _walk!(w, at, p.body, Procedures.liveness(p))
         # A result in the place of another one that is kept is moved out of the way.
         for name in p.outputs
-            name in keep && !issubset(at.held[name].places, (name,)) || continue
-            foreach(a -> at.use[_place(eltype(a), arena.buffers)] += length(a), _arrays_in(at.held[name].value))
+            name in keep || continue
+            for (k, (a, places)) in enumerate(zip(_arrays_in(at.held[name].value), at.held[name].places))
+                issubset(places, ((name, k),)) || (at.use[_place(eltype(a), arena.buffers)] += length(a))
+            end
         end
         w.most .= max.(w.most, at.use)
         return Pair[T => w.most[k] for (k, T) in enumerate(types)]

@@ -58,11 +58,23 @@ _holds_array(@nospecialize(T)) = !isbitstype(T)
 # the memory of the thread's stack, which on a GPU is device memory.
 _inlined(call) = Expr(:macrocall, GlobalRef(Base, Symbol("@inline")), nothing, call)
 call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number) =
-    Fallible(_inlined(Expr(:call, _own(:called), :arena, t.callee(position), arguments...)), _number_of(c, number))
+    Fallible(_inlined(Expr(:call, _own(:result_of), :arena, t.callee(position), arguments...)), _number_of(c, number))
 _number_of(c::Callee, number) = isempty(sites(c)) ? nothing : number
 _number_of(c::Mapped, number) = Expr(:call, _own(:mapped_number), :arena, number, isempty(sites(c.callee)))
 # A callee that holds arrays of its own needs the slot's arena for what it makes of them.
 @inline called(arena::Arena, f::F, arguments...) where {F} = @inline f(arguments...)
+# What a callee gives, as one type. One that by a branch gives either an array that
+# all slots share or one of the slot's own, as `b ? x : y`, gives the slot's own:
+# code for a value of two types calls and allocates at run time, which no GPU does.
+@inline function result_of(arena::Arena, f::F, arguments::Vararg{Any,N}) where {F,N}
+    value = @inline called(arena, f, arguments...)
+    isconcretetype(Base.promote_op(called, typeof(arena), F, map(typeof, arguments)...)) ? value : _of_one_type(value)
+end
+# `owned`, entry by entry for what the compiler knows of each: a function that is
+# generated for the type of a tuple would be looked up for each of its types.
+@inline _of_one_type(x) = owned(x)
+@inline _of_one_type(x::Tuple) = map(_of_one_type, x)
+@inline _of_one_type(x::NamedTuple{names}) where {names} = NamedTuple{names}(map(_of_one_type, Tuple(x)))
 slice_of(::DeviceTarget, array, @nospecialize(T), dimension::Int, position) =
     ndims(T) == 1 ? Expr(:ref, array, position) :
     Fallible(Expr(:call, _own(:read_slice), array, position, Val(dimension)), nothing)
@@ -124,14 +136,16 @@ takes each into the `arena`, except one that the procedure writes before it
 reads it. `results` holds one destination per output (see `deliver!`), written
 only when nothing failed and every result fits. The number is 0, the place of
 the failure in `error_sites(procedure)`, or the arena's own negative status for
-a step that has no number there, such as a copy that found no storage.
+a step that has no number there, such as a copy that found no storage. Storage
+that runs out in a call that has a number there gives that number.
 
 `callees` is the tuple [`device_callees`](@ref) gives. They are ordinary Julia
 functions of arrays: their array operations take storage from the arena of
 their arguments.
 """
 function device_function(p::Procedure)
-    p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
+    updated = _updated_inputs(p)
+    p = isempty(updated) ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     t, own = DeviceTarget(), _own_names(p)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
@@ -140,7 +154,9 @@ function device_function(p::Procedure)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
-        given = Expr(:call, _own(n in own ? :load_own : :load_input), :arena, Expr(:call, GlobalRef(Core, :getfield), :inputs, k))
+        entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
+        given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
+            Expr(:call, _own(n in own ? :load_own : :load_input), :arena, entry)
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
@@ -162,10 +178,12 @@ end
 @inline _takes(::NTuple{N,Any}, ::Val{N}, name) where {N} = nothing
 @noinline _takes(inputs::Tuple, ::Val{N}, name) where {N} =
     throw(ArgumentError("procedure `$name` takes $N arguments, not $(length(inputs))"))
-# Every input is the slot's own already, so a method that updates one in place
-# needs no copy of it first: the place of the first step that is not such a copy.
+# A method that updates an input in place copies it first. `load_updated` makes
+# that copy where one is needed: most inputs are the slot's own already. This is
+# the place of the first step that is not such a copy.
 _first_step(p::Procedure) = something(findfirst(s -> !(s isa Copy && s.destination === s.source && s.source in p.inputs), p.body),
     length(p.body) + 1)
+_updated_inputs(p::Procedure) = Set{Symbol}(s.source for s in p.body[1:_first_step(p)-1])
 # The names that need an array of the slot's own even where a value is shared by
 # all slots: those that a branch joins or a loop threads, since every value of
 # such a name has one type, and those written in place.
@@ -209,9 +227,20 @@ end
     made = Expr(:tuple, (:(f(y, getfield(x, $k))) for k in 1:fieldcount(x))...)
     Expr(:block, Expr(:meta, :inline), x <: NamedTuple ? :(NamedTuple{$(fieldnames(x))}($made)) : made)
 end
+# For each entry of `b`, the entry of `a` that belongs to it: the one of its name in
+# two named tuples, and otherwise the one at its place. `nothing` without such.
+function _partners(@nospecialize(a), @nospecialize(b))
+    fieldcount(a) == fieldcount(b) || return nothing
+    a <: NamedTuple && b <: NamedTuple || return collect(1:fieldcount(b))
+    found = Any[findfirst(==(n), fieldnames(a)) for n in fieldnames(b)]
+    any(isnothing, found) ? nothing : found
+end
+_no_partners(@nospecialize(a), @nospecialize(b)) = :(throw(DimensionMismatch($(fieldcount(a) == fieldcount(b) ?
+    string("tuples with the names ", fieldnames(a), " and ", fieldnames(b), " meet") : "tuples of different lengths meet"))))
 @generated function _each(f, arena, a::Several, b::Several)
-    fieldcount(a) == fieldcount(b) || return :(throw(DimensionMismatch("tuples of different lengths meet")))
-    Expr(:block, Expr(:meta, :inline), (:(f(arena, getfield(a, $k), getfield(b, $k))) for k in 1:fieldcount(a))..., nothing)
+    partners = _partners(a, b)
+    partners === nothing && return _no_partners(a, b)
+    Expr(:block, Expr(:meta, :inline), (:(f(arena, getfield(a, $j), getfield(b, $k))) for (k, j) in enumerate(partners))..., nothing)
 end
 # A result as it is delivered, after a look at whether it has the size of its
 # destination.
@@ -254,6 +283,9 @@ end
 
 @inline load_input(arena::Arena, x) = load(arena, _on_slot(x, arena.slot))
 @inline load_own(arena::Arena, x) = owned(load_input(arena, x))
+# An input that the method updates in place. `results` say whether what is kept
+# changes with it (kept.jl).
+@inline load_updated(arena::Arena, x, results) = load_own(arena, x)
 
 @inline _on_slot(x::AbstractArray, slot) = Slot(x, slot)
 @inline _on_slot(x::Several, slot) = _entries((s, y) -> _on_slot(y, s), slot, x)
@@ -356,12 +388,15 @@ A procedure ready to run for `slots` items at once with [`launch!`](@ref).
 `to` moves an array to the device, such as `CuArray`.
 
 `keep` names values of the procedure that stay on the device from one launch to
-the next, each with an example for one slot: `keep = (; q = zeros(3))`. They
-have the same size in every slot. Pass `method.kept.q` to `launch!` as the input
-`q`, which is then read where it is, as the result `q`, which is then written
-only if the method changed it, or as both. [`keep!`](@ref) sets such a value and
-[`kept`](@ref) reads it. Pass the same names as `keep` to `storage_needed`,
-which then leaves them out of what it measures.
+the next, each with an example of its size for one slot: `keep = (; q = zeros(3))`.
+They have the same size in every slot. Pass `method.kept.q` to `launch!` as the
+input `q`, which is then read where it is, as the result `q`, which is then
+written only if the method changed it, or as both. [`keep!`](@ref) sets such a
+value and [`kept`](@ref) reads it. Pass the same `keep` to `storage_needed`,
+which then leaves these values out of what it measures. It counts on a value that
+is both an input and a result to be passed as both: an input that
+[`update_in_place`](@ref) writes in place is copied first if its place is not that
+of a result too.
 """
 function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple = NamedTuple(), externals::NamedTuple = NamedTuple(),
                         derivatives::Bool = false, to = identity)
@@ -394,25 +429,42 @@ more. A slot that takes another branch or has larger arrays can need more. One
 that finds no storage reports it as a failure and leaves the other slots alone,
 on a GPU as long as no callee throws over an array without entries.
 Inputs for which the method fails give no measure: the failure is thrown.
-`keep` names inputs that the slot keeps (see [`prepare_device`](@ref)); what
-they take is not counted.
+`keep` names the inputs and results that the slot keeps, as names or as given to
+[`prepare_device`](@ref); what they take is not counted.
 """
 storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple()) =
-    storage_used(p, compiled(device_function(p)), device_callees(p; externals), inputs, Tuple(keep))
+    storage_used(p, compiled(device_function(p)), device_callees(p; externals), inputs, _kept_names(p, keep))
+_kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))
+function _kept_names(p::Procedure, keep)
+    foreach(n -> n in p.inputs || n in p.outputs || throw(ProcedureError(
+        "procedure `", p.name, "` has no input and no result `", n, "` to keep")), keep)
+    Tuple(keep)
+end
 function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple, keep::Tuple = ())
-    types, entries = storage_types(p), 1024
-    examples = NamedTuple{keep}(Tuple(inputs[_input_position(p, n)] for n in keep))
+    types = storage_types(p)
+    seen = Dict{Symbol,Any}(zip(p.inputs, inputs))
+    # The size of a value that is only a result shows in a run that keeps nothing.
+    issubset(keep, p.inputs) || _run_measured(p, f, called, types, map(_ -> 0, types), buffers -> nothing,
+        Tuple(n in keep && !(n in p.inputs) ? Seen(seen, n) : Nowhere() for n in p.outputs), _whole(inputs))
+    examples = NamedTuple{keep}(Tuple(seen[n] for n in keep))
     places, taken = _places(p, types, examples)
     place(names, others) = Tuple(n in keep ? places[n] : x for (n, x) in zip(names, others))
+    _run_measured(p, f, called, types, taken, buffers -> foreach(k -> _keep_everywhere!(buffers, 1, places[k], examples[k]), keep),
+        place(p.outputs, map(_ -> Nowhere(), p.outputs)), place(p.inputs, _whole(inputs)))
+end
+# One slot's run with as much storage as it asks for, and the entries it took beside
+# the `taken` ones, which `fill_kept!` sets.
+function _run_measured(p::Procedure, f, called::Tuple, types::Tuple, taken::Tuple, fill_kept!, results::Tuple, inputs::Tuple)
+    entries = 1024
     while true
         n = length(types) + 1
         numbers = zeros(Int, _own_numbers(n))
         buffers() = map((T, k) -> zeros(T, k + entries), types, taken)
         filled = buffers()
-        foreach(k -> _keep_everywhere!(filled, 1, places[k], examples[k]), keep)
+        fill_kept!(filled)
         number = GC.@preserve numbers begin
             arena = Arena(filled, OwnCounters{true}(pointer(numbers), n), 1, 1, buffers())
-            _run_caught!(f, called, arena, place(p.outputs, map(_ -> Nowhere(), p.outputs)), place(p.inputs, _whole(inputs)), taken)
+            _run_caught!(f, called, arena, results, inputs, taken)
         end
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE
@@ -423,19 +475,25 @@ function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple, keep::Tuple
         entries *= 4
     end
 end
-_input_position(p::Procedure, name::Symbol) = something(findfirst(==(name), p.inputs), 0) > 0 ? findfirst(==(name), p.inputs) :
-    throw(ProcedureError("procedure `", p.name, "` has no input `", name, "` to keep"))
-# One item's own array as an input, and an output nobody reads.
+# One item's own array as an input, an output nobody reads, and one to look at.
 struct Whole{A<:AbstractArray}
     array::A
 end
 struct Nowhere end
+struct Seen
+    values::Dict{Symbol,Any}
+    name::Symbol
+end
 @inline _whole(x) = x
 @inline _whole(x::AbstractArray) = Whole(x)
 @inline _whole(x::Several) = _entries((_, y) -> _whole(y), nothing, x)
-@inline _on_slot(x::Union{Whole,Nowhere}, slot) = x
+@inline _on_slot(x::Union{Whole,Nowhere,Seen}, slot) = x
 @inline load(arena::Arena, w::Whole) = store_all!(allocate(arena, eltype(w.array), size(w.array)), w.array)
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
+deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)
+_ordinary(x::Number) = x
+_ordinary(x::AbstractArray) = Array(x)
+_ordinary(x::Several) = map(_ordinary, x)
 
 """
     launch!(method::DeviceMethod, numbers, results, inputs) -> numbers
@@ -443,7 +501,8 @@ struct Nowhere end
 Run a method for every slot. An array of `inputs` has the slots as its last
 axis; a number and a [`Shared`](@ref) array are the same for all. `results` holds one array per
 output, with the slots as its last axis. A value that is a tuple is a tuple of such arrays, and one
-that the method keeps is `method.kept.name`. `numbers` gets each slot's number: 0,
+that the method keeps is `method.kept.name`. Named tuples are matched by their
+names. `numbers` gets each slot's number: 0,
 or where it failed ([`device_function`](@ref)), and a slot that failed writes
 no result. An array with another number of slots is a `DimensionMismatch`. For arrays of another device, load KernelAbstractions; the call
 returns when the device has finished.
