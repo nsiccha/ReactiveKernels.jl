@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.272
+## 0.2.275
 
 - **Breaking:** `merge` and `compose` refuse two different computations of one
   name. If `model` computes `y = exp(x)` and `mine` computes `y = 1 + x`,
@@ -38,7 +38,7 @@ are recorded in the git history only.
   same keyword. An equal computation under another name, and what a called
   kernel derives from its own result, keep their values.
 
-## 0.2.271
+## 0.2.274
 
 - `jax_source`: `floor`, `ceil`, `round` and `trunc` to an integer type raise
   an `InexactError` where the rounded value does not fit the type, as in Julia
@@ -56,6 +56,24 @@ are recorded in the git history only.
   own before, which kept XLA from optimizing the loop: ten thousand steps with
   an index check took 480 us and take 60. The error is still the one Julia
   throws. `while` loops and scans still report at each step.
+
+## 0.2.272
+
+- `jax_source` writes a broadcast of `zero`, `one`, `oneunit`, `inv`, `float`,
+  `iszero`, `isone`, `deg2rad` or `rad2deg` as one array expression: `zero.(x)`
+  is `jnp.zeros_like(x)`, as `zero(x)` is. Before, the module got a second
+  function and the call was `jnp.vectorize(_zero)(x)`. `prepare_data` and the
+  `:chains` plate layout do the same. The values are unchanged.
+
+## 0.2.271
+
+- The gradient of a `prepare_nonallocating` kernel no longer allocates for a
+  matrix flattened with `vec`, or a vector reshaped to a matrix, in two cases
+  that 0.2.262 left out: beside the unnamed result of another step, as in
+  `X * b .+ vec(sum(W; dims = 2))`, and where the program declares types, as in
+  `s::Vector{Float64} = vec(A)`. Each cost 144 B per gradient on Julia 1.10.
+  A flattened matrix read only by one matrix product, by one `hcat`, or several
+  times by one elementary dotted expression no longer allocates either.
 
 ## 0.2.270
 
