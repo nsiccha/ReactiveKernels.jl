@@ -22,6 +22,54 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.282
+
+- **Fixed, wrong results:** five kinds of programs of `prepare_nonallocating` gave other
+  numbers than `prepare`.
+  - In `for i in a, j in b`, a body that assigns `i` changed it for the next `j`
+    as well.
+  - In `for x in y`, a body that assigns `y` could write over the array the loop
+    still ran over.
+  - A broadcast that reads a whole array, as `f.(q, Ref(q))` or `sum.(rows)`, could
+    write over that array when it was the result of the last call.
+  - `copy(q)` of an array of integers could write over another input of integers that
+    was the result of the last call.
+  - `stack` of entries that are one array, which a call such as `fill!(y, j)` changes
+    between them, gave each entry as it was then. Julia's list holds the array itself.
+- **Fixed:** an `@inbounds` around the call of a helper, as in `@inbounds r = pick(x, k)`,
+  also switched off the check of `x[k]` in the helper. An index outside the array now
+  throws, as in Julia.
+- **Fixed:** a name that holds a vector after one branch and a matrix after the other
+  threw a `MethodError` in some reads, as in `sum(vec(v))` or `z .+ reshape(v, 2, 3)`.
+- In a program of `prepare_nonallocating`, a loop that assigns a name more than
+  once keeps the storage of every array it can no longer read. Before, `x = A * x`
+  after `x = points[:, k]`, or one name for the results of two kernel calls,
+  allocated in every pass.
+- A loop whose last array is the result, as in `x = x .- rate .* slope` followed by
+  `x`, also keeps its storage. If a later pass reads an input that may be an earlier
+  result, the program copies the array once at the end.
+- Such a loop may declare names `local` and take tuples apart, as in
+  `for (i, x) in enumerate(xs)`. Before, either one made the whole block allocate.
+- A loop over rows of different lengths keeps more storage. A gradient or a kernel
+  called there has its own for each of up to 64 sets of array sizes. A gradient has
+  it for the first sizes at once and for others after 256 calls, which need not
+  follow each other any more. A vector made there by a dotted call, a slice, a
+  product, `zeros`, `copy` or a comprehension changes its length in place. Matrices
+  of changing size and `vcat` still allocate.
+- `permutedims(x)` of a computed vector takes the same step as
+  `reshape(x, 1, length(x))`: its row reads the vector's own storage, and a warm call
+  allocates nothing, also for a vector of bits such as `x .> 0`. Before, it allocated
+  the header of the row in every call.
+- `zeros(T, n)` and `ones(T, n)` with an element type, as in
+  `ones(eltype(x), length(x))`, keep their array as `zeros(n)` does. Before, a
+  program for `Float32` or for integers allocated it in every call. So the array
+  now belongs to the program: copy it before passing it back in, like any result.
+- An index in a loop or in an entry of a comprehension may use `end` and `begin` to
+  read an array of a list, as in `stack(rows[end + 1 - k] for k in eachindex(rows))`,
+  or to store, as in `x[end] = 0`. Before, either one made the whole block allocate.
+- A loop reads an array of a list in place inside a larger expression, as in
+  `x .+ rows[k]` or `A * rows[k]`. Before, that expression allocated its result.
+
 ## 0.2.281
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
