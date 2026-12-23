@@ -39,22 +39,27 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
 - **Derivatives** natively and in JAX are the ordinary ones where the call
   succeeds. A failed result is constant, so it passes a zero derivative to its
   arguments. For that every evaluation in JAX factors the matrix twice, once to
-  decide `ok`. Native Julia has one exception: with Enzyme 0.13.228 a failed
-  factor whose pivot is zero or NaN passes NaN to `A`, a defect of Enzyme's
-  Cholesky reverse.
+  decide `ok`. In native Julia a failed factor whose pivot is zero or NaN needs
+  Enzyme's `dogfood` line at `4f4f8d68` or later, with the libEnzyme build it
+  declares. Without this repair (`failed_potrf_zero_adjoint`) it passes NaN to `A`.
 - **Reused buffers**: [`prepare_nonallocating`](nonallocating.md) takes no
   statement with two results. Write `factored = rk_try_cholesky_lower(A)`,
   then `L = factored[1]` and `ok = factored[2]`.
 
-## Eigenvectors and QR with stated signs
+## Factors with stated signs
 
-A library may return an eigenvector or a column of `Q` with either sign. These
-forms (ReactiveKernels 0.2.255 and later) fix the order and the sign, so that
-every target returns the same factors, to rounding:
+A library may return an eigenvector, a singular vector or a column of `Q` with
+either sign. These forms (ReactiveKernels 0.2.255 and later, `rk_try_svd` 0.2.258)
+fix the order and the sign, so that every target returns the same factors, to
+rounding:
 
 - `(values, vectors, ok) = rk_try_symmetric_eigen(A)` reads the upper triangle
   of `A`. The eigenvalues ascend. In each eigenvector the first entry whose
   magnitude is within one part in a million of the largest is positive.
+- `(U, S, V, ok) = rk_try_svd(A)` is the thin decomposition
+  `A ≈ U * Diagonal(S) * V'`. The singular values descend. The rule for
+  eigenvectors gives the sign of each column of `U`, and the column of `V`
+  follows. The leading `r` left singular vectors are `U[:, 1:r]`.
 - `(Q, R, ok) = rk_try_qr(A)` is the thin factorization without pivoting. No
   diagonal entry of `R` is negative.
 
@@ -71,15 +76,39 @@ axis([2.0 1.0; 1.0 2.0]), axis([2.0 NaN; NaN 2.0])
 - **Failure** means that an entry that is read is infinite or NaN. Every entry
   of the factors is then NaN, except the zeros below the diagonal of `R`.
   Batches and shapes behave as above.
-- **What the rule cannot decide:** the eigenvectors of a repeated eigenvalue,
-  or of eigenvalues that differ by little more than rounding, and the column of
-  `Q` beside a zero on `R`'s diagonal. Compare projectors or `Q * R` there.
-  Linearly dependent columns are not a failure.
-- **Derivatives** in JAX need distinct eigenvalues, and for `Q` and `R` full
-  column rank with at least as many rows as columns. In native Julia Enzyme has
-  no rule for either LAPACK routine and raises an error;
+- **What the rule cannot decide:** the vectors of a repeated eigenvalue or
+  singular value, or of values that differ by little more than rounding, the
+  sign of `V`'s column for a zero singular value, and the column of `Q` beside a
+  zero on `R`'s diagonal. Compare projectors or products there. Linearly
+  dependent columns are not a failure.
+- **Derivatives** in JAX need distinct eigenvalues, distinct singular values
+  that are not zero, and for `Q` and `R` full column rank with at least as many
+  rows as columns. In native Julia Enzyme has no rule for these LAPACK routines
+  and raises an error;
   [`rk_symmetric_eigvals` and `rk_symmetric_eigvecs`](jax-translations.md) have
   derivatives there.
+
+## Least squares
+
+`(x, ok) = rk_try_least_squares(A, b)` (ReactiveKernels 0.2.258 and later) solves
+`A * x ≈ b` for a matrix with few columns, as `A \ b` does:
+
+```@example dense
+@kernel fit_line(t::Vector{Float64}, y::Vector{Float64}) = begin
+    A = hcat(ones(length(t)), t)
+    (coefficients, ok) = rk_try_least_squares(A, y)
+end
+
+fit = prepare(fit_line; want = (:coefficients, :ok))
+fit([0.0, 1.0, 2.0], [1.0, 3.0, 5.0]), fit([1.0, 1.0, 1.0], [1.0, 3.0, 5.0])
+```
+
+`ok` is false, and `x` is NaN, where the solution is not determined: an entry is
+infinite or NaN, there are fewer rows than columns, or a column depends on the
+ones before it. A column counts as dependent if the part of it outside their
+span is at most `100 * m * eps()` of its size, for `m` rows. The units of the
+columns do not matter. JAX differentiates the solution; native Enzyme raises an
+error, as for `rk_try_qr`.
 
 ## Targets without these calls
 

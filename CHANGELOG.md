@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.258
+## 0.2.259
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -116,6 +116,19 @@ are recorded in the git history only.
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
 
+## 0.2.258
+
+- `rk_try_svd(A)` gives the thin singular value decomposition with descending
+  singular values and one stated sign, the same in native Julia, `jax_source`,
+  the portable `cpp_source` runtime and WebAssembly. An infinite or NaN entry
+  gives `ok = false` and NaN factors instead of an error
+  ([guide](docs/src/dense-linear-algebra.md#factors-with-stated-signs)).
+- `rk_try_least_squares(A, b)` solves a least-squares problem from a QR
+  factorization. `ok` is `false` where the solution is not determined, for
+  example because a column depends on the earlier ones.
+- `jax_source` and `cpp_source` translate `F = svd(A)` of a real matrix, read as
+  `F.U`, `F.S` and `F.Vt`, with the signs of each library.
+
 ## 0.2.257
 
 - `flatppl_source` translates the check of a distribution parameter that is
@@ -159,7 +172,7 @@ are recorded in the git history only.
   sign, the same in native Julia, `jax_source`, the portable `cpp_source`
   runtime and WebAssembly. An infinite or NaN entry gives `ok = false` and NaN
   factors instead of an error
-  ([guide](docs/src/dense-linear-algebra.md#eigenvectors-and-qr-with-stated-signs)).
+  ([guide](docs/src/dense-linear-algebra.md#factors-with-stated-signs)).
   Native Enzyme has no rule for either LAPACK routine and raises an error.
 - `qr` in `cpp_source` factors columns whose squares overflow or underflow, as
   native Julia does. Entries near `1e200` gave NaN there, and entries near

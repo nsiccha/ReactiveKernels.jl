@@ -92,8 +92,9 @@ name the exception Julia 1.10 raises natively:
   `Float64` or `Float32`.
 - `rk_try_cholesky_lower(A)` and `rk_try_triangular_solve(L, b)`, whose
   [failure is a value](dense-linear-algebra.md) and sets no status.
-- `rk_try_symmetric_eigen(A)` and `rk_try_qr(A)`, with
-  [one order and sign](dense-linear-algebra.md#Eigenvectors-and-QR-with-stated-signs)
+- `rk_try_least_squares(A, b)`, and
+  `rk_try_symmetric_eigen(A)`, `rk_try_svd(A)` and `rk_try_qr(A)` with
+  [one order and sign](dense-linear-algebra.md#Factors-with-stated-signs)
   on every target and failure as a value.
 - `Symmetric(A)` and `Symmetric(A, :L)`: the upper (default) or lower
   triangle and its mirror image.
@@ -104,6 +105,7 @@ name the exception Julia 1.10 raises natively:
   implicit square operator: it is translated only through `Matrix(F.Q)`. A
   matrix with columns and no rows is status 1, as natively. Pivoted `qr` is
   not translated.
+- `F = svd(A)`, read as `F.U`, `F.S` and `F.Vt`, with Eigen's signs.
 - `eigen(Symmetric(A))`, with `F.values` ascending and orthonormal columns
   in `F.vectors`, and `eigvals(Symmetric(A))`. An eigenvector's sign, and the
   basis within a repeated eigenvalue's eigenspace, are Eigen's choice, as
