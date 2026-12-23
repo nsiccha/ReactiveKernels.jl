@@ -32,22 +32,19 @@ end
 mutable struct _KeptGradient{A<:Tuple,V,D,S}
     evaluate::Any
     pointer::Ptr{Cvoid}
-    # Other sizes than `shape`, and how many calls in a row have had them.
-    times::Int
-    shape::S
-    other::S
     args::A
     value::V
     derivative::D
-    _KeptGradient{A,V,D,S}() where {A,V,D,S} = new{A,V,D,S}(nothing, C_NULL, 0)
+    _KeptGradient{A,V,D,S}() where {A,V,D,S} = new{A,V,D,S}(nothing, C_NULL)
 end
 struct _KeptRun{E,K} end
 @inline (::_KeptRun{E,K})(kept) where {E,K} = ((kept.evaluate::E)(kept::K); nothing)
 @generated _kept_pointer(evaluate::E, kept::K) where {E,K} =
     :(@cfunction($(_KeptRun{E,K}()), Cvoid, (Any,)))
+const _KeptGradients{A,V,D,S} = _KeptSizes{S,_KeptGradient{A,V,D,S}}
 _nonalloc_slot(::_KeptGradientStep{A,V,D,S}, ::Type) where {A,V,D,S} =
-    Ref{Union{Nothing,_KeptGradient{A,V,D,S}}}(nothing)
-_nonalloc_slot_value(::Type{Union{Nothing,_KeptGradient{A,V,D,S}}}) where {A,V,D,S} = Tuple{V,D}
+    Ref{Union{Nothing,_KeptGradients{A,V,D,S}}}(nothing)
+_nonalloc_slot_value(::Type{Union{Nothing,_KeptGradients{A,V,D,S}}}) where {A,V,D,S} = Tuple{V,D}
 _nonalloc_fresh_step(::_KeptGradientStep) = true
 
 # The derivative of one input: a number, or an array the step may write into.
@@ -139,28 +136,18 @@ _kept_new_derivative(::Type{D}, x::Array) where {D<:Array} = similar(x)::D
 _kept_new_derivative(::Type{D}, x::Tuple) where {D<:NamedTuple} =
     D(map(_kept_new_derivative, fieldtypes(D), x))
 
-# Preparing for other sizes costs as much as hundreds of plain calls. A loop over
-# rows of different lengths would do so in every pass, so other sizes have the
-# plain call until this many calls in a row have had the same ones.
-const _KEPT_OTHER_SIZES = 256
-@noinline function _kept_moves!(kept::_KeptGradient, shape)
-    kept.times = kept.times > 0 && _ad_same_shape(shape, kept.other) ? kept.times + 1 : 1
-    kept.other = shape
-    kept.times < _KEPT_OTHER_SIZES && return false
-    kept.evaluate, kept.pointer = nothing, C_NULL
-    true
-end
+# Preparing for more sizes costs as much as hundreds of plain calls, so all but
+# the first have the plain call until this many calls have had them.
+const _KEPT_GRADIENT_CALLS = 256
 
-# A new array for the derivative, and for new sizes the prepared gradient.
+# A new array for the derivative, and the prepared gradient if there is none.
 @noinline function _kept_renew!(kept::_KeptGradient{A,V,D}, g, active) where {A,V,D}
     evaluate = kept.evaluate
     if !(evaluate isa _KeptPlainCall)
         prepared = evaluate === nothing ? _kept_prepare(g, kept.args) : evaluate.prepared
         if prepared === nothing
-            kept.shape = _ad_shape(kept.args)
             kept.evaluate = _KeptPlainCall(g)
         else
-            kept.shape, kept.times = _ad_shape(kept.args), 0
             kept.derivative = _kept_new_derivative(D, active)
             kept.evaluate = _KeptGradientCall(prepared, _kept_destination(kept.derivative),
                 _backend_clears_adjoints(g.backend))
@@ -170,13 +157,11 @@ end
     nothing
 end
 # `@cfunction` needs `_kept_renew!` defined before this.
-@inline function _kept_gradient!(kept::_KeptGradient, g::ADDerivativeKernel{M,A,I},
-                                 args::Tuple) where {M,A,I}
+@inline function _kept_gradient!(sizes::_KeptGradients{T,V,D,S}, g::ADDerivativeKernel{M,A,I},
+                                 args::Tuple) where {T,V,D,S,M,A,I}
+    kept = _kept_entry!(_KeptGradient{T,V,D,S}, sizes, _ad_shape(args), _KEPT_GRADIENT_CALLS)
+    kept === nothing && return g(args...)
     active = _ad_active_arguments(args, Val(I))
-    shape = _ad_shape(args)
-    if kept.pointer !== C_NULL
-        _ad_same_shape(shape, kept.shape) ? (kept.times = 0) : _kept_moves!(kept, shape) || return g(args...)
-    end
     kept.args = args
     if kept.pointer === C_NULL || !_kept_fits(kept.derivative, active, args)
         # What it prepares has a type of its own at each call site.

@@ -10,6 +10,7 @@ const SITE_PAGES = [
         "Derivatives inside a kernel" => "derivative-kernels.md",
         "Reusable buffers" => "nonallocating.md",
         "Methods as structured forms" => "procedures.md",
+        "Methods for many items at once" => "procedures-devices.md",
         "Factorizations that report failure" => "dense-linear-algebra.md",
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",

@@ -130,7 +130,7 @@ end
 
 # A sum over several indices. Julia evaluates every range before an index
 # exists, so `n` in the range of `j` is the argument, and it runs the first
-# index fastest, which decides the last digits. C++ did neither before 0.2.283,
+# index fastest, which decides the last digits. C++ did neither before 0.2.284,
 # and refused a condition on more than one index.
 @form BOTH sum_order [sum(x[i] / (i + 3j) for i in eachindex(x), j in 1:4; init = 0.0)]
 @form BOTH sum_outer_name [sum(1.0 * n * j for n in 1:3, j in 1:n; init = 0.0)]
