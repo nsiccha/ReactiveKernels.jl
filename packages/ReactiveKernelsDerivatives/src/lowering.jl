@@ -102,7 +102,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no)
             haskey(s.names, name) && s.names[name] !== value &&
                 refuse("`", name, "` is assigned again inside a branch")
         end
-        Block(arm.steps, Any[sized!(arm, result)])
+        checked = sized!(arm, result, arm.sizes)
+        Block(arm.steps, Any[checked], arm.sizes)
     end
     types = Type[atom_type(b, only(block.results)) for block in blocks]
     allequal(types) || refuse("a branch gives ", join(types, " or "))

@@ -189,6 +189,7 @@ end
 function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statement, c)
     b = w.b
     x, index = s.args[1], s.args[2:end]
+    is_active(b, x) || refuse("an array written as `T[…]`")
     types = Type[atom_type(b, i) for i in index]
     single = T -> T <: Integer && T !== Bool
     if types == [Colon]
@@ -229,8 +230,8 @@ function hand_back!(w::Sweep, s::Choice)
     reached = sort!(unique(Symbol[x for (arm, made) in arms for d in (arm.whole, arm.entries)
                                   for x in keys(d) if !(x in made)]))
     isempty(reached) && return
-    blocks = map(arms) do (arm, _)
-        Block(arm.b.steps, Any[of_type!(arm.b, x, total!(arm, x)) for x in reached])
+    blocks = map(arms, (s.yes, s.no)) do (arm, _), block
+        Block(arm.b.steps, Any[sized!(arm.b, of_type!(arm.b, x, total!(arm, x)), block.sizes) for x in reached])
     end
     names = Symbol[fresh!(b, string(x, "_bar")) for x in reached]
     for (x, n) in zip(reached, names)

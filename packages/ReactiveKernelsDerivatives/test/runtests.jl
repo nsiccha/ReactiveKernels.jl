@@ -114,11 +114,16 @@ end
     end
     lp = sum(cells)
 end
+@kernel through_a_tuple(q::Vector{Float64}) = begin
+    ends = extrema(q)
+    lp = ends[2] - ends[1]
+end
 @kernel repeats_one_entry(q::Vector{Float64}, y::Vector{Float64}) = begin
     lp = -sum(abs2, y .- q[1:1])
 end
 @testset "4. what has no reverse is refused by name" begin
-    for (kernel, named) in ((calls_a_loop, "total_by_loop"), (sums_a_generator, "generator"), (over_a_plate, "cells"))
+    for (kernel, named) in ((calls_a_loop, "total_by_loop"), (sums_a_generator, "generator"), (over_a_plate, "cells"),
+            (through_a_tuple, "extrema"))
         message = try
             gradient_kernel(kernel; active = :q)
             "no error"
@@ -128,8 +133,12 @@ end
         println("  ", message)
         @test occursin(named, message)
     end
-    # The size of an array is known only when the kernel runs, and so is this.
-    @test_throws DimensionMismatch prepare(gradient_kernel(repeats_one_entry; active = :q))([1.0, 2.0], [1.0, 2.0, 3.0])
+    # The size of an array is known only when the kernel runs, and so is this,
+    # also for the gradient alone.
+    repeated = gradient_kernel(repeats_one_entry; active = :q)
+    for want in ((:lp, :q_bar), :q_bar)
+        @test_throws DimensionMismatch prepare(repeated; want)([1.0, 2.0], [1.0, 2.0, 3.0])
+    end
 end
 
 # As a sampler calls it: the gradient many times in a loop, for many chains.

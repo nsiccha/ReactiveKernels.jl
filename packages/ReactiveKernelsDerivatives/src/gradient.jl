@@ -64,7 +64,8 @@ function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} =
     total = values[canon_id(p.graph, only(p.want).id)]
     is_number(atom_type(b, total)) && carries(atom_type(b, total)) ||
         refuse("the result `", result, "` is a ", atom_type(b, total), ", not a floating-point number")
-    total = sized!(b, total)
+    # Whoever asks for the gradient alone gets the check of the sizes too.
+    total = sized!(b, total, b.sizes)
     b.forward = false
     w = Sweep(b)
     # One is written as a number, so it takes part in no product.
@@ -78,7 +79,7 @@ function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} =
         # A result never shares an array with an input or with another result.
         is_array(b.types[x]) && (c in outputs || !haskey(b.definitions, c)) && !made_here(b, c) &&
             (c = write!(b, copy, c))
-        push!(outputs, c)
+        push!(outputs, sized!(b, c, b.sizes))
     end
     kernel_of(b, signature, result, wrt, outputs)
 end
@@ -147,7 +148,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
         if isconcretetype(T) && atom_type(b, a) !== T
-            a = write!(b, convert, GlobalRef(parentmodule(T), nameof(T)), a)
+            type = is_number(T) ? GlobalRef(parentmodule(T), nameof(T)) : bound!(b, :declared_type, T)
+            a = write!(b, convert, type, a)
         end
         values[canon_id(p.graph, v.id)] = a
     end

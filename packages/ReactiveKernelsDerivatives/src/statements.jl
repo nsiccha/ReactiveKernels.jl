@@ -20,7 +20,10 @@ end
 struct Block
     steps::Vector{Any}
     results::Vector{Any}
+    # Pairs of arrays that must have one size for the block's reverse to be right.
+    sizes::Vector{Tuple{Symbol,Symbol}}
 end
+Block(steps, results) = Block(steps, results, Tuple{Symbol,Symbol}[])
 
 "A branch. Only the chosen block runs; `names` take its results."
 struct Choice
@@ -79,6 +82,13 @@ is_array(T::Type) = T <: AbstractArray
 is_number(T::Type) = T <: Number
 "Whether a value of this type can carry a derivative."
 carries(T::Type) = T <: AbstractFloat || T <: AbstractArray{<:AbstractFloat}
+"""
+Whether a value of this type has no part that could carry a derivative. What is
+neither this nor `carries` (a tuple of numbers, say) is refused where the
+gradient flows into it, as the way out of it could not be followed.
+"""
+is_discrete(T::Type) = T <: Union{Integer,AbstractArray{<:Integer},Nothing,Symbol,AbstractChar,AbstractString,Type,Colon} ||
+    T <: Tuple && isconcretetype(T) && all(is_discrete, fieldtypes(T))
 is_active(b::Builder, a) = a isa Symbol && a in b.active
 
 # Functions whose result does not move with their argument, except in jumps.
@@ -107,7 +117,11 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
         " does not follow from its arguments' types ", join(types, ", "))
     name = fresh!(b, base)
     b.types[name] = T
-    b.forward && carries(T) && !(f in FLAT) && any(a -> is_active(b, a), args) && push!(b.active, name)
+    if b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
+        carries(T) || is_discrete(T) || refuse("the result of ", show_call(ref, dotted), " is a ", T,
+            ", and no gradient is followed through that")
+        carries(T) && push!(b.active, name)
+    end
     dotted && is_array(T) && one_size!(b, name, ref, args, types)
     s = Statement(name, f, ref, args, dotted)
     b.definitions[name] = s
@@ -144,14 +158,13 @@ function one_size!(b::Builder, name, ref, args, types)
     nothing
 end
 
-"The result `a` of a block, handed on only when the sizes met in it agree."
-function sized!(b::Builder, a)
-    for (x, y) in b.sizes
+"`a`, handed on only when the arrays of each pair in `sizes` have one size."
+function sized!(b::Builder, a, sizes)
+    for (x, y) in sizes
         checked = write!(b, with_one_size, a, x, y; base = a isa Symbol ? a : :v)
         a isa Symbol && haskey(b.parent, a) && (b.parent[checked] = b.parent[a])
         a = checked
     end
-    empty!(b.sizes)
     a
 end
 
