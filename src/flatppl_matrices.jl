@@ -176,3 +176,71 @@ function grid_plate!(ctx, r, args, shared)
     push!(ctx.definitions, "$fill(value, $formals) = value")
     MatrixTerm("$fill.($y, $(join(codes, ", ")))", rows, cols, Matrix{Float64}, nothing)
 end
+
+# Factorizations that return a flag. FlatPPL averages the two triangles of a
+# matrix and has no flag, and its solve stops the whole run at a singular
+# matrix. So each helper first decides whether Julia succeeds, and then works
+# on an identity where it does not. The derivative there is zero, as in JAX.
+column_numbers!(ctx) = once!(id -> "$id(m) = rowstack([indicesof(m[1, :])])", ctx, :column_numbers)
+function in_triangle!(ctx, lower)
+    j = column_numbers!(ctx)
+    lower ? "transpose($j(m)) .>= $j(m)" : "transpose($j(m)) .<= $j(m)"
+end
+or_identity!(ctx) = once!(ctx, :or_identity) do id
+    j = column_numbers!(ctx)
+    "$id(m, ok) = ifelse.(ok, m, ifelse.(transpose($j(m)) .== $j(m), 1.0, 0.0))"
+end
+is_square(x) = x isa MatrixTerm && x.rows == x.cols
+
+function try_cholesky!(ctx, args)
+    length(args) == 1 && is_square(only(args)) || unsupported("rk_try_cholesky_lower requires a square real matrix")
+    x = only(args)
+    lower = in_triangle!(ctx, true)
+    mirrored = once!(id -> "$id(m) = ifelse.($lower, m, transpose(m))", ctx, :mirrored)
+    factored = once!(id -> "$id(m) = lall(0.0 .< diag(lower_cholesky($mirrored(m)), 0))", ctx, :factored)
+    factor = once!(ctx, :factor) do id
+        "$id(m, ok) = ifelse.(ok, lower_cholesky($(or_identity!(ctx))($mirrored(m), ok)), " *
+        "ifelse.($lower, $NOT_A_NUMBER, 0.0))"
+    end
+    ok = Term("$factored($x)", Bool)
+    T = fieldtype(Base.promote_op(RK.rk_try_cholesky_lower, x.julia_type), 1)
+    (MatrixTerm("$factor($x, $ok)", x.rows, x.cols, T, nothing), ok)
+end
+
+# Julia solves with a matrix or right-hand side that is not finite too, and
+# the entries it can compute are finite. The target answers NaN for all.
+function try_solve!(ctx, args)
+    length(args) == 2 && is_square(args[1]) && args[1].julia_type <:
+        Union{LinearAlgebra.LowerTriangular,LinearAlgebra.UpperTriangular} ||
+        unsupported("rk_try_triangular_solve requires a LowerTriangular or UpperTriangular matrix")
+    t, b = args
+    vector = b isa Term && b.element === Float64 && b.n !== nothing && !b.mapped
+    vector || b isa MatrixTerm || unsupported("rk_try_triangular_solve requires a real vector or matrix")
+    grid_axes(b)[1] == t.rows || unsupported("incompatible matrix and right-hand side")
+    regular = once!(id -> "$id(m) = lall(0.0 .< abs.(diag(m, 0)))", ctx, :regular)
+    solvable = once!(ctx, :solvable) do id
+        "$id(m, b) = ($regular(m) && isfinite(sum(0.0 .* m))) && isfinite(sum(0.0 .* b))"
+    end
+    solve = once!(ctx, vector ? :solve : :solve_columns) do id
+        m, rhs = "$(or_identity!(ctx))(m, ok)", "ifelse.(ok, b, 0.0)"
+        "$id(m, b, ok) = ifelse.(ok, $(vector ? "linsolve($m, $rhs)" : "inv($m) * $rhs"), $NOT_A_NUMBER)"
+    end
+    code = "$solve($t, $b, $solvable($t, $b))"
+    (vector ? Term(code, Float64, b.n) : MatrixTerm(code, b.rows, b.cols, Matrix{Float64}, nothing),
+     Term("$regular($t)", Bool))
+end
+
+function diagonal(args)
+    length(args) == 1 && is_square(only(args)) || unsupported("diag requires a square real matrix")
+    Term("diag($(only(args)), 0)", Float64, only(args).rows)
+end
+
+# Julia reads only this triangle of the matrix, so its other entries are zero.
+function triangle!(ctx, f, args)
+    length(args) == 1 && is_square(only(args)) || unsupported("$f requires a square real matrix")
+    x = only(args)
+    inside = in_triangle!(ctx, f === LinearAlgebra.LowerTriangular)
+    name = once!(id -> "$id(m) = ifelse.($inside, m, 0.0)", ctx,
+                 f === LinearAlgebra.LowerTriangular ? :lower : :upper)
+    MatrixTerm("$name($x)", x.rows, x.cols, Base.promote_op(f, x.julia_type), nothing)
+end
