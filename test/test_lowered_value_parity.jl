@@ -133,7 +133,11 @@ lvp_copyto_bytes(a, b) = (copyto!(a, b); @allocated copyto!(a, b))
     x, y, subject = [1.0, 2.0, 3.0, 4.0], zeros(4), [1, 1, 2, 2]
     keep = fill(true, 4)
     plain(label) = (rows = findall(==(label), subject); sum(-(y[rows] .- (2.0 .* x)[keep][rows]) .^ 2 ./ 2))
-    k = prepare(plate_partition(lvp_masked, :ll; by = :subject, index = :label); want = :partition_total)
+    # A partition computes a value whole only when asked to (`locality`).
+    @test_throws ReactiveKernels.PartitionLocalityError prepare(plate_partition(lvp_masked, :ll;
+        by = :subject, index = :label); want = :partition_total)
+    k = @test_logs (:warn,) match_mode = :any prepare(plate_partition(lvp_masked, :ll;
+        by = :subject, index = :label, locality = :warn); want = :partition_total)
     @test k(x, keep, y, subject, 2.0, 1) == plain(1)
     @test k(x, keep, y, subject, 2.0, 2) == plain(2)
 end
