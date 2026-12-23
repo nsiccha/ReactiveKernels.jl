@@ -42,59 +42,173 @@ Base.Experimental.@MethodTable METHODS
 macro on_gpu(definition)
     esc(:(Base.Experimental.@overlay METHODS $definition))
 end
-for f in (:exp, :exp2, :sin, :cos, :tan, :atan, :sinh, :cosh, :tanh, :asinh)
-    @eval @on_gpu Base.$f(x::T) where {T<:Union{Float32,Float64}} = Builtin{$(QuoteNode(f))}()(x)
+# Division of whole numbers throws in Julia where WGSL gives some number.
+@on_gpu Base.div(x::T, y::T) where {T<:Union{Int64,Int32}} =
+    (y == 0) | ((y == -1) & (x == typemin(T))) ? threw() : Base.sdiv_int(x, y)
+@on_gpu Base.rem(x::T, y::T) where {T<:Union{Int64,Int32}} =
+    y == 0 ? threw() : y == -1 ? zero(T) : Base.srem_int(x, y)
+@on_gpu Base.div(x::T, y::T) where {T<:Union{UInt64,UInt32}} = y == 0 ? threw() : Base.udiv_int(x, y)
+@on_gpu Base.rem(x::T, y::T) where {T<:Union{UInt64,UInt32}} = y == 0 ? threw() : Base.urem_int(x, y)
+# An entry of a tuple at a position that only the item knows.
+@on_gpu @inline Base.getindex(t::Tuple, k::Int) = 1 <= k <= length(t) ? getfield(t, k, false) : threw()
+@on_gpu @inline Base.getindex(t::NamedTuple, k::Int) = 1 <= k <= length(t) ? getfield(t, k, false) : threw()
+
+# The last number of a range with a step, where Julia guards against an overflow.
+@on_gpu function Base.steprange_last(start::T, step::T, stop::T) where {T<:Union{Int64,Int32}}
+    step == 0 && threw()
+    (step > 0 ? stop < start : stop > start) && return step > 0 ? start - one(T) : start + one(T)
+    stop - rem(stop - start, step)
 end
-@on_gpu Base.atan(y::T, x::T) where {T<:Union{Float32,Float64}} = Builtin{:atan2}()(y, x)
-@on_gpu Base.sqrt(x::T) where {T<:Union{Float32,Float64}} = x < 0 ? threw() : Builtin{:sqrt}()(x)
-# WGSL bounds the error of `log` near 1 by 2^-21, not by the size of the result,
-# and that of `exp(x) - 1` is as large. Series take over where that matters.
-@on_gpu function Base.log(x::T) where {T<:Union{Float32,Float64}}
+
+# WGSL allows its own functions large errors: 2^-11 for `sin`, 2^-21 for `log` near
+# 1, thousands of times the last digit for `atan`, and all digits of `exp(x) - 1`
+# near 0. Those here are right to a few units of the last of 32 bits' digits. The
+# polynomials of the sine, cosine and arc tangent are Cephes' for this precision.
+const _Real32 = Union{Float32,Float64}
+@noinline is_infinite(x::T) where {T} = Base.compilerbarrier(:const, false)::Bool
+@on_gpu Base.isinf(x::T) where {T<:_Real32} = is_infinite(x)
+@on_gpu Base.isfinite(x::T) where {T<:_Real32} = !is_infinite(x) & (x == x)
+@on_gpu Base.exp(x::T) where {T<:_Real32} = Builtin{:exp}()(x)
+@on_gpu Base.exp2(x::T) where {T<:_Real32} = Builtin{:exp2}()(x)
+@on_gpu Base.exp10(x::T) where {T<:_Real32} = Builtin{:pow}()(T(10), x)
+@on_gpu Base.sqrt(x::T) where {T<:_Real32} = x < 0 ? threw() : Builtin{:sqrt}()(x)
+
+@on_gpu function Base.log(x::T) where {T<:_Real32}
     x < 0 && threw()
+    x == 0 && return T(-Inf)
+    isfinite(x) || return x
     T(0.7) < x < T(1.4) ? _log_beside_one(x - 1) : Builtin{:log}()(x)
 end
 @inline function _log_beside_one(x::T) where {T}
     s = x / (2 + x)
     2s * evalpoly(s * s, (one(T), T(1 / 3), T(1 / 5), T(1 / 7), T(1 / 9), T(1 / 11)))
 end
-@on_gpu Base.log2(x::T) where {T<:Union{Float32,Float64}} = x < 0 ? threw() : Builtin{:log2}()(x)
-@on_gpu Base.asin(x::T) where {T<:Union{Float32,Float64}} = abs(x) > 1 ? threw() : Builtin{:asin}()(x)
-@on_gpu Base.acos(x::T) where {T<:Union{Float32,Float64}} = abs(x) > 1 ? threw() : Builtin{:acos}()(x)
-@on_gpu function Base.expm1(x::T) where {T<:Union{Float32,Float64}}
+@on_gpu function Base.log1p(x::T) where {T<:_Real32}
+    x < -1 && threw()
+    x == -1 && return T(-Inf)
+    isfinite(x) || return x
+    T(-0.3) < x < T(0.4) ? _log_beside_one(x) : Builtin{:log}()(1 + x)
+end
+@on_gpu Base.log2(x::T) where {T<:_Real32} = log(x) * T(1.4426950408889634)
+@on_gpu Base.log10(x::T) where {T<:_Real32} = log(x) * T(0.4342944819032518)
+@on_gpu function Base.expm1(x::T) where {T<:_Real32}
     abs(x) < T(0.5) || return exp(x) - 1
     x * evalpoly(x, (one(T), T(1 / 2), T(1 / 6), T(1 / 24), T(1 / 120), T(1 / 720), T(1 / 5040), T(1 / 40320)))
 end
-@on_gpu function Base.log1p(x::T) where {T<:Union{Float32,Float64}}
-    x < -1 && threw()
-    T(-0.3) < x < T(0.4) ? _log_beside_one(x) : Builtin{:log}()(1 + x)
+
+# Quarter turns taken off, and the sine and cosine of what is left.
+@inline function _sincos(x::T) where {T}
+    turns = round(x * T(0.6366197723675814))
+    _sincos(turns, ((x - turns * T(1.5703125)) - turns * T(4.837512969970703125e-4)) - turns * T(7.54978995489188216e-8))
 end
+@inline function _sincos(turns::T, r::T) where {T}
+    z = r * r
+    s = r + r * z * evalpoly(z, (T(-1.6666654611e-1), T(8.3321608736e-3), T(-1.9515295891e-4)))
+    c = 1 - z / 2 + z * z * evalpoly(z, (T(4.166664568298827e-2), T(-1.388731625493765e-3), T(2.443315711809948e-5)))
+    (unsafe_trunc(Int, turns), s, c)
+end
+@inline _quarter(turns, s, c) = (v = isodd(turns) ? c : s; turns & 2 == 0 ? v : -v)
+@on_gpu Base.sin(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); _quarter(n, s, c))
+@on_gpu Base.cos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); _quarter(n + 1, s, c))
+@on_gpu Base.tan(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); isodd(n) ? -c / s : s / c)
+@on_gpu Base.sincos(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincos(x); (_quarter(n, s, c), _quarter(n + 1, s, c)))
+@inline _sincospi(x::T) where {T} = (y = x - 2 * round(x / 2); turns = round(2y); _sincos(turns, T(pi) * (y - turns / 2)))
+@on_gpu Base.sinpi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n, s, c))
+@on_gpu Base.cospi(x::T) where {T<:_Real32} = isinf(x) ? threw() : ((n, s, c) = _sincospi(x); _quarter(n + 1, s, c))
+@on_gpu function Base.atan(x::T) where {T<:_Real32}
+    a = abs(x)
+    base, r = a > T(2.414213562373095) ? (T(pi / 2), -1 / a) : a > T(0.41421356237309503) ? (T(pi / 4), (a - 1) / (a + 1)) : (zero(T), a)
+    z = r * r
+    copysign(base + (r + r * z * evalpoly(z, (T(-3.33329491539e-1), T(1.99777106478e-1), T(-1.38776856032e-1), T(8.05374449538e-2)))), x)
+end
+@on_gpu function Base.atan(y::T, x::T) where {T<:_Real32}
+    both = isinf(x) & isinf(y)
+    up, along = both ? (one(T), one(T)) : (abs(y), abs(x))
+    angle = up == 0 ? zero(T) : along == 0 ? T(pi / 2) : atan(up / along)
+    (x != x) | (y != y) && return x + y
+    copysign(signbit(x) ? T(pi) - angle : angle, y)
+end
+@on_gpu Base.asin(x::T) where {T<:_Real32} = abs(x) > 1 ? threw() : atan(x, sqrt((1 - x) * (1 + x)))
+@on_gpu Base.acos(x::T) where {T<:_Real32} = abs(x) > 1 ? threw() : atan(sqrt((1 - x) * (1 + x)), x)
+
+@on_gpu function Base.sinh(x::T) where {T<:_Real32}
+    a = abs(x)
+    a > 20 && return copysign(exp(a - T(0.6931471805599453)), x)
+    e = expm1(a)
+    copysign((e + e / (e + 1)) / 2, x)
+end
+@on_gpu function Base.cosh(x::T) where {T<:_Real32}
+    a = abs(x)
+    a > 20 && return exp(a - T(0.6931471805599453))
+    e = exp(a)
+    (e + 1 / e) / 2
+end
+@on_gpu function Base.tanh(x::T) where {T<:_Real32}
+    abs(x) > 10 && return copysign(one(T), x)
+    e = expm1(2x)
+    e / (e + 2)
+end
+@on_gpu function Base.asinh(x::T) where {T<:_Real32}
+    a = abs(x)
+    copysign(a > 4096 ? log(a) + T(0.6931471805599453) : log1p(a + a * a / (1 + sqrt(a * a + 1))), x)
+end
+@on_gpu function Base.acosh(x::T) where {T<:_Real32}
+    x < 1 && threw()
+    t = x - 1
+    x > 4096 ? log(x) + T(0.6931471805599453) : log1p(t + sqrt(t * (t + 2)))
+end
+@on_gpu function Base.atanh(x::T) where {T<:_Real32}
+    a = abs(x)
+    a > 1 && threw()
+    copysign(a == 1 ? T(Inf) : log1p(2a / (1 - a)) / 2, x)
+end
+
+# Julia's order of numbers, which it reads off their 64 bits: NaN last, -0.0 before 0.0.
+@on_gpu Base.isless(x::T, y::T) where {T<:_Real32} =
+    (x < y) | ((x == x) & (y != y)) | ((x == y) & signbit(x) & !signbit(y))
 # A number that is not one wins, as in Julia; the two zeros are alike.
-@on_gpu Base.max(x::T, y::T) where {T<:Union{Float32,Float64}} = ifelse((y > x) | (y != y), y, x)
-@on_gpu Base.min(x::T, y::T) where {T<:Union{Float32,Float64}} = ifelse((y < x) | (y != y), y, x)
-@noinline is_infinite(x::T) where {T} = Base.compilerbarrier(:const, false)::Bool
-@on_gpu Base.isinf(x::T) where {T<:Union{Float32,Float64}} = is_infinite(x)
-@on_gpu Base.isfinite(x::T) where {T<:Union{Float32,Float64}} = !is_infinite(x) & (x == x)
-# Julia's own forms of these work on the 64 bits of a number.
-@on_gpu Base.rem(x::T, y::T) where {T<:Union{Float32,Float64}} = x - y * trunc(x / y)
-@on_gpu Base.hypot(x::T, y::T) where {T<:Union{Float32,Float64}} = sqrt(x * x + y * y)
-@on_gpu Base.cbrt(x::T) where {T<:Union{Float32,Float64}} = x == 0 ? x : copysign(Builtin{:pow}()(abs(x), T(1 / 3)), x)
-@on_gpu Base.exp10(x::T) where {T<:Union{Float32,Float64}} = Builtin{:pow}()(T(10), x)
-@on_gpu Base.log10(x::T) where {T<:Union{Float32,Float64}} = log(x) * T(0.4342944819032518)
-@on_gpu Base.sincos(x::T) where {T<:Union{Float32,Float64}} = (sin(x), cos(x))
-@on_gpu Base.sinpi(x::T) where {T<:Union{Float32,Float64}} = sin(T(pi) * (x - 2 * round(x / 2)))
-@on_gpu Base.cospi(x::T) where {T<:Union{Float32,Float64}} = cos(T(pi) * (x - 2 * round(x / 2)))
-@on_gpu Base.acosh(x::T) where {T<:Union{Float32,Float64}} = x < 1 ? threw() : Builtin{:acosh}()(x)
-@on_gpu Base.atanh(x::T) where {T<:Union{Float32,Float64}} = abs(x) > 1 ? threw() : Builtin{:atanh}()(x)
-@on_gpu function Base.:^(x::T, y::T) where {T<:Union{Float32,Float64}}
+@on_gpu Base.max(x::T, y::T) where {T<:_Real32} = ifelse((y > x) | (y != y), y, x)
+@on_gpu Base.min(x::T, y::T) where {T<:_Real32} = ifelse((y < x) | (y != y), y, x)
+# Julia's own forms of these work on the 64 bits of a number. This one takes the
+# divisor off in steps that are exact, however large the quotient is.
+@on_gpu function Base.rem(x::T, y::T) where {T<:_Real32}
+    left, size = abs(x), abs(y)
+    isfinite(x) & (size > 0) || return T(NaN)
+    left < size && return x
+    step = size
+    while step <= left / 2
+        step *= 2
+    end
+    while true
+        left >= step && (left -= step)
+        step > size || break
+        step /= 2
+    end
+    copysign(left, x)
+end
+@on_gpu function Base.hypot(x::T, y::T) where {T<:_Real32}
+    a, b = max(abs(x), abs(y)), min(abs(x), abs(y))
+    (a == 0) | isinf(a) && return a
+    a * sqrt(1 + (b / a) * (b / a))
+end
+@on_gpu function Base.cbrt(x::T) where {T<:_Real32}
+    a = abs(x)
+    (a == 0) | !isfinite(x) && return x
+    root = Builtin{:pow}()(a, T(1 / 3))
+    copysign(root - (root * root * root - a) / (3 * root * root), x)
+end
+@on_gpu function Base.:^(x::T, y::T) where {T<:_Real32}
     y == 0 && return one(T)
-    x == 0 && return y > 0 ? zero(T) : one(T) / zero(T)
+    x == 0 && return y > 0 ? zero(T) : T(Inf)
+    # Beside 1 a large exponent shows the error of WGSL's logarithm.
+    T(0.7) < x < T(1.4) && return exp(y * _log_beside_one(x - 1))
     x > 0 && return Builtin{:pow}()(x, y)
     whole = floor(y)
     whole == y || threw()
     size = Builtin{:pow}()(-x, y)
     2 * floor(whole / 2) == whole ? size : -size
 end
-@on_gpu function Base.:^(x::T, n::Int) where {T<:Union{Float32,Float64}}
+@on_gpu function Base.:^(x::T, n::Int) where {T<:_Real32}
     left, power, square = abs(n), one(T), x
     while left > 0
         isodd(left) && (power *= square)

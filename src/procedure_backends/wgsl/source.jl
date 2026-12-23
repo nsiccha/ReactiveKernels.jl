@@ -22,9 +22,18 @@ struct Uniforms
     names::Vector{Symbol}
     types::Dict{Symbol,Symbol}
     origins::Vector{String}
+    # What the item works out of them first.
+    before::Vector{Assign}
 end
+Uniforms() = Uniforms(Symbol[], Dict{Symbol,Symbol}(), String[], Assign[])
+# An input's name as WGSL can have it: `in_` keeps it from being a word of WGSL.
+_plain(key) = string("in_", replace(key, r"[^A-Za-z0-9]" => "_"))
 function _uniform!(u::Uniforms, name, type::Symbol, origin...)
-    push!(u.names, Symbol(name))
+    name = Symbol(name)
+    while name in u.names
+        name = Symbol(name, "_")
+    end
+    push!(u.names, name)
     symbol = Symbol("u.", name)
     u.types[symbol] = type
     push!(u.origins, string("[", join((o isa Integer ? string(o) : repr(string(o)) for o in origin), ", "), "]"))
@@ -42,8 +51,9 @@ struct Port
 end
 function _region_value!(u::Uniforms, ports, key, @nospecialize(T), rank, region, shared)
     class = _scalar(T) === :bool ? :i32 : _scalar(T)
-    class === nothing && _refuse("`", key, "` holds entries of the type `", T, "`")
-    name = replace(key, '.' => '_')
+    class in (:f32, :i32) || _refuse("`", key, "` holds entries of the type `", T, "`; those of an input, a result or the storage of an item are ",
+        "`Float64`, `Float32`, `Int64`, `Int32` or `Bool`")
+    name = _plain(key)
     push!(ports, Port(key, region, class, rank, shared))
     dims = Any[_uniform!(u, string(name, "_size", d), :i32, "size", key, d) for d in 1:rank]
     shared || push!(dims, Symbol("u.items"))
@@ -62,7 +72,12 @@ function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
         return S, Parts(S, Any[value])
     elseif shared
         _is_scalar(T) || _refuse("the input `", key, "` of the type `", T, "`")
-        return T, _uniform!(u, replace(key, '.' => '_'), _scalar(T), "value", key)
+        T === Bool || return T, _uniform!(u, _plain(key), _scalar(T), "value", key)
+        # WGSL has no `bool` in a buffer.
+        flag = Symbol("given_", length(u.before) + 1)
+        push!(u.before, Assign(flag, _op(:!=, _uniform!(u, _plain(key), :i32, "value", key), 0)))
+        u.types[flag] = :bool
+        return T, flag
     end
     _region_value!(u, ports, key, T, 0, region, false)
 end
@@ -82,7 +97,8 @@ item that succeeded. `sizes` gives the size of one item's array for each input
 or result that is one, unless it is as in `inputs` here.
 
 WGSL has numbers of 32 bits. `Float64` and `Int` are computed as those, with
-their rounding and their range. A driver may ignore infinities and NaN.
+their rounding and their range. A whole number that leaves the range wraps, with
+no failure. A driver may ignore infinities and NaN.
 """
 function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple = NamedTuple(), group::Integer = 64,
                      storage = ProceduresDevice.storage_needed(p, inputs...; externals))
@@ -91,12 +107,13 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     unknown = setdiff(shared, names)
     isempty(unknown) || throw(ProcedureError("`", p.name, "` has no input `", first(unknown), "`"))
     types = Dict{Symbol,Any}(v.name => v.type for v in p.variables)
-    u = Uniforms(Symbol[], Dict{Symbol,Symbol}(), String[])
+    u = Uniforms()
     _uniform!(u, "items", :i32, "items")
     ports, stores = Port[], String[]
     buffers = map(ProceduresDevice.storage_types(p)) do T
         A = GPUArray{T,1,:storage}
         class = _scalar(T) === :bool ? :i32 : _scalar(T)
+        class in (:f32, :i32) || _refuse("an array of `", T, "`")
         entries = Dict{Type,Int}(storage)[T]
         push!(stores, string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries, " }"))
         A, Parts(A, Any[_uniform!(u, string("storage_", T, "_at"), :i32, "storage_at", T),
@@ -109,7 +126,7 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
     arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
         (Int, Symbol("u.items")), together(made), together(given)]
-    code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)))
+    code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before)
     WGSLSource(_shader(p, item_text(simplify!(code)), u, ports, length(buffers) + 1, group),
         _layout(p, u, ports, stores, Iterators.flatten((zip(names, inputs), _results(p, inputs, externals)))))
 end
@@ -183,6 +200,7 @@ export async function prepare(device) {
 }
 
 async function run(device, pipeline, layout, used, { items, inputs, sizes = {}, storage = {} }) {
+  if (!(Number.isInteger(items) && items >= 0)) throw new Error(`"items" is the number of items, not ${items}`);
   const size = sizesOf(items, inputs, sizes);
   // The entries that one item has in each buffer, and those that all items share.
   const own = { results_i32: 1 }, shared = {}, length = {}, given = {};
@@ -192,6 +210,7 @@ async function run(device, pipeline, layout, used, { items, inputs, sizes = {}, 
     add(p.shared ? shared : own, p.region + "_" + p.type, length[p.key]);
     if (p.region !== "inputs") continue;
     const x = find(inputs, p.key), n = length[p.key] * (p.shared ? 1 : items);
+    if (typeof x !== "object") throw new Error(`"${p.key}" is one ${typeof x}, and an array of numbers is needed`);
     given[p.key] = x instanceof ARRAYS[p.type] ? x : ARRAYS[p.type].from(x);
     if (given[p.key].length !== n) throw new Error(`"${p.key}" has ${given[p.key].length} entries, and ${n} are needed`);
   }
@@ -228,14 +247,18 @@ async function part({ device, pipeline, layout, used, inputs, size, length, give
   const words = new DataView(new ArrayBuffer(Math.ceil(LAYOUT.uniforms.length / 4) * 16));
   LAYOUT.uniforms.forEach(({ type, from: [kind, key, d] }, k) => {
     const x = kind === "items" ? count : kind === "size" ? size(key)[d - 1] : kind === "at" ? at[key] :
-      kind === "storage_at" ? storageAt[key] : kind === "storage_size" ? entries[key] * count : Number(find(inputs, key));
+      kind === "storage_at" ? storageAt[key] : kind === "storage_size" ? entries[key] * count : single(inputs, key);
     if (type === "f32") words.setFloat32(4 * k, x, true); else words.setInt32(4 * k, x, true);
   });
   const buffers = [], made = {}, copies = {};
+  let faults, mapped;
   const buffer = (bytes, usage) => {
     buffers.push(device.createBuffer({ size: Math.max(16, bytes), usage }));
     return buffers.at(-1);
   };
+  // A device that runs out of memory says so only to one that asks.
+  device.pushErrorScope("out-of-memory");
+  device.pushErrorScope("validation");
   try {
     const uniforms = buffer(words.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     device.queue.writeBuffer(uniforms, 0, words.buffer);
@@ -259,7 +282,14 @@ async function part({ device, pipeline, layout, used, inputs, size, length, give
       encoder.copyBufferToBuffer(made[name], 0, copies[name], 0, 4 * next[name]);
     }
     device.queue.submit([encoder.finish()]);
-    await Promise.all(Object.values(copies).map((b) => b.mapAsync(GPUMapMode.READ)));
+    mapped = Object.values(copies).map((b) => b.mapAsync(GPUMapMode.READ).then(() => null, (e) => e));
+  } finally {
+    faults = [device.popErrorScope(), device.popErrorScope()];
+    if (!mapped) for (const b of buffers) b.destroy();
+  }
+  try {
+    const fault = (await Promise.all([...faults, ...mapped])).find((e) => e);
+    if (fault) throw new Error(`the device did not run ${count} items at once: ${fault.message || "it is out of memory"}`);
     const read = Object.fromEntries(Object.entries(copies).map(([name, b]) => [name, b.getMappedRange()]));
     out.failures.set(new Int32Array(read.results_i32, 0, count), from);
     for (const [p, array] of results)
@@ -289,12 +319,18 @@ function sizesOf(items, inputs, sizes) {
 }
 const GROUP = Number(/@workgroup_size\((\d+)\)/.exec(SHADER)[1]);
 function find(inputs, key) {
-  const x = key.split(".").reduce((x, k) => x?.[k] ?? (Array.isArray(x) ? x[Number(k) - 1] : undefined), inputs);
+  const x = key.split(".").reduce((x, k) => (Array.isArray(x) ? x[Number(k) - 1] : x?.[k]), inputs);
   if (x === undefined) throw new Error(`the input "${key}" is missing`);
   return x;
 }
+function single(inputs, key) {
+  const x = find(inputs, key);
+  if (typeof x !== "number" && typeof x !== "boolean") throw new Error(`"${key}" is one number for all items`);
+  return Number(x);
+}
+// The entries of a tuple have numbers for names, from 1 on: they make an array.
 function place(out, key, value) {
-  const path = key.split("."), last = path.pop();
-  path.reduce((x, k) => (x[k] ??= {}), out)[last] = value;
+  const path = key.split(".").map((k) => (/^\d+$/.test(k) ? Number(k) - 1 : k));
+  path.slice(0, -1).reduce((x, k, i) => (x[k] ??= typeof path[i + 1] === "number" ? [] : {}), out)[path.at(-1)] = value;
 }
 """

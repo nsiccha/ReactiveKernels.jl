@@ -5,7 +5,7 @@ const RK_WGSL_PYTHON = something(Sys.which("python3"), "")
 rk_wgsl_literal(x::Bool) = x ? "1" : "0"
 rk_wgsl_literal(x::Real) = isnan(x) ? "NaN" : isinf(x) ? (x > 0 ? "Infinity" : "-Infinity") : string(x)
 rk_wgsl_literal(x::Union{AbstractArray,Tuple}) = string("[", join(map(rk_wgsl_literal, x isa Tuple ? collect(Any, x) : vec(x)), ","), "]")
-rk_wgsl_literal(x::NamedTuple) = string("{", join((string(k, ":", rk_wgsl_literal(v)) for (k, v) in pairs(x)), ","), "}")
+rk_wgsl_literal(x::NamedTuple) = string("{", join((string(repr(string(k)), ":", rk_wgsl_literal(v)) for (k, v) in pairs(x)), ","), "}")
 
 # What `script`, the body of a function of `module.mjs`'s `prepare` and a
 # WebGPU `device`, returns. `nothing` where no Chrome gives a device.

@@ -3,6 +3,12 @@
 
 # A declared `Array` input takes the device's array of the same entries and rank.
 (::_AuthoredInputCheck{Array{T,N}})(::ProceduresDevice.DeviceArray{T,N}) where {T,N} = nothing
+# So do the entries of a declared tuple.
+@inline (check::_AuthoredInputCheck{T})(value::Tuple) where {T<:Tuple} =
+    value isa T || _device_tuple(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
+_on_device(@nospecialize(T), @nospecialize(D)) = D <: T || T <: Array && D <: ProceduresDevice.DeviceArray{eltype(T),ndims(T)} ||
+    T <: Tuple && D <: Tuple && isconcretetype(T) && fieldcount(T) == fieldcount(D) && all(map(_on_device, fieldtypes(T), fieldtypes(D)))
+@generated _device_tuple(::Type{T}, ::Type{D}) where {T,D} = _on_device(T, D)
 
 # A prepared kernel as plain data: its generated code, and its bound data, which
 # all slots read.
@@ -27,7 +33,11 @@ function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
     record isa _KernelSource && _has_sized_comprehension(source) || return f
     names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
-    _InArena(_helper_record(names, _with_arena_locals(source, Dict{Symbol,DataType}()), recipe.op.mod, _source_captures(record)))
+    source = _with_arena_locals(source, Dict{Symbol,DataType}())
+    captures = _source_captures(record)
+    _kernel_source_native_scope(source) &&
+        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return f
+    _InArena(_helper_record(names, source, recipe.op.mod, captures))
 end
 @inline _with_arena(arena, f) = f
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
@@ -37,6 +47,30 @@ _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_com
     Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
 _has_sized_comprehension(ex) = _sized_comprehension(ex) ||
     ex isa Expr && !(ex.head in (:quote, :inert)) && any(_has_sized_comprehension, ex.args)
+
+# `[f(a, b) for (a, b) in xs]` with one name per clause: the code of a kernel's
+# expression may not take a value apart where it names it.
+function _plain_clauses(ex)
+    entry, clauses... = ex.args[end].args
+    for (k, clause) in enumerate(clauses)
+        Meta.isexpr(clause.args[1], :tuple) || continue
+        whole = gensym(:entry)
+        names = _entry_names!(Expr[], clause.args[1], whole)
+        names === nothing && continue
+        entry = Expr(:let, Expr(:block, names...), Expr(:block, entry))
+        clauses[k] = Expr(:(=), whole, clause.args[2])
+    end
+    Expr(ex.head, ex.args[1:end-1]..., Expr(:generator, entry, clauses...))
+end
+# `(k, (a, b))` of `value`, name by name; `nothing` for a target of another kind.
+function _entry_names!(names, target, value)
+    target isa Symbol && return push!(names, Expr(:(=), target, value))
+    Meta.isexpr(target, :tuple) || return nothing
+    for (k, part) in enumerate(target.args)
+        _entry_names!(names, part, Expr(:call, GlobalRef(Base, :getindex), value, k)) === nothing && return nothing
+    end
+    names
+end
 
 # The code of a kernel with the arena's arrays in the locals it declares as
 # `Array`s. The declaration goes, and what it did to an assigned value, the
@@ -62,7 +96,7 @@ function _with_arena_locals(ex, types)
     ex isa Expr && ex.head !== :quote || return ex
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types) for d in ex.args)...)
     _sized_comprehension(ex) &&
-        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types) for a in ex.args)...)
+        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types) for a in _plain_clauses(ex).args)...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
         target, value = ex.args[1], _with_arena_locals(ex.args[2], types)

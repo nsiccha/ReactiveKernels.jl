@@ -31,6 +31,7 @@ function _type(p::Printer, x::Expr)
     op in (:to, :bits) && return a[1]
     op === :counter && return :i32
     op === :load && return a[1][3] ? :bool : a[1][2]
+    op === :select && return _type(p, a[1] isa Number ? a[2] : a[1])
     k = findfirst(y -> !(y isa Number), a)
     _type(p, a[something(k, 1)])
 end
@@ -72,28 +73,37 @@ function _text(p::Printer, x::Expr, type = nothing)
         return string("counters[", a[1] isa Int ? a[1] - 1 : text(_op(:-, a[1], 1)), "] = ", text(a[2], :i32))
     elseif op in (:shl_int, :lshr_int, :ashr_int)
         a[2] isa Number && a[2] >= 32 && _refuse("a shift by ", a[2], " places, for numbers of 64 bits; those of WGSL have 32")
-        n, x = a[2] isa Number ? string(a[2], "u") : string("u32(", text(a[2]), ")"), text(a[1], type)
-        op === :shl_int && return string("(", x, " << ", n, ")")
+        fixed = a[2] isa Number
+        n, x = fixed ? string(a[2], "u") : string("u32(", text(a[2]), ")"), text(a[1], type)
         signed = something(type, _type(p, a[1])) === :i32
-        op === :ashr_int || !signed ? string("(", x, " >> ", n, ")") : string("bitcast<i32>(bitcast<u32>(", x, ") >> ", n, ")")
+        # WGSL shifts by the remainder of 32.
+        op === :ashr_int && signed && return string("(", x, " >> ", fixed ? n : string("min(", n, ", 31u)"), ")")
+        moved = op === :shl_int ? string("(", x, " << ", n, ")") :
+            signed ? string("bitcast<i32>(bitcast<u32>(", x, ") >> ", n, ")") : string("(", x, " >> ", n, ")")
+        fixed ? moved : string("select(", signed ? "0i" : "0u", ", ", moved, ", ", n, " < 32u)")
     else
         return string(op, "(", join(map(y -> text(y, type), a), ", "), ")")
     end
 end
 
 # A name that one place alone assigns and only later statements beside it read is
-# a `let` there; others are variables of the function.
-function _places!(places, code, here)
-    note(x) = foreach(n -> push!(get!(() -> Set{Any}(), places, n), here), _reads!(Symbol[], x))
+# a `let` there; others are variables of the function. `early` gets the names that
+# a statement reads above the one that assigns them, in the next pass of a loop.
+function _places!(places, code, here, early)
+    was_set(n) = any(q -> q isa Tuple && first(q) === :set, get(places, n, ()))
+    note(x) = foreach(_reads!(Symbol[], x)) do n
+        was_set(n) || push!(early, n)
+        push!(get!(() -> Set{Any}(), places, n), here)
+    end
     for s in code
         if s isa Assign
             note(s.value)
             s.target === nothing || push!(get!(() -> Set{Any}(), places, s.target), here, (:set, objectid(s), here))
         elseif s isa If
             note(s.condition)
-            _places!(places, s.yes, (here, objectid(s), true)); _places!(places, s.no, (here, objectid(s), false))
+            _places!(places, s.yes, (here, objectid(s), true), early); _places!(places, s.no, (here, objectid(s), false), early)
         elseif s isa Loop
-            _places!(places, s.body, (here, objectid(s)))
+            _places!(places, s.body, (here, objectid(s)), early)
         elseif s isa Finish
             note(s.value)
         end
@@ -136,11 +146,12 @@ function item_text(item::Item)
     code = structured(item)
     p = Printer(IOBuffer(), copy(item.types))
     p.types[:go] = :i32
-    places = _places!(Dict{Symbol,Set{Any}}(), code, :item)
+    early = Set{Symbol}()
+    places = _places!(Dict{Symbol,Set{Any}}(), code, :item, early)
     own = Set{Symbol}()
     for (name, all) in places
         set = [q for q in all if q isa Tuple && first(q) === :set]
-        length(set) == 1 && all_inside(all, last(only(set))) && push!(own, name)
+        length(set) == 1 && !(name in early) && all_inside(all, last(only(set))) && push!(own, name)
     end
     println(p.io, "fn item(slot: i32) -> i32 {")
     _any(s -> s isa Go, code) && println(p.io, "  var go: i32 = 0i;")

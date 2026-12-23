@@ -16,9 +16,11 @@ end
 Base.showerror(io::IO, e::WGSLEmissionError) = print(io, "WGSLEmissionError: ", e.message)
 _refuse(parts...) = throw(WGSLEmissionError(string(parts...)))
 
-# WGSL has 32-bit numbers: `Float64` and `Int` are printed as those.
+# WGSL has 32-bit numbers: `Float64` and `Int` are printed as those. Smaller ones
+# would have to wrap where Julia's do, and are refused.
 _scalar(@nospecialize(T)) = T === Bool ? :bool : T <: Union{Float64,Float32} ? :f32 :
-    T <: Union{Int64,Int32,Int16,Int8} ? :i32 : T <: Union{UInt64,UInt32,UInt16,UInt8,Char} ? :u32 : nothing
+    T <: Union{Int64,Int32} ? :i32 : T <: Union{UInt64,UInt32,Char} ? :u32 : nothing
+_other_number(@nospecialize(T)) = T isa DataType && isprimitivetype(T) && !_is_scalar(T)
 _is_scalar(@nospecialize(T)) = T isa DataType && _scalar(T) !== nothing
 
 struct Parts
@@ -29,6 +31,12 @@ end
 struct Known
     value::Any
 end
+# Which of several functions or types, by a position that only the item knows. It
+# may stand unread in the code; an answer that depends on it is refused.
+struct Undecided end
+const UNDECIDED = Known(Undecided())
+_decided(x) = x isa Known && x.value isa Undecided ?
+    _refuse("a function or a type chosen from several by a number that only the item knows") : x
 _parts_type(@nospecialize(T)) = T isa DataType && isconcretetype(T) && isbitstype(T) && !_is_scalar(T)
 
 struct Assign
@@ -55,6 +63,9 @@ mutable struct Item
     blocks::Vector{Block}
     types::Dict{Symbol,Symbol}
     next::Int
+    # Variables that some way into their block leaves as they were. In a loop such
+    # a one holds a value of an earlier pass.
+    open::Set{Symbol}
 end
 _op(name, operands...) = Expr(:call, name, operands...)
 function _fresh!(item::Item, hint, type::Symbol)
@@ -77,29 +88,33 @@ function _shaped(f, @nospecialize(T), what)
     _is_scalar(T) && return f(_scalar(T))
     T isa DataType && Base.issingletontype(T) && return Known(T.instance)
     T isa DataType && T.name === Type.body.name && return Known(T.parameters[1])
+    _other_number(T) && _refuse_number(T)
     _parts_type(T) || _refuse("a value of the type `", T, "` in ", what,
         ": the code of one item has to hold numbers, tuples and records of them, and arrays in its storage")
     Parts(T, Any[_shaped(f, fieldtype(T, k), what) for k in 1:fieldcount(T)])
 end
+_refuse_number(@nospecialize(T)) = _refuse("a number of the type `", T, "`: the whole numbers of WGSL have 32 bits, as `Int32` and `UInt32` have")
 _numbers!(out, x) = push!(out, x)
 _numbers!(out, x::Known) = out
 _numbers!(out, x::Parts) = (foreach(p -> _numbers!(out, p), x.parts); out)
 _numbers(x) = _numbers!(Any[], x)
 
 """
-    item_blocks(f, argument_types, arguments, types) -> Item
+    item_blocks(f, argument_types, arguments, types, before) -> Item
 
 The blocks of `f`'s optimized code. `arguments` are the values as the shader has
-them: names of its inputs, whose types `types` gives, in the shape of the argument types.
+them: names of its inputs, whose types `types` gives, in the shape of the argument
+types. The assignments `before` run first.
 """
-function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::Vector{Any}, types::Dict{Symbol,Symbol})
+function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::Vector{Any}, types::Dict{Symbol,Symbol}, before = Assign[])
     results = Base.code_typed_by_type(Tuple{typeof(f),argument_types...}; optimize = true, interp = GPUInference())
     length(results) == 1 || _refuse("`", f, "` has ", length(results), " methods for these arguments")
     code = first(only(results))
     code isa Core.CodeInfo || _refuse("`", f, "` has no Julia code")
     cfg = CC.compute_basic_blocks(code.code)
     n = length(cfg.blocks)
-    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0)
+    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}())
+    append!(item.blocks[1].code, before)
     values = Vector{Any}(undef, length(code.code))
     all_arguments = Any[Known(f), arguments...]
     type_of_value(i) = CC.widenconst(code.ssavaluetypes[i])
@@ -143,8 +158,9 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
             for i in phis
                 st = code.code[i]
                 k = findfirst(e -> e == 0 ? from == 1 : block_of(Int(e)) == from, st.edges)
-                k !== nothing && isassigned(st.values, k) || continue
-                targets, sources = _numbers(values[i]), _numbers(read(st.values[k]))
+                targets = _numbers(values[i])
+                sources = k !== nothing && isassigned(st.values, k) ? _numbers(read(st.values[k])) : Any[]
+                union!(item.open, targets[length(sources)+1:end])
                 append!(copies, Pair{Symbol,Any}[t => s for (t, s) in zip(targets, sources)])
             end
             _enter_by!(item, from, b, copies)
@@ -231,8 +247,8 @@ function _statement!(item::Item, block::Block, @nospecialize(st), @nospecialize(
         return _invoke!(item, block, st, T, read, assign!)
     elseif st.head === :call
         f = read(st.args[1])
-        f isa Known || _refuse("a call of a function that is not known")
-        return _call!(f.value, Any[read(a) for a in st.args[2:end]], T, assign!)
+        _decided(f) isa Known || _refuse("a call of a function that is not known")
+        return _call!(item, f.value, Any[read(a) for a in st.args[2:end]], T, assign!)
     end
     _refuse("the statement `", st, "`")
 end
@@ -273,38 +289,74 @@ _address(a::Parts, i) = _sum(_sum(a.parts[1], i), -1)
 _sum(a, b) = a isa Int && b isa Int ? a + b : a === 0 ? b : b === 0 ? a :
     b isa Int && b < 0 ? _op(:-, a, -b) : _op(:+, a, b)
 
-const INFIX = Dict{Symbol,Symbol}(:add_int => :+, :sub_int => :-, :mul_int => :*, :sdiv_int => :/, :checked_sdiv_int => :/,
-    :udiv_int => :/, :checked_udiv_int => :/, :srem_int => :%, :checked_srem_int => :%, :urem_int => :%, :checked_urem_int => :%,
+# Julia's own division of whole numbers checks the divisor; `storage.jl` has one
+# whose check is ordinary code, over these.
+const INFIX = Dict{Symbol,Symbol}(:add_int => :+, :sub_int => :-, :mul_int => :*, :sdiv_int => :/,
+    :udiv_int => :/, :srem_int => :%, :urem_int => :%,
     :slt_int => :<, :sle_int => :<=, :eq_int => :(==), :ne_int => :!=, :xor_int => :^,
     :add_float => :+, :sub_float => :-, :mul_float => :*, :div_float => :/, :eq_float => :(==), :ne_float => :!=,
     :lt_float => :<, :le_float => :<=, :add_float_fast => :+, :sub_float_fast => :-, :mul_float_fast => :*, :div_float_fast => :/,
-    :eq_float_fast => :(==), :ne_float_fast => :!=, :lt_float_fast => :<, :le_float_fast => :<=, :fpiseq => :(==))
+    :eq_float_fast => :(==), :ne_float_fast => :!=, :lt_float_fast => :<, :le_float_fast => :<=)
 const PREFIX = Dict{Symbol,Symbol}(:abs_float => :abs, :sqrt_llvm => :sqrt, :sqrt_llvm_fast => :sqrt, :floor_llvm => :floor,
     :ceil_llvm => :ceil, :trunc_llvm => :trunc, :rint_llvm => :round, :neg_float => :neg, :neg_float_fast => :neg, :neg_int => :neg)
 const CONVERT = Dict{Symbol,Symbol}(:sitofp => :to, :uitofp => :to, :fptosi => :to, :fptoui => :to, :fpext => :to, :fptrunc => :to,
     :trunc_int => :to, :sext_int => :to, :zext_int => :to, :bitcast => :bits)
 
-function _call!(@nospecialize(f), a::Vector{Any}, @nospecialize(T), assign!)
+# The end of the range of `Int`, as Julia compares a number with it before it makes
+# a whole number of it: here that of 32 bits.
+_range_end(x) = x isa AbstractFloat && abs(x) == 2.0^63 ? copysign(2.0^31, x) : x isa AbstractFloat && x == 2.0^64 ? 2.0^32 : x
+# Beside zeros and NaN, equal numbers have equal bits.
+_ordinary(x) = x isa AbstractFloat && isfinite(x) && x != 0
+_equal_bits(x, y) = _ordinary(x) || _ordinary(y) ? _op(:(==), x, y) :
+    x isa AbstractFloat && isnan(x) ? _op(:is_nan, y) : y isa AbstractFloat && isnan(y) ? _op(:is_nan, x) :
+    _op(:(==), _op(:bits, :u32, x), _op(:bits, :u32, y))
+# Whether a sum, difference or product of whole numbers leaves the 32 bits.
+function _leaves_range(op, a, b, result, type)
+    if a isa Integer && b isa Integer
+        range = type === :u32 ? (0:Int(typemax(UInt32))) : (Int(typemin(Int32)):Int(typemax(Int32)))
+        return !(getglobal(Base, op)(big(a), big(b)) in range)
+    elseif op === :*
+        # A product that the range just holds counts as outside: it is compared rounded.
+        size = _op(:abs, _op(:*, _op(:to, :f32, a), _op(:to, :f32, b)))
+        return _op(:<=, type === :u32 ? 4.294966e9 : 2.147483e9, size)
+    elseif type === :u32
+        return op === :+ ? _op(:<, result, a) : _op(:<, a, b)
+    end
+    other = op === :+ ? result : b
+    _op(:<, _op(:&, _op(:^, a, other), _op(:^, op === :+ ? b : a, result)), 0)
+end
+
+function _call!(item::Item, @nospecialize(f), a::Vector{Any}, @nospecialize(T), assign!)
     if f === getfield
-        return _field(a[1], a[2], assign!)
+        return _field(_decided(a[1]), a[2], assign!, length(a) < 3 || a[end] !== false)
     elseif f === Core.tuple
         return _fields(T, a)
     elseif f === Core.ifelse
         a[1] isa Bool && return a[1] ? a[2] : a[3]
         return _chosen(a[1], a[2], a[3], assign!)
     elseif f === (===)
-        return _same(a[1], a[2], assign!)
+        return _same(a[1], a[2], item, assign!)
     elseif f === typeassert || f === Core.kwfunc
         return a[1]
     elseif f === isa
-        return _known_type(a[1]) <: a[2].value
+        return _known_type(_decided(a[1])) <: _decided(a[2]).value
     elseif f === nfields
         return length(a[1].parts)
     end
     f isa Core.IntrinsicFunction || _refuse("the function `", f, "` stays a call whose method Julia looks up while it runs")
     name = Symbol(string(f))
     any(x -> x isa Parts, a) && _refuse("Julia's intrinsic function `", name, "` of a `", first(x.T for x in a if x isa Parts), "`")
+    foreach(_decided, a)
+    _other_number(T) && _refuse_number(T)
+    # Julia writes the number of places as `0x01`.
+    name in (:shl_int, :lshr_int, :ashr_int) && a[2] isa Known && a[2].value isa Unsigned && (a = Any[a[1], UInt32(a[2].value)])
+    for x in a
+        x isa Known && !(x.value isa Type) && _refuse("Julia's intrinsic function `", name, "` of `", x.value, "`")
+    end
     result = _is_scalar(T) ? _scalar(T) : nothing
+    if name in (:lt_float, :le_float, :lt_float_fast, :le_float_fast)
+        a = map(_range_end, a)
+    end
     if haskey(INFIX, name) && length(a) == 2 && a[1] === a[2] && a[1] isa Symbol && name in (:ne_float, :eq_float, :ne_float_fast, :eq_float_fast)
         # Julia asks so whether a number is NaN.
         nan = assign!(_op(:is_nan, a[1]), :bool)
@@ -329,40 +381,56 @@ function _call!(@nospecialize(f), a::Vector{Any}, @nospecialize(T), assign!)
     elseif name === :copysign_float
         size = assign!(_op(:abs, a[1]), result)
         return assign!(_op(:select, size, _op(:neg, size), _op(:<, _op(:bits, :i32, a[2]), 0)), result)
+    elseif name === :flipsign_int
+        back = assign!(_op(:neg, a[1]), result)
+        return assign!(_op(:select, a[1], back, _op(:<, a[2], 0)), result)
+    elseif name === :fpiseq
+        same = assign!(_equal_bits(a...), :bool)
+        any(_ordinary, a) && return same
+        return assign!(_op(:||, same, _op(:&&, _op(:is_nan, a[1]), _op(:is_nan, a[2]))), :bool)
     elseif name in (:checked_sadd_int, :checked_ssub_int, :checked_smul_int, :checked_uadd_int, :checked_usub_int, :checked_umul_int)
-        # Sizes: an overflow of 32 bits does not come before the storage runs out.
         op = occursin("add", string(name)) ? :+ : occursin("sub", string(name)) ? :- : :*
-        return Parts(T, Any[assign!(_op(op, a...), _scalar(fieldtype(T, 1))), false])
+        type = _scalar(fieldtype(T, 1))
+        value = assign!(_op(op, a...), type)
+        outside = _leaves_range(op, a..., value, type)
+        return Parts(T, Any[value, outside isa Bool ? outside : assign!(outside, :bool)])
+    elseif name === :cttz_int
+        # Julia counts 64 zeros in 0 and the shader 32.
+        return assign!(_op(:countTrailingZeros, a[1]), result)
     elseif name === :have_fma
         return false
     end
     _refuse("Julia's intrinsic function `", name, "`")
 end
 _known_type(x) = x isa Parts ? x.T : x isa Known ? typeof(x.value) : _refuse("a question for the type of a number")
-function _field(x, k, assign!)
-    # Which of several functions or types, at a position only the item knows,
-    # is a question that inference has answered: no number depends on it.
-    x isa Known && k isa Union{Symbol,Expr} && return Known(nothing)
+function _field(x, k, assign!, checked)
+    if x isa Known && k isa Union{Symbol,Expr}
+        T = typeof(x.value)
+        fieldcount(T) > 0 && all(j -> getfield(x.value, j) === getfield(x.value, 1), 1:fieldcount(T)) || return UNDECIDED
+        return _known(getfield(x.value, 1))
+    end
     x isa Known && return _known(getfield(x.value, k isa Known ? k.value : k))
     k isa Known && return x.parts[Base.fieldindex(x.T, k.value)]
     k isa Integer && return x.parts[k]
+    checked && _refuse("`getfield` at a position that only the item knows, checked while it runs; write `t[k]`")
     # An entry of a tuple at a position worked out while the item runs.
     foldl(2:length(x.parts); init = x.parts[1]) do value, j
         _chosen(assign!(_op(:(==), k, j), :bool), x.parts[j], value, assign!)
     end
 end
 function _chosen(condition, yes, no, assign!)
-    yes isa Known && return yes
+    yes isa Known && return no isa Known && yes.value === no.value ? yes : UNDECIDED
     yes isa Parts && return Parts(yes.T, Any[_chosen(condition, a, b, assign!) for (a, b) in zip(yes.parts, no.parts)])
     yes === no ? yes : assign!(_op(:select, no, yes, condition), (yes, no))
 end
-function _same(x, y, assign!)
-    x isa Known || y isa Known ? (return x isa Known && y isa Known && x.value === y.value) : nothing
+function _same(x, y, item::Item, assign!)
+    _decided(x) isa Known || _decided(y) isa Known ? (return x isa Known && y isa Known && x.value === y.value) : nothing
     if x isa Parts
-        same = Any[_same(a, b, assign!) for (a, b) in zip(x.parts, y.parts)]
+        same = Any[_same(a, b, item, assign!) for (a, b) in zip(x.parts, y.parts)]
         any(s -> s === false, same) && return false
         filter!(s -> s !== true, same)
         return isempty(same) ? true : foldl((a, b) -> assign!(_op(:&&, a, b), :bool), same)
     end
-    x isa Symbol || y isa Symbol ? assign!(_op(:(==), x, y), :bool) : x === y
+    x isa Symbol || y isa Symbol || return x === y
+    assign!(_type_among(item, (x, y)) === :f32 ? _equal_bits(x, y) : _op(:(==), x, y), :bool)
 end

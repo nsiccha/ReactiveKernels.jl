@@ -6,9 +6,10 @@
 The same for a kernel. `have` and `want` choose its inputs and results, as in
 [`KernelCallee`](@ref).
 """
-function ProceduresWGSL.wgsl_source(spec::KernelSpec, arguments...; have = Tuple(spec.have_names), want = Tuple(spec.want_names),
+function ProceduresWGSL.wgsl_source(spec::KernelSpec, arguments...; have = spec.have_names, want = spec.want_names,
                                     name::Symbol = :kernel, options...)
-    callee = KernelCallee(spec; have = Tuple(have), want = Tuple(want))
+    have, want = map(names -> names isa Symbol ? (names,) : Tuple(names), (have, want))
+    callee = KernelCallee(spec; have, want)
     names = callee.inputs
     length(names) == length(arguments) || throw(Procedures.ProcedureError(
         "the kernel takes ", length(names), " inputs (", join(names, ", "), "), not ", length(arguments)))

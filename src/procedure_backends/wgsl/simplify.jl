@@ -16,6 +16,19 @@ _with_value(f, last::Goto) = last
 _with_value(f, last::Branch) = Branch(f(last.condition), last.yes, last.no)
 _with_value(f, last::Finish) = Finish(f(last.value))
 
+# A function of numbers that the text has: WGSL takes `log(0f)` in it for a mistake.
+const _OF_LITERALS = Dict{Symbol,Any}(:exp => exp, :exp2 => exp2, :log => log, :log2 => log2, :pow => ^, :sqrt => sqrt, :abs => abs,
+    :floor => floor, :ceil => ceil, :trunc => trunc, :round => round, :neg => -, :fma => fma, :+ => +, :- => -, :* => *, :/ => /,
+    :< => <, :<= => <=, :(==) => ==, :!= => !=, :is_nan => isnan, :is_inf => isinf)
+function _worked_out(op, a)
+    try
+        _OF_LITERALS[op](a...)
+    catch e
+        # Only code that does not run asks for this.
+        e isa DomainError || rethrow()
+        NaN
+    end
+end
 # `x` with the variables in `known` replaced, and what is then a literal worked out.
 _folded(x, known) = x
 _folded(x::Symbol, known) = get(known, x, x)
@@ -28,9 +41,12 @@ function _folded(x::Expr, known)
         return a[k] == (op === :||) ? a[k] : a[3-k]
     elseif op === :select && (a[3] isa Bool || isequal(a[1], a[2]))
         return a[3] === true ? a[2] : a[1]
-    elseif length(a) == 2 && all(y -> y isa Int, a)
-        op in (:+, :-, :*) && return getglobal(Base, op)(a...)
-        op in (:<, :<=, :(==), :!=) && return getglobal(Base, op)(a...)
+    elseif haskey(_OF_LITERALS, op) && (all(y -> y isa Int, a) && !(op in (:/, :%)) || all(y -> y isa AbstractFloat, a))
+        return _worked_out(op, a)
+    elseif op === :to && a[2] isa AbstractFloat && a[1] === :i32 && abs(a[2]) < 2.0^31
+        return trunc(Int, a[2])
+    elseif op === :to && a[2] isa Int && a[1] === :f32
+        return Float64(a[2])
     elseif op === :(==) && all(y -> y isa Bool, a)
         return a[1] == a[2]
     elseif op === :(==) && any(y -> y === true, a)
@@ -56,15 +72,17 @@ function simplify!(item::Item)
     _put_in_place!(item)
 end
 
-# Variables that get the same values in the same places are one.
+# Variables that get the same values in the same places are one, the first of them.
 function _join_copies!(item::Item)
-    histories = Dict{Symbol,Vector{Any}}()
+    histories, order, places = Dict{Symbol,Vector{Any}}(), Symbol[], Dict{Tuple{Symbol,Int},Int}()
     for (b, block) in enumerate(item.blocks)
         # How often each variable was assigned before: a value read before and
         # one read after an assignment differ.
         count = Dict{Symbol,Int}()
-        for s in block.code
+        for (k, s) in enumerate(block.code)
             s.target === nothing && continue
+            haskey(histories, s.target) || push!(order, s.target)
+            places[(s.target, b)] = k
             effect = _reads_memory(s.value) ? objectid(s) : 0
             versions = [n => get(count, n, 0) for n in _reads!(Symbol[], s.value)]
             push!(get!(() -> Any[], histories, s.target), (b, s.value, versions, effect))
@@ -72,9 +90,17 @@ function _join_copies!(item::Item)
         end
     end
     first_with, known = Dict{Any,Symbol}(), Dict{Symbol,Any}()
-    for name in sort!(collect(keys(histories)); by = string)
+    for name in order
         same = get!(first_with, (item.types[name], histories[name]), name)
-        same === name || (known[name] = same)
+        same === name && continue
+        blocks = Int[first(h) for h in histories[name]]
+        # Until its own assignment `name` still holds what it had before.
+        allunique(blocks) && all(blocks) do b
+            from, to = places[(same, b)], places[(name, b)]
+            from < to && !any(s -> name in _reads!(Symbol[], s.value), item.blocks[b].code[from+1:to])
+        end || continue
+        known[name] = same
+        name in item.open && push!(item.open, same)
     end
     isempty(known) && return false
     for block in item.blocks
@@ -125,19 +151,23 @@ function _put_in_place!(item::Item)
 end
 _size(x) = x isa Expr ? 1 + sum(_size, x.args[2:end]; init = 0) : 0
 
+_unchanged(a, b) = isequal(a, b) && typeof(a) === typeof(b)
+
 # A variable assigned once, from a literal or from another such variable, is that.
+# One that some way into its block leaves alone is not: in a loop it may hold a
+# value of an earlier pass.
 function _propagate!(item::Item)
     count = Dict{Symbol,Int}()
     for block in item.blocks, s in block.code
         s.target === nothing || (count[s.target] = get(count, s.target, 0) + 1)
     end
-    once(x) = _literal(x) || x isa Symbol && get(count, x, 0) <= 1
+    once(x) = _literal(x) || x isa Symbol && get(count, x, 0) <= 1 && !(x in item.open)
     known, changed = Dict{Symbol,Any}(), false
     several = Set{Symbol}()
     for block in item.blocks, s in block.code
         s.target === nothing && continue
         # Every way in gives it the same value.
-        s.value !== s.target && once(s.value) && isequal(get(known, s.target, s.value), s.value) ?
+        s.value !== s.target && once(s.value) && (_literal(s.value) || !(s.target in item.open)) && isequal(get(known, s.target, s.value), s.value) ?
             (known[s.target] = s.value) : push!(several, s.target)
     end
     foreach(n -> delete!(known, n), several)
@@ -151,11 +181,14 @@ function _propagate!(item::Item)
         here = copy(known)
         for (k, s) in enumerate(block.code)
             value = _folded(s.value, here)
-            value == s.value && typeof(value) === typeof(s.value) || (block.code[k] = Assign(s.target, value); changed = true)
+            _unchanged(value, s.value) || (block.code[k] = Assign(s.target, value); changed = true)
             s.target === nothing || haskey(known, s.target) || _holds!(here, known, s.target, value, once)
         end
-        last = _with_value(x -> _folded(x, here), block.last)
-        last == block.last || (block.last = last; changed = true)
+        block.last = _with_value(block.last) do x
+            value = _folded(x, here)
+            _unchanged(value, x) || (changed = true)
+            value
+        end
     end
     changed
 end
