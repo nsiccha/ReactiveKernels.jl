@@ -115,6 +115,37 @@ plain_whole_number(s, x) = sum(x ./ exp(s))
     end
 end
 
+# A scan whose steps divide by one scale.
+@kernel scan_scale(y::Vector{Float64}, phi::Float64, u::Float64) = begin
+    sigma = exp(u)
+    z = scan(y; init = 0.0) do previous, yt
+        r = (yt - phi * previous) / sigma
+        (yt, r)
+    end
+    total = sum(abs2, z)
+    return total
+end
+function plain_scan_scale(y, phi, u)
+    sigma = exp(u)
+    previous = total = 0.0
+    for yt in y
+        total += abs2((yt - phi * previous) / sigma)
+        previous = yt
+    end
+    total
+end
+
+@testset "a scan with one scale" begin
+    y = [sin(3i) for i in 1:1000]
+    for k in (prepare(scan_scale), prepare_nonallocating(scan_scale, y, 0.5, 0.1))
+        for u in (0.1, -3.0, 700.0, -300.0)
+            @test k(y, 0.5, u) ≈ plain_scan_scale(y, 0.5, u) rtol = 1e-12
+        end
+        @test k(Float64[], 0.5, 0.1) == 0.0
+        @test least_ratio(k, plain_scan_scale, y, 0.5, 0.1) < LIMIT
+    end
+end
+
 @testset "a plate over matrices against a plain loop" begin
     A, B = [sin(i * j) for i in 1:100, j in 1:20], [cos(i + j) for i in 1:100, j in 1:20]
     for k in (prepare(plate_matrices), prepare_nonallocating(plate_matrices, A, B))

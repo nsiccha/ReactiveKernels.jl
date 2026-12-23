@@ -511,6 +511,9 @@ struct _RwLoop
     # A branch arm inside a plate cell: the plate whose copy where a part is
     # finite the arm's cells may read it (`_rw_arm_version`), or `nothing`.
     plate::Union{Nothing,_RwLoop}
+    # A plain `for`, as a scan's steps run in: only the two factors of a
+    # division by an exponential may be computed before it (`_rw_loop_half`).
+    halves::Bool
 end
 
 struct _RwContext
@@ -532,7 +535,12 @@ end
 # A loop or branch the walk is inside, where nothing can be computed once
 # before the cells: a plate loop's `available` names are readable before it.
 _rw_barrier(plate = nothing) =
-    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate)
+    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate, false)
+# A plain `for` over `ex`, whose steps may read what `env` holds before it and
+# the loop does not assign.
+_rw_plain_loop(ex, ctx, env) =
+    _RwLoop(setdiff(union(ctx.params, keys(env)), keys(_rw_count!(Dict{Symbol,Int}(), ex))),
+            Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], nothing, true)
 # The plate around a branch arm entered from `loops`: the innermost loop if it
 # is a plate, or the plate around the arm it is.
 _rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist ? l : l.plate)
@@ -1334,6 +1342,10 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
                 nothing) :
             lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, operands) :
             nothing
+        half = part === nothing && lazy === nothing && !outer.broadcast ?
+            _rw_loop_half(ctx, env, :_rk_unit_half_scale, operands) : nothing
+        half === nothing ||
+            return _rw_emit(ctx, outer, :_rk_div_by_unit_half_of, outer.args[1], c, f, x, half)
         return part === nothing ?
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x) :
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x, part)
@@ -1347,6 +1359,10 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
             _rw_or(_rw_loop_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x]),
                    () -> _rw_arm_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x])) : nothing) :
         lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_finite_scale, Any[f, x]) : nothing
+    half = scale === nothing && lazy === nothing && !outer.broadcast ?
+        _rw_loop_half(ctx, env, :_rk_half_scale, Any[f, x]) : nothing
+    half === nothing ||
+        return _rw_emit(ctx, outer, :_rk_div_by_half_of, outer.args[1], f, x, half)
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
         _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x, scale)
 end
@@ -1486,7 +1502,7 @@ end
 function _rw_plate_expr(ex, plate, ctx, env)
     assigned = keys(_rw_count!(Dict{Symbol,Int}(), ex))
     loop = _RwLoop(setdiff(union(ctx.params, keys(env)), assigned),
-                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[], nothing)
+                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[], nothing, false)
     push!(ctx.loops, loop)
     inner = ctx.hoisted ? Dict{Symbol,Any}(name => _RwOuter() for name in keys(env)) :
             copy(env)
@@ -1578,9 +1594,9 @@ _rw_site_operand(a) = a isa Union{Number,Symbol,QuoteNode,GlobalRef} ||
 # never assigns, a literal, a constant), else `nothing`. One name serves every
 # use of the same call in that loop.
 function _rw_loop_part(ctx::_RwContext, env, helper, operands,
-                       loop = isempty(ctx.loops) ? nothing : last(ctx.loops))
+                       loop = isempty(ctx.loops) ? nothing : last(ctx.loops); halves = false)
     loop === nothing && return nothing
-    loop.hoist || return nothing
+    loop.hoist || (halves && loop.halves) || return nothing
     resolved = Any[]
     for a in operands
         r = _rw_loop_operand(a, env, loop)
@@ -1594,6 +1610,13 @@ function _rw_loop_part(ctx::_RwContext, env, helper, operands,
         name
     end
 end
+
+# The two equal factors of a division by an exponential (`_rk_times_exp`),
+# computed once before the plain loop whose steps divide. Each step multiplies
+# by them as by its own, so its value is the same. Not in a branch arm.
+_rw_loop_half(ctx::_RwContext, env, helper::Symbol, operands) =
+    ctx.parts && !isempty(ctx.loops) && last(ctx.loops).halves ?
+        _rw_loop_part(ctx, env, helper, operands; halves = true) : nothing
 
 # A cell operand for a part computed once before the nearest plate's cells
 # (`_rw_loop_part`) that only some calls of it allow: the plate then runs in
@@ -1954,7 +1977,9 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
     elseif head in (:for, :while, :try)
         loops = copy(ctx.loops)
         empty!(ctx.loops)
-        (head !== :try || !isempty(loops)) && push!(ctx.loops, _rw_barrier())
+        plain = head === :for && ctx.parts && !ctx.hoisted ? _rw_plain_loop(ex, ctx, env) : nothing
+        (head !== :try || !isempty(loops)) &&
+            push!(ctx.loops, plain === nothing ? _rw_barrier() : plain)
         # A later pass through the body, its condition or a handler sees what
         # the body assigned, so no definition reading such a name reaches it.
         inner = head === :for && ctx.hoisted ?
@@ -1965,6 +1990,8 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
             Any[_rw_expr(a, ctx, copy(inner)) for a in ex.args[2:end]]...)
         empty!(ctx.loops)
         append!(ctx.loops, loops)
+        plain === nothing || isempty(plain.prelude) ||
+            return Expr(:block, plain.prelude..., result)
         return result
     elseif head === :(=) && length(ex.args) == 2
         return Expr(:(=), ex.args[1], _rw_expr(ex.args[2], ctx, env))
