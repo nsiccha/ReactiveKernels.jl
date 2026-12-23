@@ -49,7 +49,7 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
 ## Factors with stated signs
 
 A library may return an eigenvector, a singular vector or a column of `Q` with
-either sign. These forms (ReactiveKernels 0.2.255 and later, `rk_try_svd` 0.2.256)
+either sign. These forms (ReactiveKernels 0.2.255 and later, `rk_try_svd` 0.2.257)
 fix the order and the sign, so that every target returns the same factors, to
 rounding:
 
@@ -90,7 +90,7 @@ axis([2.0 1.0; 1.0 2.0]), axis([2.0 NaN; NaN 2.0])
 
 ## Least squares
 
-`(x, ok) = rk_try_least_squares(A, b)` (ReactiveKernels 0.2.256 and later) solves
+`(x, ok) = rk_try_least_squares(A, b)` (ReactiveKernels 0.2.257 and later) solves
 `A * x ≈ b` for a matrix with few columns, as `A \ b` does:
 
 ```@example dense

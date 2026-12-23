@@ -55,9 +55,11 @@ Recursion and empty scans remain unsupported.
 
 ## Use special functions and checks
 
-With SpecialFunctions loaded, a density can call `loggamma` and `logbeta`.
-Julia throws where the gamma function is negative. The target answers NaN for
-every negative argument instead. A
+With SpecialFunctions loaded, a density can call `loggamma`, `logbeta`, `erf`,
+`erfc`, `erfcx` and `logerfc`. The error functions come from FlatPPL's
+`special-functions` module, which the text then binds as `<name>_special`.
+For `loggamma`, Julia throws where the gamma function is negative. The target
+answers NaN for every negative argument instead. A
 [derivative rule](manual-derivative-rules.md) translates as the calculation it
 differentiates, because FlatPPL differentiates the emitted text itself.
 
@@ -77,6 +79,10 @@ FlatPPL has no exceptions. RK settles a check such as
 and flags decide it. A check that fails stops the translation, and one that
 holds leaves no text. RK refuses a check that reads a real, because the target
 could not raise the error.
+
+A helper can also choose by the types of its arguments, as in
+`a isa Number ? a .* r : r .- sum(a)`. The bound inputs fix the types, so only
+the arm that Julia takes appears in the text.
 
 ## Guard an array read
 

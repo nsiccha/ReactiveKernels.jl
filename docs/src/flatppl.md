@@ -137,6 +137,19 @@ Use `div(a,b)` on two `Int` operands.
 It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible
 zero divisors and integer overflow.
 
+`fill(s, length(y))` repeats one scalar and takes its length from the inputs.
+`sum(f, x)` sums `f.(x)`. A helper can keep whole vectors in a tuple.
+
+A plate over `eachrow(m)` or `eachcol(m)` has one vector per cell. Matrices and
+vectors take `transpose`, `adjoint` and `permutedims`. A matrix combines with
+integers as in `1 .- m`, and `i .== transpose(i)` marks its diagonal. An index
+vector can be reshaped to a row, which gives a plate over `eachindex(x)` and
+`reshape(eachindex(x), 1, :)` both indices of an entry.
+
+FlatPPL has no local names, so RK writes a Julia local at each use. In a long
+kernel it writes a repeated part once, as an argument of a further function
+named `<name>_shared<n>`.
+
 Helpers can start from `zero(eltype(x))`. RK refuses `for` and `while` loops,
 whose bodies it would have to repeat in the text. Write a recurrence as a
 scan and an accumulation as a sum.

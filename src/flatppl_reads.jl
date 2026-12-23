@@ -117,6 +117,8 @@ function select!(ctx, c, a::Term, b::Term)
         return predicate!(ctx, |, (both(c, a), both(predicate!(ctx, !, (c,)), b)))
     end
     y = selection(c, a, b)
+    # Two whole vectors stay one, where two scalars of a cell are one per cell.
+    is_vector(a) && is_vector(b) && (y = mapped(y, false))
     y.element === Int && defer!(ctx, y, ifelse, (c, a, b))
     y
 end
