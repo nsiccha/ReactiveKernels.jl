@@ -9975,6 +9975,14 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(map), args::Vector{_PyVal
     end
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_PyVal})
+    if length(args) == 2
+        # `collect(T, x)`: the entries of `x`, each converted to `T`.
+        T, values = _jax_type_of_value(args[1]), _jax_function_call(ctx, collect, args[2:2])
+        stored = _jax_stored(ctx, T, values)
+        T isa Type && _jax_eltype(stored.T) === T ||
+            _jax_error("`collect` of a ", args[2].T, " to ", args[1].code, _jax_where(ctx))
+        return stored
+    end
     x = only(args)
     if x.T isa _JaxAggregate && x.T.T <: Base.Generator
         f, indices = x.T.fields

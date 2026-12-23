@@ -73,6 +73,12 @@ end
     return total
 end
 
+# `collect(T, x)` converts the entries it copies.
+@kernel jax_collect_converted(s::Float64, x::Vector{Float64}, k::Vector{Int}) = begin
+    total = sum(collect(Float64, k) ./ 2) + s * sum(collect(Float64, x)) + sum(collect(Float32, x) .* 3)
+    return total
+end
+
 # The FutureWarning of an implicit scatter cast, raised as an error.
 const JAX_STORE_STRICT = "error:scatter inputs have incompatible types:FutureWarning"
 
@@ -115,4 +121,8 @@ const JAX_STORE_STRICT = "error:scatter inputs have incompatible types:FutureWar
         @test single.value ≈ native rtol = 1e-5 atol = 1e-5
         @test single.grad ≈ derivative rtol = 1e-4 atol = 1e-5
     end
+    args = (0.5, x, [3, 4])
+    @test prepare(jax_collect_converted; want = :total)(args...) ≈ 3.5 + 3.5 * sum(x) rtol = 1e-6
+    rk_jax_available() && @test rk_jax_evaluate(jax_source(jax_collect_converted; want = :total),
+        :kernel, args; grad = true).grad ≈ sum(x)
 end

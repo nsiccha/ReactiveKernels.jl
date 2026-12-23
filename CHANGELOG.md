@@ -48,6 +48,7 @@ are recorded in the git history only.
   in `[(a[1] += e; e) for e in x]`. It now refuses it and names the local, as it
   did for a function with a name. Write such a kernel as a loop.
 - C++ takes `stack` of a generator, `stack(t.slope for t in terms)`.
+- JAX takes `collect(T, x)`, which stopped with an internal error.
 - `KernelSpec(procedure)` of a method that replaces a slice of an input copies
   the input first, so `cpp_source` and `cpp_entry` take the method. They
   refused it as a write to a borrowed input.
