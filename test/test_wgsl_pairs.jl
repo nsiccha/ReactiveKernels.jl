@@ -107,6 +107,20 @@ end
             const a = await run(ka, ke), b = await run(Float64Array.from(ka), Float64Array.from(ke));
             return String(a.every((x, k) => x === b[k]));""")
         @test text == "true"
+        # Inputs that stay on the device keep their digits there, also when the others
+        # change their size and with it the place of every second number.
+        text = rk_wgsl_script(double, """
+            const kept = await prepare(device), fresh = await prepare(device), same = [];
+            const ka = [$(join(ka, ","))], ke = [$(join(ke, ","))], v = 0.7, times = $(rk_wgsl_literal(times));
+            kept.keep({ ka, v });
+            for (const [n, m] of [[9, 6], [9, 6], [5, 6], [9, 6], [9, 3]]) {
+              const t = times.slice(0, n), given = { items: m, sizes: { curve: [n] } };
+              const a = await kept.run({ ...given, inputs: m === 6 ? { ke, times: t } : { ka: ka.slice(0, m), ke: ke.slice(0, m), times: t } });
+              const b = await fresh.run({ ...given, inputs: { ka: ka.slice(0, m), ke: ke.slice(0, m), v, times: t } });
+              same.push(a.curve.length === n * m && a.curve.every((x, k) => x === b.curve[k]) && a.area.every((x, k) => x === b.area[k]));
+            }
+            return String(same);""")
+        @test text == "true,true,true,true,true"
     end
 end
 

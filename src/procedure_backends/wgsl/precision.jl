@@ -95,12 +95,13 @@ end
 # Runs one item. Gives its number, and for each result its array and that of 64 bits.
 function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, results)
     values = NamedTuple{Tuple(p.inputs)}(inputs), NamedTuple{Tuple(p.outputs)}(results)
+    start(q) = at[string(q.region, " ", q.key)]
     of(q) = _part(values[q.region === :inputs ? 1 : 2], split(q.key, '.'))
     next, at, sizes = Dict{Tuple{Symbol,Symbol},Int}(), Dict{String,Int}(), Dict{String,Tuple}()
     place(at_key, region, class, n) = (at[at_key] = get(next, (region, class), 0); next[(region, class)] = at[at_key] + n)
     for q in ports
         sizes[q.key] = q.rank == 0 ? () : size(of(q))
-        place(q.key, q.region, q.class, prod(sizes[q.key]))
+        place(string(q.region, " ", q.key), q.region, q.class, prod(sizes[q.key]))
     end
     foreach(((T, class),) -> place(string("storage ", T), :storage, class, storage[T]), held)
     # The second numbers of pairs come after the first ones.
@@ -110,21 +111,21 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
         q.region === :inputs || continue
         x, r = of(q), (:inputs, q.class)
         for (j, y) in enumerate(q.rank == 0 ? (x,) : x)
-            buffers[r][at[q.key]+j] = _TWINS[q.class](y)
-            twice(r) && (buffers[r][next[r]+at[q.key]+j] = _second(Double(y)))
+            buffers[r][start(q)+j] = _TWINS[q.class](y)
+            twice(r) && (buffers[r][next[r]+start(q)+j] = _second(Double(y)))
         end
     end
     entries = Dict(string(T) => n for (T, n) in storage)
     words = (; f32 = Single[], i32 = Int32[], u32 = UInt32[])
     for (n, origin) in zip(u.names, u.origins)
         kind, key = origin[1], length(origin) > 1 ? origin[2] : ""
-        x = kind == "items" ? 1 : kind == "size" ? sizes[key][origin[3]] : kind == "at" ? at[key] : kind == "storage_at" ? at[string("storage ", key)] :
+        x = kind == "items" ? 1 : kind == "size" ? sizes[key][origin[3]] : kind == "at" ? at[string(origin[3], " ", key)] : kind == "storage_at" ? at[string("storage ", key)] :
             kind == "storage_size" ? entries[key] : kind == "low" ? get(next, (Symbol(key), :f32), 0) : _part(values[1], split(key, '.'))
         class = u.types[Symbol("u.", n)]
         push!(words[class], kind == "value_low" ? _second(Double(x)) : _TWINS[class](x))
     end
     number = run(ledger, words..., (buffers[r] for r in _REGIONS)..., zeros(Int32, length(held) + 1))
-    Int(number), [(view(buffers[(:results, q.class)], at[q.key] .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
+    Int(number), [(view(buffers[(:results, q.class)], start(q) .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
         for q in ports if q.region === :results]
 end
 _part(x, path) = foldl((y, k) -> (n = tryparse(Int, k); getfield(y, n === nothing ? Symbol(k) : n)), path; init = x)

@@ -44,6 +44,25 @@ It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item
 - **Failures:** `failures` holds 0 for each item that succeeded. An error that Julia would throw, such as `log(-1.0)`, a position outside an array or a division of whole numbers by 0, gives another number, and the other items go on. -1 means that the item needed more memory than the example.
 - **Errors of the whole run:** `run` throws when an input is missing or has the wrong length, and when the device refuses the memory.
 
+`prepare` compiles the shader. That took 0.1 seconds for a shader of 500 lines and 0.3 seconds for one of 1,800, on an NVIDIA RTX 5060 Ti. Call it when the page opens, not when the reader first asks for a result.
+
+### A page with sliders
+
+A page that runs the same shader again sends only what has changed, and reads back only what it shows:
+
+```@example webgpu
+print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-slider.mjs"), String))
+```
+
+- **`keep`** names the inputs that stay on the device. A run takes from there what it is not given. `runner.keep({ times })` replaces one of them, and an input given to `run` counts for that run only.
+- **`results`** names the results to read back. `failures` always comes. Reading is often the longest part of a run.
+- **`signal`** stops a run that a newer one replaces. It ends with an `AbortError` before its next portion.
+- **Portions:** a browser may stop a shader that computes for seconds, and the display stands still meanwhile. So a run measures how long its first items take and hands the rest over in portions of about 50 milliseconds. `milliseconds: 16` makes them shorter. The first portions can take longer, and so can one whose items cost much more than those before them. One item is never split: where one item takes longer than `milliseconds`, a portion can take up to twice as long as that item.
+- **Memory:** the runner keeps its buffers for the next run. `await runner.release()` gives them back to the device, and the next run makes new ones.
+- **A lost device:** a browser can take the device away, for example when a laptop sleeps. `run` then throws an error with the name `DeviceLostError`. Request an adapter and a device again, and call `prepare` and `keep` as at the start.
+
+Several calls of `run` at once are safe: they take turns.
+
 ## Numbers have 32 bits
 
 WGSL has no 64-bit numbers, so `Float64` and `Int` are computed with 32 bits. Constants that 32 bits cannot hold are refused.
@@ -93,7 +112,7 @@ wgsl_precision(concentration, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.999
 - **It costs time.** The model with two compartments that is described below took 20 ms in place of 13 ms on an NVIDIA RTX 5060 Ti, for 4,000 subjects. Its largest relative error went from 8e-6 to 6e-8, which is the rounding of the results. `prepare` took 1.7 s in place of 0.04 s, as the driver has more to compile.
 - **It depends on the driver.** A pair needs the exact rounding error of each sum, and a compiler may simplify that to 0. The shader hides these steps from it. This was tested in Chrome on Linux only, on its software device and on the NVIDIA card: not on a Mac, an iPhone, Windows or Android, nor on cards of AMD and Intel. Where a driver simplifies the steps all the same, the results are about as good as without pairs.
 
-With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 14 ms on an NVIDIA RTX 5060 Ti. The same kernel as WebAssembly took 110 ms on four processor cores.
+With two compartments, seven doses and 481 times, a kernel in this form had a largest relative error of 8e-6 against 64 bits, also where the rates are equal. For 4,000 subjects, sending the inputs, computing and reading the results back took 10 ms on an NVIDIA RTX 5060 Ti. With the other inputs kept, a new dose took 3 ms until the area and the maximum of every curve were back. The same kernel as WebAssembly took 110 ms on four processor cores.
 
 ## What is refused
 

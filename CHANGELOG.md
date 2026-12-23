@@ -35,6 +35,21 @@ are recorded in the git history only.
 - `sin`, `cos` and `tan` in a WebGPU shader are right to seven digits on an NVIDIA
   card too. Its driver joined the steps that take whole turns off the angle, and
   `sin(39.0)` had a relative error of 7e-5.
+- The JavaScript module of `wgsl_source` suits a page that runs the same shader
+  again and again. `runner.keep(inputs)` names the inputs that stay on the device,
+  so a later run sends only what has changed. `run` takes three more options:
+  `results` names the results to read back, `signal` stops a run that a newer one
+  replaces, and `milliseconds` is about how long the device computes without a pause.
+  The runner keeps its buffers for the next run; `runner.release()` gives the
+  device's memory back.
+- A long run goes in portions of about 50 ms, so that no browser stops the shader and
+  the display goes on. Before, everything that fitted into one buffer ran at once.
+- Fixed: the module of a kernel with an input that is also a result, as with
+  `want = (:z, :x)` for an input `x`, gave wrong numbers and no failure.
+- `run` says when the device is lost, in an error named `DeviceLostError`.
+- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 10.4 ms
+  instead of 14.3 ms, and 3.4 ms when two numbers per subject are read back.
+  Callers of `run` need no change.
 
 ## 0.2.284
 

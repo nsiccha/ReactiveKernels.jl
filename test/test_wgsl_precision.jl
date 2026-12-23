@@ -35,6 +35,9 @@ end
     waves = [sin(t) + cos(rate * t) for t in times]
     steps = floor(Int, times[end] / rate)
 end
+@kernel wp_same(x::Vector{Float64}, y::Float64) = begin
+    z = x .+ y
+end
 wp_record(p, x) = (; total = p.scale * sum(x), logs = (log(p.scale), log1p.(x)))
 wp_method(name, f, inputs, output) = Procedure(name; inputs, outputs = (:r,), types = (; r = output),
     body = [Call(:r, FunctionCallee(name, f), Tuple(first.(inputs)))])
@@ -69,6 +72,9 @@ end
     @test_throws DomainError wgsl_precision(root, (0.5,))
     chosen = wgsl_precision(wp_method(:chosen, x -> x * 3 > 0.9 ? 1.0 : 2.0, [:x => Float64], Float64), [(0.3,)])
     @test wp_result(chosen, "r").relative > 0.4 && wp_steps(chosen, "r") == ["0.9 < x * 3"]
+    # An input that is a result too stands in two places.
+    same = wgsl_precision(wp_same, ([0.1, 0.2, 0.3], 1000.1); want = (:z, :x))
+    @test [r.name for r in same.results] == ["z", "x"] && all(r -> 0 < r.relative < 1e-7, same.results)
     @test_throws "no item to check" wgsl_precision(wp_steady, [])
     @test_throws "the same types" wgsl_precision(root, [(0.1,), (1,)])
     @test_throws "the kernel takes 4 inputs" wgsl_precision(wp_steady, (1.0,))
