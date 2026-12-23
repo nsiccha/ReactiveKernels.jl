@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.280
+
+- `flatppl_source`: a derivative rule translates in a plain call, a dotted call
+  or a plate cell if an operation of its graph has parts that read only some
+  arguments, or is a sum. `rk_affine_logistic(lo, hi, u)`, the transform to an
+  interval, translated only inside a branch.
+- `flatppl_source`: `min(1, n)` is written as 1 and `max(1, n)` as `n` if `n` is
+  the length of a vector or a size of a matrix, since no array is empty. FlatPPL
+  could not compile `view(u, 1:min(1, length(u)))`, which starts an ordered vector.
+- `flatppl_source`: a plate over the rows of a ragged cell can read a scalar that
+  all cells share, such as one `sigma` for series of different lengths. It
+  stopped with `unaligned ragged inputs`.
+
 ## 0.2.279
 
 - `cpp_source` translates `maximum` and `minimum` over one dimension of a
