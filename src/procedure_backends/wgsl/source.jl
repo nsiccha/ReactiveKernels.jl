@@ -12,7 +12,7 @@ struct WGSLSource
 end
 Base.show(io::IO, s::WGSLSource) = print(io, "WGSLSource(", count(==('\n'), s.shader), " lines of WGSL)")
 Base.print(io::IO, s::WGSLSource) =
-    print(io, "const SHADER = `", _in_backticks(s.shader), "`;\nconst LAYOUT = ", s.layout, ";\n", _RUNNER)
+    print(io, "const SHADER = `", _in_backticks(s.shader), "`;\nconst LAYOUT = ", s.layout, ";\n", _RUNNER, _LISTS)
 # Text as it stands between the backticks of a JavaScript string.
 _in_backticks(text) = replace(text, '\\' => "\\\\", '`' => "\\`", '$' => "\\\$")
 
@@ -65,6 +65,10 @@ function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
         parts = [_port!(u, ports, string(key, ".", k), fieldtype(T, k), region, shared) for k in fieldnames(T)]
         P = T <: Tuple ? Tuple{first.(parts)...} : NamedTuple{fieldnames(T),Tuple{first.(parts)...}}
         return P, Parts(P, Any[last.(parts)...])
+    elseif T <: _ListOfVectors
+        region === :results && _refuse("the result `", key, "` is a list of vectors, and a shader needs the size of a result before it runs. ",
+            "Return the vectors joined, `reduce(vcat, ", key, ")`, and their lengths beside them, `length.(", key, ")`")
+        return _list_port!(u, ports, key, T, shared)
     elseif T <: Array
         A, value = _region_value!(u, ports, key, eltype(T), ndims(T), region, shared)
         shared || return A, value
@@ -105,11 +109,13 @@ their rounding and their range. A whole number that leaves the range wraps, with
 no failure. A driver may ignore infinities and NaN.
 """
 function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple = NamedTuple(), group::Integer = 64,
-                     storage = ProceduresDevice.storage_needed(p, inputs...; externals))
+                     storage = nothing)
     names = collect(Symbol, p.inputs)
     length(names) == length(inputs) || throw(ProcedureError("`", p.name, "` takes ", length(names), " inputs, not ", length(inputs)))
     unknown = setdiff(shared, names)
     isempty(unknown) || throw(ProcedureError("`", p.name, "` has no input `", first(unknown), "`"))
+    foreach((n, x) -> _check_input(string(n), typeof(x), n in shared), names, inputs)
+    storage === nothing && (storage = ProceduresDevice.storage_needed(p, inputs...; externals))
     types = Dict{Symbol,Any}(v.name => v.type for v in p.variables)
     u = Uniforms()
     _uniform!(u, "items", :i32, "items")
@@ -131,9 +137,15 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
         (Int, Symbol("u.items")), together(made), together(given)]
     code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before)
-    WGSLSource(_shader(p, item_text(simplify!(code)), u, ports, length(buffers) + 1, group),
+    simplify!(code)
+    # Such a shader would only give failures.
+    any(b -> any(_stores_result, b.code), code.blocks) || _refuse("`", p.name, "` never gets to its results: as Julia's compiler sees it, a step ",
+        "throws for all arguments of these types, for example a call that has no method for them")
+    WGSLSource(_shader(p, item_text(code), u, ports, length(buffers) + 1, group),
         _layout(p, u, ports, stores, Iterators.flatten((zip(names, inputs), _results(p, inputs, externals)))))
 end
+
+_stores_result(s) = s.target === nothing && s.value.args[1] === :store && first(s.value.args[2]) === :results
 
 # The results of the example, by name: the sizes of those that are arrays.
 function _results(p, inputs, externals)
@@ -143,10 +155,37 @@ function _results(p, inputs, externals)
 end
 _has_array(p, name) = (T = only(v.type for v in p.variables if v.name === name); !_is_scalar(T))
 
+# The constant by which a draw's block is known in the text.
+const _PARITY = string(0x1BD11BDA % Int, "u")
+const _RANDOM123_NOTICE = """
+/* RK_WGSL_THIRD_PARTY_NOTICE
+The rounds of Threefry2x32 below are generated from Random123.jl.
+Copyright (c) 2021: JuliaRandom
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+"""
 const _REGIONS = [(r, c) for r in (:inputs, :results, :storage) for c in (:f32, :i32)]
 function _shader(p, body, u, ports, counters, group)
     io = IOBuffer()
     println(io, "// Generated by ReactiveKernels.wgsl_source from `", p.name, "`.")
+    occursin(_PARITY, body) && print(io, _RANDOM123_NOTICE)
     println(io, "struct Uniforms {\n", join(("  $(n): $(u.types[Symbol("u.", n)]),\n" for n in u.names)), "}")
     println(io, "@group(0) @binding(0) var<uniform> u: Uniforms;")
     for (k, (region, class)) in enumerate(_REGIONS)
@@ -163,19 +202,22 @@ function _shader(p, body, u, ports, counters, group)
     print(io, body)
     println(io, "@compute @workgroup_size(", group, ")\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {")
     println(io, "  let slot = i32(id.x + id.y * ", group, "u * 65535u) + 1i;")
-    println(io, "  if (slot <= u.items) {\n    results_i32[slot - 1i] = item(slot);\n  }\n}")
+    # Where Julia throws only because something failed before, such as an array that found
+    # no storage, the item's number is that of what failed first.
+    println(io, "  if (slot <= u.items) {\n    let number = item(slot);\n    results_i32[slot - 1i] = select(number, counters[0], number == ", THREW,
+        "i && counters[0] != 0i);\n  }\n}")
     String(take!(io))
 end
 function _layout(p, u, ports, stores, examples)
-    sizes = String[]
-    note(key, x) = x isa AbstractArray ? push!(sizes, string(repr(key), ": [", join(size(x), ", "), "]")) :
+    sizes, lists = String[], String[]
+    note(key, x) = x isa _ListOfVectors ? push!(lists, _list_layout(ports, key, x)) : x isa AbstractArray ? push!(sizes, string(repr(key), ": [", join(size(x), ", "), "]")) :
         x isa Union{Tuple,NamedTuple} ? foreach(k -> note(string(key, ".", k), x[k]), keys(x)) : nothing
     foreach(((n, x),) -> note(string(n), x), examples)
     port(q) = string("{ key: ", repr(q.key), ", region: ", repr(string(q.region)), ", type: ", repr(string(q.class)),
         ", rank: ", q.rank, ", shared: ", q.shared, " }")
     string("{\n  name: ", repr(string(p.name)), ",\n  uniforms: [", join((string("{ type: ", repr(string(u.types[Symbol("u.", n)])),
         ", from: ", o, " }") for (n, o) in zip(u.names, u.origins)), ", "), "],\n  ports: [", join(map(port, ports), ", "),
-        "],\n  storage: [", join(stores, ", "), "],\n  sizes: { ", join(sizes, ", "), " },\n}")
+        "],\n  storage: [", join(stores, ", "), "],\n  sizes: { ", join(sizes, ", "), " },\n  lists: [", join(lists, ", "), "],\n}")
 end
 
 const _RUNNER = raw"""
@@ -251,11 +293,12 @@ export async function prepare(device) {
 
 // The inputs that later runs take from the device, unless they give their own.
 function keep({ kept }, inputs) {
-  const now = INPUTS.map((p) => [p, find(inputs, p.key)]).filter(([, x]) => x !== undefined).map(([p, x]) => [p.key, taken(p, x, true)]);
+  const flat = flatLists(inputs);
+  const now = INPUTS.map((p) => [p, flat[p.key] ?? find(inputs, p.key)]).filter(([, x]) => x !== undefined).map(([p, x]) => [p.key, taken(p, x, true)]);
   for (const name of Object.keys(inputs)) if (!now.some(([key]) => within(key, name))) throw new Error(`there is no input "${name}"`);
   for (const [key, x] of now) kept[key] = x;
 }
-const within = (key, name) => key === name || key.startsWith(name + ".");
+const within = (key, name) => key === name || key.startsWith(name + ".") || key.startsWith(name + " ");
 // A shared number, or `{ array }`: a new object for each array that is given.
 function taken({ key, type, single }, x, copied) {
   if (single) {
@@ -271,9 +314,9 @@ function taken({ key, type, single }, x, copied) {
 function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, results, signal, milliseconds = 50 }, waits) {
   if (!(Number.isInteger(items) && items >= 0)) throw new Error(`"items" is the number of items, not ${items}`);
   if (!(milliseconds >= 0)) throw new Error(`"milliseconds" is a time, not ${milliseconds}`);
-  const given = {};
+  const given = {}, flat = flatLists(inputs);
   for (const p of INPUTS) {
-    const x = find(inputs, p.key);
+    const x = flat[p.key] ?? find(inputs, p.key);
     given[p.key] = x === undefined ? kept[p.key] : taken(p, x, waits);
     if (given[p.key] === undefined) throw new Error(`the input "${p.key}" is missing`);
   }
@@ -550,9 +593,13 @@ function release(runner) {
 // shows, or as in the example that the shader was generated from.
 function sizesOf(items, given, sizes) {
   const all = {};
-  let asInExample = true;
+  let asInExample = likeExample(given);
   for (const p of PORTS) {
     if (p.region !== "inputs" || !p.rank) continue;
+    if (p.key.includes(" ")) {
+      all[p.key] = [given[p.key].array.length];
+      continue;
+    }
     const n = p.rank === 1 ? given[p.key].array.length / (p.shared ? 1 : items) : undefined;
     all[p.key] = sizes[p.key] ?? (Number.isInteger(n) ? [n] : LAYOUT.sizes[p.key]);
     asInExample &&= String(all[p.key]) === String(LAYOUT.sizes[p.key]);

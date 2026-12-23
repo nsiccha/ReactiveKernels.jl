@@ -14,15 +14,17 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
-import .._canonical_locals, .._displaces
+import .._canonical_locals, .._displaces, .._quantile_between, .._quantile_types
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
 
-export device_function, device_callees, run_slot!, prepare_device, storage_needed, storage_bound, DeviceMethod, launch!, Shared, DeviceGradient, DeviceCut, keep!, kept, Slot, Arena, ArenaArray, allocate, status, prepare_single, OnArrays, OneSlot
+export device_function, device_callees, run_slot!, prepare_device, storage_needed, storage_bound, DeviceMethod, launch!, Shared, SlotLists, DeviceGradient, DeviceCut, keep!, kept, Slot, Arena, ArenaArray, allocate, status, prepare_single, OnArrays, OneSlot
 
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
 include("arena.jl")
+include("products.jl")
+include("order.jl")
 
 _own(name::Symbol) = GlobalRef(@__MODULE__, name)
 
@@ -84,8 +86,11 @@ copied(t::DeviceTarget, x, @nospecialize(T)) =
 copied_array(::DeviceTarget, x) = Expr(:call, _own(:own_copy), x)
 _code(x) = x
 _code(x::Fallible) = x.code
-store!(::DeviceTarget, out, array, @nospecialize(T), dimension::Int, position, value, add::Bool) =
+function store!(::DeviceTarget, out, array, @nospecialize(T), dimension::Int, position, value, add::Bool)
+    eltype(T) <: Array && throw(ProcedureError("a step replaces one vector of a ", T, ". In the device form the vectors of ",
+        "a list stand one after the other, so none can get another length: make a new list in a kernel"))
     push!(out, Expr(:call, _own(add ? :add_slice! : :write_slice!), array, position, value, Val(dimension)))
+end
 placeholder(::DeviceTarget, @nospecialize(T)) = _placeholder(T)
 _can_reserve(@nospecialize(T)) = T <: Union{Bool,Integer,AbstractFloat,Array} ||
     T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_can_reserve, fieldtypes(T))
@@ -272,8 +277,17 @@ As an input of [`launch!`](@ref): one array that all slots read.
 """
 struct Shared{A<:AbstractArray}
     array::A
+    Shared{A}(array::A) where {A<:AbstractArray} = new{A}(array)
 end
+Shared(array::AbstractArray) = Shared{typeof(array)}(array)
+Shared(lists::HeapLists{<:Number}) = (flat = lists isa FlatLists ? lists : FlatLists(lists); Shared{typeof(flat)}(flat))
 @inline load(arena::Arena, s::Shared) = SharedArray(arena, s.array)
+@inline load(arena::Arena, s::Shared{<:FlatLists}) = _shared_list(arena, s.array, 0, length(s.array))
+@inline _shared_list(arena::Arena, l::FlatLists, before::Int, n::Int) =
+    ArrayList(SharedArray(arena, l.entries), SharedArray(arena, l.ends), before, n)
+# A slot's own list is read where it is as well.
+@inline load(arena::Arena, s::Slot{<:SlotLists}) =
+    _shared_list(arena, s.array.lists, _get(s.array.before, s.slot), _get(s.array.count, s.slot))
 # A value with an array of the slot's own for every one that all slots share.
 @inline owned(x) = x
 @inline owned(x::SharedArray) = copy(x)
@@ -365,7 +379,7 @@ struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N}
 end
 
 # The element types that ordinary code over a procedure's values makes arrays of.
-_eltypes(@nospecialize(T)) = T <: Array ? Any[eltype(T)] : T <: Number ? Any[T] :
+_eltypes(@nospecialize(T)) = T <: Array ? (eltype(T) <: Array ? _eltypes(eltype(T)) : Any[eltype(T)]) : T <: Number ? Any[T] :
     T <: Union{Tuple,NamedTuple} ? reduce(vcat, map(_eltypes, fieldtypes(T)); init = Any[]) : Any[]
 storage_types(p::Procedure) = (unique(Any[reduce(vcat, (_eltypes(v.type) for v in p.variables); init = Any[]); Int; Bool])...,)
 
@@ -497,10 +511,12 @@ end
 @inline _whole(x::Several) = _entries((_, y) -> _whole(y), nothing, x)
 @inline _on_slot(x::Union{Whole,Nowhere,Seen}, slot) = x
 @inline load(arena::Arena, w::Whole) = store_all!(allocate(arena, eltype(w.array), size(w.array)), w.array)
+@inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} = _stored_list(arena, T, w.array)
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
 deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)
 _ordinary(x::Number) = x
 _ordinary(x::AbstractArray) = Array(x)
+_ordinary(x::ArrayList) = [Array(row) for row in x]
 _ordinary(x::Several) = map(_ordinary, x)
 
 """

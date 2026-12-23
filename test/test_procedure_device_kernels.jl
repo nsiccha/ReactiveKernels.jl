@@ -296,4 +296,66 @@ end
     end
 end
 
+# Lists of vectors of different lengths: given, and made by a comprehension whose
+# vectors stand one after the other, so that joining them copies nothing.
+@kernel ragged(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+end
+@kernel vector_cells(x::Vector{Float64}, n::Int64) = begin
+    cells::Vector{Vector{Float64}} = [[x[s] * k for k in 1:n+s] for s in eachindex(x)]
+    joined::Vector{Float64} = reduce(vcat, cells)
+end
+@kernel list_uses(x::Vector{Float64}, rows::Vector{Vector{Int64}}, w::Vector{Vector{Float64}}) = begin
+    cells = [x[r] .* 2 for r in rows]
+    joined = reduce(vcat, cells)
+    # Written to, unlike the one above.
+    changed = let j = reduce(vcat, cells)
+        length(j) > 0 && (j[1] = 100.0)
+        sum(j)
+    end
+    after = sum(joined) + sum(sum, cells)
+    nested = (sum(sum, rows), maximum(sum, w), maximum(r -> maximum(r; init = 0.0), w), prod(length, w; init = 2), mapreduce(sum, +, w), sum(isempty, rows))
+    same = [r for r in w]
+    ends = [isempty(r) ? 0.0 : r[end] for r in w]
+    most = maximum(length, rows)
+    dotted = sum.(w) .+ length.(rows)
+    direct = reduce(vcat, [x .* k for k in 1:2])
+    kept_empty = reduce(vcat, cells; init = Float64[])
+end
+@kernel no_vectors(rows::Vector{Vector{Int64}}) = begin
+    y = sum(sum, rows)
+end
+@testset "lists of vectors" begin
+    method(k, want, inputs) = Procedure(:lists; inputs = [n => typeof(a) for (n, a) in zip(k.have_names, inputs)], outputs = want,
+        body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(k; want), Tuple(k.have_names))])
+    x = [0.3, 0.1, 0.2, 0.4]
+    uses = (:cells, :joined, :changed, :after, :nested, :same, :ends, :most, :dotted, :direct, :kept_empty)
+    for (k, want, inputs) in ((ragged, (:total,), (x, [[1, 2], [3, 4]])), (ragged, (:total,), (x, [[1, 2, 4], Int[], [3]])),
+            (ragged, (:total,), (x, [[2]])), (ragged, (:total,), (x, Vector{Int}[])), (vector_cells, (:cells, :joined), (x, 2)),
+            (list_uses, uses, (x, [[1, 2], Int[], [3, 4, 1]], [[1.0], [2.0, 3.0], Float64[]])))
+        p = method(k, want, inputs)
+        alone, expected = prepare_nonallocating(p), interpret(p, inputs...)
+        @test alone(inputs...) == expected
+        @test bytes_of(alone, inputs) == 0
+    end
+    # The vectors joined need the storage of the vectors and of their ends alone.
+    p = method(vector_cells, (:joined,), (x, 2))
+    @test Dict(storage_needed(p, x, 2)) == Dict(Float64 => length(x) + 18 , Int => 4, Bool => 0)
+    # For many slots: one list for all, and a list for each, of other lengths and numbers.
+    p, xs = method(ragged, (:total,), (x, [[1]])), [i / 10 + s for i in 1:4, s in 1:3]
+    own = [[[1, 2], [4]], [Int[], [3, 1, 2]], [[4], [1, 4]]]
+    m = prepare_device(p, 3; storage = storage_needed(p, x, [[1, 2, 3], [4, 4, 4]]))
+    for (rows, at) in ((Shared(own[1]), s -> own[1]), (SlotLists(own), s -> own[s])), launch in (launch!, (a...) -> launch!(KernelAbstractions.CPU(), a...))
+        numbers, total = fill(-1, 3), zeros(2, 3)
+        launch(m, numbers, (total,), (xs, rows))
+        @test all(iszero, numbers) && total == stack(interpret(p, xs[:, s], at(s)) for s in 1:3)
+    end
+    # Julia has no sum of no vectors.
+    p = method(no_vectors, (:y,), ([[1]],))
+    @test prepare_nonallocating(p)([[1, 2], [3]]) == 6
+    @test_throws "the call of `y` failed" prepare_nonallocating(p)(Vector{Int}[])
+    p = method(ragged, (:total,), (x, [[1]]))
+    @test_throws "cannot keep `rows`" prepare_device(p, 3; storage = [Float64 => 9, Int => 9, Bool => 0], keep = (; rows = own[1]))
+end
+
 end

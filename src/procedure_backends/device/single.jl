@@ -70,6 +70,19 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
         @inbounds into[i] = _read(value, i)
     end
 end
+# The vectors of a list are kept as well, each until its length changes.
+@inline function _keep!(r::OwnResult{Vector{Vector{T}}}, value::ArrayList) where {T<:Number}
+    into, n = r.value, length(value)
+    length(into) == n || resize!(into, n)
+    for k in 1:n
+        row = _read(value, k)
+        isassigned(into, k) && length(into[k]) == length(row) || (into[k] = Vector{T}(undef, length(row)))
+        kept = into[k]
+        for i in 1:length(row)
+            @inbounds kept[i] = _read(row, i)
+        end
+    end
+end
 @inline _result(results::NamedTuple{<:Any,<:Tuple{Any}}) = _value(first(results))
 @inline _result(results::NamedTuple) = _value(results)
 @inline _value(r::OwnResult) = r.value

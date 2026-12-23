@@ -24,6 +24,14 @@ are recorded in the git history only.
 
 ## 0.2.286
 
+- `wgsl_source` and the device form take lists of vectors of different lengths,
+  `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
+  an array of arrays. A kernel can also make such a list with a comprehension and join
+  it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
+  method with such a kernel without allocation after the first call.
+  `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- `wgsl_source` names an input whose type a shader cannot take, in a
+  `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
 - The JavaScript module of `wgsl_source` suits a page that runs the same shader
   again and again. `runner.keep(inputs)` names the inputs that stay on the device,
   so a later run sends only what has changed. `run` takes three more options:

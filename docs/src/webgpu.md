@@ -46,6 +46,32 @@ It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item
 
 `prepare` compiles the shader. That took 0.1 seconds for a shader of 500 lines and 0.3 seconds for one of 1,800, on an NVIDIA RTX 5060 Ti. Call it when the page opens, not when the reader first asks for a result.
 
+### Lists of different lengths
+
+An input can be a list of vectors, `Vector{Vector{Int}}` or `Vector{Vector{Float64}}`, and the vectors may have different lengths, also none at all. A kernel can make such a list too, and join it:
+
+```@example webgpu
+@kernel by_subject(x::Vector{Float64}, rows::Vector{Vector{Int}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+    parts::Vector{Vector{Float64}} = [x[r] ./ sum(x[r]) for r in rows]
+    joined::Vector{Float64} = reduce(vcat, parts)
+end
+
+wgsl_source(by_subject, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]];
+            want = (:total, :joined), shared = (:rows,)) isa WGSLSource
+```
+
+The page gives a list as an array of arrays. With `shared`, all items read the one list:
+
+```js
+runner.run({ items, inputs: { x, rows: [[1, 2, 4], [3]] }, sizes: { total: [2], joined: [4] } });
+```
+
+Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], []]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
+
+- **`sizes`:** give the sizes of the results when the lengths are not those of the example. All items have results of one size, and an item whose result has another size fails.
+- **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
+
 ### A page with sliders
 
 A page that runs the same shader again sends only what has changed, and reads back only what it shows:

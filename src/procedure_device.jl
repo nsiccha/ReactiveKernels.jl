@@ -3,12 +3,14 @@
 
 # A declared `Array` input takes the device's array of the same entries and rank.
 (::_AuthoredInputCheck{Array{T,N}})(::ProceduresDevice.DeviceArray{T,N}) where {T,N} = nothing
+(::_AuthoredInputCheck{Vector{Vector{T}}})(::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T} = nothing
 # So do the entries of a declared tuple or named tuple.
 @inline (check::_AuthoredInputCheck{T})(value::Tuple) where {T<:Tuple} = _tuple_check(check, T, value)
 @inline (check::_AuthoredInputCheck{T})(value::NamedTuple) where {T<:NamedTuple} = _tuple_check(check, T, value)
 @inline _tuple_check(check, ::Type{T}, value) where {T} =
     value isa T || _device_tuple(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
 _on_device(@nospecialize(T), @nospecialize(D)) = D <: T || T <: Array && D <: ProceduresDevice.DeviceArray{eltype(T),ndims(T)} ||
+    T <: Vector{<:Vector} && D <: ProceduresDevice.ArrayList{<:AbstractVector{eltype(eltype(T))}} ||
     (T <: Tuple && D <: Tuple || T <: NamedTuple && D <: NamedTuple) && isconcretetype(T) && fieldnames(T) == fieldnames(D) &&
         all(map(_on_device, fieldtypes(T), fieldtypes(D)))
 @generated _device_tuple(::Type{T}, ::Type{D}) where {T,D} = _on_device(T, D)
@@ -55,6 +57,13 @@ _module_named(x, mod) = nothing
 _calls_fill(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _names_fill(ex.args[1], mod) || any(a -> _calls_fill(a, mod), ex.args))
 
+# `fs[k](x)`, which may call one function of several (`ProceduresDevice.called_at`).
+# `end` and `begin` have a meaning only inside the brackets: such a call stays as it is.
+_call_at(ex) = Meta.isexpr(ex, :call) && Meta.isexpr(ex.args[1], :ref, 2) && !_counts_from_an_end(ex.args[1].args[2]) &&
+    !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args)
+_counts_from_an_end(ex) = ex === :end || ex === :begin || Meta.isexpr(ex, :call) && any(_counts_from_an_end, ex.args)
+_calls_one_of(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (_call_at(ex) || any(_calls_one_of, ex.args))
+
 # An expression of a kernel that has a function of its own, with the arrays it
 # makes in the arena. Others stay as they are.
 struct _InArena{F}
@@ -67,13 +76,13 @@ end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
-    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod)) || return f
+    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)) || return f
     # The source reads its inputs by the names of the kernel it stands in, which
     # need not be those of the values a calling kernel gives it.
     params = _source_params(record, length(recipe.inputs))
     params === nothing && return f
     names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
-    source = _with_arena_locals(source, Dict{Symbol,DataType}(), recipe.op.mod)
+    source = _with_arena_locals(_joined_last(source), Dict{Symbol,DataType}(), recipe.op.mod)
     captures = _source_captures(record)
     _kernel_source_native_scope(source) &&
         _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return f
@@ -85,7 +94,9 @@ end
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
     Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
-_makes_arrays(ex) = _sized_comprehension(ex) || _made_call(ex) !== nothing ||
+_sized_stack(ex) = Meta.isexpr(ex, :call, 2) && _last_name(ex.args[1]) === :stack && Meta.isexpr(ex.args[2], :generator) &&
+    all(s -> Meta.isexpr(s, :(=)), ex.args[2].args[2:end])
+_makes_arrays(ex) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex) !== nothing ||
     ex isa Expr && !(ex.head in (:quote, :inert)) && any(_makes_arrays, ex.args)
 
 # A call that may make an array out of numbers alone, as `(function, arguments...)`
@@ -167,9 +178,18 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower.
 function _arena_code(k::PreparedKernel)
-    code = _with_arena_locals(k.ast, _array_locals!(Dict{Symbol,DataType}(), k.ast))
+    code = _with_arena_locals(_statements_joined(k.ast), _array_locals!(Dict{Symbol,DataType}(), k.ast))
     compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
 end
+# `reduce(vcat, list)` as the last thing an expression of the kernel does: its value
+# is one of the kernel's, which no expression writes to, so the list's own entries can
+# be it. Anywhere else it may be an array that the expression changes.
+_joined_last(ex) = Meta.isexpr(ex, :let, 2) ? Expr(:let, ex.args[1], _joined_last(ex.args[2])) :
+    Meta.isexpr(ex, :block) && !isempty(ex.args) ? Expr(:block, ex.args[1:end-1]..., _joined_last(ex.args[end])) :
+    Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat ?
+        Expr(:call, GlobalRef(ProceduresDevice, :joined), ex.args...) : ex
+_statements_joined(code) = Expr(code.head, code.args[1], Expr(:block,
+    (Meta.isexpr(s, :(=), 2) ? Expr(:(=), s.args[1], _joined_last(s.args[2])) : s for s in code.args[2].args)...))
 # The arena's name in that code, its first argument.
 const _ARENA = Symbol("#arena")
 _declares_array(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
@@ -184,10 +204,12 @@ end
 function _with_arena_locals(ex, types, mod = nothing)
     ex isa Expr && ex.head !== :quote || return ex
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types, mod) for d in ex.args)...)
-    _sized_comprehension(ex) &&
-        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
+    (_sized_comprehension(ex) || _sized_stack(ex)) &&
+        return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
     ex.head === :call && _names_fill(ex.args[1], mod) &&
         return Expr(:call, GlobalRef(ProceduresDevice, :called), _ARENA, ex.args[1], (_with_arena_locals(a, types, mod) for a in ex.args[2:end])...)
+    _call_at(ex) &&
+        return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, (_with_arena_locals(a, types, mod) for a in (ex.args[1].args..., ex.args[2:end]...))...)
     made = _made_call(ex)
     made === nothing ||
         return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, (_with_arena_locals(a, types, mod) for a in made)...)
@@ -206,6 +228,9 @@ end
     arena = ProceduresDevice._arena(value)
     ProceduresDevice.store_all!(ProceduresDevice.allocate(arena, T, size(value)::NTuple{N,Int}), value)
 end
+@inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T<:Number} = value
+@inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList) where {T<:Number} =
+    ProceduresDevice._stored_list(value.arena, T, value)
 @generated function _arena_local(::Type{D}, value::Union{Tuple,NamedTuple}) where {D<:Union{Tuple,NamedTuple}}
     parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))

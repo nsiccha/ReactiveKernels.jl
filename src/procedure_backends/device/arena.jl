@@ -52,14 +52,16 @@ _nothing_in(b::AbstractVector) = similar(b, 0)
 @inline _flat(i::Int, ::Int, ::OneSlot) = i
 const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
 
-const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY = -1, -2, -3, -4
+# -5 to -7 belong to `mapped.jl`.
+const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY, UNORDERED = -1, -2, -3, -4, -8
 
 """
     status(arena::Arena) -> Int
 
 0, or what went wrong first in an array operation of this slot: -1 when the
 storage ran out, -2 for an index out of range, -3 for shapes that do not fit
-together, -4 for a reduction of nothing that has no value.
+together, -4 for a reduction of nothing that has no value, -8 for a quantile of
+entries of which one is NaN.
 """
 function status end
 
@@ -206,7 +208,8 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = 
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
 @inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
 include("unstored.jl")
-const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N}}
+include("lists.jl")
+const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N},Row{T,N}}
 
 # An index of another integer type, as an `Array` takes it.
 const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128), (Int,))...}
@@ -256,7 +259,7 @@ end
 # --- broadcasts -----------------------------------------------------------------
 
 struct ArenaStyle <: Broadcast.BroadcastStyle end
-Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped}}) = ArenaStyle()
+Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped,ArrayList}}) = ArenaStyle()
 Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.DefaultArrayStyle) = s
 Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.Style{Tuple}) = s
 const ArenaBroadcast = Broadcast.Broadcasted{ArenaStyle}
@@ -282,7 +285,7 @@ end
 
 @generated function _arena_of(bc::Broadcast.Broadcasted)
     leaves = _leaves(bc, :bc)
-    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped,Positions}, leaves)
+    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped,Positions,ArrayList}, leaves)
     Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :(_arena($(last(leaves[k])))))
 end
 # Whether it reads ranges and numbers alone, so that nothing in it names an arena.
