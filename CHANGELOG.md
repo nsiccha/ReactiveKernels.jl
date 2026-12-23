@@ -40,8 +40,9 @@ are recorded in the git history only.
   arm may run where the condition is false, because nobody reads its results
   there. `jax_source` then prints the arm without a branch. Every other target
   prints an ordinary branch and skips the work.
-- The code that prints JAX stays compiled when JSON or DataStructures loads after
-  this package. Before, the next text of the process took 31 s instead of 4 s.
+- The code that prints JAX stays compiled when JSON loads after this package, and
+  most of it when DataStructures does. With both, the next text of the process
+  took 30 s. It takes 6 s now, against 2 s without them.
 - `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in
   the structured form, as a WebGPU compute shader with the JavaScript module that
   runs it for many items at once. It is for simulation, without gradients, and
@@ -88,9 +89,9 @@ are recorded in the git history only.
 - **Fixed:** in `prepare_nonallocating`, a scan with named history columns,
   `history = (a = 0.0, b = 0.0)`, allocated 96 bytes per call.
 - **Fixed:** a method prepared with `prepare_nonallocating(procedure)` or
-  `prepare_device` allocated on every call when it had about 30 inputs or more,
-  and a GPU refused it. An input that the method writes before it reads it is no
-  longer copied in, and a loop that carries many arrays compiles to less code.
+  `prepare_device` allocated on every call when it had about 30 inputs or more.
+  An input that the method writes before it reads it is no longer copied in, and
+  a loop that carries many arrays compiles to less code.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
