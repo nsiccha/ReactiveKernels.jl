@@ -409,6 +409,31 @@ end
     end
 end
 
+# `end` and `begin` of a list, of its rows and in a store.
+@kernel lo_from_end(rows::Vector{Vector{Float64}}) = begin
+    out = begin
+        x = copy(rows[begin])
+        for k in eachindex(rows)
+            row = rows[end + 1 - k]
+            x = 0.5 .* x .+ row
+            x[end] += row[begin + 1]
+        end
+        x
+    end
+end
+
+# An entry of a list inside a larger expression.
+@kernel lo_list_entries(rows::Vector{Vector{Float64}}, A::Matrix{Float64}) = begin
+    out = begin
+        x = 2 .* rows[1]
+        for k in eachindex(rows)
+            y = A * rows[k]
+            x = 0.5 .* x .+ rows[k] .* y
+        end
+        x
+    end
+end
+
 lo_flat(x) = x isa Tuple ? reduce(vcat, map(lo_flat, x)) : vec(collect(Float64, x))
 lo_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
 const LO_POINTS = [sin(i + 2j) for i in 1:4, j in 1:6]
@@ -494,4 +519,28 @@ end
     for n in (0, 2, 3)
         @test kept(q, b, n) ≈ plain(q, b, n)
     end
+end
+
+@testset "a loop reads the entries of a list, also from the end" begin
+    rows = [LO_POINTS[:, k] for k in 1:3]
+    plain, kept = prepare(lo_from_end; want = :out), prepare_nonallocating(lo_from_end; want = :out)
+    for now in (rows, reverse(rows), rows[1:1], rows)
+        @test kept(now) ≈ plain(now) rtol = 1e-14
+        @test lo_bytes(kept, now) == 0
+    end
+    # The last result comes back in as a row the loop reads after its first store.
+    once, held = plain(rows), kept(rows)
+    @test held == once
+    @test kept([rows[1], held]) ≈ plain([rows[1], once]) rtol = 1e-14
+    plain, kept = prepare(lo_list_entries; want = :out), prepare_nonallocating(lo_list_entries; want = :out)
+    for now in (rows, reverse(rows), rows[1:1], rows)
+        @test kept(now, LO_MATRIX) ≈ plain(now, LO_MATRIX) rtol = 1e-14
+        @test lo_bytes(kept, now, LO_MATRIX) == 0
+    end
+    once, held = plain(rows, LO_MATRIX), kept(rows, LO_MATRIX)
+    for order in (identity, reverse)
+        @test kept(order([rows[1], held]), LO_MATRIX) ≈ plain(order([rows[1], once]), LO_MATRIX) rtol = 1e-14
+        held = kept(rows, LO_MATRIX)
+    end
+    @test rows == [LO_POINTS[:, k] for k in 1:3]
 end

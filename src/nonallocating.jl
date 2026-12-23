@@ -283,9 +283,10 @@ function _row_product_wrapper(f, types)
 end
 
 "Array constructor with a known fill value (`zeros`/`ones`)."
-struct _FillConstructorStep{F}
+struct _FillConstructorStep{F,T}
     f::F
 end
+_FillConstructorStep(f::F, ::Type{T}) where {F,T} = _FillConstructorStep{F,T}(f)
 
 """
 Row/column reduction with a preparation-constant `dims` keyword
@@ -906,19 +907,19 @@ _broadcast_reads_whole(cache, x) = _replicated_alias(cache, x)
 # let the destination driver protect a previous result passed back as a view.
 struct _CopyForUpdate end
 @inline (::_CopyForUpdate)(A, inputs...) = copy(A)
-@inline (op::_FillConstructorStep)(dims::Integer...) = op.f(dims...)
-_fill_constructor_value(::_FillConstructorStep{typeof(zeros)}) = 0.0
-_fill_constructor_value(::_FillConstructorStep{typeof(ones)}) = 1.0
+@inline (op::_FillConstructorStep{F,T})(dims::Integer...) where {F,T} = op.f(T, dims...)
+_fill_constructor_value(::_FillConstructorStep{typeof(zeros),T}) where {T} = zero(T)
+_fill_constructor_value(::_FillConstructorStep{typeof(ones),T}) where {T} = one(T)
 
-# A fresh `Float64` `zeros`/`ones` array of `N` dimensions that a `@traceable`
+# A fresh `zeros`/`ones` array of `N` dimensions and entries `T` that a `@traceable`
 # helper then fills with indexed stores. The first `N` operands are its
 # dimensions. The rest are the helper's other arguments, which the stores may
 # read: as for `_CopyForUpdate`, they let the destination driver refuse a
 # previous result passed back as one of them.
-struct _FillForUpdate{F,N}
+struct _FillForUpdate{F,N,T}
     f::F
 end
-_FillForUpdate(f::F, ::Val{N}) where {F,N} = _FillForUpdate{F,N}(f)
+_FillForUpdate(f::F, ::Val{N}, ::Type{T}) where {F,N,T} = _FillForUpdate{F,N,T}(f)
 # The first `N` operands as `Int` dimensions, by constant field index: a
 # closure indexing the mixed operand tuple at run time boxes each read. A
 # dimension computed by the update (`zeros(length(x) + 1)`) is checked here: as
@@ -927,10 +928,10 @@ _FillForUpdate(f::F, ::Val{N}) where {F,N} = _FillForUpdate{F,N}(f)
 @inline _fill_update_dim(d::Integer) = Int(d)
 @generated _fill_update_dims(::Val{N}, args::Tuple) where {N} =
     Expr(:tuple, (:(_fill_update_dim(getfield(args, $i))) for i in 1:N)...)
-@inline (op::_FillForUpdate{F,N})(args::Vararg{Any,M}) where {F,N,M} =
-    op.f(Float64, _fill_update_dims(Val(N), args)...)
-_fill_constructor_value(::_FillForUpdate{typeof(zeros)}) = 0.0
-_fill_constructor_value(::_FillForUpdate{typeof(ones)}) = 1.0
+@inline (op::_FillForUpdate{F,N,T})(args::Vararg{Any,M}) where {F,N,T,M} =
+    op.f(T, _fill_update_dims(Val(N), args)...)
+_fill_constructor_value(::_FillForUpdate{typeof(zeros),N,T}) where {N,T} = zero(T)
+_fill_constructor_value(::_FillForUpdate{typeof(ones),N,T}) where {N,T} = one(T)
 
 # The array of a comprehension (`_decompose_comprehension`), given its size and
 # then every array and number its loops read: as for `_CopyForUpdate`, those
@@ -1715,9 +1716,10 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         ((args, types) = _fill_dimensions(ctx, args, types))
     made = _decompose_body_array(ctx, f, args, types, T)
     made === nothing || return made
-    if (f === Base.zeros || f === Base.ones) && !isempty(types) &&
-       all(t -> t isa Type && t <: Integer, types)
-        return (_emit_step!(ctx, _FillConstructorStep(f), T, args...), T)
+    if f === Base.zeros || f === Base.ones
+        sizes = _fill_sizes(args, types, T)
+        sizes === nothing ||
+            return (_emit_step!(ctx, _FillConstructorStep(f, eltype(T)), T, first(sizes)...), T)
     end
     if f === Base.:* || f === _native_mul
         length(types) == 2 &&
@@ -1759,6 +1761,17 @@ function _fill_dimensions(ctx::_FusedDecomposition, args, types)
     dims, _ = _traced_value!(ctx, (last(args), D))
     (Any[args[1:end-1]..., (Expr(:call, GlobalRef(Core, :getfield), dims, i) for i in 1:fieldcount(D))...],
      Any[types[1:end-1]..., fieldtypes(D)...])
+end
+
+# The operands of `zeros` or `ones` that are sizes, and their types, for a call that
+# gives an array of numbers of type `T`: all of them, or all but a leading element
+# type, as in `zeros(eltype(x), n)`. `nothing` for any other call.
+function _fill_sizes(args, types, T)
+    T isa DataType && T <: Array && eltype(T) <: _NativeBroadcastNumber && !isempty(types) ||
+        return nothing
+    first(types) === Type{eltype(T)} && ((args, types) = (args[2:end], types[2:end]))
+    !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
+        T === Array{eltype(T),length(types)} ? (args, types) : nothing
 end
 
 # The result type of `f(A; dims)` for an argument of type `A`, through a
@@ -1948,7 +1961,8 @@ end
 # each of its arguments is a bits value or such a constant
 # (`_update_calls_typed`), which the call can neither keep nor write.
 # A `while` loop stays the loop it is: its condition is read anew before each
-# pass, as in the helper.
+# pass, as in the helper. `end` and `begin` in an index of a named array or field
+# are the `lastindex` and `firstindex` Julia lowers them to.
 #
 # A generator's `sum` over a data-length range, `sum(term for i in 1:k [if
 # condition] [; init])`, is the loop the native body spells it as
@@ -2039,6 +2053,11 @@ function _traced_update_expr(ex, mod, bindings, target,
         object = lower(ex.args[1])
         object === nothing && return nothing
         return Expr(:., object, ex.args[2])
+    elseif ex.head === :ref && any(_kernel_ref_has_endpoint, ex.args[2:end])
+        # An array that is itself computed would be evaluated twice.
+        array = first(ex.args)
+        _update_field_root(array) isa Symbol || return nothing
+        return lower(Expr(:ref, array, _kernel_ref_indices(array, ex.args[2:end])...))
     elseif ex.head === :macrocall && length(ex.args) == 3 &&
            _update_inbounds_macro(mod, ex.args[1])
         body = lower(ex.args[3])
@@ -2278,7 +2297,7 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
                 Any[T, (ctx.argtypes[n] for n in others)..., (g[2] for g in guards)...], Any[])
     end
     (init === zeros || init === ones) && !isempty(call_args) || return nothing
-    dims = call_args
+    dims, E = call_args, Float64
     element = first(dims)
     # A leading element type is a global (`Float64`, `Base.Float64`); a field
     # read of an argument (`zeros(D.n)`) is a dimension.
@@ -2286,7 +2305,9 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
        Meta.isexpr(element, :., 2) && !_symbol_haskey(bindings, _update_field_root(element)) ||
        element isa Symbol && !haskey(bindings, element)
         element = _update_callee(ctx.mod, element, bindings)
-        element !== nothing && first(element) === Float64 || return nothing
+        element === nothing && return nothing
+        E = first(element)
+        E isa Type && isconcretetype(E) && E <: _NativeBroadcastNumber || return nothing
         dims = dims[2:end]
     end
     isempty(dims) && return nothing
@@ -2311,10 +2332,10 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
             push!(argtypes, Int)
         end
     end
-    T = Array{Float64,length(dims)}
+    T = Array{E,length(dims)}
     _static_type(f, types...) === T || return nothing
     guards = _update_guards(ctx, T)
-    (_FillForUpdate(init, Val(length(dims))), T,
+    (_FillForUpdate(init, Val(length(dims)), E), T,
      Any[operands..., (ctx.argmap[n] for n in names)..., (g[1] for g in guards)...],
      Any[argtypes..., (ctx.argtypes[n] for n in names)..., (g[2] for g in guards)...], sizes)
 end
@@ -3110,8 +3131,13 @@ function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     all(_gather_index_type, itypes) || return nothing
     if any(t -> t <: Integer, itypes)
         # A slice drops its scalar axes. An all-scalar read may return a
-        # mutable element of the input, which cannot seed a destination.
-        all(t -> t <: Integer, itypes) && return nothing
+        # mutable element of the input, which cannot seed a destination. A body,
+        # which follows whose storage a value is (`_body_reached`), reads such an
+        # array in place, as in `2 .* rows[k]`.
+        if all(t -> t <: Integer, itypes)
+            ctx.guards !== nothing && T isa DataType && isconcretetype(T) && T <: Array || return nothing
+            return (Expr(:call, GlobalRef(Base, :getindex), dx[1], idxs...), T)
+        end
         dx[2] <: StridedArray && T <: Array || return nothing
     end
     # A dedicated gather step whose arguments are the array and the index
@@ -5370,6 +5396,9 @@ struct _DropDims{D} end
     end
 end
 
+# A `reshape` of bits shares the vector of chunks.
+@inline _same_array_start(A::BitArray, B::BitArray) = A.chunks === B.chunks
+
 # A dense reshape has its own Array header on Julia 1.11+. Cache that header
 # only over an array in the producer's own slot. In particular a HAVE array,
 # and a view that merely borrows it, never become a preparation's destination.
@@ -5532,13 +5561,13 @@ end
 # A BLAS product reads a flattened matrix by its address too.
 @inline _vector_reader(x::Matrix) = Base.ReshapedArray(x, (length(x),), ())
 
-# `permutedims(x)` of a vector gives the vector itself as one row, so it is the
-# `reshape` that Base makes of it. Any other call stays as it is.
+# `permutedims(x)` of a vector, also of bits, gives the vector itself as one row, so
+# it is the `reshape` that Base makes of it. Any other call stays as it is.
 function _nonalloc_row_reshape(prog, call, owners, types)
     Meta.isexpr(call, :call, 2) && call.args[2] isa Symbol &&
         _nonalloc_callee(first(call.args), prog.ops) === permutedims || return call
     A = _nonalloc_array_type(prog, call.args[2], owners, types)
-    A isa DataType && A <: Vector || return call
+    A isa DataType && A <: Union{Vector,BitVector} || return call
     Expr(:call, GlobalRef(Base, :reshape), call.args[2], 1, Colon())
 end
 
@@ -5565,7 +5594,7 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     owner = get(owners, parent, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
     A = _nonalloc_array_type(prog, parent, owners, types)
-    A isa DataType && A <: Array && isconcretetype(A) || return call
+    A isa DataType && A <: Union{Array,BitArray} && isconcretetype(A) || return call
     matrix = f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
         (_sweep_broadcasted(reader) ?
             _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) :
@@ -5587,8 +5616,10 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     end
     slot isa Base.RefValue || return call
     f === dropdims && !(1 <= axis <= ndims(A)) && return call
-    R = f === dropdims ? Array{eltype(A),ndims(A) - 1} : _static_type(f, A, shape_types...)
-    R isa DataType && isconcretetype(R) && R <: Array && ndims(R) != ndims(A) || return call
+    R = f !== dropdims ? _static_type(f, A, shape_types...) :
+        A <: BitArray ? BitArray{ndims(A)-1} : Array{eltype(A),ndims(A) - 1}
+    R isa DataType && isconcretetype(R) && R <: Union{Array,BitArray} && ndims(R) != ndims(A) ||
+        return call
     entry = Tuple{A,NTuple{ndims(A),Int},Tuple{shape_types...},R}
     op = f === dropdims ? _DropDims{axis}() : f
     j = _step!(prog, op, Ref{Union{Nothing,entry}}(nothing))

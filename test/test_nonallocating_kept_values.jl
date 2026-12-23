@@ -178,6 +178,23 @@ end
     out = stack(lists)
 end
 
+# Entries that index from the end, whole rows of a list and computed ones.
+@kernel kv_reversed(rows::Vector{Vector{Float64}}) = begin
+    whole = stack(rows[end + 1 - k] for k in eachindex(rows))
+    moved = stack(2 .* rows[end + 1 - k] .- rows[begin][end] for k in eachindex(rows))
+end
+
+@testset "an entry indexes from the end" begin
+    rows = [KV_POINTS[:, k, 1] for k in axes(KV_POINTS, 2)]
+    want = (:whole, :moved)
+    plain, kept = prepare(kv_reversed; want), prepare_nonallocating(kv_reversed; want)
+    for scale in (1.0, -3.0), now in (rows, reverse(rows), rows[1:1], rows)
+        given = scale .* now
+        @test kv_flat(kept(given)) == kv_flat(plain(given))
+        @test kv_bytes(kept, given) == 0
+    end
+end
+
 @testset "a kept value is never read after it was overwritten" begin
     q, b = KV_POINTS[:, 1, 1], KV_ANCHORS[:, 1]
     # The derivative of the last call as an input of the next.

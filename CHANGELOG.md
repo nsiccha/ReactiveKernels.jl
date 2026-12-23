@@ -51,8 +51,17 @@ are recorded in the git history only.
   of changing size and `vcat` still allocate.
 - `permutedims(x)` of a computed vector takes the same step as
   `reshape(x, 1, length(x))`: its row reads the vector's own storage, and a warm call
-  allocates nothing. Before, it allocated the header of the row, 48 bytes, in every
-  call.
+  allocates nothing, also for a vector of bits such as `x .> 0`. Before, it allocated
+  the header of the row in every call.
+- `zeros(T, n)` and `ones(T, n)` with an element type, as in
+  `ones(eltype(x), length(x))`, keep their array as `zeros(n)` does. Before, a
+  program for `Float32` or for integers allocated it in every call. So the array
+  now belongs to the program: copy it before passing it back in, like any result.
+- An index in a loop or in an entry of a comprehension may use `end` and `begin` to
+  read an array of a list, as in `stack(rows[end + 1 - k] for k in eachindex(rows))`,
+  or to store, as in `x[end] = 0`. Before, either one made the whole block allocate.
+- A loop reads an array of a list in place inside a larger expression, as in
+  `x .+ rows[k]` or `A * rows[k]`. Before, that expression allocated its result.
 
 ## 0.2.273
 

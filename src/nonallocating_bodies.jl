@@ -335,7 +335,8 @@ function _body_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, lhs, rhs
     Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 || return false
     array = _symbol_get(scope, lhs.args[1], nothing)
     array isa Symbol || return false
-    push!(out, Expr(head, Expr(:ref, array, (_body_value(b, i, scope) for i in lhs.args[2:end])...),
+    indices = _kernel_ref_indices(lhs.args[1], lhs.args[2:end])
+    push!(out, Expr(head, Expr(:ref, array, (_body_value(b, i, scope) for i in indices)...),
                     _body_value(b, rhs, scope)))
     true
 end
@@ -1092,10 +1093,10 @@ function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
        which(copy, Tuple{T}) === which(copy, Tuple{Array})
         op, dims = _CopyForUpdate(), args
     elseif f === Base.zeros || f === Base.ones
-        !isempty(types) && first(types) === Type{Float64} && ((args, types) = (args[2:end], types[2:end]))
-        !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
-            T === Array{Float64,length(types)} || return nothing
-        op, dims = _FillForUpdate(f, Val(length(types))), args
+        sizes = _fill_sizes(args, types, T)
+        sizes === nothing && return nothing
+        dims, types = sizes
+        op = _FillForUpdate(f, Val(length(types)), eltype(T))
     else
         return nothing
     end

@@ -162,6 +162,19 @@ end
     s = 2.0 .* q
     row = permutedims(s)
 end
+# Integers and bits, in a helper: the row of a `BitVector` shares its bits.
+@traceable function turned_weights(q, limit)
+    place = eachindex(q)
+    valid = place .<= limit
+    row = permutedims(valid)
+    low = div.(place .* 2, 3)
+    inside = ifelse.((place .> permutedims(low)) .& row, 1.0, 0.0)
+    ifelse.(row, inside .* q, -1.0)
+end
+@kernel turned_bits(q::Vector{Float64}, limit::Int) = begin
+    w = turned_weights(q, limit)
+    total = sum(w) + sum(abs2, w)
+end
 # The caller's own array.
 @kernel turned_input(q::Vector{Float64}, z::Matrix{Float64}) = begin
     row = permutedims(q)
@@ -331,6 +344,12 @@ end
         @test kept(v)::Matrix{Float64} == plain(v)
         @test bytes(kept, v) == 0
         @test !Base.mightalias(kept(v), v)
+    end
+    plain, kept = prepare(turned_bits; want = :total), prepare_nonallocating(turned_bits; want = :total)
+    # 70 entries need two words of bits.
+    for v in (q, collect(1.0:70.0), q), limit in (2, 0, 60)
+        @test kept(v, limit) ≈ plain(v, limit)
+        @test bytes(kept, v, limit) == 0
     end
     # The row of an input is the caller's array: read, and never written.
     given = copy(q)

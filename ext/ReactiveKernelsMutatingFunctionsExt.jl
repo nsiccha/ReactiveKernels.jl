@@ -959,8 +959,8 @@ end
 # The fresh `zeros`/`ones` array of a fill-and-store update
 # (`ReactiveKernels._FillForUpdate`): refilled in place when the dimensions
 # match and no operand the stores read aliases it.
-@inline function MutatingFunctions.apply!!(cache::Array{Float64,N},
-        op::ReactiveKernels._FillForUpdate{F,N}, args::Vararg{Any,M}) where {F,N,M}
+@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._FillForUpdate{F,N,T}, args::Vararg{Any,M}) where {F,N,T,M}
     dims = ReactiveKernels._fill_update_dims(Val(N), args)
     size(cache) == dims && !ReactiveKernels._replicated_aliases(cache, args) ||
         return op(args...)
@@ -1468,8 +1468,8 @@ end
 end
 
 @inline function MutatingFunctions.apply!!(
-        cache::Array{Float64,N}, op::ReactiveKernels._FillConstructorStep,
-        dims::Vararg{Integer,N}) where {N}
+        cache::Array{T,N}, op::ReactiveKernels._FillConstructorStep{F,T},
+        dims::Vararg{Integer,N}) where {F,T,N}
     size(cache) == dims || return op(dims...)
     fill!(cache, ReactiveKernels._fill_constructor_value(op))
     cache
