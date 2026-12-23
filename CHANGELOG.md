@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.267
+
+- `flatppl_source` translates a plate whose cell forms a matrix and factors it,
+  as in `K = exp.(reshape(D[p, :], m, m) ./ (-len))` followed by
+  `rk_try_cholesky_lower(K)` and `rk_try_triangular_solve(L, Y[p, :])`. The flag
+  is one per cell. A cell can also combine a shared matrix with a number of its
+  own, use a matrix row as a vector and form a vector or matrix from its
+  numbers. All cells need matrices of one size, taken from an array, a literal
+  or an integer that the cells share. Before, the call stopped with
+  `reshape requires a real or integer vector` or `operation on selected rows`.
+- A cell that returns a shared vector times its own number, as in
+  `plate(a) do s; x .* s; end`, gives one vector per cell. If `x` had as many
+  entries as there were cells, the text multiplied the two vectors entry by
+  entry and so gave wrong values. Generate such a source again.
+- A helper that takes only numbers and returns a matrix, as in
+  `(L, ok) = pair_factor(r, s)`, translates. Within a tuple the matrix kept the
+  helper's own argument names, which FlatPPL refused as unresolvable.
+
 ## 0.2.266
 
 - A generated JAX module's `PreparedData` can be read for the first time inside

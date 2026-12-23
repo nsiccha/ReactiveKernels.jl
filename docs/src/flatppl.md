@@ -112,6 +112,7 @@ print(pairs_src)
 `hcat(ones(n), x)` puts vectors and matrices side by side, and `vec(A)`
 reads any matrix in column order. [Factorizations that report failure](dense-linear-algebra.md)
 translate, but `rk_cholesky_lower` does not, because it throws.
+A plate can [form a matrix in each cell](flatppl-cells.md#Form-a-matrix-in-each-cell).
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `_flatppl_function_call`.
