@@ -129,22 +129,22 @@ operand.
 Integer `<<`, `>>` and `>>>` of `Int64`, `Int32`, `UInt64` or `UInt32` keep
 Julia's semantics: a count at or beyond the width shifts every bit out (`<<`
 and `>>>` give zero, `>>` the sign, which is zero for an unsigned integer),
-and a negative count shifts the other way; `>>>` shifts in zeros whatever the
-sign. `count_ones`, `count_zeros`, `trailing_ones` and `trailing_zeros` of
-these types count over the bits of the type, as in Julia. Integer `div` and
+and a negative count shifts the other way; `>>>` always shifts in zeros.
+`count_ones`, `count_zeros`, `trailing_ones` and `trailing_zeros` count over
+the bits of these types. Integer `div` and
 `rem` (also `a % b`) truncate toward zero; a zero
 divisor, or for `div` the signed minimum divided by `-1`, is Julia's
 `DivideError`, a math domain error, and `rem` of the minimum by `-1` is 0.
-`div`, `rem`, `min` and `max` of a signed and an unsigned integer follow
-rules of their own in Julia and raise `CppEmissionError`; convert the operands
+`div`, `rem`, `min` and `max` of a signed and an unsigned integer
+raise `CppEmissionError`; convert the operands
 to one type first. Checked conversions such as `UInt64(a)` or `Int64(u)` are
 an `InexactError` when the value does not fit, while `x % T` (`rem(x, T)`),
-`unsigned(x)` and `signed(x)` convert modulo the width of `T`, as in Julia.
+`unsigned(x)` and `signed(x)` convert modulo the width of `T`.
 `isodd` and `iseven` take integer or Boolean operands.
 `&`, `|` and `xor` of two `Bool`s give a `bool`, as Julia's `Bool`, where
 C++ would promote them to `int` (0.1.549 and later), so masks such as
 `(a .> 0.5) .& (b .> 0.5)` are stored as `Bool` vectors in both runtimes;
-both operands are evaluated, as in Julia.
+both operands are evaluated.
 `oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
 checked integer conversion; like `zero(x)`, it reads only the type of `x`.
 
