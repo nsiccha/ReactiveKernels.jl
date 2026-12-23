@@ -77,7 +77,7 @@ kept(staying, :q)
 
 ## On a GPU, or on a backend you name
 
-Load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. To choose the backend yourself, name it first: `launch!(CPU(), many, failures, results, inputs)` runs the items on Julia's threads, with ordinary arrays. That is the kernel a GPU runs, so it is a test of one on a machine without a GPU.
+Load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. To choose the backend yourself, name it first: `launch!(CPU(), many, failures, results, inputs)` runs the items on the threads of the CPU, with ordinary arrays. That is the kernel a GPU runs, so it is a test of one on a machine without a GPU.
 
 If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
 

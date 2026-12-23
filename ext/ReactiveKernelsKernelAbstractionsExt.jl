@@ -20,9 +20,13 @@ Adapt.adapt_structure(to, b::Both) = Both(b.kept, Adapt.adapt(to, b.array))
     slot = @index(Global, Linear)
     @inbounds numbers[slot] = run(f, callees, buffers, shadows, slot, slots, results, inputs, taken)
 end
-# On the CPU a callee may throw where an earlier failure left it without entries.
+# Before version 0.10 a kernel on `CPU()` runs as ordinary code, in which a callee may
+# throw where an earlier failure left it without entries. Every other backend
+# compiles it as for a GPU, and so does `CPU()` since then: nothing is caught there.
 _runner(backend) = run_slot!
-_runner(::CPU) = ProceduresDevice.run_slot_caught!
+@static if pkgversion(KernelAbstractions) < v"0.10"
+    _runner(::CPU) = ProceduresDevice.run_slot_caught!
+end
 
 ProceduresDevice.launch!(m::DeviceMethod, numbers::AbstractArray{Int}, results::Tuple, inputs::Tuple) =
     launch!(get_backend(numbers), m, numbers, results, inputs)

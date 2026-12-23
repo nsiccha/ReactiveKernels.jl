@@ -510,7 +510,7 @@ returns when the device has finished.
     launch!(backend, method, numbers, results, inputs)
 
 The same on a backend of KernelAbstractions that you name, such as `CPU()`,
-which runs the slots on the threads of Julia. The arrays have to belong to it.
+which runs the slots on the threads of the CPU. The arrays have to belong to it.
 Ordinary arrays without a backend run one slot after another. The backend also
 comes first for a [`DeviceCut`](@ref).
 """
