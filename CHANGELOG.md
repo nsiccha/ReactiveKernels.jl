@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.276
+
+- The device form (`prepare_device`) takes a kernel that divides an array by an
+  exponential, such as `(y .- mu) ./ exp(log_sigma)`. It stopped with a
+  `MethodError` about `_place(::Type{Union{}}, …)` before.
+- New optional package `packages/ReactiveKernelsDerivatives`, with its own
+  changelog: `gradient_kernel` writes the gradient of a kernel without loops as
+  another ordinary kernel. ReactiveKernels itself does not depend on it.
+
 ## 0.2.275
 
 - `jax_source`: `floor`, `ceil`, `round` and `trunc` to an integer type raise
