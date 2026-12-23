@@ -148,6 +148,37 @@ end
     end
 end
 
+# A scale per group: one exponential per group, not one per observation.
+@kernel group_scale(y::Vector{Float64}, g::Vector{Int}, u::Vector{Float64}) = begin
+    sigma = exp.(u)
+    s = sigma[g]
+    cells = plate(y, s) do yi, si
+        -abs(yi) * si
+    end
+    total = sum(cells)
+    return total
+end
+function plain_group_scale(y, g, u)
+    sigma = exp.(u)
+    total = 0.0
+    @inbounds @simd for i in eachindex(y, g)
+        total += -abs(y[i]) * sigma[g[i]]
+    end
+    total
+end
+@testset "a scale per group, $groups groups" for groups in (3, 50, 2000)
+    y, u = [sin(3i) for i in 1:1000], [cos(i) / 2 for i in 1:groups]
+    g = [mod1(7i, groups) for i in 1:1000]
+    for k in (prepare(group_scale), prepare_nonallocating(group_scale, y, g, u))
+        @test k(y, g, u) ≈ plain_group_scale(y, g, u) rtol = 1e-12
+        @test least_ratio(k, plain_group_scale, y, g, u) < LIMIT
+        @test_throws BoundsError k(y, fill(groups + 1, 1000), u)
+    end
+    k = prepare_nonallocating(group_scale, y, g, u)
+    k(y, g, u)
+    @test (@allocated k(y, g, u)) <= 16
+end
+
 @testset "a plate over matrices against a plain loop, $m rows" for (m, n) in ((100, 20), (4, 500))
     A, B = [sin(i * j) for i in 1:m, j in 1:n], [cos(i + j) for i in 1:m, j in 1:n]
     for k in (prepare(plate_matrices), prepare_nonallocating(plate_matrices, A, B))

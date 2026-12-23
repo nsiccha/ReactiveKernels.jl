@@ -12555,7 +12555,8 @@ function _plate_lane_source(kernel::PreparedKernel, p::Plan)
     ast, constants, callables, recipes = _sharing_cell_plans() do
         _lower_with_ops(p; plate_programs = true, plate_lanes = nothing)
     end
-    _simplify() && (ast = _stable_rewrites(ast, recipes; vectorize_cells = true))
+    _simplify() && (ast = _store_gathered_cells(
+        _stable_rewrites(ast, recipes; vectorize_cells = true)))
     ast = _extract_plate_programs(ast)
     callables = _native_table(ast, callables)
     isequal(constants, kernel.constants) && isequal(callables, kernel.callables) ||
@@ -13741,7 +13742,8 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # The stable rewrites (`stable_rewrites.jl`) read the body while its plate
     # loops are still inline, so a cell's term can read the value a
     # transformation outside the plate was computed from.
-    _simplify() && (native_ast = _stable_rewrites(native_ast, recipes; vectorize_cells = true))
+    _simplify() && (native_ast = _store_gathered_cells(
+        _stable_rewrites(native_ast, recipes; vectorize_cells = true)))
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)

@@ -1161,8 +1161,8 @@ end
     ast = Expr(:->, Expr(:tuple, :x, :ax),
                Expr(:block, :(t = 0.0), :(b = 0.0), cells(carried), :t))
     @test !occursin("_rk_log_of", string(RK._stable_rewrites(ast, ())))
-    # A loop that is not a plate has no prelude: nothing is hoisted out of it,
-    # literal operands included.
+    # Out of a loop that is not a plate, only the two factors of a division by
+    # an exponential are taken; every other call stays where it is.
     ast = :((y, n) -> begin
         t = 0.0
         for k in 1:n
@@ -1171,7 +1171,9 @@ end
         t
     end)
     rewritten = RK._stable_rewrites(ast, ())
-    @test !occursin("#stable_scale#", string(rewritten))
+    @test count("#stable_scale#", string(rewritten)) == 2
+    @test count("_rk_half_scale", string(rewritten)) == 1
+    @test occursin("student_log1p(3.0, exp(1.5))", string(rewritten))
     @test Base.invokelatest(eval(rewritten), 1.0, 3) ≈ 3 * (exp(-2.0) + student_log1p(3.0, exp(1.5)))
 end
 

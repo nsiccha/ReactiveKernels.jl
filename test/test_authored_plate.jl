@@ -427,14 +427,27 @@ end
 # dimensional loop from runtime type evidence while retaining a checked
 # fallback"), its types select at run time between a loop without the checks
 # and the checked loop: one loop in each arm of that guard, and no other.
+#
+# A summed plate also has one loop for arguments that all have its axes, read
+# at the cell's own index, and one that broadcasts them (`_plate_spans_axis`).
 function _authored_plate_one_loop_per_variant(ast)
     guards = _authored_plate_type_guards(ast)
-    isempty(guards) && return _authored_plate_head_count(ast, :for) == 1
+    isempty(guards) && return _authored_plate_loops(ast) == 1
     length(guards) == 1 || return false
     _, fast, checked = only(guards).args
-    _authored_plate_head_count(fast, :for) == 1 &&
-        _authored_plate_head_count(checked, :for) == 1 &&
-        _authored_plate_head_count(ast, :for) == 2
+    _authored_plate_loops(fast) == 1 && _authored_plate_loops(checked) == 1 &&
+        _authored_plate_loops(ast) == 2
+end
+# The loops of `node`, counting the two of such a choice as one.
+function _authored_plate_loops(node)
+    node isa ReactiveKernels._PlateProgram && return _authored_plate_loops(node.ast)
+    node isa Expr || return 0
+    if node.head === :if && length(node.args) == 3 &&
+            occursin("_plate_spans_axis", string(node.args[1]))
+        loops = _authored_plate_loops.(node.args[2:3])
+        return loops == [1, 1] ? 1 : sum(loops)
+    end
+    (node.head === :for) + sum(_authored_plate_loops, node.args; init = 0)
 end
 
 @testset "authored plate block: implicit multi-statement result" begin
@@ -1775,8 +1788,14 @@ _lowered_body(kernel) = [replace(line, r"#\d+" => "#", r"#op\d+" => "#op",
     @test_throws MethodError typed(1:4, 0.5)
     @test _lowered_body(prepare(_emitted_once_untyped; bound = (; xs = collect(1.0:4.0)))) ==
           _lowered_body(typed)[2:end]
-    # A live untyped domain keeps its runtime guard.
-    @test !_unguarded(prepare(_emitted_once_untyped))
+    # Every cell reads the one argument the plate runs over, so a live untyped
+    # domain needs no guard either, whatever it turns out to be.
+    untyped = prepare(_emitted_once_untyped)
+    @test _unguarded(untyped)
+    for xs in (1:4, collect(1.0:4.0), (1.0, 2.0, 3.0, 4.0), [1.0 3.0; 2.0 4.0])
+        @test untyped(xs, 0.5) == typed(collect(Float64, vec(collect(xs))), 0.5)
+    end
+    @test untyped(2.0, 0.5) == typed([2.0], 0.5)
 
     # A bound scalar operand is a plate invariant. What the cells compute from
     # it alone is computed once, at binding.

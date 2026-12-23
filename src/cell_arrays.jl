@@ -396,6 +396,125 @@ end
     _native_broadcast_materialize(_cell_array_materialize(bc))
 end
 @inline _cell_array_broadcast(x) = _native_broadcast_materialize(x)
+
+# Whether reading an entry of a composed value costs more than reading it from
+# storage: its broadcast calls something other than this arithmetic.
+const _CellCheap = Union{typeof(+),typeof(-),typeof(*),typeof(/),typeof(\),typeof(inv),
+    typeof(_native_mul),typeof(muladd),typeof(abs),typeof(abs2),typeof(min),typeof(max),
+    typeof(sign),typeof(sqrt),typeof(identity),typeof(float),typeof(ifelse),
+    typeof(Base.literal_pow),typeof(==),typeof(!=),typeof(<),typeof(<=),typeof(>),typeof(>=),
+    typeof(!),typeof(&),typeof(|),Type}
+function _cell_costly(@nospecialize(T))
+    T isa DataType || return false
+    T <: Base.Broadcast.Broadcasted &&
+        return !(T.parameters[3] <: _CellCheap) || _cell_costly(T.parameters[4])
+    T <: _CellBroadcast && return _cell_costly(T.parameters[3])
+    T <: Union{_CellHcat,_CellGather} && return _cell_costly(T.parameters[2])
+    T <: Tuple && return any(_cell_costly, T.parameters)
+    false
+end
+# Decided from the type alone, so the branch it selects folds at compile time.
+@generated _cell_recomputes(a) = _cell_costly(a)
+
+# A composed value that is only gathered, `sigma[group]` of
+# `sigma = exp.(log_sigma)`: its rows would each compute the entry they read,
+# one exponential per observation instead of one per group. A costly one is
+# stored, as Julia stores `sigma`: every entry, or with fewer positions than
+# entries only those the gathers read. The gathers check their positions.
+@inline function _cell_array_gathered_source(bc, indices...)
+    a = _cell_array_broadcast(bc)
+    a isa _CellBroadcast && _cell_recomputes(a) && indices isa Tuple{Vararg{Vector{Int}}} ||
+        return a
+    _cell_array_fill_gathered!(similar(Array{eltype(a)}, axes(a)), a.broadcast, indices...)
+end
+function _cell_array_fill_gathered!(stored::Vector, bc, indices::Vararg{Vector{Int},N}) where {N}
+    if sum(length, indices) >= length(stored)
+        copyto!(stored, bc)
+    else
+        for positions in indices, i in positions
+            checkbounds(Bool, stored, i) && (@inbounds stored[i] = bc[i])
+        end
+    end
+    stored
+end
+
+# The index vectors of the gathers in `statements` when they are the only
+# readers of the value statement `i` makes under `names`, and each is known
+# there; otherwise `nothing`. `assigned` counts each name's assignments.
+function _cell_array_gather_indices(statements, i, names, aliases, assigned)
+    indices = Symbol[]
+    for (k, other) in enumerate(statements)
+        (k == i || k in aliases) && continue
+        rhs = _assignment_symbol(other) === nothing ? nothing : other.args[2]
+        if Meta.isexpr(rhs, :call, 3) &&
+                _cell_array_function(rhs.args[1]) === _cell_array_gather &&
+                rhs.args[2] isa Symbol && _symbol_in(rhs.args[2], names)
+            index = rhs.args[3]
+            index isa Symbol && !_symbol_in(index, names) || return nothing
+            count = get(assigned, index, 0)
+            count == 0 || count == 1 && _any_of(s -> _assignment_symbol(s) === index,
+                                                @view statements[1:i-1]) || return nothing
+            _symbol_in(index, indices) || push!(indices, index)
+        elseif _nonalloc_entry_reads(other, names) > 0
+            return nothing
+        end
+    end
+    isempty(indices) ? nothing : indices
+end
+
+# `names` grown by the plain aliases (`b = a`) of the value statement `i`
+# makes, and the statements that make them.
+function _cell_array_statement_aliases!(names::Set{Symbol}, statements, i, assigned)
+    aliases = Set{Int}()
+    grew = true
+    while grew
+        grew = false
+        for (k, other) in enumerate(statements)
+            (k in aliases || k == i) && continue
+            alias = _assignment_symbol(other)
+            alias === nothing && continue
+            _symbol_in(other.args[2], names) || continue
+            _nonalloc_plate_marker(alias) && continue
+            get(assigned, alias, 0) == 1 || continue
+            push!(aliases, k); push!(names, alias); grew = true
+        end
+    end
+    aliases
+end
+function _cell_array_assignments(statements)
+    assigned = Dict{Symbol,Int}()
+    for stmt in statements
+        name = _assignment_symbol(stmt)
+        name === nothing || (assigned[name] = get(assigned, name, 0) + 1)
+    end
+    assigned
+end
+
+# Store the costly composed values of a program that are only gathered
+# (`_cell_array_gathered_source`). After the stable rewrites, which can take a
+# reader away: `log(sigma[g])` reads `log_sigma[g]`.
+function _store_gathered_cells(ast::Expr)
+    Meta.isexpr(ast, :function, 2) && Meta.isexpr(ast.args[2], :block) || return ast
+    statements = ast.args[2].args
+    assigned = _cell_array_assignments(statements)
+    stored = nothing
+    for (i, stmt) in enumerate(statements)
+        name = _assignment_symbol(stmt)
+        name === nothing && continue
+        rhs = stmt.args[2]
+        assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
+            rhs.args[1] == _cell_array_ref(:_cell_array_broadcast) || continue
+        names = Set([name::Symbol])
+        aliases = _cell_array_statement_aliases!(names, statements, i, assigned)
+        indices = _cell_array_gather_indices(statements, i, names, aliases, assigned)
+        indices === nothing && continue
+        stored === nothing && (stored = copy(statements))
+        stored[i] = Expr(:(=), name, Expr(:call, _cell_array_ref(:_cell_array_gathered_source),
+                                          rhs.args[2], indices...))
+    end
+    stored === nothing ? ast :
+        Expr(:function, ast.args[1], Expr(:block, stored...))
+end
 # A composed broadcast that is an operand of another joins it as its own
 # broadcast: the result is one fused dotted call over stored operands, whose
 # entry read is Base's. Kept as a recipe of its own, the operand's entry read
@@ -908,7 +1027,11 @@ function _cell_array_body_reads(body, sources, repeated, aliases, recipes, autho
             lhs = ex.args[1]
             # `sources` holds a name's last assignment; a name assigned
             # more than once (a plate's running total) is read here.
-            rhs = _symbol_in(lhs, repeated) ? ex.args[2] : get(sources, lhs, ex.args[2])
+            # Its statement may hold a recipe's source inlined in place, as each
+            # of a plate's two loop copies does: that source is what it reads.
+            rhs = !_symbol_in(lhs, repeated) ? get(sources, lhs, ex.args[2]) :
+                Meta.isexpr(ex.args[2], :let) ? _cell_array_expand_call(ex.args[2], recipes) :
+                ex.args[2]
             valid[] = _cell_array_reads(rhs, aliases; alias=_symbol_in(lhs, aliases),
                 internal=rhs === ex.args[2], authored_checks)
         elseif ex.head === :local && length(ex.args) == 1 &&

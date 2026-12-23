@@ -303,7 +303,7 @@ end
         # Two halves lose digits where only the small `c` makes an ordinary number.
         @test all(filter(s -> abs(c) >= 1 || !(720 < s < Inf), scales)) do s
             q = [size / 3, s]
-            setprecision(() -> all(splat(near), zip(k(q, y, constants...).kept, exact(q, y, c))), 2000)
+            setprecision(() -> all(splat(near), zip(last(k(q, y, constants...)), exact(q, y, c))), 2000)
         end
     end
     # The reverse of both loops.

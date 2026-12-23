@@ -971,8 +971,13 @@ _StepProgram(ops, caches, cache_apply) =
 # call, as in the ordinary program. Copying it into an owned vector instead
 # cost a gather per call and a scatter in the reverse pass, and left the seeds
 # models' non-allocating gradients 3-5 % slower than the ordinary ones.
+# The entries of a composed vector that gathers read
+# (`_cell_array_gathered_source`), in a buffer as long as the vector.
+struct _GatheredSourceStep end
+@inline (::_GatheredSourceStep)(bc, indices...) = _cell_array_fill_gathered!(
+    Vector{Base.Broadcast.combine_eltypes(bc.f, bc.args)}(undef, length(bc)), bc, indices...)
 _nonalloc_fresh_step(op) = false
-_nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
+_nonalloc_fresh_step(::Union{_GatheredSourceStep,_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
                              _ConcatenateStep,_FillConstructorStep,
                              _RowReduceStep,_AccumulateStep,_LogSumExpPass,
                              _SweepStep,_CollectStep}) = true
@@ -4729,16 +4734,11 @@ end
 function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,Any},
                                        body::Expr)
     statements = body.args
-    assigned = Dict{Symbol,Int}()
+    assigned = _cell_array_assignments(statements)
     operands = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :call && _rw_is_broadcasted(_cell_array_function(first(ex.args))) &&
             _cell_array_operand_names!(operands, ex)
-    end
-    for stmt in statements
-        name = _assignment_symbol(stmt)
-        name === nothing && continue
-        assigned[name] = get(assigned, name, 0) + 1
     end
     stored = false
     for (i, stmt) in enumerate(statements)
@@ -4759,19 +4759,20 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
             continue
         # The value's names: itself and every plain alias of it.
         names = Set([name::Symbol])
-        aliases = Set{Int}()
-        grew = true
-        while grew
-            grew = false
-            for (k, other) in enumerate(statements)
-                (k in aliases || k == i) && continue
-                alias = _assignment_symbol(other)
-                alias === nothing && continue
-                _symbol_in(other.args[2], names) || continue
-                _nonalloc_plate_marker(alias) && continue
-                get(assigned, alias, 0) == 1 || continue
-                push!(aliases, k); push!(names, alias); grew = true
+        aliases = _cell_array_statement_aliases!(names, statements, i, assigned)
+        # A costly value that is only gathered (`_cell_array_gathered_source`).
+        indices = _cell_costly(T) ?
+            _cell_array_gather_indices(statements, i, names, aliases, assigned) : nothing
+        if indices !== nothing && all(I -> get(types, I, Any) === Vector{Int}, indices)
+            A = Array{eltype(T),1}
+            j = _step!(prog, _GatheredSourceStep(), _nonalloc_slot(A))
+            statements[i] = Expr(:(=), name, _step_call(j,
+                Expr(:call, GlobalRef(@__MODULE__, :_cell_broadcast_recipe), rhs), indices...))
+            stored = true
+            for n in names
+                types[n] = A
             end
+            continue
         end
         if isdisjoint(names, operands) || _cell_broadcast_fits(T.parameters[3])
             for n in names

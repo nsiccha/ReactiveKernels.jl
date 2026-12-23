@@ -1003,6 +1003,15 @@ end
     Base.Broadcast.materialize(instantiated)
 end
 
+# The entries gathers read of a composed vector: the buffer has its length.
+@inline MutatingFunctions.apply!!(cache::Vector, op::ReactiveKernels._GatheredSourceStep,
+        bc::Base.Broadcast.Broadcasted, indices::Vararg{Vector{Int},N}) where {N} =
+    MutatingFunctions.apply_fixed!!(cache, op, bc, indices...)
+@inline MutatingFunctions.apply_fixed!!(cache::Vector, op::ReactiveKernels._GatheredSourceStep,
+        bc::Base.Broadcast.Broadcasted, indices::Vararg{Vector{Int},N}) where {N} =
+    length(cache) == length(bc) ?
+        ReactiveKernels._cell_array_fill_gathered!(cache, bc, indices...) : op(bc, indices...)
+
 const _LA = ReactiveKernels.LinearAlgebra
 
 @inline function MutatingFunctions.apply!!(cache::_LA.LowerTriangular{Float64,Matrix{Float64}},
