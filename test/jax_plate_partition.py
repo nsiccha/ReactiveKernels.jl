@@ -10,7 +10,7 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 sys.path.insert(0, sys.argv[1])
 import partition_case as case
-import partition_passed, partition_prepared, partition_single, partition_single_passed
+import partition_passed, partition_prepared, partition_single, partition_single_passed, partition_slopes
 
 
 def fails(text, f, *args, **kwargs):
@@ -56,6 +56,13 @@ for f in (of_prepared, of_passed):
         # A label's gradient is its own unit's alone, and finite.
         assert np.flatnonzero(grad).tolist() == [k], grad
     fails("no cell has this key", one, level, 15)
+
+# The derivative as an equation of the kernel.
+slopes = partition_slopes.prepare_data(**data)
+for k, label in enumerate(case.unit):
+    value, slope = jax.jit(partition_slopes.kernel)(scale, level, label, **slopes)
+    np.testing.assert_allclose(value, case.values[k], rtol=1e-14)
+    np.testing.assert_allclose(slope, grads[k], rtol=1e-13)
 
 # No array as long as the readings: only the largest label's rows are read.
 many = partition_prepared.prepare_data(row=[1 + i % 4 for i in range(400)], y=[1.0] * 400, unit=case.unit,

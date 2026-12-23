@@ -2,6 +2,7 @@
 # prepared data (`prepare_data` sorts its rows once) or an argument.
 module JAXPlatePartitionTests
 using ReactiveKernels, Test
+using DifferentiationInterface: AutoEnzyme
 include("jax_python.jl")
 
 # Two plates with keys of their own: each unit's level, and its readings.
@@ -27,6 +28,11 @@ const UNITS = (; level = [0.5, 2.0, -1.0, 0.25], row = [2, 1, 2, 3, 2, 1], y = [
 both = plate_partition(readings, (:prior, :fit); by = (; prior = :unit, fit = :reading), index = :label, name = :total)
 alone = plate_partition(readings, :prior; by = :unit, index = :label, name = :total, single = true)
 table = plate_partition(grid, :fit; by = :unit, index = :label, name = :total)
+const SLOPE = ad_value_and_gradient_kernel(both, AutoEnzyme(); active = :level, want = :total)
+@kernel sloped(scale::Float64, level::Vector{Float64}, row::Vector{Int}, y::Vector{Float64},
+               unit::Vector{Int}, reading::Vector{Int}, label::Int) = begin
+    value, slope = SLOPE(scale, level, row, y, unit, reading, label)
+end
 const HAVE = (:scale, :level, :row, :y, :unit, :reading, :label)
 const TYPES = (scale = Float64, label = Int)
 
@@ -45,7 +51,8 @@ pylist(x) = repr(x)
         prepared = jax_source(both; have = HAVE, want = :total, types = TYPES, data = (:row, :y, :unit, :reading)),
         passed = jax_source(both; have = HAVE, want = :total, types = TYPES),
         single = jax_source(alone; have = (:scale, :level, :unit, :label), want = :total, types = TYPES, data = (:unit,)),
-        single_passed = jax_source(alone; have = (:scale, :level, :unit, :label), want = :total, types = TYPES))
+        single_passed = jax_source(alone; have = (:scale, :level, :unit, :label), want = :total, types = TYPES),
+        slopes = jax_source(sloped; have = HAVE, want = (:value, :slope), types = TYPES, data = (:row, :y, :unit, :reading)))
     # The text depends on the program alone, not on how many rows there are.
     @test string(sources.prepared) == string(jax_source(both; have = HAVE, want = :total, types = TYPES,
         data = (; row = [1], y = [1.0], unit = [1], reading = [1])))
