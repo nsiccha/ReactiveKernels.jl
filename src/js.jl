@@ -800,7 +800,10 @@ _js_number_tuple(S, T) = T <: _JsNumber && _js_uniform_tuple(S, T)
 _js_plate_element(T) = _js_runtime_type(T) ||
     (T isa DataType && isconcretetype(T) && T <: Union{Tuple,NamedTuple} &&
      all(_js_plate_element, fieldtypes(T)))
-_js_isanyvector_type(T) = _js_isvector_type(T) || (T isa DataType && T <: Vector && _js_plate_element(eltype(T)))
+_js_isanyvector_type(T) = _js_isvector_type(T) ||
+    (T isa DataType && T <: Vector && (_js_plate_element(eltype(T)) || _js_position(eltype(T))))
+# A position in an array (`js_positions.jl`).
+_js_position(T) = T isa DataType && T <: CartesianIndex && isconcretetype(T)
 _js_isanyvector(v) = _js_isanyvector_type(_js_type(v))
 _js_vector_view(v) = v isa _JsStruct && v.T === view && length(v.fields) == 2
 _js_gather_view(v) = v isa _JsStruct && v.T === _readonly_gather
