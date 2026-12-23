@@ -2908,6 +2908,21 @@ Absent any structural CSE this is the identity.
 canon_id(g::Graph, id::ValueId) =
     haskey(g.aliases, id) ? canon_id(g, g.aliases[id]) : id
 
+# The canonical ids of a recipe's operands (`r.inputs`, `r.outputs`), in order.
+# A recipe holds its operands as a tuple whose type names every operand's type,
+# so `any(v -> …, r.inputs)`, a generator or a comprehension over them is
+# compiled again for every such tuple type: thousands of versions while a large
+# model is prepared. Most readers only ask which values a recipe reads or
+# makes; over this vector each of them is compiled once. (`_input_list` in
+# codegen.jl does the same for a reader that needs more than the ids.)
+Base.@nospecializeinfer function _operand_ids(g::Graph, @nospecialize(values::Tuple))
+    ids = Vector{ValueId}(undef, nfields(values))
+    for index in eachindex(ids)
+        ids[index] = canon_id(g, getfield(getfield(values, index)::Value, :id))
+    end
+    ids
+end
+
 # The canonical identity of `v` in `g` as one `Int` (`_canon_int(::ValueId)`).
 _canon_int(g::Graph, v::Value) = _canon_int(canon_id(g, v.id))
 

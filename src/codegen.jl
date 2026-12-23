@@ -1795,7 +1795,7 @@ function _authored_scan_sum_consumer(p::Plan, scan_recipe::Recipe)
     output_id = canon_id(p.graph, only(scan_recipe.outputs).id)
     any(w -> canon_id(p.graph, w.id) == output_id, p.want) && return nothing
     consumers = filter(p.recipes) do recipe
-        any(v -> canon_id(p.graph, v.id) == output_id, recipe.inputs)
+        output_id in _operand_ids(p.graph, recipe.inputs)
     end
     length(consumers) == 1 || return nothing
     consumer = only(consumers)
@@ -1855,7 +1855,7 @@ function _authored_scan_column_projections(p::Plan, scan_recipe::Recipe)
     any(v -> canon_id(g, v.id) == rows_id, (p.want..., p.have...)) && return nothing
     columns = Any[]
     for recipe in p.recipes
-        any(v -> canon_id(g, v.id) == rows_id, recipe.inputs) || continue
+        rows_id in _operand_ids(g, recipe.inputs) || continue
         field = _scan_column_projection_field(p, recipe, rows_id)
         field === nothing && return nothing
         _authored_plate_total_recipe(p, recipe) === nothing || return nothing
@@ -1995,7 +1995,7 @@ function _authored_scan_slice_demand(p::Plan, scan_recipe::Recipe)
     g = p.graph
     scan_id = canon_id(g, only(scan_recipe.outputs).id)
     _any_of(w -> canon_id(g, w.id) == scan_id, p.want) && return nothing
-    readers = [r for r in p.recipes if _any_of(v -> canon_id(g, v.id) == scan_id, r.inputs)]
+    readers = [r for r in p.recipes if scan_id in _operand_ids(g, r.inputs)]
     length(readers) == 1 || return nothing
     reader = only(readers)
     !reader.effectful && length(reader.outputs) == 1 || return nothing
@@ -2741,7 +2741,7 @@ function _plate_entries_read(g::Graph, recipes, cid, positions = eachindex(recip
     found = false
     for at in positions
         r = recipes[at]
-        _any_of(v -> canon_id(g, v.id) == cid, r.inputs) || continue
+        cid in _operand_ids(g, r.inputs) || continue
         found = true
         cell = r.op isa _AuthoredPlateCellLike
         cell && canon_id(g, first(r.inputs).id) == cid && return nothing
@@ -2874,8 +2874,8 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     for index in reverse(eachindex(recipes))
         r = recipes[index]
         r === nothing && continue
-        if r.effectful || any(v -> canon_id(g, v.id) in read, r.outputs)
-            foreach(v -> push!(read, canon_id(g, v.id)), r.inputs)
+        if r.effectful || _any_of(in(read), _operand_ids(g, r.outputs))
+            union!(read, _operand_ids(g, r.inputs))
             for v in r.outputs
                 foreach(read_arguments!, get(checked, canon_id(g, v.id), InputCheck[]))
             end
@@ -4188,8 +4188,8 @@ function _plate_branch_source_inputs(inner::Plan, r::Recipe, atomic, callvalues,
     names = _recipe_source_names(r)
     shared_root(root) = root_positions[root] in atomic ||
         valtype(callvalues[root_positions[root]]) <: Number
-    shared = Set{Symbol}(name for (name, v) in zip(names, r.inputs)
-        if all(shared_root, get(dependencies, canon_id(g, v.id), Set{ValueId}())))
+    shared = Set{Symbol}(name for (name, id) in zip(names, _operand_ids(g, r.inputs))
+        if all(shared_root, get(dependencies, id, Set{ValueId}())))
     names, shared
 end
 
@@ -4876,7 +4876,7 @@ end
 # execution binds the formals as it enters the body, after the check.
 function _call_check_scope(p::Plan, c::InputCheck, readers)
     g = p.graph
-    body = Set{ValueId}(canon_id(g, v.id) for v in c.f.body)
+    body = Set{ValueId}(_operand_ids(g, c.f.body))
     in_body(r) = any(o -> canon_id(g, o.id) in body, r.outputs)
     arguments = Set{ValueId}(canon_id(g, a.id) for a in c.args if a isa Value)
     scope = copy(body)
@@ -8665,7 +8665,7 @@ function _plate_inferred_input_types(p::Plan; exemplar_types = nothing,
         recipe === nothing && continue
         recipe.id in needed && continue
         push!(needed, recipe.id)
-        union!(target, (canon_id(g, v.id) for v in recipe.inputs))
+        union!(target, _operand_ids(g, recipe.inputs))
     end
     have_type(v) = have_types === nothing ? valtype(v) :
         get(have_types, canon_id(g, v.id), valtype(v))
@@ -9220,8 +9220,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             end
             pointwise_needed = pointwise_id in Set(canon_id(g, w.id) for w in p.want) ||
                 _any_of(candidate -> candidate !== total_recipe &&
-                    _any_of(input -> canon_id(g, input.id) == pointwise_id,
-                        candidate.inputs), p.recipes)
+                    pointwise_id in _operand_ids(g, candidate.inputs), p.recipes)
             pointwise_lhs = pointwise_needed ? nm(pointwise) : nothing
             total_lhs = total_recipe === nothing ? nothing : nm(only(total_recipe.outputs))
             pointwise_lhs === nothing || push!(assigned, pointwise_id)

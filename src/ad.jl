@@ -2187,8 +2187,7 @@ function _ad_active_downstream(kernel::_ADKernel, active_selector)
     while changed
         changed = false
         for recipe in Iterators.flatten((graph.recipes, kernel.plan.recipes))
-            any(input -> canon_id(graph, input.id) in downstream,
-                recipe.inputs) || continue
+            _any_of(in(downstream), _operand_ids(graph, recipe.inputs)) || continue
             for output in recipe.outputs
                 id = canon_id(graph, output.id)
                 if !(id in downstream)
