@@ -3466,6 +3466,9 @@ function _authored_plate_unconditional_group(
     end
 end
 
+const _PlateCollected = Union{Base.Generator,AbstractSet,Base.ValueIterator,
+    (getfield(Base.Iterators, name) for name in (:Zip, :Enumerate, :Filter, :Rest, :Take, :Drop,
+        :TakeWhile, :DropWhile, :Flatten, :ProductIterator, :PartitionIterator, :Reverse, :Accumulate))...}
 # The same decision from the VALUE a call receives. A port without a declared
 # type (`observations = domain(plan)`, one graph serving several plan types)
 # keeps the scheduling guard above at lowering time, but the generated body is
@@ -3475,6 +3478,9 @@ end
 # scalar keeps the guard (and its value, computed at the first coordinate).
 @inline _plate_unconditional_root(::AbstractVector) = true
 @inline _plate_unconditional_root(::Tuple) = true
+# An iterator that broadcasting collects into an array of its elements: the
+# cells read that array, so each has an element of its own.
+@inline _plate_unconditional_root(::_PlateCollected) = true
 @inline _plate_unconditional_root(_) = false
 
 function _authored_plate_runtime_unconditional(callargs, roots, positions, atomic)

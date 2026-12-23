@@ -66,6 +66,28 @@ end
     return c
 end
 
+# Broadcasting collects these arguments: every cell has an element of its own.
+@kernel lvp_enumerated(y::Vector{Float64}, x::Vector{Float64}) = begin
+    cells = plate(y, enumerate(x)) do yi, ix
+        i, xi = ix
+        yi - i * xi
+    end
+    return cells
+end
+@kernel lvp_enumerated_first(y::Vector{Float64}, x::Vector{Float64}) = begin
+    cells = plate(enumerate(x), y) do ix, yi
+        i, xi = ix
+        yi - i * xi
+    end
+    return sum(cells)
+end
+@kernel lvp_zipped(a::Vector{Float64}, b::Vector{Float64}) = begin
+    cells = plate(zip(a, b)) do ab
+        ab[1] * ab[2]
+    end
+    return sum(cells)
+end
+
 lvp_copyto_bytes(a, b) = (copyto!(a, b); @allocated copyto!(a, b))
 
 @testset "a mask in front of a partition" begin
@@ -82,6 +104,14 @@ end
     @test prepare(lvp_above; bound = (; x))(0.5) === 6
     @test prepare(lvp_above; bound = (; x))(1.5) === 3
     @test prepare(lvp_count; bound = (; x))(1.5) === 9
+end
+
+@testset "a plate over an iterator" begin
+    x, y = [1.0, 1.0, 2.0], [1.0, 2.0, 3.0]
+    @test prepare(lvp_enumerated)(y, x) == [0.0, 0.0, -3.0]
+    @test prepare(lvp_enumerated_first)(y, x) == -3.0
+    @test prepare(lvp_zipped)(x, y) == dot(x, y)
+    @test prepare_nonallocating(lvp_zipped, x, y)(x, y) == dot(x, y)
 end
 
 @testset "the power 0 of an exponential" begin
