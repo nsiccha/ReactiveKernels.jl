@@ -228,6 +228,11 @@ method_rounded_step_julia(x) = foldl((carry, xi) -> method_widened_julia(carry^2
     scaled(u) = u / factor
     inv(scaled, z::Float64)::Float32 = z * factor
     unscaled(z::Float64) = inv(scaled, z)
+    # Another call of the same inverse than that of `unshifted`.
+    unshifted_twice(k::Int64) = begin
+        twice = 2k
+        inv(shifted, twice)
+    end
 end
 @kernel method_inverse(n::Int64) = begin
     y = inverses(n, 1.0).unshifted(n)
@@ -235,6 +240,12 @@ end
     return z
 end
 method_inverse_julia(n) = (unshifted(k)::Float64 = k + n; unshifted(n) * unshifted(n))
+@kernel method_inverse_twice(n::Int64) = begin
+    y = inverses(n, 1.0).unshifted_twice(n)
+    z = y * y
+    return z
+end
+method_inverse_twice_julia(n) = (unshifted(k)::Float64 = k + n; unshifted(2n) * unshifted(2n))
 @kernel method_inverse_rounded(a::Float64) = begin
     y = inverses(1, a).original(a)
     z = Float64(y)
@@ -269,6 +280,7 @@ const CASES = [
     (:method_chained, method_chained, method_state_julia, (; n = LARGE)),
     (:method_whole, method_whole, method_whole_julia, (; x = 2.5)),
     (:method_inverse, method_inverse, method_inverse_julia, (; n = LARGE)),
+    (:method_inverse_twice, method_inverse_twice, method_inverse_twice_julia, (; n = LARGE)),
     (:method_branch, method_branch, method_state_julia, (; n = LARGE)),
     (:method_cell, method_cell, method_cell_julia, (; n = [LARGE, 3])),
     (:method_step, method_step, method_cell_julia, (; n = [LARGE, 3])),
