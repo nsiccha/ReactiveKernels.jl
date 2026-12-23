@@ -47,16 +47,50 @@ function matrix_broadcast!(ctx, f, args)
     y = scalar!(ctx, f, cell; broadcast=true)
     y.element === Bool && return DiscreteMatrix(y.code, rows, cols, BitMatrix, mapped(y, false))
     y.element === Float64 || unsupported("integer matrix broadcast result")
-    packed && return stack_columns(y, m.packed.rows, rows, cols, Matrix{Float64})
+    packed && return stack_columns(ctx, y, m.packed.rows, rows, cols, Matrix{Float64})
     MatrixTerm(y.code, rows, cols, Matrix{Float64}, nothing)
+end
+
+# A matrix formed in the function of one cell. FlatPPL cannot run splitblocks
+# for many cells at once, so each column gathers its own block of the vector.
+function gathered_columns!(ctx, x, rows)
+    block = once!(id -> "$id(x, i, j) = x[(j - 1) * lengthof(i) .+ i]", ctx, :block)
+    stack = once!(ctx, :stack) do id
+        "$id(x, i) = colstack($block.([x], [i], indicesof(zeros(div(lengthof(x), lengthof(i))))))"
+    end
+    "$stack($x, $(row_numbers!(ctx, rows)))"
+end
+# FlatPPL fixes array sizes when it compiles. The number that a plate passes to
+# its cells is not fixed, but the length of an array is. So a shared row count
+# reaches the cell as the vector 1:rows, built outside the plate.
+function row_numbers!(ctx, rows)
+    (!haskey(ctx, :cell) || is_size(ctx, rows)) && return "indicesof(zeros($rows))"
+    count = outside_cell(ctx, rows)
+    count === nothing && unsupported("an array formed in a cell needs its length from an array size, " *
+        "a literal or an integer that all cells share")
+    actual = "[$(row_numbers!(ctx.cell.parent, count))]"
+    slot = findfirst(==(actual), ctx.cell.actual)
+    slot === nothing && (slot = length(push!(ctx.cell.actual, actual)))
+    "arg$slot"
+end
+fixed_length!(ctx, n) = !haskey(ctx, :cell) || is_size(ctx, n) ? n :
+    Term("lengthof($(row_numbers!(ctx, n)))", Int, nothing, n.bounds)
+# The same integer in the scope around the plate, or `nothing`.
+function outside_cell(ctx, n)
+    haskey(ctx.cell.shared, n) && return ctx.cell.shared[n]
+    occursin(r"^\d+\z", n.code) && return n
+    source = get(ctx.values, n, nothing)
+    source isa Deferred && any(f -> f === source.f, (+, -, *, div, min, max)) || return nothing
+    args = map(x -> outside_cell(ctx, x), source.args)
+    any(isnothing, args) ? nothing : scalar!(ctx.cell.parent, source.f, args)
 end
 
 # Julia multiplies the transpose of a vector by a vector to a scalar, but a
 # matrix of one row, such as permutedims(v), to a vector of one entry.
 is_row_vector(x) = x isa MatrixTerm && x.rows == 1 && Base.promote_op(*, x.julia_type, Vector{Float64}) === Float64
-function row_vector(f, x)
+function row_vector(ctx, f, x)
     x.element in (Float64, Int) || unsupported("$f requires real or integer entries")
-    stack_columns(x, Term("1", Int, nothing, (1, 1)), 1, x.n, Base.promote_op(f, argument_type(x)))
+    stack_columns(ctx, x, Term("1", Int, nothing, (1, 1)), 1, x.n, Base.promote_op(f, argument_type(x)))
 end
 
 function matrix_product(a, b)
@@ -110,7 +144,7 @@ function filled!(ctx, args)
     # A length such as n - ifelse(drop, 1, 0) follows from bound values too.
     m = n isa Term && n.element === Int && n.n === nothing ? known(ctx, n) : nothing
     m isa Int && m > 0 || unsupported("fill requires one positive length")
-    Term("fill($x, $n)", x.element, m, x.bounds)
+    Term("fill($x, $(fixed_length!(ctx, n)))", x.element, m, x.bounds)
 end
 
 # Vectors and matrices side by side. Their column-major sequences follow
@@ -126,19 +160,21 @@ function hcat_columns!(ctx, args)
     code = length(parts) == 1 ? only(parts).code : "cat($(join(parts, ", ")))"
     x = first(args)
     rows = Term(x isa Term ? "lengthof($x)" : "sizeof($x)[1]", Int, nothing, (m, m))
-    stack_columns(Term(code, Float64, m * k), rows, m, k, Matrix{Float64})
+    stack_columns(ctx, Term(code, Float64, m * k), rows, m, k, Matrix{Float64})
 end
 
 # `reshape(x, m, :)` and `reshape(x, :, k)` leave one length to the vector's.
 # Two methods, because Julia 1.10 can take the wrong branch of a choice by
 # `rows === (:)` in compiled code.
-function open_reshape(x, rows, ::Colon)
+function open_reshape(ctx, x, rows, ::Colon)
     m, k, T = open_lengths(x, rows, (Int, Colon))
-    stack_columns(x, rows, m, k, T)
+    stack_columns(ctx, x, rows, m, k, T)
 end
-function open_reshape(x, ::Colon, cols)
+function open_reshape(ctx, x, ::Colon, cols)
     k, m, T = open_lengths(x, cols, (Colon, Int))
-    stack_columns(x, Term("div(lengthof($x), $cols)", Int, nothing, (m, m)), m, k, T)
+    count, cols = Term("lengthof($x)", Int, nothing, (x.n, x.n)), fixed_length!(ctx, cols)
+    rows = defer!(ctx, Term("div($count, $cols)", Int, nothing, (m, m)), div, (count, cols))
+    stack_columns(ctx, x, rows, m, k, T)
 end
 # The given length, the remaining one and the type of Julia's result.
 function open_lengths(x, given, dims)

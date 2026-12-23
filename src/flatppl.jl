@@ -133,7 +133,7 @@ struct DiscreteMatrix
 end
 Base.print(io::IO, x::DiscreteMatrix) = print(io, x.code)
 
-function packed_matrix(x, rows, cols)
+function packed_matrix(ctx, x, rows, cols)
     x isa Term && x.element in (Float64, Int) && x.n !== nothing && !x.mapped ||
         unsupported("reshape requires a real or integer vector")
     all(d -> d isa Term && d.element === Int && d.n === nothing &&
@@ -143,10 +143,13 @@ function packed_matrix(x, rows, cols)
     Base.Checked.checked_mul(m, k) == x.n || unsupported("incompatible reshape dimensions")
     T = Base.promote_op(reshape, argument_type(x), Int, Int)
     isconcretetype(T) && T <: AbstractMatrix{x.element} || unsupported("unknown reshape type")
-    stack_columns(x, rows, m, k, T)
+    stack_columns(ctx, x, rows, m, k, T)
 end
-function stack_columns(x, rows, m, k, T)
-    code = "colstack(splitblocks($x, $rows))"
+stack_columns(ctx, x, rows, m, k, T) = haskey(ctx, :cell) ?
+    stacked(gathered_columns!(ctx, x, rows), x, rows, m, k, T) : stack_columns(x, rows, m, k, T)
+# Translations in other packages call this form, which has no cell to serve.
+stack_columns(x, rows, m, k, T) = stacked("colstack(splitblocks($x, $rows))", x, rows, m, k, T)
+function stacked(code, x, rows, m, k, T)
     x.element === Int ? DiscreteMatrix(code, m, k, T, x) : MatrixTerm(code, m, k, T, (; values=x, rows))
 end
 
@@ -424,6 +427,7 @@ function scalar_helper!(ctx, formals, args, results::Tuple)
     # the operands it reads, so that a chain of tuples does not repeat text.
     map(results) do result
         result isa Tuple && return scalar_helper!(ctx, formals, args, result)
+        result isa Union{MatrixTerm,DiscreteMatrix} && return array_of_helper(ctx, args)
         result isa Term || return result
         i = findfirst(x -> x === result, formals)
         i === nothing || return args[i]
@@ -439,11 +443,24 @@ function scalar_helper!(ctx, formals, args, result)
     n = axis(args)
     # A call without an axis can also return a vector, such as fill(x, m).
     result isa Term && (result.n === nothing || n === nothing && !result.mapped) ||
-        unsupported("non-scalar result of scalar helper")
+        return array_of_helper(ctx, args)
     id = "$(ctx.name)_helper$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$id($(join(formals, ", "))) = $result")
     dot = n === nothing ? "" : "."
     Term("$id$dot($(join(args, ", ")))", result.element, something(n, Some(result.n)), result.bounds)
+end
+
+# A cell can form an array from its scalars in a helper. No column holds it.
+function array_of_helper(ctx, args)
+    ctx.columns && any(x -> x.mapped, args) && throw(NeedsWholeCell())
+    unsupported("non-scalar result of scalar helper")
+end
+# Whether the caller must read the body of `f` with its own operands: a function
+# of scalars cannot return a matrix, and in a cell its arguments fix no length.
+function forms_array(ctx, f, args)
+    T = Base.promote_op(f, map(argument_type, args)...)
+    entries = T isa DataType && T <: Tuple ? fieldtypes(T) : (T,)
+    any(E -> E !== Union{} && (E <: AbstractMatrix || haskey(ctx, :cell) && E <: AbstractVector), entries)
 end
 
 # A package may handle its own callable by dispatch. Returning nothing
@@ -540,19 +557,20 @@ function call!(ctx, f, args; broadcast=false)
         return read_index(ctx, args...)
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    ctx.columns && reads_as_array(f, args, broadcast) && throw(NeedsWholeCell())
     if !broadcast && length(args) == 1
         x = only(args)
         f === eltype && return element_type(x)
         (f === zero || f === one) && return number(ctx, f, x)
-        (f === permutedims || f === transpose || f === adjoint) && is_vector(x) && return row_vector(f, x)
+        (f === permutedims || f === transpose || f === adjoint) && is_vector(x) && return row_vector(ctx, f, x)
         if f === ones || f === zeros
             x isa Term && x.element === Int && x.n === nothing && x.bounds !== nothing &&
                 first(x.bounds) == last(x.bounds) && first(x.bounds) > 0 ||
                 unsupported("$f requires one positive length")
-            return Term("$f($x)", Float64, first(x.bounds))
+            return Term("$f($(fixed_length!(ctx, x)))", Float64, first(x.bounds))
         end
     end
-    f === Base.vect && !broadcast && return vector_literal(args)
+    f === Base.vect && !broadcast && return vector_literal(ctx, args)
     f === fill && !broadcast && return filled!(ctx, args)
     if f === sum && !broadcast && length(args) == 2
         first(args) isa Function || unsupported("sum(f, x) of $(first(args)), which is not a function")
@@ -585,8 +603,8 @@ function call!(ctx, f, args; broadcast=false)
     end
     if f === reshape && !broadcast
         length(args) == 3 || unsupported("expected two reshape dimensions")
-        count(d -> d === (:), args[2:3]) == 1 && return open_reshape(args...)
-        return packed_matrix(args...)
+        count(d -> d === (:), args[2:3]) == 1 && return open_reshape(ctx, args...)
+        return packed_matrix(ctx, args...)
     end
     (f === hcat || f === RK._native_hcat) && !broadcast && return hcat_columns!(ctx, args)
     if f === RK._stack_rows && !broadcast
@@ -765,7 +783,10 @@ function call!(ctx, f, args; broadcast=false)
     end
     all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f")
     if !broadcast && any(x -> x.n !== nothing && !x.mapped, args)
-        any(x -> x.mapped, args) && unsupported("mixed vector and cell call to $f")
+        if any(x -> x.mapped, args)
+            ctx.columns && throw(NeedsWholeCell())
+            unsupported("mixed vector and cell call to $f")
+        end
         return helper!(ctx, f, args)
     end
     result = scalar!(ctx, f, args; broadcast)
@@ -869,6 +890,7 @@ function scalar_call!(ctx, f, args; broadcast=false)
     end
     name = _flatppl_elementwise(ctx, f)
     name === nothing || return Term("$name$dot($(join(to_real.(args), ", ")))", Float64, n)
+    !broadcast && !any(x -> x.mapped, args) && forms_array(ctx, f, args) && return helper!(ctx, f, args)
     # A dotted call selects the scalar method, even if the package also
     # translates a whole-vector method. Undotted calls tried the hook in call!.
     # The body keeps what the binding fixes about an integer or a flag, so it
@@ -1267,13 +1289,14 @@ end
 
 # The entries of an iterated tuple as a vector. Julia keeps the type of each
 # entry, so a cell of mixed types has no single FlatPPL reading.
-function tuple_column(xs)
-    all(x -> x isa Term && x.element === Int && x.n === nothing, xs) && !isempty(xs) || return vector_literal(xs)
+function tuple_column(ctx, xs)
+    all(x -> x isa Term && x.element === Int && x.n === nothing, xs) && !isempty(xs) || return vector_literal(ctx, xs)
     bounds = any(x -> x.bounds === nothing, xs) ? nothing : extrema(Iterators.flatten(x.bounds for x in xs))
     Term("[$(join(xs, ", "))]", Int, length(xs), bounds)
 end
 
-function vector_literal(entries)
+function vector_literal(ctx, entries)
+    ctx.columns && any(is_cell_scalar, entries) && throw(NeedsWholeCell())
     # The number of entries comes from the authored expression.
     !isempty(entries) && all(x -> x isa Term && x.element === Float64 &&
                              x.n === nothing, entries) ||
@@ -1360,12 +1383,13 @@ function expr!(ctx, ex, env, mod, captures)
         return fields(lower.(entries))
     elseif Meta.isexpr(ex, :vect, 1)
         x = lower(only(ex.args))
+        ctx.columns && is_cell_scalar(x) && throw(NeedsWholeCell())
         x isa Term && x.n === nothing || unsupported("vector of vectors")
         return Term("[$x]", x.element, 1, x.bounds)
     elseif Meta.isexpr(ex, :vect)
-        return vector_literal(lower.(ex.args))
+        return vector_literal(ctx, lower.(ex.args))
     elseif Meta.isexpr(ex, :ref) && real_vector_head(first(ex.args), env, mod, captures)
-        return vector_literal(lower.(ex.args[2:end]))
+        return vector_literal(ctx, lower.(ex.args[2:end]))
     elseif Meta.isexpr(ex, :ref, 3)
         return matrix_index(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :ref, 2)
@@ -1388,7 +1412,7 @@ function expr!(ctx, ex, env, mod, captures)
             # Julia retains the singleton axis until a caller uses vec.
             values = Term("($x * ones(sizeof($x)[2]))", Float64, x.rows)
             rows = Term("sizeof($x)[1]", Int, nothing, (x.rows, x.rows))
-            return stack_columns(values, rows, x.rows, 1, Matrix{Float64})
+            return stack_columns(ctx, values, rows, x.rows, 1, Matrix{Float64})
         end
         dotted = f === RK._native_broadcasted && dotted_square(ex.args)
         if dotted || literal_square(f, ex)
@@ -1637,33 +1661,40 @@ end
 # holds a `Term` and later a `CellSeries` is boxed, and Julia 1.10 compiles
 # reads of `n` and `bounds` from such a box wrongly: it takes the wrong branch
 # or crashes (JuliaLang/julia#54604, fixed in 1.11).
-scan_argument!(ctx, inner, x, name, whole) = unsupported("scan plate argument")
+scan_argument!(ctx, inner, x, name, whole) = unsupported("a cell that needs whole arrays cannot take this operand")
 
 function scan_argument!(ctx, inner, x::Series, name, whole)
     push!(inner.cell.actual, whole ? "[$(x.code)]" : x.code)
     whole ? rename(x, name) : series_arg(x, name)
 end
 
+# Every cell reads the same matrix.
+function scan_argument!(ctx, inner, x::MatrixTerm, name, whole)
+    whole || unsupported("a plate whose cells need whole arrays must iterate over vectors")
+    push!(inner.cell.actual, "[$(x.code)]")
+    MatrixTerm(name, x.rows, x.cols, x.julia_type, nothing)
+end
+
 function scan_argument!(ctx, inner, x::CellInput{Vector{Int}}, name, whole)
-    (x.mapped || whole) && unsupported("scan plate argument")
+    (x.mapped || whole) && unsupported("a cell that needs whole arrays cannot take this operand")
     blocks, width = uniform_blocks(x, length.(x.data))
     push!(inner.cell.actual, blocks)
     Term(name, Int, width, extrema(Iterators.flatten(x.data)))
 end
 
 function scan_argument!(ctx, inner, x::CellValues, name, whole)
-    x.mapped && unsupported("scan plate argument")
+    x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
     blocks, width = uniform_blocks(x)
     scan_argument!(ctx, inner, CellSeries(blocks, x.n, width, nothing), name, whole)
 end
 
 @noinline function scan_argument!(ctx, inner, x::Term, name, whole)
-    x.mapped && unsupported("scan plate argument")
+    x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
     if x.element === Vector{Float64}
         blocks, width = uniform_blocks(x, get(ctx.lengths, x, nothing))
         return scan_argument!(ctx, inner, CellSeries(blocks, x.n, width, nothing), name, whole)
     end
-    x.element in (Int, Float64, Bool) || unsupported("scan plate argument")
+    x.element in (Int, Float64, Bool) || unsupported("a cell that needs whole arrays cannot take this operand")
     if whole
         push!(inner.cell.actual, x.n === nothing ? x.code : "[$x]")
         arg = formal_arg(ctx, inner, x, name)
@@ -1675,21 +1706,23 @@ end
     Term(name, x.element, nothing, x.bounds)
 end
 
+# A plate whose cell is a FlatPPL function of its own, broadcast over the cells.
+# A cell needs this for a scan or for an operation on a whole array of its values.
 function scan_plate!(ctx, body, args, shared)
-    iterated = [j for j in eachindex(args) if !(j in shared || args[j] isa Function)]
+    iterated = [j for j in eachindex(args) if !(j in shared || args[j] isa Static)]
     all(j -> args[j] isa Union{Series,CellInput{Vector{Int}}} || args[j] isa CellValues && !args[j].mapped ||
-             (args[j] isa Term && args[j].n !== nothing), iterated) || unsupported("scan plate needs vector operands")
+             (args[j] isa Term && args[j].n !== nothing), iterated) || unsupported("a plate whose cells need whole arrays must iterate over vectors")
     n = axis(args[iterated])
     n === nothing && unsupported("scan plate needs a cell axis")
     actual = String[]
     cell = (; parent=ctx, shared=IdDict{Term,Term}(), actual, ranges=IdDict{Term,Tuple{Int,Term}}(), scalars=String[])
-    inner = merge(local_context(ctx), (; cell))
+    inner = merge(local_context(ctx), (; cell, columns=false))
     params = map(enumerate(args)) do (j, x)
-        x isa Function ? x : scan_argument!(ctx, inner, x, "arg$(length(actual)+1)", j in shared)
+        x isa Static ? x : scan_argument!(ctx, inner, x, "arg$(length(actual)+1)", j in shared)
     end
     y = only(body!(inner, body, params))
     y isa ScanRows || (y isa Term && !y.mapped && y.element === Float64) ||
-        unsupported("scan plate result")
+        unsupported("a cell must return a real number or a vector of them")
     value = y isa ScanRows ? project_rows!(ctx, y) : y.code
     name = "$(ctx.name)_cell$(length(ctx.definitions)+1)"
     formals = join(("arg$j" for j in eachindex(actual)), ", ")
@@ -1710,13 +1743,72 @@ function reads_whole_cell(r, body, args)
     kind === :plate && any(j -> key(r.inputs[j]) in vectors, RK._plate_atomic(r.op))
 end
 
+# A plate as one expression, in which a column stands for the scalars of all cells.
+function column_plate!(ctx, r, args, shared)
+    if any(x -> x isa CellValues && x.mapped, args)
+        return inner_cells!(ctx, r, args, shared)
+    end
+    # Keep a column-major vector only when every iterated matrix
+    # has one. Otherwise lift all cell operations over both axes.
+    grid = nothing
+    packed = true
+    over = [x for (j, x) in enumerate(args) if !(j in shared)]
+    mats = filter(x -> x isa Union{MatrixTerm,DiscreteMatrix}, over)
+    if !isempty(mats) && !any(x -> x isa CellOperand, over) &&
+       (any(x -> x isa DiscreteMatrix || grid_axes(x) != grid_axes(first(mats)), mats) ||
+        any(x -> x isa Term && x.n !== nothing, over))
+        return grid_plate!(ctx, r, args, shared)
+    end
+    for x in mats
+        grid = x
+        packed &= x.packed !== nothing
+    end
+    cell = map(enumerate(args)) do (j,x)
+        if x isa CellOperand
+            j in shared && return x
+            grid === nothing || unsupported("mixed ragged and matrix plate axes")
+            x isa Union{CellInput,BlockColumn,CellValues} && !x.mapped ||
+                unsupported("invalid ragged plate argument")
+            return map_cells(x, true)
+        end
+        if x isa MatrixTerm
+            j in shared && return x
+            packed && return mapped(x.packed.values, true)
+            return Term(x.code, Float64, x.rows * x.cols, nothing, true, x.julia_type)
+        end
+        x isa Union{Static,Tuple} && return x
+        x isa Term || unsupported("non-vector plate argument")
+        x.mapped && unsupported("nested plate")
+        mapped(x, !(j in shared))
+    end
+    n = axis(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
+    y = only(body!(ctx, RK.plate_body(r), cell))
+    y isa SegmentItems && (y = cell_values!(ctx, y))
+    if y isa Union{BlockColumn,CellValues}
+        grid === nothing && y.mapped && y.n == n || unsupported("cell result axis")
+        return map_cells(y, false)
+    end
+    if y isa SelectedRows
+        grid === nothing || unsupported("matrix plate of rows")
+        y.mapped && y.rows === n || unsupported("plate row has no matching axis")
+        return SelectedRows(y.code, y.rows, y.cols, false)
+    end
+    y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
+    if grid !== nothing
+        y.element === Float64 || unsupported("non-real matrix plate result")
+        packed || return MatrixTerm(y.code, grid.rows, grid.cols, Matrix{Float64}, nothing)
+        return stack_columns(ctx, mapped(y, false), grid.packed.rows, grid.rows, grid.cols, Matrix{Float64})
+    end
+    return mapped(y, false)
+end
+
 function recipe!(ctx, r, args)
     op = r.op
     if RK.recipe_kind(r) === :plate
         # Shared arrays stay whole until a gather indexes them.
         shared = RK._plate_atomic(op)
         # A plate over a tuple has one cell per entry.
-        args = [x isa Tuple && !(j in shared) ? tuple_column(x) : x for (j, x) in enumerate(args)]
+        args = [x isa Tuple && !(j in shared) ? tuple_column(ctx, x) : x for (j, x) in enumerate(args)]
         if length(args) == 1 && only(args) isa ScanRows && isempty(shared)
             columns = scan_paths(only(args))
             row = map(x -> mapped(x, true), columns)
@@ -1728,61 +1820,16 @@ function recipe!(ctx, r, args)
         if any(x -> x isa Series, args) || any(q -> reads_whole_cell(q, body, args), body.recipes)
             return scan_plate!(ctx, body, args, shared)
         end
-        if any(x -> x isa CellValues && x.mapped, args)
-            return inner_cells!(ctx, r, args, shared)
+        # Most cells are one expression over the columns of all cells. A cell that
+        # needs its values as one array becomes a function of them instead.
+        saved = saved_state(ctx)
+        try
+            return column_plate!(merge(ctx, (; columns=true)), r, args, shared)
+        catch e
+            e isa NeedsWholeCell || rethrow()
+            restore!(ctx, saved)
         end
-        # Keep a column-major vector only when every iterated matrix
-        # has one. Otherwise lift all cell operations over both axes.
-        grid = nothing
-        packed = true
-        over = [x for (j, x) in enumerate(args) if !(j in shared)]
-        mats = filter(x -> x isa Union{MatrixTerm,DiscreteMatrix}, over)
-        if !isempty(mats) && !any(x -> x isa CellOperand, over) &&
-           (any(x -> x isa DiscreteMatrix || grid_axes(x) != grid_axes(first(mats)), mats) ||
-            any(x -> x isa Term && x.n !== nothing, over))
-            return grid_plate!(ctx, r, args, shared)
-        end
-        for x in mats
-            grid = x
-            packed &= x.packed !== nothing
-        end
-        cell = map(enumerate(args)) do (j,x)
-            if x isa CellOperand
-                j in shared && return x
-                grid === nothing || unsupported("mixed ragged and matrix plate axes")
-                x isa Union{CellInput,BlockColumn,CellValues} && !x.mapped ||
-                    unsupported("invalid ragged plate argument")
-                return map_cells(x, true)
-            end
-            if x isa MatrixTerm
-                j in shared && return x
-                packed && return mapped(x.packed.values, true)
-                return Term(x.code, Float64, x.rows * x.cols, nothing, true, x.julia_type)
-            end
-            x isa Union{Static,Tuple} && return x
-            x isa Term || unsupported("non-vector plate argument")
-            x.mapped && unsupported("nested plate")
-            mapped(x, !(j in shared))
-        end
-        n = axis(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
-        y = only(body!(ctx, RK.plate_body(r), cell))
-        y isa SegmentItems && (y = cell_values!(ctx, y))
-        if y isa Union{BlockColumn,CellValues}
-            grid === nothing && y.mapped && y.n == n || unsupported("cell result axis")
-            return map_cells(y, false)
-        end
-        if y isa SelectedRows
-            grid === nothing || unsupported("matrix plate of rows")
-            y.mapped && y.rows === n || unsupported("plate row has no matching axis")
-            return SelectedRows(y.code, y.rows, y.cols, false)
-        end
-        y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
-        if grid !== nothing
-            y.element === Float64 || unsupported("non-real matrix plate result")
-            packed || return MatrixTerm(y.code, grid.rows, grid.cols, Matrix{Float64}, nothing)
-            return stack_columns(mapped(y, false), grid.packed.rows, grid.rows, grid.cols, Matrix{Float64})
-        end
-        return mapped(y, false)
+        return scan_plate!(ctx, body, args, shared)
     elseif RK.recipe_kind(r) === :scan
         return scan!(ctx, op, RK.scan_body(r), args)
     elseif op isa RK._KernelSourceOp
@@ -1905,7 +1952,9 @@ function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
            emitted=Dict{Symbol,String}(), layouts=IdDict{Term,CellLayout}(),
            # An engine that reads a size such as J in a[1:J] from the data can
            # do so only if no function reads another field of that record.
-           literals=any(v -> inputs[v.name] isa Int, have))
+           literals=any(v -> inputs[v.name] isa Int, have),
+           # Whether a plate is being written as one expression over its columns.
+           columns=false)
     for name in (fixed..., nonnegative...)
         any(v -> v.name === name, plan.have) || unsupported("$name is not an input")
     end
