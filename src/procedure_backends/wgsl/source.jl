@@ -52,9 +52,12 @@ end
 function _region_value!(u::Uniforms, ports, key, @nospecialize(T), rank, region, shared)
     if ProceduresDevice._is_record(T)
         # One array per field, by the field's name or place.
-        fields = [_region_value!(u, ports, string(key, ".", k), fieldtype(T, k), rank, region, shared) for k in fieldnames(T)]
+        fields = [Base.issingletontype(fieldtype(T, k)) ? (ProceduresDevice.SameEntries{fieldtype(T, k)}, Known(ProceduresDevice.SameEntries{fieldtype(T, k)}())) :
+            _region_value!(u, ports, string(key, ".", k), fieldtype(T, k), rank, region, shared) for k in fieldnames(T)]
+        sized = findfirst(f -> last(f) isa Parts, fields)
+        sized === nothing && _refuse("`", key, "` holds entries of the type `", T, "`, which have no number in them")
         P, n = Tuple{first.(fields)...}, rank + !shared
-        dims = _first_dims(last(first(fields)))
+        dims = _first_dims(last(fields[sized]))
         A = GPURecords{T,n,P}
         return A, Parts(A, Any[Parts(P, Any[last.(fields)...]), dims])
     end
@@ -117,26 +120,12 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     unknown = setdiff(shared, names)
     isempty(unknown) || throw(ProcedureError("`", p.name, "` has no input `", first(unknown), "`"))
     types = Dict{Symbol,Any}(v.name => v.type for v in p.variables)
-    u = Uniforms()
+    u, ports = Uniforms(), Port[]
     _uniform!(u, "items", :i32, "items")
-    ports, stores = Port[], String[]
-    buffers = map(ProceduresDevice.storage_types(p)) do T
-        A = GPUArray{T,1,:storage}
-        class = _scalar(T) === :bool ? :i32 : _scalar(T)
-        class in (:f32, :i32) || _refuse("an array of `", T, "`")
-        entries = Dict{Type,Int}(storage)[T]
-        push!(stores, string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries, " }"))
-        A, Parts(A, Any[_uniform!(u, string("storage_", T, "_at"), :i32, "storage_at", T),
-            Parts(Tuple{Int}, Any[_uniform!(u, string("storage_", T, "_size"), :i32, "storage_size", T)])])
-    end
+    buffers, stores = _storage_values(p, u, storage)
     given = [_port!(u, ports, string(n), typeof(x), :inputs, n in shared) for (n, x) in zip(names, inputs)]
     made = [_port!(u, ports, string(n), types[n], :results, false) for n in p.outputs]
-    together(parts) = (P = Tuple{first.(parts)...}; (P, Parts(P, Any[last.(parts)...])))
-    callees = ProceduresDevice.device_callees(p; externals)
-    f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
-    arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
-        (Int, Symbol("u.items")), together(made), together(given)]
-    code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before)
+    code = _item_code(p, u, buffers, given, made, externals)
     simplify!(code)
     # Such a shader would only give failures.
     any(b -> any(_stores_result, b.code), code.blocks) || _refuse("`", p.name, "` never gets to its results: as Julia's compiler sees it, a step ",
@@ -146,6 +135,30 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
 end
 
 _stores_result(s) = s.target === nothing && s.value.args[1] === :store && first(s.value.args[2]) === :results
+
+# The storage of all items as the shader sees it, and what the JavaScript has to know of it.
+function _storage_values(p, u, storage)
+    stores = String[]
+    buffers = map(ProceduresDevice.storage_types(p)) do T
+        A = GPUArray{T,1,:storage}
+        class = _scalar(T) === :bool ? :i32 : _scalar(T)
+        class in (:f32, :i32) || _refuse("an array of `", T, "`")
+        entries = Dict{Type,Int}(storage)[T]
+        push!(stores, string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries, " }"))
+        A, Parts(A, Any[_uniform!(u, string("storage_", T, "_at"), :i32, "storage_at", T),
+            Parts(Tuple{Int}, Any[_uniform!(u, string("storage_", T, "_size"), :i32, "storage_size", T)])])
+    end
+    buffers, stores
+end
+# The code of one item. Each of `buffers`, `given` and `made` is a type and a value.
+function _item_code(p, u, buffers, given, made, externals)
+    together(parts) = (P = Tuple{first.(parts)...}; (P, Parts(P, Any[last.(parts)...])))
+    callees = ProceduresDevice.device_callees(p; externals)
+    f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
+    arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
+        (Int, Symbol("u.items")), together(made), together(given)]
+    item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before)
+end
 
 # The results of the example, by name: the sizes of those that are arrays.
 function _results(p, inputs, externals)
@@ -207,7 +220,7 @@ function _shader(p, body, u, ports, counters, group)
 end
 function _layout(p, u, ports, stores, examples)
     sizes = String[]
-    note(key, x) = x isa AbstractArray && ProceduresDevice._is_record(eltype(x)) ? foreach(k -> note(string(key, ".", k), map(r -> getfield(r, k), x)), fieldnames(eltype(x))) :
+    note(key, x) = x isa AbstractArray && ProceduresDevice._is_record(eltype(x)) ? foreach(k -> note(string(key, ".", k), map(r -> getfield(r, k), x)), filter(k -> !Base.issingletontype(fieldtype(eltype(x), k)), collect(Any, fieldnames(eltype(x))))) :
         x isa AbstractArray ? push!(sizes, string(repr(key), ": [", join(size(x), ", "), "]")) :
         x isa Union{Tuple,NamedTuple} ? foreach(k -> note(string(key, ".", k), x[k]), keys(x)) : nothing
     foreach(((n, x),) -> note(string(n), x), examples)

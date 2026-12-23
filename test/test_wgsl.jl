@@ -427,3 +427,41 @@ end
     @test_throws "the kernel takes 4 inputs" wgsl_source(wgsl_curve, 1.0, 0.1)
     @test_throws "has no input `speed`" wgsl_source(wgsl_curve, 1.0, 0.1, 10.0, [1.0]; shared = (:speed,))
 end
+
+# Everything that is refused, at once: steps that print stand between those that do not.
+@kernel wgsl_scaled(v::Vector{Float64}, k) = begin
+    made = [k * a for a in v]
+    top = maximum(made)
+end
+@kernel wgsl_mixed(x::Vector{Float64}, n::Int) = begin
+    text = length(string(x[1]))
+    names = Dict(k => v for (k, v) in enumerate(x))
+    top = wgsl_scaled(2.0 .* x, 2.0)
+    records = [(at = k, value = 2.0 * v, none = nothing) for (k, v) in enumerate(x)]
+    span = 1:n
+    half = plate(eachindex(x)) do s
+        cell::Float64 = x[s] / 2 + length(span)
+    end
+    named = plate(eachindex(x)) do s
+        other::Float64 = x[s] * names[s]
+    end
+    chosen = (sin, cos)[n](x[1])
+    total = sum(named) + top + text + sum(r -> r.value, records) + sum(half) + chosen
+end
+@testset "wgsl_refusals: every refused step of a kernel" begin
+    x = [0.3, 0.1, 0.2]
+    refused = wgsl_refusals(wgsl_mixed, x, 2)
+    # `named` gets the refused `names`, and is tried nevertheless.
+    @test [r.step for r in refused] == ["text", "names", "named"]
+    @test refused.steps > length(refused)
+    @test occursin("Dict{Int64, Float64}", refused[2].message)
+    @test occursin("its input `names`", refused[3].message)
+    @test refused[3].line isa LineNumberNode && occursin("x[s] * names[s]", refused[3].source)
+    @test !any(r -> occursin("could not be translated", r.message), refused)
+    text = sprint(show, MIME"text/plain"(), refused)
+    @test occursin("3 refused", text) && all(r -> occursin(r.message, text), refused)
+    # Only the part that is asked for counts, and what prints is not listed.
+    @test isempty(wgsl_refusals(wgsl_mixed, x, 2; want = (:records, :half, :top)))
+    @test isempty(wgsl_refusals(wgsl_cells, x, [1, 2], [(low = 0.5, n = 2)]))
+    @test_throws "the kernel takes 2 inputs" wgsl_refusals(wgsl_mixed, x)
+end
