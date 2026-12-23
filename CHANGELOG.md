@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.265
+
+- **Breaking:** the declared return type of a method in a kernel converts its
+  result, as in Julia. With `moved::Float32`, `state()::Float64 = moved`
+  returned a `Float32` before, and the lost type carried into later
+  statements, branches, plate cells and scan steps on every target. A value
+  that does not fit, such as `2.5` for a method that returns an `Int`, throws
+  an `InexactError` natively and is an error in the generated modules. Drop the
+  return type of a method that relied on it being ignored. The return type of
+  an inverse, `inv(f, z)::T`, is still ignored.
+- A call whose child returns a typed value reads that value directly. Before,
+  `y = child(x)` kept a second step that only copied it, and
+  `y::Float64 = child(x)` converted it again.
+- Documentation: `flatppl_source` reads arrays in a branch and translates
+  `rk_try_cholesky_lower` and `rk_try_triangular_solve`. Two statements said
+  that it does not.
+
 ## 0.2.264
 
 - A typed local of a `scan` step fixes the element type of the result, as one

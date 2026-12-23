@@ -881,7 +881,10 @@ Base.@nospecializeinfer function _kernel_add!(
             # HAVE values by their canonical value). An unannotated result that
             # no child recipe reads takes a caller declaration, which converts
             # it where the child computes it, exactly as `actual = identity(result)`.
-            _kernel_alias!(graph, result, actual, identity, 1.0)
+            # That assignment is an identity (checked above). The reverse one,
+            # which `_kernel_alias!` would check here, never runs: a typed
+            # `result` is converted by the child's own recipe.
+            _kernel_join!(graph, result, actual)
         else
             _kernel_inline_alias!(graph, actual, result, "output")
         end
@@ -944,11 +947,20 @@ function _kernel_alias!(graph::Graph, from::Value, to::Value, @nospecialize(op),
     from_type = valtype(graph.values[src])
     if (from_type == valtype(graph.values[dst]) || from_type === Any) &&
        _kernel_assignment_identity(graph, from, to)
-        graph.aliases[src] = dst
-        graph.version += 1                           # a real canonical mutation (like CSE/merge)
+        _kernel_join!(graph, from, to)
     else                                             # typed conversion → keep the ordinary recipe
         _add_recipe!(graph, (to,), (from,), op, cost, nothing, false, source)
     end
+    graph
+end
+
+# Make `from`'s class part of `to`'s, for a caller that has proven them equal.
+function _kernel_join!(graph::Graph, from::Value, to::Value)
+    src = canon_id(graph, from.id)
+    dst = canon_id(graph, to.id)
+    src == dst && return graph
+    graph.aliases[src] = dst
+    graph.version += 1                               # a real canonical mutation (like CSE/merge)
     graph
 end
 
@@ -6748,8 +6760,9 @@ signature adapter only fills their values before entering the same generated
 positional kernel. Variadic positional and keyword splats are not supported.
 
 Explicit input annotations constrain arguments without converting them, and
-typed local assignments convert their values, as in Julia. Inferred graph
-types remain metadata. Omitting annotations does not add dynamic dispatch to a
+typed local assignments convert their values, as in Julia. So does the return
+type of a method in the body: `state()::Float64 = total` returns a `Float64`
+for an integer `total`. Inferred graph types remain metadata. Omitting annotations does not add dynamic dispatch to a
 prepared kernel: Julia specializes the generated function on the concrete
 operation and input types at the call site. An assignment creates one
 recipe; tuple assignment creates a multi-output recipe.
