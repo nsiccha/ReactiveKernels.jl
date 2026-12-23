@@ -452,7 +452,7 @@ end
 @kernel wgsl_ragged(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
     total::Vector{Float64} = [sum(x[r]) for r in rows]
 end
-@kernel wgsl_cells(x::Vector{Float64}, n::Int64) = begin
+@kernel wgsl_joined_cells(x::Vector{Float64}, n::Int64) = begin
     cells::Vector{Vector{Float64}} = [[x[s] * k for k in 1:n] for s in eachindex(x)]
     joined::Vector{Float64} = reduce(vcat, cells)
 end
@@ -479,7 +479,7 @@ end
     shared, own = [wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]; shared, storage) for shared in ((:rows,), ())]
     # No number and no length of the example stands in the shader.
     @test wgsl_source(wgsl_ragged, x, [[1, 2, 3], Int[], [4]]; shared = (:rows,)).shader == shared.shader
-    cells = wgsl_source(wgsl_cells, x, 3; shared = (:n,), want = :joined)
+    cells = wgsl_source(wgsl_joined_cells, x, 3; shared = (:n,), want = :joined)
     want = (:joined, :weighted, :ends, :longest)
     w = [[[1.0], [2.0, 3.0], Float64[]], [Float64[], [0.5], [7.0, 1.0]], [[1.0, 1.0, 1.0], Float64[], [4.0]]]
     rows = [[[1, 2], [3], [4, 1]], [[1], Int[], [4, 3, 2, 1]], [[2, 2, 2, 2, 2]]]
@@ -521,7 +521,7 @@ end
         for n in (3, 1, 2)
             got = rk_wgsl_evaluate(cells, (; x = given, n), items; sizes = "{ joined: [$(4n)] }")
             @test all(iszero, got["failures"])
-            @test got["joined"] ≈ reduce(vcat, (prepare(wgsl_cells; want = :joined)(x, n) for x in xs)) rtol = 1e-6
+            @test got["joined"] ≈ reduce(vcat, (prepare(wgsl_joined_cells; want = :joined)(x, n) for x in xs)) rtol = 1e-6
         end
         got = rk_wgsl_evaluate(several, (; x = given, rows, r = (; w, scale = [2.0, 3.0, 0.5])), items; sizes = "{ joined: [5], ends: [3] }")
         native = [prepare(wgsl_lists; want)(xs[i], rows[i], (; w = w[i], scale = [2.0, 3.0, 0.5][i])) for i in 1:items]
@@ -530,13 +530,13 @@ end
             @test got[string(name)] ≈ reduce(vcat, (vec(collect(Float64, v[k])) for v in native)) rtol = 1e-6
         end
     end
-    @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_cells, x, 3; want = (:cells, :joined))
+    @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_joined_cells, x, 3; want = (:cells, :joined))
 end
 @kernel wgsl_other_input(x::Float64, r) = begin
     y = 2x
 end
 @testset "wgsl_source: an input of another type is named" begin
-    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1.0im])
+    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1 => "a"])
         for shared in ((), (:r,))
             @test_throws "the input `r` is a `$(typeof(other))`" wgsl_source(wgsl_other_input, 1.0, other; shared)
         end
