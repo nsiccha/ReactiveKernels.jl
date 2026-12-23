@@ -54,7 +54,8 @@ phi(x) = x == 0 ? one(x) : -expm1(-x) / x
     curve = [ka / v * t * exp(-min(ka, ke) * t) * phi(abs(ka - ke) * t) for t in times]
 end
 
-@assert steady(1.0, 0.1, 10.0, times) ≈ concentration(1.0, 0.1, 10.0, times; want = :curve)
+curve = prepare(concentration; want = :curve)(1.0, 0.1, 10.0, times)
+@assert steady(1.0, 0.1, 10.0, times) ≈ curve
 wgsl_source(steady, 1.0, 0.1, 10.0, times; shared = (:v, :times)) isa WGSLSource
 ```
 
