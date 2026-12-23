@@ -396,12 +396,9 @@ function launch!(m::DeviceMethod, numbers::Array{Int}, results::Tuple, inputs::T
 end
 
 # Nothing checks an index inside a slot, so the arrays are checked before.
-function check_slots(slots::Int, numbers, results::Tuple, inputs::Tuple)
-    foreach_of(x -> _check_slots(slots, x), (numbers, results..., inputs...))
-end
-@inline foreach_of(f, x::Tuple...) = (map(f, x...); nothing)
+check_slots(slots::Int, numbers, results::Tuple, inputs::Tuple) = _check_slots(slots, (numbers, results, inputs))
 _check_slots(slots::Int, x) = nothing
-_check_slots(slots::Int, x::Several) = foreach_of(y -> _check_slots(slots, y), Tuple(x))
+_check_slots(slots::Int, x::Several) = (_entries(_check_slots, slots, x); nothing)
 _check_slots(slots::Int, x::AbstractArray) = size(x, ndims(x)) == slots || throw(DimensionMismatch(
     "a method of $slots slots got an array of the size $(size(x)), whose last axis is not the slots"))
 

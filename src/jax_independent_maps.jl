@@ -968,7 +968,7 @@ end
 function _jax_failures(ctx, lines, hi::AbstractString)
     values = Set{Tuple{String,String}}()
     shapes = Tuple{String,Tuple{String,String}}[]
-    outside(code) = !any(m -> _jax_binds(lines, m.match), eachmatch(r"(?<![\w.])[A-Za-z_]\w*", code))
+    outside(code) = _jax_reads_outside(lines, code)
     failure(m) = (String(m[3]), String(m[5]))
     for line in lines
         for (condition, message) in _jax_empty_accesses(ctx, line, hi)
@@ -1026,6 +1026,9 @@ _jax_binds(lines, name) = any(lines) do line
     occursin(Regex("^\\s*\\(?(?:\\w+, )*" * name * "(?:, \\w+)*,?\\)? = "), line) ||
         occursin(Regex("(?:\\bdef \\w+\\(|\\blambda )[^:]*\\b" * name * "\\b"), line)
 end
+# Whether `code` reads only names that `lines` do not bind.
+_jax_reads_outside(lines, code) =
+    !any(m -> _jax_binds(lines, m.match), eachmatch(r"(?<![\w.])[A-Za-z_]\w*", code))
 
 # The accesses in `line` that fail where an axis is empty: the condition for
 # that (`nothing` where it is written otherwise) and the message. None for an

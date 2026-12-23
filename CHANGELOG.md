@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.274
+## 0.2.277
 
 - `cpp_source` translates arrays with three axes inside a kernel, in both
   runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
@@ -48,7 +48,7 @@ are recorded in the git history only.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
 
-## 0.2.273
+## 0.2.276
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -66,8 +66,9 @@ are recorded in the git history only.
   arm may run where the condition is false, because nobody reads its results
   there. `jax_source` then prints the arm without a branch. Every other target
   prints an ordinary branch and skips the work.
-- The code that prints JAX stays compiled when JSON or DataStructures loads after
-  this package. Before, the next text of the process took 31 s instead of 4 s.
+- The code that prints JAX stays compiled when JSON loads after this package, and
+  most of it when DataStructures does. With both, the next text of the process
+  took 30 s. It takes 6 s now, against 2 s without them.
 - `wgsl_source(kernel, inputs...; shared, want)` prints a kernel, or a method in
   the structured form, as a WebGPU compute shader with the JavaScript module that
   runs it for many items at once. It is for simulation, without gradients, and
@@ -113,10 +114,10 @@ are recorded in the git history only.
   32 bytes per call there.
 - **Fixed:** in `prepare_nonallocating`, a scan with named history columns,
   `history = (a = 0.0, b = 0.0)`, allocated 96 bytes per call.
-- **Fixed:** a method prepared with `prepare_nonallocating(procedure)` allocated
-  on every call when it had 32 inputs or more. An input that the method writes
-  before it reads it is no longer copied in, and a loop that carries many arrays
-  compiles to less code.
+- **Fixed:** a method prepared with `prepare_nonallocating(procedure)` or
+  `prepare_device` allocated on every call when it had about 30 inputs or more.
+  An input that the method writes before it reads it is no longer copied in, and
+  a loop that carries many arrays compiles to less code.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
@@ -161,6 +162,62 @@ are recorded in the git history only.
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
 - **Fixed:** `js_source` translates a plate whose cells the bound data split
   into groups again. Since 0.2.267 it stopped with `iterate`.
+
+## 0.2.275
+
+- `jax_source`: `floor`, `ceil`, `round` and `trunc` to an integer type raise
+  an `InexactError` where the rounded value does not fit the type, as in Julia
+  and as `Int(x)` does. `floor(Int, NaN)` gave 0 and `floor(Int, 1e19)` gave
+  9223372036854775807. In a `Float32` module without JAX's 64-bit mode, a value
+  beyond 32 bits raises too. Rounding an integer keeps every digit; it went
+  through a float before.
+- `jax_source`: a broadcast over the type, `floor.(Int, x)`, translates. The
+  module it gave before was not valid Python.
+- `jax_source`: a loop whose two bounds are run-time integers of different
+  widths runs. With JAX's 64-bit mode on, a caller's int32 value beside an
+  int64 bound stopped with a `TypeError` from `fori_loop`.
+- `jax_source`: a `for` loop makes its runtime checks as it steps and reports
+  the first one that failed after its last step, once. Each step reported its
+  own before, which kept XLA from optimizing the loop: ten thousand steps with
+  an index check took 480 us and take 60. The error is still the one Julia
+  throws. `while` loops and scans still report at each step.
+
+## 0.2.274
+
+- **Breaking:** a method of a kernel object returns the value for its own
+  arguments, whatever the other methods call. Before, all calls of one method,
+  one inverse or one bound child could silently get the result of one of them:
+  - Two methods with an argument `a`, one calling `moved(a)` and the other
+    `moved(w)` with `w = 2a`, both returned `moved(a)`.
+  - `extract(normal; want = (:logpdf, :quantile))` returned the supplied `x` as
+    the quantile. An `x` is now the argument of the density alone, so a kernel
+    that supplied only `p` and wanted both has to supply `x` as well.
+  - A local variable of a method with the name of another method was taken for
+    that method's result.
+
+  Methods that make the same call, such as `standardized(x)`, still share it.
+- **Breaking:** the declared return type of an inverse converts its result, as
+  that of any other method does since 0.2.270. With
+  `inv(reduced, z::Float64)::Float32 = z * factor`, `inv(reduced, z)` is a
+  `Float32`; the type was ignored before. A value that does not fit throws an
+  `InexactError`. Drop the return type of an inverse that relied on it being
+  ignored.
+
+## 0.2.273
+
+- `flatppl_source` accepts a `NamedTuple`, a tuple, an immutable struct and a
+  vector of structs as an input, also nested and with integer fields. Before,
+  it refused them, and `jax_source` did not. The program holds the value as a
+  record, so the kernel reads `table.x` as `port1.x`. A call with a record runs
+  the method that Julia selects for the original type.
+- New: `ReactiveKernels._flatppl_input(x)`. A package adds a method for its own
+  type to give the form that a FlatPPL program reads, such as a `NamedTuple` of
+  plain arrays.
+- `flatppl_source` translates dotted calls in an ordinary Julia helper, such as
+  `f(x, b) = sum(b .* x)`. Before, only a kernel or an `@traceable` helper could
+  use them.
+- Documentation: `register_source_provider!` also gives `flatppl_source` a
+  kernel to translate in place of a package function.
 
 ## 0.2.272
 

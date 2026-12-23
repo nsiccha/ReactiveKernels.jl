@@ -571,6 +571,58 @@ end
     result = UInt32(n)
     return result
 end
+# Rounding to an integer type raises where the rounded value does not fit it.
+@kernel jax_limit_floor(x::Float64) = begin
+    result = floor(Int, x)
+    return result
+end
+@kernel jax_limit_ceil(x::Float64) = begin
+    result = ceil(Int, x)
+    return result
+end
+@kernel jax_limit_round(x::Float64) = begin
+    result = round(Int, x)
+    return result
+end
+@kernel jax_limit_trunc(x::Float64) = begin
+    result = trunc(Int, x)
+    return result
+end
+@kernel jax_limit_round_uint8(x::Float64) = begin
+    result = Int(round(UInt8, x))
+    return result
+end
+@kernel jax_limit_floors(x::Float64) = begin
+    result = sum(floor.(Int, [1.5, x]))
+    return result
+end
+@kernel jax_limit_floor_integer(n::Int) = begin
+    result = floor(Int, n)
+    return result
+end
+# A loop from a run-time number to one the loop before it computed: a caller's
+# int32 `n` beside an integer of the module's own type.
+@traceable function jax_count_between(n, base)
+    top = 0
+    rest = n
+    while rest > 0
+        top += rest
+        rest = div(rest, base)
+    end
+    steps = 0
+    for i in n+1:top+1
+        steps += i
+    end
+    return steps
+end
+@kernel jax_limit_bounds(n::Int, base::Int) = begin
+    result = jax_count_between(n, base)
+    return result
+end
+@kernel jax_limit_open_bounds(n, base) = begin
+    result = jax_count_between(n, base)
+    return result
+end
 # A division by a run-time number in a loop, of a dividend the loop carries.
 @traceable function jax_digit_sum(x, n, base)
     total = 0
@@ -629,7 +681,15 @@ assert not failures, "\n".join(map(str, failures))
              (:jax_limit_uint32, (:n,), "InexactError", ((7,), (-1,), (3_000_000_000,), (2^32,))),
              (:jax_limit_signed, (:n,), "InexactError", ((7,), (-1,))),
              (:jax_limit_open_division, (:a, :b), "DivideError", ((7, 2), (0, -1), (lowest, -1))),
-             (:jax_limit_open_uint32, (:n,), "InexactError", ((7,), (-1,))))
+             (:jax_limit_open_uint32, (:n,), "InexactError", ((7,), (-1,))),
+             ((name, (:x,), "InexactError", ((7.5,), (-7.5,), (6.5,), (NaN,), (Inf,), (-Inf,),
+                (-2.0^31,), (2.0^31,), (3e9,), (1e19,), (-2.0^63,)))
+              for name in (:jax_limit_floor, :jax_limit_ceil, :jax_limit_round, :jax_limit_trunc))...,
+             (:jax_limit_round_uint8, (:x,), "InexactError", ((254.6,), (255.6,), (-0.4,), (-1.0,), (NaN,))),
+             (:jax_limit_floors, (:x,), "InexactError", ((7.5,), (NaN,), (1e19,))),
+             (:jax_limit_floor_integer, (:n,), "InexactError", ((7,), (2^24 + 1,), (2^53 + 1,))),
+             (:jax_limit_bounds, (:n, :base), "", ((9, 2), (100, 3))),
+             (:jax_limit_open_bounds, (:n, :base), "", ((9, 2), (100, 3))))
     narrow(v) = !(v isa Integer) || typemin(Int32) <= v <= typemax(Int32)
     rows = Dict("32" => String[], "64" => String[])
     sources = Pair{String,Any}[]
