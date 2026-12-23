@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.271
+## 0.2.273
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -135,6 +135,24 @@ are recorded in the git history only.
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
 - **Fixed:** `js_source` translates a plate whose cells the bound data split
   into groups again. Since 0.2.267 it stopped with `iterate`.
+
+## 0.2.272
+
+- `jax_source` writes a broadcast of `zero`, `one`, `oneunit`, `inv`, `float`,
+  `iszero`, `isone`, `deg2rad` or `rad2deg` as one array expression: `zero.(x)`
+  is `jnp.zeros_like(x)`, as `zero(x)` is. Before, the module got a second
+  function and the call was `jnp.vectorize(_zero)(x)`. `prepare_data` and the
+  `:chains` plate layout do the same. The values are unchanged.
+
+## 0.2.271
+
+- The gradient of a `prepare_nonallocating` kernel no longer allocates for a
+  matrix flattened with `vec`, or a vector reshaped to a matrix, in two cases
+  that 0.2.262 left out: beside the unnamed result of another step, as in
+  `X * b .+ vec(sum(W; dims = 2))`, and where the program declares types, as in
+  `s::Vector{Float64} = vec(A)`. Each cost 144 B per gradient on Julia 1.10.
+  A flattened matrix read only by one matrix product, by one `hcat`, or several
+  times by one elementary dotted expression no longer allocates either.
 
 ## 0.2.270
 

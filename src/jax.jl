@@ -10608,6 +10608,23 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
                                         v.origin, v.field_extents))
 end
 
+# Functions of one number that Julia defines by a single elementwise expression
+# (`inv(x)` is `one(x) / x`). A broadcast writes that expression on the whole
+# array (`jnp.zeros_like(x)`), where another function without a `jax.numpy`
+# name is a helper under `jnp.vectorize`. The real ones take real numbers only:
+# Julia has other methods of theirs for complex numbers.
+const _JAX_FILLS = (zero, one, oneunit)
+const _JAX_REAL_EXPRESSIONS = (inv, float, iszero, isone, deg2rad, rad2deg)
+function _jax_array_expression(ctx::_JaxContext, f, args::Vector{_PyVal})
+    length(args) == 1 || return nothing
+    x = only(args)
+    x.T isa Type || return nothing
+    any(g -> g === f, _JAX_FILLS) && x.T <: Number &&
+        return _jax_call(ctx, f === zero ? zero : one, args)
+    any(g -> g === f, _JAX_REAL_EXPRESSIONS) && x.T <: Real || return nothing
+    _jax_call(ctx, f, [_jax_bind!(ctx, :operand, x)])
+end
+
 function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     R = maximum((_jax_rank(a.T) for a in args); init = 0)
     referenced = [a.T isa _JaxAggregate && a.T.T <: Ref for a in args]
@@ -10654,6 +10671,7 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
                       _jax_broadcast_padded(meta, R))
     end
     v = _jax_elementwise_call(ctx, f, scalars)
+    v === nothing && (v = _jax_array_expression(ctx, f, scalars))
     v === nothing || return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                                    _jax_broadcast_padded(meta, R))
     direct_char = !any(a -> a.T === Char, scalars) ||
