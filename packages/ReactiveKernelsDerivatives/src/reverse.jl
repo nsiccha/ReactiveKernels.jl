@@ -96,7 +96,7 @@ function total!(w::Sweep, x::Symbol)
     name = fresh!(b, string(x, "_bar"))
     b.types[name] = b.types[x]
     b.parent[name] = size_name(b, x)
-    push!(b.steps, Written(name, new))
+    push!(b.steps, Written(name, new, true))
     name
 end
 

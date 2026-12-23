@@ -7,8 +7,25 @@ struct Scope
     mod::Module
 end
 Base.copy(s::Scope) = Scope(copy(s.names), s.mod)
-"What a name holds after a branch that assigned it: one of two values."
-struct SetInBranch end
+"What a name holds that cannot be read here, and why."
+struct Unreadable
+    why::String
+end
+const SET_IN_BRANCH = Unreadable("is assigned inside a branch and read after it")
+const NOT_SET = Unreadable("is read before it is set")
+
+bound_name(x) = nothing
+bound_name(x::Symbol) = x
+bound_name(x::Expr) = x.head in (:(=), :(::)) ? bound_name(x.args[1]) : nothing
+# The names a `let` body declares with `local`. They are its own from its first
+# line on; those of a `let` inside it are not.
+local_names!(names, x) = names
+function local_names!(names, x::Expr)
+    x.head === :let && return names
+    x.head === :local && union!(names, filter(!isnothing, map(bound_name, x.args)))
+    foreach(a -> local_names!(names, a), x.args)
+    names
+end
 
 const LOOPS = (:for, :while, :generator, :comprehension, :typed_comprehension, :flatten)
 
@@ -16,7 +33,7 @@ lower!(b::Builder, s::Scope, x) = x
 lower!(b::Builder, s::Scope, ::LineNumberNode) = nothing
 function lower!(b::Builder, s::Scope, x::Symbol)
     if haskey(s.names, x)
-        s.names[x] isa SetInBranch && refuse("`", x, "` is assigned inside a branch and read after it")
+        s.names[x] isa Unreadable && refuse("`", x, "` ", s.names[x].why)
         return s.names[x]
     end
     isdefined(s.mod, x) || refuse("`", x, "` is not defined in ", s.mod)
@@ -44,10 +61,11 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         inside = copy(s)
         bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
         foreach(a -> lower!(b, inside, a), bindings)
-        # What the head of the `let` binds is new. Any other name of the outside
-        # is the same variable inside.
-        own = Set{Any}(Meta.isexpr(a, :(=), 2) ? (Meta.isexpr(a.args[1], :(::), 2) ? a.args[1].args[1] : a.args[1]) : a
-                       for a in bindings)
+        # What the head of the `let` binds or its body declares `local` is new.
+        # Any other name of the outside is the same variable inside.
+        declared = local_names!(Set{Symbol}(), args[2])
+        foreach(name -> inside.names[name] = NOT_SET, declared)
+        own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
         result = lower!(b, inside, args[2])
         for (name, value) in inside.names
             haskey(s.names, name) && !(name in own) && (s.names[name] = value)
@@ -121,7 +139,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no)
         Block(arm.steps, Any[checked], arm.sizes)
     end
     # An `if` has no names of its own, so these are seen after it.
-    foreach(name -> s.names[name] = SetInBranch(), assigned)
+    foreach(name -> s.names[name] = SET_IN_BRANCH, assigned)
     types = Type[atom_type(b, only(block.results)) for block in blocks]
     allequal(types) || refuse("a branch gives ", join(types, " or "))
     name = fresh!(b, :chosen)

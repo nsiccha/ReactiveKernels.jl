@@ -15,6 +15,8 @@ end
 struct Written
     name::Symbol
     expression::Any
+    # Whether its value is an array that nobody else can hold.
+    new::Bool
 end
 
 struct Block

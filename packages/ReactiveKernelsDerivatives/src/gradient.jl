@@ -89,7 +89,7 @@ end
 function made_here(b::Builder, c)
     s = get(b.definitions, c, nothing)
     s isa Statement ? s.dotted || s.f === transposed_times || s.f === (*) :
-        any(s -> s isa Written && s.name === c, b.steps)
+        any(s -> s isa Written && s.new && s.name === c, b.steps)
 end
 
 # The assignments as a kernel's definition. The results get their names last.
@@ -187,7 +187,7 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")
     name = fresh!(b, only_name(r))
     b.types[name] = T
-    push!(b.steps, Written(name, Expr(:call, op, inputs...)))
+    push!(b.steps, Written(name, Expr(:call, op, inputs...), false))
     Any[name]
 end
 only_name(r::Recipe) = first(r.outputs).name

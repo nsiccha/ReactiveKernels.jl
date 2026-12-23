@@ -167,6 +167,15 @@ end
         s
     end
 end
+@kernel local_to_a_let(q::Vector{Float64}) = begin
+    lp = begin
+        s = q[1]
+        let t = 2.0
+            local s = t
+        end
+        s * q[2]
+    end
+end
 @kernel set_in_a_branch(q::Vector{Float64}, first_one::Bool) = begin
     lp = begin
         if first_one
@@ -184,6 +193,11 @@ const Record = @NamedTuple{y::Vector{Float64}}
 @kernel from_a_field(q::Vector{Float64}, rec::Record) = begin
     lp = dot(rec.y, q)
 end
+pick(rec; key) = getfield(rec, key)
+@kernel from_a_call(q::Vector{Float64}, rec::Record) = begin
+    picked = pick(rec; key = :y)
+    lp = dot(picked, q)
+end
 @kernel counts_as_data(q::Vector{Float64}, k::Vector{Int}) = begin
     lp = dot(k, q) + q[1]^2
 end
@@ -194,12 +208,15 @@ end
     @test slope(larger_beside_q, [0.3, 0.1, 0.2], [0.5]) == [1.5, 2.5, 3.5]
     @test slope(tuple_as_data, [0.3], [0.5]) == [3.0]
     @test prepare(gradient_kernel(set_in_a_let; active = :q))([0.3]) == (lp = 0.6, q_bar = [2.0])
+    @test slope(local_to_a_let, [-0.4, 0.3]) ≈ [0.3, -0.4]
     @test_throws "`scale` is assigned inside a branch" gradient_kernel(set_in_a_branch; active = :q)
     _, x_bar, y_bar = prepare(gradient_kernel(two_inputs; active = (:x, :y)))([1.0, 2.0], [3.0, 4.0])
     @test x_bar == y_bar == [8.0, 12.0] && x_bar !== y_bar
     rec = (; y = [1.0, 2.0])
-    given = slope(from_a_field, [3.0, 4.0], rec)
-    @test given == rec.y && given !== rec.y
+    for kernel in (from_a_field, from_a_call)
+        given = slope(kernel, [3.0, 4.0], rec)
+        @test given == rec.y && given !== rec.y
+    end
     @test slope(counts_as_data, [0.5, 1.0], [1, 2]) == [2.0, 2.0]
 end
 
