@@ -46,6 +46,42 @@ end
     return total
 end
 
+# An assignment in a `let` changes the variable around it, unless the `let`
+# declares the name as its own.
+@kernel outer_write(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
+                    a::Float64, b::Float64, sigma::Float64) = begin
+    mu = a .+ b .* x
+    scales = sigma .* w
+    cells = plate(y, mu, scales) do yi, mi, si
+        begin
+            c = 1.0
+            let
+                c = 2.0
+            end
+            -log(si) - c * ((yi - mi) / si)^2
+        end
+    end
+    total = sum(cells)
+    return total
+end
+@kernel own_write(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
+                  a::Float64, b::Float64, sigma::Float64) = begin
+    mu = a .+ b .* x
+    scales = sigma .* w
+    cells = plate(y, mu, scales) do yi, mi, si
+        begin
+            c = 1.0
+            let
+                local c
+                c = 2.0
+            end
+            -log(si) - c * ((yi - mi) / si)^2
+        end
+    end
+    total = sum(cells)
+    return total
+end
+
 fits(k) = count(x -> x isa RK._LSWeightedStatistics, k.constants)
 native(x, w, y, a, b, sigma) = sum(eachindex(y); init=0.0) do i
     s = sigma*w[i]
@@ -95,6 +131,34 @@ end
     @test_throws RK._LSUnsupported proof(late_converting,Float64)
     unchanged = :(begin local t::Float64; t=log(s); identity(t) end)
     @test first(proof(unchanged,Float64)) == RK._ls_monomial(:logscale)
+
+    # A bare `local` declares no type. Its name is a variable of its own scope:
+    # the value and the declared type of a name around it are not its own.
+    @testset "$ex" for (ex, value) in (
+            (:(begin local t; t=log(s); t end), RK._ls_monomial(:logscale)),
+            (:(begin t=log(s); let; local t; t=1.0; end; t end), RK._ls_monomial(:logscale)),
+            (:(begin local t::Float64; t=log(s); let; local t; t=1; end; t end), RK._ls_monomial(:logscale)),
+            (:(begin t=1.0; let t=2.0; t=3.0; end; t end), RK._ls_scalar(1.0)),
+            (:(begin t=1.0; let; t=log(s); end; t end), RK._ls_monomial(:logscale)))
+        @test first(proof(ex,Float64)) == value
+    end
+    @testset "$ex" for ex in (
+            :(begin t=log(s); let; local t; t; end end),
+            :(begin t=log(s); let; local t::Float64; t; end end),
+            :(begin local t::Float64; t=log(s); let; t=1; end; t end))
+        @test_throws RK._LSUnsupported proof(ex,Float64)
+    end
+end
+@testset "a let in a weighted cell: $label" for (label, model, c) in (
+        ("writes the name around it", outer_write, 2.0), ("writes its own name", own_write, 1.0))
+    x, y = sin.(1:160), cos.(1:160)
+    w = [isodd(i) ? 0.75 : 1.5 for i in 1:160]
+    k = prepare(model; bound=(;x,w,y))
+    literal = prepare(model; bound=(;x,w,y), bound_statistics=false)
+    expected = sum(i -> -log(0.8w[i]) - c*((y[i] - 0.2 + 0.5x[i])/(0.8w[i]))^2, 1:160)
+    @test fits(k) == 1
+    @test k(0.2,-0.5,0.8) ≈ expected
+    @test literal(0.2,-0.5,0.8) ≈ expected
 end
 @testset "custom broadcast cell types retain the checked weighted fallback" begin
     for n in (0, 40, 160)

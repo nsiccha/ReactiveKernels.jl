@@ -42,6 +42,8 @@ function _ls_poly_declarations!(declarations::Dict{Symbol,Any}, ex, mod)
     ex isa Expr && !(ex.head in (:let, :function, :->, :quote, :inert)) || return
     if ex.head === :local
         for declaration in ex.args
+            # A bare name declares no type (`_ls_scope` gives it its scope).
+            declaration isa Symbol && continue
             Meta.isexpr(declaration, :(::), 2) && declaration.args[1] isa Symbol || _ls_unknown()
             annotation = declaration.args[2]
             T = annotation isa Type ? annotation : _rw_resolve(annotation, mod)
@@ -57,6 +59,28 @@ function _ls_poly_declarations!(declarations::Dict{Symbol,Any}, ex, mod)
     end
 end
 
+# The names a scope's `local` statements declare, outside its nested scopes.
+function _ls_own_names!(own::Set{Symbol}, ex)
+    ex isa Expr && !(ex.head in (:let, :function, :->, :quote, :inert)) || return own
+    for a in ex.args
+        name = ex.head === :local && Meta.isexpr(a, :(::), 2) ? a.args[1] : a
+        ex.head === :local && name isa Symbol ? push!(own, name) : _ls_own_names!(own, a)
+    end
+    own
+end
+# The value of the body of a `let` or a function, whose own names are `own`. A
+# name the body declares is a new variable: it has neither the value nor the
+# declared type of a variable of that name around it, and no value (`nothing`)
+# before the body assigns one.
+function _ls_scope(body, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any},
+        declarations::Dict{Symbol,Any}, own = _ls_own_names!(Set{Symbol}(), body))
+    for name in own
+        env[name], types[name] = nothing, Any
+        delete!(declarations, name)
+    end
+    _ls_poly(body, env, mod, depth, types, declarations)
+end
+
 # Interpret only pure, supported operations. A guard must be decidable under
 # the same positive-scale assumption used at evaluation. Never enter its
 # inactive arm, even while analyzing the program. Carry each expression's
@@ -67,7 +91,10 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         declarations::Dict{Symbol,Any})
     depth < 100 || _ls_unknown()
     sub(a) = _ls_poly(a, env, mod, depth + 1, types, declarations)
-    ex isa Symbol && haskey(env, ex) && return (env[ex], get(types, ex, Any))
+    if ex isa Symbol && haskey(env, ex)
+        env[ex] === nothing && _ls_unknown()
+        return (env[ex], get(types, ex, Any))
+    end
     if ex isa Union{GlobalRef,Symbol,Real}
         x = ex isa Real ? ex : _rw_resolve(ex, mod)
         x isa Union{Int,Float64,Irrational} && isfinite(x) || _ls_unknown()
@@ -94,8 +121,19 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         return value
     elseif ex.head === :let
         inner, inner_types, inner_declarations = copy(env), copy(types), copy(declarations)
-        _ls_poly(ex.args[1], inner, mod, depth + 1, inner_types, inner_declarations)
-        return _ls_poly(ex.args[2], inner, mod, depth + 1, inner_types, inner_declarations)
+        header, body = ex.args
+        _ls_poly(header, inner, mod, depth + 1, inner_types, inner_declarations)
+        own = _ls_own_names!(Set{Symbol}(), body)
+        value = _ls_scope(body, inner, mod, depth + 1, inner_types, inner_declarations, own)
+        for b in (Meta.isexpr(header, :block) ? header.args : Any[header])
+            name = Meta.isexpr(b, :(=), 2) ? b.args[1] : b
+            name isa Symbol && push!(own, name)
+        end
+        # Any other name the body assigns is the variable around the `let`.
+        for name in keys(env)
+            name in own || (env[name] = inner[name]; types[name] = get(inner_types, name, Any))
+        end
+        return value
     elseif ex.head === :if
         flag, _ = sub(ex.args[1])
         flag isa Bool || _ls_unknown()
@@ -139,7 +177,7 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         names === nothing && _ls_unknown()
         body = _pr_tail_value(prog.args[2])
         _inline_contains_return(body) && _ls_unknown()
-        return _ls_poly(body, _dict_from(Dict{Symbol,Any}, _zip(names, args)),
+        return _ls_scope(body, _dict_from(Dict{Symbol,Any}, _zip(names, args)),
             _kernel_endpoint_source_module(f), depth + 1,
             _dict_from(Dict{Symbol,Any}, _zip(names, argument_types)), Dict{Symbol,Any}())
     end
@@ -238,7 +276,7 @@ function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     body = _pr_tail_value(ast.args[2])
     _inline_contains_return(body) && return nothing
     poly = try
-        first(_ls_poly(body, env, @__MODULE__, 0,
+        first(_ls_scope(body, env, @__MODULE__, 0,
             _dict_from(Dict{Symbol,Any}, _zip(names, cell_types)), Dict{Symbol,Any}()))
     catch err
         err isa _LSUnsupported || rethrow()
