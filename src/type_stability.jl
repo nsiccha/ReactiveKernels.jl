@@ -92,8 +92,11 @@ end
 # distinct operation types, and a per-type instance of this query was 8 s of
 # the atlas `problem` stage (2001 instances). `Base._return_type` is the
 # inference `_promote_op` performs, without a generated wrapper per type.
+# The impossible argument is looked for by a loop (`_any_of`): `any` over a
+# list of unknown type asks `Base._any`, which SparseArrays extends, and a
+# caller that passes such a list would be dropped from the package image.
 Base.@nospecializeinfer function _inferred_recipe_type(@nospecialize(op), input_types)
-    any(T -> T === Union{}, input_types) && return nothing
+    _any_of(T -> T === Union{}, input_types) && return nothing
     T = Base._return_type(op, Core.apply_type(Tuple, input_types...))
     T === Union{} ? nothing : T
 end

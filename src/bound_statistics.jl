@@ -1495,13 +1495,20 @@ end
 function _ls_outline_products(p, candidates, bound)
     _, residual, dataonly = _partial_split(p, bound)
     id(v) = canon_id(p.graph, v.id)
-    design(v) = id(v) in dataonly && typeintersect(valtype(v), AbstractMatrix) !== Union{}
+    design(@nospecialize(v)) = canon_id(p.graph, getfield(v, :id)) in dataonly &&
+        typeintersect(valtype(v), AbstractMatrix) !== Union{}
     needed = Set(id(v) for r in candidates for v in r.inputs)
     outlines = Dict{Int,Any}()
     for r in Iterators.reverse(residual)
         length(r.outputs) == 1 && !r.effectful && id(only(r.outputs)) in needed || continue
-        union!(needed, (id(v) for v in r.inputs))
-        _any_of(design, r.inputs) || continue
+        union!(needed, _operand_ids(p.graph, r.inputs))
+        # By position: `_any_of` over the operands is compiled per operand tuple.
+        designed = false
+        operands = r.inputs::Tuple
+        for position in 1:length(operands)
+            designed |= design(operands[position])
+        end
+        designed || continue
         parts = _partial_split_parts(r; factors = true)
         parts === nothing && continue
         ports = first(_kernel_split_spec(parts.native))
@@ -1545,7 +1552,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         total === nothing && continue
         id = canon_id(g, only(r.outputs).id)
         id in wanted && continue
-        any(q -> q !== total && any(v -> canon_id(g, v.id) == id, q.inputs), p.recipes) && continue
+        _any_of(q -> q !== total && id in _operand_ids(g, q.inputs), p.recipes) && continue
         push!(candidates, r)
     end
     isempty(candidates) && return p
@@ -2267,7 +2274,10 @@ _ls_dropped_constant(r::Recipe) =
                    _BoundConstant{<:_LSWeightedStatistics}}
 function _ls_unread_statistics(g::Graph, recipes::Vector{Recipe})
     any(_ls_dropped_constant, recipes) || return recipes
-    read = Set{ValueId}(canon_id(g, v.id) for r in recipes for v in r.inputs)
+    read = Set{ValueId}()
+    for r in recipes
+        union!(read, _operand_ids(g, r.inputs))
+    end
     filter(r -> !_ls_dropped_constant(r) || canon_id(g, only(r.outputs).id) in read, recipes)
 end
 

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.277
+## 0.2.282
 
 - `ReactiveKernels.ProceduresJAX.jax_driver(cut)` prints the loop of `run_cut`
   in Python, and `ReactiveKernels.js_driver(cut)` in JavaScript. A method cut at
@@ -39,7 +39,7 @@ are recorded in the git history only.
 - A printed JAX method that runs without `jax.jit` can check a NumPy number
   inside a branch or a loop. `checkify` refused it with a `TypeError`.
 
-## 0.2.276
+## 0.2.281
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to
   JAX and to the device form of a method, with the label as a run-time argument.
@@ -96,8 +96,8 @@ are recorded in the git history only.
   before, until 256 in a row have had the same ones.
 - It also keeps the storage of a kernel with several outputs, or with a plate or
   a scan, that a loop or a comprehension calls, unless a result may be one of its
-  arguments; of a comprehension of arrays or records, `[(; value, slope) for …]`;
-  and of `stack` of such a list.
+  arguments; of a comprehension of arrays or records that it makes itself,
+  `[(; value, slope) for …]`; and of `stack` of a list of arrays.
 - It takes a statement with several results, `value, slope = g(x)`, which it
   refused, loops with `break` and `continue`, and stores of whole columns and
   ranges, `x[:, k] = v`.
@@ -109,6 +109,9 @@ are recorded in the git history only.
   `prepare_device` allocated on every call when it had about 30 inputs or more.
   An input that the method writes before it reads it is no longer copied in, and
   a loop that carries many arrays compiles to less code.
+- **Fixed:** `prepare_nonallocating(procedure)`, `prepare_single` and
+  `prepare_device` compiled a method with a loop again each time it was prepared.
+  For a NUTS step that took 7 s. The compiled code is used again now.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
@@ -153,6 +156,65 @@ are recorded in the git history only.
   the matrix `m`, so a store into either reaches the other. `v` was a copy.
 - **Fixed:** `js_source` translates a plate whose cells the bound data split
   into groups again. Since 0.2.267 it stopped with `iterate`.
+- **Fixed:** code that builds a kernel, compiled into the package or into a
+  package that uses it, stays in use when a package compares its own type with
+  a `Symbol`, as NLopt does. Since 0.2.271 a part of it was compiled again.
+- **Fixed:** in the portable runtime of `cpp_source`, an array made in the call
+  of another kernel, as in `fill_kernel(zeros(n), x)`, is filled in place again.
+  Since 0.2.261 that kernel copied it first, which took twice the memory.
+
+## 0.2.280
+
+- `flatppl_source`: a derivative rule translates in a plain call, a dotted call
+  or a plate cell if an operation of its graph has parts that read only some
+  arguments, or is a sum. `rk_affine_logistic(lo, hi, u)`, the transform to an
+  interval, translated only inside a branch.
+- `flatppl_source`: `min(1, n)` is written as 1 and `max(1, n)` as `n` if `n` is
+  the length of a vector or a size of a matrix, since no array is empty. FlatPPL
+  could not compile `view(u, 1:min(1, length(u)))`, which starts an ordered vector.
+- `flatppl_source`: a plate over the rows of a ragged cell can read a scalar that
+  all cells share, such as one `sigma` for series of different lengths. It
+  stopped with `unaligned ragged inputs`.
+
+## 0.2.279
+
+- `cpp_source` translates `maximum` and `minimum` over one dimension of a
+  matrix of numbers, in both runtimes: `minimum(A; dims = 2)`,
+  `maximum(f, A; dims = 1)`, and either with an `init` of the type of the
+  values. `dims` is written as `1` or `2`, as for `sum`. They raised a
+  `CppEmissionError` before; `jax_source` already translated the forms without
+  `init`.
+
+## 0.2.278
+
+- The device form (`prepare_device`) takes a kernel that divides an array by an
+  exponential, such as `(y .- mu) ./ exp(log_sigma)`. It stopped with a
+  `MethodError` about `_place(::Type{Union{}}, …)` before.
+- New optional package `packages/ReactiveKernelsDerivatives`, with its own
+  changelog: `gradient_kernel` writes the gradient of a kernel without loops as
+  another ordinary kernel. ReactiveKernels itself does not depend on it.
+
+## 0.2.277
+
+- KernelAbstractions 0.10 is accepted beside 0.9.34 and later 0.9 versions.
+  Since 0.2.247 an environment that held 0.10 was refused when it resolved,
+  also when it never loaded the extension.
+
+## 0.2.276
+
+- **Breaking:** `merge` and `compose` refuse two different computations of one
+  name. If `model` computes `y = exp(x)` and `mine` computes `y = 1 + x`,
+  `merge(model, mine)` kept one of them without a message, and which one could
+  depend on the order of the arguments. It is now an `ArgumentError` that names
+  the value, as a second assignment in one kernel has been since 0.2.0. Give
+  one of the two its own name, pick the later one with `replace`, or declare
+  one with `@recipe` as another way to compute the same value. Equal
+  computations, and a value that is an input of the other kernel, merge as
+  before.
+- `merge(base, fragment; replace = (:y,))` computes `y` as `fragment` does, and
+  everything in `base` that reads `y` reads the new value. `compose` takes the
+  same keyword. An equal computation under another name, and what a called
+  kernel derives from its own result, keep their values.
 
 ## 0.2.275
 

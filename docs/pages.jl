@@ -2,6 +2,7 @@ const SITE_PAGES = [
     "Start" => ["ReactiveKernels" => "index.md"],
     "Guides" => [
         "Graphs and queries" => "graphs.md",
+        "Merged kernels" => "merging.md",
         "Bound data" => "bound-data.md",
         "Position batching" => "position-batching.md",
         "Sequential recurrences" => "scan.md",

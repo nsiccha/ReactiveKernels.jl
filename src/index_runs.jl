@@ -95,8 +95,8 @@ function _partial_index_runs(p::Plan,bound_values::Vector{Value})
         total===nothing && continue
         id=canon_id(g,only(r.outputs).id)
         id in wanted && continue
-        any(q -> q!==total && any(v->canon_id(g,v.id)==id,q.inputs),p.recipes) && continue
-        union!(needed,(canon_id(g,v.id) for v in r.inputs))
+        _any_of(q -> q!==total && id in _operand_ids(g,q.inputs),p.recipes) && continue
+        union!(needed,_operand_ids(g,r.inputs))
     end
     isempty(needed) && return p
     for r in Iterators.reverse(p.recipes)
@@ -106,8 +106,8 @@ function _partial_index_runs(p::Plan,bound_values::Vector{Value})
         # (snag cell-factor-ad-r-b4e2a0f4). A gather that also reaches the
         # plate another way is read whole on that path, and keeps its runs.
         r.op isa _AuthoredPlateCellOp && continue
-        any(v->canon_id(g,v.id) in needed,r.outputs) || continue
-        union!(needed,(canon_id(g,v.id) for v in r.inputs))
+        _any_of(in(needed),_operand_ids(g,r.outputs)) || continue
+        union!(needed,_operand_ids(g,r.inputs))
     end
     bound=Set(canon_id(g,v.id) for v in bound_values)
     _,_,dataonly=_partial_split(p,bound)

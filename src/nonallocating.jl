@@ -1052,8 +1052,14 @@ Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospec
         end
         hit === nothing || return something(hit)
     end
+    # `Base.promote_op(f, argtypes...)` without the instance of it Julia would
+    # compile for every operation type asked about: its own two steps.
     T = try
-        Base.promote_op(f, argtypes...)
+        bottom = false
+        for index in 1:nfields(argtypes)
+            bottom |= getfield(argtypes, index) === Union{}
+        end
+        bottom ? Union{} : Base._return_type(f, Core.apply_type(Tuple, argtypes...))
     catch
         Any
     end
@@ -2356,7 +2362,11 @@ end
 # name (a `@traceable` helper's formals, a `@kernel` statement's inputs);
 # `shadowed` are names that hide a global function without being arguments (a
 # helper's static parameters).
-function _decompose_copy_update!(ctx, statements, result, f, types, names, shadowed)
+# Compiled once, not once per helper or statement operation `f` (a type of its
+# own each) and count of names.
+Base.@nospecializeinfer function _decompose_copy_update!(
+        ctx, statements, result, @nospecialize(f), types, @nospecialize(names),
+        @nospecialize(shadowed))
     if Meta.isexpr(result, :if)
         name = _update_tail_name(result)
         stores = name === nothing ? nothing : _update_tail_stores(result, name)
@@ -3300,8 +3310,10 @@ end
 # be (`_decompose_copy_update!`), over the statement's inputs: the array is
 # owned storage the program refills on every call, and the stores run where
 # the statement ran them. Any other block keeps its whole-recipe step.
-function _decompose_fused_update!(ctx::_FusedDecomposition, source::Expr, op,
-                                  input_types, params)
+# One compiled method for every statement: its operation has a type of its own.
+Base.@nospecializeinfer function _decompose_fused_update!(
+        ctx::_FusedDecomposition, source::Expr, @nospecialize(op), input_types,
+        @nospecialize(params))
     lines = _nonalloc_straight_line(source)
     lines === nothing && return nothing
     statements, body = lines
@@ -3394,7 +3406,10 @@ function _nonalloc_recipe_type(op::_AuthoredScanOp{K,A,I,H}, types,
                                               _scan_step_argument_types(op, types)))
     _scan_result_type(op, types, output)
 end
-_nonalloc_recipe_type(op::_AuthoredPlateOp, types, declared::Type = Any) =
+# A plate's type names its body kernel, so every plate has a type of its own:
+# these four are compiled once, not once per plate of the program being typed.
+Base.@nospecializeinfer _nonalloc_recipe_type(@nospecialize(op::_AuthoredPlateOp), types,
+                                              @nospecialize(declared::Type = Any)) =
     _plate_result_type(op, types, declared)
 
 # A declared array output (`y::Vector{Float64} = plate(...)`) fixes the
@@ -3408,8 +3423,9 @@ function _declared_array_layout(::Type{D}) where {D}
     (isconcretetype(E) ? E : nothing, rank === nothing ? nothing : rank - 1)
 end
 
-function _nonalloc_plate_eltype(op::_AuthoredPlateOp{K,A}, argtypes,
-                                declared::Type = Any) where {K,A}
+Base.@nospecializeinfer function _nonalloc_plate_eltype(
+        @nospecialize(op::_AuthoredPlateOp), argtypes, @nospecialize(declared::Type = Any))
+    A = _plate_atomic_positions(op)
     T = _authored_plate_result_eltype(op, argtypes)
     # A zero-axis broadcast returns the cell itself. Its array declaration
     # therefore describes that cell, not an outer array's element type.
@@ -3419,16 +3435,16 @@ function _nonalloc_plate_eltype(op::_AuthoredPlateOp{K,A}, argtypes,
     isconcretetype(T) && return T
     elements = _runtime_collect((i in A || argtypes[i] <: Number) ? argtypes[i] : eltype(argtypes[i])
         for i in eachindex(argtypes))
-    only(_nonalloc_plan_result_types(op.kernel, elements))
+    only(_nonalloc_plan_result_types(getfield(op, :kernel), elements))
 end
-function _nonalloc_plate_rank(op::_AuthoredPlateOp{K,A}, argtypes,
-                              declared::Type) where {K,A}
-    N = _plate_broadcast_rank(Val(A), argtypes)
+Base.@nospecializeinfer function _nonalloc_plate_rank(
+        @nospecialize(op::_AuthoredPlateOp), argtypes, @nospecialize(declared::Type))
+    N = _plate_broadcast_rank(Val(_plate_atomic_positions(op)), argtypes)
     N === nothing ? last(_declared_array_layout(declared)) : N
 end
 
-function _plate_result_type(op::_AuthoredPlateOp{K,A}, argtypes,
-                            declared::Type = Any) where {K,A}
+Base.@nospecializeinfer function _plate_result_type(
+        @nospecialize(op::_AuthoredPlateOp), argtypes, @nospecialize(declared::Type = Any))
     T = _nonalloc_plate_eltype(op, argtypes, declared)
     N = _nonalloc_plate_rank(op, argtypes, declared)
     N === 0 ? T : N === nothing ? Array{T} : Array{T,N}
@@ -5507,6 +5523,7 @@ end
 
 # The type of a named array: its step's buffer, or else its planned type.
 function _nonalloc_array_type(prog, name, owners, types)
+    name isa Symbol || return Any
     owner = get(owners, name, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
     slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, name, Any)
@@ -5593,8 +5610,8 @@ end
 # reshaped array itself: an undeclared local, or one whose declared type already
 # holds it. Otherwise the assignment converts, and the conversion has to run.
 function _nonalloc_keeps_declared(prog, declared, name, rhs, owners, types, definitions, constants)
-    haskey(declared, name) || return true
-    D = last(declared[name])
+    _symbol_haskey(declared, name) || return true
+    D = last(declared[name::Symbol])
     A = _nonalloc_array_type(prog, rhs.args[2], owners, types)
     D isa Type && A isa DataType || return false
     shape = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops),
@@ -5653,15 +5670,15 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
-        name, rhs = st.args
+        name, rhs = st.args[1]::Symbol, st.args[2]
         # A named gather, reshape or vec can also be the operand. Its assignment
         # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
         step = _nonalloc_step_index(rhs, length(prog.ops))
         gather = step !== nothing && prog.ops[step] === _GatherStep() && !haskey(declared, name) &&
             length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
-            get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
-            get(types, rhs.args[5], Any) === Vector{Int}
+            _symbol_get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
+            _symbol_get(types, rhs.args[5], Any) === Vector{Int}
         header = counts[name] >= 2 && Meta.isexpr(rhs, :call) &&
                 length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
                 _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)} &&
@@ -5677,7 +5694,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
             elseif header && counts[name] == 2 && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum ||
-                    name in outer.args && (_nonalloc_product_step(prog, outer) ||
+                    _any_of(a -> a === name, outer.args) && (_nonalloc_product_step(prog, outer) ||
                                            _nonalloc_concatenate_step(prog, outer)))
                 reader = outer
             end

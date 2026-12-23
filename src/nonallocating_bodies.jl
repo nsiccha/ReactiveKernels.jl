@@ -395,7 +395,9 @@ end
 # of a helper's static parameters. `nothing`, with no step left behind, when
 # the body is outside the grammar or no array it makes can be reused. Without a
 # helper `f`, the body's own type counts.
-function _decompose_body!(ctx::_FusedDecomposition, statements, result, f, types, statics)
+Base.@nospecializeinfer function _decompose_body!(
+        ctx::_FusedDecomposition, statements, result, @nospecialize(f), types,
+        @nospecialize(statics))
     S = f === nothing ? nothing : _static_type(f, types...)
     f === nothing || S isa Type && isconcretetype(S) || return nothing
     translated = _body_code(ctx, statements, result, statics)
@@ -418,7 +420,8 @@ end
 
 # A body's translation, the types of its names and the name of its result, or
 # `nothing` for a body outside the grammar.
-function _body_code(ctx::_FusedDecomposition, statements, result, statics)
+Base.@nospecializeinfer function _body_code(
+        ctx::_FusedDecomposition, statements, result, @nospecialize(statics))
     guards = ctx.guards !== nothing ? copy(ctx.guards) : Tuple{Any,Any}[]
     scope, env = Dict{Symbol,Any}(), Dict{Symbol,Any}()
     for (name, value) in pairs(statics)
@@ -497,7 +500,7 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     fresh = Set{Int}()
     _body_kept!(fresh, code, origins, env, ctx) || return false
-    _body_entries_stored(code, origins, env) && return false
+    _body_entries_kept(code, origins, env) || return false
     reads = _BodyLiveness()
     _body_live!(Set{Symbol}(), reads, code, false)
     for (j, names) in reads.repeated

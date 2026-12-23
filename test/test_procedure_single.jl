@@ -119,6 +119,13 @@ end
     @test m([1.0 2.0; 3.0 4.0]) == [1.0, 2.0]
 end
 
+# Julia compiles a generated function once for each text, so a method prepared
+# twice must give the same one, its loops included.
+@testset "a method prepared again is compiled already" begin
+    first, second = (prepare_single(HMC; externals = (; slope)) for _ in 1:2)
+    @test typeof(first) === typeof(second)
+end
+
 @testset "arrays of its own for every method" begin
     slopes = OnArrays(q::V -> slope(q), [0.0])
     a, b = (prepare_single(HMC; externals = (; slope = slopes)) for _ in 1:2)

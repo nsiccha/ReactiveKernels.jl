@@ -316,7 +316,9 @@ end
 @inline _entry(x::Tuple, index::Direct) = @inbounds x[index.i]
 
 @inline _entry(x, index) = x
-@inline _entry(x::Base.RefValue, index) = x[]
+# Any reference, as in Base: a rewritten `x ./ exp(a)` passes its function in one
+# that is not a `Base.RefValue`.
+@inline _entry(x::Ref, index) = x[]
 @inline _entry(x::Tuple, index) = length(x) == 1 ? first(x) : @inbounds x[first(index)]
 @inline _entry(x::AbstractArray{T,N}, index) where {T,N} = _read(x, _position(size(x), index))
 # Along an axis of one entry the entry repeats.
