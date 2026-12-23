@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.268
+
+- `one(A)` of a square matrix is the identity matrix in `jax_source`, as in
+  Julia, and `cpp_source` translates it too. The JAX module held the number
+  `1.0` in its place: `sum(one(A))` gave 1 for every size, and
+  `transpose(L) \ one(A)` failed when it ran. A matrix that is not square raises
+  Julia's `DimensionMismatch`, and `one` of a vector is refused when the source
+  is emitted.
+- `cpp_source` translates `Matrix{T}(I, m, n)`, `Matrix(I, m, n)` and their
+  forms with a tuple of sizes, as `jax_source` does.
+
 ## 0.2.267
 
 - A `jax_source(...; float_type = Float32)` module that divides integers by a

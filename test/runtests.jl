@@ -417,6 +417,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_transposed_values.jl",
     "test_cpp_linear_algebra.jl",
     "test_try_factorizations.jl",
+    "test_identity_matrix.jl",
     "test_factorization_failure.jl",
     "test_cpp_fft.jl",
     "test_czt_compiler_records.jl",

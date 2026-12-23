@@ -121,4 +121,28 @@ error, as for `rk_try_qr`.
 ## Targets without these calls
 
 `js_source`, `flatppl_source` and the C++ exception runtime do not translate
-the calls on this page.
+the calls above.
+
+## Identity matrices
+
+Two spellings of an identity matrix give Julia's matrix in `jax_source` and in
+both runtimes of `cpp_source` (ReactiveKernels 0.2.268 and later):
+
+- `one(A)`: the identity of a square matrix `A`'s size and element type. Any
+  other matrix is Julia's `DimensionMismatch`, status 1 in C++.
+- `Matrix{Float64}(I, m, n)`: ones on the diagonal of an `m × n` matrix. The
+  sizes can be one tuple, such as `size(A)`. `Matrix(I, m, n)` holds Booleans,
+  as in Julia.
+
+A JAX plate over data matrices of different sizes cannot call `one` on them:
+it needs [one column count](jax-matrices.md#Operations-that-need-one-column-count).
+
+A solve against one inverts a triangular factor:
+
+```@example dense
+@kernel inverse_factor(A::Matrix{Float64}) = begin
+    L = rk_cholesky_lower(A)
+    inverse = transpose(L) \ one(A)
+end
+prepare(inverse_factor; want = :inverse)([4.0 2.0; 2.0 5.0])
+```
