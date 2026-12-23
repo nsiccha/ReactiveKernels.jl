@@ -107,3 +107,32 @@ array. The exception is a loop or an arm that assigns a name from outside it:
 the exception runtime has then freed the first array, so a view of it that is
 read after that raises `CppEmissionError`. Copy the view, or give the new array
 its own name.
+
+## A loop over an array its body changes
+
+As in Julia, a `for` loop sees each write into the array it runs over, also
+through `zip` and `enumerate`, which read their parts as an iteration starts. A
+loop goes on with the array it started with where its body assigns the array's
+name another one:
+
+```@example views
+@traceable function drift(x)
+    y = copy(x)
+    total = 0.0
+    for (v, i) in zip(y, 1:length(y))
+        y = y .+ 1.0
+        total += i * v
+    end
+    total + sum(y)
+end
+@kernel drifted(x::Vector{Float64}) = begin
+    total = drift(x)
+end
+
+source = cpp_source(drifted; want = :total, name = :drifted)
+prepare(drifted; want = :total)([1.0, 2.0, 3.0]), occursin("rk_cpp::copy", source)
+```
+
+The exception runtime frees the first array at that assignment, so there the
+loop reads a copy, made before it starts. A body that also writes entries of the
+array raises `CppEmissionError` in this runtime.

@@ -407,6 +407,8 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_matrix_broadcast.jl",
     "test_cpp_slice_writes.jl",
     "test_cpp_bool_operators.jl",
+    "test_cpp_bool_arithmetic.jl",
+    "test_cpp_loop_sequences.jl",
     "test_cpp_authored_errors.jl",
     "test_cpp_char.jl",
     "test_cpp_aggregate.jl",

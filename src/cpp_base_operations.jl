@@ -735,15 +735,14 @@ function _cpp_enumerate!(ctx, pair, body)
     # Evaluate the vector once. The existing loop lowering owns the scope,
     # exits and iteration storage. The hidden induction variable advances
     # even on continue and is independent of assignments to either local.
-    name = _cpp_name!(ctx, :enumerated)
-    kind = _cpp_is_portable(ctx) ? "const auto" : "const auto&"
-    _cpp_line!(ctx, "$kind $name = $(x.code);")
-    sequence = _CppValue(name, x.T)
+    copied = _CppTakenView[]
+    sequence = _cpp_loop_array!(ctx, x, body, copied)
     slot = Symbol(:position, gensym())
     loop = Expr(:for, Expr(:(=), slot, Expr(:call, eachindex, sequence)),
         Expr(:block, Expr(:local, Expr(:(=), index, slot)),
              Expr(:local, Expr(:(=), element, Expr(:ref, sequence, slot))), body))
     _cpp_statement!(ctx, loop)
+    _cpp_check_loop_copies(ctx, copied)
 end
 
 # `for x in t` over a tuple runs its body once per element, each time with that

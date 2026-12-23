@@ -519,7 +519,7 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE T convert_integer(context& ctx, 
   }
   return static_cast<T>(x);
 }
-""" * _cpp_power_runtime(true) * raw"""
+""" * _cpp_bool_runtime() * _cpp_power_runtime(true) * raw"""
 template<class T> RK_CPP_ALWAYS_INLINE auto log(context& ctx, T x) {
   using R = decltype(std::log(x));
   if (RK_CPP_UNLIKELY(ctx.error)) return R{};

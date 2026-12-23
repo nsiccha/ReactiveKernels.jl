@@ -2143,7 +2143,12 @@ function _cpp_statement!(ctx, ex)
             pair === nothing || return _cpp_enumerate!(ctx, pair, ex.args[2])
             iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
-            iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
+            iterable = _cpp_expr(ctx, iterator.args[2])
+            if iterable isa _CppZip
+                _cpp_check_grown_loop(ctx, ex, nothing)
+                return _cpp_zip_loop!(ctx, iterator.args[1], iterable, ex.args[2])
+            end
+            iterable = _cpp_value(ctx, iterable)
             _cpp_is_bottom(iterable) && return _cpp_bottom!(ctx, iterable)
             iterable = _cpp_number_entries(iterable)
             iterable.T <: Union{Tuple,NamedTuple} && return _cpp_tuple_loop!(ctx, iterator.args[1], iterable, ex.args[2])
@@ -2151,8 +2156,8 @@ function _cpp_statement!(ctx, ex)
             _cpp_check_grown_loop(ctx, ex, iterable)
             taken = _cpp_views_mark(ctx)
             name = _cpp_name!(ctx, iterator.args[1])
-            sequence = _cpp_name!(ctx, :sequence)
-            _cpp_line!(ctx, "const auto& " * sequence * " = " * iterable.code * ";")
+            sequence, copied = _cpp_name!(ctx, :sequence), _CppTakenView[]
+            _cpp_loop_array!(ctx, iterable, ex.args[2], copied; name = sequence, reference = true)
             head = length(ctx.lines)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
@@ -2178,6 +2183,7 @@ function _cpp_statement!(ctx, ex)
                 child
             end
             _cpp_check_iterated(ctx, iterable, taken)
+            _cpp_check_loop_copies(ctx, copied)
             proofs = _cpp_bounds_lines(child, ctx)
             splice!(ctx.lines, (head + 1):head, proofs)
             head += length(proofs)
@@ -3137,6 +3143,7 @@ function _cpp_call(ctx, f, args)
         used = _cpp_optional_index_call(ctx, f, args)
         used === nothing || return used
     end
+    _cpp_folds(f, args) && return foldl((a, b) -> _cpp_call(ctx, f, Any[a, b]), args)
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
     # `isequal(x)` is `Base.Fix2(isequal, x)`, as `==(x)` is (`_cpp_one_operand`).
@@ -3159,6 +3166,8 @@ function _cpp_call(ctx, f, args)
         # Cast back so a store, binding or deduced template sees Julia's type.
         # Both operands are still evaluated, as Julia's `&` and `|` do.
         f in (&, |, xor) && T === Bool && (code = "static_cast<bool>" * code)
+        T <: AbstractFloat && f in (+, *) && any(v -> v.T === Bool, values) &&
+            return _cpp_bool_arithmetic(f, T, values)
         if f in (+, -, *) && T <: Integer
             operation = f === (+) ? "add" : f === (-) ? "subtract" : "multiply"
             if length(values) == 1
@@ -4513,6 +4522,24 @@ function _cpp_power_runtime(portable)
     """
 end
 
+# Whether `a + b + c` or `a * b * c` is written as its steps. Julia folds it from
+# the left, each step in the type of its two operands, which wraps small integers
+# and keeps a Bool; C++ promotes operands narrower than `int` before each step.
+# Operands of one type, or floats alone, mean the same in both.
+_cpp_folds(f, args) = f in (+, *) && length(args) > 2 &&
+    all(a -> a isa _CppValue && a.T isa Type && a.T !== Union{} && a.T <: Number, args) &&
+    !allequal(a.T for a in args) && !all(a -> a.T <: AbstractFloat, args)
+# A Bool and a float: Julia's `true * x` is `x` and `false * x` a zero of `x`'s
+# sign, also for an infinite or NaN `x`; `false + x` is `x`, so `-0.0` stays.
+function _cpp_bool_arithmetic(f, T, values)
+    flag, x = first(values).T === Bool ? values : reverse(values)
+    _CppValue("rk_cpp::bool_$(f === (+) ? "add" : "multiply")<$(_cpp_type(T))>($(flag.code), $(x.code))", T)
+end
+_cpp_bool_runtime() = raw"""
+template<class T> RK_CPP_ALWAYS_INLINE T bool_multiply(bool b, T x) { return b ? x : std::copysign(T(0), x); }
+template<class T> RK_CPP_ALWAYS_INLINE T bool_add(bool b, T x) { return b ? T(1) + x : x; }
+"""
+
 _cpp_runtime() = _cpp_inline_hint() * raw"""
 #ifndef REACTIVEKERNELS_CPP_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_RUNTIME_HPP
@@ -4592,7 +4619,7 @@ template<class T, class U> T convert_integer(U x) {
   }
   return static_cast<T>(x);
 }
-""" * _cpp_power_runtime(false) * raw"""
+""" * _cpp_bool_runtime() * _cpp_power_runtime(false) * raw"""
 template<class T> T min(std::initializer_list<T> args) {
   auto it = args.begin(); T value = *it++;
   for (; it != args.end(); ++it) {

@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.285
+
+- **Fixed, wrong results:** three kinds of programs of `cpp_source` gave other
+  numbers than Julia.
+  - A Bool times a float that is infinite or NaN gave NaN. As in Julia, `false * x`
+    is now zero, so `sum((y .== 0) .* log.(p))` leaves out the entries where `p`
+    is 0 and `y` is not. `false + -0.0` stays `-0.0`. Complex numbers follow the
+    same rule.
+  - `a * b * x` and `a + b + x` of numbers of several types used the widest type
+    from the start. Each step now has the type of its two operands, so two `Int8`
+    wrap before they meet a float, as in Julia.
+  - A loop over `zip(y, ...)`, or over `enumerate(y)` with one name for the pair,
+    did not see what its body wrote into `y`.
+- **Fixed:** in the default runtime of `cpp_source`, a loop whose body assigns the
+  name of the array it runs over, as in `for v in y; y = y .+ 1.0; end`, read
+  freed memory. The loop now reads a copy. It is refused where the body also
+  writes entries of that array. The portable runtime was not affected.
+
 ## 0.2.284
 
 - The runtime checks of a large `jax_source` module cost less on a GPU when

@@ -673,6 +673,34 @@ function _cpp_check_iterated(ctx, iterable, mark)
     nothing
 end
 
+# The array `x` under a C++ name of its own, which a loop with this `body` reads
+# until it ends. Julia's loop keeps the array it started with where the body
+# assigns the array's name another one. So does the portable runtime. The
+# exception runtime frees the first array there, so the loop then reads a copy,
+# and `copied` gets the record that a write into `x` marks.
+function _cpp_loop_array!(ctx, x, body, copied; name = _cpp_name!(ctx, :enumerated), reference = false)
+    if _cpp_loses_array(ctx, x, body)
+        push!(copied, _cpp_same_view(ctx, true, _cpp_view_roots(ctx, x.code), true))
+        _cpp_line!(ctx, "const auto $name = rk_cpp::copy($(x.code));")
+    else
+        reference |= !(_cpp_is_portable(ctx) || x.T <: AbstractUnitRange)
+        _cpp_line!(ctx, "const auto$(reference ? "&" : "") $name = $(x.code);")
+    end
+    _CppValue(name, x.T)
+end
+function _cpp_loses_array(ctx, x, body)
+    !_cpp_is_portable(ctx) && _cpp_holds_array(x.T) && !_cpp_points(ctx, x.code) || return false
+    roots = _cpp_view_roots(ctx, x.code)
+    !isempty(roots) && any(ctx.locals) do (name, value)
+        value isa _CppValue && value.T isa Type && _cpp_holds_array(value.T) && _cpp_assigns(body, name) &&
+            !isdisjoint(_cpp_trace(ctx, value.code).storage, roots)
+    end
+end
+_cpp_check_loop_copies(ctx, copied) = all(view -> view.current, copied) ? nothing :
+    _cpp_error(ctx, "a loop runs over an array, and its body both writes entries of that array and assigns its name ",
+        "another array. The exception runtime frees the first array there. Give the new array another name, loop over ",
+        "`copy(x)` for the entries before the loop, or use `runtime = :portable`, which keeps the array")
+
 # The closure of a body's `lines` that returns an array of type `T`, one of
 # `codes`. `order` is the count of locals before the body.
 function _cpp_wrap_array(ctx, lines, T, owned, codes, order)
