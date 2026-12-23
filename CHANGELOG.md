@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.285
+
+- JAX, C++, JavaScript and FlatPPL each have a package: `ReactiveKernelsJAX`,
+  `ReactiveKernelsCpp`, `ReactiveKernelsJS` and `ReactiveKernelsFlatPPL`, under
+  `packages/`. `jax_source`, `cpp_source`, `js_source`, `flatppl_source` and
+  their relatives stay functions of ReactiveKernels. **For now they work without
+  these packages**; a later version will need `using ReactiveKernelsJAX` before
+  `jax_source`, and so on. You can already add that line.
+- A package that translates functions of its own has declared names for it, such
+  as `ReactiveKernelsJAX.translate_call` for the private `_jax_function_call`.
+  A method added to one is a method of the other, so both work side by side.
+  The private names go when a back end's files move into its package.
+- `ReactiveKernels.Emission` declares what the back ends share and how one is
+  asked for code. `Emission.has_target(:jax)` tells whether a back end is loaded.
+- **Breaking:** an embedded operation without a body stops `cpp_source` with a
+  `CppEmissionError` and `flatppl_source` with FlatPPL's own error. Both raised a
+  `JAXEmissionError` before.
+- **Breaking:** a keyword that a request does not have still raises a
+  `MethodError`, but the error names `emission` and not, say, `jax_source`.
+
 ## 0.2.284
 
 - The runtime checks of a large `jax_source` module cost less on a GPU when

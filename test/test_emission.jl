@@ -1,0 +1,118 @@
+module TestEmission
+
+using ReactiveKernels, Test
+using ReactiveKernels.Emission
+const RK = ReactiveKernels
+
+struct Refused <: Exception
+    message::String
+end
+refuse(parts...) = throw(Refused(string(parts...)))
+
+@kernel shifted(x::Vector{Float64}, a::Float64) = begin
+    y = a .* x .+ 1.0
+end
+
+# A target of its own: the shared readers and the questions of the stable
+# rewrites need no other target.
+struct Scope
+    values::Dict{Any,Any}
+end
+Emission.translated_value(s::Scope, g::Graph, v::Value) = get(s.values, canon_id(g, v.id), nothing)
+Emission.enclosing_value(::Scope, ::Graph, ::Value) = nothing
+Emission.translated_type(::Scope, x) = typeof(x)
+
+struct OtherTarget <: Emission.Target end
+Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) = "header of $name"
+
+@testset "Emission" begin
+    @testset "expressions" begin
+        call = :(map(xs; init = 0) do x
+            x + a
+        end)
+        desugared = without_line_numbers(desugar_do(call.args...))
+        @test desugared == without_line_numbers(:(map((x,) -> x + a, xs; init = 0)))
+        @test symbols_read!(Symbol[], desugared) == [:map, :+, :a, :xs]
+        @test binder_names!(Set{Symbol}(), :((a, (; b, c::Int)))) == Set([:a, :b, :c])
+        @test splice_static_parameters(:(exp(k * x)), (; k = 2)) == :(exp(2 * x))
+        @test splice_static_parameters(:(k = 1; k), (; k = 2)) == :(k = 1; k)
+    end
+    @testset "the code of an operation" begin
+        op = only(r.op for r in shifted.graph.recipes if r.op isa RK._KernelSourceOp)
+        params, body, captures = operation_body(refuse, op.f)
+        @test length(params) == 2
+        @test issubset(params, symbols_read!(Symbol[], body))
+        @test captured_values(op.f) === op.f.captures
+        @test record_module(op.f) isa Module
+        # Each target refuses in its own words.
+        @test_throws Refused("an embedded operation `$(typeof(sin))` without its source") operation_body(refuse, sin)
+        @test_throws CppEmissionError RK.Emission.operation_body(
+            (parts...) -> throw(CppEmissionError(string(parts...))), sin)
+        # A record written inside a program's text, as a nested source operation
+        # is, without the body it should carry: the C++ printer raises its own
+        # error (it was the JAX printer's before).
+        record = Expr(:call, RK._KernelSource, Expr(:call, NamedTuple{(:c,)}, Expr(:tuple, :x)),
+                      QuoteNode(nothing), nothing)
+        bodiless = KernelSpec(:(bodiless(x::Float64) = begin
+            y::Float64 = $record(x)
+        end); mod = @__MODULE__)
+        err = try cpp_source(bodiless) catch e; e end
+        @test err isa CppEmissionError
+        @test occursin("source Julia owns has no generated body", sprint(showerror, err))
+    end
+    @testset "stable rewrites ask the target" begin
+        p = plan(shifted; have = (:x, :a), want = :y)
+        x = p.have[1]
+        scope = Scope(Dict{Any,Any}(canon_id(p.graph, x.id) => [1.0]))
+        @test Emission.translated_value(scope, p.graph, x) == [1.0]
+        @test Emission.translated_value(scope, p.graph, only(p.want)) === nothing
+    end
+    @testset "a source value of a target is copied with its modules shared" begin
+        f = RK._CppClosure(:(x -> $(GlobalRef(Base, :sin))(x)), [:x], Any[nothing],
+                           :($(Base).sin(x)), Main, nothing, Symbol[], Any[])
+        g = deepcopy(f)
+        @test g.body == f.body && g.body !== f.body
+        @test g.source_module === Main
+    end
+    @testset "Python names" begin
+        used = Set{String}()
+        @test python_identifier(used, :x) == "x" && python_identifier(used, :x) == "x_2"
+        @test python_identifier(used, :lambda) == "lambda_" && "lambda" in PYTHON_RESERVED
+        @test python_identifier(used, Symbol("2a!")) == "v_2a"
+        @test python_parameter(used, :_y) == "_y"          # an identifier keeps its spelling
+        @test python_parameter(used, :class) == "class_"
+        @test RK._jax_identifier === python_identifier
+    end
+    @testset "requests" begin
+        # A target of another package answers through the one entry function.
+        p = plan(shifted; have = (:x, :a), want = :y)
+        @test Emission.emit(OtherTarget(), cpp_header, p; name = :f) == "header of f"
+        Emission.register_target!(:other, OtherTarget())
+        @test Emission.emit(:other, cpp_header, p) == "header of kernel"
+        @test has_target(:other) && has_target(:jax)
+        delete!(Emission.TARGETS, :other)
+        @test !has_target(:other)
+        # Without its back end a request says which package to load.
+        jax = Emission.TARGETS[:jax]
+        delete!(Emission.TARGETS, :jax)
+        try
+            @test_throws Emission.MissingTargetError(:jax, :jax_source) jax_source(shifted)
+            message = sprint(showerror, Emission.MissingTargetError(:jax, :jax_source))
+            @test occursin("`jax_source`", message) && occursin("using ReactiveKernelsJAX", message)
+        finally
+            Emission.register_target!(:jax, jax)
+        end
+        @test_throws Emission.MissingTargetError Emission.emit(:nowhere, cpp_header, p)
+        # The public functions answer with their own types.
+        @test jax_source(shifted) isa JAXSource
+        @test cpp_source(shifted) isa String
+        @test cpp_header(shifted; runtime = :portable) == cpp_header(cpp_entry(shifted).source)
+        @test RK.js_source(shifted) isa String
+        @test Base.return_types(jax_source, Tuple{KernelSpec}) == [JAXSource]
+    end
+    # The private names of the JAX files forward for packages that use them.
+    @test RK._translate_in_latest_world === in_latest_world
+    @test RK._jax_internal_function === is_internal_function
+end
+
+end

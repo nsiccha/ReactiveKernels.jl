@@ -47,5 +47,5 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(evalpoly), args::Vector
         end
     end
     _jax_source_expr(ctx, source, (:x, :coefficients, :capacity), [x, coefficients, capacity],
-                     @__MODULE__, nothing)
+                     ReactiveKernels, nothing)
 end
