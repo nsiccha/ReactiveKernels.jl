@@ -109,8 +109,7 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
     arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
         (Int, Symbol("u.items")), together(made), together(given)]
-    code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments])
-    merge!(code.types, u.types, Dict(:slot => :i32))
+    code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)))
     WGSLSource(_shader(p, item_text(simplify!(code)), u, ports, length(buffers) + 1, group),
         _layout(p, u, ports, stores, Iterators.flatten((zip(names, inputs), _results(p, inputs, externals)))))
 end

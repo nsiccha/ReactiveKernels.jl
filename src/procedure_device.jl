@@ -11,7 +11,33 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     constants::C
     callables::O
 end
-_DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, k.callables)
+_DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, map(_arena_callable, k.callables, k.lowered_recipes))
+
+# An expression of a kernel that has a function of its own, with its
+# comprehensions in the arena. Others stay as they are.
+struct _InArena{F}
+    f::F
+end
+struct _BoundToArena{F,A}
+    f::F
+    arena::A
+end
+@inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
+_arena_callable(f, recipe) = f
+function _arena_callable(f::_KernelSource, recipe)
+    source = recipe.source
+    _has_sized_comprehension(source) || return f
+    names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
+    _InArena(_helper_record(names, _with_arena_locals(source, Dict{Symbol,DataType}()), recipe.op.mod, _source_captures(f)))
+end
+@inline _with_arena(arena, f) = f
+@inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
+# A filtered comprehension or one with nested `for` clauses has no size before
+# it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
+_sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
+    Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
+_has_sized_comprehension(ex) = _sized_comprehension(ex) ||
+    ex isa Expr && !(ex.head in (:quote, :inert)) && any(_has_sized_comprehension, ex.args)
 
 # The code of a kernel with the arena's arrays in the locals it declares as
 # `Array`s. The declaration goes, and what it did to an assigned value, the
@@ -20,8 +46,10 @@ _DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, k.
 # memory, which made a trajectory on a GPU six times slower.
 function _arena_code(k::PreparedKernel)
     code = _with_arena_locals(k.ast, _array_locals!(Dict{Symbol,DataType}(), k.ast))
-    compile(Expr(code.head, code.args[1], Expr(:block, Expr(:meta, :inline), code.args[2])))
+    compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
 end
+# The arena's name in that code, its first argument.
+const _ARENA = Symbol("#arena")
 _declares_array(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
     (T <: Array || (T <: Union{Tuple,NamedTuple} && any(_declares_array, fieldtypes(T))))
 _array_declaration(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol && _declares_array(ex.args[2])
@@ -34,6 +62,8 @@ end
 function _with_arena_locals(ex, types)
     ex isa Expr && ex.head !== :quote || return ex
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types) for d in ex.args)...)
+    _sized_comprehension(ex) &&
+        return Expr(:call, GlobalRef(ProceduresDevice, :collected), _ARENA, (_with_arena_locals(a, types) for a in ex.args)...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
         target, value = ex.args[1], _with_arena_locals(ex.args[2], types)
@@ -54,10 +84,10 @@ end
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
-    @inline k.native(map(c -> _of_all_slots(arena, c), k.constants), k.callables, arguments...)
+    @inline k.native(arena, map(c -> _of_all_slots(arena, c), k.constants), map(f -> _with_arena(arena, f), k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored) =
-    @inline k.native(ProceduresDevice.unstored(map(c -> _of_all_slots(arena, c), k.constants)), k.callables, q)
+    @inline k.native(arena, ProceduresDevice.unstored(map(c -> _of_all_slots(arena, c), k.constants)), map(f -> _with_arena(arena, f), k.callables), q)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x

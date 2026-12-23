@@ -85,19 +85,19 @@ _numbers!(out, x::Parts) = (foreach(p -> _numbers!(out, p), x.parts); out)
 _numbers(x) = _numbers!(Any[], x)
 
 """
-    item_blocks(f, argument_types, arguments) -> Item
+    item_blocks(f, argument_types, arguments, types) -> Item
 
 The blocks of `f`'s optimized code. `arguments` are the values as the shader has
-them: names of its inputs in the shape of the argument types.
+them: names of its inputs, whose types `types` gives, in the shape of the argument types.
 """
-function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::Vector{Any})
+function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::Vector{Any}, types::Dict{Symbol,Symbol})
     results = Base.code_typed_by_type(Tuple{typeof(f),argument_types...}; optimize = true, interp = GPUInference())
     length(results) == 1 || _refuse("`", f, "` has ", length(results), " methods for these arguments")
     code = first(only(results))
     code isa Core.CodeInfo || _refuse("`", f, "` has no Julia code")
     cfg = CC.compute_basic_blocks(code.code)
     n = length(cfg.blocks)
-    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], Dict{Symbol,Symbol}(), 0)
+    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0)
     values = Vector{Any}(undef, length(code.code))
     all_arguments = Any[Known(f), arguments...]
     type_of_value(i) = CC.widenconst(code.ssavaluetypes[i])
