@@ -51,6 +51,11 @@ are recorded in the git history only.
 - `jax_source`: a loop whose two bounds are run-time integers of different
   widths runs. With JAX's 64-bit mode on, a caller's int32 value beside an
   int64 bound stopped with a `TypeError` from `fori_loop`.
+- `jax_source`: a `for` loop makes its runtime checks as it steps and reports
+  the first one that failed after its last step, once. Each step reported its
+  own before, which kept XLA from optimizing the loop: ten thousand steps with
+  an index check took 480 us and take 60. The error is still the one Julia
+  throws. `while` loops and scans still report at each step.
 
 ## 0.2.268
 
