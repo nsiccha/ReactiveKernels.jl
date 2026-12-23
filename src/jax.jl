@@ -9572,7 +9572,34 @@ _jax_function_call(ctx::_JaxContext, ::typeof(zero), args::Vector{_PyVal}) =
     _jax_is_array(args[1].T) ? _jax_result(zero, args, "jnp.zeros_like(" * args[1].code * ")") :
     _PyVal("0.0", args[1].T)
 _jax_function_call(ctx::_JaxContext, ::typeof(one), args::Vector{_PyVal}) =
-    _PyVal("1.0", args[1].T)
+    _jax_is_array(args[1].T) ? _jax_identity_of(ctx, args[1]) : _PyVal("1.0", args[1].T)
+# `one(A)` of a matrix: the identity matrix of its size and element type, as
+# Julia's. A matrix that is not square has none. Its two sizes are then equal,
+# so a padded block needs only the first as its extent.
+function _jax_identity_of(ctx::_JaxContext, A::_PyVal)
+    _jax_rank(A.T) == 2 || _jax_error("`one` of a `", A.T, "`, which has no identity in Julia",
+                                      _jax_where(ctx))
+    A = _jax_bind!(ctx, :matrix, A)
+    n, m = (_jax_function_call(ctx, size, [A, _jax_literal(d)]) for d in (1, 2))
+    _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [n, m]),
+        _PyVal(repr(_NO_IDENTITY_MATRIX), DimensionMismatch)])
+    v = _jax_identity(ctx, one, [n, n], eltype(A.T), A.code * ".dtype", true)
+    typed = _jax_result(one, [A], v.code)
+    _PyVal(typed.code, typed.T, false, v.extent, "", v.padded)
+end
+# The matrix with `scale` on its diagonal and zeros elsewhere, `dims` its two
+# sizes, of element type `E` stored as `dtype`.
+function _jax_identity(ctx::_JaxContext, f, dims::Vector{_PyVal}, E, dtype::AbstractString, scale)
+    dims = _jax_dimension_values(dims)
+    length(dims) == 2 || _jax_error("a matrix needs two dimensions", _jax_where(ctx))
+    shape, extent, axes, _ = something(_jax_padded_dims(ctx, f, dims),
+                                       (first(_jax_dims(ctx, f, dims)), "", 0, 2))
+    eye = "jnp.eye(*" * shape * ", dtype=" * dtype * ")"
+    scale = convert(E, scale)
+    code = isone(scale) ? eye : "jnp.where(" * eye * ", " * _jax_literal(scale).code *
+                                ", 0).astype(" * dtype * ")"
+    _PyVal(code, Matrix{E}, false, extent, "", axes)
+end
 
 _jax_function_call(ctx::_JaxContext, ::typeof(_readonly_gather), args::Vector{_PyVal}) =
     _jax_index_values(ctx, args[1], args[2:end])
@@ -10329,21 +10356,12 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
         return _PyVal("jnp.diag(" * v.code * ")", LinearAlgebra.Diagonal{eltype(v.T),v.T}, false,
                       v.extent, "", isempty(v.extent) ? 0 : 3)
     end
-    if T <: Matrix && !isempty(args) && args[1].T isa _JaxCallable{<:LinearAlgebra.UniformScaling}
-        scale = first(args).T.f.λ
-        E = T === Matrix ? typeof(scale) : eltype(T)
-        E <: Union{Integer,AbstractFloat} ||
-            _jax_error("a uniform scaling matrix with element type ", E, _jax_where(ctx))
-        dims = _jax_dimension_values(args[2:end])
-        length(dims) == 2 || _jax_error("a matrix needs two dimensions", _jax_where(ctx))
-        shape, extent, axes, _ = something(_jax_padded_dims(ctx, T, dims),
-                                           (first(_jax_dims(ctx, T, dims)), "", 0, 2))
-        dtype = _jax_dtype(E)
-        eye = "jnp.eye(*" * shape * ", dtype=" * dtype * ")"
-        scale = convert(E, scale)
-        code = isone(scale) ? eye : "jnp.where(" * eye * ", " * _jax_literal(scale).code *
-                                    ", 0).astype(" * dtype * ")"
-        return _PyVal(code, Matrix{E}, false, extent, "", axes)
+    if T <: Array && !isempty(args) && args[1].T isa _JaxCallable{<:LinearAlgebra.UniformScaling}
+        J = first(args).T.f
+        E = _identity_array_eltype(T, J)
+        E isa Type && E <: Union{Integer,AbstractFloat} ||
+            _jax_error("a `", T, "` of a uniform scaling", _jax_where(ctx))
+        return _jax_identity(ctx, T, args[2:end], E, _jax_dtype(E), J.λ)
     end
     if T <: AbstractArray && !isempty(args) && args[1].T === UndefInitializer
         dims = _jax_dimension_values(args[2:end])
@@ -10466,6 +10484,23 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
                                         v.origin, v.field_extents))
 end
 
+# Functions of one number that Julia defines by a single elementwise expression
+# (`inv(x)` is `one(x) / x`). A broadcast writes that expression on the whole
+# array (`jnp.zeros_like(x)`), where another function without a `jax.numpy`
+# name is a helper under `jnp.vectorize`. The real ones take real numbers only:
+# Julia has other methods of theirs for complex numbers.
+const _JAX_FILLS = (zero, one, oneunit)
+const _JAX_REAL_EXPRESSIONS = (inv, float, iszero, isone, deg2rad, rad2deg)
+function _jax_array_expression(ctx::_JaxContext, f, args::Vector{_PyVal})
+    length(args) == 1 || return nothing
+    x = only(args)
+    x.T isa Type || return nothing
+    any(g -> g === f, _JAX_FILLS) && x.T <: Number &&
+        return _jax_call(ctx, f === zero ? zero : one, args)
+    any(g -> g === f, _JAX_REAL_EXPRESSIONS) && x.T <: Real || return nothing
+    _jax_call(ctx, f, [_jax_bind!(ctx, :operand, x)])
+end
+
 function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     R = maximum((_jax_rank(a.T) for a in args); init = 0)
     referenced = [a.T isa _JaxAggregate && a.T.T <: Ref for a in args]
@@ -10512,6 +10547,7 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
                       _jax_broadcast_padded(meta, R))
     end
     v = _jax_elementwise_call(ctx, f, scalars)
+    v === nothing && (v = _jax_array_expression(ctx, f, scalars))
     v === nothing || return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                                    _jax_broadcast_padded(meta, R))
     direct_char = !any(a -> a.T === Char, scalars) ||

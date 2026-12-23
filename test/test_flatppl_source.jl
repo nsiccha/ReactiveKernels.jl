@@ -1737,7 +1737,11 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:f)
     @test_throws ArgumentError emit(nested, (a=[1.0],b=[2.0]))
     @test_throws ArgumentError emit(nested, (a=1.0,b=2))
     @test_throws ArgumentError emit(one_real, (a=2,))
-    @test_throws ArgumentError emit(perrow, (z=[1.0,2.0],))
+    # A cell that returns such a vector is a FlatPPL function over the cells.
+    rows = emit(perrow, (z=[1.0,2.0],))
+    @test rows.text == "f_cell1(arg1) = [arg1, arg1]\nf(port1) = joinblocks(broadcast(f_cell1, port1))"
+    @test rows.dims == (4,)
+    @test reduce(vcat, RK.prepare(perrow; want=:y)([1.0,2.0])) == [1.0,1.0,2.0,2.0]
 end
 
 @testset "A cumulative sum keeps the operand's axis" begin
@@ -2094,7 +2098,7 @@ end
     ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
              active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
              offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}(),
-             literals=false)
+             literals=false, columns=false)
     x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
     function read_arm(ex; context=ctx())
         F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
@@ -3290,35 +3294,7 @@ using ReactiveKernels: @kernel, @traceable, plate, scan, scalar_derivative_rule
 emit = RK.flatppl_source
 native(k, d; want=RK._KERNEL_DEFAULT_BOUNDARY) = RK.prepare(k; want)(d...)
 
-# The text uses a part of FlatPPL that Julia reads the same way, with an
-# ifelse that evaluates both arms. A log of an unprotected operand in an arm
-# that is not selected therefore throws here, where the target would return a
-# NaN derivative.
-evaluate(src, d) = target(src)(d)
-function target(src)
-    m = Module()
-    Core.eval(m, :(const inf = Inf; divide(a, b) = a / b;
-                   const loggamma = $(SpecialFunctions.loggamma);
-                   const logsumexp = $(LogExpFunctions.logsumexp);
-                   const lall = all; const lany = any;
-                   const lengthof = length; const indicesof = eachindex;
-                   splitblocks(x, n) = collect(Iterators.partition(x, n));
-                   joinblocks(x) = reduce(vcat, x); colstack(x) = reduce(hcat, x);
-                   rowstack(x) = permutedims(reduce(hcat, x)); const diag = $(LinearAlgebra.diag);
-                   # FlatPPL averages the triangles, and stops at a singular matrix.
-                   lower_cholesky(m) = Matrix($(LinearAlgebra.cholesky)(
-                       $(LinearAlgebra.Symmetric)((m .+ m') ./ 2, :L); check=false).L);
-                   linsolve(m, b) = all(isfinite, m) && $(LinearAlgebra.det)(m) != 0 ? m \ b :
-                       error("linsolve requires a nonsingular matrix");
-                   record(; fields...) = (; fields...);
-                   scan(f, init, xs, data) = accumulate((s, x) -> f(s, x, data), xs; init);
-                   standard_module(name, version) = (name, version) == ("special-functions", "0.1") ?
-                       $((; SpecialFunctions.erf, SpecialFunctions.erfc, SpecialFunctions.erfcx)) : error(name);
-                   const bound = $((; (Symbol(k) => v for (k, v) in src.constants)...))))
-    include_string(m, src.text)
-    f = Core.eval(m, Symbol(src.name))
-    d -> isempty(src.inputs) ? f : Base.invokelatest(f, (d[n] for n in src.inputs)...)
-end
+include("flatppl_target.jl")
 
 @kernel lgamma_graph(x::Float64) = begin
     y::Float64 = SpecialFunctions.loggamma(x)
@@ -3855,6 +3831,133 @@ end
     @test_throws "square" text(factor_matrix, (; K=ones(2, 3)))
     @test_throws "incompatible" text(factor_density, (K=A, y=[1.0, 2.0]))
     @test_throws "rk_try_cholesky_lower returns a flag" text(throwing_factor, (; K=A))
+end
+
+@kernel built_blocks(D::Matrix{Float64}, Y::Matrix{Float64}, len::Float64) = begin
+    m = size(Y, 2)
+    out = plate(axes(Y, 1)) do p
+        K = exp.(reshape(D[p, :], m, m) ./ (-len))
+        (L, factored) = RK.rk_try_cholesky_lower(K)
+        (z, ok) = RK.rk_try_triangular_solve(L, Y[p, :])
+        half = sum(log.(LinearAlgebra.diag(L)))
+        ok ? -0.5 * sum(abs2.(z)) - half : -Inf
+    end
+end
+@kernel cell_sums(D::Matrix{Float64}) = begin
+    out = plate(axes(D, 1)) do p
+        sum(reshape(D[p, :], 2, 3))
+    end
+end
+@kernel cell_quadratic(D::Matrix{Float64}, Y::Matrix{Float64}, m::Int, s::Vector{Float64}) = begin
+    out = plate(axes(Y, 1), s) do p, a
+        K = reshape(a .* D[p, :] .+ 1.7, :, m)
+        sum((K * Y[p, :]) .* Y[p, :])
+    end
+end
+@kernel shared_distances(H::Matrix{Float64}, y::Vector{Float64}, lens::Vector{Float64}) = begin
+    out = plate(lens) do len
+        (L, ok) = RK.rk_try_cholesky_lower(exp.(H ./ (-len)))
+        (z, solved) = RK.rk_try_triangular_solve(L, y)
+        solved ? sum(z) : -Inf
+    end
+end
+@kernel cell_solutions(D::Matrix{Float64}, Y::Matrix{Float64}) = begin
+    out = plate(axes(Y, 1)) do p
+        (L, ok) = RK.rk_try_cholesky_lower(reshape(D[p, :], size(Y, 2), size(Y, 2)))
+        (z, solved) = RK.rk_try_triangular_solve(L, Y[p, :])
+        z
+    end
+end
+@kernel vector_blocks(blocks::Vector{Vector{Float64}}, m::Int) = begin
+    out = plate(blocks) do x
+        sum(LinearAlgebra.diag(reshape(x, m, m)))
+    end
+end
+pair_factor(r, s) = RK.rk_try_cholesky_lower(reshape([s, r, r, s], 2, 2))
+@kernel pair_blocks(r::Vector{Float64}, s::Vector{Float64}) = begin
+    out = plate(r, s) do a, b
+        (L, ok) = pair_factor(a, b)
+        half = sum(log.(LinearAlgebra.diag(L)))
+        ok ? half : -Inf
+    end
+end
+@kernel one_pair(r::Float64, s::Float64) = begin
+    (L, ok) = pair_factor(r, s)
+    out = sum(LinearAlgebra.diag(L))
+end
+ends(a, b) = [a, b, a - b]
+@kernel cell_vectors(r::Vector{Float64}, s::Vector{Float64}, y::Vector{Float64}) = begin
+    out = plate(r, s) do a, b
+        sum(ends(a, b) .* y)
+    end
+end
+@kernel scaled_copies(x::Vector{Float64}, a::Vector{Float64}) = begin
+    out = plate(a) do s
+        x .* s
+    end
+end
+@kernel cell_row_counts(D::Matrix{Float64}, ms::Vector{Int}) = begin
+    out = plate(axes(D, 1), ms) do p, m
+        sum(reshape(D[p, :], m, 3))
+    end
+end
+
+# A package can translate its own function to a matrix.
+package_square(x) = reshape(x, 2, 2)
+function RK._flatppl_function_call(ctx, ::typeof(package_square), args)
+    F = RK._FlatPPL
+    F.stack_columns(only(args), F.Term("2", Int, nothing, (2, 2)), 2, 2, Matrix{Float64})
+end
+@kernel package_matrix(x::Vector{Float64}, y::Vector{Float64}) = begin
+    out = sum(package_square(x) * y)
+end
+
+@testset "Each cell of a plate forms and factors its own matrix" begin
+    text(k, d) = emit(k, d; want=:out)
+    flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+    given(x) = x isa Vector{Vector{Float64}} ? RK.flatppl_segments(x) : x
+    function check(k, d)
+        src, julia = text(k, d), flat(native(k, d; want=:out))
+        result = flat(evaluate(src, map(given, d)))
+        @test src.dims == size(julia)
+        @test size(result) == size(julia)
+        @test all(isequal.(result, julia) .| isapprox.(result, julia; rtol=1e-12))
+        src, julia
+    end
+    distances(n, m) = reduce(vcat, [vec(float(i) .* abs.((1:m) .- (1:m)'))' for i in 1:n])
+    y(n, m) = sin.((1:n) .+ 2 .* (1:m)')
+    # One text serves every number of cells and every size of the matrices.
+    first_text, reported = check(built_blocks, (D=distances(2, 3), Y=y(2, 3), len=1.0))
+    @test all(isfinite, reported)
+    for (n, m) in ((1, 3), (7, 3), (2, 5), (1, 1))
+        src, _ = check(built_blocks, (D=distances(n, m), Y=y(n, m), len=0.7))
+        @test src.text == first_text.text
+    end
+    # A matrix without a factor fails its own cell only.
+    D = distances(3, 3)
+    D[2, :] .= 0
+    _, values = check(built_blocks, (D, Y=y(3, 3), len=1.0))
+    @test isfinite.(values) == [true, false, true]
+
+    check(cell_sums, (; D=y(4, 6)))
+    check(shared_distances, (H=reshape(D[1, :], 3, 3), y=[0.3, -0.2, 0.5], lens=[0.5, 1.0, 2.0]))
+    check(cell_solutions, (D=exp.(-distances(2, 3)), Y=y(2, 3)))
+    check(vector_blocks, (blocks=[[1.0, 2, 3, 4], [5.0, 6, 7, 8], [0.5, 0, 0, 1]], m=2))
+    check(pair_blocks, (r=[0.5, 2.0, -0.25], s=[1.0, 1.0, 2.0]))
+    check(cell_vectors, (r=[0.5, 2.0], s=[1.0, -1.0], y=[0.1, 0.2, 0.3]))
+    @test evaluate(text(one_pair, (r=0.5, s=1.0)), (r=0.5, s=1.0)) ≈ native(one_pair, (r=0.5, s=1.0); want=:out)
+    check(package_matrix, (x=[1.0, 2.0, 3.0, 4.0], y=[0.5, -1.0]))
+    # The first attempt as columns leaves neither a constant nor a function.
+    src, _ = check(cell_quadratic, (D=y(2, 9), Y=y(2, 3), m=3, s=[0.5, 2.0]))
+    @test isempty(src.constants)
+    @test allunique(first.(split.(split(src.text, "\n"), "(")))
+    # As many entries as cells still means one vector per cell.
+    for n in (2, 3)
+        check(scaled_copies, (x=[1.0, 2.0, 3.0], a=collect(1.0:n)))
+    end
+    # FlatPPL fixes array sizes before it sees the values of a cell.
+    @test_throws "that all cells share" text(cell_row_counts, (D=y(2, 6), ms=[2, 2]))
+    @test_throws "incompatible" text(cell_sums, (; D=y(4, 5)))
 end
 
 @traceable scaled(v) = v * 0.25 - 1.0e-3

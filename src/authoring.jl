@@ -426,8 +426,10 @@ kernel_graph(spec::KernelSpec) = spec.graph
 "Look up a named graph port. Equivalent to `spec[name]`."
 port(spec::KernelSpec, name::Symbol) = spec[name]
 
+# `label` names the value in plans and generated code.
 function _kernel_declare!(graph::Graph, ports::Dict{Symbol,Value},
-                          order::Vector{Symbol}, name::Symbol, T, declaration = nothing)
+                          order::Vector{Symbol}, name::Symbol, T, declaration = nothing,
+                          label::Symbol = name)
     T isa Type || throw(ArgumentError(
         "kernel port :$name must be declared with a Julia type, got $(repr(T))"))
     if haskey(ports, name)
@@ -436,7 +438,7 @@ function _kernel_declare!(graph::Graph, ports::Dict{Symbol,Value},
             "kernel port :$name has type $(valtype(existing)); cannot redeclare it as $T"))
         return existing
     end
-    value = value!(graph, name, T; declaration)
+    value = value!(graph, label, T; declaration)
     ports[name] = value
     push!(order, name)
     value
@@ -889,7 +891,10 @@ Base.@nospecializeinfer function _kernel_add!(
             # HAVE values by their canonical value). An unannotated result that
             # no child recipe reads takes a caller declaration, which converts
             # it where the child computes it, exactly as `actual = identity(result)`.
-            _kernel_alias!(graph, result, actual, identity, 1.0)
+            # That assignment is an identity (checked above). The reverse one,
+            # which `_kernel_alias!` would check here, never runs: a typed
+            # `result` is converted by the child's own recipe.
+            _kernel_join!(graph, result, actual)
         else
             _kernel_inline_alias!(graph, actual, result, "output")
         end
@@ -952,10 +957,36 @@ function _kernel_alias!(graph::Graph, from::Value, to::Value, @nospecialize(op),
     from_type = valtype(graph.values[src])
     if (from_type == valtype(graph.values[dst]) || from_type === Any) &&
        _kernel_assignment_identity(graph, from, to)
-        graph.aliases[src] = dst
-        graph.version += 1                           # a real canonical mutation (like CSE/merge)
+        _kernel_join!(graph, from, to)
     else                                             # typed conversion → keep the ordinary recipe
         _add_recipe!(graph, (to,), (from,), op, cost, nothing, false, source)
+    end
+    graph
+end
+
+# Make `from`'s class part of `to`'s, for a caller that has proven them equal.
+function _kernel_join!(graph::Graph, from::Value, to::Value)
+    src = canon_id(graph, from.id)
+    dst = canon_id(graph, to.id)
+    src == dst && return graph
+    graph.aliases[src] = dst
+    graph.version += 1                               # a real canonical mutation (like CSE/merge)
+    graph
+end
+
+# `argument = result`, where `result` is the converted value of an inverse
+# (`inv(f, z)::T`) and `argument` is `f`'s own. The argument stays the value of
+# the pair: a caller supplies it by name, and a plan reports it. Of two
+# different types each keeps its value, so the argument's check still runs.
+function _kernel_alias_argument!(graph::Graph, argument::Value, result::Value,
+                                 @nospecialize(op), cost,
+                                 @nospecialize(source = _NO_KERNEL_SOURCE))
+    type(v) = valtype(graph.values[canon_id(graph, v.id)])
+    if type(argument) == type(result)
+        _kernel_join!(graph, result, argument)
+        _reindex_rerooted_producers!(graph)          # `result` already has its recipe
+    else
+        _add_recipe!(graph, (result,), (argument,), op, cost, nothing, false, source)
     end
     graph
 end
@@ -6119,7 +6150,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                         nested_specs = Dict{Symbol,Any}(),
                         endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
                         branch_arm_specs = nothing, authored_declarations = nothing,
-                        authored_order::Bool = false)
+                        converted_argument = nothing, authored_order::Bool = false)
     if authored_declarations === nothing
         original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
@@ -6434,10 +6465,13 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         declaration = haskey(authored_types, name) ? Expr(:call,
             GlobalRef(@__MODULE__, :_AuthoredDeclaration), authored_types[name],
             QuoteNode(name in have_names ? :input : :local)) : nothing
+        # The converted value of an inverse is the argument it computes.
+        label = converted_argument !== nothing && name === last(converted_argument) ?
+                (QuoteNode(first(converted_argument)),) : ()
         for type_expr in type_exprs
             push!(prelude, :($port_values_var[$(port_indices[name])] = $declare_ref(
                 $graph_var, $ports_var, $order_var, $(QuoteNode(name)), $type_expr,
-                $declaration)))
+                $declaration, $(label...))))
         end
     end
     for name in have_names
@@ -6485,7 +6519,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
            def_count[outputs[1][1]::Symbol] == 1
             op = _kernel_operation(authored_rhs, Symbol[authored_rhs], known; mod = mod)
             cost = 1.0
-            push!(recipe_statements, :($alias_ref($graph_var,
+            join_ref = (outputs[1][1] => authored_rhs) == converted_argument ?
+                       GlobalRef(@__MODULE__, :_kernel_alias_argument!) : alias_ref
+            push!(recipe_statements, :($join_ref($graph_var,
                                      $port_values_var[$(port_indices[outputs[1][1]::Symbol])],
                                      $port_values_var[$(port_indices[authored_rhs])],
                                      $op, $cost,
@@ -6760,8 +6796,9 @@ signature adapter only fills their values before entering the same generated
 positional kernel. Variadic positional and keyword splats are not supported.
 
 Explicit input annotations constrain arguments without converting them, and
-typed local assignments convert their values, as in Julia. Inferred graph
-types remain metadata. Omitting annotations does not add dynamic dispatch to a
+typed local assignments convert their values, as in Julia. So does the return
+type of a method in the body: `state()::Float64 = total` returns a `Float64`
+for an integer `total`. Inferred graph types remain metadata. Omitting annotations does not add dynamic dispatch to a
 prepared kernel: Julia specializes the generated function on the concrete
 operation and input types at the call site. An assignment creates one
 recipe; tuple assignment creates a multi-output recipe.

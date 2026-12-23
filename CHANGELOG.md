@@ -22,6 +22,107 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.274
+
+- **Breaking:** a method of a kernel object returns the value for its own
+  arguments, whatever the other methods call. Before, all calls of one method,
+  one inverse or one bound child could silently get the result of one of them:
+  - Two methods with an argument `a`, one calling `moved(a)` and the other
+    `moved(w)` with `w = 2a`, both returned `moved(a)`.
+  - `extract(normal; want = (:logpdf, :quantile))` returned the supplied `x` as
+    the quantile. An `x` is now the argument of the density alone, so a kernel
+    that supplied only `p` and wanted both has to supply `x` as well.
+  - A local variable of a method with the name of another method was taken for
+    that method's result.
+
+  Methods that make the same call, such as `standardized(x)`, still share it.
+- **Breaking:** the declared return type of an inverse converts its result, as
+  that of any other method does since 0.2.270. With
+  `inv(reduced, z::Float64)::Float32 = z * factor`, `inv(reduced, z)` is a
+  `Float32`; the type was ignored before. A value that does not fit throws an
+  `InexactError`. Drop the return type of an inverse that relied on it being
+  ignored.
+
+## 0.2.273
+
+- `flatppl_source` accepts a `NamedTuple`, a tuple, an immutable struct and a
+  vector of structs as an input, also nested and with integer fields. Before,
+  it refused them, and `jax_source` did not. The program holds the value as a
+  record, so the kernel reads `table.x` as `port1.x`. A call with a record runs
+  the method that Julia selects for the original type.
+- New: `ReactiveKernels._flatppl_input(x)`. A package adds a method for its own
+  type to give the form that a FlatPPL program reads, such as a `NamedTuple` of
+  plain arrays.
+- `flatppl_source` translates dotted calls in an ordinary Julia helper, such as
+  `f(x, b) = sum(b .* x)`. Before, only a kernel or an `@traceable` helper could
+  use them.
+- Documentation: `register_source_provider!` also gives `flatppl_source` a
+  kernel to translate in place of a package function.
+
+## 0.2.272
+
+- `jax_source` writes a broadcast of `zero`, `one`, `oneunit`, `inv`, `float`,
+  `iszero`, `isone`, `deg2rad` or `rad2deg` as one array expression: `zero.(x)`
+  is `jnp.zeros_like(x)`, as `zero(x)` is. Before, the module got a second
+  function and the call was `jnp.vectorize(_zero)(x)`. `prepare_data` and the
+  `:chains` plate layout do the same. The values are unchanged.
+
+## 0.2.271
+
+- The gradient of a `prepare_nonallocating` kernel no longer allocates for a
+  matrix flattened with `vec`, or a vector reshaped to a matrix, in two cases
+  that 0.2.262 left out: beside the unnamed result of another step, as in
+  `X * b .+ vec(sum(W; dims = 2))`, and where the program declares types, as in
+  `s::Vector{Float64} = vec(A)`. Each cost 144 B per gradient on Julia 1.10.
+  A flattened matrix read only by one matrix product, by one `hcat`, or several
+  times by one elementary dotted expression no longer allocates either.
+
+## 0.2.270
+
+- **Breaking:** the declared return type of a method in a kernel converts its
+  result, as in Julia. With `moved::Float32`, `state()::Float64 = moved`
+  returned a `Float32` before, and the lost type carried into later
+  statements, branches, plate cells and scan steps on every target. A value
+  that does not fit, such as `2.5` for a method that returns an `Int`, throws
+  an `InexactError` natively and is an error in the generated modules. Drop the
+  return type of a method that relied on it being ignored. The return type of
+  an inverse, `inv(f, z)::T`, is still ignored.
+- A call whose child returns a typed value reads that value directly. Before,
+  `y = child(x)` kept a second step that only copied it, and
+  `y::Float64 = child(x)` converted it again.
+- Documentation: `flatppl_source` reads arrays in a branch and translates
+  `rk_try_cholesky_lower` and `rk_try_triangular_solve`. Two statements said
+  that it does not.
+
+## 0.2.269
+
+- `flatppl_source` translates a plate whose cell forms a matrix and factors it,
+  as in `K = exp.(reshape(D[p, :], m, m) ./ (-len))` followed by
+  `rk_try_cholesky_lower(K)` and `rk_try_triangular_solve(L, Y[p, :])`. The flag
+  is one per cell. A cell can also combine a shared matrix with a number of its
+  own, use a matrix row as a vector and form a vector or matrix from its
+  numbers. All cells need matrices of one size, taken from an array, a literal
+  or an integer that the cells share. Before, the call stopped with
+  `reshape requires a real or integer vector` or `operation on selected rows`.
+- A cell that returns a shared vector times its own number, as in
+  `plate(a) do s; x .* s; end`, gives one vector per cell. If `x` had as many
+  entries as there were cells, the text multiplied the two vectors entry by
+  entry and so gave wrong values. Generate such a source again.
+- A helper that takes only numbers and returns a matrix, as in
+  `(L, ok) = pair_factor(r, s)`, translates. Within a tuple the matrix kept the
+  helper's own argument names, which FlatPPL refused as unresolvable.
+
+## 0.2.268
+
+- `one(A)` of a square matrix is the identity matrix in `jax_source`, as in
+  Julia, and `cpp_source` translates it too. The JAX module held the number
+  `1.0` in its place: `sum(one(A))` gave 1 for every size, and
+  `transpose(L) \ one(A)` failed when it ran. A matrix that is not square raises
+  Julia's `DimensionMismatch`, and `one` of a vector is refused when the source
+  is emitted.
+- `cpp_source` translates `Matrix{T}(I, m, n)`, `Matrix(I, m, n)` and their
+  forms with a tuple of sizes, as `jax_source` does.
+
 ## 0.2.267
 
 - A `jax_source(...; float_type = Float32)` module that divides integers by a

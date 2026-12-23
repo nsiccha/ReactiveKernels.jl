@@ -401,3 +401,27 @@ function inner_cells!(ctx, r, args, shared)
         unsupported("ragged inner result axis")
     CellValues(y.code, layout)
 end
+
+# A plate is first written as one expression over the columns of its cells. Some
+# operations have no such form: a matrix made from the values of a cell, a row
+# used as a vector, or a scalar of each cell beside a whole array. The plate then
+# starts again, with the cell as a FlatPPL function of its own.
+struct NeedsWholeCell <: Exception end
+is_whole_array(x) = x isa Union{MatrixTerm,DiscreteMatrix} || is_vector(x)
+function reads_as_array(f, args, broadcast)
+    any(x -> x isa SelectedRows && x.mapped, args) &&
+        return !(broadcast && (f === (*) || f === RK._native_mul) && all(x -> x isa SelectedRows, args))
+    broadcast && return any(is_cell_scalar, args) && any(is_whole_array, args)
+    any(is_cell_vector, args) && (any(x -> x isa MatrixTerm, args) ||
+        any(g -> g === f, (reshape, hcat, RK._native_hcat, permutedims, transpose, adjoint)))
+end
+is_cell_scalar(x) = branch_scalar(x) && x.mapped && x.element !== Vector{Float64}
+
+# What a first attempt adds to the shared tables is taken back.
+saved_state(x::NamedTuple) = map(saved_state, x)
+saved_state(x::Union{AbstractDict,Vector}) = copy(x)
+saved_state(x) = nothing
+restore!(x::NamedTuple, saved) = foreach(restore!, x, saved)
+restore!(x::AbstractDict, saved) = merge!(empty!(x), saved)
+restore!(x::Vector, saved) = append!(empty!(x), saved)
+restore!(x, saved) = nothing
