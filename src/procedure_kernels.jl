@@ -41,7 +41,7 @@ function _kernel_callee(@nospecialize(spec::KernelSpec), @nospecialize(bound::Na
                         @nospecialize(want), name::Union{Symbol,Nothing}, @nospecialize(prepared), @nospecialize(results))
     data = collect(Symbol, keys(bound))
     all_have, all_want = getfield(spec, :have_names), getfield(spec, :want_names)
-    ports = append!(have === nothing ? filter(!in(data), all_have) : _port_list(have), data)
+    ports = append!((have === nothing ? Any[n for n in all_have if !(n in data)] : _port_list(have))::Vector{Any}, data)
     wanted = want === nothing ? all_want : _port_list(want)
     # A kernel that is this cut already is not cut again.
     view = _same_ports(ports, all_have) && _same_ports(wanted, all_want) ? spec : _extract(_without_signature(spec), ports, wanted)

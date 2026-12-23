@@ -18,7 +18,7 @@ function _callee_uses(p::Procedures.Procedure, static)
             types = Tuple(Procedures.type_of(p, n) for n in s.inputs)
             c, use = _unmapped(s.callee, _CalleeUse(types, Tuple(T <: Integer && n in k.before for (T, n) in zip(types, s.inputs))))
             earlier = get(found, c, use)
-            earlier.types == use.types || throw(Procedures.ProcedureError("procedure `", p.name, "` calls `",
+            earlier.types === use.types || throw(Procedures.ProcedureError("procedure `", p.name, "` calls `",
                 Procedures.callee_name(c), "` with ", earlier.types, " and with ", use.types, "; give each its own callee"))
             found[c] = _CalleeUse(use.types, map(&, earlier.known, use.known))
         end

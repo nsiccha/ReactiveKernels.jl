@@ -38,7 +38,8 @@ end
 # forwards its arguments to such a constructor.
 function _jax_dense_constructor(f, types)
     (f === fill || f === zeros || f === ones) || return false
-    dims = f === fill ? types[2:end] : types
+    given = Any[types...]
+    dims = f === fill ? given[2:end] : given
     length(dims) in (1, 2) && all(==(Int), dims) || return false
     f === fill && !(first(types) <: _JaxBranchReal && isprimitivetype(first(types))) && return false
     which(f, Tuple{types...}).module === Base

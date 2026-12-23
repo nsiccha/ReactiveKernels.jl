@@ -14,7 +14,7 @@ after another. It reads only what `Procedures` exports.
 module ProceduresJAX
 
 using ..Procedures
-import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _zip
+import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _unique, _zip
 
 export jax_function, jax_prelude, jax_static
 

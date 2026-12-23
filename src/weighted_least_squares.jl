@@ -73,7 +73,7 @@ end
 # declared type of a variable of that name around it, and no value (`nothing`)
 # before the body assigns one.
 function _ls_scope(body, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any},
-        declarations::Dict{Symbol,Any}, own = _ls_own_names!(Set{Symbol}(), body))
+        declarations::Dict{Symbol,Any}, own::Set{Symbol} = _ls_own_names!(Set{Symbol}(), body))
     for name in own
         env[name], types[name] = nothing, Any
         delete!(declarations, name)

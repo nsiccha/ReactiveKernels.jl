@@ -532,7 +532,7 @@ function _jax_packed_broadcast(ctx, f, args)
     _jax_masked_check(ctx, _PyVal(fits, Bool), repr("broadcast: no operand has the result's " *
         "shape, and a broadcast with a packed matrix stores only as many entries as its " *
         "largest operand (a row against a column of another length gives more)"))
-    storage = unique(o.storage for o in arrays)
+    storage = _unique(o.storage for o in arrays)
     width = _jax_bind!(ctx, :width, _PyVal(length(storage) == 1 ? only(storage) :
                                            "max(" * join(storage, ", ") * ")", Int, true))
     entries = "(" * shape * "[0] * " * shape * "[1])"

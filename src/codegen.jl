@@ -7603,8 +7603,10 @@ function _lower_guarded_cell_group!(outer_body::Expr, runtime_ops, runtime_recip
         sorted::Bool, constant::Set{Symbol})
     g = p.graph
     # This group's keys: its guarded members, and sets of them sharing work.
-    sets = Dict{Int,Vector{Int}}(key => set for (key, set) in region_sets
-                                 if issubset(set, guarded))
+    sets = Dict{Int,Vector{Int}}()
+    for (key, set) in region_sets
+        _all_of(in(guarded), set) && (sets[key] = set)
+    end
     keys = Int[guarded; collect(Base.keys(sets))]
     owner = Dict{ValueId,Int}()
     for r in p.recipes

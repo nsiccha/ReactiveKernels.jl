@@ -125,7 +125,8 @@ _JaxNamesPass(callee, memo, live, names, symbols, source; added = IdDict{Any,Vec
               writers = _jax_local_writers(source, callee, memo)) =
     _JaxNamesPass(callee, memo, Set{Symbol}(live), Set{Symbol}(names), symbols,
                   _JaxNamesState(), source, false, added,
-                  used, counters, counted, Set{Symbol}(), sites, Dict{Symbol,Bool}(), followed,
+                  used, counters, counted, Set{Symbol}(), sites, Dict{Symbol,Bool}(),
+                  _field(IdDict{Any,Set{Symbol}}, followed),
                   Set{Tuple{Symbol,Any}}(), returned, nothing, writers, Tuple{Symbol,_JaxMissed}[], ())
 
 # `source` with the stores its other names of an array need. `callee` gives the
@@ -916,7 +917,9 @@ function _jax_names_assignment!(w, ex)
     root, path = _jax_store_path(lhs)
     _each(step -> step isa Vector && _each(i -> _jax_names_read!(w, i), step), path)
     root isa Symbol || return _jax_names_read!(w, root)
-    union!(get!(() -> Set{Symbol}(), w.followed, lhs isa Symbol ? ex : lhs), _jax_names_wholes(w, root))
+    store = lhs isa Symbol ? ex : lhs
+    haskey(w.followed, store) || (w.followed[store] = Set{Symbol}())
+    union!(w.followed[store], _jax_names_wholes(w, root))
     whole = dotted && isempty(path) && ex.head === Symbol(".=")
     whole ? delete!(w.state.missed, root) :
         _jax_names_value!(w, root, !isempty(path) && first(path) isa QuoteNode ?
@@ -1454,7 +1457,7 @@ function _jax_names_reached(w, links)
             end
         end
     end
-    unique((name, key, field) for (name, key, _, _, field) in seen)
+    _unique((name, key, field) for (name, key, _, _, field) in seen)
 end
 # The names of the array that `name` names, all of it.
 function _jax_same_array(w, name)
@@ -1531,7 +1534,7 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
     unsure(m) = m.site === w.site && m.written === s &&
         any(((l, up),) -> (up ? l.whole : l.part) in several, m.steps) ?
             _JaxMissed(m.site, s, [(_jax_unsure(l), up) for (l, up) in m.steps], m.through, m.field, m.start) : m
-    isempty(several) || _each(list -> unique!(_jax_missed_key, map!(unsure, list, list)),
+    isempty(several) || _each(list -> _unique!(_jax_missed_key, map!(unsure, list, list)),
                                 values(w.state.missed))
     isempty(cut) || filter!(l -> !(_jax_link_key(l) in cut), w.state.links)
     for (k, l) in enumerate(w.state.links)

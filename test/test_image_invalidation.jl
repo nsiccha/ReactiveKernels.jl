@@ -82,6 +82,9 @@ count_drops(shapes)
 # package that prints one in its own image would lose it when JSON or
 # DataStructures loads later.
 struct LaterValue end
+struct LaterDict <: AbstractDict{Any,Any} end
+struct LaterVector <: AbstractVector{Any} end
+struct LaterSet{T} <: AbstractSet{T} end
 @kernel guard_text(x::Vector{Float64}, group::Vector{Int64}, scale::Float64) = begin
     centred = plate(x, Ref(scale)) do value, s
         value > 0 ? log1p(value) * s : value^2
@@ -96,10 +99,23 @@ struct LaterValue end
     total = sum(sums .^ 2) + maximum(centred)
 end
 RK.jax_source(guard_text; want = :total)
+# A method made of kernels, with a branch in its loop.
+using ReactiveKernels.Procedures
+@kernel guard_step(x::Vector{Float64}, h::Float64) = begin
+    next = x .* (1 - h)
+end
+guard_method = Procedure(:steps; inputs = [:x => Vector{Float64}, :h => Float64, :go => Bool, :n => Int], outputs = :x,
+    body = [Repeat(:n, [If(:go, [Call(:x, KernelCallee(guard_step), (:x, :h))])])])
+RK.jax_source(guard_method; static = :n)
 count_drops([
     "JAX, DataStructures zip" => :(Base.zip(a::LaterValue, b::LaterValue...) = a),
     "JAX, JSON foreach" => :(Base.foreach(f, ::LaterValue) = nothing),
     "JAX, JSON merge" => :(Base.merge(a::NamedTuple, ::LaterValue) = a),
+    "JAX, JSON append!" => :(Base.append!(a::LaterVector, b) = a),
+    "JAX, JSON lastindex" => :(Base.lastindex(::LaterVector) = 0),
+    "JAX, DataStructures keys" => :(Base.iterate(::Base.KeySet{<:Any,<:LaterDict}, i...) = nothing),
+    "JAX, DataStructures resize!" => :(Base.resize!(a::LaterVector, n::Integer) = a),
+    "JAX, DataStructures IteratorSize" => :(Base.IteratorSize(::Type{<:LaterSet}) = Base.HasLength()),
 ])
 """
 
@@ -116,7 +132,7 @@ if VERSION < v"1.11-"
         _, name, n = split(line, '\t')
         counts[name] = parse(Int, n)
     end
-    @test length(counts) == 26
+    @test length(counts) == 31
     # The count sees RK's own dropped functions at all.
     @test get(counts, "control", 0) > 0
     for (name, n) in counts

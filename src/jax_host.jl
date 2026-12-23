@@ -1834,7 +1834,7 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
               for (i, v) in enumerate(inputs)]
     mapped = Bool[!(i in A) && _jax_is_array(v.T) for (i, v) in enumerate(inputs)]
     any(mapped) || _jax_error("a plate without a batched array argument", _jax_where(ctx))
-    ranks = unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
+    ranks = _unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
     ranks == [1] || _jax_error("a plate over arrays of rank ", join(string.(ranks), ", "),
                                " has no host translation yet", _jax_where(ctx))
     cell_types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
@@ -3120,7 +3120,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxCellPref
                   for (i, v) in enumerate(inputs)]
     op.percell && !any(mapped) && _jax_error("a plate cell's data-only recipes that read ",
         "no array of its cells", _jax_where(ctx))
-    ranks = unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
+    ranks = _unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
     isempty(ranks) || ranks == [1] || _jax_error("a plate over arrays of rank ",
         join(string.(ranks), ", "), " whose cell's data-only recipes have no host translation",
         _jax_where(ctx))
@@ -3799,7 +3799,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     signature = String[n * ": " * annotation(T) for (k, (n, T)) in enumerate(_zip(param_names, raw_types))
                        if !(k in keyword)]
     if !isempty(keyword)
-        kinds = unique(annotation(T) for T in raw_types[keyword])
+        kinds = _unique(annotation(T) for T in raw_types[keyword])
         push!(signature, "**" * keyword_data * ": " * (length(kinds) == 1 ? only(kinds) : "Any"))
     end
     lines = String["def prepare_data(" * join(signature, ", ") * ") -> PreparedData:"]
