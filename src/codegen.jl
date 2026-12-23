@@ -78,6 +78,17 @@ function _input_list(f, @nospecialize(inputs::Tuple))
     out
 end
 
+# The new positions (`moved`) of the operand positions `group` that remain, as
+# a tuple. Every plate has its own tuple of shared positions, so a generator
+# over one is compiled for each of their lengths.
+Base.@nospecializeinfer function _moved_positions(moved::Dict{Int,Int}, @nospecialize(group))
+    positions = Int[]
+    for position in group
+        haskey(moved, position::Int) && push!(positions, moved[position::Int])
+    end
+    Tuple(positions)
+end
+
 # Assign a globally unique source-variable Symbol to every canonical value in
 # the plan. User names are diagnostic hints, not binding authority: they may
 # collide with one another, with a generated disambiguation such as `a_12`,
@@ -2204,7 +2215,7 @@ function _authored_scan_hoistable(op::_AuthoredScanOp)
     candidate_of = Dict{ValueId,Int}()
     for (index, r) in enumerate(sp.recipes)
         length(r.outputs) == 1 && !r.effectful || continue
-        inputs = [cid(v) for v in r.inputs]
+        inputs = _operand_ids(sp.graph, r.inputs)
         _all_of(c -> c in lanes || c in shared || haskey(candidate_of, c), inputs) || continue
         _any_of(c -> c in lanes || haskey(candidate_of, c), inputs) || continue
         push!(candidates, index)
@@ -2265,7 +2276,7 @@ function _scan_hoisted_plate(step, index, lane_of, shared_of, hoisted_of)
     end
     output = only(recipe.outputs)
     result = value!(graph, output.name, valtype(output); declaration = output.declaration)
-    add!(graph, Tuple(mapped[canon_id(sp.graph, v.id)] for v in recipe.inputs) =>
+    add!(graph, Tuple(_input_list(v -> mapped[canon_id(sp.graph, v.id)], recipe.inputs)) =>
          (result,), recipe.op; cost = recipe.cost, effectful = recipe.effectful,
          source = recipe.source)
     cell_plan = plan(graph; have, want = (result,))
@@ -2674,14 +2685,17 @@ function _compose_authored_plates(g::Graph, producer::Recipe, consumer::Recipe;
             return Tuple(unique(positions_read))
         end
         append!(checks, (remap(group) for group in op.axis_checks))
-        axes = remap(Tuple(index for index in eachindex(recipe.inputs)
-                           if !(index in old_atomic)))
+        batched = Int[]
+        for index in 1:length(recipe.inputs)
+            index in old_atomic || push!(batched, index)
+        end
+        axes = remap(batched)
         push!(checks, axes)
         for (recipe_index, r) in enumerate(inner.recipes)
-            ins = Tuple(mapped[canon_id(inner.graph, v.id)] for v in r.inputs)
-            outs = Tuple(get!(mapped, canon_id(inner.graph, v.id)) do
+            ins = Tuple(_input_list(v -> mapped[canon_id(inner.graph, v.id)], r.inputs))
+            outs = Tuple(_input_list(v -> get!(mapped, canon_id(inner.graph, v.id)) do
                 value!(scalar_graph, v.name, valtype(v); declaration = v.declaration)
-            end for v in r.outputs)
+            end, r.outputs))
             copied = add!(scalar_graph, ins => outs, r.op; cost = r.cost,
                           effectful = r.effectful, source = r.source)
             readable_recipes[copied.id] = body.lowered_recipes[recipe_index]
@@ -2728,7 +2742,7 @@ function _drop_unread_plate_entries(p::Plan)
         changed = true
     end
     changed || return p
-    producer = Dict(canon_id(g, v.id) => r for r in recipes for v in r.outputs)
+    producer = _producers(g, recipes)
     Plan(g, p.have, p.want, recipes, producer, p.cost, p.candidates)
 end
 
@@ -2892,7 +2906,7 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     end
     changed || return false
     read = Set(canon_id(g, v.id) for v in want)
-    produced = Set(canon_id(g, v.id) for r in recipes if r !== nothing for v in r.outputs)
+    produced = _output_ids(g, recipes)
     checked = Dict{ValueId,Vector{InputCheck}}()
     read_arguments!(c) = for a in c.args
         a isa Value && push!(read, canon_id(g, a.id))
@@ -2932,18 +2946,24 @@ function _plate_without_unread_operands(r::Recipe)
         push!(read, canon_id(ig, v.id))
     end
     atomic = _plate_atomic(op)
-    unread = Set(position for position in atomic
-                 if !(canon_id(ig, inner.have[position].id) in read))
+    unread = Set{Int}()
+    for position in atomic
+        canon_id(ig, inner.have[position::Int].id) in read || push!(unread, position::Int)
+    end
     isempty(unread) && return nothing
     inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
-    kept = [position for position in eachindex(inputs) if !(position in unread)]
-    moved = Dict(old => new for (new, old) in enumerate(kept))
-    checks = Tuple(Tuple(moved[position] for position in group if haskey(moved, position))
-                   for group in op.axis_checks)
-    draft = _AuthoredPlateDraft{Tuple(moved[position] for position in atomic
-                                      if haskey(moved, position))}(
+    kept = Int[]
+    for position in 1:length(inputs)::Int
+        position in unread || push!(kept, position)
+    end
+    moved = Dict{Int,Int}(old => new for (new, old) in enumerate(kept))
+    checks = Any[]
+    for group in op.axis_checks
+        push!(checks, _moved_positions(moved, group))
+    end
+    draft = _AuthoredPlateDraft{_moved_positions(moved, atomic)}(
         _partial_subplan(inner, inner.have[kept], inner.want, collect(inner.recipes)),
-        body.lowered_recipes, checks)
+        body.lowered_recipes, Tuple(checks))
     cell || return Recipe(r.id, _slice(inputs, kept), r.outputs, draft, r.cost, nothing,
                           r.effectful, r.source)
     Recipe(r.id, (first(r.inputs), _slice(inputs, kept)...), r.outputs,
@@ -3085,7 +3105,7 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
     changed |= _drop_unread_plate_operands!(p.graph, recipes, p.want, p.checks)
     changed || return p
     selected = Recipe[_built_plate_recipe(r) for r in recipes if r !== nothing]
-    producer = Dict(canon_id(p.graph, v.id) => r for r in selected for v in r.outputs)
+    producer = _producers(p.graph, selected)
     Plan(p.graph, p.have, p.want, selected, producer, p.cost, p.candidates)
 end
 
@@ -3129,6 +3149,14 @@ _native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = 
 # `checks` are the cell's input checks that run ahead of its statements and
 # that the evidence does not prove. They come first in the cell, so the first
 # cell runs them ahead of its late work as well.
+Base.@nospecializeinfer function _nested_contract_types(@nospecialize(atomic), @nospecialize(callvalues))
+    types = Any[]
+    for pos in 1:length(callvalues)::Int
+        push!(types, _plate_contract_argument_type(valtype(callvalues[pos]), pos in atomic))
+    end
+    Tuple(types)
+end
+
 function _nested_plate_invariants(inner::Plan, atomic, callvalues;
                                   proven = nothing, arguments = nothing)
     ig = inner.graph
@@ -3137,11 +3165,13 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
     any(q -> q.op isa _AuthoredPlateOp, inner.recipes) || return nothing
     all_types = arguments !== nothing && length(arguments) == length(inner.have) ?
         _tuple(arguments) :
-        _tuple(_plate_contract_argument_type(valtype(v), pos in atomic)
-               for (pos, v) in enumerate(callvalues))
-    shared_types = _tuple(
-        (pos in atomic || valtype(callvalues[pos]) <: Number) ? all_types[pos] : nothing
-        for pos in eachindex(inner.have))
+        _nested_contract_types(atomic, callvalues)
+    shared = Any[]
+    for pos in eachindex(inner.have)
+        push!(shared, (pos in atomic || valtype(callvalues[pos]) <: Number) ?
+            all_types[pos] : nothing)
+    end
+    shared_types = Tuple(shared)
     split = _split_plate_invariants(inner, shared_types; all_types, proven,
                                     allow_result = false, require_concrete = false)
     split === nothing && return nothing
@@ -3478,10 +3508,12 @@ end
 @inline _plate_unconditional_root(_) = false
 
 function _authored_plate_runtime_unconditional(callargs, roots, positions, atomic)
-    tests = Any[Expr(:call, GlobalRef(@__MODULE__, :_plate_unconditional_root),
-                     callargs[positions[root]])
-                for root in sort!(_runtime_collect(roots); by = root -> positions[root])
-                if !(positions[root] in atomic)]
+    tests = Any[]
+    for root in sort!(_runtime_collect(roots); by = root -> positions[root])
+        positions[root] in atomic && continue
+        push!(tests, Expr(:call, GlobalRef(@__MODULE__, :_plate_unconditional_root),
+                          callargs[positions[root]]))
+    end
     isempty(tests) && return false
     foldl((left, right) -> Expr(:||, left, right), tests)
 end
@@ -4453,8 +4485,11 @@ end
 
 function _plate_lane_branch_input_types(g::Graph, cell_types, r::Recipe, names)
     cell_types === nothing && return nothing
-    Dict{Symbol,Any}(name => get(cell_types, canon_id(g, v.id), Any)
-                     for (name, v) in zip(names, r.inputs))
+    types = Dict{Symbol,Any}()
+    for (name, id) in zip(names, _operand_ids(g, r.inputs))
+        types[name] = get(cell_types, id, Any)
+    end
+    types
 end
 
 Base.@nospecializeinfer function _plate_lane_arm_slots!(
@@ -5201,8 +5236,11 @@ function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner)
     inert = _plate_inert_values(inner)
     for check in inner.checks
         _authored_check(check.f) || return false
-        computed = unique(ValueId[canon_id(g, a.id) for a in check.args
-                                  if a isa Value && !(canon_id(g, a.id) in have)])
+        computed = ValueId[]
+        for a in check.args
+            a isa Value && !(canon_id(g, a.id) in have) && push!(computed, canon_id(g, a.id))
+        end
+        unique!(computed)
         # A shared later argument must not move before an earlier per-cell
         # argument that can throw. Independent argument computations keep
         # the original call scheduler, even when both infer passing types,
@@ -5223,7 +5261,7 @@ function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner)
             # argument. The type proof still has to establish that it passes.
             check.f isa _AuthoredInputCheck && continue
             check.f isa _AuthoredCallCheck || return false
-            body = Set(canon_id(g, v.id) for v in check.f.body)
+            body = Set{ValueId}(_operand_ids(g, check.f.body))
             for r in inner.recipes
                 any(v -> canon_id(g, v.id) in body, r.outputs) || continue
                 all(v -> canon_id(g, v.id) in inert, r.outputs) && continue
@@ -5401,7 +5439,7 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
         (q.effectful || length(q.outputs) != 1 ||
          (!regions && (q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} ||
                        _embedded_kernel(q.op) !== nothing))) && return nothing
-        args = Tuple(mapping[canon_id(ag, v.id)] for v in q.inputs)
+        args = Tuple(_input_list(v -> mapping[canon_id(ag, v.id)], q.inputs))
         v = only(q.outputs)
         # Two branches in one cell can use the same arm graph. Each occurrence
         # needs its own intermediate values over its own inputs.
@@ -5822,7 +5860,10 @@ end
     # An operand inferred as bottom has no axes to type: it comes from the cell
     # of an empty plate, whose element access can only throw.
     _any_of(j -> !(j in A) && args[j] === Type{Union{}}, 1:N) && return :(Any)
-    batched = Any[:(getfield(args, $j)) for j in 1:N if !(j in A)]
+    batched = Any[]
+    for j in 1:N
+        j in A || push!(batched, :(getfield(args, $j)))
+    end
     shapes = Any[:(_promote_op(axes, $arg)) for arg in batched]
     quote
         marker = _plate_marker_type(($(batched...),))
@@ -6386,7 +6427,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         # so a dictionary's iteration order cannot change the compiled body.
         guard_ids = ValueId[canon_id(inner.graph, v.id) for v in inner.have]
         for recipe in inner.recipes
-            append!(guard_ids, (canon_id(inner.graph, v.id) for v in recipe.outputs))
+            append!(guard_ids, _operand_ids(inner.graph, recipe.outputs))
         end
         unique!(guard_ids)
         guard = _plate_runtime_guard(inner,
@@ -6653,13 +6694,14 @@ end
 Base.@nospecializeinfer function _plate_late_split(
         inner::Plan, @nospecialize(atomic), @nospecialize(callvalues), contract_types;
         type_guarded::Bool = false)
-    all_types = Tuple(
-        _plate_contract_argument_type(
-            _plate_split_argument_type(contract_types, callvalues, pos), pos in atomic)
-        for pos in eachindex(callvalues))
-    shared_types = Tuple(
-        _plate_shared_argument(pos, atomic, callvalues) ? all_types[pos] : nothing
-        for pos in eachindex(callvalues))
+    # Lists: a generator here captures tuples whose types name every argument.
+    contracts, shared = Any[], Any[]
+    for pos in 1:length(callvalues)::Int
+        push!(contracts, _plate_contract_argument_type(
+            _plate_split_argument_type(contract_types, callvalues, pos), pos in atomic))
+        push!(shared, _plate_shared_argument(pos, atomic, callvalues) ? last(contracts) : nothing)
+    end
+    all_types, shared_types = Tuple(contracts), Tuple(shared)
     split(types) = _split_plate_invariants(inner, shared_types; all_types = types,
                                            require_concrete = false)
     type_guarded || return split(all_types)
@@ -9152,7 +9194,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     if checking
         have_cids = Set(canon_id(g, v.id) for v in p.have)
         at_entry(c) = _all_of(a -> !(a isa Value) || canon_id(g, a.id) in have_cids, c.args)
-        check_call(c) = _input_check_call(c, (a isa Value ? nm(a) : a for a in c.args)...)
+        check_call(c) = _input_check_call(c, _input_list(a -> a isa Value ? nm(a) : a, c.args)...)
         for c in input_checks
             at_entry(c) && push!(body.args, check_call(c))
         end
@@ -9180,8 +9222,11 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     region_members(k) = k > 0 ? Int[k] : region_sets[k]
     guarded_checks = Tuple{InputCheck,Vector{Int}}[]
     function place_check!(c)
-        check_keys = unique!(Int[get(value_regions, canon_id(g, a.id), 0)
-                                 for a in c.args if a isa Value])
+        check_keys = Int[]
+        for a in c.args
+            a isa Value && push!(check_keys, get(value_regions, canon_id(g, a.id), 0))
+        end
+        unique!(check_keys)
         filter!(!=(0), check_keys)
         isempty(check_keys) && return push!(outer_body.args, check_call(c))
         innermost = findfirst(check_keys) do k

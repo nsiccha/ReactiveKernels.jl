@@ -320,7 +320,7 @@ function _partial_frontier_prefix(p::Plan, prefix, frontier)
     for r in Iterators.reverse(prefix)
         canon_id(p.graph, only(r.outputs).id) in needed || continue
         push!(selected, r)
-        union!(needed, (canon_id(p.graph, v.id) for v in r.inputs))
+        union!(needed, _operand_ids(p.graph, r.inputs))
     end
     reverse!(selected)
 end
@@ -1145,9 +1145,11 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
         for (i, node) in enumerate(split.nodes), k in node.kids
             parent[k] = i
         end
-        chosen = Int[i for i in eachindex(split.nodes)
-                     if dataonly[i] && (parent[i] == 0 || !dataonly[parent[i]]) &&
-                        !(_untyped((r.id, leaf.path, i)) in refused)]
+        chosen = Int[]
+        for i in eachindex(split.nodes)
+            dataonly[i] && (parent[i] == 0 || !dataonly[parent[i]]) &&
+                !(_untyped((r.id, leaf.path, i)) in refused) && push!(chosen, i)
+        end
         isempty(chosen) && continue
         holds = Bool[i in chosen for i in eachindex(split.nodes)]
         for (i, node) in enumerate(split.nodes)          # post-order
@@ -1378,9 +1380,9 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     flags = Dict(id => value!(copied, names[h.slot], Bool) for (id, h) in held)
     mapped(v) = get(renamed, canon_id(ag, v.id), v)
     recipes = Recipe[haskey(held, q.id) ?
-        Recipe(q.id, (Tuple(mapped(v) for v in q.inputs)..., flags[q.id]), q.outputs,
+        Recipe(q.id, (Tuple(_input_list(mapped, q.inputs))..., flags[q.id]), q.outputs,
                held[q.id].branch.op, q.cost, nothing, false, held[q.id].branch.body) :
-        Recipe(q.id, Tuple(mapped(v) for v in q.inputs), q.outputs,
+        Recipe(q.id, Tuple(_input_list(mapped, q.inputs)), q.outputs,
                q.op, q.cost, nothing, false, q.source) for q in residual]
     prepend!(recipes, written)
     template = Plan(copied, arm.have, arm.want, arm.recipes, arm.producer,
@@ -2064,7 +2066,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         for selected in analysis.selected
             current = selected.id
             r = _unguarded_recipe(selected)
-            args = Tuple(arguments[canon_id(inner.graph, v.id)] for v in r.inputs)
+            args = Tuple(_input_list(v -> arguments[canon_id(inner.graph, v.id)], r.inputs))
             share = context !== nothing && _binding_candidate(r, analysis.speculative)
             batch = Base.Broadcast.instantiate(share ?
                 Base.broadcasted(_BindingCall(r.op), Ref(context), args...) :
@@ -2073,7 +2075,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
             if !empty_domain && !isempty(guarded) &&
                     _untyped(get(analysis.speculative, current, nothing)) in guarded
                 arguments[cid] = _guarded_cell_values(selected.op, batch,
-                    Tuple(arguments[canon_id(inner.graph, v.id)] for v in selected.inputs),
+                    Tuple(_input_list(v -> arguments[canon_id(inner.graph, v.id)], selected.inputs)),
                     analysis.cell_types[cid])
             elseif isempty(axes(batch))
                 arguments[cid] = if empty_domain
@@ -2221,8 +2223,8 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
             kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
             Tuple(readable[r.id] for r in cell_recipes))
-        axis_checks = Tuple(Tuple(position[index] for index in group)
-                            for group in op.axis_checks)
+        axis_checks = Tuple(_input_list(group -> Tuple(_input_list(index -> position[index], group)),
+                                        op.axis_checks))
         replacement = _authored_plate_op(kernel, Tuple(atomic), axis_checks)
         cache_values = whole ? Value[] :
             Value[value!(g, Symbol(:bound_plate_, name), typeof(data))
@@ -3341,7 +3343,7 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
     g = p.graph
     nodes = Recipe[r for r in b.prefix if haskey(speculative, r.id)]
     isempty(nodes) && return nothing
-    produced = Set{ValueId}(canon_id(g, v.id) for r in nodes for v in r.outputs)
+    produced = _output_ids(g, nodes)
     known = Dict{ValueId,Any}()
     for (v, x) in zip(b.bound, data)
         known[canon_id(g, v.id)] = x
@@ -3359,7 +3361,7 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
             haskey(speculative, r.id) && continue
             any(v -> canon_id(g, v.id) in needed, r.outputs) || continue
             push!(strict, r)
-            union!(needed, (canon_id(g, v.id) for v in r.inputs))
+            union!(needed, _operand_ids(g, r.inputs))
         end
         reverse!(strict)
         values = try
@@ -3380,7 +3382,7 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
             foreach(v -> push!(skipped, canon_id(g, v.id)), r.outputs)
             continue
         end
-        args = Tuple(known[canon_id(g, v.id)] for v in r.inputs)
+        args = Tuple(_input_list(v -> known[canon_id(g, v.id)], r.inputs))
         try
             known[canon_id(g, only(r.outputs).id)] = Base.invokelatest(r.op, args...)
         catch err

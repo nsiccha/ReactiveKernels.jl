@@ -294,8 +294,8 @@ Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::I
     for r in inner.recipes
         slots = findall(v -> cid(v) in dependent, r.inputs)
         if isempty(slots)
-            outs = _tuple(value!(g, gensym(:data), valtype(v)) for v in r.outputs)
-            add!(g; inputs=_tuple(mapped[cid(v)] for v in r.inputs), outputs=outs,
+            outs = Tuple(_input_list(v -> value!(g, gensym(:data), valtype(v)), r.outputs))
+            add!(g; inputs=Tuple(_input_list(v -> mapped[cid(v)], r.inputs)), outputs=outs,
                  op=r.op, cost=r.cost, effectful=r.effectful, source=r.source)
             for (v, w) in zip(r.outputs, outs)
                 mapped[cid(v)] = w

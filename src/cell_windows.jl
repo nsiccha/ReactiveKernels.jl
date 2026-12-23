@@ -3025,7 +3025,7 @@ function _cell_scalar_reads(p::Plan; argument_types = nothing)
     union!(fixed, _cell_input_views(p; types))
     for r in p.recipes
         r.op isa _BoundConstant || continue
-        union!(fixed, (canon_id(p.graph, v.id) for v in r.outputs))
+        union!(fixed, _operand_ids(p.graph, r.outputs))
     end
     # Only introduce row demand where a producer can carry it. Other reads
     # retain their authored role: e.g. a broadcast's scalar coefficient may
@@ -3033,7 +3033,7 @@ function _cell_scalar_reads(p::Plan; argument_types = nothing)
     row_sources = Set{ValueId}()
     for r in p.recipes
         _cell_form(r) === nothing && _cell_outline_nodes(r) === nothing && continue
-        union!(row_sources, (canon_id(p.graph, v.id) for v in r.outputs))
+        union!(row_sources, _operand_ids(p.graph, r.outputs))
     end
     function scalar_read(args...)
         read = _cell_scalar_index(args...)
@@ -3213,8 +3213,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     push!(recipes, Recipe(next_id, (), (singleton,), _BoundConstant(1:1), 0.0, nothing, false, nothing))
     next_id -= 1
     for r in p.recipes
-        inputs = Tuple(mapped(v) for v in r.inputs)
-        outputs = Tuple(mapped(v) for v in r.outputs)
+        inputs = Tuple(_input_list(mapped, r.inputs))
+        outputs = Tuple(_input_list(mapped, r.outputs))
         if length(outputs) == 1 && cid(only(r.outputs)) in lifted
             inner = Graph()
             if r.op isa _AuthoredPlateCellOp
@@ -3285,7 +3285,7 @@ function _cell_shared_producers(p::Plan, pushed)
     g = p.graph
     boundary = Set(canon_id(g, v.id) for v in vcat(p.have, p.want))
     readers = Dict{ValueId,Vector{Recipe}}()
-    for r in p.recipes, cid in _runtime_call(unique, (canon_id(g, v.id) for v in r.inputs))::Vector
+    for r in p.recipes, cid in _runtime_call(unique, _operand_ids(g, r.inputs))::Vector
         push!(get!(readers, cid, Recipe[]), r)
     end
     shared = Set{ValueId}()
@@ -3463,10 +3463,10 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
         end
         for index in Iterators.flatten((aliases, statements[i]))
             q = inner.recipes[index]
-            outputs = _tuple(get!(mapped, cid(v)) do
+            outputs = Tuple(_input_list(v -> get!(mapped, cid(v)) do
                 value!(scalar, v.name, valtype(v); declaration = v.declaration)
-            end for v in q.outputs)
-            new = add!(scalar, _tuple(mapped[cid(v)] for v in q.inputs) => outputs, q.op;
+            end, q.outputs))
+            new = add!(scalar, Tuple(_input_list(v -> mapped[cid(v)], q.inputs)) => outputs, q.op;
                        cost = q.cost, source = q.source)
             readable[new.id] = body.lowered_recipes[index]
         end

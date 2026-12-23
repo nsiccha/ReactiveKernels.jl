@@ -282,7 +282,7 @@ end
 # recomputing it from the inputs.
 function _rule_region_cut(p::Plan, name::Symbol)
     g = p.graph
-    read = Set{ValueId}(canon_id(g, v.id) for r in p.recipes for v in r.inputs)
+    read = _input_ids(g, p.recipes)
     union!(read, (canon_id(g, v.id) for v in p.want))
     have = Value[v for v in p.have if canon_id(g, v.id) in read]
     region_plan = _partial_subplan(p, have, p.want, p.recipes)

@@ -3348,7 +3348,7 @@ function _nonalloc_value_types(p::Plan, argument_types)
         # `typeof(past) <: AbstractMatrix ? f(past) : g(past)` for a matrix)
         # can be untypable, `Any`, and every value read from the region then
         # lost its type, down to a `Ref{Any}` lane slot for a plate over it.
-        outputs = Set(canon_id(p.graph, v.id) for v in r.outputs)
+        outputs = Set{ValueId}(_operand_ids(p.graph, r.outputs))
         for (id, T) in joined
             types[id] = id in outputs && haskey(types, id) ?
                 _nonalloc_tighter_type(types[id], T) :
@@ -3455,7 +3455,7 @@ function _nonalloc_nested_plates(p::Plan, types::AbstractDict, bound)
                r.cost, r.cse_key, r.effectful, r.source)
     end
     changed || return p
-    producer = Dict(canon_id(g, v.id) => r for r in recipes for v in r.outputs)
+    producer = _producers(g, recipes)
     Plan(g, p.have, p.want, recipes, producer, p.cost, p.candidates)
 end
 
