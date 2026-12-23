@@ -184,6 +184,8 @@ struct _JoinedContext
     same::Dict{Symbol,Symbol}
     # The step that now holds the buffer of a stored one.
     moved::Dict{Int,Int}
+    # Steps whose buffer only steps and sums read.
+    private::Set{Symbol}
 end
 _joined_name(ctx::_JoinedContext, x) = x
 _joined_name(ctx::_JoinedContext, x::Symbol) =
@@ -252,16 +254,36 @@ end
 
 # The sums in `ex` become nodes of their own, read by a new name. Only sums that
 # run exactly once: not those in a branch, a loop or a function, where `dot` may
-# also throw what the author's condition keeps from running. And not beside an
-# operand that may write what they read.
-_joined_sums!(nodes, ctx::_JoinedContext, ex) = ex
-function _joined_sums!(nodes, ctx::_JoinedContext, ex::Expr)
+# also throw what the author's condition keeps from running. And beside an
+# operand that may write, only those of steps in `private`, which it cannot reach
+# (`nothing`: any).
+_joined_sums!(nodes, ctx::_JoinedContext, ex; beside = false, private = ctx.private) = ex
+function _joined_sums!(nodes, ctx::_JoinedContext, ex::Expr; beside = false, private = ctx.private)
     ex.head in (:(=), :return, :call, :ref, :tuple, :., :parameters, :kw, :vect) || return ex
     node = _joined_sum(ctx, ex)
-    node === nothing || (push!(nodes, node); return node.name)
-    any(a -> _joined_writes(ctx, a), ex.args) && return ex
+    if node !== nothing
+        beside && private !== nothing && !(node.vectors ⊆ private) && return ex
+        push!(nodes, node)
+        return node.name
+    end
+    beside |= any(a -> _joined_writes(ctx, a), ex.args)
     # A step's own operands: a broadcast there is lazy.
-    Expr(ex.head, map(a -> _joined_sums!(nodes, ctx, a), ex.args)...)
+    Expr(ex.head, map(a -> _joined_sums!(nodes, ctx, a; beside, private), ex.args)...)
+end
+# Fill `ctx.private`: a step that any other statement mentions is not.
+function _joined_private!(ctx::_JoinedContext, statements, definitions)
+    handed_on = Set{Symbol}()
+    for statement in statements
+        node = _joined_step(ctx, statement)
+        if node !== nothing && haskey(definitions, node.name)
+            push!(ctx.private, node.name)
+        elseif !(Meta.isexpr(statement, :(=), 2) && haskey(ctx.same, statement.args[1]))
+            rest = _joined_sums!(_JoinedNode[], ctx, statement; private = nothing)
+            foreach(v -> push!(handed_on, _joined_name(ctx, v)), _nonalloc_mentions!(Set{Symbol}(), rest))
+        end
+    end
+    setdiff!(ctx.private, handed_on)
+    ctx
 end
 # Whether an operand may write memory. A branch does only if a part of it does.
 function _joined_writes(ctx::_JoinedContext, ex)
@@ -329,7 +351,8 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
     same = Dict{Symbol,Symbol}(name => value for (name, value) in definitions
         if value isa Symbol && (haskey(definitions, value) || !(value in assigned)))
     ctx = _JoinedContext(prog, recipes,
-        ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same, Dict{Int,Int}())
+        ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same, Dict{Int,Int}(), Set{Symbol}())
+    _joined_private!(ctx, body.args, definitions)
     written = _joined_early_sums(ctx, body.args, definitions)
     statements, joined = Any[], false
     first_ = 1

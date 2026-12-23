@@ -73,6 +73,19 @@ by_kind(a, ::Float64) = 3a
     z = x .* by_kind(a, 1) .+ x .* by_kind(a, 1.0)
     lp::Float64 = sum(z) + sum(abs2, z)
 end
+# Sums beside a call that writes: into another array, and into the one summed.
+bump!(z, by) = (z[1] += by; z)
+@kernel joined_beside(x::Vector{Float64}) = begin
+    z = 2 .* x
+    lp::Float64 = sum(abs2, z)
+    g::Vector{Float64} = bump!(bump!(copy(x), sum(z)), dot(z, z))
+end
+@kernel joined_after_write(x::Vector{Float64}) = begin
+    z = 2 .* x
+    w = 3 .* x
+    lp::Float64 = sum(z) + sum(abs2, z)
+    late::Float64 = first(bump!(w, 1.0)) + sum(w)
+end
 # A total that the next loop reads: two loops.
 @kernel joined_levels(q::Vector{Float64}, y::Vector{Float64}) = begin
     centred = y .- sum(y) / length(y)
@@ -183,6 +196,15 @@ end
     k, reference = prepare_nonallocating(joined_two_numbers, x, 1.5), prepare(joined_two_numbers)
     @test close_to(k(x, 1.5), reference(x, 1.5))
     k, reference = prepare_nonallocating(joined_written, x), prepare(joined_written)
+    @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
+end
+
+@testset "joined loops: sums beside a call that writes" begin
+    x = [1.0, 2.0, 3.0]
+    k, reference = prepare_nonallocating(joined_beside, x), prepare(joined_beside)
+    @test joined_loops(k) == 1 && !occursin("dot(", string(code_expr(k)))
+    @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
+    k, reference = prepare_nonallocating(joined_after_write, x), prepare(joined_after_write)
     @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
 end
 
