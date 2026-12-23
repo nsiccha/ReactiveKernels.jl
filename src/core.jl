@@ -618,7 +618,10 @@ end
 end
 # A deep copy of a plan copies its operations; the authoring module is a
 # global object the copy shares (`deepcopy` refuses a `Module`).
-function Base.deepcopy_internal(op::_KernelSourceOp, stackdict::IdDict)
+# One method for every operation type: each authored recipe has an operation
+# type of its own, and a copy of a large model compiled this once for each.
+Base.@nospecializeinfer function Base.deepcopy_internal(@nospecialize(op::_KernelSourceOp),
+                                                       stackdict::IdDict)
     haskey(stackdict, op) && return stackdict[op]
     copy = _KernelSourceOp(Val(getfield(op, :token)), Val(getfield(op, :form)),
                            Base.deepcopy_internal(getfield(op, :f), stackdict),
@@ -2783,6 +2786,14 @@ end
 # InputCheck API. The planner retains these even for unused selected formals.
 @inline _authored_argument(::Type{T}, value::T) where {T} = nothing
 struct _AuthoredInputCheck{T,Name} end
+# Two checks are equal when they are the same check, which is Base's answer for
+# any type without fields. One method for every check type: comparing two
+# programs that hold them (`_stable_rewrites`) compiled Base's method once for
+# every declared input of a model. Not inferred per check type either: a caller
+# that knows both types, as a comparison of two tuples does, otherwise still
+# gets a version of its own.
+Base.@nospecializeinfer Base.:(==)(@nospecialize(a::_AuthoredInputCheck),
+                                   @nospecialize(b::_AuthoredInputCheck)) = a === b
 Base.show(io::IO, ::_AuthoredInputCheck{T,Name}) where {T,Name} =
     print(io, "@kernel argument :", Name, "::", T)
 @inline function (check::_AuthoredInputCheck{T})(value) where {T}

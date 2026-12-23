@@ -303,3 +303,43 @@ end
     @test _PC.canon_id(g, second_sum.id) == _PC.canon_id(g, first_sum.id)
     @test_throws ArgumentError _PC._add_recipe!(g, (a,), (c,), +, -1.0, nothing, false, nothing)
 end
+
+# A reader and a comparison that do not know the types of what they are given,
+# as the code that builds and lowers a model reads its tables.
+_pc_read(@nospecialize(x), name::Symbol) = getfield(x, name)
+_pc_equal(@nospecialize(a), @nospecialize(b)) = a == b
+
+@testset "a source operation is deep-copied by one compiled method" begin
+    ops = Any[_PC._KernelSourceOp(Val(Symbol(:t, i)), Val(:call), _PCShift{i}(), nothing,
+                                  nothing, Base, :(x + $i)) for i in 1:12]
+    method = which(Base.deepcopy_internal, (_PC._KernelSourceOp, IdDict))
+    @test method.module === _PC
+    deepcopy(ops[1])
+    before = _pc_versions(method)
+    for (i, op) in pairs(ops)
+        copied = deepcopy(op)
+        @test typeof(copied) === typeof(op)
+        @test _pc_read(copied, :token) === Symbol(:t, i) && _pc_read(copied, :mod) === Base
+        @test _pc_read(copied, :source) == :(x + $i)
+        @test _pc_read(copied, :source) !== _pc_read(op, :source)
+    end
+    @test _pc_versions(method) == before
+    # An operation met twice in one copy is copied once.
+    memo = IdDict()
+    @test Base.deepcopy_internal(ops[2], memo) === Base.deepcopy_internal(ops[2], memo)
+end
+
+@testset "two input checks are compared by one compiled method" begin
+    checks = Any[_PC._AuthoredInputCheck{T,name}()
+                 for T in (Float64, Int, Vector{Float64}), name in (:a, :b, :c, :d)]
+    method = which(==, (_PC._AuthoredInputCheck, _PC._AuthoredInputCheck))
+    @test method.module === _PC
+    _pc_equal(checks[1], checks[2])
+    before = _pc_versions(method)
+    @test all(_pc_equal(a, b) == (a === b) for a in checks, b in checks)
+    @test _pc_versions(method) == before
+    # As parts of two programs, which is where they are compared.
+    program(check) = Expr(:block, Expr(:call, check, :x), :(x + 1))
+    @test program(checks[1]) == program(checks[1])
+    @test program(checks[1]) != program(checks[2])
+end
