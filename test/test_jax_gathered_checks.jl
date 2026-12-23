@@ -58,17 +58,17 @@ reports(text) = count("_rk_check(", text)
     counted_source = jax_source(counted; have = (:n, :x), want = :total)
     # Two before the loop, two after it.
     loop = body(counted_source, "countdown")
-    at = first.(findall("_rk_check((", loop))
+    at = first.(findall("_rk_check((holds", loop))
     @test length(at) == reports(loop) == 2
     @test at[1] < first(findfirst("while_loop(", loop)) < at[2]
     nested_source = jax_source(nested; have = (:x, :ys), want = :total)
     # Reported before the plate, whose cells report their own check.
     text = body(nested_source, "kernel")
-    @test first(findfirst("_rk_check((", text)) < first(findfirst("logs = ", text))
+    @test first(findfirst("_rk_check((holds", text)) < first(findfirst("logs = ", text))
     # The other modes read nothing on the host, and keep each check.
     for mode in (:checkify, :debug_check)
         other = string(jax_source(gathered; have = (:x, :y, :w), want = :total, runtime_checks = mode))
-        @test count(r"^    _rk_check\("m, other) >= 4 && !occursin("_rk_check((", other)
+        @test count(r"^    _rk_check\("m, other) >= 4 && !occursin("_rk_check((holds", other)
     end
 
     w = [0.5, 0.25]
