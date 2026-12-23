@@ -1420,6 +1420,9 @@ const _JAX_TRANSPARENT_MACROS = (Symbol("@inbounds"), Symbol("@fastmath"), Symbo
 function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name = ex.args[1]
     name isa GlobalRef && (name = name.name)
+    name === _JAX_ADDED_STORE && return _jax_added_store(ctx, ex)
+    name === Symbol("@views") && ctx.host === nothing &&
+        return _jax_expr(ctx, _jax_views_arguments(ctx, ex.args[end]))
     name in _JAX_TRANSPARENT_MACROS ||
         _jax_error("the macro call `", name, "` has no JAX translation", _jax_where(ctx))
     _jax_expr(ctx, ex.args[end])
@@ -1590,7 +1593,8 @@ end
 function _jax_broadcast_store!(ctx, hint, target, v, ex)
     r = _jax_rank(target.T)
     r >= 1 && !_jax_slots(target) && !_jax_ragged(target.T) &&
-        !(target.origin isa _JaxRowView || target.origin isa _JaxRowShape &&
+        !(target.origin isa _JaxRowView && !_jax_followed_store(ctx, ex, target) ||
+          target.origin isa _JaxRowShape &&
           (target.origin.stored || _jax_borrowed_buffer(ctx, target))) ||
         _jax_error("`", ex, "` into a ", target.T, " of nested or aliased storage has no JAX ",
                    "translation yet; into a local array of static shape it has", _jax_where(ctx))
@@ -1687,7 +1691,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
             _jax_error("storing a callable or type in an array has no JAX translation", _jax_where(ctx))
         target = ctx.locals[lhs.args[1]]
         _jax_slots(target) && return _jax_slots_write!(ctx, lhs, target, v)
-        (target.origin isa _JaxRowView || target.origin isa _JaxRowShape &&
+        (target.origin isa _JaxRowView && !_jax_followed_store(ctx, lhs, target) ||
+            target.origin isa _JaxRowShape &&
             (target.origin.stored || _jax_borrowed_buffer(ctx, target))) &&
             _jax_error("mutation through a row alias or helper argument needs reference writeback", _jax_where(ctx))
         indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
@@ -1702,10 +1707,19 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
         end
         name = _jax_fresh(ctx, lhs.args[1])
         stored = _jax_stored(ctx, _jax_eltype(target.T), v)
+        dense = target.origin isa _JaxDenseRows
+        if dense && _jax_is_array(v.T) && !_jax_ragged(v.T)
+            isempty(v.extent) || _jax_error("`", lhs, " = ...` stores a row with a length of its own ",
+                "among rows of one length, which has no JAX translation yet", _jax_where(ctx))
+            # A row of another length fails here: `.set` would repeat one entry.
+            stored = _PyVal("jnp.reshape(" * stored.code * ", " * _py_atom(target.code) * ".shape[1:])",
+                            stored.T)
+        end
         update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
         _jax_emit!(ctx, name * " = " * _jax_empty_axis_write(ctx, target, indexed, update))
         ctx.locals[lhs.args[1]] = _PyVal(name, target.T, false, target.extent, target.limit,
-                                         target.padded, nothing, target.field_extents)
+                                         target.padded, dense ? target.origin : nothing,
+                                         target.field_extents)
         return
     end
     if _jax_property_destructuring(lhs)
@@ -4244,7 +4258,8 @@ function _jax_fresh_local(ctx::_JaxContext, n::Symbol)
     # storage. The array itself is a complete branch value. Stored rows and
     # assignment bitmaps still need their alias/layout information carried.
     fresh_row = c.origin isa _JaxRowShape && !c.origin.stored
-    isempty(c.extent) && c.padded == 0 && (_jax_carried_origin(c) === nothing || fresh_row) ||
+    isempty(c.extent) && c.padded == 0 &&
+        (_jax_carried_origin(c) === nothing || c.origin isa _JaxDenseRows || fresh_row) ||
         _jax_error("`", n, "` is first assigned in the arms of a conditional a `", c.T,
                    "` with a padded length or assignment slots, which JAX emission ",
                    "carries out of a conditional only for a local assigned before it",
@@ -4379,6 +4394,9 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
+        # A store through a second name of the argument writes it too.
+        body = _jax_complete_writes(body, names, head -> head isa Symbol && haskey(captures, head) ?
+            getfield(captures, head) : _jax_static_callee(mod, head, ()); live = names, memo)
         rebound, inplace = Set{Symbol}(), Set{Symbol}()
         _jax_write_targets!(rebound, inplace, body)
         formal in inplace && return true
@@ -4391,6 +4409,10 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
     end
     memo[key] = written
 end
+# The arguments decided for the functions this module calls.
+_jax_written_arguments(ctx::_JaxContext) =
+    get!(() -> Dict{Tuple{Any,Int},Bool}(), ctx.mod.helper_names, :written_arguments)
+
 # Each recorded `@traceable` source of `f` (`_traceable_source`, and
 # `_traceable_keyword_source` for a method with keywords), whatever argument
 # types select it, as `(names, body, module, vararg, captures)`. Only a
@@ -13111,6 +13133,7 @@ function _jax_source_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_Kern
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
+    _jax_check_statement_stores(ctx, p, recipe)
     # The JAX plate is already a batched array. Use its native reduction
     # when the resolved mapper, operator and seed have the same sum type.
     length(inputs) == 1 && _jax_is_array(only(inputs).T) &&
@@ -13152,6 +13175,10 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
     _jax_slots_inputs!(ctx, inputs)
     ctx.source_module = mod
     ctx.captures = captures
+    ctx.host === nothing && (source = _jax_complete_writes(source, names,
+        head -> _jax_call_callee(ctx, head); live = function_body ? names : (),
+        memo = _jax_written_arguments(ctx),
+        followed = get!(() -> IdDict{Any,Set{Symbol}}(), ctx.mod.helper_names, :followed_stores)))
     # A device source is a frame: its caller writebacks are recorded on it.
     frame = ctx.host === nothing ?
         _JaxFrame(ctx.scope, Symbol[names...], function_body, source, ctx.locals) : nothing

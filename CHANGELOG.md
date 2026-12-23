@@ -36,6 +36,18 @@ are recorded in the git history only.
   runtime check now.
 - **Fixed:** in `jax_source`, a loop that stores into the copy of a group of
   rows, `c = collect(rows)` and then `c[k] = …`, failed in Python.
+- **Fixed, wrong results:** in `jax_source`, a store through a second name of an
+  array reaches the array, and the other way round: `b = a; b .+= 1`,
+  `v = view(a, :, 1); v .= x`, `v = r.field; v[1] = x`,
+  `for r in rows; r .*= 2; end`. Before, only the name that was written had the
+  new values. Where the names may share an array but need not, as after
+  `b = flag ? a : c`, reading the other name later is an error that names it.
+- **Breaking:** `jax_source` refuses a kernel statement that writes into one of
+  its inputs, `x .+= 1`, when a later statement reads `x`. It used the old
+  values there. Write into `copy(x)`.
+- In `jax_source`, a store into a named view of a local matrix of known size, and
+  one that replaces a row of a vector made by a comprehension, translate. Both
+  were refused.
 - **Fixed, wrong results:** in `js_source`, a dotted store converts each entry
   to the type its destination holds, and throws `DimensionMismatch` when the
   lengths do not fit. `b .= x ./ 2` stored fractions into a vector of integers,
