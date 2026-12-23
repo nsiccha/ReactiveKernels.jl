@@ -66,6 +66,33 @@ are recorded in the git history only.
   two computations when a kernel came from an object, as `extract(object; want = :y)`
   or `object.y` gives it. They used one and ignored the other. They refuse it now,
   as for any other kernel.
+- `cpp_source` translates arrays with three axes inside a kernel, in both
+  runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
+  and reading, replacing and adding to a slice along each axis. In the portable
+  runtime a method may carry one, and an open call may return one beside other
+  results. An input or result of the C++ function still has at most two axes.
+- A kernel that stores into the array a call gives and uses the result, as in
+  `(zeros(n) .= x) .+ 1`, runs natively. It threw an `UndefVarError` before.
+- A slurped name in a kernel, such as `rest` in `a, rest... = x`, is a local
+  variable of the kernel. Before, it was a global variable of a module: calls on
+  several threads shared it, and a name such as `values`, which Julia exports,
+  could not be assigned.
+- In the exception runtime of `cpp_source`, a Boolean read from a matrix the
+  kernel owns (`old = A[i, j]`) keeps its value when that entry is written later.
+- In `cpp_source`, `A[:, j] .= sum(A)` computes the number once, before it stores
+  an entry. Before, each entry computed it again and read entries already stored.
+  An array on the right, as in `A[:, j] .+= cumsum(x)`, is computed once as well.
+- `(; values) = x` in a block of a kernel works where Julia exports a function of
+  that name. `prepare` refused it with a syntax error.
+- In `prepare_nonallocating`, `zero(x)` of an array reuses one array, as
+  `zero.(x)` did. So does a line of a scan's step that is a single call, such as
+  `z = cumsum(state)`, `-state`, or `copy(state)` and `sort(state)` of a vector,
+  which made a new array at every iteration.
+- In `prepare_nonallocating`, a scan's step may put an array it computed, or its
+  state, into an array of arrays, as in `fill(0.5 .* state, 1)`. Later iterations
+  no longer overwrite the arrays of earlier ones.
+- The compiled code of the C++ printer survives loading packages that add
+  methods to `zip` and `foreach`, such as JSON and DataStructures.
 
 ## 0.2.282
 

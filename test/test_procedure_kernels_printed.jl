@@ -86,6 +86,20 @@ const MOVED = Procedure(:moved; inputs = [:means => M, :bin => Vector{Int}, :val
     body = [Repeat(:n, [ReadSlice(:j, :bin, :i; dimension = 1), ReadSlice(:m, :means, :j; dimension = 2),
         ReadSlice(:v, :values, :i; dimension = 2), Call(:m, k(halfway), (:m, :v)),
         ReplaceSlice(:means, :means, :j, :m; dimension = 2)]; index = :i)])
+# Kernels written as comprehensions, one with a helper function, and an array
+# with three axes between them.
+@traceable near(a, b) = a == b ? 1.0 : 0.25
+@kernel squares(x::V) = begin
+    table = [x[i] * near(i, j) + x[j] for i in 1:length(x), j in 1:length(x)]
+    pages = [table[i, j] * e for i in 1:length(x), j in 1:length(x), e in 1:2]
+end
+@kernel folded(table::M, page::M, pages::Array{F,3}) = begin
+    y = [sum(table[i, :]) + page[i, 1] - pages[i, 1, 2] for i in 1:size(table, 1)]
+end
+const LISTED = Procedure(:listed; inputs = [:x => V, :n => Int], outputs = (:x, :n),
+    body = [Repeat(:n, [Call((:table, :pages), k(squares; want = (:table, :pages)), :x), ReadSlice(:page, :pages, :e; dimension = 3),
+        ReplaceSlice(:pages, :pages, :e, :table; dimension = 1, add = true), Call(:x, k(folded), (:table, :page, :pages))]; index = :e)])
+const TO_LIST = [([0.5, -0.25], n) for n in (2, 0)]
 # A column that is read, and used after another column is replaced: it is a copy.
 const SHIFTED = Procedure(:shifted; inputs = [:x => M, :from => Int, :to => Int], outputs = (:x, :s),
     body = [ReadSlice(:column, :x, :from; dimension = 2), ReadSlice(:other, :x, :to; dimension = 2),
@@ -224,7 +238,7 @@ rows(x) = reduce(vcat, map(rows, collect(x)))
     q, precision = [1.0 2 -1; 3 4 0.5], [1.0, 0.5]
     for (p, inputs) in ((COLUMNS, [(q, precision, 0), (q, precision, 3), (q[:, 1:1], precision, 1)]),
             (TWO_MAPPED, [(q, -q, [0.1, 0.2, 0.3])]), (MAPPED_TWICE, [(q, precision)]), (SUMMED, [(q, -q, [0.1, 0.2, 0.3], [1, 2, 0, 2])]), (COUNTED, [([1.0, 2.0, 3.0], [1, 3, 2])]),
-            (BINNED, [TO_BIN]), (SHIFTED, [(q, 1, 3)]), (run_together(MOVED), TO_MOVE),
+            (BINNED, [TO_BIN]), (SHIFTED, [(q, 1, 3)]), (LISTED, TO_LIST), (run_together(MOVED), TO_MOVE),
             (REDUCED, [([1.0, 2.0, 3.0], 0.5, 4.0, 2), (Float64[], 0.5, 4.0, 1)]), (PAIRS, [([1.0, 2.0, 3.0],)]))
         expected = [interpret(p, given...) for given in inputs]
         @test all(((given, e),) -> prepare(KernelSpec(p); type_stability = :error)(given...) == e, zip(inputs, expected))
@@ -259,7 +273,7 @@ end
     @test all(prepare(summed_slope; want = (:total, :slope))(q, -q, h, counts) .≈ (total, slope))
     if rk_jax_available()
         @testset "$(p.name)" for (p, given) in ((COLUMNS, (q, precision, 2)), (TWO_MAPPED, (q, -q, h)), (MAPPED_TWICE, (q, precision)),
-                (COUNTED, ([1.0, 2.0, 3.0], [1, 3, 2])), (BINNED, TO_BIN), (SHIFTED, (q, 1, 3)),
+                (COUNTED, ([1.0, 2.0, 3.0], [1, 3, 2])), (BINNED, TO_BIN), (SHIFTED, (q, 1, 3)), (LISTED, first(TO_LIST)),
                 (REDUCED, ([1.0, 2.0, 3.0], 0.5, 4.0, 2)), (PAIRS, ([1.0, 2.0, 3.0],)), (ORDERED, ([1.0, 2.0, 3.0],)))
             @test rows(rk_jax_evaluate(jax_source(KernelSpec(p)), "kernel", given).value) ≈ rows(interpret(p, given...))
         end

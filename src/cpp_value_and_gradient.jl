@@ -44,7 +44,7 @@ function _cpp_value_and_gradient(ctx, g::ADValueAndGradientKernel, args)
     # The active ports in the order `active` names them.
     indices = Int[findfirst(==(name), names) for name in active]
     values = _CppValue[_cpp_value(ctx, a) for a in args]
-    for (name, index) in zip(active, indices)
+    for (name, index) in _zip(active, indices)
         T = values[index].T
         _cpp_gradient_port_type(T) || _cpp_error(ctx, "the active argument `", name, "` has type ", T,
             "; ad_value_and_gradient_kernel in C++ differentiates a Float64 or Float32 scalar or Vector")
@@ -114,7 +114,7 @@ function _cpp_value_and_gradient_function!(ctx, p, values, indices, want)
     params = String[]
     inputs = Any[]
     bindings = Dict{ValueId,Any}()
-    for (i, (v, a)) in enumerate(zip(p.have, values))
+    for (i, (v, a)) in enumerate(_zip(p.have, values))
         n = _cpp_name!(sub, v.name)
         T = a.T
         if i in indices && T <: AbstractVector

@@ -124,6 +124,7 @@ end
 # `E`, with Julia's InexactError where one has no value there.
 @_record_source _cpp_converted_vector(x, E) = [E(x[i]) for i in 1:length(x)]
 @_record_source _cpp_converted_matrix(A, E) = [E(A[i, j]) for i in 1:size(A, 1), j in 1:size(A, 2)]
+@_record_source _cpp_converted_cube(A, E) = [E(A[i, j, k]) for i in 1:size(A, 1), j in 1:size(A, 2), k in 1:size(A, 3)]
 # `Matrix{E}(I, m, n)`: `scale` converted to `E` on the diagonal of zeros.
 @_record_source function _cpp_diagonal_filled(E, m, n, scale)
     out = zeros(E, m, n)
@@ -614,7 +615,7 @@ end
 # `Vector{E}(x)`: a fresh array of `x`'s entries, as Julia's constructors give
 # it, where the type names an array of `x`'s dimensions.
 function _cpp_array_copy(ctx, A, x)
-    x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES || _cpp_error(ctx,
+    (x.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(x.T)) && eltype(x.T) in _CPP_SCALAR_TYPES || _cpp_error(ctx,
         "`", A, "` of a ", x.T, " is not translated yet; of a numerical vector, matrix or unit range it is")
     N = ndims(x.T)
     Array{eltype(x.T),N} <: A &&
@@ -622,7 +623,7 @@ function _cpp_array_copy(ctx, A, x)
     E = eltype(A)
     E in _CPP_SCALAR_TYPES && Array{E,N} <: A || _cpp_error(ctx, "`", A, "` of a ", x.T, " is not translated; ",
         "an array type of the operand's dimensions, with a numerical element type or none, is")
-    _cpp_call(ctx, N == 1 ? _cpp_converted_vector : _cpp_converted_matrix, Any[x, E])
+    _cpp_call(ctx, (_cpp_converted_vector, _cpp_converted_matrix, _cpp_converted_cube)[N], Any[x, E])
 end
 
 # `get(A, i, default)`, `get(f, A, i)` and `checkbounds(Bool, A, i...)` of an
@@ -948,7 +949,7 @@ void gather_ordered(const X& x, const Indices& indices, Out& out, int64_t n) {
 function _cpp_reduced_collection(ctx, f, x; text = false)
     x isa _CppValue || return false
     x.T <: Union{Tuple,NamedTuple} && return false
-    x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES && return true
+    (x.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(x.T)) && eltype(x.T) in _CPP_SCALAR_TYPES && return true
     _cpp_label_column(x.T) && return true
     text && x.T <: AbstractVector{String} && return true
     _cpp_error(ctx, "`", f, "` over a ", x.T, " is not translated yet; over a numerical vector, ",
@@ -1196,7 +1197,7 @@ function _cpp_undef_array(ctx, A, dims)
     rank = length(dims) == 1 && dims[1] isa _CppValue && dims[1].T <: Tuple ? fieldcount(dims[1].T) : length(dims)
     A isa DataType && ndims(A) != rank && _cpp_error(ctx, "`", A, "(undef, ...)` takes ", ndims(A),
         " extents, got ", rank)
-    rank in (1, 2) || _cpp_error(ctx, "an array of ", rank, " dimensions is not translated yet")
+    rank in 1:3 || _cpp_error(ctx, "an array of ", rank, " dimensions is not translated yet")
     _cpp_call(ctx, zeros, Any[E, dims...])
 end
 
@@ -1483,7 +1484,8 @@ function _cpp_broadcast_assign!(ctx, ex)
     end
     destination = element === nothing ? _cpp_value(ctx, _cpp_expr(ctx, lhs)) : element
     _cpp_is_bottom(destination) && return _cpp_bottom!(ctx, destination)
-    destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
+    cube = element === nothing && _cpp_is_cube(destination.T)
+    cube || destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
         _cpp_error(ctx, "`.=` into a ", destination.T, " is not translated yet; into a vector or matrix it is")
     destination.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
     _cpp_wrapper_write!(ctx, destination)
@@ -1491,6 +1493,12 @@ function _cpp_broadcast_assign!(ctx, ex)
         name = _cpp_name!(ctx, :broadcast_destination)
         _cpp_line!(ctx, "auto $name = $(destination.code);")
         destination = _CppValue(name, destination.T, true)
+    end
+    if cube
+        # The slice with every axis whole.
+        op = head == ".=" ? nothing : getfield(Base, Symbol(chop(head; head = 1, tail = 1)))
+        _cpp_slice_broadcast!(ctx, destination, Any[Colon(), Colon(), Colon()], last(ex.args); op)
+        return destination
     end
     source = _cpp_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
     source isa _CppBroadcastScalar && _cpp_error(ctx, "`.=` of a `Ref` is not translated yet")
@@ -1836,7 +1844,7 @@ function _cpp_string_product(ctx, args)
     texts = [v.literal isa String ? v.literal : nothing for v in values]
     all(v -> v.T === String && v.literal isa String, values) && return _cpp_literal(ctx, join(texts))
     if _cpp_is_portable(ctx)
-        for (value, text) in zip(values, texts)
+        for (value, text) in _zip(values, texts)
             text === nothing && !_cpp_is_local_name(ctx, value.code) &&
                 _cpp_line!(ctx, "static_cast<void>($(value.code));")
         end
