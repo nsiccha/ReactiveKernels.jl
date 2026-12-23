@@ -42,6 +42,26 @@ function ReactiveKernels._flatppl_elementwise(ctx, ::typeof(SpecialFunctions.log
         "$id(x) = ifelse(0.0 <= x, loggamma(ifelse(0.0 <= x, x, 1.0)), $(F.NOT_A_NUMBER))"
     end
 end
+# FlatPPL's error functions are members of a standard module, which the text
+# binds to one name.
+for f in (:erf, :erfc, :erfcx)
+    @eval function ReactiveKernels._flatppl_elementwise(ctx, ::typeof(SpecialFunctions.$f))
+        F = ReactiveKernels._FlatPPL
+        special = F.once!(id -> "$id = standard_module(\"special-functions\", \"0.1\")", ctx, :special)
+        F.once!(id -> "$id(x) = $special.$($(string(f)))(x)", ctx, $(QuoteNode(f)))
+    end
+end
+# As SpecialFunctions computes it. FlatPPL evaluates both forms, so each one
+# reads an x of its own range.
+function ReactiveKernels._flatppl_elementwise(ctx, ::typeof(SpecialFunctions.logerfc))
+    F = ReactiveKernels._FlatPPL
+    erfc = ReactiveKernels._flatppl_elementwise(ctx, SpecialFunctions.erfc)
+    erfcx = ReactiveKernels._flatppl_elementwise(ctx, SpecialFunctions.erfcx)
+    F.once!(ctx, :logerfc) do id
+        "$id(x) = ifelse(x > 0.0, log($erfcx(ifelse(x > 0.0, x, 1.0))) - x * x, " *
+        "log($erfc(ifelse(x > 0.0, 0.0, x))))"
+    end
+end
 # FlatPPL has no `logbeta`. The helper is `_rk_logbeta` of the JAX translation
 # below: with y the larger operand, a large y takes loggamma(y) -
 # loggamma(x + y) in Stirling form, without cancellation. FlatPPL evaluates

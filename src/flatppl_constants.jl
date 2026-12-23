@@ -1,12 +1,13 @@
 # Julia values the source fixes. They select a method, choose an arm or fold
 # into a number, so they need no FlatPPL text of their own.
 
-# A singleton such as Val(:exp) or nothing, an irrational such as π, a Float32
-# bound, or the words of an error message.
+# A singleton such as Val(:exp) or nothing, an irrational such as π or the
+# loghalf of IrrationalConstants, a Float32 bound, or the words of an error
+# message.
 struct Constant
     value::Any
 end
-is_constant(v) = v isa Union{Irrational,Float32,String} ||
+is_constant(v) = v isa Union{AbstractIrrational,Float32,String} ||
     !(v isa Union{Function,Type,Module}) && Base.issingletontype(typeof(v))
 # What a call can take beside FlatPPL expressions.
 const Static = Union{Function,Constant,Type}
@@ -53,8 +54,8 @@ function promote_constants(ctx, args)
     any(x -> x isa Constant, args) || return args
     real = any(x -> x isa Term && x.element === Float64, args)
     map(args) do x
-        x isa Constant && x.value isa Union{Irrational,Float32} || return x
-        real || x.value isa Irrational && all(y -> y isa Term || y === x, args) ||
+        x isa Constant && x.value isa Union{AbstractIrrational,Float32} || return x
+        real || x.value isa AbstractIrrational && all(y -> y isa Term || y === x, args) ||
             unsupported("arithmetic on the $(typeof(x.value)) $(x.value)")
         constant!(ctx, Float64(x.value))
     end
@@ -73,6 +74,10 @@ end
 # Calls that depend on the types of scalars, or that take a tuple apart.
 # Returns nothing for any other call.
 function value_call!(ctx, f, args)
+    # A bound such as oftype(float(x), loghalf) takes the type of x.
+    if f === oftype && length(args) == 2 && operand_type(first(args)) === Float64
+        return to_real(last(promote_constants(ctx, args)))
+    end
     if f === (===) && length(args) == 2 && any(x -> x isa Constant, args)
         return constant_term(ctx, args[1] === args[2])
     end
@@ -103,6 +108,23 @@ end
 function tuple_entry(::RK._KernelDestructureElement{K}, x) where {K}
     K <= length(x) || unsupported("entry $K of a tuple of $(length(x))")
     x[K]
+end
+
+# Questions about the type of an operand, which this binding fixes. The answer
+# chooses an arm, so the text belongs to operands of these types.
+function type_query(ctx, f, args)
+    if f === typeof && length(args) == 1
+        return operand_type(only(args))
+    elseif f === isa && length(args) == 2 && last(args) isa Type
+        return constant_term(ctx, operand_type(first(args)) <: last(args))
+    elseif (f === (<:) || f === (>:)) && length(args) == 2
+        return subtype_test(ctx, nameof(f), args...)
+    end
+end
+operand_type(x) = has_contract_type(x) ? contract_type(x) : unsupported("the type of an operand is not known")
+function subtype_test(ctx, head, a, b)
+    a isa Type && b isa Type || unsupported("$head requires two types")
+    constant_term(ctx, head === :<: ? a <: b : b <: a)
 end
 
 # A call that builds a singleton: Val{:exp}(), or Val(:exp) of a literal.

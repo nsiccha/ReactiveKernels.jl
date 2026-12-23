@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.256
+## 0.2.257
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -111,6 +111,29 @@ are recorded in the git history only.
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
+
+## 0.2.256
+
+- `flatppl_source` translates more of the calls that Bayesian models make:
+  - `transpose` and `adjoint` of a real matrix, beside `permutedims`, and all
+    three of a vector. `i .== transpose(i)` gives a matrix of flags.
+  - A derivative rule whose operations select an arm, called in an arm. The
+    log CDF of a normal is one, so censored and truncated normals translate, as
+    does the log probability of an interval.
+  - `erf`, `erfc`, `erfcx` and `logerfc`, with SpecialFunctions loaded. The text
+    then also binds FlatPPL's `special-functions` module, as `<name>_special`.
+  - `fill(s, n)` with a length from the inputs, also per cell.
+  - A plate inside a cell that reads a whole vector of that cell.
+  - A plate over `eachrow(m)` or `eachcol(m)`.
+  - Broadcasts of a real matrix with integers, as in `1 .- m`, and plates over
+    a reshaped index vector, as in `reshape(eachindex(x), 1, :)`.
+  - Helpers that branch on `isa`, `typeof` and `<:`, convert with `oftype`, or
+    hold whole vectors in a tuple.
+  - `sum(f, x)` and `abs2`.
+- `flatppl_source` writes a long part of the text once when several operations
+  read it. Such a kernel gets further functions, named `<name>_shared<n>`, that
+  take the parts as arguments. An interval-censored model shrinks from 915 to
+  23 kB. Definitions of up to 4000 characters keep their form.
 
 ## 0.2.255
 
