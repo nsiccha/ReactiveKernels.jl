@@ -993,6 +993,46 @@ end
     @test_throws "scalar field of a cell shape" RK.flatppl_source(scalar_shape, one; want=:means)
 end
 
+include("flatppl_target.jl")
+
+@kernel passed(z::Vector{Float64}, sigma::Real, t::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
+    means = plate(z, t) do a, ti
+        exp(a) .* ti
+    end
+    sums = plate(means, y) do m, yi
+        terms = plate(yi, m, sigma) do a, b, s
+            -0.5 * abs2((a - b) / s) - log(s)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+@kernel captured(z::Vector{Float64}, sigma::Real, t::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
+    means = plate(z, t) do a, ti
+        exp(a) .* ti
+    end
+    sums = plate(means, y) do m, yi
+        terms = plate(yi, m) do a, b
+            -0.5 * abs2((a - b) / sigma) - log(sigma)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+
+@testset "The rows of a cell read a scalar that all cells share" begin
+    z = [0.1, -0.2, 0.3]
+    t = [[0.1, 0.5, 0.9], [0.4], [0.2, 0.6]]
+    y = [[1.0, 0.8, 0.2], [2.0], [0.7, 0.4]]
+    gap(x) = [x[1], Float64[], x[3]]
+    for k in (passed, captured), sigma in (0.7, 2), (t, y) in ((t, y), (gap(t), gap(y)))
+        d = (; z, sigma, t, y)
+        src = RK.flatppl_source(k, d; want=:total)
+        packed = map(RK.flatppl_segments, (; t, y))
+        @test evaluate(src, (; d..., packed...)) ≈ RK.prepare(k; want=:total)(values(d)...)
+    end
+end
+
 end
 
 module FlatPPLPredictorTests
