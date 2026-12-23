@@ -377,12 +377,12 @@ function _jax_names_rename!(w, from, to)
     links = w.state.links
     for (k, l) in enumerate(links)
         links[k] = _jax_renamed(l, from, to)
-        any(a -> _jax_mentions(a, from), l.args) && (links[k] = _jax_unsure(links[k]))
+        any(a -> _jax_reads_name(a, from), l.args) && (links[k] = _jax_unsure(links[k]))
     end
     haskey(w.state.missed, from) && (w.state.missed[to] = pop!(w.state.missed, from))
     nothing
 end
-_jax_mentions(ex, s::Symbol) = ex === s || ex isa Expr && any(a -> _jax_mentions(a, s), ex.args)
+_jax_reads_name(ex, s::Symbol) = ex === s || ex isa Expr && any(a -> _jax_reads_name(a, s), ex.args)
 
 # `s` takes a new value. Its old array stays among the links without a name of
 # its own, as two other names may share it, and the caller may read it later.
@@ -706,7 +706,7 @@ function _jax_names_bind!(w, targets, links, outer = nothing)
     end
     for (t, list) in zip(targets, links), l in list
         end_name(n) = n === _JAX_NEW_NAME ? t : get(before, n, n)
-        fits = !any(n -> any(a -> _jax_mentions(a, n), l.args), keys(before))
+        fits = !any(n -> any(a -> _jax_reads_name(a, n), l.args), keys(before))
         # `(b, a) = (a, a)`: both share the array `a` named before.
         spelled(ex) = l.whole === _JAX_NEW_NAME ? _jax_respelled(ex, t) :
             _jax_respelled(_jax_respelled(ex, end_name(l.whole), l.whole), t)
