@@ -1,7 +1,7 @@
 # The text of one item's statements.
 
 const _TYPE_NAMES = Dict(:f32 => "f32", :i32 => "i32", :u32 => "u32", :bool => "bool")
-_number(x::Bool, type) = string(x)
+_number(x::Bool, type) = type in (:bool, nothing) ? string(x) : _number(Int(x), type)
 function _number(x::Integer, type)
     type === :f32 && return _number(Float64(x), type)
     type === :u32 && return 0 <= x <= typemax(UInt32) ? string(x, "u") : _too_large(x)

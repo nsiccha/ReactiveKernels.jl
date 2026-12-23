@@ -37,3 +37,12 @@ Order = [:module, :type, :function]
 Public = true
 Private = false
 ```
+
+## WebGPU printer
+
+```@autodocs
+Modules = [ReactiveKernels.ProceduresWGSL]
+Order = [:module, :type, :function]
+Public = true
+Private = false
+```

@@ -18,7 +18,7 @@ _refuse(parts...) = throw(WGSLEmissionError(string(parts...)))
 
 # WGSL has 32-bit numbers: `Float64` and `Int` are printed as those.
 _scalar(@nospecialize(T)) = T === Bool ? :bool : T <: Union{Float64,Float32} ? :f32 :
-    T <: Union{Int64,Int32,Int16,Int8} ? :i32 : T <: Union{UInt64,UInt32,UInt16,UInt8} ? :u32 : nothing
+    T <: Union{Int64,Int32,Int16,Int8} ? :i32 : T <: Union{UInt64,UInt32,UInt16,UInt8,Char} ? :u32 : nothing
 _is_scalar(@nospecialize(T)) = T isa DataType && _scalar(T) !== nothing
 
 struct Parts
@@ -66,6 +66,8 @@ end
 # A Julia value known in the typed code.
 function _known(@nospecialize(x))
     T = typeof(x)
+    # LinearAlgebra names a transposed matrix by a letter.
+    x isa Char && return reinterpret(UInt32, x)
     _is_scalar(T) && return x
     _parts_type(T) && fieldcount(T) > 0 || return Known(x)
     Parts(T, Any[_known(getfield(x, k)) for k in 1:fieldcount(T)])
@@ -101,16 +103,18 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     values = Vector{Any}(undef, length(code.code))
     all_arguments = Any[Known(f), arguments...]
     type_of_value(i) = CC.widenconst(code.ssavaluetypes[i])
+    block_of(statement) = CC.block_for_inst(cfg, statement)
+    failing = _failing_blocks(code.code, cfg, type_of_value)
     # The variables of the phi nodes first: a loop reads one before its block ends.
     for (i, st) in enumerate(code.code)
-        st isa Core.PhiNode || continue
+        st isa Core.PhiNode && !failing[block_of(i)] || continue
         T = type_of_value(i)
         values[i] = T === Union{} ? Known(nothing) : _shaped(t -> _fresh!(item, :p, t), T, "a branch or a loop")
     end
     read(x) = _read_value(x, values, all_arguments)
-    block_of(statement) = CC.block_for_inst(cfg, statement)
     for b in 1:n
         block, range = item.blocks[b], cfg.blocks[b].stmts
+        failing[b] && (block.last = Finish(THREW); continue)
         ended = false
         for i in first(range):last(range)
             st = code.code[i]
@@ -121,10 +125,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
             elseif st isa Core.GotoIfNot
                 block.last, ended = Branch(read(st.cond), b + 1, block_of(st.dest)), true
             elseif st isa Core.ReturnNode
-                block.last, ended = Finish(isdefined(st, :val) ? only(_numbers(read(st.val))) : THREW), true
-            elseif type_of_value(i) === Union{}
-                # Julia throws here.
-                block.last, ended = Finish(THREW), true
+                block.last, ended = Finish(only(_numbers(read(st.val)))), true
             else
                 values[i] = _statement!(item, block, st, type_of_value(i), read)
             end
@@ -135,7 +136,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     # Each way into a block with phi nodes assigns their variables, all at once.
     for b in 1:n
         phis = [i for i in cfg.blocks[b].stmts if code.code[i] isa Core.PhiNode]
-        isempty(phis) && continue
+        (isempty(phis) || failing[b]) && continue
         for from in unique(cfg.blocks[b].preds)
             from == 0 && continue
             copies = Pair{Symbol,Any}[]
@@ -150,6 +151,25 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
         end
     end
     item
+end
+
+# The blocks after which Julia throws whatever follows. What they do before that,
+# such as making the message, has no place in a shader.
+function _failing_blocks(code, cfg, type_of_value)
+    failing = map(cfg.blocks) do block
+        any(block.stmts) do i
+            st = code[i]
+            st isa Core.ReturnNode ? !isdefined(st, :val) :
+                !(st === nothing || st isa Union{Core.PhiNode,Core.GotoNode,Core.GotoIfNot,LineNumberNode}) &&
+                type_of_value(i) === Union{}
+        end
+    end
+    while true
+        more = [b for b in eachindex(failing) if !failing[b] && !isempty(cfg.blocks[b].succs) &&
+                all(s -> failing[s], cfg.blocks[b].succs)]
+        isempty(more) && return failing
+        failing[more] .= true
+    end
 end
 
 function _read_value(@nospecialize(x), values, arguments)
@@ -283,6 +303,7 @@ function _call!(@nospecialize(f), a::Vector{Any}, @nospecialize(T), assign!)
     end
     f isa Core.IntrinsicFunction || _refuse("the function `", f, "` stays a call whose method Julia looks up while it runs")
     name = Symbol(string(f))
+    any(x -> x isa Parts, a) && _refuse("Julia's intrinsic function `", name, "` of a `", first(x.T for x in a if x isa Parts), "`")
     result = _is_scalar(T) ? _scalar(T) : nothing
     if haskey(INFIX, name) && length(a) == 2 && a[1] === a[2] && a[1] isa Symbol && name in (:ne_float, :eq_float, :ne_float_fast, :eq_float_fast)
         # Julia asks so whether a number is NaN.

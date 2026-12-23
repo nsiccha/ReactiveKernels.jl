@@ -23,12 +23,11 @@ struct _BoundToArena{F,A}
     arena::A
 end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
-_arena_callable(f, recipe) = f
-function _arena_callable(f::_KernelSource, recipe)
-    source = recipe.source
-    _has_sized_comprehension(source) || return f
+function _arena_callable(f, recipe)
+    source, record = recipe.source, _source_record(f)
+    record isa _KernelSource && _has_sized_comprehension(source) || return f
     names = (_ARENA, (getfield(v, :name) for v in recipe.inputs)...)
-    _InArena(_helper_record(names, _with_arena_locals(source, Dict{Symbol,DataType}()), recipe.op.mod, _source_captures(f)))
+    _InArena(_helper_record(names, _with_arena_locals(source, Dict{Symbol,DataType}()), recipe.op.mod, _source_captures(record)))
 end
 @inline _with_arena(arena, f) = f
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)

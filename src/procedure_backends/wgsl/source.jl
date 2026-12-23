@@ -165,6 +165,11 @@ const ARRAYS = { f32: Float32Array, i32: Int32Array, u32: Uint32Array };
 export async function prepare(device) {
   device.pushErrorScope("validation");
   const module = device.createShaderModule({ code: SHADER });
+  const faults = (await module.getCompilationInfo()).messages.filter((m) => m.type === "error");
+  if (faults.length > 0) {
+    await device.popErrorScope();
+    throw new Error(faults.map((m) => `the shader's line ${m.lineNum}, "${SHADER.split("\n")[m.lineNum - 1].trim()}": ${m.message}`).join("\n"));
+  }
   const used = REGIONS.map((name, k) => [name, k + 1]).filter(([name]) => SHADER.includes("> " + name + ":"));
   const entries = [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }].concat(
     used.map(([name, binding]) => ({ binding, visibility: GPUShaderStage.COMPUTE,
