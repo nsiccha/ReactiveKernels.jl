@@ -87,6 +87,8 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
         _PyVal("jnp.asarray(" * only(names) * ", dtype=" * _jax_dtype(f) * ")", E)
     elseif haskey(_JAX_INFIX, f) || _jax_elementwise_name(ctx, f, scalars) !== nothing
         _jax_scalar_or_elementwise(ctx, f, scalars)
+    elseif (v = _jax_array_expression(ctx, f, scalars)) !== nothing
+        v
     elseif f isa Function
         scalar_fn = true
         name = _jax_scalar_function!(ctx, f, Any[v.T for v in scalars])

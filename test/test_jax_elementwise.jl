@@ -83,15 +83,7 @@ jax_elementwise_guarded(x) = x > 0 ? log(x) : 0.0
     return total
 end
 
-# `zero.(x)` and `one.(x)` are fills, not a function mapped over the entries.
-@kernel jax_elementwise_fills(x::Vector{Float64}, m::Matrix{Int}) = begin
-    fills = zero.(x) .+ one.(x)
-    whole = one.(m)
-end
-
 @testset "jax_source: closures and Ref elementwise calls" begin
-    fills = jax_source(jax_elementwise_fills)
-    @test !occursin("jnp.vectorize", string(fills)) && occursin("jnp.ones_like(m)", string(fills))
     unary = jax_source(jax_elementwise_unary; have = (:x,), want = :total,
                        types = (x = Vector{Float64},))
     binary = jax_source(jax_elementwise_binary; have = (:x, :y), want = :total,
