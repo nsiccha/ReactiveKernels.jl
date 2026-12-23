@@ -458,8 +458,8 @@ end
 _readable_callee(::_PartitionOrder) = :partition_order
 _opname(::_PartitionOrder) = "partition_order"
 const _PartitionSorted{K} = Tuple{Vector{Int},Vector{K}}
-_partition_rows(table::Dict{K,Vector{Int}}, label) where {K} = get(table, label, _PARTITION_NO_ROWS)
-_partition_rows(table::_PartitionSorted, label) = table[1][searchsorted(table[2], label)]
+_partition_lookup(table::Dict{K,Vector{Int}}, label) where {K} = get(table, label, _PARTITION_NO_ROWS)
+_partition_lookup(table::_PartitionSorted, label) = table[1][searchsorted(table[2], label)]
 _partition_labels(table::Dict) = keys(table)
 _partition_labels(table::_PartitionSorted) = unique(table[2])
 _partition_has(table::Dict, label) = haskey(table, label)
@@ -493,7 +493,7 @@ struct _PartitionLanes
     key::Symbol
 end
 const _PARTITION_NO_ROWS = Int[]
-@inline (::_PartitionLanes)(table, label, ::Int) = _partition_rows(table, label)
+@inline (::_PartitionLanes)(table, label, ::Int) = _partition_lookup(table, label)
 _readable_callee(::_PartitionLanes) = :partition_lanes
 _opname(::_PartitionLanes) = "partition_lanes"
 
@@ -511,7 +511,7 @@ struct _PartitionLane
     key::Symbol
 end
 @inline function (lane::_PartitionLane)(table, label, ::Int)
-    rows = _partition_rows(table, label)
+    rows = _partition_lookup(table, label)
     length(rows) == 1 || _partition_lane_error(lane.key, label, length(rows))
     rows
 end
@@ -685,6 +685,15 @@ as [`plate_cell`](@ref) does: the values it reads at rows are computed at that
 row only, and values of one element per row can stay numbers instead of
 one-element arrays. A label that a key holds once is unchanged; a key that
 holds a label zero or several times throws `ArgumentError` at evaluation.
+
+The kernel translates to C++ and WebAssembly ([`cpp_source`](@ref)), to JAX
+([`jax_source`](@ref)) and to the device form of a method
+([`prepare_device`](@ref ReactiveKernels.ProceduresDevice.prepare_device)), with
+the label as a run-time argument, so `jax.vmap` maps over labels. Leave `plan`
+out there. The positions of each label are sorted once per data set if the key
+is data: name it in `data` for `jax_source` and [`cpp_data_split`](@ref), and
+bind it with [`KernelCallee`](@ref) for the device form, which needs it so. In
+the device form a label that no table holds is a failure of its item alone.
 
 The default boundary of the result is the original HAVE ports plus `index`,
 and the WANT `name`. `spec` is unchanged. `index` may name an existing HAVE

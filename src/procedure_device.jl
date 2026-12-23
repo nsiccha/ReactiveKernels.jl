@@ -119,8 +119,8 @@ end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
     @inline k.native(arena, map(c -> _of_all_slots(arena, c), k.constants), map(f -> _with_arena(arena, f), k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
-@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored) =
-    @inline k.native(arena, ProceduresDevice.unstored(map(c -> _of_all_slots(arena, c), k.constants)), map(f -> _with_arena(arena, f), k.callables), q)
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, numbers::Vararg{Number}) =
+    @inline k.native(arena, ProceduresDevice.unstored(map(c -> _of_all_slots(arena, c), k.constants)), map(f -> _with_arena(arena, f), k.callables), q, numbers...)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
@@ -130,22 +130,29 @@ ProceduresDevice.moved(to, k::_DeviceKernel) =
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f
-_device_binding(k::PreparedKernel) = _DeviceKernel(k)
-_device_binding(spec::KernelSpec) = _DeviceKernel(KernelCallee(spec).prepared)
-ProceduresDevice.device_callee(c::KernelCallee, externals) = _DeviceKernel(c.prepared)
+function _device_binding(k::PreparedKernel)
+    any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
+        "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
+        "give the kernel itself, as `KernelCallee(spec; bound)`"))
+    _DeviceKernel(k)
+end
+_device_binding(c::KernelCallee) = _DeviceKernel(_device_prepared(c))
+_device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
+ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =
     _device_binding(Procedures.callable(c, externals))
 
-ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) =
-    ProceduresDevice.DeviceGradient(KernelCallee(spec).prepared, data...)
-function ProceduresDevice.DeviceGradient(kernel::PreparedKernel, data...)
+ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) = ProceduresDevice.DeviceGradient(KernelCallee(spec), data...)
+ProceduresDevice.DeviceGradient(kernel::Union{KernelCallee,PreparedKernel}, data...) =
+    _device_gradient(kernel, kernel isa KernelCallee ? kernel.prepared : kernel, data)
+function _device_gradient(given, kernel, data)
     isempty(data) || throw(Procedures.ProcedureError(
         "bind the data of a kernel to it (`bound`); `DeviceGradient` takes arrays beside it only for a function"))
     have, want = length(inputs(kernel)), length(outputs(kernel))
-    have == want == 1 || throw(Procedures.ProcedureError(
-        "the gradient inside a method needs a kernel with one input left and one number wanted, not ",
+    have >= 1 && want == 1 || throw(Procedures.ProcedureError(
+        "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    ProceduresDevice.DeviceGradient(_DeviceKernel(kernel), ())
+    ProceduresDevice.DeviceGradient(_device_binding(given), ())
 end
 
 """
