@@ -157,7 +157,10 @@ end
             run(kernel, bad, b)
             @test @allocated(run(kernel, good, b)) == 0
             @test @allocated(run(kernel, bad, b)) == 0
-            # A failed factor passes a zero derivative, whatever its pivot.
+            # A failed factor passes a zero derivative, whatever its pivot. A NaN
+            # pivot needs an Enzyme repair (`benchmark/enzyme_failed_potrf_mwe.jl`).
+            repaired = isdefined(Enzyme, :has_dogfood_repair) &&
+                Enzyme.has_dogfood_repair(:failed_potrf_zero_adjoint)
             loss = prepare_nonallocating(OWNED_TRY_SOLVE, good, b; want=:loss)
             for pivot in (-1.0, 0.0, NaN)
                 failed = copy(good)
@@ -166,9 +169,7 @@ end
                 Enzyme.autodiff(Enzyme.Reverse, Enzyme.Duplicated(loss, Enzyme.make_zero(loss)), Enzyme.Active,
                     Enzyme.Duplicated(failed, dA), Enzyme.Duplicated(b, db))
                 @test db == 2b
-                fallback = dA == [i == j == 1 for i in 1:n, j in 1:n]
-                # Enzyme: `benchmark/enzyme_failed_potrf_mwe.jl`.
-                isnan(pivot) ? (@test_broken fallback) : @test fallback
+                @test dA == [i == j == 1 for i in 1:n, j in 1:n] broken = !repaired && isnan(pivot)
             end
             # Another size reseeds the arrays, and the input is never written.
             @test last(kernel(bad[1:2, 1:2], b[1:2])) && bad[n, n] == -1
