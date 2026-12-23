@@ -4220,6 +4220,16 @@ _pr_unprobed(::Type{Union{}}, ::Type{A}) where {A} = A
 _pr_unprobed(::Type{C}, ::Type{A}) where {C<:Tuple,A<:Tuple} =
     Tuple{(P === C ? Tuple{collect(Any, C.parameters)[1:end-1]...} : P for P in A.parameters)...}
 
+# The probe runs once and only its recorded types are read, so its program is
+# compiled at a lower optimization level: the level of the module that holds
+# the compiled code, which is this one because the program is inlined into it.
+# Native code of a kernel with many plates costs less than half as much here
+# (48 plates: 3.5 s instead of 8.6 s). The prepared program is compiled as usual.
+module _PRProbe
+Base.Experimental.@compiler_options optimize=1
+@noinline run(f::F, args::Vararg{Any,N}) where {F,N} = Base.@inline f(args...)
+end
+
 function _pr_prepared_call(build, allowed, check_visits, ast = nothing)
     _plate_reverse_enabled() || return build(), nothing
     schedules = check_visits && _has_all_arm_plates(ast) ? Vector{DataType}[] : nothing
@@ -4231,7 +4241,8 @@ function _pr_prepared_call(build, allowed, check_visits, ast = nothing)
         call, point, contexts = candidate
         fill!(selected, Union{})
         try
-            Base.invokelatest(call, point, map(DifferentiationInterface.unwrap, contexts)...)
+            Base.invokelatest(_PRProbe.run, call, point,
+                              map(DifferentiationInterface.unwrap, contexts)...)
         catch err
             err isa InterruptException && rethrow()
             @warn "The native plate-rule check threw at the exemplar. Preparing the plates inline." exception = err
