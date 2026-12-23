@@ -45,7 +45,8 @@ are recorded in the git history only.
   computed argument. With `calls_input` a tool can put its own kernel there.
 - The first method of a process compiles less: its form, its printer and
   `KernelCallee` are in the package image, and a kernel with other argument
-  names no longer compiles `extract` and `KernelCallee` again.
+  names no longer compiles `extract` and `KernelCallee` again. That code stays
+  in use when SparseArrays, StaticArrays or CategoricalArrays loads later.
 - The device form of a method takes comprehensions: `prepare_device` and
   `prepare_nonallocating(procedure)` keep the storage of `[f(x) for x in xs]`,
   also inside a kernel that a step calls. Before, it was allocated on every
@@ -64,6 +65,8 @@ are recorded in the git history only.
   ranges, `x[:, k] = v`.
 - A slice of an array with three or more axes, `x[:, j, k]`, no longer allocates
   32 bytes per call there.
+- **Fixed:** in `prepare_nonallocating`, a scan with named history columns,
+  `history = (a = 0.0, b = 0.0)`, allocated 96 bytes per call.
 - **Fixed, wrong results:** a gradient whose caller passes one array for two
   active inputs, `ad_gradient(kernel, x, x)`, gave the sum of both derivatives
   for each. Inputs that share memory are now copied before the reverse pass.
