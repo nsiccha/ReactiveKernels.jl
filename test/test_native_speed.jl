@@ -1,0 +1,86 @@
+module NativeSpeedTests
+# A kernel is not clearly slower than the same expression in plain Julia. One
+# case for each kind of expression the stable rewrites change (log, log1p, exp,
+# division, powers, square roots), of one number and of every entry, and one
+# for each slow kernel found so far. Values are compared as well.
+#
+# Both sides run on this machine in turn, and the least of many short samples
+# counts, so other work on the machine slows neither side alone. A case fails
+# only if every one of several attempts finds it slower than `LIMIT` times.
+using ReactiveKernels, MutatingFunctions, LogExpFunctions, Test
+
+const LIMIT = 1.6
+const SINK = Ref(0.0)
+@noinline function sample(f::F, args::Vararg{Any,N}) where {F,N}
+    start = time_ns()
+    for _ in 1:10
+        SINK[] = f(args...)
+    end
+    time_ns() - start
+end
+function ratio(f, plain, args...)
+    a = b = typemax(UInt64)
+    for _ in 1:60
+        a = min(a, sample(f, args...))
+        b = min(b, sample(plain, args...))
+    end
+    a / b
+end
+least_ratio(f, plain, args...) = begin
+    r = Inf
+    for _ in 1:8
+        r = min(r, ratio(f, plain, args...))
+        r <= LIMIT && break
+    end
+    r
+end
+
+const CASES = Tuple{String,Any,Any}[]
+# `ex` of the numbers `s`, `t` and the vectors `x` (both signs), `y` (positive).
+macro case(ex)
+    k, f = gensym(:kernel), gensym(:plain)
+    esc(quote
+        @kernel $k(s::Float64, t::Float64, x::Vector{Float64}, y::Vector{Float64}) = begin
+            r = $ex
+            total::Float64 = sum(r)
+            return total
+        end
+        $f(s, t, x, y) = sum($ex)
+        push!(CASES, ($(string(ex)), $k, $f))
+    end)
+end
+# One number beside a vector: its function runs once.
+@case x ./ exp(s)
+@case x ./ (3 * exp(s))
+@case x ./ exp(s) .^ 2
+@case x ./ sqrt(exp(s))
+@case x .* exp(s) .^ -1
+@case x .* inv.(exp(s))
+@case x .* sqrt.(exp(s))
+@case x .* (exp(s) .- 1)
+@case logistic(s) .* x .+ (1 .- logistic(s)) .* y
+@case x .* log.(logistic(s)) .+ y .* log1p.(.-logistic(s))
+@case x .- log(1 + exp(s))
+@case x .- log(exp(s) + exp(t))
+# Every entry its own.
+@case log.(exp.(x))
+@case log1p.(exp.(x))
+@case log.(1 .- exp.(.-y))
+@case log.(exp.(x) .+ exp.(y))
+@case y ./ exp.(x)
+@case exp.(x) .- 1
+@case exp.(x) .^ 2
+@case sqrt.(exp.(x))
+@case x ./ (2 .* exp.(y))
+
+@testset "speed against plain Julia" begin
+    args = (0.3, 0.6, [sin(3i) for i in 1:1000], [1.5 + sin(5i) for i in 1:1000])
+    @testset "$name" for (name, kernel, plain) in CASES
+        want = plain(args...)
+        for k in (prepare(kernel), prepare_nonallocating(kernel, args...))
+            @test k(args...) ≈ want rtol = 1e-10
+            @test least_ratio(k, plain, args...) < LIMIT
+        end
+    end
+end
+end

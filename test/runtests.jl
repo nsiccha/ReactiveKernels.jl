@@ -89,6 +89,7 @@ const _MATRIX_CORE_TESTS = (
     "test_stable_rewrites.jl",
     "test_stable_loop_scales.jl",
     "test_stable_one_number.jl",
+    "test_native_speed.jl",
     "test_summed_plate_factors.jl",
     "test_summed_plate_ranges.jl",
     "test_symmetric_eigen_rules.jl",
