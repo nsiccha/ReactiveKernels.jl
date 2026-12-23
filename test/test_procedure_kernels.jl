@@ -129,4 +129,25 @@ end
     @test occursin("int trajectory", RK.cpp_source(spec; want = :result, runtime = :portable, name = :trajectory))
 end
 
+@kernel single_scale(x::Float32) = begin
+    y = 2x
+    big = x > 1
+end
+@testset "a callee from a prepared kernel, and numbers of 32 bits per slice" begin
+    @test KernelCallee(moved).prepared isa ReactiveKernels.PreparedKernel
+    want = Tuple(moved.want_names)
+    ready = prepare(moved; want = length(want) == 1 ? only(want) : want)
+    callee = KernelCallee(moved; prepared = ready)
+    @test callee.prepared === ready
+    # Given types are taken as they are.
+    known = KernelCallee(moved; prepared = ready, results = Tuple(Vector{Float64} for _ in want))
+    @test Procedures.output_types(known, Tuple(Vector{Float64} for _ in known.inputs)) == known.results
+    @test_throws "`prepared` is not `prepare` of that cut" KernelCallee(single_scale; prepared = ready)
+    @test_throws "`results` has 1 types" KernelCallee(single_scale; results = (Float32,))
+    mapped = Procedure(:mapped; inputs = [:xs => Vector{Float32}], outputs = (:y, :big),
+        body = [Call((:y, :big), Mapped(KernelCallee(single_scale; want = (:y, :big)); mapped = (true,)), :xs)])
+    @test values(interpret(mapped, Float32[0.5, 2.0])) == (Float32[1.0, 4.0], [false, true])
+    @test values(prepare(KernelSpec(mapped))(Float32[0.5, 2.0])) == (Float32[1.0, 4.0], [false, true])
+end
+
 end

@@ -3,7 +3,8 @@
 A sampler may evaluate a small log density thousands of times. By default,
 a failed domain or shape check raises through `jax.debug.callback`. Even
 when all checks pass, the presence of that callback sends every compiled
-call through JAX's Python dispatch path.
+call through JAX's Python dispatch path. On a GPU the host also reads the
+outcome of each check, in a loop at every step.
 
 | `runtime_checks` | A failed runtime check | Use it when |
 |---|---|---|
@@ -131,6 +132,9 @@ check of any of its functions is then a
 [`checkify`](https://docs.jax.dev/en/latest/debugging/checkify_guide.html)
 check of the program that calls it, and JAX drops the checks of a branch a
 chain does not take.
+
+`jax_has_checks(source)` is `false` for a module without any check. Its
+functions need none of this, and both arms of a branch may run.
 
 1. Write the program for one chain, here `step(state)`, with its branches
    and loops.

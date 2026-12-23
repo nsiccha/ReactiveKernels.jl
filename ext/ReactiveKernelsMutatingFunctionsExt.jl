@@ -380,6 +380,8 @@ end
 _buffer_shapes(x, h::UInt) = hash(h)
 _buffer_shapes(x::AbstractArray, h::UInt) = hash(size(x), h)
 _buffer_shapes(x::LinearAlgebra.Cholesky, h::UInt) = hash(size(x), h)
+# A kernel or a gradient called in a loop keeps an entry for each set of sizes.
+_buffer_shapes(x::ReactiveKernels._KeptSizes, h::UInt) = hash(h)
 function _buffer_shapes(cache::_NestedPlateCache{W}, h::UInt) where {W}
     h = hash(size(cache.result), h)
     if W isa Int
@@ -670,6 +672,34 @@ end
     result
 end
 
+# A call of a derivative kernel keeps its prepared gradient
+# (`ReactiveKernels._KeptGradientStep`). A program that is itself differentiated
+# makes the plain call: what a slot keeps belongs to the primal program.
+@inline function cache_apply!(slot::Base.RefValue{Union{Nothing,K}},
+        op::ReactiveKernels._KeptGradientStep,
+        args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N}
+    ReactiveKernels.EnzymeCore.within_autodiff() && return op(args...)
+    kept = slot[]
+    if kept === nothing
+        kept = K()
+        slot[] = kept
+    end
+    ReactiveKernels._kept_gradient!(kept, op.gradient, args)
+end
+
+# A kernel called in a loop runs a program of its own, with its own slots.
+@inline function cache_apply!(slot::Base.RefValue{Union{Nothing,K}},
+        op::ReactiveKernels._KeptKernelStep,
+        args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N}
+    ReactiveKernels.EnzymeCore.within_autodiff() && return op(args...)
+    kept = slot[]
+    if kept === nothing
+        kept = K()
+        slot[] = kept
+    end
+    ReactiveKernels._kept_kernel!(kept, op, args)
+end
+
 @inline _keeps_buffers(cache, result) = cache === result
 @inline _keeps_buffers(cache::T, result::T) where {T<:Tuple} =
     all(_tuple_map(_keeps_buffer, cache, result))
@@ -704,6 +734,10 @@ end
         (slot[] = result)
     result
 end
+@inline cache_fill!(::Base.RefValue{Union{Nothing,K}}, op::ReactiveKernels._KeptGradientStep,
+                    args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N} = op(args...)
+@inline cache_fill!(::Base.RefValue{Union{Nothing,K}}, op::ReactiveKernels._KeptKernelStep,
+                    args::Vararg{Any,N}) where {K<:ReactiveKernels._KeptSizes,N} = op(args...)
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
                              op::ReactiveKernels._AccumulateStep, x)
     m, n = map(length, axes(x))
@@ -901,6 +935,16 @@ end
     copyto!(cache, A)
 end
 
+# A step of a loop whose arrays have other lengths in every pass
+# (`ReactiveKernels._ResizedStep`).
+@inline function MutatingFunctions.apply!!(cache::Vector, op::ReactiveKernels._ResizedStep,
+                                           args::Vararg{Any,N}) where {N}
+    n = ReactiveKernels._step_length(op.step, args...)
+    length(cache) == n || n < 0 || ReactiveKernels._replicated_aliases(cache, args) ||
+        ReactiveKernels._resize_buffer!(cache, n)
+    MutatingFunctions.apply!!(cache, op.step, args...)
+end
+
 # A plate's output array inside a loop (`ReactiveKernels._PlateOutputStep`):
 # `similar` gives no contents and the plate writes every cell, so a buffer of
 # the same size stands in for a fresh one. The loop rule offers a buffer only
@@ -915,8 +959,8 @@ end
 # The fresh `zeros`/`ones` array of a fill-and-store update
 # (`ReactiveKernels._FillForUpdate`): refilled in place when the dimensions
 # match and no operand the stores read aliases it.
-@inline function MutatingFunctions.apply!!(cache::Array{Float64,N},
-        op::ReactiveKernels._FillForUpdate{F,N}, args::Vararg{Any,M}) where {F,N,M}
+@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._FillForUpdate{F,N,T}, args::Vararg{Any,M}) where {F,N,T,M}
     dims = ReactiveKernels._fill_update_dims(Val(N), args)
     size(cache) == dims && !ReactiveKernels._replicated_aliases(cache, args) ||
         return op(args...)
@@ -932,6 +976,16 @@ end
     cache
 end
 
+# A list of kept values (`ReactiveKernels._CollectEntriesStep`): the entries of
+# the last call are the storage of this one.
+@inline MutatingFunctions.apply!!(cache::Array{E,N}, op::ReactiveKernels._CollectEntriesStep{E,N},
+                                  args::Vararg{Any,M}) where {E,N,M} =
+    size(cache) == ReactiveKernels._fill_update_dims(Val(N), args) &&
+        !ReactiveKernels._kept_entries_alias(cache, ntuple(i -> getfield(args, N + i), Val(M - N))) ?
+        cache : op(args...)
+@inline MutatingFunctions.apply!!(cache::Array, ::ReactiveKernels._StackStep, list) =
+    ReactiveKernels._stack_into!(cache, list)
+
 # Materialization already requires matching axes. Register the fixed form
 # directly too: forwarding a vector through the generic fixed wrapper costs
 # one temporary shadow per broadcast in a differentiated plate cell.
@@ -945,7 +999,8 @@ end
     instantiated = Base.Broadcast.instantiate(bc)
     if Base.axes(cache) == Base.axes(instantiated) &&
        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
-       eltype(cache)
+       eltype(cache) &&
+       !ReactiveKernels._broadcast_reads_whole(cache, bc)
         ReactiveKernels._direct_broadcast(cache, instantiated) &&
             return ReactiveKernels._materialize_direct!(cache, instantiated)
         return Base.Broadcast.materialize!(cache, instantiated)
@@ -1311,12 +1366,10 @@ end
 # Whether every entry of every index lies on its axis of `x`, with integer
 # comparisons only (per-element `checkbounds` allocates under reverse-mode
 # Enzyme on Julia 1.12, as noted for the lane gathers below).
-@inline _axis_indices_inbounds(x, I::Tuple) = _axis_indices_inbounds(x, I, Val(1))
-@inline _axis_indices_inbounds(x, ::Tuple{}, ::Val) = true
-@inline function _axis_indices_inbounds(x, I::Tuple, ::Val{d}) where {d}
-    _axis_index_inbounds(size(x, d), first(I)) &&
-        _axis_indices_inbounds(x, Base.tail(I), Val(d + 1))
-end
+# Written out per axis: a recursion over the rest of the indices boxed them from
+# the third axis on.
+@inline @generated _axis_indices_inbounds(x, I::Tuple) = foldr(
+    (d, rest) -> :(_axis_index_inbounds(size(x, $d), getfield(I, $d)) && $rest), 1:fieldcount(I); init = true)
 @inline _axis_index_inbounds(n::Int, i::Integer) = 1 <= i <= n
 @inline _axis_index_inbounds(n::Int, i::Base.Slice) = length(i) == n
 @inline _axis_index_inbounds(n::Int, i::AbstractRange{<:Integer}) =
@@ -1415,8 +1468,8 @@ end
 end
 
 @inline function MutatingFunctions.apply!!(
-        cache::Array{Float64,N}, op::ReactiveKernels._FillConstructorStep,
-        dims::Vararg{Integer,N}) where {N}
+        cache::Array{T,N}, op::ReactiveKernels._FillConstructorStep{F,T},
+        dims::Vararg{Integer,N}) where {F,T,N}
     size(cache) == dims || return op(dims...)
     fill!(cache, ReactiveKernels._fill_constructor_value(op))
     cache

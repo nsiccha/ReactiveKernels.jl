@@ -104,16 +104,16 @@ end
 # written out for it, and the result's type is known when the call compiles.
 _ad_leaf_copy(x::Array) = copy(x)
 _ad_leaf_copy(x::T) where {T<:AbstractArray} = deepcopy(x)::T
-function _ad_separated_leaf!(lines, leaves, @nospecialize(T), value)
+function _ad_separated_leaf!(lines, leaves, @nospecialize(T), value; views = true)
     T <: Tuple && return Expr(:tuple, (_ad_separated_leaf!(lines, leaves, fieldtype(T, i),
-        :(getfield($value, $i))) for i in 1:fieldcount(T))...)
+        :(getfield($value, $i)); views) for i in 1:fieldcount(T))...)
     T <: NamedTuple && return Expr(:call, NamedTuple{fieldnames(T)}, Expr(:tuple,
-        (_ad_separated_leaf!(lines, leaves, fieldtype(T, i), :(getfield($value, $i)))
+        (_ad_separated_leaf!(lines, leaves, fieldtype(T, i), :(getfield($value, $i)); views)
          for i in 1:fieldcount(T))...))
     T <: AbstractArray || return value
     leaf = Symbol(:leaf_, length(leaves) + 1)
     shared = foldr((other, rest) -> :(Base.mightalias($leaf, $other) || $rest), leaves; init = false)
-    push!(lines, :($leaf = $value), T <: SubArray ? :($leaf = copy($leaf)) :
+    push!(lines, :($leaf = $value), views && T <: SubArray ? :($leaf = copy($leaf)) :
         isempty(leaves) ? nothing : :($leaf = $shared ? _ad_leaf_copy($leaf) : $leaf))
     push!(leaves, leaf)
     leaf
@@ -122,6 +122,13 @@ end
     lines, leaves = Any[], Symbol[]
     value = _ad_separated_leaf!(lines, leaves, x, :x)
     Expr(:block, lines..., value)
+end
+# The same for a point whose type a preparation depends on: only a leaf that
+# shares memory with an earlier one is copied, a view with its parent.
+@generated function _ad_separate_shared_leaves(x)
+    lines, leaves = Any[], Symbol[]
+    value = _ad_separated_leaf!(lines, leaves, x, :x; views = false)
+    length(leaves) < 2 ? :x : Expr(:block, lines..., value)
 end
 
 # A call's active values, the point the backend differentiates at, the

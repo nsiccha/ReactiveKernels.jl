@@ -69,6 +69,80 @@ end
     @test_throws MethodError prepare_single(HMC; externals = (; slope = wants_arrays))(ones(2), ones(2), 0.5, 0.1, 1)
 end
 
+# Forty arrays that every pass exchanges, a hundred inputs that are written before
+# they are read. Base's `map`, `min` and splatting of so many box their values.
+@generated direct(f, t::Tuple) = :(f($((:(getfield(t, $k)) for k in 1:fieldcount(t))...)))
+@noinline direct_bytes(m::M, inputs::I) where {M,I} = @allocated direct(m, inputs)
+plus(x, y) = x .+ y
+@testset "a method with many inputs and many arrays in its loop" begin
+    kept, unread = [Symbol(:a, k) for k in 1:40], [Symbol(:b, k) for k in 1:100]
+    p = Procedure(:many; inputs = [[n => V for n in kept]; [n => V for n in unread]; :steps => Int], outputs = (:a1, :a40, :last),
+        body = [Assign(unread, fill(:a1, 100)), Assign([:last], [:a2]),
+            Repeat(:steps, [Call(:sum, f(plus), (:a1, :b7)), Assign(kept, [kept[2:end]; :sum]), Assign([:last], [:sum])])])
+    m = prepare_single(p)
+    for n in (3, 200), steps in (0, 1, 50)
+        given = ((fill(Float64(k), n) for k in 1:40)..., (fill(NaN, k % 3) for k in 1:100)..., steps)
+        @test same(m(given...), interpret(p, given...))
+        direct_bytes(m, given)
+        @test direct_bytes(m, given) == 0
+    end
+end
+
+@testset "a callee that throws when the storage has run out" begin
+    # The array without entries that it then gets is too short for the view.
+    leading(x) = (y = 2 .* x; sum(view(y, 1:3)))
+    p = Procedure(:leading; inputs = [:x => V], outputs = :s, body = [Call(:s, f(leading), :x)])
+    m = prepare_single(p)
+    for n in (200, 3000, 10)
+        @test m(ones(n)) == 6.0
+        @test bytes(m, (ones(n),)) == 0
+    end
+    @test_throws BoundsError m(ones(2))
+    @test m(ones(4)) == 6.0
+    @test Dict(storage_needed(p, ones(3000)))[Float64] >= 6000
+    # A slot without room reports it, and the others run.
+    many = prepare_device(p, 2; storage = [Float64 => 8, Int => 0, Bool => 0])
+    numbers, sums = zeros(Int, 2), zeros(2)
+    launch!(many, numbers, (sums,), (ones(5, 2),))
+    @test all(==(ProceduresDevice.OUT_OF_STORAGE), numbers)
+    launch!(many, numbers, (sums,), (ones(4, 2),))
+    @test numbers == [0, 0] && sums == [6.0, 6.0]
+end
+
+@testset "a callee over the slices of an array without slices" begin
+    entered = Ref(0)
+    first_entry(x) = (entered[] += 1; x[1])
+    p = Procedure(:mapped; inputs = [:x => Matrix{Float64}], outputs = :s, body = [Call(:s, Mapped(f(first_entry), (true,)), :x)])
+    m = prepare_single(p)
+    @test_throws ArgumentError m(zeros(2, 0))
+    @test entered[] == 0
+    @test m([1.0 2.0; 3.0 4.0]) == [1.0, 2.0]
+end
+
+# Julia compiles a generated function once for each text, so a method prepared
+# twice must give the same one, its loops included.
+@testset "a method prepared again is compiled already" begin
+    first, second = (prepare_single(HMC; externals = (; slope)) for _ in 1:2)
+    @test typeof(first) === typeof(second)
+end
+
+@testset "arrays of its own for every method" begin
+    slopes = OnArrays(q::V -> slope(q), [0.0])
+    a, b = (prepare_single(HMC; externals = (; slope = slopes)) for _ in 1:2)
+    kept(m) = only(c for c in m.callees if c isa OnArrays).kept[1]
+    a([1.0, 2.0], [0.0, 0.0], 0.5, 0.1, 1); b(ones(3), zeros(3), 0.5, 0.1, 1)
+    @test length(kept(a).value) == 2 && length(kept(b).value) == 3
+end
+
+@testset "the number of inputs, and an input nobody reads" begin
+    double(x) = 2 .* x
+    p = Procedure(:double; inputs = [:z => ComplexF64, :r => UnitRange{Int}, :x => V], outputs = :y, body = [Call(:y, f(double), :x)])
+    m = prepare_single(p)
+    @test m(1.0im, 1:2, [1.0, 2.0]) == [2.0, 4.0]
+    @test_throws "takes 3 arguments, not 4" m(1.0im, 1:2, [1.0, 2.0], 99)
+    @test_throws "takes 3 arguments, not 2" m(1.0im, 1:2)
+end
+
 @testset "what goes wrong inside a callee, and shared data" begin
     beyond(x, n) = x[n]
     joined(x, y) = x .+ y

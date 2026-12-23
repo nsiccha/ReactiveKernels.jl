@@ -14,7 +14,7 @@ include("procedure_cases.jl")
 # its storage from its argument.
 const DEVICE_FUNCTIONS = merge(CASE_FUNCTIONS, (; zero_columns = (col, n) -> fill!(similar(col, length(col), n), 0.0)))
 
-stacked(x::AbstractArray, slots, slot) = (out = fill(eltype(x)(7), size(x)..., slots); selectdim(out, ndims(x) + 1, slot) .= x; out)
+stacked(x::AbstractArray, slots, slot) = (out = fill(eltype(x) === Bool ? true : eltype(x)(7), size(x)..., slots); selectdim(out, ndims(x) + 1, slot) .= x; out)
 stacked(x, slots, slot) = x
 destination(x::AbstractArray, slots) = zeros(eltype(x), size(x)..., slots)
 destination(x::Number, slots) = zeros(typeof(x), slots)

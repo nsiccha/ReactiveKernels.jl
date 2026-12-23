@@ -93,7 +93,8 @@ function dreference(f, x; h = 1e-6)
         (f(up) - f(down)) / 2h
     end
 end
-function bytes(f, args...)
+# `F` and `N` make Julia compile this for the call, whose result is then not boxed.
+function bytes(f::F, args::Vararg{Any,N}) where {F,N}
     for _ in 1:3
         f(args...)
     end

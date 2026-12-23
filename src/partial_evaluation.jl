@@ -2043,7 +2043,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     refused, guarded = Set{Any}(), Set{Any}()
     local analysis
     while true
-    analysis_key = _PlateAnalysisKey(recipe.id, known_indices, known_types, refused)
+    analysis_key = _PlateAnalysisKey(recipe.id, known_indices, known_types, _field(Set{Any}, refused))
     analysis = _plate_analysis(rewrites, analysis_key, recipe, op, original_excluded,
                                bound, bound_types)
     analysis === nothing && return nothing
@@ -2384,8 +2384,9 @@ function (::_LaneAssemble{true})(order, parts::Vararg{Any,N}) where {N}
     n = length(order)
     n <= 1 || _lane_whole_part(n, parts...) ? joined : joined[order]
 end
+# Emitted code too, so Julia's `any`, which every target translates.
 _lane_whole_part(n, parts::Vararg{Any,N}) where {N} =
-    _any_of(part -> length(part) == n, parts)
+    any(part -> length(part) == n, parts)
 _readable_callee(::_LaneAssemble) = :lane_assemble
 _opname(::_LaneAssemble) = "lane_assemble"
 

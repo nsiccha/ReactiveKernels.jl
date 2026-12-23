@@ -24,10 +24,12 @@
 #   does not return (`_body_buffers!`). The step of another expression
 #   (`2 .* x`) passes only what it reads, and may write over it. If the helper
 #   may return its array, it keeps its buffer only if no input that could be
-#   that array is read later (`_body_unguarded!`).
+#   that array is read later (`_body_step_reads!`). In a loop, the helper then
+#   returns a copy of the array, whose step has that check too, and the steps of
+#   the loop keep their buffers (`_body_copied_result!`).
 # - A step inside a loop runs again. It keeps its buffer only if no name that
-#   may still hold the array of an earlier iteration is read later
-#   (`_body_live!`).
+#   holds the array of an earlier iteration at that point is read later
+#   (`_body_live!`, `_body_flow!`).
 # - A call may keep an array it is passed. Only calls known to keep nothing
 #   (`_body_call_keeps`) may receive a buffer.
 # A step that fails one of the last two makes a fresh array on every call, as
@@ -62,12 +64,14 @@ end
 
 # --- names -------------------------------------------------------------------
 
-# The names `ex` assigns in the scope it is in. A loop, a `let` and a generator
-# have scopes of their own.
+# A loop, a `let` and a generator have scopes of their own.
+const _BODY_SCOPES = (:for, :while, :let, :generator, :comprehension, :typed_comprehension,
+                      :->, :function, :quote, :inert)
+
+# The names `ex` assigns in the scope it is in.
 function _body_assigned!(names::Vector{Symbol}, ex)
     ex isa Expr || return names
-    ex.head in (:for, :while, :let, :generator, :comprehension, :typed_comprehension,
-                :->, :function, :quote, :inert) && return names
+    ex.head in _BODY_SCOPES && return names
     if ex.head === :tuple
         foreach(a -> _body_assigned!(names, Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.args)
         return names
@@ -95,17 +99,90 @@ function _body_assigned_anywhere!(names::Set{Symbol}, ex)
     names
 end
 
-# The scope of a loop's or a `let`'s body: a name assigned there that no
-# enclosing scope has is new in every iteration, as in Julia.
-function _body_inner_scope(scope::Dict{Symbol,Any}, body)
-    inner = copy(scope)
-    for name in _body_assigned!(Symbol[], body)
-        haskey(inner, name) || (inner[name] = gensym(name))
+# The names `ex` declares `local` in the scope it is in.
+function _body_declared!(names::Set{Symbol}, ex)
+    ex isa Expr || return names
+    ex.head in _BODY_SCOPES && return names
+    if ex.head === :local
+        foreach(a -> _lhs_names!(names, Meta.isexpr(a, :(=), 2) ? a.args[1] : a), ex.args)
     end
-    inner
+    foreach(a -> _body_declared!(names, a), ex.args)
+    names
+end
+
+# The scope of a body, with the names that are its own: those it declares
+# `local`, and those it assigns that no enclosing scope has. In a loop they are
+# new in every iteration, as in Julia.
+function _body_inner_scope(scope::Dict{Symbol,Any}, body)
+    inner, own = copy(scope), _body_declared!(Set{Symbol}(), body)
+    for name in _body_assigned!(Symbol[], body)
+        haskey(scope, name) || push!(own, name)
+    end
+    for name in own
+        inner[name] = gensym(name)
+    end
+    inner, own
 end
 
 # --- translation -------------------------------------------------------------
+
+# Translate the statements of a body in order. `own` are the names of its scope
+# that no enclosing scope has, and `bound` those that have a value already. An
+# own name that a statement of the body itself assigns again is another value
+# from there on, so it gets a name of its own: it may have another type, and a
+# store into it is not taken for a store into what the name was before.
+function _body_statements!(out::Vector{Any}, b::_BodyLowering, statements, scope::Dict{Symbol,Any},
+                           own::Set{Symbol}, bound::Set{Symbol})
+    for st in statements
+        assigned = Meta.isexpr(st, :local, 1) ? only(st.args) : st
+        name = Meta.isexpr(assigned, :(=), 2) ? assigned.args[1] : nothing
+        if name isa Symbol && name in own && name in bound
+            renamed = gensym(name)
+            _body_assign!(out, b, renamed, assigned.args[2], scope) || return nothing
+            scope = copy(scope)
+            scope[name] = renamed
+        else
+            _body_statement!(out, b, st, scope) || return nothing
+        end
+        _body_assigned_anywhere!(bound, st)
+    end
+    scope
+end
+function _body_loop_statements!(out::Vector{Any}, b::_BodyLowering, body, outer::Dict{Symbol,Any})
+    if Meta.isexpr(body, :body_copied, 2)
+        names, body = body.args
+        outer = copy(outer)
+        for name in names
+            own = gensym(name)
+            push!(out, Expr(:(=), own, outer[name]))
+            outer[name] = own
+        end
+    end
+    scope, own = _body_inner_scope(outer, body)
+    statements = Meta.isexpr(body, :block) ? body.args : Any[body]
+    _body_statements!(out, b, statements, scope, own, Set{Symbol}()) !== nothing
+end
+
+# The variables of a loop, `i` or `(i, x)`, each new in every iteration, or
+# `nothing` for anything else in their place.
+function _body_loop_variables!(scope::Dict{Symbol,Any}, variable)
+    if variable isa Symbol
+        scope[variable] = gensym(variable)
+    else
+        Meta.isexpr(variable, :tuple) || return nothing
+        all(v -> _body_loop_variables!(scope, v) !== nothing, variable.args) || return nothing
+    end
+    scope
+end
+# `(i, x) = entry`: every variable reads its field of the tuple `entry`.
+function _body_loop_fields!(out::Vector{Any}, entry::Symbol, variables, scope::Dict{Symbol,Any})
+    for (k, variable) in pairs(variables)
+        variable === :_ && continue
+        name = variable isa Symbol ? scope[variable] : gensym(:entry)
+        push!(out, Expr(:(=), name, Expr(:call, GlobalRef(Core, :getfield), entry, k)))
+        variable isa Symbol || _body_loop_fields!(out, name, variable.args, scope)
+    end
+end
 
 # Translate one statement into `out`. `false` for a statement outside the
 # grammar, which leaves the helper to its plain call.
@@ -114,6 +191,14 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
     st isa Expr || return true
     if st.head === :block
         return all(s -> _body_statement!(out, b, s, scope), st.args)
+    elseif st.head === :break || st.head === :continue
+        push!(out, Expr(st.head))
+        return true
+    elseif st.head === :local
+        # Its scope has the name already (`_body_inner_scope`).
+        return all(st.args) do a
+            a isa Symbol || Meta.isexpr(a, :(=), 2) && _body_statement!(out, b, a, scope)
+        end
     elseif st.head in _BODY_STORES && length(st.args) == 2
         lhs, rhs = st.args
         if lhs isa Symbol
@@ -133,25 +218,36 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
     elseif Meta.isexpr(st, :for, 2)
         spec, body = st.args
         if Meta.isexpr(spec, :block)
-            # `for i in a, j in b` is a loop over `j` in a loop over `i`; no
-            # `break`, which would leave both, is in the grammar.
+            # `for i in a, j in b` is a loop over `j` in a loop over `i`, whose
+            # `break` would leave both.
+            _body_breaks(body) && return false
             specs = filter(s -> !(s isa LineNumberNode), spec.args)
+            all(s -> Meta.isexpr(s, :(=), 2), specs) || return false
+            # Every pass starts with the variables of both, whatever the pass
+            # before assigned to them.
+            variables = Set{Symbol}()
+            foreach(s -> _lhs_names!(variables, s.args[1]), specs[1:end-1])
+            delete!(variables, :_)
+            copied = filter(in(variables), _body_assigned_anywhere!(Set{Symbol}(), body))
+            isempty(copied) || (body = Expr(:body_copied, collect(Symbol, copied), body))
             nest = foldr((s, inner) -> Expr(:for, s, inner), specs; init = body)
             return _body_statement!(out, b, nest, scope)
         end
-        Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol || return false
-        index = gensym(spec.args[1]::Symbol)
+        Meta.isexpr(spec, :(=), 2) || return false
+        variable = spec.args[1]
+        outer = _body_loop_variables!(copy(scope), variable)
+        outer === nothing && return false
         range = _body_value(b, spec.args[2], scope)
-        inner = _body_inner_scope(merge(scope, Dict{Symbol,Any}(spec.args[1]::Symbol => index)), body)
         statements = Any[]
-        _body_statement!(statements, b, body, inner) || return false
+        index = variable isa Symbol ? outer[variable] : gensym(:entry)
+        variable isa Symbol || _body_loop_fields!(statements, index, variable.args, outer)
+        _body_loop_statements!(statements, b, body, outer) || return false
         push!(out, Expr(:for, Expr(:(=), index, range), Expr(:block, statements...)))
         return true
     elseif Meta.isexpr(st, :while, 2)
         condition = _body_value(b, st.args[1], scope)
         statements = Any[]
-        _body_statement!(statements, b, st.args[2], _body_inner_scope(scope, st.args[2])) ||
-            return false
+        _body_loop_statements!(statements, b, st.args[2], scope) || return false
         push!(out, Expr(:while, condition, Expr(:block, statements...)))
         return true
     elseif st.head === :macrocall && length(st.args) == 3 &&
@@ -166,6 +262,10 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
     end
     false
 end
+
+# Whether a loop with this body has a `break` of its own.
+_body_breaks(ex) = ex isa Expr && (ex.head === :break ||
+    !(ex.head in (:for, :while, :->, :function, :quote)) && any(_body_breaks, ex.args))
 
 _body_operator(head::Symbol) = GlobalRef(Base, head === :(+=) ? :+ : head === :(-=) ? :- :
                                                head === :(*=) ? :* : :/)
@@ -229,12 +329,14 @@ function _body_destructure!(out::Vector{Any}, b::_BodyLowering, names, rhs, scop
     true
 end
 
-# `x[i, j] = value` or `x[i, j] += value`.
+# `x[i, j] = value` or `x[i, j] += value`, where an index may also be a range or
+# `:`, as in `x[:, k] = column`.
 function _body_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, lhs, rhs, scope::Dict{Symbol,Any})
     Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 || return false
     array = _symbol_get(scope, lhs.args[1], nothing)
     array isa Symbol || return false
-    push!(out, Expr(head, Expr(:ref, array, (_body_value(b, i, scope) for i in lhs.args[2:end])...),
+    indices = _kernel_ref_indices(lhs.args[1], lhs.args[2:end])
+    push!(out, Expr(head, Expr(:ref, array, (_body_value(b, i, scope) for i in indices)...),
                     _body_value(b, rhs, scope)))
     true
 end
@@ -303,6 +405,9 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         _body_emit!(body.args, ex.args[2], env, inbounds) || return false
         push!(out, Expr(:for, Expr(:(=), index, something(range)), body))
         return true
+    elseif ex.head === :break || ex.head === :continue
+        push!(out, ex)
+        return true
     elseif ex.head === :while
         # The condition is read before every pass, so it holds no step.
         before = Any[]
@@ -318,13 +423,20 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         A = _symbol_get(env, lhs.args[1], Any)
         A isa DataType && A <: StridedArray && isbitstype(eltype(A)) || return false
         indices = Any[]
+        block = false
         for i in lhs.args[2:end]
-            _update_expr_type(i, env) <: Integer || return false
+            I = _update_expr_type(i, env)
+            I <: Integer || (block = I === Colon || I isa DataType && I <: AbstractUnitRange{Int}) ||
+                return false
             index = _body_emit_value!(out, i, env, inbounds)
             index === nothing && return false
             push!(indices, something(index))
         end
         lhs = Expr(:ref, lhs.args[1], indices...)
+        # A block takes an array of numbers, whose entries the store copies;
+        # `x[:, k] += v` would make the sum anew.
+        block && !(ex.head === :(=) && _body_block_value(_update_expr_type(rhs, env))) &&
+            return false
     end
     if Meta.isexpr(rhs, :body_value)
         value = _body_emit_value!(out, rhs, env, inbounds)
@@ -338,6 +450,8 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
     push!(out, Expr(ex.head, lhs, rhs))
     true
 end
+
+_body_block_value(T) = T isa DataType && T <: StridedArray && isbitstype(eltype(T))
 
 # The expression of a value, as `Some`, after the statements it needs: the
 # update grammar's translation for a number computed from numbers, and
@@ -359,12 +473,50 @@ function _body_emit_value!(out::Vector{Any}, ex::Expr, env, inbounds::Bool)
         return translated === nothing ? nothing : Some(translated)
     end
     # An `@inbounds` block of the helper does not reach into the helpers it
-    # calls.
-    checked = inbounds && !isempty(ctx.stmts)
+    # calls, whose value may itself be a read (`pick(rows, k) = rows[k]`, or a view).
+    result = d[1]
+    read = inbounds && _body_calls_helper(value) && _body_reads_entry(result, env, ctx)
+    checked = inbounds && (read || !isempty(ctx.stmts))
     checked && push!(out, Expr(:inbounds, false))
     append!(out, ctx.stmts)
+    if read
+        result = gensym(:checked)
+        push!(out, Expr(:(=), result, d[1]))
+    end
     checked && push!(out, Expr(:inbounds, :pop))
-    Some(d[1])
+    Some(result)
+end
+
+# Whether an expression may read an array at an index, whose check an `@inbounds`
+# around it would switch off: an index, or a call with an array other than those that
+# read the whole of it or only its size.
+const _BODY_WHOLE_READS = Any[sum, prod, maximum, minimum, any, all, length, size, axes,
+    eachindex, isempty, ndims, eltype, typeof, tuple, getfield, getproperty]
+function _body_reads_entry(ex, env, ctx)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    ex.head === :ref && return true
+    if ex.head === :call
+        callee = _body_callee(first(ex.args), env, ctx)
+        callee !== nothing && _identical_in(something(callee), _BODY_WHOLE_READS) ||
+            all(a -> _update_bits_type(_update_expr_type(a, env)), @view ex.args[2:end]) || return true
+    end
+    any(a -> _body_reads_entry(a, env, ctx), ex.args)
+end
+
+# The modules whose functions neither keep nor write an array they are passed, except
+# those named with `!`.
+_body_known_module(f) = Base.moduleroot(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) in
+    (Base, Core, @__MODULE__, LinearAlgebra, LogExpFunctions)
+
+# Whether an expression calls a function that may be a helper, whose body is then
+# part of its translation.
+function _body_calls_helper(value::_BodyValue, ex = value.node)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    if ex.head === :call
+        callee = _update_callee(value.lowering.ctx.mod, first(ex.args), value.scope)
+        callee !== nothing && _body_known_module(first(callee)) || return true
+    end
+    any(a -> _body_calls_helper(value, a), ex.args)
 end
 
 # --- the rule ----------------------------------------------------------------
@@ -372,24 +524,50 @@ end
 # Decompose a helper's body, or the `begin … end` block of a `@kernel`
 # statement: `statements`, then the value `result`. `statics` holds the values
 # of a helper's static parameters. `nothing`, with no step left behind, when
-# the body is outside the grammar or no array it makes can be reused.
+# the body is outside the grammar or no array it makes can be reused. Without a
+# helper `f`, the body's own type counts.
 Base.@nospecializeinfer function _decompose_body!(
         ctx::_FusedDecomposition, statements, result, @nospecialize(f), types,
         @nospecialize(statics))
-    S = _static_type(f, types...)
+    S = f === nothing ? nothing : _static_type(f, types...)
+    f === nothing || S isa Type && isconcretetype(S) || return nothing
+    translated = _body_code(ctx, statements, result, statics)
+    translated === nothing && return nothing
+    code, env, value, guards = translated
+    f === nothing && (S = env[value])
     S isa Type && isconcretetype(S) || return nothing
     nested = ctx.guards !== nothing
-    guards = nested ? copy(ctx.guards) : Tuple{Any,Any}[]
+    marks = (length(ctx.ops), length(ctx.caches))
+    out = Any[]
+    emitted = all(st -> _body_emit!(out, st, env, false), code)
+    if emitted && !nested
+        value = _body_buffers!(out, ctx, marks[1], env, value, S, guards)
+    end
+    if !emitted || value === nothing
+        resize!(ctx.ops, marks[1])
+        resize!(ctx.caches, marks[2])
+        return nothing
+    end
+    append!(ctx.stmts, out)
+    (value, S)
+end
+
+# A body's translation, the types of its names and the name of its result, or
+# `nothing` for a body outside the grammar.
+Base.@nospecializeinfer function _body_code(
+        ctx::_FusedDecomposition, statements, result, @nospecialize(statics))
+    guards = ctx.guards !== nothing ? copy(ctx.guards) : Tuple{Any,Any}[]
     scope, env = Dict{Symbol,Any}(), Dict{Symbol,Any}()
     for (name, value) in pairs(statics)
         scope[name] = value isa Type || isbits(value) && !(value isa Nothing) ? value : nothing
     end
     for (name, operand) in ctx.argmap
         T = get(ctx.argtypes, name, Any)
-        _update_readable_type(T) || _comprehension_operand(T) || return nothing
+        _update_readable_type(T) || _comprehension_operand(T) || _kept_type(T) || _kept_list(T) ||
+            return nothing
         scope[name] = operand
         operand isa Symbol && (env[operand] = T)
-        _body_guard(T) && !any(g -> first(g) === operand, guards) && push!(guards, (operand, T))
+        !isbitstype(T) && !any(g -> first(g) === operand, guards) && push!(guards, (operand, T))
     end
     b = _BodyLowering(ctx, guards)
     body = Expr(:block, statements..., result)
@@ -400,55 +578,31 @@ Base.@nospecializeinfer function _decompose_body!(
         push!(code, Expr(:(=), gensym(name), scope[name]))
         scope[name] = last(code).args[1]
     end
-    scope = _body_inner_scope(scope, body)
-    bound = Set{Symbol}(keys(ctx.argmap))
-    for st in statements
-        name = Meta.isexpr(st, :(=), 2) ? st.args[1] : nothing
-        if name isa Symbol && name in bound
-            # `x = copy(x)` between loops: from here on `x` is another value, so
-            # it gets a name of its own, and a store into the copy is not taken
-            # for a store into what `x` was before.
-            renamed = gensym(name)
-            _body_assign!(code, b, renamed, st.args[2], scope) || return nothing
-            scope = copy(scope)
-            scope[name] = renamed
-        else
-            _body_statement!(code, b, st, scope) || return nothing
-        end
-        _body_assigned_anywhere!(bound, st)
-    end
+    # Julia refuses `local x` for an argument `x`.
+    any(name -> haskey(ctx.argmap, name), _body_declared!(Set{Symbol}(), body)) && return nothing
+    formals = Set{Symbol}(keys(ctx.argmap))
+    scope, own = _body_inner_scope(scope, body)
+    scope = _body_statements!(code, b, statements, scope, union!(own, formals), formals)
+    scope === nothing && return nothing
     value = gensym(:result)
     _body_assign!(code, b, value, result, scope) || return nothing
-    _update_types_settled!(env, code) || return nothing
-    marks = (length(ctx.ops), length(ctx.caches))
-    out = Any[]
-    if !all(st -> _body_emit!(out, st, env, false), code) ||
-       !nested && !_body_buffers!(out, ctx, marks[1], env, value)
-        resize!(ctx.ops, marks[1])
-        resize!(ctx.caches, marks[2])
-        return nothing
-    end
-    append!(ctx.stmts, out)
-    (value, S)
+    _update_types_settled!(env, code) ? (code, env, value, guards) : nothing
 end
 
-# Whether an input of type `T` can be, or hold, an earlier result. An array the
-# body makes with `zeros`, `ones` or `copy` is checked against those only: a
-# number holds no storage, and an array of integers is none of the arrays of
-# `Float64` a buffer is reused as. (`copy` of another element type passes the
-# copied array itself, as an update does.)
-_body_guard(T) = !isbitstype(T) &&
-    !(T <: Array && isbitstype(eltype(T)) && eltype(T) <: Integer)
+# The inputs an array of type `T` is checked against, which the body makes with
+# `zeros`, `ones` or `copy`: those that can be, or hold, an earlier result of
+# that type.
+_body_guards(guards, T) = filter(g -> _body_may_share(g[2], T), guards)
 
 # --- which steps keep a buffer -----------------------------------------------
 
 # Give every step of the emitted body `out` that cannot reuse its buffer a
 # fresh array instead (see the top of this file). Runs once, over the
-# outermost body with every nested helper in place. `false` when no step keeps
-# a buffer, or when the body writes into an input.
+# outermost body with every nested helper in place. The name of the result, or
+# `nothing` when no step keeps a buffer, or when the body writes into an input.
 function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int, operands,
-                        result::Symbol)
-    length(ctx.ops) > before || return false
+                        result::Symbol, S, guards)
+    length(ctx.ops) > before || return nothing
     emitted = Expr(:block, out...)
     steps = ctx.offset + length(ctx.ops)
     # The same code with each step's index and type in place of its call.
@@ -456,36 +610,95 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
         slot = ctx.caches[j-ctx.offset]
         Expr(:body_step, j, _nonalloc_slot_value(eltype(slot)), call.args[4:end]...)
     end
+    code = _body_name_ranges!(code)
     env = Dict{Symbol,Any}(name => T for (name, T) in operands)
-    _update_types_settled!(env, Any[code]) || return false
-    origins = Dict{Symbol,Set{Int}}()
+    _update_types_settled!(env, Any[code]) || return nothing
+    reads = _BodyLiveness()
+    _body_live!(Set{Symbol}(), reads, code)
+    flow = _BodyFlow(ctx, env, reads.after)
+    held = _BodyHeld()
     for name in _body_assigned_anywhere!(Set{Symbol}(), code)
-        origins[name] = Set{Int}()
+        held[name] = _BODY_NOTHING
+        flow.origins[name] = Set{Int}()
     end
-    while _body_origins!(origins, code, env)
+    held = _body_flow!(held, flow, code)
+    flow.stores_input[] && return nothing
+    _body_entries_kept(code, flow.origins, env, ctx) || return nothing
+    returned, fresh = held[result], flow.fresh
+    unsafe = filter(j -> j in returned && !(j in fresh), flow.reads_input)
+    if !isdisjoint(unsafe, flow.looped)
+        # The loop would make this array anew in every pass. It keeps the buffer if
+        # the body returns a copy.
+        copied = _body_copied_result!(out, ctx, result, S, guards)
+        copied === nothing ||
+            return _body_buffers!(out, ctx, before, operands, copied, S, guards)
     end
-    fresh = Set{Int}()
-    _body_kept!(fresh, code, origins, env, ctx) || return false
-    reads = _BodyReads(Dict{Int,Set{Symbol}}(), Dict{Int,Set{Symbol}}())
-    _body_live!(Set{Symbol}(), reads, code, false)
-    for (j, names) in reads.repeated
-        any(name -> j in get(origins, name, ()), names) && push!(fresh, j)
-    end
-    _body_unguarded!(fresh, code, reads, origins, origins[result], env, ctx)
+    union!(fresh, unsafe)
     delete!(fresh, _BODY_INPUT)
-    length(fresh) < length(ctx.ops) - before || return false
+    length(fresh) < length(ctx.ops) - before || return nothing
     _nonalloc_map_steps!(emitted, steps) do j, call
         operands = call.args[4:end]
         if j in fresh
             ctx.caches[j-ctx.offset] = nothing
             return _plain_call(j, operands...)
         end
-        # No input can be an array the helper never returned.
-        j in origins[result] ||
-            resize!(call.args, 3 + _body_step_operands(ctx.ops[j-ctx.offset], operands))
+        if !(j in returned)
+            # No input can be an array the helper never returned.
+            op, T = ctx.ops[j-ctx.offset], _nonalloc_slot_value(eltype(ctx.caches[j-ctx.offset]))
+            resize!(call.args, 3 + _body_step_operands(op, operands))
+            j in flow.looped && !(j in flow.reshaped) && _resized_step(op, T) &&
+                (ctx.ops[j-ctx.offset] = _ResizedStep(op))
+        end
         call
     end
-    true
+    result
+end
+
+# Give what each `for` loop runs over a name. The loop reads it in every pass,
+# whatever the names in its expression hold by then.
+_body_name_ranges!(ex) = ex
+function _body_name_ranges!(ex::Expr)
+    for (i, a) in pairs(ex.args)
+        a isa Expr && (ex.args[i] = _body_name_ranges!(a))
+    end
+    ex.head === :for || return ex
+    index, range = ex.args[1].args
+    name = gensym(:range)
+    Expr(:block, Expr(:(=), name, range), Expr(:for, Expr(:(=), index, name), ex.args[2]))
+end
+
+# Copy the result, an array or a tuple of arrays and numbers, at the end of the
+# body `out`. Its name, or `nothing` for another result. The step of the copy
+# checks its buffer against the inputs (`guards`), as every `copy` in a body does.
+function _body_copied_result!(out::Vector{Any}, ctx::_FusedDecomposition, result::Symbol, S, guards)
+    own = _FusedDecomposition(ctx.mod, Dict{Symbol,Any}(), Dict{Symbol,Any}(), Any[], ctx.ops,
+                              ctx.caches, ctx.offset, ctx.cache_apply, guards, ctx.active)
+    marks = (length(ctx.ops), length(ctx.caches))
+    function copied(value, T)
+        _update_bits_type(T) && return value
+        d = _decompose_body_array(own, Base.copy, Any[value], Any[T], T)
+        d === nothing ? nothing : first(d)
+    end
+    S isa DataType && S <: Union{Array,Tuple} || return nothing
+    if S <: Array
+        name = copied(result, S)
+    else
+        values = Any[]
+        for (i, T) in pairs(fieldtypes(S))
+            field = gensym(:field)
+            push!(own.stmts, Expr(:(=), field, Expr(:call, GlobalRef(Core, :getfield), result, i)))
+            push!(values, copied(field, T))
+        end
+        name = any(isnothing, values) ? nothing : gensym(:result)
+        push!(own.stmts, Expr(:(=), name, Expr(:tuple, values...)))
+    end
+    if name === nothing
+        resize!(ctx.ops, marks[1])
+        resize!(ctx.caches, marks[2])
+        return nothing
+    end
+    append!(out, own.stmts)
+    name
 end
 # How many of a step's operands make its array; the rest are only checked for
 # sharing memory with it.
@@ -493,43 +706,14 @@ _body_step_operands(::_FillForUpdate{F,N}, operands) where {F,N} = N
 _body_step_operands(::_CopyForUpdate, operands) = 1
 _body_step_operands(op, operands) = length(operands)
 
-
-# Collect in `fresh` the steps without guards that could write over an array the
-# body still reads: an input that may be the step's previous array, which only
-# an array in `returned` can be, or, in a loop, that array itself. A broadcast
-# (`_MaterializeStep`) and a comprehension (`_CollectStep`) may have such an
-# operand, since they give the right values or a new array then, so for them
-# only later reads count. Another operation, such as `v = A * v`, reads its
-# operands while it writes.
-function _body_unguarded!(fresh::Set{Int}, ex, reads, origins, returned::Set{Int}, env,
-                          ctx::_FusedDecomposition)
-    ex isa Expr || return fresh
-    if ex.head === :body_step
-        j, T = ex.args[1]::Int, ex.args[2]
-        op = ctx.ops[j-ctx.offset]
-        may_be_input(name) = j in returned &&
-            _BODY_INPUT in get(origins, name, (_BODY_INPUT,)) &&
-            _body_may_share(get(env, name, Any), T)
-        if !(op isa Union{_FillForUpdate,_CopyForUpdate})
-            operands = op isa Union{_MaterializeStep,_CollectStep} ? Set{Symbol}() :
-                _symbol_refs!(Set{Symbol}(), Expr(:tuple, ex.args[3:end]...))
-            own(name) = haskey(reads.repeated, j) && j in get(origins, name, ())
-            (any(may_be_input, reads.after[j]) ||
-             any(name -> may_be_input(name) || own(name), operands)) && push!(fresh, j)
-        end
-    end
-    foreach(a -> _body_unguarded!(fresh, a, reads, origins, returned, env, ctx), ex.args)
-    fresh
-end
-
 # Whether a value of type `S` can be, or hold, an array of type `T`.
 _body_may_share(S, T) = !(S isa Type) || !isbitstype(S) && !(S <: Type) &&
     !(S <: Array && isbitstype(eltype(S)) && T <: Array && isbitstype(eltype(T)) &&
       eltype(S) !== eltype(T))
 
 # The storage a value may be, or share memory with: the steps whose buffers
-# those are, and `_BODY_INPUT` for storage the body did not make. The rule reads
-# every assignment without regard to order.
+# those are, and `_BODY_INPUT` for storage the body did not make. `origins` says
+# it of each name.
 const _BODY_INPUT = 0
 function _body_reached(ex, origins::Dict{Symbol,Set{Int}}, env)
     reached = Set{Int}()
@@ -561,41 +745,201 @@ function _body_reached!(reached::Set{Int}, ex, origins, env)
     reached
 end
 
-# One pass over the assignments, a loop's variable included, which may be an
-# array of the array of arrays it iterates. Whether any name gained an origin.
-function _body_origins!(origins::Dict{Symbol,Set{Int}}, ex, env)
-    ex isa Expr || return false
+# The storage each name holds at one point of the body, for the names the body
+# assigns. The sets are shared between points and never changed. A name without a
+# value holds nothing, and at a point no run reaches every name does.
+const _BodyHeld = Dict{Symbol,Set{Int}}
+const _BODY_NOTHING = Set{Int}()
+
+# What the walk of `_body_flow!` finds, given the names read `after` each step
+# (`_BodyLiveness`). Mutable, so that a call of the walk copies no fields.
+mutable struct _BodyFlow
+    ctx::_FusedDecomposition
+    env::Dict{Symbol,Any}
+    after::Dict{Int,Set{Symbol}}
+    # Steps that cannot reuse their buffer, and steps that could write over an
+    # input, which only an array the body returns can be.
+    fresh::Set{Int}
+    reads_input::Set{Int}
+    # Steps in a loop, and steps whose memory a `reshape` shares.
+    looped::Set{Int}
+    reshaped::Set{Int}
+    # Whether the body stores into storage it did not make.
+    stores_input::Base.RefValue{Bool}
+    # What each name holds at any point.
+    origins::Dict{Symbol,Set{Int}}
+    # For each loop around the code walked, outermost first, what the names hold
+    # at its `break`s and at its `continue`s.
+    exits::Vector{NTuple{2,_BodyHeld}}
+    # For each loop body walked, what the names held before the loop, at the start
+    # of a pass and after the loop (as in `_BodyLiveness`).
+    loops::IdDict{Expr,NTuple{3,_BodyHeld}}
+    # For each call walked, whether it may keep an array and whether it reshapes.
+    calls::IdDict{Expr,NTuple{2,Bool}}
+    # For each step, the names it reads and the set of its own array alone.
+    operands::Dict{Int,Set{Symbol}}
+    own::Dict{Int,Set{Int}}
+end
+_BodyFlow(ctx, env, after) =
+    _BodyFlow(ctx, env, after, Set{Int}(), Set{Int}(), Set{Int}(), Set{Int}(), Ref(false),
+              Dict{Symbol,Set{Int}}(), NTuple{2,_BodyHeld}[], IdDict{Expr,NTuple{3,_BodyHeld}}(),
+              IdDict{Expr,NTuple{2,Bool}}(), Dict{Int,Set{Symbol}}(), Dict{Int,Set{Int}}())
+
+# Let `held` also cover what `other` holds. Whether it gained anything.
+function _body_join!(held::_BodyHeld, other::_BodyHeld)
     changed = false
-    name = ex.head === :(=) ? ex.args[1] : nothing
-    if name isa Symbol
-        held = origins[name]
-        before = length(held)
-        _update_bits_type(get(env, name, Any)) ||
-            union!(held, _body_reached(ex.args[2], origins, env))
-        changed = length(held) > before
-    end
-    for a in ex.args
-        changed |= _body_origins!(origins, a, env)
+    for (name, steps) in other
+        known = get(held, name, _BODY_NOTHING)
+        (known === steps || issubset(steps, known)) && continue
+        held[name] = isempty(known) ? steps : union!(copy(known), steps)
+        changed = true
     end
     changed
 end
 
-# Collect in `kept` the steps whose arrays a call may keep. `false` when the
-# body stores into storage it did not make.
-function _body_kept!(kept::Set{Int}, ex, origins, env, ctx::_FusedDecomposition)
-    ex isa Expr || return true
-    if ex.head in _BODY_STORES && Meta.isexpr(ex.args[1], :ref)
-        _BODY_INPUT in _body_reached(ex.args[1].args[1], origins, env) && return false
-    elseif ex.head === :call
-        args = ex.args[2:end]
-        reached = Set{Int}()
-        foreach(a -> _body_reached!(reached, a, origins, env), args)
-        any(!=(_BODY_INPUT), reached) &&
-            _body_call_keeps(_body_callee(ex.args[1], env, ctx),
-                             Any[_update_expr_type(a, env) for a in args]) &&
-            union!(kept, reached)
+# What a name holds that is assigned `ex`, a set nobody changes.
+function _body_assigned_steps(held::_BodyHeld, flow::_BodyFlow, name::Symbol, ex)
+    _update_bits_type(get(flow.env, name, Any)) && return _BODY_NOTHING
+    if ex isa Symbol
+        haskey(held, ex) && !_update_bits_type(get(flow.env, ex, Any)) && return held[ex]
+    elseif Meta.isexpr(ex, :body_step) && _nonalloc_holds_no_references(ex.args[2])
+        j = ex.args[1]::Int
+        return get!(() -> Set{Int}(j), flow.own, j)
     end
-    all(a -> _body_kept!(kept, a, origins, env, ctx), ex.args)
+    _body_reached(ex, held, flow.env)
+end
+
+# Follow `ex` in evaluation order from a point where the names hold `held`, and
+# give what they hold after it. An assignment replaces what a name held, so a
+# name that is assigned again no longer keeps the first array from its next use.
+function _body_flow!(held::_BodyHeld, flow::_BodyFlow, ex)
+    ex isa Expr || return held
+    head = ex.head
+    if head === :(=) && ex.args[1] isa Symbol
+        name = ex.args[1]::Symbol
+        held = _body_flow!(held, flow, ex.args[2])
+        held[name] = steps = _body_assigned_steps(held, flow, name, ex.args[2])
+        union!(flow.origins[name], steps)
+    elseif head === :if || head === :elseif || head === :&& || head === :||
+        before = _body_flow!(held, flow, ex.args[1])
+        held = _body_flow!(copy(before), flow, ex.args[2])
+        _body_join!(held, length(ex.args) == 3 ? _body_flow!(before, flow, ex.args[3]) : before)
+    elseif head === :for
+        index, range = ex.args[1].args[1]::Symbol, ex.args[1].args[2]
+        held = _body_flow!(held, flow, range)
+        # A loop over arrays has one of them as its variable.
+        entry = _update_bits_type(get(flow.env, index, Any)) ? _BODY_NOTHING :
+            _body_reached(range, held, flow.env)
+        union!(flow.origins[index], entry)
+        held = _body_flow_loop!(held, flow, nothing, index => entry, ex.args[2])
+    elseif head === :while
+        held = _body_flow_loop!(held, flow, ex.args[1], nothing, ex.args[2])
+    elseif head === :break || head === :continue
+        broken, continued = last(flow.exits)
+        _body_join!(head === :break ? broken : continued, held)
+        for name in collect(keys(held))
+            held[name] = _BODY_NOTHING
+        end
+    elseif !(head in (:inbounds, :meta, :line, :boundscheck, :quote, :inert))
+        for a in ex.args
+            held = _body_flow!(held, flow, a)
+        end
+        if head === :body_step
+            _body_step_reads!(flow, held, ex)
+        elseif head in _BODY_STORES
+            _body_flow_store!(held, flow, ex)
+        elseif head === :call
+            _body_call_keeps!(flow, held, ex)
+        end
+    end
+    held
+end
+
+# A loop, walked until its first iteration and every later one have been seen.
+function _body_flow_loop!(held::_BodyHeld, flow::_BodyFlow, condition, variable, body::Expr)
+    before = copy(held)
+    known = get(flow.loops, body, nothing)
+    if known !== nothing
+        known[1] == before && return copy(known[3])
+        _body_join!(held, known[2])
+    end
+    while true
+        start = copy(held)
+        held = _body_flow!(held, flow, condition)
+        done = copy(held)
+        variable === nothing || (held[first(variable)::Symbol] = last(variable))
+        push!(flow.exits, (_BodyHeld(), _BodyHeld()))
+        held = _body_flow!(held, flow, body)
+        broken, continued = pop!(flow.exits)
+        _body_join!(continued, held)
+        if !_body_join!(start, continued)
+            _body_join!(done, broken)
+            flow.loops[body] = (before, start, copy(done))
+            return done
+        end
+        held = start
+    end
+end
+
+# `x[i] = v` stores into the arrays `x` may be. `x += v` and `a, b = v` give names
+# values that may share memory with `v`.
+function _body_flow_store!(held::_BodyHeld, flow::_BodyFlow, ex::Expr)
+    lhs, rhs = ex.args
+    if Meta.isexpr(lhs, :ref)
+        _BODY_INPUT in _body_reached(lhs.args[1], held, flow.env) && (flow.stores_input[] = true)
+        return
+    end
+    steps = _body_reached(rhs, held, flow.env)
+    for name in _lhs_names!(Set{Symbol}(), lhs)
+        _update_bits_type(get(flow.env, name, Any)) && continue
+        held[name] = union(get(held, name, _BODY_NOTHING), steps)
+        union!(get!(Set{Int}, flow.origins, name), steps)
+    end
+end
+
+# Whether step `j` can write its buffer where it stands. It cannot in a loop while
+# a name that is read later holds the array of an earlier iteration. A step
+# without guards could also write over an array it reads itself, that array or an
+# input that is its array of the last call. A broadcast (`_MaterializeStep`) and
+# a comprehension (`_CollectStep`) may have such an operand, since they give the
+# right values or a new array then, so for them only later reads count. Another
+# operation, such as `v = A * v`, reads its operands while it writes.
+function _body_step_reads!(flow::_BodyFlow, held::_BodyHeld, ex::Expr)
+    j, T = ex.args[1]::Int, ex.args[2]
+    op, after = flow.ctx.ops[j-flow.ctx.offset], flow.after[j]
+    holds(name) = j in get(held, name, ())
+    isempty(flow.exits) || push!(flow.looped, j)
+    j in flow.fresh && return
+    _any_of(holds, after) && push!(flow.fresh, j)
+    op isa Union{_FillForUpdate,_CopyForUpdate,_CollectEntriesStep} && return
+    operands = get!(flow.operands, j) do
+        op isa Union{_MaterializeStep,_CollectStep} ? Set{Symbol}() :
+            _symbol_refs!(Set{Symbol}(), Expr(:tuple, ex.args[3:end]...))
+    end
+    _any_of(holds, operands) && push!(flow.fresh, j)
+    may_be_input(name) = _BODY_INPUT in get(held, name, (_BODY_INPUT,)) &&
+        _body_may_share(get(flow.env, name, Any), T)
+    (_any_of(may_be_input, after) || _any_of(may_be_input, operands)) && push!(flow.reads_input, j)
+    nothing
+end
+
+# A call that may keep an array it is passed (`_body_call_keeps`) needs fresh ones.
+function _body_call_keeps!(flow::_BodyFlow, held::_BodyHeld, ex::Expr)
+    args = @view ex.args[2:end]
+    keeps, reshapes = get!(flow.calls, ex) do
+        callee = _body_callee(ex.args[1], flow.env, flow.ctx)
+        types = Any[_update_expr_type(a, flow.env) for a in args]
+        # A call of numbers alone has no array to keep.
+        any(T -> !_update_bits_type(T), types) || return (false, false)
+        _body_call_keeps(callee, types),
+        callee !== nothing && something(callee) in (reshape, vec, dropdims, permutedims)
+    end
+    keeps || reshapes || return
+    reached = Set{Int}()
+    foreach(a -> _body_reached!(reached, a, held, flow.env), args)
+    keeps && union!(flow.fresh, reached)
+    reshapes && union!(flow.reshaped, reached)
+    nothing
 end
 
 # The function a call of the emitted code calls, as `Some`, or `nothing`.
@@ -631,85 +975,153 @@ function _body_call_keeps(callee, types)
             types[2:end]) && return false
         return true
     end
-    root = Base.moduleroot(f isa Union{Function,Type} ? _parentmodule(f) : parentmodule(typeof(f)))
-    if any(==(root), (Base, Core, @__MODULE__, LinearAlgebra, LogExpFunctions))
-        mutating = f isa Function && endswith(String(_nameof(f)), "!")
-        return mutating && !all(_nonalloc_holds_no_references, types)
-    end
-    all(T -> T isa Type, types) || return true
-    effects = try
-        Base.infer_effects(f, Tuple{types...})
-    catch
-        return true
-    end
+    _body_known_module(f) && return _body_mutating(f) && !all(_nonalloc_holds_no_references, types)
+    effects = _body_effects(f, types)
+    effects === nothing && return true
     !(Core.Compiler.is_effect_free(effects) ||
       Core.Compiler.is_inaccessiblemem_or_argmemonly(effects) &&
       all(_nonalloc_holds_no_references, types))
 end
 
-# What `_body_live!` finds for each step.
-struct _BodyReads
-    after::Dict{Int,Set{Symbol}}
-    repeated::Dict{Int,Set{Symbol}}
+_body_mutating(f) = f isa Function && endswith(String(_nameof(f)), "!")
+function _body_effects(f, types)
+    all(T -> T isa Type, types) || return nothing
+    try
+        Base.infer_effects(f, Tuple{types...})
+    catch
+        nothing
+    end
 end
+
+# What `_body_live!` finds for each step.
+struct _BodyLiveness
+    after::Dict{Int,Set{Symbol}}
+    # For each loop around the code walked, outermost first, the names read
+    # after its `break` and after its `continue`.
+    exits::Vector{NTuple{2,Set{Symbol}}}
+    # For each loop walked, the names read after it, and those read from the start
+    # of a pass on. A loop in a loop is walked again with more names, and starts
+    # from what it had, so that the cost does not double with each level.
+    loops::IdDict{Expr,NTuple{2,Set{Symbol}}}
+end
+_BodyLiveness() = _BodyLiveness(Dict{Int,Set{Symbol}}(), NTuple{2,Set{Symbol}}[],
+                                IdDict{Expr,NTuple{2,Set{Symbol}}}())
 
 # Which names are read after `ex`, given those read later (`live`), walked
 # backwards in evaluation order: afterwards `live` holds the names read from
 # `ex` on. `reads.after[j]` collects the names read after step `j` has written
-# its buffer, and `reads.repeated[j]` the same for a step inside a loop, which
-# has written it before.
-function _body_live!(live::Set{Symbol}, reads::_BodyReads, ex, looped::Bool)
+# its buffer.
+function _body_live!(live::Set{Symbol}, reads::_BodyLiveness, ex)
     ex isa Symbol && return push!(live, ex)
     ex isa Expr || return live
     if ex.head === :block
-        foreach(a -> _body_live!(live, reads, a, looped), Iterators.reverse(ex.args))
+        foreach(a -> _body_live!(live, reads, a), Iterators.reverse(ex.args))
     elseif ex.head === :(=) && ex.args[1] isa Symbol
         delete!(live, ex.args[1]::Symbol)
-        _body_live!(live, reads, ex.args[2], looped)
+        _body_live!(live, reads, ex.args[2])
     elseif ex.head === :local
-        foreach(a -> a isa Symbol ? delete!(live, a) : _body_live!(live, reads, a, looped),
+        foreach(a -> a isa Symbol ? delete!(live, a) : _body_live!(live, reads, a),
                 Iterators.reverse(ex.args))
     elseif ex.head === :if || ex.head === :elseif || ex.head === :&& || ex.head === :||
         after = copy(live)
         length(ex.args) == 3 && empty!(live)
         for arm in ex.args[2:end]
-            union!(live, _body_live!(copy(after), reads, arm, looped))
+            union!(live, _body_live!(copy(after), reads, arm))
         end
-        _body_live!(live, reads, ex.args[1], looped)
+        _body_live!(live, reads, ex.args[1])
     elseif ex.head === :for || ex.head === :while
         head = ex.args[1]
         after = copy(live)
-        ex.head === :while && _body_live!(live, reads, head, true)
+        known = get(reads.loops, ex, nothing)
+        if known !== nothing
+            union!(live, known[2])
+            known[1] == after && return live
+        end
+        # Every pass reads what the loop runs over (`_body_name_ranges!`).
+        _body_live!(live, reads, ex.head === :for ? head.args[2] : head)
         while true
-            start = _body_live!(copy(live), reads, ex.args[2], true)
+            push!(reads.exits, (after, copy(live)))
+            start = _body_live!(copy(live), reads, ex.args[2])
+            pop!(reads.exits)
             if ex.head === :for
                 delete!(start, head.args[1]::Symbol)
             else
                 union!(start, after)
-                _body_live!(start, reads, head, true)
+                _body_live!(start, reads, head)
             end
             issubset(start, live) && break
             union!(live, start)
         end
-        ex.head === :for && _body_live!(live, reads, head.args[2], looped)
+        reads.loops[ex] = (after, copy(live))
+    elseif ex.head === :break || ex.head === :continue
+        # Nothing after it in the block runs.
+        broken, continued = last(reads.exits)
+        empty!(live)
+        union!(live, ex.head === :break ? broken : continued)
     elseif ex.head === :body_step
         j = ex.args[1]::Int
         union!(get!(Set{Symbol}, reads.after, j), live)
-        looped && union!(get!(Set{Symbol}, reads.repeated, j), live)
-        _body_live_operands!(live, reads, ex.args[3:end], looped)
+        _body_live_operands!(live, reads, ex.args[3:end])
     elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck, :quote, :inert))
-        _body_live_operands!(live, reads, ex.args, looped)
+        _body_live_operands!(live, reads, ex.args)
     end
     live
 end
 
 # Operands are all evaluated before they are used, so an array read by one is
 # still in use while a step in another runs.
-function _body_live_operands!(live::Set{Symbol}, reads::_BodyReads, operands, looped::Bool)
+function _body_live_operands!(live::Set{Symbol}, reads::_BodyLiveness, operands)
     foreach(a -> _symbol_refs!(live, a), operands)
-    foreach(a -> _body_live!(live, reads, a, looped), Iterators.reverse(operands))
+    foreach(a -> _body_live!(live, reads, a), Iterators.reverse(operands))
     foreach(a -> _symbol_refs!(live, a), operands)
     live
+end
+
+# --- arrays of another length in every pass ------------------------------------
+
+# A loop over rows of different lengths makes arrays of other lengths in every
+# pass. A step there changes the length of its buffer, which keeps the memory of
+# the longest one, where a step elsewhere takes a new array. Only a vector the body
+# does not return has such a step: nobody outside the body has it, and only the
+# step itself may read what it held, which it checks before it changes the length.
+# A vector the body reshapes has none (`_BodyFlow`). Differentiated programs run the
+# step itself (`_unresized`).
+struct _ResizedStep{O}
+    step::O
+end
+@inline (op::_ResizedStep)(args::Vararg{Any,N}) where {N} = _operands_call(op.step, args)
+_resized_step(op, T) = T isa DataType && T <: Vector && isbitstype(eltype(T)) &&
+    op isa Union{_MaterializeStep,_GatherStep,_MatMulStep,_CopyForUpdate,_FillForUpdate{<:Any,1},_CollectStep}
+
+# The length of the vector a step makes of these operands, or -1.
+@inline _step_length(step, args::Vararg{Any,N}) where {N} = -1
+@inline _step_length(::_MaterializeStep, bc::Base.Broadcast.Broadcasted) = length(Base.Broadcast.instantiate(bc))
+@inline function _step_length(::_GatherStep, x::AbstractArray, idx::Vararg{Any,N}) where {N}
+    checkbounds(x, idx...)
+    prod(map(length, Base.index_shape(to_indices(x, idx)...)))
+end
+@inline _step_length(::_MatMulStep, A::AbstractMatrix, x) = size(A, 1)
+@inline _step_length(::_CopyForUpdate, x, inputs::Vararg{Any,N}) where {N} = length(x)
+@inline _step_length(::Union{_FillForUpdate{<:Any,1},_CollectStep{<:Any,1}}, args::Vararg{Any,N}) where {N} =
+    only(_fill_update_dims(Val(1), args))
+
+# Julia 1.10 refuses for a vector that shares its memory with a `reshape` of it,
+# which a function the body calls may have made. The step then finds a buffer that
+# does not fit and makes a new one.
+@noinline function _resize_buffer!(buffer::Vector, n::Int)
+    try
+        resize!(buffer, n)
+    catch err
+        err isa Union{ErrorException,ArgumentError} || rethrow()
+    end
+    nothing
+end
+
+_unresized(op) = op
+_unresized(op::_ResizedStep) = op.step
+@generated function _unresized(ops::Tuple)
+    any(T -> T <: _ResizedStep, fieldtypes(ops)) || return :ops
+    Expr(:tuple, (:(_unresized(getfield(ops, $i))) for i in 1:fieldcount(ops))...)
 end
 
 # --- arrays a body makes -----------------------------------------------------
@@ -724,15 +1136,18 @@ function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
        which(copy, Tuple{T}) === which(copy, Tuple{Array})
         op, dims = _CopyForUpdate(), args
     elseif f === Base.zeros || f === Base.ones
-        !isempty(types) && first(types) === Type{Float64} && ((args, types) = (args[2:end], types[2:end]))
-        !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
-            T === Array{Float64,length(types)} || return nothing
-        op, dims = _FillForUpdate(f, Val(length(types))), args
+        sizes = _fill_sizes(args, types, T)
+        sizes === nothing && return nothing
+        filltypes = types
+        dims, types = sizes
+        op = _FillForUpdate(f, Val(length(types)), eltype(T))
     else
         return nothing
     end
-    operands = Any[dims..., (g[1] for g in ctx.guards)...]
+    guards = _body_guards(ctx.guards, T)
+    operands = Any[dims..., (g[1] for g in guards)...]
     _nonalloc_destination(ctx.cache_apply, op, T,
-                          (types..., (g[2] for g in ctx.guards)...)) || return nothing
+                          (types..., (g[2] for g in guards)...)) || return nothing
+    f === Base.copy || _fill_type!(ctx, args, filltypes, T)
     (_emit_step!(ctx, op, T, operands...), T)
 end

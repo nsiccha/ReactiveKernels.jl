@@ -291,6 +291,7 @@ cpp_data_split(spec::KernelSpec; data, have = _KERNEL_DEFAULT_BOUNDARY,
     _translate_in_latest_world(() -> _cpp_data_split(spec, data, have, want, types, keep), CppDataSplit)
 
 function _cpp_data_split(spec, data, have, want, types, keep)
+    spec = _sorted_partitions(spec)
     g = getfield(spec, :graph)
     haves = _kernel_selected_values(spec, have, getfield(spec, :have_names), :have)
     wants = _kernel_selected_values(spec, want, getfield(spec, :want_names), :want)

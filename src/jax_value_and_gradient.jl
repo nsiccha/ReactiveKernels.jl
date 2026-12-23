@@ -51,7 +51,7 @@ function _jax_derivative(ctx::_JaxContext, g::ADDerivativeKernel, owner, plan::P
     active = _ad_kernel_active_names(g)
     indices = Int[findfirst(==(name), names) for name in active]
     points = args[indices]
-    for (name, point) in zip(active, points)
+    for (name, point) in _zip(active, points)
         !point.static && _jax_float_tree(point.T) || _jax_error("the active argument `", name,
             "` is a `", point.T, "`; ", _ad_kernel_constructor(g), " differentiates a Float64 or ",
             "Float32 scalar or array, or a tuple of them", _jax_where(ctx))
@@ -180,7 +180,7 @@ function _jax_directions(ctx, g::ADDerivativeKernel, points, direction::_PyVal)
         _jax_error("the direction of an ad_value_and_pushforward_kernel with active = ", A,
                    " is a record with the fields ", join(A, ", "), "; got a `", S, "`", _jax_where(ctx))
     direction = _jax_bind!(ctx, :direction, direction)
-    map(zip(A, points)) do (name, point)
+    map(_zip(A, points)) do (name, point)
         field = _jax_property(ctx, direction, name)
         _jax_check_tangent(ctx, g, point, field, "direction")
         field
@@ -194,7 +194,7 @@ function _jax_derivative_call(ctx, g::ADDerivativeKernel{:pushforward}, owner, p
         _jax_check_want(ctx, g, v, _jax_float_tree(v.T), "a floating-point WANT")
         v.code
     end
-    tangents = [_PyVal(_jax_like_value(ctx, x.code, d), x.T) for (x, d) in zip(points, directions)]
+    tangents = [_PyVal(_jax_like_value(ctx, x.code, d), x.T) for (x, d) in _zip(points, directions)]
     _jax_bind_derivative!(ctx, g, "jax.jvp(" * name * ", " * _jax_tuple_code(points) * ", " *
                           _jax_tuple_code(tangents) * ")", _jax_shaped_like(v), _jax_shaped_like(v))
 end
@@ -295,7 +295,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
     for x in pre
         any(v -> canon_id(cg, v.id) in reach, x.inputs) || continue
         push!(targets, x)
-        foreach(o -> push!(reach, canon_id(cg, o.id)), x.outputs)
+        _each(o -> push!(reach, canon_id(cg, o.id)), x.outputs)
     end
     isempty(targets) && return nothing
     target_ids = Set{Int}(x.id for x in targets)
@@ -306,7 +306,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
         x.id in selected && continue
         any(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
         push!(selected, x.id)
-        foreach(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
+        _each(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
     end
     computed = Recipe[x for x in pre if x.id in selected]
     # The rest of the sub-kernel, without the recipes only the targets read.
@@ -316,7 +316,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
         x.id in target_ids && continue
         any(o -> canon_id(cg, o.id) in need, x.outputs) || continue
         push!(rest, x)
-        foreach(v -> push!(need, canon_id(cg, v.id)), x.inputs)
+        _each(v -> push!(need, canon_id(cg, v.id)), x.inputs)
     end
     reverse!(rest)
     # The targets' values the rest reads, in order of first use.

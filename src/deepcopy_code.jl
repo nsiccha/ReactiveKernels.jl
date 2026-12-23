@@ -51,6 +51,8 @@ for T in (Recipe, PreparedKernel, GraphReplicatedKernel, BorrowedBatchedKernel,
           _RebindBorrowed, _BuildRecipeSource, _PRIndexRun,
           _RebindPrepared, _CellEmitter, _ReactiveGetter, _ReactiveGetterInPlace,
           _ExactSource, _CppClosure)
-    @eval Base.deepcopy_internal(x::$T, stackdict::IdDict) =
+    # Not specialized on the object: each of these types has a concrete type
+    # for every kernel, and the copy only reads fields by number.
+    @eval Base.deepcopy_internal(@nospecialize(x::$T), stackdict::IdDict) =
         _deepcopy_code_fields(x, stackdict)
 end

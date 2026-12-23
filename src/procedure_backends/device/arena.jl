@@ -547,6 +547,10 @@ function _placed(@nospecialize(T), code, place)
     T <: Tuple ? Expr(:tuple, parts...) : Expr(:new, T, parts...)
 end
 
+# Up to so many names, `compact` is written out name by name, without a loop. For
+# more, that code would grow with the square of their number.
+const WRITTEN_OUT = 8
+
 """
     compact(arena, mark, values) -> values
 
@@ -569,15 +573,27 @@ two names of one array.
             push!(body, :($(at[k]) = $code.before), :($(n[k]) = length($code)), :($(to[k]) = $(at[k])))
         end
         push!(body, :(top = marks[$b]), :(from = top))
-        for _ in mine
-            push!(body, :(next = min($((:(ifelse($a >= from, $a, typemax(Int))) for a in at)...), typemax(Int))),
-                :(if next != typemax(Int)
-                    count = max($((:(ifelse($(at[k]) == next, $(n[k]), 0)) for k in eachindex(mine))...), 0)
-                    next == top || _move_down!(arena, $T, next, top, count)
-                    $((:($(to[k]) = ifelse($(at[k]) == next, top, $(to[k]))) for k in eachindex(mine))...)
-                    from = next + 1
-                    top += count
-                end))
+        # The array that comes next in the storage, for all the names that hold it.
+        # Two arguments at a time: `min` of more than 32 boxes them.
+        next = foldl((x, a) -> :(min($x, ifelse($a >= from, $a, typemax(Int)))), at; init = :(typemax(Int)))
+        count = foldl((x, k) -> :(max($x, ifelse($(at[k]) == next, $(n[k]), 0))), eachindex(mine); init = 0)
+        move = quote
+            count = $count
+            next == top || _move_down!(arena, $T, next, top, count)
+            $((:($(to[k]) = ifelse($(at[k]) == next, top, $(to[k]))) for k in eachindex(mine))...)
+            from = next + 1
+            top += count
+        end
+        if length(mine) <= WRITTEN_OUT
+            for _ in mine
+                push!(body, :(next = $next), :(next == typemax(Int) || $move))
+            end
+        else
+            push!(body, :(while true
+                next = $next
+                next == typemax(Int) && break
+                $move
+            end))
         end
         push!(body, :(_use!(arena, $T, top)))
     end

@@ -259,6 +259,23 @@ end
 @_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
                                     scale::Base.IEEEFloat) = y * scale
 
+# A dotted division by one number's exponential (`y ./ exp(x)`) takes the two
+# equal factors of `_rk_times_exp` once for all entries. Each entry multiplies
+# by them as it would by its own, so its value is the same, and no copy of the
+# broadcast is needed for an overflowed reciprocal. Built-in floats only: for
+# any other `x` the part is `nothing` and the helper runs as it does without it.
+@_record_source @inline _rk_half_scale(f, x) = nothing
+@_record_source @inline _rk_half_scale(::_RwExp, x::Base.IEEEFloat) = exp(-x / 2)
+@_record_source @inline _rk_div_by_half_of(y, f, x, half) = _rk_div_by_of(y, f, x)
+@_record_source @inline _rk_div_by_half_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
+                                         half::Base.IEEEFloat) = y * half * half
+@_record_source @inline _rk_unit_half_scale(c, f, x) = nothing
+@_record_source @inline _rk_unit_half_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+    exp(-convert(_rw_float(c, x), x) / 2)
+@_record_source @inline _rk_div_by_unit_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
+@_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::Base.IEEEFloat,
+                                              half::Base.IEEEFloat) = y * half * half / c
+
 # A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
 # only where it is finite (`ok`). The plate then runs in two copies
 # (`_rw_versioned_loop`): where `ok`, each cell multiplies by `scale`;
@@ -477,7 +494,8 @@ end
 const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p_neg_of, _rk_log_one_minus_of,
     _rk_one_minus_of, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_unit_of,
-    _rk_times_exp, _rk_div_by_scale, _rk_div_by_unit_inv, _rk_pow_of,
+    _rk_times_exp, _rk_div_by_scale, _rk_div_by_unit_inv, _rk_half_scale, _rk_div_by_half_of,
+    _rk_unit_half_scale, _rk_div_by_unit_half_of, _rk_pow_of,
     _rk_sqrt_of, _rk_log_sigmoid, _rk_log1m_sigmoid, _rk_at_exp1, _rk_at_exp_std1, _rk_at_exp,
     _rk_at_exp_std, _rk_gamma_increment)
 
@@ -1239,7 +1257,7 @@ function _rw_unit_exp(a, ctx, env, outer)
     c, y = unit_first ? (inner.args[1], inner.args[2]) : (inner.args[2], inner.args[1])
     hit = _rw_unary(y, ctx, env, outer, _rw_is_exp)
     hit !== nothing && _rw_movable(hit[2], def, ctx, env) || return nothing
-    (; c, f = _rw_ref(hit[1].f), x = hit[2], unit_first)
+    (; c, f = _rw_ref(hit[1].f), x = hit[2], unit_first, dotted = inner.broadcast || hit[1].broadcast)
 end
 
 # `inv(exp(x))`, `y / exp(x)`, `exp(x)^k`, `sqrt(exp(x))`.
@@ -1251,6 +1269,24 @@ function _rw_rule_inv(outer::_RwView, ctx, env)
     unit === nothing && return nothing
     _rw_emit(ctx, outer, :_rk_inv_of, unit.f, unit.x, unit.c, unit.unit_first)
 end
+# A dotted division by one number's exponential, with what its entries share as
+# one more operand of the broadcast, computed once. The operands are written in
+# that part again where that repeats no work; the value of any other exponent
+# (`exp(q[2])`, `exp(dot(a, b))`) goes to `_rw_shared`, which reads it twice.
+function _rw_shared_emit(ctx::_RwContext, env, outer::_RwView, helper::Symbol, part::Symbol, operands...)
+    x = last(operands)
+    _rw_site_operand(x) || _rw_movable_arithmetic(x, ctx, env) ||
+        return Expr(:call, GlobalRef(@__MODULE__, :_rw_shared), _rw_helper(helper), _rw_helper(part),
+                    _rw_fresh(ctx, outer.args[1]), operands...)
+    once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn),
+                Expr(:call, _rw_helper(part), map(a -> _rw_fresh(ctx, a), operands)...))
+    _rw_emit(ctx, outer, helper, outer.args[1], operands..., once)
+end
+@inline _rw_shared(helper, part, y, operands...) =
+    _native_broadcasted(helper, y, map(_rw_shared_operand, operands)..., _RwFn(part(operands...)))
+@inline _rw_shared_operand(x) = x
+@inline _rw_shared_operand(f::Function) = _RwFn(f)
+
 # `x`, or when it is `nothing` what `alternative()` gives.
 _rw_or(x, alternative) = x === nothing ? alternative() : x
 # `lazy` is the context around a lazy denominator's choice
@@ -1264,6 +1300,8 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
         unit = _rw_unit_exp(outer.args[2], ctx, env, outer)
         unit === nothing && return nothing
         (; c, f, x) = unit
+        ctx.parts && outer.broadcast && !unit.dotted && return _rw_shared_emit(
+            ctx, env, outer, :_rk_div_by_unit_half_of, :_rk_unit_half_scale, c, f, x)
         # The reciprocal before the nearest plate's cells, read by the cells
         # of that plate's copy where it is finite (`_rk_div_by_unit_scale`,
         # `_rw_loop_version`): in a lazy denominator's arm or a branch arm of
@@ -1282,6 +1320,8 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x, part)
     end
     f, x = _rw_ref(hit[1].f), hit[2]
+    ctx.parts && outer.broadcast && !hit[1].broadcast && return _rw_shared_emit(
+        ctx, env, outer, :_rk_div_by_half_of, :_rk_half_scale, f, x)
     # Before the nearest plate's cells, as for a unit-scaled reciprocal above.
     scale = outer.broadcast ? nothing :
         lazy === nothing ? (ctx.parts ?

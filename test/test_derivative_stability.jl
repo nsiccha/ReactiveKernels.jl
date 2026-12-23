@@ -163,6 +163,24 @@ end
     end
 end
 
+@testset "unstable: Julia's logging macros are exempt under each name of their file" begin
+    # GPUCompiler 2.33 gives Base's files their installed path in debug info,
+    # where earlier versions kept `./logging.jl`.
+    installed = joinpath(normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base"), "logging.jl")
+    finding(func, file) =
+        (; kind = :dynamic_dispatch, callee = "jl_invoke", in_function = "f", sweep = :forward,
+         frames = [Base.StackTraces.StackFrame(func, Symbol(file), 1)], in_loop = false,
+         throw_only = false, bytes = nothing, count = 1)
+    unstable(func, file) = length(ADDerivativeReport(nothing,
+        [(; func = Nothing, mode = :reverse, note = "", findings = [finding(func, file)])]).unstable)
+    macro_code = Symbol("macro expansion")
+    @test [unstable(macro_code, file) for file in ("logging.jl", "./logging.jl", installed)] ==
+        [0, 0, 0]
+    # Neither a client's file of that name nor another function in Base's file.
+    @test unstable(macro_code, "/pkg/src/logging.jl") == 1
+    @test unstable(:helper, installed) == 1
+end
+
 # Enzyme's repair `derivative_report_call_sites` gives a finding the call sites
 # of the function holding it (snag `ad-derivative-re-ad950539`, todo `0jg8cg0`).
 @testset "a derivative message lists a finding's call sites" begin

@@ -122,8 +122,14 @@ struct KernelSpec{S}
             _field(Vector{Symbol}, have), _field(Vector{Symbol}, want), signature,
             _KernelSpecIdentity())
 end
-KernelSpec(g, p, order, have, want, signature::S) where {S} =
-    KernelSpec{S}(g, p, order, have, want, signature)
+# The type of a signature has the names of the kernel's arguments. What only
+# passes one on is compiled once, not again for every kernel.
+KernelSpec(g, p, order, have, want, @nospecialize(signature)) =
+    KernelSpec{typeof(signature)}(g, p, order, have, want, signature)
+_without_signature(spec::KernelSpec{Nothing}) = spec
+_without_signature(@nospecialize(spec::KernelSpec)) =
+    KernelSpec{Nothing}(getfield(spec, :graph), getfield(spec, :ports), getfield(spec, :port_order),
+                        getfield(spec, :have_names), getfield(spec, :want_names), nothing)
 
 KernelSpec(graph::Graph, ports::Dict{Symbol,Value}, port_order::Vector{Symbol},
            have_names::Vector{Symbol}, want_names::Vector{Symbol}) =
@@ -365,10 +371,10 @@ end
     body
 end
 
-_kernel_signature_callable(target, ::Nothing) = target
-_kernel_signature_callable(target, ::_KernelEndpointCallSignature) = target
+_kernel_signature_callable(@nospecialize(target), ::Nothing) = target
+_kernel_signature_callable(@nospecialize(target), @nospecialize(::_KernelEndpointCallSignature)) = target
 function _kernel_signature_callable(
-    target, signature::_KernelCallSignature{P,K,M},
+    @nospecialize(target), @nospecialize(signature::_KernelCallSignature{P,K,M}),
 ) where {P,K,M}
     isempty(K) && !any(M) && return target
     _KernelSignatureCallable(target, signature)
@@ -2415,8 +2421,8 @@ _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
 # them; that callable is applied as it is, as a runtime helper applies it
 # (`_helper_capture`).
 _kernel_prepare_child(name, spec) = _kernel_prepared_child(name, prepare(spec))
-_kernel_prepared_child(name, kernel::PreparedKernel) = _KernelPreparedChild(name, kernel)
-_kernel_prepared_child(name, callable::_KernelSignatureCallable) = callable
+_kernel_prepared_child(name, @nospecialize(kernel::PreparedKernel)) = _KernelPreparedChild(name, kernel)
+_kernel_prepared_child(name, @nospecialize(callable::_KernelSignatureCallable)) = callable
 
 # The child stays its own compiled call. Its source operations infer concretely
 # inside the caller (`_source_call_recursion_well_founded`), and native Enzyme
@@ -3737,7 +3743,7 @@ function _scan_split_shared(kernel, atomic, history::Bool)
                           for i in 2:(length(p.have) - history) if i in atomic)
     isempty(shared) && return kernel
     readable = Dict{Int,Any}(q.id => source for (q, source) in
-                             zip(p.recipes, kernel.lowered_recipes))
+                             _zip(p.recipes, kernel.lowered_recipes))
     split = _partial_split_recipes(p, shared, Set{Int}(), readable)
     split === p && return kernel
     _position_cell_kernel(split, readable)
@@ -6530,7 +6536,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
            def_count[outputs[1][1]::Symbol] == 1
             op = _kernel_operation(authored_rhs, Symbol[authored_rhs], known; mod = mod)
             cost = 1.0
-            join_ref = (outputs[1][1] => authored_rhs) == converted_argument ?
+            join_ref = _runtime_call(==, outputs[1][1] => authored_rhs, converted_argument)::Bool ?
                        GlobalRef(@__MODULE__, :_kernel_alias_argument!) : alias_ref
             push!(recipe_statements, :($join_ref($graph_var,
                                      $port_values_var[$(port_indices[outputs[1][1]::Symbol])],
@@ -7172,7 +7178,7 @@ Base.@nospecializeinfer _kernel_selection(@nospecialize(spec::KernelSpec),
 # The selection as one `Vector{Value}`, for preparation code that would
 # otherwise specialize on a tuple type of the selection's width (`_value_list`).
 Base.@nospecializeinfer function _kernel_selected_values(@nospecialize(spec::KernelSpec),
-                           selection, defaults::Vector{Symbol}, label::Symbol)
+                           @nospecialize(selection), defaults::Vector{Symbol}, label::Symbol)
     chosen = selection === _KERNEL_DEFAULT_BOUNDARY ? Tuple(defaults) : selection
     items = chosen isa Tuple || chosen isa AbstractVector ? chosen : (chosen,)
     values = Value[]
@@ -7294,13 +7300,13 @@ the same ordinary graph and named ports; only its default HAVE/WANT boundary is
 changed.  Planning and preparation therefore use exactly the same recipes as
 an explicit `plan(spec; have, want)` call.
 """
-function extract(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
-                 want = _KERNEL_DEFAULT_BOUNDARY)
-    selected_have = _kernel_selection(spec, have, spec.have_names, :have)
-    selected_want = _kernel_selection(spec, want, spec.want_names, :want)
-    KernelSpec(spec.graph, spec.ports, spec.port_order,
-               Symbol[value.name for value in selected_have],
-               Symbol[value.name for value in selected_want], nothing)
+extract(@nospecialize(spec::KernelSpec); have = _KERNEL_DEFAULT_BOUNDARY,
+        want = _KERNEL_DEFAULT_BOUNDARY) = _extract(_without_signature(spec), have, want)
+function _extract(spec::KernelSpec{Nothing}, @nospecialize(have), @nospecialize(want))
+    names(values) = Symbol[value.name for value in values]
+    KernelSpec{Nothing}(spec.graph, spec.ports, spec.port_order,
+                        names(_kernel_selected_values(spec, have, spec.have_names, :have)),
+                        names(_kernel_selected_values(spec, want, spec.want_names, :want)), nothing)
 end
 
 # Construction sugar for an already-authored boundary.  Runtime values still
@@ -7444,7 +7450,9 @@ its port's value: `want = (curve = :curve, count = :n)` returns
 `(curve = …, count = …)`, and `want = (a = (:x, :y), b = :z)` returns
 `(a = (x, y), b = z)`. A port named twice is computed once.
 """
-function prepare(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
+prepare(@nospecialize(spec::KernelSpec); options...) =
+    _prepare_spec(_without_signature(spec), getfield(spec, :call_signature); options...)
+function _prepare_spec(spec::KernelSpec{Nothing}, @nospecialize(signature); have = _KERNEL_DEFAULT_BOUNDARY,
                  want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                  bound = NamedTuple(), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
@@ -7466,7 +7474,7 @@ function prepare(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
             prepared = prepare(plan(spec; have = have, want = flat_want); passes = passes,
                                on_error = on_error, exemplars, _nonallocating = selection)
             have === _KERNEL_DEFAULT_BOUNDARY || return prepared
-            _kernel_signature_callable(prepared, spec.call_signature)
+            _kernel_signature_callable(prepared, signature)
         end
     end
     end)
@@ -7941,7 +7949,10 @@ end
 Base.@nospecializeinfer function _kernel_merge(
         @nospecialize(specs::Tuple{Vararg{KernelSpec}}), @nospecialize(chosen::KernelSpec),
         @nospecialize(replace = ()))
-    replaced = replace isa Symbol ? Symbol[replace] : Symbol[name for name in replace]
+    replaced = Symbol[]
+    for name in (replace isa Symbol ? (replace,) : replace)
+        push!(replaced, name::Symbol)
+    end
     cuts = _kernel_replacements(specs, replaced)
     graph = Graph()
     ports = Dict{Symbol,Value}()

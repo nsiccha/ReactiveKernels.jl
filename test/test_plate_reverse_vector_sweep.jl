@@ -386,8 +386,7 @@ end
     checked || @test gradients[2][[4, 11]] == [-Inf, -Inf]
     finite = setdiff(1:17, (4, 11))
     @test gradients[2][finite] ≈ (y .- exp.(eta))[finite] rtol = 1e-14
-    # Two row vectors and a shared coefficient; then one array given as both,
-    # whose entry takes both cotangents.
+    # Two row vectors and a shared coefficient; then one array given as both.
     for m in (1, 9, 513)
         (; y, eta) = rows(m, 1.0)
         z = [cos(3i) for i in 1:m]
@@ -400,11 +399,10 @@ end
             gradient = (fill(99.0, m), fill(99.0, m), Ref(99.0))
             value, _ = ad_value_and_gradient!(op, gradient, eta, other, 0.4)
             @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
-            # One array given as both operands has one shadow: either port's
-            # gradient is the array's, as under every other setting.
-            both = other === eta ? 0.4 : 0.0
-            @test gradient[1] ≈ (1 + both) .* slope rtol = 1e-12 atol = 1e-12
-            @test gradient[2] ≈ (both == 0 ? 0.4 : 1.4) .* slope rtol = 1e-12 atol = 1e-12
+            # One array given as both operands is still two inputs, each with
+            # its own partial derivative.
+            @test gradient[1] ≈ slope rtol = 1e-12 atol = 1e-12
+            @test gradient[2] ≈ 0.4 .* slope rtol = 1e-12 atol = 1e-12
             @test gradient[3][] ≈ sum(slope .* other) rtol = 1e-12 atol = 1e-12 * m
         end
     end

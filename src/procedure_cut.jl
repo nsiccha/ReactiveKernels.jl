@@ -174,7 +174,7 @@ end
 
 function _cut_step!(x::_Cutter, out, run, s::If, flush)
     condition = _saved!(x, run, s, s.condition, :taken)
-    _enter!(() -> If(condition, _cut_block(x, s.yes), _cut_block(x, s.no)), x, out, run, flush)
+    _enter!(() -> If(condition, _cut_block(x, s.yes), _cut_block(x, s.no); mark = _cut_mark(s)), x, out, run, flush)
 end
 
 function _cut_step!(x::_Cutter, out, run, s::Switch, flush)
@@ -237,7 +237,10 @@ end
 
 # What a branch joins and a loop threads changes with the cut.
 _without_hints(s::Step) = with_blocks(s, (map(_without_hints, b) for b in blocks(s))...)
-_without_hints(s::If) = If(s.condition, map(_without_hints, s.yes), map(_without_hints, s.no))
+_without_hints(s::If) = If(s.condition, map(_without_hints, s.yes), map(_without_hints, s.no); mark = _cut_mark(s))
+# What an arm that only saves work gives where the condition is false would be in
+# the state a cut procedure returns, and a call in it would keep a lane waiting.
+_cut_mark(s::If) = s.mark === :only_saves_work ? nothing : s.mark
 _without_hints(s::Repeat) =
     Repeat(s.count, s.index, s.first, map(_without_hints, s.body), nothing, s.until, s.next, s.independent)
 _without_hints(s::While) = While(map(_without_hints, s.test), s.condition, map(_without_hints, s.body))
@@ -261,7 +264,9 @@ driver.
 Calls in branches, loops and the test of a `while` are cut where they stand,
 any number of them. Refused: a mapped call. Cut before
 [`update_in_place`](@ref): a procedure that already says where storage is
-reused is refused, because the cut changes which names share storage.
+reused is refused, because the cut changes which names share storage. A branch
+marked `:only_saves_work` becomes an ordinary one, because the cut procedure
+returns its state.
 """
 function cut_at(p::Procedure, name::Symbol, more::Symbol...; phase::Symbol = :phase)
     names = (name, more...)
@@ -332,6 +337,9 @@ Drive a cut procedure to its end, and return what the original returns for
 makes the call that was cut. A cut at several names takes one function for
 each, `(; slope = f, scale = g)`. `blank(T)` gives the value to pass, on the first
 entry, for a value of type `T` that the procedure keeps between entries.
+
+[`jax_driver`](@ref ReactiveKernels.ProceduresJAX.jax_driver) prints this loop in
+Python, [`js_driver`](@ref ReactiveKernels.js_driver) in JavaScript.
 """
 function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
     values = drive!(enter, c, supply, first_values(c, arguments, blank))
@@ -377,6 +385,11 @@ end
 _supplier(c::Cut, supply::NamedTuple, call::CutCall) = get(supply, call.callee.name) do
     throw(ArgumentError(string("procedure `", c.procedure.name, "` waits for `", call.callee.name, "`, which no function was given for")))
 end
+
+# What a printed driver needs besides the names in `Cut`: what the first entry
+# takes that no argument gives, and the phases that wait for each call.
+first_blanks(c::Cut) = [n for n in c.procedure.inputs if n !== c.phase && !(n in c.inputs)]
+waiting_phases(c::Cut) = [[k + 1 for (k, call) in enumerate(c.waits_for) if call == j] for j in eachindex(c.calls)]
 
 """
     blank_value(T)

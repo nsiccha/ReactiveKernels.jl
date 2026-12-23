@@ -258,4 +258,5 @@ end
     @test_throws Exception value(merged, :z, 3.5)
     @test value(merged, :y, 3.5) == 7.0
 end
+
 end
