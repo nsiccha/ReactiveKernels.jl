@@ -365,9 +365,9 @@ end
 # unless the reader is `stack`: then only a store that changes the array after the
 # list has taken it would show. No store may reach the list by another name.
 #
-# A call named with `!`, such as `fill!`, may store into each array it is passed;
-# only its first one may be an input it writes. A function of the program that is not
-# known to write nothing may store into any array the body made.
+# A call named with `!`, such as `fill!`, may store into each array it is passed, and
+# so may a function of the program that is not known to write nothing. An entry must be
+# none of these arrays, also if it is an input.
 function _body_entries_kept(code, origins, env, ctx)
     _body_stores_entry(code) || return true
     passed!(steps, args) = (foreach(a -> _body_reached!(steps, a, origins, env), args); steps)
@@ -378,10 +378,8 @@ function _body_entries_kept(code, origins, env, ctx)
             union!(stored, _body_reached(ex.args[1].args[1], origins, env))
         if ex.head === :call && length(ex.args) > 1
             callee = _body_callee(ex.args[1], env, ctx)
-            if callee !== nothing && _body_mutating(something(callee))
-                union!(stored, delete!(passed!(Set{Int}(), @view ex.args[3:end]), _BODY_INPUT))
-                _body_reached!(stored, ex.args[2], origins, env)
-            end
+            callee !== nothing && _body_mutating(something(callee)) &&
+                passed!(stored, @view ex.args[2:end])
         end
         foreach(stores!, ex.args)
     end
@@ -414,9 +412,8 @@ function _body_entries_kept(code, origins, env, ctx)
             for steps in inside
                 isdisjoint(steps, list) && (setdiff!(taken, steps); break)
             end
-            stacked && isdisjoint(taken, stored) || return isempty(taken)
-            return issubset(taken, (_BODY_INPUT,)) ||
-                isdisjoint(delete!(taken, _BODY_INPUT), touches!(Set{Int}(), code))
+            return isempty(taken) || stacked && isdisjoint(taken, stored) &&
+                isdisjoint(taken, touches!(Set{Int}(), code))
         elseif ex.head === :for || ex.head === :while
             steps = Set{Int}()
             made!(steps, ex)

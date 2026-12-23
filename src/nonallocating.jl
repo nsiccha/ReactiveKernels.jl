@@ -1789,10 +1789,11 @@ _fill_type!(ctx::_FusedDecomposition, args, types, T) =
     _traced_value!(ctx, (first(args), first(types)))
 
 # A type, a name, or `eltype` or `typeof` of names and their fields.
+const _FILL_TYPE_READS = Any[eltype, typeof, getfield, getproperty]
 _fill_type_operand(ex) = !(ex isa Expr) ||
     ex.head === :. && _fill_type_operand(first(ex.args)) ||
     ex.head === :call && ex.args[1] isa GlobalRef && isdefined(ex.args[1].mod, ex.args[1].name) &&
-    getglobal(ex.args[1].mod, ex.args[1].name) in (eltype, typeof, getfield, getproperty) &&
+    _identical_in(getglobal(ex.args[1].mod, ex.args[1].name), _FILL_TYPE_READS) &&
     all(_fill_type_operand, @view ex.args[2:end])
 
 # The result type of `f(A; dims)` for an argument of type `A`, through a

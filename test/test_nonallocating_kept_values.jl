@@ -2,7 +2,7 @@
 # gradient of an `ad_value_and_gradient_kernel` a program calls, the program of a
 # kernel a loop calls, and the records a comprehension collects.
 using ReactiveKernels, DifferentiationInterface, MutatingFunctions, Test
-using LinearAlgebra: mul!
+using LinearAlgebra: axpy!, mul!
 import Enzyme
 
 @kernel kv_spring(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
@@ -188,6 +188,20 @@ kv_refill(y, j) = (y .= j; nothing)
         end for j in 1:2])
     end
 end
+# The array is an input, which a call changes that is not known to, or one that
+# writes its last argument.
+@kernel kv_input_refilled(y::Vector{Float64}) = begin
+    out = stack([begin
+        kv_refill(y, j)
+        y
+    end for j in 1:2])
+end
+@kernel kv_input_added(x::Vector{Float64}, y::Vector{Float64}) = begin
+    out = stack([begin
+        axpy!(1.0, x, y)
+        y
+    end for j in 1:2])
+end
 # An array of the entry's own, written by such a call, which reads the inputs.
 @kernel kv_multiplied(A::Matrix{Float64}, xs::Vector{Vector{Float64}}) = begin
     out = stack([begin
@@ -241,6 +255,10 @@ end
         end
     end
     plain, kept = prepare(kv_multiplied; want = :out), prepare_nonallocating(kv_multiplied; want = :out)
+    for (spec, args) in ((kv_input_refilled, ([5.0, 6.0],)), (kv_input_added, ([1.0, 2.0], [5.0, 6.0])))
+        @test prepare_nonallocating(spec; want = :out)(deepcopy(args)...) ==
+              prepare(spec; want = :out)(deepcopy(args)...)
+    end
     A, xs = [1.0 2.0; 3.0 4.0], [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
     @test kept(A, xs) == plain(A, xs) == [1.0 2.0 3.0; 3.0 4.0 7.0]
     @test kv_bytes(kept, A, xs) == 0

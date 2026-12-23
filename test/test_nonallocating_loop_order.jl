@@ -444,6 +444,18 @@ end
     end
     x
 end
+@traceable lo_window(x, k) = view(x, k:k+1)
+@traceable function lo_windowed(x, n)
+    s = zeros(2)
+    for k in 1:n
+        @inbounds r = lo_window(x, k)
+        s = s .+ r
+    end
+    s
+end
+@kernel lo_window_sum(x::Vector{Float64}, n::Int) = begin
+    out = lo_windowed(x, n)
+end
 @traceable function lo_shrunk(x, tol)
     r = copy(x)
     @inbounds while sum(r) > tol
@@ -571,6 +583,12 @@ end
     @test lo_bytes(kept, rows, 3) == 0
     @test_throws BoundsError plain(rows, 4)
     @test_throws BoundsError kept(rows, 4)
+    plain, kept = prepare(lo_window_sum; want = :out), prepare_nonallocating(lo_window_sum; want = :out)
+    x = [1.0, 2.0, 4.0]
+    @test kept(x, 2) == plain(x, 2) == [3.0, 6.0]
+    @test lo_bytes(kept, x, 2) == 0
+    @test_throws BoundsError plain(x, 3)
+    @test_throws BoundsError kept(x, 3)
     plain, kept = prepare(lo_shrunk_sum; want = :out), prepare_nonallocating(lo_shrunk_sum; want = :out)
     @test kept([8.0, 9.0], 1.0) == plain([8.0, 9.0], 1.0)
     @test lo_bytes(kept, [8.0, 9.0], 1.0) == 0

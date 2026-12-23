@@ -473,9 +473,9 @@ function _body_emit_value!(out::Vector{Any}, ex::Expr, env, inbounds::Bool)
         return translated === nothing ? nothing : Some(translated)
     end
     # An `@inbounds` block of the helper does not reach into the helpers it
-    # calls, whose value may itself be a read (`pick(rows, k) = rows[k]`).
+    # calls, whose value may itself be a read (`pick(rows, k) = rows[k]`, or a view).
     result = d[1]
-    read = inbounds && _body_reads_entry(result) && _body_calls_helper(value)
+    read = inbounds && _body_calls_helper(value) && _body_reads_entry(result, env, ctx)
     checked = inbounds && (read || !isempty(ctx.stmts))
     checked && push!(out, Expr(:inbounds, false))
     append!(out, ctx.stmts)
@@ -487,12 +487,25 @@ function _body_emit_value!(out::Vector{Any}, ex::Expr, env, inbounds::Bool)
     Some(result)
 end
 
-_body_reads_entry(ex) = ex isa Expr && (ex.head === :ref ||
-    ex.head === :call && ex.args[1] == GlobalRef(Base, :getindex) || any(_body_reads_entry, ex.args))
+# Whether an expression may read an array at an index, whose check an `@inbounds`
+# around it would switch off: an index, or a call with an array other than those that
+# read the whole of it or only its size.
+const _BODY_WHOLE_READS = Any[sum, prod, maximum, minimum, any, all, length, size, axes,
+    eachindex, isempty, ndims, eltype, typeof, tuple, getfield, getproperty]
+function _body_reads_entry(ex, env, ctx)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    ex.head === :ref && return true
+    if ex.head === :call
+        callee = _body_callee(first(ex.args), env, ctx)
+        callee !== nothing && _identical_in(something(callee), _BODY_WHOLE_READS) ||
+            all(a -> _update_bits_type(_update_expr_type(a, env)), @view ex.args[2:end]) || return true
+    end
+    any(a -> _body_reads_entry(a, env, ctx), ex.args)
+end
 
 # The modules whose functions neither keep nor write an array they are passed, except
 # those named with `!`.
-_body_known_module(f) = Base.moduleroot(parentmodule(f isa Union{Function,Type} ? f : typeof(f))) in
+_body_known_module(f) = Base.moduleroot(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) in
     (Base, Core, @__MODULE__, LinearAlgebra, LogExpFunctions)
 
 # Whether an expression calls a function that may be a helper, whose body is then
@@ -970,7 +983,7 @@ function _body_call_keeps(callee, types)
       all(_nonalloc_holds_no_references, types))
 end
 
-_body_mutating(f) = f isa Function && endswith(String(nameof(f)), "!")
+_body_mutating(f) = f isa Function && endswith(String(_nameof(f)), "!")
 function _body_effects(f, types)
     all(T -> T isa Type, types) || return nothing
     try
