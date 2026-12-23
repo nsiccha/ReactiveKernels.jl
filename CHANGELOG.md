@@ -66,6 +66,14 @@ are recorded in the git history only.
   two computations when a kernel came from an object, as `extract(object; want = :y)`
   or `object.y` gives it. They used one and ignored the other. They refuse it now,
   as for any other kernel.
+- **Fixed, wrong results:** a `scan` in a program of `prepare_nonallocating` could
+  give other numbers than in `prepare`. Affected is a step that calls a
+  `@traceable` helper with a loop in it, passes it an expression or a field of the
+  state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
+  it returns as the next state or as an output. The next step could then write over
+  that array while it was still read. Versions 0.2.281, 0.2.282 and 0.2.283 have
+  this error, and earlier ones may have it too. A call with plain names, as in
+  `damped(s, n)`, was right there.
 - `cpp_source` translates arrays with three axes inside a kernel, in both
   runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
   and reading, replacing and adding to a slice along each axis. In the portable
