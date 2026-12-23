@@ -125,7 +125,13 @@ const X = [1.0 2.0 -1.0; 0.5 4.0 3.0]
         total
     end
 end
-const CASES = (; tuple_locals = (tuple_locals, (3.0,), 80.0 + 150.0 - 5.0), around = (around, (1.0,), 107.0), by_name = (by_name, (3.0,), 26.0), in_place_of_a_name = (in_place_of_a_name, (3.0,), 2.0),
+# `(; p.squared)` is `(; squared = p.squared)`.
+@kernel shorthand(x::Float64) = begin
+    p = pair(x)
+    q = (; p.squared, x, last = p.shifted)
+    y::Float64 = q.squared + 10 * q.x + 100 * q.last
+end
+const CASES = (; shorthand = (shorthand, (3.0,), 439.0), tuple_locals = (tuple_locals, (3.0,), 80.0 + 150.0 - 5.0), around = (around, (1.0,), 107.0), by_name = (by_name, (3.0,), 26.0), in_place_of_a_name = (in_place_of_a_name, (3.0,), 2.0),
     by_property = (by_property, (3.0,), -3.0), of_columns = (of_columns, (X, 2.0), 2 * sum(X) + 1.0),
     of_values = (of_values, ([1.0, 2.0, 3.0],), 23.0), of_no_values = (of_values, (Float64[],), 0.0),
     by_position = (by_position, (3.0,), 9.0 + 40.0 + 900.0 + 2000.0 + 9e4), by_position_first = (by_position, (-3.0,), -2.0 - 20.0 + 900.0 + 2000.0 + 9e4),
@@ -234,7 +240,7 @@ end
 @testset "in C++" begin
     # C++ takes the extremum and the map of a vector, not of a tuple or a record.
     scalars = filter(((name, case),) -> case[2] isa Tuple{Float64} && name !== :mapped, collect(pairs(CASES)))
-    @test length(scalars) == 14
+    @test length(scalars) == 15
     sources = [cpp_source(spec; want = :y, name, runtime = :portable) for (name, (spec, _, _)) in scalars]
     @test occursin("of_columns", cpp_source(of_columns; want = :y, name = :of_columns, runtime = :portable))
     @test occursin("in_cells", cpp_source(in_cells; want = :y, name = :in_cells, runtime = :portable))

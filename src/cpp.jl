@@ -2525,11 +2525,10 @@ function _cpp_expr(ctx, ex)
         alone = true
         for x in elements
             if named
-                x isa Symbol && (x = Expr(:kw, x, x))
-                x isa Expr && x.head in (:(=), :kw) && x.args[1] isa Symbol ||
-                    _cpp_error(ctx, "named tuple fields must be structural names")
-                push!(names, x.args[1])
-                x = x.args[2]
+                field = _literal_field(x)
+                field === nothing && _cpp_error(ctx, "named tuple fields must be structural names")
+                push!(names, first(field))
+                x = last(field)
             end
             value = _cpp_value(ctx, _cpp_expr(ctx, x))
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)

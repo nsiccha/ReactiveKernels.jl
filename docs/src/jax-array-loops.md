@@ -145,8 +145,11 @@ flat vector, are not translated in device code.
 `collect` of a generator, `collect(f(x) for x in xs)`, is the comprehension
 `[f(x) for x in xs]` and is translated as one (0.2.3 and later).
 
-The elements of a comprehension over one range or vector may be tuples or
-named tuples of numbers and vectors, `terms = [pair(x) for x in xs]` for a
+The elements of a comprehension may be vectors, or tuples and named tuples of
+numbers, arrays and further such records: `terms = [pair(x) for x in xs]` for a
 kernel `pair` with several results. They are held as one array per field, so a
-vector field has the same length in every element. Such a range cannot end at
-data (0.2.256 and later).
+field has the same size in every element. A generator can read them, with the
+axes they have: after `terms = [f(i, j) for i in a, j in b]`,
+`[t.value for t in terms]` is a matrix and `stack(t.slope for t in terms)` has
+the axis of `slope` first. No range of such a comprehension can end at data
+(0.2.256 and later).

@@ -1699,9 +1699,10 @@ function _jax_expr(ctx::_JaxContext, ::Val{:tuple}, ex)
         return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_argument_type(v) for v in values)...}})
     end
     if length(ex.args) == 1 && ex.args[1] isa Expr && ex.args[1].head === :parameters
-        params = ex.args[1].args
-        names = Tuple(Symbol(a isa Symbol ? a : a.args[1]) for a in params)
-        values = [_jax_expr(ctx, a isa Symbol ? a : a.args[2]) for a in params]
+        fields = map(_literal_field, ex.args[1].args)
+        any(isnothing, fields) && _jax_error("the named tuple `", ex, "` has no JAX translation", _jax_where(ctx))
+        names = Tuple(first.(fields))
+        values = [_jax_expr(ctx, value) for (_, value) in fields]
         return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_argument_type(v) for v in values)...}})
     end
     _jax_call_positional(ctx, tuple, _jax_positional_values(ctx, ex.args))
@@ -2823,6 +2824,24 @@ function _jax_desugar_do(call::Expr, lambda::Expr)
     Expr(:call, callee, kw..., lambda, rest...)
 end
 
+# An element of the mapped collection `c`, named from `n`: its parameters of
+# the mapped function are added to `params_code`, and what they are mapped over
+# to `args_code`. An entry that carries lengths (a ragged row, a record with
+# padded fields) keeps them: they are mapped beside the collection, as a plate
+# maps a ragged argument with its lengths.
+function _jax_mapped_element!(ctx::_JaxContext, params_code, args_code, n::Symbol, c::_PyVal, with_lengths::Bool)
+    element = _jax_fresh(ctx, n)
+    push!(params_code, element); push!(args_code, c.code)
+    with_lengths || return _PyVal(element, eltype(c.T))
+    lengths = _jax_fresh(ctx, Symbol(n, :_lengths))
+    push!(params_code, lengths); push!(args_code, _jax_row_lengths(c))
+    padded = _jax_ragged(c.T) ? _jax_cell_axes(c) : _jax_padded_fields(c)
+    levels = _jax_nested_rows(c.T) ? _jax_length_pair(lengths) : ()
+    origin = c.origin isa _JaxRecordLayout ? _JaxRecordLayout(c.origin.fields, "", 0) :
+             c.origin isa _JaxMatrixCells ? _jax_selected_origin(c, eltype(c.T), element) : nothing
+    _PyVal(element, eltype(c.T), false, lengths, "", padded, origin, levels)
+end
+
 # `map(xs...) do args... body end`: the body as a function of one element of
 # each collection, vectorized over them (padded collections stay padded). Any
 # other `do` block is desugared into the call passing its lambda first.
@@ -2844,27 +2863,11 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
     length(names) == length(collections) ||
         _jax_error("a do-block with ", length(names), " arguments over ", length(collections),
                    " collections", _jax_where(ctx))
-    # An entry that carries lengths (a ragged row, a record with padded
-    # fields) keeps them: they are mapped beside the collection, as a plate
-    # maps a ragged argument with its lengths.
-    with_lengths = Bool[_jax_entry_lengths(c) for c in collections]
     elements = _PyVal[]
     params_code = String[]
     args_code = String[]
-    for (n, c, w) in zip(names, collections, with_lengths)
-        element = _jax_fresh(ctx, n)
-        push!(params_code, element); push!(args_code, c.code)
-        if w
-            lengths = _jax_fresh(ctx, Symbol(n, :_lengths))
-            push!(params_code, lengths); push!(args_code, _jax_row_lengths(c))
-            padded = _jax_ragged(c.T) ? _jax_cell_axes(c) : _jax_padded_fields(c)
-            levels = _jax_nested_rows(c.T) ? _jax_length_pair(lengths) : ()
-            origin = c.origin isa _JaxRecordLayout ? _JaxRecordLayout(c.origin.fields, "", 0) :
-                     c.origin isa _JaxMatrixCells ? _jax_selected_origin(c, eltype(c.T), element) : nothing
-            push!(elements, _PyVal(element, eltype(c.T), false, lengths, "", padded, origin, levels))
-        else
-            push!(elements, _PyVal(element, eltype(c.T)))
-        end
+    for (n, c) in zip(names, collections)
+        push!(elements, _jax_mapped_element!(ctx, params_code, args_code, n, c, _jax_entry_lengths(c)))
     end
     hint = _jax_element_hint(ctx, ex)
     outer = ctx.scope
@@ -2978,10 +2981,10 @@ function _jax_initial_carry(ctx::_JaxContext, initial, nonempty)
 end
 # The values of a `vmap` over no elements: `E`s, and the filter's mask, of
 # the static `shape` (one empty axis, or several, any of them empty). Records
-# are no rows of each field, a vector field's rows of no width.
+# are no values of each field, and an array has no width.
 _jax_no_values(@nospecialize(E), filtered::Bool, shape::AbstractString = "(0,)") =
-    _jax_stacked_record(E) ? _jax_chain_tuple([F <: Number ? _jax_no_values(F, false) :
-        _jax_no_values(eltype(F), false, "(0, 0)") for F in fieldtypes(E)]) :
+    _jax_element_record(E) ? _jax_chain_tuple([_jax_no_values(F, false, shape) for F in fieldtypes(E)]) :
+    E <: AbstractArray ? _jax_no_values(eltype(E), false, rstrip(chop(shape), ',') * ", 0"^ndims(E) * ")") :
     filtered ? "(jnp.zeros(" * shape * ", dtype=" * _jax_dtype(E) * "), jnp.zeros(" * shape * ", dtype=jnp.bool_))" :
     "jnp.zeros(" * shape * ", dtype=" * _jax_dtype(E) * ")"
 # `call` where `nonempty` (`_jax_nonempty`) holds, else `empty`, as one
@@ -3064,74 +3067,104 @@ function _jax_filtered_element(ctx::_JaxContext, body, condition)
         end, () -> _jax_literal(zero(E[] === Union{} ? Bool : E[])))
     value, keep
 end
-# An element every generator maps: a number, or with `records` a record of
-# numbers and vectors none of which is padded, whose fields stack into columns.
-function _jax_generator_element(ctx::_JaxContext, body, records::Bool = false)
+# An element every generator maps: a number, or with `arrays` also a vector or
+# a record (`_jax_element_record`), nothing of which is padded.
+function _jax_generator_element(ctx::_JaxContext, body, arrays::Bool = false)
     value = _jax_expr(ctx, body)
     _jax_translation_only(value) &&
         _jax_error("storing a callable or type in a comprehension or generator has no JAX translation",
                    _jax_where(ctx))
     E = _jax_typeof(value)
-    records && _jax_stacked_record(E) && isempty(value.extent) || _jax_number_element(ctx, E)
+    arrays && isempty(value.extent) && (_jax_element_vector(E) || _jax_element_record(E)) ||
+        _jax_number_element(ctx, E)
     value
 end
-# A reduction, a filter, a range that ends at data and several iterators take
-# numbers only.
+_jax_element_vector(@nospecialize(E)) = E isa Type && E <: AbstractVector{<:Number} && isconcretetype(E) &&
+    !(E <: AbstractRange)
+# A tuple or named tuple of numbers, numerical arrays and further such records.
+_jax_element_record(@nospecialize(E)) = E isa Type && E <: Union{Tuple,NamedTuple} && isconcretetype(E) &&
+    fieldcount(E) > 0 && all(fieldtypes(E)) do F
+        F <: Number || _jax_element_vector(F) || F <: Array{<:Number} && isconcretetype(F) || _jax_element_record(F)
+    end
+# What `code` holds, the values of a generator with elements `E` and `rank`
+# axes: an array of numbers, vectors as dense rows, or records as the tuple of
+# their fields' arrays, the generator's axes first.
+function _jax_generated(code, @nospecialize(E), rank::Int)
+    T = Array{E,rank}
+    origin = _jax_element_vector(E) ? _JaxDenseRows() :
+        _jax_element_record(E) && !_jax_columns(T) ? _jax_element_layout(E) : nothing
+    _PyVal(code, T, false, "", "", 0, origin)
+end
+_jax_element_layout(@nospecialize(E)) = _JaxRecordLayout(
+    [_PyVal("", F, false, "", "", 0, _jax_element_record(F) ? _jax_element_layout(F) : nothing) for F in fieldtypes(E)], "", 0)
+# A reduction, a filter and a range that ends at data take numbers only.
 _jax_number_element(ctx::_JaxContext, @nospecialize(E)) =
     E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
 
 # A generator over a vector's elements (`o.square for o in out`): `jax.vmap`
 # of the element over the vector, or over the columns of a vector of tuples;
-# a padded vector masks its padding as a filter does.
+# a padded vector masks its padding as a filter does. An array of numbers or
+# records with several axes has one map per axis. Returns the values, their
+# masks and the number of elements of a padded vector.
 function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condition, hint)
     xs = _jax_stored_entries(ctx, _jax_expr(ctx, iter))
     # Dense rows (`_jax_dense_rows`) map one array per element.
     rows = _jax_dense_rows(ctx, xs)
     rows === nothing || (xs = rows)
-    _jax_rank(xs.T) == 1 && (!_jax_ragged(xs.T) || rows !== nothing) ||
+    rank = _jax_rank(xs.T)
+    # Where records have fields with lengths of their own, or a record layout,
+    # the vector's own length is kept apart from its fields' lengths.
+    with_lengths = _jax_entry_lengths(xs) && (xs.origin isa _JaxRecordLayout || _jax_padded_fields(xs) != 0)
+    axis = with_lengths || xs.origin isa _JaxRecordLayout ? _jax_entry_axis_extent(xs) : xs.extent
+    rank == 1 && (!_jax_ragged(xs.T) || rows !== nothing) ||
+        xs.T <: Array && (eltype(xs.T) <: Number || _jax_element_record(eltype(xs.T))) &&
+        isempty(xs.extent) && isempty(axis) && !_jax_packed_matrix(xs) ||
         _jax_error("a generator over a `", xs.T, "`", _jax_where(ctx))
-    element = _jax_fresh(ctx, var)
+    # An empty collection maps no element (`_jax_nonempty`).
+    xs = _jax_bind!(ctx, :collection, xs)
+    params_code, args_code = String[], String[]
+    element = _jax_mapped_element!(ctx, params_code, args_code, var, xs, with_lengths)
     outer = ctx.scope
     inner = _JaxScope(outer)
     inner.indent = outer.indent + 1
-    push!(inner.used, element)
+    union!(inner.used, params_code)
     saved = copy(ctx.locals)
     ctx.scope = inner
     value, keep = try
-        ctx.locals[var] = _PyVal(element, eltype(xs.T))
+        ctx.locals[var] = element
         _jax_filtered_element(ctx, body, condition)
     finally
         ctx.scope = outer
         empty!(ctx.locals); merge!(ctx.locals, saved)
     end
-    f = _jax_element_callable!(ctx, inner, hint, [element],
+    f = _jax_element_callable!(ctx, inner, hint, params_code,
                                keep === nothing ? value.code : "(" * value.code * ", " * keep.code * ")")
     E = _jax_typeof(value)
-    isempty(xs.extent) || _jax_number_element(ctx, E)
-    # An empty collection maps no element (`_jax_nonempty`).
-    xs = _jax_bind!(ctx, :collection, xs)
-    first_column = _jax_columns(xs.T) ? _jax_column(xs, 1) : xs
-    nonempty = _py_infix("<", ["0", _py_atom(first_column.code) * ".shape[0]"])
+    isempty(axis) || _jax_number_element(ctx, E)
+    stored = _jax_is_tuple(eltype(xs.T)) ? first(_jax_record_leaf(xs.code, eltype(xs.T))) : xs.code
+    lengths = [_py_atom(stored) * ".shape[" * string(k - 1) * "]" for k in 1:rank]
+    nonempty = _jax_all_nonempty([_py_infix("<", ["0", n]) for n in lengths])
+    shape = rank == 1 ? "(0,)" : "(" * join(lengths, ", ") * ")"
     masks = String[]
-    mapped = _jax_mapper(ctx) * "(" * f * ")(" * xs.code * ")"
-    if keep === nothing && isempty(xs.extent)
+    for _ in 1:rank
+        f = _jax_mapper(ctx) * "(" * f * ")"
+    end
+    mapped = f * "(" * join(args_code, ", ") * ")"
+    if keep === nothing && isempty(axis)
         # Values no mask reads are an expression: the comprehension's target,
         # or the reduction over them, names them.
-        values = _jax_unless_empty(mapped, _jax_no_values(E, false), nonempty)
+        values = _jax_unless_empty(mapped, _jax_no_values(E, false, shape), nonempty)
     elseif keep === nothing
         values = _jax_fresh(ctx, :values)
-        _jax_emit_unless_empty!(ctx, values, mapped, _jax_no_values(E, false), nonempty)
+        _jax_emit_unless_empty!(ctx, values, mapped, _jax_no_values(E, false, shape), nonempty)
     else
         values = _jax_fresh(ctx, :values)
         kept = _jax_fresh(ctx, :kept)
-        _jax_emit_unless_empty!(ctx, values * ", " * kept, mapped, _jax_no_values(E, true), nonempty)
+        _jax_emit_unless_empty!(ctx, values * ", " * kept, mapped, _jax_no_values(E, true, shape), nonempty)
         push!(masks, kept)
     end
-    if !isempty(xs.extent)
-        n = _jax_function_call(ctx, length, [xs])
-        push!(masks, "(jnp.arange(" * n.limit * ") < " * n.code * ")")
-    end
-    _PyVal(values, Vector{E}), masks
+    isempty(axis) || push!(masks, "(jnp.arange(" * only(lengths) * ") < " * axis * ")")
+    _jax_generated(values, E, rank), masks, axis
 end
 
 function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :element)
@@ -3152,7 +3185,7 @@ function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :elem
     target isa Symbol && _jax_is_range_form(ctx, iter) &&
         return _jax_indexed_values(ctx, body, target, condition, hint, _jax_range_ends(ctx, iter)...)
     target isa Symbol && !_jax_loop_iterator(ctx, iter) &&
-        return (_jax_collection_values(ctx, body, target, iter, condition, hint)..., nothing)
+        return _jax_collection_values(ctx, body, target, iter, condition, hint)
     # `enumerate`, `zip` or a destructured element: the generator over the
     # positions, binding the targets at each (`_JaxLoopElement`).
     _jax_with_loop_element(ctx, spec) do var, n
@@ -3241,7 +3274,7 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
                          _jax_filtered_element(ctx, body, condition))
         value, keep = masked ? _jax_with_data_reach(() -> _jax_with_guard(element, run, kept)) :
             element()
-        masked || rank > 1 ? _jax_number_element(ctx, _jax_typeof(value)) : nothing
+        masked && _jax_number_element(ctx, _jax_typeof(value))
         if masked
             E = _jax_typeof(value)
             # Both arms return the element's type, and a filter's `Bool`.
@@ -3314,7 +3347,7 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
     count = rank > 1 ? "" :
         only_axis.stepped ? "jnp.maximum(" * _py_infix("+", [only_axis.reach.code, "1"]) * ", 0)" :
         !isempty(only_axis.bound) ? _jax_range_count(only_axis.lo, _PyVal(only_axis.bound, Int)) : ""
-    _PyVal(values, Array{E,rank}), masks, count
+    _jax_generated(values, E, rank), masks, count
 end
 # Whether every one of ranges' `_jax_nonempty` conditions holds: `true`,
 # `false`, or the Python condition of those not known before tracing (each
@@ -3367,11 +3400,15 @@ function _jax_expr(ctx::_JaxContext, ::Val{:comprehension}, ex)
     _jax_device_comprehension(ctx, gen, _jax_element_hint(ctx, ex))
 end
 # The JAX value of the comprehension `[gen]`, its element function named
-# from `hint`. `collect(gen)` is the same vector.
-function _jax_device_comprehension(ctx::_JaxContext, gen::Expr, hint::Symbol)
+# from `hint`. `collect(gen)` is the same array, and `stack(gen)` stacks it: with
+# `stacked` the elements may also be vectors over several axes.
+function _jax_device_comprehension(ctx::_JaxContext, gen::Expr, hint::Symbol; stacked::Bool = false)
     gen.args[2] isa Expr && gen.args[2].head === :filter &&
         _jax_error("a filtered comprehension has a data-dependent length", _jax_where(ctx))
     values, masks, count = _jax_generator_values(ctx, gen, hint)
+    stacked || _jax_rank(values.T) == 1 || !_jax_element_vector(eltype(values.T)) ||
+        _jax_error("an array of vectors with ", _jax_rank(values.T), " axes has no JAX translation. ",
+                   "`stack(generator)` gives one array", _jax_where(ctx))
     isempty(masks) && return values
     # A padded array carries one length (`_PyVal`'s `extent`), so a matrix
     # whose axes end at data has no representation; a reduction masks them.
@@ -3380,11 +3417,6 @@ function _jax_device_comprehension(ctx::_JaxContext, gen::Expr, hint::Symbol)
                    "has no JAX translation: its axes would need lengths of their own. ",
                    "A reduction over the same generator (`sum(f(i, j) for i in a, j in b)`) has one",
                    _jax_where(ctx))
-    if count === nothing
-        # The range's data-dependent bound is the vector's length.
-        _, hi, bound, _ = _jax_loop_range(ctx, gen.args[2].args[2])
-        count = bound
-    end
     # A range with a data-dependent end: the vector is padded to its static
     # length, and its length is the number of the range's elements.
     _jax_repeat_last_valid(ctx, _PyVal(values.code, values.T, false, count))
@@ -5820,9 +5852,11 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
     end
     # `collect(f(x) for x in xs)` is Julia's comprehension `[f(x) for x in xs]`
     # (the host's is in `_host_call`).
-    if ctx.host === nothing && f === collect && isempty(kwargs) && length(positional) == 1 &&
+    if ctx.host === nothing && (f === collect && isempty(kwargs) || f === stack) && length(positional) == 1 &&
        positional[1] isa Expr && positional[1].head === :generator
-        return _jax_device_comprehension(ctx, positional[1], _jax_element_hint(ctx, ex))
+        values = _jax_device_comprehension(ctx, positional[1], _jax_element_hint(ctx, ex); stacked = f === stack)
+        return f === collect ? values :
+            _jax_call(ctx, stack, [values], Pair{Symbol,_PyVal}[k => _jax_expr(ctx, v) for (k, v) in kwargs])
     end
     # Indexing spelled as a call reads its index expressions as indexing does.
     if _jax_is_indexing(f) && length(positional) >= 2 && isempty(kwargs)
@@ -6454,6 +6488,13 @@ end
 function _jax_call_keywords(ctx::_JaxContext, ::typeof(stack), args::Vector{_PyVal}, kw)
     x = only(args)
     T = x.T
+    if T isa Type && T <: Array && ndims(T) > 1 && x.origin isa _JaxDenseRows && isempty(kw)
+        # The vectors of a generator over several axes: their axis comes first.
+        x = _jax_bind!(ctx, :rows, x)
+        _jax_call(ctx, _runtime_check, [_PyVal("0 not in " * x.code * ".shape[:" * string(ndims(T)) * "]", Bool, true),
+            _PyVal(repr("stack: stacking an empty collection is not allowed"), ArgumentError)])
+        return _PyVal("jnp.moveaxis(" * x.code * ", -1, 0)", Array{eltype(eltype(T)),ndims(T)+1})
+    end
     T isa Type && T <: AbstractVector && eltype(T) <: AbstractVector{<:Number} ||
         _jax_error("`stack` of a `", T, "`", _jax_where(ctx))
     dims = isempty(kw) ? "2" : (only(kw).first === :dims ? only(kw).second.code :

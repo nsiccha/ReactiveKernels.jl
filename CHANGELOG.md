@@ -81,9 +81,18 @@ are recorded in the git history only.
 - `jax_source(...; runtime_checks = :debug_check)` makes every runtime check a
   `checkify.debug_check`. The compiled program is then the one without checks,
   and the same function through `checkify.checkify` returns the first failure.
-- In `jax_source`, the elements of a comprehension over a range or a vector may
-  be tuples or named tuples of numbers and vectors of one length,
-  `terms = [pair(x) for x in xs]`. Before, `map(xs) do x ... end` was the way.
+- In `jax_source`, the elements of a comprehension over one or several ranges
+  may be vectors of one length, and tuples or named tuples of numbers, arrays
+  and further such records, `terms = [f(i, j) for i in a, j in b]`. A generator
+  reads an array with several axes, so `[t.value for t in terms]` is a matrix
+  and `stack(t.slope for t in terms)` an array with three axes. Before,
+  `map(xs) do x ... end` was the way, for vectors only.
+- Fixed: in `jax_source`, a generator over records made from a padded row, such
+  as `sum(y.a * y.b for y in ys)` after `ys = map(r) do v (; a = v, b = 2v) end`
+  inside a plate over rows of different lengths, also counted the padding. The
+  result was wrong without an error.
+- Fixed: `jax_source` read the shorthand `(; t.slope)` for `(; slope = t.slope)`
+  as a field `t`. `cpp_source` refused it and now translates it.
 - `jax_source` translates `sort`, `sortperm` (with `rev` and `by`),
   `searchsortedfirst` and `searchsortedlast` of values the functions compute,
   and with Statistics loaded `median` and `quantile`. `cpp_source` translates
