@@ -22,6 +22,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.282
+
+- `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
+  `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
+  work in the device form of a method. The positions are `CartesianIndex`es, as in
+  Julia: `getindex.(vec(at), 2)` and `B[at]` read them. `argmin`, `findmin` and
+  `findmax` of a vector translate to JAX and C++ too, where they were refused.
+- `prepare_nonallocating` keeps the storage of these six functions, positions
+  included. Before, each call allocated their results.
+- The device form takes `sum`, `prod`, `maximum` and `minimum` along `dims`.
+- In the device form, an array that a kernel makes out of numbers alone stands in
+  the arena too: `[a, b]`, `Float64[a, b]`, `[a b; c d]`, `zeros(n)`, `ones(n)`,
+  `fill(a, n)`, `vcat(1, x)` and a dotted call over ranges. Each call allocated
+  it before, although a method prepared with `prepare_nonallocating` should not,
+  and `wgsl_source` refused such a kernel.
+- `wgsl_source` prints `vcat` of vectors with different element types, and names
+  the problem where an item chooses between arrays of different types. Both
+  stopped with an error about a missing field.
+- `js_source` translates `vcat` with a `BitVector`, such as `vcat(x .> 0, y .> 0)`.
+- **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
+  two computations when a kernel came from an object, as `extract(object; want = :y)`
+  or `object.y` gives it. They used one and ignored the other. They refuse it now,
+  as for any other kernel.
+
 ## 0.2.281
 
 - A kernel made by `plate_partition` now translates to C++ and WebAssembly, to

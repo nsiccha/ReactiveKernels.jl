@@ -373,6 +373,11 @@ function _cpp_base_call(ctx, f, args)
         folded === nothing || return folded
     end
     f === sizehint! && length(args) == 2 && return _cpp_sizehint(ctx, args...)
+    if f in (argmin, argmax, findmin, findmax)
+        found = _cpp_extreme(ctx, f, args)
+        found === nothing || return found
+    end
+    f isa Type && f <: CartesianIndex && !isempty(args) && return _cpp_position_of(ctx, args)
     if f === only && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractArray || return nothing
