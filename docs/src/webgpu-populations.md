@@ -97,3 +97,21 @@ wgsl_source(by_dose, 0.1, [0.0, 12.0, 24.0], [100.0, 50.0, 50.0];
 ```
 
 A plate can stand in a plate, and one plate can read what another has made. The fields of a record may have different types, and a field can be a record itself.
+
+## Functions of your own
+
+A function of your own can make arrays if it is marked `@traceable` and the kernel calls it by its name, also for every entry as in `f.(x)` and `map(f, x)`:
+
+```@example webgpu
+@traceable function highest_mean(x, n)
+    means = [(x[k] + x[k+1]) / 2 for k in 1:n-1]
+    maximum(means)
+end
+@kernel smoothed(x::Vector{Float64}) = begin
+    top::Float64 = highest_mean(x, length(x))
+end
+smoothed_source = wgsl_source(smoothed, [0.3, 0.1, 0.2])
+nothing # hide
+```
+
+`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. Mark a function that it calls as well if one of its methods declares an argument as a `Vector` or another `Array`. Without the mark, `zeros` or a comprehension in a function is refused. With it, these are refused still: a function that calls itself, also through a function it is given, as in `f(v -> f(w -> v * w, x), x)`, one with keyword arguments or with defaults for its arguments, an array that grows, as with `push!`, and a comprehension beside a macro other than `@inbounds` and `@simd`. On the processor, `prepare_nonallocating` runs these too, but Julia allocates their arrays. An array in an item's storage is an `AbstractVector` and no `Vector`: a function without the mark that asks for the type of its argument can see this, as can any function that a kernel gives its own array to.
