@@ -3576,9 +3576,30 @@ function _jax_reduced_array_type(f, @nospecialize(T))
     E === eltype(T) ? T : Array{E,ndims(T)}
 end
 
+# Julia throws for `sum` or `prod` of a generator without elements and without `init`.
+# A length that JAX knows while tracing is tested then, and one that is data by
+# `prepare_data` where it can (`_jax_nonempty_proof`).
+function _jax_generator_nonempty!(ctx::_JaxContext, values::_PyVal, masks, count)
+    check(valid) = _jax_call(ctx, _runtime_check, [valid,
+        _PyVal(repr("ArgumentError: reducing over an empty collection is not allowed"), ArgumentError)])
+    if isempty(masks)
+        check(_PyVal("(" * _py_atom(values.code) * ".size > 0)", Bool, true))
+    elseif length(masks) == 1 && !isempty(count)
+        n, mark = _PyVal(count, Int), length(ctx.scope.lines)
+        check(_jax_call(ctx, >, [n, _jax_literal(0)]))
+        _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonempty_proof(ctx, n))
+    else
+        check(_PyVal("jnp.any(" * join(masks, " & ") * ")", Bool))
+    end
+    nothing
+end
 function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     ctx.host === nothing || return _host_generator_reduce(ctx, f, gen, kwargs)
-    values, masks, _ = _jax_generator_values(ctx, gen)
+    values, masks, count = _jax_generator_values(ctx, gen)
+    if f in (sum, prod) && !any(kw -> first(kw) === :init, kwargs)
+        values = _jax_bind!(ctx, :values, values)
+        _jax_generator_nonempty!(ctx, values, masks, count)
+    end
     reduce, neutral = _JAX_GENERATOR_REDUCTIONS[f]
     E = eltype(values.T)
     _jax_number_element(ctx, E)

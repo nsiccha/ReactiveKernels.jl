@@ -1273,6 +1273,12 @@ function _host_convert(ctx::_JaxContext, code::AbstractString, @nospecialize(E),
     helper * "(" * code * ", " * repr(string(T)) * bounds * ")"
 end
 
+const _HOST_SOME_ENTRIES = """
+def _rk_some_entries(entries):
+    if not entries:
+        raise ValueError("ArgumentError: reducing over an empty collection is not allowed")
+    return entries
+"""
 const _HOST_REDUCTIONS = Dict{Any,String}(sum => "sum", maximum => "max", minimum => "min",
                                           any => "any", all => "all")
 function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
@@ -1282,10 +1288,14 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     # Python's `sum` of NumPy's narrow integers would wrap around.
     f === sum && R !== E && (element = "int(" * element * ")")
     entries = "[" * element * " " * clauses * "]"
+    # Julia has no value for `sum` and `prod` of nothing; Python gives 0 and 1.
+    some = f in (sum, prod) && !any(kw -> first(kw) === :init, kwargs)
+    some && (entries = _jax_helper!(ctx, "_rk_some_entries", _HOST_SOME_ENTRIES) * "(" * entries * ")")
     # Python's `max` and `min` skip a NaN that is not their first entry.
     code = f === prod ? "np.prod(" * entries * ")" :
         f in (maximum, minimum) && E isa Type && E <: AbstractFloat ?
             (f === maximum ? "np.max(" : "np.min(") * entries * ")" :
+        some ? "sum(" * entries * ")" :
         _HOST_REDUCTIONS[f] * "(" * element * " " * clauses * ")"
     result = _PyVal(code, R, true)
     for (k, v) in kwargs
