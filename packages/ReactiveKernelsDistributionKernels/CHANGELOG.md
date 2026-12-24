@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.48
+
+- **Fixed:** the slope of the negative binomial in `log_r` was 0 at one number,
+  `log_r = 703.2177540083662`, the largest for which the law computes the shape
+  itself. The values there and the slopes beside it were right.
+
 ## 0.1.47
 
 - `ReactiveKernels.cpp_source` emits the densities that select a formula by a
