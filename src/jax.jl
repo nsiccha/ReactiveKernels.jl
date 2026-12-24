@@ -1702,8 +1702,18 @@ function _jax_store_position(ctx::_JaxContext, target::_PyVal, lhs, indexed::_Py
     "[" * join(axes, ", ") * "]"
 end
 
+# `v` as a local declared with the type `T` holds it: `convert(T, v)`. A function or a
+# type has no conversion, and is held as it is.
+function _jax_declared_value(ctx::_JaxContext, type, v::_PyVal)
+    _jax_translation_only(v) && return v
+    T = _jax_type_argument(ctx, type)
+    T isa Type || _jax_error("the declared type `", type, "` of a local is not a type", _jax_where(ctx))
+    _jax_declared_conversion(ctx, T, v)
+end
+
 function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
-    lhs isa Expr && lhs.head === :(::) && (lhs = lhs.args[1])
+    Meta.isexpr(lhs, :(::), 2) &&
+        return _jax_destructure!(ctx, lhs.args[1], _jax_declared_value(ctx, lhs.args[2], v))
     ctx.host === nothing || lhs isa Expr && lhs.head === :tuple ||
         return _host_assign!(ctx, lhs, v)
     if lhs isa Symbol
@@ -1762,7 +1772,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
         # `getproperty(x, :a)` does; `x` is computed once.
         bound = _jax_bind!(ctx, :record, v)
         for s in lhs.args[1].args
-            _jax_destructure!(ctx, s, _jax_property(ctx, bound, s))
+            _jax_destructure!(ctx, s, _jax_property(ctx, bound, _jax_typed_name(s) ? s.args[1] : s))
         end
         return
     end
@@ -2012,6 +2022,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
 end
 
 # `x[i...]`, or a typed array literal `T[a, b]`.
+# The entries of a literal `T[a, b]` as Julia converts them. An array of integers would
+# cut off what is no `T`; to a float type the array's own conversion is Julia's.
+_jax_literal_entries(ctx::_JaxContext, T, values) =
+    T isa Type && T <: Integer && isconcretetype(T) ?
+        _PyVal[v.T isa Type && v.T <: Real ? _jax_declared_conversion(ctx, T, v) : v for v in values] : values
 function _jax_expr(ctx::_JaxContext, ::Val{:ref}, ex)
     head = ex.args[1]
     if head isa Symbol && !_jax_has_local(ctx, head) && isdefined(ctx.source_module, head) &&
@@ -2021,6 +2036,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:ref}, ex)
         any(_jax_translation_only, values) &&
             _jax_error("storing a callable or type in an array has no JAX translation", _jax_where(ctx))
         dtype = _jax_dtype(T)
+        values = _jax_literal_entries(ctx, T, values)
         isempty(values) && ctx.host !== nothing && return _host_list(ctx, Vector{T})
         isempty(values) && return _PyVal("jnp.zeros((0,), dtype=" * dtype * ")", Vector{T})
         return _PyVal("jnp.asarray([" * join((v.code for v in values), ", ") *
@@ -2030,7 +2046,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:ref}, ex)
     if x.T isa _JaxCallable && x.T.f isa Type
         # A typed array literal whose element type is computed (`eltype(c)[]`).
         T = x.T.f
-        values = [_jax_expr(ctx, a) for a in ex.args[2:end]]
+        values = _jax_literal_entries(ctx, T, [_jax_expr(ctx, a) for a in ex.args[2:end]])
         isempty(values) && ctx.host !== nothing && return _host_list(ctx, Vector{T})
         isempty(values) && return _PyVal("jnp.zeros((0,), dtype=" * _jax_dtype(T) * ")", Vector{T})
         return _PyVal("jnp.asarray([" * join((v.code for v in values), ", ") * "], dtype=" *
@@ -3618,10 +3634,8 @@ function _jax_device_comprehension(ctx::_JaxContext, gen::Expr, hint::Symbol; st
 end
 
 # A typed comprehension `T[f(x) for x in xs]`: the comprehension, its
-# elements converted to `T`. On the host each element converts as Julia's
-# `convert` does (`nothing` and an inexact integer raise); in the JAX
-# functions only conversions that cannot fail (to a float type from any
-# real, to an integer type from an integer) cast the array.
+# elements converted to `T`. Each converts as Julia's `convert` does: one that
+# `T` does not hold raises.
 function _jax_expr(ctx::_JaxContext, ::Val{:typed_comprehension}, ex)
     T = _jax_type_operand(ctx, ex.args[1])
     gen = ex.args[2]
@@ -3631,12 +3645,10 @@ function _jax_expr(ctx::_JaxContext, ::Val{:typed_comprehension}, ex)
     v = _jax_expr(ctx, Expr(:comprehension, gen))
     E = _jax_eltype(v.T)
     E isa Type && E <: T && return v
-    T isa Type && T <: Number && E isa Type && E <: Real &&
-        (T <: AbstractFloat || T <: Integer && T !== Bool && E <: Integer) ||
+    T isa Type && isconcretetype(T) && T <: Union{AbstractFloat,Integer} && E isa Type && E <: Real ||
         _jax_error("converting the elements (`", E, "`) of `", ex, "` to `", T,
                    "` has no JAX translation", _jax_where(ctx))
-    _PyVal("jnp.asarray(" * v.code * ", dtype=" * _jax_dtype(T) * ")", Array{T,_jax_rank(v.T)},
-           v.static, v.extent, v.limit, v.padded)
+    _jax_declared_conversion(ctx, Array{T,_jax_rank(v.T)}, v)
 end
 
 # A loop's carried value `k` after the loop. An array padded past its
@@ -4668,7 +4680,7 @@ end
 # `(; a, b)`, a target that binds each name to the field of that name.
 _jax_property_destructuring(lhs) = lhs isa Expr && lhs.head === :tuple && length(lhs.args) == 1 &&
     lhs.args[1] isa Expr && lhs.args[1].head === :parameters &&
-    all(a -> a isa Symbol, lhs.args[1].args)
+    all(a -> a isa Symbol || _jax_typed_name(a), lhs.args[1].args)
 # The targets of a tuple target: its elements, or the names of `(; a, b)`.
 _jax_target_parts(target::Expr) =
     _jax_property_destructuring(target) ? target.args[1].args : target.args
