@@ -218,7 +218,9 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
             @test prepared_calls == count_per_lane * length(y)
             @test !isempty(caches(bound.plan))
             for (x, reference, derivative) in zip((q, -3 .* q, 2 .* q), expected, derivatives)
-                @test bound(x) == reference
+                # Without the calls the loop can use vector instructions, and
+                # `@simd` then adds the cells in another order.
+                @test bound(x) ≈ reference rtol = 1e-14
                 @test C.calls[] == prepared_calls
                 @test gradient(bound, x) == derivative
             end
