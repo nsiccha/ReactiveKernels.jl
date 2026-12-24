@@ -145,6 +145,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_entry_split.jl",
     "test_plate_fusion_reconvergence.jl",
     "test_nested_plate.jl",
+    "test_plate_in_blocks.jl",
     "test_plate_logsumexp_ties.jl",
     "test_cell_arrays.jl",
     "test_cell_fills.jl",

@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.309
+
+- Fixed a wrong result without a message: a `plate` in a `begin` block read a name that the
+  block sets from the kernel's inputs, where an input has the same name. In
+  `total = begin k = 2.0; sum(plate(v -> v * k, x)) end`, written with a `do` block, it took
+  the input `k`. So did `@node`. Without such an input the kernel stopped with an
+  `UndefVarError` when it was called. Both work now, also under `let`, where a `plate` was a
+  `MethodError`.
+- `@kernel` refuses a block that it cannot take apart, for example one that writes into an
+  array which the `plate` reads. The message names what needs a line of its own.
+
 ## 0.2.308
 
 - A WebGPU shader can read what another one computed, without a way through JavaScript.

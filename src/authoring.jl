@@ -6104,6 +6104,135 @@ _kernel_is_nonstraight_head(h) =
     h in (:if, :(&&), :(||), :for, :while, :comprehension, :generator, :try,
           :(->), :function, :do, :let, :quote)
 
+# The names that the straight-line code of `ex` assigns or, with `deep`, that any part of it binds: parameters
+# and loop variables too. A name counts as often as it is bound. `label`: `ex` stands in a tuple, `(k = 1,)`.
+function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = false)
+    ex isa Expr || return out
+    ex.head in (:quote, :inert) && return out
+    deep || !(_kernel_is_nonstraight_head(ex.head)) || return out
+    bound = Set{Symbol}()
+    if ex.head === :(=) ? !label : _plan_update_head(ex.head)
+        _kernel_assignment_names!(bound, ex.args[1])
+        deep && Meta.isexpr(ex.args[1], (:call, :where)) && _kernel_function_parameters!(bound, ex.args[1])
+    elseif ex.head in (:(->), :function)
+        _kernel_function_parameters!(bound, ex.args[1])
+    elseif ex.head === :try && ex.args[2] isa Symbol
+        push!(bound, ex.args[2])
+    end
+    append!(out, bound)
+    foreach(a -> _kernel_binders!(out, a, deep, ex.head in (:tuple, :parameters)), ex.args)
+    out
+end
+
+# `ex` with other names for some that it reads. Fields and keywords keep theirs: `(; k)` becomes `(; k = new)`.
+function _kernel_rename_reads(ex, names::Dict{Symbol,Symbol}, label::Bool = false)
+    ex isa Symbol && return get(names, ex, ex)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    renamed(a, inside = false) = _kernel_rename_reads(a, names, inside)
+    if ex.head === :kw || ex.head === :(=) && label
+        return Expr(ex.head, ex.args[1], renamed(ex.args[2]))
+    elseif Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
+        return Expr(:., renamed(ex.args[1]), ex.args[2])
+    elseif ex.head === :parameters
+        return Expr(:parameters, Any[a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : renamed(a, true) for a in ex.args]...)
+    end
+    Expr(ex.head, Any[renamed(a, ex.head === :tuple) for a in ex.args]...)
+end
+
+# The parts of `ex` that become statements of their own before the one they stand in: each `plate` and `@node`.
+function _kernel_lifted_parts!(parts::Vector{Any}, ex, mod, locals)
+    ex isa Expr || return parts
+    if Meta.isexpr(ex, :do, 2)
+        _kernel_call_binding(mod, ex.args[1], locals) === plate && push!(parts, ex)
+        return parts
+    elseif ex.head === :macrocall && mod isa Module && _kernel_is_node_macro(ex.args[1]) &&
+           _kernel_resolve_binding(mod, ex.args[1]) === var"@node"
+        push!(parts, ex.args[end])
+        return parts
+    end
+    _kernel_is_nonstraight_head(ex.head) || foreach(a -> _kernel_lifted_parts!(parts, a, mod, locals), ex.args)
+    parts
+end
+
+# The statements of a block, with those of the blocks that stand in it as statements.
+_kernel_block_steps(ex) = Meta.isexpr(ex, :block) ?
+    reduce(append!, map(_kernel_block_steps, ex.args); init = Any[]) : _kernel_is_line(ex) ? Any[] : Any[ex]
+
+# A `plate` or `@node` becomes a statement of its own before the one it stands in. In
+#
+#     total = begin
+#         k = length(y)
+#         sum(plate(x) do v v * k end)
+#     end
+#
+# it would leave the block that sets `k`, and read an input `k` of the kernel in its place, or nothing. So the
+# statements of such a block go before it, each name under a new one that nothing else has. That needs plain
+# assignments that set each name once and write into no array. Any other block is refused. A `let` is such a block too.
+function _kernel_unfold_blocks(block, mod, locals)
+    Meta.isexpr(block, :block) || return block
+    result = Any[]
+    for statement in block.args
+        _kernel_unfold_block!(result, statement, mod, locals)
+    end
+    length(result) == length(block.args) ? block : Expr(:block, result...)
+end
+function _kernel_unfold_block!(result, statement, mod, locals)
+    whole = Meta.isexpr(statement, :return, 1) ? 1 : Meta.isexpr(statement, :(=), 2) ? 2 : 0
+    whole == 0 && return push!(result, statement)
+    body = statement.args[whole]
+    scoped = Meta.isexpr(body, :let, 2)
+    parts = _kernel_lifted_parts!(Any[], scoped ? body.args[2] : body, mod, locals)
+    scoped && filter!(part -> Meta.isexpr(part, :do), parts)
+    isempty(parts) && return push!(result, statement)
+    steps = scoped ? append!(_kernel_block_steps(body.args[1]), _kernel_block_steps(body.args[2])) : _kernel_block_steps(body)
+    names = Set{Symbol}()
+    foreach(step -> union!(names, _kernel_binders!(Symbol[], step, false)), steps)
+    read = Symbol[]
+    foreach(part -> union!(read, _kernel_free_ports(part, names)), parts)
+    scoped || !isempty(read) || return push!(result, statement)
+    # The last statement gives the value, also as `s = value`.
+    Meta.isexpr(steps[end], :(=), 2) && steps[end].args[1] isa Symbol && (steps[end] = steps[end].args[2])
+    if !((scoped || Meta.isexpr(body, :block)) && _kernel_plain_steps(steps, mod, names) &&
+         !_any_of(name -> name in read, _kernel_binders!(Symbol[], steps[end], false)))
+        set = isempty(read) ? sort!(collect(names)) : read
+        shown = join(("`$name`" for name in set), ", ", " and ")
+        throw(ArgumentError(string("@kernel: `", _kernel_shown_statement(statement), "` sets ", shown,
+            isempty(read) ? " in a `let` with a `plate`" : " and has a `plate` or `@node` that reads $(length(set) == 1 ? "it" : "them")",
+            ". A `plate` and a `@node` are computed before the statement they stand in. Give ", shown,
+            " a line of $(length(set) == 1 ? "its" : "their") own in the kernel, before this one.")))
+    end
+    given = Dict{Symbol,Symbol}()
+    for step in steps[1:end-1]
+        value = _kernel_rename_reads(step.args[2], given)
+        for name in _kernel_assignment_names!(Set{Symbol}(), step.args[1])
+            given[name] = _kernel_gensym(name)
+        end
+        _kernel_unfold_block!(result, Expr(:(=), _kernel_rename_reads(step.args[1], given), value), mod, locals)
+    end
+    value = _kernel_rename_reads(steps[end], given)
+    _kernel_unfold_block!(result, Expr(statement.head, statement.args[1:whole-1]..., value), mod, locals)
+end
+# Whether each step but the last is a plain assignment that can be a statement of the kernel: it sets names that
+# nothing else in the block binds, no step writes into an array of another one, and none reads what a later one sets,
+# as a function does that is called after it.
+function _kernel_plain_steps(steps, mod, names)
+    counts, later = _kernel_binders!(Symbol[], Expr(:block, steps...), true), Set{Symbol}()
+    once(name) = name isa Symbol && count(==(name), counts) == 1
+    for k in length(steps):-1:1
+        step = steps[k]
+        isempty(_written_values(step, mod, names)) && isempty(_kernel_free_ports(step, later)) || return false
+        k == length(steps) && continue
+        Meta.isexpr(step, :(=), 2) || return false
+        target = Meta.isexpr(step.args[1], :(::), 2) ? step.args[1].args[1] : step.args[1]
+        Meta.isexpr(target, :tuple) ? _all_of(once, target.args) : once(target) || return false
+        set = _kernel_assignment_names!(Set{Symbol}(), target)
+        Meta.isexpr(step.args[2], :(->)) && !isempty(_kernel_free_ports(step.args[2], set)) && return false
+        union!(later, set)
+    end
+    true
+end
+
 # Promote every GENUINE RK `@node(expr)` in a recipe block into a distinct hygienic
 # recipe node immediately before its enclosing statement, replacing each occurrence
 # with its node name. Three soundness rules
@@ -6338,7 +6467,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
     # for bodies with no `@node` (or only foreign `@node`).
-    block = _kernel_normalize_call_kwargs(_kernel_lift_nodes(block, mod))
+    block = _kernel_normalize_call_kwargs(_kernel_lift_nodes(_kernel_unfold_blocks(block, mod, authored_names), mod))
     raw_statements = block isa Expr && block.head === :block ? block.args : Any[block]
     unread = Set{Symbol}()
     raw_statements = _kernel_property_statements(_kernel_desugar_loops(raw_statements, mod), mod,
