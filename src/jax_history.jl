@@ -109,6 +109,73 @@ function _jax_history_element(ctx, name, seq, layout, position)
     _jax_with_origin(v, _JaxHistoryIndex(layout.token, "1", "1", start, start, String[], v))
 end
 
+# Whether the history index `code`, at least `lowest` in every step (`nothing`
+# when that is not known), is at least 1 wherever the code being emitted runs:
+# by itself, or because a condition it runs under says so.
+function _jax_history_started(ctx, code, lowest)
+    lowest !== nothing && lowest >= 1 && return true
+    index = _jax_py_expr(code)
+    index === nothing && return false
+    term, offset = _jax_integer_offset(index)
+    bound = lowest === nothing ? nothing : lowest - offset
+    for (scope, condition) in Iterators.flatten((_JAX_GUARDS, _JAX_FACTS))
+        _jax_scope_within(ctx.scope, scope) || continue
+        for part in _jax_conjuncts(condition)
+            bound = _jax_integer_floor(_jax_py_expr(part), term, bound)
+        end
+    end
+    bound !== nothing && bound + offset >= 1
+end
+# The parts of a Python condition that all hold where it does. Each is parsed
+# on its own: one that has no spelling in Julia (`a if c else b`) hides none
+# of the others.
+function _jax_conjuncts(code::AbstractString)
+    prefix = "jnp.logical_and("
+    startswith(code, prefix) && endswith(code, ")") && !occursin('\\', code) || return [String(code)]
+    inner = code[nextind(code, lastindex(prefix)):prevind(code, lastindex(code))]
+    depth, quoted, comma = 0, false, 0
+    for (i, c) in pairs(inner)
+        c == '"' && (quoted = !quoted)
+        quoted && continue
+        depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0
+        # The closing parenthesis is not the one that `prefix` opened.
+        depth < 0 && return [String(code)]
+        c == ',' && depth == 0 && comma == 0 && (comma = i)
+    end
+    comma == 0 && return [String(code)]
+    [_jax_conjuncts(inner[1:prevind(inner, comma)]); _jax_conjuncts(lstrip(inner[nextind(inner, comma):end]))]
+end
+# A parsed integer `x + 2`, `x - 2` or `x` as the term `x` and its literal offset.
+function _jax_integer_offset(ex)
+    Meta.isexpr(ex, :call, 3) && ex.args[1] in (:+, :-) && ex.args[3] isa Int || return ex, 0
+    ex.args[2], ex.args[1] === :+ ? ex.args[3] : -ex.args[3]
+end
+# The greatest literal the integer `term` is known to reach where the parsed
+# `condition` holds (or fails, for `holds = false`), given that it is at least
+# `known`; `nothing` when there is none.
+function _jax_integer_floor(condition, term, known; holds::Bool = true)
+    Meta.isexpr(condition, :call) || return known
+    f, args = condition.args[1], condition.args[2:end]
+    f == :(jnp.logical_not) && length(args) == 1 &&
+        return _jax_integer_floor(only(args), term, known; holds = !holds)
+    # Every part of a conjunction holds, and none of a disjunction that fails.
+    joined = holds ? (:(jnp.logical_and), :&) : (:(jnp.logical_or), :|)
+    f in joined && return foldl((k, c) -> _jax_integer_floor(c, term, k; holds), args; init = known)
+    f isa Symbol && length(args) == 2 || return known
+    a, b = args
+    if a isa Int
+        f, a, b = get(_JAX_MIRRORED_COMPARISON, f, f), b, a
+    end
+    b isa Int || return known
+    x, offset = _jax_integer_offset(a)
+    x == term || return known
+    holds || (f = get(_JAX_NEGATED_COMPARISON, f, f === :(==) ? :(!=) : f === :(!=) ? :(==) : :none))
+    c = b - offset
+    f === :(!=) && return known == c ? c + 1 : known
+    bound = f in (:>=, :(==)) ? c : f === :> ? c + 1 : return known
+    known === nothing ? bound : max(known, bound)
+end
+
 function _jax_history_read!(ctx, x, indices)
     length(indices) == 1 || return nothing
     index = only(indices)
@@ -121,6 +188,12 @@ function _jax_history_read!(ctx, x, indices)
     layout = x.origin
     h isa _JaxHistoryIndex && h.scan == layout.token && h.divisor == h.multiplier ||
         return _jax_index(ctx, _jax_with_origin(x, nothing), [v])
+    # The rolling buffer has a slot for any index: a read before the first
+    # entry raises here, as the full history's bounds check does. In
+    # `t > 1 ? earlier[t - 1] : 0.0` the condition rules that out.
+    _jax_history_started(ctx, v.code, tryparse(Int, h.lo)) || _jax_call(ctx, _runtime_check,
+        [_PyVal("(" * v.code * " >= 1)", Bool),
+         _PyVal(repr("BoundsError: a scan's history read before its first entry"), BoundsError)])
     # Branches have independent local name sets. An access placeholder is
     # unique across those scopes, including nested history scans.
     token = _jax_private_identifier(ctx.mod.used, :history_read)
