@@ -234,9 +234,11 @@ _plate_call(k, xs, μ, logσ) = k(xs, μ, logσ)
         @test !isempty(loops)
         @test any(s -> _names_recipe(s, 1), pre)
         @test !any(s -> _names_recipe(s, 1), loops)
+        # The part of the density that no element changes goes ahead as well.
+        @test any(s -> _names_recipe(s, 3), pre)
         # The batch-dependent recipes DO run in the loop.
         @test all(s -> _names_recipe(s, 2), loops)
-        @test all(s -> _names_recipe(s, 3), loops)
+        @test all(s -> _names_recipe(s, 4), loops)
     end
 
     @testset "no per-element materialization (allocation is O(1) in the batch)" begin

@@ -7544,7 +7544,7 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
         foldl((left, right) -> Expr(:&&, left, right), checks),
         Expr(:block, direct_loop), Expr(:block, loop))
     arrays = [valtype(callvalues[position]) for (position, prepared) in enumerate(prepared_arguments)
-              if prepared !== nothing && haskey(mapping, prepared)]
+              if _symbol_haskey(mapping, prepared)]
     # One batched argument: the plate's axes are its own, so broadcasting never
     # extrudes it, and the one loop reads it directly with no check.
     if count(!isnothing, raw_arguments) == 1
@@ -7572,10 +7572,11 @@ function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
     # only keeps a check. `x[i] = v` and `x.f = v` assign no name.
     unknown(target) = Meta.isexpr(target, (:ref, :.)) ||
         foreach(n -> definitions[n] = nothing, _kernel_collect_symbols!(Set{Symbol}(), target))
-    if ex.head === :(=) && ex.args[1] isa Symbol
-        definitions[ex.args[1]] = haskey(definitions, ex.args[1]) ? nothing : ex.args[2]
-    elseif _kernel_assignment_head(ex.head) || ex.head in (:->, :function)
-        unknown(ex.args[1])
+    target = isempty(ex.args) ? nothing : first(ex.args)
+    if ex.head === :(=) && target isa Symbol
+        definitions[target] = haskey(definitions, target) ? nothing : ex.args[2]
+    elseif _kernel_assignment_head(ex.head) || ex.head === :-> || ex.head === :function
+        unknown(target)
     end
     foreach(a -> _plate_cell_definitions!(definitions, a), _assignment_children(ex))
     # After its header, which reads as an assignment.

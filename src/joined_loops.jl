@@ -222,6 +222,12 @@ struct _JoinedContext
     # Steps whose buffer only steps and sums read.
     private::Set{Symbol}
 end
+# Whether a statement gives a value a second name, and the value it names.
+_joined_same(ctx, statement) = _symbol_haskey(ctx.same, _assignment_symbol(statement))
+function _joined_second(ctx, statement)
+    value = _assignment_symbol(statement) === nothing ? nothing : statement.args[2]
+    value isa Symbol ? _joined_name(ctx, value) : nothing
+end
 _joined_name(ctx::_JoinedContext, x) = x
 _joined_name(ctx::_JoinedContext, x::Symbol) =
     haskey(ctx.same, x) ? _joined_name(ctx, ctx.same[x]) : x
@@ -314,7 +320,7 @@ function _joined_private!(ctx::_JoinedContext, statements, definitions)
         node = _joined_step(ctx, statement)
         if node !== nothing && haskey(definitions, node.name)
             push!(ctx.private, node.name)
-        elseif !(Meta.isexpr(statement, :(=), 2) && haskey(ctx.same, statement.args[1]))
+        elseif !_joined_same(ctx, statement)
             rest = _joined_sums!(_JoinedNode[], ctx, statement; private = nothing)
             foreach(v -> push!(handed_on, _joined_name(ctx, v)), _nonalloc_mentions!(Set{Symbol}(), rest))
         end
@@ -419,7 +425,7 @@ end
 # to a name that has several. A declaration (`local lp::Float64`) does neither.
 _joined_barrier(statement, ctx::_JoinedContext, definitions) =
     !(statement isa LineNumberNode || Meta.isexpr(statement, :local)) &&
-    (_sweep_barrier(statement, ctx.prog, ctx.recipes) || !haskey(definitions, statement.args[1]))
+    (_sweep_barrier(statement, ctx.prog, ctx.recipes) || !_symbol_haskey(definitions, statement.args[1]))
 
 # The statements, with each sum that stands behind one that may write memory
 # taken to the first such statement after its vectors are filled. Only a sum of
@@ -438,8 +444,7 @@ function _joined_early_sums(ctx::_JoinedContext, statements, definitions)
             made[node.name] = k
             continue
         end
-        Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol &&
-            haskey(ctx.same, statement.args[1]) && continue
+        _joined_same(ctx, statement) && continue
         sums = _JoinedNode[]
         rest = _joined_sums!(sums, ctx, statement)
         for v in _nonalloc_mentions!(Set{Symbol}(), rest)
@@ -522,8 +527,8 @@ function _joined_segment!(statements, ctx::_JoinedContext, all_, range, definiti
         else
             names = _nonalloc_mentions!(Set{Symbol}(), item)
             here = known(names)
-            Meta.isexpr(item, :(=), 2) && item.args[1] isa Symbol && !haskey(ctx.same, item.args[1]) &&
-                (level[item.args[1]] = here)
+            name = _assignment_symbol(item)
+            name === nothing || haskey(ctx.same, name) || (level[name] = here)
         end
         push!(levels, here)
     end
@@ -540,8 +545,7 @@ function _joined_segment!(statements, ctx::_JoinedContext, all_, range, definiti
     stored = Set{Symbol}()
     note(names) = foreach(n -> push!(stored, _joined_name(ctx, n)), names)
     for item in order
-        item isa Int || Meta.isexpr(item, :(=), 2) && item.args[2] isa Symbol &&
-            haskey(steps, _joined_name(ctx, item.args[2])) || note(_nonalloc_mentions!(Set{Symbol}(), item))
+        item isa Int || _symbol_haskey(steps, _joined_second(ctx, item)) || note(_nonalloc_mentions!(Set{Symbol}(), item))
     end
     for k in last(range)+1:length(all_)
         note(_nonalloc_mentions!(Set{Symbol}(), all_[k]))
@@ -559,9 +563,8 @@ function _joined_segment!(statements, ctx::_JoinedContext, all_, range, definiti
         for (item, at) in zip(order, levels)
             at == here && !(item isa Int) || continue
             # A second name of an array that is not stored has no reader left.
-            Meta.isexpr(item, :(=), 2) && item.args[2] isa Symbol &&
-                haskey(steps, _joined_name(ctx, item.args[2])) &&
-                !(_joined_name(ctx, item.args[2]) in stored) && continue
+            array = _joined_second(ctx, item)
+            _symbol_haskey(steps, array) && !_symbol_in(array, stored) && continue
             push!(statements, item)
         end
     end
@@ -589,7 +592,7 @@ function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNo
     loop = _JoinedLoop{types(steps),Tuple{(node.T for node in steps)...},
                        types(sums),Tuple{(node.T for node in sums)...}}()
     push!(statements, Expr(:(=), rows, Expr(:call, here(:_joined_length), vectors...)))
-    sized = map(x -> x in vectors ? x : nothing, operands)
+    sized = map(x -> _symbol_in(x, vectors) ? x : nothing, operands)
     arrays = map(enumerate(steps)) do (k, node)
         node.name in stored || return nothing
         j = _step!(ctx.prog, _CollectStep{node.T,1}(), _nonalloc_slot(node.array))

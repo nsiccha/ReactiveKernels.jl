@@ -503,7 +503,7 @@ function _cell_array_gather_indices(statements, i, names, aliases, assigned)
                 rhs.args[2] isa Symbol && _symbol_in(rhs.args[2], names)
             index = rhs.args[3]
             index isa Symbol && !_symbol_in(index, names) || return nothing
-            count = get(assigned, index, 0)
+            count = _symbol_get(assigned, index, 0)
             count == 0 || count == 1 && _any_of(s -> _assignment_symbol(s) === index,
                                                 @view statements[1:i-1]) || return nothing
             _symbol_in(index, indices) || push!(indices, index)
@@ -622,13 +622,16 @@ function _plate_argument_sources(statements)
         lhs === nothing && continue
         rhs = statement.args[2]
         if Meta.isexpr(rhs, :call, 2) && rhs.args[1] == GlobalRef(Base, :broadcastable) && rhs.args[2] isa Symbol
-            names[lhs] = rhs.args[2]
+            names[lhs] = rhs.args[2]::Symbol
         elseif Meta.isexpr(rhs, :call, 2) && rhs.args[1] == _cell_array_ref(:_plate_require_axes) &&
                 Meta.isexpr(rhs.args[2], :call, 2) &&
                 rhs.args[2].args[1] == _cell_array_ref(:_plate_broadcast_shape) &&
                 Meta.isexpr(rhs.args[2].args[2], :tuple)
-            raws = Any[last(a.args) for a in rhs.args[2].args[2].args if Meta.isexpr(a, :call, 2)]
-            filter!(r -> r isa Symbol && haskey(names, r), raws)
+            raws = Symbol[]
+            for a in rhs.args[2].args[2].args
+                raw = Meta.isexpr(a, :call, 2) ? last(a.args) : nothing
+                raw isa Symbol && haskey(names, raw) && push!(raws, raw)
+            end
             for raw in raws
                 others = Symbol[names[r] for r in raws if r !== raw]
                 isempty(others) || any(p -> first(p) === raw, sources) ||

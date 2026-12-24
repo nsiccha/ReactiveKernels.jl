@@ -163,7 +163,7 @@ end
     @test S.geometric(1.0).logpdf(0) == 0
     @test S.geometric(1.0).logpdf(1) == -Inf
     @test S.binomial(10, 1e-17).ccdf(0) ≈ 1e-16 rtol = 1e-14
-    @test S.binomial(10, 1e-17).cdf(0) == 1
+    @test S.binomial(10, 1e-17).cdf(0) == 1 - 1e-16
     @test S.binomial(10, 0.3).cdf(3) ≈ sum(binomial(10, k) * 0.3^k * 0.7^(10 - k) for k in 0:3) rtol = 1e-14
     for p in (0.1, 0.5, 0.9)
         @test S.standard_student_t(Inf).quantile(p) == S.standard_normal.quantile(p)

@@ -2377,7 +2377,7 @@ function _kernel_applied_functions(@nospecialize(f), arguments)
        f === minimum || f === any || f === all || f === count || f === extrema ||
        f === findfirst || f === findlast || f === findall || f === filter ||
        f === argmax || f === argmin ||
-       f isa Function && nameof(f) === :mean && nameof(parentmodule(f)) === :Statistics
+       f isa Function && _nameof(f) === :mean && nameof(_parentmodule(f)) === :Statistics
         length(arguments) >= 2 && return Any[(1, arguments[2:end])]
     elseif f === mapreduce || f === mapfoldl || f === mapfoldr
         length(arguments) >= 3 &&
