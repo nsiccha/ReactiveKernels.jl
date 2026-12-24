@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.301
+
+- `jax_source` and `cpp_source` of a loop whose body assigns the loop's own
+  variable. In Julia each pass binds the variable anew, and
+  `for i in a, j in b` binds both `i` and `j` anew in every pass. JAX kept an
+  assigned `i` for the next `j`, so its numbers were wrong without an error;
+  C++ did not compile, or was wrong too for a pattern such as
+  `for (i, v) in enumerate(x), j in b`. Both now give the numbers of `prepare`,
+  also with `break` and with inner ranges that read `i`.
+- `jax_source` of a loop whose body declares a name `local` that another
+  variable outside the loop has too: the outer one keeps its value. It took the
+  value of the last pass, also in loops over data that is known before the
+  kernel runs.
+- A loop that does neither is printed as before.
+
 ## 0.2.300
 
 - **Faster:** `js_source` modules no longer repeat work whose size grows with the
