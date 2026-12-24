@@ -3,6 +3,7 @@
 # JAX always runs. Every other target runs an ordinary branch for both.
 module JAXSeldomTests
 using ReactiveKernels, ReactiveKernels.Procedures, LinearAlgebra, Test
+import ReactiveKernelsJS
 include("jax_python.jl")
 
 # A factor made anew when the metric has changed, and one with no mark.

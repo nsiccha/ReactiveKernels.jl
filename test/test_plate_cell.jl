@@ -694,12 +694,15 @@ end
     joined = plate(eachindex(x), x) do i, xi
         scaled[i] + _cell_data_double(xi)
     end
-    total::Float64 = sum(named) + sum(part) + sum(row) + sum(joined)
+    fixed = plate(x) do xi
+        _cell_data_double(xi)
+    end
+    total::Float64 = sum(named) + sum(part) + sum(row) + sum(joined) + sum(fixed)
 end
 
 @testset "plate_cell: data-only work in the cell's body runs once, at preparation" begin
     x, w = [1.0, 2.0, 3.0], [0.1, 0.2, 0.3]
-    for (name, calls) in ((:named, 0), (:part, 0), (:row, 0), (:joined, 1))
+    for (name, calls) in ((:named, 0), (:part, 0), (:row, 0), (:joined, 1), (:fixed, 0))
         spec = plate_cell(_cell_data_body, name; index = :i, name = :cell, locality = :error)
         whole = prepare(_cell_data_body; have = (:a, :w, :x), want = name, bound = (; x))
         k = prepare(spec; have = (:a, :w, :x, :i), want = :cell, bound = (; x))

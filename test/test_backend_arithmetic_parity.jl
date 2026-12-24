@@ -1,6 +1,7 @@
 module TestBackendArithmeticParity
 
 using ReactiveKernels
+import ReactiveKernelsJS
 using Test
 include("jax_python.jl")
 
@@ -155,7 +156,7 @@ end
     x, y = [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]
     for (k, args) in ((ordinary_dots_scalar, (2.0, 3.0)), (ordinary_dots_array, (x, y)))
         rk_jax_available() && @test jax_value(k, (:x, :y), args).value == (args[1] .. args[2])
-        ReactiveKernels._js_default_node() !== nothing &&
+        ReactiveKernelsJS.default_node() !== nothing &&
             @test js_value(k, (:x, :y), args) == (args[1] .. args[2])
     end
     @test_throws ReactiveKernels.JAXEmissionError jax_source(multiply_vectors; have = (:x, :y), want = :z)
@@ -196,7 +197,7 @@ end
     else
         @test_skip false
     end
-    if ReactiveKernels._js_default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
         @test js_value(add_vectors, (:x, :y), (x, y)) == x + y
         @test_throws ErrorException js_value(add_vectors, (:x, :y), (x, [1.0]))
     else
@@ -217,7 +218,7 @@ end
         else
             @test_skip false
         end
-        if ReactiveKernels._js_default_node() !== nothing
+        if ReactiveKernelsJS.default_node() !== nothing
             @test js_value(k, (:x,), (input,)) == expected
         else
             @test_skip false
@@ -227,7 +228,7 @@ end
     # performs the literal-power lowering, even though both resolve to `^`.
     for k in (qualified_power, aliased_power)
         rk_jax_available() && @test_throws ErrorException jax_value(k, (:x,), ([2, 4],))
-        ReactiveKernels._js_default_node() !== nothing &&
+        ReactiveKernelsJS.default_node() !== nothing &&
             @test_throws ErrorException js_value(k, (:x,), ([2, 4],))
     end
     if rk_jax_available()

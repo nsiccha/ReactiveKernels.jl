@@ -7,7 +7,8 @@ module ProcedureDriverTests
 # `RK_JAX_PYTHON` names a Python with JAX. Node.js is found as `js_run` finds it.
 
 using ReactiveKernels
-using ReactiveKernels: js_driver, js_run, js_source
+import ReactiveKernelsJS
+using ReactiveKernels: Emission, js_driver, js_run, js_source
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresJAX
 using Test
@@ -15,7 +16,7 @@ using Test
 include("procedure_cases.jl")
 include("procedure_jax_runs.jl")
 
-const NODE = ReactiveKernels._js_default_node() !== nothing
+const NODE = ReactiveKernelsJS.default_node() !== nothing
 const V, M = Vector{Float64}, Matrix{Float64}
 
 # A descent that asks for a slope before its loop and in it, and for another
@@ -105,6 +106,19 @@ def check(got, want):
         g = np.asarray(g)
         assert g.dtype == w.dtype and g.shape == w.shape and np.allclose(g, w, rtol=1e-12, atol=0), (g, w)
 """
+
+@testset "a driver is asked of its back end like every other source" begin
+    for (target, driver, package) in ((:jax, ReactiveKernels.jax_driver, "ReactiveKernelsJAX"), (:js, js_driver, "ReactiveKernelsJS"))
+        @test Base.return_types(driver, Tuple{Cut}) == [String]
+        backend = pop!(Emission.TARGETS, target)
+        try
+            @test_throws Emission.MissingTargetError(target, nameof(driver)) driver(CUT)
+            @test_throws "using $package" driver(CUT)
+        finally
+            Emission.register_target!(target, backend)
+        end
+    end
+end
 
 @testset "a Python loop makes the calls of two host functions" begin
     source, driver = jax_source(CUT.procedure; static = :room), jax_driver(CUT)

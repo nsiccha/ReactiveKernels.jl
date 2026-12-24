@@ -1,6 +1,7 @@
 module StructuredChildCallTests
 
 using ReactiveKernels, Test, Enzyme, Libdl
+import ReactiveKernelsJS
 include("jax_python.jl")
 
 @kernel pair(x, y) = begin
@@ -159,7 +160,7 @@ end
 @testset "JavaScript structured child-call values" begin
     for (_, spec, reference) in CASES
         source = ReactiveKernels.js_source(spec; want=:result)
-        if ReactiveKernels._js_default_node() === nothing
+        if ReactiveKernelsJS.default_node() === nothing
             @test_skip "Node is needed"
         else
             for (p, result) in zip(POINTS, ReactiveKernels.js_run(source, :kernel, POINTS))
@@ -348,7 +349,7 @@ end
     for (name, spec, reference, _) in NULLARY_CASES
         name === :nullary_cells_arm && continue
         source = ReactiveKernels.js_source(spec; want=:result)
-        if ReactiveKernels._js_default_node() === nothing
+        if ReactiveKernelsJS.default_node() === nothing
             @test_skip "Node is needed"
         else
             for (p, result) in zip(POINTS, ReactiveKernels.js_run(source, :kernel, POINTS))
@@ -574,7 +575,7 @@ end
     for (name, spec, reference, _) in ELEMENT_CASES
         name in (:elem_regions, :elem_reduced_init) && continue
         source = ReactiveKernels.js_source(spec; want=:result)
-        if ReactiveKernels._js_default_node() === nothing
+        if ReactiveKernelsJS.default_node() === nothing
             @test_skip "Node is needed"
         else
             for (p, result) in zip(ELEMENT_POINTS, ReactiveKernels.js_run(source, :kernel, ELEMENT_POINTS))

@@ -2089,8 +2089,11 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     analysis = _plate_analysis(rewrites, analysis_key, recipe, op, original_excluded,
                                bound, bound_types)
     analysis === nothing && return nothing
-    # The whole plate's value is not one cell's.
-    one_cell && analysis.whole && return nothing
+    # A cell whose result is data-only reads its own position of the cached
+    # column. An array result would be bind-time storage in the evaluation's
+    # output, so such a cell stays as it is.
+    one_cell && analysis.whole && analysis.cell_types[analysis.want_id] <: AbstractArray &&
+        return nothing
     refused = copy(analysis.refused)
     arguments = copy(original_arguments)
     inner = analysis.inner
@@ -2184,7 +2187,8 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     retry_nonfinite && continue
     break
     end
-    (; excluded, residual, frontier, whole) = analysis
+    (; excluded, residual, frontier) = analysis
+    whole = analysis.whole && !one_cell
 
     # A whole-plate value is computed by the same plate over its bound inputs
     # alone; its unread live atomic inputs are dropped.
@@ -3296,7 +3300,7 @@ its data-only values are computed at every position once per binding, and the
 cell reads its own. It visits only its own positions, so an exception at any
 position keeps the original cell. A statement that reads a live captured array
 is not split, since the cell reads that array at its own rows only where the
-authored expression shows the read; a cell result that is data-only as a whole
+authored expression shows the read. A cell whose result is a data-only array
 also stays as authored.
 
 The pass only transforms the plan: it adds no runtime wrapper and never

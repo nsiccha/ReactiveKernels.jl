@@ -27,6 +27,16 @@ const elementwise = RK._FlatPPL._flatppl_elementwise
 # `translate_input(x::YourType)` returns it.
 const translate_input = RK._FlatPPL._flatppl_input
 
+# What a package that writes a program's data asks. `input_parts(y)` takes what
+# `translate_input` returned. For a value that the program holds as a record it
+# returns the parts, each as `name => value`: the fields of a named tuple or a
+# struct, or `v1`, `v2` and so on for the entries of a tuple or of a vector of
+# structs. For any other value it returns `nothing`. Call `translate_input` on
+# each part's value too. `is_field_name(name)` tells whether FlatPPL can spell
+# the name of a part; a program cannot read a part without such a name.
+const input_parts = RK._FlatPPL.input_parts
+const is_field_name = RK._FlatPPL.has_field_name
+
 # What a translation reads and writes: a number or vector, a matrix, a value per
 # plate cell. `input_operand(name, data)` is the operand of an input.
 const Operand = RK._FlatPPL.Term

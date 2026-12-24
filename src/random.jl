@@ -9,7 +9,7 @@
 # joined high word first. The block comes from established implementations:
 # Random123.jl natively, a transcription of D. E. Shaw Research's Random123
 # `threefry.h` in emitted C++ (`src/cpp_random.jl`) and emitted JavaScript
-# (`src/js_random.jl`), and JAX's own `threefry_2x32`, its default generator,
+# (`packages/ReactiveKernelsJS/src/js_random.jl`), and JAX's own `threefry_2x32`, its default generator,
 # in `jax_source` (`src/jax_random.jl`). The tests check all four against
 # Random123's known-answer vectors.
 #
