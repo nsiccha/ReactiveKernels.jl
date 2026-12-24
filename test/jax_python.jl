@@ -244,10 +244,21 @@ function rk_jax_test_cases(cases)
     close_to(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-10, atol = 1e-12)
     differences(f, u::Number) = first(rk_fd_gradient(v -> f(v[1]), [u]))
     differences(f, u) = rk_fd_gradient(f, u)
-    got = rk_jax_evaluate_cases([(; src = source(c), c.args, grad = c.grad !== false, prepare = !isempty(c.data))
-                                 for c in cases])
+    # A program that is refused is the failure of its case, not of all of them.
+    sources = map(cases) do c
+        try
+            source(c)
+        catch e
+            e isa JAXEmissionError || rethrow()
+            e
+        end
+    end
+    emitted = findall(s -> !(s isa JAXEmissionError), sources)
+    got = Any[(; refused = s) for s in sources]
+    got[emitted] = rk_jax_evaluate_cases([(; src = sources[k], cases[k].args, grad = cases[k].grad !== false,
+                                           prepare = !isempty(cases[k].data)) for k in emitted])
     @testset "$(c.name)" for (c, g) in zip(cases, got)
-        native(u) = prepare(c.kernel; want = c.want)(u, c.args[2:end]...)
+        native(u) = prepare(c.kernel; want = c.want, type_stability_level = :rk)(u, c.args[2:end]...)
         expected = try
             native(c.args[1])
         catch e
