@@ -13237,11 +13237,14 @@ end
 # Emit every recipe of plan `p` into the current scope. Device code lowers a
 # gathered row sum as the one operation the plan rewrite makes of it
 # (`_gathered_sum_plan`); `prepare_data`'s host code keeps the statements.
-function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
+# With `fixed`, a scan step's `_JaxFixedWork`, the recipes that every step would
+# compute alike are left there, for the caller to emit once.
+function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing, fixed = nothing)
     if ctx.host === nothing && _has_plate_cells(p)
         p = _cell_row_plan(_jax_error, p, [_jax_argument_type(_jax_lookup(ctx, p.graph, v)) for v in p.have])
     end
     ctx.host === nothing && (p = _gathered_sum_plan(p))
+    done = fixed === nothing || !isempty(ctx.mod.regions) ? () : _jax_fixed_work!(ctx, p, fixed)
     pending = copy(p.checks)
     run_check!(c) = _jax_input_check!(ctx, p.graph, c)
     run_checks!() = _emit_ready_checks!(run_check!, pending,
@@ -13260,6 +13263,7 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
         _jax_demanded_recipes!(ctx, p, demand, labels, "\"all\"", available)
     else
         for recipe in p.recipes
+            recipe.id in done && continue
             first_cell === nothing ? _jax_plan_recipe!(ctx, p, recipe) :
                 _host_cell_recipe!(ctx, p, recipe, first_cell)
             run_checks!()
@@ -14537,6 +14541,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     # extent masks, as a padded group's loop does.
     position = isempty(extent) ? "" : _jax_identifier(inner.used, :position)
     isempty(position) || push!(unpack, position)
+    fixed = _JaxFixedWork((1 + length(iterated)) .+ eachindex(shared), String[])
     recipe_saved = ctx.recipe
     effects_before = _JAX_EFFECTS[]
     static_before = _JAX_STATIC_EFFECTS[]
@@ -14544,7 +14549,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     wants = try
         # JAX runs a padded step too, on entries past the sequence's end. Its
         # checks hold there, as native code never takes that step.
-        isempty(position) ? _jax_plan!(ctx, body) :
+        isempty(position) ? _jax_plan!(ctx, body; fixed) :
             _jax_with_lane(() -> _jax_plan!(ctx, body), inner, position * " < " * extent)
         [_jax_lookup(ctx, body.graph, v) for v in body.want]
     finally
@@ -14586,6 +14591,14 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     # replayed step runs a check again only after it passed (todo 0yvz74f).
     shapes_checked = !pure && !recipe.effectful && !any(r -> r.effectful, body.recipes) &&
         _JAX_EFFECTS[] - effects_before == _JAX_STATIC_EFFECTS[] - static_before
+    # JAX otherwise traces the step even for zero steps, including indexed
+    # reads of an empty shared row. Numeric outputs have a known empty shape.
+    E = _jax_typeof(wants[2])
+    empty = E <: Number ? _jax_no_values(E, false) :
+        _jax_numeric_namedtuple(E) || _jax_numeric_tuple(E) ?
+        "(" * join((_jax_no_values(F, false) for F in fieldtypes(E)), ", ") * ",)" : nothing
+    steps = width === nothing ? _jax_mapped_array(inputs[first(iterated)]) * ".shape[0]" : width
+    _jax_emit_fixed!(outer, inner, fixed, empty === nothing ? nothing : _jax_nonempty("1", steps))
     if !subject_scan && any(i -> _jax_columns(inputs[i].T), shared) && (pure || shapes_checked)
         decorator = _jax_helper!(ctx, "_rk_table_scan_step", _JAX_TABLE_SCAN_STEP)
         _jax_emit!(ctx, "@" * decorator)
@@ -14624,7 +14637,6 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     end
     sequences = "(" * join(seqs, ", ") * (length(seqs) == 1 ? ",)" : ")")
     result = _jax_fresh(ctx, :scan_result)
-    E = _jax_typeof(wants[2])
     call = "jax.lax.scan(" * step * ", " * _jax_scan_init(ctx, inputs[1]).code * ", " *
            sequences * ")[1]"
     if subject_scan
@@ -14649,15 +14661,9 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         call = "(" * localcall * " if any(isinstance(x, _RKChainRow) for x in " *
                _jax_chain_tuple(cols) * ") else " * call * ")"
     end
-    # JAX otherwise traces the step even for zero steps, including indexed
-    # reads of an empty shared row. Numeric outputs have a known empty shape.
-    empty = E <: Number ? _jax_no_values(E, false) :
-        _jax_numeric_namedtuple(E) || _jax_numeric_tuple(E) ?
-        "(" * join((_jax_no_values(F, false) for F in fieldtypes(E)), ", ") * ",)" : nothing
     if empty === nothing
         _jax_emit!(ctx, result * " = " * call)
     else
-        steps = width === nothing ? _jax_mapped_array(inputs[first(iterated)]) * ".shape[0]" : width
         _jax_emit_unless_empty!(ctx, result, call, empty, _jax_nonempty("1", steps))
     end
     if I
@@ -14787,6 +14793,7 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
     # The step's body: the step itself, or for a padded sequence the function
     # its lazy branch runs while the step is within the length.
     live = isempty(extent) ? "" : _jax_identifier(inner.used, :live)
+    fixed = _JaxFixedWork((1 + length(iterated)) .+ eachindex(shared), String[])
     run_name = isempty(extent) ? "" : _jax_identifier(inner.used, :step_body)
     recipe_saved = ctx.recipe
     ctx.scope = inner
@@ -14795,7 +14802,7 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
         _jax_emit!(ctx, carry * ", " * earlier * " = " * state)
         _jax_emit!(ctx, join(unpack, ", ") * (length(unpack) == 1 ? "," : "") * " = " * xs)
         if isempty(extent)
-            _jax_plan!(ctx, body)
+            _jax_plan!(ctx, body; fixed)
         else
             _jax_emit!(ctx, live * " = " * _py_infix("<", [position, extent]))
             run = _JaxScope(inner)
@@ -14812,6 +14819,7 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
         _jax_typeof(wants[2]), "` has no JAX translation yet", _jax_where(ctx))
     storage = _jax_history_layout!(ctx, layout, run, wants, steps, history, seed_width, dtype)
     wants = storage.wants
+    _jax_emit_fixed!(outer, inner, fixed, steps)
     push!(outer.lines, "    "^outer.indent * "def " * step * "(" * state * ", " * xs * "):")
     append!(outer.lines, inner.lines)
     output = _jax_identifier(run.used, :output)

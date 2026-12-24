@@ -334,6 +334,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_oneto.jl",
     "test_jax_empty_axes.jl",
     "test_jax_scan_bounds.jl",
+    "test_jax_scan_fixed_work.jl",
     "test_jax_scan_plate_reads.jl",
     "test_jax_chain_rows.jl",
     "test_jax_event_rounds.jl",
