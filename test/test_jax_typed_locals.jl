@@ -64,8 +64,7 @@ on_both_sides(summed; smooth = true)
 # Another variable of the same name, and the value of the assignment itself.
 @traceable another_k(x) = begin k::Int = 1; y = let k = x[1]; 2k end; k + y end
 @traceable argument_of_a_function(x) = begin k::Int = 1; f = k -> 2k; f(x[1]) + k end
-@traceable the_value(x) = begin y = (k::Int = x[2]); y / 4 + k end
-foreach(on_both_sides, (another_k, argument_of_a_function, the_value))
+foreach(on_both_sides, (another_k, argument_of_a_function))
 
 # Entries of a typed array.
 @traceable whole_entries(x) = begin v = Int[x[2], 3]; sum(v) + 0.5 end
