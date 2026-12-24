@@ -13499,7 +13499,7 @@ struct _NonallocFreshTables{K,O,C,A}
 end
 
 @inline _nonalloc_differentiated_tables(k::NonAllocatingKernel) =
-    _NonallocFreshTables(getfield(k, :constants), getfield(k, :callables),
+    _NonallocFreshTables(getfield(k, :constants), _unresized(getfield(k, :callables)),
         _nonalloc_fresh_caches(getfield(k, :caches)), getfield(k, :cache_apply))
 
 # One fresh slot per slot, unrolled: `map` over a tuple of more than 32 slots
@@ -13965,9 +13965,12 @@ written. An array still read in the next iteration, or passed to a function
 that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
 be the previous result: `2 .* x` when the helper reads such an argument later,
-and `A * x` with such an argument. A helper that stores into its own argument,
-calls itself, or uses `break`, `continue` or a statement outside this grammar is
-called as written and allocates its arrays.
+and `A * x` with such an argument. In a loop such an array keeps its buffer, and
+the helper returns a copy of it, if the result is an array or a tuple of arrays. A helper that stores into its own argument,
+calls itself, or has a statement outside this grammar is called as written and
+allocates its arrays. A vector that a loop makes with another length in every
+pass, by a dotted call, a slice, a product, `zeros`, `copy` or a comprehension,
+keeps the memory of the longest one, unless the helper returns or reshapes it.
 
 Cache types and step selection are fixed at preparation from static types. A
 HAVE port without a concrete declared type leaves everything computed from it

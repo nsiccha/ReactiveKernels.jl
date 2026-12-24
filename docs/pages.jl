@@ -10,6 +10,7 @@ const SITE_PAGES = [
         "Derivatives inside a kernel" => "derivative-kernels.md",
         "Reusable buffers" => "nonallocating.md",
         "Methods as structured forms" => "procedures.md",
+        "Cut methods and batches" => "procedure-drivers.md",
         "Factorizations that report failure" => "dense-linear-algebra.md",
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",
@@ -63,6 +64,7 @@ const SITE_PAGES = [
     "Reference" => [
         "Core API" => "api.md",
         "Method form API" => "procedures-api.md",
+        "Source target API" => "emission-api.md",
         "Distribution API" => "distribution-api.md",
     ],
 ]

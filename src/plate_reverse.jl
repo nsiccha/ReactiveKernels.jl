@@ -410,7 +410,7 @@ const _PR_DIFFRULE_MODULES = (:Base, :SpecialFunctions, :LogExpFunctions, :NaNMa
 # The module symbol and name DiffRules registers `f` under, if any.
 function _pr_diffrule_key(f, nargs::Int)
     f isa Function || return nothing
-    name = nameof(f)
+    name = _nameof(f)
     for M in _PR_DIFFRULE_MODULES
         mod = M === :Base ? Base : _pr_loaded_module(M)
         mod === nothing && continue

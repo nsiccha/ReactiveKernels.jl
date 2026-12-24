@@ -48,6 +48,9 @@ end
 # `x[i]` of such a value: an ordinary read, with Julia's bounds check.
 function _cpp_cell_ref(ctx, x::_CppCellRows, indices)
     i = length(indices) == 1 ? _cpp_value(ctx, _cpp_expr(ctx, only(indices))) : nothing
+    _cpp_cell_read(ctx, x, i)
+end
+function _cpp_cell_read(ctx, x::_CppCellRows, i)
     i isa _CppValue && i.T <: Integer && i.T !== Bool ||
         _cpp_error(ctx, "a value the cell reads at rows is indexed by one integer")
     at = _cpp_name_value!(ctx, :cell_position, i.code)
@@ -87,7 +90,13 @@ function _cpp_cell_producer!(ctx, plan, recipe, op::_CellProducer, args)
     r, form = op.recipe, op.form
     T = _assigned_type(r, only(r.outputs))
     T isa Type && T <: AbstractVector || (T = Vector)
+    # The value itself is a vector, whatever abstract type the plan declares.
+    isabstracttype(T) && (T = Vector{eltype(T)})
     form.kind === :range_view && return _cpp_cell_range(ctx, form, args, T)
+    if _one_part_cell_form(form)
+        part = args[only(form.leaves)]
+        return _CppCellRows(T, _cpp_cell_length!(ctx, Any[part]), (ctx, i) -> _cpp_cell_entry(ctx, part, i))
+    end
     _pointwise_cell_form(form) || _cpp_error(ctx, "no translation for the rows of `", only(r.outputs).name,
         "`, a value of the form ", form.kind)
     n = _cpp_cell_length!(ctx, args[form.leaves])

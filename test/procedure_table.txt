@@ -1,18 +1,20 @@
-order of transforms               procedures  refused  runs  julia  jax
-none                              17          0        68    same   same
-in place                          17          0        68    same   same
-cut                               28          0        342   same   same
-cut, in place                     28          0        342   same   same
-batched                           17          0        19    same   same, 1 not printed
-batched, in place                 17          0        19    same   same, 1 not printed
-cut, batched                      28          0        74    same   same, 3 not printed
-cut, batched, in place            28          0        74    same   same, 3 not printed
-together                          17          0        68    same   same
-together, in place                17          0        68    same   same
-cut, together, in place           28          0        342   same   same
-together, batched, in place       17          0        19    same   same, 1 not printed
-cut, together, batched, in place  28          0        74    same   same, 3 not printed
-in place, cut                     16          12       205   same   same
-in place, together                10          7        44    same   same
-in place, batched                 10          7        10    same   same
-batched, cut                      0           28       0     -      -
+order of transforms                    procedures  refused  runs  julia  jax
+none                                   17          0        68    same   same
+in place                               17          0        68    same   same
+cut                                    28          0        342   same   same
+cut, in place                          28          0        342   same   same
+cut, cut                               18          0        358   same   same
+batched                                17          0        19    same   same, 1 not printed
+batched, in place                      17          0        19    same   same, 1 not printed
+cut, batched                           28          0        74    same   same, 3 not printed
+cut, batched, in place                 28          0        74    same   same, 3 not printed
+together                               17          0        68    same   same
+together, in place                     17          0        68    same   same
+cut, together, in place                28          0        342   same   same
+together, batched, in place            17          0        19    same   same, 1 not printed
+cut, together, batched, in place       28          0        74    same   same, 3 not printed
+cut, cut, together, batched, in place  18          0        100   same   same, 3 not printed
+in place, cut                          16          12       205   same   same
+in place, together                     10          7        44    same   same
+in place, batched                      10          7        10    same   same
+batched, cut                           0           28       0     -      -

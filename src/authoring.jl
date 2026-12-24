@@ -8211,7 +8211,9 @@ Create a fresh kernel that takes the input ports `fields` lists as the fields
 of one input `name`, a `NamedTuple`. `fields` is a tuple or vector of
 `field => port` pairs, or of port names for a field named like its port. Each
 listed port is read from its field and is no longer an input; `name` takes the
-place of the first of them among the inputs. The other inputs, the ports, the
+place of the first of them among the inputs. A recipe of `spec` that computes a
+listed port, such as a value [`cpp_data_split`](@ref) prepared, is left out, so
+the field is the port's only source. The other inputs, the ports, the other
 recipes, the outputs and `spec` itself are unchanged.
 
 Use it to pass the data a kernel reads under many names as one value:
@@ -8270,11 +8272,25 @@ Base.@nospecializeinfer function record_input(@nospecialize(spec::KernelSpec),
     end
     values = _kernel_clone_value_map!(graph, new_ports, spec)
     _kernel_clone_aliases!(graph, values, spec)
-    # The same recipes, each with its own `cse_key`, as `rename` copies them.
+    # The same recipes, each with its own `cse_key`, as `rename` copies them,
+    # except that none computes a listed port: an input is given, and the planner
+    # would otherwise weigh its recipe against the field read. A recipe that
+    # computes other values too keeps those.
+    given = Set(canon_id(graph, new_ports[port].id) for port in read)
+    placed = Int[]
     for recipe in spec.graph.recipes
-        _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs),
-                      Tuple(values[v.id] for v in recipe.outputs), recipe.op,
-                      recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
+        outputs, key = Tuple(values[v.id] for v in recipe.outputs), recipe.cse_key
+        listed = map(v -> canon_id(graph, v.id) in given, outputs)
+        if isempty(listed) || !all(listed)
+            if any(listed)
+                outputs = map((v, l) -> l ? value!(graph, v.name, valtype(v); declaration = v.declaration) : v,
+                              outputs, listed)
+                key = nothing
+            end
+            _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs), outputs, recipe.op,
+                          recipe.cost, key, recipe.effectful, recipe.source)
+        end
+        push!(placed, length(graph.recipes))
     end
     record = new_ports[name]
     for (field, port) in reads
@@ -8282,7 +8298,7 @@ Base.@nospecializeinfer function record_input(@nospecialize(spec::KernelSpec),
                       0.0, nothing, false, _NO_KERNEL_SOURCE)
     end
     _kernel_clone_checks!(graph, values, spec.graph)
-    _kernel_clone_definitions!(graph, values, spec.graph)
+    _kernel_clone_definitions!(graph, values, spec.graph; placed)
     _kernel_reindex_producers!(graph)
     new_have = Symbol[]
     for port in have

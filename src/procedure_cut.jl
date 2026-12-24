@@ -337,6 +337,9 @@ Drive a cut procedure to its end, and return what the original returns for
 makes the call that was cut. A cut at several names takes one function for
 each, `(; slope = f, scale = g)`. `blank(T)` gives the value to pass, on the first
 entry, for a value of type `T` that the procedure keeps between entries.
+
+[`jax_driver`](@ref ReactiveKernels.ProceduresJAX.jax_driver) prints this loop in
+Python, [`js_driver`](@ref ReactiveKernels.js_driver) in JavaScript.
 """
 function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
     values = drive!(enter, c, supply, first_values(c, arguments, blank))
@@ -382,6 +385,11 @@ end
 _supplier(c::Cut, supply::NamedTuple, call::CutCall) = get(supply, call.callee.name) do
     throw(ArgumentError(string("procedure `", c.procedure.name, "` waits for `", call.callee.name, "`, which no function was given for")))
 end
+
+# What a printed driver needs besides the names in `Cut`: what the first entry
+# takes that no argument gives, and the phases that wait for each call.
+first_blanks(c::Cut) = [n for n in c.procedure.inputs if n !== c.phase && !(n in c.inputs)]
+waiting_phases(c::Cut) = [[k + 1 for (k, call) in enumerate(c.waits_for) if call == j] for j in eachindex(c.calls)]
 
 """
     blank_value(T)

@@ -110,7 +110,9 @@ They come first, in the order given.
 
 The split's kernels are ordinary kernels, so `extract` narrows
 `split.varying` to other outputs, and `ReactiveKernels.record_input` turns the
-data inputs of either into one record. A cut of `split.varying` to another
+data inputs of either into one record. The record can hold the prepared values
+too, and the kernel then reads them from it instead of computing them. The table
+of a partition is one of them, for C++ and for JAX. A cut of `split.varying` to another
 output may compute data-only values that the original `want` did not read. Pass
 every output the entries will serve as `want`, a tuple, to prepare what any of
 them needs.
