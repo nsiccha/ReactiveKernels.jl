@@ -576,6 +576,14 @@ end
         # Many items, each with a number of passes of its own.
         xs, ns = [x[i] + s for i in 1:3, s in 1:4], [15, 1, 400, 8]
         check(p, 4, (xs, ns))
+        # KernelAbstractions 0.10 compiles this for the processor as for a graphics card. That
+        # does not take the `sum` of a view of an array that the kernel made, as in `viewed`.
+        on_card = filter(!=(:viewed), want)
+        p, native = method(k, on_card), prepare(k; want = on_card)
+        m = prepare_device(p, 4; storage = storage_needed(p, xs[:, 1], ns[1]))
+        numbers, results = fill(-1, 4), map(e -> destination(e, 4), native(x, 1))
+        launch!(KernelAbstractions.CPU(), m, numbers, results, (xs, ns))
+        @test all(iszero, numbers) && all(s -> all(((r, e),) -> part(r, s) ≈ e, zip(results, native(xs[:, s], ns[s]))), 1:4)
     end
     # Arrays that all slots share, in one of Julia's own that the loop gives a new value.
     p = Procedure(:turned; inputs = [:x => V, :z => V, :n => Int], outputs = (:y,), body = [Call(:y, KernelCallee(turning_pair), (:x, :z, :n))])
