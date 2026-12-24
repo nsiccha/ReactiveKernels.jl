@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.298
+## 0.2.301
 
 - **Breaking:** `@kernel` refuses a statement that writes into an array it did
   not make: another statement's, an input of the kernel, or one that comes from
@@ -44,7 +44,7 @@ are recorded in the git history only.
   call `f!(a, …)`. The guide's [first page](docs/src/index.md) names the writes
   that are not found, such as those of a function without `!` in its name.
 
-## 0.2.297
+## 0.2.300
 
 - **Faster:** `cpp_source` writes these as plain C++ would be written.
   - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
@@ -66,6 +66,60 @@ are recorded in the git history only.
   wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
   count the value does not need, or an array of which the value needs only the size.
   The compiler passed an arbitrary value for it.
+
+## 0.2.299
+
+- The host reads the runtime checks of a `jax_source` module less often on a
+  GPU. Each check was a conditional of its own, whose outcome the host read at
+  every step of a loop. The checks in one straight run of a function's code are
+  now one conditional. 64 gradient steps of a small density with seven checks
+  (512 chains, RTX 5060 Ti) take 11.4 ms instead of 14.3 ms, and 9.5 ms without
+  any checks. Results do not change. Checks of different functions are still
+  read separately, so a program of many small functions gains little: a sampler's
+  warm-up round went from 24 conditionals to 18, and its time did not change.
+  If several of these checks fail, the error is now always that of the first
+  one, as in Julia. Before, JAX reported them in no fixed order. The code
+  between a failed check and the end of its run still computes. A check is
+  reported before a call that can fail itself and before a loop whose number of
+  steps depends on values. Without `jax.jit`, reading an element of an array
+  without entries now raises JAX's `IndexError`, as it does under `jax.jit`, and
+  no longer a `BoundsError`. A helper's `n < 50 || throw(...)` was a branch around
+  its check, and is now only the check, gathered like the others. This holds for
+  the default `runtime_checks = :raise`; the text of the other modes is the same
+  as before. Export a module again to get this.
+
+## 0.2.298
+
+- **Fixed:** `jax_source(spec; data)` failed with a `MethodError` in
+  `_host_function_call` where the data preparation calls a `@traceable` function with
+  a variable number of arguments, `total(args::Vararg{Any,N}) where {N} = ...`. It
+  failed since commit `2393c13a3` of 0.2.288.
+
+## 0.2.297
+
+- **Fixed:** a `js_source` module could return a wrong number, without an error,
+  for a tuple, a predicate such as `<(d)` or a view that is stored in a variable.
+  It read the values the tuple was built from again at each use, so a later
+  assignment or store changed the tuple. This swap gave `[2.0, 2.0]` for
+  `[1.0, 2.0]`:
+
+  ```julia
+  t = (x[1], x[2])
+  x[1] = t[2]
+  x[2] = t[1]
+  ```
+- **Fixed:** a `js_source` module raises the error of an operand that JavaScript
+  would skip or that nothing reads. Before, it returned a value:
+  - `ifelse(x > 0, log(x), 0.0)` gave `0.0` for `x = -1`. Julia computes both
+    values and raises a `DomainError`. The same held for `&`, `|`,
+    `something(a, b)` and the dotted forms. Write `x > 0 ? log(x) : 0.0` to
+    compute one value only.
+  - `x .+ sqrt(s)` gave an empty vector for an empty `x` and `s = -1`.
+  - A helper that computes `log(x)` without using it, and `zero(log(x))`,
+    ignored the error.
+- Export a module again to get both fixes.
+- A broadcast in a `js_source` module computes the numbers it reads once.
+  `w ./ sum(w)` computed the sum again for every entry.
 
 ## 0.2.296
 

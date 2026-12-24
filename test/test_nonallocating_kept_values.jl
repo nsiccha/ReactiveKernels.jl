@@ -179,6 +179,7 @@ end
     end
 end
 kv_refill(y, j) = (y .= j; nothing)
+kv_add(x, y) = (axpy!(1.0, x, y); nothing)
 @kernel kv_refilled_by(x::Vector{Float64}) = begin
     out = begin
         y = 2 .* x
