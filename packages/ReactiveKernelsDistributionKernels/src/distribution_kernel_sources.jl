@@ -1841,7 +1841,8 @@ using LinearAlgebra: diag
         Kf::Float64 = size(L, 1)
         kernel_term::Float64 =
             sum(((Kf + 2 * (eta - 1)) .- collect(1:size(L, 1))) .* log.(diag(L)))
-        alpha::Float64 = eta + 0.5 * Kf - 1
+        # Both sides of the choice below are computed: `alpha` stays positive.
+        alpha::Float64 = eta + 0.5 * max(Kf, 2.0) - 1
         loginvconst::Float64 =
             (2 * eta + Kf - 3) * log(2.0) +
             (log(π) / 4) * (Kf * (Kf - 1) - 2) +

@@ -1051,6 +1051,31 @@ end
     helper(before..., f, x, after...)
 @inline _rw_once(helper, g, before::Tuple, f, x, after::Tuple, authored::Tuple) =
     _native_broadcasted(g, before..., f(x), authored...)
+# The same for a helper of `before` and `f(x)` that spans more than one authored
+# call, as `log.(1 .+ exp(s))`: the entries of a matrix function `f(x)` go
+# through the helper with `identity` for `f`.
+function _rw_emit_around(ctx::_RwContext, outer::_RwView, dotted::Bool, helper::Symbol, before, f, x)
+    ctx.parts && outer.broadcast && !dotted || return _rw_emit(ctx, outer, helper, before..., f, x)
+    Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
+         Expr(:call, GlobalRef(@__MODULE__, :_rw_once_around), _rw_helper(helper),
+              Expr(:tuple, before...), f, _rw_fresh(ctx, x)))
+end
+_rw_emit_around(ctx::_RwContext, outer::_RwView, helper::Symbol, before, (inner, x)) =
+    _rw_emit_around(ctx, outer, inner.broadcast, helper, before, _rw_ref(inner.f), x)
+@inline _rw_once_around(helper, before::Tuple, f, x::Number) = helper(before..., f, x)
+@inline _rw_once_around(helper, before::Tuple, f, x) =
+    _native_broadcasted(helper, before..., _RwFn(identity), f(x))
+# The function and the operand of one of two terms (`exp(s) .+ exp.(x)`), which
+# are `(identity, f(x))` for a matrix function.
+function _rw_term(ctx::_RwContext, outer::_RwView, (inner, x))
+    f = _rw_ref(inner.f)
+    ctx.parts && outer.broadcast && !inner.broadcast || return (f, x)
+    map(part -> Expr(:call, _rw_helper(part), f, _rw_fresh(ctx, x)), (:_rw_term_function, :_rw_term_operand))
+end
+@inline _rw_term_function(f, x::Number) = _RwFn(f)
+@inline _rw_term_function(f, x) = _RwFn(identity)
+@inline _rw_term_operand(f, x::Number) = x
+@inline _rw_term_operand(f, x) = f(x)
 # A function operand (`_rw_ref`) of a dotted helper call as an immutable `_RwFn`.
 _rw_dotted_operand(a) = a isa GlobalRef && _rw_resolve(a, @__MODULE__) isa Function ?
     Expr(:call, GlobalRef(@__MODULE__, :_RwFn), a) : a
@@ -1132,15 +1157,15 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         hq = _rw_unary(q, ctx, env, outer, _rw_is_exp)
         if hp !== nothing && hq !== nothing && _rw_movable(hp[2], def, ctx, env) &&
            _rw_movable(hq[2], def, ctx, env)
-            return _rw_emit(ctx, outer, :_rk_log_add_of, _rw_ref(hp[1].f), hp[2],
-                            _rw_ref(hq[1].f), hq[2])
+            return _rw_emit(ctx, outer, :_rk_log_add_of, _rw_term(ctx, outer, hp)...,
+                            _rw_term(ctx, outer, hq)...)
         end
         # log(1 + exp(x)), log(1 + y)
         c, y = _rw_one(p) ? (p, q) : _rw_one(q) ? (q, p) : (nothing, nothing)
         c === nothing && return nothing
         hy = _rw_unary(y, ctx, env, outer, _rw_is_exp)
         if hy !== nothing && _rw_movable(hy[2], def, ctx, env)
-            return _rw_emit(ctx, outer, :_rk_log_one_plus_of, c, _rw_ref(hy[1].f), hy[2])
+            return _rw_emit_around(ctx, outer, :_rk_log_one_plus_of, (c,), hy)
         end
         _rw_movable(y, def, ctx, env) || return nothing
         return _rw_emit(ctx, outer, :_rk_log_one_plus, c, y)
@@ -1148,14 +1173,14 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         # log(1 - logistic(x)), log(1 - exp(x))
         hy = _rw_unary(inner.args[2], ctx, env, outer, _rw_exp_or_logistic)
         hy !== nothing && _rw_movable(hy[2], def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_one_minus_of, inner.args[1], _rw_ref(hy[1].f), hy[2])
+        return _rw_emit_around(ctx, outer, :_rk_log_one_minus_of, (inner.args[1],), hy)
     elseif inner.f === _rk_one_minus_of && length(inner.args) == 3
         # The same, read through a statement this pass already rewrote
         # (`q = 1 - logistic(x)` before `log(q)`).
         c, g, x = inner.args
         g = _rw_resolve(_rw_unwrap_fn(g), @__MODULE__)
         _rw_exp_or_logistic(g) && _rw_movable(x, def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_one_minus_of, c, _rw_ref(g), x)
+        return _rw_emit_around(ctx, outer, inner.broadcast, :_rk_log_one_minus_of, (c,), _rw_ref(g), x)
     elseif inner.f === identity && inner.broadcast && length(inner.args) == 1
         # The same for one number's `1 .- logistic(x)`, computed once (`_rw_once`).
         once = _rw_view(only(inner.args), ctx, env)
@@ -1163,7 +1188,8 @@ function _rw_rule_log(outer::_RwView, ctx, env)
             _rw_resolve(once.args[1], @__MODULE__) === _rk_one_minus_of || return nothing
         g, x = _rw_resolve(once.args[4], @__MODULE__), once.args[5]
         _rw_exp_or_logistic(g) && _rw_movable(x, def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_one_minus_of, only(once.args[3].args), _rw_ref(g), x)
+        return _rw_emit_around(ctx, outer, false, :_rk_log_one_minus_of, (only(once.args[3].args),),
+                               _rw_ref(g), x)
     elseif inner.f === (/) && length(inner.args) == 2
         # log(1 / (1 + exp(-u)))
         s = _rw_sigmoid(a, ctx, env, outer)
@@ -1176,7 +1202,7 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         c, y = _rw_one(inner.args[1]) ? (inner.args[1], inner.args[2]) : (inner.args[2], inner.args[1])
         hy = _rw_unary(y, ctx, env, outer, _rw_exp_or_logistic)
         hy !== nothing && _rw_movable(hy[2], def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_unit_of, c, _rw_ref(hy[1].f), hy[2])
+        return _rw_emit_around(ctx, outer, :_rk_log_unit_of, (c,), hy)
     elseif length(inner.args) == 1 && _rw_exp_or_logistic(inner.f)
         x = only(inner.args)
         _rw_movable(x, def, ctx, env) || return nothing
@@ -1203,7 +1229,7 @@ function _rw_rule_log1p(outer::_RwView, ctx, env)
     # log1p(-logistic(x)), log1p(-exp(x))
     hit = _rw_unary(b, ctx, env, outer, _rw_exp_or_logistic)
     hit !== nothing && _rw_movable(hit[2], def, ctx, env) || return nothing
-    _rw_emit(ctx, outer, :_rk_log1p_neg_of, _rw_ref(hit[1].f), hit[2])
+    _rw_emit_around(ctx, outer, :_rk_log1p_neg_of, (), hit)
 end
 
 # `logit(…)`.
@@ -1220,7 +1246,9 @@ function _rw_rule_exp(outer::_RwView, ctx, env)
     hit === nothing && return nothing
     p = hit[2]
     producer, _ = _rw_operand(p, ctx, env)
+    # Dotted, only entry by entry: `log(P)` and `exp(A)` of matrices are not.
     producer !== nothing && _rw_fits(outer, producer) && _rw_ref(producer.f) !== nothing &&
+        (!outer.broadcast || hit[1].broadcast && producer.broadcast) &&
         (producer.f isa _RwNonNegative || _rw_logistic(producer.f)) || return nothing
     _rw_emit(ctx, outer, :_rk_exp_log_of, _rw_ref(producer.f), p)
 end

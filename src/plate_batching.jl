@@ -615,10 +615,11 @@ end
 
 # The row sums of `f.(A)`. Base starts `sum(f, A; dims = 2)` from
 # `f(zero(eltype(A)))`, a call that no cell's own `sum(f, v)` makes and that
-# may throw.
+# may throw. A plate without cells calls `f` not at all.
 function _plate_batch_row_sums(f::F, A::AbstractMatrix) where {F}
-    isempty(A) && return vec(sum(f, A; dims = 2))
     columns = axes(A, 2)
+    isempty(columns) && return isempty(axes(A, 1)) ?
+        similar(A, Base.promote_op(f, eltype(A)), 0) : vec(sum(f, A; dims = 2))
     out = map(x -> Base.reduce_first(Base.add_sum, f(x)), view(A, :, first(columns)))
     for j in Iterators.drop(columns, 1)
         @inbounds @simd for i in eachindex(out)

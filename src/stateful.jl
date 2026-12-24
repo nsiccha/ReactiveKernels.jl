@@ -1003,8 +1003,13 @@ end
 _copy_slot_value(value) = value
 _copy_slot_value(value::Union{Tuple,NamedTuple}) = map(_copy_slot_value, value)
 function _copy_slot_value(value::AbstractArray)
+    _slot_holds_arrays(eltype(value)) || return copy(value)
+    if !(value isa Array)
+        # An array of arrays that cannot be written, such as a static vector.
+        result = map(_copy_slot_value, value)
+        return result isa typeof(value) ? result : copy(value)
+    end
     result = copy(value)
-    _slot_holds_arrays(eltype(value)) || return result
     for i in eachindex(result, value)
         isassigned(value, i) && (result[i] = _copy_slot_value(value[i]))
     end
@@ -1014,22 +1019,40 @@ end
 _slot_holds_arrays(T) = !isbitstype(T) &&
     (!isconcretetype(T) || T <: Union{AbstractArray,Tuple,NamedTuple})
 
+# The same into the arrays `destination` already has. An array of arrays gets
+# new ones: its entries may be one array (`fill(zeros(2), 3)`), which would keep
+# only the last entry written.
 _copy_slot_value!(destination, source) = _copy_slot_value(source)
-# Inlined, so that a slot's tuple of arrays is not boxed for the call.
-@inline _copy_slot_value!(destination::T, source::T) where {T<:Tuple} =
-    map(_copy_slot_value!, destination, source)
-@inline _copy_slot_value!(destination::T, source::T) where {T<:NamedTuple} =
-    T(map(_copy_slot_value!, Tuple(destination), Tuple(source)))
 function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
-    axes(destination) == axes(source) || return _copy_slot_value(source)
-    _slot_holds_arrays(eltype(source)) || return copyto!(destination, source)
-    for i in eachindex(destination, source)
-        isassigned(source, i) || continue
-        destination[i] = isassigned(destination, i) ?
-            _copy_slot_value!(destination[i], source[i]) : _copy_slot_value(source[i])
-    end
-    destination
+    axes(destination) == axes(source) && !_slot_holds_arrays(eltype(source)) ||
+        return _copy_slot_value(source)
+    copyto!(destination, source)
 end
+# Inlined, so that a slot's tuple of arrays is not boxed for the call.
+@inline function _copy_slot_value!(destination::T, source::T) where {T<:Union{Tuple,NamedTuple}}
+    _slot_arrays_apart(_slot_arrays(destination), _slot_arrays(source)) ?
+        _fill_slot_value!(destination, source) : _copy_slot_value(source)
+end
+@inline _fill_slot_value!(destination, source) = _copy_slot_value!(destination, source)
+@inline _fill_slot_value!(destination::T, source::T) where {T<:Tuple} =
+    map(_fill_slot_value!, destination, source)
+@inline _fill_slot_value!(destination::T, source::T) where {T<:NamedTuple} =
+    T(map(_fill_slot_value!, Tuple(destination), Tuple(source)))
+# The arrays in a tuple or named tuple, and whether each can be filled without
+# writing to another one of either value.
+@inline _slot_arrays(x) = ()
+@inline _slot_arrays(x::AbstractArray) = (x,)
+@inline _slot_arrays(x::NamedTuple) = _slot_arrays(Tuple(x))
+@inline _slot_arrays(::Tuple{}) = ()
+@inline _slot_arrays(x::Tuple) = (_slot_arrays(first(x))..., _slot_arrays(Base.tail(x))...)
+@inline _slot_arrays_apart(::Tuple{}, ::Tuple{}) = true
+@inline _slot_arrays_apart(a::Tuple, b::Tuple) = length(a) == length(b) &&
+    _slot_array_apart(first(a), first(b), Base.tail(a), Base.tail(b)) &&
+    _slot_arrays_apart(Base.tail(a), Base.tail(b))
+@inline _slot_array_apart(x, y, ::Tuple{}, ::Tuple{}) = true
+@inline _slot_array_apart(x, y, a::Tuple, b::Tuple) =
+    !(Base.mightalias(x, first(a)) || Base.mightalias(x, first(b)) || Base.mightalias(first(a), y)) &&
+    _slot_array_apart(x, y, Base.tail(a), Base.tail(b))
 
 @generated function _copy_slots(slots::S, valid::BitVector) where {S<:Tuple}
     body = Expr(:tuple)

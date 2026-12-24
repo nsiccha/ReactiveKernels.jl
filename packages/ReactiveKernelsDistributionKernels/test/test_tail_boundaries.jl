@@ -170,7 +170,7 @@ end
         @test S.standard_student_t(4.0).cdf(S.standard_student_t(4.0).quantile(p)) ≈ p rtol = 1e-12
     end
     @test S.geometric(0.25).logpdf(3) ≈ log(0.25) + 3 * log(0.75)
-    for eta in (1.0, 2.5)
+    for eta in (0.3, 0.5, 1.0, 2.5)
         @test S.lkj_corr_cholesky(eta).logpdf([1.0;;]) == 0
     end
 end

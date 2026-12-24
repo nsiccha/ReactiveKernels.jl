@@ -180,6 +180,35 @@ end
     return total
 end
 
+# Cells whose index starts as the row's group and is then changed: these reads
+# keep their bounds check.
+@kernel row_next(g::Vector{Int}, alpha::Vector{Float64}) = begin
+    cells = plate(g) do gi
+        k = gi
+        k += 1
+        alpha[k]
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel row_pair(g::Vector{Int}, alpha::Vector{Float64}) = begin
+    cells = plate(g) do gi
+        k = gi
+        (k, m) = (k + 1, 2.0)
+        m * alpha[k]
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@testset "a changed index is checked" begin
+    alpha = [1.0, 2.0, 3.0]
+    for (spec, factor) in ((row_next, 1.0), (row_pair, 2.0)), k in (prepare(spec), prepare_nonallocating(spec, [1, 2], alpha))
+        @test k([1, 2], alpha) == factor * 5.0
+        @test_throws BoundsError k([3, 3], alpha)
+        @test_throws BoundsError k([1, 3], alpha)
+    end
+end
+
 @testset "a row reads its group's entry" begin
     n, groups = 41, 6
     y, x = sin.(1:n), cos.(1:n)

@@ -53,6 +53,24 @@ end
     return Y
 end
 
+# A logarithm around the matrix function, and around both kinds at once.
+@kernel son_matrix_logs(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    a = log.(1 .+ exp(A))
+    b = log.(exp(A) .+ exp(B))
+    c = log.(1.0 .* exp(A))
+    d = log1p.(-exp(B))
+    e = log.(1 .- exp(B))
+    q = 1 .- exp(B)
+    f = log.(q)
+    return a, b, c, d, e, f
+end
+plain_matrix_logs(A, B) = (log.(1 .+ exp(A)), log.(exp(A) .+ exp(B)), log.(exp(A)), log1p.(-exp(B)),
+                           log.(1 .- exp(B)), log.(1 .- exp(B)))
+@kernel son_log_add(s::Float64, x::Vector{Float64}) = begin
+    y = log.(exp(s) .+ exp.(x))
+    return y
+end
+
 # The time per entry of a cheap calculation, far below one exponential.
 son_best(f, args...) = (f(args...); minimum(@elapsed(f(args...)) for _ in 1:200))
 son_plain(t, a, b) = (p = logistic(t); y = similar(a); (@inbounds @simd for i in eachindex(a, b); y[i] = p * a[i] + (1 - p) * b[i]; end); y)
@@ -91,5 +109,14 @@ end
     @test prepare(son_matrix_minus)(A) ≈ 1 .- exp(A) rtol = 1e-14
     @test prepare(son_matrix_inv)(A) ≈ inv.(exp(A)) rtol = 1e-14
     @test prepare(son_matrix_power)(A) ≈ exp(A) .^ -1 rtol = 1e-14
+    # The entries of `exp(A)` are positive, and those of `exp(B)` below 1.
+    A, B = [-1.0 0.2; 0.3 -2.0], [-1.0 0.2; 0.3 -2.0]
+    for k in (prepare(son_matrix_logs), prepare_nonallocating(son_matrix_logs, A, B))
+        for (have, want) in zip(k(A, B), plain_matrix_logs(A, B))
+            @test have ≈ want rtol = 1e-13
+        end
+    end
+    # One number beside a vector keeps the form that does not overflow.
+    @test prepare(son_log_add)(900.0, [900.0, 0.0]) ≈ [900 + log(2), 900.0]
 end
 end

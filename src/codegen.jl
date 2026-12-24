@@ -7563,17 +7563,39 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
     either(Any[checks; rows], direct_loop, cell_loop)
 end
 
+# The one value of each name `ex` assigns once. A second assignment, an updating
+# one (`k += 1`), a destructuring one, a loop's own variable and a function's
+# argument leave a name unknown (`nothing`).
+function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return definitions
+    unknown(names) = foreach(n -> definitions[n] = nothing, names)
+    if ex.head === :(=) && ex.args[1] isa Symbol
+        definitions[ex.args[1]] = haskey(definitions, ex.args[1]) ? nothing : ex.args[2]
+    elseif _kernel_assignment_head(ex.head)
+        unknown(_lhs_symbols!(Set{Symbol}(), ex.args[1]))
+    elseif ex.head in (:->, :function)
+        unknown(_kernel_collect_symbols!(Set{Symbol}(), ex.args[1]))
+    end
+    foreach(a -> _plate_cell_definitions!(definitions, a), _assignment_children(ex))
+    # After its header, which reads as an assignment.
+    if ex.head in (:for, :generator)
+        for header in (ex.head === :for ? ex.args[1:1] : ex.args[2:end])
+            specs = Meta.isexpr(header, (:block, :filter)) ? header.args : Any[header]
+            for spec in specs
+                Meta.isexpr(spec, :(=), 2) && unknown(_lhs_symbols!(Set{Symbol}(), spec.args[1]))
+            end
+        end
+    end
+    definitions
+end
+
 # `loop`, the direct copy of a plate's cell loop, with each read `x[i]` of a
 # vector from outside the loop at the cell's own entry `i` of an argument (the
 # group effect `alpha[g]` of a cell over the rows' groups) made without a
 # bounds check, and the calls of `_plate_rows_inside` that allow it. A check in
 # every cell can raise, which keeps the loop from becoming vector code.
 function _plate_row_reads(loop, direct::Set{Symbol}, shared)
-    definitions = Dict{Symbol,Any}()
-    _index_run_visit(loop) do ex
-        ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
-        definitions[ex.args[1]] = haskey(definitions, ex.args[1]) ? nothing : ex.args[2]
-    end
+    definitions = _plate_cell_definitions!(Dict{Symbol,Any}(), loop)
     bound = _local_symbols!(Set{Symbol}(), loop)
     checks = Any[]
     # What a name stands for: through its one definition, `identity` and the

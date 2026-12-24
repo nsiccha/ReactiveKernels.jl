@@ -208,6 +208,7 @@ end
         x = [[1.0 + i, 0.5 * i] for i in 1:n]
         @test prepare(lvp_logs)(W, x) ≈ sum(sum(log, W * v) for v in x) rtol = 1e-14
     end
+    @test ReactiveKernels._plate_batch_row_sums(v -> v == 0 ? error("0 is no entry") : v, zeros(0, 3)) == Float64[]
 end
 
 @testset "instances of a reactive program share no array" begin
@@ -228,6 +229,14 @@ end
         mutate!(q -> (q[2][1] = 10.0), other, lvp_ragged.rows)
         @test get!(rows, lvp_ragged.rows) == [[1.0, 2.0], [3.0]]
         @test get!(other, lvp_ragged.e) == 13.0
+
+        # A value that holds one array twice.
+        twice = make(lvp_energy)(NamedTuple{(:pos, :mom)}(Tuple(fill([0.0], 2))))
+        copyto!(twice, make(lvp_energy)((pos = [1.0], mom = [2.0])))
+        @test get!(twice, lvp_energy.p) == (pos = [1.0], mom = [2.0])
+        filled = make(lvp_ragged)(fill([0.0, 0.0], 3))
+        copyto!(filled, make(lvp_ragged)([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]))
+        @test get!(filled, lvp_ragged.rows) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
     end
 end
 
