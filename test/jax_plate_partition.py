@@ -12,6 +12,8 @@ sys.path.insert(0, sys.argv[1])
 import partition_case as case
 import partition_passed, partition_prepared, partition_roots, partition_roots_passed
 import partition_single, partition_single_passed, partition_slopes
+import partition_recorded, partition_recorded_passed, partition_selective, partition_selective_passed
+import partition_tables, partition_varying
 
 
 def fails(text, f, *args, **kwargs):
@@ -106,3 +108,57 @@ for label, a in zip(case.unit, case.q):
 twice = [10, 20, 20, 40]
 fails("exactly once", partition_single.kernel, scale, q, 20, **partition_single.prepare_data(unit=twice))
 fails("exactly once", partition_single_passed.kernel, scale, q, jnp.array(twice), 20)
+
+# Values only the cells read (a scalar, a fixed entry, a gather of computed rows),
+# with the sorted tables made here, given in a record, or given as inputs.
+tables = [tuple(np.asarray(part) for part in table) for table in partition_tables.kernel(*arrays.values())]
+prior_table, fit_table = tables
+record = dict(**data, _partition_table_prior=prior_table, _partition_table_fit=fit_table)
+fields = tuple(jax.tree.map(jnp.asarray, tuple(record.values())))
+of_selective = partition_selective.prepare_data(**data)
+of_record = partition_recorded.prepare_data(data=record)
+of_tables = partition_varying.prepare_data(**record)
+selective = (lambda q, label: partition_selective.kernel(q, label, **of_selective),
+             lambda q, label: partition_selective_passed.kernel(q, *arrays.values(), label),
+             lambda q, label: partition_recorded.kernel(q, label, **of_record),
+             lambda q, label: partition_recorded_passed.kernel(q, fields, label),
+             lambda q, label: partition_varying.kernel(q, label, **of_tables))
+
+
+def all_units(q):
+    residual = (arrays["y"] - (jnp.exp(q)[arrays["row"] - 1] + arrays["y"] * jnp.exp(q[1]))) / jnp.exp(q[0])
+    return jnp.sum(-0.5 * q[:units] ** 2) + jnp.sum(-0.5 * residual**2 - q[0])
+
+
+for f in selective:
+    one = jax.jit(jax.value_and_grad(f))
+    values, grads = jax.jit(jax.vmap(jax.value_and_grad(f), (None, 0)))(q, labels)
+    np.testing.assert_allclose(values, case.selective_values, rtol=1e-14)
+    np.testing.assert_allclose(jnp.sum(grads, 0), jax.grad(all_units)(q), rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(one(q, 20)[0], case.selective_values[1], rtol=1e-14)
+    fails("no cell has this key", one, q, 15)
+
+# The rows of a label come from the given table, and only as many as the largest
+# label has are run.
+swapped = (fit_table[0][::-1].copy(), fit_table[1][::-1].copy())
+again = partition_recorded.prepare_data(data={**record, "_partition_table_fit": swapped})
+np.testing.assert_allclose(partition_recorded.kernel(q, 20, **again), case.selective_values[1], rtol=1e-14)
+n = 400
+big = dict(row=[1 + i % 4 for i in range(n)], y=[1.0] * n, unit=case.unit, reading=[case.unit[i % 4] for i in range(n)])
+big_order = np.argsort(big["reading"], kind="stable")
+big_tables = dict(_partition_table_prior=prior_table, _partition_table_fit=(big_order + 1, np.asarray(big["reading"])[big_order]))
+many = partition_recorded.prepare_data(data={**big, **big_tables})
+largest = max(v.aval.size for e in jax.make_jaxpr(
+    lambda a, l: partition_recorded.kernel(a, l, **many))(q, 20).jaxpr.eqns for v in e.outvars
+    if e.primitive.name not in ("pjit", "jit", "convert_element_type", "copy"))
+assert largest <= 100, largest
+
+# A table that is not one of this plate is refused.
+repeated = (np.array([1, 1, 3, 4, 5, 6]), fit_table[1])
+short = (fit_table[0][:-1], fit_table[1][:-1])
+fails("each row of its plate once", partition_recorded.prepare_data, data={**record, "_partition_table_fit": repeated})
+fails("one entry per cell each", partition_recorded.kernel, q, 20,
+      **partition_recorded.prepare_data(data={**record, "_partition_table_fit": tuple(np.arange(1, 6) if k == 0 else p for k, p in enumerate(short))}))
+fails("one entry per cell each", partition_recorded_passed.kernel, q, fields[:-1] + (tuple(map(jnp.asarray, short)),), 20)
+outside = (jnp.asarray(fit_table[0]).at[:].set(99), jnp.asarray(fit_table[1]))
+fails("position outside plate", partition_recorded_passed.kernel, q, fields[:-1] + (outside,), 20)

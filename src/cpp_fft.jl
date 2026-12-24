@@ -48,8 +48,8 @@
 # extension): `cpp_source` translates the transform as a call of the rule,
 # whose generated reverse runs the adjoint transform, so static Enzyme
 # differentiates none of pocketfft's code. The rules' graphs call the plain
-# transforms below. `_fourier_weight` weighs a half spectrum in the adjoints
-# of `rfft` and `brfft`.
+# transforms below. `_fourier_weight` (src/fourier.jl) weighs a half spectrum in
+# the adjoints of `rfft` and `brfft`.
 
 const _POCKETFFT_HEADER_PATH = joinpath(@__DIR__, "pocketfft", "pocketfft_hdronly.h")
 Base.include_dependency(_POCKETFFT_HEADER_PATH)
@@ -283,11 +283,9 @@ RK_CPP_ALWAYS_INLINE int64_t fft_half_length(int64_t d) { return (d - (d & 1)) /
 #endif
 """
 
-const _CPP_FFT_KINDS = (:rfft, :irfft, :brfft, :fft, :ifft, :bfft)
-
 # `kind` names the AbstractFFTs function; `args` are its translated operands.
 function _cpp_fft(ctx, kind::Symbol, args)
-    kind in _CPP_FFT_KINDS || _cpp_error(ctx, "no C++ Fourier transform `", kind, "`")
+    kind in Emission.FOURIER_KINDS || _cpp_error(ctx, "no C++ Fourier transform `", kind, "`")
     real_output = kind in (:irfft, :brfft)
     length(args) == (real_output ? 2 : 1) || _cpp_error(ctx, "`", kind, "` with ", length(args),
         " operands is not translated yet; ", real_output ? "`$kind(X, d)` of a vector is" :
@@ -336,21 +334,6 @@ function _cpp_fft(ctx, kind::Symbol, args)
     _cpp_built(ctx, child.lines, Vector{T})
 end
 
-# The half spectrum `X` of a real signal of length `d`, its zero frequency and,
-# for an even `d`, its last one times `edge`, and every other frequency times
-# `interior`, in X's precision. The adjoints of `rfft` (interior halved) and of
-# `brfft` (interior doubled) weigh their half spectra so, in the Fourier rules
-# of the AbstractFFTs extension: those frequencies stand for two of the full
-# spectrum's, their conjugate pair, where the edge ones stand for one.
-function _fourier_weight(X::AbstractVector{T}, d::Integer, edge::Real, interior::Real) where {T<:Number}
-    R = real(T)
-    W = Vector{T}(undef, length(X))
-    for (j, x) in enumerate(X)
-        W[j] = x * (j == 1 || 2 * (j - 1) == d ? R(edge) : R(interior))
-    end
-    W
-end
-
 function _cpp_fourier_weight(ctx, args)
     length(args) == 4 || _cpp_error(ctx, "_fourier_weight takes four operands")
     X, d, edge, interior = (_cpp_operand(ctx, a) for a in args)
@@ -373,3 +356,27 @@ function _cpp_fourier_weight(ctx, args)
     _cpp_built(ctx, child.lines, Vector{E})
 end
 _cpp_external_call(ctx, ::typeof(_fourier_weight), args) = _cpp_fourier_weight(ctx, args)
+
+# The rule for a transform's operands, or `nothing` where `_cpp_fft` refuses
+# them (a `dims` argument, an element type it does not take), so that it
+# reports them.
+function _cpp_fourier_rule(kind::Symbol, args)
+    x = first(args)
+    x isa _CppValue && x.T <: Vector || return nothing
+    E = eltype(x.T)
+    real_input = E in (Float64, Float32)
+    real_input || E in (ComplexF64, ComplexF32) || return nothing
+    if kind in (:irfft, :brfft)
+        length(args) == 2 && !real_input || return nothing
+        d = args[2]
+        d isa _CppValue && d.T in (Int64, Int32) || return nothing
+    else
+        length(args) == 1 && (kind !== :rfft || real_input) || return nothing
+    end
+    _fourier_rule(kind, real_input)
+end
+
+function _cpp_fourier_call(ctx, kind::Symbol, args)
+    rule = _cpp_fourier_rule(kind, args)
+    rule === nothing ? _cpp_fft(ctx, kind, args) : _cpp_derivative_rule_call(ctx, rule, args)
+end

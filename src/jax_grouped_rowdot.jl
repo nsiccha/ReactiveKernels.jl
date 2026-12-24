@@ -132,6 +132,6 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_GatheredRow
     out = only(recipe.outputs)
     target = get(ctx.scope.hints, canon_id(p.graph, out.id), out.name)
     [_jax_with_target(ctx, ex, target) do
-         _jax_source_expr(ctx, ex, [:a, :table, :index], inputs, @__MODULE__, nothing)
+         _jax_source_expr(ctx, ex, [:a, :table, :index], inputs, ReactiveKernels, nothing)
      end]
 end
