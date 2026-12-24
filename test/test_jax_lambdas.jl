@@ -321,8 +321,9 @@ end
     return s
 end
 
+@traceable bad_mutate_outer_helper(a, w, n) = CalleeMod.apply_at(i -> (w[i] = 1.0; w[i]), w .* a, n)
 @kernel k_bad_mutate_outer(a::Float64, w::Vector{Float64}, n::Int) = begin
-    s = CalleeMod.apply_at(i -> (w[i] = 1.0; w[i]), w .* a, n)
+    s = bad_mutate_outer_helper(a, w, n)
     return s
 end
 

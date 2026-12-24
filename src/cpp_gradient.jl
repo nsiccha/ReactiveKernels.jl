@@ -8,9 +8,10 @@
 #
 # ABI: `int name_gradient(<the primal's inputs>, T* value, <one derivative per
 # active port, in the order `gradient` names them>)`. A vector port's
-# derivative has the input's length, a scalar port's is one element. The status is the primal's; on a nonzero status the
-# value is unchanged (the primal publishes nothing) and every derivative is
-# zero, written after Enzyme returns, so no partial derivative survives. A
+# derivative has the input's length, a scalar port's is one element. The status
+# is the primal's or, where that is 0, the first error of a derivative rule's
+# own passes. On a nonzero status the value is unchanged and every derivative
+# is zero, written after Enzyme returns, so no partial derivative survives. A
 # record-ABI primal (tuple or matrix inputs) passes its inputs as the pointer
 # to its input record, `const name_inputs* rk_inputs`, and so does its entry.
 #
@@ -231,11 +232,26 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     append!(lines, checks)
     append!(lines, zero)
     append!(lines, locals)
+    # A rule's own passes may fail where the primal does not, or after its status
+    # is written. They leave the error in the workspace: the caller's, or one on
+    # this entry's stack that holds nothing else. A rule's reverse may itself call
+    # this entry with that workspace, so an error found before it stays there.
+    reverses = :rule_reverse in ctx.features
+    workspace = reverses ? _cpp_name!(ctx, :gradient_workspace) : "rk_workspace"
+    if reverses
+        own, earlier = _cpp_name!(ctx, :own_workspace), _cpp_name!(ctx, :earlier_error)
+        push!(lines, "rk_cpp_workspace $own;", "$own.derivative_error = 0;", "$own.unkept = 1;",
+              "rk_cpp_workspace* $workspace = rk_workspace == nullptr ? &$own : rk_workspace;",
+              "const int $earlier = $workspace->derivative_error;",
+              "$workspace->derivative_error = 0;")
+    end
     push!(lines, "$value_type $value_copy = 0;", "$value_type $seed = 1;", "int $status = 0;")
     # `RK_CPP_ENZYME_POOL_ARGUMENTS` is empty unless the build asks for the
     # workspace's own Enzyme pool (`_cpp_enzyme_declarations`).
     push!(lines, "__enzyme_autodiff_rk_gradient((void*)$helper_name, RK_CPP_ENZYME_POOL_ARGUMENTS(rk_workspace) " *
-        join(["enzyme_const, rk_workspace"; activity; "enzyme_dup, &$value_copy, &$seed"; "enzyme_const, &$status"], ", ") * ");")
+        join(["enzyme_const, $workspace"; activity; "enzyme_dup, &$value_copy, &$seed"; "enzyme_const, &$status"], ", ") * ");")
+    reverses && push!(lines, "if ($status == 0) $status = $workspace->derivative_error;",
+                      "$workspace->derivative_error = $earlier;")
     push!(lines, "if ($status == 0) *$value = $value_copy;")
     push!(lines, "if ($status != 0) {")
     append!(lines, "  " .* zero)

@@ -89,13 +89,23 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #include <new>
 // A caller's workspace (`rk_cpp_workspace` in the C ABI): the blocks the calls
 // given it have freed, kept for its next calls in one list per power-of-two
-// size class, so a repeated call takes its arrays from these lists instead of
-// `malloc`. One workspace serves one call at a time. A gradient entry also
+// size class from 16 bytes up, so a repeated call takes its arrays from these
+// lists instead of `malloc`. One workspace serves one call at a time. A gradient entry also
 // keeps Enzyme's pool for its derivative's own memory here (`derivative_pool`),
 // made at its first call and destroyed with the workspace through
 // `derivative_pool_destroy`; a source without a gradient entry leaves both
-// null, so it needs no Enzyme symbol.
-struct rk_cpp_workspace { void* blocks[64]; void* derivative_pool; void (*derivative_pool_destroy)(void*); };
+// null, so it needs no Enzyme symbol. `derivative_error` is the first error of
+// a derivative rule's own passes in the running gradient call, which its entry
+// returns (`rule_failed`). An entry called without a workspace
+// has one of its own for that error alone: `unkept` says that its blocks come
+// from `malloc` and go back to `free`, as for a null workspace. The two words
+// take the place of the lists of the four smallest classes, which no block has:
+// files of other ReactiveKernels versions in one program share this layout.
+struct rk_cpp_workspace {
+  int derivative_error; int unkept;
+  void* unused[4 - 2 * sizeof(int) / sizeof(void*)];
+  void* blocks[60]; void* derivative_pool; void (*derivative_pool_destroy)(void*);
+};
 namespace rk_cpp {
 // Small accessors are RK_CPP_ALWAYS_INLINE: an entry inlines its closures into
 // one large function, where GCC would otherwise leave each access a call.
@@ -106,7 +116,12 @@ namespace rk_cpp {
 // and `free`.
 using workspace = ::rk_cpp_workspace;
 struct owner { owner* next; size_t bytes; };
+// The linker keeps one of several equal templates (`linalg_matvec`), whichever
+// file it comes from. The name in this namespace changes with what a context's
+// workspace means, so that each file's templates take that file's contexts.
+inline namespace context_2 {
 struct context { int error; owner* first; workspace* ws; };
+}
 constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)
                                 / alignof(std::max_align_t) * alignof(std::max_align_t);
 inline const void* owner_data(const owner* block) {
@@ -122,7 +137,7 @@ inline const void* owner_data(const owner* block) {
 constexpr size_t workspace_header = (sizeof(size_t) + sizeof(void*) + alignof(std::max_align_t) - 1)
                                     / alignof(std::max_align_t) * alignof(std::max_align_t);
 RK_CPP_NOINLINE static inline void* workspace_take(workspace* ws, size_t bytes) {
-  if (!ws) return std::malloc(bytes);
+  if (!ws || ws->unkept) return std::malloc(bytes);
   if (bytes > (SIZE_MAX >> 1) - workspace_header) return nullptr;
   size_t need = bytes + workspace_header;
   // The size class: the least c >= 4 with 2^c >= need.
@@ -132,19 +147,19 @@ RK_CPP_NOINLINE static inline void* workspace_take(workspace* ws, size_t bytes) 
   unsigned c = 4;
   while ((size_t(1) << c) < need) ++c;
 #endif
-  unsigned char* block = static_cast<unsigned char*>(ws->blocks[c]);
-  if (block) ws->blocks[c] = *reinterpret_cast<void**>(block + sizeof(size_t));
+  unsigned char* block = static_cast<unsigned char*>(ws->blocks[c - 4]);
+  if (block) ws->blocks[c - 4] = *reinterpret_cast<void**>(block + sizeof(size_t));
   else if (!(block = static_cast<unsigned char*>(std::malloc(size_t(1) << c)))) return nullptr;
   *reinterpret_cast<size_t*>(block) = c;
   return block + workspace_header;
 }
 RK_CPP_NOINLINE static inline void workspace_give(void* p, workspace* ws) {
-  if (!ws) { std::free(p); return; }
+  if (!ws || ws->unkept) { std::free(p); return; }
   if (!p) return;
   unsigned char* block = static_cast<unsigned char*>(p) - workspace_header;
   size_t c = *reinterpret_cast<size_t*>(block);
-  *reinterpret_cast<void**>(block + sizeof(size_t)) = ws->blocks[c];
-  ws->blocks[c] = block;
+  *reinterpret_cast<void**>(block + sizeof(size_t)) = ws->blocks[c - 4];
+  ws->blocks[c - 4] = block;
 }
 // Frees every block a workspace keeps, Enzyme's pool included; it stays usable.
 static inline void workspace_clear(workspace* ws) {
@@ -241,6 +256,21 @@ struct rule_scope {
   context& ctx;
   owner* mark;
   ~rule_scope() { release_to(ctx, mark); }
+};
+// Reports the error of a rule's augmented forward or reverse pass, in the
+// workspace as well: nothing may read the caller's context any more. The primal's
+// status was taken from it before a reverse ran, and after a rule whose primal
+// cannot fail the compiler drops the check of it.
+RK_CPP_ALWAYS_INLINE void rule_failed(context& caller, int error) {
+  if (RK_CPP_UNLIKELY(error)) {
+    if (caller.error == 0) caller.error = error;
+    if (caller.ws && caller.ws->derivative_error == 0) caller.ws->derivative_error = error;
+  }
+}
+// Does so on every return of an augmented forward.
+struct rule_forward {
+  context& ctx;
+  ~rule_forward() { rule_failed(ctx, ctx.error); }
 };
 template<class T> struct array;
 template<class T> struct view {
@@ -385,6 +415,8 @@ RK_CPP_ALWAYS_INLINE int64_t in_range_get(const range& a, int64_t i) { return a.
 template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const view<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
 template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const array<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
 RK_CPP_ALWAYS_INLINE int64_t broadcast_get(const range& a, int64_t i) { return a.first == a.last ? a.first : a.first + (i - 1); }
+// The same where `spans` says that no operand of the loop repeats its entry.
+template<class A> RK_CPP_ALWAYS_INLINE auto broadcast_get(const A& a, int64_t i, bool spans) { return spans ? in_range_get(a, i) : broadcast_get(a, i); }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void in_range_store(const array<T>& a, int64_t i, U value) { a.data[i-1] = value; }
 // Storage for `n` entries on the call's owner list, not yet constructed.
 template<class T> RK_CPP_ALWAYS_INLINE array<T> call_storage(context& ctx, int64_t n) {
@@ -424,7 +456,7 @@ template<class T> array<T> array_values(context& ctx, std::initializer_list<T> v
   return result;
 }
 template<class T> array<T> copy(context& ctx, const view<T>& a) {
-  auto result = filled<T>(ctx, a.n, T{});
+  auto result = uninitialized<T>(ctx, a.n);
   if (!ctx.error) for (int64_t i = 0; i < a.n; ++i) result.data[i] = a.data[i];
   return result;
 }
@@ -455,7 +487,10 @@ template<class T> RK_CPP_ALWAYS_INLINE T absolute(T x) {
   if constexpr (std::is_same<T, bool>::value) return x;
   else return x < 0 ? subtract<T>(0, x) : x;
 }
+""" * _cpp_sum_runtime() * raw"""
 template<class T, class A> T sum(const A& a) {
+  if constexpr (std::is_floating_point<T>::value && std::is_pointer<decltype(a.begin())>::value)
+    return sum_floats<T>(a.begin(), static_cast<int64_t>(a.end() - a.begin()));
   T result = 0;
   for (auto x : a) {
     if constexpr (std::is_integral<T>::value) result = add<T>(result, x);
@@ -645,14 +680,14 @@ _cpp_assigns(ex, name) = ex isa Expr &&
      any(x -> _cpp_assigns(x, name), ex.args))
 
 # `in_range`: `index` stays within `array`, a vector the emitter's own loop
-# fills over its extent, so the portable store compares no bound.
+# fills over its extent, so the store compares no bound.
 function _cpp_store!(ctx, array, index, value; proof = nothing, in_range = false)
     _cpp_wrote!(ctx, array)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
         (in_range ? "rk_cpp::in_range_store($array, $index, $value);" :
          proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :
          "rk_cpp::bounded_store(rk_context, $array, $index, $value, $proof);") :
-        "rk_cpp::at($array, $index) = $value;")
+        in_range ? "rk_cpp::in_range_store($array, $index, $value);" : "rk_cpp::at($array, $index) = $value;")
 end
 
 # Helpers requiring an error channel receive the context. This is a source
@@ -701,7 +736,7 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = (); label
         push!(lines, "  if (rk_context.error) { /* no result is published */ }")
         push!(lines, "  else if ($output == nullptr && $capacity == 0) *$count = n;")
         push!(lines, "  else if (RK_CPP_UNLIKELY($capacity < n || $output == nullptr)) rk_context.error = 6;")
-        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::get(rk_context, rk_result_value, i + 1); *$count = n; }")
+        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::in_range_get(rk_result_value, i + 1); *$count = n; }")
     end
     push!(lines, "}")
     push!(lines, "rk_cpp::release(rk_context);")

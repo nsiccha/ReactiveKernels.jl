@@ -27,6 +27,36 @@ values. The graph itself is pure. Optional state and buffer interfaces have
 explicit ownership contracts.
 
 [Graphs and queries](graphs.md) explains the input/output boundary.
+
+## A statement writes only into its own arrays
+
+A kernel computes a value once and shares it, and it runs a statement only where
+the output needs it. A statement that changed another statement's array would
+give a number that depends on that choice. `@kernel` therefore refuses a
+statement that writes into an array it did not make: another statement's, an
+input of the kernel, or one that a scan step or a plate cell receives. Make the
+array and write into it in one statement:
+
+```@example start
+@kernel raised(w) = begin
+    total = begin
+        a = exp.(w)
+        a[1] += 1.0
+        sum(a)
+    end
+end
+prepare(raised)([0.0, 0.0])
+```
+
+A write is `a[i] = v`, `a.x = v`, `a .= v`, an update such as `+=` of an entry,
+or a call `f!(a, …)`, on any path through the statement. The check reads the
+statement and does not run it. It misses some writes: above all those of a
+function whose name does not end in `!`, those into a later argument, as in
+`rand!(rng, a)`, and those through a wrapper or container it does not know. Such
+a kernel can still give a wrong number. It also refuses some correct statements,
+above all a call `f!(x, a)` that only reads `x`. Put that call into a function
+whose name has no `!`.
+
 [Bound regression](bound-regression.md) uses one graph for preparation,
 prediction and residual evaluation.
 

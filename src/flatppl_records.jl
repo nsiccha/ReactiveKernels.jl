@@ -59,18 +59,27 @@ function or_unreadable(f)
     end
 end
 
+# The parts that a program reads of an input, each as `name => value`: the
+# fields of a named tuple or an immutable struct, and `v1`, `v2` and so on for
+# the entries of a tuple or of a vector of structs. `nothing` for a value that
+# has no parts: a number, an array of them, or a constant. `y` is the exported
+# form of the input; the values of its parts are not exported yet.
+function input_parts(y)
+    is_structured(y) && return Pair{Symbol,Any}[n => getfield(y, n) for n in fieldnames(typeof(y))]
+    y isa Tuple && !is_constant(y) ||
+        y isa Vector && !isempty(y) && !(eltype(y) <: Union{Real,AbstractArray,Tuple}) &&
+            all(z -> is_structured(_flatppl_input(z)), y) || return nothing
+    Pair{Symbol,Any}[Symbol(:v, j) => z for (j, z) in enumerate(y)]
+end
+
 # Bind an input and what this binding shows about its numbers. `y` is the
-# exported form of `x`. The entries of a tuple or of a vector of structs are
-# the fields v1, v2 and so on.
+# exported form of `x`.
 function bind_input!(ctx, code, x, y=_flatppl_input(x); fixed=false)
-    entry(j, z) = bind_input!(ctx, "$code.v$j", z; fixed)
     is_structured(y) && return Record(bind_fields!(ctx, code, y; fixed), typeof(x))
-    if y isa Tuple && !is_constant(y)
-        entries = ntuple(j -> entry(j, y[j]), length(y))
-        return x isa Tuple ? entries : RecordVector(entries, typeof(x))
-    elseif y isa Vector && !isempty(y) && !(eltype(y) <: Union{Real,AbstractArray,Tuple}) &&
-           all(z -> is_structured(_flatppl_input(z)), y)
-        return RecordVector(Tuple(entry(j, z) for (j, z) in enumerate(y)), typeof(x))
+    parts = input_parts(y)
+    if parts !== nothing
+        entries = Tuple(bind_input!(ctx, "$code.$name", z; fixed) for (name, z) in parts)
+        return x isa Tuple && y isa Tuple ? entries : RecordVector(entries, typeof(x))
     end
     # Cells and steps select methods by the entries, so those must be the same.
     x === y || !(x isa AbstractArray) || y isa AbstractArray && eltype(x) === eltype(y) && size(x) == size(y) ||

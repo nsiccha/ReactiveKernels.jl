@@ -409,6 +409,15 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     ctx.locals[s] = _PyVal(name, v.T, true)
 end
 
+# `v` as an array like `target` stores it. NumPy cuts off what an array of integers
+# does not hold, where Julia throws an InexactError.
+function _host_held(ctx::_JaxContext, target::_PyVal, v::_PyVal)
+    E, S = _jax_eltype(target.T), _jax_eltype(v.T)
+    E isa Type && S isa Type && isconcretetype(E) && isconcretetype(S) && E <: Integer && S <: Real &&
+        !_host_holds(E, S) || return v
+    _jax_is_scalar(v.T) ? _PyVal(_host_convert(ctx, v.code, S, E), E, true) : _jax_stored(ctx, E, v)
+end
+
 # `A[i] = v`, `d[k] = v`: written in place.
 function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     s = lhs.args[1]
@@ -423,8 +432,49 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
     startswith(indexed.code, target.code * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
-    _jax_emit!(ctx, indexed.code * " = " * v.code)
+    _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, target, v).code)
     nothing
+end
+
+# `A .= x` and `A[:, j] .= x`: the value, computed whole and spread as Julia spreads
+# it, is written in place into the array `A` names or into those entries.
+function _host_broadcast_assign!(ctx::_JaxContext, ex, lhs, rhs)
+    s = Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs
+    s isa Symbol && haskey(ctx.locals, s) || _jax_error("`", ex, "` writes into the value of an ",
+        "expression, which has no host translation; write into an array by its name", _jax_where(ctx))
+    _host_is_numeric_array(ctx.locals[s].T) || _jax_error("`", ex, "` into a ", ctx.locals[s].T,
+        ", which is no array of numbers, has no host translation", _jax_where(ctx))
+    v = _jax_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
+    target = _host_own!(ctx, s)
+    if _host_listed(ctx, target.code)
+        # A slice of a list takes a list of any length: the value gets the list's own.
+        lhs isa Symbol || _jax_error("`", ex, "` into entries of a list has no host translation", _jax_where(ctx))
+        stored = _jax_broadcast_stored(ctx, target, v, ex)
+        _jax_emit!(ctx, target.code * "[:] = np.broadcast_to(" * stored.code * ", (len(" * target.code * "),))")
+        return target
+    end
+    entries = lhs isa Symbol ? target : _jax_index(ctx, target, lhs.args[2:end]; target = true)
+    lhs isa Symbol || startswith(entries.code, target.code * "[") ||
+        _jax_error("the indexed write `", ex, "` has no host translation", _jax_where(ctx))
+    _jax_is_scalar(entries.T) && _jax_dotted_entry_error(ctx, ex)
+    stored = _jax_broadcast_stored(ctx, entries, v, ex)
+    _jax_emit!(ctx, entries.code * (lhs isa Symbol ? "[...]" : "") * " = " * stored.code)
+    lhs isa Symbol ? target : _jax_expr(ctx, lhs)
+end
+
+# `x .^ n` for a literal `n`, numbers `x` of type `X` and powers of type `E`. Julia
+# multiplies a square or a cube out, and the inverse for a negative `n`; NumPy's
+# `x ** 3` rounds once, where `x * x * x` rounds twice.
+function _host_literal_power(ctx::_JaxContext, x::_PyVal, X, E, n::Int)
+    X <: AbstractFloat && n < -2 && return _PyVal(_py_infix("**", [x.code, "(" * string(n) * ")"]), E)
+    base = X <: Integer && E <: AbstractFloat ?
+        "np.asarray(" * x.code * ", dtype=" * _host_dtype(E) * ")" : x.code
+    n < 0 && (base = _py_infix("/", ["1", base]))
+    abs(n) == 1 && return _PyVal(base, E)
+    abs(n) in (2, 3) || return _PyVal(_py_infix("**", [base, string(abs(n))]), E)
+    name = _jax_fresh(ctx, :base)
+    _jax_emit!(ctx, name * " = " * base)
+    _PyVal(_py_infix("*", fill(name, abs(n))), E)
 end
 
 const _HOST_DEEPCOPY = """
@@ -464,7 +514,7 @@ function _host_nested_write!(ctx::_JaxContext, lhs::Expr, root::Symbol, v::_PyVa
     indexed = _jax_index(ctx, inner, lhs.args[2:end])
     startswith(indexed.code, _py_atom(inner.code) * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
-    _jax_emit!(ctx, indexed.code * " = " * v.code)
+    _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, inner, v).code)
     nothing
 end
 
@@ -1197,18 +1247,22 @@ function _host_comprehension(ctx::_JaxContext, gen::Expr, T = nothing)
 end
 
 const _HOST_CONVERT = """
-def _rk_convert(x, name, kind):
-    # Julia's convert of one element of a typed array literal T[...]: nothing
-    # (None) raises, as Julia's MethodError does; an integer type takes an
-    # integral value only, and Bool 0 or 1 only, as Julia's InexactError says.
+def _rk_convert(x, name, integer=False, low=None, high=None):
+    # Julia's convert of one number to the type `name`: nothing (None) raises,
+    # as Julia's MethodError does. An integer type takes a whole number from
+    # `low` to `high` only, as Julia's InexactError says.
     if x is None:
         raise TypeError("MethodError: Cannot `convert` an object of type Nothing to an object of type " + name)
-    if kind == "integer" and not (x == x and x - int(x) == 0):
-        raise ValueError("InexactError: " + name + "(" + repr(x) + ")")
-    if kind == "bool" and not (x == 0 or x == 1):
-        raise ValueError("InexactError: Bool(" + repr(x) + ")")
+    if integer:
+        whole = int(x) if x - x == 0 else None
+        if whole is None or whole != x or low is not None and not low <= whole <= high:
+            raise ValueError("InexactError: " + name + "(" + str(x) + ")")
+        return whole
     return x
 """
+# Whether the integer type `E` holds every number of the type `S`.
+_host_holds(@nospecialize(E), @nospecialize(S)) = S <: Integer && isconcretetype(S) &&
+    (E === BigInt || S !== BigInt && isconcretetype(E) && typemin(E) <= typemin(S) && typemax(S) <= typemax(E))
 # The Python expression `code` (a value of type `E`) converted to `T`, as
 # Julia's `convert(T, x)` for an element of a typed array literal: itself
 # when NumPy's conversion to `T`'s dtype is Julia's, else through a check
@@ -1219,13 +1273,14 @@ function _host_convert(ctx::_JaxContext, code::AbstractString, @nospecialize(E),
     S = Base.nonnothingtype(E)
     T <: Number && S <: Real && (S === E || Nothing <: E) ||
         _jax_error("converting a `", E, "` to `", T, "` has no host translation", _jax_where(ctx))
-    kind = T === Bool ? (S === Bool ? "" : "bool") :
-        T <: Integer ? (S <: Integer ? "" : "integer") :
-        T <: AbstractFloat ? "" :
+    T <: AbstractFloat || T <: Integer && isconcretetype(T) ||
         _jax_error("converting a `", E, "` to `", T, "` has no host translation", _jax_where(ctx))
-    S === E && isempty(kind) && return code
+    checked = T <: Integer && !_host_holds(T, S)
+    S === E && !checked && return code
     helper = _jax_helper!(ctx, "_rk_convert", _HOST_CONVERT)
-    helper * "(" * code * ", " * repr(string(T)) * ", " * repr(kind) * ")"
+    bounds = !checked ? "" : T === BigInt ? ", True" :
+        ", True, " * string(BigInt(typemin(T))) * ", " * string(BigInt(typemax(T)))
+    helper * "(" * code * ", " * repr(string(T)) * bounds * ")"
 end
 
 const _HOST_REDUCTIONS = Dict{Any,String}(sum => "sum", maximum => "max", minimum => "min",
@@ -1492,10 +1547,12 @@ function _host_construct(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
         return _PyVal("np.zeros(" * shape * ", dtype=" * _host_dtype(E) * ")", Array{E,N}, true)
     end
     length(args) == 1 && !_jax_is_array(args[1].T) || return nothing
-    T <: Bool && return _PyVal("bool(" * args[1].code * ")", Bool, true)
     if T <: Integer
-        cast = T === Int || !haskey(_JAX_INTEGER_DTYPES, T) ? "int" : _host_dtype(T)
-        return _PyVal(cast * "(" * args[1].code * ")", T, true)
+        x, S = args[1], args[1].T
+        cast = T === Bool ? "bool" : T === Int || !haskey(_JAX_INTEGER_DTYPES, T) ? "int" : _host_dtype(T)
+        checked = isconcretetype(T) && S isa Type && S <: Real && !_host_holds(T, S)
+        code = checked ? _host_convert(ctx, x.code, S, T) : x.code
+        return _PyVal(checked && cast == "int" ? code : cast * "(" * code * ")", T, true)
     end
     T <: AbstractFloat && return _PyVal(_host_dtype(T) * "(" * args[1].code * ")", T, true)
     nothing
@@ -2845,6 +2902,14 @@ def _rk_bound_min(a):
     a = np.asarray(a)
     return StaticInt(int(a.min()) if a.size else 0)
 """),
+    :mask_positions => ("_rk_mask_positions", """
+def _rk_mask_positions(mask):
+    return np.flatnonzero(np.asarray(mask))
+"""),
+    :rest_positions => ("_rk_rest_positions", """
+def _rk_rest_positions(mask):
+    return np.flatnonzero(~np.asarray(mask))
+"""),
     # The sizes of a list of matrices, one row per matrix.
     :max_rows => ("_rk_max_rows", """
 def _rk_max_rows(sizes):
@@ -2873,7 +2938,8 @@ def _rk_bound_span(first, last):
     block = tuple(slice(0, min(m, n)) for m, n in zip(first.shape, last.shape))
     d = last[block] - first[block]
     return StaticInt(int(d.max()) if d.size else -1)
-"""))
+"""),
+    :shifted_span => ("_rk_bound_shifted_span", _JAX_SHIFTED_SPAN))
 
 # Prepared field keys use the same fixed record paths as scalar demands
 # (`d[0][1]`). Dictionary keys themselves are identifiers; only these
@@ -2921,7 +2987,7 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
         args = [isempty(k) ? "None" : _jax_prepared_access(result, k) for k in keys]
         kind in (:integer_sum, :integer_prod) && (args[end] = last(keys))
         # Guarded read schedules use the comparison's integer literal.
-        kind in (:match_count, :requested_rows) && (args[end] = last(keys))
+        kind in (:match_count, :requested_rows, :shifted_span) && (args[end] = last(keys))
         kind === :scan_index_bound && !isempty(last(keys)) && (args[end] = last(keys))
         kind === :padded_map_rows && push!(args, "padded=True")
         if mod.layout === :chains && kind in (:min, :max, :span)

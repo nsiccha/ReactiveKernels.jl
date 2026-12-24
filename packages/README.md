@@ -69,7 +69,8 @@ julia --startup-file=no --project=packages packages/test.jl
 julia --startup-file=no --project=docs docs/make.jl
 ```
 
-`packages/test.jl` tests each package, then checks for type piracy in
+`packages/test.jl` tests each package, checks that loading a back end drops no
+compiled code of the core (`test_backend_loading.jl`), then checks for type piracy in
 ReactiveKernels, its extensions and the local packages. Run just the
 piracy check with `julia --project=packages packages/test_piracies.jl`.
 Passing package names or `--exclude=<name>` to `packages/test.jl` skips the

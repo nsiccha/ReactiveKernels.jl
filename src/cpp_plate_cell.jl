@@ -193,15 +193,3 @@ function _cpp_call(ctx, op::Union{_PartitionLanes,_PartitionLane}, args)
         "std::invalid_argument(\"plate_partition: a table's rows and keys have one entry per cell each\")")
     _CppPartitionRows(rows, first, last, cells.code, given)
 end
-
-# `spec` with the sorted table in place of the `Dict`: a value both halves of
-# `cpp_data_split` and their native preparations hold alike.
-function _sorted_partitions(spec::KernelSpec)
-    g = getfield(spec, :graph)
-    any(r -> r.op isa _PartitionTable, g.recipes) || return spec
-    recipes = Recipe[r.op isa _PartitionTable ? Recipe(r.id, r.inputs, r.outputs, _PartitionOrder(), r.cost,
-        r.cse_key, r.effectful, r.source) : r for r in g.recipes]
-    h = Graph(copy(g.values), recipes, copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks))
-    KernelSpec(h, getfield(spec, :ports), getfield(spec, :port_order), getfield(spec, :have_names),
-               getfield(spec, :want_names), nothing)
-end

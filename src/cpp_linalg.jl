@@ -346,6 +346,8 @@ function _cpp_linalg_product(ctx, a, b)
     if _cpp_is_vector(b)
         a isa _CppTransposedMatrix && _cpp_matvec_supported(ctx, left, b) &&
             return _cpp_derivative_rule_call(ctx, rk_matvec_transpose, Any[left, b])
+        _cpp_triangle_supported(ctx, left, b) && return _cpp_triangle_vector(ctx, _cpp_triangle_storage(left), b,
+            left.T <: LowerTriangular, a isa _CppTransposedMatrix)
         _cpp_real_array(ctx, "a matrix-vector product", b)
         zero_value = _cpp_literal(ctx, zero(_cpp_product_eltype(left, b)))
         f = a isa _CppTransposedMatrix ? _cpp_linear_transposed_matrix_vector : _cpp_linear_structured_matrix_vector
@@ -355,6 +357,9 @@ function _cpp_linalg_product(ctx, a, b)
     _cpp_real_array(ctx, "a matrix product", right)
     a isa _CppTransposedMatrix && b isa _CppTransposedMatrix && _cpp_error(ctx,
         "a product of two transposed matrices is not translated yet; one transposed operand is")
+    _cpp_matmul_supported(ctx, left, right) && return _cpp_matmul(ctx,
+        a isa _CppTransposedMatrix ? rk_matmul_left : b isa _CppTransposedMatrix ? rk_matmul_right : rk_matmul,
+        left, right)
     sb = _cpp_literal(ctx, Int64(_cpp_structure(b)))
     zero_value = _cpp_literal(ctx, zero(_cpp_product_eltype(left, right)))
     f = a isa _CppTransposedMatrix ? _cpp_linear_transposed_matrix_matrix :

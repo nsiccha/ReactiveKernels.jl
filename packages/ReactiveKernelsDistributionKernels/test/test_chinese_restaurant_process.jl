@@ -1,5 +1,6 @@
 module ChineseRestaurantProcessTests
 using Test, Libdl, ReactiveKernels
+import ReactiveKernelsJS
 using ReactiveKernels: js_source, js_run
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     chinese_restaurant_process, chinese_restaurant_process_logdensity
@@ -181,7 +182,7 @@ end
 
 @testset "Chinese restaurant process: JavaScript" begin
     source = js_source(crp_density)
-    if ReactiveKernels._js_default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
         native = prepare(crp_density)
         for (args, result) in zip(CASES, js_run(source, :kernel, CASES))
             @test result.error === nothing

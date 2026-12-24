@@ -97,13 +97,13 @@ function _kernel_check_cell_bodies(ex, mod, outer)
     elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
         loop = ex.args[end]
         _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                      "an `@plate for` body", outer)
+                                      "an `@plate for` body", mod, outer; outputs = _loop_outputs(ex, mod))
     elseif _kernel_is_scan_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :block
         items = Any[s for s in ex.args[end].args if !(s isa LineNumberNode)]
         if !isempty(items) && items[end] isa Expr && items[end].head === :for
             loop = items[end]
             _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                          "an `@scan` loop body", outer)
+                                          "an `@scan` loop body", mod, outer; outputs = _loop_outputs(ex, mod))
         end
     elseif Meta.isexpr(ex, :->, 2)
         # A nested cell can capture the enclosing lambda's arguments and
@@ -151,10 +151,12 @@ function _kernel_check_cell_lambda(lambda, call, mod, outer)
     params = Set{Symbol}()
     _kernel_collect_binders!(params, lambda.args[1])
     what = callee === scan ? "a scan step" : "a plate cell"
-    _kernel_check_cell_statements(lambda.args[2], params, what, outer)
+    _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer)
 end
 
-function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, outer = ())
+# `outputs` are the arrays that the body's own loop makes, one entry in each turn.
+function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, mod, outer = ();
+                                       outputs = ())
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
     assignments = Union{Nothing,Expr}[]
@@ -166,6 +168,19 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
     local_names = Set{Symbol}()
     for a in assignments
         a === nothing || union!(local_names, _kernel_assignment_targets(a))
+    end
+    made = _made_names(statements, mod)
+    values = union(made, params, outer, outputs)
+    for statement in statements
+        # `out[i] = …` makes an entry; its right side reads the others.
+        entry = Meta.isexpr(statement, :(=), 2) ? statement.args[1] : nothing
+        Meta.isexpr(entry, :(::), 2) && (entry = entry.args[1])
+        makes = Meta.isexpr(entry, :ref) && entry.args[1] in outputs
+        _check_statement_writes(makes ? statement.args[2] : statement, mod, values, name ->
+            name in outputs ? "whose entries the loop makes once each" :
+            name in made ? "which another statement makes" :
+            string(name in params ? "an argument of " : "which comes from outside ", what);
+            counters = isempty(outputs) ? () : params)
     end
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)

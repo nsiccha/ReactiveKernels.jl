@@ -78,6 +78,12 @@ function value_call!(ctx, f, args)
     if f === oftype && length(args) == 2 && operand_type(first(args)) === Float64
         return to_real(last(promote_constants(ctx, args)))
     end
+    # Julia converts two scalars to one type before it compares them.
+    if f === promote && length(args) > 1
+        args = promote_constants(ctx, args)
+        all(x -> branch_scalar(x) && x.element in (Int, Float64), args) || return nothing
+        return Tuple(any(x -> x.element === Float64, args) ? map(to_real, args) : args)
+    end
     if f === (===) && length(args) == 2 && any(x -> x isa Constant, args)
         return constant_term(ctx, args[1] === args[2])
     end

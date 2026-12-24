@@ -9,6 +9,7 @@
 # ACCEPTS (Julia rejects, the target gives a value), refuse (both reject),
 # unsupported (Julia gives a value, the target refuses to emit or run it).
 using ReactiveKernels, LinearAlgebra, Statistics
+import ReactiveKernelsJS
 # The package ReactiveKernels itself loads: the probe environment need not name it.
 const LogExpFunctions = ReactiveKernels.LogExpFunctions
 for f in (:logistic, :logaddexp, :log1pexp, :logsumexp, :logit)

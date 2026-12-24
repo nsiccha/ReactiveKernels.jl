@@ -35,7 +35,7 @@ axis. A ragged row ends at its own length. So one superposition cell serves
 native runs and both modules:
 
 ```@example total_read
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJS
 @kernel superposed(units::Vector{Float64}, weights::Vector{Float64}, shifts::Vector{Int}) = begin
     cells = plate(1:length(units), Ref(units), Ref(weights), Ref(shifts)) do t, u, w, s
         sum(w[j] * get(u, t - s[j], 0.0) for j in eachindex(w); init = 0.0)

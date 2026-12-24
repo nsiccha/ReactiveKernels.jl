@@ -22,6 +22,134 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.307
+
+- **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps
+  the value and zeroes the derivatives when a `derivative_rule` fails in the
+  gradient alone. It could return 0 with a gradient that lacked the rule's part, or
+  with zeros for the value and the gradient. Three failures were not reported: the
+  rule's reverse refuses its inputs, for example an index outside an array (status
+  3); no memory (5); and an input without a cotangent that Enzyme does not see is
+  constant, such as `ones(length(q))` computed by the program (1). Pass such an
+  array to the program as an input. This holds as well beside a rule whose primal
+  cannot fail, such as `tanh(x)`, and for a gradient that a rule's reverse calls.
+
+## 0.2.306
+
+- `flatppl_source` translates more calls in an arm of a condition: `logaddexp`,
+  `logsumexp` of a vector and `promote` of scalars. With DistributionKernels
+  0.1.46 this includes the check of a parameter that depends on the trial point.
+  A plate can then select a checked law per row, or hold zero-inflated counts.
+  The arm that is not selected adds no value and no NaN derivative.
+- New: `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`, privately
+  `ReactiveKernels._flatppl_valid_in_arm`. A package declares with it that an
+  arm can use its `translate_call` translation of `f`. That translation receives
+  1 for every number where the arm is not selected. Without the declaration an
+  arm still refuses it.
+- `flatppl_source` translates the negative of an integer, as in `x[n + -k]`.
+
+## 0.2.305
+
+- **Breaking:** `@kernel` refuses a statement that writes into an array it did
+  not make: another statement's, an input of the kernel, or one that comes from
+  outside a scan step or a plate cell. A scan step that writes into its carry is
+  one of them. A write into another statement's array could give a wrong number
+  without a message, and a write into an input changed the caller's array in
+  native Julia, while `cpp_source` refused it. In a step with `buf = copy(w)` and
+  `s = begin buf[1] += item; sum(buf) end`, `buf` was made once for all steps, so
+  the second step found the first one's change: `[4.0, 11.0]` where the loop
+  gives `[4.0, 10.0]`. Plates did this too, and so do modules that `js_source`
+  wrote; for scans, those of 0.2.300 and later. The message names the statement
+  and the array.
+
+  **What to change:** make the array and write into it in one statement, for
+  example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
+  [Core constraints](CONTRIBUTING.md) now states the rule and which package
+  generates code that writes.
+
+  A write is `a[i] = v`, `a.x = v`, `a .= v` or a call `f!(a, …)`, on any path
+  through the statement. A call `f!(x, a)` of your own that only reads `x` is
+  refused too where `x` is not declared as a number: put it into a function whose
+  name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
+  are not found, such as those of a function without `!` in its name.
+
+## 0.2.304
+
+- **Breaking:** the JavaScript back end is now a package of its own,
+  `ReactiveKernelsJS` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsJS` before `js_source`, `js_run` or `js_driver`. Without
+  it, they stop with an error that says so.
+- **Breaking:** the private names of the JavaScript back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsJS`, such as
+  `translate_call` for `_js_function_call` and `default_node` for
+  `_js_default_node`.
+- A change to the JavaScript back end no longer makes ReactiveKernels compile
+  again in a checkout.
+- `ReactiveKernels.jax_driver` prints the loop that drives a cut method in
+  Python, as `js_driver` does in JavaScript.
+  `ReactiveKernels.ProceduresJAX.jax_driver` is the same function.
+- `ReactiveKernels.data_split(spec; data, have, want, types, keep)` splits a
+  kernel around its data inputs, as `cpp_data_split` does, without asking a back
+  end: it reads the Julia code of each statement. It returns a
+  `ReactiveKernels.DataSplit`, and `CppDataSplit` is now another name for that type.
+- `ReactiveKernels.Emission` declares what a back end answers when it judges such
+  a split by rules of its own: `SplitJudge` and five functions, `split_input!`,
+  `split_read!`, `split_prepares`, `split_bind!` and `split_type`.
+- **Added:** `ReactiveKernelsFlatPPL.input_parts` and
+  `ReactiveKernelsFlatPPL.is_field_name`, for a package that writes the data of
+  a `flatppl_source` program. The first returns the parts of an input that the
+  program holds as a record, or `nothing`. The second tells whether FlatPPL can
+  spell the name of a part. No generated program changes.
+
+## 0.2.303
+
+- **Faster:** `cpp_source` writes these as plain C++ would be written.
+  - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
+    vector (`LowerTriangular(A) * x`) call Eigen, as `A * x` did.
+  - `x .^ 3` and `x .^ -2` multiply instead of calling `pow`.
+  - `sum(x)` of 16 or more floats keeps eight running totals.
+  - Comprehensions over one range or vector, slices `x[a:b]`, and `y .= f.(y, x)`
+    skip a fill, a copy or a bounds check that nothing needs.
+  - What a scan's steps share, such as `x[index]` of two inputs, is computed once
+    ahead of the scan.
+  - Dotted calls check the lengths of their operands once, ahead of the loop, and
+    no longer at every entry.
+- **Changed, by rounding:** `sum` and the products above can differ from 0.2.296 in
+  the last digits, as they can from Julia. `x .^ 3` and `x .^ -2` now equal Julia's.
+- **Changed, for builds:** a source with one of these products includes
+  `<Eigen/Core>`, as one with `A * x` does. Without Eigen, define
+  `RK_CPP_MATVEC_LOOP` for plain loops or `RK_CPP_MATVEC_BLAS` for a BLAS library.
+- **Fixed, wrong results:** the C++ gradient of your own `derivative_rule` could be
+  wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
+  count the value does not need, or an array of which the value needs only the size.
+  The compiler passed an arbitrary value for it.
+
+## 0.2.302
+
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this.
+  - `Diagonal(w) * r` gave `NaN` where a weight of zero met an infinite entry of another row.
+    Julia multiplies each entry by its own weight, and so does the module now.
+  - `prepare_data` cut numbers off where Julia throws: `Int(0.5)`, `Int32(2e10)`, `Bool(2.0)`,
+    and a store of 0.5 into an array of integers.
+- Modules of `jax_source` are faster. Export a module again to get this.
+  - Loops: `for t in 2:n` with independent steps, a step that reads or updates its own entry
+    (`y[t] += v`), a step that writes with dots (`A[:, j] .= v`), and an array filled through
+    a view run their steps side by side.
+  - Generators: `sum(x[i] * y[i] for i in eachindex(x))` no longer looks up each entry.
+  - Indices: a mask that is data is searched once, by `prepare_data`. `r = 2:n; x[r]` is a
+    slice. Indices from `eachindex`, `axes` and `1:n` in a scan or plate are checked while JAX
+    traces. `counts[f(x)] += v` computes `f(x)` once.
+  - Rows: windows and groups given by a vector of offsets are as wide as the widest one, and
+    a column of a matrix per cell is as long as its rows. Ragged cells that call `loggamma`,
+    `sin`, `erf` and similar functions run side by side.
+  - Scans: work that every step repeats runs once, before the scan.
+  - Matrices: `Diagonal` scales rows or columns, and longer products are multiplied in the
+    order that Julia chooses.
+  - `prepare_data` translates `A .= x`, `A[:, j] .= x` and writes through views, so statements
+    with them leave the JAX functions.
+- The last digits can differ from older modules: products of three or more matrices follow
+  Julia's order, and `prepare_data` computes `x^3` as `x * x * x`, as Julia does.
+
 ## 0.2.301
 
 - `jax_source` and `cpp_source` of a loop whose body assigns the loop's own
