@@ -4161,7 +4161,7 @@ end
 #     failed has to come first;
 #   - starts a loop whose number of steps is data: after a failed check that
 #     number can be anything, and a report that waits for the loop never comes;
-#   - returns.
+#   - returns, also from inside an `if` block (`_jax_returns`).
 # An access in its empty-axis form (`_jax_empty_axis_select`) becomes a flag too,
 # and so do the checks of a branch that only checks (`_jax_lift_checks!`).
 # `reporting` names the module's helpers that do one of these.
@@ -4273,7 +4273,7 @@ function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::
         if defined !== nothing
             # Defining a function runs none of it. Its uses do.
             reports && push!(reporting, defined[1])
-        elseif reports || occursin(_PY_RETURN, first(statement))
+        elseif reports || _jax_returns(statement)
             report!()
         end
         for (j, i) in enumerate(at)
@@ -4322,6 +4322,19 @@ function _jax_reports(code::AbstractString, reporting::Set{String})
         length(bounds) == 2 && all(b -> occursin(_PY_STATIC_BOUND, b), bounds) || return true
     end
     any(m -> m.match in reporting, eachmatch(_PY_NAME, code))
+end
+# Whether a statement can leave the function it is in: it holds a `return` that is
+# not of a function defined inside it. No line after such a statement is sure to run.
+function _jax_returns(statement::Vector{String})
+    defined = typemax(Int)    # the indentation of the definition the line is in
+    for line in statement
+        isempty(line) && continue
+        margin = _py_indent(line)
+        margin > defined && continue
+        defined = occursin(_PY_NESTED_DEFINITION, line) ? margin : typemax(Int)
+        occursin(_PY_RETURN, line) && return true
+    end
+    false
 end
 # The first `n` arguments of the call whose arguments start at `from`, and
 # where the last of them ends.

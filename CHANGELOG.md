@@ -24,12 +24,18 @@ are recorded in the git history only.
 
 ## 0.2.302
 
-- `jax_source` runs a check of `input_check!` as soon as its arguments are
-  known, as `prepare`, `cpp_source` and `js_source` do. It ran the check after
-  every other statement, so an input of a wrong length was refused by the first
-  read past its end ("range exceeds array bounds") instead of with the check's
-  own message. In a module of several functions, each function runs its own
-  checks in the kernel's order.
+- **Fixed:** a `jax_source` module runs an `input_check!` check where the native
+  cut does: as soon as its arguments are known, so before the input is read. It ran
+  these checks after every other statement, and an input of a wrong length was
+  refused with `BoundsError: range exceeds array bounds` instead of the check's own
+  message.
+- **Fixed:** a `jax_source` module of several functions could skip runtime checks
+  and return a wrong value for an input that a check refuses. Regenerate such a
+  module. There were two causes:
+  - Since 0.2.299, the one report of the checks in a straight run of code could
+    stand after the `return` of every function, and never ran.
+  - A check that two functions make in statements of their own, such as the bounds
+    of `x[k]`, was made for the first of them only.
 
 ## 0.2.301
 

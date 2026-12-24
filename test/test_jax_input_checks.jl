@@ -46,23 +46,25 @@ end
 RK.input_check!(jax_input_pair, :y, jax_input_size_y, :y, :n)
 RK.input_check!(jax_input_pair, :x, jax_input_size_x, :x, :n)
 
-# Two entries whose own statements make the same broadcast check.
-@kernel jax_input_broadcasts(x::Vector{Float64}, y::Vector{Float64}) = begin
-    sums = x .+ y
-    products = x .* y
-    total::Float64 = sum(sums)
-    dot::Float64 = sum(products)
+# Two entries whose own statements make the same index check.
+@kernel jax_input_reads(x::Vector{Float64}, k::Int64) = begin
+    above::Float64 = x[k] + 1.0
+    double::Float64 = x[k] * 2.0
 end
 
 const _CALLS_DRIVER = """
 import importlib.util, sys
+import jax
 import numpy as np
 spec = importlib.util.spec_from_file_location("rk_module", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 for name, args in eval(open(sys.argv[2]).read()):
     try:
-        print("value", float(getattr(module, name)(*args)))
+        # A failed check reaches the caller once its callback has run.
+        value = jax.block_until_ready(getattr(module, name)(*args))
+        jax.effects_barrier()
+        print("value", float(value))
     except Exception as e:
         print("error", " ".join(str(e).split()))
 """
@@ -78,6 +80,9 @@ function jax_input_calls(src, calls)
         kind == "value" ? parse(Float64, rest) : String(rest)
     end
 end
+jax_input_agrees(native, actual) = false
+jax_input_agrees(native::Float64, actual::Float64) = actual ≈ native
+jax_input_agrees(native::String, actual::String) = occursin(native, actual)
 # Every entry gives the native value, or fails with the native message.
 function jax_input_test(kernel, have, functions, inputs; regions = RK._JaxSourceRegion[])
     src = jax_source(kernel; have, functions, source_regions = regions)
@@ -94,7 +99,7 @@ function jax_input_test(kernel, have, functions, inputs; regions = RK._JaxSource
             e.msg
         end
         @testset "$name$args" begin
-            @test native isa String ? actual isa String && occursin(native, actual) : actual ≈ native
+            @test jax_input_agrees(native, actual)
         end
     end
     src
@@ -123,12 +128,14 @@ at(text, src) = first(something(findfirst(text, src.text), typemax(Int):typemax(
 end
 
 @testset "jax_source: a check in one entry's statements does not stand for another's" begin
-    src = jax_source(jax_input_broadcasts; have = (:x, :y), functions = (total = :total, dot = :dot))
+    src = jax_source(jax_input_reads; have = (:x, :k), functions = (above = :above, double = :double))
     if rk_jax_available()
-        inputs = (([1.0, 2.0], [1.0, 2.0, 3.0]), ([1.0, 2.0], [3.0, 4.0]))
-        total, sums, dot, products = jax_input_calls(src, [(f, a) for f in (:total, :dot) for a in inputs])
-        @test (sums, products) == (10.0, 11.0)
-        @test total isa String && total == dot
+        x = [1.0, 2.0, 3.0]
+        above, outside_above, double, outside_double =
+            jax_input_calls(src, [(f, (x, k)) for f in (:above, :double) for k in (2, 4)])
+        @test (above, double) == (3.0, 4.0)
+        @test jax_input_agrees("BoundsError: index outside array axis 1", outside_above)
+        @test jax_input_agrees("BoundsError: index outside array axis 1", outside_double)
     else
         @test_skip "JAX is needed (RK_JAX_PYTHON)"
     end
