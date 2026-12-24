@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.46
+
+- `ReactiveKernels.flatppl_source` translates the check of a parameter that
+  depends on the trial point also in an arm of a condition, as when each row
+  selects its own law. This needs ReactiveKernels 0.2.306.
+
 ## 0.1.45
 
 - `ReactiveKernels.flatppl_source` translates the check of a parameter that

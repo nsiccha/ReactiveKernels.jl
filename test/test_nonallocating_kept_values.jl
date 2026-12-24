@@ -179,6 +179,7 @@ end
     end
 end
 kv_refill(y, j) = (y .= j; nothing)
+kv_add(x, y) = (axpy!(1.0, x, y); nothing)
 @kernel kv_refilled_by(x::Vector{Float64}) = begin
     out = begin
         y = 2 .* x
@@ -198,7 +199,7 @@ end
 end
 @kernel kv_input_added(x::Vector{Float64}, y::Vector{Float64}) = begin
     out = stack([begin
-        axpy!(1.0, x, y)
+        kv_add(x, y)
         y
     end for j in 1:2])
 end

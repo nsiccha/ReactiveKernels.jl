@@ -22,21 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.306
-
-- **Faster** modules of `jax_source`. Export a module again to get this.
-  - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
-    `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
-    with the square of the length.
-  - `prepare_data` lays out a list of data matrices for a plate that multiplies each of them,
-    `X * beta`, if they have one number of columns. Every call looked up all their entries.
-  - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
-    vmapped chains) run one by one instead of in Diffrax's joint loop. For 64 solves with 4 states
-    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. The last digits can change, and
-    compiling takes longer. So systems with more than 300 numbers, states times (1 + states +
-    inputs), stay in Diffrax, and `RK_JAX_ODE_KERNEL=off` keeps all of them there.
-
-## 0.2.305
+## 0.2.307
 
 - **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one
   or an error. Export a module again to get this.
@@ -59,6 +45,56 @@ are recorded in the git history only.
 - A plate over rows of different lengths that sums an inner plate runs only the entries that
   exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
   statement made every row as long as the longest.
+- **Faster** modules of `jax_source`. Export a module again to get this.
+  - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
+    `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
+    with the square of the length: with 20,000 steps it took 61 ms and takes 0.05.
+  - `prepare_data` lays out a list of data matrices for a plate that multiplies each of them,
+    `X * beta`, if they have one number of columns. Every call looked up all their entries.
+  - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
+    vmapped chains) run one by one instead of in Diffrax's joint loop. For 64 solves with 4 states
+    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. The last digits can change, and
+    compiling takes longer. So systems with more than 300 numbers, states times (1 + states +
+    inputs), stay in Diffrax, and `RK_JAX_ODE_KERNEL=off` keeps all of them there.
+
+## 0.2.306
+
+- `flatppl_source` translates more calls in an arm of a condition: `logaddexp`,
+  `logsumexp` of a vector and `promote` of scalars. With DistributionKernels
+  0.1.46 this includes the check of a parameter that depends on the trial point.
+  A plate can then select a checked law per row, or hold zero-inflated counts.
+  The arm that is not selected adds no value and no NaN derivative.
+- New: `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`, privately
+  `ReactiveKernels._flatppl_valid_in_arm`. A package declares with it that an
+  arm can use its `translate_call` translation of `f`. That translation receives
+  1 for every number where the arm is not selected. Without the declaration an
+  arm still refuses it.
+- `flatppl_source` translates the negative of an integer, as in `x[n + -k]`.
+
+## 0.2.305
+
+- **Breaking:** `@kernel` refuses a statement that writes into an array it did
+  not make: another statement's, an input of the kernel, or one that comes from
+  outside a scan step or a plate cell. A scan step that writes into its carry is
+  one of them. A write into another statement's array could give a wrong number
+  without a message, and a write into an input changed the caller's array in
+  native Julia, while `cpp_source` refused it. In a step with `buf = copy(w)` and
+  `s = begin buf[1] += item; sum(buf) end`, `buf` was made once for all steps, so
+  the second step found the first one's change: `[4.0, 11.0]` where the loop
+  gives `[4.0, 10.0]`. Plates did this too, and so do modules that `js_source`
+  wrote; for scans, those of 0.2.300 and later. The message names the statement
+  and the array.
+
+  **What to change:** make the array and write into it in one statement, for
+  example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
+  [Core constraints](CONTRIBUTING.md) now states the rule and which package
+  generates code that writes.
+
+  A write is `a[i] = v`, `a.x = v`, `a .= v` or a call `f!(a, …)`, on any path
+  through the statement. A call `f!(x, a)` of your own that only reads `x` is
+  refused too where `x` is not declared as a number: put it into a function whose
+  name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
+  are not found, such as those of a function without `!` in its name.
 
 ## 0.2.304
 

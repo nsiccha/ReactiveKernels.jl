@@ -527,12 +527,18 @@ end
 # statement of the body defines (decision 1c6l3c5). An alternative producer
 # is declared with `@recipe`.
 function _kernel_check_endpoint_statements(m::_KernelMethod, formals, owner_names, mod)
-    statements, _ = _kernel_endpoint_body_parts(m.body, m.name)
+    statements, result = _kernel_endpoint_body_parts(m.body, m.name)
     formal_names = Set{Symbol}(first(f) for f in formals)
     _kernel_check_cell_bodies(m.body, mod, union(formal_names, owner_names))
     local_names = setdiff(Set{Symbol}(_kernel_endpoint_assignment_names(statements)),
                           Set{Symbol}(owner_names))
     assignments = Expr[first(_kernel_recipe(raw)) for raw in statements]
+    values = union(local_names, formal_names, owner_names)
+    for raw in [statements; result]
+        _check_statement_writes(raw, mod, values, name ->
+            name in local_names ? "which another statement makes" :
+            string("which endpoint `", m.name, "` receives"))
+    end
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)
         assignment = assignments[index]
@@ -1676,17 +1682,6 @@ end
 # discriminator); so is any `!!` name. ReactiveKernels compiles pure kernels
 # only, so `@kernel` recognizes such a body in order to reject it. These
 # recognizers are exposed for a front end that compiles stateful methods.
-
-# An assignment-like head: `=` or an augmented `op=` (`+=`, `-=`, `.=`, …), but
-# NOT a comparison that merely ends in `=` (`==`, `<=`, `===`, `.==`, …).
-function _kernel_is_assign_head(h)
-    h isa Symbol || return false
-    s = String(h)
-    endswith(s, "=") || return false
-    h in (:(==), :(!=), :(<=), :(>=), :(===), :(!==),
-          :(.==), :(.!=), :(.<=), :(.>=)) && return false
-    true
-end
 
 # Root of a (possibly nested) `a.b.c` property chain: `a`.
 _kernel_dot_root(x) = (x isa Expr && x.head === :(.)) ? _kernel_dot_root(x.args[1]) : x

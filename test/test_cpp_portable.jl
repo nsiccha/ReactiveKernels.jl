@@ -35,8 +35,9 @@ end
     initial = zeros(1)
     ys = scan(x; init = initial) do carry, item
         updated = begin
-            carry[1] += item
-            carry
+            next = copy(carry)
+            next[1] += item
+            next
         end
         (updated, updated[1])
     end

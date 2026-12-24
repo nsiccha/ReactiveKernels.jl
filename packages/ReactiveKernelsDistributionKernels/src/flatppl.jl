@@ -174,3 +174,6 @@ function ReactiveKernels._flatppl_function_call(ctx,
     x = F.to_real(x)
     F.nonnegative!(ctx, F.Term("$name$(x.n === nothing ? "" : ".")($x)", Float64, x.n, nothing, x.mapped))
 end
+# 1 is a valid parameter, so the check returns it with derivative one.
+ReactiveKernels._flatppl_valid_in_arm(ctx,
+    ::typeof(DistributionKernelSources._checked_trial_distribution_parameter)) = true
