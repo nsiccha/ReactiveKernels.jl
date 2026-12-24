@@ -288,6 +288,33 @@ end
     end
 end
 
+# Views, reshaped arrays and `m'` around each other as factors.
+@kernel wgsl_wrapped(x::Vector{Float64}, m::Matrix{Float64}, k::Int) = begin
+    b = reshape(view(x, 1:4), 2, 2)
+    out::Matrix{Float64} = m * b
+    turned::Matrix{Float64} = b' * view(m, :, 1:2)
+    part = view(reshape(view(x, 1:6), 3, 2), k:k+1, :)
+    within::Matrix{Float64} = part * m
+    again::Matrix{Float64} = m * reshape(part, 2, 2)
+    column::Vector{Float64} = reshape(view(x, 3:6), 2, 2)' * view(m, 1, :)
+    lower::Matrix{Float64} = LowerTriangular(b) * m'
+    summed = b .+ part
+end
+@testset "wgsl_source: products of views and reshaped arrays" begin
+    want = (:out, :turned, :within, :again, :column, :lower, :summed)
+    m = [1.0 0.5; 0.25 2.0]
+    source = wgsl_source(wgsl_wrapped, ones(6), m, 1; want, shared = (:m,))
+    if rk_wgsl_available(source)
+        given = [([0.3, 0.1, 0.2, 0.4, -1.5, 2.5], 1), ([1.5, -2.0, 0.25, 3.0, 0.125, 4.0], 2)]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(given)), m, k = last.(given)), 2)
+        native = [prepare(wgsl_wrapped; want)(x, m, k) for (x, k) in given]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, (vec(collect(w[k])) for w in native)); rtol = 2e-6)
+        end
+    end
+end
+
 # A whole population in one item: random effects from a Cholesky factor, a curve for
 # each subject, and percentiles across subjects at every time.
 wgsl_phi(x) = x == 0 ? one(x) : -expm1(-x) / x
@@ -452,7 +479,7 @@ end
 @kernel wgsl_ragged(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
     total::Vector{Float64} = [sum(x[r]) for r in rows]
 end
-@kernel wgsl_cells(x::Vector{Float64}, n::Int64) = begin
+@kernel wgsl_joined_cells(x::Vector{Float64}, n::Int64) = begin
     cells::Vector{Vector{Float64}} = [[x[s] * k for k in 1:n] for s in eachindex(x)]
     joined::Vector{Float64} = reduce(vcat, cells)
 end
@@ -462,6 +489,12 @@ end
     weighted = sum(sum, r.w) + sum(length.(r.w)) + length(rows)
     ends = [isempty(v) ? -1.0 : v[end] for v in r.w]
     longest = maximum(length, rows)
+end
+# Every vector is made after another array, so it moves to where the one before ends.
+@kernel wgsl_shares(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+    shares::Vector{Vector{Float64}} = [x[r] ./ sum(x[r]) for r in rows]
+    joined::Vector{Float64} = reduce(vcat, shares)
 end
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
@@ -473,7 +506,7 @@ end
     shared, own = [wgsl_source(wgsl_ragged, x, [[1, 2], [3, 4]]; shared, storage) for shared in ((:rows,), ())]
     # No number and no length of the example stands in the shader.
     @test wgsl_source(wgsl_ragged, x, [[1, 2, 3], Int[], [4]]; shared = (:rows,)).shader == shared.shader
-    cells = wgsl_source(wgsl_cells, x, 3; shared = (:n,), want = :joined)
+    cells = wgsl_source(wgsl_joined_cells, x, 3; shared = (:n,), want = :joined)
     want = (:joined, :weighted, :ends, :longest)
     w = [[[1.0], [2.0, 3.0], Float64[]], [Float64[], [0.5], [7.0, 1.0]], [[1.0, 1.0, 1.0], Float64[], [4.0]]]
     rows = [[[1, 2], [3], [4, 1]], [[1], Int[], [4, 3, 2, 1]], [[2, 2, 2, 2, 2]]]
@@ -502,10 +535,20 @@ end
         @test iszero.(got["failures"]) == [true, false, false]
         @test_throws "\"rows\" is an array with one array for each item, each of arrays of numbers" rk_wgsl_evaluate(own, (; x = given, rows = lists[1]), items)
         @test_throws "\"rows\" is one array of arrays of numbers" rk_wgsl_evaluate(shared, (; x = given, rows = rows_of), items)
+        # Its inputs find storage and its vectors do not, and then with enough of it.
+        long, want_of = [[1, 2, 3, 4], [4, 3, 2, 1], [1, 1, 1]], (:total, :joined)
+        shares = wgsl_source(wgsl_shares, x, [[1, 2, 4], [3]]; want = want_of, shared = (:rows,))
+        sizes = "{ total: [3], joined: [11] }"
+        @test rk_wgsl_evaluate(shares, (; x = given, rows = long), items; sizes)["failures"] == fill(-1, items)
+        got = rk_wgsl_evaluate(shares, (; x = given, rows = long), items; sizes = sizes * ", storage: { Float64: 60, Int64: 20 }")
+        native = [prepare(wgsl_shares; want = want_of)(x, long) for x in xs]
+        @test all(iszero, got["failures"])
+        @test got["total"] ≈ reduce(vcat, first.(native)) rtol = 1e-6
+        @test got["joined"] ≈ reduce(vcat, last.(native)) rtol = 1e-6
         for n in (3, 1, 2)
             got = rk_wgsl_evaluate(cells, (; x = given, n), items; sizes = "{ joined: [$(4n)] }")
             @test all(iszero, got["failures"])
-            @test got["joined"] ≈ reduce(vcat, (prepare(wgsl_cells; want = :joined)(x, n) for x in xs)) rtol = 1e-6
+            @test got["joined"] ≈ reduce(vcat, (prepare(wgsl_joined_cells; want = :joined)(x, n) for x in xs)) rtol = 1e-6
         end
         got = rk_wgsl_evaluate(several, (; x = given, rows, r = (; w, scale = [2.0, 3.0, 0.5])), items; sizes = "{ joined: [5], ends: [3] }")
         native = [prepare(wgsl_lists; want)(xs[i], rows[i], (; w = w[i], scale = [2.0, 3.0, 0.5][i])) for i in 1:items]
@@ -514,13 +557,13 @@ end
             @test got[string(name)] ≈ reduce(vcat, (vec(collect(Float64, v[k])) for v in native)) rtol = 1e-6
         end
     end
-    @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_cells, x, 3; want = (:cells, :joined))
+    @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_joined_cells, x, 3; want = (:cells, :joined))
 end
 @kernel wgsl_other_input(x::Float64, r) = begin
     y = 2x
 end
 @testset "wgsl_source: an input of another type is named" begin
-    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1.0im])
+    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1 => "a"])
         for shared in ((), (:r,))
             @test_throws "the input `r` is a `$(typeof(other))`" wgsl_source(wgsl_other_input, 1.0, other; shared)
         end

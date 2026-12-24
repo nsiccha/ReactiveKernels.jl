@@ -71,6 +71,14 @@ are recorded in the git history only.
   `wgsl_source` itself stops at the first.
 - `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
   `prepare_nonallocating` runs them without allocation.
+- An item of a shader that needs more storage than it has always gives -1. Before, it
+  gave another number where that happened inside a kernel.
+- The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
+  `sortperm`, `median` and `quantile`, products of matrices, also of views and
+  reshaped arrays such as `reshape(view(x, 1:4), 2, 2)`, and with
+  `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
+  chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
+  simulate a whole population and give percentiles across its subjects.
 
 ## 0.2.287
 

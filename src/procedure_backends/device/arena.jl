@@ -218,7 +218,18 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = 
 @inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
 include("unstored.jl")
 include("lists.jl")
-const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N},Row{T,N},RecordArray{T,N}}
+"""
+    Within{T,N}
+
+A view, a reshaped array or `x'` that stands inside another one, as the view in
+`reshape(view(x, 1:4), 2, 2)`. As a type of its own, it lets the outer one be of an array
+in the arena at any depth: types that name each depth take Julia seconds to load.
+"""
+struct Within{T,N,X<:AbstractArray{T,N},A<:Arena} <: AbstractArray{T,N}
+    arena::A
+    array::X
+end
+const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N},Row{T,N},RecordArray{T,N},Within{T,N}}
 
 # An index of another integer type, as an `Array` takes it.
 const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128), (Int,))...}
@@ -227,11 +238,12 @@ Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) 
 
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
-const Wrapped = Union{SubArray{<:Any,<:Any,<:DeviceArray}, Base.ReshapedArray{<:Any,<:Any,<:DeviceArray},
-    PermutedDimsArray{<:Any,<:Any,<:Any,<:Any,<:DeviceArray}, LinearAlgebra.Adjoint{<:Any,<:DeviceArray},
-    LinearAlgebra.Transpose{<:Any,<:DeviceArray}}
+const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
+const _Flipped{T} = Union{LinearAlgebra.Adjoint{T,<:DeviceArray}, LinearAlgebra.Transpose{T,<:DeviceArray}}
+const Wrapped = Union{_Viewed, _Flipped}
 @inline _arena(x::DeviceArray) = x.arena
 @inline _arena(x::Wrapped) = _arena(parent(x))
+include("within.jl")
 
 @inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
 @inline function Base.fill!(a::StoredArray, value)
@@ -618,7 +630,7 @@ end
 @inline function _move_down!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T}
     buffer = _buffer(T, arena.buffers)
     for i in 1:n
-        @inbounds buffer[_flat(arena, to + i)] = buffer[_flat(arena, at + i)]
+        _set!(buffer, _get(buffer, _flat(arena, at + i)), _flat(arena, to + i))
     end
 end
 # An array without entries at no place, for a name that is written before it is read.
