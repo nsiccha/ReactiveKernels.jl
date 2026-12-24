@@ -711,7 +711,7 @@ function _ls_pending_unready(g::Graph, have, recipes::Vector{Recipe}, known, at:
         push!(ready, canon_id(g, v.id))
     end
     arm = op.guard === nothing ? op.fast : Recipe[op.guard; op.fast]
-    made = Set(canon_id(g, v.id) for r in arm for v in r.outputs)
+    made = _output_ids(g, arm)
     unready = ValueId[]
     for r in arm, v in r.inputs
         id = canon_id(g, v.id)
@@ -828,12 +828,12 @@ function _ls_pending_region(g::Graph, p::Plan, pending::Vector{Recipe}, marker::
                             cold::Vector{Recipe})
     op = marker.op::_LSPendingStatistics
     statistics = Value[op.guard === nothing ? first(marker.inputs) : only(op.guard.outputs)]
-    made = Set(canon_id(g, v.id) for r in op.fast for v in r.outputs)
-    produced = Set(canon_id(g, v.id) for r in cold for v in r.outputs)
+    made = _output_ids(g, op.fast)
+    produced = _output_ids(g, cold)
     have = unique(v -> canon_id(g, v.id), Value[statistics...,
         (v for r in op.fast for v in r.inputs if !(canon_id(g, v.id) in made))...,
         (v for r in cold for v in r.inputs if !(canon_id(g, v.id) in produced))...])
-    outside = Set(canon_id(g, v.id) for r in pending for v in r.inputs)
+    outside = _input_ids(g, pending)
     union!(outside, (canon_id(g, v.id) for v in p.want))
     union!(outside, (canon_id(g, a.id) for c in p.checks for a in c.args if a isa Value))
     push!(outside, op.output)
@@ -848,7 +848,7 @@ function _ls_pending_region(g::Graph, p::Plan, pending::Vector{Recipe}, marker::
         r = cold[index]
         any(v -> canon_id(g, v.id) in needed, r.outputs) || continue
         kept[index] = true
-        union!(needed, (canon_id(g, v.id) for v in r.inputs))
+        union!(needed, _operand_ids(g, r.inputs))
     end
     hot = Recipe[cold[index] for index in eachindex(cold) if kept[index]]
     append!(hot, op.fast)

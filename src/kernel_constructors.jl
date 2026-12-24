@@ -379,7 +379,7 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                 for name in names
                     push!(getfield(captures, name) isa _StepCapture ? stepped : fixed, name)
                 end
-                NamedTuple{Tuple(fixed)}(Tuple(getfield(captures, name) for name in fixed))
+                NamedTuple{Tuple(fixed)}(_tuple(getfield(captures, name) for name in fixed))
             end
             fields = _constructor_input!(inputs, captured)
             isempty(stepped) ||

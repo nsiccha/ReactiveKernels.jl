@@ -1222,6 +1222,14 @@ struct _FusedDecomposition
     # helper that calls itself keeps its plain call. `nothing` when only the type
     # of an expression is asked for, which decomposes no helper.
     active::Union{Nothing,Vector{Any}}
+    # Callers pass values inference cannot type (`_field`).
+    _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply,
+                        guards, active) =
+        new(_field(Module, mod), _field(Dict{Symbol,Any}, argmap),
+            _field(Dict{Symbol,Any}, argtypes), _field(Vector{Any}, stmts),
+            _field(Vector{Any}, ops), _field(Vector{Any}, caches), _field(Int, offset),
+            cache_apply, _field(Union{Nothing,Vector{Tuple{Any,Any}}}, guards),
+            _field(Union{Nothing,Vector{Any}}, active))
 end
 _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply) =
     _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply,
@@ -3454,7 +3462,7 @@ function _nonalloc_value_types(p::Plan, argument_types)
         # `typeof(past) <: AbstractMatrix ? f(past) : g(past)` for a matrix)
         # can be untypable, `Any`, and every value read from the region then
         # lost its type, down to a `Ref{Any}` lane slot for a plate over it.
-        outputs = Set(canon_id(p.graph, v.id) for v in r.outputs)
+        outputs = Set{ValueId}(_operand_ids(p.graph, r.outputs))
         for (id, T) in joined
             types[id] = id in outputs && haskey(types, id) ?
                 _nonalloc_tighter_type(types[id], T) :
@@ -3561,7 +3569,7 @@ function _nonalloc_nested_plates(p::Plan, types::AbstractDict, bound)
                r.cost, r.cse_key, r.effectful, r.source)
     end
     changed || return p
-    producer = Dict(canon_id(g, v.id) => r for r in recipes for v in r.outputs)
+    producer = _producers(g, recipes)
     Plan(g, p.have, p.want, recipes, producer, p.cost, p.candidates)
 end
 
@@ -4953,7 +4961,7 @@ function _sweep_link(prog::_StepProgram, stmt)
     else
         return nothing
     end
-    _SweepLink(j, kind, T, args, stmt.args[1])
+    _SweepLink(j, kind, T, args::Vector{Any}, stmt.args[1]::Symbol)
 end
 _sweep_broadcasted(ex) = Meta.isexpr(ex, :call) && !isempty(ex.args) &&
     ex.args[1] == GlobalRef(Base.Broadcast, :broadcasted)

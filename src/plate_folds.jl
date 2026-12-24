@@ -282,18 +282,25 @@ function _normalize_plate_folds(p::Plan)
         nested[i] = Recipe(r.id, r.inputs, r.outputs, replacement, r.cost, nothing, r.effectful, r.source)
     end
     nested === nothing || (p = _partial_subplan(p, p.have, p.want, nested))
-    rewrites = [(i, fold) for (i, r) in pairs(p.recipes)
-                for fold in (_additive_plate_fold(p, r),) if fold !== nothing]
-    isempty(rewrites) && return _share_plate_totals(p)
+    # Filled by a loop: a fold's type is unknown to inference, and a
+    # comprehension would widen its result with `similar`, which other packages
+    # extend (`construction_iteration.jl`).
+    replacements = Dict{Int,Any}()
+    weighted = Set{Int}()
+    for (i, r) in pairs(p.recipes)
+        fold = _additive_plate_fold(p, r)
+        fold === nothing && continue
+        replacements[i] = fold
+        haskey(fold, :weight) && push!(weighted, fold.plate.id::Int)
+    end
+    isempty(replacements) && return _share_plate_totals(p)
     old = p.graph
     g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
               copy(old.aliases), old.version, nothing, copy(old.checks))
     recipes = Recipe[]
     # A weight may be produced after its plate. Emit that plate at the
     # reduction, where both operands are available and no earlier reader
-    # needs its cells.
-    weighted = Set(f.plate.id for (_, f) in rewrites if haskey(f, :weight))
-    replacements = Dict(rewrites)
+    # needs its cells (`weighted`).
     fresh = minimum(r.id for r in p.recipes) - 1
     for (i, r) in pairs(p.recipes)
         r.id in weighted && continue
