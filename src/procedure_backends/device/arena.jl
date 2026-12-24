@@ -417,7 +417,7 @@ end
     # The type an entry has, from the function that computes it. Base's own
     # rule stops being inferred for nested expressions over these arrays.
     T = Base.promote_op(_entry, typeof(bc), typeof(dims))
-    _holds(arena, T) || return _on_heap(T, dims, bc)
+    _holds(arena, T) || return _on_heap(T, status(arena) == 0 ? dims : map(_ -> 0, dims), bc)
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
 end
 # Entries that the arena has no room for go into an array of Julia's.

@@ -260,6 +260,9 @@ function _with_arena_locals(ex, types, around)
     traced = _traced_call(ex, around)
     traced === nothing ||
         return Expr(:call, GlobalRef(@__MODULE__, :_call_traced), _ARENA, _reads_traced(around, traced), ex.args[1], map(go, ex.args[2:end])...)
+    itself = _calls_itself(ex, around)
+    itself === nothing || any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) ||
+        return Expr(:call, GlobalRef(@__MODULE__, :_call_itself), Tuple{(m.sig for m in methods(itself))...}, ex.args[1], map(go, ex.args[2:end])...)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)
     made = _made_call(ex)
     made === nothing || return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, map(a -> _lifted(go(a), around), made)...)
@@ -286,13 +289,14 @@ function _with_arena_locals(ex, types, around)
         Meta.isexpr(value, :call, 3) && value.args[1] == GlobalRef(@__MODULE__, :_plate_total_seed) &&
             (value = Expr(:call, GlobalRef(@__MODULE__, :_total_in_arena), _ARENA, value.args[2:end]...))
         target isa Symbol && haskey(types, target) && return Expr(:(=), target, converted(target, value))
+        Meta.isexpr(target, :tuple) && (target = Expr(:tuple, (declares(a) ? a.args[1] : a for a in target.args)...))
         names = Meta.isexpr(target, :tuple) ? filter(n -> n isa Symbol && haskey(types, n), target.args) : ()
         if !isempty(names)
             # The value of `(y, s) = p` is `p`.
             whole = Symbol("#all of ", join(names, " "))
             return Expr(:block, Expr(:(=), whole, value), Expr(:(=), target, whole), (Expr(:(=), n, converted(n, n)) for n in names)..., whole)
         end
-        return Expr(:(=), Meta.isexpr(target, :call) || Meta.isexpr(target, :where) ? target : go(target), value)
+        return Expr(:(=), Meta.isexpr(target, (:call, :where, :(::), :tuple)) ? target : go(target), value)
     end
     Expr(ex.head, map(go, ex.args)...)
 end
@@ -342,8 +346,9 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
 # A name that source code declares and may write to: not an expression in place of its value.
 @inline _declared_local(D, value) = _arena_local(D, value)
 @inline _declared_local(D, value::ProceduresDevice.Unstored) = _arena_local(D, copy(value))
-# Declared without its entries or its axes, as `Vector` and `Array{Float64}`.
-@inline _arena_local(D::UnionAll, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) =
+# Declared without its entries or its axes, as `Vector` and `Array{Float64}`, or as one of
+# several types.
+@inline _arena_local(D::Union{UnionAll,Union}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) =
     _takes_device(D, typeof(value)) ? value : convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)

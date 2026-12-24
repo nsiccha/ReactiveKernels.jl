@@ -893,12 +893,20 @@ device_only(y::Vector{Float64}) = 2.0
     sum(rows[n])
 end
 @traceable device_asks(x) = (y = [v for v in x]; y isa Vector{Float64} ? 1.0 : 2.0)
+@traceable device_compares(x) = (y = [v for v in x]; typeof(y) <: DenseVector ? 1.0 : 2.0)
 @traceable device_gives(x) = device_only([v for v in x])
+@traceable device_passes(x) = (y = [v for v in x]; sum(map(device_only, (y, y))))
+# Two functions that call each other, one of them for a `Vector` only.
+@traceable device_even(y::Vector{Float64}, n) = n == 0 ? sum(y) : device_odd([v / 2 for v in y], n)
+@traceable device_odd(y, n) = device_even(y, n - 1)
 @traceable device_extends(x) = (y = Float64[]; device_extended!(y, x); y[1])
 @kernel calls_julias(x::Vector{Float64}) = begin
     rows::Float64 = device_rows(x, 3)
     asks::Float64 = device_asks(x)
+    compares::Float64 = device_compares(x)
     gives::Float64 = device_gives(x)
+    passes::Float64 = device_passes(x)
+    turns::Float64 = device_even([v for v in x], 3)
     extends::Float64 = device_extends(x)
 end
 # Functions that run later than where they stand, or read what may have no value; a pair as
@@ -919,12 +927,48 @@ end
     end
     sum([on ? v - s : v for v in x])
 end
+@traceable function device_local(x, on)
+    local s
+    if on
+        s = x[1]
+    end
+    sum([on ? v - s : v for v in x])
+end
 @traceable device_within(x) = sum([let (a, b) = minmax(v, 0.25)
     b - a
 end for v in x])
 @traceable function device_pair(x)
     y::Vector{Float64} = x .* 2
     (y, s) = (y .+ 1, 3.0)
+end
+@traceable function device_typed_pair(x)
+    (y::Vector{Float64}, s) = (x .* 2, 3.0)
+    y[1] = s
+    sum(y)
+end
+# One name for a number and for a vector; a variable that has a value on each way that goes
+# on; and a function in an entry that reads the entry's own number.
+@traceable device_each(v::Real) = v^2
+@traceable device_each(x::Vector{Float64}) = sum([device_each(v) for v in x])
+@traceable function device_chooses(x, k)
+    if k == 1
+        s = 2.0
+    else
+        throw(ArgumentError("no such case"))
+    end
+    y = zeros(2)
+    for j in 1:2
+        y[j] = sum([v * s * j for v in x])
+    end
+    sum(y)
+end
+device_midpoint(f, a, b) = (b - a) * f((a + b) / 2)
+@traceable function device_integrates(x)
+    y = [device_midpoint(u -> u * v, 0.0, 1.0) for v in x]
+    for k in 1:2
+        y[k] += 1
+    end
+    sum(y)
 end
 @traceable device_asserted(x) = (y = zeros(length(x))::Vector{Float64}; y .+= x; sum(y))
 @traceable device_large(v) = sum([v, v]) > 0.5
@@ -947,7 +991,16 @@ end
     end
     asserted::Float64 = device_asserted(x)
     found::Int = something(findfirst(device_large, x), 0)
+    typed_pair::Float64 = device_typed_pair(x)
+    each::Float64 = device_each(x)
+    chooses::Float64 = device_chooses(x, 1)
+    integrates::Float64 = device_integrates(x)
+    without::Float64 = device_local(x, true) + device_local(x, false)
     turns::Float64 = device_turns(x)
+    # Without storage for the first array, the second has no entries to read.
+    large::Float64 = let y = [v * k for k in 1:300, v in x]
+        abs(sum((y .+ y) .* cis(0.5)))
+    end
     above::Int = device_first_above(x, 20.0)
 end
 @kernel calls_chosen(x::Vector{Float64}) = begin
@@ -987,7 +1040,7 @@ end
     for want in calls_more.want_names
         alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
         @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)
-        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns)
+        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns, :without, :large)
     end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]
