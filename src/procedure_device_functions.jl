@@ -272,8 +272,8 @@ function _needs_julias(@nospecialize(f::Function), passed, known)
 end
 function _needs_julias(@nospecialize(T::Type), passed, known)
     (T isa Union || T === Union{} || passed) && return false
-    !_is_julias(T) && _has_julias(T) && return true
     D = Base.unwrap_unionall(T)
+    D isa DataType && any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_julias(P), D.parameters) && return true
     D isa DataType && !_ours_or_julias(parentmodule(D)) && isstructtype(D) && !isabstracttype(D) && any(_is_julias, fieldtypes(D))
 end
 _ours_or_julias(m::Module) = m === (@__MODULE__) || m === ProceduresDevice || Emission.is_internal_module(m)

@@ -773,6 +773,10 @@ end
     within = plate(x, y) do v, w
         v > 0.15 && w < 9 ? (w > 0.6 ? sum([v, w, 1.0]) : v) : sum(zeros(2)) + w
     end
+    # A branch without arrays in one that makes some.
+    beside = plate(x) do v
+        v < 0.15 ? sum([v, 2v]) : v < 0.25 ? 1.0 : 2.0
+    end
     by_a_list = plate(x) do v
         sum([v, 0.2]) > 0.35 || v < 0.15 ? 1.0 : 0.0
     end
@@ -1177,6 +1181,8 @@ const DevicePair = Tuple{Vector,Vector}
     end
     out[1][1]
 end
+const DeviceRowsOf = Vector{Vector{Float64}}
+@traceable device_aliased(x) = (l = DeviceRowsOf(undef, 1); l[1] = [2v for v in x]; sum(l[1]))
 @traceable device_lists_made(x) = device_list([[v, v] for v in x])
 @traceable device_copies(x) = (y = Float64[]; copy!(y, x); sum(y))
 # Functions that call themselves or each other, also with methods for other arguments: a
@@ -1226,6 +1232,7 @@ end
     types_of::Float64 = device_types_of(x)
     tests_pair::Float64 = device_tests_pair(x)
     lists::Float64 = device_lists_made(x)
+    aliased::Float64 = device_aliased(x)
     places::Float64 = device_places(x)
     table::Float64 = device_table(x)
     rule::Float64 = device_rule(x)
@@ -1436,8 +1443,31 @@ end
 @kernel calls_itself(n::Int) = begin
     out::Float64 = device_factorial(n)
 end
+# The condition and the arms of a branch in a cell, each of which may call such a function.
+@traceable device_doubles(v) = sum([v, 2v])
+@traceable device_deeper(v) = device_doubles(v) + sum(zeros(2))
+@kernel calls_in_branches(x::Vector{Float64}) = begin
+    condition = plate(x) do v
+        device_doubles(v) > 0.7 ? v : -v
+    end
+    nested = plate(x) do v
+        v > 0.15 && v < 9 ? (v > 0.25 ? device_deeper(v) : v) : (v < 0.15 ? device_doubles(v) : 0.0)
+    end
+    mixed = plate(x) do v
+        v > 0.25 ? device_doubles(v) : sum([v, 1.0])
+    end
+    beside = plate(x) do v
+        w = v .* x
+        v < 0.15 ? device_held(w) : v < 0.25 ? 3.0 : 4.0
+    end
+end
 @testset "arrays made in a function" begin
     x, a, b = [0.3, 0.1, 0.2, 0.4], [1, 3], [2, 4]
+    for want in calls_in_branches.want_names
+        alone = prepare_nonallocating(plated_method(calls_in_branches, (want,), (x,)))
+        @test alone(x) == prepare(calls_in_branches; want)(x) && alone(x) == prepare(calls_in_branches; want)(x)
+        @test bytes_of(alone, (x,)) == 0
+    end
     for want in (calls_makers.want_names..., :in_lists)
         p = plated_method(calls_makers, (want,), (x, a, b))
         alone, expected = prepare_nonallocating(p), interpret(p, x, a, b)
@@ -1455,6 +1485,9 @@ end
     for want in calls_julias.want_names
         @test prepare_nonallocating(plated_method(calls_julias, (want,), (x,)))(x) == prepare(calls_julias; want)(x)
     end
+    # Only that function is Julia's, not the whole method.
+    alone = prepare_nonallocating(plated_method(calls_julias, (:aliased,), (x,)))
+    @test (alone(x); string(alone)) == "SingleMethod(plated)"
     for want in calls_more.want_names
         alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
         @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)

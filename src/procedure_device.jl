@@ -115,7 +115,8 @@ function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, kno
     parts = _kernel_branch_parts(source)
     parts === nothing && return nothing
     call = _in_arena(f.call, source, names, mod, captured, known)
-    call isa _InArena || return nothing
+    call === nothing && return nothing
+    call isa _InArena || return _without_plans(f)
     part(field, ex, I) = (own = getfield(f, field); ex isa Expr ? _in_arena(own, ex, names[collect(Int, I)], mod, captured, known) : _without_plans(own))
     condition, then_arm, else_arm = part(:condition, parts[1], CI), part(:then_arm, parts[2], TI), part(:else_arm, parts[3], EI)
     any(isnothing, (condition, then_arm, else_arm)) ? nothing : _PlainBranch(call, condition, then_arm, else_arm)
