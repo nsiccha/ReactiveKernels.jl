@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.287
+
+- **Fixed, wrong results:** a static Enzyme gradient of generated C++ was wrong, without an
+  error or a status, where a branch only compares the result of a derivative rule. One such
+  case is the normal log-CDF in `truncated.(family_by.(code, Normal(mu, 1.0), Gamma(2.0, mu)), lo, hi)`,
+  which picks the formula for the interval by it. The gradient got the rule's derivative times
+  the rule's value added, once for each such call. The values were right, and so were the
+  gradients of a rule whose result enters the value. This holds for `cpp_source`, `cpp_entry` and
+  `cpp_data_split` with rules that return a number. **Export such a gradient again to get this.**
+
 ## 0.2.286
 
 - JAX, C++, JavaScript and FlatPPL each have a package: `ReactiveKernelsJAX`,
