@@ -14,7 +14,8 @@ run it.
 A density with more arguments is called with them, `slope(q, step, control)`. `q`
 is the first. The others are numbers, arrays, and tuples or named tuples of them,
 one per slot or [`Shared`](@ref), and the derivative takes them as constants. They
-stand before `data`, and the density cannot write them.
+stand before `data`, and the density cannot write them. A value that holds no array
+of the slot, such as a kernel, can be one of them too.
 
 `data` are arrays that all slots share, constants as well. Give every array the
 density reads in one of these two ways. An array of an arena that the density
@@ -22,7 +23,8 @@ closed over would be wrong: its memory is that of the values that carry
 derivatives, and Enzyme would be told that it carries none.
 
 The method needs storage for derivatives, the `shadows` of a
-[`DeviceMethod`](@ref). Without it the call is a failure of its slot.
+[`DeviceMethod`](@ref), which [`prepare_device`](@ref) sets aside. Without it the
+call is a failure of its slot.
 
 The arguments of the density and what elementwise expressions make of them are
 computed where they are read, not stored, and the gradient allocates nothing.
@@ -35,6 +37,8 @@ struct DeviceGradient{F,A<:Tuple}
     data::A
 end
 DeviceGradient(density, data...) = DeviceGradient(density, data)
+within(x::DeviceGradient) = (x.density,)
+takes_derivative(x) = _first_within(y -> y isa DeviceGradient ? true : nothing, x) !== nothing
 
 # The arena of the derivatives: the same places in the other buffers, with its
 # own counters beside those of the values.
@@ -67,6 +71,9 @@ Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
 @inline _constant(a::SharedArray) = a.array
 @inline _constant(a::Wrapped) = _constant(_stored_in(_arena(a), a))
 @inline _constant(x::Several) = _entries((_, y) -> _constant(y), nothing, x)
+@inline _constant(x::AbstractArray) = x
+@generated _constant(x) = isempty(_arrays(x, :x)) ? :x : :(throw(ProcedureError("a constant of a derivative inside a method is a ",
+    $(string(nameof(x))), " that holds an array of the method; pass that array itself, or a tuple or named tuple of it")))
 # Inside the derivative the constants get the arena of `q`: what the density makes
 # from them and the parameters carries derivatives.
 @inline _given(arena, x) = x
@@ -76,12 +83,12 @@ Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
     @inline called(q.arena, density, unstored(q), _given(q.arena, constants)..., _given(q.arena, data)...)
 moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
 # The derivative is written beside the values of `q`, so `q` is the slot's own.
-@inline (c::DeviceGradient)(q::SharedArray, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {N} = c(copy(q), constants...)
+@inline (c::DeviceGradient)(q::SharedArray, constants::Vararg{Any,N}) where {N} = c(copy(q), constants...)
 # In a kernel for another device the derivative is compiled with the kernel. On
 # the CPU that form looks its code up at every call, which allocates.
 @inline _autodiff(::Array) = autodiff
 @inline _autodiff(::AbstractArray) = autodiff_deferred
-@inline function (c::DeviceGradient)(q::ArenaArray{T}, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {T,N}
+@inline function (c::DeviceGradient)(q::ArenaArray{T}, constants::Vararg{Any,N}) where {T,N}
     arena = q.arena
     g = allocate(arena, T, q.dims)
     # Without storage for the derivatives this is a failure, not a wrong gradient.

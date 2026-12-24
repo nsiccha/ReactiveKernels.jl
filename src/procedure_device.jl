@@ -20,7 +20,13 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     constants::C
     callables::O
 end
-_DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, map(_arena_callable, k.callables, k.lowered_recipes))
+function _DeviceKernel(k::PreparedKernel)
+    # A plate's loop stands where it is called, and not in a function of its own.
+    ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
+    # The derivative kernels that the code names stand after the kernel's own callables.
+    code, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, :__callables__, length(k.callables) + n))
+    _DeviceKernel(_arena_code(code), _slot_constant(k.constants), (map(_arena_callable, k.callables, k.lowered_recipes)..., derivatives...))
+end
 
 # The package's functions that make a vector from an index. In a slot they take the
 # arena's storage, as a callee of a method and inside a kernel (`_with_arena_locals`).
@@ -57,30 +63,37 @@ _calls_fill(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 
 # An expression of a kernel that has a function of its own, with the arrays it
 # makes in the arena. Others stay as they are.
-struct _InArena{F}
+# `derivatives` are the derivative kernels it names, its first arguments after the arena.
+struct _InArena{F,D<:Tuple}
     f::F
+    derivatives::D
 end
-struct _BoundToArena{F,A}
+struct _BoundToArena{F,A,D<:Tuple}
     f::F
     arena::A
+    derivatives::D
 end
-@inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
+@inline _BoundToArena(f, arena) = _BoundToArena(f, arena, ())
+@inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, b.derivatives..., arguments...)
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
-    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod)) || return f
+    record isa _KernelSource || return f
     # The source reads its inputs by the names of the kernel it stands in, which
     # need not be those of the values a calling kernel gives it.
     params = _source_params(record, length(recipe.inputs))
     params === nothing && return f
-    names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
-    source = _with_arena_locals(source, Dict{Symbol,DataType}(), recipe.op.mod)
+    params = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)
     captures = _source_captures(record)
+    source, named, derivatives = _source_derivatives(source, params, captures, recipe.op.mod)
+    isempty(derivatives) && !_makes_arrays(source) && !_calls_fill(source, recipe.op.mod) && return f
+    names = (_ARENA, named..., params...)
+    source = _with_arena_locals(source, Dict{Symbol,DataType}(), recipe.op.mod)
     _kernel_source_native_scope(source) &&
         _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return f
-    _InArena(_helper_record(names, source, recipe.op.mod, captures))
+    _InArena(_helper_record(names, source, recipe.op.mod, captures), derivatives)
 end
 @inline _with_arena(arena, f) = f
-@inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
+@inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena, ProceduresDevice._entries(_with_arena, arena, f.derivatives))
 # A filtered comprehension or one with nested `for` clauses has no size before
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
@@ -166,8 +179,8 @@ end
 # conversion, stays (`_arena_local`). The code says that it is to be inlined: an
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower.
-function _arena_code(k::PreparedKernel)
-    code = _with_arena_locals(k.ast, _array_locals!(Dict{Symbol,DataType}(), k.ast))
+function _arena_code(ast::Expr)
+    code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,DataType}(), ast))
     compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
 end
 # The arena's name in that code, its first argument.
@@ -217,14 +230,16 @@ end
     @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, constants...) =
+    _called_in_gradient(arena, k, q, constants...)
+@inline _called_in_gradient(arena, k::_DeviceKernel, arguments...) =
     @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
-        ProceduresDevice._entries(_with_arena, arena, k.callables), q, constants...)
+        ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
 @inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = ProceduresDevice._entries(_of_all_slots, arena, x)
 ProceduresDevice.moved(to, k::_DeviceKernel) =
-    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), k.callables)
+    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(to, x), f), k.callables))
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f

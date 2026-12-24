@@ -106,7 +106,7 @@ end
     expected = [interpret(p, q[:, s], 0.05, steps[s]; externals = (; slope = gradient)) for s in 1:slots]
     for inside in (DeviceGradient(density), DeviceGradient(schools_by_entries, Y, SIGMA))
         externals = (; slope = inside)
-        m = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], 0.05, 3; externals), externals, derivatives = true)
+        m = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], 0.05, 3; externals), externals)
         results, numbers = (zeros(10, slots), zeros(slots)), fill(-1, slots)
         @test all(iszero, launch!(m, numbers, results, (q, 0.05, steps)))
         @test all(s -> results[1][:, s] ≈ expected[s].q && results[2][s] ≈ expected[s].value, 1:slots)
@@ -116,9 +116,9 @@ end
     # For one item, with the gradient as a function that wants an `Array`.
     m = prepare_nonallocating(p; externals = (; slope = OnArrays(gradient, zeros(10))))
     @test m(q[:, 3], 0.05, 11).q ≈ expected[3].q
-    # Storage for derivatives that was not asked for is a failure of the call, not a wrong number.
+    # Storage for derivatives that was left out is a failure of the call, not a wrong number.
     externals = (; slope = DeviceGradient(density))
-    none = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], 0.05, 3; externals), externals)
+    none = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], 0.05, 3; externals), externals, derivatives = false)
     @test all(!iszero, launch!(none, zeros(Int, slots), (zeros(10, slots), zeros(slots)), (q, 0.05, 2)))
     @test_throws ProcedureError DeviceGradient(density, Y)
 end

@@ -43,9 +43,10 @@ together a `DimensionMismatch`.
 function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     types = storage_types(p)
     buffers = map(T -> zeros(T, 256), types)
-    derivatives = any(x -> x isa DeviceGradient, values(externals))
+    callees = device_callees(p; externals)
+    derivatives = any(takes_derivative, callees)
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
-    SingleMethod(compiled(device_function(p)), map(_with_own_arrays, device_callees(p; externals)), buffers,
+    SingleMethod(compiled(device_function(p)), map(_with_own_arrays, callees), buffers,
         map(b -> derivatives ? zero(b) : similar(b, 0), buffers), results, error_sites(p), p.name)
 end
 

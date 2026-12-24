@@ -22,6 +22,31 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.308
+
+- **Fixed:** a method for many items (`prepare_device`), or for one without
+  allocations (`prepare_nonallocating(procedure)`), could return a gradient of 0
+  without a failure when one of its kernels calls an `ad_value_and_gradient_kernel`.
+  It happened when the density combines an active number, or a new array such as
+  `[a, b]`, with an array of the method: Enzyme did not see the values that the
+  density put in the method's storage. The other derivative kernels had the same
+  defect.
+- In such a method an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`
+  is now taken as `DeviceGradient` takes a gradient: inside the kernel, without
+  allocations, and on a GPU. It can have several active inputs, numbers and tuples
+  among them, and stand in a loop or a plate. An open call takes one from `externals`.
+  Before, it allocated and could not be compiled for a device. The density must not
+  write into its inputs, and the gradient of a kernel that takes a gradient itself is
+  refused.
+- The other derivative kernels, and a gradient with another backend, still run as
+  ordinary Julia in such a method. `launch!` on a device, or on a backend that you
+  name, refuses them and says what to use.
+- `prepare_device` sets storage for derivatives aside when the method takes one
+  inside. `derivatives = true` is no longer needed, and `derivatives = false` leaves
+  the storage out.
+- The loop of a plate stands in the method's own code. A plate allocated there on
+  every call, and an array made in its cells, `[a, b]`, now takes the method's storage.
+
 ## 0.2.307
 
 - **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps

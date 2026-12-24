@@ -380,20 +380,39 @@ device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
 device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
 
+# What a callee calls in turn, as far as this module knows it.
+within(x) = ()
+within(x::MappedFunction) = (x.f,)
+_first_within(f, x) = (found = f(x)) !== nothing ? found : _first_within(f, within(x))
+function _first_within(f, xs::Several)
+    for x in xs
+        found = _first_within(f, x)
+        found === nothing || return found
+    end
+    nothing
+end
+# Why only ordinary Julia runs a callee, or `nothing`; and the error of a method that calls one.
+only_in_julia(x) = nothing
+function check_compiles(callees::Tuple)
+    reason = _first_within(only_in_julia, callees)
+    reason === nothing || throw(ProcedureError(reason))
+end
+
 # The names of loops are numbered from one, so preparing a method again gives the
 # function that is compiled already.
 compiled(code) = RuntimeGeneratedFunctions.drop_expr(
     RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _canonical_locals(code)))
 
 """
-    prepare_device(procedure, slots; storage, keep = (;), externals = (;), derivatives = false, to = identity) -> DeviceMethod
+    prepare_device(procedure, slots; storage, keep = (;), externals = (;), derivatives, to = identity) -> DeviceMethod
 
 A procedure ready to run for `slots` items at once with [`launch!`](@ref).
 `storage` gives the entries of each element type one slot needs, as
 [`storage_needed`](@ref) measures them. An open call takes a function, a
-`KernelSpec` or a [`DeviceGradient`](@ref) from `externals`, which needs
-`derivatives = true`: storage for the derivatives beside that of the values.
-`to` moves an array to the device, such as `CuArray`.
+`KernelSpec`, an [`ad_value_and_gradient_kernel`](@ref ReactiveKernels.ad_value_and_gradient_kernel)
+or a [`DeviceGradient`](@ref) from `externals`. A method that takes a derivative
+gets storage for the derivatives beside that of the values; `derivatives = false`
+leaves it out, and such a call is then a failure of its slot. `to` moves an array to the device, such as `CuArray`.
 
 `keep` names values of the procedure that stay on the device from one launch to
 the next, each with an example of its size for one slot: `keep = (; q = zeros(3))`.
@@ -407,7 +426,7 @@ is both an input and a result to be passed as both: an input that
 of a result too.
 """
 function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple = NamedTuple(), externals::NamedTuple = NamedTuple(),
-                        derivatives::Bool = false, to = identity)
+                        derivatives::Union{Bool,Nothing} = nothing, to = identity)
     entries = Dict{Type,Int}(storage)
     types = storage_types(p)
     for T in types
@@ -417,8 +436,10 @@ function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple 
     places, taken = _places(p, types, keep)
     vectors() = map((T, n) -> to(zeros(T, (entries[T] + n) * slots)), types, taken)
     buffers = vectors()
-    DeviceMethod(compiled(device_function(p)), map(c -> moved(to, c), device_callees(p; externals)), buffers,
-        derivatives ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken)
+    callees = device_callees(p; externals)
+    first(buffers) isa Array || check_compiles(callees)
+    DeviceMethod(compiled(device_function(p)), map(c -> moved(to, c), callees), buffers,
+        something(derivatives, any(takes_derivative, callees)) ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken)
 end
 # Every array a callee holds, moved to the device.
 moved(to, x) = x

@@ -132,8 +132,10 @@ end
 end
 
 # A call's active values, the point the backend differentiates at, the
-# constant contexts and the callable for these operands.
-@inline function _ad_kernel_operands(g::ADDerivativeKernel{M,A,I,P}, args::Tuple) where {M,A,I,P}
+# constant contexts and the callable for these operands. An array in the storage of
+# a method's item becomes one of its own (`procedure_device_derivatives.jl`).
+@inline function _ad_kernel_operands(g::ADDerivativeKernel{M,A,I,P}, given::Tuple) where {M,A,I,P}
+    args = _ad_without_slot_arrays(given)
     active = _ad_separate_leaves(_ad_active_arguments(args, Val(I)))
     _ad_differentiable_value(active) || _ad_kernel_active_error(g, active)
     operands = (_ad_box_plan(_ad_replace_active(args, Val(I), active), Val(P))...,
