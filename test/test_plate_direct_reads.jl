@@ -180,6 +180,36 @@ end
     return total
 end
 
+# A costly value per row beside a matrix is stored once and read by every column.
+@kernel row_scale(Y::Matrix{Float64}, logs::Vector{Float64}) = begin
+    s = exp.(logs)
+    cells = plate(Y, s) do yi, si
+        abs2(yi) * si
+    end
+    total = sum(cells)
+end
+@kernel column_scale(Y::Matrix{Float64}, logs::Vector{Float64}) = begin
+    s = exp.(logs)
+    cells = plate(Y', s) do yi, si
+        abs2(yi) * si
+    end
+    total = sum(cells)
+end
+@testset "a costly value per row beside a matrix" begin
+    Y, logs = [sin(i * j) for i in 1:7, j in 1:30], cos.(1:7) ./ 3
+    @test occursin("_cell_array_spread_source", string(code_expr(prepare(row_scale))))
+    for k in (prepare(row_scale), prepare_nonallocating(row_scale, Y, logs))
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, logs; active = (:Y, :logs))
+        value, (dY, dl) = ad_value_and_gradient(ad, Y, logs)
+        @test value ≈ sum(abs2.(Y) .* exp.(logs))
+        @test dY ≈ 2 .* Y .* exp.(logs)
+        @test dl ≈ vec(sum(abs2, Y; dims = 2)) .* exp.(logs)
+        @test k(zeros(7, 0), logs) == 0
+        @test_throws DimensionMismatch k(zeros(6, 2), logs)
+    end
+    @test prepare(column_scale)(permutedims(Y), logs) ≈ sum(abs2.(Y) .* exp.(logs))
+end
+
 # Cells whose index starts as the row's group and is then changed: these reads
 # keep their bounds check.
 @kernel row_next(g::Vector{Int}, alpha::Vector{Float64}) = begin
