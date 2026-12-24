@@ -596,6 +596,114 @@ end
     end
 end
 
+# A plate over bound data alone is computed once per binding for a cell too, as
+# for the whole kernel, and not again at every evaluation (snag
+# `plate-cell-repea-40b612d5`).
+const _CELL_DATA_CALLS = Ref(0)
+_cell_data_double(x) = (_CELL_DATA_CALLS[] += 1; 2x)
+_cell_data_root(x) = (_CELL_DATA_CALLS[] += 1; sqrt(x))
+_cell_data_calls(f) = (_CELL_DATA_CALLS[] = 0; f(); _CELL_DATA_CALLS[])
+
+@kernel _cell_data_chain(a::Float64, x::Vector{Float64}) = begin
+    c = plate(x) do xi
+        _cell_data_double(xi)
+    end
+    d = plate(c, x) do ci, xi
+        ci + xi
+    end
+    y = plate(d) do di
+        a + di
+    end
+    z = plate(d) do di
+        a * di
+    end
+    total::Float64 = sum(y) + sum(z)
+end
+
+@kernel _cell_data_labelled(a::Float64, x::Vector{Float64}, g::Vector{Int}) = begin
+    d = plate(x) do xi
+        _cell_data_double(xi)
+    end
+    y = plate(d) do di
+        a + di
+    end
+    total::Float64 = sum(y)
+end
+
+# `d` cannot be computed at a row that `keep` leaves out.
+@kernel _cell_data_guarded(a::Float64, x::Vector{Float64}, keep::Vector{Bool}) = begin
+    c = plate(x) do xi
+        _cell_data_root(xi)
+    end
+    d = plate(c) do ci
+        ci + 1.0
+    end
+    y = plate(d, keep) do di, k
+        k ? a + di : 0.0
+    end
+    total::Float64 = sum(y)
+end
+
+@testset "plate_cell: a plate over bound data alone runs once, at preparation" begin
+    x = [1.0, 2.0, 3.0]
+    have = (:a, :x, :i)
+    spec = plate_cell(_cell_data_chain, :y; index = :i)
+    k = prepare(spec; have, want = :y_cell, bound = (; x))
+    @test [k(0.5, i) for i in 1:3] == 0.5 .+ 3 .* x
+    @test _cell_data_calls(() -> foreach(i -> k(0.5, i), 1:3)) == 0
+    @test_throws BoundsError k(0.5, 4)
+    # Without bound data the cell still runs its producers at its row only.
+    free = prepare(spec; have, want = :y_cell)
+    @test free(0.5, x, 2) == 6.5
+    @test _cell_data_calls(() -> free(0.5, x, 2)) == 1
+
+    # Several cells reading one such plate, and a partition of its rows.
+    both = prepare(plate_cell(spec, :z; index = :i); have, want = (:y_cell, :z_cell),
+        bound = (; x))
+    @test collect(both(0.5, 2)) == [6.5, 3.0]
+    @test _cell_data_calls(() -> both(0.5, 2)) == 0
+    part = prepare(plate_partition(_cell_data_labelled, :y; by = :g, index = :j);
+        have = (:a, :x, :g, :j), want = :partition_total, bound = (; x, g = [1, 1, 2]))
+    @test part(0.5, 1) == 7.0
+    @test _cell_data_calls(() -> part(0.5, 1)) == 0
+
+    # Each binding of a cached preparation computes its own column.
+    cache = PreparationCache()
+    for data in (x, 10 .* x, collect(1.0:7.0))
+        cached = prepare!(cache, spec; have, want = :y_cell, bound = (; x = data))
+        @test cached(0.5, 2) == 0.5 + 3data[2]
+        @test _cell_data_calls(() -> cached(0.5, 2)) == 0
+    end
+end
+
+@testset "plate_cell: an error at another row stays out of the preparation" begin
+    spec = plate_cell(_cell_data_guarded, :y; index = :i)
+    have = (:a, :x, :keep, :i)
+    keep = [true, true, false]
+    good, bad = [1.0, 4.0, 9.0], [1.0, 4.0, -1.0]
+    k = prepare(spec; have, want = :y_cell, bound = (; x = bad, keep))
+    @test k(0.5, 2) == 3.5
+    @test_throws DomainError k(0.5, 3)
+    # One cache: a binding that throws changes nothing for the others.
+    cache = PreparationCache()
+    for (x, calls) in ((good, 0), (bad, 1), (4 .* good, 0), (bad, 1))
+        cached = prepare!(cache, spec; have, want = :y_cell, bound = (; x, keep))
+        @test cached(0.5, 2) == 1.5 + sqrt(x[2])
+        @test _cell_data_calls(() -> cached(0.5, 2)) == calls
+    end
+end
+
+@testset "plate_cell: the gradient beside a plate over bound data alone" begin
+    x = [1.0, 2.0, 3.0]
+    spec = plate_cell(_cell_data_chain, :z; index = :i)
+    k = prepare(spec; have = (:a, :x, :i), want = :z_cell, bound = (; x))
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    ad = prepare_ad(k, backend, 0.5, 2; active = :a)
+    @test _cell_data_calls() do
+        @test ad_value_and_gradient(ad, 0.5, 2) == (3.0, 6.0)
+    end == 0
+end
+
 # A cell reading a row-wise value at several rows: `log_w[r]`, `r` one integer
 # vector per cell, as a total over a group of rows reads them (snag
 # `compact-cell-sam-d85d96ae`). The predictor and the product rows it gathers

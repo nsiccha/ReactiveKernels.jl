@@ -1718,10 +1718,9 @@ function ReactiveKernels.prepare_nonallocating(p::ReactiveKernels.Plan,
     values = Ref{Any}(exemplars)
     ReactiveKernels._with_settings(simplify, bound_statistics) do
     ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
-        # As ordinary `prepare`: cell-only producers compose before the bound split.
-        fused = bound === () ? p :
-            ReactiveKernels._fuse_authored_plate_chains(p; cells_only = true)
-        applied = ReactiveKernels._partial_apply(fused, bound)
+        # As ordinary `prepare`: the pass itself composes cell-only producers,
+        # except those over bound data alone, before the bound split.
+        applied = ReactiveKernels._partial_apply(p, bound)
         have_types = ReactiveKernels._nonalloc_exemplar_types(applied, values[])
         kernel = ReactiveKernels._prepare_nonallocating(applied, cache_apply!; have_types,
             exact_signature = have_types !== nothing, passes)

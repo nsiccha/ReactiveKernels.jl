@@ -3247,14 +3247,13 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     _check_authored_bound(p.graph, bound_values, value_tuple)
     bound_values, value_tuple, _ = _partial_unique_bound(p.graph, bound_values, value_tuple)
     _check_alias_bound(p.graph, bound_values, value_tuple)
-    p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
-    split = _partial_split_bound(_normalize_plate_folds(p), bound_values)
-    # Speculative arm nodes whose evaluation threw on these values;
-    # each attempt splits without them.
+    grouped = _grouped_sum_candidates(p, bound_values)
+    # Speculative arm nodes and cell producers whose evaluation threw on these
+    # values; each attempt splits without them.
     refused = Set{Any}()
     _with_row_groups() do
         while true
-            q, speculative = _partial_speculate_bound(split, bound_values, refused)
+            q, speculative = _partial_cell_split(grouped, bound_values, refused)
             q = _partial_bound_statistics(q, bound_values)
             q = _partial_index_runs(q, bound_values)
             boundary = _partial_boundary(q, bound_values)
@@ -3328,15 +3327,75 @@ function _partial_speculate_bound(p::Plan, bound_values::Vector{Value}, refused)
     _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused)
 end
 
-# The refusal keys of the speculative nodes (`_partial_speculate_bound`) whose
-# evaluation throws on the bound `data`, after the prefix of boundary `b`
-# threw; `nothing` when none does, and the prefix's own exception stands. The
-# rest of the prefix computes the nodes' operands first, compiled as it is
-# without them, and an exception there is the binding's own. Each node then
-# runs alone, in prefix order, as the plate pass runs a cell's
-# (`_partial_plate_recipe`). A node reading a failed node's value is not run:
-# it returns to its arm with that node. Nothing here is on a kernel's call
-# path, so it is compiled once for every plan and binding.
+# The plates that only cells read (`plate_cell`, `plate_partition`), directly or
+# through other such plates, and that read bound data alone. Composed into a
+# cell, such a plate would run again at every evaluation; kept beside it, the
+# data-only prefix runs it once per binding, as it does for the whole kernel,
+# and the cell reads its elements. A cell reads only its own rows, so an error
+# that another row raises must not escape the preparation: each kept plate is
+# speculative (`_partial_speculative_failures`), and one that throws on a
+# binding's values composes into its cells after all, with the kept plates that
+# read it. Returns the kept outputs and each kept plate's refusal key by recipe
+# id. A function of the bound port set and `refused` alone.
+function _cell_data_producers(p::Plan, bound::Set{ValueId}, refused)
+    kept, speculative = Set{ValueId}(), Dict{Int,Any}()
+    _any_of(r -> r.op isa _AuthoredPlateCellOp, p.recipes) || return kept, speculative
+    g = p.graph
+    prefix, _, _ = _partial_split(p, bound)
+    prefix_ids = Set{Int}(r.id for r in prefix)
+    boundary = Set{ValueId}(canon_id(g, v.id) for v in vcat(p.have, p.want))
+    readers = _recipe_readers_if_plates(g, p.recipes)
+    # Readers follow their producers, so a reversed walk has settled them.
+    candidates = Set{Int}()
+    for index in reverse(eachindex(p.recipes))
+        r = p.recipes[index]
+        r.op isa _AuthoredPlateOp && r.id in prefix_ids && length(r.outputs) == 1 || continue
+        cid = canon_id(g, only(r.outputs).id)
+        cid in boundary && continue
+        positions = _readers_of(readers, cid)
+        isempty(positions) && continue
+        _all_of(i -> i in candidates || p.recipes[i].op isa _AuthoredPlateCellOp, positions) &&
+            push!(candidates, index)
+    end
+    returned = Set{ValueId}()
+    for index in sort!(collect(candidates))
+        r = p.recipes[index]
+        cid = canon_id(g, only(r.outputs).id)
+        key = (:cell_producer, cid)
+        if key in refused || _any_of(in(returned), _operand_ids(g, r.inputs))
+            push!(returned, cid)
+        else
+            push!(kept, cid)
+            speculative[r.id] = key
+        end
+    end
+    kept, speculative
+end
+
+# `p` split for `bound_values`, as `_partial_split_bound` and
+# `_partial_speculate_bound` split it, and the refusal key of each speculative
+# recipe by its id. A cell's single-use argument producer composes into the cell
+# first, before the split can turn a guarded producer into materialized arms,
+# unless it reads bound data alone (`_cell_data_producers`).
+function _partial_cell_split(p::Plan, bound_values::Vector{Value}, refused)
+    bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
+    kept, producers = _cell_data_producers(p, bound, refused)
+    p = _fuse_authored_plate_chains(p; cells_only = true, kept)
+    p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
+    p, speculative = _partial_speculate_bound(p, bound_values, refused)
+    p, merge!(speculative, producers)
+end
+
+# The refusal keys of the speculative nodes (`_partial_speculate_bound`) and
+# kept cell producers (`_cell_data_producers`) whose evaluation throws on the
+# bound `data`, after the prefix of boundary `b` threw; `nothing` when none
+# does, and the prefix's own exception stands. The rest of the prefix computes
+# the nodes' operands first, compiled as it is without them, and an exception
+# there is the binding's own. Each node then runs alone, in prefix order, as
+# the plate pass runs a cell's (`_partial_plate_recipe`). A node reading a
+# failed node's value is not run: it returns to its arm (or cell) with that
+# node. Nothing here is on a kernel's call path, so it is compiled once for
+# every plan and binding.
 Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_PartialBoundary,
                                                                @nospecialize(data::Tuple),
                                                                speculative)
@@ -3880,12 +3939,9 @@ end
 # The entry of a bound port set whose speculative arm nodes in `refused` stay
 # in their arms (`_partial_speculate_bound`).
 function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
-    # Keep a cell's single-use argument producer inside the cell before bound
-    # specialization can split a guarded producer into materialized arms.
     bound_values = _alias_bound_ports(p, _value_vector(ports))
-    p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
-    p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
-    p, speculative = _partial_speculate_bound(p, bound_values, refused)
+    p, speculative = _partial_cell_split(_grouped_sum_candidates(p, bound_values),
+                                         bound_values, refused)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)

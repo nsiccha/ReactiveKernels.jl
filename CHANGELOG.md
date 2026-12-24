@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.302
+
+- **Faster:** a prepared cell (`plate_cell`, `plate_partition`) with bound data
+  no longer repeats, at every evaluation, a plate that reads bound data alone.
+  Preparation computes that plate once, as it does for the whole kernel, and
+  the cell reads its element. This also holds for `prepare!` with a cache and
+  for `prepare_nonallocating`. Preparing the cell now computes the plate at
+  every position instead of at none. If that throws, the plate stays in the
+  cell as before, so an error of a position that the cell does not read is
+  still not raised.
+
 ## 0.2.301
 
 - `jax_source` and `cpp_source` of a loop whose body assigns the loop's own
