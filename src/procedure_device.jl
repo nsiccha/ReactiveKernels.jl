@@ -212,7 +212,7 @@ end
 function _arena_code(k::PreparedKernel, callables, known)
     ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
     ast = _statements_joined(ast)
-    around = _Surroundings(nothing, known, Any[], length(callables), Set{Symbol}(), (), Set{Symbol}())
+    around = _Surroundings(known, length(callables))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables)
@@ -244,6 +244,10 @@ function _with_arena_locals(ex, types, around)
     end
     go(a) = _with_arena_locals(a, types, around)
     declares(d) = Meta.isexpr(d, :(::), 2) && d.args[1] isa Symbol && haskey(types, d.args[1])
+    # `local (y::Vector{Float64}, s) = p`
+    ex.head === :local && any(d -> Meta.isexpr(d, :(=)) && Meta.isexpr(d.args[1], :tuple), ex.args) &&
+        return Expr(:block, Expr(:local, reduce(vcat, map(d -> _targets(Meta.isexpr(d, :(=)) ? d.args[1] : d), ex.args))...),
+            (go(d) for d in ex.args if Meta.isexpr(d, :(=)))...)
     ex.head === :local && return Expr(:local, (declares(d) ? d.args[1] : go(d) for d in ex.args)...)
     # In `(low = 1, high = 2)` the names are no variables.
     ex.head in (:tuple, :parameters) &&
@@ -260,9 +264,6 @@ function _with_arena_locals(ex, types, around)
     traced = _traced_call(ex, around)
     traced === nothing ||
         return Expr(:call, GlobalRef(@__MODULE__, :_call_traced), _ARENA, _reads_traced(around, traced), ex.args[1], map(go, ex.args[2:end])...)
-    itself = _calls_itself(ex, around)
-    itself === nothing || any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) ||
-        return Expr(:call, GlobalRef(@__MODULE__, :_call_itself), Tuple{(m.sig for m in methods(itself))...}, ex.args[1], map(go, ex.args[2:end])...)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)
     made = _made_call(ex)
     made === nothing || return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, map(a -> _lifted(go(a), around), made)...)

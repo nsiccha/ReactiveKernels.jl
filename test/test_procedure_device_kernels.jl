@@ -896,9 +896,37 @@ end
 @traceable device_compares(x) = (y = [v for v in x]; typeof(y) <: DenseVector ? 1.0 : 2.0)
 @traceable device_gives(x) = device_only([v for v in x])
 @traceable device_passes(x) = (y = [v for v in x]; sum(map(device_only, (y, y))))
-# Two functions that call each other, one of them for a `Vector` only.
+@traceable device_same_type(x::V) where {V<:AbstractVector} = (y = [v for v in x]; (y isa V ? 1.0 : 2.0) + (typeof(y) == typeof(x) ? 10.0 : 20.0))
+@traceable device_same_types(x) = device_same_type([v for v in x])
+@traceable device_named_type(x) = (T = Vector{Float64}; y = [v for v in x]; y isa T ? 1.0 : 2.0)
+@traceable device_copies(x) = (y = Float64[]; copy!(y, x); sum(y))
+# Functions that call themselves or each other, also with methods for other arguments: a
+# test in the first is the test of all that calls it.
+@traceable device_kind(y) = y isa Vector ? 1.0 : 2.0
+@traceable device_kind(x, n) = device_kind([v for v in x])
+@traceable device_held(y) = 2.0
+@traceable device_held(y::Vector{Float64}) = 1.0
+@traceable device_holds(x, n) = n == 0 ? device_held(x) : device_holds([v for v in x], n - 1)
+@traceable device_each(v::Real) = v^2
+@traceable device_each(x::Vector{Float64}) = sum([device_each(v) for v in x])
+@traceable device_each_made(x) = device_each([v for v in x])
+@traceable device_parted(y) = -1.0
+@traceable device_parted(y::Vector{Float64}) = sum([v for v in y])
+@traceable device_parted(t::Tuple) = device_parted(t[1]) + device_parted(t[2])
+@traceable device_parts(x) = device_parted(([v for v in x], [2v for v in x]))
+@traceable function device_applied(g, x, n)
+    if n == 0
+        sum([g(v) for v in x])
+    else
+        device_applied(x, n - 1) do v
+            v / 2
+        end
+    end
+end
+@traceable device_even(y, n) = -1.0
 @traceable device_even(y::Vector{Float64}, n) = n == 0 ? sum(y) : device_odd([v / 2 for v in y], n)
 @traceable device_odd(y, n) = device_even(y, n - 1)
+@traceable device_halves(x, n) = device_even([v for v in x], n)
 @traceable device_extends(x) = (y = Float64[]; device_extended!(y, x); y[1])
 @kernel calls_julias(x::Vector{Float64}) = begin
     rows::Float64 = device_rows(x, 3)
@@ -906,7 +934,16 @@ end
     compares::Float64 = device_compares(x)
     gives::Float64 = device_gives(x)
     passes::Float64 = device_passes(x)
-    turns::Float64 = device_even([v for v in x], 3)
+    halves::Float64 = device_halves(x, 3)
+    halves_once::Float64 = device_halves(x, 1)
+    kind::Float64 = device_kind(x, 1)
+    holds::Float64 = device_holds(x, 1)
+    each::Float64 = device_each_made(x)
+    parts::Float64 = device_parts(x)
+    applied::Float64 = device_applied(sin, x, 2)
+    same_type::Float64 = device_same_types(x)
+    named_type::Float64 = device_named_type(x)
+    copies::Float64 = device_copies(x)
     extends::Float64 = device_extends(x)
 end
 # Functions that run later than where they stand, or read what may have no value; a pair as
@@ -934,6 +971,33 @@ end
     end
     sum([on ? v - s : v for v in x])
 end
+# A variable that gets another value in a scope of its own or in a loop, and one of a `let`
+# with the name of one outside that may have no value.
+@traceable function device_later(x)
+    let s = 1.0
+        fs = [u -> u * s for v in x]
+        s = 2.0
+        fs[1](1.0)
+    end
+end
+@traceable function device_passes_on(x)
+    local s, f
+    for k in 1:2
+        s = 1.0 * k
+        k == 1 && (f = [u -> u * s for v in x])
+    end
+    f[1](1.0)
+end
+@traceable function device_hides(x, on)
+    if on
+        s = x[1]
+    end
+    t = let
+        local s = 0.5
+        2s
+    end
+    t + sum([on ? v - s : v for v in x])
+end
 @traceable device_within(x) = sum([let (a, b) = minmax(v, 0.25)
     b - a
 end for v in x])
@@ -946,10 +1010,19 @@ end
     y[1] = s
     sum(y)
 end
-# One name for a number and for a vector; a variable that has a value on each way that goes
-# on; and a function in an entry that reads the entry's own number.
-@traceable device_each(v::Real) = v^2
-@traceable device_each(x::Vector{Float64}) = sum([device_each(v) for v in x])
+# A declared name for an argument, and an assertion, in functions that make no array; an
+# argument with the name of a function that takes a `Vector` only.
+@traceable device_zeroed!(x) = (y::Vector{Float64} = x; y[1] = 0.0; nothing)
+@traceable device_total(x) = sum(x::Vector{Float64})
+@traceable device_zeroes(x) = (y = [v for v in x]; device_zeroed!(y); device_total(y))
+device_weights(y::Vector{Float64}) = y ./ sum(y)
+@traceable device_spread(x, device_weights) = sum([v for v in x] .* device_weights)
+@traceable function device_local_pair(x)
+    local (y::Vector{Float64}, s) = (x .* 2, 3.0)
+    sum(y) + s
+end
+# A variable that has a value on each way that goes on, and a function in an entry that
+# reads the entry's own number.
 @traceable function device_chooses(x, k)
     if k == 1
         s = 2.0
@@ -992,9 +1065,14 @@ end
     asserted::Float64 = device_asserted(x)
     found::Int = something(findfirst(device_large, x), 0)
     typed_pair::Float64 = device_typed_pair(x)
-    each::Float64 = device_each(x)
+    local_pair::Float64 = device_local_pair(x)
+    zeroes::Float64 = device_zeroes(x)
+    spread::Float64 = device_spread(x, x)
     chooses::Float64 = device_chooses(x, 1)
     integrates::Float64 = device_integrates(x)
+    later::Float64 = device_later(x)
+    passes_on::Float64 = device_passes_on(x)
+    hides::Float64 = device_hides(x, true) + device_hides(x, false)
     without::Float64 = device_local(x, true) + device_local(x, false)
     turns::Float64 = device_turns(x)
     # Without storage for the first array, the second has no entries to read.
@@ -1016,6 +1094,9 @@ device_unmarked(x::Vector{Float64}) = -sum(x)
 @kernel calls_unmarked(x::Vector{Float64}) = begin
     out::Float64 = device_unmarked(x)
 end
+@kernel calls_each(x::Vector{Float64}) = begin
+    out::Float64 = device_each(x)
+end
 @kernel calls_itself(n::Int) = begin
     out::Float64 = device_factorial(n)
 end
@@ -1024,8 +1105,9 @@ end
     for want in (calls_makers.want_names..., :in_lists)
         p = plated_method(calls_makers, (want,), (x, a, b))
         alone, expected = prepare_nonallocating(p), interpret(p, x, a, b)
+        # Nothing is allocated from the second call on.
         @test alone(x, a, b) == expected
-        @test alone(x, a, b) == expected && bytes_of(alone, (x, a, b)) == 0
+        @test bytes_of(alone, (x, a, b)) == 0 && alone(x, a, b) == expected
     end
     for want in calls_with_arrays.want_names
         p = plated_method(calls_with_arrays, (want,), (x,))
@@ -1040,7 +1122,7 @@ end
     for want in calls_more.want_names
         alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
         @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)
-        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns, :without, :large)
+        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large)
     end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]
@@ -1053,6 +1135,7 @@ end
     @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
     @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_unmarked, (:out,), (x,)))(x)
     @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_chosen, (:out,), (x,)))(x)
+    @test_throws "calls of itself" prepare_nonallocating(plated_method(calls_each, (:out,), (x,)))(x)
     # The code is that of the method that Julia has when the method is prepared.
     now() = Base.invokelatest() do
         alone = prepare_nonallocating(plated_method(calls_changed, (:out,), (x,)))

@@ -367,7 +367,7 @@ function _statement!(item::Item, block::Block, @nospecialize(st), @nospecialize(
     end
     # An array on the heap, or another call of C.
     st.head === :foreigncall && _refuse(T isa DataType && T <: Array ?
-        string("a new `", T, "` that Julia allocates: an item's storage holds arrays of numbers and of records of them, whose size is known before they are filled. If a function of your own makes it, mark that function `@traceable`, without keyword arguments, defaults or arrays that grow, and call it by its name") :
+        string("a new `", T, "` that Julia allocates: an item's storage holds arrays of numbers and of records of them, whose size is known before they are filled. If a function of your own makes it, mark that function `@traceable`, without keyword arguments, defaults, arrays that grow or calls of itself, and call it by its name") :
         string("a call of the C function `", st.args[1] isa QuoteNode ? st.args[1].value : st.args[1], "`"))
     _refuse("the statement `", st, "`")
 end
