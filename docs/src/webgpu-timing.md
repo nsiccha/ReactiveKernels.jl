@@ -42,6 +42,7 @@ const against = (x, y) => y >= x ? `${ratio(y / x)} times as fast as` : `${ratio
 <tr><th>Its first run, with compiling</th><td>{{ ms(found.first) }}</td><td>127&nbsp;ms</td></tr>
 <tr><th>WebAssembly, 1 worker</th><td>{{ ms(found.single) }}</td><td>253&nbsp;ms</td></tr>
 <tr><th>WebAssembly, {{ found.cores > 1 ? `${found.cores} workers` : 'a worker per core' }}</th><td>{{ ms(found.all) }}</td><td>76.7&nbsp;ms, with 4</td></tr>
+<tr><th>Julia, 4 threads</th><td>–</td><td>83.5&nbsp;ms</td></tr>
 <tr><th>Largest relative difference</th><td>{{ found.difference?.toExponential(1) ?? '–' }}</td><td>8.5e-6</td></tr>
 </tbody>
 </table>
@@ -57,7 +58,7 @@ const against = (x, y) => y >= x ? `${ratio(y / x)} times as fast as` : `${ratio
 </style>
 ```
 
-**The server's numbers are fixed.** They were measured once, on 24 December 2026, in Chrome with this page's script, while the server was busy with other work. Each is the median of three starts of the browser. The button measures nothing on a server.
+**The server's numbers are fixed.** They were measured once, on 24 December 2026, while the server was busy with other work. Those of the shader and of WebAssembly come from Chrome with this page's script, as medians of three starts of the browser. The Julia time is the median of 21 runs of the same kernel, without a browser. The button measures nothing on a server.
 
 Every time in the browser goes from arrays in JavaScript to arrays in JavaScript, so the shader's includes sending the inputs to the graphics unit and reading 1.9 million numbers back. It is the median of at least three runs. The first run is timed apart, because it compiles the shader; the browser and the driver may keep the result, and then the next first run is faster. The name of the graphics unit and the number of cores are the browser's: some name only the maker, and some report fewer cores than there are. A laptop with two graphics units is measured on the one that the browser picks. Close other tabs and connect the charger for the best times.
 
