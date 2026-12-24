@@ -4088,6 +4088,59 @@ end
     @test text(number_iterated, d).text == text(number_iterated, (w=ones(300), a=2.0)).text
 end
 
+# A change of variables can have the same Jacobian in every cell.
+@kernel constant_logjac(u, shape, scale) = begin
+    return log(2.0)
+end
+@kernel same_term(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        constant_logjac([p], (), s)
+    end
+end
+@kernel same_number(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        s
+    end
+end
+@kernel same_over_index(w::Vector{Float64}, a::Float64) = begin
+    out = plate(eachindex(w)) do i
+        exp(a)
+    end
+end
+@kernel same_over_matrix(M::Matrix{Float64}, a::Float64) = begin
+    cells = plate(M) do p
+        a
+    end
+    out = sum(cells)
+end
+@kernel same_over_grid(x::Vector{Float64}, M::Matrix{Float64}, a::Float64) = begin
+    cells = plate(x, M) do p, q
+        a
+    end
+    out = sum(cells)
+end
+@kernel same_over_blocks(x::Vector{Vector{Float64}}, a::Float64) = begin
+    out = plate(x) do v
+        2 * a
+    end
+end
+
+@testset "A cell can ignore what the plate iterates" begin
+    text(k, d) = emit(k, d; want=:out)
+    given(x) = x isa Vector{Vector{Float64}} ? RK.flatppl_segments(x) : x
+    w = [0.1, -0.2, 0.3]
+    M = [1.0 2.0; 3.0 4.0; -5.0 6.0]
+    for (k, d) in ((same_term, (; w, a=2.0)), (same_number, (; w, a=2.0)), (same_number, (w=[0.7], a=2.0)),
+                   (same_over_index, (; w, a=0.4)), (same_over_matrix, (; M, a=2.0)),
+                   (same_over_grid, (; x=w, M, a=2.0)),
+                   (same_over_blocks, (x=[[1.0, 2.0], Float64[], [3.0]], a=2.0)))
+        src, julia = text(k, d), native(k, d; want=:out)
+        @test src.dims == size(julia)
+        @test evaluate(src, map(given, d)) ≈ julia
+    end
+    @test text(same_term, (; w, a=2.0)).text == text(same_term, (w=ones(300), a=2.0)).text
+end
+
 @traceable scaled(v) = v * 0.25 - 1.0e-3
 @kernel first_entries(u::Vector{Float64}, J::Int) = out = sum(scaled.(u[1:J]))
 @kernel all_entries(u::Vector{Float64}) = out = sum(scaled.(u))

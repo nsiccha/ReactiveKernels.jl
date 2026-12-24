@@ -1773,6 +1773,20 @@ function reads_whole_cell(r, body, args)
     kind === :plate && any(j -> key(r.inputs[j]) in vectors, RK._plate_atomic(r.op))
 end
 
+# A cell can ignore what the plate iterates, like a Jacobian that is constant. Its
+# one value then fills the axis of the cells.
+function repeated(ctx, y, cell, n)
+    over = first(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
+    fill = once!(id -> "$id(value, cell) = value", ctx, :repeated)
+    Term("$fill.($y, $(cell_axis(over)))", y.element, n, y.bounds, true)
+end
+# An array with one entry per cell.
+cell_axis(x::Term) = x.element === Vector{Float64} ? "$x.ends" : x.code
+cell_axis(x::CellInput) = x.code
+cell_axis(x::CellInput{Vector{Int}}) = "$x.ends"
+cell_axis(x::CellValues) = "$(x.layout.record).ends"
+cell_axis(x) = unsupported("a cell with the same value for every block")
+
 # A plate as one expression, in which a column stands for the scalars of all cells.
 function column_plate!(ctx, r, args, shared)
     if any(x -> x isa CellValues && x.mapped, args)
@@ -1825,6 +1839,7 @@ function column_plate!(ctx, r, args, shared)
         y.mapped && y.rows === n || unsupported("plate row has no matching axis")
         return SelectedRows(y.code, y.rows, y.cols, false)
     end
+    y isa Term && !y.mapped && y.n === nothing && n !== nothing && (y = repeated(ctx, y, cell, n))
     y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
     if grid !== nothing
         y.element === Float64 || unsupported("non-real matrix plate result")

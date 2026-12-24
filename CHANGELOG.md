@@ -29,6 +29,9 @@ are recorded in the git history only.
   `plate(w, a) do p, s; r = [p]; s * r[1]; end`. Before, this stopped with
   `a plate whose cells need whole arrays must iterate over vectors`, unless the
   cell captured the number.
+- It also translates a plate whose cells all return the same value, such as a
+  constant log-Jacobian. Before, this stopped with
+  `plate result has no matching axis`.
 
 ## 0.2.286
 
