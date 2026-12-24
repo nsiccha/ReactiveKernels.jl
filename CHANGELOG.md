@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.310
+
+- **Added:** `flatppl_source` translates a local with a declared type, such as
+  `z::Float64 = 2x`, in an `if` arm or a `let` of a kernel. The type holds for every
+  assignment to that name, as in Julia. An integer becomes the same real number. A
+  conversion that would change the value is refused, as before. The `logpdf` of the
+  Gumbel law is written this way and now translates.
+
 ## 0.2.309
 
 - **Fixed:** `prepare_nonallocating` did not return, or ended in a `StackOverflowError`,

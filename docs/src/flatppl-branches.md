@@ -31,7 +31,8 @@ finite at zero. Supply valid arguments on the selected path.
 
 An arm can call a kernel or Julia helper and assign locals first. Code after
 an `if` statement can read a local that both arms assigned. RK protects every
-operation.
+operation. A local can have a declared type, as in `z::Float64 = x - mean`. An
+integer then becomes a real. RK refuses a conversion that would change the value.
 
 ```@example flatppl_branches
 @kernel gaussian(x::Float64, mean::Float64, sd::Float64) = begin
