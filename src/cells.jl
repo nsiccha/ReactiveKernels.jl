@@ -28,12 +28,14 @@ composed too: each of those cells runs it at that position. Every other value
 the cell reads is planned as usual. A cell outside the plate's domain throws
 `BoundsError`; the plate's broadcast-domain checks are kept.
 
-With bound data (`prepare(…; bound)`), a plate that reads bound data alone is
-not composed: preparation computes it once, at every position, as it does for
-the whole kernel, and an evaluation reads its element. If it throws at some
-position on that data, it is composed after all, so preparing the cell raises
-no error of a position that the cell does not read. Work on bound data that
-the cell's own body does beside a live value still runs at every evaluation.
+With bound data (`prepare(…; bound)`), what the cell and the plates composed
+into it compute from bound data alone is computed at every position once, at
+preparation, as it is for the whole kernel, and an evaluation reads its own
+position's value. If that throws at any position, the cell is left as it is, so
+preparing it raises no error of a position that it does not read. An
+expression that also reads a live captured array (`log_k[i] + f(x[i])`) is
+not split and runs at every evaluation; give its data-only part a name of its
+own (`c = f(x[i])`) to have it computed once.
 
 The default boundary of the result is the original HAVE ports plus `index`,
 and the WANT `name`. `spec` is unchanged: the result has its own graph, sharing

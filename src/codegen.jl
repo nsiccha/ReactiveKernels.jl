@@ -3004,11 +3004,8 @@ end
 # `compose_shared`: whether a plate read only by several cells is copied into
 # each of them (`true`), left for the cell lowering when `_shared_cell_producer`
 # admits it (`false`), or copied only when its output is in the given set.
-# `kept`: outputs of plates that compose into no reader (`_cell_data_producers`,
-# partial_evaluation.jl).
 function _fuse_authored_plate_chains(original::Plan; cells_only = false,
                                      compose_shared::Union{Bool,Set{ValueId}} = false,
-                                     kept::Union{Nothing,Set{ValueId}} = nothing,
                                      have_types = nothing)
     p = _drop_unread_plate_entries(original)
     recipes = Union{Nothing,Recipe}[p.recipes...]
@@ -3055,7 +3052,6 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
         length(producer.outputs) == 1 || return nothing
         cid = canon_id(p.graph, only(producer.outputs).id)
         cid in boundary && return nothing
-        kept !== nothing && cid in kept && return nothing
         unchecked(cid) || return nothing
         consumers = _readers_of(readers, cid)
         all(>(index), consumers) || return nothing

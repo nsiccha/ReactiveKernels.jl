@@ -676,6 +676,44 @@ end
     end
 end
 
+# Data-only work in the cell's own body: a statement, part of an expression,
+# and beside a live vector the cell reads at its own row.
+@kernel _cell_data_body(a::Float64, w::Vector{Float64}, x::Vector{Float64}) = begin
+    named = plate(x) do xi
+        d = _cell_data_double(xi)
+        a + d
+    end
+    part = plate(x) do xi
+        a + _cell_data_double(xi)
+    end
+    scaled = w .* 2.0
+    row = plate(eachindex(x), x) do i, xi
+        d = _cell_data_double(xi)
+        scaled[i] + d
+    end
+    joined = plate(eachindex(x), x) do i, xi
+        scaled[i] + _cell_data_double(xi)
+    end
+    total::Float64 = sum(named) + sum(part) + sum(row) + sum(joined)
+end
+
+@testset "plate_cell: data-only work in the cell's body runs once, at preparation" begin
+    x, w = [1.0, 2.0, 3.0], [0.1, 0.2, 0.3]
+    for (name, calls) in ((:named, 0), (:part, 0), (:row, 0), (:joined, 1))
+        spec = plate_cell(_cell_data_body, name; index = :i, name = :cell, locality = :error)
+        whole = prepare(_cell_data_body; have = (:a, :w, :x), want = name, bound = (; x))
+        k = prepare(spec; have = (:a, :w, :x, :i), want = :cell, bound = (; x))
+        @test [k(0.5, w, i) for i in 1:3] == whole(0.5, w)
+        @test _cell_data_calls(() -> k(0.5, w, 2)) == calls
+        # The live vector is still read at the cell's row, not whole.
+        free = prepare(spec; have = (:a, :w, :x, :i), want = :cell)
+        status(kernel, value) = [(r.status, r.reason) for r in partition_locality(kernel)
+                                 if r.value === value]
+        @test status(k, :scaled) == status(free, :scaled)
+        @test status(k, :w) == status(free, :w)
+    end
+end
+
 @testset "plate_cell: an error at another row stays out of the preparation" begin
     spec = plate_cell(_cell_data_guarded, :y; index = :i)
     have = (:a, :x, :keep, :i)
