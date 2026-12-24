@@ -4047,9 +4047,21 @@ Base.@nospecializeinfer function _plate_shared_branch(
     nothing
 end
 
-# Whether plate argument `position` is the same value at every cell.
-_plate_shared_argument(position, atomic, callvalues) =
-    position in atomic || valtype(callvalues[position]) <: Number
+# The value a plate reads as argument `position`, from its tuple or list.
+Base.@nospecializeinfer _plate_argument(@nospecialize(callvalues), position::Int) =
+    (callvalues isa Tuple ? getfield(callvalues, position) :
+        (callvalues::Vector)[position])::Value
+
+# Whether plate argument `position` is the same value at every cell. Compiled
+# once for all plates: the types of `atomic` and `callvalues` name each one's
+# arguments.
+Base.@nospecializeinfer function _plate_shared_argument(
+        position::Int, @nospecialize(atomic::Tuple), @nospecialize(callvalues))
+    for i in 1:nfields(atomic)
+        getfield(atomic, i) === position && return true
+    end
+    valtype(_plate_argument(callvalues, position)) <: Number
+end
 
 # The cell value a branch recipe reads as its whole condition, when the plate
 # holds that value before its cells: a value the cell names and declares a
@@ -6729,8 +6741,9 @@ end
 # is the evidence a plate with no contract types reads already, and a run the
 # split moves above the loop past the cell's own work is guarded for the types
 # Julia compiles the plate with (`_plate_hoist_guard_call`).
-function _plate_split_argument_type(contract_types, callvalues, pos::Int)
-    V = valtype(callvalues[pos])
+Base.@nospecializeinfer function _plate_split_argument_type(
+        contract_types, @nospecialize(callvalues), pos::Int)
+    V = valtype(_plate_argument(callvalues, pos))
     contract_types !== nothing && pos <= length(contract_types) || return V
     C = contract_types[pos]
     C === Any && return V
