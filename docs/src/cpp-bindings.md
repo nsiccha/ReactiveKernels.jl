@@ -140,7 +140,7 @@ allocated. A vector result is a typed array (`Float64Array`,
 nonzero status throws `RKEntryError`, whose `entry` and `status` name the
 call. The module also exports `entries`, the ports and types it binds.
 `cpp_wasm_runtime()` is this code without them; its
-`bind(exports, entries)` takes them as data (0.2.299).
+`bind(exports, entries)` takes them as data (0.2.300).
 
 ## Records
 

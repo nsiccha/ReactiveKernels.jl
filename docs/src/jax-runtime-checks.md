@@ -3,8 +3,8 @@
 A sampler may evaluate a small log density thousands of times. By default,
 a failed domain or shape check raises through `jax.debug.callback`. Even
 when all checks pass, the presence of that callback sends every compiled
-call through JAX's Python dispatch path. On a GPU the host also reads the
-outcome of each check, in a loop at every step.
+call through JAX's Python dispatch path. On a GPU the host also reads
+the outcomes, once per straight run of code, in a loop at every step.
 
 | `runtime_checks` | A failed runtime check | Use it when |
 |---|---|---|

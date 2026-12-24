@@ -24,17 +24,6 @@ are recorded in the git history only.
 
 ## 0.2.300
 
-- **Added:** `cpp_library(source)` compiles the text of `cpp_source` into a shared
-  library and returns its path. A source with a gradient goes through Enzyme's pass,
-  with the passes and optimization the documentation asks for. `cpp_library_tools()`
-  finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
-  the programs' output. See
-  [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
-- The test suite builds its C++ gradients with it. 57 test files had spelled out the
-  compiler calls, in variants that left out a pass or the last optimization.
-
-## 0.2.299
-
 - **Added:** `rk_cholesky_lower(A, failure)` throws the exception `failure` where
   `A` has no factor. With a `ReactiveKernels.FactorizationFailure`, a sampler can
   reject a point at which a covariance loses its factor to rounding, instead of
@@ -50,6 +39,35 @@ are recorded in the git history only.
   `cpp_wasm_bindings` contains, without the layout of any entry. Its
   `bind(exports, entries)` takes the layout as data. The generated modules' `bind`
   takes it too, as an optional second argument.
+- **Added:** `cpp_library(source)` compiles the text of `cpp_source` into a shared
+  library and returns its path. A source with a gradient goes through Enzyme's pass,
+  with the passes and optimization the documentation asks for. `cpp_library_tools()`
+  finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
+  the programs' output. See
+  [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
+- The test suite builds its C++ gradients with it. 57 test files had spelled out the
+  compiler calls, in variants that left out a pass or the last optimization.
+
+## 0.2.299
+
+- The host reads the runtime checks of a `jax_source` module less often on a
+  GPU. Each check was a conditional of its own, whose outcome the host read at
+  every step of a loop. The checks in one straight run of a function's code are
+  now one conditional. 64 gradient steps of a small density with seven checks
+  (512 chains, RTX 5060 Ti) take 11.4 ms instead of 14.3 ms, and 9.5 ms without
+  any checks. Results do not change. Checks of different functions are still
+  read separately, so a program of many small functions gains little: a sampler's
+  warm-up round went from 24 conditionals to 18, and its time did not change.
+  If several of these checks fail, the error is now always that of the first
+  one, as in Julia. Before, JAX reported them in no fixed order. The code
+  between a failed check and the end of its run still computes. A check is
+  reported before a call that can fail itself and before a loop whose number of
+  steps depends on values. Without `jax.jit`, reading an element of an array
+  without entries now raises JAX's `IndexError`, as it does under `jax.jit`, and
+  no longer a `BoundsError`. A helper's `n < 50 || throw(...)` was a branch around
+  its check, and is now only the check, gathered like the others. This holds for
+  the default `runtime_checks = :raise`; the text of the other modes is the same
+  as before. Export a module again to get this.
 
 ## 0.2.298
 
