@@ -2327,6 +2327,40 @@ end
     @test buffer == [2.0, 3.0, 4.0]
 end
 
+# A buffer that does not fit its result, such as the empty one of a lazy
+# branch's arm that did not run during preparation, takes the allocating
+# fallback of `_ad_na_materialize_loop!`: a `materialize` marked `@noinline`
+# at its call. On Julia 1.13 an Enzyme without the repair throws there, in code
+# that needs only Enzyme (`benchmark/repro_enzyme_callsite_noinline_rewrite.jl`,
+# snag `ad-na-materializ-e0d84676`), so the control below asks that Enzyme.
+naad_call_site_noinline(u, x) =
+    sum(abs2, Base.@noinline Base.materialize(Base.broadcasted(+, u[1], x)))
+naad_fill_score(slot, u, x, f::F) where {F} =
+    sum(abs2, ReactiveKernels._ad_na_materialize_loop!(slot, Base.broadcasted(f, u[1], x)))
+@testset "reverse through a broadcast whose buffer does not fit" begin
+    x = [0.3, -0.5, 1.2, 0.8, -0.1]
+    repaired = try
+        du = [0.0]
+        Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(naad_call_site_noinline),
+            Enzyme.Active, Enzyme.Duplicated([1.0], du), Enzyme.Const(x))
+        du[1] ≈ 2sum(1.0 .+ x)
+    catch err
+        VERSION >= v"1.13-" && occursin("IR Validity", sprint(showerror, err)) || rethrow()
+        false
+    end
+    for f in (+, -), u0 in (1.0, -0.7), n in (length(x), 0, 3)
+        du = [0.0]
+        gradient() = (Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(naad_fill_score),
+            Enzyme.Active, Enzyme.Duplicated(Ref(zeros(n)), Ref(zeros(n))),
+            Enzyme.Duplicated([u0], du), Enzyme.Const(x), Enzyme.Const(f)); du[1])
+        if repaired || n == length(x)
+            @test gradient() ≈ 2sum(f.(u0, x))
+        else
+            @test_broken gradient() ≈ 2sum(f.(u0, x))
+        end
+    end
+end
+
 # The differentiated program's broadcast loop reads operands of the
 # destination's shape at its own linear index (`_ad_na_direct_fill!`), and a
 # row extruded along a matrix once per column (`_ad_na_column_fill!`); any
