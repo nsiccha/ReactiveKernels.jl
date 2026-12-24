@@ -810,7 +810,7 @@ mutable struct _JaxModule
     helper_names::Dict{Any,Any}
     used::Set{String}
     counter::Int
-    # Why `prepare_data` leaves a data-only recipe (by id in the program's
+    # Why `prepare_data` leaves a data-only recipe (by id in the functions'
     # graph, `host_graph`) to the functions: its host translation's error.
     host_reasons::Dict{Int,JAXEmissionError}
     host_graph::Any
@@ -16005,7 +16005,6 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
             mod.definitions_module, host_constants = prepare
         merge!(mod.host_reasons, reasons)
         merge!(mod.cell_reasons, cell_reasons)
-        mod.host_graph = first(plans).second[1].graph
         defs === nothing || union!(mod.host_definitions, (first(d) for d in defs))
         meta = _jax_prepared_functions!(mod, bodies, functions, plans, types, data, excluded,
                                         defs, untranslated; keep, function_docs, promoted, cells,
@@ -16117,6 +16116,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
                                layout = mod.layout, cell_reasons = mod.cell_reasons,
                                helper_names = mod.helper_names)
+    mod.host_graph = split.plan.graph
     # A host prefix can replace a group of rows with their concatenation.
     # Remember which public results read that nested port in the program as it was before
     # the split, for the functions' own graph: the split works on a copy, with the same ids.
