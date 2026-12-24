@@ -38,6 +38,17 @@ are recorded in the git history only.
 
 ## 0.2.289
 
+- A WebGPU shader can read what another one computed, without a way through JavaScript.
+  `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
+  `keep` of any module on the same device takes it as an input, also as a shared one.
+  Its numbers stand in the order of a Julia array with the items as its last axis, and
+  the items of the two shaders need not match. It may be larger than one portion of the
+  first run. `curve.destroy()` gives its memory back. For 147 MB on an NVIDIA RTX 5060
+  Ti, two shaders took 35 ms in place of 350 ms.
+- `wgsl_source` no longer gives each item storage for the inputs in `shared`, which it
+  reads where they are. More items run at once: with a shared input of 147 MB, a
+  shader took 24 ms in place of 184 ms. A page whose arrays are longer than in the
+  example may now have to give `storage`: `failures` is -1 then.
 - `wgsl_source` and the device form take lists of vectors of different lengths,
   `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
   an array of arrays. A kernel can also make such a list with a comprehension or a
@@ -104,7 +115,8 @@ are recorded in the git history only.
   with the steps that make it, so that these are not listed when they are no obstacle.
 - In the device form, a plate gives back what a cell takes of an item's storage before
   the next cell. An item needs the storage of the largest cell and not of all cells: for
-  a plate of 50 cells with vectors of 50 numbers, 150 numbers instead of 2,600.
+  a plate of 50 cells with vectors of 50 numbers, 150 numbers instead of 2,600. Where
+  the code does not show what later cells read, the plate gives nothing back.
 - Fixed: every item of a WebGPU shader failed when a loop kept an array from pass to
   pass, as `x = f(x)` does in a `Repeat`.
 - Fixed: `cumsum`, `cumprod` and `accumulate` with `dims` below 1 fail in the device form,

@@ -63,7 +63,7 @@ print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-sl
 
 Several calls of `run` at once are safe: they take turns.
 
-[Populations, lists and records](webgpu-populations.md) shows items that draw random numbers for a whole population, inputs of different lengths, and arrays of records.
+[One shader after another](webgpu-chained.md) shows how a second shader reads what the first one computed without a way through JavaScript. [Populations, lists and records](webgpu-populations.md) shows items that draw random numbers for a whole population, inputs of different lengths, and arrays of records.
 
 ## Numbers have 32 bits
 

@@ -33,7 +33,7 @@ source isa WGSLSource
 
 For 1,000 draws of 100 subjects at 481 times, this took 160 ms on an NVIDIA RTX 5060 Ti, from the inputs in JavaScript to the results in JavaScript. The same kernel as WebAssembly took 490 ms with four workers. The largest relative difference between the two was 1.2e-5.
 
-A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 25 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time.
+A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 25 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time. [Numbers that the first shader leaves on the device](webgpu-chained.md) need no way through JavaScript.
 
 [Random draws](random.md) are those of Julia for the same key, rounded to 32 bits: `random_uniform`, `random_normal`, `random_gamma`, `random_index`, `random_bool` and the functions that draw several. A key that a page gives has 32 bits: beyond 2,147,483,647 it wraps around, and the draws are others than in Julia. A key that `random_fold` gives has 64 bits. It can be the key of a draw or of another `random_fold`, be chosen by a branch, or be kept by a loop, but it cannot be a result or an entry of an array.
 
