@@ -532,35 +532,8 @@ case("a Bool matrix times Inf", flags_matrix, ([Inf, 2.0], [false true; false fa
 case("a Bool matrix times a vector", flags_matrix, ([1.0, 2.0], [false true; true true]); have = (:x, :B), grad = true)
 case("a mask in prepare_data", masked_log_data, (1.0, [0, 3], [0.5, 0.0]); have = (:s, :y, :p), data = (:y, :p))
 
-source(c) = isempty(c.data) ? jax_source(c.kernel; c.have, c.want) : jax_source(c.kernel; c.have, c.want, c.data)
-close_to(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-10, atol = 1e-12)
-differences(f, u::Number) = first(rk_fd_gradient(v -> f(v[1]), [u]))
-differences(f, u) = rk_fd_gradient(f, u)
-
 @testset "generated modules give Julia's results" begin
-    if !rk_jax_available()
-        @test_skip "JAX is needed (RK_JAX_PYTHON)"
-    else
-        got = rk_jax_evaluate_cases([(; src = source(c), c.args, grad = c.grad !== false, prepare = !isempty(c.data))
-                                     for c in CASES])
-        @testset "$(c.name)" for (c, g) in zip(CASES, got)
-            native(u) = prepare(c.kernel; want = c.want)(u, c.args[2:end]...)
-            expected = try
-                native(c.args[1])
-            catch e
-                e
-            end
-            if expected isa Exception
-                @test haskey(g, :error)
-            else
-                @test haskey(g, :value) && close_to(g.value, expected)
-                c.grad === false && continue
-                @test haskey(g, :grad) && (c.grad === true ?
-                    isapprox(g.grad, differences(native, c.args[1]); rtol = 1e-5, atol = 1e-6) :
-                    isapprox(g.grad, c.grad; rtol = 1e-12))
-            end
-        end
-    end
+    rk_jax_test_cases(CASES)
 end
 
 @testset "a condition that rules out a read before the start leaves no check" begin

@@ -331,6 +331,7 @@ function _js_complex_op(ir, ::typeof(^), args, T)
     z, p = _js_complex_promote(args[1]), args[2]
     S = _js_argtype(p)
     if S === Bool
+        p, z = _js_strict!(ir, Any[p, z])
         return _js_rt(_js_code(ir.fn.mod, p, _JS_COND + 1) * " ? " * _js_code(ir.fn.mod, z, _JS_COND) *
                       " : " * _js_complex_literal(one(ComplexF64)), ComplexF64; prec = _JS_COND)
     end

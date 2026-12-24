@@ -384,13 +384,7 @@ function _companion_cached_body(cache_tag, id)
         partition = Base.lookup_binding_partition(typemax(UInt), binding)
         Base.is_defined_const_binding(Base.binding_kind(partition)) || return nothing
         cache = Base.partition_restriction(partition)
-        body = @static if isdefined(RuntimeGeneratedFunctions, :_cache_getindex)
-            RuntimeGeneratedFunctions._cache_getindex(cache, id)
-        else
-            lock(RuntimeGeneratedFunctions._cache_lock) do
-                cache[id]
-            end
-        end
+        body = RuntimeGeneratedFunctions._cache_getindex(cache, id)
         return body isa WeakRef ? body.value : body
     else
         return RuntimeGeneratedFunctions._lookup_body(cache_tag, id)

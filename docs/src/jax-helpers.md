@@ -42,7 +42,7 @@ Independent copies can use [array operations](jax-array-loops.md).
 JAX functions and `prepare_data` translate anonymous functions
 (`i -> w[i]`, `(i,) -> w[i]`, `(i::Int) -> w[i]`, `function (i) ... end`
 and `do` blocks) passed to `@kernel`, `@traceable`, source-provided or plain
-helpers, broadcasts and `map`. Captured data, parameters and module globals
+helpers, broadcasts and `map`. [Captured data](jax-base-operations.md#Local-functions-and-variables-that-change), parameters and module globals
 stay runtime inputs. Lambda parameters shadow outer names, assignments stay
 local and structurally identical bodies share a helper.
 Callee loops over data stay runtime loops, maps or scans. Destructuring,
