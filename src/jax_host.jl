@@ -3971,6 +3971,22 @@ def _rk_char_input(value):
     "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
 end
 
+# An input that `prepare_data` returns is checked where the functions take it, or where its
+# rows are padded. One that only `prepare_data` reads is checked here: `sum(M)` of a vector
+# given for a matrix would be a number.
+function _host_input_rank!(ctx::_JaxContext, code::AbstractString, @nospecialize(T))
+    wrong = if _jax_ragged(T) && eltype(eltype(T)) <: Number
+        "any(a.ndim != " * string(ndims(eltype(T))) * " for a in " * code * ")"
+    elseif _host_is_numeric_array(T)
+        code * ".ndim != " * string(ndims(T))
+    elseif T isa Type && T <: Number
+        "np.ndim(" * code * ") != 0"
+    else
+        return
+    end
+    _jax_emit!(ctx, "if " * wrong * ": raise ValueError(" * repr("authored argument requires " * string(T)) * ")")
+end
+
 # `prepare_data` over the raw data ports of `split`: the host code of its
 # prefix, returning a `dict` of the boundary values under `names` (a ragged
 # value padded, with its `<name>_lengths`). `types` are the boundary values'
@@ -4008,10 +4024,12 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
                         ", (" * py_tuple(repr.(param_names[keyword])) * "))")
     end
     known = Dict{Symbol,_PyVal}()
+    returned = Set{ValueId}(canon_id(p.graph, c.id) for c in split.constants)
     for (v, T, param) in _zip(params, raw_types, input_locals)
         known[v.name] = _PyVal(param, T, true)
         code = _host_input!(ctx, param, T)
         code == param || _jax_emit!(ctx, param * " = " * code)
+        canon_id(p.graph, v.id) in returned || _host_input_rank!(ctx, param, T)
     end
     # The data definitions, in order, over the parameters and the definitions
     # before them. A data value takes the type the binding's own value has; a

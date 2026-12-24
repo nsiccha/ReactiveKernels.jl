@@ -113,6 +113,32 @@ kernel_text(k, have) = split(jax_source(k; have, want = :total, data = have[2:en
         ("a cell's value", named_cells, (:b, :x, :y), "gammaln"), ("a part of each plate", two_plates, (:b, :x, :y), "gammaln"))
     @test !occursin(Regex("\\b$gone\\b"), kernel_text(k, have))
 end
+# The functions no longer take these inputs, so `prepare_data` checks their shape.
+@kernel only_parts(b::V, Xs::Vector{M}, y::V, k::Float64) = begin
+    sizes = plate(Xs) do X
+        b[1] * sum(X)
+    end
+    total = sum(sizes) + b[2] * sum(loggamma.(y .* k))
+    return total
+end
+@testset "an input of another shape raises" begin
+    good = (B, [[1.0 2.0; 3.0 4.0], [5.0 6.0 7.0]], [1.0, 2.5], 2.0)
+    src = jax_source(only_parts; have = (:b, :Xs, :y, :k), want = :total, data = (:Xs, :y, :k))
+    @test !any(name -> occursin("prepared[\"$name\"]", src.text), ("Xs", "y", "k"))
+    if rk_jax_available()
+        run_with(args...) = rk_jax_evaluate(src, :kernel, args; prepare = :arguments)
+        native = prepare(only_parts; have = (:b, :Xs, :y, :k), want = :total)
+        @test run_with(good...).value ≈ native(good...)
+        for (k, wrong) in ((2, [[1.0, 2.0], [5.0, 6.0]]), (3, [1.0 2.0; 3.0 4.0]), (4, [1.0, 2.0]))
+            args = Any[good...]
+            args[k] = wrong
+            failure = try run_with(args...) catch e; e end
+            @test failure isa ErrorException && occursin("authored argument requires", sprint(showerror, failure))
+        end
+    else
+        @test_skip false
+    end
+end
 # So does a product, which the splitter counts as arithmetic, as native binding does.
 @testset "arithmetic on data stays" begin
     @test !occursin("_data1", jax_source(not_work; have = (:b, :y, :g), want = :total, data = (:y, :g)).text)

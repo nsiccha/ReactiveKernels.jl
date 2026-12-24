@@ -32,6 +32,8 @@ are recorded in the git history only.
     `a::Float32 = x` rounds. So do the entries of `Int[a, b]` and of a typed comprehension.
   - `sum` and `prod` of a generator without elements raise, as `sum(x[i] for i in 1:0)` does in
     Julia. They gave 0 and 1. With `init` they give `init`.
+  - `prepare_data` checks the number of axes of an input that it does not return. A vector given
+    for a matrix of which it needs only `sum(M)` gave a number.
 - **Fixed, an error for a valid program:** `reduce(vcat, cells)` over rows that an index selects
   (`x[i]` for `i` in `which`) raised unless they had as many entries as the whole input.
 - `prepare_data` finds where the entries of joined rows are, also for rows whose lengths follow
