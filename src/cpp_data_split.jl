@@ -5,28 +5,6 @@
 # the same data-only partition (`_partial_split`). Both halves are ordinary
 # `KernelSpec`s, so every exporter and the native preparation take them.
 
-"""
-    CppDataSplit
-
-The two cuts [`cpp_data_split`](@ref) returns:
-
-- `data`: the kernel of the values computed once per data set, from the data
-  inputs to `prepared`, or `nothing` when there is none.
-- `varying`: the kernel of the requested `want`, whose inputs are the
-  requested `have` followed by `prepared`.
-- `prepared`: the names of those values, a `Vector{Symbol}`.
-- `types`: a `NamedTuple` of input types, the ones given and those of
-  `prepared`: the `types` of either kernel's `cpp_entry`.
-"""
-struct CppDataSplit
-    data::Union{Nothing,KernelSpec}
-    varying::KernelSpec
-    prepared::Vector{Symbol}
-    types::NamedTuple
-end
-Base.show(io::IO, s::CppDataSplit) =
-    print(io, "CppDataSplit(prepared = (", join(s.prepared, ", "), "))")
-
 # What the translation of its producer says about one data-only value.
 # `value` is its operand for later recipes (a `_CppValue` whose code is never
 # emitted, or a function).
@@ -286,9 +264,11 @@ the order given: an authored definition a caller wants to read, or a value
 another cut of `split.varying` takes. `want` may list several ports; a value
 any of them needs is prepared.
 """
-cpp_data_split(spec::KernelSpec; data, have = _KERNEL_DEFAULT_BOUNDARY,
+cpp_data_split
+
+Emission.emission(::CppTarget, ::typeof(cpp_data_split), spec::KernelSpec; data, have = _KERNEL_DEFAULT_BOUNDARY,
                want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, keep = ()) =
-    _translate_in_latest_world(() -> _cpp_data_split(spec, data, have, want, types, keep), CppDataSplit)
+    Emission.in_latest_world(() -> _cpp_data_split(spec, data, have, want, types, keep), CppDataSplit)
 
 function _cpp_data_split(spec, data, have, want, types, keep)
     spec = _sorted_partitions(spec)

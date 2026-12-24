@@ -33,7 +33,7 @@ source isa WGSLSource
 
 For 1,000 draws of 100 subjects at 481 times, this took 160 ms on an NVIDIA RTX 5060 Ti, from the inputs in JavaScript to the results in JavaScript. The same kernel as WebAssembly took 490 ms with four workers. The largest relative difference between the two was 1.2e-5.
 
-A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 75 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time.
+A graphics card runs thousands of items at once, so more and smaller items are faster. Two shaders one after the other took 25 ms for the same numbers: the first gives the rates of each draw's subjects, and the second takes them as a shared matrix, with one item per draw and time.
 
 [Random draws](random.md) are those of Julia for the same key, rounded to 32 bits: `random_uniform`, `random_normal`, `random_gamma`, `random_index`, `random_bool` and the functions that draw several. A key that `random_fold` gives has 64 bits. It can be the key of a draw or of another `random_fold`, be chosen by a branch, or be kept by a loop, but it cannot be a result or an entry of an array.
 
@@ -54,10 +54,29 @@ wgsl_source(by_subject, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]];
 
 The page gives a list as an array of arrays: `rows: [[1, 2, 4], [3]]` among the `inputs`, and `sizes: { total: [2], joined: [4] }`. With `shared`, all items read the one list.
 
-Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], []]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
+Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], [4, 3, 1]]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
 
 - **`sizes`:** give the sizes of the results when the lengths are not those of the example. All items have results of one size, and an item whose result has another size fails.
+- **`storage`:** longer lists than in the example can need more memory, and then `failures` is -1. Make the example as long as the longest list, or give `run` the numbers that one item may hold at a time: `storage: { Float64: 200, Int64: 50 }`.
 - **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
+
+A `plate` with a vector per cell gives such a list too. Each cell can take several steps, and what they need in memory is free again for the next cell:
+
+```@example webgpu
+@kernel by_plate(x::Vector{Float64}, rows::Vector{Vector{Int}}, rates::Vector{Float64}) = begin
+    parts::Vector{Vector{Float64}} = plate(rows, rates) do r, rate
+        seen = x[r]
+        decayed = seen .* exp(-rate)
+        decayed ./ (1 + sum(decayed))
+    end
+    joined::Vector{Float64} = reduce(vcat, parts)
+end
+
+wgsl_source(by_plate, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]], [0.1, 0.2];
+            want = :joined, shared = (:rows,)) isa WGSLSource
+```
+
+The cells of a list are vectors of numbers. A list of lists, or of tuples that hold a vector, is refused when a kernel makes one.
 
 ## Plates, scans and records
 

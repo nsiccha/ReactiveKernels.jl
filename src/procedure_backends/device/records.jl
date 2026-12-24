@@ -3,7 +3,10 @@
 
 # A plain value made of others: it is stored field by field. A number is stored whole,
 # also a complex one.
-_is_record(@nospecialize(T)) = isbitstype(T) && !(T <: Number) && !isprimitivetype(T) && fieldcount(T) > 0
+_is_record(@nospecialize(T)) = isbitstype(T) && !(T <: Number) && !isprimitivetype(T) && fieldcount(T) > 0 && !_has_arena(T)
+# An array in an arena is plain data where the buffers are, as in a shader. Its entries
+# are elsewhere, so storing its fields would not keep them.
+_has_arena(@nospecialize(T)) = T <: Arena || isconcretetype(T) && isstructtype(T) && !(T <: Array) && any(_has_arena, fieldtypes(T))
 # Whether buffers of the entry types of `B` have room for entries of type `T`. A
 # field without content, such as `nothing`, takes none.
 _has_room(@nospecialize(B), @nospecialize(T)) = any(V -> eltype(V) === T, B.parameters) ||

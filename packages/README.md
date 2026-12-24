@@ -26,6 +26,16 @@ and runnable core walkthrough. Batching remains a separate
 package because its public boundary includes DifferentiationInterface cache
 semantics. Compatibility examples are isolated from current authoring examples.
 
+## Back ends
+
+`ReactiveKernelsJAX`, `ReactiveKernelsCpp`, `ReactiveKernelsJS` and
+`ReactiveKernelsFlatPPL` each name one language ReactiveKernels writes code
+for, and declare what a package uses to add a translation of its own. The
+generators' files are still in the core and move into these packages one by
+one; the declared names stay. A package that adds translations does so in an
+extension that loads with the back end, so that a change to a printer does not
+rebuild the package.
+
 ## ReactiveKernelsDerivatives
 
 An optional package, not an example: `gradient_kernel` writes the gradient of a

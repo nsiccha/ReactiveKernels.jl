@@ -22,12 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.286
+## 0.2.289
 
 - `wgsl_source` and the device form take lists of vectors of different lengths,
   `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
-  an array of arrays. A kernel can also make such a list with a comprehension and join
-  it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
+  an array of arrays. A kernel can also make such a list with a comprehension or a
+  `plate` that has a vector per cell, and join it with `reduce(vcat, cells)`, which
+  copies nothing. `prepare_nonallocating` runs a
   method with such a kernel without allocation after the first call.
   `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
 - `wgsl_source` names an input whose type a shader cannot take, in a
@@ -53,7 +54,8 @@ are recorded in the git history only.
   Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
   of a draw.
 - The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
-  `sortperm`, `median` and `quantile`, products of matrices, also with
+  `sortperm`, `median` and `quantile`, products of matrices, also of views and
+  reshaped arrays such as `reshape(view(x, 1:4), 2, 2)`, and with
   `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
   chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
   simulate a whole population and give percentiles across its subjects.
@@ -71,12 +73,21 @@ are recorded in the git history only.
   `wgsl_source` itself stops at the first.
 - `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
   `prepare_nonallocating` runs them without allocation.
+- An item of a shader that needs more storage than it has always gives -1. Before, it
+  gave another number where that happened inside a kernel.
+- An input declared with an abstract type, such as `AbstractVector{Vector{Int64}}`,
+  is accepted in the device form as in native Julia. Before, it was a `MethodError`.
+- A comprehension in a shader whose cells hold arrays without being vectors of numbers,
+  such as a list of lists, is refused. Before, cells could read each other's entries.
+- `DeviceGradient` takes vectors of a list and lists beside the parameters, and densities
+  that make a list with a comprehension or a `plate`.
+- `ProceduresDevice.OnArrays` no longer writes to the vectors of an example list.
 - The guide has a page, [WebGPU on your device](docs/src/webgpu-timing.md),
   with a button that times one kernel in the reader's browser: as a shader, and
   as WebAssembly on one core and on all of them. The documentation build
   compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
 
-## 0.2.285
+## 0.2.287
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
   `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
@@ -128,7 +139,7 @@ are recorded in the git history only.
   `@traceable` helper with a loop in it, passes it an expression or a field of the
   state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
   it returns as the next state or as an output. The next step could then write over
-  that array while it was still read. Versions 0.2.281 to 0.2.284 have this
+  that array while it was still read. Versions 0.2.281 to 0.2.286 have this
   error, and earlier ones may have it too. A call with plain names, as in
   `damped(s, n)`, was right there.
 - `cpp_source` translates arrays with three axes inside a kernel, in both
@@ -165,6 +176,44 @@ are recorded in the git history only.
   agree with the native kernel's.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
+
+## 0.2.286
+
+- JAX, C++, JavaScript and FlatPPL each have a package: `ReactiveKernelsJAX`,
+  `ReactiveKernelsCpp`, `ReactiveKernelsJS` and `ReactiveKernelsFlatPPL`, under
+  `packages/`. `jax_source`, `cpp_source`, `js_source`, `flatppl_source` and
+  their relatives stay functions of ReactiveKernels. **For now they work without
+  these packages**; a later version will need `using ReactiveKernelsJAX` before
+  `jax_source`, and so on. You can already add that line.
+- A package that translates functions of its own has declared names for it, such
+  as `ReactiveKernelsJAX.translate_call` for the private `_jax_function_call`.
+  A method added to one is a method of the other, so both work side by side.
+  The private names go when a back end's files move into its package.
+- `ReactiveKernels.Emission` declares what the back ends share and how one is
+  asked for code. `Emission.has_target(:jax)` tells whether a back end is loaded.
+- **Breaking:** an embedded operation without a body stops `cpp_source` with a
+  `CppEmissionError` and `flatppl_source` with FlatPPL's own error. Both raised a
+  `JAXEmissionError` before.
+- **Breaking:** a keyword that a request does not have still raises a
+  `MethodError`, but the error names `emission` and not, say, `jax_source`.
+
+## 0.2.285
+
+- **Fixed:** `cpp_source` and `jax_source` refused these kernels made by `plate_partition`,
+  which run in Julia. All of them now translate.
+  - One of the plates reads a computed scalar, or a fixed entry `z[1]` of a value that is
+    computed by rows.
+  - The cells gather from a value computed by rows with `_readonly_gather`, as
+    ReactiveKernelsPPL writes it (only C++ refused this one).
+  - The sorted tables that `cpp_data_split` prepares are inputs of the kernel, or fields of a
+    record of data (only JAX refused this one). For prepared data, `prepare_data` checks that
+    a table has each row once, and each label costs only its own rows.
+- **Fixed:** `jax_source` refused a kernel that is called in one arm of a branch and
+  concatenates arrays, as in `on ? tail(w) : 0.0` with `vcat(w, 0.0)` in `tail`.
+- **Changed:** `ReactiveKernels.record_input` leaves out the recipes that compute a listed
+  port. Before, the kernel could compute the port again and ignore the field, and so
+  sorted the tables of a partition in every call. A cut of the new kernel that has
+  neither the record nor that port can no longer compute the port.
 
 ## 0.2.284
 

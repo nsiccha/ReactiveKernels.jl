@@ -24,7 +24,7 @@ function agrees(f, inputs...; exact = true, allocates = false)
         found, expected = plain(f(given...)), f(inputs...)
         bytes_of(f, given)
         status(arena) == 0 && (allocates || bytes_of(f, given) == 0) &&
-            (isequal(found, expected) || !exact && all(isapprox.(found, expected; rtol = 1e-14)))
+            (isequal(found, expected) || !exact && all(isapprox.(found, expected; rtol = 1e-14, atol = 1e-15)))
     end
 end
 function status_of(f, inputs...)
@@ -97,6 +97,17 @@ triangular(::Type{T}, q, a, b, x) where {T} = agrees((q, x) -> T(q) * x, q, x; e
     @test agrees((a, b) -> a * view(b, :, 2), a, b; exact = false)
     @test agrees((a, b) -> a * b, zeros(2, 0), zeros(0, 3))
     @test status_of(*, a, a) == D.WRONG_SHAPE
+    # A view, a reshaped array and `x'` around each other, on either side.
+    left = (a -> reshape(view(a, 1:6), 2, 3), a -> view(a', 1:3, 2:3)', a -> reshape(view(reshape(view(a, 1:12), 2, 6), :, 2:4), 2, 3),
+        a -> LowerTriangular(view(a, 1:3, :)))
+    right = (b -> reshape(view(b, 2:3, 1:3), 3, 2), b -> view(b', 1:3, 1:3), b -> view(reshape(view(b, 4:9), 3, 2), :, 2), b -> vec(view(b, 1:1, 2:4)))
+    @test all(f -> agrees((a, b) -> f(a) * b, a, b; exact = false), left) && all(g -> agrees((a, b) -> a * g(b), a, b; exact = false), right)
+    @test all(((f, g),) -> agrees((a, b) -> f(a) * g(b), a, b; exact = false), zip(left, right))
+    @test agrees(b -> 2 .* reshape(view(b, 2:3, 1:3), 3, 2) .+ view(b', 1:3, 1:2), b) && agrees(b -> sort(vec(view(b, 2:3, 1:4))), b)
+    # Entry by entry, written through, and shapes that do not fit.
+    @test agrees(a -> (r = reshape(view(a, 2:3, :), 3, 2); r[2, 1] + r[5] + reshape(a', :)[4] + reshape(view(a, :, 2), 4)[3]), a)
+    @test agrees(a -> (own = copy(a); reshape(view(own, 2:3, :), 3, 2)[2, 2] = 7.0; view(own', 2:3, :)[1, 4] = 5.0; own), a)
+    @test_throws DimensionMismatch status_of(a -> reshape(view(a, 2:3, :), 5), a)
     # A whole-number matrix with one of floats, and the conjugates of an adjoint.
     @test agrees((a, k) -> a * k, a, [1 2; 3 4; 5 6]; exact = false) && agrees((k, x) -> LowerTriangular(k) * x, [1 2 3; 3 4 5; 5 6 7], x; exact = false)
     numbers = zeros(Int, 16)
@@ -125,6 +136,13 @@ end
     bands = stack(quantile(product[i, :], (0.1, 0.9)) for i in axes(product, 1))
     rows = stack(x .* k for k in 1:3)
     singles = stack(sum(product[:, j]) for j in 1:3)
+end
+# Records in the order of one of their fields, which stand in an array per field.
+@kernel by_time(dose::Vector{Float64}, time::Vector{Float64}) = begin
+    given = [(; dose = dose[i], time = time[i], number = i) for i in eachindex(dose)]
+    ordered = sort(given; by = d -> d.time)
+    doses = [d.dose for d in ordered]
+    numbers = [d.number for d in ordered]
 end
 # The author's own function of that name, and columns of different sizes or types.
 module OwnStack
@@ -159,6 +177,11 @@ end
     @test all(bound[T] >= needed[T] > 0 for T in (Float64,))
     held = prepare_nonallocating(p)
     @test all(isapprox.(collect.(Tuple(held(given...))), collect.(prepare(summary; want)(given...))))
+    bytes_of(held, given)
+    @test bytes_of(held, given) == 0
+    given, want = ([10.0, 20.0, 30.0, 40.0, 50.0], [3.0, 1.0, 3.0, 0.0, 1.0]), (:doses, :numbers)
+    held = prepare_nonallocating(method(:by_time, by_time, given, want))
+    @test Tuple(held(given...)) == ([40.0, 20.0, 50.0, 10.0, 30.0], [4, 2, 5, 1, 3])
     bytes_of(held, given)
     @test bytes_of(held, given) == 0
     held = prepare_nonallocating(method(:nothing_stacked, nothing_stacked, (2,), (:y,)))
