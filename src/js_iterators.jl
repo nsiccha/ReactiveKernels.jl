@@ -262,6 +262,7 @@ end
 function _js_tuple_count!(ir::_JsIR, op, f, t)
     mod = ir.fn.mod
     S = _js_type(t)
+    _js_raises(mod, t) && (_js_flush!(ir); t = _js_settle!(ir, t, "e"))
     decide = op === any
     r, label, open = "", "", false
     c = op === count ? 0 : nothing

@@ -97,6 +97,7 @@ end
 # The type of the original value also selects methods inside a generated function.
 typed(x::Term, T) = Term(x.code, x.element, x.n, x.bounds, x.mapped, T)
 typed(x::MatrixTerm, T) = MatrixTerm(x.code, x.rows, x.cols, T, x.packed)
+typed(x::DiscreteMatrix, T) = DiscreteMatrix(x.code, x.rows, x.cols, T, x.values)
 typed(x, T) = x
 
 holds_integer(x::Term) = x.element === Int && x.n === nothing

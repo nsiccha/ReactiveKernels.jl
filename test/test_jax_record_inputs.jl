@@ -1,12 +1,13 @@
 module JaxRecordInputTests
-# A tuple or named-tuple HAVE crosses to a `jax_source` module as a Python
-# tuple in field order, and a field read indexes it. A caller passes NumPy
-# arrays in it, as it does for a top-level array input, and JAX indexes only
-# its own arrays by a traced index: the module converts each numeric array
-# leaf of the record on entry, nested records' leaves included, as it converts
-# a top-level array input, and a float32 module casts its float leaves as it
-# casts a float input (ReactiveKernels todo `06u353d`, found by snag
-# `rkppl-public-cpp-a03c1520`). Without that conversion, the read
+# A tuple HAVE crosses to a `jax_source` module as a Python tuple, a named tuple
+# as a dict by field name or as the tuple of its values in field order, at any
+# depth (snag `jax-record-by-na-768e3a80`); a field read indexes the tuple. A
+# caller passes NumPy arrays in it, as it does for a top-level array input, and
+# JAX indexes only its own arrays by a traced index: the module converts each
+# numeric array leaf of the record on entry, nested records' leaves included, as
+# it converts a top-level array input, and a float32 module casts its float
+# leaves as it casts a float input (ReactiveKernels todo `06u353d`, found by
+# snag `rkppl-public-cpp-a03c1520`). Without that conversion, the read
 # `control[1][i - 1]` under `jax.lax.fori_loop` raised
 # `TracerArrayConversionError`. The parity checks need `RK_JAX_PYTHON`
 # (`jax_python.jl`).
@@ -61,16 +62,25 @@ pair_value(q, p) = sum((p[2][i] * q[i] - p[1] * q[i]^2 for i in eachindex(q)); i
 @testset "jax_source: a record input's array fields are converted on entry" begin
     src = jax_source(record_lp; have = (:q, :control), want = :lp, name = :record_lp)
     text = string(src)
-    # The array field is converted; the scalar fields keep the caller's value.
-    @test occursin("control = (control[0], jnp.asarray(control[1]), control[2])", text)
+    # The fields are read by name or in field order, then the array field is
+    # converted; the scalar fields keep the caller's value.
+    @test occursin("control = _rk_fields(control, (\"scale\", \"w\", \"n\"))\n    " *
+                   "control = (control[0], jnp.asarray(control[1]), control[2])", text)
     nested = string(jax_source(nested_lp; have = (:q, :control), want = :lp, name = :nested_lp))
+    @test occursin("control = _rk_fields(control, (\"scale\", \"inner\"))\n    " *
+                   "control = (control[0], _rk_fields(control[1], (\"w\", \"at\")))", nested)
     @test occursin("control = (control[0], (jnp.asarray(control[1][0]), " *
                    "jnp.asarray(control[1][1])))", nested)
     pair = string(jax_source(pair_lp; have = (:q, :pair), want = :lp, name = :pair_lp))
-    @test occursin("pair = (pair[0], jnp.asarray(pair[1]))", pair)
-    # A record without array fields is passed as it is.
+    @test occursin("pair = (pair[0], jnp.asarray(pair[1]))", pair) && !occursin("_rk_fields", pair)
+    # A record without array fields has its names read and nothing converted.
     scalars = string(jax_source(scalar_record_lp; have = (:q, :config), want = :lp))
-    @test occursin("config[0]", scalars) && !occursin("config = ", scalars)
+    @test occursin("config[0]", scalars) && count("config = ", scalars) == 1 &&
+          occursin("config = _rk_fields(config, (\"scale\", \"n\"))", scalars)
+    # Prepared data are the tuples `prepare_data` returned: no names are read.
+    prepared = string(jax_source(record_lp; have = (:q, :control), want = :lp, name = :record_lp,
+                                 data = (:control,)))
+    @test !occursin("control = _rk_fields(control,", prepared)
     # A float32 module casts the record's floats, its float array among them,
     # as it casts a float input.
     src32 = string(jax_source(record_lp; have = (:q, :control), want = :lp, name = :record_lp,
@@ -132,6 +142,48 @@ end
             r = rk_jax_evaluate(prepared, :record_lp, (q, c); prepare = mode, grad = true, jit)
             @test r.value ≈ record_value(q, c) rtol = 1e-12
             @test r.grad ≈ record_gradient(q, c) rtol = 1e-12
+        end
+    else
+        @test_skip "RK_JAX_PYTHON names no Python with jax"
+    end
+end
+
+# Named tuples in a tuple and in a struct, a field Python reserves and one that
+# is no Python name; and a kernel whose result is a record of its input's type.
+const Named = NamedTuple{(:class, Symbol("a\$b")),Tuple{Float64,Vector{Float64}}}
+struct RecordHolder
+    scale::Float64
+    named::Named
+end
+@kernel held_lp(q::Vector{Float64}, pair::Tuple{Named,Float64}, holder::RecordHolder) = begin
+    lp = pair[2] * sum(getfield(pair[1], 2) .* q) + pair[1].class +
+         holder.scale * sum(getfield(holder.named, 2)) * holder.named.class
+end
+const Step = @NamedTuple{at::Vector{Float64}, size::Float64}
+@kernel function record_step(state::Step)
+    next = (; at = state.at .* state.size, size = state.size / 2)
+    return next
+end
+
+@testset "jax_source: a named-tuple input by field name" begin
+    named = NamedTuple{(:class, Symbol("a\$b"))}((0.5, [1.0, -2.0]))
+    holder = RecordHolder(3.0, named)
+    q2 = [0.3, 0.7]
+    held_value = 2.0 * (0.3 - 1.4) + 0.5 + 3.0 * -1.0 * 0.5
+    @test prepare(held_lp; have = (:q, :pair, :holder), want = :lp)(q2, (named, 2.0), holder) ≈
+          held_value rtol = 1e-14
+    entry(kernel, have) = jax_source(kernel; have, want = :lp, name = :lp)
+    sources = (record = entry(record_lp, (:q, :control)), nested = entry(nested_lp, (:q, :control)),
+               scalars = entry(scalar_record_lp, (:q, :config)),
+               held = entry(held_lp, (:q, :pair, :holder)),
+               step = jax_source(record_step; have = (:state,), want = :next, name = :step))
+    if rk_jax_available()
+        mktempdir() do dir
+            for (name, src) in pairs(sources)
+                write(joinpath(dir, "$name.py"), src)
+            end
+            driver = joinpath(@__DIR__, "jax_record_by_name.py")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver $dir $held_value`; stdout, stderr))
         end
     else
         @test_skip "RK_JAX_PYTHON names no Python with jax"
