@@ -58,18 +58,19 @@ end
 @inline pair_negate(a::Pair32) = Pair32(-a.high, -a.low)
 @inline pair_size(a::Pair32) = Pair32(abs(a.high), ifelse(a.high < 0, -a.low, a.low))
 # A correction is a few of the last digits. A larger one is what a product of tiny numbers
-# lost, and the first number alone is then better.
-@inline _corrects(second::Float32, first::Float32) = abs(second) <= 4.7683716f-7 * abs(first)
+# lost, and the first number alone is then better. WGSL allows a quotient to be off by 2.5
+# units of the last digit, and a root by 4.5: `1 / inverseSqrt(x)`, whose errors add up.
+@inline _corrects(second::Float32, first::Float32, units::Float32) = abs(second) <= units * 1.1920929f-7 * abs(first)
 @inline function pair_divide(a::Pair32, b::Pair32)
     first = a.high / b.high
     left = pair_add(a, pair_negate(pair_multiply(b, first)))
     second = left.high / b.high
     left = pair_add(left, pair_negate(pair_multiply(b, second)))
-    _unless(_finite(first) & _finite(b.high) & _corrects(second, first), pair_add(_quick(first, second), left.high / b.high), first)
+    _unless(_finite(first) & _finite(b.high) & _corrects(second, first, 4.0f0), pair_add(_quick(first, second), left.high / b.high), first)
 end
 @inline function pair_root(a::Pair32, root::Float32 = Builtin{:sqrt}()(a.high))
     second = pair_add(a, pair_negate(_product(root, root))).high / (2 * root)
-    _unless((a.high > 0) & _finite(root) & _corrects(second, root), _quick(root, second), root)
+    _unless((a.high > 0) & _finite(root) & _corrects(second, root, 8.0f0), _quick(root, second), root)
 end
 # `2^n` times the number, in two steps: `2^128` alone would be too large.
 @inline function pair_power(a::Pair32, n::Float32)

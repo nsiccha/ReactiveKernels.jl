@@ -114,9 +114,6 @@ function __init__()
     foreach(setting -> _clear_preference!(setting.preference), _PREPARATION_SETTINGS)
     # and its own `plate_reverse` preference (`plate_reverse.jl`).
     _clear_preference!(_PLATE_REVERSE_PREFERENCE)
-    # The repository's package UUIDs are read from this process's installed
-    # tree (`_rk_repository_module`).
-    _RK_REPOSITORY_PACKAGE_UUIDS[] = nothing
     nothing
 end
 
@@ -1304,6 +1301,22 @@ function _scalar_array_method(op, A, B)
         op === Base.:\ && kinds == (Number, AbstractArray) || return false
     _unique_method(op, (A, B)) === which(op, Tuple{kinds...})
 end
+
+# What native source lowering puts in place of AbstractFFTs' functions
+# (`_native_function_replacement`): the transform with its derivative rule for a
+# dense vector, else AbstractFFTs' own. The AbstractFFTs extension defines them.
+function _native_rfft end
+function _native_irfft end
+function _native_brfft end
+function _native_fft end
+function _native_ifft end
+function _native_bfft end
+
+# Whether `op` is one of them. Each stands for a package's function, so equal
+# plate cells share its call as they share that function's (`_shared_call_op`).
+Base.@nospecializeinfer _native_transform(@nospecialize(op)) =
+    op === _native_rfft || op === _native_irfft || op === _native_brfft ||
+    op === _native_fft || op === _native_ifft || op === _native_bfft
 
 # The softmax of each column of a dense matrix. The exponentials are one pass
 # over the whole output: a loop per column is as short as the column, most of
@@ -2878,12 +2891,6 @@ function _input_check(f::F, args::Vararg{Any,N}) where {F,N}
 end
 EnzymeCore.EnzymeRules.inactive(::typeof(_input_check), args...) = nothing
 
-"""
-    Graph()
-
-A mutable builder collecting `Value`s and `Recipe`s plus the producer index the
-planner needs. Building executes nothing.
-"""
 # How a graph's values were defined, which its recipes and aliases alone do not
 # say. `merge` and `compose` read it (merge_definitions.jl); nothing else does.
 # A graph copied without it still plans and runs the same.
@@ -2906,6 +2913,12 @@ end
 _Definitions() = _Definitions(Set{ValueId}(), Dict{ValueId,ValueId}(), _Joined[])
 Base.copy(d::_Definitions) = _Definitions(copy(d.assigned), copy(d.links), copy(d.joins))
 
+"""
+    Graph()
+
+A mutable builder collecting `Value`s and `Recipe`s plus the producer index the
+planner needs. Building executes nothing.
+"""
 mutable struct Graph
     values::Dict{ValueId,Value}          # id => Value
     recipes::Vector{Recipe}

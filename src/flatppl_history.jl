@@ -40,7 +40,7 @@ history_call(ex, f) = Meta.isexpr(ex, :call, 3) && ex.args[1] === f ? (ex.args[2
 # needs only a window of length(w) values. Return nothing for any other sum.
 function aligned_sum!(ctx, f::RK._KernelReduction{II,XI}, args) where {II,XI}
     function parts(op, values)
-        names, body, captures = RK._translation_op_body(op, RK._NO_KERNEL_SOURCE)
+        names, body, captures = RK.Emission.operation_body((m...) -> unsupported(string(m...)), op, RK._NO_KERNEL_SOURCE)
         env = Dict{Symbol,Any}(zip(names, values))
         lower(x) = expr!(ctx, x, env, RK._kernel_endpoint_source_module(op), captures)
         names, body, lower

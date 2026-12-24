@@ -127,17 +127,18 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
         class = u.types[Symbol("u.", n)]
         push!(words[class], kind == "value_low" ? _second(Double(x)) : _given(_TWINS[class], x, key))
     end
-    before = get_zero_subnormals()
+    zeros_as_were = get_zero_subnormals()
     # As a device does, also inside the functions of pairs.
     set_zero_subnormals(true)
     counters = zeros(Int32, length(held) + 1)
     number = try
         run(ledger, words..., (buffers[r] for r in _REGIONS)..., counters)
     finally
-        set_zero_subnormals(before)
+        set_zero_subnormals(zeros_as_were)
     end
-    # As `_shader` does: what failed first counts.
-    Int(number == THREW && counters[1] != 0 ? counters[1] : number), [(view(buffers[(:results, q.class)], start(q) .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
+    # As `_shader` does: missing storage counts, and else what failed first.
+    before = counters[1]
+    Int(before == ProceduresDevice.OUT_OF_STORAGE || before != 0 && number == THREW ? before : number), [(view(buffers[(:results, q.class)], start(q) .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
         for q in ports if q.region === :results]
 end
 # A number of an input, which a page would wrap around if it does not fit.

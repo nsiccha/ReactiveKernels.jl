@@ -25,7 +25,8 @@ struct _CppClosure <: Function
     names::Vector{Symbol}
     captures::Vector{Any}
 end
-_cpp_closure_text(f::_CppClosure) = string(_jax_strip_lnns(f.source))
+Base.deepcopy_internal(f::_CppClosure, stackdict::IdDict) = Emission.deepcopy_code_fields(f, stackdict)
+_cpp_closure_text(f::_CppClosure) = string(Emission.without_line_numbers(f.source))
 Base.show(io::IO, f::_CppClosure) = print(io, _cpp_closure_text(f))
 _cpp_value(ctx, f::_CppClosure) = _cpp_error(ctx, "the function `", f,
     "` is stored, returned or used as a number here; C++ emission translates a function only where it is called")
@@ -43,18 +44,18 @@ function _cpp_function_literal(ex)
 end
 function _cpp_closure(ctx, ex)
     signature, body = _cpp_function_literal(ex)
-    text = string(_jax_strip_lnns(ex))
+    text = string(Emission.without_line_numbers(ex))
     params, param_types = Symbol[], Any[]
     for p in (Meta.isexpr(signature, :tuple) ? signature.args : Any[signature])
         name, T = Meta.isexpr(p, :(::), 2) ? (p.args[1], _cpp_type_operand(ctx, p.args[2])) : (p, nothing)
-        name isa Symbol || _cpp_error(ctx, "the parameter `", _jax_strip_lnns(p), "` of the function `", text,
+        name isa Symbol || _cpp_error(ctx, "the parameter `", Emission.without_line_numbers(p), "` of the function `", text,
             "` is not translated yet; a name, with or without a declared type, is")
         push!(params, name)
         push!(param_types, T)
     end
     # Every local of this scope the body names outside its own parameters and
     # assignments, and those it assigns, which Julia shares with this scope.
-    free = _jax_symbols_read!(Symbol[], body, Set{Symbol}(params))
+    free = Emission.symbols_read!(Symbol[], body, Set{Symbol}(params))
     for name in _cpp_closure_assigned(body, params)
         (haskey(ctx.locals, name) || haskey(ctx.pending, name) || haskey(ctx.declarations, name)) &&
             _cpp_error(ctx, "the function `", text, "` assigns `", name,
@@ -95,7 +96,7 @@ function _cpp_closure_assigned(body, params)
                 union!(bound, _cpp_local_names(declaration))
             end
         elseif (literal = _cpp_function_literal(ex)) !== nothing
-            visit(literal[2], _jax_binder_names!(copy(bound), literal[1]))
+            visit(literal[2], Emission.binder_names!(copy(bound), literal[1]))
         elseif ex.head in (:let, :for) && length(ex.args) == 2
             inner = copy(bound)
             for binding in (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]])
@@ -183,11 +184,11 @@ _cpp_with_captures(f::_CppClosure, captures) = _CppClosure(f.source, f.params, f
 
 # Two functions are the same argument of a called body when their sources,
 # lexical scopes and captures are (`_CppEqual`).
-_cpp_closure_key(f::_CppClosure) = (f.params, f.param_types, _jax_strip_lnns(f.body), f.source_module,
+_cpp_closure_key(f::_CppClosure) = (f.params, f.param_types, Emission.without_line_numbers(f.body), f.source_module,
                                     f.source_captures, f.names, f.captures)
 _cpp_same_typed(a::_CppClosure, b::_CppClosure) =
     _cpp_same_value(_cpp_closure_key(a), _cpp_closure_key(b))
-Base.hash(f::_CppClosure, h::UInt) = hash(_jax_strip_lnns(f.body), hash(f.params, h))
+Base.hash(f::_CppClosure, h::UInt) = hash(Emission.without_line_numbers(f.body), hash(f.params, h))
 
 # A local that holds a function (`g = v -> a * v`) names it while translating.
 # It keeps one function: which one a conditional or a loop left in it is not

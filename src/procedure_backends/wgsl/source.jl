@@ -262,10 +262,11 @@ function _shader(p, body, u, ports, counters, group)
     print(io, functions, body)
     println(io, "@compute @workgroup_size(", group, ")\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {")
     println(io, "  let slot = i32(id.x + id.y * ", group, "u * 65535u) + 1i;")
-    # Where Julia throws only because something failed before, such as an array that found
-    # no storage, the item's number is that of what failed first.
-    println(io, "  if (slot <= u.items) {\n    let number = item(slot);\n    results_i32[slot - 1i] = select(number, counters[0], number == ", THREW,
-        "i && counters[0] != 0i);\n  }\n}")
+    # An array that found no storage is what the caller can do something about, whatever
+    # the step says that it was in. And where Julia throws only because something failed
+    # before, the item's number is that of what failed first.
+    println(io, "  if (slot <= u.items) {\n    let number = item(slot);\n    let first = counters[0];\n    results_i32[slot - 1i] = select(number, first, first == ",
+        ProceduresDevice.OUT_OF_STORAGE, "i || (first != 0i && number == ", THREW, "i));\n  }\n}")
     String(take!(io))
 end
 function _layout(p, u, ports, stores, examples)
@@ -410,6 +411,8 @@ function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, 
   const room = Math.floor(Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize) / 4);
   const most = (names) => Math.min(items, ...names.filter((name) => own[name]).map((name) => Math.floor((room / halves(name) - (shared[name] ?? 0)) / own[name])));
   const held = most(REGIONS.slice(0, 2)), atOnce = most(REGIONS.slice(2));
+  const full = Object.keys(shared).find((name) => shared[name] > room);
+  if (full) throw new Error(`what all items share, with the lists of vectors of all items, needs ${shared[full]} entries in one buffer, and a buffer of this device holds ${room}: request a device with a larger maxStorageBufferBindingSize and maxBufferSize, or run fewer items at a time`);
   if (items > 0 && Math.min(held, atOnce) < 1)
     throw new Error("one item needs more than a buffer of this device holds: request a device with a larger maxStorageBufferBindingSize and maxBufferSize");
   for (const name of results ?? [])

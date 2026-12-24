@@ -394,6 +394,81 @@ end
 @kernel no_vectors(rows::Vector{Vector{Int64}}) = begin
     y = sum(sum, rows)
 end
+# A plate with a vector per cell: some steps that make an array each, a value that all
+# cells read, two ways with vectors of different kinds, a plate in the cell, a cell
+# without declared types, and a vector that was there before the plate.
+@kernel plated(x::Vector{Float64}, rows::Vector{Vector{Int64}}, k::Vector{Float64}) = begin
+    shares::Vector{Vector{Float64}} = plate(rows, k) do r, a
+        seen = x[r]
+        part = seen .* exp(a)
+        part ./ (1 + sum(part))
+    end
+    scaled::Vector{Vector{Float64}} = plate(eachindex(rows)) do s
+        w = x .* 2
+        v = w[rows[s]]
+        v .+ length(w)
+    end
+    either::Vector{Vector{Float64}} = plate(rows) do r
+        length(r) > 1 ? x[r] .* 2 : x[r]
+    end
+    nested::Vector{Vector{Float64}} = plate(eachindex(rows)) do s
+        r = rows[s]
+        squares = plate(r) do i
+            x[i] * x[i]
+        end
+        squares ./ (1 + sum(squares))
+    end
+    untyped = plate(rows) do r
+        2 .* x[r]
+    end
+    given::Vector{Vector{Int64}} = plate(rows) do r
+        r
+    end
+    joined::Vector{Float64} = reduce(vcat, shares)
+    scaled_joined::Vector{Float64} = reduce(vcat, scaled)
+    either_joined::Vector{Float64} = reduce(vcat, either)
+    nested_joined::Vector{Float64} = reduce(vcat, nested)
+    untyped_joined = reduce(vcat, untyped)
+    given_joined::Vector{Int64} = reduce(vcat, given)
+end
+@testset "a vector for each cell of a plate" begin
+    x, k = [0.3, 0.1, 0.2, 0.4], [0.1, 0.2, 0.3, 0.4]
+    wants = [(cells, Symbol(cells === :shares ? "" : cells, cells === :shares ? "joined" : "_joined")) for cells in (:shares, :scaled, :either, :nested, :untyped, :given)]
+    for want in wants, rows in ([[1, 2, 4], Int[], [3], [4, 4]], [[2, 3]], [Int[]])
+        inputs = (x, rows, k[1:length(rows)])
+        for names in ((last(want),), want)
+            p = Procedure(:plated; inputs = [n => typeof(a) for (n, a) in zip(plated.have_names, inputs)], outputs = names,
+                body = [Call(length(names) == 1 ? only(names) : names, KernelCallee(plated; want = names), plated.have_names)])
+            alone, expected = prepare_nonallocating(p), interpret(p, inputs...)
+            @test alone(inputs...) == expected
+            @test bytes_of(alone, inputs) == 0
+        end
+    end
+    # The storage is that of the vectors, of where they begin and end, and of one cell's steps.
+    p = Procedure(:plated; inputs = [:x => Vector{Float64}, :rows => Vector{Vector{Int64}}, :k => Vector{Float64}], outputs = (:joined,),
+        body = [Call(:joined, KernelCallee(plated; want = :joined), plated.have_names)])
+    few, many = [Dict(storage_needed(p, x, fill([1, 2], n), ones(n))) for n in (10, 20)]
+    @test many[Float64] - few[Float64] == 10 + 20 && many[Int] - few[Int] <= 10 * (3 + 2)
+end
+
+# Declared with an abstract type, as native Julia takes them.
+@kernel loosely(x::AbstractVector{Float64}, rows::AbstractVector{Vector{Int64}}, w::AbstractVector{<:AbstractVector{Float64}}, r::NamedTuple) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+    weight::Float64 = sum(sum, w) + sum(r.a)
+end
+# Cells that are neither numbers nor vectors, and values that take storage between cells.
+@kernel in_cells(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    groups = [[x[r] .* k for r in rows] for k in 1:2]
+    pairs = [(x[r], sum(x[r])) for r in rows]
+    tables = [x .* x' .* k for k in 1:3]
+    y::Float64 = sum(sum, groups[1]) + sum(pairs[1][1]) + sum(tables[1])
+    z::Vector{Float64} = reduce(vcat, [x .* (k::Float64) for k in (sum(x[r]) for r in rows)])
+end
+@kernel first_of(y0::Vector{Float64}) = begin
+    y::Float64 = y0[1]
+end
+const D = ReactiveKernels.ProceduresDevice
+struct PlainBuffer <: AbstractVector{Float64} end
 @testset "lists of vectors" begin
     method(k, want, inputs) = Procedure(:lists; inputs = [n => typeof(a) for (n, a) in zip(k.have_names, inputs)], outputs = want,
         body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(k; want), Tuple(k.have_names))])
@@ -425,6 +500,31 @@ end
     @test_throws "the call of `y` failed" prepare_nonallocating(p)(Vector{Int}[])
     p = method(ragged, (:total,), (x, [[1]]))
     @test_throws "cannot keep `rows`" prepare_device(p, 3; storage = [Float64 => 9, Int => 9, Bool => 0], keep = (; rows = own[1]))
+    # Declared with abstract types.
+    inputs = (x, [[1, 2], [3]], [[0.5], [1.0, 2.0]], (; a = [1.0, 2.0]))
+    p = method(loosely, (:total, :weight), inputs)
+    @test prepare_nonallocating(p)(inputs...) == interpret(p, inputs...)
+    # A record is not a place for an array, and the entries of a cell stay while they are read.
+    rows = [[1, 2, 4], [3], [4, 4]]
+    p = method(in_cells, (:y, :z), (x, rows))
+    @test all(map(≈, prepare_nonallocating(p)(x, rows), interpret(p, x, rows)))
+    # That holds where buffers are plain data as well, as on a GPU.
+    A = D.Arena{Tuple{PlainBuffer},PlainBuffer,Int}
+    takes(T) = ReactiveKernels._takes_device(T, D.ArenaArray{Float64,1,A})
+    @test takes(Vector{Float64}) && takes(AbstractVector{<:Real}) && !takes(AbstractVector{Int64}) && !takes(AbstractMatrix{Float64}) && !takes(Float64)
+    @test isbitstype(A) && !D._is_record(D.ArenaArray{Float64,1,A}) && !D._is_record(Tuple{Int,D.ArenaArray{Float64,1,A}}) && D._is_record(Tuple{Int,Float64})
+    # A step written in place changes the joined vector and not the list it came from.
+    p = Procedure(:in_place; inputs = [:x => Vector{Float64}, :n => Int64, :v => Float64], outputs = (:cells, :joined, :first), types = (; i = Int64),
+        body = [Literal(:i, 1), Call((:cells, :joined), KernelCallee(vector_cells; want = (:cells, :joined)), (:x, :n)),
+            Call(:first, KernelCallee(first_of; want = :y), (:joined,)), ReplaceSlice(:joined, :joined, :i, :v; dimension = 1, in_place = true)])
+    @test prepare_nonallocating(p)(x, 2, 9.0) == interpret(p, x, 2, 9.0)
+    @test prepare_nonallocating(p)(x, 2, 9.0).cells[1][1] != 9.0
+    # An open call keeps vectors of its own, not those of the example.
+    example = [[1.0, 2.0], [3.0]]
+    p = Procedure(:open; inputs = [:w => Vector{Vector{Float64}}], outputs = (:y,), body = [Call(:y, External(:f; inputs = (Vector{Vector{Float64}},), outputs = (Float64,)), (:w,))])
+    alone = prepare_nonallocating(p; externals = (; f = D.OnArrays(w -> sum(sum, w), example)))
+    @test alone([[5.0, 6.0], [7.0]]) == 18 && example == [[1.0, 2.0], [3.0]]
+    @test D.FlatLists(Vector{Float64}[]).entries == Float64[] && SlotLists([Vector{Int}[], [[1], [2, 3]]])[2] == [[1], [2, 3]]
 end
 
 end

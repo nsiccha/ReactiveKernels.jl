@@ -29,7 +29,7 @@ worst = maximum(r -> r.relative, report.results)
 ```
 
 - **An item that fails only in 32 bits** has no result, and counts as an error of `Inf`. `report.failures` says where its way parts from that of 64 bits.
-- **The estimate is close, not exact.** On six kernels, it was at most 1.8 times off from the errors measured in Chrome on its software device, for errors above 3e-7.
+- **The estimate is close, not exact.** On six kernels, it was within a factor of 1.7 of the errors measured in Chrome on its software device, for errors above 3e-7.
 - **It follows the code as it is written.** A driver may do better: the two measured here (Chrome's software device and an NVIDIA card) cancel the constant in `(400.0 + x) - 400.0` themselves.
 
 ## Rewrite the formula
@@ -66,7 +66,7 @@ wgsl_precision(concentration, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.999
 - **`Float32` stays `Float32`.** Give a kernel's input that type where seven digits are enough, and its arithmetic takes one number.
 - **Random draws** have all the digits of Julia's draws for the same key.
 
-**It costs time.** The model with two compartments in the first guide, for 4,000 subjects, took 18 ms in place of 10 ms on an NVIDIA RTX 5060 Ti with every result read back, and 12 ms in place of 5 ms with the maximum of each curve alone. Its largest relative error went from 8e-6 to 6e-8, which is the rounding of the results. A reader's first `prepare` took 2 s in place of 0.1 s, as the driver has more to compile. Later ones took less than 0.1 s, because it keeps what it has compiled.
+**It costs time.** The model with two compartments in the first guide, for 4,000 subjects, took 18 ms in place of 10 ms on an NVIDIA RTX 5060 Ti with every result read back, and 11 ms in place of 4 ms with the maximum of each curve alone. Its largest relative error went from 8e-6 to 6e-8, which is the rounding of the results. A reader's first `prepare` took 2 s in place of 0.1 s, as the driver has more to compile. Later ones took less than 0.1 s, because it keeps what it has compiled.
 
 **It depends on the driver.** A pair needs the exact rounding error of each sum, and a compiler may simplify that to 0. The shader hides these steps from it. This was tested in Chrome on Linux only, on its software device and on the NVIDIA card: not on a Mac, an iPhone, Windows or Android, nor on cards of AMD and Intel. Where a driver simplifies the steps all the same, the results are about as good as without pairs.
 

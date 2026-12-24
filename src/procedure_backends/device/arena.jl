@@ -218,7 +218,18 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = 
 @inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
 include("unstored.jl")
 include("lists.jl")
-const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N},Row{T,N},RecordArray{T,N}}
+"""
+    Within{T,N}
+
+A view, a reshaped array or `x'` that stands inside another one, as the view in
+`reshape(view(x, 1:4), 2, 2)`. As a type of its own, it lets the outer one be of an array
+in the arena at any depth: types that name each depth take Julia seconds to load.
+"""
+struct Within{T,N,X<:AbstractArray{T,N},A<:Arena} <: AbstractArray{T,N}
+    arena::A
+    array::X
+end
+const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N},Row{T,N},RecordArray{T,N},Within{T,N}}
 
 # An index of another integer type, as an `Array` takes it.
 const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128), (Int,))...}
@@ -227,11 +238,12 @@ Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) 
 
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
-const Wrapped = Union{SubArray{<:Any,<:Any,<:DeviceArray}, Base.ReshapedArray{<:Any,<:Any,<:DeviceArray},
-    PermutedDimsArray{<:Any,<:Any,<:Any,<:Any,<:DeviceArray}, LinearAlgebra.Adjoint{<:Any,<:DeviceArray},
-    LinearAlgebra.Transpose{<:Any,<:DeviceArray}}
+const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
+const _Flipped{T} = Union{LinearAlgebra.Adjoint{T,<:DeviceArray}, LinearAlgebra.Transpose{T,<:DeviceArray}}
+const Wrapped = Union{_Viewed, _Flipped}
 @inline _arena(x::DeviceArray) = x.arena
 @inline _arena(x::Wrapped) = _arena(parent(x))
+include("within.jl")
 
 @inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
 @inline function Base.fill!(a::StoredArray, value)
@@ -341,6 +353,18 @@ end
 @inline _position(::Tuple{}, index) = 1
 @inline _position(dims::Tuple, index) = (first(dims) == 1 ? 1 : first(index)) +
     first(dims) * (_position(Base.tail(dims), Base.tail(index)) - 1)
+
+# Every array in a value, at any depth of tuples, views and other plain
+# structures, and the value with each array at its new place.
+function _arrays(@nospecialize(T), code)
+    T <: ArenaArray && return Any[(T, code)]
+    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray}) || return Any[]
+    parts = T <: Array ? (eltype(T),) : fieldtypes(T)
+    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(parts)); init = Any[])
+    ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
+        " holds an array that the device form moves; hold it in a tuple or another immutable value"))
+    found
+end
 
 @inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
 @inline _evaluate!(out::StoredArray, bc) = _evaluate_each!(out, bc)
@@ -542,17 +566,6 @@ end
 
 @inline mark(a::Arena) = map(b -> used(a, eltype(b)), a.buffers)
 
-# Every array in a value, at any depth of tuples, views and other plain
-# structures, and the value with each array at its new place.
-function _arrays(@nospecialize(T), code)
-    T <: ArenaArray && return Any[(T, code)]
-    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray}) || return Any[]
-    parts = T <: Array ? (eltype(T),) : fieldtypes(T)
-    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(parts)); init = Any[])
-    ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
-        " holds an array that the device form moves; hold it in a tuple or another immutable value"))
-    found
-end
 function _placed(@nospecialize(T), code, place)
     T <: ArenaArray && return :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims))
     isempty(_arrays(T, code)) && return code
@@ -572,7 +585,8 @@ arrays of `values` made since then move down to the mark, in their order, and
 the returned tuple names them where they are now; two names of one array stay
 two names of one array.
 """
-@generated function compact(arena::Arena{B}, marks::Tuple, values) where {B}
+@inline compact(arena::Arena, marks::Tuple, values) = _compact(arena, marks, values, _move_down!)
+@generated function _compact(arena::Arena{B}, marks::Tuple, values, move!) where {B}
     # The new positions are worked out as plain numbers, and only entries move.
     # Array values that move through a loop would go through the stack.
     arrays = _arrays(values, :values)
@@ -592,7 +606,7 @@ two names of one array.
         count = foldl((x, k) -> :(max($x, ifelse($(at[k]) == next, $(n[k]), 0))), eachindex(mine); init = 0)
         move = quote
             count = $count
-            next == top || _move_down!(arena, $T, next, top, count)
+            next == top || move!(arena, $T, next, top, count)
             $((:($(to[k]) = ifelse($(at[k]) == next, top, $(to[k]))) for k in eachindex(mine))...)
             from = next + 1
             top += count
@@ -615,10 +629,13 @@ two names of one array.
 end
 @inline _move_down!(arena::SingleArena, ::Type{T}, at::Int, to::Int, n::Int) where {T} =
     (buffer = _buffer(T, arena.buffers); unsafe_copyto!(buffer, to + 1, buffer, at + 1, n); nothing)
-@inline function _move_down!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T}
+@inline _move_down!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T} = _move_each!(arena, T, at, to, n)
+# One entry after the other, also where the slot is alone: Enzyme has no derivative of
+# `unsafe_copyto!` in every place, and the vectors of a list move inside a density.
+@inline function _move_each!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T}
     buffer = _buffer(T, arena.buffers)
     for i in 1:n
-        @inbounds buffer[_flat(arena, to + i)] = buffer[_flat(arena, at + i)]
+        _set!(buffer, _get(buffer, _flat(arena, at + i)), _flat(arena, to + i))
     end
 end
 # An array without entries at no place, for a name that is written before it is read.

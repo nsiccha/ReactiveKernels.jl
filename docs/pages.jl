@@ -61,6 +61,7 @@ const SITE_PAGES = [
         "WebGPU shaders" => "webgpu.md",
         "WebGPU: populations, lists and records" => "webgpu-populations.md",
         "WebGPU: digits of a shader" => "webgpu-precision.md",
+        "WebGPU on your device" => "webgpu-timing.md",
         "Derivative graphs" => "manual-derivative-rules.md",
     ],
     "Examples" => [
@@ -69,6 +70,7 @@ const SITE_PAGES = [
     "Reference" => [
         "Core API" => "api.md",
         "Method form API" => "procedures-api.md",
+        "Source target API" => "emission-api.md",
         "Distribution API" => "distribution-api.md",
     ],
 ]
