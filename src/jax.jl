@@ -2641,6 +2641,8 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         # static limit, or ends `_jax_trip_bound` bounds): a gather by the
         # range's elements, padded (`_jax_call_positional(::Colon)`).
         if !(_jax_known(ctx, lo) && _jax_known(ctx, hi))
+            window = _jax_constant_range(ctx, lo, hi)
+            window === nothing || return (_jax_index_positions(ctx, x, dim, window; target), 1, window)
             if !target && !isempty(x.extent) && x.T <: AbstractVector{<:Number} &&
                     _jax_mentions(index, :end)
                 # The range uses this row's end, including in expressions
@@ -4692,11 +4694,15 @@ end
 # A static number of steps for a range from `lo` to `hi`, at least each
 # range's length, as Python code (`nothing` when none is known). Entries of
 # two prepared arrays at one position (`starts[r]:stops[r]`) take the arrays'
-# largest difference, so the loop runs to the longest record's length;
+# largest difference, so the loop runs to the longest record's length, and so
+# do entries a constant number of positions apart (`ptr[g]:(ptr[g + 1] - 1)`);
+# ends whose code differs by a constant have that many steps (`jax_ranges.jl`);
 # otherwise the bound is a static upper bound of `hi` (a static value, a
 # padded length's limit, or the largest entry of its prepared array) less a
 # static lower bound of `lo` (a static value, or the least entry of its array).
 function _jax_trip_bound(ctx::_JaxContext, lo::_PyVal, hi::_PyVal)
+    width = _jax_greatest_width(ctx, lo, hi)
+    width === nothing || return string(width)
     lo, hi = _jax_lower_end(lo), _jax_upper_end(hi)
     a, b = lo.origin, hi.origin
     for o in (a, b)
@@ -4706,16 +4712,13 @@ function _jax_trip_bound(ctx::_JaxContext, lo::_PyVal, hi::_PyVal)
     end
     # Ends at one position with one positive scale differ by that scale times
     # the arrays' difference there, at most that times their largest one.
-    count = if a isa _JaxOrigin && b isa _JaxOrigin && a.position !== nothing &&
-               a.position == b.position && a.scale == b.scale && _jax_static_sign(a.scale) > 0
-        span = _jax_scaled(a.scale, _jax_prepared_bound!(ctx, :span, a.key, b.key))
-        _jax_offset(_jax_offset(span, "+", b.offset), "-", a.offset)
-    else
+    count = a isa _JaxOrigin && b isa _JaxOrigin ? _jax_entry_span(ctx, a, b) : nothing
+    if count === nothing
         upper = hi.static ? hi.code : !isempty(hi.limit) ? hi.limit :
             b isa _JaxOrigin && b.position !== nothing ? _jax_entry_bound(ctx, b, true) : nothing
         lower = lo.static ? lo.code : a isa _JaxOrigin && a.position !== nothing ?
             _jax_entry_bound(ctx, a, false) : nothing
-        upper === nothing || lower === nothing ? nothing : _py_infix("-", [upper, lower])
+        upper === nothing || lower === nothing || (count = _py_infix("-", [upper, lower]))
     end
     count === nothing ? nothing : "max(" * _py_infix("+", [count, "1"]) * ", 0)"
 end
@@ -7377,6 +7380,7 @@ function _jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal)
     _jax_has_fact(ctx, :single_row, v.code) && _jax_record_fact!(ctx, :single_row, name)
     source = _jax_selected_source(ctx, v.code)
     source === nothing || _jax_record_selected_source!(ctx, name, source)
+    _jax_record_integer_offset!(ctx, name, v)
     if _jax_is_diagonal(v)
         vector = _jax_recorded_diagonal(ctx, v.code)
         vector === nothing || _jax_record_diagonal!(ctx, name, vector)
@@ -10265,6 +10269,8 @@ function _jax_call_positional(ctx::_JaxContext, ::Colon, args::Vector{_PyVal})
     # Ends that are data with a static number of steps (`_jax_trip_bound`,
     # entries of the prepared data).
     if !(_jax_known(ctx, a) && (_jax_known(ctx, b) || limited)) && unit
+        window = _jax_constant_range(ctx, a, b)
+        window === nothing || return window
         steps = _jax_trip_bound(ctx, a, b)
         steps === nothing || return _jax_bounded_range(ctx, a, b, steps)
     end

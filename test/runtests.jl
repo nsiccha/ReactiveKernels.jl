@@ -288,6 +288,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_type_broadcast.jl",
     "test_jax_dot.jl",
     "test_jax_matrix_products.jl",
+    "test_jax_range_widths.jl",
     "test_jax_flat_provenance.jl",
     "test_jax_nested_inputs.jl",
     "test_jax_translations.jl",

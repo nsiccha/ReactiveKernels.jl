@@ -2860,7 +2860,8 @@ def _rk_bound_span(first, last):
     block = tuple(slice(0, min(m, n)) for m, n in zip(first.shape, last.shape))
     d = last[block] - first[block]
     return StaticInt(int(d.max()) if d.size else -1)
-"""))
+"""),
+    :shifted_span => ("_rk_bound_shifted_span", _JAX_SHIFTED_SPAN))
 
 # Prepared field keys use the same fixed record paths as scalar demands
 # (`d[0][1]`). Dictionary keys themselves are identifiers; only these
@@ -2908,7 +2909,7 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
         args = [isempty(k) ? "None" : _jax_prepared_access(result, k) for k in keys]
         kind in (:integer_sum, :integer_prod) && (args[end] = last(keys))
         # Guarded read schedules use the comparison's integer literal.
-        kind in (:match_count, :requested_rows) && (args[end] = last(keys))
+        kind in (:match_count, :requested_rows, :shifted_span) && (args[end] = last(keys))
         kind === :scan_index_bound && !isempty(last(keys)) && (args[end] = last(keys))
         kind === :padded_map_rows && push!(args, "padded=True")
         if mod.layout === :chains && kind in (:min, :max, :span)
