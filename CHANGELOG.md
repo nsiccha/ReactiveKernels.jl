@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.296
+
+- **Added:** a function of a `jax_source` module takes a named-tuple input as a `dict` by
+  field name, `f(x, {"scale": 0.7, "w": w})`, at any depth and in any order. Before, only
+  a tuple in field order worked, `f(x, (0.7, w))`, and a dict stopped with `KeyError: 0`.
+  The tuple still works. A named tuple that a module function returns is a dict, so it can
+  now be passed back in.
+- **Changed:** a missing or unknown field name, or a tuple of another length, is a
+  `ValueError` that lists the fields. This is new for the functions, and for the named
+  tuples `prepare_data` takes: it ignored an unknown name, and a missing one was a
+  `KeyError`.
+
 ## 0.2.295
 
 - `flatppl_source` translates one small vector per row, such as the mixture weights
