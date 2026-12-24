@@ -1495,7 +1495,7 @@ function _jax_statement(ctx::_JaxContext, ex)
         return _jax_assign!(ctx, ex.args[1], ex.args[2])
     end
     if ex isa Expr && haskey(_JAX_UPDATING, ex.head) && length(ex.args) == 2
-        lhs = ex.args[1]
+        lhs = _jax_update_target!(ctx, ex.args[1])
         return _jax_assign!(ctx, lhs, Expr(:call, _JAX_UPDATING[ex.head], lhs, ex.args[2]))
     end
     if ex isa Expr && ex.head === :local
@@ -1507,6 +1507,23 @@ function _jax_statement(ctx::_JaxContext, ex)
         return v
     end
     _jax_expr(ctx, ex)
+end
+
+# The target of `A[f(x)] += v`, which is read and then written, with an index that is
+# computed once, as in Julia.
+function _jax_update_target!(ctx::_JaxContext, lhs)
+    Meta.isexpr(lhs, :ref) || return lhs
+    arithmetic(f) = f isa Symbol && f in (:+, :-, :*, :(:))
+    calls(ex) = ex isa Expr && (Meta.isexpr(ex, (:quote, :inert)) ? false :
+        Meta.isexpr(ex, :call) && !arithmetic(ex.args[1]) || any(calls, ex.args))
+    indices = map(lhs.args[2:end]) do index
+        # The meaning of `end` depends on the array.
+        calls(index) && !_kernel_mentions(index, :end) && !_kernel_mentions(index, :begin) || return index
+        name = gensym(:index)
+        _jax_assign!(ctx, name, index)
+        name
+    end
+    Expr(:ref, lhs.args[1], indices...)
 end
 
 # `A .= x`, Julia's `broadcast!` into the array `A` a local names, and
