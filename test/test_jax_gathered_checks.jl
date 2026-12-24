@@ -43,12 +43,10 @@ end
     total = sum(logs)
     return total
 end
-# Whether an array has entries is decided while JAX traces. A read of an empty
-# one fails in its place among the other checks.
-@kernel indexed(v::Vector{Float64}, w::Vector{Float64}, i::Int) = begin
-    a = v[i]
-    b = w[i + 1]
-    total = a * b
+# A read in a branch may be of an array without entries, which is decided while
+# JAX traces. The inner branch has two checks, under a condition that reads `w`.
+@kernel guarded(v::Vector{Float64}, w::Vector{Float64}, i::Int) = begin
+    total = v[i] > 1 ? (w[i] > 1 ? w[i + 1] * v[i + 1] : 0.0) : 0.0
     return total
 end
 
@@ -73,9 +71,9 @@ reports(text) = count("_rk_check(", text)
     # Reported before the plate, whose cells report their own check.
     text = body(nested_source, "kernel")
     @test first(findfirst("_rk_check((holds", text)) < first(findfirst("logs = ", text))
-    indexed_source = jax_source(indexed; have = (:v, :w, :i), want = :total)
-    text = body(indexed_source, "kernel")
-    @test reports(text) == 1 && !occursin("_rk_empty_access(", text)
+    # One in the kernel and one in each branch.
+    guarded_source = jax_source(guarded; have = (:v, :w, :i), want = :total)
+    @test reports(body(guarded_source, "kernel")) == 3
     # The other modes read nothing on the host, and keep each check.
     for mode in (:checkify, :debug_check)
         other = string(jax_source(gathered; have = (:x, :y, :w), want = :total, runtime_checks = mode))
@@ -98,7 +96,7 @@ reports(text) = count("_rk_check(", text)
         mktempdir() do dir
             write(joinpath(dir, "gathered.py"), source)
             write(joinpath(dir, "counted.py"), counted_source)
-            write(joinpath(dir, "indexed.py"), indexed_source)
+            write(joinpath(dir, "guarded.py"), guarded_source)
             rows(ps, es) = "[" * join(("(" * join(_rk_py.((p..., e)), ", ") * ")" for (p, e) in zip(ps, es)), ", ") * "]"
             write(joinpath(dir, "cases.py"), "POINTS = " * rows(points, expected) * "\nRUNS = " * rows(runs, counts) * "\n")
             write(joinpath(dir, "driver.py"), raw"""
@@ -106,7 +104,7 @@ import faulthandler, re
 import jax
 import jax.numpy as jnp
 import numpy as np
-import gathered, counted, indexed
+import gathered, counted, guarded
 from cases import POINTS, RUNS
 
 w = jnp.array([0.5, 0.25])
@@ -160,20 +158,25 @@ assert outcome(jax.jit(jax.vmap(f)), jnp.array([1.0, -1.0]), jnp.array([0.5, 1.5
 # Without lanes nothing is checked.
 assert jax.vmap(f)(jnp.zeros(0), jnp.zeros(0)).shape == (0,)
 
-def indexed_outcome(run, *args):
+def read(run, *args):
     try:
         value = jax.block_until_ready(run(*args))
         jax.effects_barrier()
-        return float(value)
+        return np.asarray(value).tolist()
     except Exception as e:
-        return "empty" if "empty axis" in str(e) else "outside" if "index outside" in str(e) else str(e)
+        found = re.search(r"BoundsError: (index outside|attempt to access an empty axis)", str(e))
+        assert found, str(e)
+        return found[1]
 
-some, none = jnp.array([2.0, 3.0]), jnp.zeros(0)
-assert callbacks(jax.make_jaxpr(indexed.kernel)(some, some, 1)) == 1
-for v, u, i, expected in ((some, some, 1, 6.0), (some, some, 2, "outside"), (some, none, 1, "empty"),
-                          (some, none, 5, "outside"), (none, some, 5, "empty")):
-    for run in (indexed.kernel, jax.jit(indexed.kernel)):
-        got = indexed_outcome(run, v, u, i)
+lanes = jax.vmap(guarded.kernel, in_axes=(None, None, 0))
+outside, empty = "index outside", "attempt to access an empty axis"
+for v, u, i, expected in (([2, 3], [2, 3], 1, 9.0), ([2, 3], [2, 3], 2, outside), ([2], [2, 3], 1, outside),
+                          ([2, 3], [], 1, empty), ([0.5, 3], [], 1, 0.0), ([2, 3], [0.5], 1, 0.0),
+                          ([2, 0.5], [2, 3], [1, 2], [1.5, 0.0]), ([2, 3], [2, 3], [1, 2], outside)):
+    run = lanes if isinstance(i, list) else guarded.kernel
+    args = jnp.array(v, float), jnp.array(u, float), jnp.array(i)
+    for call in (run, jax.jit(run)):
+        got = read(call, *args)
         assert got == expected, (v, u, i, got, expected)
 
 # An endless loop that starts must not keep the tests waiting.

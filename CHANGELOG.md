@@ -36,7 +36,9 @@ are recorded in the git history only.
   one, as in Julia. Before, JAX reported them in no fixed order. The code
   between a failed check and the end of its run still computes. A check is
   reported before a call that can fail itself and before a loop whose number of
-  steps depends on values. A helper's `n < 50 || throw(...)` was a branch around
+  steps depends on values. Without `jax.jit`, reading an element of an array
+  without entries now raises JAX's `IndexError`, as it does under `jax.jit`, and
+  no longer a `BoundsError`. A helper's `n < 50 || throw(...)` was a branch around
   its check, and is now only the check, gathered like the others. This holds for
   the default `runtime_checks = :raise`; the text of the other modes is the same
   as before. Export a module again to get this.
