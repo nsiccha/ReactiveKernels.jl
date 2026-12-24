@@ -603,6 +603,32 @@ end
     turned::Vector{Float64} = [sum(reshape(own, 2, 2)), maximum(reshape(view(own, 1:4), 2, 2)), sum(table'), minimum(own'), sum(abs2, transpose(table)),
         mapreduce(identity, (a, b) -> a / 2 + b, table'), mapreduce(identity, (a, b) -> a / 2 + b, reshape(table, 2, 8))]
     along::Vector{Float64} = [sum(abs2, sum(view(table, 1:2, 1:n); dims = 1)), sum(abs2, sum(view(table, 1:2, 1:n); dims = 2))]
+    # Entries of other types, and none.
+    kinds::Vector{Float64} = [1.0 * sum(view(x .> 0.7, 1:n)), 1.0 * sum(v -> v > 0.7 ? Int32(1) : Int32(2), view(x, 1:n)), maximum(abs, view(own, 1:0)),
+        1.0 * reduce(|, view(x .> 0.7, 1:0)), 1.0 * reduce(&, view(x .> 0.7, 1:0))]
+    # A processor takes Base's way for these views, which allocates.
+    both::Vector{Float64} = [sum(view(table, 1:2, 1:n); dims = (1, 2))[1], sum(abs2, view(table, 1:2, 1:n); dims = (2, 1), init = 3.0)[1],
+        maximum(view(table, 1:2, 1:n); dims = (1, 2))[1], sum(table; dims = (1, 2), init = 3.0)[1], prod(table; dims = (2, 1), init = 2.0)[1],
+        minimum(abs, table; dims = (2, 1))[1]]
+    lanes::Vector{Float64} = [1.0 * sum(abs2, mapreduce(v -> v > 0.5, +, view(table, 1:3, 1:n); dims = 1)),
+        1.0 * sum(any(v -> v > 0.5, view(table, 1:n, :); dims = 1)), 1.0 * sum(all(v -> v > 0.5, view(table, 1:0, :); dims = 1))]
+end
+# Values whose product depends on the order.
+struct Rescale
+    by::Float64
+    then::Float64
+end
+Base.:*(a::Rescale, b::Rescale) = Rescale(a.by * b.by, a.by * b.then + a.then)
+Base.one(::Type{Rescale}) = Rescale(1.0, 0.0)
+@kernel in_order(m::Matrix{Float64}) = begin
+    table = m .+ 1
+    y::Float64 = prod(v -> Rescale(v, 1.0), table').then
+end
+# The type of an array does not tell the size of a sum of arrays. A processor takes Base's way.
+@kernel sum_of_columns(m::Matrix{Float64}, n::Int) = begin
+    table = m .+ 1
+    order = [2, 1, 2, 3]
+    y::Vector{Float64} = sum(i -> table[:, i], view(order, 1:n))
 end
 # Base's `maximum` along an axis allocates on a processor.
 @kernel highest_of(x::Vector{Float64}, n::Int) = begin
@@ -610,7 +636,7 @@ end
     y::Float64 = maximum(view(x .* 2, 1:n)) + 0 * z
 end
 @testset "reductions of views" begin
-    want = (:sums, :others, :tests, :turned, :along)
+    want = (:sums, :others, :tests, :turned, :along, :kinds)
     p = Procedure(:reducing; inputs = [:x => V, :m => Matrix{Float64}, :n => Int], outputs = want,
         body = [Call(want, KernelCallee(reducing; want), (:x, :m, :n))])
     xs, ms, ns = [0.2i + 0.3s for i in 1:4, s in 1:4], [cos(i * j + s) for i in 1:4, j in 1:4, s in 1:4], [4, 1, 2, 3]
@@ -618,9 +644,24 @@ end
     alone = prepare_nonallocating(p)
     @test all(s -> all(map(isapprox, values(alone(xs[:, s], ms[:, :, s], ns[s])), values(interpret(p, xs[:, s], ms[:, :, s], ns[s])))), 1:4)
     @test bytes_of(alone, (xs[:, 1], ms[:, :, 1], 4)) == 0
+    want = (want..., :both, :lanes)
+    p = Procedure(:reducing; inputs = [:x => V, :m => Matrix{Float64}, :n => Int], outputs = want,
+        body = [Call(want, KernelCallee(reducing; want), (:x, :m, :n))])
+    m = prepare_device(p, 4; storage = storage_needed(p, xs[:, 1], ms[:, :, 1], 4))
+    numbers, results = fill(-1, 4), map(e -> destination(e, 4), values(interpret(p, xs[:, 1], ms[:, :, 1], 4)))
+    launch!(m, numbers, results, (xs, ms, ns))
+    @test all(iszero, numbers) && all(s -> all(((r, e),) -> part(r, s) ≈ e, zip(results, values(interpret(p, xs[:, s], ms[:, :, s], ns[s])))), 1:4)
     numbers, results = fill(-1, 4), map(e -> destination(e, 4), values(interpret(p, xs[:, 1], ms[:, :, 1], 4)))
     launch!(KernelAbstractions.CPU(), m, numbers, results, (xs, ms, ns))
     @test all(iszero, numbers) && all(s -> all(((r, e),) -> part(r, s) ≈ e, zip(results, values(interpret(p, xs[:, s], ms[:, :, s], ns[s])))), 1:4)
+    p = Procedure(:in_order; inputs = [:m => Matrix{Float64}], outputs = :y, body = [Call(:y, KernelCallee(in_order), :m)])
+    m = check(p, 4, (ms,))
+    y = zeros(4)
+    launch!(KernelAbstractions.CPU(), m, numbers, (y,), (ms,))
+    @test all(iszero, numbers) && all(s -> y[s] ≈ interpret(p, ms[:, :, s]), 1:4)
+    p = Procedure(:columns; inputs = [:m => Matrix{Float64}, :n => Int], outputs = :y, body = [Call(:y, KernelCallee(sum_of_columns), (:m, :n))])
+    alone = prepare_nonallocating(p)
+    @test all(s -> alone(ms[:, :, s], ns[s]) ≈ interpret(p, ms[:, :, s], ns[s]), 1:4)
     # The largest of none ends its item, and no other one.
     p = Procedure(:highest; inputs = [:x => V, :n => Int], outputs = (:y, :z), body = [Call((:y, :z), KernelCallee(highest_of; want = (:y, :z)), (:x, :n))])
     m = prepare_device(p, 3; storage = storage_needed(p, xs[:, 1], 4))

@@ -478,8 +478,10 @@ end
 @inline Base.:*(x::Number, a::DeviceArray) = x .* a
 @inline Base.:/(a::DeviceArray, x::Number) = a ./ x
 @inline Base.:\(x::Number, a::DeviceArray) = x .\ a
-# In the order of the entries. Without `init`, a sum or product starts at its
-# neutral element, and any other operation at the first entry.
+const _Adding = Union{typeof(+),typeof(Base.add_sum)}
+const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
+# In the order of the entries. Without `init`, an operation starts at its neutral
+# element, and one that has none at the first entry.
 @inline Base.mapreduce(f, op, a::DeviceArray; init = nothing) = _reduce(f, op, a, init)
 # A view, a reshaped array or `x'` as well. Base's own method takes many entries by a
 # function that calls itself, and throws a text where there are none: no graphics card and
@@ -487,9 +489,12 @@ end
 # and products.
 @inline Base.mapreduce(f, op, a::Wrapped; dims = :, init = nothing) = _reduce_wrapped(f, op, a, dims, init isa Base._InitialValue ? nothing : init)
 @inline _reduce_wrapped(f, op, a, dims, init) = _arena(a) isa SingleArena ? _reduce_in_base(f, op, a, dims, init) : _reduce_in_slot(f, op, a, dims, init)
-@inline _reduce_wrapped(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a, ::Colon, init) = _reduce(f, op, _in_memory(op, a), init)
-@inline _reduce_in_slot(f, op, a, ::Colon, init) = _reduce(f, op, _in_memory(op, a), init)
-@inline _reduce_in_slot(f, op, a, axis::Int, init) = _over(f, op, _within(a), axis, init)
+@inline _reduce_wrapped(f, op::Union{_Adding,_Multiplying}, a, ::Colon, init) =
+    init === nothing && !_has_neutral(Base.promote_op(f, eltype(a))) ? _reduce_in_base(f, op, a, :, init) : _reduce(f, op, _in_memory(f, op, a), init)
+# Whether a type alone tells a zero and a one. That of an array does not tell its size.
+@inline _has_neutral(::Type{R}) where {R} = isconcretetype(R) && !(R <: Union{Array,DeviceArray,Wrapped})
+@inline _reduce_in_slot(f, op, a, ::Colon, init) = _reduce(f, op, _in_memory(f, op, a), init)
+@inline _reduce_in_slot(f, op, a, axes::Union{Int,Tuple{Int},Tuple{Int,Int}}, init::Union{Nothing,Number}) = _over(f, op, _within(a), axes, init)
 @inline _reduce_in_slot(f, op, a, axes, init) = _reduce_in_base(f, op, a, axes, init)
 # What Base's `mapreduce` for arrays calls, without keywords, which would allocate here.
 @inline _reduce_in_base(f, op, a, dims, init) = Base._mapreduce_dim(f, op, init, a, dims)
@@ -503,19 +508,23 @@ for (name, op, each) in ((:sum, :(Base.add_sum), :f), (:prod, :(Base.mul_prod), 
     @eval @inline Base.$name(a::Wrapped; dims = :, init = nothing) = $name(identity, a; dims, init)
 end
 # The array with the same entries as they stand in memory, where their order is the same or
-# makes no difference.
-@inline _in_memory(op, a) = a
-@inline _in_memory(op, a::Base.ReshapedArray) = parent(a)
-@inline _in_memory(::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod),typeof(max),typeof(min)}, a::_Flipped{<:Real}) = parent(a)
+# makes no difference. For a product it can make one, if `f` gives matrices.
+@inline _in_memory(f, op, a) = a
+@inline _in_memory(f, op, a::Base.ReshapedArray) = parent(a)
+@inline _in_memory(f, ::Union{_Adding,typeof(max),typeof(min)}, a::_Flipped{<:Real}) = parent(a)
+@inline _in_memory(::typeof(identity), ::_Multiplying, a::_Flipped{<:Real}) = parent(a)
 @inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
-@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a::Union{DeviceArray,Wrapped}, ::Nothing) =
-    _fold(f, op, a, _neutral(op, Base.promote_op(f, eltype(a))), 1)
 @inline function _reduce(f, op, a::Union{DeviceArray,Wrapped}, ::Nothing)
-    length(a) == 0 && fail!(_arena(a), EMPTY)
+    start = _start(op, Base.promote_op(f, eltype(a)))
+    start === nothing || return _fold(f, op, a, start, 1)
+    length(a) == 0 && _needs_entry(f, op) && fail!(_arena(a), EMPTY)
     _fold(f, op, a, f(_first(a)), 2)
 end
-@inline _first(a::DeviceArray) = a[1]
+@inline _first(a::DeviceArray) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[1]
 @inline _first(a::Wrapped) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[first(eachindex(a))]
+# As in Julia, the largest absolute value of no entries is zero.
+@inline _needs_entry(f, op) = true
+@inline _needs_entry(::Union{typeof(abs),typeof(abs2)}, ::typeof(max)) = false
 # The sum of one item's entries in any order, as `sum` of an `Array` takes it.
 @inline function _fold(f, op::Union{typeof(+),typeof(Base.add_sum)}, a::SingleArray, total, from)
     @simd for i in from:length(a)
@@ -544,8 +553,13 @@ end
     end
     total
 end
-@inline _neutral(op::Union{typeof(+),typeof(Base.add_sum)}, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
-@inline _neutral(op::Union{typeof(*),typeof(Base.mul_prod)}, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
+@inline _neutral(op::_Adding, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
+@inline _neutral(op::_Multiplying, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
+# Where a reduction of values of type `R` starts, `nothing` for the first entry.
+@inline _start(op, ::Type) = nothing
+@inline _start(op::Union{_Adding,_Multiplying}, ::Type{R}) where {R} = _neutral(op, R)
+@inline _start(::typeof(|), ::Type{Bool}) = false
+@inline _start(::typeof(&), ::Type{Bool}) = true
 include("along.jl")
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
 @inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)

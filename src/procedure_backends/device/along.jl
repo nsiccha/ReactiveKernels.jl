@@ -43,11 +43,12 @@ end
 end
 
 @inline _over(f, op, a, ::Colon, init) = mapreduce(f, op, a; init)
-@inline _over(f, op, a, axis::Int, ::Nothing) = _along(f, op, a, axis, nothing)
-@inline _over(f, op::Union{typeof(Base.add_sum),typeof(Base.mul_prod)}, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} =
-    _along(f, op, a, axis, _neutral(op, Base.promote_op(f, T)))
+@inline _over(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} = _along(f, op, a, axis, _start(op, Base.promote_op(f, T)))
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, init::Number) where {T} =
     _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Base.promote_op(f, T)), init))
+# Along two axes, one after the other in the order of the entries. `init` counts once.
+@inline _over(f, op, a, axes::Tuple{Int}, init) = _over(f, op, a, axes[1], init)
+@inline _over(f, op, a, axes::Tuple{Int,Int}, init) = _over(identity, op, _over(f, op, a, min(axes...), nothing), max(axes...), init)
 for (name, op) in ((:sum, :(Base.add_sum)), (:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
     @eval @inline Base.$name(a::DeviceArray; dims = :, init = nothing) = _over(identity, $op, a, dims, init)
     @eval @inline Base.$name(f, a::DeviceArray; dims = :, init = nothing) = _over(f, $op, a, dims, init)

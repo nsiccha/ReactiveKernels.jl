@@ -35,8 +35,9 @@ are recorded in the git history only.
   the same statement as the loop. So does a density whose gradient is taken.
 - `sum`, `prod`, `maximum`, `minimum`, `extrema` and `mapreduce` of a view, a reshaped array
   or `x'` compile for a graphics card, also when only a run tells how long the view is. The
-  largest entry of an empty view ends its item and no other one. On a processor such a sum
-  takes less time than before, a seventh of it for a large view with gaps.
+  largest entry of an empty view ends its item and no other one. A reduction can also go
+  along two axes at once, `sum(x; dims = (1, 2))`. On a processor the sum of a view
+  takes less time than before, for a large view with gaps about a fifth of it.
 - `launch!` on a processor, without a backend, runs a method about as fast as
   `prepare_nonallocating` does for each item. It was several times slower. A method that
   keeps values from launch to launch (`keep`) runs as before.
