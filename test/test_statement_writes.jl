@@ -7,9 +7,6 @@ const RK = ReactiveKernels
 const V = Vector{Float64}
 
 raise!(a, by) = (a[1] += by; sum(a))
-@kernel raised_input(a::V, by::Float64) = begin
-    total = begin a[1] += by; sum(a) end
-end
 
 refusal(definition) = try
     Core.eval(@__MODULE__, definition)
@@ -63,9 +60,21 @@ end
             y[i] = begin buf[1] = x[i]; sum(buf) end
         end
     end)),
-    ("an input that is read elsewhere", :x, "an input that another statement reads", :(@kernel k(x::V) = begin
+    ("an input", :x, "an input of the kernel", :(@kernel k(x::V) = begin
         z = begin x .+= 1; sum(x) end
-        y = x .+ z
+    end)),
+    ("an input's entry", :rows, "an input of the kernel", :(@kernel k(rows::Vector{V}) = begin
+        z = begin rows[1][1] = 0.0; sum(rows[1]) end
+    end)),
+    ("an input in a later pass of a loop", :x, "an input of the kernel", :(@kernel k(x::V) = begin
+        z = begin
+            y = zeros(length(x))
+            for _ in 1:2
+                y[1] = 1.0
+                y = x
+            end
+            sum(y)
+        end
     end)),
     ("in a branch", :buf, "another statement makes", :(@kernel k(w::V) = begin
         buf = copy(w)
@@ -77,15 +86,10 @@ end
         end
         y = s + sum(buf)
     end)),
-    ("by a child kernel", :buf, "another statement makes", :(@kernel k(w::V) = begin
-        buf = copy(w)
-        s = raised_input(buf, 1.0)
-        y = s + sum(buf)
-    end)),
     ("in a method", :buf, "endpoint `at` receives", :(@kernel k(w::V) = begin
         buf = copy(w)
         at(x::Float64) = begin
-            s = begin buf[1] = x; sum(buf) end
+            s = begin buf .+= x; sum(buf) end
             return s
         end
     end)),
@@ -171,17 +175,6 @@ end
 @testset "an array of the statement's own is new in each step and cell" begin
     @test prepare(own_step; want = :ys)([1.0, 3.0], [1.0, 2.0]) == [4.0, 10.0]
     @test prepare(own_cell; want = :ys)([1.0, 3.0, 5.0], [1.0, 2.0]) == [0.0, 10.0, 14.0]
-end
-
-@testset "an input that no other statement reads" begin
-    @test prepare(raised_input)([1.0, 2.0], 1.0) == 4.0
-    # The kernel around it may make the array, or read it.
-    made = @kernel begin
-        w::V
-        a::V = copy(w)
-    end
-    @test_throws "makes or reads" merge(made, raised_input)
-    @test merge((@kernel begin w::V; b = sum(w) end), raised_input) isa RK.KernelSpec
 end
 
 @testset "a declared effect stays the author's" begin

@@ -198,7 +198,7 @@ end
 end
 @kernel kv_input_added(x::Vector{Float64}, y::Vector{Float64}) = begin
     out = stack([begin
-        axpy!(1.0, x, y)
+        kv_add(x, y)
         y
     end for j in 1:2])
 end

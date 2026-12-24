@@ -1,7 +1,8 @@
 # A kernel's graph is pure: its statements pass values on, and the lowerings
 # compute a value where and as often as they need it. What several cells or steps
 # share is computed once, bound data at preparation, and `log.(exp.(w))` as `w`.
-# So a statement writes only into arrays it makes itself. In
+# So a statement writes only into arrays it makes itself, and a call of a kernel
+# never changes its inputs. In
 #
 #     buf = copy(w)
 #     s = begin buf[1] += 1.0; sum(buf) end
@@ -12,72 +13,30 @@
 # A write is an assignment to an entry or a field, a dotted assignment, or a call
 # `f!(a, …)`, which by Julia's convention writes into `a`. A function that writes
 # into an argument without saying so in its name is not found, and neither is an
-# array that is reached through a function this file does not know. An input that
-# only one statement of the kernel reads is the caller's to give, and may be
-# written into there.
+# array that is reached through a function this file does not know.
 
-# Refuse a write of `statement` into one of `values`, unless `holder(name)`, which
-# says whose array it is, is `nothing`.
+# Refuse a write of `statement` into one of `values`; `holder(name)` says whose
+# array it is.
 function _check_statement_writes(statement, mod, values, holder)
     assignment, options = _kernel_recipe(statement)
     get(options, :effectful, false) === true && return nothing
     body = Meta.isexpr(assignment, :(=), 2) && _kernel_binds_names(assignment.args[1]) ?
         assignment.args[2] : assignment
     for name in _written_values(body, mod, values)
-        whose = holder(name)
-        whose === nothing || _refuse_write(string("`", _kernel_shown_statement(assignment), "`"), name, whose)
+        throw(ArgumentError(string(
+            "@kernel: `", _kernel_shown_statement(assignment), "` writes into `", name, "`, ", holder(name),
+            ". The statements of a kernel are pure: a value is computed once and shared, so what reads `",
+            name, "` could find it as it was before the write or after it. Make the array and write into it ",
+            "in one statement, for example `y = begin a = copy(", name, "); a[1] = 0.0; sum(a) end`.")))
     end
     nothing
 end
-_refuse_write(writer, name, whose) = throw(ArgumentError(string(
-    "@kernel: ", writer, " writes into `", name, "`, ", whose, ". The statements of a kernel are pure: ",
-    "a value is computed once and shared, so what reads `", name, "` could find it as it was before the ",
-    "write or after it. Make the array and write into it in one statement, for example ",
-    "`y = begin a = copy(", name, "); a[1] = 0.0; sum(a) end`.")))
 
-# The statements of a kernel's own body. Gives whether one writes into an input
-# that no other reads.
+# The statements of a kernel's own body.
 function _check_kernel_writes(statements, mod, inputs, names)
-    writes_input = Ref(false)
     for statement in statements
-        _kernel_is_line(statement) && continue
-        _check_statement_writes(statement, mod, names, function (name)
-            name in inputs || return "which another statement makes"
-            read = any(s -> s !== statement && !_kernel_is_line(s) &&
-                            !isempty(_kernel_free_ports(s, Set{Symbol}((name,)))), statements)
-            read && return "an input that another statement reads"
-            writes_input[] = true
-            nothing
-        end)
-    end
-    writes_input[]
-end
-
-# The inputs of a finished kernel that a statement of it writes into.
-function _written_inputs(r::Recipe)
-    r.op isa _KernelSourceOp && _spells_write(r.source) || return Int[]
-    names = _recipe_source_names(r)
-    written = _written_values(r.source, _kernel_endpoint_source_module(r.op), Set{Symbol}(names))
-    Int[i for (i, name) in enumerate(names) if name in written]
-end
-_spells_write(ex) = ex isa Expr && (_kernel_is_assign_head(ex.head) && ex.args[1] isa Expr ||
-    ex.head === :.= || ex.head === :macrocall || ex.head in (:call, :.) && _is_writing_name(ex.args[1]) ||
-    any(_spells_write, ex.args))
-function _written_inputs(spec::KernelSpec)
-    graph = getfield(spec, :graph)
-    ids = Set{ValueId}(canon_id(graph, r.inputs[i].id) for r in graph.recipes for i in _written_inputs(r))
-    isempty(ids) ? Int[] : Int[i for (i, name) in enumerate(getfield(spec, :have_names))
-                               if canon_id(graph, getfield(spec, :ports)[name].id) in ids]
-end
-# Joined kernels: what one of them writes into, the other may make or read.
-function _check_graph_writes(graph::Graph)
-    for r in graph.recipes, i in _written_inputs(r)
-        id = canon_id(graph, r.inputs[i].id)
-        any(graph.recipes) do other
-            other !== r && any(v -> canon_id(graph, v.id) == id, (other.inputs..., other.outputs...))
-        end || continue
-        _refuse_write(string("the statement of `", first(r.outputs).name, "`"), r.inputs[i].name,
-                      "which another statement makes or reads")
+        _kernel_is_line(statement) || _check_statement_writes(statement, mod, names, name ->
+            name in inputs ? "an input of the kernel" : "which another statement makes")
     end
 end
 
@@ -158,8 +117,13 @@ function _follow_writes!(found, ex, mod, values, scope::_WriteScope)
             Meta.isexpr(r, :(=), 2) || (follow(r, inner); continue)
             _loop_variable!(r.args[1], follow(r.args[2], inner), inner)
         end
+        before = copy(inner.arrays)
         head === :while && follow(args[1], inner)
         follow(head === :generator ? args[1] : args[2], inner)
+        # A later pass finds what this one left under a name.
+        if head !== :generator && any(((name, arrays),) -> !(arrays ⊆ get(before, name, Symbol[])), inner.arrays)
+            follow(args[2], inner)
+        end
         head === :generator || _join_scopes!(scope, inner)
         return Symbol[]
     elseif head === :let
@@ -206,6 +170,17 @@ function _follow_writes!(found, ex, mod, values, scope::_WriteScope)
     foreach(follow, args)
     Symbol[]
 end
+# An assignment-like head: `=` or an augmented `op=` (`+=`, `-=`, `.=`, …), but
+# NOT a comparison that merely ends in `=` (`==`, `<=`, `===`, `.==`, …).
+function _kernel_is_assign_head(h)
+    h isa Symbol || return false
+    s = String(h)
+    endswith(s, "=") || return false
+    h in (:(==), :(!=), :(<=), :(>=), :(===), :(!==),
+          :(.==), :(.!=), :(.<=), :(.>=)) && return false
+    true
+end
+
 const _TRANSPARENT_MACROS = Symbol.(("@view", "@views", "@inbounds", "@fastmath", "@inline", "@noinline"))
 _is_function_head(target) = Meta.isexpr(target, (:call, :where)) ||
     Meta.isexpr(target, :(::)) && _is_function_head(target.args[1])
@@ -265,12 +240,7 @@ function _follow_call!(found, call, before::Int, mod, values, scope)
     isempty(arrays) && return Symbol[]
     haskey(scope.arrays, call.args[1]) && return Symbol[]
     f = _written_callee(mod, call.args[1])
-    if f isa KernelSpec
-        for position in _written_inputs(f)
-            checkbounds(Bool, arrays, position) && append!(found, arrays[position])
-        end
-        return Symbol[]
-    elseif _is_writing_name(call.args[1])
+    if _is_writing_name(call.args[1])
         position = _written_argument(f, length(arrays) + before) - before
         checkbounds(Bool, arrays, position) || return Symbol[]
         append!(found, arrays[position])

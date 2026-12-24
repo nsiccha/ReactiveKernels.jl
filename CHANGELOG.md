@@ -24,12 +24,12 @@ are recorded in the git history only.
 
 ## 0.2.298
 
-- **Breaking:** `@kernel` refuses a statement that writes into an array which
-  another statement makes, or which comes from outside a scan step, a plate cell
-  or a kernel object's method. A scan step that writes into its carry is one of
-  them. So is a write into an input that another statement reads, and `merge`
-  refuses to join two kernels where one writes into what the other makes or
-  reads. Such a kernel could give a wrong number without a message. In a step
+- **Breaking:** `@kernel` refuses a statement that writes into an array it did
+  not make: another statement's, an input of the kernel, or one that comes from
+  outside a scan step, a plate cell or a kernel object's method. A scan step that
+  writes into its carry is one of them. A write into another statement's array
+  could give a wrong number without a message, and a write into an input changed
+  the caller's array in native Julia, while `cpp_source` refused it. In a step
   with `buf = copy(w)` and `s = begin buf[1] += item; sum(buf) end`, `buf` was
   made once for all steps, so the second step found the first one's change:
   `[4.0, 11.0]` where the loop gives `[4.0, 10.0]`. The message names the
@@ -37,6 +37,8 @@ are recorded in the git history only.
 
   **What to change:** make the array and write into it in one statement, for
   example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
+  [Core constraints](CONTRIBUTING.md) now states the rule and which package
+  generates code that writes.
 
   A write is found where it is spelled: `a[i] = v`, `a.x = v`, `a .= v`, and a
   call `f!(a, …)`. A function that writes into an argument without `!` in its

@@ -6302,12 +6302,11 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
-    writes_input = false
     if authored_order
         given = Set{Symbol}(first(f) for f in signature_inputs)
         _kernel_check_cell_bodies(block, mod, given)
-        writes_input = _check_kernel_writes(
-            block isa Expr && block.head === :block ? block.args : Any[block], mod, given, authored_names)
+        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block], mod,
+                             given, authored_names)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
@@ -6749,8 +6748,6 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         end
     end
     append!(body, postlude)
-    # A call or plate of the statement that writes into an input has a recipe of its own.
-    writes_input && push!(body, :($(GlobalRef(@__MODULE__, :_check_graph_writes))($graph_var)))
 
     quote
         let
@@ -8159,7 +8156,6 @@ Base.@nospecializeinfer function _kernel_merge(
     end
     _kernel_reindex_producers!(graph)
     _kernel_check_definitions(graph, specs, placed, replaced)
-    _check_graph_writes(graph)
 
     KernelSpec(graph, ports, order, copy(getfield(chosen, :have_names)),
                copy(getfield(chosen, :want_names)), getfield(chosen, :call_signature))

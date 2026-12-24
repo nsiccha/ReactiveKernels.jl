@@ -237,11 +237,12 @@ end
     y = x .+ z
 end
 # The same store is translated where only its own statement reads the array.
+@traceable function written_in_jax_second_own_input(x)
+    x .+= 1
+    sum(x)
+end
 @kernel jax_second_own_input(x::Vector{Float64}) = begin
-    y = begin
-        x .+= 1
-        sum(x)
-    end
+    y = written_in_jax_second_own_input(x)
 end
 
 @testset "jax_source: a store that cannot reach another name is refused" begin
@@ -809,42 +810,46 @@ end
     end
 end
 
+@traceable function written_in_jax_second_rebound_input(x)
+    x .+= 1
+    x = x ./ 2
+    sum(x)
+end
 @kernel jax_second_rebound_input(x::Vector{Float64}) = begin
-    z = begin
-        x .+= 1
-        x = x ./ 2
-        sum(x)
-    end
+    z = written_in_jax_second_rebound_input(x)
     y = x .+ z
+end
+@traceable function written_in_jax_second_perhaps_input(x)
+    w = zeros(3)
+    u = sum(x) > 0 ? x : w
+    u .+= 1.0
+    sum(u)
 end
 @kernel jax_second_perhaps_input(x::Vector{Float64}) = begin
-    z = begin
-        w = zeros(3)
-        u = sum(x) > 0 ? x : w
-        u .+= 1.0
-        sum(u)
-    end
+    z = written_in_jax_second_perhaps_input(x)
     y = x .+ z
+end
+@traceable function written_in_jax_second_perhaps_rebound(x)
+    if x[1] > 0
+        x = copy(x)
+    end
+    x .+= 1.0
+    sum(x)
 end
 @kernel jax_second_perhaps_rebound(x::Vector{Float64}) = begin
-    z = begin
-        if x[1] > 0
-            x = copy(x)
-        end
-        x .+= 1.0
-        sum(x)
-    end
+    z = written_in_jax_second_perhaps_rebound(x)
     y = x .+ z
 end
-@kernel jax_second_own_let(x::Vector{Float64}) = begin
-    z = begin
-        s = let x = copy(x)
-            x .-= 1.0
-            sum(x)
-        end
-        x .+= s
-        s
+@traceable function written_in_jax_second_own_let(x)
+    s = let x = copy(x)
+        x .-= 1.0
+        sum(x)
     end
+    x .+= s
+    s
+end
+@kernel jax_second_own_let(x::Vector{Float64}) = begin
+    z = written_in_jax_second_own_let(x)
     y = x .+ z
 end
 # Each arm and each pass writes an array it made.

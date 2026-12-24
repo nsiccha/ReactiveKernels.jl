@@ -33,9 +33,10 @@ explicit ownership contracts.
 A kernel computes a value once and shares it, and it runs a statement only where
 the output needs it. A statement that changed another statement's array would
 give a number that depends on that choice. From ReactiveKernels 0.2.298
-`@kernel` therefore refuses a statement that writes into an array which another
-statement makes, or which a scan step or a plate cell receives. Make the array
-and write into it in one statement:
+`@kernel` therefore refuses a statement that writes into an array it did not
+make: another statement's, an input of the kernel, or one that a scan step or a
+plate cell receives. A call never changes its inputs. Make the array and write
+into it in one statement:
 
 ```@example start
 @kernel raised(w) = begin

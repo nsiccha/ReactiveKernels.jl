@@ -1683,17 +1683,6 @@ end
 # only, so `@kernel` recognizes such a body in order to reject it. These
 # recognizers are exposed for a front end that compiles stateful methods.
 
-# An assignment-like head: `=` or an augmented `op=` (`+=`, `-=`, `.=`, …), but
-# NOT a comparison that merely ends in `=` (`==`, `<=`, `===`, `.==`, …).
-function _kernel_is_assign_head(h)
-    h isa Symbol || return false
-    s = String(h)
-    endswith(s, "=") || return false
-    h in (:(==), :(!=), :(<=), :(>=), :(===), :(!==),
-          :(.==), :(.!=), :(.<=), :(.>=)) && return false
-    true
-end
-
 # Root of a (possibly nested) `a.b.c` property chain: `a`.
 _kernel_dot_root(x) = (x isa Expr && x.head === :(.)) ? _kernel_dot_root(x.args[1]) : x
 
