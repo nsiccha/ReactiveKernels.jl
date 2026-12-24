@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.290
+
+- A WebGPU shader can read what another one computed, without a way through JavaScript.
+  `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
+  `keep` of any module on the same device takes it as an input, also as a shared one.
+  Its numbers stand in the order of a Julia array with the items as its last axis, and
+  the items of the two shaders need not match. It may be larger than one portion of the
+  first run. `curve.destroy()` gives its memory back. For 147 MB on an NVIDIA RTX 5060
+  Ti, two shaders took 183 ms in place of 396 ms.
+
 ## 0.2.289
 
 - `wgsl_source` and the device form take lists of vectors of different lengths,

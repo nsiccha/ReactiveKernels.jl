@@ -63,6 +63,32 @@ print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-sl
 
 Several calls of `run` at once are safe: they take turns.
 
+### One shader after another
+
+A second shader can read what the first one computed, without a way through JavaScript. This helps when the numbers are many, because moving them can take longer than computing them. Its items may be others than those of the first. Here the first shader has one item per subject, as above, and the second one per time:
+
+```@example webgpu
+using Statistics
+
+@kernel percentiles(curves::Matrix{Float64}, k::Int) = begin
+    band = quantile(curves[k, :], [0.05, 0.5, 0.95])
+end
+
+source = wgsl_source(percentiles, rand(length(times), 1000), 1; shared = (:curves,))
+write(joinpath(mktempdir(), "bands.mjs"), string(source))
+print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-bands.mjs"), String))
+```
+
+For 100,000 curves of 367 numbers, 147 MB, and three percentiles at every time of 1,000 draws, the two shaders took 183 ms this way on an NVIDIA RTX 5060 Ti, and 396 ms through JavaScript. The numbers were the same. Handing them over took 4 ms of it, and most of the rest was the second shader's computation.
+
+- **`leave`** names the results that stay on the device. `run` returns each of them as an object in place of a typed array. Give it to `run` or `keep` of any module that was prepared on the same device, like an array. The other results are read back as usual, or only those in `results`.
+- **The order** is that of a Julia array with the items as its last axis. `curve` has 49 numbers per subject, so it is a matrix of 49 rows with a column per subject. If the items go through the subjects of one draw, then through those of the next, the second kernel can also read an array of three axes, `(times, subjects, draws)`. Give that size in `sizes`, and those of the results if it is not the size in the example.
+- **Shared or not:** each item may read all of it, as here with `shared = (:curves,)`. Without `shared`, each item gets its own part, as from an array.
+- **Failures:** an item that failed left zeros, so look at the `failures` of the first run before you use the second.
+- **Memory:** what a run leaves is yours. It stays the same when the first shader runs again or is released, and `curve.destroy()` gives its memory back. Do that after the last run that reads it: a run that finds it destroyed throws an error. A run that is stopped or fails leaves nothing. The second runner makes a copy on the device, so the numbers need their memory twice until `curve.destroy()`.
+- **Large results:** the first run still goes in portions, and what it leaves is whole. Without `requiredLimits` a device allows 256 MB (2^28 bytes) in one buffer, and a shader can read 128 MB (2^27 bytes) of it, or 33 million numbers. Ask for `maxBufferSize` to leave more, and for `maxStorageBufferBindingSize` as well to read more in the second shader. `adapter.limits` has the most that a device can give. Where that is not enough, `run` throws an error that names the limit: run fewer items at a time.
+- **A lost device** takes what was left with it. Run the first shader again on the new device.
+
 [Populations, lists and records](webgpu-populations.md) shows items that draw random numbers for a whole population, inputs of different lengths, and arrays of records.
 
 ## Numbers have 32 bits

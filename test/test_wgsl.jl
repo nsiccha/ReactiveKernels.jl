@@ -474,6 +474,138 @@ end
     end
 end
 
+# A shader reads what another one left on the device. The first has an item for each
+# subject of each draw, the second one for each time of each draw.
+@kernel wgsl_subject(ka::Float64, ke::Float64, times::Vector{Float64}) = begin
+    y = exp.(-ke .* times) .- exp.(-ka .* times)
+    high = [v > 0.5 ? 1 : 0 for v in y]
+    top = maximum(y)
+end
+@kernel wgsl_across(y::Array{Float64,3}, high::Array{Int,3}, time::Int, draw::Int) = begin
+    band = quantile(y[time, :, draw], [0.1, 0.5, 0.9])
+    many = sum(high[time, :, draw])
+end
+@kernel wgsl_own_sum(y::Vector{Float64}) = begin
+    total = sum(y)
+end
+@testset "wgsl_source: a shader reads the results of another one" begin
+    times, subjects, draws = collect(range(0.0, 48.0; length = 19)), 30, 25
+    items = subjects * draws
+    ka, ke = [0.5 + 0.013 * mod(7k, 101) for k in 1:items], [0.02 + 0.0011 * mod(11k, 97) for k in 1:items]
+    first_shader = wgsl_source(wgsl_subject, 1.0, 0.1, times; want = (:y, :high, :top), shared = (:times,))
+    across = wgsl_source(wgsl_across, zeros(19, subjects, draws), zeros(Int, 19, subjects, draws), 1, 1; want = (:band, :many), shared = (:y, :high))
+    own = wgsl_source(wgsl_own_sum, zeros(19))
+    if rk_wgsl_available(first_shader)
+        answer = rk_wgsl_script(first_shader, """
+            const { prepare: prepareAcross } = await import("./across.mjs"), { prepare: prepareOwn } = await import("./own.mjs"), { prepare: preparePairs } = await import("./pairs.mjs");
+            const lines = [], say = (what, x) => lines.push(what + " = " + x), error = (f) => (async () => f())().then(() => "none", (e) => e.name + ": " + e.message);
+            const alike = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+            // The buffers of results that stay, and which of them have been given back.
+            const made = [], bound = (o, f) => typeof o[f] === "function" ? o[f].bind(o) : o[f];
+            const watched = (limits = device.limits) => new Proxy(device, { get: (d, f) => f === "limits" ? limits : f !== "createBuffer" ? bound(d, f) : (b) => {
+              const buffer = d.createBuffer(b), one = { free: false };
+              if (b.usage === (GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST)) made.push(one);
+              buffer.destroy = () => { one.free = true; GPUBuffer.prototype.destroy.call(buffer); };
+              return buffer;
+            } });
+            const numbers = async ({ buffer, type, length }) => {
+              const to = device.createBuffer({ size: 4 * length, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }), encoder = device.createCommandEncoder();
+              encoder.copyBufferToBuffer(buffer, 0, to, 0, 4 * length);
+              device.queue.submit([encoder.finish()]);
+              await to.mapAsync(GPUMapMode.READ);
+              return new (type === "f32" ? Float32Array : Int32Array)(to.getMappedRange());
+            };
+            const items = $items, inputs = { ka: $(rk_wgsl_literal(ka)), ke: $(rk_wgsl_literal(ke)), times: $(rk_wgsl_literal(times)) };
+            const first = await prepare(device), want = await first.run({ items, inputs }), leave = ["y", "high"];
+            const other = { ...inputs, ka: inputs.ke, ke: inputs.ka }, wantOther = await first.run({ items, inputs: other });
+
+            // Portions of 512 items and of 64.
+            const left = await first.run({ items, inputs, leave, milliseconds: 0 });
+            say("names", Object.keys(left));
+            say("left", alike(await numbers(left.y), want.y) && alike(await numbers(left.high), want.high) && alike(left.top, want.top));
+            say("only what stays", Object.keys(await first.run({ items, inputs, results: [], leave: ["y"] })));
+
+            const second = await prepareAcross(device), of = $(19 * draws), size = [19, $subjects, $draws];
+            const many = { items: of, sizes: { y: size, high: size } }, count = (f) => Array.from({ length: of }, (_, k) => f(k));
+            const where = { time: count((k) => k % 19 + 1), draw: count((k) => Math.floor(k / 19) + 1) };
+            second.keep(where);
+            const by = ({ y, high }) => second.run({ ...many, inputs: { y, high } });
+            const across = await by(want), acrossOther = await by(wantOther);
+            const as = (a, b) => ["failures", "band", "many"].every((k) => alike(a[k], b[k]));
+            const got = await by(left);
+            say("failures", got.failures.some((x) => x !== 0));
+            say("band", got.band.join(" "));
+            say("many", got.many.join(" "));
+            say("as from arrays", as(got, across));
+
+            // What a run left stays as it is, whatever comes after it.
+            second.keep({ y: left.y, high: left.high });
+            const next = await first.run({ items, inputs: other, leave });
+            say("after another run", as(await second.run(many), across) && alike(await numbers(left.y), want.y));
+            await first.release();
+            await second.release();
+            say("after release", as(await second.run(many), across));
+            say("the next one", as(await by(next), acrossOther) && as(await second.run(many), across));
+            second.keep({ y: next.y, high: next.high });
+            say("kept instead", as(await second.run(many), acrossOther));
+
+            // Each item its own numbers, with fewer of them in a buffer than there are.
+            const small = watched({ maxStorageBufferBindingSize: 4096, maxBufferSize: 2 ** 20 }), parts = await prepare(small);
+            const y = (await parts.run({ items, inputs, leave: ["y"] })).y, sums = await prepareOwn(small);
+            const total = (await sums.run({ items, inputs: { y: want.y } })).total;
+            say("in parts", alike(await numbers(y), want.y) && alike((await sums.run({ items, inputs: { y } })).total, total));
+            sums.keep({ y });
+            say("in parts and kept", alike((await sums.run({ items })).total, total) && alike((await sums.run({ items })).total, total));
+            // Pairs: the second numbers of what stood there before are gone.
+            const pairs = await preparePairs(small), exact = Float64Array.from(want.y, (x) => x + 1e-8);
+            const plain = (await pairs.run({ items, inputs: { y: want.y } })).total;
+            say("pairs differ", !alike((await pairs.run({ items, inputs: { y: exact } })).total, plain));
+            say("pairs", alike((await pairs.run({ items, inputs: { y } })).total, plain));
+
+            const none = await first.run({ items: 0, inputs: { ...inputs, ka: [], ke: [] }, leave: ["y"] });
+            say("no items", [none.y.length, (await sums.run({ items: 0, inputs: { y: { ...none.y, device: small } } })).total.length]);
+            const before = made.length, stop = new AbortController(), stopped = error(() => parts.run({ items, inputs, leave: ["y"], signal: stop.signal }));
+            stop.abort();
+            say("stopped", (await stopped).split(":")[0] + " " + made.slice(before).map((m) => m.free));
+
+            say("no such result", await error(() => first.run({ items, inputs, leave: ["z"] })));
+            say("another type", await error(() => by({ y: left.high, high: left.high })));
+            say("another device", await error(() => by({ y, high: next.high })));
+            say("too large to stay", await error(async () => (await prepare(watched({ maxStorageBufferBindingSize: 4096, maxBufferSize: 4096 }))).run({ items, inputs, leave })));
+            say("too large to read", await error(async () => (await prepareAcross(small)).run({ ...many, inputs: { ...where, y, high: want.high } })));
+            next.y.destroy();
+            next.y.destroy();
+            say("given back", await error(() => second.run(many)));
+            say("given back before", await error(() => by({ ...next, high: left.high })));
+            say("goes on", as(await by(left), across));
+            return lines.join("\\n");""";
+            files = ("across.mjs" => string(across), "own.mjs" => string(own), "pairs.mjs" => string(wgsl_source(wgsl_own_sum, zeros(19); pairs = true))))
+        got = Dict(String.(split(line, " = "; limit = 2)) for line in split(answer, '\n'))
+        kernel, reads = prepare(wgsl_subject; want = (:y, :high)), prepare(wgsl_across; want = (:band, :many))
+        natives = [kernel(ka[i], ke[i], times) for i in 1:items]
+        y, high = (reshape(reduce(vcat, getindex.(natives, k)), 19, subjects, draws) for k in 1:2)
+        native = [reads(y, high, t, d) for t in 1:19, d in 1:draws]
+        numbers(name) = parse.(Float64, split(got[name]))
+        @test maximum(abs, numbers("band") - reduce(vcat, vec(first.(native)))) < 1e-6
+        @test numbers("many") == vec(last.(native))
+        @test got["failures"] == "false"
+        for what in ("left", "as from arrays", "after another run", "after release", "the next one", "kept instead", "in parts", "in parts and kept",
+                     "pairs differ", "pairs", "goes on")
+            @test (what, got[what]) == (what, "true")
+        end
+        @test got["names"] == "failures,top,y,high"
+        @test got["only what stays"] == "failures,y"
+        @test got["no items"] == "0,0"
+        @test got["stopped"] == "AbortError true"
+        @test got["no such result"] == "Error: there is no result \"z\": there are \"y\", \"high\", \"top\""
+        @test got["another type"] == "Error: \"y\" has the type f32, and the result that a run left on the device has the type i32"
+        @test got["another device"] == "Error: \"y\" is a result on another device: both shaders need the same one"
+        @test startswith(got["too large to stay"], "Error: the result \"y\" of all items needs $(4 * 19 * items) bytes in one buffer, and a buffer of this device holds 4096")
+        @test startswith(got["too large to read"], "Error: what all items share, with the lists of vectors of all items, needs $(19 * items) entries in one buffer, and a buffer of this device holds 1024: request a device")
+        @test got["given back"] == got["given back before"] == "Error: \"y\" is a result whose memory \"destroy\" has given back"
+    end
+end
+
 # Lists of vectors of different lengths, for all items and one for each, also in a
 # record, and vectors that a kernel makes and joins.
 @kernel wgsl_ragged(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
@@ -870,6 +1002,9 @@ end
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))
     top = maximum(curve)
 end
+@kernel wgsl_percentiles(curves::Matrix{Float64}, k::Int) = begin
+    band = quantile(curves[k, :], [0.05, 0.5, 0.95])
+end
 @testset "wgsl_source: the page of the guide" begin
     times = collect(0.0:0.5:24.0)
     source = wgsl_source(wgsl_concentration, 1.0, 0.1, 10.0, times; want = (:curve, :top), shared = (:v, :times))
@@ -896,6 +1031,14 @@ end
             files = ("webgpu-slider.mjs" => slider, "concentration.mjs" => string(source)))
         tops = [native(1.0, 0.1, 10.0, times), native(2.0, 0.2, 10.0, times)]
         @test parse.(Float64, split(answer)) ≈ [tops; tops ./ 4] rtol = 1e-6
+        percentiles = wgsl_source(wgsl_percentiles, rand(length(times), 50), 1; shared = (:curves,))
+        answer = rk_wgsl_script(source, """
+            const { bands } = await import("./webgpu-bands.mjs"), ka = Array.from({ length: 40 }, (_, i) => 1 + i / 20);
+            return (await bands(ka, ka.map((k, i) => 0.1 + (7 * i % 40) / 200), $(rk_wgsl_literal(times)))).join(" ");""";
+            files = ("webgpu-bands.mjs" => read(joinpath(@__DIR__, "..", "docs", "src", "assets", "webgpu-bands.mjs"), String),
+                     "concentration.mjs" => string(source), "bands.mjs" => string(percentiles)))
+        curves = reduce(hcat, prepare(wgsl_concentration; want = :curve)(1 + i / 20, 0.1 + (7i % 40) / 200, 10.0, times) for i in 0:39)
+        @test parse.(Float64, split(answer)) ≈ reduce(vcat, quantile(curves[k, :], [0.05, 0.5, 0.95]) for k in eachindex(times)) rtol = 1e-6
     end
 end
 

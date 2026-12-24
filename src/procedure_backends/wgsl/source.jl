@@ -117,7 +117,10 @@ or result that is one, unless it is as in `inputs` here.
 `keep(inputs)` names inputs that stay on the device, so that later runs need not
 give them. With `results`, a run reads back only those named, with an `AbortSignal`
 as `signal` it can be stopped, and `milliseconds` is about how long the device
-computes without a pause. `release()` gives the device's memory back.
+computes without a pause. `leave` names results that stay on the device: the
+runner of another module on the same device takes them as inputs, in the order of a
+Julia array with the items as its last axis, and `destroy()` of each gives its memory
+back. `release()` gives back the device's memory that the runner holds.
 
 WGSL has numbers of 32 bits. `Float64` and `Int` are computed as those, with
 their rounding and their range. A whole number that leaves the range wraps, with
@@ -376,6 +379,10 @@ function taken({ key, type, single }, x, copied) {
     return Number(x);
   }
   if (typeof x !== "object") throw new Error(`"${key}" is one ${typeof x}, and an array of numbers is needed`);
+  if (onDevice(x)) {
+    if (x.type !== type) throw new Error(`"${key}" has the type ${type}, and the result that a run left on the device has the type ${x.type}`);
+    return { array: x };
+  }
   const now = { array: x instanceof ARRAYS[type] && !copied ? x : new ARRAYS[type](x) };
   if (halves("inputs_" + type) === 2) {
     now.lows = new Float32Array(now.array.length);
@@ -384,9 +391,18 @@ function taken({ key, type, single }, x, copied) {
   return now;
 }
 
+// A result that a run left on the device for others to read: `buffer` holds `length`
+// numbers. It belongs to who asked for it, and no later run changes it. It is a plain
+// object, because the module that takes it is another one than the module that made it.
+const onDevice = (x) => x !== null && "buffer" in x && !ArrayBuffer.isView(x);
+function leftOn(device, type, length) {
+  const buffer = device.createBuffer({ size: Math.max(16, 4 * length), usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  return { device, type, length, buffer, destroy() { this.buffer?.destroy(); this.buffer = undefined; } };
+}
+
 // What a run needs to know. One that `waits` for another takes copies of its arrays,
 // which the caller may change meanwhile.
-function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, results, signal, milliseconds = 50 }, waits) {
+function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, results, leave = [], signal, milliseconds = 50 }, waits) {
   if (!(Number.isInteger(items) && items >= 0)) throw new Error(`"items" is the number of items, not ${items}`);
   if (!(milliseconds >= 0)) throw new Error(`"milliseconds" is a time, not ${milliseconds}`);
   const given = {}, flat = flatLists(inputs);
@@ -417,18 +433,21 @@ function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, 
   if (full) throw new Error(`what all items share, with the lists of vectors of all items, needs ${shared[full]} entries in one buffer, and a buffer of this device holds ${room}: request a device with a larger maxStorageBufferBindingSize and maxBufferSize, or run fewer items at a time`);
   if (items > 0 && Math.min(held, atOnce) < 1)
     throw new Error("one item needs more than a buffer of this device holds: request a device with a larger maxStorageBufferBindingSize and maxBufferSize");
-  for (const name of results ?? [])
+  for (const name of [...results ?? [], ...leave])
     if (!RESULTS.some((p) => within(p.key, name))) throw new Error(`there is no result "${name}": there are ${RESULTS.map((p) => `"${p.key}"`).join(", ")}`);
-  const asked = RESULTS.filter((p) => !results || results.some((name) => within(p.key, name)));
+  const stay = RESULTS.filter((p) => leave.some((name) => within(p.key, name)));
+  const asked = RESULTS.filter((p) => !stay.includes(p) && (!results || results.some((name) => within(p.key, name))));
+  const large = stay.find((p) => 4 * length[p.id] * items > device.limits.maxBufferSize);
+  if (large) throw new Error(`the result "${large.key}" of all items needs ${4 * length[large.id] * items} bytes in one buffer, and a buffer of this device holds ${device.limits.maxBufferSize}: request a device with a larger maxBufferSize, or run fewer items at a time`);
   const stays = INPUTS.some((p) => !p.single && given[p.key] === kept[p.key]);
   // The runs that this one can take the size of its portions from: the time of an
   // item depends most on sizes, and on whole numbers for all items.
   const like = JSON.stringify([milliseconds, length, entries, INPUTS.filter((p) => p.single && p.type === "i32").map((p) => given[p.key])]);
-  return { items, given, size, length, entries, held, atOnce, asked, signal, milliseconds, stays, like };
+  return { items, given, size, length, entries, held, atOnce, asked, stay, signal, milliseconds, stays, like };
 }
 
 async function run(runner, work) {
-  const { items, length, held, atOnce, asked, signal, milliseconds, like } = work, { buffers } = runner;
+  const { items, length, held, atOnce, asked, stay, signal, milliseconds, like } = work, { buffers } = runner;
   go(runner, signal);
   const out = { failures: new Int32Array(items) };
   const results = asked.map((p) => [p, new ARRAYS[p.type](length[p.id] * items)]);
@@ -436,29 +455,33 @@ async function run(runner, work) {
   if (runner.pace.like !== like) runner.pace = { like, start: FIRST, once: 0 };
   const { pace } = runner, portions = [];
   Object.assign(pace, { wish: pace.start, last: undefined, other: undefined, since: 0 });
-  let reading;
+  let left = [], complete = false, reading;
+  const refused = Promise.all(faultsOf(runner.device, () => { left = stay.map((p) => [p, leftOn(runner.device, p.type, length[p.id] * items)]); }));
   try {
     // Two buffers to read from take turns, and the larger one comes first.
     for (let done = 0, turn = buffers["read results_f32 1"]?.size > buffers["read results_f32 0"]?.size ? 1 : 0, now; done < items; done += now, turn = 1 - turn) {
       const wish = Math.max(1, Math.floor(pace.wish / GROUP)) * GROUP;
       now = Math.min(wish, atOnce, items - done, held - done % held);
-      const start = performance.now(), { begun, computed, read } = portion(runner, work, done, now, turn, out.failures, results);
-      await check(runner, now, computed);
+      const start = performance.now(), { begun, computed, read } = portion(runner, work, done, now, turn, out.failures, results, left);
+      await check(runner, `keep the results of ${items} items`, refused);
+      await check(runner, `run ${now} items at once`, computed);
       // The time without that for new buffers, and at least a quarter of the whole.
       const end = performance.now(), took = Math.max(end - (await begun), (end - start) / 4, 0.5);
       learn(pace, now, took, milliseconds, now < wish);
       portions.push(pace.last);
       // The results of a portion are read while the next one runs.
-      await check(runner, now, reading);
+      await check(runner, `run ${now} items at once`, reading);
       reading = read;
       if (done + now < items) go(runner, signal);
     }
-    await check(runner, items, reading);
+    await check(runner, `run ${items} items`, reading);
+    complete = true;
   } finally {
+    if (!complete) for (const [, x] of left) x.destroy();
     if (portions.length > 0) begin(pace, portions, milliseconds);
     await reading;
   }
-  for (const [p, array] of results) place(out, p.key, array);
+  for (const [p, array] of [...results, ...left]) place(out, p.key, array);
   return out;
 }
 
@@ -535,20 +558,20 @@ function go({ lost }, signal) {
   signal?.throwIfAborted();
 }
 // Throws what the device found wrong, once it is known.
-async function check(runner, items, faults) {
+async function check(runner, what, faults) {
   const fault = (await faults)?.find((e) => e);
   if (!fault) return;
   release(runner);
   // A lost device ends what waits for it before it says that it is lost.
   await Promise.race([runner.device.lost, new Promise((ok) => setTimeout(ok, 200))]);
   go(runner);
-  throw new Error(`the device did not run ${items} items at once: ${fault.message || "it is out of memory"}`);
+  throw new Error(`the device did not ${what}: ${fault.message || "it is out of memory"}`);
 }
 
 // Starts the items `done`, …, `done + now - 1`. `begun` is the time when the device
 // has the inputs, `computed` and `read` are the faults up to when it has computed
 // the items, and up to when they are in the results.
-function portion(runner, work, done, now, turn, failures, results) {
+function portion(runner, work, done, now, turn, failures, results, left) {
   const { device, used } = runner, { items, given, length, entries, held, atOnce, stays } = work;
   // The inputs of a buffer full of items, and the results and storage of these.
   const from = done - done % held, count = Math.min(held, items - from), number = stays ? from / held : 0;
@@ -590,6 +613,8 @@ function portion(runner, work, done, now, turn, failures, results) {
     pass.dispatchWorkgroups(Math.min(groups, wide), Math.ceil(groups / wide));
     pass.end();
     for (const r of pieces) encoder.copyBufferToBuffer(made[r.name], 4 * at[r.id], copies[r.name], r.to, 4 * r.n * now);
+    // What stays has the items one after the other too, whatever the portions are.
+    for (const [p, { buffer: to }] of left) if (made[p.name]) encoder.copyBufferToBuffer(made[p.name], 4 * at[p.id], to, 4 * length[p.id] * done, 4 * length[p.id] * now);
     device.queue.submit([encoder.finish()]);
     computed = device.queue.onSubmittedWorkDone();
     mapped = names.map((name) => copies[name].mapAsync(GPUMapMode.READ, 0, read[name]));
@@ -645,12 +670,22 @@ function send({ device, buffers, held, kept }, { given, length }, from, count, a
   for (const p of INPUTS) {
     const name = `${p.name} ${number}`, n = length[p.id], x = given[p.key];
     if (p.single || !buffers[name]) continue;
-    const now = { x, at: at[p.id], from: p.shared ? 0 : n * from, n: p.shared ? n : n * count, low: x.lows && at["low inputs"] };
+    const now = { x, at: at[p.id], from: p.shared ? 0 : n * from, n: p.shared ? n : n * count, low: halves(p.name) === 2 && at["low inputs"] }, left = onDevice(x.array);
+    if (left && !x.array.buffer) throw new Error(`"${p.key}" is a result whose memory "destroy" has given back`);
+    if (left && x.array.device !== device) throw new Error(`"${p.key}" is a result on another device: both shaders need the same one`);
     const there = held[name], old = there[p.key];
     if (old && Object.keys(now).every((k) => old[k] === now[k])) continue;
     for (const [key, h] of Object.entries(there))
       if (key === p.key || h.at < now.at + now.n && now.at < h.at + h.n) delete there[key];
     if (kept[p.key] === x) there[p.key] = now;
+    if (left) {
+      const encoder = device.createCommandEncoder();
+      encoder.copyBufferToBuffer(x.array.buffer, 4 * now.from, buffers[name], 4 * now.at, 4 * now.n);
+      // Such a result has 32 bits, also where this shader computes with pairs.
+      if (now.low) encoder.clearBuffer(buffers[name], 4 * (now.at + now.low), 4 * now.n);
+      device.queue.submit([encoder.finish()]);
+      continue;
+    }
     device.queue.writeBuffer(buffers[name], 4 * now.at, x.array, now.from, now.n);
     if (x.lows) device.queue.writeBuffer(buffers[name], 4 * (now.at + now.low), x.lows, now.from, now.n);
   }
