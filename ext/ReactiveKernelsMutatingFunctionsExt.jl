@@ -1358,6 +1358,19 @@ end
     cache
 end
 
+# The same by one array of `CartesianIndex`es, one of them for each entry of the
+# result, such as the positions `argmin(A; dims)` gives.
+@inline function _gather!(cache::Array{T,N}, x::StridedArray{T,M},
+        idx::AbstractArray{CartesianIndex{M},N}) where {T,N,M}
+    axes(cache) == axes(idx) || return x[idx]
+    @inbounds for k in eachindex(idx)
+        I = idx[k]
+        checkbounds(Bool, x, I) || throw(BoundsError(x, (I,)))
+        cache[k] = x[I]
+    end
+    cache
+end
+
 # A gather by one index per axis of a strided array, at least two of them, each
 # a scalar, range, colon or integer vector (`x[pid, 1]`, `W[qid, :]`): nested
 # loops over the result's axes read `x` at the indexed entries into the cache,
@@ -1508,6 +1521,39 @@ end
     Base.mightalias(cache, A) && return op(A)
     _rk_rowreduce_inplace!(getfield(op, :f), g, cache, A)
     cache
+end
+
+# `any` and `all` over a mask, or over a broadcast read entry by entry. The
+# result is a `BitArray` where the mask is one, as in Base.
+@inline function MutatingFunctions.apply!!(cache::Union{Array{Bool},BitArray},
+        op::ReactiveKernels._RowReduceStep{<:ReactiveKernels._Truth}, A::AbstractArray{Bool})
+    axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) &&
+        !Base.mightalias(cache, A) || return op(A)
+    ReactiveKernels._fill_truth!(getfield(op, :f), cache, A, getfield(op, :dims))
+end
+@inline function MutatingFunctions.apply!!(cache::Array{Bool},
+        op::ReactiveKernels._RowReduceStep{<:ReactiveKernels._Truth}, A::StridedArray{Bool})
+    axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) &&
+        !Base.mightalias(cache, A) || return op(A)
+    ReactiveKernels._fill_truth!(getfield(op, :f), cache, A, getfield(op, :dims))
+end
+@inline function MutatingFunctions.apply!!(cache::Union{Array{Bool},BitArray},
+        op::ReactiveKernels._RowReduceStep{<:ReactiveKernels._Truth},
+        bc::Base.Broadcast.Broadcasted)
+    A = Base.Broadcast.instantiate(bc)
+    axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) &&
+        !_lazy_mightalias(cache, A.args) || return op(bc)
+    ReactiveKernels._fill_truth!(getfield(op, :f), cache,
+        Base.Broadcast.preprocess(nothing, A), getfield(op, :dims))
+end
+
+# The positions along a constant `dims` (`argmin`, `argmax`). An array without
+# entries has none, which Base reports or answers with an empty array.
+@inline function MutatingFunctions.apply!!(
+        cache::Array{K}, op::ReactiveKernels._RowPositionStep, A::StridedArray) where {K}
+    K === eltype(keys(A)) && !isempty(A) && !Base.mightalias(cache, A) &&
+        axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) || return op(A)
+    ReactiveKernels._fill_positions!(getfield(op, :f), cache, A, getfield(op, :dims))
 end
 
 # A fused sum can reuse its result only when no entry reads that storage.

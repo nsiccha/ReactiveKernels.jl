@@ -90,7 +90,7 @@ function _nested_group_read(p::Plan)
     read = Set{ValueId}(canon_id(p.graph, v.id) for v in p.want)
     for r in Iterators.reverse(p.recipes)
         any(v -> canon_id(p.graph, v.id) in read, r.outputs) &&
-            union!(read, (canon_id(p.graph, v.id) for v in r.inputs))
+            union!(read, _operand_ids(p.graph, r.inputs))
     end
     read
 end
@@ -349,7 +349,7 @@ function _nested_group_replan(p::Plan, r::Recipe, replacement::Recipe,
     for q in Iterators.reverse(recipes)
         if q.effectful || any(v -> canon_id(g, v.id) in read, q.outputs)
             pushfirst!(kept, q)
-            union!(read, (canon_id(g, v.id) for v in q.inputs))
+            union!(read, _operand_ids(g, q.inputs))
         end
     end
     template = Plan(g, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)

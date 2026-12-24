@@ -269,9 +269,10 @@ function _pr_expand_stable_helper(f, argexprs, ctx::_PRCtx)
         return nothing
     types = Any[_pr_operand_type(a, ctx) for a in argexprs]
     match = Base._which(Tuple{typeof(f),types...})
-    cis = Base.code_lowered(f, Tuple{types...})
+    # Base's `code_lowered` maps over methods it cannot type.
+    cis = _runtime_call(Base.code_lowered, f, Tuple{types...})::Vector
     length(cis) == 1 || return nothing
-    ci = only(cis)
+    ci = only(cis)::Core.CodeInfo
     block = Any[]
     slots = Dict{Int,Any}(1 => f)
     for (i, a) in enumerate(argexprs)
@@ -439,9 +440,9 @@ function _pr_resolve_heads(ex)
         else
             head
         end
-        return Expr(:call, newhead, map(_pr_resolve_heads, ex.args[2:end])...)
+        return Expr(:call, newhead, Any[_pr_resolve_heads(a) for a in @view ex.args[2:end]]...)
     elseif ex isa Expr
-        return Expr(ex.head, map(_pr_resolve_heads, ex.args)...)
+        return Expr(ex.head, Any[_pr_resolve_heads(a) for a in ex.args]...)
     end
     ex
 end
@@ -899,14 +900,14 @@ Base.@nospecializeinfer function _pr_expression_cut(ex, mod, args, flags, @nospe
     # Use Julia's lexical bindings: a let can shadow an argument, and a
     # free name belongs to the program's defining module.
     ex = _julia_hygiene(mod, ex)
-    params = ex.args[1].args
+    params = ex.args[1].args::Vector{Any}
     length(params) == length(known) + length(args) || return nothing
     all(p -> _pr_param_name(p) isa Symbol, params) || return nothing
     names = Symbol[_pr_param_name(p) for p in params]
     body = _pr_tail_value(ex.args[2])
     _inline_contains_return(body) && return nothing
     body = _pr_source_body(body, Dict{Symbol,Symbol}(n => n for n in names), Dict{Symbol,Any}(), mod)
-    values = Dict{Symbol,Any}(n => v for (n,(v,_)) in zip(names, known))
+    values = Dict{Symbol,Any}(n => v for (n,(v,_)) in _zip(names, known))
     inputs = names[length(known)+1:end][collect(flags)]
     seed = gensym(:seed)
     sweep = _pr_scalar_reverse(body, inputs, mod; seed, values, prefix = gensym(:source))
@@ -1447,6 +1448,7 @@ struct _PRTerm
     num::Float64
     inv::Vector{Any}
     var::Any                     # a symbol, or `nothing` for 1
+    _PRTerm(num, inv, var) = new(_field(Float64, num), _field(Vector{Any}, inv), var)
 end
 
 mutable struct _PRFactored
@@ -1464,6 +1466,14 @@ mutable struct _PRFactored
     counts::Dict{Any,Any}        # (value, coefficient key) => (value, term, unit contributions per cell)
     readof::Dict{Symbol,Symbol}  # a gathered read's value (or an alias of it) => the read
     deferred::Dict{Symbol,Vector{Any}}  # read => (shared value, num, inv, other factor) products
+    _PRFactored(st, cellvars, invariant, shared, active, linear, ncells, pre, post, coefs,
+                sums, counts, readof, deferred) =
+        new(_field(_PRProgramState, st), _field(Set{Symbol}, cellvars),
+            _field(Set{Symbol}, invariant), _field(Set{Symbol}, shared),
+            _field(Set{Symbol}, active), _field(Symbol, linear), _field(Symbol, ncells),
+            _field(Vector{Any}, pre), _field(Vector{Any}, post), _field(Dict{Any,Any}, coefs),
+            _field(Dict{Any,Symbol}, sums), _field(Dict{Any,Any}, counts),
+            _field(Dict{Symbol,Symbol}, readof), _field(Dict{Symbol,Vector{Any}}, deferred))
 end
 
 _pr_fresh!(fc::_PRFactored, base) = (fc.st.counter += 1; Symbol("_pr_", base, fc.st.counter))
@@ -1512,7 +1522,9 @@ function _pr_split_partial(fc::_PRFactored, p, toplevel::Bool)
     num[], inv, vars
 end
 
-_pr_coef_key(num, inv) = (num, sort!(map(string, inv)))
+# A key of a `Dict{Any}`: compared at run time (`_untyped`).
+_pr_coef_key(num, inv) = _untyped((num, _pr_sorted_strings(inv)))
+_pr_sorted_strings(inv) = sort!(String[string(x)::String for x in inv::Vector{Any}])
 
 # The coefficient `num · ∏ inv` as an atom, computed once above the loop.
 function _pr_coef!(fc::_PRFactored, num::Float64, inv::Vector{Any})
@@ -1550,7 +1562,7 @@ function _pr_normalize!(out, fc::_PRFactored, terms::Vector{_PRTerm})
     groups = Dict{Any,Vector{_PRTerm}}()
     order = Any[]
     for t in terms
-        k = sort!(map(string, t.inv))
+        k = _untyped(_pr_sorted_strings(t.inv))
         haskey(groups, k) || push!(order, k)
         push!(get!(groups, k, _PRTerm[]), t)
     end
@@ -2858,7 +2870,7 @@ function _pr_quotient_bounds!(q, stmts, st, external, invariant)
             _pr_is_read(s, st) && return (1, 0, 0)
             s.f === identity && length(s.args) == 1 && return bound(only(s.args))
             if s.f in (+, -) && length(s.args) in (1, 2)
-                parts = map(bound, s.args)
+                parts = NTuple{3,Int}[bound(a) for a in s.args]
                 return (maximum(p -> p[1], parts), maximum(p -> p[2], parts),
                         maximum(p -> p[3], parts) + 53)
             end
@@ -3085,15 +3097,14 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             c = s.cond
             if c isa Symbol && c in invariant && haskey(defs, c)
                 d = defs[c]
-                key = (d.fref, Tuple(_pr_outer_atom(a, aliases, cellvars) for a in d.args))
+                key = (d.fref, _tuple(_pr_outer_atom(a, aliases, cellvars) for a in d.args))
                 any(isnothing, key[2]) || push!(get!(conds, key, Symbol[]), c)
             end
             collect_conds(s.then_stmts); collect_conds(s.else_stmts)
         end
     end
     collect_conds(stmts)
-    keys_ = collect(keys(conds))
-    length(keys_) > _PR_MAX_UNSWITCH && (keys_ = Any[])
+    keys_ = length(conds) > _PR_MAX_UNSWITCH ? Any[] : collect(keys(conds))
     cond_syms = [gensym(:shared_condition) for _ in keys_]
     pre = Any[:($(cs) = $(Expr(:call, k[1], k[2]...))::Bool) for (cs, k) in zip(cond_syms, keys_)]
     function variant(assignment)
@@ -3285,10 +3296,12 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 reverse_v = reverse
                 eager = false
                 if st.scalar === nothing
-                    reverse_e, st.scalar = _pr_row_stores(reverse, linear)
+                    reverse_e, scalar = _pr_row_stores(reverse, linear)
+                    st.scalar = scalar::Union{Nothing,String,Bool}
                     reverse_e = Any[_pr_eager_branches(ex, st) for ex in reverse_e]
                     st.scalar === nothing &&
-                        (st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse_e...), st))
+                        (st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse_e...),
+                                                     st)::Union{Nothing,String,Bool})
                     eager = st.scalar === nothing
                     eager && (reverse_v = reverse_e)
                 end

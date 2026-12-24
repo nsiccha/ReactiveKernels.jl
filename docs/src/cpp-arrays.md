@@ -19,6 +19,8 @@ unchanged. Every index is checked before anything is read: an integer index
 must lie in its axis even when the kept axis is empty, and an empty range may
 lie anywhere, so `v[5:4]` is empty and `v[0:1]` is a `BoundsError` (status 3).
 
+[Arrays with three axes](cpp-cubes.md) follow these rules.
+
 Trailing axes have extent one, as in Julia: `v[:, j]` copies the vector when
 `j == 1`, and `v[i, j]` reads its `i`th element. A later scalar index other
 than one is a bounds error, including when a kept axis is empty. `begin` and
@@ -30,7 +32,7 @@ gives a fresh array of the sequence's shape; two iterators,
 `[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
 first iterator. The element type is the element expression's, or `T`, also
 for an empty comprehension. Each axis is a runtime loop over a vector, a
-matrix or a unit range. More than two iterators raise `CppEmissionError`.
+matrix or a unit range.
 
 A vector literal `[x, y]` gives a fresh vector of its elements, converted to
 their promoted type as Julia converts them. The typed literal `T[x, y]`
@@ -154,5 +156,5 @@ The replacement of an element containing arrays also raises `CppEmissionError`:
 retaining allocations that escape through arbitrary indexed writes is not
 implemented yet. The exception runtime rejects nested arrays because its `std::vector` elements
 would copy arrays and lose those aliases. Array-valued scan outputs,
-array-valued `sum`/`prod` results and arrays of rank greater than two remain
+array-valued `sum`/`prod` results and arrays of rank greater than three remain
 unsupported.

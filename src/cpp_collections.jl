@@ -4,20 +4,22 @@
 # `sortperm`, `unique`, `searchsortedlast`, `by`), and `Dict` and `Set`
 # (`cpp_tables.jl`).
 
-# `zip(a, b, …)` of vectors or unit ranges, known while translating. As a
-# value it is the vector of its tuples, which `collect` gives and a loop or a
-# comprehension runs over; Julia's `Zip` reads the same entries lazily. Each
-# part is held in a local where the call evaluates it (`_cpp_argument!`), so
-# reading it again evaluates nothing twice.
+# `zip(a, b, …)` of vectors, unit ranges or further zips, known while
+# translating. A loop reads each part at its position as the iteration starts
+# (`_cpp_zip_loop!`), as Julia's `Zip` does. As a value, or in a comprehension, it
+# is the vector of its tuples, which `collect` gives. Each part is held in a
+# local where the call evaluates it (`_cpp_argument!`), so reading it again
+# evaluates nothing twice.
 struct _CppZip
-    parts::Vector{_CppValue}
+    parts::Vector{Union{_CppValue,_CppZip}}
 end
 _cpp_zip_part(T) = T in _CPP_SCALAR_TYPES || T === String ||
     T <: Tuple && T isa DataType && !isempty(fieldtypes(T)) && all(_cpp_zip_part, fieldtypes(T))
 function _cpp_zip(ctx, args)
     isempty(args) && _cpp_error(ctx, "`zip()` of nothing is not translated")
-    parts = _CppValue[]
+    parts = Union{_CppValue,_CppZip}[]
     for a in args
+        a isa _CppZip && (push!(parts, a); continue)
         v = _cpp_value(ctx, a)
         (_cpp_is_vector(v) || v.T <: AbstractUnitRange) && _cpp_zip_part(eltype(v.T)) ||
             _cpp_error(ctx, "`zip` of a ", v.T, " is not translated yet; of vectors of numbers or tuples ",
@@ -26,32 +28,52 @@ function _cpp_zip(ctx, args)
     end
     _CppZip(parts)
 end
+_cpp_zip_eltype(v::_CppValue) = eltype(v.T)
+_cpp_zip_eltype(z::_CppZip) = Tuple{(_cpp_zip_eltype(p) for p in z.parts)...}
+# The shortest part ends a zip.
+_cpp_zip_lengths(v::_CppValue) = ["rk_cpp::length($(v.code))"]
+_cpp_zip_lengths(z::_CppZip) = reduce(vcat, (_cpp_zip_lengths(p) for p in z.parts))
+_cpp_zip_length(z) = "rk_cpp::min<int64_t>({$(join(_cpp_zip_lengths(z), ", "))})"
 _cpp_value(ctx, z::_CppZip) = _cpp_zip_vector(ctx, z)
 function _cpp_zip_vector(ctx, z::_CppZip)
-    E = Tuple{(eltype(p.T) for p in z.parts)...}
+    E = _cpp_zip_eltype(z)
     type = _cpp_array_element(ctx, E)
     child = _cpp_subcontext(ctx)
     n, out, i = _cpp_name!(ctx, :zip_length), _cpp_name!(ctx, :zipped), _cpp_name!(ctx, :zip_position)
-    lengths = join(("rk_cpp::length($(p.code))" for p in z.parts), ", ")
-    _cpp_line!(child, "const int64_t $n = rk_cpp::min<int64_t>({$lengths});")
+    entry(p::_CppValue) = "rk_cpp::at($(p.code), $i)"
+    entry(p::_CppZip) = _cpp_array_element(ctx, _cpp_zip_eltype(p)) * "(" * join(map(entry, p.parts), ", ") * ")"
+    _cpp_line!(child, "const int64_t $n = $(_cpp_zip_length(z));")
     _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
-    entries = join(("rk_cpp::at($(p.code), $i)" for p in z.parts), ", ")
-    _cpp_store!(child, out, i, "$type($entries)")
+    _cpp_store!(child, out, i, entry(z))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     code = _cpp_wrap(ctx, child.lines, Vector{E})
     push!(ctx.ownership.fresh, code)
     _CppValue(code, Vector{E}, true)
 end
-# `enumerate(x)` read as a value, outside a loop's own header
+# `for target in zip(a, b, …)`: a loop over the positions whose body first reads
+# each part there, so it sees what an earlier iteration wrote.
+function _cpp_zip_loop!(ctx, target, z, body)
+    n, slot = _cpp_name!(ctx, :zip_length), Symbol(:position, gensym())
+    _cpp_line!(ctx, "const int64_t $n = $(_cpp_zip_length(z));")
+    copied = _CppTakenView[]
+    entry(p::_CppValue) = Expr(:ref, _cpp_loop_array!(ctx, p, body, copied), slot)
+    entry(p::_CppZip) = Expr(:tuple, map(entry, p.parts)...)
+    _cpp_statement!(ctx, Expr(:for, Expr(:(=), slot, _CppValue("rk_cpp::range{1, $n}", UnitRange{Int64})),
+        Expr(:block, Expr(:local, Expr(:(=), target, entry(z))), body)))
+    _cpp_check_loop_copies(ctx, copied)
+end
+# `enumerate(x)` read as a value, or by a loop whose header is not two names
 # (`_cpp_enumeration`): the zip of its positions and entries.
 function _cpp_enumerate_value(ctx, x)
-    x = _cpp_value(ctx, x)
-    _cpp_is_vector(x) || x.T <: AbstractUnitRange || _cpp_error(ctx, "`enumerate` of a ", x.T,
-        " is not translated yet; of a vector or a unit range it is")
-    x = _cpp_held_part(ctx, x)
-    _CppZip([_CppValue("rk_cpp::range{1, rk_cpp::length($(x.code))}", UnitRange{Int64}), x])
+    if !(x isa _CppZip)
+        x = _cpp_value(ctx, x)
+        _cpp_is_vector(x) || x.T <: AbstractUnitRange || _cpp_error(ctx, "`enumerate` of a ", x.T,
+            " is not translated yet; of a vector or a unit range it is")
+        x = _cpp_held_part(ctx, x)
+    end
+    _CppZip([_CppValue("rk_cpp::range{1, $(_cpp_zip_length(x))}", UnitRange{Int64}), x])
 end
 _cpp_held_part(ctx, v) = _cpp_is_local_name(ctx, v.code) || v.literal !== nothing ? v : _cpp_argument!(ctx, v, false)
 
@@ -254,16 +276,16 @@ function _cpp_scope_locals(ex, outer)
     explicit, body = Symbol[], nothing
     if ex.head === :for
         specs = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
-        foreach(b -> Meta.isexpr(b, :(=), 2) && append!(explicit, _cpp_local_names(b.args[1])), specs)
+        _each(b -> Meta.isexpr(b, :(=), 2) && append!(explicit, _cpp_local_names(b.args[1])), specs)
         body = ex.args[2]
     elseif ex.head === :while
         body = ex.args[2]
     elseif ex.head === :let
         bindings = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
-        foreach(b -> append!(explicit, _cpp_local_names(b)), bindings)
+        _each(b -> append!(explicit, _cpp_local_names(b)), bindings)
         body = ex.args[2]
     elseif ex.head === :generator
-        foreach(x -> Meta.isexpr(x, :(=), 2) && append!(explicit, _cpp_local_names(x.args[1])), ex.args[2:end])
+        _each(x -> Meta.isexpr(x, :(=), 2) && append!(explicit, _cpp_local_names(x.args[1])), ex.args[2:end])
         body = ex.args[1]
     elseif (named = _cpp_named_function(ex)) !== nothing
         append!(explicit, _cpp_param_name.(named[2]))
@@ -280,8 +302,8 @@ end
 # The names a body declares `local` in its own scope.
 function _cpp_declared_locals!(names, ex)
     ex isa Expr && !(ex.head in _CPP_SCOPE_HEADS) || return names
-    ex.head === :local && foreach(d -> append!(names, _cpp_local_names(d)), ex.args)
-    foreach(x -> _cpp_declared_locals!(names, x), ex.args)
+    ex.head === :local && _each(d -> append!(names, _cpp_local_names(d)), ex.args)
+    _each(x -> _cpp_declared_locals!(names, x), ex.args)
     names
 end
 # The names `ex` assigns or binds anywhere, nested scopes included.
@@ -290,7 +312,7 @@ function _cpp_bound_names!(names, ex)
     union!(names, ex.head in (:for, :while, :let, :generator, :(->), :function) ||
         _cpp_named_function(ex) !== nothing ? _cpp_scope_locals(ex, Set{Symbol}()) : ())
     ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && union!(names, _cpp_local_names(ex.args[1]))
-    foreach(x -> _cpp_bound_names!(names, x), ex.args)
+    _each(x -> _cpp_bound_names!(names, x), ex.args)
     names
 end
 # Whether `ex` leaves its function by `return`, outside a nested function.
@@ -383,8 +405,8 @@ function _cpp_inline_call(ex, helpers, binders, statement, outer)
         length(f.params), " arguments is called with ", length(args))))
     # Each argument, evaluated where the call is, then each parameter.
     held = [Symbol("#", _cpp_param_name(p), "_argument#", k) for (k, p) in enumerate(f.params)]
-    bindings = Any[Expr(:(=), h, _cpp_inline_walk(a, helpers, binders, false, outer)) for (h, a) in zip(held, args)]
-    for (p, h) in zip(f.params, held)
+    bindings = Any[Expr(:(=), h, _cpp_inline_walk(a, helpers, binders, false, outer)) for (h, a) in _zip(held, args)]
+    for (p, h) in _zip(f.params, held)
         push!(bindings, p isa Symbol ? Expr(:(=), p, h) : Expr(:(=), p.args[1], Expr(:(::), h, p.args[2])))
     end
     made = [held; _cpp_param_name.(f.params)]

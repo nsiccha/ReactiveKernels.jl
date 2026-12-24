@@ -698,6 +698,92 @@ end
         @test viewed([1.0, 2.0, 3.0]) == -5.0
     end
 
+    @testset "the zero of an array fills a buffer of its own" begin
+        # On a line of its own and inside an expression.
+        steady(k, args...) = (k(args...); k(args...); @allocated k(args...))
+        alone = @kernel zero_alone(x) = z = zero(x)
+        inside = @kernel zero_inside(x) = z = zero(x) .+ x
+        for x in ([1.0, 2.0], [1.0 2.0; 3.0 4.0], [1, 2, 3], Float64[]), spec in (alone, inside)
+            k = prepare_nonallocating(spec, x)
+            @test k(x) == prepare(spec)(x) && typeof(k(x)) === typeof(x)
+            @test steady(k, x) == 0
+        end
+    end
+
+    @testset "the zero of Booleans keeps its type" begin
+        spec = @kernel zero_flags(x) = z = zero(x)
+        k = prepare_nonallocating(spec, [true, false])
+        for _ in 1:2
+            @test k([true, true]) == [false, false] && typeof(k([true, true])) === Vector{Bool}
+        end
+    end
+
+    @testset "an array of arrays keeps what a scan's step put in it" begin
+        # `held` is stored, and `z` lives on in it: neither may be refilled.
+        holding(z, held) = @eval @kernel $(gensym(:holding))(x::Vector{Float64}, n::Int) = begin
+            kept = scan(1:n; init = x) do state, t
+                z = $z
+                held = $held
+                next = 0.5 .* z
+                (next, held)
+            end
+        end
+        for z in (:(cumsum(state)), :(state .+ t)), held in (:(fill(z, 1)), :(copy(fill(z, 2))), :(reverse(fill(z, 2))))
+            spec, x = holding(z, held), [2.0, -1.0, 0.5]
+            k, expected = prepare_nonallocating(spec), prepare(spec)(x, 5)
+            @test k(x, 5) == expected && k(x, 5) == expected && allunique(first.(expected))
+        end
+        # So does the state itself, which the next two iterations would refill.
+        for held in (:(fill(state, 1)), :state, :([state, x]))
+            spec, x = @eval(@kernel $(gensym(:holding_state))(x::Vector{Float64}, n::Int) = begin
+                kept = scan(1:n; init = x) do state, t
+                    (0.5 .* state .+ t, $held)
+                end
+            end), [2.0, -1.0, 0.5]
+            k, expected = prepare_nonallocating(spec), prepare(spec)(x, 5)
+            @test k(x, 5) == expected && k(x, 5) == expected && allunique(expected)
+        end
+    end
+
+    @testset "a line of a scan's step that is one call refills its buffer" begin
+        steady(k::F, x, n) where {F} = (k(x, n); k(x, n); @allocated k(x, n))
+        # The result of `f(state)` is read in its own iteration, and becomes
+        # the next state in the second kernel, whose step needs two buffers.
+        within(f) = @eval @kernel $(gensym(:called_within))(x::Vector{Float64}, n::Int) = begin
+            first_entries = scan(1:n; init = x) do state, t
+                changed = $f(state)
+                next = 0.5 .* changed .+ t .+ state
+                (next, next[1])
+            end
+            total::Float64 = sum(first_entries)
+        end
+        carried(f) = @eval @kernel $(gensym(:called_carried))(x::Vector{Float64}, n::Int) = begin
+            first_entries = scan(1:n; init = x) do state, t
+                next = $f(state)
+                (next, next[1] + t)
+            end
+            total::Float64 = sum(first_entries)
+        end
+        for f in (:zero, :cumsum, :-, :copy, :sort), spec in (within(f), carried(f))
+            k, x = prepare_nonallocating(spec), [2.0, -1.0, 0.5]
+            @test k(x, 7) == prepare(spec)(x, 7) && x == [2.0, -1.0, 0.5]
+            @test steady(k, x, 3) == steady(k, x, 60) == 0
+        end
+        # Outputs that only read the state: `!` negates, and `s += v` gives a local a new value.
+        for output in (:(!any(isnan, state)), :(let s = 0.0; for v in state; s += v; end; s end))
+            spec = @eval @kernel $(gensym(:read_only))(x::Vector{Float64}, n::Int) = begin
+                read = scan(1:n; init = x) do state, t
+                    next = 0.5 .* state .+ t
+                    (next, $output)
+                end
+                total::Float64 = sum(read)
+            end
+            k, x = prepare_nonallocating(spec), [2.0, -1.0, 0.5]
+            @test k(x, 7) == prepare(spec)(x, 7) && x == [2.0, -1.0, 0.5]
+            @test steady(k, x, 3) == steady(k, x, 60) == 0
+        end
+    end
+
     @testset "qualified callees decompose like bare names" begin
         spec = @kernel qualified_calls(x::Vector{Float64}) = begin
             l::Vector{Float64} = QualifiedCalleeFixture.logistic.(x)

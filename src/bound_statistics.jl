@@ -1711,7 +1711,7 @@ function _ls_exclusive(p::Plan, location::ValueId, plate::Recipe, kept, dataonly
             all(q -> q == plate.id || q in drop, get(readers, canon_id(g, o.id), Int[])),
             r.outputs) || continue
         push!(drop, r.id)
-        append!(pending, (canon_id(g, v.id) for v in r.inputs))
+        append!(pending, _operand_ids(g, r.inputs))
     end
     Tuple(sort!(collect(drop)))
 end
@@ -1799,7 +1799,7 @@ function _ls_select_residual(g::Graph, residual::Vector{Recipe}, usable::Bool)
         r.id in drop && continue
         r = get(replaced, r.id, r)
         if !isempty(restore) && any(v -> haskey(restore, canon_id(g, v.id)), r.inputs)
-            inputs = Tuple(get(restore, canon_id(g, v.id), v) for v in r.inputs)
+            inputs = Tuple(_input_list(v -> get(restore, canon_id(g, v.id), v), r.inputs))
             r = Recipe(r.id, inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
         end
         push!(out, r)
@@ -1845,7 +1845,7 @@ function _ls_regions(p::Plan, residual::Vector{Recipe})
     # Every live value whose rearranged product must be magnitude-checked at
     # region entry must already be available in front of the region.
     for region in merged
-        produced = Set(canon_id(g, v.id) for r in residual[region] for v in r.outputs)
+        produced = _output_ids(g, residual[region])
         any(r -> r.op isa _LSLocationCall &&
             any(v -> canon_id(g, v.id) in produced, _ls_location_product_values(r)),
             residual[region]) && return nothing
@@ -1892,7 +1892,7 @@ function _ls_region_recipe(p::Plan, residual::Vector{Recipe}, region::UnitRange{
     locations = Recipe[r for r in selected if r.op isa _LSLocationCall]
     fast = _ls_select_residual(g, selected, true)
     literal = _ls_select_residual(g, selected, false)
-    produced = Set(canon_id(g, v.id) for r in selected for v in r.outputs)
+    produced = _output_ids(g, selected)
     have = unique(v -> canon_id(g, v.id), Value[v for r in selected for v in r.inputs
                                                if !(canon_id(g, v.id) in produced)])
     outside = Set(canon_id(g, v.id) for (i, r) in enumerate(residual)

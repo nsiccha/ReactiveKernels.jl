@@ -2232,14 +2232,14 @@ function _assigned_names!(names::Set{Symbol}, ex, heads = (:(=), :local))
     names
 end
 const _REBINDING_HEADS = (:(=), :local, :+=, :-=, :*=, :/=)
-# The names an assignment's left side binds, through nested and named
+# The names an assignment's left side binds, through nested, named and slurping
 # destructuring and type declarations. An indexed or field store binds none.
 function _lhs_names!(names::Set{Symbol}, lhs)
     if lhs isa Symbol
         push!(names, lhs)
     elseif Meta.isexpr(lhs, :tuple) || Meta.isexpr(lhs, :parameters)
         foreach(x -> _lhs_names!(names, x), lhs.args)
-    elseif Meta.isexpr(lhs, :(::), 2)
+    elseif Meta.isexpr(lhs, :(::), 2) || Meta.isexpr(lhs, :..., 1)
         _lhs_names!(names, lhs.args[1])
     end
     names

@@ -13,7 +13,11 @@
 # pointer or an integer, never a floating-point value: Enzyme passes each with
 # its shadow, and a constant pointer argument gets the primal pointer itself as
 # its shadow, so the reverse accumulates a cotangent only where the shadow is a
-# different address. A floating-point scalar input is passed by pointer to a
+# different address, and returns at once where the result's shadow is the result:
+# such a result is only compared, as a branch's test, and has no cotangent. Only
+# the reverse may compare the two addresses. In split mode Enzyme gives the
+# augmented forward an undefined shadow for a slot whose shadow it makes in the
+# reverse. A floating-point scalar input is passed by pointer to a
 # copy, and the scalar result is written through a pointer. This is the same
 # shadow accumulation convention for scalar and vector inputs.
 #
@@ -83,8 +87,8 @@ function _cpp_helper_text(ctx, roots...)
     # lines, a gradient entry) reach; without roots, every definition.
     if !isempty(functions) && !isempty(roots)
         called = Set{String}()
-        calls!(text) = foreach(m -> push!(called, m.match), eachmatch(r"\brk_\w+(?=\()", text))
-        foreach(calls!, roots)
+        calls!(text) = _each(m -> push!(called, m.match), eachmatch(r"\brk_\w+(?=\()", text))
+        _each(calls!, roots)
         keep = trues(length(definitions))
         for i in reverse(eachindex(definitions))
             name = get(functions, i, nothing)
@@ -183,7 +187,7 @@ function _cpp_derivative_rule_call(ctx, rule, args)
                                     " inputs, got ", length(args))
     values = _CppValue[_cpp_operand(ctx, a) for a in args]
     types = Any[v.T for v in values]
-    for (input, T) in zip(Inputs, types)
+    for (input, T) in _zip(Inputs, types)
         _cpp_rule_kind(T) === nothing && _cpp_error(ctx, "derivative_rule `", Name,
             "` input `", input, "` has type ", T, "; C++ rule adapters take Float64, ",
             "Float32, Int64, Int32 or Bool scalars and vectors of Float64, Float32, ",
@@ -199,7 +203,7 @@ function _cpp_derivative_rule_call(ctx, rule, args)
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
     call = String[]
     _cpp_is_portable(ctx) && push!(call, "rk_context")
-    for (value, S) in zip(values, types)
+    for (value, S) in _zip(values, types)
         kind = _cpp_rule_kind(S)
         n = _cpp_name!(child, :rule_input)
         if kind in (:vector, :matrix)
@@ -375,7 +379,11 @@ function _cpp_rule_functions!(ctx, rule, types)
         # staged reverse cut, and each cotangent added to a distinct shadow.
         reverse = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
         covector = _cpp_name!(reverse, :rule_covector)
-        lines = String["const $t $covector = *$(out)_shadow;", "*$(out)_shadow = $t(0);"]
+        # A constant result ("ABI" above): its shadow is the result itself, which
+        # is no cotangent and must keep its value. A heap tape still goes back.
+        give = tape_kind === :heap ? _cpp_rule_give(portable, tape, "rk_caller_context.ws") * " " : ""
+        lines = String["if ($(out)_shadow == $out) { $(give)return; }",
+                       "const $t $covector = *$(out)_shadow;", "*$(out)_shadow = $t(0);"]
         if tape_kind === :heap
             push!(lines, "if ($tape == nullptr) return;")
         elseif portable
@@ -393,7 +401,7 @@ function _cpp_rule_functions!(ctx, rule, types)
             push!(lines, "$e $n = $tape;")
             back.locals[name] = _CppValue(n, r.T)
         elseif tape_kind === :struct
-            for (k, (name, r)) in enumerate(zip(signature, residuals))
+            for (k, (name, r)) in enumerate(_zip(signature, residuals))
                 e, n = element(r.T), _cpp_name!(reverse, name)
                 push!(lines, "$e $n = $tape.r$(k - 1);")
                 back.locals[name] = _CppValue(n, r.T)
@@ -523,7 +531,7 @@ function _cpp_rule_heap_write_lines(cursor, residuals, element; portable = false
 end
 
 function _cpp_rule_heap_read!(lines, reverse, back, signature, residuals, cursor, element)
-    for (name, r) in zip(signature, residuals)
+    for (name, r) in _zip(signature, residuals)
         e, n = element(r.T), _cpp_name!(reverse, name)
         if _cpp_rule_array(r.T)
             length_name = _cpp_name!(reverse, Symbol(name, :_length))
@@ -552,7 +560,7 @@ function _cpp_rule_accumulate!(ctx, back, back_spec, a)
     length(returned) == length(active) || _cpp_error(ctx, "derivative_rule `", Name,
         "`: the staged reverse returns ", length(returned), " cotangents for ",
         length(active), " differentiable inputs")
-    for (i, name) in zip(active, returned)
+    for (i, name) in _zip(active, returned)
         c = _cpp_operand(back, back.locals[name])
         S, x = types[i], inputs[i]
         kind, e = _cpp_rule_kind(S), element(S)

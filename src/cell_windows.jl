@@ -1665,13 +1665,13 @@ function _cell_checked_form(r::Recipe, native, params, mod)
     f = _cell_binding(native.args[1], mod)
     k = _runtime_call(_footprint_checked_alias, f)::Int
     k > 0 || return nothing
-    validator = _checked_alias_validator(f)
+    validator = _runtime_call(_checked_alias_validator, f)
     validator === nothing && return nothing
     reference = GlobalRef(parentmodule(validator), nameof(validator))
     isdefined(reference.mod, reference.name) &&
         getglobal(reference.mod, reference.name) === validator || return nothing
-    arguments = native.args[2:end]
-    length(arguments) >= k && all(a -> a isa Symbol && a in params, arguments) ||
+    arguments = (native.args::Vector{Any})[2:end]
+    length(arguments) >= k && _all_of(a -> _symbol_in(a, params), arguments) ||
         return nothing
     slots = Int[findfirst(p -> p === a, params) for a in arguments]
     alias = slots[k]
@@ -3034,7 +3034,7 @@ function _cell_scalar_reads(p::Plan; argument_types = nothing)
     union!(fixed, _cell_input_views(p; types))
     for r in p.recipes
         r.op isa _BoundConstant || continue
-        union!(fixed, (canon_id(p.graph, v.id) for v in r.outputs))
+        union!(fixed, _operand_ids(p.graph, r.outputs))
     end
     # Only introduce row demand where a producer can carry it. Other reads
     # retain their authored role: e.g. a broadcast's scalar coefficient may
@@ -3042,7 +3042,7 @@ function _cell_scalar_reads(p::Plan; argument_types = nothing)
     row_sources = Set{ValueId}()
     for r in p.recipes
         _cell_form(r) === nothing && _cell_outline_nodes(r) === nothing && continue
-        union!(row_sources, (canon_id(p.graph, v.id) for v in r.outputs))
+        union!(row_sources, _operand_ids(p.graph, r.outputs))
     end
     function scalar_read(args...)
         read = _cell_scalar_index(args...)
@@ -3222,8 +3222,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     push!(recipes, Recipe(next_id, (), (singleton,), _BoundConstant(1:1), 0.0, nothing, false, nothing))
     next_id -= 1
     for r in p.recipes
-        inputs = Tuple(mapped(v) for v in r.inputs)
-        outputs = Tuple(mapped(v) for v in r.outputs)
+        inputs = Tuple(_input_list(mapped, r.inputs))
+        outputs = Tuple(_input_list(mapped, r.outputs))
         if length(outputs) == 1 && cid(only(r.outputs)) in lifted
             inner = Graph()
             if r.op isa _AuthoredPlateCellOp
@@ -3294,7 +3294,7 @@ function _cell_shared_producers(p::Plan, pushed)
     g = p.graph
     boundary = Set(canon_id(g, v.id) for v in vcat(p.have, p.want))
     readers = Dict{ValueId,Vector{Recipe}}()
-    for r in p.recipes, cid in _runtime_call(unique, (canon_id(g, v.id) for v in r.inputs))::Vector
+    for r in p.recipes, cid in _runtime_call(unique, _operand_ids(g, r.inputs))::Vector
         push!(get!(readers, cid, Recipe[]), r)
     end
     shared = Set{ValueId}()
@@ -3472,10 +3472,10 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
         end
         for index in Iterators.flatten((aliases, statements[i]))
             q = inner.recipes[index]
-            outputs = _tuple(get!(mapped, cid(v)) do
+            outputs = Tuple(_input_list(v -> get!(mapped, cid(v)) do
                 value!(scalar, v.name, valtype(v); declaration = v.declaration)
-            end for v in q.outputs)
-            new = add!(scalar, _tuple(mapped[cid(v)] for v in q.inputs) => outputs, q.op;
+            end, q.outputs))
+            new = add!(scalar, Tuple(_input_list(v -> mapped[cid(v)], q.inputs)) => outputs, q.op;
                        cost = q.cost, source = q.source)
             readable[new.id] = body.lowered_recipes[index]
         end
@@ -4539,7 +4539,7 @@ function _cell_lazy_rows_expr(e::_CellEmitter, icid::ValueId, rows;
     r = length(ids) == 1 ? d.graph.recipes[only(ids)] : nothing
     r !== nothing && _runtime_call(_cell_lazy_view, r.op)::Bool || return nothing
     inputs = _input_list(v -> e.names[canon_id(d.graph, v.id)], r.inputs)
-    _cell_lazy_rows(r.op, inputs, rows, bind, name -> name in e.constant)
+    _runtime_call(_cell_lazy_rows, r.op, inputs, rows, bind, name -> name in e.constant)
 end
 _cell_lazy_source(d::_CellPushdowns, icid::ValueId) = (ids = producers_of(d.graph, icid);
     length(ids) == 1 && _runtime_call(_cell_lazy_view, d.graph.recipes[only(ids)].op)::Bool)

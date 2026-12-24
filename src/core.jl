@@ -397,8 +397,6 @@ function _companion_cached_body(cache_tag, id)
     end
 end
 
-# The generated _KernelSource call runs in its definition world. Define
-# _zip here so _companion_call_body can call it when loading from source.
 """`zip(its...)` without a call to `zip`, whose method table other packages
 extend."""
 _zip(its...) = Base.Iterators.Zip(its)
@@ -416,24 +414,28 @@ _zip(its...) = Base.Iterators.Zip(its)
 # `_kernel_source_call_expr`); the method definition below spells them alike.
 const _SOURCE_SELF = Symbol("#source#")
 const _SOURCE_ARGS = Symbol("#args#")
-function _companion_call_body(@nospecialize(R), forwarded)
+Base.@nospecializeinfer function _companion_call_body(@nospecialize(R), @nospecialize(forwarded))
     R isa DataType && R <: _PrecompileWarmFunction && (R = R.parameters[1])
     R isa DataType && R <: RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return nothing
     argnames, cache_tag, _, id = R.parameters[1:4]
     body = _companion_cached_body(cache_tag, id)
     body === nothing && return nothing
-    argnames isa Tuple && length(argnames) == length(forwarded) + 1 || return nothing
+    count = length(forwarded)::Int
+    argnames isa Tuple && length(argnames) == count + 1 || return nothing
     # Every argument is read before any parameter is bound: a parameter may
     # be named like this method's own arguments. Qualify the helper too:
     # an authored parameter named `getfield` is local throughout this body.
-    temporaries = [gensym(:argument) for _ in forwarded]
+    temporaries = Symbol[gensym(:argument) for _ in 1:count]
     environment = gensym(:captures)
     setup = Any[Expr(:(=), environment,
                      Expr(:call, GlobalRef(Core, :getfield), _SOURCE_SELF, QuoteNode(:captures)))]
-    append!(setup, (Expr(:(=), temporary, arg) for (temporary, arg) in _zip(temporaries, forwarded)))
+    for index in eachindex(temporaries)
+        push!(setup, Expr(:(=), temporaries[index], forwarded[index]))
+    end
     push!(setup, Expr(:(=), argnames[1], environment))
-    append!(setup, (Expr(:(=), name, temporary)
-                    for (name, temporary) in _zip(argnames[2:end], temporaries)))
+    for index in eachindex(temporaries)
+        push!(setup, Expr(:(=), argnames[index + 1], temporaries[index]))
+    end
     Expr(:block, Expr(:meta, :inline), setup..., body)
 end
 
@@ -2988,6 +2990,41 @@ Base.@nospecializeinfer function _operand_ids(g::Graph, @nospecialize(values::Tu
         ids[index] = canon_id(g, getfield(getfield(values, index)::Value, :id))
     end
     ids
+end
+
+# The canonical ids `recipes` make (`_output_ids`) or read (`_input_ids`), and
+# the recipe that makes each of them. A generator over a recipe's operands is
+# compiled for their tuple's type, whatever the ids are used for afterwards. An
+# entry that is not a recipe (one a pass removed) is skipped.
+function _output_ids(g::Graph, recipes)
+    ids = Set{ValueId}()
+    for r in recipes
+        r isa Recipe || continue
+        for id in _operand_ids(g, r.outputs)
+            push!(ids, id)
+        end
+    end
+    ids
+end
+function _input_ids(g::Graph, recipes)
+    ids = Set{ValueId}()
+    for r in recipes
+        r isa Recipe || continue
+        for id in _operand_ids(g, r.inputs)
+            push!(ids, id)
+        end
+    end
+    ids
+end
+function _producers(g::Graph, recipes)
+    producer = Dict{ValueId,Recipe}()
+    for r in recipes
+        r isa Recipe || continue
+        for id in _operand_ids(g, r.outputs)
+            producer[id] = r
+        end
+    end
+    producer
 end
 
 # The canonical identity of `v` in `g` as one `Int` (`_canon_int(::ValueId)`).

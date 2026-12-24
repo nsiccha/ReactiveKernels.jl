@@ -448,7 +448,7 @@ function _cell_group_sources(g, have, recipes, recipe, positions, known)
     roots = Int[]
     isempty(positions) && return (; leaves, steps, roots)
     types = _cell_group_types(g, have, recipes, recipe)
-    producer = Dict(canon_id(g, v.id) => r for r in recipes for v in r.outputs)
+    producer = _producers(g, recipes)
     ctx = (; g, types, producers = producer)
     memo = Dict{ValueId,Bool}()
     # true: compact this row source; false: pass the shared scalar unchanged;
@@ -634,7 +634,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     read = Set{ValueId}(canon_id(inner.graph, v.id) for v in inner.want)
     for r in Iterators.reverse(inner.recipes)
         _any_of(v -> canon_id(inner.graph, v.id) in read, r.outputs) &&
-            union!(read, (canon_id(inner.graph, v.id) for v in r.inputs))
+            union!(read, _operand_ids(inner.graph, r.inputs))
     end
     reads(index) = canon_id(inner.graph, inner.have[index].id) in read
     indices_key = _tuple(index_data(q) for (_, q) in gathers)
