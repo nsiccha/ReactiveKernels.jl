@@ -44,6 +44,7 @@ const SITE_PAGES = [
         "FlatPPL branches and guarded reads" => "flatppl-branches.md",
         "FlatPPL vectors per cell" => "flatppl-cells.md",
         "JAX source" => "jax.md",
+        "Install what a JAX module needs" => "jax-install.md",
         "JAX helpers" => "jax-helpers.md",
         "JAX array operations and loops" => "jax-array-loops.md",
         "Loops with independent steps in JAX" => "jax-independent-loops.md",

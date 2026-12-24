@@ -93,6 +93,30 @@ result only if neither can fail.
 """
 jax_has_checks(src::JAXSource) = _jax_text_checks(src.text)
 
+# The one place that names the JAX a module running through `checkify` needs.
+# The import check of such a module (`_JAX_CHECKIFY_NEEDED`) quotes it.
+const _JAX_FORK = "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
+"""
+    jax_requirements(src::JAXSource) -> Vector{String}
+
+The Python packages the module imports, as requirements `pip` takes, for the
+`dependencies` of a `pyproject.toml` or a `requirements.txt`.
+
+`jax` is a plain name for a module that runs on a released JAX. A module with a
+numerical failure (an ODE solve, a factorization of a matrix computed from
+parameters, a checked distribution argument), or with `runtime_checks = :nan`
+or `:checkify` and a runtime check, refuses one. There the requirement is a
+commit of our JAX fork, which needs `git` to install.
+
+    write("requirements.txt", join(jax_requirements(src), "\n"))
+"""
+jax_requirements(src::JAXSource) = _jax_text_requirements(src.text)
+function _jax_text_requirements(text::AbstractString)
+    imports(name) = occursin(Regex("^\\s*(?:import|from) \\Q$name\\E\\b", "m"), text)
+    [occursin(_JAX_FORK, text) ? _JAX_FORK : "jax";
+     filter(imports, ["numpy", "scipy", "diffrax", "equinox"])]
+end
+
 # --- C++
 
 struct CppEmissionError <: Exception

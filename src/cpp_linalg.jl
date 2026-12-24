@@ -135,13 +135,13 @@ end
 
 # `rk_cholesky_lower(A)`: the lower factor of the lower triangle, in Float64;
 # a non-square matrix is status 1 (ArgumentError), a failed or NaN pivot
-# status 4 (PosDefException). `_cholesky_lower(A, failure)` factors in A's
-# element type and reports a failed pivot as `failure`'s status (11 for a
-# `FactorizationFailure`, a numerical failure).
+# status 4 (PosDefException). With a second argument `failure` it is that
+# exception's status (11 for a `FactorizationFailure`, a numerical failure).
+# `_cholesky_lower(A, failure)` factors in A's element type.
 function _cpp_cholesky(ctx, f, args)
-    n = f === rk_cholesky_lower ? 1 : 2
-    length(args) == n || _cpp_error(ctx, "`", f, "` takes ",
-        n == 1 ? "one matrix" : "a matrix and the exception its failure throws")
+    n = length(args)
+    n == 2 || n == 1 && f === rk_cholesky_lower || _cpp_error(ctx, "`", f,
+        "` takes a matrix and the exception its failure throws")
     _cpp_linalg!(ctx, f)
     A = _cpp_linalg_matrix(ctx, f, args[1])
     failure = if n == 1

@@ -55,6 +55,26 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
   statement with two results. Write `factored = rk_try_cholesky_lower(A)`,
   then `L = factored[1]` and `ok = factored[2]`.
 
+## Let a sampler reject the point
+
+A covariance computed from parameters can lose its factor to rounding at a trial
+point. `rk_cholesky_lower(A)` then throws a `PosDefException`, which stops the
+fit. Since 0.2.299 it takes the exception to throw instead, and a
+`ReactiveKernels.FactorizationFailure` marks the point as one to reject:
+
+```@example dense
+@kernel gp_density(y::Vector{Float64}, K::Matrix{Float64}) = begin
+    L = rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("K has no factor"))
+    z = L \ y
+    lp = -0.5 * sum(abs2, z) - sum(log.(diag(L)))
+end
+```
+
+ReactiveKernelsPPL's sampler targets answer `-Inf` there, the functions that
+`rejecting` names in [`jax_source`](jax-runtime-checks.md) answer `-inf`, and the
+portable C++ runtime returns [status 11](cpp.md). A matrix that is not square is
+still an `ArgumentError`.
+
 ## Factors with stated signs
 
 A library may return an eigenvector, a singular vector or a column of `Q` with

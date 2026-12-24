@@ -1,5 +1,6 @@
 """
     rk_cholesky_lower(A::AbstractMatrix) -> LowerTriangular{Float64}
+    rk_cholesky_lower(A::AbstractMatrix, failure::Exception) -> LowerTriangular{Float64}
 
 Compute the lower Cholesky factor of the symmetric matrix represented by
 the lower triangle of `A`, using `LinearAlgebra.cholesky!` on owned storage.
@@ -8,17 +9,28 @@ matrix whose strict upper triangle is zero; `A` is never mutated, and its
 upper triangle does not participate in the factorization.
 
 `A` must be square (`ArgumentError` otherwise). A non-positive or NaN pivot
-throws `LinearAlgebra.PosDefException`, whose `info` identifies the pivot.
-An empty square matrix has an empty factor. `jax_source` translates the
+throws `LinearAlgebra.PosDefException`, whose `info` identifies the pivot, or
+`failure` where one is given. An empty square matrix has an empty factor. `jax_source` translates the
 factorization with the same lower-triangle convention and runtime validity
 checks. Both native and JAX execution use ordinary backend differentiation;
 this callable has no custom AD rule.
+
+A matrix computed from parameters can lose its factor to rounding at a trial
+point. Pass a [`ReactiveKernels.FactorizationFailure`](@ref) there, and a
+log-density target can reject the point instead of stopping:
+
+    L = rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("K has no factor"))
 """
-function rk_cholesky_lower(A::AbstractMatrix)
+rk_cholesky_lower(A::AbstractMatrix) = _checked_cholesky_lower(A, _pivot_failure)
+rk_cholesky_lower(A::AbstractMatrix, failure::Exception) = _checked_cholesky_lower(A, Returns(failure))
+
+_pivot_failure(pivot) = PosDefException(pivot)
+
+function _checked_cholesky_lower(A, failure::F) where {F}
     n = size(A, 1)
     size(A, 2) == n || throw(ArgumentError(
         "rk_cholesky_lower needs a square matrix, got $(size(A))"))
-    _rk_cholesky_lower!(zeros(Float64, n, n), A)
+    _rk_cholesky_lower!(zeros(Float64, n, n), A, failure)
 end
 
 """
@@ -108,15 +120,16 @@ function _triangular_regular(T)
     ok
 end
 
-# L is a disjoint square workspace.
-function _rk_cholesky_lower!(L::Matrix{Float64}, A::AbstractMatrix)
+# L is a disjoint square workspace, and `failure(j)` the exception of a failed
+# pivot `j`.
+function _rk_cholesky_lower!(L::Matrix{Float64}, A::AbstractMatrix, failure::F = _pivot_failure) where {F}
     n = size(A, 1)
     factor = _copy_cholesky!(L, A)
     # LAPACK may report success for a NaN pivot. Check the selected factor
     # as well as its status, keeping the first invalid pivot in the exception.
     for j in 1:n
         factor.info == j || !(L[j, j] > 0) || continue
-        throw(PosDefException(j))
+        throw(failure(j))
     end
     return LowerTriangular(L)
 end

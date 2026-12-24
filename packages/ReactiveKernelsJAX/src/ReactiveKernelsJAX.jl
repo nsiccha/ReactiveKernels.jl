@@ -49,10 +49,10 @@ What a translation is written with:
 module ReactiveKernelsJAX
 
 import ReactiveKernels
-using ReactiveKernels: jax_source, jax_data_inputs, JAXSource, JAXFunction, JAXEmissionError
+using ReactiveKernels: jax_source, jax_data_inputs, jax_has_checks, jax_requirements, JAXSource, JAXFunction, JAXEmissionError
 using ReactiveKernels: JAXTarget
 
-export jax_source, jax_data_inputs, JAXSource, JAXFunction, JAXEmissionError
+export jax_source, jax_data_inputs, jax_has_checks, jax_requirements, JAXSource, JAXFunction, JAXEmissionError
 
 # The generator's files are still in the core, so each name is bound to the
 # core's private function: a method added here is a method there. When the files

@@ -248,10 +248,10 @@ export batched_ports, scalar_kernel
 export explain, code_expr, inputs, required_input_names, outputs, valtype
 export compose, extract, PreparationCache, BindingCache, prepare!, canon_id, ValueId
 export KernelSpec, KernelObjectSpec, KernelObjectValue, kernel_from_expr, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
-export jax_source, jax_data_inputs, jax_has_checks, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
+export jax_source, jax_data_inputs, jax_has_checks, jax_requirements, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
 export wgsl_source, WGSLSource, WGSLEmissionError
 export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_split, CppDataSplit, cpp_r_bindings,
-    cpp_r_registration, cpp_wasm_bindings
+    cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime
 export DAGVisualization, visualize, dot_source, save_visualization
 export recipe_kind, recipe_inventory, calls_input, call_arguments, selected_recipe
 export KernelCallee

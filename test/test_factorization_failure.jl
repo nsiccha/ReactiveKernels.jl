@@ -12,7 +12,8 @@ module FactorizationFailureTests
 #   exception runtime;
 # - `js_source` throws a `JuliaError` named `FactorizationFailure`.
 # At a positive-definite point every backend agrees with the same kernel
-# whose failure is `ArgumentError` (the spelling a caller used before).
+# whose failure is `ArgumentError`, factored by the `_cholesky_lower` that
+# ReactiveKernelsPPL's laws call.
 
 using ReactiveKernels, Test, Libdl, LinearAlgebra
 using ReactiveKernels: FactorizationFailure, NumericalFailure, ODESolveFailure,
@@ -32,8 +33,8 @@ end
 @kernel factored_density(u::Vector{Float64}, y::Vector{Float64}, E::Matrix{Float64},
                          J::Matrix{Float64}) = begin
     A = exp(2 * u[1]) .* E .+ exp(2 * u[2]) .* J
-    F = ReactiveKernels._cholesky_lower(A, FactorizationFailure("the covariance is not positive definite"))
-    z = LowerTriangular(F) \ y
+    F = rk_cholesky_lower(A, FactorizationFailure("the covariance is not positive definite"))
+    z = F \ y
     total = -0.5 * sum(abs2, z) - sum(log(F[i, i]) for i in 1:size(F, 1))
     return total
 end
@@ -89,6 +90,14 @@ const MESSAGE = "the covariance is not positive definite"
     @test ReactiveKernels._runtime_check(true, e) === nothing
     @test_throws FactorizationFailure ReactiveKernels._cholesky_lower([1.0 1.0; 1.0 1.0], e)
     @test ReactiveKernels._cholesky_lower([4.0 2.0; 2.0 5.0], e) ≈ [2.0 0.0; 1.0 2.0]
+    A = [4.0 NaN; 2.0 5.0]
+    @test (@inferred rk_cholesky_lower(A, e)) == rk_cholesky_lower(A)
+    for bad in ([0.0;;], [NaN;;], [1.0 1.0; 1.0 1.0])
+        @test_throws e rk_cholesky_lower(bad, e)
+        @test_throws PosDefException rk_cholesky_lower(bad)
+    end
+    # The wrong shape is a bug in the model, not the factorization's failure.
+    @test_throws ArgumentError rk_cholesky_lower(zeros(2, 3), e)
 end
 
 @testset "native: the failed point throws, the others agree with today's kernel" begin
@@ -134,6 +143,13 @@ end
     plain = string(jax_source(argument_density; have = (:u, :y, :E, :J),
                               functions = (density = :total,), rejecting = (:density,)))
     @test !occursin("_rk_reject(", plain)
+    # Only the module that runs through checkify needs our JAX fork, and its
+    # import check names the same requirement.
+    fork = first(jax_requirements(source))
+    @test startswith(fork, "jax @ git+https://") && occursin("pip install '$fork'", text)
+    @test jax_requirements(source) == [fork, "numpy", "scipy"]
+    @test jax_requirements(jax_source(plain_square; have = (:x,), want = :total)) == ["jax", "numpy", "scipy"]
+    @test ReactiveKernels._jax_text_requirements(ReactiveKernels._JAX_ODE_SOLVE) == ["jax", "diffrax", "equinox"]
     pivots = [jax_source(k; have = (:x,), functions = (density = :total, value = :total),
                          rejecting = (:density,)) for k in (thrown_pivot, checked_pivot_density)]
     @test all(s -> occursin("_rk_reject(", string(s)), pivots)

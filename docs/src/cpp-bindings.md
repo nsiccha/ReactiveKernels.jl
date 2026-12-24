@@ -139,6 +139,8 @@ allocated. A vector result is a typed array (`Float64Array`,
 `Float32Array`, `BigInt64Array`, `BigUint64Array`, `Int32Array`, `Uint32Array`) or an array of booleans. A
 nonzero status throws `RKEntryError`, whose `entry` and `status` name the
 call. The module also exports `entries`, the ports and types it binds.
+`cpp_wasm_runtime()` is this code without them; its
+`bind(exports, entries)` takes them as data (0.2.299).
 
 ## Records
 

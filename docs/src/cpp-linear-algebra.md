@@ -115,8 +115,8 @@ name the exception Julia 1.10 raises natively:
   projectors. A non-finite entry is status 1 (`ArgumentError`), and an
   eigensolver that does not converge status 4.
 
-PPL's covariance factor `_cholesky_lower(A, failure)` is translated too: a
-failed pivot gives the status of its `failure` exception.
+In [`rk_cholesky_lower(A, failure)`](dense-linear-algebra.md#Let-a-sampler-reject-the-point)
+a failed pivot gives the status of the `failure` exception.
 
 A triangular or symmetric value is fresh storage holding the matrix it
 represents: zeros in a triangle's other half, a symmetric matrix's mirrored

@@ -1061,9 +1061,11 @@ end
         @test occursin("target.set(value)", js)
         mktempdir() do dir
             write(joinpath(dir, "bindings.mjs"), js)
+            write(joinpath(dir, "runtime.mjs"), cpp_wasm_runtime())
             driver = joinpath(dir, "driver.mjs")
             write(driver, raw"""
 import { bind, entries } from './bindings.mjs';
+import * as runtime from './runtime.mjs';
 const SIZE = { f64: 8, f32: 4, i64: 8, i32: 4, u64: 8, u32: 4, bool: 1 };
 const memory = new WebAssembly.Memory({ initial: 1, maximum: 4096 });
 let top = 8;
@@ -1102,6 +1104,9 @@ for (const [name, entry] of Object.entries(entries)) {
   };
 }
 const rk = bind(exports);
+// The same entries through the runtime alone, their layout read from JSON.
+const other = runtime.bind(exports, JSON.parse(JSON.stringify(entries)));
+if ('entries' in runtime) console.log('mismatch|the runtime has entries of its own');
 const types = ['Float64Array', 'Float32Array', 'Float16Array', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
   'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'BigInt64Array', 'BigUint64Array']
   .filter((t) => typeof globalThis[t] === 'function');
@@ -1110,9 +1115,9 @@ const numbers = [0, -0, 1, -1, 0.5, -2.5, 1e-310, 3.4028235e38, 1e300, -1e300, I
 const bigs = [0n, 1n, -1n, 2n ** 31n, 2n ** 32n, 2n ** 63n - 1n, -(2n ** 63n), 2n ** 63n, 2n ** 64n - 1n];
 const scalar = { f64: 1, f32: 1, i64: 1n, u64: 1n, i32: 1, u32: 1, bool: true };
 // The bytes each array input of the call was copied to, or the error.
-const run = (name, inputs) => {
+const run = (name, inputs, bound = rk) => {
   try {
-    rk[name](inputs);
+    bound[name](inputs);
     return seen;
   } catch (e) {
     return `${e.name}: ${e.message}`;
@@ -1142,6 +1147,7 @@ for (const [name, port, kind, dims, base] of ports) {
       else if (got[port]?.length !== v.length * SIZE[kind]) console.log(`uncopied|${name}.${port} ${type}`);
       const [g, w] = [got, want].map((x) => JSON.stringify(x));
       if (g !== w) console.log(`mismatch|${name}.${port} ${type} [${v.join(',')}]: ${g.slice(0, 80)} != ${w.slice(0, 80)}`);
+      if (JSON.stringify(run(name, input(typed), other)) !== g) console.log(`mismatch|${name}.${port} ${type}: the runtime alone differs`);
     }
   }
 }

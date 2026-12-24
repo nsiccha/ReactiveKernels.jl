@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Exports `cpp_wasm_runtime`. Needs ReactiveKernels 0.2.299.
+
 ## 0.1.0
 
 - The package exists. It loads ReactiveKernels, whose generator it names, and
