@@ -347,3 +347,25 @@ end
     end
     @test warm_bytes(k, points, b) == 0
 end
+
+# A name that takes a second value is not a second name of its first one.
+@kernel joined_renamed(x::Vector{Float64}, y::Vector{Float64}, flag::Bool) = begin
+    out::Vector{Float64} = begin
+        a = x .+ y
+        s = sum(a) + sum(abs2, a)
+        b = a
+        if flag
+            b = x
+        end
+        s .* b
+    end
+end
+@testset "joined loops: a name with two values" begin
+    x, y = [sin(3i) for i in 1:40], [cos(2i) for i in 1:40]
+    k = prepare_nonallocating(joined_renamed, x, y, true)
+    a = x .+ y
+    s = sum(a) + sum(abs2, a)
+    for (flag, b) in ((true, x), (false, a), (true, x))
+        @test k(x, y, flag) ≈ s .* b
+    end
+end

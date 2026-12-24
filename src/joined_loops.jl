@@ -222,12 +222,10 @@ struct _JoinedContext
     # Steps whose buffer only steps and sums read.
     private::Set{Symbol}
 end
-# Whether a statement gives a value a second name, and the value it names.
+# Whether a statement gives a value a second name, and the value it names. A name
+# with several values (`b = a`, then `flag && (b = x)`) is no second name.
 _joined_same(ctx, statement) = _symbol_haskey(ctx.same, _assignment_symbol(statement))
-function _joined_second(ctx, statement)
-    value = _assignment_symbol(statement) === nothing ? nothing : statement.args[2]
-    value isa Symbol ? _joined_name(ctx, value) : nothing
-end
+_joined_second(ctx, statement) = _joined_same(ctx, statement) ? _joined_name(ctx, statement.args[2]) : nothing
 _joined_name(ctx::_JoinedContext, x) = x
 _joined_name(ctx::_JoinedContext, x::Symbol) =
     haskey(ctx.same, x) ? _joined_name(ctx, ctx.same[x]) : x
