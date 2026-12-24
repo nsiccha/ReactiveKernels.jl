@@ -25,4 +25,7 @@ DocumenterVitepress.deploydocs(
     repo = "github.com/nsiccha/ReactiveKernels.jl",
     devbranch = "main",
     push_preview = true,
+    # Keep `gh-pages` at one commit. Pkg fetches every branch of a repository it
+    # installs by URL, so each kept build would be downloaded by every such install.
+    forcepush = true,
 )
