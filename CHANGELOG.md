@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.313
+## 0.2.315
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled
@@ -43,9 +43,15 @@ are recorded in the git history only.
   state now makes arrays of its own, which later ones fill. A value frozen while it is a
   view keeps its numbers.
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this. In
-  `prepare_data`, a slice, `permutedims` or `collect` that a helper, a closure or a child
-  kernel takes from an array was a view, and changed when the caller wrote into that array
-  later. It is a copy now, as in Julia.
+  `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B`
+  was reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
+  `collect(B)` in a helper. `t` then changed with a later store into `B`. It is a copy
+  now, as in Julia. A store through `rows[1][1] = v` after `rows = [r, s]` did not reach
+  `r`. Where `r` is read afterwards, `jax_source` now refuses it with a
+  `JAXEmissionError`.
+- **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
+  it refused as if that were a view. A store into an array that a list holds, or that
+  `eachcol` runs over, no longer ends in a `MethodError`.
 - **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random
   generators, as `e = randn()` or `rand(rng)`. All cells of a plate could get one number,
   and so could all calls with bound data. Take a key as an input and use
@@ -55,6 +61,29 @@ are recorded in the git history only.
   accepted. A draw in a function that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.314
+
+- `flatppl_source` translates a plate over the rows of a cell that reads integers, such
+  as counts in a `Vector{Vector{Int}}` beside one linear predictor per row. Before, it
+  stopped with `unaligned ragged inputs`. One integer per cell, such as a number of
+  trials, works too, and so do dotted calls such as `eta .* y`.
+- A plate over the rows of a cell can read only data and scalars, for example counts with
+  one rate per group. Before, it needed a computed vector in the cell.
+- `flatppl_segments` packs integer vectors of which some are empty, with the start marker
+  2 that real vectors already had. Before, it refused them. A vector of positions, as in
+  `z[g]`, still needs an entry in every cell.
+
+## 0.2.313
+
+- **Faster:** a prepared cell (`plate_cell`, `plate_partition`) with bound data
+  no longer repeats, at every evaluation, work that reads bound data alone.
+  Preparation computes it once at every position, as it does for the whole
+  kernel, and the cell reads its own position's value. This also holds for
+  `prepare!` with a cache and for `prepare_nonallocating`. Preparing the cell
+  therefore does more work than before. If that work throws at any position,
+  the cell stays as it was, so an error of a position that the cell does not
+  read is still not raised.
 
 ## 0.2.312
 

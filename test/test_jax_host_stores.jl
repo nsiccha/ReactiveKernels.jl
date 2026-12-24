@@ -76,15 +76,15 @@ foreach(on_the_host, (second_name, copy_kept, through_a_view, entries_through_a_
     return column
 end
 const first_child = prepare(first_of; have = (:B,), want = :column)
-@traceable by_column(x) = begin B = reshape(x, 2, 2) .* 1; t = first_column(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] + 100B[2, 2] end
-@traceable by_renamed_column(x) = begin B = reshape(x, 2, 2) .* 1; t = renamed_column(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] + 100B[2, 2] end
-@traceable by_two_helpers(x) = begin B = reshape(x, 2, 2) .* 1; t = column_of_a_column(B); B[1, 1] = 90.0; t[1] + B[1, 1] end
-@traceable by_flip(x) = begin B = reshape(x, 2, 2) .* 1; P = flipped(B); B[1, 2] = 90.0; P[2, 1] + B[1, 2] end
-@traceable by_collect(x) = begin B = reshape(x, 2, 2) .* 1; C = collected(B); B[1, 2] = 90.0; C[1, 2] + B[1, 2] end
-@traceable by_tuple(x) = begin B = reshape(x, 2, 2) .* 1; a, b = both_columns(B); B[:, 1] = b; B[:, 2] = a; B[1, 1] + 10B[1, 2] end
-@traceable by_closure(x) = begin B = reshape(x, 2, 2) .* 1; column = j -> B[:, j]; t = column(1); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] end
-@traceable by_child(x) = begin B = reshape(x, 2, 2) .* 1; t = first_child(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] end
-@traceable by_writing_helper(x) = begin B = reshape(x, 2, 2) .* 1; t = raised_column(B); B[1, 1] = 90.0; t[1] + B[1, 1] end
+@traceable by_column(x) = begin B = copy(reshape(x, 2, 2)); t = first_column(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] + 100B[2, 2] end
+@traceable by_renamed_column(x) = begin B = copy(reshape(x, 2, 2)); t = renamed_column(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] + 100B[2, 2] end
+@traceable by_two_helpers(x) = begin B = copy(reshape(x, 2, 2)); t = column_of_a_column(B); B[1, 1] = 90.0; t[1] + B[1, 1] end
+@traceable by_flip(x) = begin B = copy(reshape(x, 2, 2)); P = flipped(B); B[1, 2] = 90.0; P[2, 1] + B[1, 2] end
+@traceable by_collect(x) = begin B = copy(reshape(x, 2, 2)); C = collected(B); B[1, 2] = 90.0; C[1, 2] + B[1, 2] end
+@traceable by_tuple(x) = begin B = copy(reshape(x, 2, 2)); a, b = both_columns(B); B[:, 1] = b; B[:, 2] = a; B[1, 1] + 10B[1, 2] end
+@traceable by_closure(x) = begin B = copy(reshape(x, 2, 2)); column = j -> B[:, j]; t = column(1); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] end
+@traceable by_child(x) = begin B = copy(reshape(x, 2, 2)); t = first_child(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] end
+@traceable by_writing_helper(x) = begin B = copy(reshape(x, 2, 2)); t = raised_column(B); B[1, 1] = 90.0; t[1] + B[1, 1] end
 @traceable in_a_loop(x) = begin
     B = zeros(2, 2); s = 0.0
     for k in 1:3; t = first_column(B); B[1, 1] += x[k]; s += t[1]; end

@@ -890,7 +890,7 @@ module FlatPPLCellTests
 
 using Test
 import ReactiveKernels as RK
-using ReactiveKernels: @kernel, plate
+using ReactiveKernels: @kernel, @traceable, plate
 
 # These two methods model an application's contiguous block convention.
 ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i in 1:length(offsets)-1]
@@ -947,7 +947,8 @@ end
     packed = RK.flatppl_segments([[1, 2, 1], [1]])
     @test packed == (values=[1, 2, 1, 1], starts=[1, 0, 0, 1], ends=[3, 4], cells=[1, 1, 1, 2])
     @test_throws "empty outer column" RK.flatppl_segments(Vector{Int}[])
-    @test_throws "empty index cell" RK.flatppl_segments([[1], Int[]])
+    @test RK.flatppl_segments([Int[], [4, 0], Int[]]) ==
+          (values=[0, 4, 0, 0], starts=[2, 1, 0, 2], ends=[1, 3, 4], cells=[1, 2, 2, 3])
 
     data = (; z=collect(1.0:5.0), offsets=[0, 2, 5], dims=[(2,), (3,)],
             pick=[2, 1], ord=[1, 2], g=[[3, 1, 3], [2]], t=[[0.5, 0.1, 0.2], [0.3]],
@@ -1037,6 +1038,110 @@ end
         packed = map(RK.flatppl_segments, (; t, y))
         @test evaluate(src, (; d..., packed...)) ≈ RK.prepare(k; want=:total)(values(d)...)
     end
+end
+
+@traceable count_term(eta, n) = eta * n - exp(eta)
+@traceable trial_term(eta, n, k) = n >= k >= 0 ? k * eta - n * log1p(exp(eta)) : throw(ArgumentError("trials"))
+@kernel count_cells(z::Vector{Float64}, t::Vector{Vector{Float64}}, y::Vector{Vector{Int}}) = begin
+    means = plate(z, t) do a, ti
+        a .+ ti
+    end
+    sums = plate(means, y) do m, yi
+        terms = plate(yi, m) do n, eta
+            count_term(eta, n)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+@kernel trial_cells(z::Vector{Float64}, t::Vector{Vector{Float64}}, y::Vector{Vector{Int}},
+                    n::Vector{Vector{Int}}, extra::Vector{Int}) = begin
+    means = plate(z, t) do a, ti
+        a .+ ti
+    end
+    sums = plate(means, y, n, extra) do m, yi, ni, e
+        terms = plate(yi, ni, m, e) do k, j, eta, more
+            trial_term(eta, j + more, k)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+# No vector of these cells is computed.
+@kernel rate_cells(z::Vector{Float64}, y::Vector{Vector{Int}}) = begin
+    sums = plate(z, y) do a, yi
+        terms = plate(yi, a) do n, eta
+            count_term(eta, n)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+@kernel one_rate(a::Float64, y::Vector{Vector{Int}}) = begin
+    sums = plate(y) do yi
+        terms = plate(yi) do n
+            count_term(a, n)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+@kernel dotted_counts(z::Vector{Float64}, t::Vector{Vector{Float64}}, y::Vector{Vector{Int}}) = begin
+    sums = plate(z, t, y) do a, ti, yi
+        sum((a .+ ti) .* yi .- exp.(a .+ ti))
+    end
+    total = sum(sums)
+end
+@kernel cell_counts(y::Vector{Vector{Int}}) = begin
+    total = plate(y) do yi
+        length(yi)
+    end
+end
+@kernel joined_counts(a::Float64, y::Vector{Vector{Int}}) = begin
+    total = plate(y) do yi
+        vcat(a, yi)
+    end
+end
+@kernel cell_reads(z::Vector{Float64}, g::Vector{Vector{Int}}) = begin
+    total = plate(g) do gi
+        sum(z[gi])
+    end
+end
+
+@testset "The rows of a cell read integers such as counts" begin
+    text(k, d) = RK.flatppl_source(k, d; want=:total)
+    pack(x) = x isa Vector{<:Vector} ? RK.flatppl_segments(x) : x
+    function check(k, d)
+        src = text(k, d)
+        @test evaluate(src, map(pack, d)) ≈ RK.prepare(k; want=:total)(values(d)...)
+        src
+    end
+    d = (z=[0.2, -0.3], t=[[0.1, 0.5, 0.9], [0.4]], y=[[1, 0, 2], [3]])
+    @test evaluate(text(count_cells, d), map(pack, d)) ≈ -4.672948457068561
+    # Empty cells at the start, in the middle and at the end.
+    gaps(x::Vector{Vector{T}}) where {T} = [T[], x[1], T[], x[2], T[]]
+    e = (z=[0.7, 0.2, 0.1, -0.3, 0.6], t=gaps(d.t), y=gaps(d.y))
+    wide = (z=sin.(1:40), t=[cos.(1:i) for i in 1:40], y=[collect(1:i) for i in 1:40])
+    for k in (count_cells, dotted_counts)
+        @test check(k, d).text == check(k, e).text == check(k, wide).text
+    end
+    # A column of integers beside one integer per cell. The bound integers
+    # settle the check, for which a padding entry counts as the last real one.
+    n, extra = [[2, 1, 2], [3]], [1, 0]
+    trials = check(trial_cells, (; d..., n, extra))
+    @test check(trial_cells, (; e..., n=gaps(n), extra=[-9, 1, -9, 0, -9])).text == trials.text
+    @test_throws "trials" text(trial_cells, (; d..., n, extra=[1, -1]))
+    # A cell can read only its data and scalars.
+    @test check(rate_cells, (; d.z, d.y)).text == check(rate_cells, (; e.z, e.y)).text
+    @test check(one_rate, (; a=0.3, d.y)).text == check(one_rate, (; a=0.3, e.y)).text
+    lengths = text(cell_counts, (; e.y))
+    @test evaluate(lengths, (; y=pack(e.y))) == length.(e.y)
+    @test lengths.text == text(cell_counts, (; d.y)).text
+    # Vectors of a cell need equal lengths, and a gather needs an entry.
+    @test_throws "different cell layouts" text(count_cells, (; d..., y=[[1, 0], [2, 3]]))
+    @test_throws "column of empty cells" text(count_cells, (; d..., t=[Float64[], Float64[]], y=[Int[], Int[]]))
+    @test_throws "requires real scalars or vectors" text(joined_counts, (; a=0.5, d.y))
+    @test_throws "empty index cell" text(cell_reads, (; d.z, g=[[1], Int[]]))
 end
 
 end
@@ -1448,7 +1553,10 @@ emit(spec, data) = RK.flatppl_source(spec, data; want=:y, name=:predict)
                                (gathered_counts, (; z, groups), "port2"))
         src = emit(spec, data)
         @test src.dims == (3,)
-        @test endswith(src.text, "($port.ends .- cat([0], $port.ends)[indicesof($port.ends)])")
+        widths = "($port.ends .- cat([0], $port.ends)[indicesof($port.ends)])"
+        # Integers of a cell can be empty, positions of a gather cannot.
+        @test endswith(src.text, spec === counts ?
+            "ifelse.($port.starts[$port.ends] .== 2, 0, $widths)" : widths)
         @test RK.prepare(spec; want=:y)(values(data)...) == [3,1,2]
         @test emit(spec, (; data..., groups=fill([1,1], 500))).text == src.text
     end
