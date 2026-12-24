@@ -61,15 +61,16 @@ end
 end
 
 @testset "median and quantile" begin
+    # Not to the last digit: Statistics itself has changed how it rounds the position.
     for x in ([0.3, -1.0, 2.0, -1.0, 0.0], [4.0, 1.0, 1.0, 3.0], [2.5], [sin(7.3k) for k in 1:40], [5, 1, 9, 2])
         @test agrees(median, x)
         for p in (0.0, 0.05, 0.5, 0.95, 1.0)
-            @test agrees((x, p) -> quantile(x, p), x, p)
-            @test agrees((x, p) -> quantile(x, p; alpha = 0.5, beta = 0.3), x, p)
+            @test agrees((x, p) -> quantile(x, p), x, p; exact = false)
+            @test agrees((x, p) -> quantile(x, p; alpha = 0.5, beta = 0.3), x, p; exact = false)
         end
-        @test agrees(x -> quantile(x, (0.05, 0.5, 0.95)), x)
-        @test agrees((x, p) -> quantile(x, p), x, [0.05, 0.5, 0.95])
-        @test agrees(x -> quantile(sort(x), 0.3; sorted = true), x)
+        @test agrees(x -> quantile(x, (0.05, 0.5, 0.95)), x; exact = false)
+        @test agrees((x, p) -> quantile(x, p), x, [0.05, 0.5, 0.95]; exact = false)
+        @test agrees(x -> quantile(sort(x), 0.3; sorted = true), x; exact = false)
     end
     @test agrees(median, [3.0 1.0; 2.0 7.0])
     @test agrees(median, [1.0, NaN, 0.0])
