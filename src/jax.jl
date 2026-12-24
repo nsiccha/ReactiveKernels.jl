@@ -2481,7 +2481,7 @@ function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing)
         message = !scalar && (padded || !isempty(i.extent)) ?
             repr("BoundsError: index outside selected row") : repr("BoundsError: index outside array axis $dim")
         _jax_check_once!(ctx, valid, message) do
-            bounds = padded || !scalar ? nothing : _jax_static_integer_bounds(i)
+            bounds = padded || !scalar ? nothing : _jax_static_integer_bounds(_jax_history_value(i))
             if bounds !== nothing
                 lo, hi = bounds
                 lo == "1" && hi in lengths && return
@@ -2495,7 +2495,9 @@ function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing)
                 mark = length(ctx.scope.lines)
                 _jax_masked_check(ctx, _PyVal(valid, Bool), message)
                 _jax_unless_cell_verdict!(ctx, mark, () ->
-                    _jax_index_check_proof(ctx, i, one, n, !padded))
+                    _jax_index_check_proof(ctx, i, one, n, !padded)) && return
+                proof = padded || !scalar ? nothing : _jax_entry_range_proof(ctx, i, n)
+                proof === nothing || _jax_unless_proven!(ctx, mark, proof, nothing)
             end
         end
     end
@@ -13863,11 +13865,12 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     # A prepared integer array keeps its origin in the cell: shared, as the
     # array; mapped, as its entry at the cell's position, one position for
     # every argument the plate maps (`starts[i]:stops[i]` as `a:b` of a cell
-    # over `starts` and `stops`).
+    # over `starts` and `stops`). An index of a range has the range's ends.
     position = string("cell ", _JAX_CELL_POSITIONS[] += 1)
     cell_origins = Any[mapped[i] && v.origin isa _JaxRecordLayout ?
                        _JaxRecordLayout(v.origin.fields, "", 0) :
-                       mapped[i] ? _jax_selected_origin(v, cell_types[i], position) : v.origin
+                       mapped[i] ? something(_jax_selected_origin(v, cell_types[i], position),
+                                             _jax_range_ends(ctx, v), Some(nothing)) : v.origin
                        for (i, v) in enumerate(inputs)]
     masks = [_jax_padded_mask(v) for v in axis_inputs[padded]]
     masked = any(padded) && all(m -> m !== nothing, masks)
@@ -14507,7 +14510,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         push!(unpack, name)
         scan_rows.sequences[name] = inputs[i]
         inner.values[canon_id(body.graph, have[1 + k].id)] =
-            _jax_scan_element(name, inputs[i], entry_position)
+            _jax_scan_element(ctx, name, inputs[i], entry_position)
     end
     sequence_ids = Set(canon_id(p.graph, recipe.inputs[i].id) for i in iterated)
     for (k, i) in enumerate(shared)
@@ -14688,13 +14691,15 @@ _jax_scan_sequence(v::_PyVal, width) =
     width === nothing ? v.code : _py_atom(v.code) * "[:" * width * "]"
 
 # One element of a scan's sequence, as its step reads it. An index of
-# `eachindex(x)`/`axes(x, d)` (`Base.OneTo`) is at most the sequence's length,
-# a static bound, so a loop or generator up to it runs to that bound, masked.
-function _jax_scan_element(name::AbstractString, seq::_PyVal, position::String)
+# `eachindex(x)`, `axes(x, d)` or `a:b` lies between the range's ends, static
+# bounds: a loop or generator up to it runs to that bound, masked, and a read at
+# it is checked once, while tracing.
+function _jax_scan_element(ctx::_JaxContext, name::AbstractString, seq::_PyVal, position::String)
     E = eltype(seq.T)
-    seq.T isa Type && seq.T <: Base.OneTo ||
+    ends = _jax_range_ends(ctx, seq)
+    ends === nothing &&
         return _jax_with_origin(_PyVal(name, E), _jax_selected_origin(seq, E, position))
-    _PyVal(name, E, false, "", _py_atom(seq.code) * ".shape[0]")
+    _PyVal(name, E, false, "", "max(" * ends.hi.code * ", 0)", 0, ends)
 end
 
 # A scan with `history` (its step reads the outputs written so far, `earlier`):

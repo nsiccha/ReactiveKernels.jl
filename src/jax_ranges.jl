@@ -95,3 +95,25 @@ function _jax_entry_span(ctx::_JaxContext, a::_JaxOrigin, b::_JaxOrigin)
     end
     _jax_offset(_jax_offset(_jax_scaled(a.scale, span), "+", b.offset), "-", a.offset)
 end
+
+# --- the values an index can have -----------------------------------------------------
+
+# The ends of the entries of the range `seq` that a scan or a plate maps over, as static
+# Python code: `eachindex(x)` and `axes(x, 1)` from 1, `a:b` from its first index. A
+# padded range is stored as long as the longest, so its last end is that one's.
+function _jax_range_ends(ctx::_JaxContext, seq::_PyVal)
+    ctx.host === nothing && seq.T isa Type && seq.T <: AbstractUnitRange{<:Integer} || return nothing
+    first = seq.origin isa _JaxScanRange ? seq.origin.first : seq.T <: Base.OneTo ? "1" : return nothing
+    whole = match(r"^jnp\.arange\(1, ([A-Za-z_][A-Za-z0-9_.\[\]]*) \+ 1\)$", seq.code)
+    count = whole === nothing ? _py_atom(seq.code) * ".shape[0]" : String(whole[1])
+    last = first == "1" ? count : _py_infix("-", [_py_infix("+", [first, count]), "1"])
+    _JaxBetween(_PyVal(first, Int, true), _PyVal(last, Int, true))
+end
+
+# A static proof that the index `i`, an entry of the prepared data plus static integers,
+# is between 1 and `n`: `prepare_data` returns the least and the greatest entry.
+function _jax_entry_range_proof(ctx::_JaxContext, i::_PyVal, n::AbstractString)
+    o = _jax_history_value(i).origin
+    ctx.host === nothing && o isa _JaxOrigin && o.position !== nothing || return nothing
+    "(1 <= " * _jax_entry_bound(ctx, o, false) * " and " * _jax_entry_bound(ctx, o, true) * " <= " * n * ")"
+end
