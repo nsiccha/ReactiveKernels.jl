@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.294
+
+- **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one
+  or an error. Export a module again to get this.
+  - A row number outside a list of rows raises. `x[4]` of three rows gave the numbers of
+    another row, in the value and in the gradient.
+  - A local with a declared type converts every value it is given: `k::Int = 0.5` raises, and
+    `a::Float32 = x` rounds. So do the entries of `Int[a, b]` and of a typed comprehension.
+  - `sum` and `prod` of a generator without elements raise, as `sum(x[i] for i in 1:0)` does in
+    Julia. They gave 0 and 1. With `init` they give `init`.
+- **Fixed, an error for a valid program:** `reduce(vcat, cells)` over rows that an index selects
+  (`x[i]` for `i` in `which`) raised unless they had as many entries as the whole input.
+- `prepare_data` finds where the entries of joined rows are, also for rows whose lengths follow
+  from several inputs. The module searched for them at every call.
+- A branch on data runs only the arm that each cell takes also where the condition has a name,
+  `censored = y <= lo`.
+
 ## 0.2.293
 
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this.
