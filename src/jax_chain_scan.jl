@@ -582,7 +582,8 @@ end
 function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
     any(_jax_translation_only, inputs) && return nothing
     if ctx.mod.layout !== :chains
-        ctx.mod.layout === :padded && _jax_is_nested_sum(body) || return nothing
+        ctx.mod.layout === :padded || return nothing
+        _jax_is_nested_sum(body) || return _jax_row_statements(ctx, p, recipe, body, inputs, mapped)
     end
     isempty(body.checks) && isempty(recipe.op.axis_checks) || return nothing
     pos = findfirst(r -> r.op isa _AuthoredScanOp, body.recipes)
@@ -629,6 +630,73 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
         ordinary = () -> only(_jax_recipe(ctx, p, recipe, recipe.op, inputs; compact = false))
         return [_jax_conditional(ctx, condition, fast, ordinary)]
     end
+    merge!(outer.flat_positions, draft.flat_positions)
+    merge!(outer.chain_layouts, draft.chain_layouts)
+    append!(outer.lines, draft.lines)
+    result
+end
+
+# A cell that computes numbers of its row before it sums an inner plate:
+#
+#     mu = a + b * w; sum(plate(x, y, mu) do ... end)
+#
+# The numbers come from plates of their own, over the same arguments. What is left is an
+# inner plate and its sum, whose cells need no padding. `nothing` for any other cell.
+function _jax_row_statements(ctx, p, recipe, body, inputs, mapped)
+    length(body.recipes) > 2 && isempty(body.checks) && isempty(recipe.op.axis_checks) &&
+        !recipe.effectful && !any(r -> r.effectful, body.recipes) || return nothing
+    leading, rest = body.recipes[1:end-2], body.recipes[end-1:end]
+    _jax_is_nested_sum(_partial_subplan(body, body.have, body.want, rest)) || return nothing
+    id(v) = canon_id(body.graph, v.id)
+    read = Set(id(v) for v in first(rest).inputs)
+    ports = Set(id(v) for v in body.have)
+    computed = Value[o for r in leading for o in r.outputs if id(o) in read && !(id(o) in ports)]
+    isempty(computed) && return nothing
+    outer = ctx.scope
+    draft = _JaxScope(outer)
+    draft.indent = outer.indent
+    effects_mark = _jax_effects_mark()
+    plate(plan, values, axes, outputs) = Recipe(recipe.id, Tuple(values), outputs,
+        _authored_plate_op((; plan), Tuple(findall(!, axes)), ()), recipe.cost, nothing, false, recipe.source)
+    ctx.scope = draft
+    result = try
+        have, values = copy(body.have), Value[recipe.inputs...]
+        args, axes = _PyVal[inputs...], Bool[mapped...]
+        for o in computed
+            needed, recipes = Set((id(o),)), Recipe[]
+            known = Set(id(v) for v in have)
+            for r in Iterators.reverse(leading)
+                any(v -> id(v) in needed && !(id(v) in known), r.outputs) || continue
+                pushfirst!(recipes, r)
+                _each(v -> push!(needed, id(v)), r.inputs)
+            end
+            r = plate(_partial_subplan(body, copy(have), Value[o], recipes), values, axes, (Value(o.name, Any),))
+            ctx.recipe = r
+            number = _jax_recipe(ctx, p, r, r.op, args)
+            length(number) == 1 && isempty(only(number).extent) && only(number).T isa Type &&
+                only(number).T <: AbstractVector{<:Number} || _jax_error("a row's value is no number")
+            push!(have, o)
+            push!(values, Value(o.name, Any))
+            push!(args, _jax_bind!(ctx, o.name, only(number)))
+            push!(axes, true)
+        end
+        # The numbers have the length of all arguments' broadcast, so an argument that
+        # only they read can go.
+        kept = [i for i in eachindex(have) if id(have[i]) in read]
+        r = plate(_partial_subplan(body, have[kept], body.want, rest), values[kept], axes[kept], recipe.outputs)
+        _jax_compact_plate(ctx, p, r, r.op.kernel.plan, args[kept], axes[kept])
+    catch e
+        e isa JAXEmissionError || rethrow()
+        nothing
+    finally
+        ctx.scope = outer
+        ctx.recipe = recipe
+    end
+    if result === nothing
+        _jax_restore_effects!(effects_mark)
+        return nothing
+    end
+    union!(outer.used, draft.used)
     merge!(outer.flat_positions, draft.flat_positions)
     merge!(outer.chain_layouts, draft.chain_layouts)
     append!(outer.lines, draft.lines)
