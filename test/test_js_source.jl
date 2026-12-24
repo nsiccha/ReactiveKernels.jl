@@ -328,6 +328,10 @@ end
     y = js_c_sin(x)
     return y
 end
+@kernel js_dotted_c_call(x) = begin
+    y = @. js_c_sin(x) + 1
+    return y
+end
 @kernel js_fma(a, b) = begin
     y = fma(a, b, 1.0)
     return y
@@ -894,6 +898,14 @@ agree(a, b) = false
         end
         @test e isa ReactiveKernels.JSEmissionError
         @test occursin("C function `sin`", e.message) && occursin("js_c_sin", e.message)
+        # The recipe is quoted without the place of its macro call.
+        e = try
+            ReactiveKernels.js_source(js_dotted_c_call; have = (:x,), want = :y, types = (; x = Vector{Float64}))
+        catch err
+            err
+        end
+        @test e isa ReactiveKernels.JSEmissionError
+        @test occursin("recipe `y = @__dot__(js_c_sin(x) + 1)`", e.message)
         e = try
             ReactiveKernels.js_source(js_fma; have = (:a, :b), want = :y, types = (; a = Float64, b = Float64))
         catch err

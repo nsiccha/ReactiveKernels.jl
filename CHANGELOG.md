@@ -45,6 +45,11 @@ are recorded in the git history only.
   finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
   the programs' output. See
   [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
+- **Fixed:** `merge` and `compose` refused two kernels that compute one name by the same
+  statement if that statement calls a macro, such as `y = @. exp(x) + 1`. The macro call's
+  line number counted as a difference.
+- **Fixed:** error messages quote a statement with a macro call without its file and line
+  in front of the call.
 - The test suite builds its C++ gradients with it. 60 test files had spelled out the
   compiler calls, in variants that left out a pass or the last optimization.
 

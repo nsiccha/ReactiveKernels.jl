@@ -6241,8 +6241,9 @@ function _kernel_lift_plate_folds(statements, mod, locals)
 end
 
 # Error messages quote a statement as the user wrote it, type annotations
-# included, without line-number nodes.
-_kernel_shown_statement(ex) = ex isa Expr ? Base.remove_linenums!(deepcopy(ex)) : ex
+# included, without the places it was written at. `Base.remove_linenums!` keeps
+# the place of a macro call such as `@.`.
+_kernel_shown_statement(ex) = _display_expr(ex)
 
 function _kernel_forward_read(statement, name::Symbol, definition)
     line = string("`", _kernel_shown_statement(statement), "` reads `", name, "`, which ",

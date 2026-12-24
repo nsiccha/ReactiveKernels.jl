@@ -114,6 +114,26 @@ end
         end
     end
     @test_throws ArgumentError merge(formula_a, formula_c)
+    # Also with a macro call, which carries the line it was written on.
+    @kernel dotted_a(x::Float64, xs::Vector{Float64}, w::Vector{Float64}) = begin
+        y::Vector{Float64} = @. exp(xs) + x
+        s = plate(xs) do u
+            sum(@. u * w + 1)
+        end
+    end
+    @kernel dotted_b(x::Float64, xs::Vector{Float64}, w::Vector{Float64}) = begin
+        y::Vector{Float64} = @. exp(xs) + x
+        s = plate(xs) do u
+            sum(@. u * w + 1)
+        end
+    end
+    @test value(merge(dotted_a, dotted_b), (:y, :s), 0.5, [1.0, 2.0], [1.0, 2.0]) ==
+        (exp.([1.0, 2.0]) .+ 0.5, [5.0, 8.0])
+    @kernel dotted_c(x::Float64, xs::Vector{Float64}) = begin
+        y::Vector{Float64} = @. exp(xs) - x
+    end
+    text = message(() -> merge(dotted_a, dotted_c))
+    @test occursin("exp(xs) + x", text) && occursin("exp(xs) - x", text) && !occursin("#=", text)
     @kernel cheaper(x::Float64) = begin
         @recipe (cost = 0.25) y::Float64 = exp(x)
     end

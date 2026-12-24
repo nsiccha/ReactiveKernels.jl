@@ -959,6 +959,14 @@ end
                 return y
             end
         end, "`y::Int = x + 1` reads `x`, which a later statement defines", "move the definition")
+        # A macro call is quoted without the place it was written at.
+        @test refused(quote
+            @kernel begin
+                y = @. exp(x) + 1
+                x::Vector{Float64}
+                return y
+            end
+        end, "@kernel: `y = @__dot__(exp(x) + 1)` reads `x`")
         @test refused(quote
             @kernel begin
                 z::Int = y + 1
