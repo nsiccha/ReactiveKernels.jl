@@ -631,10 +631,7 @@ end
 @kernel ad_column(a::Matrix{Float64}, j::Int64) = begin result = dot(a[:, j], a[:, j]) end
 
 @testset "Ordinary reverse through slices and comprehensions" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         sources = [cpp_source(spec; want = :result, name, runtime = :portable)
@@ -658,13 +655,7 @@ end
         }
         """
         mktempdir() do dir
-            file, primal, reverse, library = (joinpath(dir, name) for name in
-                ("driver.cpp", "primal.ll", "reverse.bc", "reverse." * Libdl.dlext))
-            write(file, join(sources, "\n") * "\n" * driver)
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(join(sources, "\n") * "\n" * driver; dir))
             try
                 for n in (1, 2, 7)
                     v, w = collect(range(-1.0; step = 0.43, length = n)), collect(range(0.5; step = -0.27, length = n))

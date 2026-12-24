@@ -188,10 +188,8 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
         end
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing || !measured
+    (; clang, opt, plugin) = cpp_library_tools()
+    if any(isnothing, (clang, opt, plugin)) || !measured
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools (Linux)"
         return
     end
@@ -218,26 +216,17 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
     @test occursin("int wsrg_gradient_ws(rk_cpp_workspace* rk_workspace, const wsrg_inputs* rk_inputs, " *
         "double* rk_result_data, double* rk_q_gradient, double* rk_s_gradient);", cpp_header(record_gradient))
     mktempdir() do dir
-        file = joinpath(dir, "gradients.cpp")
-        write(file, gradients * record_gradient * COUNTER)
-        ll = joinpath(dir, "p.ll")
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $ll`)
         libraries = Pair{String,String}[]
-        # The caller's pool is the workspace's under RK_CPP_ENZYME_POOL.
-        pool_ll = joinpath(dir, "pool.ll")
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $EIGEN_INCLUDE -DRK_CPP_ENZYME_POOL -S -emit-llvm $file -o $pool_ll`)
-        function build(option, ll = ll)
-            e, o = joinpath(dir, "e$option.ll"), joinpath(dir, "o$option.bc")
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin $(isempty(option) ? String[] : [option]) -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $e`;
-                stderr = joinpath(dir, "enzyme$option.log")))
-            ok || return nothing
-            run(`$opt -passes=default\<O2\> $e -o $o`)
-            library = joinpath(dir, "gradients$option." * Libdl.dlext)
-            run(`$clang -shared -fPIC $o $WRAP -o $library`)
-            library
+        # The library with one of the plugin's options; `nothing` if it has no such option.
+        build(option; flags = String[]) = try
+            cpp_library(gradients * record_gradient * COUNTER; dir, name = "gradients$option", enzyme_flags = [option],
+                flags = ["-isystem"; EIGEN_INCLUDE; flags], link_flags = [WRAP])
+        catch e
+            e isa CppBuildError && occursin(r"Unknown command line argument|invalid value for|Cannot find option", e.output) || rethrow()
+            nothing
         end
-        library = build("")
-        library === nothing && error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
+        library = cpp_library(gradients * record_gradient * COUNTER; dir, name = "gradients",
+            flags = ["-isystem", EIGEN_INCLUDE], link_flags = [WRAP])
         # Enzyme makes the registered workspace functions external while it
         # reads them; `preserve-nvvm-end` makes them internal again, so two
         # such libraries or exported files do not both define them.
@@ -246,7 +235,8 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
         pooled = build("-enzyme-pool-allocations")
         pooled === nothing ? @test_skip("the plugin has no -enzyme-pool-allocations (libEnzyme e1fb0f5d or later)") :
             push!(libraries, "thread" => pooled)
-        caller = build("-enzyme-pool-allocations=caller", pool_ll)
+        # The caller's pool is the workspace's under RK_CPP_ENZYME_POOL.
+        caller = build("-enzyme-pool-allocations=caller"; flags = ["-DRK_CPP_ENZYME_POOL"])
         caller === nothing ? @test_skip("the plugin has no -enzyme-pool-allocations=caller (libEnzyme 58f5a678 or later)") :
             push!(libraries, "caller" => caller)
         # The exported C, without a pool and with the caller's: plain C that

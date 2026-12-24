@@ -129,22 +129,12 @@ end
     for (u, du) in zip(DENSITY_INPUTS, gradients)
         @test du ≈ [0.0 <= x <= 1.0 ? -2x : 0.0 for x in u]
     end
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         source = cpp_source(bounded_density; name=:density_ad, runtime=:portable, gradient=:u)
         mktempdir() do dir
-            file, ll, ell, bc, library = (joinpath(dir, "comparison" * ext)
-                for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source; dir))
             try
                 entry = Libdl.dlsym(handle, :density_ad_gradient)
                 for (u, expected) in zip(DENSITY_INPUTS, gradients)

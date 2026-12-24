@@ -242,21 +242,12 @@ end
     end
 
     @testset "static Enzyme gradients" begin
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if !isfile(plugin) || clang === nothing || opt === nothing
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
             mktempdir() do dir
-                unit, primal, reverse, library =
-                    (joinpath(dir, f) for f in ("unit.cpp", "unit.ll", "unit.bc", "unit." * Libdl.dlext))
-                write(unit, cpp_source(idioms_loss; want = :result, name = :idioms_loss, runtime = :portable,
-                                       gradient = :x))
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $unit -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
-                run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-                handle = Libdl.dlopen(library)
+                handle = Libdl.dlopen(cpp_library(cpp_source(idioms_loss; want = :result, name = :idioms_loss, runtime = :portable,
+                                       gradient = :x); dir))
                 try
                     native = prepare(idioms_loss; want = :result)
                     for (x, n, k) in (([0.5, 1.5, -0.25], 1, [1]), ([2.0, -1.0], 2, Int64[]), ([-0.0, 0.0, 3.0], 0, [2]))

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Exports `jax_driver`, `jax_has_checks` and `jax_requirements`. Needs ReactiveKernels
+  0.2.308.
+
 ## 0.1.0
 
 - The package exists. It loads ReactiveKernels, whose generator it names, and

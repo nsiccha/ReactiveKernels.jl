@@ -6,6 +6,7 @@ module TestExportedStructs
 using ReactiveKernels, Test
 import Eigen_jll
 include(joinpath(@__DIR__, "jax_python.jl"))
+include(joinpath(@__DIR__, "cpp_test_helpers.jl"))
 
 # A plain struct beside arrays, built by Julia's own constructor.
 struct Window
@@ -87,16 +88,9 @@ const EIGEN_INCLUDE = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
     isempty(override) ? joinpath(Eigen_jll.artifact_dir, "include", "eigen3") : override
 end
 # Static Enzyme, for the gradient entries: an LLVM 21 plugin and its tools.
-const ENZYME = let plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", ""),
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21")),
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    isempty(plugin) || clang === nothing || opt === nothing ? nothing : (; plugin, clang, opt)
-end
+const ENZYME = any(isnothing, cpp_library_tools()) ? nothing : cpp_library_tools()
 function run_cpp(sources, body; flags = `-O1`, enzyme = nothing)
-    mktempdir() do dir
-        file = joinpath(dir, "check.cpp")
-        check = joinpath(dir, "check")
-        write(file, join(sources, "\n"), """
+    source = join(sources, "\n") * """
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -105,15 +99,14 @@ int main() {
 $body
     return 0;
 }
-""")
+"""
+    mktempdir() do dir
         if enzyme === nothing
+            file, check = joinpath(dir, "check.cpp"), joinpath(dir, "check")
+            write(file, source)
             run(`$CXX -std=c++17 $flags -fno-exceptions -isystem $EIGEN_INCLUDE $file -o $check`)
         else
-            ll, differentiated, optimized = (joinpath(dir, "check" * ext) for ext in (".ll", ".e.ll", ".bc"))
-            run(`$(enzyme.clang) -std=c++17 -O2 -fno-exceptions -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $ll`)
-            run(`$(enzyme.opt) -load-pass-plugin=$(enzyme.plugin) -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $differentiated`)
-            run(`$(enzyme.opt) -passes=default\<O2\> $differentiated -o $optimized`)
-            run(`$(enzyme.clang) $optimized -o $check`)
+            check = cpp_program(source; dir, gradient = true, flags = ["-isystem", EIGEN_INCLUDE], tools = enzyme)
         end
         parse.(Float64, split(readchomp(`$check`)))
     end
