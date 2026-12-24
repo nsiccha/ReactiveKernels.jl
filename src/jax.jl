@@ -3720,7 +3720,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:while}, ex)
     _jax_settled_carry(() -> _jax_carried_while(ctx, ex.args[1], body), ctx, ex)
 end
 function _jax_carried_while(ctx::_JaxContext, condition_ex, body)
-    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    assigned = _jax_loop_carried_names(ctx, body)
     _jax_slot_aliases!(ctx, assigned)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n)])
     isempty(carried) && _jax_error("a `while` loop that assigns no outer local", _jax_where(ctx))
@@ -3774,8 +3774,14 @@ function _jax_carried_while(ctx::_JaxContext, condition_ex, body)
     end
     # A data first test may take no step where the loop runs.
     body_f = loop_function(:loop_body, () -> _jax_with_data_reach(!condition.static) do
+        outside = copy(ctx.locals)
+        _jax_hide_body_locals!(ctx, body)
         _jax_statements(ctx, body isa Expr && body.head === :block ? body.args : Any[body];
                         value = false)
+        # The next test reads the outer locals again.
+        _each(_jax_declared_locals!(Set{Symbol}(), body)) do n
+            haskey(outside, n) ? (ctx.locals[n] = outside[n]) : delete!(ctx.locals, n)
+        end
         _jax_carry_widens(ctx, carried, initial)
         next_condition = _jax_expr(ctx, condition_ex)
         "(" * join((ctx.locals[n].code for n in carried), ", ") * ", " * next_condition.code * ")"
@@ -3927,7 +3933,7 @@ function _jax_carried_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal;
         lo, hi, _, steps = _jax_loop_range(ctx, lo, hi; dynamic = true)
         isempty(steps) || return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
     end
-    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    assigned = _jax_loop_carried_names(ctx, body)
     _jax_slot_aliases!(ctx, assigned)
     targets = _jax_loop_targets(var)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n) && !(n in targets)])
@@ -3951,6 +3957,7 @@ function _jax_carried_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal;
         # A range with a data end may take no step where the loop runs.
         take_step() = _jax_with_data_reach(!(lo.static && hi.static)) do
             _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+            _jax_hide_body_locals!(ctx, body)
             statements = body isa Expr && body.head === :block ? body.args : Any[body]
             _jax_statements(ctx, statements; value = false)
             _jax_carry_widens(ctx, carried, initial)
@@ -4487,7 +4494,7 @@ _jax_live_loop(ctx::_JaxContext) = ctx.host === nothing ? _jax_active_condition(
 # inputs through `stop_gradient`, so a non-finite value there reaches neither.
 function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
                           steps::AbstractString; running = nothing)
-    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    assigned = _jax_loop_carried_names(ctx, body)
     _jax_slot_aliases!(ctx, assigned)
     targets = _jax_loop_targets(var)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n) && !(n in targets)])
@@ -4529,6 +4536,7 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
         _jax_with_guard(run, kept) do
             _jax_with_data_reach() do
                 _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+                _jax_hide_body_locals!(ctx, body)
                 _jax_statements(ctx, statements; value = false)
             end
         end
@@ -4706,6 +4714,14 @@ function _jax_carried_names!(ctx::_JaxContext, names::Set{Symbol}, ex)
     _jax_argument_writes!(names, ex, s -> haskey(ctx.locals, s),
                           head -> _jax_call_callee(ctx, head), _jax_written_arguments(ctx))
 end
+# Those a loop with this body carries. A name the body declares `local` is its
+# own in each pass, also where an outer local has the same name: the loop does
+# not carry that one, and the body does not see it (`_jax_hide_body_locals!`).
+# An outer loop still carries it, unchanged.
+_jax_loop_carried_names(ctx::_JaxContext, body) =
+    setdiff!(_jax_carried_names!(ctx, Set{Symbol}(), body), _jax_declared_locals!(Set{Symbol}(), body))
+_jax_hide_body_locals!(ctx::_JaxContext, body) =
+    _each(n -> delete!(ctx.locals, n), _jax_declared_locals!(Set{Symbol}(), body))
 
 # Julia's conditional opens no scope: a local first assigned in its arms is
 # defined after it on every path that assigned it. The locals every arm that

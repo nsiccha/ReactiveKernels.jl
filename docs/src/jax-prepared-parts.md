@@ -3,7 +3,7 @@
 Companion to [JAX host preparation](jax-host.md).
 
 `prepare_data` of a [JAX module](jax.md) runs every statement that reads data
-alone. Since 0.2.302 it also runs the data-only part of a statement that reads
+alone. Since 0.2.303 it also runs the data-only part of a statement that reads
 a parameter as well:
 
 ```@example prepared_parts
@@ -20,9 +20,9 @@ occursin("total_data1 = ssp.gammaln(y + 1)", source.text)
 
 `loggamma.(y .+ 1)` becomes the input `total_data1` of the functions, named
 after its statement. `prepare_data` returns it with the other inputs, so
-calls stay the same. An input that only such parts read is no longer among the
-functions' inputs; [`keep`](jax.md) returns it as well. The cells of a top-level plate over data are split the
-same way, with one number per cell.
+calls stay the same. An input that only such parts read is no longer among
+them; `keep = (:y,)` returns it as well. The cells of a top-level plate over
+data are split the same way, with one number per cell.
 
 A part must give floating-point numbers. These stay in the functions:
 

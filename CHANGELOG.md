@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.302
+## 0.2.303
 
 - **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one
   or an error. Export a module again to get this.
@@ -46,7 +46,7 @@ are recorded in the git history only.
   exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
   statement made every row as long as the longest.
 
-## 0.2.301
+## 0.2.302
 
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this.
   - `Diagonal(w) * r` gave `NaN` where a weight of zero met an infinite entry of another row.
@@ -71,6 +71,21 @@ are recorded in the git history only.
     with them leave the JAX functions.
 - The last digits can differ from older modules: products of three or more matrices follow
   Julia's order, and `prepare_data` computes `x^3` as `x * x * x`, as Julia does.
+
+## 0.2.301
+
+- `jax_source` and `cpp_source` of a loop whose body assigns the loop's own
+  variable. In Julia each pass binds the variable anew, and
+  `for i in a, j in b` binds both `i` and `j` anew in every pass. JAX kept an
+  assigned `i` for the next `j`, so its numbers were wrong without an error;
+  C++ did not compile, or was wrong too for a pattern such as
+  `for (i, v) in enumerate(x), j in b`. Both now give the numbers of `prepare`,
+  also with `break` and with inner ranges that read `i`.
+- `jax_source` of a loop whose body declares a name `local` that another
+  variable outside the loop has too: the outer one keeps its value. It took the
+  value of the last pass, also in loops over data that is known before the
+  kernel runs.
+- A loop that does neither is printed as before.
 
 ## 0.2.300
 
