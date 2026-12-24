@@ -209,4 +209,5 @@ size. Terms beyond `m` are masked before they read or multiply.
 When the positions are computed this way, the scan carries the whole path
 and shifts it at every step. The work therefore grows with the square of
 the number of steps. A plain lag such as `earlier[h+t-k]` keeps only the
-values it needs.
+values it needs, also in a sum over `k in 1:n`: `h` is `length(past)`, or
+`n` itself.
