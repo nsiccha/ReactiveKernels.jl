@@ -3966,7 +3966,7 @@ function _kernel_expand_dots(ex, mod)
         return expanded === nothing ? ex : _kernel_expand_dots(expanded, mod)
     end
     args = Any[_kernel_expand_dots(a, mod) for a in ex.args]
-    all(args[i] === ex.args[i] for i in eachindex(args)) ? ex : Expr(ex.head, args...)
+    _all_of(i -> args[i] === ex.args[i], eachindex(args)) ? ex : Expr(ex.head, args...)
 end
 
 # Julia's untyped vector and concatenation literals as ordinary Base calls.

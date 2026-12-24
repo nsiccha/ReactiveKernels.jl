@@ -44,9 +44,10 @@ end
     total = sum(terms)
 end
 weighted(u, data) = sum(u .* data.weights)
+# `last(terms)` keeps `terms` in a buffer: a loop that only adds needs none.
 @kernel bound_lengths(u::Vector{Float64}, data, x, scale) = begin
     terms = u[1] .* x .+ u[2]
-    total::Float64 = weighted(u, data) + scale * sum(abs2.(terms))
+    total::Float64 = weighted(u, data) + scale * sum(abs2.(terms)) + last(terms)
 end
 # Its buffered steps read only `u`, whose length does not change.
 @kernel lengths_fixed(u::Vector{Float64}, x::Vector{Float64}) = begin
@@ -124,14 +125,14 @@ end
         (; data, x, scale) = bindings[i]
         point = u .+ i
         y = point[1] .* x .+ point[2]
-        expected = sum(point .* data.weights) + scale * sum(abs2, y)
+        expected = sum(point .* data.weights) + scale * sum(abs2, y) + last(y)
         @test k(point) ≈ expected
         buffers = gl_buffers(k)
         g = similar(point)
         value, returned = ad_value_and_gradient!(ad, g, point)
         @test value ≈ expected
         @test returned === g
-        @test g ≈ data.weights .+ 2scale .* [sum(y .* x), sum(y)]
+        @test g ≈ data.weights .+ 2scale .* [sum(y .* x), sum(y)] .+ [last(x), 1.0]
         @test all(map(===, gl_buffers(k), buffers))
     end
     @test bindings == saved

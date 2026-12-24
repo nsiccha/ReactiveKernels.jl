@@ -546,17 +546,17 @@ end
 # then reads every entry again on each iteration: the weights `w = exp.(logw)`
 # that a plate over the components reads inside a plate over the rows.
 _cell_array_repeated(statements, i, names, aliases) =
-    any(((k, s),) -> k != i && !(k in aliases) && _cell_array_repeated(s, names, false),
-        enumerate(statements))
+    _any_of(((k, s),) -> k != i && !(k in aliases) && _cell_array_repeated(s, names, false),
+            enumerate(statements))
 function _cell_array_repeated(node, names::Set{Symbol}, inside::Bool)
     node isa Expr && !(node.head in (:quote, :inert)) || return false
     if inside && node.head === :call
         f = _cell_array_function(first(node.args))
         (f === Base.broadcastable || _rw_is_broadcasted(f)) &&
-            any(a -> a isa Symbol && a in names, @view node.args[2:end]) && return true
+            _any_of(a -> _symbol_in(a, names), @view node.args[2:end]) && return true
     end
-    inside |= node.head === :for || node.head === :while
-    any(a -> _cell_array_repeated(a, names, inside), node.args)
+    looped = inside || node.head === :for || node.head === :while
+    _any_of(a -> _cell_array_repeated(a, names, looped), node.args)
 end
 
 # Store the costly composed values of a program that are only gathered

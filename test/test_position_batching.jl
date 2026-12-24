@@ -185,7 +185,8 @@ end
     loop = expression.args[2].args[loop_index]
     # The sum can fold directly into the plate loop, eliminating transformed.
     has_plate_iteration(ex) = ex isa Expr &&
-        ((ex.head === :call && first(ex.args) == GlobalRef(ReactiveKernels, :_plate_cells)) ||
+        ((ex.head === :call && first(ex.args) in (GlobalRef(ReactiveKernels, :_plate_cells),
+                                                  GlobalRef(ReactiveKernels, :_plate_simd_cells))) ||
          any(has_plate_iteration, ex.args))
     @test has_plate_iteration(before_loop)
     @test !has_plate_iteration(loop)

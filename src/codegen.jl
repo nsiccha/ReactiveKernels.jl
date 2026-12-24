@@ -2370,7 +2370,7 @@ function _plate_shares_array_work(record)
         _all_of(v -> cid(v) in shared, r.inputs) || continue
         _any_of(v -> cid(v) in arrays, r.inputs) &&
             !(_has_source(r) && Meta.isexpr(r.source, :ref)) && return true
-        foreach(v -> push!(shared, cid(v)), r.outputs)
+        _each(v -> push!(shared, cid(v)), r.outputs)
     end
     false
 end
@@ -7578,7 +7578,7 @@ function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
     elseif _kernel_assignment_head(ex.head) || ex.head === :-> || ex.head === :function
         unknown(target)
     end
-    foreach(a -> _plate_cell_definitions!(definitions, a), _assignment_children(ex))
+    _each(a -> _plate_cell_definitions!(definitions, a), _assignment_children(ex))
     # After its header, which reads as an assignment.
     if ex.head === :for || ex.head === :generator
         for header in (ex.head === :for ? ex.args[1:1] : ex.args[2:end])
@@ -7642,7 +7642,7 @@ end
 # two: with equal axes, one linear index names the same cell in each.
 _plate_linear_arrays(types) = !isempty(types) &&
     _all_of(T -> T isa DataType && T <: Array && ndims(T) > 1, types) &&
-    allequal(map(ndims, types))
+    _all_of(T -> ndims(T) == ndims(first(types)), types)
 
 # `loop` with each `@simd` loop of its cells run over linear indices
 # (`_plate_linear_axes`). A loop whose cells read their index elsewhere, and

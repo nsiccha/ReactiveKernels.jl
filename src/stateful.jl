@@ -406,7 +406,7 @@ function _plate_slot_op(k)
     Meta.isexpr(signature, :tuple) && length(signature.args) >= 2 || return nothing
     slot = gensym(:slot)
     names = Any[Meta.isexpr(a, :(::), 2) ? a.args[1] : a for a in signature.args[3:end]]
-    all(a -> a isa Symbol, names) || return nothing
+    _all_of(a -> a isa Symbol, names) || return nothing
     allocated = 0
     similar_output = GlobalRef(@__MODULE__, :_plate_similar_output)
     written(x) = x

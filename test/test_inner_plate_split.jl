@@ -441,7 +441,8 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
                             bound = (; nu = df))
             @test C.calls[] == Int(df != Inf)
             @test !occursin("counted_term", actual_code(bound))
-            @test map(bound, xs) == expected
+            # The bound plate has one array, so its loop adds in vector lanes.
+            @test all(map((a, b) -> isapprox(a, b; rtol = 4eps()), map(bound, xs), expected))
             @test map(x -> gradient(bound, x), xs) == derivatives
             @test C.calls[] == Int(df != Inf)
         end
