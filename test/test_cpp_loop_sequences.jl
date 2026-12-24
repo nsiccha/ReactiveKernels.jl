@@ -1,11 +1,12 @@
 module CppLoopSequenceTests
 
 # What a `for` loop over arrays reads while its body changes them, and how often
-# `a[f(s)] += v` evaluates its index, in both C++ runtimes. Julia's loop runs over the arrays it started with: it sees each write
-# into them, also through `zip` and `enumerate`, which read their parts as an
-# iteration starts, and it goes on with them where the body assigns their name
-# another array. The exception runtime frees such an array, so its loop reads a
-# copy; where the body also writes entries, it is refused.
+# `a[f(s)] += v` evaluates its index, in both C++ runtimes. Julia's loop runs over
+# the arrays it started with: it sees each write into them, also through `zip` and
+# `enumerate`, which read their parts as an iteration starts, and it goes on with
+# them where the body assigns their name another array. The exception runtime frees
+# such an array, so its loop reads a copy; where the body also writes entries, it
+# is refused.
 
 using ReactiveKernels, Test
 using ReactiveKernels: cpp_source, CppEmissionError

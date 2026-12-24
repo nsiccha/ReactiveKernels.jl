@@ -130,7 +130,8 @@ end
 end
 
 source = cpp_source(drifted; want = :total, name = :drifted)
-prepare(drifted; want = :total)([1.0, 2.0, 3.0]), occursin("rk_cpp::copy", source)
+# Two copies: the one `drift` makes, and the one its loop reads.
+prepare(drifted; want = :total)([1.0, 2.0, 3.0]), count("rk_cpp::copy(", source)
 ```
 
 The exception runtime frees the first array at that assignment, so there the
