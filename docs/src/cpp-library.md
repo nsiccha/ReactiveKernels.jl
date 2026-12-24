@@ -36,8 +36,9 @@ Enzyme's plugin for LLVM, and the clang and `opt` of the same LLVM version.
 | `plugin` | `RK_CPP_ENZYME_PLUGIN` | none |
 
 A tool that is not there is `nothing`, so a test can skip on
-`any(isnothing, cpp_library_tools())`. Options of the plugin, such as
-`-enzyme-pool-allocations=caller`, go to `enzyme_flags`.
+`any(isnothing, cpp_library_tools())`. Options of the plugin go to `enzyme_flags`.
+`["-enzyme-pool-allocations=caller"]` ([C++ gradient entries](cpp-gradient.md))
+also needs `flags = ["-DRK_CPP_ENZYME_POOL"]`.
 
 `cpp_library` then runs four programs. To build without Julia, run the same ones:
 
@@ -60,4 +61,7 @@ with `-O2`.
 
 A program that is missing or fails is a `CppBuildError` with the commands and their
 output. `cpp_library(source; dir)` keeps the files of the build in the directory
-`dir`: the C++, the LLVM IR before and after Enzyme's pass, and the log.
+`dir`: the C++, the LLVM IR before and after Enzyme's pass, and the log. Give each
+library in one directory its own `name`. `Libdl.dlopen` returns a library that is
+already open under the same path, so a second build there would run the first one's
+code.

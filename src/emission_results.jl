@@ -102,11 +102,15 @@ const _JAX_FORK = "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93de
 The Python packages the module imports, as requirements `pip` takes, for the
 `dependencies` of a `pyproject.toml` or a `requirements.txt`.
 
-`jax` is a plain name for a module that runs on a released JAX. A module with a
-numerical failure (an ODE solve, a factorization of a matrix computed from
-parameters, a checked distribution argument), or with `runtime_checks = :nan`
-or `:checkify` and a runtime check, refuses one. There the requirement is a
-commit of our JAX fork, which needs `git` to install.
+`jax` is a plain name for a module that runs on a released JAX. A module that
+runs its functions through `checkify` refuses one: it can report a numerical
+failure (an ODE solve, a factorization with a
+`ReactiveKernels.FactorizationFailure`, a checked distribution argument), or it
+has a runtime check and `runtime_checks = :nan` or `:checkify`. There the
+requirement is a commit of our JAX fork, which needs `git` to install.
+
+The list holds the packages ReactiveKernels itself writes imports for: `jax`,
+`numpy`, `scipy`, `diffrax` and `equinox`. Add those your own translations import.
 
     write("requirements.txt", join(jax_requirements(src), "\n"))
 """

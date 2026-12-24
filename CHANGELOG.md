@@ -32,9 +32,9 @@ are recorded in the git history only.
   runtime returns status 11. `rk_cholesky_lower(A)` still throws a
   `PosDefException`, and a matrix that is not square is still an `ArgumentError`.
 - **Added:** `jax_requirements(source)` lists the Python packages a `jax_source`
-  module needs, as `pip` takes them. A module with a numerical failure refuses to
-  import on a released JAX, and its first requirement is then the commit of our JAX
-  fork that it runs on. The import error names the same requirement.
+  module needs, as `pip` takes them. A module that can report a numerical failure
+  through `checkify` refuses to import on a released JAX, and its first requirement
+  is then the commit of our JAX fork that it runs on. The import error names the same requirement.
 - **Added:** `cpp_wasm_runtime()` returns the JavaScript every module of
   `cpp_wasm_bindings` contains, without the layout of any entry. Its
   `bind(exports, entries)` takes the layout as data. The generated modules' `bind`

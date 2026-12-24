@@ -16,7 +16,7 @@ checks. Both native and JAX execution use ordinary backend differentiation;
 this callable has no custom AD rule.
 
 A matrix computed from parameters can lose its factor to rounding at a trial
-point. Pass a [`ReactiveKernels.FactorizationFailure`](@ref) there, and a
+point. Pass a `ReactiveKernels.FactorizationFailure` there, and a
 log-density target can reject the point instead of stopping:
 
     L = rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("K has no factor"))

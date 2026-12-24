@@ -43,7 +43,9 @@ together with any C++ of your own, into a shared library, and return its path.
   for example `["-lblas"]`.
 - `dir` keeps every file of the build: `name.cpp`, `name.log`, and for a gradient
   the LLVM IR before (`name.ll`) and after (`name.enzyme.ll`) Enzyme's pass. The
-  default is a temporary directory that Julia removes when it exits.
+  default is a temporary directory that Julia removes when it exits. Two libraries
+  in one directory need different names: `dlopen` returns the one already open
+  under a path.
 - `tools`: the programs to use, see [`cpp_library_tools`](@ref).
 
 A source without a gradient needs only a C++17 compiler: `tools.clang`, else `c++`.
@@ -51,8 +53,11 @@ A program that fails, or is missing, is a [`CppBuildError`](@ref) with its outpu
 """
 cpp_library
 
+# One string would be taken apart into its characters.
+const _CppFlags = Union{AbstractVector,Tuple}
+
 function Emission.emission(::CppTarget, ::typeof(cpp_library), source::AbstractString; name::AbstractString = "kernel",
-                           dir::AbstractString = mktempdir(), link_flags = String[], options...)
+                           dir::AbstractString = mktempdir(), link_flags::_CppFlags = String[], options...)
     _cpp_build(source, name * "." * Base.Libc.Libdl.dlext; name, dir, link_flags = ["-shared", "-fPIC", link_flags...],
                options...)
 end
@@ -61,10 +66,12 @@ end
 # program when `source` has a `main`.
 function _cpp_build(source::AbstractString, output::AbstractString; name::AbstractString = "kernel",
                     dir::AbstractString = mktempdir(), gradient::Bool = occursin("__enzyme_autodiff", source),
-                    exceptions::Bool = false, flags = String[], enzyme_flags = String[], link_flags = String[],
+                    exceptions::Bool = false, flags::_CppFlags = String[], enzyme_flags::_CppFlags = String[],
+                    link_flags::_CppFlags = String[],
                     tools = cpp_library_tools())
     file, primal, reverse, optimized, log, result =
         joinpath.(dir, (name * ".cpp", name * ".ll", name * ".enzyme.ll", name * ".bc", name * ".log", output))
+    mkpath(dir)
     write(file, source)
     rm(log; force = true)
     compile = ["-std=c++17", "-O2", "-fPIC", (exceptions ? () : ("-fno-exceptions",))..., flags...]
@@ -94,7 +101,13 @@ function _cpp_build_step(failure, command, log)
     ok = open(log; append = true) do io
         println(io, command)
         flush(io)
-        success(pipeline(command; stdout = io, stderr = io))
+        try
+            success(pipeline(command; stdout = io, stderr = io))
+        catch e
+            e isa Base.IOError || rethrow()     # no such program
+            println(io, e.msg)
+            false
+        end
     end
     ok || throw(CppBuildError(failure, read(log, String)))
     nothing

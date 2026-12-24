@@ -29,6 +29,9 @@ failure(f) = try f(); nothing catch e; e end
     e = failure(() -> cpp_library(entry(; gradient = :x); tools = NO_TOOLS))
     @test e isa CppBuildError && e.failure == "no clang and no opt and no plugin"
     @test occursin("cpp_library_tools", sprint(showerror, e))
+    e = failure(() -> cpp_library(entry(); tools = (; NO_TOOLS..., clang = joinpath(@__DIR__, "no-such-clang"))))
+    @test e isa CppBuildError && occursin("no-such-clang", e.output)
+    @test_throws TypeError cpp_library(entry(); flags = "-DTWICE=2")
     if Sys.which("c++") === nothing
         @test_skip "no C++ compiler"
     else
@@ -49,7 +52,8 @@ failure(f) = try f(); nothing catch e; e end
         root = Libdl.dlopen(cpp_library(throwing; exceptions = true))
         @test ccall(Libdl.dlsym(root, :checked_root), Float64, (Float64,), 4.0) == 2.0
         # A failed build shows the command and what the compiler printed.
-        mktempdir() do dir
+        mktempdir() do parent
+            dir = joinpath(parent, "new")
             e = failure(() -> cpp_library("int broken( {"; dir, name = "broken"))
             @test e isa CppBuildError && e.failure == "the C++ compiler failed"
             @test occursin("broken.cpp", e.output) && occursin("error", e.output)

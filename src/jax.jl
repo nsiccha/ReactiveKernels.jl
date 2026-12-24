@@ -15223,7 +15223,7 @@ budget or fails, a `ReactiveKernels.DistributionParameterFailure` for a
 distribution argument computed from a trial point, or a failed runtime
 check or factorization whose failure is a
 `ReactiveKernels.FactorizationFailure`, such as
-`_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
+`rk_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
 function's arguments), a module function raises, as the native program throws,
 except that the functions `rejecting` names (function names of `functions`,
 each with one WANT value) answer `-inf`, as a log density outside the model's

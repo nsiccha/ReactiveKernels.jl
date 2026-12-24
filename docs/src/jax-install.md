@@ -25,10 +25,11 @@ jax_requirements(jax_source(scaled_solve; want = :lp))
 ```
 
 The first requirement is now a commit of our fork
-[nsiccha/jax](https://github.com/nsiccha/jax). A module needs it if it reports a
-numerical failure (an [ODE solve](jax-ode.md), a factorization, a checked
-distribution argument) or uses `runtime_checks = :nan` or `:checkify` and has a
-[runtime check](jax-runtime-checks.md). No JAX release has the repaired
+[nsiccha/jax](https://github.com/nsiccha/jax). A module needs it if it can report
+a numerical failure (an [ODE solve](jax-ode.md), a factorization with a
+`FactorizationFailure` as above, a checked distribution argument), or if it has a
+[runtime check](jax-runtime-checks.md) and `runtime_checks = :nan` or `:checkify`.
+With `runtime_checks = :debug_check` it does not. No JAX release has the repaired
 `checkify`, so such a module refuses to import on one. Its error message names the
 same requirement.
 
