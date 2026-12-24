@@ -837,7 +837,7 @@ agree(a, b) = false
         body(name) = (i = findfirst("function " * name * "(", source);
                       source[i[1]:findnext("\n}\n", source, i[1])[end]])
         half = body("js_half_life")
-        @test occursin("< 60 ?", half) && !occursin("_rk_range", half) && !occursin(".stop", half)
+        @test occursin("> 60)", half) && !occursin("_rk_range", half) && !occursin(".stop", half)
         # dead code is left out: the loop over `1:0`, the branch on `JS_CHECKED`
         # and, in the helper specialized on `1:0`, everything after `isempty`
         @test count("while (true)", body("js_fixed_series")) == 3

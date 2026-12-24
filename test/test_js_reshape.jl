@@ -146,7 +146,11 @@ end
         for xs in (Float64[], collect(1.0:8.0), collect(1.0:32.0))]
     bodies = [replace(s, r"(?m)^const _rk_bound_.*\n\n" => "") for s in sources]
     @test all(==(first(bodies)), bodies)
-    @test count("Object.defineProperty", first(bodies)) == 1
+    # Where the module writes into no array, nobody can see whether a reshape
+    # shares its entries: it copies them, without an accessor for each. A module
+    # that writes shares them.
+    @test !occursin("Object.defineProperty", first(bodies))
+    @test count("Object.defineProperty", ownedsource) == 1
 end
 
 @testset "JavaScript matrix indexed column" begin
