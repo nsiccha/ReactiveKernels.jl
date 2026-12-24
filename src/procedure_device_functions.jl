@@ -259,7 +259,7 @@ _places(target) = target isa Symbol ? () : Meta.isexpr(target, (:(::), :...)) ? 
     Meta.isexpr(target, (:tuple, :parameters)) ? reduce(append!, map(_places, target.args); init = Any[]) : (target,)
 _takes_julias(ex, mod) = ex isa Expr && (ex.head === :(::) ? _names_array(ex.args[end], mod) : any(a -> _takes_julias(a, mod), ex.args))
 # A type that takes an `Array` and no array of the arena, also `DenseVector`.
-_is_julias(@nospecialize(T)) = T isa Type && T !== Union{} && any(U -> U isa Type && U <: DenseArray || _declares_array(U), Base.uniontypes(Base.unwrap_unionall(T)))
+_is_julias_array(@nospecialize(T)) = T isa Type && T !== Union{} && any(U -> U isa Type && U <: DenseArray || _declares_array(U), Base.uniontypes(Base.unwrap_unionall(T)))
 # Whether a declared type names a `Vector` somewhere, or one of `types`.
 _mentions_array(T, mod, types) = Meta.isexpr(T, :curly) ? any(a -> _mentions_array(a, mod, types), T.args) :
     T isa Symbol && T in types || _has_julias(_value_named(T, mod))
@@ -275,7 +275,7 @@ function _needs_julias(@nospecialize(T::Type), passed, known)
     (T isa Union || T === Union{} || passed) && return false
     D = Base.unwrap_unionall(T)
     D isa DataType && any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_julias(P), D.parameters) && return true
-    D isa DataType && !_ours_or_julias(parentmodule(D)) && isstructtype(D) && !isabstracttype(D) && any(_is_julias, fieldtypes(D))
+    D isa DataType && !_ours_or_julias(parentmodule(D)) && isstructtype(D) && !isabstracttype(D) && any(_is_julias_array, fieldtypes(D))
 end
 _ours_or_julias(m::Module) = m === (@__MODULE__) || m === ProceduresDevice || Emission.is_internal_module(m)
 
@@ -486,9 +486,9 @@ function _declared_arrays!(found, ex::Expr, mod)
     found
 end
 function _names_array(T, mod)
-    T isa Type && return _is_julias(T)
+    T isa Type && return _is_julias_array(T)
     Meta.isexpr(T, :curly) && return _names_array(T.args[1], mod) ||
         _last_name(T.args[1]) in (:Tuple, :NamedTuple, :Union) && any(a -> _names_array(a, mod), T.args[2:end])
     (T isa Symbol || T isa GlobalRef || Meta.isexpr(T, :.)) && mod !== nothing || return false
-    _is_julias(_kernel_resolve_binding(mod, T))
+    _is_julias_array(_kernel_resolve_binding(mod, T))
 end
