@@ -894,6 +894,42 @@ end
     ifelse(abs(power) >= floatmin(power) || iszero(base), typemax(UInt64), zero(UInt64))
 @inline _plate_power_range_key(power, base, factor) = zero(UInt64)
 
+# A condition the cells share is decided once only where that changes nothing a
+# caller observes (CONTRIBUTING.md, Lazy branches): each call in it of a function
+# from outside Base and this package is asked for its effects first
+# (`_plate_condition_effect_free`), and the plate's own loop runs, which calls
+# it for each cell, unless it has none. Collects those questions. False where an
+# operand's type is not known without evaluating it.
+function _spf_effect_queries!(queries::Vector{Any}, e, ops)
+    e isa Expr && !(e.head in (:quote, :inert)) || return true
+    _all_of(a -> _spf_effect_queries!(queries, a, ops), e.args) || return false
+    e.head === :call && !_spf_known_callee(e.args[1], ops) || return true
+    types = Any[_spf_operand_type(a) for a in @view e.args[2:end]]
+    _any_of(isnothing, types) && return false
+    push!(queries, Expr(:call, GlobalRef(@__MODULE__, :_plate_condition_effect_free), e.args[1], types...))
+    true
+end
+
+function _spf_known_callee(callee, ops)
+    f = _rw_resolve(callee, @__MODULE__)
+    slot = f === nothing ? _callable_slot(callee) : nothing
+    slot === nothing || slot > length(ops) || (f = ops[slot])
+    f isa Union{Function,Type} || return false
+    root = Base.moduleroot(_parentmodule(f))
+    root === Base || root === Core || root === Base.moduleroot(@__MODULE__) || root === LogExpFunctions
+end
+
+# The type of a shared operand, as an expression that evaluates none of its calls.
+function _spf_operand_type(e)
+    e isa Expr || return Expr(:call, GlobalRef(Core, :Typeof), e)
+    f = e.head === :call ? e.args[1] : e.head === :ref ? _spf_ref(:getindex) :
+        e.head === :tuple ? GlobalRef(Core, :tuple) : nothing
+    f === nothing && return nothing
+    types = Any[_spf_operand_type(a) for a in (e.head === :call ? @view(e.args[2:end]) : e.args)]
+    _any_of(isnothing, types) && return nothing
+    Expr(:call, GlobalRef(@__MODULE__, :_promote_op), f, types...)
+end
+
 # The factored form of one plate loop, or `nothing`.
 function _spf_plate(ex::Expr, ops, recipes = nothing)
     plate = _index_run_simd_plate(ex)
@@ -930,6 +966,11 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
         Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term))])
     condition = Expr(:call, _spf_ref(:>), count, 0)
     for (atom, value) in atoms
+        queries = Any[]
+        _spf_effect_queries!(queries, atom, ops) || return nothing
+        for query in queries
+            condition = Expr(:&&, condition, query)
+        end
         condition = Expr(:&&, condition, value ? atom : Expr(:call, _spf_ref(:!), atom))
     end
     condition = Expr(:&&, condition, Expr(:call, GlobalRef(Core, :isa), accumulator, _spf_ref(:Number)))

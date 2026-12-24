@@ -831,6 +831,57 @@ end
     end
 end
 
+# A condition that only shared values reach is decided once per call, unless
+# deciding it once changes what a caller observes (CONTRIBUTING.md, Lazy
+# branches): one that counts its calls runs for each cell, in the plate's own
+# loop.
+const GUARD_CALLS = Ref(0)
+counting_guard(s) = (GUARD_CALLS[] += 1; s > 0)
+plain_guard(s) = s > 0 && isfinite(s)
+@kernel counted_guard(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        counting_guard(si) ? xi * yi * log(si) : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel counted_guard_of_call(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        si > -5 && counting_guard(exp(si) - 1) ? xi * yi * si : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel plainly_guarded(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        plain_guard(si) ? xi * yi * log(si) : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+
+@testset "a condition with an effect runs for each cell" begin
+    for (spec, value) in ((counted_guard, (y, s, x) -> sum(x .* y .* log(s))),
+                          (counted_guard_of_call, (y, s, x) -> sum(x .* y .* s)))
+        k = prepare(spec)
+        for (y, s, calls) in ((Y, 1.7, length(Y)), (Y, -0.2, length(Y)), (Float64[], 1.7, 0))
+            GUARD_CALLS[] = 0
+            result = k(y, s, 0.3)
+            @test GUARD_CALLS[] == calls
+            @test s < 0 && !isempty(y) ? result === -Inf : result ≈ value(y, abs(s), 0.3)
+        end
+    end
+    @test !RK._plate_condition_effect_free(counting_guard, Float64)
+    @test RK._plate_condition_effect_free(plain_guard, Float64)
+    k = prepare(plainly_guarded)
+    @test _factored(k) && occursin("_plate_condition_effect_free", _code(k))
+    @test k(Y, 1.7, 0.3) ≈ sum(0.3 .* Y .* log(1.7))
+    @test k(Y, -0.2, 0.3) === -Inf
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, 1.7, 0.3; active = (:s, :x))
+    @test all(isapprox.(values(last(ad_value_and_gradient(ad, Y, 1.7, 0.3))),
+                        (0.3 * sum(Y) / 1.7, log(1.7) * sum(Y))))
+end
+
 @testset "the opt-in plate reverse keeps the factored sum" begin
     # The generated reverse reads the loop the factoring keeps in its fallback
     # arm, so the prepared program is factored with it on or off.
