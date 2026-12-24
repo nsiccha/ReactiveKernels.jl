@@ -24,17 +24,19 @@ are recorded in the git history only.
 
 ## 0.2.286
 
-- **Fixed, wrong results:** four kinds of programs of `cpp_source` gave other
+- **Fixed, wrong results:** five kinds of programs of `cpp_source` gave other
   numbers than Julia.
   - A Bool times a float that is infinite or NaN gave NaN. As in Julia, `false * x`
     is now zero, so `sum((y .== 0) .* log.(p))` leaves out the entries where `p`
     is 0 and `y` is not. `false + -0.0` stays `-0.0`. Complex numbers follow the
     same rule.
   - `a * b * x` and `a + b + x` of numbers of several types used the widest type
-    from the start. Each step now has the type of its two operands, so two `Int8`
-    wrap before they meet a float, as in Julia.
+    from the start. Each step now has the type of its two operands, so two `Int32`
+    wrap before they meet an `Int64`, as in Julia.
   - A loop over `zip(y, ...)`, or over `enumerate(y)` with one name for the pair,
     did not see what its body wrote into `y`.
+  - A loop over a vector of tuples or complex numbers read an entry again after its
+    body had written it. Julia keeps the value it read first.
   - `b[f(s)] += v` called `f` twice, which showed where `f` changes `s`. It now calls
     it once.
 - **Fixed:** in the default runtime of `cpp_source`, a loop whose body assigns the

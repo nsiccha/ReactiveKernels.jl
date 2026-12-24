@@ -2187,7 +2187,11 @@ function _cpp_statement!(ctx, ex)
             head = length(ctx.lines)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
-            _cpp_line!(ctx, "for (" * _cpp_range_element(iterator_type, name, iterator.args[1], ex.args[2]) *
+            # The body may write the entry it runs at, which Julia has read before.
+            # An entry that holds an array is not replaced (`_cpp_element_needs_alias`).
+            entry = iterator_type == "auto&" && !_cpp_holds_array(element) ? _cpp_name!(ctx, :entry) : nothing
+            _cpp_line!(ctx, "for (" * (entry === nothing ?
+                _cpp_range_element(iterator_type, name, iterator.args[1], ex.args[2]) : "const auto& " * entry) *
                        " : " * sequence * ") {")
             child = _cpp_loop!(ctx, ex) do
                 local child = _cpp_subcontext(ctx)
@@ -2197,6 +2201,8 @@ function _cpp_statement!(ctx, ex)
                 delete!(child.declarations, iterator.args[1])
                 delete!(child.pending, iterator.args[1])
                 _cpp_collect_declarations!(child, ex.args[2])
+                entry === nothing || _cpp_line!(child,
+                    _cpp_range_element("auto", name, iterator.args[1], ex.args[2]) * " = " * entry * ";")
                 local iteration = _CppValue(name, eltype(iterable.T))
                 if haskey(child.declarations, iterator.args[1]) &&
                         !(iteration.T <: child.declarations[iterator.args[1]])

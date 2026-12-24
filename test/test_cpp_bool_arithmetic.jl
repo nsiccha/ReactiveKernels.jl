@@ -3,8 +3,8 @@ module CppBoolArithmeticTests
 # `+` and `*` of a Bool and a float, and of numbers of several types, in both C++
 # runtimes. Julia's `false * x` is a zero for every `x`, an infinite or NaN one
 # too, and `false + -0.0` stays `-0.0`. `a * b * c` folds from the left, each
-# step in the type of its two operands, so a small integer wraps before it meets
-# a wider one. C++ would convert the Bool to 0 or 1 and promote the integers.
+# step in the type of its two operands, so two `Int32` wrap before they meet a
+# wider number. C++ would convert the Bool to 0 or 1 and widen the integers.
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source
@@ -36,9 +36,10 @@ end
 @kernel masked_total(c::V, x::V) = begin r = masked_loop(c, x) end
 
 # Numbers of several types.
-@kernel narrow_product(c::V, x::V) = begin r = Int8.(c) .* Int8.(c) .* x end
-@kernel narrow_sum(c::V, x::V) = begin r = UInt8.(c) .+ UInt8.(c) .+ x end
-@kernel narrow_wide(c::V, x::V) = begin r = Float64.(Int8.(c) .* Int8.(c) .* Int64.(x)) end
+@kernel narrow_product(c::V, x::V) = begin r = Int32.(c) .* Int32.(c) .* x end
+@kernel narrow_sum(c::V, x::V) = begin r = Int32.(c) .+ Int32.(c) .+ x end
+@kernel narrow_wide(c::V, x::V) = begin r = Float64.(Int32.(c) .* Int32.(c) .* Int64.(x)) end
+@kernel narrow_wide_sum(c::V, x::V) = begin r = Float64.(Int32.(c) .+ Int32.(c) .+ Int64.(x)) end
 
 @kernel zero_counts(y::Vector{Int64}, p::V) = begin
     total = sum((y .== 0) .* log.(p))
@@ -46,12 +47,12 @@ end
 
 const MASKS = (; masked, masked_right, masked_scaled, masked_twice, shifted, shifted_right, shifted_twice,
                subtracted, masked_single, masked_complex, shifted_complex, masked_total)
-const MIXED = (; narrow_product, narrow_sum, narrow_wide)
+const MIXED = (; narrow_product, narrow_sum, narrow_wide, narrow_wide_sum)
 const C = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
 const X = [Inf, -Inf, NaN, -0.0, 2.5, Inf, NaN, -0.0, -3.0]
 
 fixtures(name) = haskey(MASKS, name) ? ((C, X), (Float64[], Float64[])) :
-    name === :narrow_sum ? (([200.0, 3.0], [1.0, 1.0]),) : (([100.0, 3.0], [1.0, 1.0]),)
+    (([2.0^20, 3.0], [1.0, 1.0]), ([Float64(typemax(Int32)), 3.0], [1.0, 1.0]))
 
 function compiled(f, sources, runtime)
     compiler = Sys.which("c++")

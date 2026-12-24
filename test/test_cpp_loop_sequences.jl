@@ -95,6 +95,26 @@ end
     t
 end
 
+# The entry is a tuple or a complex number, read before the body writes it.
+@traceable function tuple_write(x)
+    pairs = [(v, 2.0 * v) for v in x]
+    t = 0.0
+    for p in pairs
+        pairs[1] = (100.0, 100.0)
+        t += p[1] + p[2]
+    end
+    t
+end
+@traceable function complex_write(x)
+    z = [complex(v, 1.0) for v in x]
+    t = 0.0
+    for v in z
+        z[1] = complex(100.0, 2.0)
+        t += real(v) + imag(v)
+    end
+    t
+end
+
 # --- the body assigns the name of the array another one ---
 @traceable function assigned(x)
     y = copy(x)
@@ -195,6 +215,8 @@ end
 @kernel k_zip_exits(x::V) = begin r = zip_exits(x) end
 @kernel k_enumerate_write(x::V) = begin r = enumerate_write(x) end
 @kernel k_enumerate_entry(x::V) = begin r = enumerate_entry(x) end
+@kernel k_tuple_write(x::V) = begin r = tuple_write(x) end
+@kernel k_complex_write(x::V) = begin r = complex_write(x) end
 @kernel k_assigned(x::V) = begin r = assigned(x) end
 @kernel k_assigned_enumerate(x::V) = begin r = assigned_enumerate(x) end
 @kernel k_assigned_zip(x::V) = begin r = assigned_zip(x) end
@@ -206,7 +228,7 @@ end
 @kernel k_updated_end(x::V) = begin r = updated_end(x) end
 
 const KERNELS = (; k_zip_write, k_zip_entry, k_zip_nested, k_zip_unequal, k_zip_exits, k_enumerate_write,
-                 k_enumerate_entry, k_assigned, k_assigned_enumerate, k_assigned_zip, k_assigned_arm,
+                 k_enumerate_entry, k_tuple_write, k_complex_write, k_assigned, k_assigned_enumerate, k_assigned_zip, k_assigned_arm,
                  k_assigned_inner, k_assigned_after, k_updated_effect, k_updated_end)
 const INPUTS = (V[], [3.0], [0.0, 10.0, 20.0], collect(-2.0:8.0))
 
