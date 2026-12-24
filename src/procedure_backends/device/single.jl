@@ -128,9 +128,11 @@ of the arrays to keep. Every method prepared with it keeps arrays of its own.
 struct OnArrays{F,K<:Tuple}
     f::F
     kept::K
-    OnArrays(f, examples...) = (kept = map(x -> x isa AbstractArray ? OwnResult(Array(x)) : nothing, examples);
+    OnArrays(f, examples...) = (kept = map(x -> x isa AbstractArray ? OwnResult(_own_arrays(x)) : nothing, examples);
         new{typeof(f),typeof(kept)}(f, kept))
 end
+_own_arrays(x::AbstractArray) = Array(x)
+_own_arrays(x::AbstractArray{<:AbstractArray}) = map(_own_arrays, Array(x))
 _with_own_arrays(c) = c
 _with_own_arrays(c::OnArrays) = OnArrays(c.f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
 _with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.mapped)

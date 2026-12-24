@@ -390,7 +390,31 @@ What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
 device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
-    Tuple(device_callee(c, externals) for c in callees(p))
+    (written = _written_results(p); Tuple(_with_own_results(device_callee(c, externals), c in written) for c in callees(p)))
+# The callees whose results a step written with `in_place = true` may change. A kernel's
+# join of a list can be the list's own entries, so such a step gets a copy.
+function _written_results(p::Procedure)
+    names, calls = Set{Symbol}(), Tuple{Call,Bool}[]
+    collect_steps(steps) = for (k, s) in enumerate(steps)
+        s isa ReplaceSlice && s.in_place && push!(names, s.destination)
+        # `update_in_place` has put the copies that are needed right behind a call.
+        s isa Call && push!(calls, (s, k < length(steps) && steps[k+1] isa Copy && steps[k+1].source in s.outputs))
+        foreach(collect_steps, Procedures.blocks(s))
+    end
+    collect_steps(p.body)
+    isempty(names) && return Set{Callee}()
+    grown = -1
+    while grown != length(names)
+        grown = length(names)
+        foreach(s -> _add_sources!(names, s), p.body)
+    end
+    Set{Callee}(s.callee for (s, copied) in calls if !copied && any(in(names), s.outputs))
+end
+function _add_sources!(names, s)
+    s isa Assign && foreach((d, n) -> d in names && push!(names, n), s.destinations, s.sources)
+    foreach(b -> foreach(x -> _add_sources!(names, x), b), Procedures.blocks(s))
+end
+_with_own_results(f, written::Bool) = f
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
 device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
 

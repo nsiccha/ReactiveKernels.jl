@@ -26,12 +26,20 @@ are recorded in the git history only.
 
 - `wgsl_source` and the device form take lists of vectors of different lengths,
   `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
-  an array of arrays. A kernel can also make such a list with a comprehension and join
-  it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
+  an array of arrays. A kernel can also make such a list with a comprehension or a
+  `plate` that has a vector per cell, and join it with `reduce(vcat, cells)`, which
+  copies nothing. `prepare_nonallocating` runs a
   method with such a kernel without allocation after the first call.
   `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
 - An item of a shader that needs more storage than it has always gives -1. Before, it
   gave another number where that happened inside a kernel.
+- An input declared with an abstract type, such as `AbstractVector{Vector{Int64}}`,
+  is accepted in the device form as in native Julia. Before, it was a `MethodError`.
+- A comprehension in a shader whose cells hold arrays without being vectors of numbers,
+  such as a list of lists, is refused. Before, cells could read each other's entries.
+- `DeviceGradient` takes vectors of a list and lists beside the parameters, and densities
+  that make a list with a comprehension or a `plate`.
+- `ProceduresDevice.OnArrays` no longer writes to the vectors of an example list.
 - `wgsl_source` names an input whose type a shader cannot take, in a
   `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
 - The JavaScript module of `wgsl_source` suits a page that runs the same shader

@@ -60,6 +60,24 @@ Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], [4, 3, 
 - **`storage`:** longer lists than in the example can need more memory, and then `failures` is -1. Make the example as long as the longest list, or give `run` the numbers that one item may hold at a time: `storage: { Float64: 200, Int64: 50 }`.
 - **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
 
+A `plate` with a vector per cell gives such a list too. Each cell can take several steps, and what they need in memory is free again for the next cell:
+
+```@example webgpu
+@kernel by_plate(x::Vector{Float64}, rows::Vector{Vector{Int}}, rates::Vector{Float64}) = begin
+    parts::Vector{Vector{Float64}} = plate(rows, rates) do r, rate
+        seen = x[r]
+        decayed = seen .* exp(-rate)
+        decayed ./ (1 + sum(decayed))
+    end
+    joined::Vector{Float64} = reduce(vcat, parts)
+end
+
+wgsl_source(by_plate, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]], [0.1, 0.2];
+            want = :joined, shared = (:rows,)) isa WGSLSource
+```
+
+The cells of a list are vectors of numbers. A list of lists, or of tuples that hold a vector, is refused when a kernel makes one.
+
 ## Plates, scans and records
 
 A `plate`, a `scan` and a comprehension can fill an array with numbers, tuples or records:
