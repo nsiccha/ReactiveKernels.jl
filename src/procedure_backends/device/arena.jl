@@ -78,11 +78,12 @@ function status end
 # The pointer's type is a parameter for Enzyme, which looks through the arguments of a
 # gradient at each call: Julia infers that walk only for types that it finds in the type of
 # the argument, and looks up the others while it runs, which allocates.
-struct OwnCounters{Watched,P<:Ptr{Int}}
+# `Kept` are those of a density whose gradient is taken (`_keeping`).
+struct OwnCounters{Watched,P<:Ptr{Int},Kept}
     at::P
     n::Int
 end
-OwnCounters{Watched}(at::P, n::Int) where {Watched,P<:Ptr{Int}} = OwnCounters{Watched,P}(at, n)
+OwnCounters{Watched}(at::P, n::Int) where {Watched,P<:Ptr{Int}} = OwnCounters{Watched,P,false}(at, n)
 _own_numbers(n::Int) = 4n
 # With the alignment said: `unsafe_load` promises none, and a GPU then reads a
 # number byte by byte.
@@ -364,14 +365,16 @@ end
 @inline _position(dims::Tuple, index) = (first(dims) == 1 ? 1 : first(index)) +
     first(dims) * (_position(Base.tail(dims), Base.tail(index)) - 1)
 
-# Every array in a value, at any depth of tuples, views and other plain structures.
-function _arrays(@nospecialize(T), code)
-    T <: ArenaArray && return Any[(T, code)]
+# Every array in a value, at any depth of tuples, views and other plain structures. `also`
+# are other arrays to find.
+function _arrays(@nospecialize(T), code, @nospecialize(also) = Union{})
+    T <: Union{ArenaArray,also} && return Any[(T, code)]
     isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray,Type}) || return Any[]
-    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(_held_types(T))); init = Any[])
-    ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
+    found = reduce(vcat, (_arrays(F, :(getfield($code, $k)), also) for (k, F) in enumerate(_held_types(T))); init = Any[])
+    ismutabletype(T) || return found
+    any(((A, _),) -> A <: ArenaArray, found) && throw(ProcedureError("a ", nameof(T),
         " holds an array that the device form moves; hold it in a tuple or another immutable value"))
-    found
+    Any[]
 end
 # The types of what a value of type `T` holds: of an array on Julia's heap, its entries.
 _held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory ? (eltype(T),) : fieldtypes(T)
@@ -703,3 +706,56 @@ end
     mine = _place(T, arena.buffers)
     _marks_after(arena, ntuple(k -> k == mine ? max(marks[k], v.before + length(v)) : marks[k], Val(length(marks))), others...)
 end
+
+# --- after a pass of a loop -----------------------------------------------------------
+
+# What a pass of a loop in a kernel's code took goes back as after a pass of a method's own
+# loop, with `compact` (`_with_after_pass`). A name can hold an array that all slots share
+# before the loop and one of the slot's own after a pass, or `nothing` at first. A tuple of
+# such values has no type that is known when the code is compiled. So `compact_places` gets
+# the places of each name's arrays as an argument, which are of one type for a shared array
+# and one of the slot's own, and it gives the new ones as plain numbers.
+_to_place(@nospecialize(T), B) = Any[(A, a) for (A, a) in _arrays(T, :x, SharedArray) if A <: ArenaArray || any(b -> eltype(b) === eltype(A), B.parameters)]
+@generated function places(arena::Arena{B}, x) where {B}
+    found = (A <: ArenaArray ? :(ArenaArray{$(eltype(A))}($a.arena, $a.before, (length($a),))) : :(no_entries(arena, $(eltype(A)), Val(1))) for (A, a) in _to_place(x, B))
+    Expr(:block, Expr(:meta, :inline), Expr(:tuple, found...))
+end
+# As many numbers for few arrays as for none.
+@generated function compact_places(arena::Arena, marks::Tuple, kept::Vararg{Tuple,N}) where {N}
+    new = Any[:(kept[$i][$j].before) for i in 1:N for j in 1:fieldcount(kept[i])]
+    Expr(:block, Expr(:meta, :inline), :(kept = compact(arena, marks, kept)), Expr(:tuple, new..., (0 for _ in length(new)+1:nextpow(2, max(length(new), 4)))...))
+end
+# The value of a name with its arrays at the places that stand in `new` after the first `k`.
+@generated function at_places(arena::Arena{B}, x, new::Tuple, k::Int) where {B}
+    place = Dict{Any,Any}(a => :(@inbounds new[k + $j]) for (j, (A, a)) in enumerate(_to_place(x, B)) if A <: ArenaArray)
+    Expr(:block, Expr(:meta, :inline), _placed(x, :x, place))
+end
+@inline places_after(k::Int, kept::Tuple) = k + length(kept)
+# Whether a pass gives back now, `kept` being the places. To move what stays takes time, and
+# the storage of a method for one item grows when it is short (`_grow!`). So there it waits
+# until half of a buffer is full and the passes took many times what stays.
+# That is asked after every pass, so `due_from` says before the loop how full that is.
+@inline due_from(::Arena) = nothing
+@inline due_from(arena::Arena{<:Tuple,<:Any,OneSlot}) = map(b -> length(b) ÷ 2, arena.buffers)
+@inline is_due(::Arena, ::Nothing, marks::Tuple, kept::Vararg{Tuple,N}) where {N} = true
+@inline function is_due(arena::Arena, half::Tuple, marks::Tuple, kept::Vararg{Tuple,N}) where {N}
+    any(map((b, n) -> used(arena, eltype(b)) > n, arena.buffers, half)) || return false
+    stay = sum(map(places -> sum(map(length, places); init = 0), kept); init = 0)
+    took = sum(map((b, top) -> used(arena, eltype(b)) - top, arena.buffers, marks))
+    took >= 8 * stay + min(24 * stay, 2^16)
+end
+# Whether `compact` can move all arrays that a value holds; whether a function that gets the
+# value, or an entry of it, can take storage; and whether an index picks more than one entry.
+@generated can_move(x) = _moves(x)
+@generated reaches_arena(x) = _moves(x) && _has_arena(x)
+@generated entries_reach_arena(x) = (T = x <: AbstractArray ? eltype(x) : x; _moves(T) && _has_arena(T))
+@inline picks_several(index) = !(index isa Union{Number,CartesianIndex})
+@inline hands_over(iter::AbstractRange) = true
+@inline hands_over(iter) = !_keeps_arrays(iter) && can_move(iter)
+# The reverse sweep of a gradient reads what each pass has made. A density whose gradient is
+# taken gets an arena that says so, and its loops keep everything.
+@inline gives_back(::Arena) = true
+@inline gives_back(::Arena{<:Tuple,<:OwnCounters{<:Any,<:Any,true}}) = false
+@inline _keeping(a::Arena) = a
+@inline _keeping(a::Arena{<:Tuple,OwnCounters{W,P,false}}) where {W,P} =
+    Arena(a.buffers, OwnCounters{W,P,true}(a.counters.at, a.counters.n), a.slot, a.slots, a.shadows)

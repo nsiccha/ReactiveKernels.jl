@@ -208,11 +208,20 @@ end
     end
     ArrayList(ArenaArray{T}(arena, start, (status(arena) == 0 ? used(arena, T) - start : 0,)), ends, 0, status(arena) == 0 ? length(ends) : 0)
 end
-# Whether an iterator, which goes on to the next value with a result of type `R`, keeps
-# arrays of the arena between two values. They would be lost.
-@generated _keeps_arrays(::Type{R}) where {R} = R !== Nothing && any(Base.uniontypes(R)) do V
-    V !== Nothing && (!(V <: Tuple{Any,Any}) || !isconcretetype(V) || _has_arena(fieldtype(V, 2)))
+# Whether an iterator keeps arrays of the arena between two values. They would be lost. What
+# it keeps can be of another type after the second value than after the first. One that goes
+# on to further types counts as keeping some.
+@inline _keeps_arrays(iter) = _keeps_arrays(typeof(iter), _kept_by(Base.promote_op(iterate, typeof(iter))))
+@inline function _keeps_arrays(::Type{I}, ::Type{S}) where {I,S}
+    S === Union{} && return false
+    next = _kept_by(Base.promote_op(iterate, I, S))
+    last = _kept_by(Base.promote_op(iterate, I, next))
+    _may_keep(S) || _may_keep(next) || !(last <: Union{S,next})
 end
+# The type of what stands behind a result of `iterate`, none after the last value.
+@generated _kept_by(::Type{R}) where {R} =
+    Union{(V <: Tuple{Any,Any} && isconcretetype(V) ? fieldtype(V, 2) : Any for V in Base.uniontypes(R) if !(V <: Nothing))...}
+@generated _may_keep(::Type{S}) where {S} = S !== Union{} && any(V -> !isconcretetype(V) || _has_arena(V), Base.uniontypes(S))
 @inline _in_arena(x::ArenaArray) = x
 @inline _in_arena(x::AbstractVector) = copy(x)
 

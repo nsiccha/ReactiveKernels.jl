@@ -63,7 +63,7 @@ end
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
     entry = _vectors_of(arena, T)
     entry !== nothing && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} &&
-        !_keeps_arrays(Base.promote_op(iterate, typeof(g.iter))) && return _collected_list(arena, entry, g)
+        !_keeps_arrays(g.iter) && return _collected_list(arena, entry, g)
     _holds(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape} || return collect(T, g)
     out = allocate(arena, T, _dims_of(Base.IteratorSize(g.iter), g.iter))
     status(arena) == 0 || return out

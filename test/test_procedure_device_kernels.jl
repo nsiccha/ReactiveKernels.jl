@@ -329,6 +329,262 @@ end
     end
 end
 
+# The passes of a loop that the kernel's author wrote. What is still read stays, also through
+# another name, a tuple, a view or the iterator, after a `continue` and after a `break`.
+spread(x, i) = sum(abs2, x .- i)
+@kernel passes(x::Vector{Float64}, n::Int) = begin
+    named = let y = x, before = x
+        for i in 1:n
+            before, y = y, (y .+ i) ./ 2
+        end
+        y .- before
+    end
+    tupled = let s = (q = x, v = 2 .* x, k = 1)
+        for i in 1:n
+            s = (q = s.q .+ 0.1 .* s.v, v = s.v .- 0.1 .* s.q, k = s.k + 1)
+        end
+        s.q .+ s.v .* s.k
+    end
+    viewed = let ends = view(x, 2:3), y = x
+        for i in 1:n
+            z = y .+ sum(ends) ./ i
+            ends = view(z, 1:2)
+            y = z ./ (2 + sum(abs2, z))
+        end
+        ends .+ y[1]
+    end
+    jumps = let y = x, best = x, i = 0
+        while true
+            i += 1
+            z = y .* 0.9 .+ i
+            i > n && break
+            i % 3 == 0 && continue
+            w = z .- 1
+            sum(w) > 2 && (best = w)
+            i % 5 == 1 && continue
+            y = w ./ (1 + maximum(w))
+        end
+        best .+ y
+    end
+    condition = let y = x, i = 0
+        while i < n && maximum(abs.(y .- 0.5)) > 0.0
+            i += 1
+            y = y .+ 0.01 .* (1 .- y)
+        end
+        y
+    end
+    nested = let y = x, total = 0.0
+        for i in 1:n
+            z = y
+            for j in 1:3
+                z = (z .+ y) ./ (j + 1)
+                for k in 1:2, l in 1:2
+                    z = z .+ (k * l) .* y
+                end
+            end
+            y = z ./ (1 + sum(abs, z))
+            total += sum(y)
+        end
+        y .+ total
+    end
+    clauses = let y = x
+        for i in 1:n, v in y .* i
+            v > 2 && break
+            y = y .+ v / (1 + v^2)
+        end
+        y
+    end
+    macros = let y = x, z = copy(x), s = 0.0
+        @inbounds for i in 1:n
+            w = x .* i
+            @. z = w / (1 + i)
+            @simd for k in eachindex(z)
+                z[k] += 1
+            end
+            @views s += sum(z[1:2]) + sum(w)
+            y, z = z, copy(y)
+        end
+        y .+ z .+ s
+    end
+    unnamed = let s = 0.0, m = x * x'
+        for i in 1:n
+            s += sum(m * x) + spread(x, i) + sum(x[1:2])
+        end
+        s
+    end
+    other_types = let y = x .* 1, on = [false, true, false], at = [1, 2, 3]
+        for i in 1:n
+            y = y ./ 2 .+ at
+            on = .!on
+            at = at .+ on
+        end
+        y .+ at
+    end
+    # A loop in the condition.
+    looks = let y = x .* (n + 0.5)
+        while begin
+                worst = 0.0
+                for v in y
+                    worst = max(worst, abs(v))
+                end
+                worst > 1.0
+            end
+            y = y ./ 2
+        end
+        y
+    end
+    # Two names of one spelling, the inner one without a value after `continue`.
+    hidden = let a = x, s = 0.0
+        for i in 1:n
+            i % 2 == 0 && continue
+            local a = x .* i
+            s += sum(a .+ 1)
+        end
+        s + sum(a)
+    end
+    # Names that hold no array in the first pass.
+    at_first = let y = x, last = nothing, best = nothing, sum_of = 0.0
+        for i in 1:n
+            if last !== nothing && best !== nothing
+                y = y .+ (last .- best) ./ i
+            end
+            sum_of = sum_of .+ y ./ i
+            last = y .* 0.5
+            if i % 4 != 2
+                best = (y .+ last) ./ 3
+            end
+        end
+        y .+ sum_of
+    end
+    in_plate::Vector{Float64} = plate(x) do a
+        c::Float64 = let y = a .* x
+            for i in 1:n
+                y = y .- 0.01 .* a .* y
+            end
+            sum(y)
+        end
+    end
+end
+# Here all that the passes made is read later, or may be, and stays. A loop with a function
+# written inside it stays as it is.
+remember!(seen, y) = (push!(seen, y); nothing)
+halve(a, k) = a ./ 2 .+ k
+module Kept
+const SEEN = Any[]
+end
+# Its first value is a number and those after it are arrays.
+struct Mixing{V}
+    x::V
+end
+(m::Mixing)(a, k) = m.x .* k .+ sum(a)
+@kernel keeping(x::Vector{Float64}, n::Int) = begin
+    pushed = let seen = Any[x], y = x
+        for i in 1:n
+            y = y ./ 2 .+ i
+            push!(seen, y)
+        end
+        s = 0.0
+        for z in seen
+            s += sum(z .* z)::Float64
+        end
+        s
+    end
+    by_function = let seen = AbstractVector{Float64}[x], y = x
+        for i in 1:n
+            y = y ./ 2 .+ i
+            remember!(seen, y)
+        end
+        sum(sum, seen)::Float64
+    end
+    referred = let last = Ref{Any}(x), y = x
+        for i in 1:n
+            z = y .+ sum(last[]::AbstractVector{Float64})::Float64
+            last[] = y .* i
+            y = z ./ (1 + sum(abs, z))
+        end
+        sum(y) + sum(last[]::AbstractVector{Float64})::Float64
+    end
+    iterated = let y = x
+        for z in Iterators.accumulate(halve, 1:n; init = x)
+            y = y .* 0.5 .+ z
+        end
+        y
+    end
+    # The condition gives a value to a name that only later passes read.
+    in_condition = let y = x, i = 0
+        while (i += 1; i == 1 && (scale = x .* 2); i <= n)
+            y = (y .+ scale) ./ 2
+        end
+        y
+    end
+    iterated_late = let y = x, s = 0.0
+        for z in Iterators.accumulate(Mixing(x), 1:n)
+            y = y .* 0.5 .+ sum(z)
+            s += sum(z)
+        end
+        y .+ s
+    end
+    of_module = let y = x
+        empty!(Kept.SEEN)
+        for i in 1:n
+            y = y ./ 2 .+ i
+            push!(Kept.SEEN, y)
+        end
+        sum(sum, Kept.SEEN)::Float64
+    end
+    late = let s = 0.0
+        local y
+        for i in 1:n
+            z = x .* i
+            i % 2 == 0 && continue
+            i > 1 && (s += sum(y))
+            y = z .+ s / 1000
+        end
+        y .+ s
+    end
+    own_function = let y = x
+        for i in 1:n
+            y = map(a -> a * i, y) ./ (1 + i)
+        end
+        y
+    end
+end
+@kernel turning_pair(x::Vector{Float64}, z::Vector{Float64}, n::Int) = begin
+    t = let pair = [x, z], t = 0.0, y = x
+        for i in 1:n
+            y = y .* 0.5 .+ i
+            t += i * sum(pair[1]) + sum(y)
+            pair = reverse(pair)
+        end
+        t
+    end
+end
+@testset "a pass of a loop gives its storage back" begin
+    method(k, want) = Procedure(:passing; inputs = [:x => V, :n => Int], outputs = want, body = [Call(want, KernelCallee(k; want), (:x, :n))])
+    x = [0.3, 0.9, 0.7]
+    for (k, want) in ((passes, (:named, :tupled, :viewed, :jumps, :condition, :nested, :clauses, :macros, :unnamed, :other_types, :looks, :hidden, :at_first, :in_plate)),
+            (keeping, (:pushed, :by_function, :referred, :iterated, :in_condition, :iterated_late, :of_module, :late, :own_function)))
+        p, native = method(k, want), prepare(k; want)
+        alone = prepare_nonallocating(p)
+        for n in (1, 2, 3, 7, 200)
+            got, expected = alone(x, n), native(x, n)
+            @test all(((name, e),) -> getfield(got, name) ≈ e, zip(want, expected))
+        end
+        k === passes || continue
+        @test bytes_of(alone, (x, 200)) == 0
+        @test storage_needed(p, x, 200) == storage_needed(p, x, 15)
+        # Many items, each with a number of passes of its own.
+        xs, ns = [x[i] + s for i in 1:3, s in 1:4], [15, 1, 400, 8]
+        check(p, 4, (xs, ns))
+    end
+    # Arrays that all slots share, in one of Julia's own that the loop gives a new value.
+    p = Procedure(:turned; inputs = [:x => V, :z => V, :n => Int], outputs = (:y,), body = [Call(:y, KernelCallee(turning_pair), (:x, :z, :n))])
+    @test prepare_nonallocating(p)(Shared(x), Shared(2x), 7) ≈ prepare(turning_pair)(x, 2x, 7)
+    # One pass of a time step takes the new vector, a product and what stays.
+    stepped = Procedure(:stepped; inputs = [:x => V, :n => Int], outputs = (:y,), body = [Call(:y, KernelCallee(passes; want = :named), (:x, :n))])
+    @test Dict(storage_needed(stepped, x, 1000))[Float64] == Dict(storage_needed(stepped, x, 10))[Float64] <= 4length(x)
+end
+
 @kernel running(x::Vector{Float64}, counts::Vector{Int}, m::Matrix{Float64}) = begin
     sums = cumsum(x)
     seen = cumsum(counts)

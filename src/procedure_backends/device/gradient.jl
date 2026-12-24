@@ -83,8 +83,10 @@ end
 @inline _given(arena, x::AbstractArray) = unstored(SharedArray(arena, x))
 @inline _given(arena, l::_HeldList) = ArrayList(_given(arena, l.entries), _given(arena, l.ends), l.before, l.count)
 @inline _given(arena, x::Several) = _entries((a, y) -> _given(a, y), arena, x)
-@inline _with_data(density::F, q, constants, data...) where {F} =
-    @inline called(q.arena, density, unstored(q), _given(q.arena, constants)..., _given(q.arena, data)...)
+@inline function _with_data(density::F, q::ArenaArray{T}, constants, data...) where {F,T}
+    arena = _keeping(q.arena)
+    @inline called(arena, density, Unstored{T}(arena, q.dims, q), _given(arena, constants)..., _given(arena, data)...)
+end
 moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
 # The derivative is written beside the values of `q`, so `q` is the slot's own.
 @inline (c::DeviceGradient)(q::Union{SharedArray,Row}, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {N} = c(copy(q), constants...)

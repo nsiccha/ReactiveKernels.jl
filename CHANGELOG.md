@@ -24,6 +24,15 @@ are recorded in the git history only.
 
 ## 0.2.290
 
+- A `for` or `while` that you write in a kernel gives its storage back after each pass, in
+  every device form: `prepare_nonallocating`, `prepare_device` and WebGPU. An item needs
+  the storage of about one pass, not of all of them. A loop over time steps with three
+  numbers in its state took 3,003 numbers for 1,000 steps and now takes 9, and a shader made
+  from an example with 10 steps is right for 1,000. What is read later stays, also through
+  another name, a tuple or a view. A loop keeps everything, as before, where its code does
+  not show what is read later: with a list or a `Ref` of arrays, with a name that only some
+  passes give a value, or when a comprehension, another function or a `try` is written in
+  the same statement as the loop. So does a density whose gradient is taken.
 - `launch!` on a processor, without a backend, runs a method about as fast as
   `prepare_nonallocating` does for each item. It was several times slower. A method that
   keeps values from launch to launch (`keep`) runs as before.

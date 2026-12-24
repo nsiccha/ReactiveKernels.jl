@@ -82,17 +82,27 @@ end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
-    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)) || return f
+    record isa _KernelSource || return f
     # The source reads its inputs by the names of the kernel it stands in, which
     # need not be those of the values a calling kernel gives it.
     params = _source_params(record, length(recipe.inputs))
     params === nothing && return f
     names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
-    source = _with_arena_locals(_joined_last(source), Dict{Symbol,DataType}(), recipe.op.mod)
+    makes = _makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)
     captures = _source_captures(record)
-    _kernel_source_native_scope(source) &&
-        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return f
-    _InArena(_helper_record(names, source, recipe.op.mod, captures))
+    refused(source) = _kernel_source_native_scope(source) &&
+        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing
+    mod, own = recipe.op.mod, Dict{Symbol,DataType}()
+    if _found_in(e -> e.head in _LOOPS, source)
+        code = _with_arena_locals(_joined_last(_expanded(source, mod, _WRITTEN_OUT)), own, mod)
+        code, loops = _storage_given_back(Expr(:->, Expr(:tuple, names..., keys(captures)...), code), (), mod)
+        code = _expanded(code.args[2], mod, (Symbol("@simd"),))
+        loops > 0 && !refused(code) && return _InArena(_helper_record(names, code, mod, captures))
+    end
+    makes || return f
+    source = _with_arena_locals(_joined_last(source), own, mod)
+    refused(source) && return f
+    _InArena(_helper_record(names, source, mod, captures))
 end
 @inline _with_arena(arena, f) = f
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)

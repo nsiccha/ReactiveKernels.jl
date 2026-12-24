@@ -157,6 +157,37 @@ end
     @test_throws ProcedureError DeviceGradient(density, Y)
 end
 
+# The passes of a loop in a density stay: the derivative reads what each of them made. An
+# item with too many of them fails, and the item after it, in the same storage, does not.
+@kernel damped(q::Vector{Float64}, y::Vector{Float64}, steps::Int) = begin
+    lp::Float64 = let x = copy(q), s = 0.0
+        for i in 1:steps
+            v = copy(x .* y .+ sum(x) / 9)
+            i % 3 == 0 && continue
+            x = copy(x .- 0.05 .* v)
+            s -= sum(abs2, x) / 2
+        end
+        s - sum(x)
+    end
+end
+@testset "a density with a loop" begin
+    p = Procedure(:sloped; inputs = [:q => V, :y => V, :steps => Int], outputs = (:value, :g),
+        body = [Call((:value, :g), External(:slope; inputs = (V, V, Int), outputs = (Float64, V)), (:q, :y, :steps))])
+    externals, y, native = (; slope = DeviceGradient(damped)), [1.0, 0.4, -0.7], prepare(damped)
+    q, steps = [0.3 * sin(i * s) for i in 1:3, s in 1:4], [7, 60, 0, 5]
+    slope(q, n) = [(native(q .+ 1e-6 .* (1:3 .== k), y, n) - native(q .- 1e-6 .* (1:3 .== k), y, n)) / 2e-6 for k in 1:3]
+    alone = prepare_nonallocating(p; externals)
+    for s in 1:4
+        value, g = alone(q[:, s], y, steps[s])
+        @test value ≈ native(q[:, s], y, steps[s]) && isapprox(g, slope(q[:, s], steps[s]); rtol = 1e-6)
+    end
+    m = prepare_device(p, 4; storage = storage_needed(p, q[:, 1], y, 7; externals), externals, derivatives = true)
+    value, g = zeros(4), zeros(3, 4)
+    @test iszero.(launch!(m, fill(-1, 4), (value, g), (q, Shared(y), steps))) == [true, false, true, true]
+    @test all(s -> value[s] ≈ native(q[:, s], y, steps[s]) && isapprox(g[:, s], slope(q[:, s], steps[s]); rtol = 1e-6), (1, 3, 4))
+    @test all(b -> all(iszero, b), m.shadows)
+end
+
 # Arguments after the first are constants: here a vector that the method changes
 # between two gradients, and a record, one of each per slot.
 const Settings = @NamedTuple{scale::V, shift::Tuple{Float64,V}, table::Matrix{Float64}}

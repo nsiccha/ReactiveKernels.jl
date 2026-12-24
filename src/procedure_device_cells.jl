@@ -4,6 +4,9 @@
 # the one before it. Here is only which names of the generated loop a later cell or the
 # code after the loop may read; what holds arrays, `ProceduresDevice.after_cell` sees from
 # the types, and a cell of numbers does nothing.
+#
+# The same holds for a pass of a loop that the author has written, as one over time steps.
+# An item then needs the storage of one pass, however many there are.
 
 # --- names in code ----------------------------------------------------------------------
 
@@ -36,7 +39,8 @@ function _names_in!(found, ex::Expr, own = ())
     found
 end
 # The parts of `ex` that are code. In `(low = 1, high = 2)` the names are no variables.
-_evaluated(ex::Expr) = ex.head in (:tuple, :parameters) ? Any[Meta.isexpr(a, :(=), 2) ? a.args[2] : a for a in ex.args] : ex.args
+_evaluated(ex::Expr) = ex.head in (:tuple, :parameters) ? Any[Meta.isexpr(a, :(=), 2) ? a.args[2] : a for a in ex.args] :
+    ex.head === :kw ? ex.args[2:2] : ex.args
 # The names that `ex` itself assigns, as in `x = 1`, `x::Int = 1`, `(x, y) = p` and `x += 1`.
 _assigns(ex::Expr) = (head = String(ex.head); endswith(head, "=") && !startswith(head, "."))
 _assigned_by(ex::Expr) = _assigns(ex) ? _targets(ex.args[1]) : Symbol[]
@@ -60,10 +64,18 @@ end
 # code in it that has names of its own.
 _locals(ex, all = false) = Symbol[]
 function _locals(ex::Expr, all = false)
-    (ex.head in (:quote, :inert) || _has_scope(ex)) && return Symbol[]
+    ex.head in (:quote, :inert) && return Symbol[]
+    _has_scope(ex) && return _locals(_before_scope(ex), all)
     mine = ex.head === :local ? reduce(vcat, (_targets(Meta.isexpr(a, :(=)) ? a.args[1] : a) for a in ex.args); init = Symbol[]) :
         all ? _assigned_by(ex) : Symbol[]
     reduce(append!, (_locals(a, all) for a in _evaluated(ex)); init = mine)
+end
+# What code with names of its own runs before it has them: the condition of a `while`, and
+# the first value of a `for` or a `let`.
+function _before_scope(ex)
+    ex.head === :while && return ex.args[1]
+    first = ex.head in (:for, :let) ? findfirst(a -> a isa Expr, _bindings(ex.args[1])) : nothing
+    first === nothing ? nothing : (a = _bindings(ex.args[1])[first]; Meta.isexpr(a, :(=)) ? a.args[2] : nothing)
 end
 # The statements of a loop's body, also of blocks in it.
 _statements(ex) = Meta.isexpr(ex, :block) ? reduce(vcat, map(_statements, ex.args); init = Any[]) :
@@ -71,9 +83,9 @@ _statements(ex) = Meta.isexpr(ex, :block) ? reduce(vcat, map(_statements, ex.arg
 
 # --- what is read later -----------------------------------------------------------------
 
-# For each loop over cells the names that the code after it may read, and for any loop
-# those that a pass may read before it gives them a value. Code can stand in a kernel more
-# than once, as a scan's step does: then all the places count.
+# For each loop the names that the code after it may read, and those that a pass may read
+# before it gives them a value. Code can stand in a kernel more than once, as a scan's step
+# does: then all the places count.
 struct _ReadLater
     after::IdDict{Expr,Set{Symbol}}
     again::IdDict{Expr,Set{Symbol}}
@@ -103,6 +115,9 @@ function _reads!(live, ex::Expr, found, next, note)
         ways = [walk(copy(live), a) for a in ex.args[2:end]]
         ex.head in (:if, :elseif) && length(ways) == 2 && empty!(live)
         return walk(union!(live, ways...), ex.args[1])
+    elseif ex.head === :macrocall && !(_macro_called(ex) in _SAME_CODE)
+        # `@. y = 2 * x` writes to the array that `y` has, so it needs `y`.
+        return union!(live, _names_in(ex).mentioned)
     elseif _runs_later(ex)
         union!(live, _names_in(ex).mentioned)
         note && foreach(a -> walk(copy(live), a, live), ex.args)
@@ -110,9 +125,10 @@ function _reads!(live, ex::Expr, found, next, note)
     elseif ex.head in _LOOPS
         again = _read_again!(found, ex)
         if note
-            _over_cells(ex) && union!(get!(() -> Set{Symbol}(), found.after, ex), live)
+            union!(get!(() -> Set{Symbol}(), found.after, ex), live)
             then = union(live, again)
             walk(copy(then), ex.args[2], then)
+            ex.head === :while && walk(_reads!(copy(then), ex.args[2], found, then, false), ex.args[1], then)
         end
         # A loop may run no time.
         union!(live, again)
@@ -231,14 +247,153 @@ function _with_after_cell(body, number, filled, left, valued, takes)
         (unless(when, Expr(:(=), name, part(part(kept, 2), k))) for (k, (name, when)) in enumerate(left))...)
 end
 
+# --- one pass of a loop that the author wrote -------------------------------------------
+
+# The macros whose argument is the code that runs, and those that are known to assign no
+# name that they do not show. Any other, or a jump, may hide what a later pass reads.
+const _SAME_CODE = map(Symbol, ("@inbounds", "@views", "@simd"))
+const _KNOWN_MACROS = (_SAME_CODE..., map(Symbol, ("@__dot__", "@.", "@view", "@fastmath", "@inline", "@noinline", "@assert"))...)
+_macro_called(ex) = _last_name(ex.args[1])
+_found_in(test, ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (test(ex) || any(a -> _found_in(test, a), ex.args))
+_jumps(ex) = _found_in(e -> e.head in (:symbolicgoto, :symboliclabel) || e.head === :macrocall && _macro_called(e) in (Symbol("@goto"), Symbol("@label")), ex)
+_hides_names(ex) = _found_in(e -> e.head in (:global, :outer) || e.head === :macrocall && !(_macro_called(e) in _KNOWN_MACROS), ex)
+# Whether code has a `break` or a `continue`, `head`, for the loop that it stands in.
+_leaves_pass(head, ex) = ex isa Expr && (ex.head === head || !(ex.head in (:quote, :inert) || ex.head in _LOOPS) && any(a -> _leaves_pass(head, a), ex.args))
+_continue_at(label, ex) = !(ex isa Expr) || ex.head in (:quote, :inert) || ex.head in _LOOPS ? ex :
+    ex.head === :continue ? Expr(:symbolicgoto, label) : Expr(ex.head, map(a -> _continue_at(label, a), ex.args)...)
+
+# The code with the macros among `names` that are Julia's own as what they stand for. The
+# source of a function with a macro in it can otherwise not be written anew.
+function _expanded(ex, mod, names)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    name = ex.head === :macrocall ? _macro_called(ex) : nothing
+    name in names && isdefined(mod, name) && getglobal(mod, name) === getglobal(Base, name) || return Expr(ex.head, map(a -> _expanded(a, mod, names), ex.args)...)
+    _expanded(macroexpand(mod, ex; recursive = false), mod, names)
+end
+const _WRITTEN_OUT = map(Symbol, ("@inbounds", "@__dot__", "@view", "@views"))
+
+# `for i in a, j in b` as a loop in a loop, each with passes of its own. A new value for `i`
+# is gone in the next pass, and the loop in a loop would keep it: such a loop stays.
+function _loop_in_loop(ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) && !(ex.head === :macrocall && !(_macro_called(ex) in _SAME_CODE)) || return ex
+    ex = Expr(ex.head, map(_loop_in_loop, ex.args)...)
+    nest = _nested_loop_iterations(ex)
+    nest === ex || any(n -> haskey(_names_in(ex.args[2]).assigned, n), _bound_by(Expr(:for, ex.args[1], nothing))) ? ex : nest
+end
+
+# The names that some code gives to calls that may take storage for what they make: `whole`
+# ones, those of which a call gets an entry, `parts`, and those that pick entries, `picks`.
+# Whether a call does take some depends on their types (`ProceduresDevice.reaches_arena`).
+const _TAKE_NONE = (length, size, axes, eachindex, firstindex, lastindex, isempty, eltype, ndims, sum, prod, maximum, minimum,
+    any, all, count, ===, !==, ProceduresDevice.write_in!)
+_given_to_calls(ex, value) = _given_to_calls!((; whole = Set{Symbol}(), parts = Set{Symbol}(), picks = Set{Symbol}()), ex, value)
+_given_to_calls!(found, ex, value) = found
+function _given_to_calls!(found, ex::Expr, value)
+    ex.head in (:quote, :inert) && return found
+    walk(a) = _given_to_calls!(found, a, value)
+    dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+    if ex.head === :call || dotted
+        f, args = ex.args[1], dotted ? ex.args[2].args : ex.args[2:end]
+        g = dotted ? nothing : value(f)
+        g === getindex && return _given_entries!(found, args, value)
+        plain = any(h -> h === g, _TAKE_NONE) && !any(a -> Meta.isexpr(a, (:parameters, :kw)), args)
+        plain || _given_whole!(found, f, value)
+        foreach(a -> plain && a isa Symbol ? push!(found.parts, a) : plain ? walk(a) : _given_whole!(found, a, value), args)
+    elseif ex.head === :ref
+        _given_entries!(found, ex.args, value)
+    elseif _assigns(ex) && ex.head !== :(=)
+        # `x += y` is `x = x + y`.
+        foreach(a -> _given_whole!(found, a, value), ex.args)
+    else
+        foreach(walk, ex.args)
+    end
+    found
+end
+_given_whole!(found, a, value) = found
+_given_whole!(found, a::Symbol, value) = (push!(found.whole, a); found)
+function _given_whole!(found, a::Expr, value)
+    # What a call within a call gives has names in it that this call gets.
+    a.head in (:call, :ref) || Meta.isexpr(a, :., 2) && Meta.isexpr(a.args[2], :tuple) || union!(found.whole, _names_in(a).mentioned)
+    _given_to_calls!(found, a, value)
+end
+function _given_entries!(found, args, value)
+    several(i) = i === :(:) || i isa Expr && i.head === :call && (value(i.args[1]) === Colon() || startswith(string(i.args[1]), ".")) || Meta.isexpr(i, :., 2)
+    x, at = args[1], args[2:end]
+    x isa Symbol ? push!(any(several, at) ? found.whole : found.parts, x) : any(several, at) ? _given_whole!(found, x, value) : _given_to_calls!(found, x, value)
+    foreach(i -> i isa Symbol ? push!(found.picks, i) : _given_to_calls!(found, i, value), at)
+    found
+end
+
+# The loop with what gives storage back at the end of each pass. It stays as it is where the
+# code does not show which names a later pass reads, or where one of them may be without a
+# value. The types say the rest: whether a pass can have taken anything, and whether every
+# array is in reach. One can also be kept through an array of arrays or a `Ref`. So nothing
+# goes back if a name that a pass reads from outside can hold one that its type does not
+# show. `given` are the names that have a value before the loop, `sure` those that have one
+# at the end of the body, and `outside` all that the code around has.
+function _with_after_pass(ex, head, body, around, given, sure, outside)
+    as_written, code = Expr(ex.head, head, body), Expr(:block, (ex.head === :while ? ex.args : ex.args[2:2])...)
+    one_clause = ex.head === :while || Meta.isexpr(ex.args[1], :(=), 2) && !Meta.isexpr(ex.args[1].args[1], :outer)
+    (around.jumps || !one_clause || _hides_names(code)) && return as_written
+    goes_on = _leaves_pass(:continue, ex.args[2])
+    goes_on && _found_in(e -> e.head === :try && _leaves_pass(:continue, e), ex.args[2]) && return as_written
+    with_value = goes_on ? given : sure
+    names, own = _names_in(code), _locals(ex.args[2])
+    haskey(around.later.after, ex) || return as_written
+    again, after = around.later.again[ex], around.later.after[ex]
+    left = sort!(Symbol[n for n in keys(names.assigned) if n in outside && !(n in own) && (n in after || n in again)])
+    reached = sort!(Symbol[n for n in again if n in outside && !(n in own) && !(n in left)])
+    all(n -> n in outside || n in own || !haskey(names.assigned, n), again) && count(in(around.emptied), left) <= 2 || return as_written
+    issubset(left, with_value) && issubset(reached, with_value) && all(_shows_arrays, _values_outside(code, union(outside, sure), around.mod)) || return as_written
+    calls = _given_to_calls(code, f -> f isa Symbol && f in outside ? nothing : _value_of(f, around.mod))
+    tests = _takes_storage(code, around.callables) ? Any[true] :
+        Any[Expr(:call, GlobalRef(ProceduresDevice, f), n) for (f, those) in ((:reaches_arena, calls.whole), (:entries_reach_arena, calls.parts), (:picks_several, calls.picks))
+            for n in sort!(collect(those)) if n in with_value && !(goes_on && n in own) && !get(around.declared, n, false)]
+    isempty(tests) && return as_written
+    own_call(name, arguments...) = Expr(:call, GlobalRef(ProceduresDevice, name), arguments...)
+    # Counted names, so that a kernel's code is the same each time.
+    number = around.count[] += 1
+    iter, top, half, moved, at, label = (Symbol(name, number) for name in ("#iterates", "#before_pass", "#due_from", "#moved_by_pass", "#moved_at", "#end_of_pass"))
+    arrays = filter(n -> !get(around.declared, n, false), left)
+    kept = [Symbol("#kept_by_pass", number, "_", k) for k in eachindex(arrays)]
+    unless = Any[own_call(:gives_back, _ARENA), (ex.head === :for ? (own_call(:hands_over, iter),) : ())...,
+        (own_call(:can_move, n) for n in [arrays; reached] if !get(around.declared, n, false))...]
+    release = Expr(:block, (Expr(:(=), k, own_call(:places, _ARENA, n)) for (k, n) in zip(kept, arrays))...,
+        Expr(:if, own_call(:is_due, _ARENA, half, top, kept...), Expr(:block, Expr(:(=), moved, own_call(:compact_places, _ARENA, top, kept...)), Expr(:(=), at, 0),
+            Iterators.flatten((Expr(:(=), n, own_call(:at_places, _ARENA, n, moved, at)), Expr(:(=), at, own_call(:places_after, at, k))) for (k, n) in zip(kept, arrays))...)))
+    condition = foldr((a, b) -> Expr(:&&, a, b), [foldr((a, b) -> Expr(:||, a, b), tests); unless])
+    body = Expr(:block, goes_on ? _continue_at(label, body) : body, (goes_on ? (Expr(:symboliclabel, label),) : ())..., Expr(:if, condition, release))
+    # An array that the iterator reads stands before the mark.
+    before = (Expr(:(=), top, own_call(:mark, _ARENA)), Expr(:(=), half, own_call(:due_from, _ARENA)))
+    ex.head === :while ? Expr(:block, before..., Expr(:while, head, body)) :
+        Expr(:block, Expr(:(=), iter, head.args[2]), before..., Expr(:for, Expr(:(=), head.args[1], iter), body))
+end
+# The values that code has from elsewhere than from its variables, `names`: those of its
+# module and those that stand in it. One can hold an array too.
+_values_outside(ex, names, mod) = _values_outside!(Any[], ex, names, mod)
+_values_outside!(found, ex, names, mod) = ex isa Union{LineNumberNode,QuoteNode} ? found : push!(found, ex isa GlobalRef ? _value_of(ex, mod) : ex)
+_values_outside!(found, ex::Symbol, names, mod) = ex in names ? found : push!(found, _value_of(ex, mod))
+_values_outside!(found, ex::Expr, names, mod) = ex.head in (:quote, :inert) ? found :
+    Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode && _module_named(ex.args[1], mod) !== nothing ? push!(found, _value_of(ex, mod)) :
+    foldl((found, a) -> _values_outside!(found, a, names, mod), ex.head === :macrocall ? ex.args[3:end] : _evaluated(ex); init = found)
+_shows_arrays(@nospecialize(x)) = ProceduresDevice._moves(typeof(x))
+_value_of(f::GlobalRef, mod) = isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
+_value_of(f::Symbol, mod) = mod === nothing ? nothing : _value_of(GlobalRef(mod, f), mod)
+_value_of(f, mod) = Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode && f.args[2].value isa Symbol && (within = _module_named(f.args[1], mod); within !== nothing) ?
+    _value_of(GlobalRef(within, f.args[2].value), mod) : f isa Union{Expr,LineNumberNode} ? nothing : f
+
 # --- a kernel's code --------------------------------------------------------------------
 
-# The code of a kernel, a function of `_ARENA` and its inputs, with that done.
-function _cells_give_back(code, callables)
-    arguments, body = code.args
+# The code of a kernel, a function of `_ARENA` and its inputs, with that done. `mod` is the
+# module that gives a name its value where the code does not say it.
+_cells_give_back(code, callables, mod = nothing) = first(_storage_given_back(code, callables, mod))
+# Also how many loops do.
+function _storage_given_back(code, callables, mod)
+    arguments, body = code.args[1], _loop_in_loop(code.args[2])
     inputs = _targets(arguments)
-    around = (; callables, declared = _names_in(body).declared, later = _read_later(body), count = Ref(0))
-    Expr(code.head, arguments, _cells_give_back(body, around, Set{Symbol}(inputs), Set{Symbol}([inputs; _locals(body, true)])))
+    around = (; callables, mod, _names_in(body).declared, _names_in(body).emptied, later = _read_later(body), jumps = _jumps(body), count = Ref(0))
+    body = _cells_give_back(body, around, Set{Symbol}(inputs), Set{Symbol}([inputs; _locals(body, true)]))
+    Expr(code.head, arguments, body), around.count[]
 end
 # `defined` are the names that surely have a value where `ex` stands. Those that it gives
 # one for certain are added. `outside` are all names that the code there can assign.
@@ -247,6 +402,9 @@ function _cells_give_back(ex::Expr, around, defined, outside)
     walk(a, names, all = outside) = _cells_give_back(a, around, names, all)
     if ex.head in (:quote, :inert)
         return ex
+    elseif ex.head === :macrocall
+        # `@simd` takes a loop only as it is.
+        return _macro_called(ex) in _SAME_CODE && _macro_called(ex) !== Symbol("@simd") ? Expr(ex.head, ex.args[1:end-1]..., walk(ex.args[end], defined)) : ex
     elseif ex.head in (:if, :elseif, :&&, :||, :comparison)
         first = walk(ex.args[1], defined)
         after = [copy(defined) for _ in ex.args[2:end]]
@@ -267,7 +425,8 @@ function _cells_give_back(ex::Expr, around, defined, outside)
     within = copy(defined)
     ex.head === :let && foreach(a -> a isa Symbol && delete!(within, a), _bindings(ex.args[1]))
     head, body = walk(ex.args[1], within, inside), walk(ex.args[2], within, inside)
-    _over_cells(ex) || return Expr(ex.head, head, body)
+    ex.head === :let && return Expr(ex.head, head, body)
+    _over_cells(ex) || return _with_after_pass(ex, head, body, around, defined, within, outside)
     filled, found = _filled_by_cell(ex), _left_by_cell(ex, around.declared, around.later, within, outside)
     (filled === nothing || found === nothing) && return Expr(ex.head, head, body)
     before, body = _with_after_cell(body, around.count[] += 1, filled, found..., _takes_storage(ex.args[2], around.callables))

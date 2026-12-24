@@ -948,6 +948,40 @@ end
     end
 end
 
+# A loop in a kernel's code gives back what a pass made. So a shader made from an example with
+# few steps has the storage for any number of them.
+@kernel wgsl_stepped(x::Vector{Float64}, rate::Float64, steps::Int) = begin
+    last_x = let y = x
+        for i in 1:steps
+            y = y .- (rate / 100) .* y
+        end
+        y
+    end
+    pair = let s = (q = x, v = 2 .* x), i = 0
+        while true
+            i += 1
+            i > steps && break
+            q = s.q .+ 0.01 .* s.v
+            i % 7 == 3 && continue
+            s = (; q, v = s.v .- 0.01 .* q)
+        end
+        s.q .+ s.v
+    end
+end
+@testset "wgsl_source: a loop in a kernel, for more steps than its example" begin
+    want, x = (:last_x, :pair), [1.0, -2.0, 0.5]
+    source = wgsl_source(wgsl_stepped, x, 0.5, 10; want)
+    if rk_wgsl_available(source)
+        steps, native = [1000, 3, 0], prepare(wgsl_stepped; want)
+        got = rk_wgsl_evaluate(source, (; x = repeat(x, 3), rate = [0.5, 0.2, 0.1], steps), 3)
+        @test all(iszero, got["failures"])
+        expected = [native(x, rate, n) for (rate, n) in zip([0.5, 0.2, 0.1], steps)]
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, getindex.(expected, k)); rtol = 1e-4)
+        end
+    end
+end
+
 # A plate over many arrays, some of length one along an axis, and arrays that do not fit.
 @kernel wgsl_together(a::Vector{Float64}, b::Vector{Float64}, m::Matrix{Float64}, k::Float64) = begin
     three = plate(a, b, a) do x, y, z
