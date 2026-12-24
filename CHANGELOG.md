@@ -27,9 +27,11 @@ are recorded in the git history only.
 - **Fixed:** a statement of a `@kernel` can define a local function whose parameter
   has the name of a kernel input. After `g(c) = c + 1.0`, or the same as
   `function g(c) … end`, the statement no longer read the input `c`, so `g(c)`
-  stopped with ``UndefVarError: `c` not defined``. Only the function's own body
-  now takes the name as the parameter. The same holds for keyword and slurped
-  parameters (`c...`), names after `where`, and `g = function (c) … end`.
+  stopped with ``UndefVarError: `c` not defined``. **Where the module has a global
+  `c`, the kernel used the global's value instead and returned a wrong result
+  without an error.** Only the function's own body now takes the name as the
+  parameter. The same holds for keyword and slurped parameters (`c...`), names
+  after `where`, and `g = function (c) … end`.
 - **Fixed:** a local function with a return type, `g(c)::Float64 = c + 1.0`, has its
   parameters to itself too. They were read as inputs of the statement, so a
   parameter named like the statement's result made the statement depend on itself.
