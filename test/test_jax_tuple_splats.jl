@@ -95,6 +95,27 @@ end
     return value
 end
 
+# A recorded helper that passes its trailing arguments on to itself: numbers and
+# elements of an array, and arrays.
+@traceable splat_fold(x) = x
+@traceable splat_fold(x, a, rest...) = 0.5 * splat_fold(x, rest...) + a
+@kernel jax_splat_fold(x::Float64, y::Vector{Float64}) = begin
+    value = splat_fold(x, y[1], 1.25, y[2], x * y[1], 2.25, sum(y))
+    return value
+end
+@traceable splat_fold_arrays(x) = x
+@traceable splat_fold_arrays(x, v, rest...) = 0.5 * splat_fold_arrays(x, rest...) + sum(v) * x
+@kernel jax_splat_fold_arrays(x::Float64, y::Vector{Float64}) = begin
+    value = splat_fold_arrays(x, y, y .* x, y .+ 1.0, 2.0 .* y)
+    return value
+end
+for n in (3, 6, 9)
+    @eval @kernel $(Symbol(:jax_splat_fold_, n))(x::Float64) = begin
+        value = splat_fold(x, $((i + 0.25 for i in 1:n)...))
+        return value
+    end
+end
+
 # Plain-Julia references, written without the kernel.
 function splat_plain_reference(x, indices, y)
     a = sum(sum(y .* (x + i)) for i in indices; init = 0.0)
@@ -166,6 +187,15 @@ end
         @test native(0.4, d...) ≈ splat_sequential_reference(0.4, d...)
     end
     jax_splat_parity(jax_splat_sequential, (:x, :indices, :y, :w0), sequential)
+
+    folded = [([0.2, 0.7],), ([1.5, -0.4, 2.0],)]
+    jax_splat_parity(jax_splat_fold, (:x, :y), folded)
+    jax_splat_parity(jax_splat_fold_arrays, (:x, :y), folded)
+    # Each further argument adds one call. The text once grew with the factorial of
+    # their number: 1,260, 3,919 and 630,981 characters for these three kernels.
+    sizes = [length(string(jax_source(spec; want = :value)))
+             for spec in (jax_splat_fold_3, jax_splat_fold_6, jax_splat_fold_9)]
+    @test sizes[3] - sizes[2] < 2 * (sizes[2] - sizes[1])
 
     native = prepare(jax_splat_vector; have = (:x, :y), want = :value)
     @test native(0.5, [1.0, 2.0]) == 1.5

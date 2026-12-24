@@ -1904,6 +1904,10 @@ end
 
 function _jax_record_field(x::_PyVal, k::Integer)
     _jax_symbols(x) === nothing || return _jax_literal(x.origin.value[k])
+    # A tuple that is still written out has its elements at hand. `(a, b)[1]` would
+    # repeat all of them for each, and again in every call that passes them on.
+    x.origin isa _JaxRecordLayout && x.code == _jax_tuple_code(x.origin.fields) &&
+        return x.origin.fields[k]
     T = fieldtype(x.T, k)
     code = _py_atom(x.code) * "[" * string(k - 1) * "]"
     extent = _jax_field_extent(x, k, T)
