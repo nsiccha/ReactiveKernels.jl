@@ -113,6 +113,10 @@ kernel_text(k, have) = split(jax_source(k; have, want = :total, data = have[2:en
         ("a cell's value", named_cells, (:b, :x, :y), "gammaln"), ("a part of each plate", two_plates, (:b, :x, :y), "gammaln"))
     @test !occursin(Regex("\\b$gone\\b"), kernel_text(k, have))
 end
+@testset "a plate's part has the plate's name" begin
+    text = jax_source(cells; have = (:b, :x, :y), want = :total, data = (:x, :y)).text
+    @test occursin("terms_data1", text) && !occursin("plate_value__", text)
+end
 # The functions no longer take these inputs, so `prepare_data` checks their shape.
 @kernel only_parts(b::V, Xs::Vector{M}, y::V, k::Float64) = begin
     sizes = plate(Xs) do X

@@ -3593,7 +3593,7 @@ function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded
     spelled = _kernel_collect_symbols!(Set{Symbol}(), r.source)
     union!(spelled, (v.name for v in values(g.values)))
     name = first(r.outputs).name
-    label !== nothing && occursin('#', String(name)) || (label = name)
+    label !== nothing && (name === _KERNEL_PLATE_VALUE_PORT || occursin('#', String(name))) || (label = name)
     parts, names, taken = Recipe[], Symbol[], IdDict{Any,Any}()
     for (i, node) in enumerate(nodes)
         id = _jax_part_id(r.id, i)
