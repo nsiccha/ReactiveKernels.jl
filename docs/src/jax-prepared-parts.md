@@ -3,7 +3,7 @@
 Companion to [JAX host preparation](jax-host.md).
 
 `prepare_data` of a [JAX module](jax.md) runs every statement that reads data
-alone. Since 0.2.303 it also runs the data-only part of a statement that reads
+alone. Since 0.2.305 it also runs the data-only part of a statement that reads
 a parameter as well:
 
 ```@example prepared_parts

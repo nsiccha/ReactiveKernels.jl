@@ -20,11 +20,24 @@ ReactiveKernelsFlatPPL.translate_input(g::Lists) = (; g.weight)
     inputs = (; g = Lists(Dict(1 => [2]), 0.5), b = 2.0)
     @test flatppl_source(reads_weight, inputs; have = (:g, :b), want = :y) isa FlatPPLSource
     @test_throws "no field lists in the FlatPPL form" flatppl_source(reads_lists, inputs; have = (:g, :b), want = :y)
+    # The parts of a record, as a package that writes the program's data asks for them.
+    F = ReactiveKernelsFlatPPL
+    lists = Lists(Dict(1 => [2]), 0.5)
+    @test F.input_parts((; a = 1.0, b = [2, 3])) == [:a => 1.0, :b => [2, 3]]
+    @test F.input_parts(lists) == [:lists => lists.lists, :weight => 0.5]
+    @test F.input_parts(F.translate_input(lists)) == [:weight => 0.5]
+    @test F.input_parts((1.0, [2, 3])) == [:v1 => 1.0, :v2 => [2, 3]]
+    @test F.input_parts([lists, lists]) == [:v1 => lists, :v2 => lists]
+    # Numbers, arrays, constants and an empty vector have none.
+    for y in (1.0, 2, true, [1.0], [1.0 2.0], [[1.0], [2.0]], [(1, 2)], Val(1), (), nothing, "text", Lists[])
+        @test F.input_parts(y) === nothing
+    end
+    @test all(F.is_field_name, (:a, :v1, :_x))
+    @test !any(F.is_field_name, (:α, Symbol("a b"), :in, :all))
     # What a translation writes with.
     @test ReactiveKernelsFlatPPL.Operand("x", Float64).element === Float64
     @test_throws ArgumentError ReactiveKernelsFlatPPL.refuse("no such function")
     # The last of three offsets, and a 2 by 2 matrix from a vector of its columns.
-    F = ReactiveKernelsFlatPPL
     offsets = F.input_operand("offsets", [0, 3, 5])
     @test F.gather(offsets, F.Operand("lengthof(offsets)", Int, nothing, (3, 3))).element === Int
     m = F.stack_columns(F.Operand("v", Float64, 4), F.Operand("2", Int, nothing, (2, 2)), 2, 2, Matrix{Float64})

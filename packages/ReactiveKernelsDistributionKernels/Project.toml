@@ -27,7 +27,8 @@ Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["ADTypes", "DifferentiationInterface", "Distributions", "Enzyme", "Libdl", "MutatingFunctions", "Random", "Test"]
+test = ["ADTypes", "DifferentiationInterface", "Distributions", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsJS", "Test"]

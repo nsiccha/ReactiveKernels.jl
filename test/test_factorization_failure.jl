@@ -15,6 +15,7 @@ module FactorizationFailureTests
 # whose failure is `ArgumentError` (the spelling a caller used before).
 
 using ReactiveKernels, Test, Libdl, LinearAlgebra
+import ReactiveKernelsJS
 using ReactiveKernels: FactorizationFailure, NumericalFailure, ODESolveFailure,
     cpp_source, js_source, js_run
 using DifferentiationInterface: AutoEnzyme, gradient
@@ -267,7 +268,7 @@ port(x::Vector{Float64}) = VectorIn(pointer(x), length(x))
 end
 
 @testset "JavaScript: a JuliaError named FactorizationFailure" begin
-    node = ReactiveKernels._js_default_node()
+    node = ReactiveKernelsJS.default_node()
     for k in (thrown_pivot, checked_pivot_density)
         source = js_source(k; have = (:x,), want = :total, name = :density)
         @test occursin("FactorizationFailure", source)

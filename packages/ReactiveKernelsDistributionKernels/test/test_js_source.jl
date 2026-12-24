@@ -4,12 +4,13 @@ module DistributionJSSourceTests
 # module computes the same law the RK, RKPPL and BRM models compute, its
 # log-domain tails included, and Node agrees with native Julia.
 using Test, ReactiveKernels
+import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: standard_student_t, student_t, normal,
     lognormal, exponential, gamma, lkj_corr_cholesky
 import Distributions
 using LinearAlgebra: cholesky
 
-const NODE = ReactiveKernels._js_default_node() !== nothing
+const NODE = ReactiveKernelsJS.default_node() !== nothing
 
 agree(a::Real, b::Real) = (isnan(a) && isnan(b)) || isapprox(a, b; rtol = 1e-12)
 agree(a::Union{AbstractVector,Tuple}, b::Union{AbstractVector,Tuple}) =

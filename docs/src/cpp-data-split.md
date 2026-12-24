@@ -6,7 +6,8 @@ a density many times with one data set. `cpp_data_split` (ReactiveKernels
 program computes what depends on the data alone once, in an entry of its own,
 and the density takes the results as inputs. For the same split of a JAX
 module see [JAX host preparation](jax-host.md), and of a native kernel
-[Bound data](bound-data.md).
+[Bound data](bound-data.md). [The same split without C++](#The-same-split-without-C) is at
+the end.
 
 ## Two entries from one kernel
 
@@ -116,3 +117,22 @@ of a partition is one of them, for C++ and for JAX. A cut of `split.varying` to 
 output may compute data-only values that the original `want` did not read. Pass
 every output the entries will serve as `want`, a tuple, to prepare what any of
 them needs.
+
+## The same split without C++
+
+`ReactiveKernels.data_split` takes the same arguments and returns the same
+result, and asks no back end. It judges a value by the Julia code that computes
+it: whether that code runs a loop, and whether the array it returns is a new
+one. Use it for kernels that run natively, or that another back end emits:
+
+```@example cppdatasplit
+ReactiveKernels.data_split(model; data = (:x, :y), want = :lp, types).prepared
+```
+
+The two may differ in a few values, because C++ computes some of them in another
+way than Julia does.
+
+```@docs
+ReactiveKernels.data_split
+ReactiveKernels.DataSplit
+```

@@ -4,6 +4,7 @@ module NestedRecordTests
 # one field per result, natively, in JAX, JavaScript and C++.
 
 using ReactiveKernels
+import ReactiveKernelsJS
 using Libdl
 using Test
 include("jax_python.jl")
@@ -230,7 +231,7 @@ end
 
 @testset "in JavaScript" begin
     source = RK.js_source(by_position; want = :y)
-    if RK._js_default_node() === nothing
+    if ReactiveKernelsJS.default_node() === nothing
         @test_skip "Node.js is needed for numerical checks"
     else
         @test [r.value for r in RK.js_run(source, :kernel, [(3.0,), (-3.0,)])] == [CASES.by_position[3], CASES.by_position_first[3]]
