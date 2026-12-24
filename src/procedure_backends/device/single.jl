@@ -18,7 +18,12 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
     name::Symbol
     later::OnJuliasLater
 end
-Base.show(io::IO, m::SingleMethod) = (print(io, "SingleMethod(", m.name, ")"); _show_whys(io, _whys(m.callees, m.later)))
+function Base.show(io::IO, m::SingleMethod)
+    print(io, "SingleMethod(", m.name, ")")
+    copied = unique(reduce(vcat, map(_copied_for, m.callees); init = String[]))
+    isempty(copied) || print(io, ", which copies the arrays for `", join(copied, "`, `"), "`")
+    _show_whys(io, _whys(m.callees, m.later))
+end
 
 """
     prepare_single(procedure; externals = (;)) -> SingleMethod
@@ -27,7 +32,8 @@ A procedure ready to run for one item. After the first call it allocates
 nothing until a size changes: every array it makes is in storage it keeps. A
 call that needs more storage gets it and runs again from its inputs, so one
 preparation serves every size, and a result of another size gets a new array.
-What an open call takes from `externals` must depend on its arguments alone.
+What an open call takes from `externals` must depend on its arguments alone. A
+function there that is only for an `Array` gets copies, as with [`OnArrays`](@ref).
 That is a function of arrays, a `KernelSpec`, a [`DeviceGradient`](@ref), or
 [`OnArrays`](@ref) for code that wants an `Array`.
 
@@ -53,9 +59,20 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     buffers = map(T -> zeros(T, 256), types)
     derivatives = any(x -> x isa DeviceGradient, values(externals))
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
-    SingleMethod(compiled(device_function(p)), map(_with_own_arrays, device_callees(p; externals)), buffers,
-        map(b -> derivatives ? zero(b) : similar(b, 0), buffers), results, error_sites(p), p.name,
-        OnJuliasLater(p, externals))
+    shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
+    arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
+    called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), device_callees(p; externals))
+    SingleMethod(compiled(device_function(p)), called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
+end
+# An open call whose function takes the declared arrays of numbers only as `Array`s: as if
+# it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
+_with_copies(c, f, A) = f
+_with_copies(c::Mapped, f::MappedFunction, A) = MappedFunction(_with_copies(c.callee, f.f, A), f.mapped)
+function _with_copies(c::External, f, ::Type{A}) where {A}
+    of_numbers(T) = T <: Array{<:Number} && isconcretetype(T)
+    in_arena = map(T -> of_numbers(T) ? ArenaArray{eltype(T),ndims(T),A} : T, c.inputs)
+    hasmethod(f, Tuple{c.inputs...}) && !hasmethod(f, Tuple{in_arena...}) || return f
+    OnArrays(f, (of_numbers(T) ? T(undef, ntuple(_ -> 0, ndims(T))) : nothing for T in c.inputs)...)
 end
 
 # A result the method keeps: the array it filled last, or a plain value.
@@ -133,6 +150,8 @@ arrays as `Array`s, such as a gradient another package prepared. Each array
 argument is copied into an `Array` kept for it, and each array of the result
 into the method's storage. `examples` has one value per argument, for the types
 of the arrays to keep. Every method prepared with it keeps arrays of its own.
+They are the same at every call: `f` has to copy what it remembers of them, and
+what it writes into them reaches no other step.
 """
 struct OnArrays{F,K<:Tuple}
     f::F
@@ -146,10 +165,14 @@ _with_own_arrays(c) = c
 on_julias(c::OnArrays) = _with_own_arrays(c)
 _with_own_arrays(c::OnArrays) = OnArrays(c.f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
 _with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.mapped)
+_copied_for(c) = String[]
+_copied_for(c::OnArrays) = String[string(_name_of(c.f))]
+_copied_for(c::MappedFunction) = _copied_for(c.f)
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
     _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))
 @inline _as_array(::Nothing, x) = x
 @inline _as_array(kept::OwnResult, x) = (_keep!(kept, x); kept.value)
+@inline _as_array(::OwnResult, x::SharedArray{T,N,<:Array}) where {T,N} = x.array
 @inline _stored_in(arena, x) = x
 # An array of something else, such as matrices, stays on the heap.
 @inline _stored_in(arena, x::AbstractArray{T}) where {T} = _holds(arena, T) ? store_all!(allocate(arena, T, size(x)), x) : x

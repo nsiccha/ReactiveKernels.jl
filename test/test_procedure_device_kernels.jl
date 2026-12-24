@@ -917,9 +917,27 @@ end
         v > 0.15 && v < 9 ? (v > 0.25 ? device_twice(v) : device_total(v)) : 0.0
     end)
 end
+# Functions that are only for Julia's own arrays.
+device_vector_only(v::Vector{Float64}) = sum(v)
+device_scaled_only(v::Vector{Float64}; by = 1.0) = sum(v) * by
+device_masked_only(v, keep::BitVector) = sum(v[keep])
+device_typed_only(::Type{T}, v::Vector{T}) where {T} = sum(v)
+device_matrix_only(m::Matrix{Float64}) = sum(m)
+device_rows_only(l::Vector{Vector{Float64}}) = sum(sum, l)
+@kernel calls_vectors_only(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    vector = device_vector_only(2 .* x)
+    keyword = device_scaled_only(2 .* x; by = 3.0)
+    tests = device_masked_only(x, x .> 0.2)
+    of_type = device_typed_only(Float64, 2 .* x)
+    matrix = device_matrix_only(x .* x')
+    of_rows = device_rows_only([2 .* r for r in rows])
+    in_cells = plate(x) do v
+        device_vector_only([v, 2v])
+    end
+end
 @testset "what needs Julia's own arrays" begin
     x, rows = [0.3, 0.1, 0.2, 0.4], [[1.0, 2.0], [3.0, 4.0, 5.0]]
-    for k in (needs_arrays, calls_for_arrays, needs_none), want in k.want_names
+    for k in (needs_arrays, calls_for_arrays, calls_vectors_only, needs_none), want in k.want_names
         alone = prepare_nonallocating(plated_method(k, (want,), (x, rows)))
         # The second call keeps to what the first has found out.
         @test alone(x, rows) == prepare(k; want)(x, rows)
@@ -930,7 +948,12 @@ end
     shown(k, want) = (alone = prepare_nonallocating(plated_method(k, (want,), (x, rows))); alone(x, rows); string(alone))
     @test occursin("something for a `Vector{Float64}`", shown(calls_for_arrays, :in_list))
     @test occursin("`r isa Vector{Float64}`", shown(needs_arrays, :asked))
+    @test occursin("`device_scaled_only` takes no others", shown(calls_vectors_only, :keyword))
     @test shown(needs_none, :total) == "SingleMethod(plated)"
+    # An input of another type is an error, after which the method goes on as before.
+    alone = prepare_nonallocating(plated_method(needs_none, (:total,), (x, rows)))
+    @test_throws MethodError alone([1, 2, 3], rows)
+    @test alone(x, rows) == prepare(needs_none; want = :total)(x, rows) && string(alone) == "SingleMethod(plated)"
     # So does a method for many items on a processor.
     p = plated_method(calls_for_arrays, (:in_field,), (x, rows))
     storage = storage_needed(p, x, rows)

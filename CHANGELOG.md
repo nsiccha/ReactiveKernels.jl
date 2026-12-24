@@ -34,6 +34,12 @@ are recorded in the git history only.
   `Vector`, Julia runs the kernel with its own arrays, which it allocates.
 - A `plate` with a vector per cell can be kept and summed in the same kernel without
   allocation, and in a WebGPU shader.
+- `prepare_nonallocating(procedure)` takes a kernel that calls a function which is only for
+  Julia's own arrays, as `f(v::Vector{Float64})` or `f(keep::BitVector)`. Julia runs such a
+  kernel with its own arrays, which it allocates; the method says so when it is shown.
+  A function in `externals` that is only for a `Vector`, such as a gradient prepared
+  elsewhere, gets copies as with `OnArrays`, and nothing else is allocated. Before, both
+  stopped with a `MethodError`.
 - `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
   have Julia's result in the device form and in a shader. Before, the item failed.
 

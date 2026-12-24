@@ -190,7 +190,7 @@ function _storage_values(p, u)
     buffers, held
 end
 # What needs Julia's own arrays, as the reading of a kernel or the types of a call show.
-_or_refuse(print) = try print() catch e; e isa ProceduresDevice.NeedsJulias ? _refuse_julias(e.why) : rethrow() end
+_or_refuse(print) = try print() catch e; why = ProceduresDevice._why_julias(e); why === nothing ? rethrow() : _refuse_julias(why) end
 _refuse_julias(why::String) = _refuse("one of Julia's own arrays, which this code needs: ", why, ". An array in an item's storage is an `AbstractVector` and no `Vector`")
 _refuse_julias(c) = nothing
 _refuse_julias(c::Procedures.MappedFunction) = _refuse_julias(c.f)

@@ -36,6 +36,26 @@ Base.showerror(io::IO, e::NeedsJulias) = print(io, "NeedsJulias: ", e.why, ". An
 @noinline _needs_julias(why::String) = throw(NeedsJulias(why))
 @noinline _needs_julias(T::Type) = _needs_julias(string("something for a `", T, "` would get a copy of an array, which later writes do not reach"))
 
+# Why an error means that, or `nothing`. A function that is only for an `Array`, as
+# `f(v::Vector{Float64})`, has no method for an array of the arena.
+_why_julias(e) = nothing
+_why_julias(e::NeedsJulias) = e.why
+@noinline function _why_julias(e::MethodError)
+    # A function that has a method for the arguments refuses them itself, as a kernel does
+    # an input of another type. An error about types alone has no values.
+    e.args isa Tuple && !hasmethod(e.f, Tuple{map(Core.Typeof, e.args)...}) || return nothing
+    # The tests of a broadcast, `x .> 0`, are a `BitArray` in Julia.
+    for bits in (false, true)
+        given = map(a -> (j = _as_julias(a); bits && j isa Array{Bool} ? BitArray(j) : j), e.args)
+        types = Tuple{map(Core.Typeof, given)...}
+        # With keyword arguments, the function comes second.
+        types == Tuple{map(Core.Typeof, e.args)...} || !hasmethod(e.f, types) || return string("`", _name_of(e.f === Core.kwcall ? e.args[2] : e.f), "` takes no others")
+    end
+    nothing
+end
+
+_name_of(f) = f isa Union{Function,DataType,UnionAll} ? nameof(f) : typeof(f)
+
 # Every callee of a method like that, made when a run finds that one needs it. That run
 # starts again from its inputs, as one does that gets more storage.
 mutable struct OnJuliasLater
@@ -64,9 +84,10 @@ _undecided(c::OrOnJulias) = OrOnJulias(c.in_arena, OnJuliasLater(c.later.make, c
     try
         _run_apart!(f, c.in_arena, arena, results, inputs, taken)
     catch e
-        if e isa NeedsJulias
-            _made!(c.later, e.why)
-            _changes_kept(c.later, results, inputs) && throw(KeptChanged(e.why))
+        why = _why_julias(e)
+        if why !== nothing
+            _made!(c.later, why)
+            _changes_kept(c.later, results, inputs) && throw(KeptChanged(why))
             return _run_on_julias!(f, c.later, arena, results, inputs, taken)
         end
         status(arena) == 0 && rethrow()
