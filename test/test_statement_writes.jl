@@ -302,6 +302,23 @@ end
     @test prepare(own_cell; want = :ys)([1.0, 3.0, 5.0], [1.0, 2.0]) == [0.0, 10.0, 14.0]
 end
 
+# Each input has the name of a function that Base exports. Before Julia 1.12, a
+# look at such a name in the author's module leaves it to Base for good.
+@testset "the author's module can define a name that a kernel uses for a value" begin
+    author = Module(:Author)
+    Core.eval(author, :(using ReactiveKernels))
+    Core.eval(author, :(@kernel response(position, schedule, step::Float64, only::Vector{Float64}) = begin
+        filter = abs(step) .* schedule.times .^ 2
+        first = map(abs, only)
+        total = sum(position.scale .* filter) + sum(first)
+        return total
+    end))
+    for name in (:position, :schedule, :step, :only, :filter, :first)
+        @test Core.eval(author, :($name = 1)) == 1
+    end
+    @test Core.eval(author, :(prepare(response)((; scale = [2.0]), (; times = [3.0]), -0.5, [-1.0]))) == 10.0
+end
+
 @testset "a declared effect stays the author's" begin
     declared = @kernel begin
         w::V

@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.308
+
+- **Fixed:** a script can again give a variable the name of a kernel's input when
+  Base or a loaded package exports that name, as in `schedule = ...` after a
+  kernel of `schedule`. Since 0.2.305, on Julia 1.10 and 1.11, it could fail with
+  "cannot assign a value to imported variable Base.schedule".
+
 ## 0.2.307
 
 - **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps
