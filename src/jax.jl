@@ -3917,7 +3917,8 @@ function _jax_range_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; run
         mapped === nothing || return mapped
     end
     if running === nothing
-        mapped = _jax_mapped_rows(ctx, var, body, lo, hi)
+        mapped = @something(_jax_mapped_rows(ctx, var, body, lo, hi),
+                            _jax_mapped_rows(ctx, var, body, lo, hi; recurring = true), Some(nothing))
         mapped === nothing || return mapped
     end
     _jax_sequential_range(ctx, var, body, lo, hi; running)

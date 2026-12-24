@@ -1,0 +1,186 @@
+module JAXRecurringStepTests
+# A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`. The loop carried the whole
+# array, so the derivative of each step was as long as the array, and the gradient's time
+# grew with the square of the length. The loop carries only the entries that a step reads
+# now, and returns the stored ones together.
+
+using ReactiveKernels, Test
+include("jax_python.jl")
+
+const V = Vector{Float64}
+const CASES = NamedTuple[]
+const KERNELS = Dict{Symbol,Any}()
+
+@traceable function one_back(x, a)
+    y = zeros(length(x))
+    for t in 2:length(x)
+        y[t] = a * y[t - 1] + x[t]
+    end
+    y
+end
+@traceable function two_back(x, a)
+    y = copy(x)
+    for t in 3:length(x)
+        y[t] = a * y[t - 1] - 0.3 * y[t - 2] + x[t]
+    end
+    y
+end
+@traceable function only_two_back(x, a)
+    y = copy(x)
+    for t in 3:length(x)
+        y[t] = a * y[t - 2] + x[t - 1]
+    end
+    y
+end
+@traceable function updated(x, a)
+    y = copy(x)
+    for t in 2:length(x)
+        y[t] += a * y[t - 1]
+        y[t] *= y[t] + y[t - 1]
+    end
+    y
+end
+# An entry that some steps leave as it is.
+@traceable function some_steps(x, a)
+    y = copy(x)
+    for t in 2:length(x)
+        if x[t] > 0
+            y[t] = a * y[t - 1] + 1
+        elseif y[t - 1] > 1
+            y[t] -= y[t - 1]
+        end
+    end
+    y
+end
+@traceable function several_arrays(x, a)
+    n = length(x)
+    level, trend, seen = fill(a, n), zeros(n), zeros(Int, n)
+    for t in 2:n
+        level[t] = a * x[t] + (1 - a) * (level[t - 1] + trend[t - 1])
+        trend[t] = 0.5 * (level[t] - level[t - 1])
+        seen[t] = seen[t - 1] + (x[t] > 0 ? 2 : 1)
+    end
+    vcat(level, trend, a .* seen)
+end
+@traceable function matrix_rows(x, a)
+    out = ones(length(x), 3)
+    for t in 2:length(x)
+        for j in 1:3
+            out[t, j] = a * out[t - 1, j] + j * x[t] + sum(out[t - 1, :])
+        end
+    end
+    vec(out)
+end
+@traceable function matrix_columns(x, a)
+    out = [a * x[i] + j for i in eachindex(x), j in 1:4]
+    for j in 2:4
+        out[:, j] .= a .* out[:, j - 1] .+ x
+    end
+    vec(out)
+end
+@traceable function checked_values(x, a)
+    y = zeros(length(x))
+    for t in 2:length(x)
+        x[t] < -5 && throw(DomainError(x[t], "too small"))
+        y[t] = a * y[t - 1] + x[t]
+        y[t] > 3 && throw(ArgumentError("too large"))
+    end
+    y
+end
+@traceable function past_the_end(x, a)
+    y = zeros(length(x))
+    for t in 2:length(x)
+        y[t] = a * y[t - 1] + x[t + 1]
+    end
+    y
+end
+# These keep the loop that carries the array.
+@traceable function data_steps_back(x, a)
+    y = copy(x)
+    for t in 3:length(x)
+        k = x[t] > 0 ? 1 : 2
+        y[t] = a * y[t - k] + x[t]
+    end
+    y
+end
+@traceable function first_entry(x, a)
+    y = copy(x)
+    for t in 2:length(x)
+        y[t] = a * y[t - 1] + y[1]
+    end
+    y
+end
+@traceable function one_ahead(x, a)
+    y = copy(x)
+    for t in 2:length(x)-1
+        y[t] = a * y[t - 1] + y[t + 1]
+    end
+    y
+end
+@traceable function writes_back(x, a)
+    y = copy(x)
+    for t in 2:length(x)
+        y[t] = a * y[t - 1]
+        y[t - 1] += 1
+    end
+    y
+end
+@traceable function too_far_back(x, a)
+    y = copy(x)
+    for t in 2:length(x)
+        y[t] = a * y[t - 2] + x[t]
+    end
+    y
+end
+@traceable function carried_number(x, a)
+    y, s = zeros(length(x)), 0.5
+    for t in 2:length(x)
+        s = a * s + x[t]
+        y[t] = s + y[t - 1]
+    end
+    y
+end
+const RECURRING = (one_back, two_back, only_two_back, updated, some_steps, several_arrays, matrix_rows,
+                   matrix_columns, checked_values, past_the_end)
+const CARRIED = (data_steps_back, first_entry, one_ahead, writes_back, too_far_back, carried_number)
+for f in (RECURRING..., CARRIED...)
+    k = @eval @kernel $(Symbol(:kernel_of_, f))(x::V, a::Float64) = begin
+        y = $f(x, a)
+        total = sum(y .* cos.(y)) + length(y)
+        return total
+    end
+    KERNELS[Symbol(f)] = k
+    for (label, x) in ("five entries" => [0.5, 1.5, -0.25, 2.0, 0.75], "two entries" => [0.5, -1.5],
+                       "one entry" => [0.5], "none" => Float64[], "a low value" => [0.5, 1.25, -6.0, 9.0],
+                       "a large value" => [0.5, 9.0, -6.0])
+        push!(CASES, (; name = "$f, $label", kernel = k, args = (x, 0.7), have = (:x, :a), data = (), want = :total,
+                      grad = !isempty(x)))
+    end
+end
+
+# In a plate: each cell has a loop of its own.
+@kernel per_group(a::V, xs::Vector{V}) = begin
+    terms = plate(a, xs) do a, x
+        sum(abs2, one_back(x, a)) + sum(two_back(x, a))
+    end
+    total = sum(terms)
+    return total
+end
+for (label, xs) in ("groups of one length" => [[0.5, 1.5, -0.25], [1.0, 2.0, 3.0]],
+                    "groups of several lengths" => [[0.5, 1.5, -0.25, 2.0], [1.0], [0.3, -0.1]])
+    push!(CASES, (; name = "a plate, $label", kernel = per_group, args = ([0.7, -0.4, 0.2][eachindex(xs)], xs),
+                  have = (:a, :xs), data = (:xs,), want = :total, grad = true))
+end
+
+@testset "loops that store a recurrence give Julia's results" begin
+    rk_jax_test_cases(CASES)
+end
+source(f) = jax_source(KERNELS[Symbol(f)]; have = (:x, :a), want = :total).text
+@testset "$f carries only the entries it reads" for f in RECURRING
+    text = source(f)
+    @test occursin("_rk_recurring_rows(position", text) && !occursin("fori_loop(", text)
+end
+@testset "$f carries its array" for f in CARRIED
+    @test !occursin("_rk_recurring_rows(", source(f))
+end
+end
