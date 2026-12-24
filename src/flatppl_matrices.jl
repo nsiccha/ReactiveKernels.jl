@@ -204,7 +204,8 @@ function grid_plate!(ctx, r, args, shared)
         grid_entries(x, n, true)
     end
     y = only(body!(ctx, RK.plate_body(r), cell))
-    y isa Term && y.mapped && y.n == n && y.element === Float64 ||
+    # A value that ignores the entries fills the matrix like any other.
+    y isa Term && (y.mapped ? y.n == n : y.n === nothing) && y.element === Float64 ||
         unsupported("non-real matrix plate result")
     codes = unique(grid_code(x) for x in iterated if !(x isa Term && x.n === nothing))
     fill = "$(ctx.name)_fill$(length(ctx.definitions)+1)"

@@ -11,6 +11,10 @@
 # Everything else is copied as `deepcopy` copies it.
 _deepcopy_code(@nospecialize(x), stackdict::IdDict) = Base.deepcopy_internal(x, stackdict)
 _deepcopy_code(x::Module, ::IdDict) = x
+# Code can also hold a kernel, as the callee of a call. It is copied unless
+# the table already has an entry for it (`_build_sharing`).
+_deepcopy_code(x::KernelSpec, stackdict::IdDict) =
+    haskey(stackdict, x) ? stackdict[x]::KernelSpec : Base.deepcopy_internal(x, stackdict)
 # A tuple entry by entry. Base compiles its copy once per tuple type, and a
 # kernel's tables (operations, buffers, constants) are tuples as wide as the
 # model has steps, each of a type of its own. Each entry is copied as this
