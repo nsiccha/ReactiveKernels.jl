@@ -48,7 +48,8 @@ of with 32-bit numbers, as a device does, and beside each one with 64. The step 
 named is the one whose error is much larger than that of its operands, such as the
 difference of two nearly equal numbers.
 
-A test can ask that `all(r -> r.relative < 1e-5, report.results)`.
+A test can ask that `all(r -> r.relative < 1e-5, report.results)`. An item that fails in
+64 bits too is only listed in `failures`. If all of them do, that is an error.
 """
 wgsl_precision(p::Procedure, item::Tuple; options...) = wgsl_precision(p, [item]; options...)
 function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple(), pairs::Bool = false)
@@ -64,6 +65,7 @@ function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple(
     described = Dict{Int,Any}()
     describe(k) = get!(() -> step_name(names, steps[k]...), described, k)
     tables, failures = [ResultTable(q) for q in ports if q.region === :results], []
+    natively = 0
     for (k, inputs) in enumerate(all_items)
         ledger.item, ledger.parted = k, 0
         wanted = try
@@ -77,12 +79,14 @@ function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple(
             push!(failures, (; item = k, number = THREW, reason = string("it fails in 64 bits too: ", first(split(sprint(showerror, e), '\n')))))
             continue
         end
+        natively += 1
         number, results = _run_twins(run, ledger, code, u, ports, held, p, inputs, wanted...)
         parted = ledger.parted == 0 ? "" : string("the way parts from that of 64 bits at `", first(describe(ledger.parted)), "`")
         number == 0 || push!(failures, (; item = k, number, reason = string("it succeeds in 64 bits", isempty(parted) ? "" : "; ", parted)))
         number == 0 ? foreach(((table, (low, high)),) -> _compare!(table, k, low, high, ledger.parted), zip(tables, results)) :
             foreach(t -> (t.relative = t.absolute = Inf; t.relative_at = t.absolute_at = (k, Int[])), tables)
     end
+    natively == 0 && throw(ProcedureError(string("no item succeeds in 64 bits, so nothing was compared. Item 1: ", first(failures).reason)))
     lines = map(eachindex(steps)) do k
         text, value, line = describe(k)
         (; code = text, value, line = line === nothing ? nothing : string(basename(line.file), ":", line.line), relative = ledger.relative[k],
@@ -110,7 +114,7 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
         q.region === :inputs || continue
         x, r = of(q), (:inputs, q.class)
         for (j, y) in enumerate(q.rank == 0 ? (x,) : x)
-            buffers[r][start(q)+j] = _TWINS[q.class](y)
+            buffers[r][start(q)+j] = _given(_TWINS[q.class], y, q.key)
             twice(r) && (buffers[r][next[r]+start(q)+j] = _second(Double(y)))
         end
     end
@@ -121,7 +125,7 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
         x = kind == "items" ? 1 : kind == "size" ? sizes[key][origin[3]] : kind == "at" ? at[string(origin[3], " ", key)] : kind == "storage_at" ? at[string("storage ", key)] :
             kind == "storage_size" ? entries[key] : kind == "low" ? get(next, (Symbol(key), :f32), 0) : _port_value(values[1], key)
         class = u.types[Symbol("u.", n)]
-        push!(words[class], kind == "value_low" ? _second(Double(x)) : _TWINS[class](x))
+        push!(words[class], kind == "value_low" ? _second(Double(x)) : _given(_TWINS[class], x, key))
     end
     before = get_zero_subnormals()
     # As a device does, also inside the functions of pairs.
@@ -136,6 +140,10 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
     Int(number == THREW && counters[1] != 0 ? counters[1] : number), [(view(buffers[(:results, q.class)], start(q) .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
         for q in ports if q.region === :results]
 end
+# A number of an input, which a page would wrap around if it does not fit.
+_given(::Type{T}, x, key) where {T} = T(x)
+_given(::Type{T}, x, key) where {T<:Union{Int32,UInt32}} = typemin(T) <= x <= typemax(T) ? T(x) :
+    throw(ProcedureError(string("the input `", key, "` has the number ", x, ", and the whole numbers of a shader end at ", typemax(T))))
 # The number or the array of a port. An array of records has one port for each field, and
 # a list of vectors those of `_list_port!`.
 function _port_value(values, key)

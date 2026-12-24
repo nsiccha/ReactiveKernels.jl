@@ -14,7 +14,7 @@ module ProceduresWGSL
 using ..Procedures, ..ProceduresDevice
 using ..ProceduresDevice: Arena
 import ..Random123
-import ..random_fold, ..random_uniform, .._random_signed_uniform, .._random_index_candidate
+import ..random_fold, ..random_uniform, .._random_signed_uniform, .._random_index_candidate, .._random_unit
 
 export WGSLEmissionError, WGSLSource, WGSLPrecision, wgsl_source, wgsl_precision, WGSLRefusal, WGSLRefusals, wgsl_refusals
 

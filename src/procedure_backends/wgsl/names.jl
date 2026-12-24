@@ -103,7 +103,7 @@ function _named(names::Names, x::Expr, within, depth)
     op === :counter && return _UNNAMED
     inner(y) = _named(names, y, within, depth - 1)
     op in (:to, :bits) && return inner(a[2])
-    op in (:kept, :taken, :single, :paired) && return inner(a[1])
+    op in (:kept, :taken, :single, :paired, :drawn) && return inner(a[1])
     op === :select && return Expr(:call, :ifelse, inner(a[3]), inner(a[2]), inner(a[1]))
     Expr(:call, get(_WRITTEN, op, op), map(inner, a)...)
 end

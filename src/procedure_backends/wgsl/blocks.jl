@@ -78,8 +78,9 @@ mutable struct Item
     here::Int
     # What a value was before it became one of pairs (`pairs.jl`).
     was::IdDict{Any,Any}
-    # Whether its numbers become pairs, among which a `Float32` keeps its 32 bits.
+    # Whether its numbers become pairs, and those that do not: Julia has a `Float32` there.
     pairs::Bool
+    narrow::Set{Symbol}
 end
 _op(name, operands...) = Expr(:call, name, operands...)
 function _fresh!(item::Item, hint, type::Symbol)
@@ -88,6 +89,12 @@ function _fresh!(item::Item, hint, type::Symbol)
     item.from[name] = item.here
     name
 end
+# Notes which numbers of `x`, a value of the type `T`, are `Float32` in Julia.
+_note_narrow!(item::Item, @nospecialize(T), x) = nothing
+_note_narrow!(item::Item, @nospecialize(T), x::Symbol) = (T === Float32 && push!(item.narrow, x); nothing)
+_note_narrow!(item::Item, @nospecialize(T), x::Parts) =
+    foreach(k -> _note_narrow!(item, fieldtype(x.T, k), x.parts[k]), eachindex(x.parts))
+_narrow(item::Item, x) = x isa Float32 || x isa Symbol && x in item.narrow
 
 # A Julia value known in the typed code.
 function _known(@nospecialize(x))
@@ -131,7 +138,8 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     code isa Core.CodeInfo || _refuse("`", f, "` has no Julia code")
     cfg = CC.compute_basic_blocks(code.code)
     n = length(cfg.blocks)
-    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}(), code, Dict{Symbol,Int}(), 0, IdDict{Any,Any}(), methods === PAIR_METHODS)
+    item = Item([Block(Assign[], Finish(0)) for _ in 1:n], copy(types), 0, Set{Symbol}(), code, Dict{Symbol,Int}(), 0, IdDict{Any,Any}(), methods === PAIR_METHODS, Set{Symbol}())
+    foreach((T, x) -> _note_narrow!(item, T, x), argument_types, arguments)
     append!(item.blocks[1].code, before)
     values = Vector{Any}(undef, length(code.code))
     all_arguments = Any[Known(f), arguments...]
@@ -144,6 +152,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
         st isa Core.PhiNode && !failing[block_of(i)] || continue
         T, item.here = type_of_value(i), i
         values[i] = T === Union{} ? Known(nothing) : _shaped(t -> _fresh!(item, :p, t), T, "a branch or a loop", wide === nothing ? false : wide[i])
+        _note_narrow!(item, T, values[i])
     end
     read(x) = _read_value(x, values, all_arguments)
     for b in 1:n
@@ -305,6 +314,7 @@ function _enter_by!(item::Item, from::Int, to::Int, copies)
         s isa Symbol && s in targets && any(first(copies[j]) === s for j in 1:k-1) || continue
         haskey(saved, s) && continue
         saved[s] = _fresh!(item, :old, item.types[s])
+        s in item.narrow && push!(item.narrow, saved[s])
         push!(code, Assign(saved[s], s))
     end
     append!(code, Assign(t, get(saved, s, s)) for (t, s) in copies)
@@ -323,6 +333,8 @@ end
 function _statement!(item::Item, block::Block, @nospecialize(st), @nospecialize(T), read)
     function assign!(value, type)
         name = _fresh!(item, :v, type isa Symbol ? type : _type_among(item, type))
+        # A choice within a tuple or record has the type of what it chooses from.
+        (_is_scalar(T) || type isa Symbol ? T === Float32 && item.types[name] === :f32 : any(x -> _narrow(item, x), type)) && push!(item.narrow, name)
         push!(block.code, Assign(name, value))
         name
     end
@@ -491,6 +503,11 @@ function _call!(item::Item, @nospecialize(f), a::Vector{Any}, @nospecialize(T), 
         return assign!(_op(PREFIX[name], a...), result)
     elseif haskey(CONVERT, name)
         x = a[2]
+        if item.pairs && name === :fpext && x isa Symbol
+            # As it was rounded: a compiler may add the numbers it is made of to others.
+            x = assign!(_op(:kept, x), :f32)
+            push!(item.narrow, x)
+        end
         item.pairs && name in (:fptrunc, :fpext) && return assign!(_op(name === :fptrunc ? :single : :paired, x), result)
         return assign!(_op(CONVERT[name], result, x), result)
     elseif name in (:and_int, :or_int)

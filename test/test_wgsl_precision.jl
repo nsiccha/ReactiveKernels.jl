@@ -85,6 +85,23 @@ end
     @test_throws "no item to check" wgsl_precision(wp_steady, [])
     @test_throws "the same types" wgsl_precision(root, [(0.1,), (1,)])
     @test_throws "the kernel takes 4 inputs" wgsl_precision(wp_steady, (1.0,))
+    @test_throws "no item succeeds in 64 bits" wgsl_precision(root, [(0.5,), (0.6,)])
+    # The question before the failing step has the same answer in pairs.
+    beyond = wp_method(:beyond, (x, y) -> isequal(x, y) ? 0 : trunc(Int, x * 1e12), [:x => Float64, :y => Float64], Int)
+    reason = only(wgsl_precision(beyond, (0.1, 0.7); pairs = true).failures).reason
+    @test occursin("succeeds in 64 bits", reason) && !occursin("isequal", reason) && !occursin("x == y", reason)
+    # A device takes both numbers for 0, and an angle of 0 / 0 has no turns to agree on.
+    ratio = wgsl_precision(wp_method(:ratio, (a, b) -> sin(a / b), [:a => Float32, :b => Float32], Float32), (1.0f-40, 2.0f-40))
+    @test wp_result(ratio, "r").relative == Inf && first(wp_steps(ratio, "r")) == "a / b"
+end
+
+@testset "wgsl_precision: digits of a draw" begin
+    waiting = wp_method(:waiting, (key, i) -> -log(1 - random_uniform(key, i)), [:key => Int, :i => Int], Float64)
+    late = sort(1:20_000; by = i -> -random_uniform(7, i))[1:3]
+    report = wgsl_precision(waiting, [(7, i) for i in late])
+    @test wp_result(report, "r").relative > 1e-5 && startswith(first(wp_steps(report, "r")), "1 - ")
+    @test wp_result(wgsl_precision(waiting, [(7, i) for i in late]; pairs = true), "r").relative < 1e-7
+    @test_throws "whole numbers of a shader end at 2147483647" wgsl_precision(waiting, (5_000_000_000, 1))
 end
 
 # A driver may join the steps that take whole turns off an angle, and an NVIDIA

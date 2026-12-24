@@ -65,6 +65,7 @@ end
 
 # `in_place = false` leaves every operation a statement of its own.
 function simplify!(item::Item; in_place::Bool = true)
+    in_place && _drop_digits!(item)
     while true
         changed = _propagate!(item)
         changed |= _shorten!(item)
@@ -74,6 +75,10 @@ function simplify!(item::Item; in_place::Bool = true)
     end
     in_place ? _put_in_place!(item) : item
 end
+
+# A shader has only the 32 bits of a draw (`words.jl`).
+_drop_digits!(item::Item) = foreach(b -> map!(s -> _is_drawn(s.value) ? Assign(s.target, s.value.args[2]) : s, b.code, b.code), item.blocks)
+_is_drawn(x) = x isa Expr && x.args[1] === :drawn
 
 # Variables that get the same values in the same places are one, the first of them.
 function _join_copies!(item::Item)
@@ -94,7 +99,7 @@ function _join_copies!(item::Item)
     end
     first_with, known = Dict{Any,Symbol}(), Dict{Symbol,Any}()
     for name in order
-        same = get!(first_with, (item.types[name], histories[name]), name)
+        same = get!(first_with, (item.types[name], name in item.narrow, histories[name]), name)
         same === name && continue
         blocks = Int[first(h) for h in histories[name]]
         # Until its own assignment `name` still holds what it had before.

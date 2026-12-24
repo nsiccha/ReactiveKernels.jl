@@ -286,7 +286,7 @@ const _RUNNER = raw"""
 const REGIONS = ["inputs_f32", "inputs_i32", "results_f32", "results_i32", "storage_f32", "storage_i32"];
 const ARRAYS = { f32: Float32Array, i32: Int32Array, u32: Uint32Array };
 // A shader that computes with pairs of 32-bit numbers has the second ones after the
-// first in a region: `parts` are 2. The second is what the first leaves of a number.
+// first in a region: `halves` are 2. The second is what the first leaves of a number.
 const halves = (name) => LAYOUT.uniforms.some(({ from: [kind, key] }) => kind === "low" && name === key + "_f32") ? 2 : 1;
 const low = (x) => Number.isFinite(Math.fround(x)) ? x - Math.fround(x) : 0;
 const GROUP = Number(/@workgroup_size\((\d+)\)/.exec(SHADER)[1]);

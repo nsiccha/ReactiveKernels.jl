@@ -46,7 +46,7 @@ wq_edges(x, n) = (exp(x), log(abs(x)), x + 1, 2x, x / 3, sqrt(abs(x)), max(x, 0.
 wq_ends(x) = (exp(x), expm1(x), exp2(x), log(abs(x)), log1p(abs(x)), sqrt(abs(x)), atan(x), atan(x, -1.0), tanh(x), sinh(x), cosh(x), asinh(x), cbrt(x),
     abs(x)^0.3, (-abs(x))^3.0, 1.0001^x, x^3, 1 / x, x / 3, x * x, x - 1, hypot(x, 1.0), round(x), floor(x), ceil(x), trunc(x))
 @testset "wgsl_source in pairs: large and small numbers" begin
-    x = [3e-38, 1e-37, 1e-30, 1e-25, 1e-20, 5e-20, 2.0^-64, 1e-10, 1e-7, 2.4e-4, 0.5, 0.7, 1 - 1e-9, 1.0, 1 + 1e-9, 1.4, 1.5, 2.5, 3.5, 40.5, 87.0, 87.3, 87.4, 88.6, 88.72,
+    x = [3e-38, 1e-37, 1e-36, 1.3e-35, 2.3e-34, 3e-33, 1e-31, 1e-30, 1e-25, 1e-20, 5e-20, 2.0^-64, 1e-10, 1e-7, 2.4e-4, 0.5, 0.7, 1 - 1e-9, 1.0, 1 + 1e-9, 1.4, 1.5, 2.5, 3.5, 40.5, 87.0, 87.3, 87.4, 88.6, 88.72,
         88.73, 103.0, 8388607.5, 8388608.5, 16777217.0, 2147483647.0, 4294967297.5, 1e15, 2.0^64, 2e19, 1e30, 1e38, 3.3e38]
     append!(x, -x)
     push!(x, NaN)
@@ -57,8 +57,8 @@ wq_ends(x) = (exp(x), expm1(x), exp2(x), log(abs(x)), log1p(abs(x)), sqrt(abs(x)
         for k in 1:26
             # A device takes a result below 1.2e-38 for 0.
             want = [abs(w) < floatmin(Float32) ? 0.0f0 : w for w in Float32[wq_ends(y)[k] for y in x]]
-            # The parts that it loses are as large, which a number below 1e-30 shows.
-            near(y, a, b) = isequal(a, b) || isapprox(a, b; rtol = abs(y) < 1e-30 ? 5e-4 : 1.3e-7, atol = 5e-38)
+            # The parts that it loses are as large, and one number of 32 bits is then left.
+            near(y, a, b) = isequal(a, b) || isapprox(a, b; rtol = abs(y) < 1e-30 ? 5e-7 : 1.3e-7, atol = 5e-38)
             wrong = [(k, y, a, b) for (y, a, b) in zip(x, Float32.(got["r.$(k - 1)"]), want) if !near(y, a, b)]
             @test isempty(wrong)
         end
@@ -69,12 +69,24 @@ end
 wq_rests(x, y, n) = (ifelse(x > 0, 0.1, 0.3) - 0.1, copysign(0.1, x) - 0.1, atan(1e38 * abs(x) * 1e38) - pi / 2, x - Float32(x), Float64(isequal(-x, y)),
     1 / abs(-(x - x)), Float64((n & 255) << (n & 3)), Float64((-n) >> (n & 3)), Float64(n) - 2147480000.0)
 wq_whole(x) = (Float64(trunc(Int, x)) - 2147480000.0, Float64(trunc(Int, -x)) + 2147480000.0, Float64(trunc(UInt32, x)) - 16777000.0)
+# Julia adds these in 32 bits, and a shader with more digits would count otherwise.
+function wq_narrow(x, scale, n)
+    t, k = 0.0f0, 0
+    while t <= scale * 0.5f0
+        t += 0.1f0
+        k += 1
+    end
+    record = x > 0.5 ? (Float32(x), 0.25f0) : (scale, 0.1f0)
+    (Float64(k), Float64(t) - 0.1, Float64(Float32(n)) - n, Float64(scale * 0.1f0) - 0.1, Float64(sum(record)) - x, Float64((x > 0.5 ? 0.1f0 : scale) + 0.7f0) - 0.8)
+end
 wq_small(x) = (exp(x), log(x), sin(x), atan(x), x^1.5f0, cbrt(x), tanh(x) / 3)
 @testset "wgsl_source in pairs: choices, whole numbers, Float32" begin
     cases = [
         wq_method(:rests, wq_rests, [:x => Float64, :y => Float64, :n => Int], NTuple{9,Float64}) =>
             (; x = [0.7, -0.7, 0.1, 123.456], y = [-0.7, 0.7, 0.2, -123.456], n = [1, 2, 7, 2147483647]),
         wq_method(:whole, wq_whole, [:x => Float64], NTuple{3,Float64}) => (; x = [2.9999999999, 16777217.0, 2147483582.5, 2147483584.0, 2147483646.9, 2147483647.0]),
+        wq_method(:narrow, wq_narrow, [:x => Float64, :scale => Float32, :n => Int], NTuple{6,Float64}) =>
+            (; x = [0.3, 0.7, 1.1], scale = Float32[1, 96, 1.1], n = [16777217, 3, -33554435]),
         wq_method(:small, wq_small, [:x => Float32], NTuple{7,Float32}) => (; x = Float32[0.1, 1.3, 7, 33.3, 80, 88]),
     ]
     for (p, inputs) in cases
@@ -92,6 +104,12 @@ end
 @testset "wgsl_source in pairs: a shared Float32 is one number" begin
     shader(T) = wgsl_source(wq_method(:scaled, (x, y) -> x * y, [:x => T, :y => Float64], Float64), one(T), 1.0; shared = (:x,), pairs = true).shader
     @test occursin("in_x_low", shader(Float64)) && !occursin("in_x_low", shader(Float32))
+    # Nor is what comes of such numbers alone.
+    narrow = wgsl_source(wq_method(:narrow, (x, y) -> (x * x + 0.1f0) * y, [:x => Float32, :y => Float32], Float32), 1.0f0, 1.0f0; shared = (:x,), pairs = true).shader
+    @test !occursin("pair_", narrow) && !occursin("vec2<f32>", narrow)
+    # Nor does a function work out its own constants each time.
+    functions = wgsl_source(wq_method(:functions, x -> (exp(x), expm1(x), log(x), log1p(x), cbrt(x), sin(x), atan(x), x^0.3, tanh(x), asinh(x), acosh(x)), [:x => Float64], NTuple{11,Float64}), 1.0; pairs = true).shader
+    @test count("loop {", functions) == count("loop {", shader(Float64))
     # Nothing in the arithmetic loops or branches.
     @test !any(occursin(string(word, " ("), split(shader(Float64), "fn item(")[1]) for word in ("loop", "if", "switch"))
 end

@@ -57,16 +57,19 @@ end
 @inline pair_scale(a::Pair32, b::Float32) = Pair32(a.high * b, a.low * b)
 @inline pair_negate(a::Pair32) = Pair32(-a.high, -a.low)
 @inline pair_size(a::Pair32) = Pair32(abs(a.high), ifelse(a.high < 0, -a.low, a.low))
+# A correction is a few of the last digits. A larger one is what a product of tiny numbers
+# lost, and the first number alone is then better.
+@inline _corrects(second::Float32, first::Float32) = abs(second) <= 4.7683716f-7 * abs(first)
 @inline function pair_divide(a::Pair32, b::Pair32)
     first = a.high / b.high
     left = pair_add(a, pair_negate(pair_multiply(b, first)))
     second = left.high / b.high
     left = pair_add(left, pair_negate(pair_multiply(b, second)))
-    _unless(_finite(first) & _finite(b.high), pair_add(_quick(first, second), left.high / b.high), first)
+    _unless(_finite(first) & _finite(b.high) & _corrects(second, first), pair_add(_quick(first, second), left.high / b.high), first)
 end
 @inline function pair_root(a::Pair32, root::Float32 = Builtin{:sqrt}()(a.high))
-    left = pair_add(a, pair_negate(_product(root, root)))
-    _unless((a.high > 0) & _finite(root), _quick(root, left.high / (2 * root)), root)
+    second = pair_add(a, pair_negate(_product(root, root))).high / (2 * root)
+    _unless((a.high > 0) & _finite(root) & _corrects(second, root), _quick(root, second), root)
 end
 # `2^n` times the number, in two steps: `2^128` alone would be too large.
 @inline function pair_power(a::Pair32, n::Float32)
@@ -94,6 +97,8 @@ end
 @inline pair_less(a::Pair32, b::Pair32) = (a.high < b.high) | ((a.high == b.high) & (a.low < b.low))
 @inline pair_at_most(a::Pair32, b::Pair32) = (a.high < b.high) | ((a.high == b.high) & (a.low <= b.low))
 @inline pair_equal(a::Pair32, b::Pair32) = (a.high == b.high) & (a.low == b.low)
+# Whether the bits are the same. The sign of a zero is that of the first number.
+@inline pair_same(a::Pair32, b::Pair32) = (reinterpret(UInt32, a.high) == reinterpret(UInt32, b.high)) & (a.low == b.low)
 # Whole numbers, over halves of 16 bits, which 32 bits hold.
 @inline pair_of_whole(n::Int32) = _quick(Float32(n >> 0x00000010) * 65536.0f0, Float32(n & Int32(65535)))
 # The first number of one just below the end of the range is that end, which a device
@@ -111,6 +116,7 @@ const _PAIR_FUNCTIONS = Dict{Symbol,Tuple{Any,Tuple,Symbol}}(
     :pair_floor => (pair_floor, (Pair32,), :pair), :pair_ceil => (pair_ceil, (Pair32,), :pair), :pair_trunc => (pair_trunc, (Pair32,), :pair),
     :pair_round => (pair_round, (Pair32,), :pair), :pair_less => (pair_less, (Pair32, Pair32), :bool),
     :pair_at_most => (pair_at_most, (Pair32, Pair32), :bool), :pair_equal => (pair_equal, (Pair32, Pair32), :bool),
+    :pair_same => (pair_same, (Pair32, Pair32), :bool),
     :pair_of_whole => (pair_of_whole, (Int32,), :pair), :pair_to_whole => (pair_to_whole, (Pair32,), :i32),
     :pair_to_unsigned => (pair_to_unsigned, (Pair32,), :u32))
 
@@ -157,9 +163,10 @@ end
     x == 0 && return T(-Inf)
     isfinite(x) || return x
     T(0.7) < x < T(1.4) && return _log_beside_one_in_pairs(x - 1)
-    # By way of a number that is neither near 1e38 nor near 1e-38.
-    scale, shift = ifelse(x > T(2.0^64), (T(2.0^-64), T(44.3614195558365)), ifelse(x < T(2.0^-64), (T(2.0^64), T(-44.3614195558365)), (one(T), zero(T))))
-    z = x * scale
+    # By way of a number that is neither near 1e38 nor near 1e-38. Each product has its own
+    # power of 2 as a literal, by which the digits stay as they are. `2.0^64` is none: Julia
+    # leaves its loop in the shader.
+    z, shift = ifelse(x > T(0x1p64), (x * T(0x1p-64), T(44.3614195558365)), ifelse(x < T(0x1p-64), (x * T(0x1p64), T(-44.3614195558365)), (x, zero(T))))
     y = _taken(_single(Builtin{:log}()(_single(z))))
     e = exp(y)
     y + 2 * (z - e) / (z + e) + shift
@@ -220,12 +227,12 @@ end
 end
 @in_pairs function Base.cbrt(x::T) where {T<:_Real32}
     (x == 0) | !isfinite(x) && return x
-    small = abs(x) < T(2.0^-66)
-    a = abs(x) * ifelse(small, T(2.0^66), one(T))
+    small = abs(x) < T(0x1p-66)
+    a = ifelse(small, abs(x) * T(0x1p66), abs(x))
     root = _taken(_paired(Builtin{:pow}()(_single(a), T(1 / 3))))
     root -= (root * root * root - a) / (3 * root * root)
     root -= (root * root * root - a) / (3 * root * root)
-    copysign(root * ifelse(small, T(2.0^-22), one(T)), x)
+    copysign(ifelse(small, root * T(0x1p-22), root), x)
 end
 @in_pairs function Base.:^(x::T, y::T) where {T<:_Real32}
     y == 0 && return one(T)
@@ -252,12 +259,7 @@ end
     Float64(_unit32(high, low)) + Float64((top << 24) | (rest >> 8)) * Float64(reinterpret(Float32, ((71 - zeros) % UInt32) << 23))
 end
 @in_pairs random_uniform(key::Integer, counter::Integer) = _unit_pair(_block(key, counter)...)
-@in_pairs function _random_signed_uniform(key, counter)
-    high, low = _block(key, counter)
-    upper = high >= 0x80000000
-    distance = _unit_pair(upper ? ~high : high, upper ? ~low : low)
-    upper ? -distance : distance
-end
+@in_pairs _random_signed_uniform(key, counter) = _signed(_unit_pair, _block(key, counter))
 
 const _PAIR = Symbol("vec2<f32>")
 function _pair_literal(x)
@@ -268,7 +270,8 @@ end
 _one_number(x) = !isfinite(x) || Float64(Float32(x)) == x
 _power_of_two(x) = x isa AbstractFloat && isfinite(x) && x != 0 && abs(significand(x)) == 1
 
-# The variables of an item that hold one number of 32 bits, though the others are pairs.
+# The variables of an item that hold one number of 32 bits, though the others are pairs:
+# those that are `Float32` in Julia, and what `_single` gives and leads to.
 function _singles(item::Item)
     singles = Set{Symbol}(s.target for b in item.blocks for s in b.code if s.target !== nothing && item.types[s.target] === :f32)
     single(x::Symbol) = x in singles
@@ -282,11 +285,13 @@ function _singles(item::Item)
         any(y -> !(y isa Number), a) && all(y -> y isa Number || single(y), a)
     end
     while true
-        pairs = Symbol[s.target for b in item.blocks for s in b.code if s.target in singles && !single(s.value)]
+        pairs = Symbol[s.target for b in item.blocks for s in b.code if s.target in singles && !(s.target in item.narrow) && !single(s.value)]
         isempty(pairs) && return singles
         setdiff!(singles, pairs)
     end
 end
+
+_is_read(x) = x isa Expr && (x.args[1] in (:load, :bits) || x.args[1] === :single && _is_read(x.args[2]))
 
 # The item over `Float64` with pairs for its numbers, and its operations on them as
 # calls of the functions above. What stands in a buffer is a pair, whose second part
@@ -300,6 +305,9 @@ function in_pairs!(item::Item, low)
         assigned[s.target] = get(assigned, s.target, 0) + 1
         types[s.target] === :f32 && !(s.target in singles) && (types[s.target] = :pair)
     end
+    # Single numbers that no step here has rounded: inputs, entries of arrays, and bits.
+    read = Set{Symbol}(s.target for b in item.blocks for s in b.code if s.target !== nothing && assigned[s.target] == 1 && _is_read(s.value))
+    as_given(x) = x isa Number || x isa Symbol && types[x] === :f32 && (x in read || !haskey(assigned, x))
     fixed(x) = x isa Number || get(assigned, x, 0) <= 1 && !(x in item.open)
     # The variables whose second part is 0, with the first.
     ones = Dict{Symbol,Any}()
@@ -328,7 +336,7 @@ function in_pairs!(item::Item, low)
         a = Any[y isa Tuple ? y : lowered(y) for y in x.args[2:end]]
         op === :single && return high(a[1])
         op === :paired && return pair(a[1])
-        op === :kept && any(is_pair, a) && return a[1]
+        op === :kept && (is_pair(a[1]) || as_given(a[1])) && return a[1]
         op in (:is_nan, :is_inf) && return _op(op, high(a[1]))
         op === :power && return _op(:pair_power, pair(a[1]), high(a[2]))
         if op === :to
@@ -344,9 +352,7 @@ function in_pairs!(item::Item, low)
         elseif op === :bits
             return _op(:bits, a[1], high(a[2]))
         elseif op === :(==) && all(y -> y isa Expr && y.args[1] === :bits && is_pair(lowered(y.args[3])), x.args[2:3])
-            b = map(y -> lowered(y.args[3]), x.args[2:3])
-            # The sign of a zero is that of the first number.
-            return _op(:&&, _op(:(==), map(y -> _op(:bits, :u32, _op(:pair_high, y)), b)...), _op(:(==), map(y -> _op(:pair_low, y), b)...))
+            return _op(:pair_same, map(y -> lowered(y.args[3]), x.args[2:3])...)
         elseif !any(is_pair, a) || op === :taken
             return _op(op, a...)
         elseif op === :select
@@ -380,8 +386,9 @@ function in_pairs!(item::Item, low)
         code = Assign[]
         for s in block.code
             if s.target !== nothing
-                value = lowered(s.value)
-                types[s.target] === :pair && (value = pair(value))
+                # A whole number as a `Float32` is rounded once, by the device.
+                value = s.target in item.narrow && s.value isa Expr && s.value.args[1] === :to ? _op(:to, :f32, lowered(s.value.args[3])) : lowered(s.value)
+                value = types[s.target] === :pair ? pair(value) : s.target in item.narrow ? high(value) : value
                 y = types[s.target] === :pair && value isa Expr ? one_of(value) : nothing
                 y !== nothing && fixed(s.target) && (y isa Symbol || y isa Number) && fixed(y) && (ones[s.target] = y)
                 push!(code, Assign(s.target, noted(value, s.value)))

@@ -62,7 +62,7 @@ wgsl_precision(concentration, [(1.0, ke, 10.0, times) for ke in (0.1, 0.9, 0.999
 ```
 
 - **The page calls the module as before.** Inputs bring their 64 bits as a `Float64Array` or an ordinary array. A `Float32Array` has only seven digits to give. Results have 32 bits, as before, and whole numbers too.
-- **The functions keep up:** `exp`, `log`, `sin`, `x^y` and the others were right to 13 digits in tests on both devices below. Near a zero of the sine, and for a small remainder of a large number, the digits of the input are the limit. The sign of a zero can be lost.
+- **The functions keep up:** `exp`, `log`, `sin`, `x^y` and the others were right to 13 digits in tests on both devices below. Fewer remain near a zero of a function, such as `sin(x)` near π or `log(x)` near 1, for the sine of a large angle, and for a small remainder of a large number. The sine of an angle beyond 1e13 can be NaN. The sign of a zero can be lost.
 - **`Float32` stays `Float32`.** Give a kernel's input that type where seven digits are enough, and its arithmetic takes one number.
 - **Random draws** have all the digits of Julia's draws for the same key.
 
