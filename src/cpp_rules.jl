@@ -13,7 +13,11 @@
 # pointer or an integer, never a floating-point value: Enzyme passes each with
 # its shadow, and a constant pointer argument gets the primal pointer itself as
 # its shadow, so the reverse accumulates a cotangent only where the shadow is a
-# different address. A floating-point scalar input is passed by pointer to a
+# different address, and returns at once where the result's shadow is the result:
+# such a result is only compared, as a branch's test, and has no cotangent. Only
+# the reverse may compare the two addresses. In split mode Enzyme gives the
+# augmented forward an undefined shadow for a slot whose shadow it makes in the
+# reverse. A floating-point scalar input is passed by pointer to a
 # copy, and the scalar result is written through a pointer. This is the same
 # shadow accumulation convention for scalar and vector inputs.
 #
@@ -375,7 +379,11 @@ function _cpp_rule_functions!(ctx, rule, types)
         # staged reverse cut, and each cotangent added to a distinct shadow.
         reverse = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
         covector = _cpp_name!(reverse, :rule_covector)
-        lines = String["const $t $covector = *$(out)_shadow;", "*$(out)_shadow = $t(0);"]
+        # A constant result ("ABI" above): its shadow is the result itself, which
+        # is no cotangent and must keep its value. A heap tape still goes back.
+        give = tape_kind === :heap ? _cpp_rule_give(portable, tape, "rk_caller_context.ws") * " " : ""
+        lines = String["if ($(out)_shadow == $out) { $(give)return; }",
+                       "const $t $covector = *$(out)_shadow;", "*$(out)_shadow = $t(0);"]
         if tape_kind === :heap
             push!(lines, "if ($tape == nullptr) return;")
         elseif portable
