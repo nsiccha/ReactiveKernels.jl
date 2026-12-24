@@ -36,7 +36,7 @@ end
     y = copy(x)
     for t in 2:length(x)
         y[t] += a * y[t - 1]
-        y[t] *= y[t] + y[t - 1]
+        y[t] *= 0.3 * y[t - 1]
     end
     y
 end
@@ -54,7 +54,9 @@ end
 end
 @traceable function several_arrays(x, a)
     n = length(x)
-    level, trend, seen = fill(a, n), zeros(n), zeros(Int, n)
+    level = fill(a, n)
+    trend = zeros(n)
+    seen = zeros(Int, n)
     for t in 2:n
         level[t] = a * x[t] + (1 - a) * (level[t - 1] + trend[t - 1])
         trend[t] = 0.5 * (level[t] - level[t - 1])
@@ -72,7 +74,7 @@ end
     vec(out)
 end
 @traceable function matrix_columns(x, a)
-    out = [a * x[i] + j for i in eachindex(x), j in 1:4]
+    out = fill(a, length(x), 4)
     for j in 2:4
         out[:, j] .= a .* out[:, j - 1] .+ x
     end

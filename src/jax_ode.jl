@@ -197,6 +197,10 @@ _RK_LANES = 32
 # diffrax: with 8 the two take about as long, with 64 the lanes a third of the time for the
 # values and two thirds for the gradient. One solve takes them two to three times as long.
 _RK_MANY_SOLVES = 16
+# The lanes expand a system one element at a time, so their compile time grows with the state
+# and its derivatives by the initial state and the inputs. With 12 states and 12 inputs, 300
+# numbers, a gradient compiles in 27 s instead of 7. Larger systems stay in diffrax.
+_RK_LANE_NUMBERS = 300
 _RK_LANE_WARPS = 1
 _RK_LANE_DEBUG = None  # tests: a list receives each lane kernel call's solver steps per lane
 _RK_OK, _RK_BUDGET, _RK_FAILED = 0, 2, 3
@@ -1326,7 +1330,8 @@ def _rk_ode_solve(solver, rhs, y0, t0, ts, n, reltol, abstol, maxsteps, args, ac
         # needs a step shorter than float32's spacing at t. The lanes take it.
         # Float64 needs no such step. There both take the same steps, and the
         # number of solves decides which is faster.
-        lanes = coupled and (dtype == jnp.float32 or mode == "cpu" and
+        numbers = y0.size * (1 + y0.size + sum(jnp.size(a) for a in jax.tree.leaves(args)))
+        lanes = coupled and (dtype == jnp.float32 or mode == "cpu" and numbers <= _RK_LANE_NUMBERS and
                              _rk_side_by_side((y0, t0, ts, args)) >= _RK_MANY_SOLVES)
         return lane_path(True, diffrax_path) if lanes else diffrax_path()
 

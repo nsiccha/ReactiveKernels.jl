@@ -31,9 +31,10 @@ are recorded in the git history only.
   - `prepare_data` lays out a list of data matrices for a plate that multiplies each of them,
     `X * beta`, if they have one number of columns. Every call looked up all their entries.
   - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
-    vmapped chains) run one by one instead of in Diffrax's joint loop. With 256 cells a value took
-    16.6 ms and takes 3.8, a gradient 17.1 and 7.6. The last digits can change, and compiling
-    takes longer. `RK_JAX_ODE_KERNEL=off` keeps Diffrax.
+    vmapped chains) run one by one instead of in Diffrax's joint loop. For 64 solves with 4 states
+    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. The last digits can change, and
+    compiling takes longer. So systems with more than 300 numbers, states times (1 + states +
+    inputs), stay in Diffrax, and `RK_JAX_ODE_KERNEL=off` keeps all of them there.
 
 ## 0.2.305
 

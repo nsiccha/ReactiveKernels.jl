@@ -72,13 +72,16 @@ case("selected matrices", selected, (B, [X1, X2, X3], [3, 1, 3]), (:beta, :Xs, :
 end
 case("two plates over one list", twice, (B, [X1, X2, X3]), (:beta, :Xs))
 @traceable fitted(X, beta) = X * beta
+@traceable function fitted_thrice(X, beta)
+    s = 0.0
+    for k in 1:3
+        s += sum(fitted(X, k .* beta))^2
+    end
+    s
+end
 @kernel in_a_function(beta::V, Xs::Ms) = begin
     terms = plate(Xs, Ref(beta)) do X, beta
-        s = 0.0
-        for k in 1:3
-            s += sum(fitted(X, k .* beta))^2
-        end
-        s
+        fitted_thrice(X, beta)
     end
     total = sum(terms)
     return total
@@ -91,7 +94,8 @@ end
 @testset "the entries are looked up once" begin
     text(k, have) = jax_source(k; have, want = :total, data = have[2:end]).text
     @test occursin("table=X_table", text(regression, (:beta, :Xs, :ys)))
-    @test occursin("table=X_table", text(in_a_function, (:beta, :Xs)))
+    # A function that the cell calls takes the matrix as it was.
+    @test !occursin("_rk_matrix_table", text(in_a_function, (:beta, :Xs)))
     @test count("_rk_matrix_table(_rk_prepared", text(twice, (:beta, :Xs))) == 1
     @test !occursin("_rk_matrix_table", text(selected, (:beta, :Xs, :which)))
 end
