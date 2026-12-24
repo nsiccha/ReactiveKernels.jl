@@ -233,6 +233,12 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
             _jax_functions!(s, ex.args[1], _jax_scope_variables(s, inner, ex.args[1]))
         end
         return _jax_with_args(ex, Any[body; specs])
+    elseif head === :try
+        blocks = map(ex.args) do a
+            a isa Expr || return a
+            _jax_inside!(() -> _jax_functions!(s, a, _jax_scope_variables(s, variables, a)), s.arms, s)
+        end
+        return _jax_with_args(ex, Any[blocks...])
     elseif head === :do
         call = walk(ex.args[1])
         return _jax_with_args(ex, Any[call, walk(ex.args[2])])
@@ -309,7 +315,8 @@ function _jax_local_writer!(s, ex, variables)
         s.bodies -= 1
     end
     known = collect(values(variables))
-    s.writers[variables[signature.args[1]]] =
+    f = get!(() -> _JaxVariable(signature.args[1], copy(s.loops), nothing), variables, signature.args[1])
+    s.writers[f] =
         unique!(_JaxVariable[w.variable for w in @view(s.writes[first_write:end]) if w.variable in known])
     _jax_with_args(ex, Any[ex.args[1], body])
 end
