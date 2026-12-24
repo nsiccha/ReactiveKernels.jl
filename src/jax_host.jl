@@ -3517,15 +3517,33 @@ end
 #
 # `sum(y .* eta .- exp.(eta) .- loggamma.(y .+ 1))` reads a parameter, so the statement
 # stays in the functions, but `loggamma.(y .+ 1)` is the same at every call. It becomes a
-# statement of its own, which `prepare_data` runs. `_kernel_split_nodes` says which parts
-# are worth it, as for native binding: arithmetic on data is not, and neither is a part of
-# a lazy branch, which only some calls run. A whole number stays, since the functions may
-# need it as a static size.
+# statement of its own, which `prepare_data` runs. `_kernel_split_nodes` finds the parts, as
+# for native binding. A part of a lazy branch, which only some calls run, is none. Neither
+# is arithmetic on data, a lookup or a new array (`_jax_part_works`): reading its values
+# costs the functions as much as computing them. A whole number stays, since the functions
+# may need it as a static size.
 
 # The id of part `i` of statement `r`: the same in every attempt to emit the module, and
 # apart from every graph recipe's id and the prefixes above.
 const _JAX_PART_BASE = -(Int(1) << 43)
 _jax_part_id(statement::Int, i::Int) = _JAX_PART_BASE - (statement << 8) - i
+const _JAX_ARRAY_CALLS = Set{Symbol}((:ones, :zeros, :fill, :similar, :collect, :range, :size, :length, :axes,
+    :eachindex, :firstindex, :lastindex, :getindex, :get, :view, :reshape, :vec, :Ref, :tuple, :transpose,
+    :adjoint, :permutedims, :vcat, :hcat, :cat, :repeat, :copy, :identity, :first, :last, :convert, :float,
+    :Float64, :Float32, :Int, :Int64, :Int32, :Bool, :Vector, :Matrix, :Array, :eltype, :materialize, :broadcasted))
+function _jax_part_works(ex)
+    ex isa Expr || return false
+    ex.head in (:quote, :inert) && return false
+    if ex.head === :call && !isempty(ex.args) || ex.head === :. && Meta.isexpr(get(ex.args, 2, nothing), :tuple)
+        callee = first(ex.args)
+        name = _kernel_split_callee_name(Meta.isexpr(callee, :curly) ? callee.args[1] : callee)
+        name === nothing && return true
+        base = Symbol(lstrip(String(name), '.'))
+        base in _JAX_ARRAY_CALLS || _symbol_in(base, _KERNEL_SPLIT_CHEAP) ||
+            base === :^ && length(ex.args) == 3 && ex.args[3] isa Integer || return true
+    end
+    any(_jax_part_works, ex.args)
+end
 _jax_prepared_part(T) = T isa Type && isconcretetype(T) &&
     (T <: AbstractFloat || T <: Array{<:AbstractFloat} && ndims(T) <= 2)
 
@@ -3556,7 +3574,7 @@ function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded
     parts, names, taken = Recipe[], Symbol[], IdDict{Any,Any}()
     for (i, node) in enumerate(nodes)
         id = _jax_part_id(r.id, i)
-        data[i] && !(id in excluded) || continue
+        data[i] && !(id in excluded) && _jax_part_works(node.expr) || continue
         op = _KernelSourceOp(Val(Symbol(token, :_data, i)), Val(:fused), getfield(native, :wholes)[i],
                              nothing, nothing, mod)
         T = _partial_prefix_type(op, Any[typeof_value(r.inputs[p]) for p in node.own])
@@ -3751,7 +3769,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                     if chain || (T !== Union{} && T <: AbstractVector{<:Integer} &&
                                  !(T <: AbstractRange)) ||
                        (T !== Union{} && T <: AbstractFloat && _has_source(producer) &&
-                        _kernel_split_worthwhile(producer.source))
+                        _jax_part_works(producer.source))
                         push!(get!(Set{Int}, cells, r.id), producer.id)
                     end
                     union!(bound, outs)

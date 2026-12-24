@@ -76,6 +76,11 @@ end
     total = sum(grid) + b[2] * sum(y)
     return total
 end
+# A new array, a slice and a lookup are no work to save.
+@kernel not_work(b::V, y::V, g::Vector{Int}) = begin
+    total = sum(b[1] .* ones(length(y))) + sum(b[2] .* y[1:3]) + sum(b[1] .* y[g])
+    return total
+end
 @kernel names(b::V, y::V, total_data1::V) = begin
     total = sum(b[1] .* loggamma.(y .+ 1)) + b[2] * sum(sqrt.(total_data1))
     return total
@@ -94,6 +99,7 @@ check("two plates", two_plates, (B, X[:, 2], COUNTS), (:b, :x, :y))
 check("a part of a branch", guarded, (B, [1.5, -1.0, 0.5]), (:b, :x))
 check("a part that throws", throwing, (B, [1.5, -1.0]), (:b, :y))
 check("a size of data", sized, (B, Y), (:b, :y))
+check("arrays and lookups of data", not_work, (B, Y, [2, 1, 2]), (:b, :y, :g))
 check("an input with a part's name", names, (B, Y, [1.0, 4.0]), (:b, :y, :total_data1))
 
 @testset "data-only parts give Julia's results" begin
@@ -109,6 +115,7 @@ kernel_text(k, have) = split(jax_source(k; have, want = :total, data = have[2:en
 end
 # So does a product, which the splitter counts as arithmetic, as native binding does.
 @testset "arithmetic on data stays" begin
+    @test !occursin("_data1", jax_source(not_work; have = (:b, :y, :g), want = :total, data = (:y, :g)).text)
     @kernel shifted(b::V, y::V) = begin
         total = sum((y .+ 1) .* b[1])
         return total

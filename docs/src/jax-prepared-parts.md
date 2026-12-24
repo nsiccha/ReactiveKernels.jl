@@ -20,12 +20,14 @@ occursin("total_data1 = ssp.gammaln(y + 1)", source.text)
 
 `loggamma.(y .+ 1)` becomes the input `total_data1` of the functions, named
 after its statement. `prepare_data` returns it with the other inputs, so
-calls stay the same. The cells of a top-level plate over data are split the
+calls stay the same. An input that only such parts read is no longer among the
+functions' inputs; [`keep`](jax.md) returns it as well. The cells of a top-level plate over data are split the
 same way, with one number per cell.
 
 A part must give floating-point numbers. These stay in the functions:
 
-- Arithmetic, such as `y .+ 1` or `X' * X`. Give a costly matrix product a name
-  of its own, `XtX = X' * X`, and it runs in `prepare_data`.
+- Arithmetic, lookups and new arrays, such as `y .+ 1`, `y[group]` or `ones(n)`.
+  Matrix products count as arithmetic: give a costly one a name of its own,
+  `XtX = X' * X`, and it runs in `prepare_data`.
 - A part of a lazy branch, such as the arms of `x > 0 ? a * log(x) : b`.
 - Whole numbers, which the functions may need as sizes.

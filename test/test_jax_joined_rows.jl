@@ -83,7 +83,7 @@ end
 # A row number outside a list of rows gave the numbers of another row.
 @kernel row_sums(s::Float64, x::Rows, which::Vector{Int}) = begin
     cells = plate(which, Ref(x), Ref(s)) do i, x, s
-        s * sum(x[i])
+        sum(s .* x[i])
     end
     total = sum(cells)
     return total
