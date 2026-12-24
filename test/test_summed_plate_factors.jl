@@ -1007,6 +1007,23 @@ end
     total::Float64 = sum(totals)
     return total
 end
+# Declared types that the call settles: they do not count as unknown.
+@kernel gathered_open(y::Vector{Float64}, alpha::Vector{Float64}, g::Vector{Int}, s::Real) = begin
+    mu = alpha[g]
+    rows = plate(y, mu) do yi, mi
+        -0.5 * ((yi - mi) / s)^2 - log(s)
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel gathered_closed(y::Vector{Float64}, alpha::Vector{Float64}, g::Vector{Int}, s::Float64) = begin
+    mu = alpha[g]
+    rows = plate(y, mu) do yi, mi
+        -0.5 * ((yi - mi) / s)^2 - log(s)
+    end
+    total::Float64 = sum(rows)
+    return total
+end
 # A helper whose result Julia cannot infer.
 opaque_location(m) = Base.inferencebarrier(2 .* m)
 @kernel grouped_opaque(ys::Vector{Vector{Float64}}, ms::Vector{Vector{Float64}}, s::Float64) = begin
@@ -1041,6 +1058,12 @@ end
     opaque = @test_logs (:warn, r"not concretely typed") match_mode = :any prepare(grouped_opaque)
     @test loops(opaque.ast) == 2
     @test opaque(ys, ms, 1.7) ≈ sum(sum(normal.(y, 2 .* m, 1.7)) for (y, m) in zip(ys, ms))
+    # An abstract declaration beside a gathered vector keeps the vector loop.
+    direct(k) = count("#direct#", string(code_expr(k)))
+    open_scale, closed_scale = prepare(gathered_open), prepare(gathered_closed)
+    @test direct(open_scale) == direct(closed_scale) > 0
+    g = [1, 2, 1, 2, 2, 1, 2][1:length(Y)]
+    @test open_scale(Y, [0.3, -0.2], g, 1.7) ≈ sum(normal.(Y, [0.3, -0.2][g], 1.7))
 end
 
 @testset "the opt-in plate reverse keeps the factored sum" begin

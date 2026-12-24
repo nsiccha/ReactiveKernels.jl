@@ -4979,6 +4979,32 @@ function _plate_contract_value_types(p::Plan; have_types = nothing, checked::Boo
     types
 end
 
+# The values of `p` whose type Julia cannot know in the compiled program either:
+# it infers none (`types`) although it knows those of the recipe's inputs, or
+# one of these is such a value. A type that only the declaration leaves open
+# (`s::Real`) is known when the kernel is called. An untyped input of a cell
+# (`cell`) counts as unknown, since the enclosing plate may pass such a value.
+# Beside one, every copy of a cell loop stays in the program and looks the value
+# up at run time, and Enzyme differentiates them all.
+function _plate_unknown_types(p::Plan, types::Dict{ValueId,Any}, cell::Bool)
+    unknown = Set{ValueId}()
+    known(id) = Base.isdispatchelem(get(types, id, Any))
+    if cell
+        for v in p.have
+            id = canon_id(p.graph, v.id)
+            get(types, id, Any) === Any && push!(unknown, id)
+        end
+    end
+    for r in p.recipes
+        inputs = _operand_ids(p.graph, r.inputs)
+        _all_of(known, inputs) || _any_of(id -> id in unknown, inputs) || continue
+        for id in _operand_ids(p.graph, r.outputs)
+            known(id) || push!(unknown, id)
+        end
+    end
+    unknown
+end
+
 # Per value, the type each of `p`'s authored checks requires of it, with the
 # values whose recipes run only after that check passes: the scope of an
 # inlined call's check (`_call_check_scope`); every reader (`nothing`) for a
@@ -9315,6 +9341,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         pushdowns = inline_embedded && pushdowns && type_hints === nothing, outline)
     g = p.graph
     contract_value_types = nothing
+    unknown_types = nothing
     names = _varnames(p)
     if value_ids !== nothing
         for (id, name) in names
@@ -9512,16 +9539,15 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                     rank_types = nested_ranks ? scalars : inferred_exemplar_types)
             end
             # A vector whose type the contract checks inferred (`mu = alpha[g]`)
-            # selects the vector loop as a declared one does. Not beside an
-            # operand whose type Julia cannot infer: each copy of that loop
-            # would look it up at run time, and none would leave the compiled
-            # program (Enzyme then took half an hour for a nested plate).
-            contract_types === nothing ||
-                _any_of(v -> !isconcretetype(valtype(v)) &&
-                             !isconcretetype(get(contract_value_types, canon_id(g, v.id), Any)),
-                        callvalues) ||
-                (callvalues = _plate_inferred_values(g, callvalues, Dict{ValueId,Any}();
-                    rank_types = contract_value_types))
+            # selects the vector loop as a declared one does, unless the type of
+            # an operand stays unknown.
+            if contract_types !== nothing
+                unknown_types === nothing && (unknown_types =
+                    _plate_unknown_types(p, contract_value_types, contract_have_types !== nothing))
+                _any_of(id -> id in unknown_types, _operand_ids(g, r.inputs)) ||
+                    (callvalues = _plate_inferred_values(g, callvalues, Dict{ValueId,Any}();
+                        rank_types = contract_value_types))
+            end
             length(r.outputs) == 1 || throw(ArgumentError(
                 "an authored plate recipe must have exactly one pointwise output"))
             pointwise = only(r.outputs)
