@@ -6120,7 +6120,7 @@ function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = fal
         push!(bound, ex.args[2])
     end
     append!(out, bound)
-    foreach(a -> _kernel_binders!(out, a, deep, ex.head in (:tuple, :parameters)), ex.args)
+    _each(a -> _kernel_binders!(out, a, deep, ex.head in (:tuple, :parameters)), ex.args)
     out
 end
 
@@ -6151,13 +6151,15 @@ function _kernel_lifted_parts!(parts::Vector{Any}, ex, mod, locals)
         push!(parts, ex.args[end])
         return parts
     end
-    _kernel_is_nonstraight_head(ex.head) || foreach(a -> _kernel_lifted_parts!(parts, a, mod, locals), ex.args)
+    _kernel_is_nonstraight_head(ex.head) || _each(a -> _kernel_lifted_parts!(parts, a, mod, locals), ex.args)
     parts
 end
 
 # The statements of a block, with those of the blocks that stand in it as statements.
-_kernel_block_steps(ex) = Meta.isexpr(ex, :block) ?
-    reduce(append!, map(_kernel_block_steps, ex.args); init = Any[]) : _kernel_is_line(ex) ? Any[] : Any[ex]
+function _kernel_block_steps!(steps::Vector{Any}, ex)
+    Meta.isexpr(ex, :block) ? _each(a -> _kernel_block_steps!(steps, a), ex.args) : _kernel_is_line(ex) || push!(steps, ex)
+    steps
+end
 
 # A `plate` or `@node` becomes a statement of its own before the one it stands in. In
 #
@@ -6185,11 +6187,11 @@ function _kernel_unfold_block!(result, statement, mod, locals)
     parts = _kernel_lifted_parts!(Any[], scoped ? body.args[2] : body, mod, locals)
     scoped && filter!(part -> Meta.isexpr(part, :do), parts)
     isempty(parts) && return push!(result, statement)
-    steps = scoped ? append!(_kernel_block_steps(body.args[1]), _kernel_block_steps(body.args[2])) : _kernel_block_steps(body)
+    steps = _kernel_block_steps!(Any[], scoped ? Expr(:block, body.args...) : body)
     names = Set{Symbol}()
-    foreach(step -> union!(names, _kernel_binders!(Symbol[], step, false)), steps)
+    _each(step -> union!(names, _kernel_binders!(Symbol[], step, false)), steps)
     read = Symbol[]
-    foreach(part -> union!(read, _kernel_free_ports(part, names)), parts)
+    _each(part -> union!(read, _kernel_free_ports(part, names)), parts)
     scoped || !isempty(read) || return push!(result, statement)
     # The last statement gives the value, also as `s = value`.
     Meta.isexpr(steps[end], :(=), 2) && steps[end].args[1] isa Symbol && (steps[end] = steps[end].args[2])

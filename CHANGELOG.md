@@ -32,6 +32,9 @@ are recorded in the git history only.
   `MethodError`.
 - `@kernel` refuses a block that it cannot take apart, for example one that writes into an
   array which the `plate` reads. The message names what needs a line of its own.
+- Loading a package that adds methods to `zip`, `nameof` or `parentmodule`, as DataStructures
+  does, no longer drops compiled code of ReactiveKernels. Since 0.2.305 it dropped up to 129
+  functions of the check for writes, which the next `@kernel` then compiled again.
 - A WebGPU shader can read what another one computed, without a way through JavaScript.
   `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
   `keep` of any module on the same device takes it as an input, also as a shared one.
