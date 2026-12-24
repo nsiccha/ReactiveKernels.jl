@@ -127,7 +127,9 @@ $INPUTS
   std::vector<double> moved(q.size());
   stepped_outputs step_out{};
   room(step_out.rk_moved, moved);
-  std::printf("%d %.17g", stepped(&step, &step_out), step_out.rk_value);
+  // C++ may evaluate the arguments of one call in any order.
+  const int step_status = stepped(&step, &step_out);
+  std::printf("%d %.17g", step_status, step_out.rk_value);
   for (double m : moved) std::printf(" %.17g", m);
   std::printf("\\n");
 #endif
@@ -254,7 +256,9 @@ end
             end
             status, value, moved... = number.(Base.split(lines[13]))
             expected = prepare(stepped; want = (:value, :moved))(UNITS..., 20)
-            @test status == 0 && value ≈ expected[1] && moved ≈ expected[2]
+            @test status == 0
+            @test value ≈ expected[1]
+            @test moved ≈ expected[2]
         else
             @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         end
