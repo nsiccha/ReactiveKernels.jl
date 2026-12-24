@@ -33,6 +33,7 @@ const _MATRIX_CORE_TESTS = (
     "test_runtests_selector.jl",
     "test_changelog.jl",
     "test_stateless.jl",
+    "test_statement_writes.jl",
     "test_planning_frontier.jl",
     "test_prepare_into.jl",
     "test_planner_groundability.jl",

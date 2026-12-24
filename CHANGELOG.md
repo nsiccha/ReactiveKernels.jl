@@ -22,6 +22,31 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.305
+
+- **Breaking:** `@kernel` refuses a statement that writes into an array it did
+  not make: another statement's, an input of the kernel, or one that comes from
+  outside a scan step or a plate cell. A scan step that writes into its carry is
+  one of them. A write into another statement's array could give a wrong number
+  without a message, and a write into an input changed the caller's array in
+  native Julia, while `cpp_source` refused it. In a step with `buf = copy(w)` and
+  `s = begin buf[1] += item; sum(buf) end`, `buf` was made once for all steps, so
+  the second step found the first one's change: `[4.0, 11.0]` where the loop
+  gives `[4.0, 10.0]`. Plates did this too, and so do modules that `js_source`
+  wrote; for scans, those of 0.2.300 and later. The message names the statement
+  and the array.
+
+  **What to change:** make the array and write into it in one statement, for
+  example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
+  [Core constraints](CONTRIBUTING.md) now states the rule and which package
+  generates code that writes.
+
+  A write is `a[i] = v`, `a.x = v`, `a .= v` or a call `f!(a, …)`, on any path
+  through the statement. A call `f!(x, a)` of your own that only reads `x` is
+  refused too where `x` is not declared as a number: put it into a function whose
+  name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
+  are not found, such as those of a function without `!` in its name.
+
 ## 0.2.304
 
 - **Breaking:** the JavaScript back end is now a package of its own,
