@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.308
+
+- **Fixed:** `prepare_nonallocating` did not return, or ended in a `StackOverflowError`,
+  for a kernel that calls a `@traceable` function which calls itself with a larger
+  argument type every time, such as
+  `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. Past the first few calls
+  the recursion now runs as written, and can allocate. The same holds after 32 calls that
+  count up in a type (`Val(1)`, `Val(2)`, …). A recursion that takes a tuple apart still
+  reuses the arrays of every call.
+
 ## 0.2.307
 
 - **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps
