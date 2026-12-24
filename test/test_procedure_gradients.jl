@@ -6,7 +6,7 @@ module ProcedureGradientTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
-using Enzyme
+using Enzyme, LinearAlgebra, Statistics
 using Test
 
 const V = Vector{Float64}
@@ -80,6 +80,19 @@ const SLOPE = External(:slope; inputs = (V,), outputs = (Float64, V))
         @test value ≈ expected(q)[1] && g ≈ expected(q)[2]
         @test all(b -> all(iszero, b), m.shadows)
         @test bytes(m, (q,)) == 0
+    end
+end
+
+# Sorting and products of matrices, whose entries Enzyme saves in memory of its own.
+ordered(q) = median(q) * q[1] + quantile(q, 0.3)^2 + sum(sort(q) .* (1:length(q)))
+multiplied(q) = (m = reshape(q, 2, 2); sum(abs2, LowerTriangular(m) * m) + sum(sin.(m' * m)))
+@testset "the gradient of $f" for (f, n) in ((ordered, 5), (multiplied, 4))
+    p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), SLOPE, :q)])
+    m, expected = prepare_nonallocating(p; externals = (; slope = DeviceGradient(f))), reference(f)
+    for s in 1:2
+        q = [0.3 * sin(i * s) for i in 1:n]
+        value, g = m(q)
+        @test value ≈ expected(q)[1] && g ≈ expected(q)[2]
     end
 end
 

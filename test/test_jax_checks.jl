@@ -125,6 +125,25 @@ end
                     np.testing.assert_allclose(v, (z*z - 2*z).sum(axis=1))
                     np.testing.assert_allclose(g, (2*z - 2).sum(axis=1))
                     assert len(callbacks) <= 1, len(callbacks)
+                # The chains' flags are stored before they are reduced to one.
+                # Without that a GPU compiler puts what computes them into the
+                # reducing kernel: seconds of compile time and half of a
+                # sampler round's run time (snag raise-mode-runti-9cd126fc).
+                def equations(x):
+                    if hasattr(x, 'eqns'):
+                        for e in x.eqns:
+                            yield e
+                            yield from equations(e.params)
+                    elif hasattr(x, 'jaxpr'):
+                        yield from equations(x.jaxpr)
+                    elif isinstance(x, (dict, list, tuple)):
+                        for v in (x.values() if isinstance(x, dict) else x):
+                            yield from equations(v)
+                graph = list(equations(jax.make_jaxpr(jax.vmap(trajectory, in_axes=(0, None)))(starts, offsets)))
+                stored = {id(v) for e in graph if e.primitive.name == 'optimization_barrier' for v in e.outvars}
+                reduced = [e.invars[0] for e in graph if e.primitive.name == 'reduce_and'
+                           and e.invars[0].aval.shape[:1] == starts.shape]
+                assert reduced and all(id(v) in stored for v in reduced), graph
                 # Only the second chain fails, and only on the last step.
                 try:
                     jax.block_until_ready(evaluate(starts[::-1], offsets.at[-1].set(-1.)))

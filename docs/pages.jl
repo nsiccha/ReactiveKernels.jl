@@ -10,6 +10,7 @@ const SITE_PAGES = [
         "Derivatives inside a kernel" => "derivative-kernels.md",
         "Reusable buffers" => "nonallocating.md",
         "Methods as structured forms" => "procedures.md",
+        "Cut methods and batches" => "procedure-drivers.md",
         "Methods for many items at once" => "procedures-devices.md",
         "Factorizations that report failure" => "dense-linear-algebra.md",
         "Graph inspection" => "visualization.md",
@@ -58,6 +59,8 @@ const SITE_PAGES = [
         "JAX compiler options" => "jax-compiler-options.md",
         "JAX ODE solves" => "jax-ode.md",
         "WebGPU shaders" => "webgpu.md",
+        "WebGPU: populations, lists and records" => "webgpu-populations.md",
+        "WebGPU: digits of a shader" => "webgpu-precision.md",
         "Derivative graphs" => "manual-derivative-rules.md",
     ],
     "Examples" => [

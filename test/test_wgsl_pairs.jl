@@ -207,6 +207,34 @@ end
     end
 end
 
+# Random draws, lists of vectors and records have all the digits too: `rest` is what is
+# left beside the values of 64 bits.
+@kernel wq_cells(key::Int, rows::Vector{Vector{Float64}}, cells::Vector{@NamedTuple{low::Float64, n::Int}}, known::Vector{Float64}) = begin
+    normals = random_normals(random_fold(key, 3), 0, 4)
+    uniforms = random_uniforms(key, 0, 4)
+    made::Vector{@NamedTuple{part::Float64, whole::Float64}} = [(part = c.low / 3, whole = c.low * c.n) for c in cells]
+    lists::Vector{Vector{Float64}} = [[x / 7 for x in row] for row in rows]
+    joined::Vector{Float64} = reduce(vcat, lists)
+    ordered = sort(joined)
+    values = [k <= 4 ? normals[k] : k <= 8 ? uniforms[k-4] : k <= 10 ? made[k-8].part - made[k-8].whole : ordered[k-10] for k in 1:13]
+    rest = values .- known
+end
+@testset "wgsl_source in pairs: draws, lists, records" begin
+    rows = [[[0.1, 0.7, 0.3], [0.2]], [[1.1], [0.9, 2.3, 0.4, 0.05]]]
+    cells = [[(low = 0.1, n = 3), (low = 1.7, n = 5)], [(low = 0.3, n = 1), (low = 12.1, n = 2)]]
+    known = [prepare(wq_cells; have = (:key, :rows, :cells), want = :values)(k, rows[k], cells[k]) for k in 1:2]
+    source = wgsl_source(wq_cells, 1, rows[1], cells[1], known[1]; want = :rest, pairs = true)
+    if rk_wgsl_available(source)
+        records = (; low = [c.low for x in cells for c in x], n = [c.n for x in cells for c in x])
+        got = rk_wgsl_evaluate(source, (; key = [1, 2], rows, cells = records, known = reduce(vcat, known)), 2; sizes = "{ rest: [13] }")
+        @test all(iszero, got["failures"]) && maximum(abs, got["rest"]) < 1e-13
+    end
+    items = [(k, rows[k], cells[k], known[k]) for k in 1:2]
+    exact, single = [wgsl_precision(wq_cells, items; want = :rest, pairs) for pairs in (true, false)]
+    @test isempty(exact.failures) && only(exact.results).absolute < 1e-13
+    @test isempty(single.failures) && 1e-9 < only(single.results).absolute < 1e-5
+end
+
 @testset "wgsl_precision in pairs: as far off as the shader" begin
     times, want = collect(range(0.0, 30.0; length = 9)), (:curve, :area)
     items = [(1.1, 1.1 - 0.1^k, 0.7, times) for k in 1:10]

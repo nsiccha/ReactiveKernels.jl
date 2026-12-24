@@ -244,6 +244,21 @@ end
 @in_pairs Base.sincos(x::Float32) = map(Float32, sincos(Float64(x)))
 @in_pairs Base.:^(x::Float32, y::Float32) = Float32(Float64(x)^Float64(y))
 
+# All 52 bits of a draw (`words.jl`), as the first 24 of its digits and the others.
+@inline function _unit_pair(high::UInt32, low::UInt32)
+    low = (low & 0xfffff000) | 0x00000800
+    zeros = high != 0 ? leading_zeros(high) : 32 + leading_zeros(low)
+    top, rest = high == 0 ? (low << (zeros - 32), 0x00000000) : zeros == 0 ? (high, low) : ((high << zeros) | (low >> (32 - zeros)), low << zeros)
+    Float64(_unit32(high, low)) + Float64((top << 24) | (rest >> 8)) * Float64(reinterpret(Float32, ((71 - zeros) % UInt32) << 23))
+end
+@in_pairs random_uniform(key::Integer, counter::Integer) = _unit_pair(_block(key, counter)...)
+@in_pairs function _random_signed_uniform(key, counter)
+    high, low = _block(key, counter)
+    upper = high >= 0x80000000
+    distance = _unit_pair(upper ? ~high : high, upper ? ~low : low)
+    upper ? -distance : distance
+end
+
 const _PAIR = Symbol("vec2<f32>")
 function _pair_literal(x)
     y = Pair32(x)

@@ -19,8 +19,9 @@ function Names(item::Item, uniforms::Uniforms)
     end
     Names(item, given, inputs)
 end
-# `rates.ka` and `ends[1]` of the keys `"rates.ka"` and `"ends.1"`.
-_path(key) = foldl(split(key, '.')[2:end]; init = Symbol(first(split(key, '.')))) do x, part
+# `rates.ka` and `ends[1]` of the keys `"rates.ka"` and `"ends.1"`, and `cells` of
+# `"cells entries"`, those of a list of vectors.
+_path(key) = foldl(split(first(split(key, ' ')), '.')[2:end]; init = Symbol(first(split(key, ('.', ' '))))) do x, part
     k = tryparse(Int, part)
     k === nothing ? Expr(:., x, QuoteNode(Symbol(part))) : Expr(:ref, x, k)
 end

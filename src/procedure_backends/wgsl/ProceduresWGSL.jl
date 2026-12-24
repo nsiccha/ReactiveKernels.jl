@@ -13,16 +13,21 @@ module ProceduresWGSL
 
 using ..Procedures, ..ProceduresDevice
 using ..ProceduresDevice: Arena
+import ..Random123
+import ..random_fold, ..random_uniform, .._random_signed_uniform, .._random_index_candidate
 
-export WGSLEmissionError, WGSLSource, WGSLPrecision, wgsl_source, wgsl_precision
+export WGSLEmissionError, WGSLSource, WGSLPrecision, wgsl_source, wgsl_precision, WGSLRefusal, WGSLRefusals, wgsl_refusals
 
 include("storage.jl")
+include("words.jl")
 include("blocks.jl")
 include("simplify.jl")
 include("structure.jl")
 include("print.jl")
 include("pairs.jl")
 include("source.jl")
+include("lists.jl")
+include("refusals.jl")
 include("twin.jl")
 include("names.jl")
 include("precision.jl")

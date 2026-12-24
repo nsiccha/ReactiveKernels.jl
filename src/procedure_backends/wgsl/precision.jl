@@ -48,10 +48,7 @@ of with 32-bit numbers, as a device does, and beside each one with 64. The step 
 named is the one whose error is much larger than that of its operands, such as the
 difference of two nearly equal numbers.
 
-```julia
-report = wgsl_precision(kernel, [(1.0, ke, 10.0, times) for ke in (0.1, 0.999, 1.0)])
-@assert all(r -> r.relative < 1e-5, report.results)
-```
+A test can ask that `all(r -> r.relative < 1e-5, report.results)`.
 """
 wgsl_precision(p::Procedure, item::Tuple; options...) = wgsl_precision(p, [item]; options...)
 function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple(), pairs::Bool = false)
@@ -59,6 +56,7 @@ function wgsl_precision(p::Procedure, items; externals::NamedTuple = NamedTuple(
     isempty(all_items) && throw(ProcedureError("no item to check: give a tuple of inputs, or a vector of them"))
     types = map(typeof, first(all_items))
     foreach(x -> map(typeof, x) == types || throw(ProcedureError("the inputs of all items need the same types")), all_items)
+    _check_inputs(p, first(all_items), Tuple(p.inputs))
     code, u, ports, held = _one_item(p, first(all_items), Tuple(p.inputs), externals; pairs)
     pairs || simplify!(code; in_place = false)
     run, steps = twin_function(code, [Symbol("u.", n) for n in u.names])
@@ -97,7 +95,7 @@ end
 function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, results)
     values = NamedTuple{Tuple(p.inputs)}(inputs), NamedTuple{Tuple(p.outputs)}(results)
     start(q) = at[string(q.region, " ", q.key)]
-    of(q) = _part(values[q.region === :inputs ? 1 : 2], split(q.key, '.'))
+    of(q) = _port_value(values[q.region === :inputs ? 1 : 2], q.key)
     next, at, sizes = Dict{Tuple{Symbol,Symbol},Int}(), Dict{String,Int}(), Dict{String,Tuple}()
     place(at_key, region, class, n) = (at[at_key] = get(next, (region, class), 0); next[(region, class)] = at[at_key] + n)
     for q in ports
@@ -121,22 +119,34 @@ function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, resul
     for (n, origin) in zip(u.names, u.origins)
         kind, key = origin[1], length(origin) > 1 ? origin[2] : ""
         x = kind == "items" ? 1 : kind == "size" ? sizes[key][origin[3]] : kind == "at" ? at[string(origin[3], " ", key)] : kind == "storage_at" ? at[string("storage ", key)] :
-            kind == "storage_size" ? entries[key] : kind == "low" ? get(next, (Symbol(key), :f32), 0) : _part(values[1], split(key, '.'))
+            kind == "storage_size" ? entries[key] : kind == "low" ? get(next, (Symbol(key), :f32), 0) : _port_value(values[1], key)
         class = u.types[Symbol("u.", n)]
         push!(words[class], kind == "value_low" ? _second(Double(x)) : _TWINS[class](x))
     end
     before = get_zero_subnormals()
     # As a device does, also inside the functions of pairs.
     set_zero_subnormals(true)
+    counters = zeros(Int32, length(held) + 1)
     number = try
-        run(ledger, words..., (buffers[r] for r in _REGIONS)..., zeros(Int32, length(held) + 1))
+        run(ledger, words..., (buffers[r] for r in _REGIONS)..., counters)
     finally
         set_zero_subnormals(before)
     end
-    Int(number), [(view(buffers[(:results, q.class)], start(q) .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
+    # As `_shader` does: what failed first counts.
+    Int(number == THREW && counters[1] != 0 ? counters[1] : number), [(view(buffers[(:results, q.class)], start(q) .+ (1:prod(sizes[q.key]))), q.rank == 0 ? fill(of(q)) : of(q))
         for q in ports if q.region === :results]
 end
-_part(x, path) = foldl((y, k) -> (n = tryparse(Int, k); getfield(y, n === nothing ? Symbol(k) : n)), path; init = x)
+# The number or the array of a port. An array of records has one port for each field, and
+# a list of vectors those of `_list_port!`.
+function _port_value(values, key)
+    name, part = occursin(' ', key) ? split(key, ' ') : (key, "")
+    x = foldl(split(name, '.'); init = values) do y, k
+        n = something(tryparse(Int, k), Symbol(k))
+        y isa AbstractArray ? map(r -> getfield(r, n), y) : getfield(y, n)
+    end
+    part == "" ? x : part == "entries" ? eltype(eltype(x))[y for v in x for y in v] : part == "ends" ? cumsum(Int[length(v) for v in x]) :
+        part == "before" ? 0 : length(x)
+end
 
 # A result smaller than this counts as of this size: a factor of it may have been so
 # small that a device takes it for 0.

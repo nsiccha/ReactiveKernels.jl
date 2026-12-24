@@ -56,6 +56,27 @@ end
     pairs_of = sum(first, [(x, 2x) for x in xs])
     small = sum([Int32(2) for x in xs])
 end
+# Kernels that call one with comprehensions, whose code has names of its own: other
+# names than the caller's, the same ones in another order, and called twice.
+@kernel reads_at(steps::Vector{Float64}, k::Float64) = begin
+    lengths = [2.0 * s for s in steps]
+    reads = [exp(-k * l) for l in lengths]
+    return reads
+end
+@kernel steps_down(p::Float64, q::Float64) = begin
+    out = [p - q * i for i in 1:3]
+    return out
+end
+@kernel calls_reads(x::Vector{Float64}, rate::Float64) = begin
+    out = reads_at(x, rate) .* 1.5
+end
+@kernel calls_swapped(q::Float64, p::Float64) = begin
+    out = steps_down(q, p) .* 1.0
+end
+@kernel calls_twice(k::Float64, steps::Vector{Float64}) = begin
+    once = reads_at(steps, k)
+    out = once .+ reads_at(once, 2.0 * k)
+end
 # A division by an exponential is rewritten to a call that takes the exponential
 # as an argument.
 @kernel log_scale(x::Vector{Float64}, s::Float64) = begin
@@ -129,6 +150,75 @@ end
     check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], [1 2 3; 4 5 6], [0.5, 1.0, 2.0]))
 end
 
+# Arrays that plates and scans fill, and arrays of records: numbers, tuples and records
+# in records, one array per field in a slot's storage.
+@kernel filled(x::Vector{Float64}, at::Vector{Int}) = begin
+    cells = plate(eachindex(x)) do s
+        cell::Float64 = 2.0 * x[s]
+    end
+    table = plate(x, reshape(x, 1, :)) do a, b
+        difference::Float64 = a - 2.0 * b
+    end
+    records = plate(eachindex(x)) do s
+        r = (low = x[s] - 1.0, more = (s, x[s] > 0.2, nothing), pair = (x[s], cells[s]))
+    end
+    walk = scan(at; init = (0.0, 1.0)) do carry, i
+        next = (carry[1] + records[i].pair[2], carry[2] * records[i].low)
+        (next, (next[2],))
+    end
+    lows::Vector{Float64} = [r.more[2] ? r.low : 1.0 * r.more[1] for r in records]
+    ends = [w[1] for w in walk]
+    total = sum(r -> r.pair[1], records)
+end
+@kernel turning(z::Vector{ComplexF64}) = begin
+    y::Vector{ComplexF64} = [im * v for v in z]
+end
+@testset "arrays that plates and scans fill, and records in them" begin
+    want = (:cells, :table, :lows, :ends, :total)
+    p = Procedure(:filled; inputs = [:x => V, :at => Vector{Int}], outputs = want,
+        body = [Call(want, KernelCallee(filled; want), (:x, :at))])
+    check(p, 3, ([0.3 0.1 0.2; 0.5 0.25 -1.0], [1 2 2; 2 2 1; 1 1 1]))
+    # An array of records that the method returns.
+    returned = Procedure(:returned; inputs = [:x => V, :at => Vector{Int}], outputs = (:records,),
+        body = [Call(:records, KernelCallee(filled; want = :records), (:x, :at))])
+    # More cells than the storage has room for at first: the plate must not write past it.
+    x = collect(range(-1.0, 1.0; length = 1000))
+    for (q, inputs) in ((p, (x[1:40], [3, 40, 7])), (returned, (x, [1])), (returned, (Float64[], Int[])))
+        alone, native = prepare_nonallocating(q), interpret(q, inputs...)
+        @test isequal(alone(inputs...), native)
+        @test bytes_of(alone, inputs) == 0
+    end
+    # A complex number is a number: its array has a buffer of its own.
+    turned = Procedure(:turned; inputs = [:z => Vector{ComplexF64}], outputs = (:y,),
+        body = [Call(:y, KernelCallee(turning), :z)])
+    alone, z = prepare_nonallocating(turned), [1.0 + 2.0im, -0.5im]
+    @test alone(z) == [im * v for v in z] && bytes_of(alone, (z,)) == 0
+end
+
+@kernel running(x::Vector{Float64}, counts::Vector{Int}, m::Matrix{Float64}) = begin
+    sums = cumsum(x)
+    seen = cumsum(counts)
+    down = cumsum(m; dims = 1)
+    across = cumsum(m; dims = 2)
+    products = cumprod(x)
+    highest = accumulate(max, x)
+    started = accumulate(+, x; init = 2.0)
+    through = accumulate(+, m)
+end
+@testset "running sums" begin
+    want = (:sums, :seen, :down, :across, :products, :highest, :started, :through)
+    p = Procedure(:running; inputs = [:x => V, :counts => Vector{Int}, :m => Matrix{Float64}], outputs = want,
+        body = [Call(want, KernelCallee(running; want), (:x, :counts, :m))])
+    alone = prepare_nonallocating(p)
+    # Base adds in blocks from 128 entries on.
+    for n in (0, 1, 3, 127, 128, 129, 1000)
+        inputs = ([sin(k) / 3 for k in 1:n], [k % 5 for k in 1:n], [cos(i * k) for i in 1:2, k in 1:n])
+        native = interpret(p, inputs...)
+        @test all(k -> isapprox(alone(inputs...)[k], native[k]; atol = 1e-14, rtol = 1e-14), want)
+        @test bytes_of(alone, inputs) == 0
+    end
+end
+
 @testset "comprehensions" begin
     want = (:y, :table, :whole, :nested, :total)
     p = Procedure(:listed; inputs = [:a => Float64, :xs => V], outputs = want,
@@ -144,6 +234,20 @@ end
     results = map(x -> destination(x, 3), values(interpret(p, a[1], xs[:, 1])))
     launch!(KernelAbstractions.CPU(), m, numbers, results, (a, xs))
     @test all(iszero, numbers) && results[5] ≈ [interpret(p, a[s], xs[:, s]).total for s in 1:3]
+end
+
+@testset "a kernel with comprehensions, called by a kernel" begin
+    x = [1.0 2.0; 0.5 1.5]
+    for (kernel, inputs, types) in ((calls_reads, (x, [0.3, 0.7]), (V, Float64)),
+                                    (calls_swapped, ([10.0, 4.0], [1.0, 0.5]), (Float64, Float64)),
+                                    (calls_twice, ([0.3, 0.7], x), (Float64, V)))
+        p = Procedure(:outer; inputs = [:a => types[1], :b => types[2]], outputs = :out,
+            body = [Call(:out, KernelCallee(kernel; want = :out), (:a, :b))])
+        check(p, 2, inputs)
+        first_item = map(i -> i isa Matrix ? i[:, 1] : i[1], inputs)
+        @test only(values_of(interpret(p, first_item...))) ≈ prepare(kernel; want = :out)(first_item...)
+        @test occursin("fn ", string(wgsl_source(kernel, first_item...; want = :out)))
+    end
 end
 
 @testset "comprehensions over pairs, and those the arena leaves to Julia" begin
@@ -259,6 +363,68 @@ end
         @test all(iszero, numbers)
         @test kept(m, :q) ≈ stack(x.q for x in expected) && low ≈ [x.low for x in expected]
     end
+end
+
+# Lists of vectors of different lengths: given, and made by a comprehension whose
+# vectors stand one after the other, so that joining them copies nothing.
+@kernel ragged(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+end
+@kernel vector_cells(x::Vector{Float64}, n::Int64) = begin
+    cells::Vector{Vector{Float64}} = [[x[s] * k for k in 1:n+s] for s in eachindex(x)]
+    joined::Vector{Float64} = reduce(vcat, cells)
+end
+@kernel list_uses(x::Vector{Float64}, rows::Vector{Vector{Int64}}, w::Vector{Vector{Float64}}) = begin
+    cells = [x[r] .* 2 for r in rows]
+    joined = reduce(vcat, cells)
+    # Written to, unlike the one above.
+    changed = let j = reduce(vcat, cells)
+        length(j) > 0 && (j[1] = 100.0)
+        sum(j)
+    end
+    after = sum(joined) + sum(sum, cells)
+    nested = (sum(sum, rows), maximum(sum, w), maximum(r -> maximum(r; init = 0.0), w), prod(length, w; init = 2), mapreduce(sum, +, w), sum(isempty, rows))
+    same = [r for r in w]
+    ends = [isempty(r) ? 0.0 : r[end] for r in w]
+    most = maximum(length, rows)
+    dotted = sum.(w) .+ length.(rows)
+    direct = reduce(vcat, [x .* k for k in 1:2])
+    kept_empty = reduce(vcat, cells; init = Float64[])
+end
+@kernel no_vectors(rows::Vector{Vector{Int64}}) = begin
+    y = sum(sum, rows)
+end
+@testset "lists of vectors" begin
+    method(k, want, inputs) = Procedure(:lists; inputs = [n => typeof(a) for (n, a) in zip(k.have_names, inputs)], outputs = want,
+        body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(k; want), Tuple(k.have_names))])
+    x = [0.3, 0.1, 0.2, 0.4]
+    uses = (:cells, :joined, :changed, :after, :nested, :same, :ends, :most, :dotted, :direct, :kept_empty)
+    for (k, want, inputs) in ((ragged, (:total,), (x, [[1, 2], [3, 4]])), (ragged, (:total,), (x, [[1, 2, 4], Int[], [3]])),
+            (ragged, (:total,), (x, [[2]])), (ragged, (:total,), (x, Vector{Int}[])), (vector_cells, (:cells, :joined), (x, 2)),
+            (list_uses, uses, (x, [[1, 2], Int[], [3, 4, 1]], [[1.0], [2.0, 3.0], Float64[]])))
+        p = method(k, want, inputs)
+        alone, expected = prepare_nonallocating(p), interpret(p, inputs...)
+        @test alone(inputs...) == expected
+        @test bytes_of(alone, inputs) == 0
+    end
+    # The vectors joined need the storage of the vectors and of their ends alone.
+    p = method(vector_cells, (:joined,), (x, 2))
+    @test Dict(storage_needed(p, x, 2)) == Dict(Float64 => length(x) + 18 , Int => 4, Bool => 0)
+    # For many slots: one list for all, and a list for each, of other lengths and numbers.
+    p, xs = method(ragged, (:total,), (x, [[1]])), [i / 10 + s for i in 1:4, s in 1:3]
+    own = [[[1, 2], [4]], [Int[], [3, 1, 2]], [[4], [1, 4]]]
+    m = prepare_device(p, 3; storage = storage_needed(p, x, [[1, 2, 3], [4, 4, 4]]))
+    for (rows, at) in ((Shared(own[1]), s -> own[1]), (SlotLists(own), s -> own[s])), launch in (launch!, (a...) -> launch!(KernelAbstractions.CPU(), a...))
+        numbers, total = fill(-1, 3), zeros(2, 3)
+        launch(m, numbers, (total,), (xs, rows))
+        @test all(iszero, numbers) && total == stack(interpret(p, xs[:, s], at(s)) for s in 1:3)
+    end
+    # Julia has no sum of no vectors.
+    p = method(no_vectors, (:y,), ([[1]],))
+    @test prepare_nonallocating(p)([[1, 2], [3]]) == 6
+    @test_throws "the call of `y` failed" prepare_nonallocating(p)(Vector{Int}[])
+    p = method(ragged, (:total,), (x, [[1]]))
+    @test_throws "cannot keep `rows`" prepare_device(p, 3; storage = [Float64 => 9, Int => 9, Bool => 0], keep = (; rows = own[1]))
 end
 
 end

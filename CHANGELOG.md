@@ -22,15 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## Unreleased
+## 0.2.286
 
+- `wgsl_source` and the device form take lists of vectors of different lengths,
+  `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
+  an array of arrays. A kernel can also make such a list with a comprehension and join
+  it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
+  method with such a kernel without allocation after the first call.
+  `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- `wgsl_source` names an input whose type a shader cannot take, in a
+  `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
 - `wgsl_precision(kernel, items; want)` tells how far the results of the WebGPU
   shader of a kernel or method are from those of 64 bits, and names the step where
   the digits are lost, such as `ka - ke`. It needs no browser and no graphics card.
 - `wgsl_source(…; pairs = true)` computes with pairs of 32-bit numbers: about 14
   digits in place of 7, `exp`, `log`, `sin` and the other functions included. A model
-  with two compartments took 1.6 times as long on an NVIDIA card, and 2 s to compile.
-  `wgsl_precision` has the same keyword.
+  with two compartments took 18 ms in place of 10 ms on an NVIDIA card, and 2 s to
+  compile. `wgsl_precision` has the same keyword.
 - `isequal(x, -0.0)` in a WebGPU shader was answered as `isequal(x, 0.0)` in Chrome.
 - `sin`, `cos` and `tan` in a WebGPU shader are right to seven digits on an NVIDIA
   card too. Its driver joined the steps that take whole turns off the angle, and
@@ -47,11 +55,35 @@ are recorded in the git history only.
 - Fixed: the module of a kernel with an input that is also a result, as with
   `want = (:z, :x)` for an input `x`, gave wrong numbers and no failure.
 - `run` says when the device is lost, in an error named `DeviceLostError`.
-- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 10.4 ms
-  instead of 14.3 ms, and 3.4 ms when two numbers per subject are read back.
+- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 7.7 ms
+  instead of 11.1 ms, and 3.0 ms when only the dose is sent and two numbers per
+  subject are read back.
   Callers of `run` need no change.
+- A WebGPU shader takes random draws: `random_uniform`, `random_normal`,
+  `random_gamma`, `random_index`, `random_bool` and those that draw several give
+  Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
+  of a draw.
+- The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
+  `sortperm`, `median` and `quantile`, products of matrices, also with
+  `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
+  chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
+  simulate a whole population and give percentiles across its subjects.
+- `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
+  printed a shader in which every item failed.
+- `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
+  a plate in a plate, one over two axes, and one that reads what another has made.
+  Before, a plate printed only where its cells went into a sum.
+- Arrays of tuples and records work in the device form of a method and in
+  `wgsl_source`, from a comprehension, a `plate` or a `scan`. A page gives and gets
+  one array for each field. `prepare_nonallocating` runs a method with such a kernel
+  without allocation after the first call.
+- `wgsl_refusals(kernel, inputs...)` lists every step of a kernel that
+  `wgsl_source` refuses, with its code, the line where known, and the reason.
+  `wgsl_source` itself stops at the first.
+- `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
+  `prepare_nonallocating` runs them without allocation.
 
-## 0.2.284
+## 0.2.285
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
   `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
@@ -66,6 +98,9 @@ are recorded in the git history only.
   `fill(a, n)`, `vcat(1, x)` and a dotted call over ranges. Each call allocated
   it before, although a method prepared with `prepare_nonallocating` should not,
   and `wgsl_source` refused such a kernel.
+- A kernel that calls a kernel with a comprehension in it works in the device form
+  and in `wgsl_source`. Both stopped with an `UndefVarError` before when the called
+  kernel names its inputs differently.
 - `wgsl_source` prints `vcat` of vectors with different element types, and names
   the problem where an item chooses between arrays of different types. Both
   stopped with an error about a missing field.
@@ -95,6 +130,14 @@ are recorded in the git history only.
   two computations when a kernel came from an object, as `extract(object; want = :y)`
   or `object.y` gives it. They used one and ignored the other. They refuse it now,
   as for any other kernel.
+- **Fixed, wrong results:** a `scan` in a program of `prepare_nonallocating` could
+  give other numbers than in `prepare`. Affected is a step that calls a
+  `@traceable` helper with a loop in it, passes it an expression or a field of the
+  state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
+  it returns as the next state or as an output. The next step could then write over
+  that array while it was still read. Versions 0.2.281 to 0.2.284 have this
+  error, and earlier ones may have it too. A call with plain names, as in
+  `damped(s, n)`, was right there.
 - `cpp_source` translates arrays with three axes inside a kernel, in both
   runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
   and reading, replacing and adding to a slice along each axis. In the portable
@@ -120,8 +163,44 @@ are recorded in the git history only.
 - In `prepare_nonallocating`, a scan's step may put an array it computed, or its
   state, into an array of arrays, as in `fill(0.5 .* state, 1)`. Later iterations
   no longer overwrite the arrays of earlier ones.
+- `cpp_source` translates a sum over several indices with a condition,
+  `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`.
+- **Fixed, wrong results:** in `cpp_source`, in a sum over several indices such as
+  `sum(i * j for i in 1:n, j in 1:i)`, the second range read the first index. In
+  Julia it reads the variable `i` of the kernel, and so does C++ now. Such a sum
+  also adds its terms in Julia's order, first index fastest, so its last digits
+  agree with the native kernel's.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
+
+## 0.2.284
+
+- The runtime checks of a large `jax_source` module cost less on a GPU when
+  the caller maps its functions over chains with `jax.vmap`. The compiler put
+  the arithmetic that decides a check into the kernel that combines the
+  chains' answers, which in a large program made a few very large kernels.
+  The answers are now stored first. A sampler's warm-up round with 23 such
+  checks (512 chains, 20 parameters, RTX 5060 Ti) compiles in half the time
+  and runs in 0.6 times the time, with equal results. A small density with
+  seven checks is as fast as before. Every check stays where it was and
+  raises as before. Export a module again to get this.
+
+## 0.2.283
+
+- `ReactiveKernels.ProceduresJAX.jax_driver(cut)` prints the loop of `run_cut`
+  in Python, and `ReactiveKernels.js_driver(cut)` in JavaScript. A method cut at
+  the calls of host functions then runs without Julia: the loop enters the
+  method, makes the call it waits for, and enters it again. In Python the loop
+  is outside of `jax.jit`, so there is no callback.
+- `batched(procedure; whole, at_once = (; fit = fits))` makes a call once for all
+  items of a batch, with the callee that takes all of them, such as a model with
+  its data and one matrix product. Loops and branches around such a call have to
+  be the same for all items; otherwise the batch is refused, and the method is
+  cut at the call instead. Values an item keeps between two such calls are
+  copied, so a large table that a loop fills does not belong in such a batch.
+  In JAX, a loop inside one item needs the same number of passes for all items.
+- A printed JAX method that runs without `jax.jit` can check a NumPy number
+  inside a branch or a loop. `checkify` refused it with a `TypeError`.
 
 ## 0.2.282
 

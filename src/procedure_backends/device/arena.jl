@@ -52,14 +52,16 @@ _nothing_in(b::AbstractVector) = similar(b, 0)
 @inline _flat(i::Int, ::Int, ::OneSlot) = i
 const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
 
-const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY = -1, -2, -3, -4
+# -5 to -7 belong to `mapped.jl`.
+const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY, UNORDERED = -1, -2, -3, -4, -8
 
 """
     status(arena::Arena) -> Int
 
 0, or what went wrong first in an array operation of this slot: -1 when the
 storage ran out, -2 for an index out of range, -3 for shapes that do not fit
-together, -4 for a reduction of nothing that has no value.
+together, -4 for a reduction of nothing that has no value, -8 for a quantile of
+entries of which one is NaN.
 """
 function status end
 
@@ -126,6 +128,7 @@ enough storage it is an array without entries, and the slot's
 [`status`](@ref) says so.
 """
 @inline function allocate(arena::Arena, ::Type{T}, dims::NTuple{N,Int}) where {T,N}
+    _in_fields(T) && return _allocate_fields(arena, T, dims)
     before, n = used(arena, T), prod(dims; init = 1)
     if !_holds(arena, T, before + n)
         fail!(arena, OUT_OF_STORAGE)
@@ -135,9 +138,12 @@ enough storage it is an array without entries, and the slot's
     ArenaArray{T}(arena, before, dims)
 end
 
+include("records.jl")
+# The arrays that code can write to.
+const StoredArray{T,N} = Union{ArenaArray{T,N},RecordArray{T,N}}
 const SingleArray{T,N} = ArenaArray{T,N,<:SingleArena}
-Base.size(a::ArenaArray) = a.dims
-Base.IndexStyle(::Type{<:ArenaArray}) = IndexLinear()
+Base.size(a::StoredArray) = a.dims
+Base.IndexStyle(::Type{<:StoredArray}) = IndexLinear()
 # An entry whose position is known to be in range. The loops below use these: they
 # check sizes once, before the first entry. A check inside a loop can write the
 # status, and then a derivative has to save every number the loop reads.
@@ -161,28 +167,33 @@ Base.IndexStyle(::Type{<:ArenaArray}) = IndexLinear()
 @inline _set_at!(p::Core.LLVMPtr{T}, a, value, i::Int) where {T} =
     (unsafe_store!(p, value, 1, Val(Base.datatype_alignment(T))); nothing)
 
-Base.@propagate_inbounds function Base.getindex(a::ArenaArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return zero(T))
+Base.@propagate_inbounds function Base.getindex(a::StoredArray{T}, i::Int) where {T}
+    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return _blank(T))
     _read(a, i)
 end
-Base.@propagate_inbounds function Base.setindex!(a::ArenaArray{T}, value, i::Int) where {T}
+Base.@propagate_inbounds function Base.setindex!(a::StoredArray{T}, value, i::Int) where {T}
     @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return a)
     _write!(a, value, i)
     a
 end
+# The same in a loop over the places of an array that was made for it. Without storage
+# that array has no entries, which its status says, and nothing is written.
+Base.@propagate_inbounds write_in!(a, value, at) = (a[at] = value)
+@inline write_in!(a::StoredArray, value, at::Int) = (1 <= at <= length(a) && _write!(a, value, at); value)
+@inline write_in!(a::StoredArray{T,N}, value, at::CartesianIndex{N}) where {T,N} = write_in!(a, value, _linear(a.dims, Tuple(at)))
 # The position of a cartesian index, or 0 out of range in any direction.
 @inline _linear(::Tuple{}, ::Tuple{}) = 1
 @inline function _linear(dims::Tuple, index::Tuple)
     rest = _linear(Base.tail(dims), Base.tail(index))
     1 <= first(index) <= first(dims) && rest > 0 ? first(index) + first(dims) * (rest - 1) : 0
 end
-Base.@propagate_inbounds Base.getindex(a::ArenaArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(a.dims, index)]
-Base.@propagate_inbounds Base.setindex!(a::ArenaArray{T,N}, value, index::Vararg{Int,N}) where {T,N} =
+Base.@propagate_inbounds Base.getindex(a::StoredArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(a.dims, index)]
+Base.@propagate_inbounds Base.setindex!(a::StoredArray{T,N}, value, index::Vararg{Int,N}) where {T,N} =
     a[_linear(a.dims, index)] = value
 # One index into a vector is both of the above.
-Base.@propagate_inbounds Base.getindex(a::ArenaArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{ArenaArray{T},Int}, a, i)
-Base.@propagate_inbounds Base.setindex!(a::ArenaArray{T,1}, value, i::Int) where {T} =
-    invoke(setindex!, Tuple{ArenaArray{T},Any,Int}, a, value, i)
+Base.@propagate_inbounds Base.getindex(a::StoredArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{StoredArray{T},Int}, a, i)
+Base.@propagate_inbounds Base.setindex!(a::StoredArray{T,1}, value, i::Int) where {T} =
+    invoke(setindex!, Tuple{StoredArray{T},Any,Int}, a, value, i)
 
 """
     SharedArray{T,N}
@@ -197,7 +208,7 @@ end
 Base.size(a::SharedArray) = size(a.array)
 Base.IndexStyle(::Type{<:SharedArray}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::SharedArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return zero(T))
+    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return _blank(T))
     _get(a.array, i)
 end
 Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(size(a), index)]
@@ -206,12 +217,13 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = 
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
 @inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
 include("unstored.jl")
-const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N}}
+include("lists.jl")
+const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N},Row{T,N},RecordArray{T,N}}
 
 # An index of another integer type, as an `Array` takes it.
 const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128), (Int,))...}
 Base.@propagate_inbounds Base.getindex(a::DeviceArray, i::OtherInteger) = a[i % Int]
-Base.@propagate_inbounds Base.setindex!(a::ArenaArray, value, i::OtherInteger) = a[i % Int] = value
+Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) = a[i % Int] = value
 
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
@@ -221,19 +233,19 @@ const Wrapped = Union{SubArray{<:Any,<:Any,<:DeviceArray}, Base.ReshapedArray{<:
 @inline _arena(x::DeviceArray) = x.arena
 @inline _arena(x::Wrapped) = _arena(parent(x))
 
-@inline Base.similar(a::ArenaArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
-@inline function Base.fill!(a::ArenaArray, value)
+@inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline function Base.fill!(a::StoredArray, value)
     for i in 1:length(a)
         _write!(a, value, i)
     end
     a
 end
 # Entry by entry from any array of the same size.
-@inline function store_all!(a::ArenaArray, source::AbstractArray)
+@inline function store_all!(a::StoredArray, source::AbstractArray)
     size(a) == size(source) || (fail!(a.arena, WRONG_SHAPE); return a)
     _store_each!(a, source)
 end
-@inline function _store_each!(a::ArenaArray, source)
+@inline function _store_each!(a::StoredArray, source)
     for i in 1:length(a)
         _write!(a, _read(source, i), i)
     end
@@ -245,18 +257,18 @@ end
     end
     a
 end
-@inline Base.copy(a::ArenaArray{T}) where {T} = store_all!(allocate(a.arena, T, a.dims), a)
-@inline Base.copyto!(a::ArenaArray, source::ArenaArray) = store_all!(a, source)
+@inline Base.copy(a::StoredArray{T}) where {T} = store_all!(allocate(a.arena, T, a.dims), a)
+@inline Base.copyto!(a::StoredArray, source::StoredArray) = store_all!(a, source)
 # A name that is only reserved has an array at no place, and so has its copy.
 @inline _reserved(a) = false
 @inline _reserved(a::ArenaArray) = a.before < 0
 @inline own_copy(a) = copy(a)
-@inline own_copy(a::ArenaArray) = _reserved(a) ? a : copy(a)
+@inline own_copy(a::StoredArray) = _reserved(a) ? a : copy(a)
 
 # --- broadcasts -----------------------------------------------------------------
 
 struct ArenaStyle <: Broadcast.BroadcastStyle end
-Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped}}) = ArenaStyle()
+Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped,ArrayList}}) = ArenaStyle()
 Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.DefaultArrayStyle) = s
 Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.Style{Tuple}) = s
 const ArenaBroadcast = Broadcast.Broadcasted{ArenaStyle}
@@ -282,7 +294,7 @@ end
 
 @generated function _arena_of(bc::Broadcast.Broadcasted)
     leaves = _leaves(bc, :bc)
-    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped,Positions}, leaves)
+    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped,Positions,ArrayList}, leaves)
     Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :(_arena($(last(leaves[k])))))
 end
 # Whether it reads ranges and numbers alone, so that nothing in it names an arena.
@@ -331,7 +343,7 @@ end
     first(dims) * (_position(Base.tail(dims), Base.tail(index)) - 1)
 
 @inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
-@inline _evaluate!(out::ArenaArray, bc) = _evaluate_each!(out, bc)
+@inline _evaluate!(out::StoredArray, bc) = _evaluate_each!(out, bc)
 # For one item, when every array has the size of the result, entry `i` comes from
 # the entries `i`: a loop for the processor's vector instructions. Nothing it reads
 # is written by another pass: `out` is new, or read at the same position, or in
@@ -343,7 +355,7 @@ end
     end
     out
 end
-@inline function _evaluate_each!(out::ArenaArray{T,N}, bc) where {T,N}
+@inline function _evaluate_each!(out::StoredArray{T,N}, bc) where {T,N}
     i = 0
     for index in CartesianIndices(out.dims)
         _write!(out, _entry(bc, Tuple(index)), i += 1)
@@ -359,7 +371,7 @@ end
     T = Base.promote_op(_entry, typeof(bc), typeof(dims))
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
 end
-@inline function Base.copyto!(out::ArenaArray, bc::ArenaBroadcast)
+@inline function Base.copyto!(out::StoredArray, bc::ArenaBroadcast)
     dims = _joint(out.arena, out.dims, _shape(out.arena, bc))
     dims == out.dims || fail!(out.arena, WRONG_SHAPE)
     status(out.arena) == 0 || return out
@@ -371,8 +383,10 @@ end
     inside = Any[code for (L, leaf) in _leaves(bc, :bc) if !(L <: ArenaArray) for (A, code) in _arrays(L, leaf) if A <: ArenaArray{T}]
     Expr(:block, Expr(:meta, :inline), foldr((a, rest) -> :(_overlap($a, out) || $rest), inside; init = false))
 end
+# Records are stored first: any of their fields may be read.
+@inline _reads_through(bc, out::RecordArray) = true
 @inline _overlap(a::ArenaArray, b::ArenaArray) = a.before < b.before + length(b) && b.before < a.before + length(a)
-@inline Base.copyto!(out::ArenaArray, bc::Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle{0}}) = _evaluate!(out, bc)
+@inline Base.copyto!(out::StoredArray, bc::Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle{0}}) = _evaluate!(out, bc)
 
 # --- expressions that are not stored (`unstored.jl`) ------------------------------------
 
@@ -489,7 +503,7 @@ end
     out = allocate(a.arena, T, _without(size(a), Val(D)))
     if D == N
         # Along the last axis a slice is one block of neighbours.
-        1 <= position <= size(a, N) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, zero(T)))
+        1 <= position <= size(a, N) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, _blank(T)))
         return _store_each!(out, Stretch(a, (position - 1) * length(out)))
     end
     i = 0
@@ -498,7 +512,7 @@ end
     end
     out
 end
-@inline write_slice!(a::ArenaArray{T,1}, position::Int, value, ::Val{1}) where {T} = (a[position] = value; nothing)
+@inline write_slice!(a::StoredArray{T,1}, position::Int, value, ::Val{1}) where {T} = (a[position] = value; nothing)
 @inline function write_slice!(a::ArenaArray{T,N}, position::Int, value, ::Val{D}) where {T,N,D}
     if D == N
         1 <= position <= a.dims[N] || return fail!(a.arena, OUT_OF_RANGE)
@@ -608,4 +622,5 @@ end
     end
 end
 # An array without entries at no place, for a name that is written before it is read.
-@inline no_entries(arena::Arena, ::Type{T}, ::Val{N}) where {T,N} = ArenaArray{T}(arena, -1, ntuple(_ -> 0, Val(N)))
+@inline no_entries(arena::Arena, ::Type{T}, rank::Val{N}) where {T,N} = _in_fields(T) ? _no_fields(arena, T, rank) :
+    ArenaArray{T}(arena, -1, ntuple(_ -> 0, rank))

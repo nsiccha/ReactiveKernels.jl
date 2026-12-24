@@ -30,11 +30,11 @@ end
 # cases pass an array of size zero until something writes it. `sized_runs` gives an
 # axis without entries the length that the same name has where the counts are
 # the same, or anywhere if nothing writes it there. The counts are the integer
-# inputs that the procedure does not return; the number of items is not one of
-# them, since every array has an axis of that length.
+# inputs that the procedure does not return, in a batch those of all items; the
+# number of items is not one of them, since every array has an axis of that length.
 function sized_runs(d::Derived)
     p = d.procedure
-    counts = [n for n in p.inputs if type_of(p, n) <: Integer && !(n in p.outputs) && n !== :items]
+    counts = [n for n in p.inputs if type_of(p, n) <: Union{Integer,Vector{<:Integer}} && !(n in p.outputs) && n !== :items]
     keys = [[a for (n, a) in zip(p.inputs, list) if n in counts] for list in d.arguments]
     seen(name, runs) = mapreduce((a, b) -> max.(a, b), runs) do k
         found = [size(v) for (n, v) in [collect(zip(p.inputs, d.arguments[k])); collect(zip(p.outputs, results_of(d.expected[k])))]
@@ -44,7 +44,9 @@ function sized_runs(d::Derived)
     function sized(name, value, k)
         value isa Array && 0 in size(value) || return value
         lengths = seen(name, findall(==(keys[k]), keys))
-        all(iszero, lengths) && (lengths = seen(name, eachindex(keys)))
+        # The last axis of a batch has its length also where nothing is written.
+        own = :items in p.inputs ? lengths[1:end-1] : lengths
+        all(iszero, own) && (lengths = seen(name, eachindex(keys)))
         zeros(eltype(value), map((have, want) -> have == 0 ? want : have, size(value), lengths))
     end
     arguments = [Tuple(sized(n, v, k) for (n, v) in zip(p.inputs, list)) for (k, list) in enumerate(d.arguments)]
