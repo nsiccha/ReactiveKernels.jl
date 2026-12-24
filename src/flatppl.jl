@@ -321,7 +321,7 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=ex
     length(names) == length(args) || unsupported("source arity")
     env = Dict{Symbol,Any}(zip(names, args))
     mod === nothing && (mod = RK._kernel_endpoint_source_module(f))
-    read(ctx, body, env, mod, captures)
+    read(ctx, typed_locals(body), env, mod, captures)
 end
 
 function helper_source(f, types)
@@ -1208,7 +1208,8 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
     child(x) = arm(x, active)
     under(c) = active === nothing ? c : mapped(predicate!(ctx, &, (active, c)), true)
     scope(bindings, body; arm=false) = scoped!((x, inner) -> branch!(ctx, x, inner, mod, captures, active),
-        bindings, body, env; bind=x -> bind!(ctx, x), arm,
+        bindings, body, env; type=(T, inner) -> julia_type(T, inner, mod, captures),
+        bind=x -> bind!(ctx, x), arm,
         statement=(x, inner) -> run_branch!(ctx, x, inner, mod, captures, active))
     if Meta.isexpr(ex, :let, 2)
         if is_fold(ex.args[2])
@@ -1366,6 +1367,7 @@ function expr!(ctx, ex, env, mod, captures)
             return fold_sum!(ctx, ex.args..., env, mod, captures)
         end
         return scoped!((x, inner) -> expr!(ctx, x, inner, mod, captures), ex.args..., env;
+                       type=(T, inner) -> julia_type(T, inner, mod, captures),
                        bind=x -> bind!(ctx, x),
                        statement=(x, inner) -> run_branch!(ctx, x, inner, mod, captures, nothing))
     end
@@ -1414,8 +1416,9 @@ function expr!(ctx, ex, env, mod, captures)
             end
         end
         return result
-    elseif Meta.isexpr(ex, :(=), 2) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], :tuple))
-        return assign!(env, ex.args[1], lower(ex.args[2]))
+    elseif Meta.isexpr(ex, :(=), 2) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], (:tuple, :(::))))
+        return assign!(env, ex.args[1], lower(ex.args[2]);
+                       type=(T, env) -> julia_type(T, env, mod, captures))
     elseif Meta.isexpr(ex, :tuple)
         # Named entries leave the surrounding step's locals unchanged.
         keywords = Meta.isexpr(ex, :tuple, 1) && Meta.isexpr(only(ex.args), :parameters)

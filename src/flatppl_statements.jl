@@ -8,8 +8,9 @@
 # `statement(ex, env)` runs an `if` whose value nothing reads.
 # With `arm`, `body` is a block, whose assignments go to the surrounding
 # scope. The caller settles what they mean after the arm.
-function scoped!(read, bindings, body, outer; bind=identity, statement=nothing, arm=false)
+function scoped!(read, bindings, body, outer; type, bind=identity, statement=nothing, arm=false)
     env = copy(outer)
+    arm || (body = typed_locals(body))
     value(ex) = scope_value(read, ex, env)
     for b in (Meta.isexpr(bindings, :block) ? bindings.args : (bindings,))
         b isa LineNumberNode && continue
@@ -21,17 +22,22 @@ function scoped!(read, bindings, body, outer; bind=identity, statement=nothing, 
     # A local read before its assignment must not resolve to a global. A name
     # the body declares is its own, whatever is around it.
     for name in RK._kernel_scope_assignments!(Set{Symbol}(), body)
-        get(env, name, nothing) === nothing || arm || any(x -> declares(x, name), lines) ||
+        get(env, name, nothing) === nothing || arm || any(x -> declared_name(x) === name, lines) ||
             unsupported("reassignment of $name in let")
         get!(env, name, nothing)
     end
     for line in lines
-        Meta.isexpr(line, :local, 1) && only(line.args) isa Symbol && (env[only(line.args)] = nothing)
+        declared_name(line) === nothing || (env[declared_name(line)] = nothing)
     end
-    run!(read, lines, env; bind, statement)
+    run!(read, lines, env; type, bind, statement)
 end
 
-declares(line, name) = Meta.isexpr(line, :local, 1) && only(line.args) === name
+# The name that a line such as `local x` or `local x::Float64` declares.
+function declared_name(line)
+    Meta.isexpr(line, :local, 1) || return
+    x = only(line.args)
+    x isa Symbol ? x : is_typed_name(x) ? first(x.args) : nothing
+end
 
 # An `if` or a block can hold assignments of its own. A later read of such a
 # name is refused, because this reader does not follow which arm ran.
@@ -50,40 +56,79 @@ function statements(ex)
     [line for (k, line) in enumerate(lines) if line !== nothing || k == length(lines)]
 end
 
-function assign!(env, target, value; bind=identity)
+# A type on a local, as in `z::Float64 = x`, holds for every assignment to the
+# name in its scope. An arm opens no scope, so the other arm converts as well.
+# Returns the body with the type on each of them, for `assign!` to apply.
+function typed_locals(body)
+    types = Dict{Symbol,Any}()
+    declared_types!(types, body)
+    isempty(types) ? body : type_assignments(body, types)
+end
+is_typed_name(x) = Meta.isexpr(x, :(::), 2) && first(x.args) isa Symbol
+in_scope(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && !RK._kernel_is_scope_expr(ex)
+# The `=` of a named tuple entry assigns nothing.
+is_assignment(ex, parent) = Meta.isexpr(ex, :(=), 2) && !Meta.isexpr(parent, :tuple)
+function declared_types!(types, ex, parent=nothing)
+    in_scope(ex) || return
+    if is_assignment(ex, parent)
+        declared_names!(types, first(ex.args))
+    elseif ex.head === :local
+        foreach(x -> declared_names!(types, x), ex.args)
+    end
+    foreach(x -> declared_types!(types, x, ex), ex.args)
+end
+function declared_names!(types, target)
+    if is_typed_name(target)
+        name, T = target.args
+        get!(types, name, T) == T || unsupported("repeated declaration of $name in let")
+    elseif Meta.isexpr(target, :tuple)
+        foreach(x -> declared_names!(types, x), target.args)
+    end
+end
+function type_assignments(ex, types, parent=nothing)
+    in_scope(ex) || return ex
+    args = Any[type_assignments(x, types, ex) for x in ex.args]
+    typed(x::Symbol) = haskey(types, x) ? Expr(:(::), x, types[x]) : x
+    typed(x) = Meta.isexpr(x, :tuple) ? Expr(:tuple, map(typed, x.args)...) : x
+    is_assignment(ex, parent) && (args[1] = typed(args[1]))
+    Expr(ex.head, args...)
+end
+
+# `type` reads the type that an expression spells, or returns `nothing`.
+function assign!(env, target, value; type, bind=identity)
     target isa Symbol && return env[target] = bind(value)
-    Meta.isexpr(target, :tuple) && all(x -> x isa Symbol, target.args) ||
+    is_typed_name(target) && return assign_typed!(env, target.args..., value; type, bind)
+    Meta.isexpr(target, :tuple) && all(x -> x isa Symbol || is_typed_name(x), target.args) ||
         unsupported("assignment to $target")
     value isa Tuple && length(value) >= length(target.args) ||
         unsupported("destructuring of a value that is not a tuple")
-    foreach((name, x) -> env[name] = bind(x), target.args, value)
+    foreach((x, v) -> assign!(env, x, v; type, bind), target.args, value)
+    value
+end
+# Julia converts to the declared type. FlatPPL can only turn integers into the
+# real numbers that they are, so any other value must have the type already.
+function assign_typed!(env, name, declared, value; type, bind)
+    T = type(declared, env)
+    T === nothing && unsupported("the declared type $declared of $name")
+    S = contract_type(value)
+    S <: T && return env[name] = bind(value)
+    value isa Term && value.element === Int && keeps_value(S, T) ||
+        unsupported("local conversion of $name in let")
+    env[name] = bind(to_real(value))
+    # The assignment itself still has the value on its right.
     value
 end
 
 # Run the lines in order in `env` and return the value of the last one.
-function run!(read, lines, env; bind=identity, statement=nothing)
-    declarations = Dict{Symbol,Type}()
+function run!(read, lines, env; type, bind=identity, statement=nothing)
     result = nothing
     for (k, line) in enumerate(lines)
-        if Meta.isexpr(line, :local, 1) && only(line.args) isa Symbol
-            result = nothing
-        elseif Meta.isexpr(line, :local, 1)
-            decl = only(line.args)
-            Meta.isexpr(decl, :(::), 2) && decl.args[1] isa Symbol &&
-                decl.args[2] isa Type || unsupported("local declaration in let")
-            name, T = decl.args
-            env[name] === nothing && !haskey(declarations, name) ||
-                unsupported("repeated declaration of $name in let")
-            declarations[name] = T
+        if Meta.isexpr(line, :local)
+            declared_name(line) === nothing && unsupported("local declaration in let")
             result = nothing
         elseif Meta.isexpr(line, :(=), 2)
             target, rhs = line.args
-            result = scope_value(read, rhs, env)
-            if target isa Symbol && haskey(declarations, target)
-                contract_type(result) <: declarations[target] ||
-                    unsupported("local conversion of $target in let")
-            end
-            result = assign!(env, target, result; bind)
+            result = assign!(env, target, scope_value(read, rhs, env); type, bind)
         elseif Meta.isexpr(line, :call) && first(line.args) === GlobalRef(RK, :_input_check)
             check = line.args[2]
             check isa QuoteNode && RK._authored_check(check.value) ||
@@ -151,7 +196,7 @@ function run_arm!(ctx, body, env, mod, captures, active)
     foreach(name -> get!(env, name, nothing), RK._kernel_scope_assignments!(Set{Symbol}(), body))
     # The arm need not end in a value.
     run!((x, env) -> branch!(ctx, x, env, mod, captures, active), [lines; true], env;
-         bind=x -> bind!(ctx, x), statement=(x, env) -> run_branch!(ctx, x, env, mod, captures, active))
+         type=(T, env) -> julia_type(T, env, mod, captures), bind=x -> bind!(ctx, x), statement=(x, env) -> run_branch!(ctx, x, env, mod, captures, active))
     return
 end
 

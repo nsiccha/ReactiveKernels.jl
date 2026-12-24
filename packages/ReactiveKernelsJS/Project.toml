@@ -24,7 +24,7 @@ Distributions = "0.25"
 Enzyme = "0.13"
 FourierTools = "0.5.2"
 LogExpFunctions = "0.3.6, 1.0.2"
-ReactiveKernels = "0.2.310"
+ReactiveKernels = "0.2.311"
 SpecialFunctions = "2"
 julia = "1.10"
 
