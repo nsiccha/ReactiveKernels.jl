@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.47
+
+- `ReactiveKernels.cpp_source` emits the densities that select a formula by a
+  limit of `Float64`, where it refused them with `global numerical value ...
+  must remain a runtime HAVE input`: Bernoulli and Binomial from `cloglog`,
+  Gamma from its log rate, log scale or log mean, Beta and BetaBinomial from
+  `logit_mu`, negative binomial from `log_r`, and the Gumbel log survival
+  function. Values and derivatives in native Julia are unchanged.
+
 ## 0.1.46
 
 - `ReactiveKernels.flatppl_source` translates the check of a parameter that

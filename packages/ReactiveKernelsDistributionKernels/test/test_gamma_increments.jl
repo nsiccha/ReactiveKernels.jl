@@ -314,6 +314,22 @@ end
         @test f(t) ≈ Float64(expected) rtol=64eps() atol=1e-12
         @test DI.derivative(f, ad, t) ≈ Float64(expected_dt) rtol=64eps() atol=1e-300
     end
+    # The shape changes its formula once more, where its logarithm is near 703.
+    # The slope at that very number was 0.
+    large = log(floatmax(Float64)) - log(log(floatmax(Float64)))
+    for t in (prevfloat(large), large, nextfloat(large)), n in (0, 3, 70)
+        q = prevfloat(1.0)
+        r = exp(big(t))
+        expected_dt = sum(j -> r / (r + j), 0:n-1; init = big(0.0)) + r * log(big(q))
+        @test DI.derivative(z -> law(z, q, n), ad, t) ≈ Float64(expected_dt) rtol=1e-12
+    end
+    source = jax_source(negative_binomial.logpdf; have=(:log_r, :p, :observed), want=:logpdf)
+    if rk_jax_available()
+        q = prevfloat(1.0)
+        result = rk_jax_evaluate(source, :kernel, (large, q, 3); grad = true)
+        @test result.value ≈ law(large, q, 3) rtol=1e-12
+        @test result.grad ≈ Float64(exp(big(large)) * log(big(q))) rtol=1e-12
+    end
 end
 
 @testset "JavaScript evaluates the shared log-gamma increment inside a law" begin
