@@ -44,7 +44,7 @@ failure(f) = try f(); nothing catch e; e end
             #error TWICE is not defined
             #endif
             extern "C" double twice(double x) { return TWICE * x; }
-            """; flags = ["-DTWICE=2"]))
+            """; flags = `-DTWICE=2`))
         @test energy(both, 1.0, [2.0]) == (0, 2.0)
         @test ccall(Libdl.dlsym(both, :twice), Float64, (Float64,), 1.5) == 3.0
         # The exceptions runtime needs `exceptions = true`.

@@ -38,7 +38,8 @@ together with any C++ of your own, into a shared library, and return its path.
 - `gradient`: whether to run Enzyme's pass. By default, whether `source` calls
   `__enzyme_autodiff`, as a source with `gradient = ...` does.
 - `exceptions`: whether the C++ may throw. Set it for `runtime = :exceptions`.
-- `flags` go to the compiler, for example `["-isystem", eigen_include]`.
+- `flags` go to the compiler, for example `["-isystem", eigen_include]` or a
+  command such as `` `-O1 -g` ``.
   `enzyme_flags` go to the run of Enzyme's pass, `link_flags` to the last call,
   for example `["-lblas"]`.
 - `dir` keeps every file of the build: `name.cpp`, `name.log`, and for a gradient
@@ -53,8 +54,8 @@ A program that fails, or is missing, is a [`CppBuildError`](@ref) with its outpu
 """
 cpp_library
 
-# One string would be taken apart into its characters.
-const _CppFlags = Union{AbstractVector,Tuple}
+# One string would be taken apart into its characters. A `Cmd` is a list of words.
+const _CppFlags = Union{AbstractVector,Tuple,Cmd}
 
 function Emission.emission(::CppTarget, ::typeof(cpp_library), source::AbstractString; name::AbstractString = "kernel",
                            dir::AbstractString = mktempdir(), link_flags::_CppFlags = String[], options...)
