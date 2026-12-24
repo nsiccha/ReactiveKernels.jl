@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.302
+
+- `jax_source` runs a check of `input_check!` as soon as its arguments are
+  known, as `prepare`, `cpp_source` and `js_source` do. It ran the check after
+  every other statement, so an input of a wrong length was refused by the first
+  read past its end ("range exceeds array bounds") instead of with the check's
+  own message. In a module of several functions, each function runs its own
+  checks in the kernel's order.
+
 ## 0.2.301
 
 - `jax_source` and `cpp_source` of a loop whose body assigns the loop's own

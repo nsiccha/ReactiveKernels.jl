@@ -13527,11 +13527,6 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
         p = _cell_row_plan(_jax_error, p, [_jax_argument_type(_jax_lookup(ctx, p.graph, v)) for v in p.have])
     end
     ctx.host === nothing && (p = _gathered_sum_plan(p))
-    pending = copy(p.checks)
-    run_check!(c) = _jax_input_check!(ctx, p.graph, c)
-    run_checks!() = _emit_ready_checks!(run_check!, pending,
-        c -> _authored_check(c.f) && _jax_check_ready(ctx, p.graph, c))
-    run_checks!()
     if ctx.host === nothing && !isempty(ctx.mod.regions)
         # Lexical calls also occur in plate/scan bodies and lazy arms. Their
         # own plans keep the call boundary; the outer graph alone cannot see
@@ -13544,15 +13539,22 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
         end
         _jax_demanded_recipes!(ctx, p, demand, labels, "\"all\"", available)
     else
+        # The plan's input checks (`InputCheck`), each as soon as its arguments
+        # are known, as natively: one that reads inputs alone comes before every
+        # read of them. Each translates as its function's JAX translation,
+        # usually a runtime check.
+        pending = copy(p.checks)
+        run_check!(c) = _jax_input_check!(ctx, p.graph, c)
+        run_checks!() = _emit_ready_checks!(run_check!, pending, c -> _jax_check_ready(ctx, p.graph, c))
+        run_checks!()
         for recipe in p.recipes
             first_cell === nothing ? _jax_plan_recipe!(ctx, p, recipe) :
                 _host_cell_recipe!(ctx, p, recipe, first_cell)
             run_checks!()
         end
+        # A check whose argument no recipe computes is an emission error.
+        _each(run_check!, pending)
     end
-    # The plan's input checks (`InputCheck`), once its values are known: each
-    # translates as its function's JAX translation, usually a runtime check.
-    _each(run_check!, pending)
 end
 # An input check of a plan over `g`, and whether the scope holds its arguments.
 _jax_input_check!(ctx::_JaxContext, g::Graph, c::InputCheck) =
@@ -16259,7 +16261,9 @@ function _jax_functions!(mod, bodies, functions, plans, types;
         order = _topo(g, selected, Set(canon_id(g, v.id) for v in first_plan.have); recipes)
         order === nothing && error("compatible JAX plans have no joint execution order")
         all_wants = unique(v -> canon_id(g, v.id), Value[v for (_, (q, _)) in group for v in q.want])
-        checks = unique(InputCheck[c for (_, (q, _)) in group for c in q.checks])
+        # In the graph's order, which is the order of each entry's own checks.
+        checks = sort!(unique(InputCheck[c for (_, (q, _)) in group for c in q.checks]);
+                       by = c -> something(findfirst(==(c), g.checks), typemax(Int)), alg = MergeSort)
         p = Plan(g, first_plan.have, all_wants, Recipe[recipes[r] for r in order],
                  producer, 0.0, Recipe[], checks)
         # Its gathered row sums are one operation each, as `_jax_plan!`'s are;
@@ -16271,6 +16275,7 @@ function _jax_functions!(mod, bodies, functions, plans, types;
         selections = Dict(fname => Set(r.id for r in q.recipes) for (fname, (q, _)) in group)
         demand = Dict(r.id => [fname for fname in labels if r.id in selections[fname]]
                       for r in p.recipes)
+        check_demand = Dict(c => [fname for (fname, (q, _)) in group if c in q.checks] for c in checks)
         available = Dict(canon_id(g, v.id) => labels for v in p.have)
         outputs = Dict{Symbol,Vector{_PyVal}}()
         selector = "_entry"
@@ -16278,25 +16283,11 @@ function _jax_functions!(mod, bodies, functions, plans, types;
         while selector in input_names
             selector *= "_"
         end
-        # The checks every entry runs first, in one order, run once before
-        # the entries' own blocks: at the same point of each entry's run.
-        entry_checks = [e.second[1].checks for e in group]
-        shared_checks = 0
-        while all(cs -> length(cs) > shared_checks, entry_checks) &&
-              allequal(cs[shared_checks + 1] for cs in entry_checks)
-            shared_checks += 1
-        end
         emit = function(ctx)
-            _jax_demanded_recipes!(ctx, p, demand, labels, selector, available)
-            for c in first(group).second[1].checks[1:shared_checks]
-                _jax_input_check!(ctx, g, c)
-            end
+            _jax_demanded_recipes!(ctx, p, demand, labels, selector, available; check_demand)
             for (fname, (q, w)) in group
                 _jax_emit!(ctx, "if " * selector * " == " * repr(String(fname)) * ":")
                 ctx.scope.indent += 1
-                for c in q.checks[shared_checks + 1:end]
-                    _jax_input_check!(ctx, g, c)
-                end
                 wants = [_jax_returned(ctx, _jax_lookup(ctx, g, v); arrays = true) for v in q.want]
                 outputs[fname] = wants
                 _jax_emit!(ctx, "return " * _jax_result_code(ctx, w, wants, q; public_arrays = true))
