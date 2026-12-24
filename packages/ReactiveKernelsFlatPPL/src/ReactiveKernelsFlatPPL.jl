@@ -22,6 +22,10 @@ const RK = ReactiveKernels
 # What a translation is a method of.
 const translate_call = RK._FlatPPL._flatppl_function_call
 const elementwise = RK._FlatPPL._flatppl_elementwise
+# `valid_in_arm(ctx, ::typeof(f)) = true` lets an arm of a condition use your
+# `translate_call` of `f`. Where the arm is not selected it receives 1 for every
+# number, and its value and its derivatives must be finite there.
+const valid_in_arm = RK._FlatPPL._flatppl_valid_in_arm
 
 # The form in which a program reads an input of your own type: a method
 # `translate_input(x::YourType)` returns it.
