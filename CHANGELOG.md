@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.299
+
+- `flatppl_source` translates a plate over the rows of a cell that reads integers, such
+  as counts in a `Vector{Vector{Int}}` beside one linear predictor per row. Before, it
+  stopped with `unaligned ragged inputs`. One integer per cell, such as a number of
+  trials, works too, and so do dotted calls such as `eta .* y`.
+- A plate over the rows of a cell can read only data and scalars, for example counts with
+  one rate per group. Before, it needed a computed vector in the cell.
+- `flatppl_segments` packs integer vectors of which some are empty, with the start marker
+  2 that real vectors already had. Before, it refused them. A vector of positions, as in
+  `z[g]`, still needs an entry in every cell.
+
 ## 0.2.298
 
 - **Fixed:** `jax_source(spec; data)` failed with a `MethodError` in

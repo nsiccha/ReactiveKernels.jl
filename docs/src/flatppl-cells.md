@@ -46,6 +46,34 @@ conc = ReactiveKernels.flatppl_source(decay, doses; want=:c)
 print(conc)
 ```
 
+## Counts per cell
+
+A cell can also read integers, for example the counts of a group beside one
+predictor for each of its rows:
+
+```@example flatppl_cells
+ReactiveKernels.@traceable count_term(eta, n) = eta * n - exp(eta)
+@kernel group_counts(z, t, y) = begin
+    predictors = plate(z, t) do a, ti
+        a .+ ti
+    end
+    logp = plate(predictors, y) do etas, yi
+        terms = plate(yi, etas) do n, eta
+            count_term(eta, n)
+        end
+        sum(terms)
+    end
+end
+groups = (z=[0.2, -0.3, 0.1], t=[[0.1, 0.5], Float64[], [0.4]], y=[[1, 0], Int[], [3]])
+counted = ReactiveKernels.flatppl_source(group_counts, groups; want=:logp)
+@assert counted.dims == (3,)
+ReactiveKernels.flatppl_segments(groups.y)
+```
+
+Pack them with `flatppl_segments` too. The record holds integer `values`, and
+an empty group has the start marker 2 as above. The real and the integer
+vectors of one cell need equal lengths.
+
 ## Results per entry
 
 A result like this, with one value per entry, is one vector in cell order.
@@ -128,7 +156,7 @@ indices = ReactiveKernels.flatppl_segments([[2, 1, 2], [1]])
 ```
 
 In addition to `starts` and `ends`, this record contains integer
-`values` and positive integer `cells`. Each index cell needs at least
+`values` and positive integer `cells`. A cell of positions needs at least
 one row. Bind a vector of one-element shape tuples as the integer
 column `first.(shapes)`. Keep offsets and block selectors as integer
 columns. Offsets start at zero and end at the packed vector length.
