@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.48
+## 0.1.49
 
 - **Fixed:** the slope of three laws was wrong at single numbers, where a law holds
   a parameter at a limit of `Float64`: the negative binomial's in `log_r` was 0 at
@@ -8,6 +8,15 @@
   Weibull's in `log_k` was 1 at `log_k = 709.782712893384`, and a location-scale
   law's in `log_scale` missed a term at `log_scale = -1419.565425786768`. The values
   there and the slopes beside these numbers were right.
+
+## 0.1.48
+
+- `hmm_logdensity`, and with it `normal_hmm_logdensity` and
+  `exponential_hmm_logdensity`, evaluates two hidden states in one pass that
+  stores no history and takes one `exp` per step. Values and gradients agree
+  with the log-space law to rounding. Where a weight leaves the range of
+  `Float64`, the log-space law still answers. One state, three or more states
+  and the `log_weights` laws are unchanged.
 
 ## 0.1.47
 
