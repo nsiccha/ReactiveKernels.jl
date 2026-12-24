@@ -133,13 +133,16 @@ function slurped_globals()
 end
 
 allocated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
+# `prepare_nonallocating` needs MutatingFunctions: `test_nonallocating_authored_forms.jl` loads it.
+const PREPARES = Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt) === nothing ?
+    (prepare,) : (prepare, prepare_nonallocating)
 
 @testset "a slurped name is a local of the kernel" begin
     x = [1.0, 2.0, 4.0]
     @testset "$name" for (name, body) in pairs(BODIES)
         plain = @eval x -> $(copy(body))
         spec = getfield(@__MODULE__, Symbol(:slurp_, name))
-        for f in (prepare(spec), prepare_nonallocating(spec))
+        for f in map(prepared -> prepared(spec), PREPARES)
             @test @inferred(f(x)) === plain(x)
             @test f(x) === plain(x)
         end
@@ -154,8 +157,9 @@ allocated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
             sum(state) + state[1]
         end
     end
-    reused = prepare_nonallocating(slurp_scanned)
-    @test prepare(slurp_scanned)(x, 6) == reused(x, 6) == reused(x, 6) == expected
+    for f in map(prepared -> prepared(slurp_scanned), PREPARES)
+        @test f(x, 6) == f(x, 6) == expected
+    end
     @test isempty(slurped_globals())
     # Two lowerings of one plan are one expression.
     p = plan(slurp_property; have = (:x,), want = :y)
