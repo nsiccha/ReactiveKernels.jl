@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.309
+## 0.2.308
 
 - Fixed a wrong result without a message: a `plate` in a `begin` block read a name that the
   block sets from the kernel's inputs, where an input has the same name. In
@@ -32,9 +32,6 @@ are recorded in the git history only.
   `MethodError`.
 - `@kernel` refuses a block that it cannot take apart, for example one that writes into an
   array which the `plate` reads. The message names what needs a line of its own.
-
-## 0.2.308
-
 - A WebGPU shader can read what another one computed, without a way through JavaScript.
   `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
   `keep` of any module on the same device takes it as an input, also as a shared one.
