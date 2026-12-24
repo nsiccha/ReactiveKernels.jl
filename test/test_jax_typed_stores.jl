@@ -145,8 +145,9 @@ const JAX_STORE_STRICT = "error:scatter inputs have incompatible types:FutureWar
         mapped = spec in (jax_store_branch, jax_store_flag_kernel)
         @test occursin(mapped ? r"(?m)^ +(?:losses|flags)_\d+ = jnp\.asarray\(.*, dtype=jnp\.(?:float32|bool_)\)$" :
                        ".set(jnp.asarray(", text)
-        # The other loops stay loops.
-        spec === jax_store_slots || @test occursin(mapped ? "_rk_mapped_rows(" : "jax.lax.fori_loop", text)
+        # The other loops stay loops: the matrix loop carries its running total.
+        spec === jax_store_slots ||
+            @test occursin(mapped ? "_rk_mapped_rows(" : r"_rk_recurring_rows\(position|jax\.lax\.fori_loop", text)
         # A float32 module's floats are all float32: it holds no float64.
         src32 = jax_source(spec; have, want = :total, float_type = Float32)
         @test !occursin("float64", string(src32))
