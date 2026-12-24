@@ -16044,7 +16044,7 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
         any(b -> occursin("scipy.linalg.", b), [mod.helpers; bodies]) &&
             (header = "import scipy.linalg\n" * header)
     end
-    if _jax_checkified(mod) || _jax_runtime_checks() === :nan
+    if _jax_checkified(mod) || _jax_runtime_checks() === :nan || haskey(mod.helper_names, (:helper, "_rk_ode_solve"))
         header = "from contextvars import ContextVar as _ContextVar\n" * header
     end
     push!(lines, header)
@@ -16345,7 +16345,9 @@ function _jax_entry_text(mod, e::_JaxEntry, rejecting)
     via = e.fname in rejecting ?
         (carrying ? "_rk_carrying_rejecting" : in_band ? "_rk_in_band" : "_rk_rejecting") :
         (carrying ? "_rk_carrying" : "_rk_raising")
-    join([body; lines[1:2]; "    return " * via * "(" * join([target; e.args], ", ") * ")"], "\n")
+    called = [target; e.args]
+    _jax_counts_solves(mod) && (pushfirst!(called, via); via = "_rk_counting_chains")
+    join([body; lines[1:2]; "    return " * via * "(" * join(called, ", ") * ")"], "\n")
 end
 
 function _jax_nested_results!(mod, plan, types)

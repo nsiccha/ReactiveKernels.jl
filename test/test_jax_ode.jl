@@ -593,7 +593,8 @@ end
 end
 
 # On a CPU many Float64 solves side by side are faster per lane, a few in Diffrax. The number
-# of solves decides, plate cells times vmapped chains: 16 or more run per lane.
+# of solves decides, plate cells times vmapped chains: 16 or more run per lane. JAX compiles
+# each function once, the first per-lane solve of the process too.
 @testset "the number of solves chooses the solver on a CPU" begin
     if _JAX_ODE_PALLAS
         native = prepare(jax_ode_cells; have = (:u, :doses, :times), want = :total)
@@ -607,26 +608,31 @@ end
             m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m)
             m._RK_LANE_DEBUG = steps = []
-            for cells, chains in ((15, 1), (16, 1), (1, 1), (5, 3), (5, 4)):
+            for cells, chains in ((15, 1), (16, 1), (1, 1), (5, 3), (5, 4), (1, 16)):
                 doses = np.array([80.0 + 10 * i for i in range(1, cells + 1)])
                 times = [np.array([0.5 + 0.75 * k for k in range(2 + i % 4)]) for i in range(1, cells + 1)]
                 data = m.prepare_data(doses=doses, times=times)
-                f = lambda u: m.kernel(u, **data)
+                traces = []
+                def f(u):
+                    traces.append(1)
+                    return m.kernel(u, **data)
                 us = jnp.asarray([[0.1, -0.3, 1.0]] * chains)
-                values, grads = jax.jit(jax.vmap(jax.value_and_grad(f)) if chains > 1 else jax.value_and_grad(f))(
-                    us if chains > 1 else us[0])
-                jax.effects_barrier()
-                print(len(steps) > 0, repr(float(jnp.ravel(values)[-1])), *(repr(float(g)) for g in jnp.ravel(grads)[-3:]))
+                g = jax.jit(jax.vmap(jax.value_and_grad(f)) if chains > 1 else jax.value_and_grad(f))
+                for _ in range(2):
+                    values, grads = g(us if chains > 1 else us[0])
+                    jax.effects_barrier()
+                print(len(steps) > 0, len(traces), repr(float(jnp.ravel(values)[-1])), *(repr(float(g)) for g in jnp.ravel(grads)[-3:]))
                 steps.clear()
             """
         rows = split.(split(withenv(() -> readchomp(`$RK_JAX_PYTHON -c $program`), "RK_JAX_ODE_KERNEL" => nothing), '\n'))
-        @test first.(rows) == ["False", "True", "False", "False", "True"]
+        @test first.(rows) == ["False", "True", "False", "False", "True", "True"]
+        @test all(==("1"), getindex.(rows, 2))
         backend, u = AutoEnzyme(; mode = Enzyme.Reverse), [0.1, -0.3, 1.0]
-        for (row, cells) in zip(rows, (15, 16, 1, 5, 5))
+        for (row, cells) in zip(rows, (15, 16, 1, 5, 5, 1))
             data = jax_ode_case(cells)
             query = x -> native(x, data.doses, data.times)
-            @test parse(Float64, row[2]) ≈ query(u) rtol = 1e-8
-            @test parse.(Float64, row[3:end]) ≈ gradient(query, backend, u) rtol = 1e-6
+            @test parse(Float64, row[3]) ≈ query(u) rtol = 1e-8
+            @test parse.(Float64, row[4:end]) ≈ gradient(query, backend, u) rtol = 1e-6
         end
     else
         @test_skip false

@@ -182,6 +182,12 @@ try:
     from jax.experimental.pallas import triton as _plt
 except Exception:  # an old JAX: diffrax everywhere
     _pl = _plt = None
+try:
+    # Pallas' interpreter loads this when it first runs, which registers a JAX option: JAX would
+    # not find the function that it was compiling, and compile it again at its second call.
+    import jax.experimental.pallas.fuser
+except Exception:
+    pass
 
 try:
     from jax.extend.core import Literal as _RKLiteral
@@ -1119,10 +1125,15 @@ def _rk_ode_mode():
     return "cuda" if jax.default_backend() == "gpu" else "cpu"
 
 
+# The copies of a module function that run side by side (`_rk_counting_chains`).
+_RK_CHAINS = _ContextVar("rk_chains", default=1)
+
+
 def _rk_side_by_side(values):
     # How many copies of its caller run side by side: the sizes of the `jax.vmap` axes around
     # it, multiplied, as far as JAX traces them together with it (not outside a scan's step).
     sizes = []
+    values = [x for x in jax.tree.leaves(values) if isinstance(x, jax.core.Tracer)]
 
     @jax.custom_batching.custom_vmap
     def probe(values):
@@ -1134,7 +1145,17 @@ def _rk_side_by_side(values):
         probe(values)
         return (), ()
     probe(jax.lax.stop_gradient(values))
-    return int(np.prod(sizes, dtype=np.int64))
+    return _RK_CHAINS.get() * int(np.prod(sizes, dtype=np.int64))
+
+
+def _rk_counting_chains(call, f, /, *args, **kwargs):
+    # call(f, ...), whose runtime checks trace f by itself. A solve in f then does not see a
+    # caller's `jax.vmap`, such as a sampler's over its chains, so its axes are counted here.
+    token = _RK_CHAINS.set(_rk_side_by_side((args, kwargs)))
+    try:
+        return call(f, *args, **kwargs)
+    finally:
+        _RK_CHAINS.reset(token)
 
 
 _rk_warned_ode_rtol = False
@@ -1375,6 +1396,10 @@ def _rk_ode_solve(solver, rhs, y0, t0, ts, n, reltol, abstol, maxsteps, args, ac
 # evaluating-the-l-662ff8c9).
 _jax_ode_solve_source() = _jax_float_type() === Float64 ? _JAX_ODE_SOLVE :
     replace(_JAX_ODE_SOLVE, "    dtype = jnp.float64\n" => "    dtype = jnp." * _jax_float_name() * "\n")
+
+# Whether the module functions count the copies of themselves (`_rk_counting_chains`): the
+# number of Float64 solves chooses their solver on a CPU.
+_jax_counts_solves(mod) = _jax_float_type() === Float64 && haskey(mod.helper_names, (:helper, "_rk_ode_solve"))
 
 _jax_ode_solver(::typeof(rk_ode_rk45_tol)) = "Dopri5"
 _jax_ode_solver(::typeof(rk_ode_bdf_tol)) = "Kvaerno5"
