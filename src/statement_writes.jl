@@ -160,8 +160,9 @@ _leaves(ex) = Meta.isexpr(ex, (:return, :break, :continue)) ||
 function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     follow(part, inner = scope) = _follow_writes!(found, part, mod, values, inner)::Vector{Symbol}
     ex isa Symbol && return _named_arrays(scope, values, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return Symbol[]
-    head, args = ex.head, ex.args
+    ex isa Expr || return Symbol[]
+    head, args = ex.head::Symbol, ex.args::Vector{Any}
+    head in (:quote, :inert) && return Symbol[]
     # Names of their own, for a test `isa Symbol` says nothing about the next `args[1]`.
     place, value = get(args, 1, nothing), get(args, 2, nothing)
     if head === :block || head === :return
