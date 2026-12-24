@@ -4897,7 +4897,10 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
                 readers >= 2 && break
             end
             readers >= 2 || _cell_costly(T) &&
-                _nonalloc_matrix_reads(body, names, types, prog.ops) || continue
+                (_nonalloc_matrix_reads(body, names, types, prog.ops) ||
+                 any(((_, (source, others)),) -> source in names &&
+                     any(o -> _cell_array_matrix(get(types, o, Any)), others),
+                     _plate_argument_sources(statements))) || continue
         end
         A = Array{eltype(T),1}
         j = _step!(prog, _MaterializeStep(), _nonalloc_slot(A))
@@ -4911,7 +4914,8 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
     body
 end
 # Whether a matrix's broadcast reads one of `names`: it reads each entry of a
-# vector once per column (`tau .* L`, of `tau = exp.(log_tau)`).
+# vector once per column (`tau .* L`, of `tau = exp.(log_tau)`), as a plate over
+# a matrix does.
 function _nonalloc_matrix_reads(node, names::Set{Symbol}, types, ops)
     node isa Expr && !(node.head in (:quote, :inert)) || return false
     if node.head === :call && _rw_is_broadcasted(_cell_array_function(first(node.args))) &&

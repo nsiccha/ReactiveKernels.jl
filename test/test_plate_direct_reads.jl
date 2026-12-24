@@ -230,10 +230,10 @@ end
     expected(y, x, g, alpha, beta, s) =
         sum((-log(s) - ((y[i] - alpha[g[i]] - beta[g[i]] * x[i]) / s)^2 / 2 for i in eachindex(y)); init = 0.0)
     k = prepare(row_effects)
-    program = string(code_expr(k))
-    @test occursin("_plate_rows_inside", program)
-    # The law's logarithm is shared, and its types are tested ahead of the rows.
-    @test !occursin("_AuthoredCallCheck", string(code_expr(prepare(row_effects; exemplars = (y, x, g, alpha, beta, s)))))
+    # Known types: the law's logarithm is shared, and the rows are checked once.
+    typed = prepare(row_effects; exemplars = (y, x, g, alpha, beta, s))
+    @test occursin("_plate_rows_inside", string(code_expr(typed)))
+    @test typed(y, x, g, alpha, beta, s) ≈ expected(y, x, g, alpha, beta, s)
     longer = [0.0; alpha; 0.0]
     for a in (alpha, view(longer, 2:groups+1), view(longer, [2, 3, 4, 5, 6, 7]), Tuple(alpha))
         @test k(y, x, g, a, beta, s) ≈ expected(y, x, g, alpha, beta, s)

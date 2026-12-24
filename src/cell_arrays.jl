@@ -583,8 +583,59 @@ function _store_gathered_cells(ast::Expr)
         stored[i] = Expr(:(=), name, Expr(:call, _cell_array_ref(:_cell_array_gathered_source),
                                           rhs.args[2], indices...))
     end
-    stored === nothing ? ast :
-        Expr(:function, ast.args[1], Expr(:block, stored...))
+    spread = _store_spread_cells(something(stored, statements), assigned)
+    spread === statements ? ast : Expr(:function, ast.args[1], Expr(:block, spread...))
+end
+
+# A plate over a matrix reads each entry of a vector argument once per column:
+# the rows' scales `s = exp.(logs)` of `plate(Y, s)`. A costly composed vector is
+# stored for it (`_cell_array_spread_source`), as Julia stores `s`.
+function _store_spread_cells(statements, assigned)
+    result = nothing
+    for (raw, (name, others)) in _plate_argument_sources(statements)
+        i = findfirst(s -> _assignment_symbol(s) === name, statements)
+        i !== nothing && assigned[name] == 1 && Meta.isexpr(statements[i].args[2], :call, 2) &&
+            statements[i].args[2].args[1] == _cell_array_ref(:_cell_array_broadcast) || continue
+        result === nothing && (result = copy(statements))
+        k = findfirst(s -> _assignment_symbol(s) === raw, result)
+        source = gensym(:plate_source)
+        splice!(result, k:k, Any[
+            Expr(:(=), source, Expr(:call, _cell_array_ref(:_cell_array_spread_source), name, others...)),
+            Expr(:(=), raw, Expr(:call, GlobalRef(Base, :broadcastable), source))])
+    end
+    something(result, statements)
+end
+@inline _cell_array_spread_source(a, others...) =
+    _cell_array_spreads(a, others...) ? _cell_array_materialize(a) : a
+@generated _cell_array_spreads(a, others...) =
+    a <: _CellBroadcast && ndims(a) == 1 && _cell_costly(a) && any(_cell_array_matrix, others)
+_cell_array_matrix(@nospecialize(T)) = T isa DataType && T <: AbstractArray && ndims(T) >= 2
+
+# The arguments of the plates among `statements` that run over several: the name
+# a plate gives one (`raw = Base.broadcastable(name)`) => `name` and the names of
+# the plate's other arguments. In the order of the statements.
+function _plate_argument_sources(statements)
+    names, sources = Dict{Symbol,Symbol}(), Pair{Symbol,Tuple{Symbol,Vector{Symbol}}}[]
+    for statement in statements
+        lhs = _assignment_symbol(statement)
+        lhs === nothing && continue
+        rhs = statement.args[2]
+        if Meta.isexpr(rhs, :call, 2) && rhs.args[1] == GlobalRef(Base, :broadcastable) && rhs.args[2] isa Symbol
+            names[lhs] = rhs.args[2]
+        elseif Meta.isexpr(rhs, :call, 2) && rhs.args[1] == _cell_array_ref(:_plate_require_axes) &&
+                Meta.isexpr(rhs.args[2], :call, 2) &&
+                rhs.args[2].args[1] == _cell_array_ref(:_plate_broadcast_shape) &&
+                Meta.isexpr(rhs.args[2].args[2], :tuple)
+            raws = Any[last(a.args) for a in rhs.args[2].args[2].args if Meta.isexpr(a, :call, 2)]
+            filter!(r -> r isa Symbol && haskey(names, r), raws)
+            for raw in raws
+                others = Symbol[names[r] for r in raws if r !== raw]
+                isempty(others) || any(p -> first(p) === raw, sources) ||
+                    push!(sources, raw => (names[raw], others))
+            end
+        end
+    end
+    sources
 end
 # A composed broadcast that is an operand of another joins it as its own
 # broadcast: the result is one fused dotted call over stored operands, whose

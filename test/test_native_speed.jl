@@ -464,6 +464,12 @@ end
     end
     total = sum(rows)
 end
+@kernel nested_given(x::Vector{Float64}, w::Vector{Float64}, c::Vector{Float64}) = begin
+    rows = plate(x) do xi
+        sum(w .* abs2.(xi .- c))
+    end
+    total = sum(rows)
+end
 plain_weights(x, logw, c) = (w = exp.(logw); s = 0.0; for xi in x, k in eachindex(w); s += w[k] * abs2(xi - c[k]); end; s)
 @kernel scaled_rows(Y::Matrix{Float64}, L::Matrix{Float64}, logs::Vector{Float64}) = begin
     tau = exp.(logs)
@@ -474,21 +480,40 @@ plain_weights(x, logw, c) = (w = exp.(logw); s = 0.0; for xi in x, k in eachinde
     total = sum(lp)
 end
 plain_scaled(Y, L, logs) = (r = exp.(logs) .* L; s = 0.0; for i in eachindex(Y); s += abs2(Y[i] - r[i]); end; s)
+@kernel row_scales(Y::Matrix{Float64}, logs::Vector{Float64}) = begin
+    s = exp.(logs)
+    lp = plate(Y, s) do yi, si
+        abs2(yi) * si
+    end
+    total = sum(lp)
+end
+plain_row_scales(Y, logs) = (s = exp.(logs); t = 0.0; for j in axes(Y, 2), i in axes(Y, 1); t += abs2(Y[i, j]) * s[i]; end; t)
 @kernel row_squares(X::Matrix{Float64}) = begin
     s = sum(abs2, X; dims = 2)
 end
 @testset "a vector read again and again: $name" for (name, spec, plain, args) in (
         ("inner plate", nested_weights, plain_weights, (sin.(1:1000), cos.(1:20) ./ 3, sin.(1:20))),
-        ("inner sum", nested_dotted, plain_weights, (sin.(1:1000), cos.(1:20) ./ 3, sin.(1:20))),
         ("few rows", scaled_rows, plain_scaled, ([sin(i * j) for i in 1:10, j in 1:1000],
                                                  [cos(i + j) for i in 1:10, j in 1:1000], cos.(1:10) ./ 3)),
         ("one column", scaled_rows, plain_scaled, ([sin(i) for i in 1:1000, _ in 1:1],
                                                    [cos(i) for i in 1:1000, _ in 1:1], cos.(1:1000) ./ 3)),
+        ("a scale per row, wide", row_scales, plain_row_scales, ([sin(i * j) for i in 1:10, j in 1:1000], cos.(1:10) ./ 3)),
+        ("a scale per row, long", row_scales, plain_row_scales, ([sin(i * j) for i in 1:1000, j in 1:10], cos.(1:1000) ./ 3)),
         ("a sum over one axis", row_squares, X -> sum(abs2, X; dims = 2), ([sin(i * j) for i in 1:2000, j in 1:50],)))
     na = prepare_nonallocating(spec, args...)
     for k in (prepare(spec), na)
         @test k(args...) ≈ plain(args...) rtol = 1e-12
         @test least_ratio(k, plain, args...) < LIMIT
+    end
+end
+@testset "weights of a dotted sum in a cell" begin
+    x, logw, c = sin.(1:1000), cos.(1:20) ./ 3, sin.(1:20)
+    w = exp.(logw)
+    for make in (prepare, spec -> prepare_nonallocating(spec, x, w, c))
+        k, given = make(nested_dotted), make(nested_given)
+        @test k(x, logw, c) ≈ plain_weights(x, logw, c) rtol = 1e-12
+        # As fast as with the weights given: they are computed once.
+        @test least_ratio((x, logw, w, c) -> k(x, logw, c), (x, logw, w, c) -> given(x, w, c), x, logw, w, c) < LIMIT
     end
 end
 
