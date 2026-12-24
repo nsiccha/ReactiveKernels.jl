@@ -195,7 +195,8 @@ end
     Int64(s[1])
 end
 @traceable function updated_effect(x)
-    s, b = zeros(1), zeros(length(x) + 1)
+    s = zeros(1)
+    b = zeros(length(x) + 1)
     for v in x
         b[next_slot!(s)] += v
     end
@@ -230,33 +231,37 @@ end
 const KERNELS = (; k_zip_write, k_zip_entry, k_zip_nested, k_zip_unequal, k_zip_exits, k_enumerate_write,
                  k_enumerate_entry, k_tuple_write, k_complex_write, k_assigned, k_assigned_enumerate, k_assigned_zip, k_assigned_arm,
                  k_assigned_inner, k_assigned_after, k_updated_effect, k_updated_end)
-const INPUTS = (V[], [3.0], [0.0, 10.0, 20.0], collect(-2.0:8.0))
+const INPUTS = (Float64[], [3.0], [0.0, 10.0, 20.0], collect(-2.0:8.0))
 
-# A program that runs every kernel at every input and prints the values, so that
-# the address sanitizer sees all of it.
+# A program that runs the kernel its argument numbers at every input and prints the
+# values. Each kernel runs in a process of its own, as a sanitizer ends one.
 function program(kernels, runtime)
     io = IOBuffer()
     for (name, k) in pairs(kernels)
         println(io, cpp_source(k; want = :r, name, runtime))
     end
-    println(io, "#include <cstdio>\nint main() {")
+    println(io, "#include <cstdio>\n#include <cstdlib>\nint main(int, char** args) {\n  const int kernel = std::atoi(args[1]);")
     for (j, x) in enumerate(INPUTS)
         println(io, "  static const double x$j[] = {", join(isempty(x) ? [0.0] : x, ", "), "};")
     end
-    for name in keys(kernels), (j, x) in enumerate(INPUTS)
-        println(io, runtime === :portable ?
+    for (i, name) in enumerate(keys(kernels)), (j, x) in enumerate(INPUTS)
+        println(io, "  if (kernel == $i)", runtime === :portable ?
             "  { double r = -99; if ($name(x$j, $(length(x)), &r)) return 1; std::printf(\"%a\\n\", r); }" :
             "  std::printf(\"%a\\n\", double($name(x$j, $(length(x)))));")
     end
     println(io, "}")
     String(take!(io))
 end
-function printed(source, flags)
+function printed(f, source, flags)
     mktempdir() do dir
         file, binary = joinpath(dir, "loops.cpp"), joinpath(dir, "loops")
         write(file, source)
         run(`$(Sys.which("c++")) -std=c++17 -O1 $flags $file -o $binary`)
-        parse.(Float64, readlines(addenv(`$binary`, "ASAN_OPTIONS" => "detect_leaks=0")))
+        f() do i
+            out = IOBuffer()
+            ran = success(pipeline(addenv(`$binary $i`, "ASAN_OPTIONS" => "detect_leaks=0"); stdout = out))
+            ran, parse.(Float64, split(String(take!(out))))
+        end
     end
 end
 # The flags of the sanitizers the compiler can build and run a program with.
@@ -281,11 +286,12 @@ end
         flags = sanitizers()
         @testset "$runtime" for runtime in (:exceptions, :portable)
             kernels = runtime === :portable ? merge(KERNELS, (; k_assigned_written)) : KERNELS
-            values = printed(program(kernels, runtime), flags)
-            expected = [prepare(k; want = :r)(x) for k in kernels for x in INPUTS]
-            @testset "$name" for (i, name) in enumerate(keys(kernels))
-                of = (i - 1) * length(INPUTS) .+ eachindex(INPUTS)
-                @test values[of] == expected[of]
+            printed(program(kernels, runtime), flags) do run
+                @testset "$name" for (i, (name, k)) in enumerate(pairs(kernels))
+                    ran, values = run(i)
+                    @test ran
+                    @test values == [prepare(k; want = :r)(x) for x in INPUTS]
+                end
             end
         end
     end

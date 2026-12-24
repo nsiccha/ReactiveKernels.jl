@@ -35,18 +35,21 @@ const V = Vector{Float64}
 end
 @kernel masked_total(c::V, x::V) = begin r = masked_loop(c, x) end
 
-# Numbers of several types.
-@kernel narrow_product(c::V, x::V) = begin r = Int32.(c) .* Int32.(c) .* x end
-@kernel narrow_sum(c::V, x::V) = begin r = Int32.(c) .+ Int32.(c) .+ x end
-@kernel narrow_wide(c::V, x::V) = begin r = Float64.(Int32.(c) .* Int32.(c) .* Int64.(x)) end
-@kernel narrow_wide_sum(c::V, x::V) = begin r = Float64.(Int32.(c) .+ Int32.(c) .+ Int64.(x)) end
+# One call of three operands, which only the undotted spelling writes: `a .* b .* x`
+# is two calls.
+@kernel masked_product(c::V, x::V) = begin r = [(c[i] > 0) * (c[i] > -1) * x[i] for i in eachindex(x)] end
+@kernel shifted_sum(c::V, x::V) = begin r = [(c[i] > 5) + (c[i] > 6) + x[i] for i in eachindex(x)] end
+@kernel narrow_product(c::V, x::V) = begin r = [Int32(c[i]) * Int32(c[i]) * x[i] for i in eachindex(x)] end
+@kernel narrow_sum(c::V, x::V) = begin r = [Int32(c[i]) + Int32(c[i]) + x[i] for i in eachindex(x)] end
+@kernel narrow_wide(c::V, x::V) = begin r = [Float64(Int32(c[i]) * Int32(c[i]) * Int64(x[i])) for i in eachindex(x)] end
+@kernel narrow_wide_sum(c::V, x::V) = begin r = [Float64(Int32(c[i]) + Int32(c[i]) + Int64(x[i])) for i in eachindex(x)] end
 
 @kernel zero_counts(y::Vector{Int64}, p::V) = begin
     total = sum((y .== 0) .* log.(p))
 end
 
 const MASKS = (; masked, masked_right, masked_scaled, masked_twice, shifted, shifted_right, shifted_twice,
-               subtracted, masked_single, masked_complex, shifted_complex, masked_total)
+               subtracted, masked_single, masked_complex, shifted_complex, masked_total, masked_product, shifted_sum)
 const MIXED = (; narrow_product, narrow_sum, narrow_wide, narrow_wide_sum)
 const C = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
 const X = [Inf, -Inf, NaN, -0.0, 2.5, Inf, NaN, -0.0, -3.0]
@@ -113,6 +116,7 @@ end
     points = ([0.5, 0.3, 0.2], [0.5, 0.0, 0.2])
     gradients = [only(Enzyme.gradient(Enzyme.Reverse, q -> f(y, q), p)) for p in points]
     @test gradients[1] ≈ [2.0, 0.0, 5.0]
+    @info "Native gradient with a masked entry at 0" gradients[2]
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
@@ -136,8 +140,7 @@ end
                     @test ccall(entry, Cint, (Ptr{Int64}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}),
                                 y, 3, p, 3, value, dp) == 0
                     @test value[] ≈ f(y, p)
-                    @test isequal(isnan.(dp), isnan.(expected))
-                    @test dp[1] ≈ expected[1] && dp[3] ≈ expected[3]
+                    @test all(isapprox.(dp, expected; nans = true))
                 end
             finally
                 Libdl.dlclose(handle)
