@@ -4030,7 +4030,8 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         known[v.name] = _PyVal(param, T, true)
         code = _host_input!(ctx, param, T)
         code == param || _jax_emit!(ctx, param * " = " * code)
-        canon_id(p.graph, v.id) in returned || _host_input_rank!(ctx, param, T)
+        # A raw value that only the definitions read is no value of the program.
+        v isa Value && canon_id(p.graph, v.id) in returned || _host_input_rank!(ctx, param, T)
     end
     # The data definitions, in order, over the parameters and the definitions
     # before them. A data value takes the type the binding's own value has; a

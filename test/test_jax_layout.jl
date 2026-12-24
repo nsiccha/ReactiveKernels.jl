@@ -17,7 +17,7 @@ include("jax_python.jl")
             next = 0.5 * state + expm1(row[2]) * row[1]
             (next, next)
         end
-        sum(path) + a * sum(abs2, w)
+        sum(path) + sum(abs2, a .* w)   # reads `a`: `prepare_data` cannot compute it
     end
     total = sum(totals)
     total
@@ -82,7 +82,7 @@ layout_weights(scale) = [[0.1 * t - 0.05 * i for t in 1:scale*((n + i) % 4)]
 layout_rows(scale) = [[0.3 * sin(i + t) for t in 1:scale*n] for (i, n) in enumerate(LENGTHS)]
 
 @kernel jax_dense_layout(a::Float64, x::Vector{Float64}) = begin
-    total = a * sum(x)
+    total = sum(a .* x)
     total
 end
 
