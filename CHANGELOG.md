@@ -32,7 +32,9 @@ are recorded in the git history only.
   native Julia, while `cpp_source` refused it. In a step with `buf = copy(w)` and
   `s = begin buf[1] += item; sum(buf) end`, `buf` was made once for all steps, so
   the second step found the first one's change: `[4.0, 11.0]` where the loop
-  gives `[4.0, 10.0]`. The message names the statement and the array.
+  gives `[4.0, 10.0]`. Plates did this too, and so do modules that `js_source`
+  wrote; for scans, those of 0.2.300 and later. The message names the statement
+  and the array.
 
   **What to change:** make the array and write into it in one statement, for
   example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
