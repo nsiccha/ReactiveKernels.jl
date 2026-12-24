@@ -1,6 +1,10 @@
 using Pkg, Test
 
 const EXAMPLE_PACKAGES = (
+    "ReactiveKernelsJAX",
+    "ReactiveKernelsCpp",
+    "ReactiveKernelsJS",
+    "ReactiveKernelsFlatPPL",
     "ReactiveKernelsDerivatives",
     "ReactiveKernelsDistributionKernels",
     "ReactiveKernelsKernelExamples",

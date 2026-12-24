@@ -3,44 +3,6 @@
 # returned WANT into the Julia shape the native kernel returns. Consumers own
 # their comparisons with native values; this file owns only execution.
 
-"""
-    JSRunError(message)
-
-`js_run` could not execute a module: Node.js is missing, failed or timed out,
-the module did not import, or it exports no function of the entry's name.
-A call that throws inside the module is not a `JSRunError`; it is an
-[`JSOutcome`](@ref ReactiveKernels.JSOutcome) with its error.
-"""
-struct JSRunError <: Exception
-    message::String
-end
-Base.showerror(io::IO, e::JSRunError) = print(io, "JSRunError: ", e.message)
-
-"""
-    JSOutcome
-
-The outcome of one call of a module's entry function by `js_run`.
-
-- `value`: the returned WANT in the shape `prepare(spec; have, want)` returns
-  for the same `want` (a value for a name or a one-name tuple, a `Tuple` for a
-  tuple, a `NamedTuple` for a named one, nested as given), each value
-  converted to the Julia type (or `storage_type`) `OUTPUTS` declares; `nothing` when
-  the call threw.
-- `error`: `nothing`, or the name of the error the call threw: the Julia
-  exception type for a `JuliaError` (`"DomainError"`, …), else the JavaScript
-  error's name (`"TypeError"`, …).
-- `message`: the error's message (`""` without one).
-- `julia_error`: whether the error was the module's `JuliaError`.
-- `inputs_mutated`: whether the call changed any of the arrays it was given.
-"""
-struct JSOutcome
-    value::Any
-    error::Union{Nothing,String}
-    message::String
-    julia_error::Bool
-    inputs_mutated::Bool
-end
-
 # The Node.js `js_run` uses by default: `ENV["RK_JS_NODE"]`, else `node` on the PATH.
 function _js_default_node()
     node = get(ENV, "RK_JS_NODE", "")
@@ -156,7 +118,9 @@ or no answer within `timeout` seconds.
 directory, runs Node.js there and removes the directory; no process outlives
 the call.
 """
-function js_run(source::AbstractString, entry::Union{Symbol,AbstractString}, cases::AbstractVector;
+js_run
+
+function Emission.emission(::JSTarget, ::typeof(js_run), source::AbstractString, entry::Union{Symbol,AbstractString}, cases::AbstractVector;
                 node = _js_default_node(), vectors::Symbol = :array, timeout::Real = 60)
     vectors in (:array, :float64array) ||
         throw(ArgumentError("js_run: `vectors` is :array or :float64array; got :$vectors"))

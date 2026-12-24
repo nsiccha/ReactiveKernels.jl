@@ -1,0 +1,17 @@
+name = "ReactiveKernelsJS"
+uuid = "3b2df419-72fe-4a56-9440-54492fa0891f"
+authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
+version = "0.1.0"
+
+[deps]
+ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+
+[compat]
+ReactiveKernels = "0.2.286"
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]

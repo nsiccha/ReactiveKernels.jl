@@ -68,7 +68,7 @@ function _cpp_step_body(recipe)
     op isa _KernelSourceOp || return nothing
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
     f isa _KernelSource && getfield(f, :companion) !== nothing || return nothing
-    params, body, captures = _translation_op_body(f, recipe.source)
+    params, body, captures = Emission.operation_body((m...) -> throw(CppEmissionError(string(m...))), f, recipe.source)
     mod = _kernel_endpoint_source_module(f)
     body = _stable_spliced_body(body, params, captures, mod)
     length(params) == length(recipe.inputs) || return nothing
@@ -83,7 +83,7 @@ end
 # numbers.
 function _cpp_reads_step(body, p::Symbol)
     Meta.isexpr(body, :call) && length(body.args) >= 2 || return false
-    body.args[1] in (GlobalRef(@__MODULE__, :_native_vcat), GlobalRef(Base, :vcat)) || return false
+    body.args[1] in (GlobalRef(ReactiveKernels, :_native_vcat), GlobalRef(Base, :vcat)) || return false
     xs = @view body.args[2:end]
     k = _cpp_lazy_operand(vcat, xs)
     k > 0 || return false

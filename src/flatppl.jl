@@ -1,25 +1,6 @@
-# FlatPPL functions are embedded in a caller's program. Keep the names of
-# the inputs in plan order so the same function can serve multiple queries.
-struct FlatPPLSource
-    name::String
-    inputs::Vector{Symbol}
-    text::String
-    constants::Vector{Pair{String,Float64}}
-    dims::Union{Tuple{},Tuple{Int},Tuple{Int,Int}}
-end
-Base.print(io::IO, src::FlatPPLSource) = print(io, src.text)
-Base.show(io::IO, ::MIME"text/plain", src::FlatPPLSource) = print(io, src.text)
-
-function (src::FlatPPLSource)(bindings)
-    isempty(src.inputs) && return src.name
-    args = map(src.inputs) do name
-        haskey(bindings, name) || throw(ArgumentError("missing FlatPPL expression for $name"))
-        ex = bindings[name]
-        ex isa AbstractString || throw(ArgumentError("expected FlatPPL source text for $name"))
-        ex
-    end
-    "$(src.name)($(join(args, ", ")))"
-end
+# The target FlatPPL requests are answered by (`Emission.emit`).
+struct FlatPPLTarget <: Emission.Target end
+Emission.register_target!(:flatppl, FlatPPLTarget())
 
 """
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Float64}})
@@ -35,7 +16,9 @@ Integer index vectors must have at least one entry in every cell.
 The integer record also contains `cells`, the one-based cell of each
 entry in `values`. Unlike a sum, a gather has no neutral padding index.
 """
-function flatppl_segments(groups::Union{Vector{Vector{Float64}},Vector{Vector{Int}}})
+flatppl_segments
+
+function Emission.emission(::FlatPPLTarget, ::typeof(flatppl_segments), groups::Union{Vector{Vector{Float64}},Vector{Vector{Int}}})
     isempty(groups) && throw(ArgumentError("FlatPPL kernel: empty outer column"))
     T = eltype(eltype(groups))
     values, starts, ends = T[], Int[], Int[]
@@ -334,7 +317,7 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=ex
     f isa Union{RK._KernelSplit,RK._KernelReduction,RK._KernelBranch} && (f = f.call)
     f isa RK._KernelSource && f.companion !== nothing ||
         unsupported("operation without a generated body")
-    names, body, captures = RK._translation_op_body(f, source)
+    names, body, captures = RK.Emission.operation_body((m...) -> unsupported(string(m...)), f, source)
     length(names) == length(args) || unsupported("source arity")
     env = Dict{Symbol,Any}(zip(names, args))
     mod === nothing && (mod = RK._kernel_endpoint_source_module(f))
@@ -360,7 +343,7 @@ function helper_source(f, types)
         recorded = RK._traceable_source(typeof(f), types...)
         if recorded !== nothing
             recorded[6] && unsupported("vararg tuple in $f")
-            return (recorded[1], undotted(RK._jax_static_parameters(recorded[2], recorded[5])), recorded[3])
+            return (recorded[1], undotted(RK.Emission.splice_static_parameters(recorded[2], recorded[5])), recorded[3])
         end
         source isa String && unsupported(source)
         source === nothing && unsupported("no source for $f")
@@ -2176,11 +2159,13 @@ an elementwise function such as `loggamma`. A call that a package translates
 with `_flatppl_function_call` is refused in an arm, and an empty scan anywhere.
 The caller supplies data, distributions and queries.
 """
-function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
+flatppl_source
+
+function Emission.emission(::FlatPPLTarget, ::typeof(flatppl_source), spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
                         want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel, fixed=(), nonnegative=())
     p = want === _KERNEL_DEFAULT_BOUNDARY ? plan(spec; have) :
         plan(spec; have, want=_kernel_want_leaves(want))
     flatppl_source(p, inputs; name, fixed, nonnegative)
 end
-flatppl_source(p::Plan, inputs; name=:kernel, fixed=(), nonnegative=()) =
-    _translate_in_latest_world(() -> _FlatPPL.emit(p, inputs, String(name); fixed, nonnegative), FlatPPLSource)
+Emission.emission(::FlatPPLTarget, ::typeof(flatppl_source), p::Plan, inputs; name=:kernel, fixed=(), nonnegative=()) =
+    Emission.in_latest_world(() -> _FlatPPL.emit(p, inputs, String(name); fixed, nonnegative), FlatPPLSource)
