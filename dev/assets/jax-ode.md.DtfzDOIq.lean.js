@@ -1,0 +1,1 @@
+import{at as e,it as t,n,yt as r}from"./chunks/framework._jyfCbiR.js";var i=JSON.parse(`{"title":"JAX ODE solves","description":"","frontmatter":{},"headers":[],"relativePath":"jax-ode.md","filePath":"jax-ode.md","lastUpdated":0}`),a=n({name:`jax-ode.md`},[[`render`,function(n,i,a,o,s,c){return r(),t(`div`,null,[...i[0]||=[e("",8)]])}]]);export{i as __pageData,a as default};

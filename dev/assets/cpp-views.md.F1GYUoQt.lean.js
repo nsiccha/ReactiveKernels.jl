@@ -1,0 +1,1 @@
+import{at as e,it as t,n,yt as r}from"./chunks/framework._jyfCbiR.js";var i=JSON.parse(`{"title":"C++ views","description":"","frontmatter":{},"headers":[],"relativePath":"cpp-views.md","filePath":"cpp-views.md","lastUpdated":0}`),a=n({name:`cpp-views.md`},[[`render`,function(n,i,a,o,s,c){return r(),t(`div`,null,[...i[0]||=[e("",25)]])}]]);export{i as __pageData,a as default};

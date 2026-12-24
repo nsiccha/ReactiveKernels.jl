@@ -1,0 +1,1 @@
+import{at as e,it as t,n,yt as r}from"./chunks/framework._jyfCbiR.js";var i=JSON.parse(`{"title":"WebGPU shaders","description":"","frontmatter":{},"headers":[],"relativePath":"webgpu.md","filePath":"webgpu.md","lastUpdated":0}`),a=n({name:`webgpu.md`},[[`render`,function(n,i,a,o,s,c){return r(),t(`div`,null,[...i[0]||=[e("",25)]])}]]);export{i as __pageData,a as default};
