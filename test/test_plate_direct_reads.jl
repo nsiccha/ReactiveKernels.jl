@@ -1,6 +1,13 @@
 module PlateDirectReadsTests
 using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 using ReactiveKernels: code_expr
+
+# The kernel prepared both ways. The non-allocating form needs the optional
+# MutatingFunctions, which RK's own runner never loads
+# (test_plate_direct_reads_nonallocating.jl).
+native_forms(spec, args...) =
+    Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt) === nothing ?
+        (prepare(spec),) : (prepare(spec), prepare_nonallocating(spec, args...))
 include("prepared_structure.jl")
 
 # A plate's cells read each batched array that has exactly the plate's axes
@@ -198,7 +205,7 @@ end
 @testset "a costly value per row beside a matrix" begin
     Y, logs = [sin(i * j) for i in 1:7, j in 1:30], cos.(1:7) ./ 3
     @test occursin("_cell_array_spread_source", string(code_expr(prepare(row_scale))))
-    for k in (prepare(row_scale), prepare_nonallocating(row_scale, Y, logs))
+    for k in native_forms(row_scale, Y, logs)
         ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, logs; active = (:Y, :logs))
         value, (dY, dl) = ad_value_and_gradient(ad, Y, logs)
         @test value ≈ sum(abs2.(Y) .* exp.(logs))
@@ -245,7 +252,7 @@ end
         @test group(cell) === nothing
     end
     alpha = [1.0, 2.0, 3.0]
-    for (spec, factor) in ((row_next, 1.0), (row_pair, 2.0)), k in (prepare(spec), prepare_nonallocating(spec, [1, 2], alpha))
+    for (spec, factor) in ((row_next, 1.0), (row_pair, 2.0)), k in native_forms(spec, [1, 2], alpha)
         @test k([1, 2], alpha) == factor * 5.0
         @test_throws BoundsError k([3, 3], alpha)
         @test_throws BoundsError k([1, 3], alpha)

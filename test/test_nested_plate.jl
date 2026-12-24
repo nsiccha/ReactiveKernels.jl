@@ -1,11 +1,12 @@
 using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 isdefined(@__MODULE__, :NestedPlates) || include("fixtures/nested_plates.jl")
 
-# The outermost plate has two copies of its loop, one that reads its arrays
-# directly and the general one. Neither copy repeats an inner plate.
-const PLATE_COPIES = 2
-# Behind a check of the inner plate's element type there is only the general one.
-plate_loops(name) = name === :object_observations ? 2PLATE_COPIES : 2
+# The innermost sum has two loops: one with the shared factor taken out, and the
+# loop as written for a total which that one cannot give. The plates around it
+# have one loop each.
+const SUM_LOOPS = 2
+# Behind a check of the inner plate's element type there is only the loop as written.
+plate_loops(name) = name === :object_observations ? 1 + SUM_LOOPS : 2
 
 @testset "Transparent native nested plate regions" begin
     N = NestedPlates
@@ -20,7 +21,7 @@ plate_loops(name) = name === :object_observations ? 2PLATE_COPIES : 2
     # invariant recipe, computed above the observation loop.
     @test length(plate_body(inner).recipes) == 2
     @test any(r -> occursin("log(scale)", string(r.source)), plate_body(inner).recipes)
-    @test N.head_count(code_expr(k), :for) == 2PLATE_COPIES
+    @test N.head_count(code_expr(k), :for) == 1 + SUM_LOOPS
     @test !occursin("similar", string(code_expr(k)))
 
     # The authored source is complete, and replays in a fresh module without
@@ -66,7 +67,7 @@ plate_loops(name) = name === :object_observations ? 2PLATE_COPIES : 2
         @test product([0.3, -0.7], [2.0, 4.0]) ≈ [1.8, -4.2]
         @test product([0.3, -0.7], Float64[]) == zeros(2)
         @test product(Float64[], [2.0, 4.0]) == Float64[]
-        @test N.head_count(code_expr(product), :for) == 2PLATE_COPIES
+        @test N.head_count(code_expr(product), :for) == 1 + SUM_LOOPS
     end
 
     deep = prepare(N.three_levels)
@@ -74,7 +75,7 @@ plate_loops(name) = name === :object_observations ? 2PLATE_COPIES : 2
     @test deep(Vector{Vector{Float64}}[], 2.0) == 0.0
     @test deep([[(), (1.0,)], [(2.0, 3.0), ()]], 2.0) == 12.0
     @test deep([Tuple{Vararg{Float64}}[(), ()]], 2.0) == 0.0
-    @test N.head_count(code_expr(deep), :for) == 3PLATE_COPIES
+    @test N.head_count(code_expr(deep), :for) == 2 + SUM_LOOPS
     @test ad_gradient(prepare_ad(deep, backend, [[[1.0]], [[2.0, 3.0]]], 2.0;
                                 active=:scale), [[[1.0]], [[2.0, 3.0]]], 2.0) == 6.0
 
@@ -82,7 +83,7 @@ plate_loops(name) = name === :object_observations ? 2PLATE_COPIES : 2
     for (rows, cols) in ((0, 3), (3, 0), (2, 3), (17, 11))
         X = reshape(sin.(1:rows*cols), rows, cols)
         @test rectangular(X, 0.7) ≈ 0.7*sum(X)
-        @test N.head_count(code_expr(rectangular), :for) == 2PLATE_COPIES
+        @test N.head_count(code_expr(rectangular), :for) == 1 + SUM_LOOPS
         @test ad_gradient(prepare_ad(rectangular, backend, X, 0.7; active=:scale),
                           X, 0.7) ≈ sum(X)
     end
@@ -111,7 +112,9 @@ end
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
     k = prepare(N.indexed_loss)
     ast = deepcopy(code_expr(k))
-    @test N.head_count(ast, :for) == 2PLATE_COPIES + 1 # nested projection, then the broadcast consumer
+    # The nested projection, then the consumer: one loop for arrays of the
+    # plate's own size and the general one.
+    @test N.head_count(ast, :for) == (1 + SUM_LOOPS) + 2
     for (n, m) in ((0, 3), (4, 0), (4, 3), (17, 9)), shift in (0.0, 0.3)
         matrix = reshape(sin.(1.0:n*m), n, m)
         rates = collect(range(0.2, 1.0; length=m))
@@ -225,7 +228,7 @@ end
     # Selected negative-scale arm preserves Julia's real log domain error.
     @test_throws DomainError guarded([[-0.2]], 0.1, 1.3)
     deep = prepare(N.deep_object_observations)
-    @test N.head_count(code_expr(deep), :for) == 3PLATE_COPIES
+    @test N.head_count(code_expr(deep), :for) == 2 + SUM_LOOPS
     @test deep([[[0.2], Float64[]], [[0.7]]], 0.1, 1.3) ≈
           normal(0.2, 0.1, 1.3) + normal(0.7, 0.1, 1.3)
     @test deep(Vector{Vector{Float64}}[], 0.1, 1.3) == 0.0
