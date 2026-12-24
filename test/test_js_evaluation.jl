@@ -170,12 +170,18 @@ function view_then_assign(v)
     x = 2 .* v
     sum(w) + 100 * sum(x)
 end
+# The function gets the entry read before its own store into the same vector.
+function entry_then_store(v)
+    w = copy(v)
+    map(e -> (w[1] = 10.0; w[2] = 20.0; e), w)
+end
 @kernel held_tuple(x::Float64) = begin y = tuple_then_assign(x) end
 @kernel held_entries(v::V) = begin y = tuple_then_store(v) end
 @kernel held_in_loop(v::V) = begin y = tuple_in_loop(v) end
 @kernel held_range(n::Int) = begin y = range_then_assign(n) end
 @kernel held_predicate(v::V, c::Float64) = begin y = predicate_then_assign(v, c) end
 @kernel held_view(v::V) = begin y = view_then_assign(v) end
+@kernel held_entry(v::V) = begin y = entry_then_store(v) end
 const HELD = [
     (:held_tuple, held_tuple, [(1.0,)]),
     (:held_entries, held_entries, [([1.0, 2.0],)]),
@@ -183,6 +189,7 @@ const HELD = [
     (:held_range, held_range, [(4,)]),
     (:held_predicate, held_predicate, [([1.0, 5.0, 12.0], 4.0)]),
     (:held_view, held_view, [([1.0, 2.0, 3.0],)]),
+    (:held_entry, held_entry, [([1.0, 2.0],)]),
 ]
 
 function julia_error(f, args)

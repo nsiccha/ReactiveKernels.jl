@@ -2117,6 +2117,27 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = false
     (name, RT)
 end
 
+# Whether code calls nothing but `Math` and reads no array: it raises no error,
+# and a store into an array does not change its value.
+_js_isarithmetic(code::AbstractString) = !occursin(r"[\w$.\])]\(|\[|throw ", replace(code, r"\bMath\.\w+\(" => "("))
+
+# Whether a function's code reads slot `n` at most once, never assigns it and
+# does not read it in a loop: code written at that read then runs at most once.
+function _js_reads_once(ci::Core.CodeInfo, n::Int)
+    reads(x) = x isa Core.SlotNumber || _js_typedslot(x) ? Int(x.id == n) :
+        x isa Core.Argument ? Int(x.n == n) :
+        x isa Expr ? sum(reads, x.args; init = 0) :
+        x isa Core.GotoIfNot ? reads(x.cond) :
+        x isa Core.ReturnNode && isdefined(x, :val) ? reads(x.val) : 0
+    at = findall(st -> reads(st) > 0, ci.code)
+    isempty(at) && return true
+    length(at) == 1 && reads(ci.code[only(at)]) == 1 || return false
+    i = only(at)
+    st = ci.code[i]
+    st isa Expr && st.head === :(=) && st.args[1] == Core.SlotNumber(n) && return false
+    !any(s -> (s isa Core.GotoNode && s.label <= i) || (s isa Core.GotoIfNot && s.dest <= i), ci.code[i:end])
+end
+
 # Inline a callable's typed code into the current function, assigning its
 # result to a fresh local `hint`.
 function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
@@ -2126,7 +2147,9 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     nargs = Int(m.nargs)
     ir = _js_ir(fn, ci, nargs, sparams)
     # Its body may read an argument in a loop or a branch, more than once or not at all.
-    args = Any[_js_settle!(ir, a, k < nargs ? ci.slotnames[k+1] : ci.slotnames[nargs]) for (k, a) in enumerate(args)]
+    # Arithmetic on numbers that it reads once stays code, written at that read.
+    args = Any[a isa _JsVal && _js_isarithmetic(a.code) && _js_reads_once(ci, min(k + 1, nargs)) ? a :
+               _js_settle!(ir, a, ci.slotnames[min(k + 1, nargs)]) for (k, a) in enumerate(args)]
     ir.slots[1] = f isa _JsStruct ? _js_settle!(ir, f, "f") : _js_static(f)
     nfixed = m.isva ? nargs - 2 : nargs - 1
     for k in 1:nfixed
