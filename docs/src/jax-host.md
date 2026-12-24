@@ -1,19 +1,6 @@
 # JAX host preparation
 
-[JAX source](jax.md)'s `prepare_data` runs data-only Julia once per dataset.
-
-## Parts of a statement
-
-A statement that reads data alone runs in `prepare_data`. Since 0.2.302, so does the
-data-only part of a statement that also reads a parameter: of
-`sum(y .* eta .- exp.(eta) .- loggamma.(y .+ 1))`, `loggamma.(y .+ 1)` becomes the
-prepared input `total_data1`. The same holds in the cells of a top-level plate over data.
-The part must give floating-point numbers. These stay in the functions:
-
-- arithmetic, `y .+ 1` or `X' * X`: give a costly matrix product a name of its own,
-  `XtX = X' * X`, and it runs in `prepare_data`
-- a part of a lazy branch, such as the arms of `x > 0 ? a * log(x) : b`
-- whole numbers, which the functions may need as sizes
+[JAX source](jax.md)'s `prepare_data` runs [data-only Julia](jax-prepared-parts.md) once per dataset.
 
 ## Data-only functions
 

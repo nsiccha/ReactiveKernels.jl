@@ -49,6 +49,7 @@ const SITE_PAGES = [
         "Loops with independent steps in JAX" => "jax-independent-loops.md",
         "JAX matrices of varying size" => "jax-matrices.md",
         "JAX host preparation" => "jax-host.md",
+        "Data-only parts of a statement in JAX" => "jax-prepared-parts.md",
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",
         "Positions and truth values along a dimension" => "reductions-along-a-dimension.md",
