@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.295
+
+- `flatppl_source` translates one small vector per row, such as the mixture weights
+  `vcat.(1 .- w, w)` or `vcat(1 - p, p)` within a plate. A helper of your own that
+  returns a vector can be called with a dot as well, and so can a function of
+  such rows, as in `sum.(rows)`.
+- It also translates `copy(x)`, `Vector(x)` and `Array(x)` of an array. The values
+  are those of `x`, and a helper that receives the copy is selected by its Julia
+  type, for example `Vector` for the copy of a view.
+
 ## 0.2.294
 
 - Requires RuntimeGeneratedFunctions 0.5.27; before, any 0.5 version was accepted.
