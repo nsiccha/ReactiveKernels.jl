@@ -236,6 +236,36 @@ function _cpp_derivative_rule_call(ctx, rule, args)
     _CppValue(_cpp_wrap(ctx, child.lines, T; owned = false), T)
 end
 
+# Lines of the primal function that read each input its cut leaves unread, one
+# that only the reverse needs. An array counts as unread even where the cut names
+# it, since a step may read no more of it than its size. LLVM passes an arbitrary value (`poison`) for an
+# argument the callee does not read, and drops stores to memory it does not read
+# (dead argument and dead store elimination, before Enzyme runs), and Enzyme
+# hands the reverse the call's own arguments. A volatile object keeps each read.
+function _cpp_rule_unread_inputs((signature, steps, result), types, inputs, element)
+    read = Set{Any}((result,))
+    for (outputs, operation, operands) in steps
+        # A check of a declared type names its input and leaves no code.
+        outputs === nothing || operation === :local || union!(read, operands)
+    end
+    lines = String[]
+    for (name, S, x) in _zip(signature, types, inputs)
+        kind, t = _cpp_rule_kind(S), element(S)
+        name in read && kind in (:integer, :float) && continue
+        if kind === :integer
+            push!(lines, "{ volatile $t rk_read = $x; (void)rk_read; }")
+        elseif kind === :float
+            push!(lines, "{ volatile $t rk_read = *$x; (void)rk_read; }")
+        else
+            sizes = kind === :matrix ? ["$(x)_rows", "$(x)_cols"] : ["$(x)_size"]
+            _each(n -> push!(lines, "{ volatile int64_t rk_read = $n; (void)rk_read; }"), sizes)
+            push!(lines, "if ($(join(sizes, " > 0 && ")) > 0) { " *
+                         "volatile unsigned char rk_read = *reinterpret_cast<const unsigned char*>($(x)_data); (void)rk_read; }")
+        end
+    end
+    lines
+end
+
 # The three functions and the registration of one rule at one set of argument
 # types (two primal functions, each registered, for a vector result). Returns
 # the primal function's name and the result type.
@@ -245,6 +275,8 @@ function _cpp_rule_functions!(ctx, rule, types)
     N = length(Inputs)
     portable = _cpp_is_portable(ctx)
     D = _cpp_rule_mask(rule, types)
+    # A gradient entry then returns a failure of this rule's own passes.
+    portable && D != 0 && push!(ctx.features, :rule_reverse)
     fname = portable ? "rk_helper" : _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_rule_, Name))
     inputs = [_cpp_name!(ctx, Symbol(:rule_in, i)) for i in 1:N]
     out = _cpp_name!(ctx, :rule_out)
@@ -304,6 +336,10 @@ function _cpp_rule_functions!(ctx, rule, types)
          context, primal_params, dual_params)
     # Primal: the rule's primal cut.
     primal = bound(Primal[1])
+    append!(primal.lines, _cpp_rule_unread_inputs(Primal, types, inputs, element))
+    # The same for the context, which a rule of plain operations never reads.
+    portable && D != 0 &&
+        push!(primal.lines, "{ volatile int rk_read = rk_context.error; (void)rk_read; }")
     _cpp_cut_steps!(primal, Primal[2], getfield(rule, :primal_ops))
     Primal[3] isa Symbol || _cpp_error(ctx, "derivative_rule `", Name,
         "` returns a tuple; C++ rule adapters take one scalar or vector result")
@@ -326,6 +362,7 @@ function _cpp_rule_functions!(ctx, rule, types)
         # Augmented forward: the staged primal cut, the result, and a tape holding
         # every residual the reverse cut reads.
         augment = bound(stage_spec[1])
+        portable && pushfirst!(augment.lines, _cpp_rule_forward_errors(augment))
         _cpp_rule_data_only_guards!(augment, a)
         _cpp_cut_steps!(augment, stage_spec[2], stage_ops)
         value = _cpp_operand(augment, augment.locals[first(names)])
@@ -418,7 +455,7 @@ function _cpp_rule_functions!(ctx, rule, types)
         append!(lines, "  " .* back.lines)
         push!(lines, "}();")
         tape_kind === :heap && push!(lines, _cpp_rule_give(portable, tape, "rk_caller_context.ws"))
-        portable && push!(lines, "if (rk_caller_context.error == 0) rk_caller_context.error = rk_context.error;",
+        portable && push!(lines, "rk_cpp::rule_failed(rk_caller_context, rk_context.error);",
                           "rk_cpp::release(rk_context);")
         append!(reverse.lines, lines)
         rparams = [context === nothing ? String[] :
@@ -465,6 +502,10 @@ _cpp_rule_take(portable, ws, bytes) =
     portable ? "rk_cpp::workspace_take($ws, $bytes)" : "std::malloc($bytes)"
 _cpp_rule_give(portable, block, ws) =
     portable ? "rk_cpp::workspace_give($block, $ws);" : "std::free($block);"
+
+# The first line of a portable augmented forward: its error reaches the entry.
+_cpp_rule_forward_errors(augment) =
+    "rk_cpp::rule_forward $(_cpp_name!(augment, :rule_errors)){rk_context};"
 
 # A data-only input has no derivative in the graph: as the Enzyme.jl adapter
 # rejects an active annotation on it, refuse a distinct shadow (the call's
@@ -679,6 +720,7 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
         push!(choices, "($(pointer)_shadow != $pointer ? $bit : 0)")
     end
     select = _cpp_subcontext(ctx)
+    portable && push!(select.lines, _cpp_rule_forward_errors(select))
     _cpp_rule_data_only_guards!(select, a)
     push!(select.lines, "const int64_t rk_activity = " * join(choices, " | ") * ";",
           "switch (rk_activity) {")
@@ -790,7 +832,7 @@ function _cpp_rule_vector_cut!(ctx, rule, a, bound, T, handle, len, stage_lines,
     push!(lines, "[&]() {")
     append!(lines, "  " .* back.lines)
     push!(lines, "}();", _cpp_rule_give(portable, tape, "rk_caller_context.ws"))
-    portable && push!(lines, "if (rk_caller_context.error == 0) rk_caller_context.error = rk_context.error;",
+    portable && push!(lines, "rk_cpp::rule_failed(rk_caller_context, rk_context.error);",
                       "rk_cpp::release(rk_context);")
     append!(reverse.lines, lines)
     rparams = [context === nothing ? String[] :

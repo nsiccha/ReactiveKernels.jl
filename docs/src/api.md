@@ -5,10 +5,18 @@ Exported interfaces are grouped by kind. The entries below come from the revisio
 ## Types
 
 ```@autodocs
-Modules = [ReactiveKernels]
+Modules = [ReactiveKernels, ReactiveKernelsJS]
 Order = [:type]
 Public = true
 Private = false
+```
+
+The error and result types of `ReactiveKernelsJS`:
+
+```@docs
+ReactiveKernels.JSEmissionError
+ReactiveKernels.JSRunError
+ReactiveKernels.JSOutcome
 ```
 
 ## Functions
@@ -16,7 +24,7 @@ Private = false
 For a Julia kernel that fills a caller's array, see the [alternating-buffer example](nonallocating.md#Caller-owned-outputs).
 
 ```@autodocs
-Modules = [ReactiveKernels]
+Modules = [ReactiveKernels, ReactiveKernelsJS]
 Order = [:function]
 Public = true
 Private = false
@@ -25,7 +33,7 @@ Private = false
 ## Macros
 
 ```@autodocs
-Modules = [ReactiveKernels]
+Modules = [ReactiveKernels, ReactiveKernelsJS]
 Order = [:macro]
 Public = true
 Private = false
@@ -34,7 +42,7 @@ Private = false
 ## Constants and modules
 
 ```@autodocs
-Modules = [ReactiveKernels]
+Modules = [ReactiveKernels, ReactiveKernelsJS]
 Order = [:constant, :module]
 Public = true
 Private = false

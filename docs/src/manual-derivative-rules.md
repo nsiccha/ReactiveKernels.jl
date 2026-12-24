@@ -52,7 +52,7 @@ reverse = reverse_cut(scaled, Val(1), 2.0, geometry, 1.0)
 (; forward, reverse)
 ```
 
-The reverse mask uses original input positions. A bit for a data-only input is invalid. Data remains available to the primal and any derivative that reads it, but has no authored derivative port.
+The reverse mask uses original input positions. A bit for a data-only input is invalid. Data remains available to the primal and any derivative that reads it, but has no authored derivative port. A C++ gradient entry returns status 1 where Enzyme does not see that the array passed as data is constant, which can happen for one the program computes itself (`ones(length(q))`); pass it to the program as an input. A rule with a scalar result computes every cotangent it has, so the entry also returns the error of one that the gradient does not need.
 
 Under Enzyme reverse mode, the adapter keeps what the reverse branch reads between the two passes. It reads an input in place when Enzyme proves that nothing writes it before the reverse pass and the result cannot expose it: the result is a plain-bits value such as a number, or an array of numbers whose memory does not overlap the input's. Otherwise it copies the input once per call. Enzyme proves this for an array passed directly, unless the caller writes, after the call, to memory Enzyme cannot show is apart from it, such as an output array it also received. For arrays held inside a value such as a struct, tuple or view, Enzyme dogfood with the `overwritten_reachable_data` repair is required (`Enzyme.has_dogfood_repair(:overwritten_reachable_data)`). Without that repair, such arrays are copied on every reverse call, so the cost grows with their length.
 

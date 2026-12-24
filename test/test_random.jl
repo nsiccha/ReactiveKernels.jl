@@ -6,6 +6,7 @@ module RandomDrawTests
 # runtimes), in `jax_source`, and in `js_source`.
 
 using ReactiveKernels, Test, Libdl, SpecialFunctions, Statistics
+import ReactiveKernelsJS
 using ReactiveKernels: cpp_source, cpp_header, JAXEmissionError, JSEmissionError, js_source, js_run
 include(joinpath(@__DIR__, "jax_python.jl"))
 
@@ -301,7 +302,8 @@ end
         portable = runtime === :portable
         sources = [cpp_source(index_draw; want = :index, name = :draw_index, runtime),
                    cpp_source(index_draws; want = :indices, name = :draw_indices, runtime)]
-        @test occursin("for (const int64_t rk_i : rk_sequence)", sources[2])
+        # One loop over the positions, however many there are, with one draw in it.
+        @test occursin("for (int64_t rk_comprehension_position = 1; rk_comprehension_position <= rk_comprehension_length; ", sources[2])
         @test occursin("while (", sources[2])
         @test count("rk_cpp::random_index_candidate(", sources[2]) == 1
         compile_cpp(sources, portable ? ["-fno-exceptions"] : String[]) do handle
@@ -607,7 +609,7 @@ js_arg(x::Int64) = -(Int64(1) << 53) <= x <= (Int64(1) << 53) ? x : BigInt(x)
     @test_throws JSEmissionError js_source(random_js_bad_type; have = (:x,), want = :u)
     @test_throws JSEmissionError js_source(random_js_bad_scan; have = (:seed, :n), want = :out)
 
-    if ReactiveKernels._js_default_node() === nothing
+    if ReactiveKernelsJS.default_node() === nothing
         @test_skip "no node on the PATH"
     else
         scalar = js_source(index_draw; want = :index, name = :draw_index)

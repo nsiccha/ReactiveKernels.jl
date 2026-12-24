@@ -1,6 +1,7 @@
 module PlateInvariantHoistingTests
 
 using ReactiveKernels, Test, Libdl, Enzyme, DifferentiationInterface, MutatingFunctions
+import ReactiveKernelsJS
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
 
@@ -1166,7 +1167,7 @@ end
             @test occursin("if (n", src)
         end
     end
-    node = ReactiveKernels._js_default_node()
+    node = ReactiveKernelsJS.default_node()
     if node === nothing
         @test_skip "node is needed to execute JavaScript hoisting checks"
     else

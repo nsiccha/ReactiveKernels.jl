@@ -383,13 +383,14 @@ end
 
 # Run the statements emitted since `mark` (a cell's check) only when the
 # prepared verdict `proof()` leaves it unproven; keep them as they are when
-# it has none.
+# it has none. Returns whether it has one.
 function _jax_unless_cell_verdict!(ctx, mark::Int, proof)
-    _jax_shadows_apply(ctx) && haskey(ctx.mod.helper_names, (:host_shadows,)) || return nothing
-    length(ctx.scope.lines) > mark || return nothing
+    _jax_shadows_apply(ctx) && haskey(ctx.mod.helper_names, (:host_shadows,)) || return false
+    length(ctx.scope.lines) > mark || return false
     p = proof()
-    p === nothing || _jax_unless_proven!(ctx, mark, p, nothing)
-    nothing
+    p === nothing && return false
+    _jax_unless_proven!(ctx, mark, p, nothing)
+    true
 end
 
 # A selected row's index check (`_jax_gather_result`): the indices `i` (one-

@@ -1,6 +1,7 @@
 module TestEmission
 
 using ReactiveKernels, Test
+import ReactiveKernelsJS
 using ReactiveKernels.Emission
 const RK = ReactiveKernels
 
