@@ -83,6 +83,27 @@ const SLOPE = External(:slope; inputs = (V,), outputs = (Float64, V))
     end
 end
 
+# A plate whose cells make arrays, in storage that the next cell takes again.
+@kernel celled(q::Vector{Float64}) = begin
+    parts = plate(eachindex(q)) do s
+        v = q .* q[s]
+        w = exp.(v)
+        part::Float64 = sum(w) * v[s]
+    end
+    density = sum(parts)
+end
+@testset "the gradient of a plate whose cells make arrays" begin
+    f = prepare(celled)
+    p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), SLOPE, :q)])
+    m, q = prepare_nonallocating(p; externals = (; slope = DeviceGradient(f))), [0.3, -0.2, 0.5]
+    total(q) = sum(sum(exp.(q .* q[s])) * q[s]^2 for s in eachindex(q))
+    differences = [(total(q .+ 1e-6 .* (1:3 .== k)) - total(q .- 1e-6 .* (1:3 .== k))) / 2e-6 for k in 1:3]
+    for _ in 1:2
+        value, g = m(q)
+        @test value ≈ total(q) && isapprox(g, differences; rtol = 1e-7)
+    end
+end
+
 # Sorting and products of matrices, whose entries Enzyme saves in memory of its own.
 ordered(q) = median(q) * q[1] + quantile(q, 0.3)^2 + sum(sort(q) .* (1:length(q)))
 multiplied(q) = (m = reshape(q, 2, 2); sum(abs2, LowerTriangular(m) * m) + sum(sin.(m' * m)))

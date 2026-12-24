@@ -69,6 +69,7 @@ end
 end
 @inline function Base.accumulate!(op, out::DeviceArray, a::AbstractArray; dims = nothing, init = nothing)
     size(out) == size(a) || (fail!(out.arena, WRONG_SHAPE); return out)
+    dims === nothing || dims >= 1 || (fail!(out.arena, OUT_OF_RANGE); return out)
     side, n, blocks = dims === nothing ? (1, length(a), 1) : _lanes(size(a), dims)
     for block in 1:blocks, k in 1:n, i in 1:side
         at = i + side * (k - 1 + n * (block - 1))
@@ -80,6 +81,7 @@ end
 # an entry far down is not off by the rounding of every sum before it.
 @inline function Base.cumsum!(out::DeviceArray{R}, v::AbstractVector; dims::Integer = 1) where {R}
     size(out) == size(v) || (fail!(out.arena, WRONG_SHAPE); return out)
+    dims >= 1 || (fail!(out.arena, OUT_OF_RANGE); return out)
     dims == 1 || return copyto!(out, v)
     before = part = _neutral(Base.add_sum, R)
     for i in 1:length(out)

@@ -244,16 +244,26 @@ end
     value.before >= l.entries.before ? value : copy(value)
 @inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::AbstractVector) where {T} =
     store_all!(allocate(l.arena, T, size(value)), value)
-# What a cell took is given back, except for `values`: its vector, and what later cells read.
-@inline cell_mark(arena, cells) = nothing
-@inline cell_mark(arena, cells::ArrayList) = mark(arena)
-@inline cell_kept(arena, cells, top, values) = values
-@inline cell_kept(arena, cells::ArrayList, top, values) = _compact(arena, top, values, _move_each!)
+# The vector that stands at a place of such a list, and the same at its new place, for
+# `after_cell`. Anything else that a plate fills has none.
+@inline _vector_at(cells, at) = nothing
+@inline function _vector_at(l::ArrayList{<:Any,<:ArenaArray{T}}, at) where {T}
+    before = _read(l.ends, length(l) + at[1])
+    ArenaArray{T}(l.arena, before, (_read(l.ends, at[1]) - before,))
+end
+@inline _put_vector!(cells, at, ::Nothing) = nothing
+@inline function _put_vector!(l::ArrayList, at, v::ArenaArray)
+    _write!(l.ends, v.before + length(v), at[1])
+    _write!(l.ends, v.before, length(l) + at[1])
+    nothing
+end
 
 # Where the vectors follow each other they are the list. Something that later cells read
 # can stand between them: then they are copied.
 @inline function packed(l::ArrayList{<:Any,<:ArenaArray{T}}) where {T}
     arena, n = l.arena, length(l)
+    # Without storage for a cell, its places are not written.
+    status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), l.ends, 0, 0)
     from, total, together = n == 0 ? 0 : _read(l.ends, n + 1), 0, true
     for k in 1:n
         first_entry = _read(l.ends, n + k)

@@ -394,11 +394,11 @@ device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
 # The callees whose results a step written with `in_place = true` may change. A kernel's
 # join of a list can be the list's own entries, so such a step gets a copy.
 function _written_results(p::Procedure)
-    names, calls = Set{Symbol}(), Tuple{Call,Bool}[]
+    names, calls = Set{Symbol}(), Tuple{Call,Set{Symbol}}[]
     collect_steps(steps) = for (k, s) in enumerate(steps)
         s isa ReplaceSlice && s.in_place && push!(names, s.destination)
         # `update_in_place` has put the copies that are needed right behind a call.
-        s isa Call && push!(calls, (s, k < length(steps) && steps[k+1] isa Copy && steps[k+1].source in s.outputs))
+        s isa Call && push!(calls, (s, Set{Symbol}(c.source for c in Iterators.takewhile(c -> c isa Copy && c.destination === c.source, steps[k+1:end]))))
         foreach(collect_steps, Procedures.blocks(s))
     end
     collect_steps(p.body)
@@ -408,7 +408,7 @@ function _written_results(p::Procedure)
         grown = length(names)
         foreach(s -> _add_sources!(names, s), p.body)
     end
-    Set{Callee}(s.callee for (s, copied) in calls if !copied && any(in(names), s.outputs))
+    Set{Callee}(s.callee for (s, copied) in calls if any(n -> n in names && !(n in copied), s.outputs))
 end
 function _add_sources!(names, s)
     s isa Assign && foreach((d, n) -> d in names && push!(names, n), s.destinations, s.sources)

@@ -110,4 +110,4 @@ end
 wgsl_refusals(labelled, [0.3, 0.1])
 ```
 
-It runs the kernel in Julia and tries each step with the values that it gets there. So a step is tried also when one before it is refused, as `total` is here. A `plate` or a `scan` is one step, and its message names the first thing in it that a shader cannot do.
+It runs the kernel in Julia and tries each step with the values that it gets there. So a step is tried also when one before it is refused, as `total` is here. A step that reads a view is tried together with the step that makes it. A `plate` or a `scan` is one step, and its message names the first thing in it that a shader cannot do.

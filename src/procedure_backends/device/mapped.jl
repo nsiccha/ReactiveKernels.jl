@@ -50,10 +50,16 @@ end
     s == NO_SLICE ? first : s == SLICE_COUNTS ? first + 1 : s == RESULT_SIZES ? first + 2 : plain ? s : first + 3
 end
 
+# The type of the entries of `iter`. Base makes that of a `zip` in a call with as many
+# arguments as the `zip` has parts, which stays a call.
+@inline _entries_type(iter) = eltype(iter)
+@inline _entries_type(e::Iterators.Enumerate) = Tuple{Int,_entries_type(e.itr)}
+@inline @generated _entries_type(z::Iterators.Zip{Is}) where {Is<:Tuple} =
+    Expr(:curly, GlobalRef(Core, :Tuple), (:(_entries_type(getfield(z.is, $k))) for k in 1:fieldcount(Is))...)
 # A comprehension over values of known number, `[f(x) for x in xs]`, in the arena.
 # What one entry takes is given back before the next. Others are Julia's own: those
 # whose number only a run tells, and those of entries that the arena has no room for.
-@inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, eltype(g.iter)), g)
+@inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, _entries_type(g.iter)), g)
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
     entry = _vectors_of(arena, T)
     entry !== nothing && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} &&
@@ -74,7 +80,7 @@ end
 # an entry takes is given back in the same way, except for the first, which says the size.
 @inline stacked(::Arena, f::F, g) where {F} = f(g)
 @inline function stacked(arena::Arena, f::typeof(stack), g::Base.Generator)
-    T = Base.promote_op(g.f, eltype(g.iter))
+    T = Base.promote_op(g.f, _entries_type(g.iter))
     _stacks(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} || return f(g)
     n = length(g.iter)
     n >= 1 || fail!(arena, EMPTY)

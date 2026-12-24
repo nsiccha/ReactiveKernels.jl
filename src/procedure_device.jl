@@ -20,8 +20,11 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     # Whether a result can be the entries of a list (`_joined_last`).
     lends::Bool
 end
-_DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, map(_arena_callable, k.callables, k.lowered_recipes),
-    _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes))
+function _DeviceKernel(k::PreparedKernel)
+    callables = map(_arena_callable, k.callables, k.lowered_recipes)
+    lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
+    _DeviceKernel(_arena_code(k, callables), k.constants, callables, lends)
+end
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
 
@@ -194,10 +197,10 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
-function _arena_code(k::PreparedKernel)
+function _arena_code(k::PreparedKernel, callables)
     ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
     ast = _statements_joined(ast)
-    code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,DataType}(), ast))
+    code = _cells_give_back(_with_arena_locals(ast, _array_locals!(Dict{Symbol,DataType}(), ast)), callables)
     compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
 end
 # `reduce(vcat, list)` as the last thing an expression of the kernel does: its value
@@ -221,10 +224,6 @@ function _array_locals!(found, ex)
 end
 function _with_arena_locals(ex, types, mod = nothing)
     ex isa Expr && ex.head !== :quote || return ex
-    if ex.head === :for
-        loop = _cells_given_back(ex, types, a -> _with_arena_locals(a, types, mod))
-        loop === nothing || return loop
-    end
     ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types, mod) for d in ex.args)...)
     (_sized_comprehension(ex) || _sized_stack(ex)) &&
         return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : :collected), _ARENA, (_with_arena_locals(a, types, mod) for a in _plain_clauses(ex).args)...)
@@ -241,6 +240,8 @@ function _with_arena_locals(ex, types, mod = nothing)
     _unchecked_store(ex) &&
         return Expr(:block, map(a -> Meta.isexpr(a, :(=)) ? Expr(:call, GlobalRef(ProceduresDevice, :write_in!), a.args[1].args[1],
             _with_arena_locals(a.args[2], types, mod), _with_arena_locals(a.args[1].args[2], types, mod)) : a, ex.args)...)
+    ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_plate_broadcast_shape) &&
+        return Expr(:call, GlobalRef(@__MODULE__, :_shape_in_arena), _ARENA, ex.args[2:end]...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
         target, value = ex.args[1], _with_arena_locals(ex.args[2], types, mod)
@@ -249,6 +250,26 @@ function _with_arena_locals(ex, types, mod = nothing)
         isempty(names) || return Expr(:block, Expr(:(=), target, value), (Expr(:(=), n, converted(n, n)) for n in names)...)
     end
     Expr(ex.head, Any[_with_arena_locals(a, types, mod) for a in ex.args]...)
+end
+# The common axes of the arrays of a plate. For more than two, `_plate_broadcast_shape`
+# stays a call, which a shader cannot make. This works them out without a branch, so that
+# many arrays do not make the code long, and arrays that do not fit fail the item.
+@inline _shape_in_arena(arena, shapes::Tuple) = _plate_broadcast_shape(shapes)
+@inline @generated function _shape_in_arena(arena, shapes::Tuple{S,S2,S3,Vararg{Any}}) where {S<:Tuple,S2<:Tuple,S3<:Tuple}
+    axes = fieldtypes(shapes)
+    all(s -> s <: Tuple{Vararg{Base.OneTo{Int}}}, axes) || return :(_plate_broadcast_shape(shapes))
+    code = Any[:(fits = true)]
+    lengths = map(1:maximum(fieldcount, axes)) do d
+        n = Symbol(:n, d)
+        push!(code, :($n = 1))
+        for (k, s) in enumerate(axes)
+            fieldcount(s) >= d || continue
+            push!(code, :(m = length(getfield(getfield(shapes, $k), $d))), :(fits &= (m == $n) | (m == 1) | ($n == 1)), :($n = ifelse($n == 1, m, $n)))
+        end
+        n
+    end
+    Expr(:block, code..., :(fits || ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)),
+        Expr(:tuple, (:(Base.OneTo(ifelse(fits, $n, 0))) for n in lengths)...))
 end
 # `@inbounds y[i] = value`, as a plate's or a scan's loop fills its array.
 _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbounds) && a.args[1] === true, ex.args) &&

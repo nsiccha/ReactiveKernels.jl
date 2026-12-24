@@ -354,17 +354,17 @@ end
 @inline _position(dims::Tuple, index) = (first(dims) == 1 ? 1 : first(index)) +
     first(dims) * (_position(Base.tail(dims), Base.tail(index)) - 1)
 
-# Every array in a value, at any depth of tuples, views and other plain
-# structures, and the value with each array at its new place.
+# Every array in a value, at any depth of tuples, views and other plain structures.
 function _arrays(@nospecialize(T), code)
     T <: ArenaArray && return Any[(T, code)]
-    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray}) || return Any[]
-    parts = T <: Array ? (eltype(T),) : fieldtypes(T)
-    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(parts)); init = Any[])
+    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray,Type}) || return Any[]
+    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(_held_types(T))); init = Any[])
     ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
         " holds an array that the device form moves; hold it in a tuple or another immutable value"))
     found
 end
+# The types of what a value of type `T` holds: of an array on Julia's heap, its entries.
+_held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory ? (eltype(T),) : fieldtypes(T)
 
 @inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
 @inline _evaluate!(out::StoredArray, bc) = _evaluate_each!(out, bc)
@@ -566,6 +566,7 @@ end
 
 @inline mark(a::Arena) = map(b -> used(a, eltype(b)), a.buffers)
 
+# A value of type `T` with each array (`_arrays`) at its new place.
 function _placed(@nospecialize(T), code, place)
     T <: ArenaArray && return :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims))
     isempty(_arrays(T, code)) && return code
@@ -641,3 +642,54 @@ end
 # An array without entries at no place, for a name that is written before it is read.
 @inline no_entries(arena::Arena, ::Type{T}, rank::Val{N}) where {T,N} = _in_fields(T) ? _no_fields(arena, T, rank) :
     ArenaArray{T}(arena, -1, ntuple(_ -> 0, rank))
+
+# Whether an array of type `A` has no array of an arena in it.
+_keeps_no_array(@nospecialize(A)) = A <: StoredArray || A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
+# Whether a value of type `T` may hold an array that its type does not show, as a
+# `Vector{Any}` can. `above` are the types it stands in: of one that holds itself, only the
+# value says how many arrays there are.
+function _may_hide(@nospecialize(T), above = ())
+    T <: Union{ArenaArray,Arena,SharedArray,Type,Number,AbstractString,Symbol,Nothing} && return false
+    T isa Union && return any(U -> _may_hide(U, above) || !isempty(_arrays(U, :x)), Base.uniontypes(T))
+    isconcretetype(T) && !(T in above) || return true
+    isstructtype(T) && any(F -> _may_hide(F, (above..., T)), _held_types(T))
+end
+# Whether `compact` can move all that a value of type `T` holds.
+_moves(@nospecialize(T)) = try
+    !_may_hide(T) && (_arrays(T, :x); true)
+catch e
+    e isa ProcedureError || rethrow()
+    false
+end
+
+"""
+    after_cell(arena, mark, takes, filled, at, values, left) -> (mark, left)
+
+The end of a plate's cell: `compact(arena, mark, left)`, where `left` are the values that
+a later cell may read. `values` are all that the cell has names for, `takes` says that it
+took storage beside these, and `filled` are the arrays that got its results at the places
+`at`. A cell without arrays does nothing. One whose arrays may still be reached in another
+way, through an array on Julia's heap, gives nothing back.
+
+A list among `filled` keeps the vector that the cell gave it, right after the one before.
+The mark for the next cell then stands after that vector.
+"""
+@inline function after_cell(arena::Arena, marks::Tuple, takes::Val, filled::Tuple, at::Tuple, values::Tuple, left::Tuple)
+    _gives_back(takes, filled, values, left) || return marks, left
+    fills_a_list(filled...) || return marks, _compact(arena, marks, left, _move_each!)
+    status(arena) == 0 || return marks, left
+    vectors, left = _compact(arena, marks, (map(_vector_at, filled, at), left), _move_each!)
+    map(_put_vector!, filled, at, vectors)
+    _marks_after(arena, marks, vectors...), left
+end
+@generated _gives_back(::Val{takes}, filled::Tuple, values::Tuple, left::Tuple) where {takes} =
+    all(A -> A <: ArrayList || _keeps_no_array(A), fieldtypes(filled)) && _moves(left) &&
+        (takes || any(A -> A <: ArrayList, fieldtypes(filled)) || any(T -> !_moves(T) || !isempty(_arrays(T, :x)), fieldtypes(values)))
+@inline fills_a_list() = false
+@inline fills_a_list(x, others...) = x isa ArrayList || fills_a_list(others...)
+@inline _marks_after(arena, marks) = marks
+@inline _marks_after(arena, marks, ::Nothing, others...) = _marks_after(arena, marks, others...)
+@inline function _marks_after(arena, marks, v::ArenaArray{T}, others...) where {T}
+    mine = _place(T, arena.buffers)
+    _marks_after(arena, ntuple(k -> k == mine ? max(marks[k], v.before + length(v)) : marks[k], Val(length(marks))), others...)
+end
