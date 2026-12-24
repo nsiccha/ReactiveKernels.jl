@@ -1287,20 +1287,20 @@ function _cpp_alone_stores(body, params)
             nested |= !(head in (:for, :while))
         end
         if head === :block
-            foreach(((i, x),) -> statement(x, loops, nested, used && i == lastindex(ex.args)), enumerate(ex.args))
+            _each(((i, x),) -> statement(x, loops, nested, used && i == lastindex(ex.args)), enumerate(ex.args))
         elseif head in (:for, :while)
             visit(ex.args[1], loops, nested)
             visit(ex.args[2], loops, nested, false)
         elseif head in (:if, :elseif)
             visit(ex.args[1], loops, nested)
-            foreach(x -> visit(x, loops, nested, used), @view ex.args[2:end])
+            _each(x -> visit(x, loops, nested, used), @view ex.args[2:end])
         elseif head === :let
             header = ex.args[1]
-            Meta.isexpr(header, :block) ? foreach(x -> statement(x, loops, nested, false), header.args) :
+            Meta.isexpr(header, :block) ? _each(x -> statement(x, loops, nested, false), header.args) :
                 statement(header, loops, nested, false)
-            foreach(x -> visit(x, loops, nested, used), @view ex.args[2:end])
+            _each(x -> visit(x, loops, nested, used), @view ex.args[2:end])
         elseif head === :kw
-            foreach(x -> visit(x, loops, nested), @view ex.args[2:end])
+            _each(x -> visit(x, loops, nested), @view ex.args[2:end])
         elseif head === :tuple
             for x in ex.args
                 Meta.isexpr(x, :(=)) && x.args[1] isa Symbol ? visit(x.args[2], loops, nested) :
@@ -1308,16 +1308,16 @@ function _cpp_alone_stores(body, params)
             end
         elseif _cpp_dotted_assignment_head(head) && Meta.isexpr(ex.args[1], :ref) && ex.args[1].args[1] isa Symbol
             # Its value is a view of the array.
-            foreach(x -> visit(x, loops, nested), ex.args)
+            _each(x -> visit(x, loops, nested), ex.args)
             used && note!(ex.args[1].args[1], :share, loops)
         elseif head === :ref && length(ex.args) >= 2 && ex.args[1] isa Symbol
             note!(ex.args[1], :keep, loops)
-            foreach(x -> visit(x, loops, nested), @view ex.args[2:end])
+            _each(x -> visit(x, loops, nested), @view ex.args[2:end])
         elseif head === :call && length(ex.args) == 2 && ex.args[2] isa Symbol &&
                _cpp_header_name(ex.args[1], _CPP_NUMBER_CALLEES)
             note!(ex.args[2], :keep, loops, ex.args[1])
         else
-            foreach(x -> visit(x, loops, nested), ex.args)
+            _each(x -> visit(x, loops, nested), ex.args)
         end
     end
     statement(body, Any[], false, true)

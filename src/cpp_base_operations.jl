@@ -1603,7 +1603,7 @@ end
 function _cpp_reads_itself!(codes, name, syn, low)
     name isa Symbol && !_cpp_assigns(syn, name) && _cpp_is_broadcasted(syn) && low isa _CppBroadcast &&
         length(syn.args) == length(low.args) + 2 || return codes
-    for (x, value) in zip(@view(syn.args[3:end]), low.args)
+    for (x, value) in _zip(@view(syn.args[3:end]), low.args)
         x === name && value isa _CppValue && value.T <: Vector ? push!(codes, value.code) :
             _cpp_reads_itself!(codes, name, x, value)
     end

@@ -249,7 +249,7 @@ function _cpp_rule_unread_inputs((signature, steps, result), types, inputs, elem
         outputs === nothing || operation === :local || union!(read, operands)
     end
     lines = String[]
-    for (name, S, x) in zip(signature, types, inputs)
+    for (name, S, x) in _zip(signature, types, inputs)
         kind, t = _cpp_rule_kind(S), element(S)
         name in read && kind in (:integer, :float) && continue
         if kind === :integer
@@ -258,7 +258,7 @@ function _cpp_rule_unread_inputs((signature, steps, result), types, inputs, elem
             push!(lines, "{ volatile $t rk_read = *$x; (void)rk_read; }")
         else
             sizes = kind === :matrix ? ["$(x)_rows", "$(x)_cols"] : ["$(x)_size"]
-            foreach(n -> push!(lines, "{ volatile int64_t rk_read = $n; (void)rk_read; }"), sizes)
+            _each(n -> push!(lines, "{ volatile int64_t rk_read = $n; (void)rk_read; }"), sizes)
             push!(lines, "if ($(join(sizes, " > 0 && ")) > 0) { " *
                          "volatile unsigned char rk_read = *reinterpret_cast<const unsigned char*>($(x)_data); (void)rk_read; }")
         end

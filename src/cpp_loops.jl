@@ -272,7 +272,7 @@ end
 function _cpp_scan_split(ctx, p, args, shared)
     types = Tuple(_cpp_operand_type(a) for a in args)
     shared_types = Tuple(j in shared && a isa _CppValue && isconcretetype(T) ? T : nothing
-                         for (j, (a, T)) in enumerate(zip(args, types)))
+                         for (j, (a, T)) in enumerate(_zip(args, types)))
     get!(ctx.helpers.cache, (:scan_split, _CppSame(p), shared_types, types)) do
         split = _source_plate_split(p, shared_types; all_types = types, output_allowed = T -> T in _CPP_SCALAR_TYPES ||
             T <: Union{Vector,Matrix} && eltype(T) in _CPP_SCALAR_TYPES)
@@ -363,7 +363,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
                          step_args[(2 + length(iterated)):end]]
         cid(v) = canon_id(plan.graph, v.id)
         read = Set(cid(v) for v in split.shared.have)
-        values = Dict{ValueId,Any}(cid(v) => a for (v, a) in zip(plan.have, first_args) if cid(v) in read)
+        values = Dict{ValueId,Any}(cid(v) => a for (v, a) in _zip(plan.have, first_args) if cid(v) in read)
         # Every step reads these values, so none of them passes its storage on.
         _cpp_plan_body!(setup, split.shared, values; kept = split.outputs)
         for v in split.outputs
