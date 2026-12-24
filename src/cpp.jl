@@ -97,6 +97,11 @@ include("cpp_views.jl")
 # them becomes a name that `_cpp_cat` gives storage, part of its block
 # (`_cpp_cumsum_deferred`). `deferred` maps each name that holds such a result
 # to its record until that storage is given.
+# `read_in_place` holds, by expression, the slices that the dotted expression
+# around them reads before anything can write their array
+# (`_cpp_read_in_place!`); lowering one takes its mark.
+# `alone` names the C++ locals first given storage that no other name held
+# (`_cpp_pass_new_local!`), whatever came to hold it since.
 # `views` follows views and what they are read from (`cpp_views.jl`).
 struct _CppOwnership
     storage::Dict{String,Any}
@@ -119,11 +124,13 @@ struct _CppOwnership
     dotted::Set{String}
     deferrable::Base.IdSet{Any}
     deferred::Dict{String,Any}
+    read_in_place::Base.IdSet{Any}
+    alone::Set{String}
     views::_CppViews
 end
 _CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}(),
                                   Set{String}(), Set{String}(), Set{String}(), Set{String}(), Base.IdSet{Any}(),
-                                  Dict{String,Any}(), _CppViews())
+                                  Dict{String,Any}(), Base.IdSet{Any}(), Set{String}(), _CppViews())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -887,6 +894,9 @@ end
 #   least one of them an operand of the expression's loop: `z` in
 #   `z .- logsumexp(z)`. Its other reads run before that loop. The expression,
 #   by identity (`_cpp_dotted_writable`).
+# - `stores`: the dotted assignments into a name that no other name can have
+#   come to share its storage with (`_cpp_alone_stores`), by identity, each
+#   with the callees whose calls read that name whole.
 struct _CppLastReads
     whole::Set{Symbol}
     elements::Set{Symbol}
@@ -894,9 +904,10 @@ struct _CppLastReads
     sole::Dict{Symbol,Vector{Any}}
     assigned_once::Set{Symbol}
     dotted::Dict{Symbol,Any}
+    stores::IdDict{Any,Vector{Any}}
 end
-_CppLastReads(sole = Dict{Symbol,Vector{Any}}()) =
-    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}(), Dict{Symbol,Any}())
+_CppLastReads(sole = Dict{Symbol,Vector{Any}}(), stores = IdDict{Any,Vector{Any}}()) =
+    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}(), Dict{Symbol,Any}(), stores)
 const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
 _cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
@@ -1046,7 +1057,7 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     shadowed(f) = f isa Symbol && (f in params || any(u -> u[1] === :assign, get(seen, f, ())))
     keys_of(use) = use[1] === :element ? (use[4] === nothing ? nothing : Any[use[4]]) :
         shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
-    reads = _CppLastReads(_cpp_sole_elements(body, params))
+    reads = _CppLastReads(_cpp_sole_elements(body, params), _cpp_alone_stores(body, params))
     for (name, uses) in seen
         marks = dotted_uses[name]
         if name in params
@@ -1085,12 +1096,12 @@ end
 # The callees of a header read: each reads an array's extents, never an entry
 # or an element of it.
 const _CPP_HEADER_CALLEES = (length, isempty, eachindex, firstindex, lastindex, axes, size)
-_cpp_header_name(f) = f isa Symbol ? any(g -> nameof(g) === f, _CPP_HEADER_CALLEES) :
-    f isa GlobalRef ? _cpp_header_name(f.name) : f isa QuoteNode ? _cpp_header_name(f.value) :
-    any(g -> g === f, _CPP_HEADER_CALLEES)
+_cpp_header_name(f, callees = _CPP_HEADER_CALLEES) = f isa Symbol ? any(g -> nameof(g) === f, callees) :
+    f isa GlobalRef ? _cpp_header_name(f.name, callees) : f isa QuoteNode ? _cpp_header_name(f.value, callees) :
+    any(g -> g === f, callees)
 # Whether a header callee as a source names it (`_cpp_header_name`) is one of
 # those functions where `ctx` translates it: a local or a capture may shadow it.
-function _cpp_header_callee(ctx, f)
+function _cpp_header_callee(ctx, f, callees = _CPP_HEADER_CALLEES)
     f isa QuoteNode && (f = f.value)
     callee = if f isa GlobalRef
         isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
@@ -1101,7 +1112,7 @@ function _cpp_header_callee(ctx, f)
     else
         f
     end
-    any(g -> g === callee, _CPP_HEADER_CALLEES)
+    any(g -> g === callee, callees)
 end
 _cpp_assignment_head(head) = head isa Symbol && endswith(String(head), "=")
 _cpp_dotted_assignment_head(head) = _cpp_assignment_head(head) && startswith(String(head), ".")
@@ -1209,6 +1220,128 @@ function _cpp_sole_elements(body, params)
         sole[name] = get(callees, name, Any[])
     end
     sole
+end
+# The callees whose call `f(y)` reads an array of numbers and keeps none of its
+# storage: it gives a number or extents.
+const _CPP_NUMBER_CALLEES = (_CPP_HEADER_CALLEES..., sum, prod, maximum, minimum)
+# The dotted assignments `y .= x` and `y .op= x` of `body`, a source body with
+# parameters `params`, that find the storage of `y` held by `y` alone if `y` was
+# given it alone: a parameter never assigned, or a local assigned once, as a
+# statement. Before such a store, and anywhere in a loop that repeats it for the
+# same `y`, the body uses `y` only in ways that hand its storage to nothing:
+# entries and slices `y[…]`, which copy numbers, other dotted assignments into
+# it, operands of a dotted expression's loop, and calls of
+# `_CPP_NUMBER_CALLEES`. Every other use, one in a nested function too, may.
+# Each store maps to those callees, which translation resolves
+# (`_cpp_header_callee`).
+function _cpp_alone_stores(body, params)
+    # Each use of a name, in the body's order: its kind (`:assign`, `:keep`,
+    # `:share`, or the store), its loops, the outermost first, and its callee.
+    seen = Dict{Symbol,Vector{Tuple{Any,Vector{Any},Any}}}()
+    visits = IdDict{Any,Int}()
+    # The loops around a name's own declaration, `local y`.
+    declared = Dict{Symbol,Vector{Any}}()
+    note!(name, kind, loops, callee = nothing) = push!(get!(Vector{Tuple{Any,Vector{Any},Any}}, seen, name), (kind, loops, callee))
+    function operands(ex, loops, nested)
+        _cpp_is_broadcasted(ex) || return visit(ex, loops, nested)
+        visit(ex.args[2], loops, nested)
+        for x in @view ex.args[3:end]
+            x isa Symbol ? note!(x, :keep, loops) : operands(x, loops, nested)
+        end
+    end
+    # `used` tells whether anything can read the value of `ex`, which for a
+    # dotted assignment is the array itself.
+    function statement(ex, loops, nested, used)
+        ex = _cpp_unwrapped(ex)
+        if Meta.isexpr(ex, :local)
+            for x in ex.args
+                name = Meta.isexpr(x, :(::)) ? x.args[1] : x
+                name isa Symbol ? get!(declared, name, loops) : statement(x, loops, nested, false)
+            end
+            return
+        elseif Meta.isexpr(ex, :(=)) && !Meta.isexpr(ex.args[1], (:call, :where))
+            target = ex.args[1]
+            Meta.isexpr(target, :(::)) && (visit(target.args[2], loops, nested); target = target.args[1])
+            if target isa Symbol
+                visit(ex.args[2], loops, nested)
+                return note!(target, nested ? :share : :assign, loops)
+            end
+        end
+        visit(ex, loops, nested, used)
+    end
+    function visit(ex, loops, nested, used = true)
+        ex = _cpp_unwrapped(ex)
+        ex isa Symbol && return note!(ex, :share, loops)
+        ex isa Expr && !_cpp_type_check(ex) || return
+        head = ex.head
+        if _cpp_is_materialized(ex)
+            return operands(ex.args[2], loops, nested)
+        elseif _cpp_is_broadcast_assignment(ex) && ex.args[1] isa Symbol
+            visits[ex] = get(visits, ex, 0) + 1
+            operands(_cpp_unwrapped(_kernel_native_broadcasts(ex.args[2]; in_dotted = true)), loops, nested)
+            note!(ex.args[1], nested ? :keep : ex, loops)
+            return used && note!(ex.args[1], :share, loops)
+        end
+        if head in _CPP_REPEATED_HEADS || head === :(=) && Meta.isexpr(ex.args[1], (:call, :where))
+            loops = Any[loops; ex]
+            nested |= !(head in (:for, :while))
+        end
+        if head === :block
+            _each(((i, x),) -> statement(x, loops, nested, used && i == lastindex(ex.args)), enumerate(ex.args))
+        elseif head in (:for, :while)
+            visit(ex.args[1], loops, nested)
+            visit(ex.args[2], loops, nested, false)
+        elseif head in (:if, :elseif)
+            visit(ex.args[1], loops, nested)
+            _each(x -> visit(x, loops, nested, used), @view ex.args[2:end])
+        elseif head === :let
+            header = ex.args[1]
+            Meta.isexpr(header, :block) ? _each(x -> statement(x, loops, nested, false), header.args) :
+                statement(header, loops, nested, false)
+            _each(x -> visit(x, loops, nested, used), @view ex.args[2:end])
+        elseif head === :kw
+            _each(x -> visit(x, loops, nested), @view ex.args[2:end])
+        elseif head === :tuple
+            for x in ex.args
+                Meta.isexpr(x, :(=)) && x.args[1] isa Symbol ? visit(x.args[2], loops, nested) :
+                    visit(x, loops, nested)
+            end
+        elseif _cpp_dotted_assignment_head(head) && Meta.isexpr(ex.args[1], :ref) && ex.args[1].args[1] isa Symbol
+            # Its value is a view of the array.
+            _each(x -> visit(x, loops, nested), ex.args)
+            used && note!(ex.args[1].args[1], :share, loops)
+        elseif head === :ref && length(ex.args) >= 2 && ex.args[1] isa Symbol
+            note!(ex.args[1], :keep, loops)
+            _each(x -> visit(x, loops, nested), @view ex.args[2:end])
+        elseif head === :call && length(ex.args) == 2 && ex.args[2] isa Symbol &&
+               _cpp_header_name(ex.args[1], _CPP_NUMBER_CALLEES)
+            note!(ex.args[2], :keep, loops, ex.args[1])
+        else
+            _each(x -> visit(x, loops, nested), ex.args)
+        end
+    end
+    statement(body, Any[], false, true)
+    stores = IdDict{Any,Vector{Any}}()
+    for (name, uses) in seen
+        # The loops around the one assignment give each pass a new array, unless
+        # the name is declared outside them and keeps its array from pass to pass.
+        around = Any[]
+        if name in params
+            any(u -> u[1] === :assign, uses) && continue
+        else
+            uses[1][1] === :assign && count(u -> u[1] === :assign, uses) == 1 || continue
+            around = get(declared, name, uses[1][2])
+        end
+        for (i, (store, loops, _)) in enumerate(uses)
+            store isa Expr && visits[store] == 1 || continue
+            length(loops) >= length(around) && all(k -> loops[k] === around[k], eachindex(around)) || continue
+            repeats = length(loops) > length(around) ? loops[length(around)+1] : nothing
+            before = [u for (j, u) in enumerate(uses) if j < i || repeats !== nothing && any(l -> l === repeats, u[2])]
+            any(u -> u[1] === :share, before) && continue
+            stores[store] = Any[u[3] for u in before if u[3] !== nothing]
+        end
+    end
+    stores
 end
 # A call of an authored type check, as a source holds it (`_input_check(check,
 # x)` or the check object itself), which the C++ backend proves from types.
@@ -1379,6 +1512,7 @@ end
 # A new local takes the storage its value holds alone where the body reads it
 # last (`_CppLastReads`): whole, or field by field.
 function _cpp_pass_new_local!(ctx, name, value, code)
+    _cpp_holds_alone(ctx, value) && push!(ctx.ownership.alone, code)
     reads = _cpp_last_read_names(ctx)
     _cpp_reads_dotted(reads, name, value.T) && _cpp_pass_dotted!(ctx, value.code, code)
     _cpp_pass_storage!(ctx, value.code, code, _cpp_reads_last(reads, name, value.T),
@@ -2373,6 +2507,7 @@ function _cpp_expr(ctx, ex)
         keyed = _cpp_is_portable(ctx) &&
             !any(x -> x isa Expr && x.head in (:parameters, :kw, :...), ex.args[2:end])
         lazy = _cpp_lazy_operand(f, @view ex.args[2:end])
+        _cpp_is_materialized(ex) && _cpp_read_in_place!(ctx, ex.args[2])
         # The deferred `cumsum` results of an enclosing operand, which this
         # call leaves to its own `vcat`.
         enclosing = lazy == 0 ? nothing : Set(keys(ctx.ownership.deferred))
@@ -2405,6 +2540,13 @@ function _cpp_expr(ctx, ex)
                 push!(args, _cpp_literal(ctx, x))
                 continue
             end
+            wrapper = j == 1 && length(ex.args) == 3 ? _cpp_triangle_wrapper(ctx, f, x) : nothing
+            if wrapper !== nothing
+                value = _cpp_bind_argument!(ctx, x.args[2], false)
+                _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+                push!(args, _cpp_triangle_operand!(ctx, wrapper, value))
+                continue
+            end
             fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
             value = _cpp_bind_argument!(ctx, x, takes || provisional, fields)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
@@ -2412,6 +2554,8 @@ function _cpp_expr(ctx, ex)
         end
         # A later argument may write what an earlier one views.
         map!(a -> _cpp_current(ctx, a), args, args)
+        length(args) == 2 && first(args) isa _CppTriangleOperand &&
+            return _cpp_triangle_product(ctx, first(args), last(args))
         pending = provisional ? _cpp_hold_pending!(ctx, f, args, isempty(keywords)) : nothing
         if isempty(keywords)
             writable = _cpp_dotted_writable(ctx, ex, f, args)
@@ -2545,6 +2689,8 @@ function _cpp_expr(ctx, ex)
         array.T <: AbstractVector && length(ex.args) > 2 &&
             return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
+        in_place = ex in ctx.ownership.read_in_place
+        in_place && delete!(ctx.ownership.read_in_place, ex)
         if array.T <: Union{Tuple,NamedTuple}
             child = _cpp_subcontext(ctx)
             child.locals[:begin] = _cpp_literal(ctx, 1)
@@ -2566,6 +2712,8 @@ function _cpp_expr(ctx, ex)
         (_cpp_is_slice_index(index) || _cpp_is_array_index(index)) && array.code in ctx.ownership.sole_elements &&
             _cpp_error(ctx, "`", _cpp_authored_name(ex.args[1]), "[…]` with an array of indices reads several ",
                        "elements that the body writes into, which only one name may hold; not translated yet")
+        in_place && _cpp_is_slice_index(index) && _cpp_in_range_vector(array) && !(array.T <: AbstractRange) &&
+            return _cpp_view(ctx, Any[array, index])
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
         _cpp_is_array_index(index) && return _cpp_gather(ctx, array, index)
         proof = _cpp_bounds_proof!(ctx, array, ex.args[1], ex.args[2])
@@ -4224,8 +4372,9 @@ end
 #
 # `first_cell` names the shared work of a plate's cell that the first cell alone
 # computes (`_source_first_cell_values`), with the test for that cell and the
-# lines ahead of the loop, which declare the locals that hold it.
-function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
+# lines ahead of the loop, which declare the locals that hold it. `kept` holds
+# values that code after the body reads, so no recipe takes over their storage.
+function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = ())
     _has_plate_cells(plan) && (plan = _cell_row_plan((parts...) -> _cpp_error(ctx, parts...), plan,
         Any[_cpp_operand_type(values[canon_id(plan.graph, v.id)]) for v in plan.have]))
     plan = _gathered_sum_plan(plan)
@@ -4240,6 +4389,10 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     # recipe input, and no WANT, reads it (`_cpp_pass_storage!`). A check is
     # proved from types (`_cpp_authored_check`) and reads no runtime value.
     reads = _cpp_plan_reads(plan)
+    for v in kept
+        id = canon_id(plan.graph, v.id)
+        reads[id] = get(reads, id, 0) + 1
+    end
     for (id, value) in values
         get(reads, id, 0) == 1 || _cpp_end_expiry!(ctx, value)
     end
@@ -4549,6 +4702,12 @@ function _cpp_power_runtime(portable)
         return result;
       } else {
         if constexpr (std::is_integral<Exponent>::value) {
+          // Julia writes these two out, which rounds otherwise than std::pow
+          // and lets a loop over them be vectorized.
+          if (exponent == 3) return base * base * base;
+          if constexpr (std::is_signed<Exponent>::value) {
+            if (exponent == -2) { const BaseType inverse = BaseType(1) / base; return inverse * inverse; }
+          }
           // std::pow takes the exponent as a double, which rounds an odd one
           // past 2^53 to an even one and would lose the sign of the base.
           if ((exponent & 1) && std::abs(static_cast<double>(exponent)) >= 9007199254740992.0 && std::signbit(base))
@@ -4578,6 +4737,36 @@ end
 _cpp_bool_runtime() = raw"""
 template<class T> RK_CPP_ALWAYS_INLINE T bool_multiply(bool b, T x) { return b ? x : std::copysign(T(0), x); }
 template<class T> RK_CPP_ALWAYS_INLINE T bool_add(bool b, T x) { return b ? T(1) + x : x; }
+"""
+
+# The sum of floating-point entries, `a[0]` to `a[n - 1]`. Julia adds fewer than 16
+# from left to right, and more in
+# blocks of 1024 with several running totals, which is faster and rounds less than
+# one total from left to right. Its number of totals depends on the processor; here
+# it is eight. The totals start at -0.0, which adds nothing, so a sum of negative
+# zeros is -0.0, and that of no entries 0.0, as in Julia.
+_cpp_sum_runtime() = raw"""
+template<class T, class It> T sum_floats(It a, int64_t n) {
+  if (n == 0) return T(0);
+  T total = T(-0.0);
+  if (n < 16) {
+    for (int64_t i = 0; i < n; ++i) total += a[i];
+    return total;
+  }
+  for (int64_t start = 0; start < n; start += 1024) {
+    const int64_t stop = n - start > 1024 ? start + 1024 : n;
+    int64_t i = start;
+    T t0 = T(-0.0), t1 = t0, t2 = t0, t3 = t0, t4 = t0, t5 = t0, t6 = t0, t7 = t0;
+    for (; i + 8 <= stop; i += 8) {
+      t0 += a[i]; t1 += a[i + 1]; t2 += a[i + 2]; t3 += a[i + 3];
+      t4 += a[i + 4]; t5 += a[i + 5]; t6 += a[i + 6]; t7 += a[i + 7];
+    }
+    T block = ((t0 + t4) + (t2 + t6)) + ((t1 + t5) + (t3 + t7));
+    for (; i < stop; ++i) block += a[i];
+    total += block;
+  }
+  return total;
+}
 """
 
 _cpp_runtime() = _cpp_inline_hint() * raw"""
@@ -4752,6 +4941,17 @@ inline int64_t at(const range& a, int64_t i) {
   if (i < 1 || i > length(a)) throw std::out_of_range("RK range index");
   return a.first + (i - 1);
 }
+// Accesses at a position their caller keeps within `1:length(a)`, as the loops
+// RK writes over an array's own extent do. They compare no bound, so a compiler
+// may vectorize such a loop. `broadcast_get` repeats the first entry of an
+// operand of extent 1, as a broadcast does.
+template<class T> T in_range_get(const view<T>& a, int64_t i) { return a.data[i-1]; }
+template<class T> T in_range_get(const std::vector<T>& a, int64_t i) { return a[static_cast<size_t>(i-1)]; }
+inline int64_t in_range_get(const range& a, int64_t i) { return a.first + (i - 1); }
+template<class A> auto broadcast_get(const A& a, int64_t i) { return in_range_get(a, length(a) == 1 ? 1 : i); }
+// The same where `spans` says that no operand of the loop repeats its entry.
+template<class A> auto broadcast_get(const A& a, int64_t i, bool spans) { return in_range_get(a, !spans && length(a) == 1 ? 1 : i); }
+template<class T, class U> void in_range_store(std::vector<T>& a, int64_t i, U value) { a[static_cast<size_t>(i-1)] = value; }
 template<class T> std::vector<T> filled(int64_t n, T value) {
   if (n < 0) throw std::length_error("negative RK vector length");
   return std::vector<T>(static_cast<size_t>(n), value);
@@ -4762,7 +4962,14 @@ template<class T> std::vector<T> copy(const view<T>& a) {
   return a.n == 0 ? std::vector<T>() : std::vector<T>(a.begin(), a.end());
 }
 template<class T> std::vector<T> copy(const std::vector<T>& a) { return a; }
+""" * _cpp_sum_runtime() * raw"""
+// Whether `I` is an iterator that reads any entry at once. A `range`'s has no category.
+template<class I, class = void> struct random_access : std::false_type {};
+template<class I> struct random_access<I, std::void_t<typename std::iterator_traits<I>::iterator_category>>
+  : std::is_base_of<std::random_access_iterator_tag, typename std::iterator_traits<I>::iterator_category> {};
 template<class T, class A> T sum(const A& a) {
+  if constexpr (std::is_floating_point<T>::value && random_access<decltype(a.begin())>::value)
+    return sum_floats<T>(a.begin(), static_cast<int64_t>(a.end() - a.begin()));
   T value = 0;
   for (auto x : a) {
     if constexpr (std::is_integral<T>::value) value = add<T>(value, x);

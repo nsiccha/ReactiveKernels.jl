@@ -100,7 +100,7 @@ function _jax_history_index_result(f, args, result)
 end
 
 function _jax_history_element(ctx, name, seq, layout, position)
-    v = _jax_scan_element(name, seq, position)
+    v = _jax_scan_element(ctx, name, seq, position)
     start = seq.origin isa _JaxScanRange ? seq.origin.first :
         seq.T isa Type && seq.T <: Base.OneTo ? "1" :
         seq.T isa Type && seq.T <: AbstractUnitRange && seq.origin isa _JaxOrigin &&

@@ -1499,7 +1499,10 @@ function _cpp_broadcast_assign!(ctx, ex)
         _cpp_slice_broadcast!(ctx, destination, Any[Colon(), Colon(), Colon()], last(ex.args); op)
         return destination
     end
-    source = _cpp_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
+    rhs = _kernel_native_broadcasts(rhs; in_dotted = true)
+    _cpp_read_in_place!(ctx, rhs)
+    source = _cpp_expr(ctx, rhs)
+    itself = _cpp_reads_itself!(Set{String}(), lhs, rhs, source)
     source isa _CppBroadcastScalar && _cpp_error(ctx, "`.=` of a `Ref` is not translated yet")
     # Julia computes the operands of the dotted calls (`A[1]` in `A .= A[1] .* 2`)
     # once, in order, before it stores any entry.
@@ -1540,6 +1543,22 @@ function _cpp_broadcast_assign!(ctx, ex)
         _cpp_guard!(ctx, "rk_cpp::length($(array.code)) != $n && rk_cpp::length($(array.code)) != 1", 1,
                     "std::invalid_argument(\"array could not be broadcast to match destination\")")
     end
+    if _cpp_stores_in_place(ctx, ex, destination, source, arrays, itself)
+        cell = _cpp_subcontext(ctx)
+        # The destination spans the axis too, so an operand of extent 1 repeats.
+        spans = _cpp_spans_name!(ctx, Any[destination; arrays], :broadcast)
+        axes = _cpp_axis_indices(Any[destination; arrays], [i], spans)
+        value = _cpp_repeated_once(ctx, arrays) do
+            _cpp_value(cell, _cpp_broadcast_element(cell, source, axes))
+        end
+        value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
+        held = _cpp_name!(ctx, :broadcast_value)
+        _cpp_line!(cell, "auto $held = $(value.code);")
+        _cpp_store!(cell, destination.code, i, held; in_range = true)
+        _cpp_spans_flag!(ctx, spans, arrays, n, cell, value)
+        _cpp_entry_loop!(ctx, i, n, cell, value)
+        return destination
+    end
     # A dotted right-hand side computes into fresh storage; an array value is
     # read from a copy unless it is the destination, whose entry `i` is read
     # before it is written.
@@ -1548,12 +1567,55 @@ function _cpp_broadcast_assign!(ctx, ex)
     computed = _cpp_name!(ctx, :broadcast_values)
     _cpp_line!(ctx, "auto&& $computed = $(values.code);")
     cell = _cpp_subcontext(ctx)
-    value = _cpp_broadcast_element(cell, _CppValue(computed, values.T, true), [i])
+    # The guards above leave extents of `n` and 1 only.
+    value = _cpp_broadcast_element(cell, _CppValue(computed, values.T, true), [_CppAxisIndex(i, false)])
     value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
-    _cpp_store!(cell, destination.code, i, value.code)
+    held = _cpp_name!(ctx, :broadcast_value)
+    _cpp_line!(cell, "auto $held = $(value.code);")
+    _cpp_store!(cell, destination.code, i, held; in_range = _cpp_in_range_vector(destination))
     _cpp_entry_loop!(ctx, i, n, cell, value)
     destination
 end
+
+# Whether `A .= x` may store each entry as it computes it, with no array for
+# the right-hand side. It may where computing entry `i` reads no entry of `A`
+# but the `i`th: the dotted calls are plain functions of numbers, and each
+# array operand is `A` itself (`itself` holds the codes of those) or shares no
+# storage with it. That is known where nothing but the name `A` holds its
+# storage: it was given it alone, and no use of `A` ahead of the assignment `ex`,
+# on an earlier pass of a loop either, can have handed it on
+# (`_cpp_alone_stores`). The record of what each local holds
+# (`_cpp_trace`) follows neither a loop's passes nor an array's elements, so it
+# only finds the operands of this assignment that read `A` another way.
+function _cpp_stores_in_place(ctx, ex, destination, source, arrays, itself)
+    _cpp_is_portable(ctx) && source isa _CppBroadcast && _cpp_in_range_vector(destination) &&
+        all(_cpp_in_range_vector, arrays) && _cpp_reads_entries(source) || return false
+    callees = get(_cpp_last_read_names(ctx).stores, ex, nothing)
+    callees !== nothing && all(f -> _cpp_header_callee(ctx, f, _CPP_NUMBER_CALLEES), callees) || return false
+    parameter = get(ctx.ownership.views.parameters, destination.code, nothing)
+    (parameter === nothing ? destination.code in ctx.ownership.alone : parameter.sole) || return false
+    storage = _cpp_trace(ctx, destination.code).storage
+    isempty(storage) && return false
+    all(a -> a.code in itself || isdisjoint(storage, _cpp_view_roots(ctx, a.code)), arrays)
+end
+# The codes of the operands of `low`, the dotted expression `syn` lowered, that
+# are written as the local `name` itself.
+function _cpp_reads_itself!(codes, name, syn, low)
+    name isa Symbol && !_cpp_assigns(syn, name) && _cpp_is_broadcasted(syn) && low isa _CppBroadcast &&
+        length(syn.args) == length(low.args) + 2 || return codes
+    for (x, value) in _zip(@view(syn.args[3:end]), low.args)
+        x === name && value isa _CppValue && value.T <: Vector ? push!(codes, value.code) :
+            _cpp_reads_itself!(codes, name, x, value)
+    end
+    codes
+end
+# Whether a cell of the lazy dotted call `x` reads its array operands at its own
+# index only: no function that carries values, and no array as a scalar operand.
+_cpp_reads_entries(x::_CppBroadcast) = (x.f isa Type || x.f isa Function && Base.issingletontype(typeof(x.f))) &&
+    all(_cpp_reads_entries, x.args)
+_cpp_reads_entries(x::_CppBroadcastScalar) = x.value isa _CppValue && !_cpp_has_array(x.value.T)
+_cpp_reads_entries(x::_CppValue) = true
+_cpp_reads_entries(x) = false
 
 # `a[I...] .= x` and `a[I...] .op= x` with a colon or unit range among the
 # indices of an owned vector or matrix (`_cpp_slice_broadcast!`).
