@@ -274,7 +274,7 @@ function _refuse_needed(statements)
         else
             continue
         end
-        _or_refuse(() -> ProceduresDevice._needs_julias(why isa Union{String,Type} ? why : "a step of it"))
+        _or_refuse(() -> ProceduresDevice._needs_julias(why isa Type ? why : "a step of it"))
     end
 end
 # The same where Julia has left the call of a function that always throws, such as `l[1] = x`.

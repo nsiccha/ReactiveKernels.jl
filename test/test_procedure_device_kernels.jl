@@ -777,12 +777,10 @@ end
     by_a_list = plate(x) do v
         sum([v, 0.2]) > 0.35 || v < 0.15 ? 1.0 : 0.0
     end
-    shared = begin
-        k = length(y)
-        sum(plate(x) do v
-            k > 2 ? sum([v, 1.0]) : 0.0
-        end)
-    end
+    k = length(y)
+    shared = sum(plate(x) do v
+        k > 2 ? sum([v, 1.0]) : 0.0
+    end)
 end
 @testset "branches of cells that make arrays" begin
     x, y = [0.3, 0.1, 0.2, 0.4], [0.5, 0.7, 0.9, 1.1]
@@ -856,11 +854,20 @@ device_twice(v::Vector{Float64}) = 2 .* v
     asked = r isa Vector{Float64}
     asked_bits = (x .> 0.2) isa BitVector
     compared = typeof(r) == typeof(x)
+    asked_any = (r isa Vector{<:Real}) + (r isa Vector{T} where {T}) + (Any[r, 1][1] isa Union{Nothing,DeviceEntries}) + (r isa typeof(x))
     in_cells = plate(x) do v
         let w = v .* x, l = Vector{Float64}[w]
             w[1] = 9.0
             l[1][1]
         end
+    end
+    # Cells whose type Julia does not know, as each of them stops in the first run.
+    cell_vectors = plate(x) do v
+        DeviceHolder([v, 2v]).held
+    end
+    scanned = scan(x; init = 0.0) do c, v
+        w = c + sum(DeviceHolder([v, 2v]).held)
+        (w, w)
     end
     list = let r = 2 .* x
         l = Vector{Float64}[r, x]
@@ -899,6 +906,7 @@ end
 end
 @kernel needs_none(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
     asked = (x isa AbstractVector) + (x[1] isa Float64) + (typeof(x[1]) == Float64)
+    asked_more = (x isa AbstractVector{<:Real}) + (x isa AbstractArray{T} where {T}) + (x isa Union{Nothing,AbstractVector{<:Real}}) + (typeof(x[1]) == typeof(x[2]))
     total = sum([sum(2 .* w) for w in rows])
     two_methods = device_total(2 .* x) + sum(device_total, x)
     matrixy = device_matrixy(2 .* x)
@@ -946,6 +954,23 @@ end
     numbers, a = fill(-1, 2), zeros(2)
     launch!(m, numbers, (m.kept.r, a), ([x 2x],))
     @test numbers == [0, 0] && a ≈ [13.5, 27.0] && kept(m, :r) ≈ [45x 90x]
+    # Such a method reads data that all slots share where they are, without a copy.
+    data = [5.0, 6.0]
+    q = Procedure(:reads_data; inputs = [:x => V, :d => V], outputs = (:a, :same), types = (; a = Float64, same = Float64),
+        body = [Call(:a, FunctionCallee(:holds, device_holds), :x), Call(:same, FunctionCallee(:is_data, d -> d === data ? 1.0 : 0.0), :d)])
+    storage = storage_needed(q, copy(x), Shared(data))
+    numbers, a, same = fill(-1, 2), zeros(2), zeros(2)
+    launch!(prepare_device(q, 2; storage), numbers, (a, same), ([x 2x], Shared(data)))
+    @test numbers == [0, 0] && a == [7.0, 7.0] && same == [1.0, 1.0]
+    # A bound of the storage says why there is none.
+    @test_throws "needs Julia's own arrays (something for a `Vector{Float64}`" storage_bound(q, copy(x), Shared(data))
+    # A device need not have 64 bits.
+    q = Procedure(:doubles; inputs = [:x => Vector{Float32}], outputs = (:a,), types = (; a = Float32),
+        body = [Call(:a, FunctionCallee(:doubled, x -> sum(2 .* x)), :x)])
+    to(b) = eltype(b) === Float64 ? error("no 64 bits") : b
+    numbers, a = fill(-1, 2), zeros(Float32, 2)
+    launch!(prepare_device(q, 2; storage = storage_needed(q, Float32[1, 2]), to), numbers, (a,), (Float32[1 3; 2 4],))
+    @test numbers == [0, 0] && a == [6, 14]
     # A graphics card has no such arrays.
     p = plated_method(needs_arrays, (:asked,), (x, rows))
     @test_throws "`r isa Vector{Float64}`" prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))

@@ -93,7 +93,7 @@ With two compartments, seven doses and 481 times, a kernel in this form had a la
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and gradients. An array of an item is an `AbstractVector` and no `Vector`, so code that needs a `Vector` is refused too, such as `x isa Vector` or `Vector{Float64}[x]`.
+The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and gradients. An array of an item is an `AbstractVector` and no `Vector`, so code that needs a `Vector` is refused too, such as `Vector{Float64}[x]`, or `x isa Vector` in a kernel. A function that a kernel calls [is not read for such questions](procedures.md).
 
 Loops, branches, comprehensions, plates, scans, broadcasts, reductions and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
 

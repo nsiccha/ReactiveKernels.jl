@@ -113,7 +113,7 @@ function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captures) whe
 end
 @inline _with_arena(arena, f) = f
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
-@inline _with_arena(arena, f::_PlainBranch) = _PlainBranch(map(part -> _with_arena(arena, getfield(f, part)), (:call, :condition, :then_arm, :else_arm))...)
+@inline _with_arena(arena, f::_PlainBranch) = _PlainBranch(_with_arena(arena, f.call), _with_arena(arena, f.condition), _with_arena(arena, f.then_arm), _with_arena(arena, f.else_arm))
 # A filtered comprehension or one with nested `for` clauses has no size before
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&

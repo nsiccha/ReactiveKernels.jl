@@ -13,7 +13,10 @@ struct OnJulias{F}
     f::F
     why::String
 end
-@inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_as_julias, arguments)...))
+@inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
+# Data that all slots share stays where it is.
+@inline _given_to_julia(x) = _as_julias(x)
+@inline _given_to_julia(x::SharedArray{T,N,<:Array}) where {T,N} = x.array
 @inline _as_julias(x) = x
 @inline _as_julias(x::Union{DeviceArray,Wrapped}) = Array(x)
 @inline _as_julias(x::Array{T}) where {T} = T <: Union{Wrapped,Array} || _has_arena(T) ? map(_as_julias, x) : x
@@ -79,7 +82,7 @@ end
     later.why = why
     @atomic later.callees = later.make()
 end
-# Why a method allocates: the parts of its kernels, or the function, that need Julia's arrays.
+# Why a method allocates: the questions in its kernels, or the container that a run has met.
 _whys(c) = String[]
 _whys(c::OnJulias) = isempty(c.why) ? String[] : [c.why]
 _whys(c::MappedFunction) = _whys(c.f)
@@ -104,7 +107,7 @@ on_julias(c::OnJulias) = c
 on_julias(c::MappedFunction) = MappedFunction(on_julias(c.f), c.mapped)
 
 @noinline _no_heap(c::OnJulias) = throw(ProcedureError("a kernel of this method needs Julia's own arrays, which only a processor has: ", c.why))
-_on_processor(to) = to === identity || to(zeros(1)) isa Array
+_on_processor(to) = to === identity || to(zeros(Int32, 1)) isa Array
 moved(to, c::OnJulias) = _on_processor(to) ? c : _no_heap(c)
 
 # What stands for an `Array`. Julia itself copies a view, and an array of other entries. The

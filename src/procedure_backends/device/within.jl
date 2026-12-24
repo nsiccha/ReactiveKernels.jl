@@ -12,7 +12,7 @@ Base.@propagate_inbounds Base.setindex!(a::Within, value, i::Int) = (a.array[i] 
 Base.@propagate_inbounds Base.setindex!(a::Within{T,1}, value, i::Int) where {T} = (a.array[i] = value; a)
 Base.@propagate_inbounds Base.setindex!(a::Within{T,N}, value, index::Vararg{Int,N}) where {T,N} = (a.array[index...] = value; a)
 @inline Base.copy(a::Within{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
-@inline Base.similar(a::Within, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::Within, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 
 # Where Julia would put one around another. A view of a view is one view already.
 const _NoView = Union{Base.ReshapedArray{<:Any,<:Any,<:DeviceArray}, PermutedDimsArray{<:Any,<:Any,<:Any,<:Any,<:DeviceArray}, _Flipped}

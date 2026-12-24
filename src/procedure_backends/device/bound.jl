@@ -84,6 +84,7 @@ function _try_step(run, w::_Walk, s)
         _measured(run, w)
     catch e
         e isa ProcedureError && rethrow()
+        e isa NeedsJulias && _no_bound(w, _step_name(s), " needs Julia's own arrays (", e.why, ")")
         _no_bound(w, _step_name(s), " fails on a path that the examples do not take (", first(sprint(showerror, e), 200), ")")
     end
 end

@@ -221,7 +221,7 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}
 Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{SharedArray{T},Int}, a, i)
 @inline _read(a::SharedArray, i::Int) = _get(a.array, i)
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
-@inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 include("unstored.jl")
 include("lists.jl")
 """
@@ -242,6 +242,8 @@ const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UI
 Base.@propagate_inbounds Base.getindex(a::DeviceArray, i::OtherInteger) = a[i % Int]
 Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) = a[i % Int] = value
 
+# What `similar` gives: one of Julia's own for entries that the arena has no buffer for.
+@inline _like(arena::Arena, ::Type{T}, dims) where {T} = _holds(arena, T) ? allocate(arena, T, dims) : Array{T}(undef, dims)
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
 const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
@@ -251,7 +253,7 @@ const Wrapped = Union{_Viewed, _Flipped}
 @inline _arena(x::Wrapped) = _arena(parent(x))
 include("within.jl")
 
-@inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 @inline function Base.fill!(a::StoredArray, value)
     for i in 1:length(a)
         _write!(a, value, i)

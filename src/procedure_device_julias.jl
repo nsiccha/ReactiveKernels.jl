@@ -17,11 +17,6 @@ _value_named(@nospecialize(x), mod) = x isa Union{Function,Type} ? x : nothing
 _value_named(x::GlobalRef, mod) = isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
 _value_named(x::Symbol, mod) = _value_named(GlobalRef(mod, x), mod)
 function _value_named(x::Expr, mod)
-    if Meta.isexpr(x, :curly)
-        parts = Any[a isa Union{Symbol,GlobalRef,Expr} ? _value_named(a, mod) : a for a in x.args]
-        any(isnothing, parts) && return nothing
-        return try Core.apply_type(parts...) catch; nothing end
-    end
     Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol || return nothing
     within = _module_named(x.args[1], mod)
     within === nothing ? nothing : _value_named(GlobalRef(within, x.args[2].value), mod)
@@ -40,21 +35,22 @@ function _asks_for_a_type(k::PreparedKernel)
     nothing
 end
 const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
-# `own` are the names of variables, which name nothing in the module.
+# Only one whose answer differs for an array of the arena: it names a type of Julia's
+# arrays, also within another as in `Tuple{Vector{Float64},Int}`, or compares the types of
+# two values, as `typeof(x) == typeof(y)`. `own` are the names of variables, which name
+# nothing in the module.
 function _asks_for_a_type(ex, mod, own)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return nothing
     own = union(own, _bound_by(ex), _locals(ex, true))
     value(a) = a isa Symbol && a in own ? nothing : _value_named(a, mod)
+    names_julias(a) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(names_julias, a.args))
+    type_of_a_name(a) = Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol && value(a.args[1]) === typeof
     dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
     test = ex.head === :call || dotted ? value(ex.args[1]) : nothing
     if ex.head in (:comparison, :<:, :>:) || any(f -> f === test, _TYPE_TESTS)
         parts = dotted ? ex.args[2].args : test === nothing ? ex.args : ex.args[2:end]
-        types = map(value, parts)
-        any(T -> T isa Type && _has_julias(T), types) && return ex
-        # A type that only the run knows, as in `x isa eltype(rows)`.
-        test === isa && !(last(types) isa Type) && return ex
-        # `typeof(x) == typeof(y)`, but not beside the type of a number.
-        any(a -> Meta.isexpr(a, :call, 2) && value(a.args[1]) === typeof, parts) && !any(_no_array, types) && return ex
+        any(names_julias, parts) && return ex
+        count(type_of_a_name, parts) + (test === isa && first(parts) isa Symbol) > 1 && return ex
     end
     for a in ex.args
         asks = _asks_for_a_type(a, mod, own)
@@ -62,7 +58,6 @@ function _asks_for_a_type(ex, mod, own)
     end
     nothing
 end
-_no_array(@nospecialize(T)) = T isa Type && T <: Union{Number,AbstractString,AbstractChar,Symbol,Nothing,Missing}
 
 # A kernel as a callee: its code in the arena, or itself where that asks.
 function _in_arena_or_julia(k::PreparedKernel, in_arena)
