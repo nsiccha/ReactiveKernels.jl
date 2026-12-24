@@ -137,6 +137,22 @@ end
         externals = (; cells = prepare(plated; bound = (; x = y), want = :lp)))
 end
 
+# KernelAbstractions rebuilds a method's kernels with the arrays that a device reads.
+struct Elsewhere end
+KernelAbstractions.Adapt.adapt_storage(::Elsewhere, x::Array) = 1:length(x)
+bound_in(k::ReactiveKernels._DeviceKernel) = k.constants
+bound_in(k::ReactiveKernels._OwnResults) = bound_in(k.kernel)
+@testset "bound data moves to a device with its kernel" begin
+    p = Procedure(:density; inputs = [:beta => V], outputs = :a,
+        body = [Call(:a, KernelCallee(regression; bound = (; X = [1.0 2.0; 0.5 -1.0], y = [0.5, -1.0], s = 1.3), want = :lp), :beta)])
+    kernel = only(prepare_device(p, 2; storage = [Float64 => 64, Int => 0, Bool => 0]).callees)
+    for k in (kernel, ReactiveKernels._OwnResults(kernel))
+        there = KernelAbstractions.Adapt.adapt(Elsewhere(), k)
+        @test count(x -> x isa Array, bound_in(k)) == count(x -> x isa UnitRange, bound_in(there)) == 2
+        @test nameof(typeof(there)) === nameof(typeof(k))
+    end
+end
+
 @testset "a division by an exponential" begin
     p = Procedure(:scaled; inputs = [:x => V, :s => Float64], outputs = :lp,
         body = [Call(:lp, KernelCallee(log_scale; want = :lp), (:x, :s))])
