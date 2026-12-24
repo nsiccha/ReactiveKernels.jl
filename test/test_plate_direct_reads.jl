@@ -239,6 +239,14 @@ end
     total::Float64 = sum(cells)
     return total
 end
+# How often a program assigns each name.
+function assigned_names(x, counts = Dict{Symbol,Int}())
+    x isa ReactiveKernels._PlateProgram && return assigned_names(x.ast, counts)
+    x isa Expr || return counts
+    x.head === :(=) && x.args[1] isa Symbol && (counts[x.args[1]] = get(counts, x.args[1], 0) + 1)
+    foreach(a -> assigned_names(a, counts), x.args)
+    counts
+end
 @testset "a changed index is checked" begin
     # `k` is the row's group only where nothing else gives it a value.
     group(cell) = get(ReactiveKernels._plate_cell_definitions!(Dict{Symbol,Any}(), cell), :k, nothing)
@@ -301,6 +309,43 @@ end
         @test db ≈ [sum((z.*x)[g.==j]) / s for j in 1:groups]
         @test ds ≈ sum(abs2, z) / s - n / s
     end
+end
+
+@kernel row_index(y::Vector{Float64}, a::Float64) = begin
+    cells = plate(eachindex(y)) do i
+        a * y[i] + y[i]^2
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel row_between(y::Vector{Float64}, from::Int, to::Int) = begin
+    cells = plate(from:to) do i
+        y[i]^2
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@testset "cells over a range of indices" begin
+    y = sin.(1.0:37)
+    for k in native_forms(row_index, y, 0.4)
+        @test k(y, 0.4) ≈ sum(0.4 .* y .+ y .^ 2)
+        @test k(Float64[], 0.4) == 0
+    end
+    for k in native_forms(row_between, y, 2, 37)
+        @test k(y, 2, 37) ≈ sum(abs2, y[2:37])
+        @test k(y, 50, 40) == 0
+        for (from, to) in ((0, 3), (30, 38), (typemin(Int), typemin(Int) + 2))
+            @test_throws BoundsError k(y, from, to)
+        end
+    end
+    inside = ReactiveKernels._plate_rows_inside
+    @test inside(y, eachindex(y)) && inside(y, 2:37) && inside(y, 50:40) && inside(view(y, 3:9), 1:7)
+    @test !inside(y, 0:3) && !inside(y, 2:38) && !inside(view(y, 3:9), 1:8) && !inside(y, 1:2:9)
+    # Each of the two loops assigns names of its own: the passes read a name
+    # through its value only where it has one.
+    program = code_expr(prepare(row_index))
+    @test occursin("_plate_rows_inside", string(program))
+    @test all(==(1), [count for (name, count) in assigned_names(program) if occursin("plate_value", String(name))])
 end
 
 @testset "native Reverse through the direct and the extruded loop" begin

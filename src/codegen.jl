@@ -564,6 +564,10 @@ Base.@propagate_inbounds _plate_read(arg, index) =
     _indices_in_bounds(rows, 1, length(x))
 @inline _plate_rows_inside(x::SubArray{T,1,Array{T,N},<:Tuple,true}, rows::Array{Int}) where {T,N} =
     _indices_in_bounds(rows, 1, length(x))
+# The indices of `eachindex(x)`, `axes(x, 1)` or `2:n` are inside when both ends are.
+@inline _plate_rows_inside(x::Union{Array{T,1},SubArray{T,1,Array{T,N},<:Tuple,true}},
+                           rows::Union{Base.OneTo{Int},UnitRange{Int}}) where {T,N} =
+    isempty(rows) || first(rows) >= 1 && last(rows) <= length(x)
 @inline _plate_rows_inside(x, rows) = false
 
 # Base's `combine_axes(a1, a2, …)` for a lowered plate's batched operands. The
@@ -7618,10 +7622,8 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
     direct = Set{Symbol}(raw for (prepared, raw) in mapping if _any_of(a -> a === prepared, prepared_arguments))
     # The direct copy, and where its cells read `x[i]` at a row index `i` of
     # their own, the checks that let them do so without one of their own.
-    function direct_copy()
-        loop = _plate_direct_reads(_substitute_symbols(cell_loop, mapping), direct)
-        _plate_row_reads(loop, direct, shared)
-    end
+    direct_copy() = _plate_row_reads(
+        _plate_direct_reads(_substitute_symbols(cell_loop, mapping), direct), direct, shared)
     either(checks, direct_loop, loop) = Expr(:if,
         foldl((left, right) -> Expr(:&&, left, right), checks),
         Expr(:block, direct_loop), Expr(:block, loop))

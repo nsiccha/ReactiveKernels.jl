@@ -1091,7 +1091,8 @@ end
 # carries a further suffix where the plate stands in a cell that was embedded in
 # another plate's (`_rewrite_embedded`).
 _spf_produced(ex::Expr) = ex.head === :block && _any_of(ex.args) do a
-    Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol && occursin(_spf_mark() * "_count", String(a.args[1]))
+    name = Meta.isexpr(a, :(=), 2) ? a.args[1] : nothing
+    name isa Symbol && occursin(_spf_mark() * "_count", String(name))
 end
 
 # `arguments` are the names the body's function takes.
