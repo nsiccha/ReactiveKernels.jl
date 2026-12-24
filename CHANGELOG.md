@@ -24,6 +24,17 @@ are recorded in the git history only.
 
 ## 0.2.289
 
+- **Fixed:** a `js_source` module could return a wrong number, without an error,
+  for a tuple, a predicate such as `<(d)` or a view that is stored in a variable.
+  It read the values the tuple was built from again at each use, so a later
+  assignment or store changed the tuple. This swap gave `[2.0, 2.0]` for
+  `[1.0, 2.0]`:
+
+  ```julia
+  t = (x[1], x[2])
+  x[1] = t[2]
+  x[2] = t[1]
+  ```
 - **Fixed:** a `js_source` module raises the error of an operand that JavaScript
   would skip or that nothing reads. Before, it returned a value:
   - `ifelse(x > 0, log(x), 0.0)` gave `0.0` for `x = -1`. Julia computes both
@@ -33,8 +44,7 @@ are recorded in the git history only.
   - `x .+ sqrt(s)` gave an empty vector for an empty `x` and `s = -1`.
   - A helper that computes `log(x)` without using it, and `zero(log(x))`,
     ignored the error.
-
-  Export a module again to get this.
+- Export a module again to get both fixes.
 - A broadcast in a `js_source` module computes the numbers it reads once.
   `w ./ sum(w)` computed the sum again for every entry.
 
