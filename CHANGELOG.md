@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.304
+
+- **Faster** modules of `jax_source`. Export a module again to get this. The results do not change.
+  - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
+    `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
+    with the square of the length.
+  - `prepare_data` lays out a list of data matrices for a plate that multiplies each of them,
+    `X * beta`, if they have one number of columns. Every call looked up all their entries.
+
 ## 0.2.303
 
 - **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one

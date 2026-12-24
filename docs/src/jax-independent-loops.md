@@ -56,6 +56,14 @@ Any other loop keeps its order, one step after another. That includes a
 running total, a recurrence such as `out[i] = out[i - 1] + x[i]`, a write
 through an index vector, and an array that a caller passes in.
 
+Such a loop still need not carry an array it stores (since 0.2.304). For each
+array that meets the first three points, it carries only the entries that a
+step reads. A step may read a fixed number of steps back: `out[i - 1]`, or
+`out[i - 2, k]` in a loop that starts at 3 or later. The loop may carry other
+variables, as in `s = a * s + x[i]; out[i] = s`. An array that does not meet
+them is carried whole, and then the time of the gradient grows with the square
+of its length.
+
 A step may fail a runtime check, such as `sqrt` of a negative number. The
 module still reports the failure that the loop would meet first. If the steps
 have several different checks of values, and one of them is inside a branch or

@@ -2,7 +2,7 @@ module JAXRecurringStepTests
 # A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`. The loop carried the whole
 # array, so the derivative of each step was as long as the array, and the gradient's time
 # grew with the square of the length. The loop carries only the entries that a step reads
-# now, and returns the stored ones together.
+# now, and returns the stored ones together. So does a loop that stores a value it carries.
 
 using ReactiveKernels, Test
 include("jax_python.jl")
@@ -87,6 +87,58 @@ end
     end
     y
 end
+# A value that the loop carries, and each step stores.
+@traceable function carried_number(x, a)
+    y = zeros(length(x))
+    s = 0.5
+    for t in eachindex(x)
+        s = a * s + x[t]
+        y[t] = s
+    end
+    y .+ s
+end
+@traceable function carried_and_back(x, a)
+    y = copy(x)
+    s, n = 0, 0
+    for t in 2:length(x)
+        s += a * x[t]
+        n += x[t] > 0
+        y[t] = s + y[t - 1]
+    end
+    y .* s .+ n
+end
+@traceable function carried_vector(x, a)
+    out = zeros(2, length(x))
+    m = [a, 1.0]
+    for t in eachindex(x)
+        m = [0.5 * m[1] + a * m[2], x[t] - 0.2 * m[1]]
+        out[:, t] = m
+    end
+    vcat(vec(out), m)
+end
+@traceable function carried_in_place(x, a)
+    out = zeros(length(x), 2)
+    m = [a, 1.0]
+    for t in eachindex(x)
+        m[1] += a * m[2] + x[t]
+        m[2] *= 0.5
+        for j in 1:2
+            out[t, j] = m[j]
+        end
+    end
+    vcat(vec(out), m)
+end
+@traceable function shared_random_walk(x, a)
+    y = zeros(length(x))
+    low = Inf
+    for t in eachindex(x)
+        local step = a * x[t]
+        low = min(low, step)
+        low < -3 && throw(DomainError(low, "too low"))
+        y[t] = low + step
+    end
+    y
+end
 @traceable function past_the_end(x, a)
     y = zeros(length(x))
     for t in 2:length(x)
@@ -132,17 +184,10 @@ end
     end
     y
 end
-@traceable function carried_number(x, a)
-    y, s = zeros(length(x)), 0.5
-    for t in 2:length(x)
-        s = a * s + x[t]
-        y[t] = s + y[t - 1]
-    end
-    y
-end
 const RECURRING = (one_back, two_back, only_two_back, updated, some_steps, several_arrays, matrix_rows,
-                   matrix_columns, checked_values, past_the_end)
-const CARRIED = (data_steps_back, first_entry, one_ahead, writes_back, too_far_back, carried_number)
+                   matrix_columns, checked_values, carried_number, carried_and_back, carried_vector,
+                   carried_in_place, shared_random_walk, past_the_end)
+const CARRIED = (data_steps_back, first_entry, one_ahead, writes_back, too_far_back)
 for f in (RECURRING..., CARRIED...)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(x::V, a::Float64) = begin
         y = $f(x, a)
