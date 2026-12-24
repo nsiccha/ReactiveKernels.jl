@@ -261,7 +261,7 @@ function _with_arena_locals(ex, types, around)
     end
     ex.head === :call && _names_fill(ex.args[1], around.mod) &&
         return Expr(:call, GlobalRef(ProceduresDevice, :called), _ARENA, ex.args[1], map(go, ex.args[2:end])...)
-    traced = _traced_call(ex, around)
+    traced = _traced_with(ex, around)
     traced === nothing ||
         return Expr(:call, GlobalRef(@__MODULE__, :_call_traced), _ARENA, _reads_traced(around, traced), ex.args[1], map(go, ex.args[2:end])...)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)

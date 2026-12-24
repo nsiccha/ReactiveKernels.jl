@@ -159,21 +159,30 @@ _macro_name(name) = name isa GlobalRef ? name.name : Meta.isexpr(name, :., 2) &&
 # --- what only Julia's own arrays can do ------------------------------------------------
 
 # Whether the code makes an array longer or shorter, which one in the arena cannot become.
-_grows(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (ex.head in (:call, :.) && _last_name(ex.args[1]) in (:push!, :pushfirst!, :append!, :prepend!, :insert!, :resize!, :pop!, :popfirst!,
-        :popat!, :deleteat!, :keepat!, :splice!, :empty!, :sizehint!, :filter!, :unique!, :union!, :copy!) || any(_grows, ex.args))
+_grows(ex) = ex isa Expr && ex.head in (:quote, :inert) ? false :
+    _last_name(ex) in (:push!, :pushfirst!, :append!, :prepend!, :insert!, :resize!, :pop!, :popfirst!, :popat!, :deleteat!, :keepat!,
+        :splice!, :empty!, :sizehint!, :filter!, :unique!, :union!, :setdiff!, :intersect!, :symdiff!, :copy!) || ex isa Expr && any(_grows, ex.args)
 # What the source of a method says, by one walk over it. `julias`: with arrays of the arena
 # it would do something else than with Julia's own. It makes one longer, compares a type
 # with `Vector`, or makes a place for a `Vector`, where another array goes as a copy. And
 # `uses`: the functions and types of its module that it names, each with whether that is
 # all, so that what it gets as arguments is not to be seen. `own` are the names of
-# variables, `types` those that `where` binds to the type of an argument, and `arrays`
-# those of them that are the type of an array.
-function _read_source(body, mod, own, types, arrays)
-    found = (; julias = Ref(_grows(body)), uses = Any[], mod, types, arrays)
-    _read_source!(found, body, union!(Set{Symbol}(own), _locals(body, true)), true)
+# variables, and of the names `given` that `where` binds, `types` are those in the type of
+# an argument, and `arrays` those of them that are the type of an array.
+function _read_source(body, mod, names, given, signature)
+    bound = _type_variables!(Any[], signature)
+    types, arrays = Set{Symbol}(T.name for T in bound), Set{Symbol}(T.name for T in bound if T.ub <: AbstractArray)
+    found = (; julias = Ref(_grows(body)), uses = Any[], mod, given, types, arrays)
+    _read_source!(found, body, union!(Set{Symbol}(names), given, _locals(body, true)), true)
     (; julias = found.julias[], found.uses)
 end
+# In `AbstractVector{T}`, `T` is the type of an entry. One of numbers holds no array.
+_type_variables!(found, T) = T isa TypeVar ? (T.ub <: Number ? found : push!(found, T)) :
+    Base.isvarargtype(T) ? _type_variables!(found, Base.unwrapva(T)) :
+    (D = Base.unwrap_unionall(T)) isa DataType && !(D <: AbstractArray) ? foldl(_type_variables!, D.parameters; init = found) : found
+_holds_no_array(@nospecialize(T)) = T isa Type && typeintersect(T, AbstractArray) === Union{}
+_functions_held(x) = ()
+_functions_held(x::Union{Tuple,NamedTuple,AbstractVector,AbstractDict}) = Iterators.filter(v -> v isa Function, values(x))
 const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 function _read_source!(found, ex, own, passed)
     walk(a, own = own, passed = true) = _read_source!(found, a, own, passed)
@@ -186,21 +195,31 @@ function _read_source!(found, ex, own, passed)
         _names_array(ex, found.mod) && return julias()
         value = _value_named(ex, found.mod)
         value isa Union{Function,Type} && push!(found.uses, (value, passed))
+        foreach(f -> push!(found.uses, (f, true)), _functions_held(value))
         return value === nothing && ex isa Expr ? walk(ex.args[1]) : nothing
     end
     ex.head in (:quote, :inert) && return nothing
     ex.head === :curly && _names_array(ex, found.mod) && return julias()
-    # Of a type that is declared there is no more to know than `_with_arena_locals` does.
-    ex.head === :(::) && return length(ex.args) == 2 ? walk(ex.args[1]) : nothing
+    if ex.head === :(::)
+        # `_with_arena_locals` sees to the names that are declared as an array.
+        _names_array(ex.args[end], found.mod) || !_mentions_array(ex.args[end], found.mod, found.types) || julias()
+        return length(ex.args) == 2 ? walk(ex.args[1]) : nothing
+    end
     if ex.head in (:call, :comparison, :(<:), :(>:))
         callee = ex.head === :call ? ex.args[1] : nothing
         Meta.isexpr(callee, :curly) && (foreach(walk, callee.args[2:end]); callee = callee.args[1])
         value = variable(callee) ? nothing : _value_named(callee, found.mod)
         value isa Union{Function,Type} ? push!(found.uses, (value, false)) : callee === nothing || walk(callee)
-        a_type(a) = a isa Symbol && a in found.types || Meta.isexpr(a, :call, 2) && _last_name(a.args[1]) === :typeof
-        (ex.head !== :call || any(g -> g === value, _TYPE_TESTS)) && any(a_type, ex.args) && julias()
+        given = ex.args[(ex.head === :call ? 2 : 1):end]
+        if ex.head !== :call || any(g -> g === value, _TYPE_TESTS)
+            holds_type = ex.head in (:(<:), :(>:)) || any(g -> g === value, (<:, >:)) ? given : value === isa ? given[2:end] : ()
+            a_type(a) = a isa Symbol ? a in found.types || a in own && !(a in found.given) && a in holds_type :
+                Meta.isexpr(a, :call, 2) && _last_name(a.args[1]) === :typeof
+            any(a_type, given) && !any(a -> !variable(a) && _holds_no_array(_value_named(a, found.mod)), given) && julias()
+        end
+        any(g -> g === value, (eltype, ndims)) && filter!(a -> !(a isa Symbol && a in found.arrays), given)
         once = any(g -> g === value, _AT_ONCE)
-        return foreach(a -> walk(a, own, !once), ex.args[(ex.head === :call ? 2 : 1):end])
+        return foreach(a -> walk(a, own, !once), given)
     elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
         walk(ex.args[1], own, false)
         return walk(ex.args[2])
@@ -210,9 +229,10 @@ function _read_source!(found, ex, own, passed)
     elseif _assigns(ex) || ex.head === :kw
         foreach(walk, _places(ex.args[1]))
         return walk(ex.args[2])
-    elseif ex.head in (:for, :let, :generator)
+    elseif ex.head in (:for, :let, :generator, :while)
         # What gives a name its value does not see that name.
-        within = inside(_bound_by(ex))
+        within = inside(_bound_by(ex), _locals(ex.args[ex.head === :generator ? 1 : 2], true))
+        ex.head === :while && (walk(ex.args[1]); return walk(ex.args[2], within))
         clauses(a) = Meta.isexpr(a, :(=)) ? walk(a.args[2]) :
             Meta.isexpr(a, :filter) ? (walk(a.args[1], within); foreach(clauses, a.args[2:end])) :
             Meta.isexpr(a, :block) ? foreach(clauses, a.args) : nothing
@@ -232,6 +252,15 @@ _places(target) = target isa Symbol ? () : Meta.isexpr(target, (:(::), :...)) ? 
 _takes_julias(ex, mod) = ex isa Expr && (ex.head === :(::) ? _names_array(ex.args[end], mod) : any(a -> _takes_julias(a, mod), ex.args))
 # A type that takes an `Array` and no array of the arena, also `DenseVector`.
 _is_julias(@nospecialize(T)) = T isa Type && T !== Union{} && any(U -> U isa Type && U <: DenseArray || _declares_array(U), Base.uniontypes(Base.unwrap_unionall(T)))
+# The same for a type that holds some: a tuple, an array, a dictionary.
+_has_julias(@nospecialize(T)) = T isa TypeVar ? _has_julias(T.ub) : Base.isvarargtype(T) ? _has_julias(Base.unwrapva(T)) : _is_julias(T) || _holds_julias(T)
+_holds_julias(@nospecialize(T)) = T isa Type && T !== Union{} && any(Base.uniontypes(Base.unwrap_unionall(T))) do U
+    U = Base.unwrap_unionall(U)
+    U isa DataType && U <: Union{Tuple,NamedTuple,AbstractArray,AbstractDict,Pair,Ref} && any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_julias(P), U.parameters)
+end
+# Whether a declared type names a `Vector` somewhere, or one of `types`.
+_mentions_array(T, mod, types) = Meta.isexpr(T, :curly) ? any(a -> _mentions_array(a, mod, types), T.args) :
+    T isa Symbol && T in types || _has_julias(_value_named(T, mod))
 # Whether a function or a type needs Julia's own arrays that some code calls, or with
 # `passed` only names.
 _needs_julias(@nospecialize(x), passed, known) = false
@@ -242,7 +271,7 @@ function _needs_julias(@nospecialize(f::Function), passed, known)
 end
 function _needs_julias(@nospecialize(T::Type), passed, known)
     (T isa Union || T === Union{} || passed) && return false
-    T <: Array && return _is_julias(eltype(T))
+    _holds_julias(T) && return true
     D = Base.unwrap_unionall(T)
     D isa DataType && !_ours_or_julias(parentmodule(D)) && isstructtype(D) && !isabstracttype(D) && any(_is_julias, fieldtypes(D))
 end
@@ -255,6 +284,13 @@ function _traced_call(ex, around::_Surroundings)
     Meta.isexpr(ex, :call) && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
     _traced_by_name(ex.args[1], around)
 end
+# The same for one that a kernel gives a function which needs Julia's own arrays: it is
+# called without its code, so that it makes those.
+function _traced_with(ex, around::_Surroundings)
+    t = _traced_call(ex, around)
+    t === nothing || around.mod !== nothing || !any(a -> _needs_julias(_function_named(a, nothing), true, around.known), ex.args[2:end]) ? t : _without_code(t)
+end
+_without_code(t::_TracedFunction{F,A}) where {F,A} = _TracedFunction{F,A,Tuple{}}(t.f, ())
 function _traced_by_name(name, around)
     f = name isa Symbol && name in around.scope ? nothing : _function_named(name, around.mod)
     f === nothing || f isa _Fill ? nothing : _traced(f, around.known)
@@ -314,8 +350,7 @@ function _sources_of(@nospecialize(f), known)
             given = parameters isa NamedTuple ? collect(Symbol, keys(parameters)) : Symbol[]
             body = _plain_macros(body)
             result = findfirst(r -> r.source[4] == signature && is_now(r), results)
-            types = [T for T in map(T -> Base.isvarargtype(T) ? Base.unwrapva(T) : T, Base.unwrap_unionall(signature).parameters[2:end]) if T isa TypeVar && !(T.ub <: Number)]
-            read = _read_source(body, mod, [collect(Symbol, names); given], Set{Symbol}(T.name for T in types), Set{Symbol}(T.name for T in types if T.ub <: AbstractArray))
+            read = _read_source(body, mod, names, given, signature)
             push!(found, (; names, body, mod, signature, given, more, result = result === nothing ? nothing : results[result].source[2], read))
         end
         (; methods = found, signatures = Any[m.sig for m in all_methods])
@@ -336,7 +371,7 @@ _circle(@nospecialize(f), known) = (reached = _reached(f, known); f in reached ?
 _calls_julias(m, known) = m.read.julias || any(use -> _needs_julias(use..., known), m.read.uses)
 _calls_traced(m, known) = any(((g, _),) -> g isa Function && !_ours_or_julias(parentmodule(g)) && _traced(g, known) !== nothing, m.read.uses)
 # Whether a method makes arrays or declares some.
-_wants_code(m, body = _native_body(m)) = _makes_arrays(body) || _calls_fill(body, m.mod) || _calls_one_of(body) || _takes_julias(body, m.mod) || _only_julias(m.signature)
+_wants_code(m, body = _native_body(m)) = _names_array(m.result, m.mod) || _makes_arrays(body) || _calls_fill(body, m.mod) || _calls_one_of(body) || _takes_julias(body, m.mod) || _only_julias(m.signature)
 _native_body(m) = _kernel_native_body(m.body, m.mod, Set{Symbol}([collect(Symbol, m.names); m.given]))
 # A method with code for the arena; `nothing` for one that needs none, and `:julias` for one
 # that needs Julia's own arrays.
@@ -362,10 +397,10 @@ function _traced_method(m, known)
     code = _helper_record(arguments, code, mod, bindings)
     _TracedMethod{m.signature,m.more ? -length(names) : length(names),typeof(code)}(code)
 end
-# Whether an argument is declared as an `Array`, which no array of the arena is.
+# Whether an argument is declared as an `Array`, which no array of the arena is, or as a
+# type that holds some.
 _only_julias(signature) = any(Base.unwrap_unionall(signature).parameters[2:end]) do T
-    Base.isvarargtype(T) && (T = Base.unwrapva(T))
-    _is_julias(T isa TypeVar ? T.ub : T)
+    _has_julias(T)
 end
 
 # In place of `f(arguments...)`. The name may be another function's where the code runs.
@@ -377,8 +412,9 @@ end
     method = _method_called(t, arguments...)
     method === nothing && return ProceduresDevice.called(arena, t.f, arguments...)
     given = (_type_arguments(t.f, method, arguments...)..., _formals(method, arguments)...)
-    # What Base has for a `Vector` only fails for sure with another array.
-    _only_fails(method.code, arena, given...) && return ProceduresDevice.called(arena, t.f, arguments...)
+    # What Base has for a `Vector` only fails for sure with another array. Where a plain call
+    # reaches another method than the one that is meant, that one fails here.
+    _only_fails(method.code, arena, given...) && _reaches_meant(t, arguments...) && return ProceduresDevice.called(arena, t.f, arguments...)
     marks = ProceduresDevice.mark(arena)
     value = method.code(arena, given...)
     ProceduresDevice.returned(arena, marks, arguments, value)
@@ -393,6 +429,11 @@ function _signature_called(signatures, called)
     k = findfirst(S -> all(other -> other == S || Base.morespecific(S, other), fitting), fitting)
     k === nothing ? nothing : fitting[k]
 end
+_cannot_take(@nospecialize(F), arguments) = :(throw(ArgumentError($(string("the method of `", F.instance, "` for ", join(map(_stands_for, arguments), ", "),
+    " cannot take arrays that stand in an item's storage: mark it `@traceable`, without keyword arguments, defaults, arrays that grow or calls of itself")))))
+# Whether a plain call with the arena's arrays reaches the method that Julia calls.
+@inline @generated _reaches_meant(::_TracedFunction{F,A}, arguments::Vararg{Any,N}) where {F,A,N} =
+    _signature_called(fieldtypes(A), Tuple{F,arguments...}) == _signature_called(fieldtypes(A), Tuple{F,map(_stands_for, arguments)...})
 # The method that Julia calls with the arrays that the arena's stand for: one that has code
 # for the arena, or `nothing` for one of Julia's own that a plain call reaches too. A plain
 # call with the arena's arrays that reaches another one would give another value. Of a
@@ -403,9 +444,7 @@ end
     k === nothing || return :(getfield(t.methods, $k))
     reached = _signature_called(fieldtypes(A), Tuple{F,arguments...})
     (reached == S || reached !== nothing && isempty(fieldtypes(M))) && return nothing
-    why = string("the method of `", F.instance, "` for ", join(map(_stands_for, arguments), ", "),
-        " cannot take arrays that stand in an item's storage: mark it `@traceable`, without keyword arguments, defaults, arrays that grow or calls of itself")
-    S === nothing ? nothing : :(throw(ArgumentError($why)))
+    S === nothing ? nothing : _cannot_take(F, arguments)
 end
 # What `where` binds, from the record of that method. (Written as a parameter of a type, a
 # signature can lose it.)

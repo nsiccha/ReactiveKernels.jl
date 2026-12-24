@@ -899,6 +899,21 @@ end
 @traceable device_same_type(x::V) where {V<:AbstractVector} = (y = [v for v in x]; (y isa V ? 1.0 : 2.0) + (typeof(y) == typeof(x) ? 10.0 : 20.0))
 @traceable device_same_types(x) = device_same_type([v for v in x])
 @traceable device_named_type(x) = (T = Vector{Float64}; y = [v for v in x]; y isa T ? 1.0 : 2.0)
+@traceable device_type_of(x) = (T = typeof(x); y = [v for v in x]; y isa T ? 1.0 : 2.0)
+@traceable device_types_of(x) = device_type_of([v for v in x])
+# A place for a `Vector`, where another array would go as a copy.
+@traceable device_place(x::V) where {V<:AbstractVector} = (z = [2v for v in x]; y::V = z; y[1] = 0.0; sum(z))
+@traceable device_places(x) = device_place([v for v in x])
+const DeviceTable = Dict{Int,Vector{Float64}}
+@traceable device_table(x) = (z = [v for v in x]; d = DeviceTable(); d[1] = z; z[1] = 5.0; d[1][1])
+# A function that is not called where it stands.
+const DEVICE_RULES = (device_only, sum)
+@traceable device_rule(x) = DEVICE_RULES[1]([v for v in x])
+@traceable device_on_made(g, x) = g([v for v in x])
+@traceable device_folds(x) = sum(foldl(push!, x; init = Float64[]))
+device_both(p) = 1.0
+device_both(p::Tuple{Vector{T},Vector{T}}) where {T} = 2.0
+@traceable device_pairs(x) = (y = [v for v in x]; device_both((y, y)))
 @traceable device_copies(x) = (y = Float64[]; copy!(y, x); sum(y))
 # Functions that call themselves or each other, also with methods for other arguments: a
 # test in the first is the test of all that calls it.
@@ -944,6 +959,13 @@ end
     same_type::Float64 = device_same_types(x)
     named_type::Float64 = device_named_type(x)
     copies::Float64 = device_copies(x)
+    types_of::Float64 = device_types_of(x)
+    places::Float64 = device_places(x)
+    table::Float64 = device_table(x)
+    rule::Float64 = device_rule(x)
+    on_made::Float64 = device_on_made(device_only, x)
+    folds::Float64 = device_folds(x)
+    pairs::Float64 = device_pairs(x)
     extends::Float64 = device_extends(x)
 end
 # Functions that run later than where they stand, or read what may have no value; a pair as
@@ -1017,6 +1039,20 @@ end
 @traceable device_zeroes(x) = (y = [v for v in x]; device_zeroed!(y); device_total(y))
 device_weights(y::Vector{Float64}) = y ./ sum(y)
 @traceable device_spread(x, device_weights) = sum([v for v in x] .* device_weights)
+# A declared result; and types and names that say nothing about arrays.
+@traceable function device_same(x)::Vector{Float64}
+    x
+end
+@traceable device_written(x) = (y = [v for v in x]; z = device_same(y); z[1] = 0.0; sum(y))
+@traceable function device_of_entries(x::V, shift::T) where {V<:AbstractVector,T}
+    y, total = zeros(eltype(V), 2), 0.0
+    for v in x
+        device_weights = v - (T === Float64 ? shift : 0.0)
+        total += device_weights^2
+    end
+    y[1] = total
+    typeof(total) == Float64 ? sum(y) : 0.0
+end
 @traceable function device_local_pair(x)
     local (y::Vector{Float64}, s) = (x .* 2, 3.0)
     sum(y) + s
@@ -1068,6 +1104,8 @@ end
     local_pair::Float64 = device_local_pair(x)
     zeroes::Float64 = device_zeroes(x)
     spread::Float64 = device_spread(x, x)
+    written::Float64 = device_written(x)
+    of_entries::Float64 = device_of_entries(x, 0.5)
     chooses::Float64 = device_chooses(x, 1)
     integrates::Float64 = device_integrates(x)
     later::Float64 = device_later(x)
@@ -1093,6 +1131,12 @@ end
 device_unmarked(x::Vector{Float64}) = -sum(x)
 @kernel calls_unmarked(x::Vector{Float64}) = begin
     out::Float64 = device_unmarked(x)
+end
+@traceable device_first(y) = -1.0
+@traceable device_first(y::Vector{Float64}) = throw(DomainError(y[1]))
+@traceable device_first_made(x) = device_first([v for v in x])
+@kernel calls_first(x::Vector{Float64}) = begin
+    out::Float64 = device_first_made(x)
 end
 @kernel calls_each(x::Vector{Float64}) = begin
     out::Float64 = device_each(x)
@@ -1135,6 +1179,8 @@ end
     @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
     @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_unmarked, (:out,), (x,)))(x)
     @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_chosen, (:out,), (x,)))(x)
+    # A method that always throws does so, also beside one that does not.
+    @test_throws ReactiveKernels.Procedures.ProcedureError prepare_nonallocating(plated_method(calls_first, (:out,), (x,)))(x)
     @test_throws "calls of itself" prepare_nonallocating(plated_method(calls_each, (:out,), (x,)))(x)
     # The code is that of the method that Julia has when the method is prepared.
     now() = Base.invokelatest() do
