@@ -663,7 +663,7 @@ function _cpp_plan_function_call(ctx, p, args)
     length(args) == length(p.have) || return nothing
     any(a -> a isa _CppCellRows, args) && return nothing
     # The reads of the plan `_cpp_plan_body!` lowers.
-    reads = get!(() -> _cpp_plan_reads(_gathered_sum_plan(p)), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
+    reads = get!(() -> _cpp_plan_reads(_gathered_sum_plan(p)).counts, ctx.helpers.cache, (:plan_reads, _CppSame(p)))
     keys = _cpp_plan_field_keys(ctx, p)
     signature = Any[]
     sole = Bool[]
@@ -1940,7 +1940,7 @@ end
 # -Wunused-variable and -Wunused-but-set-variable report otherwise. Julia code
 # leaves one where it never reads a name, where a translation reads only a
 # value's type (`zero(x)`, a test for `nothing`), and where a stable rewrite
-# reads a producer's operand instead (`log(s)` of `s = exp(u)` reads `u`).
+# reads a producer's operand instead and the producer stays (`_cpp_plan_reads`).
 _cpp_finished(ctx, body::String) = _cpp_mark_unread(_cpp_resolve_branch_locals(ctx, body))
 # `auto x = …;`, `auto&& x = …;` and a conditional's `T x{};`, each on a line of
 # its own, as a store `x = …;` is.
@@ -4239,6 +4239,10 @@ end
 Emission.translated_value(scope::_CppStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
 Emission.enclosing_value(::_CppStableScope, ::Graph, ::Value) = nothing
 Emission.translated_type(::_CppStableScope, x) = _cpp_operand_type(x)
+# The value of a recipe that the body leaves out, as nothing reads it
+# (`_cpp_plan_reads`). A recipe that names it is lowered without it.
+struct _CppUnread end
+Emission.translated_type(::_CppStableScope, ::_CppUnread) = Any
 
 # A recipe's computation through RK's stable algebraic rewrites
 # (`stable_rewrites.jl`, on unless `simplify = false`), as `jax_source`
@@ -4249,12 +4253,14 @@ Emission.translated_type(::_CppStableScope, x) = _cpp_operand_type(x)
 # the helpers it calls (`_rk_log_of`, …) lower from their recorded sources.
 # The recipe then reads a producer's operand after the producer did, so that
 # read counts for the operand (`_cpp_plan_reads`): its storage may not pass on
-# to the producer's result.
+# to the producer's result. An operation that may read an argument again keeps
+# the storage of what its stable form reads too (`_cpp_takes_storage`).
 # `nothing` when no rule applies: the recipe lowers as written.
 function _cpp_stable_recipe(ctx, scope, plan::Plan, recipe::Recipe, args, captures)
     stable = _cpp_stable_form(scope, plan, recipe, args)
     stable === nothing && return nothing
     (; expr, names, values, mod) = stable
+    _cpp_takes_storage(recipe.op) || _each(v -> _cpp_end_expiry!(ctx, v), values)
     _cpp_lambda(ctx, expr; locals = Dict{Symbol,Any}(_zip(names, values)), mod, captures, arguments = names)
 end
 # The rewritten expression of `recipe` with the names and values it reads and
@@ -4276,21 +4282,38 @@ function _cpp_stable_form(scope, plan::Plan, recipe::Recipe, args)
 end
 
 # The scope that names the graph values a stable form reads, before any of them
-# is lowered. Without their types, a typed local that might round its value is
-# taken to hold it unchanged (`_stable_rounds`), so a form is never missed.
-struct _CppStableReads end
-Emission.translated_value(::_CppStableReads, ::Graph, v::Value) = v
+# is lowered: those of `known`, which the plan's body then holds. Their types are
+# not known yet, so `rounds` records that a typed local might round its value
+# (`_stable_rounds`), and the form found may not be the one the body lowers.
+struct _CppStableReads
+    known::Set{ValueId}
+    rounds::Base.RefValue{Bool}
+end
+Emission.translated_value(scope::_CppStableReads, g::Graph, v::Value) = canon_id(g, v.id) in scope.known ? v : nothing
 Emission.enclosing_value(::_CppStableReads, ::Graph, ::Value) = nothing
-_stable_rounds(::_CppStableReads, ::Recipe, values) = false
-# The values that `recipe` reads in its stable form beside its inputs: operands
-# of the recipes that computed those inputs.
-function _cpp_stable_operands(plan::Plan, recipe::Recipe)
-    id(v) = canon_id(plan.graph, v.id)
-    any(v -> haskey(plan.producer, id(v)), recipe.inputs) || return ()
-    stable = _cpp_stable_form(_CppStableReads(), plan, recipe, Any[recipe.inputs...])
-    stable === nothing && return ()
-    inputs = Set{ValueId}(id(v) for v in recipe.inputs)
-    unique(id, Value[v for v in stable.values if !(id(v) in inputs)])
+function _stable_rounds(scope::_CppStableReads, r::Recipe, values)
+    _rounding_local(_assigned_type(r, only(r.outputs))) && (scope.rounds[] = true)
+    false
+end
+# The values that `recipe` reads where a plan's body lowers it, one for each
+# name that reads it: its inputs, or what its stable form reads instead. A form
+# that depends on types not known yet may read any input, and any operand of the
+# recipes that computed the inputs.
+function _cpp_recipe_reads(plan::Plan, recipe::Recipe, known)
+    inputs = Value[recipe.inputs...]
+    any(v -> haskey(plan.producer, canon_id(plan.graph, v.id)), inputs) || return inputs
+    # A branch with no lazy source has no stable form (`_cpp_branch_recipe`).
+    recipe.op isa _KernelSourceOp && recipe.op.f isa _KernelBranch &&
+        !(recipe.source isa Expr && recipe.source.head in (:if, :&&, :||)) && return inputs
+    scope = _CppStableReads(known, Ref(false))
+    stable = _cpp_stable_form(scope, plan, recipe, Any[inputs...])
+    scope.rounds[] || return stable === nothing ? inputs : Value[stable.values...]
+    operands = Value[]
+    _each(inputs) do v
+        producer = _stable_producer(scope, plan, v)
+        producer === nothing || append!(operands, producer[2])
+    end
+    Value[inputs; operands]
 end
 
 # A source record is lowered from its generated body, the code native runs.
@@ -4399,7 +4422,8 @@ end
 # `first_cell` names the shared work of a plate's cell that the first cell alone
 # computes (`_source_first_cell_values`), with the test for that cell and the
 # lines ahead of the loop, which declare the locals that hold it. `kept` holds
-# values that code after the body reads, so no recipe takes over their storage.
+# values that code after the body reads, so each is computed and no recipe takes
+# over its storage.
 function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = ())
     _has_plate_cells(plan) && (plan = _cell_row_plan((parts...) -> _cpp_error(ctx, parts...), plan,
         Any[_cpp_operand_type(values[canon_id(plan.graph, v.id)]) for v in plan.have]))
@@ -4414,17 +4438,17 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
     # A value whose storage only it holds passes that storage on where one
     # recipe input, and no WANT, reads it (`_cpp_pass_storage!`). A check is
     # proved from types (`_cpp_authored_check`) and reads no runtime value.
-    reads = _cpp_plan_reads(plan)
-    for v in kept
-        id = canon_id(plan.graph, v.id)
-        reads[id] = get(reads, id, 0) + 1
-    end
+    reads, unread = _cpp_plan_reads(plan, kept)
     for (id, value) in values
         get(reads, id, 0) == 1 || _cpp_end_expiry!(ctx, value)
     end
     check_ready!()
     scope = _CppStableScope(values)
     for (k, recipe) in enumerate(plan.recipes)
+        if length(recipe.outputs) == 1 && canon_id(plan.graph, only(recipe.outputs).id) in unread
+            values[canon_id(plan.graph, only(recipe.outputs).id)] = _CppUnread()
+            continue
+        end
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[_cpp_current(ctx, values[canon_id(plan.graph, v.id)], v.name) for v in recipe.inputs]
         any(a -> a isa _CppLazyArray, args) && _cpp_read_steps!(ctx, scope, plan, recipe, args, values)
@@ -4551,18 +4575,47 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
     Any[_cpp_current(ctx, _cpp_value(ctx, values[canon_id(plan.graph, v.id)]), v.name) for v in plan.want]
 end
-# How many times the plan's recipes and WANTs read each value. A recipe that
-# lowers in its stable form reads operands of its producers too: `log.(b)` of
-# `b = exp.(a)` reads `a`, after `exp.(a)` did.
-function _cpp_plan_reads(plan)
-    reads = Dict{ValueId,Int}()
-    read!(v) = (id = canon_id(plan.graph, v.id); reads[id] = get(reads, id, 0) + 1)
+# How the plan's body reads its values:
+# - `counts`: how many times its recipes, its WANTs and `kept` read each. A
+#   recipe that lowers in its stable form reads operands of its producers:
+#   `log.(b)` of `b = exp.(a)` reads `a`, after `exp.(a)` did. Its own inputs
+#   count too, so that a value passes its storage on only where nothing else
+#   names it.
+# - `unread`: the values that nothing reads once those forms are chosen, and
+#   whose recipes can go (`_stable_droppable`), as native drops their statements.
+#   The body computes none of them, and what only their recipes read is not read.
+#   A value that no recipe names is one that code after the body reads.
+function _cpp_plan_reads(plan, kept = ())
+    id(v) = canon_id(plan.graph, v.id)
+    known = Set{ValueId}(id(v) for v in plan.have)
+    named = Set{ValueId}()
+    reads = Vector{Value}[]
     _each(plan.recipes) do r
-        _each(read!, r.inputs)
-        _each(read!, _cpp_stable_operands(plan, r))
+        push!(reads, _cpp_recipe_reads(plan, r, known))
+        _each(v -> push!(named, id(v)), r.inputs)
+        _each(v -> push!(known, id(v)), r.outputs)
     end
-    _each(read!, plan.want)
-    reads
+    counts, needed, unread = Dict{ValueId,Int}(), Set{ValueId}(), Set{ValueId}()
+    count!(v) = (counts[id(v)] = get(counts, id(v), 0) + 1; nothing)
+    for values in (plan.want, kept), v in values
+        count!(v)
+        push!(needed, id(v))
+    end
+    for check in plan.checks, a in check.args
+        a isa Value && push!(needed, id(a))
+    end
+    for k in reverse(eachindex(plan.recipes))
+        r = plan.recipes[k]
+        if all(v -> id(v) in named && !(id(v) in needed), r.outputs) && _stable_droppable(r)
+            push!(unread, id(only(r.outputs)))
+            continue
+        end
+        read = Set{ValueId}(id(v) for v in reads[k])
+        union!(needed, read)
+        _each(count!, reads[k])
+        _each(v -> id(v) in read || count!(v), r.inputs)
+    end
+    (; counts, unread)
 end
 # For each HAVE input of `plan`, the fields its recipes read, each once and
 # only field by field, or `nothing` where it is read whole: by a WANT, an input

@@ -18,7 +18,8 @@ element type and length; an operand of extent 1 under a longer result keeps
 its array, and so does a name read again, in a loop, or whole by each entry,
 as `Ref(z)` is. A statement computed in a stable form reads the array too: for
 `b = exp.(a)` and `c = log.(b)`, `c` is computed from `a`, so `a` keeps its
-array. A plan recipe that calls a function hands such storage to the
+array for `c`. From 0.2.309 `exp.(a)` is then left out if nothing else reads
+`b`, as in Julia. A plan recipe that calls a function hands such storage to the
 function's recorded source, as a call in a source body does.
 
 A vertical `vcat` computes its last dotted operand, when only names and
