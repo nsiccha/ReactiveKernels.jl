@@ -4175,14 +4175,49 @@ end
 #   - starts a loop whose number of steps is data: after a failed check that
 #     number can be anything, and a report that waits for the loop never comes;
 #   - returns.
-# An access in its empty-axis form (`_jax_empty_axis_select`) becomes a flag too.
+# An access in its empty-axis form (`_jax_empty_axis_select`) becomes a flag too,
+# and so do the checks of a branch that only checks (`_jax_lift_checks!`).
 # `reporting` names the module's helpers that do one of these.
 function _jax_gathered_checks(text::AbstractString, reporting::Set{String})
     count(_PY_CHECK_CALL, text) > 1 || return text
     used = Set{String}(m.match for m in eachmatch(_PY_NAME, text))
-    lines = _jax_gather_block(String.(split(text, '\n')), copy(reporting), used)
-    join(lines, '\n')
+    lines = _jax_lift_checks!(String.(split(text, '\n')), reporting)
+    gathered = _jax_gather_block(lines, copy(reporting), used)
+    gathered == lines ? text : join(gathered, '\n')
 end
+# Puts the checks of a branch that does nothing else (a helper's
+# `n < 50 || throw(...)`) in the place of the branch: each of them holds where
+# the branch is not taken (`_jax_check_held`).
+function _jax_lift_checks!(lines::Vector{String}, reporting::Set{String})
+    uses = Dict{String,Int}()
+    for line in lines, m in eachmatch(_PY_NAME, line)
+        uses[m.match] = get(uses, m.match, 0) + 1
+    end
+    lifted = true
+    while lifted    # A branch may only check once those inside it are gone.
+        lifted = false
+        i = 0
+        while (i = findnext(line -> occursin(_PY_ARM, line), lines, i + 1)) !== nothing
+            margin, arm = match(_PY_ARM, lines[i]).captures
+            stop = findnext(line -> !_jax_is_check(line, margin * "    "), lines, i + 1)
+            stop !== nothing && i + 1 < stop < length(lines) &&
+                lines[stop] == margin * "    return None" || continue
+            m = match(_PY_CHECKING_BRANCH, lines[stop+1])
+            m !== nothing && m[1] == margin && something(m[4], m[5]) == arm &&
+                uses[arm] == 2 && uses[m[2]] == 1 && !_jax_reports(m[3], reporting) || continue
+            splice!(lines, i:stop+1, [line[5:end] for line in lines[i+1:stop-1]])
+            lifted = true
+        end
+    end
+    lines
+end
+function _jax_is_check(line::String, margin::AbstractString)
+    m = match(_PY_CHECK_STATEMENT, line)
+    m !== nothing && m[1] == margin && m[3] == "_rk_check"
+end
+const _PY_ARM = r"^( *)def (\w+)\(\):$"
+const _PY_CHECKING_BRANCH =
+    r"^( *)(\w+) = jax\.lax\.cond\((.*), (?:lambda: None, (\w+)|(\w+), lambda: None)\)$"
 function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::Set{String})
     first_line = findfirst(!isempty, lines)
     first_line === nothing && return lines
