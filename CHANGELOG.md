@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.287
+
+- `flatppl_source` translates a plate that iterates a number beside its vectors
+  when a cell makes a small vector or runs a scan, as in
+  `plate(w, a) do p, s; r = [p]; s * r[1]; end`. Before, this stopped with
+  `a plate whose cells need whole arrays must iterate over vectors`, unless the
+  cell captured the number.
+
 ## 0.2.286
 
 - JAX, C++, JavaScript and FlatPPL each have a package: `ReactiveKernelsJAX`,

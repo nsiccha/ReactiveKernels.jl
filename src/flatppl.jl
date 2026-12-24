@@ -1837,8 +1837,9 @@ end
 function recipe!(ctx, r, args)
     op = r.op
     if RK.recipe_kind(r) === :plate
-        # Shared arrays stay whole until a gather indexes them.
-        shared = RK._plate_atomic(op)
+        # Shared arrays stay whole until a gather indexes them. Every cell also reads
+        # the same number, whether the plate iterates it or the cell captures it.
+        shared = union(RK._plate_atomic(op), findall(x -> x isa Term && x.n === nothing, args))
         # A plate over a tuple has one cell per entry.
         args = [x isa Tuple && !(j in shared) ? tuple_column(ctx, x) : x for (j, x) in enumerate(args)]
         if length(args) == 1 && only(args) isa ScanRows && isempty(shared)
