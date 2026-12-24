@@ -229,12 +229,18 @@ function _jax_lane_value(id::ValueId, cg::Graph, made, port_of, data_ports, mod:
     p == 0 || return p in data_ports ? _jax_lane_port(p) : nothing
     r = get(made, id, nothing)
     # A declared type would convert the value.
-    r !== nothing && r.op isa _KernelSourceOp && _has_source(r) && _jax_source_module(r.op) === mod &&
-        _assigned_type(r, only(r.outputs)) === Any || return nothing
+    r !== nothing && _assigned_type(r, only(r.outputs)) === Any || return nothing
+    inputs = Any[_jax_lane_value(canon_id(cg, v.id), cg, made, port_of, data_ports, mod) for v in r.inputs]
+    if r.op isa Function && !(r.op isa _KernelSourceOp)
+        # One call, `y <= lo`, is the function itself.
+        callee = GlobalRef(Base, nameof(r.op))
+        return _jax_lane_total_callee(callee, mod) && getglobal(Base, callee.name) === r.op &&
+            !isempty(inputs) && !any(isnothing, inputs) ? Expr(:call, callee, inputs...) : nothing
+    end
+    r.op isa _KernelSourceOp && _has_source(r) && _jax_source_module(r.op) === mod || return nothing
     names = _recipe_source_names(r)
     length(names) == length(r.inputs) || return nothing
-    values = Dict{Symbol,Any}(n => _jax_lane_value(canon_id(cg, v.id), cg, made, port_of, data_ports, mod)
-                              for (n, v) in _zip(names, r.inputs))
+    values = Dict{Symbol,Any}(_zip(names, inputs))
     known = Set{Symbol}(n for (n, v) in values if v !== nothing)
     _jax_lane_data_condition(r.source, known, Set(keys(values)), mod) || return nothing
     _jax_lane_with_values(_jax_lane_unwrap(r.source), values)

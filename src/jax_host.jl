@@ -2699,6 +2699,15 @@ def _rk_prepare_row_layout(*operands):
     offsets = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(counts, dtype=np.int64)))
     return counts, offsets, StaticInt(int(counts.max(initial=0))), StaticInt(int(offsets[-1]))
 """),
+    # Where the entries of rows with such a layout are, among rows padded to `width`,
+    # which is 0 for rows that are missing or do not fit together.
+    :row_positions => ("_rk_row_positions", """
+def _rk_row_positions(layout):
+    if layout is None:
+        return np.zeros(0, dtype=np.int64), StaticInt(0)
+    counts, _, width, _ = layout
+    return np.flatnonzero(np.arange(max(width, 1)) < counts[:, None]), StaticInt(max(width, 1))
+"""),
     :map_rows => _JAX_MAP_SCHEDULE,
     :padded_map_rows => _JAX_MAP_SCHEDULE,
     :record_rows => ("_rk_record_rows", """

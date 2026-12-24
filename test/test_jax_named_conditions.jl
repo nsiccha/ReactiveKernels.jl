@@ -23,6 +23,18 @@ check(name, kernel, args, have; data = have[2:end]) =
     total = sum(values)
     return total
 end
+# Names from names, single calls among them.
+@kernel named_chain(u::V, y::V, lo::V) = begin
+    values = plate(y, lo, Ref(u)) do yi, li, u
+        gap = yi - li
+        size = abs(gap)
+        near = size <= 0.6
+        low = gap <= 0
+        near ? (low ? u[1] * exp(gap) : u[2]) : low ? sin(u[2] * size) : u[1] - gap
+    end
+    total = sum(values)
+    return total
+end
 @kernel from_named_numbers(u::V, y::V, lo::V) = begin
     values = plate(y, lo, Ref(u)) do yi, li, u
         gap = yi - li
@@ -74,7 +86,7 @@ end
     total = sum(values)
     return total
 end
-for k in (:named, :from_named_numbers, :guarded, :on_a_parameter, :declared)
+for k in (:named, :named_chain, :from_named_numbers, :guarded, :on_a_parameter, :declared)
     kernel = getfield(@__MODULE__, k)
     check(string(k), kernel, (U, Y, LO), (:u, :y, :lo))
     check("$k, without data", kernel, (U, Y, LO), (:u, :y, :lo); data = ())
@@ -87,7 +99,7 @@ check("in rows", in_rows, (U, [[0.5, 1.5], [2.0], Float64[]], [[1.0, 1.0], [2.5]
 end
 
 source(k; data = (:y, :lo)) = jax_source(k; have = (:u, :y, :lo), want = :total, data).text
-@testset "cells are sorted by the named condition of $k" for k in (:named, :from_named_numbers, :guarded)
+@testset "cells are sorted by the named condition of $k" for k in (:named, :named_chain, :from_named_numbers, :guarded)
     text = source(getfield(@__MODULE__, k))
     @test occursin("values_lane_order", text)
     @test !occursin("jax.lax.cond(", last(split(text, "\ndef kernel("; limit = 2)))

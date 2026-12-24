@@ -2429,6 +2429,7 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
     origin = kept == 0 && !target ? _jax_selected_origin(x, T, index) : nothing
     if _jax_nested_rows(x.T)
         lengths = map(select, _jax_length_pair(x.extent))
+        _jax_group_rows(x) || _jax_array_bounds!(ctx, x, parts, values, nothing; rows = true)
         kept == 0 && return _jax_group_value(code, T, lengths..., origin)
         return _PyVal(code, T, false, "(" * join(lengths, ", ") * ")")
     end
@@ -2443,6 +2444,8 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
         isempty(i.extent) || (valid = "jnp.logical_or(~" * _jax_mask(i) * ", " * valid * ")")
         _jax_call(ctx, _runtime_check, [_PyVal("jnp.all(" * valid * ")", Bool),
             _PyVal(repr("BoundsError: row index exceeds the number of rows in the group"), BoundsError)])
+    elseif !_jax_group_rows(x)
+        _jax_array_bounds!(ctx, x, parts, values, nothing; rows = true)
     end
     if kept == 1 && length(values) == 1 && only(values) !== nothing && !isempty(only(values).extent)
         layout = x.origin isa _JaxMatrixCells ? x.origin : nothing
@@ -2499,15 +2502,16 @@ function _jax_axis_lengths(x::_PyVal, dim::Int, n::AbstractString)
 end
 # `empty_rows`, when not `nothing`, is the static condition under which the
 # caller reads no row along axis 1 and reports there any index selecting one
-# (`_jax_gather_result`'s stand-in for a gather from an empty axis).
-function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing)
-    ctx.host === nothing && eltype(x.T) <: Number || return
+# (`_jax_gather_result`'s stand-in for a gather from an empty axis). `rows` says that
+# the values select rows of a list of rows.
+function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing, rows::Bool = false)
+    ctx.host === nothing && (rows || eltype(x.T) <: Number) || return
     for (dim, i) in enumerate(values)
         i === nothing && continue
         i.T isa Type && _jax_eltype(i.T) <: Integer || continue
-        padded = !iszero(_jax_padded_axes(x) & (1 << (dim - 1)))
+        padded = !rows && !iszero(_jax_padded_axes(x) & (1 << (dim - 1)))
         n = padded ? x.extent : _jax_dim_code(ctx, x, dim)
-        lengths = _jax_axis_lengths(x, dim, n)
+        lengths = rows ? (n,) : _jax_axis_lengths(x, dim, n)
         scalar = !_jax_is_array(i.T)
         # On a nonempty axis both endpoints exist. The empty-axis check
         # already guards this read and can move with it before a branch.
@@ -9952,6 +9956,24 @@ function _jax_reduce_vcat(ctx::_JaxContext, x::_PyVal; nonempty::Bool = true)
     grouped && (flat = nothing)
     flat == _JAX_FULL_ROWS && return _PyVal("jnp.reshape(" * padded.code * ", (-1,))", Vector{E})
     in_cell = any(pr -> _is_authored_plate_op(last(pr).op), ctx.mod.path)
+    exact = flat !== nothing && get(ctx.scope.flat_positions, x.extent, nothing) === flat
+    located_entries(positions, width) = _PyVal(_jax_helper!(ctx, "_rk_located_entries", """
+def _rk_located_entries(rows, positions, width):
+    if rows.shape[1] != width:
+        positions = positions // width * rows.shape[1] + positions % width
+    return rows.ravel()[positions]
+""") * "(" * padded.code * ", " * positions * ", " * width * ")", Vector{E})
+    # The rows have the lengths of a prepared input, whose entries it has located.
+    exact && !isempty(flat.positions) && return located_entries(flat.positions, flat.width)
+    # `prepare_data` can locate the entries of rows whose lengths follow from several
+    # inputs, or that it selected.
+    key = grouped || in_cell || ctx.mod.layout === :chains ? nothing : _jax_padded_row_key(ctx, x.extent)
+    if key !== nothing
+        located = _jax_prepared_bound!(ctx, :row_positions, _jax_prepared_bound!(ctx, :row_layout, key, ""))
+        _jax_call(ctx, _runtime_check, [_PyVal(located * "[1] > 0", Bool, true),
+            _PyVal(repr("reduce(vcat, cells): the cells' rows are missing or do not fit together"), ArgumentError)])
+        return located_entries(located * "[0]", located * "[1]")
+    end
     flat === nothing && !grouped && !in_cell && _jax_error("flattening a ragged value whose lengths are not those of a ",
         "prepared ragged input (`prepare_data`) has no JAX translation", _jax_where(ctx))
     if grouped
@@ -9965,16 +9987,6 @@ function _jax_reduce_vcat(ctx::_JaxContext, x::_PyVal; nonempty::Bool = true)
         # native concatenation order and carry the valid count out of the cell.
         return _jax_index_values(ctx, _PyVal("jnp.ravel(" * padded.code * ")", Vector{E}),
                                   [_PyVal("jnp.ravel(" * mask * ")", Vector{Bool})])
-    end
-    if !isempty(flat.positions) && get(ctx.scope.flat_positions, x.extent, nothing) === flat
-        # The rows have the lengths of a prepared input, whose entries it has located.
-        located = _jax_helper!(ctx, "_rk_located_entries", """
-def _rk_located_entries(rows, positions, width):
-    if rows.shape[1] != width:
-        positions = positions // width * rows.shape[1] + positions % width
-    return rows.ravel()[positions]
-""")
-        return _PyVal(located * "(" * padded.code * ", " * flat.positions * ", " * flat.width * ")", Vector{E})
     end
     total = flat.total
     if flat.prefix != 0
@@ -15941,7 +15953,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound, :mask_positions, :rest_positions) ||
+    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :row_positions, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound, :mask_positions, :rest_positions) ||
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
@@ -16415,7 +16427,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             for (bn, kind, _) in _jax_prepared_bounds(mod)
                 occursin(Regex("\\b" * bn * "\\b"), body) || continue
                 push!(inputs, bn => _jax_prepared_aux_type(kind)); push!(input_locals, bn)
-                kind in (:row_layout, :map_rows, :padded_map_rows, :scan_rows, :subject_scan, :record_rows, :requested_rows, :partition_rows, :mask_positions, :rest_positions) && push!(schedules, bn)
+                kind in (:row_layout, :row_positions, :map_rows, :padded_map_rows, :scan_rows, :subject_scan, :record_rows, :requested_rows, :partition_rows, :mask_positions, :rest_positions) && push!(schedules, bn)
                 kind in (:record_rows, :requested_rows) && push!(optional_schedules, bn)
             end
             for ((pn, _), local_name) in _zip(inputs[keyword_from+1:end], input_locals[keyword_from+1:end])
