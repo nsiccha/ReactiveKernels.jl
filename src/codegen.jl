@@ -4980,12 +4980,14 @@ function _plate_contract_value_types(p::Plan; have_types = nothing, checked::Boo
 end
 
 # The values of `p` whose type Julia cannot know in the compiled program either:
-# it infers none (`types`) although it knows those of the recipe's inputs, or
-# one of these is such a value. A type that only the declaration leaves open
-# (`s::Real`) is known when the kernel is called. An untyped input of a cell
-# (`cell`) counts as unknown, since the enclosing plate may pass such a value.
-# Beside one, every copy of a cell loop stays in the program and looks the value
-# up at run time, and Enzyme differentiates them all.
+# it infers no single concrete type (`types`) although it knows those of the
+# recipe's inputs, or one of these is such a value. A type that only the
+# declaration leaves open (`s::Real`) is known when the kernel is called, and so,
+# mostly, is what a recipe computes from it (`2s`); that some helper's result
+# stays unknown even then is not seen here, which costs compile time only. An
+# untyped input of a cell (`cell`) counts as unknown, since the enclosing plate
+# may pass such a value. Beside one, every copy of a cell loop stays in the
+# program and looks the value up at run time, and Enzyme differentiates them all.
 function _plate_unknown_types(p::Plan, types::Dict{ValueId,Any}, cell::Bool)
     unknown = Set{ValueId}()
     known(id) = Base.isdispatchelem(get(types, id, Any))
