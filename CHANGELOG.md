@@ -30,20 +30,25 @@ are recorded in the git history only.
   It happened when the density combines an active number, or a new array such as
   `[a, b]`, with an array of the method: Enzyme did not see the values that the
   density put in the method's storage. The other derivative kernels had the same
-  defect.
+  defect, and so had a call in a branch in a cell of a plate.
 - In such a method an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`
   is now taken as `DeviceGradient` takes a gradient: inside the kernel, without
   allocations, and on a GPU. It can have several active inputs, numbers and tuples
-  among them, and stand in a loop or a plate. An open call takes one from `externals`.
-  Before, it allocated and could not be compiled for a device. The density must not
-  write into its inputs, and the gradient of a kernel that takes a gradient itself is
-  refused.
-- The other derivative kernels, and a gradient with another backend, still run as
-  ordinary Julia in such a method. `launch!` on a device, or on a backend that you
-  name, refuses them and says what to use.
+  among them, and stand in a loop, a plate, a cell of a `plate_partition` or a child
+  kernel. An open call takes one from `externals`. Before, it allocated and could not be
+  compiled for a device. The density must not write into its inputs.
+- The other derivative kernels still run as ordinary Julia in such a method. So does a
+  gradient with another backend or a mode of its own, and one of a kernel that takes a
+  derivative itself or has a `plate_partition`. `launch!` on a device refuses them and
+  says what to use.
+- An array of the method inside another value, such as `Problem(data)`, is refused as
+  an argument of a derivative. Before, its terms were missing from the derivative.
 - `prepare_device` sets storage for derivatives aside when the method takes one
   inside. `derivatives = true` is no longer needed, and `derivatives = false` leaves
   the storage out.
+- **Fixed:** in such a method a branch with an array made in one of its arms,
+  `a > 2 ? sum([a, 1.0]) : a` in a cell of a plate, failed with "type _BoundToArena has
+  no field condition".
 - The loop of a plate stands in the method's own code. A plate allocated there on
   every call, and an array made in its cells, `[a, b]`, now takes the method's storage.
 

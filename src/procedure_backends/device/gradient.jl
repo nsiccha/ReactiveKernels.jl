@@ -66,18 +66,42 @@ Base.IndexStyle(::Type{<:Constant}) = IndexLinear()
 Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
 @inline _get(a::Constant, i::Int) = _get(a.buffer, _flat(a.before + i, a.slot, a.slots))
 
-@inline _constant(x::Number) = x
-@inline _constant(a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
-@inline _constant(a::SharedArray) = a.array
-@inline _constant(a::Wrapped) = _constant(_stored_in(_arena(a), a))
-@inline _constant(x::Several) = _entries((_, y) -> _constant(y), nothing, x)
-@inline _constant(x::AbstractArray) = x
-@generated _constant(x) = isempty(_arrays(x, :x)) ? :x : :(throw(ProcedureError("a constant of a derivative inside a method is a ",
-    $(string(nameof(x))), " that holds an array of the method; pass that array itself, or a tuple or named tuple of it")))
+# Whether a value of the type `T` holds an arena or an array in one: `true`, `false`, or
+# code that looks where a field has no concrete type. Through a value that is neither an
+# array nor a tuple a derivative would not see what the density stores in that arena.
+const _OfASlot = Union{Arena,DeviceArray}
+function _of_a_slot(@nospecialize(T), code, inside = ())
+    T <: _OfASlot && return true
+    T <: Union{Type,Module,Symbol,String} || T in inside && return false
+    isconcretetype(T) || return typeintersect(T, _OfASlot) === Union{} ? false : :($code isa $_OfASlot)
+    isstructtype(T) || return false
+    T <: Array && return _of_a_slot(eltype(T), code, (inside..., T)) === true
+    looks = Any[]
+    for (k, F) in enumerate(fieldtypes(T))
+        held = _of_a_slot(F, :(getfield($code, $k)), (inside..., T))
+        held === true && return true
+        held === false || push!(looks, :(isdefined($code, $k) && $held))
+    end
+    isempty(looks) ? false : foldr((a, b) -> :($a || $b), looks)
+end
+@noinline _held_error(x) = throw(ProcedureError("an argument of a derivative inside a method is a `", nameof(typeof(x)),
+    "` that holds an array of the method; pass that array itself, or a tuple or named tuple of it"))
+@inline _constant(arena, x::Number) = x
+@inline _constant(arena, a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
+@inline _constant(arena, a::SharedArray) = a.array
+@inline _constant(arena, x::Several) = _entries(_constant, arena, x)
+# A wrapper of an array of the slot, a view of a transposed one among them, is stored.
+@generated function _constant(arena, x)
+    held = _of_a_slot(x, :x)
+    code = held === false ? :x : held === true && x <: AbstractArray ? :(_constant(arena, _stored_in(arena, x))) :
+        :($held ? _held_error(x) : x)
+    Expr(:block, Expr(:meta, :inline), code)
+end
 # Inside the derivative the constants get the arena of `q`: what the density makes
 # from them and the parameters carries derivatives.
 @inline _given(arena, x) = x
 @inline _given(arena, x::AbstractArray) = unstored(SharedArray(arena, x))
+@inline _given(arena, x::AbstractRange) = x
 @inline _given(arena, x::Several) = _entries((a, y) -> _given(a, y), arena, x)
 @inline _with_data(density::F, q, constants, data...) where {F} =
     @inline called(q.arena, density, unstored(q), _given(q.arena, constants)..., _given(q.arena, data)...)
@@ -94,7 +118,7 @@ moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.
     # Without storage for the derivatives this is a failure, not a wrong gradient.
     map(length, arena.shadows) == map(length, arena.buffers) || fail!(arena, OUT_OF_STORAGE)
     top = mark(arena)
-    held = _constant(constants)
+    held = _constant(arena, constants)
     status(arena) == 0 || return (zero(T), g)
     dq = ArenaArray{T}(_shadow(arena), q.before, q.dims)
     _, value = _autodiff(first(arena.buffers))(ReverseWithPrimal, Const(_with_data), Active, Const(c.density), Duplicated(q, dq), Const(held), map(Const, c.data)...)

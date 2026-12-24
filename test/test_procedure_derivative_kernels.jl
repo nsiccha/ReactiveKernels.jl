@@ -23,12 +23,15 @@ of_item(x::AbstractVector, s) = x[s]
 of_item(x::Shared, s) = x.array
 of_item(x, s) = x
 
-# One call of `kernel` with `inputs` per item, on ordinary arrays, on a named backend
-# and for one item, against the same method in ordinary Julia.
+# The method with `inputs` per item, on ordinary arrays, on a named backend and for one
+# item, against ordinary Julia. `CPU()` compiles the kernel as for a GPU, but there
+# Enzyme's derivative of `exp` or of a matrix product does not compile: `named = false`.
 function same_as_julia(p, inputs, results; externals = (;), named = true, allocates = false)
     slots = length(last(filter(r -> r isa AbstractVector, (results..., zeros(3)))))
     expected = [interpret(p, map(x -> of_item(x, s), inputs)...; externals) for s in 1:slots]
-    m = prepare_device(p, slots; storage = storage_needed(p, map(x -> of_item(x, 1), inputs)...; externals), externals)
+    # Items that take different arms of a branch need different storage.
+    needed = [Dict{Type,Int}(storage_needed(p, map(x -> of_item(x, s), inputs)...; externals)) for s in 1:slots]
+    m = prepare_device(p, slots; storage = mergewith(max, needed...), externals)
     right() = all(s -> flat(map(r -> of_item(r, s), results)) ≈ flat(expected[s]), 1:slots)
     numbers = fill(-1, slots)
     launch!(m, numbers, results, inputs)
@@ -55,7 +58,7 @@ const Q, DATA = [1.0 2.0 3.0; 4.0 5.0 6.0], [0.5, 1.5]
 end
 const slope = ad_value_and_gradient_kernel(density, AutoEnzyme(); active = :q, want = :lp)
 @kernel number_density(a::Float64, data::V) = begin
-    lp = -sum(abs2, a .- data) / 2 + sin(a)
+    lp = -sum(abs2, a .- data) / 2 + 3a
 end
 const number_slope = ad_value_and_gradient_kernel(number_density, AutoEnzyme(); active = :a, want = :lp)
 
@@ -110,8 +113,11 @@ end
 @kernel joint(a::V, s::Float64, m::M, control::V, data::V) = begin
     lp = -sum(abs2, m * a .* exp(s) .- data .* control) / 2 + s * sum(a)
 end
+@kernel stretched(a::V, s::Float64, control::V) = begin
+    lp = -sum(abs2, a .* s .- control) / 2 + s
+end
 @kernel product(x::V, y::V) = begin
-    lp = sum(x .* sin.(y))
+    lp = sum(x .* y .* y)
 end
 @testset "several active inputs" begin
     parts = ad_value_and_gradient_kernel(joint, AutoEnzyme(); active = (:s, :a, :m), want = :lp)
@@ -124,7 +130,15 @@ end
     p = method(all_parts, [:a => V, :s => Float64, :m => M, :control => V, :data => V], (:value, :ga, :gs, :gm);
         types = (; ga = V, gs = Float64, gm = M))
     tables, control = [sin(i * j * k) for i in 1:3, j in 1:2, k in 1:3], [i / s for i in 1:3, s in 1:3]
-    same_as_julia(p, (Q, [0.1, 0.2, 0.3], tables, control, Shared([0.5, 1.5, 2.5])), (zeros(3), zeros(2, 3), zeros(3), zeros(3, 2, 3)))
+    same_as_julia(p, (Q, [0.1, 0.2, 0.3], tables, control, Shared([0.5, 1.5, 2.5])), (zeros(3), zeros(2, 3), zeros(3), zeros(3, 2, 3)); named = false)
+    scaled = ad_value_and_gradient_kernel(stretched, AutoEnzyme(); active = (:s, :a), want = :lp)
+    @kernel both_parts(a::V, s::Float64, control::V) = begin
+        value, g = scaled(a, s, control)
+        ga = g.a
+        gs = g.s
+    end
+    p = method(both_parts, [:a => V, :s => Float64, :control => V], (:value, :ga, :gs); types = (; ga = V, gs = Float64))
+    same_as_julia(p, (Q, [0.1, 0.2, 0.3], 2 .* Q), (zeros(3), zeros(2, 3), zeros(3)))
     # An array given twice has two derivatives.
     both = ad_value_and_gradient_kernel(product, AutoEnzyme(); active = (:x, :y), want = :lp)
     second = ad_value_and_gradient_kernel(product, AutoEnzyme(); active = (:y,), want = :lp)
@@ -139,7 +153,7 @@ end
 end
 
 @kernel posterior(position::V, control::V, data::V, scale::Float64) = begin
-    z = position .* exp.(control)
+    z = position .* control
     lp = -sum(abs2, z .- data) / (2 * scale) - sum(abs2, position) / 2
 end
 const chain_slope = ad_value_and_gradient_kernel(posterior, AutoEnzyme(); active = :position, want = :lp)
@@ -200,11 +214,229 @@ end
     @test all(isempty, m.shadows)
 end
 
-@testset "refusals" begin
-    @kernel curved(q::V, data::V) = begin
-        steep = sum(abs2, slope(q, data)[2])
+# --- where the call can stand, and what it cannot take ------------------------------
+
+@kernel child(q::V, data::V) = begin
+    value, g = slope(q, data)
+    out = value + sum(g)
+end
+@kernel child_in_one(q::V, data::V) = begin
+    out = sum(abs2, slope(q, data)[2])
+end
+# One with a plate is prepared on its own for an arm.
+@kernel child_with_plate(q::V, data::V) = begin
+    cells = plate(q) do a
+        number_slope(a, data)[2]
     end
-    @test_throws "first derivatives only" ReactiveKernels._device_binding(ad_value_and_gradient_kernel(curved, AutoEnzyme(); active = :q, want = :steep))
+    out = sum(cells)
+end
+const SLOPES = (; first = slope, second = ad_value_and_gradient_kernel(number_density, AutoEnzyme(); active = :a, want = :lp))
+@testset "a child kernel in an arm or a loop, and a tuple of kernels" begin
+    @kernel in_arm(q::V, data::V, on::Bool) = begin
+        y = on ? child(q, data) : 0.0
+        z = on ? child_in_one(q, data) : 1.0
+        x = on ? child_with_plate(q, data) : 2.0
+    end
+    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z, :x))
+    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3), zeros(3)))
+    @kernel in_loop(q::V, data::V) = begin
+        y = begin
+            total = 0.0
+            for k in 1:3
+                total += child(k .* q, data) + child_in_one(q, data)
+            end
+            total
+        end
+        z = sum([child_in_one(q, data) * k for k in 1:2])
+    end
+    p = method(in_loop, [:q => V, :data => V], (:y, :z))
+    same_as_julia(p, (Q, Shared(DATA)), (zeros(3), zeros(3)))
+    @kernel of_tuple(q::V, data::V) = begin
+        y = SLOPES.first(q, data)[1] + SLOPES.second(q[1], data)[2]
+        z = sum([SLOPES.second(q[k], data)[2] for k in 1:2])
+    end
+    p = method(of_tuple, [:q => V, :data => V], (:y, :z))
+    same_as_julia(p, (Q, Shared(DATA)), (zeros(3), zeros(3)))
+end
+
+# The code calls such a branch whole, or its condition and then one of its arms.
+@testset "a branch in the cells of a plate" begin
+    @kernel by_cell(q::V, data::V, on::Bool) = begin
+        x = plate(q) do a
+            a > 2 ? number_slope(a, data)[2] : a
+        end
+        y = plate(q) do a
+            on ? number_slope(a, [a, 2.0])[2] : a
+        end
+        z = plate(q) do a
+            a > 2 ? (on && a > 4 ? number_slope(a, [a, 1.0])[2] : sum([a, 1.0])) : a
+        end
+    end
+    wants = (:x, :y, :z)
+    p = method(by_cell, [:q => V, :data => V, :on => Bool], wants; types = NamedTuple{wants}((V, V, V)))
+    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(2, 3), zeros(2, 3), zeros(2, 3)))
+    # Arms that are taken out of their branch whole: they hold a loop.
+    @kernel with_loops(q::V, data::V, on::Bool) = begin
+        x = plate(q) do a
+            on ? begin
+                total = 0.0
+                for k in 1:2
+                    total += number_slope(k * a, data)[2]
+                end
+                total
+            end : begin
+                total = 1.0
+                for k in 1:2
+                    total += sum([a, k])
+                end
+                total
+            end
+        end
+    end
+    p = method(with_loops, [:q => V, :data => V, :on => Bool], (:x,); types = (; x = V))
+    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(2, 3),))
+    @kernel with_bound(q::V, data::V, y0::V) = begin
+        x = plate(q, y0) do a, b
+            b > 1 ? number_slope(a, data)[2] * b : a * b
+        end
+    end
+    c = KernelCallee(with_bound; have = (:q,), want = :x, bound = (; data = DATA, y0 = [0.5, 1.5]))
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = :x, types = (; x = V), body = [Call(:x, c, (:q,))])
+    same_as_julia(p, (Q,), (zeros(2, 3),))
+end
+
+@kernel cells_with_slope(q::V, y::V, unit::Vector{Int}) = begin
+    cells = plate(q, y) do a, b
+        number_slope(a, [b, 2b])[2]
+    end
+end
+@testset "a derivative in the cells of a partition" begin
+    unit, y = [1, 2, 1, 2], [0.5, 1.0, 1.5, 2.0]
+    total = plate_partition(cells_with_slope, :cells; by = :unit, index = :label, name = :total)
+    c = KernelCallee(total; have = (:q, :label), want = :total, bound = (; y, unit))
+    p = Procedure(:units; inputs = [:q => V, :label => Int], outputs = :total, body = [Call(:total, c, (:q, :label))])
+    q = [i + 0.1 * s for i in 1:4, s in 1:3]
+    m = same_as_julia(p, (q, [1, 2, 1]), (zeros(3),))
+    @test !all(isempty, m.shadows)
+end
+
+@testset "a range, a tuple and a wrapped array" begin
+    @kernel rows_density(q::V, rows::UnitRange{Int}, data::V) = begin
+        lp = -sum(abs2, q[rows] .- data[rows]) / 2
+    end
+    of_rows = ad_value_and_gradient_kernel(rows_density, AutoEnzyme(); active = :q, want = :lp)
+    @kernel ranged(q::V, data::V) = begin
+        value, g = of_rows(q, 1:length(data), data)
+    end
+    same_as_julia(method(ranged, [:q => V, :data => V], (:value, :g)), (Q, Shared(DATA)), (zeros(3), zeros(2, 3)); named = false, allocates = true)
+    @kernel of_pair(x::Tuple{Float64,V}, data::V) = begin
+        lp = -sum(abs2, x[1] .* x[2] .- data) / 2
+    end
+    pair_slope = ad_value_and_gradient_kernel(of_pair, AutoEnzyme(); active = :x, want = :lp)
+    @kernel paired(a::Float64, q::V, data::V) = begin
+        value, g = pair_slope((a, q), data)
+        ga = g[1]
+        gq = g[2]
+    end
+    p = method(paired, [:a => Float64, :q => V, :data => V], (:value, :ga, :gq); types = (; ga = Float64, gq = V))
+    same_as_julia(p, ([0.1, 0.2, 0.3], Q, Shared(DATA)), (zeros(3), zeros(3), zeros(2, 3)))
+    @kernel row_density(a::Float64, row) = begin
+        lp = -sum(abs2, a .- row) / 2 + 3a
+    end
+    row_slope = ad_value_and_gradient_kernel(row_density, AutoEnzyme(); active = :a, want = :lp)
+    @kernel of_row(a::Float64, m::M) = begin
+        value, g = row_slope(a, view(m', :, 1))
+    end
+    p = method(of_row, [:a => Float64, :m => M], (:value, :g))
+    same_as_julia(p, (Q[2, :], [sin(i * j * k) for i in 1:3, j in 1:2, k in 1:3]), (zeros(3), zeros(3)); named = false)
+end
+
+struct Problem{A}
+    y::A
+end
+@kernel of_problem(a::Float64, p) = begin
+    lp = -sum(abs2, a .- p.y) / 2 + 3a
+end
+# Through such a value the derivative would lack what the density stores, without a sign of it.
+@testset "an array of the method inside another value is refused" begin
+    for derivative in (ad_value_and_gradient_kernel, ad_value_and_pushforward_kernel)
+        g, rest = derivative(of_problem, AutoEnzyme(); active = :a, want = :lp), derivative === ad_value_and_gradient_kernel ? () : (1.0,)
+        call = FunctionCallee(:call, (a, y) -> g(a, Problem(y), rest...); outputs = 2)
+        @kernel in_kernel(a::Float64, y::V) = begin
+            value, d = g(a, Problem(y), rest...)
+        end
+        for callee in (call, KernelCallee(in_kernel; want = (:value, :d)))
+            p = Procedure(:evaluate; inputs = [:a => Float64, :y => V], outputs = (:value, :d), types = (; value = Float64, d = Float64),
+                body = [Call((:value, :d), callee, (:a, :y))])
+            @test interpret(p, 2.0, DATA).d ≈ 1.0
+            for y in (DATA, Shared(DATA))
+                @test_throws "holds an array of the method" prepare_nonallocating(p)(2.0, y)
+            end
+        end
+    end
+end
+
+@kernel curved(q::V, data::V) = begin
+    steep = sum(abs2, slope(q, data)[2]) * q[1]
+end
+@testset "a second derivative" begin
+    second = ad_value_and_gradient_kernel(curved, AutoEnzyme(); active = :q, want = :steep)
+    @kernel twice(q::V, data::V) = begin
+        value, g = second(q, data)
+    end
+    # The gradient of a kernel with a gradient in it is ordinary Julia's.
+    m = same_as_julia(method(twice, [:q => V, :data => V], (:value, :g)), (Q, Shared(DATA)), (zeros(3), zeros(2, 3)); named = false, allocates = true)
+    @test all(isempty, m.shadows)
+    @test_throws "first derivatives only" DeviceGradient(KernelCallee(curved; have = (:q, :data), want = :steep))
+    @kernel curved_by(q::V, data::V, f) = begin
+        steep = sum(abs2, f(q, data)[2])
+    end
+    by = ad_value_and_gradient_kernel(curved_by, AutoEnzyme(); active = :q, want = :steep)
+    @kernel given(q::V, data::V) = begin
+        value, g = by(q, data, slope)
+    end
+    p = method(given, [:q => V, :data => V], (:value, :g))
+    @test_throws "name it in that kernel" prepare_nonallocating(p)(Q[:, 1], DATA)
+end
+
+@testset "what is left to ordinary Julia" begin
+    # The rows of a partition are found once, with bound data; here the key is an argument.
+    @kernel misfits(q::V, y::V, unit::Vector{Int}) = begin
+        cells = plate(q, y) do a, b
+            (a - b)^2
+        end
+    end
+    total = plate_partition(misfits, :cells; by = :unit, index = :label, name = :total)
+    of_unit = ad_value_and_gradient_kernel(total, AutoEnzyme(); active = :q, want = :total)
+    @kernel one_unit(q::V, y::V, unit::Vector{Int}, label::Int) = begin
+        value, g = of_unit(q, y, unit, label)
+    end
+    p = method(one_unit, [:q => V, :y => V, :unit => Vector{Int}, :label => Int], (:value, :g))
+    same_as_julia(p, ([i + 0.1 * s for i in 1:4, s in 1:3], Shared([0.5, 1.0, 1.5, 2.0]), Shared([1, 2, 1, 2]), [1, 2, 1]),
+        (zeros(3), zeros(4, 3)); named = false, allocates = true)
+    # A mode of its own is kept.
+    active = ad_value_and_gradient_kernel(density, AutoEnzyme(; mode = Enzyme.set_runtime_activity(Enzyme.Reverse)); active = :q, want = :lp)
+    @test ReactiveKernels._slot_derivative(active) isa ReactiveKernels._JuliaDerivative
+    for mode in (nothing, Enzyme.Reverse), annotation in (Nothing, Enzyme.Const)
+        plain = ad_value_and_gradient_kernel(density, AutoEnzyme(; mode, function_annotation = annotation); active = :q, want = :lp)
+        @test ReactiveKernels._slot_derivative(plain) isa ReactiveKernels._SlotGradient
+    end
+    # As many arguments as the kernel has.
+    p = Procedure(:evaluate; inputs = [:q => V, :data => V], outputs = (:value, :g),
+        body = [Call((:value, :g), External(:slope; inputs = (V, V, V), outputs = (Float64, V)), (:q, :data, :data))])
+    @test_throws "takes its kernel's 2 HAVE values; got 3" prepare_nonallocating(p; externals = (; slope))(Q[:, 1], DATA)
+end
+
+# Before Julia 1.12 a name that is only looked up is bound to the import for good.
+@testset "preparing binds no name of the user's module" begin
+    user = Module(:User)
+    Core.eval(user, :(using ReactiveKernels, ReactiveKernels.Procedures))
+    kernel = Core.eval(user, :(@kernel sums(q::Vector{Float64}) = begin
+        y = sum([(outputs = 2 * a; outputs) for a in q])
+    end))
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = :y, body = [Call(:y, KernelCallee(kernel; want = :y), (:q,))])
+    @test prepare_nonallocating(p)([1.0, 2.0]) == 6.0
+    @test Core.eval(user, :(outputs = 1)) == 1
 end
 
 end

@@ -107,13 +107,15 @@ launch!(climbing, zeros(Int, 3), climbed, (positions, controls, Shared(target)))
 climbed
 ```
 
-An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. The other derivative kernels, and a gradient with another backend, run as ordinary Julia: they give the same numbers on ordinary arrays and allocate, and a method that calls one is refused on a device or a backend that you name.
+An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. The other derivative kernels run as ordinary Julia: they give the same numbers on ordinary arrays and allocate, and a method that calls one is refused on a device. So does a gradient with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. Give a derivative the arrays of the method as arguments of their own, or in tuples and named tuples: one inside another value, such as `Problem(data)`, is refused.
 
 `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density that is not a kernel. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
 
 `prepare_device` sets storage for the derivatives aside when the method takes one inside.
 
 Elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. An array that the density stores, a matrix product among them, is different: Enzyme saves its entries in memory that it allocates. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
+
+With KernelAbstractions 0.10, `launch!(CPU(), …)` compiles the kernel as for a device and has narrower limits than an NVIDIA GPU: a gradient through `exp`, `sin` or a stored array does not compile there. Test such a density on ordinary arrays or on the GPU.
 
 ## Gradients between the kernels
 

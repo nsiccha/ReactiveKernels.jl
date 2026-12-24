@@ -7,31 +7,31 @@
 
 """
 A call of an `ad_value_and_gradient_kernel` in a slot. `A` names the active input or
-inputs and `I` has their positions among the arguments. `gradient` takes the active
+inputs, `I` has their positions among the `K` arguments. `gradient` takes the active
 ones first and then the others.
 """
-struct _SlotGradient{A,I,G<:ProceduresDevice.DeviceGradient}
+struct _SlotGradient{A,I,K,G<:ProceduresDevice.DeviceGradient}
     gradient::G
 end
-_SlotGradient{A,I}(gradient::G) where {A,I,G} = _SlotGradient{A,I,G}(gradient)
+_SlotGradient{A,I,K}(gradient::G) where {A,I,K,G} = _SlotGradient{A,I,K,G}(gradient)
 
 # The adapter gets `Array`s. From a slot's arrays the kernel would put its values in
 # the slot's storage, for which the adapter has no derivatives: the derivative would
 # lack those terms, and nothing would say so.
-const _SlotArray = Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}
-_has_slot_array(@nospecialize(T)) = T <: _SlotArray ||
-    T <: Union{Tuple,NamedTuple} && isconcretetype(T) && any(_has_slot_array, fieldtypes(T))
 function _without_slot_arrays(@nospecialize(T), code)
-    _has_slot_array(T) || return code
-    T <: _SlotArray && return :(Array($code))
+    held = ProceduresDevice._of_a_slot(T, code)
+    held === false && return code
+    held === true && T <: AbstractArray && return :(Array($code))
+    T <: Union{Tuple,NamedTuple} || return :($held ? ProceduresDevice._held_error($code) : $code)
     parts = Expr(:tuple, (_without_slot_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(fieldtypes(T)))...)
     T <: NamedTuple ? :(NamedTuple{$(fieldnames(T))}($parts)) : parts
 end
 @generated _ad_without_slot_arrays(args::Tuple) = Expr(:block, Expr(:meta, :inline), _without_slot_arrays(args, :args))
 
 """
-A call of any other derivative kernel in a slot: another member of the family, or one
-with another backend. Only ordinary Julia runs it.
+A call of any other derivative kernel in a slot: another member of the family, one with
+another backend or a mode of its own, or a gradient that `DeviceGradient` cannot take.
+Only ordinary Julia runs it.
 """
 struct _JuliaDerivative{G<:ADDerivativeKernel}
     derivative::G
@@ -42,68 +42,114 @@ end
 # What stands for a derivative kernel in a slot.
 _slot_derivative(g::ADDerivativeKernel) = _JuliaDerivative(g)
 function _slot_derivative(g::ADValueAndGradientKernel)
-    g.backend isa DifferentiationInterface.AutoEnzyme || return _JuliaDerivative(g)
+    _plain_reverse(g.backend) || return _JuliaDerivative(g)
     active, names = _ad_kernel_active_names(g), Tuple(extract(g.spec; want = g.want).have_names)
-    density = _device_binding(KernelCallee(g.spec; have = (active..., filter(!in(active), names)...), want = g.want))
-    ProceduresDevice.takes_derivative(density) && throw(Procedures.ProcedureError(
-        "the kernel that ", g, " differentiates takes a derivative itself; a method for many items takes first derivatives only"))
-    _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active)}(ProceduresDevice.DeviceGradient(density))
+    kernel = KernelCallee(g.spec; have = (active..., filter(!in(active), names)...), want = g.want)
+    # Its key is an argument here, and the rows of each label are found once, with bound data.
+    any(r -> r.op isa _PartitionTable, plan(kernel.spec).recipes) && return _JuliaDerivative(g)
+    density = _device_binding(kernel)
+    _calls_derivative(density) && return _JuliaDerivative(g)
+    _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active),g.inputs}(ProceduresDevice.DeviceGradient(density))
 end
+# Enzyme's reverse mode as `DeviceGradient` runs it, without settings.
+_plain_reverse(backend) = false
+_plain_reverse(backend::DifferentiationInterface.AutoEnzyme{M,A}) where {M,A} =
+    backend.mode in (nothing, EnzymeCore.Reverse, EnzymeCore.ReverseWithPrimal) && A <: Union{Nothing,EnzymeCore.Const}
+_calls_derivative(x) = ProceduresDevice._first_within(
+    y -> y isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative} ? true : nothing, x) !== nothing
 _device_binding(g::ADDerivativeKernel) = _slot_derivative(g)
 _arena_callable(g::ADDerivativeKernel, recipe) = _slot_derivative(g)
-@inline _with_arena(arena, g::Union{_SlotGradient,_JuliaDerivative}) = _BoundToArena(g, arena)
+@inline _with_arena(arena, f::Union{_SlotGradient,_JuliaDerivative,_DeviceKernel}) = _BoundToArena(f, arena)
+@inline _with_arena(arena, x::Union{Tuple,NamedTuple}) = _of_all_slots(arena, x)
+# A method of its own for each kind: Julia would take such a call inside another one for
+# a recursion and give up on its type, and the call would allocate.
+@inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
+@inline (b::_BoundToArena{<:_DeviceKernel})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
+@inline (k::_DeviceKernel)(arena::ProceduresDevice.Arena, arguments::Vararg{Any,N}) where {N} = ProceduresDevice.called(arena, k, arguments...)
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, g::Union{_SlotGradient,_JuliaDerivative}, arguments::Vararg{Any,N}) where {N} = g(arena, arguments...)
+# One that is an argument of the density would take its derivative in the storage of this one.
+ProceduresDevice._held_error(::_BoundToArena) = throw(Procedures.ProcedureError(
+    "a derivative kernel is an argument of a kernel whose derivative is taken inside a method; name it in that kernel instead"))
 
+# What stands in a slot for a value that the code of a kernel names, or `nothing` for one
+# that calls no derivative kernel.
+_slot_form(x) = nothing
+_slot_form(g::ADDerivativeKernel) = _slot_derivative(g)
+_slot_form(x::Union{Tuple,NamedTuple}) = any(y -> _slot_form(y) !== nothing, x) ? map(_slot_constant, x) : nothing
+_slot_form(child::_KernelPreparedChild) = _slot_form(child.kernel)
+_slot_form(k::PreparedKernel) = _calls_derivative(_DeviceKernel(k)) ? _device_binding(k) : nothing
+# An operation of a kernel that stands inside an expression of another, called with `n` arguments.
+function _slot_form(op::_KernelSourceOp, n)
+    op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
+    op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
+    f = _arena_callable(op.f, op.source, op.mod, n, ())
+    _calls_derivative(f) ? f : nothing
+end
 # The values that the code of a kernel took from around it are among its constants.
-_slot_constant(x) = x
-_slot_constant(x::Union{Tuple,NamedTuple}) = map(_slot_constant, x)
-_slot_constant(g::ADDerivativeKernel) = _slot_derivative(g)
-@inline _of_all_slots(arena, g::Union{_SlotGradient,_JuliaDerivative}) = _with_arena(arena, g)
+_slot_constant(x) = (form = _slot_form(x); form === nothing ? x : form)
+@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_DeviceKernel,_InArena}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
 ProceduresDevice.within(f::_InArena) = f.derivatives
+ProceduresDevice.within(b::_BranchInArena) = (b.call, b.condition, b.then_arm, b.else_arm)
 ProceduresDevice.within(g::_SlotGradient) = (g.gradient,)
 ProceduresDevice.only_in_julia(g::_JuliaDerivative) = string(g.derivative, " runs as ordinary Julia only. In a method for the arrays of ",
-    "a device a derivative is an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`")
+    "a device a derivative is an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`, of a kernel that takes no derivative ",
+    "itself and has no `plate_partition`")
 # A callable of a kernel with `move` applied to the data of its derivatives.
 _with_moved(move, f) = f
-_with_moved(move, f::_InArena) = _InArena(f.f, map(g -> _with_moved(move, g), f.derivatives))
-_with_moved(move, g::_SlotGradient{A,I}) where {A,I} = _SlotGradient{A,I}(move(g.gradient))
-ProceduresDevice.moved(to, g::_SlotGradient) = _with_moved(x -> ProceduresDevice.moved(to, x), g)
+_with_moved(move, x::Union{Tuple,NamedTuple}) = map(y -> _with_moved(move, y), x)
+_with_moved(move, x::AbstractArray) = move(x)
+_with_moved(move, k::_DeviceKernel) = move(k)
+_with_moved(move, f::_InArena) = _InArena(f.f, _with_moved(move, f.derivatives))
+_with_moved(move, b::_BranchInArena) = _each_part(f -> _with_moved(move, f), b)
+_with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))
+ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 
 # --- the code that names one ------------------------------------------------------------
 
 # A derivative kernel can stand anywhere in an expression of a kernel, also in a loop.
-# The code then names it, and it is not one of the kernel's callables.
-_derivative_named(g::ADDerivativeKernel, mod) = g
-_derivative_named(x::GlobalRef, mod) =
-    isdefined(x.mod, x.name) && (g = getglobal(x.mod, x.name); g isa ADDerivativeKernel) ? g : nothing
-_derivative_named(x::Expr, mod) = Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol &&
-    (within = _module_named(x.args[1], mod); within !== nothing) ? _derivative_named(GlobalRef(within, x.args[2].value), mod) : nothing
-_derivative_named(x, mod) = nothing
+# The code then names it or holds it, or a child kernel that calls it, and it is not one
+# of the kernel's callables. `Some(value)` for what `x` names or holds:
+_value_named(x, mod) = Some(x)
+_value_named(x::Union{Symbol,LineNumberNode}, mod) = nothing
+_value_named(x::QuoteNode, mod) = Some(x.value)
+_value_named(x::GlobalRef, mod) = _global_value(x.mod, x.name)
+_value_named(x::Expr, mod) = Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol &&
+    (within = _module_named(x.args[1], mod); within !== nothing) ? _global_value(within, x.args[2].value) : nothing
 # The code with `spelled(k)` for the `k`th of them, and what stands for each in a slot.
 function _with_derivatives(ex, mod, spelled)
-    found = Any[]
-    function go(x)
-        g = _derivative_named(x, mod)
-        g === nothing && return x isa Expr && !(x.head in (:quote, :inert)) ? Expr(x.head, map(go, x.args)...) : x
-        k = findfirst(h -> h === g, found)
-        k === nothing && (push!(found, g); k = length(found))
+    found, forms = Any[], Any[]
+    function place(value, form)
+        k = findfirst(x -> x === value, found)
+        k === nothing && (push!(found, value); push!(forms, form); k = length(found))
         spelled(k)
     end
+    function go(x)
+        if Meta.isexpr(x, :call) && x.args[1] isa QuoteNode && x.args[1].value isa _KernelSourceOp
+            op, given = x.args[1].value, x.args[2:end]
+            form = _slot_form(op, length(given))
+            form === nothing || return Expr(:call, place(op, form), map(go, given)...)
+        end
+        named = _value_named(x, mod)
+        form = named === nothing ? nothing : _slot_form(something(named))
+        form === nothing || return place(something(named), form)
+        x isa Expr && !(x.head in (:quote, :inert)) ? Expr(x.head, map(go, x.args)...) : x
+    end
     code = go(ex)
-    code, Tuple(map(_slot_derivative, found))
+    code, Tuple(forms)
 end
 # In an expression with a function of its own a plain name can be a local. Each one is
 # therefore an argument of that function, by the name it has there.
 function _source_derivatives(source, params, captures, mod)
-    source, named = _with_derivatives(source, mod, k -> Symbol("#derivative", k))
-    names = Any[Symbol("#derivative", k) for k in eachindex(named)]
-    held = Any[named...]
+    source, forms = _with_derivatives(source, mod, k -> Symbol("#derivative", k))
+    names = Any[Symbol("#derivative", k) for k in eachindex(forms)]
+    held = Any[forms...]
     for name in sort!(collect(_source_symbols!(Set{Symbol}(), source)))
         name in params && continue
-        g = haskey(captures, name) ? captures[name] : isdefined(mod, name) ? getglobal(mod, name) : nothing
-        g isa ADDerivativeKernel && (push!(names, name); push!(held, _slot_derivative(g)))
+        value = haskey(captures, name) ? Some(captures[name]) : _global_value(mod, name)
+        form = value === nothing ? nothing : _slot_form(something(value))
+        form === nothing || (push!(names, name); push!(held, form))
     end
     source, names, Tuple(held)
 end
@@ -112,8 +158,12 @@ end
 
 @generated _ad_constant_arguments(args::Tuple, ::Val{I}) where {I} =
     Expr(:tuple, (:(getfield(args, $k)) for k in 1:fieldcount(args) if !(k in I))...)
-@inline (g::_SlotGradient{A,I})(arena::ProceduresDevice.Arena, args::Vararg{Any,N}) where {A,I,N} =
+@inline function (g::_SlotGradient{A,I,K})(arena::ProceduresDevice.Arena, args::Vararg{Any,N}) where {A,I,K,N}
+    N == K || _slot_arguments_error(Val(K), Val(N))
     _slot_gradient(g, arena, _ad_active_arguments(args, Val(I)), _ad_constant_arguments(args, Val(I)))
+end
+@noinline _slot_arguments_error(::Val{K}, ::Val{N}) where {K,N} =
+    throw(ArgumentError("an ad_value_and_gradient_kernel takes its kernel's $K HAVE values; got $N"))
 @generated _named_active(::Val{A}, parts::Tuple) where {A} = A isa Symbol ? :(getfield(parts, 1)) : :(NamedTuple{$A}(parts))
 
 # One array has its derivative beside it.

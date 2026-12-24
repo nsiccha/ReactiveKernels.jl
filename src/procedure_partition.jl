@@ -241,6 +241,15 @@ _arena_callable(f::_PartitionLoop, recipe) = _LoopInArena(f, _arena_rows(f.rows)
 struct _LabelInArena end
 _arena_callable(::_PartitionKnownLabel, recipe) = _LabelInArena()
 @inline _with_arena(arena, f::Union{_LoopInArena,_LabelInArena}) = _BoundToArena(f, arena)
+@inline (b::_BoundToArena{<:_LoopInArena})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
+# The kernels of its cells, for what they call and for their data.
+ProceduresDevice.within(f::_LoopInArena) = (f.rows,)
+ProceduresDevice.within(m::_MadeAtRow) = (m.f, m.operands)
+ProceduresDevice.within(b::_BlockOf) = (b.array,)
+_with_moved(move, f::_LoopInArena) = _LoopInArena(f.op, _moved_rows(move, f.rows))
+_moved_rows(move, n) = n
+_moved_rows(move, m::_MadeAtRow{F,A,L}) where {F,A,L} = _MadeAtRow(_with_moved(move, m.f), map(x -> _moved_rows(move, x), m.operands), L)
+_moved_rows(move, b::_BlockOf) = _BlockOf(_moved_rows(move, b.array), b.first, b.last)
 @inline (f::_LoopInArena)(arena, table, label, cells, shared::Vararg{Any,N}) where {N} = @inline _partition_loop(arena, f.op, f.rows, table, label, cells, shared)
 @inline function (::_LabelInArena)(arena, label, tables::Vararg{Any,N}) where {N}
     _label_known(label, tables) || ProceduresDevice.fail!(arena, ProceduresDevice.OUT_OF_RANGE)
