@@ -1431,6 +1431,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name = ex.args[1]
     name isa GlobalRef && (name = name.name)
     name === _JAX_ADDED_STORE && return _jax_added_store(ctx, ex)
+    name === _JAX_REFUSED_FUNCTION && _jax_error(ex.args[2].value, _jax_where(ctx))
     name === Symbol("@views") && ctx.host === nothing &&
         return _jax_expr(ctx, _jax_views_arguments(ctx, ex.args[end]))
     ctx.host !== nothing && name in (Symbol("@view"), Symbol("@views")) &&
@@ -11641,8 +11642,10 @@ function _jax_kernel_object_property(ctx::_JaxContext, x::_PyVal, name::Symbol)
 end
 _jax_call_positional(ctx::_JaxContext, e::_JaxKernelObjectEndpoint, args::Vector{_PyVal}) =
     _jax_call_positional(ctx, e.spec, _PyVal[e.parameters; args])
-# A call head read from a local (`d.cdf(x)`): its value, called.
+# A call head read from a local (`d.cdf(x)`), or a function written in place: its
+# value, called.
 _jax_local_rooted(ctx::_JaxContext, ex) = ex isa Symbol ? _jax_has_local(ctx, ex) :
+    _jax_function_literal(ex) || Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_REFUSED_FUNCTION ||
     ex isa Expr && ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
         _jax_local_rooted(ctx, ex.args[1])
 
@@ -13502,6 +13505,8 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
     _jax_slots_inputs!(ctx, inputs)
     ctx.source_module = mod
     ctx.captures = captures
+    source = _jax_current_functions(source, names, head -> _jax_call_callee(ctx, head),
+                                    _jax_written_arguments(ctx); host = ctx.host !== nothing)
     ctx.host === nothing && (source = _jax_complete_writes(source, names,
         head -> _jax_call_callee(ctx, head); live = function_body ? names : (),
         memo = _jax_written_arguments(ctx),

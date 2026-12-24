@@ -2192,6 +2192,9 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
     _, params, passed, _ = frame()
     name = get(ctx.mod.helper_names, key, nothing)
     if name === nothing
+        body = _jax_current_functions(body, names, head -> head isa Symbol && head in names ? nothing :
+            captures isa NamedTuple && head isa Symbol && haskey(captures, head) ? getfield(captures, head) :
+            _jax_static_callee(mod, head, ()), _jax_written_arguments(ctx); host = true)
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", nameof_or(f), "_np"))
         owned = Dict{String,Symbol}()
         scope, inner, v = nothing, nothing, nothing

@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.292
+
+- **Fixed, wrong results:** a local function of a `jax_source` module reads the variables
+  around it when it is called, as in Julia. It used their values from where it was made,
+  without an error: `c = x[1]; f = y -> y * c; c = 10 * x[2]; f(3.0)` read `x[1]`. The same
+  held for an entry stored into an array it reads (`a[1] = 9.0`), for `a .= x`, for a store
+  through another name of the array, and for `sum(f, x)`, `map(f, x)` and `f.(x)`.
+  `prepare_data` had the fault for `a .= x`, another name and `map(f, x)`. Export a module
+  again to get this.
+  - Refused now, with the name of the variable, where the function cannot be given the new
+    value: another variable of that name hides the one it reads, the call that receives the
+    function writes the array it reads, or the function is part of another value
+    (`Base.Fix2(f, 2.0)`). These gave the old value.
+  - So is a local function that assigns a variable which the code around it assigns only
+    later. It is one variable in Julia, and the module had two.
+- A function written where it is called, `(y -> y * c)(3.0)`, has a translation.
+
 ## 0.2.291
 
 - **Fixed, wrong results:** nine kinds of programs of `jax_source` gave other numbers than
