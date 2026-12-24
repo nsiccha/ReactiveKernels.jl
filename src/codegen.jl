@@ -11013,11 +11013,15 @@ function lower_batched(p::Plan; batched, reduce = :+)
     direct_loop = reduce === nothing || reduce === :+ ?
         _batched_direct_loop(p, ordered_groups, group_statements!, nm, raw_arguments,
                              output_axes, result, reduce, want) : nothing
-    push!(body.args, direct_loop === nothing ? broadcast_loop : Expr(:if,
-        foldl((left, right) -> Expr(:&&, left, right),
-              Any[Expr(:call, GlobalRef(@__MODULE__, :_plate_spans_axis), output_axes,
-                       raw_arguments[canon_id(g, value.id)]) for value in analysis.mapped]),
-        direct_loop, broadcast_loop))
+    if direct_loop === nothing
+        append!(body.args, broadcast_loop.args)
+    else
+        push!(body.args, Expr(:if,
+            foldl((left, right) -> Expr(:&&, left, right),
+                  Any[Expr(:call, GlobalRef(@__MODULE__, :_plate_spans_axis), output_axes,
+                           raw_arguments[canon_id(g, value.id)]) for value in analysis.mapped]),
+            direct_loop, broadcast_loop))
+    end
     # Without a cell: what Julia's `reduce` gives or throws.
     reduce === nothing || reduce === :+ || push!(body.args, Expr(:if, first_coordinate,
         Expr(:(=), result, Expr(:call, GlobalRef(Base, :reduce_empty), reduce, valtype(want)))))
@@ -11064,10 +11068,40 @@ function _batched_direct_loop(p::Plan, groups, group_statements!, name, raw_argu
         _inbounds_expr(Expr(:(=), Expr(:ref, result, index), value)) :
         Expr(:(=), result, Expr(:call, reduce, result, value)))
     _plate_has_loop_control(cell) && return nothing
-    loop = Expr(:for, Expr(:(=), linear,
-        Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)), cell)
-    macroexpand(@__MODULE__, Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
-                                  LineNumberNode(0), loop))
+    loop(cell) = macroexpand(@__MODULE__, Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
+        LineNumberNode(0), Expr(:for, Expr(:(=), linear,
+            Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)), cell)))
+    decided = _batched_decided_cells(cell, value)
+    decided === nothing && return loop(cell)
+    condition, taken, otherwise = decided
+    Expr(:if, Expr(:call, GlobalRef(Core, :isa), condition, GlobalRef(Core, :Bool)),
+        Expr(:if, condition, loop(taken), loop(otherwise)), loop(cell))
+end
+
+# The cell of `_batched_direct_loop` whose result `value` is a lazy branch on a
+# value the program holds before the loop: that value's name, and the cell with
+# either arm in place of the branch. The loop then runs once per arm under one
+# test: with the test in the cell the compiler left it in the loop, which took
+# 1.4 times as long for a cell of an `exp` and a `log1p`. Only a `Bool` is
+# decided, for the reasons `_batched_decide_shared_branch` gives. `nothing` for
+# any other cell.
+function _batched_decided_cells(cell::Expr, value::Symbol)
+    k = findfirst(s -> Meta.isexpr(s, :(=), 2) && s.args[1] === value, cell.args)
+    k === nothing && return nothing
+    parts = _batched_branch_parts(cell.args[k].args[2])
+    parts === nothing && return nothing
+    condition = parts.condition
+    condition isa Symbol || return nothing
+    bound = findlast(binding -> binding.args[1] === condition, parts.bindings)
+    held = bound === nothing ? condition : parts.bindings[bound].args[2]
+    held isa Symbol && _program_bound!(_ProgramNameCounts(), cell)[held] == 0 || return nothing
+    function decided(arm)
+        chosen = copy(cell)
+        chosen.args[k] = Expr(:(=), value, Expr(:let, Expr(:block, copy.(parts.bindings)...),
+                                                arm isa Expr ? copy(arm) : arm))
+        chosen
+    end
+    held, decided(parts.taken), decided(parts.otherwise)
 end
 
 # The parts of a statement's right-hand side that is an inlined lazy branch,
@@ -11190,12 +11224,21 @@ function _batched_decide_shared_branch(ast::Expr, active)
     axes = Set{Symbol}()              # the names `_plate_require_axes` assigned
     decided = body
     for (position, statement) in enumerate(body.args)
-        if Meta.isexpr(statement, :for, 2)
-            traversal = _batched_decided_traversal(statement, held, reached, wrapped,
+        # The traversal itself, or beside its direct copy
+        # (`_batched_direct_loop`), which has decided its branch already.
+        beside = Meta.isexpr(statement, :if, 3) && Meta.isexpr(statement.args[3], :block) &&
+            !isempty(statement.args[3].args) && Meta.isexpr(statement.args[3].args[end], :for, 2)
+        if beside || Meta.isexpr(statement, :for, 2)
+            loop = beside ? statement.args[3].args[end] : statement
+            traversal = _batched_decided_traversal(loop, held, reached, wrapped,
                                                    prepared, axes)
             if traversal !== nothing
                 decided === body && (decided = copy(body))
-                decided.args[position] = traversal
+                if beside
+                    decided.args[position].args[3].args[end] = traversal
+                else
+                    decided.args[position] = traversal
+                end
             end
         end
         if _batched_names_any(statement, reached)
