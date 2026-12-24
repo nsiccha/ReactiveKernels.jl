@@ -54,8 +54,6 @@
 # sensitivities (`_rk_ode_forward`). `RK_ODE_KERNEL`
 # (environment `RK_JAX_ODE_KERNEL`) is "auto"; "off" keeps diffrax everywhere,
 # "interpret" runs the CUDA path anywhere with Pallas' interpreter (tests).
-Base.include_dependency(joinpath(@__DIR__, "jax_lane_triton.py"))
-const _JAX_LANE_TRITON = read(joinpath(@__DIR__, "jax_lane_triton.py"), String)
 const _JAX_ODE_SOLVE = """
 import diffrax
 import equinox as eqx
@@ -178,7 +176,6 @@ class _RKOutputBudget(diffrax.AbstractAdaptiveStepSizeController):
 import functools as _functools
 import os as _os
 import warnings as _warnings
-from importlib.util import find_spec as _find_spec
 
 try:
     from jax.experimental import pallas as _pl
@@ -243,8 +240,6 @@ dynamic_update_slice iota reduce_sum reduce_max reduce_min reduce_prod reduce_an
 class _RKSoAUnsupported(Exception):
     pass
 
-
-$(_JAX_LANE_TRITON)
 
 class _RKLane:
     __slots__ = ("v",)
@@ -1135,7 +1130,7 @@ def _rk_ode_mode():
         return "interpret"
     if jax.default_backend() != "gpu":
         return "cpu"
-    if _plt is None and _find_spec("jax_triton") is None:
+    if _plt is None and not _rk_has_triton():
         _warnings.warn("ReactiveKernels: this JAX has no Pallas Triton backend (JAX 0.12.2 removed it), so the per-lane "
                        "GPU solve of rk_ode_rk45_tol needs the package jax-triton; without it these solves use "
                        "diffrax, more slowly")
@@ -1453,6 +1448,7 @@ function _jax_ode_call(ctx::_JaxContext, f, args::Vector{_PyVal})
     end
     mx.T isa Type && mx.T <: Integer ||
         _jax_error("`", name, "`'s maxsteps is a `", mx.T, "`", _jax_where(ctx))
+    _jax_helper!(ctx, "_rk_triton_call", _JAX_LANE_TRITON)
     helper = _jax_helper!(ctx, "_rk_ode_solve", _jax_ode_solve_source())
     ts = _jax_bind!(ctx, :ts, ts)
     n = isempty(ts.extent) ? ts.code * ".shape[0]" : ts.extent

@@ -4180,6 +4180,9 @@ function _jax_break_loop(ctx, ex, bounds = nothing)
     end
 end
 
+# Runs a kernel traced with JAX as a Triton function, where Pallas has no Triton.
+Base.include_dependency(joinpath(@__DIR__, "jax_lane_triton.py"))
+const _JAX_LANE_TRITON = read(joinpath(@__DIR__, "jax_lane_triton.py"), String)
 Base.include_dependency(joinpath(@__DIR__, "jax_prefix_loop.py"))
 const _JAX_PREFIX_FORI = read(joinpath(@__DIR__, "jax_prefix_loop.py"), String)
 
@@ -4467,6 +4470,7 @@ end
 
 function _jax_fori_call(ctx, args, carried, running; last_step = nothing)
     isnothing(running) && isnothing(last_step) && return "jax.lax.fori_loop(" * args * ")"
+    isnothing(running) || _jax_helper!(ctx, "_rk_triton_call", _JAX_LANE_TRITON)
     _jax_helper!(ctx, "_rk_prefix_fori", _JAX_PREFIX_FORI)
     slot = isnothing(running) ? "None" : string(_jax_running_slot(carried, running))
     # The loop takes no step where its code is inactive (`_jax_live_loop`).
