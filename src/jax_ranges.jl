@@ -129,3 +129,51 @@ function _jax_entry_range_proof(ctx::_JaxContext, i::_PyVal, n::AbstractString)
     ctx.host === nothing && o isa _JaxOrigin && o.position !== nothing || return nothing
     "(1 <= " * _jax_entry_bound(ctx, o, false) * " and " * _jax_entry_bound(ctx, o, true) * " <= " * n * ")"
 end
+
+# --- arrays read at the index of a map -------------------------------------------------
+
+# `x[i - 1]` in a map over `i` is a lookup in all of `x` for each element, and a scatter in
+# its derivative. Mapped beside the index, `x` gives each element its entry. `x[i]` and
+# `x[i - 2]` (the next and the previous entry) are `x` cut by one entry.
+const _JAX_ENTRIES = """
+def _rk_entries(x, start, stop):
+    # The entries of `x` that the elements of a map read, from position `start` up to
+    # `stop`. An element that reads past an end has a check that fails, or a branch that
+    # does not read it, and gets another entry.
+    if 0 <= start and stop <= x.shape[0]:
+        return x[start:stop]
+    at = jnp.arange(start, stop)
+    if x.shape[0] == 0:
+        return jnp.zeros(at.shape + x.shape[1:], dtype=x.dtype)
+    return x[jnp.clip(at, 0, x.shape[0] - 1)]
+"""
+# Whether the Python code of `lines` names `name`.
+_jax_names(lines, name) = any(l -> occursin(Regex("(?<![\\w.])" * name * "(?!\\w)"), l), lines)
+# Replace these reads in the element `code` and in the lines of its scope `inner`, for an
+# index from `axis.lo` to `axis.hi`. Gives the code, and each parameter with the array to
+# map it over. Only arrays from outside the element are replaced.
+function _jax_mapped_entries!(ctx::_JaxContext, inner::_JaxScope, index, axis, code)
+    entries = Pair{String,String}[]
+    ctx.host === nothing && ctx.mod.layout !== :chains || return code, entries
+    names = Dict{Tuple{String,Int},String}()
+    read = Regex("(?<![\\w.])([A-Za-z_]\\w*)\\[" * index * "((?: [+-] [0-9]{1,9})*)(\\]|, )")
+    function entry(text)
+        m = match(read, text)
+        x = String(m[1])
+        shift = sum(k -> parse(Int, k[1] * k[2]), eachmatch(r"([+-]) (\d+)", m[2]); init = 0)
+        x in ctx.scope.used && !_jax_binds(inner.lines, x) || return text
+        name = get!(names, (x, shift)) do
+            name = _jax_identifier(inner.used, Symbol(x, :_, index))
+            moved(code, k) = k == 0 ? code : _jax_static_integer_op(k < 0 ? "-" : "+", code, string(abs(k)))
+            start, stop = moved(axis.lo.code, shift), moved(axis.hi.code, shift + 1)
+            whole = start == "0" && stop == x * ".shape[0]"
+            push!(entries, name => whole ? x : _jax_helper!(ctx, "_rk_entries", _JAX_ENTRIES) *
+                "(" * x * ", " * start * ", " * stop * ")")
+            name
+        end
+        m[3] == "]" ? name : name * "["
+    end
+    replaced(line) = replace(line, read => entry)
+    map!(replaced, inner.lines, inner.lines)
+    replaced(code), entries
+end

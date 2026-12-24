@@ -3445,7 +3445,12 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
         empty!(ctx.locals); merge!(ctx.locals, saved)
     end
     value, keep, element_code = returned
-    f = _jax_element_callable!(ctx, inner, hint, indices_names, element_code)
+    # The arrays read at the index itself are mapped beside it.
+    element_code, entries = rank == 1 && !masked ?
+        _jax_mapped_entries!(ctx, inner, only(indices_names), only(axes), element_code) :
+        (element_code, Pair{String,String}[])
+    alone = isempty(entries) || _jax_names(vcat(inner.lines, element_code), only(indices_names))
+    f = _jax_element_callable!(ctx, inner, hint, [alone ? indices_names : String[]; first.(entries)], element_code)
     # A range is bound only when a mask reads it: a data-dependent bound or
     # end compares each index with it.
     indices = map(axes) do a
@@ -3459,7 +3464,8 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
     for k in (rank == 1 ? (1:0) : (rank:-1:1))
         f = mapper * "(" * f * ", in_axes=(" * join((j == k ? "0" : "None" for j in 1:rank), ", ") * "))"
     end
-    mapped = rank == 1 ? mapper * "(" * f * ")(" * only(indices) * ")" :
+    mapped = rank == 1 ? mapper * "(" * f * ")(" *
+        join([alone ? [only(indices)] : String[]; last.(entries)], ", ") * ")" :
         f * "(" * join(indices, ", ") * ")"
     E = _jax_typeof(value)
     # An empty range maps no element (`_jax_nonempty`); several map none when
