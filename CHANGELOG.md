@@ -185,14 +185,16 @@ are recorded in the git history only.
   results. An input or result of the C++ function still has at most two axes.
 - A kernel that stores into the array a call gives and uses the result, as in
   `(zeros(n) .= x) .+ 1`, runs natively. It threw an `UndefVarError` before.
-- A slurped name in a kernel, such as `rest` in `a, rest... = x`, is a local
-  variable of the kernel. Before, it was a global variable of a module: calls on
-  several threads shared it, and a name such as `values`, which Julia exports,
-  could not be assigned.
-- In the exception runtime of `cpp_source`, a Boolean read from a matrix the
-  kernel owns (`old = A[i, j]`) keeps its value when that entry is written later.
-- In `cpp_source`, `A[:, j] .= sum(A)` computes the number once, before it stores
-  an entry. Before, each entry computed it again and read entries already stored.
+- **Fixed, wrong results:** a slurped name in a kernel, such as `rest` in
+  `a, rest... = x`, is a local variable of the kernel. Before, it was a global
+  variable of a module: calls on several threads shared it, so one could read what
+  another wrote. A name such as `values`, which Julia exports, could not be
+  assigned.
+- **Fixed, wrong results:** in the exception runtime of `cpp_source`, a Boolean
+  read from a matrix the kernel owns (`old = A[i, j]`) keeps its value when that
+  entry is written later. Before, it changed with the entry.
+- **Fixed, wrong results:** in `cpp_source`, `A[:, j] .= sum(A)` computes the number
+  once, before it stores an entry. Before, each entry computed it again and read entries already stored.
   An array on the right, as in `A[:, j] .+= cumsum(x)`, is computed once as well.
 - `(; values) = x` in a block of a kernel works where Julia exports a function of
   that name. `prepare` refused it with a syntax error.
@@ -200,9 +202,10 @@ are recorded in the git history only.
   `zero.(x)` did. So does a line of a scan's step that is a single call, such as
   `z = cumsum(state)`, `-state`, or `copy(state)` and `sort(state)` of a vector,
   which made a new array at every iteration.
-- In `prepare_nonallocating`, a scan's step may put an array it computed, or its
-  state, into an array of arrays, as in `fill(0.5 .* state, 1)`. Later iterations
-  no longer overwrite the arrays of earlier ones.
+- **Fixed, wrong results:** in `prepare_nonallocating`, a scan's step may put an
+  array it computed, or its state, into an array of arrays, as in
+  `fill(0.5 .* state, 1)`. Later iterations overwrote the arrays of earlier ones,
+  in 0.2.280 and possibly before it.
 - `cpp_source` translates a sum over several indices with a condition,
   `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`.
 - **Fixed, wrong results:** in `cpp_source`, in a sum over several indices such as
