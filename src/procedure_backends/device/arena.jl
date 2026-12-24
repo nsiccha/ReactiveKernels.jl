@@ -54,6 +54,8 @@ const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
 
 # -5 to -7 belong to `mapped.jl`.
 const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY, UNORDERED = -1, -2, -3, -4, -8
+# An item that a thrown error ended, on a device and in a shader. No status has it.
+const THREW = -9
 
 """
     status(arena::Arena) -> Int

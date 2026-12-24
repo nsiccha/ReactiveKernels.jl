@@ -720,6 +720,35 @@ end
     end
 end
 
+@kernel wgsl_ways(w::Vector{Float64}, a::Float64, x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    nested::Vector{Float64} = plate(w) do v
+        v > 2 ? sum([v * i for i in 1:3]) : v > 1 ? maximum([v - i for i in 1:2]) * 3 : (u = zeros(2) .+ v; sum(u))
+    end
+    asked::Vector{Float64} = plate(w) do v
+        sum([v * i for i in 1:3]) > 6 ? v : -v
+    end
+    shared::Vector{Float64} = plate(w) do v
+        a > 2 ? sum([v * i for i in 1:3]) : v * a
+    end
+    chosen::Vector{Vector{Float64}} = plate(rows) do r
+        length(r) > 1 ? [x[i] * 2 for i in r] : x[r]
+    end
+    joined::Vector{Float64} = reduce(vcat, chosen)
+end
+@testset "wgsl_source: a branch in a cell whose way makes an array" begin
+    w, x, rows, as = [0.5, 1.5, 2.5], [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], Int[], [3]], [2.5, 1.0, 3.0]
+    ws, want = [w .+ i for i in 0:2], (:nested, :asked, :shared, :joined)
+    source = wgsl_source(wgsl_ways, w, 2.5, x, rows; shared = (:x, :rows), want)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; w = reduce(vcat, ws), a = as, x, rows), 3; sizes = "{ nested: [3], asked: [3], shared: [3], joined: [4] }")
+        native = [prepare(wgsl_ways; want)(ws[i], as[i], x, rows) for i in 1:3]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test got[string(name)] ≈ reduce(vcat, (v[k] for v in native)) rtol = 1e-6
+        end
+    end
+end
+
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
     xs = [x .+ i for i in 1:items]

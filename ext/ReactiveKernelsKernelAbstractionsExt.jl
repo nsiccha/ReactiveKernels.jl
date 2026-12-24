@@ -6,7 +6,7 @@ module ReactiveKernelsKernelAbstractionsExt
 using KernelAbstractions
 using KernelAbstractions: Adapt, synchronize
 using ReactiveKernels.ProceduresDevice
-import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, launch!
+import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, THREW, launch!
 using ReactiveKernels: _DeviceKernel, _OwnResults
 using ReactiveKernels.Procedures: MappedFunction
 
@@ -15,8 +15,12 @@ for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Share
     @eval Adapt.@adapt_structure $T
 end
 
+# The number of an item that has begun and not ended. `launch!` returns none of these.
+const BEGUN = typemin(Int)
 @kernel function over_slots!(numbers, run, f, callees, buffers, shadows, results, inputs, slots, taken)
     slot = @index(Global, Linear)
+    # On a device, an error ends the item that throws it, and the others go on.
+    @inbounds numbers[slot] = BEGUN
     @inbounds numbers[slot] = run(f, callees, buffers, shadows, slot, slots, results, inputs, taken)
 end
 # Before version 0.10 a kernel on `CPU()` runs as ordinary code, in which a callee may
@@ -39,9 +43,18 @@ function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::Ab
     run = _runner(backend)
     # Without a `catch` there is no second run, with Julia's own arrays.
     callees = run === run_slot! ? m.callees : ProceduresDevice._or_on_julias(m)
-    over_slots!(backend)(numbers, run, m.f, callees, m.buffers, m.shadows, results, inputs, m.slots, m.taken; ndrange = m.slots)
-    synchronize(backend)
+    try
+        over_slots!(backend)(numbers, run, m.f, callees, m.buffers, m.shadows, results, inputs, m.slots, m.taken; ndrange = m.slots)
+        synchronize(backend)
+    catch e
+        # Without such a number, nothing says which item it was.
+        _item_threw(e) && any(==(BEGUN), numbers) || rethrow()
+        numbers .= ifelse.(numbers .== BEGUN, THREW, numbers)
+    end
     numbers
 end
+# A device says after the launch that an item threw. CUDA and KernelAbstractions each have
+# a type of their own for that, with this name. An error of any other type is thrown on.
+_item_threw(e) = nameof(typeof(e)) === :KernelException
 
 end
