@@ -314,11 +314,14 @@ end
 # static bound on the rows shows that the rectangle is at most a few times
 # the block: one dense product is then several times faster. Both mask the
 # block and the factor before multiplying, including in an inactive arm with
-# shorter storage. `limit` is a static bound on the rows, if known.
+# shorter storage. `limit` is a static bound on the rows, if known. `table` is that
+# rectangle where `prepare_data` has made it (`:matrix_table`).
 const _JAX_PACKED_MATMUL = """
-def _rk_packed_matmul(block, shape, factor, padded, limit=None):
+def _rk_packed_matmul(block, shape, factor, padded, limit=None, table=None):
     factor = jnp.asarray(factor)
     n = factor.shape[0]
+    if table is not None and table.shape[1] == n and factor.size:
+        return table @ factor
     bound = block.size if limit is None else limit
     if n and not padded:
         bound = min(bound, block.size // n)
@@ -357,6 +360,8 @@ function _jax_packed_matmul(ctx, a::_PyVal, b::_PyVal)
             padded ? "True" : "False"]
     limit = padded ? _jax_packed_bound(ctx, a, 1) : isempty(a.limit) ? "None" : a.limit
     limit == "None" || push!(args, limit)
+    table = padded || limit != "None" ? nothing : _jax_cell_table!(ctx, a)
+    table === nothing || push!(args, "table=" * table)
     code = helper * "(" * join(args, ", ") * ")"
     product = _jax_bind!(ctx, :product, _PyVal(code, T))
     # The entries bound the rows of a matrix with columns. Without any, the
@@ -368,6 +373,22 @@ function _jax_packed_matmul(ctx, a::_PyVal, b::_PyVal)
         return _jax_with_origin(packed, _JaxPackedMatrix(0, a.origin.rows, nothing))
     end
     _PyVal(product.code, T, false, rows, "", T <: AbstractVector ? 0 : 1)
+end
+# A plate cell multiplies a matrix of a prepared list as the row of `:matrix_table` that the
+# plate's call passes it. The cell takes it as an optional argument, so that other calls of the
+# cell still read the packed entries.
+function _jax_register_cell_table!(ctx, cell, param, key)
+    table = (; name = _jax_identifier(cell.used, Symbol(param, :_table)), key, cell, read = Ref(false))
+    ctx.mod.helper_names[(:cell_table, param)] = table
+    push!(get!(() -> Any[], ctx.mod.helper_names, (:cell_tables, cell)), table)
+end
+_jax_cell_tables(ctx, cell) =
+    Any[t for t in get(ctx.mod.helper_names, (:cell_tables, cell), ()) if t.read[]]
+function _jax_cell_table!(ctx, a::_PyVal)
+    table = get(ctx.mod.helper_names, (:cell_table, a.code), nothing)
+    table !== nothing && _jax_scope_within(ctx.scope, table.cell) || return nothing
+    table.read[] = true
+    table.name
 end
 _jax_matmul_check(ctx, valid, message) = _jax_call(ctx, _runtime_check,
     [_PyVal(valid, Bool), _PyVal(repr("matrix multiplication: " * message), DimensionMismatch)])
