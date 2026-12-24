@@ -256,11 +256,41 @@ end
         entry::Float64 = held[1][i] + sum(w)
     end
 end
+# A plate over two axes whose first axis keeps a scan's result, with helper names that a
+# cell which reuses it does not have; and field names that are also names of the kernel.
+@kernel walking(x::Vector{Float64}, z::Vector{Float64}) = begin
+    kept = plate(eachindex(x), reshape(z, 1, :)) do i, b
+        path = scan(x; init = 0.0) do carry, a
+            next::Float64 = carry + a * b
+            (next, next)
+        end
+        entry::Float64 = path[i]
+    end
+end
+@kernel choosing(x::Vector{Float64}, z::Vector{Float64}) = begin
+    kept = plate(eachindex(x), reshape(z, 1, :)) do i, b
+        v = b > 0.0 ? x : 2.0 .* x
+        entry::Float64 = v[i] * b
+    end
+end
+@kernel naming(x::Vector{Float64}, z::Vector{Float64}) = begin
+    start = (low = 0.5, high = 1.0)
+    found = plate(eachindex(x)) do s
+        v = x .* x[s]
+        r = (low = minimum(v), high = maximum(v))
+    end
+    again = plate(eachindex(x)) do s
+        w = x .+ x[s]
+        q = (low = sum(w), high = w[1])
+    end
+    widths = [r.high - r.low * start.low + q.high * start.high - q.low for (r, q) in zip(found, again)]
+end
 @testset "what a later cell or step reads stays" begin
     x, z = [sin(3.0k) for k in 1:20], [0.3, 2.0, -1.0]
-    for (name, kernel, T) in ((:path, stepping, V), (:kept, hiding, Matrix{Float64}))
+    for (name, kernel, T) in ((:path, stepping, V), (:kept, hiding, Matrix{Float64}),
+            (:kept, walking, Matrix{Float64}), (:kept, choosing, Matrix{Float64}), (:widths, naming, V))
         p = Procedure(name; inputs = [:x => V, :z => V], outputs = (name,), types = NamedTuple{(name,)}((T,)),
-            body = [Call(name, KernelCallee(kernel), (:x, :z))])
+            body = [Call(name, KernelCallee(kernel; want = name), (:x, :z))])
         alone = prepare_nonallocating(p)
         @test alone(x, z) ≈ interpret(p, x, z)
         @test alone(x, z) ≈ interpret(p, x, z)
@@ -517,6 +547,87 @@ end
     untyped_joined = reduce(vcat, untyped)
     given_joined::Vector{Int64} = reduce(vcat, given)
 end
+# What later cells read has to stay: an array made once in a way that not every cell
+# takes, one made once for all cells, and the total beside the cells. A plate in a cell
+# gives back what it took.
+@kernel plated_once(x::Vector{Float64}, rows::Vector{Vector{Int64}}, k::Vector{Float64}) = begin
+    sometimes::Vector{Vector{Float64}} = plate(eachindex(rows)) do s
+        if length(rows[s]) > 1
+            w = x .* 2
+            w[rows[s]]
+        else
+            x[rows[s]]
+        end
+    end
+    always::Vector{Vector{Float64}} = plate(eachindex(rows)) do s
+        w = x .* 2
+        part = x[rows[s]] .* k[s]
+        part .+ (w .+ 1)[rows[s]] .* sum(w)
+    end
+    both::Vector{Vector{Float64}} = plate(k) do a
+        part = x .* a
+        part .+ 1
+    end
+    inside::Vector{Vector{Float64}} = plate(k) do a
+        squares = plate(eachindex(x)) do i
+            x[i] * a
+        end
+        scaled = squares .* 2
+        scaled ./ (1 + sum(squares))
+    end
+    sometimes_joined::Vector{Float64} = reduce(vcat, sometimes)
+    always_joined::Vector{Float64} = reduce(vcat, always)
+    both_joined::Vector{Float64} = reduce(vcat, both)
+    both_total::Vector{Float64} = sum(both)
+    inside_joined::Vector{Float64} = reduce(vcat, inside)
+end
+# A plate of numbers with such a way, whose first cells do not take it.
+@kernel plated_numbers(x::Vector{Float64}, M::Matrix{Float64}) = begin
+    y = plate(M) do m
+        if m > 0
+            w = x .* 2
+            sum(w) * m
+        else
+            m
+        end
+    end
+    total::Float64 = sum(y)
+end
+plated_method(k, want, inputs) = Procedure(:plated; inputs = [n => typeof(a) for (n, a) in zip(k.have_names, inputs)], outputs = want,
+    body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(k; want), k.have_names)])
+@testset "what the cells of a plate share" begin
+    x, k = [0.3, 0.1, 0.2, 0.4], [0.5, 0.7, 0.9, 1.1, 1.3]
+    for want in ((:sometimes_joined,), (:always_joined,), (:both_total, :both_joined), (:both_joined,), (:both, :both_total), (:inside_joined,)),
+            rows in ([[1, 2, 4], Int[], [3], [4, 4], [2, 1]], [[3], [1, 2], [4], [2, 3], [1, 1, 1]])
+        p, inputs = plated_method(plated_once, want, (x, rows, k)), (x, rows, k)
+        alone = prepare_nonallocating(p)
+        @test all(map(isapprox, Tuple(length(want) == 1 ? (alone(inputs...),) : alone(inputs...)), Tuple(length(want) == 1 ? (interpret(p, inputs...),) : interpret(p, inputs...))))
+        # The values are right where the cells are also summed, but that still allocates.
+        :both_total in want || @test bytes_of(alone, inputs) == 0
+    end
+    # A cell more takes a vector more, also with a plate in the cell.
+    for want in (:both_joined, :inside_joined)
+        few, many = [Dict(storage_needed(plated_method(plated_once, (want,), (x, [[1]], ones(n))), x, [[1]], ones(n))) for n in (10, 20)]
+        @test many[Float64] - few[Float64] == 10 * (length(x) + 1)
+    end
+    for M in ([-1.0 -2.0; 3.0 4.0], [1.0 -2.0; -3.0 4.0], fill(-1.0, 2, 2))
+        p = plated_method(plated_numbers, (:total,), (x, M))
+        @test prepare_nonallocating(p)(x, M) ≈ interpret(p, x, M)
+    end
+    # Storage that runs out in a cell is a failure and leaves the slots beside it alone.
+    p = plated_method(plated_once, (:both_joined,), (x, [[1]], k))
+    needed = Dict(storage_needed(p, x, [[1]], k))
+    for less in 0:needed[Float64]
+        numbers, joined = fill(-1, 2), zeros(20, 2)
+        m = prepare_device(p, 2; storage = [Float64 => less, Int => needed[Int], Bool => needed[Bool]])
+        launch!(m, numbers, (joined,), (Shared(x), Shared([[1]]), Shared(k)))
+        # What the slots share takes nothing of their storage, so somewhat less is enough.
+        less == 0 && @test all(!iszero, numbers)
+        less == needed[Float64] && @test all(iszero, numbers)
+        @test all(iszero, numbers) ? all(s -> joined[:, s] ≈ interpret(p, x, [[1]], k), 1:2) : all(!iszero, numbers) && all(iszero, joined)
+    end
+end
+
 @testset "a vector for each cell of a plate" begin
     x, k = [0.3, 0.1, 0.2, 0.4], [0.1, 0.2, 0.3, 0.4]
     wants = [(cells, Symbol(cells === :shares ? "" : cells, cells === :shares ? "joined" : "_joined")) for cells in (:shares, :scaled, :either, :nested, :untyped, :given)]

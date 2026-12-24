@@ -516,8 +516,18 @@ end
         end
         length(r) > 1 ? squares ./ (1 + sum(squares)) : x[r]
     end
+    # An array that only some cells make, and that later ones read.
+    once::Vector{Vector{Float64}} = plate(eachindex(rows)) do s
+        if length(rows[s]) > 1
+            w = x .* 2
+            w[rows[s]]
+        else
+            x[rows[s]]
+        end
+    end
     joined::Vector{Float64} = reduce(vcat, shares)
     nested_joined::Vector{Float64} = reduce(vcat, nested)
+    once_joined::Vector{Float64} = reduce(vcat, once)
 end
 @kernel wgsl_loose_rows(x::Vector{Float64}, rows::AbstractVector{Vector{Int64}}) = begin
     total::Vector{Float64} = [sum(x[r]) for r in rows]
@@ -545,7 +555,7 @@ end
 end
 
 @testset "wgsl_source: a vector for each cell of a plate" begin
-    x, items, want = [0.3, 0.1, 0.2, 0.4], 3, (:joined, :nested_joined)
+    x, items, want = [0.3, 0.1, 0.2, 0.4], 3, (:joined, :nested_joined, :once_joined)
     xs = [x .+ i for i in 1:items]
     shared, own = [wgsl_source(wgsl_plated, x, [[1, 2, 4], [3], [2, 3]]; shared, want) for shared in ((:rows,), ())]
     # Declared with abstract types.
@@ -557,11 +567,12 @@ end
     if rk_wgsl_available(shared)
         rows_of = [[[4], [1, 2, 3], Int[]], [[2, 2, 1, 1]], [[1], [2], [3], [4]]]
         for (source, rows, at) in ((shared, rows_of[1], i -> rows_of[1]), (own, rows_of, i -> rows_of[i]))
-            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, xs), rows), items; sizes = "{ joined: [4], nested_joined: [4] }, storage: { Float64: 60, Int64: 60 }")
+            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, xs), rows), items; sizes = "{ joined: [4], nested_joined: [4], once_joined: [4] }, storage: { Float64: 80, Int64: 80 }")
             native = [prepare(wgsl_plated; want)(xs[i], at(i)) for i in 1:items]
             @test all(iszero, got["failures"])
-            @test got["joined"] ≈ reduce(vcat, first.(native)) rtol = 1e-6
-            @test got["nested_joined"] ≈ reduce(vcat, last.(native)) rtol = 1e-6
+            for (k, name) in enumerate(want)
+                @test got[string(name)] ≈ reduce(vcat, (v[k] for v in native)) rtol = 1e-6
+            end
         end
     end
 end
@@ -939,6 +950,10 @@ end
     lengths::Vector{Int} = [length(p) for p in parts]
     text = length(string(both))
 end
+@kernel wgsl_parted(x::Vector{Float64}) = begin
+    part = (head = view(x, 1:2), n = 2)
+    total::Float64 = sum(part.head) * part.n
+end
 @testset "wgsl_refusals: every refused step of a kernel" begin
     x = [0.3, 0.1, 0.2]
     refused = wgsl_refusals(wgsl_mixed, x, 2)
@@ -961,4 +976,6 @@ end
     # A list and a view print as steps, but a kernel cannot return them.
     refused = wgsl_refusals(wgsl_viewing, x; want = (:a, :parts, :text))
     @test Set(r.step for r in refused) == Set(["a", "parts", "text"])
+    # What reads a result that cannot be returned is no obstacle.
+    @test [r.step for r in wgsl_refusals(wgsl_parted, x; want = (:part, :total))] == ["part"]
 end

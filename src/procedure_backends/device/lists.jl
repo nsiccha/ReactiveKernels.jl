@@ -262,6 +262,8 @@ end
 # can stand between them: then they are copied.
 @inline function packed(l::ArrayList{<:Any,<:ArenaArray{T}}) where {T}
     arena, n = l.arena, length(l)
+    # Without storage for a cell, its places are not written.
+    status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), l.ends, 0, 0)
     from, total, together = n == 0 ? 0 : _read(l.ends, n + 1), 0, true
     for k in 1:n
         first_entry = _read(l.ends, n + k)
