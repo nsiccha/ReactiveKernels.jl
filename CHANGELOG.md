@@ -47,6 +47,10 @@ are recorded in the git history only.
 - A plate over rows of different lengths that sums an inner plate runs only the entries that
   exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
   statement made every row as long as the longest.
+- **Fixed:** with JAX 0.12.2, which removed Pallas' Triton backend, a module of `jax_source` ran
+  every ODE solve in Diffrax without saying so. On a CPU, Float32 solves of `rk_ode_rk45_tol` run
+  one by one again, which they need for very short steps. On a CUDA device the module now warns:
+  solves there stay in Diffrax, which is slower, until JAX 0.12.1 or a kernel without Triton.
 - **Faster** modules of `jax_source`. Export a module again to get this.
   - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
     `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
