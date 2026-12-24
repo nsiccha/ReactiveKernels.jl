@@ -387,8 +387,54 @@ end
     total = sum(path)
     return total
 end
+@kernel lagged_otherwise(s::Float64, x::V) = begin
+    path = scan(eachindex(x); init = 0.0, history = 0.0) do c, t, earlier
+        next = s * x[t] + (t == 1 ? 0.0 : earlier[t - 1])
+        (next, next)
+    end
+    total = sum(path)
+    return total
+end
+@kernel lagged_twice(s::Float64, x::V) = begin
+    path = scan(eachindex(x); init = 0.0, history = 0.0) do c, t, earlier
+        next = s * x[t] + (t > 2 ? earlier[t - 1] - 0.5 * earlier[t - 2] : 0.0)
+        (next, next)
+    end
+    total = sum(path)
+    return total
+end
+@kernel lagged_in_a_conjunction(s::Float64, x::V) = begin
+    path = scan(eachindex(x); init = 0.0, history = 0.0) do c, t, earlier
+        next = s * x[t] + ((t >= 2 && x[t] > 0) ? earlier[t - 1] : 0.0)
+        (next, next)
+    end
+    total = sum(path)
+    return total
+end
+@kernel lagged_too_early(s::Float64, x::V) = begin
+    path = scan(eachindex(x); init = 0.0, history = 0.0) do c, t, earlier
+        next = s * x[t] + (t > 1 ? earlier[t - 2] : 0.0)
+        (next, next)
+    end
+    total = sum(path)
+    return total
+end
+@kernel lagged_by_another(s::Float64, x::V) = begin
+    path = scan(eachindex(x); init = 0.0, history = 0.0) do c, t, earlier
+        next = s * x[t] + (x[t] > 0 ? earlier[t - 1] : 0.0)
+        (next, next)
+    end
+    total = sum(path)
+    return total
+end
 case("a history read before its start", lagged, (1.0, [1.0, 2.0]); have = (:s, :x), data = (:x,))
 case("a history read after its start", lagged_after_first, (1.0, [1.0, 2.0, 4.0]); have = (:s, :x), data = (:x,), grad = true)
+case("a history read unless at its start", lagged_otherwise, (1.0, [1.0, 2.0, 4.0]); have = (:s, :x), data = (:x,), grad = true)
+case("two history reads after their start", lagged_twice, (1.0, [1.0, 2.0, 4.0]); have = (:s, :x), data = (:x,), grad = true)
+case("a history read under two conditions", lagged_in_a_conjunction, (1.0, [1.0, 2.0, -4.0]); have = (:s, :x), data = (:x,), grad = true)
+case("a condition that lets one read before the start", lagged_too_early, (1.0, [1.0, 2.0, 4.0]); have = (:s, :x), data = (:x,))
+case("a condition on data before the start", lagged_by_another, (1.0, [1.0, 2.0, 4.0]); have = (:s, :x), data = (:x,))
+case("a condition on data after the start", lagged_by_another, (1.0, [-1.0, 2.0, 4.0]); have = (:s, :x), data = (:x,), grad = true)
 
 # --- the upper tail of the beta distribution -------------------------------
 
@@ -515,6 +561,12 @@ differences(f, u) = rk_fd_gradient(f, u)
             end
         end
     end
+end
+
+@testset "a condition that rules out a read before the start leaves no check" begin
+    checks(k) = occursin("read before its first entry", jax_source(k; have = (:s, :x), want = :total, data = (:x,)).text)
+    @test !any(checks, (lagged_after_first, lagged_otherwise, lagged_twice, lagged_in_a_conjunction))
+    @test all(checks, (lagged, lagged_too_early, lagged_by_another))
 end
 
 @testset "a loop that asks for the changing type of its local is refused" begin

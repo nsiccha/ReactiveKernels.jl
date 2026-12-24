@@ -45,6 +45,8 @@ are recorded in the git history only.
     where a masked `p` is zero, and so was its gradient.
 - `jax_source` refuses a loop that asks for the type of a local (`s isa Int`) which the loop
   itself changes from an integer to a float.
+- `prepare_data` code that writes to an array through a name that is a second name in only
+  one branch, through an adjoint, or by `sort!` of a view is refused. It gave a wrong number.
 
 ## 0.2.286
 
