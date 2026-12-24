@@ -44,6 +44,11 @@ are recorded in the git history only.
 - `ReactiveKernels.Emission` declares what a back end answers when it judges such
   a split by rules of its own: `SplitJudge` and five functions, `split_input!`,
   `split_read!`, `split_prepares`, `split_bind!` and `split_type`.
+- **Added:** `ReactiveKernelsFlatPPL.input_parts` and
+  `ReactiveKernelsFlatPPL.is_field_name`, for a package that writes the data of
+  a `flatppl_source` program. The first returns the parts of an input that the
+  program holds as a record, or `nothing`. The second tells whether FlatPPL can
+  spell the name of a part. No generated program changes.
 
 ## 0.2.300
 
