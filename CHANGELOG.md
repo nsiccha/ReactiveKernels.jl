@@ -78,6 +78,10 @@ are recorded in the git history only.
   `zip` hands out, `zip(eachindex(a), x)`, `zip(1:n, x)` and `enumerate(2 .* x)`
   translate, and so does a local function that writes into a new array which
   `sum(k -> f(a[:, k]), 1:n)` gives it.
+- In `jax_source`, a name that a loop's body declares `local` is another one than
+  that outside the loop, also where stores are handed to the names of an array. A
+  store that the outer name lacks, and that the body cannot give it, is refused:
+  `b = a; for k in 1:2; local b = copy(a); a .+= 1; end; sum(b)`.
 
 ## 0.2.307
 

@@ -834,9 +834,16 @@ function _jax_names_statement!(w::_JaxNamesPass, ex, used::Bool, inside = nothin
     elseif head === :for
         _jax_names_for!(w, ex, Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1])
     elseif head === :while
+        own = _jax_declared_locals!(Set{Symbol}(), ex.args[2])
         _jax_names_repeat!(w) do
             _jax_names_statement!(w, ex.args[1], true)
-            _jax_names_statement!(w, ex.args[2], false)
+            isempty(own) && return _jax_names_statement!(w, ex.args[2], false)
+            _jax_names_scope!(w, own, ex) do _
+                _jax_names_statement!(w, ex.args[2], false)
+                # What a `continue` or a `break` leaves has the names of the body.
+                w.left === nothing || (w.state = _jax_names_join(w.state, w.left))
+                w.left = nothing
+            end
         end
     elseif head === :let
         _jax_names_let!(w, ex, used)
@@ -933,7 +940,9 @@ function _jax_names_for!(w, ex, iterations)
     # The lists of which the source shows what the loop leaves at each place.
     exact = Symbol[r for (r, _) in puts if _jax_only_at(ex.args[2], r, variable) && !_jax_skips_steps(ex.args[2])]
     had = isempty(exact) ? Set{Any}() : Set{Any}(_jax_link_key(l) for l in w.state.links)
-    _jax_names_scope!(w, bound, iteration) do outer
+    # A name that the body declares `local` is its own, as the loop's variables are.
+    own = length(iterations) == 1 ? _jax_declared_locals!(copy(bound), ex.args[2]) : bound
+    _jax_names_scope!(w, own, iteration) do outer
         _jax_names_repeat!(w) do
             # A pass takes its elements as the passes before it left the arrays.
             # `zip(a, a)`: both elements before the array takes its stores.
@@ -5063,8 +5072,9 @@ function _jax_with_definition(ex, n, definition)
     ex === n && return definition
     ex isa Expr && !(ex.head in (:quote, :inert, :local, :global)) || return ex
     binds(target) = n in _jax_binder_names!(Set{Symbol}(), target)
+    declares(body) = n in _jax_declared_locals!(Set{Symbol}(), body)
     if ex.head in (:->, :function)
-        return binds(ex.args[1]) ? ex : Expr(ex.head, ex.args[1], with(ex.args[2]))
+        return binds(ex.args[1]) || declares(ex.args[2]) ? ex : Expr(ex.head, ex.args[1], with(ex.args[2]))
     elseif ex.head in (:(=), :kw) && length(ex.args) == 2
         target = ex.args[1]
         return Expr(ex.head, Meta.isexpr(target, (:ref, :.)) ? with(target) : target, with(ex.args[2]))
@@ -5077,14 +5087,16 @@ function _jax_with_definition(ex, n, definition)
             bound |= binds(Meta.isexpr(b, :(=), 2) ? b.args[1] : b)
             b
         end
-        bound |= n in _jax_declared_locals!(Set{Symbol}(), ex.args[2])
+        bound |= declares(ex.args[2])
         head = Meta.isexpr(ex.args[1], :block) ? Expr(:block, bindings...) : only(bindings)
         return Expr(:let, head, bound ? ex.args[2] : with(ex.args[2]))
     elseif ex.head in (:for, :generator)
         at = ex.head === :for ? 2 : 1
         iterations = ex.head === :for ? (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1]) : ex.args[2:end]
-        bound = _any_of(i -> Meta.isexpr(i, :(=), 2) && binds(i.args[1]), iterations)
+        bound = _any_of(i -> Meta.isexpr(i, :(=), 2) && binds(i.args[1]), iterations) || declares(ex.args[at])
         return Expr(ex.head, Any[k == at && bound ? a : with(a) for (k, a) in enumerate(ex.args)]...)
+    elseif ex.head === :while
+        return Expr(:while, with(ex.args[1]), declares(ex.args[2]) ? ex.args[2] : with(ex.args[2]))
     elseif ex.head === :block
         bound = false
         return Expr(:block, map(ex.args) do a

@@ -1679,6 +1679,78 @@ end
                      binding = 1111.0, branch = 1122.0)
 end
 
+# A name that a loop's body declares `local` is another one than that outside it.
+@kernel jax_second_loop_locals(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    view_written = let a = copy(m)
+        for k in 1:2
+            local v = view(a, :, k)
+            v .+= k
+        end
+        vec(a)
+    end
+    array_kept = let a = copy(m), v = copy(x)
+        for k in 1:2
+            local v = view(a, :, k)
+            v .+= 1
+        end
+        sum(a) + 10 * sum(v)
+    end
+    view_kept = let a = copy(m), v = view(a, :, 1)
+        for k in 1:2
+            local v = view(a, :, 2)
+            v .+= k
+        end
+        a[:, 1] .+= 1
+        sum(v)
+    end
+    written = let a = copy(x), d = a
+        for k in 1:2
+            local b = a
+            b .+= 1
+        end
+        sum(d)
+    end
+    in_a_list = let r = [copy(x), copy(x)], a = copy(x)
+        for k in 1:2
+            local a = k .* x
+            r[k] = a
+        end
+        r[1] .+= 1
+        sum(r[2]) + sum(a)
+    end
+    result = let a = copy(x), d = a, s = 0.0
+        for k in 1:2
+            local q = second_bump!(a)
+            s += q
+        end
+        s + 10 * sum(d)
+    end
+    a_function = let a = copy(x), f = i -> a[1] + i, s = 0.0
+        for k in 1:2
+            local f = i -> 2.0 * i
+            a .+= 1
+            s += f(k)
+        end
+        s + 10 * f(1.0)
+    end
+    in_a_while = let a = copy(x), f = i -> a[1] + i, s = 0.0, k = 0
+        while k < 2
+            k += 1
+            local f = i -> 2.0 * i
+            a .+= 1
+            s += f(k)
+        end
+        s + 10 * f(1.0)
+    end
+end
+@testset "jax_source: names that a loop's body declares local" begin
+    native = second_compared(jax_second_loop_locals, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.array_kept == 102.0
+    @test native.view_kept == 14.0
+    @test native.written == 14.0
+    @test native.a_function == native.in_a_while == 46.0
+end
+
 # Names that share nothing, or that nothing writes: no store is added, and none refused.
 @kernel jax_second_apart(x::Vector{Float64}) = begin
     in_a_loop = let b = 2 .* x, c = 3 .* x, later = w -> view(w, 1:3), rows = [b, c]
@@ -1845,6 +1917,19 @@ end
         q .*= 0.5
         sum(q)
     end)
+    # The outer `b` is `a`, and has no name where the body's own `b` hides it.
+    hidden(ex) = refused(ex, "writes into an array that `b` shares, and `b` is read afterwards")
+    hidden(:(let a = copy(x), b = a; for k in 1:2; local b = copy(a); b .+= 1; a .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a; for k in 1:2; local b; b = copy(a); b .+= 1; a .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a; for k in 1:2; local b, d = copy(a), a; b .+= 1; d .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a; for i in 1:2, j in 1:2; local b = copy(a); b .+= 1; a .+= j; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a, k = 0; while k < 2; k += 1; local b = copy(a); a .+= sum(b); end; sum(b) end))
+    hidden(:(let a = copy(x), b = a, k = 0
+        while k < 3; k += 1; local b = copy(a); if k == 2; a .+= 5; break; end; b .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a
+        for k in 1:3; local b = copy(a); if k == 2; a .+= 5; continue; end; b .+= 1; end; sum(b) end))
+    # The condition of the loop reads the outer one.
+    hidden(:(let a = copy(x), b = a; while b[1] < 3; local b = copy(a); b .+= 1; a .+= 1; end; sum(a) end))
     # A list that holds one array twice.
     refused(:(let a = copy(x), r = [a, a]; s = map($halve, r); sum(s) end), "writes into an array that `r` holds too")
     refused(:(let a = copy(x), r = [a for i in 1:2]; s = map($halve, r); sum(s) end), "writes into an array that `r` holds too")
