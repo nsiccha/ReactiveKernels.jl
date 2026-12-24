@@ -35,8 +35,7 @@ the output needs it. A statement that changed another statement's array would
 give a number that depends on that choice. From ReactiveKernels 0.2.298
 `@kernel` therefore refuses a statement that writes into an array it did not
 make: another statement's, an input of the kernel, or one that a scan step or a
-plate cell receives. A call never changes its inputs. Make the array and write
-into it in one statement:
+plate cell receives. Make the array and write into it in one statement:
 
 ```@example start
 @kernel raised(w) = begin
@@ -50,8 +49,10 @@ prepare(raised)([0.0, 0.0])
 ```
 
 A write is `a[i] = v`, `a.x = v`, `a .= v`, an update such as `+=` of an entry,
-or a call `f!(a, …)`. A function that writes into an argument should end in `!`,
-as in Julia: a kernel cannot see the write otherwise.
+or a call `f!(a, …)`. The check reads the statement and does not run it, so it
+misses some writes: above all those of a function whose name does not end in `!`,
+those into a later argument, as in `rand!(rng, a)`, and those through a wrapper
+it does not know. Such a kernel can still give a wrong number.
 
 [Bound regression](bound-regression.md) uses one graph for preparation,
 prediction and residual evaluation.

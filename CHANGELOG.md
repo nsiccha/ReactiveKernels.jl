@@ -26,8 +26,8 @@ are recorded in the git history only.
 
 - **Breaking:** `@kernel` refuses a statement that writes into an array it did
   not make: another statement's, an input of the kernel, or one that comes from
-  outside a scan step, a plate cell or a kernel object's method. A scan step that
-  writes into its carry is one of them. A write into another statement's array
+  outside a scan step or a plate cell. A scan step that writes into its carry is
+  one of them. A write into another statement's array
   could give a wrong number without a message, and a write into an input changed
   the caller's array in native Julia, while `cpp_source` refused it. In a step
   with `buf = copy(w)` and `s = begin buf[1] += item; sum(buf) end`, `buf` was
@@ -41,9 +41,8 @@ are recorded in the git history only.
   generates code that writes.
 
   A write is found where it is spelled: `a[i] = v`, `a.x = v`, `a .= v`, and a
-  call `f!(a, …)`. A function that writes into an argument without `!` in its
-  name is not found. An input that only one statement reads may be written into
-  there, as before.
+  call `f!(a, …)`. The guide's [first page](docs/src/index.md) names the writes
+  that are not found, such as those of a function without `!` in its name.
 
 ## 0.2.297
 

@@ -86,6 +86,40 @@ end
         end
         y = s + sum(buf)
     end)),
+    ("an array that an @plate loop makes", :y, "another statement makes", :(@kernel k(x::V) = begin
+        @plate for i in eachindex(x)
+            y[i] = 2 * x[i]
+        end
+        s = begin y[1] = 0.0; sum(y) end
+        z = s + sum(y)
+    end)),
+    ("the carry of an @scan loop", :c, "outside an `@scan` loop body", :(@kernel k(x::V, w::V) = begin
+        @scan begin
+            c = copy(w)
+            for i in eachindex(x)
+                s = begin c .+= x[i]; sum(c) end
+                y[i] = s
+            end
+        end
+    end)),
+    ("a field taken in a cell", :a, "another statement makes", :(@kernel k(x::V) = begin
+        ys = plate(x) do item
+            (; a, b) = (a = [item], b = 1.0)
+            s = begin a[1] = 0.0; sum(a) end
+            s + sum(a) + b
+        end
+    end)),
+    ("an input declared in the body", :a, "an input of the kernel", :(@kernel begin
+        a::V
+        total = begin a[1] += 1.0; sum(a) end
+    end)),
+    ("in a method's result", :buf, "endpoint `at` receives", :(@kernel k(w::V) = begin
+        buf = copy(w)
+        at(x::Float64) = begin
+            t = 2x
+            return begin buf .+= t; sum(buf) end
+        end
+    end)),
     ("in a method", :buf, "endpoint `at` receives", :(@kernel k(w::V) = begin
         buf = copy(w)
         at(x::Float64) = begin
@@ -112,6 +146,20 @@ end
     :(let b = buf; b[1] = 0.0 end), :(begin b = w[1] > 0 ? buf : copy(buf); b[1] = 0.0 end),
     :(begin b = buf; w[1] > 0 && (b[1] = 0.0) end), :(foreach(i -> buf[i] = 0.0, 1:2)),
     :(begin set(i) = (buf[i] = 0.0); set(1) end), :(sum(sort!(buf))), :(begin L = m'; L[1, 1] = 0.0 end),
+    :(begin r = reinterpret(Int64, buf); r[1] = 0 end), :(m[:, 1] .= 0.0),
+    # A function of the statement's own, and one passed on, that write into their argument.
+    :(begin clear(a) = (a[1] = 0.0); clear(buf) end), :(begin f = a -> (a[1] = 0.0); f(buf) end),
+    :(foreach(sort!, eachcol(m))), :(foreach(c -> c[1] = 0.0, eachcol(m))), :(foreach(eachcol(m)) do c; c[1] = 0.0 end),
+    # The array comes after a function, or last.
+    :(replace!(abs, buf)), :(unique!(abs, buf)), :(get!(buf, 1) do; 2.0 end), :(sum!(abs, buf, m)),
+    :(BLAS.gemv!('N', 1.0, m, w, 0.0, buf)),
+    # On one of the statement's paths.
+    :(begin b = buf; w[1] > 2 && (b = copy(b)); b[1] = 0.0 end), :(for b in (2 .* w, buf); b[1] = 0.0; end),
+    :(for (i, c) in enumerate(eachcol(m)); c[i] = 0.0; end),
+    :(begin b = zeros(2); for _ in 1:2; b[1] = 1.0; b = buf; end end),
+    # Before the name stands for an array of the statement's own, or where it may not.
+    :(begin buf .+= 1; buf = buf ./ 2; sum(buf) end), :(begin if w[1] > 0; buf = copy(buf) end; buf .+= 1.0 end),
+    :(begin t = let buf = copy(buf); buf .-= 1.0; sum(buf) end; buf .+= t end),
 )
     @test occursin("which another statement makes", refusal(:(@kernel k(w::V) = begin
         buf = 2 .* w
@@ -140,13 +188,33 @@ end
     :(sum(map(b -> (c = copy(b); c[1] = 0.0; sum(c)), [buf, w]))) => 6.0,
     :(total = 0.0; for v in buf; total += v; end; total) => 6.0,
     :(buf[1] == 2.0 && buf[2] >= 4.0 ? 1.0 : 0.0) => 1.0,
+    :(count(.!mask) + sum(buf[.!mask])) => 3.0,
+    :(sum(reduce(.+, [buf, w]))) => 9.0,
+    :(if w[1] > 0; b = copy(w) else b = zeros(2) end; b[1] = 0.0; sum(b)) => 2.0,
+    :(b = buf; if w[1] > 0; b = copy(b) else b = 2 .* b end; b[1] = 0.0; sum(b)) => 4.0,
+    # Indices that are arrays take a new array.
+    :(total = 0.0; for at in ([1, 2], [2]); b = buf[at]; b .-= 1.0; total += sum(b); end; total) => 7.0,
+    :(total = 0.0; for (n, at) in enumerate(([1, 2], [2])); b = buf[at]; sort!(b); total += n * b[1]; end; total) => 10.0,
+    :(sum([sort!(buf[at])[1] for at in ([2, 1], [2])])) => 6.0,
+    # Functions that write into a later argument.
+    :(b = copy(w); BLAS.scal!(buf[1], b); sum(b)) => 6.0,
+    :(b = copy(w); BLAS.axpy!(1.0, buf, b); sum(b)) => 9.0,
+    :(b = copy(w); replace!(b, 1.0 => 5.0); sum(b)) => 7.0,
+    # Names of other scopes.
+    :(b = copy(w); r = (b = buf, n = 2.0); b[1] = 0.0; sum(b) + r.n) => 4.0,
+    :(out = Float64[]; add!(v) = push!(out, v); add!.(buf); sum(out)) => 6.0,
+    :(clear(a) = (a[1] = 0.0); b = copy(w); clear(b); sum(b)) => 2.0,
+    :(f = (n, buf = zeros(2)) -> (buf[1] = n; sum(buf)); f(1.0)) => 1.0,
+    :(f = (buf; n = 1.5) -> (buf[1] = n; sum(buf)); f(copy(w))) => 3.5,
+    :(let (buf, n) = (copy(w), 5.0); buf[1] = n; sum(buf) end) => 7.0,
 )
     statements = Meta.isexpr(write, :block) || Meta.isexpr(write, :toplevel) ? write.args : Any[write]
     k = Core.eval(@__MODULE__, :(@kernel $(gensym(:accepted))(w::V) = begin
         buf = 2 .* w
         m = [w w]
+        mask = w .> 1.5
         s = begin $(statements...) end
-        y = s + 0.0 * (sum(buf) + sum(m))
+        y = s + 0.0 * (sum(buf) + sum(m) + sum(mask))
     end))
     w = [1.0, 2.0]
     @test Base.invokelatest(prepare(k; want = :s), w) == value

@@ -97,13 +97,14 @@ function _kernel_check_cell_bodies(ex, mod, outer)
     elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
         loop = ex.args[end]
         _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                      "an `@plate for` body", mod, outer)
+                                      "an `@plate for` body", mod, outer; outputs = _loop_outputs(ex, mod))
     elseif _kernel_is_scan_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :block
         items = Any[s for s in ex.args[end].args if !(s isa LineNumberNode)]
         if !isempty(items) && items[end] isa Expr && items[end].head === :for
             loop = items[end]
             _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                          "an `@scan` loop body", mod, outer)
+                                          "an `@scan` loop body", mod, outer; outputs = _loop_outputs(ex, mod),
+                                          carried = _made_names(items[1:end-1], mod))
         end
     elseif Meta.isexpr(ex, :->, 2)
         # A nested cell can capture the enclosing lambda's arguments and
@@ -154,7 +155,9 @@ function _kernel_check_cell_lambda(lambda, call, mod, outer)
     _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer)
 end
 
-function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, mod, outer = ())
+# `outputs` are the arrays the body's own loop writes, `carried` the names it starts from.
+function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, mod, outer = ();
+                                       outputs = (), carried = ())
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
     assignments = Union{Nothing,Expr}[]
@@ -167,10 +170,11 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
     for a in assignments
         a === nothing || union!(local_names, _kernel_assignment_targets(a))
     end
-    values = union(local_names, params, outer)
+    made = _made_names(statements, mod)
+    values = setdiff(union(made, params, outer, carried), outputs)
     for statement in statements
         _check_statement_writes(statement, mod, values, name ->
-            name in local_names ? "which another statement makes" :
+            name in made ? "which another statement makes" :
             string(name in params ? "an argument of " : "which comes from outside ", what))
     end
     assigned = Set{Symbol}()

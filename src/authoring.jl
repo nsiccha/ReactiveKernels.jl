@@ -6305,8 +6305,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     if authored_order
         given = Set{Symbol}(first(f) for f in signature_inputs)
         _kernel_check_cell_bodies(block, mod, given)
-        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block], mod,
-                             given, authored_names)
+        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block], mod, authored_names)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
