@@ -3,8 +3,9 @@
 # whole and per-dimension reductions, `vec`, `diag`, transposes, matrix fills, and
 # broadcasts over matrices with Julia's shape rules.
 #
-# A lazy `transpose`/`adjoint` of a real matrix is its transpose's rows, made
-# when it is taken; of a real vector it is the vector itself, read as a row.
+# A lazy `transpose`/`adjoint` of a real matrix is its transpose's rows. A
+# product reads the matrix itself instead, and the rows are made where another
+# read needs them; of a real vector it is the vector itself, read as a row.
 # Products and broadcasts read both; indexing and `size` of a wrapper are not
 # translated. `vec(m)` is a vector in Julia's column order whose entries read and
 # write the matrix's, or a copy in a module that writes into no array.
@@ -41,10 +42,10 @@ function $(name(:_rk_vecmat))($(prefix)v, m) {
   if (m.length !== v.length)
     throw new JuliaError("DimensionMismatch", "second dimension of A, " + m.length + ", does not match length of x, " + v.length);
   const out = new Array(cols);
-  for (let j = 0; j < cols; j++) {
-    let s = 0;
-    for (let i = 0; i < m.length; i++) s += $(multiply("v[i]", "m[i][j]"));
-    out[j] = s;
+  for (let j = 0; j < cols; j++) out[j] = 0;
+  for (let i = 0; i < m.length; i++) {
+    const r = m[i], a = v[i];
+    for (let j = 0; j < cols; j++) out[j] += $(multiply("a", "r[j]"));
   }
   return out;
 }""", [:JuliaError, :_rk_ncols]),
@@ -57,10 +58,10 @@ function $(name(:_rk_matmul))($(prefix)a, b) {
   const out = new Array(rows);
   for (let i = 0; i < rows; i++) {
     const r = a[i], o = new Array(cols);
-    for (let j = 0; j < cols; j++) {
-      let s = 0;
-      for (let p = 0; p < inner; p++) s += $(multiply("r[p]", "b[p][j]"));
-      o[j] = s;
+    for (let j = 0; j < cols; j++) o[j] = 0;
+    for (let p = 0; p < inner; p++) {
+      const q = b[p], v = r[p];
+      for (let j = 0; j < cols; j++) o[j] += $(multiply("v", "q[j]"));
     }
     out[i] = o;
   }
@@ -91,6 +92,75 @@ end
 merge!(_JS_RUNTIME, _js_product_runtime(), _js_product_runtime(; typed = true))
 
 merge!(_JS_RUNTIME, Dict{Symbol,Tuple{String,Vector{Symbol}}}(
+    # `reshape(x, rows, cols) * v` and `v' * reshape(x, rows, cols)`, for the
+    # entries of `x` after the first `start`.
+    :_rk_reshaped_matvec => ("""
+function _rk_reshaped_matvec(x, start, rows, cols, v) {
+  if (cols !== v.length)
+    throw new JuliaError("DimensionMismatch", "second dimension of A, " + cols + ", does not match length of x, " + v.length);
+  const out = new Array(rows);
+  for (let i = 0; i < rows; i++) out[i] = 0;
+  for (let j = 0; j < cols; j++) {
+    const a = v[j], first = start + j * rows;
+    for (let i = 0; i < rows; i++) out[i] += x[first + i] * a;
+  }
+  return out;
+}""", [:JuliaError]),
+    :_rk_reshaped_vecmat => ("""
+function _rk_reshaped_vecmat(x, start, rows, cols, v) {
+  if (rows !== v.length)
+    throw new JuliaError("DimensionMismatch", "second dimension of A, " + rows + ", does not match length of x, " + v.length);
+  const out = new Array(cols);
+  for (let j = 0; j < cols; j++) {
+    const first = start + j * rows;
+    let s = 0;
+    for (let i = 0; i < rows; i++) s += v[i] * x[first + i];
+    out[j] = s;
+  }
+  return out;
+}""", [:JuliaError]),
+    # `sum`, `dot`, `maximum` and `minimum` of matrices, in Julia's column order
+    # (the extrema do not depend on it).
+    :_rk_msum => ("""
+function _rk_msum(m) {
+  const n = m.length * _rk_ncols(m);
+  return n === 0 ? 0 : _rk_mpairwise(m, 0, n - 1);
+}
+function _rk_mpairwise(m, first, last) {
+  if (last - first < 1024) {
+    const rows = m.length;
+    let i = first % rows, j = (first - i) / rows, s = m[i][j], left = last - first;
+    i++;
+    while (left > 0) {
+      if (i === rows) { i = 0; j++; }
+      const end = Math.min(rows, i + left);
+      left -= end - i;
+      for (; i < end; i++) s += m[i][j];
+    }
+    return s;
+  }
+  const mid = first + Math.floor((last - first) / 2);
+  return _rk_mpairwise(m, first, mid) + _rk_mpairwise(m, mid + 1, last);
+}""", [:_rk_ncols]),
+    :_rk_mdot => ("""
+function _rk_mdot(a, b) {
+  const rows = a.length, cols = _rk_ncols(a);
+  if (rows !== b.length || cols !== _rk_ncols(b)) return _rk_dot(_rk_vec(a), _rk_vec(b));
+  let s = 0;
+  for (let j = 0; j < cols; j++) for (let i = 0; i < rows; i++) s += a[i][j] * b[i][j];
+  return s;
+}""", [:_rk_dot, :_rk_ncols, :_rk_vec]),
+    :_rk_mextremum => ("""
+function _rk_mextremum(pick, m, empty) {
+  const rows = m.length, cols = _rk_ncols(m);
+  if (rows * cols === 0) throw empty();
+  let s = m[0][0];
+  for (let i = 0; i < rows; i++) {
+    const r = m[i];
+    for (let j = 0; j < cols; j++) s = pick(s, r[j]);
+  }
+  return s;
+}""", [:_rk_ncols]),
     :_rk_vec => ("""
 function _rk_vec(m) {
   const rows = m.length, cols = _rk_ncols(m), out = new Array(rows * cols);
@@ -234,10 +304,28 @@ function _js_product_promotes_bool(name, args)
     A <: LinearAlgebra.StridedMaybeAdjOrTransMat{Float64} && B <: StridedVector{Bool}
 end
 
+# The product of a matrix that only rearranges other values with a vector,
+# read from those values, in the same order of additions; `nothing` for others.
+function _js_rearranged_product!(ir, name, args, T)
+    name in (:_rk_matvec, :_rk_vecmat) || return nothing
+    m, v = name === :_rk_matvec ? args : reverse(args)
+    made = _js_rearranged(ir, m)
+    made === nothing && return nothing
+    helper, parts = made
+    if helper === :_rk_transpose
+        p = only(parts)
+        return name === :_rk_matvec ? _js_product!(ir, :_rk_vecmat, Any[v, p], T) :
+               _js_product!(ir, :_rk_matvec, Any[p, v], T)
+    end
+    product = name === :_rk_matvec ? :_rk_reshaped_matvec : :_rk_reshaped_vecmat
+    _js_fcall(ir, _js_use!(ir.fn.mod, product), Any[parts..., v], T; pure = false)
+end
+
 function _js_product!(ir, name, args, T)
     mod = ir.fn.mod
     types = Any[eltype(_js_type(a)) for a in args]
     pure = name === :_rk_dot
+    any(==(Bool), types) || (r = _js_rearranged_product!(ir, name, args, T)) === nothing || return r
     if !any(==(Bool), types) || _js_product_promotes_bool(name, args)
         return _js_fcall(ir, _js_use!(mod, name), args, T; pure)
     end
@@ -260,6 +348,8 @@ function _js_linalg_call(ir, f, args, T)
     fresh(name, xs) = _js_fcall(ir, use(name), Any[xs...], T; pure = false)
     if f === Core.kwcall
         return _js_kwcall(ir, args, T)
+    elseif f === LinearAlgebra.dot && n == 2 && all(_js_matlike, args)
+        return _js_fcall(ir, use(:_rk_mdot), args, T)
     elseif f === LinearAlgebra.dot && n == 2 && all(a -> _js_isflatvector(a) || _js_matlike(a), args)
         vectors = Any[_js_matlike(a) ? _js_fcall(ir, use(:_rk_vec), Any[a], Vector{eltype(_js_type(a))}) :
                       a for a in args]
@@ -275,7 +365,9 @@ function _js_linalg_call(ir, f, args, T)
     elseif f === LinearAlgebra.diag && n == 1 && _js_matlike(args[1])
         # the main diagonal, a fresh vector
         return fresh(:_rk_diag, args)
-    elseif f in (transpose, adjoint, permutedims) && n == 1 && _js_matlike(args[1])
+    elseif f in (transpose, adjoint) && n == 1 && _js_matlike(args[1])
+        return _js_rearranged!(ir, :_rk_transpose, args, T)
+    elseif f === permutedims && n == 1 && _js_matlike(args[1])
         return fresh(:_rk_transpose, args)
     elseif f === permutedims && n == 1 && _js_isflatvector(args[1])
         return fresh(:_rk_mcopy, Any[_js_row_matrix(mod, args[1])])
@@ -305,7 +397,7 @@ function _js_linalg_call(ir, f, args, T)
     elseif f === (-) && n == 1 && _js_matlike(args[1])
         return _js_materialize2!(ir, _JsBroadcast(f, Any[args[1]], Nothing), T)
     elseif f === sum && n == 1 && _js_matlike(args[1])
-        code = use(:_rk_sum) * "(" * use(:_rk_vec) * "(" * _js_runtime(mod, args[1]).code * "))"
+        code = use(:_rk_msum) * "(" * _js_runtime(mod, args[1]).code * ")"
         # a sum of Booleans is a count
         eltype(_js_type(args[1])) === Bool && return _js_rt(code * " + 0", T; prec = _JS_ADD)
         return _js_rt(code, T)
@@ -314,8 +406,8 @@ function _js_linalg_call(ir, f, args, T)
         return _js_rt(use(:_rk_prod) * "(" * (_js_isvector(args[1]) ? x : use(:_rk_vec) * "(" * x * ")") * ")", T)
     elseif haskey(_JS_EXTREMA, f) && n == 1 && _js_matlike(args[1]) && _js_numeltype(args[1])
         empty = _js_julia_error(f, Matrix{eltype(_js_type(args[1]))}(undef, 0, 0))
-        return _js_rt(use(:_rk_extremum) * "(" * _JS_EXTREMA[f] * ", " * use(:_rk_vec) * "(" *
-                      _js_runtime(mod, args[1]).code * "), " * _js_thunk(mod, empty) * ")", T)
+        return _js_rt(use(:_rk_mextremum) * "(" * _JS_EXTREMA[f] * ", " * _js_runtime(mod, args[1]).code * ", " *
+                      _js_thunk(mod, empty) * ")", T)
     elseif f in (zeros, ones) && n in (2, 3) && _js_isint(args[end-1]) && _js_isint(args[end]) &&
            (n == 2 || (args[1] isa _JsVal && args[1].static && args[1].value in (Float64, Int64)))
         return fresh(:_rk_mfill, Any[_js_static(f === zeros ? 0 : 1), args[end-1], args[end]])
@@ -394,8 +486,7 @@ _js_bc2d(bc) = any(_js_bc2d_leaf, _js_leaves!(Any[], bc))
 # given, is written in place).
 function _js_materialize2!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
-    bc = _js_bcvalues(mod, bc)
-    dest === nothing || (bc = _js_numbers_first!(ir, bc))
+    bc = _js_numbers_first!(ir, _js_bcvalues(mod, bc))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)

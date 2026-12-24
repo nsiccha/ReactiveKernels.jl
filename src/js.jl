@@ -87,11 +87,22 @@ mutable struct _JsModule
     stack::Vector{String}
     callables::Set{String}
     scopes::Vector{Set{String}}
-    # Whether the module writes into an array: `vec(m)` then shares `m`'s entries.
+    # Whether the module writes into an array: `vec(m)` and `reshape(x, m, n)`
+    # then share the entries of `m` and `x`.
     stores::Bool
+    total::Set{String}  # translated Julia functions that raise no error
 end
 _JsModule() = _JsModule(String[], Dict{Any,Tuple{String,Any}}(), Dict{String,Tuple{Bool,BitVector}}(),
-                        Set{String}(), Set{Symbol}(), String[], Set{String}(), Set{String}[], false)
+                        Set{String}(), Set{Symbol}(), String[], Set{String}(), Set{String}[], false,
+                        Set{String}())
+
+# Work on values a loop does not change, inside a branch of its body: the names
+# of those values, and the locals ahead of the loop that hold the work's result
+# from the first pass that needs it.
+struct _JsOnce
+    keeps::Set{String}
+    held::Vector{String}
+end
 
 mutable struct _JsFn
     mod::_JsModule
@@ -100,7 +111,13 @@ mutable struct _JsFn
     taken::Set{String}
     key_params::BitVector
     nonkey_params::BitVector
+    # The matrices that only rearrange the entries of another value, by name in
+    # the order made: the runtime helper that makes each, and what from.
+    rearranged::Vector{Pair{String,Tuple{Symbol,Vector{Any}}}}
+    once::Union{Nothing,_JsOnce}
 end
+_JsFn(mod, lines, indent, taken, key_params, nonkey_params) =
+    _JsFn(mod, lines, indent, taken, key_params, nonkey_params, Pair{String,Tuple{Symbol,Vector{Any}}}[], nothing)
 _JsFn(mod, nparams::Int = 0) = _JsFn(mod, String[], 1, Set{String}(), falses(nparams), falses(nparams))
 
 function _js_mark_key_param!(fn::_JsFn, v)
@@ -449,6 +466,15 @@ function _rk_sumrange(x, start, stop) {
 }""", [:_rk_sum]),
     :_rk_gather => ("""
 function _rk_gather(x, index) {
+  const n = index.length, z = new Array(n);
+  let j = 0;
+  for (; j < n; j++) {
+    const v = x[Number(index[j]) - 1];
+    if (v === undefined) break;
+    z[j] = v;
+  }
+  if (j === n) return z;
+  // An index outside `x`, or an entry not yet written.
   for (let k = 0; k < index.length; k++)
     if (!(index[k] >= 1 && index[k] <= x.length))
       throw new JuliaError("BoundsError", "attempt to access " + x.length + "-element array at index [[" + Array.from(index).join(", ") + "]]");
@@ -540,12 +566,30 @@ function _rk_matrix(name, x, element, integer) {
     if (r.length !== x[0].length)
       throw new JuliaError("ArgumentError", "the input `" + name + "` must have rows of one length; row " + (i + 1) +
         " has " + r.length + " entries and row 1 has " + x[0].length);
+    if (element === "number" && _rk_all_numbers(r, integer)) continue;
     for (let j = 0; j < r.length; j++)
       if (typeof r[j] !== element || (integer && !Number.isInteger(r[j])))
         throw new JuliaError("ArgumentError", "the input `" + name + "` must hold " + element + "s; entry [" +
           (i + 1) + ", " + (j + 1) + "] is " + r[j]);
   }
-}""", [:JuliaError]),
+}""", [:JuliaError, :_rk_all_numbers]),
+    # Whether an array holds numbers alone (`integer`: whole ones), the common
+    # case of an input. Four entries in a pass cost half of one at a time.
+    :_rk_all_numbers => ("""
+function _rk_all_numbers(x, integer) {
+  const n = x.length;
+  let i = 0;
+  if (integer) {
+    while (i + 3 < n && Number.isInteger(x[i]) && Number.isInteger(x[i + 1]) &&
+           Number.isInteger(x[i + 2]) && Number.isInteger(x[i + 3])) i += 4;
+    while (i < n && Number.isInteger(x[i])) i++;
+  } else {
+    while (i + 3 < n && typeof x[i] === "number" && typeof x[i + 1] === "number" &&
+           typeof x[i + 2] === "number" && typeof x[i + 3] === "number") i += 4;
+    while (i < n && typeof x[i] === "number") i++;
+  }
+  return i === n;
+}""", Symbol[]),
     # `rk_ode_rk45_tol` (`js_ode.jl`)
     :_rk_ode_rk45 => ("""
 function _rk_ode_rk45(f, y0, t0, ts, rt, at, mx) {
@@ -663,6 +707,7 @@ function _rk_boolean(name, x) {
 function _rk_vector(name, x, element, integer = false, depth = 1) {
   if (!(Array.isArray(x) || ArrayBuffer.isView(x)))
     throw new JuliaError("ArgumentError", "the input `" + name + "` must be an array; got " + x);
+  if (depth === 1 && element === "number" && _rk_all_numbers(x, integer)) return;
   for (let i = 0; i < x.length; i++) {
     if (depth > 1) {
       _rk_vector(name + "[" + (i + 1) + "]", x[i], element, integer, depth - 1);
@@ -670,7 +715,7 @@ function _rk_vector(name, x, element, integer = false, depth = 1) {
                typeof x[i] !== element || (element === "number" && integer && !Number.isInteger(x[i])))
       throw new JuliaError("ArgumentError", "the input `" + name + "` must hold " + element + "s; entry " + (i + 1) + " is " + x[i]);
   }
-}""", [:JuliaError]),
+}""", [:JuliaError, :_rk_all_numbers]),
     # As Julia's `iseven`/`isodd` of a float: every integer above `maxintfloat` (2^53) is even.
     :_rk_iseven => ("""
 function _rk_iseven(x) { return Number.isInteger(x) && (Math.abs(x) > 9007199254740992 || x % 2 === 0); }""", Symbol[]),
@@ -904,6 +949,7 @@ mutable struct _JsIR
     returned::Vector{Any}
     sparams::Core.SimpleVector     # the method's static parameters (`where T`)
     labels::Dict{Int,String}       # unique within the enclosing JS function
+    read::Vector{String}           # the code of the current statement's operands that may raise
 end
 
 # Julia 1.10's typed code reads a slot of narrowed type as a `TypedSlot`.
@@ -917,7 +963,10 @@ function _js_operand(ir::_JsIR, x)
         v = ir.ssa[x.id]
         v === nothing && _js_error(mod, "internal: SSA value %", x.id, " read before its definition")
         k = findfirst(==(x.id), ir.pending)
-        k === nothing || deleteat!(ir.pending, k)
+        if k !== nothing
+            deleteat!(ir.pending, k)
+            _js_each_part(p -> _js_raises(ir.fn.mod, p) && push!(ir.read, p.code), v)
+        end
         return v
     elseif x isa Core.SlotNumber || x isa Core.Argument || _js_typedslot(x)
         n = x isa Core.Argument ? x.n : x.id
@@ -963,10 +1012,317 @@ function _js_narrow(v, T)
     _JsVal(v.code, RT, false, nothing, v.pure, v.prec, v.ref, v.bigint, v.param)
 end
 
+# --- when a value is computed ---------------------------------------------------------------
+#
+# Julia computes every operand of a call, in order, before the call, and an
+# error raised there ends the kernel whether or not the call reads the operand.
+# A value read once stays JavaScript code and is written where it is read, so
+# three rules keep Julia's evaluation:
+#
+# - An operand whose code can raise an error is computed ahead of code that may
+#   skip it: a branch of `? :`, the right side of `&&`, `||` and `??`, a loop
+#   that may run no pass (`_js_strict!`, `_js_numbers_first!`).
+# - One that the translation does not read (`zero(log(x))`, an unused value) is
+#   computed as a statement (`_js_unread!`).
+# - Calls that raise run in Julia's order (`_js_in_order!`).
+#
+# Code that cannot raise stays where it is read, also in a branch that skips it.
+
+# A runtime helper that raises no error: neither it nor those it calls throw.
+function _js_total_runtime(s::Symbol)
+    code, uses = get(_JS_RUNTIME, s) do
+        return "throw ", Symbol[]
+    end
+    !occursin("throw ", code) && all(_js_total_runtime, uses)
+end
+
+# Whether evaluating JavaScript code of this module can raise an error: whether
+# it calls anything not known to return for every argument.
+function _js_raises(mod::_JsModule, code::AbstractString)
+    for m in eachmatch(r"([\w$.\])]+)\(", code)
+        name = m.captures[1]
+        startswith(name, "Math.") || startswith(name, "Number.") || name in ("Number", "Object.is") ||
+            name in mod.total || (startswith(name, "_rk_") && _js_total_runtime(Symbol(name))) || return true
+    end
+    occursin("throw ", code)
+end
+_js_raises(mod::_JsModule, v::_JsVal) = !v.static && !v.ref && _js_raises(mod, v.code)
+_js_raises(mod::_JsModule, v) = _js_any_part(p -> _js_raises(mod, p), v)
+
+# The values a value known in part while translating consists of: a tuple's
+# elements, a closure's captures, a broadcast's operands.
+_js_parts(v::_JsTuple) = v.items
+_js_parts(v::_JsStruct) = v.fields
+_js_parts(v::_JsBroadcast) = v.args
+_js_parts(v) = ()
+_js_with_parts(v::_JsTuple, parts) = _JsTuple(parts, v.T)
+_js_with_parts(v::_JsStruct, parts) = _JsStruct(v.T, parts, v.RT)
+_js_with_parts(v::_JsBroadcast, parts) = _JsBroadcast(v.f, parts, v.T)
+const _JsComposite = Union{_JsTuple,_JsStruct,_JsBroadcast}
+_js_each_part(f, v::_JsVal) = (f(v); nothing)
+_js_each_part(f, v) = foreach(p -> _js_each_part(f, p), _js_parts(v))
+_js_any_part(f, v::_JsVal) = f(v)::Bool
+_js_any_part(f, v) = any(p -> _js_any_part(f, p), _js_parts(v))
+
+# Whether a value may be read again, later and (`everywhere`) from every block.
+_js_settled(ir::_JsIR, v::_JsVal, everywhere) =
+    v.static || (v.ref && !(v.code in ir.slot_names) &&
+                 (!everywhere || v.code in ir.stable || startswith(v.code, "_rk_")))
+_js_settled(ir::_JsIR, v, everywhere) = !_js_any_part(p -> !_js_settled(ir, p, everywhere), v)
+
+# A value computed here, once: each part that is still code, or that names a
+# local assigned again, is bound to a name of its own.
+function _js_settle!(ir::_JsIR, v::_JsVal, hint; everywhere = false)
+    _js_settled(ir, v, everywhere) && return v
+    name = everywhere ? _js_hoist!(ir, hint) : _js_local!(ir.fn, hint)
+    _js_line!(ir.fn, (everywhere ? "" : "const ") * name * " = " * v.code * ";")
+    everywhere && push!(ir.stable, name)
+    _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
+end
+function _js_settle!(ir::_JsIR, v::_JsComposite, hint; everywhere = false)
+    _js_settled(ir, v, everywhere) && return v
+    names = v isa _JsTuple && v.T isa Type && v.T <: NamedTuple && isconcretetype(v.T) ? fieldnames(v.T) :
+        eachindex(_js_parts(v))
+    _js_with_parts(v, Any[_js_settle!(ir, p, string(hint, "_", k); everywhere)
+                          for (k, p) in zip(names, _js_parts(v))])
+end
+_js_settle!(ir::_JsIR, v, hint; everywhere = false) = v
+
+# The operands of a call that JavaScript would evaluate only in part: where one
+# after the first can raise, each that can is computed here, in order.
+function _js_strict!(ir::_JsIR, args)
+    any(a -> _js_raises(ir.fn.mod, a), args[2:end]) || return args
+    _js_flush!(ir)
+    Any[_js_raises(ir.fn.mod, a) ? _js_settle!(ir, a, "t") : a for a in args]
+end
+
+# Before a statement reads its operands: where it would not raise their errors
+# after those of every value still pending, the pending values are computed.
+function _js_in_order!(ir::_JsIR, st)
+    length(ir.pending) > 1 || return
+    raising = filter(i -> _js_raises(ir.fn.mod, ir.ssa[i]), ir.pending)
+    length(raising) > 1 || return
+    read = Int[]
+    visit(x) = x isa Core.SSAValue ? (x.id in raising && push!(read, x.id)) :
+        x isa Expr ? foreach(visit, x.args) : nothing
+    visit(st)
+    n = length(raising) - length(read)
+    n >= 0 && read == raising[n+1:end] || _js_flush!(ir)
+    nothing
+end
+
+# After a statement: an operand that can raise and that its translation, `v` or
+# the lines from `start` on, does not read is computed all the same.
+function _js_unread!(ir::_JsIR, v, start::Int)
+    isempty(ir.read) && return
+    for code in ir.read
+        (_js_any_part(p -> occursin(code, p.code), v) ||
+         any(l -> occursin(code, l), view(ir.fn.lines, start+1:length(ir.fn.lines)))) && continue
+        _js_flush!(ir)
+        _js_line!(ir.fn, code * ";")
+    end
+    empty!(ir.read)
+    nothing
+end
+
+# Whether the function being printed makes the array `name` itself.
+_js_makes(fn::_JsFn, name) =
+    any(l -> startswith(lstrip(l), Regex("const \\Q$name\\E = (new Array\\(|_rk_)")), fn.lines)
+
+# `x[i]` with Julia's bounds check. Outside the array, and at an entry not yet
+# written, JavaScript reads `undefined`: only then does `_rk_at` look at the
+# index, and raise the error. A BigInt index, or one that may be, goes there
+# at once, as does one known while translating.
+#
+# An array made by `new Array(n)` may have holes to V8, so that `??` makes an
+# object of each number read. A `Float64` of such an array is read as a number,
+# `NaN` for `undefined`. For an array without holes, as most inputs are, V8
+# drops the `??` and not the test for `NaN`.
+function _js_entry!(ir::_JsIR, x, i, T)
+    at = _js_use!(ir.fn.mod, :_rk_at)
+    i isa _JsVal && !i.static && !_js_isbigint(i) && _js_param(i) == 0 && x isa _JsVal && !x.static ||
+        return _js_fcall(ir, at, Any[x, i], T)
+    x, i = _js_simple!(ir, x, "x"), _js_simple!(ir, i, "i")
+    r = _js_fcall(ir, at, Any[x, i], T)
+    if T === Float64 && !x.bigint && _js_makes(ir.fn, x.code)
+        _js_flush!(ir)
+        v = _js_simple!(ir, _js_rt("+" * x.code * "[" * i.code * " - 1]", T; prec = _JS_UNARY), "x")
+        _js_line!(ir.fn, "if (" * v.code * " !== " * v.code * ") " * r.code * ";")
+        return v
+    end
+    _js_rt("(" * x.code * "[" * i.code * " - 1] ?? " * r.code * ")", r.T; pure = r.pure, prec = _JS_ATOM)
+end
+
+# --- a loop over a range ---------------------------------------------------------------------
+#
+# `for i in a:b` keeps `iterate(a:b, state)`: `nothing`, or a tuple whose two
+# entries are both the current number. Where a local holds nothing else, that
+# number alone is kept: it starts at `a`, and past the range's end it stands
+# for `nothing`. A pass then creates no array.
+struct _JsCounter{stop} end        # `stop` is the code of the range's end
+
+_js_ir_type(ir::_JsIR, x) = Core.Compiler.widenconst(
+    x isa Core.SSAValue ? _js_ssatype(ir, x.id) : _js_typedslot(x) ? x.typ :
+    x isa Core.SlotNumber ? ir.ci.slottypes[x.id] : Any)
+
+_js_calls(x, f) = x isa Expr && x.head === :call && x.args[1] isa GlobalRef &&
+    isdefined(x.args[1].mod, x.args[1].name) && getglobal(x.args[1].mod, x.args[1].name) === f
+
+# Whether local `n` holds only the state of a loop over one range: it is
+# assigned from `iterate` of that range alone, and read to test it against
+# `nothing` and to take an entry.
+function _js_counts(ir::_JsIR, n::Int)
+    n > ir.nargs && ir.slot_assigns[n] >= 2 || return false
+    code = ir.ci.code
+    isslot(x) = (x isa Core.SlotNumber || _js_typedslot(x)) && x.id == n
+    reads(x, test) = test(x) || (x isa Expr && any(a -> reads(a, test), x.args)) ||
+        (x isa Core.GotoIfNot && reads(x.cond, test)) ||
+        (x isa Core.ReturnNode && isdefined(x, :val) && reads(x.val, test))
+    entry(st, k) = st isa Expr && (st.head === :(=) ? entry(st.args[2], k) :
+        (_js_calls(st, Core.getfield) && st.args[2] == Core.SSAValue(k) && st.args[3] in (1, 2)))
+    range = nothing
+    for (k, st) in enumerate(code)
+        if st isa Expr && st.head === :(=) && isslot(st.args[1])
+            c = st.args[2]
+            _js_calls(c, iterate) && length(c.args) in (2, 3) || return false
+            range === nothing && (range = c.args[2])
+            c.args[2] == range && _js_ir_type(ir, range) <: Union{UnitRange{Int64},Base.OneTo{Int64}} || return false
+            range isa Core.SSAValue || ir.slot_assigns[range.id] == 1 || return false
+        elseif isslot(st)
+            all(q -> !reads(q, ==(Core.SSAValue(k))) || entry(q, k), code) || return false
+        elseif reads(st, isslot)
+            _js_calls(st, ===) && isslot(st.args[2]) && st.args[3] === nothing || return false
+        end
+    end
+    true
+end
+
+# The total of a kernel's own `sum(term for i in a:b)` without `init`
+# (`_kernel_native_fold_loop`), of type `Union{_NoFoldInit,Float64}`. Where each
+# pass adds a term, only an empty range leaves it without one, and the total is
+# a number throughout: it starts at `-0`, for `-0 + x` is `x` for every `x`.
+struct _JsTotal end
+
+function _js_totals(ir::_JsIR, n::Int)
+    Core.Compiler.widenconst(ir.ci.slottypes[n]) === Union{_NoFoldInit,Float64} || return false
+    code = ir.ci.code
+    isslot(x) = (x isa Core.SlotNumber || _js_typedslot(x)) && x.id == n
+    # The statements that read the total, also through a value that is only it.
+    copies = Core.SSAValue[Core.SSAValue(k) for (k, st) in enumerate(code) if isslot(st)]
+    istotal(x) = isslot(x) || x in copies
+    reads(x) = istotal(x) || (x isa Expr && any(reads, x.args)) || (x isa Core.GotoIfNot && reads(x.cond)) ||
+        (x isa Core.ReturnNode && isdefined(x, :val) && reads(x.val))
+    step(st) = st isa Expr && st.head === :(=) && st.args[1] isa Core.SlotNumber && _js_calls(st.args[2], iterate) &&
+        length(st.args[2].args) == 3 && _js_counts(ir, st.args[1].id)
+    adds = 0
+    for (k, st) in enumerate(code)
+        isslot(st) && continue
+        assigned = st isa Expr && st.head === :(=)
+        value = assigned ? st.args[2] : st
+        if _js_calls(value, _native_sum_add)
+            istotal(value.args[2]) && !reads(value.args[3]) && assigned && isslot(st.args[1]) || (reads(st) && return false; continue)
+            any(j -> ir.block_of[j] == ir.block_of[k] && step(code[j]), k+1:length(code)) || return false
+            adds += 1
+        elseif _js_calls(value, _native_sum_value)
+            (reads(value.args[3]) || reads(value.args[4])) && return false
+        elseif assigned && isslot(st.args[1])
+            _js_calls(value isa Core.SSAValue ? code[value.id] : value, _NoFoldInit) || return false
+        elseif reads(value)
+            return false
+        end
+    end
+    adds == 1
+end
+
+function _js_count!(ir::_JsIR, call)
+    args = Any[_js_operand(ir, a) for a in call.args[2:end]]
+    r = _js_range!(ir, args[1])
+    T = _JsCounter{Symbol(_js_range_stop(r))}
+    length(args) == 1 && return _js_rt(r.static ? _js_number(first(r.value)) : _js_range_start(r), T; prec = _JS_ATOM)
+    _js_rt(_js_code(ir.fn.mod, args[2], _JS_ADD) * " + 1", T; prec = _JS_ADD)
+end
+
+# --- work a loop repeats ---------------------------------------------------------------------
+#
+# A plate's cell and a scan's step run their work on shared values once, ahead
+# of the loop (`_source_plate_split`). Inside a branch that work must stay where
+# it is, for a pass that skips the branch skips its errors too. There its value
+# is kept from the first pass that needs it.
+
+# Whether code reads nothing but numbers the loop keeps, and calls nothing but
+# the module's own functions and `Math`.
+function _js_kept(mod::_JsModule, once::_JsOnce, code::AbstractString)
+    occursin(r"[\[\"{]|=>", code) && return false
+    for m in eachmatch(r"(?<![\w$.])[A-Za-z_$][\w$]*(?!\w)(\(|\.)?", code)
+        name = rstrip(m.match, ('(', '.'))
+        m.captures[1] == "." && (name in ("Math", "Number") ? continue : return false)
+        m.captures[1] == "(" && (name in mod.callables || startswith(name, "_rk_") ? continue : return false)
+        m.match in once.keeps || m.match in ("Infinity", "NaN", "true", "false") || return false
+    end
+    true
+end
+_js_kept(mod::_JsModule, once::_JsOnce, v::_JsVal) = v.static || _js_kept(mod, once, v.code)
+_js_kept(::_JsModule, ::_JsOnce, v) = false
+
+# The value `v`, computed on the first pass alone where that saves a call.
+function _js_keep!(ir::_JsIR, v, hint = "kept")
+    once = ir.fn.once
+    once !== nothing && v isa _JsVal && !v.static && !v.ref && v.pure && !v.bigint && v.T === Float64 &&
+        occursin(r"[\w$]\(", replace(v.code, r"Math\.(abs|sqrt|max|min|floor)\(" => "(")) &&
+        _js_kept(ir.fn.mod, once, v) || return v
+    name = _js_local!(ir.fn, hint)
+    push!(once.held, name)
+    _js_line!(ir.fn, "if (" * name * " === undefined) " * name * " = " * v.code * ";")
+    _js_rt(name, v.T; ref = true, param = v.param)
+end
+
+# Before a statement that reads values the loop changes: its operands that do
+# not, in order.
+function _js_keep_operands!(ir::_JsIR, st)
+    ir.fn.once === nothing && return
+    ids = Int[]
+    all_kept = true
+    visit(x) = if x isa Core.SSAValue
+        all_kept &= _js_kept(ir.fn.mod, ir.fn.once, ir.ssa[x.id])
+        x.id in ir.pending && push!(ids, x.id)
+    elseif x isa Core.SlotNumber || _js_typedslot(x)
+        all_kept &= _js_kept(ir.fn.mod, ir.fn.once, ir.slots[x.id])
+    end
+    call = st isa Expr && st.head === :(=) ? st.args[2] : st
+    call isa Expr && call.head === :call || return
+    foreach(visit, call.args)
+    all_kept && return
+    for k in sort!(unique!(ids))
+        v = ir.ssa[k]
+        held = length(ir.fn.once.held)
+        lines = length(ir.fn.lines)
+        kept = _js_keep!(ir, v)
+        length(ir.fn.once.held) == held && continue
+        line = pop!(ir.fn.lines)
+        @assert length(ir.fn.lines) == lines
+        for p in filter(<(k), ir.pending)
+            ir.ssa[p] = _js_settle!(ir, ir.ssa[p], "t" * string(p))
+        end
+        push!(ir.fn.lines, line)
+        filter!(>(k), ir.pending)
+        ir.ssa[k] = kept
+    end
+end
+
+# Print the body of a loop, whose values `values` it does not change.
+function _js_looped!(body, fn::_JsFn, values, held)
+    before = fn.once
+    fn.once = _JsOnce(Set{String}(v.code for v in values if v isa _JsVal && !v.static && v.ref && v.T <: _JsNumber), held)
+    result = body()
+    fn.once = before
+    result
+end
+
 # Bind a value to a name when its code is not simple, so it may be read twice.
 function _js_simple!(ir::_JsIR, v::_JsVal, hint = "t")
     v.static && return _js_runtime(ir.fn.mod, v)
     v.ref && return v
+    isempty(ir.pending) || !_js_raises(ir.fn.mod, v) || _js_flush!(ir)
     name = _js_local!(ir.fn, hint)
     _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
     _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
@@ -976,10 +1332,7 @@ _js_simple!(ir::_JsIR, v, hint = "t") = v
 # Before an effect, a pending pure value is computed where it was defined.
 function _js_flush!(ir::_JsIR)
     for i in ir.pending
-        v = ir.ssa[i]::_JsVal
-        name = _js_local!(ir.fn, "t" * string(i))
-        _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
-        ir.ssa[i] = _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
+        ir.ssa[i] = _js_settle!(ir, ir.ssa[i], "t" * string(i))
     end
     empty!(ir.pending)
 end
@@ -987,10 +1340,19 @@ end
 function _js_statement!(ir::_JsIR, i, st)
     mod = ir.fn.mod
     T = _js_ssatype(ir, i)
+    _js_in_order!(ir, st)
+    _js_keep_operands!(ir, st)
+    start = length(ir.fn.lines)
+    empty!(ir.read)
     if st isa Expr && st.head === :(=)
         lhs, rhs = st.args
-        v = _js_expr!(ir, i, rhs, T)
+        v = lhs isa Core.SlotNumber && _js_calls(rhs, iterate) && _js_counts(ir, lhs.id) ?
+            _js_count!(ir, rhs) : _js_expr!(ir, i, rhs, T)
+        v isa _JsVal && v.static && v.value isa _NoFoldInit && lhs isa Core.SlotNumber && _js_totals(ir, lhs.id) &&
+            (v = _js_rt("-0", _JsTotal; prec = _JS_UNARY))
+        _js_unread!(ir, v, start)
         n = lhs isa Core.SlotNumber ? lhs.id : _js_error(mod, "assignment to `", lhs, "`")
+        isempty(ir.slot_names[n]) || isempty(ir.pending) && (v = _js_keep!(ir, v))
         _js_assign_slot!(ir, n, v)
         ir.ssa[i] = v
         return
@@ -1003,6 +1365,7 @@ function _js_statement!(ir::_JsIR, i, st)
     st === nothing && (ir.ssa[i] = _js_static(nothing); return)
     st isa Core.Const && (ir.ssa[i] = _js_static(nothing); return)
     v = _js_expr!(ir, i, st, T)
+    _js_unread!(ir, v, start)
     _js_define_ssa!(ir, i, v, T)
 end
 
@@ -1010,19 +1373,32 @@ function _js_define_ssa!(ir::_JsIR, i, v, T)
     # An SSA value is a snapshot, including when its expression is just a
     # read of a reassigned local. Keyword sorters reuse such a local for
     # several arguments; retaining its name would read the last argument.
-    if v isa _JsVal && !v.static && (!v.ref || v.code in ir.slot_names)
+    if v isa _JsComposite
+        elsewhere = ir.multiblock && ir.use_block[i] != ir.block_of[i]
+        if ir.uses[i] == 0
+            _js_raises(ir.fn.mod, v) && (_js_flush!(ir); _js_settle!(ir, v, "t" * string(i)))
+        elseif !_js_settled(ir, v, elsewhere)
+            if ir.uses[i] == 1 && !elsewhere && !_js_isclosure(v)
+                ir.ssa[i] = v
+                push!(ir.pending, i)
+                return
+            end
+            _js_flush!(ir)
+            v = _js_settle!(ir, v, "t" * string(i); everywhere = elsewhere)
+        end
+    elseif v isa _JsVal && !v.static && (!v.ref || v.code in ir.slot_names)
         if T === Union{}
             _js_flush!(ir)
             _js_line!(ir.fn, v.code * ";")
         elseif ir.uses[i] == 0
             _js_flush!(ir)
-            v.pure || _js_line!(ir.fn, v.code * ";")
+            v.pure && !_js_raises(ir.fn.mod, v) || _js_line!(ir.fn, v.code * ";")
         elseif v.pure && ir.uses[i] == 1 && ir.use_block[i] == ir.block_of[i]
             ir.ssa[i] = v
             push!(ir.pending, i)
             return
         else
-            v.pure || _js_flush!(ir)
+            v.pure && !_js_raises(ir.fn.mod, v) || _js_flush!(ir)
             if ir.multiblock && ir.use_block[i] != ir.block_of[i]
                 name = _js_hoist!(ir, "t" * string(i))
                 _js_line!(ir.fn, name * " = " * v.code * ";")
@@ -1036,9 +1412,19 @@ function _js_define_ssa!(ir::_JsIR, i, v, T)
     ir.ssa[i] = v
 end
 
+# A closure holds the values it captured when it was built, and may be called
+# many times.
+_js_isclosure(v) = v isa _JsStruct && v.T isa Type && v.T <: Function
+
 function _js_assign_slot!(ir::_JsIR, n, v)
     name = ir.slot_names[n]
-    if isempty(name)
+    if isempty(name) && v isa _JsComposite
+        if !_js_settled(ir, v, ir.multiblock)
+            _js_flush!(ir)
+            v = _js_settle!(ir, v, ir.ci.slotnames[n]; everywhere = ir.multiblock)
+        end
+        ir.slots[n] = v
+    elseif isempty(name)
         # Assigned once: alias a value that is safe to read again, else bind it.
         # In code of several blocks, only a value every block sees is aliased
         # (a JavaScript `const` lives in its block); another is declared on top.
@@ -1086,8 +1472,10 @@ function _js_assign_slot!(ir::_JsIR, n, v)
         _js_line!(ir.fn, name * " = " * r.code * ";")
         _js_mark_nonkey_param!(ir.fn, v)
         ir.slot_bigint[n] |= _js_isbigint(v)
-        ir.slots[n] = _js_rt(name, Core.Compiler.widenconst(ir.ci.slottypes[n]); ref = true,
-                             bigint = ir.slot_bigint[n])
+        old = ir.slots[n]
+        T = v isa _JsVal && v.T <: Union{_JsCounter,_JsTotal} ? v.T :
+            old isa _JsVal && old.T === _JsTotal ? _JsTotal : Core.Compiler.widenconst(ir.ci.slottypes[n])
+        ir.slots[n] = _js_rt(name, T; ref = true, bigint = ir.slot_bigint[n])
     end
 end
 
@@ -1438,6 +1826,8 @@ function _js_body!(ir::_JsIR)
                 _js_edge!(ir, cfg, b, cfg.block_of[st.label])
                 ended = true
             elseif st isa Core.GotoIfNot
+                _js_in_order!(ir, st.cond)
+                empty!(ir.read)
                 c = _js_operand(ir, st.cond)
                 dest = cfg.block_of[st.dest]
                 known = _js_known_cond(ci, st)
@@ -1445,6 +1835,7 @@ function _js_body!(ir::_JsIR)
                 if known !== nothing
                     # An `if` planned over b+1:dest-1 needs no code: its body
                     # runs by falling through, or is skipped as dead code.
+                    _js_unread!(ir, _js_static(nothing), length(ir.fn.lines))
                     _js_flush!(ir)
                     if known === false
                         live[dest] = true
@@ -1475,7 +1866,8 @@ function _js_body!(ir::_JsIR)
                     push!(mod.runtime, :JuliaError)
                     _js_line!(ir.fn, "throw new JuliaError(\"ErrorException\", \"unreachable code was reached\");")
                 else
-                    _js_return!(ir, _js_operand(ir, st.val))
+                    _js_in_order!(ir, st.val)
+                    _js_return!(ir, _js_keep!(ir, _js_operand(ir, st.val)))
                 end
                 ended = true
             else
@@ -1545,7 +1937,7 @@ function _js_ir(fn::_JsFn, ci::Core.CodeInfo, nargs::Int, sparams::Core.SimpleVe
     end
     _JsIR(fn, ci, nargs, Vector{Any}(nothing, n), Vector{Any}(nothing, nslots),
           fill("", nslots), assigns, falses(nslots), uses, use_block, cfg_blocks, length(blocks) > 1, Set{String}(), 0, 0, Int[],
-          nothing, "", Any[], sparams, Dict{Int,String}())
+          nothing, "", Any[], sparams, Dict{Int,String}(), String[])
 end
 
 # Declare the locals assigned more than once (or in a loop) at the top.
@@ -1560,7 +1952,8 @@ function _js_declare_slots!(ir::_JsIR)
     for n in 1:min(ir.nargs, length(ir.slots))
         v = ir.slots[n]
         v isa _JsVal && v.ref && !v.static && push!(ir.stable, v.code)
-        v isa _JsTuple && foreach(e -> e isa _JsVal && e.ref && !e.static && push!(ir.stable, e.code), v.items)
+        v isa _JsComposite &&
+            _js_each_part(e -> e.ref && !e.static && push!(ir.stable, e.code), v)
     end
     for n in 1:length(ir.ci.slotnames)
         multiple = ir.slot_assigns[n] > 1 || (n <= ir.nargs && ir.slot_assigns[n] > 0)
@@ -1745,7 +2138,7 @@ end
 
 function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     mod = ir.fn.mod
-    f isa Function && endswith(string(nameof(f)), "!") && (mod.stores = true)
+    f isa Function && f !== (!) && endswith(string(nameof(f)), "!") && (mod.stores = true)
     # A sub-kernel's derivative needs the backend's own AD, which no JavaScript
     # module has (`ad_derivative_kernels.jl`).
     f isa ADDerivativeKernel && throw(JSEmissionError(
@@ -1784,8 +2177,10 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
                   "`student_t(nu, location, scale).logpdf(x)`, `normal`, `lognormal`, `exponential` or `gamma`")
     if !(f isa Core.Builtin) && !(f isa Type) && !_js_table_only(f)
         # A function becomes a named JavaScript function; a callable object
-        # (RK's own operations, closures) is inlined where it is called.
-        _js_named_function(f) && return _js_helper_call!(ir, f, args, T)
+        # (RK's own operations, closures) is inlined where it is called. So is
+        # a function RK generated, whose call reaches here by its own name.
+        _js_named_function(f) && f !== RuntimeGeneratedFunctions.generated_callfunc &&
+            return _js_helper_call!(ir, f, args, T)
         _js_flush!(ir)
         v, _ = _js_inline!(ir.fn, f, args, "value")
         return v
@@ -1966,8 +2361,31 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = false
     ret_bigint = any(_js_isbigint, ir.returned)
     h_key_params = BitVector(fn.key_params[k] && !fn.nonkey_params[k] for k in 1:length(args))
     mod.helper_meta[name] = (ret_bigint, h_key_params)
+    _js_finish!(fn)
+    any(l -> _js_raises(mod, l), fn.lines) || push!(mod.total, name)
     push!(mod.defs, "function " * name * "(" * join(params, ", ") * ") {\n" * join(fn.lines, "\n") * "\n}")
     (name, RT)
+end
+
+# Whether code calls nothing but `Math` and reads no array: it raises no error,
+# and a store into an array does not change its value.
+_js_isarithmetic(code::AbstractString) = !occursin(r"[\w$.\])]\(|\[|throw ", replace(code, r"\bMath\.\w+\(" => "("))
+
+# Whether a function's code reads slot `n` at most once, never assigns it and
+# does not read it in a loop: code written at that read then runs at most once.
+function _js_reads_once(ci::Core.CodeInfo, n::Int)
+    reads(x) = x isa Core.SlotNumber || _js_typedslot(x) ? Int(x.id == n) :
+        x isa Core.Argument ? Int(x.n == n) :
+        x isa Expr ? sum(reads, x.args; init = 0) :
+        x isa Core.GotoIfNot ? reads(x.cond) :
+        x isa Core.ReturnNode && isdefined(x, :val) ? reads(x.val) : 0
+    at = findall(st -> reads(st) > 0, ci.code)
+    isempty(at) && return true
+    length(at) == 1 && reads(ci.code[only(at)]) == 1 || return false
+    i = only(at)
+    st = ci.code[i]
+    st isa Expr && st.head === :(=) && st.args[1] == Core.SlotNumber(n) && return false
+    !any(s -> (s isa Core.GotoNode && s.label <= i) || (s isa Core.GotoIfNot && s.dest <= i), ci.code[i:end])
 end
 
 # Inline a callable's typed code into the current function, assigning its
@@ -1978,7 +2396,11 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     ci, RT, m, sparams = _js_typed(mod, f, argtypes)
     nargs = Int(m.nargs)
     ir = _js_ir(fn, ci, nargs, sparams)
-    ir.slots[1] = f isa _JsStruct ? f : _js_static(f)
+    # Its body may read an argument in a loop or a branch, more than once or not at all.
+    # Arithmetic on numbers that it reads once stays code, written at that read.
+    args = Any[a isa _JsVal && _js_isarithmetic(a.code) && _js_reads_once(ci, min(k + 1, nargs)) ? a :
+               _js_settle!(ir, a, ci.slotnames[min(k + 1, nargs)]) for (k, a) in enumerate(args)]
+    ir.slots[1] = f isa _JsStruct ? _js_settle!(ir, f, "f") : _js_static(f)
     nfixed = m.isva ? nargs - 2 : nargs - 1
     for k in 1:nfixed
         ir.slots[k+1] = args[k]
@@ -1986,7 +2408,9 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     m.isva && (ir.slots[nargs] = _JsTuple(Any[args[nfixed+1:end]...], Tuple{argtypes[nfixed+1:end]...}))
     cfg_nblocks = count(st -> st isa Union{Core.GotoNode,Core.GotoIfNot}, ci.code)
     if cfg_nblocks == 0 && count(st -> st isa Core.ReturnNode, ci.code) == 1
-        # straight-line code: its return value is the result
+        # straight-line code: its return value is the result (what follows the
+        # return, as a kernel's `return nothing`, never runs)
+        ir.multiblock = false
         _js_declare_slots!(ir)
         _js_straight!(ir)
         v = only(ir.returned)
@@ -2018,6 +2442,7 @@ function _js_straight!(ir::_JsIR)
     fill!(ir.use_block, 1)
     for (i, st) in enumerate(ir.ci.code)
         if st isa Core.ReturnNode
+            _js_in_order!(ir, st.val)
             v = _js_operand(ir, st.val)
             _js_flush!(ir)
             push!(ir.returned, v)
@@ -2070,8 +2495,9 @@ function _js_leaves!(leaves, v)
     leaves
 end
 
-# A store into an array computes the numbers it reads before the first entry
-# changes: `w ./= sum(w)` divides every entry by the one sum.
+# A broadcast computes the numbers it reads once, before its loop: every entry
+# of `w ./ sum(w)` is divided by the one sum, also where `w ./= sum(w)` stores
+# into `w`, and `v .+ log(x)` raises `log`'s error for an empty `v` too.
 _js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
     _JsBroadcast(v.f, Any[_js_numbers_first!(ir, a) for a in v.args], v.T)
 _js_numbers_first!(ir::_JsIR, v) =
@@ -2081,7 +2507,6 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
     bc = _js_bcvalues(mod, bc)
     dest === nothing && _js_bc2d(bc) && return _js_materialize2!(ir, bc, T)
-    dest === nothing || (bc = _js_numbers_first!(ir, bc))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)
@@ -2093,6 +2518,7 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     if isempty(arrays) && dest === nothing
         return _js_element!(ir, bc, Dict{Any,String}(), "")
     end
+    bc = _js_numbers_first!(ir, bc)
     # bind every array operand to a name (a range known while translating is
     # read as literals)
     names = Dict{Any,_JsVal}()
@@ -2325,10 +2751,12 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === (!) && length(args) == 1 && _js_isbool(args[1])
         return _js_not(mod, args[1])
     elseif f in (&, |) && length(args) == 2 && all(_js_isbool, args)
+        args = _js_strict!(ir, args)
         return _js_infix(ir, f === (&) ? "&&" : "||", f === (&) ? _JS_AND : _JS_OR, args[1], args[2], Bool)
     elseif f === xor && length(args) == 2 && all(_js_isbool, args)
         return _js_infix(ir, "!==", _JS_EQ, args[1], args[2], Bool)
     elseif f === ifelse && length(args) == 3 && _js_isbool(args[1])
+        args = _js_strict!(ir, args)
         return _js_rt(_js_code(mod, args[1], _JS_COND + 1) * " ? " * _js_code(mod, args[2], _JS_COND) *
                       " : " * _js_code(mod, args[3], _JS_COND), T; prec = _JS_COND,
                       bigint = _js_isbigint(args[2]) || _js_isbigint(args[3]))
@@ -2485,7 +2913,7 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         d = args[2]
         d isa _JsVal && d.static && d.value == 1 && return _js_call!(ir, length, Any[args[1]], Int64)
     elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
-        r = _js_fcall(ir, _js_use!(mod, :_rk_at), args, T)
+        r = _js_entry!(ir, args[1], args[2], T)
         return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = r.pure, prec = r.prec, bigint = true) : r
     elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_type(args[2]) === Vector{Int64}
         # `x[index]` for a vector of indices: a new vector, every index checked first.
@@ -2693,6 +3121,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         # while translating (`findfirst(<(1e-3), ts)`), or `null` for `nothing`.
         pred = args[1].value
         S = _js_type(args[2])
+        _js_flush!(ir)
+        args = Any[args[1], _js_settle!(ir, args[2], "e")]
         test(v) = pred isa Base.Fix2 ? _js_call!(ir, pred.f, Any[v, _js_static(pred.x)], Bool) :
                   pred isa Base.Fix1 ? _js_call!(ir, pred.f, Any[_js_static(pred.x), v], Bool) :
                   _js_call!(ir, pred, Any[v], Bool)
@@ -2706,6 +3136,7 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_rt("(" * code * ")", T)
     elseif f === something && length(args) == 2 && Nothing <: _js_type(args[1]) && _js_isnumber(args[2]) &&
            T === _js_type(args[2])
+        args = _js_strict!(ir, args)
         return _js_rt(_js_code(mod, args[1], _JS_OR + 1) * " ?? " * _js_code(mod, args[2], _JS_OR + 1), T;
                       prec = _JS_OR, bigint = _js_isbigint(args[1]) || _js_isbigint(args[2]))
     elseif f === iszero && length(args) == 1 && _js_isnumber(args[1])
@@ -2805,10 +3236,13 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
         key = k.value
         if x isa _JsTuple
             idx = key isa Symbol ? findfirst(==(key), fieldnames(x.T)) : key
+            count(a -> _js_raises(mod, a), x.items) > 1 && (_js_flush!(ir); x = _js_settle!(ir, x, "t"))
             return x.items[idx]
         elseif x isa _JsStruct && x.T isa DataType
             idx = key isa Symbol ? findfirst(==(key), fieldnames(x.T)) : key
             return x.fields[idx]
+        elseif x isa _JsVal && x.T <: _JsCounter
+            return _js_rt(x.code, Int64; prec = x.prec, ref = x.ref)
         elseif x isa _JsVal && x.static
             return _js_static(getfield(x.value, key))
         elseif x isa _JsVal && x.T <: Tuple
@@ -2832,6 +3266,8 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
         end
         (a isa _JsVal && a.static && a.value === nothing) && ((a, b) = (b, a))
         if b isa _JsVal && b.static && b.value === nothing
+            a isa _JsVal && a.T <: _JsCounter &&
+                return _js_rt(_js_code(mod, a, _JS_ADD) * " > " * string(only(a.T.parameters)), Bool; prec = _JS_EQ)
             return _js_rt(_js_code(mod, a, _JS_EQ) * " === null", Bool; prec = _JS_EQ)
         end
         all(_js_isfloat, args) && return _js_fcall(ir, "Object.is", args, Bool)
@@ -3058,6 +3494,7 @@ function _js_plan_function!(mod::_JsModule, fname::String, p::Plan, argtypes, sh
     p_key_params = BitVector(fn.key_params[idx] && !fn.nonkey_params[idx] for idx in eachindex(argtypes))
     mod.helper_meta[fname] = (ret_bigint, p_key_params)
     pop!(mod.scopes)
+    _js_finish!(fn)
     code = (exported ? "export function " : "function ") * fname * "(" * join(params, ", ") * ") {\n" *
            join(fn.lines, "\n") * "\n}"
     code, out_types
@@ -3223,6 +3660,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         if length(recipe.outputs) == 1
             v = only(recipe.outputs)
             result = _js_assigned!(kir, recipe, v, result)
+            result isa _JsComposite && (result = _js_settle!(kir, result, v.name))
             if held && !(result isa _JsVal && !result.static)
                 _js_unguard!(fn, start)
                 start -= 1
@@ -3244,9 +3682,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                    result.code in fn.taken && result.code != _js_identifier(v.name)
                 # a local this recipe computed: name it after its value
                 name = _js_local!(fn, v.name)
-                for k in start+1:length(fn.lines)
-                    fn.lines[k] = _js_rename(fn.lines[k], result.code, name)
-                end
+                _js_rename!(fn, start, result.code, name)
                 result = _js_rt(name, result.T; ref = true, bigint = result.bigint, param = result.param)
             end
             values[canon_id(p.graph, v.id)] = result
@@ -3259,7 +3695,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             end
             for (k, v) in enumerate(recipe.outputs)
                 item = if result isa _JsTuple
-                    result.items[k]
+                    _js_settle!(kir, result.items[k], v.name)
                 elseif RT <: Union{Tuple,NamedTuple}
                     _js_rt(_js_code(mod, result, _JS_ATOM) * "[" * string(k - 1) * "]", fieldtype(RT, k))
                 else
@@ -3537,7 +3973,8 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
     end
     # A nonreturning cell still leaves an empty plate on a zero-length axis.
     first_cell = _JsFirstCell(_source_first_cell_values(body, split), i * " === 0", String[], Ref(0))
-    wants = _js_plan_body!(fn, row_plan, cell; first_cell)
+    kept = Any[v for (id, v) in cell if !any(k -> mapped[k] && canon_id(body.graph, body.have[k].id) == id, eachindex(mapped))]
+    wants = _js_looped!(() -> _js_plan_body!(fn, row_plan, cell; first_cell), fn, kept, first_cell.held)
     isempty(first_cell.held) ||
         insert!(fn.lines, loop, "  "^(fn.indent - 1) * "let " * join(first_cell.held, ", ") * ";")
     out_bigint = false
@@ -3589,45 +4026,82 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
     out = _js_local!(fn, hint)
     _js_line!(fn, "const " * out * " = new Array(" * n * (I ? " + 1" : "") * ");")
     I && _js_line!(fn, out * "[0] = " * carry * ";")
-    i = _js_local!(fn, "i")
-    _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
-    fn.indent += 1
-    step = Dict{ValueId,Any}()
     carry_T = _js_value_type(inputs[1])
     carry_param = _js_param(inputs[1])
-    carry_slot = 0
     if carry_T === Int64 && !_js_isbigint(inputs[1]) && carry_param == 0
         push!(fn.key_params, false)
         push!(fn.nonkey_params, false)
-        carry_slot = length(fn.nonkey_params)
-        carry_param = carry_slot
+        carry_param = length(fn.nonkey_params)
     end
-    step[canon_id(body.graph, body.have[1].id)] = _js_rt(carry, carry_T; ref = true,
-        bigint = _js_isbigint(inputs[1]), param = carry_param)
-    for (k, a) in enumerate(seqs)
-        v = body.have[1+k]
-        step[canon_id(body.graph, v.id)] = if _js_isrange(a)
-            _js_rt("(" * _js_range_start(a) * " + " * i * ")", Int64; prec = _JS_ATOM)
-        else
-            name = _js_local!(fn, v.name)
-            _js_line!(fn, "const " * name * " = " * a.code * "[" * i * "];")
-            _js_rt(name, eltype(_js_type(a)); ref = true, bigint = _js_isbigint(a))
+    # The step's inputs at the zero-based position `i`, those in `needed` alone.
+    function step_values!(values, i, needed)
+        wanted(v) = needed === nothing || canon_id(body.graph, v.id) in needed
+        wanted(body.have[1]) && (values[canon_id(body.graph, body.have[1].id)] =
+            _js_rt(carry, carry_T; ref = true, bigint = _js_isbigint(inputs[1]), param = carry_param))
+        for (k, a) in enumerate(seqs)
+            v = body.have[1+k]
+            wanted(v) || continue
+            values[canon_id(body.graph, v.id)] = if _js_isrange(a)
+                _js_rt("(" * _js_range_start(a) * " + " * i * ")", Int64; prec = _JS_ATOM)
+            else
+                name = _js_local!(fn, v.name)
+                _js_line!(fn, "const " * name * " = " * a.code * "[" * i * "];")
+                _js_rt(name, eltype(_js_type(a)); ref = true, bigint = _js_isbigint(a))
+            end
         end
+        for (k, j) in enumerate(shared)
+            a = inputs[j]
+            v = body.have[1+length(seqs)+k]
+            wanted(v) && (values[canon_id(body.graph, v.id)] =
+                a isa _JsVal && a.static && a.value isa Base.RefValue ? _js_static(a.value[]) : a)
+        end
+        values
     end
-    for (k, j) in enumerate(shared)
-        a = inputs[j]
-        a = a isa _JsVal && a.static && a.value isa Base.RefValue ? _js_static(a.value[]) : a
-        step[canon_id(body.graph, body.have[1+length(seqs)+k].id)] = a
-    end
-    wants = _js_plan_body!(fn, body, step)
-    out_bigint = false
-    T = if wants === nothing
-        # A step can fail computing its carry and have an independently
-        # typed output. Use the same type walk as the native value audit.
+    # A step can fail computing its carry and have an independently typed
+    # output. Use the same type walk as the native value audit.
+    function unreached_type()
         types = map(_js_value_type, inputs)
         outputs = _uninferred_values!(_UninferredValue[], body,
             _scan_step_argument_types(op, types), Symbol[], _owns_array_regions(body))
         _scan_result_type(op, types, outputs[canon_id(body.graph, body.want[2].id)])
+    end
+    # Work on shared values alone runs once, ahead of the first step's own.
+    split = _source_scan_split(op, map(_js_type, inputs))
+    has_setup = split !== nothing && !isempty(split.shared.recipes)
+    shared_vals = Dict{ValueId,Any}()
+    if has_setup
+        _js_line!(fn, "if (" * n * " > 0) {")
+        fn.indent += 1
+        step_values!(shared_vals, "0", Set(canon_id(body.graph, v.id) for v in split.shared.have))
+        if _js_plan_body!(fn, split.shared, shared_vals) === nothing
+            fn.indent -= 1
+            _js_line!(fn, "}")
+            T = unreached_type()
+            return _js_rt(out, T; ref = true), T
+        end
+    end
+    i = _js_local!(fn, "i")
+    loop = length(fn.lines) + 1
+    _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
+    fn.indent += 1
+    step = step_values!(Dict{ValueId,Any}(), i, nothing)
+    if has_setup
+        for v in split.outputs
+            id = canon_id(body.graph, v.id)
+            step[id] = shared_vals[id]
+        end
+    end
+    first_step = _JsFirstCell(_source_first_cell_values(body, split), i * " === 0", String[], Ref(0))
+    each = Set(canon_id(body.graph, v.id) for v in body.have[1:1+length(seqs)])
+    kept = Any[v for (id, v) in step if !(id in each)]
+    wants = _js_looped!(fn, kept, first_step.held) do
+        _js_plan_body!(fn, split === nothing ? body : split.row, step; first_cell = first_step)
+    end
+    isempty(first_step.held) ||
+        insert!(fn.lines, loop, "  "^(fn.indent - 1) * "let " * join(first_step.held, ", ") * ";")
+    out_bigint = false
+    T = if wants === nothing
+        unreached_type()
     else
         next, output = wants
         if !_js_isbigint(inputs[1]) && _js_isbigint(next) && carry_param > 0 &&
@@ -3642,12 +4116,25 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
     end
     fn.indent -= 1
     _js_line!(fn, "}")
+    if has_setup
+        fn.indent -= 1
+        _js_line!(fn, "}")
+    end
     _js_rt(out, T; ref = true, bigint = out_bigint), T
 end
 
 _js_typename(T) = string(T)
 
 # Rename an identifier outside the string literals of a line.
+function _js_rename!(fn::_JsFn, start::Int, from, to)
+    for k in start+1:length(fn.lines)
+        fn.lines[k] = _js_rename(fn.lines[k], from, to)
+    end
+    renamed(p) = p.code == from ? _js_rt(to, p.T; ref = true, bigint = p.bigint, param = p.param) : p
+    map!(((name, (helper, parts)),) -> (name == from ? to : name) => (helper, Any[renamed(p) for p in parts]),
+         fn.rearranged, fn.rearranged)
+    nothing
+end
 function _js_rename(line, from, to)
     re = Regex("\\b" * from * "\\b")
     parts = String[]
@@ -3801,9 +4288,10 @@ function _js_source(p::Plan, types, name, shape)
         throw(ArgumentError("js_source: `$name` is not a JavaScript function name; pass another `name`"))
     fname = _js_unique!(mod.taken, name)
     main, out_types = _js_plan_function!(mod, fname, p, argtypes, shape)
-    if :_rk_vec_shared in mod.runtime && !mod.stores
-        push!(delete!(mod.runtime, :_rk_vec_shared), :_rk_vec)
-        copies(code) = replace(code, "_rk_vec_shared(" => "_rk_vec(")
+    for (shared, copied) in (:_rk_vec_shared => :_rk_vec, :_rk_reshape_shared => :_rk_reshape)
+        shared in mod.runtime && !mod.stores || continue
+        push!(delete!(mod.runtime, shared), copied)
+        copies(code) = replace(code, string(shared, "(") => string(copied, "("))
         main = copies(main)
         map!(copies, mod.defs, mod.defs)
     end

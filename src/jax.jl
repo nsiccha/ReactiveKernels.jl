@@ -3635,7 +3635,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:while}, ex)
     _jax_settled_carry(() -> _jax_carried_while(ctx, ex.args[1], body), ctx, ex)
 end
 function _jax_carried_while(ctx::_JaxContext, condition_ex, body)
-    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    assigned = _jax_loop_carried_names(ctx, body)
     _jax_slot_aliases!(ctx, assigned)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n)])
     isempty(carried) && _jax_error("a `while` loop that assigns no outer local", _jax_where(ctx))
@@ -3689,8 +3689,14 @@ function _jax_carried_while(ctx::_JaxContext, condition_ex, body)
     end
     # A data first test may take no step where the loop runs.
     body_f = loop_function(:loop_body, () -> _jax_with_data_reach(!condition.static) do
+        outside = copy(ctx.locals)
+        _jax_hide_body_locals!(ctx, body)
         _jax_statements(ctx, body isa Expr && body.head === :block ? body.args : Any[body];
                         value = false)
+        # The next test reads the outer locals again.
+        _each(_jax_declared_locals!(Set{Symbol}(), body)) do n
+            haskey(outside, n) ? (ctx.locals[n] = outside[n]) : delete!(ctx.locals, n)
+        end
         _jax_carry_widens(ctx, carried, initial)
         next_condition = _jax_expr(ctx, condition_ex)
         "(" * join((ctx.locals[n].code for n in carried), ", ") * ", " * next_condition.code * ")"
@@ -3842,7 +3848,7 @@ function _jax_carried_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal;
         lo, hi, _, steps = _jax_loop_range(ctx, lo, hi; dynamic = true)
         isempty(steps) || return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
     end
-    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    assigned = _jax_loop_carried_names(ctx, body)
     _jax_slot_aliases!(ctx, assigned)
     targets = _jax_loop_targets(var)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n) && !(n in targets)])
@@ -3866,6 +3872,7 @@ function _jax_carried_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal;
         # A range with a data end may take no step where the loop runs.
         take_step() = _jax_with_data_reach(!(lo.static && hi.static)) do
             _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+            _jax_hide_body_locals!(ctx, body)
             statements = body isa Expr && body.head === :block ? body.args : Any[body]
             _jax_statements(ctx, statements; value = false)
             _jax_carry_widens(ctx, carried, initial)
@@ -4141,6 +4148,237 @@ function _jax_report_checks!(ctx, checks, result::AbstractString)
     end
 end
 
+# The runtime checks of a function, reported once for each straight run of its
+# code. A check is a branch on a value of the device: on a GPU the host reads
+# the outcome of every check, at every step of a loop around them (64 gradient
+# steps with seven checks took 14.3 ms, and take 11.4 with one read for all).
+#
+# `text` is a block of the finished module. The checks at the indentation of a
+# function's body, of a nested function's or of an `if` block's become flags,
+# and one `_rk_check` of all of them raises the first that failed. A run ends,
+# and its checks are reported, before a statement that
+#   - can report a failure itself, or while JAX traces: an earlier check that
+#     failed has to come first;
+#   - starts a loop whose number of steps is data: after a failed check that
+#     number can be anything, and a report that waits for the loop never comes;
+#   - returns.
+# An access in its empty-axis form (`_jax_empty_axis_select`) becomes a flag too,
+# and so do the checks of a branch that only checks (`_jax_lift_checks!`).
+# `reporting` names the module's helpers that do one of these.
+function _jax_gathered_checks(text::AbstractString, reporting::Set{String})
+    count(_PY_CHECK_CALL, text) > 1 || return text
+    used = Set{String}(m.match for m in eachmatch(_PY_NAME, text))
+    lines = _jax_lift_checks!(String.(split(text, '\n')), reporting)
+    gathered = _jax_gather_block(lines, copy(reporting), used)
+    gathered == lines ? text : join(gathered, '\n')
+end
+# Puts the checks of a branch that does nothing else (a helper's
+# `n < 50 || throw(...)`) in the place of the branch: each of them holds where
+# the branch is not taken (`_jax_check_held`).
+function _jax_lift_checks!(lines::Vector{String}, reporting::Set{String})
+    uses = Dict{String,Int}()
+    for line in lines, m in eachmatch(_PY_NAME, line)
+        uses[m.match] = get(uses, m.match, 0) + 1
+    end
+    lifted = true
+    while lifted    # A branch may only check once those inside it are gone.
+        lifted = false
+        i = 0
+        while (i = findnext(line -> occursin(_PY_ARM, line), lines, i + 1)) !== nothing
+            margin, arm = match(_PY_ARM, lines[i]).captures
+            stop = findnext(line -> !_jax_is_check(line, margin * "    "), lines, i + 1)
+            stop !== nothing && i + 1 < stop < length(lines) &&
+                lines[stop] == margin * "    return None" || continue
+            m = match(_PY_CHECKING_BRANCH, lines[stop+1])
+            m !== nothing && m[1] == margin && something(m[4], m[5]) == arm &&
+                uses[arm] == 2 && uses[m[2]] == 1 && !_jax_reports(m[3], reporting) || continue
+            splice!(lines, i:stop+1, [line[5:end] for line in lines[i+1:stop-1]])
+            lifted = true
+        end
+    end
+    lines
+end
+function _jax_is_check(line::String, margin::AbstractString)
+    m = match(_PY_CHECK_STATEMENT, line)
+    m !== nothing && m[1] == margin && m[3] == "_rk_check"
+end
+const _PY_ARM = r"^( *)def (\w+)\(\):$"
+const _PY_CHECKING_BRANCH =
+    r"^( *)(\w+) = jax\.lax\.cond\((.*), (?:lambda: None, (\w+)|(\w+), lambda: None)\)$"
+function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::Set{String})
+    first_line = findfirst(!isempty, lines)
+    first_line === nothing && return lines
+    margin = _py_indent(lines[first_line])
+    # Each statement's lines at the margin: more than one with an `else:`.
+    clauses = Vector{Int}[]
+    for i in first_line:length(lines)
+        (isempty(lines[i]) || _py_indent(lines[i]) > margin) && continue
+        if isempty(clauses) || !occursin(_PY_CONTINUES, lines[i])
+            push!(clauses, [i])
+        else
+            push!(last(clauses), i)
+        end
+    end
+    out = lines[1:first_line-1]
+    # The run's checks: the place of each in `out`, what it tests, the shape
+    # test it runs under, if any, and its message. `accesses` holds the lines
+    # of `out` with an access whose check is a flag of the run (`access`).
+    run = @NamedTuple{at::Int, holds::String, shape::Union{Nothing,String}, message::String, access::Bool}[]
+    accesses = Pair{Int,String}[]
+    dropped = Int[]
+    function report!()
+        # An access alone fails only on a shape: no value is read for it.
+        if count(c -> !c.access, run) > 1
+            flags = map(run) do c
+                flag = _jax_identifier(used, :holds)
+                out[c.at] = " "^margin * flag * " = " *
+                    (c.shape === nothing ? c.holds : "(" * c.holds * ") if " * c.shape * " else None")
+                flag
+            end
+            push!(out, " "^margin * "_rk_check((" * join(flags, ", ") * "), (" *
+                       join((c.message for c in run), ", ") * "))")
+            for (i, line) in accesses
+                out[i] = line
+            end
+        else
+            append!(dropped, (c.at for c in run if c.access))
+        end
+        empty!(run); empty!(accesses)
+    end
+    for (k, at) in enumerate(clauses)
+        stop = k == length(clauses) ? length(lines) : first(clauses[k+1]) - 1
+        statement = lines[first(at):stop]
+        if length(statement) == 1
+            line = only(statement)
+            m = match(_PY_CHECK_STATEMENT, line)
+            check = m !== nothing && m[3] == "_rk_check" &&
+                (m[2] === nothing || !_jax_reports(m[2], reporting))
+            bare, checks = _jax_empty_access_checks(check ? String(m[4]) : line)
+            if !_jax_reports(bare, reporting) &&
+               (check || !isempty(checks) && !occursin(_PY_RETURN, bare))
+                for (shape, holds, message) in checks
+                    empty = "not (" * shape * ")"
+                    check && m[2] !== nothing && (empty = "(" * m[2] * ") and " * empty)
+                    push!(out, "")
+                    push!(run, (; at = length(out), holds, shape = empty, message, access = true))
+                end
+                push!(out, line)
+                check ? push!(run, (; at = length(out), holds = bare, shape = m[2], message = m[5], access = false)) :
+                        push!(accesses, length(out) => bare)
+                continue
+            end
+        end
+        reports = _jax_reports(join(statement, '\n'), reporting)
+        defined = match(_PY_NESTED_DEFINITION, first(statement))
+        if defined !== nothing
+            # Defining a function runs none of it. Its uses do.
+            reports && push!(reporting, defined[1])
+        elseif reports || occursin(_PY_RETURN, first(statement))
+            report!()
+        end
+        for (j, i) in enumerate(at)
+            push!(out, lines[i])
+            block = lines[i+1:(j == length(at) ? stop : at[j+1] - 1)]
+            isempty(block) || append!(out, _jax_gather_block(block, copy(reporting), used))
+        end
+    end
+    report!()
+    deleteat!(out, dropped)
+end
+# A statement without the checks of its accesses in their empty-axis form
+# (`_jax_empty_axis_select`), and those checks: the shape test under which an
+# access has entries, where its check holds, and its message. None where the
+# statement decides anything else in Python, as an access may then not run.
+function _jax_empty_access_checks(line::String)
+    checks = NTuple{3,String}[]
+    tests = count(r"\bif\b", line)
+    (tests == 0 || tests != count(_PY_EMPTY_ACCESS, line) || occursin(r"\b(?:lambda|for)\b", line)) &&
+        return line, checks
+    bare = line
+    while (m = match(_PY_EMPTY_ACCESS, bare)) !== nothing
+        from = m.offset + ncodeunits(m.match)
+        arguments, stop = _py_call_arguments(bare, from, 3)
+        length(arguments) == 3 && bare[stop] == ')' || return line, empty!(checks)
+        push!(checks, (m[1], arguments[2], arguments[3]))
+        bare = bare[1:prevind(bare, from - ncodeunits("_rk_empty_access("))] * arguments[1] *
+               bare[nextind(bare, stop):end]
+    end
+    bare, checks
+end
+_py_indent(line::AbstractString) = length(line) - length(lstrip(line, ' '))
+const _PY_NESTED_DEFINITION = r"^ *def ([A-Za-z_]\w*)\("
+const _PY_CONTINUES = r"^ *(?:(?:else|elif|except|finally)\b|[)\]}])"
+const _PY_RETURN = r"^ *return\b"
+const _PY_REPORTS = r"\braise\b|\b_rk_(?:check|reject)\(|callback\(|\bwhile_loop\(|\bdiffrax\."
+const _PY_COUNTED_LOOP = r"\b(?:fori_loop|_rk_prefix_fori|_rk_chain_fori)\("
+# The bounds of a loop that tracing knows: literals and the sizes of arrays.
+const _PY_STATIC_BOUND = r"^(?:\d+|\w+\.shape\[\d+\]|\w+\.size|\bmin\b|\bmax\b|[-+*(), ]|//)*$"
+const _JAX_COUNTED_LOOPS = ("_rk_prefix_fori", "_rk_chain_fori")
+# Whether code ends a run of checks, by what it calls itself or by a name.
+function _jax_reports(code::AbstractString, reporting::Set{String})
+    occursin(_PY_REPORTS, code) && return true
+    for m in eachmatch(_PY_COUNTED_LOOP, code)
+        bounds, _ = _py_call_arguments(code, m.offset + ncodeunits(m.match), 2)
+        length(bounds) == 2 && all(b -> occursin(_PY_STATIC_BOUND, b), bounds) || return true
+    end
+    any(m -> m.match in reporting, eachmatch(_PY_NAME, code))
+end
+# The first `n` arguments of the call whose arguments start at `from`, and
+# where the last of them ends.
+function _py_call_arguments(code::AbstractString, from::Int, n::Int)
+    found, depth, start, i, quoted = String[], 0, from, from, false
+    while i <= lastindex(code)
+        c = code[i]
+        if quoted
+            c == '\\' ? (i = nextind(code, i)) : c == '"' && (quoted = false)
+        elseif c == '"'
+            quoted = true
+        elseif c in "([{"
+            depth += 1
+        elseif depth == 0 && c in ",)"
+            push!(found, strip(code[start:prevind(code, i)]))
+            (c == ')' || length(found) == n) && return found, i
+            start = nextind(code, i)
+        elseif c in ")]}"
+            depth -= 1
+        end
+        i = nextind(code, i)
+    end
+    found, i
+end
+# The names that the module's helpers define, where using one can end a run.
+function _jax_reporting_names(helpers)
+    defined = [String[m[1] for m in eachmatch(_PY_DEFINITION, text)] for text in helpers]
+    reporting = Set{String}()
+    pending = true
+    while pending
+        pending = false
+        for (names, text) in _zip(defined, helpers)
+            all(in(reporting), names) && continue
+            any(in(_JAX_COUNTED_LOOPS), names) && continue
+            _jax_reports(text, reporting) || continue
+            union!(reporting, names)
+            pending = true
+        end
+    end
+    reporting
+end
+# Gathers the checks of the finished module. In the other modes of
+# `runtime_checks` a check reads nothing on the host.
+function _jax_gather_checks!(mod, bodies::Vector{String})
+    _jax_runtime_checks() === :raise && !_jax_checkified(mod) || return nothing
+    reporting = _jax_reporting_names(mod.helpers)
+    gathered = false
+    for texts in (mod.helpers, bodies), i in eachindex(texts)
+        text = _jax_gathered_checks(texts[i], reporting)
+        text == texts[i] && continue
+        texts[i] = text
+        gathered = true
+    end
+    gathered && replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_GATHERED))
+    nothing
+end
+
 function _jax_fori_call(ctx, args, carried, running; last_step = nothing)
     isnothing(running) && isnothing(last_step) && return "jax.lax.fori_loop(" * args * ")"
     _jax_helper!(ctx, "_rk_prefix_fori", _JAX_PREFIX_FORI)
@@ -4171,7 +4409,7 @@ _jax_live_loop(ctx::_JaxContext) = ctx.host === nothing ? _jax_active_condition(
 # inputs through `stop_gradient`, so a non-finite value there reaches neither.
 function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
                           steps::AbstractString; running = nothing)
-    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    assigned = _jax_loop_carried_names(ctx, body)
     _jax_slot_aliases!(ctx, assigned)
     targets = _jax_loop_targets(var)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n) && !(n in targets)])
@@ -4213,6 +4451,7 @@ function _jax_stepped_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
         _jax_with_guard(run, kept) do
             _jax_with_data_reach() do
                 _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+                _jax_hide_body_locals!(ctx, body)
                 _jax_statements(ctx, statements; value = false)
             end
         end
@@ -4390,6 +4629,14 @@ function _jax_carried_names!(ctx::_JaxContext, names::Set{Symbol}, ex)
     _jax_argument_writes!(names, ex, s -> haskey(ctx.locals, s),
                           head -> _jax_call_callee(ctx, head), _jax_written_arguments(ctx))
 end
+# Those a loop with this body carries. A name the body declares `local` is its
+# own in each pass, also where an outer local has the same name: the loop does
+# not carry that one, and the body does not see it (`_jax_hide_body_locals!`).
+# An outer loop still carries it, unchanged.
+_jax_loop_carried_names(ctx::_JaxContext, body) =
+    setdiff!(_jax_carried_names!(ctx, Set{Symbol}(), body), _jax_declared_locals!(Set{Symbol}(), body))
+_jax_hide_body_locals!(ctx::_JaxContext, body) =
+    _each(n -> delete!(ctx.locals, n), _jax_declared_locals!(Set{Symbol}(), body))
 
 # Julia's conditional opens no scope: a local first assigned in its arms is
 # defined after it on every path that assigned it. The locals every arm that
@@ -5224,6 +5471,41 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
             # The lanes' flags are stored first. Without the barrier the GPU
             # compiler puts what computes them into the reducing kernel.
             checked(jnp.all(jax.lax.optimization_barrier(v)))
+        return (), ()
+    # Indexed reads may batch this call: every lane shares its failure guard.
+    checked_batch._rk_checks_all_lanes = True
+    checked(valid)
+"""
+# `_rk_check` in a module where a function reports several checks at once
+# (`_jax_gather_checks!`).
+const _JAX_CHECK_GATHERED = """
+def _rk_check(valid: ArrayLike, message: str) -> None:
+    # ReactiveKernels._runtime_check: raises when the program runs on values
+    # that fail the check. Tuples hold the checks of one run of code in their
+    # order, and the first that fails raises. None is a check that cannot fail.
+    several = isinstance(message, tuple)
+    if several:
+        held = [(jnp.all(v), m) for v, m in zip(valid, message) if v is not None]
+        if not held:
+            return
+        valid, message = jnp.stack([v for v, _ in held]), tuple(m for _, m in held)
+    def check(v):
+        import numpy as np
+        if not np.all(v):
+            raise ValueError(message[int(np.argmin(v))] if several else message)
+    # A plate checks all active lanes together. Re-entering checked
+    # batches outer vmap axes too; an empty axis executes no checks.
+    @jax.custom_batching.custom_vmap
+    def checked(v):
+        # Keep a successful check on the device, including inside scans.
+        jax.lax.cond(jnp.all(v), lambda: None, lambda: jax.debug.callback(check, v))
+        return ()
+    @checked.def_vmap
+    def checked_batch(axis_size, in_batched, v):
+        if axis_size:
+            # The lanes' flags are stored first. Without the barrier the GPU
+            # compiler puts what computes them into the reducing kernel.
+            checked(jnp.all(jax.lax.optimization_barrier(v), axis=0 if several else None))
         return (), ()
     # Indexed reads may batch this call: every lane shares its failure guard.
     checked_batch._rk_checks_all_lanes = True
@@ -11695,6 +11977,7 @@ function _jax_traceable_body(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
     # A Vararg source's last formal is the tuple of the trailing arguments.
     inputs = _traceable_arguments(source, args, rest -> _jax_call_positional(ctx, tuple, rest))
     inputs === nothing && return nothing
+    inputs = _PyVal[v for v in inputs]
     names = collect(Symbol, names)
     length(source) >= 9 && !isempty(source[9]) &&
         return _jax_default_forward(f, source, names, inputs, kw)
@@ -15632,6 +15915,7 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
     _jax_checkified(mod) && _jax_checkify_helpers!(mod)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
+    _jax_gather_checks!(mod, bodies)
     for block in [mod.helpers; bodies]
         push!(lines, "")
         push!(lines, "")

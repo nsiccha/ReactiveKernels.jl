@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.297
+## 0.2.302
 
 - **Faster:** `cpp_source` writes these as plain C++ would be written.
   - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
@@ -44,6 +44,100 @@ are recorded in the git history only.
   wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
   count the value does not need, or an array of which the value needs only the size.
   The compiler passed an arbitrary value for it.
+
+## 0.2.301
+
+- `jax_source` and `cpp_source` of a loop whose body assigns the loop's own
+  variable. In Julia each pass binds the variable anew, and
+  `for i in a, j in b` binds both `i` and `j` anew in every pass. JAX kept an
+  assigned `i` for the next `j`, so its numbers were wrong without an error;
+  C++ did not compile, or was wrong too for a pattern such as
+  `for (i, v) in enumerate(x), j in b`. Both now give the numbers of `prepare`,
+  also with `break` and with inner ranges that read `i`.
+- `jax_source` of a loop whose body declares a name `local` that another
+  variable outside the loop has too: the outer one keeps its value. It took the
+  value of the last pass, also in loops over data that is known before the
+  kernel runs.
+- A loop that does neither is printed as before.
+
+## 0.2.300
+
+- **Faster:** `js_source` modules no longer repeat work whose size grows with the
+  data, and no longer build arrays only to read them once. Export a module again
+  to get this. No call changes.
+  - Work in a scan step that reads only shared values, such as `mu[rows]`, runs
+    once before the loop. It ran at every step.
+  - `reshape(x, m, n) * v` and `X' * v` read `x` and `X` where they are. A matrix
+    is built only where something else reads one.
+  - A `for` loop over a range, and `sum(f(i) for i in 1:n)`, create no array per
+    pass.
+  - Work on shared values inside a branch of a plate or scan, such as
+    `x > 0 ? shape * log(rate) - rate * x : -Inf`, runs when a row first takes
+    the branch, not for every row. A branch that no row takes still runs nothing
+    and raises nothing.
+  - Matrix products, `sum`, `maximum`, `minimum` and `dot` of matrices, and the
+    checks of array inputs take fewer steps.
+- **Faster:** `flatppl_source` text for two forms. Emit the text again to get this.
+  - A scan whose step sums over its own history, such as
+    `sum(phi[k] * earlier[p+t-k] for k in 1:p; init = 0.0)`, keeps only the
+    values the sum reads. It carried the whole path through every step, so the
+    work grew with the square of the number of steps.
+  - Work on shared values inside a branch of a plate is written once, under one
+    condition for all rows (`lany`). It was written once per row.
+
+## 0.2.299
+
+- The host reads the runtime checks of a `jax_source` module less often on a
+  GPU. Each check was a conditional of its own, whose outcome the host read at
+  every step of a loop. The checks in one straight run of a function's code are
+  now one conditional. 64 gradient steps of a small density with seven checks
+  (512 chains, RTX 5060 Ti) take 11.4 ms instead of 14.3 ms, and 9.5 ms without
+  any checks. Results do not change. Checks of different functions are still
+  read separately, so a program of many small functions gains little: a sampler's
+  warm-up round went from 24 conditionals to 18, and its time did not change.
+  If several of these checks fail, the error is now always that of the first
+  one, as in Julia. Before, JAX reported them in no fixed order. The code
+  between a failed check and the end of its run still computes. A check is
+  reported before a call that can fail itself and before a loop whose number of
+  steps depends on values. Without `jax.jit`, reading an element of an array
+  without entries now raises JAX's `IndexError`, as it does under `jax.jit`, and
+  no longer a `BoundsError`. A helper's `n < 50 || throw(...)` was a branch around
+  its check, and is now only the check, gathered like the others. This holds for
+  the default `runtime_checks = :raise`; the text of the other modes is the same
+  as before. Export a module again to get this.
+
+## 0.2.298
+
+- **Fixed:** `jax_source(spec; data)` failed with a `MethodError` in
+  `_host_function_call` where the data preparation calls a `@traceable` function with
+  a variable number of arguments, `total(args::Vararg{Any,N}) where {N} = ...`. It
+  failed since commit `2393c13a3` of 0.2.288.
+
+## 0.2.297
+
+- **Fixed:** a `js_source` module could return a wrong number, without an error,
+  for a tuple, a predicate such as `<(d)` or a view that is stored in a variable.
+  It read the values the tuple was built from again at each use, so a later
+  assignment or store changed the tuple. This swap gave `[2.0, 2.0]` for
+  `[1.0, 2.0]`:
+
+  ```julia
+  t = (x[1], x[2])
+  x[1] = t[2]
+  x[2] = t[1]
+  ```
+- **Fixed:** a `js_source` module raises the error of an operand that JavaScript
+  would skip or that nothing reads. Before, it returned a value:
+  - `ifelse(x > 0, log(x), 0.0)` gave `0.0` for `x = -1`. Julia computes both
+    values and raises a `DomainError`. The same held for `&`, `|`,
+    `something(a, b)` and the dotted forms. Write `x > 0 ? log(x) : 0.0` to
+    compute one value only.
+  - `x .+ sqrt(s)` gave an empty vector for an empty `x` and `s = -1`.
+  - A helper that computes `log(x)` without using it, and `zero(log(x))`,
+    ignored the error.
+- Export a module again to get both fixes.
+- A broadcast in a `js_source` module computes the numbers it reads once.
+  `w ./ sum(w)` computed the sum again for every entry.
 
 ## 0.2.296
 

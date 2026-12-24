@@ -195,12 +195,13 @@ end
 
 # The loop of `sum(term for i in 1:n)` in a kernel's own body, written without
 # `init` (`_kernel_native_fold_loop`): its accumulator, `Union{_NoFoldInit,T}`,
-# is null before the first term.
+# is null before the first term, or a number throughout (`_JsTotal`).
 function _js_function_call(ir::_JsIR, f::typeof(_native_sum_add), args, T)
     mod, (acc, x) = ir.fn.mod, args
     T isa DataType && T <: _JsNumber && (_js_isnumber(x) || _js_isbool(x)) ||
         _js_error(mod, "`sum` of terms of type `", _js_type(x), "` has no JavaScript translation")
     S = _js_type(acc)
+    S === _JsTotal && return _js_call!(ir, +, Any[_js_rt(acc.code, T; ref = acc.ref, prec = acc.prec), _js_convert(ir, T, x)], T)
     S <: _NoFoldInit && return _js_convert(ir, T, x)
     _NoFoldInit <: S || return _js_call!(ir, +, Any[acc, x], T)
     acc, x = _js_simple!(ir, acc, "s"), _js_simple!(ir, _js_convert(ir, T, x), "x")
@@ -211,7 +212,7 @@ end
 function _js_function_call(ir::_JsIR, f::typeof(_native_sum_value), args, T)
     mod, (acc, mapper, it) = ir.fn.mod, args
     S = _js_type(acc)
-    _NoFoldInit <: S || return acc
+    S === _JsTotal || _NoFoldInit <: S || return acc
     # Base's answer for no terms depends on the mapper and the range's type alone.
     empty = try
         _native_sum_value(_NoFoldInit(), mapper.value, eltype(_js_type(it))[])
@@ -222,6 +223,11 @@ function _js_function_call(ir::_JsIR, f::typeof(_native_sum_value), args, T)
         _js_runtime(mod, _js_static(empty)).code
     S === _NoFoldInit && return empty isa Exception ? _js_rt(none, Union{}; pure = false) : _js_static(empty)
     acc = _js_simple!(ir, acc, "s")
+    if S === _JsTotal
+        r = _js_range!(ir, it)
+        return _js_rt(_js_range_start(r) * " > " * _js_range_stop(r) * " ? " * none * " : " * acc.code, T;
+                      prec = _JS_COND, pure = !(empty isa Exception))
+    end
     _js_rt(acc.code * " === null ? " * none * " : " * acc.code, T; prec = _JS_COND, pure = !(empty isa Exception))
 end
 
@@ -262,6 +268,7 @@ end
 function _js_tuple_count!(ir::_JsIR, op, f, t)
     mod = ir.fn.mod
     S = _js_type(t)
+    _js_raises(mod, t) && (_js_flush!(ir); t = _js_settle!(ir, t, "e"))
     decide = op === any
     r, label, open = "", "", false
     c = op === count ? 0 : nothing

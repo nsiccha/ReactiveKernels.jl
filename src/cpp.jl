@@ -2297,7 +2297,7 @@ function _cpp_statement!(ctx, ex)
             _cpp_merge_owned!(ctx, paths)
             return bottom ? _CppValue("", Union{}) : nothing
         elseif ex.head === :for
-            nest = _nested_loop_iterations(ex)
+            nest = _nested_loop_iterations(ex; last = true)
             nest === ex || return _cpp_statement!(ctx, nest)
             destructured = _cpp_enumeration(ctx, ex.args[1]) === nothing ? _cpp_destructured_loop(ex) : nothing
             destructured === nothing || return _cpp_statement!(ctx, destructured)
