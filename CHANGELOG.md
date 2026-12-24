@@ -22,6 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.298
+
+- **Breaking:** `@kernel` refuses a statement that writes into an array which
+  another statement makes, or which comes from outside a scan step, a plate cell
+  or a kernel object's method. A scan step that writes into its carry is one of
+  them. So is a write into an input that another statement reads, and `merge`
+  refuses to join two kernels where one writes into what the other makes or
+  reads. Such a kernel could give a wrong number without a message. In a step
+  with `buf = copy(w)` and `s = begin buf[1] += item; sum(buf) end`, `buf` was
+  made once for all steps, so the second step found the first one's change:
+  `[4.0, 11.0]` where the loop gives `[4.0, 10.0]`. The message names the
+  statement and the array.
+
+  **What to change:** make the array and write into it in one statement, for
+  example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
+
+  A write is found where it is spelled: `a[i] = v`, `a.x = v`, `a .= v`, and a
+  call `f!(a, …)`. A function that writes into an argument without `!` in its
+  name is not found. An input that only one statement reads may be written into
+  there, as before.
+
 ## 0.2.297
 
 - **Faster:** `cpp_source` writes these as plain C++ would be written.

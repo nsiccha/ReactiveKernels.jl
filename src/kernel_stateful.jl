@@ -533,6 +533,12 @@ function _kernel_check_endpoint_statements(m::_KernelMethod, formals, owner_name
     local_names = setdiff(Set{Symbol}(_kernel_endpoint_assignment_names(statements)),
                           Set{Symbol}(owner_names))
     assignments = Expr[first(_kernel_recipe(raw)) for raw in statements]
+    values = union(local_names, formal_names, owner_names)
+    for raw in statements
+        _check_statement_writes(raw, mod, values, name ->
+            name in local_names ? "which another statement makes" :
+            string("which endpoint `", m.name, "` receives"))
+    end
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)
         assignment = assignments[index]

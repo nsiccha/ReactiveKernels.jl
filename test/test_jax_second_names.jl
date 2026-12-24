@@ -226,11 +226,14 @@ end
         a .+ s
     end
 end
+# A kernel refuses such a statement itself; a function whose name does not say
+# that it writes is found here.
+@traceable second_raised(x) = begin
+    x .+= 1
+    sum(x)
+end
 @kernel jax_second_input(x::Vector{Float64}) = begin
-    z = begin
-        x .+= 1
-        sum(x)
-    end
+    z = second_raised(x)
     y = x .+ z
 end
 # The same store is translated where only its own statement reads the array.
@@ -458,8 +461,7 @@ end
 end
 @kernel jax_second_branch_input(x::Vector{Float64}) = begin
     z = if x[1] > 0
-        x .+= 1
-        sum(x)
+        second_raised(x)
     else
         0.0
     end

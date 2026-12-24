@@ -97,13 +97,13 @@ function _kernel_check_cell_bodies(ex, mod, outer)
     elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
         loop = ex.args[end]
         _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                      "an `@plate for` body", outer)
+                                      "an `@plate for` body", mod, outer)
     elseif _kernel_is_scan_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :block
         items = Any[s for s in ex.args[end].args if !(s isa LineNumberNode)]
         if !isempty(items) && items[end] isa Expr && items[end].head === :for
             loop = items[end]
             _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                          "an `@scan` loop body", outer)
+                                          "an `@scan` loop body", mod, outer)
         end
     elseif Meta.isexpr(ex, :->, 2)
         # A nested cell can capture the enclosing lambda's arguments and
@@ -151,10 +151,10 @@ function _kernel_check_cell_lambda(lambda, call, mod, outer)
     params = Set{Symbol}()
     _kernel_collect_binders!(params, lambda.args[1])
     what = callee === scan ? "a scan step" : "a plate cell"
-    _kernel_check_cell_statements(lambda.args[2], params, what, outer)
+    _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer)
 end
 
-function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, outer = ())
+function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, mod, outer = ())
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
     assignments = Union{Nothing,Expr}[]
@@ -166,6 +166,12 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
     local_names = Set{Symbol}()
     for a in assignments
         a === nothing || union!(local_names, _kernel_assignment_targets(a))
+    end
+    values = union(local_names, params, outer)
+    for statement in statements
+        _check_statement_writes(statement, mod, values, name ->
+            name in local_names ? "which another statement makes" :
+            string(name in params ? "an argument of " : "which comes from outside ", what))
     end
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)

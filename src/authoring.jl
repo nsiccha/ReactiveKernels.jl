@@ -3383,8 +3383,12 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
     _kernel_plate_arm_value(arm, mod) || return nothing
     # A plate can hoist this arm as a graph of independent recipes. Apply
     # the cell rules before graph construction loses assignment order.
-    if !bind_arguments && Meta.isexpr(arm, :block)
-        _kernel_check_cell_statements(arm, names, "a plate cell branch")
+    if Meta.isexpr(arm, :block)
+        # The arm is one statement as written, so it may write into its arrays:
+        # it stays whole, for its parts would run in no fixed order.
+        locals = Set{Symbol}(first(d) for d in _kernel_enclosing_declarations(arm.args, ()))
+        any(s -> !isempty(_written_values(s, mod, union(names, locals))), arm.args) && return nothing
+        bind_arguments || _kernel_check_cell_statements(arm, names, "a plate cell branch", mod)
     end
     ports = _kernel_free_ports(arm, names)
     statements = arm isa Expr && arm.head === :block ? deepcopy(arm.args) : Any[deepcopy(arm)]
@@ -6298,8 +6302,12 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
+    writes_input = false
     if authored_order
-        _kernel_check_cell_bodies(block, mod, Set{Symbol}(first(f) for f in signature_inputs))
+        given = Set{Symbol}(first(f) for f in signature_inputs)
+        _kernel_check_cell_bodies(block, mod, given)
+        writes_input = _check_kernel_writes(
+            block isa Expr && block.head === :block ? block.args : Any[block], mod, given, authored_names)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
@@ -6741,6 +6749,8 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         end
     end
     append!(body, postlude)
+    # A call or plate of the statement that writes into an input has a recipe of its own.
+    writes_input && push!(body, :($(GlobalRef(@__MODULE__, :_check_graph_writes))($graph_var)))
 
     quote
         let
@@ -8149,6 +8159,7 @@ Base.@nospecializeinfer function _kernel_merge(
     end
     _kernel_reindex_producers!(graph)
     _kernel_check_definitions(graph, specs, placed, replaced)
+    _check_graph_writes(graph)
 
     KernelSpec(graph, ports, order, copy(getfield(chosen, :have_names)),
                copy(getfield(chosen, :want_names)), getfield(chosen, :call_signature))

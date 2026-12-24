@@ -27,6 +27,31 @@ values. The graph itself is pure. Optional state and buffer interfaces have
 explicit ownership contracts.
 
 [Graphs and queries](graphs.md) explains the input/output boundary.
+
+## A statement writes only into its own arrays
+
+A kernel computes a value once and shares it, and it runs a statement only where
+the output needs it. A statement that changed another statement's array would
+give a number that depends on that choice. From ReactiveKernels 0.2.298
+`@kernel` therefore refuses a statement that writes into an array which another
+statement makes, or which a scan step or a plate cell receives. Make the array
+and write into it in one statement:
+
+```@example start
+@kernel raised(w) = begin
+    total = begin
+        a = exp.(w)
+        a[1] += 1.0
+        sum(a)
+    end
+end
+prepare(raised)([0.0, 0.0])
+```
+
+A write is `a[i] = v`, `a.x = v`, `a .= v`, an update such as `+=` of an entry,
+or a call `f!(a, …)`. A function that writes into an argument should end in `!`,
+as in Julia: a kernel cannot see the write otherwise.
+
 [Bound regression](bound-regression.md) uses one graph for preparation,
 prediction and residual evaluation.
 
