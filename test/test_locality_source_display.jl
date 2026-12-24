@@ -40,4 +40,12 @@ end
     @test Core.eval(@__MODULE__, Meta.parse(name)) === abs
 end
 
+@testset "a macro call is shown without its place" begin
+    source = :(@. abs2([2, 3]) + 1)
+    @test occursin("#=", string(source))
+    displayed = RK._locality_source(source_recipe(source))
+    @test !occursin("#=", displayed)
+    @test Core.eval(@__MODULE__, Meta.parse(displayed)) == [5, 10]
+end
+
 end # module

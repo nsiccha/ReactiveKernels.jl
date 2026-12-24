@@ -772,7 +772,8 @@ function call!(ctx, f, args; broadcast=false)
        takes_values(f)
         return helper!(ctx, f, args)
     end
-    all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f")
+    all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f" * (f isa Type && f <: Exception ?
+        ". FlatPPL has no exceptions. Where a matrix may have no factor, rk_try_cholesky_lower returns a flag instead" : ""))
     if !broadcast && any(x -> x.n !== nothing && !x.mapped, args)
         if any(x -> x.mapped, args)
             ctx.columns && throw(NeedsWholeCell())

@@ -5882,8 +5882,7 @@ if not hasattr(checkify.Error, "has_error"):
     raise ImportError(
         "this module runs its functions through jax.experimental.checkify, so it needs "
         "a JAX whose checkify has Error.has_error and differentiates custom_jvp and "
-        "custom_vjp after a check (branch jax-v0.12.1-fleet-repairs of "
-        "https://github.com/nsiccha/jax)")
+        "custom_vjp after a check: pip install '$_JAX_FORK'")
 """
 # The module functions of a module that has a `_rk_reject`, around the
 # function computing their value.
@@ -8742,7 +8741,7 @@ function _jax_function_call(ctx::_JaxContext,
     (; matrix, T, host, extent) = _jax_cholesky_operand!(ctx, f, args, _jax_return_type(f, [a.T for a in args]))
     L = _jax_bind!(ctx, :factor, _PyVal(_jax_cholesky_code!(ctx, matrix, host), T, host, extent, "",
                                         isempty(extent) ? 0 : 3))
-    failure = f === rk_cholesky_lower ?
+    failure = length(args) == 1 ?
         _PyVal(repr("rk_cholesky_lower: a pivot is not positive definite"), PosDefException) :
         args[2]
     _jax_call(ctx, _runtime_check, [_jax_positive_pivots(L.code, host), failure])
@@ -15306,7 +15305,7 @@ budget or fails, a `ReactiveKernels.DistributionParameterFailure` for a
 distribution argument computed from a trial point, or a failed runtime
 check or factorization whose failure is a
 `ReactiveKernels.FactorizationFailure`, such as
-`_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
+`rk_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
 function's arguments), a module function raises, as the native program throws,
 except that the functions `rejecting` names (function names of `functions`,
 each with one WANT value) answer `-inf`, as a log density outside the model's
@@ -15360,9 +15359,8 @@ no `rejecting`.
 Every mode needs a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
 `checkify` (numerical failures, or a runtime check in the modes `:nan` and
-`:checkify`). Branch `jax-v0.12.1-fleet-repairs` of
-`https://github.com/nsiccha/jax` provides them. The module checks for
-`has_error` on import. See also
+`:checkify`). No JAX release has them. [`jax_requirements`](@ref) gives the
+commit of our fork that does. The module checks for `has_error` on import. See also
 `benchmark/repro_jax_checkify_custom_vjp_control_flow.py`.
 Other host callbacks are unaffected, including diffrax's Equinox runtime
 errors and the Float32 ODE tolerance warning.

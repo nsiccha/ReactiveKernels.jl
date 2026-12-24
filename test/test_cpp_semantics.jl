@@ -369,23 +369,13 @@ end
 @kernel mixed_power_loss(y::Vector{Float64}, base::Float32) = result = sum(base .^ y)
 
 @testset "static Enzyme reverse through powers" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         source = join((cpp_source(power_loss; want = :result, name = :power_loss, runtime = :portable, gradient = :x),
                        cpp_source(mixed_power_loss; want = :result, name = :mixed_power_loss, runtime = :portable, gradient = :y)), "\n")
         mktempdir() do dir
-            file, ll, ell, bc = (joinpath(dir, "power_loss" * ext) for ext in (".cpp", ".ll", ".e.ll", ".bc"))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            library = joinpath(dir, "power_loss." * Libdl.dlext)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            Libdl.dlopen(library) do handle
+            Libdl.dlopen(cpp_library(source; dir)) do handle
                 fg = Libdl.dlsym(handle, :power_loss_gradient)
                 native = prepare(power_loss; want = :result)
                 for x in (Float64[], [0.7], [-1.5, 0.25, 2.0]), n in (-3, 0, 1, 2, 5), m in (-3, 2)

@@ -3,8 +3,8 @@
 
 The C++ back end of ReactiveKernels. Load it to call
 [`cpp_source`](@ref ReactiveKernels.cpp_source), `cpp_header`, `cpp_entry`,
-`cpp_data_split`, `cpp_r_bindings`, `cpp_r_registration` and
-`cpp_wasm_bindings`, and use the names below to give a function of your own a
+`cpp_data_split`, `cpp_r_bindings`, `cpp_r_registration`,
+`cpp_wasm_bindings`, `cpp_wasm_runtime`, `cpp_library` and `cpp_library_tools`, and use the names below to give a function of your own a
 C++ translation. Everything not listed here is private.
 
 - `translate_call(ctx, f, args)`: a method for your function `f` returns an
@@ -21,10 +21,10 @@ C++ translation. Everything not listed here is private.
 module ReactiveKernelsCpp
 
 import ReactiveKernels
-using ReactiveKernels: cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, CppEntry, CppDataSplit, CppEmissionError
+using ReactiveKernels: cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppEntry, CppDataSplit, CppEmissionError, CppBuildError
 using ReactiveKernels: CppTarget
 
-export cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, CppEntry, CppDataSplit, CppEmissionError
+export cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppEntry, CppDataSplit, CppEmissionError, CppBuildError
 
 # The generator's files are still in the core, so each name is bound to the
 # core's private function: a method added here is a method there. When the files

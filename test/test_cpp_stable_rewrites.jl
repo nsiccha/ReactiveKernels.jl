@@ -203,10 +203,7 @@ end
 end
 
 @testset "cpp_source's stable forms keep finite gradients" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
@@ -219,18 +216,7 @@ end
         end)
     end
     mktempdir() do dir
-        file, ll, ell = (joinpath(dir, "gradients" * ext) for ext in (".cpp", ".ll", ".e.ll"))
-        write(file, join(sources, "\n"))
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        log = joinpath(dir, "enzyme.log")
-        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
-            stderr = log))
-        ok || error("static Enzyme failed:\n" * read(log, String))
-        bitcode = joinpath(dir, "gradients.bc")
-        run(`$opt -passes=default\<O2\> $ell -o $bitcode`)
-        library = joinpath(dir, "gradients." * Libdl.dlext)
-        run(`$clang -shared -fPIC $bitcode -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(join(sources, "\n"); dir))
         try
             scalar(name, u) = begin
                 value, du = Ref(NaN), Ref(NaN)

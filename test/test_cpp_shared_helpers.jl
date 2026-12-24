@@ -118,20 +118,12 @@ gradient_helpers(source) = unique([m.captures[1] for m in
         end
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM tools"
     else
         mktempdir() do dir
-            file, ll, ell, library = [joinpath(dir, name) for name in ("all.cpp", "p.ll", "e.ll", "all." * Libdl.dlext)]
-            write(file, join((a.source, b.source, scalar_source), "\n"))
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $ll -o $ell`; stderr=joinpath(dir, "enzyme.log")))
-            @test !occursin(r"call [^\n]*@__enzyme_autodiff", read(ell, String))
-            run(`$clang -O2 -shared -fPIC $ell -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(join((a.source, b.source, scalar_source), "\n"); dir))
+            @test !occursin(r"call [^\n]*@__enzyme_autodiff", cpp_enzyme_ir(dir))
             try
                 fa, fb = Libdl.dlsym(handle, :shared_a), Libdl.dlsym(handle, :shared_b)
                 native_a, native_b = prepare(caller; want=:result), prepare(later_caller; want=:result)

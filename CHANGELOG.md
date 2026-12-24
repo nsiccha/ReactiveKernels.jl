@@ -22,6 +22,37 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.308
+
+- **Added:** `rk_cholesky_lower(A, failure)` throws the exception `failure` where
+  `A` has no factor. With a `ReactiveKernels.FactorizationFailure`, a sampler can
+  reject a point at which a covariance loses its factor to rounding, instead of
+  stopping the fit: ReactiveKernelsPPL's sampler targets answer `-Inf`, the
+  `rejecting` functions of a `jax_source` module `-inf`, and the portable C++
+  runtime returns status 11. `rk_cholesky_lower(A)` still throws a
+  `PosDefException`, and a matrix that is not square is still an `ArgumentError`.
+- **Added:** `jax_requirements(source)` lists the Python packages a `jax_source`
+  module needs, as `pip` takes them. A module that can report a numerical failure
+  through `checkify` refuses to import on a released JAX, and its first requirement
+  is then the commit of our JAX fork that it runs on. The import error names the same requirement.
+- **Added:** `cpp_wasm_runtime()` returns the JavaScript every module of
+  `cpp_wasm_bindings` contains, without the layout of any entry. Its
+  `bind(exports, entries)` takes the layout as data. The generated modules' `bind`
+  takes it too, as an optional second argument.
+- **Added:** `cpp_library(source)` compiles the text of `cpp_source` into a shared
+  library and returns its path. A source with a gradient goes through Enzyme's pass,
+  with the passes and optimization the documentation asks for. `cpp_library_tools()`
+  finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
+  the programs' output. See
+  [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
+- **Fixed:** `merge` and `compose` refused two kernels that compute one name by the same
+  statement if that statement calls a macro, such as `y = @. exp(x) + 1`. The macro call's
+  line number counted as a difference.
+- **Fixed:** error messages quote a statement with a macro call without its file and line
+  in front of the call.
+- The test suite builds its C++ gradients with it. 61 test files had spelled out the
+  compiler calls, in variants that left out a pass or the last optimization.
+
 ## 0.2.307
 
 - **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps

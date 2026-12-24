@@ -103,6 +103,48 @@ function row_case(n)
     (; plan, built, data, u)
 end
 
+# A covariance that rounding makes rank one at `log_sd[1] = -25`. With the plain
+# `rk_cholesky_lower(K)` the sampler stops there with a `PosDefException`.
+@kernel gp_logpdf(y, E, J, log_sd) = begin
+    K = exp(2 * log_sd[1]) .* E .+ exp(2 * log_sd[2]) .* J
+    L = rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("the covariance has no factor"))
+    z = L \ y
+    return -0.5 * sum(abs2, z) - sum(log.(diag(L)))
+end
+@kernel gp_logpdf_throwing(y, E, J, log_sd) = begin
+    K = exp(2 * log_sd[1]) .* E .+ exp(2 * log_sd[2]) .* J
+    L = rk_cholesky_lower(K)
+    z = L \ y
+    return -0.5 * sum(abs2, z) - sum(log.(diag(L)))
+end
+const GP = @rkppl begin
+    log_sd[1:2] .~ Normal.(0, 10)
+    y ~ LogDensity(gp_logpdf, E, J, log_sd)
+end
+const GP_THROWING = @rkppl begin
+    log_sd[1:2] .~ Normal.(0, 10)
+    y ~ LogDensity(gp_logpdf_throwing, E, J, log_sd)
+end
+
+@testset "a sampler rejects a point whose covariance has no factor" begin
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    data = (; E=Matrix{Float64}(I, 3, 3), J=ones(3, 3))
+    y = [0.3, -0.2, 0.5]
+    good, bad, g = [0.1, -0.3], [-25.0, 0.0], zeros(2)
+    sampler(model) = (plan = model(; data...) | (; y); prepare_sampler(build_kernel(plan), plan, good; backend))
+    q = sampler(GP)
+    value, _ = sampler_value_and_gradient!(q, g, good)
+    slopes = copy(g)
+    @test isfinite(value) && all(isfinite, slopes)
+    @test q(bad) == -Inf
+    @test sampler_value_and_gradient!(q, g, bad)[1] == -Inf
+    # The same query and buffer at a valid point.
+    @test sampler_value_and_gradient!(q, g, good) == (value, slopes)
+    throwing = sampler(GP_THROWING)
+    @test throwing(good) == value
+    @test_throws PosDefException throwing(bad)
+end
+
 @testset "JAX lower Cholesky, triangular solve and diagonal" begin
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
     source = jax_source(chol_loss; have=(:A, :b), want=:loss)

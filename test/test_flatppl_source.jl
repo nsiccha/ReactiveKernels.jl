@@ -3888,6 +3888,10 @@ end
     L = RK.rk_cholesky_lower(K)
     out = L[1, 1]
 end
+@kernel rejecting_factor(K::Matrix{Float64}) = begin
+    L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+    out = L[1, 1]
+end
 
 @kernel two_sums(x::Vector{Float64}) = begin
     total = sum(x)
@@ -3937,7 +3941,9 @@ end
     @test_throws "LowerTriangular or UpperTriangular" text(solve_full, (K=A, y))
     @test_throws "square" text(factor_matrix, (; K=ones(2, 3)))
     @test_throws "incompatible" text(factor_density, (K=A, y=[1.0, 2.0]))
-    @test_throws "rk_try_cholesky_lower returns a flag" text(throwing_factor, (; K=A))
+    for k in (throwing_factor, rejecting_factor)
+        @test_throws "rk_try_cholesky_lower returns a flag" text(k, (; K=A))
+    end
 end
 
 @kernel built_blocks(D::Matrix{Float64}, Y::Matrix{Float64}, len::Float64) = begin

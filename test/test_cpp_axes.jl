@@ -165,23 +165,13 @@ frequencies(n) = [(pi * k / 4)^2 for k in 1:n]
 end
 
 @testset "cpp_source: static Enzyme reverse through a plate over axes(v, 1)" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         return
     end
     source = cpp_source(axes_lp; want = :lp, name = :axes_lp, runtime = :portable, gradient = :q)
     mktempdir() do dir
-        file, ll, ell, bc = (joinpath(dir, "axes_lp" * ext) for ext in (".cpp", ".ll", ".e.ll", ".bc"))
-        write(file, source)
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-        run(`$opt -passes=default\<O2\> $ell -o $bc`)
-        library = joinpath(dir, "axes_lp." * Libdl.dlext)
-        run(`$clang -shared -fPIC $bc -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(source; dir))
         try
             fg = Libdl.dlsym(handle, :axes_lp_gradient)
             lp = prepare(axes_lp; want = :lp)

@@ -259,9 +259,7 @@ const ENTRIES = ((:nested_packed, nested_packed, (:q,)),
 end
 
 @testset "Ordinary native and static Enzyme through nested arrays" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang, opt = Sys.which("clang++-21"), Sys.which("opt-21")
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
@@ -270,14 +268,7 @@ end
              (:nested_view_rows, nested_view_rows), (:nested_vec, nested_vec))
     sources = [cpp_source(k; want=:result, name, runtime=:portable, gradient=:q) for (name, k) in cases]
     mktempdir() do dir
-        file, ll, ell, bc, library = (joinpath(dir, "nested" * ext) for ext in
-            (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-        write(file, join(sources, "\n"))
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-        run(`$opt -passes=default\<O2\> $ell -o $bc`)
-        run(`$clang -shared -fPIC $bc -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(join(sources, "\n"); dir))
         try
             for (name, k) in cases
                 native = prepare(k; want=:result)

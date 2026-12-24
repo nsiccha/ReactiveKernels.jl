@@ -114,20 +114,12 @@ end
 record(a::Vector{T}) where {T} = VectorRecord(pointer(a), length(a))
 record(a::Matrix{T}) where {T} = MatrixRecord(pointer(a), size(a)...)
 
-function compile_source(dir, source, name; plugin = "")
+function compile_source(dir, source, name)
+    occursin("__enzyme_autodiff", source) && return Libdl.dlopen(cpp_library(source; dir, name))
     file = joinpath(dir, name * ".cpp")
     library = joinpath(dir, name * "." * Libdl.dlext)
     write(file, source)
-    if isempty(plugin)
-        run(`$(Sys.which("c++")) -std=c++17 -O1 -fno-exceptions -fPIC -shared -Wall -Werror $file -o $library`)
-    else
-        clang = get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21")
-        opt = get(ENV, "RK_CPP_ENZYME_OPT", "opt-21")
-        ll, ell = joinpath(dir, name * ".ll"), joinpath(dir, name * ".e.ll")
-        run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-        run(`$clang -O2 -fPIC -shared $ell -o $library`)
-    end
+    run(`$(Sys.which("c++")) -std=c++17 -O1 -fno-exceptions -fPIC -shared -Wall -Werror $file -o $library`)
     Libdl.dlopen(library)
 end
 
@@ -317,13 +309,12 @@ end
                 Libdl.dlclose(handle)
             end
 
-            plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-            if isempty(plugin)
+            if any(isnothing, cpp_library_tools())
                 @test_skip "ordinary static reverse needs RK_CPP_ENZYME_PLUGIN"
             else
                 gradient = cpp_entry(nested_score; have=(:q, :rows, :enabled), want=:score,
                     name=:nested_score, gradient=:q)
-                handle = compile_source(dir, gradient.source, "nested_gradient"; plugin)
+                handle = compile_source(dir, gradient.source, "nested_gradient")
                 try
                     call = Libdl.dlsym(handle, :nested_score_gradient)
                     for q in (Float64[], [0.2, -0.5, 1.1]), enabled in (false, true)
@@ -361,7 +352,7 @@ end
 end
 
 @testset "Numerical range values at the C++ boundary" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    differentiate = !any(isnothing, cpp_library_tools())
     if Sys.which("c++") === nothing
         @test_skip "compiled range-input checks need a C++17 compiler"
     else
@@ -376,10 +367,10 @@ end
                     for values in ranges
                         entry = cpp_entry(range_score; have=(:q, :values, :enabled), want=:score,
                             name=:range_score, types=(Vector{Float64}, typeof(values), Bool),
-                            gradient=isempty(plugin) ? () : :q)
+                            gradient=differentiate ? :q : ())
                         if first_source === nothing
                             first_source = entry.source
-                            handle = compile_source(dir, entry.source, "range_$j"; plugin)
+                            handle = compile_source(dir, entry.source, "range_$j")
                             @test occursin("rk_r_", cpp_r_bindings(entry))
                             @test occursin("dims: 1", cpp_wasm_bindings(entry).js)
                         else
@@ -397,7 +388,7 @@ end
                                 @test ccall(Libdl.dlsym(handle, :range_score), Cint,
                                     (Ptr{Cvoid}, Ref{Float64}), input, result) == 0
                                 @test result[] ≈ native
-                                if !isempty(plugin)
+                                if differentiate
                                     grad = zeros(length(q))
                                     @test ccall(Libdl.dlsym(handle, :range_score_gradient), Cint,
                                         (Ptr{Cvoid}, Ref{Float64}, Ptr{Float64}), input, result, grad) == 0
