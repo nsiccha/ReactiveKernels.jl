@@ -39,7 +39,7 @@ end
 # Whether `ex` calls a function `f!` that is not one of Julia's own.
 _calls_own_writer(ex, mod) = ex isa Expr && (_any_of(a -> _calls_own_writer(a, mod), ex.args) ||
     ex.head in (:call, :.) && _is_writing_name(ex.args[1]) && !_is_julias(_written_callee(mod, ex.args[1])))
-_is_julias(f) = f isa Function && Base.moduleroot(parentmodule(f)) in (Base, Core, LinearAlgebra, Random)
+_is_julias(f) = f isa Function && Base.moduleroot(parentmodule(typeof(f))) in (Base, Core, LinearAlgebra, Random)
 
 # The statements of a kernel's own body. `declarations` are its names with their types:
 # nothing can write into a number.
@@ -199,8 +199,8 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif head in (:if, :elseif)
         follow(args[1])
         parts = [_inner_scope(scope) for _ in args[2:end]]
-        arrays = union(Symbol[], (follow(a, part) for (a, part) in zip(args[2:end], parts))...)
-        staying = [part for (a, part) in zip(args[2:end], parts) if !_leaves(a)]
+        arrays = union(Symbol[], (follow(a, part) for (a, part) in _zip(args[2:end], parts))...)
+        staying = [part for (a, part) in _zip(args[2:end], parts) if !_leaves(a)]
         _join_scopes!(scope, values, staying...; perhaps = length(args) == 2)
         return arrays
     elseif head in (:&&, :||)
@@ -473,11 +473,11 @@ const _VIEWING_FUNCTIONS = (view, reshape, vec, transpose, adjoint, parent, iden
 function _written_argument(f, call, n::Int, after_function::Bool)
     is(functions...) = f !== nothing && _any_of(g -> g === f, functions)
     name = _called_name(call.args[1])
-    if f isa Function && parentmodule(f) === LinearAlgebra.BLAS
+    if f isa Function && parentmodule(typeof(f)) === LinearAlgebra.BLAS
         return name in (:gemv!, :gemm!, :gbmv!, :symv!, :symm!, :hemv!, :hemm!, :sbmv!, :spmv!, :trmv!, :trmm!, :trsv!,
                         :trsm!, :ger!, :syr!, :her!, :syrk!, :herk!, :syr2k!, :her2k!, :axpy!, :axpby!) ||
             name === :scal! && n == 2 ? n : 0
-    elseif f isa Function && parentmodule(f) === LinearAlgebra.LAPACK
+    elseif f isa Function && parentmodule(typeof(f)) === LinearAlgebra.LAPACK
         return n == 1 ? 1 : 0
     elseif is(map!, broadcast!, filter!, accumulate!, mergewith!)
         return 2
@@ -500,7 +500,8 @@ _writes_somewhere(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (Meta.isexpr(ex, :call) && _is_writing_name(ex.args[1]) &&
      _written_argument(_written_callee(mod, ex.args[1]), ex, _positional_count(ex), false) == 0 ||
      _any_of(a -> _writes_somewhere(a, mod), ex.args))
-_called_name(f) = f isa GlobalRef ? f.name : f isa Function ? nameof(f) :
+# Other packages add methods to `nameof` for functions of their own (`_untyped`).
+_called_name(f) = f isa GlobalRef ? f.name : f isa Function ? nameof(_untyped(f)) :
     Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : f
 function _is_writing_name(callee)
     name = _called_name(callee)
