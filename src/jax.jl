@@ -631,12 +631,15 @@ function _jax_reduction_identity(f, x::_PyVal, float::AbstractString)
 end
 
 # The static (while tracing) total length of the rows, plus any scalar prefix
-# added to every row. Only the count crosses a helper boundary.
+# added to every row. Only the count crosses a helper boundary. A prepared input also has
+# the `positions` of its entries among its padded rows, which are `width` entries long.
 struct _JaxFlatRows
     total::String
     prefix::Int
-    _JaxFlatRows(total, prefix) =
-        new(_field(String, total), _field(Int, prefix))
+    positions::String
+    width::String
+    _JaxFlatRows(total, prefix, positions = "", width = "") =
+        new(_field(String, total), _field(Int, prefix), _field(String, positions), _field(String, width))
 end
 # The length of a `vcat` by its parts: how many numbers it joins, the stored
 # lengths of its unpadded vectors, and the lengths of its padded rows.
@@ -9963,6 +9966,16 @@ function _jax_reduce_vcat(ctx::_JaxContext, x::_PyVal; nonempty::Bool = true)
         return _jax_index_values(ctx, _PyVal("jnp.ravel(" * padded.code * ")", Vector{E}),
                                   [_PyVal("jnp.ravel(" * mask * ")", Vector{Bool})])
     end
+    if !isempty(flat.positions) && get(ctx.scope.flat_positions, x.extent, nothing) === flat
+        # The rows have the lengths of a prepared input, whose entries it has located.
+        located = _jax_helper!(ctx, "_rk_located_entries", """
+def _rk_located_entries(rows, positions, width):
+    if rows.shape[1] != width:
+        positions = positions // width * rows.shape[1] + positions % width
+    return rows.ravel()[positions]
+""")
+        return _PyVal(located * "(" * padded.code * ", " * flat.positions * ", " * flat.width * ")", Vector{E})
+    end
     total = flat.total
     if flat.prefix != 0
         total *= " + " * string(flat.prefix) * " * " * padded.code * ".shape[0]"
@@ -16308,7 +16321,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
                 flat = keyed ? _jax_param_name(scope.used, flat_key; stable = false) :
                     (push!(scope.used, flat_key); flat_key)
                 push!(params, flat); push!(inputs, flat_key => Vector{Int}); push!(input_locals, flat)
-                scope.flat_positions[extent] = _JaxFlatRows(flat * ".shape[0]", 0)
+                scope.flat_positions[extent] = _JaxFlatRows(flat * ".shape[0]", 0, flat, param * ".shape[1]")
                 if keyed && mod.layout === :padded && T <: AbstractVector{<:AbstractVector{<:Number}}
                     mod.helper_names[(:ragged_port, scope, param)] = key
                     _jax_shadow_input!(ctx, scope, param, key, 2)
