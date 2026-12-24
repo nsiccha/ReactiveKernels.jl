@@ -2445,7 +2445,10 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
         _jax_call(ctx, _runtime_check, [_PyVal("jnp.all(" * valid * ")", Bool),
             _PyVal(repr("BoundsError: row index exceeds the number of rows in the group"), BoundsError)])
     elseif !_jax_group_rows(x)
-        _jax_array_bounds!(ctx, x, parts, values, nothing; rows = true)
+        # `_jax_empty_ragged_row` reports a read of one row where there are none.
+        one = length(values) == 1 && kept == 0 && !target && only(values) !== nothing
+        access = one ? _jax_empty_axis_reports(_jax_empty_row_access(ctx, x)) : nothing
+        _jax_array_bounds!(ctx, x, parts, values, access; rows = true)
     end
     if kept == 1 && length(values) == 1 && only(values) !== nothing && !isempty(only(values).extent)
         layout = x.origin isa _JaxMatrixCells ? x.origin : nothing
