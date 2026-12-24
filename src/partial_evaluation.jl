@@ -1965,11 +1965,48 @@ function _decline(analysis, id::Int, guarded::Set{Any}, refused::Set{Any})
         guarded : refused
 end
 
+# The inner recipes of a cell's plate that read a live captured argument, added
+# to those the pass leaves alone. The cell reads such a capture at its own rows
+# only where the recipe's authored source shows the read (`log_k[i]`), which the
+# remainder of a split expression no longer does.
+function _cell_capture_exclusions(g, recipe, known, inner::Plan, atomic_inputs, excluded)
+    live = Set{ValueId}()
+    for index in atomic_inputs
+        haskey(known, canon_id(g, recipe.inputs[index].id)) ||
+            push!(live, canon_id(inner.graph, inner.have[index].id))
+    end
+    isempty(live) && return excluded
+    excluded = copy(excluded)
+    for r in inner.recipes
+        _any_of(in(live), _operand_ids(inner.graph, r.inputs)) && push!(excluded, r.id)
+    end
+    excluded
+end
+
+# One cell of a plate (`plate_cell`), or a partition's sum of its cells
+# (`plate_partition`), with the plate's data-only cell values computed at every
+# position once per binding, as `_partial_plate_recipe` computes a whole
+# plate's. The cell reads its own position's.
+function _partial_cell_recipe(g, recipe, known, rewrites, one_object::Set{ValueId}, context)
+    cell = recipe.op::_AuthoredPlateCellOp
+    inputs = Tuple(recipe.inputs[k] for k in 2:length(recipe.inputs))
+    plate = Recipe(recipe.id, inputs, recipe.outputs, cell.plate, recipe.cost, nothing,
+                   recipe.effectful, recipe.source)
+    specialized = _partial_plate_recipe(g, plate, known, cell.plate, rewrites, one_object,
+                                        context; one_cell = true)
+    specialized === nothing && return nothing
+    r = specialized.recipe::Recipe
+    op = _AuthoredPlateCellOp(r.op, cell.locality, cell.rows, cell.partitioned, cell.plan,
+                              cell.plan_constant)
+    (; specialized..., recipe = Recipe(r.id, (first(recipe.inputs), r.inputs...), r.outputs,
+                                       op, r.cost, nothing, r.effectful, r.source))
+end
+
 # Generated inner-kernel types are data to this structural pass. Specializing
 # on them recompiles the entire partial evaluator once per authored plate.
 Base.@nospecializeinfer function _partial_plate_recipe(
         g, recipe, known, @nospecialize(op::_AuthoredPlateOp), rewrites,
-        one_object::Set{ValueId}, context = nothing)
+        one_object::Set{ValueId}, context = nothing; one_cell::Bool = false)
     atomic_inputs = typeof(op).parameters[2]
     inner = _plate_cell_kernel(op).plan::Plan
     length(inner.have) == length(recipe.inputs) || return nothing
@@ -1977,6 +2014,8 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     _plate_cell_ops_length(op) == length(inner.recipes) || return nothing
     original_excluded = _plate_exclusions(rewrites, recipe.id, inner)
     original_excluded === nothing && return nothing
+    one_cell && (original_excluded = _cell_capture_exclusions(g, recipe, known, inner,
+                                                              atomic_inputs, original_excluded))
 
     bound = Set{ValueId}()
     arguments = Dict{ValueId,Any}()
@@ -2016,7 +2055,9 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     bound_axes = _partial_bound_axes(bound_arguments)
     empty_domain = _any_of(isempty, bound_axes)
     # By position: `_all_of` over the operands is compiled per operand tuple.
-    fixed_domain = true
+    # One cell of the plate (`_partial_cell_recipe`) visits one position, so an
+    # exception at another one keeps the original cell.
+    fixed_domain = !one_cell
     operands = recipe.inputs::Tuple
     for index in 1:length(operands)
         input = operands[index]
@@ -2047,6 +2088,8 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     analysis = _plate_analysis(rewrites, analysis_key, recipe, op, original_excluded,
                                bound, bound_types)
     analysis === nothing && return nothing
+    # The whole plate's value is not one cell's.
+    one_cell && analysis.whole && return nothing
     refused = copy(analysis.refused)
     arguments = copy(original_arguments)
     inner = analysis.inner
@@ -2989,7 +3032,7 @@ end
 # plan up to its `_BoundConstant` values), and `nothing` otherwise.
 function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId},
                                context = nothing)
-    any(r -> r.op isa Union{_AuthoredPlateOp,_LSPendingStatistics,_LSRegion} ||
+    any(r -> r.op isa Union{_AuthoredPlateOp,_AuthoredPlateCellOp,_LSPendingStatistics,_LSRegion} ||
             _grouped_sum_choice(r), p.recipes) || return p, ()
     # A shallow structural copy preserves public Value identities and recipe
     # operations. Only its value registry is extended; no shared graph changes.
@@ -3057,6 +3100,20 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
                 marker, marker_signature = r, length(signature)
                 changed = true
                 continue
+            end
+            if r.op isa _AuthoredPlateCellOp
+                specialized = _partial_cell_recipe(copied, r, known, keyed ? rewrites : nothing,
+                                                   one_object, context)
+                if specialized !== nothing
+                    changed = true
+                    push!(signature, specialized.key)
+                    for (value, data) in _zip(specialized.cache_values, specialized.cache_data)
+                        push!(recipes, Recipe(fresh(), (), (value,), _BoundConstant(data),
+                                              0.0, nothing, false))
+                        known[canon_id(copied, value.id)] = data
+                    end
+                    r = specialized.recipe
+                end
             end
             push!(recipes, r)
             marker === nothing && continue
@@ -3947,7 +4004,8 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     boundary = _partial_boundary(p, bound_values)
     prefix = isempty(boundary.constants) ? nothing :
              _prepare_plan(_partial_prefix_plan(p, boundary))
-    plates = any(r -> r.op isa _AuthoredPlateOp || _grouped_sum_choice(r), boundary.residual)
+    plates = any(r -> r.op isa Union{_AuthoredPlateOp,_AuthoredPlateCellOp} ||
+                      _grouped_sum_choice(r), boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
                 _partial_cell_slots(p.graph, boundary),
                 Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
