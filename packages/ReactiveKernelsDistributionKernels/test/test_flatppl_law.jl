@@ -138,12 +138,12 @@ end
 
 emit(k, d; kw...) = RK.flatppl_source(k, d; want=:y, kw...)
 native(k, d) = RK.prepare(k; want=:y)(values(d)...)
-# These texts use only operations that Julia spells the same way. Julia's
-# ifelse evaluates both values too, and its log rejects a negative number.
+# Julia spells the operations of these texts the same way, except those defined
+# here. Its ifelse evaluates both values too, and its log rejects a negative number.
 function target(src, d)
     m = Module()
     Core.eval(m, :(bound = $((; (Symbol(c) => v for (c, v) in src.constants)...))))
-    Core.eval(m, :(const inf = Inf; divide(a, b) = a / b; const loggamma = $(D.SpecialFunctions.loggamma)))
+    Core.eval(m, :(const inf = Inf; const lany = any; divide(a, b) = a / b; const loggamma = $(D.SpecialFunctions.loggamma)))
     Core.eval(m, Meta.parseall(src.text))
     Base.invokelatest(getfield(m, :kernel), (d[i] for i in src.inputs)...)
 end
