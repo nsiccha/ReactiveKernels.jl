@@ -2,9 +2,12 @@
 
 ## 0.1.48
 
-- **Fixed:** the slope of the negative binomial in `log_r` was 0 at one number,
-  `log_r = 703.2177540083662`, the largest for which the law computes the shape
-  itself. The values there and the slopes beside it were right.
+- **Fixed:** the slope of three laws was wrong at single numbers, where a law holds
+  a parameter at a limit of `Float64`: the negative binomial's in `log_r` was 0 at
+  `log_r = 703.2177540083662` and where its penalty reaches the largest `Float64`,
+  Weibull's in `log_k` was 1 at `log_k = 709.782712893384`, and a location-scale
+  law's in `log_scale` missed a term at `log_scale = -1419.565425786768`. The values
+  there and the slopes beside these numbers were right.
 
 ## 0.1.47
 

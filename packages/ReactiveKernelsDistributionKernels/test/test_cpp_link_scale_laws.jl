@@ -3,7 +3,7 @@ module CppLinkScaleLawTests
 using Test, Libdl, ReactiveKernels
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    bernoulli, beta, beta_binomial, binomial, gamma, gumbel, negative_binomial
+    bernoulli, beta, beta_binomial, binomial, gamma, gumbel, negative_binomial, weibull
 import SpecialFunctions
 
 # Densities that select a formula by a limit of `Float64` (the smallest
@@ -30,6 +30,9 @@ end
 end
 @kernel negative_binomial_log_shape(y::Int64, p::Float64, t::Float64) = begin
     result = negative_binomial(; log_r = t, p).logpdf(y)
+end
+@kernel weibull_log_shape(x::Float64, t::Float64) = begin
+    result = weibull(; log_k = t, theta = 1.0).logpdf(x)
 end
 # One predictor per row, as a regression has.
 @kernel cloglog_rows(y::Vector{Int64}, eta::Vector{Float64}, t::Float64) = begin
@@ -67,6 +70,8 @@ const LAWS = (
     (:negative_binomial_log_shape, negative_binomial_log_shape,
         [(y, p, t) for y in (0, 3, 70) for (p, t) in ((0.3, 0.5), (0.9, 3.0), (0.4, -720.0),
             ((prevfloat(1.0), t) for t in (30.0, around(LARGE_SHAPE)...))...)]),
+    (:weibull_log_shape, weibull_log_shape,
+        [(0.7, 0.3); (2.5, -1.0); [(prevfloat(1.0), t) for t in (3.0, around(LOG_MAX)...)]]),
 )
 
 # The BetaBinomial mass of a count that is certain in the limit is a sum of log
@@ -162,6 +167,10 @@ end
 function reference(::Val{:negative_binomial_log_shape}, y, p, t)
     r = exp(big(t))
     r * (increment(r, y) + log(big(p)))
+end
+function reference(::Val{:weibull_log_shape}, x, t)
+    u = exp(big(t)) * log(big(x))
+    1 + u * (1 - exp(u))
 end
 # Gamma's slope is the difference `shape - rate * x`, which can cancel.
 slope_rounding(name) = name === :gamma_log_rate ? 1e-15 : 1e-300
