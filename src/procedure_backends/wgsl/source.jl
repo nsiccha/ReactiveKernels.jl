@@ -429,8 +429,8 @@ function plan({ device, kept }, { items, inputs = {}, sizes = {}, storage = {}, 
   const room = Math.floor(Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize) / 4);
   const most = (names) => Math.min(items, ...names.filter((name) => own[name]).map((name) => Math.floor((room / halves(name) - (shared[name] ?? 0)) / own[name])));
   const held = most(REGIONS.slice(0, 2)), atOnce = most(REGIONS.slice(2));
-  const full = Object.keys(shared).find((name) => shared[name] > room);
-  if (full) throw new Error(`what all items share, with the lists of vectors of all items, needs ${shared[full]} entries in one buffer, and a buffer of this device holds ${room}: request a device with a larger maxStorageBufferBindingSize and maxBufferSize, or run fewer items at a time`);
+  const full = Object.keys(shared).find((name) => shared[name] * halves(name) > room);
+  if (full) throw new Error(`what all items share, with the lists of vectors of all items, needs ${shared[full] * halves(full)} entries in one buffer, and a buffer of this device holds ${room}: request a device with a larger maxStorageBufferBindingSize and maxBufferSize, or run fewer items at a time`);
   if (items > 0 && Math.min(held, atOnce) < 1)
     throw new Error("one item needs more than a buffer of this device holds: request a device with a larger maxStorageBufferBindingSize and maxBufferSize");
   for (const name of [...results ?? [], ...leave])

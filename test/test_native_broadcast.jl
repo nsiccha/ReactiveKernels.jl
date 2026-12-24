@@ -112,6 +112,8 @@ Base.Broadcast.broadcasted(::SpecializedBroadcast, x, rest...) =
     for (spec, expected) in ((stored_alone, x), (stored_read, x), (stored_sum, sum(2 .* x)),
                              (stored_updated, (x .+ sin.(x)) .* 3), (defined_function, (x[1] + 1) + (x[2] + 1)))
         @test prepare(spec)(x) == expected
+        # `test_nonallocating_authored_forms.jl` runs this file with MutatingFunctions.
+        Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt) === nothing && continue
         reused = prepare_nonallocating(spec)
         @test reused(x) == expected
         # A second call writes the same buffers again.

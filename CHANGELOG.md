@@ -100,7 +100,8 @@ are recorded in the git history only.
   with the steps that make it, so that these are not listed when they are no obstacle.
 - In the device form, a plate gives back what a cell takes of an item's storage before
   the next cell. An item needs the storage of the largest cell and not of all cells: for
-  a plate of 50 cells with vectors of 50 numbers, 150 numbers instead of 2,600.
+  a plate of 50 cells with vectors of 50 numbers, 150 numbers instead of 2,600. Where
+  the code does not show what later cells read, the plate gives nothing back.
 - Fixed: every item of a WebGPU shader failed when a loop kept an array from pass to
   pass, as `x = f(x)` does in a `Repeat`.
 - Fixed: `cumsum`, `cumprod` and `accumulate` with `dims` below 1 fail in the device form,
