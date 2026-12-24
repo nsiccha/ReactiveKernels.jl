@@ -1112,7 +1112,18 @@ end
         @test rk_wgsl_evaluate(source, (; x), length(x))["y"] ≈ prepare(wgsl_named).(x)
     end
 end
+wgsl_hides(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[1][1])
+@kernel wgsl_needs_arrays(x::Vector{Float64}) = begin
+    r = 2 .* x
+    asked = r isa Vector{Float64}
+    kept = Vector{Float64}[r][1][1]
+    hidden = wgsl_hides(r)
+end
 @testset "wgsl_source: what it refuses" begin
+    # Neither gives the shader an answer that Julia would not give.
+    @test_throws "isa Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :asked)
+    @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :kept)
+    @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :hidden)
     @test_throws "a new array of `Float64` that Julia allocates" wgsl_source(wgsl_allocates, 1.0)
     @test_throws "chosen from several of different types by a number" wgsl_source(wgsl_chosen, 1.0, 1)
     @test_throws "a number of the type `Int8`" wgsl_source(wgsl_small, 1)

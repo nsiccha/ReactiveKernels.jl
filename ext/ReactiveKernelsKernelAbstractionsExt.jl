@@ -36,7 +36,10 @@ function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::Ab
     # Work the caller queued on the same arrays has to end first: another
     # library may own them and know nothing of this queue.
     synchronize(backend)
-    over_slots!(backend)(numbers, _runner(backend), m.f, m.callees, m.buffers, m.shadows, results, inputs, m.slots, m.taken; ndrange = m.slots)
+    run = _runner(backend)
+    # Without a `catch` there is no second run, with Julia's own arrays.
+    callees = run === run_slot! ? m.callees : ProceduresDevice._or_on_julias(m)
+    over_slots!(backend)(numbers, run, m.f, callees, m.buffers, m.shadows, results, inputs, m.slots, m.taken; ndrange = m.slots)
     synchronize(backend)
     numbers
 end

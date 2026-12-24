@@ -367,7 +367,7 @@ derivatives taken inside, the storage of those. [`launch!`](@ref) runs it.
 `kept` has the values that stay in that storage from one launch to the next, by
 name, each to be passed to `launch!` where an array of all slots could stand.
 """
-struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N}
+struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N,L}
     f::F
     callees::C
     buffers::B
@@ -376,6 +376,8 @@ struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N}
     kept::K
     # The entries of each buffer that one slot keeps, before all others.
     taken::NTuple{N,Int}
+    # What gives the callees Julia's own arrays, or `nothing` where there are none (`OrOnJulias`).
+    later::L
 end
 
 # The element types that ordinary code over a procedure's values makes arrays of.
@@ -454,9 +456,9 @@ function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple 
     end
     places, taken = _places(p, types, keep)
     vectors() = map((T, n) -> to(zeros(T, (entries[T] + n) * slots)), types, taken)
-    buffers = vectors()
-    DeviceMethod(compiled(device_function(p)), map(c -> moved(to, c), device_callees(p; externals)), buffers,
-        derivatives ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken)
+    buffers, called = vectors(), map(c -> moved(to, c), device_callees(p; externals))
+    DeviceMethod(compiled(device_function(p)), called, buffers,
+        derivatives ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken, _on_processor(to) ? OnJuliasLater(p, externals) : nothing)
 end
 # Every array a callee holds, moved to the device.
 moved(to, x) = x
@@ -479,14 +481,14 @@ Inputs for which the method fails give no measure: the failure is thrown.
 [`prepare_device`](@ref); what they take is not counted.
 """
 storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple()) =
-    storage_used(p, compiled(device_function(p)), device_callees(p; externals), inputs, _kept_names(p, keep))
+    storage_used(p, compiled(device_function(p)), OrOnJulias(device_callees(p; externals), p, externals), inputs, _kept_names(p, keep))
 _kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))
 function _kept_names(p::Procedure, keep)
     foreach(n -> n in p.inputs || n in p.outputs || throw(ProcedureError(
         "procedure `", p.name, "` has no input and no result `", n, "` to keep")), keep)
     Tuple(keep)
 end
-function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple, keep::Tuple = ())
+function storage_used(p::Procedure, f, called, inputs::Tuple, keep::Tuple = ())
     types = storage_types(p)
     seen = Dict{Symbol,Any}(zip(p.inputs, inputs))
     # The size of a value that is only a result shows in a run that keeps nothing.
@@ -500,18 +502,20 @@ function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple, keep::Tuple
 end
 # One slot's run with as much storage as it asks for, and the entries it took beside
 # the `taken` ones, which `fill_kept!` sets.
-function _run_measured(p::Procedure, f, called::Tuple, types::Tuple, taken::Tuple, fill_kept!, results::Tuple, inputs::Tuple)
-    entries = 1024
+function _run_measured(p::Procedure, f, called, types::Tuple, taken::Tuple, fill_kept!, results::Tuple, inputs::Tuple)
+    entries, n, called = 1024, length(types) + 1, _undecided(called)
+    numbers = zeros(Int, _own_numbers(n))
     while true
-        n = length(types) + 1
-        numbers = zeros(Int, _own_numbers(n))
         buffers() = map((T, k) -> zeros(T, k + entries), types, taken)
         filled = buffers()
         fill_kept!(filled)
         number = GC.@preserve numbers begin
             arena = Arena(filled, OwnCounters{true}(pointer(numbers), n), 1, 1, buffers())
-            _run_caught!(f, called, arena, results, inputs, taken)
+            try _run_caught!(f, called, arena, results, inputs, taken) catch e; e isa KeptChanged ? nothing : rethrow() end
         end
+        # Once more with what the slot keeps as it was. The first launch needs room for this
+        # run too, so its counts stay.
+        number === nothing && continue
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE
             number == 0 || _throw_failure(error_sites(p), p.name, number)
@@ -519,6 +523,7 @@ function _run_measured(p::Procedure, f, called::Tuple, types::Tuple, taken::Tupl
         end
         entries > 2^30 && throw(ProcedureError("procedure `", p.name, "` finds no storage for these inputs"))
         entries *= 4
+        fill!(numbers, 0)
     end
 end
 # One item's own array as an input, an output nobody reads, and one to look at.
@@ -565,7 +570,7 @@ comes first for a [`DeviceCut`](@ref).
 function launch!(m::DeviceMethod, numbers::Array{Int}, results::Tuple, inputs::Tuple)
     check_slots(m.slots, numbers, results, inputs)
     for slot in 1:m.slots
-        numbers[slot], _ = _run_slot_caught!(m.f, m.callees, m.buffers, m.shadows, slot, m.slots, results, inputs, m.taken)
+        numbers[slot], _ = _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, slot, m.slots, results, inputs, m.taken)
     end
     numbers
 end
@@ -587,6 +592,7 @@ include("gradient.jl")
 include("bound.jl")
 include("needs.jl")
 include("cut.jl")
+include("julias.jl")
 include("single.jl")
 
 end

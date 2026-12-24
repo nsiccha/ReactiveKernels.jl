@@ -763,5 +763,162 @@ struct PlainBuffer <: AbstractVector{Float64} end
     @test alone([[5.0, 6.0], [7.0]]) == 18 && example == [[1.0, 2.0], [3.0]]
     @test D.FlatLists(Vector{Float64}[]).entries == Float64[] && SlotLists([Vector{Int}[], [[1], [2, 3]]])[2] == [[1], [2, 3]]
 end
+struct DeviceHolder
+    held::Vector{Float64}
+end
+const DeviceEntries = Vector{Float64}
+# Each puts an array into something for a `Vector`, changes it, and reads it there.
+device_holds(r) = (h = DeviceHolder(r); r[1] = 7.0; h.held[1])
+device_lists(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[1][1])
+device_pushes(r) = (l = Vector{Float64}[]; push!(l, r); r[1] = 7.0; l[1][1])
+device_declares(r) = (y::Vector{Float64} = r; r[1] = 7.0; y[1])
+device_returns(r)::Vector{Float64} = r
+device_keeps_returned(r) = (y = device_returns(r); r[1] = 7.0; y[1])
+device_keeps_shaped(r) = (l = Vector{Matrix{Float64}}(undef, 1); l[1] = reshape(r, 2, 2); r[1] = 7.0; l[1][1])
+struct DeviceRows
+    rows::Vector{Vector{Float64}}
+end
+device_keeps_rows(l) = (h = DeviceRows(l); l[1][1] = 7.0; h.rows[1][1])
+struct DevicePairs
+    pairs::Vector{Tuple{Float64,Int}}
+end
+device_keeps_pairs(l) = (h = DevicePairs(l); l[1] = (7.0, 7); h.pairs[1][1])
+# Two methods that compute the same, as is usual for speed, and one for numbers.
+device_total(v::Vector{Float64}) = (s = 0.0; for e in v; s += e; end; s)
+device_total(v::AbstractVector) = sum(v)
+device_total(v::Real) = v
+device_matrixy(v) = v isa AbstractVecOrMat ? sum(v) : v
+device_twice(v::Float64) = 2v
+device_twice(v::Vector{Float64}) = 2 .* v
+@kernel needs_arrays(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    r = 2 .* x
+    stored::Float64 = let l = Vector{Vector{Float64}}(undef, 1), r = 2 .* x
+        l[1] = r
+        r[1] = 0.0
+        l[1][1]
+    end
+    typed::Float64 = let r = 2 .* x, l = Vector{Float64}[r]
+        r[1] = 0.0
+        l[1][1]
+    end
+    named::Float64 = let r = 2 .* x, l = DeviceEntries[r]
+        r[1] = 0.0
+        l[1][1]
+    end
+    keyed::Float64 = let r = 2 .* x, d = Dict{Int,Vector{Float64}}()
+        d[1] = r
+        r[1] = 0.0
+        d[1][1]
+    end
+    field::Float64 = let r = 2 .* x, h = DeviceHolder(r)
+        r[1] = 0.0
+        h.held[1]
+    end
+    declared::Float64 = let r = 2 .* x
+        y::Vector{Float64} = r
+        r[1] = 0.0
+        y[1]
+    end
+    converted::Float64 = let r = 2 .* x, y = convert(Vector{Float64}, r)
+        r[1] = 0.0
+        y[1]
+    end
+    asked = r isa Vector{Float64}
+    asked_bits = (x .> 0.2) isa BitVector
+    compared = typeof(r) == typeof(x)
+    in_cells = plate(x) do v
+        let w = v .* x, l = Vector{Float64}[w]
+            w[1] = 9.0
+            l[1][1]
+        end
+    end
+    list = let r = 2 .* x
+        l = Vector{Float64}[r, x]
+        r[1] = 0.0
+        l
+    end
+end
+@kernel calls_for_arrays(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    in_field::Float64 = let r = 2 .* x
+        device_holds(r)
+    end
+    in_list::Float64 = let r = 2 .* x
+        device_lists(r)
+    end
+    pushed::Float64 = let r = 2 .* x
+        device_pushes(r)
+    end
+    declares::Float64 = let r = 2 .* x
+        device_declares(r)
+    end
+    returned::Float64 = let r = 2 .* x
+        device_keeps_returned(r)
+    end
+    kept_shaped::Float64 = let r = 2 .* x
+        device_keeps_shaped(r)
+    end
+    kept_rows::Float64 = let l = [v .* x for v in x]
+        device_keeps_rows(l)
+    end
+    kept_pairs::Float64 = let l = [(v, 1) for v in x]
+        device_keeps_pairs(l)
+    end
+    # Results without a place in the storage.
+    matrices = Matrix{Float64}[v .* reshape(x, 2, 2) for v in x]
+    grid = [v .* x for v in x, w in x]
+end
+@kernel needs_none(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    asked = (x isa AbstractVector) + (x[1] isa Float64) + (typeof(x[1]) == Float64)
+    total = sum([sum(2 .* w) for w in rows])
+    two_methods = device_total(2 .* x) + sum(device_total, x)
+    matrixy = device_matrixy(2 .* x)
+    cells = sum(plate(x) do v
+        v > 0.15 && v < 9 ? (v > 0.25 ? device_twice(v) : device_total(v)) : 0.0
+    end)
+end
+@testset "what needs Julia's own arrays" begin
+    x, rows = [0.3, 0.1, 0.2, 0.4], [[1.0, 2.0], [3.0, 4.0, 5.0]]
+    for k in (needs_arrays, calls_for_arrays, needs_none), want in k.want_names
+        alone = prepare_nonallocating(plated_method(k, (want,), (x, rows)))
+        # The second call keeps to what the first has found out.
+        @test alone(x, rows) == prepare(k; want)(x, rows)
+        @test alone(x, rows) == prepare(k; want)(x, rows)
+        k === needs_none && @test (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows))) == 0
+    end
+    # A method says that it allocates for this, and why; one that needs none does not.
+    shown(k, want) = (alone = prepare_nonallocating(plated_method(k, (want,), (x, rows))); alone(x, rows); string(alone))
+    @test occursin("something for a `Vector{Float64}`", shown(calls_for_arrays, :in_list))
+    @test occursin("`r isa Vector{Float64}`", shown(needs_arrays, :asked))
+    @test shown(needs_none, :total) == "SingleMethod(plated)"
+    # So does a method for many items on a processor.
+    p = plated_method(calls_for_arrays, (:in_field,), (x, rows))
+    storage = storage_needed(p, x, rows)
+    numbers, out = zeros(Int, 2), zeros(2)
+    launch!(prepare_device(p, 2; storage), numbers, (out,), ([x 2x], Shared(rows)))
+    @test numbers == [0, 0] && out == [7.0, 7.0]
+    # An array that the slots keep and that the first run has changed where it is.
+    holds = FunctionCallee(:holds, t -> (l = Matrix{Float64}[t .+ 0]; l[1][1]))
+    q = update_in_place(Procedure(:kept; inputs = [:t => M, :k => Int], outputs = (:t, :a), types = (; a = Float64, c = V),
+        body = [Call(:c, FunctionCallee(:next, (t, k) -> t[:, k] .+ 1), (:t, :k)), ReplaceSlice(:t, :t, :k, :c; dimension = 2), Call(:a, holds, :t)]))
+    keep = (; t = zeros(2, 2))
+    m = prepare_device(q, 2; storage = storage_needed(q, zeros(2, 2), 1; keep), keep)
+    launch() = (numbers = fill(-1, 2); a = zeros(2); launch!(m, numbers, (m.kept.t, a), (m.kept.t, 1)); (numbers, a))
+    keep!(m, :t, zeros(2, 2, 2))
+    @test_throws "Set those again" launch()
+    keep!(m, :t, zeros(2, 2, 2))
+    @test launch() == ([0, 0], [1.0, 1.0]) && kept(m, :t)[:, :, 2] == [1.0 0.0; 1.0 0.0]
+    @test launch() == ([0, 0], [2.0, 2.0]) && kept(m, :t)[:, :, 2] == [2.0 0.0; 2.0 0.0]
+    # Storage for the run that finds the need as well, where a kept result is measured first.
+    q = Procedure(:kept; inputs = [:x => V], outputs = (:r, :a), types = (; a = Float64, r = V),
+        body = [Call(:r, FunctionCallee(:many, v -> sum([v .* k for k in 1:9])), :x), Call(:a, FunctionCallee(:holds, r -> DeviceHolder(r).held[1]), :r)])
+    keep = (; r = zeros(4))
+    m = prepare_device(q, 2; storage = storage_needed(q, x; keep = (:r,)), keep)
+    numbers, a = fill(-1, 2), zeros(2)
+    launch!(m, numbers, (m.kept.r, a), ([x 2x],))
+    @test numbers == [0, 0] && a ≈ [13.5, 27.0] && kept(m, :r) ≈ [45x 90x]
+    # A graphics card has no such arrays.
+    p = plated_method(needs_arrays, (:asked,), (x, rows))
+    @test_throws "`r isa Vector{Float64}`" prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))
+end
 
 end

@@ -106,6 +106,15 @@ are recorded in the git history only.
 - `wgsl_refusals(kernel, inputs...)` lists every step of a kernel that
   `wgsl_source` refuses, with its code, the line where known, and the reason.
   `wgsl_source` itself stops at the first.
+- Fixed a wrong result without a message: `prepare_nonallocating(procedure)` copied an
+  array of a kernel that went into a container for Julia's arrays, such as a
+  `Vector{Vector{Float64}}`, a `Dict{Int,Vector{Float64}}` or a field declared as a
+  `Vector`, also in a function that the kernel calls. A later write to the array did not
+  show there. And `x isa Vector{Float64}` in a kernel's code was false for such an array.
+  Julia now runs such a kernel with its own arrays, which it allocates, also where the
+  number was right before. The method says so, and why, when it is shown after its first
+  call. A shader refuses such a kernel with a message. A list written as `[a, b]` or as a
+  comprehension was right and stays as it is.
 - `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
   `prepare_nonallocating` runs them without allocation.
 - A plate over three or more arrays prints as a shader, and so does a comprehension

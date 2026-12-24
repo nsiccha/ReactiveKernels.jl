@@ -318,9 +318,9 @@ function _device_binding(k::PreparedKernel)
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _DeviceKernel(k)
+    _in_arena_or_julia(k, () -> _DeviceKernel(k))
 end
-_device_binding(c::KernelCallee) = _DeviceKernel(_device_prepared(c))
+_device_binding(c::KernelCallee) = _in_arena_or_julia(c.prepared, () -> _DeviceKernel(_device_prepared(c)))
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 # A kernel whose joined lists are copied, for a step that writes to its results.
@@ -347,8 +347,20 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    ProceduresDevice.DeviceGradient(_device_binding(given), ())
+    ProceduresDevice.DeviceGradient(_Density(_device_binding(given), given), ())
 end
+# A kernel as the density of a gradient, prepared once for all methods that call it, and as
+# it was given, for a method that needs Julia's own arrays.
+struct _Density{D,K}
+    in_arena::D
+    given::K
+end
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, d::_Density, arguments::Vararg{Any,N}) where {N} =
+    ProceduresDevice.called(arena, d.in_arena, arguments...)
+_device_binding(d::_Density) = d.in_arena
+_device_binding(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_device_binding(c.density), c.data)
+ProceduresDevice.on_julias(d::_Density) = ProceduresDevice.on_julias(d.given)
+ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(ProceduresDevice.on_julias(c.density), c.data)
 
 """
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))

@@ -138,8 +138,11 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     code, u, ports, held = _one_item(p, inputs, shared, externals; pairs)
     simplify!(code)
     # Such a shader would only give failures.
-    any(b -> any(_stores_result, b.code), code.blocks) || _refuse("`", p.name, "` never gets to its results: as Julia's compiler sees it, a step ",
-        "throws for all arguments of these types, for example a call that has no method for them")
+    if !any(b -> any(_stores_result, b.code), code.blocks)
+        _refuse_hidden(code.code, pairs ? PAIR_METHODS : METHODS)
+        _refuse("`", p.name, "` never gets to its results: as Julia's compiler sees it, a step ",
+            "throws for all arguments of these types, for example a call that has no method for them")
+    end
     entries = Dict{Type,Int}(storage)
     stores = [string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries[T], " }") for (T, class) in held]
     WGSLSource(_shader(p, item_text(code), u, ports, length(held) + 1, group),
@@ -186,15 +189,25 @@ function _storage_values(p, u)
     end
     buffers, held
 end
+# What needs Julia's own arrays, as the reading of a kernel or the types of a call show.
+_or_refuse(print) = try print() catch e; e isa ProceduresDevice.NeedsJulias ? _refuse_julias(e.why) : rethrow() end
+_refuse_julias(why::String) = _refuse("one of Julia's own arrays, which this code needs: ", why, ". An array in an item's storage is an `AbstractVector` and no `Vector`")
+_refuse_julias(c) = nothing
+_refuse_julias(c::Procedures.MappedFunction) = _refuse_julias(c.f)
+_refuse_julias(c::ProceduresDevice.DeviceGradient) = _refuse_julias(c.density)
+_refuse_julias(c::ProceduresDevice.OnJulias) = _refuse_julias(c.why)
 # The code of one item. Each of `buffers`, `given` and `made` is a type and a value.
 function _item_code(p, u, buffers, given, made, externals; pairs = false)
     together(parts) = (P = Tuple{first.(parts)...}; (P, Parts(P, Any[last.(parts)...])))
     callees = ProceduresDevice.device_callees(p; externals)
+    foreach(_refuse_julias, callees)
     f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
     arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),
         (Int, Symbol("u.items")), together(made), together(given)]
-    code = item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before;
-        methods = pairs ? PAIR_METHODS : METHODS)
+    code = _or_refuse() do
+        item_blocks(item, Any[first(a) for a in arguments], Any[last(a) for a in arguments], merge(u.types, Dict(:slot => :i32)), u.before;
+            methods = pairs ? PAIR_METHODS : METHODS)
+    end
     pairs && _in_pairs!(code, u)
     code
 end

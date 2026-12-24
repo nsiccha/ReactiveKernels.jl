@@ -159,7 +159,7 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     last_part = collect(1:n)
     for b in 1:n
         block, range = item.blocks[b], cfg.blocks[b].stmts
-        failing[b] && (block.last = Finish(THREW); continue)
+        failing[b] && (_refuse_needed(view(code.code, range)); block.last = Finish(THREW); continue)
         ended = false
         for i in first(range):last(range)
             st, item.here = code.code[i], i
@@ -228,8 +228,8 @@ function _wide_values(code, type_of_value)
     end
     wide
 end
-_invoked(@nospecialize(st)) = Meta.isexpr(st, :invoke) ?
-    (info = st.args[1]; (info isa Core.MethodInstance ? info : info.def).specTypes.parameters[1]) : nothing
+_instance(st) = (info = st.args[1]; info isa Core.MethodInstance ? info : info.def)
+_invoked(@nospecialize(st)) = Meta.isexpr(st, :invoke) ? _instance(st).specTypes.parameters[1] : nothing
 _either(a, b) = a === true || b === true ? true : a === false ? b : b === false ? a : Any[_either(x, y) for (x, y) in zip(a, b)]
 _wide_field(wide, k) = wide isa Vector ? wide[k] : false
 _wide_parts(parts) = any(p -> p !== false, parts) ? parts : false
@@ -257,6 +257,38 @@ function _wide_statement(@nospecialize(st), of, type_of_value)
         end
     end
     false
+end
+# An item that needs Julia's own arrays on some way could only fail there. The message says why.
+function _refuse_needed(statements)
+    for st in statements
+        f = _invoked(st)
+        if f === typeof(ProceduresDevice._needs_julias)
+            why = st.args[3]
+            why isa GlobalRef && (why = getglobal(why.mod, why.name))
+            why isa QuoteNode && (why = why.value)
+        elseif f === typeof(convert)
+            # Julia keeps a call that always throws as it is.
+            _, A, X = _instance(st).specTypes.parameters
+            why = A.parameters[1]
+            X <: ProceduresDevice._AsArray && (Array{eltype(X),ndims(X)} <: why || why <: BitArray) || continue
+        else
+            continue
+        end
+        _or_refuse(() -> ProceduresDevice._needs_julias(why isa Union{String,Type} ? why : "a step of it"))
+    end
+end
+# The same where Julia has left the call of a function that always throws, such as `l[1] = x`.
+function _refuse_hidden(code::Core.CodeInfo, methods, depth = 3)
+    _refuse_needed(code.code)
+    depth == 0 && return
+    for st in code.code
+        _invoked(st) === nothing && continue
+        called = _instance(st).specTypes
+        any(T -> T isa Type && T <: ProceduresDevice._AsArray, called.parameters) || continue
+        for (inner, T) in Base.code_typed_by_type(called; optimize = true, interp = GPUInference(methods))
+            T === Union{} && inner isa Core.CodeInfo && _refuse_hidden(inner, methods, depth - 1)
+        end
+    end
 end
 # The two words of a number, which may be one of 32 bits with its sign.
 _words_of(@nospecialize(T), x::Wide) = (x.high, x.low)

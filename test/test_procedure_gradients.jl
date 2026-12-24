@@ -157,6 +157,34 @@ end
     @test_throws ProcedureError DeviceGradient(density, Y)
 end
 
+# A place for one of Julia's own arrays, in the code of the density or in a function of it.
+struct HeldVector
+    values::V
+end
+held_total(r) = sum(HeldVector(r).values)
+@kernel hidden_place(q::V) = begin
+    lp = held_total(q .* q)
+end
+@kernel shown_place(q::V) = begin
+    lp::Float64 = let r = q .* q, l = V[r]
+        r[1] = 3.0 * r[1]
+        sum(l[1])
+    end
+end
+@testset "a density that needs Julia's own arrays" begin
+    p = Procedure(:slope; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), SLOPE, :q)])
+    q = [0.3, 0.1, 0.2]
+    for (density, slope) in ((hidden_place, 2q), (shown_place, [6, 2, 2] .* q))
+        m = prepare_nonallocating(p; externals = (; slope = DeviceGradient(density)))
+        for _ in 1:2
+            @test m(q).value ≈ prepare(density; want = :lp)(q) && m(q).g ≈ slope
+        end
+    end
+    # A function of arrays as the density.
+    m = prepare_nonallocating(p; externals = (; slope = DeviceGradient(q -> held_total(2 .* q))))
+    @test m(q).value ≈ 2sum(q) && m(q).g ≈ [2.0, 2.0, 2.0]
+end
+
 # Arguments after the first are constants: here a vector that the method changes
 # between two gradients, and a record, one of each per slot.
 const Settings = @NamedTuple{scale::V, shift::Tuple{Float64,V}, table::Matrix{Float64}}
