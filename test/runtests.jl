@@ -294,6 +294,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_type_broadcast.jl",
     "test_jax_dot.jl",
     "test_jax_matrix_products.jl",
+    "test_jax_cell_products.jl",
     "test_jax_range_widths.jl",
     "test_jax_index_ranges.jl",
     "test_jax_view_loops.jl",

@@ -2929,6 +2929,19 @@ def _rk_mask_positions(mask):
 def _rk_rest_positions(mask):
     return np.flatnonzero(~np.asarray(mask))
 """),
+    # The packed matrices of a list as one array, zeros below the rows of a shorter one,
+    # or nothing where their column counts differ.
+    :matrix_table => ("_rk_matrix_table", """
+def _rk_matrix_table(blocks, sizes):
+    rows, columns = sizes[:, :1, None], int(sizes[:, 1].max(initial=0))
+    if not blocks.size or np.any(sizes[:, 1] != columns):
+        return None
+    i, j = np.ogrid[:int(rows.max()), :columns]
+    valid = i < rows
+    at = np.where(valid, i + rows * j, 0)
+    entries = np.take_along_axis(blocks, at.reshape(len(blocks), -1), axis=1).reshape(at.shape)
+    return np.where(valid, entries, np.zeros((), dtype=blocks.dtype))
+"""),
     # The sizes of a list of matrices, one row per matrix.
     :max_rows => ("_rk_max_rows", """
 def _rk_max_rows(sizes):
