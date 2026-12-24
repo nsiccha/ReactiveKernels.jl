@@ -475,6 +475,15 @@ function _rk_log_abs_apply end
 # factor does. A law's standardization by a log scale declares its reciprocal
 # scale this way (`DistributionKernelSources._scaled_residual`).
 _rk_shared_part(f) = nothing
+# The `positions` of such a declaration. Its type is unknown to inference: the
+# hook is called at run time (`_runtime_call`).
+function _shared_part_positions(form)
+    positions = Int[]
+    for i in form.positions
+        push!(positions, i::Int)
+    end
+    positions
+end
 
 # Every helper the pass emits, by identity, for code that reads a rewritten
 # program: the generated plate reverse expands each call into the method its
@@ -1217,7 +1226,7 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     la = _rw_view(a, ctx, env)
     lb = _rw_view(b, ctx, env)
     if la !== nothing && lb !== nothing && la.f === lb.f &&
-            (fref = _rw_loggamma(la.f)) !== nothing &&
+            (fref = _runtime_call(_rw_loggamma, la.f)) !== nothing &&
             length(la.args) == length(lb.args) == 1 &&
             _rw_fits(outer, la) && _rw_fits(outer, lb)
         step = _rw_gamma_step(outer, la, lb, fref, false, ctx, env)
@@ -1734,11 +1743,13 @@ end
 # written, where an operation on a value every row shares already runs once.
 function _rw_rule_shared_part(ex::Expr, outer::_RwView, ctx, env)
     ctx.parts && !outer.broadcast || return nothing
-    form = _rk_shared_part(outer.f)
-    length(outer.args) == form.arity && length(ex.args) == form.arity + 1 || return nothing
+    form = _runtime_call(_rk_shared_part, outer.f)
+    arity = form.arity::Int
+    length(outer.args) == arity && length(ex.args) == arity + 1 || return nothing
     reference = _rw_callable_ref(form.part)
     reference === nothing && return nothing
-    name = _rw_loop_part(ctx, env, reference, Any[outer.args[i] for i in form.positions])
+    name = _rw_loop_part(ctx, env, reference,
+                         Any[outer.args[i] for i in _shared_part_positions(form)])
     name === nothing && return nothing
     Expr(:call, ex.args..., name)
 end
@@ -1767,8 +1778,9 @@ function _rw_rules(ex::Expr, ctx::_RwContext, env)
     g === (^) && return _rw_rule_pow(outer, ctx, env)
     g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
-    _rk_log_abs_form(g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
-    _rk_shared_part(g) === nothing || return _rw_rule_shared_part(ex, outer, ctx, env)
+    _runtime_call(_rk_log_abs_form, g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
+    _runtime_call(_rk_shared_part, g) === nothing ||
+        return _rw_rule_shared_part(ex, outer, ctx, env)
     nothing
 end
 
@@ -1784,8 +1796,8 @@ function _rw_table_rules(ex::Expr, ctx::_RwContext, env)
     # An exact bare call keeps the function itself in the table: the same
     # entry is called with its shared part.
     recipe = ctx.recipes[slot]
-    recipe isa Recipe && recipe.op === view.f && _rk_shared_part(view.f) !== nothing ||
-        return nothing
+    recipe isa Recipe && recipe.op === view.f &&
+        _runtime_call(_rk_shared_part, view.f) !== nothing || return nothing
     _rw_rule_shared_part(ex, view, ctx, env)
 end
 function _rw_resolve_view_rule(outer::_RwView, ctx, env)
@@ -1798,7 +1810,7 @@ function _rw_resolve_view_rule(outer::_RwView, ctx, env)
     g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === (/) && return _rw_rule_div(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
-    _rk_log_abs_form(g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
+    _runtime_call(_rk_log_abs_form, g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
     nothing
 end
 

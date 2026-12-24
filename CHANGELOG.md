@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.289
+## 0.2.292
 
 - A WebGPU shader can read what another one computed, without a way through JavaScript.
   `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
@@ -147,7 +147,55 @@ are recorded in the git history only.
   as WebAssembly on one core and on all of them. The documentation build
   compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
 
-## 0.2.287
+## 0.2.291
+
+- **Fixed, wrong results:** nine kinds of programs of `jax_source` gave other numbers than
+  Julia, or a number where Julia throws. Export a module again to get this.
+  - A count is an integer. `[sum(g[i] == k for i in eachindex(g)) for k in 1:K]` gave 0 or 1,
+    and a sum of `Int8` wrapped around at 127.
+  - `dot` and matrix products of two `Bool` arrays gave 0 or 1 instead of the count.
+  - A loop over a ragged row whose local starts as `s = 0` cut the sum to an integer at every
+    step. Over a vector JAX refused the module. The local now has the type the loop gives it.
+  - `prepare_data` changed an array that Julia had copied: two columns swapped through
+    `tmp = B[:, 1]` became equal. `permutedims`, `collect`, `Matrix(B)` and `Float64.(B)` are
+    copies too.
+  - `prepare_data` lost a store through a second name of an array, as in
+    `v = view(B, :, j); v[i] = x`, which left `B` as it was.
+  - `all` of an empty ragged row was false where another row has entries. `maximum`, `minimum`,
+    `first` and `last` of an empty row, `dot` of rows of unequal length and a scan that reads
+    its history before the start now raise, as in Julia.
+  - `maximum` and `minimum` of a generator in `prepare_data` could lose a `NaN`.
+  - `log(last(beta_inc(a, b, x)))` was `-Inf` far in the upper tail.
+  - `false * x` is zero for an infinite or `NaN` `x`. `sum((y .== 0) .* log.(p))` was `NaN`
+    where a masked `p` is zero, and so was its gradient.
+- `jax_source` refuses a loop that asks for the type of a local (`s isa Int`) which the loop
+  itself changes from an integer to a float.
+- `prepare_data` code that writes to an array through a name that is a second name in only
+  one branch, through an adjoint, or by `sort!` of a view is refused. It gave a wrong number.
+
+## 0.2.290
+
+- **Fixed, wrong results:** five kinds of programs of `cpp_source` gave other
+  numbers than Julia.
+  - A Bool times a float that is infinite or NaN gave NaN. As in Julia, `false * x`
+    is now zero, so `sum((y .== 0) .* log.(p))` leaves out the entries where `p`
+    is 0 and `y` is not. `false + -0.0` stays `-0.0`. Complex numbers follow the
+    same rule.
+  - `a * b * x` and `a + b + x` of numbers of several types used the widest type
+    from the start. Each step now has the type of its two operands, so two `Int32`
+    wrap before they meet an `Int64`, as in Julia.
+  - A loop over `zip(y, ...)`, or over `enumerate(y)` with one name for the pair,
+    did not see what its body wrote into `y`.
+  - A loop over a vector of tuples or complex numbers read an entry again after its
+    body had written it. Julia keeps the value it read first.
+  - `b[f(s)] += v` called `f` twice, which showed where `f` changes `s`. It now calls
+    it once.
+- **Fixed:** in the default runtime of `cpp_source`, a loop whose body assigns the
+  name of the array it runs over, as in `for v in y; y = y .+ 1.0; end`, read
+  freed memory. The loop now reads a copy. It is refused where the body also
+  writes entries of that array. The portable runtime was not affected.
+
+## 0.2.289
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
   `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
@@ -199,7 +247,7 @@ are recorded in the git history only.
   `@traceable` helper with a loop in it, passes it an expression or a field of the
   state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
   it returns as the next state or as an output. The next step could then write over
-  that array while it was still read. Versions 0.2.281 to 0.2.286 have this
+  that array while it was still read. Versions 0.2.281 to 0.2.288 have this
   error, and earlier ones may have it too. A call with plain names, as in
   `damped(s, n)`, was right there.
 - `cpp_source` translates arrays with three axes inside a kernel, in both
@@ -239,6 +287,27 @@ are recorded in the git history only.
   agree with the native kernel's.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
+
+## 0.2.288
+
+- **Fixed, wrong results:** a static Enzyme gradient of generated C++ was wrong, without an
+  error or a status, where a branch only compares the result of a derivative rule. One such
+  case is the normal log-CDF in `truncated.(family_by.(code, Normal(mu, 1.0), Gamma(2.0, mu)), lo, hi)`,
+  which picks the formula for the interval by it. The gradient got the rule's derivative times
+  the rule's value added, once for each such call. The values were right, and so were the
+  gradients of a rule whose result enters the value. This holds for `cpp_source`, `cpp_entry` and
+  `cpp_data_split` with rules that return a number. **Export such a gradient again to get this.**
+
+## 0.2.287
+
+- `flatppl_source` translates a plate that iterates a number beside its vectors
+  when a cell makes a small vector or runs a scan, as in
+  `plate(w, a) do p, s; r = [p]; s * r[1]; end`. Before, this stopped with
+  `a plate whose cells need whole arrays must iterate over vectors`, unless the
+  cell captured the number.
+- It also translates a plate whose cells all return the same value, such as a
+  constant log-Jacobian. Before, this stopped with
+  `plate result has no matching axis`.
 
 ## 0.2.286
 

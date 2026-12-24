@@ -52,7 +52,7 @@ function _cell_factor_typed_inputs(p::Plan)
     h = Graph(copy(g.values), Recipe[], Dict{ValueId,Vector{Int}}(), copy(g.aliases),
               g.version, nothing, copy(g.checks))
     for r in p.recipes
-        inputs = Tuple(get(typed, cid(v), v) for v in r.inputs)
+        inputs = Tuple(_input_list(v -> get(typed, cid(v), v), r.inputs))
         _add_recipe!(h, inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
     end
     for (id, v) in typed
@@ -163,8 +163,8 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
     tuple_fields = Dict{ValueId,Tuple}()
     function emit(r, mapping = nothing, readable = r)
         mapvalue(v) = mapping === nothing ? v : mapping[canon_id(mapping_graph[], v.id)]
-        ins = Tuple(mapvalue(v) for v in r.inputs)
-        outs = Tuple(mapvalue(v) for v in r.outputs)
+        ins = Tuple(_input_list(mapvalue, r.inputs))
+        outs = Tuple(_input_list(mapvalue, r.outputs))
         # Composition can leave a cell's tuple constructor beside its field
         # reads. Preserve each field's own dependencies: a tuple of arrays is
         # not an elementwise array operation, but reading its known field is
@@ -386,7 +386,7 @@ function _cell_factor_full_spec(spec::KernelSpec, prefix::Plan)
                 op.partitioned, op.plan, op.plan_constant)
         end
         _add_recipe!(g, r.inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, r.source)
-        union!(assigned, (canon_id(g, v.id) for v in r.outputs))
+        union!(assigned, _operand_ids(g, r.outputs))
     end
     ports, order = copy(spec.ports), copy(spec.port_order)
     for v in prefix.have
@@ -451,7 +451,7 @@ function _cell_factor_scalar_reads(spec::KernelSpec, cell_outputs; bound, locali
         end
         _add_recipe!(g, inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, r.source)
         op isa _AuthoredPlateCellOp && !op.rows &&
-            union!(cellvalues, (canon_id(old, v.id) for v in r.outputs))
+            union!(cellvalues, _operand_ids(old, r.outputs))
     end
     KernelSpec(g, copy(spec.ports), copy(spec.port_order), copy(spec.have_names),
                copy(spec.want_names), nothing)

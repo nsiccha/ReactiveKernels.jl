@@ -374,6 +374,65 @@ end
     @test Base.invokelatest(prepare(hit), [1.0, 3.0]) == [2.0, 4.0]
 end
 
+@testset "a replay reuses what it kept when a source holds the child kernel" begin
+    RK = ReactiveKernels
+    slot(i) = RK._build_call_expr(RK._KernelBuildCall(i, :child, (Float64,), (Float64,)))
+    definition = :(parent(xs::Vector{Float64}) = begin
+        ys = plate(xs) do x
+            y::Float64 = $(slot(1))(x)
+            y
+        end
+        zs = plate(ys) do y
+            z::Float64 = $(slot(2))(y)
+            z
+        end
+        return zs
+    end)
+    c = RK._stage_build(@__MODULE__, definition, 2)
+    build(a, b) = RK._replay_build(c, @__MODULE__,
+        [(Expr(:call, a, :x), a), (Expr(:call, b, :y), b)])
+    run(spec) = Base.invokelatest(prepare(spec), [1.0, 3.0])
+    sources(spec) = [r.source for r in spec.graph.recipes if r.op isa RK._AuthoredPlateOp]
+    held(source) = only(RK._build_source_kernels!(KernelSpec[], source))
+    a, b = deepcopy(increment), deepcopy(twice)
+    initial = build(a, b)
+    kept = c.whole.value
+    hit = build(a, b)
+    @test c.whole.used && c.whole.value === kept
+    # A replay's sources hold the children themselves. So do a kept program's,
+    # in expressions of their own.
+    for spec in (initial, kept.spec, hit)
+        @test held.(sources(spec)) == [a, b]
+    end
+    @test all(sources(hit) .!== sources(kept.spec))
+    foreach(source -> empty!(source.args), sources(hit))
+    @test held.(sources(build(a, b))) == [a, b] && c.whole.value === kept
+    @test run(initial) == run(build(a, b)) == [4.0, 8.0]
+
+    # An edit or a new child changes the key of the program and of its own
+    # cell. The other cell keeps its operation.
+    first_cell, second_cell = [memo.value for memo in c.memos]
+    b.ports[:z] = b.ports[:x]
+    @test run(build(a, b)) == [2.0, 4.0]
+    @test c.whole.value !== kept
+    @test c.memos[1].value === first_cell && c.memos[2].value !== second_cell
+    @test run(build(deepcopy(twice), b)) == [2.0, 6.0]
+    @test c.memos[1].value !== first_cell
+    @test run(initial) == [4.0, 8.0]
+
+    # The key has the revision of a kernel that only a source holds.
+    memo = RK._BuildMemo(1:0, 0, [1], Tuple{Module,Symbol}[])
+    args = Any[:($a(x))]
+    saved = RK._build_memo_key(memo, args)
+    RK._build_own_sources!(saved)
+    @test saved[1] !== args[1]
+    @test RK._build_memo_same(saved, RK._build_memo_key(memo, args))
+    value!(a.graph, :added, Float64)
+    @test !RK._build_memo_same(saved, RK._build_memo_key(memo, args))
+    # Any other copy of code copies the kernel in it.
+    @test held(RK._deepcopy_code(args[1], IdDict())) !== a
+end
+
 captured_total(w) = @kernel begin
     total = sum(w)
 end

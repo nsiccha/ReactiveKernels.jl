@@ -95,11 +95,13 @@ Base.@nospecializeinfer function _kernel_metadata_inputs(@nospecialize(spec::Ker
         # A domain's actual value can depend on any input, including a
         # capture of a plate that produces the next plate's iterator.
         if any(v -> cid(v) in domains, r.outputs)
-            union!(domains, (cid(v) for v in r.inputs))
+            union!(domains, _operand_ids(p.graph, r.inputs))
         end
         any(v -> cid(v) in needed, r.outputs) || continue
         atomic = r.op isa _AuthoredPlateOp ? typeof(r.op).parameters[2] : ()
-        union!(needed, (cid(v) for (i, v) in enumerate(r.inputs) if !(i in atomic)))
+        for (i, id) in enumerate(_operand_ids(p.graph, r.inputs))
+            i in atomic || push!(needed, id)
+        end
     end
     union!(needed, domains)
     return Int[i for (i, v) in enumerate(p.have) if cid(v) in needed]
@@ -201,7 +203,10 @@ function _recipe_value_metadata(r::Recipe, args)
     elseif r.op isa _AuthoredPlateOp
         op = r.op
         atomic = typeof(op).parameters[2]
-        batched = OS.ValueInfo[a for (i, a) in enumerate(args) if !(i in atomic)]
+        batched = OS.ValueInfo[]
+        for (i, a) in enumerate(args)
+            i in atomic || push!(batched, a)
+        end
         domain = OS.infer_call(broadcast, OS.ValueInfo[OS.known_info(op.kernel); batched])
         domain.status === :incompatible && return unknown()
         axes = OS.value_axes(domain.value)

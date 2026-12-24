@@ -85,7 +85,8 @@ of its own cell only.
 
 All cells need matrices of one size. Pad smaller ones, for example with the rows
 of an identity matrix. Take the size from an array, a literal or an integer that
-the cells share, because FlatPPL fixes array sizes when it compiles. A cell
+the cells share, because FlatPPL fixes array sizes when it compiles. A single
+number that the plate iterates, as in `plate(axes(Y, 1), len)`, is shared too. A cell
 returns a number or a vector, and the vectors are joined in cell order. Matrices supplied as a vector of matrices
 are not translated, so supply their entries as the rows of one matrix.
 
