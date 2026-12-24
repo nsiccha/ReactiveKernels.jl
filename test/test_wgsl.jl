@@ -788,7 +788,7 @@ end
 end
 
 # Arrays that a function with a source makes, called once, in a plate, in a comprehension and
-# by another such function; and a quantile whose level the number of the cell gives.
+# by another such function; and quantiles whose level the number of the cell gives.
 @traceable function wgsl_largest(x, a, b)
     y = zeros(b - a + 1)
     for k in 1:length(y)
@@ -809,6 +809,15 @@ end
     end
     y
 end
+# A comprehension in a loop, beside a write into an array.
+@traceable wgsl_applies(f, x) = sum([f(v) for v in x])
+@traceable function wgsl_moving(x, n)
+    w = [2v for v in x]
+    @inbounds for k in 1:n
+        w[k] += sum([v * k for v in w])
+    end
+    w
+end
 @kernel wgsl_calls_makers(x::Vector{Float64}, a::Vector{Int64}, b::Vector{Int64}, levels::Vector{Float64}) = begin
     out::Float64 = wgsl_largest(x, a[1], b[1])
     in_cells = plate(a, b) do i, j
@@ -820,13 +829,23 @@ end
         k = div(j - 1, length(levels)) + 1
         c::Float64 = quantile(x[a[k]:b[k]], levels[j - (k - 1) * length(levels)])
     end
+    arms = plate(1:(length(levels) + 1)) do k
+        c::Float64 = k == 1 ? median(x) : quantile(x, levels[k - 1])
+    end
+    applied::Float64 = let s = x[2]
+        wgsl_applies(x) do v
+            v * s
+        end
+    end
+    moved::Vector{Float64} = wgsl_moving(x, 3)
+    dotted::Vector{Float64} = wgsl_squared.(Ref(x), b)
 end
 wgsl_plain(x, n) = sum([x[k] for k in 1:n])
 @kernel wgsl_calls_plain(x::Vector{Float64}) = begin
     out::Float64 = wgsl_plain(x, 2)
 end
 @testset "wgsl_source: arrays made in a function" begin
-    want = (:out, :in_cells, :in_entries, :picked, :inside)
+    want = (:out, :in_cells, :in_entries, :picked, :inside, :arms, :applied, :moved, :dotted)
     x, a, b, levels = [0.3, 0.1, 0.2, 0.4], [1, 3], [2, 4], [0.1, 0.9]
     source = wgsl_source(wgsl_calls_makers, x, a, b, levels; shared = (:a, :b, :levels), want)
     if rk_wgsl_available(source)

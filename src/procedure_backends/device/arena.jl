@@ -268,6 +268,7 @@ end
     a
 end
 @inline function _store_each!(a::SingleArray, source)
+    _uses_storage(source) && return @invoke _store_each!(a::StoredArray, source::Any)
     @simd ivdep for i in 1:length(a)
         _write!(a, _read(source, i), i)
     end
@@ -378,7 +379,19 @@ _held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) &&
 # no wrapper that the expression reads (`_reads_through`).
 @inline function _evaluate!(out::SingleArray, bc)
     _all_fit(bc, out.dims) || return _evaluate_each!(out, bc)
+    _uses_storage(bc) && return _evaluate_in_order!(out, bc)
     @simd ivdep for i in 1:length(out)
+        _write!(out, _entry(bc, Direct(i)), i)
+    end
+    out
+end
+# A function that holds an arena can use its storage, which all passes then share.
+_functions(@nospecialize(T)) = T <: Broadcast.Broadcasted || T <: Applied ?
+    reduce(vcat, map(_functions, fieldtypes(fieldtype(T, :args))); init = Any[fieldtype(T, :f)]) :
+    T <: Unstored ? _functions(fieldtype(T, :source)) : Any[]
+@generated _uses_storage(source) = any(_has_arena, _functions(source))
+@inline function _evaluate_in_order!(out, bc)
+    for i in 1:length(out)
         _write!(out, _entry(bc, Direct(i)), i)
     end
     out
@@ -470,14 +483,18 @@ end
 @inline Base.:/(a::DeviceArray, x::Number) = a ./ x
 @inline Base.:\(x::Number, a::DeviceArray) = x .\ a
 # In the order of the entries. Without `init`, a sum or product starts at its
-# neutral element, as does another operation where Julia has a result for no
-# entries, and any other at the first entry.
+# neutral element, and any other operation at the first entry. Some have a result
+# for no entries (`_of_none`).
 @inline Base.mapreduce(f, op, a::DeviceArray; init = nothing) = _reduce(f, op, a, init)
 @inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
+@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a::DeviceArray{T}, ::Nothing) where {T} =
+    _fold(f, op, a, _of_none(f, op, T), 1)
 @inline function _reduce(f, op, a::DeviceArray{T}, ::Nothing) where {T}
-    start = _of_none(f, op, T)
-    start === nothing || return _fold(f, op, a, start, 1)
-    length(a) == 0 && fail!(a.arena, EMPTY)
+    if length(a) == 0
+        none = _of_none(f, op, T)
+        none === nothing || return none
+        fail!(a.arena, EMPTY)
+    end
     _fold(f, op, a, f(a[1]), 2)
 end
 # The sum of one item's entries in any order, as `sum` of an `Array` takes it.
@@ -693,8 +710,6 @@ The mark for the next cell then stands after that vector.
     map(_put_vector!, filled, at, vectors)
     _marks_after(arena, marks, vectors...), left
 end
-# What a call has taken since `marks` goes back, except for the arrays in its value.
-@inline returned(arena::Arena, marks::Tuple, value) = only(last(after_cell(arena, marks, Val(true), (), (), (value,), (value,))))
 @generated _gives_back(::Val{takes}, filled::Tuple, values::Tuple, left::Tuple) where {takes} =
     all(A -> A <: ArrayList || _keeps_no_array(A), fieldtypes(filled)) && _moves(left) &&
         (takes || any(A -> A <: ArrayList, fieldtypes(filled)) || any(T -> !_moves(T) || !isempty(_arrays(T, :x)), fieldtypes(values)))

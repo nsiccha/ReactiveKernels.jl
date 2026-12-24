@@ -36,7 +36,8 @@ function _names_in!(found, ex::Expr, own = ())
     found
 end
 # The parts of `ex` that are code. In `(low = 1, high = 2)` the names are no variables.
-_evaluated(ex::Expr) = ex.head in (:tuple, :parameters) ? Any[Meta.isexpr(a, :(=), 2) ? a.args[2] : a for a in ex.args] : ex.args
+_evaluated(ex::Expr) = ex.head in (:tuple, :parameters) ? Any[Meta.isexpr(a, :(=), 2) ? a.args[2] : a for a in ex.args] :
+    ex.head === :kw ? ex.args[2:2] : ex.args
 # The names that `ex` itself assigns, as in `x = 1`, `x::Int = 1`, `(x, y) = p` and `x += 1`.
 _assigns(ex::Expr) = (head = String(ex.head); endswith(head, "=") && !startswith(head, "."))
 _assigned_by(ex::Expr) = _assigns(ex) ? _targets(ex.args[1]) : Symbol[]

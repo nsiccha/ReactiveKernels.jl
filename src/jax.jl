@@ -4505,7 +4505,7 @@ end
 function _jax_recorded_sources(f)
     f isa Type && return ()
     records = Tuple[]
-    for registry in (_traceable_source, _traceable_keyword_source), record in _recorded_sources(f, registry)
+    for registry in (_traceable_source, _traceable_keyword_source), (record, _) in _recorded_sources(f, registry)
         push!(records, (record[1], record[2], record[3], record[6] === true, (;)))
     end
     records

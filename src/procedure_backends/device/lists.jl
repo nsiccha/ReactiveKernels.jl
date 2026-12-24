@@ -281,3 +281,20 @@ end
     end
     ArrayList(entries, ArenaArray{Int}(arena, l.ends.before, (n,)), 0, n)
 end
+
+# --- what a call has taken --------------------------------------------------------------
+
+# Whether a value of type `T` can be given an array of the arena to hold: a `Ref`, an array
+# of arrays on Julia's heap, or a value with one of them in it.
+function _takes_arrays(@nospecialize(T), above = ())
+    T <: Union{DeviceArray,ArrayList,Arena,Number,AbstractString,Symbol,Type,Nothing} && return false
+    isconcretetype(T) && !(T in above) || return true
+    isstructtype(T) || return false
+    parts, above = _held_types(T), (above..., T)
+    any(F -> _takes_arrays(F, above), parts) || (ismutabletype(T) || T <: Array) && any(F -> !isempty(_arrays(F, :x)), parts)
+end
+@generated _can_keep(::T) where {T<:Tuple} = _takes_arrays(T)
+# What a call has taken since `marks` goes back, except for the arrays in its value. Nothing
+# does if the call can have put an array into one of its arguments.
+@inline returned(arena::Arena, marks::Tuple, arguments::Tuple, value) =
+    _can_keep(arguments) ? value : only(last(after_cell(arena, marks, Val(true), (), (), (value,), (value,))))

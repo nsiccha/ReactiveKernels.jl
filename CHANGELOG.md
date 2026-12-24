@@ -26,10 +26,11 @@ are recorded in the git history only.
 
 - A `@traceable` function that a kernel calls by its name makes its arrays in the item's
   storage, in the device form and in a WebGPU shader: with `zeros`, a comprehension or
-  broadcasting, also in a `plate` and in a `@traceable` function that it calls. What a
-  call takes goes back when it returns, except for an array that it returns. Before,
-  `prepare_nonallocating` allocated on every call and `wgsl_source` refused the kernel.
-  For a function without `@traceable`, the refusal now says what to do.
+  broadcasting, also in a `plate`, in `f.(x)` and in a `@traceable` function that it
+  calls. What a call takes goes back when it returns, except for an array that it
+  returns. Before, `prepare_nonallocating` allocated on every call and `wgsl_source`
+  refused the kernel. For a function without `@traceable`, the refusal now says what to
+  do.
 - A `plate` with a vector per cell can be kept and summed in the same kernel without
   allocation, and in a WebGPU shader.
 - `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries

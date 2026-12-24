@@ -97,7 +97,7 @@ The shader is made from the code that Julia's compiler leaves for one item, once
 
 Loops, branches, comprehensions, plates, scans, broadcasts, reductions and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
 
-A function of your own can make arrays if it is marked `@traceable` and the kernel calls it by its name:
+A function of your own can make arrays if it is marked `@traceable` and the kernel calls it by its name, also for every entry as in `f.(x)` and `map(f, x)`:
 
 ```@example webgpu
 @traceable function highest_mean(x, n)
@@ -111,7 +111,7 @@ smoothed_source = wgsl_source(smoothed, [0.3, 0.1, 0.2])
 nothing # hide
 ```
 
-`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. Without the mark, a function that makes an array is refused. With it, these are refused still: a function that calls itself, one with keyword arguments or with defaults for its arguments, and an array that grows, as with `push!`.
+`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. Without the mark, `zeros` or a comprehension in a function is refused. With it, these are refused still: a function that calls itself, one with keyword arguments or with defaults for its arguments, an array that grows, as with `push!`, and a comprehension beside a macro other than `@inbounds` and `@simd`. On the processor, `prepare_nonallocating` runs these too, but Julia allocates their arrays.
 
 `wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
 

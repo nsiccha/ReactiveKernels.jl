@@ -4447,11 +4447,12 @@ _traceable_keyword_source(@nospecialize(args...)) = nothing
 # kind with the type in place of the body. A method without one has no record.
 _traceable_result(@nospecialize(args...)) = nothing
 
-# Every record of `f` in one of these registries. Only what does not depend on the types
-# of the arguments is meant to be read (the names, the body, the module, the signature),
-# so each method is called with `Union{}` for every type that it matches.
+# Every record of `f` in one of these registries, with the world that it is from. Only what
+# does not depend on the types of the arguments is meant to be read (the names, the body,
+# the module, the signature), so each method is called with `Union{}` for every type that
+# it matches.
 function _recorded_sources(@nospecialize(f), registry)
-    records = Tuple[]
+    records = @NamedTuple{source::Tuple, world::UInt}[]
     for m in methods(registry, Tuple{Type{typeof(f)},Vararg{Any}})
         signature = Base.unwrap_unionall(m.sig)
         length(signature.parameters) >= 2 && signature.parameters[2] == Type{typeof(f)} ||
@@ -4461,7 +4462,7 @@ function _recorded_sources(@nospecialize(f), registry)
         count = Base.isvarargtype(last) && isdefined(last, :N) && last.N isa Int ? last.N : 0
         record = Base.invoke(registry, Base.tuple_type_tail(m.sig), typeof(f),
                              ntuple(_ -> Union{}, fixed + count)...)
-        record isa Tuple && length(record) >= 6 && push!(records, record)
+        record isa Tuple && length(record) >= 6 && push!(records, (; source = record, world = m.primary_world))
     end
     records
 end

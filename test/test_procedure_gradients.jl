@@ -257,4 +257,31 @@ end
     end
 end
 
+# Arrays that a function makes which the density calls, also written there and in a plate.
+@traceable made_squares(q, n) = sum([q[k]^2 for k in 1:n])
+@traceable function made_written(q)
+    y::Vector{Float64} = 2 .* q
+    y[1] = 0.0
+    y .*= q
+    sum(y)
+end
+@kernel made_density(q::Vector{Float64}) = begin
+    lp::Float64 = made_squares(q, length(q))
+    lp_written::Float64 = made_written(q)
+    total::Vector{Float64} = sum(plate(q) do a
+        made_squares(q, 2) .* q .* a
+    end)
+    lp_plate::Float64 = sum(total)
+end
+@testset "arrays of a function in a density" begin
+    q = [0.3, -0.1, 0.7]
+    difference(f) = [(e = [i == k ? 1e-6 : 0.0 for i in 1:3]; (f(q .+ e) - f(q .- e)) / 2e-6) for k in 1:3]
+    p = Procedure(:made; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
+    for want in (:lp, :lp_written, :lp_plate)
+        m, native = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(made_density; want)))), prepare(made_density; want)
+        @test m(q).value ≈ native(q)
+        @test m(q).g ≈ difference(native) rtol = 1e-6
+    end
+end
+
 end

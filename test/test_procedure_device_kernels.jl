@@ -757,6 +757,31 @@ end
     y
 end
 @traceable device_picked(x::Vector{Int}, at::Int...) = [x[1], length(at)]
+# Comprehensions beside loops: some in a loop, one within another, a loop and a name of its
+# own in an entry, a `where` type, and loops without checks.
+@traceable function device_mixed(x::Vector{T}, n) where {T}
+    shift = T(2)
+    w = [shift * v for v in x]
+    total = zero(T)
+    @inbounds for k in 1:n
+        w[k] += k
+        parts = [(low = v - k, high = convert(T, v * shift)) for v in w]
+        total += sum(p.high - p.low for p in parts)
+    end
+    table = [sum([v * k for v in w]) + i for i in 1:2, k in 1:n]
+    sums = [begin
+        s = zero(T)
+        @simd for k in 1:i
+            s += w[k]
+        end
+        s
+    end for i in 1:n]
+    y = stack([v, v * n] for v in w)
+    y[1, 1] = total
+    y[2, 1] = sum(table)
+    y[1, 2] = sum(sums)
+    y
+end
 # Of two methods the one without the mark is what Julia calls for a `Float64`.
 @traceable device_either(x, y) = sum([v + y for v in x])
 device_either(x, y::Float64) = y
@@ -772,6 +797,7 @@ device_either(x, y::Float64) = y
     end
     joined::Vector{Float64} = reduce(vcat, in_lists)
     of_none::Float64 = sum(device_picked(x)) + sum(device_picked(a, 1, 2))
+    mixed::Matrix{Float64} = device_mixed(x, 3)
     in_entries::Vector{Float64} = [device_squared(x, n) for n in b]
     turned::Vector{Float64} = device_reversed(x)
     mean::Float64 = device_mean(x)
@@ -779,6 +805,83 @@ device_either(x, y::Float64) = y
         device_squares(x, 2) + device_squared(x, 1)
     end
     either::Float64 = device_either(x, 2.0) + device_either(x, 2)
+end
+# What a call may do with the arrays it gets and makes: put one into a list, write what it
+# declares, use a name again for something else, and take functions.
+@traceable device_replaces!(xs, k, a) = (xs[k] = a .* xs[k]; nothing)
+@traceable function device_declares(x)
+    counts::Vector{Int} = [1, 2, 3]
+    counts *= 2.0
+    y::Vector{Float64} = x .* 2
+    y[1] = 7.0
+    summary = (y = sum(y), n = length(y))
+    for k in 1:2
+        z::Vector{Float64} = y .+ k
+        y[k] = sum(z)
+    end
+    for k in 1:2
+        z = y[k]
+        y[k] = z + 1
+    end
+    sum(y) + summary.y * summary.n + (eltype(counts) === Int ? 1 : 1000)
+end
+@traceable device_applies(f, x) = sum([f(v) for v in x])
+@traceable device_scaled(x::AbstractVector{T}, a) where {T} = [T(a) * v for v in x]
+@traceable device_made(v) = (y = [v, 2v, 3v]; y[2] = y[1] + y[3]; sum(y))
+# An array that grows is Julia's, and one of a type that the storage has no room for.
+@traceable function device_grown(x)
+    y = Float64[]
+    for v in x
+        v > 0.15 && push!(y, v)
+    end
+    sum(y)
+end
+@traceable function device_narrow(x)
+    y::Vector{Float32} = [1.0, 2.0, 3.0, 4.0]
+    y += x
+    sum(y)
+end
+# Two numbers of different types are not for the method with one `T`, and the most specific
+# method is meant also if its code cannot be taken.
+device_pick(x::Real, y::Real) = x + 2y
+@traceable device_pick(x::T, y::T) where {T<:Real} = sum([x, y])
+@traceable device_chosen(x::AbstractVector) = sum([v for v in x])
+@traceable device_chosen(x::Vector{Float64}) = (y = Float64[]; append!(y, x); -sum(y))
+@kernel calls_with_arrays(x::Vector{Float64}) = begin
+    replaced::Float64 = let xs = [x .* 1.0, x .* 2.0]
+        device_replaces!(xs, 1, 3.0)
+        y = x .+ 100.0
+        sum(xs[1]) + sum(y)
+    end
+    declared::Float64 = device_declares(x)
+    applied::Float64 = let s = x[2]
+        device_applies(x) do v
+            v * s
+        end + device_applies(sin, x) + device_applies(v -> v - s, x)
+    end
+    scaled::Vector{Float64} = device_scaled(x, 2) .+ x
+    fused::Vector{Float64} = (v -> device_made(v)).(x) .+ device_made.(x)
+    picked::Float64 = device_pick(1, x[1]) + 10 * device_pick(x[1], x[2])
+    path = scan(x; init = 0.0) do c, a
+        n::Float64 = c + a
+        (n, n)
+    end
+    # A total of vectors that a scan gives, and one of vectors that Julia allocates.
+    of_path::Vector{Float64} = sum(plate(path) do c
+        x .* c
+    end)
+    grown::Float64 = device_grown(x)
+    narrow::Float64 = device_narrow(x)
+    filtered::Vector{Float64} = sum(plate(x) do a
+        [a * v for v in x if v > 0.15]
+    end)
+end
+@kernel calls_chosen(x::Vector{Float64}) = begin
+    out::Float64 = device_chosen(x)
+end
+@traceable device_changes(x) = sum([v for v in x])
+@kernel calls_changed(x::Vector{Float64}) = begin
+    out::Float64 = device_changes(x)
 end
 # The one without the mark takes no array but Julia's own.
 @traceable device_unmarked(x::AbstractVector) = sum([v for v in x])
@@ -797,6 +900,13 @@ end
         @test alone(x, a, b) == expected
         @test alone(x, a, b) == expected && bytes_of(alone, (x, a, b)) == 0
     end
+    for want in calls_with_arrays.want_names
+        p = plated_method(calls_with_arrays, (want,), (x,))
+        alone, expected = prepare_nonallocating(p), interpret(p, x)
+        @test alone(x) ≈ expected && alone(x) ≈ expected
+        # On Julia's heap are a list of arrays, one that grows, one that a filter fills, and `Float32`.
+        @test (want => bytes_of(alone, (x,))) in ((want => 0), (want in (:replaced, :grown, :narrow, :filtered) ? want => bytes_of(alone, (x,)) : want => 0))
+    end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]
     @test entries(:in_cells, 10) - entries(:in_cells, 1) == 9
@@ -807,6 +917,17 @@ end
     alone = prepare_nonallocating(p; externals = (; squares = device_squares))
     @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
     @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_unmarked, (:out,), (x,)))(x)
+    @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_chosen, (:out,), (x,)))(x)
+    # The code is that of the method that Julia has when the method is prepared.
+    now() = Base.invokelatest() do
+        alone = prepare_nonallocating(plated_method(calls_changed, (:out,), (x,)))
+        Base.invokelatest(alone, x)
+    end
+    @test now() == sum(x)
+    @eval @traceable device_changes(x) = sum([2v for v in x])
+    @test now() == sum(2 .* x)
+    @eval device_changes(x) = sum([3v for v in x])
+    @test now() == sum(3 .* x)
     # A function that calls itself is Julia's own.
     @test prepare_nonallocating(plated_method(calls_itself, (:out,), (4,)))(4) == 24
 end
@@ -819,6 +940,8 @@ end
     columns::Matrix{Float64} = maximum(abs, m; dims = 1)
     every::Bool = reduce(&, x .> 0)
     some::Bool = reduce(|, x .> 0)
+    # Not where there is an entry: Julia has a negative number here.
+    least::Int = maximum(abs, [typemin(Int)])
 end
 @kernel largest_of(x::Vector{Float64}) = begin
     top::Float64 = maximum(x)
@@ -830,7 +953,7 @@ end
         @test alone(inputs...) === interpret(p, inputs...) || alone(inputs...) == interpret(p, inputs...)
         @test bytes_of(alone, inputs) == 0
     end
-    @test_throws "" prepare_nonallocating(plated_method(largest_of, (:top,), (x = Float64[],)))(Float64[])
+    @test_throws "the call of `top` failed" prepare_nonallocating(plated_method(largest_of, (:top,), ([1.0],)))(Float64[])
 end
 
 end
