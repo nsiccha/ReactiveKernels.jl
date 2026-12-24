@@ -134,7 +134,7 @@ array; results still have 32 bits. The shader takes longer to run and to compile
 function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple = NamedTuple(), group::Integer = 64,
                      storage = nothing, pairs::Bool = false)
     _check_inputs(p, inputs, shared)
-    storage === nothing && (storage = ProceduresDevice.storage_needed(p, inputs...; externals))
+    storage === nothing && (storage = ProceduresDevice.storage_needed(p, map((n, x) -> n in shared ? _for_all(x) : x, Tuple(p.inputs), inputs)...; externals))
     code, u, ports, held = _one_item(p, inputs, shared, externals; pairs)
     simplify!(code)
     # Such a shader would only give failures.
@@ -145,6 +145,11 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     WGSLSource(_shader(p, item_text(code), u, ports, length(held) + 1, group),
         _layout(p, u, ports, stores, Iterators.flatten((zip(p.inputs, inputs), _results(p, inputs, externals)))))
 end
+
+# What all items share is read where it is, and takes none of an item's storage.
+_for_all(x) = x
+_for_all(x::AbstractArray) = ProceduresDevice.Shared(x)
+_for_all(x::Union{Tuple,NamedTuple}) = map(_for_all, x)
 
 _stores_result(s) = s.target === nothing && s.value.args[1] === :store && first(s.value.args[2]) === :results
 
