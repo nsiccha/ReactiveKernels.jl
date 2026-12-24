@@ -22,6 +22,40 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.287
+
+Kernels that were slower than the same calculation in plain Julia, found by a
+search through the whole repository, and results that differed from Julia's.
+`test/test_native_speed.jl` now compares kernels with plain Julia loops.
+
+- **Faster:** `prepare_nonallocating` runs neighbouring elementwise statements and
+  the sums over them as one loop, without a buffer for a value that only this
+  loop reads. The last digits of such a sum can change.
+- **Faster:** a value that does not change from row to row is computed once: the
+  exponential of a scale, a scale per group, the shared part of a law whose
+  location reads its row's group, and a child kernel given to `mapreduce`, a fold
+  or a search.
+- **Faster:** plates over matrices, over Boolean columns, and ahead of a `scan`.
+- **Changed:** a Boolean mask in front of a `plate_partition` or a `plate_cell` was
+  taken for a list of rows, and the result was wrong. The mask makes a cell depend
+  on all rows, so the request now stops with a `PartitionLocalityError`;
+  `locality = :warn` computes the right value.
+- **Fixed:** these gave another value than Julia, or none.
+  - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
+  - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.
+  - `p = logistic.(a .+ X * b)` and `@. y * log(p) + (1 - y) * log1p(-p)` gave `NaN`
+    from a predictor of about 37 on.
+  - `exp(x)^0` was not 1 where `x` is infinite or `NaN`.
+  - `log.(1 .- exp(A))` and its relatives took the exponential of each entry of a
+    matrix `A` instead of the matrix exponential.
+  - Grouped rows were counted wrongly if their declared element type cannot hold the
+    count.
+  - One cell's read of a `reshape` did not check the length.
+  - A Boolean mask in `touch!` marked entries 0 and 1 instead of the selected ones.
+- **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
+  an array of arrays. A later change could overwrite a checkpoint, or the array given
+  to `freeze!`.
+
 ## 0.2.286
 
 - JAX, C++, JavaScript and FlatPPL each have a package: `ReactiveKernelsJAX`,
