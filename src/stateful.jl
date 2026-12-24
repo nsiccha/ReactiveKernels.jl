@@ -999,21 +999,15 @@ end
 
 # An instance's own copy of a slot's value: of an array and of the arrays that
 # an array, a tuple or a named tuple holds, so that no write to one instance
-# reaches another.
+# reaches another. It has the value's type, which the slot is made for: the
+# `copy` of a view or an adjoint is an `Array`.
 _copy_slot_value(value) = value
 _copy_slot_value(value::Union{Tuple,NamedTuple}) = map(_copy_slot_value, value)
 function _copy_slot_value(value::AbstractArray)
-    _slot_holds_arrays(eltype(value)) || return copy(value)
-    if !(value isa Array)
-        # An array of arrays that cannot be written, such as a static vector.
-        result = map(_copy_slot_value, value)
-        return result isa typeof(value) ? result : copy(value)
-    end
+    # Copied as a whole, views that share an array share its one copy.
+    _slot_holds_arrays(eltype(value)) && return deepcopy(value)::typeof(value)
     result = copy(value)
-    for i in eachindex(result, value)
-        isassigned(value, i) && (result[i] = _copy_slot_value(value[i]))
-    end
-    result
+    result isa typeof(value) ? result : deepcopy(value)::typeof(value)
 end
 # Whether an array of this element type can hold an array.
 _slot_holds_arrays(T) = !isbitstype(T) &&
@@ -1021,11 +1015,11 @@ _slot_holds_arrays(T) = !isbitstype(T) &&
 
 # The same into the arrays `destination` already has. An array of arrays gets
 # new ones: its entries may be one array (`fill(zeros(2), 3)`), which would keep
-# only the last entry written.
+# only the last entry written. So does a view, whose array another value may hold.
 _copy_slot_value!(destination, source) = _copy_slot_value(source)
 function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
-    axes(destination) == axes(source) && !_slot_holds_arrays(eltype(source)) ||
-        return _copy_slot_value(source)
+    axes(destination) == axes(source) && parent(destination) === destination &&
+        !_slot_holds_arrays(eltype(source)) || return _copy_slot_value(source)
     copyto!(destination, source)
 end
 # Inlined, so that a slot's tuple of arrays is not boxed for the call.

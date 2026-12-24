@@ -201,6 +201,17 @@ end
     return total
 end
 @testset "a changed index is checked" begin
+    # `k` is the row's group only where nothing else gives it a value.
+    group(cell) = get(ReactiveKernels._plate_cell_definitions!(Dict{Symbol,Any}(), cell), :k, nothing)
+    @test group(:(k = gi; a[k])) == :gi
+    @test group(:(k = gi; a[2] = k; r.k = 1)) == :gi
+    for cell in (:(k = gi; k += 1), :(k = gi; (k, m) = r), :(k = gi; (; k) = r), :(k = gi; (m, k...) = r),
+                 :(k = gi; h(k) = a[k]), :(k = gi; h = k -> a[k]), :(k = gi; (function h(k) a[k] end)),
+                 :(k = gi; let k = 4; a[k]; end), :(k = gi; let (; k) = r; a[k]; end),
+                 :(k = gi; for k in 1:3; a[k]; end), :(k = gi; for (; k) in r; a[k]; end),
+                 :(k = gi; sum(a[k] for k in 1:3)), :(k = gi; [a[k] for (m, k...) in r if m]))
+        @test group(cell) === nothing
+    end
     alpha = [1.0, 2.0, 3.0]
     for (spec, factor) in ((row_next, 1.0), (row_pair, 2.0)), k in (prepare(spec), prepare_nonallocating(spec, [1, 2], alpha))
         @test k([1, 2], alpha) == factor * 5.0

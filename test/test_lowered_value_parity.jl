@@ -50,6 +50,16 @@ end
     e::Float64 = sum(abs2, p.pos) + sum(abs2, p.mom)
     return e
 end
+@kernel lvp_tail(x::Vector{Float64}) = begin
+    q = view(x, 2:3)
+    e::Float64 = sum(q)
+    return e
+end
+const LvpView = typeof(view([1.0], 1:1))
+@kernel lvp_views(p::Tuple{LvpView,LvpView}) = begin
+    e::Float64 = sum(p[1]) + sum(p[2])
+    return e
+end
 @kernel lvp_ragged(rows::Vector{Vector{Float64}}) = begin
     e::Float64 = sum(sum, rows)
     return e
@@ -237,6 +247,27 @@ end
         filled = make(lvp_ragged)(fill([0.0, 0.0], 3))
         copyto!(filled, make(lvp_ragged)([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]))
         @test get!(filled, lvp_ragged.rows) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+
+        # Views keep their type, in a copy, a checkpoint and a frozen value.
+        x = [1.0, 2.0, 3.0]
+        views = make(lvp_views)((view(x, 1:2), view(x, 2:3)))
+        other = copy(views)
+        x[2] = 5.0
+        @test get!(other, lvp_views.p) == ([1.0, 2.0], [2.0, 3.0])
+        @test get!(other, lvp_views.e) == 8.0
+        @test copyto!(views, other) === views
+        @test get!(views, lvp_views.p) == ([1.0, 2.0], [2.0, 3.0]) && x == [1.0, 5.0, 3.0]
+
+        # A computed view, in a copy and a checkpoint.
+        state = make(lvp_tail)([1.0, 2.0, 3.0])
+        @test get!(state, lvp_tail.e) == 5.0
+        other, saved = copy(state), checkpoint(state, (lvp_tail.q,))
+        mutate!(v -> (v[2] = 9.0), state, lvp_tail.x)
+        @test get!(state, lvp_tail.e) == 12.0
+        @test get!(other, lvp_tail.e) == 5.0
+        @test only(values(saved)) == [2.0, 3.0]
+        mutate!(v -> (v[3] = 4.0), other, lvp_tail.x)
+        @test get!(other, lvp_tail.e) == 6.0
     end
 end
 

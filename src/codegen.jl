@@ -7568,13 +7568,14 @@ end
 # argument leave a name unknown (`nothing`).
 function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return definitions
-    unknown(names) = foreach(n -> definitions[n] = nothing, names)
+    # Every name in a target, such as `(; k)`, `(m, k...)` or `h(k)`: one too many
+    # only keeps a check. `x[i] = v` and `x.f = v` assign no name.
+    unknown(target) = Meta.isexpr(target, (:ref, :.)) ||
+        foreach(n -> definitions[n] = nothing, _kernel_collect_symbols!(Set{Symbol}(), target))
     if ex.head === :(=) && ex.args[1] isa Symbol
         definitions[ex.args[1]] = haskey(definitions, ex.args[1]) ? nothing : ex.args[2]
-    elseif _kernel_assignment_head(ex.head)
-        unknown(_lhs_symbols!(Set{Symbol}(), ex.args[1]))
-    elseif ex.head in (:->, :function)
-        unknown(_kernel_collect_symbols!(Set{Symbol}(), ex.args[1]))
+    elseif _kernel_assignment_head(ex.head) || ex.head in (:->, :function)
+        unknown(ex.args[1])
     end
     foreach(a -> _plate_cell_definitions!(definitions, a), _assignment_children(ex))
     # After its header, which reads as an assignment.
@@ -7582,7 +7583,7 @@ function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
         for header in (ex.head === :for ? ex.args[1:1] : ex.args[2:end])
             specs = Meta.isexpr(header, (:block, :filter)) ? header.args : Any[header]
             for spec in specs
-                Meta.isexpr(spec, :(=), 2) && unknown(_lhs_symbols!(Set{Symbol}(), spec.args[1]))
+                Meta.isexpr(spec, :(=), 2) && unknown(spec.args[1])
             end
         end
     end
@@ -7596,7 +7597,7 @@ end
 # every cell can raise, which keeps the loop from becoming vector code.
 function _plate_row_reads(loop, direct::Set{Symbol}, shared)
     definitions = _plate_cell_definitions!(Dict{Symbol,Any}(), loop)
-    bound = _local_symbols!(Set{Symbol}(), loop)
+    bound = union!(_local_symbols!(Set{Symbol}(), loop), keys(definitions))
     checks = Any[]
     # What a name stands for: through its one definition, `identity` and the
     # block of an unchecked read (`_inbounds_value`).
