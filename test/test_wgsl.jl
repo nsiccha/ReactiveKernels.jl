@@ -288,6 +288,33 @@ end
     end
 end
 
+# Views, reshaped arrays and `m'` around each other as factors.
+@kernel wgsl_wrapped(x::Vector{Float64}, m::Matrix{Float64}, k::Int) = begin
+    b = reshape(view(x, 1:4), 2, 2)
+    out::Matrix{Float64} = m * b
+    turned::Matrix{Float64} = b' * view(m, :, 1:2)
+    part = view(reshape(view(x, 1:6), 3, 2), k:k+1, :)
+    within::Matrix{Float64} = part * m
+    again::Matrix{Float64} = m * reshape(part, 2, 2)
+    column::Vector{Float64} = reshape(view(x, 3:6), 2, 2)' * view(m, 1, :)
+    lower::Matrix{Float64} = LowerTriangular(b) * m'
+    summed = b .+ part
+end
+@testset "wgsl_source: products of views and reshaped arrays" begin
+    want = (:out, :turned, :within, :again, :column, :lower, :summed)
+    m = [1.0 0.5; 0.25 2.0]
+    source = wgsl_source(wgsl_wrapped, ones(6), m, 1; want, shared = (:m,))
+    if rk_wgsl_available(source)
+        given = [([0.3, 0.1, 0.2, 0.4, -1.5, 2.5], 1), ([1.5, -2.0, 0.25, 3.0, 0.125, 4.0], 2)]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(given)), m, k = last.(given)), 2)
+        native = [prepare(wgsl_wrapped; want)(x, m, k) for (x, k) in given]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, (vec(collect(w[k])) for w in native)); rtol = 2e-6)
+        end
+    end
+end
+
 # A whole population in one item: random effects from a Cholesky factor, a curve for
 # each subject, and percentiles across subjects at every time.
 wgsl_phi(x) = x == 0 ? one(x) : -expm1(-x) / x

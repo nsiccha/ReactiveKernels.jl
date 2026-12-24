@@ -2,18 +2,19 @@
 # with a vector. Base's own call BLAS, or keep blocks of a large product on the heap.
 
 const _Turned = Union{LinearAlgebra.Adjoint{<:Number,<:DeviceArray{<:Number,2}}, LinearAlgebra.Transpose{<:Number,<:DeviceArray{<:Number,2}}}
-const _Lower = Union{LinearAlgebra.LowerTriangular{<:Number,<:Union{DeviceArray,_Turned}}, LinearAlgebra.UnitLowerTriangular{<:Number,<:Union{DeviceArray,_Turned}}}
-const _Upper = Union{LinearAlgebra.UpperTriangular{<:Number,<:Union{DeviceArray,_Turned}}, LinearAlgebra.UnitUpperTriangular{<:Number,<:Union{DeviceArray,_Turned}}}
+const _OtherMatrix = Union{_Turned, _Viewed{<:Number,2}}
+const _Square = Union{DeviceArray{<:Number,2}, _OtherMatrix}
+const _Lower = Union{LinearAlgebra.LowerTriangular{<:Number,<:_Square}, LinearAlgebra.UnitLowerTriangular{<:Number,<:_Square}}
+const _Upper = Union{LinearAlgebra.UpperTriangular{<:Number,<:_Square}, LinearAlgebra.UnitUpperTriangular{<:Number,<:_Square}}
 const _Triangle = Union{_Lower, _Upper}
-const _OtherMatrix = Union{_Turned, SubArray{<:Number,2,<:DeviceArray}, Base.ReshapedArray{<:Number,2,<:DeviceArray},
-    PermutedDimsArray{<:Number,2,<:Any,<:Any,<:DeviceArray}}
-const DeviceVector{T} = Union{DeviceArray{T,1}, SubArray{T,1,<:DeviceArray}, Base.ReshapedArray{T,1,<:DeviceArray}}
+const DeviceVector{T} = Union{DeviceArray{T,1}, _Viewed{T,1}}
 @inline _arena(t::_Triangle) = _arena(parent(t))
 
 # The entry in row `i` and column `j` of a matrix, or `i` of a vector. All are in range.
 @inline _at(x::AbstractVector, i::Int, j::Int) = _read(x, i)
 @inline _at(m::DeviceArray{<:Any,2}, i::Int, j::Int) = _read(m, i + size(m, 1) * (j - 1))
-@inline _at(m::Base.ReshapedArray{<:Any,2,<:DeviceArray}, i::Int, j::Int) = _read(parent(m), i + size(m, 1) * (j - 1))
+@inline _at(m::Within{<:Any,2}, i::Int, j::Int) = _at(m.array, i, j)
+@inline _at(m::Base.ReshapedArray{<:Any,2}, i::Int, j::Int) = _read(parent(m), i + size(m, 1) * (j - 1))
 @inline _at(m::LinearAlgebra.Adjoint{<:Any,<:AbstractMatrix}, i::Int, j::Int) = adjoint(_at(parent(m), j, i))
 @inline _at(m::LinearAlgebra.Transpose{<:Any,<:AbstractMatrix}, i::Int, j::Int) = _at(parent(m), j, i)
 @inline _at(m::LinearAlgebra.AbstractTriangular, i::Int, j::Int) = _at(parent(m), i, j)
@@ -51,5 +52,4 @@ end
 for A in (:_OtherMatrix, :_Triangle)
     @eval @inline Base.:*(a::$A, x::DeviceVector{<:Number}) = _product(a, x, (size(a, 1),))
 end
-@inline Base.:*(a::DeviceArray{<:Number,2}, x::Union{SubArray{<:Number,1,<:DeviceArray},Base.ReshapedArray{<:Number,1,<:DeviceArray}}) =
-    _product(a, x, (size(a, 1),))
+@inline Base.:*(a::DeviceArray{<:Number,2}, x::_Viewed{<:Number,1}) = _product(a, x, (size(a, 1),))

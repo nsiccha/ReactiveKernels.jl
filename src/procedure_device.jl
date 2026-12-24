@@ -117,7 +117,7 @@ _last_name(f) = f isa Symbol ? f : f isa GlobalRef ? f.name :
 _names_number_type(x) = (name = _last_name(x); name isa Symbol && isdefined(Base, name) &&
     (T = getglobal(Base, name); T isa Type && T <: Number))
 # What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
-const _DeviceColumn = Union{Number,ProceduresDevice.DeviceArray{<:Number,1},Base.ReshapedArray{<:Number,1,<:ProceduresDevice.DeviceArray}}
+const _DeviceColumn = Union{Number,ProceduresDevice.DeviceVector{<:Number}}
 for f in (:vcat, :_native_vcat)
     @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Number...) =
         ProceduresDevice.made(arena, Base.vect, a, others...)
@@ -247,6 +247,7 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
     all(a -> !(a isa Expr) || a.head === :inbounds || a.head === :(=) && Meta.isexpr(a.args[1], :ref, 2) && a.args[1].args[1] isa Symbol, ex.args)
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
+@inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)
 @inline function _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N}
     arena = ProceduresDevice._arena(value)
     ProceduresDevice.store_all!(ProceduresDevice.allocate(arena, T, size(value)::NTuple{N,Int}), value)

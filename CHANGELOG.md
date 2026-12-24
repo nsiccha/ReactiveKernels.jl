@@ -55,7 +55,8 @@ are recorded in the git history only.
   Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
   of a draw.
 - The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
-  `sortperm`, `median` and `quantile`, products of matrices, also with
+  `sortperm`, `median` and `quantile`, products of matrices, also of views and
+  reshaped arrays such as `reshape(view(x, 1:4), 2, 2)`, and with
   `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
   chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
   simulate a whole population and give percentiles across its subjects.
