@@ -56,6 +56,27 @@ end
     pairs_of = sum(first, [(x, 2x) for x in xs])
     small = sum([Int32(2) for x in xs])
 end
+# Kernels that call one with comprehensions, whose code has names of its own: other
+# names than the caller's, the same ones in another order, and called twice.
+@kernel reads_at(steps::Vector{Float64}, k::Float64) = begin
+    lengths = [2.0 * s for s in steps]
+    reads = [exp(-k * l) for l in lengths]
+    return reads
+end
+@kernel steps_down(p::Float64, q::Float64) = begin
+    out = [p - q * i for i in 1:3]
+    return out
+end
+@kernel calls_reads(x::Vector{Float64}, rate::Float64) = begin
+    out = reads_at(x, rate) .* 1.5
+end
+@kernel calls_swapped(q::Float64, p::Float64) = begin
+    out = steps_down(q, p) .* 1.0
+end
+@kernel calls_twice(k::Float64, steps::Vector{Float64}) = begin
+    once = reads_at(steps, k)
+    out = once .+ reads_at(once, 2.0 * k)
+end
 # A division by an exponential is rewritten to a call that takes the exponential
 # as an argument.
 @kernel log_scale(x::Vector{Float64}, s::Float64) = begin
@@ -140,11 +161,24 @@ end
     inputs = (a[2], xs[:, 2])
     @test all(map(isapprox, values(alone(inputs...)), values(interpret(p, inputs...))))
     @test bytes_of(alone, inputs) == 0
-    extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
     numbers = fill(-1, 3)
     results = map(x -> destination(x, 3), values(interpret(p, a[1], xs[:, 1])))
-    extension.launch_kernel!(m, numbers, results, (a, xs))
+    launch!(KernelAbstractions.CPU(), m, numbers, results, (a, xs))
     @test all(iszero, numbers) && results[5] ≈ [interpret(p, a[s], xs[:, s]).total for s in 1:3]
+end
+
+@testset "a kernel with comprehensions, called by a kernel" begin
+    x = [1.0 2.0; 0.5 1.5]
+    for (kernel, inputs, types) in ((calls_reads, (x, [0.3, 0.7]), (V, Float64)),
+                                    (calls_swapped, ([10.0, 4.0], [1.0, 0.5]), (Float64, Float64)),
+                                    (calls_twice, ([0.3, 0.7], x), (Float64, V)))
+        p = Procedure(:outer; inputs = [:a => types[1], :b => types[2]], outputs = :out,
+            body = [Call(:out, KernelCallee(kernel; want = :out), (:a, :b))])
+        check(p, 2, inputs)
+        first_item = map(i -> i isa Matrix ? i[:, 1] : i[1], inputs)
+        @test only(values_of(interpret(p, first_item...))) ≈ prepare(kernel; want = :out)(first_item...)
+        @test occursin("fn ", string(wgsl_source(kernel, first_item...; want = :out)))
+    end
 end
 
 @testset "comprehensions over pairs, and those the arena leaves to Julia" begin
@@ -193,18 +227,73 @@ end
     end
 end
 
-@testset "through KernelAbstractions" begin
+# The package's functions that make a vector take it from the slot's storage: as a
+# callee of a method, in a kernel's own text, and in an expression with a function
+# of its own.
+@kernel nudged(key::Int64, step::Int64, q::Vector{Float64}) = begin
+    p = random_normals(random_fold(key, step), 3, length(q))
+    q_new = q .+ 0.5 .* p .+ random_uniforms(key, 0, length(q))
+    parts = [sum(random_normals(key, 10 * j, 2)) for j in 1:3]
+    e = sum(abs2, p) / 2 + sum(parts)
+end
+@kernel jittered(key::Int64, q::Vector{Float64}) = begin
+    q_new = q .+ ReactiveKernels.random_normals(key, 3, length(q))
+end
+@kernel positives(key::Int64, n::Int64) = begin
+    above = count(>(0.0), random_normals(key, 0, n))
+end
+@testset "draws in a slot's storage" begin
+    draw(f) = FunctionCallee(nameof(f), f)
+    p = Procedure(:drawn; inputs = [:key => Int, :step => Int, :q => V, :n => Int, :shape => Float64, :e => Float64], outputs = (:q, :e, :z, :u, :g),
+        body = [Repeat(:step, [Call((:q, :e), KernelCallee(nudged; want = (:q_new, :e)), (:key, :k, :q))]; index = :k),
+            Call(:z, draw(random_normals), (:key, :step, :n)), Call(:u, draw(random_uniforms), (:key, :step, :n)),
+            Call(:g, draw(random_gammas), (:key, :step, :n, :shape))])
+    # The numbers of ordinary Julia for the same key and counter, one key per slot.
+    check(p, 3, ([7, -8, 2^40 + 9], [2, 1, 3], [0.1 0.2 0.3; 1.0 2.0 3.0; 0.0 0.5 -0.5], 4, 1.5, 0.0))
+    # Called with the module, and in a method that holds no number of their type.
+    named = Procedure(:named; inputs = [:key => Int, :q => V], outputs = (:q,), body = [Call(:q, KernelCallee(jittered; want = :q_new), (:key, :q))])
+    check(named, 3, ([7, -8, 9], [0.1 0.2 0.3; 1.0 2.0 3.0]))
+    counting = Procedure(:counting; inputs = [:key => Int, :n => Int], outputs = (:above,), body = [Call(:above, KernelCallee(positives; want = :above), (:key, :n))])
+    numbers, above = fill(-1, 3), zeros(Int, 3)
+    launch!(prepare_device(counting, 3; storage = storage_needed(counting, 7, 4)), numbers, (above,), ([7, -8, 9], 4))
+    @test all(iszero, numbers) && above == [interpret(counting, key, 4) for key in (7, -8, 9)]
+end
+
+@testset "on a backend of KernelAbstractions that the caller names" begin
     # The kernel over the slots on the CPU: what a GPU runs, with ordinary arrays.
-    extension = Base.get_extension(ReactiveKernels, :ReactiveKernelsKernelAbstractionsExt)
-    slots = 5
+    on, slots = KernelAbstractions.CPU(), 5
     target = KernelCallee(spring; want = (:energy, :force))
     p = Procedure(:once; inputs = [:q => V, :k => V], outputs = (:energy, :force), body = [Call((:energy, :force), target, (:q, :k))])
     q, k = [sin(i * s) for i in 1:3, s in 1:slots], [1.0, 4.0, 0.5]
     m = prepare_device(p, slots; storage = storage_needed(p, q[:, 1], k))
     numbers, results = fill(-1, slots), (zeros(slots), zeros(3, slots))
-    extension.launch_kernel!(m, numbers, results, (q, Shared(k)))
+    launch!(on, m, numbers, results, (q, Shared(k)))
     @test all(iszero, numbers) && results[2] ≈ -k .* q && results[1] ≈ vec(sum(k .* q .^ 2; dims = 1)) ./ 2
-    @test_throws DimensionMismatch extension.launch_kernel!(m, numbers, results, (q[:, 1:4], Shared(k)))
+    @test_throws DimensionMismatch launch!(on, m, numbers, results, (q[:, 1:4], Shared(k)))
+end
+
+# Arrays made from numbers and reductions along a dimension, in the kernel a GPU
+# runs, for a state that stays, with the storage worked out from the steps.
+@kernel centred(q::Vector{Float64}, a::Float64, n::Int64) = begin
+    table = q .* [1.0 a] .+ zeros(n, 2)
+    q_new = q .- vec(sum(table; dims = 2)) ./ 4 .+ vcat(a, ones(n - 1))
+    low = sum(table[argmin(table; dims = 2)])
+end
+@testset "arrays made from numbers, in a state that stays" begin
+    p = Procedure(:centring; inputs = [:q => V, :low => Float64, :a => Float64, :n => Int, :steps => Int], outputs = (:q, :low),
+        body = [Repeat(:steps, [Call((:q, :low), KernelCallee(centred; want = (:q_new, :low)), (:q, :a, :n))])])
+    q, a, steps, keep = [sin(i * s) for i in 1:3, s in 1:4], [0.5, -1.0, 2.0, 0.0], [2, 0, 1, 3], (; q = zeros(3))
+    storage = storage_bound(p, q[:, 1], 0.0, a[1], 3, 1; keep)
+    @test all(last.(storage) .>= last.(storage_needed(p, q[:, 1], 0.0, a[1], 3, 3; keep)))
+    m = prepare_device(p, 4; storage, keep)
+    keep!(m, :q, q)
+    numbers, low, expected = fill(-1, 4), zeros(4), [(; q = q[:, s], low = 0.0) for s in 1:4]
+    for _ in 1:2
+        launch!(KernelAbstractions.CPU(), m, numbers, (m.kept.q, low), (m.kept.q, copy(low), a, 3, steps))
+        expected = [interpret(p, x.q, x.low, a[s], 3, steps[s]) for (s, x) in enumerate(expected)]
+        @test all(iszero, numbers)
+        @test kept(m, :q) ≈ stack(x.q for x in expected) && low ≈ [x.low for x in expected]
+    end
 end
 
 end

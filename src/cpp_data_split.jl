@@ -90,7 +90,7 @@ function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
         outputs = [canon_id(g, v.id) for v in r.outputs]
         inputs = [known[canon_id(g, v.id)] for v in r.inputs]
         all(id -> id in bound || haskey(known, id) && _cpp_same_values(s.read[id], inputs), outputs) && continue
-        values = Dict{ValueId,Any}(canon_id(g, v.id) => x.value for (v, x) in zip(r.inputs, inputs))
+        values = Dict{ValueId,Any}(canon_id(g, v.id) => x.value for (v, x) in _zip(r.inputs, inputs))
         ctx.ownership = _CppOwnership()
         child, depth = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}()), length(ctx.stack)
         translated = try
@@ -106,7 +106,7 @@ function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
         loops = !translated || any(l -> _cpp_runs_loop(s, l), child.lines)
         allocates = !translated || _cpp_may_allocate(child, child.lines)
         dependent = any(x -> x.dependent, inputs)
-        for (i, (v, id)) in enumerate(zip(r.outputs, outputs))
+        for (i, (v, id)) in enumerate(_zip(r.outputs, outputs))
             id in bound && continue
             value = translated ? values[id] : _CppValue("", types[i], true)
             # Later recipes read it under a name, as an entry reads its inputs.
@@ -118,7 +118,7 @@ function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
     end
     s
 end
-_cpp_same_values(a, b) = length(a) == length(b) && all(((x, y),) -> x === y, zip(a, b))
+_cpp_same_values(a, b) = length(a) == length(b) && all(((x, y),) -> x === y, _zip(a, b))
 
 # Make the data-only values `ids` inputs of the varying cut. Later recipes read
 # each as an entry reads its inputs, borrowed, so an array that only passes one
@@ -341,7 +341,7 @@ function _cpp_data_split(spec, data, have, want, types, keep)
     varying = extract(exposed; have = (have_names..., prepared...), want = Tuple(v.name for v in wants))
     isempty(prepared) && return CppDataSplit(nothing, varying, prepared, types)
     all_types = merge(types, NamedTuple{Tuple(prepared)}(Tuple(_cpp_prepared_type(known[id], name)
-                                                               for (id, name) in zip(ids, prepared))))
+                                                               for (id, name) in _zip(ids, prepared))))
     CppDataSplit(extract(exposed; have = Tuple(v.name for v in inputs), want = Tuple(prepared)),
                  varying, prepared, all_types)
 end

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.288
+## 0.2.292
 
 - **Fixed, wrong results:** a local function of a `jax_source` module reads the variables
   around it when it is called, as in Julia. It used their values from where it was made,
@@ -39,7 +39,7 @@ are recorded in the git history only.
     later. It is one variable in Julia, and the module had two.
 - A function written where it is called, `(y -> y * c)(3.0)`, has a translation.
 
-## 0.2.287
+## 0.2.291
 
 - **Fixed, wrong results:** nine kinds of programs of `jax_source` gave other numbers than
   Julia, or a number where Julia throws. Export a module again to get this.
@@ -64,6 +64,142 @@ are recorded in the git history only.
   itself changes from an integer to a float.
 - `prepare_data` code that writes to an array through a name that is a second name in only
   one branch, through an adjoint, or by `sort!` of a view is refused. It gave a wrong number.
+
+## 0.2.290
+
+- **Fixed, wrong results:** five kinds of programs of `cpp_source` gave other
+  numbers than Julia.
+  - A Bool times a float that is infinite or NaN gave NaN. As in Julia, `false * x`
+    is now zero, so `sum((y .== 0) .* log.(p))` leaves out the entries where `p`
+    is 0 and `y` is not. `false + -0.0` stays `-0.0`. Complex numbers follow the
+    same rule.
+  - `a * b * x` and `a + b + x` of numbers of several types used the widest type
+    from the start. Each step now has the type of its two operands, so two `Int32`
+    wrap before they meet an `Int64`, as in Julia.
+  - A loop over `zip(y, ...)`, or over `enumerate(y)` with one name for the pair,
+    did not see what its body wrote into `y`.
+  - A loop over a vector of tuples or complex numbers read an entry again after its
+    body had written it. Julia keeps the value it read first.
+  - `b[f(s)] += v` called `f` twice, which showed where `f` changes `s`. It now calls
+    it once.
+- **Fixed:** in the default runtime of `cpp_source`, a loop whose body assigns the
+  name of the array it runs over, as in `for v in y; y = y .+ 1.0; end`, read
+  freed memory. The loop now reads a copy. It is refused where the body also
+  writes entries of that array. The portable runtime was not affected.
+
+## 0.2.289
+
+- `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
+  `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
+  work in the device form of a method. The positions are `CartesianIndex`es, as in
+  Julia: `getindex.(vec(at), 2)` and `B[at]` read them. `argmin`, `findmin` and
+  `findmax` of a vector translate to JAX and C++ too, where they were refused.
+- `prepare_nonallocating` keeps the storage of these six functions, positions
+  included. Before, each call allocated their results.
+- The device form takes `sum`, `prod`, `maximum` and `minimum` along `dims`.
+- In the device form, an array that a kernel makes out of numbers alone stands in
+  the arena too: `[a, b]`, `Float64[a, b]`, `[a b; c d]`, `zeros(n)`, `ones(n)`,
+  `fill(a, n)`, `vcat(1, x)` and a dotted call over ranges. Each call allocated
+  it before, although a method prepared with `prepare_nonallocating` should not,
+  and `wgsl_source` refused such a kernel.
+- A kernel that calls a kernel with a comprehension in it works in the device form
+  and in `wgsl_source`. Both stopped with an `UndefVarError` before when the called
+  kernel names its inputs differently.
+- `wgsl_source` prints `vcat` of vectors with different element types, and names
+  the problem where an item chooses between arrays of different types. Both
+  stopped with an error about a missing field.
+- `js_source` translates `vcat` with a `BitVector`, such as `vcat(x .> 0, y .> 0)`.
+- `DeviceGradient` takes arrays, and tuples and named tuples of them, after the
+  parameters, one value per item: `slope(q, control)`. They are constants of the
+  derivative. A density that writes into one is refused.
+- `prepare_device(…; keep = (; q = zeros(3)))` keeps named values in the items'
+  storage from one launch to the next. `method.kept.q` stands for the value among
+  the inputs and the results of `launch!`, `keep!` sets it and `kept` reads it.
+- A method cut at a gradient (`cut_at`) copies less between the gradients: it
+  keeps its arrays in the items' storage, and none that no later step reads. For
+  an HMC transition with 100 parameters, a launch copies 3.2 kB per chain instead
+  of 8.9 kB, and 40,000 chains on an RTX 5060 Ti take 71 ms instead of 121 ms.
+- A `Shared` array inside a tuple that a method's kernels hand on stays shared.
+  Before, every item got a copy.
+- `launch!(backend, method, …)` runs on the KernelAbstractions backend you name.
+  `launch!(CPU(), …)` runs the kernel of a GPU on the threads of the CPU.
+- `storage_bound(procedure, inputs…)` works out the storage an item can need from
+  the steps, for every branch of the method and any number of passes.
+  `storage_needed` still measures one run.
+- `random_uniforms`, `random_normals` and `random_gammas` draw into an item's
+  storage in the device form, as a call of a method and inside a kernel. Before,
+  they allocated a vector on every call, which a GPU refuses.
+- The guide has a page on this form, "Methods for many items at once".
+- **Fixed, wrong results:** `merge` and `compose` did not notice that a name has
+  two computations when a kernel came from an object, as `extract(object; want = :y)`
+  or `object.y` gives it. They used one and ignored the other. They refuse it now,
+  as for any other kernel.
+- **Fixed, wrong results:** a `scan` in a program of `prepare_nonallocating` could
+  give other numbers than in `prepare`. Affected is a step that calls a
+  `@traceable` helper with a loop in it, passes it an expression or a field of the
+  state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
+  it returns as the next state or as an output. The next step could then write over
+  that array while it was still read. Versions 0.2.281 to 0.2.288 have this
+  error, and earlier ones may have it too. A call with plain names, as in
+  `damped(s, n)`, was right there.
+- `cpp_source` translates arrays with three axes inside a kernel, in both
+  runtimes: `zeros(m, n, k)`, comprehensions, `reshape`, broadcasts, reductions,
+  and reading, replacing and adding to a slice along each axis. In the portable
+  runtime a method may carry one, and an open call may return one beside other
+  results. An input or result of the C++ function still has at most two axes.
+- A kernel that stores into the array a call gives and uses the result, as in
+  `(zeros(n) .= x) .+ 1`, runs natively. It threw an `UndefVarError` before.
+- **Fixed, wrong results:** a slurped name in a kernel, such as `rest` in
+  `a, rest... = x`, is a local variable of the kernel. Before, it was a global
+  variable of a module: calls on several threads shared it, so one could read what
+  another wrote. A name such as `values`, which Julia exports, could not be
+  assigned.
+- **Fixed, wrong results:** in the exception runtime of `cpp_source`, a Boolean
+  read from a matrix the kernel owns (`old = A[i, j]`) keeps its value when that
+  entry is written later. Before, it changed with the entry.
+- **Fixed, wrong results:** in `cpp_source`, `A[:, j] .= sum(A)` computes the number
+  once, before it stores an entry. Before, each entry computed it again and read entries already stored.
+  An array on the right, as in `A[:, j] .+= cumsum(x)`, is computed once as well.
+- `(; values) = x` in a block of a kernel works where Julia exports a function of
+  that name. `prepare` refused it with a syntax error.
+- In `prepare_nonallocating`, `zero(x)` of an array reuses one array, as
+  `zero.(x)` did. So does a line of a scan's step that is a single call, such as
+  `z = cumsum(state)`, `-state`, or `copy(state)` and `sort(state)` of a vector,
+  which made a new array at every iteration.
+- **Fixed, wrong results:** in `prepare_nonallocating`, a scan's step may put an
+  array it computed, or its state, into an array of arrays, as in
+  `fill(0.5 .* state, 1)`. Later iterations overwrote the arrays of earlier ones,
+  in 0.2.280 and possibly before it.
+- `cpp_source` translates a sum over several indices with a condition,
+  `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`.
+- **Fixed, wrong results:** in `cpp_source`, in a sum over several indices such as
+  `sum(i * j for i in 1:n, j in 1:i)`, the second range read the first index. In
+  Julia it reads the variable `i` of the kernel, and so does C++ now. Such a sum
+  also adds its terms in Julia's order, first index fastest, so its last digits
+  agree with the native kernel's.
+- The compiled code of the C++ printer survives loading packages that add
+  methods to `zip` and `foreach`, such as JSON and DataStructures.
+
+## 0.2.288
+
+- **Fixed, wrong results:** a static Enzyme gradient of generated C++ was wrong, without an
+  error or a status, where a branch only compares the result of a derivative rule. One such
+  case is the normal log-CDF in `truncated.(family_by.(code, Normal(mu, 1.0), Gamma(2.0, mu)), lo, hi)`,
+  which picks the formula for the interval by it. The gradient got the rule's derivative times
+  the rule's value added, once for each such call. The values were right, and so were the
+  gradients of a rule whose result enters the value. This holds for `cpp_source`, `cpp_entry` and
+  `cpp_data_split` with rules that return a number. **Export such a gradient again to get this.**
+
+## 0.2.287
+
+- `flatppl_source` translates a plate that iterates a number beside its vectors
+  when a cell makes a small vector or runs a scan, as in
+  `plate(w, a) do p, s; r = [p]; s * r[1]; end`. Before, this stopped with
+  `a plate whose cells need whole arrays must iterate over vectors`, unless the
+  cell captured the number.
+- It also translates a plate whose cells all return the same value, such as a
+  constant log-Jacobian. Before, this stopped with
+  `plate result has no matching axis`.
 
 ## 0.2.286
 

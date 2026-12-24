@@ -138,7 +138,11 @@ function _pr_index_run_schedule(reverse, runs, prepared, shadow, params, batched
         # Names depend on compiler bindings, not on run counts or fresh gensyms.
         run, lo, hi = (Symbol(cells, suffix) for suffix in (:_run, :_run_lo, :_run_hi))
         cached = Dict(op => Symbol(cells, :_read_, i) for (i, op) in enumerate(spec.operands))
-        affected = unique([prepared[op] for op in spec.operands if haskey(shadow, prepared[op])])
+        affected = Symbol[]
+        for op in spec.operands
+            p = prepared[op]
+            haskey(shadow, p) && !(p in affected) && push!(affected, p)
+        end
         sums = Dict(shadow[p] => Symbol(cells, :_sum_, i) for (i, p) in enumerate(affected))
         reads = Ref(0)
         used = Set{Symbol}()
@@ -162,7 +166,7 @@ function _pr_index_run_schedule(reverse, runs, prepared, shadow, params, batched
                      Expr(:for, :($linear = $lo:$hi), cell))
         initial = Any[:($(cached[op]) = $(GlobalRef(Base.Broadcast, :_broadcast_getindex))(
             $op, Base.CartesianIndex($lo))) for op in spec.operands]
-        append!(initial, [:($(sums[shadow[p]]) = 0.0) for p in affected])
+        append!(initial, Any[:($(sums[shadow[p]]) = 0.0) for p in affected])
         final = Any[:($(GlobalRef(@__MODULE__, :_pr_shadow_add!))(
             $(shadow[p]), $lo, $(sums[shadow[p]]))) for p in affected]
         runbody = quote

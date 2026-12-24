@@ -6,7 +6,9 @@ using ReactiveKernels, Test
 # DataStructures (loaded with Distributions) extends `zip` and its dictionary
 # iteration, CategoricalArrays extends `similar` for its element type,
 # FillArrays extends `broadcasted`, and BayesianRegressionModels gives its
-# components (`Function`s) a `nameof` and a `parentmodule`. Each invalidated
+# components (`Function`s) a `nameof` and a `parentmodule`. StaticArrays extends
+# `convert` to a `Vector`, FillArrays `all`, and CategoricalArrays `isequal`
+# between a level and a plain value. Each invalidated
 # lowering, `build_kernel` and gradient preparation from RK's image, so a
 # first small BRM model took minutes to its first gradient (snag
 # rkbrmi-small-mod-28bf1629). A fresh process prepares a gradient, then
@@ -50,14 +52,17 @@ guard_predicate(x::Int) = x > 0
 RK._any_of(guard_predicate, Any[1, 2])
 
 rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && mi.def.module === RK
-function invalidated(definition)
+# `extended`: the function of RK's own that `definition` adds a method to. Its
+# fallback's own instance always goes, because the new method now answers some
+# of that instance's calls; what counts is that no caller goes with it.
+function invalidated(definition, extended = nothing)
     log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
     try
         Core.eval(Main, definition)
     finally
         ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
     end
-    length(unique(filter(rk_owned, log)))
+    length(unique(filter(mi -> rk_owned(mi) && mi.def.name !== extended, log)))
 end
 
 shapes = Any[
@@ -99,9 +104,36 @@ shapes = Any[
     end,
     "BayesianRegressionModels parentmodule" =>
         :(Base.parentmodule(::GuardComponent) = Main),
+    "CategoricalArrays similar(range, T, dims)" =>
+        :(Base.similar(A::AbstractRange, ::Type{GuardLevel{T}},
+                       dims::NTuple{N,Int} = size(A)) where {T,N} =
+            Array{GuardLevel{T},N}(undef, dims)),
+    "StaticArrays convert(Vector, A)" => quote
+        struct GuardStatic{T} <: AbstractVector{T} end
+        Base.convert(::Type{Vector{T}}, ::GuardStatic) where {T} = T[]
+    end,
+    "DataStructures IteratorSize of a set" => quote
+        struct GuardSet{T} <: AbstractSet{T} end
+        Base.IteratorSize(::Type{<:GuardSet}) = Base.SizeUnknown()
+    end,
+    "FillArrays all" => :(Base.all(f::Function, ::GuardFill{T,2}) where {T} = true),
+    "CategoricalArrays isequal(value, level)" =>
+        :(Base.isequal(::Union{AbstractChar,AbstractString,Number}, ::GuardLevel) = false),
+    "CategoricalArrays isequal(level, value)" =>
+        :(Base.isequal(::GuardLevel, ::Union{AbstractChar,AbstractString,Number}) = false),
+    # ReactiveKernels' own functions that its extensions, ReactiveKernelsPPL
+    # and ReactiveKernelsDistributionKernels add methods to.
+    ("ReactiveKernels " * String(f) =>
+        :(RK.$f(::typeof(guard_predicate)) = nothing)
+     for f in (:_nested_plate_result_type, :_rw_loggamma, :_rk_log_abs_form,
+               :_checked_alias_validator, :_rk_shared_part,
+               :_native_function_replacement))...,
+    "ReactiveKernels _cell_lazy_rows" =>
+        :(RK._cell_lazy_rows(::typeof(guard_predicate), inputs, rows, bind, constant) = nothing),
 ]
 for (name, definition) in shapes
-    println("SHAPE\t", name, "\t", invalidated(definition))
+    extended = startswith(name, "ReactiveKernels ") ? Symbol(last(split(name))) : nothing
+    println("SHAPE\t", name, "\t", invalidated(definition, extended))
 end
 """
 
@@ -115,7 +147,7 @@ end
         _, name, n = split(line, '\t')
         counts[name] = parse(Int, n)
     end
-    @test length(counts) == 10
+    @test length(counts) == 23
     # The count sees RK's own invalidated method instances at all.
     @test get(counts, "control", 0) > 0
     for (name, n) in counts

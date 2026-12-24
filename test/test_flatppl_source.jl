@@ -4001,6 +4001,146 @@ end
     @test_throws "incompatible" text(cell_sums, (; D=y(4, 5)))
 end
 
+# Every cell reads the same number, whether the plate iterates it or a cell
+# captures it.
+@kernel first_of(u, shape, scale) = begin
+    return scale * u[1]
+end
+@kernel number_iterated(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        r = [p]
+        s * r[1]
+    end
+end
+@kernel number_captured(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w) do p
+        r = [p]
+        a * r[1]
+    end
+end
+@kernel number_passed(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        first_of([p], (), s)
+    end
+end
+@kernel number_first(a::Float64, w::Vector{Float64}, b::Float64) = begin
+    out = plate(exp(a), w, b) do s, p, t
+        r = [p, s]
+        t * r[1] * r[2]^2
+    end
+end
+@kernel number_alone(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        r = [p]
+        r[1] > 0 ? s : -s
+    end
+end
+@kernel number_selects(w::Vector{Float64}, k::Int, flag::Bool) = begin
+    out = plate(w, k, flag) do p, j, f
+        r = [p, 2 * p]
+        f ? j * r[j] : 0.0
+    end
+end
+@kernel number_joined(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        [p, s * p]
+    end
+end
+@kernel number_of_rows(M::Matrix{Float64}, a::Float64) = begin
+    out = plate(eachrow(M), a) do r, s
+        s * sum(r)
+    end
+end
+@kernel number_as_size(D::Matrix{Float64}, m::Int, len::Float64) = begin
+    out = plate(axes(D, 1), m, len) do p, rows, l
+        K = reshape(D[p, :] ./ l, rows, 3)
+        sum(K * [1.0, 2.0, 3.0])
+    end
+end
+@kernel number_in_scan(seeds::Vector{Float64}, m::Int, phi::Float64) = begin
+    out = plate(seeds, m, phi) do seed, steps, a
+        path = scan(1:steps; init=seed) do carry, t
+            y = a * carry + t
+            (y, y)
+        end
+        sum(path)
+    end
+end
+
+@testset "A plate iterates a number beside its vectors" begin
+    text(k, d) = emit(k, d; want=:out)
+    flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+    w = [0.1, -0.2, 0.3]
+    M = [1.0 2.0; 3.0 4.0; -5.0 6.0]
+    for (k, d) in ((number_iterated, (; w, a=2.0)), (number_passed, (; w, a=2.0)),
+                   (number_iterated, (w=[0.7], a=2.0)),
+                   (number_first, (a=0.4, w, b=-1.5)), (number_alone, (; w, a=2.0)),
+                   (number_selects, (; w, k=2, flag=true)), (number_joined, (; w, a=2.0)),
+                   (number_of_rows, (; M, a=0.5)), (number_as_size, (D=reshape(1.0:12.0, 2, 6) .+ 0, m=2, len=0.5)),
+                   (number_in_scan, (seeds=w, m=3, phi=0.5)))
+        src, julia = text(k, d), flat(native(k, d; want=:out))
+        @test src.dims == size(julia)
+        @test flat(evaluate(src, d)) ≈ julia
+    end
+    # The text is that of a captured number, for any number of cells.
+    d = (; w, a=2.0)
+    @test text(number_iterated, d).text == text(number_captured, d).text
+    @test text(number_iterated, d).text == text(number_iterated, (w=ones(300), a=2.0)).text
+end
+
+# A change of variables can have the same Jacobian in every cell.
+@kernel constant_logjac(u, shape, scale) = begin
+    return log(2.0)
+end
+@kernel same_term(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        constant_logjac([p], (), s)
+    end
+end
+@kernel same_number(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        s
+    end
+end
+@kernel same_over_index(w::Vector{Float64}, a::Float64) = begin
+    out = plate(eachindex(w)) do i
+        exp(a)
+    end
+end
+@kernel same_over_matrix(M::Matrix{Float64}, a::Float64) = begin
+    cells = plate(M) do p
+        a
+    end
+    out = sum(cells)
+end
+@kernel same_over_grid(x::Vector{Float64}, M::Matrix{Float64}, a::Float64) = begin
+    cells = plate(x, M) do p, q
+        a
+    end
+    out = sum(cells)
+end
+@kernel same_over_blocks(x::Vector{Vector{Float64}}, a::Float64) = begin
+    out = plate(x) do v
+        2 * a
+    end
+end
+
+@testset "A cell can ignore what the plate iterates" begin
+    text(k, d) = emit(k, d; want=:out)
+    given(x) = x isa Vector{Vector{Float64}} ? RK.flatppl_segments(x) : x
+    w = [0.1, -0.2, 0.3]
+    M = [1.0 2.0; 3.0 4.0; -5.0 6.0]
+    for (k, d) in ((same_term, (; w, a=2.0)), (same_number, (; w, a=2.0)), (same_number, (w=[0.7], a=2.0)),
+                   (same_over_index, (; w, a=0.4)), (same_over_matrix, (; M, a=2.0)),
+                   (same_over_grid, (; x=w, M, a=2.0)),
+                   (same_over_blocks, (x=[[1.0, 2.0], Float64[], [3.0]], a=2.0)))
+        src, julia = text(k, d), native(k, d; want=:out)
+        @test src.dims == size(julia)
+        @test evaluate(src, map(given, d)) ≈ julia
+    end
+    @test text(same_term, (; w, a=2.0)).text == text(same_term, (w=ones(300), a=2.0)).text
+end
+
 @traceable scaled(v) = v * 0.25 - 1.0e-3
 @kernel first_entries(u::Vector{Float64}, J::Int) = out = sum(scaled.(u[1:J]))
 @kernel all_entries(u::Vector{Float64}) = out = sum(scaled.(u))

@@ -128,11 +128,11 @@ function _cpp_step_recipe(ctx, scope, plan, k, args, reads, pending, first_cell)
     _cpp_is_materialized(source.body) && _cpp_is_broadcasted(source.body.args[2]) || return nothing
     reader = _cpp_step_body(next)
     reader !== nothing && _cpp_reads_step(reader.body, reader.params[only(position)]) || return nothing
-    child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(zip(source.params, args)),
+    child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(_zip(source.params, args)),
                             mod = source.mod, captures = source.captures)
     tree = _cpp_expr(child, source.body.args[2])
     append!(ctx.lines, child.lines)
-    foreach(a -> _cpp_end_expiry!(ctx, a), args)
+    _each(a -> _cpp_end_expiry!(ctx, a), args)
     tree isa _CppBroadcast || return _cpp_materialize(ctx, tree)
     # The entry type, from one cell lowered aside.
     cells = _cpp_broadcast_cells(_cpp_subcontext(ctx), tree)
@@ -163,7 +163,7 @@ end
 _cpp_steps!(steps, x) = steps
 _cpp_steps!(steps, x::_CppLazyArray) = (any(s -> s === x, steps) || push!(steps, x); steps)
 _cpp_steps!(steps, x::_CppRunningSum) = _cpp_steps!(steps, x.array)
-_cpp_steps!(steps, x::_CppBroadcast) = (foreach(a -> _cpp_steps!(steps, a), x.args); steps)
+_cpp_steps!(steps, x::_CppBroadcast) = (_each(a -> _cpp_steps!(steps, a), x.args); steps)
 _cpp_has_step(x) = !isempty(_cpp_steps!(Any[], x))
 _cpp_has_running(x) = x isa _CppRunningSum || x isa _CppBroadcast && any(_cpp_has_running, x.args)
 # `x` with each step vector replaced by `entry` and each running sum by `sum`.

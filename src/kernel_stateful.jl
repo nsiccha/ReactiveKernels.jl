@@ -226,6 +226,10 @@ struct _ChildSnapshot{S}
     producers::Tuple{Vararg{Tuple{ValueId,Tuple{Vararg{Int}}}}}
     aliases::Tuple{Vararg{Pair{ValueId,ValueId}}}
     checks::Tuple{Vararg{InputCheck}}
+    # How the values were defined, which `merge` reads (`_Definitions`).
+    assigned::Tuple{Vararg{ValueId}}
+    links::Tuple{Vararg{Pair{ValueId,ValueId}}}
+    joins::Tuple{Vararg{_Joined}}
     version::Int
     ports::Tuple{Vararg{Pair{Symbol,ValueId}}}
     port_order::Tuple{Vararg{Symbol}}
@@ -247,6 +251,9 @@ function _kernel_capture_child(name::Symbol, child::KernelSpec)
         Tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
         Tuple(k => v for (k, v) in g.aliases),
         Tuple(g.checks),
+        Tuple(sort!(collect(g.definitions.assigned))),
+        Tuple(k => v for (k, v) in g.definitions.links),
+        Tuple(g.definitions.joins),
         g.version,
         Tuple(k => v.id for (k, v) in child.ports),
         Tuple(child.port_order),
@@ -263,7 +270,10 @@ function _kernel_reconstruct(snap::_ChildSnapshot)
     producers = Dict{ValueId,Vector{Int}}(id => collect(idxs) for (id, idxs) in snap.producers)
     aliases = Dict{ValueId,ValueId}(p.first => p.second for p in snap.aliases)
     graph = Graph(values, recipes, producers, aliases, snap.version, nothing,
-                  InputCheck[snap.checks...])
+                  InputCheck[snap.checks...],
+                  _Definitions(Set{ValueId}(snap.assigned),
+                               Dict{ValueId,ValueId}(p.first => p.second for p in snap.links),
+                               _Joined[snap.joins...]))
     ports = Dict{Symbol,Value}(p.first => values[p.second] for p in snap.ports)
     # `collect(Symbol, …)` (not bare `collect`) so an EMPTY boundary rebuilds as a
     # `Vector{Symbol}`, not a `Vector{Union{}}` — a ports-only Mode-2 spec has no wants.
@@ -645,8 +655,8 @@ function _kernel_scope_spec(spec::KernelSpec, scope::Symbol)
     end
     for recipe in spec.graph.recipes
         _add_recipe!(graph,
-            Tuple(mapped[value.id] for value in recipe.inputs),
-            Tuple(mapped[value.id] for value in recipe.outputs),
+            Tuple(_input_list(value -> mapped[value.id], recipe.inputs)),
+            Tuple(_input_list(value -> mapped[value.id], recipe.outputs)),
             recipe.op, recipe.cost, recipe.cse_key,
             recipe.effectful, recipe.source)
     end

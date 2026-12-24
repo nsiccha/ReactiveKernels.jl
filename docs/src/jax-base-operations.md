@@ -38,7 +38,7 @@ on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`
 
 ## Local functions and variables that change
 
-A local function reads the variables around it when it is called (RK 0.2.288): in
+A local function reads the variables around it when it is called (RK 0.2.292): in
 `f = y -> y * c; c = 2.0; f(3.0)` it reads the new `c`. Where `c` may have changed since `f`
 was made, the module has the body of `f` at the place of the call. `JAXEmissionError` names
 the variable where that is not possible: another `c` hides the one `f` reads, the call that
@@ -81,7 +81,7 @@ non-integer ends.
 A sum of `Bool` or of small integers such as `Int8` is an integer, as in Julia,
 and so is `dot` or a matrix product of two `Bool` arrays.
 
-`false * x` is zero also where `x` is infinite or NaN (RK 0.2.287), so
+`false * x` is zero also where `x` is infinite or NaN (RK 0.2.291), so
 `sum((y .== 0) .* log.(p))` leaves out the entries where `p` is zero. Their
 gradient is zero too, as Enzyme computes it in Julia. That holds for an
 expression written in the product. With `lp = log.(p)` as a statement of its own
@@ -89,7 +89,7 @@ the gradient at a masked zero is NaN in both.
 
 ## Shared arrays in `prepare_data`
 
-Arrays are shared and copied as in Julia (RK 0.2.287). `tmp = B[:, 1]` is a copy,
+Arrays are shared and copied as in Julia (RK 0.2.291). `tmp = B[:, 1]` is a copy,
 so two columns can be swapped through it, and a store through `b = B` or
 `v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
 matrix and for a view by an index vector. A statement that stores through one of

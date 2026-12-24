@@ -37,6 +37,18 @@ function _cpp_bounds_local(loop, ctx, symbol)
     before
 end
 
+# The function a call's head names outside the body, respecting local shadowing.
+function _cpp_global_operation(ctx, op)
+    if op isa GlobalRef
+        isdefined(op.mod, op.name) ? getglobal(op.mod, op.name) : nothing
+    elseif op isa Symbol && !haskey(ctx.locals, op) &&
+            !(ctx.captures !== nothing && hasproperty(ctx.captures, op)) && isdefined(ctx.source_module, op)
+        getglobal(ctx.source_module, op)
+    else
+        nothing
+    end
+end
+
 _cpp_bounds_vector(value) = value isa _CppValue &&
     value.T <: AbstractVector && !(value.T <: AbstractRange)
 
@@ -57,16 +69,7 @@ function _cpp_bounds_interval(loop, ctx, ex, array)
         return "rk_cpp::index_point($(value.code))"
     end
     ex isa Expr && ex.head === :call || return nothing
-    op = ex.args[1]
-    # Resolve only known Base operations, respecting local function shadowing.
-    f = if op isa GlobalRef
-        isdefined(op.mod, op.name) ? getglobal(op.mod, op.name) : nothing
-    elseif op isa Symbol && !haskey(ctx.locals, op) &&
-            !(ctx.captures !== nothing && hasproperty(ctx.captures, op)) && isdefined(ctx.source_module, op)
-        getglobal(ctx.source_module, op)
-    else
-        nothing
-    end
+    f = _cpp_global_operation(ctx, ex.args[1])
     if f in (length, lastindex) && length(ex.args) == 2
         value = _cpp_bounds_local(loop, ctx, ex.args[2])
         _cpp_bounds_vector(value) || return nothing

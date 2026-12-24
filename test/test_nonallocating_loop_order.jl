@@ -408,6 +408,177 @@ end
         (t, sum(s) + x * sum(t))
     end
 end
+# Helpers whose loop gives a name an array of any pass, made by several steps.
+@traceable function lo_swapped(s, n)
+    x, y = copy(s), 0.5 .* s
+    for k in 1:n
+        z = x .+ 0.1
+        x = y
+        y = z
+    end
+    x
+end
+@traceable function lo_swapped_sum(s, n)
+    x, y = copy(s), 0.5 .* s
+    for k in 1:n
+        z = x .+ 0.1
+        x = y
+        y = z
+    end
+    x .+ y
+end
+@traceable function lo_branched(s, n)
+    x = copy(s)
+    for k in 1:n
+        if isodd(k)
+            x = x .* 0.9
+        else
+            x = x .+ 0.25
+        end
+    end
+    x
+end
+@traceable function lo_twice(s, n)
+    x = copy(s)
+    for k in 1:n
+        for l in 1:2
+            x = x .* 0.9
+        end
+        x = x .+ 0.5
+    end
+    x
+end
+@traceable function lo_uncopied(s, n)
+    x = s
+    for k in 1:n
+        x = x .* 0.9
+    end
+    x
+end
+@traceable function lo_renamed(s, n)
+    x, y = copy(s), 0.5 .* s
+    for k in 1:n
+        x = x .* 0.9
+        y = x
+    end
+    y
+end
+@traceable function lo_totalled(s, n)
+    x, total = copy(s), 0.0
+    for k in 1:n
+        x = x .* 0.9
+        total += sum(x)
+    end
+    x .+ total
+end
+@traceable function lo_whiled(s, n)
+    x, k = copy(s), 0
+    while k < n
+        x = x .* 0.9
+        k += 1
+    end
+    x
+end
+# The loop is left in the middle of a pass.
+@traceable function lo_broken(s, n)
+    x = copy(s)
+    for k in 1:n
+        x = x .* 0.9
+        k == 2 && break
+        x = x .+ 0.5
+    end
+    x
+end
+@traceable function lo_continued(s, n)
+    x = copy(s)
+    for k in 1:n
+        x = x .* 0.9
+        isodd(k) && continue
+        x = x .+ 0.5
+    end
+    x
+end
+@traceable function lo_broken_inner(s, n)
+    x = copy(s)
+    for k in 1:n
+        for l in 1:3
+            x = x .* 0.9
+            l == 2 && break
+            x = x .+ 0.5
+        end
+    end
+    x
+end
+@traceable function lo_recorded(s, n)
+    x, w = copy(s), zeros(5)
+    for k in 1:n
+        x = x .* 0.9
+        w[k] = sum(x)
+        k == 2 && break
+        x = x .+ 0.5
+    end
+    x .+ sum(w)
+end
+# A scan that still reads its state after `next`, an expression of `s` and `n`,
+# has made the next one.
+lo_after(next) = @eval @kernel $(gensym(:lo_after))(start::Vector{Float64}, xs::Vector{Float64}, n::Int) = begin
+    out = scan(xs; init = start) do s, x
+        t = $next
+        (t, sum(s) + x * sum(t))
+    end
+end
+@kernel lo_second_name(start::Vector{Float64}, xs::Vector{Float64}, n::Int) = begin
+    out = scan(xs; init = start) do s, x
+        r = s
+        t = lo_damped(s, n)
+        (t, sum(r) + x * sum(t))
+    end
+end
+@kernel lo_two_back(start::Vector{Float64}, xs::Vector{Float64}, n::Int) = begin
+    out = scan(xs; init = (; a = start, b = start)) do s, x
+        t = lo_damped(s.a, n)
+        ((; a = t, b = s.a), sum(s.b) + x * sum(t) + 2 * sum(s.a))
+    end
+end
+@kernel lo_all_kept(start::Vector{Float64}, xs::Vector{Float64}, n::Int) = begin
+    out = scan(xs; init = start) do s, x
+        t = lo_damped(s, n)
+        (t, t)
+    end
+end
+@kernel lo_all_kept_fused(start::Vector{Float64}, xs::Vector{Float64}, n::Int) = begin
+    out = scan(xs; init = start) do s, x
+        t = lo_damped(s .* 0.5, n)
+        (t, t)
+    end
+end
+@kernel lo_cells(start::Vector{Float64}, xs::Vector{Float64}, n::Int) = begin
+    out = plate(xs, Ref(start), Ref(n)) do x, s, m
+        lo_damped(s .* x, m)
+    end
+end
+@kernel lo_named_cells(start::Vector{Float64}, xs::Vector{Float64}, n::Int) = begin
+    out = plate(xs, Ref(start), Ref(n)) do x, s, m
+        c = s .* x
+        lo_damped(c, m)
+    end
+end
+# How the state is made, and whether a warm call allocates nothing.
+const LO_AFTER = (
+    (lo_after(:(lo_damped(s, n))), true), (lo_after(:(lo_damped(s, n) .* 2)), true),
+    (lo_after(:(lo_damped(s .* 0.5, n))), true), (lo_after(:(lo_swapped_sum(s, n))), false),
+    (lo_after(:(lo_swapped(s, n))), false), (lo_after(:(lo_swapped(s .* 0.5, n))), false),
+    (lo_after(:(lo_branched(s, n))), true), (lo_after(:(lo_branched(s .* 0.5, n))), true),
+    (lo_after(:(lo_twice(s, n))), true), (lo_after(:(lo_uncopied(s, n))), false),
+    (lo_after(:(lo_uncopied(s .* 0.5, n))), true), (lo_after(:(lo_renamed(s, n))), true),
+    (lo_after(:(lo_totalled(s, n))), true), (lo_after(:(lo_whiled(s, n))), false),
+    (lo_after(:(lo_broken(s, n))), true), (lo_after(:(lo_broken(s .* 0.5, n))), true),
+    (lo_after(:(lo_continued(s, n))), true), (lo_after(:(lo_broken_inner(s, n))), true),
+    (lo_after(:(lo_recorded(s, n))), false),
+    (lo_after(:([0.5 * s[i] + x for i in eachindex(s)])), true),
+    (lo_after(:([begin w = s[i]; w > 0 && (w = 0.5 * w); w + x end for i in eachindex(s)])), true),
+    (lo_second_name, true), (lo_two_back, false), (lo_all_kept, false), (lo_all_kept_fused, false),
+    (lo_cells, true), (lo_named_cells, true))
 
 # `end` and `begin` of a list, of its rows and in a store.
 @kernel lo_from_end(rows::Vector{Vector{Float64}}) = begin
@@ -470,7 +641,7 @@ end
     out = lo_picked(rows, n)
 end
 
-lo_flat(x) = x isa Tuple ? reduce(vcat, map(lo_flat, x)) : vec(collect(Float64, x))
+lo_flat(x) = x isa Union{Tuple,AbstractVector{<:AbstractVector}} ? reduce(vcat, map(lo_flat, x)) : vec(collect(Float64, x))
 lo_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
 const LO_POINTS = [sin(i + 2j) for i in 1:4, j in 1:6]
 const LO_MATRIX = [cos(i * j) for i in 1:4, j in 1:4]
@@ -554,6 +725,17 @@ end
     plain, kept = prepare(lo_scanned; want = :out), prepare_nonallocating(lo_scanned; want = :out)
     for n in (0, 2, 3)
         @test kept(q, b, n) ≈ plain(q, b, n)
+    end
+end
+
+@testset "a scan's state survives the loop of a helper that makes the next one" begin
+    q, xs = LO_POINTS[:, 1], cos.(1:5)
+    for (k, nothing_allocated) in LO_AFTER
+        plain, kept = prepare(k; want = :out), prepare_nonallocating(k; want = :out)
+        for n in 0:4
+            @test lo_flat(kept(q, xs, n)) ≈ lo_flat(plain(q, xs, n)) rtol = 1e-14
+        end
+        nothing_allocated && @test lo_bytes(kept, q, xs, 3) == 0
     end
 end
 

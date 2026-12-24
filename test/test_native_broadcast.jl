@@ -29,6 +29,23 @@ end
         dst
     end
 end
+# Dotted stores into the array a call gives, which define no function `zeros`.
+@kernel stored_alone(x::Vector{Float64}) = y = (zeros(length(x)) .= x)
+@kernel stored_read(x::Vector{Float64}) = y = (zeros(length(x)) .= x) .+ zeros(length(x))
+@kernel stored_sum(x::Vector{Float64}) = y = sum(similar(x) .= 2 .* x)
+@kernel stored_updated(x::Vector{Float64}) = y = begin
+    (copy(x) .+= sin.(x)) .* 3
+end
+# A slurped name is a local, although the module knows a function `values`.
+@kernel slurped(x::Vector{Float64}) = y = begin
+    a, values... = x
+    values .-= a
+    sum(values)
+end
+@kernel defined_function(x::Vector{Float64}) = y = begin
+    shifted(a) = a + 1
+    shifted(x[1]) + shifted(x[2])
+end
 @kernel lazy(x, take) = begin
     result = take ? sin.(x) : sqrt.(-x)
 end
@@ -92,6 +109,17 @@ Base.Broadcast.broadcasted(::SpecializedBroadcast, x, rest...) =
     @test prepare(qualified)(x) == sin.(x)
     @test prepare(splatted)((x, x, x)) == .+(x, x, x)
     @test prepare(owned_update)(x) == 2 .* x .+ 3 .* sin.(x)
+    for (spec, expected) in ((stored_alone, x), (stored_read, x), (stored_sum, sum(2 .* x)),
+                             (stored_updated, (x .+ sin.(x)) .* 3), (defined_function, (x[1] + 1) + (x[2] + 1)))
+        @test prepare(spec)(x) == expected
+        # `test_nonallocating_authored_forms.jl` runs this file with MutatingFunctions.
+        Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt) === nothing && continue
+        reused = prepare_nonallocating(spec)
+        @test reused(x) == expected
+        # A second call writes the same buffers again.
+        @test reused(x) == expected
+    end
+    @test prepare(slurped)(x) == sum(x[2:end] .- x[1])
     @test prepare(lazy)(x, true) == sin.(x)
     @test prepare(lazy)(-x, false) == sqrt.(x)
     mixed = [-2.0, -1.0, 0.2, 2.0]

@@ -46,7 +46,7 @@ function _cpp_record_arrays!(list, layout::_CppABI, path = "")
             push!(list, (child, "$path.$field", true))
         end
     elseif !_cpp_abi_scalar(layout.T)
-        foreach(((n, f),) -> _cpp_record_arrays!(list, f, _cpp_record_member(path, n)), layout.fields)
+        _each(((n, f),) -> _cpp_record_arrays!(list, f, _cpp_record_member(path, n)), layout.fields)
     end
     list
 end
@@ -670,7 +670,7 @@ function _cpp_r_record_read!(lines, layout::_CppABI, dest, x, port, entry, inden
         keys = _cpp_record_keys(layout)
         push!(lines, indent * "{")
         _cpp_r_lookup!(lines, x, keys, found, p, entry, indent * "    ")
-        for (k, ((field, child), key)) in enumerate(zip(layout.fields, keys))
+        for (k, ((field, child), key)) in enumerate(_zip(layout.fields, keys))
             _cpp_r_record_read!(lines, child, "$dest.$field", "$found[$(k - 1)]", "$port.$key", entry, indent * "    ")
         end
         push!(lines, indent * "}")
@@ -751,7 +751,7 @@ function _cpp_r_record_bindings(e::CppEntry)
     push!(lines, "static void rk_r_$(name)_read(SEXP inputs, $(inputs.cname) *a, int *protections) {")
     isempty(inputs.fields) && push!(lines, "    (void)inputs; (void)a; (void)protections;")
     isempty(have) || _cpp_r_lookup!(lines, "inputs", have, "rk_in", "NULL", entry, "    ")
-    for (k, ((field, layout), port)) in enumerate(zip(inputs.fields, have))
+    for (k, ((field, layout), port)) in enumerate(_zip(inputs.fields, have))
         x = _cpp_r_labels("rk_in[$(k - 1)]", port, layout.T, e, _cpp_c_literal(port), entry)
         _cpp_r_record_read!(lines, layout, "a->$field", x, string(port), entry, "    ")
     end
@@ -813,8 +813,8 @@ function _cpp_r_record_bindings(e::CppEntry)
     if !isempty(e.gradient)
         # The gradient entry takes the same input record; each derivative has
         # its port's length.
-        fields = Dict(zip(have, first.(inputs.fields)))
-        types = Dict(zip(have, getfield.(last.(inputs.fields), :T)))
+        fields = Dict(_zip(have, first.(inputs.fields)))
+        types = Dict(_zip(have, getfield.(last.(inputs.fields), :T)))
         active = map(e.gradient) do (port, _)
             T = types[port]
             (_cpp_entry_element(T), T <: Vector, "a.$(fields[port]).length")
@@ -1045,7 +1045,7 @@ function _cpp_wasm_shim(list)
                 "__attribute__((export_name(\"$name\"))) int rk_wasm_$name(const $(inputs.cname) *inputs, " *
                 "$(outputs.cname) *outputs) {\n  return $(name)_ws(rk_wasm_$(name)_workspace(), inputs, outputs);\n}\n")
             if !isempty(e.gradient)
-                types = Dict(zip(e.record.have, getfield.(last.(inputs.fields), :T)))
+                types = Dict(_zip(e.record.have, getfield.(last.(inputs.fields), :T)))
                 params = ["const $(inputs.cname) *inputs"; "$(_cpp_type(e.result))* value";
                           ["$(_cpp_type(_cpp_entry_element(types[port])))* $d" for (port, d) in e.gradient]]
                 push!(parts, "__attribute__((export_name(\"$(name)_gradient\"))) int rk_wasm_$(name)_gradient(" *
@@ -1129,7 +1129,7 @@ function _cpp_wasm_node!(members, layout::_CppABI, output, at, path, keys)
     end
     fields = String[]
     offset = at
-    for ((field, f), key) in zip(layout.fields, something(keys, _cpp_record_keys(layout)))
+    for ((field, f), key) in _zip(layout.fields, something(keys, _cpp_record_keys(layout)))
         fsize, falign = _cpp_wasm_extent(f, output)
         offset = at + cld(offset - at, falign) * falign
         text, _ = _cpp_wasm_node!(members, f, output, offset, _cpp_record_member(path, field), nothing)

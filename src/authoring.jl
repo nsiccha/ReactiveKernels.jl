@@ -810,11 +810,15 @@ Base.@nospecializeinfer function _kernel_add!(
         "WANT boundary has only $(length(child_outputs)) port(s)"))
 
     child_graph = getfield(spec, :graph)
-    child_have = Set{ValueId}(canon_id(child_graph, v.id) for v in child_inputs)
-    argument_types = Tuple(v.declaration === nothing ? Any : v.declaration.type
-                           for v in child_inputs)
-    guarded = any(T !== Any && !_kernel_source_proves(graph, actual, T)
-                  for (actual, T) in zip(call_inputs, argument_types))
+    child_have = Set{ValueId}(_operand_ids(child_graph, Tuple(child_inputs)))
+    argument_types = Tuple(_input_list(
+        v -> v.declaration === nothing ? Any : v.declaration.type, Tuple(child_inputs)))
+    guarded = false
+    for (index, actual) in enumerate(call_inputs)
+        index <= length(argument_types) || break
+        T = argument_types[index]
+        T !== Any && !_kernel_source_proves(graph, actual, T) && (guarded = true; break)
+    end
     # The call owns a lexical namespace under the caller's name for its result:
     # the child's values are named `result.name`, as a bound child endpoint's
     # are `standard.name`, so an argument RK passes through a hygienic port
@@ -828,7 +832,7 @@ Base.@nospecializeinfer function _kernel_add!(
     # result name (a lifted subexpression) or several results scope nothing.
     scope = length(outs) == 1 && !_generated_value_name(first(outs).name) ?
         first(outs).name : nothing
-    results = Set{ValueId}(canon_id(child_graph, v.id) for v in child_outputs)
+    results = Set{ValueId}(_operand_ids(child_graph, Tuple(child_outputs)))
     apart = Set{ValueId}(canon_id(child_graph, result.id)
                          for (actual, result) in zip(outs, child_outputs)
                          if guarded || !_kernel_assignment_identity(child_graph, actual, result))
@@ -922,8 +926,8 @@ Base.@nospecializeinfer function _kernel_add!(
             continue
         end
         _add_recipe!(graph,
-             Tuple(cloned[value.id] for value in recipe.inputs),
-             Tuple(cloned[value.id] for value in recipe.outputs),
+             Tuple(_input_list(value -> cloned[value.id], recipe.inputs)),
+             Tuple(_input_list(value -> cloned[value.id], recipe.outputs)),
              recipe.op, recipe.cost, _kernel_provenance_key(recipe),
              recipe.effectful, recipe.source)
     end
@@ -931,10 +935,12 @@ Base.@nospecializeinfer function _kernel_add!(
     # the caller's actual as an input.
     _kernel_clone_checks!(graph, cloned, child_graph)
     if guarded
-        body = Tuple(cloned[v.id] for r in child_graph.recipes for v in r.outputs
-                     if !(canon_id(child_graph, v.id) in child_have))
+        body = Any[]
+        for r in child_graph.recipes, v in r.outputs
+            canon_id(child_graph, v.id) in child_have || push!(body, cloned[v.id])
+        end
         check = _AuthoredCallCheck{Core.apply_type(Tuple, argument_types...),
-            Tuple(v.name for v in child_inputs)}((body..., guard_anchors..., outs...))
+            Tuple(_input_list(v -> v.name, Tuple(child_inputs)))}((body..., guard_anchors..., outs...))
         for output in guard_anchors
             push!(graph.checks, InputCheck(output.id, check, Tuple(call_inputs)))
         end
@@ -4022,13 +4028,14 @@ _native_function_replacement(fn) =
     fn === Base.:* ? :_native_mul : nothing
 function _native_callee_replacement(callee, mod)
     if callee isa GlobalRef
-        return _native_function_replacement(_kernel_global_binding(callee.mod, callee.name))
+        return _runtime_call(_native_function_replacement,
+                             _kernel_global_binding(callee.mod, callee.name))
     end
     # Only a resolved binding is rewritten: a module that does not bind the
     # name, or source lowered without a module, keeps the call as written.
     mod isa Module || return nothing
     fn = _kernel_resolve_binding(mod, callee)
-    fn === nothing ? nothing : _native_function_replacement(fn)
+    fn === nothing ? nothing : _runtime_call(_native_function_replacement, fn)
 end
 
 # Whether `head` assigns: `=` and every updating form such as `+=` or `.=`.
@@ -4457,7 +4464,8 @@ function _traceable_arguments(source, args, group)
     values = collect(args)
     (vararg ? length(values) >= fixed : length(values) == fixed) || return nothing
     vararg || return values
-    vcat(values[1:fixed], [group(values[fixed+1:end])])
+    bound = Any[values[i] for i in 1:fixed]
+    push!(bound, group(values[fixed+1:end]))
 end
 
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
@@ -5006,11 +5014,136 @@ function _split_property_destructuring(ex)
     Expr(head, Any[_split_property_destructuring(a) for a in ex.args]...)
 end
 
+# `(a, rest...) = x` binds `rest` to what is left of `x`. Julia's macro hygiene
+# does not bind a slurped name as a local either: 1.10 makes it a global of the
+# module, which every call on every thread then writes, or refuses it where the
+# module imports the name; 1.11 refuses it; 1.12 writes a global that has the
+# name. A name assigned alone is a local. So `_julia_hygiene` and `compile` first
+# slurp into a local of its own, which the name then takes. A generator's or a
+# function argument's slurp stays: Julia lowers those sources itself.
+_slurps(lhs) = Meta.isexpr(lhs, :tuple) && _any_of(t -> Meta.isexpr(t, :..., 1) || _slurps(t), lhs.args)
+_slurping_binding(ex) = Meta.isexpr(ex, :(=), 2) && _slurps(ex.args[1])
+_has_slurping(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (_slurping_binding(ex) || any(_has_slurping, ex.args))
+
+# The statements of `lhs = value` for a slurping `lhs` and the name `value`. From
+# the first target that slurps, each takes its value from a local, in order: a
+# later target may read an earlier one, as in `(r..., v[length(r)]) = x`.
+function _slurping_statements(lhs, value::Symbol)
+    targets, locals, later = Any[], Any[], Any[]
+    for t in lhs.args
+        slurped = Meta.isexpr(t, :..., 1)
+        if isempty(later) && !slurped && !_slurps(t)
+            push!(targets, t)
+            continue
+        end
+        slot = gensym(:slurped)
+        push!(locals, Expr(:local, slot))
+        push!(targets, slurped ? Expr(:..., slot) : slot)
+        target = slurped ? t.args[1] : t
+        _slurps(target) ? append!(later, _slurping_statements(target, slot)) :
+            push!(later, Expr(:(=), target, slot))
+    end
+    Any[locals; Expr(:(=), Expr(:tuple, targets...), value); later]
+end
+# The names that a loop, a `let` or `local` declares for `lhs`: Julia declares
+# no slurped name. Such a name is the enclosing scope's where that has one. A
+# name of underscores holds no value.
+function _slurping_declared!(names, lhs)
+    if lhs isa Symbol
+        _all_of(c -> c === '_', String(lhs)) || push!(names, lhs)
+    elseif Meta.isexpr(lhs, :(::), 2)
+        _slurping_declared!(names, lhs.args[1])
+    elseif Meta.isexpr(lhs, :tuple)
+        for t in lhs.args
+            _slurping_declared!(names, t)
+        end
+    end
+    names
+end
+function _slurping_declaration(lhs, value::Symbol)
+    names = _slurping_declared!(Any[], lhs)
+    statements = _slurping_statements(lhs, value)
+    isempty(names) ? statements : Any[Expr(:local, names...); statements]
+end
+
+function _split_slurping(ex)
+    _has_slurping(ex) || return ex
+    head = ex.head
+    if _slurping_binding(ex)
+        value = gensym(:slurping)
+        return Expr(:block, Expr(:(=), value, _split_slurping(ex.args[2])),
+                    _slurping_statements(ex.args[1], value)..., value)
+    elseif head === :local
+        length(ex.args) == 1 ||
+            return Expr(:block, Any[_split_slurping(Expr(:local, a)) for a in ex.args]...)
+        _slurping_binding(ex.args[1]) || return Expr(:local, _split_slurping_value(ex.args[1]))
+        lhs, x = ex.args[1].args
+        value = gensym(:slurping)
+        return Expr(:block, Expr(:(=), value, _split_slurping(x)), _slurping_declaration(lhs, value)..., value)
+    elseif head === :let && length(ex.args) == 2
+        body = _split_slurping(ex.args[2])
+        bindings = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
+        _any_of(_slurping_binding, bindings) ||
+            return Expr(:let, Expr(:block, Any[_split_slurping_value(b) for b in bindings]...), body)
+        # Later bindings and the body see the names: one nested `let` for each
+        # binding, its slurp the first statements of the next.
+        for b in reverse(bindings)
+            b isa LineNumberNode && continue
+            if _slurping_binding(b)
+                value = gensym(:slurping)
+                body = Expr(:let, Expr(:(=), value, _split_slurping(b.args[2])),
+                            Expr(:block, _slurping_declaration(b.args[1], value)..., body))
+            else
+                body = Expr(:let, _split_slurping_value(b), Expr(:block, body))
+            end
+        end
+        return body
+    elseif head === :for && length(ex.args) == 2
+        specs = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
+        out, reads = Any[], Any[]
+        for (i, spec) in enumerate(specs)
+            if !_slurping_binding(spec)
+                push!(out, _split_slurping_value(spec))
+                continue
+            end
+            entry = gensym(:entry)
+            push!(out, Expr(:(=), entry, _split_slurping(spec.args[2])))
+            statements = _slurping_declaration(spec.args[1], entry)
+            if i == length(specs)
+                append!(reads, statements)
+                continue
+            end
+            # Once per entry, before the later ranges, which may read the names:
+            # a loop of one pass whose range slurps. `break` still ends them all.
+            # That loop binds the declared names, so each pass of a later one
+            # starts with their values, as in Julia.
+            names = _slurping_declared!(Any[], spec.args[1])
+            push!(out, Expr(:(=), isempty(names) ? gensym(:once) : Expr(:tuple, names...),
+                Expr(:block, statements..., Expr(:tuple, isempty(names) ? nothing : Expr(:tuple, names...)))))
+        end
+        return Expr(:for, Meta.isexpr(ex.args[1], :block) ? Expr(:block, out...) : only(out),
+                    Expr(:block, reads..., _split_slurping(ex.args[2])))
+    elseif head in (:generator, :filter)
+        return Expr(head, _split_slurping(ex.args[1]), Any[_split_slurping_value(a) for a in ex.args[2:end]]...)
+    elseif head === :global && length(ex.args) == 1 && _slurping_binding(ex.args[1])
+        names = _slurping_declared!(Any[], ex.args[1].args[1])
+        assignment = _split_slurping(ex.args[1])
+        return isempty(names) ? assignment : Expr(:block, Expr(:global, names...), assignment)
+    elseif head in (:global, :const)
+        return Expr(head, Any[_split_slurping_value(a) for a in ex.args]...)
+    end
+    Expr(head, Any[_split_slurping(a) for a in ex.args]...)
+end
+# A binding whose target stays: only its value is rewritten.
+_split_slurping_value(b) = Meta.isexpr(b, :(=), 2) ?
+    Expr(:(=), b.args[1], _split_slurping(b.args[2])) : _split_slurping(b)
+
 # Julia's own hygiene for `ex` in `mod`: locals renamed and free names
 # qualified in `mod`.
 _julia_hygiene(mod::Module, ex) =
     macroexpand(mod, Expr(Symbol("hygienic-scope"),
-                          _qualify_outer_reads(mod, _split_property_destructuring(ex)), mod))
+                          _split_slurping(_qualify_outer_reads(mod, _split_property_destructuring(ex))), mod))
 
 function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module)
     retained = ccall(:jl_generating_output, Cint, ()) == 0 && !_has_macrocall(source)
@@ -6636,11 +6769,21 @@ function _kernel_signature_argument(argument)
     (; name, type_expr, has_default, default_expr)
 end
 
-function _kernel_call_signature_expr(positional, keywords)
-    positional_names = _tuple(argument.name for argument in positional)
-    keyword_names = _tuple(argument.name for argument in keywords)
-    arguments = (positional..., keywords...)
-    default_mask = _tuple(argument.has_default for argument in arguments)
+# Field `field` of every parsed argument, as a tuple. The arguments are named
+# tuples whose type depends on what each declares.
+Base.@nospecializeinfer function _argument_fields(@nospecialize(arguments), field::Symbol)
+    values = Any[]
+    for argument in arguments
+        push!(values, getproperty(argument, field))
+    end
+    Tuple(values)
+end
+
+Base.@nospecializeinfer function _kernel_call_signature_expr(@nospecialize(positional), @nospecialize(keywords))
+    positional_names = _argument_fields(positional, :name)
+    keyword_names = _argument_fields(keywords, :name)
+    arguments = Any[positional..., keywords...]
+    default_mask = _argument_fields(arguments, :has_default)
     previous = Symbol[]
     providers = Any[]
     required_ref = GlobalRef(@__MODULE__, :_KERNEL_REQUIRED_ARGUMENT)
@@ -6711,7 +6854,7 @@ function _kernel_named_signature(signature)
     ]
     # The first positional name is the Mode-2 subject candidate (a body mutating its
     # fields selects the free-method path); keywords are never the subject.
-    positional_names = Tuple(argument.name for argument in positional)
+    positional_names = _argument_fields(positional, :name)
     name, inputs, _kernel_call_signature_expr(positional, keywords), positional_names
 end
 
@@ -7818,8 +7961,8 @@ function _kernel_clone_recipes!(graph::Graph, mapped::Dict{ValueId,Value},
     # The merged graph's recipe for each of `spec`'s.
     placed = Int[]
     for recipe in spec.graph.recipes
-        ins = Tuple(mapped[value.id] for value in recipe.inputs)
-        outs = Tuple(mapped[value.id] for value in recipe.outputs)
+        ins = Tuple(_input_list(value -> mapped[value.id], recipe.inputs))
+        outs = Tuple(_input_list(value -> mapped[value.id], recipe.outputs))
         push!(placed, _add_recipe!(graph, ins, outs, recipe.op, recipe.cost,
              _kernel_provenance_key(recipe), recipe.effectful, recipe.source, keyed).id)
     end
@@ -7833,7 +7976,7 @@ function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source
                                old::Dict{ValueId,Value} = Dict{ValueId,Value}())
     for c in source.checks
         f = c.f isa _AuthoredCallCheck ?
-            typeof(c.f)(Tuple(get(old, v.id, mapped[v.id]) for v in c.f.body)) : c.f
+            typeof(c.f)(Tuple(_input_list(v -> get(old, v.id, mapped[v.id]), c.f.body))) : c.f
         push!(graph.checks, InputCheck(mapped[c.input].id, f,
             map(a -> a isa Value ? mapped[a.id] : a, c.args)))
     end
@@ -8089,8 +8232,8 @@ Base.@nospecializeinfer function rename(@nospecialize(spec::KernelSpec),
     # keeps apart: an authored call's checked boundary with its synthesized
     # inverse, which joined the caller's value to the unchecked child result.
     for recipe in spec.graph.recipes
-        _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs),
-                      Tuple(values[v.id] for v in recipe.outputs), recipe.op,
+        _push_recipe!(graph, Tuple(_input_list(v -> values[v.id], recipe.inputs)),
+                      Tuple(_input_list(v -> values[v.id], recipe.outputs)), recipe.op,
                       recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
     end
     _kernel_clone_checks!(graph, values, spec.graph)
@@ -8195,15 +8338,18 @@ Base.@nospecializeinfer function record_input(@nospecialize(spec::KernelSpec),
     given = Set(canon_id(graph, new_ports[port].id) for port in read)
     placed = Int[]
     for recipe in spec.graph.recipes
-        outputs, key = Tuple(values[v.id] for v in recipe.outputs), recipe.cse_key
-        listed = map(v -> canon_id(graph, v.id) in given, outputs)
+        outputs, key = Tuple(_input_list(v -> values[v.id], recipe.outputs)), recipe.cse_key
+        listed = Bool[]
+        for v in outputs
+            push!(listed, canon_id(graph, v.id) in given)
+        end
         if isempty(listed) || !all(listed)
             if any(listed)
                 outputs = map((v, l) -> l ? value!(graph, v.name, valtype(v); declaration = v.declaration) : v,
-                              outputs, listed)
+                              outputs, Tuple(listed))
                 key = nothing
             end
-            _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs), outputs, recipe.op,
+            _push_recipe!(graph, Tuple(_input_list(v -> values[v.id], recipe.inputs)), outputs, recipe.op,
                           recipe.cost, key, recipe.effectful, recipe.source)
         end
         push!(placed, length(graph.recipes))

@@ -379,7 +379,7 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                 for name in names
                     push!(getfield(captures, name) isa _StepCapture ? stepped : fixed, name)
                 end
-                NamedTuple{Tuple(fixed)}(Tuple(getfield(captures, name) for name in fixed))
+                NamedTuple{Tuple(fixed)}(_tuple(getfield(captures, name) for name in fixed))
             end
             fields = _constructor_input!(inputs, captured)
             isempty(stepped) ||
@@ -1015,15 +1015,45 @@ function _build_memo_globals!(globals, @nospecialize(x), operands, mod)
     all(a -> _build_memo_globals!(globals, a, operands, mod), x.args)
 end
 
+# The kernels that a recipe source holds by value, as the callee of a call.
+function _build_source_kernels!(kernels::Vector{KernelSpec}, @nospecialize(x))
+    if x isa KernelSpec
+        push!(kernels, x)
+    elseif x isa QuoteNode
+        _build_source_kernels!(kernels, x.value)
+    elseif x isa Expr
+        for a in x.args
+            _build_source_kernels!(kernels, a)
+        end
+    end
+    kernels
+end
+
 # What a memo's result depends on beyond the constructor. A child kernel is
 # compared by its revision, a recipe source by its expression, a binding by
-# its object (and a kernel's revision). `nothing`: it cannot be compared.
+# its object (and a kernel's revision). An expression compares a kernel it
+# holds by identity, which an edit of the kernel keeps, so the key also has the
+# revision of each such kernel. `nothing`: it cannot be compared.
 function _build_memo_key(memo::_BuildMemo, args)
     key = Any[]
+    revised = IdDict{Any,Nothing}()
+    held = KernelSpec[]
     for i in memo.operands
         x = args[i]
-        x isa KernelSpec ? push!(key, kernel_revision(x)) :
-            x isa Expr ? push!(key, x) : return nothing
+        if x isa KernelSpec
+            push!(key, kernel_revision(x))
+            revised[x] = nothing
+        elseif x isa Expr
+            push!(key, x)
+            _build_source_kernels!(held, x)
+        else
+            return nothing
+        end
+    end
+    for x in held
+        haskey(revised, x) && continue
+        push!(key, kernel_revision(x))
+        revised[x] = nothing
     end
     for (m, n) in memo.globals
         binding = _global_value(m, n)
@@ -1041,12 +1071,23 @@ _build_memo_same(a, b) = a === b
 _build_memo_same(a::Vector{Any}, b::Vector{Any}) =
     length(a) == length(b) && all(_build_memo_same(x, y) for (x, y) in zip(a, b))
 
+# A table for `_deepcopy_code` whose copies share `kernels`.
+function _build_sharing(kernels::Vector{KernelSpec})
+    copies = IdDict()
+    for x in kernels
+        copies[x] = x
+    end
+    copies
+end
+
 # A replay can install the source operand itself in an editable recipe.
-# Detach it only when saving the key. Bindings still compare by identity.
+# Detach it only when saving the key. Bindings still compare by identity, and
+# so does a kernel in a source: a copy of it would match no later key.
 function _build_own_sources!(key)
     for i in eachindex(key)
         x = key[i]
-        x isa Expr && (key[i] = _deepcopy_code(x, IdDict()))
+        x isa Expr || continue
+        key[i] = _deepcopy_code(x, _build_sharing(_build_source_kernels!(KernelSpec[], x)))
     end
 end
 
@@ -1113,11 +1154,14 @@ end
 # `spec` is a program as a replay built it, never handed out. `order` holds
 # its values' identities in allocation order. `operations` and `sources` are
 # the recipes whose operation, and whose source, each build gets anew.
+# `kernels` are the kernels that the replay's source operands hold: the
+# sources of every replay hold those kernels themselves, not copies.
 struct _KeptProgram
     spec::KernelSpec
     order::Vector{ValueId}
     operations::Vector{Int}
     sources::Vector{Int}
+    kernels::Vector{KernelSpec}
 end
 
 # Whether each build gets `x` anew: `x` holds a kernel, which plans over a
@@ -1159,9 +1203,11 @@ _build_fresh_value(v::Value{T}) where {T} = Value{T}(_next_value_id(), v.name, v
 # An isomorphic copy of `spec` over fresh values, allocated in the order of
 # `order`, which is the order a replay allocates them in. The recipes in
 # `operations` get an operation of their own (`_build_own`) and those in
-# `sources` a copy of their source; both lists are sorted.
+# `sources` a copy of their source, which shares `kernels`; both lists are
+# sorted.
 Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelSpec),
-        order::Vector{ValueId}, operations::Vector{Int}, sources::Vector{Int})
+        order::Vector{ValueId}, operations::Vector{Int}, sources::Vector{Int},
+        kernels::Vector{KernelSpec})
     g = getfield(spec, :graph)
     fresh = Dict{ValueId,Value}()
     values = Dict{ValueId,Value}()
@@ -1172,7 +1218,7 @@ Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelS
         fresh[id] = v
         values[v.id] = v
     end
-    copies = IdDict()
+    copies = _build_sharing(kernels)
     recipes = Vector{Recipe}(undef, length(g.recipes))
     nextop, nextsource = 1, 1
     for (i, r) in enumerate(g.recipes)
@@ -1223,7 +1269,8 @@ end
 
 # The recipe sources and operations of the kernels that a program's key
 # names. A replay that splices such a kernel into its program shares them
-# with the kernel, and so with every other build.
+# with the kernel, and so with every other build. It also shares the kernels
+# that its source operands hold.
 function _build_key_parts(memo::_BuildMemo, args)
     theirs = IdDict{Any,Nothing}()
     function add(@nospecialize(spec::KernelSpec))
@@ -1232,9 +1279,13 @@ function _build_key_parts(memo::_BuildMemo, args)
             isbits(r.op) || (theirs[r.op] = nothing)
         end
     end
+    held = KernelSpec[]
     for i in memo.operands
         x = args[i]
-        x isa KernelSpec && add(x)
+        x isa KernelSpec ? add(x) : _build_source_kernels!(held, x)
+    end
+    for x in held
+        theirs[x] = nothing
     end
     for (m, n) in memo.globals
         binding = _global_value(m, n)
@@ -1263,13 +1314,16 @@ Base.@nospecializeinfer function _build_program_kept(@nospecialize(spec::KernelS
         source isa Union{Symbol,String,Module,Type,Nothing} || isbits(source) ||
             haskey(theirs, source) || push!(sources, i)
     end
-    kept = _build_program_copy(spec, sort!(collect(keys(g.values))), operations, sources)
-    _KeptProgram(kept, sort!(collect(keys(getfield(kept, :graph).values))), operations, sources)
+    kernels = KernelSpec[x for x in keys(theirs) if x isa KernelSpec]
+    kept = _build_program_copy(spec, sort!(collect(keys(g.values))), operations, sources, kernels)
+    _KeptProgram(kept, sort!(collect(keys(getfield(kept, :graph).values))), operations, sources,
+                 kernels)
 end
 
 # A build's own instance of a kept program.
 _build_memo_copy(program::_KeptProgram) =
-    _build_program_copy(program.spec, program.order, program.operations, program.sources)
+    _build_program_copy(program.spec, program.order, program.operations, program.sources,
+                        program.kernels)
 
 # A copy of the program kept under `key`, or `nothing`.
 function _build_program_get(memo::_BuildMemo, key)
