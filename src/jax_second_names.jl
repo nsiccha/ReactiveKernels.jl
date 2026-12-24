@@ -149,7 +149,9 @@ function _jax_complete_writes(source, names, callee; live = (),
         w = _JaxNamesPass(callee, memo, live, names, symbols, source; followed, w.added, w.used,
                           w.counters, w.counted, w.sites, w.returned, w.writers)
     end
-    isempty(w.added) && isempty(w.counted) ? source : _jax_with_added(source, w)
+    isempty(w.added) && isempty(w.counted) && return source
+    closures = _jax_closure_names!(Set{Symbol}(), source)
+    _jax_stores_after_loops(_jax_with_added(source, w), closures)
 end
 
 # Julia's loop goes on over the array it began with, and a translated one reads
@@ -1729,6 +1731,77 @@ function _jax_with_added(ex, w::_JaxNamesPass)
 end
 # A `let` binding is no statement of its own.
 _jax_let_binding(ex, used) = !haskey(used, ex)
+
+# A loop that fills a view entry by entry gives the whole array the view back once,
+# after its last step, and not after every entry:
+#
+#     v = view(a, :, j)
+#     for i in eachindex(v)
+#         v[i] = x[i]
+#     end                        # then  a[:, j] = v
+#
+# This holds where nothing in the loop can tell: it does not mention `a`, gives `v`
+# and `j` no other value, and has no other added store of the two. A loop without a
+# step stores into `a` what `a` holds, as `v` is up to date where one entry of it
+# is written. That is not so for `v .= x`, whose added store stays.
+function _jax_stores_after_loops(ex, closures)
+    ex isa Expr && !(ex.head in (:quote, :inert, :macrocall)) || return ex
+    args = Any[_jax_stores_after_loops(a, closures) for a in ex.args]
+    ex = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
+    ex.head === :for || return ex
+    added = _JaxAddedStore[]
+    _jax_each_added(a -> push!(added, a), ex)
+    moved = Dict{Any,Any}()
+    for a in added
+        _jax_store_outlives(ex, a, added, closures) && (moved[a.statement] = _jax_added_statement(a))
+    end
+    isempty(moved) && return ex
+    Expr(:block, _jax_kept_stores(a -> !haskey(moved, a.statement), ex),
+         (moved[k] for k in sort!(collect(keys(moved)); by = string))...)
+end
+function _jax_store_outlives(loop, a::_JaxAddedStore, added, closures)
+    st = a.statement
+    Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[1], :ref) && st.args[1].args[1] === a.name &&
+        st.args[2] === a.source || return false
+    indices = st.args[1].args[2:end]
+    all(i -> i isa Union{Int,Symbol} || _jax_written_colon(i), indices) || return false
+    # Every store that led to this one writes entries of the view itself.
+    entries(site) = (Meta.isexpr(site, :(=), 2) || site isa Expr && haskey(_JAX_UPDATING, site.head)) &&
+        Meta.isexpr(site.args[1], :ref) && site.args[1].args[1] === a.source
+    of_two = filter(b -> !isdisjoint((b.name, b.source), (a.name, a.source)), added)
+    all(b -> b.statement == st && entries(b.missed.site), of_two) || return false
+    bare = _jax_kept_stores(b -> false, loop)
+    _jax_leaves_early(bare) && return false
+    mentioned = _jax_all_symbols!(Set{Symbol}(), bare)
+    a.name in mentioned && return false
+    isdisjoint(mentioned, closures) || return false
+    bound = _jax_bound_names!(Set{Symbol}(), bare)
+    isdisjoint(bound, (a.source, filter(i -> i isa Symbol, indices)...))
+end
+# Whether `ex` may end the function, or holds a function that may read what it captured.
+_jax_leaves_early(ex) = ex isa Expr && (ex.head in (:return, :->, :function, :try, :symbolicgoto) ||
+    any(_jax_leaves_early, ex.args))
+# Every name that `ex` gives a value: assigned, a loop's variable or a `let`'s.
+function _jax_bound_names!(names, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return names
+    if ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)
+        Meta.isexpr(ex.args[1], :ref) || _jax_all_symbols!(names, ex.args[1])
+    end
+    _each(a -> _jax_bound_names!(names, a), ex.args)
+    names
+end
+# The names of the local functions of `ex`.
+function _jax_closure_names!(names, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return names
+    if ex.head === :(=) && length(ex.args) == 2
+        f, body = ex.args
+        (Meta.isexpr(f, :call) || Meta.isexpr(body, (:->, :function))) && _jax_all_symbols!(names, f)
+    elseif ex.head === :function && !isempty(ex.args)
+        _jax_all_symbols!(names, ex.args[1])
+    end
+    _each(a -> _jax_closure_names!(names, a), ex.args)
+    names
+end
 
 const _JAX_ADDED_STORE = Symbol("@second_name")
 _jax_added_statement(a::_JaxAddedStore) =
