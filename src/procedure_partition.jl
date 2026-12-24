@@ -115,6 +115,10 @@ struct _PartitionLoop{T,R}
     key::Symbol
 end
 _PartitionLoop{T}(rows::R, single, key) where {T,R} = _PartitionLoop{T,R}(rows, single, key)
+# What a slot needs of it. The loop's own rows hold plans, which no device takes.
+struct _SlotLoop{T}
+    single::Bool
+end
 _readable_callee(::_PartitionLoop) = :partition_sum
 _opname(::_PartitionLoop) = "partition_sum"
 @inline _sum_type(::Type{T}, plate) where {T} = T
@@ -122,7 +126,7 @@ _opname(::_PartitionLoop) = "partition_sum"
     cell = Base.promote_op(getindex, typeof(plate), Int)
     Base.promote_op(+, cell, cell)
 end
-@inline function _partition_loop(at, op::_PartitionLoop{D}, rows, (order, keys), label, cells, shared) where {D}
+@inline function _partition_loop(at, op::Union{_PartitionLoop{D},_SlotLoop{D}}, rows, (order, keys), label, cells, shared) where {D}
     plate = _placed(at, rows, shared)
     T = _sum_type(D, plate)
     _axes_of(plate) == 1 || (_not_a_vector(at, _axes_of(plate)); return zero(T))
@@ -237,7 +241,7 @@ struct _LoopInArena{O,R}
     op::O
     rows::R
 end
-_arena_callable(f::_PartitionLoop, recipe) = _LoopInArena(f, _arena_rows(f.rows))
+_arena_callable(f::_PartitionLoop{T}, recipe) where {T} = _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
 struct _LabelInArena end
 _arena_callable(::_PartitionKnownLabel, recipe) = _LabelInArena()
 @inline _with_arena(arena, f::Union{_LoopInArena,_LabelInArena}) = _BoundToArena(f, arena)
