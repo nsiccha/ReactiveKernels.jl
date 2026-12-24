@@ -120,7 +120,7 @@ several axes may share that logical extent. Independently padded dimensions
 remain unsupported. Array lengths and loop bodies are never copied from a
 sample dataset into emitted source.
 
-A source `ntuple(j -> expression, Val(N))` records its authored field count, with runtime captures; a splatted tuple (`(a, rest(...)...)`, `f(t...)`) passes its fields, so recursion over a record's names unrolls over them. A homogeneous numerical tuple supports computed integer reads, such as in a loop, through a bounds-checked array view; the loop stays a runtime loop.
+A source `ntuple(j -> expression, Val(N))` records its authored field count, with runtime captures; a splatted tuple (`(a, rest(...)...)`, `f(t...)`) passes its fields, so recursion over a record's names unrolls. Recursion that a value ends needs a loop. A homogeneous numerical tuple supports computed integer reads through a bounds-checked array view; loops over them stay at runtime.
 
 A device helper can allocate `Vector{Vector{Float64}}(undef, k)`, fill slots with fixed-width numerical rows, and use `isassigned(rows, i)` to skip earlier assignments. Sizes such as `isempty(ids) ? 0 : maximum(ids)` use bounds from prepared integer data (including ragged cells); allocation and iteration stay runtime array operations. Assignment state travels with storage through loops and branches; missing references and invalid indices raise on read (`isassigned` returns false).
 

@@ -117,6 +117,7 @@ const _MATRIX_CORE_TESTS = (
     "test_kernel_construction.jl",
     "test_source_world_age.jl",
     "test_execution_sources.jl",
+    "test_recursive_helpers.jl",
     "test_graph_binding_copies.jl",
     "test_fresh_table_compilation.jl",
     "test_error_policy.jl",

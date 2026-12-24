@@ -394,6 +394,9 @@ function helper!(ctx, f, args; read=expr!)
     types = Tuple(argument_type(x) for x in args)
     key = (f, types)
     key in ctx.active && unsupported("recursive helper $f")
+    endless = RK._translation_endless(Any[Tuple{Core.Typeof(g),S...} for (g, S) in ctx.active],
+                                      Tuple{Core.Typeof(f),types...})
+    endless === nothing || unsupported("recursive helper $f, which $(first(endless))")
     source = helper_source(f, types)
     names, body, mod = source[1:3]
     length(names) == length(args) || unsupported("helper arity")

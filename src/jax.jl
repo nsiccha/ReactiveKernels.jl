@@ -11993,10 +11993,28 @@ function _jax_traceable_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
     source = _jax_traceable_body(ctx, f, args, kw)
     source === nothing && return nothing
     names, body, mod, inputs = source
-    ctx.host === nothing ||
-        return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
-    _jax_authored_function_call(ctx, f, names, body, mod, inputs)
+    _jax_inside_call(ctx, f, Any[_jax_argument_type(a) for a in args]) do
+        ctx.host === nothing ? _jax_authored_function_call(ctx, f, names, body, mod, inputs) :
+            _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
+    end
 end
+
+# `translate()`, the code of a call of `f`, unless the call belongs to a
+# recursion without an end (`_translation_endless`).
+function _jax_inside_call(translate, ctx::_JaxContext, f, types)
+    signature = Tuple{Core.Typeof(f),types...}
+    endless = _translation_endless(_JAX_SOURCE_CALLS, signature)
+    endless === nothing || _jax_error("`", f, "` ", first(endless), ". Its translation follows every ",
+        "call, so it has no end. Use a loop", _jax_where(ctx))
+    push!(_JAX_SOURCE_CALLS, signature)
+    try
+        return translate()
+    finally
+        pop!(_JAX_SOURCE_CALLS)
+    end
+end
+# The calls of helpers being translated, outermost first, by signature.
+const _JAX_SOURCE_CALLS = Any[]
 
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.
@@ -12960,7 +12978,7 @@ function _jax_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
         "translation", _jax_where(ctx))
     push!(_JAX_LOWERING_STACK, key)
     try
-        return _jax_lowered_call_body(ctx, f, args, types)
+        return _jax_inside_call(() -> _jax_lowered_call_body(ctx, f, args, types), ctx, f, types)
     finally
         pop!(_JAX_LOWERING_STACK)
     end

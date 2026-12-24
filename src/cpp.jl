@@ -3796,7 +3796,7 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
     lowered = source === nothing && isempty(kw) && all(T -> T isa Type, argtypes) &&
         (source = _cpp_lowered_source(ctx, f, argtypes)) !== nothing
     source === nothing && return nothing
-    lowered && return _cpp_lowered_call(ctx, f, args, argtypes, source)
+    lowered && return _cpp_inside_call(() -> _cpp_lowered_call(ctx, f, args, argtypes, source), ctx, f, argtypes)
     names, body, mod = source[1:3]
     # A Vararg source's last formal reads the trailing arguments as one tuple,
     # whose length the call fixes, as `jax_source` binds it: the tuple literal
@@ -3817,10 +3817,36 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
                    join(first.(kw), ", "))
     end
     isempty(kw) && _cpp_take_pending!(ctx, f, args)
-    push!(ctx.stack, string(f))
-    result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
-    pop!(ctx.stack)
-    result
+    _cpp_inside_call(ctx, f, argtypes) do
+        push!(ctx.stack, string(f))
+        result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
+        pop!(ctx.stack)
+        result
+    end
+end
+
+# `translate()`, the code of a call of `f` written where it stands, unless the
+# call belongs to a recursion without an end (`_translation_endless`).
+function _cpp_inside_call(translate, ctx, f, argtypes)
+    all(T -> T isa Type, argtypes) || return translate()
+    signature = Tuple{Core.Typeof(f),argtypes...}
+    signatures = get!(() -> Any[], ctx.helpers.cache, :source_calls)::Vector{Any}
+    depths = get!(() -> Int[], ctx.helpers.cache, :source_call_depths)::Vector{Int}
+    endless = _translation_endless(signatures, signature)
+    if endless !== nothing
+        reason, outermost = endless
+        resize!(ctx.stack, depths[outermost])  # the place named is the outermost call's
+        _cpp_error(ctx, "`", f, "` ", reason, ". Its C++ is written in place of each call, so the ",
+                   "translation has no end. Use a loop")
+    end
+    push!(signatures, signature)
+    push!(depths, length(ctx.stack))
+    try
+        return translate()
+    finally
+        pop!(signatures)
+        pop!(depths)
+    end
 end
 
 # A function of a package, neither Julia's nor ReactiveKernels': its

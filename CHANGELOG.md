@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.308
+
+- **Fixed:** `cpp_source`, `jax_source` and `flatppl_source` refuse a helper that
+  calls itself until a value ends it, such as
+  `f(x, n) = n == 0 ? x : f(2x, n - 1)`, with an error that names the helper. They
+  overflowed the stack, or did not return where an argument's type grows at every
+  call, as a tuple that collects values does. A recursion that its argument types
+  end is still translated. The refusal comes after 50 calls inside one another
+  whose argument types are equal or only grow.
+
 ## 0.2.307
 
 - **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps
