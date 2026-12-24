@@ -321,7 +321,7 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=ex
     length(names) == length(args) || unsupported("source arity")
     env = Dict{Symbol,Any}(zip(names, args))
     mod === nothing && (mod = RK._kernel_endpoint_source_module(f))
-    read(ctx, body, env, mod, captures)
+    read(ctx, typed_locals(body), env, mod, captures)
 end
 
 function helper_source(f, types)
@@ -401,7 +401,7 @@ function helper!(ctx, f, args; read=expr!)
     length(source) >= 9 && !isempty(source[9]) && unsupported("helper defaults")
     push!(ctx.active, key)
     try
-        read(ctx, body, Dict{Symbol,Any}(zip(names, args)), mod, (;))
+        read(ctx, typed_locals(body), Dict{Symbol,Any}(zip(names, args)), mod, (;))
     finally
         pop!(ctx.active)
     end
@@ -1410,8 +1410,8 @@ function expr!(ctx, ex, env, mod, captures)
             end
         end
         return result
-    elseif Meta.isexpr(ex, :(=), 2) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], :tuple))
-        return assign!(env, ex.args[1], lower(ex.args[2]))
+    elseif Meta.isexpr(ex, :(=), 2) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], (:tuple, :(::))))
+        return assign!((x, env) -> expr!(ctx, x, env, mod, captures), env, ex.args[1], lower(ex.args[2]))
     elseif Meta.isexpr(ex, :tuple)
         # Named entries leave the surrounding step's locals unchanged.
         keywords = Meta.isexpr(ex, :tuple, 1) && Meta.isexpr(only(ex.args), :parameters)
