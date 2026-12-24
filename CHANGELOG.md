@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.294
+
+- Requires RuntimeGeneratedFunctions 0.5.27; before, any 0.5 version was accepted.
+  An environment that holds an older one is now refused when it resolves. With the
+  older versions:
+  - **Wrong values without an error, 0.5.19 to 0.5.26:** two kernels that differ only
+    in literals that print alike shared one program. After a kernel with `x + 0.1f0`,
+    the same kernel with `x + 0.1` returned the first one's value.
+  - A kernel with an argument or a value named `id`, `argnames` or `cache_tag` did not
+    compile, up to 0.5.26.
+  - ReactiveKernels did not load, up to 0.5.12.
+
 ## 0.2.293
 
 - **Fixed:** `prepare` did not return for a kernel that calls a function which calls
