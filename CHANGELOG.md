@@ -30,7 +30,8 @@ are recorded in the git history only.
   calls. What a call takes goes back when it returns, except for an array that it
   returns. Before, `prepare_nonallocating` allocated on every call and `wgsl_source`
   refused the kernel. For a function without `@traceable`, the refusal now says what to
-  do.
+  do. Where a method of a `@traceable` function has no such form and takes only a
+  `Vector`, Julia runs the kernel with its own arrays, which it allocates.
 - A `plate` with a vector per cell can be kept and summed in the same kernel without
   allocation, and in a WebGPU shader.
 - `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries

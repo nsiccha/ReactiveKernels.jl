@@ -1469,12 +1469,14 @@ end
         body = [Call(:y, External(:squares; inputs = (V, Int), outputs = (V,)), (:x, :n))])
     alone = prepare_nonallocating(p; externals = (; squares = device_squares))
     @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
-    @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_unmarked, (:out,), (x,)))(x)
-    @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_chosen, (:out,), (x,)))(x)
+    # A method that can only take a `Vector` gets one, and the shown method says which it is.
+    for (k, why) in ((calls_unmarked, "mark it `@traceable`"), (calls_chosen, "mark it `@traceable`"), (calls_act, "as `AbstractVector`"), (calls_each, "calls of itself"))
+        alone = prepare_nonallocating(plated_method(k, (:out,), (x,)))
+        @test alone(x) == prepare(k; want = :out)(x) && alone(x) == prepare(k; want = :out)(x)
+        @test occursin(why, string(alone))
+    end
     # A method that always throws does so, also beside one that does not.
     @test_throws ReactiveKernels.Procedures.ProcedureError prepare_nonallocating(plated_method(calls_first, (:out,), (x,)))(x)
-    @test_throws "as `AbstractVector`" prepare_nonallocating(plated_method(calls_act, (:out,), (x,)))(x)
-    @test_throws "calls of itself" prepare_nonallocating(plated_method(calls_each, (:out,), (x,)))(x)
     # The code is that of the method that Julia has when the method is prepared.
     now() = Base.invokelatest() do
         alone = prepare_nonallocating(plated_method(calls_changed, (:out,), (x,)))

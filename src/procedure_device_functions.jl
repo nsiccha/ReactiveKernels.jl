@@ -424,8 +424,8 @@ function _signature_called(signatures, called)
     k === nothing ? nothing : fitting[k]
 end
 _cannot_take(@nospecialize(F), arguments, why = ": mark it `@traceable`, without keyword arguments, defaults, arrays that grow or calls of itself") =
-    :(throw(ArgumentError($(string("the method of `", F.instance, "` for ", join(map(_stands_for, arguments), ", "),
-        " cannot take arrays that stand in an item's storage", why)))))
+    :(ProceduresDevice._needs_julias($(string("the method of `", F.instance, "` for ", join(map(_stands_for, arguments), ", "),
+        " cannot take arrays that stand in an item's storage", why))))
 # Whether a plain call with the arena's arrays reaches the method that Julia calls.
 @inline @generated _reaches_meant(::_TracedFunction{F,A}, arguments::Vararg{Any,N}) where {F,A,N} =
     _signature_called(fieldtypes(A), Tuple{F,arguments...}) == _signature_called(fieldtypes(A), Tuple{F,map(_stands_for, arguments)...})

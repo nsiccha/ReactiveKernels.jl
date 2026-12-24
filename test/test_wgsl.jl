@@ -984,6 +984,11 @@ end
     dotted::Vector{Float64} = wgsl_squared.(Ref(x), b)
 end
 wgsl_plain(x, n) = sum([x[k] for k in 1:n])
+@traceable wgsl_only_vectors(x::AbstractVector) = sum([v for v in x])
+wgsl_only_vectors(x::Vector{Float64}) = -sum(x)
+@kernel wgsl_calls_only_vectors(x::Vector{Float64}) = begin
+    out::Float64 = wgsl_only_vectors(2 .* x)
+end
 @kernel wgsl_calls_plain(x::Vector{Float64}) = begin
     out::Float64 = wgsl_plain(x, 2)
 end
@@ -1001,6 +1006,7 @@ end
         end
     end
     @test_throws "mark that function `@traceable`" wgsl_source(wgsl_calls_plain, x)
+    @test_throws "the method of `wgsl_only_vectors` for Vector{Float64} cannot take" wgsl_source(wgsl_calls_only_vectors, x)
 end
 
 # A plate of vectors that is both kept and summed, and a reduction of no entries.
