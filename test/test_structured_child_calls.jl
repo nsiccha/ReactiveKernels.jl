@@ -586,8 +586,9 @@ end
     if compiler === nothing
         @test_skip "a C++17 compiler is needed"
     else
-        # `sum(f, xs; init)` of a vector has no C++ translation yet, for any `f`.
-        cases = filter(case -> first(case) !== :elem_reduced_init, ELEMENT_CASES)
+        # `sum(f, xs; init)` and `mapreduce(f, +, xs; init)` of a vector have no
+        # C++ translation yet, for any `f`.
+        cases = filter(case -> !(first(case) in (:elem_reduced_init, :elem_folded)), ELEMENT_CASES)
         source = join(cpp_source(spec; want=:result, name, runtime = :portable)
                       for (name, spec, _, _) in cases)
         mktempdir() do dir
@@ -611,10 +612,11 @@ end
 end
 
 @testset "JavaScript and JAX values of a child applied to elements" begin
-    # A `Ref` operand of a dotted call and `sum(f, xs; init)` of a vector have no
-    # JavaScript translation yet, for any `f`.
+    # A `Ref` operand of a dotted call and `sum(f, xs; init)` or
+    # `mapreduce(f, +, xs; init)` of a vector have no JavaScript translation yet,
+    # for any `f`.
     for (name, spec, reference, _) in ELEMENT_CASES
-        name in (:elem_regions, :elem_reduced_init) && continue
+        name in (:elem_regions, :elem_reduced_init, :elem_folded) && continue
         source = ReactiveKernels.js_source(spec; want=:result)
         if ReactiveKernels._js_default_node() === nothing
             @test_skip "Node is needed"
