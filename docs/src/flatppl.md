@@ -124,7 +124,9 @@ one vector and a scalar. The derivative is undefined at simultaneous zeros.
 
 Build a `Float64` vector with `[a, sqrt(b)]`, `Float64[a, sqrt(b)]` or
 `Base.vect(a, sqrt(b))`. Use `vcat(intercept, slopes)` to combine scalars
-and vectors and `cumsum(x)` for cumulative sums. Include all `src.constants`
+and vectors and `cumsum(x)` for cumulative sums. `copy(x)` has the values of `x`,
+and a helper that receives it is selected as in Julia: the copy of a view is a
+`Vector`. Include all `src.constants`
 in `bound`, including real captures from `compile_helper`.
 If an input is a scalar integer, such as `J` in `u[1:J]`, the text holds the
 constants itself and `src.constants` is empty.
