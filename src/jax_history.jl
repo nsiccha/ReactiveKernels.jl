@@ -121,6 +121,12 @@ function _jax_history_read!(ctx, x, indices)
     layout = x.origin
     h isa _JaxHistoryIndex && h.scan == layout.token && h.divisor == h.multiplier ||
         return _jax_index(ctx, _jax_with_origin(x, nothing), [v])
+    # The rolling buffer has a slot for any index: a read before the first
+    # entry raises here, as the full history's bounds check does.
+    lowest = tryparse(Int, h.lo)
+    lowest !== nothing && lowest >= 1 || _jax_call(ctx, _runtime_check,
+        [_PyVal("(" * v.code * " >= 1)", Bool),
+         _PyVal(repr("BoundsError: a scan's history read before its first entry"), BoundsError)])
     # Branches have independent local name sets. An access placeholder is
     # unique across those scopes, including nested history scans.
     token = _jax_private_identifier(ctx.mod.used, :history_read)

@@ -421,6 +421,12 @@ function _jax_equal_sizes_proof(ctx, a::_PyVal, b::_PyVal)
     _jax_cell_verdict!(ctx, :cell_verdict, "np.asarray(" * sa.code * ") == np.asarray(" * sb.code * ")")
 end
 
+# A row's length `n` that a read of its entries needs to be positive.
+function _jax_nonempty_proof(ctx, n::_PyVal)
+    s = _jax_shadow(ctx, n.code)
+    s === nothing ? nothing : _jax_cell_verdict!(ctx, :cell_verdict, "np.asarray(" * s.code * ") > 0")
+end
+
 # A nonnegative operand of `sqrt`, `log`, `log2` or `log10`.
 function _jax_nonnegative_proof(ctx, x::_PyVal)
     s = _jax_shadow(ctx, x.code)

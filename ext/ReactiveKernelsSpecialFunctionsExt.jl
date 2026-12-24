@@ -419,8 +419,12 @@ end
 function _jax_function_call(ctx::_JaxContext, ::typeof(SpecialFunctions.beta_inc),
                             args::Vector{_PyVal})
     length(args) == 3 || ReactiveKernels._jax_error("`beta_inc` with ", length(args), " arguments")
-    p = "jsp.betainc(" * _jax_args(args) * ")"
-    _jax_result(SpecialFunctions.beta_inc, args, "(" * p * ", 1.0 - " * p * ")")
+    a, b, x = args
+    # The complement by symmetry, `1 - I_x(a, b) = I_{1-x}(b, a)`: `1 - p` of a
+    # `p` that rounds to one is zero, where Julia's upper tail is not.
+    complement = _PyVal(ReactiveKernels._py_infix("-", ["1.0", x.code]), x.T, x.static)
+    _jax_result(SpecialFunctions.beta_inc, args, "(jsp.betainc(" * _jax_args(args) * "), jsp.betainc(" *
+                                                 _jax_args(_PyVal[b, a, complement]) * "))")
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(SpecialFunctions.gamma_inc),
                             args::Vector{_PyVal})
