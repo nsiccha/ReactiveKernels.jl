@@ -53,6 +53,14 @@ print(guarded)
 RK checks the called kernel's argument types for either selection.
 Recursion and empty scans remain unsupported.
 
+An arm can also call `logaddexp` and `logsumexp`. A function that your
+package translates itself, with a method of
+`ReactiveKernelsFlatPPL.translate_call`, is refused in an arm until you
+declare that the translation is valid there, with
+`ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`. RK then calls
+it with 1 for every number where the arm is not selected. Declare this only if
+the value and its derivatives are finite at 1.
+
 ## Use special functions and checks
 
 With SpecialFunctions loaded, a density can call `loggamma`, `logbeta`, `erf`,
@@ -91,6 +99,8 @@ target answers NaN there. Any other negative value stops Julia with a
 value is never a negative number. It follows `exp`, `abs`, `sqrt` and squares
 through sums, products, quotients and selections of such values. Name a real
 input in `nonnegative` if you guarantee it, for example for a scale parameter.
+The check can stand in an arm, as when each row selects its own law. It then
+gives NaN only where Julia would reject the point.
 
 ```@example flatppl_branches
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:

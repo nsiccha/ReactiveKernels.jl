@@ -1,5 +1,5 @@
 using Documenter, DocumenterVitepress, ReactiveKernels
-using ReactiveKernelsDistributionKernels, AlgebraOfVega
+using ReactiveKernelsDistributionKernels, ReactiveKernelsJS, AlgebraOfVega
 
 include("pages.jl")
 include("lint.jl")
@@ -9,7 +9,7 @@ include("Tutorials.jl")
 makedocs(
     sitename = "ReactiveKernels.jl",
     repo = Documenter.Remotes.GitHub("nsiccha", "ReactiveKernels.jl"),
-    modules = [ReactiveKernels, ReactiveKernelsDistributionKernels],
+    modules = [ReactiveKernels, ReactiveKernelsDistributionKernels, ReactiveKernelsJS],
     plugins = [Tutorials.BuildAssets()],
     format = DocumenterVitepress.MarkdownVitepress(
         repo = "github.com/nsiccha/ReactiveKernels.jl",
@@ -25,4 +25,7 @@ DocumenterVitepress.deploydocs(
     repo = "github.com/nsiccha/ReactiveKernels.jl",
     devbranch = "main",
     push_preview = true,
+    # Keep `gh-pages` at one commit. Pkg fetches every branch of a repository it
+    # installs by URL, so each kept build would be downloaded by every such install.
+    forcepush = true,
 )

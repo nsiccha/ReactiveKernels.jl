@@ -2,6 +2,7 @@
 # process on one CPU.
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
+import ReactiveKernelsJS
 using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot
 import Enzyme, LogExpFunctions
@@ -62,7 +63,7 @@ end
 
 foreach(d -> println("  largest difference ", d), DIFFERENCES)
 
-if ReactiveKernels._js_default_node() === nothing
+if ReactiveKernelsJS.default_node() === nothing
     @warn "no Node.js: the JavaScript check did not run"
     @test_broken false
 else
@@ -160,7 +161,7 @@ end
         agrees((v, s)) = close(v, value) && close(s, slopes)
         @test agrees(ours(q, z)) && eltype(last(ours(q, z))) === T
         @test agrees(on_device(g, q, z))
-        T === Float64 && ReactiveKernels._js_default_node() !== nothing &&
+        T === Float64 && ReactiveKernelsJS.default_node() !== nothing &&
             @test agrees(only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, z)])).value)
     end
 end

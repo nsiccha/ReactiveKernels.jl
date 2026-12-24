@@ -9,6 +9,7 @@ module DerivativeKernelTests
 # run in one Python process, and only when `RK_JAX_PYTHON` names a Python with
 # jax.
 using ReactiveKernels, DifferentiationInterface, Enzyme, LinearAlgebra, Test
+import ReactiveKernelsJS
 using ReactiveKernels.Procedures: Procedure, Call, Repeat, External, Mapped, interpret, output_types
 using ReactiveKernels.ProceduresJAX: jax_function, jax_prelude
 include("jax_python.jl")

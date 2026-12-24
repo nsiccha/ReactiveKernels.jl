@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.46
+## 0.1.47
 
 - `categorical_logit` and `categorical_logit_ref` compute their normalizer once
   for all observations that share the logits.
@@ -12,6 +12,12 @@
   below 1e-16: `binomial(10, 1e-17).ccdf(0)` is 1e-16 (it was 0).
 - `standard_student_t(Inf).quantile(p)` is the normal quantile (it never
   returned).
+
+## 0.1.46
+
+- `ReactiveKernels.flatppl_source` translates the check of a parameter that
+  depends on the trial point also in an arm of a condition, as when each row
+  selects its own law. This needs ReactiveKernels 0.2.306.
 
 ## 0.1.45
 

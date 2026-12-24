@@ -1,9 +1,7 @@
-# The data-versus-varying split of one cut for C++ export: what the cut
-# computes from its data inputs alone, worth computing once per data set, and
-# the cut that takes those values as inputs. It is the C++ counterpart of
-# `jax_source`'s `data` (`_jax_prepare_split`) and of `partial_evaluation`, on
-# the same data-only partition (`_partial_split`). Both halves are ordinary
-# `KernelSpec`s, so every exporter and the native preparation take them.
+# The data-versus-varying split of one cut for C++ export. The search is
+# `data_split`'s (`data_split.jl`); here the C++ translation of a value's
+# producer judges it: what crosses the portable C ABI, and what the emitted code
+# computes.
 
 # What the translation of its producer says about one data-only value.
 # `value` is its operand for later recipes (a `_CppValue` whose code is never
@@ -19,13 +17,21 @@ end
 # each data-only id seen so far, the values each one was translated from, and
 # the functions among the context's first `scanned` helper definitions that run
 # a loop.
-mutable struct _CppDataScan
+mutable struct _CppDataScan <: Emission.SplitJudge
     ctx::_CppContext
     known::Dict{ValueId,_CppDataValue}
     read::Dict{ValueId,Vector{_CppDataValue}}
     looping::Set{String}
     scanned::Int
 end
+function _CppDataScan()
+    ctx = _CppContext()
+    ctx.locals[_CPP_MODE_KEY] = :portable
+    push!(ctx.taken, "rk_context")
+    _CppDataScan(ctx, Dict{ValueId,_CppDataValue}(), Dict{ValueId,Vector{_CppDataValue}}(), Set{String}(), 0)
+end
+Emission.split_input!(s::_CppDataScan, id, name, T) =
+    (s.known[id] = _CppDataValue(_CppValue(_cpp_name!(s.ctx, name), T), false, false, true); nothing)
 
 # The runtime functions whose work grows with an array or a solve. Every other
 # one reads a fixed number of scalars or entries, or a length.
@@ -71,7 +77,8 @@ end
 # where it is read. So is an array that only borrows an input's storage (a
 # view, or a check returning its argument): the data entry would copy it, and
 # the varying entry reads it in place.
-function _cpp_prepares(v::_CppDataValue)
+function Emission.split_prepares(s::_CppDataScan, id)
+    v = s.known[id]
     v.dependent && v.value isa _CppValue && _cpp_crosses_abi(v.value.T) || return false
     _stored_array(v.value.T) ? v.allocates || v.value.owned === true : v.loops
 end
@@ -82,8 +89,8 @@ end
 # that makes a new array: `cpp_entry` refuses it wherever it runs, and a native
 # kernel of the split computes it once. A recipe is translated again when a
 # value it read has changed since, such as one that has become an input of the
-# varying cut (`_cpp_bind_data!`): what it computes there may only borrow it.
-function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
+# varying cut (`Emission.split_bind!`): what it computes there may only borrow it.
+function Emission.split_read!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
     g, ctx, known = p.graph, s.ctx, s.known
     prefix, _, _ = _partial_split(p, bound)
     for r in prefix
@@ -102,7 +109,7 @@ function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
         end
         resize!(ctx.stack, depth)
         _cpp_scan_helpers!(s)
-        types = translated ? nothing : _cpp_native_types(r, inputs)
+        types = translated ? nothing : _split_native_types(r, Any[_cpp_operand_type(x.value) for x in inputs])
         loops = !translated || any(l -> _cpp_runs_loop(s, l), child.lines)
         allocates = !translated || _cpp_may_allocate(child, child.lines)
         dependent = any(x -> x.dependent, inputs)
@@ -120,110 +127,27 @@ function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
 end
 _cpp_same_values(a, b) = length(a) == length(b) && all(((x, y),) -> x === y, _zip(a, b))
 
-# Make the data-only values `ids` inputs of the varying cut. Later recipes read
-# each as an entry reads its inputs, borrowed, so an array that only passes one
-# on (an `identity` at a called kernel's declared boundary, a check returning
-# its argument) is no new storage and is not prepared a second time.
-function _cpp_bind_data!(s::_CppDataScan, bound::Set{ValueId}, ids)
-    union!(bound, ids)
-    for id in ids
-        v = s.known[id]
-        x = v.value
-        x isa _CppValue && x.T isa Type || continue
-        s.known[id] = _CppDataValue(_CppValue(x.code, x.T, _cpp_borrowed(x.T), x.literal),
-                                    v.loops, v.allocates, v.dependent)
-    end
-    bound
+# Make a data-only value an input of the varying cut. Later recipes read it as
+# an entry reads its inputs, borrowed, so an array that only passes it on (an
+# `identity` at a called kernel's declared boundary, a check returning its
+# argument) is no new storage and is not prepared a second time.
+function Emission.split_bind!(s::_CppDataScan, id)
+    v = s.known[id]
+    x = v.value
+    x isa _CppValue && x.T isa Type || return nothing
+    s.known[id] = _CppDataValue(_CppValue(x.code, x.T, _cpp_borrowed(x.T), x.literal),
+                                v.loops, v.allocates, v.dependent)
+    nothing
 end
 
-# The output types of `r` over its inputs' types, as native inference gives
-# them, `Any` where it gives none.
-function _cpp_native_types(r::Recipe, inputs)
-    T = try
-        _partial_prefix_type(r.op, Any[_cpp_operand_type(v.value) for v in inputs])
-    catch err
-        err isa InterruptException && rethrow()
-        Any
-    end
-    n = length(r.outputs)
-    n == 1 && return Any[T]
-    T isa DataType && T <: Tuple && isconcretetype(T) && fieldcount(T) == n ? Any[fieldtypes(T)...] : fill(Any, n)
-end
-
-# The data-only values the varying part of `p` is to take as inputs, in the
-# order `p` computes them. The walk starts at what that part reads. A value
-# that is not prepared is computed there, so what its recipe reads is needed
-# there in turn: `size(basis, 2)` is a scalar the varying entry computes, and
-# `basis` then an input of it. A value computed from another one found here
-# waits for the next plan, which takes that one as an input and may then
-# compute this one from it: a check returning the basis is not a second basis.
-function _cpp_data_frontier(p::Plan, bound::Set{ValueId}, known)
-    g = p.graph
-    prefix, residual, owned = _partial_split(p, bound)
-    producer = Dict{ValueId,Tuple{Int,Int}}()
-    for (k, r) in enumerate(prefix), (i, v) in enumerate(r.outputs)
-        id = canon_id(g, v.id)
-        id in bound || get!(producer, id, (k, i))
-    end
-    pending = ValueId[canon_id(g, v.id) for v in _partial_constants(p, owned, residual)]
-    seen, found = Set{ValueId}(), ValueId[]
-    while !isempty(pending)
-        id = pop!(pending)
-        (id in seen || !haskey(producer, id)) && continue
-        push!(seen, id)
-        _cpp_prepares(known[id]) ? push!(found, id) :
-            append!(pending, (canon_id(g, v.id) for v in prefix[first(producer[id])].inputs))
-    end
-    reached, later = Set{ValueId}(found), Set{ValueId}()
-    for r in prefix
-        any(v -> canon_id(g, v.id) in reached, r.inputs) || continue
-        for v in r.outputs
-            id = canon_id(g, v.id)
-            id in bound || (push!(reached, id); push!(later, id))
-        end
-    end
-    sort!(filter!(id -> !(id in later), found); by = id -> producer[id])
-end
-
-# `spec` with a port for each of the values `ids`, and the ports' names: the
-# port a value already has, else the name it is authored under, which for a
-# value of a called kernel is its path (`f.PHI`). A generated name drops its
-# process-wide counter, and a name already in use is numbered, so one program
-# names its values alike in every process and for every data set.
-function _cpp_expose(spec::KernelSpec, ids)
-    g, ports, order = getfield(spec, :graph), copy(getfield(spec, :ports)), copy(getfield(spec, :port_order))
-    named = Dict{ValueId,Symbol}()
-    for name in Iterators.reverse(order)
-        named[canon_id(g, ports[name].id)] = name
-    end
-    for name in order # the port of the class's own value first: a plan shows its name
-        haskey(g.aliases, ports[name].id) || (named[ports[name].id] = name)
-    end
-    authored = _class_name_values(g)
-    relabelled = false
-    names = map(ids) do id
-        get!(named, id) do
-            value = g.values[id]
-            base = haskey(authored, id) ? g.values[authored[id]].name : Symbol(_stable_generated_name(value.name))
-            name, n = base, 1
-            while haskey(ports, name)
-                n += 1
-                name = Symbol(base, :_, n)
-            end
-            relabelled |= name !== value.name
-            ports[name] = value
-            push!(order, name)
-            name
-        end
-    end
-    exposed = KernelSpec(g, ports, order, getfield(spec, :have_names), getfield(spec, :want_names), nothing)
-    # A plan names its inputs by the graph's values, so a port under another
-    # name needs a graph whose value has that name.
-    (relabelled ? rename(exposed) : exposed), collect(Symbol, names)
+# The data entry publishes a unit range as the vector of its elements.
+function Emission.split_type(s::_CppDataScan, id)
+    x = s.known[id].value
+    x isa _CppValue && x.T isa Type ? _split_input_type(x.T) : nothing
 end
 
 """
-    cpp_data_split(spec; data, have, want, types=nothing, keep=()) -> CppDataSplit
+    cpp_data_split(spec; data, have, want, types=nothing, keep=()) -> DataSplit
 
 Split the cut `have => want` of `spec` around its data inputs `data` (names
 from `have`), so that a compiled program computes what depends on the data
@@ -268,96 +192,5 @@ cpp_data_split
 
 Emission.emission(::CppTarget, ::typeof(cpp_data_split), spec::KernelSpec; data, have = _KERNEL_DEFAULT_BOUNDARY,
                want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, keep = ()) =
-    Emission.in_latest_world(() -> _cpp_data_split(spec, data, have, want, types, keep), CppDataSplit)
-
-function _cpp_data_split(spec, data, have, want, types, keep)
-    spec = _sorted_partitions(spec)
-    g = getfield(spec, :graph)
-    haves = _kernel_selected_values(spec, have, getfield(spec, :have_names), :have)
-    wants = _kernel_selected_values(spec, want, getfield(spec, :want_names), :want)
-    types = types === nothing ? NamedTuple() : types isa NamedTuple ? types :
-        length(types) == length(haves) ? NamedTuple{Tuple(v.name for v in haves)}(Tuple(types)) :
-        throw(ArgumentError("one type is required per HAVE input"))
-    boundary = Set{ValueId}(canon_id(g, v.id) for v in haves)
-    inputs = _cpp_split_names(spec, data, "data")
-    isempty(inputs) && throw(ArgumentError("cpp_data_split: `data` names no input; " *
-        "name the inputs that stay fixed while the others vary"))
-    for v in inputs
-        canon_id(g, v.id) in boundary || throw(ArgumentError("cpp_data_split: `data` names `$(v.name)`, " *
-            "which is not an input of this cut; its inputs are " * join(("`$(w.name)`" for w in haves), ", ")))
-    end
-    kept = _cpp_split_names(spec, keep, "keep")
-    for v in kept
-        canon_id(g, v.id) in boundary && throw(ArgumentError("cpp_data_split: `keep` names `$(v.name)`, " *
-            "an input of this cut; keep values the data determine"))
-    end
-
-    ctx = _CppContext()
-    ctx.locals[_CPP_MODE_KEY] = :portable
-    push!(ctx.taken, "rk_context")
-    known = Dict{ValueId,_CppDataValue}()
-    scan = _CppDataScan(ctx, known, Dict{ValueId,Vector{_CppDataValue}}(), Set{String}(), 0)
-    for v in inputs
-        id = canon_id(g, v.id)
-        T = get(types, v.name, get(types, g.values[id].name, valtype(g.values[id])))
-        isconcretetype(T) || throw(ArgumentError("cpp_data_split: the data input `$(v.name)` requires a " *
-            "concrete type; pass it in `types`"))
-        known[id] = _CppDataValue(_CppValue(_cpp_name!(ctx, v.name), T), false, false, true)
-    end
-    bound = Set{ValueId}(keys(known))
-    ids = ValueId[]
-    if !isempty(kept)
-        for v in kept
-            p = try
-                plan(g; have = inputs, want = (v,))
-            catch err
-                err isa PlanningError || rethrow()
-                throw(ArgumentError("cpp_data_split: `keep` names `$(v.name)`, which the data inputs do not " *
-                    "determine"))
-            end
-            _cpp_classify_data!(scan, p, bound)
-            push!(ids, canon_id(g, v.id))
-        end
-        unique!(ids)
-        _cpp_bind_data!(scan, bound, ids)
-    end
-    kept_count = length(ids)
-    # A prepared value is an input of the next plan, which may select other
-    # recipes: the split ends at a plan with nothing left to prepare.
-    p = nothing
-    while true
-        p = plan(g; have = [haves; Value[g.values[id] for id in ids]], want = wants)
-        _cpp_classify_data!(scan, p, bound)
-        found = _cpp_data_frontier(p, bound, known)
-        isempty(found) && break
-        append!(ids, found)
-        _cpp_bind_data!(scan, bound, found)
-    end
-    reads = _boundary_reads(p; include_input_types = true)
-    ids = ValueId[id for (i, id) in enumerate(ids) if i <= kept_count || id in reads]
-
-    exposed, prepared = _cpp_expose(spec, ids)
-    have_names = Symbol[v.name for v in haves]
-    varying = extract(exposed; have = (have_names..., prepared...), want = Tuple(v.name for v in wants))
-    isempty(prepared) && return CppDataSplit(nothing, varying, prepared, types)
-    all_types = merge(types, NamedTuple{Tuple(prepared)}(Tuple(_cpp_prepared_type(known[id], name)
-                                                               for (id, name) in _zip(ids, prepared))))
-    CppDataSplit(extract(exposed; have = Tuple(v.name for v in inputs), want = Tuple(prepared)),
-                 varying, prepared, all_types)
-end
-
-# The type a prepared value arrives as: the data entry publishes a unit range
-# (one `keep` names) as the vector of its elements.
-function _cpp_prepared_type(v::_CppDataValue, name)
-    v.value isa _CppValue && v.value.T isa Type || throw(ArgumentError(
-        "cpp_data_split: `keep` names `$name`, which is not a value of data"))
-    T = v.value.T
-    T <: AbstractUnitRange{<:Integer} ? Vector{eltype(T)} : T
-end
-
-function _cpp_split_names(spec, names, keyword)
-    names = names isa Symbol ? (names,) : Tuple(names)
-    all(n -> n isa Symbol, names) || throw(ArgumentError("cpp_data_split: `$keyword` takes port names"))
-    allunique(names) || throw(ArgumentError("cpp_data_split: `$keyword` names a port twice"))
-    _kernel_selected_values(spec, names, Symbol[], Symbol(keyword))
-end
+    Emission.in_latest_world(() -> _data_split(_CppDataScan(), "cpp_data_split", spec, data, have, want,
+                                               types, keep), DataSplit)

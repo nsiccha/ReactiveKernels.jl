@@ -457,6 +457,11 @@ function _flatppl_function_call(ctx, ::typeof(LogExpFunctions.logsumexp), args)
     x isa Term && x.element === Float64 && x.n !== nothing && !x.mapped || return nothing
     Term("logsumexp($x)", Float64)
 end
+# Whether an arm may use that translation of `f`. The target evaluates an arm
+# where it is not selected too. RK then passes 1 for every number, so the value
+# and its derivatives must be finite there.
+_flatppl_valid_in_arm(ctx, f) = false
+_flatppl_valid_in_arm(ctx, ::typeof(LogExpFunctions.logsumexp)) = true
 
 # Use only checked operands of the two ends of the same range. Equality
 # of the values at this binding does not establish a common start.
@@ -831,6 +836,11 @@ function scalar_call!(ctx, f, args; broadcast=false)
         # Julia's ifelse evaluates both arms too, so no lane needs protection.
         return select!(ctx, args...)
     end
+    if f === (-) && length(args) == 1 && only(args).element === Int
+        x = only(args)
+        bounds = x.bounds === nothing ? nothing : extrema(Base.Checked.checked_neg.(x.bounds))
+        return defer!(ctx, Term("(-$x)", Int, n, bounds), -, args)
+    end
     # Packed positions often combine an offset with an index. Track the
     # extrema, including a negative stride, until the eventual gather.
     if f in (+, -, *) && length(args) == 2 && all(x -> x.element === Int, args)
@@ -995,8 +1005,27 @@ function real_literal(x)
     Term(string(Float64(k)), Float64)
 end
 
+# The operand of an operation in an arm: 1 where the arm is not selected.
+guarded(ctx, x, active) = x
+function guarded(ctx, x::Term, active)
+    (active === nothing || x.element === Bool) && return x
+    x.element === Int && return guarded_index(x, active)
+    # The cells share a whole vector, so any cell that selects the arm needs it.
+    whole = is_vector(x)
+    whole && active.n !== nothing && (active = Term("lany($active)", Bool))
+    y = select!(ctx, active, x, Term("1.0", Float64))
+    whole ? mapped(y, false) : y
+end
+# A package's own translation, which it declared valid for such operands.
+function guarded_call!(ctx, f, args, active)
+    _flatppl_valid_in_arm(ctx, f) && all(x -> x isa Union{Term,Static}, args) || return nothing
+    any(x -> is_vector(x) && x.element !== Float64, args) && return nothing
+    _flatppl_function_call(ctx, f, map(x -> guarded(ctx, x, active), args))
+end
+
 # A helper with Julia source can be read in an arm. RK cannot protect the
-# operands inside a package's own translation, so an arm refuses that one.
+# operands inside a package's own translation, so an arm refuses that one
+# unless the package declares it with `_flatppl_valid_in_arm`.
 function branch_helper(ctx, f, args)
     f isa Function && takes_values(f) && _flatppl_elementwise(ctx, f) === nothing &&
         (Base.issingletontype(typeof(f)) || f isa DerivativeCall) || return false
@@ -1098,6 +1127,8 @@ function branch_call!(ctx, f, args, active)
     # Julia evaluates both values of ifelse, here within the same arm.
     f === ifelse && length(args) == 3 && first(args).element === Bool &&
         return mapped(select!(ctx, args...), true)
+    value = guarded_call!(ctx, f, args, active)
+    value === nothing || return value
     # The operations of a called kernel or helper belong to the arm, so
     # they are read under the same condition.
     reader(active) = (ctx, ex, env, mod, captures) -> branch!(ctx, ex, env, mod, captures, active)
@@ -1128,7 +1159,7 @@ function branch_call!(ctx, f, args, active)
     any(is_vector, args) && unsupported("lazy branch: non-scalar operand of $f")
     # Integer arithmetic has no derivative and no invalid operand, except
     # for a zero divisor, which div refuses on every lane.
-    if (f in (+, -, *, div) || f === RK._native_mul) && length(args) >= 2 &&
+    if (f in (+, -, *, div) || f === RK._native_mul) && length(args) >= (f === (-) ? 1 : 2) &&
        all(x -> x.element === Int, args)
         return mapped(scalar!(ctx, f, args), true)
     end
@@ -1143,15 +1174,11 @@ function branch_call!(ctx, f, args, active)
         unsupported("lazy branch: non-real arithmetic in $f($(join(args, ", ")))")
     if f === (*) || f === RK._native_mul || f === (/) || elementwise || is_elementary(f) ||
        any(op -> op === f, (RK._native_exp, min, max, sign))
-        if active !== nothing
-            # Operands shared by all lanes need one condition for all of them.
-            # Their result is then computed once, not in every lane.
-            shared = active.n !== nothing && all(x -> x.n === nothing, args)
-            chosen = shared ? Term("lany($active)", Bool) : active
-            args = map(args) do x
-                x.element === Float64 ? selection(chosen, x, Term("1.0", Float64)) : guarded_index(x, active)
-            end
-        end
+        # Operands shared by all lanes need one condition for all of them.
+        # Their result is then computed once, not in every lane.
+        shared = active !== nothing && active.n !== nothing && all(x -> x.n === nothing, args)
+        chosen = shared ? Term("lany($active)", Bool) : active
+        args = map(x -> guarded(ctx, x, x.element === Float64 ? chosen : active), args)
     elseif !(f === (+) || f === (-) || (f === float && length(args) == 1))
         unsupported("lazy branch: unsupported call to $f")
     end
@@ -2100,7 +2127,7 @@ end
 
 end # module _FlatPPL
 
-using ._FlatPPL: _flatppl_function_call, _flatppl_elementwise, _flatppl_input
+using ._FlatPPL: _flatppl_function_call, _flatppl_valid_in_arm, _flatppl_elementwise, _flatppl_input
 
 """
     ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel,
@@ -2222,7 +2249,11 @@ instead. RK must see that the parameter is never a negative number, as with
 `nonnegative` if the caller guarantees this for it.
 Supply valid arguments on the selected path. An arm can read an array and call
 an elementwise function such as `loggamma`. A call that a package translates
-with `_flatppl_function_call` is refused in an arm, and an empty scan anywhere.
+with `_flatppl_function_call` is refused in an arm, unless the package also
+defines `ReactiveKernels._flatppl_valid_in_arm(ctx, ::typeof(f)) = true`, which
+ReactiveKernelsFlatPPL names `valid_in_arm`. The translation then receives 1 for every number where the arm is not selected, so
+its value and its derivatives must be finite there. The parameter check above
+and `logsumexp` are declared so. An empty scan is refused anywhere.
 The caller supplies data, distributions and queries.
 """
 flatppl_source
