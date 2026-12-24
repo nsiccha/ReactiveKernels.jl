@@ -168,7 +168,7 @@ end
 
 # One array has its derivative beside it.
 @inline function _slot_gradient(g::_SlotGradient{A}, arena, points::Tuple{AbstractArray}, constants) where {A}
-    _entry_type(points)
+    _point_type(points)
     value, slope = g.gradient(_of_slot(arena, first(points)), constants...)
     (value, _named_active(Val(A), (slope,)))
 end
@@ -178,7 +178,7 @@ end
 # Each has a derivative of its own then, also where one array is given twice.
 @inline function _slot_gradient(g::_SlotGradient{A}, arena, points::Tuple, constants) where {A}
     leaves, before = _active_leaves(points), ProceduresDevice.mark(arena)
-    q = ProceduresDevice._joined(arena, _entry_type(points), leaves)
+    q = ProceduresDevice._joined(arena, _point_type(points), leaves)
     dimensions = ProceduresDevice._entries((_, x) -> size(x), nothing, leaves)
     one_vector = ProceduresDevice.DeviceGradient(_OfOneVector{typeof(points)}(g.gradient.density))
     value, slope = one_vector(q, dimensions, constants...)
@@ -199,7 +199,7 @@ _OfOneVector{P}(density::F) where {P,F} = _OfOneVector{P,F}(density)
 _leaf_codes(@nospecialize(T), code) = T <: Union{Tuple,NamedTuple} ?
     reduce(vcat, (_leaf_codes(F, :(getfield($code, $k))) for (k, F) in enumerate(fieldtypes(T))); init = Any[]) : Any[T => code]
 @generated _active_leaves(points) = Expr(:block, Expr(:meta, :inline), Expr(:tuple, map(last, _leaf_codes(points, :points))...))
-@generated function _entry_type(points)
+@generated function _point_type(points)
     types = unique(Any[T <: Number ? T : eltype(T) for (T, _) in _leaf_codes(points, :points)])
     length(types) == 1 && only(types) <: AbstractFloat && return only(types)
     text = string("a method for many items takes a derivative in numbers of one floating-point type; the active inputs have entries of ",
