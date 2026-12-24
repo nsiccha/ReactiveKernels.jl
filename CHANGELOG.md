@@ -53,7 +53,9 @@ search through the whole repository, and results that differed from Julia's.
   - One cell's read of a `reshape` did not check the length.
   - A Boolean mask in `touch!` marked entries 0 and 1 instead of the selected ones.
   - A condition with a side effect, such as one that counts its calls, ran once for
-    a whole summed plate if it read only shared values. It runs for each row again.
+    a whole summed plate if it read only shared values. So did one that reads what
+    the rows change, such as that count, and the total was wrong. Both run for each
+    row again.
 - **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
   an array of arrays. A later change could overwrite a checkpoint, or the array given
   to `freeze!`.

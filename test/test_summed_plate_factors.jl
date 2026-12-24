@@ -997,6 +997,52 @@ end
     @test slope_w ≈ [0.3 * sum(Y), 0.0] && slope_x ≈ 1.7 * sum(Y)
 end
 
+@kernel grouped_normal(ys::Vector{Vector{Float64}}, ms::Vector{Vector{Float64}}, s::Float64) = begin
+    totals = plate(ys, ms) do yg, mg
+        rows = plate(yg, mg) do y, m
+            -0.5 * ((y - m) / s)^2 - log(s)
+        end
+        sum(rows)
+    end
+    total::Float64 = sum(totals)
+    return total
+end
+# A helper whose result Julia cannot infer.
+opaque_location(m) = Base.inferencebarrier(2 .* m)
+@kernel grouped_opaque(ys::Vector{Vector{Float64}}, ms::Vector{Vector{Float64}}, s::Float64) = begin
+    totals = plate(ys, ms) do yg, mg
+        location = opaque_location(mg)
+        rows = plate(yg, location) do y, m
+            -0.5 * ((y - m) / s)^2 - log(s)
+        end
+        sum(rows)
+    end
+    total::Float64 = sum(totals)
+    return total
+end
+
+@testset "a nested plate's sum is taken apart once" begin
+    # The plate written into its outer plate's cell was factored there before:
+    # its own loop, which runs where the factored one may not, is left as it is.
+    parts(x) = x isa Expr ? x.args : x isa RK._PlateProgram ? Any[x.ast] : Any[]
+    factored(x) = x isa Expr && RK._spf_produced(x)
+    holds(x) = factored(x) || any(holds, parts(x))
+    again(x) = factored(x) ? any(holds, parts(x)) : any(again, parts(x))
+    ys, ms = [Y[1:3], Y[4:7]], [Y[2:4], Y[1:4]]
+    normal(y, m, s) = -0.5 * ((y - m) / s)^2 - log(s)
+    k = prepare(grouped_normal)
+    @test holds(k.ast) && !again(k.ast)
+    for s in (1.7, 1e-160, 1e160)
+        @test k(ys, ms, s) ≈ sum(sum(normal.(y, m, s)) for (y, m) in zip(ys, ms))
+    end
+    # Beside an operand of unknown type each copy of a loop stays in the
+    # compiled program, and Enzyme differentiates them all.
+    loops(x) = (Meta.isexpr(x, (:for, :while)) ? 1 : 0) + sum(loops, parts(x); init = 0)
+    opaque = @test_logs (:warn, r"not concretely typed") match_mode = :any prepare(grouped_opaque)
+    @test loops(opaque.ast) == 2
+    @test opaque(ys, ms, 1.7) ≈ sum(sum(normal.(y, 2 .* m, 1.7)) for (y, m) in zip(ys, ms))
+end
+
 @testset "the opt-in plate reverse keeps the factored sum" begin
     # The generated reverse reads the loop the factoring keeps in its fallback
     # arm, so the prepared program is factored with it on or off.
