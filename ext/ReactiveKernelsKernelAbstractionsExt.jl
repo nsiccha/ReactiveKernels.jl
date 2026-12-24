@@ -11,7 +11,7 @@ using ReactiveKernels: _DeviceKernel
 using ReactiveKernels.Procedures: MappedFunction
 
 Adapt.adapt_structure(to, c::DeviceGradient) = DeviceGradient(Adapt.adapt(to, c.density), Adapt.adapt(to, c.data))
-Adapt.adapt_structure(to, k::_DeviceKernel) = _DeviceKernel(k.native, Adapt.adapt(to, k.constants), k.callables)
+Adapt.adapt_structure(to, k::_DeviceKernel) = _DeviceKernel(k.native, Adapt.adapt(to, k.constants), k.callables, k.lends)
 Adapt.adapt_structure(to, m::MappedFunction) = MappedFunction(Adapt.adapt(to, m.f), m.mapped)
 Adapt.adapt_structure(to, s::Shared) = Shared(Adapt.adapt(to, s.array))
 Adapt.adapt_structure(to, l::FlatLists) = FlatLists(Adapt.adapt(to, l.entries), Adapt.adapt(to, l.ends))
