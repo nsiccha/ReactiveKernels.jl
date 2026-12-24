@@ -69,17 +69,21 @@ function status end
 # the slots, a GPU waits for each of them. `Watched` ones also keep the largest
 # value each has had, for `storage_needed`: `n` counters, `n` more for a
 # derivative, and the largest values after both.
-struct OwnCounters{Watched}
-    at::Ptr{Int}
+# The pointer's type is a parameter for Enzyme, which looks through the arguments of a
+# gradient at each call: Julia infers that walk only for types that it finds in the type of
+# the argument, and looks up the others while it runs, which allocates.
+struct OwnCounters{Watched,P<:Ptr{Int}}
+    at::P
     n::Int
 end
+OwnCounters{Watched}(at::P, n::Int) where {Watched,P<:Ptr{Int}} = OwnCounters{Watched,P}(at, n)
 _own_numbers(n::Int) = 4n
 # With the alignment said: `unsafe_load` promises none, and a GPU then reads a
 # number byte by byte.
 @inline _number(at::Ptr{Int}, k::Int) = Core.Intrinsics.pointerref(at, k, 8)
 @inline _number!(at::Ptr{Int}, k::Int, n::Int) = (Core.Intrinsics.pointerset(at, n, k, 8); nothing)
 @inline _count(a::Arena, k::Int) = _number(a.counters.at, k)
-@inline function _count!(a::Arena{B,OwnCounters{Watched}}, k::Int, n::Int) where {B<:Tuple,Watched}
+@inline function _count!(a::Arena{B,<:OwnCounters{Watched}}, k::Int, n::Int) where {B<:Tuple,Watched}
     _number!(a.counters.at, k, n)
     if Watched
         most = 2 * a.counters.n + k
