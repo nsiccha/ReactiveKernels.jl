@@ -19,9 +19,14 @@ end
 function _check_input(key, @nospecialize(T), shared)
     T <: Union{Tuple,NamedTuple} && isconcretetype(T) &&
         return foreach(k -> _check_input(string(key, ".", k), fieldtype(T, k), shared), fieldnames(T))
+    # An array of records is an array for each field that holds something.
+    T <: Array && ProceduresDevice._is_record(eltype(T)) && return foreach(fieldnames(eltype(T))) do k
+        F = fieldtype(eltype(T), k)
+        Base.issingletontype(F) || _check_input(string(key, ".", k), Array{F,ndims(T)}, shared)
+    end
     E = T <: _ListOfVectors ? eltype(eltype(T)) : T <: Array ? eltype(T) : T
     _scalar(E) in (:f32, :i32, :bool) || shared && _is_scalar(T) || _refuse("the input `", key, "` is a `", T,
-        "`. An input can be a number, an array of numbers, a list of vectors of numbers, or a tuple or a record of these, ",
+        "`. An input can be a number, an array of numbers or of records of them, a list of vectors of numbers, or a tuple or a record of these, ",
         "with `Float64`, `Float32`, `Int64`, `Int32` or `Bool` as numbers")
     nothing
 end

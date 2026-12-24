@@ -195,6 +195,92 @@ end
     @test alone(z) == [im * v for v in z] && bytes_of(alone, (z,)) == 0
 end
 
+# Cells that make arrays: one for each cell, one that is kept along the first of two axes,
+# in a plate that only goes into a sum, in a plate within a plate, and in a branch.
+@kernel storing(x::Vector{Float64}, z::Vector{Float64}, m::Matrix{Float64}) = begin
+    single = plate(eachindex(x)) do s
+        v = x .* x[s]
+        cell::Float64 = sum(v) + maximum(cumsum(v))
+    end
+    kept = plate(eachindex(x), reshape(z, 1, :)) do i, b
+        v = x .* b
+        w = [a + v[i] for a in x]
+        entry::Float64 = v[i] + sum(w)
+    end
+    parts = plate(eachindex(x)) do s
+        u = x .* x[s]
+        part::Float64 = maximum(u)
+    end
+    total = sum(parts)
+    within = plate(eachindex(x)) do s
+        column = m[:, s] .+ x[s]
+        inner = plate(eachindex(column)) do i
+            v = column .* i
+            c::Float64 = v[i] + sum(v)
+        end
+        r = (low = minimum(inner), at = argmax(inner))
+    end
+    lows = [r.low * r.at for r in within]
+    either = plate(eachindex(x)) do s
+        v = x[s] > z[1] ? x .* 2.0 : x .+ 1.0
+        e::Float64 = z[2] > 0.0 ? sum(v) : v[s]
+    end
+    alike = plate(eachindex(x)) do _
+        f::Float64 = sum(z .* 2.0)
+    end
+    added = sum(plate(x) do a
+        v = x .* a
+        g::Float64 = maximum(v)
+    end)
+    paired = [a * b + i for (i, (a, b)) in enumerate(zip(x, m[1, :]))]
+end
+# A plate in the step of a scan: its code stands there more than once, with the same names.
+@kernel stepping(x::Vector{Float64}, z::Vector{Float64}) = begin
+    path = scan(z; init = 0.0) do carry, b
+        highest = plate(x) do a
+            inner = plate(x) do c
+                e::Float64 = a * c + b
+            end
+            v = x .* (a + b)
+            f::Float64 = maximum(inner) + maximum(v)
+        end
+        next::Float64 = carry + maximum(highest)
+        (next, next)
+    end
+end
+# An array that is reached through a `Vector{Any}`, kept along the first axis.
+@kernel hiding(x::Vector{Float64}, z::Vector{Float64}) = begin
+    kept = plate(eachindex(x), reshape(z, 1, :)) do i, b
+        held = Any[x .* b]
+        w = x .+ held[1][i]
+        entry::Float64 = held[1][i] + sum(w)
+    end
+end
+@testset "what a later cell or step reads stays" begin
+    x, z = [sin(3.0k) for k in 1:20], [0.3, 2.0, -1.0]
+    for (name, kernel, T) in ((:path, stepping, V), (:kept, hiding, Matrix{Float64}))
+        p = Procedure(name; inputs = [:x => V, :z => V], outputs = (name,), types = NamedTuple{(name,)}((T,)),
+            body = [Call(name, KernelCallee(kernel), (:x, :z))])
+        alone = prepare_nonallocating(p)
+        @test alone(x, z) ≈ interpret(p, x, z)
+        @test alone(x, z) ≈ interpret(p, x, z)
+    end
+end
+@testset "a cell gives its storage back" begin
+    x, z, m = [sin(3.0k) for k in 1:20], [0.3, 2.0, -1.0], [cos(i * j) for i in 1:15, j in 1:20]
+    # The inputs, the result, and four arrays of a cell. All cells together take many more.
+    given = sum(length, (x, z, m))
+    for (name, most) in ((:single, 20 + 4 * 20), (:kept, 60 + 4 * 20), (:total, 4 * 20), (:lows, 40 + 4 * 15), (:either, 20 + 4 * 20), (:alike, 20 + 4 * 3),
+            (:added, 4 * 20), (:paired, 4 * 20))
+        p = Procedure(:storing; inputs = [:x => V, :z => V, :m => Matrix{Float64}], outputs = (name,),
+            body = [Call(name, KernelCallee(storing; want = name), (:x, :z, :m))])
+        alone, inputs = prepare_nonallocating(p), (x, z, m)
+        @test alone(inputs...) ≈ interpret(p, inputs...)
+        @test bytes_of(alone, inputs) == 0
+        @test Dict(ProceduresDevice.storage_needed(p, inputs...))[Float64] <= given + most
+    end
+end
+
 @kernel running(x::Vector{Float64}, counts::Vector{Int}, m::Matrix{Float64}) = begin
     sums = cumsum(x)
     seen = cumsum(counts)

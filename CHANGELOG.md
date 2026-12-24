@@ -71,6 +71,19 @@ are recorded in the git history only.
   `wgsl_source` itself stops at the first.
 - `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
   `prepare_nonallocating` runs them without allocation.
+- A plate over three or more arrays prints as a shader, and so does a comprehension
+  over `zip`.
+- `wgsl_refusals` tries a step that reads a view, a reshaped array or a list together
+  with the steps that make it, so that these are not listed when they are no obstacle.
+- In the device form, a plate gives back what a cell takes of an item's storage before
+  the next cell. An item needs the storage of the largest cell and not of all cells: for
+  a plate of 50 cells with vectors of 50 numbers, 150 numbers instead of 2,600.
+- Fixed: every item of a WebGPU shader failed when a loop kept an array from pass to
+  pass, as `x = f(x)` does in a `Repeat`.
+- Fixed: `cumsum`, `cumprod` and `accumulate` with `dims` below 1 fail in the device form,
+  as in Julia. Before, they gave back the array as it was.
+- `wgsl_source` prints a kernel in which a name may have no value yet, such as a plate
+  over two axes that keeps a value along one. An item that reads it without one fails.
 
 ## 0.2.285
 

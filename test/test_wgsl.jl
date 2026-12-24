@@ -623,6 +623,96 @@ end
     end
 end
 
+# Cells that make arrays, whose storage the next cell takes again. `kept` holds `v` along
+# the first axis, so that Julia checks whether it has a value yet, as in a branch.
+@kernel wgsl_storing(x::Vector{Float64}, z::Vector{Float64}) = begin
+    kept = plate(eachindex(x), reshape(z, 1, :)) do i, b
+        v = x .* b
+        w = [a + v[i] for a in x]
+        entry::Float64 = v[i] + sum(w)
+    end
+    within = plate(eachindex(x)) do s
+        shifted = x .+ x[s]
+        inner = plate(eachindex(shifted)) do i
+            v = shifted .* i
+            c::Float64 = v[i] + sum(v)
+        end
+        lowest::Float64 = minimum(inner)
+    end
+    either = plate(eachindex(x)) do s
+        v = x[s] > z[1] ? x .* 2.0 : x .+ 1.0
+        e::Float64 = z[2] > 0.0 ? sum(v) : v[s]
+    end
+end
+@testset "wgsl_source: cells that make arrays" begin
+    want = (:kept, :within, :either)
+    items = [([0.3, 1.1, 0.2, 0.9], [0.5, 2.0]), ([1.0, 0.7, 0.1, 0.4], [0.6, -1.0])]
+    source = wgsl_source(wgsl_storing, first(items)...; want)
+    if rk_wgsl_available(source)
+        natives = [prepare(wgsl_storing; want)(i...) for i in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(items)), z = reduce(vcat, last.(items))), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, vec.(getindex.(natives, k))); rtol = 2e-6)
+        end
+    end
+end
+
+# A loop of the method that keeps its arrays from pass to pass: they move in the storage.
+@kernel wgsl_moved(x::Vector{Float64}, v::Vector{Float64}, h::Float64) = begin
+    y::Vector{Float64} = x .+ h .* v
+end
+@testset "wgsl_source: a loop that keeps arrays" begin
+    V, move = Vector{Float64}, FunctionCallee(:moved, prepare(wgsl_moved))
+    walk = Procedure(:walk; inputs = [:q => V, :p => V, :h => Float64, :n => Int], outputs = (:q, :p), types = (; q = V, p = V),
+        body = [Repeat(:n, [Call(:q, move, (:q, :p, :h)), Call(:p, move, (:p, :q, :h))])])
+    q, p = [0.3, 0.1], [1.0, -0.5]
+    source = wgsl_source(walk, q, p, 0.1, 3)
+    if rk_wgsl_available(source)
+        native = ReactiveKernels.Procedures.interpret(walk, q, p, 0.1, 3)
+        got = rk_wgsl_evaluate(source, (; q, p, h = [0.1], n = [3]), 1)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["q"], native.q; rtol = 2e-6) && isapprox(got["p"], native.p; rtol = 2e-6)
+    end
+end
+
+# A plate over many arrays, some of length one along an axis, and arrays that do not fit.
+@kernel wgsl_together(a::Vector{Float64}, b::Vector{Float64}, m::Matrix{Float64}, k::Float64) = begin
+    three = plate(a, b, a) do x, y, z
+        r::Float64 = x * y + z
+    end
+    across = plate(a, reshape(b, 1, :), m, k, eachindex(a)) do x, y, z, w, i
+        r::Float64 = x * y + z * w + i
+    end
+end
+@kernel wgsl_zipped(x::Vector{Float64}, v::Vector{Float64}) = begin
+    pairs = [a * b for (a, b) in zip(x, v)]
+    numbered = [i * a + b for (i, (a, b)) in enumerate(zip(x, v))]
+end
+@testset "wgsl_source: comprehensions over zip" begin
+    want, x, v = (:pairs, :numbered), [0.5, 2.0, -1.0], [1.0, 3.0]
+    source = wgsl_source(wgsl_zipped, x, v; want)
+    if rk_wgsl_available(source)
+        native, got = prepare(wgsl_zipped; want)(x, v), rk_wgsl_evaluate(source, (; x, v), 1)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["pairs"], native[1]; rtol = 2e-6) && isapprox(got["numbered"], native[2]; rtol = 2e-6)
+    end
+end
+@testset "wgsl_source: a plate over many arrays" begin
+    want, a, b = (:three, :across), [0.5, 2.0, -1.0], [1.0, 3.0, 0.25]
+    m = [i / j for i in 1:3, j in 1:3]
+    source = wgsl_source(wgsl_together, a, b, m, 0.5; want)
+    if rk_wgsl_available(source)
+        native = prepare(wgsl_together; want)(a, b, m, 0.5)
+        got = rk_wgsl_evaluate(source, (; a, b, m = vec(m), k = [0.5]), 1)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["three"], native[1]; rtol = 2e-6) && isapprox(got["across"], vec(native[2]); rtol = 2e-6)
+        # Arrays that do not fit fail the item.
+        source = wgsl_source(wgsl_together, a, b, m, 0.5; want = :three)
+        @test !iszero(only(rk_wgsl_evaluate(source, (; a, b = b[1:2], m = vec(m), k = [0.5]), 1; sizes = "{ three: [3] }")["failures"]))
+    end
+end
+
 @kernel wgsl_running(x::Vector{Float64}, counts::Vector{Int}) = begin
     sums = cumsum(x)
     seen = cumsum(counts)
@@ -718,6 +808,19 @@ end
     chosen = (sin, cos)[n](x[1])
     total = sum(named) + top + text + sum(r -> r.value, records) + sum(half) + chosen
 end
+# Views, a reshaped one and lists are no obstacle, and neither is what reads them. The
+# last step is one, so that the steps are tried.
+@kernel wgsl_viewing(x::Vector{Float64}) = begin
+    a = view(x, 2:4)
+    out::Vector{Float64} = a .* 2.0
+    table = reshape(view(x, 1:4), 2, 2)
+    sums::Vector{Float64} = vec(sum(table; dims = 1))
+    twice = view(a, 1:2)
+    both = twice[1] + maximum(a)
+    parts::Vector{Vector{Float64}} = [x[1:k] for k in 1:3]
+    lengths::Vector{Int} = [length(p) for p in parts]
+    text = length(string(both))
+end
 @testset "wgsl_refusals: every refused step of a kernel" begin
     x = [0.3, 0.1, 0.2]
     refused = wgsl_refusals(wgsl_mixed, x, 2)
@@ -734,4 +837,10 @@ end
     @test isempty(wgsl_refusals(wgsl_mixed, x, 2; want = (:records, :half, :top)))
     @test isempty(wgsl_refusals(wgsl_cells, x, [1, 2], [(low = 0.5, n = 2)]))
     @test_throws "the kernel takes 2 inputs" wgsl_refusals(wgsl_mixed, x)
+    x = [0.3, 0.1, 0.2, 0.7]
+    refused = wgsl_refusals(wgsl_viewing, x)
+    @test [r.step for r in refused] == ["text"] && refused.steps >= 9
+    # A list and a view print as steps, but a kernel cannot return them.
+    refused = wgsl_refusals(wgsl_viewing, x; want = (:a, :parts, :text))
+    @test Set(r.step for r in refused) == Set(["a", "parts", "text"])
 end

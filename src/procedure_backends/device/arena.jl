@@ -377,6 +377,17 @@ end
     status(out.arena) == 0 || return out
     _reads_through(bc, out) ? store_all!(out, _stored(bc)) : _evaluate!(out, bc)
 end
+# Every array in a value, at any depth of tuples, views and other plain structures.
+function _arrays(@nospecialize(T), code)
+    T <: ArenaArray && return Any[(T, code)]
+    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray,Type}) || return Any[]
+    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(_parts(T))); init = Any[])
+    ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
+        " holds an array that the device form moves; hold it in a tuple or another immutable value"))
+    found
+end
+# The types of what a value of type `T` holds: of an array on Julia's heap, its entries.
+_parts(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory ? (eltype(T),) : fieldtypes(T)
 # Whether an expression reads the array it is written to through a view or
 # another wrapper: at other positions, some of them written by then.
 @generated function _reads_through(bc, out::ArenaArray{T}) where {T}
@@ -542,17 +553,7 @@ end
 
 @inline mark(a::Arena) = map(b -> used(a, eltype(b)), a.buffers)
 
-# Every array in a value, at any depth of tuples, views and other plain
-# structures, and the value with each array at its new place.
-function _arrays(@nospecialize(T), code)
-    T <: ArenaArray && return Any[(T, code)]
-    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray}) || return Any[]
-    parts = T <: Array ? (eltype(T),) : fieldtypes(T)
-    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(parts)); init = Any[])
-    ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
-        " holds an array that the device form moves; hold it in a tuple or another immutable value"))
-    found
-end
+# A value of type `T` with each array (`_arrays`) at its new place.
 function _placed(@nospecialize(T), code, place)
     T <: ArenaArray && return :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims))
     isempty(_arrays(T, code)) && return code
@@ -618,9 +619,42 @@ end
 @inline function _move_down!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T}
     buffer = _buffer(T, arena.buffers)
     for i in 1:n
-        @inbounds buffer[_flat(arena, to + i)] = buffer[_flat(arena, at + i)]
+        _set!(buffer, _get(buffer, _flat(arena, at + i)), _flat(arena, to + i))
     end
 end
 # An array without entries at no place, for a name that is written before it is read.
 @inline no_entries(arena::Arena, ::Type{T}, rank::Val{N}) where {T,N} = _in_fields(T) ? _no_fields(arena, T, rank) :
     ArenaArray{T}(arena, -1, ntuple(_ -> 0, rank))
+
+# Whether an array of type `A` has no array of an arena in it.
+_keeps_no_array(@nospecialize(A)) = A <: StoredArray || A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
+# Whether a value of type `T` may hold an array that its type does not show, as a
+# `Vector{Any}` can. `above` are the types it stands in: of one that holds itself, only the
+# value says how many arrays there are.
+function _may_hide(@nospecialize(T), above = ())
+    T <: Union{ArenaArray,Arena,SharedArray,Type,Number,AbstractString,Symbol,Nothing} && return false
+    T isa Union && return any(U -> _may_hide(U, above) || !isempty(_arrays(U, :x)), Base.uniontypes(T))
+    isconcretetype(T) && !(T in above) || return true
+    isstructtype(T) && any(F -> _may_hide(F, (above..., T)), _parts(T))
+end
+# Whether `compact` can move all that a value of type `T` holds.
+_moves(@nospecialize(T)) = try
+    !_may_hide(T) && (_arrays(T, :x); true)
+catch e
+    e isa ProcedureError || rethrow()
+    false
+end
+
+"""
+    after_cell(arena, mark, takes, filled, values, left) -> left
+
+The end of a plate's cell: `compact(arena, mark, left)`, where `left` are the values that
+a later cell may read. `values` are all that the cell has names for, `takes` says
+that it took storage beside these, and `filled` are the arrays that got its result. A
+cell without arrays does nothing. One whose arrays may still be reached in another
+way, through an array on Julia's heap, gives nothing back.
+"""
+@inline after_cell(arena::Arena, marks::Tuple, takes::Val, filled::Tuple, values::Tuple, left::Tuple) =
+    _gives_back(takes, filled, values, left) ? compact(arena, marks, left) : left
+@generated _gives_back(::Val{takes}, filled::Tuple, values::Tuple, left::Tuple) where {takes} =
+    all(_keeps_no_array, fieldtypes(filled)) && _moves(left) && (takes || any(T -> !_moves(T) || !isempty(_arrays(T, :x)), fieldtypes(values)))

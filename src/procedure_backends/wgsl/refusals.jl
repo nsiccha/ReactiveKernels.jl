@@ -46,21 +46,36 @@ struct Passed{T}
     value::T
 end
 @inline ProceduresDevice.load(arena::Arena, x::Passed) = x.value
-# Where the numbers of such a result go, so that the code that makes them stays.
-struct Written{T,P<:Tuple}
+# Where the numbers of a result go that has no port of its own, such as a range or a list
+# of vectors, so that the code that makes them stays. The entries of an array all go to
+# one place: nobody reads them, and a shader would need the size of a list.
+struct WrittenOut{P<:Tuple}
     numbers::P
 end
-@inline ProceduresDevice._on_slot(x::Written, slot) = x
-@generated function ProceduresDevice.deliver!(arena::Arena, w::Written{T}, value::T) where {T}
-    stores = Any[]
-    function walk(F, code)
-        Base.issingletontype(F) && return
-        ProceduresDevice._is_record(F) && return foreach(k -> walk(fieldtype(F, k), :(getfield($code, $k))), 1:fieldcount(F))
-        push!(stores, :(ProceduresDevice._set!(getfield(w.numbers, $(length(stores) + 1)), $code, arena.slot)))
+@inline ProceduresDevice._on_slot(x::WrittenOut, slot) = x
+_in_order(@nospecialize(T)) = T <: AbstractArray && !(T <: AbstractRange)
+_entry_of(@nospecialize(T)) = _in_order(eltype(T)) ? _entry_of(eltype(T)) : eltype(T)
+@generated function ProceduresDevice.deliver!(arena::Arena, w::WrittenOut, value)
+    k = 0
+    function walk(@nospecialize(T), code)
+        Base.issingletontype(T) && return nothing
+        if _in_order(T)
+            x, i, e = gensym(:x), gensym(:i), gensym(:e)
+            entries = T <: ProceduresDevice.ArrayList ? :(ProceduresDevice._all_entries($code)) : code
+            return :($x = $entries; for $i in 1:length($x)
+                $e = ProceduresDevice._read($x, $i)
+                $(walk(_entry_of(T), e))
+            end)
+        end
+        T <: Number || return Expr(:block, (walk(fieldtype(T, n), :(getfield($code, $n))) for n in 1:fieldcount(T))...)
+        :(ProceduresDevice._set!(getfield(w.numbers, $(k += 1)), $code, arena.slot))
     end
-    walk(T, :value)
-    Expr(:block, Expr(:meta, :inline), stores..., nothing)
+    Expr(:block, Expr(:meta, :inline), walk(value, :value), nothing)
 end
+_numbers_of(@nospecialize(T)) = _in_order(T) ? _numbers_of(_entry_of(T)) : T <: Union{Tuple,NamedTuple} && !isbitstype(T) ?
+    reduce(vcat, map(_numbers_of, fieldtypes(T)); init = Any[]) : ProceduresDevice._number_types(T)
+_writes_out(@nospecialize(T)) = isbitstype(T) || isconcretetype(T) && (_in_order(T) ? _writes_out(eltype(T)) :
+    T <: Union{Tuple,NamedTuple} && all(_writes_out, fieldtypes(T)))
 
 # A value of type `T` as an input or a result of a step.
 function _step_value(u, ports, key, @nospecialize(T), region)
@@ -70,14 +85,29 @@ function _step_value(u, ports, key, @nospecialize(T), region)
     catch e
         e isa WGSLEmissionError || rethrow()
     end
-    isbitstype(T) || _refuse("its ", given ? "input" : "result", " `", key, "` is of the type `", T, "`, for which an item has no storage")
+    (given ? isbitstype(T) : _writes_out(T)) || _refuse("its ", given ? "input" : "result", " `", key, "` is of the type `", T, "`, for which an item has no storage")
     if given
         k = 0
         return Passed{T}, Parts(Passed{T}, Any[_shaped(t -> _step_number!(u, string(key, "_", k += 1), t), T, string("the input `", key, "`"))])
     end
-    numbers = [_region_value!(u, ports, string(key, "_", k), F, 0, region, false) for (k, F) in enumerate(ProceduresDevice._number_types(T))]
+    numbers = [_region_value!(u, ports, string(key, "_", k), F, 0, region, false) for (k, F) in enumerate(_numbers_of(T))]
     P = Tuple{first.(numbers)...}
-    Written{T,P}, Parts(Written{T,P}, Any[Parts(P, Any[last.(numbers)...])])
+    WrittenOut{P}, Parts(WrittenOut{P}, Any[Parts(P, Any[last.(numbers)...])])
+end
+# Whether a step can get a value of type `T` from outside.
+takes_input(@nospecialize(T)) = try
+    _step_value(Uniforms(), Port[], "x", T, :inputs)
+    true
+catch e
+    e isa WGSLEmissionError || rethrow()
+    false
+end
+# Why a kernel cannot have a value of type `T` as its result `key`, or `nothing`.
+result_refusal(key, @nospecialize(T)) = try
+    _port!(Uniforms(), Port[], key, T, :results, false)
+    nothing
+catch e
+    refusal_message(e)
 end
 function _step_number!(u, key, type)
     type === :bool || return _uniform!(u, _plain(key), type, "value", key)

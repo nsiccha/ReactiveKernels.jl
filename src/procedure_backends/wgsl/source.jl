@@ -82,6 +82,8 @@ function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
         region === :results && _refuse("the result `", key, "` is a list of vectors, and a shader needs the size of a result before it runs. ",
             "Return the vectors joined, `reduce(vcat, ", key, ")`, and their lengths beside them, `length.(", key, ")`")
         return _list_port!(u, ports, key, T, shared)
+    elseif region === :results && T <: AbstractArray && !(T <: Array)
+        _refuse("the result `", key, "` is a `", T, "`, which has no entries of its own. Write `copy(...)` or `collect(...)` around it")
     elseif T <: Array
         A, value = _region_value!(u, ports, key, eltype(T), ndims(T), region, shared)
         shared || return A, value
