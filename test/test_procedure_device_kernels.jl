@@ -119,6 +119,24 @@ end
     end
 end
 
+# On a processor the slots run one after another in the storage of one. A slot has the same
+# room as on a GPU, one that fails leaves the next ones alone, and a kernel moves whole.
+@testset "slots that run in turn" begin
+    p = Procedure(:step; inputs = [:x => V, :v => V, :h => Float64], outputs = (:y,), body = [Call(:y, KernelCallee(moved), (:x, :v, :h))])
+    x, v = [sin(i * s) for i in 1:5, s in 1:3], [cos(i + s) for i in 1:5, s in 1:3]
+    storage = storage_needed(p, x[:, 1], v[:, 1], 0.1)
+    # The launches of a method that keeps nothing need no more than one slot's part.
+    m = prepare_device(p, 3; storage)
+    foreach(b -> b isa Vector{Float64} && fill!(view(b, length(b)÷3+1:length(b)), NaN), m.buffers)
+    y = zeros(5, 3)
+    @test all(iszero, launch!(m, fill(-1, 3), (y,), (x, v, 0.1))) && y ≈ x .+ 0.1 .* v
+    @test all(b -> !(b isa Vector{Float64}) || all(isnan, view(b, length(b)÷3+1:length(b))), m.buffers)
+    short = prepare_device(p, 3; storage = [T => T === Float64 ? n - 1 : n for (T, n) in storage])
+    @test !any(iszero, launch!(short, fill(0, 3), (y,), (x, v, 0.1)))
+    kernel = ReactiveKernels._device_binding(KernelCallee(moved))
+    @test KernelAbstractions.Adapt.adapt(Array, kernel) isa typeof(kernel)
+end
+
 # From 32 entries on Base's `map` over the inputs would allocate at every launch.
 @testset "a method with many inputs, most of them written before they are read" begin
     unread = [Symbol(:b, k) for k in 1:40]

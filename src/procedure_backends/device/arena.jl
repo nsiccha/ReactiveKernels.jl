@@ -22,8 +22,14 @@ code is compiled, so an array's entries are neighbours in memory and a loop over
 them uses the processor's vector instructions.
 """
 struct OneSlot end
+# The slots of a method that a processor runs one after another. Each uses the storage that
+# the one before had, laid out as for one item, and has the room that it has on a GPU.
+struct InTurn
+    slots::Int
+end
 @inline _times(n::Int, slots::Int) = n * slots
 @inline _times(n::Int, ::OneSlot) = n
+@inline _times(n::Int, s::InTurn) = n * s.slots
 
 """
     Arena
@@ -32,7 +38,7 @@ One slot's storage while it runs: its share of the flat vectors of a
 [`DeviceMethod`](@ref), how much of it is in use, and the slot's
 [`status`](@ref). [`run_slot!`](@ref) makes it.
 """
-struct Arena{B<:Tuple,C,S<:Union{Int,OneSlot}}
+struct Arena{B<:Tuple,C,S<:Union{Int,OneSlot,InTurn}}
     buffers::B
     # Per slot: the status, then the entries in use of each buffer.
     counters::C
@@ -49,8 +55,8 @@ _nothing_in(b::AbstractVector) = similar(b, 0)
 # that is the order in which the threads of a GPU read together.
 @inline _flat(a::Arena, i::Int) = _flat(i, a.slot, a.slots)
 @inline _flat(i::Int, slot::Int, slots::Int) = (i - 1) * slots + slot
-@inline _flat(i::Int, ::Int, ::OneSlot) = i
-const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
+@inline _flat(i::Int, ::Int, ::Union{OneSlot,InTurn}) = i
+const SingleArena = Arena{<:Tuple,<:Any,<:Union{OneSlot,InTurn}}
 
 # -5 to -7 belong to `mapped.jl`.
 const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY, UNORDERED = -1, -2, -3, -4, -8

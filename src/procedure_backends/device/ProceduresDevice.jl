@@ -565,10 +565,13 @@ comes first for a [`DeviceCut`](@ref).
 function launch!(m::DeviceMethod, numbers::Array{Int}, results::Tuple, inputs::Tuple)
     check_slots(m.slots, numbers, results, inputs)
     for slot in 1:m.slots
-        numbers[slot], _ = _run_slot_caught!(m.f, m.callees, m.buffers, m.shadows, slot, m.slots, results, inputs, m.taken)
+        numbers[slot], _ = _run_slot_caught!(m.f, m.callees, m.buffers, m.shadows, slot, _in_turn(m.kept, m.slots), results, inputs, m.taken)
     end
     numbers
 end
+# What a slot keeps from launch to launch needs a place of its own.
+@inline _in_turn(kept::NamedTuple, slots::Int) = slots
+@inline _in_turn(::NamedTuple{()}, slots::Int) = InTurn(slots)
 
 # Nothing checks an index inside a slot, so the arrays are checked before.
 function check_slots(slots::Int, numbers, results::Tuple, inputs::Tuple)

@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.290
+
+- `launch!` on a processor, without a backend, runs a method about as fast as
+  `prepare_nonallocating` does for each item. It was several times slower. A method that
+  keeps values from launch to launch (`keep`) runs as before.
+- `launch!` on a GPU works again for a method that calls a kernel. In 0.2.289 it was a
+  `MethodError`.
+
 ## 0.2.289
 
 - A WebGPU shader can read what another one computed, without a way through JavaScript.
