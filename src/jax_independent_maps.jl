@@ -976,7 +976,8 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
         append!(carry_out, [ctx.locals[n] for n in carried])
         any(_jax_translation_only, carry_out) &&
             _jax_error("carrying a callable or type across a loop has no JAX translation", _jax_where(ctx))
-        checks = recurring ? _jax_loop_checks!(ctx, inner, state_names, state) :
+        # `earlier` is a parameter of the step, unknown after the loop.
+        checks = recurring ? _jax_loop_checks!(ctx, inner, state_names, state, [earlier * " = None"]) :
             _jax_step_checks!(ctx, inner, nested, hi.code)
         # A padded row is a plate cell's. Its plate reports each check over all
         # its cells, so the map still serves where the order is not known.

@@ -186,10 +186,115 @@ end
     end
     y
 end
+# Steps that store at some times only, read each other's arrays, or read another column.
+@traceable function skipped_steps(x, a)
+    y = copy(x)
+    for t in 2:length(x)
+        x[t] < 0 && continue
+        y[t] = a * y[t - 1] + x[t]
+    end
+    y
+end
+@traceable function sometimes(x, a)
+    y = fill(0.25, length(x))
+    for t in 2:length(x)
+        if x[t] > 0
+            y[t] = a * y[t - 1] + x[t]
+        end
+    end
+    y
+end
+@traceable function swapped(x, a)
+    y = copy(x); z = fill(a, length(x))
+    for t in 2:length(x)
+        y[t] = a * z[t - 1] + x[t]
+        z[t] = y[t - 1] - z[t - 1]
+    end
+    y .* z
+end
+@traceable function counted(x, a)
+    n = zeros(Int, length(x)); y = zeros(length(x))
+    for t in 2:length(x)
+        n[t] = n[t - 1] + (x[t] > 0 ? 1.0 : 2.0)
+        y[t] = n[t] / 2 + a
+    end
+    y
+end
+@traceable function last_seen(x, a)
+    y = copy(x); m = 0.0; k = 0
+    for t in 2:length(x)
+        y[t] = a * y[t - 1] + x[t]
+        if y[t] > m
+            m = y[t]; k = t
+        end
+    end
+    y .+ m .* k
+end
+@traceable function inner_loops(x, a)
+    y = zeros(length(x), 3)
+    for t in 2:length(x)
+        for j in 2:3
+            y[t, j] = a * y[t - 1, j - 1] + x[t] * y[t, j - 1]
+        end
+        y[t, 1] = x[t] + y[t - 1, 3]
+    end
+    vec(sum(y; dims = 2))
+end
+@traceable function diagonal_entries(x, a)
+    y = zeros(length(x), length(x))
+    for t in 2:length(x)
+        y[t, t - 1] = a * y[t - 1, t - 1] + x[t]
+        y[t, t] = y[t, t - 1] - y[t - 1, t]
+    end
+    vec(sum(y; dims = 1))
+end
+@traceable function row_kept(x, a)
+    y = zeros(length(x), 2); kept = zeros(2)
+    for t in 2:length(x)
+        kept = y[t - 1, :]
+        y[t, 1] = a * kept[2] + x[t]
+        y[t, 2] = kept[1] + sum(y[t - 1, :])
+    end
+    y[:, 1] .+ sum(kept)
+end
+# The step is not the loop's own, or the array has a second name.
+@traceable function moved_index(x, a)
+    y = zeros(length(x))
+    for t in 2:length(x)
+        t = min(t, 3)
+        y[t] = a * y[t - 1] + x[t]
+    end
+    y
+end
+@traceable function left_early(x, a)
+    y = zeros(length(x))
+    for t in 2:length(x)
+        y[t] = a * y[t - 1] + x[t]
+        y[t] > 2 && break
+    end
+    y
+end
+@traceable function shadowed_back(x, a)
+    y = copy(x)
+    for t in 3:length(x)
+        y[t] = a * y[t - 1] + sum(y[t - 1] for t in 2:3)
+    end
+    y
+end
+@traceable function second_name(x, a)
+    y = copy(x); z = y
+    for t in 2:length(x)
+        y[t] = a * z[t - 1] + x[t]
+    end
+    z
+end
+
 const RECURRING = (one_back, two_back, only_two_back, updated, some_steps, several_arrays, matrix_rows,
                    matrix_columns, checked_values, carried_number, carried_and_back, carried_vector,
-                   carried_in_place, shared_random_walk, past_the_end)
-const CARRIED = (data_steps_back, first_entry, one_ahead, writes_back, too_far_back)
+                   carried_in_place, shared_random_walk, past_the_end, skipped_steps, sometimes,
+                   swapped, counted, last_seen, inner_loops, diagonal_entries, row_kept)
+const CARRIED = (data_steps_back, first_entry, one_ahead, writes_back, too_far_back, moved_index,
+                 left_early, shadowed_back, second_name)
 for f in (RECURRING..., CARRIED...)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(x::V, a::Float64) = begin
         y = $f(x, a)

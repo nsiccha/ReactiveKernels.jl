@@ -1445,8 +1445,7 @@ end
     # module is the same program for every data length.
     @test !occursin(r"^\s*for "m, text)
     loop = string(jax_source(jax_loop; have = (:rho, :R, :kappa), want = :s))
-    @test occursin("jax.lax.fori_loop(", loop)
-    @test occursin(".at[", loop)
+    @test occursin("_rk_recurring_rows(position", loop) && occursin("jax.lax.scan(", loop)
     @test !occursin(r"^\s*for "m, loop)
     generators = string(jax_source(jax_generators; have = (:w, :x), want = :t))
     # Elements of one expression are `lambda`s, named nowhere (RK 0.1.246).
