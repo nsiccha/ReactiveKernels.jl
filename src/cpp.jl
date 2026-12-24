@@ -794,7 +794,23 @@ struct _CppEqual
     x::Any
 end
 Base.:(==)(a::_CppEqual, b::_CppEqual) = a.x === b.x || _cpp_same_value(a.x, b.x)
-Base.hash(a::_CppEqual, h::UInt) = hash(a.x, h)
+Base.hash(a::_CppEqual, h::UInt) = _cpp_hash(a.x, h)
+# The hash that agrees with `_cpp_same_value`, over the same parts. A function
+# written in source hashes here by its body, not through a `Base.hash` method:
+# such a method on a subtype of `Function` answers some calls of `hash` with a
+# `Function` or an untyped value, so loading RK would invalidate every package's
+# cached code with such a call, Enzyme's and GPUCompiler's above all.
+_cpp_hash(x, h::UInt) = hash(x, h)
+_cpp_hash(x::Expr, h::UInt) = _cpp_hash_each(x.args, hash(x.head, h))
+_cpp_hash(x::QuoteNode, h::UInt) = _cpp_hash(x.value, hash(:quote, h))
+_cpp_hash(x::Union{Tuple,NamedTuple}, h::UInt) = _cpp_hash_each(x, h)
+_cpp_hash(x::AbstractArray, h::UInt) = isbitstype(eltype(x)) ? hash(x, h) : _cpp_hash_each(x, hash(size(x), h))
+function _cpp_hash_each(xs, h::UInt)
+    for x in xs
+        h = _cpp_hash(x, h)::UInt
+    end
+    h
+end
 _cpp_same_value(a, b) = typeof(a) === typeof(b) && _cpp_same_typed(a, b)
 _cpp_same_typed(a::Expr, b::Expr) = a.head === b.head && length(a.args) == length(b.args) &&
     all(i -> _cpp_same_value(a.args[i], b.args[i]), eachindex(a.args))

@@ -160,3 +160,18 @@ end
         @test (name, n) == (name, 0)
     end
 end
+
+# The other direction: RK's own methods must not invalidate the packages loaded
+# before it. A `hash`, `==` or `isequal` method for a subtype of `Function`
+# answers some calls that compare or hash a `Function` or an untyped value, so
+# one on the C++ translator's closures invalidated 305 of Enzyme's and
+# GPUCompiler's precompiled method instances.
+@testset "no equality or hash method on a function type" begin
+    owned = [m for f in (hash, ==, isequal) for m in methods(f)
+             if Base.moduleroot(m.module) === ReactiveKernels]
+    @test !isempty(owned)
+    on_functions = filter(owned) do m
+        any(T -> T isa Type && T !== Union{} && T <: Function, Base.unwrap_unionall(m.sig).parameters[2:end])
+    end
+    @test isempty(on_functions)
+end
