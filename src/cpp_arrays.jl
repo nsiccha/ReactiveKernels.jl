@@ -88,8 +88,9 @@ function _cpp_slice(ctx, array, indices)
     out = _cpp_name!(ctx, :slice)
     matrix = length(kept) == 2
     (matrix || array.T <: AbstractMatrix) && push!(ctx.features, :matrix)
-    _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
-               "<$type>(" * join(counts, ", ") * ", $type{});")
+    # The loops below store every entry.
+    _cpp_line!(child, matrix ? "auto $out = rk_cpp::filled_matrix<$type>(" * join(counts, ", ") * ", $type{});" :
+               "auto $out = rk_cpp::uninitialized<$type>($(only(counts)));")
     positions = String[]
     source = copy(firsts)
     for (k, d) in Iterators.reverse(collect(enumerate(kept)))
@@ -98,9 +99,12 @@ function _cpp_slice(ctx, array, indices)
         pushfirst!(positions, position)
         source[d] = haskey(gathers, d) ? _cpp_position_at(gathers[d], position) : "$(firsts[d]) + ($position - 1)"
     end
-    read = "rk_cpp::at($(array.code), " * join(source[1:min(ndims(array.T), end)], ", ") * ")"
+    # `_cpp_slice_axes!` checked a vector's range against its length.
+    read = isempty(gathers) && _cpp_in_range_vector(array) ?
+        "rk_cpp::in_range_get($(array.code), $(first(source)))" :
+        "rk_cpp::at($(array.code), " * join(source[1:min(ndims(array.T), end)], ", ") * ")"
     E === Bool && (read = "static_cast<bool>($read)")
-    _cpp_store!(child, out, join(positions, ", "), read)
+    _cpp_store!(child, out, join(positions, ", "), read; in_range = !matrix)
     foreach(_ -> _cpp_line!(child, "}"), kept)
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
@@ -670,6 +674,45 @@ _cpp_is_materialized(x) = Meta.isexpr(x, :call, 2) &&
     x.args[1] == GlobalRef(ReactiveKernels, :_native_broadcast_materialize)
 _cpp_is_broadcasted(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
     x.args[1] == GlobalRef(ReactiveKernels, :_native_broadcasted)
+# Marks the slices `v[a:b]` among the operands of the dotted expression `ex`, a
+# broadcast tree whose loop runs as soon as its operands are computed. Julia
+# copies each slice. Where no operand can write an array, the loop reads the
+# same entries from the array itself, and the copy is left out. So every operand
+# must be a name, a number, an entry or slice of a name, plain arithmetic on
+# those, or an expression that names no local. Portable only.
+function _cpp_read_in_place!(ctx, ex)
+    _cpp_is_portable(ctx) && _cpp_is_broadcasted(ex) || return nothing
+    slices = Any[]
+    function writes_nothing(x)
+        Meta.isexpr(x, :ref) && return x.args[1] isa Symbol && all(writes_nothing, @view x.args[2:end])
+        Meta.isexpr(x, :call) || return !(x isa Expr)
+        f = x.args[1]
+        name = f isa GlobalRef ? f.name : f
+        name isa Symbol && name in (:+, :-, :*, :/, :÷, :div, :(:), :length, :min, :max) && !haskey(ctx.locals, name) &&
+            _cpp_module_value(ctx, f) === getglobal(Base, name) && all(writes_nothing, @view x.args[2:end])
+    end
+    function walk(x)
+        if _cpp_is_broadcasted(x)
+            _cpp_plain_function(ctx, x.args[2]) && all(walk, @view x.args[3:end])
+        else
+            Meta.isexpr(x, :ref, 2) && push!(slices, x)
+            writes_nothing(x) || !_cpp_mentions(x, keys(ctx.locals))
+        end
+    end
+    walk(ex) && union!(ctx.ownership.read_in_place, slices)
+    nothing
+end
+# The function that a source name of the body's module or a `GlobalRef` names,
+# or `nothing`; and whether `f`, written as a dotted call's function, carries no
+# values, so that no local array reaches a cell through it.
+_cpp_module_value(ctx, f::GlobalRef) = isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
+_cpp_module_value(ctx, f::Symbol) = _cpp_module_value(ctx, GlobalRef(ctx.source_module, f))
+_cpp_module_value(ctx, f) = f isa Expr ? nothing : f
+function _cpp_plain_function(ctx, f)
+    f isa Symbol && haskey(ctx.locals, f) && return false
+    value = _cpp_module_value(ctx, f)
+    value isa Type || value isa Function && Base.issingletontype(typeof(value))
+end
 # Marks the one-argument calls of a name that the broadcast tree of `ex`, a
 # lazy `vcat` operand's materialization, reads directly: a `cumsum` among them
 # computes into `vcat`'s block (`_cpp_cumsum_deferred`). Portable only; the

@@ -384,6 +384,8 @@ RK_CPP_ALWAYS_INLINE int64_t in_range_get(const range& a, int64_t i) { return a.
 template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const view<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
 template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const array<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
 RK_CPP_ALWAYS_INLINE int64_t broadcast_get(const range& a, int64_t i) { return a.first == a.last ? a.first : a.first + (i - 1); }
+// The same where `spans` says that no operand of the loop repeats its entry.
+template<class A> RK_CPP_ALWAYS_INLINE auto broadcast_get(const A& a, int64_t i, bool spans) { return spans ? in_range_get(a, i) : broadcast_get(a, i); }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void in_range_store(const array<T>& a, int64_t i, U value) { a.data[i-1] = value; }
 // Storage for `n` entries on the call's owner list, not yet constructed.
 template<class T> RK_CPP_ALWAYS_INLINE array<T> call_storage(context& ctx, int64_t n) {
@@ -423,7 +425,7 @@ template<class T> array<T> array_values(context& ctx, std::initializer_list<T> v
   return result;
 }
 template<class T> array<T> copy(context& ctx, const view<T>& a) {
-  auto result = filled<T>(ctx, a.n, T{});
+  auto result = uninitialized<T>(ctx, a.n);
   if (!ctx.error) for (int64_t i = 0; i < a.n; ++i) result.data[i] = a.data[i];
   return result;
 }
@@ -454,7 +456,10 @@ template<class T> RK_CPP_ALWAYS_INLINE T absolute(T x) {
   if constexpr (std::is_same<T, bool>::value) return x;
   else return x < 0 ? subtract<T>(0, x) : x;
 }
+""" * _cpp_sum_runtime() * raw"""
 template<class T, class A> T sum(const A& a) {
+  if constexpr (std::is_floating_point<T>::value && std::is_pointer<decltype(a.begin())>::value)
+    return sum_floats<T>(a.begin(), static_cast<int64_t>(a.end() - a.begin()));
   T result = 0;
   for (auto x : a) {
     if constexpr (std::is_integral<T>::value) result = add<T>(result, x);
@@ -644,14 +649,14 @@ _cpp_assigns(ex, name) = ex isa Expr &&
      any(x -> _cpp_assigns(x, name), ex.args))
 
 # `in_range`: `index` stays within `array`, a vector the emitter's own loop
-# fills over its extent, so the portable store compares no bound.
+# fills over its extent, so the store compares no bound.
 function _cpp_store!(ctx, array, index, value; proof = nothing, in_range = false)
     _cpp_wrote!(ctx, array)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
         (in_range ? "rk_cpp::in_range_store($array, $index, $value);" :
          proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :
          "rk_cpp::bounded_store(rk_context, $array, $index, $value, $proof);") :
-        "rk_cpp::at($array, $index) = $value;")
+        in_range ? "rk_cpp::in_range_store($array, $index, $value);" : "rk_cpp::at($array, $index) = $value;")
 end
 
 # Helpers requiring an error channel receive the context. This is a source
@@ -700,7 +705,7 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = (); label
         push!(lines, "  if (rk_context.error) { /* no result is published */ }")
         push!(lines, "  else if ($output == nullptr && $capacity == 0) *$count = n;")
         push!(lines, "  else if (RK_CPP_UNLIKELY($capacity < n || $output == nullptr)) rk_context.error = 6;")
-        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::get(rk_context, rk_result_value, i + 1); *$count = n; }")
+        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::in_range_get(rk_result_value, i + 1); *$count = n; }")
     end
     push!(lines, "}")
     push!(lines, "rk_cpp::release(rk_context);")

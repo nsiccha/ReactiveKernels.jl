@@ -217,7 +217,7 @@ function _cpp_fused_cat(ctx, args, lazy, step)
     first_sum, partial = _cpp_name!(ctx, :step_first), _cpp_name!(ctx, :step_partial)
     setup = running ? ["$type $first_sum = $type{};", "$type $partial = -$type{};"] : String[]
     clean = Ref(true)
-    cells = _cpp_broadcast_cells(ctx, arrays, :broadcast) do cell, indices
+    cells = _cpp_broadcast_cells(ctx, arrays, :broadcast) do cell, indices, _
         i = only(indices)
         axis = Any[_CppAxisIndex(i, true)]
         computed = _cpp_value(cell, _cpp_broadcast_element(cell, step.broadcast, axis))

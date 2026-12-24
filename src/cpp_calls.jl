@@ -122,6 +122,7 @@ function _cpp_matrix_vector(ctx, m, x)
 end
 
 function _cpp_vector_matrix(ctx, x, m)
+    _cpp_matvec_supported(ctx, m, x) && return _cpp_derivative_rule_call(ctx, rk_matvec_transpose, Any[m, x])
     _cpp_real_array(ctx, "a transposed vector times a matrix", x)
     _cpp_real_array(ctx, "a transposed vector times a matrix", m)
     _cpp_call(ctx, _cpp_linear_vector_matrix,

@@ -40,44 +40,61 @@ _cpp_broadcast_element(ctx, x::_CppBroadcastScalar, indices) = x.value
 # extent along it is 1 or the axis length, so its position there is in range.
 # Where one stored array alone spans the axis (`sole`), that extent is the axis
 # length, and the array reads at the index itself, with no repeat of a
-# singleton extent to select.
+# singleton extent to select. `spans` names the loop's flag (`_cpp_spans_flag!`),
+# or is empty where the loop has none.
 struct _CppAxisIndex
     name::String
     sole::Bool
+    spans::String
 end
+_CppAxisIndex(name, sole) = _CppAxisIndex(name, sole, "")
 Base.print(io::IO, i::_CppAxisIndex) = print(io, i.name)
 _cpp_broadcast_position(x, d, i) = "$(_cpp_array_extent(x, d)) == 1 ? 1 : $i"
 _cpp_broadcast_position(x, d, i::_CppAxisIndex) = i.sole ? i.name : "$(_cpp_array_extent(x, d)) == 1 ? 1 : $(i.name)"
 function _cpp_broadcast_element(ctx, x::_CppValue, indices)
     x.T <: Union{AbstractVector,AbstractMatrix} || return x
     i = first(indices)
-    i isa _CppAxisIndex && _cpp_is_portable(ctx) && _cpp_in_range_vector(x) &&
-        return _cpp_in_range_read(x, i.name; repeat = !i.sole)
+    i isa _CppAxisIndex && _cpp_in_range_vector(x) &&
+        return _cpp_in_range_read(x, i.name; repeat = !i.sole, i.spans)
     _cpp_broadcast_read(x, [_cpp_broadcast_position(x, d, indices[d]) for d in 1:ndims(x.T)])
 end
-# A portable vector (an `array`, a `view` or a `range`) of numbers, which
+# A vector (one the call owns, a `view` or a `range`) of numbers, which
 # `_cpp_in_range_read` reads.
 _cpp_in_range_vector(x) = x isa _CppValue && x.T <: AbstractVector && eltype(x.T) in _CPP_SCALAR_TYPES &&
     (x.T <: AbstractUnitRange || !(x.T <: AbstractRange))
-# The entry of the portable vector `x` at `i`, which the loop the emitter
+# The entry of the vector `x` at `i`, which the loop the emitter
 # wrote around it keeps within `1:length(x)`, as Julia's own loops over an
 # array's axes assume (`@inbounds`); with `repeat`, an extent of 1 repeats its
-# entry, as a broadcast's operand does.
-function _cpp_in_range_read(x::_CppValue, i; repeat = false)
-    value = "rk_cpp::$(repeat ? "broadcast_get" : "in_range_get")($(x.code), $i)"
+# entry, as a broadcast's operand does, unless the flag `spans` is set.
+function _cpp_in_range_read(x::_CppValue, i; repeat = false, spans = "")
+    flag = isempty(spans) ? "" : ", $spans"
+    value = repeat ? "rk_cpp::broadcast_get($(x.code), $i$flag)" : "rk_cpp::in_range_get($(x.code), $i)"
     eltype(x.T) === Bool && (value = "static_cast<bool>($value)")
     _CppValue(value, eltype(x.T))
 end
 # The axis indices of a broadcast over `arrays`. An axis is `sole` where only
 # one stored array spans it; the same array read twice spans it alone too.
-function _cpp_axis_indices(arrays, indices)
+function _cpp_axis_indices(arrays, indices, spans = "")
     function axis(d, i)
         spanning = unique(a -> a isa _CppValue ? a.code : objectid(a),
                           filter(a -> _cpp_broadcast_rank(a) >= d, arrays))
-        _CppAxisIndex(i, length(spanning) == 1 && only(spanning) isa _CppValue)
+        _CppAxisIndex(i, length(spanning) == 1 && only(spanning) isa _CppValue, spans)
     end
     Any[axis(d, i) for (d, i) in enumerate(indices)]
 end
+# The flag of a loop over `1:n` that reads several vectors: whether each of
+# them has `n` entries, so that none repeats one. It is computed once, ahead of
+# the loop, which a compiler can then split in two and vectorize; a test of
+# every operand's extent at every entry kept it from that. The lines of `cell`
+# and its `value` are the loop's body; one that reads no flag gets none.
+function _cpp_spans_flag!(ctx, spans, arrays, n, cell, value)
+    isempty(spans) && return nothing
+    any(line -> occursin(spans, line), cell.lines) || occursin(spans, value.code) || return nothing
+    extents = unique("rk_cpp::length($(a.code)) == $n" for a in arrays if _cpp_in_range_vector(a))
+    _cpp_line!(ctx, "const bool $spans = $(join(extents, " && "));")
+end
+_cpp_spans_name!(ctx, arrays, prefix) =
+    length(unique(a.code for a in arrays if _cpp_in_range_vector(a))) > 1 ? _cpp_name!(ctx, Symbol(prefix, :_spans)) : ""
 # The entry of the stored array `x` at the given positions.
 function _cpp_broadcast_read(x::_CppValue, positions)
     value = "rk_cpp::at($(x.code), " * join(positions, ", ") * ")"
@@ -144,8 +161,8 @@ end
 function _cpp_broadcast_cells(ctx, broadcast::_CppBroadcast)
     arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
-    _cpp_broadcast_cells(ctx, arrays, :broadcast) do cell, indices
-        _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, _cpp_axis_indices(arrays, indices)))
+    _cpp_broadcast_cells(ctx, arrays, :broadcast) do cell, indices, spans
+        _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, _cpp_axis_indices(arrays, indices, spans)))
     end
 end
 
@@ -164,8 +181,9 @@ function _cpp_broadcast_cells(emit_cell, ctx, arrays, prefix)
     out = _cpp_name!(ctx, Symbol(prefix, :_output))
     cell = _cpp_subcontext(ctx)
     order = ctx.ownership.views.count
-    value = _cpp_repeated_once(() -> emit_cell(cell, indices), ctx, arrays)
-    (; arrays, prefix, rank, lengths, indices, out, cell, value, order)
+    spans = rank == 1 ? _cpp_spans_name!(ctx, arrays, prefix) : ""
+    value = _cpp_repeated_once(() -> emit_cell(cell, indices, spans), ctx, arrays)
+    (; arrays, prefix, rank, lengths, indices, out, cell, value, order, spans)
 end
 # The runtime extent of each axis, which checks that the operands' axes agree.
 function _cpp_broadcast_axes!(ctx, cells)
@@ -182,6 +200,7 @@ function _cpp_broadcast_fill!(ctx, cells, out, position; in_range = false)
     (; cell, value) = cells
     # Julia visits the first axis fastest. Rank fixes this nest; every extent
     # stays a runtime value, including singleton and empty axes.
+    cells.rank == 1 && _cpp_spans_flag!(ctx, cells.spans, cells.arrays, only(cells.lengths), cell, value)
     for (i, n) in Iterators.reverse(collect(zip(cells.indices, cells.lengths)))
         _cpp_line!(ctx, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     end
@@ -244,6 +263,53 @@ function _cpp_new_array(ctx, lines, R)
     value
 end
 
+# A scan step's split into the work its shared operands decide, which runs once
+# ahead of a nonempty scan, and the rest (`_source_plate_split`): a gather
+# `mu[rows]` the step reads at its index would otherwise cost the whole gather
+# at every step. Storage allocated ahead of the loop outlives each step, so an
+# array may leave the step as well as a number.
+function _cpp_scan_split(ctx, p, args, shared)
+    types = Tuple(_cpp_operand_type(a) for a in args)
+    shared_types = Tuple(j in shared && a isa _CppValue && isconcretetype(T) ? T : nothing
+                         for (j, (a, T)) in enumerate(zip(args, types)))
+    get!(ctx.helpers.cache, (:scan_split, _CppSame(p), shared_types, types)) do
+        split = _source_plate_split(p, shared_types; all_types = types, output_allowed = T -> T in _CPP_SCALAR_TYPES ||
+            T <: Union{Vector,Matrix} && eltype(T) in _CPP_SCALAR_TYPES)
+        # A step that writes an array of its own needs a new one each time.
+        split !== nothing && _cpp_writes_shared(split) ? nothing : split
+    end
+end
+# Whether a recipe that stays in the step writes into a value moved ahead of the
+# loop: an indexed or dotted assignment into it, or a call `f!(…)` it is passed to.
+function _cpp_writes_shared(split)
+    cid(v) = canon_id(split.row.graph, v.id)
+    outputs = Set(cid(v) for v in split.outputs)
+    any(split.row.recipes) do r
+        js = [j for (j, v) in enumerate(r.inputs) if cid(v) in outputs]
+        isempty(js) && return false
+        source = _cpp_step_body(r)
+        source === nothing && return r.op isa Function && endswith(String(nameof(r.op)), "!")
+        _cpp_may_write(source.body, [source.params[j] for j in js])
+    end
+end
+function _cpp_may_write(ex, names)
+    ex isa Expr || return false
+    if _kernel_assignment_head(ex.head) && length(ex.args) == 2
+        target = ex.args[1]
+        while Meta.isexpr(target, (:ref, :.))
+            target = target.args[1]
+        end
+        (target !== ex.args[1] || startswith(String(ex.head), ".")) && target in names && return true
+    elseif ex.head === :call
+        f = ex.args[1]
+        f isa QuoteNode && (f = f.value)
+        f isa GlobalRef && (f = f.name)
+        f isa Function && (f = nameof(f))
+        f isa Symbol && endswith(String(f), "!") && any(x -> x in names, @view ex.args[2:end]) && return true
+    end
+    any(x -> _cpp_may_write(x, names), ex.args)
+end
+
 # Structured plan operations retain one runtime loop irrespective of input sizes.
 function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     last_shared = length(args) - H
@@ -285,7 +351,28 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
         end
         push!(step_args, _CppValue("rk_cpp::prefix($out, rk_cpp::length($out))", _ScanHistory{T,Vector{T}}))
     end
-    step = _cpp_repeated_once(() -> _cpp_plan_call(child, op.kernel.plan, step_args), ctx, args)
+    plan, setup, first_step = op.kernel.plan, _cpp_subcontext(child; locals = Dict{Symbol,Any}()), nothing
+    split = _cpp_scan_split(ctx, plan, step_args, eachindex(shared) .+ 1 .+ length(iterated))
+    if split !== nothing
+        # What runs ahead of the loop reads the first step's carry and elements.
+        first_args = Any[args[1]; [_CppValue("rk_cpp::at($(args[j].code), int64_t(1))", eltype(args[j].T)) for j in iterated];
+                         step_args[(2 + length(iterated)):end]]
+        cid(v) = canon_id(plan.graph, v.id)
+        read = Set(cid(v) for v in split.shared.have)
+        values = Dict{ValueId,Any}(cid(v) => a for (v, a) in zip(plan.have, first_args) if cid(v) in read)
+        # Every step reads these values, so none of them passes its storage on.
+        _cpp_plan_body!(setup, split.shared, values; kept = split.outputs)
+        for v in split.outputs
+            value = values[cid(v)]
+            # Every step reads it, so no step takes over its storage.
+            _cpp_end_expiry!(ctx, value)
+            push!(step_args, value isa _CppValue && _cpp_has_array(value.T) ? _cpp_borrow(value) : value)
+        end
+        held = _source_first_cell_values(plan, split)
+        isempty(held) || (first_step = (; values = held, lines = setup.lines, closed = Ref(0), test = "$i == 1"))
+        plan = split.row
+    end
+    step = _cpp_repeated_once(() -> _cpp_plan_call(child, plan, step_args; first_cell = first_step), ctx, args)
     step.T <: Tuple && fieldcount(step.T) == 2 || _cpp_error(ctx, "scan step must return (carry, output)")
     C, T = fieldtypes(step.T)
     type = _cpp_array_element(ctx, T)
@@ -300,6 +387,8 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
         I && _cpp_store!(child, out, "1", args[1].code)
     end
     value = _cpp_name!(ctx, :step)
+    ahead = !isempty(setup.lines)
+    ahead && append!(child.lines, ["if ($n > 0) {"; setup.lines])
     mark = _cpp_loop_mark!(child, step.code)
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
     _cpp_line!(child, "  auto $value = $(step.code);")
@@ -307,6 +396,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     _cpp_store!(child, out, "$offset + $i", "std::get<1>($value)")
     mark === nothing || push!(child.lines, "  " * _cpp_loop_release(mark, [carry]))
     _cpp_line!(child, "}")
+    ahead && _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _cpp_built(ctx, child.lines, Vector{T})
 end
@@ -381,8 +471,8 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) wher
     split === nothing && (split = _cpp_plate_split(ctx, op, args))
     row, inputs = _cpp_plate_inputs!(setup, op, args; split)
     held = _source_first_cell_values(op.kernel.plan, split)
-    _cpp_broadcast_loop(ctx, arrays, :plate; setup = setup.lines) do cell, indices
-        axes = _cpp_axis_indices(arrays, indices)
+    _cpp_broadcast_loop(ctx, arrays, :plate; setup = setup.lines) do cell, indices, spans
+        axes = _cpp_axis_indices(arrays, indices, spans)
         # The shared work's values follow the plate's own arguments.
         cell_args = Any[j in A || j > length(args) ? a : _cpp_broadcast_element(cell, a, axes)
                         for (j, a) in enumerate(inputs)]
@@ -527,7 +617,12 @@ function _cpp_comprehension(ctx, generator, T)
         push!(elements, element)
         delete!(body.declarations, iterator.args[1])
         body.locals[iterator.args[1]] = _CppValue(element, eltype(sequence.T))
+        # A read `x[i]` over a range that lies in `x` compares no bound, as in a
+        # `for` loop.
+        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], body.locals[iterator.args[1]],
+                                                    sequence.T, sequence.code, generator.args[1])
     end
+    proof = length(body.bounds) > length(child.bounds) ? last(body.bounds) : nothing
     value = _cpp_repeated_once(() -> _cpp_value(body, _cpp_expr(body, generator.args[1])), ctx, sequences)
     _cpp_is_bottom(value) && _cpp_error(ctx,
         "a comprehension whose element expression never returns is not translated yet")
@@ -543,31 +638,47 @@ function _cpp_comprehension(ctx, generator, T)
         ["rk_cpp::length($(s.code))" for s in sequences] :
         matrix ? ["rk_cpp::size($(only(sequences).code), int64_t($d))" for d in 1:2] :
         ["rk_cpp::length($(only(sequences).code))"]
-    _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
+    # One loop stores every entry of a vector of numbers, each at a position
+    # within it, so nothing fills it first and no store compares a bound.
+    filled = !matrix && E in _CPP_SCALAR_TYPES
+    _cpp_line!(child, filled ? "auto $out = rk_cpp::uninitialized<$type>($(only(dims)));" :
+               "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
                "<$type>(" * join(dims, ", ") * ", $type{});")
     positions = String[_cpp_name!(ctx, :comprehension_position) for _ in sequences]
     # All sequences are held before the loops. A mark at the innermost cell
     # frees its temporaries while keeping the result stored in the output.
     marks = Any[]
+    proof === nothing || append!(child.lines, proof.lines)
+    head = length(child.lines)
     for k in reverse(eachindex(sequences))
         sequence, element, position = sequences[k], elements[k], positions[k]
         S = eltype(sequence.T)
         iterator_type = S <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(S) : "auto&"
-        _cpp_line!(child, "int64_t $position = 0;")
         # Every sequence is evaluated before the first element is bound.
         element_declaration = _cpp_range_element(iterator_type, element, iterators[k].args[1], generator.args[1])
-        _cpp_line!(child, "for ($element_declaration : $(sequence.code)) {")
-        _cpp_line!(child, "++$position;")
+        if filled && sequence.T <: AbstractUnitRange && S <: Integer && S !== Bool
+            # Counted by position: the range's own iterator ends where it meets
+            # the last value, which compilers do not see as a number of entries.
+            count = _cpp_name!(ctx, :comprehension_length)
+            _cpp_line!(child, "const int64_t $count = rk_cpp::length($(sequence.code));")
+            _cpp_line!(child, "for (int64_t $position = 1; $position <= $count; ++$position) {")
+            _cpp_line!(child, "$element_declaration = static_cast<$iterator_type>($(sequence.code).first + ($position - 1));")
+        else
+            _cpp_line!(child, "int64_t $position = 0;")
+            _cpp_line!(child, "for ($element_declaration : $(sequence.code)) {")
+            _cpp_line!(child, "++$position;")
+        end
         push!(marks, k == 1 ? _cpp_loop_mark!(child, body.lines, value.code) : nothing)
     end
     append!(child.lines, body.lines)
     held = _cpp_name!(ctx, :comprehension_value)
     _cpp_line!(child, "auto $held = $(value.code);")
-    _cpp_store!(child, out, length(sequences) == 2 ? join(positions, ", ") : only(positions), held)
+    _cpp_store!(child, out, length(sequences) == 2 ? join(positions, ", ") : only(positions), held; in_range = filled)
     for mark in reverse(marks)
         mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
         _cpp_line!(child, "}")
     end
+    _cpp_bounds_version!(child, head, proof, generator.args[1])
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
     built = _cpp_new_array(ctx, child.lines, R)
