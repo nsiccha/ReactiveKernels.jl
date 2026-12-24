@@ -268,14 +268,16 @@ end
 # ahead of a nonempty scan, and the rest (`_source_plate_split`): a gather
 # `mu[rows]` the step reads at its index would otherwise cost the whole gather
 # at every step. Storage allocated ahead of the loop outlives each step, so an
-# array may leave the step as well as a number.
+# array may leave the step as well as a number, unless the carry is an array: a
+# step may return the array it made, for the next one to write into.
 function _cpp_scan_split(ctx, p, args, shared)
     types = Tuple(_cpp_operand_type(a) for a in args)
     shared_types = Tuple(j in shared && a isa _CppValue && isconcretetype(T) ? T : nothing
                          for (j, (a, T)) in enumerate(_zip(args, types)))
+    arrays = !_cpp_has_array(first(types))
     get!(ctx.helpers.cache, (:scan_split, _CppSame(p), shared_types, types)) do
         split = _source_plate_split(p, shared_types; all_types = types, output_allowed = T -> T in _CPP_SCALAR_TYPES ||
-            T <: Union{Vector,Matrix} && eltype(T) in _CPP_SCALAR_TYPES)
+            arrays && T <: Union{Vector,Matrix} && eltype(T) in _CPP_SCALAR_TYPES)
         # A step that writes an array of its own needs a new one each time.
         split !== nothing && _cpp_writes_shared(split) ? nothing : split
     end
