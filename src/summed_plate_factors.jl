@@ -1011,7 +1011,9 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
 end
 
 @inline _plate_factor_usable(c::AbstractFloat) = isfinite(c) && abs(c) >= floatmin(c)
-@inline _plate_factor_usable(c) = isfinite(c)
+# A factor whose type was unknown while the loop was generated can be an array
+# (`w' * x` with one row `w'` for all cells), which no sum of numbers takes out.
+@inline _plate_factor_usable(c) = c isa Number && isfinite(c)
 
 # A block this pass produced: one of its statements binds the count.
 _spf_produced(ex::Expr) = ex.head === :block && any(ex.args) do a

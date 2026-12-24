@@ -444,11 +444,12 @@ plain_shares!(p, x, logs) = (c = exp(logs); s = sum(x); p .= x .* c ./ s; sum(p)
 @testset "a plate of a reactive state" begin
     x = [1.5 + sin(3i) for i in 1:1000]
     p = similar(x)
-    plain(x, logs) = plain_shares!(p, x, logs)
-    for state in (prepare_reactive(shares)(x, 0.3), prepare_reactive_nonallocating(shares)(x, 0.3))
+    # `prepare_reactive` makes a new array for `p`, and so does its plain form.
+    for (state, plain) in ((prepare_reactive(shares)(x, 0.3), (x, logs) -> plain_shares!(similar(x), x, logs)),
+                           (prepare_reactive_nonallocating(shares)(x, 0.3), (x, logs) -> plain_shares!(p, x, logs)))
         update(x, logs) = (set!(state, shares.logs, logs); get!(state, shares.total))
         @test update(x, 0.4) ≈ plain(x, 0.4) rtol = 1e-12
-        # The state's own bookkeeping, and `prepare_reactive`'s new array, count too.
+        # The state's own bookkeeping counts too.
         @test least_ratio(update, plain, x, 0.5) < 5
         # A longer input, and one that lies in the slot's own memory.
         set!(state, shares.x, [x; x])

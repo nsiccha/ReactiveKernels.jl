@@ -429,7 +429,9 @@ end
 # and the checked loop: one loop in each arm of that guard, and no other.
 #
 # A summed plate also has one loop for arguments that all have its axes, read
-# at the cell's own index, and one that broadcasts them (`_plate_spans_axis`).
+# at the cell's own index, and one that broadcasts them (`_plate_spans_axis`),
+# and one that adds what the cells share once, before the one that adds it in
+# every cell where that total is not finite (`summed_plate_factors.jl`).
 function _authored_plate_one_loop_per_variant(ast)
     guards = _authored_plate_type_guards(ast)
     isempty(guards) && return _authored_plate_loops(ast) == 1
@@ -446,6 +448,11 @@ function _authored_plate_loops(node)
             occursin("_plate_spans_axis", string(node.args[1]))
         loops = _authored_plate_loops.(node.args[2:3])
         return loops == [1, 1] ? 1 : sum(loops)
+    end
+    if node.head === :if && length(node.args) == 2 &&
+            occursin(r"^!\(?var\".*#factored\"\)?$", string(node.args[1]))
+        # The fallback of the shared total, whose own loops are counted there.
+        _authored_plate_loops(node.args[2]) <= 1 && return 0
     end
     (node.head === :for) + sum(_authored_plate_loops, node.args; init = 0)
 end

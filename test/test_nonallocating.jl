@@ -1310,7 +1310,8 @@ end
             @test !any(op -> op isa ReactiveKernels._AccumulateStep, ops)
             for n in (5, 300, 1, 0, 129)
                 v = [1 + 0.1 * sin(i) for i in 1:n]
-                @test k(v) === sum(cumsum(exp.(v)) .* cumprod(v))
+                # One loop may add the entries in another order than `sum` does.
+                @test k(v) ≈ sum(cumsum(exp.(v)) .* cumprod(v)) rtol = 1e-14
             end
             @test kernel_allocations(k, [1 + 0.1 * sin(i) for i in 1:300]) == 0
         end

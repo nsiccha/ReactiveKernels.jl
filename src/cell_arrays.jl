@@ -1117,13 +1117,18 @@ function _cell_array_program_names(program, call, names)
     Set{Symbol}(p for (p, a) in zip(parameters, captures) if a isa Symbol && _symbol_in(a, names))
 end
 
+# Whether assigning `rhs` to `name` can give it another value than `sources`
+# holds. Copies of one loop each bind a local to the same array by its name.
+_cell_array_rebinds(sources, name::Symbol, rhs) =
+    _symbol_haskey(sources, name) && !(rhs isa Symbol && sources[name] === rhs)
+
 # A program's definitions: each name's expression with calls expanded, the
 # names assigned more than once, and those declared with a type.
 function _cell_array_program_definitions(body, recipes)
     sources, repeated, typed = Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}()
     _index_run_visit(body) do ex
         if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
-            _symbol_haskey(sources, ex.args[1]) && push!(repeated, ex.args[1])
+            _cell_array_rebinds(sources, ex.args[1], ex.args[2]) && push!(repeated, ex.args[1])
             sources[ex.args[1]] = _cell_array_expand_call(ex.args[2], recipes)
         elseif ex.head === :local && length(ex.args) == 1 &&
                 Meta.isexpr(only(ex.args), :(::)) && only(ex.args).args[1] isa Symbol
@@ -1193,7 +1198,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
         if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
             name = ex.args[1]
             push!(ordered, name)
-            _symbol_haskey(statements, name) && push!(repeated, name)
+            _cell_array_rebinds(sources, name, ex.args[2]) && push!(repeated, name)
             statements[name] = ex
             sources[name] = _cell_array_expand_call(ex.args[2], recipes)
         elseif ex.head === :call

@@ -7620,11 +7620,14 @@ _plate_linear_arrays(types) = !isempty(types) &&
     _all_of(T -> T isa DataType && T <: Array && ndims(T) > 1, types) &&
     allequal(map(ndims, types))
 
-# The direct `@simd` loop over linear indices (`_plate_linear_axes`), or `loop`
-# itself where it is another loop or its cells read their index elsewhere.
+# `loop` with each `@simd` loop of its cells run over linear indices
+# (`_plate_linear_axes`). A loop whose cells read their index elsewhere, and
+# any other loop, stays as it is.
 function _plate_linear_loop(loop, direct::Set{Symbol})
+    loop isa Expr && loop.head !== :quote || return loop
     plate = _index_run_simd_plate(loop)
-    plate === nothing && return loop
+    plate === nothing &&
+        return Expr(loop.head, Any[_plate_linear_loop(a, direct) for a in loop.args]...)
     _, index, cellbody = plate
     only_reads(x) = x === index ? false : !(x isa Expr) ||
         (x.head === :call && length(x.args) == 3 &&
@@ -9426,6 +9429,11 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 callvalues = _plate_inferred_values(g, r.inputs, scalars;
                     rank_types = nested_ranks ? scalars : inferred_exemplar_types)
             end
+            # A vector whose type the contract checks inferred (`mu = alpha[g]`)
+            # selects the vector loop as a declared one does.
+            contract_types === nothing ||
+                (callvalues = _plate_inferred_values(g, callvalues, Dict{ValueId,Any}();
+                    rank_types = contract_value_types))
             length(r.outputs) == 1 || throw(ArgumentError(
                 "an authored plate recipe must have exactly one pointwise output"))
             pointwise = only(r.outputs)
