@@ -445,6 +445,53 @@ end
     end
 end
 
+# A costly vector that is read again for each row of a plate or each column of
+# a matrix is computed once, and a mapped sum over one axis makes no matrix.
+@kernel nested_weights(x::Vector{Float64}, logw::Vector{Float64}, c::Vector{Float64}) = begin
+    w = exp.(logw)
+    rows = plate(x) do xi
+        parts = plate(w, c) do wk, ck
+            wk * abs2(xi - ck)
+        end
+        sum(parts)
+    end
+    total = sum(rows)
+end
+@kernel nested_dotted(x::Vector{Float64}, logw::Vector{Float64}, c::Vector{Float64}) = begin
+    w = exp.(logw)
+    rows = plate(x) do xi
+        sum(w .* abs2.(xi .- c))
+    end
+    total = sum(rows)
+end
+plain_weights(x, logw, c) = (w = exp.(logw); s = 0.0; for xi in x, k in eachindex(w); s += w[k] * abs2(xi - c[k]); end; s)
+@kernel scaled_rows(Y::Matrix{Float64}, L::Matrix{Float64}, logs::Vector{Float64}) = begin
+    tau = exp.(logs)
+    r = tau .* L
+    lp = plate(Y, r) do yi, ri
+        abs2(yi - ri)
+    end
+    total = sum(lp)
+end
+plain_scaled(Y, L, logs) = (r = exp.(logs) .* L; s = 0.0; for i in eachindex(Y); s += abs2(Y[i] - r[i]); end; s)
+@kernel row_squares(X::Matrix{Float64}) = begin
+    s = sum(abs2, X; dims = 2)
+end
+@testset "a vector read again and again: $name" for (name, spec, plain, args) in (
+        ("inner plate", nested_weights, plain_weights, (sin.(1:1000), cos.(1:20) ./ 3, sin.(1:20))),
+        ("inner sum", nested_dotted, plain_weights, (sin.(1:1000), cos.(1:20) ./ 3, sin.(1:20))),
+        ("few rows", scaled_rows, plain_scaled, ([sin(i * j) for i in 1:10, j in 1:1000],
+                                                 [cos(i + j) for i in 1:10, j in 1:1000], cos.(1:10) ./ 3)),
+        ("one column", scaled_rows, plain_scaled, ([sin(i) for i in 1:1000, _ in 1:1],
+                                                   [cos(i) for i in 1:1000, _ in 1:1], cos.(1:1000) ./ 3)),
+        ("a sum over one axis", row_squares, X -> sum(abs2, X; dims = 2), ([sin(i * j) for i in 1:2000, j in 1:50],)))
+    na = prepare_nonallocating(spec, args...)
+    for k in (prepare(spec), na)
+        @test k(args...) ≈ plain(args...) rtol = 1e-12
+        @test least_ratio(k, plain, args...) < LIMIT
+    end
+end
+
 # A plate of a reactive state whose cells also read a whole operand.
 @kernel shares(x::Vector{Float64}, logs::Float64) = begin
     p::Vector{Float64} = plate(x) do xi

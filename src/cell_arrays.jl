@@ -478,6 +478,7 @@ end
         return a
     _cell_array_fill_gathered!(similar(Array{eltype(a)}, axes(a)), a.broadcast, indices...)
 end
+_cell_array_fill_gathered!(stored::Vector, bc) = copyto!(stored, bc)
 function _cell_array_fill_gathered!(stored::Vector, bc, indices::Vararg{Vector{Int},N}) where {N}
     if sum(length, indices) >= length(stored)
         copyto!(stored, bc)
@@ -541,8 +542,26 @@ function _cell_array_assignments(statements)
     assigned
 end
 
+# Whether a loop hands the whole vector to a broadcast or an inner plate, which
+# then reads every entry again on each iteration: the weights `w = exp.(logw)`
+# that a plate over the components reads inside a plate over the rows.
+_cell_array_repeated(statements, i, names, aliases) =
+    any(((k, s),) -> k != i && !(k in aliases) && _cell_array_repeated(s, names, false),
+        enumerate(statements))
+function _cell_array_repeated(node, names::Set{Symbol}, inside::Bool)
+    node isa Expr && !(node.head in (:quote, :inert)) || return false
+    if inside && node.head === :call
+        f = _cell_array_function(first(node.args))
+        (f === Base.broadcastable || _rw_is_broadcasted(f)) &&
+            any(a -> a isa Symbol && a in names, @view node.args[2:end]) && return true
+    end
+    inside |= node.head in (:for, :while)
+    any(a -> _cell_array_repeated(a, names, inside), node.args)
+end
+
 # Store the costly composed values of a program that are only gathered
-# (`_cell_array_gathered_source`). After the stable rewrites, which can take a
+# (`_cell_array_gathered_source`) or read again on each iteration of a loop
+# (`_cell_array_repeated`). After the stable rewrites, which can take a
 # reader away: `log(sigma[g])` reads `log_sigma[g]`.
 function _store_gathered_cells(ast::Expr)
     Meta.isexpr(ast, :function, 2) && Meta.isexpr(ast.args[2], :block) || return ast
@@ -558,7 +577,8 @@ function _store_gathered_cells(ast::Expr)
         names = Set([name::Symbol])
         aliases = _cell_array_statement_aliases!(names, statements, i, assigned)
         indices = _cell_array_gather_indices(statements, i, names, aliases, assigned)
-        indices === nothing && continue
+        indices === nothing && !_cell_array_repeated(statements, i, names, aliases) && continue
+        indices = something(indices, ())
         stored === nothing && (stored = copy(statements))
         stored[i] = Expr(:(=), name, Expr(:call, _cell_array_ref(:_cell_array_gathered_source),
                                           rhs.args[2], indices...))

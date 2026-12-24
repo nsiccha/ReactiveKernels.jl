@@ -293,13 +293,18 @@ Row/column reduction with a preparation-constant `dims` keyword
 (`sum`/`prod`/`minimum`/`maximum`). The callable is the exact allocating
 semantics (`f(A; dims = ...)`); the MutatingFunctions extension reuses the
 destination through Base's `reducedim!` family, which runs the same
-per-lane `mapreducedim` pass as the allocating twin.
+per-lane `mapreducedim` pass as the allocating twin. `map` is the function a
+mapped reduction, `sum(abs2, A; dims = 2)`, calls on each entry.
 """
-struct _RowReduceStep{F,D}
+struct _RowReduceStep{F,D,G}
     f::F
     dims::D
+    map::G
 end
-@inline (op::_RowReduceStep)(A) = op.f(A; dims = op.dims)
+_RowReduceStep(f, dims) = _RowReduceStep(f, dims, identity)
+@inline (op::_RowReduceStep)(A) = _row_reduce(op.f, op.map, A, op.dims)
+@inline _row_reduce(f, g, A, dims) = f(g, A; dims)
+@inline _row_reduce(f, ::typeof(identity), A, dims) = f(A; dims)
 
 # The entries for a fused sum are still a broadcast when the reduction
 # receives them. A fresh destination follows the same path as a reused one.
@@ -1620,31 +1625,31 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     if kwargs !== nothing
         f === Base.sum || f === Base.prod ||
             f === Base.minimum || f === Base.maximum || return nothing
-        # `sum(abs2, X; dims)` reduces the entries of `abs2.(X)`.
-        mapped = length(positional) == 2
-        if mapped
+        # `sum(abs2, X; dims)` calls `abs2` on each entry it adds.
+        g = identity
+        if length(positional) == 2
             g = first(positional)
             g isa Symbol && haskey(ctx.argmap, g) && return nothing
             entrywise = _nonalloc_resolve_function(ctx.mod, g)
             entrywise !== nothing && first(entrywise) isa _EntrywiseFunction || return nothing
-            positional = Any[Expr(:., g, Expr(:tuple, last(positional)))]
+            g = first(entrywise)
         end
-        length(positional) == 1 || return nothing
+        length(positional) in (1, 2) || return nothing
         dimsval = _nonalloc_dims_const(only(kwargs))
         dimsval === nothing && return nothing
         # A dimensional reduction retains singleton axes, including when
         # its operand already has just one entry.
-        decomposed = _decompose_arguments(ctx, positional)
+        decomposed = _decompose_arguments(ctx, positional[end:end])
         decomposed === nothing && return nothing
         args, types = decomposed
         length(types) == 1 && types[1] isa Type || return nothing
-        # Smaller integers would be widened by the reduction, not by `abs2`.
-        mapped && !(types[1] <: Array{<:Base.IEEEFloat}) && return nothing
+        g === identity || types[1] <: Array{<:Base.IEEEFloat} || return nothing
         D = something(dimsval)
-        T = _static_dims_type(f, D, only(types))
+        step = _RowReduceStep(f, D, g)
+        T = g === identity ? _static_dims_type(f, D, only(types)) : _static_type(step, only(types))
         T isa DataType && isconcretetype(T) && T <: AbstractArray ||
             return nothing
-        return (_emit_step!(ctx, _RowReduceStep(f, D), T, args...), T)
+        return (_emit_step!(ctx, step, T, args...), T)
     end
     rawargs = positional
     f === Base.vcat && any(_nonalloc_vect_operand, rawargs) &&
@@ -4891,7 +4896,8 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
                 k == i || k in aliases || (readers += _nonalloc_entry_reads(other, names))
                 readers >= 2 && break
             end
-            readers >= 2 || continue
+            readers >= 2 || _cell_costly(T) &&
+                _nonalloc_matrix_reads(body, names, types, prog.ops) || continue
         end
         A = Array{eltype(T),1}
         j = _step!(prog, _MaterializeStep(), _nonalloc_slot(A))
@@ -4903,6 +4909,16 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
         end
     end
     body
+end
+# Whether a matrix's broadcast reads one of `names`: it reads each entry of a
+# vector once per column (`tau .* L`, of `tau = exp.(log_tau)`).
+function _nonalloc_matrix_reads(node, names::Set{Symbol}, types, ops)
+    node isa Expr && !(node.head in (:quote, :inert)) || return false
+    if node.head === :call && _rw_is_broadcasted(_cell_array_function(first(node.args))) &&
+            _nonalloc_entry_reads(node, names) > 0
+        return _spread_matrix(_nonalloc_expr_type(types, node, ops))
+    end
+    any(a -> _nonalloc_matrix_reads(a, names, types, ops), node.args)
 end
 # The name `_lower_authored_plate_native!` gives a plate's axis marker
 # (`gensym(:plate_axis)`).

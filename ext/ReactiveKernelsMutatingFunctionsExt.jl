@@ -1501,11 +1501,12 @@ end
 # eltype, and anything else reseeds through the twin call.
 @inline function MutatingFunctions.apply!!(
         cache::Array{T}, op::ReactiveKernels._RowReduceStep, A::StridedArray) where {T}
-    T === Base.promote_op(getfield(op, :f), eltype(A)) || return op(A)
+    g = getfield(op, :map)
+    T === Base.promote_op(getfield(op, :f), Base.promote_op(g, eltype(A))) || return op(A)
     axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) ||
         return op(A)
     Base.mightalias(cache, A) && return op(A)
-    _rk_rowreduce_inplace!(getfield(op, :f), cache, A)
+    _rk_rowreduce_inplace!(getfield(op, :f), g, cache, A)
     cache
 end
 
@@ -1555,10 +1556,10 @@ end
 @inline _rk_reduces(i, d::Integer) = i == d
 @inline _rk_reduces(i, d::Tuple) = i in d
 
-@inline _rk_rowreduce_inplace!(::typeof(sum), r, A) = Base.sum!(r, A)
-@inline _rk_rowreduce_inplace!(::typeof(prod), r, A) = Base.prod!(r, A)
-@inline _rk_rowreduce_inplace!(::typeof(minimum), r, A) = Base.minimum!(r, A)
-@inline _rk_rowreduce_inplace!(::typeof(maximum), r, A) = Base.maximum!(r, A)
+@inline _rk_rowreduce_inplace!(::typeof(sum), g, r, A) = Base.sum!(g, r, A)
+@inline _rk_rowreduce_inplace!(::typeof(prod), g, r, A) = Base.prod!(g, r, A)
+@inline _rk_rowreduce_inplace!(::typeof(minimum), g, r, A) = Base.minimum!(g, r, A)
+@inline _rk_rowreduce_inplace!(::typeof(maximum), g, r, A) = Base.maximum!(g, r, A)
 
 # Running sum or product of a float matrix along a preparation-constant axis
 # (`cumsum(A; dims)`, `cumprod(A; dims)`) into the step's own buffer, through
