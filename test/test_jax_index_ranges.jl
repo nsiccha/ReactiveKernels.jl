@@ -142,9 +142,12 @@ case("ragged rows by index", rows_by_index, (0.5, [Y, Float64[], [1.0]]); have =
     rk_jax_test_cases(CASES)
 end
 
-# The runtime checks of a module that are not under a condition known while tracing.
+# The runtime checks of a module that are not under a condition known while tracing. The
+# default mode reports the checks of a run of code together (`test_jax_gathered_checks.jl`);
+# `:debug_check` writes the same checks one by one.
 function unproven(k; have, data = ())
-    src = isempty(data) ? jax_source(k; have, want = :total) : jax_source(k; have, want = :total, data)
+    src = isempty(data) ? jax_source(k; have, want = :total, runtime_checks = :debug_check) :
+        jax_source(k; have, want = :total, data, runtime_checks = :debug_check)
     lines = split(src.text, "\n")
     count(eachindex(lines)) do i
         occursin(r"^\s*_rk_check\(.*BoundsError: index outside array axis", lines[i]) &&
