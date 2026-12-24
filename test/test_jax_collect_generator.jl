@@ -74,7 +74,7 @@ end
 @testset "jax_source: collect of a generator is its comprehension" begin
     collected = string(jax_source(jcg_collect; have = (:x,), want = :total))
     authored = string(jax_source(jcg_comprehension; have = (:x,), want = :total))
-    vmapped = "    s = jax.vmap(lambda j: x[j - 1] * x[j - 1])(jnp.arange(1, x.shape[0] + 1))"
+    vmapped = "    s = jax.vmap(lambda x_j: x_j * x_j)(x)"
     @test occursin(vmapped, collected)
     @test occursin(vmapped, authored)
     err = try
