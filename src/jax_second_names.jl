@@ -5185,6 +5185,8 @@ end
 
 const _JAX_ADDED_STORE = Symbol("@second_name")
 const _JAX_SHARED_CALL = Symbol("@shared_arguments")
+_jax_added_statement(a::_JaxAddedStore) =
+    Expr(:macrocall, _JAX_ADDED_STORE, QuoteNode(a), a.statement)
 function _jax_added_statement(w, a::_JaxAddedStore)
     m = a.missed
     unseen = get(w.unseen, (m.site, m.written), nothing)

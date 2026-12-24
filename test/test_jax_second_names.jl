@@ -1751,6 +1751,41 @@ end
     @test native.a_function == native.in_a_while == 46.0
 end
 
+# A loop that fills a view gives the array its entries back after the last step,
+# unless something in the loop reads the array: here by a name that is not `a`.
+@traceable second_read_by(f, i) = f(i)
+@kernel jax_second_view_fills(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    renamed = let a = copy(m), f = i -> a[i, 1], g = f, v = view(a, :, 1)
+        for i in 2:3
+            v[i] = g(i - 1) + x[i]
+        end
+        sum(a)
+    end
+    given = let a = copy(m), f = i -> a[i, 1], v = view(a, :, 1)
+        for i in 2:3
+            v[i] = second_read_by(f, i - 1) + x[i]
+        end
+        sum(a)
+    end
+    in_a_record = let a = copy(m), o = (; p = a), v = view(a, :, 1)
+        for i in 2:3
+            v[i] = o.p[i-1, 1] + x[i]
+        end
+        sum(a)
+    end
+    second_name = let a = copy(m), b = a, v = view(a, :, 1)
+        for i in 2:3
+            v[i] = b[i-1, 1] + x[i]
+        end
+        sum(a) + 100 * sum(b)
+    end
+end
+@testset "jax_source: loops that fill a view of an array they read" begin
+    native = second_compared(jax_second_view_fills, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.renamed == native.given == native.in_a_record == 27.0
+    @test native.second_name == 2727.0
+end
+
 # Names that share nothing, or that nothing writes: no store is added, and none refused.
 @kernel jax_second_apart(x::Vector{Float64}) = begin
     in_a_loop = let b = 2 .* x, c = 3 .* x, later = w -> view(w, 1:3), rows = [b, c]
