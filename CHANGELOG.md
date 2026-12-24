@@ -29,9 +29,10 @@ are recorded in the git history only.
   in one kernel. The module writes its kernels as Triton functions, and the package
   [jax-triton](https://pypi.org/project/jax-triton/) runs them:
   `pip install jax-triton triton`. Without it the solves use Diffrax, with a warning, and the loops
-  are XLA's. For 24 plate cells and 64 chains, 2 states, a gradient took 43.9 ms in Diffrax and
-  takes 12.3. A loop of 4,000 steps took 44 ms and takes 1.0 (RTX 5060 Ti). Export a module
-  again to get this. Older versions of JAX keep Pallas.
+  are XLA's. For 24 plate cells and 64 chains a gradient took 42 ms in Diffrax and takes 11 with
+  2 states, 134 and 43 with 5 (RTX 5060 Ti), as fast as with JAX 0.12.1. Compiling takes longer:
+  the first call of the 5-state gradient took 6 s and takes 31. A loop of 4,000 steps took 38 ms
+  and takes 0.9. Export a module again to get this. Older versions of JAX keep Pallas.
 
 ## 0.2.308
 
