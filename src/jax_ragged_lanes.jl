@@ -110,11 +110,14 @@ def _rk_ragged_group(cell, operands):
 
     # Recognize arithmetic in the cell and in the programs it calls.
     elementwise = {
-        "abs", "add", "and", "bitcast_convert_type", "broadcast_in_dim",
-        "clamp", "convert_element_type", "div", "eq", "erfc", "exp", "expm1",
-        "ge", "gt", "integer_pow", "le", "log", "log1p", "lt",
-        "max", "min", "mul", "ne", "neg", "not",
-        "or", "polynomial", "pow", "select_n", "sqrt", "square", "sub", "tanh",
+        "abs", "acos", "acosh", "add", "and", "asin", "asinh", "atan", "atan2",
+        "atanh", "bitcast_convert_type", "broadcast_in_dim", "cbrt", "ceil",
+        "clamp", "convert_element_type", "cos", "cosh", "digamma", "div", "eq",
+        "erf", "erf_inv", "erfc", "exp", "expm1", "floor", "ge", "gt",
+        "integer_pow", "is_finite", "le", "lgamma", "log", "log1p", "logistic",
+        "lt", "max", "min", "mul", "ne", "neg", "not", "or", "polynomial", "pow",
+        "rem", "round", "rsqrt", "select_n", "sign", "sin", "sinh", "sqrt",
+        "square", "stop_gradient", "sub", "tan", "tanh", "xor",
     }
     def arithmetic_rule(eq, check_jvp):
         # The custom rule supplies the whole first derivative. Calls inside

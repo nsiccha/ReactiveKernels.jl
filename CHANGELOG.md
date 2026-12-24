@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.302
+## 0.2.304
 
 - **Faster:** a prepared cell (`plate_cell`, `plate_partition`) with bound data
   no longer repeats, at every evaluation, work that reads bound data alone.
@@ -32,6 +32,55 @@ are recorded in the git history only.
   therefore does more work than before. If that work throws at any position,
   the cell stays as it was, so an error of a position that the cell does not
   read is still not raised.
+
+## 0.2.303
+
+- **Faster:** `cpp_source` writes these as plain C++ would be written.
+  - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
+    vector (`LowerTriangular(A) * x`) call Eigen, as `A * x` did.
+  - `x .^ 3` and `x .^ -2` multiply instead of calling `pow`.
+  - `sum(x)` of 16 or more floats keeps eight running totals.
+  - Comprehensions over one range or vector, slices `x[a:b]`, and `y .= f.(y, x)`
+    skip a fill, a copy or a bounds check that nothing needs.
+  - What a scan's steps share, such as `x[index]` of two inputs, is computed once
+    ahead of the scan.
+  - Dotted calls check the lengths of their operands once, ahead of the loop, and
+    no longer at every entry.
+- **Changed, by rounding:** `sum` and the products above can differ from 0.2.296 in
+  the last digits, as they can from Julia. `x .^ 3` and `x .^ -2` now equal Julia's.
+- **Changed, for builds:** a source with one of these products includes
+  `<Eigen/Core>`, as one with `A * x` does. Without Eigen, define
+  `RK_CPP_MATVEC_LOOP` for plain loops or `RK_CPP_MATVEC_BLAS` for a BLAS library.
+- **Fixed, wrong results:** the C++ gradient of your own `derivative_rule` could be
+  wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
+  count the value does not need, or an array of which the value needs only the size.
+  The compiler passed an arbitrary value for it.
+
+## 0.2.302
+
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this.
+  - `Diagonal(w) * r` gave `NaN` where a weight of zero met an infinite entry of another row.
+    Julia multiplies each entry by its own weight, and so does the module now.
+  - `prepare_data` cut numbers off where Julia throws: `Int(0.5)`, `Int32(2e10)`, `Bool(2.0)`,
+    and a store of 0.5 into an array of integers.
+- Modules of `jax_source` are faster. Export a module again to get this.
+  - Loops: `for t in 2:n` with independent steps, a step that reads or updates its own entry
+    (`y[t] += v`), a step that writes with dots (`A[:, j] .= v`), and an array filled through
+    a view run their steps side by side.
+  - Generators: `sum(x[i] * y[i] for i in eachindex(x))` no longer looks up each entry.
+  - Indices: a mask that is data is searched once, by `prepare_data`. `r = 2:n; x[r]` is a
+    slice. Indices from `eachindex`, `axes` and `1:n` in a scan or plate are checked while JAX
+    traces. `counts[f(x)] += v` computes `f(x)` once.
+  - Rows: windows and groups given by a vector of offsets are as wide as the widest one, and
+    a column of a matrix per cell is as long as its rows. Ragged cells that call `loggamma`,
+    `sin`, `erf` and similar functions run side by side.
+  - Scans: work that every step repeats runs once, before the scan.
+  - Matrices: `Diagonal` scales rows or columns, and longer products are multiplied in the
+    order that Julia chooses.
+  - `prepare_data` translates `A .= x`, `A[:, j] .= x` and writes through views, so statements
+    with them leave the JAX functions.
+- The last digits can differ from older modules: products of three or more matrices follow
+  Julia's order, and `prepare_data` computes `x^3` as `x * x * x`, as Julia does.
 
 ## 0.2.301
 
