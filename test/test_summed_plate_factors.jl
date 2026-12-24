@@ -1021,12 +1021,13 @@ opaque_location(m) = Base.inferencebarrier(2 .* m)
     return total
 end
 
-@kernel grouped_opaque_stage(ys::Vector{Vector{Float64}}, ms::Vector{Vector{Float64}}, s::Float64) = begin
-    locations = plate(ms) do mg
-        opaque_location(mg)
-    end
-    totals = plate(ys, locations) do yg, location
-        rows = plate(yg, location) do y, m
+# A scan's result is no such value, although the lowering does not ask its type.
+@kernel grouped_scanned(ys::Vector{Vector{Float64}}, ms::Vector{Vector{Float64}}, s::Float64) = begin
+    totals = plate(ys, ms) do yg, mg
+        path = scan(mg; init = 0.0) do carry, m
+            carry + m
+        end
+        rows = plate(yg, path) do y, m
             -0.5 * ((y - m) / s)^2 - log(s)
         end
         sum(rows)
@@ -1060,20 +1061,18 @@ end
         @test k(ys, ms, s) ≈ sum(sum(normal.(y, m, s)) for (y, m) in zip(ys, ms))
     end
     # Beside a value of unknown type every loop stays in the compiled program,
-    # and Enzyme differentiates them all: a nested plate keeps its one loop there,
-    # whether the value comes from the cell or from another plate.
+    # and Enzyme differentiates them all: a nested plate keeps its one loop there.
     loops(x) = (Meta.isexpr(x, (:for, :while)) ? 1 : 0) + sum(loops, parts(x); init = 0)
-    plain = sum(sum(normal.(y, 2 .* m, 1.7)) for (y, m) in zip(ys, ms))
-    for spec in (grouped_opaque, grouped_opaque_stage)
-        opaque = @test_logs (:warn, r"not concretely typed") match_mode = :any prepare(spec)
-        @test !holds(opaque.ast)
-        @test opaque(ys, ms, 1.7) ≈ plain
+    opaque = @test_logs (:warn, r"not concretely typed") match_mode = :any prepare(grouped_opaque)
+    @test !holds(opaque.ast) && loops(opaque.ast) == 2
+    @test opaque(ys, ms, 1.7) ≈ sum(sum(normal.(y, 2 .* m, 1.7)) for (y, m) in zip(ys, ms))
+    # A type that is merely not declared, or not asked for, is known when the
+    # kernel is called.
+    for (spec, location) in ((grouped_undeclared, identity), (grouped_scanned, cumsum))
+        known = prepare(spec)
+        @test holds(known.ast) && !again(known.ast)
+        @test known(ys, ms, 1.7) ≈ sum(sum(normal.(y, location(m), 1.7)) for (y, m) in zip(ys, ms))
     end
-    @test loops(prepare(grouped_opaque).ast) == 2
-    # A type that is merely not declared is known when the kernel is called.
-    undeclared = prepare(grouped_undeclared)
-    @test holds(undeclared.ast) && !again(undeclared.ast)
-    @test undeclared(ys, ms, 1.7) ≈ sum(sum(normal.(y, m, 1.7)) for (y, m) in zip(ys, ms))
 end
 
 @testset "the opt-in plate reverse keeps the factored sum" begin

@@ -6213,36 +6213,34 @@ end
 # The ports themselves are declared untyped; a plate nested in the cell reads
 # these to tell a number shared by all of its cells (a branch condition it
 # decides once per call, `_plate_shared_branch`) from a per-cell array.
-# An entry `Any` says that the elements of a known array have no known type
-# (`_cell_unknown_values`); a port whose operand has no declared type has none.
 Base.@nospecializeinfer function _nested_cell_have_types(
         inner::Plan, scalar::Plan, @nospecialize(atomic), @nospecialize(callvalues))
     types = Dict{ValueId,Any}()
     for (position, v) in enumerate(inner.have)
-        operand = valtype(callvalues[position])
-        T = _plate_cell_value_type(operand, position in atomic)
-        T === Any && !(operand <: AbstractArray) ||
-            (types[canon_id(scalar.graph, v.id)] = T)
+        T = _plate_cell_value_type(valtype(callvalues[position]), position in atomic)
+        T === Any || (types[canon_id(scalar.graph, v.id)] = T)
     end
     types
 end
 
-# The values that the plates of a cell plan `p` read, or that these are computed
-# from, whose type Julia cannot know in the compiled program either: the
-# elements of an array of unknown element type, and what a
-# recipe computes when Julia infers no concrete type although it knows those of
-# the inputs, or when one of the inputs is such a value. A type that is merely
-# not declared is known when the kernel is called. `have_types`:
-# `_nested_cell_have_types`.
+# The values computed in a cell plan `p`, for its plates, whose type Julia cannot
+# know in the compiled program either: it infers no concrete type although it
+# knows those of the recipe's inputs, or one of the inputs is such a value. A
+# type that is merely not declared (a port without an entry in `have_types`,
+# `_nested_cell_have_types`) is known when the kernel is called, and that of a
+# scan is not asked for here. What another plate computes for this one is not
+# seen, which costs compile time only.
 function _cell_unknown_values(p::Plan, have_types::Dict{ValueId,Any})
     types = _plate_inferred_input_types(p; have_types, infer_ranks = true)
-    known(id) = Base.isdispatchelem(get(types, id, Any))
-    unknown = Set{ValueId}(id for (id, T) in have_types if T === Any)
+    # Julia compiles each member of a small `Union` for itself.
+    known(@nospecialize(T)) = T isa Union ? known(T.a) && known(T.b) : Base.isdispatchelem(T)
+    unknown = Set{ValueId}()
     for r in p.recipes
         inputs = _operand_ids(p.graph, r.inputs)
-        _all_of(known, inputs) || _any_of(id -> id in unknown, inputs) || continue
+        _any_of(id -> id in unknown, inputs) || !(r.op isa _LoweredOnlyOp) &&
+            _all_of(id -> known(get(types, id, Any)), inputs) || continue
         for id in _operand_ids(p.graph, r.outputs)
-            haskey(types, id) && !known(id) && push!(unknown, id)
+            haskey(types, id) && !known(types[id]) && push!(unknown, id)
         end
     end
     unknown
