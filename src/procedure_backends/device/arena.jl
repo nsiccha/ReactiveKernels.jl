@@ -481,13 +481,41 @@ end
 # In the order of the entries. Without `init`, a sum or product starts at its
 # neutral element, and any other operation at the first entry.
 @inline Base.mapreduce(f, op, a::DeviceArray; init = nothing) = _reduce(f, op, a, init)
-@inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
-@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a::DeviceArray{T}, ::Nothing) where {T} =
-    _fold(f, op, a, _neutral(op, Base.promote_op(f, T)), 1)
-@inline function _reduce(f, op, a::DeviceArray, ::Nothing)
-    length(a) == 0 && fail!(a.arena, EMPTY)
-    _fold(f, op, a, f(a[1]), 2)
+# A view, a reshaped array or `x'` as well. Base's own method takes many entries by a
+# function that calls itself, and throws a text where there are none: no graphics card and
+# no shader can hold that. A processor can, and there Base has faster loops for all but sums
+# and products.
+@inline Base.mapreduce(f, op, a::Wrapped; dims = :, init = nothing) = _reduce_wrapped(f, op, a, dims, init isa Base._InitialValue ? nothing : init)
+@inline _reduce_wrapped(f, op, a, dims, init) = _arena(a) isa SingleArena ? _reduce_in_base(f, op, a, dims, init) : _reduce_in_slot(f, op, a, dims, init)
+@inline _reduce_wrapped(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a, ::Colon, init) = _reduce(f, op, _in_memory(op, a), init)
+@inline _reduce_in_slot(f, op, a, ::Colon, init) = _reduce(f, op, _in_memory(op, a), init)
+@inline _reduce_in_slot(f, op, a, axis::Int, init) = _over(f, op, _within(a), axis, init)
+@inline _reduce_in_slot(f, op, a, axes, init) = _reduce_in_base(f, op, a, axes, init)
+# What Base's `mapreduce` for arrays calls, without keywords, which would allocate here.
+@inline _reduce_in_base(f, op, a, dims, init) = Base._mapreduce_dim(f, op, init, a, dims)
+@inline _reduce_in_base(f, op, a, dims, ::Nothing) = @inline Base.mapreducedim!(f, op, @inline(Base.reducedim_init(f, op, a, dims)), a)
+@inline _reduce_in_base(f, op, a, ::Colon, ::Nothing) =
+    length(a) == 0 ? _reduce(f, op, a, nothing) : Base._mapreduce_dim(f, op, Base._InitialValue(), a, :)
+# Base hands these on by calls that it does not inline, so that the arena goes through memory.
+for (name, op, each) in ((:sum, :(Base.add_sum), :f), (:prod, :(Base.mul_prod), :f), (:maximum, :max, :f), (:minimum, :min, :f),
+        (:extrema, :(Base._extrema_rf), :(Base.ExtremaMap(f))))
+    @eval @inline Base.$name(f, a::Wrapped; dims = :, init = nothing) = mapreduce($each, $op, a; dims, init)
+    @eval @inline Base.$name(a::Wrapped; dims = :, init = nothing) = $name(identity, a; dims, init)
 end
+# The array with the same entries as they stand in memory, where their order is the same or
+# makes no difference.
+@inline _in_memory(op, a) = a
+@inline _in_memory(op, a::Base.ReshapedArray) = parent(a)
+@inline _in_memory(::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod),typeof(max),typeof(min)}, a::_Flipped{<:Real}) = parent(a)
+@inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
+@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a::Union{DeviceArray,Wrapped}, ::Nothing) =
+    _fold(f, op, a, _neutral(op, Base.promote_op(f, eltype(a))), 1)
+@inline function _reduce(f, op, a::Union{DeviceArray,Wrapped}, ::Nothing)
+    length(a) == 0 && fail!(_arena(a), EMPTY)
+    _fold(f, op, a, f(_first(a)), 2)
+end
+@inline _first(a::DeviceArray) = a[1]
+@inline _first(a::Wrapped) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[first(eachindex(a))]
 # The sum of one item's entries in any order, as `sum` of an `Array` takes it.
 @inline function _fold(f, op::Union{typeof(+),typeof(Base.add_sum)}, a::SingleArray, total, from)
     @simd for i in from:length(a)
@@ -498,6 +526,21 @@ end
 @inline function _fold(f, op, a, total, from)
     for i in from:length(a)
         total = op(total, f(_read(a, i)))
+    end
+    total
+end
+# With the index that finds an entry of `a` fastest: one for each axis where it has gaps.
+@inline function _fold(f, op, a::Wrapped, total, from)
+    if op isa Union{typeof(+),typeof(Base.add_sum)} && from == 1 && _arena(a) isa SingleArena
+        @simd for i in eachindex(a)
+            total = op(total, f(@inbounds a[i]))
+        end
+        return total
+    end
+    k = 0
+    for i in eachindex(a)
+        k += 1
+        k < from || (total = op(total, f(@inbounds a[i])))
     end
     total
 end

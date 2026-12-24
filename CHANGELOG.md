@@ -33,6 +33,10 @@ are recorded in the git history only.
   not show what is read later: with a list or a `Ref` of arrays, with a name that only some
   passes give a value, or when a comprehension, another function or a `try` is written in
   the same statement as the loop. So does a density whose gradient is taken.
+- `sum`, `prod`, `maximum`, `minimum`, `extrema` and `mapreduce` of a view, a reshaped array
+  or `x'` compile for a graphics card, also when only a run tells how long the view is. The
+  largest entry of an empty view ends its item and no other one. On a processor such a sum
+  takes less time than before, a seventh of it for a large view with gaps.
 - `launch!` on a processor, without a backend, runs a method about as fast as
   `prepare_nonallocating` does for each item. It was several times slower. A method that
   keeps values from launch to launch (`keep`) runs as before.

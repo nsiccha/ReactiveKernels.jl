@@ -575,12 +575,8 @@ end
         @test storage_needed(p, x, 200) == storage_needed(p, x, 15)
         # Many items, each with a number of passes of its own.
         xs, ns = [x[i] + s for i in 1:3, s in 1:4], [15, 1, 400, 8]
-        check(p, 4, (xs, ns))
-        # KernelAbstractions 0.10 compiles this for the processor as for a graphics card. That
-        # does not take the `sum` of a view of an array that the kernel made, as in `viewed`.
-        on_card = filter(!=(:viewed), want)
-        p, native = method(k, on_card), prepare(k; want = on_card)
-        m = prepare_device(p, 4; storage = storage_needed(p, xs[:, 1], ns[1]))
+        m = check(p, 4, (xs, ns))
+        # KernelAbstractions 0.10 compiles this for the processor as for a graphics card.
         numbers, results = fill(-1, 4), map(e -> destination(e, 4), native(x, 1))
         launch!(KernelAbstractions.CPU(), m, numbers, results, (xs, ns))
         @test all(iszero, numbers) && all(s -> all(((r, e),) -> part(r, s) ≈ e, zip(results, native(xs[:, s], ns[s]))), 1:4)
@@ -591,6 +587,49 @@ end
     # One pass of a time step takes the new vector, a product and what stays.
     stepped = Procedure(:stepped; inputs = [:x => V, :n => Int], outputs = (:y,), body = [Call(:y, KernelCallee(passes; want = :named), (:x, :n))])
     @test Dict(storage_needed(stepped, x, 1000))[Float64] == Dict(storage_needed(stepped, x, 10))[Float64] <= 4length(x)
+end
+
+# Views, reshaped arrays and `x'`, of inputs and of arrays that the kernel made. Only a run
+# tells how long the views are.
+@kernel reducing(x::Vector{Float64}, m::Matrix{Float64}, n::Int) = begin
+    own = x .* 2
+    table = m .+ 1
+    sums::Vector{Float64} = [sum(view(x, 1:n)), sum(view(own, 1:n)), sum(abs2, view(own, 1:n)), sum(view(own, 1:n); init = 2.0),
+        sum(view(table, 1:2, 1:n)), sum(view(own, 1:0)), mapreduce(v -> v / 2, +, view(own, 1:n))]
+    others::Vector{Float64} = [prod(view(own, 1:n)), maximum(view(own, 1:n)), minimum(abs, view(own, 1:n)), prod(view(table, n, :)),
+        maximum(view(table, :, n)), reduce(max, view(own, 1:n); init = 0.3), extrema(view(own, 1:n))[2]]
+    tests::Vector{Bool} = [any(v -> v > 1.5, view(own, 1:n)), all(v -> v > 0.5, view(own, 1:n))]
+    # The order of the entries counts for the last ones.
+    turned::Vector{Float64} = [sum(reshape(own, 2, 2)), maximum(reshape(view(own, 1:4), 2, 2)), sum(table'), minimum(own'), sum(abs2, transpose(table)),
+        mapreduce(identity, (a, b) -> a / 2 + b, table'), mapreduce(identity, (a, b) -> a / 2 + b, reshape(table, 2, 8))]
+    along::Vector{Float64} = [sum(abs2, sum(view(table, 1:2, 1:n); dims = 1)), sum(abs2, sum(view(table, 1:2, 1:n); dims = 2))]
+end
+# Base's `maximum` along an axis allocates on a processor.
+@kernel highest_of(x::Vector{Float64}, n::Int) = begin
+    z::Float64 = sum(abs2, maximum(view(x .* [1.0 2.0], 1:2, :); dims = 2))
+    y::Float64 = maximum(view(x .* 2, 1:n)) + 0 * z
+end
+@testset "reductions of views" begin
+    want = (:sums, :others, :tests, :turned, :along)
+    p = Procedure(:reducing; inputs = [:x => V, :m => Matrix{Float64}, :n => Int], outputs = want,
+        body = [Call(want, KernelCallee(reducing; want), (:x, :m, :n))])
+    xs, ms, ns = [0.2i + 0.3s for i in 1:4, s in 1:4], [cos(i * j + s) for i in 1:4, j in 1:4, s in 1:4], [4, 1, 2, 3]
+    m = check(p, 4, (xs, ms, ns))
+    alone = prepare_nonallocating(p)
+    @test all(s -> all(map(isapprox, values(alone(xs[:, s], ms[:, :, s], ns[s])), values(interpret(p, xs[:, s], ms[:, :, s], ns[s])))), 1:4)
+    @test bytes_of(alone, (xs[:, 1], ms[:, :, 1], 4)) == 0
+    numbers, results = fill(-1, 4), map(e -> destination(e, 4), values(interpret(p, xs[:, 1], ms[:, :, 1], 4)))
+    launch!(KernelAbstractions.CPU(), m, numbers, results, (xs, ms, ns))
+    @test all(iszero, numbers) && all(s -> all(((r, e),) -> part(r, s) ≈ e, zip(results, values(interpret(p, xs[:, s], ms[:, :, s], ns[s])))), 1:4)
+    # The largest of none ends its item, and no other one.
+    p = Procedure(:highest; inputs = [:x => V, :n => Int], outputs = (:y, :z), body = [Call((:y, :z), KernelCallee(highest_of; want = (:y, :z)), (:x, :n))])
+    m = prepare_device(p, 3; storage = storage_needed(p, xs[:, 1], 4))
+    for launch in (launch!, (a...) -> launch!(KernelAbstractions.CPU(), a...))
+        numbers, y, z = fill(-1, 3), zeros(3), zeros(3)
+        launch(m, numbers, (y, z), (xs[:, 1:3], [4, 0, 2]))
+        @test map(!iszero, numbers) == [false, true, false] && y[[1, 3]] ≈ [2xs[4, 1], 2xs[2, 3]]
+        @test z[[1, 3]] ≈ [4sum(abs2, xs[1:2, s]) for s in (1, 3)]
+    end
 end
 
 @kernel running(x::Vector{Float64}, counts::Vector{Int}, m::Matrix{Float64}) = begin
