@@ -7377,6 +7377,10 @@ function _jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal)
     _jax_has_fact(ctx, :single_row, v.code) && _jax_record_fact!(ctx, :single_row, name)
     source = _jax_selected_source(ctx, v.code)
     source === nothing || _jax_record_selected_source!(ctx, name, source)
+    if _jax_is_diagonal(v)
+        vector = _jax_recorded_diagonal(ctx, v.code)
+        vector === nothing || _jax_record_diagonal!(ctx, name, vector)
+    end
     _jax_shadow_alias!(ctx, name, v)
     nothing
 end
@@ -8221,10 +8225,12 @@ end
 
 # Julia's `*` on arrays is the matrix product.
 function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
-    length(args) == 2 || return _jax_call(ctx, *, [_jax_call(ctx, *, args[1:2]); args[3:end]])
+    length(args) == 2 || return _jax_long_product(ctx, args)
     a, b = args
     if _jax_is_array(a.T) && _jax_is_array(b.T)
         hasmethod(*, Tuple{a.T,b.T}) || return _jax_traceable_or_lowered(ctx, *, args)
+        scaled = _jax_diagonal_product(ctx, a, b)
+        scaled === nothing || return scaled
         if _jax_adjoint_vector(a.T) && ndims(b.T) == 1
             if _jax_is_bool(a) != _jax_is_bool(b) && all(v -> _jax_eltype(v.T) <: Real, args)
                 return _jax_function_call(ctx, LinearAlgebra.dot,
@@ -10694,9 +10700,7 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
     # `Diagonal(v)` of a vector: the dense diagonal matrix (padded alike).
     if T === LinearAlgebra.Diagonal && length(args) == 1 && args[1].T isa Type &&
        args[1].T <: AbstractVector{<:Number}
-        v = only(args)
-        return _PyVal("jnp.diag(" * v.code * ")", LinearAlgebra.Diagonal{eltype(v.T),v.T}, false,
-                      v.extent, "", isempty(v.extent) ? 0 : 3)
+        return _jax_diagonal_matrix(ctx, only(args))
     end
     if T <: Array && !isempty(args) && args[1].T isa _JaxCallable{<:LinearAlgebra.UniformScaling}
         J = first(args).T.f

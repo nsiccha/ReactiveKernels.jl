@@ -234,6 +234,36 @@ function rk_jax_evaluate_cases(cases)
     length(lines) == length(paths) || error("the driver gave ", length(lines), " results for ", length(paths), " modules")
     [_rk_jax_unarray(Base.eval(Module(), Meta.parse(line))) for line in lines]
 end
+# Compare each case `(; name, kernel, args, have, data, want, grad)` with Julia, all
+# modules in one Python process. `data` go through `prepare_data`; `grad` compares the
+# gradient over the first argument with Julia's differences, or is that gradient
+# where they do not exist. Where Julia throws, the module must raise.
+function rk_jax_test_cases(cases)
+    rk_jax_available() || return @test_skip "JAX is needed (RK_JAX_PYTHON)"
+    source(c) = isempty(c.data) ? jax_source(c.kernel; c.have, c.want) : jax_source(c.kernel; c.have, c.want, c.data)
+    close_to(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-10, atol = 1e-12)
+    differences(f, u::Number) = first(rk_fd_gradient(v -> f(v[1]), [u]))
+    differences(f, u) = rk_fd_gradient(f, u)
+    got = rk_jax_evaluate_cases([(; src = source(c), c.args, grad = c.grad !== false, prepare = !isempty(c.data))
+                                 for c in cases])
+    @testset "$(c.name)" for (c, g) in zip(cases, got)
+        native(u) = prepare(c.kernel; want = c.want)(u, c.args[2:end]...)
+        expected = try
+            native(c.args[1])
+        catch e
+            e
+        end
+        if expected isa Exception
+            @test haskey(g, :error)
+        else
+            @test haskey(g, :value) && close_to(g.value, expected)
+            c.grad === false && continue
+            @test haskey(g, :grad) && (c.grad === true ?
+                isapprox(g.grad, differences(native, c.args[1]); rtol = 1e-5, atol = 1e-6) :
+                isapprox(g.grad, c.grad; rtol = 1e-12))
+        end
+    end
+end
 const _RK_JAX_FLOAT32_DRIVER = _RK_JAX_FORCED_LAYOUT * raw"""
 import importlib.util, math, sys
 import numpy as np

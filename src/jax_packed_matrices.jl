@@ -262,7 +262,7 @@ end
 # Matrix-specific library operations cannot read the flat array directly.
 function _jax_packed_call(ctx, f, args, kw)
     if f === (*) && isempty(kw) && length(args) > 2
-        return _jax_call(ctx, *, [_jax_call(ctx, *, args[1:2]); args[3:end]])
+        return _jax_long_product(ctx, args)
     end
     if f === (*) && isempty(kw) && length(args) == 2 &&
        all(a -> a.T isa Type && a.T <: AbstractArray{<:Number}, args)
