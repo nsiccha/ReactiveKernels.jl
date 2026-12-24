@@ -8,9 +8,9 @@ include("cpp_test_helpers.jl")
 @kernel energy_model(s::Float64, x::Vector{Float64}) = begin
     energy = 0.5 * s * sum(abs2, x)
 end
+@traceable root(x) = x < 0 ? throw(DomainError(x, "negative")) : sqrt(x)
 @kernel checked_root(x::Float64) = begin
-    x < 0 && throw(DomainError(x, "negative"))
-    y = sqrt(x)
+    y = root(x)
 end
 
 const NO_TOOLS = (; clang = nothing, opt = nothing, plugin = nothing)
@@ -49,8 +49,9 @@ failure(f) = try f(); nothing catch e; e end
         @test ccall(Libdl.dlsym(both, :twice), Float64, (Float64,), 1.5) == 3.0
         # The exceptions runtime needs `exceptions = true`.
         throwing = cpp_source(checked_root; want = :y, name = :checked_root, runtime = :exceptions)
-        root = Libdl.dlopen(cpp_library(throwing; exceptions = true))
-        @test ccall(Libdl.dlsym(root, :checked_root), Float64, (Float64,), 4.0) == 2.0
+        @test_throws CppBuildError cpp_library(throwing)
+        library = Libdl.dlopen(cpp_library(throwing; exceptions = true))
+        @test ccall(Libdl.dlsym(library, :checked_root), Float64, (Float64,), 4.0) == 2.0
         # A failed build shows the command and what the compiler printed.
         mktempdir() do parent
             dir = joinpath(parent, "new")

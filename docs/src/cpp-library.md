@@ -10,7 +10,7 @@ using ReactiveKernels, Libdl
 @kernel scaled_energy(s::Float64, x::Vector{Float64}) = begin
     energy = 0.5 * s * sum(abs2, x)
 end
-source = cpp_source(scaled_energy; want = :energy, runtime = :portable)
+source = cpp_source(scaled_energy; want = :energy, name = :scaled_energy, runtime = :portable)
 library = Libdl.dlopen(cpp_library(source))
 x, energy = [1.0, 2.0], Ref(0.0)
 status = ccall(Libdl.dlsym(library, :scaled_energy), Cint,

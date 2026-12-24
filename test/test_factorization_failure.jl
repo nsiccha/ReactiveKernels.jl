@@ -148,7 +148,7 @@ end
     fork = first(jax_requirements(source))
     @test startswith(fork, "jax @ git+https://") && occursin("pip install '$fork'", text)
     @test jax_requirements(source) == [fork, "numpy", "scipy"]
-    @test jax_requirements(jax_source(plain_square; have = (:x,), want = :total)) == ["jax", "numpy", "scipy"]
+    @test jax_requirements(jax_source(plain_square; have = (:x,), want = :total)) == ["jax"]
     @test ReactiveKernels._jax_text_requirements(ReactiveKernels._JAX_ODE_SOLVE) == ["jax", "diffrax", "equinox"]
     pivots = [jax_source(k; have = (:x,), functions = (density = :total, value = :total),
                          rejecting = (:density,)) for k in (thrown_pivot, checked_pivot_density)]
