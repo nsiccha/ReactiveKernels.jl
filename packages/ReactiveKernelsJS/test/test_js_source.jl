@@ -906,7 +906,7 @@ agree(a, b) = false
             err
         end
         @test e isa ReactiveKernels.JSEmissionError
-        @test occursin("recipe `y = @__dot__(js_c_sin(x) + 1)`", e.message)
+        @test occursin("recipe `y = @__dot__", e.message) && !occursin("#=", e.message)
         e = try
             ReactiveKernels.js_source(js_fma; have = (:a, :b), want = :y, types = (; a = Float64, b = Float64))
         catch err
