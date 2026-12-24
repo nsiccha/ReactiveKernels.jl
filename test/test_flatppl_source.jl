@@ -3597,10 +3597,18 @@ end
 @kernel typed_cells(x::Vector{Float64}) = y = plate(x) do v
     if v > 0
         z::Float64 = 2v
-        z = z + 1.0
         -z - exp(-z)
     else
         -Inf
+    end
+end
+@kernel typed_again(x::Float64) = y = begin
+    if x > 0
+        z::Float64 = 2x
+        z = z + 1.0
+        z * x
+    else
+        0.0
     end
 end
 @kernel typed_vector(x::Vector{Float64}, s::Float64) = y = begin
@@ -3619,12 +3627,6 @@ end
         0.0
     end
 end
-@traceable function typed_early(x)
-    x > 0 || return zero(x)
-    z::Float64 = log(x)
-    return z * z
-end
-@kernel typed_helper(x::Float64) = y = typed_early(x)
 # Julia converts the integer to a real, in the other arm too.
 @kernel typed_count(x::Float64, n::Int) = y = begin
     if x > 0
@@ -3634,15 +3636,22 @@ end
         0.0
     end
 end
-@traceable function typed_either(x, n)
+@kernel typed_counts(n::Vector{Int}, s::Float64) = y = begin
+    if s > 0
+        z::Vector{Float64} = n
+        sum(z .* s)
+    else
+        0.0
+    end
+end
+@kernel typed_other(x::Float64, n::Int) = y = begin
     if x > 0
         z::Float64 = 2x
     else
         z = n
     end
-    return z isa Float64 ? z / 2 : -1.0
+    z isa Float64 ? z / 2 : -1.0
 end
-@kernel typed_other(x::Float64, n::Int) = y = typed_either(x, n)
 @kernel typed_narrow(x::Float64) = y = begin
     if x > 0
         z::Float32 = 2x
@@ -3655,7 +3664,7 @@ end
 @testset "A local can have a declared type" begin
     @test emit(typed_arm, (; x=1.5)).text == emit(untyped_arm, (; x=1.5)).text
     xs = [1.5, 0.25, -2.0]
-    for k in (typed_arm, typed_pair, typed_helper)
+    for k in (typed_arm, typed_again, typed_pair)
         src = emit(k, (; x=1.5))
         for x in xs
             @test evaluate(src, (; x)) ≈ native(k, (; x))
@@ -3671,6 +3680,10 @@ end
     src = emit(typed_vector, (x=xs, s=0.5))
     for s in (0.5, -1.0)
         @test evaluate(src, (; x=xs, s)) ≈ native(typed_vector, (; x=xs, s))
+    end
+    src = emit(typed_counts, (n=[2, 0, 5], s=0.5))
+    for s in (0.5, -1.0)
+        @test evaluate(src, (; n=[2, 0, 5], s)) ≈ native(typed_counts, (; n=[2, 0, 5], s))
     end
     # FlatPPL has no conversion that would change the value.
     @test_throws "local conversion of" emit(typed_narrow, (; x=1.5))

@@ -25,7 +25,7 @@ are recorded in the git history only.
 ## 0.2.308
 
 - **Added:** `flatppl_source` translates a local with a declared type, such as
-  `z::Float64 = 2x`, in an `if` arm, a `let` or a helper. The type holds for every
+  `z::Float64 = 2x`, in an `if` arm or a `let` of a kernel. The type holds for every
   assignment to that name, as in Julia. An integer becomes the same real number. A
   conversion that would change the value is refused, as before. The `logpdf` of the
   Gumbel law is written this way and now translates.

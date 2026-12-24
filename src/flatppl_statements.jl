@@ -8,7 +8,7 @@
 # `statement(ex, env)` runs an `if` whose value nothing reads.
 # With `arm`, `body` is a block, whose assignments go to the surrounding
 # scope. The caller settles what they mean after the arm.
-function scoped!(read, bindings, body, outer; bind=identity, statement=nothing, arm=false)
+function scoped!(read, bindings, body, outer; type, bind=identity, statement=nothing, arm=false)
     env = copy(outer)
     arm || (body = typed_locals(body))
     value(ex) = scope_value(read, ex, env)
@@ -29,7 +29,7 @@ function scoped!(read, bindings, body, outer; bind=identity, statement=nothing, 
     for line in lines
         declared_name(line) === nothing || (env[declared_name(line)] = nothing)
     end
-    run!(read, lines, env; bind, statement)
+    run!(read, lines, env; type, bind, statement)
 end
 
 # The name that a line such as `local x` or `local x::Float64` declares.
@@ -94,32 +94,33 @@ function type_assignments(ex, types, parent=nothing)
     Expr(ex.head, args...)
 end
 
-function assign!(read, env, target, value; bind=identity)
+# `type` reads the type that an expression spells, or returns `nothing`.
+function assign!(env, target, value; type, bind=identity)
     target isa Symbol && return env[target] = bind(value)
-    is_typed_name(target) && return assign_typed!(read, env, target.args..., value; bind)
+    is_typed_name(target) && return assign_typed!(env, target.args..., value; type, bind)
     Meta.isexpr(target, :tuple) && all(x -> x isa Symbol || is_typed_name(x), target.args) ||
         unsupported("assignment to $target")
     value isa Tuple && length(value) >= length(target.args) ||
         unsupported("destructuring of a value that is not a tuple")
-    foreach((x, v) -> assign!(read, env, x, v; bind), target.args, value)
+    foreach((x, v) -> assign!(env, x, v; type, bind), target.args, value)
     value
 end
-# Julia converts to the declared type. FlatPPL can only turn an integer into
-# the real number that it is, so any other value must have the type already.
-function assign_typed!(read, env, name, T, value; bind)
-    T isa Type || (T = read(T, env))
-    T isa Type || unsupported("the declared type of $name")
-    if T === Float64 && branch_scalar(value) && value.element === Int
-        env[name] = bind(to_real(value))
-        # The assignment itself still has the value on its right.
-        return value
-    end
-    contract_type(value) <: T || unsupported("local conversion of $name in let")
-    env[name] = bind(value)
+# Julia converts to the declared type. FlatPPL can only turn integers into the
+# real numbers that they are, so any other value must have the type already.
+function assign_typed!(env, name, declared, value; type, bind)
+    T = type(declared, env)
+    T === nothing && unsupported("the declared type $declared of $name")
+    S = contract_type(value)
+    S <: T && return env[name] = bind(value)
+    value isa Term && value.element === Int && keeps_value(S, T) ||
+        unsupported("local conversion of $name in let")
+    env[name] = bind(to_real(value))
+    # The assignment itself still has the value on its right.
+    value
 end
 
 # Run the lines in order in `env` and return the value of the last one.
-function run!(read, lines, env; bind=identity, statement=nothing)
+function run!(read, lines, env; type, bind=identity, statement=nothing)
     result = nothing
     for (k, line) in enumerate(lines)
         if Meta.isexpr(line, :local)
@@ -127,7 +128,7 @@ function run!(read, lines, env; bind=identity, statement=nothing)
             result = nothing
         elseif Meta.isexpr(line, :(=), 2)
             target, rhs = line.args
-            result = assign!(read, env, target, scope_value(read, rhs, env); bind)
+            result = assign!(env, target, scope_value(read, rhs, env); type, bind)
         elseif Meta.isexpr(line, :call) && first(line.args) === GlobalRef(RK, :_input_check)
             check = line.args[2]
             check isa QuoteNode && RK._authored_check(check.value) ||
@@ -195,7 +196,7 @@ function run_arm!(ctx, body, env, mod, captures, active)
     foreach(name -> get!(env, name, nothing), RK._kernel_scope_assignments!(Set{Symbol}(), body))
     # The arm need not end in a value.
     run!((x, env) -> branch!(ctx, x, env, mod, captures, active), [lines; true], env;
-         bind=x -> bind!(ctx, x), statement=(x, env) -> run_branch!(ctx, x, env, mod, captures, active))
+         type=(T, env) -> julia_type(T, env, mod, captures), bind=x -> bind!(ctx, x), statement=(x, env) -> run_branch!(ctx, x, env, mod, captures, active))
     return
 end
 
