@@ -55,8 +55,9 @@ are recorded in the git history only.
     `X * beta`, if they have one number of columns. Every call looked up all their entries.
   - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
     vmapped chains) run one by one instead of in Diffrax's joint loop. For 64 solves with 4 states
-    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. The last digits can change, and
-    compiling takes longer. So systems with more than 300 numbers, states times (1 + states +
+    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. With 5 cells and 64 chains, 2
+    states, the gradient took 30 ms and takes 13. The last digits can change, and compiling takes
+    longer. So systems with more than 300 numbers, states times (1 + states +
     inputs), stay in Diffrax, and `RK_JAX_ODE_KERNEL=off` keeps all of them there.
 
 ## 0.2.307
