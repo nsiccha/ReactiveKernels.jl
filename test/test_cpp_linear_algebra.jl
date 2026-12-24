@@ -342,10 +342,7 @@ const SIZES = (0, 1, 3, 8, 24)
     end
 
     @testset "static Enzyme reverse" begin
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if isempty(plugin) || clang === nothing || opt === nothing
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
             function reverse(spec, active, constants)
@@ -386,19 +383,9 @@ const SIZES = (0, 1, 3, 8, 24)
             }
             """
             mktempdir() do gdir
-                # The reverse library of `sources` and `extra`, or `nothing`
-                # when the Enzyme pass fails.
-                function build(tag, sources, extra)
-                    unit, primal, reverse_bc, log = (joinpath(gdir, tag * suffix) for suffix in
-                        (".cpp", ".ll", ".bc", ".log"))
-                    write(unit, join(sources, "\n") * "\n" * driver * extra)
-                    run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -isystem $EIGEN_INCLUDE -S -emit-llvm $unit -o $primal`)
-                    success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse_bc`;
-                                     stdout = log, stderr = log)) || return nothing
-                    library = joinpath(gdir, tag * "." * Libdl.dlext)
-                    run(`$clang -O2 -shared -fPIC $reverse_bc -o $library`)
-                    Libdl.dlopen(library)
-                end
+                # The reverse library of `sources` and `extra`.
+                build(tag, sources, extra) = Libdl.dlopen(cpp_library(join(sources, "\n") * "\n" * driver * extra;
+                    dir = gdir, name = tag, flags = ["-isystem", EIGEN_INCLUDE]))
                 # A gradient entry (docs/src/cpp-gradient.md) differentiates
                 # the vector port `b`, with the matrix constant.
                 g = build("solves", [cpp_source(la_solve_loss; want = :result, name = :la_solve_loss, runtime = :portable),
@@ -406,31 +393,28 @@ const SIZES = (0, 1, 3, 8, 24)
                                      cpp_source(la_solve_loss; want = :result, name = :la_solve_grad, runtime = :portable,
                                                 gradient = :b)],
                           products)
-                @test g !== nothing
-                if g !== nothing
-                    for n in (1, 3, 8)
-                        A, b, w = square(n), vector(n), collect(range(0.3; step = 0.21, length = n))
-                        dA, db = zero(A), zero(b)
-                        ccall(Libdl.dlsym(g, :la_solve_loss_reverse), Cvoid,
-                              (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}),
-                              A, dA, n, b, db, w)
-                        expected_A, expected_b = reverse(la_solve_loss, (A, b), (w,))
-                        @test close(dA, expected_A) && close(db, expected_b)
-                        value, db = Ref(NaN), zero(b)
-                        inputs = Ref((port(A), port(b), port(w)))
-                        s = GC.@preserve A b w ccall(Libdl.dlsym(g, :la_solve_grad_gradient), Cint,
-                                                     (Ptr{Cvoid}, Ptr{Float64}, Ptr{Float64}), inputs, value, db)
-                        @test s == 0 && value[] ≈ native(la_solve_loss, :result, A, b, w) && close(db, expected_b)
-                    end
-                    for (m, k, p) in ((2, 3, 2), (5, 4, 3), (1, 1, 1))
-                        M, N, w, u = block(m, k), block(k, p), vector(p), collect(1.0:k)
-                        dM, dN = zero(M), zero(N)
-                        ccall(Libdl.dlsym(g, :la_product_loss_reverse), Cvoid,
-                              (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
-                               Ptr{Float64}, Ptr{Float64}), M, dM, N, dN, m, k, p, w, u)
-                        expected_M, expected_N = reverse(la_product_loss, (M, N), (w, u))
-                        @test close(dM, expected_M) && close(dN, expected_N)
-                    end
+                for n in (1, 3, 8)
+                    A, b, w = square(n), vector(n), collect(range(0.3; step = 0.21, length = n))
+                    dA, db = zero(A), zero(b)
+                    ccall(Libdl.dlsym(g, :la_solve_loss_reverse), Cvoid,
+                          (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}),
+                          A, dA, n, b, db, w)
+                    expected_A, expected_b = reverse(la_solve_loss, (A, b), (w,))
+                    @test close(dA, expected_A) && close(db, expected_b)
+                    value, db = Ref(NaN), zero(b)
+                    inputs = Ref((port(A), port(b), port(w)))
+                    s = GC.@preserve A b w ccall(Libdl.dlsym(g, :la_solve_grad_gradient), Cint,
+                                                 (Ptr{Cvoid}, Ptr{Float64}, Ptr{Float64}), inputs, value, db)
+                    @test s == 0 && value[] ≈ native(la_solve_loss, :result, A, b, w) && close(db, expected_b)
+                end
+                for (m, k, p) in ((2, 3, 2), (5, 4, 3), (1, 1, 1))
+                    M, N, w, u = block(m, k), block(k, p), vector(p), collect(1.0:k)
+                    dM, dN = zero(M), zero(N)
+                    ccall(Libdl.dlsym(g, :la_product_loss_reverse), Cvoid,
+                          (Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}, Int64, Int64, Int64,
+                           Ptr{Float64}, Ptr{Float64}), M, dM, N, dN, m, k, p, w, u)
+                    expected_M, expected_N = reverse(la_product_loss, (M, N), (w, u))
+                    @test close(dM, expected_M) && close(dN, expected_N)
                 end
                 # Eigen's Cholesky factorization needs libEnzyme `a3d684b9` or
                 # later: earlier builds stop the Enzyme pass in
@@ -445,23 +429,20 @@ const SIZES = (0, 1, 3, 8, 24)
                                        cpp_source(la_cholesky_loss; want = :result, name = :la_cholesky_grad,
                                                   runtime = :portable, gradient = :b)],
                           "RK_SOLVE_DRIVER(la_cholesky_loss)\n")
-                @test c !== nothing
-                if c !== nothing
-                    for n in (1, 3, 8, 40)
-                        A = tril(symmetric(n)) + triu(fill(NaN, n, n), 1)
-                        b, w = vector(n), collect(range(0.3; step = 0.21, length = n))
-                        dA, db = zero(A), zero(b)
-                        ccall(Libdl.dlsym(c, :la_cholesky_loss_reverse), Cvoid,
-                              (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}),
-                              A, dA, n, b, db, w)
-                        expected_A, expected_b = reverse(la_cholesky_loss, (A, b), (w,))
-                        @test close(dA, expected_A) && close(db, expected_b)
-                        value, db = Ref(NaN), zero(b)
-                        inputs = Ref((port(A), port(b), port(w)))
-                        s = GC.@preserve A b w ccall(Libdl.dlsym(c, :la_cholesky_grad_gradient), Cint,
-                                                     (Ptr{Cvoid}, Ptr{Float64}, Ptr{Float64}), inputs, value, db)
-                        @test s == 0 && value[] ≈ native(la_cholesky_loss, :result, A, b, w) && close(db, expected_b)
-                    end
+                for n in (1, 3, 8, 40)
+                    A = tril(symmetric(n)) + triu(fill(NaN, n, n), 1)
+                    b, w = vector(n), collect(range(0.3; step = 0.21, length = n))
+                    dA, db = zero(A), zero(b)
+                    ccall(Libdl.dlsym(c, :la_cholesky_loss_reverse), Cvoid,
+                          (Ptr{Float64}, Ptr{Float64}, Int64, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}),
+                          A, dA, n, b, db, w)
+                    expected_A, expected_b = reverse(la_cholesky_loss, (A, b), (w,))
+                    @test close(dA, expected_A) && close(db, expected_b)
+                    value, db = Ref(NaN), zero(b)
+                    inputs = Ref((port(A), port(b), port(w)))
+                    s = GC.@preserve A b w ccall(Libdl.dlsym(c, :la_cholesky_grad_gradient), Cint,
+                                                 (Ptr{Cvoid}, Ptr{Float64}, Ptr{Float64}), inputs, value, db)
+                    @test s == 0 && value[] ≈ native(la_cholesky_loss, :result, A, b, w) && close(db, expected_b)
                 end
             end
         end

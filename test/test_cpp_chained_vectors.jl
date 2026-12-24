@@ -709,9 +709,7 @@ end
 const STEP_LOSSES = (; steps_simplex_loss, steps_plain_loss)
 
 @testset "Static Enzyme through C++ chains of vector operations" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang, opt = Sys.which("clang++-21"), Sys.which("opt-21")
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         sources = [cpp_source(spec; want=:result, name, runtime=:portable, gradient=:u) for (name, spec) in pairs(LOSSES)]
@@ -724,14 +722,7 @@ const STEP_LOSSES = (; steps_simplex_loss, steps_plain_loss)
         @test occursin.(Ref(BLOCK_LIMIT), stepped) == [true, false]
         append!(sources, stepped)
         mktempdir() do dir
-            file, ll, ell, bc, library = (joinpath(dir, "chained" * ext) for ext in
-                (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-            write(file, join(sources, "\n"))
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            run(`$clang -O2 -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(join(sources, "\n"); dir))
             try
                 for (name, spec) in pairs(merge(LOSSES, STEP_LOSSES)), n in (0, 1, 2, 5, 20, 127, 128, 129, 130, 300)
                     native = prepare(spec; want=:result)

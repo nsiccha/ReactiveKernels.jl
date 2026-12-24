@@ -13,6 +13,7 @@ module CppBranchLocalTests
 # after a conditional or loop through which some path may have made it so.
 
 using ReactiveKernels, Test, Libdl, Enzyme
+include("cpp_test_helpers.jl")
 
 @kernel both_arms(x::Float64, flag::Bool) = begin
     result = begin
@@ -637,10 +638,7 @@ end
                      for (name, spec, rests) in cases)
     @test reference[:both_arms] == [2.0, 2.0]
     @test reference[:loop_arms] == [3.0, 3.0]
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         for runtime in (:portable, :exceptions)
@@ -668,13 +666,7 @@ end
             end
             push!(sources, "int main() {\n" * join(calls, "\n") * "\n}")
             mktempdir() do directory
-                source, primal, differentiated, executable =
-                    [joinpath(directory, name) for name in ("arms.cpp", "primal.ll", "reverse.ll", "reverse")]
-                write(source, join(sources, "\n"))
-                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
-                run(`$clang -std=c++17 -O2 $flags -S -emit-llvm $source -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $differentiated`)
-                run(`$clang -O2 $differentiated -o $executable`)
+                executable = cpp_program(join(sources, "\n"); dir = directory, exceptions = runtime === :exceptions)
                 rows = [parse.(Float64, split(line)) for line in readlines(`$executable`)]
                 expected = [[prepare(spec; want=:result)(point, (rest isa Tuple ? rest : (rest,))...),
                              reference[name][j]]
@@ -701,10 +693,7 @@ end
     @test reference[(:reassigned_loss, true)] == 2 .* x
     @test reference[(:reassigned_loss, false)] == zero(x)
     @test reference[(:loop_reassigned_loss, 0)] == 8 .* x
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         for runtime in (:portable, :exceptions)
@@ -723,14 +712,7 @@ end
                     }""")
             end
             mktempdir() do directory
-                source, primal, differentiated, library = [joinpath(directory, name) for name in
-                    ("reassigned.cpp", "primal.ll", "reverse.bc", "reverse." * Libdl.dlext)]
-                write(source, join(sources, "\n"))
-                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
-                run(`$clang -std=c++17 -O2 $flags -fPIC -S -emit-llvm $source -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $differentiated`)
-                run(`$clang -O2 -shared -fPIC $differentiated -o $library`)
-                handle = Libdl.dlopen(library)
+                handle = Libdl.dlopen(cpp_library(join(sources, "\n"); dir = directory, exceptions = runtime === :exceptions))
                 try
                     for (name, spec, constants) in cases, c in constants
                         f = Libdl.dlsym(handle, Symbol(name, :_primal))

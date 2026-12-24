@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.300
+
+- **Added:** `cpp_library(source)` compiles the text of `cpp_source` into a shared
+  library and returns its path. A source with a gradient goes through Enzyme's pass,
+  with the passes and optimization the documentation asks for. `cpp_library_tools()`
+  finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
+  the programs' output. See
+  [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
+- The test suite builds its C++ gradients with it. 57 test files had spelled out the
+  compiler calls, in variants that left out a pass or the last optimization.
+
 ## 0.2.299
 
 - **Added:** `rk_cholesky_lower(A, failure)` throws the exception `failure` where

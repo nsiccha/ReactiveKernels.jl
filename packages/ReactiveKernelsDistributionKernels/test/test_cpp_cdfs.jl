@@ -229,25 +229,16 @@ function log_gradient(fn, x, a, b)
 end
 
 @testset "Normal log density and log CDF partials through static Enzyme" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         wants = (:normal_logcdf, :normal_logccdf)
         mktempdir() do dir
-            source = joinpath(dir, "partials.cpp")
-            primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
             cdfs = join(cpp_source(logcdfs; want, name = Symbol(:log_, want), gradient = (:x, :a, :b),
                                    runtime = :portable) for want in wants)
             density = cpp_source(normal.logpdf; have = LOG_SCALE_INPUTS, want = :logpdf, name = :normal_lp,
                                  gradient = LOG_SCALE_INPUTS, runtime = :portable)
-            write(source, cdfs, density)
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $source -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(cdfs * density; dir))
             try
                 lp = Libdl.dlsym(handle, :normal_lp_gradient)
                 @testset "log density at ($x, $a, $t)" for (x, a, t) in LOG_SCALE_POINTS

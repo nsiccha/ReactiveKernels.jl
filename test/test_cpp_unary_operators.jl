@@ -171,10 +171,7 @@ end
     end
     g = prepare(floating_product)
     @test Enzyme.autodiff(Enzyme.Reverse, g, Enzyme.Active, Enzyme.Active(1.5))[1][1] == 1.0
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         source = cpp_source(unary_density; want = :lp, name = :unary_density_ad,
@@ -183,14 +180,7 @@ end
                             gradient = :x) * "\n" *
                  cpp_source(sign_float64; name = :sign_ad, runtime = :portable, gradient = :x)
         mktempdir() do dir
-            file, ll, ell, bc, library = (joinpath(dir, "unary" * ext)
-                for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source; dir))
             try
                 entry = Libdl.dlsym(handle, :unary_density_ad_gradient)
                 for (u, expected) in zip(VECTORS, gradients)

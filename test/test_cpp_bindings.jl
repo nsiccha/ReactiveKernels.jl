@@ -570,10 +570,8 @@ end
     # `export.py`'s artifacts name none of the directories it is given: an export
     # elsewhere, with its input and --isystem directory elsewhere too, writes the
     # same bytes, and verifies against the first one's vendored provenance.
-    let plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", ""), cbe = get(ENV, "RK_CPP_CBE", ""),
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21")),
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if isempty(plugin) || isempty(cbe) || python === nothing || clang === nothing || opt === nothing
+    let (; clang, opt, plugin) = cpp_library_tools(), cbe = get(ENV, "RK_CPP_CBE", "")
+        if any(isnothing, (clang, opt, plugin)) || isempty(cbe) || python === nothing
             @test_skip "the export relocation check needs RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, python3 and LLVM 21"
         else
             mktempdir() do dir
@@ -757,12 +755,10 @@ end
             end
         end
 
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+        (; clang, opt, plugin) = cpp_library_tools()
         cbe = get(ENV, "RK_CPP_CBE", "")
         python = Sys.which("python3")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if isempty(plugin) || isempty(cbe) || python === nothing || clang === nothing || opt === nothing
+        if any(isnothing, (clang, opt, plugin)) || isempty(cbe) || python === nothing
             @test_skip "R gradient bindings need RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, python3 and LLVM 21"
         else
             mktempdir() do dir

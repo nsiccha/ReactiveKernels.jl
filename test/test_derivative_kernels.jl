@@ -12,6 +12,7 @@ using ReactiveKernels, DifferentiationInterface, Enzyme, LinearAlgebra, Test
 using ReactiveKernels.Procedures: Procedure, Call, Repeat, External, Mapped, interpret, output_types
 using ReactiveKernels.ProceduresJAX: jax_function, jax_prelude
 include("jax_python.jl")
+include("cpp_test_helpers.jl")
 
 # The energy of a spring of stiffness `s` between the points `a` and `b`.
 @kernel spring(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
@@ -529,24 +530,14 @@ int main() {
 }
 """
 @testset "C++: compiled values" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
-            file(name) = joinpath(dir, name)
-            write(file("springs.cpp"),
-                string(cpp_source(spring_pair; want = (:energy, :da, :db, :ds), name = :spring_pair, runtime = :portable)),
-                string(cpp_source(RELAXED_KERNEL; want = :result, name = :relaxed, runtime = :portable)), CPP_DRIVER)
-            run(`$clang -std=c++17 -O2 -fno-exceptions -S -emit-llvm $(file("springs.cpp")) -o $(file("p.ll"))`)
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(file("p.ll")) -o $(file("e.ll"))`;
-                stderr = file("enzyme.log")))
-            ok || error("static Enzyme failed:\n" * read(file("enzyme.log"), String))
-            run(`$opt -passes=default\<O2\> $(file("e.ll")) -o $(file("o.bc"))`)
-            run(`$clang $(file("o.bc")) -o $(file("springs"))`)
-            @test readlines(`$(file("springs"))`) ==
+            source = cpp_source(spring_pair; want = (:energy, :da, :db, :ds), name = :spring_pair, runtime = :portable) *
+                cpp_source(RELAXED_KERNEL; want = :result, name = :relaxed, runtime = :portable) * CPP_DRIVER
+            springs = cpp_program(source; dir, gradient = true)
+            @test readlines(`$springs`) ==
                   ["13 -4 -6 4 6 6.5", "0 0 0 0 0 0", "1.875 3.3125 2.125 3.6875 0.203125"]
         end
     end

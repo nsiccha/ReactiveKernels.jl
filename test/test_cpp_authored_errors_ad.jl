@@ -11,10 +11,7 @@ using Enzyme
     @test reference ≈ [1.0 1.0 1.0; 3.0 3.0 3.0; 3.0 3.0 3.0;
                        fill(0.5 / sqrt(1.5), 1, 3); fill(1 / 1.5, 1, 3); 3.0 3.0 3.0]
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         for runtime in (:portable, :exceptions)
@@ -37,13 +34,7 @@ using Enzyme
             end
             push!(sources, "} }")
             mktempdir() do directory
-                source, primal, differentiated, executable =
-                    [joinpath(directory, name) for name in ("guards.cpp", "primal.ll", "reverse.ll", "reverse")]
-                write(source, join(sources, "\n"))
-                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
-                run(`$clang -std=c++17 -O2 $flags -S -emit-llvm $source -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $differentiated`)
-                run(`$clang -O2 $differentiated -o $executable`)
+                executable = cpp_program(join(sources, "\n"); dir = directory, exceptions = runtime === :exceptions)
                 rows = [parse.(Float64, split(line)) for line in readlines(`$executable`)]
                 @test length(rows) == length(specs) * length(counts)
                 for (j, count) in enumerate(counts), (i, native) in enumerate(natives)

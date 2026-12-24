@@ -219,10 +219,7 @@ extern "C" bool bounds_exact(int op, int64_t a, int64_t b, int64_t* out) {
 end
 
 @testset "loop range proofs and ordinary reverse" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "ordinary static reverse needs RK_CPP_ENZYME_PLUGIN and LLVM tools"
     else
         dir = get(ENV, "RK_BOUNDS_TEST_OUTPUT", mktempdir())
@@ -233,14 +230,8 @@ end
         source = join([cpp_source(kernel; have = (:x, :lo, :hi, :n, :on), want = :y,
             name = Symbol(:ad_bounds_, name), runtime = :portable, gradient = :x)
             for (name, kernel) in selected], "\n")
-        file, ll, ad, bc = (joinpath(dir, "gradient" * ext) for ext in (".cpp", ".ll", ".ad.ll", ".bc"))
-        write(file, source)
-        run(`$clang -std=c++17 -O2 -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-exceptions -fPIC -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ad`)
-        run(`$opt -passes=default\<O2\> $ad -o $bc`)
-        lib = joinpath(dir, "gradient." * Libdl.dlext)
-        run(`$clang -shared -fPIC $bc -o $lib`)
-        handle = Libdl.dlopen(lib)
+        handle = Libdl.dlopen(cpp_library(source; dir, name = "gradient",
+            flags = ["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"]))
         try
             for (name, kernel) in selected, size in (0, 1, 3, 19)
                 x = Float64.(1:size) ./ 5

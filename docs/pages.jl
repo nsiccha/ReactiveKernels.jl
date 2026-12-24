@@ -31,6 +31,7 @@ const SITE_PAGES = [
         "Uniform Fourier sums" => "fourier-sums.md",
         "Immutable structs in JAX and C++" => "exported-structs.md",
         "C++ gradient entries" => "cpp-gradient.md",
+        "Compile C++ entries into a library" => "cpp-library.md",
         "C++ data entries" => "cpp-data-split.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "C++ workspaces" => "cpp-workspace.md",

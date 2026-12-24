@@ -205,6 +205,18 @@ end
 Base.showerror(io::IO, e::JSEmissionError) = print(io, "JSEmissionError: ", e.message)
 
 """
+    CppBuildError(failure, output)
+
+A build of [`cpp_library`](@ref) failed: `failure` says at which step, `output`
+is what the programs printed.
+"""
+struct CppBuildError <: Exception
+    failure::String
+    output::String
+end
+Base.showerror(io::IO, e::CppBuildError) = print(io, "CppBuildError: ", e.failure, "\n", e.output)
+
+"""
     JSRunError(message)
 
 `js_run` could not execute a module: Node.js is missing, failed or timed out,

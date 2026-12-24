@@ -178,22 +178,14 @@ extern "C" int take_calls() { int n = calls; calls = 0; return n; }
 end
 
 @testset "C++ shared scale in ordinary reverse" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
-            file, ll, bc, library = (joinpath(dir, "plate" * ext)
-                for ext in (".cpp", ".ll", ".bc", "." * Libdl.dlext))
             cases = (; repeated, guarded)
-            write(file, join((cpp_source(spec; name, runtime = :portable, want = :total,
-                                          gradient = (:y, :t)) for (name, spec) in pairs(cases)), "\n"))
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $ll -o $bc`)
-            run(`$clang -O2 -shared -fPIC $bc -o $library`)
-            Libdl.dlopen(library) do handle
+            source = join((cpp_source(spec; name, runtime = :portable, want = :total, gradient = (:y, :t))
+                           for (name, spec) in pairs(cases)), "\n")
+            Libdl.dlopen(cpp_library(source; dir)) do handle
                 for (name, spec) in pairs(cases)
                     f = Libdl.dlsym(handle, Symbol(name, :_gradient))
                     native = prepare(spec; want = :total)
