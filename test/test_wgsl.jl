@@ -1063,7 +1063,25 @@ end
 @kernel wgsl_small(x::Int) = begin
     y = 1.0 * Int8(x)
 end
+wgsl_own_array(x) = (v = Float64[]; push!(v, x); v[1])
+@kernel wgsl_allocates(x::Float64) = begin
+    y = wgsl_own_array(x)
+end
+wgsl_bounded(x; low = 0.0, high = 1.0) = min(max(x, low), high)
+@kernel wgsl_named(x::Float64) = begin
+    y = wgsl_bounded(x; high = 0.5) + wgsl_bounded(x; high = 2.0, low = 1.0)
+end
+@testset "wgsl_source: a call with keywords" begin
+    # Julia compares their names in an array, which an item does not have.
+    source = wgsl_source(wgsl_named, 1.0)
+    @test source isa WGSLSource
+    if rk_wgsl_available(source)
+        x = [-1.0, 0.25, 0.75, 1.5, 3.0]
+        @test rk_wgsl_evaluate(source, (; x), length(x))["y"] ≈ prepare(wgsl_named).(x)
+    end
+end
 @testset "wgsl_source: what it refuses" begin
+    @test_throws "a new array of `Float64` that Julia allocates" wgsl_source(wgsl_allocates, 1.0)
     @test_throws "chosen from several of different types by a number" wgsl_source(wgsl_chosen, 1.0, 1)
     @test_throws "a number of the type `Int8`" wgsl_source(wgsl_small, 1)
     @test_throws WGSLEmissionError wgsl_source(wgsl_text, 1.0)

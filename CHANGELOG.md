@@ -81,6 +81,9 @@ are recorded in the git history only.
   `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
   chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
   simulate a whole population and give percentiles across its subjects.
+- Fixed: `wgsl_source` works on Julia 1.13. There it refused every kernel that makes an
+  array or calls a function with keywords, with "the function `memorynew` stays a call".
+  Julia handles the keywords of a call differently from 1.11 on.
 - `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
   printed a shader in which every item failed.
 - `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,

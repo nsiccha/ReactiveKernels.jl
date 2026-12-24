@@ -365,12 +365,15 @@ function _statement!(item::Item, block::Block, @nospecialize(st), @nospecialize(
         _decided(f) isa Known || _refuse("a call of a function that is not known")
         return _call!(item, f.value, Any[read(a) for a in st.args[2:end]], T, assign!)
     end
-    # An array on the heap, or another call of C.
-    st.head === :foreigncall && _refuse(T isa DataType && T <: Array ?
-        string("a new `", T, "` that Julia allocates: an item's storage holds arrays of numbers and of records of them, whose size is known before they are filled") :
-        string("a call of the C function `", st.args[1] isa QuoteNode ? st.args[1].value : st.args[1], "`"))
+    if st.head === :foreigncall
+        _refuse_new_array(T)
+        _refuse("a call of the C function `", st.args[1] isa QuoteNode ? st.args[1].value : st.args[1], "`")
+    end
     _refuse("the statement `", st, "`")
 end
+# An array that Julia allocates: a call of C, and from Julia 1.12 on the function `memorynew`.
+_refuse_new_array(@nospecialize(T)) = T isa DataType && ProceduresDevice._on_heap(T) && _refuse("a new array of `", eltype(T),
+    "` that Julia allocates: an item's storage holds arrays of numbers and of records of them, whose size is known before they are filled")
 # The type of a choice between two values: a literal has its own.
 _type_among(item, (x, y)) = x isa Symbol ? item.types[x] : y isa Symbol ? item.types[y] : _scalar(typeof(x))
 _fields(@nospecialize(T), values) = _is_scalar(T) ? only(values) :
@@ -482,7 +485,7 @@ function _call!(item::Item, @nospecialize(f), a::Vector{Any}, @nospecialize(T), 
     elseif f === nfields
         return length(a[1].parts)
     end
-    f isa Core.IntrinsicFunction || _refuse("the function `", f, "` stays a call whose method Julia looks up while it runs")
+    f isa Core.IntrinsicFunction || (_refuse_new_array(T); _refuse("the function `", f, "` stays a call whose method Julia looks up while it runs"))
     name = Symbol(string(f))
     if any(x -> x isa Wide, a)
         name === :bitcast && T <: Union{Int64,UInt64} && return Wide(T, a[2].high, a[2].low)

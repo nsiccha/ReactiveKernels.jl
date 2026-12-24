@@ -73,6 +73,11 @@ end
 # An entry of a tuple at a position that only the item knows.
 @on_gpu @inline Base.getindex(t::Tuple, k::Int) = 1 <= k <= length(t) ? getfield(t, k, false) : threw()
 @on_gpu @inline Base.getindex(t::NamedTuple, k::Int) = 1 <= k <= length(t) ? getfield(t, k, false) : threw()
+# The names of a call's keywords that its method does not have. From Julia 1.11 on the call
+# itself compares them, in an array. Julia does that while it compiles, but not where a
+# method from here takes part (`getindex` of a tuple): as types, the names are known by then.
+@on_gpu @inline Base.diff_names(given::Tuple{Vararg{Symbol}}, known::Tuple{Vararg{Symbol}}) = _unknown_names(Val(given), Val(known))
+@generated _unknown_names(::Val{given}, ::Val{known}) where {given,known} = Base.diff_names(given, known)
 
 # The last number of a range with a step, where Julia guards against an overflow.
 @on_gpu function Base.steprange_last(start::T, step::T, stop::T) where {T<:Union{Int64,Int32}}
@@ -258,6 +263,17 @@ CC.InferenceParams(i::GPUInference) = CC.InferenceParams(i.native)
 # Every call is put in its place: a shader has no stack to hand a record over.
 CC.OptimizationParams(::GPUInference) = CC.OptimizationParams(; inline_cost_threshold = 100_000)
 CC.get_inference_cache(i::GPUInference) = CC.get_inference_cache(i.native)
+# Julia 1.13 keeps what a call costs in 8 bits, and a function that costs more than 3968
+# is never put in its place, whatever the parameters say. Here it is, unless it is
+# declared `@noinline` or always throws.
+@static if VERSION >= v"1.13"
+    function CC.inline_cost_model(i::GPUInference, result::CC.InferenceResult, flag::UInt8, code::CC.IRCode)
+        cost = @invoke CC.inline_cost_model(i::CC.AbstractInterpreter, result::CC.InferenceResult, flag::UInt8, code::CC.IRCode)
+        large = cost == CC.MAX_INLINE_COST && flag != CC.SRC_FLAG_DECLARED_NOINLINE &&
+            result.linfo.def isa Method && CC.widenconst(result.result) !== Union{}
+        large ? CC.MIN_INLINE_COST : cost
+    end
+end
 @static if VERSION < v"1.11"
     CC.get_world_counter(i::GPUInference) = i.native.world
     CC.code_cache(i::GPUInference) = CC.WorldView(i, CC.WorldRange(i.native.world))

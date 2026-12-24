@@ -367,8 +367,10 @@ function _arrays(@nospecialize(T), code)
         " holds an array that the device form moves; hold it in a tuple or another immutable value"))
     found
 end
-# The types of what a value of type `T` holds: of an array on Julia's heap, its entries.
-_held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory ? (eltype(T),) : fieldtypes(T)
+# Whether `T` is an array on Julia's heap. From Julia 1.11 on one holds a `Memory`.
+_on_heap(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory
+# The types of what a value of type `T` holds: of an array on the heap, its entries.
+_held_types(@nospecialize(T)) = _on_heap(T) ? (eltype(T),) : fieldtypes(T)
 
 @inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
 @inline _evaluate!(out::StoredArray, bc) = _evaluate_each!(out, bc)
