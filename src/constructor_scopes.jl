@@ -184,7 +184,7 @@ function _scope_walk!(check::_ScopeCheck, fn::_ScopeFunction, flow::_ScopeFlow,
         _scope_function!(check, fn, flow, env,
                          Meta.isexpr(params, :tuple) ? params.args : Any[params], ex.args[2])
     elseif head === :do
-        _scope_walk!(check, fn, flow, env, _jax_desugar_do(ex.args...))
+        _scope_walk!(check, fn, flow, env, Emission.desugar_do(ex.args...))
     elseif head === :generator
         _scope_generator!(check, fn, flow, env, ex)
     elseif head === :let

@@ -766,6 +766,8 @@ end
 function _cpp_gather_call(ctx, f, args)
     length(args) == (f === _readonly_gather_runs ? 3 : 2) || _cpp_error(ctx,
         "`", f, "` takes ", f === _readonly_gather_runs ? "three" : "two", " operands")
+    # A value computed by rows is read at one row, as `x[i]` of it is.
+    args[1] isa _CppCellRows && return _cpp_cell_read(ctx, args[1], _cpp_value(ctx, args[2]))
     array, index = _cpp_value(ctx, args[1]), _cpp_value(ctx, args[2])
     readonly = f !== _gather_copy
     _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index; owned = !readonly)
@@ -869,7 +871,7 @@ function _cpp_library_call(ctx, f, args)
     f === permutedims && return _cpp_permutedims(ctx, args)
     f in (_readonly_gather, _readonly_gather_runs, _gather_copy) && return _cpp_gather_call(ctx, f, args)
     f in (<<, >>, >>>) && return _cpp_shift(ctx, f, args)
-    f in _BIT_COUNTS && return _cpp_bit_count(ctx, f, args)
+    f in Emission.BIT_COUNTS && return _cpp_bit_count(ctx, f, args)
     f === div && return _cpp_integer_division(ctx, div, args)
     f === rem && return _cpp_rem(ctx, rem, args)
     # Of other operands (floats), these stay a recorded or provided source's.

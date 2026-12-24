@@ -560,36 +560,28 @@ function _julia_own_module(m::Module)
     path !== nothing && startswith(path, Sys.STDLIB)
 end
 
-# ReactiveKernels' packages that live in a repository of their own, by Julia's
-# identity of each: ReactiveKernelsPPL, split out of `packages/` into
-# nsiccha/ReactiveKernelsPPL.jl (decision `1uhlp4d`, snag
-# `rkppl-split-repo-7fedbaff`). Each stays ReactiveKernels' own whether
-# `packages/` holds it or not.
-const _RK_PACKAGES_ELSEWHERE = (
-    Base.PkgId(Base.UUID("e266ea2a-6817-46cd-8bec-6238f0035f44"), "ReactiveKernelsPPL"),
+# ReactiveKernels' own packages, by Julia's identity of each: the core, the
+# packages of `packages/`, and ReactiveKernelsPPL, which has a repository of its
+# own (nsiccha/ReactiveKernelsPPL.jl, decision `1uhlp4d`, snag
+# `rkppl-split-repo-7fedbaff`). A package is ReactiveKernels' by this identity
+# wherever it is installed, so one model emits one module text everywhere. This
+# is a list because an installed package does not see the directories beside it
+# in its repository; `test_jax_named_helpers.jl` compares it with them.
+const _RK_PACKAGES = (
+    "ReactiveKernels" => "78e9f072-d36b-4c73-b7a3-751b0eb26cf9",
+    "ReactiveKernelsJAX" => "fa048812-0f9d-4efb-96ab-a06c7e29b4a8",
+    "ReactiveKernelsCpp" => "7aed6336-22ab-4d7f-8166-6ae0ccaa516a",
+    "ReactiveKernelsJS" => "3b2df419-72fe-4a56-9440-54492fa0891f",
+    "ReactiveKernelsFlatPPL" => "1f8f89e9-96c1-4952-82ad-0a68024c30c4",
+    "ReactiveKernelsDerivatives" => "fa88d159-6ba8-4c00-a26d-76e1401565a9",
+    "ReactiveKernelsDistributionKernels" => "4b169cd9-fc12-43fd-ba39-43e54ed8db7a",
+    "ReactiveKernelsKernelExamples" => "c1a917b0-63b1-4b16-afa9-60dbf16f95f3",
+    "ReactiveKernelsBatchingExamples" => "00050de8-5ab0-44ad-ad08-8f6b0ddc01dd",
+    "ReactiveKernelsPPLExamples" => "a4d4be3d-45c5-49cc-80d7-34e606a16bce",
+    "ReactiveKernelsCompatibilityExamples" => "b8c154ef-4cb8-413d-9282-0e653aa014e1",
+    "ReactiveKernelsPPL" => "e266ea2a-6817-46cd-8bec-6238f0035f44",
 )
-
-# The UUIDs of ReactiveKernels' packages: its repository's (its root and each
-# package of `packages/`) and `_RK_PACKAGES_ELSEWHERE`. A package is
-# ReactiveKernels' by this identity wherever it is installed: ReactiveKernelsPPL
-# developed from a checkout of its own repository or added by URL, and one
-# model emits one module text in both.
-function _rk_repository_package_uuids(root::AbstractString = pkgdir(@__MODULE__))
-    packages = joinpath(root, "packages")
-    files = [joinpath(root, "Project.toml");
-             isdir(packages) ? [joinpath(packages, d, "Project.toml") for d in readdir(packages)] :
-                               String[]]
-    uuids = Set{Base.UUID}(id.uuid for id in _RK_PACKAGES_ELSEWHERE)
-    for file in files
-        isfile(file) || continue
-        project = Base.parsed_toml(file)
-        haskey(project, "uuid") && push!(uuids, Base.UUID(project["uuid"]))
-    end
-    uuids
-end
-
-# Read on first use in a process (`__init__` clears a value an image kept).
-const _RK_REPOSITORY_PACKAGE_UUIDS = Ref{Union{Nothing,Set{Base.UUID}}}(nothing)
+const _RK_PACKAGE_UUIDS = Set{Base.UUID}(Base.UUID(last(package)) for package in _RK_PACKAGES)
 
 # Whether `id` is one of ReactiveKernels' packages or an extension of one.
 # Julia identifies a package's extension by its name and
@@ -600,12 +592,8 @@ const _RK_REPOSITORY_PACKAGE_UUIDS = Ref{Union{Nothing,Set{Base.UUID}}}(nothing)
 function _rk_repository_package(id::Base.PkgId)
     uuid = id.uuid
     uuid === nothing && return false
-    uuids = _RK_REPOSITORY_PACKAGE_UUIDS[]
-    if uuids === nothing
-        uuids = _rk_repository_package_uuids()
-        _RK_REPOSITORY_PACKAGE_UUIDS[] = uuids
-    end
-    uuid in uuids || any(package -> Base.uuid5(package, id.name) == uuid, uuids)
+    uuid in _RK_PACKAGE_UUIDS ||
+        any(package -> Base.uuid5(package, id.name) == uuid, _RK_PACKAGE_UUIDS)
 end
 _rk_repository_module(m::Module) = _rk_repository_package(Base.PkgId(Base.moduleroot(m)))
 

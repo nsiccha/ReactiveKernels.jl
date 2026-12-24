@@ -118,7 +118,7 @@ function _constructor_lift(ex, visible, mod, constants::_ConstructorNames = ())
         return Expr(:call, GlobalRef(@__MODULE__, :_TypedUnary), target, type)
     elseif head === :do
         # `f(x) do v … end` is `f(v -> …, x)`.
-        return _constructor_lift(_jax_desugar_do(ex.args...), visible, mod, constants)
+        return _constructor_lift(Emission.desugar_do(ex.args...), visible, mod, constants)
     elseif head === :generator
         return _constructor_generator(ex, visible, mod, constants)
     elseif head === :typed_comprehension

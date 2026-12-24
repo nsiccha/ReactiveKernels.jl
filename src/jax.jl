@@ -19,18 +19,11 @@
 # Integer index data stay 1-based; the emitted code subtracts one where it
 # indexes.
 
-"""
-    JAXEmissionError(message)
-
-A program, or a construct in one of its recipes, that [`jax_source`](@ref)
-cannot translate to JAX. The message names the recipe and the construct.
-"""
-struct JAXEmissionError <: Exception
-    message::String
-end
-Base.showerror(io::IO, e::JAXEmissionError) = print(io, "JAXEmissionError: ", e.message)
-
 _jax_error(message...) = throw(JAXEmissionError(string(message...)))
+
+# The target JAX requests are answered by (`Emission.emit`).
+struct JAXTarget <: Emission.Target end
+Emission.register_target!(:jax, JAXTarget())
 
 # A translated value: its Python expression and the Julia type it stands for.
 # `static` marks a value known while JAX traces the function (a literal, a
@@ -637,14 +630,6 @@ function _jax_reduction_identity(f, x::_PyVal, float::AbstractString)
     "jnp.iinfo(jnp.result_type(" * x.code * "))." * (f === maximum ? "min" : "max")
 end
 
-# The Python keywords and module names an emitted identifier must not take.
-const _JAX_RESERVED = Set{String}(split("""
-    False None True and as assert async await break class continue def del elif
-    else except finally for from global if import in is lambda nonlocal not or
-    pass raise return try while with yield jax jnp jsp lax np math tuple list dict len
-    range sum min max abs str int float bool print type object id iter next map zip
-    all any round pow filter sorted set""" ))
-
 # The static (while tracing) total length of the rows, plus any scalar prefix
 # added to every row. Only the count crosses a helper boundary.
 struct _JaxFlatRows
@@ -903,6 +888,11 @@ _jax_emit!(ctx::_JaxContext, line::AbstractString) =
 # Names follow the program's structure alone (`_stable_generated_name`), so one
 # declaration emits one module text.
 _jax_stable_name(hint) = _stable_generated_name(hint)
+# The naming rules are the core's (`Emission.python_identifier`), for packages
+# that write Python themselves.
+const _JAX_RESERVED = Emission.PYTHON_RESERVED
+const _jax_identifier = Emission.python_identifier
+const _jax_param_name = Emission.python_parameter
 
 # A generated module-level helper's name: an identifier with one leading
 # underscore, so the module's public names are its documented functions
@@ -920,34 +910,6 @@ function _jax_private_identifier(used::Set{String}, hint)
     end
     push!(used, candidate)
     candidate
-end
-
-function _jax_identifier(used::Set{String}, hint)
-    text = replace(_jax_stable_name(hint), r"[^A-Za-z0-9_]" => "_")
-    text = replace(text, r"_+" => "_")
-    text = strip(text, '_')
-    isempty(text) && (text = "v")
-    isdigit(first(text)) && (text = "v_" * text)
-    text in _JAX_RESERVED && (text *= "_")
-    candidate = text
-    n = 1
-    while candidate in used
-        n += 1
-        candidate = string(text, "_", n)
-    end
-    push!(used, candidate)
-    candidate
-end
-
-# An input's Python name: its own name when that is a free Python identifier
-# (so `prepare_data(**data)` takes the data's own keys), else a fresh one.
-function _jax_param_name(used::Set{String}, name; stable::Bool = true)
-    text = stable ? _jax_stable_name(name) : String(Symbol(name))
-    if occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in _JAX_RESERVED) && !(text in used)
-        push!(used, text)
-        return text
-    end
-    _jax_identifier(used, name)
 end
 
 # A data value's key at the module's data interface: `prepare_data`'s keyword
@@ -1434,17 +1396,7 @@ end
 # the helper the form's own printer uses.
 _jax_static_input() = replace(rstrip(ProceduresJAX.STATIC_HELPER), "def _static(" => "def _rk_static_input(")
 
-# A translation reads the program through reflection
-# (`Core.Compiler.return_type`, `hasmethod`, `which`, `methods`,
-# `code_lowered`) and through dispatch (the `_traceable_source` records,
-# `_jax_function_call` methods), and each sees only the methods of the world
-# it runs in. A program's helpers, `@traceable` records and kernels may be
-# newer than its caller's world, as when a driver builds a program and
-# translates it in one function call: a helper then read as a function with
-# no method (snag jax-source-world-4606dd56). So `jax_source` and `js_source`
-# translate in the latest world, as construction reads a fresh program from
-# any world, and their caller needs no `invokelatest`.
-_translate_in_latest_world(f, ::Type{T}) where {T} = Base.invokelatest(f)::T
+const _translate_in_latest_world = Emission.in_latest_world
 
 _jax_expr(ctx::_JaxContext, ::Val{H}, ex) where {H} =
     _jax_error("the construct `", H, "` (`", ex, "`) has no JAX translation yet",
@@ -2989,13 +2941,7 @@ end
 _jax_entry_lengths(c::_PyVal) = !isempty(c.extent) && _jax_is_array(c.T) &&
     ((_jax_ragged(c.T) && !_jax_outer_rows(c)) || _jax_is_tuple(eltype(c.T)))
 
-# Desugar `f(args...) do x... body end` into `f(x -> body, args...)`, keeping
-# any `;` keyword parameters ahead of the lambda as Julia's parser does.
-function _jax_desugar_do(call::Expr, lambda::Expr)
-    callee, rest = call.args[1], Any[call.args[2:end]...]
-    kw = !isempty(rest) && Meta.isexpr(rest[1], :parameters) ? Any[popfirst!(rest)] : Any[]
-    Expr(:call, callee, kw..., lambda, rest...)
-end
+const _jax_desugar_do = Emission.desugar_do
 
 # An element of the mapped collection `c`, named from `n`: its parameters of
 # the mapped function are added to `params_code`, and what they are mapped over
@@ -6227,17 +6173,7 @@ function _jax_source_ntuple(ctx, lambda, count)
     _jax_call_positional(ctx, tuple, fields)
 end
 
-# Strip `LineNumberNode`s from a copy of an expression so structurally
-# identical lambdas on different lines (or `do` blocks vs arrow syntax) share
-# one helper cache key.
-function _jax_strip_lnns(ex)
-    ex isa Expr || return ex
-    if ex.head === :block
-        args = Any[_jax_strip_lnns(a) for a in ex.args if !(a isa LineNumberNode)]
-        return length(args) == 1 ? only(args) : Expr(:block, args...)
-    end
-    Expr(ex.head, Any[_jax_strip_lnns(a) for a in ex.args if !(a isa LineNumberNode)]...)
-end
+const _jax_strip_lnns = Emission.without_line_numbers
 
 _jax_mentions_head(ex, head::Symbol) =
     ex isa Expr && !(ex.head in (:quote, :inert)) &&
@@ -6471,19 +6407,7 @@ function _jax_lambda_expr(ctx::_JaxContext, ex)
 end
 _jax_expr(ctx::_JaxContext, ::Val{:->}, ex) = _jax_lambda_expr(ctx, ex)
 
-# _constructor_lambda emits a record at the point where Julia creates the
-# closure. Both emitters read its fields in the outer scope, then bind those
-# values under the companion's hygienic names in a fresh lambda scope.
-function _translation_lambda(args)
-    length(args) == 3 && args[2] isa QuoteNode && args[3] === nothing &&
-        Meta.isexpr(args[1], :call, 2) && args[1].args[1] isa Type{<:NamedTuple} &&
-        Meta.isexpr(args[1].args[2], :tuple) || return nothing
-    fields, expressions = args[1].args
-    record = _KernelSource(fields(Tuple(expressions.args)), args[2].value, nothing)
-    params, body, captures = _jax_op_body(record)
-    lambda = Expr(:->, Expr(:tuple, params...), body)
-    lambda, captures, _jax_record_module(record)
-end
+_translation_lambda(args) = Emission.recorded_lambda(_jax_error, args)
 
 function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyVal})
     f.write_error === nothing || throw(JAXEmissionError(f.write_error))
@@ -7595,7 +7519,7 @@ end
 # Julia's `count_ones`, `count_zeros`, `trailing_ones` and `trailing_zeros` of
 # an integer, as `_cpp_bit_count` translates them for C++. An operand known
 # while tracing keeps the count static.
-const _BIT_COUNTS = (count_ones, count_zeros, trailing_ones, trailing_zeros)
+const _BIT_COUNTS = Emission.BIT_COUNTS
 const _JAX_BIT_COUNT_STATIC = raw"""
 def _rk_bit_count_int(x, kind, bits):
     # `kind` of an integer of `bits` bits known while tracing.
@@ -8531,9 +8455,12 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.diagm), arg
     _PyVal(result.code, result.T, result.static, result.extent, "", isempty(result.extent) ? 0 : 3)
 end
 
-# The native body's product companion computes Base's `*` (core.jl).
-_jax_function_call(ctx::_JaxContext, ::typeof(_native_mul), args::Vector{_PyVal}) =
-    _jax_function_call(ctx, *, args)
+# The native body's companions of Base's `*` and concatenations compute what
+# those do (core.jl). A kernel called in an arm of a branch is read as that body.
+for (native, f) in ((_native_mul, *), (_native_vcat, vcat), (_native_hcat, hcat), (_native_hvcat, hvcat))
+    @eval _jax_function_call(ctx::_JaxContext, ::typeof($native), args::Vector{_PyVal}) =
+        _jax_function_call(ctx, $f, args)
+end
 # A transposed padded matrix is padded along the swapped axes.
 for f in (adjoint, transpose)
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
@@ -8906,9 +8833,9 @@ function _jax_stable_rewrite(ctx::_JaxContext, p::Plan, recipe::Recipe, inputs)
     _stable_rewrite(ctx, p, view, recipe.inputs, inputs; alone = !(recipe.op isa Function))
 end
 # The JAX scope chain answers the adapter's lookups (`stable_recipes.jl`).
-_stable_find(ctx::_JaxContext, g::Graph, v::Value) = _jax_find(ctx, g, v)
-_stable_link(ctx::_JaxContext, g::Graph, v::Value) = _jax_link(ctx, g, v)
-_stable_type(::_JaxContext, x) = _jax_argument_type(x)
+Emission.translated_value(ctx::_JaxContext, g::Graph, v::Value) = _jax_find(ctx, g, v)
+Emission.enclosing_value(ctx::_JaxContext, g::Graph, v::Value) = _jax_link(ctx, g, v)
+Emission.translated_type(::_JaxContext, x) = _jax_argument_type(x)
 
 # A dotted stable form (`_rk_one_minus_of.(1, logistic, x)`) broadcasts its
 # numbers. An operand that carries no data, the function a rule matched or a
@@ -10931,15 +10858,7 @@ _jax_call_positional(ctx::_JaxContext,
                      f::Union{_KernelSource,_KernelSplit,_KernelReduction,_KernelBranch},
                      args::Vector{_PyVal}) =
     _jax_source_call(ctx, f, args, _jax_record_module(f))
-# The module whose names a record's generated body leaves unqualified: the
-# context its companion was compiled in, else the module of its authored code.
-_jax_record_module(f::Union{_KernelSplit,_KernelReduction}) = _jax_record_module(f.call)
-_jax_record_module(f::_KernelSource) = _jax_companion_module(f.companion, f)
-_jax_record_module(f) = _kernel_endpoint_source_module(f)
-_jax_companion_module(c::_PrecompileWarmFunction, f) = _jax_companion_module(c.f, f)
-_jax_companion_module(::RuntimeGeneratedFunctions.RuntimeGeneratedFunction{A,C,M},
-                      f) where {A,C,M} = parentmodule(M)
-_jax_companion_module(_, f) = _kernel_endpoint_source_module(f)
+const _jax_record_module = Emission.record_module
 function _jax_source_call(ctx::_JaxContext,
         f::Union{_KernelSource,_KernelSplit,_KernelReduction}, args::Vector{_PyVal}, mod,
         source = _NO_KERNEL_SOURCE)
@@ -10989,78 +10908,11 @@ _jax_atom(v::_PyVal) =
 _jax_source_call(ctx::_JaxContext, f, args::Vector{_PyVal}, mod, source = _NO_KERNEL_SOURCE) =
     _jax_call(ctx, f, args)
 
-# The parameters, body and captures of a source function: its
-# runtime-generated body when it has one, else its source. The generated
-# body's first parameter is the captures environment, which a leading `let`
-# unpacks (`name = Core.getfield(environment, :c)`, `_kernel_source_function`);
-# the translation reads each such name as that capture instead.
-function _jax_op_body(f::_KernelSource)
-    f.companion === nothing &&
-        _jax_error("an embedded operation whose source Julia owns has no generated body")
-    ex = _program_expression(f.companion)
-    ex isa Expr && ex.head === :-> || _jax_error("an unexpected generated body `", ex, "`")
-    params = ex.args[1] isa Expr ? Symbol[a for a in ex.args[1].args] : Symbol[ex.args[1]]
-    body, captures = _jax_unpack_captures(ex.args[2], first(params), f.captures)
-    params[2:end], body, captures
-end
-_jax_op_body(f::Union{_KernelSplit,_KernelReduction}) = _jax_op_body(f.call)
-
-# Both source emitters know how to lower a generator. Its native accumulator,
-# which can be unseeded until a filter accepts an element, is Julia-specific.
-# For such a call use the recipe's own expression, as before it had a companion.
-# A branch retains one source for the whole conditional. Match it with
-# the companion for that same expression so each arm stays lazy.
-_translate_whole_branch(b::_KernelBranch, source) =
-    _has_generator(source) && b.call isa _KernelSource && b.call.companion !== nothing
-
-function _translation_op_body(f, source)
-    record = _source_record(f)
-    if source isa Expr && record !== nothing && getfield(record, :companion) === nothing
-        # A source Julia owns has no generated body: its own text, under the
-        # names of its native closure's parameters.
-        names = Base.method_argnames(only(methods(_source_native(record))))[2:end]
-        spelled = Set{Symbol}()
-        _source_symbols!(spelled, source)
-        return Symbol[_spelled_parameter_name(p, spelled) for p in names], source, getfield(record, :captures)
-    end
-    params, body, captures = _jax_op_body(f)
-    source isa _NoKernelSource && return params, body, captures
-    if _has_generator(source) && _has_unseeded_sum(body)
-        spelled = Set{Symbol}()
-        _source_symbols!(spelled, source)
-        return [_spelled_parameter_name(p, spelled) for p in params], source, captures
-    end
-    params, _embedded_originals(body, source), captures
-end
-_has_unseeded_sum(ex) = ex isa Expr && ex.head !== :quote &&
-    (ex.head === :call && !isempty(ex.args) &&
-     ex.args[1] === GlobalRef(@__MODULE__, :_native_sum_value) ||
-     any(_has_unseeded_sum, ex.args))
-
-function _jax_unpack_captures(body, environment::Symbol, captures)
-    inner = body
-    while inner isa Expr && inner.head === :block &&
-          count(a -> !(a isa LineNumberNode), inner.args) == 1
-        inner = only(a for a in inner.args if !(a isa LineNumberNode))
-    end
-    inner isa Expr && inner.head === :let || return body, captures
-    bindings = inner.args[1]
-    list = bindings isa Expr && bindings.head === :block ?
-        Any[b for b in bindings.args if !(b isa LineNumberNode)] : Any[bindings]
-    reads = map(list) do b
-        b isa Expr && b.head === :(=) && b.args[1] isa Symbol || return nothing
-        r = b.args[2]
-        Meta.isexpr(r, :call, 3) && r.args[2] === environment && r.args[3] isa QuoteNode &&
-            (r.args[1] === getfield || r.args[1] == GlobalRef(Core, :getfield) ||
-             r.args[1] === :getfield) || return nothing
-        b.args[1] => r.args[3].value::Symbol
-    end
-    any(isnothing, reads) && return body, captures
-    names = Tuple(first.(reads))
-    fields = NamedTuple{names}(Tuple(getfield(captures, c) for c in last.(reads)))
-    _helper_unpack_scope(inner.args[2], fields)
-end
-_jax_op_body(f) = _jax_error("an embedded operation `", typeof(f), "` without its source")
+# The parameters, body and captures of a source function, refused in this
+# target's words (`Emission.operation_body`).
+_jax_op_body(f) = Emission.operation_body(_jax_error, f)
+_translation_op_body(f, source) = Emission.operation_body(_jax_error, f, source)
+const _translate_whole_branch = Emission.translates_whole_branch
 
 # Scalar rules retain their mathematical derivative authority in JAX. The
 # adapter contains only activity selection and the scalar chain rule.
@@ -11453,7 +11305,7 @@ function _jax_plan_call(ctx, owner, p::Plan, args, hint = nothing)
         length(values) == 1 ? only(values) : _jax_call_positional(inner, tuple, values)
     end
     _jax_named_function_call(ctx, owner, [v.name for v in p.have], args,
-        @__MODULE__, emit, () -> emit(ctx, args), "from its kernel plan", hint)
+        ReactiveKernels, emit, () -> emit(ctx, args), "from its kernel plan", hint)
 end
 
 # A prepared child a source calls (a distribution's `standardized` step):
@@ -11822,12 +11674,8 @@ function _jax_named_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
                              "from its Julia definition")
 end
 
-# Julia's own functions (Base, Core, the standard libraries) and those of
-# ReactiveKernels' packages and their extensions: translated in
-# place, or, with recorded source (a stable rewrite's `_rk_div_by_of`), a
-# private helper.
-_jax_internal_function(f) = _jax_internal_module(parentmodule(typeof(f)))
-_jax_internal_module(m::Module) = _julia_own_module(m) || _rk_repository_module(m)
+const _jax_internal_function = Emission.is_internal_function
+const _jax_internal_module = Emission.is_internal_module
 
 # A helper a reader does not call: an emitter-internal one, or one whose
 # authored name already marks it private (`_scaled`).
@@ -12513,16 +12361,7 @@ function _jax_function_input!(ctx, scope, params, passed, hint, v::_PyVal, T::_J
     _PyVal(v.code, _JaxAggregate(T.T, fields), v.static)
 end
 
-# `body` with the `where` parameters its method's call binds (`statics`, from
-# `_traceable_source`) spliced in as values: `exp(k * float(x))` of a
-# `::Val{k}` argument reads the literal `k`. A name the body assigns stays.
-function _jax_static_parameters(body, statics)
-    isempty(statics) && return body
-    assigned = keys(_rw_count!(Dict{Symbol,Int}(), body))
-    subst = Dict{Symbol,Any}(k => v for (k, v) in pairs(statics)
-                             if v !== nothing && !(k in assigned))
-    isempty(subst) ? body : _rw_substitute(body, subst)
-end
+const _jax_static_parameters = Emission.splice_static_parameters
 
 # A plain Julia helper with no translation of its own: its lowered code, when
 # that is straight-line or has terminal forward branches. Loops and joins
@@ -13410,9 +13249,7 @@ function _jax_closure_module(f)
     isempty(ms) ? parentmodule(typeof(f)) : first(ms).module
 end
 _jax_source_captures(op::_KernelSourceOp) = _jax_captures(op.f)
-_jax_captures(f::_KernelSource) = f.captures
-_jax_captures(f::Union{_KernelSplit,_KernelReduction}) = _jax_captures(f.call)
-_jax_captures(f) = nothing
+const _jax_captures = Emission.captured_values
 
 # Translate `source` with `names[i]` bound to `inputs[i]`.
 function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, captures;
@@ -14766,84 +14603,6 @@ end
 
 # --- module -------------------------------------------------------------------------
 
-"""
-    JAXFunction
-
-One function of a [`JAXSource`](@ref) module: its Python `name`, its
-parameters `inputs` and its results `outputs` (each `name => Julia type`).
-"""
-struct JAXFunction
-    name::String
-    inputs::Vector{Pair{String,Any}}
-    outputs::Vector{Pair{String,Any}}
-    # Only the emitted host preparation has raw data ports. Keep their symbols
-    # with the function when a caller extends the module with more functions.
-    data_symbols::Union{Nothing,Vector{Symbol}}
-    JAXFunction(name, inputs, outputs, data_symbols) =
-        new(_field(String, name), _field(Vector{Pair{String,Any}}, inputs),
-            _field(Vector{Pair{String,Any}}, outputs),
-            _field(Union{Nothing,Vector{Symbol}}, data_symbols))
-end
-JAXFunction(name, inputs, outputs) = JAXFunction(name, inputs, outputs, nothing)
-
-"""
-    JAXSource
-
-The Python module [`jax_source`](@ref) emits: `text` is the module source and
-`functions` the [`JAXFunction`](@ref)s it defines. `prepared` maps each value
-`prepare_data` returns, by its name in the program, to its key in that
-`dict` (a name that is no Python identifier, such as a submodel's
-`b_g.z`, has another key). Use [`jax_data_inputs`](@ref) for the raw inputs
-to `prepare_data`. `write(path, src)` saves the module and `print(src)` shows it.
-"""
-struct JAXSource
-    text::String
-    functions::Vector{JAXFunction}
-    prepared::Dict{Symbol,String}
-end
-JAXSource(text::AbstractString, functions) = JAXSource(text, functions, Dict{Symbol,String}())
-Base.print(io::IO, src::JAXSource) = print(io, src.text)
-Base.show(io::IO, ::MIME"text/plain", src::JAXSource) = print(io, src.text)
-Base.write(io::IO, src::JAXSource) = write(io, src.text)
-Base.write(path::AbstractString, src::JAXSource) = write(path, src.text)
-
-"""
-    jax_data_inputs(src::JAXSource) -> Vector{Pair{String,Symbol}}
-
-Return each Python keyword of `prepare_data(**raw)` paired with its original
-Julia symbol, in the order of the preparation function's `inputs`. The vector
-is empty if [`jax_source`](@ref) emitted no preparation or it takes no inputs.
-
-For a Julia binding `data` indexed by symbol, build the Python arguments with
-`Dict(key => data[name] for (key, name) in jax_data_inputs(src))`. This keeps
-distinct inputs such as `Symbol("r.g")` and `:r_g` separate even when their
-Python spellings would collide. Definitions listed in `UNTRANSLATED` are raw
-inputs too. Values computed by the host appear in `src.prepared` when returned.
-"""
-function jax_data_inputs(src::JAXSource)
-    for f in src.functions
-        symbols = f.data_symbols
-        symbols === nothing && continue
-        return [first(f.inputs[i]) => symbols[i] for i in eachindex(f.inputs, symbols)]
-    end
-    Pair{String,Symbol}[]
-end
-
-# Every runtime check of a kernel calls one of these two helpers, and one of a
-# method's own steps names its site by number.
-_jax_text_checks(text::AbstractString) = occursin(r"\b_rk_(check|reject)\(|\bsite=\d+\)", text)
-"""
-    jax_has_checks(src::JAXSource) -> Bool
-
-Whether a function of the module can report a failed check while it runs, such
-as an index out of range. A check of a shape is made while JAX traces and does
-not count.
-
-A tool that calls the functions can run both arms of a branch and select one
-result only if neither can fail.
-"""
-jax_has_checks(src::JAXSource) = _jax_text_checks(src.text)
-
 # The host-side helper that turns a ragged input (one array per group) into
 # the padded array and lengths vector the functions take.
 function _jax_pad_ragged_source(types)
@@ -15097,7 +14856,9 @@ authored reverse graph when one is available. Generators and slices still
 need a capacity bound for their output storage. A range known to be empty
 from shapes runs no JAX loop, so its body's empty-array reads are not traced.
 """
-jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
+jax_source
+
+Emission.emission(::JAXTarget, ::typeof(jax_source), spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
            want = nothing, functions = nothing, types = nothing,
            name = :kernel, constants = NamedTuple(), doc = nothing, data = nothing,
            definitions = nothing, definitions_module::Module = Main, keep = (),
@@ -15147,7 +14908,7 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
     end
 end
 
-jax_source(p::Plan; types = nothing, name = :kernel, constants = NamedTuple(),
+Emission.emission(::JAXTarget, ::typeof(jax_source), p::Plan; types = nothing, name = :kernel, constants = NamedTuple(),
            doc = nothing, data = nothing, definitions = nothing,
            definitions_module::Module = Main, keep = (), function_docs = NamedTuple(),
            float_type = Float64, plate_layout = nothing, static = ()) =
@@ -15637,176 +15398,8 @@ function _jax_closed_callable(v::_PyVal)
     type === nothing ? nothing : _PyVal(v.code, _JaxCallable(type), true)
 end
 
-# The symbols bound by an assignment or parameter target (`x`, `x::T`, `(a, b)`,
-# `(; a, b)`), ignoring field labels and type annotations.
-function _jax_binder_names!(out::Set{Symbol}, target)
-    if target isa Symbol
-        push!(out, target)
-    elseif target isa Expr
-        if target.head === :(::) && length(target.args) == 2
-            _jax_binder_names!(out, target.args[1])
-        elseif target.head === :tuple
-            _each(t -> _jax_binder_names!(out, t), target.args)
-        elseif target.head === :parameters
-            _each(t -> _jax_binder_names!(out, t isa Expr && t.head in (:(=), :kw) ? t.args[1] : t),
-                    target.args)
-        elseif target.head === :kw && length(target.args) == 2
-            _jax_binder_names!(out, target.args[1])
-        elseif target.head === :... && length(target.args) == 1
-            _jax_binder_names!(out, target.args[1])
-        end
-    end
-    out
-end
-function _jax_target_type_reads!(out::Vector{Symbol}, target, bound::Set{Symbol})
-    target isa Expr || return out
-    if target.head === :(::)
-        _jax_symbols_read!(out, target.args[end], bound)
-        length(target.args) == 2 && _jax_target_type_reads!(out, target.args[1], bound)
-    elseif target.head in (:tuple, :parameters)
-        _each(t -> _jax_target_type_reads!(out, t, bound), target.args)
-    elseif target.head === :kw && length(target.args) == 2
-        _jax_target_type_reads!(out, target.args[1], bound)
-        _jax_symbols_read!(out, target.args[2], bound)
-    elseif target.head === :... && length(target.args) == 1
-        _jax_target_type_reads!(out, target.args[1], bound)
-    end
-    out
-end
-function _jax_generator_spec_reads!(out::Vector{Symbol}, sp, inner::Set{Symbol})
-    if Meta.isexpr(sp, :filter)
-        for sub in sp.args[2:end]
-            _jax_generator_spec_reads!(out, sub, inner)
-        end
-        _jax_symbols_read!(out, sp.args[1], inner)
-    elseif Meta.isexpr(sp, :(=), 2)
-        _jax_symbols_read!(out, sp.args[2], inner)
-        _jax_binder_names!(inner, sp.args[1])
-    else
-        _jax_symbols_read!(out, sp, inner)
-    end
-    out
-end
-
-# The free symbols an expression reads, in order of first appearance (a call's
-# function included; callers keep the ones they know). Respects Julia scopes:
-# anonymous functions (`->`, anonymous `function`), `let`, `for`, generators,
-# `local`, sequential assignments, keyword names, named-tuple labels, and field
-# reads (`g.n` reads `g` only).
-function _jax_symbols_read!(out::Vector{Symbol}, ex, bound::Set{Symbol} = Set{Symbol}())
-    if ex isa Symbol
-        ex in bound || ex in out || push!(out, ex)
-    elseif ex isa Expr
-        ex.head in (:quote, :inert, :meta, :line) && return out
-        if ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
-            return _jax_symbols_read!(out, ex.args[1], bound)
-        elseif ex.head === :kw && length(ex.args) == 2
-            return _jax_symbols_read!(out, ex.args[2], bound)
-        elseif ex.head in (:tuple, :parameters)
-            for a in ex.args
-                _jax_symbols_read!(out,
-                    a isa Expr && a.head in (:(=), :kw) && length(a.args) == 2 ? a.args[2] : a,
-                    bound)
-            end
-            return out
-        elseif (ex.head === :-> && length(ex.args) == 2) ||
-               (ex.head === :function && length(ex.args) == 2 &&
-                !(Meta.isexpr(ex.args[1], :call) || Meta.isexpr(ex.args[1], :where)))
-            _jax_target_type_reads!(out, ex.args[1], bound)
-            inner = _jax_binder_names!(copy(bound), ex.args[1])
-            return _jax_symbols_read!(out, ex.args[2], inner)
-        elseif ex.head === :function && length(ex.args) == 2
-            sig = Meta.isexpr(ex.args[1], :where) ? ex.args[1].args[1] : ex.args[1]
-            if Meta.isexpr(sig, :call) && !isempty(sig.args)
-                sig.args[1] isa Symbol && push!(bound, sig.args[1])
-                inner = copy(bound)
-                for p in sig.args[2:end]
-                    _jax_target_type_reads!(out, p, inner)
-                    _jax_binder_names!(inner, p)
-                end
-                return _jax_symbols_read!(out, ex.args[2], inner)
-            end
-        elseif ex.head === :let && length(ex.args) == 2
-            inner = copy(bound)
-            list = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
-            for b in list
-                b isa LineNumberNode && continue
-                if Meta.isexpr(b, :(=), 2)
-                    _jax_symbols_read!(out, b.args[2], inner)
-                    _jax_target_type_reads!(out, b.args[1], inner)
-                    _jax_binder_names!(inner, b.args[1])
-                else
-                    _jax_binder_names!(inner, b)
-                end
-            end
-            return _jax_symbols_read!(out, ex.args[2], inner)
-        elseif ex.head === :for && length(ex.args) == 2
-            inner = copy(bound)
-            specs = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
-            for sp in specs
-                sp isa LineNumberNode && continue
-                if Meta.isexpr(sp, :(=), 2)
-                    _jax_symbols_read!(out, sp.args[2], inner)
-                    _jax_binder_names!(inner, sp.args[1])
-                else
-                    _jax_symbols_read!(out, sp, inner)
-                end
-            end
-            return _jax_symbols_read!(out, ex.args[2], inner)
-        elseif ex.head === :generator
-            inner = copy(bound)
-            for sp in ex.args[2:end]
-                _jax_generator_spec_reads!(out, sp, inner)
-            end
-            return _jax_symbols_read!(out, ex.args[1], inner)
-        elseif ex.head === :flatten && length(ex.args) == 1
-            return _jax_symbols_read!(out, ex.args[1], bound)
-        elseif ex.head === :local
-            for a in ex.args
-                if Meta.isexpr(a, :(=), 2)
-                    _jax_symbols_read!(out, a.args[2], bound)
-                    _jax_target_type_reads!(out, a.args[1], bound)
-                    _jax_binder_names!(bound, a.args[1])
-                else
-                    _jax_binder_names!(bound, a)
-                end
-            end
-            return out
-        elseif ex.head === :(=) && length(ex.args) == 2
-            lhs, rhs = ex.args
-            if Meta.isexpr(lhs, :call) && !isempty(lhs.args)
-                lhs.args[1] isa Symbol && push!(bound, lhs.args[1])
-                inner = copy(bound)
-                for p in lhs.args[2:end]
-                    _jax_target_type_reads!(out, p, inner)
-                    _jax_binder_names!(inner, p)
-                end
-                return _jax_symbols_read!(out, rhs, inner)
-            elseif Meta.isexpr(lhs, :ref)
-                _jax_symbols_read!(out, lhs, bound)
-                return _jax_symbols_read!(out, rhs, bound)
-            end
-            _jax_symbols_read!(out, rhs, bound)
-            _jax_target_type_reads!(out, lhs, bound)
-            _jax_binder_names!(bound, lhs)
-            return out
-        elseif ex.head in (:if, :elseif)
-            _jax_symbols_read!(out, ex.args[1], bound)
-            b1 = copy(bound)
-            _jax_symbols_read!(out, ex.args[2], b1)
-            if length(ex.args) >= 3
-                b2 = copy(bound)
-                _jax_symbols_read!(out, ex.args[3], b2)
-                union!(bound, b1, b2)
-            else
-                union!(bound, b1)
-            end
-            return out
-        end
-        _each(a -> _jax_symbols_read!(out, a, bound), ex.args)
-    end
-    out
-end
+const _jax_binder_names! = Emission.binder_names!
+const _jax_symbols_read! = Emission.symbols_read!
 
 # `prepare_data` and the functions over its results; returns the metadata
 # constants `INPUTS` (the functions' parameters) and `PREPARED` (each
