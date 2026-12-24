@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.301
+## 0.2.303
 
 - **Breaking:** `@kernel` refuses a statement that writes into an array it did
   not make: another statement's, an input of the kernel, or one that comes from
@@ -46,7 +46,7 @@ are recorded in the git history only.
   name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
   are not found, such as those of a function without `!` in its name.
 
-## 0.2.300
+## 0.2.302
 
 - **Faster:** `cpp_source` writes these as plain C++ would be written.
   - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
@@ -68,6 +68,46 @@ are recorded in the git history only.
   wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
   count the value does not need, or an array of which the value needs only the size.
   The compiler passed an arbitrary value for it.
+
+## 0.2.301
+
+- `jax_source` and `cpp_source` of a loop whose body assigns the loop's own
+  variable. In Julia each pass binds the variable anew, and
+  `for i in a, j in b` binds both `i` and `j` anew in every pass. JAX kept an
+  assigned `i` for the next `j`, so its numbers were wrong without an error;
+  C++ did not compile, or was wrong too for a pattern such as
+  `for (i, v) in enumerate(x), j in b`. Both now give the numbers of `prepare`,
+  also with `break` and with inner ranges that read `i`.
+- `jax_source` of a loop whose body declares a name `local` that another
+  variable outside the loop has too: the outer one keeps its value. It took the
+  value of the last pass, also in loops over data that is known before the
+  kernel runs.
+- A loop that does neither is printed as before.
+
+## 0.2.300
+
+- **Faster:** `js_source` modules no longer repeat work whose size grows with the
+  data, and no longer build arrays only to read them once. Export a module again
+  to get this. No call changes.
+  - Work in a scan step that reads only shared values, such as `mu[rows]`, runs
+    once before the loop. It ran at every step.
+  - `reshape(x, m, n) * v` and `X' * v` read `x` and `X` where they are. A matrix
+    is built only where something else reads one.
+  - A `for` loop over a range, and `sum(f(i) for i in 1:n)`, create no array per
+    pass.
+  - Work on shared values inside a branch of a plate or scan, such as
+    `x > 0 ? shape * log(rate) - rate * x : -Inf`, runs when a row first takes
+    the branch, not for every row. A branch that no row takes still runs nothing
+    and raises nothing.
+  - Matrix products, `sum`, `maximum`, `minimum` and `dot` of matrices, and the
+    checks of array inputs take fewer steps.
+- **Faster:** `flatppl_source` text for two forms. Emit the text again to get this.
+  - A scan whose step sums over its own history, such as
+    `sum(phi[k] * earlier[p+t-k] for k in 1:p; init = 0.0)`, keeps only the
+    values the sum reads. It carried the whole path through every step, so the
+    work grew with the square of the number of steps.
+  - Work on shared values inside a branch of a plate is written once, under one
+    condition for all rows (`lany`). It was written once per row.
 
 ## 0.2.299
 
