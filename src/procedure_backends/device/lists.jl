@@ -244,16 +244,20 @@ end
     value.before >= l.entries.before ? value : copy(value)
 @inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::AbstractVector) where {T} =
     store_all!(allocate(l.arena, T, size(value)), value)
-# What a cell took is given back, except for `values`: its vector, and what later cells read.
+# What a cell took is given back, except for `values`: its vector, and what later cells
+# read. For a plate of numbers nothing changes.
+@inline gives_back(cells) = false
+@inline gives_back(::ArrayList) = true
 @inline cell_mark(arena, cells) = nothing
 @inline cell_mark(arena, cells::ArrayList) = mark(arena)
-@inline cell_kept(arena, cells, top, values) = values
-@inline cell_kept(arena, cells::ArrayList, top, values) = _compact(arena, top, values, _move_each!)
+@inline cell_kept(arena, top, values) = _compact(arena, top, values, _move_each!)
 
 # Where the vectors follow each other they are the list. Something that later cells read
 # can stand between them: then they are copied.
 @inline function packed(l::ArrayList{<:Any,<:ArenaArray{T}}) where {T}
     arena, n = l.arena, length(l)
+    # Without storage for a cell, its places are not written.
+    status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), l.ends, 0, 0)
     from, total, together = n == 0 ? 0 : _read(l.ends, n + 1), 0, true
     for k in 1:n
         first_entry = _read(l.ends, n + k)
