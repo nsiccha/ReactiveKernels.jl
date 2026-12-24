@@ -11695,6 +11695,7 @@ function _jax_traceable_body(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
     # A Vararg source's last formal is the tuple of the trailing arguments.
     inputs = _traceable_arguments(source, args, rest -> _jax_call_positional(ctx, tuple, rest))
     inputs === nothing && return nothing
+    inputs = _PyVal[v for v in inputs]
     names = collect(Symbol, names)
     length(source) >= 9 && !isempty(source[9]) &&
         return _jax_default_forward(f, source, names, inputs, kw)

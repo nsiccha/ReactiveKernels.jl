@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.298
+
+- **Fixed:** `jax_source(spec; data)` failed with a `MethodError` in
+  `_host_function_call` where the data preparation calls a `@traceable` function with
+  a variable number of arguments, `total(args::Vararg{Any,N}) where {N} = ...`. It
+  failed since commit `2393c13a3` of 0.2.288.
+
 ## 0.2.297
 
 - **Fixed:** a `js_source` module could return a wrong number, without an error,
