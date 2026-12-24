@@ -12,6 +12,7 @@ using Random: Xoshiro
 using Distributions: Exponential, Normal, logpdf
 import DifferentiationInterface as DI
 import Enzyme
+import MutatingFunctions
 
 @testset "Normal emission shared scale guard" begin
     DK = ReactiveKernelsDistributionKernels.DistributionKernelSources
@@ -181,9 +182,9 @@ end
 end
 
 
-# With more than two states the probability laws weigh each step in
-# probability space, shifted before the step, and fall back to the log-space fold where the
-# shifted sum underflows. Against the log-weights law at the logarithms of the
+# With two or more states the probability laws weigh each step in
+# probability space and fall back to the log-space fold where a weight may have
+# underflowed. Against the log-weights law at the logarithms of the
 # weights (the same paths, summed in log space): values to 1e-12 relative and
 # Enzyme Reverse gradients to 1e-10, where that law's gradient is finite (at a
 # zero weight its log is -Inf, and the derivative of its logarithm is not).
@@ -245,6 +246,53 @@ end
         @test law(log_emissions, moves, initial) ≈ hmm_path_reference(log_emissions,
             (i, j, t) -> moves[i, j], initial) rtol=1e-13
     end
+
+    # Two states. The first loses its weight to underflow and leads again
+    # later: nothing moves into it, so no later step restores what a dropped
+    # weight would have lost, and the whole pass takes the log-space fold.
+    underflowing = [0.0 0.0; -900.0 0.0; 0.0 -700.0; 0.0 -700.0; 0.0 -1.0]
+    one_way = [1.0 0.0; 0.0 1.0]
+    for moves in (one_way, [1.0 0.0; 1e-3 0.999], [0.9 0.1; 0.0 1.0])
+        @test law(underflowing, moves, [0.5, 0.5]) ≈ hmm_path_reference(underflowing,
+            (i, j, t) -> moves[i, j], [0.5, 0.5]) rtol=1e-13
+        @test agrees(underflowing, moves, [0.5, 0.5])
+    end
+    # The same emissions with moves both ways, where dropping it is harmless.
+    @test agrees(underflowing, [0.7 0.3; 0.2 0.8], [0.6, 0.4])
+    # A zero of the model is no lost weight: a chain that only moves forward,
+    # started in its first state.
+    @test agrees([-1.0 -2.0; -3.0 -0.5; -2.0 -0.1], [0.8 0.2; 0.0 1.0], [1.0, 0.0])
+    @test agrees([-1.0 -2.0; -3.0 -0.5; -2.0 -0.1], one_way, [0.0, 1.0])
+    # Weights are used as given, so their products can leave Float64's range
+    # in either direction.
+    for scale in (1e-320, 1e-300, 1e-40, 1e40, 1e250)
+        moves = scale .* [0.7 0.3; 0.2 0.8]
+        @test law(underflowing, moves, [0.6, 0.4]) ≈
+            law(underflowing, [0.7 0.3; 0.2 0.8], [0.6, 0.4]) + 4log(scale) rtol=1e-4
+        scale >= 1e-300 && @test agrees(underflowing, moves, [0.6, 0.4])
+    end
+    # Long enough to rescale many times, with either state ahead.
+    long = [-0.5(3sin(t) - (-1)^k)^2 for t in 1:3000, k in 1:2]
+    @test agrees(long, [0.7 0.3; 0.2 0.8], [0.6, 0.4])
+    @test agrees(long, 0.01 .* [0.7 0.3; 0.2 0.8], [0.6, 0.4])
+    # Impossible under one state, then under both.
+    @test agrees([0.0 -Inf; -Inf 0.0; -1.0 -2.0], [0.7 0.3; 0.2 0.8], [0.6, 0.4])
+    @test law([0.0 -1.0; -Inf -Inf; -1.0 -2.0], [0.7 0.3; 0.2 0.8], [0.6, 0.4]) == -Inf
+    @test isnan(law([0.0 -1.0; NaN -1.0], [0.7 0.3; 0.2 0.8], [0.6, 0.4]))
+
+    # Once prepared, the two-state pass allocates nothing.
+    allocated(f, args...) = @allocated f(args...)
+    args = (long, [0.7 0.3; 0.2 0.8], [0.6, 0.4])
+    kernel = prepare_nonallocating(hmm_logdensity, args...;
+        have = (:log_emissions, :transition, :initial))
+    gradient_operator = prepare_ad(kernel, backend, args...; active = :log_emissions)
+    destination = zero(long)
+    for _ in 1:2
+        kernel(args...)
+        ad_value_and_gradient!(gradient_operator, destination, args...)
+    end
+    @test allocated(kernel, args...) == 0
+    @test allocated(ad_value_and_gradient!, gradient_operator, destination, args...) == 0
 
     # A weight whose logarithm would throw still throws.
     @test_throws DomainError law(zeros(3, 2), [1.2 -0.2; 0.5 0.5], [0.5, 0.5])

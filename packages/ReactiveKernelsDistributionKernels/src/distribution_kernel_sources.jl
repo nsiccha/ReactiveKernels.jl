@@ -2602,10 +2602,10 @@ end
 # `log_transition` and `log_initial` on the log scale, as a model whose weights
 # are defined there (a per-step log-softmax, say) states them: no probability
 # is formed, so it is neither rounded nor taken back to the log scale. The
-# probability laws with more than two states weigh each step in probability
-# space instead (below, `_hmm_forward`) and agree with their twins at the logarithms of their
-# weights to rounding; their state posteriors are the twins' at those
-# logarithms.
+# probability laws with two or more states weigh each step in probability
+# space instead (below, `_hmm_forward` and `_hmm_pair_logdensity`) and agree
+# with their twins at the logarithms of their weights to rounding; their state
+# posteriors are the twins' at those logarithms.
 #
 # The pass is one history scan over the (step, state) cells: a cell reads the
 # previous step's K cells from the scan's own output, so no step allocates a
@@ -2780,19 +2780,96 @@ end
     return forward
 end
 
+# Two states need no history. The carry holds the weight with which the paths
+# so far enter each state of the next step, in probability space, starting
+# from the initial weights. A step multiplies in its emissions and moves on.
+# It divides out its larger emission, whose logarithm joins the total, so it
+# takes one `exp`, of minus the distance between the two log emissions. Both
+# choices of the larger emission give the same function of the emissions, so a
+# tie keeps the exact derivative. The weights are rescaled, with one `log`,
+# only where their sum leaves [2^-300, 2^300], and at the last step.
+#
+# A weight too small for Float64 is dropped only where no later step can tell.
+# If every transition weight is within 2^100 of the largest, each state's next
+# weight comes from the larger one to far below rounding. Otherwise a small
+# weight can still lead later on, and the pass returns NaN when it meets one
+# below 2^-600 that is not a zero of the model. It also returns NaN at a sum
+# outside [2^-500, 2^500], whose reciprocal's derivative may not fit in
+# Float64, and restarts there from unit weights: reverse mode also runs
+# through a pass whose value is not used, and a weight or reciprocal that is
+# not finite would turn its zero sensitivities into NaN. `hmm_logdensity` then
+# takes the log-space law, as it does wherever this pass is not finite (an
+# observation impossible under both states, say).
+ReactiveKernels.@_record_source @inline _hmm_pair_unscaled(total) =
+    !(0x1p-300 <= total <= 0x1p300)
+ReactiveKernels.@_record_source _hmm_pair_mixes(transition) = isempty(transition) ||
+    0 < maximum(transition) * 0x1p-100 <= minimum(transition)
+# A state's weight after its emission, and the weight with which the next step
+# enters a state, `total` = a * from_a + b * from_b: lost if tiny although some
+# path has it.
+ReactiveKernels.@_record_source @inline _hmm_pair_lost(weight, entering, log_emission) =
+    weight < 0x1p-600 && entering != 0 && log_emission > -Inf
+ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from_b) =
+    total < 0x1p-600 && !((a == 0 || from_a == 0) && (b == 0 || from_b == 0))
+
+@kernel _hmm_pair_logdensity(log_emissions, transition, initial) = begin
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, 2)
+    shaped_transition = _hmm_checked_transition(transition, 2, T)
+    checked_transition = isempty(shaped_transition) ||
+        !(minimum(shaped_transition) < 0) ? shaped_transition :
+        throw(DomainError(minimum(shaped_transition),
+            "transition weights must be nonnegative"))
+    mixes = _hmm_pair_mixes(checked_transition)
+    steps = scan(1:T; init = (a = initial[1], b = initial[2])) do carry, t
+        gap = checked_emissions[t, 2] - checked_emissions[t, 1]
+        second = gap > 0
+        smaller = exp(second ? -gap : gap)
+        a = carry.a * (second ? smaller : 1.0)
+        b = carry.b * (second ? 1.0 : smaller)
+        total = a + b
+        usable = 0x1p-500 <= total <= 0x1p500
+        rescale = t == T || _hmm_pair_unscaled(total)
+        # Chosen before dividing: an unusable sum reaches no reciprocal, whose
+        # derivative divides by its square even where the quotient is unused.
+        divisor = usable && rescale ? total : 1.0
+        factor = inv(divisor)
+        now_a = usable ? a * factor : 1.0
+        now_b = usable ? b * factor : 1.0
+        # No step follows the last: its weights stay where they are.
+        a_to_a = t == T ? 1.0 : _hmm_at(checked_transition, 1, 1, t)
+        b_to_a = t == T ? 0.0 : _hmm_at(checked_transition, 2, 1, t)
+        a_to_b = t == T ? 0.0 : _hmm_at(checked_transition, 1, 2, t)
+        b_to_b = t == T ? 1.0 : _hmm_at(checked_transition, 2, 2, t)
+        next_a = now_a * a_to_a + now_b * b_to_a
+        next_b = now_a * a_to_b + now_b * b_to_b
+        lost = !usable || !mixes && (
+            _hmm_pair_lost(now_a, carry.a, checked_emissions[t, 1]) ||
+            _hmm_pair_lost(now_b, carry.b, checked_emissions[t, 2]) ||
+            _hmm_pair_lost(next_a, now_a, a_to_a, now_b, b_to_a) ||
+            _hmm_pair_lost(next_b, now_a, a_to_b, now_b, b_to_b))
+        larger = second ? checked_emissions[t, 2] : checked_emissions[t, 1]
+        ((a = next_a, b = next_b),
+         larger + (lost ? NaN : rescale ? log(divisor) : 0.0))
+    end
+    return sum(steps)
+end
+
 @kernel hmm_logdensity(log_emissions, transition, initial) = begin
     K = length(initial)
     T = size(log_emissions, 1)
     log_initial = log.(initial)
-    # For K <= 2 the pairwise fold already uses at most K exp/log1p pairs
-    # per step. Scaling cannot reduce that work, and would add a second
-    # history column and the maximum reductions. Keep the smaller pass.
-    # K remains a runtime input, and only the selected scan executes.
-    return if K <= 2
-        hmm_log_weights_logdensity(log_emissions, log.(transition), log_initial)
-    else
+    # K remains a runtime input: the program is the same for every size of the
+    # data, and only the selected scans run. The two-state pass is NaN where
+    # the log-space law has to answer; one state always takes that law.
+    weighed = K == 2 ? _hmm_pair_logdensity(log_emissions, transition, initial) : NaN
+    return if K > 2
         forward = _hmm_forward(log_emissions, transition, log_initial)
         T == 0 ? 0.0 : _hmm_total(forward.alpha, (T - 1) * K, K)
+    elseif isfinite(weighed)
+        weighed
+    else
+        hmm_log_weights_logdensity(log_emissions, log.(transition), log_initial)
     end
 end
 
