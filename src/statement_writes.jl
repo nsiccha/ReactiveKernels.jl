@@ -204,8 +204,8 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif head in (:if, :elseif)
         follow(args[1])
         parts = [_inner_scope(scope) for _ in args[2:end]]
-        arrays = union(Symbol[], (follow(a, part) for (a, part) in zip(args[2:end], parts))...)
-        staying = [part for (a, part) in zip(args[2:end], parts) if !_leaves(a)]
+        arrays = union(Symbol[], (follow(a, part) for (a, part) in _zip(args[2:end], parts))...)
+        staying = [part for (a, part) in _zip(args[2:end], parts) if !_leaves(a)]
         _join_scopes!(scope, values, staying...; perhaps = length(args) == 2)
         return arrays
     elseif head in (:&&, :||)
