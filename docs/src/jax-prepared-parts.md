@@ -22,7 +22,8 @@ occursin("total_data1 = ssp.gammaln(y + 1)", source.text)
 after its statement. `prepare_data` returns it with the other inputs, so
 calls stay the same. An input that only such parts read is no longer among
 them; `keep = (:y,)` returns it as well. The cells of a top-level plate over
-data are split the same way, with one number per cell.
+data are split the same way, with one number per cell. A part that is one
+number, `sum(E)` in `scale * sum(E)`, is a NumPy scalar, not an array.
 
 A part must give floating-point numbers. These stay in the functions:
 
