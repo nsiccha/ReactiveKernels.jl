@@ -319,6 +319,36 @@ end
     @test Core.eval(author, :(prepare(response)((; scale = [2.0]), (; times = [3.0]), -0.5, [-1.0]))) == 10.0
 end
 
+# A default argument is computed at a call, an inverse beside its method's statements.
+@testset "refused: $(name)" for (name, written, whose, definition) in (
+    ("in a default", :x, "an argument of the kernel", :(@kernel k(x::V, s = sum(x .+= 1.0)) = begin y = sum(x) + s end)),
+    ("in a keyword's default", :x, "an argument of the kernel", :(@kernel k(x::V; s = begin x[1] = 0.0; 1.0 end) = begin y = sum(x) + s end)),
+    ("in a default of an object", :x, "an argument of the kernel", :(@kernel k(x::V, s = sort!(x)) = begin
+        total(b::Float64)::Float64 = sum(s) + b
+    end)),
+    ("in an inverse", :z, "the inverse of endpoint `forward` receives", :(@kernel k(shift::Float64) = begin
+        forward(x::V)::V = x .+ shift
+        inv(forward, z::V)::V = (z .-= shift)
+    end)),
+    ("in a method's result", :x, "endpoint `raised` receives", :(@kernel k() = begin
+        raised(x::V)::Float64 = sum(x .+= 1.0)
+    end)))
+    message = refusal(definition)
+    @test occursin("writes into `$written`", message) && occursin(whose, message)
+end
+@kernel with_defaults(x::V, s = begin a = copy(x); a[1] = 0.0; sum(a) end; t::Float64 = 2.0) = begin
+    y = sum(x) + s + t
+end
+@kernel shifted_object(shift::Float64) = begin
+    forward(x::V)::V = x .+ shift
+    inv(forward, z::V)::V = begin z .- shift end
+end
+@testset "a default and an inverse may write into arrays of their own" begin
+    x = [1.0, 2.0]
+    @test prepare(with_defaults)(x) == 7.0 && x == [1.0, 2.0]
+    @test prepare(extract(shifted_object; have = (:forward, :shift), want = :x))([5.0, 6.0], 1.0) == [4.0, 5.0]
+end
+
 @testset "a declared effect stays the author's" begin
     declared = @kernel begin
         w::V

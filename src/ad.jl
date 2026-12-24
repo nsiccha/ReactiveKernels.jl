@@ -757,11 +757,11 @@ end
 @inline _ad_na_column_operand(cache, ax, x::Base.Broadcast.Broadcasted) =
     _ad_na_column_operands(cache, ax, x.args)
 @inline _ad_na_column_operand(cache, ax, x::LinearAlgebra.AdjOrTransAbsVec) =
-    length(ax) == 2 && Base.axes(x, 2) == ax[2] && !Base.mightalias(cache, x)
+    length(ax) == 2 && Base.axes(x, 2) == ax[2] && !_shares_storage(cache, x)
 @inline _ad_na_column_operand(cache, ax, x::AbstractArray{<:Any,M}) where {M} =
     M <= length(ax) && IndexStyle(x) isa IndexLinear &&
     Base.axes(x) == ntuple(d -> ax[d], Val(M)) &&
-    (x === cache || !Base.mightalias(cache, x))
+    (x === cache || !_shares_storage(cache, x))
 @inline _ad_na_column_operand(cache, ax, x) = false
 
 # An operand's entries along one column: `x[offset + i]` is its entry at the
@@ -4455,7 +4455,7 @@ _ad_shares_memory(x::Base.RefValue, held, ids) =
 function _ad_shares_memory(x::AbstractArray, held, ids)
     held === () && return false
     _ad_holds_no_storage(eltype(x)) &&
-        return _ad_any_array(Base.mightalias, x, held)
+        return _ad_any_array(_shares_storage, x, held)
     # Comparing every row of a ragged seed with every cached row is quadratic.
     # Index the storage identities used by mightalias, including the outer array
     # and view parents. Refill the index as rows can change per call.
@@ -4476,6 +4476,7 @@ _ad_storage_match(ids, a) = any(id -> haskey(ids, id), Base.dataids(a))
 # capturing it (or a Set wrapper) on each visit to a nested cell's tables.
 function _ad_any_array(f::F, x, a::AbstractArray) where {F}
     f(x, a) && return true
+    _hides_storage(typeof(a)) && return _ad_any_field(f, x, a)
     _ad_holds_no_storage(eltype(a)) && return false
     # A scratch slot can be empty until its cell first runs. Later slots
     # can already hold arrays that overlap an input.
@@ -4484,6 +4485,9 @@ function _ad_any_array(f::F, x, a::AbstractArray) where {F}
     end
     false
 end
+# An array type that hides what it stores (`_hides_storage`) holds what its fields do.
+@generated _ad_any_field(f::F, x, a::A) where {F,A} =
+    _ad_fields_check(A, :a, _ad_held_leaf, _ad_inline_immutable)
 # Element `i` of `a`, read in place like a field.
 @generated _ad_any_element(f::F, x, a::A, i) where {F,A} = Expr(:block,
     :(element = a[i]),

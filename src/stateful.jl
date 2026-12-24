@@ -81,6 +81,9 @@ struct ReactiveProgram{H,G,V,IN,OUT,C}
     index::Dict{ValueId,Int}
     dependents::Vector{Vector{Int}}
     sources::BitVector
+    # The slots whose array the next evaluation of their recipe fills again. Such a
+    # slot only ever holds an array that its state made (`_own_result`).
+    inplace::BitVector
     plan::Plan
     # The plates whose cells a change to some elements of a HAVE array reruns
     # one by one (`_CellPlate`, stateful_cells.jl); `()` for none.
@@ -121,6 +124,10 @@ mutable struct CompiledReactiveState{P,S}
     valid::BitVector
     frozen::BitVector
     stack::Vector{Int}
+    # The array the state made for each slot when it was copied, or `nothing`.
+    # `copyto!` writes only into those. Any other array a slot holds can be the
+    # caller's, a recipe's own or the array of another slot.
+    own::Vector{Any}
     cellstate::_CellState
 end
 
@@ -215,11 +222,16 @@ function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
         # The helper's RETURN is stored unconditionally: `apply!!`-style helpers
         # mutate-and-return the cache, or return a fresh object on resize / an
         # immutable / a shape change, and either must land back in the slot.
+        # `_own_result` copies a fresh object that is an operand's own array: the next
+        # evaluation would otherwise fill that operand.
+        own_result = GlobalRef(@__MODULE__, :_own_result)
         push!(body.args, quote
             if !__valid__[$slot_index]
-                __slots__[$slot_index][] = isassigned(__slots__[$slot_index]) ?
-                    __cache_apply__(__slots__[$slot_index][], __callables__[$k], $(args...)) :
-                    __callables__[$k]($(args...))
+                __slots__[$slot_index][] = $own_result(__slots__[$slot_index],
+                    isassigned(__slots__[$slot_index]) ?
+                        __cache_apply__(__slots__[$slot_index][], __callables__[$k], $(args...)) :
+                        __callables__[$k]($(args...)),
+                    $(args...))
                 __valid__[$slot_index] = true
             end
         end)
@@ -522,6 +534,7 @@ function _prepare_reactive_program(graph::Graph, have, want, cache_apply, is_mut
         for value in values
     )
 
+    inplace = BitVector(i in mutating_slots for i in eachindex(values))
     dependents = _state_dependencies(selected, index)
     source_ids = Set(canon_id(graph, value.id) for value in selected.have)
     sources = BitVector(canon_id(graph, value.id) in source_ids for value in values)
@@ -538,6 +551,7 @@ function _prepare_reactive_program(graph::Graph, have, want, cache_apply, is_mut
         index,
         dependents,
         sources,
+        inplace,
         selected,
         cells,
     )
@@ -608,6 +622,7 @@ function (program::ReactiveProgram)(args...; frozen = nothing)
         BitVector(index <= source_count for index in 1:count),
         falses(count),
         Vector{Int}(undef, count),
+        Vector{Any}(nothing, count),
         _CellState(count, !isempty(program.cells)),
     )
     if frozen !== nothing
@@ -841,7 +856,7 @@ function assign!(state::CompiledReactiveState, handle::ReactiveValue{I,T}, value
     _check_handle(state, handle)
     state.frozen[I] && throw(ArgumentError(
         "assign! cannot override frozen slot $I; unfreeze! first"))
-    _tuple_slot(state.slots, Val(I))[] = value
+    _install!(state, handle, value)
     state.valid[I] = true
     _note_override!(state, I)
     _invalidate_dependents!(state, I)
@@ -869,13 +884,37 @@ function assign!(f, state::CompiledReactiveState, handle::ReactiveValue{I,T}) wh
     end
 end
 
+# Put a value of the caller into a slot. After `unfreeze!`, an in-place slot is
+# filled again, so it takes a copy.
+@inline function _install!(state::CompiledReactiveState, handle::ReactiveValue{I,T}, value) where {I,T}
+    _tuple_slot(state.slots, Val(I))[] =
+        state.program.inplace[I] ? _own_slot_value(T, convert(T, value)) : value
+    nothing
+end
+
+# Whether `value`, in slot `I`, shares memory with another slot that is written in
+# place: by its recipe, or by `mutate!` of a HAVE value.
+@generated function _shares_written_slot(state::CompiledReactiveState{P,S}, ::ReactiveValue{I},
+                                         value::V) where {P,S,I,V}
+    isbitstype(V) && return false
+    foldr((i, rest) -> i == I ? rest : quote
+              (state.program.inplace[$i] || state.program.sources[$i]) &&
+                  isassigned(state.slots[$i]) &&
+                  _slots_share(state.slots[$i][], value) || $rest
+          end, 1:fieldcount(S); init = false)
+end
+_slots_share(written, value) = _replicated_aliases(written, (value,))
+
 "Freeze the current value of a derived slot as an authoritative cut point."
 function freeze!(state::CompiledReactiveState, handle::ReactiveValue{I}) where {I}
     _check_handle(state, handle)
     state.program.sources[I] && throw(ArgumentError(
         "ReactiveProgram HAVE values are already authoritative; use set!",
     ))
-    get!(state, handle)
+    value = get!(state, handle)
+    # A view of another slot's array would change with that slot.
+    _shares_written_slot(state, handle, value) &&
+        (_tuple_slot(state.slots, Val(I))[] = _own_slot_value(valtype(handle), value))
     state.frozen[I] = true
     state
 end
@@ -887,7 +926,7 @@ function freeze!(state::CompiledReactiveState, handle::ReactiveValue{I}, value) 
         "ReactiveProgram HAVE values are already authoritative; use set!",
     ))
     _invalidate_dependents!(state, I)
-    _tuple_slot(state.slots, Val(I))[] = value
+    _install!(state, handle, value)
     state.valid[I] = true
     state.frozen[I] = true
     _note_override!(state, I)
@@ -919,7 +958,10 @@ end
 _handle_tuple(values::Tuple) = values
 _handle_tuple(values::AbstractVector) = Tuple(values)
 
-"Checkpoint valid derived values for a later `program(...; frozen=cp)` instance."
+"""
+Checkpoint valid derived values for a later `program(...; frozen=cp)` instance. The
+checkpoint holds copies, so it stays as it is while the state goes on.
+"""
 function checkpoint(state::CompiledReactiveState, values)
     result = Dict{ValueId,Any}()
     for value in _handle_tuple(values)
@@ -928,28 +970,54 @@ function checkpoint(state::CompiledReactiveState, values)
         state.program.sources[_slot_index(handle)] && throw(ArgumentError(
             "checkpoint stores derived cut points; pass HAVE values to the new program instance",
         ))
-        result[canon_id(state.program.graph, handle.value.id)] = get!(state, handle)
+        result[canon_id(state.program.graph, handle.value.id)] =
+            _own_slot_value(valtype(handle), get!(state, handle))
     end
     result
 end
 
-_copy_slot_value(value::AbstractArray) = copy(value)
-_copy_slot_value(value) = value
-
-function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
-    axes(destination) == axes(source) || return copy(source)
-    copyto!(destination, source)
-    destination
+# A copy of a slot's value that shares no array with it, at any depth. Programs and
+# names are not state.
+_copy_value(x::Union{Function,Type,Module,Symbol,AbstractString,
+                     KernelSpec,PreparedKernel,Plan,Graph}) = x
+_copy_value(x::Array) = isbitstype(eltype(x)) ? copy(x) : deepcopy(x)
+_copy_value(x::SubArray) = isbitstype(eltype(x)) ? copy(x) : deepcopy(copy(x))
+_copy_value(x::Union{Tuple,NamedTuple}) = map(_copy_value, x)
+_copy_value(x) = deepcopy(x)
+function _own_slot_value(::Type{T}, x) where {T}
+    isbitstype(typeof(x)) && return x
+    y = _copy_value(x)
+    y isa T ? y : deepcopy(x)::T
 end
-_copy_slot_value!(destination, source) = source
 
-@generated function _copy_slots(slots::S, valid::BitVector) where {S<:Tuple}
+# What an in-place slot stores: the recipe's result, or a copy where that is an array
+# of the operands, as `A * x` is for a matrix type whose product returns `x`.
+@inline function _own_result(slot::Base.RefValue{T}, result, args...) where {T}
+    isassigned(slot) && slot[] === result && return result
+    _slots_share(result, args) ? _own_slot_value(T, convert(T, result)) : result
+end
+
+# `source` in the array the state made for this slot, or in one of its own.
+@inline _copy_into_slot(::Type{T}, destination, source) where {T} = _own_slot_value(T, source)
+@inline function _copy_into_slot(::Type{T}, destination::AbstractArray,
+                                 source::AbstractArray) where {T}
+    isbitstype(eltype(source)) && eltype(destination) === eltype(source) &&
+        axes(destination) == axes(source) || return _own_slot_value(T, source)
+    copyto!(destination, source)
+end
+@inline _note_own!(own, index, value) = nothing
+@inline _note_own!(own, index, value::AbstractArray) =
+    (own[index] === value || (own[index] = value); nothing)
+
+@generated function _copy_slots(slots::S, valid::BitVector, own::Vector{Any}) where {S<:Tuple}
     body = Expr(:tuple)
     for (index, slot_type) in enumerate(S.parameters)
         value_type = slot_type.parameters[1]
         push!(body.args, quote
             if valid[$index]
-                Ref{$value_type}(_copy_slot_value(slots[$index][]))
+                value = _own_slot_value($value_type, slots[$index][])
+                _note_own!(own, $index, value)
+                Ref{$value_type}(value)
             else
                 Ref{$value_type}()
             end
@@ -958,20 +1026,24 @@ _copy_slot_value!(destination, source) = source
     body
 end
 
-@generated function _copy_slots!(destination::D, source::S,
-                                 destination_valid::BitVector,
-                                 source_valid::BitVector) where {D<:Tuple,S<:Tuple}
+@generated function _copy_slots!(destination::D, source::S, source_valid::BitVector,
+                                 own::Vector{Any}, inplace::BitVector) where {D<:Tuple,S<:Tuple}
     length(D.parameters) == length(S.parameters) ||
         return :(throw(DimensionMismatch("compiled state slot counts differ")))
     body = Expr(:block)
     for index in 1:length(D.parameters)
+        value_type = D.parameters[index].parameters[1]
+        copied = isbitstype(value_type) ? :(source[$index][]) : quote
+            isassigned(destination[$index]) &&
+                (inplace[$index] || own[$index] === destination[$index][]) ?
+                _copy_into_slot($value_type, destination[$index][], source[$index][]) :
+                _own_slot_value($value_type, source[$index][])
+        end
         push!(body.args, quote
             if source_valid[$index]
-                destination[$index][] = if destination_valid[$index]
-                    _copy_slot_value!(destination[$index][], source[$index][])
-                else
-                    _copy_slot_value(source[$index][])
-                end
+                value = $copied
+                _note_own!(own, $index, value)
+                destination[$index][] = value
             end
         end)
     end
@@ -979,19 +1051,34 @@ end
     body
 end
 
+"""
+    copy(state::CompiledReactiveState)
+
+An independent state with the same values. The two share no array.
+"""
 function Base.copy(state::CompiledReactiveState)
     _check_state_version(state)
-    slots = _copy_slots(state.slots, state.valid)
+    own = Vector{Any}(nothing, length(state.own))
+    slots = _copy_slots(state.slots, state.valid, own)
     CompiledReactiveState(
         state.program,
         slots,
         copy(state.valid),
         copy(state.frozen),
         similar(state.stack),
+        own,
         _copy_cellstate(state.cellstate),
     )
 end
 
+"""
+    copyto!(destination::CompiledReactiveState, source::CompiledReactiveState)
+
+Give `destination` the values of `source`, another state of the same program. It
+fills the arrays that `destination` made itself, in an earlier `copy` or `copyto!`
+or as the buffer of a non-allocating recipe. An array that the caller gave to
+`destination` stays as it is, and `destination` goes on with one of its own.
+"""
 function Base.copyto!(destination::CompiledReactiveState,
                       source::CompiledReactiveState)
     _check_state_version(destination)
@@ -999,8 +1086,9 @@ function Base.copyto!(destination::CompiledReactiveState,
     destination.program === source.program || throw(ArgumentError(
         "compiled states belong to different ReactivePrograms",
     ))
-    _copy_slots!(destination.slots, source.slots,
-                 destination.valid, source.valid)
+    destination === source && return destination
+    _copy_slots!(destination.slots, source.slots, source.valid,
+                 destination.own, destination.program.inplace)
     copyto!(destination.valid, source.valid)
     copyto!(destination.frozen, source.frozen)
     _copyto_cellstate!(destination.cellstate, source.cellstate)

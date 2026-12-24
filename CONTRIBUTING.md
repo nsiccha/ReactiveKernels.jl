@@ -16,11 +16,11 @@ Historical placement and a shared repository do not change ownership. Temporary 
 
 ## Pure kernels and generated writes
 
-A kernel is a formula. A statement may write only into arrays it makes itself, and a call must not change its inputs. `@kernel` refuses a statement in which it finds another write. It reads the statement without running it, so it misses some, such as a write in a function whose name does not end in `!`; a `Recipe` built by hand is not checked at all. There the author is responsible. It also refuses a few correct statements, such as a call `f!(x, a)` that only reads `x`; the message says how to write them.
+A kernel is a formula. A statement may write only into arrays it makes itself, and a call must not change its inputs. Random numbers come from a key and a counter. `@kernel` refuses a statement, a default argument or an `inv` definition in which it finds another write, or a draw from one of Julia's random generators. It reads the statement without running it, so it misses some, such as a write in a function whose name does not end in `!`, or a draw in any function; a `Recipe` built by hand is not checked at all. There the author is responsible. It also refuses a few correct statements, such as a call `f!(x, a)` that only reads `x`; the message says how to write them.
 
-Code that ReactiveKernels generates may write into memory, and should where that avoids allocation, as `prepare_nonallocating` does. It writes only into memory that the prepared kernel or the reactive state owns, or that the caller hands over for the result.
+Code that ReactiveKernels generates may write into memory, and should where that avoids allocation, as `prepare_nonallocating` does. It writes only into memory that the prepared kernel or the reactive state owns, or that the caller hands over for the result. Whether two arrays share memory is asked with `_shares_storage`, not `Base.mightalias`, which does not look into every array type.
 
-Iterative and mutating algorithms belong in ReactiveKernelMethods. It owns the state it updates, and takes the formulas in between from ReactiveKernels as pure kernels.
+Iterative and mutating algorithms belong in ReactiveKernelMethods. It owns the state it updates, and takes the formulas in between from ReactiveKernels as pure kernels. Methods with loops are written there, and `Procedures` in ReactiveKernels is the form that their code is generated from.
 
 ## Data-dependent iteration
 

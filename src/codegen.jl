@@ -12959,8 +12959,9 @@ end
 # dispatched at run time, which `type_stability = :error` refuses (snag
 # namedtuple-over-fb8dab52).
 function _replicated_alias(cache::AbstractArray, arg::AbstractArray)
-    Base.mightalias(cache, arg) && return true
-    _replicated_may_contain_array(eltype(arg)) || return false
+    _shares_storage(cache, arg) && return true
+    # The arrays in the fields of a type that hides them have been compared.
+    _replicated_may_contain_array(eltype(arg)) && !_hides_storage(typeof(arg)) || return false
     for item in arg
         _replicated_alias(cache, item) && return true
     end
@@ -12969,7 +12970,7 @@ end
 # An entry of an `Array` may be undefined. It holds no array, and a program that
 # never reads it runs, so the walk passes over it.
 function _replicated_alias(cache::AbstractArray, arg::Array)
-    Base.mightalias(cache, arg) && return true
+    _shares_storage(cache, arg) && return true
     _replicated_may_contain_array(eltype(arg)) || return false
     for i in eachindex(arg)
         isassigned(arg, i) && _replicated_alias(cache, arg[i]) && return true

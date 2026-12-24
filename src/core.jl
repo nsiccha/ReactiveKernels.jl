@@ -1780,13 +1780,16 @@ end
 # function: called with an untyped buffer, one is itself dispatched at run time
 # (Julia 1.10 to 1.13).
 _lane_may_reference(result, @nospecialize(buffer)) = true
-_lane_may_reference(value::Number, @nospecialize(buffer)) = !isbitstype(typeof(value))
+_lane_may_reference(value::Union{Number,Char}, @nospecialize(buffer)) = !isbitstype(typeof(value))
 function _lane_may_reference(result::AbstractArray, @nospecialize(buffer))
     buffer isa _LaneCalleeState && return _lane_state_may_reference(result, buffer)
     # A history's named columns (`_scan_history_columns`) share one slot.
     buffer isa NamedTuple &&
         return any(column -> _lane_may_reference(result, column), values(buffer))
     _lane_mightalias(result, buffer) && return true
+    # Such an array holds what its fields do. A mutable one can hold itself.
+    _hides_storage(typeof(result)) && return ismutabletype(typeof(result)) ||
+        _lane_fields_may_reference(result, buffer, Val(fieldcount(typeof(result))))
     _replicated_may_contain_array(eltype(result)) || return false
     for item in result
         _lane_may_reference(item, buffer) && return true
@@ -1799,7 +1802,7 @@ _lane_may_reference(result::Union{Tuple,NamedTuple}, @nospecialize(buffer)) =
 @inline _lane_fields_may_reference(result, @nospecialize(buffer), ::Val{0}) = false
 @inline _lane_fields_may_reference(result, @nospecialize(buffer), ::Val{N}) where {N} =
     _lane_fields_may_reference(result, buffer, Val(N - 1)) ||
-    _lane_may_reference(getfield(result, N), buffer)
+    isdefined(result, N) && _lane_may_reference(getfield(result, N), buffer)
 # `Base.mightalias` on the untyped buffer was found at run time on every check
 # (about 110 ns, 8 % of a borrowed population read, snag
 # lane-cell-take-e-45c66e49). A slot holds a dense `Array` (`_lane_reuse`),
@@ -1879,7 +1882,7 @@ end
     T = Base.Broadcast.combine_eltypes(ready.f, ready.args)
     isconcretetype(T) || return Base.materialize(ready)
     buffer = _lane_reuse(recycled, T, ax)
-    buffer === nothing && return _lane_keep!(recycled,
+    (buffer === nothing || _broadcast_reads_whole(buffer, ready)) && return _lane_keep!(recycled,
         _native_broadcast_copyto!(similar(ready, T), ready))
     copyto!(buffer, ready)
 end
@@ -3171,6 +3174,12 @@ end
 Register a recipe `(inputs...) --op--> (outputs...)`. `inputs`/`outputs` may be
 a single `Value` or a tuple of `Value`s. Referenced values are auto-registered.
 Returns the `Recipe`.
+
+`op` must be pure: it changes none of its arguments, keeps no state and draws no
+random numbers, and equal arguments give equal results. ReactiveKernels calls it
+where and as often as an output needs it, and shares its result. It does not check
+this, unlike [`@kernel`](@ref), which reads the statements it is given. An `op` that
+is not pure can give wrong numbers.
 """
 function add!(g::Graph; inputs, outputs, op,
               cost::Real = 1.0, cse_key = nothing, effectful::Bool = false,

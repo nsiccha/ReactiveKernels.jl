@@ -963,6 +963,14 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
     for m in endpoints
         _kernel_check_endpoint_statements(m, endpoint_formals[m.name], residual_owner_names, mod)
     end
+    for (target, m) in inverses
+        statements, result = _kernel_endpoint_body_parts(m.body, :inv)
+        values = Set{Symbol}([last(_kernel_endpoint_formals(m))[1]; residual_owner_names])
+        for raw in [statements; result]
+            _check_statement_writes(raw, mod, values, name ->
+                string("which the inverse of endpoint `", target, "` receives"))
+        end
+    end
     endpoint_returns = _symbol_dict(Any, (m.name => _kernel_endpoint_return_type(m.signature) for m in endpoints))
     inverse_targets = Dict{Symbol,Tuple{Symbol,Any}}()
     for m in endpoints

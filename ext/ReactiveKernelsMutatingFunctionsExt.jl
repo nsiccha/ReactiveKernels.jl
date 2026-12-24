@@ -644,7 +644,15 @@ end
 function _cache_apply!(slot::Base.RefValue{S}, op::F, args::Tuple) where {S,F}
     R = _operands_step_type(S, op, args)
     R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args)
-    slot[] = _apply_operands!!(slot[], op, args)
+    cache = slot[]
+    result = _apply_operands!!(cache, op, args)
+    _keep_result!(slot, cache, op, result, args)
+end
+
+# A new result becomes the slot's buffer, unless it is an array of the caller.
+@inline function _keep_result!(slot, cache, op, result, args)
+    result === cache || !ReactiveKernels._keeps_result(op, result, args) || (slot[] = result)
+    result
 end
 
 # A slot whose value type preparation could not infer (`Ref{Any}`) is read as
@@ -657,8 +665,7 @@ end
     cache = slot[]
     result = cache isa R ? _apply_operands!!(cache, op, args) :
         _apply_operands!!(nothing, op, args)
-    slot[] = result
-    result
+    _keep_result!(slot, cache, op, result, args)
 end
 
 # A tuple or factor wrapper lives boxed in its `Union{Nothing,T}` slot.
@@ -668,7 +675,7 @@ end
                               args::Vararg{Any,N}) where {T<:Union{Tuple,LinearAlgebra.Cholesky,LinearAlgebra.LowerTriangular},N}
     cache = slot[]
     result = _apply_operands!!(cache, op, args)
-    _keeps_buffers(cache, result) || (slot[] = result)
+    _keeps_buffers(cache, result) || _keep_result!(slot, cache, op, result, args)
     result
 end
 
@@ -716,8 +723,7 @@ end
     cache = slot[]
     if cache === nothing
         result = _apply_fixed_operands!!(nothing, op, args)
-        slot[] = result
-        return result
+        return _keep_result!(slot, cache, op, result, args)
     end
     # As in cache_apply!, refine a cell's untyped slot before dispatch.
     R = _operands_step_type(S, op, args)
@@ -726,12 +732,12 @@ end
     result = _apply_fixed_operands!!(cache, op, args)
     # A packed row belongs to its readers alone. Keep a fresh row for the
     # next cell without resizing the old row or any of its shadows.
-    op isa ReactiveKernels._GatherStep{true} && (slot[] = result)
+    op isa ReactiveKernels._GatherStep{true} && _keep_result!(slot, cache, op, result, args)
     # Changing row lengths can change the total without changing the
     # outer input axes that trigger table renewal. Keep the replacement
     # vector only on that change, leaving the old storage intact.
-    op isa ReactiveKernels._ConcatenateStep{typeof(reduce)} && result !== cache &&
-        (slot[] = result)
+    op isa ReactiveKernels._ConcatenateStep{typeof(reduce)} &&
+        _keep_result!(slot, cache, op, result, args)
     result
 end
 @inline cache_fill!(::Base.RefValue{Union{Nothing,K}}, op::ReactiveKernels._KeptGradientStep,
@@ -775,8 +781,8 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), ::ReactiveKernels._C
     slot, op = args[1], args[2]
     result = ReactiveKernels._operands_call(cache_fill!, args)
     if ReactiveKernels._nonalloc_fresh_step(op) && result isa Array &&
-            result isa eltype(slot) && result !== slot[]
-        slot[] = result
+            result isa eltype(slot)
+        _keep_result!(slot, slot[], op, result, Base.tail(Base.tail(args)))
     end
     result
 end
@@ -1013,13 +1019,13 @@ const _LA = ReactiveKernels.LinearAlgebra
 @inline function MutatingFunctions.apply!!(cache::_LA.LowerTriangular{Float64,Matrix{Float64}},
         op::typeof(ReactiveKernels.rk_cholesky_lower), A::StridedMatrix{<:Real})
     L = parent(cache)
-    size(L) == size(A) && !Base.mightalias(L, A) || return op(A)
+    size(L) == size(A) && !ReactiveKernels._shares_storage(L, A) || return op(A)
     ReactiveKernels._rk_cholesky_lower!(L, A)
 end
 @inline function MutatingFunctions.apply!!(cache::_LA.LowerTriangular{Float64,Matrix{Float64}},
         op::typeof(ReactiveKernels.rk_cholesky_lower), A::StridedMatrix{<:Real}, failure::Exception)
     L = parent(cache)
-    size(L) == size(A) && !Base.mightalias(L, A) || return op(A, failure)
+    size(L) == size(A) && !ReactiveKernels._shares_storage(L, A) || return op(A, failure)
     ReactiveKernels._rk_cholesky_lower!(L, A, Returns(failure))
 end
 
@@ -1028,7 +1034,7 @@ end
         cache::Tuple{_LA.LowerTriangular{Float64,Matrix{Float64}},Bool},
         op::typeof(ReactiveKernels.rk_try_cholesky_lower), A::StridedMatrix{<:Real})
     L = parent(cache[1])
-    size(L) == size(A) && !Base.mightalias(L, A) || return op(A)
+    size(L) == size(A) && !ReactiveKernels._shares_storage(L, A) || return op(A)
     ReactiveKernels._rk_try_cholesky_lower!(L, A)
 end
 
@@ -1037,8 +1043,8 @@ end
         T::Union{_LA.LowerTriangular{E,Matrix{E}},_LA.UpperTriangular{E,Matrix{E}}},
         b::StridedArray{E,N}) where {E<:_LA.BlasReal,N}
     x = cache[1]
-    size(x) == size(b) && size(T, 1) == size(b, 1) && !Base.mightalias(x, b) &&
-        !Base.mightalias(x, parent(T)) || return op(T, b)
+    size(x) == size(b) && size(T, 1) == size(b, 1) && !ReactiveKernels._shares_storage(x, b) &&
+        !ReactiveKernels._shares_storage(x, parent(T)) || return op(T, b)
     ReactiveKernels._triangular_regular(T) || return fill!(x, E(NaN)), false
     _LA.ldiv!(T, copyto!(x, b)), true
 end
@@ -1048,7 +1054,7 @@ end
         A::ReactiveKernels._StridedSelfAdjoint) where {T<:_LA.BlasFloat}
     factors = cache.factors
     eltype(A) === T && size(factors) == size(A) &&
-        !Base.mightalias(factors, parent(A)) || return op(A)
+        !ReactiveKernels._shares_storage(factors, parent(A)) || return op(A)
     triangle = A.uplo == 'U' ? :U : :L
     workspace = A isa _LA.Symmetric ? _LA.Symmetric(factors, triangle) :
                                      _LA.Hermitian(factors, triangle)
@@ -1066,7 +1072,7 @@ end
         op::typeof(ReactiveKernels._row_product_parent),
         row::ReactiveKernels._StridedBlasRow{T}, A::StridedMatrix{T}) where {T<:_LA.BlasFloat}
     x = parent(row)
-    if length(cache) == size(A, 2) && !Base.mightalias(cache, x) && !Base.mightalias(cache, A)
+    if length(cache) == size(A, 2) && !ReactiveKernels._shares_storage(cache, x) && !ReactiveKernels._shares_storage(cache, A)
         matrix = row isa _LA.Transpose ? transpose(A) : adjoint(A)
         # `gemv!`'s BLAS call, without its run-time dispatch (core.jl).
         ReactiveKernels._native_mul_gemv(matrix, x) &&
@@ -1124,7 +1130,7 @@ end
 # an operand takes the ordinary result.
 @inline _triangular_solve_fits(cache, A, B) =
     eltype(cache) === promote_type(eltype(A), eltype(B)) && size(cache) == size(B) &&
-    !Base.mightalias(cache, parent(A)) && !Base.mightalias(cache, B)
+    !ReactiveKernels._shares_storage(cache, parent(A)) && !ReactiveKernels._shares_storage(cache, B)
 @inline function MutatingFunctions.apply!!(cache::VecOrMat,
         op::ReactiveKernels._SolveStep{typeof(\)},
         A::ReactiveKernels._StridedTriangular, B::ReactiveKernels._StridedRightHandSide)
@@ -1504,7 +1510,7 @@ end
     T === Base.promote_op(getfield(op, :f), eltype(A)) || return op(A)
     axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) ||
         return op(A)
-    Base.mightalias(cache, A) && return op(A)
+    ReactiveKernels._shares_storage(cache, A) && return op(A)
     _rk_rowreduce_inplace!(getfield(op, :f), cache, A)
     cache
 end
@@ -1514,13 +1520,13 @@ end
 @inline function MutatingFunctions.apply!!(cache::Union{Array{Bool},BitArray},
         op::ReactiveKernels._RowReduceStep{<:ReactiveKernels._Truth}, A::AbstractArray{Bool})
     axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) &&
-        !Base.mightalias(cache, A) || return op(A)
+        !ReactiveKernels._shares_storage(cache, A) || return op(A)
     ReactiveKernels._fill_truth!(getfield(op, :f), cache, A, getfield(op, :dims))
 end
 @inline function MutatingFunctions.apply!!(cache::Array{Bool},
         op::ReactiveKernels._RowReduceStep{<:ReactiveKernels._Truth}, A::StridedArray{Bool})
     axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) &&
-        !Base.mightalias(cache, A) || return op(A)
+        !ReactiveKernels._shares_storage(cache, A) || return op(A)
     ReactiveKernels._fill_truth!(getfield(op, :f), cache, A, getfield(op, :dims))
 end
 @inline function MutatingFunctions.apply!!(cache::Union{Array{Bool},BitArray},
@@ -1537,7 +1543,7 @@ end
 # entries has none, which Base reports or answers with an empty array.
 @inline function MutatingFunctions.apply!!(
         cache::Array{K}, op::ReactiveKernels._RowPositionStep, A::StridedArray) where {K}
-    K === eltype(keys(A)) && !isempty(A) && !Base.mightalias(cache, A) &&
+    K === eltype(keys(A)) && !isempty(A) && !ReactiveKernels._shares_storage(cache, A) &&
         axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) || return op(A)
     ReactiveKernels._fill_positions!(getfield(op, :f), cache, A, getfield(op, :dims))
 end
@@ -1602,7 +1608,7 @@ end
 @inline function MutatingFunctions.apply!!(
         cache::Matrix{T}, op::ReactiveKernels._AccumulateStep{F,D},
         A::Matrix{T}) where {T<:Base.IEEEFloat,F,D}
-    (D == 1 || D == 2) && size(cache) == size(A) && !Base.mightalias(cache, A) ||
+    (D == 1 || D == 2) && size(cache) == size(A) && !ReactiveKernels._shares_storage(cache, A) ||
         return op(A)
     ReactiveKernels._rk_accumulate!(
         ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache, A, D)
@@ -1619,7 +1625,7 @@ end
 @inline function MutatingFunctions.apply!!(
         cache::Matrix{T}, op::ReactiveKernels._AccumulateStep{F,D},
         A::ReactiveKernels._IndexGather{T,2}) where {T<:Base.IEEEFloat,F,D}
-    (D == 1 || D == 2) && axes(cache) == axes(A) && !Base.mightalias(cache, A) ||
+    (D == 1 || D == 2) && axes(cache) == axes(A) && !ReactiveKernels._shares_storage(cache, A) ||
         return op(A)
     ReactiveKernels._rk_accumulate!(
         ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache, A, D)
@@ -1653,7 +1659,7 @@ end
     !isempty(args) && (_lazy_mightalias(dest, first(args)) ||
                        _lazy_mightalias(dest, Base.tail(args)))
 @inline _lazy_mightalias(dest, x::Base.Broadcast.Broadcasted) = _lazy_mightalias(dest, x.args)
-@inline _lazy_mightalias(dest, x::AbstractArray) = Base.mightalias(dest, x)
+@inline _lazy_mightalias(dest, x::AbstractArray) = ReactiveKernels._shares_storage(dest, x)
 @inline _lazy_mightalias(dest, x) = false
 
 # --- cache ownership ---------------------------------------------------------

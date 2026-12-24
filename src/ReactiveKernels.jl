@@ -35,6 +35,7 @@ import InteractiveUtils
 using PrecompileTools: @setup_workload, @compile_workload
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
+include("shared_storage.jl")
 include("core.jl")
 include("planner.jl")
 include("construction_iteration.jl")
@@ -67,6 +68,7 @@ include("graphops.jl")
 include("scan_history.jl")
 include("authored_loops.jl")
 include("statement_writes.jl")
+include("statement_draws.jl")
 include("authoring.jl")
 include("merge_definitions.jl")
 include("runtime_helpers.jl")

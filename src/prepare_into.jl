@@ -300,7 +300,7 @@ end
 
 # Base knows the index geometry of views. For contiguous dense storage, also
 # catch distinct array headers around overlapping regions of the same memory.
-_into_storage_overlap(dst, src) = Base.mightalias(dst, src)
+_into_storage_overlap(dst, src) = _shares_storage(dst, src)
 const _IntoDense = Union{Array,SubArray{<:Any,<:Any,<:Array}}
 @inline function _into_storage_overlap(dst::_IntoDense, src::_IntoDense)
     if isbitstype(eltype(dst)) && isbitstype(eltype(src)) &&
@@ -350,6 +350,9 @@ function _into_seen(value, seen)
 end
 
 @inline function _into_aliases(dst, value::AbstractArray, seen)
+    # An array type that hides what it stores holds what its fields do.
+    _hides_storage(typeof(value)) && return dst isa AbstractArray && Base.mightalias(dst, value) ||
+        _into_fields_alias(dst, value, seen)
     _into_storage_overlap(dst, value) && return true
     isbitstype(eltype(value)) && return false
     # A lazy array's getindex can compute or throw, even in an arm the kernel
@@ -365,7 +368,7 @@ end
     checks = [:(isdefined(value, $i) && _into_aliases(dst, getfield(value, $i), seen))
               for i in 1:fieldcount(T)]
     any_field = foldr((a, b) -> :($a || $b), checks; init = false)
-    ismutabletype(T) || return any_field
+    ismutabletype(T) && !all(isbitstype, fieldtypes(T)) || return any_field
     quote
         seen = _into_seen(value, seen)
         seen !== nothing && $any_field

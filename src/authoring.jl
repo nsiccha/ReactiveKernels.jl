@@ -7063,17 +7063,20 @@ function _kernel_macro(ex, __module__)
     definition === nothing &&
         return esc(_kernel_expand(ex, Tuple{Symbol,Any}[], nothing, __module__;
                                   authored_order = true))
-    name, inputs, call_signature, _, _, block = definition
+    name, inputs, call_signature, _, signature, block = definition
     # Discriminator (V7): nested methods ⇒ object kernel; else a methodless body that
     # MUTATES a field of the FIRST positional subject, or a `!!` name, is a stateful
     # free method, which is rejected; else the stateless expansion.
-    _kernel_body_has_methods(block) &&
+    if _kernel_body_has_methods(block)
+        _check_default_arguments(signature, __module__)
         return _kernel_stateful_expand(name, inputs, call_signature, block, __module__)
+    end
     esc(Expr(:(=), name, _kernel_stateless_definition(ex, definition, __module__)))
 end
 
 function _kernel_stateless_definition(ex, definition, mod)
-    name, inputs, call_signature, positional_names, _, block = definition
+    name, inputs, call_signature, positional_names, signature, block = definition
+    _check_default_arguments(signature, mod)
     if _kernel_is_bangbang_name(name) ||
        (!isempty(positional_names) &&
         _kernel_body_mutates_subject(block, positional_names[1]))

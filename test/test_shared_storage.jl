@@ -1,0 +1,158 @@
+module SharedStorageTests
+# An array can be stored in a `Diagonal`, a `Symmetric` or an array type of the user.
+# `Base.mightalias` does not find it there, for some of them on every Julia release.
+# RK then took a buffer for free that a result still held.
+using ReactiveKernels, DifferentiationInterface, LinearAlgebra, Test
+import Enzyme
+const RK = ReactiveKernels
+const REV = AutoEnzyme(; mode = Enzyme.Reverse)
+
+# An array type without a `Base.dataids` method, which Julia does not ask for.
+struct Reversed{T,V<:AbstractVector{T}} <: AbstractVector{T}
+    data::V
+end
+Base.size(r::Reversed) = size(r.data)
+Base.getindex(r::Reversed, i::Int) = r.data[length(r.data) + 1 - i]
+mutable struct Held{T} <: AbstractVector{T}
+    data::Vector{T}
+    label::String
+end
+Base.size(h::Held) = size(h.data)
+Base.getindex(h::Held, i::Int) = h.data[i]
+struct Loose <: AbstractVector{Float64}
+    data::Any
+end
+Base.size(l::Loose) = size(l.data)
+Base.getindex(l::Loose, i::Int) = l.data[i]
+
+@testset "arrays inside array types" begin
+    x, m = collect(1.0:6.0), rand(3, 3)
+    wrap = (Diagonal, Reversed, v -> Held(v, "x"), Loose, v -> Reversed(view(v, 2:3)),
+            v -> view(Reversed(v), 1:2), v -> transpose(Reversed(v)), v -> Reversed(Reversed(v)),
+            v -> reshape(Reversed(v), 2, 3), v -> PermutedDimsArray(reshape(v, 2, 3), (2, 1)))
+    for f in wrap
+        @test RK._shares_storage(x, f(x)) && RK._shares_storage(f(x), x)
+        @test RK._shares_storage(f(x), Diagonal(x)) && RK._shares_storage(Reversed(x), f(x))
+        @test !RK._shares_storage(x, f(copy(x))) && !RK._shares_storage(f(copy(x)), f(x))
+    end
+    for f in (Symmetric, Hermitian, LowerTriangular, UnitUpperTriangular, m -> Symmetric(transpose(m)), m -> Diagonal(view(m, :, 1)))
+        @test RK._shares_storage(m, f(m)) && RK._shares_storage(f(m), m)
+        @test !RK._shares_storage(m, f(copy(m)))
+    end
+    # Julia compares the indices of two views, and so does RK, also inside a type.
+    @test RK._shares_storage(view(x, 1:3), view(x, 3:6))
+    @test !RK._shares_storage(view(x, 1:3), view(x, 4:6))
+    @test !RK._shares_storage(view(x, 1:3), Reversed(view(x, 4:6)))
+    # The types that Julia names correctly take its test alone, and no memory.
+    for A in (Vector{Float64}, Matrix{Int}, BitVector, UnitRange{Int}, typeof(view(x, 1:3)), typeof(view(m, :, 1)),
+              typeof(transpose(m)), typeof(reshape(view(x, 1:4), 2, 2)), Vector{Vector{Float64}})
+        @test !RK._hides_storage(A)
+    end
+    bytes(a, b) = @allocated RK._shares_storage(a, b)
+    for b in (m, Diagonal(x), Reversed(x), Symmetric(m))
+        bytes(x, b)
+        @test bytes(x, b) == 0
+    end
+end
+
+totals(cells) = [sum(c) for c in cells]
+@kernel diagonal_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Diagonal(scaled)
+    end
+    entries = totals(cells)
+end
+@kernel symmetric_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Symmetric(scaled)
+    end
+    entries = totals(cells)
+end
+@kernel reversed_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Reversed(scaled)
+    end
+    entries = totals(cells)
+end
+@kernel lazy_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Held(scaled, "cell")
+    end
+    entries = totals(cells)
+end
+
+@testset "cells of a batched kernel: $(name)" for (name, spec, data) in (
+        ("Diagonal", diagonal_cells, [[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]]),
+        ("Symmetric", symmetric_cells, [[1.0 2.0; 2.0 3.0], [10.0 20.0; 20.0 30.0]]),
+        ("a type of the user", reversed_cells, [[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]]),
+        ("a mutable type", lazy_cells, [[1.0, 2.0], [10.0, 20.0]]))
+    positions = [1.0, 2.0, 5.0]
+    expected = [p * sum(item) for item in data, p in positions]
+    @test vectorize(spec; batched = :position)(positions, data) == expected
+    reader = copy(vectorize(spec; batched = :position, reuse = true))
+    @test all(_ -> reader(positions, data) == expected, 1:3)
+end
+
+@kernel scaled_total(position, shared) = begin
+    scaled = position .* shared
+    out = sum(scaled)
+    return out
+end
+@testset "a result handed back inside $(wrap)" for wrap in (identity, Diagonal, Reversed)
+    positions = [1.0, 2.0, 3.0]
+    reader = copy(vectorize(scaled_total; batched = :position, reuse = true))
+    borrowed = reader(positions, wrap([1.0, 1.0, 1.0]))
+    before = copy(borrowed)
+    @test reader(positions, wrap(borrowed)) == positions .* sum(before)
+    @test borrowed == before
+end
+
+@kernel shifted(x, offset) = begin
+    y = x .+ offset
+end
+@kernel times(A, x) = begin
+    y = A * x
+end
+@testset "a destination inside an input or bound data" begin
+    x = [1.0, 10.0, 100.0]
+    for wrap in (identity, Reversed, v -> Held(v, "offset"), Loose)
+        d = [2.0, 3.0, 5.0]
+        @test_throws "overlaps an input" prepare_into(shifted)(d, x, wrap(d))
+        @test_throws "overlaps an input" prepare_into(shifted; bound = (; offset = wrap(d)))(d, x)
+        @test d == [2.0, 3.0, 5.0]
+        @test prepare_into(shifted)(zeros(3), x, wrap(d)) == x .+ wrap([2.0, 3.0, 5.0])
+    end
+    d = [2.0, 3.0, 5.0]
+    @test_throws "overlaps an input" prepare_into(times)(d, Diagonal(d), x)
+    # Two parts of one array do not overlap.
+    v = collect(1.0:6.0)
+    @test prepare_into(shifted)(view(v, 4:6), x, Reversed(view(v, 1:3))) == [4.0, 12.0, 101.0]
+end
+
+@kernel weighted(x::AbstractVector{Float64}, D::AbstractMatrix{Float64}) = begin
+    total::Float64 = sum(D * x)
+    return total
+end
+@kernel weighted_record(r) = begin
+    total = sum(r.b * r.a)
+    return total
+end
+@testset "two active inputs that share memory" begin
+    # total = sum(D[i, i] * x[i]) has the partial derivatives D[i, i] and x[i].
+    x = [1.0, 2.0, 5.0]
+    for D in (Diagonal(x), Diagonal(copy(x)))
+        dx, dD = values(ad_gradient(weighted, REV, x, D; active = (:x, :D), want = :total))
+        @test dx == x && diag(dD) == x
+        p = prepare_ad(weighted, REV, copy(x), Diagonal(copy(x)); active = (:x, :D), want = :total)
+        dx, dD = values(last(ad_value_and_gradient(p, x, D)))
+        @test dx == x && diag(dD) == x
+        da, db = values(ad_gradient(weighted_record, REV, (; a = x, b = D); active = :r, want = :total))
+        @test da == x && diag(db) == x
+    end
+    @test x == [1.0, 2.0, 5.0]
+end
+end

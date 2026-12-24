@@ -1,0 +1,36 @@
+# Whether two arrays may share memory. RK asks before it fills an array of an earlier
+# call, cell or pass again, because a value still in use may be stored there.
+#
+# `Base.mightalias` alone does not answer this. It compares what `Base.dataids`
+# gives for each array, and an array type without a method of its own gives only
+# itself. `Base.mightalias(x, Diagonal(x))` is false up to Julia 1.13,
+# `Base.mightalias(x, Symmetric(x))` up to 1.11, and an array type of a user or of
+# a package is rarely more careful. Of such a type, `_shares_storage` compares the
+# arrays it stores (`_into_fields_alias`).
+
+# Whether an array of type `T` may store an array that `Base.dataids` does not name.
+function _hides_array(@nospecialize(T))
+    T <: Union{Array,BitArray,AbstractRange} && return false
+    T isa DataType && isconcretetype(T) || return true
+    isbitstype(T) && return false
+    T <: Union{SubArray,Base.ReshapedArray,Base.ReinterpretArray,Adjoint,Transpose} &&
+        return any(_field_hides_array, fieldtypes(T))
+    any(F -> !isbitstype(F) && !(F <: Union{Symbol,AbstractString,Type,Module}), fieldtypes(T))
+end
+# `Base.dataids` of a view, a reshape or a transpose is that of the arrays in it.
+_field_hides_array(@nospecialize(F)) =
+    F isa DataType && F <: Tuple ? any(_field_hides_array, fieldtypes(F)) :
+    F <: AbstractArray && _hides_array(F)
+# The answer depends on the type alone, so it is a constant where a caller compiles.
+@generated _hides_storage(::Type{T}) where {T} = _hides_array(T)
+
+@inline _shares_storage(a::A, b::B) where {A<:AbstractArray,B<:AbstractArray} =
+    Base.mightalias(a, b) ||
+    (_hides_storage(B) ? _into_fields_alias(a, b, nothing) :
+     _hides_storage(A) && _into_fields_alias(b, a, nothing))
+
+# Whether a step may keep `result`, which its operation just returned for `args`, as
+# the array its later calls fill. It may not where that is an array of the caller:
+# `A * x` is `x` itself for a matrix type whose product returns its argument.
+@inline _keeps_result(op, result, args) = !_replicated_aliases(result, args)
+@inline _keeps_result(op, result, args::Tuple{Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}}) = true

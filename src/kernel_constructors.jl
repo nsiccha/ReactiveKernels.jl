@@ -569,7 +569,8 @@ function (builder::_RuntimeEndpointBuilder)(owner, children)
 end
 
 function _runtime_kernel_object(parts, mod, bindings)
-    name, inputs, signature, _, _, block = parts
+    name, inputs, signature, _, authored_signature, block = parts
+    _check_default_arguments(authored_signature, mod)
     (; spec_expr, endpoints, methods) =
         _kernel_object_parts(inputs, _kernel_source_functions(signature, mod), block, mod)
     for method in methods

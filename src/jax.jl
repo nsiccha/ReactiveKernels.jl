@@ -973,6 +973,7 @@ function _jax_bind!(ctx::_JaxContext, hint, v::_PyVal)
     name = _jax_fresh(ctx, hint)
     _jax_emit!(ctx, name * " = " * v.code)
     _jax_bound_alias!(ctx, name, v)
+    ctx.host === nothing || _host_note_holder!(ctx.host, name, v)
     _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 
@@ -6881,7 +6882,8 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
     ctx.source_module = f.source_module
     ctx.captures = f.source_captures
     if ctx.host !== nothing
-        ctx.host = _HostState(Set{String}(a.code for a in bound_args if !_jax_translation_only(a)))
+        ctx.host = _host_inside!(
+            _HostState(Set{String}(a.code for a in bound_args if !_jax_translation_only(a))), saved[4])
         _host_note_names!(ctx, f.body, [f.params; f.capture_names]; live = f.capture_names)
     end
     frame === nothing || push!(_jax_frames(), frame)
@@ -11821,17 +11823,19 @@ function _jax_batched_plan(ctx::_JaxContext, k::PreparedKernel, batching::_Plate
 end
 
 function _host_plan_call(ctx, owner, p::Plan, args, hint)
-    key = (:host_kernel, objectid(owner), Tuple(_host_input_key(a) for a in args))
     scope = _JaxScope()
     params, passed = String[], _PyVal[]
     arguments = _PyVal[_host_function_input!(scope, params, passed, v.name, a)
                        for (v, a) in _zip(p.have, args)]
+    written = _host_written_arguments(ctx, passed)
+    key = (:host_kernel, objectid(owner), Tuple(_host_input_key(a) for a in args), written)
     name = get(ctx.mod.helper_names, key, nothing)
     if name === nothing
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", hint, "_np"))
         inner = _JaxContext(ctx.mod, scope, ctx.recipe, Main, Dict{Symbol,_PyVal}(), nothing;
                             caller = ctx)
         inner.host = _HostState(Set{String}(params); in_function = true)
+        union!(inner.host.enclosing, params[collect(Bool, written)])
         for (v, arg) in _zip(p.have, arguments)
             if !_jax_translation_only(arg)
                 for declaration in _authored_boundary_declarations(p.graph, v)
@@ -13857,7 +13861,7 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
         _JaxFrame(ctx.scope, Symbol[names...], function_body, source, ctx.locals) : nothing
     # On the host a source is a frame of its own: its locals take fresh names.
     if ctx.host !== nothing
-        ctx.host = _HostState()
+        ctx.host = _host_inside!(_HostState(), ctx.host)
         _host_note_names!(ctx, source, names)
     end
     frame === nothing || push!(_jax_frames(), frame)

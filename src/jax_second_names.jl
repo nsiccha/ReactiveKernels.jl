@@ -1258,7 +1258,7 @@ function _jax_returned_links(w, name, f, ex, field = nothing)
     positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
     any(a -> Meta.isexpr(a, :...), positional) && return _JaxLink[]
     links = _JaxLink[]
-    for (k, key, held) in _jax_returned_arguments!(w.returned, f, w.memo)
+    for (k, key, held, sliced) in _jax_returned_arguments!(w.returned, f, w.memo)
         k <= length(positional) && (key === nothing || key isa Pair || field === nothing || key == field) || continue
         given = positional[k]
         part = _jax_names_part!(w, held === nothing || key isa Pair ? given :
@@ -1270,7 +1270,7 @@ function _jax_returned_links(w, name, f, ex, field = nothing)
             field === nothing && (push!(links, _JaxLink(name, part, :rest, copy(key.second), nothing, part, false)); continue)
         end
         push!(links, key === nothing || field !== nothing ?
-            _JaxLink(name, part, :other, Any[], nothing, part, false) :
+            _JaxLink(name, part, sliced ? :entry : :other, sliced ? Any[:(:)] : Any[], nothing, part, false) :
             _JaxLink(part, name, :field, Any[key], key isa Int ? Expr(:ref, name, key) : Expr(:., name, key), name, false))
     end
     links
@@ -1351,7 +1351,7 @@ end
 function _jax_returned_arguments!(returned, f, memo)
     haskey(returned, f) && return returned[f]
     # A call of itself adds none.
-    found = returned[f] = Tuple{Int,Any,Any}[]
+    found = returned[f] = Tuple{Int,Any,Any,Bool}[]
     f isa Function || return found
     views, fields = Bool[], Tuple{Int,Any,Any}[]
     for (names, body, mod, vararg, captures) in _jax_recorded_sources(f)
@@ -1370,11 +1370,11 @@ function _jax_returned_arguments!(returned, f, memo)
         for value in _jax_returned_values!(Any[], body)
             push!(views, _jax_names_view(w, value))
             links = _jax_names_links(w, _JAX_NEW_NAME, value)
-            for (name, key, field) in _jax_names_reached(w, links)
+            for (name, key, field, sliced) in _jax_names_reached(w, links)
                 # An argument that takes another array is what the caller gave
                 # it under that name.
                 k = findfirst(n -> name === (haskey(w.unnamed, _jax_caller_name(n)) ? _jax_caller_name(n) : n), names)
-                k === nothing || (k, key, field) in found || push!(found, (k, key, field))
+                k === nothing || (k, key, field, sliced) in found || push!(found, (k, key, field, sliced))
             end
         end
     end
@@ -1419,28 +1419,34 @@ function _jax_returned_values!(values, ex, tail = true)
 end
 # The names of the arrays that `links` of a new name lead to, each with the field
 # of that name it is in and the field of the array's name it is, `nothing` for
-# any. Two arrays in one container share nothing by that.
+# any, and whether it is known to be a new array of entries of that one, as
+# `B[:, 1]` is. Two arrays in one container share nothing by that.
 function _jax_names_reached(w, links)
     seen = Set{Any}()
     inside(l) = l.kind in (:field, :entry)
     held(l) = _jax_missing_field(l, true, nothing)
+    # Of an array on the way: `:all` where the value, or its field, is that array,
+    # `:entries` where it is a new array of some of its entries, else `:part`.
+    taken(l, before) = before !== :part && l.kind === :same ? before :
+        before === :all && l.kind === :entry && any(_jax_written_slice, l.args) ? :entries :
+        before === :entries && l.kind === :field ? :entries : :part
     queue = Any[]
     for l in links
         l.kind === :rows && continue
         l.part === _JAX_NEW_NAME ?
-            push!(queue, (l.whole, l.kind === :rest ? :rest => l.args : nothing, l.kind === :same, inside(l), held(l))) :
-            push!(queue, (l.part, l.kind === :field ? l.args[1] : nothing, false, false, nothing))
+            push!(queue, (l.whole, l.kind === :rest ? :rest => l.args : nothing, l.kind === :same, inside(l), held(l), taken(l, :all))) :
+            push!(queue, (l.part, l.kind === :field ? l.args[1] : nothing, false, false, nothing, l.kind === :field ? :all : :part))
         # `c[k]` of `c = (a, b)` is one of the two.
         l.part === _JAX_NEW_NAME && inside(l) || continue
         whole = _jax_same_array(w, l.whole)
         for o in w.state.links
             o.whole in whole && o.part !== _JAX_NEW_NAME && inside(o) && length(o.args) == length(l.args) &&
                 !any(((i, j),) -> _jax_other_place(i, j), _zip(o.args, l.args)) &&
-                push!(queue, (o.part, nothing, false, false, nothing))
+                push!(queue, (o.part, nothing, false, false, nothing, :part))
         end
     end
     while !isempty(queue)
-        name, key, whole, outward, _ = step = popfirst!(queue)
+        name, key, whole, outward, field, as = step = popfirst!(queue)
         step in seen && continue
         push!(seen, step)
         for l in w.state.links
@@ -1450,16 +1456,17 @@ function _jax_names_reached(w, links)
                                         l.kind === :same ? key : nothing) :
                     key === nothing && whole && l.kind === :rest ? :rest => l.args : key
                 push!(queue, (l.whole, there, whole && l.kind === :same, outward || inside(l),
-                              l.kind === :same ? last(step) : held(l)))
+                              l.kind === :same ? field : held(l), taken(l, as)))
             elseif l.whole === name && !outward
                 key isa Pair && l.kind === :field && l.args[1] in key.second && continue
                 there = l.kind === :field && (key isa Pair || whole && key === nothing) ? l.args[1] :
                     key isa Pair && l.kind !== :same ? nothing : key
-                push!(queue, (l.part, there, whole && l.kind === :same, false, l.kind === :same ? last(step) : nothing))
+                push!(queue, (l.part, there, whole && l.kind === :same, false, l.kind === :same ? field : nothing,
+                              l.kind === :same ? as : :part))
             end
         end
     end
-    _unique((name, key, field) for (name, key, _, _, field) in seen)
+    _unique((name, key, field, as === :entries) for (name, key, _, _, field, as) in seen)
 end
 # The names of the array that `name` names, all of it.
 function _jax_same_array(w, name)
@@ -1518,8 +1525,9 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
             if !_jax_store_reaches(l, at, through, up)
                 # `rows[1] = x` puts another array there: a name of the old one is
                 # on its own. `rows[k] = x` may.
-                l.kind === :entry && !up && !through && (isempty(at) || !_jax_disjoint(first(at), l.args)) &&
-                    push!(!isempty(at) && first(at) == l.args ? cut : perhaps, _jax_link_key(l))
+                known = at !== nothing && !isempty(at)
+                l.kind === :entry && !up && !through && !(known && _jax_disjoint(first(at), l.args)) &&
+                    push!(known && first(at) == l.args ? cut : perhaps, _jax_link_key(l))
                 continue
             end
             l.kind === :rows && !through && continue

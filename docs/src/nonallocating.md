@@ -77,7 +77,7 @@ With repeated indices, row order can lose a gradient term or overflow before can
 Each preparation owns reusable buffers for numeric vector literals and nested
 plates, including eligible embedded kernels. Cell counts and shapes can change.
 Consecutive cells reuse dense intermediate buffers when axes match and the
-result retains no reference, even through views or tuples. Otherwise they
+result retains no reference, even inside tuples or `Diagonal`. Otherwise they
 allocate fresh storage.
 
 A final broadcast, gather or inner plate loop can fill each cell's dense

@@ -22,6 +22,40 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.313
+
+- **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
+  `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled
+  the array again while it was in use. Affected were plate cells that return such an array
+  in a batched or non-allocating kernel, a loop such as `v = Reversed(v) .+ 1` in a
+  non-allocating kernel, results of `reuse = true` handed back in such an array, gradients
+  for two active inputs that share memory, as `x` and `Diagonal(x)`, and pullbacks. A
+  destination of `prepare_into` that is part of such an input is now refused, as a plain
+  one was.
+- **Fixed, changed inputs.** A non-allocating kernel or reactive state no longer keeps an
+  array of the caller as its buffer where the first result of a step is that array. A
+  product `A * x` can return `x` itself for a matrix type of a package.
+- **Fixed, reactive states.** `freeze!`, `checkpoint`, `copy` and `copyto!` of
+  a `CompiledReactiveState` share no array that a state fills again.
+  A non-allocating state overwrote an array given to `freeze!` and the values
+  of a checkpoint. `copy` shared arrays inside tuples, records and vectors, and `copyto!`
+  wrote into the array that the destination was created with. The first `copyto!` into a
+  state now makes arrays of its own, which later ones fill. A value frozen while it is a
+  view keeps its numbers.
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this. In
+  `prepare_data`, a slice, `permutedims` or `collect` that a helper, a closure or a child
+  kernel takes from an array was a view, and changed when the caller wrote into that array
+  later. It is a copy now, as in Julia.
+- **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random
+  generators, as `e = randn()` or `rand(rng)`. All cells of a plate could get one number,
+  and so could all calls with bound data. Take a key as an input and use
+  `random_normal(key, i)`, `random_uniform(key, i)` or `random_index(key, i, n)`
+  ([Random draws](https://nsiccha.github.io/ReactiveKernels.jl/dev/random)).
+  `randn(Xoshiro(seed), n)`, with a generator made in the same statement from a seed, is
+  accepted. A draw in a function that a statement calls is not found.
+- **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
+  covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
 ## 0.2.312
 
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this.

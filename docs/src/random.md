@@ -60,6 +60,21 @@ draws
 The momentum reads counters 0 to `dimension - 1` and the acceptance uniform
 the next counter, so the two never share bits.
 
+## Julia's own generators
+
+`@kernel` refuses `randn()` and other draws of Julia's `Random` (RK 0.2.313):
+all cells of a plate could get one number. A generator made from a seed is
+accepted:
+
+```@example random
+using Random
+
+@kernel seeded(seed::Int64, n::Int64) = begin
+    noise = randn(Xoshiro(seed), n)
+end
+@assert prepare(seeded)(1, 3) == randn(Xoshiro(1), 3)
+```
+
 ## Sampling with replacement
 
 Give each selection its own counter. Increasing `count` then preserves

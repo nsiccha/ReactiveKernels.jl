@@ -88,7 +88,7 @@ _direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
 @inline _direct_operand(dest, ax, ::Union{Number,Ref}) = true
 @inline _direct_operand(dest, ax, ::AbstractArray{<:Any,0}) = true
 @inline _direct_operand(dest, ax, x::AbstractArray) =
-    axes(x) == ax && (x === dest || !Base.mightalias(dest, x))
+    axes(x) == ax && (x === dest || !_shares_storage(dest, x))
 @inline _direct_operand(dest, ax, x::Base.Broadcast.Broadcasted) =
     _direct_operands(dest, ax, x.args)
 @inline _direct_operand(dest, ax, x) = false
@@ -596,7 +596,7 @@ struct _GatheredColumn{X}
     offset::Int
 end
 @inline _ad_na_column_operand(dest, ax, g::_GatheredRows) =
-    axes(g) == ax && !Base.mightalias(dest, g)
+    axes(g) == ax && !_shares_storage(dest, g)
 @inline _ad_na_column(g::_GatheredRows, J, sizes) =
     _GatheredColumn(g.x, g.rows, (J[1] - 1) * size(g.x, 1))
 Base.@propagate_inbounds _direct_at(c::_GatheredColumn, i) = c.x[c.offset + c.rows[i]]
@@ -974,10 +974,13 @@ struct _SweepStep end
 # Whether the cells of a broadcast read a whole array, as `f.(x, Ref(q))`, a list
 # of arrays or a function that captured one do, and that array is the destination
 # `cache`. Julia copies an operand that shares memory with the destination, but
-# does not look into these.
+# does not look into these, nor into an array type that hides what it stores
+# (`_hides_storage`), as the reversed vector of `v = Reversed(v) .+ 1` in a loop.
 _broadcast_holds_array(::Type{<:Base.Broadcast.Broadcasted{<:Any,<:Any,F,A}}) where {F,A} =
     _broadcast_holds_array(F) || !(A isa DataType) || any(_broadcast_holds_array, fieldtypes(A))
-_broadcast_holds_array(T) = T <: Union{AbstractArray,Base.RefValue} ? !isbitstype(eltype(T)) :
+_broadcast_holds_array(T) =
+    T <: AbstractArray ? !isbitstype(eltype(T)) || _hides_array(T) :
+    T <: Base.RefValue ? !isbitstype(eltype(T)) :
     !isbitstype(T) && !(T <: Type)
 @generated function _broadcast_reads_whole(cache, bc::Base.Broadcast.Broadcasted{S,X,F,A}) where {S,X,F,A}
     reads = Any[:(_broadcast_reads_whole(cache, bc.args[$i]))

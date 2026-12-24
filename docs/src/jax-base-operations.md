@@ -90,7 +90,8 @@ the gradient at a masked zero is NaN in both.
 ## Shared arrays in `prepare_data`
 
 Arrays are shared and copied as in Julia (RK 0.2.291). `tmp = B[:, 1]` is a copy,
-so two columns can be swapped through it, and a store through `b = B` or
+also where a helper, a closure or a child kernel takes the column (RK 0.2.313),
+so two columns can be swapped through it. A store through `b = B` or
 `v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
 matrix and for a view by an index vector. A statement that stores through one of
 those names and then reads the other runs in the JAX functions instead.

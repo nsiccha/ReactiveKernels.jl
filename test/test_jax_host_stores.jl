@@ -62,6 +62,57 @@ end
 @traceable by_a_helper(x) = begin a = x .* 1; set_to!(a, 3.0); sum(a) + x[1] end
 foreach(on_the_host, (second_name, copy_kept, through_a_view, entries_through_a_view, view_sees_the_store, by_a_helper))
 
+# `B[:, 1]`, `permutedims(B)` and `collect(B)` are copies, also where a helper, a
+# closure or a child kernel takes them from an array that its caller writes later.
+@traceable first_column(B) = B[:, 1]
+@traceable renamed_column(B) = begin C = B; C[:, 1] end
+@traceable column_of_a_column(B) = first_column(B)
+@traceable flipped(B) = permutedims(B)
+@traceable collected(B) = collect(B)
+@traceable both_columns(B) = (B[:, 1], B[:, 2])
+@traceable raised_column(B) = begin B[1, 1] += 1; B[:, 1] end
+@kernel first_of(B::Matrix{Float64}) = begin
+    column = B[:, 1]
+    return column
+end
+const first_child = prepare(first_of; have = (:B,), want = :column)
+@traceable by_column(x) = begin B = reshape(x, 2, 2) .* 1; t = first_column(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] + 100B[2, 2] end
+@traceable by_renamed_column(x) = begin B = reshape(x, 2, 2) .* 1; t = renamed_column(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] + 100B[2, 2] end
+@traceable by_two_helpers(x) = begin B = reshape(x, 2, 2) .* 1; t = column_of_a_column(B); B[1, 1] = 90.0; t[1] + B[1, 1] end
+@traceable by_flip(x) = begin B = reshape(x, 2, 2) .* 1; P = flipped(B); B[1, 2] = 90.0; P[2, 1] + B[1, 2] end
+@traceable by_collect(x) = begin B = reshape(x, 2, 2) .* 1; C = collected(B); B[1, 2] = 90.0; C[1, 2] + B[1, 2] end
+@traceable by_tuple(x) = begin B = reshape(x, 2, 2) .* 1; a, b = both_columns(B); B[:, 1] = b; B[:, 2] = a; B[1, 1] + 10B[1, 2] end
+@traceable by_closure(x) = begin B = reshape(x, 2, 2) .* 1; column = j -> B[:, j]; t = column(1); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] end
+@traceable by_child(x) = begin B = reshape(x, 2, 2) .* 1; t = first_child(B); B[:, 1] = B[:, 2]; B[:, 2] = t; B[1, 1] + 10B[1, 2] end
+@traceable by_writing_helper(x) = begin B = reshape(x, 2, 2) .* 1; t = raised_column(B); B[1, 1] = 90.0; t[1] + B[1, 1] end
+@traceable in_a_loop(x) = begin
+    B = zeros(2, 2); s = 0.0
+    for k in 1:3; t = first_column(B); B[1, 1] += x[k]; s += t[1]; end
+    s
+end
+foreach(on_the_host, (by_column, by_renamed_column, by_two_helpers, by_flip, by_collect, by_tuple, by_closure,
+                      by_child, by_writing_helper, in_a_loop))
+
+# The array is reached through a record, a tuple, a list or a loop's variable.
+@traceable column_in(st) = st.m[:, 1]
+@traceable held(B) = (; a = B[:, 1], b = B)
+@traceable column_held(B) = held(B).a
+@traceable write_first!(rows) = begin rows[1][1] = 50.0; nothing end
+@traceable of_a_record(x) = begin B = ones(2, 2); B .*= x[2]; st = (; m = B); t = st.m[:, 1]; B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable of_a_record_by_helper(x) = begin B = ones(2, 2); B .*= x[2]; st = (; m = B); t = column_in(st); B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable of_a_helpers_record(x) = begin B = ones(2, 2); B .*= x[2]; t = column_held(B); B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable of_a_tuple(x) = begin B = ones(2, 2); B .*= x[2]; (C, k) = (B, 1.0); t = C[:, 1]; B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable of_a_list(x) = begin B = ones(2, 2); B .*= x[2]; Bs = [B, 2 .* B]; t = Bs[1][:, 1]; B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable of_a_loop(x) = begin
+    rows = [copy(x), 2 .* x]; s = 0.0
+    for r in rows; t = r[1:2]; rows[1][1] = 50.0; rows[2][1] = 60.0; s += t[1] + 10r[1]; end
+    s
+end
+@traceable row_alone(x) = begin r = copy(x); rows = [r, 2 .* x]; write_first!(rows); rows[1][1] + rows[2][1] end
+@traceable rows_apart(x) = begin rows = [copy(x), 2 .* x]; t = rows[2]; rows[1][1] = 50.0; t[1] + 10rows[1][1] end
+foreach(on_the_host, (of_a_record, of_a_record_by_helper, of_a_helpers_record, of_a_tuple, of_a_list, of_a_loop,
+                      row_alone, rows_apart))
+
 # Integers, and what the type does not hold.
 @traceable whole_numbers(x) = begin n = zeros(Int, 4); n .= 2 .* round.(x); n[1] = 2x[1]; n[2] += 3; sum(n) / 4 end
 @traceable converted(x) = begin k = Int(x[4]); j = Int32(x[4]); b = Bool(x[4] - 1); k + j + b + 0.5 end
@@ -84,6 +135,32 @@ end
 @testset "$(c.name) is computed by prepare_data" for c in CASES
     text = jax_source(c.kernel; c.have, c.want, c.data).text
     @test !occursin("no host translation", text)
+end
+
+# A helper's slice is a copy in the JAX functions too, and its view is none.
+@testset "$f without data" for f in (by_column, by_tuple, of_a_record_by_helper, of_a_helpers_record)
+    k = @eval @kernel $(Symbol(:device_, f))(s::Float64, x::V) = begin
+        total = s * $f(x)
+    end
+    rk_jax_test_cases([(; name = string(f), kernel = k, args = (2.0, X), have = (:s, :x), data = (), want = :total, grad = true)])
+end
+@traceable first_view(B) = view(B, :, 1)
+@traceable first_of_slice(rows) = rows[1:2][1]
+@traceable helpers_view(x) = begin B = ones(2, 2); B .*= x[2]; t = first_view(B); B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+
+# `rows` holds `r` itself in Julia. The translation holds copies, so a store into one of
+# them would not reach the other names of `r`.
+@traceable row_read(x) = begin r = copy(x); rows = [r, 2 .* x]; rows[1][1] = 50.0; r[1] + rows[2][1] end
+@traceable row_read_after_helper(x) = begin r = copy(x); rows = [r, 2 .* x]; write_first!(rows); r[1] end
+@traceable row_read_after_loop(x) = begin r = copy(x); rows = [r, 2 .* x]; for k in 1:2; rows[k][1] = 50.0; end; r[1] end
+@traceable row_held_twice(x) = begin r = copy(x); rows = [r, r]; rows[1][1] = 50.0; rows[2][1] end
+@traceable row_of_a_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; t = first_of_slice(rows); rows[1][1] = 50.0; t[1] end
+@testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice)
+    k = @eval @kernel $(Symbol(:refused_, f))(s::Float64, x::V) = begin
+        q = $f(x)
+        total = s * q
+    end
+    @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total, data = (:x,))
 end
 
 # `a[2]` is a number, which Julia cannot write into.
