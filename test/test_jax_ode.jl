@@ -601,9 +601,10 @@ end
         file = joinpath(mktempdir(), "cells.py")
         write(file, jax_source(jax_ode_cells; have = (:u, :doses, :times), want = :total, data = (:doses, :times)))
         program = """
-            import importlib.util, sys
+            import importlib.util, sys, warnings
             import jax, jax.numpy as jnp, numpy as np
             jax.config.update('jax_platforms', 'cpu')
+            sys.modules['jax.experimental.pallas.triton'] = None  # as in JAX 0.12.2: a CPU needs none
             spec = importlib.util.spec_from_file_location('cells', $(_rk_py(file)))
             m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m)
@@ -623,8 +624,13 @@ end
                     jax.effects_barrier()
                 print(len(steps) > 0, len(traces), repr(float(jnp.ravel(values)[-1])), *(repr(float(g)) for g in jnp.ravel(grads)[-3:]))
                 steps.clear()
+            jax.default_backend = lambda: 'gpu'  # a GPU does need it, and the module says so
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter('always')
+                print(m._rk_ode_mode(), sum('Triton' in str(w.message) for w in seen))
             """
         rows = split.(split(withenv(() -> readchomp(`$RK_JAX_PYTHON -c $program`), "RK_JAX_ODE_KERNEL" => nothing), '\n'))
+        @test pop!(rows) == ["diffrax", "1"]
         @test first.(rows) == ["False", "True", "False", "False", "True", "True"]
         @test all(==("1"), getindex.(rows, 2))
         backend, u = AutoEnzyme(; mode = Enzyme.Reverse), [0.1, -0.3, 1.0]

@@ -179,9 +179,12 @@ import warnings as _warnings
 
 try:
     from jax.experimental import pallas as _pl
-    from jax.experimental.pallas import triton as _plt
 except Exception:  # an old JAX: diffrax everywhere
-    _pl = _plt = None
+    _pl = None
+try:
+    from jax.experimental.pallas import triton as _plt
+except Exception:  # JAX 0.12.2 removed it: diffrax on a GPU. Pallas' interpreter does without.
+    _plt = None
 try:
     # Pallas' interpreter loads this when it first runs, which registers a JAX option: JAX would
     # not find the function that it was compiling, and compile it again at its second call.
@@ -1122,7 +1125,13 @@ def _rk_ode_mode():
         return "diffrax"
     if RK_ODE_KERNEL == "interpret":
         return "interpret"
-    return "cuda" if jax.default_backend() == "gpu" else "cpu"
+    if jax.default_backend() != "gpu":
+        return "cpu"
+    if _plt is None:
+        _warnings.warn("ReactiveKernels: this JAX has no Pallas Triton backend (JAX 0.12.2 removed it), which the "
+                       "per-lane GPU solve of rk_ode_rk45_tol needs; these solves use diffrax instead, more slowly")
+        return "diffrax"
+    return "cuda"
 
 
 # The copies of a module function that run side by side (`_rk_counting_chains`).
