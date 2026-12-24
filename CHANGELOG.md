@@ -45,7 +45,7 @@ are recorded in the git history only.
   finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
   the programs' output. See
   [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
-- The test suite builds its C++ gradients with it. 57 test files had spelled out the
+- The test suite builds its C++ gradients with it. 60 test files had spelled out the
   compiler calls, in variants that left out a pass or the last optimization.
 
 ## 0.2.303
