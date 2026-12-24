@@ -545,7 +545,9 @@ function call!(ctx, f, args; broadcast=false)
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
     any(is_group, args) && return group_call!(ctx, f, args, broadcast)
+    is_copy(f) && !broadcast && length(args) == 1 && return copied!(ctx, f, only(args))
     ctx.columns && reads_as_array(f, args, broadcast) && throw(NeedsWholeCell())
+    broadcast && dots_vectors(f, args) && return dotted_cells!(ctx, f, args)
     if !broadcast && length(args) == 1
         x = only(args)
         f === eltype && return element_type(x)
@@ -674,8 +676,6 @@ function call!(ctx, f, args; broadcast=false)
         f === LinearAlgebra.diag && return diagonal(args)
         (f === LinearAlgebra.LowerTriangular || f === LinearAlgebra.UpperTriangular) &&
             return triangle!(ctx, f, args)
-        f === Matrix && length(args) == 1 &&
-            return MatrixTerm(only(args).code, only(args).rows, only(args).cols, Matrix{Float64}, only(args).packed)
         return helper!(ctx, f, args)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
@@ -705,14 +705,11 @@ function call!(ctx, f, args; broadcast=false)
         end
         return cell_broadcast!(ctx, f, args)
     end
-    if f === collect || f === vec
+    if f === vec
         x = only(args)
         !broadcast && !x.mapped && x.n !== nothing || unsupported("expected a vector for $f")
-        # A collected range or linearized column already has one axis.
-        f === vec && return x
-        result = Term(x.code, x.element, x.n, x.bounds)
-        haskey(ctx.indices, x) && (ctx.indices[result] = ctx.indices[x])
-        return result
+        # A linearized column already has one axis.
+        return x
     end
     broadcast && f in (getindex, view, RK._readonly_gather, vcat, RK._native_vcat,
                         (:), eachindex, length) && unsupported("broadcast of $f")
@@ -721,6 +718,7 @@ function call!(ctx, f, args; broadcast=false)
         return gather(args..., f; ctx)
     end
     if f === RK._native_vcat || f === vcat
+        ctx.columns && any(is_cell_scalar, args) && throw(NeedsWholeCell())
         !isempty(args) && all(x -> x isa Term && !x.mapped && x.element === Float64, args) ||
             unsupported("concatenation requires real scalars or vectors")
         parts = map(x -> x.n === nothing ? "[$x]" : x.code, args)
@@ -1084,6 +1082,7 @@ function branch_call!(ctx, f, args, active)
         return call!(ctx, sum, (arm_broadcast!(ctx, first(args), (last(args),), active),))
     end
     any(is_vector, args) && f in (sum, all, any, length) && return call!(ctx, f, args)
+    is_copy(f) && length(args) == 1 && return copied!(ctx, f, only(args))
     # Every entry is the scalar, which was computed under the same condition.
     f === fill && return filled!(ctx, args)
     value = type_query(ctx, f, args)
@@ -1632,6 +1631,29 @@ const Series = Union{CellSeries,MatrixSlices}
 rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields)
 rename(x::MatrixSlices, code) = MatrixSlices(code, x.n, x.width, x.julia_type)
 
+# A FlatPPL program changes no array, so a copy has the text of its original.
+# Only the Julia type can differ, as the copy of a view is a Vector.
+is_copy(f) = any(g -> g === f, (copy, collect, Array, Vector, Matrix))
+function copied!(ctx, f, x)
+    x isa Union{MatrixTerm,DiscreteMatrix} || is_vector(x) || return copied_entry(f, x)
+    T = Base.promote_op(f, x.julia_type)
+    T === Union{} && unsupported("$f of a $(x.julia_type)")
+    f === copy || (T = Array{array_element(x),x isa Term ? 1 : 2})
+    y = typed(x, T)
+    # What the binding fixes about the entries holds for the copy as well.
+    y isa Term && for table in (ctx.indices, ctx.lengths, ctx.trajectories, ctx.values)
+        haskey(table, x) && (table[y] = table[x])
+    end
+    y
+end
+array_element(x::Term) = x.element
+array_element(x::MatrixTerm) = Float64
+array_element(x::DiscreteMatrix) = x.values.element
+# The vectors of a cell carry no Julia type. A copied number is itself.
+copied_entry(f, x::Union{CellOperand,SegmentItems,SelectedRows,ScanRows}) = x
+copied_entry(f, x::Term) = f === copy || x.element === Vector{Float64} ? x : unsupported("expected a vector for $f")
+copied_entry(f, x) = unsupported("expected an array for $f")
+
 # A bound column of equal-length vectors can travel on the same axis
 # as the trajectories. Check original lengths before any empty-cell padding.
 function uniform_blocks(values, ends, lengths)
@@ -1729,7 +1751,9 @@ end
 
 # A plate whose cell is a FlatPPL function of its own, broadcast over the cells.
 # A cell needs this for a scan or for an operation on a whole array of its values.
-function scan_plate!(ctx, body, args, shared)
+scan_plate!(ctx, body, args, shared) =
+    whole_cells!((inner, params) -> only(body!(inner, body, params)), ctx, args, shared)
+function whole_cells!(cell_value, ctx, args, shared)
     iterated = [j for j in eachindex(args) if !(j in shared || args[j] isa Static)]
     all(j -> args[j] isa Union{Series,CellInput{Vector{Int}}} || args[j] isa CellValues && !args[j].mapped ||
              (args[j] isa Term && args[j].n !== nothing), iterated) || unsupported("a plate whose cells need whole arrays must iterate over vectors")
@@ -1749,7 +1773,7 @@ function scan_plate!(ctx, body, args, shared)
         append!(optional, first_field:length(actual))
         x
     end
-    y = only(body!(inner, body, params))
+    y = cell_value(inner, params)
     y isa ScanRows || (y isa Term && !y.mapped && y.element === Float64) ||
         unsupported("a cell must return a real number or a vector of them")
     value = y isa ScanRows ? project_rows!(ctx, y) : y.code
@@ -1760,6 +1784,27 @@ function scan_plate!(ctx, body, args, shared)
     code = "broadcast($name, $(join(actual[kept], ", ")))"
     y.n === nothing && return Term(code, Float64, n)
     CellSeries(code, n, y.n, y isa ScanRows ? keys(y.positions) : nothing)
+end
+
+# A dotted call of small vectors, such as sum.(rows), or one that returns them,
+# such as vcat.(1 .- w, w), is a plate of these calls with one row per cell.
+function dots_vectors(f, args)
+    any(x -> x isa Series, args) && return true
+    f === vcat || f === RK._native_vcat || f === Base.vect || takes_values(f) || return false
+    all(x -> x isa Static || x isa Term && x.element !== Vector{Float64}, args) && any(is_vector, args) || return false
+    T = Base.promote_op(f, map(x -> is_vector(x) ? x.element : argument_type(x), args)...)
+    T !== Union{} && T <: AbstractVector
+end
+function dotted_cells!(ctx, f, args)
+    args = collect(Any, args)
+    # A literal such as the position in getindex.(rows, 1) stays in the text.
+    passed = findall(x -> !(x isa Static || x isa Term && literal(x)), args)
+    shared = findall(x -> x isa Term && x.n === nothing, args[passed])
+    whole_cells!(ctx, args[passed], shared) do inner, params
+        entries = copy(args)
+        entries[passed] = params
+        call!(inner, f, Tuple(entries))
+    end
 end
 
 # A scan steps through the vectors of its cell, and an inner plate can share
@@ -2142,7 +2187,8 @@ For a per-cell sum or length, pass a vector of real vectors and bind the record 
 `ReactiveKernels.flatppl_segments`. A cell may apply pointwise operations
 to its vectors, shared scalars and one scalar per cell, and join them with
 `vcat`. A per-cell sum leaves out empty cells. A result per entry and a
-`vcat` need an entry in every cell. For a plate
+`vcat` need an entry in every cell. A dotted call can return one small vector per
+row, such as `vcat.(1 .- w, w)`, for a plate to take one per cell. For a plate
 of local gathers from packed vector blocks, bind the integer index
 column with `flatppl_segments` too. Every index cell must be nonempty.
 A vector result from each such cell is concatenated in cell order.
