@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+- The JavaScript generator's files are in this package now: `js_source`,
+  `js_run` and `js_driver` work once it is loaded. The declared names are the
+  same. Its extensions translate the functions of AbstractFFTs, FourierTools and
+  SpecialFunctions. This needs ReactiveKernels 0.2.301.
+
 ## 0.1.0
 
 - The package exists. It loads ReactiveKernels, whose generator it names, and

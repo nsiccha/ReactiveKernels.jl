@@ -1,17 +1,41 @@
 name = "ReactiveKernelsJS"
 uuid = "3b2df419-72fe-4a56-9440-54492fa0891f"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.0"
+version = "0.1.1"
 
 [deps]
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 
+[weakdeps]
+AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
+FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+
+[extensions]
+ReactiveKernelsJSAbstractFFTsExt = "AbstractFFTs"
+ReactiveKernelsJSFourierToolsExt = ["FourierTools", "AbstractFFTs"]
+ReactiveKernelsJSSpecialFunctionsExt = "SpecialFunctions"
+
 [compat]
-ReactiveKernels = "0.2.286"
+AbstractFFTs = "1"
+Distributions = "0.25"
+Enzyme = "0.13"
+FourierTools = "0.5.2"
+LogExpFunctions = "0.3.6, 1.0.2"
+ReactiveKernels = "0.2.301"
+SpecialFunctions = "2"
 julia = "1.10"
 
 [extras]
+AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
+Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
+ReactiveKernelsDerivatives = "fa88d159-6ba8-4c00-a26d-76e1401565a9"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test"]
+test = ["AbstractFFTs", "Distributions", "Enzyme", "LogExpFunctions", "ReactiveKernelsDerivatives", "SpecialFunctions", "Test"]

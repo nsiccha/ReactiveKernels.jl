@@ -1,5 +1,6 @@
 module TestBackendZeroAxisPlate
 using ReactiveKernels, Test
+import ReactiveKernelsJS
 include("jax_python.jl")
 _rk_py(x::AbstractArray{T,0}) where {T} = _rk_py(x[])
 
@@ -65,7 +66,7 @@ end
 
 for backend in (:jax, :js)
     @testset "zero-axis authored plates in $backend" begin
-        available = backend === :jax ? rk_jax_available() : ReactiveKernels._js_default_node() !== nothing
+        available = backend === :jax ? rk_jax_available() : ReactiveKernelsJS.default_node() !== nothing
         if available
             for (x, T) in ((2.0, Float64), ([2.0, 4.0], Vector{Float64}), (Float64[], Vector{Float64}), (3.0, Float64))
                 args = (x, 3.0)

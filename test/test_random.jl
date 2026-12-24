@@ -6,6 +6,7 @@ module RandomDrawTests
 # runtimes), in `jax_source`, and in `js_source`.
 
 using ReactiveKernels, Test, Libdl, SpecialFunctions, Statistics
+import ReactiveKernelsJS
 using ReactiveKernels: cpp_source, cpp_header, JAXEmissionError, JSEmissionError, js_source, js_run
 include(joinpath(@__DIR__, "jax_python.jl"))
 
@@ -607,7 +608,7 @@ js_arg(x::Int64) = -(Int64(1) << 53) <= x <= (Int64(1) << 53) ? x : BigInt(x)
     @test_throws JSEmissionError js_source(random_js_bad_type; have = (:x,), want = :u)
     @test_throws JSEmissionError js_source(random_js_bad_scan; have = (:seed, :n), want = :out)
 
-    if ReactiveKernels._js_default_node() === nothing
+    if ReactiveKernelsJS.default_node() === nothing
         @test_skip "no node on the PATH"
     else
         scalar = js_source(index_draw; want = :index, name = :draw_index)

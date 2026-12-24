@@ -6,6 +6,7 @@
 #     include("benchmark/czt/check_js.jl"); CZTJSChecks.check_js()
 module CZTJSChecks
 using ReactiveKernels, FourierTools, Test
+import ReactiveKernelsJS
 
 direct_sum(c, phase, step, n) =
     [sum(c[k] * cis((k - 1) * (phase + (j - 1) * step)) for k in eachindex(c); init = 0.0im) for j in 1:n]
@@ -46,7 +47,7 @@ const STEPS = (-0.43, 0.0, 0.17, 7.3)
 close(a, b) = length(a) == length(b) && isapprox(a, b; atol = 5e-11, rtol = 5e-11)
 
 function check_js()
-    node = ReactiveKernels._js_default_node()
+    node = ReactiveKernelsJS.default_node()
     node === nothing && error("Node.js is needed: put `node` on the PATH or set ENV[\"RK_JS_NODE\"]")
     @testset "JavaScript CZT from two real vectors" begin
         source = ReactiveKernels.js_source(transform; have = (:x, :xi, :phase, :step, :n),

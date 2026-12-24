@@ -58,7 +58,9 @@ first input of that type then says what a key looks like. Where that is wrong
 for another name of the type, such as a plain number, give a value of the right
 kind for it in `kept`.
 """
-function jax_driver(c::Cut; name = _spelling(Symbol(:run_, c.procedure.name)))
+jax_driver
+
+function Emission.emission(::JAXTarget, ::typeof(jax_driver), c::Cut; name = _spelling(Symbol(:run_, c.procedure.name)))
     p, text = c.procedure, String(name)
     w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), union!(copy(RESERVED), DRIVER_NAMES), 0, 0, 0, false, "", Callee[])
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in w.used) ||
