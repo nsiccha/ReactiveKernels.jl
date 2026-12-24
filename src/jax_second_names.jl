@@ -4814,8 +4814,12 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
     unsure(m) = m.site === w.site && m.written === s &&
         any(((l, up),) -> (up ? l.whole : l.part) in several || !up && moved(l), m.steps) ?
             _JaxMissed(m.site, s, [(_jax_unsure(l), up) for (l, up) in m.steps], m.through, m.field, m.start, m.apart) : m
-    isempty(several) && !_any_of(moved, w.state.links) || _each(list -> _unique!(_jax_missed_key, map!(unsure, list, list)),
-                                                                values(w.state.missed))
+    if !isempty(several) || _any_of(moved, w.state.links)
+        # With its type: `map!` of an unknown list calls `zip` on unknown values.
+        for list::Vector{_JaxMissed} in values(w.state.missed)
+            _unique!(_jax_missed_key, map!(unsure, list, list))
+        end
+    end
     _jax_cut_links!(w, cut)
     for l in w.state.links
         # The other place of the same column in that view.
