@@ -1773,6 +1773,20 @@ function reads_whole_cell(r, body, args)
     kind === :plate && any(j -> key(r.inputs[j]) in vectors, RK._plate_atomic(r.op))
 end
 
+# A cell can ignore what the plate iterates, like a Jacobian that is constant. Its
+# one value then fills the axis of the cells.
+function repeated(ctx, y, cell, n)
+    over = first(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
+    fill = once!(id -> "$id(value, cell) = value", ctx, :repeated)
+    Term("$fill.($y, $(cell_axis(over)))", y.element, n, y.bounds, true)
+end
+# An array with one entry per cell.
+cell_axis(x::Term) = x.element === Vector{Float64} ? "$x.ends" : x.code
+cell_axis(x::CellInput) = x.code
+cell_axis(x::CellInput{Vector{Int}}) = "$x.ends"
+cell_axis(x::CellValues) = "$(x.layout.record).ends"
+cell_axis(x) = unsupported("a cell with the same value for every block")
+
 # A plate as one expression, in which a column stands for the scalars of all cells.
 function column_plate!(ctx, r, args, shared)
     if any(x -> x isa CellValues && x.mapped, args)
@@ -1825,6 +1839,7 @@ function column_plate!(ctx, r, args, shared)
         y.mapped && y.rows === n || unsupported("plate row has no matching axis")
         return SelectedRows(y.code, y.rows, y.cols, false)
     end
+    y isa Term && !y.mapped && y.n === nothing && n !== nothing && (y = repeated(ctx, y, cell, n))
     y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
     if grid !== nothing
         y.element === Float64 || unsupported("non-real matrix plate result")
@@ -1837,8 +1852,9 @@ end
 function recipe!(ctx, r, args)
     op = r.op
     if RK.recipe_kind(r) === :plate
-        # Shared arrays stay whole until a gather indexes them.
-        shared = RK._plate_atomic(op)
+        # Shared arrays stay whole until a gather indexes them. Every cell also reads
+        # the same number, whether the plate iterates it or the cell captures it.
+        shared = union(RK._plate_atomic(op), findall(x -> x isa Term && x.n === nothing, args))
         # A plate over a tuple has one cell per entry.
         args = [x isa Tuple && !(j in shared) ? tuple_column(ctx, x) : x for (j, x) in enumerate(args)]
         if length(args) == 1 && only(args) isa ScanRows && isempty(shared)
