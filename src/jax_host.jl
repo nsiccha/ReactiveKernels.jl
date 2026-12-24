@@ -3523,12 +3523,13 @@ struct _ConstantHostNeeded <: Exception
     error::JAXEmissionError
 end
 
-function _jax_constant_failure(mod::_JaxModule, plans, excluded, e::JAXEmissionError)
+# `functions` is the graph of the module's functions, a copy of the plans' with the same ids.
+function _jax_constant_failure(mod::_JaxModule, plans, excluded, e::JAXEmissionError, functions::Graph)
     path = get(mod.failure_paths, e, nothing)
     (path === nothing || isempty(path)) && return nothing
     outer, recipe = first(path)
     for (_, (p, _)) in plans
-        outer.graph === p.graph && any(r -> r.id == recipe.id, p.recipes) || continue
+        outer.graph === functions && any(r -> r.id == recipe.id, p.recipes) || continue
         prefix, _, _ = _partial_split(p, Set{ValueId}(), excluded)
         any(r -> r.id == recipe.id, prefix) && return _ConstantHostNeeded(recipe.id, e)
     end

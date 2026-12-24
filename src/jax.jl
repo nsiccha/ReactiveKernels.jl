@@ -16118,10 +16118,11 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
                                layout = mod.layout, cell_reasons = mod.cell_reasons,
                                helper_names = mod.helper_names)
     # A host prefix can replace a group of rows with their concatenation.
-    # Remember which public results read that nested port before splitting it.
+    # Remember which public results read that nested port in the program as it was before
+    # the split, for the functions' own graph: the split works on a copy, with the same ids.
     if any(_jax_nested_rows, Base.values(have_types))
         for (_, (plan, _)) in plans
-            _jax_nested_results!(mod, plan, (have_types[v.name] for v in plan.have))
+            _jax_nested_results!(mod, plan, (have_types[v.name] for v in plan.have); functions = split.plan.graph)
         end
     end
     for v in split.remaining
@@ -16228,7 +16229,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
                         keyword_from = length(remaining_names))
     catch e
         e isa JAXEmissionError || rethrow()
-        failure = _jax_constant_failure(mod, plans, excluded, e)
+        failure = _jax_constant_failure(mod, plans, excluded, e, split.plan.graph)
         failure === nothing || throw(failure)
         # A plate cell's data-only recipe the functions cannot compute:
         # `prepare_data` computes it for every cell instead.
@@ -16350,14 +16351,14 @@ function _jax_entry_text(mod, e::_JaxEntry, rejecting)
     join([body; lines[1:2]; "    return " * via * "(" * join(called, ", ") * ")"], "\n")
 end
 
-function _jax_nested_results!(mod, plan, types)
+function _jax_nested_results!(mod, plan, types; functions = plan.graph)
     g = plan.graph
     inputs = Set{ValueId}(canon_id(g, v.id) for (v, T) in _zip(plan.have, types) if _jax_nested_rows(T))
     isempty(inputs) && return
     deps = _plate_dependencies(plan, inputs).values
     for v in plan.want
         id = canon_id(g, v.id)
-        isempty(get(deps, id, ())) || (mod.helper_names[(:nested_result, g, id)] = true)
+        isempty(get(deps, id, ())) || (mod.helper_names[(:nested_result, functions, id)] = true)
     end
 end
 
