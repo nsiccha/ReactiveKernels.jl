@@ -177,9 +177,9 @@ checks inside the gradient.
 ## Runtime requirements
 
 When device checks are present, `:nan` and `:checkify` use
-`jax.experimental.checkify` inside each function. They require the JAX
-fork with `Error.has_error` and the differentiation fixes described in the
-`jax_source` docstring.
+`jax.experimental.checkify` inside each function. They need
+[our JAX fork](jax-install.md), with `Error.has_error` and the differentiation
+fixes described in the `jax_source` docstring.
 A `:nan` module with no device checks still defines `explain`,
 `checked_value_and_grad` and `raise_failed`. Its status is always zero.
 

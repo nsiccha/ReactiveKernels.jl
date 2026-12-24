@@ -356,22 +356,14 @@ struct MatrixOut{T}; data::Ptr{T}; capacity::Int64; rows::Int64; cols::Int64; en
     end
 
     @testset "static Enzyme gradients" begin
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if !isfile(plugin) || clang === nothing || opt === nothing
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
             mktempdir() do dir
-                unit, primal, reverse, library =
-                    (joinpath(dir, f) for f in ("unit.cpp", "unit.ll", "unit.bc", "unit." * Libdl.dlext))
                 losses = pairs((; reads_loss, extrema_loss))
-                write(unit, join(cpp_source(spec; want = :result, name, runtime = :portable, gradient = :x)
-                                 for (name, spec) in losses))
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $unit -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
-                run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-                handle = Libdl.dlopen(library)
+                source = join(cpp_source(spec; want = :result, name, runtime = :portable, gradient = :x)
+                              for (name, spec) in losses)
+                handle = Libdl.dlopen(cpp_library(source; dir))
                 try
                     for (name, spec) in losses, (x, n, k) in ((X, 3, [3, 1, 1]), (X, 3, [2]), ([1.0, 2.0], 1, [1, 1]))
                         native, expected = prepare(spec; want = :result), zero(x)

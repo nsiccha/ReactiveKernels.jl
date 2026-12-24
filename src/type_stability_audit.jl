@@ -410,13 +410,23 @@ end
 _code_tally!(counts::IdDict{Any,Int}, @nospecialize(label), n::Int) =
     (counts[label] = get(counts, label, 0)::Int + n; nothing)
 
+# Counts in which an `Int` weighs its value instead of one per 32.
+struct _CodeValueCounts
+    counts::IdDict{Any,Int}
+end
+_code_tally!(values::_CodeValueCounts, @nospecialize(label), n::Int) =
+    _code_tally!(values.counts, label, n)
+_code_count!(values::_CodeValueCounts, x::Int) =
+    _code_tally!(values, Int, Int(min(unsigned(abs(x)), UInt(1) << 40)))
+
 # The counts of each argument of signature `tt` of `method`, the function
 # itself first. The arguments a `Vararg` collects count together.
-function _code_signature_counts(method::Method, @nospecialize(tt))
+function _code_signature_counts(method::Method, @nospecialize(tt), values::Bool = false)
     counts = IdDict{Any,Int}[IdDict{Any,Int}() for _ in 1:method.nargs]
     parameters = (Base.unwrap_unionall(tt)::DataType).parameters
     for i in 1:length(parameters)
-        _code_count!(counts[min(i, length(counts))], parameters[i])
+        c = counts[min(i, length(counts))]
+        _code_count!(values ? _CodeValueCounts(c) : c, parameters[i])
     end
     counts
 end

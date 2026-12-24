@@ -305,10 +305,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     @test_throws CppEmissionError cpp_source(ge_two; want = (:a, :b), runtime = :portable, gradient = :q)
     @test_throws CppEmissionError cpp_source(ge_pair; want = :lp, runtime = :portable, gradient = :on)
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
@@ -317,20 +314,8 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     append!(flags, ["-isystem", joinpath(Eigen_jll.artifact_dir, "include", "eigen3")])
     # Compiles `source` as one translation unit, runs static Enzyme on it and
     # links the result into a library `name` in `dir`. The unit's IR before
-    # and after Enzyme stays at `name.ll` and `name.e.ll`.
-    function compile_entries(dir, name, source)
-        file, ll, ell = (joinpath(dir, name * ext) for ext in (".cpp", ".ll", ".e.ll"))
-        write(file, source)
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $ll`)
-        log = joinpath(dir, name * ".enzyme.log")
-        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
-            stderr = log))
-        ok || error("static Enzyme failed:\n" * read(log, String))
-        run(`$opt -passes=default\<O2\> $ell -o $(joinpath(dir, name * ".bc"))`)
-        library = joinpath(dir, name * "." * Libdl.dlext)
-        run(`$clang -shared -fPIC $(joinpath(dir, name * ".bc")) -o $library`)
-        return library
-    end
+    # and after Enzyme stays at `name.ll` and `name.enzyme.ll`.
+    compile_entries(dir, name, source) = cpp_library(source; dir, name, flags)
     # A `double` and an `int64_t` array of one call, against the closed form,
     # without and with a workspace, and the bounds error.
     function check_index(handle)
@@ -368,7 +353,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     mktempdir() do dir
         # The sources are one translation unit, as a consumer includes them.
         library = compile_entries(dir, "entries", model * ordered * model32 * plain * basis * pair * wide * index)
-        ir = read(joinpath(dir, "entries.e.ll"), String)
+        ir = read(joinpath(dir, "entries.enzyme.ll"), String)
         # Enzyme resolved its derivative's `digamma` to the internal definitions.
         @test !occursin(r"declare [^\n]*@digamma\(", ir)
         @test !occursin(r"declare [^\n]*@digammaf\(", ir)

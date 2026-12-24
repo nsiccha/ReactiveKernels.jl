@@ -539,6 +539,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_data_split.jl",
     "test_cpp_bounds.jl",
     "test_cpp_bindings.jl",
+    "test_cpp_library.jl",
     "test_cpp_workspace.jl",
     "test_value_and_gradient.jl",
     "test_derivative_kernels.jl",

@@ -282,10 +282,7 @@ end
 end
 
 @testset "C++ LogExpFunctions ordinary reverse" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         mktempdir() do dir
@@ -295,13 +292,7 @@ end
                 gradient = arity == 1 ? :x : (:x, :y)
                 push!(sources, cpp_source(spec; want = :result, name, types, gradient, runtime = :portable))
             end
-            source = joinpath(dir, "reverse.cpp")
-            primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
-            write(source, join(sources, "\n"))
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $source -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(join(sources, "\n"); dir))
             try
                 for (name, spec, _, arity) in OPERATIONS
                     fn = Libdl.dlsym(handle, Symbol(name, :_gradient))
@@ -391,10 +382,7 @@ end
 end
 
 @testset "C++ logsumexp ordinary reverse" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         return
     end
@@ -407,14 +395,8 @@ end
     @testset "$(isempty(flags) ? "-O2" : "scalar IR")" for flags in (``, scalar)
         matrix = filter(case -> length(case) == 3, cases)
         mktempdir() do dir
-            source = joinpath(dir, "reverse.cpp")
-            primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
-            write(source, join((cpp_source(case[2]; want = :result, name = case[1], gradient = :x,
-                runtime = :portable) for case in cases), "\n"))
-            run(`$clang -std=c++17 -O2 $flags -fno-exceptions -fPIC -S -emit-llvm $source -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(join((cpp_source(case[2]; want = :result, name = case[1], gradient = :x,
+                runtime = :portable) for case in cases), "\n"); dir, flags))
             try
                 gradient(name, x) = begin
                     value, dx = Ref(NaN), fill(NaN, length(x))

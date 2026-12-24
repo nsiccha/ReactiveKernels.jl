@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.308
+## 0.2.310
 
 - **Fixed:** `cpp_source`, `jax_source` and `flatppl_source` refuse a helper that
   calls itself until a value ends it, such as
@@ -31,6 +31,51 @@ are recorded in the git history only.
   call, as a tuple that collects values does. A recursion that its argument types
   end is still translated. The refusal comes after 50 calls inside one another
   whose argument types are equal or only grow.
+- **Fixed:** the text of `jax_source` stays short for a `@traceable` helper that
+  passes its trailing arguments on to itself, as `f(x, a, rest...) = f(x, rest...) + a`
+  does. Each call repeated the whole list for every element, so ten arguments gave
+  5.7 million characters.
+
+## 0.2.309
+
+- **Fixed:** `prepare_nonallocating` did not return, or ended in a `StackOverflowError`,
+  for a kernel that calls a `@traceable` function which calls itself with a larger
+  argument type every time, such as
+  `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. Past the first few calls
+  the recursion now runs as written, and can allocate. The same holds after 32 calls that
+  count up in a type (`Val(1)`, `Val(2)`, …). A recursion that takes a tuple apart still
+  reuses the arrays of every call.
+
+## 0.2.308
+
+- **Added:** `rk_cholesky_lower(A, failure)` throws the exception `failure` where
+  `A` has no factor. With a `ReactiveKernels.FactorizationFailure`, a sampler can
+  reject a point at which a covariance loses its factor to rounding, instead of
+  stopping the fit: ReactiveKernelsPPL's sampler targets answer `-Inf`, the
+  `rejecting` functions of a `jax_source` module `-inf`, and the portable C++
+  runtime returns status 11. `rk_cholesky_lower(A)` still throws a
+  `PosDefException`, and a matrix that is not square is still an `ArgumentError`.
+- **Added:** `jax_requirements(source)` lists the Python packages a `jax_source`
+  module needs, as `pip` takes them. A module that can report a numerical failure
+  through `checkify` refuses to import on a released JAX, and its first requirement
+  is then the commit of our JAX fork that it runs on. The import error names the same requirement.
+- **Added:** `cpp_wasm_runtime()` returns the JavaScript every module of
+  `cpp_wasm_bindings` contains, without the layout of any entry. Its
+  `bind(exports, entries)` takes the layout as data. The generated modules' `bind`
+  takes it too, as an optional second argument.
+- **Added:** `cpp_library(source)` compiles the text of `cpp_source` into a shared
+  library and returns its path. A source with a gradient goes through Enzyme's pass,
+  with the passes and optimization the documentation asks for. `cpp_library_tools()`
+  finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
+  the programs' output. See
+  [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
+- **Fixed:** `merge` and `compose` refused two kernels that compute one name by the same
+  statement if that statement calls a macro, such as `y = @. exp(x) + 1`. The macro call's
+  line number counted as a difference.
+- **Fixed:** error messages quote a statement with a macro call without its file and line
+  in front of the call.
+- The test suite builds its C++ gradients with it. 61 test files had spelled out the
+  compiler calls, in variants that left out a pass or the last optimization.
 
 ## 0.2.307
 

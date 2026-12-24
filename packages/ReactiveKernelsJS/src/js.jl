@@ -3609,7 +3609,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
     run_checks!()
     for recipe in p.recipes
         op = recipe.op
-        where = recipe.source === _NO_KERNEL_SOURCE ? "" : string(Base.remove_linenums!(deepcopy(recipe.source)))
+        where = recipe.source === _NO_KERNEL_SOURCE ? "" : _display_text(recipe.source)
         outs = join((string(v.name) for v in recipe.outputs), ", ")
         push!(mod.stack, "recipe `" * outs * (isempty(where) ? "" : " = " * where) * "`")
         inputs = Any[values[canon_id(p.graph, v.id)] for v in recipe.inputs]

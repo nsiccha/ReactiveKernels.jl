@@ -73,22 +73,12 @@ kernels() = (; gs_scalar_result, gs_vector_result, gs_number, gs_both, gs_operat
     @kernel gs_plain(q::V) = begin lp = sum(abs2, q) end
     @test !occursin(".unkept = 1;", cpp_source(gs_plain; want = :lp, runtime = :portable, gradient = :q))
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
     mktempdir() do dir
-        path(ext) = joinpath(dir, "status" * ext)
-        write(path(".cpp"), join([sources...; outer], "\n"))
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -Wall -Werror -S -emit-llvm $(path(".cpp")) -o $(path(".ll"))`)
-        run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $(path(".ll")) -o $(path(".e.ll"))`;
-                     stderr = path(".log")))
-        run(`$opt -passes=default\<O2\> $(path(".e.ll")) -o $(path(".bc"))`)
-        run(`$clang -shared -fPIC $(path(".bc")) -o $(path("." * Libdl.dlext))`)
-        handle = Libdl.dlopen(path("." * Libdl.dlext))
+        handle = Libdl.dlopen(cpp_library(join([sources...; outer], "\n"); dir, flags = ["-Wall", "-Werror"]))
         q = [0.5, -1.5, 2.0]
         @testset "$name" for name in keys(GRADIENTS)
             symbol(suffix) = Libdl.dlsym(handle, Symbol(name, suffix))

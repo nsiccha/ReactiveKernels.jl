@@ -187,27 +187,17 @@ extern "C" int $(name)_gradient(const double* q, int64_t n, $(join(("int64_t $c"
 """
 
 # `f(gradient, native)` with the compiled gradient entry of `kernel` and its
-# native `prepare`; skipped without the LLVM 21 Enzyme plugin.
+# native `prepare`; skipped without the tools of `cpp_library`.
 function compiled_reverse(f, runtime, kernel, name, constants)
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang, opt = Sys.which("clang++-21"), Sys.which("opt-21")
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
     portable = runtime === :portable
     source = portable ? cpp_source(kernel; want=:result, name, runtime, gradient=:q) :
         cpp_source(kernel; want=:result, name, runtime) * exceptions_gradient(name, constants)
-    flags = portable ? ["-fno-exceptions"] : String[]
     mktempdir() do dir
-        file, ll, ell, bc, library = (joinpath(dir, "prefix" * ext) for ext in
-            (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-        write(file, source)
-        run(`$clang -std=c++17 -O2 -fPIC $flags -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-        run(`$opt -passes=default\<O2\> $ell -o $bc`)
-        run(`$clang -shared -fPIC $bc -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(source; dir, exceptions = !portable))
         try
             f(Libdl.dlsym(handle, Symbol(name, :_gradient)), prepare(kernel; want=:result))
         finally

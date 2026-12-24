@@ -362,10 +362,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
     end
 
     @testset "static Enzyme reverse" begin
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if !isfile(plugin) || clang === nothing || opt === nothing
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
             # Each transform's reverse is its Fourier rule's (the AbstractFFTs
@@ -377,41 +374,30 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
             entries = ((fft_real, :power, :fft_power), (fft_loss, :loss, :fft_loss),
                        (fft_loss_real, :loss, :fft_loss_real))
             mktempdir() do gdir
-                unit, primal, reverse_ll, log = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".e.ll", ".log"))
-                library = joinpath(gdir, "gradient." * Libdl.dlext)
-                write(unit, join((cpp_source(spec; want, name, runtime = :portable, gradient = :x)
-                                  for (spec, want, name) in entries), "\n"))
-                run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $unit -o $primal`)
-                # Enzyme prints warnings here (`freeing without malloc`,
-                # `Mismatched activity`); the log is shown only on failure.
-                built = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse_ll`;
-                                         stdout = devnull, stderr = log))
-                built || print(read(log, String))
-                @test built
-                if built
-                    ir = read(reverse_ll, String)
-                    rules = cpp_registered_rules(read(unit, String))
-                    @test !isempty(rules)
-                    for rule in rules
-                        @test occursin(Regex("call [^\\n]*$(rule)_reverse"), ir)
-                    end
-                    @test !occursin(r"define [^\n]*@(diffe|augmented|fakeaugmented)[^\n(]*pocketfft", ir)
-                    run(`$clang -O2 -fPIC -shared $reverse_ll -o $library`)
-                    handle = Libdl.dlopen(library)
-                    for (spec, want, name) in entries, n in SIZES
-                        x, k = signal(n), weights(n)
-                        value, gradient = Ref(NaN), fill(NaN, n)
-                        status = ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
-                                       (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
-                                       x, n, k, n, value, gradient)
-                        # Both values are quadratic in `x`: a unit central
-                        # difference of the native kernel is exact up to rounding.
-                        f = x -> native(spec, want, x, k)
-                        difference = [(f(x .+ (1:n .== j)) - f(x .- (1:n .== j))) / 2 for j in 1:n]
-                        @test status == 0 && value[] ≈ f(x) && isapprox(gradient, difference; rtol = 1e-9)
-                    end
-                    Libdl.dlclose(handle)
+                source = join((cpp_source(spec; want, name, runtime = :portable, gradient = :x)
+                               for (spec, want, name) in entries), "\n")
+                library = cpp_library(source; dir = gdir)
+                ir = cpp_enzyme_ir(gdir)
+                rules = cpp_registered_rules(source)
+                @test !isempty(rules)
+                for rule in rules
+                    @test occursin(Regex("call [^\\n]*$(rule)_reverse"), ir)
                 end
+                @test !occursin(r"define [^\n]*@(diffe|augmented|fakeaugmented)[^\n(]*pocketfft", ir)
+                handle = Libdl.dlopen(library)
+                for (spec, want, name) in entries, n in SIZES
+                    x, k = signal(n), weights(n)
+                    value, gradient = Ref(NaN), fill(NaN, n)
+                    status = ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
+                                   (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
+                                   x, n, k, n, value, gradient)
+                    # Both values are quadratic in `x`: a unit central
+                    # difference of the native kernel is exact up to rounding.
+                    f = x -> native(spec, want, x, k)
+                    difference = [(f(x .+ (1:n .== j)) - f(x .- (1:n .== j))) / 2 for j in 1:n]
+                    @test status == 0 && value[] ≈ f(x) && isapprox(gradient, difference; rtol = 1e-9)
+                end
+                Libdl.dlclose(handle)
             end
         end
     end
@@ -421,11 +407,10 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
     # refused every one on x86_64 for pocketfft's long double twiddle angle
     # (snag cpp-fft-cbe-long-312f9ae7).
     @testset "maintainer C exporter" begin
-        plugin, cbe = get(ENV, "RK_CPP_ENZYME_PLUGIN", ""), get(ENV, "RK_CPP_CBE", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+        (; clang, opt, plugin) = cpp_library_tools()
+        cbe = get(ENV, "RK_CPP_CBE", "")
         python, cc = Sys.which("python3"), Sys.which("cc")
-        if !isfile(plugin) || isempty(cbe) || clang === nothing || opt === nothing || python === nothing ||
+        if any(isnothing, (clang, opt, plugin)) || isempty(cbe) || python === nothing ||
                 cc === nothing
             @test_skip "the exporter check needs RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, clang++-21, opt-21, python3 and cc"
         else

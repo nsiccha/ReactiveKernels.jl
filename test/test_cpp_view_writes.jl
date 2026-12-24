@@ -1003,10 +1003,7 @@ const GRADIENTS = [
     (:column_gradient, squares_gradient),
 ]
 @testset "derivatives through a view of a written parent: $runtime" for runtime in (:exceptions, :portable)
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         continue
     end
@@ -1026,15 +1023,7 @@ const GRADIENTS = [
     # One unit each: the declarations above may appear once in a unit.
     for ((name, derivative), source) in zip(GRADIENTS, sources)
         mktempdir() do dir
-            file, ll, ell, bc = (joinpath(dir, "view" * ext) for ext in (".cpp", ".ll", ".e.ll", ".bc"))
-            write(file, source)
-            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
-            run(`$clang -std=c++17 -O2 -fPIC $flags -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            library = joinpath(dir, "view." * Libdl.dlext)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source; dir, exceptions = runtime === :exceptions))
             try
                 entry = Libdl.dlsym(handle, Symbol(name, :_gradient))
                 native = prepare(kernel(name); want = :y)
