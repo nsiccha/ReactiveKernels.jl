@@ -728,7 +728,7 @@ const _JAX_CALLING_NONE = (identity, tuple, NamedTuple, merge, getfield, getprop
 # one argument, `sum(c)`, has no array to give to it.
 _jax_calls_none(f, arguments) = _any_of(g -> g === f, _JAX_CALLING_NONE) ||
     f isa Function && length(arguments) == 1 && !Meta.isexpr(arguments[1], (:parameters, :kw, :...)) &&
-    parentmodule(f) in (Base, Core) && f !== map && f !== foreach
+    _parentmodule(f) in (Base, Core) && f !== map && f !== foreach
 # Whether the value of `ex` may be a function or hold one, by its spelling.
 function _jax_holds_function(ex, hidden, shown, callee, returned)
     holds(a) = _jax_holds_function(a, hidden, shown, callee, returned)
@@ -2444,7 +2444,7 @@ end
 _jax_may_put(returned, f) = get!(returned, (f, :may_put)) do
     returned[(f, :may_put)] = false
     # A kernel's operation is a callable without a name, and writes into no argument.
-    _jax_has_source(returned, f) || return f isa Function && endswith(String(nameof(f)), "!")
+    _jax_has_source(returned, f) || return f isa Function && endswith(String(_nameof(f)), "!")
     # What the functions that it is given put there is for its callers to see.
     _any_of(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         _jax_put_entries(returned, body, _jax_source_callee(mod, captures), _jax_shown_functions!(Set{Symbol}(names), body))
