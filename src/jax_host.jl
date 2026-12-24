@@ -627,6 +627,12 @@ end
 # The locals of `before`, as a body left them.
 _host_outer_locals(ctx::_JaxContext, before) =
     Dict{Symbol,_PyVal}(s => get(ctx.locals, s, v) for (s, v) in before)
+# Those a loop's body leaves: one it declares `local` was another variable there.
+function _host_loop_locals(ctx::_JaxContext, before, body)
+    after, own = _host_outer_locals(ctx, before), _jax_declared_locals!(Set{Symbol}(), body)
+    _each(n -> haskey(before, n) && (after[n] = before[n]), own)
+    after
+end
 
 # --- statements -----------------------------------------------------------------------
 
@@ -931,6 +937,10 @@ function _host_body!(ctx::_JaxContext, body)
         ctx.host.depth -= 1
     end
 end
+function _host_loop_body!(ctx::_JaxContext, body)
+    _jax_hide_body_locals!(ctx, body)
+    _host_body!(ctx, body)
+end
 
 function _host_for(ctx::_JaxContext, ex)
     binding, body = ex.args
@@ -945,13 +955,13 @@ function _host_for(ctx::_JaxContext, ex)
             _jax_emit!(ctx, _host_iteration!(ctx, spec) * ":")
             ctx.scope.indent += 1
         end
-        _host_body!(ctx, body)
+        _host_loop_body!(ctx, body)
     finally
         ctx.scope.indent = indent
     end
     # The outer locals keep their names; the body's own end with it. The
     # loop runs its body any number of times, none included.
-    after = _host_outer_locals(ctx, before)
+    after = _host_loop_locals(ctx, before, body)
     empty!(ctx.locals); merge!(ctx.locals, after)
     _host_join_facts!(ctx.host, facts, _host_facts(ctx.host); owned = true)
     _PyVal("None", Nothing, true)
@@ -974,11 +984,11 @@ function _host_while(ctx::_JaxContext, ex)
     facts = _host_facts(ctx.host)
     ctx.scope.indent += 1
     try
-        _host_body!(ctx, body)
+        _host_loop_body!(ctx, body)
     finally
         ctx.scope.indent -= 1
     end
-    after = _host_outer_locals(ctx, before)
+    after = _host_loop_locals(ctx, before, body)
     empty!(ctx.locals); merge!(ctx.locals, after)
     _host_join_facts!(ctx.host, facts, _host_facts(ctx.host); owned = true)
     _PyVal("None", Nothing, true)
