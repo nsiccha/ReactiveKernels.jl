@@ -14,7 +14,7 @@ struct _TracedFunction{F,A,M<:Tuple}
     f::F
     methods::M
 end
-ProceduresDevice._code_of(::Type{<:_TracedFunction{F}}) where {F} = ProceduresDevice._code_of(F)
+ProceduresDevice._has_code(::Type{<:_TracedFunction}) = true
 _TracedFunction(f, methods, signatures) = _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods)}(f, methods)
 
 # What the code that `_with_arena_locals` goes through may call: the module that gives its

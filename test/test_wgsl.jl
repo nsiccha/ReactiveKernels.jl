@@ -1010,6 +1010,9 @@ end
 end
 
 # Julia's own reductions with one of an expression inside.
+@traceable wgsl_three(x) = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
+@traceable wgsl_inner(v) = sum([v, 2v])
+@traceable wgsl_outer(v) = sum(wgsl_inner, [v, 3v])
 @kernel wgsl_nested(x::Vector{Float64}) = begin
     summed::Float64 = sum(v -> sum(x .* v), x)
     with_do::Float64 = sum(x) do v
@@ -1017,9 +1020,12 @@ end
     end
     largest::Float64 = maximum(v -> sum(x .* v), x)
     three::Float64 = sum(v -> sum(w -> maximum(x .* (v * w)), x), x)
+    traced::Float64 = wgsl_three(2 .* x)
+    means::Float64 = mean(v -> mean(x .* v), x)
+    by_name::Float64 = sum(wgsl_outer, x)
 end
 @testset "wgsl_source: reductions inside of reductions" begin
-    want, x = (:summed, :with_do, :largest, :three), [0.3, 0.1, 0.25, -0.5, 1.5, 2.0]
+    want, x = (:summed, :with_do, :largest, :three, :traced, :means, :by_name), [0.3, 0.1, 0.25, -0.5, 1.5, 2.0]
     source = wgsl_source(wgsl_nested, x[1:3]; want)
     if rk_wgsl_available(source)
         natives = [prepare(wgsl_nested; want)(x[r]) for r in (1:3, 4:6)]

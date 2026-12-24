@@ -48,7 +48,12 @@ end
     total = sum(y) + sum(table) + sum([x^2 for x in xs])
 end
 # Reductions inside of reductions, of an expression and with the names of the outer one.
-@kernel nested_reductions(x::Vector{Float64}) = begin
+@traceable device_three(x) = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
+@traceable device_three_rows(rows) = sum(r -> sum(q -> sum(q .* r[1]), rows), rows)
+@traceable device_inner(v) = sum([v, 2v])
+@traceable device_outer(v) = sum(device_inner, [v, 3v])
+device_logsumexp(f, x) = (m = maximum(f, x); m + log(sum(v -> exp(f(v) - m), x)))
+@kernel nested_reductions(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
     summed = sum(v -> sum(x .* v), x)
     with_do = sum(x) do v
         sum(x .* v)
@@ -57,6 +62,11 @@ end
     of_largest = sum(v -> maximum(x .* v), x)
     three::Float64 = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
     along = vec(sum(v -> sum(x .* v), reshape(x, 1, :); dims = 1))
+    traced::Float64 = device_three(2 .* x)
+    traced_rows::Float64 = device_three_rows(rows)
+    by_name::Float64 = sum(device_outer, x)
+    makes::Float64 = sum(v -> sum(w -> sum([v * w * u for u in x]), x), x)
+    same_helper::Float64 = device_logsumexp(v -> device_logsumexp(w -> v * w, x), x)
 end
 # Pairs of values; entries that the arena has no room for, and a number of them
 # that only a run tells, which stay Julia's own arrays.
@@ -947,11 +957,11 @@ device_rows_only(l::Vector{Vector{Float64}}) = sum(sum, l)
     end
 end
 @testset "reductions inside of reductions" begin
-    x = [0.3, 0.1, 0.25]
+    x, rows = [0.3, 0.1, 0.25], [[1.0, 2.0], [3.0, 4.0, 5.0]]
     for want in nested_reductions.want_names
-        alone = prepare_nonallocating(plated_method(nested_reductions, (want,), (x,)))
-        @test alone(x) ≈ prepare(nested_reductions; want)(x)
-        @test (bytes_of(alone, (x,)); bytes_of(alone, (x,))) == 0
+        alone = prepare_nonallocating(plated_method(nested_reductions, (want,), (x, rows)))
+        @test alone(x, rows) ≈ prepare(nested_reductions; want)(x, rows)
+        @test (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows))) == 0
     end
 end
 

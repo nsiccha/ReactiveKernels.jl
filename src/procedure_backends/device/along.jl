@@ -66,24 +66,32 @@ end
 
 # In `sum(v -> sum(x .* v), x)` these methods come back to themselves with a larger type of
 # array. Julia takes that for a recursion without an end and gives up on the types, which no
-# shader can hold. It has an end where the inner one goes through its array with the code of
-# another function than every outer one: a program has only so many of them.
+# shader can hold. It has an end where the inner one goes through its array with another
+# function than every outer one: a program has only so many of them.
 const _REDUCTIONS = (sum, prod, maximum, minimum, mapreduce, _over, _along, _combine!, _reduce, _fold, _of_none, _over_vectors, _next_vectors)
-_code_of(@nospecialize(F)) = F isa DataType ? F.name : nothing
+# What a function consists of: its own code and that of the functions it is made of, as
+# `abs2 ∘ f`, without the types of what it holds. All generated functions share one name.
+function _codes_of(@nospecialize(F), codes = Set{Any}())
+    F isa DataType || return codes
+    push!(codes, F <: RuntimeGeneratedFunction ? F : F.name)
+    F <: RuntimeGeneratedFunction || foreach(P -> P isa DataType && _has_code(P) && _codes_of(P, codes), F.parameters)
+    codes
+end
+_has_code(@nospecialize(F)) = F <: Function
 # That function stands behind the reduction itself, also where keyword arguments come first.
 function _reduced_with(@nospecialize(signature))
     parts = collect(Any, Base.unwrap_unionall(signature).parameters)
     k = findfirst(P -> any(r -> P === typeof(r), _REDUCTIONS), parts)
-    k === nothing || k == length(parts) ? nothing : _code_of(parts[k+1])
+    k === nothing || k == length(parts) ? Set{Any}() : _codes_of(parts[k+1])
 end
 function _has_an_end(@nospecialize(method), @nospecialize(callee), @nospecialize(inner), @nospecialize(outer))
-    code = _reduced_with(inner)
-    code !== nothing && !(_reduced_with(outer) in (nothing, code))
+    within, around = _reduced_with(inner), _reduced_with(outer)
+    !isempty(within) && !isempty(around) && within != around
 end
 if hasfield(Method, :recursion_relation)
     for r in _REDUCTIONS, m in methods(r, @__MODULE__)
         # One with keyword arguments has two more methods: for a call that gives some, and for its code.
-        keywords = isempty(Base.kwarg_decl(m)) ? [] : [methods(Core.kwcall, Tuple{NamedTuple,m.sig.parameters...}, @__MODULE__); methods(Base.bodyfunction(m))]
+        keywords = isempty(Base.kwarg_decl(m)) ? [] : [methods(Core.kwcall, Tuple{NamedTuple,m.sig.parameters...}, @__MODULE__); methods(something(Base.bodyfunction(m)))]
         for each in [m; keywords]
             each.recursion_relation = _has_an_end
         end
