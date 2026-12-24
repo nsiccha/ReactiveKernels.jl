@@ -40,9 +40,11 @@ are recorded in the git history only.
   [Core constraints](CONTRIBUTING.md) now states the rule and which package
   generates code that writes.
 
-  A write is found where it is spelled: `a[i] = v`, `a.x = v`, `a .= v`, and a
-  call `f!(a, …)`. The guide's [first page](docs/src/index.md) names the writes
-  that are not found, such as those of a function without `!` in its name.
+  A write is `a[i] = v`, `a.x = v`, `a .= v` or a call `f!(a, …)`, on any path
+  through the statement. A call `f!(x, a)` of your own that only reads `x` is
+  refused too where `x` is not declared as a number: put it into a function whose
+  name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
+  are not found, such as those of a function without `!` in its name.
 
 ## 0.2.300
 

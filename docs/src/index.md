@@ -49,10 +49,13 @@ prepare(raised)([0.0, 0.0])
 ```
 
 A write is `a[i] = v`, `a.x = v`, `a .= v`, an update such as `+=` of an entry,
-or a call `f!(a, …)`. The check reads the statement and does not run it, so it
-misses some writes: above all those of a function whose name does not end in `!`,
-those into a later argument, as in `rand!(rng, a)`, and those through a wrapper
-it does not know. Such a kernel can still give a wrong number.
+or a call `f!(a, …)`, on any path through the statement. The check reads the
+statement and does not run it. It misses some writes: above all those of a
+function whose name does not end in `!`, those into a later argument, as in
+`rand!(rng, a)`, and those through a wrapper or container it does not know. Such
+a kernel can still give a wrong number. It also refuses some correct statements,
+above all a call `f!(x, a)` that only reads `x`. Put that call into a function
+whose name has no `!`.
 
 [Bound regression](bound-regression.md) uses one graph for preparation,
 prediction and residual evaluation.

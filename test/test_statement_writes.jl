@@ -2,11 +2,12 @@ module StatementWriteTests
 # The statements of a kernel are pure: one that writes into an array which another
 # statement makes, or which comes from outside a scan step or a plate cell, is
 # refused where it is written. Its own arrays a statement may write into.
-using ReactiveKernels, LinearAlgebra, Test
+using ReactiveKernels, LinearAlgebra, Random, Test
 const RK = ReactiveKernels
 const V = Vector{Float64}
 
 raise!(a, by) = (a[1] += by; sum(a))
+raise_by!(by, a) = (a[1] += by; sum(a))    # writes into its second argument
 
 refusal(definition) = try
     Core.eval(@__MODULE__, definition)
@@ -93,14 +94,35 @@ end
         s = begin y[1] = 0.0; sum(y) end
         z = s + sum(y)
     end)),
-    ("the carry of an @scan loop", :c, "outside an `@scan` loop body", :(@kernel k(x::V, w::V) = begin
+    ("the carry of an @scan loop", :c, "whose entries the loop makes once each", :(@kernel k(x::V, w::V) = begin
         @scan begin
-            c = copy(w)
-            for i in eachindex(x)
-                s = begin c .+= x[i]; sum(c) end
-                y[i] = s
+            c[1] = w
+            for i in 2:length(x)
+                c[i] = begin c[i - 1] .+= x[i]; copy(c[i - 1]) end
             end
         end
+    end)),
+    ("the carry of an @scan loop under another name", :c, "whose entries the loop makes once each",
+     :(@kernel k(x::V, w::V) = begin
+        @scan begin
+            c[1] = w
+            for i in 2:length(x)
+                c[i] = begin v = c[i - 1]; push!(v, x[i]) end
+            end
+        end
+    end)),
+    ("an entry of an @plate loop", :a, "whose entries the loop makes once each", :(@kernel k(rows::Vector{V}) = begin
+        @plate for i in eachindex(rows)
+            a[i] = rows[i]
+            b[i] = sum(sort!(a[i]))
+        end
+    end)),
+    ("an entry of an input taken apart", :rows, "an input of the kernel", :(@kernel k(rows::Vector{V}) = begin
+        z = begin (a, b) = rows; a[1] = 0.0; sum(a) end
+    end)),
+    ("a function that names another argument first", :by, "call it in a function whose name has no `!`",
+     :(@kernel k(w::V, by) = begin
+        z = begin b = copy(w); raise_by!(by, b) end
     end)),
     ("a field taken in a cell", :a, "another statement makes", :(@kernel k(x::V) = begin
         ys = plate(x) do item
@@ -157,6 +179,16 @@ end
     :(begin b = buf; w[1] > 2 && (b = copy(b)); b[1] = 0.0 end), :(for b in (2 .* w, buf); b[1] = 0.0; end),
     :(for (i, c) in enumerate(eachcol(m)); c[i] = 0.0; end),
     :(begin b = zeros(2); for _ in 1:2; b[1] = 1.0; b = buf; end end),
+    :(begin a = copy(w); b = copy(w); for _ in 1:3; a[1] = 0.0; a = b; b = buf end end),
+    :(begin b = copy(w); for i in 1:2; b[1] = 0.0; if i == 1; b = buf; continue end; b = copy(w) end end),
+    :(begin b = copy(w); try; b = buf; catch; end; b[1] = 0.0 end),
+    # An entry at a computed index, and one of several arrays in step.
+    :(begin i = 1; c = eachcol(m)[i + 1]; c[1] = 0.0 end),
+    :(for (c, v) in zip(eachcol(m), w); c[1] = v end), :(for (i, c) in pairs(eachcol(m)); c[i] = 0.0 end),
+    # The function writes into the argument that Julia's own one does, and under any name.
+    :(foreach(lmul!, w, eachcol(m))), :(sum(c -> c[1] = 0.0, eachcol(m))), :(rand!(buf, [1.0, 2.0])),
+    :(begin f = @inline a -> (a[1] = 0.0); f(buf) end), :(begin f(a) = (a[1] = 0.0); g = f; g(buf) end),
+    :(begin f(a) = (a[1] = 0.0); f(a, n) = n; f(buf) end),
     # Before the name stands for an array of the statement's own, or where it may not.
     :(begin buf .+= 1; buf = buf ./ 2; sum(buf) end), :(begin if w[1] > 0; buf = copy(buf) end; buf .+= 1.0 end),
     :(begin t = let buf = copy(buf); buf .-= 1.0; sum(buf) end; buf .+= t end),
@@ -192,11 +224,23 @@ end
     :(sum(reduce(.+, [buf, w]))) => 9.0,
     :(if w[1] > 0; b = copy(w) else b = zeros(2) end; b[1] = 0.0; sum(b)) => 2.0,
     :(b = buf; if w[1] > 0; b = copy(b) else b = 2 .* b end; b[1] = 0.0; sum(b)) => 4.0,
+    :(b = buf; if length(b) > 1; b = copy(b) else error("too short") end; b[1] = 0.0; sum(b)) => 4.0,
+    :(b = buf; length(b) > 1 || throw(ArgumentError("too short")); b = copy(b); b[1] = 0.0; sum(b)) => 4.0,
+    :(b = copy(w); for v in w; if v > 5; b = buf; break end; end; b = copy(b); b[1] = 0.0; sum(b)) => 2.0,
+    :(b = buf; for i in 1:2; b = b .+ 1.0; end; b[1] = 0.0; sum(b)) => 6.0,
+    :(b = try; copy(buf) catch; zeros(2) end; b[1] = 0.0; sum(b)) => 4.0,
+    # A loop's names, `local` ones and what a pattern leaves are names of their own.
+    :(r = zeros(2); for r in eachcol(m); sum(r); end; r[1] = 1.0; sum(r)) => 1.0,
+    :(r = zeros(2); for i in 1:2; local r = view(m, :, i); sum(r); end; r[1] = 1.0; sum(r)) => 1.0,
+    :((a, rest...) = buf; rest .-= a; sum(rest)) => 2.0,
+    :(b = copy(w); (p, q) = (b = buf, n = 2.0); b[1] = 0.0; sum(b) + q) => 4.0,
     # Indices that are arrays take a new array.
     :(total = 0.0; for at in ([1, 2], [2]); b = buf[at]; b .-= 1.0; total += sum(b); end; total) => 7.0,
     :(total = 0.0; for (n, at) in enumerate(([1, 2], [2])); b = buf[at]; sort!(b); total += n * b[1]; end; total) => 10.0,
     :(sum([sort!(buf[at])[1] for at in ([2, 1], [2])])) => 6.0,
-    # Functions that write into a later argument.
+    # Functions that write into a later argument, and a number, which nothing writes into.
+    :(bs = [copy(w), copy(w)]; foreach(lmul!, buf, bs); sum(sum(bs))) => 18.0,
+    :(b = copy(w); raise_by!(by, b)) => 3.5,
     :(b = copy(w); BLAS.scal!(buf[1], b); sum(b)) => 6.0,
     :(b = copy(w); BLAS.axpy!(1.0, buf, b); sum(b)) => 9.0,
     :(b = copy(w); replace!(b, 1.0 => 5.0); sum(b)) => 7.0,
@@ -209,7 +253,7 @@ end
     :(let (buf, n) = (copy(w), 5.0); buf[1] = n; sum(buf) end) => 7.0,
 )
     statements = Meta.isexpr(write, :block) || Meta.isexpr(write, :toplevel) ? write.args : Any[write]
-    k = Core.eval(@__MODULE__, :(@kernel $(gensym(:accepted))(w::V) = begin
+    k = Core.eval(@__MODULE__, :(@kernel $(gensym(:accepted))(w::V, by::Float64) = begin
         buf = 2 .* w
         m = [w w]
         mask = w .> 1.5
@@ -217,7 +261,7 @@ end
         y = s + 0.0 * (sum(buf) + sum(m) + sum(mask))
     end))
     w = [1.0, 2.0]
-    @test Base.invokelatest(prepare(k; want = :s), w) == value
+    @test Base.invokelatest(prepare(k; want = :s), w, 0.5) == value
     @test w == [1.0, 2.0]
 end
 
@@ -240,7 +284,20 @@ end
         end
     end
 end
+# Which argument this call writes into is not known: the branch still runs as one statement.
+@kernel own_cell_scaled(x::V, w::V) = begin
+    ys = plate(x, Ref(w)) do item, w
+        if item > 1.0
+            buf = copy(w)
+            t = BLAS.scal!(2, item, buf, 1)
+            sum(buf)
+        else
+            0.0
+        end
+    end
+end
 @testset "an array of the statement's own is new in each step and cell" begin
+    @test prepare(own_cell_scaled; want = :ys)([1.0, 3.0, 5.0], [1.0, 2.0]) == [0.0, 9.0, 15.0]
     @test prepare(own_step; want = :ys)([1.0, 3.0], [1.0, 2.0]) == [4.0, 10.0]
     @test prepare(own_cell; want = :ys)([1.0, 3.0, 5.0], [1.0, 2.0]) == [0.0, 10.0, 14.0]
 end

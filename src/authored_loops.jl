@@ -103,8 +103,7 @@ function _kernel_check_cell_bodies(ex, mod, outer)
         if !isempty(items) && items[end] isa Expr && items[end].head === :for
             loop = items[end]
             _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                          "an `@scan` loop body", mod, outer; outputs = _loop_outputs(ex, mod),
-                                          carried = _made_names(items[1:end-1], mod))
+                                          "an `@scan` loop body", mod, outer; outputs = _loop_outputs(ex, mod))
         end
     elseif Meta.isexpr(ex, :->, 2)
         # A nested cell can capture the enclosing lambda's arguments and
@@ -155,9 +154,9 @@ function _kernel_check_cell_lambda(lambda, call, mod, outer)
     _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer)
 end
 
-# `outputs` are the arrays the body's own loop writes, `carried` the names it starts from.
+# `outputs` are the arrays that the body's own loop makes, one entry in each turn.
 function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, mod, outer = ();
-                                       outputs = (), carried = ())
+                                       outputs = ())
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
     assignments = Union{Nothing,Expr}[]
@@ -171,11 +170,17 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
         a === nothing || union!(local_names, _kernel_assignment_targets(a))
     end
     made = _made_names(statements, mod)
-    values = setdiff(union(made, params, outer, carried), outputs)
+    values = union(made, params, outer, outputs)
     for statement in statements
-        _check_statement_writes(statement, mod, values, name ->
+        # `out[i] = …` makes an entry; its right side reads the others.
+        entry = Meta.isexpr(statement, :(=), 2) ? statement.args[1] : nothing
+        Meta.isexpr(entry, :(::), 2) && (entry = entry.args[1])
+        makes = Meta.isexpr(entry, :ref) && entry.args[1] in outputs
+        _check_statement_writes(makes ? statement.args[2] : statement, mod, values, name ->
+            name in outputs ? "whose entries the loop makes once each" :
             name in made ? "which another statement makes" :
-            string(name in params ? "an argument of " : "which comes from outside ", what))
+            string(name in params ? "an argument of " : "which comes from outside ", what);
+            counters = isempty(outputs) ? () : params)
     end
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)
