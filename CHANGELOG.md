@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.308
+
+- **Fixed:** a statement of a `@kernel` can define a local function whose parameter
+  has the name of a kernel input. After `g(c) = c + 1.0`, or the same as
+  `function g(c) … end`, the statement no longer read the input `c`, so `g(c)`
+  stopped with ``UndefVarError: `c` not defined``. Only the function's own body
+  now takes the name as the parameter. The same holds for keyword and slurped
+  parameters (`c...`), names after `where`, and `g = function (c) … end`.
+- **Fixed:** a local function with a return type, `g(c)::Float64 = c + 1.0`, has its
+  parameters to itself too. They were read as inputs of the statement, so a
+  parameter named like the statement's result made the statement depend on itself.
+- A return type of a local function may be a kernel input in both forms, as in
+  Julia, where it is evaluated in the function's body. `function g(x)::T … end` was
+  refused; a parameter's type (`x::T`) still is.
+
 ## 0.2.307
 
 - **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps
