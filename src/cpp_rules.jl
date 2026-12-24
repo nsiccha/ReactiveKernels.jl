@@ -236,6 +236,36 @@ function _cpp_derivative_rule_call(ctx, rule, args)
     _CppValue(_cpp_wrap(ctx, child.lines, T; owned = false), T)
 end
 
+# Lines of the primal function that read each input its cut leaves unread, one
+# that only the reverse needs. An array counts as unread even where the cut names
+# it, since a step may read no more of it than its size. LLVM passes an arbitrary value (`poison`) for an
+# argument the callee does not read, and drops stores to memory it does not read
+# (dead argument and dead store elimination, before Enzyme runs), and Enzyme
+# hands the reverse the call's own arguments. A volatile object keeps each read.
+function _cpp_rule_unread_inputs((signature, steps, result), types, inputs, element)
+    read = Set{Any}((result,))
+    for (outputs, operation, operands) in steps
+        # A check of a declared type names its input and leaves no code.
+        outputs === nothing || operation === :local || union!(read, operands)
+    end
+    lines = String[]
+    for (name, S, x) in zip(signature, types, inputs)
+        kind, t = _cpp_rule_kind(S), element(S)
+        name in read && kind in (:integer, :float) && continue
+        if kind === :integer
+            push!(lines, "{ volatile $t rk_read = $x; (void)rk_read; }")
+        elseif kind === :float
+            push!(lines, "{ volatile $t rk_read = *$x; (void)rk_read; }")
+        else
+            sizes = kind === :matrix ? ["$(x)_rows", "$(x)_cols"] : ["$(x)_size"]
+            foreach(n -> push!(lines, "{ volatile int64_t rk_read = $n; (void)rk_read; }"), sizes)
+            push!(lines, "if ($(join(sizes, " > 0 && ")) > 0) { " *
+                         "volatile unsigned char rk_read = *reinterpret_cast<const unsigned char*>($(x)_data); (void)rk_read; }")
+        end
+    end
+    lines
+end
+
 # The three functions and the registration of one rule at one set of argument
 # types (two primal functions, each registered, for a vector result). Returns
 # the primal function's name and the result type.
@@ -304,6 +334,7 @@ function _cpp_rule_functions!(ctx, rule, types)
          context, primal_params, dual_params)
     # Primal: the rule's primal cut.
     primal = bound(Primal[1])
+    append!(primal.lines, _cpp_rule_unread_inputs(Primal, types, inputs, element))
     _cpp_cut_steps!(primal, Primal[2], getfield(rule, :primal_ops))
     Primal[3] isa Symbol || _cpp_error(ctx, "derivative_rule `", Name,
         "` returns a tuple; C++ rule adapters take one scalar or vector result")
