@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.290
+## 0.2.289
 
 - A WebGPU shader can read what another one computed, without a way through JavaScript.
   `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
@@ -35,9 +35,6 @@ are recorded in the git history only.
   reads where they are. More items run at once: with a shared input of 147 MB, a
   shader took 24 ms in place of 184 ms. A page whose arrays are longer than in the
   example may now have to give `storage`: `failures` is -1 then.
-
-## 0.2.289
-
 - `wgsl_source` and the device form take lists of vectors of different lengths,
   `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
   an array of arrays. A kernel can also make such a list with a comprehension or a
