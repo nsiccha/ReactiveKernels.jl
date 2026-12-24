@@ -1521,15 +1521,14 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     head = String(ex.head)
     lhs, rhs = ex.args
     head == ".=" || (rhs = Expr(:call, Symbol(head[1:end-1]), lhs, rhs))
-    ctx.host === nothing || _jax_error("`", ex, "` in host data preparation has no translation yet",
-                                       _jax_where(ctx))
+    ctx.host === nothing || return _host_broadcast_assign!(ctx, ex, lhs, rhs)
     if Meta.isexpr(lhs, :ref)
         # `A[:, j] .= x`: what a store into the entries, as an array of their
         # own, would hold is stored at their place in `A`.
         v = _jax_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
         entries = _jax_expr(ctx, lhs)
-        _jax_is_scalar(entries.T) && _jax_is_scalar(v.T) ||
-            (v = _jax_broadcast_stored(ctx, entries, v, ex))
+        _jax_is_scalar(entries.T) && _jax_dotted_entry_error(ctx, ex)
+        v = _jax_broadcast_stored(ctx, entries, v, ex)
         _jax_destructure!(ctx, lhs, v)
         return _jax_expr(ctx, lhs)
     end
@@ -1549,6 +1548,10 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     v = _jax_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
     ctx.locals[lhs] = _jax_broadcast_store!(ctx, lhs, target, v, ex)
 end
+
+# `a[2] .= 1.0` for a vector of numbers: `a[2]` is a number, which Julia cannot write into.
+_jax_dotted_entry_error(ctx, ex) = _jax_error("`", ex, "` writes into a number, for which Julia throws ",
+    "a MethodError; write `", ex.args[1], " ", String(ex.head)[2:end], " ", ex.args[2], "`", _jax_where(ctx))
 
 # Whether the value of `ex` is a new array (`copy(x)`, `zeros(n)`, `x[r]`,
 # `x .* y`), so that a write to it reaches no other value. `r.field`, an entry
@@ -6188,7 +6191,8 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
     # Indexing spelled as a call reads its index expressions as indexing does.
     if _jax_is_indexing(f) && length(positional) >= 2 && isempty(kwargs)
         x = _jax_expr(ctx, positional[1])
-        v = _jax_row_alias(f, [x], _jax_index(ctx, x, positional[2:end]))
+        read() = _jax_row_alias(f, [x], _host_slice(ctx, x, _jax_index(ctx, x, positional[2:end])))
+        v = ctx.host !== nothing && f === view ? _host_with_views(read, ctx) : read()
         return f === view ? _jax_record_view!(ctx, ex, v) : v
     end
     if ctx.host === nothing && f === ntuple && length(positional) == 2 && isempty(kwargs) &&

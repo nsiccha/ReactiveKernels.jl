@@ -309,6 +309,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_lambdas.jl",
     "test_traceable_keywords.jl",
     "test_jax_host_constructs.jl",
+    "test_jax_host_stores.jl",
     "test_jax_host_collections.jl",
     "test_jax_host_records.jl",
     "test_jax_host_missing.jl",
