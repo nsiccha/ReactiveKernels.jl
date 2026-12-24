@@ -13,10 +13,12 @@ const LIMIT = 1.6
 const SINK, ARRAY_SINK = Ref(0.0), Ref{Any}(nothing)
 keep(x::Float64) = (SINK[] = x; nothing)
 keep(x) = (ARRAY_SINK[] = x; nothing)
+# Not inlined: the compiler takes work that every call repeats out of a loop.
+@noinline called(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
 @noinline function sample(f::F, args::Vararg{Any,N}) where {F,N}
     start = time_ns()
     for _ in 1:10
-        keep(f(args...))
+        keep(called(f, args...))
     end
     time_ns() - start
 end
@@ -377,7 +379,7 @@ end
     X = [sin(i + 5j) for i in 1:4, j in 1:3]
     for (a, b) in ((X, X), (X, X[:, 1]), (X, 0.3), (X[:, 1:1], X[1:1, :]), (0.2, X), (view(X, 1:2:3, :), X[1:2, :]),
                    (Tuple(X[:, 1]), X[:, 2]), (X[:, 1:0], 0.3), (fill(0.2), fill(0.3)))
-        @test both(a, b) ≈ want(a, b) rtol = 1e-12
+        @test size(both(a, b)) == size(want(a, b)) && all(isapprox.(both(a, b), want(a, b); rtol = 1e-12))
         @test plate(shared_terms; have = (:x, :s), want = :y, batched = (:x, :s))(a, b) ≈ sum(want(a, b)) rtol = 1e-12
     end
 end
@@ -453,15 +455,15 @@ end
 end
 plain_shares!(p, x, logs) = (c = exp(logs); s = sum(x); p .= x .* c ./ s; sum(p))
 @testset "a plate of a reactive state" begin
-    x = [1.5 + sin(3i) for i in 1:1000]
+    x = [1.5 + sin(3i) for i in 1:10_000]
     p = similar(x)
     # `prepare_reactive` makes a new array for `p`, and so does its plain form.
     for (state, plain) in ((prepare_reactive(shares)(x, 0.3), (x, logs) -> plain_shares!(similar(x), x, logs)),
                            (prepare_reactive_nonallocating(shares)(x, 0.3), (x, logs) -> plain_shares!(p, x, logs)))
         update(x, logs) = (set!(state, shares.logs, logs); get!(state, shares.total))
         @test update(x, 0.4) ≈ plain(x, 0.4) rtol = 1e-12
-        # The state's own bookkeeping counts too.
-        @test least_ratio(update, plain, x, 0.5) < 5
+        # The state's own bookkeeping, about a microsecond, counts too.
+        @test least_ratio(update, plain, x, 0.5) < 3
         # A longer input, and one that lies in the slot's own memory.
         set!(state, shares.x, [x; x])
         @test get!(state, shares.total) ≈ exp(0.5) rtol = 1e-12

@@ -754,7 +754,7 @@ end
 end
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
-# A broadcast or gather can produce a new row length. Keep its fresh
+# A broadcast, a gather or a joined loop can produce a new row length. Keep its fresh
 # destination so _buffer_shapes can regroup the rows by the new lengths. The
 # plate copies a shared result before the next cell borrows it. Terminal
 # destinations have no shared slot. Old buffers and shadows keep their sizes.
@@ -763,7 +763,8 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), cell) = _cell_fill!
     ReactiveKernels._operands_call(cache_fill!, args)
 @inline _cell_fill!(slot::Base.RefValue, op::ReactiveKernels._MaterializeStep, bc) =
     _retain_cell_fill!(slot, op, bc)
-@inline _cell_fill!(slot::Base.RefValue, op::ReactiveKernels._GatherStep{false},
+@inline _cell_fill!(slot::Base.RefValue, op::Union{ReactiveKernels._GatherStep{false},
+                        ReactiveKernels._CollectStep,ReactiveKernels._GatheredSourceStep},
                     args::Vararg{Any,N}) where {N} =
     _retain_cell_fill!(slot, op, args...)
 

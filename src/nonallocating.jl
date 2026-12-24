@@ -5789,6 +5789,59 @@ _nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
     first(ex.args) in (GlobalRef(@__MODULE__, :_LinearColumn), GlobalRef(@__MODULE__, :_matrix_reader),
                        GlobalRef(@__MODULE__, :_vector_reader))
 
+# What a matrix's broadcast would compute again for each column, such as the
+# exponential of `(Y .- m) ./ exp.(u)`, gets a step of its own before it. The
+# ordinary program stores the same operands where it fills the matrix
+# (`_spread_operands`).
+function _nonalloc_spread_operands!(prog, types, constants, body)
+    definitions = _nonalloc_table_definitions(body)
+    here(name) = GlobalRef(@__MODULE__, name)
+    kind(x) = _nonalloc_static_type(x, types, definitions, constants, prog.ops)
+    stored = Any[]
+    # The name of the operand's array, or `nothing` where the cells keep it.
+    function store(x)
+        T = kind(Expr(:call, here(:_spread_operand), x, QuoteNode(_RwFn(nothing))))
+        T isa DataType && T <: Array || return nothing
+        name = gensym(:spread)
+        push!(stored, Expr(:(=), name, _step_call(_step!(prog, _MaterializeStep(), _nonalloc_slot(T)), x)))
+        types[name] = T
+        name
+    end
+    broadcasted(x) = _sweep_broadcasted(x) || Meta.isexpr(x, :call) && first(x.args) == here(:_native_broadcasted)
+    function spread(bc)
+        T = broadcasted(bc) ? kind(bc) : nothing
+        T !== nothing && _spread_matrix(T) || return bc
+        args = copy(bc.args)
+        operands = fieldtypes(T.parameters[4])
+        length(args) == length(operands) + 2 || return bc
+        for (i, A) in pairs(operands)
+            args[i+2] = _spread_costly(A) && broadcasted(args[i+2]) ?
+                something(store(args[i+2]), args[i+2]) : spread(args[i+2])
+        end
+        division = _spread_division(T.parameters[3])
+        if division !== nothing && _spread_column(last(operands))
+            part, helper = map(f -> here(nameof(f)), division)
+            half = store(Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), part, args[4:end]...))
+            half === nothing || (args[2] = helper; push!(args, half))
+        end
+        Expr(:call, args...)
+    end
+    statements = Any[]
+    for statement in body.args
+        if Meta.isexpr(statement, :(=), 2)
+            call = statement.args[2]
+            j = _nonalloc_step_index(call, length(prog.ops))
+            j !== nothing && _unresized(prog.ops[j]) === _MaterializeStep() && length(call.args) == 4 &&
+                (call.args[4] = spread(call.args[4]))
+        end
+        append!(statements, stored)
+        empty!(stored)
+        push!(statements, statement)
+    end
+    copy!(body.args, statements)
+    body
+end
+
 # Only straight-line storage is shared between calls. A loop iteration may
 # retain its own array results, and its body and nested lexical scopes stay
 # intact, except in the body of a loop the loop rule rewrote, whose steps
@@ -5989,6 +6042,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # the operand of a buffered `mu = logistic.(eta)`), store shared values
     # and broadcast operands too deep to fuse.
     _nonalloc_store_shared_cells!(prog, types, body)
+    _nonalloc_spread_operands!(prog, types, constants, body)
     # A value the native lowering never materializes (a summed plate, a scan
     # streamed into its plate, a row computed in a cell) leaves its lane unused.
     mentioned = _nonalloc_mentions!(Set{Symbol}(), body)
