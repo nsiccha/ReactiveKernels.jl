@@ -11,6 +11,9 @@ function cpp_data_split end
 function cpp_r_bindings end
 function cpp_r_registration end
 function cpp_wasm_bindings end
+function cpp_wasm_runtime end
+function cpp_library end
+function cpp_library_tools end
 function js_source end
 function js_run end
 function js_driver end
@@ -34,6 +37,9 @@ cpp_r_bindings(entries; options...) = Emission.emit(:cpp, cpp_r_bindings, entrie
 cpp_r_registration(entries; options...) = Emission.emit(:cpp, cpp_r_registration, entries; options...)::String
 cpp_wasm_bindings(entries; options...) =
     Emission.emit(:cpp, cpp_wasm_bindings, entries; options...)::NamedTuple{(:c, :js)}
+cpp_wasm_runtime() = Emission.emit(:cpp, cpp_wasm_runtime)::String
+cpp_library(source::AbstractString; options...) = Emission.emit(:cpp, cpp_library, source; options...)::String
+cpp_library_tools() = Emission.emit(:cpp, cpp_library_tools)::NamedTuple{(:clang, :opt, :plugin)}
 
 js_source(program::Union{KernelSpec,Plan,PreparedKernel,_ShapedKernel}; options...) =
     Emission.emit(:js, js_source, program; options...)::String

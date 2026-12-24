@@ -60,13 +60,8 @@ raw = dict(n=3, m=2, k=5)
 prepared = sized.prepare_data(**raw)
 assert [type(prepared[x]) for x in "nmk"] == [np.int32, np.uint8, np.int64], prepared
 assert abs(float(sized.kernel(1.7, **prepared)) - (3 * 1.7 + 2 * 1.7**2 + 5 * 1.7**3)) < 1e-9
-# Out of the declared dtype's range: refused while preparing, as a StaticInt is.
-try:
-    sized.prepare_data(**{**raw, "m": -1})
-except OverflowError:
-    pass
-else:
-    raise AssertionError("m = -1 accepted for UInt8")
+# Out of the declared type's range: refused while preparing, by the entry's name.
+refuses(lambda: sized.prepare_data(**{**raw, "m": -1}), "`m` is -1, which UInt8 does not hold")
 refuses(lambda: sized.kernel(1.7, **{**prepared, "n": np.int64(3)}), "requires Int32")
 refuses(lambda: sized.kernel(1.7, **{**sized.prepare_data(**raw), "n": StaticInt(3)}), "requires Int32")
 refuses(lambda: sized.kernel(1.7, **{**sized.prepare_data(**raw), "m": StaticInt(2, "int8")}), "requires UInt8")

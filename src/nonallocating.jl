@@ -1307,6 +1307,16 @@ end
 
 # --- fused-source decomposition --------------------------------------------
 
+# The `@traceable` calls being decomposed.
+struct _ActiveHelpers
+    # Their signatures, outermost first.
+    signatures::Vector{Any}
+    # How many calls of a helper within its outermost one counted up in their
+    # types (`_traceable_outgrown!`).
+    climbs::IdDict{Method,Int}
+end
+_ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}())
+
 struct _FusedDecomposition
     mod::Module
     argmap::Dict{Symbol,Any}
@@ -1319,10 +1329,11 @@ struct _FusedDecomposition
     # Inside a body with loops (`_decompose_body!`): the operands, with their
     # types, that every array made there is checked against. `nothing` outside.
     guards::Union{Nothing,Vector{Tuple{Any,Any}}}
-    # The `@traceable` calls being decomposed, outermost first, by signature. A
-    # helper that calls itself keeps its plain call. `nothing` when only the type
-    # of an expression is asked for, which decomposes no helper.
-    active::Union{Nothing,Vector{Any}}
+    # The `@traceable` calls being decomposed. A helper that calls itself keeps
+    # its plain call, at once with the same signature and after a few calls with
+    # ever larger ones (`_traceable_outgrown!`). `nothing` when only the type of
+    # an expression is asked for, which decomposes no helper.
+    active::Union{Nothing,_ActiveHelpers}
     # Callers pass values inference cannot type (`_field`).
     _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply,
                         guards, active) =
@@ -1330,11 +1341,11 @@ struct _FusedDecomposition
             _field(Dict{Symbol,Any}, argtypes), _field(Vector{Any}, stmts),
             _field(Vector{Any}, ops), _field(Vector{Any}, caches), _field(Int, offset),
             cache_apply, _field(Union{Nothing,Vector{Tuple{Any,Any}}}, guards),
-            _field(Union{Nothing,Vector{Any}}, active))
+            _field(Union{Nothing,_ActiveHelpers}, active))
 end
 _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply) =
     _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply,
-                        nothing, Any[])
+                        nothing, _ActiveHelpers())
 
 function _emit_step!(ctx::_FusedDecomposition, op, ::Type{T}, args...) where {T}
     push!(ctx.ops, op)
@@ -1941,14 +1952,59 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     all(t -> t isa Type, types) || return nothing
     ctx.active === nothing && return nothing
     signature = Tuple{Core.Typeof(f),types...}
-    any(S -> S === signature, ctx.active) && return nothing
-    push!(ctx.active, signature)
+    signatures = ctx.active.signatures
+    any(S -> S === signature, signatures) && return nothing
+    push!(signatures, signature)
     try
         return _decompose_traceable_source(ctx, f, args, types)
     finally
-        pop!(ctx.active)
+        pop!(signatures)
     end
 end
+
+# Whether the call decomposed last in `active`, one of `method`, belongs to a
+# recursion whose argument types only grow, such as
+# `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. The values end
+# it, but by the types alone there is always another signature to decompose. The
+# call is left as it is
+# - once its signature outgrows `_CODE_FINDINGS_MAX_GROWTH` of those it is
+#   inside of, the rule the type audit follows such a recursion by
+#   (`_code_outgrows`);
+# - after `_TRACEABLE_MAX_CLIMBS` calls that count up in their types (`Val(1)`,
+#   `Val(2)`, ...). The audit takes each signature once and allows 31 of these in
+#   a row. A helper is decomposed at every call, so one that calls itself twice
+#   would be decomposed 2^31 times. All calls inside the outermost one count.
+# A recursion that ends by its types, such as one that takes a tuple apart, does
+# not grow in this sense and is decomposed to its end.
+function _traceable_outgrown!(active::_ActiveHelpers, method::Method)
+    signatures = active.signatures
+    inside = Any[]
+    for i in 1:length(signatures)-1
+        signatures[i] <: method.sig && push!(inside, signatures[i])
+    end
+    if isempty(inside)
+        active.climbs[method] = 0
+        return false
+    end
+    signature = last(signatures)
+    length(inside) >= _CODE_FINDINGS_MAX_GROWTH &&
+        _outgrown(method, signature, inside, false) >= _CODE_FINDINGS_MAX_GROWTH && return true
+    _outgrown(method, signature, inside, true) > 0 || return false
+    (active.climbs[method] += 1) > _TRACEABLE_MAX_CLIMBS
+end
+const _TRACEABLE_MAX_CLIMBS = 32
+
+# How many of the signatures `inside` the signature `signature` outgrows, with
+# an `Int` counted by its value or not (`_code_signature_counts`).
+function _outgrown(method::Method, @nospecialize(signature), inside::Vector{Any}, values::Bool)
+    counts = _code_signature_counts(method, signature, values)
+    n = 0
+    for S in inside
+        n += _code_outgrows(counts, _code_signature_counts(method, S, values))
+    end
+    n
+end
+
 function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
     source = _traceable_source(typeof(f), types...)
     source === nothing && return nothing
@@ -1962,6 +2018,7 @@ function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
         return nothing
     end
     called.sig == traced || return nothing
+    _traceable_outgrown!(ctx.active, called) && return nothing
     formal_types = _traceable_arguments(source, types, rest -> Tuple{rest...})
     formal_types === nothing && return nothing
     lines = _nonalloc_straight_line(body)

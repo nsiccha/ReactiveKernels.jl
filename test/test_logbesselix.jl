@@ -260,10 +260,7 @@ end
         end
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         # The gradient entry's `loggamma` rule brings in Boost.Math's digamma.
@@ -273,18 +270,7 @@ end
         for (kernel, h) in ((lb_weights, collect(0.0:127.0)), (lb_weights_int, collect(0:127)))
             source = cpp_source(kernel; want = :lp, name = :lbw, runtime = :portable, gradient = :rho)
             mktempdir() do dir
-                file, ll, ell = (joinpath(dir, "lbw" * ext) for ext in (".cpp", ".ll", ".e.ll"))
-                write(file, source)
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $ll`)
-                log = joinpath(dir, "lbw.enzyme.log")
-                ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
-                                      stderr = log))
-                ok || error("static Enzyme failed:\n" * read(log, String))
-                bc = joinpath(dir, "lbw.bc")
-                run(`$opt -passes=default\<O2\> $ell -o $bc`)
-                library = joinpath(dir, "lbw." * Libdl.dlext)
-                run(`$clang -shared -fPIC $bc -o $library`)
-                handle = Libdl.dlopen(library)
+                handle = Libdl.dlopen(cpp_library(source; dir, flags))
                 try
                     fn = Libdl.dlsym(handle, :lbw_gradient)
                     native = prepare(kernel; have = (:rho, :h), want = :lp)

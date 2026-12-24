@@ -9,7 +9,7 @@ module CppArrayLoopTests
 
 using ReactiveKernels, Test
 import Enzyme, Libdl
-using ReactiveKernels: cpp_source
+using ReactiveKernels: cpp_library, cpp_library_tools, cpp_source
 
 const V = Vector{Float64}
 
@@ -388,33 +388,21 @@ end
 @kernel k_listed(x::V) = begin r = listed(x) end
 
 @testset "Reverse through loops over whole vectors" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         @testset "$name" for (name, k) in pairs((; k_curved, k_sloped, k_listed))
             f, x = prepare(k; want = :r), [0.5, 0.3, -0.2, 1.1, 0.7]
             expected = only(Enzyme.gradient(Enzyme.Reverse, f, x))
-            mktempdir() do dir
-                file, ll, ell, bc, library = (joinpath(dir, "g" * ext)
-                    for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-                write(file, cpp_source(k; want = :r, name, runtime = :portable, gradient = :x))
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-                run(`$opt -passes=default\<O2\> $ell -o $bc`)
-                run(`$clang -shared -fPIC $bc -o $library`)
-                handle = Libdl.dlopen(library)
-                try
-                    value, dx = Ref(-99.0), fill(-99.0, length(x))
-                    @test ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
-                                (Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}), x, length(x), value, dx) == 0
-                    @test value[] ≈ f(x)
-                    @test dx ≈ expected
-                finally
-                    Libdl.dlclose(handle)
-                end
+            handle = Libdl.dlopen(cpp_library(cpp_source(k; want = :r, name, runtime = :portable, gradient = :x)))
+            try
+                value, dx = Ref(-99.0), fill(-99.0, length(x))
+                @test ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
+                            (Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}), x, length(x), value, dx) == 0
+                @test value[] ≈ f(x)
+                @test dx ≈ expected
+            finally
+                Libdl.dlclose(handle)
             end
         end
     end
