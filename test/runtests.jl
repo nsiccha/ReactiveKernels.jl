@@ -528,6 +528,7 @@ const _MATRIX_CORE_TESTS = (
     "test_js_reshape.jl",
     "test_js_complex.jl",
     "test_js_names.jl",
+    "test_js_evaluation.jl",
     "test_shaped_want.jl",
     "test_rk_repository_module.jl",
     "test_scan_columns.jl",
