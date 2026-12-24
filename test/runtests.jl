@@ -534,6 +534,7 @@ const _MATRIX_CORE_TESTS = (
     "test_random.jl",
     "test_cpp_gradient_entry.jl",
     "test_data_split.jl",
+    "test_cpp_gradient_status.jl",
     "test_cpp_data_split.jl",
     "test_cpp_bounds.jl",
     "test_cpp_bindings.jl",

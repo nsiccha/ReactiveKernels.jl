@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.307
+
+- **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps
+  the value and zeroes the derivatives when a `derivative_rule` fails in the
+  gradient alone. It could return 0 with a gradient that lacked the rule's part, or
+  with zeros for the value and the gradient. Three failures were not reported: the
+  rule's reverse refuses its inputs, for example an index outside an array (status
+  3); no memory (5); and an input without a cotangent that Enzyme does not see is
+  constant, such as `ones(length(q))` computed by the program (1). Pass such an
+  array to the program as an input. This holds as well beside a rule whose primal
+  cannot fail, such as `tanh(x)`, and for a gradient that a rule's reverse calls.
+
 ## 0.2.306
 
 - `flatppl_source` translates more calls in an arm of a condition: `logaddexp`,
