@@ -301,7 +301,8 @@ end
         portable = runtime === :portable
         sources = [cpp_source(index_draw; want = :index, name = :draw_index, runtime),
                    cpp_source(index_draws; want = :indices, name = :draw_indices, runtime)]
-        @test occursin("for (const int64_t rk_i : rk_sequence)", sources[2])
+        # One loop over the positions, however many there are, with one draw in it.
+        @test occursin("for (int64_t rk_comprehension_position = 1; rk_comprehension_position <= rk_comprehension_length; ", sources[2])
         @test occursin("while (", sources[2])
         @test count("rk_cpp::random_index_candidate(", sources[2]) == 1
         compile_cpp(sources, portable ? ["-fno-exceptions"] : String[]) do handle

@@ -458,3 +458,52 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
     _JAX_EFFECTS[] += retained + in_step
     retained > 0 || in_step > 0 || !isempty(checks)
 end
+
+# --- work that every step of a scan would repeat -------------------------------
+
+# The recipes of a scan step that read shared operands and each other only, such as
+# the gather of `mu[rows][t]`: every step computes the same values. Native code runs
+# them once (`_authored_scan_invariant_locals`), and so does a generated module,
+# before its `jax.lax.scan`. `ports` are the positions of the shared operands among
+# the step's HAVE ports; `lines` receives the code.
+struct _JaxFixedWork
+    ports::Vector{Int}
+    lines::Vector{String}
+end
+# Emit those recipes of `p`, their lines into `fixed.lines`, and give their ids.
+function _jax_fixed_work!(ctx, p::Plan, fixed::_JaxFixedWork)
+    id(v) = canon_id(p.graph, v.id)
+    known = Set(id(p.have[i]) for i in fixed.ports)
+    done = Set{Any}()
+    scope, mark = ctx.scope, length(ctx.scope.lines)
+    # They read a shared table as code before the scan does, not one row per step.
+    rows, reads = scope.scan_rows, copy(scope.scan_reads)
+    scope.scan_rows = nothing
+    empty!(scope.scan_reads)
+    try
+        for r in p.recipes
+            (r.effectful || isempty(r.inputs) || length(r.outputs) != 1) && continue
+            all(v -> id(v) in known, r.inputs) || continue
+            _jax_plan_recipe!(ctx, p, r)
+            push!(known, id(only(r.outputs)))
+            push!(done, r.id)
+        end
+    finally
+        scope.scan_rows = rows
+        merge!(scope.scan_reads, reads)
+    end
+    append!(fixed.lines, splice!(scope.lines, mark+1:length(scope.lines)))
+    done
+end
+# Put the lines, indented for the step `inner`, before the step in `outer`. A scan of
+# no steps runs none of them, as in Julia: `nonempty` says whether there is a step,
+# and is `nothing` where JAX traces the step in any case, which then keeps them.
+function _jax_emit_fixed!(outer::_JaxScope, inner::_JaxScope, fixed::_JaxFixedWork, nonempty)
+    isempty(fixed.lines) && return nothing
+    nonempty === nothing && return prepend!(inner.lines, fixed.lines)
+    # A later name of the function must not be one of theirs.
+    union!(outer.used, inner.used)
+    nonempty === true && return append!(outer.lines, (chopprefix(l, "    ") for l in fixed.lines))
+    push!(outer.lines, "    "^outer.indent * "if " * string(nonempty === false ? "False" : nonempty) * ":")
+    append!(outer.lines, fixed.lines)
+end

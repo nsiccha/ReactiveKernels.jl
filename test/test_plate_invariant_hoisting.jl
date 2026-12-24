@@ -1225,7 +1225,8 @@ end
                                 name === :guarded ? Int(t > 0 && !isempty(y)) : 0
                         log_c = name === :guarded ? Int(t <= 0 && !isempty(y)) :
                                 name === :checked ? Int(!isempty(y) && t >= 0) :
-                                name === :selected ? count(>(0.0), y) * Int(t >= 0) :
+                                # The first row that takes the branch computes it for all.
+                                name === :selected ? Int(any(>(0.0), y) && t >= 0) :
                                 name === :ordered ? late_logs(y, t) : 0
                         push!(expectations, (name, exp_res, exp_c, log_c))
                     end

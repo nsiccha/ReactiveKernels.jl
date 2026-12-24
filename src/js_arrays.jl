@@ -77,12 +77,27 @@ function _rk_array_isequal(a, b, depth, matrix) {
   }
   return true;
 }""", [:_rk_ncols]),
-    :_rk_reshape => ("""
-function _rk_reshape(x, start, length, rows, cols) {
+    :_rk_newshape => ("""
+function _rk_newshape(length, rows, cols) {
   if (!(Number.isInteger(rows) && Number.isInteger(cols) && rows * cols === length))
     throw new JuliaError("DimensionMismatch", "new dimensions must be consistent with array size");
   if (rows < 0 || cols < 0)
     throw new JuliaError("ArgumentError", "js_source: reshape requires nonnegative matrix dimensions");
+}""", [:JuliaError]),
+    :_rk_reshape => ("""
+function _rk_reshape(x, start, rows, cols) {
+  const out = new Array(rows);
+  for (let i = 0; i < rows; i++) {
+    const row = new Array(cols);
+    for (let j = 0, k = start + i; j < cols; j++, k += rows) row[j] = x[k];
+    out[i] = row;
+  }
+  if (rows === 0) out.cols = cols;
+  return out;
+}""", Symbol[]),
+    # `reshape(x, rows, cols)` in a module that writes into an array; `_rk_reshape` in others.
+    :_rk_reshape_shared => ("""
+function _rk_reshape_shared(x, start, rows, cols) {
   const out = new Array(rows);
   for (let i = 0; i < rows; i++) {
     const row = new Array(cols);
@@ -95,7 +110,7 @@ function _rk_reshape(x, start, length, rows, cols) {
   }
   if (rows === 0) out.cols = cols;
   return out;
-}""", [:JuliaError]),
+}""", Symbol[]),
     :_rk_set2 => ("""
 function _rk_set2(m, v, i, j) {
   const cols = _rk_ncols(m);
@@ -372,8 +387,58 @@ function _js_function_call(ir::_JsIR, ::typeof(reshape), args, T)
     else
         return nothing
     end
-    _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_reshape),
-        Any[x, start, count, args[2], args[3]], T; pure = false)
+    rows, cols = _js_simple!(ir, args[2], "rows"), _js_simple!(ir, args[3], "cols")
+    _js_flush!(ir)
+    _js_line!(ir.fn, _js_use!(ir.fn.mod, :_rk_newshape) * "(" *
+                     join((_js_runtime(ir.fn.mod, a).code for a in (count, rows, cols)), ", ") * ");")
+    _js_rearranged!(ir, :_rk_reshape_shared, Any[x, start, rows, cols], T)
+end
+
+# A matrix that only rearranges the entries of another value gets a name that
+# keeps what it was made from. A product reads those values in place
+# (`_js_rearranged_product!`), and where nothing else reads the name no matrix
+# is made (`_js_finish!`). Code of several blocks makes it: there, what it was
+# made from may be assigned again before it is read.
+function _js_rearranged!(ir, helper, parts, T)
+    mod = ir.fn.mod
+    ir.multiblock && return _js_fcall(ir, _js_use!(mod, helper), parts, T; pure = false)
+    _js_flush!(ir)
+    parts = Any[_js_unassigned!(ir, _js_runtime(mod, _js_settle!(ir, p, "x"))) for p in parts]
+    m = _js_simple!(ir, _js_fcall(ir, string(helper), parts, T; pure = false), "m")
+    push!(ir.fn.rearranged, m.code => (helper, parts))
+    m
+end
+
+# A name that no later line assigns: one declared by `let`, here or in a caller
+# this code is inlined in, is copied.
+function _js_unassigned!(ir, v)
+    any(l -> startswith(lstrip(l), Regex("let \\Q" * v.code * "\\E[; ]")), ir.fn.lines) || return v
+    name = _js_local!(ir.fn, v.code)
+    _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
+    _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
+end
+
+# What the matrix `m` was made from, or `nothing`.
+function _js_rearranged(ir, m)
+    m isa _JsVal && m.ref && !m.static || return nothing
+    k = findlast(p -> first(p) == m.code, ir.fn.rearranged)
+    k === nothing ? nothing : last(ir.fn.rearranged[k])
+end
+
+# At the end of a function: a rearranged matrix that no line (nor `rest`) reads
+# is not made. The latest first, as one may be made from another.
+function _js_finish!(fn::_JsFn, rest = "")
+    for (name, (helper, _)) in Iterators.reverse(fn.rearranged)
+        re = Regex("(?<![\\w\$])\\Q" * name * "\\E(?![\\w\$])")
+        reads = findall(l -> occursin(re, l), fn.lines)
+        if length(reads) == 1 && !occursin(re, rest)
+            deleteat!(fn.lines, only(reads))
+        else
+            _js_use!(fn.mod, helper)
+        end
+    end
+    empty!(fn.rearranged)
+    nothing
 end
 
 function _js_function_call(ir::_JsIR, ::typeof(_readonly_gather), args, T)

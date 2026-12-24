@@ -262,7 +262,7 @@ end
 # Matrix-specific library operations cannot read the flat array directly.
 function _jax_packed_call(ctx, f, args, kw)
     if f === (*) && isempty(kw) && length(args) > 2
-        return _jax_call(ctx, *, [_jax_call(ctx, *, args[1:2]); args[3:end]])
+        return _jax_long_product(ctx, args)
     end
     if f === (*) && isempty(kw) && length(args) == 2 &&
        all(a -> a.T isa Type && a.T <: AbstractArray{<:Number}, args)
@@ -592,17 +592,19 @@ function _jax_packed_result(code, T, x, args)
     _PyVal(code, T, false, x.extent, same ? x.limit : "", 3, same ? x.origin : _JaxPackedMatrix())
 end
 
-# A column is contiguous in the block. Its storage is bounded by the block
-# width, with the last selected entry repeated as for other padded vectors.
+# A column is contiguous in the block. Its storage is `limit`, a static bound on the
+# rows, or else as wide as the block, with the last selected entry repeated as for other
+# padded vectors.
 # A traced, untaken arm may have no such column or even no storage.
 const _JAX_PACKED_COLUMN = """
-def _rk_packed_column(block, rows, column, valid):
+def _rk_packed_column(block, rows, column, valid, limit=None):
     if block.shape[0] == 0:
         return block
     # Do offset arithmetic in the array index type, even for narrow or unsigned inputs.
     rows = jnp.asarray(rows, dtype=int)
     offset = rows * (jnp.asarray(column, dtype=int) - 1)
-    row = jnp.minimum(jnp.arange(block.shape[0]), jnp.maximum(rows - 1, 0))
+    width = block.shape[0] if limit is None else min(limit, block.shape[0])
+    row = jnp.minimum(jnp.arange(width), jnp.maximum(rows - 1, 0))
     return block[jnp.where(valid, offset + row, 0)]
 """
 
@@ -730,7 +732,8 @@ function _jax_packed_index(ctx, x, indices; target = false)
         ok = _jax_bind!(ctx, :valid_column, _PyVal(valid, Bool))
         _jax_masked_check(ctx, ok, repr("BoundsError: column outside packed matrix"))
         helper = _jax_helper!(ctx, "_rk_packed_column", _JAX_PACKED_COLUMN)
-        args = join((block.code, rows, j.code, ok.code), ", ")
+        limit = _jax_packed_bound(ctx, x, 1)
+        args = join([block.code; rows; j.code; ok.code; limit == "None" ? String[] : limit], ", ")
         # A reduction uses the column for both its mask and its values.
         column = _PyVal(helper * "(" * args * ")", block.T, false, rows)
         column = _jax_bind!(ctx, :column, column)

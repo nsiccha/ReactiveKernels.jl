@@ -11348,21 +11348,73 @@ end
 # loops the emitters translate, except that `break` leaves the whole nest: a
 # `break` of the nest's own body (not of a loop, function or comprehension in
 # it) sets a flag, local to the nest, that each enclosing level tests after its
-# inner loop. The rewrite of one `for` expression, or `ex` itself when it is
-# not such a loop.
+# inner loop.
+#
+# Each pass of the body begins with every variable as its loop bound it: a body
+# that assigns `j` does not change it for the next `i`. Such a loop runs over a
+# name of its own, and what reads `j` inside begins with `j` set to that.
+# `last`: for the innermost loop too, or a single one, in a target whose loop
+# variables cannot be assigned.
+#
+# The rewrite of one `for` expression, or `ex` itself when it needs none.
 const _NEST_BREAK = Symbol("rk#nest_break")
-function _nested_loop_iterations(ex)
-    Meta.isexpr(ex, :for, 2) && Meta.isexpr(ex.args[1], :block) || return ex
-    iterations = Any[a for a in ex.args[1].args if !(a isa LineNumberNode)]
-    length(iterations) >= 2 && all(a -> Meta.isexpr(a, :(=), 2), iterations) || return ex
-    body = _nest_breaks(ex.args[2])
+function _nested_loop_iterations(ex; last::Bool = false)
+    Meta.isexpr(ex, :for, 2) || return ex
+    iterations = Meta.isexpr(ex.args[1], :block) ?
+        Any[a for a in ex.args[1].args if !(a isa LineNumberNode)] : Any[ex.args[1]]
+    levels = length(iterations)
+    levels >= 1 && all(a -> Meta.isexpr(a, :(=), 2), iterations) || return ex
+    assigned = _nest_assigned!(Set{Symbol}(), ex.args[2])
+    # The variables of each loop that need a name for what the loop bound.
+    owned = Vector{Symbol}[level == levels && !last ? Symbol[] :
+        Symbol[name for name in _nest_variables!(Symbol[], iterations[level].args[1]) if name in assigned]
+        for level in 1:levels]
+    levels >= 2 || !isempty(only(owned)) || return ex
+    # `inner`, begun with the variables of the first `level` loops that `reads` names.
+    function begun(level, reads, inner)
+        names = Symbol[name for list in owned[1:level] for name in list
+                       if _kernel_mentions_any(reads, Set{Symbol}((name,)))]
+        isempty(names) && return inner
+        Expr(:block, Any[Expr(:local, Expr(:(=), name, _nest_own_name(name))) for name in names]..., inner)
+    end
+    over(level) = isempty(owned[level]) ? iterations[level] :
+        Expr(:(=), _nest_own_names(iterations[level].args[1], owned[level]), iterations[level].args[2])
+    body = levels == 1 ? ex.args[2] : _nest_breaks(ex.args[2])
     breaks = body !== ex.args[2]
-    nest = Expr(:for, iterations[end], body)
-    for iteration in reverse(iterations[1:end-1])
+    nest = Expr(:for, over(levels), begun(levels, ex.args[2], body))
+    for level in levels-1:-1:1
         # Each enclosing level leaves after an inner loop a `break` left.
-        nest = Expr(:for, iteration, breaks ? Expr(:block, nest, Expr(:if, _NEST_BREAK, Expr(:break))) : nest)
+        inner = breaks ? Expr(:block, nest, Expr(:if, _NEST_BREAK, Expr(:break))) : nest
+        nest = Expr(:for, over(level), begun(level, iterations[level+1].args[2], inner))
     end
     breaks ? Expr(:block, Expr(:local, Expr(:(=), _NEST_BREAK, false)), nest) : nest
+end
+_nest_own_name(name::Symbol) = Symbol("rk#nest_", name)
+_nest_own_names(target, names) =
+    target isa Symbol ? (target in names ? _nest_own_name(target) : target) :
+    target isa Expr ? Expr(target.head, Any[_nest_own_names(a, names) for a in target.args]...) : target
+# The variables a loop binds, in their order.
+function _nest_variables!(names::Vector{Symbol}, target)
+    target isa Symbol && push!(names, target)
+    Meta.isexpr(target, :(::), 2) && _nest_variables!(names, target.args[1])
+    Meta.isexpr(target, (:tuple, :parameters)) && foreach(a -> _nest_variables!(names, a), target.args)
+    names
+end
+# The names a loop's body assigns, in the loops and branches in it too. One that
+# such a loop, a `let` or a `local` made another variable counts as well: the
+# outer one then has a name of its own that it did not need.
+function _nest_assigned!(names::Set{Symbol}, ex)
+    ex isa Expr || return names
+    ex.head in (:quote, :inert, :(->), :function, :generator, :comprehension, :typed_comprehension) && return names
+    ex.head in (:for, :let) && return _nest_assigned!(names, ex.args[2])
+    if ex.head === :tuple
+        foreach(a -> _nest_assigned!(names, Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.args)
+        return names
+    end
+    _kernel_assignment_head(ex.head) && !startswith(String(ex.head), ".") && length(ex.args) == 2 &&
+        _lhs_names!(names, ex.args[1])
+    foreach(a -> _nest_assigned!(names, a), ex.args)
+    names
 end
 # `body` with each `break` that leaves the loop it is written in replaced by
 # setting `_NEST_BREAK` first, or `body` itself when it has none.
