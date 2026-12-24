@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.315
+
+- **Fixed, wrong results:** the portable runtime of `cpp_source` could write a result over
+  an array that a later statement still read. With `a = x .* 1.0`, `b = exp.(a)` and
+  `c = log.(b)`, `c` is computed from `a`, as in Julia, so that it stays finite where
+  `exp.(a)` does not. But `exp.(a)` had already replaced the entries of `a`, and `sum(c)`
+  gave `sum(exp.(x))`, without an error. `log1p.(b)` and the other compositions that are
+  computed in a stable form had the same fault, also in the cells of a plate and in a
+  called kernel, and gradients were wrong with them. Such an array now keeps its entries.
+  The default runtime was not affected.
+  Generate portable sources again to get this.
+
 ## 0.2.314
 
 - `flatppl_source` translates a plate over the rows of a cell that reads integers, such
