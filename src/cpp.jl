@@ -401,7 +401,8 @@ end
 
 # A namespace-scope helper has no locals or storage from its caller. Its name
 # allocator is local too: translating another entry, or a call before this
-# one, must not change its definition. Nested lambdas still share this scope.
+# one, must not change its definition. (A gradient helper after a derivative rule
+# checks for that rule's errors too.) Nested lambdas still share this scope.
 function _cpp_helper_context(ctx; mod = ctx.source_module, captures = ctx.captures)
     sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(), mod, captures)
     sub.taken = Set(["rk_context", "rk_rk_helper_gradient_call"])
@@ -5055,8 +5056,9 @@ must be validated separately; this mode alone does not establish it.
 
 With `runtime=:portable`, `gradient = :q` (a HAVE port, or an ordered tuple of
 them) also defines `int name_gradient(inputs..., T* value, T* q_gradient...)`:
-it returns the primal's status, writes the value, and writes the derivative
-with respect to each named port, which static Enzyme computes as the ordinary
+it returns the primal's status, or the error of a derivative rule that fails
+in the gradient alone, writes the value, and writes the derivative with
+respect to each named port, which static Enzyme computes as the ordinary
 reverse derivative of the generated primal. Such a source compiles only with
 the Enzyme plugin. See the C++ gradient entries guide.
 
