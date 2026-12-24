@@ -2082,6 +2082,12 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         return _jax_cell_read(ctx, x.T, _jax_bound_expr(ctx, x, 1, only(indices)))
     end
     _jax_record_operand(x) && return _jax_record_index(ctx, x, indices, target)
+    if _jax_position(x.T)
+        k = length(indices) == 1 ? _jax_expr(ctx, only(indices)) : nothing
+        k !== nothing && _jax_int_literal(k) && 1 <= parse(Int, k.code) <= length(x.T) ||
+            _jax_error("a `", x.T, "` needs one literal axis as its index", _jax_where(ctx))
+        return _jax_position_entry(x, parse(Int, k.code))
+    end
     _jax_packed_matrix(x) && return _jax_packed_index(ctx, x, indices; target)
     _jax_slots(x) && return _jax_slots_index(ctx, x, indices)
     if !target && length(indices) == 1 && (haskey(ctx.scope.scan_reads, x.code) ||
@@ -2147,6 +2153,7 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     # except for a named scan's outputs, which are stacked as columns too.
     if _jax_columns(x.T) && (ctx.host === nothing || eltype(x.T) <: NamedTuple)
         E = eltype(x.T)
+        types = _jax_column_types(E)
         if ctx.host === nothing && !target && x.T <: AbstractVector && _jax_uniform_record(E) &&
            length(indices) == 1 && !_jax_written_slice(only(indices))
             i = _jax_bound_expr(ctx, _jax_column(x, 1), 1, only(indices))
@@ -2163,10 +2170,10 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
             end
             indices = [i]
         end
-        parts = [_jax_index(ctx, _jax_column(x, k), indices) for k in 1:fieldcount(E)]
+        parts = [_jax_index(ctx, _jax_column(x, k), indices) for k in eachindex(types)]
         # An element reads each field's value; a slice, each field's column.
-        element = all(k -> parts[k].T == fieldtype(E, k), 1:fieldcount(E))
-        number = findfirst(k -> fieldtype(E, k) <: Number, 1:fieldcount(E))
+        element = all(k -> parts[k].T == types[k], eachindex(types))
+        number = findfirst(F -> F <: Number, types)
         # One record of a vector whose fields have their own lengths keeps them.
         if element
             row = _jax_field_lengths(x) ?
@@ -2186,6 +2193,8 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         flat = _PyVal("jnp.ravel(" * x.code * ", order=\"F\")", Vector{eltype(x.T)}, x.static)
         _jax_written_slice(indices[1]) && return _jax_index(ctx, flat, indices; target)
         i = _jax_bound_expr(ctx, flat, 1, indices[1])
+        read = _jax_position_read(ctx, x, i; target)
+        read === nothing || return read
         if _jax_logical(i.T) && ndims(i.T) > 1
             ndims(i.T) == N && isempty(i.extent) ||
                 _jax_error("a rank-", ndims(i.T), " `Bool` mask of a rank-", N, " array",
@@ -6561,12 +6570,14 @@ function _jax_call_keywords(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
 end
 # `sum(x; init)` and `prod(x; init)`: the reduction combined with `init`,
 # which is also the value of an empty `x` (RKPPL's per-group counts).
-# `dims = d` (with `sum`, `prod`, `maximum`, `minimum`) reduces axis `d` and
-# keeps it, of length one, as Julia does.
+# `dims = d` (with these, `maximum`, `minimum`, `any` and `all`) reduces axis `d`
+# and keeps it, of length one, as Julia does.
 const _JAX_AXIS_REDUCTIONS = Dict{Any,String}(sum => "sum", prod => "prod",
-                                              maximum => "max", minimum => "min")
+                                              maximum => "max", minimum => "min",
+                                              any => "any", all => "all")
 function _jax_call_keywords(ctx::_JaxContext,
-                   f::Union{typeof(sum),typeof(prod),typeof(maximum),typeof(minimum)},
+                   f::Union{typeof(sum),typeof(prod),typeof(maximum),typeof(minimum),
+                            typeof(any),typeof(all)},
                    args::Vector{_PyVal}, kw)
     isempty(kw) && return _jax_call_positional(ctx, f, args)
     names = first.(kw)
@@ -6612,7 +6623,8 @@ end
 # and the result is no longer padded along `k`; along another axis it keeps
 # its padding, which other reductions mask.
 const _JAX_REDUCTION_IDENTITIES = Dict{Any,String}(sum => "0.0", prod => "1.0",
-                                                   maximum => "-jnp.inf", minimum => "jnp.inf")
+                                                   maximum => "-jnp.inf", minimum => "jnp.inf",
+                                                   any => "False", all => "True")
 function _jax_padded_dims_reduction(ctx::_JaxContext, f, x::_PyVal, k::Int)
     axes = _jax_padded_axes(x)
     bit = 1 << (k - 1)
@@ -6631,6 +6643,11 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(dropdims), args::Vector{_
     length(kw) == 1 && first(only(kw)) === :dims ||
         _jax_error("`dropdims` without one `dims` keyword", _jax_where(ctx))
     d = last(only(kw))
+    if ctx.host === nothing && _jax_columns(x.T) && isempty(x.extent)
+        E = eltype(x.T)
+        parts = [_jax_call_keywords(ctx, dropdims, [_jax_column(x, k)], kw) for k in eachindex(_jax_column_types(E))]
+        return _PyVal(_jax_tuple_code(parts), Array{E,ndims(x.T) - 1})
+    end
     _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     _jax_is_array(x.T) && isempty(x.extent) && !_jax_ragged(x.T) && _jax_known(ctx, d) &&
         d.T isa Type && d.T <: Integer ||
@@ -8949,7 +8966,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vec), args::Vector{_PyVal
     _jax_is_array(x.T) || _jax_error("`vec` of a `", x.T, "`", _jax_where(ctx))
     E = eltype(x.T)
     if ctx.host === nothing && _jax_columns(x.T)
-        parts = [_jax_function_call(ctx, vec, [_jax_column(x, k)]) for k in 1:fieldcount(E)]
+        parts = [_jax_function_call(ctx, vec, [_jax_column(x, k)]) for k in eachindex(_jax_column_types(E))]
         return _PyVal(_jax_tuple_code(parts), Vector{E})
     end
     ctx.host === nothing && _jax_is_tuple(E) && return _jax_records_vec(ctx, x)
@@ -10561,6 +10578,8 @@ _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = fa
 function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
     _jax_check_label_order(ctx, f, args)
     any(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
+    f === getindex && length(args) == 2 && _jax_positions(args[1].T) &&
+        return _jax_position_column(ctx, args...)
     args = _jax_literal_operands(ctx, f, args)
     any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
     # Stable forms and literal powers broadcast their numeric operands;
@@ -14106,7 +14125,8 @@ _jax_stacked_record(@nospecialize(T)) = _jax_is_tuple(T) && fieldcount(T) > 0 &&
 # of its columns, as `jax.lax.scan` stacks a step's outputs. Numeric columns
 # keep the array's rank. A vector field stacks one row per element.
 _jax_columns(@nospecialize(T)) = T isa Type && T <: AbstractArray &&
-    (T <: AbstractVector && _jax_stacked_record(eltype(T)) || _jax_numeric_tuple(eltype(T)))
+    (T <: AbstractVector && _jax_stacked_record(eltype(T)) || _jax_numeric_tuple(eltype(T)) ||
+     _jax_position(eltype(T)))
 # A vector of records some of whose fields are vectors. Prepared by
 # `prepare_data`, each vector field's column is padded as a ragged value is
 # and the record carries the tuple of those fields' lengths (`None` for a
@@ -14116,7 +14136,7 @@ _jax_record_lengths(@nospecialize(T)) = _jax_columns(T) && T <: AbstractVector &
 # Whether `x`'s fields carry their own lengths in its extent.
 _jax_field_lengths(x::_PyVal) = _jax_columns(x.T) && _jax_padded_fields(x) != 0
 function _jax_column(x::_PyVal, k::Integer)
-    F = fieldtype(eltype(x.T), k)
+    F = _jax_column_types(eltype(x.T))[k]
     code = _py_atom(x.code) * "[" * string(k - 1) * "]"
     # A vector field whose rows have their own lengths: a padded row per
     # element, with that field's lengths.
@@ -16005,7 +16025,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             # cell indexes each column by its traced index, so each column is
             # converted as an array is.
             helper = _jax_helper!(ctx, "_rk_columns", _JAX_COLUMNS)
-            dtypes = join((_jax_column_dtype(F) * ", " for F in fieldtypes(eltype(T))))
+            dtypes = join((_jax_column_dtype(F) * ", " for F in _jax_column_types(eltype(T))))
             convert = record_lengths && mod.layout === :chains ? ", _rk_device_rows" : ""
             _jax_emit!(ctx, param * " = " * helper * "(" * param * ", (" * dtypes * ")" * convert * ")")
             record_lengths && _jax_emit!(ctx, extent * " = tuple(None if n is None else " *

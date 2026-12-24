@@ -1,0 +1,143 @@
+# Reductions along one axis, `sum(a; dims = 2)`, and the positions of extreme
+# entries, `argmin(a; dims = 2)`. The reduced axis keeps length one, as in Julia.
+# A lane is the entries that one entry of the result is made of.
+
+# How many entries lie side by side before the next one of a lane, the length
+# of a lane, and how many such blocks there are.
+@inline function _lanes(dims::NTuple{N,Int}, axis::Int) where {N}
+    (prod(ntuple(k -> k < axis ? dims[k] : 1, Val(N))), prod(ntuple(k -> k == axis ? dims[k] : 1, Val(N))),
+     prod(ntuple(k -> k > axis ? dims[k] : 1, Val(N))))
+end
+@inline _reduced(dims::NTuple{N,Int}, axis::Int) where {N} = ntuple(k -> k == axis ? 1 : dims[k], Val(N))
+# The result's array, without entries once something has gone wrong. `needed`
+# says that a lane without entries has no value.
+@inline function _results(::Type{R}, a::DeviceArray, axis::Int, needed::Bool) where {R}
+    axis >= 1 || fail!(a.arena, OUT_OF_RANGE)
+    side, n, blocks = _lanes(size(a), axis)
+    needed && n == 0 && side * blocks > 0 && fail!(a.arena, EMPTY)
+    allocate(a.arena, R, status(a.arena) == 0 ? _reduced(size(a), axis) : map(_ -> 0, size(a)))
+end
+
+@inline function _along(f, op, a::DeviceArray, axis::Int, start)
+    out = fill!(_results(typeof(start), a, axis, false), start)
+    length(out) == 0 || _combine!(out, f, op, a, axis, 1)
+    out
+end
+@inline function _along(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T}
+    out = _results(Base.promote_op(f, T), a, axis, true)
+    length(out) == 0 && return out
+    side, n, blocks = _lanes(size(a), axis)
+    for block in 1:blocks, i in 1:side
+        _write!(out, f(_read(a, i + side * n * (block - 1))), i + side * (block - 1))
+    end
+    _combine!(out, f, op, a, axis, 2)
+    out
+end
+# In the order of the entries in memory.
+@inline function _combine!(out, f, op, a, axis, from)
+    side, n, blocks = _lanes(size(a), axis)
+    for block in 1:blocks, k in from:n, i in 1:side
+        o = i + side * (block - 1)
+        _write!(out, op(_read(out, o), f(_read(a, i + side * (k - 1 + n * (block - 1))))), o)
+    end
+end
+
+@inline _over(f, op, a, ::Colon, init) = mapreduce(f, op, a; init)
+@inline _over(f, op, a, axis::Int, ::Nothing) = _along(f, op, a, axis, nothing)
+@inline _over(f, op::Union{typeof(Base.add_sum),typeof(Base.mul_prod)}, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} =
+    _along(f, op, a, axis, _neutral(op, Base.promote_op(f, T)))
+@inline _over(f, op, a::DeviceArray{T}, axis::Int, init::Number) where {T} =
+    _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Base.promote_op(f, T)), init))
+for (name, op) in ((:sum, :(Base.add_sum)), (:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
+    @eval @inline Base.$name(a::DeviceArray; dims = :, init = nothing) = _over(identity, $op, a, dims, init)
+    @eval @inline Base.$name(f, a::DeviceArray; dims = :, init = nothing) = _over(f, $op, a, dims, init)
+end
+@inline _some(a::Bool, b::Bool) = a | b
+@inline _every(a::Bool, b::Bool) = a & b
+for (name, op, start) in ((:any, :_some, false), (:all, :_every, true))
+    @eval @inline Base.$name(f::Function, a::DeviceArray; dims = :) =
+        dims isa Colon ? Base.$(Symbol(:_, name))(f, a, :) : _along(f, $op, a, dims, $start)
+    @eval @inline Base.$name(a::DeviceArray{Bool}; dims = :) = $name(identity, a; dims)
+end
+
+"""
+    Positions{N}
+
+The positions `argmin(a; dims)` gives, a `CartesianIndex{N}` each. Only the place
+along the reduced axis is stored. The other numbers of a position follow from
+where it stands.
+"""
+struct Positions{N,M,A<:DeviceArray{Int,M}} <: AbstractArray{CartesianIndex{N},M}
+    places::A
+    dims::NTuple{N,Int}
+    axis::Int
+end
+Base.size(p::Positions) = size(p.places)
+Base.IndexStyle(::Type{<:Positions}) = IndexLinear()
+@inline _arena(p::Positions) = p.places.arena
+@inline _read(p::Positions{N}, i::Int) where {N} =
+    CartesianIndex(ntuple(k -> k == p.axis ? _read(p.places, i) : _coordinate(p.dims, k, i - 1), Val(N)))
+# Coordinate `k` of the entry after `before` others. The checked division can throw.
+@inline function _coordinate(dims::NTuple{N,Int}, k::Int, before::Int) where {N}
+    side = prod(ntuple(j -> j < k ? dims[j] : 1, Val(N)))
+    whole = _quotient(before, side)
+    whole - dims[k] * _quotient(whole, dims[k]) + 1
+end
+@inline _quotient(a::Int, b::Int) = Core.Intrinsics.sdiv_int(a, max(b, 1))
+Base.@propagate_inbounds function Base.getindex(p::Positions{N}, i::Int) where {N}
+    @boundscheck 1 <= i <= length(p) || (fail!(_arena(p), OUT_OF_RANGE); return CartesianIndex(ntuple(_ -> 0, Val(N))))
+    _read(p, i)
+end
+Base.@propagate_inbounds Base.getindex(p::Positions{N,M}, index::Vararg{Int,M}) where {N,M} = p[_linear(size(p), index)]
+Base.@propagate_inbounds Base.getindex(p::Positions{N,1}, i::Int) where {N} = invoke(getindex, Tuple{Positions{N},Int}, p, i)
+@inline function Base.reshape(p::Positions, dims::Dims)
+    prod(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)
+    places = p.places
+    status(_arena(p)) == 0 || (dims = map(_ -> 0, dims))
+    Positions(_reshaped(places, dims), p.dims, p.axis)
+end
+@inline _reshaped(a::ArenaArray{T}, dims::Dims) where {T} = ArenaArray{T}(a.arena, a.before, dims)
+Broadcast.BroadcastStyle(::Type{<:Positions}) = ArenaStyle()
+
+# The entry at a position, and the entries at several.
+Base.@propagate_inbounds Base.getindex(a::DeviceArray{T,N}, at::CartesianIndex{N}) where {T,N} = a[Tuple(at)...]
+@inline function Base.getindex(a::DeviceArray{T,N}, at::Positions{N}) where {T,N}
+    out = allocate(a.arena, T, status(a.arena) == 0 ? size(at) : map(_ -> 0, size(at)))
+    for i in 1:length(out)
+        _write!(out, a[Tuple(_read(at, i))...], i)
+    end
+    out
+end
+
+# Julia's order: the first extreme entry, -0.0 below 0.0, and a NaN before all.
+@inline function _extremes(f, a::DeviceArray, axis::Int)
+    places = _results(Int, a, axis, true)
+    if length(places) > 0
+        fill!(places, 1)
+        side, n, blocks = _lanes(size(a), axis)
+        for block in 1:blocks, k in 2:n, i in 1:side
+            o, first = i + side * (block - 1), i + side * n * (block - 1)
+            _displaces(f, _read(a, first + side * (_read(places, o) - 1)), _read(a, first + side * (k - 1))) &&
+                _write!(places, k, o)
+        end
+    end
+    _positions(places, axis)
+end
+@inline _positions(places::DeviceArray{Int,1}, axis::Int) = places
+@inline _positions(places::DeviceArray, axis::Int) = Positions(places, size(places), axis)
+# Of the whole array: an integer for a vector, as in Julia, else a `CartesianIndex`.
+@inline function _extremes(f, a::DeviceArray, ::Colon)
+    length(a) == 0 && fail!(a.arena, EMPTY)
+    at = 1
+    for i in 2:length(a)
+        at = ifelse(_displaces(f, _read(a, at), _read(a, i)), i, at)
+    end
+    _position_of(a, at)
+end
+@inline _position_of(a::DeviceArray{T,1}, at::Int) where {T} = at
+@inline _position_of(a::DeviceArray{T,N}, at::Int) where {T,N} =
+    CartesianIndex(ntuple(k -> _coordinate(size(a), k, at - 1), Val(N)))
+@inline Base.argmin(a::DeviceArray; dims = :) = _extremes(argmin, a, dims)
+@inline Base.argmax(a::DeviceArray; dims = :) = _extremes(argmax, a, dims)
+@inline Base.findmin(a::DeviceArray; dims = :) = (at = argmin(a; dims); (a[at], at))
+@inline Base.findmax(a::DeviceArray; dims = :) = (at = argmax(a; dims); (a[at], at))

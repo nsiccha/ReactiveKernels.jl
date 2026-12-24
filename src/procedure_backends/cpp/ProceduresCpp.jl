@@ -28,6 +28,7 @@ are. This module names those C++ types and nothing else of ReactiveKernels.
 module ProceduresCpp
 
 using ..Procedures
+import ..ReactiveKernels: _each, _zip
 import ..Procedures: spelling, reserved_names, variable, temporary, literal, shifted, extent, within,
     at_least, more_than, at_most, negated, successor, fits, call_of, slice_of, copied, placeholder,
     block, assign!, assign_all!, check!, store!, branch!, counted!, forever!, leave_unless!, choose!
@@ -42,12 +43,12 @@ const NUMBERS = Dict{Type,String}(Float64 => "double", Float32 => "float", Int64
 
 function cpp_type(@nospecialize(T))
     haskey(NUMBERS, T) && return NUMBERS[T]
-    if T <: Union{Vector,Matrix} && haskey(NUMBERS, eltype(T))
-        return string(T <: Vector ? "rk_cpp::view<" : "rk_cpp::matrix_view<", NUMBERS[eltype(T)], ">")
+    if T <: Union{Vector,Matrix,Array{<:Any,3}} && haskey(NUMBERS, eltype(T))
+        return string("rk_cpp::", ("view", "matrix_view", "cube_view")[ndims(T)], "<", NUMBERS[eltype(T)], ">")
     end
     T <: Union{Tuple,NamedTuple} && return string("std::tuple<", join(map(cpp_type, fieldtypes(T)), ", "), ">")
     throw(ProcedureError("no C++ type for ", T, ": there are ", join(sort!(string.(keys(NUMBERS))), ", "),
-        ", vectors and matrices of these, and tuples of all of them"))
+        ", arrays of these with up to three axes, and tuples of all of them"))
 end
 
 holds_array(@nospecialize(T)) = T <: AbstractArray || (T <: Union{Tuple,NamedTuple} && any(holds_array, fieldtypes(T)))
@@ -92,7 +93,7 @@ mutable struct CppTarget <: StatementTarget
     marks::Int
 end
 function CppTarget(p::Procedure)
-    foreach(callees(p)) do c
+    _each(callees(p)) do c
         c isa External || throw(ProcedureError("the callee `", callee_name(c), "` of `", p.name, "` is a ",
             nameof(typeof(c)), "; C++ is printed for open calls (`External`)"))
     end
@@ -164,19 +165,23 @@ end
 shifted(::CppTarget, x, offset::Int) = "rk_cpp::add<int64_t>($x, $offset)"
 successor(::CppTarget, x, @nospecialize(T)) = "rk_cpp::add<$(cpp_type(T))>($x, 1)"
 extent(::CppTarget, array, @nospecialize(T), dimension::Int) =
-    string(array, ".", ndims(T) == 1 ? "n" : dimension == 1 ? "rows" : "cols")
+    string(array, ".", ndims(T) == 1 ? "n" : ("rows", "cols", "slices")[dimension])
 within(::CppTarget, x, extent) = Condition("1 <= $x && $x <= $extent", "$x < 1 || $x > $extent")
 at_least(::CppTarget, x, bound) = Condition("$x >= $bound", "$x < $bound")
 more_than(::CppTarget, x, bound) = Condition("$x > $bound", "$x <= $bound")
 at_most(::CppTarget, x, y) = Condition("$x <= $y", "$x > $y")
 negated(::CppTarget, x) = Condition(fails(x), code(x))
-fits(t::CppTarget, array, @nospecialize(T), value, dimension::Int) =
-    (n = extent(t, array, T, 3 - dimension); Condition("$value.n == $n", "$value.n != $n"))
+function fits(t::CppTarget, array, @nospecialize(T), value, dimension::Int)
+    others = [extent(t, array, T, d) for d in 1:ndims(T) if d != dimension]
+    own = ndims(T) == 2 ? ["$value.n"] : ["$value.rows", "$value.cols"]
+    Condition(join(own .* " == " .* others, " && "), join(own .* " != " .* others, " || "))
+end
 call_of(t::CppTarget, position::Int, ::Callee, arguments, number) =
     Fallible(string(t.functions[position], "(", join(["rk_context"; arguments], ", "), ")"))
 slice_of(::CppTarget, array, @nospecialize(T), dimension::Int, position) = ndims(T) == 1 ?
     "$array.data[$position - 1]" :
-    Fallible("rk_procedure::$(dimension == 1 ? "row" : "column")(rk_context, $array, $position)")
+    Fallible("rk_procedure::$(slice_name(T, dimension))(rk_context, $array, $position)")
+slice_name(@nospecialize(T), dimension::Int) = ndims(T) == 3 ? "plane<$dimension>" : dimension == 1 ? "row" : "column"
 
 copied(::CppTarget, x, @nospecialize(T)) = holds_array(T) ? Fallible(copy_code(x, T)) : x
 copy_code(x, @nospecialize(T)) = !holds_array(T) ? x :
@@ -217,7 +222,7 @@ function assign!(t::CppTarget, out, destination, value, @nospecialize(T))
 end
 function assign_all!(::CppTarget, out, destinations, call, types)
     line!(out, "std::tie($(join(destinations, ", "))) = $(code(call));")
-    foreach((n, T) -> assigned!(out, n, T), destinations, types)
+    _each(((n, T),) -> assigned!(out, n, T), _zip(destinations, types))
     checked!(out, call)
 end
 
@@ -233,7 +238,7 @@ check!(::CppTarget, out, condition, site::ErrorSite, number) =
 # of this function allocated.
 function store!(::CppTarget, out, array, @nospecialize(T), dimension::Int, position, value, add::Bool)
     entry = "rk_cpp::writable($array).data[$position - 1]"
-    line!(out, ndims(T) > 1 ? "rk_procedure::$(add ? "add_to" : "store")_$(dimension == 1 ? "row" : "column")($array, $position, $value);" :
+    line!(out, ndims(T) > 1 ? "rk_procedure::$(add ? "add_to" : "store")_$(slice_name(T, dimension))($array, $position, $value);" :
         add ? "$entry = rk_procedure::sum($entry, $value);" : "$entry = $value;")
 end
 
@@ -303,8 +308,8 @@ that returns its output. Several outputs are the fields of a struct
 `name_result`, which is printed before it. The conventions are those of this
 module's docstring.
 
-The text needs the portable runtime before it, with its matrices if the
-procedure has any, and [`cpp_prelude`](@ref). A caller makes a context, calls,
+The text needs the portable runtime before it, with its matrices and its arrays
+with three axes if the procedure has any, and [`cpp_prelude`](@ref). A caller makes a context, calls,
 copies the results out and releases the context:
 
 ```cpp
@@ -330,7 +335,7 @@ function cpp_function(p::Procedure; name::Union{Symbol,AbstractString} = cpp_spe
     else
         result, value = "$(name)_result", "{" * join((w.names[n] for n in p.outputs), ", ") * "}"
         push!(lines, "struct $result {")
-        for (n, field) in zip(p.outputs, distinct(map(cpp_spelling, p.output_names)))
+        for (n, field) in _zip(p.outputs, distinct(map(cpp_spelling, p.output_names)))
             push!(lines, "  $(types[n]) $field;")
         end
         push!(lines, "};")
@@ -350,8 +355,9 @@ end
 """
     cpp_prelude() -> String
 
-The four C++ functions on the rows and columns of a matrix that printed
-functions call and the portable runtime does not have. It goes after the
+The C++ functions on the rows and columns of a matrix, and on the planes of an
+array with three axes, that printed functions call and the portable runtime
+does not have. It goes after the
 runtime and before the first printed function, any number of times.
 """
 cpp_prelude() = PRELUDE
@@ -398,6 +404,48 @@ template <class T>
 void add_to_row(const rk_cpp::matrix_view<T>& a, int64_t i, const rk_cpp::view<T>& value) {
   T* out = const_cast<T*>(a.data) + i - 1;
   for (int64_t j = 0; j < a.cols; ++j) out[j * a.rows] = sum<T>(out[j * a.rows], value.data[j]);
+}
+}
+#endif
+#if defined(REACTIVEKERNELS_CPP_CUBE_HPP) && !defined(RK_PROCEDURE_PLANES_HPP)
+#define RK_PROCEDURE_PLANES_HPP
+// The same of the matrix an array with three axes has at one position along
+// axis `D`: where it starts, the steps between its rows and between its columns.
+namespace rk_procedure {
+struct steps { int64_t first, row, column, rows, columns; };
+template <int D, class T>
+steps plane_steps(const rk_cpp::cube_view<T>& a, int64_t k) {
+  if constexpr (D == 1) return {k - 1, a.rows, a.rows * a.cols, a.cols, a.slices};
+  else if constexpr (D == 2) return {(k - 1) * a.rows, 1, a.rows * a.cols, a.rows, a.slices};
+  else return {(k - 1) * a.rows * a.cols, 1, a.rows, a.rows, a.cols};
+}
+template <int D, class T>
+rk_cpp::matrix<T> plane(rk_cpp::context& context, const rk_cpp::cube_view<T>& a, int64_t k) {
+  const steps s = plane_steps<D>(a, k);
+  rk_cpp::matrix<T> out = rk_cpp::filled_matrix<T>(context, s.rows, s.columns, T{});
+  if (context.error) return out;
+  for (int64_t j = 0; j < s.columns; ++j)
+    for (int64_t i = 0; i < s.rows; ++i) out.data[j * s.rows + i] = a.data[s.first + j * s.column + i * s.row];
+  return out;
+}
+template <int D, class T>
+void store_plane(const rk_cpp::cube_view<T>& a, int64_t k, const rk_cpp::matrix_view<T>& value) {
+  const steps s = plane_steps<D>(a, k);
+  if (s.rows == 0 || s.columns == 0) return;
+  T* out = const_cast<T*>(a.data) + s.first;
+  for (int64_t j = 0; j < s.columns; ++j)
+    for (int64_t i = 0; i < s.rows; ++i) out[j * s.column + i * s.row] = value.data[j * s.rows + i];
+}
+template <int D, class T>
+void add_to_plane(const rk_cpp::cube_view<T>& a, int64_t k, const rk_cpp::matrix_view<T>& value) {
+  const steps s = plane_steps<D>(a, k);
+  if (s.rows == 0 || s.columns == 0) return;
+  T* out = const_cast<T*>(a.data) + s.first;
+  for (int64_t j = 0; j < s.columns; ++j)
+    for (int64_t i = 0; i < s.rows; ++i) {
+      T& entry = out[j * s.column + i * s.row];
+      entry = sum<T>(entry, value.data[j * s.rows + i]);
+    }
 }
 }
 #endif

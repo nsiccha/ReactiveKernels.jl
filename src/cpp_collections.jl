@@ -254,16 +254,16 @@ function _cpp_scope_locals(ex, outer)
     explicit, body = Symbol[], nothing
     if ex.head === :for
         specs = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
-        foreach(b -> Meta.isexpr(b, :(=), 2) && append!(explicit, _cpp_local_names(b.args[1])), specs)
+        _each(b -> Meta.isexpr(b, :(=), 2) && append!(explicit, _cpp_local_names(b.args[1])), specs)
         body = ex.args[2]
     elseif ex.head === :while
         body = ex.args[2]
     elseif ex.head === :let
         bindings = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
-        foreach(b -> append!(explicit, _cpp_local_names(b)), bindings)
+        _each(b -> append!(explicit, _cpp_local_names(b)), bindings)
         body = ex.args[2]
     elseif ex.head === :generator
-        foreach(x -> Meta.isexpr(x, :(=), 2) && append!(explicit, _cpp_local_names(x.args[1])), ex.args[2:end])
+        _each(x -> Meta.isexpr(x, :(=), 2) && append!(explicit, _cpp_local_names(x.args[1])), ex.args[2:end])
         body = ex.args[1]
     elseif (named = _cpp_named_function(ex)) !== nothing
         append!(explicit, _cpp_param_name.(named[2]))
@@ -280,8 +280,8 @@ end
 # The names a body declares `local` in its own scope.
 function _cpp_declared_locals!(names, ex)
     ex isa Expr && !(ex.head in _CPP_SCOPE_HEADS) || return names
-    ex.head === :local && foreach(d -> append!(names, _cpp_local_names(d)), ex.args)
-    foreach(x -> _cpp_declared_locals!(names, x), ex.args)
+    ex.head === :local && _each(d -> append!(names, _cpp_local_names(d)), ex.args)
+    _each(x -> _cpp_declared_locals!(names, x), ex.args)
     names
 end
 # The names `ex` assigns or binds anywhere, nested scopes included.
@@ -290,7 +290,7 @@ function _cpp_bound_names!(names, ex)
     union!(names, ex.head in (:for, :while, :let, :generator, :(->), :function) ||
         _cpp_named_function(ex) !== nothing ? _cpp_scope_locals(ex, Set{Symbol}()) : ())
     ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && union!(names, _cpp_local_names(ex.args[1]))
-    foreach(x -> _cpp_bound_names!(names, x), ex.args)
+    _each(x -> _cpp_bound_names!(names, x), ex.args)
     names
 end
 # Whether `ex` leaves its function by `return`, outside a nested function.
@@ -383,8 +383,8 @@ function _cpp_inline_call(ex, helpers, binders, statement, outer)
         length(f.params), " arguments is called with ", length(args))))
     # Each argument, evaluated where the call is, then each parameter.
     held = [Symbol("#", _cpp_param_name(p), "_argument#", k) for (k, p) in enumerate(f.params)]
-    bindings = Any[Expr(:(=), h, _cpp_inline_walk(a, helpers, binders, false, outer)) for (h, a) in zip(held, args)]
-    for (p, h) in zip(f.params, held)
+    bindings = Any[Expr(:(=), h, _cpp_inline_walk(a, helpers, binders, false, outer)) for (h, a) in _zip(held, args)]
+    for (p, h) in _zip(f.params, held)
         push!(bindings, p isa Symbol ? Expr(:(=), p, h) : Expr(:(=), p.args[1], Expr(:(::), h, p.args[2])))
     end
     made = [held; _cpp_param_name.(f.params)]

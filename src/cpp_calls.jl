@@ -151,16 +151,16 @@ function _cpp_vec(ctx, args)
     a isa _CppRowVector && return a.vector
     value = _cpp_value(ctx, a)
     _cpp_is_vector(value) && return value
-    value.T <: Matrix || _cpp_error(ctx, "vec of a ", value.T,
+    value.T <: Matrix || _cpp_is_cube(value.T) || _cpp_error(ctx, "vec of a ", value.T,
         " is not translated yet; vectors, transposed vectors and dense matrices are")
     value = _cpp_matrix_operand!(ctx, value)
     _cpp_reshaped(ctx, vec, value, ["rk_cpp::length($(value.code))"])
 end
 
-# `reshape(x, dims...)` of a vector or matrix to one or two dimensions, given
+# `reshape(x, dims...)` of a vector, a matrix or a cube to one, two or three dimensions, given
 # apart or as one tuple (`reshape(x, size(M))`). Any sizes but the array's own
 # length are Julia's `DimensionMismatch` or `ArgumentError`, status 1. One `:`
-# is the length the other dimension leaves; of an empty array it is 0, as from
+# is the length the other dimensions leave; of an empty array it is 0, as from
 # Julia 1.12 on (until 1.11 a `DivideError` when the other dimension is 0 too).
 function _cpp_reshape(ctx, args)
     length(args) >= 2 || _cpp_error(ctx, "`reshape` takes an array and its dimensions")
@@ -170,15 +170,15 @@ function _cpp_reshape(ctx, args)
     value = _cpp_value(ctx, a)
     # A range has no storage to share, and Julia writes none through its reshape.
     value.T <: AbstractUnitRange && (value = _cpp_borrow(_cpp_call(ctx, collect, Any[value])))
-    value.T <: Union{Vector,Matrix} || _cpp_error(ctx, "`reshape` of a ", value.T,
+    value.T <: Union{Vector,Matrix} || _cpp_is_cube(value.T) || _cpp_error(ctx, "`reshape` of a ", value.T,
         " is not translated yet; a vector's, a dense matrix's or a unit range's is")
     value = _cpp_matrix_operand!(ctx, value)
     if length(dims) == 1 && only(dims) isa _CppValue && only(dims).T <: Tuple
         shape = _cpp_matrix_operand!(ctx, only(dims))
         dims = Any[_CppValue("std::get<$(i-1)>($(shape.code))", fieldtype(shape.T, i)) for i in 1:fieldcount(shape.T)]
     end
-    length(dims) in (1, 2) || _cpp_error(ctx, "`reshape` to ", length(dims),
-        " dimensions is not translated yet; one or two are")
+    length(dims) in 1:3 || _cpp_error(ctx, "`reshape` to ", length(dims),
+        " dimensions is not translated yet; one, two or three are")
     colons = findall(==(Colon()), dims)
     length(colons) <= 1 || _cpp_error(ctx, "`reshape` with more than one `:` dimension ",
         "(Julia raises a `DimensionMismatch`)")
@@ -192,7 +192,9 @@ function _cpp_reshape(ctx, args)
     end
     n = "rk_cpp::length($(value.code))"
     for i in colons
-        known = length(dims) == 1 ? "int64_t(1)" : extents[3-i]
+        others = deleteat!(copy(extents), i)
+        known = isempty(others) ? "int64_t(1)" :
+            foldl((a, b) -> "rk_cpp::multiply<int64_t>($a, $b)", others)
         _cpp_guard!(ctx, "$n != 0 && ($known == 0 || $n % $known != 0)", 1,
                     "std::invalid_argument(\"RK array length must be divisible by the other dimension\")")
         extents[i] = _cpp_name!(ctx, :reshape_extent)
@@ -211,11 +213,11 @@ end
 # write would leave one of the two stale, so it refuses as other aliases do.
 function _cpp_reshaped(ctx, f, value, extents)
     E = eltype(value.T)
-    matrix = length(extents) == 2
-    push!(ctx.features, :matrix)
+    rank = length(extents)
+    _cpp_filled!(ctx, max(rank, ndims(value.T), 2))
     owned, code = value.owned, value.code
     if !_cpp_is_portable(ctx)
-        data = value.T <: Matrix ? ".data" : ""
+        data = ndims(value.T) > 1 ? ".data" : ""
         if code in ctx.ownership.temporaries
             code = "std::move($code$data)"
         elseif owned
@@ -225,12 +227,12 @@ function _cpp_reshaped(ctx, f, value, extents)
             code = "rk_cpp::copy($code)$data"
         end
     end
-    code = "rk_cpp::$(matrix ? "reshaped_matrix" : "reshaped")<$(_cpp_array_element(ctx, E))>(" *
+    code = "rk_cpp::$(("reshaped", "reshaped_matrix", "reshaped_cube")[rank])<$(_cpp_array_element(ctx, E))>(" *
         (_cpp_is_portable(ctx) ? "rk_context, " : "") * "$code, $(join(extents, ", ")))"
     # The exception runtime's copy of a view misses a later write to its parent.
     _cpp_is_portable(ctx) || owned ||
         _cpp_took_view!(ctx, (code,), _cpp_view_roots(ctx, value.code); copied = true)
-    _CppValue(code, matrix ? Matrix{E} : Vector{E}, owned)
+    _CppValue(code, Array{E,rank}, owned)
 end
 _cpp_borrow(value) = _CppValue(value.code, value.T, _cpp_borrowed(value.T))
 

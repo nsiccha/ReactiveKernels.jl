@@ -77,7 +77,7 @@ Julia's `reshape` and `vec` share the storage of their argument:
 `permutedims(A)` of a matrix of numbers, and `permutedims(v)` of a vector (one
 row), are fresh copies in both runtimes. The kernel may write them.
 
-These raise `CppEmissionError`: three or more dimensions, `permutedims` with a
+These raise `CppEmissionError`: four or more dimensions, `permutedims` with a
 permutation, and `reshape` of `transpose(A)` (use
 `reshape(permutedims(A), ...)`).
 
@@ -113,7 +113,7 @@ is Julia's:
 Writing a borrowed input, or into an array whose elements are arrays, raises
 `CppEmissionError`, as for a scalar write, apart from the
 [writes into nested elements](#Writes-into-nested-elements) below. So does `.=` into one indexed entry,
-`w[1] .= x`, and a slice with more than two indices. The value of
+`w[1] .= x`, and a slice with more indices than the array has axes. The value of
 `a[I...] .= x` is a view of `a`, which is not translated; read `a` after the
 write.
 

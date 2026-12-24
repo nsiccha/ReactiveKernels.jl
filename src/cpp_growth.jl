@@ -27,7 +27,7 @@ _cpp_is_push(ex, name::Symbol) = _cpp_is_push(ex) && ex.args[2] === name
 function _cpp_pushed_names!(names, ex)
     ex isa Expr && !(ex.head in (:function, :(->), :quote, :generator, :comprehension)) || return names
     _cpp_is_push(ex) && ex.args[2] isa Symbol && push!(names, ex.args[2])
-    foreach(x -> _cpp_pushed_names!(names, x), ex.args)
+    _each(x -> _cpp_pushed_names!(names, x), ex.args)
     names
 end
 _cpp_mentions(ex, names) = ex isa Symbol ? ex in names :
@@ -43,7 +43,7 @@ function _cpp_grown_locals(ctx, statements)
     end
     isempty(last) && return last
     assigned = Symbol[]
-    foreach(x -> _cpp_assigned_names!(assigned, x), statements)
+    _each(x -> _cpp_assigned_names!(assigned, x), statements)
     filter!(last) do (name, _)
         name in assigned && !haskey(ctx.locals, name) && !(name in ctx.growing) &&
             count(x -> _cpp_mentions(x, (name,)), statements) > 1

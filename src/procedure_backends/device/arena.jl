@@ -47,9 +47,10 @@ _nothing_in(b::AbstractVector) = similar(b, 0)
 
 # Entry `i` of a slot. Neighbouring slots hold the same entry side by side:
 # that is the order in which the threads of a GPU read together.
-@inline _flat(a::Arena, i::Int) = (i - 1) * a.slots + a.slot
+@inline _flat(a::Arena, i::Int) = _flat(i, a.slot, a.slots)
+@inline _flat(i::Int, slot::Int, slots::Int) = (i - 1) * slots + slot
+@inline _flat(i::Int, ::Int, ::OneSlot) = i
 const SingleArena = Arena{<:Tuple,<:Any,OneSlot}
-@inline _flat(::SingleArena, i::Int) = i
 
 const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY = -1, -2, -3, -4
 
@@ -275,15 +276,18 @@ function _entry_code(@nospecialize(T), code, index = :index)
     T <: Broadcast.Broadcasted || T <: Applied ?
         Expr(:call, :($code.f), (_entry_code(A, :($code.args[$k]), index) for (k, A) in enumerate(fieldtypes(fieldtype(T, :args))))...) :
     T <: Unstored && fieldtype(T, :source) <: Applied ?
-        (own = gensym(:index); Expr(:let, :($own = _clipped($code.dims, $index)), _entry_code(fieldtype(T, :source), :($code.source), own))) :
+        (own = Symbol(index, :_); Expr(:let, :($own = _clipped($code.dims, $index)), _entry_code(fieldtype(T, :source), :($code.source), own))) :
     T <: Held ? :($code.value) : :(_entry($code, $index))
 end
 
 @generated function _arena_of(bc::Broadcast.Broadcasted)
     leaves = _leaves(bc, :bc)
-    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped}, leaves)
+    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped,Positions}, leaves)
     Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :(_arena($(last(leaves[k])))))
 end
+# Whether it reads ranges and numbers alone, so that nothing in it names an arena.
+@generated _ranges_only(bc::Broadcast.Broadcasted) =
+    all(leaf -> first(leaf) <: Union{Number,AbstractRange}, _leaves(bc, :bc))
 @generated function _shape(arena, bc::Broadcast.Broadcasted)
     code = foldr((leaf, rest) -> :(_joint(arena, _shape(arena, $(last(leaf))), $rest)), _leaves(bc, :bc); init = :(()))
     Expr(:block, Expr(:meta, :inline), code)
@@ -347,8 +351,8 @@ end
     out
 end
 @inline Base.copy(bc::ArenaBroadcast) = _value(bc)
-@inline function _stored(bc)
-    arena = _arena_of(bc)
+@inline _stored(bc) = _stored(_arena_of(bc), bc)
+@inline function _stored(arena, bc)
     dims = _shape(arena, bc)
     # The type an entry has, from the function that computes it. Base's own
     # rule stops being inferred for nested expressions over these arrays.
@@ -448,13 +452,8 @@ end
 end
 @inline _neutral(op::Union{typeof(+),typeof(Base.add_sum)}, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
 @inline _neutral(op::Union{typeof(*),typeof(Base.mul_prod)}, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
-@inline Base.sum(a::DeviceArray) = mapreduce(identity, Base.add_sum, a)
-@inline Base.sum(f, a::DeviceArray) = mapreduce(f, Base.add_sum, a)
+include("along.jl")
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
-for (name, op) in ((:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
-    @eval @inline Base.$name(a::DeviceArray) = mapreduce(identity, $op, a)
-    @eval @inline Base.$name(f, a::DeviceArray) = mapreduce(f, $op, a)
-end
 @inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)
     total = zero(Base.promote_op(*, eltype(a), eltype(b)))
     _same_shape(a, b) || return total
