@@ -27,13 +27,27 @@ there without an error. A store into an expression that may share the memory
 of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. From
 0.2.262 a store through a second name, `v = view(A, :, j); v .= x` or
 `b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
-share an array but need not (`b = flag ? A : C`), or no store spells the entry
-(`for (r, s) in zip(rows, y)`), a later read of the other name is refused. So is
-one of an array that a local function (`f = w -> …`) wrote into. Not seen, so still
-without the new values and without an error: one array given to a function for two of
-its arguments, the array that a local function returns (`b = f(A)`), and the numbers
-that `zip(A, B)` gives a loop whose body writes into `A`. `===` decides while tracing,
-on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
+share an array but need not (`b = flag ? A : C`), or no store spells the entry (a
+list that holds one array twice, `rows = [A, A]`), a later read of the other name is
+refused. So is one of an array that a local function (`f = w -> …`) wrote into. From
+0.2.308 the same holds for one array given to a `@traceable` function for two of its
+arguments (`f!(A, A)`, `v = view(A, :, 1); f!(v, A)`, or `f!(A)` of `f!(A; B = A)`), for the
+array that a local function returns (`b = f(A); b .+= 1`), and for loops over
+`zip(A, B)` and `pairs(A)` whose bodies write into `A`. A local function that is
+given one array under two names and writes into it is refused: define it with
+`@traceable`. A function counts as local however the call names it: `g = f`,
+`o.f` of a record, `g = make(2.0)` where `make` returns a function, or one that
+another function is given. What it does decides, so one that only reads its
+arguments translates. So does one that writes into an array which nothing reads
+afterwards: a buffer that the function calling it made, or the column `k` of `A`
+in each pass of `for k in 1:n`. A helper that gives such a function the entries of a
+list in turn needs a list whose entries are arrays of their own, such as
+`[copy(a), 2 .* a]` and not `[a, vec(a)]`. A `@traceable` function that a call names in
+such a way hands back what it wrote. As in Julia, a function is given the array itself,
+which a later argument may write into: `f(A, g!(A))`. An index vector that is an input,
+or that the kernel computes, is taken to have no position twice: where `ix` has one,
+`v = view(A, ix); v .+= 1` gives other values than Julia, without an error.
+`===` decides while tracing, on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 
 ## Local functions and variables that change
