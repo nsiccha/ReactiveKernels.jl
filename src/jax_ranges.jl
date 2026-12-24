@@ -110,6 +110,18 @@ function _jax_range_ends(ctx::_JaxContext, seq::_PyVal)
     _JaxBetween(_PyVal(first, Int, true), _PyVal(last, Int, true))
 end
 
+# `r .+ k` and `r .- k` of a range with known ends and a known integer: a range, as in
+# Julia, whose first index moves with it.
+function _jax_shifted_range(ctx::_JaxContext, f, args::Vector{_PyVal})
+    ctx.host === nothing && (f === (+) || f === (-)) && length(args) == 2 || return nothing
+    r, k = f === (+) && args[1].T === Int ? reverse(args) : args
+    ends = k.T === Int && _jax_known(ctx, k) && isempty(r.extent) ? _jax_range_ends(ctx, r) : nothing
+    ends === nothing && return nothing
+    op = f === (+) ? "+" : "-"
+    _jax_with_origin(_PyVal(_py_infix(op, [r.code, k.code]), UnitRange{Int}),
+                     _JaxScanRange(_jax_static_integer_op(op, ends.lo.code, k.code)))
+end
+
 # A static proof that the index `i`, an entry of the prepared data plus static integers,
 # is between 1 and `n`: `prepare_data` returns the least and the greatest entry.
 function _jax_entry_range_proof(ctx::_JaxContext, i::_PyVal, n::AbstractString)

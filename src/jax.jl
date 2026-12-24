@@ -2468,10 +2468,11 @@ function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing)
         # already guards this read and can move with it before a branch.
         access !== nothing && scalar && i.static && (i.code == "1" || i.code in lengths) && continue
         index = _py_atom(i.code)
-        # A mask gathers at its zero-based positions. An authored integer
-        # or integer array uses one-based positions. Ignore padding slots.
-        one = scalar || parts[dim] != i.code
-        valid = one ? "(($index >= 1) & ($index <= $n))" : "(($index >= 0) & ($index < $n))"
+        # A mask gathers at its zero-based positions, which are on the axis:
+        # the mask was checked to be as long (`_jax_mask_part`).
+        scalar || parts[dim] != i.code || continue
+        # Padding slots are ignored.
+        valid = "(($index >= 1) & ($index <= $n))"
         if !scalar
             mask = _jax_padded_mask(i)
             mask === nothing || (valid = "jnp.where($mask, $valid, True)")
@@ -2499,7 +2500,7 @@ function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing)
                 mark = length(ctx.scope.lines)
                 _jax_masked_check(ctx, _PyVal(valid, Bool), message)
                 _jax_unless_cell_verdict!(ctx, mark, () ->
-                    _jax_index_check_proof(ctx, i, one, n, !padded)) && return
+                    _jax_index_check_proof(ctx, i, true, n, !padded)) && return
                 proof = padded || !scalar ? nothing : _jax_entry_range_proof(ctx, i, n)
                 proof === nothing || _jax_unless_proven!(ctx, mark, proof, nothing)
             end
@@ -2634,6 +2635,35 @@ function _jax_orthogonal_parts(ctx::_JaxContext, x::_PyVal, parts, values, keeps
     end
 end
 
+# The slice `lo:hi` of an axis, whose ends are known while tracing, as an index part;
+# `nothing` for other ends. Python checks the ends while JAX traces.
+function _jax_static_slice(ctx::_JaxContext, x::_PyVal, dim::Int, lo::_PyVal, hi::_PyVal)
+    _jax_known(ctx, lo) && _jax_known(ctx, hi) || return nothing
+    if isempty(x.extent)
+        n = _jax_dim_code(ctx, x, dim)
+        a, b = _py_atom(lo.code), _py_atom(hi.code)
+        _jax_call(ctx, _runtime_check, [
+            _PyVal("(($b < $a) or (1 <= $a and $b <= $n))", Bool, true),
+            _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
+        # A negative Python stop counts from the end. Julia's range is
+        # empty whenever its stop precedes its start.
+        return ("(" * _jax_minus_one(lo) * " if $a <= $b else 0):($b if $a <= $b else 0)", 1, nothing)
+    end
+    ctx.host === nothing && x.T isa Type && x.T <: AbstractVector{<:Number} || return nothing
+    # Read from a padded vector: a slice of its static length. Within the
+    # vector's length it holds valid entries alone, and Julia refuses any
+    # other, so the slice is not padded: its positions are the static range's.
+    n = _jax_call(ctx, length, [x])
+    _jax_call(ctx, _runtime_check,
+        [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
+                lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
+         _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
+    # A negative Python stop counts from the end; Julia's range is empty.
+    stop = occursin(r"^[0-9]+$", hi.code) ? hi.code : "max(" * hi.code * ", 0)"
+    (_jax_minus_one(lo) * ":" * stop, 1,
+     _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")", UnitRange{Int}, true))
+end
+
 # One index position: the Python index text, how many dimensions it keeps (an
 # index array keeps its own), and the index's value (`nothing` for a literal
 # colon or a written range).
@@ -2667,33 +2697,9 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
                 i = _jax_window(ctx, x, lo, hi)
                 return (_py_infix("-", [i.code, "1"]), 1, i)
             end
-        elseif ctx.host === nothing && !isempty(x.extent) &&
-               x.T isa Type && x.T <: AbstractVector{<:Number}
-            # Ends known while tracing, read from a padded vector: a slice of
-            # its static length. Within the vector's length it holds valid
-            # entries alone, and Julia refuses any other, so the slice is not
-            # padded: its positions are the static range's.
-            n = _jax_call(ctx, length, [x])
-            _jax_call(ctx, _runtime_check,
-                [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
-                        lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
-                 _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
-            # A negative Python stop counts from the end; Julia's range is empty.
-            stop = occursin(r"^[0-9]+$", hi.code) ? hi.code : "max(" * hi.code * ", 0)"
-            return (_jax_minus_one(lo) * ":" * stop, 1,
-                    _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")",
-                           UnitRange{Int}, true))
         end
-        if _jax_known(ctx, lo) && _jax_known(ctx, hi) && isempty(x.extent)
-            n = _jax_dim_code(ctx, x, dim)
-            a, b = _py_atom(lo.code), _py_atom(hi.code)
-            _jax_call(ctx, _runtime_check, [
-                _PyVal("(($b < $a) or (1 <= $a and $b <= $n))", Bool, true),
-                _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
-            # A negative Python stop counts from the end. Julia's range is
-            # empty whenever its stop precedes its start.
-            return ("(" * _jax_minus_one(lo) * " if $a <= $b else 0):($b if $a <= $b else 0)", 1, nothing)
-        end
+        part = _jax_static_slice(ctx, x, dim, lo, hi)
+        part === nothing || return part
         return (_jax_minus_one(lo) * ":" * hi.code, 1, nothing)
     end
     i = _jax_bound_expr(ctx, x, dim, index)
@@ -2713,14 +2719,12 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         r >= 1 || _jax_error("a gather by a rank-0 index array", _jax_where(ctx))
         r == 1 || isempty(i.extent) ||
             _jax_error("a gather by a padded rank-", r, " index array", _jax_where(ctx))
+        # A range with a name, or one that a helper is given, is a slice too.
+        ends = isempty(i.extent) && eltype(x.T) <: Number ? _jax_range_ends(ctx, i) : nothing
+        part = ends === nothing ? nothing : _jax_static_slice(ctx, x, dim, ends.lo, ends.hi)
+        part === nothing || return part
         return (ctx.host === nothing ? _jax_index_positions(ctx, x, dim, i; target) :
                 _host_position(ctx, i), r, i)
-    end
-    if i.T isa Type && i.T <: AbstractUnitRange
-        m = match(r"^jnp\.arange\((.*), (.*)\)$", i.code)
-        m === nothing || target && !isempty(i.extent) || return (_jax_minus_one(_PyVal(m.captures[1], Int)) * ":" *
-                                 _jax_minus_one(_PyVal(m.captures[2], Int)), 1, i)
-        return (_jax_index_positions(ctx, x, dim, i; target), 1, i)
     end
     _jax_error("the index `", index, "` (of type `", i.T, "`) has no JAX translation",
                _jax_where(ctx))
@@ -2782,6 +2786,14 @@ function _jax_mask_part(ctx::_JaxContext, x::_PyVal, i::_PyVal, dim::Int; target
     count_x == count_i || _jax_call(ctx, _runtime_check, [
         _PyVal("($count_x == $count_i)", Bool, isempty(i.extent) && isempty(x.extent)),
         _PyVal(repr("BoundsError: mask length differs from array axis $dim"), BoundsError)])
+    # The positions of a mask that is data, or of the entries it leaves out,
+    # computed once with their number.
+    rest = match(r"^jnp\.logical_not\((\w+)\)$", i.code)
+    key = isempty(i.extent) ? get(ctx.scope.prepared_keys, rest === nothing ? i.code : rest[1], nothing) : nothing
+    if key !== nothing
+        positions = _jax_prepared_bound!(ctx, rest === nothing ? :mask_positions : :rest_positions, key)
+        return (positions, 1, _PyVal(positions, Vector{Int}))
+    end
     valid = isempty(i.extent) ? i.code : "jnp.logical_and(" * i.code * ", " * _jax_mask(i) * ")"
     mask = _jax_bind!(ctx, :mask, _PyVal(valid, Vector{Bool}))
     n = _py_atom(mask.code) * ".shape[0]"
@@ -9125,7 +9137,7 @@ end
 # result's float type first. A runtime negative exponent of an integer base
 # raises instead (`_jax_power_code`); a literal one never does.
 function _jax_literal_power(ctx::_JaxContext, g::_JaxStableForm, args::Vector{_PyVal})
-    ctx.host === nothing && g.helper === Base.literal_pow && length(g.fixed) == 3 &&
+    g.helper === Base.literal_pow && length(g.fixed) == 3 &&
         g.fixed[1] === (^) && g.fixed[2] === nothing && g.fixed[3] isa Val &&
         length(args) == 1 || return nothing
     n = only(typeof(g.fixed[3]).parameters)
@@ -9135,6 +9147,7 @@ function _jax_literal_power(ctx::_JaxContext, g::_JaxStableForm, args::Vector{_P
     X isa Type && isconcretetype(X) && X <: Real && !(X <: Bool) || return nothing
     E = _jax_return_type(g, Any[X])
     E isa Type && isconcretetype(E) && E <: Real || return nothing
+    ctx.host === nothing || return _host_literal_power(ctx, x, X, E, n)
     base = X <: Integer && E <: AbstractFloat ?
         "jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(E) * ")" : x.code
     n < 0 && (base = _py_infix("/", ["1", base]))
@@ -10795,6 +10808,8 @@ _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = fa
     _host_dotted(ctx, args, _jax_note_nonnegative!(ctx, f, args, _jax_broadcast_unnoted(ctx, f, args; equal_sizes)))
 function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
     _jax_check_label_order(ctx, f, args)
+    shifted = _jax_shifted_range(ctx, f, args)
+    shifted === nothing || return shifted
     any(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
     args = _jax_literal_operands(ctx, f, args)
     any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
@@ -15837,7 +15852,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound) ||
+    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound, :mask_positions, :rest_positions) ||
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
@@ -16311,7 +16326,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             for (bn, kind, _) in _jax_prepared_bounds(mod)
                 occursin(Regex("\\b" * bn * "\\b"), body) || continue
                 push!(inputs, bn => _jax_prepared_aux_type(kind)); push!(input_locals, bn)
-                kind in (:row_layout, :map_rows, :padded_map_rows, :scan_rows, :subject_scan, :record_rows, :requested_rows, :partition_rows) && push!(schedules, bn)
+                kind in (:row_layout, :map_rows, :padded_map_rows, :scan_rows, :subject_scan, :record_rows, :requested_rows, :partition_rows, :mask_positions, :rest_positions) && push!(schedules, bn)
                 kind in (:record_rows, :requested_rows) && push!(optional_schedules, bn)
             end
             for ((pn, _), local_name) in _zip(inputs[keyword_from+1:end], input_locals[keyword_from+1:end])

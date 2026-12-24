@@ -462,6 +462,21 @@ function _host_broadcast_assign!(ctx::_JaxContext, ex, lhs, rhs)
     lhs isa Symbol ? target : _jax_expr(ctx, lhs)
 end
 
+# `x .^ n` for a literal `n`, numbers `x` of type `X` and powers of type `E`. Julia
+# multiplies a square or a cube out, and the inverse for a negative `n`; NumPy's
+# `x ** 3` rounds once, where `x * x * x` rounds twice.
+function _host_literal_power(ctx::_JaxContext, x::_PyVal, X, E, n::Int)
+    X <: AbstractFloat && n < -2 && return _PyVal(_py_infix("**", [x.code, "(" * string(n) * ")"]), E)
+    base = X <: Integer && E <: AbstractFloat ?
+        "np.asarray(" * x.code * ", dtype=" * _host_dtype(E) * ")" : x.code
+    n < 0 && (base = _py_infix("/", ["1", base]))
+    abs(n) == 1 && return _PyVal(base, E)
+    abs(n) in (2, 3) || return _PyVal(_py_infix("**", [base, string(abs(n))]), E)
+    name = _jax_fresh(ctx, :base)
+    _jax_emit!(ctx, name * " = " * base)
+    _PyVal(_py_infix("*", fill(name, abs(n))), E)
+end
+
 const _HOST_DEEPCOPY = """
 def _rk_deepcopy(x):
     # A copy of a collection and of its elements, whose elements the source
@@ -2876,6 +2891,14 @@ def _rk_bound_min(a):
     \"\"\"The least entry of a prepared integer array, static (0 without entries).\"\"\"
     a = np.asarray(a)
     return StaticInt(int(a.min()) if a.size else 0)
+"""),
+    :mask_positions => ("_rk_mask_positions", """
+def _rk_mask_positions(mask):
+    return np.flatnonzero(np.asarray(mask))
+"""),
+    :rest_positions => ("_rk_rest_positions", """
+def _rk_rest_positions(mask):
+    return np.flatnonzero(~np.asarray(mask))
 """),
     # The sizes of a list of matrices, one row per matrix.
     :max_rows => ("_rk_max_rows", """

@@ -246,6 +246,8 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_static_broadcast.jl",
     "test_jax_record_inputs.jl",
     "test_jax_prepared_scalar_types.jl",
+    "test_jax_named_ranges.jl",
+    "test_jax_prepared_masks.jl",
     "test_jax_prepared_scalars.jl",
     "test_jax_record_scalars.jl",
     "test_jax_mixed_records.jl",
