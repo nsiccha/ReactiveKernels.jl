@@ -1618,9 +1618,18 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return (_emit_step!(ctx, _MaterializeStep(), T, finish), T)
     end
     if kwargs !== nothing
-        (f === Base.sum || f === Base.prod ||
-         f === Base.minimum || f === Base.maximum) &&
-            length(positional) == 1 || return nothing
+        f === Base.sum || f === Base.prod ||
+            f === Base.minimum || f === Base.maximum || return nothing
+        # `sum(abs2, X; dims)` reduces the entries of `abs2.(X)`.
+        mapped = length(positional) == 2
+        if mapped
+            g = first(positional)
+            g isa Symbol && haskey(ctx.argmap, g) && return nothing
+            entrywise = _nonalloc_resolve_function(ctx.mod, g)
+            entrywise !== nothing && first(entrywise) isa _EntrywiseFunction || return nothing
+            positional = Any[Expr(:., g, Expr(:tuple, last(positional)))]
+        end
+        length(positional) == 1 || return nothing
         dimsval = _nonalloc_dims_const(only(kwargs))
         dimsval === nothing && return nothing
         # A dimensional reduction retains singleton axes, including when
@@ -1629,6 +1638,8 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         decomposed === nothing && return nothing
         args, types = decomposed
         length(types) == 1 && types[1] isa Type || return nothing
+        # Smaller integers would be widened by the reduction, not by `abs2`.
+        mapped && !(types[1] <: Array{<:Base.IEEEFloat}) && return nothing
         D = something(dimsval)
         T = _static_dims_type(f, D, only(types))
         T isa DataType && isconcretetype(T) && T <: AbstractArray ||

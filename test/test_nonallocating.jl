@@ -1204,6 +1204,18 @@ end
             r::Vector{Float64} = vec(maximum(m; dims = 2))
             out::Float64 = sum(r)
         end
+        # The mapped spelling reduces the same entries.
+        squares = @kernel squared_dims(m::Matrix{Float64}, a::Float64) = begin
+            rows::Vector{Float64} = vec(sum(abs2, m .- a; dims = 2))
+            columns::Matrix{Float64} = maximum(abs, m; dims = 1)
+            total::Float64 = sum(rows) + sum(columns)
+        end
+        k = prepare_nonallocating(squares; want = :total)
+        for n in ((5, 4), (3, 7), (1, 1), (6, 2))
+            m = [sin(i + 3j) for i in 1:n[1], j in 1:n[2]]
+            @test k(m, 0.3) ≈ sum(sum(abs2, m .- 0.3; dims = 2)) + sum(maximum(abs, m; dims = 1)) rtol = 1e-14
+            @test kernel_allocations(k, m, 0.3) == 0
+        end
         colsum_spec = @kernel colsum_dims(m::Matrix{Float64}) = begin
             c::Vector{Float64} = vec(sum(m; dims = 1))
             out::Float64 = sum(c)
