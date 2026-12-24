@@ -123,9 +123,11 @@ outcome(f, args...) = try f(args...) catch e; string(nameof(typeof(e))) end
         @test !occursin("failed", text) && all(>(4), depths(text))
     end
     text = body(string(source), :picked_shape)
-    @test occursin(r"^    if not \(\(x\.size\) <= 3\): _rk_check\(\w+\[-1\] != \d, \"BoundsError: tuple index"m, text)
-    @test occursin(r"^    _rk_check\(\w+\[-1\] != \d, \"InexactError"m, text)
-    @test occursin(r"^    _rk_check\(\w+\[-1\] != \d, \"BoundsError: tuple index"m, body(string(source), :picked_row))
+    # The reports of one loop are gathered into one (`test_jax_gathered_checks.jl`).
+    @test occursin(r"^    holds\w* = \(\w+\[-1\] != \d\) if not \(\(x\.size\) <= 3\) else None$"m, text)
+    @test occursin(r"^    holds\w* = \w+\[-1\] != \d$"m, text)
+    @test occursin(r"^    _rk_check\(\(holds.*\"InexactError.*\"BoundsError"m, text)
+    @test occursin(r"^    holds\w* = \w+\[-1\] != \d$"m, body(string(source), :picked_row))
     @test occursin("failed = jnp.where((failed == 0) & ", string(rows_source))
 
     expected = [(name, x, outcome(prepare(picked; have = (:x, :w), want = name), x, weights))

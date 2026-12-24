@@ -110,7 +110,7 @@ end
 @testset "jax_source: a filter masks the checks of the terms it skips" begin
     sum_have = (:u, :w, :s)
     text = string(jax_source(filtered_sum; have = sum_have, want = :total))
-    @test occursin(r"_rk_check\(jnp\.logical_or\(.*jnp\.logical_not\(", text)
+    @test occursin(r"holds\w* = \(?jnp\.logical_or\(.*jnp\.logical_not\(t > ", text)
     err = try
         jax_source(filtered_comprehension; have = (:u, :d, :k), want = :total)
     catch e

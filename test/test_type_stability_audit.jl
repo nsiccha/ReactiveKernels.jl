@@ -305,4 +305,97 @@ end
     @test all(f -> isempty(f.calls) || first(f.calls).method == "call", found)
 end
 
+module Recursions
+using ReactiveKernels
+const hidden = Ref{Any}(2.0)
+
+# Each call ends with `n`, but its argument types grow at every call.
+@traceable nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)
+compose(f, n) = n == 0 ? f(1.0) : compose(x -> f(x) + 1, n - 1)
+count_up(::Val{N}, n) where {N} = n == 0 ? N : count_up(Val(N + 1), n - 1)
+branch(x, n) = n == 0 ? 1.0 : branch((x, 1), n - 1) + branch((1, x), n - 1)
+even(x, n) = n == 0 ? 1.0 : odd((x,), n - 1)
+@noinline odd(x, n) = n == 0 ? 2.0 : even((x, 1.0), n - 1)
+struct Wrapped{F}
+    f::F
+end
+(w::Wrapped)(n::Int) = n == 0 ? 1.0 : Wrapped(w)(n - 1)
+hidden_nest(x, acc, n) =
+    n == 0 ? (hidden[] * x)::Float64 : hidden_nest(x, (n, acc), n - 1)
+
+# Recursions that end by their types: only the last call has the finding.
+@noinline leaf(x) = Float64(x)
+@noinline leaf(x::Bool) = (hidden[] * x)::Float64
+@noinline take_apart(::Tuple{}) = 0.0
+@noinline take_apart(t::Tuple) = leaf(first(t)) + take_apart(Base.tail(t))
+@noinline collect_leaves(acc, ::Tuple{}) = length(acc)
+@noinline collect_leaves(acc, t::Tuple) =
+    collect_leaves((acc..., (leaf(first(t)), acc)), Base.tail(t))::Int
+@noinline position(t, ::Val{I}) where {I} =
+    I > length(t) ? 0.0 : leaf(t[I]) + position(t, Val(I + 1))::Float64
+
+@kernel grows(x::Vector{Float64}) = begin
+    s::Float64 = nest(x, (), 2)
+end
+@kernel hidden_grows(x::Float64) = begin
+    s::Float64 = hidden_nest(x, (), 2)
+end
+end
+
+# Snag `type-audit-growi-e1152d8a`: the audit followed a recursion whose types
+# grow for ever, so `prepare` did not return.
+@testset "the audit of a recursion ends" begin
+    RK, R = ReactiveKernels, Recursions
+    recurse = RK._code_recursion(Val(:all))
+    audit(f, types) = RK._code_findings(f, types; recurse)
+
+    @testset "with argument types that grow" begin
+        # The audit of each must return. None has a finding, except that Julia
+        # does not infer the results of two.
+        @test isempty(audit(R.nest, (Vector{Float64}, Tuple{}, Int)))
+        @test isempty(audit(R.branch, (Int, Int)))
+        @test isempty(audit(R.even, (Int, Int)))
+        @test isempty(audit(R.Wrapped(sin), (Int,)))
+        @test audit(R.compose, (typeof(sin), Int)) isa Vector
+        @test audit(R.count_up, (Val{0}, Int)) isa Vector
+        kernel = prepare(R.grows)
+        @test kernel([1.0, 2.0]) === 3.0
+
+        # A finding in the body is reported from the first levels, not lost.
+        found = audit(R.hidden_nest, (Float64, Tuple{}, Int))
+        @test any(f -> f.kind === :dynamic, found)
+        @test 1 <= maximum(f -> length(f.calls), found) <= RK._CODE_FINDINGS_MAX_GROWTH
+        @test_throws TypeInstabilityError prepare(R.hidden_grows; type_stability = :error)
+    end
+
+    @testset "that ends by its types, followed to its end" begin
+        entries = (ntuple(i -> isodd(i) ? 1.0 : i, 12)..., true)
+        T = typeof(entries)
+        reaches_leaf(found) =
+            any(f -> f.kind === :dynamic && occursin("leaf", f.method), found)
+        @test reaches_leaf(audit(R.take_apart, (T,)))
+        @test reaches_leaf(audit(R.collect_leaves, (Tuple{}, T)))
+        @test reaches_leaf(audit(R.position, (T, Val{1})))
+    end
+
+    @testset "one signature outgrows another" begin
+        nest = only(methods(R.nest))
+        counts(types...) = RK._code_signature_counts(nest, Tuple{typeof(R.nest),types...})
+        outgrows(new, old) = RK._code_outgrows(counts(new...), counts(old...))
+        one_level, two_levels = Tuple{Int,Tuple{}}, Tuple{Int,Tuple{Int,Tuple{}}}
+        @test outgrows((Int, two_levels, Int), (Int, one_level, Int))
+        @test !outgrows((Int, one_level, Int), (Int, two_levels, Int))
+        @test !outgrows((Int, one_level, Int), (Int, one_level, Int))
+        # One argument grows while another shrinks, or names another type.
+        @test !outgrows((Int, two_levels, Tuple{}), (Int, one_level, Tuple{Int}))
+        @test !outgrows((Float64, two_levels, Int), (Int, one_level, Int))
+        # Two programs whose types differ by their ids.
+        @test !outgrows((Val{(0x01, 0x02)}, two_levels, Int), (Val{(0x01, 0x03)}, one_level, Int))
+        # An `Int` counts once per 32.
+        @test !outgrows((Val{31}, Int, Int), (Val{1}, Int, Int))
+        @test outgrows((Val{64}, Int, Int), (Val{1}, Int, Int))
+        @test outgrows((Val{typemin(Int)}, Int, Int), (Val{1}, Int, Int))
+    end
+end
+
 end # module CompilerAuditTests
