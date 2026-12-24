@@ -8,13 +8,14 @@ covers, with Julia's results and errors.
 
 ## Products
 
-`M * v` and `transpose(M) * v` with a dense matrix and vector of the same
-`Float64` or `Float32` element type call Eigen. Both read column-major input
-storage directly and return fresh output storage. Native Julia keeps its
-BLAS product; reductions can round differently. Other element types and
-`M * N`, `transpose(M) * N`, `M * transpose(N)` and
-`Matrix(transpose(M))` emit runtime loops. `adjoint` and postfix `M'` are the
-same for real matrices. Matrices need the portable runtime
+Products of dense arrays of the same `Float64` or `Float32` element type call
+Eigen: `M * v`, `transpose(M) * v`, `transpose(v) * M`, `M * N`,
+`transpose(M) * N`, `M * transpose(N)`, and `LowerTriangular(M) * v`,
+`UpperTriangular(M) * v` and their transposes. They read column-major
+storage directly and return fresh storage. Native Julia keeps its BLAS
+product; reductions can round differently. Other element types, a triangle
+times a matrix and `Matrix(transpose(M))` emit runtime loops. `adjoint` and postfix
+`M'` are the same for real matrices. Matrices need the portable runtime
 (`runtime = :portable`). A triangular operand's
 zero half is skipped, as in Julia's triangular products, so an infinite or
 NaN entry of the other operand that only meets those zeros adds no NaN.
@@ -56,22 +57,21 @@ does writing its entries. Copy it there, with `permutedims(x)` or
 runtime a local cannot name the transpose of an array the source may still
 write, because that runtime's arrays do not share storage.
 
-Matrix-vector products have three build choices. The source defaults to
-Eigen and needs `<Eigen/Core>` on the include path. Defining
-`RK_CPP_MATVEC_BLAS` selects native CBLAS `sgemv`/`dgemv`; compile with the
-CBLAS headers and link an LP64 BLAS library with `-lblas`. Define the macro
-when compiling the primal to LLVM; for a gradient entry, run the usual Enzyme
-step before linking the resulting object. The application
-controls the library's thread count. Eigen and the loop choice require no
-BLAS link. Defining `RK_CPP_MATVEC_LOOP` selects runtime loops without Eigen
-headers, including for the transposed product. Do not define both options.
+These products have three build choices. The default is
+Eigen, with `<Eigen/Core>` on the include path. Defining
+`RK_CPP_MATVEC_BLAS` selects native CBLAS (`gemv`, `gemm`, `trmv`); compile
+with the CBLAS headers and link an LP64 BLAS library with `-lblas`. Define the
+macro when compiling the primal to LLVM; for a gradient entry, run the usual
+Enzyme step before linking the resulting object. The application
+controls the library's thread count. Defining `RK_CPP_MATVEC_LOOP` selects
+runtime loops without Eigen headers or BLAS. Do not define both options.
 
 The [maintained exporter](cpp-bindings.md) selects the loop path for plain C
 and Eigen for WebAssembly. `--matvec loop`, `--matvec eigen` or
 `--matvec blas` makes the choice explicit; BLAS requires a native target.
-This keeps matrix-vector C export available while Eigen's C-export
-limitations below remain. These options affect dense matrix-vector products,
-including those in derivative branches; factorizations still require Eigen.
+This keeps C export of products available while Eigen's C-export
+limitations below remain. The options also cover products in derivative
+branches; factorizations still require Eigen.
 
 ## Factorizations and solves through Eigen
 
