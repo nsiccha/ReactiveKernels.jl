@@ -54,6 +54,8 @@
 # sensitivities (`_rk_ode_forward`). `RK_ODE_KERNEL`
 # (environment `RK_JAX_ODE_KERNEL`) is "auto"; "off" keeps diffrax everywhere,
 # "interpret" runs the CUDA path anywhere with Pallas' interpreter (tests).
+Base.include_dependency(joinpath(@__DIR__, "jax_lane_triton.py"))
+const _JAX_LANE_TRITON = read(joinpath(@__DIR__, "jax_lane_triton.py"), String)
 const _JAX_ODE_SOLVE = """
 import diffrax
 import equinox as eqx
@@ -176,6 +178,7 @@ class _RKOutputBudget(diffrax.AbstractAdaptiveStepSizeController):
 import functools as _functools
 import os as _os
 import warnings as _warnings
+from importlib.util import find_spec as _find_spec
 
 try:
     from jax.experimental import pallas as _pl
@@ -183,7 +186,7 @@ except Exception:  # an old JAX: diffrax everywhere
     _pl = None
 try:
     from jax.experimental.pallas import triton as _plt
-except Exception:  # JAX 0.12.2 removed it: diffrax on a GPU. Pallas' interpreter does without.
+except Exception:  # JAX 0.12.2 removed it: a GPU uses jax-triton. Pallas' interpreter does without.
     _plt = None
 try:
     # Pallas' interpreter loads this when it first runs, which registers a JAX option: JAX would
@@ -240,6 +243,8 @@ dynamic_update_slice iota reduce_sum reduce_max reduce_min reduce_prod reduce_an
 class _RKSoAUnsupported(Exception):
     pass
 
+
+$(_JAX_LANE_TRITON)
 
 class _RKLane:
     __slots__ = ("v",)
@@ -868,11 +873,14 @@ def _rk_lane_call(spec, rows, xd, xf, xi):
     if K:
         out_shape.append(jax.ShapeDtypeStruct((nj, Lp), spec.dtype))
         out_specs.append(spec_block(nj))
-    outs = _pl.pallas_call(
-        _rk_lane_kernel(spec, rows), grid=(Lp // BL,),
-        in_specs=[spec_block(xd2.shape[0]), spec_block(4), spec_block(xi2.shape[0])],
-        out_specs=out_specs, out_shape=out_shape, interpret=spec.interpret,
-        compiler_params=None if spec.interpret else _plt.CompilerParams(num_warps=_RK_LANE_WARPS, num_stages=1))(xd2, xf2, xi2)
+    if spec.interpret or _plt is not None:
+        outs = _pl.pallas_call(
+            _rk_lane_kernel(spec, rows), grid=(Lp // BL,),
+            in_specs=[spec_block(xd2.shape[0]), spec_block(4), spec_block(xi2.shape[0])],
+            out_specs=out_specs, out_shape=out_shape, interpret=spec.interpret,
+            compiler_params=None if spec.interpret else _plt.CompilerParams(num_warps=_RK_LANE_WARPS, num_stages=1))(xd2, xf2, xi2)
+    else:
+        outs = _rk_triton_call(_rk_lane_kernel(spec, rows), (xd2, xf2, xi2), out_shape, BL, _RK_LANE_WARPS)
     ys = outs[0][:W * S, :L].T.reshape(lead + (W, S))
     code = outs[1][0, :L].reshape(lead)
     if _RK_LANE_DEBUG is not None:
@@ -1127,9 +1135,10 @@ def _rk_ode_mode():
         return "interpret"
     if jax.default_backend() != "gpu":
         return "cpu"
-    if _plt is None:
-        _warnings.warn("ReactiveKernels: this JAX has no Pallas Triton backend (JAX 0.12.2 removed it), which the "
-                       "per-lane GPU solve of rk_ode_rk45_tol needs; these solves use diffrax instead, more slowly")
+    if _plt is None and _find_spec("jax_triton") is None:
+        _warnings.warn("ReactiveKernels: this JAX has no Pallas Triton backend (JAX 0.12.2 removed it), so the per-lane "
+                       "GPU solve of rk_ode_rk45_tol needs the package jax-triton; without it these solves use "
+                       "diffrax, more slowly")
         return "diffrax"
     return "cuda"
 
