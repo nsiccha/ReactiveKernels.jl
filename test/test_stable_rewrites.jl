@@ -482,11 +482,14 @@ end
     lp::Float64 = -log_sigma - (y / sigma)^2 / 2
 end
 
-# The statements of `k`'s program before its loop, and the loop's body.
+# The statements of `k`'s program before its loops, and the statement with the
+# loops: a direct one for an array and one for any other argument.
+_holds_loop(x) = x isa Expr && (x.head === :for || any(_holds_loop, x.args))
 function _around_loop(k)
     body = code_expr(k).args[2].args
-    at = findfirst(s -> s isa Expr && s.head === :for, body)
-    body[1:(at - 1)], body[at].args[2]
+    at = findfirst(_holds_loop, body)
+    @test !any(_holds_loop, body[(at + 1):end])
+    body[1:(at - 1)], body[at]
 end
 
 @testset "plate(spec; batched): the stable forms, hoisted values still hoisted" begin
