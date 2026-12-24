@@ -914,6 +914,18 @@ const DEVICE_RULES = (device_only, sum)
 device_both(p) = 1.0
 device_both(p::Tuple{Vector{T},Vector{T}}) where {T} = 2.0
 @traceable device_pairs(x) = (y = [v for v in x]; device_both((y, y)))
+const DevicePair = Tuple{Vector,Vector}
+@traceable device_tests_pair(x) = (y = [v for v in x]; typeof((y, y)) <: DevicePair ? 1.0 : 2.0)
+@traceable function device_list(rows::V) where {V<:AbstractVector}
+    out = Vector{eltype(V)}(undef, length(rows))
+    for k in eachindex(rows)
+        r = 2 .* rows[k]
+        out[k] = r
+        r[1] = 0.0
+    end
+    out[1][1]
+end
+@traceable device_lists(x) = device_list([[v, v] for v in x])
 @traceable device_copies(x) = (y = Float64[]; copy!(y, x); sum(y))
 # Functions that call themselves or each other, also with methods for other arguments: a
 # test in the first is the test of all that calls it.
@@ -960,6 +972,8 @@ end
     named_type::Float64 = device_named_type(x)
     copies::Float64 = device_copies(x)
     types_of::Float64 = device_types_of(x)
+    tests_pair::Float64 = device_tests_pair(x)
+    lists::Float64 = device_lists(x)
     places::Float64 = device_places(x)
     table::Float64 = device_table(x)
     rule::Float64 = device_rule(x)
@@ -1053,6 +1067,22 @@ end
     y[1] = total
     typeof(total) == Float64 ? sum(y) : 0.0
 end
+const DEVICE_ROWS = Vector{Vector{Float64}}(undef, 4)
+@traceable device_unset(x) = (y = [v for v in x]; isassigned(DEVICE_ROWS, 1) ? 0.0 : sum(y))
+@traceable device_sized(x, ::Val{N}) where {N} = (y = zeros(N); y[1] = 2.0; N == 1 ? x[1] : sum(y))
+@traceable function device_summed(::Type{T}, x) where {T}
+    s::T = zero(T)
+    for v in [2v for v in x]
+        s += v
+    end
+    T <: Union{Float32,Float64} ? s : zero(T)
+end
+# A function with a method for a `Vector` that a kernel gives another one: called with
+# numbers it is as good as any.
+device_act(v::Float64) = 2v
+device_act(v::Vector{Float64}) = device_act.(v)
+@traceable device_spreads(g, x::Vector{Float64}) = sum([g(v) for v in x])
+@traceable device_spreads_all(g, x::Vector{Float64}) = sum(g([v for v in x]))
 @traceable function device_local_pair(x)
     local (y::Vector{Float64}, s) = (x .* 2, 3.0)
     sum(y) + s
@@ -1106,6 +1136,10 @@ end
     spread::Float64 = device_spread(x, x)
     written::Float64 = device_written(x)
     of_entries::Float64 = device_of_entries(x, 0.5)
+    unset::Float64 = device_unset(x)
+    sized::Float64 = device_sized(x, Val(3)) + device_sized(x, Val(1))
+    summed::Float64 = device_summed(Float64, x)
+    acts::Float64 = device_spreads(device_act, x)
     chooses::Float64 = device_chooses(x, 1)
     integrates::Float64 = device_integrates(x)
     later::Float64 = device_later(x)
@@ -1137,6 +1171,9 @@ end
 @traceable device_first_made(x) = device_first([v for v in x])
 @kernel calls_first(x::Vector{Float64}) = begin
     out::Float64 = device_first_made(x)
+end
+@kernel calls_act(x::Vector{Float64}) = begin
+    out::Float64 = device_spreads_all(device_act, x)
 end
 @kernel calls_each(x::Vector{Float64}) = begin
     out::Float64 = device_each(x)
@@ -1181,6 +1218,7 @@ end
     @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_chosen, (:out,), (x,)))(x)
     # A method that always throws does so, also beside one that does not.
     @test_throws ReactiveKernels.Procedures.ProcedureError prepare_nonallocating(plated_method(calls_first, (:out,), (x,)))(x)
+    @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_act, (:out,), (x,)))(x)
     @test_throws "calls of itself" prepare_nonallocating(plated_method(calls_each, (:out,), (x,)))(x)
     # The code is that of the method that Julia has when the method is prepared.
     now() = Base.invokelatest() do

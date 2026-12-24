@@ -176,13 +176,20 @@ function _read_source(body, mod, names, given, signature)
     _read_source!(found, body, union!(Set{Symbol}(names), given, _locals(body, true)), true)
     (; julias = found.julias[], found.uses)
 end
-# In `AbstractVector{T}`, `T` is the type of an entry. One of numbers holds no array.
+# In `AbstractVector{T}`, `T` is the type of an entry, and in `Val{N}` and `Type{T}` it
+# says nothing about an array. One of numbers is none either.
 _type_variables!(found, T) = T isa TypeVar ? (T.ub <: Number ? found : push!(found, T)) :
     Base.isvarargtype(T) ? _type_variables!(found, Base.unwrapva(T)) :
-    (D = Base.unwrap_unionall(T)) isa DataType && !(D <: AbstractArray) ? foldl(_type_variables!, D.parameters; init = found) : found
-_holds_no_array(@nospecialize(T)) = T isa Type && typeintersect(T, AbstractArray) === Union{}
+    (D = Base.unwrap_unionall(T)) isa DataType && D <: Union{Tuple,NamedTuple,Pair,Ref} ? foldl(_type_variables!, D.parameters; init = found) : found
+# Whether this names a type that has no array in it, so that a test against it is none of
+# arrays.
+_names_no_array(T, mod) = Meta.isexpr(T, :curly) ? _last_name(T.args[1]) === :Union && all(a -> _names_no_array(a, mod), T.args[2:end]) :
+    (value = _value_named(T, mod); value isa Type && value <: Union{Number,AbstractString,AbstractChar,Symbol,Nothing,Missing})
+# The functions in a constant that can hold some.
 _functions_held(x) = ()
-_functions_held(x::Union{Tuple,NamedTuple,AbstractVector,AbstractDict}) = Iterators.filter(v -> v isa Function, values(x))
+_functions_held(x::Union{Tuple,NamedTuple}) = filter(v -> v isa Function, collect(Any, values(x)))
+_functions_held(x::Array) = typeintersect(eltype(x), Function) === Union{} ? () : Any[x[k] for k in eachindex(x) if isassigned(x, k) && x[k] isa Function]
+_functions_held(x::Dict) = typeintersect(valtype(x), Function) === Union{} ? () : Any[v for v in values(x) if v isa Function]
 const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 function _read_source!(found, ex, own, passed)
     walk(a, own = own, passed = true) = _read_source!(found, a, own, passed)
@@ -215,9 +222,10 @@ function _read_source!(found, ex, own, passed)
             holds_type = ex.head in (:(<:), :(>:)) || any(g -> g === value, (<:, >:)) ? given : value === isa ? given[2:end] : ()
             a_type(a) = a isa Symbol ? a in found.types || a in own && !(a in found.given) && a in holds_type :
                 Meta.isexpr(a, :call, 2) && _last_name(a.args[1]) === :typeof
-            any(a_type, given) && !any(a -> !variable(a) && _holds_no_array(_value_named(a, found.mod)), given) && julias()
+            any(a_type, given) && !any(a -> !variable(a) && _names_no_array(a, found.mod), given) && julias()
         end
-        any(g -> g === value, (eltype, ndims)) && filter!(a -> !(a isa Symbol && a in found.arrays), given)
+        # In `zeros(eltype(V), n)` the entries are numbers.
+        any(g -> g === value, (zeros, ones, zero, one)) && filter!(a -> !(Meta.isexpr(a, :call, 2) && _last_name(a.args[1]) === :eltype && a.args[2] isa Symbol), given)
         once = any(g -> g === value, _AT_ONCE)
         return foreach(a -> walk(a, own, !once), given)
     elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
@@ -284,13 +292,12 @@ function _traced_call(ex, around::_Surroundings)
     Meta.isexpr(ex, :call) && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
     _traced_by_name(ex.args[1], around)
 end
-# The same for one that a kernel gives a function which needs Julia's own arrays: it is
-# called without its code, so that it makes those.
-function _traced_with(ex, around::_Surroundings)
-    t = _traced_call(ex, around)
-    t === nothing || around.mod !== nothing || !any(a -> _needs_julias(_function_named(a, nothing), true, around.known), ex.args[2:end]) ? t : _without_code(t)
+# A function that a kernel gives such a call and that needs Julia's own arrays, or else
+# `nothing`.
+function _watched(a, around::_Surroundings)
+    f = around.mod === nothing ? _function_named(a, nothing) : nothing
+    _needs_julias(f, true, around.known) ? _Watched(f, _looked_at(f, around.known).julias, methods(f)) : nothing
 end
-_without_code(t::_TracedFunction{F,A}) where {F,A} = _TracedFunction{F,A,Tuple{}}(t.f, ())
 function _traced_by_name(name, around)
     f = name isa Symbol && name in around.scope ? nothing : _function_named(name, around.mod)
     f === nothing || f isa _Fill ? nothing : _traced(f, around.known)
@@ -403,6 +410,19 @@ _only_julias(signature) = any(Base.unwrap_unionall(signature).parameters[2:end])
     _has_julias(T)
 end
 
+# A function `f` that needs Julia's own arrays, whose methods have the signatures `A`, where
+# it can get arrays of the arena: it stops for those with which it would do something else,
+# with `J` for any. Numbers are right as they are.
+struct _Watched{F,A,J} <: Function
+    f::F
+end
+_Watched(f, julias, methods) = _Watched{typeof(f),Tuple{(m.sig for m in methods)...},julias}(f)
+# In place of `f(arguments...)`, of which some are such functions: a plain call, so that
+# `f` makes Julia's own arrays, unless the method that is meant takes only those.
+@inline _call_watched(arena, t::_TracedFunction, f, arguments...) =
+    _reaches_meant(t, map(_unwatched, arguments)...) ? ProceduresDevice.called(arena, f, map(_unwatched, arguments)...) : _call_traced(arena, t, f, arguments...)
+_unwatched(x) = x
+_unwatched(w::_Watched) = w.f
 # In place of `f(arguments...)`. The name may be another function's where the code runs.
 @inline _call_traced(arena, t::_TracedFunction{F}, f::F, arguments...) where {F} = t(arena, arguments...)
 @inline _call_traced(arena, t, f, arguments...) = ProceduresDevice.called(arena, f, arguments...)
@@ -445,6 +465,10 @@ _cannot_take(@nospecialize(F), arguments) = :(throw(ArgumentError($(string("the 
     reached = _signature_called(fieldtypes(A), Tuple{F,arguments...})
     (reached == S || reached !== nothing && isempty(fieldtypes(M))) && return nothing
     S === nothing ? nothing : _cannot_take(F, arguments)
+end
+@inline @generated function (w::_Watched{F,A,J})(arguments::Vararg{Any,N}) where {F,A,J,N}
+    given, meant = Tuple{F,arguments...}, Tuple{F,map(_stands_for, arguments)...}
+    given == meant || !J && _signature_called(fieldtypes(A), given) == _signature_called(fieldtypes(A), meant) ? :(w.f(arguments...)) : _cannot_take(F, arguments)
 end
 # What `where` binds, from the record of that method. (Written as a parameter of a type, a
 # signature can lose it.)
