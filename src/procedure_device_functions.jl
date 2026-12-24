@@ -292,11 +292,11 @@ function _traced_call(ex, around::_Surroundings)
     Meta.isexpr(ex, :call) && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
     _traced_by_name(ex.args[1], around)
 end
-# A function that a kernel gives such a call and that needs Julia's own arrays, or else
-# `nothing`.
-function _watched(a, around::_Surroundings)
-    f = around.mod === nothing ? _function_named(a, nothing) : nothing
-    _needs_julias(f, true, around.known) ? _Watched(f, _looked_at(f, around.known).julias, methods(f)) : nothing
+# Whether a call gives a function something that needs Julia's own arrays: a function that
+# does, or a type that names a `Vector`. In a `@traceable` function that has code none does.
+_gives_julias(args, around) = any(args) do a
+    value = a isa Symbol && a in around.scope ? nothing : _value_named(a, around.mod)
+    value isa Type ? _has_julias(value) : _needs_julias(value, true, around.known)
 end
 function _traced_by_name(name, around)
     f = name isa Symbol && name in around.scope ? nothing : _function_named(name, around.mod)
@@ -410,19 +410,6 @@ _only_julias(signature) = any(Base.unwrap_unionall(signature).parameters[2:end])
     _has_julias(T)
 end
 
-# A function `f` that needs Julia's own arrays, whose methods have the signatures `A`, where
-# it can get arrays of the arena: it stops for those with which it would do something else,
-# with `J` for any. Numbers are right as they are.
-struct _Watched{F,A,J} <: Function
-    f::F
-end
-_Watched(f, julias, methods) = _Watched{typeof(f),Tuple{(m.sig for m in methods)...},julias}(f)
-# In place of `f(arguments...)`, of which some are such functions: a plain call, so that
-# `f` makes Julia's own arrays, unless the method that is meant takes only those.
-@inline _call_watched(arena, t::_TracedFunction, f, arguments...) =
-    _reaches_meant(t, map(_unwatched, arguments)...) ? ProceduresDevice.called(arena, f, map(_unwatched, arguments)...) : _call_traced(arena, t, f, arguments...)
-_unwatched(x) = x
-_unwatched(w::_Watched) = w.f
 # In place of `f(arguments...)`. The name may be another function's where the code runs.
 @inline _call_traced(arena, t::_TracedFunction{F}, f::F, arguments...) where {F} = t(arena, arguments...)
 @inline _call_traced(arena, t, f, arguments...) = ProceduresDevice.called(arena, f, arguments...)
@@ -449,8 +436,9 @@ function _signature_called(signatures, called)
     k = findfirst(S -> all(other -> other == S || Base.morespecific(S, other), fitting), fitting)
     k === nothing ? nothing : fitting[k]
 end
-_cannot_take(@nospecialize(F), arguments) = :(throw(ArgumentError($(string("the method of `", F.instance, "` for ", join(map(_stands_for, arguments), ", "),
-    " cannot take arrays that stand in an item's storage: mark it `@traceable`, without keyword arguments, defaults, arrays that grow or calls of itself")))))
+_cannot_take(@nospecialize(F), arguments, why = ": mark it `@traceable`, without keyword arguments, defaults, arrays that grow or calls of itself") =
+    :(throw(ArgumentError($(string("the method of `", F.instance, "` for ", join(map(_stands_for, arguments), ", "),
+        " cannot take arrays that stand in an item's storage", why)))))
 # Whether a plain call with the arena's arrays reaches the method that Julia calls.
 @inline @generated _reaches_meant(::_TracedFunction{F,A}, arguments::Vararg{Any,N}) where {F,A,N} =
     _signature_called(fieldtypes(A), Tuple{F,arguments...}) == _signature_called(fieldtypes(A), Tuple{F,map(_stands_for, arguments)...})
@@ -466,10 +454,12 @@ _cannot_take(@nospecialize(F), arguments) = :(throw(ArgumentError($(string("the 
     (reached == S || reached !== nothing && isempty(fieldtypes(M))) && return nothing
     S === nothing ? nothing : _cannot_take(F, arguments)
 end
-@inline @generated function (w::_Watched{F,A,J})(arguments::Vararg{Any,N}) where {F,A,J,N}
-    given, meant = Tuple{F,arguments...}, Tuple{F,map(_stands_for, arguments)...}
-    given == meant || !J && _signature_called(fieldtypes(A), given) == _signature_called(fieldtypes(A), meant) ? :(w.f(arguments...)) : _cannot_take(F, arguments)
-end
+# In place of `f(arguments...)` with something that needs Julia's own arrays: a plain call,
+# so that `f` makes those.
+@inline @generated _call_plainly(arena, t::_TracedFunction{F,A}, f, arguments::Vararg{Any,N}) where {F,A,N} =
+    _signature_called(fieldtypes(A), Tuple{F,arguments...}) == _signature_called(fieldtypes(A), Tuple{F,map(_stands_for, arguments)...}) ?
+    :(ProceduresDevice.called(arena, f, arguments...)) :
+    _cannot_take(F, arguments, " with a function or a type that is for a `Vector`: declare its arrays as `AbstractVector`")
 # What `where` binds, from the record of that method. (Written as a parameter of a type, a
 # signature can lose it.)
 @inline @generated _type_arguments(f::F, ::_TracedMethod, arguments::Vararg{Any,N}) where {F,N} =

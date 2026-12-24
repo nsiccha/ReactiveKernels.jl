@@ -978,6 +978,8 @@ end
     table::Float64 = device_table(x)
     rule::Float64 = device_rule(x)
     on_made::Float64 = device_on_made(device_only, x)
+    acts::Float64 = device_spreads_all(device_act, x)
+    of_kind::Float64 = device_of_kind(DeviceRow, x)
     folds::Float64 = device_folds(x)
     pairs::Float64 = device_pairs(x)
     extends::Float64 = device_extends(x)
@@ -1077,12 +1079,14 @@ const DEVICE_ROWS = Vector{Vector{Float64}}(undef, 4)
     end
     T <: Union{Float32,Float64} ? s : zero(T)
 end
-# A function with a method for a `Vector` that a kernel gives another one: called with
-# numbers it is as good as any.
+# A function with a method for a `Vector` that a kernel gives another one, which may give it
+# an array: that one is Julia's then.
 device_act(v::Float64) = 2v
 device_act(v::Vector{Float64}) = device_act.(v)
 @traceable device_spreads(g, x::Vector{Float64}) = sum([g(v) for v in x])
-@traceable device_spreads_all(g, x::Vector{Float64}) = sum(g([v for v in x]))
+@traceable device_spreads_all(g, x) = sum(g([v for v in x])) + sum([g(v) for v in x])
+const DeviceRow = Vector{Float64}
+@traceable device_of_kind(::Type{V}, x) where {V} = (y = [2v for v in x]; y isa V ? 1.0 : 2.0)
 @traceable function device_local_pair(x)
     local (y::Vector{Float64}, s) = (x .* 2, 3.0)
     sum(y) + s
@@ -1139,7 +1143,6 @@ end
     unset::Float64 = device_unset(x)
     sized::Float64 = device_sized(x, Val(3)) + device_sized(x, Val(1))
     summed::Float64 = device_summed(Float64, x)
-    acts::Float64 = device_spreads(device_act, x)
     chooses::Float64 = device_chooses(x, 1)
     integrates::Float64 = device_integrates(x)
     later::Float64 = device_later(x)
@@ -1173,7 +1176,7 @@ end
     out::Float64 = device_first_made(x)
 end
 @kernel calls_act(x::Vector{Float64}) = begin
-    out::Float64 = device_spreads_all(device_act, x)
+    out::Float64 = device_spreads(device_act, x)
 end
 @kernel calls_each(x::Vector{Float64}) = begin
     out::Float64 = device_each(x)
@@ -1218,7 +1221,7 @@ end
     @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_chosen, (:out,), (x,)))(x)
     # A method that always throws does so, also beside one that does not.
     @test_throws ReactiveKernels.Procedures.ProcedureError prepare_nonallocating(plated_method(calls_first, (:out,), (x,)))(x)
-    @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_act, (:out,), (x,)))(x)
+    @test_throws "as `AbstractVector`" prepare_nonallocating(plated_method(calls_act, (:out,), (x,)))(x)
     @test_throws "calls of itself" prepare_nonallocating(plated_method(calls_each, (:out,), (x,)))(x)
     # The code is that of the method that Julia has when the method is prepared.
     now() = Base.invokelatest() do
