@@ -22,7 +22,7 @@ A call of the native ODE bridges `rk_ode_rk45_tol(f, y0, t0, ts, reltol, abstol,
 
 ## On CUDA, in Float32 and for many solves: one solve per lane
 
-On a CUDA device a `rk_ode_rk45_tol` solve runs per lane in one [Pallas](https://docs.jax.dev/en/latest/pallas/) (Triton) kernel. The module selects it per platform (`jax.lax.platform_dependent`). On CPU a Float32 solve runs the same kernel in Pallas' interpreter. So do 16 or more small Float64 solves side by side (plate cells times chains, since 0.2.307). Fewer use Diffrax. As XLA's batched while loop, a GPU solve paid, about fifteen times per step, a round of kernel launches and a device-to-host check, and the batch stepped until its slowest lane was done.
+On a CUDA device a `rk_ode_rk45_tol` solve runs per lane in one [Pallas](https://docs.jax.dev/en/latest/pallas/) (Triton) kernel. The module selects it per platform (`jax.lax.platform_dependent`). On CPU a Float32 solve runs the same kernel in Pallas' interpreter. So do 16 or more small Float64 solves side by side (plate cells times chains, since 0.2.308). Fewer use Diffrax. As XLA's batched while loop, a GPU solve paid, about fifteen times per step, a round of kernel launches and a device-to-host check, and the batch stepped until its slowest lane was done.
 
 - Every vmapped call (a plate's cells, a sampler's chains) joins one kernel call (`jax.custom_batching.custom_vmap`). Each lane integrates with its own step sizes. Lanes run 32 to a program, and only those 32 wait for each other.
 - The kernel and Diffrax use the same first step (0.01 when representable and within the interval), Dormand–Prince tableau, state and sensitivity error test, dense output, per-output budget and retry of a non-finite trial. Rounding can change accepted steps.
