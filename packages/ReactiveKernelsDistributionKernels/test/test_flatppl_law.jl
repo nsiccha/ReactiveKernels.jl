@@ -136,16 +136,19 @@ end
     y = _checked_distribution_parameter(exp(a), false)
 end
 
+emit(k, d; kw...) = RK.flatppl_source(k, d; want=:y, kw...)
+native(k, d) = RK.prepare(k; want=:y)(values(d)...)
+# Julia spells the operations of these texts the same way, except those defined
+# here. Its ifelse evaluates both values too, and its log rejects a negative number.
+function target(src, d)
+    m = Module()
+    Core.eval(m, :(bound = $((; (Symbol(c) => v for (c, v) in src.constants)...))))
+    Core.eval(m, :(const inf = Inf; const lany = any; divide(a, b) = a / b; const loggamma = $(D.SpecialFunctions.loggamma)))
+    Core.eval(m, Meta.parseall(src.text))
+    Base.invokelatest(getfield(m, :kernel), (d[i] for i in src.inputs)...)
+end
+
 @testset "A trial parameter check answers NaN where Julia rejects the point" begin
-    emit(k, d; kw...) = RK.flatppl_source(k, d; want=:y, kw...)
-    native(k, d) = RK.prepare(k; want=:y)(values(d)...)
-    # These texts use only operations that Julia spells the same way.
-    function target(src, d)
-        m = Module()
-        Core.eval(m, :(bound = $((; (Symbol(c) => v for (c, v) in src.constants)...))))
-        Core.eval(m, Meta.parseall(src.text))
-        Base.invokelatest(getfield(m, :kernel), (d[i] for i in src.inputs)...)
-    end
     src = emit(shape, (; a=0.3))
     for a in (0.3, -300.0, -700.0, 30.0)
         @test target(src, (; a)) == native(shape, (; a)) > 0
@@ -170,5 +173,74 @@ end
     src = emit(open_shape, (; a=0.3); nonnegative=(:a,))
     @test target(src, (; a=0.3)) == 0.3
     @test isnan(target(src, (; a=0.0)))
+end
+
+@kernel arm_shape(k::Int, a::Float64, b::Float64) = begin
+    y = k == 1 ? log(_checked_trial_distribution_parameter(exp(a) * (b * b), false)) : a
+end
+@kernel arm_open(k::Int, a::Float64) = begin
+    y = k == 1 ? log(_checked_trial_distribution_parameter(a, false)) : 0.0
+end
+@kernel arm_dotted(k::Int, a::Vector{Float64}) = begin
+    y = k == 1 ? sum(_checked_trial_distribution_parameter.(exp.(a), true)) : 0.0
+end
+@kernel law_per_row(code::Vector{Int}, n::Vector{Int}, eta::Vector{Float64}, b::Float64) = begin
+    y = plate(code, n, eta) do c, k, e
+        c == 1 ? D.poisson(; rate=_checked_trial_distribution_parameter(exp(e), true)).logpdf(k) :
+            D.gamma(; shape=_checked_trial_distribution_parameter(exp(b), false),
+                rate=_checked_trial_distribution_parameter(exp(e), false)).logpdf(k + 0.5)
+    end
+end
+@kernel zero_inflated(n::Vector{Int}, eta::Vector{Float64}, zi::Float64) = begin
+    y = plate(n, eta) do k, e
+        D.zero_inflated_poisson(; rate=_checked_trial_distribution_parameter(exp(e), true), zi).logpdf(k)
+    end
+end
+@kernel zero_inflated_trials(k::Vector{Int}, n::Vector{Int}, eta::Vector{Float64}, zi::Float64) = begin
+    y = plate(k, n, eta) do i, m, e
+        D.zero_inflated_binomial(; n=m, logit=e, zi).logpdf(i)
+    end
+end
+
+@testset "A trial parameter check in an arm answers only for that arm" begin
+    d = (k=1, a=0.3, b=-2.0)
+    src = emit(arm_shape, d)
+    for k in (1, 2)
+        @test target(src, (; d..., k)) == native(arm_shape, (; d..., k))
+    end
+    # A point that Julia rejects in this arm has a value in the other one.
+    for e in ((; d..., b=0.0), (; d..., a=-800.0), (; d..., a=NaN))
+        @test_throws RK.DistributionParameterFailure native(arm_shape, e)
+        @test isnan(target(src, e))
+        @test isequal(target(src, (; e..., k=2)), native(arm_shape, (; e..., k=2)))
+    end
+    @test_throws DomainError native(arm_open, (k=1, a=-0.3))
+    @test_throws "could be negative" emit(arm_open, (k=1, a=0.3))
+    src = emit(arm_open, (k=1, a=0.3); nonnegative=(:a,))
+    @test target(src, (k=1, a=0.3)) == log(0.3)
+    @test target(src, (k=2, a=0.0)) == 0.0
+    for k in (1, 2)
+        e = (; k, a=[0.3, -1.0])
+        @test target(emit(arm_dotted, e), e) == native(arm_dotted, e)
+    end
+end
+
+@testset "Each row selects its own checked law" begin
+    d = (code=[1, 2, 1], n=[0, 3, 2], eta=[0.1, 0.4, -0.3], b=0.5)
+    src = emit(law_per_row, d)
+    @test target(src, d) ≈ native(law_per_row, d)
+    @test src.text == emit(law_per_row, (code=ones(Int, 300), n=ones(Int, 300), eta=ones(300), b=0.5)).text
+    # Only the row of the second law reads b. The density guards shape > 0, so
+    # it answers -Inf for the NaN of the check. A sampler rejects both.
+    e = (; d..., b=-800.0)
+    @test_throws RK.DistributionParameterFailure native(law_per_row, e)
+    @test isfinite.(target(src, e)) == [true, false, true]
+end
+
+@testset "Zero-inflated counts" begin
+    d = (n=[0, 2, 0], eta=[0.1, 0.4, 7.0], zi=0.2)
+    @test target(emit(zero_inflated, d), d) ≈ native(zero_inflated, d)
+    d = (k=[0, 2, 4, 0], n=[3, 5, 4, 0], eta=[0.1, 0.4, -0.3, 0.2], zi=0.2)
+    @test target(emit(zero_inflated_trials, d), d) ≈ native(zero_inflated_trials, d)
 end
 end

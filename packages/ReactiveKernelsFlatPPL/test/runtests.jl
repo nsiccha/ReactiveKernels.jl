@@ -13,7 +13,16 @@ ReactiveKernelsFlatPPL.translate_input(g::Lists) = (; g.weight)
 @kernel reads_weight(g, b) = y = b * g.weight
 @kernel reads_lists(g, b) = y = b * g.lists
 
+# A translation that an arm of a condition can use.
+root_of(x) = sqrt(x)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(root_of), args) =
+    ReactiveKernelsFlatPPL.Operand("sqrt($(only(args)))", Float64)
+@kernel rooted(x::Float64) = y = x > 0 ? root_of(x) : 0.0
+
 @testset "ReactiveKernelsFlatPPL" begin
+    @test_throws "package translation of root_of" flatppl_source(rooted, (; x = 1.5))
+    @eval ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(root_of)) = true
+    @test occursin("sqrt(ifelse(", flatppl_source(rooted, (; x = 1.5)).text)
     @test flatppl_source(doubled, (; x = 1.5)) isa FlatPPLSource
     @test ReactiveKernelsFlatPPL.translate_call isa Function
     # The printer reads an input through the method above.

@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.306
+
+- `flatppl_source` translates more calls in an arm of a condition: `logaddexp`,
+  `logsumexp` of a vector and `promote` of scalars. With DistributionKernels
+  0.1.46 this includes the check of a parameter that depends on the trial point.
+  A plate can then select a checked law per row, or hold zero-inflated counts.
+  The arm that is not selected adds no value and no NaN derivative.
+- New: `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`, privately
+  `ReactiveKernels._flatppl_valid_in_arm`. A package declares with it that an
+  arm can use its `translate_call` translation of `f`. That translation receives
+  1 for every number where the arm is not selected. Without the declaration an
+  arm still refuses it.
+- `flatppl_source` translates the negative of an integer, as in `x[n + -k]`.
+
 ## 0.2.305
 
 - **Breaking:** `@kernel` refuses a statement that writes into an array it did
