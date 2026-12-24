@@ -1387,6 +1387,31 @@ end
 # `value` once assigned to a local of type `T`, which converts it (`x::T = value`).
 _cpp_assigned(ctx, @nospecialize(T), value) =
     _cpp_operand_type(value) <: T ? value : _cpp_call(ctx, T, Any[value])
+# The target of `a[i] += v`, which is read and then written. Julia evaluates each
+# index once, so one that calls a function is held in a local. Names, entries and
+# plain arithmetic of them stay as written, which the bounds proof reads.
+function _cpp_update_target!(ctx, lhs)
+    Meta.isexpr(lhs, :ref) || return lhs
+    indices = lhs.args[2:end]
+    held = map(enumerate(indices)) do (d, index)
+        _cpp_plain_index(ctx, index) && return index
+        child = _cpp_subcontext(ctx)
+        if _cpp_mentions(index, (:begin, :end))
+            array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+            child.locals[:begin] = _cpp_literal(ctx, Int64(1))
+            child.locals[:end] = _CppValue(length(indices) == 1 ? _cpp_array_length(array) :
+                _cpp_array_extent(array, d), Int64)
+        end
+        value = _cpp_expr(child, index)
+        append!(ctx.lines, child.lines)
+        value isa _CppValue ? _cpp_argument!(ctx, value, false) : value
+    end
+    Expr(:ref, _cpp_update_target!(ctx, lhs.args[1]), held...)
+end
+_cpp_plain_index(ctx, ex) = !(ex isa Expr) || ex.head in (:ref, :.) && all(x -> _cpp_plain_index(ctx, x), ex.args) ||
+    ex.head === :call && _cpp_global_operation(ctx, ex.args[1]) in (+, -, *, :, min, max, length, lastindex) &&
+    all(x -> _cpp_plain_index(ctx, x), @view ex.args[2:end])
+
 function _cpp_assign!(ctx, lhs, value)
     # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
     # type) is known while translating: later reads see the type, as they see
@@ -2084,7 +2109,8 @@ function _cpp_statement!(ctx, ex)
             return _cpp_assign!(ctx, ex.args[1], value)
         elseif ex.head in (:(+=), :(-=), :(*=), :(/=))
             op = Symbol(first(String(ex.head)))
-            return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, Expr(:call, op, ex.args...)))
+            target = _cpp_update_target!(ctx, ex.args[1])
+            return _cpp_assign!(ctx, target, _cpp_expr(ctx, Expr(:call, op, target, ex.args[2])))
         elseif ex.head === :block
             return _cpp_body!(ctx, ex)
         elseif _cpp_is_broadcast_assignment(ex)
@@ -2147,7 +2173,12 @@ function _cpp_statement!(ctx, ex)
             pair === nothing || return _cpp_enumerate!(ctx, pair, ex.args[2])
             iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
-            iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
+            iterable = _cpp_expr(ctx, iterator.args[2])
+            if iterable isa _CppZip
+                _cpp_check_grown_loop(ctx, ex, nothing)
+                return _cpp_zip_loop!(ctx, iterator.args[1], iterable, ex.args[2])
+            end
+            iterable = _cpp_value(ctx, iterable)
             _cpp_is_bottom(iterable) && return _cpp_bottom!(ctx, iterable)
             iterable = _cpp_number_entries(iterable)
             iterable.T <: Union{Tuple,NamedTuple} && return _cpp_tuple_loop!(ctx, iterator.args[1], iterable, ex.args[2])
@@ -2155,12 +2186,16 @@ function _cpp_statement!(ctx, ex)
             _cpp_check_grown_loop(ctx, ex, iterable)
             taken = _cpp_views_mark(ctx)
             name = _cpp_name!(ctx, iterator.args[1])
-            sequence = _cpp_name!(ctx, :sequence)
-            _cpp_line!(ctx, "const auto& " * sequence * " = " * iterable.code * ";")
+            sequence, copied = _cpp_name!(ctx, :sequence), _CppTakenView[]
+            _cpp_loop_array!(ctx, iterable, ex.args[2], copied; name = sequence, reference = true)
             head = length(ctx.lines)
             element = eltype(iterable.T)
             iterator_type = element <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(element) : "auto&"
-            _cpp_line!(ctx, "for (" * _cpp_range_element(iterator_type, name, iterator.args[1], ex.args[2]) *
+            # The body may write the entry it runs at, which Julia has read before.
+            # An entry that holds an array is not replaced (`_cpp_element_needs_alias`).
+            entry = iterator_type == "auto&" && !_cpp_holds_array(element) ? _cpp_name!(ctx, :entry) : nothing
+            _cpp_line!(ctx, "for (" * (entry === nothing ?
+                _cpp_range_element(iterator_type, name, iterator.args[1], ex.args[2]) : "const auto& " * entry) *
                        " : " * sequence * ") {")
             child = _cpp_loop!(ctx, ex) do
                 local child = _cpp_subcontext(ctx)
@@ -2170,6 +2205,8 @@ function _cpp_statement!(ctx, ex)
                 delete!(child.declarations, iterator.args[1])
                 delete!(child.pending, iterator.args[1])
                 _cpp_collect_declarations!(child, ex.args[2])
+                entry === nothing || _cpp_line!(child,
+                    _cpp_range_element("auto", name, iterator.args[1], ex.args[2]) * " = " * entry * ";")
                 local iteration = _CppValue(name, eltype(iterable.T))
                 if haskey(child.declarations, iterator.args[1]) &&
                         !(iteration.T <: child.declarations[iterator.args[1]])
@@ -2182,6 +2219,7 @@ function _cpp_statement!(ctx, ex)
                 child
             end
             _cpp_check_iterated(ctx, iterable, taken)
+            _cpp_check_loop_copies(ctx, copied)
             proofs = _cpp_bounds_lines(child, ctx)
             splice!(ctx.lines, (head + 1):head, proofs)
             head += length(proofs)
@@ -3145,6 +3183,7 @@ function _cpp_call(ctx, f, args)
         used = _cpp_optional_index_call(ctx, f, args)
         used === nothing || return used
     end
+    _cpp_folds(f, args) && return foldl((a, b) -> _cpp_call(ctx, f, Any[a, b]), args)
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
     # `isequal(x)` is `Base.Fix2(isequal, x)`, as `==(x)` is (`_cpp_one_operand`).
@@ -3167,6 +3206,8 @@ function _cpp_call(ctx, f, args)
         # Cast back so a store, binding or deduced template sees Julia's type.
         # Both operands are still evaluated, as Julia's `&` and `|` do.
         f in (&, |, xor) && T === Bool && (code = "static_cast<bool>" * code)
+        T <: AbstractFloat && f in (+, *) && any(v -> v.T === Bool, values) &&
+            return _cpp_bool_arithmetic(f, T, values)
         if f in (+, -, *) && T <: Integer
             operation = f === (+) ? "add" : f === (-) ? "subtract" : "multiply"
             if length(values) == 1
@@ -4521,6 +4562,24 @@ function _cpp_power_runtime(portable)
     """
 end
 
+# Whether `a + b + c` or `a * b * c` is written as its steps. Julia folds it from
+# the left, each step in the type of its two operands, which wraps small integers
+# and keeps a Bool; C++ promotes operands narrower than `int` before each step.
+# Operands of one type, or floats alone, mean the same in both.
+_cpp_folds(f, args) = f in (+, *) && length(args) > 2 &&
+    all(a -> a isa _CppValue && a.T isa Type && a.T !== Union{} && a.T <: Number, args) &&
+    !allequal(a.T for a in args) && !all(a -> a.T <: AbstractFloat, args)
+# A Bool and a float: Julia's `true * x` is `x` and `false * x` a zero of `x`'s
+# sign, also for an infinite or NaN `x`; `false + x` is `x`, so `-0.0` stays.
+function _cpp_bool_arithmetic(f, T, values)
+    flag, x = first(values).T === Bool ? values : reverse(values)
+    _CppValue("rk_cpp::bool_$(f === (+) ? "add" : "multiply")<$(_cpp_type(T))>($(flag.code), $(x.code))", T)
+end
+_cpp_bool_runtime() = raw"""
+template<class T> RK_CPP_ALWAYS_INLINE T bool_multiply(bool b, T x) { return b ? x : std::copysign(T(0), x); }
+template<class T> RK_CPP_ALWAYS_INLINE T bool_add(bool b, T x) { return b ? T(1) + x : x; }
+"""
+
 _cpp_runtime() = _cpp_inline_hint() * raw"""
 #ifndef REACTIVEKERNELS_CPP_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_RUNTIME_HPP
@@ -4600,7 +4659,7 @@ template<class T, class U> T convert_integer(U x) {
   }
   return static_cast<T>(x);
 }
-""" * _cpp_power_runtime(false) * raw"""
+""" * _cpp_bool_runtime() * _cpp_power_runtime(false) * raw"""
 template<class T> T min(std::initializer_list<T> args) {
   auto it = args.begin(); T value = *it++;
   for (; it != args.end(); ++it) {

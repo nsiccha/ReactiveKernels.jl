@@ -725,7 +725,7 @@ function _readonly_reader(memo::_ReadOnlyMemo, reader::Recipe, input_types, slic
     length(reader.outputs) == 1 || return refuse("its reader has several outputs")
     _all_of(T -> T isa Type, input_types) || return refuse("its reader's input types are unknown")
     op = reader.op
-    positions = [k for (k, v) in enumerate(reader.inputs) if canon_id(cell_graph, v.id) == slice]
+    positions = findall(==(slice), _operand_ids(cell_graph, reader.inputs))
     seen = Set{Any}()
     f = if op isa _KernelSourceOp
         getfield(op, :f) isa _KernelBranch && return refuse("its reader is a branch")

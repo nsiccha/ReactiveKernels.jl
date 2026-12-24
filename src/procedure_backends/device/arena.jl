@@ -60,6 +60,8 @@ const SingleArena = Arena{<:Tuple,<:Any,<:Union{OneSlot,InTurn}}
 
 # -5 to -7 belong to `mapped.jl`.
 const OUT_OF_STORAGE, OUT_OF_RANGE, WRONG_SHAPE, EMPTY, UNORDERED = -1, -2, -3, -4, -8
+# An item that a thrown error ended, on a device and in a shader. No status has it.
+const THREW = -9
 
 """
     status(arena::Arena) -> Int
@@ -111,6 +113,8 @@ end
 @inline _place(::Type{T}, buffers::Tuple{Any,Vararg{Any}}, j::Int = 1) where {T} = _place(T, Base.tail(buffers), j + 1)
 @inline _buffer(::Type{T}, buffers::Tuple{AbstractVector{T},Vararg{Any}}) where {T} = first(buffers)
 @inline _buffer(::Type{T}, buffers::Tuple{Any,Vararg{Any}}) where {T} = _buffer(T, Base.tail(buffers))
+# How many entries an array of a size has. `wgsl/storage.jl` has its own two for 32 bits.
+@inline _entries(dims::Tuple{Vararg{Int}}) = prod(dims; init = 1)
 # Whether a slot has room for `n` entries. Multiplied out: a division can throw.
 @inline _holds(a::Arena, ::Type{T}, n::Int) where {T} = _times(n, a.slots) <= length(_buffer(T, a.buffers))
 @inline used(a::Arena, ::Type{T}) where {T} = _count(a, 1 + _place(T, a.buffers))
@@ -140,7 +144,7 @@ enough storage it is an array without entries, and the slot's
 """
 @inline function allocate(arena::Arena, ::Type{T}, dims::NTuple{N,Int}) where {T,N}
     _in_fields(T) && return _allocate_fields(arena, T, dims)
-    before, n = used(arena, T), prod(dims; init = 1)
+    before, n = used(arena, T), _entries(dims)
     if !_holds(arena, T, before + n)
         fail!(arena, OUT_OF_STORAGE)
         return ArenaArray{T}(arena, 0, map(_ -> 0, dims))
@@ -226,7 +230,7 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}
 Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{SharedArray{T},Int}, a, i)
 @inline _read(a::SharedArray, i::Int) = _get(a.array, i)
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
-@inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 include("unstored.jl")
 include("lists.jl")
 """
@@ -247,6 +251,8 @@ const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UI
 Base.@propagate_inbounds Base.getindex(a::DeviceArray, i::OtherInteger) = a[i % Int]
 Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) = a[i % Int] = value
 
+# What `similar` gives: one of Julia's own for entries that the arena has no buffer for.
+@inline _like(arena::Arena, ::Type{T}, dims) where {T} = _holds(arena, T) ? allocate(arena, T, dims) : Array{T}(undef, dims)
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
 const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
@@ -256,7 +262,7 @@ const Wrapped = Union{_Viewed, _Flipped}
 @inline _arena(x::Wrapped) = _arena(parent(x))
 include("within.jl")
 
-@inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 @inline function Base.fill!(a::StoredArray, value)
     for i in 1:length(a)
         _write!(a, value, i)
@@ -275,8 +281,14 @@ end
     a
 end
 @inline function _store_each!(a::SingleArray, source)
-    @simd ivdep for i in 1:length(a)
-        _write!(a, _read(source, i), i)
+    if _uses_storage(source)
+        @simd for i in 1:length(a)
+            _write!(a, _read(source, i), i)
+        end
+    else
+        @simd ivdep for i in 1:length(a)
+            _write!(a, _read(source, i), i)
+        end
     end
     a
 end
@@ -376,8 +388,10 @@ function _arrays(@nospecialize(T), code, @nospecialize(also) = Union{})
         " holds an array that the device form moves; hold it in a tuple or another immutable value"))
     Any[]
 end
-# The types of what a value of type `T` holds: of an array on Julia's heap, its entries.
-_held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory ? (eltype(T),) : fieldtypes(T)
+# Whether `T` is an array on Julia's heap. From Julia 1.11 on one holds a `Memory`.
+_on_heap(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory
+# The types of what a value of type `T` holds: of an array on the heap, its entries.
+_held_types(@nospecialize(T)) = _on_heap(T) ? (eltype(T),) : fieldtypes(T)
 
 @inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
 @inline _evaluate!(out::StoredArray, bc) = _evaluate_each!(out, bc)
@@ -387,7 +401,21 @@ _held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) &&
 # no wrapper that the expression reads (`_reads_through`).
 @inline function _evaluate!(out::SingleArray, bc)
     _all_fit(bc, out.dims) || return _evaluate_each!(out, bc)
+    _uses_storage(bc) && return _evaluate_in_order!(out, bc)
     @simd ivdep for i in 1:length(out)
+        _write!(out, _entry(bc, Direct(i)), i)
+    end
+    out
+end
+# A function that holds an arena can use its storage, which all passes then share: they
+# depend on each other.
+_functions(@nospecialize(T)) = T <: Broadcast.Broadcasted || T <: Applied ?
+    reduce(vcat, map(_functions, fieldtypes(fieldtype(T, :args))); init = Any[fieldtype(T, :f)]) :
+    T <: Unstored ? _functions(fieldtype(T, :source)) :
+    T <: Union{Part,Picked,Product,Held} ? reduce(vcat, map(_functions, fieldtypes(T)); init = Any[]) : Any[]
+@generated _uses_storage(source) = any(_has_arena, _functions(source))
+@inline function _evaluate_in_order!(out, bc)
+    @simd for i in 1:length(out)
         _write!(out, _entry(bc, Direct(i)), i)
     end
     out
@@ -406,7 +434,16 @@ end
     # The type an entry has, from the function that computes it. Base's own
     # rule stops being inferred for nested expressions over these arrays.
     T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    _holds(arena, T) || return _on_heap(T, status(arena) == 0 ? dims : map(_ -> 0, dims), bc)
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
+end
+# Entries that the arena has no room for go into an array of Julia's.
+@noinline function _on_heap(::Type{T}, dims, bc) where {T}
+    out = Array{T}(undef, dims)
+    for (i, index) in enumerate(CartesianIndices(dims))
+        out[i] = _entry(bc, Tuple(index))
+    end
+    out
 end
 @inline function Base.copyto!(out::StoredArray, bc::ArenaBroadcast)
     dims = _joint(out.arena, out.dims, _shape(out.arena, bc))
@@ -480,8 +517,9 @@ end
 @inline Base.:\(x::Number, a::DeviceArray) = x .\ a
 const _Adding = Union{typeof(+),typeof(Base.add_sum)}
 const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
-# In the order of the entries. Without `init`, an operation starts at its neutral
-# element, and one that has none at the first entry.
+# In the order of the entries. Without `init`, a sum or product starts at its
+# neutral element, and any other operation at the first entry. Some have a result
+# for no entries (`_of_none`).
 @inline Base.mapreduce(f, op, a::DeviceArray; init = nothing) = _reduce(f, op, a, init)
 # A view, a reshaped array or `x'` as well. Base's own method takes many entries by a
 # function that calls itself, and throws a text where there are none: no graphics card and
@@ -490,7 +528,7 @@ const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
 @inline Base.mapreduce(f, op, a::Wrapped; dims = :, init = nothing) = _reduce_wrapped(f, op, a, dims, init isa Base._InitialValue ? nothing : init)
 @inline _reduce_wrapped(f, op, a, dims, init) = _arena(a) isa SingleArena ? _reduce_in_base(f, op, a, dims, init) : _reduce_in_slot(f, op, a, dims, init)
 @inline _reduce_wrapped(f, op::Union{_Adding,_Multiplying}, a, ::Colon, init) =
-    init === nothing && !_has_neutral(Base.promote_op(f, eltype(a))) ? _reduce_in_base(f, op, a, :, init) : _reduce(f, op, _in_memory(f, op, a), init)
+    init === nothing && !_has_neutral(Core.Compiler.return_type(f, Tuple{eltype(a)})) ? _reduce_in_base(f, op, a, :, init) : _reduce(f, op, _in_memory(f, op, a), init)
 # Whether a type alone tells a zero and a one. That of an array does not tell its size.
 @inline _has_neutral(::Type{R}) where {R} = isconcretetype(R) && !(R <: Union{Array,DeviceArray,Wrapped})
 @inline _reduce_in_slot(f, op, a, ::Colon, init) = _reduce(f, op, _in_memory(f, op, a), init)
@@ -514,17 +552,18 @@ end
 @inline _in_memory(f, ::Union{_Adding,typeof(max),typeof(min)}, a::_Flipped{<:Real}) = parent(a)
 @inline _in_memory(::typeof(identity), ::_Multiplying, a::_Flipped{<:Real}) = parent(a)
 @inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
+@inline _reduce(f, op::Union{_Adding,_Multiplying}, a::Union{DeviceArray,Wrapped}, ::Nothing) =
+    _fold(f, op, a, _of_none(f, op, eltype(a)), 1)
 @inline function _reduce(f, op, a::Union{DeviceArray,Wrapped}, ::Nothing)
-    start = _start(op, Base.promote_op(f, eltype(a)))
-    start === nothing || return _fold(f, op, a, start, 1)
-    length(a) == 0 && _needs_entry(f, op) && fail!(_arena(a), EMPTY)
+    if length(a) == 0
+        none = _of_none(f, op, eltype(a))
+        none === nothing || return none
+        fail!(_arena(a), EMPTY)
+    end
     _fold(f, op, a, f(_first(a)), 2)
 end
 @inline _first(a::DeviceArray) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[1]
 @inline _first(a::Wrapped) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[first(eachindex(a))]
-# As in Julia, the largest absolute value of no entries is zero.
-@inline _needs_entry(f, op) = true
-@inline _needs_entry(::Union{typeof(abs),typeof(abs2)}, ::typeof(max)) = false
 # The sum of one item's entries in any order, as `sum` of an `Array` takes it.
 @inline function _fold(f, op::Union{typeof(+),typeof(Base.add_sum)}, a::SingleArray, total, from)
     @simd for i in from:length(a)
@@ -555,11 +594,13 @@ end
 end
 @inline _neutral(op::_Adding, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
 @inline _neutral(op::_Multiplying, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
-# Where a reduction of values of type `R` starts, `nothing` for the first entry.
-@inline _start(op, ::Type) = nothing
-@inline _start(op::Union{_Adding,_Multiplying}, ::Type{R}) where {R} = _neutral(op, R)
-@inline _start(::typeof(|), ::Type{Bool}) = false
-@inline _start(::typeof(&), ::Type{Bool}) = true
+# What `mapreduce(f, op, T[])` is, or `nothing`. `Base.promote_op` would ask for the type in
+# a method of its own, and Julia takes such a question within another one for a recursion.
+@inline _of_none(f, op, ::Type) = nothing
+@inline _of_none(f, op::Union{_Adding,_Multiplying}, ::Type{T}) where {T} = _neutral(op, Core.Compiler.return_type(f, Tuple{T}))
+@inline _of_none(f::Union{typeof(abs),typeof(abs2)}, ::typeof(max), ::Type{T}) where {T} = f(zero(T))
+@inline _of_none(::typeof(identity), ::typeof(&), ::Type{Bool}) = true
+@inline _of_none(::typeof(identity), ::typeof(|), ::Type{Bool}) = false
 include("along.jl")
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
 @inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)
@@ -816,3 +857,18 @@ end
 @inline _keeping(a::Arena) = a
 @inline _keeping(a::Arena{<:Tuple,OwnCounters{W,P,false}}) where {W,P} =
     Arena(a.buffers, OwnCounters{W,P,true}(a.counters.at, a.counters.n), a.slot, a.slots, a.shadows)
+
+# Whether a value of type `T` can be given an array of the arena to hold: a `Ref`, an array
+# of arrays on Julia's heap, or a value with one of them in it.
+function _takes_arrays(@nospecialize(T), above = ())
+    T <: Union{DeviceArray,ArrayList,Arena,Number,AbstractString,Symbol,Type,Nothing} && return false
+    isconcretetype(T) && !(T in above) || return true
+    isstructtype(T) || return false
+    parts, above = _held_types(T), (above..., T)
+    any(F -> _takes_arrays(F, above), parts) || (ismutabletype(T) || T <: Array) && any(F -> !isempty(_arrays(F, :x)), parts)
+end
+@generated _can_keep(::T) where {T<:Tuple} = _takes_arrays(T)
+# What a call has taken since `marks` goes back, except for the arrays in its value. Nothing
+# does if the call can have put an array into one of its arguments.
+@inline returned(arena::Arena, marks::Tuple, arguments::Tuple, value) =
+    _can_keep(arguments) ? value : only(last(after_cell(arena, marks, Val(true), (), (), (value,), (value,))))

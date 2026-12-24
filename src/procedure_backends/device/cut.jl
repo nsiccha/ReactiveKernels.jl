@@ -39,7 +39,7 @@ function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pai
     # What no entry reads is not kept.
     run, forgotten = forgetting(c)
     r = run.procedure
-    f, called = compiled(device_function(r)), device_callees(r; externals)
+    f, called = compiled(device_function(r)), OrOnJulias(device_callees(r; externals), r, externals)
     values = Procedures.first_values(c, inputs)
     for (n, size) in sizes
         n in c.inputs || n === c.phase || (values[n] = _zeros(Procedures.type_of(q, n), size))

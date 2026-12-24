@@ -236,7 +236,7 @@ end
     copysign(ifelse(small, root * T(0x1p-22), root), x)
 end
 @in_pairs function Base.:^(x::T, y::T) where {T<:_Real32}
-    y == 0 && return one(T)
+    (y == 0) | (x == 1) && return one(T)
     (x != x) | (y != y) && return x + y
     x == 0 && return y > 0 ? zero(T) : T(Inf)
     x > 0 && return exp(y * log(x))

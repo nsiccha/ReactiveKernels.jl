@@ -188,6 +188,34 @@ end
     @test all(b -> all(iszero, b), m.shadows)
 end
 
+# A place for one of Julia's own arrays, in the code of the density or in a function of it.
+struct HeldVector
+    values::V
+end
+held_total(r) = sum(HeldVector(r).values)
+@kernel hidden_place(q::V) = begin
+    lp = held_total(q .* q)
+end
+@kernel shown_place(q::V) = begin
+    lp::Float64 = let r = q .* q, l = V[r]
+        r[1] = 3.0 * r[1]
+        sum(l[1])
+    end
+end
+@testset "a density that needs Julia's own arrays" begin
+    p = Procedure(:slope; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), SLOPE, :q)])
+    q = [0.3, 0.1, 0.2]
+    for (density, slope) in ((hidden_place, 2q), (shown_place, [6, 2, 2] .* q))
+        m = prepare_nonallocating(p; externals = (; slope = DeviceGradient(density)))
+        for _ in 1:2
+            @test m(q).value ≈ prepare(density; want = :lp)(q) && m(q).g ≈ slope
+        end
+    end
+    # A function of arrays as the density.
+    m = prepare_nonallocating(p; externals = (; slope = DeviceGradient(q -> held_total(2 .* q))))
+    @test m(q).value ≈ 2sum(q) && m(q).g ≈ [2.0, 2.0, 2.0]
+end
+
 # Arguments after the first are constants: here a vector that the method changes
 # between two gradients, and a record, one of each per slot.
 const Settings = @NamedTuple{scale::V, shift::Tuple{Float64,V}, table::Matrix{Float64}}
@@ -285,6 +313,33 @@ end
         native = prepare(list_density; want)
         @test m(q, r).value ≈ native(q, r)
         @test m(q, r).g ≈ difference(z -> native(z, r)) rtol = 1e-6
+    end
+end
+
+# Arrays that a function makes which the density calls, also written there and in a plate.
+@traceable made_squares(q, n) = sum([q[k]^2 for k in 1:n])
+@traceable function made_written(q)
+    y::Vector{Float64} = 2 .* q
+    y[1] = 0.0
+    y .*= q
+    sum(y)
+end
+@kernel made_density(q::Vector{Float64}) = begin
+    lp::Float64 = made_squares(q, length(q))
+    lp_written::Float64 = made_written(q)
+    total::Vector{Float64} = sum(plate(q) do a
+        made_squares(q, 2) .* q .* a
+    end)
+    lp_plate::Float64 = sum(total)
+end
+@testset "arrays of a function in a density" begin
+    q = [0.3, -0.1, 0.7]
+    difference(f) = [(e = [i == k ? 1e-6 : 0.0 for i in 1:3]; (f(q .+ e) - f(q .- e)) / 2e-6) for k in 1:3]
+    p = Procedure(:made; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
+    for want in (:lp, :lp_written, :lp_plate)
+        m, native = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(made_density; want)))), prepare(made_density; want)
+        @test m(q).value ≈ native(q)
+        @test m(q).g ≈ difference(native) rtol = 1e-6
     end
 end
 

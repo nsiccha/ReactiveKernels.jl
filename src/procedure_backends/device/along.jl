@@ -2,6 +2,12 @@
 # entries, `argmin(a; dims = 2)`. The reduced axis keeps length one, as in Julia.
 # A lane is the entries that one entry of the result is made of.
 
+# Base reduces along an axis, as in `sum(view(a, 1:4, :); dims = 1)`, with a function that
+# calls itself where it takes an array for fast to read in order. From Julia 1.12 on that
+# is every array with one index for an entry. No shader can hold such a function.
+Base.has_fast_linear_indexing(::Union{DeviceArray,Wrapped}) = false
+Base.has_fast_linear_indexing(::Union{DeviceArray{<:Any,1},_Viewed{<:Any,1}}) = false
+
 # How many entries lie side by side before the next one of a lane, the length
 # of a lane, and how many such blocks there are.
 @inline function _lanes(dims::NTuple{N,Int}, axis::Int) where {N}
@@ -20,21 +26,21 @@ end
 
 @inline function _along(f, op, a::DeviceArray, axis::Int, start)
     out = fill!(_results(typeof(start), a, axis, false), start)
-    length(out) == 0 || _combine!(out, f, op, a, axis, 1)
+    length(out) == 0 || _combine!(f, op, out, a, axis, 1)
     out
 end
 @inline function _along(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T}
-    out = _results(Base.promote_op(f, T), a, axis, true)
+    out = _results(Core.Compiler.return_type(f, Tuple{T}), a, axis, true)
     length(out) == 0 && return out
     side, n, blocks = _lanes(size(a), axis)
     for block in 1:blocks, i in 1:side
         _write!(out, f(_read(a, i + side * n * (block - 1))), i + side * (block - 1))
     end
-    _combine!(out, f, op, a, axis, 2)
+    _combine!(f, op, out, a, axis, 2)
     out
 end
 # In the order of the entries in memory.
-@inline function _combine!(out, f, op, a, axis, from)
+@inline function _combine!(f, op, out, a, axis, from)
     side, n, blocks = _lanes(size(a), axis)
     for block in 1:blocks, k in from:n, i in 1:side
         o = i + side * (block - 1)
@@ -43,12 +49,16 @@ end
 end
 
 @inline _over(f, op, a, ::Colon, init) = mapreduce(f, op, a; init)
-@inline _over(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} = _along(f, op, a, axis, _start(op, Base.promote_op(f, T)))
+@inline _over(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} = _along(f, op, a, axis, _of_no_lane(f, op, T))
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, init::Number) where {T} =
-    _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Base.promote_op(f, T)), init))
+    _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Core.Compiler.return_type(f, Tuple{T})), init))
 # Along two axes, one after the other in the order of the entries. `init` counts once.
 @inline _over(f, op, a, axes::Tuple{Int}, init) = _over(f, op, a, axes[1], init)
 @inline _over(f, op, a, axes::Tuple{Int,Int}, init) = _over(identity, op, _over(f, op, a, min(axes...), nothing), max(axes...), init)
+# Along an axis, Julia has `any(f, x; dims)` of no entries for every function `f`.
+@inline _of_no_lane(f, op, ::Type{T}) where {T} = _of_none(f, op, T)
+@inline _of_no_lane(f, ::typeof(|), ::Type{T}) where {T} = Core.Compiler.return_type(f, Tuple{T}) === Bool ? false : nothing
+@inline _of_no_lane(f, ::typeof(&), ::Type{T}) where {T} = Core.Compiler.return_type(f, Tuple{T}) === Bool ? true : nothing
 for (name, op) in ((:sum, :(Base.add_sum)), (:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
     @eval @inline Base.$name(a::DeviceArray; dims = :, init = nothing) = _over(identity, $op, a, dims, init)
     @eval @inline Base.$name(f, a::DeviceArray; dims = :, init = nothing) = _over(f, $op, a, dims, init)
@@ -59,6 +69,40 @@ for (name, op, start) in ((:any, :_some, false), (:all, :_every, true))
     @eval @inline Base.$name(f::Function, a::DeviceArray; dims = :) =
         dims isa Colon ? Base.$(Symbol(:_, name))(f, a, :) : _along(f, $op, a, dims, $start)
     @eval @inline Base.$name(a::DeviceArray{Bool}; dims = :) = $name(identity, a; dims)
+end
+
+# In `sum(v -> sum(x .* v), x)` these methods come back to themselves with a larger type of
+# array. Julia takes that for a recursion without an end and gives up on the types, which no
+# shader can hold. It has an end where the inner one goes through its array with another
+# function than every outer one: a program has only so many of them.
+const _REDUCTIONS = (sum, prod, maximum, minimum, mapreduce, _over, _along, _combine!, _reduce, _fold, _of_none, _over_vectors, _next_vectors)
+# What a function consists of: its own code and that of the functions it is made of, as
+# `abs2 ∘ f`, without the types of what it holds. All generated functions share one name.
+function _codes_of(@nospecialize(F), codes = Set{Any}())
+    F isa DataType || return codes
+    push!(codes, F <: RuntimeGeneratedFunction ? F : F.name)
+    F <: RuntimeGeneratedFunction || foreach(P -> P isa DataType && _has_code(P) && _codes_of(P, codes), F.parameters)
+    codes
+end
+_has_code(@nospecialize(F)) = F <: Function
+# That function stands behind the reduction itself, also where keyword arguments come first.
+function _reduced_with(@nospecialize(signature))
+    parts = collect(Any, Base.unwrap_unionall(signature).parameters)
+    k = findfirst(P -> any(r -> P === typeof(r), _REDUCTIONS), parts)
+    k === nothing || k == length(parts) ? Set{Any}() : _codes_of(parts[k+1])
+end
+function _has_an_end(@nospecialize(method), @nospecialize(callee), @nospecialize(inner), @nospecialize(outer))
+    within, around = _reduced_with(inner), _reduced_with(outer)
+    !isempty(within) && !isempty(around) && within != around
+end
+if hasfield(Method, :recursion_relation)
+    for r in _REDUCTIONS, m in methods(r, @__MODULE__)
+        # One with keyword arguments has two more methods: for a call that gives some, and for its code.
+        keywords = isempty(Base.kwarg_decl(m)) ? [] : [methods(Core.kwcall, Tuple{NamedTuple,m.sig.parameters...}, @__MODULE__); methods(something(Base.bodyfunction(m)))]
+        for each in [m; keywords]
+            each.recursion_relation = _has_an_end
+        end
+    end
 end
 
 # Running results, `cumsum(a; dims = 2)` and `accumulate(max, x)`. Base finds the axis
@@ -125,7 +169,7 @@ end
 Base.@propagate_inbounds Base.getindex(p::Positions{N,M}, index::Vararg{Int,M}) where {N,M} = p[_linear(size(p), index)]
 Base.@propagate_inbounds Base.getindex(p::Positions{N,1}, i::Int) where {N} = invoke(getindex, Tuple{Positions{N},Int}, p, i)
 @inline function Base.reshape(p::Positions, dims::Dims)
-    prod(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)
+    _entries(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)
     places = p.places
     status(_arena(p)) == 0 || (dims = map(_ -> 0, dims))
     Positions(_reshaped(places, dims), p.dims, p.axis)

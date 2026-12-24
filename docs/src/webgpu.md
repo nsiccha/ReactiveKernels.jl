@@ -93,9 +93,25 @@ With two compartments, seven doses and 481 times, a kernel in this form had a la
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and gradients.
+The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and gradients. An array of an item is an `AbstractVector` and no `Vector`, so code that needs a `Vector` is refused too, such as `Vector{Float64}[x]`, or `x isa Vector` in a kernel. A function that a kernel calls [is not read for such questions](procedures.md).
 
-Loops, branches, comprehensions, plates, scans, broadcasts, reductions and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
+Loops, branches, comprehensions, plates, scans, broadcasts, reductions, also as `sum(v -> sum(x .* v), x)`, and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
+
+A function of your own can make arrays if it is marked `@traceable` and the kernel calls it by its name, also for every entry as in `f.(x)` and `map(f, x)`:
+
+```@example webgpu
+@traceable function highest_mean(x, n)
+    means = [(x[k] + x[k+1]) / 2 for k in 1:n-1]
+    maximum(means)
+end
+@kernel smoothed(x::Vector{Float64}) = begin
+    top::Float64 = highest_mean(x, length(x))
+end
+smoothed_source = wgsl_source(smoothed, [0.3, 0.1, 0.2])
+nothing # hide
+```
+
+`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. Mark a function that it calls as well if one of its methods declares an argument as a `Vector` or another `Array`. Without the mark, `zeros` or a comprehension in a function is refused. With it, these are refused still: a function that calls itself, also through a function it is given, as in `f(v -> f(w -> v * w, x), x)`, one with keyword arguments or with defaults for its arguments, an array that grows, as with `push!`, and a comprehension beside a macro other than `@inbounds` and `@simd`. On the processor, `prepare_nonallocating` runs these too, but Julia allocates their arrays. An array in an item's storage is an `AbstractVector` and no `Vector`: a function without the mark that asks for the type of its argument can see this, as can any function that a kernel gives its own array to.
 
 `wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
 

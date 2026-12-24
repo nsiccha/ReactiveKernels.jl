@@ -44,6 +44,8 @@ results[1]
 
 `failures` holds 0 for an item that succeeded, a position in `error_sites(walk)` for a failure the method states, and a negative number when an array operation failed. -1 means that the storage ran out. Where that happens in a call that has a position in `error_sites`, the item reports the position.
 
+An error that the item's code throws, such as `x[r]` with a position outside of `x`, ends only that item on a graphics card. Its number is -9, and the other items give their results. -9 can also mean that the storage ran out first and that the code then read an entry that is not there. Do not use the results of an item with any number but 0. CUDA also prints a line for such an error. Which functions throw depends on the device: `sqrt(-1.0)` does on an NVIDIA card, and gives `NaN` on `CPU()` with KernelAbstractions 0.10. On ordinary arrays without a backend, an error ends `launch!` instead, unless the item had failed before.
+
 ## Arrays inside a kernel
 
 A kernel that a method calls writes its arrays into the item's storage. That goes for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, products of matrices and vectors, `sort`, `sortperm`, and, with Statistics loaded, `median` and `quantile`. What a sort needs besides its result is given back at once, and so is what an entry of a `stack` or a comprehension needs, except for the first entry of a `stack`, which tells the size. Where Julia throws, the item fails: -2 for a position or a probability out of range, -3 for shapes that do not fit together, -4 for a median or a quantile of nothing, and -8 for a quantile of entries of which one is NaN.

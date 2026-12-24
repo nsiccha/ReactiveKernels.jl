@@ -56,9 +56,11 @@ _runs_later(ex::Expr) = ex.head in _LATER || ex.head === :(=) && (Meta.isexpr(ex
 _bindings(ex) = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
 function _bound_by(ex::Expr)
     _has_scope(ex) || return Symbol[]
+    reduce(append!, map(_locals, ex.args); init = _binds(ex))
+end
+function _binds(ex::Expr)
     of(a) = Meta.isexpr(a, :(=)) ? _targets(a.args[1]) : Meta.isexpr(a, :block) || Meta.isexpr(a, :filter) ? reduce(vcat, map(of, a.args); init = Symbol[]) : _targets(a)
-    bound = ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? reduce(vcat, map(of, ex.args[2:end]); init = Symbol[]) : Symbol[]
-    reduce(append!, map(_locals, ex.args); init = bound)
+    ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? reduce(vcat, map(of, ex.args[2:end]); init = Symbol[]) : Symbol[]
 end
 # The names that `ex` declares, and with `all` also those that it assigns, both without the
 # code in it that has names of its own.
@@ -227,8 +229,12 @@ end
 # Calls that take storage for what has no name in the cell, as in `sum(2 .* x)`.
 _takes_storage(ex, callables) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _calls_storage(ex.args[1], callables) || any(a -> _takes_storage(a, callables), ex.args))
-_calls_storage(f::GlobalRef, callables) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at)
-_calls_storage(f, callables) = Meta.isexpr(f, :ref, 2) && f.args[1] === _CALLABLES_ARG && f.args[2] isa Int && callables[f.args[2]] isa _InArena
+_calls_storage(f::GlobalRef, callables) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at) ||
+    f == GlobalRef(@__MODULE__, :_call_traced)
+# Also a part of a branch, `getfield(callables[k], :then_arm)`.
+_calls_storage(f, callables) = Meta.isexpr(f, :call, 3) && f.args[1] === :getfield ? _calls_storage(f.args[2], callables) :
+    Meta.isexpr(f, :ref, 2) && f.args[1] === _CALLABLES_ARG && f.args[2] isa Int && _is_in_arena(callables[f.args[2]])
+_is_in_arena(f) = f isa _InArena || f isa _PlainBranch && any(k -> _is_in_arena(getfield(f, k)), 1:nfields(f))
 
 # The loop's body with `after_cell` at its end, and what stands before the loop.
 function _with_after_cell(body, number, filled, left, valued, takes)
@@ -296,6 +302,8 @@ function _given_to_calls!(found, ex::Expr, value)
         f, args = ex.args[1], dotted ? ex.args[2].args : ex.args[2:end]
         g = dotted ? nothing : value(f)
         g === getindex && return _given_entries!(found, args, value)
+        # The condition of a `while` asks the arena for this.
+        g === ProceduresDevice.status && return found
         plain = any(h -> h === g, _TAKE_NONE) && !any(a -> Meta.isexpr(a, (:parameters, :kw)), args)
         plain || _given_whole!(found, f, value)
         foreach(a -> plain && a isa Symbol ? push!(found.parts, a) : plain ? walk(a) : _given_whole!(found, a, value), args)

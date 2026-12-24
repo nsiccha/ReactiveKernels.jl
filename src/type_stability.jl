@@ -205,7 +205,10 @@ Base.@nospecializeinfer function _checked_recipe_type!(
     A = (typeof(op)::DataType).parameters[2]
     element = _checked_plate_element!(found, op, input_types, path)
     _concrete_value_type(element) || return nothing
-    batched = Any[T for (position, T) in enumerate(input_types) if !(position in A)]
+    batched = Any[]
+    for (position, T) in enumerate(input_types)
+        position in A || push!(batched, T)
+    end
     marker = nothing
     for T in batched
         class = _static_plate_axis_class(T)

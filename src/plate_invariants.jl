@@ -161,7 +161,7 @@ function _split_plate_invariants(p::Plan, shared_types;
     prefix, residual, _ = _partial_split(p, shared_have_ids, Set{Int}()) do r, prefix_owned
         recipe_index += 1
         has_types = all(v -> haskey(value_types, cid(v)), r.inputs)
-        in_types = has_types ? Tuple(value_types[cid(v)] for v in r.inputs) : nothing
+        in_types = has_types ? Tuple(_input_list(v -> value_types[cid(v)], r.inputs)) : nothing
         concrete_inputs = in_types !== nothing &&
             all(T -> T isa Type && isconcretetype(T), in_types)
         pure_single = !r.effectful && length(r.outputs) == 1 && !(r.op isa _LoweredOnlyOp) &&

@@ -4001,6 +4001,146 @@ end
     @test_throws "incompatible" text(cell_sums, (; D=y(4, 5)))
 end
 
+# Every cell reads the same number, whether the plate iterates it or a cell
+# captures it.
+@kernel first_of(u, shape, scale) = begin
+    return scale * u[1]
+end
+@kernel number_iterated(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        r = [p]
+        s * r[1]
+    end
+end
+@kernel number_captured(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w) do p
+        r = [p]
+        a * r[1]
+    end
+end
+@kernel number_passed(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        first_of([p], (), s)
+    end
+end
+@kernel number_first(a::Float64, w::Vector{Float64}, b::Float64) = begin
+    out = plate(exp(a), w, b) do s, p, t
+        r = [p, s]
+        t * r[1] * r[2]^2
+    end
+end
+@kernel number_alone(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        r = [p]
+        r[1] > 0 ? s : -s
+    end
+end
+@kernel number_selects(w::Vector{Float64}, k::Int, flag::Bool) = begin
+    out = plate(w, k, flag) do p, j, f
+        r = [p, 2 * p]
+        f ? j * r[j] : 0.0
+    end
+end
+@kernel number_joined(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        [p, s * p]
+    end
+end
+@kernel number_of_rows(M::Matrix{Float64}, a::Float64) = begin
+    out = plate(eachrow(M), a) do r, s
+        s * sum(r)
+    end
+end
+@kernel number_as_size(D::Matrix{Float64}, m::Int, len::Float64) = begin
+    out = plate(axes(D, 1), m, len) do p, rows, l
+        K = reshape(D[p, :] ./ l, rows, 3)
+        sum(K * [1.0, 2.0, 3.0])
+    end
+end
+@kernel number_in_scan(seeds::Vector{Float64}, m::Int, phi::Float64) = begin
+    out = plate(seeds, m, phi) do seed, steps, a
+        path = scan(1:steps; init=seed) do carry, t
+            y = a * carry + t
+            (y, y)
+        end
+        sum(path)
+    end
+end
+
+@testset "A plate iterates a number beside its vectors" begin
+    text(k, d) = emit(k, d; want=:out)
+    flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+    w = [0.1, -0.2, 0.3]
+    M = [1.0 2.0; 3.0 4.0; -5.0 6.0]
+    for (k, d) in ((number_iterated, (; w, a=2.0)), (number_passed, (; w, a=2.0)),
+                   (number_iterated, (w=[0.7], a=2.0)),
+                   (number_first, (a=0.4, w, b=-1.5)), (number_alone, (; w, a=2.0)),
+                   (number_selects, (; w, k=2, flag=true)), (number_joined, (; w, a=2.0)),
+                   (number_of_rows, (; M, a=0.5)), (number_as_size, (D=reshape(1.0:12.0, 2, 6) .+ 0, m=2, len=0.5)),
+                   (number_in_scan, (seeds=w, m=3, phi=0.5)))
+        src, julia = text(k, d), flat(native(k, d; want=:out))
+        @test src.dims == size(julia)
+        @test flat(evaluate(src, d)) ≈ julia
+    end
+    # The text is that of a captured number, for any number of cells.
+    d = (; w, a=2.0)
+    @test text(number_iterated, d).text == text(number_captured, d).text
+    @test text(number_iterated, d).text == text(number_iterated, (w=ones(300), a=2.0)).text
+end
+
+# A change of variables can have the same Jacobian in every cell.
+@kernel constant_logjac(u, shape, scale) = begin
+    return log(2.0)
+end
+@kernel same_term(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        constant_logjac([p], (), s)
+    end
+end
+@kernel same_number(w::Vector{Float64}, a::Float64) = begin
+    out = plate(w, a) do p, s
+        s
+    end
+end
+@kernel same_over_index(w::Vector{Float64}, a::Float64) = begin
+    out = plate(eachindex(w)) do i
+        exp(a)
+    end
+end
+@kernel same_over_matrix(M::Matrix{Float64}, a::Float64) = begin
+    cells = plate(M) do p
+        a
+    end
+    out = sum(cells)
+end
+@kernel same_over_grid(x::Vector{Float64}, M::Matrix{Float64}, a::Float64) = begin
+    cells = plate(x, M) do p, q
+        a
+    end
+    out = sum(cells)
+end
+@kernel same_over_blocks(x::Vector{Vector{Float64}}, a::Float64) = begin
+    out = plate(x) do v
+        2 * a
+    end
+end
+
+@testset "A cell can ignore what the plate iterates" begin
+    text(k, d) = emit(k, d; want=:out)
+    given(x) = x isa Vector{Vector{Float64}} ? RK.flatppl_segments(x) : x
+    w = [0.1, -0.2, 0.3]
+    M = [1.0 2.0; 3.0 4.0; -5.0 6.0]
+    for (k, d) in ((same_term, (; w, a=2.0)), (same_number, (; w, a=2.0)), (same_number, (w=[0.7], a=2.0)),
+                   (same_over_index, (; w, a=0.4)), (same_over_matrix, (; M, a=2.0)),
+                   (same_over_grid, (; x=w, M, a=2.0)),
+                   (same_over_blocks, (x=[[1.0, 2.0], Float64[], [3.0]], a=2.0)))
+        src, julia = text(k, d), native(k, d; want=:out)
+        @test src.dims == size(julia)
+        @test evaluate(src, map(given, d)) ≈ julia
+    end
+    @test text(same_term, (; w, a=2.0)).text == text(same_term, (w=ones(300), a=2.0)).text
+end
+
 @traceable scaled(v) = v * 0.25 - 1.0e-3
 @kernel first_entries(u::Vector{Float64}, J::Int) = out = sum(scaled.(u[1:J]))
 @kernel all_entries(u::Vector{Float64}) = out = sum(scaled.(u))
@@ -4080,6 +4220,130 @@ end
         @test occursin("min(", src.text)
         @test evaluate(src, d) ≈ native(k, d; want=:out)
     end
+end
+
+# A copied view is a Vector, so it selects the first method.
+entry_of(x::Vector{Float64}) = x[1]
+entry_of(x) = x[2]
+@kernel copied_view(u::Vector{Float64}) = begin
+    x = copy(view(u, 1:2))
+    out = sum(x)
+end
+@kernel copy_method(u::Vector{Float64}) = out = entry_of(copy(view(u, 1:2)))
+@kernel view_method(u::Vector{Float64}) = out = entry_of(view(u, 1:2))
+@kernel array_method(u::Vector{Float64}) = out = entry_of(Vector(view(u, 1:2)))
+@kernel copied_index(u::Vector{Float64}, g::Vector{Int}) = out = sum(u[copy(g)] .* u[copy(1:length(g))])
+@kernel copied_matrix(m::Matrix{Float64}) = out = sum(copy(transpose(m)) * m[:, 1])
+@kernel copied_row(m::Matrix{Float64}, g::Vector{Int}) = out = plate(eachindex(g)) do i
+    copy(m[g[i], :])
+end
+@kernel copied_cells(t::Vector{Vector{Float64}}, a::Vector{Float64}) = begin
+    y = plate(t, a) do x, s
+        copy(s) * sum(copy(x))
+    end
+    out = sum(y)
+end
+@kernel copied_in_arm(u::Vector{Float64}, s::Float64) = out = s > 0 ? sum(log.(copy(u))) : s
+# The first state of this recurrence is positive, the others are not.
+@kernel positive_start(u::Vector{Float64}) = begin
+    n = length(u)
+    steps = vcat(exp(u[1]), copy(view(u, 2:n)))
+    path = scan(2:n; init=steps[1], include_init=true) do h, t
+        z = 0.5 * h + steps[t]
+        (z, z)
+    end
+    out = sum(path)
+end
+
+@testset "A copy has the values of its original and Julia's type" begin
+    u = [0.3, 0.2, 0.7]
+    for (k, d) in ((copied_view, (; u)), (copy_method, (; u)), (view_method, (; u)), (array_method, (; u)),
+                   (copied_index, (; u, g=[3, 1])), (copied_matrix, (; m=[1.0 2.0; 3.0 5.0])),
+                   (copied_in_arm, (; u, s=1.0)), (copied_in_arm, (; u=-u, s=-1.0)), (positive_start, (; u)))
+        @test evaluate(emit(k, d; want=:out), d) ≈ native(k, d; want=:out)
+    end
+    @test native(copy_method, (; u); want=:out) != native(view_method, (; u); want=:out)
+    @test emit(copied_view, (; u); want=:out).text == "kernel(port1) = sum(port1[indicesof(zeros(2))])"
+    @test_throws "index outside" emit(copied_index, (; u, g=[4, 1]); want=:out)
+    # The rows of a plate stay the rows of one array.
+    d = (m=[1.0 2.0; 3.0 5.0], g=[2, 1, 2])
+    @test emit(copied_row, d; want=:out).dims == (3, 2)
+    d = (t=[[0.1, 0.2], Float64[], [0.4]], a=[1.0, 2.0, 3.0])
+    @test evaluate(emit(copied_cells, d; want=:out), (; d..., t=RK.flatppl_segments(d.t))) ≈
+          native(copied_cells, d; want=:out)
+end
+
+@kernel dotted_rows(w::Vector{Float64}) = begin
+    rows = vcat.(1 .- w, w)
+    cells = plate(rows) do r
+        log(r[1]) + 2 * log(r[2])
+    end
+    out = sum(cells)
+end
+@kernel cell_rows(w::Vector{Float64}) = begin
+    cells = plate(w) do p
+        r = vcat(1 - p, p)
+        log(r[1]) + 2 * log(r[2])
+    end
+    out = sum(cells)
+end
+three_weights(p, q) = [1 - p - q, p, q]
+@kernel helper_rows(w::Vector{Float64}, q::Float64) = begin
+    rows = three_weights.(w, q)
+    cells = plate(rows, w) do r, p
+        log(r[1]) * sum(r .* r) + r[3] * p
+    end
+    out = sum(cells)
+end
+@kernel row_calls(w::Vector{Float64}) = begin
+    rows = vcat.(1 .- w, w)
+    out = sum(sum.(rows) .* getindex.(rows, 2))
+end
+@kernel longer_rows(w::Vector{Float64}, a::Float64) = out = vcat.(vcat.(1 .- w, w), a)
+@kernel shared_part(w::Vector{Float64}, v::Vector{Float64}) = begin
+    cells = plate(w) do p
+        r = vcat(p, v)
+        sum(r .* r)
+    end
+    out = sum(cells)
+end
+# A mixture with weights of its own in every row, which it checks first.
+@kernel weighted_rows(y::Vector{Float64}, eta::Vector{Float64}, m::Vector{Float64}) = begin
+    w = 1 ./ (1 .+ exp.(.-eta))
+    rows = vcat.(1 .- w, w)
+    cells = plate(y, rows) do v, r
+        if length(r) == 2 && isfinite(r[1]) && isfinite(r[2]) && r[1] >= 0 && r[2] >= 0 &&
+           abs(sum(r) - 1) <= 1e-8
+            log(r[1] * exp(-0.5 * (v - m[1])^2) + r[2] * exp(-0.5 * (v - m[2])^2))
+        else
+            -Inf
+        end
+    end
+    out = sum(cells)
+end
+@kernel ragged_rows(t::Vector{Vector{Float64}}, a::Vector{Float64}) = out = vcat.(t, a)
+
+@testset "Each row of a plate has a small vector of its own" begin
+    w = [0.1, 0.2, 0.3]
+    for (k, d) in ((dotted_rows, (; w)), (cell_rows, (; w)), (helper_rows, (; w, q=0.25)), (row_calls, (; w)),
+                   (shared_part, (; w, v=[0.5, -1.0])),
+                   (weighted_rows, (y=[0.4, -1.0, 2.0], eta=[0.3, -2.0, 0.0], m=[-1.0, 1.5])),
+                   (weighted_rows, (y=[0.4, -1.0, 2.0], eta=[0.3, NaN, 0.0], m=[-1.0, 1.5])))
+        src = emit(k, d; want=:out)
+        @test evaluate(src, d) ≈ native(k, d; want=:out)
+        # The number of rows does not change the text.
+        rows(x) = x isa Vector && length(x) == 3 ? [x; x; x] : x
+        @test emit(k, map(rows, d); want=:out).text == src.text
+        one(x) = x isa Vector && length(x) == 3 ? x[1:1] : x
+        @test emit(k, map(one, d); want=:out).text == src.text
+    end
+    @test native(dotted_rows, (; w); want=:out) ≈ -10.917170630418932
+    # A result with a vector per row joins them in order.
+    d = (; w, a=0.5)
+    src = emit(longer_rows, d; want=:out)
+    @test src.dims == (9,)
+    @test evaluate(src, d) ≈ reduce(vcat, native(longer_rows, d; want=:out))
+    @test_throws "ragged cells" emit(ragged_rows, (t=[[1.0], [2.0, 3.0]], a=[0.5, 1.0]); want=:out)
 end
 
 end

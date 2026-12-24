@@ -810,11 +810,15 @@ Base.@nospecializeinfer function _kernel_add!(
         "WANT boundary has only $(length(child_outputs)) port(s)"))
 
     child_graph = getfield(spec, :graph)
-    child_have = Set{ValueId}(canon_id(child_graph, v.id) for v in child_inputs)
-    argument_types = Tuple(v.declaration === nothing ? Any : v.declaration.type
-                           for v in child_inputs)
-    guarded = any(T !== Any && !_kernel_source_proves(graph, actual, T)
-                  for (actual, T) in zip(call_inputs, argument_types))
+    child_have = Set{ValueId}(_operand_ids(child_graph, Tuple(child_inputs)))
+    argument_types = Tuple(_input_list(
+        v -> v.declaration === nothing ? Any : v.declaration.type, Tuple(child_inputs)))
+    guarded = false
+    for (index, actual) in enumerate(call_inputs)
+        index <= length(argument_types) || break
+        T = argument_types[index]
+        T !== Any && !_kernel_source_proves(graph, actual, T) && (guarded = true; break)
+    end
     # The call owns a lexical namespace under the caller's name for its result:
     # the child's values are named `result.name`, as a bound child endpoint's
     # are `standard.name`, so an argument RK passes through a hygienic port
@@ -828,7 +832,7 @@ Base.@nospecializeinfer function _kernel_add!(
     # result name (a lifted subexpression) or several results scope nothing.
     scope = length(outs) == 1 && !_generated_value_name(first(outs).name) ?
         first(outs).name : nothing
-    results = Set{ValueId}(canon_id(child_graph, v.id) for v in child_outputs)
+    results = Set{ValueId}(_operand_ids(child_graph, Tuple(child_outputs)))
     apart = Set{ValueId}(canon_id(child_graph, result.id)
                          for (actual, result) in zip(outs, child_outputs)
                          if guarded || !_kernel_assignment_identity(child_graph, actual, result))
@@ -922,8 +926,8 @@ Base.@nospecializeinfer function _kernel_add!(
             continue
         end
         _add_recipe!(graph,
-             Tuple(cloned[value.id] for value in recipe.inputs),
-             Tuple(cloned[value.id] for value in recipe.outputs),
+             Tuple(_input_list(value -> cloned[value.id], recipe.inputs)),
+             Tuple(_input_list(value -> cloned[value.id], recipe.outputs)),
              recipe.op, recipe.cost, _kernel_provenance_key(recipe),
              recipe.effectful, recipe.source)
     end
@@ -931,10 +935,12 @@ Base.@nospecializeinfer function _kernel_add!(
     # the caller's actual as an input.
     _kernel_clone_checks!(graph, cloned, child_graph)
     if guarded
-        body = Tuple(cloned[v.id] for r in child_graph.recipes for v in r.outputs
-                     if !(canon_id(child_graph, v.id) in child_have))
+        body = Any[]
+        for r in child_graph.recipes, v in r.outputs
+            canon_id(child_graph, v.id) in child_have || push!(body, cloned[v.id])
+        end
         check = _AuthoredCallCheck{Core.apply_type(Tuple, argument_types...),
-            Tuple(v.name for v in child_inputs)}((body..., guard_anchors..., outs...))
+            Tuple(_input_list(v -> v.name, Tuple(child_inputs)))}((body..., guard_anchors..., outs...))
         for output in guard_anchors
             push!(graph.checks, InputCheck(output.id, check, Tuple(call_inputs)))
         end
@@ -4022,13 +4028,14 @@ _native_function_replacement(fn) =
     fn === Base.:* ? :_native_mul : nothing
 function _native_callee_replacement(callee, mod)
     if callee isa GlobalRef
-        return _native_function_replacement(_kernel_global_binding(callee.mod, callee.name))
+        return _runtime_call(_native_function_replacement,
+                             _kernel_global_binding(callee.mod, callee.name))
     end
     # Only a resolved binding is rewritten: a module that does not bind the
     # name, or source lowered without a module, keeps the call as written.
     mod isa Module || return nothing
     fn = _kernel_resolve_binding(mod, callee)
-    fn === nothing ? nothing : _native_function_replacement(fn)
+    fn === nothing ? nothing : _runtime_call(_native_function_replacement, fn)
 end
 
 # Whether `head` assigns: `=` and every updating form such as `+=` or `.=`.
@@ -4310,8 +4317,9 @@ function _traceable_definition(def, mod::Module)
         push!(wheres, signature.args[2:end])
         signature = signature.args[1]
     end
+    result = nothing
     signature isa Expr && signature.head === :(::) && length(signature.args) == 2 &&
-        (signature = signature.args[1])
+        ((signature, result) = signature.args)
     signature isa Expr && signature.head === :call && !isempty(signature.args) ||
         throw(ArgumentError("@traceable expects a method definition, $usage; got `$(def)`."))
     callee = signature.args[1]
@@ -4346,6 +4354,8 @@ function _traceable_definition(def, mod::Module)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
+    result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
+        append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
     esc(Expr(:block, _documentable(native), ignored..., source..., callee))
 end
 
@@ -4440,6 +4450,30 @@ _traceable_source(@nospecialize(args...)) = nothing
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
 
+# The declared type of a method's result, `f(x)::Float64 = …`, as a record of the same
+# kind with the type in place of the body. A method without one has no record.
+_traceable_result(@nospecialize(args...)) = nothing
+
+# Every record of `f` in one of these registries, with the world that it is from. Only what
+# does not depend on the types of the arguments is meant to be read (the names, the body,
+# the module, the signature), so each method is called with `Union{}` for every type that
+# it matches.
+function _recorded_sources(@nospecialize(f), registry)
+    records = @NamedTuple{source::Tuple, world::UInt}[]
+    for m in methods(registry, Tuple{Type{typeof(f)},Vararg{Any}})
+        signature = Base.unwrap_unionall(m.sig)
+        length(signature.parameters) >= 2 && signature.parameters[2] == Type{typeof(f)} ||
+            continue
+        last = signature.parameters[end]
+        fixed = length(signature.parameters) - 2 - Base.isvarargtype(last)
+        count = Base.isvarargtype(last) && isdefined(last, :N) && last.N isa Int ? last.N : 0
+        record = Base.invoke(registry, Base.tuple_type_tail(m.sig), typeof(f),
+                             ntuple(_ -> Union{}, fixed + count)...)
+        record isa Tuple && length(record) >= 6 && push!(records, (; source = record, world = m.primary_world))
+    end
+    records
+end
+
 """
     _traceable_arguments(source, args, group) -> Vector or nothing
 
@@ -4457,7 +4491,8 @@ function _traceable_arguments(source, args, group)
     values = collect(args)
     (vararg ? length(values) >= fixed : length(values) == fixed) || return nothing
     vararg || return values
-    vcat(values[1:fixed], [group(values[fixed+1:end])])
+    bound = Any[values[i] for i in 1:fixed]
+    push!(bound, group(values[fixed+1:end]))
 end
 
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
@@ -6761,11 +6796,21 @@ function _kernel_signature_argument(argument)
     (; name, type_expr, has_default, default_expr)
 end
 
-function _kernel_call_signature_expr(positional, keywords)
-    positional_names = _tuple(argument.name for argument in positional)
-    keyword_names = _tuple(argument.name for argument in keywords)
-    arguments = (positional..., keywords...)
-    default_mask = _tuple(argument.has_default for argument in arguments)
+# Field `field` of every parsed argument, as a tuple. The arguments are named
+# tuples whose type depends on what each declares.
+Base.@nospecializeinfer function _argument_fields(@nospecialize(arguments), field::Symbol)
+    values = Any[]
+    for argument in arguments
+        push!(values, getproperty(argument, field))
+    end
+    Tuple(values)
+end
+
+Base.@nospecializeinfer function _kernel_call_signature_expr(@nospecialize(positional), @nospecialize(keywords))
+    positional_names = _argument_fields(positional, :name)
+    keyword_names = _argument_fields(keywords, :name)
+    arguments = Any[positional..., keywords...]
+    default_mask = _argument_fields(arguments, :has_default)
     previous = Symbol[]
     providers = Any[]
     required_ref = GlobalRef(@__MODULE__, :_KERNEL_REQUIRED_ARGUMENT)
@@ -6836,7 +6881,7 @@ function _kernel_named_signature(signature)
     ]
     # The first positional name is the Mode-2 subject candidate (a body mutating its
     # fields selects the free-method path); keywords are never the subject.
-    positional_names = Tuple(argument.name for argument in positional)
+    positional_names = _argument_fields(positional, :name)
     name, inputs, _kernel_call_signature_expr(positional, keywords), positional_names
 end
 
@@ -7943,8 +7988,8 @@ function _kernel_clone_recipes!(graph::Graph, mapped::Dict{ValueId,Value},
     # The merged graph's recipe for each of `spec`'s.
     placed = Int[]
     for recipe in spec.graph.recipes
-        ins = Tuple(mapped[value.id] for value in recipe.inputs)
-        outs = Tuple(mapped[value.id] for value in recipe.outputs)
+        ins = Tuple(_input_list(value -> mapped[value.id], recipe.inputs))
+        outs = Tuple(_input_list(value -> mapped[value.id], recipe.outputs))
         push!(placed, _add_recipe!(graph, ins, outs, recipe.op, recipe.cost,
              _kernel_provenance_key(recipe), recipe.effectful, recipe.source, keyed).id)
     end
@@ -7958,7 +8003,7 @@ function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source
                                old::Dict{ValueId,Value} = Dict{ValueId,Value}())
     for c in source.checks
         f = c.f isa _AuthoredCallCheck ?
-            typeof(c.f)(Tuple(get(old, v.id, mapped[v.id]) for v in c.f.body)) : c.f
+            typeof(c.f)(Tuple(_input_list(v -> get(old, v.id, mapped[v.id]), c.f.body))) : c.f
         push!(graph.checks, InputCheck(mapped[c.input].id, f,
             map(a -> a isa Value ? mapped[a.id] : a, c.args)))
     end
@@ -8214,8 +8259,8 @@ Base.@nospecializeinfer function rename(@nospecialize(spec::KernelSpec),
     # keeps apart: an authored call's checked boundary with its synthesized
     # inverse, which joined the caller's value to the unchecked child result.
     for recipe in spec.graph.recipes
-        _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs),
-                      Tuple(values[v.id] for v in recipe.outputs), recipe.op,
+        _push_recipe!(graph, Tuple(_input_list(v -> values[v.id], recipe.inputs)),
+                      Tuple(_input_list(v -> values[v.id], recipe.outputs)), recipe.op,
                       recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
     end
     _kernel_clone_checks!(graph, values, spec.graph)
@@ -8320,15 +8365,18 @@ Base.@nospecializeinfer function record_input(@nospecialize(spec::KernelSpec),
     given = Set(canon_id(graph, new_ports[port].id) for port in read)
     placed = Int[]
     for recipe in spec.graph.recipes
-        outputs, key = Tuple(values[v.id] for v in recipe.outputs), recipe.cse_key
-        listed = map(v -> canon_id(graph, v.id) in given, outputs)
+        outputs, key = Tuple(_input_list(v -> values[v.id], recipe.outputs)), recipe.cse_key
+        listed = Bool[]
+        for v in outputs
+            push!(listed, canon_id(graph, v.id) in given)
+        end
         if isempty(listed) || !all(listed)
             if any(listed)
                 outputs = map((v, l) -> l ? value!(graph, v.name, valtype(v); declaration = v.declaration) : v,
-                              outputs, listed)
+                              outputs, Tuple(listed))
                 key = nothing
             end
-            _push_recipe!(graph, Tuple(values[v.id] for v in recipe.inputs), outputs, recipe.op,
+            _push_recipe!(graph, Tuple(_input_list(v -> values[v.id], recipe.inputs)), outputs, recipe.op,
                           recipe.cost, key, recipe.effectful, recipe.source)
         end
         push!(placed, length(graph.recipes))

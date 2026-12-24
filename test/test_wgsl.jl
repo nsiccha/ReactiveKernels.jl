@@ -720,6 +720,35 @@ end
     end
 end
 
+@kernel wgsl_ways(w::Vector{Float64}, a::Float64, x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    nested::Vector{Float64} = plate(w) do v
+        v > 2 ? sum([v * i for i in 1:3]) : v > 1 ? maximum([v - i for i in 1:2]) * 3 : (u = zeros(2) .+ v; sum(u))
+    end
+    asked::Vector{Float64} = plate(w) do v
+        sum([v * i for i in 1:3]) > 6 ? v : -v
+    end
+    shared::Vector{Float64} = plate(w) do v
+        a > 2 ? sum([v * i for i in 1:3]) : v * a
+    end
+    chosen::Vector{Vector{Float64}} = plate(rows) do r
+        length(r) > 1 ? [x[i] * 2 for i in r] : x[r]
+    end
+    joined::Vector{Float64} = reduce(vcat, chosen)
+end
+@testset "wgsl_source: a branch in a cell whose way makes an array" begin
+    w, x, rows, as = [0.5, 1.5, 2.5], [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], Int[], [3]], [2.5, 1.0, 3.0]
+    ws, want = [w .+ i for i in 0:2], (:nested, :asked, :shared, :joined)
+    source = wgsl_source(wgsl_ways, w, 2.5, x, rows; shared = (:x, :rows), want)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; w = reduce(vcat, ws), a = as, x, rows), 3; sizes = "{ nested: [3], asked: [3], shared: [3], joined: [4] }")
+        native = [prepare(wgsl_ways; want)(ws[i], as[i], x, rows) for i in 1:3]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test got[string(name)] ≈ reduce(vcat, (v[k] for v in native)) rtol = 1e-6
+        end
+    end
+end
+
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
     xs = [x .+ i for i in 1:items]
@@ -930,6 +959,138 @@ end
     end
 end
 
+# Arrays that a function with a source makes, called once, in a plate, in a comprehension and
+# by another such function; and quantiles whose level the number of the cell gives.
+@traceable function wgsl_largest(x, a, b)
+    y = zeros(b - a + 1)
+    for k in 1:length(y)
+        y[k] = x[a+k-1]
+    end
+    m = y[1]
+    for k in 2:length(y)
+        m = max(m, y[k])
+    end
+    m
+end
+@traceable wgsl_squares(x, n) = [x[k]^2 for k in 1:n]
+@traceable wgsl_squared(x, n) = sum(wgsl_squares(x, n)) + sum(x .* 2)
+@traceable function wgsl_picked(x::AbstractVector{T}, at::Int...)::Vector{Float64} where {T}
+    y::Vector{T} = zeros(T, length(at))
+    for k in 1:length(at)
+        y[k] = x[at[k]]
+    end
+    y
+end
+# A comprehension in a loop, beside a write into an array.
+@traceable wgsl_applies(f, x) = sum([f(v) for v in x])
+@traceable function wgsl_moving(x, n)
+    w = [2v for v in x]
+    @inbounds for k in 1:n
+        w[k] += sum([v * k for v in w])
+    end
+    w
+end
+@kernel wgsl_calls_makers(x::Vector{Float64}, a::Vector{Int64}, b::Vector{Int64}, levels::Vector{Float64}) = begin
+    out::Float64 = wgsl_largest(x, a[1], b[1])
+    in_cells = plate(a, b) do i, j
+        c::Float64 = wgsl_largest(x, i, j) - wgsl_squared(x, j)
+    end
+    in_entries::Vector{Float64} = [wgsl_squared(x, n) for n in b]
+    picked::Vector{Float64} = wgsl_picked(x, a[1], b[1], 2)
+    inside = plate(1:(length(a) * length(levels))) do j
+        k = div(j - 1, length(levels)) + 1
+        c::Float64 = quantile(x[a[k]:b[k]], levels[j - (k - 1) * length(levels)])
+    end
+    arms = plate(1:(length(levels) + 1)) do k
+        c::Float64 = k == 1 ? median(x) : quantile(x, levels[k - 1])
+    end
+    applied::Float64 = let s = x[2]
+        wgsl_applies(x) do v
+            v * s
+        end
+    end
+    moved::Vector{Float64} = wgsl_moving(x, 3)
+    dotted::Vector{Float64} = wgsl_squared.(Ref(x), b)
+end
+wgsl_plain(x, n) = sum([x[k] for k in 1:n])
+@traceable wgsl_only_vectors(x::AbstractVector) = sum([v for v in x])
+wgsl_only_vectors(x::Vector{Float64}) = -sum(x)
+@kernel wgsl_calls_only_vectors(x::Vector{Float64}) = begin
+    out::Float64 = wgsl_only_vectors(2 .* x)
+end
+@kernel wgsl_calls_plain(x::Vector{Float64}) = begin
+    out::Float64 = wgsl_plain(x, 2)
+end
+@testset "wgsl_source: arrays made in a function" begin
+    want = (:out, :in_cells, :in_entries, :picked, :inside, :arms, :applied, :moved, :dotted)
+    x, a, b, levels = [0.3, 0.1, 0.2, 0.4], [1, 3], [2, 4], [0.1, 0.9]
+    source = wgsl_source(wgsl_calls_makers, x, a, b, levels; shared = (:a, :b, :levels), want)
+    if rk_wgsl_available(source)
+        items = [x, [1.5, -0.5, 2.5, 0.25]]
+        natives = [prepare(wgsl_calls_makers; want)(y, a, b, levels) for y in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, items), a, b, levels), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, getindex.(natives, k)); rtol = 2e-6)
+        end
+    end
+    @test_throws "mark that function `@traceable`" wgsl_source(wgsl_calls_plain, x)
+    @test_throws "the method of `wgsl_only_vectors` for Vector{Float64} cannot take" wgsl_source(wgsl_calls_only_vectors, x)
+end
+
+# Julia's own reductions with one of an expression inside.
+@traceable wgsl_three(x) = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
+@traceable wgsl_inner(v) = sum([v, 2v])
+@traceable wgsl_outer(v) = sum(wgsl_inner, [v, 3v])
+@kernel wgsl_nested(x::Vector{Float64}) = begin
+    summed::Float64 = sum(v -> sum(x .* v), x)
+    with_do::Float64 = sum(x) do v
+        sum(x .* v)
+    end
+    largest::Float64 = maximum(v -> sum(x .* v), x)
+    three::Float64 = sum(v -> sum(w -> maximum(x .* (v * w)), x), x)
+    traced::Float64 = wgsl_three(2 .* x)
+    means::Float64 = mean(v -> mean(x .* v), x)
+    by_name::Float64 = sum(wgsl_outer, x)
+end
+@testset "wgsl_source: reductions inside of reductions" begin
+    want, x = (:summed, :with_do, :largest, :three, :traced, :means, :by_name), [0.3, 0.1, 0.25, -0.5, 1.5, 2.0]
+    source = wgsl_source(wgsl_nested, x[1:3]; want)
+    if rk_wgsl_available(source)
+        natives = [prepare(wgsl_nested; want)(x[r]) for r in (1:3, 4:6)]
+        got = rk_wgsl_evaluate(source, (; x), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], getindex.(natives, k); rtol = 2e-6)
+        end
+    end
+end
+
+# A plate of vectors that is both kept and summed, and a reduction of no entries.
+@kernel wgsl_both_ways(x::Vector{Float64}, k::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = plate(k) do a
+        part = x .* a
+        part .+ 1
+    end
+    total::Vector{Float64} = sum(cells)
+    joined::Vector{Float64} = reduce(vcat, cells)
+    furthest::Int = maximum(abs, Int[])
+    distance::Float64 = maximum(abs, x)
+end
+@testset "wgsl_source: a plate that is kept and summed" begin
+    want = (:total, :joined, :furthest, :distance)
+    items = [([0.3, -0.7, 0.2], [0.5, 0.7]), ([1.5, -0.5, 0.25], [2.0, -1.0])]
+    source = wgsl_source(wgsl_both_ways, first(items)...; want)
+    if rk_wgsl_available(source)
+        natives = [prepare(wgsl_both_ways; want)(i...) for i in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(items)), k = reduce(vcat, last.(items))), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, getindex.(natives, k)); rtol = 2e-6)
+        end
+    end
+end
+
 # A loop of the method that keeps its arrays from pass to pass: they move in the storage.
 @kernel wgsl_moved(x::Vector{Float64}, v::Vector{Float64}, h::Float64) = begin
     y::Vector{Float64} = x .+ h .* v
@@ -1097,7 +1258,68 @@ end
 @kernel wgsl_small(x::Int) = begin
     y = 1.0 * Int8(x)
 end
+# One entry of an array that is not filled, so that a very large one takes no time.
+wgsl_first_of(x, sizes...) = (a = similar(x, sizes...); a[1] = x[1]; a[1])
+@kernel wgsl_roomy(x::Vector{Float64}, n::Int, m::Int) = begin
+    a = wgsl_first_of(x, n)
+    b = wgsl_first_of(x, m, m)
+end
+@testset "wgsl_source: an array far too large" begin
+    source = wgsl_source(wgsl_roomy, [0.5], 4, 2)
+    if rk_wgsl_available(source)
+        # With 32 bits the entries of all items are negative for the first, those of the
+        # square are 0, and with what stands before it the last array ends below 0.
+        n, m = fill(4, 1000), fill(2, 1000)
+        n[7], m[11], n[13] = 3_000_000, 65536, typemax(Int32)
+        got = rk_wgsl_evaluate(source, (; x = collect(1.0:1000)', n, m), 1000)
+        @test findall(!iszero, got["failures"]) == [7, 11, 13] && all(==(-1), got["failures"][[7, 11, 13]])
+        right = setdiff(1:1000, (7, 11, 13))
+        @test got["a"][right] == got["b"][right] == right
+    end
+end
+@kernel wgsl_power(x::Float64, y::Float64) = begin
+    p = x^y
+end
+@testset "wgsl_source: NaN to a power" begin
+    x, y = [NaN, 2.0, NaN, 1.0, 1.0, 2.0, -2.0, 0.0], [1.5, NaN, 0.0, NaN, 7.5, 3.5, 3.0, NaN]
+    for pairs in (false, true)
+        source = wgsl_source(wgsl_power, 1.0, 1.0; pairs)
+        rk_wgsl_available(source) || continue
+        got = rk_wgsl_evaluate(source, (; x, y), length(x))
+        @test all(iszero, got["failures"])
+        @test all(((a, b),) -> isequal(a, b) || isapprox(a, b; rtol = 1e-6), zip(got["p"], x .^ y))
+    end
+end
+wgsl_own_array(x) = (v = Float64[]; push!(v, x); v[1])
+@kernel wgsl_allocates(x::Float64) = begin
+    y = wgsl_own_array(x)
+end
+wgsl_bounded(x; low = 0.0, high = 1.0) = min(max(x, low), high)
+@kernel wgsl_named(x::Float64) = begin
+    y = wgsl_bounded(x; high = 0.5) + wgsl_bounded(x; high = 2.0, low = 1.0)
+end
+@testset "wgsl_source: a call with keywords" begin
+    # Julia compares their names in an array, which an item does not have.
+    source = wgsl_source(wgsl_named, 1.0)
+    @test source isa WGSLSource
+    if rk_wgsl_available(source)
+        x = [-1.0, 0.25, 0.75, 1.5, 3.0]
+        @test rk_wgsl_evaluate(source, (; x), length(x))["y"] ≈ prepare(wgsl_named).(x)
+    end
+end
+wgsl_hides(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[1][1])
+@kernel wgsl_needs_arrays(x::Vector{Float64}) = begin
+    r = 2 .* x
+    asked = r isa Vector{Float64}
+    kept = Vector{Float64}[r][1][1]
+    hidden = wgsl_hides(r)
+end
 @testset "wgsl_source: what it refuses" begin
+    # Neither gives the shader an answer that Julia would not give.
+    @test_throws "isa Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :asked)
+    @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :kept)
+    @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :hidden)
+    @test_throws "a new array of `Float64` that Julia allocates" wgsl_source(wgsl_allocates, 1.0)
     @test_throws "chosen from several of different types by a number" wgsl_source(wgsl_chosen, 1.0, 1)
     @test_throws "a number of the type `Int8`" wgsl_source(wgsl_small, 1)
     @test_throws WGSLEmissionError wgsl_source(wgsl_text, 1.0)

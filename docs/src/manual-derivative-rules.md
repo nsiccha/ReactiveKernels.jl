@@ -79,7 +79,8 @@ retains a pointer and extents for immutable caller arrays instead, whose
 lifetime includes the entry's reverse pass. This applies to views into caller
 storage too; views into call-owned allocations are copied. The exception
 runtime copies every retained array. The reverse accumulates into the active
-input shadows.
+input shadows. A scalar result that only decides a branch has no cotangent, and
+the reverse then adds nothing.
 A struct tape needs static libEnzyme `d446e665` (the native `dogfood` line) or
 later; earlier builds stop `opt` on it (Enzyme snag
 `static-c-custom-1a9b45fd`). In a [gradient entry](cpp-gradient.md) that also

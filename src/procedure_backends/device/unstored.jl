@@ -90,7 +90,7 @@ end
     total
 end
 @inline Base.copy(a::Unstored{T}) where {T} = store_all!(allocate(a.arena, T, a.dims), a)
-@inline Base.similar(a::Unstored, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::Unstored, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 
 # The vector of a product is read once per row, so an expression is stored first.
 @inline _once(x) = x

@@ -655,8 +655,8 @@ function _kernel_scope_spec(spec::KernelSpec, scope::Symbol)
     end
     for recipe in spec.graph.recipes
         _add_recipe!(graph,
-            Tuple(mapped[value.id] for value in recipe.inputs),
-            Tuple(mapped[value.id] for value in recipe.outputs),
+            Tuple(_input_list(value -> mapped[value.id], recipe.inputs)),
+            Tuple(_input_list(value -> mapped[value.id], recipe.outputs)),
             recipe.op, recipe.cost, recipe.cse_key,
             recipe.effectful, recipe.source)
     end

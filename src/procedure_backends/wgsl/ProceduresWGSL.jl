@@ -12,7 +12,7 @@ loops, and reads and writes of those buffers, and this module prints it.
 module ProceduresWGSL
 
 using ..Procedures, ..ProceduresDevice
-using ..ProceduresDevice: Arena
+using ..ProceduresDevice: Arena, THREW
 import ..Random123
 import ..random_fold, ..random_uniform, .._random_signed_uniform, .._random_index_candidate, .._random_unit
 

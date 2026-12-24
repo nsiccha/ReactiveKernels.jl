@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.290
+## 0.2.298
 
 - A `for` or `while` that you write in a kernel gives its storage back after each pass, in
   every device form: `prepare_nonallocating`, `prepare_device` and WebGPU. An item needs
@@ -41,10 +41,37 @@ are recorded in the git history only.
 - `launch!` on a processor, without a backend, runs a method about as fast as
   `prepare_nonallocating` does for each item. It was several times slower. A method that
   keeps values from launch to launch (`keep`) runs as before.
-- `launch!` on a GPU works again for a method that calls a kernel. In 0.2.289 it was a
-  `MethodError`.
+- A `@traceable` function that a kernel calls by its name makes its arrays in the item's
+  storage, in the device form and in a WebGPU shader: with `zeros`, a comprehension or
+  broadcasting, also in a `plate`, in `f.(x)` and in a `@traceable` function that it
+  calls. What a call takes goes back when it returns, except for an array that it
+  returns. Before, `prepare_nonallocating` allocated on every call and `wgsl_source`
+  refused the kernel. For a function without `@traceable`, the refusal now says what to
+  do. Where a method of a `@traceable` function has no such form and takes only a
+  `Vector`, Julia runs the kernel with its own arrays, which it allocates.
+- A `plate` with a vector per cell can be kept and summed in the same kernel without
+  allocation, and in a WebGPU shader.
+- `prepare_nonallocating(procedure)` takes a kernel that calls a function which is only for
+  Julia's own arrays, as `f(v::Vector{Float64})` or `f(keep::BitVector)`. Julia runs such a
+  kernel with its own arrays, which it allocates; the method says so when it is shown.
+  A function in `externals` that is only for a `Vector`, such as a gradient prepared
+  elsewhere, gets copies as with `OnArrays`, and nothing else is allocated. Before, both
+  stopped with a `MethodError`.
+- A WebGPU shader takes a reduction inside of another one, as `sum(v -> sum(x .* v), x)`
+  or `maximum(v -> sum(x .* v), x)`, also with `do` and three deep. Before, `wgsl_source`
+  refused it with "a value of the type `Any`".
+- `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
+  have Julia's result in the device form and in a shader. Before, the item failed.
+- On a graphics card, an error that one item throws ends only that item. `launch!`
+  gives it the number -9 in `numbers` (`ProceduresDevice.THREW`), and the other items
+  have their results. Before, the launch ended with a `KernelException` that did not
+  say which item it was. -9 can also stand for storage that ran out before the error.
+  In a WebGPU shader an error has the same number now, in place of -5.
+- Fixed: a method and `wgsl_source` stopped with a name that is `not defined` where all
+  cells of a `plate` share the condition of a branch and one of its ways makes an array,
+  as `a > 2 ? sum([v, 2v]) : v * a` for `v` in the cells.
 
-## 0.2.289
+## 0.2.297
 
 - A WebGPU shader can read what another one computed, without a way through JavaScript.
   `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
@@ -103,6 +130,19 @@ are recorded in the git history only.
   `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
   chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
   simulate a whole population and give percentiles across its subjects.
+- Fixed: `wgsl_source` works on Julia 1.13. There it refused every kernel that makes an
+  array or calls a function with keywords, with "the function `memorynew` stays a call".
+  Julia handles the keywords of a call differently from 1.11 on.
+- Fixed: an item of a shader that needed very much storage, such as an array of 3,000,000
+  numbers beside 1,000 items, wrote into the storage of others and gave wrong numbers.
+  The whole numbers of 32 bits had wrapped. It gives -1 now.
+- Fixed: `x^y` in a shader with `NaN` for `x` or `y` gives what Julia gives, also
+  `1.0^NaN == 1.0`. In 0.2.286 it ended the item.
+- Fixed: the device form takes `x[r]` with a vector of positions, and `vec` or `reshape`
+  of an array it made, with KernelAbstractions 0.10, which compiles for the processor as
+  for a graphics card. Base builds an error message there that such a device cannot compile.
+- Fixed: a method compiles for a graphics card in Julia when a kernel in it has a `plate`
+  over two arrays, or a cell with a branch. On the processor both worked.
 - `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
   printed a shader in which every item failed.
 - `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
@@ -115,6 +155,17 @@ are recorded in the git history only.
 - `wgsl_refusals(kernel, inputs...)` lists every step of a kernel that
   `wgsl_source` refuses, with its code, the line where known, and the reason.
   `wgsl_source` itself stops at the first.
+- Fixed: a method stopped with an error where a branch in a cell of a `plate` made an
+  array, as `v > 0 ? sum([v, 2v]) : 0.0`.
+- Fixed a wrong result without a message: `prepare_nonallocating(procedure)` copied an
+  array of a kernel that went into a container for Julia's arrays, such as a
+  `Vector{Vector{Float64}}`, a `Dict{Int,Vector{Float64}}` or a field declared as a
+  `Vector`, also in a function that the kernel calls. A later write to the array did not
+  show there. And `x isa Vector{Float64}` in a kernel's code was false for such an array.
+  Julia now runs such a kernel with its own arrays, which it allocates, also where the
+  number was right before. The method says so, and why, when it is shown after its first
+  call. A shader refuses such a kernel with a message. A list written as `[a, b]` or as a
+  comprehension was right and stays as it is.
 - `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
   `prepare_nonallocating` runs them without allocation.
 - A plate over three or more arrays prints as a shader, and so does a comprehension
@@ -145,7 +196,115 @@ are recorded in the git history only.
   as WebAssembly on one core and on all of them. The documentation build
   compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
 
-## 0.2.287
+## 0.2.296
+
+- **Added:** a function of a `jax_source` module takes a named-tuple input as a `dict` by
+  field name, `f(x, {"scale": 0.7, "w": w})`, at any depth and in any order. Before, only
+  a tuple in field order worked, `f(x, (0.7, w))`, and a dict stopped with `KeyError: 0`.
+  The tuple still works. A named tuple that a module function returns is a dict, so it can
+  now be passed back in.
+- **Changed:** a missing or unknown field name, or a tuple of another length, is a
+  `ValueError` that lists the fields. This is new for the functions, and for the named
+  tuples `prepare_data` takes: it ignored an unknown name, and a missing one was a
+  `KeyError`.
+
+## 0.2.295
+
+- `flatppl_source` translates one small vector per row, such as the mixture weights
+  `vcat.(1 .- w, w)` or `vcat(1 - p, p)` within a plate. A helper of your own that
+  returns a vector can be called with a dot as well, and so can a function of
+  such rows, as in `sum.(rows)`.
+- It also translates `copy(x)`, `Vector(x)` and `Array(x)` of an array. The values
+  are those of `x`, and a helper that receives the copy is selected by its Julia
+  type, for example `Vector` for the copy of a view.
+
+## 0.2.294
+
+- Requires RuntimeGeneratedFunctions 0.5.27; before, any 0.5 version was accepted.
+  An environment that holds an older one is now refused when it resolves. With the
+  older versions:
+  - **Wrong values without an error, 0.5.19 to 0.5.26:** two kernels that differ only
+    in literals that print alike shared one program. After a kernel with `x + 0.1f0`,
+    the same kernel with `x + 0.1` returned the first one's value.
+  - A kernel with an argument or a value named `id`, `argnames` or `cache_tag` did not
+    compile, up to 0.5.26.
+  - ReactiveKernels did not load, up to 0.5.12.
+
+## 0.2.293
+
+- **Fixed:** `prepare` did not return for a kernel that calls a function which calls
+  itself with a larger argument type every time, such as
+  `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. The type-stability check
+  followed that recursion for ever. It now checks the first few calls, whose findings name
+  the same source as any later one. A recursion that takes a tuple apart is still checked to
+  its end.
+
+## 0.2.292
+
+- **Fixed, wrong results:** a local function of a `jax_source` module reads the variables
+  around it when it is called, as in Julia. It used their values from where it was made,
+  without an error: `c = x[1]; f = y -> y * c; c = 10 * x[2]; f(3.0)` read `x[1]`. The same
+  held for an entry stored into an array it reads (`a[1] = 9.0`), for `a .= x`, for a store
+  through another name of the array, and for `sum(f, x)`, `map(f, x)` and `f.(x)`.
+  `prepare_data` had the fault for `a .= x`, another name and `map(f, x)`. Export a module
+  again to get this.
+  - Refused now, with the name of the variable, where the function cannot be given the new
+    value: another variable of that name hides the one it reads, the call that receives the
+    function writes the array it reads, or the function is part of another value
+    (`Base.Fix2(f, 2.0)`). These gave the old value.
+  - So is a local function that assigns a variable which the code around it assigns only
+    later. It is one variable in Julia, and the module had two.
+- A function written where it is called, `(y -> y * c)(3.0)`, has a translation.
+
+## 0.2.291
+
+- **Fixed, wrong results:** nine kinds of programs of `jax_source` gave other numbers than
+  Julia, or a number where Julia throws. Export a module again to get this.
+  - A count is an integer. `[sum(g[i] == k for i in eachindex(g)) for k in 1:K]` gave 0 or 1,
+    and a sum of `Int8` wrapped around at 127.
+  - `dot` and matrix products of two `Bool` arrays gave 0 or 1 instead of the count.
+  - A loop over a ragged row whose local starts as `s = 0` cut the sum to an integer at every
+    step. Over a vector JAX refused the module. The local now has the type the loop gives it.
+  - `prepare_data` changed an array that Julia had copied: two columns swapped through
+    `tmp = B[:, 1]` became equal. `permutedims`, `collect`, `Matrix(B)` and `Float64.(B)` are
+    copies too.
+  - `prepare_data` lost a store through a second name of an array, as in
+    `v = view(B, :, j); v[i] = x`, which left `B` as it was.
+  - `all` of an empty ragged row was false where another row has entries. `maximum`, `minimum`,
+    `first` and `last` of an empty row, `dot` of rows of unequal length and a scan that reads
+    its history before the start now raise, as in Julia.
+  - `maximum` and `minimum` of a generator in `prepare_data` could lose a `NaN`.
+  - `log(last(beta_inc(a, b, x)))` was `-Inf` far in the upper tail.
+  - `false * x` is zero for an infinite or `NaN` `x`. `sum((y .== 0) .* log.(p))` was `NaN`
+    where a masked `p` is zero, and so was its gradient.
+- `jax_source` refuses a loop that asks for the type of a local (`s isa Int`) which the loop
+  itself changes from an integer to a float.
+- `prepare_data` code that writes to an array through a name that is a second name in only
+  one branch, through an adjoint, or by `sort!` of a view is refused. It gave a wrong number.
+
+## 0.2.290
+
+- **Fixed, wrong results:** five kinds of programs of `cpp_source` gave other
+  numbers than Julia.
+  - A Bool times a float that is infinite or NaN gave NaN. As in Julia, `false * x`
+    is now zero, so `sum((y .== 0) .* log.(p))` leaves out the entries where `p`
+    is 0 and `y` is not. `false + -0.0` stays `-0.0`. Complex numbers follow the
+    same rule.
+  - `a * b * x` and `a + b + x` of numbers of several types used the widest type
+    from the start. Each step now has the type of its two operands, so two `Int32`
+    wrap before they meet an `Int64`, as in Julia.
+  - A loop over `zip(y, ...)`, or over `enumerate(y)` with one name for the pair,
+    did not see what its body wrote into `y`.
+  - A loop over a vector of tuples or complex numbers read an entry again after its
+    body had written it. Julia keeps the value it read first.
+  - `b[f(s)] += v` called `f` twice, which showed where `f` changes `s`. It now calls
+    it once.
+- **Fixed:** in the default runtime of `cpp_source`, a loop whose body assigns the
+  name of the array it runs over, as in `for v in y; y = y .+ 1.0; end`, read
+  freed memory. The loop now reads a copy. It is refused where the body also
+  writes entries of that array. The portable runtime was not affected.
+
+## 0.2.289
 
 - `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` of a matrix with
   `dims = 1` or `dims = 2` translate to JAX, C++, WebAssembly and JavaScript, and
@@ -197,7 +356,7 @@ are recorded in the git history only.
   `@traceable` helper with a loop in it, passes it an expression or a field of the
   state, as in `t = damped(s .* 0.5, n)` or `damped(s.a, n)`, and keeps the array
   it returns as the next state or as an output. The next step could then write over
-  that array while it was still read. Versions 0.2.281 to 0.2.286 have this
+  that array while it was still read. Versions 0.2.281 to 0.2.288 have this
   error, and earlier ones may have it too. A call with plain names, as in
   `damped(s, n)`, was right there.
 - `cpp_source` translates arrays with three axes inside a kernel, in both
@@ -237,6 +396,27 @@ are recorded in the git history only.
   agree with the native kernel's.
 - The compiled code of the C++ printer survives loading packages that add
   methods to `zip` and `foreach`, such as JSON and DataStructures.
+
+## 0.2.288
+
+- **Fixed, wrong results:** a static Enzyme gradient of generated C++ was wrong, without an
+  error or a status, where a branch only compares the result of a derivative rule. One such
+  case is the normal log-CDF in `truncated.(family_by.(code, Normal(mu, 1.0), Gamma(2.0, mu)), lo, hi)`,
+  which picks the formula for the interval by it. The gradient got the rule's derivative times
+  the rule's value added, once for each such call. The values were right, and so were the
+  gradients of a rule whose result enters the value. This holds for `cpp_source`, `cpp_entry` and
+  `cpp_data_split` with rules that return a number. **Export such a gradient again to get this.**
+
+## 0.2.287
+
+- `flatppl_source` translates a plate that iterates a number beside its vectors
+  when a cell makes a small vector or runs a scan, as in
+  `plate(w, a) do p, s; r = [p]; s * r[1]; end`. Before, this stopped with
+  `a plate whose cells need whole arrays must iterate over vectors`, unless the
+  cell captured the number.
+- It also translates a plate whose cells all return the same value, such as a
+  constant log-Jacobian. Before, this stopped with
+  `plate result has no matching axis`.
 
 ## 0.2.286
 
