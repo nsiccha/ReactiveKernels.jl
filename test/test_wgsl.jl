@@ -1161,7 +1161,68 @@ end
 @kernel wgsl_small(x::Int) = begin
     y = 1.0 * Int8(x)
 end
+# One entry of an array that is not filled, so that a very large one takes no time.
+wgsl_first_of(x, sizes...) = (a = similar(x, sizes...); a[1] = x[1]; a[1])
+@kernel wgsl_roomy(x::Vector{Float64}, n::Int, m::Int) = begin
+    a = wgsl_first_of(x, n)
+    b = wgsl_first_of(x, m, m)
+end
+@testset "wgsl_source: an array far too large" begin
+    source = wgsl_source(wgsl_roomy, [0.5], 4, 2)
+    if rk_wgsl_available(source)
+        # With 32 bits the entries of all items are negative for the first, those of the
+        # square are 0, and with what stands before it the last array ends below 0.
+        n, m = fill(4, 1000), fill(2, 1000)
+        n[7], m[11], n[13] = 3_000_000, 65536, typemax(Int32)
+        got = rk_wgsl_evaluate(source, (; x = collect(1.0:1000)', n, m), 1000)
+        @test findall(!iszero, got["failures"]) == [7, 11, 13] && all(==(-1), got["failures"][[7, 11, 13]])
+        right = setdiff(1:1000, (7, 11, 13))
+        @test got["a"][right] == got["b"][right] == right
+    end
+end
+@kernel wgsl_power(x::Float64, y::Float64) = begin
+    p = x^y
+end
+@testset "wgsl_source: NaN to a power" begin
+    x, y = [NaN, 2.0, NaN, 1.0, 1.0, 2.0, -2.0, 0.0], [1.5, NaN, 0.0, NaN, 7.5, 3.5, 3.0, NaN]
+    for pairs in (false, true)
+        source = wgsl_source(wgsl_power, 1.0, 1.0; pairs)
+        rk_wgsl_available(source) || continue
+        got = rk_wgsl_evaluate(source, (; x, y), length(x))
+        @test all(iszero, got["failures"])
+        @test all(((a, b),) -> isequal(a, b) || isapprox(a, b; rtol = 1e-6), zip(got["p"], x .^ y))
+    end
+end
+wgsl_own_array(x) = (v = Float64[]; push!(v, x); v[1])
+@kernel wgsl_allocates(x::Float64) = begin
+    y = wgsl_own_array(x)
+end
+wgsl_bounded(x; low = 0.0, high = 1.0) = min(max(x, low), high)
+@kernel wgsl_named(x::Float64) = begin
+    y = wgsl_bounded(x; high = 0.5) + wgsl_bounded(x; high = 2.0, low = 1.0)
+end
+@testset "wgsl_source: a call with keywords" begin
+    # Julia compares their names in an array, which an item does not have.
+    source = wgsl_source(wgsl_named, 1.0)
+    @test source isa WGSLSource
+    if rk_wgsl_available(source)
+        x = [-1.0, 0.25, 0.75, 1.5, 3.0]
+        @test rk_wgsl_evaluate(source, (; x), length(x))["y"] ≈ prepare(wgsl_named).(x)
+    end
+end
+wgsl_hides(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[1][1])
+@kernel wgsl_needs_arrays(x::Vector{Float64}) = begin
+    r = 2 .* x
+    asked = r isa Vector{Float64}
+    kept = Vector{Float64}[r][1][1]
+    hidden = wgsl_hides(r)
+end
 @testset "wgsl_source: what it refuses" begin
+    # Neither gives the shader an answer that Julia would not give.
+    @test_throws "isa Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :asked)
+    @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :kept)
+    @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :hidden)
+    @test_throws "a new array of `Float64` that Julia allocates" wgsl_source(wgsl_allocates, 1.0)
     @test_throws "chosen from several of different types by a number" wgsl_source(wgsl_chosen, 1.0, 1)
     @test_throws "a number of the type `Int8`" wgsl_source(wgsl_small, 1)
     @test_throws WGSLEmissionError wgsl_source(wgsl_text, 1.0)

@@ -94,9 +94,28 @@ def _rk_forced_layout(module, prepared):
     return prepared
 """
 
-const _RK_JAX_DRIVER = _RK_JAX_FORCED_LAYOUT * raw"""
-import importlib.util, math, sys
+const _RK_JAX_DRIVER_PRELUDE = _RK_JAX_FORCED_LAYOUT * raw"""
+import importlib.util, json, math, sys
 import numpy as np
+def jl(x):
+    if isinstance(x, dict):
+        return "Dict(" + ", ".join(repr(k).replace("'", '"') + " => " + jl(v) for k, v in x.items()) + ")"
+    if isinstance(x, (tuple, list)):
+        return "Any[" + ", ".join(jl(v) for v in x) + "]"
+    x = np.asarray(x)
+    # Keep full-width indices exact, including the type of an empty vector.
+    if x.ndim == 1 and x.dtype == np.int64:
+        return "Int64[" + ", ".join(jl(v) for v in x) + "]"
+    if x.ndim > 0:
+        return "Any[" + ", ".join(jl(v) for v in x) + "]"
+    v = x.item()
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return "NaN" if math.isnan(v) else ("Inf" if v == math.inf else ("-Inf" if v == -math.inf else repr(v)))
+    return repr(v)
+"""
+const _RK_JAX_DRIVER = _RK_JAX_DRIVER_PRELUDE * raw"""
 spec = importlib.util.spec_from_file_location("rk_module", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -119,24 +138,6 @@ if sys.argv[5] == "arguments":
 else:
     value = jit(call)(first)
     derivative_function, derivative_kwargs = call, {}
-
-def jl(x):
-    if isinstance(x, dict):
-        return "Dict(" + ", ".join(repr(k).replace("'", '"') + " => " + jl(v) for k, v in x.items()) + ")"
-    if isinstance(x, (tuple, list)):
-        return "Any[" + ", ".join(jl(v) for v in x) + "]"
-    x = np.asarray(x)
-    # Keep full-width indices exact, including the type of an empty vector.
-    if x.ndim == 1 and x.dtype == np.int64:
-        return "Int64[" + ", ".join(jl(v) for v in x) + "]"
-    if x.ndim > 0:
-        return "Any[" + ", ".join(jl(v) for v in x) + "]"
-    v = x.item()
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, float):
-        return "NaN" if math.isnan(v) else ("Inf" if v == math.inf else ("-Inf" if v == -math.inf else repr(v)))
-    return repr(v)
 
 out = "(value = " + jl(value)
 if sys.argv[4] == "grad":
@@ -184,6 +185,95 @@ function rk_jax_evaluate(src::JAXSource, name, args; grad::Union{Bool,Symbol} = 
               join(last(readlines(errors), 12), "\n"))
     end
     _rk_jax_unarray(Base.eval(Module(), Meta.parse(output)))
+end
+const _RK_JAX_CASES_DRIVER = _RK_JAX_DRIVER_PRELUDE * raw"""
+import os, jax
+def run(path):
+    spec = importlib.util.spec_from_file_location("rk_module_" + os.path.basename(path), os.path.join(path, "rk_module.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    scope = {"np": np}
+    exec(open(os.path.join(path, "args.py")).read(), scope)
+    first, rest = scope["ARGS"][0], scope["ARGS"][1:]
+    if "NAMES" in scope:
+        prepared = _rk_forced_layout(module, module.prepare_data(**scope["raw_data"](rest)))
+        call = lambda u: module.kernel(u, **prepared)
+    else:
+        call = lambda u: module.kernel(u, *rest)
+    out = "(value = " + jl(jax.jit(call)(first))
+    if os.path.exists(os.path.join(path, "grad")):
+        out += ", grad = " + jl(jax.jit(jax.grad(call))(first))
+    return out + ",)"
+for path in sys.argv[1:]:
+    try:
+        print(run(path))
+    except Exception as e:
+        print("(error = " + json.dumps(" ".join(str(e).split())).replace("$", "\\$") + ",)")
+"""
+
+"""
+    rk_jax_evaluate_cases(cases) -> Vector of (; value[, grad]) or (; error)
+
+`rk_jax_evaluate` of the function `kernel` of many modules in one Python
+process. A case is `(; src, args, grad, prepare)`; one whose module raises
+gives the error's text, and the others still run.
+"""
+function rk_jax_evaluate_cases(cases)
+    root = mktempdir()
+    paths = map(enumerate(cases)) do (k, c)
+        dir = mkpath(joinpath(root, "case_" * string(k)))
+        write(joinpath(dir, "rk_module.py"), c.src)
+        inputs = c.prepare ? Any[c.args...] : rk_jax_inputs(c.args)
+        write(joinpath(dir, "args.py"), _rk_jax_args(inputs, c.prepare ? c.src : nothing))
+        c.grad && write(joinpath(dir, "grad"), "")
+        dir
+    end
+    driver = joinpath(root, "driver.py")
+    write(driver, _RK_JAX_CASES_DRIVER)
+    lines = readlines(pipeline(`$RK_JAX_PYTHON $driver $paths`; stderr = joinpath(root, "stderr.txt")))
+    length(lines) == length(paths) || error("the driver gave ", length(lines), " results for ", length(paths), " modules")
+    [_rk_jax_unarray(Base.eval(Module(), Meta.parse(line))) for line in lines]
+end
+# Compare each case `(; name, kernel, args, have, data, want, grad)` with Julia, all
+# modules in one Python process. `data` go through `prepare_data`; `grad` compares the
+# gradient over the first argument with Julia's differences, or is that gradient
+# where they do not exist. Where Julia throws, the module must raise.
+function rk_jax_test_cases(cases)
+    rk_jax_available() || return @test_skip "JAX is needed (RK_JAX_PYTHON)"
+    source(c) = isempty(c.data) ? jax_source(c.kernel; c.have, c.want) : jax_source(c.kernel; c.have, c.want, c.data)
+    close_to(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-10, atol = 1e-12)
+    differences(f, u::Number) = first(rk_fd_gradient(v -> f(v[1]), [u]))
+    differences(f, u) = rk_fd_gradient(f, u)
+    # A program that is refused is the failure of its case, not of all of them.
+    sources = map(cases) do c
+        try
+            source(c)
+        catch e
+            e isa JAXEmissionError || rethrow()
+            e
+        end
+    end
+    emitted = findall(s -> !(s isa JAXEmissionError), sources)
+    got = Any[(; refused = s) for s in sources]
+    got[emitted] = rk_jax_evaluate_cases([(; src = sources[k], cases[k].args, grad = cases[k].grad !== false,
+                                           prepare = !isempty(cases[k].data)) for k in emitted])
+    @testset "$(c.name)" for (c, g) in zip(cases, got)
+        native(u) = prepare(c.kernel; want = c.want, type_stability_level = :rk)(u, c.args[2:end]...)
+        expected = try
+            native(c.args[1])
+        catch e
+            e
+        end
+        if expected isa Exception
+            @test haskey(g, :error)
+        else
+            @test haskey(g, :value) && close_to(g.value, expected)
+            c.grad === false && continue
+            @test haskey(g, :grad) && (c.grad === true ?
+                isapprox(g.grad, differences(native, c.args[1]); rtol = 1e-5, atol = 1e-6) :
+                isapprox(g.grad, c.grad; rtol = 1e-12))
+        end
+    end
 end
 const _RK_JAX_FLOAT32_DRIVER = _RK_JAX_FORCED_LAYOUT * raw"""
 import importlib.util, math, sys

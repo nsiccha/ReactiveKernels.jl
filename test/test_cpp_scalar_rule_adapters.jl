@@ -63,6 +63,25 @@ end
     y = scalar_rule(q[1], s) + scalar_rule(q[2], s) * scalar_rule(q[3], s)
 end
 
+# A rule's result that only decides a branch has no cotangent: Enzyme holds its
+# slot constant and gives the rule the result itself as the slot's shadow. One
+# model per kind of tape: a value, a struct and a heap block (the vector input).
+@kernel norm2_graph(x::Vector{Float64}, ybar::Float64) = begin
+    y::Float64 = sum(x .* x)
+    x_bar::Vector{Float64} = (2 * ybar) .* x
+end
+const norm2_rule = derivative_rule(norm2_graph; primal=:y, covector=:ybar,
+    cotangents=(x=:x_bar,), name=:scalar_norm2)
+@kernel compared_value(q::Vector{Float64}, s::Float64) = begin
+    y = cube_rule(q[1]) < 1.0 ? q[1] * s : q[1] * q[2]
+end
+@kernel compared_struct(q::Vector{Float64}, s::Float64) = begin
+    y = scalar_rule(q[1], s) < 1.0 ? q[1] * s : q[1] * q[2]
+end
+@kernel compared_heap(q::Vector{Float64}, s::Float64) = begin
+    y = norm2_rule(q) < 10.0 ? q[1] * s : q[1] * q[2]
+end
+
 # Three `Float64` partials: on x86-64 the C ABI returns this rule's struct tape
 # through memory. In a gradient entry that also allocates an array, static
 # Enzyme proves the entry's workspace constant beside such a tape from libEnzyme
@@ -127,6 +146,58 @@ end
                 @test v[4] == 0
                 @test v[5:9] == x
             end
+        end
+    end
+end
+
+@testset "C++ scalar rules: a result that only decides a branch ($runtime)" for runtime in (:exceptions, :portable)
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    models = (compared_value=compared_value, compared_struct=compared_struct, compared_heap=compared_heap)
+    sources = map((name, model) -> cpp_source(model; want=:y, name, runtime), keys(models), values(models))
+    for source in sources
+        # Every reverse checks the result's shadow before it reads the shadow.
+        @test occursin(r"_reverse\([^{]*\) \{\n  if \(rk_rule_out_shadow == rk_rule_out\) \{ ", source)
+    end
+    # The heap tape goes back on that path too.
+    @test occursin(runtime === :portable ?
+        "if (rk_rule_out_shadow == rk_rule_out) { rk_cpp::workspace_give(rk_rule_tape, rk_caller_context.ws); return; }" :
+        "if (rk_rule_out_shadow == rk_rule_out) { std::free(rk_rule_tape); return; }", last(sources))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        # The portable wrapper reads the status, so Enzyme splits the export
+        # into an augmented forward and a reverse.
+        wrapper(name) = "static double call_$name(const double* q, int64_t n, double s) { " *
+            (runtime === :portable ? "double v=0; if ($name(q,n,s,&v)) return 1e300; return v;" :
+                                     "return $name(q,n,s);") * " }\n"
+        check(name) = """
+              { double dq[2]={}; __enzyme_autodiff((void*)call_$name,enzyme_dup,q,dq,enzyme_const,(int64_t)2,enzyme_const,1.3);
+                std::printf("%.17g %.17g %.17g\\n",call_$name(q,2,1.3),dq[0],dq[1]); }
+        """
+        driver = """
+        #include <cstdio>
+        extern "C" { extern int enzyme_dup, enzyme_const;
+          double __enzyme_autodiff(void*, ...); }
+        """ * join(wrapper.(keys(models))) * """
+        int main() {
+          double points[2][2]={{0.75,-2},{3,2}};
+          for (double* q : points) {
+        """ * join(check.(keys(models))) * "  }\n}\n"
+        mktempdir() do dir
+            write(joinpath(dir,"compared.cpp"), join(sources) * driver)
+            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"compared.cpp")) -o $(joinpath(dir,"p.ll"))`)
+            log = joinpath(dir,"enzyme.log")
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
+                stderr=log))
+            ok || error("static Enzyme failed:\n" * read(log,String))
+            run(`$clang -O2 $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"a.out"))`)
+            rows = [parse.(Float64,split(line)) for line in readlines(`$(joinpath(dir,"a.out"))`)]
+            @test length(rows) == 6
+            # Below each threshold y = s*q[1], above it y = q[1]*q[2].
+            @test all(row -> row ≈ [0.75*1.3, 1.3, 0.0], rows[1:3])
+            @test all(row -> row ≈ [6.0, 2.0, 3.0], rows[4:6])
         end
     end
 end

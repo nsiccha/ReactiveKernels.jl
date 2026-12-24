@@ -307,7 +307,7 @@ function _authored_call_order(g::Graph, recipes, checks, producer)
         i -> predecessors[recipes[i].id], i -> (recipes[i].id,))
     length(order) == length(recipes) ||
         throw(PlanningError("authored call argument dependencies are cyclic"))
-    recipes[order]
+    Recipe[recipes[i] for i in order]
 end
 
 # --- backward reachability -------------------------------------------------

@@ -104,6 +104,8 @@ end
 @inline _place(::Type{T}, buffers::Tuple{Any,Vararg{Any}}, j::Int = 1) where {T} = _place(T, Base.tail(buffers), j + 1)
 @inline _buffer(::Type{T}, buffers::Tuple{AbstractVector{T},Vararg{Any}}) where {T} = first(buffers)
 @inline _buffer(::Type{T}, buffers::Tuple{Any,Vararg{Any}}) where {T} = _buffer(T, Base.tail(buffers))
+# How many entries an array of a size has. `wgsl/storage.jl` has its own two for 32 bits.
+@inline _entries(dims::Tuple{Vararg{Int}}) = prod(dims; init = 1)
 # Whether a slot has room for `n` entries. Multiplied out: a division can throw.
 @inline _holds(a::Arena, ::Type{T}, n::Int) where {T} = _times(n, a.slots) <= length(_buffer(T, a.buffers))
 @inline used(a::Arena, ::Type{T}) where {T} = _count(a, 1 + _place(T, a.buffers))
@@ -133,7 +135,7 @@ enough storage it is an array without entries, and the slot's
 """
 @inline function allocate(arena::Arena, ::Type{T}, dims::NTuple{N,Int}) where {T,N}
     _in_fields(T) && return _allocate_fields(arena, T, dims)
-    before, n = used(arena, T), prod(dims; init = 1)
+    before, n = used(arena, T), _entries(dims)
     if !_holds(arena, T, before + n)
         fail!(arena, OUT_OF_STORAGE)
         return ArenaArray{T}(arena, 0, map(_ -> 0, dims))
@@ -219,7 +221,7 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}
 Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{SharedArray{T},Int}, a, i)
 @inline _read(a::SharedArray, i::Int) = _get(a.array, i)
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
-@inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 include("unstored.jl")
 include("lists.jl")
 """
@@ -240,6 +242,8 @@ const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UI
 Base.@propagate_inbounds Base.getindex(a::DeviceArray, i::OtherInteger) = a[i % Int]
 Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) = a[i % Int] = value
 
+# What `similar` gives: one of Julia's own for entries that the arena has no buffer for.
+@inline _like(arena::Arena, ::Type{T}, dims) where {T} = _holds(arena, T) ? allocate(arena, T, dims) : Array{T}(undef, dims)
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
 const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
@@ -249,7 +253,7 @@ const Wrapped = Union{_Viewed, _Flipped}
 @inline _arena(x::Wrapped) = _arena(parent(x))
 include("within.jl")
 
-@inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 @inline function Base.fill!(a::StoredArray, value)
     for i in 1:length(a)
         _write!(a, value, i)
@@ -373,8 +377,10 @@ function _arrays(@nospecialize(T), code)
         " holds an array that the device form moves; hold it in a tuple or another immutable value"))
     found
 end
-# The types of what a value of type `T` holds: of an array on Julia's heap, its entries.
-_held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory ? (eltype(T),) : fieldtypes(T)
+# Whether `T` is an array on Julia's heap. From Julia 1.11 on one holds a `Memory`.
+_on_heap(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) && T <: Core.GenericMemory
+# The types of what a value of type `T` holds: of an array on the heap, its entries.
+_held_types(@nospecialize(T)) = _on_heap(T) ? (eltype(T),) : fieldtypes(T)
 
 @inline Broadcast.instantiate(bc::ArenaBroadcast) = bc
 @inline _evaluate!(out::StoredArray, bc) = _evaluate_each!(out, bc)

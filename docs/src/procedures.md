@@ -159,7 +159,7 @@ print(Base.remove_linenums!(julia_function(descent)))
 
 ## One run in reused storage
 
-`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
+`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. A kernel that needs Julia's own arrays gets them and allocates: one that puts an array into a `Vector{Vector{Float64}}`, a `Dict` or a field declared as a `Vector`, also in a function that it calls, or one that asks for the type of an array, as `x isa Vector`. A list of arrays written as `[a, b]` or as a comprehension needs none. To find out, call the method once and show it, as the REPL does: `SingleMethod(step), which allocates Julia's own arrays: …` says why. A function that a kernel calls is not read for such questions, and gets an `AbstractVector` that is no `Vector`: with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, `kind(2 .* x)` is 2 in such a method and 1 in Julia. Where the two methods give different values, call `kind(collect(2 .* x))`. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)

@@ -2,6 +2,12 @@
 # entries, `argmin(a; dims = 2)`. The reduced axis keeps length one, as in Julia.
 # A lane is the entries that one entry of the result is made of.
 
+# Base reduces along an axis, as in `sum(view(a, 1:4, :); dims = 1)`, with a function that
+# calls itself where it takes an array for fast to read in order. From Julia 1.12 on that
+# is every array with one index for an entry. No shader can hold such a function.
+Base.has_fast_linear_indexing(::Union{DeviceArray,Wrapped}) = false
+Base.has_fast_linear_indexing(::Union{DeviceArray{<:Any,1},_Viewed{<:Any,1}}) = false
+
 # How many entries lie side by side before the next one of a lane, the length
 # of a lane, and how many such blocks there are.
 @inline function _lanes(dims::NTuple{N,Int}, axis::Int) where {N}
@@ -122,7 +128,7 @@ end
 Base.@propagate_inbounds Base.getindex(p::Positions{N,M}, index::Vararg{Int,M}) where {N,M} = p[_linear(size(p), index)]
 Base.@propagate_inbounds Base.getindex(p::Positions{N,1}, i::Int) where {N} = invoke(getindex, Tuple{Positions{N},Int}, p, i)
 @inline function Base.reshape(p::Positions, dims::Dims)
-    prod(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)
+    _entries(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)
     places = p.places
     status(_arena(p)) == 0 || (dims = map(_ -> 0, dims))
     Positions(_reshaped(places, dims), p.dims, p.axis)

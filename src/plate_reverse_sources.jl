@@ -8,7 +8,7 @@ _pr_contains_source_guard(x) = x isa Expr && (Meta.isexpr(x, :return, 1) &&
     any(_pr_contains_source_guard, x.args))
 
 Base.@nospecializeinfer function _pr_source_cut(@nospecialize(f::Function), ref, args, flags)
-    types = Tuple(_pr_source_argtype(a) for a in args)
+    types = _tuple(_pr_source_argtype(a) for a in args)
     stack = get(task_local_storage(), _PR_SOURCE_STACK, ())
     key = (f, types)
     key in stack && _pr_fail("recursive scalar source for `$(_nameof(f))`")
@@ -40,7 +40,7 @@ Base.@nospecializeinfer function _pr_source_cut(@nospecialize(f::Function), ref,
     end
     cut === nothing && return nothing
     matches = foldl((a, b) -> Expr(:&&, a, b),
-                    (:($x isa $T) for (x, T) in zip(args, types)); init = true)
+                    (:($x isa $T) for (x, T) in _zip(args, types)); init = true)
     result = gensym(:source_result)
     quote
         if !$matches
@@ -128,7 +128,7 @@ function _pr_ir_static_lookup(code, stmt)
     Meta.isexpr(stmt, :call) || return false
     lookup = _pr_ir_callee(code, first(stmt.args))
     lookup === nothing && return false
-    types = map(x -> Core.Compiler.widenconst(_pr_ir_value(code, x)), stmt.args[2:end])
+    types = Any[Core.Compiler.widenconst(_pr_ir_value(code, x)) for x in @view stmt.args[2:end]]
     _pr_foldable_call(lookup, Tuple{types...})
 end
 
@@ -149,7 +149,7 @@ function _pr_forward_source(f, types)
     result.val isa Core.SSAValue && result.val.id == length(code.code) - 1 || return nothing
 
     method = selected.method
-    names = [gensym(:argument) for _ in types]
+    names = Symbol[gensym(:argument) for _ in types]
     bindings = Dict{Int,Any}()
     function operand(x)
         x isa Core.SSAValue && return get(bindings, x.id, nothing)
@@ -179,7 +179,7 @@ function _pr_forward_source(f, types)
             called = _pr_ir_callee(code, stmt.args[3])
             args = names[method.nargs-1:end]
         else
-            args = map(operand, stmt.args[2:end])
+            args = Any[operand(a) for a in @view stmt.args[2:end]]
             any(isnothing, args) && return nothing
         end
         called isa Function && called !== f || return nothing

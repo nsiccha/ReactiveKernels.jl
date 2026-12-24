@@ -7,16 +7,13 @@ using KernelAbstractions
 using KernelAbstractions: Adapt, synchronize
 using ReactiveKernels.ProceduresDevice
 import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, launch!
-using ReactiveKernels: _DeviceKernel
+using ReactiveKernels: _DeviceKernel, _OwnResults
 using ReactiveKernels.Procedures: MappedFunction
 
-Adapt.adapt_structure(to, c::DeviceGradient) = DeviceGradient(Adapt.adapt(to, c.density), Adapt.adapt(to, c.data))
-Adapt.adapt_structure(to, k::_DeviceKernel) = _DeviceKernel(k.native, Adapt.adapt(to, k.constants), k.callables)
-Adapt.adapt_structure(to, m::MappedFunction) = MappedFunction(Adapt.adapt(to, m.f), m.mapped)
-Adapt.adapt_structure(to, s::Shared) = Shared(Adapt.adapt(to, s.array))
-Adapt.adapt_structure(to, l::FlatLists) = FlatLists(Adapt.adapt(to, l.entries), Adapt.adapt(to, l.ends))
-Adapt.adapt_structure(to, l::SlotLists) = SlotLists(Adapt.adapt(to, l.lists), Adapt.adapt(to, l.before), Adapt.adapt(to, l.count))
-Adapt.adapt_structure(to, b::Both) = Both(b.kept, Adapt.adapt(to, b.array))
+# Every field of these moves to the device, also one that is added later.
+for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Shared, :FlatLists, :SlotLists, :Both)
+    @eval Adapt.@adapt_structure $T
+end
 
 @kernel function over_slots!(numbers, run, f, callees, buffers, shadows, results, inputs, slots, taken)
     slot = @index(Global, Linear)
@@ -39,7 +36,10 @@ function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::Ab
     # Work the caller queued on the same arrays has to end first: another
     # library may own them and know nothing of this queue.
     synchronize(backend)
-    over_slots!(backend)(numbers, _runner(backend), m.f, m.callees, m.buffers, m.shadows, results, inputs, m.slots, m.taken; ndrange = m.slots)
+    run = _runner(backend)
+    # Without a `catch` there is no second run, with Julia's own arrays.
+    callees = run === run_slot! ? m.callees : ProceduresDevice._or_on_julias(m)
+    over_slots!(backend)(numbers, run, m.f, callees, m.buffers, m.shadows, results, inputs, m.slots, m.taken; ndrange = m.slots)
     synchronize(backend)
     numbers
 end

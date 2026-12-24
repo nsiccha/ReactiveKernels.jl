@@ -92,7 +92,7 @@ function _branch_regions(p::Plan)
         region === nothing ? push!(recipes, r) : (push!(recipes, region); changed = true)
     end
     changed || return p
-    producer = Dict(canon_id(copied, v.id) => r for r in recipes for v in r.outputs)
+    producer = _producers(copied, recipes)
     Plan(copied, p.have, p.want, recipes, producer, p.cost, p.candidates, p.checks)
 end
 
@@ -165,7 +165,7 @@ function _branch_regions(p::Plan, copied::Graph, fresh)
             _branch_region_recipe(copied, r, p.checks, fresh) : nothing
         push!(recipes, region === nothing ? r : region)
     end
-    producer = Dict(canon_id(copied, v.id) => r for r in recipes for v in r.outputs)
+    producer = _producers(copied, recipes)
     Plan(copied, p.have, p.want, recipes, producer, p.cost, p.candidates, p.checks)
 end
 

@@ -83,28 +83,47 @@ struct _BoundToArena{F,A} <: Function
     arena::A
 end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
+# What runs in a slot has to be plain data, also where a branch is a way of another.
+_without_plans(f) = f
+_without_plans(b::_KernelBranch) = _PlainBranch(map(part -> _without_plans(getfield(b, part)), (:call, :condition, :then_arm, :else_arm))...)
+_without_plans(b::_KernelBranchCall{CI,TI,EI,Names}) where {CI,TI,EI,Names} = _KernelBranchCall(Val(CI), Val(TI), Val(EI), Val(Names),
+    map(part -> _without_plans(getfield(b, part)), (:condition, :then_arm, :else_arm))...)
 function _arena_callable(f, recipe, known)
     own = _traced_function(f, known)
     own === nothing || return _InArena(own)
     source, record = _plain_macros(recipe.source), _source_record(f)
-    record isa _KernelSource || return f
+    record isa _KernelSource || return _without_plans(f)
     # The source reads its inputs by the names of the kernel it stands in, which
     # need not be those of the values a calling kernel gives it.
     params = _source_params(record, length(recipe.inputs))
-    params === nothing && return f
-    names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
-    _grows(source) && return f
-    captured, makes = _source_captures(record), _makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)
-    around = _Surroundings(recipe.op.mod, known, source, (names..., keys(captured)...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type}))
-    source = _with_arena_locals(_joined_last(source), _declared_within(Dict{Symbol,Any}(), source, around.mod), around)
-    makes || !isempty(around.called) || return f
+    (params === nothing || _grows(source)) && return _without_plans(f)
+    names = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)
+    something(_in_arena(f, source, names, recipe.op.mod, _source_captures(record), known), Some(_without_plans(f)))
+end
+# `source` as the code of a step: `f` itself where it needs no arena, or `nothing` where
+# only Julia itself can build that.
+function _in_arena(f, source, names, mod, captured, known)
+    names, makes = (_ARENA, names...), _makes_arrays(source) || _calls_fill(source, mod) || _calls_one_of(source)
+    around = _Surroundings(mod, known, source, (names..., keys(captured)...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type}))
+    source = _with_arena_locals(_joined_last(source), _declared_within(Dict{Symbol,Any}(), source, mod), around)
+    makes || !isempty(around.called) || return _without_plans(f)
     captures = merge(captured, _traced_bindings(around))
-    _lifts(names, source, keys(captures)) || return f
-    _InArena(_helper_record(names, source, around.mod, captures))
+    _lifts(names, source, keys(captures)) ? _InArena(_helper_record(names, source, mod, captures)) : nothing
+end
+# A cell calls the condition and the arms of a branch each for itself.
+function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known) where {CI,TI,EI}
+    parts = _kernel_branch_parts(source)
+    parts === nothing && return nothing
+    call = _in_arena(f.call, source, names, mod, captured, known)
+    call isa _InArena || return nothing
+    part(field, ex, I) = (own = getfield(f, field); ex isa Expr ? _in_arena(own, ex, names[collect(Int, I)], mod, captured, known) : _without_plans(own))
+    condition, then_arm, else_arm = part(:condition, parts[1], CI), part(:then_arm, parts[2], TI), part(:else_arm, parts[3], EI)
+    any(isnothing, (condition, then_arm, else_arm)) ? nothing : _PlainBranch(call, condition, then_arm, else_arm)
 end
 _traced_function(f, known) = f isa Function && !(f isa _Fill) ? _traced(f, known) : nothing
 @inline _with_arena(arena, f) = f
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
+@inline _with_arena(arena, f::_PlainBranch) = _PlainBranch(_with_arena(arena, f.call), _with_arena(arena, f.condition), _with_arena(arena, f.then_arm), _with_arena(arena, f.else_arm))
 # A filtered comprehension or one with nested `for` clauses has no size before
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
@@ -302,11 +321,13 @@ function _with_arena_locals(ex, types, around)
     end
     Expr(ex.head, map(go, ex.args)...)
 end
-# The common axes of the arrays of a plate. For more than two, `_plate_broadcast_shape`
-# stays a call, which a shader cannot make. This works them out without a branch, so that
-# many arrays do not make the code long, and arrays that do not fit fail the item.
+# The common axes of the arrays of a plate. Of two, Base's `broadcast_shape` puts the
+# lengths into a message where they do not fit, which a graphics card cannot compile. Of
+# more, `_plate_broadcast_shape` stays a call, which a shader cannot make. This works them
+# out without a branch, so that many arrays do not make the code long, and arrays that do
+# not fit fail the item.
 @inline _shape_in_arena(arena, shapes::Tuple) = _plate_broadcast_shape(shapes)
-@inline @generated function _shape_in_arena(arena, shapes::Tuple{S,S2,S3,Vararg{Any}}) where {S<:Tuple,S2<:Tuple,S3<:Tuple}
+@inline @generated function _shape_in_arena(arena, shapes::Tuple{S,S2,Vararg{Any}}) where {S<:Tuple,S2<:Tuple}
     axes = fieldtypes(shapes)
     all(s -> s <: Tuple{Vararg{Base.OneTo{Int}}}, axes) || return :(_plate_broadcast_shape(shapes))
     code = Any[:(fits = true)]
@@ -389,9 +410,9 @@ function _device_binding(k::PreparedKernel)
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _DeviceKernel(k)
+    _in_arena_or_julia(k, () -> _DeviceKernel(k))
 end
-_device_binding(c::KernelCallee) = _DeviceKernel(_device_prepared(c))
+_device_binding(c::KernelCallee) = _in_arena_or_julia(c.prepared, () -> _DeviceKernel(_device_prepared(c)))
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 # A kernel whose joined lists are copied, for a step that writes to its results.
@@ -418,8 +439,20 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    ProceduresDevice.DeviceGradient(_device_binding(given), ())
+    ProceduresDevice.DeviceGradient(_Density(_device_binding(given), given), ())
 end
+# A kernel as the density of a gradient, prepared once for all methods that call it, and as
+# it was given, for a method that needs Julia's own arrays.
+struct _Density{D,K}
+    in_arena::D
+    given::K
+end
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, d::_Density, arguments::Vararg{Any,N}) where {N} =
+    ProceduresDevice.called(arena, d.in_arena, arguments...)
+_device_binding(d::_Density) = d.in_arena
+_device_binding(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_device_binding(c.density), c.data)
+ProceduresDevice.on_julias(d::_Density) = ProceduresDevice.on_julias(d.given)
+ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(ProceduresDevice.on_julias(c.density), c.data)
 
 """
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))

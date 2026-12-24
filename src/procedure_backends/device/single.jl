@@ -16,8 +16,9 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
     results::R
     sites::Vector{ErrorSite}
     name::Symbol
+    later::OnJuliasLater
 end
-Base.show(io::IO, m::SingleMethod) = print(io, "SingleMethod(", m.name, ")")
+Base.show(io::IO, m::SingleMethod) = (print(io, "SingleMethod(", m.name, ")"); _show_whys(io, _whys(m.callees, m.later)))
 
 """
     prepare_single(procedure; externals = (;)) -> SingleMethod
@@ -36,6 +37,13 @@ own to every function in `externals` that keeps storage. An array
 input is copied in; [`Shared`](@ref) leaves a large one where it is, which must
 then not be an array the method returned.
 
+A kernel that puts its arrays into something for an `Array`, such as a
+`Vector{Vector{Float64}}`, or asks whether they are one, as `x isa Vector`, gets Julia's
+own arrays, and allocates them. The first such call finds a container, also in a function
+that the kernel calls, and from then on all callees get them. So do those of a method for
+many items on a processor. A method for one item that does this says so, and why, when it
+is shown.
+
 A failure is thrown as the procedure's ordinary Julia throws it. An index
 out of range inside a callee is an `ArgumentError`, and arrays that do not fit
 together a `DimensionMismatch`.
@@ -46,7 +54,8 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     derivatives = any(x -> x isa DeviceGradient, values(externals))
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
     SingleMethod(compiled(device_function(p)), map(_with_own_arrays, device_callees(p; externals)), buffers,
-        map(b -> derivatives ? zero(b) : similar(b, 0), buffers), results, error_sites(p), p.name)
+        map(b -> derivatives ? zero(b) : similar(b, 0), buffers), results, error_sites(p), p.name,
+        OnJuliasLater(p, externals))
 end
 
 # A result the method keeps: the array it filled last, or a plain value.
@@ -62,7 +71,7 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
     T <: Tuple ? map(_nothing_yet, fieldtypes(T)) : throw(ProcedureError("cannot keep a result of type ", T))
 @inline _on_slot(x::OwnResult, slot) = x
 @inline deliver!(::Arena, r::OwnResult, value) = _keep!(r, value)
-@inline _keep!(r::OwnResult, value) = (r.value = value; nothing)
+@inline _keep!(r::OwnResult, value) = (r.value = _as_julias(value); nothing)
 @inline function _keep!(r::OwnResult{Array{T,N}}, value::AbstractArray{T,N}) where {T,N}
     size(value) == size(r.value) || (r.value = Array{T,N}(undef, size(value)))
     into = r.value
@@ -101,7 +110,7 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
     end
 end
 @inline _run_single!(m::SingleMethod, inputs) =
-    _run_slot_caught!(m.f, m.callees, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
+    _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
@@ -134,6 +143,7 @@ end
 _own_arrays(x::AbstractArray) = Array(x)
 _own_arrays(x::AbstractArray{<:AbstractArray}) = map(_own_arrays, Array(x))
 _with_own_arrays(c) = c
+on_julias(c::OnArrays) = _with_own_arrays(c)
 _with_own_arrays(c::OnArrays) = OnArrays(c.f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
 _with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.mapped)
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
@@ -141,5 +151,7 @@ _with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.ma
 @inline _as_array(::Nothing, x) = x
 @inline _as_array(kept::OwnResult, x) = (_keep!(kept, x); kept.value)
 @inline _stored_in(arena, x) = x
-@inline _stored_in(arena, x::AbstractArray{T}) where {T} = store_all!(allocate(arena, T, size(x)), x)
+# An array of something else, such as matrices, stays on the heap.
+@inline _stored_in(arena, x::AbstractArray{T}) where {T} = _holds(arena, T) ? store_all!(allocate(arena, T, size(x)), x) : x
+@inline _stored_in(arena, x::AbstractVector{<:AbstractVector{T}}) where {T<:Number} = _holds(arena, T) ? _stored_list(arena, T, x) : x
 @inline _stored_in(arena, x::Several) = _entries(_stored_in, arena, x)

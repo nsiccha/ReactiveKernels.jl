@@ -28,7 +28,7 @@ Base.@propagate_inbounds function Base.setindex!(r::Row{T,1,<:ArenaArray}, value
     r
 end
 @inline Base.copy(r::Row{T}) where {T} = store_all!(allocate(r.arena, T, r.dims), r)
-@inline Base.similar(r::Row, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(r.arena, T, dims)
+@inline Base.similar(r::Row, ::Type{T}, dims::Dims{N}) where {T,N} = _like(r.arena, T, dims)
 @inline unstored(r::Row) = _row(unstored(r.whole), r.before, length(r))
 
 @inline _row(x::X, before::Int, n::Int) where {T,X<:Union{ArenaArray{T,1},SharedArray{T,1}}} =

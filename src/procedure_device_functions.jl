@@ -190,7 +190,6 @@ _functions_held(x) = ()
 _functions_held(x::Union{Tuple,NamedTuple}) = filter(v -> v isa Function, collect(Any, values(x)))
 _functions_held(x::Array) = typeintersect(eltype(x), Function) === Union{} ? () : Any[x[k] for k in eachindex(x) if isassigned(x, k) && x[k] isa Function]
 _functions_held(x::Dict) = typeintersect(valtype(x), Function) === Union{} ? () : Any[v for v in values(x) if v isa Function]
-const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 function _read_source!(found, ex, own, passed)
     walk(a, own = own, passed = true) = _read_source!(found, a, own, passed)
     julias() = (found.julias[] = true; nothing)
@@ -260,12 +259,6 @@ _places(target) = target isa Symbol ? () : Meta.isexpr(target, (:(::), :...)) ? 
 _takes_julias(ex, mod) = ex isa Expr && (ex.head === :(::) ? _names_array(ex.args[end], mod) : any(a -> _takes_julias(a, mod), ex.args))
 # A type that takes an `Array` and no array of the arena, also `DenseVector`.
 _is_julias(@nospecialize(T)) = T isa Type && T !== Union{} && any(U -> U isa Type && U <: DenseArray || _declares_array(U), Base.uniontypes(Base.unwrap_unionall(T)))
-# The same for a type that holds some: a tuple, an array, a dictionary.
-_has_julias(@nospecialize(T)) = T isa TypeVar ? _has_julias(T.ub) : Base.isvarargtype(T) ? _has_julias(Base.unwrapva(T)) : _is_julias(T) || _holds_julias(T)
-_holds_julias(@nospecialize(T)) = T isa Type && T !== Union{} && any(Base.uniontypes(Base.unwrap_unionall(T))) do U
-    U = Base.unwrap_unionall(U)
-    U isa DataType && U <: Union{Tuple,NamedTuple,AbstractArray,AbstractDict,Pair,Ref} && any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_julias(P), U.parameters)
-end
 # Whether a declared type names a `Vector` somewhere, or one of `types`.
 _mentions_array(T, mod, types) = Meta.isexpr(T, :curly) ? any(a -> _mentions_array(a, mod, types), T.args) :
     T isa Symbol && T in types || _has_julias(_value_named(T, mod))
@@ -279,7 +272,7 @@ function _needs_julias(@nospecialize(f::Function), passed, known)
 end
 function _needs_julias(@nospecialize(T::Type), passed, known)
     (T isa Union || T === Union{} || passed) && return false
-    _holds_julias(T) && return true
+    !_is_julias(T) && _has_julias(T) && return true
     D = Base.unwrap_unionall(T)
     D isa DataType && !_ours_or_julias(parentmodule(D)) && isstructtype(D) && !isabstracttype(D) && any(_is_julias, fieldtypes(D))
 end
@@ -303,12 +296,6 @@ function _traced_by_name(name, around)
     f === nothing || f isa _Fill ? nothing : _traced(f, around.known)
 end
 _function_named(f, mod) = (value = _value_named(f, mod); value isa Function ? value : nothing)
-_value_named(f, mod) = nothing
-_value_named(f::Union{Function,Type}, mod) = f
-_value_named(f::GlobalRef, mod) = isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
-_value_named(f::Symbol, mod) = mod === nothing ? nothing : _value_named(GlobalRef(mod, f), mod)
-_value_named(f::Expr, mod) = Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode && f.args[2].value isa Symbol &&
-    (within = _module_named(f.args[1], mod); within !== nothing) ? _value_named(GlobalRef(within, f.args[2].value), mod) : nothing
 # An argument of a call that runs its functions at once: one of a kernel's module, by its
 # name, or one that is written there.
 function _runs(a, go, around)

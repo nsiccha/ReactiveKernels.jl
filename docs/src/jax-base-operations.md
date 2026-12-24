@@ -36,6 +36,15 @@ that `zip(A, B)` gives a loop whose body writes into `A`. `===` decides while tr
 on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 
+## Local functions and variables that change
+
+A local function reads the variables around it when it is called (RK 0.2.292): in
+`f = y -> y * c; c = 2.0; f(3.0)` it reads the new `c`. Where `c` may have changed since `f`
+was made, the module has the body of `f` at the place of the call. `JAXEmissionError` names
+the variable where that is not possible: another `c` hides the one `f` reads, the call that
+receives `f` writes the array it reads, or `f` is part of another value, as in
+`Base.Fix2(f, 2.0)`. Make the function where it is used instead.
+
 ## Reads outside an array in JAX
 
 From 0.2.95, `jax_source` translates the superposition cell of
@@ -66,6 +75,25 @@ integers: `range(start; length)`, `range(; stop, length)`, `range(; length)`,
 `start:stop` or `start:step:stop` that Julia builds. A start, a stop and a
 length together build a floating-point range, which is refused, as are
 non-integer ends.
+
+## Truth values in arithmetic
+
+A sum of `Bool` or of small integers such as `Int8` is an integer, as in Julia,
+and so is `dot` or a matrix product of two `Bool` arrays.
+
+`false * x` is zero also where `x` is infinite or NaN (RK 0.2.291), so
+`sum((y .== 0) .* log.(p))` leaves out the entries where `p` is zero. Their
+gradient is zero too, as Enzyme computes it in Julia. That holds for an
+expression written in the product. With `lp = log.(p)` as a statement of its own
+the gradient at a masked zero is NaN in both.
+
+## Shared arrays in `prepare_data`
+
+Arrays are shared and copied as in Julia (RK 0.2.291). `tmp = B[:, 1]` is a copy,
+so two columns can be swapped through it, and a store through `b = B` or
+`v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
+matrix and for a view by an index vector. A statement that stores through one of
+those names and then reads the other runs in the JAX functions instead.
 
 ## Order statistics
 

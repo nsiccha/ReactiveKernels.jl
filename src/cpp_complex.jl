@@ -107,7 +107,8 @@ function _cpp_complex_arithmetic(ctx, f, values)
         x = "static_cast<" * _cpp_type(real(T)) * ">(" * values[2].code * ")"
         return _CppValue("rk_cpp::complex_divide_real(" * z * ", " * x * ")", T)
     end
-    operands = [_cpp_complex_operand(ctx, v, T) for v in values]
+    # A Bool keeps Julia's `false * z` and `false + z` (`_cpp_bool_arithmetic`).
+    operands = [f in (+, *) && v.T === Bool ? v.code : _cpp_complex_operand(ctx, v, T) for v in values]
     if f in (==, !=)
         length(operands) == 2 || _cpp_error(ctx, "`", f, "` takes two operands")
         code = "(" * operands[1] * " " * string(nameof(f)) * " " * operands[2] * ")"
@@ -187,6 +188,18 @@ template<class T> RK_CPP_ALWAYS_INLINE std::complex<T> complex_multiply(std::com
 }
 template<class T> RK_CPP_ALWAYS_INLINE std::complex<T> complex_multiply(T x, std::complex<T> z) {
   return std::complex<T>(x * z.real(), x * z.imag());
+}
+template<class T> RK_CPP_ALWAYS_INLINE std::complex<T> complex_multiply(bool b, std::complex<T> z) {
+  return std::complex<T>(bool_multiply<T>(b, z.real()), bool_multiply<T>(b, z.imag()));
+}
+template<class T> RK_CPP_ALWAYS_INLINE std::complex<T> complex_multiply(std::complex<T> z, bool b) {
+  return complex_multiply(b, z);
+}
+template<class T> RK_CPP_ALWAYS_INLINE std::complex<T> complex_add(bool b, std::complex<T> z) {
+  return std::complex<T>(bool_add<T>(b, z.real()), z.imag());
+}
+template<class T> RK_CPP_ALWAYS_INLINE std::complex<T> complex_add(std::complex<T> z, bool b) {
+  return complex_add(b, z);
 }
 template<class T> RK_CPP_ALWAYS_INLINE std::complex<T> complex_divide_real(std::complex<T> z, T x) {
   return std::complex<T>(z.real() / x, z.imag() / x);
