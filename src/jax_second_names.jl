@@ -1534,7 +1534,9 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
     unsure(m) = m.site === w.site && m.written === s &&
         any(((l, up),) -> (up ? l.whole : l.part) in several, m.steps) ?
             _JaxMissed(m.site, s, [(_jax_unsure(l), up) for (l, up) in m.steps], m.through, m.field, m.start) : m
-    isempty(several) || _each(list -> _unique!(_jax_missed_key, map!(unsure, list, list)),
+    # The type keeps `map!` of any list out of the compiled code, which another package's
+    # method of `zip` would drop.
+    isempty(several) || _each((list::Vector{_JaxMissed}) -> _unique!(_jax_missed_key, map!(unsure, list, list)),
                                 values(w.state.missed))
     isempty(cut) || filter!(l -> !(_jax_link_key(l) in cut), w.state.links)
     for (k, l) in enumerate(w.state.links)
