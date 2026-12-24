@@ -26,8 +26,9 @@ are recorded in the git history only.
 
 - `wgsl_source` and the device form take lists of vectors of different lengths,
   `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
-  an array of arrays. A kernel can also make such a list with a comprehension and join
-  it with `reduce(vcat, cells)`, which copies nothing. `prepare_nonallocating` runs a
+  an array of arrays. A kernel can also make such a list with a comprehension or a
+  `plate` that has a vector per cell, and join it with `reduce(vcat, cells)`, which
+  copies nothing. `prepare_nonallocating` runs a
   method with such a kernel without allocation after the first call.
   `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
 - `wgsl_source` names an input whose type a shader cannot take, in a
@@ -53,7 +54,8 @@ are recorded in the git history only.
   Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
   of a draw.
 - The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
-  `sortperm`, `median` and `quantile`, products of matrices, also with
+  `sortperm`, `median` and `quantile`, products of matrices, also of views and
+  reshaped arrays such as `reshape(view(x, 1:4), 2, 2)`, and with
   `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
   chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
   simulate a whole population and give percentiles across its subjects.
@@ -73,19 +75,6 @@ are recorded in the git history only.
   `prepare_nonallocating` runs them without allocation.
 - An item of a shader that needs more storage than it has always gives -1. Before, it
   gave another number where that happened inside a kernel.
-- The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
-  `sortperm`, `median` and `quantile`, products of matrices, also of views and
-  reshaped arrays such as `reshape(view(x, 1:4), 2, 2)`, and with
-  `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
-  chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
-  simulate a whole population and give percentiles across its subjects.
-- `wgsl_source` and the device form take lists of vectors of different lengths,
-  `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
-  an array of arrays. A kernel can also make such a list with a comprehension or a
-  `plate` that has a vector per cell, and join it with `reduce(vcat, cells)`, which
-  copies nothing. `prepare_nonallocating` runs a
-  method with such a kernel without allocation after the first call.
-  `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
 - An input declared with an abstract type, such as `AbstractVector{Vector{Int64}}`,
   is accepted in the device form as in native Julia. Before, it was a `MethodError`.
 - A comprehension in a shader whose cells hold arrays without being vectors of numbers,
