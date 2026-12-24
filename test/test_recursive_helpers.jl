@@ -68,6 +68,8 @@ end
 
 @testset "$name writes a recursion that its types end" for (name, emit) in pairs(EXPORTS)
     text = emit(name === :jax ? ends_shorter : ends_fewer)
-    @test all(k -> occursin("$k.25", text), 1:6)
+    # FlatPPL reads the six numbers from its bound data, so there count the helpers.
+    written = name === :flatppl ? k -> "kernel_helper$k(" : k -> "$k.25"
+    @test all(k -> occursin(written(k), text), 1:6)
 end
 end
