@@ -1025,7 +1025,8 @@ end
 @kernel grouped_scanned(ys::Vector{Vector{Float64}}, ms::Vector{Vector{Float64}}, s::Float64) = begin
     totals = plate(ys, ms) do yg, mg
         path = scan(mg; init = 0.0) do carry, m
-            carry + m
+            next = carry + m
+            (next, next)
         end
         rows = plate(yg, path) do y, m
             -0.5 * ((y - m) / s)^2 - log(s)
