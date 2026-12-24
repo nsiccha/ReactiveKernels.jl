@@ -6187,7 +6187,8 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
     # Indexing spelled as a call reads its index expressions as indexing does.
     if _jax_is_indexing(f) && length(positional) >= 2 && isempty(kwargs)
         x = _jax_expr(ctx, positional[1])
-        return _jax_row_alias(f, [x], _jax_index(ctx, x, positional[2:end]))
+        v = _jax_row_alias(f, [x], _jax_index(ctx, x, positional[2:end]))
+        return f === view ? _jax_record_view!(ctx, ex, v) : v
     end
     if ctx.host === nothing && f === ntuple && length(positional) == 2 && isempty(kwargs) &&
        positional[1] isa Expr && positional[1].head === :->

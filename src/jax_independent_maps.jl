@@ -113,6 +113,21 @@ function _jax_record_private_array!(ctx, name, constructor, f, values, padded)
         push!(frame.private_arrays, name)
 end
 
+# The entries of a view are a value of their own in the module: a store into another
+# name of the array comes with a statement that hands it on (`_jax_complete_writes`).
+# So a loop may fill `v = view(a, :, j)` as it fills an array that `v` alone names.
+function _jax_record_view!(ctx, ex, v::_PyVal)
+    frame = _jax_frame()
+    ctx.host === nothing && ctx.target !== nothing && first(ctx.target) === ex &&
+        v.T isa Type && v.T <: Union{Vector,Matrix} && isempty(v.extent) &&
+        frame !== nothing && frame.function_body && frame.lets == 0 || return v
+    name = last(ctx.target)
+    name in frame.names || haskey(ctx.locals, name) && !haskey(frame.fresh_arrays, name) && return v
+    frame.fresh_arrays[name] = ex
+    frame.fresh_lengths[name] = [_py_atom(v.code) * ".shape[" * string(k - 1) * "]" for k in 1:ndims(v.T)]
+    v
+end
+
 # The body of a macro call that leaves its values as they are (`@inbounds`).
 _jax_unwrapped(ex) = Meta.isexpr(ex, :macrocall) && _jax_transparent_macro(ex) ?
     _jax_unwrapped(last(ex.args)) : ex
