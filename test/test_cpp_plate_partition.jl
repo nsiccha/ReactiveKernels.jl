@@ -127,7 +127,9 @@ $INPUTS
   std::vector<double> moved(q.size());
   stepped_outputs step_out{};
   room(step_out.rk_moved, moved);
-  std::printf("%d %.17g", stepped(&step, &step_out), step_out.rk_value);
+  // C++ may evaluate the arguments of one call in any order.
+  const int step_status = stepped(&step, &step_out);
+  std::printf("%d %.17g", step_status, step_out.rk_value);
   for (double m : moved) std::printf(" %.17g", m);
   std::printf("\\n");
 #endif
@@ -162,7 +164,7 @@ function throwing_lines(dir, compiler)
     run(`$compiler -std=c++17 -O1 -I$dir $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
     readlines(`$(joinpath(dir, "main"))`)
 end
-function portable_lines(dir, compiler, plugin, opt)
+function portable_lines(dir, compiler; differentiate)
     split = cpp_data_split(both; data = DATA, have = HAVE, want = :total, types = TYPES)
     @test split.prepared == [:_partition_table_prior, :_partition_table_fit]
     # Both halves run in Julia too, on the same tables.
@@ -171,20 +173,19 @@ function portable_lines(dir, compiler, plugin, opt)
     @test [varying(UNITS..., label, tables...) for label in UNITS.unit] ≈ PARTITION_VALUES rtol = 1e-14
     @test_throws ArgumentError varying(UNITS..., 15, tables...)
     entries = [cpp_entry(split.data; types = split.types, name = :tables),
-               cpp_entry(split.varying; types = split.types, name = :density, gradient = opt === nothing ? () : :q)]
-    push!(entries, cpp_entry(RECORDED; types = RECORD_TYPES, name = :recorded, gradient = opt === nothing ? () : :q))
-    opt === nothing || push!(entries, cpp_entry(stepped; want = (:value, :moved), name = :stepped))
+               cpp_entry(split.varying; types = split.types, name = :density, gradient = differentiate ? :q : ())]
+    push!(entries, cpp_entry(RECORDED; types = RECORD_TYPES, name = :recorded, gradient = differentiate ? :q : ()))
+    differentiate && push!(entries, cpp_entry(stepped; want = (:value, :moved), name = :stepped))
     write(joinpath(dir, "entries.hpp"), join(cpp_header.(entries), "\n"))
-    file, main, program = (joinpath(dir, name) for name in ("entries.cpp", "portable.cpp", "portable"))
-    write(file, join((e.source for e in entries), "\n"))
+    source = join((e.source for e in entries), "\n")
+    main, program = joinpath(dir, "portable.cpp"), joinpath(dir, "portable")
     write(main, PORTABLE)
-    if opt === nothing
-        run(`$compiler -std=c++17 -O1 -fno-exceptions -I$dir $file $main -o $program`)
+    if differentiate
+        run(`$compiler -std=c++17 -DGRADIENT -I$dir $main $(cpp_library(source; dir, name = "entries")) -o $program`)
     else
-        ll, bc = joinpath(dir, "entries.ll"), joinpath(dir, "entries.bc")
-        run(`$compiler -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $ll -o $bc`)
-        run(`$compiler -std=c++17 -DGRADIENT -I$dir $main $bc -o $program`)
+        file = joinpath(dir, "entries.cpp")
+        write(file, source)
+        run(`$compiler -std=c++17 -O1 -fno-exceptions -I$dir $file $main -o $program`)
     end
     readlines(`$program`)
 end
@@ -208,9 +209,7 @@ end
     fit = prepare(readings; want = :fit)(UNITS...)
     number = s -> parse(Float64, s)
     compiler = Sys.which("c++")
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = isempty(plugin) || clang === nothing ? nothing : Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    differentiate = !any(isnothing, cpp_library_tools())
     if compiler === nothing
         @test_skip "no C++ compiler"
     else
@@ -231,11 +230,11 @@ end
         @test lines[24] == missing_label
         @test number(lines[25]) ≈ -0.5 * UNITS.q[4]^2
         @test lines[26] == "outside"
-        lines = mktempdir(dir -> portable_lines(dir, opt === nothing ? compiler : clang, plugin, opt))
+        lines = mktempdir(dir -> portable_lines(dir, compiler; differentiate))
         recorded_lines = [number.(Base.split(l)[2:end]) for l in lines if startswith(l, "recorded ")]
         @test first.(recorded_lines) == [0, 0, 0, 0, 1]
         @test [l[2] for l in recorded_lines[1:4]] ≈ SELECTIVE_VALUES rtol = 1e-14
-        if opt !== nothing
+        if differentiate
             h = 1e-6
             for (line, label) in zip(recorded_lines, UNITS.unit)
                 at(j, d) = recorded(UNITS.q .+ d .* (eachindex(UNITS.q) .== j), RECORD, label)
@@ -244,7 +243,7 @@ end
         end
         @test number.(lines[1:4]) ≈ PARTITION_VALUES rtol = 1e-14
         @test lines[5:8] == ["status 1", "status 3", "status 0", "status 1"]
-        if opt !== nothing
+        if differentiate
             for (k, line) in enumerate(lines[9:12])
                 status, value, slope... = number.(Base.split(line))
                 @test status == 0 && value ≈ PARTITION_VALUES[k]
@@ -257,7 +256,9 @@ end
             end
             status, value, moved... = number.(Base.split(lines[13]))
             expected = prepare(stepped; want = (:value, :moved))(UNITS..., 20)
-            @test status == 0 && value ≈ expected[1] && moved ≈ expected[2]
+            @test status == 0
+            @test value ≈ expected[1]
+            @test moved ≈ expected[2]
         else
             @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         end

@@ -1016,6 +1016,12 @@ const _LA = ReactiveKernels.LinearAlgebra
     size(L) == size(A) && !Base.mightalias(L, A) || return op(A)
     ReactiveKernels._rk_cholesky_lower!(L, A)
 end
+@inline function MutatingFunctions.apply!!(cache::_LA.LowerTriangular{Float64,Matrix{Float64}},
+        op::typeof(ReactiveKernels.rk_cholesky_lower), A::StridedMatrix{<:Real}, failure::Exception)
+    L = parent(cache)
+    size(L) == size(A) && !Base.mightalias(L, A) || return op(A, failure)
+    ReactiveKernels._rk_cholesky_lower!(L, A, Returns(failure))
+end
 
 # The value forms fill the array the tuple holds, also after a failure.
 @inline function MutatingFunctions.apply!!(

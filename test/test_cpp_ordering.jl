@@ -343,10 +343,7 @@ end
     gather_gradients = [Enzyme.gradient(Enzyme.Reverse, (g, q) -> gathered(g, q), Enzyme.Const(g), q)[2]
                         for (g, q) in zip(groups, parameters)]
     @test gather_gradients[2] == [4.0, 2.0]
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         source = cpp_source(level_loss; name=:level_ad, runtime=:portable, gradient=:x) * "\n" *
@@ -357,14 +354,7 @@ end
                             runtime=:portable, gradient=(:y, :q)) * "\n" *
                  cpp_source(gather_loss; name=:gather_ad, runtime=:portable, gradient=:q)
         mktempdir() do dir
-            file, ll, ell, bc, library = (joinpath(dir, "ordering" * ext)
-                for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source; dir))
             try
                 entry = Libdl.dlsym(handle, :level_ad_gradient)
                 for (x, expected) in zip(values, level_gradients)

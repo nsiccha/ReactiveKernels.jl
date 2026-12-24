@@ -109,7 +109,7 @@ end
 # line numbers, else its operation's name.
 function _locality_source(r::Recipe)
     source = r.source
-    source isa Expr && return string(Base.remove_linenums!(deepcopy(source)::Expr))
+    source isa Expr && return _display_text(source)
     r.source isa Symbol && return string(r.source)
     string(_opname(r.op))
 end

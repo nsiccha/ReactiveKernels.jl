@@ -6022,9 +6022,11 @@ Base.@nospecializeinfer _kernel_resolve_graph_constructor(
     @nospecialize(f), @nospecialize(arguments), mod::Module) = nothing
 
 # Before Julia 1.12 even probing a name supplied by `using` can pin the
-# import in the provider. Read the holder as source canonicalization does.
+# import in the provider. Read the holder as source canonicalization does: a
+# name in a kernel's text can be an input or a local, which the author's module
+# must still be able to define (`schedule = ...` after a kernel of `schedule`).
 function _kernel_global_binding(mod, name, default = nothing; constant = false)
-    holder = _runtime_expansion() === nothing ? mod : _binding_holder(mod, name)
+    holder = _binding_holder(mod, name)
     holder === nothing && return default
     isdefined(holder, name) && (!constant || isconst(holder, name)) ?
         getglobal(holder, name) : default
@@ -6247,8 +6249,9 @@ function _kernel_lift_plate_folds(statements, mod, locals)
 end
 
 # Error messages quote a statement as the user wrote it, type annotations
-# included, without line-number nodes.
-_kernel_shown_statement(ex) = ex isa Expr ? Base.remove_linenums!(deepcopy(ex)) : ex
+# included, without the places it was written at. `Base.remove_linenums!` keeps
+# the place of a macro call such as `@.`.
+_kernel_shown_statement(ex) = _display_expr(ex)
 
 function _kernel_forward_read(statement, name::Symbol, definition)
     line = string("`", _kernel_shown_statement(statement), "` reads `", name, "`, which ",

@@ -266,27 +266,14 @@ const COEFFICIENTS = (Float64[], [2.5], [1.0, -0.5, 0.25, 2.0], [0.1 * k for k i
 end
 
 @testset "cpp_source: the gradient through logcosh and evalpoly" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
     source = cpp_source(ep_cells; want = :total, name = :ep_cells, runtime = :portable, gradient = :u) *
              cpp_source(ep_vector; want = :total, name = :ep_vector, runtime = :portable, gradient = :c)
     mktempdir() do dir
-        file, ll, ell = (joinpath(dir, "grad" * ext) for ext in (".cpp", ".ll", ".e.ll"))
-        write(file, source)
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        log = joinpath(dir, "enzyme.log")
-        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
-                              stderr = log))
-        ok || error("static Enzyme failed:\n" * read(log, String))
-        library = joinpath(dir, "grad." * Libdl.dlext)
-        run(`$opt -passes=default\<O2\> $ell -o $(joinpath(dir, "grad.bc"))`)
-        run(`$clang -shared -fPIC $(joinpath(dir, "grad.bc")) -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(source; dir))
         try
             cells, vector = Libdl.dlsym(handle, :ep_cells_gradient), Libdl.dlsym(handle, :ep_vector_gradient)
             # d logcosh(u) / du = tanh(u), on both sides of the threshold.

@@ -150,22 +150,13 @@ end
 end
 
 @testset "Ordinary native and static Enzyme through nested gathers" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang, opt = Sys.which("clang++-21"), Sys.which("opt-21")
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
     source = cpp_source(gather_total; want=:total, name=:gather_total, runtime=:portable, gradient=:q)
     mktempdir() do dir
-        file, ll, ell, bc, library = (joinpath(dir, "gathers" * ext) for ext in
-            (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-        write(file, source)
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-        run(`$opt -passes=default\<O2\> $ell -o $bc`)
-        run(`$clang -shared -fPIC $bc -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(source; dir))
         try
             native = prepare(gather_total; want=:total)
             fg = Libdl.dlsym(handle, :gather_total_gradient)

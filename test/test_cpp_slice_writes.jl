@@ -229,10 +229,7 @@ end
 const GRADIENT_NAMES = (:s_transpose, :s_init_stable, :s_columns, :s_ranges, :s_alias, :s_broadcast)
 
 @testset "cpp_source: static Enzyme reverse through slice writes" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         return
     end
@@ -250,13 +247,7 @@ const GRADIENT_NAMES = (:s_transpose, :s_init_stable, :s_columns, :s_ranges, :s_
     }
     """ for name in GRADIENT_NAMES])
     mktempdir() do dir
-        file, library = joinpath(dir, "slices.cpp"), joinpath(dir, "slices." * Libdl.dlext)
-        primal, reverse = joinpath(dir, "primal.ll"), joinpath(dir, "reverse.bc")
-        write(file, source * driver)
-        run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $primal`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-        run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(source * driver; dir))
         try
             for name in GRADIENT_NAMES
                 f = prepare(getfield(@__MODULE__, Symbol(:k_, name)); want = :y)

@@ -394,10 +394,7 @@ end
         end
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         # `s` is active and passed to the rule by pointer: its shadow is
@@ -427,20 +424,15 @@ end
         """
         mktempdir() do dir
             # Both exceptions-runtime exports share one translation unit.
-            write(joinpath(dir, "driver.cpp"), sources[1] * "\n" * plate_sources[1] * "\n" * driver)
-            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir, "driver.cpp")) -o $(joinpath(dir, "p.ll"))`)
-            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                         stderr = joinpath(dir, "enzyme.log")))
+            program = cpp_program(sources[1] * "\n" * plate_sources[1] * "\n" * driver; dir, exceptions = true)
             # The registrations took effect: the derivatives call the rules'
             # generated passes instead of differentiating their primals.
-            ir = read(joinpath(dir, "e.ll"), String)
+            ir = cpp_enzyme_ir(dir)
             for rule in ("rk_rule_exc_rule_adapter_wss", "rk_plate_exc_rule_adapter_plate")
                 @test occursin(r"call [^\n]*" * rule * "_augment", ir) &&
                       occursin(r"call [^\n]*" * rule * "_reverse", ir)
             end
-            run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-            run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
-            lines = readlines(`$(joinpath(dir, "a.out"))`)
+            lines = readlines(`$program`)
             @test length(lines) == 2
             @test parse.(Float64, split(lines[1])) ≈ expected
             @test parse.(Float64, split(lines[2])) ≈ plate_expected
@@ -448,29 +440,22 @@ end
             # exception does not unwind through Enzyme's generated frames, so
             # the refusal ends the process with its message.
             log = joinpath(dir, "refusal.log")
-            @test !success(pipeline(`$(joinpath(dir, "a.out")) refuse`; stdout = devnull, stderr = log))
+            @test !success(pipeline(`$program refuse`; stdout = devnull, stderr = log))
             @test occursin("RK rule adapter_wss: data-only input w is active", read(log, String))
         end
         @testset "inputs only the reverse reads, $optimization" for optimization in ("-O1", "-O2", "-O3")
             source = cpp_source(adapter_reverse_only_model; want = :lp, name = :reverse_only,
                                 runtime = :portable, gradient = :q)
-            mktempdir() do dir
-                file, ll, ad, library = (joinpath(dir, "reverse_only" * e) for e in (".cpp", ".ll", ".bc", "." * Libdl.dlext))
-                write(file, source)
-                run(`$clang -std=c++17 $optimization -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $ll -o $ad`;
-                             stderr = joinpath(dir, "enzyme.log")))
-                run(`$clang -O2 -shared -fPIC $ad -o $library`)
-                handle = Libdl.dlopen(library)
-                try
-                    value, dq = Ref(NaN), fill(NaN, 3)
-                    @test ccall(Libdl.dlsym(handle, :reverse_only_gradient), Cint,
-                                (Ptr{Cdouble}, Int64, Cdouble, Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}),
-                                Q, 3, 0.5, ones(3), 3, value, dq) == 0
-                    @test value[] ≈ 6sum(abs2, Q) + 3 && dq ≈ 12 .* Q
-                finally
-                    Libdl.dlclose(handle)
-                end
+            # Of two levels clang takes the last: this one, for the code Enzyme reads.
+            handle = Libdl.dlopen(cpp_library(source; flags = [optimization]))
+            try
+                value, dq = Ref(NaN), fill(NaN, 3)
+                @test ccall(Libdl.dlsym(handle, :reverse_only_gradient), Cint,
+                            (Ptr{Cdouble}, Int64, Cdouble, Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}),
+                            Q, 3, 0.5, ones(3), 3, value, dq) == 0
+                @test value[] ≈ 6sum(abs2, Q) + 3 && dq ≈ 12 .* Q
+            finally
+                Libdl.dlclose(handle)
             end
         end
         # RK's portable export (an int status, the result through a pointer)
@@ -490,19 +475,9 @@ end
         }
         """
         mktempdir() do dir
-            write(joinpath(dir, "driver.cpp"), sources[2] * "\n" * portable_driver)
-            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir, "driver.cpp")) -o $(joinpath(dir, "p.ll"))`)
-            step = pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                            stderr = joinpath(dir, "enzyme.log"))
-            ok = success(step)
-            @test ok
-            if ok
-                @test occursin(Regex("call [^\n]*" * only(cpp_registered_rules(sources[2])) * "_reverse"),
-                               read(joinpath(dir, "e.ll"), String))
-                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-                run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
-                @test parse.(Float64, split(readchomp(`$(joinpath(dir, "a.out"))`))) ≈ expected[1:3]
-            end
+            program = cpp_program(sources[2] * "\n" * portable_driver; dir)
+            @test occursin(Regex("call [^\n]*" * only(cpp_registered_rules(sources[2])) * "_reverse"), cpp_enzyme_ir(dir))
+            @test parse.(Float64, split(readchomp(`$program`))) ≈ expected[1:3]
         end
     end
 end
@@ -541,23 +516,14 @@ end
     # A failed portable augmented forward returns a zero struct.
     @test occursin("return " * only(cpp_registered_rules(structs[2])) * "_tape{};", structs[2])
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         # The Enzyme IR (to find the registered reverse) and the printed rows.
         function build(text)
             mktempdir() do dir
-                write(joinpath(dir, "driver.cpp"), text)
-                run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir, "driver.cpp")) -o $(joinpath(dir, "p.ll"))`)
-                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                             stderr = joinpath(dir, "enzyme.log")))
-                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-                run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
-                (read(joinpath(dir, "e.ll"), String),
-                 [parse.(Float64, split(line)) for line in readlines(`$(joinpath(dir, "a.out"))`)])
+                program = cpp_program(text; dir, exceptions = true)
+                (cpp_enzyme_ir(dir), [parse.(Float64, split(line)) for line in readlines(`$program`)])
             end
         end
         counts = ("{(int64_t)1}", "{(int64_t)1, (int64_t)-1}")
@@ -610,18 +576,12 @@ end
                                     (adapter_complex_model, "adapter_cdouble", 10.0))
             native = prepare(spec; want = :lp)
             mktempdir() do dir
-                file, ll, ell = (joinpath(dir, "v" * ext) for ext in (".cpp", ".ll", ".e.ll"))
                 source = cpp_source(spec; want = :lp, name = :vector_grad, runtime = :portable, gradient = :q)
-                write(file, source)
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
-                             stderr = joinpath(dir, "enzyme.log")))
-                ir = read(ell, String)
+                library = cpp_library(source; dir)
+                ir = cpp_enzyme_ir(dir)
                 registered = only(cpp_registered_rules(source))
                 @test occursin(Regex("call [^\\n]*$(registered)_reverse"), ir) &&
                       occursin(Regex("call [^\\n]*$(registered)_emit_reverse"), ir)
-                library = joinpath(dir, "v." * Libdl.dlext)
-                run(`$clang -shared -fPIC $ell -o $library`)
                 handle = Libdl.dlopen(library)
                 try
                     fg = Libdl.dlsym(handle, :vector_grad_gradient)

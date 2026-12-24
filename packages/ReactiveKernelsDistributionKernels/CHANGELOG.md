@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.48
+
+- `hmm_logdensity`, and with it `normal_hmm_logdensity` and
+  `exponential_hmm_logdensity`, evaluates two hidden states in one pass that
+  stores no history and takes one `exp` per step. Values and gradients agree
+  with the log-space law to rounding. Where a weight leaves the range of
+  `Float64`, the log-space law still answers. One state, three or more states
+  and the `log_weights` laws are unchanged.
+
+## 0.1.47
+
+- `ReactiveKernels.cpp_source` emits the densities that select a formula by a
+  limit of `Float64`, where it refused them with `global numerical value ...
+  must remain a runtime HAVE input`: Bernoulli and Binomial from `cloglog`,
+  Gamma from its log rate, log scale or log mean, Beta and BetaBinomial from
+  `logit_mu`, negative binomial from `log_r`, and the Gumbel log survival
+  function. Values and derivatives in native Julia are unchanged.
+
 ## 0.1.46
 
 - `ReactiveKernels.flatppl_source` translates the check of a parameter that

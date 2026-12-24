@@ -7,7 +7,7 @@ module CppProductTests
 
 using ReactiveKernels, Test, Libdl, LinearAlgebra
 import Enzyme, Eigen_jll
-using ReactiveKernels: cpp_source, rk_matmul, rk_matmul_left, rk_matmul_right,
+using ReactiveKernels: cpp_library, cpp_library_tools, cpp_source, rk_matmul, rk_matmul_left, rk_matmul_right,
     rk_triangle_vector, rk_triangle_transpose_vector
 
 const V = Vector{Float64}
@@ -129,28 +129,20 @@ end
     # A triangle written in the product is read from its matrix.
     @test all(i -> occursin("linalg_triangle_vector", sources[i]), 5:10)
     @test !any(i -> occursin("linalg_triangle<double>(rk_context", sources[i]), 5:7)
-    clang, opt = Sys.which("clang++-21"), Sys.which("opt-21")
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    if clang === nothing || opt === nothing || isempty(plugin)
+    tools = cpp_library_tools()
+    if any(isnothing, tools)
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
             write(joinpath(dir, "cblas.cpp"), "#include <cblas.h>\nint main() { return 0; }\n")
-            blas = success(pipeline(`$clang $(joinpath(dir, "cblas.cpp")) -lblas -o $(joinpath(dir, "cblas"))`;
+            blas = success(pipeline(`$(tools.clang) $(joinpath(dir, "cblas.cpp")) -lblas -o $(joinpath(dir, "cblas"))`;
                                     stdout = devnull, stderr = devnull))
             @testset "$backend" for backend in (blas ? ("eigen", "loop", "blas") : ("eigen", "loop"))
                 # A triangle's value reads Eigen whatever multiplies it.
                 flags = ["-isystem", EIGEN_INCLUDE, (backend == "loop" ? ["-DRK_CPP_MATVEC_LOOP"] :
                     backend == "blas" ? ["-DRK_CPP_MATVEC_BLAS"] : String[])...]
-                file, ll, ad, bc, library = (joinpath(dir, backend * ext)
-                    for ext in (".cpp", ".ll", ".ad.ll", ".bc", "." * Libdl.dlext))
-                write(file, join([sources; refused], "\n"))
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $ll`)
-                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ad`;
-                             stderr = joinpath(dir, "enzyme.log")))
-                run(`$opt -passes=default\<O2\> $ad -o $bc`)
-                run(`$clang -shared -fPIC $bc $(backend == "blas" ? ["-lblas"] : String[]) -o $library`)
-                handle = Libdl.dlopen(library)
+                handle = Libdl.dlopen(cpp_library(join([sources; refused], "\n"); dir, name = backend, flags,
+                                                  link_flags = backend == "blas" ? ["-lblas"] : String[], tools))
                 try
                     @testset "$name" for name in keys(PRODUCTS)
                         for sizes in ((0, 2, 3), (2, 0, 3), (2, 3, 0), (1, 1, 1), (2, 3, 4), (5, 4, 3), (17, 9, 11))

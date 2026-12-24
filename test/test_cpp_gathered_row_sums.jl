@@ -176,10 +176,7 @@ end
 # rows in place (`_lane_gathered_sum`). Each row's cotangent goes into the
 # table row it read.
 @testset "Ordinary reverse through a gathered row sum" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         source = cpp_source(gathered_total; want = :result, name = :gathered_total, runtime = :portable)
@@ -200,13 +197,7 @@ end
         }
         """
         mktempdir() do dir
-            file, primal, reverse, library = (joinpath(dir, name) for name in
-                ("driver.cpp", "primal.ll", "reverse.bc", "reverse." * Libdl.dlext))
-            write(file, source * "\n" * driver)
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source * "\n" * driver; dir))
             try
                 for (label, A, table, k) in cases()
                     size(A, 1) == length(k) && size(A, 2) == size(table, 2) &&

@@ -782,7 +782,12 @@ end
     @test read_scope(:(let; local x; x = y; x end)) === y
     @test env[:x] === x
     @test_throws "uninitialized local" read_scope(:(let; local x; x = x; x end))
-    @test_throws "local conversion" read_scope(:(let; local t::$(Float64); t = y; t end))
+    # An integer becomes the same real number, and a real no integer.
+    @test read_scope(:(let; local t::$(Float64); t = y; t end)).element === Float64
+    @test_throws "local conversion" read_scope(:(let; local t::$(Int); t = x; t end))
+    # A type belongs to the name in the whole scope, so it is given once.
+    @test read_scope(:(let; t::Float64 = x; t = y; t end)).element === Float64
+    @test_throws "repeated declaration of t" read_scope(:(let; t::Float64 = x; t::Int = y; t end))
     check = RK._AuthoredCallCheck{Tuple{Float64,Int},(:left,:right)}(())
     checked(f) = Expr(:let, Expr(:block), Expr(:block,
         Expr(:call, GlobalRef(RK, :_input_check), QuoteNode(f), :x, :y), :x))
@@ -3330,6 +3335,7 @@ import ReactiveKernels as RK
 import LinearAlgebra
 import LogExpFunctions
 import SpecialFunctions
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
 using ReactiveKernels: @kernel, @traceable, plate, scan, scalar_derivative_rule
 
 emit = RK.flatppl_source
@@ -3568,6 +3574,132 @@ end
     src = emit(returns, (x=[0.5, 3.0], s=0.7))
     for s in (0.7, -1.0)
         @test evaluate(src, (; x=[0.5, 3.0], s)) ≈ native(returns, (; x=[0.5, 3.0], s))
+    end
+end
+
+# A type on a local holds for every assignment to that name in its scope.
+@kernel typed_arm(x::Float64) = y = begin
+    if x > 0
+        z::Float64 = 2x
+        -z - exp(-z)
+    else
+        -Inf
+    end
+end
+@kernel untyped_arm(x::Float64) = y = begin
+    if x > 0
+        z = 2x
+        -z - exp(-z)
+    else
+        -Inf
+    end
+end
+@kernel typed_cells(x::Vector{Float64}) = y = plate(x) do v
+    if v > 0
+        z::Float64 = 2v
+        -z - exp(-z)
+    else
+        -Inf
+    end
+end
+@kernel typed_again(x::Float64) = y = begin
+    if x > 0
+        z::Float64 = 2x
+        z = z + 1.0
+        z * x
+    else
+        0.0
+    end
+end
+@kernel typed_vector(x::Vector{Float64}, s::Float64) = y = begin
+    if s > 0
+        z::Vector{Float64} = x .* s
+        sum(z)
+    else
+        0.0
+    end
+end
+@kernel typed_pair(x::Float64) = y = begin
+    if x > 0
+        (a::Float64, b) = (2x, 3x)
+        a * b
+    else
+        0.0
+    end
+end
+# Julia converts the integer to a real, in the other arm too.
+@kernel typed_count(x::Float64, n::Int) = y = begin
+    if x > 0
+        z::Float64 = n
+        x / z
+    else
+        0.0
+    end
+end
+@kernel typed_counts(n::Vector{Int}, s::Float64) = y = begin
+    if s > 0
+        z::Vector{Float64} = n
+        sum(z .* s)
+    else
+        0.0
+    end
+end
+@kernel typed_other(x::Float64, n::Int) = y = begin
+    if x > 0
+        z::Float64 = 2x
+    else
+        z = n
+    end
+    z isa Float64 ? z / 2 : -1.0
+end
+@kernel typed_narrow(x::Float64) = y = begin
+    if x > 0
+        z::Float32 = 2x
+        x * z
+    else
+        0.0
+    end
+end
+
+@testset "A local can have a declared type" begin
+    @test emit(typed_arm, (; x=1.5)).text == emit(untyped_arm, (; x=1.5)).text
+    xs = [1.5, 0.25, -2.0]
+    for k in (typed_arm, typed_again, typed_pair)
+        src = emit(k, (; x=1.5))
+        for x in xs
+            @test evaluate(src, (; x)) ≈ native(k, (; x))
+        end
+    end
+    @test evaluate(emit(typed_cells, (; x=xs); want=:y), (; x=xs)) ≈ native(typed_cells, (; x=xs); want=:y)
+    for k in (typed_count, typed_other)
+        src = emit(k, (x=1.5, n=3))
+        for x in xs
+            @test evaluate(src, (; x, n=3)) ≈ native(k, (; x, n=3))
+        end
+    end
+    src = emit(typed_vector, (x=xs, s=0.5))
+    for s in (0.5, -1.0)
+        @test evaluate(src, (; x=xs, s)) ≈ native(typed_vector, (; x=xs, s))
+    end
+    src = emit(typed_counts, (n=[2, 0, 5], s=0.5))
+    for s in (0.5, -1.0)
+        @test evaluate(src, (; n=[2, 0, 5], s)) ≈ native(typed_counts, (; n=[2, 0, 5], s))
+    end
+    # FlatPPL has no conversion that would change the value.
+    @test_throws "local conversion of" emit(typed_narrow, (; x=1.5))
+end
+
+@testset "The endpoints of the Gumbel law translate" begin
+    gumbel = Laws.gumbel
+    for want in (:logpdf, :logcdf, :cdf)
+        k = getproperty(gumbel, want)
+        have = (:location, :scale, :x)
+        d = (location=0.2, scale=0.7, x=1.1)
+        src = emit(k, d; have, want)
+        for x in (1.1, -0.4), scale in (0.7, 2.0)
+            e = (; location=0.2, scale, x)
+            @test evaluate(src, e) ≈ RK.prepare(k; have, want)(e...)
+        end
     end
 end
 
@@ -3888,6 +4020,10 @@ end
     L = RK.rk_cholesky_lower(K)
     out = L[1, 1]
 end
+@kernel rejecting_factor(K::Matrix{Float64}) = begin
+    L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+    out = L[1, 1]
+end
 
 @kernel two_sums(x::Vector{Float64}) = begin
     total = sum(x)
@@ -3937,7 +4073,9 @@ end
     @test_throws "LowerTriangular or UpperTriangular" text(solve_full, (K=A, y))
     @test_throws "square" text(factor_matrix, (; K=ones(2, 3)))
     @test_throws "incompatible" text(factor_density, (K=A, y=[1.0, 2.0]))
-    @test_throws "rk_try_cholesky_lower returns a flag" text(throwing_factor, (; K=A))
+    for k in (throwing_factor, rejecting_factor)
+        @test_throws "rk_try_cholesky_lower returns a flag" text(k, (; K=A))
+    end
 end
 
 @kernel built_blocks(D::Matrix{Float64}, Y::Matrix{Float64}, len::Float64) = begin

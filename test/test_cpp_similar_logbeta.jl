@@ -348,24 +348,16 @@ end
     end
 
     @testset "static Enzyme gradients" begin
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
         header = "boost/math/special_functions/digamma.hpp"
-        boost_flags, boost = cpp_boost(header; compiler = clang)
-        if !isfile(plugin) || clang === nothing || opt === nothing
+        boost_flags, boost = cpp_boost(header; compiler = cpp_library_tools().clang)
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         elseif !boost
             @test_skip cpp_boost_skip(header)
         else
             mktempdir() do dir
-                unit, primal, reverse, library =
-                    (joinpath(dir, f) for f in ("unit.cpp", "unit.ll", "unit.bc", "unit." * Libdl.dlext))
-                write(unit, cpp_source(beta_loss; want = :lp, name = :beta_loss, runtime = :portable, gradient = :x))
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $boost_flags -S -emit-llvm $unit -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
-                run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-                handle = Libdl.dlopen(library)
+                source = cpp_source(beta_loss; want = :lp, name = :beta_loss, runtime = :portable, gradient = :x)
+                handle = Libdl.dlopen(cpp_library(source; dir, flags = boost_flags))
                 try
                     native = prepare(beta_loss; want = :lp)
                     for x in ([0.7, 1.3, 1.3, 20.0, 20.0, 3.0, 9.5], [12.0, 0.2], [1e4, 1e-3, 1e4], [2.5, 2.5])

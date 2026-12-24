@@ -108,21 +108,12 @@ end
 # which registered Enzyme lacks, so the reference is the derivative's closed
 # form at 512 bits.
 @testset "C++ erfcx ordinary reverse" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         mktempdir() do dir
-            source = joinpath(dir, "reverse.cpp")
-            primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
-            write(source, cpp_source(erfcx64; want = :result, name = :erfcx64, gradient = :x, runtime = :portable) *
-                cpp_source(log_tail; want = :result, name = :log_tail, gradient = :x, runtime = :portable))
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $source -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(cpp_source(erfcx64; want = :result, name = :erfcx64, gradient = :x, runtime = :portable) *
+                cpp_source(log_tail; want = :result, name = :log_tail, gradient = :x, runtime = :portable); dir))
             try
                 gradient(name, x) = begin
                     value, dx = Ref(123.0), Ref(123.0)

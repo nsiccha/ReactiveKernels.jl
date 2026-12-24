@@ -297,10 +297,7 @@ const FORMS = ((name="broadcast", loss=matrix_loss, ordered=matrix_ordered, ragg
                 Libdl.dlclose(handle)
             end
 
-            plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-            clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-            opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-            if isempty(plugin) || clang === nothing || opt === nothing
+            if any(isnothing, cpp_library_tools())
                 @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
             else
                 reverse_driver = raw"""
@@ -311,12 +308,7 @@ const FORMS = ((name="broadcast", loss=matrix_loss, ordered=matrix_ordered, ragg
                                     enzyme_const, n, enzyme_dup, B, dB, enzyme_const, k, enzyme_const, active);
                 }
                 """
-                write(file, source * driver * reverse_driver)
-                primal, reverse = joinpath(dir, "primal.ll"), joinpath(dir, "reverse.bc")
-                run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-                run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-                handle = Libdl.dlopen(library)
+                handle = Libdl.dlopen(cpp_library(source * driver * reverse_driver; dir))
                 try
                     reverse_ptr = Libdl.dlsym(handle, :mb_reverse)
                     for ((A, B, active), (expected_A, expected_B)) in zip(fixtures, derivatives)

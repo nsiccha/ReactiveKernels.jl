@@ -166,24 +166,14 @@ end
 end
 
 @testset "checked singleton ordinary static reverse" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         specs = (scalar_coordinate, singleton_helper, singleton_guard, singleton_slice)
         source = join([cpp_source(spec; name=Symbol("g", i), runtime=:portable, gradient=:u)
                        for (i, spec) in enumerate(specs)], "\n")
         mktempdir() do dir
-            file, ll, ell, bc, library = (joinpath(dir, "only" * ext)
-                for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source; dir))
             try
                 for i in (1, 2, 4), n in (0, 1, 2, 17), value in (1.2, -3.4)
                     u, out, du = fill(value, n), Ref(91.0), fill(7.0, n)
