@@ -245,11 +245,13 @@ end
         @test get!(other, lvp_ragged.e) == 13.0
 
         # A value that holds one array twice.
-        twice = make(lvp_energy)(NamedTuple{(:pos, :mom)}(Tuple(fill([0.0], 2))))
-        copyto!(twice, make(lvp_energy)((pos = [1.0], mom = [2.0])))
+        program = make(lvp_energy)
+        twice = program(NamedTuple{(:pos, :mom)}(Tuple(fill([0.0], 2))))
+        copyto!(twice, program((pos = [1.0], mom = [2.0])))
         @test get!(twice, lvp_energy.p) == (pos = [1.0], mom = [2.0])
-        filled = make(lvp_ragged)(fill([0.0, 0.0], 3))
-        copyto!(filled, make(lvp_ragged)([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]))
+        program = make(lvp_ragged)
+        filled = program(fill([0.0, 0.0], 3))
+        copyto!(filled, program([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]))
         @test get!(filled, lvp_ragged.rows) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
 
         # In an array of anything, only the arrays are copied.

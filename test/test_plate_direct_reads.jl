@@ -184,18 +184,20 @@ end
 # keep their bounds check.
 @kernel row_next(g::Vector{Int}, alpha::Vector{Float64}) = begin
     cells = plate(g) do gi
-        k = gi
-        k += 1
-        alpha[k]
+        let k = gi
+            k += 1
+            alpha[k]
+        end
     end
     total::Float64 = sum(cells)
     return total
 end
 @kernel row_pair(g::Vector{Int}, alpha::Vector{Float64}) = begin
     cells = plate(g) do gi
-        k = gi
-        (k, m) = (k + 1, 2.0)
-        m * alpha[k]
+        let k = gi
+            (k, m) = (k + 1, 2.0)
+            m * alpha[k]
+        end
     end
     total::Float64 = sum(cells)
     return total
