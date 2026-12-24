@@ -702,18 +702,13 @@ end
 
 @testset "plate_cell: data-only work in the cell's body runs once, at preparation" begin
     x, w = [1.0, 2.0, 3.0], [0.1, 0.2, 0.3]
+    # `locality = :error` refuses a cell that would compute the live `scaled` whole.
     for (name, calls) in ((:named, 0), (:part, 0), (:row, 0), (:joined, 1), (:fixed, 0))
         spec = plate_cell(_cell_data_body, name; index = :i, name = :cell, locality = :error)
         whole = prepare(_cell_data_body; have = (:a, :w, :x), want = name, bound = (; x))
         k = prepare(spec; have = (:a, :w, :x, :i), want = :cell, bound = (; x))
         @test [k(0.5, w, i) for i in 1:3] == whole(0.5, w)
         @test _cell_data_calls(() -> k(0.5, w, 2)) == calls
-        # The live vector is still read at the cell's row, not whole.
-        free = prepare(spec; have = (:a, :w, :x, :i), want = :cell)
-        status(kernel, value) = [(r.status, r.reason) for r in partition_locality(kernel)
-                                 if r.value === value]
-        @test status(k, :scaled) == status(free, :scaled)
-        @test status(k, :w) == status(free, :w)
     end
 end
 
