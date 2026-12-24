@@ -133,6 +133,9 @@ end
 @inline _put!(out::Array, value, k) = (out[k] = value; nothing)
 @inline made(arena::Arena, ::typeof(fill), value::Number, dims::Integer...) = _filled(arena, value, dims)
 @inline made(arena::Arena, ::typeof(fill), value::Number, dims::Dims) = _filled(arena, value, dims)
+# Zeros in place of what stands in the storage.
+@inline made(arena::Arena, ::Type{A}, ::UndefInitializer, dims::Integer...) where {T<:Number,A<:Array{T}} = _filled(arena, zero(T), dims)
+@inline made(arena::Arena, ::Type{A}, ::UndefInitializer, dims::Dims) where {T<:Number,A<:Array{T}} = _filled(arena, zero(T), dims)
 for (f, entry) in ((:zeros, :zero), (:ones, :one))
     @eval @inline made(arena::Arena, ::typeof($f), dims::Integer...) = _filled(arena, $entry(Float64), dims)
     @eval @inline made(arena::Arena, ::typeof($f), dims::Dims) = _filled(arena, $entry(Float64), dims)

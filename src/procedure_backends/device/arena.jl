@@ -470,12 +470,13 @@ end
 @inline Base.:/(a::DeviceArray, x::Number) = a ./ x
 @inline Base.:\(x::Number, a::DeviceArray) = x .\ a
 # In the order of the entries. Without `init`, a sum or product starts at its
-# neutral element, and any other operation at the first entry.
+# neutral element, as does another operation where Julia has a result for no
+# entries, and any other at the first entry.
 @inline Base.mapreduce(f, op, a::DeviceArray; init = nothing) = _reduce(f, op, a, init)
 @inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
-@inline _reduce(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, a::DeviceArray{T}, ::Nothing) where {T} =
-    _fold(f, op, a, _neutral(op, Base.promote_op(f, T)), 1)
-@inline function _reduce(f, op, a::DeviceArray, ::Nothing)
+@inline function _reduce(f, op, a::DeviceArray{T}, ::Nothing) where {T}
+    start = _of_none(f, op, T)
+    start === nothing || return _fold(f, op, a, start, 1)
     length(a) == 0 && fail!(a.arena, EMPTY)
     _fold(f, op, a, f(a[1]), 2)
 end
@@ -494,6 +495,12 @@ end
 end
 @inline _neutral(op::Union{typeof(+),typeof(Base.add_sum)}, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
 @inline _neutral(op::Union{typeof(*),typeof(Base.mul_prod)}, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
+# What `mapreduce(f, op, T[])` is, or `nothing`.
+@inline _of_none(f, op, ::Type) = nothing
+@inline _of_none(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, ::Type{T}) where {T} = _neutral(op, Base.promote_op(f, T))
+@inline _of_none(f::Union{typeof(abs),typeof(abs2)}, ::typeof(max), ::Type{T}) where {T} = f(zero(T))
+@inline _of_none(::typeof(identity), ::typeof(&), ::Type{Bool}) = true
+@inline _of_none(::typeof(identity), ::typeof(|), ::Type{Bool}) = false
 include("along.jl")
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
 @inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)
@@ -686,6 +693,8 @@ The mark for the next cell then stands after that vector.
     map(_put_vector!, filled, at, vectors)
     _marks_after(arena, marks, vectors...), left
 end
+# What a call has taken since `marks` goes back, except for the arrays in its value.
+@inline returned(arena::Arena, marks::Tuple, value) = only(last(after_cell(arena, marks, Val(true), (), (), (value,), (value,))))
 @generated _gives_back(::Val{takes}, filled::Tuple, values::Tuple, left::Tuple) where {takes} =
     all(A -> A <: ArrayList || _keeps_no_array(A), fieldtypes(filled)) && _moves(left) &&
         (takes || any(A -> A <: ArrayList, fieldtypes(filled)) || any(T -> !_moves(T) || !isempty(_arrays(T, :x)), fieldtypes(values)))

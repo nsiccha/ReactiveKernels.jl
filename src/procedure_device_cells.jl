@@ -211,7 +211,8 @@ end
 # Calls that take storage for what has no name in the cell, as in `sum(2 .* x)`.
 _takes_storage(ex, callables) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _calls_storage(ex.args[1], callables) || any(a -> _takes_storage(a, callables), ex.args))
-_calls_storage(f::GlobalRef, callables) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at)
+_calls_storage(f::GlobalRef, callables) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at) ||
+    f == GlobalRef(@__MODULE__, :_call_traced)
 _calls_storage(f, callables) = Meta.isexpr(f, :ref, 2) && f.args[1] === _CALLABLES_ARG && f.args[2] isa Int && callables[f.args[2]] isa _InArena
 
 # The loop's body with `after_cell` at its end, and what stands before the loop.

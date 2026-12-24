@@ -787,6 +787,85 @@ end
     end
 end
 
+# Arrays that a function with a source makes, called once, in a plate, in a comprehension and
+# by another such function; and a quantile whose level the number of the cell gives.
+@traceable function wgsl_largest(x, a, b)
+    y = zeros(b - a + 1)
+    for k in 1:length(y)
+        y[k] = x[a+k-1]
+    end
+    m = y[1]
+    for k in 2:length(y)
+        m = max(m, y[k])
+    end
+    m
+end
+@traceable wgsl_squares(x, n) = [x[k]^2 for k in 1:n]
+@traceable wgsl_squared(x, n) = sum(wgsl_squares(x, n)) + sum(x .* 2)
+@traceable function wgsl_picked(x::AbstractVector{T}, at::Int...)::Vector{Float64} where {T}
+    y::Vector{T} = zeros(T, length(at))
+    for k in 1:length(at)
+        y[k] = x[at[k]]
+    end
+    y
+end
+@kernel wgsl_calls_makers(x::Vector{Float64}, a::Vector{Int64}, b::Vector{Int64}, levels::Vector{Float64}) = begin
+    out::Float64 = wgsl_largest(x, a[1], b[1])
+    in_cells = plate(a, b) do i, j
+        c::Float64 = wgsl_largest(x, i, j) - wgsl_squared(x, j)
+    end
+    in_entries::Vector{Float64} = [wgsl_squared(x, n) for n in b]
+    picked::Vector{Float64} = wgsl_picked(x, a[1], b[1], 2)
+    inside = plate(1:(length(a) * length(levels))) do j
+        k = div(j - 1, length(levels)) + 1
+        c::Float64 = quantile(x[a[k]:b[k]], levels[j - (k - 1) * length(levels)])
+    end
+end
+wgsl_plain(x, n) = sum([x[k] for k in 1:n])
+@kernel wgsl_calls_plain(x::Vector{Float64}) = begin
+    out::Float64 = wgsl_plain(x, 2)
+end
+@testset "wgsl_source: arrays made in a function" begin
+    want = (:out, :in_cells, :in_entries, :picked, :inside)
+    x, a, b, levels = [0.3, 0.1, 0.2, 0.4], [1, 3], [2, 4], [0.1, 0.9]
+    source = wgsl_source(wgsl_calls_makers, x, a, b, levels; shared = (:a, :b, :levels), want)
+    if rk_wgsl_available(source)
+        items = [x, [1.5, -0.5, 2.5, 0.25]]
+        natives = [prepare(wgsl_calls_makers; want)(y, a, b, levels) for y in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, items), a, b, levels), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, getindex.(natives, k)); rtol = 2e-6)
+        end
+    end
+    @test_throws "mark that function `@traceable`" wgsl_source(wgsl_calls_plain, x)
+end
+
+# A plate of vectors that is both kept and summed, and a reduction of no entries.
+@kernel wgsl_both_ways(x::Vector{Float64}, k::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = plate(k) do a
+        part = x .* a
+        part .+ 1
+    end
+    total::Vector{Float64} = sum(cells)
+    joined::Vector{Float64} = reduce(vcat, cells)
+    furthest::Int = maximum(abs, Int[])
+    distance::Float64 = maximum(abs, x)
+end
+@testset "wgsl_source: a plate that is kept and summed" begin
+    want = (:total, :joined, :furthest, :distance)
+    items = [([0.3, -0.7, 0.2], [0.5, 0.7]), ([1.5, -0.5, 0.25], [2.0, -1.0])]
+    source = wgsl_source(wgsl_both_ways, first(items)...; want)
+    if rk_wgsl_available(source)
+        natives = [prepare(wgsl_both_ways; want)(i...) for i in items]
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, first.(items)), k = reduce(vcat, last.(items))), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, getindex.(natives, k)); rtol = 2e-6)
+        end
+    end
+end
+
 # A loop of the method that keeps its arrays from pass to pass: they move in the storage.
 @kernel wgsl_moved(x::Vector{Float64}, v::Vector{Float64}, h::Float64) = begin
     y::Vector{Float64} = x .+ h .* v

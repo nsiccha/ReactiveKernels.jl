@@ -97,6 +97,22 @@ The shader is made from the code that Julia's compiler leaves for one item, once
 
 Loops, branches, comprehensions, plates, scans, broadcasts, reductions and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, also with `LowerTriangular` and `UpperTriangular`, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number where it is called at once, as in `(sin, cos)[k](x)`.
 
+A function of your own can make arrays if it is marked `@traceable` and the kernel calls it by its name:
+
+```@example webgpu
+@traceable function highest_mean(x, n)
+    means = [(x[k] + x[k+1]) / 2 for k in 1:n-1]
+    maximum(means)
+end
+@kernel smoothed(x::Vector{Float64}) = begin
+    top::Float64 = highest_mean(x, length(x))
+end
+smoothed_source = wgsl_source(smoothed, [0.3, 0.1, 0.2])
+nothing # hide
+```
+
+`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. Without the mark, a function that makes an array is refused. With it, these are refused still: a function that calls itself, one with keyword arguments or with defaults for its arguments, and an array that grows, as with `push!`.
+
 `wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
 
 ```@example webgpu

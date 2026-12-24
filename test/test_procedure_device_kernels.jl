@@ -602,8 +602,7 @@ plated_method(k, want, inputs) = Procedure(:plated; inputs = [n => typeof(a) for
         p, inputs = plated_method(plated_once, want, (x, rows, k)), (x, rows, k)
         alone = prepare_nonallocating(p)
         @test all(map(isapprox, Tuple(length(want) == 1 ? (alone(inputs...),) : alone(inputs...)), Tuple(length(want) == 1 ? (interpret(p, inputs...),) : interpret(p, inputs...))))
-        # The values are right where the cells are also summed, but that still allocates.
-        :both_total in want || @test bytes_of(alone, inputs) == 0
+        @test bytes_of(alone, inputs) == 0
     end
     # A cell more takes a vector more, also with a plate in the cell.
     for want in (:both_joined, :inside_joined)
@@ -722,6 +721,116 @@ struct PlainBuffer <: AbstractVector{Float64} end
     alone = prepare_nonallocating(p; externals = (; f = D.OnArrays(w -> sum(sum, w), example)))
     @test alone([[5.0, 6.0], [7.0]]) == 18 && example == [[1.0, 2.0], [3.0]]
     @test D.FlatLists(Vector{Float64}[]).entries == Float64[] && SlotLists([Vector{Int}[], [[1], [2, 3]]])[2] == [[1], [2, 3]]
+end
+
+# Arrays that a function with a source makes: with a loop after `zeros`, in a comprehension,
+# by broadcasting, in a function it calls, and as its result. Some have a declared type, a
+# type of the call, any number of arguments, or the name of another function in the kernel.
+@traceable function device_largest(x, a, b)
+    y = zeros(b - a + 1)
+    for k in 1:length(y)
+        y[k] = x[a+k-1]
+    end
+    m = y[1]
+    for k in 2:length(y)
+        m = max(m, y[k])
+    end
+    m
+end
+@traceable device_squares(x, n) = [x[k]^2 for k in 1:n]
+@traceable device_squared(x, n) = sum(device_squares(x, n)) + sum(x .* 2)
+@traceable device_mean(x::V, others::Vararg{Int}) where {V<:Vector{Float64}} = sum(x) / length(x)
+@traceable function device_reversed(x::Vector{Float64})
+    y = Vector{Float64}(undef, length(x))
+    for k in 1:length(x)
+        y[k] = x[end-k+1] - device_mean(x)
+    end
+    y
+end
+@traceable function device_picked(x::AbstractVector{T}, at::Int...)::Vector{Float64} where {T}
+    length(at) == 0 && return zeros(1)
+    y::Vector{T} = zeros(T, length(at))
+    for k in 1:length(at)
+        y[k] = x[at[k]]
+    end
+    y .*= 2
+    y
+end
+@traceable device_picked(x::Vector{Int}, at::Int...) = [x[1], length(at)]
+# Of two methods the one without the mark is what Julia calls for a `Float64`.
+@traceable device_either(x, y) = sum([v + y for v in x])
+device_either(x, y::Float64) = y
+@traceable device_factorial(n) = n <= 1 ? sum(ones(1)) : n * device_factorial(n - 1)
+@kernel calls_makers(x::Vector{Float64}, a::Vector{Int}, b::Vector{Int}) = begin
+    largest::Float64 = device_largest(x, a[1], b[1])
+    in_cells = plate(a, b) do i, j
+        c::Float64 = device_largest(x, i, j) - device_squared(x, j)
+    end
+    picked::Vector{Float64} = device_picked(x, a[1], b[1], 2)
+    in_lists::Vector{Vector{Float64}} = plate(a) do i
+        device_picked(x, i, 2)
+    end
+    joined::Vector{Float64} = reduce(vcat, in_lists)
+    of_none::Float64 = sum(device_picked(x)) + sum(device_picked(a, 1, 2))
+    in_entries::Vector{Float64} = [device_squared(x, n) for n in b]
+    turned::Vector{Float64} = device_reversed(x)
+    mean::Float64 = device_mean(x)
+    named::Float64 = let device_squares = (y, n) -> y[n]
+        device_squares(x, 2) + device_squared(x, 1)
+    end
+    either::Float64 = device_either(x, 2.0) + device_either(x, 2)
+end
+# The one without the mark takes no array but Julia's own.
+@traceable device_unmarked(x::AbstractVector) = sum([v for v in x])
+device_unmarked(x::Vector{Float64}) = -sum(x)
+@kernel calls_unmarked(x::Vector{Float64}) = begin
+    out::Float64 = device_unmarked(x)
+end
+@kernel calls_itself(n::Int) = begin
+    out::Float64 = device_factorial(n)
+end
+@testset "arrays made in a function" begin
+    x, a, b = [0.3, 0.1, 0.2, 0.4], [1, 3], [2, 4]
+    for want in (calls_makers.want_names..., :in_lists)
+        p = plated_method(calls_makers, (want,), (x, a, b))
+        alone, expected = prepare_nonallocating(p), interpret(p, x, a, b)
+        @test alone(x, a, b) == expected
+        @test alone(x, a, b) == expected && bytes_of(alone, (x, a, b)) == 0
+    end
+    # What a call takes goes back: ten cells need no more than one, but for their results.
+    entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]
+    @test entries(:in_cells, 10) - entries(:in_cells, 1) == 9
+    @test entries(:joined, 10) - entries(:joined, 1) == 9 * 2
+    # A step of the method itself calls the function.
+    p = Procedure(:steps; inputs = [:x => V, :n => Int], outputs = (:y,), types = (; y = V),
+        body = [Call(:y, External(:squares; inputs = (V, Int), outputs = (V,)), (:x, :n))])
+    alone = prepare_nonallocating(p; externals = (; squares = device_squares))
+    @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
+    @test_throws "mark it `@traceable`" prepare_nonallocating(plated_method(calls_unmarked, (:out,), (x,)))(x)
+    # A function that calls itself is Julia's own.
+    @test prepare_nonallocating(plated_method(calls_itself, (:out,), (4,)))(4) == 24
+end
+
+# Reductions of no entries that have a result in Julia, and one that has none.
+@kernel of_no_entries(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    furthest::Int = maximum(abs, Int[])
+    distance::Float64 = maximum(abs, x)
+    squared::Float64 = maximum(abs2, x .- 1)
+    columns::Matrix{Float64} = maximum(abs, m; dims = 1)
+    every::Bool = reduce(&, x .> 0)
+    some::Bool = reduce(|, x .> 0)
+end
+@kernel largest_of(x::Vector{Float64}) = begin
+    top::Float64 = maximum(x)
+end
+@testset "reductions of no entries" begin
+    for inputs in ((Float64[], zeros(0, 3)), ([-3.0, 2.0], [1.0 -2.0; -3.0 0.5])), want in of_no_entries.want_names
+        p = plated_method(of_no_entries, (want,), inputs)
+        alone = prepare_nonallocating(p)
+        @test alone(inputs...) === interpret(p, inputs...) || alone(inputs...) == interpret(p, inputs...)
+        @test bytes_of(alone, inputs) == 0
+    end
+    @test_throws "" prepare_nonallocating(plated_method(largest_of, (:top,), (x = Float64[],)))(Float64[])
 end
 
 end

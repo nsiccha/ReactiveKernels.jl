@@ -4310,8 +4310,9 @@ function _traceable_definition(def, mod::Module)
         push!(wheres, signature.args[2:end])
         signature = signature.args[1]
     end
+    result = nothing
     signature isa Expr && signature.head === :(::) && length(signature.args) == 2 &&
-        (signature = signature.args[1])
+        ((signature, result) = signature.args)
     signature isa Expr && signature.head === :call && !isempty(signature.args) ||
         throw(ArgumentError("@traceable expects a method definition, $usage; got `$(def)`."))
     callee = signature.args[1]
@@ -4346,6 +4347,8 @@ function _traceable_definition(def, mod::Module)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
+    result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
+        append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
     esc(Expr(:block, _documentable(native), ignored..., source..., callee))
 end
 
@@ -4439,6 +4442,29 @@ _traceable_source(@nospecialize(args...)) = nothing
 # Separate from positional source: source readers that do not bind keywords
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
+
+# The declared type of a method's result, `f(x)::Float64 = …`, as a record of the same
+# kind with the type in place of the body. A method without one has no record.
+_traceable_result(@nospecialize(args...)) = nothing
+
+# Every record of `f` in one of these registries. Only what does not depend on the types
+# of the arguments is meant to be read (the names, the body, the module, the signature),
+# so each method is called with `Union{}` for every type that it matches.
+function _recorded_sources(@nospecialize(f), registry)
+    records = Tuple[]
+    for m in methods(registry, Tuple{Type{typeof(f)},Vararg{Any}})
+        signature = Base.unwrap_unionall(m.sig)
+        length(signature.parameters) >= 2 && signature.parameters[2] == Type{typeof(f)} ||
+            continue
+        last = signature.parameters[end]
+        fixed = length(signature.parameters) - 2 - Base.isvarargtype(last)
+        count = Base.isvarargtype(last) && isdefined(last, :N) && last.N isa Int ? last.N : 0
+        record = Base.invoke(registry, Base.tuple_type_tail(m.sig), typeof(f),
+                             ntuple(_ -> Union{}, fixed + count)...)
+        record isa Tuple && length(record) >= 6 && push!(records, record)
+    end
+    records
+end
 
 """
     _traceable_arguments(source, args, group) -> Vector or nothing

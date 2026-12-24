@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.290
+
+- A `@traceable` function that a kernel calls by its name makes its arrays in the item's
+  storage, in the device form and in a WebGPU shader: with `zeros`, a comprehension or
+  broadcasting, also in a `plate` and in a `@traceable` function that it calls. What a
+  call takes goes back when it returns, except for an array that it returns. Before,
+  `prepare_nonallocating` allocated on every call and `wgsl_source` refused the kernel.
+  For a function without `@traceable`, the refusal now says what to do.
+- A `plate` with a vector per cell can be kept and summed in the same kernel without
+  allocation, and in a WebGPU shader.
+- `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
+  have Julia's result in the device form and in a shader. Before, the item failed.
+
 ## 0.2.289
 
 - `wgsl_source` and the device form take lists of vectors of different lengths,
