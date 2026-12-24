@@ -24,12 +24,16 @@ are recorded in the git history only.
 
 ## 0.2.304
 
-- **Faster** modules of `jax_source`. Export a module again to get this. The results do not change.
+- **Faster** modules of `jax_source`. Export a module again to get this.
   - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
     `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
     with the square of the length.
   - `prepare_data` lays out a list of data matrices for a plate that multiplies each of them,
     `X * beta`, if they have one number of columns. Every call looked up all their entries.
+  - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
+    vmapped chains) run one by one instead of in Diffrax's joint loop. With 256 cells a value took
+    16.6 ms and takes 3.8, a gradient 17.1 and 7.6. The last digits can change, and compiling
+    takes longer. `RK_JAX_ODE_KERNEL=off` keeps Diffrax.
 
 ## 0.2.303
 

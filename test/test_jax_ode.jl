@@ -592,6 +592,47 @@ end
     end
 end
 
+# On a CPU many Float64 solves side by side are faster per lane, a few in Diffrax. The number
+# of solves decides, plate cells times vmapped chains: 16 or more run per lane.
+@testset "the number of solves chooses the solver on a CPU" begin
+    if _JAX_ODE_PALLAS
+        native = prepare(jax_ode_cells; have = (:u, :doses, :times), want = :total)
+        file = joinpath(mktempdir(), "cells.py")
+        write(file, jax_source(jax_ode_cells; have = (:u, :doses, :times), want = :total, data = (:doses, :times)))
+        program = """
+            import importlib.util, sys
+            import jax, jax.numpy as jnp, numpy as np
+            jax.config.update('jax_platforms', 'cpu')
+            spec = importlib.util.spec_from_file_location('cells', $(_rk_py(file)))
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            m._RK_LANE_DEBUG = steps = []
+            for cells, chains in ((15, 1), (16, 1), (1, 1), (5, 3), (5, 4)):
+                doses = np.array([80.0 + 10 * i for i in range(1, cells + 1)])
+                times = [np.array([0.5 + 0.75 * k for k in range(2 + i % 4)]) for i in range(1, cells + 1)]
+                data = m.prepare_data(doses=doses, times=times)
+                f = lambda u: m.kernel(u, **data)
+                us = jnp.asarray([[0.1, -0.3, 1.0]] * chains)
+                values, grads = jax.jit(jax.vmap(jax.value_and_grad(f)) if chains > 1 else jax.value_and_grad(f))(
+                    us if chains > 1 else us[0])
+                jax.effects_barrier()
+                print(len(steps) > 0, repr(float(jnp.ravel(values)[-1])), *(repr(float(g)) for g in jnp.ravel(grads)[-3:]))
+                steps.clear()
+            """
+        rows = split.(split(withenv(() -> readchomp(`$RK_JAX_PYTHON -c $program`), "RK_JAX_ODE_KERNEL" => nothing), '\n'))
+        @test first.(rows) == ["False", "True", "False", "False", "True"]
+        backend, u = AutoEnzyme(; mode = Enzyme.Reverse), [0.1, -0.3, 1.0]
+        for (row, cells) in zip(rows, (15, 16, 1, 5, 5))
+            data = jax_ode_case(cells)
+            query = x -> native(x, data.doses, data.times)
+            @test parse(Float64, row[2]) ≈ query(u) rtol = 1e-8
+            @test parse.(Float64, row[3:end]) ≈ gradient(query, backend, u) rtol = 1e-6
+        end
+    else
+        @test_skip false
+    end
+end
+
 # Pallas' interpreter also runs a kernel that Triton refuses to compile: Triton
 # takes `select_n` only with two cases and a bool predicate, and a branch in a
 # right-hand side once picked with an int32 one. So this reads the jaxpr of
