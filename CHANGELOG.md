@@ -31,16 +31,18 @@ are recorded in the git history only.
   from an example with 10 steps is right for 1,000. What is read later stays, also through
   another name, a tuple or a view. A loop keeps everything, as before, where its code does
   not show what is read later: with a list or a `Ref` of arrays, with a name that only some
-  passes give a value, or when a comprehension, another function or a `try` is written in
-  the same statement as the loop. So does a density whose gradient is taken.
+  passes give a value, or with a `try` or a function that has a name, as `f = v -> v / i`,
+  in the same statement. So does a density whose gradient is taken, and a loop inside of a
+  `@traceable` function, until that returns.
 - `sum`, `prod`, `maximum`, `minimum`, `extrema` and `mapreduce` of a view, a reshaped array
   or `x'` compile for a graphics card, also when only a run tells how long the view is. The
   largest entry of an empty view ends its item and no other one. A reduction can also go
   along two axes at once, `sum(x; dims = (1, 2))`. On a processor the sum of a view
   takes less time than before, for a large view with gaps about a fifth of it.
-- `launch!` on a processor, without a backend, runs a method about as fast as
-  `prepare_nonallocating` does for each item. It was several times slower. A method that
-  keeps values from launch to launch (`keep`) runs as before.
+- `launch!` on a processor, without a backend, was several times slower than
+  `prepare_nonallocating` for each item. Now it takes about the same time, and 1.4 times
+  that for a loop in a kernel which has 100 numbers to move and little else to do in each
+  pass. A method that keeps values from launch to launch (`keep`) runs as before.
 - A `@traceable` function that a kernel calls by its name makes its arrays in the item's
   storage, in the device form and in a WebGPU shader: with `zeros`, a comprehension or
   broadcasting, also in a `plate`, in `f.(x)` and in a `@traceable` function that it
