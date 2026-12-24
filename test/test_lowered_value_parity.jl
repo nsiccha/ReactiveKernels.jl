@@ -50,6 +50,10 @@ end
     e::Float64 = sum(abs2, p.pos) + sum(abs2, p.mom)
     return e
 end
+@kernel lvp_mixed(p::Vector{Any}) = begin
+    e::Float64 = sum(p[1])
+    return e
+end
 @kernel lvp_tail(x::Vector{Float64}) = begin
     q = view(x, 2:3)
     e::Float64 = sum(q)
@@ -247,6 +251,13 @@ end
         filled = make(lvp_ragged)(fill([0.0, 0.0], 3))
         copyto!(filled, make(lvp_ragged)([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]))
         @test get!(filled, lvp_ragged.rows) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+
+        # In an array of anything, only the arrays are copied.
+        mixed = make(lvp_mixed)(Any[[1.0, 2.0], Base])
+        other = copy(mixed)
+        mutate!(q -> (q[1][1] = 10.0), other, lvp_mixed.p)
+        @test (get!(mixed, lvp_mixed.e), get!(other, lvp_mixed.e)) == (3.0, 12.0)
+        @test get!(other, lvp_mixed.p)[2] === Base
 
         # Views keep their type, in a copy, a checkpoint and a frozen value.
         x = [1.0, 2.0, 3.0]

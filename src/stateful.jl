@@ -1004,21 +1004,33 @@ end
 _copy_slot_value(value) = value
 _copy_slot_value(value::Union{Tuple,NamedTuple}) = map(_copy_slot_value, value)
 function _copy_slot_value(value::AbstractArray)
-    # Copied as a whole, views that share an array share its one copy.
-    _slot_holds_arrays(eltype(value)) && return deepcopy(value)::typeof(value)
+    T = eltype(value)
+    if !_slot_holds_arrays(T)
+        result = copy(value)
+        return result isa typeof(value) ? result : deepcopy(value)::typeof(value)
+    end
+    # Arrays of numbers are copied as a whole: views that share an array share its
+    # one copy. Other entries go one by one, as what is no array stays the same.
+    value isa Array && !(T <: AbstractArray && isconcretetype(T) && isbitstype(eltype(T))) ||
+        return deepcopy(value)::typeof(value)
     result = copy(value)
-    result isa typeof(value) ? result : deepcopy(value)::typeof(value)
+    for i in eachindex(value)
+        isassigned(value, i) && (result[i] = _copy_slot_value(value[i]))
+    end
+    result
 end
 # Whether an array of this element type can hold an array.
 _slot_holds_arrays(T) = !isbitstype(T) &&
     (!isconcretetype(T) || T <: Union{AbstractArray,Tuple,NamedTuple})
+const _SlotView = Union{SubArray,Base.ReshapedArray,Base.ReinterpretArray,PermutedDimsArray,
+                        LinearAlgebra.Adjoint,LinearAlgebra.Transpose}
 
 # The same into the arrays `destination` already has. An array of arrays gets
 # new ones: its entries may be one array (`fill(zeros(2), 3)`), which would keep
 # only the last entry written. So does a view, whose array another value may hold.
 _copy_slot_value!(destination, source) = _copy_slot_value(source)
 function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
-    axes(destination) == axes(source) && parent(destination) === destination &&
+    axes(destination) == axes(source) && !(destination isa _SlotView) &&
         !_slot_holds_arrays(eltype(source)) || return _copy_slot_value(source)
     copyto!(destination, source)
 end
