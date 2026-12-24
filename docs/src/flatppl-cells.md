@@ -54,6 +54,29 @@ cell is empty. The same holds for `vcat(a, a .* xs)` within a cell, which
 joins scalars and vectors. Per-cell sums of the other operations accept
 empty cells beside nonempty ones.
 
+## Give each cell a small vector
+
+A dotted call that returns a vector makes one for each row, such as the weights
+of a mixture that differ by row. A plate then takes one of them per cell. All rows
+need the same number of entries.
+
+```@example flatppl_cells
+@kernel mixture_rows(y::Vector{Float64}, w::Vector{Float64}, m::Vector{Float64}) = begin
+    weights = vcat.(1 .- w, w)
+    logp = plate(y, weights) do v, r
+        log(r[1] * exp(-0.5 * (v - m[1])^2) + r[2] * exp(-0.5 * (v - m[2])^2))
+    end
+end
+rows = (y=[0.4, -1.0, 2.0], w=[0.2, 0.7, 0.5], m=[-1.0, 1.5])
+mixed = ReactiveKernels.flatppl_source(mixture_rows, rows)
+@assert mixed.dims == (3,)
+print(mixed)
+```
+
+`vcat(1 - p, p)` or `[1 - p, p]` within the cell works too, as does a helper
+that returns such a vector. In the cell, the row is a vector: read its entries,
+sum it or combine it with other vectors of its length.
+
 ## Form a matrix in each cell
 
 A cell can form a matrix from its own values, or from a shared matrix and a
