@@ -3387,7 +3387,7 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
         # The arm is one statement as written, so it may write into its arrays:
         # it stays whole, for its parts would run in no fixed order.
         locals = Set{Symbol}(first(d) for d in _kernel_enclosing_declarations(arm.args, ()))
-        any(s -> !isempty(_written_values(s, mod, union(names, locals))) || _writes_somewhere(s, mod), arm.args) &&
+        _any_of(s -> !isempty(_written_values(s, mod, union(names, locals))) || _writes_somewhere(s, mod), arm.args) &&
             return nothing
         bind_arguments || _kernel_check_cell_statements(arm, names, "a plate cell branch", mod)
     end

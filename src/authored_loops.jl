@@ -175,7 +175,7 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
         # `out[i] = …` makes an entry; its right side reads the others.
         entry = Meta.isexpr(statement, :(=), 2) ? statement.args[1] : nothing
         Meta.isexpr(entry, :(::), 2) && (entry = entry.args[1])
-        makes = Meta.isexpr(entry, :ref) && entry.args[1] in outputs
+        makes = Meta.isexpr(entry, :ref) && _symbol_in(entry.args[1], outputs)
         _check_statement_writes(makes ? statement.args[2] : statement, mod, values, name ->
             name in outputs ? "whose entries the loop makes once each" :
             name in made ? "which another statement makes" :
