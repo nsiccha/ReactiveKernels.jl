@@ -66,6 +66,7 @@ function _js_function_call(ir::_JsIR, f::typeof(rk_ode_rk45_tol), args, T)
     dy = _js_call!(kir, g, rargs, RT)
     code = _js_runtime(mod, dy).code
     _js_flush!(kir)
+    _js_finish!(inner, code)
     pop!(mod.scopes)
     pop!(mod.stack)
     union!(fn.taken, inner.taken)

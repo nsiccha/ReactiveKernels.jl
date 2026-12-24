@@ -325,6 +325,17 @@ function _source_plate_split(p::Plan, shared_types; kwargs...)
     _PlateInvariantSplit(shared, row, outputs, left, setdiff(split.late_shared, late), false)
 end
 
+# The same split of a scan's step, for a scan without `history` whose arguments
+# have `types`: the carry and the sequences' elements are per step, the other
+# arguments shared. A backend runs `shared` once, ahead of the loop of a scan
+# with at least one step, where the carry is still the scan's seed. Native code
+# does the same with the parts of `_scan_split_shared`.
+function _source_scan_split(op::_AuthoredScanOp{K,A}, types) where {K,A}
+    all_types = Any[T isa Type && T <: Base.RefValue ? eltype(T) : T for T in _scan_step_argument_types(op, types)]
+    steps = length(all_types) - count(i -> i in A, 2:length(types))
+    _source_plate_split(op.kernel.plan, Any[k > steps ? T : nothing for (k, T) in enumerate(all_types)]; all_types)
+end
+
 # The values a source backend computes in a plate's first cell alone, and holds
 # for the others: the shared work `split` leaves in the cell of plan `body`.
 # One with several results, a nested plate or scan, or a recipe without inputs
