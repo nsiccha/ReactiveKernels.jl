@@ -8,8 +8,9 @@
 #   `_js_linalg_call` (`js_linalg.jl`):    matrix arithmetic
 #   `_js_functions_call` (`js_functions.jl`): comparison predicates, searches,
 #                                           mapped reductions, windows, `merge`, `abs2`
+#   `_js_position_call` (`js_positions.jl`): positions in a matrix and what gives them
 
-const _JS_FAMILIES = (_js_array_call, _js_iter_call, _js_linalg_call, _js_functions_call)
+const _JS_FAMILIES = (_js_position_call, _js_array_call, _js_iter_call, _js_linalg_call, _js_functions_call)
 const _JS_FAMILY_FUNCTIONS = (
     Base.vect, getindex, size, length, axes, firstindex, lastindex, copy,
     hvcat, hcat, Base.typed_hvcat, Base.typed_hcat, _native_hvcat, _native_hcat, setindex!,

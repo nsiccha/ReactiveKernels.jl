@@ -784,7 +784,7 @@ const _LoweredOnlyOp = Union{_AuthoredPlateOp,_AuthoredPlateCellOp,_AuthoredScan
 function _lhs_symbols!(symbols::Set{Symbol}, lhs)
     lhs isa Symbol && return push!(symbols, lhs)
     lhs isa Expr || return symbols
-    if lhs.head === :(::)
+    if lhs.head === :(::) || lhs.head === :...
         _lhs_symbols!(symbols, lhs.args[1])
     elseif lhs.head === :tuple
         foreach(item -> _lhs_symbols!(symbols, item), lhs.args)
@@ -11293,7 +11293,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     # Julia's macro hygiene resolves globals in `context` while preserving
     # lexical scopes, rather than guessing which symbols in the body are free names.
     qualified = _single_loop_iterations(macroexpand(context, Expr(:macrocall,
-        native_context, LineNumberNode(0), ast)))
+        native_context, LineNumberNode(0), _split_slurping(ast))))
     # Hygiene renames every local through the global `gensym` counter again.
     qualified = _canonical_locals(_native_parameter_names(ast, qualified))
     native = Base.invokelatest(RuntimeGeneratedFunction, cache_module, cache_module, qualified)

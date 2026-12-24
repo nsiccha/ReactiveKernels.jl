@@ -172,29 +172,6 @@ The next call writes over the arrays it returned, so copy what must survive, and
 
 ## Many runs at once, without allocation
 
-`ReactiveKernels.ProceduresDevice` runs a method for many items in storage that is set aside first. A run allocates nothing and throws nothing, which is what a GPU kernel needs. It is optional: ordinary Julia stays the default.
-
-`storage_needed` runs the method once and measures how many entries one item takes. `prepare_device` sets that aside for every item, here four. `launch!` runs them all. Arrays hold one item per column, a vector of numbers holds one number per item, and `Shared` marks an array that all items read.
-
-```@example methods
-using ReactiveKernels.ProceduresDevice
-
-items = 4
-qs, ps = [1.0 0.5 0.0 -1.0; 0.0 0.2 0.4 0.6], zeros(2, items)
-storage = storage_needed(trajectory, qs[:, 1], ps[:, 1], stiffness, 0.1, 5)
-many = prepare_device(trajectory, items; storage)
-failures = zeros(Int, items)
-results = (zeros(2, items), zeros(2, items), zeros(items))
-launch!(many, failures, results, (qs, ps, Shared(stiffness), 0.1, [5, 1, 0, 9]))
-@assert all(iszero, failures)
-@assert results[1][:, 1] ≈ interpret(trajectory, qs[:, 1], ps[:, 1], stiffness, 0.1, 5).q
-results[3]
-```
-
-Each item takes its own number of steps. `failures` holds 0 for an item that succeeded, a position in `error_sites(trajectory)` for a failure the method states, and a negative number when an array operation failed: -1 means that the storage ran out, so measure with the largest inputs.
-
-On a GPU, load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density, which Enzyme takes inside the kernel. It needs `derivatives = true`. A density with more inputs is called with them, as in `slope(q, step, label)`: `q` comes first, and the others are numbers. Its elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
-
-A gradient can also be made between the kernels, for all items at once: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside: an HMC transition of up to 20 steps took 52 ms that way and 3 ms with `DeviceGradient`.
+`ReactiveKernels.ProceduresDevice` runs a method for many items in storage that is set aside first, on a CPU or as the kernel of a GPU. [Methods for many items at once](procedures-devices.md) shows how.
 
 The [reference page](procedures-api.md) lists every step and function.

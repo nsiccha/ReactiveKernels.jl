@@ -289,4 +289,20 @@ end
     @test_throws r"a broadcast into one indexed entry" cpp_source(k_r_entry; want = :y, runtime = :portable)
 end
 
+# An array on the right is computed once, not again for each check and entry.
+@kernel stored_array(x::Vector{Float64}, j::Int64) = y = begin
+    M = zeros(length(x), 3)
+    M[:, j] .= cumsum(x)
+    sum(M)
+end
+@kernel added_array(x::Vector{Float64}, j::Int64) = y = begin
+    M = zeros(length(x), 3)
+    M[:, j] .+= cumsum(x)
+    sum(M)
+end
+@testset "cpp_source: an array stored into a slice is computed once" begin
+    for spec in (stored_array, added_array), runtime in (:exceptions, :portable)
+        @test count("cumsum_length = ", cpp_source(spec; want = :y, runtime)) == 1
+    end
+end
 end

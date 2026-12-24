@@ -89,9 +89,11 @@ mutable struct _JsModule
     scopes::Vector{Set{String}}
     # Whether the module writes into an array: `vec(m)` then shares `m`'s entries.
     stores::Bool
+    total::Set{String}  # translated Julia functions that raise no error
 end
 _JsModule() = _JsModule(String[], Dict{Any,Tuple{String,Any}}(), Dict{String,Tuple{Bool,BitVector}}(),
-                        Set{String}(), Set{Symbol}(), String[], Set{String}(), Set{String}[], false)
+                        Set{String}(), Set{Symbol}(), String[], Set{String}(), Set{String}[], false,
+                        Set{String}())
 
 mutable struct _JsFn
     mod::_JsModule
@@ -761,6 +763,7 @@ _js_isvector_type(::Any) = false
 _js_isvector_type(::Type{BitVector}) = true
 _js_isvector_type(::Type{Vector{E}}) where {E} = E in (Float64, Int64, Bool) || _js_isvector_type(E)
 _js_isvector(v) = _js_isvector_type(_js_type(v))
+_js_same_vector(@nospecialize(A), @nospecialize(B)) = A === B || A in (BitVector, Vector{Bool}) && B in (BitVector, Vector{Bool})
 # Numerical array helpers operate on scalar elements; indexing and iteration
 # also accept nested vectors, whose entries remain arrays (possibly ragged).
 _js_isflatvector(v) = _js_isvector(v) && eltype(_js_type(v)) <: _JsMatrixElement
@@ -793,7 +796,10 @@ _js_number_tuple(S, T) = T <: _JsNumber && _js_uniform_tuple(S, T)
 _js_plate_element(T) = _js_runtime_type(T) ||
     (T isa DataType && isconcretetype(T) && T <: Union{Tuple,NamedTuple} &&
      all(_js_plate_element, fieldtypes(T)))
-_js_isanyvector_type(T) = _js_isvector_type(T) || (T isa DataType && T <: Vector && _js_plate_element(eltype(T)))
+_js_isanyvector_type(T) = _js_isvector_type(T) ||
+    (T isa DataType && T <: Vector && (_js_plate_element(eltype(T)) || _js_position(eltype(T))))
+# A position in an array (`js_positions.jl`).
+_js_position(T) = T isa DataType && T <: CartesianIndex && isconcretetype(T)
 _js_isanyvector(v) = _js_isanyvector_type(_js_type(v))
 _js_vector_view(v) = v isa _JsStruct && v.T === view && length(v.fields) == 2
 _js_gather_view(v) = v isa _JsStruct && v.T === _readonly_gather
@@ -900,6 +906,7 @@ mutable struct _JsIR
     returned::Vector{Any}
     sparams::Core.SimpleVector     # the method's static parameters (`where T`)
     labels::Dict{Int,String}       # unique within the enclosing JS function
+    read::Vector{String}           # the code of the current statement's operands that may raise
 end
 
 # Julia 1.10's typed code reads a slot of narrowed type as a `TypedSlot`.
@@ -913,7 +920,10 @@ function _js_operand(ir::_JsIR, x)
         v = ir.ssa[x.id]
         v === nothing && _js_error(mod, "internal: SSA value %", x.id, " read before its definition")
         k = findfirst(==(x.id), ir.pending)
-        k === nothing || deleteat!(ir.pending, k)
+        if k !== nothing
+            deleteat!(ir.pending, k)
+            _js_each_part(p -> _js_raises(ir.fn.mod, p) && push!(ir.read, p.code), v)
+        end
         return v
     elseif x isa Core.SlotNumber || x isa Core.Argument || _js_typedslot(x)
         n = x isa Core.Argument ? x.n : x.id
@@ -959,10 +969,124 @@ function _js_narrow(v, T)
     _JsVal(v.code, RT, false, nothing, v.pure, v.prec, v.ref, v.bigint, v.param)
 end
 
+# --- when a value is computed ---------------------------------------------------------------
+#
+# Julia computes every operand of a call, in order, before the call, and an
+# error raised there ends the kernel whether or not the call reads the operand.
+# A value read once stays JavaScript code and is written where it is read, so
+# three rules keep Julia's evaluation:
+#
+# - An operand whose code can raise an error is computed ahead of code that may
+#   skip it: a branch of `? :`, the right side of `&&`, `||` and `??`, a loop
+#   that may run no pass (`_js_strict!`, `_js_numbers_first!`).
+# - One that the translation does not read (`zero(log(x))`, an unused value) is
+#   computed as a statement (`_js_unread!`).
+# - Calls that raise run in Julia's order (`_js_in_order!`).
+#
+# Code that cannot raise stays where it is read, also in a branch that skips it.
+
+# A runtime helper that raises no error: neither it nor those it calls throw.
+function _js_total_runtime(s::Symbol)
+    code, uses = get(_JS_RUNTIME, s) do
+        return "throw ", Symbol[]
+    end
+    !occursin("throw ", code) && all(_js_total_runtime, uses)
+end
+
+# Whether evaluating JavaScript code of this module can raise an error: whether
+# it calls anything not known to return for every argument.
+function _js_raises(mod::_JsModule, code::AbstractString)
+    for m in eachmatch(r"([\w$.\])]+)\(", code)
+        name = m.captures[1]
+        startswith(name, "Math.") || startswith(name, "Number.") || name in ("Number", "Object.is") ||
+            name in mod.total || (startswith(name, "_rk_") && _js_total_runtime(Symbol(name))) || return true
+    end
+    occursin("throw ", code)
+end
+_js_raises(mod::_JsModule, v::_JsVal) = !v.static && !v.ref && _js_raises(mod, v.code)
+_js_raises(mod::_JsModule, v) = _js_any_part(p -> _js_raises(mod, p), v)
+
+# The values a value known in part while translating consists of: a tuple's
+# elements, a closure's captures, a broadcast's operands.
+_js_parts(v::_JsTuple) = v.items
+_js_parts(v::_JsStruct) = v.fields
+_js_parts(v::_JsBroadcast) = v.args
+_js_parts(v) = ()
+_js_with_parts(v::_JsTuple, parts) = _JsTuple(parts, v.T)
+_js_with_parts(v::_JsStruct, parts) = _JsStruct(v.T, parts, v.RT)
+_js_with_parts(v::_JsBroadcast, parts) = _JsBroadcast(v.f, parts, v.T)
+const _JsComposite = Union{_JsTuple,_JsStruct,_JsBroadcast}
+_js_each_part(f, v::_JsVal) = (f(v); nothing)
+_js_each_part(f, v) = foreach(p -> _js_each_part(f, p), _js_parts(v))
+_js_any_part(f, v::_JsVal) = f(v)::Bool
+_js_any_part(f, v) = any(p -> _js_any_part(f, p), _js_parts(v))
+
+# Whether a value may be read again, later and (`everywhere`) from every block.
+_js_settled(ir::_JsIR, v::_JsVal, everywhere) =
+    v.static || (v.ref && !(v.code in ir.slot_names) &&
+                 (!everywhere || v.code in ir.stable || startswith(v.code, "_rk_")))
+_js_settled(ir::_JsIR, v, everywhere) = !_js_any_part(p -> !_js_settled(ir, p, everywhere), v)
+
+# A value computed here, once: each part that is still code, or that names a
+# local assigned again, is bound to a name of its own.
+function _js_settle!(ir::_JsIR, v::_JsVal, hint; everywhere = false)
+    _js_settled(ir, v, everywhere) && return v
+    name = everywhere ? _js_hoist!(ir, hint) : _js_local!(ir.fn, hint)
+    _js_line!(ir.fn, (everywhere ? "" : "const ") * name * " = " * v.code * ";")
+    everywhere && push!(ir.stable, name)
+    _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
+end
+function _js_settle!(ir::_JsIR, v::_JsComposite, hint; everywhere = false)
+    _js_settled(ir, v, everywhere) && return v
+    names = v isa _JsTuple && v.T isa Type && v.T <: NamedTuple && isconcretetype(v.T) ? fieldnames(v.T) :
+        eachindex(_js_parts(v))
+    _js_with_parts(v, Any[_js_settle!(ir, p, string(hint, "_", k); everywhere)
+                          for (k, p) in zip(names, _js_parts(v))])
+end
+_js_settle!(ir::_JsIR, v, hint; everywhere = false) = v
+
+# The operands of a call that JavaScript would evaluate only in part: where one
+# after the first can raise, each that can is computed here, in order.
+function _js_strict!(ir::_JsIR, args)
+    any(a -> _js_raises(ir.fn.mod, a), args[2:end]) || return args
+    _js_flush!(ir)
+    Any[_js_raises(ir.fn.mod, a) ? _js_settle!(ir, a, "t") : a for a in args]
+end
+
+# Before a statement reads its operands: where it would not raise their errors
+# after those of every value still pending, the pending values are computed.
+function _js_in_order!(ir::_JsIR, st)
+    length(ir.pending) > 1 || return
+    raising = filter(i -> _js_raises(ir.fn.mod, ir.ssa[i]), ir.pending)
+    length(raising) > 1 || return
+    read = Int[]
+    visit(x) = x isa Core.SSAValue ? (x.id in raising && push!(read, x.id)) :
+        x isa Expr ? foreach(visit, x.args) : nothing
+    visit(st)
+    n = length(raising) - length(read)
+    n >= 0 && read == raising[n+1:end] || _js_flush!(ir)
+    nothing
+end
+
+# After a statement: an operand that can raise and that its translation, `v` or
+# the lines from `start` on, does not read is computed all the same.
+function _js_unread!(ir::_JsIR, v, start::Int)
+    isempty(ir.read) && return
+    for code in ir.read
+        (_js_any_part(p -> occursin(code, p.code), v) ||
+         any(l -> occursin(code, l), view(ir.fn.lines, start+1:length(ir.fn.lines)))) && continue
+        _js_flush!(ir)
+        _js_line!(ir.fn, code * ";")
+    end
+    empty!(ir.read)
+    nothing
+end
+
 # Bind a value to a name when its code is not simple, so it may be read twice.
 function _js_simple!(ir::_JsIR, v::_JsVal, hint = "t")
     v.static && return _js_runtime(ir.fn.mod, v)
     v.ref && return v
+    isempty(ir.pending) || !_js_raises(ir.fn.mod, v) || _js_flush!(ir)
     name = _js_local!(ir.fn, hint)
     _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
     _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
@@ -972,10 +1096,7 @@ _js_simple!(ir::_JsIR, v, hint = "t") = v
 # Before an effect, a pending pure value is computed where it was defined.
 function _js_flush!(ir::_JsIR)
     for i in ir.pending
-        v = ir.ssa[i]::_JsVal
-        name = _js_local!(ir.fn, "t" * string(i))
-        _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
-        ir.ssa[i] = _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
+        ir.ssa[i] = _js_settle!(ir, ir.ssa[i], "t" * string(i))
     end
     empty!(ir.pending)
 end
@@ -983,9 +1104,13 @@ end
 function _js_statement!(ir::_JsIR, i, st)
     mod = ir.fn.mod
     T = _js_ssatype(ir, i)
+    _js_in_order!(ir, st)
+    start = length(ir.fn.lines)
+    empty!(ir.read)
     if st isa Expr && st.head === :(=)
         lhs, rhs = st.args
         v = _js_expr!(ir, i, rhs, T)
+        _js_unread!(ir, v, start)
         n = lhs isa Core.SlotNumber ? lhs.id : _js_error(mod, "assignment to `", lhs, "`")
         _js_assign_slot!(ir, n, v)
         ir.ssa[i] = v
@@ -999,6 +1124,7 @@ function _js_statement!(ir::_JsIR, i, st)
     st === nothing && (ir.ssa[i] = _js_static(nothing); return)
     st isa Core.Const && (ir.ssa[i] = _js_static(nothing); return)
     v = _js_expr!(ir, i, st, T)
+    _js_unread!(ir, v, start)
     _js_define_ssa!(ir, i, v, T)
 end
 
@@ -1006,19 +1132,32 @@ function _js_define_ssa!(ir::_JsIR, i, v, T)
     # An SSA value is a snapshot, including when its expression is just a
     # read of a reassigned local. Keyword sorters reuse such a local for
     # several arguments; retaining its name would read the last argument.
-    if v isa _JsVal && !v.static && (!v.ref || v.code in ir.slot_names)
+    if v isa _JsComposite
+        elsewhere = ir.multiblock && ir.use_block[i] != ir.block_of[i]
+        if ir.uses[i] == 0
+            _js_raises(ir.fn.mod, v) && (_js_flush!(ir); _js_settle!(ir, v, "t" * string(i)))
+        elseif !_js_settled(ir, v, elsewhere)
+            if ir.uses[i] == 1 && !elsewhere && !_js_isclosure(v)
+                ir.ssa[i] = v
+                push!(ir.pending, i)
+                return
+            end
+            _js_flush!(ir)
+            v = _js_settle!(ir, v, "t" * string(i); everywhere = elsewhere)
+        end
+    elseif v isa _JsVal && !v.static && (!v.ref || v.code in ir.slot_names)
         if T === Union{}
             _js_flush!(ir)
             _js_line!(ir.fn, v.code * ";")
         elseif ir.uses[i] == 0
             _js_flush!(ir)
-            v.pure || _js_line!(ir.fn, v.code * ";")
+            v.pure && !_js_raises(ir.fn.mod, v) || _js_line!(ir.fn, v.code * ";")
         elseif v.pure && ir.uses[i] == 1 && ir.use_block[i] == ir.block_of[i]
             ir.ssa[i] = v
             push!(ir.pending, i)
             return
         else
-            v.pure || _js_flush!(ir)
+            v.pure && !_js_raises(ir.fn.mod, v) || _js_flush!(ir)
             if ir.multiblock && ir.use_block[i] != ir.block_of[i]
                 name = _js_hoist!(ir, "t" * string(i))
                 _js_line!(ir.fn, name * " = " * v.code * ";")
@@ -1032,9 +1171,19 @@ function _js_define_ssa!(ir::_JsIR, i, v, T)
     ir.ssa[i] = v
 end
 
+# A closure holds the values it captured when it was built, and may be called
+# many times.
+_js_isclosure(v) = v isa _JsStruct && v.T isa Type && v.T <: Function
+
 function _js_assign_slot!(ir::_JsIR, n, v)
     name = ir.slot_names[n]
-    if isempty(name)
+    if isempty(name) && v isa _JsComposite
+        if !_js_settled(ir, v, ir.multiblock)
+            _js_flush!(ir)
+            v = _js_settle!(ir, v, ir.ci.slotnames[n]; everywhere = ir.multiblock)
+        end
+        ir.slots[n] = v
+    elseif isempty(name)
         # Assigned once: alias a value that is safe to read again, else bind it.
         # In code of several blocks, only a value every block sees is aliased
         # (a JavaScript `const` lives in its block); another is declared on top.
@@ -1434,6 +1583,8 @@ function _js_body!(ir::_JsIR)
                 _js_edge!(ir, cfg, b, cfg.block_of[st.label])
                 ended = true
             elseif st isa Core.GotoIfNot
+                _js_in_order!(ir, st.cond)
+                empty!(ir.read)
                 c = _js_operand(ir, st.cond)
                 dest = cfg.block_of[st.dest]
                 known = _js_known_cond(ci, st)
@@ -1441,6 +1592,7 @@ function _js_body!(ir::_JsIR)
                 if known !== nothing
                     # An `if` planned over b+1:dest-1 needs no code: its body
                     # runs by falling through, or is skipped as dead code.
+                    _js_unread!(ir, _js_static(nothing), length(ir.fn.lines))
                     _js_flush!(ir)
                     if known === false
                         live[dest] = true
@@ -1471,6 +1623,7 @@ function _js_body!(ir::_JsIR)
                     push!(mod.runtime, :JuliaError)
                     _js_line!(ir.fn, "throw new JuliaError(\"ErrorException\", \"unreachable code was reached\");")
                 else
+                    _js_in_order!(ir, st.val)
                     _js_return!(ir, _js_operand(ir, st.val))
                 end
                 ended = true
@@ -1541,7 +1694,7 @@ function _js_ir(fn::_JsFn, ci::Core.CodeInfo, nargs::Int, sparams::Core.SimpleVe
     end
     _JsIR(fn, ci, nargs, Vector{Any}(nothing, n), Vector{Any}(nothing, nslots),
           fill("", nslots), assigns, falses(nslots), uses, use_block, cfg_blocks, length(blocks) > 1, Set{String}(), 0, 0, Int[],
-          nothing, "", Any[], sparams, Dict{Int,String}())
+          nothing, "", Any[], sparams, Dict{Int,String}(), String[])
 end
 
 # Declare the locals assigned more than once (or in a loop) at the top.
@@ -1556,7 +1709,8 @@ function _js_declare_slots!(ir::_JsIR)
     for n in 1:min(ir.nargs, length(ir.slots))
         v = ir.slots[n]
         v isa _JsVal && v.ref && !v.static && push!(ir.stable, v.code)
-        v isa _JsTuple && foreach(e -> e isa _JsVal && e.ref && !e.static && push!(ir.stable, e.code), v.items)
+        v isa _JsComposite &&
+            _js_each_part(e -> e.ref && !e.static && push!(ir.stable, e.code), v)
     end
     for n in 1:length(ir.ci.slotnames)
         multiple = ir.slot_assigns[n] > 1 || (n <= ir.nargs && ir.slot_assigns[n] > 0)
@@ -1962,8 +2116,30 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = false
     ret_bigint = any(_js_isbigint, ir.returned)
     h_key_params = BitVector(fn.key_params[k] && !fn.nonkey_params[k] for k in 1:length(args))
     mod.helper_meta[name] = (ret_bigint, h_key_params)
+    any(l -> _js_raises(mod, l), fn.lines) || push!(mod.total, name)
     push!(mod.defs, "function " * name * "(" * join(params, ", ") * ") {\n" * join(fn.lines, "\n") * "\n}")
     (name, RT)
+end
+
+# Whether code calls nothing but `Math` and reads no array: it raises no error,
+# and a store into an array does not change its value.
+_js_isarithmetic(code::AbstractString) = !occursin(r"[\w$.\])]\(|\[|throw ", replace(code, r"\bMath\.\w+\(" => "("))
+
+# Whether a function's code reads slot `n` at most once, never assigns it and
+# does not read it in a loop: code written at that read then runs at most once.
+function _js_reads_once(ci::Core.CodeInfo, n::Int)
+    reads(x) = x isa Core.SlotNumber || _js_typedslot(x) ? Int(x.id == n) :
+        x isa Core.Argument ? Int(x.n == n) :
+        x isa Expr ? sum(reads, x.args; init = 0) :
+        x isa Core.GotoIfNot ? reads(x.cond) :
+        x isa Core.ReturnNode && isdefined(x, :val) ? reads(x.val) : 0
+    at = findall(st -> reads(st) > 0, ci.code)
+    isempty(at) && return true
+    length(at) == 1 && reads(ci.code[only(at)]) == 1 || return false
+    i = only(at)
+    st = ci.code[i]
+    st isa Expr && st.head === :(=) && st.args[1] == Core.SlotNumber(n) && return false
+    !any(s -> (s isa Core.GotoNode && s.label <= i) || (s isa Core.GotoIfNot && s.dest <= i), ci.code[i:end])
 end
 
 # Inline a callable's typed code into the current function, assigning its
@@ -1974,7 +2150,11 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     ci, RT, m, sparams = _js_typed(mod, f, argtypes)
     nargs = Int(m.nargs)
     ir = _js_ir(fn, ci, nargs, sparams)
-    ir.slots[1] = f isa _JsStruct ? f : _js_static(f)
+    # Its body may read an argument in a loop or a branch, more than once or not at all.
+    # Arithmetic on numbers that it reads once stays code, written at that read.
+    args = Any[a isa _JsVal && _js_isarithmetic(a.code) && _js_reads_once(ci, min(k + 1, nargs)) ? a :
+               _js_settle!(ir, a, ci.slotnames[min(k + 1, nargs)]) for (k, a) in enumerate(args)]
+    ir.slots[1] = f isa _JsStruct ? _js_settle!(ir, f, "f") : _js_static(f)
     nfixed = m.isva ? nargs - 2 : nargs - 1
     for k in 1:nfixed
         ir.slots[k+1] = args[k]
@@ -2014,6 +2194,7 @@ function _js_straight!(ir::_JsIR)
     fill!(ir.use_block, 1)
     for (i, st) in enumerate(ir.ci.code)
         if st isa Core.ReturnNode
+            _js_in_order!(ir, st.val)
             v = _js_operand(ir, st.val)
             _js_flush!(ir)
             push!(ir.returned, v)
@@ -2066,8 +2247,9 @@ function _js_leaves!(leaves, v)
     leaves
 end
 
-# A store into an array computes the numbers it reads before the first entry
-# changes: `w ./= sum(w)` divides every entry by the one sum.
+# A broadcast computes the numbers it reads once, before its loop: every entry
+# of `w ./ sum(w)` is divided by the one sum, also where `w ./= sum(w)` stores
+# into `w`, and `v .+ log(x)` raises `log`'s error for an empty `v` too.
 _js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
     _JsBroadcast(v.f, Any[_js_numbers_first!(ir, a) for a in v.args], v.T)
 _js_numbers_first!(ir::_JsIR, v) =
@@ -2077,7 +2259,6 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
     bc = _js_bcvalues(mod, bc)
     dest === nothing && _js_bc2d(bc) && return _js_materialize2!(ir, bc, T)
-    dest === nothing || (bc = _js_numbers_first!(ir, bc))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)
@@ -2089,6 +2270,7 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     if isempty(arrays) && dest === nothing
         return _js_element!(ir, bc, Dict{Any,String}(), "")
     end
+    bc = _js_numbers_first!(ir, bc)
     # bind every array operand to a name (a range known while translating is
     # read as literals)
     names = Dict{Any,_JsVal}()
@@ -2321,10 +2503,12 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === (!) && length(args) == 1 && _js_isbool(args[1])
         return _js_not(mod, args[1])
     elseif f in (&, |) && length(args) == 2 && all(_js_isbool, args)
+        args = _js_strict!(ir, args)
         return _js_infix(ir, f === (&) ? "&&" : "||", f === (&) ? _JS_AND : _JS_OR, args[1], args[2], Bool)
     elseif f === xor && length(args) == 2 && all(_js_isbool, args)
         return _js_infix(ir, "!==", _JS_EQ, args[1], args[2], Bool)
     elseif f === ifelse && length(args) == 3 && _js_isbool(args[1])
+        args = _js_strict!(ir, args)
         return _js_rt(_js_code(mod, args[1], _JS_COND + 1) * " ? " * _js_code(mod, args[2], _JS_COND) *
                       " : " * _js_code(mod, args[3], _JS_COND), T; prec = _JS_COND,
                       bigint = _js_isbigint(args[2]) || _js_isbigint(args[3]))
@@ -2668,10 +2852,10 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         parts = join((_js_runtime(mod, a).code for a in args), " + ")
         return _js_rt("throw new JuliaError(\"ErrorException\", " *
                       (isempty(args) ? "\"\"" : "\"\" + " * parts) * ")", Union{}; pure = false)
-    elseif f in (vcat, _native_vcat) && T isa Type && T <: Vector && _js_isvector_type(T) &&
-           !isempty(args) && all(a -> _js_type(a) === eltype(T) || _js_type(a) === T, args)
+    elseif f in (vcat, _native_vcat) && _js_isvector_type(T) &&
+           !isempty(args) && all(a -> _js_type(a) === eltype(T) || _js_same_vector(_js_type(a), T), args)
         # a vector concatenated from vectors and numbers of its element type: a new array
-        items = (_js_type(a) === T ? "..." * _js_code(mod, a, _JS_UNARY) : _js_runtime(mod, a).code for a in args)
+        items = (_js_type(a) === eltype(T) ? _js_runtime(mod, a).code : "..." * _js_code(mod, a, _JS_UNARY) for a in args)
         return _js_rt("[" * join(items, ", ") * "]", T; pure = false, bigint = any(_js_isbigint, args))
     elseif f in (vcat, _native_vcat) && T isa Type && T <: Vector && eltype(T) <: _JsNumber &&
            !isempty(args) && all(a -> _js_isflatvector(a) || _js_isnumber(a) || _js_isbool(a), args)
@@ -2689,6 +2873,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         # while translating (`findfirst(<(1e-3), ts)`), or `null` for `nothing`.
         pred = args[1].value
         S = _js_type(args[2])
+        _js_flush!(ir)
+        args = Any[args[1], _js_settle!(ir, args[2], "e")]
         test(v) = pred isa Base.Fix2 ? _js_call!(ir, pred.f, Any[v, _js_static(pred.x)], Bool) :
                   pred isa Base.Fix1 ? _js_call!(ir, pred.f, Any[_js_static(pred.x), v], Bool) :
                   _js_call!(ir, pred, Any[v], Bool)
@@ -2702,6 +2888,7 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_rt("(" * code * ")", T)
     elseif f === something && length(args) == 2 && Nothing <: _js_type(args[1]) && _js_isnumber(args[2]) &&
            T === _js_type(args[2])
+        args = _js_strict!(ir, args)
         return _js_rt(_js_code(mod, args[1], _JS_OR + 1) * " ?? " * _js_code(mod, args[2], _JS_OR + 1), T;
                       prec = _JS_OR, bigint = _js_isbigint(args[1]) || _js_isbigint(args[2]))
     elseif f === iszero && length(args) == 1 && _js_isnumber(args[1])
@@ -2801,6 +2988,7 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
         key = k.value
         if x isa _JsTuple
             idx = key isa Symbol ? findfirst(==(key), fieldnames(x.T)) : key
+            count(a -> _js_raises(mod, a), x.items) > 1 && (_js_flush!(ir); x = _js_settle!(ir, x, "t"))
             return x.items[idx]
         elseif x isa _JsStruct && x.T isa DataType
             idx = key isa Symbol ? findfirst(==(key), fieldnames(x.T)) : key
@@ -3219,6 +3407,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         if length(recipe.outputs) == 1
             v = only(recipe.outputs)
             result = _js_assigned!(kir, recipe, v, result)
+            result isa _JsComposite && (result = _js_settle!(kir, result, v.name))
             if held && !(result isa _JsVal && !result.static)
                 _js_unguard!(fn, start)
                 start -= 1
@@ -3255,7 +3444,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             end
             for (k, v) in enumerate(recipe.outputs)
                 item = if result isa _JsTuple
-                    result.items[k]
+                    _js_settle!(kir, result.items[k], v.name)
                 elseif RT <: Union{Tuple,NamedTuple}
                     _js_rt(_js_code(mod, result, _JS_ATOM) * "[" * string(k - 1) * "]", fieldtype(RT, k))
                 else

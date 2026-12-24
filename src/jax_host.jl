@@ -38,11 +38,17 @@ mutable struct _HostState
                          # place (`:own`, `:deep`) or to grow them (`:list`)
     shares::Set{Tuple{String,String}} # names that may hold one value (`y = x`),
                          # both orders: a list conversion of one would split them
+    enclosing::Set{String} # arrays an enclosing frame of this one allocated
+    views::Bool          # inside `@view` or `@views`: a slice shares its array
+    view::String         # the last view made of an array this frame allocated:
+                         # a store through its name reaches that array
+    missed::Vector{_JaxAddedStore} # the names of an array that the source
+                         # reads after it stored through another one
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
-               Set{Tuple{String,String}}())
+               Set{Tuple{String,String}}(), Set{String}(), false, "", _JaxAddedStore[])
 # `name` now holds what `from` holds (`nothing`: a value of its own).
 function _host_share!(h::_HostState, name::AbstractString, from)
     filter!(p -> p[1] != name && p[2] != name, h.shares)
@@ -210,6 +216,74 @@ function _host_fresh_elements(code::AbstractString)
     clauses === nothing && return false
     _host_fresh(code[nextind(code, 1):prevind(code, first(clauses))])
 end
+# Julia's `A[r]`, `permutedims(A)`, `collect(A)` and `diag(A)` are arrays of
+# their own. NumPy's slices and transposes share the memory of `A`, and would
+# change with a later write to it. Only an array this frame or an enclosing one
+# allocated is written in place (`_host_own!`), so only `v` read from one of
+# those is copied.
+function _host_detached(ctx::_JaxContext, x::_PyVal, v::_PyVal)
+    h = ctx.host
+    h !== nothing && _host_is_numeric_array(v.T) && !_host_listed(ctx, x.code) || return v
+    any(m -> any(names -> m.match in names, (h.safe, h.deep, h.enclosing)),
+        eachmatch(r"[A-Za-z_][A-Za-z_0-9]*", x.code)) || return v
+    endswith(v.code, ".copy()") && return v
+    _PyVal(_py_atom(v.code) * ".copy()", v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
+end
+# The same of the slice `v = x[...]`. An index array gathers a new array already.
+function _host_slice(ctx::_JaxContext, x::_PyVal, v::_PyVal)
+    ctx.host !== nothing && _host_is_numeric_array(x.T) || return v
+    ctx.host.views && return _host_view!(ctx, x, v)
+    occursin(':', v.code) || occursin("ravel(", v.code) ? _host_detached(ctx, x, v) : v
+end
+# And of `v = f.(x)`, where NumPy hands back `x` itself: `Float64.(x)` and
+# `float.(x)` of numbers that are `Float64` already, `real.(x)`, `identity.(x)`.
+function _host_dotted(ctx::_JaxContext, args, v::_PyVal)
+    ctx.host !== nothing && _host_is_numeric_array(v.T) || return v
+    code = replace(v.code, r"^(?:jnp\.(?:asarray|real)\()+" => "")
+    for a in args
+        _host_is_numeric_array(a.T) && startswith(code, a.code) || continue
+        rest = code[nextind(code, 0, length(a.code) + 1):end]
+        isempty(rest) || rest[1] in ",)" || continue
+        return _host_detached(ctx, a, v)
+    end
+    v
+end
+# `v`, a view of `x`. NumPy's view shares the memory of `x` where each index is
+# a number or a slice, and an index array gathers a new array: each axis kept
+# is then a slice. A store through a name of the first (`_host_bind!`) reaches `x`.
+function _host_view!(ctx::_JaxContext, x::_PyVal, v::_PyVal)
+    h = ctx.host
+    _host_is_numeric_array(v.T) && (x.code in h.safe || !isempty(h.view) && x.code == h.view) &&
+        startswith(v.code, x.code * "[") && endswith(v.code, "]") || return v
+    parts = _host_index_parts(v.code[ncodeunits(x.code)+2:prevind(v.code, lastindex(v.code))])
+    parts !== nothing && length(parts) == ndims(x.T) && count(last, parts) == ndims(v.T) && (h.view = v.code)
+    v
+end
+# The indices between the brackets of `x[...]`, each with whether it is a slice;
+# `nothing` if the text is not that of one pair of brackets.
+function _host_index_parts(text::AbstractString)
+    parts, depth, start, slice = Tuple{String,Bool}[], 0, firstindex(text), false
+    for (k, c) in pairs(text)
+        c in "([{" && (depth += 1)
+        c in ")]}" && (depth -= 1)
+        depth < 0 && return nothing
+        c == ':' && depth == 0 && (slice = true)
+        c == ',' && depth == 0 || continue
+        push!(parts, (text[start:prevind(text, k)], slice))
+        start, slice = nextind(text, k), false
+    end
+    push!(parts, (text[start:end], slice))
+end
+# `f()` with the slices of `@view` and `@views`, which share their array.
+function _host_with_views(f, ctx::_JaxContext)
+    h = ctx.host
+    views, h.views = h.views, true
+    try
+        f()
+    finally
+        h.views = views
+    end
+end
 # `code` is one call, not a call followed by more operations.
 function _host_one_call(code::AbstractString)
     depth = 0
@@ -220,7 +294,57 @@ function _host_one_call(code::AbstractString)
     false
 end
 
+# A store on the host writes into the array, so every name of that array sees
+# it, as in Julia. Two things part the names: the copy of an array this frame
+# did not allocate (`_host_own!`), and a NumPy call that copies where Julia
+# shares (`vec` of a matrix, a view by an index array). `h.missed` holds the
+# names that `source` reads after a store through another one, as
+# `_jax_complete_writes` finds them for the device. `live` are the names whose
+# arrays the caller reads.
+function _host_note_names!(ctx::_JaxContext, source, names; live = ())
+    completed = _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live,
+        memo = _jax_written_arguments(ctx),
+        followed = get!(() -> IdDict{Any,Set{Symbol}}(), ctx.mod.helper_names, :followed_stores))
+    _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
+end
+# `lhs = a` or `lhs = view(a, ...)`, one of whose names is read after a store
+# through the other: the frame owns `a` first, so that the store reaches both.
+function _host_own_shared!(ctx::_JaxContext, lhs)
+    for a in ctx.host.missed, (l, _) in a.missed.steps
+        l.part === lhs && l.whole !== lhs && l.kind in (:same, :view, :flip) &&
+            haskey(ctx.locals, l.whole) || continue
+        v = ctx.locals[l.whole]
+        _jax_translation_only(v) || !_host_is_numeric_array(v.T) || _host_listed(ctx, v.code) ||
+            _host_own!(ctx, l.whole; stores = false)
+    end
+end
+# A store is about to go through local `s`, which is `owned` or else copied
+# first. A name that shares its array and is read afterwards has to be one this
+# frame writes through too. A parameter becomes one when the caller owns it
+# (`_host_function_call` translates again); anything else has no host translation.
+function _host_check_names!(ctx::_JaxContext, s::Symbol, owned::Bool)
+    h = ctx.host
+    for a in h.missed
+        a.missed.written === s || continue
+        name = first(split(String(a.name), ' '))
+        haskey(ctx.locals, Symbol(name)) || continue
+        reader = ctx.locals[Symbol(name)]
+        any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
+        if name == String(a.name)
+            owned && reader.code in h.safe && continue
+            if reader.code in h.params && !(reader.code in h.safe)
+                _host_copying!(h, reader.code, :own)
+                continue
+            end
+        end
+        _jax_error("`", a.missed.site, "` writes into an array that `", name, "` shares, and `", name,
+                   "` is read afterwards. NumPy keeps the two apart here, so this has no host translation",
+                   _jax_where(ctx))
+    end
+end
+
 function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
+    view, ctx.host.view = ctx.host.view, ""
     v = _jax_closed_binding!(ctx, lhs, v)
     _jax_translation_only(v) && (ctx.locals[lhs] = v; return)
     v.T === Union{} && return
@@ -238,7 +362,9 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     !listed && v.code in h.maybe ? push!(h.maybe, name) : delete!(h.maybe, name)
     deep = _host_fresh_elements(v.code) || v.code in h.deep
     deep ? push!(h.deep, name) : delete!(h.deep, name)
-    deep || _host_fresh(v.code) || v.code in h.safe ? push!(h.safe, name) : delete!(h.safe, name)
+    flipped = match(r"^jnp\.transpose\(([A-Za-z_][A-Za-z_0-9]*)\)$", v.code)
+    deep || _host_fresh(v.code) || v.code in h.safe || !isempty(view) && v.code == view ||
+        flipped !== nothing && flipped[1] in h.safe ? push!(h.safe, name) : delete!(h.safe, name)
     ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0, _jax_symbols(v))
     nothing
 end
@@ -267,9 +393,12 @@ end
 _host_ref_root(lhs) = (r = _host_ref_depth(lhs); last(r) >= 2 ? first(r) : nothing)
 
 # Make local `s` an array this frame may write: a copy, unless it allocated it.
-function _host_own!(ctx::_JaxContext, s::Symbol)
+# `stores`: a store through `s` follows.
+function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     v = ctx.locals[s]
-    v.code in ctx.host.safe && return v
+    owned = v.code in ctx.host.safe
+    stores && _host_check_names!(ctx, s, owned)
+    owned && return v
     _host_copying!(ctx.host, v.code, :own)
     name = _host_name!(ctx, s)
     _jax_emit!(ctx, name * " = " * v.code * ".copy()")
@@ -866,7 +995,15 @@ function _host_nested_function!(ctx::_JaxContext, hint, params::Vector{Symbol}, 
     inner.indent = outer.indent + 1
     names = [_jax_identifier(inner.used, p) for p in params]
     saved = (copy(ctx.locals), ctx.host)
-    ctx.host = saved[2] === nothing ? nothing : _HostState(Set{String}(names); in_function = true)
+    if saved[2] !== nothing
+        # The lists and arrays of the frame around it stay what they are here.
+        h, host = saved[2], _HostState(Set{String}(names); in_function = true)
+        union!(host.lists, h.lists); union!(host.maybe, h.maybe)
+        union!(host.enclosing, h.safe, h.deep, h.enclosing)
+        host.views = h.views
+        host.missed = h.missed
+        ctx.host = host
+    end
     ctx.scope = inner
     v = try
         for (p, n, T) in _zip(params, names, types)
@@ -1085,15 +1222,23 @@ const _HOST_REDUCTIONS = Dict{Any,String}(sum => "sum", maximum => "max", minimu
                                           any => "any", all => "all")
 function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     element, clauses, E, _ = _host_generator(ctx, gen)
-    code = f === prod ? "np.prod([" * element * " " * clauses * "])" :
+    R = f in (any, all) ? Bool : _jax_reduced_type(f, E)
+    # Julia adds a `Bool` or a narrow integer as the wider integer it sums to;
+    # Python's `sum` of NumPy's narrow integers would wrap around.
+    f === sum && R !== E && (element = "int(" * element * ")")
+    entries = "[" * element * " " * clauses * "]"
+    # Python's `max` and `min` skip a NaN that is not their first entry.
+    code = f === prod ? "np.prod(" * entries * ")" :
+        f in (maximum, minimum) && E isa Type && E <: AbstractFloat ?
+            (f === maximum ? "np.max(" : "np.min(") * entries * ")" :
         _HOST_REDUCTIONS[f] * "(" * element * " " * clauses * ")"
-    result = _PyVal(code, f in (any, all) ? Bool : E, true)
+    result = _PyVal(code, R, true)
     for (k, v) in kwargs
         k === :init && f in (sum, prod) ||
             _jax_error("the keyword `", k, "` of `", f, "` over a generator", _jax_where(ctx))
         init = _jax_expr(ctx, v)
         result = _PyVal(_py_infix(f === sum ? "+" : "*", [init.code, result.code]),
-                        promote_type(_jax_typeof(init), E), true)
+                        promote_type(_jax_typeof(init), R), true)
     end
     result
 end
@@ -2047,6 +2192,9 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
     _, params, passed, _ = frame()
     name = get(ctx.mod.helper_names, key, nothing)
     if name === nothing
+        body = _jax_current_functions(body, names, head -> head isa Symbol && head in names ? nothing :
+            captures isa NamedTuple && head isa Symbol && haskey(captures, head) ? getfield(captures, head) :
+            _jax_static_callee(mod, head, ()), _jax_written_arguments(ctx); host = true)
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", nameof_or(f), "_np"))
         owned = Dict{String,Symbol}()
         scope, inner, v = nothing, nothing, nothing
@@ -2065,6 +2213,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
                 kind === :own && _host_is_numeric_array(p.T) && _jax_rank(p.T) == 1 &&
                     push!(h.maybe, p.code)
             end
+            _host_note_names!(inner, body, names; live = names)
             # A list it ends with (`unique!(sort!(v))`) leaves as an array.
             v = _host_read(inner, _jax_expr(inner, body))
             all(((p, k),) -> haskey(owned, p) && _HOST_COPY_RANK[owned[p]] >= _HOST_COPY_RANK[k],
@@ -3509,10 +3658,17 @@ end
 
 const _JAX_FIELDS = """
 def _rk_fields(x, names):
-    # A named-tuple input of `prepare_data` (the value of a definition it takes
-    # as an input, `UNTRANSLATED`): a dict by field name, or its values in
-    # field order.
-    if isinstance(x, dict):
+    # A named tuple as the program reads it, the tuple of its fields, from what
+    # a caller gives: a dict by field name, or the values in field order.
+    if hasattr(x, "keys"):
+        given = list(x.keys())
+        missing = [n for n in names if n not in given]
+        unknown = [str(k) for k in given if k not in names]
+        if missing or unknown:
+            raise ValueError("expected the fields (%s)%s%s" % (
+                ", ".join(names),
+                "; missing: " + ", ".join(missing) if missing else "",
+                "; unknown: " + ", ".join(unknown) if unknown else ""))
         return tuple(x[n] for n in names)
     x = tuple(x)
     if len(x) != len(names):
@@ -3573,17 +3729,9 @@ def _rk_char_input(value):
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     end
     T isa Type && T <: NamedTuple && isconcretetype(T) || return code
-    mod = ctx.mod
-    if !haskey(mod.helper_names, (:helper, "_rk_fields"))
-        mod.helper_names[(:helper, "_rk_fields")] = "_rk_fields"
-        push!(mod.used, "_rk_fields")
-        push!(mod.helpers, rstrip(_JAX_FIELDS))
-    end
-    names = String.(fieldnames(T))
     fields = _jax_fresh(ctx, occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ?
                              Symbol(code, :_fields) : :fields)
-    _jax_emit!(ctx, fields * " = _rk_fields(" * code * ", (" * join(repr.(names), ", ") *
-                    (length(names) == 1 ? ",))" : "))"))
+    _jax_emit!(ctx, fields * " = " * _jax_named_fields!(ctx.mod, code, T))
     parts = [_host_input!(ctx, fields * "[" * string(k - 1) * "]", fieldtype(T, k))
              for k in 1:fieldcount(T)]
     "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")

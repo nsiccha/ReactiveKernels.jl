@@ -24,8 +24,9 @@
 # - `vcat` and `hcat` become `_ConcatenateStep`, with vector literals of
 #   numbers (`vcat([a], [b], v)`) concatenated as their elements, and
 #   `zeros`/`ones` become `_FillConstructorStep`; `sum`/`prod`/`minimum`/
-#   `maximum` with a preparation-constant `dims` keyword become
-#   `_RowReduceStep`, and `cumsum`/`cumprod` with one become `_AccumulateStep`;
+#   `maximum`/`any`/`all` with a preparation-constant `dims` keyword become
+#   `_RowReduceStep`, `argmin`/`argmax`/`findmin`/`findmax` with one become
+#   `_RowPositionStep`, and `cumsum`/`cumprod` with one `_AccumulateStep`;
 # - `end` and `begin` in an index read the indexed array's `lastindex` and
 #   `firstindex` along that axis, as Julia lowers them, and a tuple `(a, b)`
 #   holds its decomposed values;
@@ -310,6 +311,90 @@ end
     b = entries.bc
     out = Matrix{_sweep_eltype(b)}(undef, length(first(axes(b))), 1)
     _sum_columns!(out, b)
+end
+
+# `any` and `all` over a broadcast read each entry where their loop needs it, so
+# a mask such as `x .> c` takes no array of its own. Called, the step builds the
+# mask and reduces it, as the source does.
+const _Truth = Union{typeof(any),typeof(all)}
+@inline (op::_RowReduceStep{<:_Truth})(bc::Base.Broadcast.Broadcasted) =
+    op.f(Base.Broadcast.materialize(bc); dims = op.dims)
+
+# The index of the entry that `I`'s lane collects in, along the reduced `dims`.
+@inline _lane_start(I::CartesianIndex{N}, dims, offset = 0) where {N} =
+    CartesianIndex(ntuple(d -> _reduces_axis(d + offset, dims) ? 1 : I[d], Val(N)))
+@inline _reduces_axis(d, dims::Integer) = d == dims
+@inline _reduces_axis(d, dims::Tuple) = d in dims
+@inline _reduces_axis(d, ::Colon) = true
+
+# `any(entries; dims)` or `all(entries; dims)` into `out`, which has the reduced
+# axes. `entries` is an array or a broadcast that `Broadcast.preprocess` prepared.
+@inline function _fill_truth!(f::_Truth, out::AbstractArray{Bool}, entries, dims)
+    decided = f === any
+    fill!(out, !decided)
+    @inbounds for I in CartesianIndices(axes(entries))
+        _entry_at(entries, I) === decided && (out[_lane_start(I, dims)] = decided)
+    end
+    out
+end
+Base.@propagate_inbounds _entry_at(a::AbstractArray, I) = a[I]
+Base.@propagate_inbounds _entry_at(bc::Base.Broadcast.Broadcasted, I) =
+    Base.Broadcast._broadcast_getindex(bc, I)
+
+"""
+The positions of the smallest or largest entries along a preparation-constant
+`dims` (`argmin`/`argmax`): integers for a vector, `CartesianIndex`es for an
+array of more axes. The callable is the exact allocating semantics; the
+MutatingFunctions extension fills its own array of positions
+(`_fill_positions!`). `findmin` and `findmax` are this step and a gather of the
+entries at its positions.
+"""
+struct _RowPositionStep{F,D}
+    f::F
+    dims::D
+end
+@inline (op::_RowPositionStep)(A) = op.f(A; dims = op.dims)
+
+# Base's order for these functions: the first entry stays unless a later one is
+# strictly smaller (larger), `-0.0` is smaller than `0.0`, and a `NaN` is both
+# the smallest and the largest.
+@inline _displaces(::typeof(argmin), held, entry) = Base.isgreater(held, entry)
+@inline _displaces(::typeof(argmax), held, entry) = isless(held, entry)
+
+@inline _position(::Type{Int}, i, ::CartesianIndex{0}) = i
+@inline _position(::Type{<:CartesianIndex}, i, J) = CartesianIndex(i, J)
+
+# Into `at`, which has the axes of `A` reduced along `dims`, visiting `A` in
+# memory order. A lane begins with its first entry. Along the first axis the
+# entry it holds stays in a register, and otherwise it is read at the position
+# found so far. `A` has at least one entry.
+@inline function _fill_positions!(f, at::Array{K}, A::AbstractArray, dims) where {K}
+    along = _reduces_axis(1, dims)
+    @inbounds for J in CartesianIndices(Base.tail(axes(A)))
+        R = _lane_start(J, dims, 1)
+        starts = R == J
+        if along
+            k = starts ? _position(K, 1, J) : at[1, R]
+            held = A[k]
+            for i in (starts ? 2 : 1):size(A, 1)
+                entry = A[i, J]
+                if _displaces(f, held, entry)
+                    held = entry
+                    k = _position(K, i, J)
+                end
+            end
+            at[1, R] = k
+        elseif starts
+            for i in 1:size(A, 1)
+                at[i, R] = _position(K, i, J)
+            end
+        else
+            for i in 1:size(A, 1)
+                _displaces(f, A[at[i, R]], A[i, J]) && (at[i, R] = _position(K, i, J))
+            end
+        end
+    end
+    at
 end
 
 """
@@ -992,7 +1077,7 @@ _StepProgram(ops, caches, cache_apply) =
 _nonalloc_fresh_step(op) = false
 _nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
                              _ConcatenateStep,_FillConstructorStep,
-                             _RowReduceStep,_AccumulateStep,_LogSumExpPass,
+                             _RowReduceStep,_RowPositionStep,_AccumulateStep,_LogSumExpPass,
                              _SweepStep,_CollectStep}) = true
 
 # The output array of a plate inside a loop's body, such as the next state a
@@ -1614,6 +1699,17 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         finish = lanes(:+, lanes(:first, pairs), lanes(:log1p, lanes(:last, pairs)))
         return (_emit_step!(ctx, _MaterializeStep(), T, finish), T)
     end
+    if kwargs !== nothing && (f === Base.any || f === Base.all)
+        dimsval = _nonalloc_dims_const(only(kwargs))
+        dimsval === nothing && return nothing
+        return _decompose_truth(ctx, f, something(dimsval), positional)
+    end
+    if kwargs !== nothing && length(positional) == 1 &&
+       (f === Base.argmin || f === Base.argmax || f === Base.findmin || f === Base.findmax)
+        dimsval = _nonalloc_dims_const(only(kwargs))
+        dimsval === nothing && return nothing
+        return _decompose_positions(ctx, f, something(dimsval), only(positional))
+    end
     if kwargs !== nothing
         (f === Base.sum || f === Base.prod ||
          f === Base.minimum || f === Base.maximum) &&
@@ -1656,7 +1752,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     BT = dotted === nothing ? nothing : types[dotted]
     dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
     T = _static_type(f, types...)
-    if product && T isa DataType && isconcretetype(T) && T <: Array
+    if (product || f === Base.zero) && T isa DataType && isconcretetype(T) && T <: Array
         op = _scalar_array_op(f, types)
         if op !== nothing
             scaled = _decompose_scalar_array(ctx, op, args, types, T, dotted, BT, lazy_scale)
@@ -2837,6 +2933,51 @@ function _traced_value!(ctx::_FusedDecomposition, (expr, T))
     (tmp, T)
 end
 
+# `any(mask; dims)`, `any(p, x; dims)` and the same of `all`: one pass that reads
+# the mask's entries, or `p` of `x`'s, without building an array of them.
+function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
+    if length(positional) == 2
+        p = _update_callee(ctx.mod, positional[1], ctx.argmap)
+        p === nothing && return nothing
+        d = _decompose_broadcast(ctx, p[1], p[2], Any[positional[2]], true)
+        d === nothing && return nothing
+        entries, B = d
+        P = _nonalloc_constant_type(p[1])
+        X = _static_type(Base.Broadcast.materialize, _static_type(Base.Broadcast.broadcasted,
+            typeof(identity), fieldtype(fieldtype(B, :args), 1)))
+        T = _static_type((p, x) -> f(p, x; dims), P, X)
+    elseif length(positional) == 1
+        d = _decompose(ctx, only(positional), true)
+        d === nothing && return nothing
+        entries, B = d
+        M = B isa DataType && B <: Base.Broadcast.Broadcasted ?
+            _static_type(Base.Broadcast.materialize, B) : B
+        M isa Type && M <: AbstractArray{Bool} || return nothing
+        T = _static_dims_type(f, dims, M)
+    else
+        return nothing
+    end
+    T isa DataType && isconcretetype(T) && T <: Union{Array{Bool},BitArray} || return nothing
+    (_emit_step!(ctx, _RowReduceStep(f, dims), T, entries), T)
+end
+
+# `argmin`/`argmax(A; dims)`, and `findmin`/`findmax` as the entries of `A` at
+# those positions beside them.
+function _decompose_positions(ctx::_FusedDecomposition, f, dims, operand)
+    d = _decompose(ctx, operand, false)
+    d === nothing && return nothing
+    A, TA = _traced_value!(ctx, d)
+    TA isa DataType && isconcretetype(TA) && TA <: StridedArray{<:Real} || return nothing
+    place = f === Base.findmin || f === Base.argmin ? argmin : argmax
+    K = _static_dims_type(place, dims, TA)
+    K isa DataType && isconcretetype(K) && K <: Array || return nothing
+    at = _emit_step!(ctx, _RowPositionStep(place, dims), K, A)
+    f === place && return (at, K)
+    T = _static_type(getindex, TA, K)
+    T isa DataType && isconcretetype(T) && T <: Array || return nothing
+    (Expr(:tuple, _emit_step!(ctx, _GatherStep(), T, A, at), at), Tuple{T,K})
+end
+
 # A preparation-constant reduction axis: an `Int`, `Colon`, or a tuple of
 # `Int`s written as a literal in the source. Anything computed (a port read,
 # a call) would freeze a preparation-time value into the step table and is
@@ -3108,8 +3249,9 @@ end
 # a call of `f` (`*`, `/`, `\` or `_native_mul`) with arguments of the
 # concrete `types` is that method, else `nothing`. Callers also require the
 # result to be an `Array`, as the broadcast of a range or of an adjoint vector
-# is not.
+# is not. `zero(x)` of an array of numbers is `zero.(x)` in the same way.
 function _scalar_array_op(f, types)
+    f === Base.zero && return length(types) == 1 && _bits_number_array(types[1]) ? f : nothing
     op = f === _native_mul ? Base.:* : f
     length(types) == 2 && all(t -> t isa DataType && isconcretetype(t), types) &&
         _scalar_array_method(op, types...) || return nothing
@@ -3117,6 +3259,9 @@ function _scalar_array_op(f, types)
     f === _native_mul && !_native_mul_forwards(types) && return nothing
     op
 end
+
+_bits_number_array(T) = T isa DataType && isconcretetype(T) && T <: Array && ndims(T) >= 1 &&
+    eltype(T) <: Number && isbitstype(eltype(T)) && eltype(T) !== Bool  # `zero.(x)` of Booleans is a `BitArray`.
 
 _scale_operator(f) = f === Base.:* || f === _native_mul || f === Base.:/ || f === Base.:\
 
@@ -3139,11 +3284,13 @@ function _decompose_scalar_array(ctx::_FusedDecomposition, op, args, types, T,
 end
 
 # An index a gather step reads: a scalar, range, colon or integer vector
-# (`_LaneIndex`), or an integer array of any rank, whose shape the result
+# (`_LaneIndex`), or an array of any rank of integers or `CartesianIndex`es (the
+# positions `argmin(A; dims)` gives), whose shape the result
 # takes (`haz[lagwin]` for an index matrix `lagwin`). Before, an index matrix
 # left the whole statement to one opaque allocating call, so a `cumsum` or
 # `cumprod(…; dims)` beside it never reached its own destination step.
-_gather_index_type(t) = t isa Type && (t <: _LaneIndex || t <: AbstractArray{<:Integer})
+_gather_index_type(t) = t isa Type && (t <: _LaneIndex ||
+    t <: AbstractArray{<:Union{Integer,CartesianIndex}})
 
 function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     dx = _decompose(ctx, xraw, false)
@@ -3818,7 +3965,8 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
     # says a lookup must not.
     origins = Dict{Symbol,Set{Any}}(name => Set{Any}(Any[:carried]) for name in carried)
     escaped = Set{Any}()
-    _nonalloc_loop_origins!(origins, escaped, localtypes, prog.ops, new_body)
+    holders = _nonalloc_holder_steps(prog.caches, steps)
+    _nonalloc_loop_origins!(origins, escaped, localtypes, prog.ops, holders, new_body)
     carried_steps = Set{Int}()
     recurrent = false
     for name in carried
@@ -3829,7 +3977,9 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
         end
     end
     fresh = Set{Int}(j for j in escaped if j isa Int)
-    recurrent && union!(fresh, carried_steps)
+    # A carried value that is stored lives on: two buffers in turn would
+    # overwrite it two iterations later.
+    (recurrent || any(j -> j === :carried, escaped)) && union!(fresh, carried_steps)
     alternating = setdiff(carried_steps, fresh)
     parity = gensym(:loop_parity)
     _nonalloc_map_steps!(new_body, length(prog.ops)) do j, call
@@ -3958,6 +4108,10 @@ end
 # slot of the same type can stand in for.
 _nonalloc_value_slot(slot) = false
 _nonalloc_value_slot(slot::Base.RefValue{Union{Nothing,T}}) where {T} = slot[] === nothing
+# The `steps` whose value may hold references. A slot of `nothing` belongs to a
+# step that keeps no buffer; its value may hold anything.
+_nonalloc_holder_steps(caches, steps) = Set{Int}(j for j in steps
+    if caches[j] === nothing || !_nonalloc_holds_no_references(_nonalloc_slot_value(eltype(caches[j]))))
 
 # Rewrite every step call `__cache_apply__(__caches__[j], __callables__[j], …)`
 # in `ex`, innermost first, by `f(j, call)`.
@@ -4019,7 +4173,8 @@ end
 # The storage a loop body's locals may share, statement by statement:
 # `origins[name]` holds the steps whose buffers the value of `name` may be, or
 # share memory with, and `:carried` for the value a carried local entered the
-# iteration with. A value of a step is its own buffer; any other value may
+# iteration with. A value of a step is its own buffer, with its operands' storage
+# where it can hold references (`holders`); any other value may
 # share the storage of everything its expression reads, unless its type is a
 # bits type. `escaped` collects what a store or an unknown statement may keep.
 # A plate's program (`_PlateProgram`) writes its cells into the output buffer
@@ -4028,13 +4183,15 @@ end
 # a scan's step that builds its next state with a plate, reading the previous
 # state, keeps neither state.
 function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{Any},
-                                 types::Dict{Symbol,Any}, ops::Vector{Any}, ex)
+                                 types::Dict{Symbol,Any}, ops::Vector{Any},
+                                 holders::Set{Int}, ex,
+                                 exits::Vector{Dict{Symbol,Set{Any}}} = Dict{Symbol,Set{Any}}[])
     ex isa Expr || return origins
     ops_length = length(ops)
     if ex.head === :block
-        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops, st), ex.args)
+        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops, holders, st, exits), ex.args)
     elseif ex.head === :local && length(ex.args) == 1 && Meta.isexpr(ex.args[1], :(=), 2)
-        _nonalloc_loop_origins!(origins, escaped, types, ops, ex.args[1])
+        _nonalloc_loop_origins!(origins, escaped, types, ops, holders, ex.args[1])
     elseif ex.head === :local
         # A declaration alone reads and keeps nothing.
     elseif ex.head === :(=) && length(ex.args) == 2
@@ -4043,30 +4200,37 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         # stores, and so may a mutating call (`push!(v, x)`) or a plate's
         # program that may store a reference.
         (_nonalloc_has_store(rhs) || _nonalloc_program_retains(types, ops, rhs)) &&
-            union!(escaped, _nonalloc_reached(origins, ops_length, rhs))
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, rhs))
         if lhs isa Symbol
             origins[lhs] = _nonalloc_bits_local(types, lhs) ? Set{Any}() :
-                _nonalloc_reached(origins, ops_length, rhs)
+                _nonalloc_reached(origins, ops_length, holders, rhs)
         elseif Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple, length(lhs.args))
-            values = [_nonalloc_reached(origins, ops_length, v) for v in rhs.args]
+            values = [_nonalloc_reached(origins, ops_length, holders, v) for v in rhs.args]
             for (name, reached) in zip(lhs.args, values)
                 name isa Symbol || (union!(escaped, reached); continue)
                 origins[name] = _nonalloc_bits_local(types, name) ? Set{Any}() : reached
             end
         elseif Meta.isexpr(lhs, :tuple)
-            reached = _nonalloc_reached(origins, ops_length, rhs)
+            reached = _nonalloc_reached(origins, ops_length, holders, rhs)
             for name in lhs.args
                 name isa Symbol ? (origins[name] = copy(reached)) : union!(escaped, reached)
             end
-        else
+        elseif !_nonalloc_number_store(origins, ops, lhs)
             # `x[i] = v` and anything else that writes into a value.
-            union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
         end
-    elseif ex.head === :if
+    elseif ex.head === :&& || ex.head === :||
+        # `a && b` as a statement is `if a; b; end`.
+        arms = ex.head === :&& ? (ex.args[2],) : (nothing, ex.args[2])
+        _nonalloc_loop_origins!(origins, escaped, types, ops, holders,
+                                Expr(:if, ex.args[1], arms...), exits)
+    elseif ex.head === :if || ex.head === :elseif
+        (_nonalloc_has_store(ex.args[1]) || _nonalloc_program_retains(types, ops, ex.args[1])) &&
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex.args[1]))
         arms = Dict{Symbol,Set{Any}}[]
         for arm in ex.args[2:end]
             inner = Dict(k => copy(v) for (k, v) in origins)
-            _nonalloc_loop_origins!(inner, escaped, types, ops, arm)
+            _nonalloc_loop_origins!(inner, escaped, types, ops, holders, arm, exits)
             push!(arms, inner)
         end
         length(arms) == 1 && push!(arms, origins)
@@ -4074,33 +4238,48 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
             origins[name] = union(get(arms[1], name, Set{Any}(Any[:carried])),
                                   get(arms[2], name, Set{Any}(Any[:carried])))
         end
-    elseif ex.head === :for && _nonalloc_number_stores(origins, ops, ex)
-        # A comprehension's loops write numbers into its own array, which
-        # keeps no storage they read.
+    elseif ex.head in (:+=, :-=, :*=, :/=) && length(ex.args) == 2
+        # `s += v` is `s = s + v`.
+        f = Symbol(chop(String(ex.head)))
+        _nonalloc_loop_origins!(origins, escaped, types, ops, holders,
+                                Expr(:(=), ex.args[1], Expr(:call, f, ex.args...)))
+    elseif ex.head === :for && length(ex.args) == 2
+        # The loop of a helper or a comprehension. A name leaves it with the
+        # value it entered with, or with the one it has at the end of any pass
+        # or at a jump (`exits`), and the next pass reads the same: follow the
+        # passes until no name gains a buffer.
+        pass, grew = Expr(:block, ex.args...), true
+        while grew
+            grew = false
+            inner = Dict(k => copy(v) for (k, v) in origins)
+            left = Dict{Symbol,Set{Any}}[inner]
+            _nonalloc_loop_origins!(inner, escaped, types, ops, holders, pass, left)
+            for ends in left, (name, reached) in ends
+                known = get!(Set{Any}, origins, name)
+                issubset(reached, known) && continue
+                union!(known, reached)
+                grew = true
+            end
+        end
+    elseif ex.head === :break || ex.head === :continue
+        push!(exits, Dict(k => copy(v) for (k, v) in origins))
+    elseif _body_stores_entry(ex) && ex.head === :call
+        # A list of kept values holds copies of its entries (`_store_entry`).
     elseif _nonalloc_program_call(ex)
         _nonalloc_program_retains(types, ops, ex) &&
-            union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+            union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
     elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck))
-        union!(escaped, _nonalloc_reached(origins, ops_length, ex))
+        union!(escaped, _nonalloc_reached(origins, ops_length, holders, ex))
     end
     origins
 end
 
-# Whether `ex`, a loop inside a loop's body, is one that a comprehension there
-# retained (`_decompose_comprehension`): its stores all go into the array of
-# numbers that the comprehension's step made. What such a loop calls keeps no
-# argument, and its locals are not read after the statement. A body authored
-# with a loop of its own as a statement does not take the loop rule
-# (`_nonalloc_loop_supported`); a loop inside a statement's value, such as a
-# generator's `sum`, is part of that statement here.
-function _nonalloc_number_stores(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, ex)
-    ex isa Expr || return true
-    if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && Meta.isexpr(ex.args[1], :ref)
-        reached = _symbol_get(origins, first(ex.args[1].args), ())
-        !isempty(reached) && all(j -> j isa Int && _unresized(ops[j]) isa _CollectStep, reached) ||
-            return false
-    end
-    all(arg -> _nonalloc_number_stores(origins, ops, arg), ex.args)
+# Whether `target` is an entry of an array that a comprehension's step made
+# (`_CollectStep`): a number goes in there, which keeps no storage.
+function _nonalloc_number_store(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, target)
+    Meta.isexpr(target, :ref) || return false
+    reached = _symbol_get(origins, first(target.args), ())
+    !isempty(reached) && all(j -> j isa Int && _unresized(ops[j]) isa _CollectStep, reached)
 end
 
 _nonalloc_program_call(ex) =
@@ -4126,7 +4305,7 @@ end
 function _nonalloc_holds_no_references(@nospecialize(T), depth::Int = 0)
     T isa DataType && isconcretetype(T) && depth <= 8 || return false
     isbitstype(T) && return true
-    (T <: Array || T <: Base.RefValue) && return isbitstype(eltype(T))
+    (T <: Array || T <: BitArray || T <: Base.RefValue) && return isbitstype(eltype(T))
     @static if isdefined(Core, :GenericMemory)
         T <: Core.GenericMemory && return isbitstype(eltype(T))
     end
@@ -4135,35 +4314,41 @@ function _nonalloc_holds_no_references(@nospecialize(T), depth::Int = 0)
 end
 
 # The storage the value of `ex` may share: its own buffer for a step's call,
-# everything its operands may share for any other expression.
-function _nonalloc_reached(origins::Dict{Symbol,Set{Any}}, ops_length::Int, ex)
+# everything its operands may share for any other expression. A step of `holders`
+# gives a value that can hold references, such as the vector of arrays
+# `fill(z, 1)`: its value may share its operands' storage as well.
+function _nonalloc_reached(origins::Dict{Symbol,Set{Any}}, ops_length::Int,
+                           holders::Set{Int}, ex)
     reached = Set{Any}()
-    _nonalloc_reached!(reached, origins, ops_length, ex)
+    _nonalloc_reached!(reached, origins, ops_length, holders, ex)
     reached
 end
-function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int, ex)
+function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int,
+                            holders::Set{Int}, ex)
     if ex isa Symbol
         union!(reached, get(origins, ex, ()))
     elseif ex isa Expr
         j = _nonalloc_step_index(ex, ops_length)
-        if j !== nothing
-            push!(reached, j)
-        else
-            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, a), ex.args)
-        end
+        j === nothing || push!(reached, j)
+        (j === nothing || j in holders) &&
+            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, holders, a), ex.args)
     end
     reached
 end
 
+# Whether `ex` may store a value it reads: an indexed or dotted store, or a call
+# of a function whose name ends in `!`. `s += v` gives the local `s` a new value,
+# and `!x` negates.
 function _nonalloc_has_store(ex)
     ex isa Expr || return false
     ex.head === :(=) && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :ref) &&
         return true
-    ex.head in (:.=, :+=, :-=, :*=, :/=) && return true
+    ex.head === :.= && return true
+    ex.head in (:+=, :-=, :*=, :/=) && !(ex.args[1] isa Symbol) && return true
     if ex.head === :call && _nonalloc_step_index(ex, typemax(Int)) === nothing
         f = first(ex.args)
         name = f isa Symbol ? f : f isa GlobalRef ? f.name : nothing
-        name === nothing || endswith(String(name), "!") && return true
+        name === nothing || name !== :! && endswith(String(name), "!") && return true
     end
     any(_nonalloc_has_store, ex.args)
 end
@@ -4308,7 +4493,8 @@ end
 function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
                                     stmt::Expr)
     lhs, rhs = stmt.args
-    _cell_array_has(rhs, prog.composed) || return Any[stmt]
+    _cell_array_has(rhs, prog.composed) || prog.loop_depth > 0 && _nonalloc_authored_call(rhs) ||
+        return Any[stmt]
     all(name -> haskey(types, name), _nonalloc_value_names!(Set{Symbol}(), rhs)) ||
         return Any[stmt]
     ctx = _FusedDecomposition(@__MODULE__, Dict{Symbol,Any}(s => s for s in keys(types)),
@@ -4326,6 +4512,12 @@ function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
     push!(ctx.stmts, Expr(:(=), lhs, d[1]))
     ctx.stmts
 end
+
+# A recipe that is one call of a function (`z = cumsum(c)`), as a scan's step
+# spells it: the call itself, with no table entry. Inside a loop it takes the
+# decomposition above too, so its array is filled again at every iteration.
+_nonalloc_authored_call(rhs) = Meta.isexpr(rhs, :call) && rhs.args[1] isa GlobalRef &&
+    rhs.args[1].mod !== (@__MODULE__)
 
 # The bare names an expression reads as values: not a keyword's name
 # (`dims` in `cumprod(x; dims = 2)`), nor indexing syntax (`end`, `begin`,
@@ -4475,7 +4667,7 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
             j = _step!(prog, _row_product_parent, _nonalloc_slot(Vector{eltype(argtypes[1])}))
             return Any[Expr(:(=), lhs, Expr(:call, wrap, _step_call(j, callargs...)))]
         end
-        # `a * x`, `x / a` and `a \ x` are broadcasts (`_scalar_array_op`). The
+        # `a * x`, `x / a`, `a \ x` and `zero(x)` are broadcasts (`_scalar_array_op`). The
         # in-place layer's `/` and `\` instead require a pre-sized destination,
         # which a plate cell of another length does not have.
         scaled = _scalar_array_op(op, argtypes)
@@ -5443,9 +5635,11 @@ struct _DropDims{D} end
         return Base.dataids(A) == Base.dataids(B)
     end
 end
-
 # A `reshape` of bits shares the vector of chunks.
 @inline _same_array_start(A::BitArray, B::BitArray) = A.chunks === B.chunks
+
+# The arrays whose reshape is a new array object over the same storage.
+const _ReshapedByHeader = Union{Array,BitArray}
 
 # A dense reshape has its own Array header on Julia 1.11+. Cache that header
 # only over an array in the producer's own slot. In particular a HAVE array,
@@ -5683,7 +5877,7 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     owner = get(owners, parent, nothing)
     slot = owner === nothing ? nothing : prog.caches[owner]
     A = _nonalloc_array_type(prog, parent, owners, types)
-    A isa DataType && A <: Union{Array,BitArray} && isconcretetype(A) || return call
+    A isa DataType && A <: _ReshapedByHeader && isconcretetype(A) || return call
     matrix = !(parent in unsettled) && f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
         (_sweep_broadcasted(reader) ?
             _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) :
@@ -5706,8 +5900,8 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     slot isa Base.RefValue || return call
     f === dropdims && !(1 <= axis <= ndims(A)) && return call
     R = f !== dropdims ? _static_type(f, A, shape_types...) :
-        A <: BitArray ? BitArray{ndims(A)-1} : Array{eltype(A),ndims(A) - 1}
-    R isa DataType && isconcretetype(R) && R <: Union{Array,BitArray} && ndims(R) != ndims(A) ||
+        A <: BitArray ? BitArray{ndims(A) - 1} : Array{eltype(A),ndims(A) - 1}
+    R isa DataType && isconcretetype(R) && R <: _ReshapedByHeader && ndims(R) != ndims(A) ||
         return call
     entry = Tuple{A,NTuple{ndims(A),Int},Tuple{shape_types...},R}
     op = f === dropdims ? _DropDims{axis}() : f

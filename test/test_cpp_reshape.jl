@@ -29,6 +29,7 @@ end
 @form BOTH rs_input vec(permutedims(reshape(x, 2, n)))
 @form BOTH rs_colon_last vec(permutedims(reshape(x, 2, :)))
 @form BOTH rs_colon_first vec(permutedims(reshape(x, :, 2)))
+@form BOTH rs_three_axes vec(reshape(x, 1, 2, n))
 @form BOTH rs_colon_only reshape(permutedims(reshape(x, 2, n)), :)
 @form BOTH rs_one_extent reshape(permutedims(reshape(x, 2, n)), 2n)
 @form BOTH rs_vector reshape(x, 2n) .* 2.0
@@ -172,7 +173,7 @@ end
 # Forms neither runtime translates.
 const REFUSED = Pair{Symbol,Any}[]
 @form REFUSED no_colons vec(reshape(x, :, :))
-@form REFUSED no_cube vec(reshape(x, 1, 2, n))
+@form REFUSED no_four_axes vec(reshape(x, 1, 1, 2, n))
 @form REFUSED no_narrow_extent vec(reshape(x, Int32(2), n))
 @form REFUSED no_permutation vec(permutedims(reshape(x, 2, n), (2, 1)))
 @form REFUSED no_transposed vec(reshape(transpose(reshape(x, 2, n)), 2, n))

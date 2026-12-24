@@ -181,6 +181,7 @@ function _nonalloc_results_owned(kernel::NonAllocatingKernel, types, @nospeciali
     signature, body = kernel.ast.args
     formals = signature.args[end-length(types)+1:end]
     ops = Any[getfield(kernel, :callables)...]
+    holders = _nonalloc_holder_steps(kernel.caches, eachindex(ops))
     foreign() = Set{Any}(Any[:argument])
     origins = Dict{Symbol,Set{Any}}(_CONSTANTS_ARG => foreign())
     known = Dict{Symbol,Any}()
@@ -194,7 +195,7 @@ function _nonalloc_results_owned(kernel::NonAllocatingKernel, types, @nospeciali
     for st in statements[1:end-1]
         plain = Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
         plain && (known[st.args[1]] = _nonalloc_expr_type(known, st.args[2], ops))
-        _nonalloc_loop_origins!(origins, Set{Any}(), known, ops, st)
+        _nonalloc_loop_origins!(origins, Set{Any}(), known, ops, holders, st)
         # What a loop or a branch assigns may be anything it read.
         plain || foreach(name -> union!(get!(foreign, origins, name), foreign()),
                          _body_assigned_anywhere!(Set{Symbol}(), st))
@@ -204,7 +205,7 @@ function _nonalloc_results_owned(kernel::NonAllocatingKernel, types, @nospeciali
     several = Meta.isexpr(value, :tuple) && R <: Union{Tuple,NamedTuple} && fieldcount(R) == length(value.args)
     all(several ? collect(zip(value.args, fieldtypes(R))) : [(value, R)]) do (ex, T)
         isbitstype(T) && return true
-        reached = _nonalloc_reached(origins, length(ops), ex)
+        reached = _nonalloc_reached(origins, length(ops), holders, ex)
         !isempty(reached) && all(j -> j isa Int && kernel.caches[j] !== nothing, reached) &&
             _nonalloc_holds_no_references(T)
     end

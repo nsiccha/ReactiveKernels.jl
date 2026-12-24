@@ -33,6 +33,7 @@
 function _cpp_feature_runtime(ctx)
     matrix = (:matrix in ctx.features || :ode in ctx.features) ?
         (_cpp_is_portable(ctx) ? _cpp_portable_matrix_runtime() : _cpp_matrix_runtime()) : ""
+    cube = :cube in ctx.features ? _cpp_cube_runtime(_cpp_is_portable(ctx)) : ""
     # The exception runtime's ODE solve failure is a numerical failure.
     failure = !_cpp_is_portable(ctx) && (:numerical_failure in ctx.features || :ode in ctx.features) ?
         _cpp_numerical_failure_runtime() : ""
@@ -44,7 +45,7 @@ function _cpp_feature_runtime(ctx)
     complex = (:complex in ctx.features || :fft in ctx.features) ? _cpp_complex_runtime() : ""
     fft = :fft in ctx.features ? _cpp_fft_runtime(_cpp_is_portable(ctx)) : ""
     cumulative = :cumulative in ctx.features ? _cpp_cumulative_runtime(_cpp_is_portable(ctx)) : ""
-    matrix * failure * ode * linalg * matvec * complex * fft * cumulative
+    matrix * cube * failure * ode * linalg * matvec * complex * fft * cumulative
 end
 
 # Retained by the maintainer C exporter as well as in emitted C++.

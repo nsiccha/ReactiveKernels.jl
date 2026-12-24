@@ -213,7 +213,7 @@ end
     y = 1.0 * Int8(x)
 end
 @testset "wgsl_source: what it refuses" begin
-    @test_throws "chosen from several by a number" wgsl_source(wgsl_chosen, 1.0, 1)
+    @test_throws "chosen from several of different types by a number" wgsl_source(wgsl_chosen, 1.0, 1)
     @test_throws "a number of the type `Int8`" wgsl_source(wgsl_small, 1)
     @test_throws WGSLEmissionError wgsl_source(wgsl_text, 1.0)
     @test_throws "the kernel takes 4 inputs" wgsl_source(wgsl_curve, 1.0, 0.1)
