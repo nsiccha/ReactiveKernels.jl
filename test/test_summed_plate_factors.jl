@@ -992,9 +992,9 @@ end
     k = prepare(guard_of_array)
     @test _factored(k)
     ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, [1.7, 2.0], 0.3; active = (:w, :x))
-    value, slopes = ad_value_and_gradient(ad, Y, [1.7, 2.0], 0.3)
+    value, (slope_w, slope_x) = ad_value_and_gradient(ad, Y, [1.7, 2.0], 0.3)
     @test value ≈ 0.3 * 1.7 * sum(Y)
-    @test slopes.w ≈ [0.3 * sum(Y), 0.0] && slopes.x ≈ 1.7 * sum(Y)
+    @test slope_w ≈ [0.3 * sum(Y), 0.0] && slope_x ≈ 1.7 * sum(Y)
 end
 
 @testset "the opt-in plate reverse keeps the factored sum" begin
