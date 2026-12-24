@@ -165,9 +165,6 @@ function reference(::Val{:negative_binomial_log_shape}, y, p, t)
 end
 # Gamma's slope is the difference `shape - rate * x`, which can cancel.
 slope_rounding(name) = name === :gamma_log_rate ? 1e-15 : 1e-300
-# At exactly its limit the negative binomial takes the constant arm of
-# `ifelse(log_r < limit, log_r, limit)`, whose slope is 0, natively too.
-known_wrong_slope(name, point) = name === :negative_binomial_log_shape && last(point) == LARGE_SHAPE
 
 @testset "link-scale slopes through static Enzyme" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
@@ -197,11 +194,7 @@ known_wrong_slope(name, point) = name === :negative_binomial_log_shape && last(p
                             isapprox(value, native(point...); rtol = 1e-12, atol = rounding(name))
                         right = isequal(slope, expected) ||
                             isapprox(slope, expected; rtol = 1e-10, atol = slope_rounding(name))
-                        if known_wrong_slope(name, point)
-                            @test_broken right
-                        else
-                            @test right
-                        end
+                        @test right
                     end
                 end
             finally

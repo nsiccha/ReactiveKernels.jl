@@ -1553,8 +1553,9 @@ ReactiveKernels.@_record_source @inline _nb_large_log_shape() = _log_max_float()
 ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_p, observed)
     if log_r <= _nb_large_log_shape()
         # The bound is for a backend that evaluates both arms; a select is
-        # cheaper per cell than `min`, which orders NaN and signed zeros.
-        shape = exp(ifelse(log_r < _nb_large_log_shape(), log_r, _nb_large_log_shape()))
+        # cheaper per cell than `min`, which orders NaN and signed zeros. It
+        # keeps `log_r` at the bound itself: the constant has slope 0.
+        shape = exp(ifelse(log_r <= _nb_large_log_shape(), log_r, _nb_large_log_shape()))
         # A shape that is a normal number carries its leading factor itself.
         # Below that the factor is taken out as `log_r`, which keeps the mass
         # and its derivative finite when the shape rounds to zero.
