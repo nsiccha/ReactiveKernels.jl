@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.305
+## 0.2.308
 
 - **Faster:** a prepared cell (`plate_cell`, `plate_partition`) with bound data
   no longer repeats, at every evaluation, work that reads bound data alone.
@@ -32,6 +32,57 @@ are recorded in the git history only.
   therefore does more work than before. If that work throws at any position,
   the cell stays as it was, so an error of a position that the cell does not
   read is still not raised.
+
+## 0.2.307
+
+- **Fixed:** a C++ gradient entry (`name_gradient`) returns a nonzero status, keeps
+  the value and zeroes the derivatives when a `derivative_rule` fails in the
+  gradient alone. It could return 0 with a gradient that lacked the rule's part, or
+  with zeros for the value and the gradient. Three failures were not reported: the
+  rule's reverse refuses its inputs, for example an index outside an array (status
+  3); no memory (5); and an input without a cotangent that Enzyme does not see is
+  constant, such as `ones(length(q))` computed by the program (1). Pass such an
+  array to the program as an input. This holds as well beside a rule whose primal
+  cannot fail, such as `tanh(x)`, and for a gradient that a rule's reverse calls.
+
+## 0.2.306
+
+- `flatppl_source` translates more calls in an arm of a condition: `logaddexp`,
+  `logsumexp` of a vector and `promote` of scalars. With DistributionKernels
+  0.1.46 this includes the check of a parameter that depends on the trial point.
+  A plate can then select a checked law per row, or hold zero-inflated counts.
+  The arm that is not selected adds no value and no NaN derivative.
+- New: `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`, privately
+  `ReactiveKernels._flatppl_valid_in_arm`. A package declares with it that an
+  arm can use its `translate_call` translation of `f`. That translation receives
+  1 for every number where the arm is not selected. Without the declaration an
+  arm still refuses it.
+- `flatppl_source` translates the negative of an integer, as in `x[n + -k]`.
+
+## 0.2.305
+
+- **Breaking:** `@kernel` refuses a statement that writes into an array it did
+  not make: another statement's, an input of the kernel, or one that comes from
+  outside a scan step or a plate cell. A scan step that writes into its carry is
+  one of them. A write into another statement's array could give a wrong number
+  without a message, and a write into an input changed the caller's array in
+  native Julia, while `cpp_source` refused it. In a step with `buf = copy(w)` and
+  `s = begin buf[1] += item; sum(buf) end`, `buf` was made once for all steps, so
+  the second step found the first one's change: `[4.0, 11.0]` where the loop
+  gives `[4.0, 10.0]`. Plates did this too, and so do modules that `js_source`
+  wrote; for scans, those of 0.2.300 and later. The message names the statement
+  and the array.
+
+  **What to change:** make the array and write into it in one statement, for
+  example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
+  [Core constraints](CONTRIBUTING.md) now states the rule and which package
+  generates code that writes.
+
+  A write is `a[i] = v`, `a.x = v`, `a .= v` or a call `f!(a, …)`, on any path
+  through the statement. A call `f!(x, a)` of your own that only reads `x` is
+  refused too where `x` is not declared as a number: put it into a function whose
+  name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
+  are not found, such as those of a function without `!` in its name.
 
 ## 0.2.304
 

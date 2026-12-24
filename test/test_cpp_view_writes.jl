@@ -114,15 +114,6 @@ end
         sum(w) + r[1]
     end
 end
-@kernel port_parent(x::V) = begin
-    a = x .* 1.0
-    w = view(a, 1:2)
-    s = begin
-        a[1] = 100.0
-        sum(a)
-    end
-    y = s + sum(w)
-end
 
 # A view a conditional chooses.
 @kernel chosen_view(x::V) = begin
@@ -797,7 +788,6 @@ const CASES = [
     (:second_name,            nothing,                       nothing),
     (:dotted_writes,          nothing,                       nothing),
     (:sorted_parent,          nothing,                       nothing),
-    (:port_parent,            nothing,                       nothing),
     (:chosen_view,            nothing,                       nothing),
     (:chosen_gather,          STALE,                         STALE),
     (:view_or_array,          nothing,                       nothing),
