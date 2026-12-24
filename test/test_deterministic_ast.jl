@@ -205,6 +205,44 @@ end
     @test isdisjoint(names(types1), names(_det_types(other)))
 end
 
+# The body id must tell two values apart that print alike. RuntimeGeneratedFunctions
+# 0.5.19 to 0.5.26 hashed the printed form, so the second kernel of each pair ran the
+# first one's body and returned its value. They also bound `id`, `argnames` and
+# `cache_tag` in every generated body, so a kernel using such a name did not compile
+# (snag `compat-floor-of-4349bb9e`; the floor in Project.toml excludes them).
+_det_single() = @kernel _det_literal(x::Float64) = begin
+    y::Float64 = x + 0.1f0
+    return y
+end
+_det_double() = @kernel _det_literal(x::Float64) = begin
+    y::Float64 = x + 0.1
+    return y
+end
+_det_single_arm() = @kernel _det_literal_arm(x::Float64) = begin
+    y::Float64 = x > 0 ? x * 0.1f0 : 0.0
+    return y
+end
+_det_double_arm() = @kernel _det_literal_arm(x::Float64) = begin
+    y::Float64 = x > 0 ? x * 0.1 : 0.0
+    return y
+end
+@kernel _det_reserved(id::Int64, argnames::Float64) = begin
+    cache_tag::Float64 = id * argnames
+    y::Float64 = cache_tag + 1
+    return y
+end
+
+@testset "literals that print alike keep their own programs" begin
+    @test string(0.1f0) == string(0.1)
+    single, double = prepare(_det_single()), prepare(_det_double())
+    @test single(1.0) === 1.0 + 0.1f0
+    @test double(1.0) === 1.0 + 0.1
+    single, double = prepare(_det_single_arm()), prepare(_det_double_arm())
+    @test single(3.0) === 3.0 * 0.1f0
+    @test double(3.0) === 3.0 * 0.1
+    @test prepare(_det_reserved)(3, 2.0) === 7.0
+end
+
 # A child called in a generator term or under a lazy arm is spliced into the
 # caller's source as its operations' objects (`_kernel_inline_endpoint_call`),
 # and each carries its definition's token and module. A generator such as BRM

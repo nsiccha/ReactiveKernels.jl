@@ -1431,6 +1431,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name = ex.args[1]
     name isa GlobalRef && (name = name.name)
     name === _JAX_ADDED_STORE && return _jax_added_store(ctx, ex)
+    name === _JAX_REFUSED_FUNCTION && _jax_error(ex.args[2].value, _jax_where(ctx))
     name === Symbol("@views") && ctx.host === nothing &&
         return _jax_expr(ctx, _jax_views_arguments(ctx, ex.args[end]))
     ctx.host !== nothing && name in (Symbol("@view"), Symbol("@views")) &&
@@ -11641,8 +11642,10 @@ function _jax_kernel_object_property(ctx::_JaxContext, x::_PyVal, name::Symbol)
 end
 _jax_call_positional(ctx::_JaxContext, e::_JaxKernelObjectEndpoint, args::Vector{_PyVal}) =
     _jax_call_positional(ctx, e.spec, _PyVal[e.parameters; args])
-# A call head read from a local (`d.cdf(x)`): its value, called.
+# A call head read from a local (`d.cdf(x)`), or a function written in place: its
+# value, called.
 _jax_local_rooted(ctx::_JaxContext, ex) = ex isa Symbol ? _jax_has_local(ctx, ex) :
+    _jax_function_literal(ex) || Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_REFUSED_FUNCTION ||
     ex isa Expr && ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
         _jax_local_rooted(ctx, ex.args[1])
 
@@ -13502,6 +13505,8 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
     _jax_slots_inputs!(ctx, inputs)
     ctx.source_module = mod
     ctx.captures = captures
+    source = _jax_current_functions(source, names, head -> _jax_call_callee(ctx, head),
+                                    _jax_written_arguments(ctx); host = ctx.host !== nothing)
     ctx.host === nothing && (source = _jax_complete_writes(source, names,
         head -> _jax_call_callee(ctx, head); live = function_body ? names : (),
         memo = _jax_written_arguments(ctx),
@@ -15025,8 +15030,12 @@ text as written: backslashes and quotes are escaped in the Python source.
 a tuple in HAVE order; by default the ports' declared types are used, and
 they must be concrete. Value ranks follow from these types, so the module is
 generic in array sizes: one module serves every size of the same program.
-A tuple or named-tuple HAVE is passed as a Python tuple in field order, a
-nested record as a nested tuple. The module converts its numeric array
+A tuple HAVE is passed as a Python tuple. A named-tuple HAVE is passed as a
+`dict` by field name, `{"scale": 0.7, "w": w}` in any order, or as a tuple in
+field order, `(0.7, w)`; so is a named tuple inside another record. A missing
+or unknown name, or a tuple of another length, is a `ValueError` that lists
+the fields. `jax.grad` with respect to such an input returns the form it was
+given in. The module converts a record's numeric array
 fields, at any depth, to JAX arrays on entry, as it converts an array input,
 so the caller may pass NumPy arrays there that a loop reads by a traced
 index. Other fields keep the value passed, except floats in a `Float32`
@@ -16054,8 +16063,9 @@ function _jax_input_dtype(@nospecialize(T))
     _jax_float_type() === Float64 && return ""
     E isa Type && E <: AbstractFloat ? ", dtype=" * _jax_dtype(E) : ""
 end
-# A tuple or named-tuple input crosses as a Python tuple in field order, and a
-# field read indexes it (`_jax_record_field`). The input rebuilt with each leaf
+# A tuple or named-tuple input is a Python tuple in field order once its names
+# are read (`_jax_named_entry!`), and a field read indexes it
+# (`_jax_record_field`). The input rebuilt with each leaf
 # converted as a top-level input of its type is, at any depth: a numeric array,
 # since a caller's NumPy array cannot be indexed by a traced index, and in a
 # `float_type = Float32` module a float, cast as a float input is. Other
@@ -16071,6 +16081,31 @@ function _jax_record_entry(code::AbstractString, @nospecialize(T))
     fields = [_jax_record_entry(r, F) for (r, F) in _zip(reads, fieldtypes(T))]
     all(isnothing, fields) && return nothing
     "(" * join(map(something, fields, reads), ", ") * (length(fields) == 1 ? ",)" : ")")
+end
+# A caller gives a named tuple as a dict by field name or as its values in field
+# order, at any depth: `_rk_fields`, with which `prepare_data` reads one too,
+# returns the tuple. `code` with the named tuples `depth` levels below it read
+# so, or `nothing` when there is none. The levels are read outermost first, each
+# rebinding the input, so a level's reads index the tuples of the ones above.
+function _jax_named_entry!(mod, code::AbstractString, @nospecialize(T), depth::Int)
+    _jax_is_tuple(T) || return nothing
+    depth == 0 && return T <: NamedTuple ? _jax_named_fields!(mod, code, T) : nothing
+    reads = [code * "[" * string(k - 1) * "]" for k in 1:fieldcount(T)]
+    fields = [_jax_named_entry!(mod, r, F, depth - 1) for (r, F) in _zip(reads, fieldtypes(T))]
+    all(isnothing, fields) && return nothing
+    "(" * join(map(something, fields, reads), ", ") * (length(fields) == 1 ? ",)" : ")")
+end
+# The level of the deepest named tuple in `T`, or -1.
+_jax_named_depth(@nospecialize(T)) = _jax_is_tuple(T) ?
+    maximum(d -> d < 0 ? d : d + 1, map(_jax_named_depth, fieldtypes(T));
+            init = T <: NamedTuple ? 0 : -1) : -1
+# `code`, a named tuple of type `T` as its caller gives it, as the tuple of its
+# fields.
+function _jax_named_fields!(mod, code::AbstractString, @nospecialize(T))
+    helper = _jax_module_helper!(mod, "_rk_fields", _JAX_FIELDS)
+    # Julia escapes `$` in a string, Python does not.
+    names = [replace(repr(String(n)), "\\\$" => "\$") for n in fieldnames(T)]
+    helper * "(" * code * ", (" * join(names, ", ") * (length(names) == 1 ? ",))" : "))")
 end
 # The dtype a column of an input vector of tuples is cast to, or `None`.
 _jax_column_dtype(@nospecialize(F)) = (d = _jax_input_dtype(F); isempty(d) ? "None" : chopprefix(d, ", dtype="))
@@ -16256,10 +16291,17 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             _jax_emit!(ctx, param * " = " * helper * "(" * param * ", (" * dtypes * ")" * convert * ")")
             record_lengths && _jax_emit!(ctx, extent * " = tuple(None if n is None else " *
                                               "jnp.asarray(n) for n in " * extent * ")")
-        elseif _jax_is_tuple(T) && (record = _jax_record_entry(param, T)) !== nothing
-            # A tuple or named-tuple input: its array fields, nested records'
-            # included, are converted as a top-level input is.
-            _jax_emit!(ctx, param * " = " * record)
+        elseif _jax_is_tuple(T)
+            # A tuple or named-tuple input: its named tuples may be given by
+            # field name (prepared data are the tuples `prepare_data` returned),
+            # and its array fields, nested records' included, are converted as a
+            # top-level input is.
+            for depth in 0:(keyed ? -1 : _jax_named_depth(T))
+                record = _jax_named_entry!(mod, param, T, depth)
+                record === nothing || _jax_emit!(ctx, param * " = " * record)
+            end
+            record = _jax_record_entry(param, T)
+            record === nothing || _jax_emit!(ctx, param * " = " * record)
         elseif T isa Type && T <: AbstractFloat && !isempty(_jax_input_dtype(T))
             _jax_emit!(ctx, param * " = jnp.asarray(" * param * _jax_input_dtype(T) * ")")
         end

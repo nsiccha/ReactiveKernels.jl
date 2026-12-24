@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.292
+## 0.2.297
 
 - **Faster:** `cpp_source` writes these as plain C++ would be written.
   - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
@@ -35,7 +35,7 @@ are recorded in the git history only.
     ahead of the scan.
   - Dotted calls check the lengths of their operands once, ahead of the loop, and
     no longer at every entry.
-- **Changed, by rounding:** `sum` and the products above can differ from 0.2.291 in
+- **Changed, by rounding:** `sum` and the products above can differ from 0.2.296 in
   the last digits, as they can from Julia. `x .^ 3` and `x .^ -2` now equal Julia's.
 - **Changed, for builds:** a source with one of these products includes
   `<Eigen/Core>`, as one with `A * x` does. Without Eigen, define
@@ -44,6 +44,66 @@ are recorded in the git history only.
   wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
   count the value does not need, or an array of which the value needs only the size.
   The compiler passed an arbitrary value for it.
+
+## 0.2.296
+
+- **Added:** a function of a `jax_source` module takes a named-tuple input as a `dict` by
+  field name, `f(x, {"scale": 0.7, "w": w})`, at any depth and in any order. Before, only
+  a tuple in field order worked, `f(x, (0.7, w))`, and a dict stopped with `KeyError: 0`.
+  The tuple still works. A named tuple that a module function returns is a dict, so it can
+  now be passed back in.
+- **Changed:** a missing or unknown field name, or a tuple of another length, is a
+  `ValueError` that lists the fields. This is new for the functions, and for the named
+  tuples `prepare_data` takes: it ignored an unknown name, and a missing one was a
+  `KeyError`.
+
+## 0.2.295
+
+- `flatppl_source` translates one small vector per row, such as the mixture weights
+  `vcat.(1 .- w, w)` or `vcat(1 - p, p)` within a plate. A helper of your own that
+  returns a vector can be called with a dot as well, and so can a function of
+  such rows, as in `sum.(rows)`.
+- It also translates `copy(x)`, `Vector(x)` and `Array(x)` of an array. The values
+  are those of `x`, and a helper that receives the copy is selected by its Julia
+  type, for example `Vector` for the copy of a view.
+
+## 0.2.294
+
+- Requires RuntimeGeneratedFunctions 0.5.27; before, any 0.5 version was accepted.
+  An environment that holds an older one is now refused when it resolves. With the
+  older versions:
+  - **Wrong values without an error, 0.5.19 to 0.5.26:** two kernels that differ only
+    in literals that print alike shared one program. After a kernel with `x + 0.1f0`,
+    the same kernel with `x + 0.1` returned the first one's value.
+  - A kernel with an argument or a value named `id`, `argnames` or `cache_tag` did not
+    compile, up to 0.5.26.
+  - ReactiveKernels did not load, up to 0.5.12.
+
+## 0.2.293
+
+- **Fixed:** `prepare` did not return for a kernel that calls a function which calls
+  itself with a larger argument type every time, such as
+  `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. The type-stability check
+  followed that recursion for ever. It now checks the first few calls, whose findings name
+  the same source as any later one. A recursion that takes a tuple apart is still checked to
+  its end.
+
+## 0.2.292
+
+- **Fixed, wrong results:** a local function of a `jax_source` module reads the variables
+  around it when it is called, as in Julia. It used their values from where it was made,
+  without an error: `c = x[1]; f = y -> y * c; c = 10 * x[2]; f(3.0)` read `x[1]`. The same
+  held for an entry stored into an array it reads (`a[1] = 9.0`), for `a .= x`, for a store
+  through another name of the array, and for `sum(f, x)`, `map(f, x)` and `f.(x)`.
+  `prepare_data` had the fault for `a .= x`, another name and `map(f, x)`. Export a module
+  again to get this.
+  - Refused now, with the name of the variable, where the function cannot be given the new
+    value: another variable of that name hides the one it reads, the call that receives the
+    function writes the array it reads, or the function is part of another value
+    (`Base.Fix2(f, 2.0)`). These gave the old value.
+  - So is a local function that assigns a variable which the code around it assigns only
+    later. It is one variable in Julia, and the module had two.
+- A function written where it is called, `(y -> y * c)(3.0)`, has a translation.
 
 ## 0.2.291
 
