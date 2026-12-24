@@ -70,10 +70,12 @@ Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
 # code that looks where a field has no concrete type. Through a value that is neither an
 # array nor a tuple a derivative would not see what the density stores in that arena.
 const _OfASlot = Union{Arena,DeviceArray}
+# What a kernel keeps without a concrete type is its graph and its code, never a value of a call.
+_kept_by_a_kernel(inside) = !isempty(inside) && parentmodule(last(inside)) === parentmodule(@__MODULE__)
 function _of_a_slot(@nospecialize(T), code, inside = ())
     T <: _OfASlot && return true
     T <: Union{Type,Module,Symbol,String} || T in inside && return false
-    isconcretetype(T) || return typeintersect(T, _OfASlot) === Union{} ? false : :($code isa $_OfASlot)
+    isconcretetype(T) || return _kept_by_a_kernel(inside) || typeintersect(T, _OfASlot) === Union{} ? false : :($code isa $_OfASlot)
     isstructtype(T) || return false
     T <: Array && return _of_a_slot(eltype(T), code, (inside..., T)) === true
     looks = Any[]

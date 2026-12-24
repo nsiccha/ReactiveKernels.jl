@@ -25,25 +25,7 @@ function _DeviceKernel(k::PreparedKernel)
     ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
     # The derivative kernels that the code names stand after the kernel's own callables.
     code, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, :__callables__, length(k.callables) + n))
-    arms = Pair{Any,Any}[]
-    foreach((f, r) -> _arm_sources!(arms, f, r.source), k.callables, k.lowered_recipes)
-    callables = map(k.callables, k.lowered_recipes) do f, r
-        at = findfirst(arm -> first(arm) === f, arms)
-        at === nothing ? _arena_callable(f, r) : _arena_callable(f, last(arms[at]), r.op.mod, length(r.inputs), r.inputs)
-    end
-    _DeviceKernel(_arena_code(code), _slot_constant(k.constants), (callables..., derivatives...))
-end
-# The arms of a branch, each with its own source: preparation can take one out of the
-# branch, as an operation that has the source of the whole.
-_arm_sources!(found, f, source) = found
-function _arm_sources!(found, b::_KernelBranch, source)
-    parts = _kernel_branch_parts(source)
-    parts === nothing && return found
-    for (arm, side) in ((b.then_arm, parts[2]), (b.else_arm, parts[3]))
-        push!(found, arm => side)
-        _arm_sources!(found, arm, side)
-    end
-    found
+    _DeviceKernel(_arena_code(code), _slot_constant(k.constants), (map(_arena_callable, k.callables, k.lowered_recipes)..., derivatives...))
 end
 
 # The package's functions that make a vector from an index. In a slot they take the
@@ -93,6 +75,8 @@ struct _BoundToArena{F,A,D<:Tuple}
 end
 @inline _BoundToArena(f, arena) = _BoundToArena(f, arena, ())
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, b.derivatives..., arguments...)
+# A sum over a generator that makes arrays: the cell calls it whole.
+@inline _plate_reduction_ready(::_BoundToArena, ::Type, ::Type) = false
 _arena_callable(f, recipe) = _source_record(f) isa _KernelSource ?
     _arena_callable(f, recipe.source, recipe.op.mod, length(recipe.inputs), recipe.inputs) : f
 # `inputs` are the values that the `n` arguments have in the graph, where they are known.
@@ -105,10 +89,6 @@ function _arena_callable(f, source, mod, n, inputs)
     params === nothing && return f
     params = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), inputs)
     captures = _source_captures(record)
-    # An arm without its branch beside it: its source names what it does not get.
-    parts = _kernel_branch_parts(source)
-    parts === nothing || all(name -> name in params || haskey(captures, name) || _global_value(mod, name) !== nothing,
-        _source_symbols!(Set{Symbol}(), parts[1])) || return f
     source, named, derivatives = _source_derivatives(source, params, captures, mod)
     isempty(derivatives) && !_makes_arrays(source) && !_calls_fill(source, mod) && return f
     names = (_ARENA, named..., params...)

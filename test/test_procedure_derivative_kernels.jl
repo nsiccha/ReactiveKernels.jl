@@ -275,6 +275,19 @@ end
     wants = (:x, :y, :z)
     p = method(by_cell, [:q => V, :data => V, :on => Bool], wants; types = NamedTuple{wants}((V, V, V)))
     same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(2, 3), zeros(2, 3), zeros(2, 3)))
+    # A condition with a name of its own, a sum over a generator that makes an array, and
+    # a nested branch below a shared condition.
+    @kernel with_names(q::V, data::V, b::Float64, on::Bool) = begin
+        y = any(v -> v > 2, q) ? slope(q, data)[1] : 0.0
+        z = plate(q) do a
+            sum(a * w for w in [0.2, 0.8]; init = 0.0)
+        end
+        w = plate(q) do a
+            on ? (a > 2 ? number_slope(a, data)[2] : b) : 2a
+        end
+    end
+    p = method(with_names, [:q => V, :data => V, :b => Float64, :on => Bool], (:y, :z, :w); types = (; y = Float64, z = V, w = V))
+    same_as_julia(p, (Q, Shared(DATA), [10.0, 20.0, 30.0], [true, false, true]), (zeros(3), zeros(2, 3), zeros(2, 3)))
     # Arms that are taken out of their branch whole: they hold a loop.
     @kernel with_loops(q::V, data::V, on::Bool) = begin
         x = plate(q) do a

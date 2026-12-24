@@ -46,9 +46,13 @@ are recorded in the git history only.
 - `prepare_device` sets storage for derivatives aside when the method takes one
   inside. `derivatives = true` is no longer needed, and `derivatives = false` leaves
   the storage out.
+- **Fixed:** in a cell of a plate a branch inside an arm of a branch over shared values
+  could take the wrong arm, also in an ordinary kernel: `on ? (a > 2 ? a : b) : 2a` gave
+  `2a` where it should give `b`.
 - **Fixed:** in such a method a branch with an array made in one of its arms,
   `a > 2 ? sum([a, 1.0]) : a` in a cell of a plate, failed with "type _BoundToArena has
-  no field condition".
+  no field condition". So did a sum over a generator that makes an array,
+  `sum(a * w for w in [0.2, 0.8]; init = 0.0)`, with a `MethodError`.
 - The loop of a plate stands in the method's own code. A plate allocated there on
   every call, and an array made in its cells, `[a, b]`, now takes the method's storage.
 
