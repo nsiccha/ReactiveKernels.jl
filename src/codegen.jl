@@ -560,14 +560,13 @@ Base.@propagate_inbounds _plate_read(arg, index) =
 # is an index of the vector `x` that all cells share, asked once ahead of the
 # cells (`_plate_row_reads`). `false`, for other containers too, keeps the loop
 # that checks each read and raises where Julia does.
-@inline _plate_rows_inside(x::Array{T,1}, rows::Array{Int}) where {T} =
-    _indices_in_bounds(rows, 1, length(x))
-@inline _plate_rows_inside(x::SubArray{T,1,Array{T,N},<:Tuple,true}, rows::Array{Int}) where {T,N} =
-    _indices_in_bounds(rows, 1, length(x))
+# A view can have axes of its own (`view(x, Base.IdentityUnitRange(3:5))`).
+const _PlateIndexed = Union{Array{T,1},SubArray{T,1,Array{T,N},<:Tuple,true}} where {T,N}
+@inline _plate_rows_inside(x::_PlateIndexed, rows::Array{Int}) =
+    _indices_in_bounds(rows, firstindex(x), lastindex(x))
 # The indices of `eachindex(x)`, `axes(x, 1)` or `2:n` are inside when both ends are.
-@inline _plate_rows_inside(x::Union{Array{T,1},SubArray{T,1,Array{T,N},<:Tuple,true}},
-                           rows::Union{Base.OneTo{Int},UnitRange{Int}}) where {T,N} =
-    isempty(rows) || first(rows) >= 1 && last(rows) <= length(x)
+@inline _plate_rows_inside(x::_PlateIndexed, rows::Union{Base.OneTo{Int},UnitRange{Int}}) =
+    isempty(rows) || first(rows) >= firstindex(x) && last(rows) <= lastindex(x)
 @inline _plate_rows_inside(x, rows) = false
 
 # Base's `combine_axes(a1, a2, …)` for a lowered plate's batched operands. The

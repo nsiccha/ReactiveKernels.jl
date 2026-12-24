@@ -325,6 +325,13 @@ end
     total::Float64 = sum(cells)
     return total
 end
+@kernel row_any(y, rows) = begin
+    cells = plate(rows) do i
+        y[i]^2
+    end
+    total = sum(cells)
+    return total
+end
 @testset "cells over a range of indices" begin
     y = sin.(1.0:37)
     for k in native_forms(row_index, y, 0.4)
@@ -341,6 +348,16 @@ end
     inside = ReactiveKernels._plate_rows_inside
     @test inside(y, eachindex(y)) && inside(y, 2:37) && inside(y, 50:40) && inside(view(y, 3:9), 1:7)
     @test !inside(y, 0:3) && !inside(y, 2:38) && !inside(view(y, 3:9), 1:8) && !inside(y, 1:2:9)
+    # A view with axes of its own is read at its own indices, as Julia reads it.
+    offset = view(y, Base.IdentityUnitRange(3:5))
+    @test inside(offset, 3:5) && inside(offset, [3, 5]) && inside(offset, Int[])
+    @test !inside(offset, 1:3) && !inside(offset, [1, 3]) && !inside(offset, 3:6) && !inside(offset, [6])
+    reader = prepare(row_any)
+    for rows in (3:5, [3, 5, 4])
+        @test reader(offset, rows) ≈ sum(abs2, y[rows])
+    end
+    @test_throws BoundsError reader(offset, 1:3)
+    @test_throws BoundsError reader(offset, [1, 3])
     # Each of the two loops assigns names of its own: the passes read a name
     # through its value only where it has one.
     program = code_expr(prepare(row_index))
