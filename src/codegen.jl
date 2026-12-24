@@ -9454,8 +9454,14 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                     rank_types = nested_ranks ? scalars : inferred_exemplar_types)
             end
             # A vector whose type the contract checks inferred (`mu = alpha[g]`)
-            # selects the vector loop as a declared one does.
+            # selects the vector loop as a declared one does. Not beside an
+            # operand whose type Julia cannot infer: each copy of that loop
+            # would look it up at run time, and none would leave the compiled
+            # program (Enzyme then took half an hour for a nested plate).
             contract_types === nothing ||
+                _any_of(v -> !isconcretetype(valtype(v)) &&
+                             !isconcretetype(get(contract_value_types, canon_id(g, v.id), Any)),
+                        callvalues) ||
                 (callvalues = _plate_inferred_values(g, callvalues, Dict{ValueId,Any}();
                     rank_types = contract_value_types))
             length(r.outputs) == 1 || throw(ArgumentError(
