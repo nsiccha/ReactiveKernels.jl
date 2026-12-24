@@ -113,7 +113,8 @@
 # products (`(c * t) * (c * t)`); any other call that
 # reads the cell is opaque and stays as written. It replaces the loop with
 #
-#     fast = n > 0 && <shared conditions> && total isa Number
+#     fast = n > 0 && total isa Number
+#     fast && (fast = <the shared conditions may be decided here, and hold>)
 #     fast && (factor = c; fast = <factor is a normal number>)   # c reads a value
 #     if fast
 #         partial = zero(total)
@@ -895,43 +896,77 @@ end
 @inline _plate_power_range_key(power, base, factor) = zero(UInt64)
 
 # A condition the cells share is decided once only where that changes nothing a
-# caller observes (CONTRIBUTING.md, Lazy branches): each call in it of a function
-# from outside Base and this package is asked for its effects first
-# (`_plate_condition_effect_free`), and the plate's own loop runs, which calls
-# it for each cell, unless it has none. Collects those questions. False where an
-# operand's type is not known without evaluating it.
-function _spf_effect_queries!(queries::Vector{Any}, e, ops)
-    e isa Expr && !(e.head in (:quote, :inert)) || return true
-    _all_of(a -> _spf_effect_queries!(queries, a, ops), e.args) || return false
-    e.head === :call && !_spf_known_callee(e.args[1], ops) || return true
-    types = Any[_spf_operand_type(a) for a in @view e.args[2:end]]
-    _any_of(isnothing, types) && return false
-    push!(queries, Expr(:call, GlobalRef(@__MODULE__, :_plate_condition_effect_free), e.args[1], types...))
+# caller observes (CONTRIBUTING.md, Lazy branches). Statements that set `fast`,
+# which says whether the plate has cells, to whether it does and `atoms` hold.
+#
+# A condition of comparisons and arithmetic, such as a law's `scale > 0`, asks
+# Julia about each call of it (`_spf_plain_queries!`). Any other is a program of
+# its own, asked for beside one of the first cell (`_plate_decided_once`).
+# `visible` names what the plate's surroundings bind. `nothing` where the
+# programs would take too many values.
+function _spf_decided(fast::Symbol, atoms, axes, index::Symbol, cellbody::Expr, ops, visible::Set{Symbol})
+    holds(atom, value) = value ? atom : Expr(:call, _spf_ref(:!), atom)
+    plain = Any[]
+    if _all_of(((atom, value),) -> _spf_plain_queries!(plain, atom, true, ops) &&
+                                   (push!(plain, holds(atom, value)); true), atoms)
+        isempty(plain) && return Any[]
+        return Any[:($fast = $(foldl((x, y) -> Expr(:&&, x, y), plain; init = fast)))]
+    end
+    condition = foldr((x, y) -> Expr(:&&, x, y),
+                      Any[holds(atom, value) for (atom, value) in atoms]; init = true)
+    # The last statement adds the cell's value to the running total.
+    statements = Any[s for s in cellbody.args if !(s isa LineNumberNode)]
+    cell = Expr(:block, Expr(:(=), index, Expr(:call, GlobalRef(@__MODULE__, :_plate_first_cell), axes)),
+                statements[1:end-1]...)
+    both = Expr(:block, condition, cell)
+    own = _program_bound!(Set{Symbol}(), both)
+    captures = Symbol[name for name in _program_symbols!(Symbol[], Set{Symbol}(), both)
+                      if _symbol_in(name, visible) && !_symbol_in(name, own)]
+    length(captures) <= _PLATE_CALL_MAX_ARGUMENTS || return nothing
+    program(body...) = _PlateProgram(Expr(:function, Expr(:tuple, captures...), Expr(:block, body...)))
+    decided = Expr(:call, GlobalRef(@__MODULE__, :_plate_decided_once),
+                   program(condition), program(cell.args..., nothing), captures...)
+    Any[Expr(:if, fast, Expr(:block, Expr(:(=), fast, decided))),
+        Expr(:if, fast, Expr(:block, Expr(:(=), fast, condition)))]
+end
+
+# The questions under which the condition `e` of comparisons and arithmetic is
+# decided once: whether each call in it, asked before it is evaluated, always
+# gives the same value and cannot throw for the types of its operands. False
+# for any other condition. `decides` where `e` has to be a `Bool`.
+const _SPF_PLAIN_CALLS = (>, <, >=, <=, ==, !=, !, &, |, +, -, *, /, abs, inv, min, max,
+    isfinite, isnan, isinf, iszero, isone, signbit, isinteger)
+function _spf_plain_queries!(queries::Vector{Any}, e, decides::Bool, ops)
+    if e isa Symbol
+        decides && push!(queries, Expr(:call, GlobalRef(Core, :isa), e, GlobalRef(Core, :Bool)))
+        return true
+    end
+    e isa Expr || return e isa (decides ? Bool : Number)
+    if e.head === :&& || e.head === :||
+        # The right side is asked for only where the cells evaluate it.
+        left, right = Any[], Any[]
+        _spf_plain_queries!(left, e.args[1], true, ops) || return false
+        _spf_plain_queries!(right, e.args[2], true, ops) || return false
+        append!(queries, left)
+        isempty(right) && return true
+        asked = foldl((x, y) -> Expr(:&&, x, y), right)
+        push!(queries, e.head === :&& ? Expr(:||, Expr(:call, _spf_ref(:!), e.args[1]), asked) :
+                                        Expr(:||, e.args[1], asked))
+        return true
+    end
+    e.head === :call || return false
+    f = _rw_resolve(e.args[1], @__MODULE__)
+    slot = f === nothing ? _callable_slot(e.args[1]) : nothing
+    slot === nothing || slot > length(ops) || (f = ops[slot])
+    _any_of(g -> g === f, _SPF_PLAIN_CALLS) || return false
+    _all_of(a -> _spf_plain_queries!(queries, a, f === !, ops), @view e.args[2:end]) || return false
+    asked = decides ? :_plate_condition_movable : :_plate_operand_movable
+    push!(queries, Expr(:call, GlobalRef(@__MODULE__, asked), e.args...))
     true
 end
 
-function _spf_known_callee(callee, ops)
-    f = _rw_resolve(callee, @__MODULE__)
-    slot = f === nothing ? _callable_slot(callee) : nothing
-    slot === nothing || slot > length(ops) || (f = ops[slot])
-    f isa Union{Function,Type} || return false
-    root = Base.moduleroot(_parentmodule(f))
-    root === Base || root === Core || root === Base.moduleroot(@__MODULE__) || root === LogExpFunctions
-end
-
-# The type of a shared operand, as an expression that evaluates none of its calls.
-function _spf_operand_type(e)
-    e isa Expr || return Expr(:call, GlobalRef(Core, :Typeof), e)
-    f = e.head === :call ? e.args[1] : e.head === :ref ? _spf_ref(:getindex) :
-        e.head === :tuple ? GlobalRef(Core, :tuple) : nothing
-    f === nothing && return nothing
-    types = Any[_spf_operand_type(a) for a in (e.head === :call ? @view(e.args[2:end]) : e.args)]
-    _any_of(isnothing, types) && return nothing
-    Expr(:call, GlobalRef(@__MODULE__, :_promote_op), f, types...)
-end
-
 # The factored form of one plate loop, or `nothing`.
-function _spf_plate(ex::Expr, ops, recipes = nothing)
+function _spf_plate(ex::Expr, ops, recipes, visible)
     plate = _index_run_simd_plate(ex)
     plate === nothing && return nothing
     axes, index, cellbody = plate
@@ -964,16 +999,10 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
         Expr(:(=), term, t),
         (:($precise = $(_spf_ref(:min))($precise, $check)) for check in checks)...,
         Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term))])
-    condition = Expr(:call, _spf_ref(:>), count, 0)
-    for (atom, value) in atoms
-        queries = Any[]
-        _spf_effect_queries!(queries, atom, ops) || return nothing
-        for query in queries
-            condition = Expr(:&&, condition, query)
-        end
-        condition = Expr(:&&, condition, value ? atom : Expr(:call, _spf_ref(:!), atom))
-    end
-    condition = Expr(:&&, condition, Expr(:call, GlobalRef(Core, :isa), accumulator, _spf_ref(:Number)))
+    decided = _spf_decided(fast, atoms, axes, index, cellbody, ops, visible)
+    decided === nothing && return nothing
+    condition = Expr(:&&, Expr(:call, _spf_ref(:>), count, 0),
+                     Expr(:call, GlobalRef(Core, :isa), accumulator, _spf_ref(:Number)))
     # A factor that reads a value is computed once, and the factored loop runs
     # only while it is a normal number: a zero, subnormal or infinite factor
     # would lose what each cell's own division keeps. Such a factor multiplies
@@ -1044,6 +1073,7 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
          (runtime && square ? (Expr(:local, term),) : ())...,
          :($count = $(_spf_ref(:length))($(_spf_ref(:CartesianIndices))($axes))),
          :($fast = $condition),
+         decided...,
          shared...,
          folded...,
          (isempty(checks) ? () : (:($precise = $(typemax(UInt64))),))...,
@@ -1061,14 +1091,17 @@ _spf_produced(ex::Expr) = ex.head === :block && any(ex.args) do a
     Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol && endswith(String(a.args[1]), _spf_mark() * "_count")
 end
 
-function _lower_summed_plate_factors_native(body::Expr, ops, recipes = nothing)
+# `arguments` are the names the body's function takes.
+function _lower_summed_plate_factors_native(body::Expr, ops, recipes = nothing, arguments = ())
     _simplify() && !_footprint_recording() || return body
+    visible = _program_bound!(Set{Symbol}((_CALLABLES_ARG, _CONSTANTS_ARG)), body)
+    _each(a -> push!(visible, _signature_name(a)), arguments)
     _index_run_replace(body) do ex
         # A loop this pass already rewrote keeps its own loop in the fallback:
         # a fresh node stops the descent, so the pass is idempotent.
         _spf_produced(ex) && return Expr(ex.head, ex.args...)
         ex.head === :let || return ex
-        replacement = _spf_plate(ex, ops, recipes)
+        replacement = _spf_plate(ex, ops, recipes, visible)
         replacement === nothing ? ex : replacement
     end
 end

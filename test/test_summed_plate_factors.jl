@@ -871,15 +871,130 @@ end
             @test s < 0 && !isempty(y) ? result === -Inf : result ≈ value(y, abs(s), 0.3)
         end
     end
-    @test !RK._plate_condition_effect_free(counting_guard, Float64)
-    @test RK._plate_condition_effect_free(plain_guard, Float64)
     k = prepare(plainly_guarded)
-    @test _factored(k) && occursin("_plate_condition_effect_free", _code(k))
+    @test _factored(k) && occursin("_plate_decided_once", _code(k))
     @test k(Y, 1.7, 0.3) ≈ sum(0.3 .* Y .* log(1.7))
     @test k(Y, -0.2, 0.3) === -Inf
     ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, 1.7, 0.3; active = (:s, :x))
     @test all(isapprox.(values(last(ad_value_and_gradient(ad, Y, 1.7, 0.3))),
                         (0.3 * sum(Y) / 1.7, log(1.7) * sum(Y))))
+end
+
+# Conditions whose effect, or whose dependence on one, does not show in the
+# name they call: each is evaluated as the plate as written evaluates it.
+const GUARD_TALLY = Threads.Atomic{Int}(0)
+const GUARD_LOG = Float64[]
+const not_counting_guard = !counting_guard
+struct GuardLevel; v::Float64; end
+Base.:>(l::GuardLevel, x::Real) = (GUARD_CALLS[] += 1; l.v > x)
+struct GuardSeen; v::Vector{Float64}; end
+Base.getindex(t::GuardSeen, i::Int) = (GUARD_CALLS[] += 1; t.v[i])
+guard_budget(s) = GUARD_CALLS[] < 3 && s > 0
+guard_noted(y) = (GUARD_CALLS[] += 1; y)
+guard_logged(y) = (push!(GUARD_LOG, y); y)
+guard_throwing(s) = s > 0 ? true : throw(ArgumentError("guard"))
+guard_root(y) = y < 0 ? throw(DomainError(y, "cell")) : y
+
+@kernel guard_base_effect(y::Vector{Float64}, s::Int, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        Threads.atomic_add!(GUARD_TALLY, si) >= 0 ? xi * yi * si : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_higher_order(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        any(counting_guard, si) ? xi * yi * si : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_negated(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        not_counting_guard(si) ? -Inf : xi * yi * si
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_own_method(y::Vector{Float64}, l::GuardLevel, x::Float64) = begin
+    rows = plate(y, x) do yi, xi
+        l > 0 ? xi * yi * 2.0 : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_own_getindex(y::Vector{Float64}, t::GuardSeen, x::Float64) = begin
+    rows = plate(y, x) do yi, xi
+        t[1] > 0 ? xi * yi * 2.0 : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_reads_state(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        z = guard_noted(yi)
+        guard_budget(si) ? xi * z * si : -1.0
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_after_effect(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        z = guard_logged(yi)
+        guard_throwing(si) ? xi * z * si : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_after_throw(y::Vector{Float64}, s::Float64, x::Float64) = begin
+    rows = plate(y, s, x) do yi, si, xi
+        z = guard_root(yi)
+        guard_throwing(si) ? xi * z * si : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+@kernel guard_of_array(y::Vector{Float64}, w::Vector{Float64}, x::Float64) = begin
+    rows = plate(y, x) do yi, xi
+        all(>(0), w) ? xi * yi * w[1] : -Inf
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+
+@testset "a condition is decided once only where no caller can tell" begin
+    # The value or the error, the calls counted, and the rows logged.
+    function observed(k, args)
+        GUARD_CALLS[] = 0
+        GUARD_TALLY[] = 0
+        empty!(GUARD_LOG)
+        result = try
+            k(args...)
+        catch err
+            typeof(err)
+        end
+        (result, GUARD_CALLS[], GUARD_TALLY[], copy(GUARD_LOG))
+    end
+    for (spec, args) in ((guard_base_effect, (Y, 1, 0.3)), (guard_higher_order, (Y, 1.7, 0.3)),
+                         (guard_negated, (Y, 1.7, 0.3)), (guard_own_method, (Y, GuardLevel(1.0), 0.3)),
+                         (guard_own_getindex, (Y, GuardSeen([1.0]), 0.3)),
+                         (guard_reads_state, (Y, 1.7, 0.3)),
+                         (guard_after_effect, (Y, 1.7, 0.3)), (guard_after_effect, (Y, -1.0, 0.3)),
+                         (guard_after_throw, (abs.(Y), 1.7, 0.3)), (guard_after_throw, (abs.(Y), -1.0, 0.3)),
+                         (guard_after_throw, (-abs.(Y) .- 1, -1.0, 0.3)),
+                         (guard_of_array, (Y, [1.7, 2.0], 0.3)), (guard_of_array, (Y, [1.7, -2.0], 0.3)))
+        result, effects... = observed(prepare(spec), args)
+        expected, expected_effects... = observed(prepare(spec; simplify = false), args)
+        @test result isa Float64 && isfinite(result) ? result ≈ expected : result === expected
+        @test effects == expected_effects
+    end
+    # A condition that reads a shared array is still decided once.
+    k = prepare(guard_of_array)
+    @test _factored(k)
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, [1.7, 2.0], 0.3; active = (:w, :x))
+    value, slopes = ad_value_and_gradient(ad, Y, [1.7, 2.0], 0.3)
+    @test value ≈ 0.3 * 1.7 * sum(Y)
+    @test slopes.w ≈ [0.3 * sum(Y), 0.0] && slopes.x ≈ 1.7 * sum(Y)
 end
 
 @testset "the opt-in plate reverse keeps the factored sum" begin
