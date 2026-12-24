@@ -3082,7 +3082,7 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         division = _spread_division(ftype)
         if division !== nothing && _spread_column(last(types))
             part, helper = division
-            ref(g) = GlobalRef(@__MODULE__, nameof(g))
+            ref(g) = GlobalRef(@__MODULE__, _nameof(g))
             stored = store(Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), ref(part), args[2:end]...),
                 _static_type(Base.Broadcast.broadcasted, typeof(part), types[2:end]...))
             if stored !== nothing

@@ -555,7 +555,7 @@ function _cell_array_repeated(node, names::Set{Symbol}, inside::Bool)
         (f === Base.broadcastable || _rw_is_broadcasted(f)) &&
             any(a -> a isa Symbol && a in names, @view node.args[2:end]) && return true
     end
-    inside |= node.head in (:for, :while)
+    inside |= node.head === :for || node.head === :while
     any(a -> _cell_array_repeated(a, names, inside), node.args)
 end
 

@@ -7580,7 +7580,7 @@ function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
     end
     foreach(a -> _plate_cell_definitions!(definitions, a), _assignment_children(ex))
     # After its header, which reads as an assignment.
-    if ex.head in (:for, :generator)
+    if ex.head === :for || ex.head === :generator
         for header in (ex.head === :for ? ex.args[1:1] : ex.args[2:end])
             specs = Meta.isexpr(header, (:block, :filter)) ? header.args : Any[header]
             for spec in specs
