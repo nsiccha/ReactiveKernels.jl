@@ -7,6 +7,7 @@
     value isa T || _takes_device(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
 _stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{Vector{eltype(eltype(D))}} :
+    D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
     D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
     D <: NamedTuple && isconcretetype(D) ? NamedTuple{fieldnames(D),Tuple{map(_stands_for, fieldtypes(D))...}} : D
 @generated _takes_device(::Type{T}, ::Type{D}) where {T,D} = _stands_for(D) <: T
@@ -77,7 +78,7 @@ _calls_one_of(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (_call_at(e
 struct _InArena{F}
     f::F
 end
-struct _BoundToArena{F,A}
+struct _BoundToArena{F,A} <: Function
     f::F
     arena::A
 end
@@ -94,7 +95,7 @@ function _arena_callable(f, recipe, known)
     names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
     _grows(source) && return f
     captured, makes = _source_captures(record), _makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)
-    around = _within(_Surroundings(recipe.op.mod, known), source, (names..., keys(captured)...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type}))
+    around = _Surroundings(recipe.op.mod, known, source, (names..., keys(captured)...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type}))
     source = _with_arena_locals(_joined_last(source), _declared_within(Dict{Symbol,Any}(), source, around.mod), around)
     makes || !isempty(around.called) || return f
     captures = merge(captured, _traced_bindings(around))
@@ -211,7 +212,7 @@ end
 function _arena_code(k::PreparedKernel, callables, known)
     ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
     ast = _statements_joined(ast)
-    around = _Surroundings(nothing, known, Any[], length(callables), Set{Symbol}(), ())
+    around = _Surroundings(nothing, known, Any[], length(callables), Set{Symbol}(), (), Set{Symbol}())
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables)
@@ -248,7 +249,7 @@ function _with_arena_locals(ex, types, around)
     ex.head in (:tuple, :parameters) &&
         return Expr(ex.head, (Meta.isexpr(a, :(=), 2) ? Expr(:(=), a.args[1], go(a.args[2])) : go(a) for a in ex.args)...)
     # `f(x) do … end` is a call whose first argument is the block.
-    ex.head === :do && (_call_at(ex.args[1]) || _runs_at_once(ex.args[1]) || _traced_call(ex.args[1], around) !== nothing) &&
+    ex.head === :do && (_call_at(ex.args[1]) || _runs_at_once(ex.args[1], around) || _traced_call(ex.args[1], around) !== nothing) &&
         return go(Emission.desugar_do(ex.args...))
     if _sized_comprehension(ex) || _sized_stack(ex)
         parts = map(go, _plain_clauses(ex).args)
@@ -262,7 +263,7 @@ function _with_arena_locals(ex, types, around)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)
     made = _made_call(ex)
     made === nothing || return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, map(a -> _lifted(go(a), around), made)...)
-    _runs_at_once(ex) && return Expr(:call, ex.args[1], map(a -> _runs(a, go, around), (Meta.isexpr(ex.args[end], :generator) ? _plain_clauses(ex) : ex).args[2:end])...)
+    _runs_at_once(ex, around) && return Expr(:call, ex.args[1], map(a -> _runs(a, go, around), (Meta.isexpr(ex.args[end], :generator) ? _plain_clauses(ex) : ex).args[2:end])...)
     Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) && return Expr(:., _runs(ex.args[1], go, around), go(ex.args[2]))
     _unchecked_store(ex) &&
         return Expr(:block, map(a -> Meta.isexpr(a, :(=)) ? Expr(:call, GlobalRef(ProceduresDevice, :write_in!), a.args[1].args[1],
@@ -272,7 +273,13 @@ function _with_arena_locals(ex, types, around)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, around.mod === nothing ? :_arena_local : :_declared_local), types[name], value)
     ex.head in _SCOPE_UPDATES && ex.args[1] isa Symbol && haskey(types, ex.args[1]) &&
         (ex = Expr(:(=), ex.args[1], Expr(:call, _scope_update_operator(ex.head), ex.args...)))
-    ex.head === :function && return Expr(:function, ex.args[1], go(ex.args[2]))
+    ex.head in (:function, :->) && return Expr(ex.head, ex.args[1], go(ex.args[2]))
+    # `zeros(3)::Vector{Float64}`
+    around.mod !== nothing && Meta.isexpr(ex, :(::), 2) && _names_array(ex.args[2], around.mod) &&
+        return Expr(:call, GlobalRef(@__MODULE__, :_asserted), ex.args[2], go(ex.args[1]))
+    # Without storage each entry reads as zero, and the condition may stay true.
+    around.mod !== nothing && ex.head === :while &&
+        return Expr(:while, Expr(:&&, Expr(:call, GlobalRef(Base, :(==)), Expr(:call, GlobalRef(ProceduresDevice, :status), _ARENA), 0), go(ex.args[1])), go(ex.args[2]))
     if ex.head === :(=)
         target, value = declares(ex.args[1]) ? ex.args[1].args[1] : ex.args[1], go(ex.args[2])
         # The running total of a plate, which `_plate_total_add` gets back.
@@ -280,7 +287,11 @@ function _with_arena_locals(ex, types, around)
             (value = Expr(:call, GlobalRef(@__MODULE__, :_total_in_arena), _ARENA, value.args[2:end]...))
         target isa Symbol && haskey(types, target) && return Expr(:(=), target, converted(target, value))
         names = Meta.isexpr(target, :tuple) ? filter(n -> n isa Symbol && haskey(types, n), target.args) : ()
-        isempty(names) || return Expr(:block, Expr(:(=), target, value), (Expr(:(=), n, converted(n, n)) for n in names)...)
+        if !isempty(names)
+            # The value of `(y, s) = p` is `p`.
+            whole = Symbol("#all of ", join(names, " "))
+            return Expr(:block, Expr(:(=), whole, value), Expr(:(=), target, whole), (Expr(:(=), n, converted(n, n)) for n in names)..., whole)
+        end
         return Expr(:(=), Meta.isexpr(target, :call) || Meta.isexpr(target, :where) ? target : go(target), value)
     end
     Expr(ex.head, map(go, ex.args)...)
@@ -326,6 +337,7 @@ const _ArenaTotal{A<:ProceduresDevice.ArenaArray} = @NamedTuple{total::A, begun:
 _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbounds) && a.args[1] === true, ex.args) &&
     any(a -> Meta.isexpr(a, :(=)) && Meta.isexpr(a.args[1], :ref), ex.args) &&
     all(a -> !(a isa Expr) || a.head === :inbounds || a.head === :(=) && Meta.isexpr(a.args[1], :ref, 2) && a.args[1].args[1] isa Symbol, ex.args)
+@inline _asserted(::Type{D}, value) where {D} = _takes_device(D, typeof(value)) ? value : value::D
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 # A name that source code declares and may write to: not an expression in place of its value.
 @inline _declared_local(D, value) = _arena_local(D, value)

@@ -876,6 +876,80 @@ device_pick(x::Real, y::Real) = x + 2y
         [a * v for v in x if v > 0.15]
     end)
 end
+# What only Julia's own arrays can do, so that the function is Julia's: places that hold a
+# `Vector`, a type that is compared, and functions that take a `Vector` or make one longer.
+device_only(y::AbstractVector) = 1.0
+device_only(y::Vector{Float64}) = 2.0
+@traceable device_extended!(y, x) = (push!(y, sum(x)); nothing)
+@traceable function device_rows(x, n)
+    rows = Vector{Vector{Float64}}(undef, n)
+    for k in 1:n
+        r = zeros(k)
+        rows[k] = r
+        for j in 1:k
+            r[j] = x[j]
+        end
+    end
+    sum(rows[n])
+end
+@traceable device_asks(x) = (y = [v for v in x]; y isa Vector{Float64} ? 1.0 : 2.0)
+@traceable device_gives(x) = device_only([v for v in x])
+@traceable device_extends(x) = (y = Float64[]; device_extended!(y, x); y[1])
+@kernel calls_julias(x::Vector{Float64}) = begin
+    rows::Float64 = device_rows(x, 3)
+    asks::Float64 = device_asks(x)
+    gives::Float64 = device_gives(x)
+    extends::Float64 = device_extends(x)
+end
+# Functions that run later than where they stand, or read what may have no value; a pair as
+# the last value, an assertion, a search, and entries of a type without storage.
+@traceable function device_late(x)
+    s = 1.0
+    later = Iterators.map(v -> v * s, x)
+    s = 2.0
+    t = zeros(1)
+    for v in later
+        t[1] += v
+    end
+    t[1]
+end
+@traceable function device_some(x, on)
+    if on
+        s = x[1]
+    end
+    sum([on ? v - s : v for v in x])
+end
+@traceable device_within(x) = sum([let (a, b) = minmax(v, 0.25)
+    b - a
+end for v in x])
+@traceable function device_pair(x)
+    y::Vector{Float64} = x .* 2
+    (y, s) = (y .+ 1, 3.0)
+end
+@traceable device_asserted(x) = (y = zeros(length(x))::Vector{Float64}; y .+= x; sum(y))
+@traceable device_large(v) = sum([v, v]) > 0.5
+@traceable device_turns(x) = (y = [v for v in x]; abs(sum(y .* cis(0.5))))
+# The loop ends also when the storage was too small to fill `c`.
+@traceable function device_first_above(x, u)
+    c = [v * k for k in 1:300, v in x]
+    k = 1
+    while c[k] < u
+        k += 1
+    end
+    k
+end
+@kernel calls_more(x::Vector{Float64}) = begin
+    late::Float64 = device_late(x)
+    some::Float64 = device_some(x, true) + device_some(x, false)
+    inside::Float64 = device_within(x)
+    pair::Float64 = let p = device_pair(x)
+        sum(p[1]) + p[2]
+    end
+    asserted::Float64 = device_asserted(x)
+    found::Int = something(findfirst(device_large, x), 0)
+    turns::Float64 = device_turns(x)
+    above::Int = device_first_above(x, 20.0)
+end
 @kernel calls_chosen(x::Vector{Float64}) = begin
     out::Float64 = device_chosen(x)
 end
@@ -906,6 +980,14 @@ end
         @test alone(x) ≈ expected && alone(x) ≈ expected
         # On Julia's heap are a list of arrays, one that grows, one that a filter fills, and `Float32`.
         @test (want => bytes_of(alone, (x,))) in ((want => 0), (want in (:replaced, :grown, :narrow, :filtered) ? want => bytes_of(alone, (x,)) : want => 0))
+    end
+    for want in calls_julias.want_names
+        @test prepare_nonallocating(plated_method(calls_julias, (want,), (x,)))(x) == prepare(calls_julias; want)(x)
+    end
+    for want in calls_more.want_names
+        alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
+        @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)
+        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns)
     end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]

@@ -53,9 +53,11 @@ _runs_later(ex::Expr) = ex.head in _LATER || ex.head === :(=) && (Meta.isexpr(ex
 _bindings(ex) = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
 function _bound_by(ex::Expr)
     _has_scope(ex) || return Symbol[]
+    reduce(append!, map(_locals, ex.args); init = _binds(ex))
+end
+function _binds(ex::Expr)
     of(a) = Meta.isexpr(a, :(=)) ? _targets(a.args[1]) : Meta.isexpr(a, :block) || Meta.isexpr(a, :filter) ? reduce(vcat, map(of, a.args); init = Symbol[]) : _targets(a)
-    bound = ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? reduce(vcat, map(of, ex.args[2:end]); init = Symbol[]) : Symbol[]
-    reduce(append!, map(_locals, ex.args); init = bound)
+    ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? reduce(vcat, map(of, ex.args[2:end]); init = Symbol[]) : Symbol[]
 end
 # The names that `ex` declares, and with `all` also those that it assigns, both without the
 # code in it that has names of its own.

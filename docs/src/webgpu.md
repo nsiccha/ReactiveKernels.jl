@@ -111,7 +111,7 @@ smoothed_source = wgsl_source(smoothed, [0.3, 0.1, 0.2])
 nothing # hide
 ```
 
-`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. Without the mark, `zeros` or a comprehension in a function is refused. With it, these are refused still: a function that calls itself, one with keyword arguments or with defaults for its arguments, an array that grows, as with `push!`, and a comprehension beside a macro other than `@inbounds` and `@simd`. On the processor, `prepare_nonallocating` runs these too, but Julia allocates their arrays.
+`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. Mark a function that it gives its arrays to as well if an argument there is declared as a `Vector` or another `Array`. Without the mark, `zeros` or a comprehension in a function is refused. With it, these are refused still: a function that calls itself, one with keyword arguments or with defaults for its arguments, an array that grows, as with `push!`, and a comprehension beside a macro other than `@inbounds` and `@simd`. On the processor, `prepare_nonallocating` runs these too, but Julia allocates their arrays.
 
 `wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
 

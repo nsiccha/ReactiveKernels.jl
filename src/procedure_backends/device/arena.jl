@@ -268,9 +268,14 @@ end
     a
 end
 @inline function _store_each!(a::SingleArray, source)
-    _uses_storage(source) && return @invoke _store_each!(a::StoredArray, source::Any)
-    @simd ivdep for i in 1:length(a)
-        _write!(a, _read(source, i), i)
+    if _uses_storage(source)
+        @simd for i in 1:length(a)
+            _write!(a, _read(source, i), i)
+        end
+    else
+        @simd ivdep for i in 1:length(a)
+            _write!(a, _read(source, i), i)
+        end
     end
     a
 end
@@ -385,13 +390,15 @@ _held_types(@nospecialize(T)) = T <: Array || isdefined(Core, :GenericMemory) &&
     end
     out
 end
-# A function that holds an arena can use its storage, which all passes then share.
+# A function that holds an arena can use its storage, which all passes then share: they
+# depend on each other.
 _functions(@nospecialize(T)) = T <: Broadcast.Broadcasted || T <: Applied ?
     reduce(vcat, map(_functions, fieldtypes(fieldtype(T, :args))); init = Any[fieldtype(T, :f)]) :
-    T <: Unstored ? _functions(fieldtype(T, :source)) : Any[]
+    T <: Unstored ? _functions(fieldtype(T, :source)) :
+    T <: Union{Part,Picked,Product,Held} ? reduce(vcat, map(_functions, fieldtypes(T)); init = Any[]) : Any[]
 @generated _uses_storage(source) = any(_has_arena, _functions(source))
 @inline function _evaluate_in_order!(out, bc)
-    for i in 1:length(out)
+    @simd for i in 1:length(out)
         _write!(out, _entry(bc, Direct(i)), i)
     end
     out
@@ -410,7 +417,16 @@ end
     # The type an entry has, from the function that computes it. Base's own
     # rule stops being inferred for nested expressions over these arrays.
     T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    _holds(arena, T) || return _on_heap(T, dims, bc)
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
+end
+# Entries that the arena has no room for go into an array of Julia's.
+@noinline function _on_heap(::Type{T}, dims, bc) where {T}
+    out = Array{T}(undef, dims)
+    for (i, index) in enumerate(CartesianIndices(dims))
+        out[i] = _entry(bc, Tuple(index))
+    end
+    out
 end
 @inline function Base.copyto!(out::StoredArray, bc::ArenaBroadcast)
     dims = _joint(out.arena, out.dims, _shape(out.arena, bc))
@@ -721,3 +737,18 @@ end
     mine = _place(T, arena.buffers)
     _marks_after(arena, ntuple(k -> k == mine ? max(marks[k], v.before + length(v)) : marks[k], Val(length(marks))), others...)
 end
+
+# Whether a value of type `T` can be given an array of the arena to hold: a `Ref`, an array
+# of arrays on Julia's heap, or a value with one of them in it.
+function _takes_arrays(@nospecialize(T), above = ())
+    T <: Union{DeviceArray,ArrayList,Arena,Number,AbstractString,Symbol,Type,Nothing} && return false
+    isconcretetype(T) && !(T in above) || return true
+    isstructtype(T) || return false
+    parts, above = _held_types(T), (above..., T)
+    any(F -> _takes_arrays(F, above), parts) || (ismutabletype(T) || T <: Array) && any(F -> !isempty(_arrays(F, :x)), parts)
+end
+@generated _can_keep(::T) where {T<:Tuple} = _takes_arrays(T)
+# What a call has taken since `marks` goes back, except for the arrays in its value. Nothing
+# does if the call can have put an array into one of its arguments.
+@inline returned(arena::Arena, marks::Tuple, arguments::Tuple, value) =
+    _can_keep(arguments) ? value : only(last(after_cell(arena, marks, Val(true), (), (), (value,), (value,))))
