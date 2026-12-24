@@ -212,7 +212,10 @@ end
 _takes_storage(ex, callables) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _calls_storage(ex.args[1], callables) || any(a -> _takes_storage(a, callables), ex.args))
 _calls_storage(f::GlobalRef, callables) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at)
-_calls_storage(f, callables) = Meta.isexpr(f, :ref, 2) && f.args[1] === _CALLABLES_ARG && f.args[2] isa Int && callables[f.args[2]] isa _InArena
+# Also a part of a branch, `getfield(callables[k], :then_arm)`.
+_calls_storage(f, callables) = Meta.isexpr(f, :call, 3) && f.args[1] === :getfield ? _calls_storage(f.args[2], callables) :
+    Meta.isexpr(f, :ref, 2) && f.args[1] === _CALLABLES_ARG && f.args[2] isa Int && _is_in_arena(callables[f.args[2]])
+_is_in_arena(f) = f isa _InArena || f isa _PlainBranch && any(k -> _is_in_arena(getfield(f, k)), 1:nfields(f))
 
 # The loop's body with `after_cell` at its end, and what stands before the loop.
 function _with_after_cell(body, number, filled, left, valued, takes)

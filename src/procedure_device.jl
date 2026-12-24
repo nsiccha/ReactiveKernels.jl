@@ -92,15 +92,28 @@ function _arena_callable(f, recipe)
     # need not be those of the values a calling kernel gives it.
     params = _source_params(record, length(recipe.inputs))
     params === nothing && return _without_plans(f)
-    names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
-    source = _with_arena_locals(_joined_last(source), Dict{Symbol,DataType}(), recipe.op.mod)
-    captures = _source_captures(record)
+    names = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)
+    something(_in_arena(f, source, names, recipe.op.mod, _source_captures(record)), Some(_without_plans(f)))
+end
+# `source` as the code of a step, or `nothing` where only Julia itself can build that.
+function _in_arena(f, source, names, mod, captures)
+    names, source = (_ARENA, names...), _with_arena_locals(_joined_last(source), Dict{Symbol,DataType}(), mod)
     _kernel_source_native_scope(source) &&
-        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return _without_plans(f)
-    _InArena(_helper_record(names, source, recipe.op.mod, captures))
+        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return nothing
+    _InArena(_helper_record(names, source, mod, captures))
+end
+# A cell calls the condition and the arms of a branch each for itself.
+function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captures) where {CI,TI,EI}
+    parts = _kernel_branch_parts(source)
+    parts === nothing && return nothing
+    part(field, ex, I) = (own = getfield(f, field); ex isa Expr ? _in_arena(own, ex, names[collect(Int, I)], mod, captures) : _without_plans(own))
+    call = _in_arena(nothing, source, names, mod, captures)
+    condition, then_arm, else_arm = part(:condition, parts[1], CI), part(:then_arm, parts[2], TI), part(:else_arm, parts[3], EI)
+    any(isnothing, (call, condition, then_arm, else_arm)) ? nothing : _PlainBranch(call, condition, then_arm, else_arm)
 end
 @inline _with_arena(arena, f) = f
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
+@inline _with_arena(arena, f::_PlainBranch) = _PlainBranch(map(part -> _with_arena(arena, getfield(f, part)), (:call, :condition, :then_arm, :else_arm))...)
 # A filtered comprehension or one with nested `for` clauses has no size before
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&

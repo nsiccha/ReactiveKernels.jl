@@ -106,6 +106,8 @@ are recorded in the git history only.
 - `wgsl_refusals(kernel, inputs...)` lists every step of a kernel that
   `wgsl_source` refuses, with its code, the line where known, and the reason.
   `wgsl_source` itself stops at the first.
+- Fixed: a method stopped with an error where a branch in a cell of a `plate` made an
+  array, as `v > 0 ? sum([v, 2v]) : 0.0`.
 - Fixed a wrong result without a message: `prepare_nonallocating(procedure)` copied an
   array of a kernel that went into a container for Julia's arrays, such as a
   `Vector{Vector{Float64}}`, a `Dict{Int,Vector{Float64}}` or a field declared as a

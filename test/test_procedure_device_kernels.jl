@@ -763,6 +763,36 @@ struct PlainBuffer <: AbstractVector{Float64} end
     @test alone([[5.0, 6.0], [7.0]]) == 18 && example == [[1.0, 2.0], [3.0]]
     @test D.FlatLists(Vector{Float64}[]).entries == Float64[] && SlotLists([Vector{Int}[], [[1], [2, 3]]])[2] == [[1], [2, 3]]
 end
+# A cell calls the condition and the arms of a branch each for itself.
+@kernel branches_of_cells(x::Vector{Float64}, y::Vector{Float64}) = begin
+    summed = plate(x) do v
+        v > 0.15 ? sum([v, 2v]) : 0.0
+    end
+    vectors = plate(x, y) do v, w
+        v > 0.15 ? [v, w] : [w, 0.0]
+    end
+    within = plate(x, y) do v, w
+        v > 0.15 && w < 9 ? (w > 0.6 ? sum([v, w, 1.0]) : v) : sum(zeros(2)) + w
+    end
+    by_a_list = plate(x) do v
+        sum([v, 0.2]) > 0.35 || v < 0.15 ? 1.0 : 0.0
+    end
+    shared = begin
+        k = length(y)
+        sum(plate(x) do v
+            k > 2 ? sum([v, 1.0]) : 0.0
+        end)
+    end
+end
+@testset "branches of cells that make arrays" begin
+    x, y = [0.3, 0.1, 0.2, 0.4], [0.5, 0.7, 0.9, 1.1]
+    for want in branches_of_cells.want_names
+        alone = prepare_nonallocating(plated_method(branches_of_cells, (want,), (x, y)))
+        @test alone(x, y) == prepare(branches_of_cells; want)(x, y)
+        @test (bytes_of(alone, (x, y)); bytes_of(alone, (x, y))) == 0
+    end
+end
+
 struct DeviceHolder
     held::Vector{Float64}
 end
