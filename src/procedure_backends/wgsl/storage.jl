@@ -63,6 +63,13 @@ end
 macro in_singles(definition)
     esc(:(Base.Experimental.@overlay METHODS $definition))
 end
+# The room for an array, where 3000 * 1000000 is negative and 65536 * 65536 is zero. No
+# buffer has 10^9 entries, so a larger array counts as one of so many, and the entries
+# before it still leave the sum in the range.
+@on_gpu @inline ProceduresDevice._entries(dims::Tuple{Vararg{Int}}) =
+    foldl((n, d) -> n * Float32(d), dims; init = 1.0f0) < 1.0f9 ? prod(dims; init = 1) : 1_000_000_000
+@on_gpu @inline ProceduresDevice._holds(a::Arena{B,GPUCounters}, ::Type{T}, n::Int) where {B<:Tuple,T} =
+    Float32(n) * Float32(a.slots) < 2.0f9 && n * a.slots <= length(ProceduresDevice._buffer(T, a.buffers))
 # Division of whole numbers throws in Julia where WGSL gives some number.
 @on_gpu Base.div(x::T, y::T) where {T<:Union{Int64,Int32}} =
     (y == 0) | ((y == -1) & (x == typemin(T))) ? threw() : Base.sdiv_int(x, y)
@@ -231,7 +238,7 @@ end
     copysign(root - (root * root * root - a) / (3 * root * root), x)
 end
 @in_singles function Base.:^(x::T, y::T) where {T<:_Real32}
-    y == 0 && return one(T)
+    (y == 0) | (x == 1) && return one(T)
     (x != x) | (y != y) && return x + y
     x == 0 && return y > 0 ? zero(T) : T(Inf)
     # Beside 1 a large exponent shows the error of WGSL's logarithm.

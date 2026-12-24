@@ -104,6 +104,8 @@ end
 @inline _place(::Type{T}, buffers::Tuple{Any,Vararg{Any}}, j::Int = 1) where {T} = _place(T, Base.tail(buffers), j + 1)
 @inline _buffer(::Type{T}, buffers::Tuple{AbstractVector{T},Vararg{Any}}) where {T} = first(buffers)
 @inline _buffer(::Type{T}, buffers::Tuple{Any,Vararg{Any}}) where {T} = _buffer(T, Base.tail(buffers))
+# How many entries an array of a size has. `wgsl/storage.jl` has its own two for 32 bits.
+@inline _entries(dims::Tuple{Vararg{Int}}) = prod(dims; init = 1)
 # Whether a slot has room for `n` entries. Multiplied out: a division can throw.
 @inline _holds(a::Arena, ::Type{T}, n::Int) where {T} = _times(n, a.slots) <= length(_buffer(T, a.buffers))
 @inline used(a::Arena, ::Type{T}) where {T} = _count(a, 1 + _place(T, a.buffers))
@@ -133,7 +135,7 @@ enough storage it is an array without entries, and the slot's
 """
 @inline function allocate(arena::Arena, ::Type{T}, dims::NTuple{N,Int}) where {T,N}
     _in_fields(T) && return _allocate_fields(arena, T, dims)
-    before, n = used(arena, T), prod(dims; init = 1)
+    before, n = used(arena, T), _entries(dims)
     if !_holds(arena, T, before + n)
         fail!(arena, OUT_OF_STORAGE)
         return ArenaArray{T}(arena, 0, map(_ -> 0, dims))

@@ -130,7 +130,7 @@ end
 Base.@propagate_inbounds Base.getindex(p::Positions{N,M}, index::Vararg{Int,M}) where {N,M} = p[_linear(size(p), index)]
 Base.@propagate_inbounds Base.getindex(p::Positions{N,1}, i::Int) where {N} = invoke(getindex, Tuple{Positions{N},Int}, p, i)
 @inline function Base.reshape(p::Positions, dims::Dims)
-    prod(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)
+    _entries(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)
     places = p.places
     status(_arena(p)) == 0 || (dims = map(_ -> 0, dims))
     Positions(_reshaped(places, dims), p.dims, p.axis)

@@ -84,6 +84,11 @@ are recorded in the git history only.
 - Fixed: `wgsl_source` works on Julia 1.13. There it refused every kernel that makes an
   array or calls a function with keywords, with "the function `memorynew` stays a call".
   Julia handles the keywords of a call differently from 1.11 on.
+- Fixed: an item of a shader that needed very much storage, such as an array of 3,000,000
+  numbers beside 1,000 items, wrote into the storage of others and gave wrong numbers.
+  The whole numbers of 32 bits had wrapped. It gives -1 now.
+- Fixed: `x^y` in a shader with `NaN` for `x` or `y` gives what Julia gives, also
+  `1.0^NaN == 1.0`. In 0.2.286 it ended the item.
 - `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
   printed a shader in which every item failed.
 - `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,

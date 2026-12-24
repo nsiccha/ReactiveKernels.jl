@@ -28,7 +28,7 @@ const _NoView = Union{Base.ReshapedArray{<:Any,<:Any,<:DeviceArray}, PermutedDim
     reshape(_within(a), dims)
 @inline Base.reshape(a::Base.ReshapedArray{<:Any,<:Any,<:Within}, dims::Dims) = reshape(parent(a), dims)
 @inline function Base.reshape(a::Within{T,N}, dims::Dims{M}) where {T,N,M}
-    prod(dims) == length(a) || _other_length(length(a), dims)
+    _entries(dims) == length(a) || _other_length(length(a), dims)
     M == N == 1 ? a.array : Base.ReshapedArray(a, dims, ())
 end
 @noinline _other_length(n, dims) = throw(DimensionMismatch("an array of $n entries cannot have the size $dims"))
