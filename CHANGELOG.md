@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.300
+
+- `prepare_nonallocating`: a row or column of an input vector, `permutedims(x)`,
+  `reshape(x, 1, :)` or `reshape(x, :, 1)`, that several statements read allocates
+  nothing when each of them is an elementary dotted expression or a product of dense
+  arrays. The statements read the vector itself, also in a gradient. Before, only a row
+  read by one statement did; any other allocated its header in every call.
+
 ## 0.2.299
 
 - The host reads the runtime checks of a `jax_source` module less often on a
