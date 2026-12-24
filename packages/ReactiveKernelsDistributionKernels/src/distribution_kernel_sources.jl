@@ -2604,8 +2604,8 @@ end
 # is formed, so it is neither rounded nor taken back to the log scale. The
 # probability laws with two or more states weigh each step in probability
 # space instead (below, `_hmm_forward` and `_hmm_pair_logdensity`) and agree
-# with their twins at the logarithms of their weights to rounding; their state posteriors are the twins' at those
-# logarithms.
+# with their twins at the logarithms of their weights to rounding; their state
+# posteriors are the twins' at those logarithms.
 #
 # The pass is one history scan over the (step, state) cells: a cell reads the
 # previous step's K cells from the scan's own output, so no step allocates a
@@ -2859,9 +2859,9 @@ end
     K = length(initial)
     T = size(log_emissions, 1)
     log_initial = log.(initial)
-    # K remains a runtime input, and only the selected scans execute; none
-    # grows with the data. The two-state pass is NaN where the log-space law
-    # has to answer, and so for one state, which needs no weighing.
+    # K remains a runtime input: the program is the same for every size of the
+    # data, and only the selected scans run. The two-state pass is NaN where
+    # the log-space law has to answer; one state always takes that law.
     weighed = K == 2 ? _hmm_pair_logdensity(log_emissions, transition, initial) : NaN
     return if K > 2
         forward = _hmm_forward(log_emissions, transition, log_initial)

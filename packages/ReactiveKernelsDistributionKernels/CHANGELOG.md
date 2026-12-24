@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.47
+
+- `hmm_logdensity`, and with it `normal_hmm_logdensity` and
+  `exponential_hmm_logdensity`, evaluates two hidden states in one pass that
+  stores no history and takes one `exp` per step. Values and gradients agree
+  with the log-space law to rounding. Where a weight leaves the range of
+  `Float64`, the log-space law still answers. One state, three or more states
+  and the `log_weights` laws are unchanged.
+
 ## 0.1.46
 
 - `ReactiveKernels.flatppl_source` translates the check of a parameter that
