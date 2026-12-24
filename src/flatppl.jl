@@ -1145,8 +1145,12 @@ function branch_call!(ctx, f, args, active)
     if f === (*) || f === RK._native_mul || f === (/) || elementwise || is_elementary(f) ||
        any(op -> op === f, (RK._native_exp, min, max, sign))
         if active !== nothing
+            # Operands shared by all lanes need one condition for all of them.
+            # Their result is then computed once, not in every lane.
+            shared = active.n !== nothing && all(x -> x.n === nothing, args)
+            chosen = shared ? Term("lany($active)", Bool) : active
             args = map(args) do x
-                x.element === Float64 ? selection(active, x, Term("1.0", Float64)) : guarded_index(x, active)
+                x.element === Float64 ? selection(chosen, x, Term("1.0", Float64)) : guarded_index(x, active)
             end
         end
     elseif !(f === (+) || f === (-) || (f === float && length(args) == 1))
