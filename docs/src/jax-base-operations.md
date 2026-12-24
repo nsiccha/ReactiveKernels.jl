@@ -67,6 +67,25 @@ integers: `range(start; length)`, `range(; stop, length)`, `range(; length)`,
 length together build a floating-point range, which is refused, as are
 non-integer ends.
 
+## Truth values in arithmetic
+
+A sum of `Bool` or of small integers such as `Int8` is an integer, as in Julia,
+and so is `dot` or a matrix product of two `Bool` arrays.
+
+`false * x` is zero also where `x` is infinite or NaN (RK 0.2.287), so
+`sum((y .== 0) .* log.(p))` leaves out the entries where `p` is zero. Their
+gradient is zero too, as Enzyme computes it in Julia. That holds for an
+expression written in the product. With `lp = log.(p)` as a statement of its own
+the gradient at a masked zero is NaN in both.
+
+## Shared arrays in `prepare_data`
+
+Arrays are shared and copied as in Julia (RK 0.2.287). `tmp = B[:, 1]` is a copy,
+so two columns can be swapped through it, and a store through `b = B` or
+`v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
+matrix and for a view by an index vector. A statement that stores through one of
+those names and then reads the other runs in the JAX functions instead.
+
 ## Order statistics
 
 `sort(x)` and `sortperm(x)` of a vector of numbers translate in the JAX

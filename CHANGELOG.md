@@ -22,6 +22,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.287
+
+- **Fixed, wrong results:** nine kinds of programs of `jax_source` gave other numbers than
+  Julia, or a number where Julia throws. Export a module again to get this.
+  - A count is an integer. `[sum(g[i] == k for i in eachindex(g)) for k in 1:K]` gave 0 or 1,
+    and a sum of `Int8` wrapped around at 127.
+  - `dot` and matrix products of two `Bool` arrays gave 0 or 1 instead of the count.
+  - A loop over a ragged row whose local starts as `s = 0` cut the sum to an integer at every
+    step. Over a vector JAX refused the module. The local now has the type the loop gives it.
+  - `prepare_data` changed an array that Julia had copied: two columns swapped through
+    `tmp = B[:, 1]` became equal. `permutedims`, `collect`, `Matrix(B)` and `Float64.(B)` are
+    copies too.
+  - `prepare_data` lost a store through a second name of an array, as in
+    `v = view(B, :, j); v[i] = x`, which left `B` as it was.
+  - `all` of an empty ragged row was false where another row has entries. `maximum`, `minimum`,
+    `first` and `last` of an empty row, `dot` of rows of unequal length and a scan that reads
+    its history before the start now raise, as in Julia.
+  - `maximum` and `minimum` of a generator in `prepare_data` could lose a `NaN`.
+  - `log(last(beta_inc(a, b, x)))` was `-Inf` far in the upper tail.
+  - `false * x` is zero for an infinite or `NaN` `x`. `sum((y .== 0) .* log.(p))` was `NaN`
+    where a masked `p` is zero, and so was its gradient.
+- `jax_source` refuses a loop that asks for the type of a local (`s isa Int`) which the loop
+  itself changes from an integer to a float.
+
 ## 0.2.286
 
 - JAX, C++, JavaScript and FlatPPL each have a package: `ReactiveKernelsJAX`,
