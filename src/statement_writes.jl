@@ -39,7 +39,7 @@ end
 # Whether `ex` calls a function `f!` that is not one of Julia's own.
 _calls_own_writer(ex, mod) = ex isa Expr && (_any_of(a -> _calls_own_writer(a, mod), ex.args) ||
     ex.head in (:call, :.) && _is_writing_name(ex.args[1]) && !_is_julias(_written_callee(mod, ex.args[1])))
-_is_julias(f) = f isa Function && Base.moduleroot(parentmodule(f)) in (Base, Core, LinearAlgebra, Random)
+_is_julias(f) = f isa Function && Base.moduleroot(_parentmodule(f)) in (Base, Core, LinearAlgebra, Random)
 
 # The statements of a kernel's own body. `declarations` are its names with their types:
 # nothing can write into a number.
@@ -76,8 +76,9 @@ function _loop_outputs(ex, mod)
         Meta.isexpr(statement, :(=), 2) || continue
         target = statement.args[1]
         Meta.isexpr(target, :(::), 2) && (target = target.args[1])
-        Meta.isexpr(target, :ref, 2) && target.args[1] isa Symbol && target.args[2] in indices &&
-            push!(names, target.args[1])
+        Meta.isexpr(target, :ref, 2) || continue
+        name, index = target.args[1], target.args[2]
+        name isa Symbol && _symbol_in(index, indices) && push!(names, name)
     end
     names
 end
@@ -110,12 +111,20 @@ _named_arrays(scope::_StatementScope, values, name) = get(() -> name in values ?
 
 # After `parts` of which one has run, or `perhaps` none: a name stands for what any
 # of them left it.
-function _join_scopes!(scope::_StatementScope, values, parts...; perhaps::Bool)
+function _join_scopes!(scope::_StatementScope, values, parts::_StatementScope...; perhaps::Bool)
     isempty(parts) && return nothing
     before = copy(scope.arrays)
-    for name in Set{Symbol}(name for part in parts for (name, arrays) in part.arrays if get(before, name, nothing) !== arrays)
+    changed = Set{Symbol}()
+    for part in parts, (name, arrays) in part.arrays
+        get(before, name, nothing) === arrays || push!(changed, name)
+    end
+    for name in changed
         known = get(() -> name in values ? Symbol[name] : Symbol[], before, name)
-        scope.arrays[name] = union(perhaps ? known : Symbol[], (get(part.arrays, name, known) for part in parts)...)
+        joined = perhaps ? known : Symbol[]
+        for part in parts
+            joined = union(joined, get(part.arrays, name, known))
+        end
+        scope.arrays[name] = joined
     end
     for part in parts, (name, positions) in part.functions
         scope.functions[name] = union(get(scope.functions, name, Int[]), positions)
@@ -153,6 +162,8 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     ex isa Symbol && return _named_arrays(scope, values, ex)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return Symbol[]
     head, args = ex.head, ex.args
+    # Names of their own, for a test `isa Symbol` says nothing about the next `args[1]`.
+    place, value = get(args, 1, nothing), get(args, 2, nothing)
     if head === :block || head === :return
         arrays = Symbol[]
         for a in args
@@ -165,14 +176,14 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif _is_function_expression(ex)
         _follow_function!(found, ex, mod, values, scope)
         return Symbol[]
-    elseif head === :(=) && args[1] isa Symbol && _is_function_expression(_without_macros(args[2]))
-        written = _follow_function!(found, _without_macros(args[2]), mod, values, scope)
-        scope.arrays[args[1]] = Symbol[]
-        scope.functions[args[1]] = written
+    elseif head === :(=) && place isa Symbol && _is_function_expression(_without_macros(value))
+        written = _follow_function!(found, _without_macros(value), mod, values, scope)
+        scope.arrays[place] = Symbol[]
+        scope.functions[place] = written
         return Symbol[]
-    elseif head === :(=) && args[1] isa Symbol && args[2] isa Symbol && haskey(scope.functions, args[2])
-        scope.arrays[args[1]] = Symbol[]
-        scope.functions[args[1]] = scope.functions[args[2]]
+    elseif head === :(=) && place isa Symbol && value isa Symbol && haskey(scope.functions, value)
+        scope.arrays[place] = Symbol[]
+        scope.functions[place] = scope.functions[value]
         return Symbol[]
     elseif head === :(=) && Meta.isexpr(args[1], :tuple) && Meta.isexpr(args[2], :tuple, length(args[1].args)) &&
             !_any_of(side -> _any_of(a -> Meta.isexpr(a, (:(...), :parameters)), side.args), args)
@@ -187,12 +198,12 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif head === :(=)
         arrays, one = follow(args[2]), _is_one_index(args[2], scope.counters)
         _assign_array!(found, args[1], arrays, mod, values, scope)
-        one && args[1] isa Symbol && push!(scope.counters, args[1])
+        one && place isa Symbol && push!(scope.counters, place)
         return arrays
     elseif _kernel_is_assign_head(head)
         follow(args[2])
-        if args[1] isa Symbol && !startswith(String(head), ".") && !scope.dotted
-            scope.arrays[args[1]] = Symbol[]
+        if place isa Symbol && !startswith(String(head), ".") && !scope.dotted
+            scope.arrays[place] = Symbol[]
         else
             append!(found, _place_arrays!(found, args[1], mod, values, scope))
         end
@@ -218,7 +229,7 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
         body, handler = _inner_scope(scope), _inner_scope(scope)
         arrays = follow(args[1], body)
         _join_scopes!(handler, values, body; perhaps = true)
-        args[2] isa Symbol && (handler.arrays[args[2]] = Symbol[])
+        value isa Symbol && (handler.arrays[value] = Symbol[])
         arrays = union(arrays, follow(args[3], handler))
         _join_scopes!(scope, values, (_leaves(args[3]) ? (body,) : (body, handler))...; perhaps = false)
         foreach(follow, args[4:end])
@@ -372,7 +383,7 @@ function _follow_function!(found, ex, mod, values, scope)
     while Meta.isexpr(head, (:where, :(::))) && head.args[1] isa Expr
         head = head.args[1]
     end
-    name = Meta.isexpr(head, :call) && ex.head !== :-> && head.args[1] isa Symbol ? head.args[1] : nothing
+    name = Meta.isexpr(head, :call) && ex.head !== :-> && head.args[1] isa Symbol ? head.args[1]::Symbol : nothing
     name === nothing || (scope.arrays[name] = Symbol[])
     parameters = Meta.isexpr(head, :call) ? head.args[2:end] : Meta.isexpr(head, (:tuple, :block)) ? head.args : Any[head]
     inner = _inner_scope(scope; left = _StatementScope[])
@@ -480,11 +491,11 @@ const _VIEWING_FUNCTIONS = (view, reshape, vec, transpose, adjoint, parent, iden
 function _written_argument(f, call, n::Int, after_function::Bool)
     is(functions...) = f !== nothing && _any_of(g -> g === f, functions)
     name = _called_name(call.args[1])
-    if f isa Function && parentmodule(f) === LinearAlgebra.BLAS
+    if f isa Function && _parentmodule(f) === LinearAlgebra.BLAS
         return _symbol_in(name, (:gemv!, :gemm!, :gbmv!, :symv!, :symm!, :hemv!, :hemm!, :sbmv!, :spmv!, :trmv!, :trmm!, :trsv!,
                         :trsm!, :ger!, :syr!, :her!, :syrk!, :herk!, :syr2k!, :her2k!, :axpy!, :axpby!)) ||
             name === :scal! && n == 2 ? n : 0
-    elseif f isa Function && parentmodule(f) === LinearAlgebra.LAPACK
+    elseif f isa Function && _parentmodule(f) === LinearAlgebra.LAPACK
         return n == 1 ? 1 : 0
     elseif is(map!, broadcast!, filter!, accumulate!, mergewith!)
         return 2
@@ -507,7 +518,7 @@ _writes_somewhere(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (Meta.isexpr(ex, :call) && _is_writing_name(ex.args[1]) &&
      _written_argument(_written_callee(mod, ex.args[1]), ex, _positional_count(ex), false) == 0 ||
      _any_of(a -> _writes_somewhere(a, mod), ex.args))
-_called_name(f) = f isa GlobalRef ? f.name : f isa Function ? nameof(f) :
+_called_name(f) = f isa GlobalRef ? f.name : f isa Function ? _nameof(f) :
     Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : f
 function _is_writing_name(callee)
     name = _called_name(callee)
