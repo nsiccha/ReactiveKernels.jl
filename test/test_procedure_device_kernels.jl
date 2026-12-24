@@ -527,7 +527,7 @@ end
     y = sum(sum, rows)
 end
 # A plate with a vector per cell: some steps that make an array each, a value that all
-# cells read, two ways with vectors of different kinds, a plate in the cell, a cell
+# cells read, three ways with vectors of different kinds, a plate in the cell, a cell
 # without declared types, and a vector that was there before the plate.
 @kernel plated(x::Vector{Float64}, rows::Vector{Vector{Int64}}, k::Vector{Float64}) = begin
     shares::Vector{Vector{Float64}} = plate(rows, k) do r, a
@@ -541,7 +541,7 @@ end
         v .+ length(w)
     end
     either::Vector{Vector{Float64}} = plate(rows) do r
-        length(r) > 1 ? x[r] .* 2 : x[r]
+        length(r) > 2 ? x[r] .* 2 : length(r) > 1 ? x[r] .+ 1 : x[r]
     end
     nested::Vector{Vector{Float64}} = plate(eachindex(rows)) do s
         r = rows[s]
@@ -657,6 +657,22 @@ end
             @test bytes_of(alone, inputs) == 0
         end
     end
+    # For many slots. KernelAbstractions 0.10 compiles for the processor as for a graphics
+    # card: what goes there is plain data, and lengths that may not fit need no message.
+    names, rows, xs = Tuple(last.(wants)), [[1, 2, 4], Int[], [3]], x .+ (0:2)'
+    p = Procedure(:plated; inputs = [:x => Vector{Float64}, :rows => Vector{Vector{Int64}}, :k => Vector{Float64}], outputs = names,
+        body = [Call(names, KernelCallee(plated; want = names), plated.have_names)])
+    @test all(f -> isbitstype(typeof(f)), ReactiveKernels._device_binding(KernelCallee(plated; want = names)).callables)
+    m = prepare_device(p, 3; storage = storage_needed(p, x, rows, k[1:3]))
+    expected = [values(interpret(p, xs[:, s], rows, k[1:3])) for s in 1:3]
+    for launch in (launch!, (a...) -> launch!(KernelAbstractions.CPU(), a...))
+        numbers, results = fill(-1, 3), map(r -> zeros(eltype(r), length(r), 3), expected[1])
+        launch(m, numbers, results, (xs, Shared(rows), Shared(k[1:3])))
+        @test all(iszero, numbers) && all(s -> all(((r, e),) -> r[:, s] ≈ e, zip(results, expected[s])), 1:3)
+    end
+    numbers = fill(-1, 3)
+    launch!(m, numbers, map(r -> zeros(eltype(r), length(r), 3), expected[1]), (xs, Shared(rows), Shared(k[1:2])))
+    @test all(==(ProceduresDevice.WRONG_SHAPE), numbers)
     # The storage is that of the vectors, of where they begin and end, and of one cell's steps.
     p = Procedure(:plated; inputs = [:x => Vector{Float64}, :rows => Vector{Vector{Int64}}, :k => Vector{Float64}], outputs = (:joined,),
         body = [Call(:joined, KernelCallee(plated; want = :joined), plated.have_names)])

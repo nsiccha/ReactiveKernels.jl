@@ -80,18 +80,23 @@ struct _BoundToArena{F,A}
     arena::A
 end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
+# What runs in a slot has to be plain data, also where a branch is a way of another.
+_without_plans(f) = f
+_without_plans(b::_KernelBranch) = _PlainBranch(map(part -> _without_plans(getfield(b, part)), (:call, :condition, :then_arm, :else_arm))...)
+_without_plans(b::_KernelBranchCall{CI,TI,EI,Names}) where {CI,TI,EI,Names} = _KernelBranchCall(Val(CI), Val(TI), Val(EI), Val(Names),
+    map(part -> _without_plans(getfield(b, part)), (:condition, :then_arm, :else_arm))...)
 function _arena_callable(f, recipe)
     source, record = recipe.source, _source_record(f)
-    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)) || return f
+    record isa _KernelSource && (_makes_arrays(source) || _calls_fill(source, recipe.op.mod) || _calls_one_of(source)) || return _without_plans(f)
     # The source reads its inputs by the names of the kernel it stands in, which
     # need not be those of the values a calling kernel gives it.
     params = _source_params(record, length(recipe.inputs))
-    params === nothing && return f
+    params === nothing && return _without_plans(f)
     names = (_ARENA, _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)...)
     source = _with_arena_locals(_joined_last(source), Dict{Symbol,DataType}(), recipe.op.mod)
     captures = _source_captures(record)
     _kernel_source_native_scope(source) &&
-        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return f
+        _constructor_refusal(Expr(:->, Expr(:tuple, names...), source), keys(captures)) !== nothing && return _without_plans(f)
     _InArena(_helper_record(names, source, recipe.op.mod, captures))
 end
 @inline _with_arena(arena, f) = f
@@ -251,11 +256,13 @@ function _with_arena_locals(ex, types, mod = nothing)
     end
     Expr(ex.head, Any[_with_arena_locals(a, types, mod) for a in ex.args]...)
 end
-# The common axes of the arrays of a plate. For more than two, `_plate_broadcast_shape`
-# stays a call, which a shader cannot make. This works them out without a branch, so that
-# many arrays do not make the code long, and arrays that do not fit fail the item.
+# The common axes of the arrays of a plate. Of two, Base's `broadcast_shape` puts the
+# lengths into a message where they do not fit, which a graphics card cannot compile. Of
+# more, `_plate_broadcast_shape` stays a call, which a shader cannot make. This works them
+# out without a branch, so that many arrays do not make the code long, and arrays that do
+# not fit fail the item.
 @inline _shape_in_arena(arena, shapes::Tuple) = _plate_broadcast_shape(shapes)
-@inline @generated function _shape_in_arena(arena, shapes::Tuple{S,S2,S3,Vararg{Any}}) where {S<:Tuple,S2<:Tuple,S3<:Tuple}
+@inline @generated function _shape_in_arena(arena, shapes::Tuple{S,S2,Vararg{Any}}) where {S<:Tuple,S2<:Tuple}
     axes = fieldtypes(shapes)
     all(s -> s <: Tuple{Vararg{Base.OneTo{Int}}}, axes) || return :(_plate_broadcast_shape(shapes))
     code = Any[:(fits = true)]

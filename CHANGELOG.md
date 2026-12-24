@@ -92,6 +92,8 @@ are recorded in the git history only.
 - Fixed: the device form takes `x[r]` with a vector of positions, and `vec` or `reshape`
   of an array it made, with KernelAbstractions 0.10, which compiles for the processor as
   for a graphics card. Base builds an error message there that such a device cannot compile.
+- Fixed: a method compiles for a graphics card in Julia when a kernel in it has a `plate`
+  over two arrays, or a cell with a branch. On the processor both worked.
 - `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
   printed a shader in which every item failed.
 - `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
