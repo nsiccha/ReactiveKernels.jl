@@ -2795,8 +2795,11 @@ end
 # weight can still lead later on, and the pass returns NaN when it meets one
 # below 2^-600 that is not a zero of the model. It also returns NaN at a sum
 # outside [2^-500, 2^500], whose reciprocal's derivative may not fit in
-# Float64. `hmm_logdensity` then takes the log-space law, as it does wherever
-# this pass is not finite (an observation impossible under both states, say).
+# Float64, and restarts there from unit weights: reverse mode also runs
+# through a pass whose value is not used, and a weight or reciprocal that is
+# not finite would turn its zero sensitivities into NaN. `hmm_logdensity` then
+# takes the log-space law, as it does wherever this pass is not finite (an
+# observation impossible under both states, say).
 ReactiveKernels.@_record_source @inline _hmm_pair_unscaled(total) =
     !(0x1p-300 <= total <= 0x1p300)
 ReactiveKernels.@_record_source _hmm_pair_mixes(transition) = isempty(transition) ||
@@ -2825,10 +2828,11 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
         a = carry.a * (second ? smaller : 1.0)
         b = carry.b * (second ? 1.0 : smaller)
         total = a + b
+        usable = 0x1p-500 <= total <= 0x1p500
         rescale = t == T || _hmm_pair_unscaled(total)
-        factor = rescale ? inv(total) : 1.0
-        now_a = a * factor
-        now_b = b * factor
+        factor = usable && rescale ? inv(total) : 1.0
+        now_a = usable ? a * factor : 1.0
+        now_b = usable ? b * factor : 1.0
         # No step follows the last: its weights stay where they are.
         a_to_a = t == T ? 1.0 : _hmm_at(checked_transition, 1, 1, t)
         b_to_a = t == T ? 0.0 : _hmm_at(checked_transition, 2, 1, t)
@@ -2836,7 +2840,7 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
         b_to_b = t == T ? 1.0 : _hmm_at(checked_transition, 2, 2, t)
         next_a = now_a * a_to_a + now_b * b_to_a
         next_b = now_a * a_to_b + now_b * b_to_b
-        lost = !(0x1p-500 <= total <= 0x1p500) || !mixes && (
+        lost = !usable || !mixes && (
             _hmm_pair_lost(now_a, carry.a, checked_emissions[t, 1]) ||
             _hmm_pair_lost(now_b, carry.b, checked_emissions[t, 2]) ||
             _hmm_pair_lost(next_a, now_a, a_to_a, now_b, b_to_a) ||
