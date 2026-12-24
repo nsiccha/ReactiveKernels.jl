@@ -393,6 +393,7 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
         first_ = k + 1
     end
     joined || return body
+    before = _nonalloc_cache_reads!(Set{Int}(), body)
     body = Expr(:block, statements...)
     # A cached reshape reads the slot of its owner's buffer.
     _index_run_visit(body) do ex
@@ -400,10 +401,10 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
         i = _table_slot(ex.args[4], _CACHES_ARG)
         haskey(ctx.moved, i) && (ex.args[4] = Expr(:ref, _CACHES_ARG, ctx.moved[i]))
     end
-    # A step that is now an entry of a loop holds no buffer.
-    read = _nonalloc_cache_reads!(Set{Int}(), body)
-    for j in eachindex(prog.caches)
-        j in read || (prog.caches[j] = nothing)
+    # A step that is now an entry of a loop holds no buffer. The slot of a lane
+    # does: its read joins the body after this pass (`_nonallocating_program`).
+    for j in setdiff(before, _nonalloc_cache_reads!(Set{Int}(), body))
+        prog.caches[j] = nothing
     end
     body
 end
