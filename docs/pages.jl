@@ -68,6 +68,7 @@ const SITE_PAGES = [
     "Reference" => [
         "Core API" => "api.md",
         "Method form API" => "procedures-api.md",
+        "Source target API" => "emission-api.md",
         "Distribution API" => "distribution-api.md",
     ],
 ]

@@ -669,9 +669,9 @@ function _cpp_lazy_operand(f, xs)
     i !== nothing && _cpp_is_materialized(xs[i]) ? i : 0
 end
 _cpp_is_materialized(x) = Meta.isexpr(x, :call, 2) &&
-    x.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
+    x.args[1] == GlobalRef(ReactiveKernels, :_native_broadcast_materialize)
 _cpp_is_broadcasted(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
-    x.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
+    x.args[1] == GlobalRef(ReactiveKernels, :_native_broadcasted)
 # Marks the one-argument calls of a name that the broadcast tree of `ex`, a
 # lazy `vcat` operand's materialization, reads directly: a `cumsum` among them
 # computes into `vcat`'s block (`_cpp_cumsum_deferred`). Portable only; the

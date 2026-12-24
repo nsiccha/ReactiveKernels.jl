@@ -14,7 +14,7 @@
 # frequency. A complex vector crosses no prepared-input boundary.
 
 function _jax_fft(ctx::_JaxContext, kind::Symbol, args::Vector{_PyVal})
-    kind in _CPP_FFT_KINDS || _jax_error("no JAX Fourier transform `", kind, "`", _jax_where(ctx))
+    kind in Emission.FOURIER_KINDS || _jax_error("no JAX Fourier transform `", kind, "`", _jax_where(ctx))
     real_output = kind in (:irfft, :brfft)
     length(args) == (real_output ? 2 : 1) || _jax_error("`", kind, "` with ", length(args),
         " operands is not translated yet; ", real_output ? "`$kind(X, d)` of a vector is" :

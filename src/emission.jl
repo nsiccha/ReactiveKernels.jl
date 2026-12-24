@@ -1,0 +1,622 @@
+"""
+    ReactiveKernels.Emission
+
+What the source targets (JAX, C++, JavaScript, FlatPPL) share, and what the
+core asks of them. A target uses the functions below instead of another
+target's, and the core calls a target only through the functions declared
+here. What this module exports is declared: it changes only with an entry in the
+changelog. The targets still read private structures of the core besides (the
+plan, its recipes and operations); those are not declared.
+
+- The code of an operation: [`operation_body`](@ref), [`recorded_lambda`](@ref),
+  [`translates_whole_branch`](@ref), [`captured_values`](@ref), [`record_module`](@ref).
+- Reading expressions: [`desugar_do`](@ref), [`without_line_numbers`](@ref),
+  [`splice_static_parameters`](@ref), [`binder_names!`](@ref), [`symbols_read!`](@ref).
+- Running a translation: [`in_latest_world`](@ref), [`is_internal_function`](@ref),
+  [`is_internal_module`](@ref).
+- Asked of a target by the stable rewrites: [`translated_value`](@ref),
+  [`enclosing_value`](@ref), [`translated_type`](@ref).
+- Tables: [`BIT_COUNTS`](@ref), [`FOURIER_KINDS`](@ref).
+- Copies: [`deepcopy_code_fields`](@ref).
+- Names in written Python: [`python_identifier`](@ref), [`python_parameter`](@ref),
+  [`PYTHON_RESERVED`](@ref).
+- Requests: [`emit`](@ref) is the one place every request for code passes; a
+  target answers it with methods of [`emission`](@ref) for its own
+  [`Target`](@ref) and makes itself known with [`register_target!`](@ref);
+  [`has_target`](@ref) says whether it is loaded.
+"""
+module Emission
+
+import RuntimeGeneratedFunctions
+import ..ReactiveKernels
+import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
+    _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
+    _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
+    _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each
+
+export operation_body, recorded_lambda, translates_whole_branch, captured_values, record_module,
+    desugar_do, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
+    in_latest_world, is_internal_function, is_internal_module,
+    translated_value, enclosing_value, translated_type,
+    BIT_COUNTS, FOURIER_KINDS, deepcopy_code_fields,
+    PYTHON_RESERVED, python_identifier, python_parameter,
+    Target, MissingTargetError, register_target!, has_target, emit, emission
+
+# --- names --------------------------------------------------------------------
+
+"""
+    PYTHON_RESERVED
+
+The Python keywords, builtins and module names a written identifier must not take.
+"""
+const PYTHON_RESERVED = Set{String}(split("""
+    False None True and as assert async await break class continue def del elif
+    else except finally for from global if import in is lambda nonlocal not or
+    pass raise return try while with yield jax jnp jsp lax np math tuple list dict len
+    range sum min max abs str int float bool print type object id iter next map zip
+    all any round pow filter sorted set""" ))
+
+"""
+    python_identifier(used::Set{String}, hint) -> String
+
+A Python identifier spelled after `hint` that is neither reserved nor in `used`,
+and that is added to `used`. It follows the program's structure alone, so one
+declaration gives one text.
+"""
+function python_identifier(used::Set{String}, hint)
+    text = replace(_stable_generated_name(hint), r"[^A-Za-z0-9_]" => "_")
+    text = replace(text, r"_+" => "_")
+    text = strip(text, '_')
+    isempty(text) && (text = "v")
+    isdigit(first(text)) && (text = "v_" * text)
+    text in PYTHON_RESERVED && (text *= "_")
+    candidate = text
+    n = 1
+    while candidate in used
+        n += 1
+        candidate = string(text, "_", n)
+    end
+    push!(used, candidate)
+    candidate
+end
+
+"""
+    python_parameter(used::Set{String}, name; stable = true) -> String
+
+An input's Python name: its own when that is a free identifier, so that
+`prepare_data(**data)` takes the data's own keys, else a
+[`python_identifier`](@ref). `stable = false` takes `name` as it is spelled.
+"""
+function python_parameter(used::Set{String}, name; stable::Bool = true)
+    text = stable ? _stable_generated_name(name) : String(Symbol(name))
+    if occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in PYTHON_RESERVED) && !(text in used)
+        push!(used, text)
+        return text
+    end
+    python_identifier(used, name)
+end
+
+# --- requests -----------------------------------------------------------------
+
+"""
+    Target
+
+A language ReactiveKernels writes code for. The package that writes it owns a
+subtype, answers requests with methods of [`emission`](@ref) for that subtype,
+and calls [`register_target!`](@ref) when it loads.
+"""
+abstract type Target end
+
+"""
+    emission(target, request, program...; options...)
+
+What `target` answers to `request`, a public function of ReactiveKernels such as
+[`jax_source`](@ref ReactiveKernels.jax_source), for `program`. A target adds a
+method for its own type, for example
+`Emission.emission(::MyTarget, ::typeof(cpp_header), plan::Plan; name = :kernel)`.
+Only [`emit`](@ref) calls it.
+"""
+function emission end
+
+# The public targets, by the name `emit` takes: how a message names the target
+# and the package that has it.
+const PACKAGES = (jax = ("JAX", "ReactiveKernelsJAX"), cpp = ("C++", "ReactiveKernelsCpp"),
+                  js = ("JavaScript", "ReactiveKernelsJS"), flatppl = ("FlatPPL", "ReactiveKernelsFlatPPL"))
+
+"""
+    MissingTargetError(name, request)
+
+`request` needs the target `name`, whose package is not loaded.
+"""
+struct MissingTargetError <: Exception
+    name::Symbol
+    request::Symbol
+end
+function Base.showerror(io::IO, e::MissingTargetError)
+    print(io, "MissingTargetError: `", e.request, "` needs the back end ")
+    haskey(PACKAGES, e.name) || return print(io, "`", e.name, "`, which no loaded package provides")
+    language, package = PACKAGES[e.name]
+    print(io, "for ", language, ". Add the package ", package, " to this environment and load it with `using ", package, "`.")
+end
+
+const TARGETS = Dict{Symbol,Target}()
+
+"""
+    register_target!(name::Symbol, target::Target)
+
+Make `target` answer the requests for `name`. A target's package calls it twice:
+at top level, so that its own precompile workload finds the target, and from its
+`__init__`, which Julia does not run while it precompiles that package and
+without which a later session would not find it.
+"""
+register_target!(name::Symbol, target::Target) = (TARGETS[name] = target; nothing)
+
+"""
+    has_target(name::Symbol) -> Bool
+
+Whether the back end for `name` (`:jax`, `:cpp`, `:js` or `:flatppl`) is loaded,
+so that a caller can say what is missing before it starts work.
+"""
+has_target(name::Symbol) = haskey(TARGETS, name)
+
+"""
+    emit(name::Symbol, request, program...; options...)
+    emit(target::Target, request, program...; options...)
+
+The answer of the target to `request` for `program`. Every request for code
+passes here, so what holds for all targets is checked in this one place. A
+target that is not loaded raises a [`MissingTargetError`](@ref) that names its
+package.
+
+The answer is looked up when the request is made, in the latest world: a target
+loaded after a caller was compiled answers it, and loading one invalidates no
+compiled code.
+"""
+emit(target::Target, request, program...; options...) =
+    Base.invokelatest(emission, target, request, program...; options...)
+function emit(name::Symbol, request, program...; options...)
+    target = get(TARGETS, name, nothing)
+    target === nothing && throw(MissingTargetError(name, nameof(request)))
+    Base.invokelatest(emission, target, request, program...; options...)
+end
+
+# --- the code of an operation ------------------------------------------------
+
+"""
+    operation_body(refuse, f) -> (parameters, body, captures)
+    operation_body(refuse, f, source) -> (parameters, body, captures)
+
+The code of the embedded operation `f`: its runtime-generated body. That
+body's first parameter is the captures environment, which a leading `let`
+unpacks (`name = Core.getfield(environment, :c)`, `_kernel_source_function`);
+the result reads each such name as that capture instead.
+
+With `source`, the recipe source `f` was compiled from, a call of a generator
+whose native accumulator can be unseeded until a filter accepts an element
+returns the recipe's own expression: that accumulator is Julia-specific.
+
+`refuse(message...)` throws the target's error where `f` has no such body.
+"""
+function operation_body(@nospecialize(refuse), f::_KernelSource)
+    f.companion === nothing &&
+        refuse("an embedded operation whose source Julia owns has no generated body")
+    ex = _program_expression(f.companion)
+    ex isa Expr && ex.head === :-> || refuse("an unexpected generated body `", ex, "`")
+    params = ex.args[1] isa Expr ? Symbol[a for a in ex.args[1].args] : Symbol[ex.args[1]]
+    body, captures = unpack_captures(ex.args[2], first(params), f.captures)
+    params[2:end], body, captures
+end
+operation_body(@nospecialize(refuse), f::Union{_KernelSplit,_KernelReduction}) = operation_body(refuse, f.call)
+operation_body(@nospecialize(refuse), f) = refuse("an embedded operation `", typeof(f), "` without its source")
+function operation_body(@nospecialize(refuse), f, source)
+    record = _source_record(f)
+    if source isa Expr && record !== nothing && getfield(record, :companion) === nothing
+        # A source Julia owns has no generated body: its own text, under the
+        # names of its native closure's parameters.
+        names = Base.method_argnames(only(methods(_source_native(record))))[2:end]
+        spelled = Set{Symbol}()
+        _source_symbols!(spelled, source)
+        return Symbol[_spelled_parameter_name(p, spelled) for p in names], source, getfield(record, :captures)
+    end
+    params, body, captures = operation_body(refuse, f)
+    source isa _NoKernelSource && return params, body, captures
+    if _has_generator(source) && has_unseeded_sum(body)
+        spelled = Set{Symbol}()
+        _source_symbols!(spelled, source)
+        return [_spelled_parameter_name(p, spelled) for p in params], source, captures
+    end
+    params, _embedded_originals(body, source), captures
+end
+has_unseeded_sum(ex) = ex isa Expr && ex.head !== :quote &&
+    (ex.head === :call && !isempty(ex.args) &&
+     ex.args[1] === GlobalRef(ReactiveKernels, :_native_sum_value) ||
+     any(has_unseeded_sum, ex.args))
+
+function unpack_captures(body, environment::Symbol, captures)
+    inner = body
+    while inner isa Expr && inner.head === :block &&
+          count(a -> !(a isa LineNumberNode), inner.args) == 1
+        inner = only(a for a in inner.args if !(a isa LineNumberNode))
+    end
+    inner isa Expr && inner.head === :let || return body, captures
+    bindings = inner.args[1]
+    list = bindings isa Expr && bindings.head === :block ?
+        Any[b for b in bindings.args if !(b isa LineNumberNode)] : Any[bindings]
+    reads = map(list) do b
+        b isa Expr && b.head === :(=) && b.args[1] isa Symbol || return nothing
+        r = b.args[2]
+        Meta.isexpr(r, :call, 3) && r.args[2] === environment && r.args[3] isa QuoteNode &&
+            (r.args[1] === getfield || r.args[1] == GlobalRef(Core, :getfield) ||
+             r.args[1] === :getfield) || return nothing
+        b.args[1] => r.args[3].value::Symbol
+    end
+    any(isnothing, reads) && return body, captures
+    names = Tuple(first.(reads))
+    fields = NamedTuple{names}(Tuple(getfield(captures, c) for c in last.(reads)))
+    _helper_unpack_scope(inner.args[2], fields)
+end
+
+"""
+    translates_whole_branch(branch, source) -> Bool
+
+Whether a target reads the companion of the whole conditional instead of one
+arm at a time. A branch retains one source for the whole conditional; the
+companion of that same expression keeps each arm lazy.
+"""
+translates_whole_branch(b::_KernelBranch, source) =
+    _has_generator(source) && b.call isa _KernelSource && b.call.companion !== nothing
+
+"""
+    recorded_lambda(refuse, args) -> Union{Nothing,Tuple}
+
+The function literal that `_KernelSource(args...)` records at the point where
+Julia creates a closure, as `(lambda, captures, module)`, or `nothing` for
+another use of the constructor. A target reads the captures in the outer
+scope, then binds those values under the companion's hygienic names in a fresh
+scope. `refuse` as in [`operation_body`](@ref).
+"""
+function recorded_lambda(@nospecialize(refuse), args)
+    length(args) == 3 && args[2] isa QuoteNode && args[3] === nothing &&
+        Meta.isexpr(args[1], :call, 2) && args[1].args[1] isa Type{<:NamedTuple} &&
+        Meta.isexpr(args[1].args[2], :tuple) || return nothing
+    fields, expressions = args[1].args
+    record = _KernelSource(fields(Tuple(expressions.args)), args[2].value, nothing)
+    params, body, captures = operation_body(refuse, record)
+    lambda = Expr(:->, Expr(:tuple, params...), body)
+    lambda, captures, record_module(record)
+end
+
+"""
+    captured_values(f)
+
+The values an embedded operation captured, by name, or `nothing`.
+"""
+captured_values(f::_KernelSource) = f.captures
+captured_values(f::Union{_KernelSplit,_KernelReduction}) = captured_values(f.call)
+captured_values(f) = nothing
+
+"""
+    record_module(f) -> Module
+
+The module whose names a record's generated body leaves unqualified: the
+context its companion was compiled in, else the module of its authored code.
+"""
+record_module(f::Union{_KernelSplit,_KernelReduction}) = record_module(f.call)
+record_module(f::_KernelSource) = companion_module(f.companion, f)
+record_module(f) = _kernel_endpoint_source_module(f)
+companion_module(c::_PrecompileWarmFunction, f) = companion_module(c.f, f)
+companion_module(::RuntimeGeneratedFunctions.RuntimeGeneratedFunction{A,C,M},
+                      f) where {A,C,M} = parentmodule(M)
+companion_module(_, f) = _kernel_endpoint_source_module(f)
+
+# --- reading expressions ------------------------------------------------------
+
+"""
+    desugar_do(call, lambda) -> Expr
+
+`f(args...) do x... body end` as `f(x -> body, args...)`, with any `;` keyword
+parameters ahead of the lambda, as Julia's parser puts them.
+"""
+function desugar_do(call::Expr, lambda::Expr)
+    callee, rest = call.args[1], Any[call.args[2:end]...]
+    kw = !isempty(rest) && Meta.isexpr(rest[1], :parameters) ? Any[popfirst!(rest)] : Any[]
+    Expr(:call, callee, kw..., lambda, rest...)
+end
+
+"""
+    without_line_numbers(ex)
+
+A copy of `ex` without its `LineNumberNode`s, so that structurally identical
+function literals on different lines (or a `do` block and an arrow) compare
+equal.
+"""
+function without_line_numbers(ex)
+    ex isa Expr || return ex
+    if ex.head === :block
+        args = Any[without_line_numbers(a) for a in ex.args if !(a isa LineNumberNode)]
+        return length(args) == 1 ? only(args) : Expr(:block, args...)
+    end
+    Expr(ex.head, Any[without_line_numbers(a) for a in ex.args if !(a isa LineNumberNode)]...)
+end
+
+"""
+    splice_static_parameters(body, statics)
+
+`body` with the `where` parameters its method's call binds (`statics`, from
+`_traceable_source`) spliced in as values: `exp(k * float(x))` of a `::Val{k}`
+argument reads the literal `k`. A name the body assigns stays.
+"""
+function splice_static_parameters(body, statics)
+    isempty(statics) && return body
+    assigned = keys(_rw_count!(Dict{Symbol,Int}(), body))
+    subst = Dict{Symbol,Any}(k => v for (k, v) in pairs(statics)
+                             if v !== nothing && !(k in assigned))
+    isempty(subst) ? body : _rw_substitute(body, subst)
+end
+
+"""
+    binder_names!(names, target)
+
+Add to `names` the symbols bound by an assignment or parameter target (`x`,
+`x::T`, `(a, b)`, `(; a, b)`), ignoring field labels and type annotations.
+"""
+function binder_names!(out::Set{Symbol}, target)
+    if target isa Symbol
+        push!(out, target)
+    elseif target isa Expr
+        if target.head === :(::) && length(target.args) == 2
+            binder_names!(out, target.args[1])
+        elseif target.head === :tuple
+            _each(t -> binder_names!(out, t), target.args)
+        elseif target.head === :parameters
+            _each(t -> binder_names!(out, t isa Expr && t.head in (:(=), :kw) ? t.args[1] : t),
+                    target.args)
+        elseif target.head === :kw && length(target.args) == 2
+            binder_names!(out, target.args[1])
+        elseif target.head === :... && length(target.args) == 1
+            binder_names!(out, target.args[1])
+        end
+    end
+    out
+end
+
+"""
+    symbols_read!(names, ex, bound = Set{Symbol}())
+
+Add to `names` the free symbols `ex` reads, in order of first appearance (a
+call's function included; callers keep the ones they know). Respects Julia
+scopes: anonymous functions (`->`, anonymous `function`), `let`, `for`,
+generators, `local`, sequential assignments, keyword names, named-tuple labels,
+and field reads (`g.n` reads `g` only).
+"""
+function symbols_read!(out::Vector{Symbol}, ex, bound::Set{Symbol} = Set{Symbol}())
+    if ex isa Symbol
+        ex in bound || ex in out || push!(out, ex)
+    elseif ex isa Expr
+        ex.head in (:quote, :inert, :meta, :line) && return out
+        if ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+            return symbols_read!(out, ex.args[1], bound)
+        elseif ex.head === :kw && length(ex.args) == 2
+            return symbols_read!(out, ex.args[2], bound)
+        elseif ex.head in (:tuple, :parameters)
+            for a in ex.args
+                symbols_read!(out,
+                    a isa Expr && a.head in (:(=), :kw) && length(a.args) == 2 ? a.args[2] : a,
+                    bound)
+            end
+            return out
+        elseif (ex.head === :-> && length(ex.args) == 2) ||
+               (ex.head === :function && length(ex.args) == 2 &&
+                !(Meta.isexpr(ex.args[1], :call) || Meta.isexpr(ex.args[1], :where)))
+            target_type_reads!(out, ex.args[1], bound)
+            inner = binder_names!(copy(bound), ex.args[1])
+            return symbols_read!(out, ex.args[2], inner)
+        elseif ex.head === :function && length(ex.args) == 2
+            sig = Meta.isexpr(ex.args[1], :where) ? ex.args[1].args[1] : ex.args[1]
+            if Meta.isexpr(sig, :call) && !isempty(sig.args)
+                sig.args[1] isa Symbol && push!(bound, sig.args[1])
+                inner = copy(bound)
+                for p in sig.args[2:end]
+                    target_type_reads!(out, p, inner)
+                    binder_names!(inner, p)
+                end
+                return symbols_read!(out, ex.args[2], inner)
+            end
+        elseif ex.head === :let && length(ex.args) == 2
+            inner = copy(bound)
+            list = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
+            for b in list
+                b isa LineNumberNode && continue
+                if Meta.isexpr(b, :(=), 2)
+                    symbols_read!(out, b.args[2], inner)
+                    target_type_reads!(out, b.args[1], inner)
+                    binder_names!(inner, b.args[1])
+                else
+                    binder_names!(inner, b)
+                end
+            end
+            return symbols_read!(out, ex.args[2], inner)
+        elseif ex.head === :for && length(ex.args) == 2
+            inner = copy(bound)
+            specs = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
+            for sp in specs
+                sp isa LineNumberNode && continue
+                if Meta.isexpr(sp, :(=), 2)
+                    symbols_read!(out, sp.args[2], inner)
+                    binder_names!(inner, sp.args[1])
+                else
+                    symbols_read!(out, sp, inner)
+                end
+            end
+            return symbols_read!(out, ex.args[2], inner)
+        elseif ex.head === :generator
+            inner = copy(bound)
+            for sp in ex.args[2:end]
+                generator_spec_reads!(out, sp, inner)
+            end
+            return symbols_read!(out, ex.args[1], inner)
+        elseif ex.head === :flatten && length(ex.args) == 1
+            return symbols_read!(out, ex.args[1], bound)
+        elseif ex.head === :local
+            for a in ex.args
+                if Meta.isexpr(a, :(=), 2)
+                    symbols_read!(out, a.args[2], bound)
+                    target_type_reads!(out, a.args[1], bound)
+                    binder_names!(bound, a.args[1])
+                else
+                    binder_names!(bound, a)
+                end
+            end
+            return out
+        elseif ex.head === :(=) && length(ex.args) == 2
+            lhs, rhs = ex.args
+            if Meta.isexpr(lhs, :call) && !isempty(lhs.args)
+                lhs.args[1] isa Symbol && push!(bound, lhs.args[1])
+                inner = copy(bound)
+                for p in lhs.args[2:end]
+                    target_type_reads!(out, p, inner)
+                    binder_names!(inner, p)
+                end
+                return symbols_read!(out, rhs, inner)
+            elseif Meta.isexpr(lhs, :ref)
+                symbols_read!(out, lhs, bound)
+                return symbols_read!(out, rhs, bound)
+            end
+            symbols_read!(out, rhs, bound)
+            target_type_reads!(out, lhs, bound)
+            binder_names!(bound, lhs)
+            return out
+        elseif ex.head in (:if, :elseif)
+            symbols_read!(out, ex.args[1], bound)
+            b1 = copy(bound)
+            symbols_read!(out, ex.args[2], b1)
+            if length(ex.args) >= 3
+                b2 = copy(bound)
+                symbols_read!(out, ex.args[3], b2)
+                union!(bound, b1, b2)
+            else
+                union!(bound, b1)
+            end
+            return out
+        end
+        _each(a -> symbols_read!(out, a, bound), ex.args)
+    end
+    out
+end
+function target_type_reads!(out::Vector{Symbol}, target, bound::Set{Symbol})
+    target isa Expr || return out
+    if target.head === :(::)
+        symbols_read!(out, target.args[end], bound)
+        length(target.args) == 2 && target_type_reads!(out, target.args[1], bound)
+    elseif target.head in (:tuple, :parameters)
+        _each(t -> target_type_reads!(out, t, bound), target.args)
+    elseif target.head === :kw && length(target.args) == 2
+        target_type_reads!(out, target.args[1], bound)
+        symbols_read!(out, target.args[2], bound)
+    elseif target.head === :... && length(target.args) == 1
+        target_type_reads!(out, target.args[1], bound)
+    end
+    out
+end
+function generator_spec_reads!(out::Vector{Symbol}, sp, inner::Set{Symbol})
+    if Meta.isexpr(sp, :filter)
+        for sub in sp.args[2:end]
+            generator_spec_reads!(out, sub, inner)
+        end
+        symbols_read!(out, sp.args[1], inner)
+    elseif Meta.isexpr(sp, :(=), 2)
+        symbols_read!(out, sp.args[2], inner)
+        binder_names!(inner, sp.args[1])
+    else
+        symbols_read!(out, sp, inner)
+    end
+    out
+end
+
+# --- running a translation ----------------------------------------------------
+
+"""
+    in_latest_world(f, T)
+
+`f()::T` in the latest world. A translation reads the program through
+reflection (`Core.Compiler.return_type`, `hasmethod`, `which`, `methods`,
+`code_lowered`) and through dispatch (the `_traceable_source` records, a
+package's translation methods), and each sees only the methods of the world it
+runs in. A program's helpers, `@traceable` records and kernels may be newer
+than its caller's world, as when a driver builds a program and translates it in
+one function call: a helper then read as a function with no method (snag
+jax-source-world-4606dd56). So every target translates in the latest world, as
+construction reads a fresh program from any world, and its caller needs no
+`invokelatest`.
+"""
+in_latest_world(f, ::Type{T}) where {T} = Base.invokelatest(f)::T
+
+"""
+    is_internal_function(f) -> Bool
+
+Whether the function `f` belongs to an internal module
+([`is_internal_module`](@ref)). A target translates such a function in place,
+or, with recorded source (a stable rewrite's `_rk_div_by_of`), as a private
+helper.
+"""
+is_internal_function(f) = is_internal_module(parentmodule(typeof(f)))
+"""
+    is_internal_module(m) -> Bool
+
+Whether `m` belongs to Julia (Base, Core, the standard libraries) or to
+ReactiveKernels' packages and their extensions.
+"""
+is_internal_module(m::Module) = _julia_own_module(m) || _rk_repository_module(m)
+
+# --- asked of a target ----------------------------------------------------------
+
+# The stable rewrites (`stable_recipes.jl`) run while a target translates a
+# recipe, and look up its translated values through that target's scope type. A
+# target adds one method of each function for its own scope.
+
+"""
+    translated_value(scope, graph, value)
+
+The target's translated value of the graph value `value`, or `nothing` where
+its current scope does not hold it.
+"""
+function translated_value end
+
+"""
+    enclosing_value(scope, graph, value)
+
+The `(plan, value)` of an enclosing plan that a nested plan's input `value` is
+(a branch arm's, a plate cell's unmapped argument), or `nothing`. A target that
+does not link nested plans answers `nothing`.
+"""
+function enclosing_value end
+
+"""
+    translated_type(scope, x)
+
+The Julia type of the target's translated value `x`.
+"""
+function translated_type end
+
+# --- tables ---------------------------------------------------------------------
+
+"The integer bit counts of Julia that a target translates itself."
+const BIT_COUNTS = (count_ones, count_zeros, trailing_ones, trailing_zeros)
+
+"The AbstractFFTs functions a target has a Fourier transform for."
+const FOURIER_KINDS = (:rfft, :irfft, :brfft, :fft, :ifft, :bfft)
+
+# --- copies ---------------------------------------------------------------------
+
+"""
+    deepcopy_code_fields(x, stackdict)
+
+A deep copy of `x`, a value of a target's own type that holds source: it copies
+the expressions and shares the modules in them, which `deepcopy` refuses. A
+target gives such a type `Base.deepcopy_internal(x::T, stackdict::IdDict) =
+deepcopy_code_fields(x, stackdict)`.
+"""
+Base.@nospecializeinfer deepcopy_code_fields(@nospecialize(x), stackdict::IdDict) =
+    ReactiveKernels._deepcopy_code_fields(x, stackdict)
+
+end
