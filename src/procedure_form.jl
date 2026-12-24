@@ -591,9 +591,10 @@ end
     sites(step) -> Vector{ErrorSite}
 
 The failures a step can report itself, in a fixed order: a count that is
-negative, or not positive where a loop runs at least once; a slice index out of range, then a replacement of the wrong size; a
-selector that is no case; a mapped call without a slice, then with slices of
-different numbers, then with results of different sizes; an author's check. A call of a callee that reports
+negative, or not positive where a loop runs at least once; a slice index out
+of range, then a replacement of the wrong size; a selector that is no case; a
+mapped call without a slice, then with slices of different numbers, then with
+results of different sizes; an author's check. A call of a callee that reports
 failures of its own has one site for all of them.
 """
 sites(::Step) = ErrorSite[]
