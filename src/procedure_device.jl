@@ -1,19 +1,15 @@
 # The device form of a method made of kernels. `ProceduresDevice` runs any array
 # code; this file is the part that knows a kernel.
 
-# A declared `Array` input takes the device's array of the same entries and rank.
-(::_AuthoredInputCheck{Array{T,N}})(::ProceduresDevice.DeviceArray{T,N}) where {T,N} = nothing
-(::_AuthoredInputCheck{Vector{Vector{T}}})(::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T} = nothing
-# So do the entries of a declared tuple or named tuple.
-@inline (check::_AuthoredInputCheck{T})(value::Tuple) where {T<:Tuple} = _tuple_check(check, T, value)
-@inline (check::_AuthoredInputCheck{T})(value::NamedTuple) where {T<:NamedTuple} = _tuple_check(check, T, value)
-@inline _tuple_check(check, ::Type{T}, value) where {T} =
-    value isa T || _device_tuple(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
-_on_device(@nospecialize(T), @nospecialize(D)) = D <: T || T <: Array && D <: ProceduresDevice.DeviceArray{eltype(T),ndims(T)} ||
-    T <: Vector{<:Vector} && D <: ProceduresDevice.ArrayList{<:AbstractVector{eltype(eltype(T))}} ||
-    (T <: Tuple && D <: Tuple || T <: NamedTuple && D <: NamedTuple) && isconcretetype(T) && fieldnames(T) == fieldnames(D) &&
-        all(map(_on_device, fieldtypes(T), fieldtypes(D)))
-@generated _device_tuple(::Type{T}, ::Type{D}) where {T,D} = _on_device(T, D)
+# A declared input takes the device's array where it takes the `Array` that this stands
+# for, also inside a tuple or a named tuple.
+@inline (check::_AuthoredInputCheck{T})(value::Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) where {T} =
+    value isa T || _takes_device(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
+_stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
+    D <: ProceduresDevice.ArrayList ? Vector{Vector{eltype(eltype(D))}} :
+    D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
+    D <: NamedTuple && isconcretetype(D) ? NamedTuple{fieldnames(D),Tuple{map(_stands_for, fieldtypes(D))...}} : D
+@generated _takes_device(::Type{T}, ::Type{D}) where {T,D} = _stands_for(D) <: T
 
 # A prepared kernel as plain data: its generated code, and its bound data, which
 # all slots read.
@@ -21,11 +17,16 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     native::F
     constants::C
     callables::O
+    # Whether a result can be the entries of a list (`_joined_last`).
+    lends::Bool
 end
 function _DeviceKernel(k::PreparedKernel)
     callables = map(_arena_callable, k.callables, k.lowered_recipes)
-    _DeviceKernel(_arena_code(k, callables), k.constants, callables)
+    lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
+    _DeviceKernel(_arena_code(k, callables), k.constants, callables, lends)
 end
+_joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
+_is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
 
 # The package's functions that make a vector from an index. In a slot they take the
 # arena's storage, as a callee of a method and inside a kernel (`_with_arena_locals`).
@@ -120,7 +121,7 @@ _last_name(f) = f isa Symbol ? f : f isa GlobalRef ? f.name :
 _names_number_type(x) = (name = _last_name(x); name isa Symbol && isdefined(Base, name) &&
     (T = getglobal(Base, name); T isa Type && T <: Number))
 # What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
-const _DeviceColumn = Union{Number,ProceduresDevice.DeviceArray{<:Number,1},Base.ReshapedArray{<:Number,1,<:ProceduresDevice.DeviceArray}}
+const _DeviceColumn = Union{Number,ProceduresDevice.DeviceVector{<:Number}}
 for f in (:vcat, :_native_vcat)
     @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Number...) =
         ProceduresDevice.made(arena, Base.vect, a, others...)
@@ -142,8 +143,13 @@ end
                               bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) = _native_broadcast_materialize(bc)
 # What a plate or a scan fills. The array that its container and its size come from may
 # be one of no arena, such as the range of `eachindex(x)`.
-@inline ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_plate_similar_output), marker, ::Type{T}, axes::Tuple) where {T} =
+@inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_plate_similar_output), marker, ::Type{T}, axes::Tuple) where {T}
+    entry = ProceduresDevice._cell_entry(arena, T)
+    entry !== nothing && length(axes) == 1 && return ProceduresDevice.cell_list(arena, entry, length(only(axes)))
     ProceduresDevice._holds(arena, T) ? ProceduresDevice.allocate(arena, T, map(length, axes)) : f(marker, T, axes)
+end
+# The vectors of a plate's cells are a list once the last one is made.
+@inline _narrow_plate_output(x::ProceduresDevice.ArrayList) = ProceduresDevice.packed(x)
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_scan_similar_output), marker, ::Type{T}) where {T} =
     ProceduresDevice._holds(arena, T) ? ProceduresDevice.allocate(arena, T, size(marker)) : f(marker, T)
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_scan_similar_output), marker, ::Type{T}, n::Int) where {T} =
@@ -202,8 +208,7 @@ end
 # be it. Anywhere else it may be an array that the expression changes.
 _joined_last(ex) = Meta.isexpr(ex, :let, 2) ? Expr(:let, ex.args[1], _joined_last(ex.args[2])) :
     Meta.isexpr(ex, :block) && !isempty(ex.args) ? Expr(:block, ex.args[1:end-1]..., _joined_last(ex.args[end])) :
-    Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat ?
-        Expr(:call, GlobalRef(ProceduresDevice, :joined), ex.args...) : ex
+    _is_join(ex) ? Expr(:call, GlobalRef(ProceduresDevice, :joined), ex.args...) : ex
 _statements_joined(code) = Expr(code.head, code.args[1], Expr(:block,
     (Meta.isexpr(s, :(=), 2) ? Expr(:(=), s.args[1], _joined_last(s.args[2])) : s for s in code.args[2].args)...))
 # The arena's name in that code, its first argument.
@@ -272,6 +277,7 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
     all(a -> !(a isa Expr) || a.head === :inbounds || a.head === :(=) && Meta.isexpr(a.args[1], :ref, 2) && a.args[1].args[1] isa Symbol, ex.args)
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
+@inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)
 @inline function _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N}
     arena = ProceduresDevice._arena(value)
     ProceduresDevice.store_all!(ProceduresDevice.allocate(arena, T, size(value)::NTuple{N,Int}), value)
@@ -297,7 +303,7 @@ end
 @inline _of_all_slots(arena, x::AbstractRange) = x
 @inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = ProceduresDevice._entries(_of_all_slots, arena, x)
 ProceduresDevice.moved(to, k::_DeviceKernel) =
-    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), k.callables)
+    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), k.callables, k.lends)
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f
@@ -310,6 +316,17 @@ end
 _device_binding(c::KernelCallee) = _DeviceKernel(_device_prepared(c))
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
+# A kernel whose joined lists are copied, for a step that writes to its results.
+struct _OwnResults{K}
+    kernel::K
+end
+ProceduresDevice._with_own_results(k::_DeviceKernel, written::Bool) = written && k.lends ? _OwnResults(k) : k
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_OwnResults, arguments...) =
+    _copied_results(ProceduresDevice.called(arena, k.kernel, arguments...))
+@inline _copied_results(x) = x
+@inline _copied_results(x::Union{ProceduresDevice.ArenaArray,ProceduresDevice.ArrayList}) = copy(x)
+@inline _copied_results(x::Union{Tuple,NamedTuple}) = map(_copied_results, x)
+ProceduresDevice.moved(to, k::_OwnResults) = _OwnResults(ProceduresDevice.moved(to, k.kernel))
 ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =
     _device_binding(Procedures.callable(c, externals))
 

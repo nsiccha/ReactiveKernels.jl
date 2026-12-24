@@ -37,13 +37,12 @@ function ProceduresWGSL.wgsl_refusals(spec::KernelSpec, arguments...; have = spe
         foreach((v, x) -> values[id(v)] = x, r.outputs, length(r.outputs) == 1 ? (made,) : Tuple(made))
         steps, reads = _step_with_makers(id, r, values, makers)
         message = _step_refusal(p, steps, reads, values)
+        message === nothing && foreach(v -> makers[id(v)] = steps, r.outputs)
         # What the kernel returns has to leave the shader.
         for v in r.outputs
             message === nothing && id(v) in wanted && (message = ProceduresWGSL.result_refusal(string(v.name), typeof(values[id(v)])))
         end
-        if message === nothing
-            foreach(v -> makers[id(v)] = steps, r.outputs)
-        else
+        if message !== nothing
             push!(refusals, ProceduresWGSL.WGSLRefusal(_step_name(r), _step_source(r), _step_line(r.source), message))
         end
     end

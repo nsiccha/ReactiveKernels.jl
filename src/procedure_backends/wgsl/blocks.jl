@@ -136,8 +136,8 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
         values[i] = T === Union{} ? Known(nothing) : _shaped(t -> _fresh!(item, :p, t), T, "a branch or a loop", wide === nothing ? false : wide[i])
     end
     read(x) = _read_value(x, values, all_arguments)
-    # The block in which the code of a block of Julia's ends.
-    ends = collect(1:n)
+    # The block that a block of Julia's ends in: a check in the middle starts another one.
+    last_part = collect(1:n)
     for b in 1:n
         block, range = item.blocks[b], cfg.blocks[b].stmts
         failing[b] && (block.last = Finish(THREW); continue)
@@ -153,11 +153,13 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
             elseif st isa Core.ReturnNode
                 block.last, ended = Finish(only(_numbers(read(st.val)))), true
             elseif Meta.isexpr(st, :throw_undef_if_not)
-                # A name that may have no value yet: without one, the item fails here.
+                # A variable that only some ways give a value: Julia throws on the others.
+                values[i], defined = Known(nothing), read(st.args[2])
+                defined === true && continue
                 push!(item.blocks, Block(Assign[], Finish(THREW)), Block(Assign[], Finish(0)))
-                ends[b] = length(item.blocks)
-                block.last = Branch(read(st.args[2]), ends[b], ends[b] - 1)
-                block = item.blocks[ends[b]]
+                last_part[b] = length(item.blocks)
+                block.last = Branch(defined, last_part[b], last_part[b] - 1)
+                block = item.blocks[last_part[b]]
             else
                 values[i] = _statement!(item, block, st, type_of_value(i), read)
             end
@@ -177,11 +179,11 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
                 k = findfirst(e -> e == 0 ? from == 1 : block_of(Int(e)) == from, st.edges)
                 targets = _numbers(values[i])
                 sources = k !== nothing && isassigned(st.values, k) ?
-                    _alike!(Any[], item, item.blocks[ends[from]], values[i], read(st.values[k])) : Any[]
+                    _alike!(Any[], item, item.blocks[last_part[from]], values[i], read(st.values[k])) : Any[]
                 union!(item.open, targets[length(sources)+1:end])
                 append!(copies, Pair{Symbol,Any}[t => s for (t, s) in zip(targets, sources)])
             end
-            _enter_by!(item, ends[from], b, copies)
+            _enter_by!(item, last_part[from], b, copies)
         end
     end
     item

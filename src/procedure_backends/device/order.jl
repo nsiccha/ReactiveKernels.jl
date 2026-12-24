@@ -27,9 +27,9 @@
 end
 # `source`'s entries in order, in `out`, which may be `source` itself. The second
 # array is given back.
-@inline function _sorted!(out::ArenaArray{T,1}, source, less) where {T}
+@inline function _sorted!(out::StoredArray{T,1}, source, less) where {T}
     arena, n = out.arena, length(out)
-    top = used(arena, T)
+    top = mark(arena)
     other = allocate(arena, T, (n,))
     status(arena) == 0 || return out
     # So many times the entries change sides; the last time they come to `out`.
@@ -45,11 +45,11 @@ end
         odd = !odd
         width *= 2
     end
-    _use!(arena, T, top)
+    compact(arena, top, ())
     out
 end
 @inline _reads_itself(out, source) = false
-@inline _reads_itself(out::ArenaArray{T,1}, source::ArenaArray{T,1}) where {T} = out.before == source.before
+@inline _reads_itself(out::A, source::A) where {A<:StoredArray} = out === source
 
 struct Less{O<:Base.Order.Ordering}
     order::O
@@ -68,7 +68,7 @@ end
     out = allocate(_arena(a), T, size(a))
     status(out.arena) == 0 ? _sorted!(out, a, Less(Base.Order.ord(lt, by, rev, order))) : out
 end
-@inline Base.sort!(a::ArenaArray{T,1}; lt = isless, by = identity, rev::Union{Bool,Nothing} = nothing,
+@inline Base.sort!(a::StoredArray{T,1}; lt = isless, by = identity, rev::Union{Bool,Nothing} = nothing,
                    order::Base.Order.Ordering = Base.Order.Forward, alg = nothing, scratch = nothing) where {T} =
     _sorted!(a, a, Less(Base.Order.ord(lt, by, rev, order)))
 @inline function Base.sortperm(a::DeviceVector; lt = isless, by = identity, rev::Union{Bool,Nothing} = nothing,

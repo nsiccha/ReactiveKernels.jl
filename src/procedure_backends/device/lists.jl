@@ -151,7 +151,9 @@ struct FlatLists{T,E<:AbstractVector{T},P<:AbstractVector{Int}} <: AbstractVecto
     entries::E
     ends::P
 end
-FlatLists(lists::HeapLists{T}) where {T<:Number} = FlatLists(reduce(vcat, lists; init = T[]), cumsum(Int[length(x) for x in lists]))
+# `reduce(vcat, lists)` with `init` copies what it has for every list.
+_end_to_end(::Type{T}, lists) where {T} = isempty(lists) ? T[] : convert(Vector{T}, reduce(vcat, lists))
+FlatLists(lists::HeapLists{T}) where {T<:Number} = FlatLists(_end_to_end(T, lists), cumsum(Int[length(x) for x in lists]))
 Base.size(l::FlatLists) = size(l.ends)
 Base.getindex(l::FlatLists, k::Int) = view(l.entries, (k == 1 ? 0 : l.ends[k-1])+1:l.ends[k])
 
@@ -169,12 +171,21 @@ struct SlotLists{T,L<:FlatLists{T},P<:AbstractVector{Int}} <: AbstractVector{Abs
 end
 function SlotLists(lists::AbstractVector{<:HeapLists{T}}) where {T<:Number}
     count = Int[length(x) for x in lists]
-    SlotLists(FlatLists(reduce(vcat, lists; init = Vector{T}[])), cumsum(count) .- count, count)
+    SlotLists(FlatLists(_end_to_end(Vector{T}, lists)), cumsum(count) .- count, count)
 end
 Base.size(l::SlotLists) = size(l.count)
 Base.getindex(l::SlotLists, slot::Int) = [l.lists[l.before[slot]+k] for k in 1:l.count[slot]]
 
 # --- a list from a comprehension -------------------------------------------------------
+
+# The type of the numbers where values of type `T`, which may be a union, are the arena's
+# vectors of numbers of one type that the buffers `B` have room for, else `nothing`.
+function _list_entry(@nospecialize(B), @nospecialize(T))
+    T !== Union{} && all(V -> isconcretetype(V) && V <: DeviceVector{<:Number}, Base.uniontypes(T)) || return nothing
+    entry = eltype(first(Base.uniontypes(T)))
+    all(V -> eltype(V) === entry, Base.uniontypes(T)) && any(b -> eltype(b) === entry, B.parameters) ? entry : nothing
+end
+@generated _vectors_of(::Arena{B}, ::Type{T}) where {B,T} = _list_entry(B, T)
 
 # `[f(x) for x in xs]` whose values are vectors. Each vector goes right after the one
 # before, and what else a value took is given back.
@@ -182,15 +193,89 @@ Base.getindex(l::SlotLists, slot::Int) = [l.lists[l.before[slot]+k] for k in 1:l
     ends = allocate(arena, Int, (length(g.iter),))
     start, k = used(arena, T), 0
     status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), ends, 0, 0)
-    for x in g.iter
-        top = mark(arena)
+    # What the iterator takes for the next value is given back with the rest.
+    top = mark(arena)
+    next = iterate(g.iter)
+    while next !== nothing
+        x, state = next
         # One that is not new stays where it is and is copied.
-        value = compact(arena, top, _in_arena(g.f(x)))
+        value = _compact(arena, top, _in_arena(g.f(x)), _move_each!)
         top[_place(T, arena.buffers)] <= value.before || (value = copy(value))
         status(arena) == 0 || break
         _write!(ends, used(arena, T) - start, k += 1)
+        top = mark(arena)
+        next = iterate(g.iter, state)
     end
     ArrayList(ArenaArray{T}(arena, start, (status(arena) == 0 ? used(arena, T) - start : 0,)), ends, 0, status(arena) == 0 ? length(ends) : 0)
 end
+# Whether an iterator, which goes on to the next value with a result of type `R`, keeps
+# arrays of the arena between two values. They would be lost.
+@generated _keeps_arrays(::Type{R}) where {R} = R !== Nothing && any(Base.uniontypes(R)) do V
+    V !== Nothing && (!(V <: Tuple{Any,Any}) || !isconcretetype(V) || _has_arena(fieldtype(V, 2)))
+end
 @inline _in_arena(x::ArenaArray) = x
 @inline _in_arena(x::AbstractVector) = copy(x)
+
+# --- a list from a plate ---------------------------------------------------------------
+
+# The type of the entries where a cell's value of type `T` is a vector that the arena
+# has room for, else `nothing`.
+@generated _cell_entry(::Arena{B}, ::Type{T}) where {B,T} =
+    T <: Vector{<:Number} && isconcretetype(T) && any(b -> eltype(b) === eltype(T), B.parameters) ? eltype(T) : _list_entry(B, T)
+
+# A plate stores its cells one by one into something that it makes before the first. For
+# vectors that is a list whose entries are nowhere yet: `ends` has for each of them the
+# place where it ends, and after these, where it begins. `packed` makes the list of it.
+@inline function cell_list(arena::Arena, ::Type{T}, n::Int) where {T}
+    places = allocate(arena, Int, (2n,))
+    ArrayList(ArenaArray{T}(arena, used(arena, T), (0,)), places, 0, status(arena) == 0 ? n : 0)
+end
+@inline write_in!(l::ArrayList, value, at::CartesianIndex{1}) = write_in!(l, value, at[1])
+@inline function write_in!(l::ArrayList{<:Any,<:ArenaArray{T}}, value, at::Int) where {T}
+    1 <= at <= length(l) || return value
+    # An array from before the plate is copied: the list is new, as in Julia.
+    v = _cell_vector(l, value)
+    status(l.arena) == 0 || return value
+    _write!(l.ends, v.before + length(v), at)
+    _write!(l.ends, v.before, length(l) + at)
+    value
+end
+@inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::ArenaArray{T,1}) where {T} =
+    value.before >= l.entries.before ? value : copy(value)
+@inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::AbstractVector) where {T} =
+    store_all!(allocate(l.arena, T, size(value)), value)
+# The vector that stands at a place of such a list, and the same at its new place, for
+# `after_cell`. Anything else that a plate fills has none.
+@inline _vector_at(cells, at) = nothing
+@inline function _vector_at(l::ArrayList{<:Any,<:ArenaArray{T}}, at) where {T}
+    before = _read(l.ends, length(l) + at[1])
+    ArenaArray{T}(l.arena, before, (_read(l.ends, at[1]) - before,))
+end
+@inline _put_vector!(cells, at, ::Nothing) = nothing
+@inline function _put_vector!(l::ArrayList, at, v::ArenaArray)
+    _write!(l.ends, v.before + length(v), at[1])
+    _write!(l.ends, v.before, length(l) + at[1])
+    nothing
+end
+
+# Where the vectors follow each other they are the list. Something that later cells read
+# can stand between them: then they are copied.
+@inline function packed(l::ArrayList{<:Any,<:ArenaArray{T}}) where {T}
+    arena, n = l.arena, length(l)
+    from, total, together = n == 0 ? 0 : _read(l.ends, n + 1), 0, true
+    for k in 1:n
+        first_entry = _read(l.ends, n + k)
+        together &= first_entry == from + total
+        total += _read(l.ends, k) - first_entry
+    end
+    entries = together ? ArenaArray{T}(arena, from, (total,)) : allocate(arena, T, (total,))
+    together || status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), l.ends, 0, 0)
+    done = 0
+    for k in 1:n
+        before = _read(l.ends, n + k)
+        len = _read(l.ends, k) - before
+        together || _store_each!(ArenaArray{T}(arena, entries.before + done, (len,)), ArenaArray{T}(arena, before, (len,)))
+        _write!(l.ends, done += len, k)
+    end
+    ArrayList(entries, ArenaArray{Int}(arena, l.ends.before, (n,)), 0, n)
+end

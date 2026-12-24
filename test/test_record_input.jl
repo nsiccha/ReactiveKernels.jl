@@ -56,6 +56,26 @@ end
           prepare(ri_model; have = (:q, :scale, :weights, :n), want = :lp)(q, scale, weights, n)
 end
 
+# Inputs that the kernel can also compute, as the values `cpp_data_split` prepares.
+@kernel ri_prepared(q::Float64, x::Vector{Float64}) = begin
+    total = sum(x)
+    low, high = extrema(x)
+    lp = q * total + low + 10 * high
+end
+
+@testset "record_input: a listed port has no source but its field" begin
+    x, q = [1.0, 2.0], 2.0
+    cut = extract(ri_prepared; have = (:q, :x, :total, :low), want = :lp)
+    k = ReactiveKernels.record_input(cut, :data => (:x, :total, :low))
+    # Fields that differ from what the kernel would compute: they are what it reads.
+    @test prepare(k)(q, (; x, total = 7.0, low = 0.5)) == prepare(cut)(q, x, 7.0, 0.5) == 34.5
+    @test !any(r -> r.op === sum, kernel_graph(k).recipes)
+    # What else a recipe with a listed output computes is still there.
+    @test prepare(k; want = :high)(q, (; x, total = 7.0, low = 0.5)) == 2.0
+    # The kernel it came from still computes them.
+    @test prepare(cut; have = (:q, :x), want = :lp)(q, x) == 2.0 * 3 + 1 + 20
+end
+
 @testset "record_input: the input kernel is unchanged" begin
     ports = copy(ri_model.port_order)
     have = copy(ri_model.have_names)

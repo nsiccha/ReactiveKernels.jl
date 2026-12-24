@@ -223,4 +223,38 @@ end
     end
 end
 
+# Vectors of a list beside the parameters, and lists that the density makes.
+@kernel list_density(q::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    cells::Vector{Vector{Float64}} = [q[r] .* sum(copy(q[r])) for r in rows]
+    plates::Vector{Vector{Float64}} = plate(rows) do r
+        q[r] .* sum(copy(q[r]))
+    end
+    # A cell moves down by less than its length: onto itself.
+    whole::Vector{Vector{Float64}} = [q .* sum(q[r]) for r in rows]
+    lp::Float64 = sum(abs2, reduce(vcat, cells))
+    lp_whole::Float64 = sum(sin, reduce(vcat, whole))
+    lp_plate::Float64 = sum(abs2, reduce(vcat, plates))
+end
+@kernel vector_density(q::Vector{Float64}, y::Vector{Float64}) = begin
+    lp::Float64 = -sum(abs2, y .- sum(q)) / 2 - sum(abs2, q)
+end
+@testset "lists of vectors in a density" begin
+    q, rows, ys = [0.3, -0.1, 0.2, 0.4], [[1, 2, 4], [3], [4, 4, 1, 2]], [[0.1, 0.2], [0.5]]
+    difference(f) = [(e = [i == k ? 1e-6 : 0.0 for i in 1:4]; (f(q .+ e) - f(q .- e)) / 2e-6) for k in 1:4]
+    p = Procedure(:row; inputs = [:q => V, :ys => Vector{V}, :k => Int64], outputs = (:value, :g),
+        body = [ReadSlice(:y, :ys, :k; dimension = 1), Call((:value, :g), External(:slope; inputs = (V, V), outputs = (Float64, V)), (:q, :y))])
+    m = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(vector_density; want = :lp))))
+    for k in 1:2
+        @test m(q, ys, k).g ≈ difference(z -> prepare(vector_density)(z, ys[k])) rtol = 1e-6
+    end
+    p = Procedure(:list; inputs = [:q => V, :rows => Vector{Vector{Int64}}], outputs = (:value, :g),
+        body = [Call((:value, :g), External(:slope; inputs = (V, Vector{Vector{Int64}}), outputs = (Float64, V)), (:q, :rows))])
+    for want in (:lp, :lp_whole, :lp_plate), r in (rows, [[2, 1]], [[3], [1]])
+        m = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(list_density; want))))
+        native = prepare(list_density; want)
+        @test m(q, r).value ≈ native(q, r)
+        @test m(q, r).g ≈ difference(z -> native(z, r)) rtol = 1e-6
+    end
+end
+
 end

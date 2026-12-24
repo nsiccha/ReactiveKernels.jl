@@ -158,10 +158,50 @@ end
     end
 end
 
+# A signal that counts its transforms.
+const TRANSFORMS = Ref(0)
+struct CountedSignal <: AbstractVector{Float64}
+    values::Vector{Float64}
+end
+Base.size(s::CountedSignal) = size(s.values)
+Base.getindex(s::CountedSignal, i::Int) = s.values[i]
+AbstractFFTs.rfft(s::CountedSignal) = (TRANSFORMS[] += 1; rfft(s.values)::Vector{ComplexF64})
+
+# A plate of its own that reads data alone shares only the calls of packages.
+@kernel spectrum_plate(rows, eta, theta) = begin
+    spectra = plate(rows) do row
+        rfft(row)
+    end
+    cells = plate(spectra, eta) do s, e
+        sum(abs2, s) * (theta + e)
+    end
+    return cells
+end
+
+@testset "equal cells of a plate share a transform" begin
+    for kind in ReactiveKernels.Emission.FOURIER_KINDS
+        @test ReactiveKernels._shared_call_op(getfield(ReactiveKernels, Symbol(:_native_, kind)))
+    end
+    @test !ReactiveKernels._shared_call_op(ReactiveKernels._native_exp)
+    etas = [0.1 0.2 0.3; 0.4 0.5 0.6; 0.7 0.8 0.9; 1.0 1.1 1.2]
+    thetas = [0.5, 1.5, 2.5]
+    scalar = prepare(spectrum_plate; have = (:rows, :eta, :theta), want = :cells)
+    reader = vectorize(scalar; batched = (:eta, :theta))
+    equal = [CountedSignal(sin.(1:8)) for _ in 1:4]     # equal, not identical
+    different = [CountedSignal(sin.(k .* (1:8))) for k in 1:4]
+    for (rows, transforms) in ((equal, 1), (different, 4))
+        expected = reduce(hcat, [scalar(rows, etas[:, k], thetas[k]) for k in 1:3])
+        reader(rows, etas, thetas)
+        TRANSFORMS[] = 0
+        @test reader(rows, etas, thetas) == expected
+        @test TRANSFORMS[] == transforms
+    end
+end
+
 @testset "other AbstractFFTs signatures retain native dispatch" begin
     x = sin.(1:8)
     for (f, kind) in ext._KINDS
-        native = getfield(ext, Symbol(:_native_, kind))
+        native = getfield(ReactiveKernels, Symbol(:_native_, kind))
         if kind in (:irfft, :brfft)
             z = rfft(x)
             @test native(view(z, :), 8) == f(view(z, :), 8)
