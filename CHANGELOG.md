@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.293
+
+- **Fixed:** `prepare` did not return for a kernel that calls a function which calls
+  itself with a larger argument type every time, such as
+  `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. The type-stability check
+  followed that recursion for ever. It now checks the first few calls, whose findings name
+  the same source as any later one. A recursion that takes a tuple apart is still checked to
+  its end.
+
 ## 0.2.292
 
 - **Fixed, wrong results:** a local function of a `jax_source` module reads the variables
