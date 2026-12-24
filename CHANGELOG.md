@@ -22,58 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.298
-
-- A `for` or `while` that you write in a kernel gives its storage back after each pass, in
-  every device form: `prepare_nonallocating`, `prepare_device` and WebGPU. An item needs
-  the storage of about one pass, not of all of them. A loop over time steps with three
-  numbers in its state took 3,003 numbers for 1,000 steps and now takes 9, and a shader made
-  from an example with 10 steps is right for 1,000. What is read later stays, also through
-  another name, a tuple or a view. A loop keeps everything, as before, where its code does
-  not show what is read later: with a list or a `Ref` of arrays, with a name that only some
-  passes give a value, or with a `try` or a function that has a name, as `f = v -> v / i`,
-  in the same statement. So does a density whose gradient is taken, and a loop inside of a
-  `@traceable` function, until that returns.
-- `sum`, `prod`, `maximum`, `minimum`, `extrema` and `mapreduce` of a view, a reshaped array
-  or `x'` compile for a graphics card, also when only a run tells how long the view is. The
-  largest entry of an empty view ends its item and no other one. A reduction can also go
-  along two axes at once, `sum(x; dims = (1, 2))`. On a processor the sum of a view
-  takes less time than before, for a large view with gaps about a fifth of it.
-- `launch!` on a processor, without a backend, was several times slower than
-  `prepare_nonallocating` for each item. Now it takes about the same time, and 1.4 times
-  that for a loop in a kernel which has 100 numbers to move and little else to do in each
-  pass. A method that keeps values from launch to launch (`keep`) runs as before.
-- A `@traceable` function that a kernel calls by its name makes its arrays in the item's
-  storage, in the device form and in a WebGPU shader: with `zeros`, a comprehension or
-  broadcasting, also in a `plate`, in `f.(x)` and in a `@traceable` function that it
-  calls. What a call takes goes back when it returns, except for an array that it
-  returns. Before, `prepare_nonallocating` allocated on every call and `wgsl_source`
-  refused the kernel. For a function without `@traceable`, the refusal now says what to
-  do. Where a method of a `@traceable` function has no such form and takes only a
-  `Vector`, Julia runs the kernel with its own arrays, which it allocates.
-- A `plate` with a vector per cell can be kept and summed in the same kernel without
-  allocation, and in a WebGPU shader.
-- `prepare_nonallocating(procedure)` takes a kernel that calls a function which is only for
-  Julia's own arrays, as `f(v::Vector{Float64})` or `f(keep::BitVector)`. Julia runs such a
-  kernel with its own arrays, which it allocates; the method says so when it is shown.
-  A function in `externals` that is only for a `Vector`, such as a gradient prepared
-  elsewhere, gets copies as with `OnArrays`, and nothing else is allocated. Before, both
-  stopped with a `MethodError`.
-- A WebGPU shader takes a reduction inside of another one, as `sum(v -> sum(x .* v), x)`
-  or `maximum(v -> sum(x .* v), x)`, also with `do` and three deep. Before, `wgsl_source`
-  refused it with "a value of the type `Any`".
-- `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
-  have Julia's result in the device form and in a shader. Before, the item failed.
-- On a graphics card, an error that one item throws ends only that item. `launch!`
-  gives it the number -9 in `numbers` (`ProceduresDevice.THREW`), and the other items
-  have their results. Before, the launch ended with a `KernelException` that did not
-  say which item it was. -9 can also stand for storage that ran out before the error.
-  In a WebGPU shader an error has the same number now, in place of -5.
-- Fixed: a method and `wgsl_source` stopped with a name that is `not defined` where all
-  cells of a `plate` share the condition of a branch and one of its ways makes an array,
-  as `a > 2 ? sum([v, 2v]) : v * a` for `v` in the cells.
-
-## 0.2.297
+## 0.2.307
 
 - A WebGPU shader can read what another one computed, without a way through JavaScript.
   `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
@@ -197,6 +146,264 @@ are recorded in the git history only.
   with a button that times one kernel in the reader's browser: as a shader, and
   as WebAssembly on one core and on all of them. The documentation build
   compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
+- A `for` or `while` that you write in a kernel gives its storage back after each pass, in
+  every device form: `prepare_nonallocating`, `prepare_device` and WebGPU. An item needs
+  the storage of about one pass, not of all of them. A loop over time steps with three
+  numbers in its state took 3,003 numbers for 1,000 steps and now takes 9, and a shader made
+  from an example with 10 steps is right for 1,000. What is read later stays, also through
+  another name, a tuple or a view. A loop keeps everything, as before, where its code does
+  not show what is read later: with a list or a `Ref` of arrays, with a name that only some
+  passes give a value, or with a `try` or a function that has a name, as `f = v -> v / i`,
+  in the same statement. So does a density whose gradient is taken, and a loop inside of a
+  `@traceable` function, until that returns.
+- `sum`, `prod`, `maximum`, `minimum`, `extrema` and `mapreduce` of a view, a reshaped array
+  or `x'` compile for a graphics card, also when only a run tells how long the view is. The
+  largest entry of an empty view ends its item and no other one. A reduction can also go
+  along two axes at once, `sum(x; dims = (1, 2))`. On a processor the sum of a view
+  takes less time than before, for a large view with gaps about a fifth of it.
+- `launch!` on a processor, without a backend, was several times slower than
+  `prepare_nonallocating` for each item. Now it takes about the same time, and 1.4 times
+  that for a loop in a kernel which has 100 numbers to move and little else to do in each
+  pass. A method that keeps values from launch to launch (`keep`) runs as before.
+- A `@traceable` function that a kernel calls by its name makes its arrays in the item's
+  storage, in the device form and in a WebGPU shader: with `zeros`, a comprehension or
+  broadcasting, also in a `plate`, in `f.(x)` and in a `@traceable` function that it
+  calls. What a call takes goes back when it returns, except for an array that it
+  returns. Before, `prepare_nonallocating` allocated on every call and `wgsl_source`
+  refused the kernel. For a function without `@traceable`, the refusal now says what to
+  do. Where a method of a `@traceable` function has no such form and takes only a
+  `Vector`, Julia runs the kernel with its own arrays, which it allocates.
+- A `plate` with a vector per cell can be kept and summed in the same kernel without
+  allocation, and in a WebGPU shader.
+- `prepare_nonallocating(procedure)` takes a kernel that calls a function which is only for
+  Julia's own arrays, as `f(v::Vector{Float64})` or `f(keep::BitVector)`. Julia runs such a
+  kernel with its own arrays, which it allocates; the method says so when it is shown.
+  A function in `externals` that is only for a `Vector`, such as a gradient prepared
+  elsewhere, gets copies as with `OnArrays`, and nothing else is allocated. Before, both
+  stopped with a `MethodError`.
+- A WebGPU shader takes a reduction inside of another one, as `sum(v -> sum(x .* v), x)`
+  or `maximum(v -> sum(x .* v), x)`, also with `do` and three deep. Before, `wgsl_source`
+  refused it with "a value of the type `Any`".
+- `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
+  have Julia's result in the device form and in a shader. Before, the item failed.
+- On a graphics card, an error that one item throws ends only that item. `launch!`
+  gives it the number -9 in `numbers` (`ProceduresDevice.THREW`), and the other items
+  have their results. Before, the launch ended with a `KernelException` that did not
+  say which item it was. -9 can also stand for storage that ran out before the error.
+  In a WebGPU shader an error has the same number now, in place of -5.
+- Fixed: a method and `wgsl_source` stopped with a name that is `not defined` where all
+  cells of a `plate` share the condition of a branch and one of its ways makes an array,
+  as `a > 2 ? sum([v, 2v]) : v * a` for `v` in the cells.
+
+## 0.2.306
+
+- `flatppl_source` translates more calls in an arm of a condition: `logaddexp`,
+  `logsumexp` of a vector and `promote` of scalars. With DistributionKernels
+  0.1.46 this includes the check of a parameter that depends on the trial point.
+  A plate can then select a checked law per row, or hold zero-inflated counts.
+  The arm that is not selected adds no value and no NaN derivative.
+- New: `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`, privately
+  `ReactiveKernels._flatppl_valid_in_arm`. A package declares with it that an
+  arm can use its `translate_call` translation of `f`. That translation receives
+  1 for every number where the arm is not selected. Without the declaration an
+  arm still refuses it.
+- `flatppl_source` translates the negative of an integer, as in `x[n + -k]`.
+
+## 0.2.305
+
+- **Breaking:** `@kernel` refuses a statement that writes into an array it did
+  not make: another statement's, an input of the kernel, or one that comes from
+  outside a scan step or a plate cell. A scan step that writes into its carry is
+  one of them. A write into another statement's array could give a wrong number
+  without a message, and a write into an input changed the caller's array in
+  native Julia, while `cpp_source` refused it. In a step with `buf = copy(w)` and
+  `s = begin buf[1] += item; sum(buf) end`, `buf` was made once for all steps, so
+  the second step found the first one's change: `[4.0, 11.0]` where the loop
+  gives `[4.0, 10.0]`. Plates did this too, and so do modules that `js_source`
+  wrote; for scans, those of 0.2.300 and later. The message names the statement
+  and the array.
+
+  **What to change:** make the array and write into it in one statement, for
+  example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
+  [Core constraints](CONTRIBUTING.md) now states the rule and which package
+  generates code that writes.
+
+  A write is `a[i] = v`, `a.x = v`, `a .= v` or a call `f!(a, …)`, on any path
+  through the statement. A call `f!(x, a)` of your own that only reads `x` is
+  refused too where `x` is not declared as a number: put it into a function whose
+  name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
+  are not found, such as those of a function without `!` in its name.
+
+## 0.2.304
+
+- **Breaking:** the JavaScript back end is now a package of its own,
+  `ReactiveKernelsJS` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsJS` before `js_source`, `js_run` or `js_driver`. Without
+  it, they stop with an error that says so.
+- **Breaking:** the private names of the JavaScript back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsJS`, such as
+  `translate_call` for `_js_function_call` and `default_node` for
+  `_js_default_node`.
+- A change to the JavaScript back end no longer makes ReactiveKernels compile
+  again in a checkout.
+- `ReactiveKernels.jax_driver` prints the loop that drives a cut method in
+  Python, as `js_driver` does in JavaScript.
+  `ReactiveKernels.ProceduresJAX.jax_driver` is the same function.
+- `ReactiveKernels.data_split(spec; data, have, want, types, keep)` splits a
+  kernel around its data inputs, as `cpp_data_split` does, without asking a back
+  end: it reads the Julia code of each statement. It returns a
+  `ReactiveKernels.DataSplit`, and `CppDataSplit` is now another name for that type.
+- `ReactiveKernels.Emission` declares what a back end answers when it judges such
+  a split by rules of its own: `SplitJudge` and five functions, `split_input!`,
+  `split_read!`, `split_prepares`, `split_bind!` and `split_type`.
+- **Added:** `ReactiveKernelsFlatPPL.input_parts` and
+  `ReactiveKernelsFlatPPL.is_field_name`, for a package that writes the data of
+  a `flatppl_source` program. The first returns the parts of an input that the
+  program holds as a record, or `nothing`. The second tells whether FlatPPL can
+  spell the name of a part. No generated program changes.
+
+## 0.2.303
+
+- **Faster:** `cpp_source` writes these as plain C++ would be written.
+  - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
+    vector (`LowerTriangular(A) * x`) call Eigen, as `A * x` did.
+  - `x .^ 3` and `x .^ -2` multiply instead of calling `pow`.
+  - `sum(x)` of 16 or more floats keeps eight running totals.
+  - Comprehensions over one range or vector, slices `x[a:b]`, and `y .= f.(y, x)`
+    skip a fill, a copy or a bounds check that nothing needs.
+  - What a scan's steps share, such as `x[index]` of two inputs, is computed once
+    ahead of the scan.
+  - Dotted calls check the lengths of their operands once, ahead of the loop, and
+    no longer at every entry.
+- **Changed, by rounding:** `sum` and the products above can differ from 0.2.296 in
+  the last digits, as they can from Julia. `x .^ 3` and `x .^ -2` now equal Julia's.
+- **Changed, for builds:** a source with one of these products includes
+  `<Eigen/Core>`, as one with `A * x` does. Without Eigen, define
+  `RK_CPP_MATVEC_LOOP` for plain loops or `RK_CPP_MATVEC_BLAS` for a BLAS library.
+- **Fixed, wrong results:** the C++ gradient of your own `derivative_rule` could be
+  wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
+  count the value does not need, or an array of which the value needs only the size.
+  The compiler passed an arbitrary value for it.
+
+## 0.2.302
+
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this.
+  - `Diagonal(w) * r` gave `NaN` where a weight of zero met an infinite entry of another row.
+    Julia multiplies each entry by its own weight, and so does the module now.
+  - `prepare_data` cut numbers off where Julia throws: `Int(0.5)`, `Int32(2e10)`, `Bool(2.0)`,
+    and a store of 0.5 into an array of integers.
+- Modules of `jax_source` are faster. Export a module again to get this.
+  - Loops: `for t in 2:n` with independent steps, a step that reads or updates its own entry
+    (`y[t] += v`), a step that writes with dots (`A[:, j] .= v`), and an array filled through
+    a view run their steps side by side.
+  - Generators: `sum(x[i] * y[i] for i in eachindex(x))` no longer looks up each entry.
+  - Indices: a mask that is data is searched once, by `prepare_data`. `r = 2:n; x[r]` is a
+    slice. Indices from `eachindex`, `axes` and `1:n` in a scan or plate are checked while JAX
+    traces. `counts[f(x)] += v` computes `f(x)` once.
+  - Rows: windows and groups given by a vector of offsets are as wide as the widest one, and
+    a column of a matrix per cell is as long as its rows. Ragged cells that call `loggamma`,
+    `sin`, `erf` and similar functions run side by side.
+  - Scans: work that every step repeats runs once, before the scan.
+  - Matrices: `Diagonal` scales rows or columns, and longer products are multiplied in the
+    order that Julia chooses.
+  - `prepare_data` translates `A .= x`, `A[:, j] .= x` and writes through views, so statements
+    with them leave the JAX functions.
+- The last digits can differ from older modules: products of three or more matrices follow
+  Julia's order, and `prepare_data` computes `x^3` as `x * x * x`, as Julia does.
+
+## 0.2.301
+
+- `jax_source` and `cpp_source` of a loop whose body assigns the loop's own
+  variable. In Julia each pass binds the variable anew, and
+  `for i in a, j in b` binds both `i` and `j` anew in every pass. JAX kept an
+  assigned `i` for the next `j`, so its numbers were wrong without an error;
+  C++ did not compile, or was wrong too for a pattern such as
+  `for (i, v) in enumerate(x), j in b`. Both now give the numbers of `prepare`,
+  also with `break` and with inner ranges that read `i`.
+- `jax_source` of a loop whose body declares a name `local` that another
+  variable outside the loop has too: the outer one keeps its value. It took the
+  value of the last pass, also in loops over data that is known before the
+  kernel runs.
+- A loop that does neither is printed as before.
+
+## 0.2.300
+
+- **Faster:** `js_source` modules no longer repeat work whose size grows with the
+  data, and no longer build arrays only to read them once. Export a module again
+  to get this. No call changes.
+  - Work in a scan step that reads only shared values, such as `mu[rows]`, runs
+    once before the loop. It ran at every step.
+  - `reshape(x, m, n) * v` and `X' * v` read `x` and `X` where they are. A matrix
+    is built only where something else reads one.
+  - A `for` loop over a range, and `sum(f(i) for i in 1:n)`, create no array per
+    pass.
+  - Work on shared values inside a branch of a plate or scan, such as
+    `x > 0 ? shape * log(rate) - rate * x : -Inf`, runs when a row first takes
+    the branch, not for every row. A branch that no row takes still runs nothing
+    and raises nothing.
+  - Matrix products, `sum`, `maximum`, `minimum` and `dot` of matrices, and the
+    checks of array inputs take fewer steps.
+- **Faster:** `flatppl_source` text for two forms. Emit the text again to get this.
+  - A scan whose step sums over its own history, such as
+    `sum(phi[k] * earlier[p+t-k] for k in 1:p; init = 0.0)`, keeps only the
+    values the sum reads. It carried the whole path through every step, so the
+    work grew with the square of the number of steps.
+  - Work on shared values inside a branch of a plate is written once, under one
+    condition for all rows (`lany`). It was written once per row.
+
+## 0.2.299
+
+- The host reads the runtime checks of a `jax_source` module less often on a
+  GPU. Each check was a conditional of its own, whose outcome the host read at
+  every step of a loop. The checks in one straight run of a function's code are
+  now one conditional. 64 gradient steps of a small density with seven checks
+  (512 chains, RTX 5060 Ti) take 11.4 ms instead of 14.3 ms, and 9.5 ms without
+  any checks. Results do not change. Checks of different functions are still
+  read separately, so a program of many small functions gains little: a sampler's
+  warm-up round went from 24 conditionals to 18, and its time did not change.
+  If several of these checks fail, the error is now always that of the first
+  one, as in Julia. Before, JAX reported them in no fixed order. The code
+  between a failed check and the end of its run still computes. A check is
+  reported before a call that can fail itself and before a loop whose number of
+  steps depends on values. Without `jax.jit`, reading an element of an array
+  without entries now raises JAX's `IndexError`, as it does under `jax.jit`, and
+  no longer a `BoundsError`. A helper's `n < 50 || throw(...)` was a branch around
+  its check, and is now only the check, gathered like the others. This holds for
+  the default `runtime_checks = :raise`; the text of the other modes is the same
+  as before. Export a module again to get this.
+
+## 0.2.298
+
+- **Fixed:** `jax_source(spec; data)` failed with a `MethodError` in
+  `_host_function_call` where the data preparation calls a `@traceable` function with
+  a variable number of arguments, `total(args::Vararg{Any,N}) where {N} = ...`. It
+  failed since commit `2393c13a3` of 0.2.288.
+
+## 0.2.297
+
+- **Fixed:** a `js_source` module could return a wrong number, without an error,
+  for a tuple, a predicate such as `<(d)` or a view that is stored in a variable.
+  It read the values the tuple was built from again at each use, so a later
+  assignment or store changed the tuple. This swap gave `[2.0, 2.0]` for
+  `[1.0, 2.0]`:
+
+  ```julia
+  t = (x[1], x[2])
+  x[1] = t[2]
+  x[2] = t[1]
+  ```
+- **Fixed:** a `js_source` module raises the error of an operand that JavaScript
+  would skip or that nothing reads. Before, it returned a value:
+  - `ifelse(x > 0, log(x), 0.0)` gave `0.0` for `x = -1`. Julia computes both
+    values and raises a `DomainError`. The same held for `&`, `|`,
+    `something(a, b)` and the dotted forms. Write `x > 0 ? log(x) : 0.0` to
+    compute one value only.
+  - `x .+ sqrt(s)` gave an empty vector for an empty `x` and `s = -1`.
+  - A helper that computes `log(x)` without using it, and `zero(log(x))`,
+    ignored the error.
+- Export a module again to get both fixes.
+- A broadcast in a `js_source` module computes the numbers it reads once.
+  `w ./ sum(w)` computed the sum again for every entry.
 
 ## 0.2.296
 

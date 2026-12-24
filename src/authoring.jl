@@ -3383,8 +3383,13 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
     _kernel_plate_arm_value(arm, mod) || return nothing
     # A plate can hoist this arm as a graph of independent recipes. Apply
     # the cell rules before graph construction loses assignment order.
-    if !bind_arguments && Meta.isexpr(arm, :block)
-        _kernel_check_cell_statements(arm, names, "a plate cell branch")
+    if Meta.isexpr(arm, :block)
+        # The arm is one statement as written, so it may write into its arrays:
+        # it stays whole, for its parts would run in no fixed order.
+        locals = Set{Symbol}(first(d) for d in _kernel_enclosing_declarations(arm.args, ()))
+        any(s -> !isempty(_written_values(s, mod, union(names, locals))) || _writes_somewhere(s, mod), arm.args) &&
+            return nothing
+        bind_arguments || _kernel_check_cell_statements(arm, names, "a plate cell branch", mod)
     end
     ports = _kernel_free_ports(arm, names)
     statements = arm isa Expr && arm.head === :block ? deepcopy(arm.args) : Any[deepcopy(arm)]
@@ -6326,7 +6331,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
     if authored_order
-        _kernel_check_cell_bodies(block, mod, Set{Symbol}(first(f) for f in signature_inputs))
+        given = Set{Symbol}(first(f) for f in signature_inputs)
+        _kernel_check_cell_bodies(block, mod, given)
+        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block], mod, authored_declarations)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —

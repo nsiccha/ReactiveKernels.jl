@@ -14,12 +14,15 @@ end
     z = s .* view(x, a:b)
 end
 
+# A kernel refuses a statement that writes into an input; a function whose name
+# does not say that it writes is found by the translation.
+@traceable function written_in_window_write(x)
+    w = view(x, 1:2)
+    w[1] = 0.0
+    sum(w)
+end
 @kernel window_write(x::Vector{Float64}) = begin
-    y = begin
-        w = view(x, 1:2)
-        w[1] = 0.0
-        sum(w)
-    end
+    y = written_in_window_write(x)
 end
 
 @kernel changed_range(values::Vector{Float64}) = begin
@@ -150,12 +153,13 @@ end
     end
 end
 
+@traceable function written_in_gather_view_write(x, idx)
+    w = view(x, idx)
+    w[1] = 0.0
+    sum(w)
+end
 @kernel gather_view_write(x::Vector{Float64}, idx::Vector{Int64}) = begin
-    y = begin
-        w = view(x, idx)
-        w[1] = 0.0
-        sum(w)
-    end
+    y = written_in_gather_view_write(x, idx)
 end
 
 # `all` and `any` of a Boolean vector, as RKPPL's Dirichlet prior checks its
@@ -338,12 +342,13 @@ end
     end
 end
 
+@traceable function written_in_whole_write(x)
+    w = view(x, :)
+    w[1] = 0.0
+    sum(w)
+end
 @kernel whole_write(x::Vector{Float64}) = begin
-    y = begin
-        w = view(x, :)
-        w[1] = 0.0
-        sum(w)
-    end
+    y = written_in_whole_write(x)
 end
 
 @testset "C++ view of a whole vector" begin

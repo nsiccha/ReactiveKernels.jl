@@ -5,6 +5,7 @@
 # Run with an environment containing ReactiveKernels:
 #   julia --project=<env> benchmark/js_custom_matrix.jl
 using ReactiveKernels, Test
+import ReactiveKernelsJS
 
 struct ShiftedColumn <: AbstractMatrix{Float64}
     values::Vector{Float64}

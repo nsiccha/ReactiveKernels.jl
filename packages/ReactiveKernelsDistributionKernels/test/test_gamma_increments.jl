@@ -1,5 +1,6 @@
 module GammaIncrementTests
 using Test, ReactiveKernels, ReactiveKernelsDistributionKernels
+import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, negative_binomial
 import Enzyme, SpecialFunctions
 import DifferentiationInterface as DI
@@ -320,7 +321,7 @@ end
     law = negative_binomial.logpdf
     have = (:r, :p, :observed)
     source = ReactiveKernels.js_source(law; have, want=:logpdf)
-    if ReactiveKernels._js_default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
         run(src, cases) = ReactiveKernels.js_run(src, :kernel, cases)
         for (spec, sign) in ((increment, 1), (reverse_increment, -1))
             js = ReactiveKernels.js_source(spec; types=(Float64, Float64))

@@ -7,9 +7,11 @@ mutable struct HistoryWindow
     shared::IdDict{Term,Term}
     weights::Union{Nothing,Term}
     direct::Bool
-    # Whether a read needs the whole path, and the axes of its sums.
+    # Whether a read needs the whole path, the axes of its sums with their
+    # sizes, and those of them that a lag runs over.
     whole::Bool
-    axes::Vector{Pair{String,String}}
+    axes::Vector{Pair{String,Term}}
+    lags::Set{String}
 end
 
 # Prove i = t + offset, with a bounded offset. An interval for i alone
@@ -84,6 +86,34 @@ function aligned_sum!(ctx, f::RK._KernelReduction{II,XI}, args) where {II,XI}
     Term("sum(ifelse.($ids .< $write, $w, 0.0) .* state.mem[$ids])", Float64)
 end
 
+# The lag of H+t-k is k. Over the axis k of a sum it needs one slot for each
+# entry of the axis. The lag of P+t-k, for an axis of P entries, is at most H.
+# Sizes are the same where their text is, for the text serves every size.
+function axis_lag!(ctx, h, i)
+    added, taken = Term[], Term[]
+    function split!(x, plus, minus)
+        op = get(ctx.values, mapped(x, false), nothing)
+        op isa Deferred && length(op.args) == 2 && (op.f === (+) || op.f === (-)) || return push!(plus, x)
+        split!(op.args[1], plus, minus)
+        op.f === (+) ? split!(op.args[2], plus, minus) : split!(op.args[2], minus, plus)
+    end
+    split!(i, added, taken)
+    clock = findfirst(==(h.clock), added)
+    clock !== nothing && length(added) == 2 && length(taken) == 1 || return false
+    size = get(h.shared, added[3-clock], nothing)
+    k = findfirst(a -> "data." * first(a) == only(taken).code, h.axes)
+    (size === nothing || k === nothing) && return false
+    name, entries = h.axes[k]
+    if size == call!(ctx, length, (h.prefix,))
+        push!(h.lags, name)
+    elseif size == entries
+        h.direct = true
+    else
+        return false
+    end
+    true
+end
+
 # A read at any position of the path so far. Its index is proven for every
 # step, and for every term of a sum, from the integers of this binding.
 function guarded_read(ctx, h::HistoryWindow, i, active)
@@ -92,7 +122,7 @@ function guarded_read(ctx, h::HistoryWindow, i, active)
     all(broadcast((c, j, t) -> c === false || j !== missing && 1 <= j < h.prefix.n + t,
                   selected, known(ctx, i), known(ctx, h.clock))) || unsupported(
         "history= index must read the prefix or a strictly earlier output, and $i is not proven to")
-    h.whole = true
+    axis_lag!(ctx, h, i) || (h.whole = true)
     dot = i.n === nothing ? "" : "."
     lag = Term("((lengthof(data.seed) + t) $dot- $i)", Int, i.n, nothing, i.mapped)
     at = guarded_index(lag, active)
@@ -176,8 +206,7 @@ function masked_sum!(ctx, bindings, body, env, mod, captures, active)
     k === nothing && unsupported("history= sum needs a positive size shared by all steps")
     n = first(limits[k].bounds)
     name = "axis_" * replace(limits[k].code, "data." => "")
-    any(p -> p.first == name, h.axes) ||
-        push!(h.axes, name => "indicesof(zeros($(h.shared[limits[k]])))")
+    any(a -> first(a) == name, h.axes) || push!(h.axes, name => h.shared[limits[k]])
     id = Term("data.$name", Int, n, (1, n), true)
     # Steps are the first dimension of the known values, terms the second.
     know!(ctx, id, reshape(1:n, 1, n))
@@ -210,7 +239,7 @@ function history_scan!(ctx, op, step, args)
     n = axis(args[iterated])
     n > 0 || unsupported("empty history= step axis")
     clock = Term("t", Int, nothing, (1,n))
-    h = HistoryWindow(prefix, clock, IdDict{Term,Term}(), nothing, false, false, Pair{String,String}[])
+    h = HistoryWindow(prefix, clock, IdDict{Term,Term}(), nothing, false, false, Pair{String,Term}[], Set{String}())
     inner = merge(local_context(ctx), (; history=h, trajectories=empty(ctx.trajectories)))
     know!(inner, clock, 1:n)
     params = Any[Term("state.carry", seed.element)]
@@ -251,18 +280,17 @@ function history_scan!(ctx, op, step, args)
     mem = "$prefix[(lengthof($prefix) + 1) .- indicesof($prefix)]"
     append!(columns, "$f = $x" for (f, x) in
             read_fields(passed, "data", ["$state $value"; ctx.definitions[before+1:end]]))
-    append!(columns, ("$name = $code" for (name, code) in h.axes))
-    if h.whole
-        # No size of a shorter window follows from the shapes alone.
-        w = h.weights === nothing ? "" : ", zeros(lengthof($(h.weights)))"
-        mem = "cat($mem, zeros(lengthof($(args[first(iterated)])))$w)"
-    elseif h.weights !== nothing
-        # The window is fixed for this binding, even when the number of
-        # available lags grows. Retain the full prefix for direct reads.
-        w = h.weights
-        mem = "cat($mem, zeros(lengthof($w)))"
-        h.direct || (mem = "$mem[indicesof($w)]")
-    end
+    append!(columns, ("$name = indicesof(zeros($n))" for (name, n) in h.axes))
+    # What a window must hold beside the prefix, and its positions. A window is
+    # fixed for this binding, even when the number of available lags grows.
+    windows = ["zeros($n)" => "indicesof(zeros($n))" for (name, n) in h.axes if name in h.lags && !h.whole]
+    w = h.weights
+    w === nothing || push!(windows, "zeros(lengthof($w))" => "indicesof($w)")
+    # No size of a shorter window follows from the shapes alone.
+    h.whole && pushfirst!(windows, "zeros(lengthof($(args[first(iterated)])))" => "")
+    isempty(windows) || (mem = "cat($(join([mem; first.(windows)], ", ")))")
+    # Retain the full prefix for direct reads.
+    length(windows) == 1 && !h.whole && !h.direct && (mem = "$mem[$(last(only(windows)))]")
     name = "$(ctx.name)_step$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$(name)_push(mem, c, y) = " *
           "record(mem = cat([y], mem)[indicesof(mem)], carry = c, value = y)")

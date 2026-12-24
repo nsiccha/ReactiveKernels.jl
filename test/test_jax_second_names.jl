@@ -226,19 +226,25 @@ end
         a .+ s
     end
 end
+# A kernel refuses such a statement itself; a function whose name does not say
+# that it writes is found here.
+@traceable second_raised(x) = begin
+    x .+= 1
+    sum(x)
+end
 @kernel jax_second_input(x::Vector{Float64}) = begin
-    z = begin
-        x .+= 1
-        sum(x)
-    end
+    z = second_raised(x)
     y = x .+ z
 end
-# The same store is translated where only its own statement reads the array.
-@kernel jax_second_own_input(x::Vector{Float64}) = begin
-    y = begin
-        x .+= 1
-        sum(x)
+# The statement's own store, into an array it is given back.
+@traceable second_itself(x) = x
+@kernel jax_second_given_back(x::Vector{Float64}) = begin
+    z = begin
+        u = second_itself(x)
+        u .+= 1
+        sum(u)
     end
+    y = x .+ z
 end
 
 @testset "jax_source: a store that cannot reach another name is refused" begin
@@ -252,8 +258,8 @@ end
         @test occursin("shares, and `a` is read afterwards", refused(spec))
     end
     @test occursin("takes a local name or a new array", refused(jax_second_views))
-    @test occursin("writes into `x`, which the kernel reads afterwards", refused(jax_second_input))
-    @test refused(jax_second_own_input) == ""
+    @test occursin("`second_raised` writes its argument `x` in place", refused(jax_second_input))
+    @test occursin("writes into `x`, which the kernel reads afterwards", refused(jax_second_given_back))
 end
 
 # A helper that names the fields as they are named, one that writes its first
@@ -458,8 +464,7 @@ end
 end
 @kernel jax_second_branch_input(x::Vector{Float64}) = begin
     z = if x[1] > 0
-        x .+= 1
-        sum(x)
+        second_raised(x)
     else
         0.0
     end
@@ -484,7 +489,7 @@ end
     end
     @test occursin("writes into an array that `rows` shares", refused(jax_second_twice))
     @test occursin("passes `a` to a local function that writes into it", refused(jax_second_local))
-    @test occursin("writes into `x`, which the kernel reads afterwards", refused(jax_second_branch_input))
+    @test occursin("`second_raised` writes `x` in place, a value this computation receives", refused(jax_second_branch_input))
     # The shapes are known when the module is traced.
     if rk_jax_available()
         m, source = [4.0 1.0; 2.0 1.0; 5.0 3.0], jax_source(jax_second_turned_row; want = :y)
@@ -807,44 +812,6 @@ end
     end
 end
 
-@kernel jax_second_rebound_input(x::Vector{Float64}) = begin
-    z = begin
-        x .+= 1
-        x = x ./ 2
-        sum(x)
-    end
-    y = x .+ z
-end
-@kernel jax_second_perhaps_input(x::Vector{Float64}) = begin
-    z = begin
-        w = zeros(3)
-        u = sum(x) > 0 ? x : w
-        u .+= 1.0
-        sum(u)
-    end
-    y = x .+ z
-end
-@kernel jax_second_perhaps_rebound(x::Vector{Float64}) = begin
-    z = begin
-        if x[1] > 0
-            x = copy(x)
-        end
-        x .+= 1.0
-        sum(x)
-    end
-    y = x .+ z
-end
-@kernel jax_second_own_let(x::Vector{Float64}) = begin
-    z = begin
-        s = let x = copy(x)
-            x .-= 1.0
-            sum(x)
-        end
-        x .+= s
-        s
-    end
-    y = x .+ z
-end
 # Each arm and each pass writes an array it made.
 @kernel jax_second_own_arrays(x::Vector{Float64}) = begin
     z = begin
@@ -862,11 +829,8 @@ end
     end
     y = x .+ z
 end
-@testset "jax_source: an input that a statement writes before it names another array" begin
+@testset "jax_source: an input whose name a statement gives to an array of its own" begin
     second_compared(jax_second_own_arrays, [1.0, 3.0, 4.0])
-    for spec in (jax_second_rebound_input, jax_second_perhaps_input, jax_second_perhaps_rebound, jax_second_own_let)
-        @test_throws "writes into `x`, which the kernel reads afterwards" jax_source(spec; want = :y)
-    end
 end
 
 # A helper that calls itself, through its method for the entries of the rows, and

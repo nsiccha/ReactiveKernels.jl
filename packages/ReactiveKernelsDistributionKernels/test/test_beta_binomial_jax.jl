@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsDistributionKernels, Test
+import ReactiveKernelsJS
 using ReactiveKernels: js_source, js_run
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: beta_binomial, negative_binomial
 import SpecialFunctions
@@ -16,7 +17,7 @@ end
 @testset "beta-binomial JavaScript values" begin
     source = js_source(_beta_binomial_jax_cells;
         have = (:shapes, :ns, :ys), want = :total)
-    if ReactiveKernels._js_default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
         # The last case has a precision of 1e20, where each rising factorial
         # takes the differenced Stirling expansion.
         cases = [([2.0, 5.0], Int[], Int[]),
@@ -133,7 +134,7 @@ end
     have = (:theta, :ys)
     source = js_source(_negative_binomial_js_cells; have, want = :total)
     @test occursin("def ", string(jax_source(_negative_binomial_js_cells; have, want = :total)))
-    if ReactiveKernels._js_default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
         # The shape term is a rising factorial: products, the two log-gammas
         # past 64 counts at a small shape, and the differenced Stirling
         # expansion at r = 1e12.

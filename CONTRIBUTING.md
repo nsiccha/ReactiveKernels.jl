@@ -14,6 +14,14 @@ General numerical and compiler machinery belongs in ReactiveKernels. General pro
 
 Historical placement and a shared repository do not change ownership. Temporary compatibility requires a concrete migration task and a consumer-adoption condition.
 
+## Pure kernels and generated writes
+
+A kernel is a formula. A statement may write only into arrays it makes itself, and a call must not change its inputs. `@kernel` refuses a statement in which it finds another write. It reads the statement without running it, so it misses some, such as a write in a function whose name does not end in `!`; a `Recipe` built by hand is not checked at all. There the author is responsible. It also refuses a few correct statements, such as a call `f!(x, a)` that only reads `x`; the message says how to write them.
+
+Code that ReactiveKernels generates may write into memory, and should where that avoids allocation, as `prepare_nonallocating` does. It writes only into memory that the prepared kernel or the reactive state owns, or that the caller hands over for the result.
+
+Iterative and mutating algorithms belong in ReactiveKernelMethods. It owns the state it updates, and takes the formulas in between from ReactiveKernels as pure kernels.
+
 ## Data-dependent iteration
 
 Do not statically unroll a loop whose trip count derives from data. Runtime inputs, bound arrays, shapes, observation counts, operation tables, ragged ranges, dose counts and derived capacities all remain data. Knowing a length during preparation or tracing does not make it structural.
