@@ -30,7 +30,11 @@ are recorded in the git history only.
   Its numbers stand in the order of a Julia array with the items as its last axis, and
   the items of the two shaders need not match. It may be larger than one portion of the
   first run. `curve.destroy()` gives its memory back. For 147 MB on an NVIDIA RTX 5060
-  Ti, two shaders took 183 ms in place of 396 ms.
+  Ti, two shaders took 35 ms in place of 350 ms.
+- `wgsl_source` no longer gives each item storage for the inputs in `shared`, which it
+  reads where they are. More items run at once: with a shared input of 147 MB, a
+  shader took 24 ms in place of 184 ms. A page whose arrays are longer than in the
+  example may now have to give `storage`: `failures` is -1 then.
 
 ## 0.2.289
 
