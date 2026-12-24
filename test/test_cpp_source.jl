@@ -87,11 +87,14 @@ end
     end
 end
 
+# A kernel refuses a statement that writes into an input; a function whose name
+# does not say that it writes is found by the translation.
+@traceable function written_in_borrowed_write(x)
+    x[1] = 2.0
+    sum(x)
+end
 @kernel borrowed_write(x::Vector{Float64}) = begin
-    y = begin
-        x[1] = 2.0
-        sum(x)
-    end
+    y = written_in_borrowed_write(x)
 end
 
 @testset "C++ source retains runtime numerical structure" begin

@@ -251,9 +251,11 @@ end
     value = write_branch_rebinding(x, w0)
     return value
 end
+# (A kernel refuses `write_bump!` here, for its name says that it writes.)
+@traceable write_step(w, x) = write_bump!(w, x)
 @kernel jax_write_recipe_value(x::Float64, w0::Vector{Float64}) = begin
     weights = copy(w0)
-    step = write_bump!(weights, x)
+    step = write_step(weights, x)
     value = step + sum(weights)
     return value
 end

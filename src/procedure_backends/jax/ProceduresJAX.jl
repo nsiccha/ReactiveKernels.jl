@@ -16,6 +16,7 @@ module ProceduresJAX
 using ..Procedures
 import ..Procedures: first_blanks, waiting_phases
 import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _unique, _zip
+import ..ReactiveKernels: Emission, JAXTarget, jax_driver
 
 export jax_function, jax_prelude, jax_static, jax_driver
 

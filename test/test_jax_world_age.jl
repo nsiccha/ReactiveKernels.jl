@@ -1,5 +1,6 @@
 module JaxWorldAgeTests
 using ReactiveKernels, Test
+import ReactiveKernelsJS
 
 # `jax_source` and `js_source` read a program's helpers, `@traceable` records
 # and kernels in the latest world, as construction and `prepare` read a fresh
