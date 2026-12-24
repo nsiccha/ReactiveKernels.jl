@@ -2830,7 +2830,10 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
         total = a + b
         usable = 0x1p-500 <= total <= 0x1p500
         rescale = t == T || _hmm_pair_unscaled(total)
-        factor = usable && rescale ? inv(total) : 1.0
+        # Chosen before dividing: an unusable sum reaches no reciprocal, whose
+        # derivative divides by its square even where the quotient is unused.
+        divisor = usable && rescale ? total : 1.0
+        factor = inv(divisor)
         now_a = usable ? a * factor : 1.0
         now_b = usable ? b * factor : 1.0
         # No step follows the last: its weights stay where they are.
@@ -2847,7 +2850,7 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
             _hmm_pair_lost(next_b, now_a, a_to_b, now_b, b_to_b))
         larger = second ? checked_emissions[t, 2] : checked_emissions[t, 1]
         ((a = next_a, b = next_b),
-         larger + (lost ? NaN : rescale ? log(total) : 0.0))
+         larger + (lost ? NaN : rescale ? log(divisor) : 0.0))
     end
     return sum(steps)
 end
