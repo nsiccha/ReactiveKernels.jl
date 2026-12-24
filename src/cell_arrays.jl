@@ -607,9 +607,10 @@ function _store_spread_cells(statements, assigned)
 end
 @inline _cell_array_spread_source(a, others...) =
     _cell_array_spreads(a, others...) ? _cell_array_materialize(a) : a
+# Ahead of the generated function that calls it.
+_cell_array_matrix(@nospecialize(T)) = T isa DataType && T <: AbstractArray && ndims(T) >= 2
 @generated _cell_array_spreads(a, others...) =
     a <: _CellBroadcast && ndims(a) == 1 && _cell_costly(a) && any(_cell_array_matrix, others)
-_cell_array_matrix(@nospecialize(T)) = T isa DataType && T <: AbstractArray && ndims(T) >= 2
 
 # The arguments of the plates among `statements` that run over several: the name
 # a plate gives one (`raw = Base.broadcastable(name)`) => `name` and the names of
