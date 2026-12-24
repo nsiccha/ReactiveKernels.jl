@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.293
+## 0.2.300
 
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this.
   - `Diagonal(w) * r` gave `NaN` where a weight of zero met an infinite entry of another row.
@@ -47,6 +47,103 @@ are recorded in the git history only.
     with them leave the JAX functions.
 - The last digits can differ from older modules: products of three or more matrices follow
   Julia's order, and `prepare_data` computes `x^3` as `x * x * x`, as Julia does.
+
+## 0.2.299
+
+- The host reads the runtime checks of a `jax_source` module less often on a
+  GPU. Each check was a conditional of its own, whose outcome the host read at
+  every step of a loop. The checks in one straight run of a function's code are
+  now one conditional. 64 gradient steps of a small density with seven checks
+  (512 chains, RTX 5060 Ti) take 11.4 ms instead of 14.3 ms, and 9.5 ms without
+  any checks. Results do not change. Checks of different functions are still
+  read separately, so a program of many small functions gains little: a sampler's
+  warm-up round went from 24 conditionals to 18, and its time did not change.
+  If several of these checks fail, the error is now always that of the first
+  one, as in Julia. Before, JAX reported them in no fixed order. The code
+  between a failed check and the end of its run still computes. A check is
+  reported before a call that can fail itself and before a loop whose number of
+  steps depends on values. Without `jax.jit`, reading an element of an array
+  without entries now raises JAX's `IndexError`, as it does under `jax.jit`, and
+  no longer a `BoundsError`. A helper's `n < 50 || throw(...)` was a branch around
+  its check, and is now only the check, gathered like the others. This holds for
+  the default `runtime_checks = :raise`; the text of the other modes is the same
+  as before. Export a module again to get this.
+
+## 0.2.298
+
+- **Fixed:** `jax_source(spec; data)` failed with a `MethodError` in
+  `_host_function_call` where the data preparation calls a `@traceable` function with
+  a variable number of arguments, `total(args::Vararg{Any,N}) where {N} = ...`. It
+  failed since commit `2393c13a3` of 0.2.288.
+
+## 0.2.297
+
+- **Fixed:** a `js_source` module could return a wrong number, without an error,
+  for a tuple, a predicate such as `<(d)` or a view that is stored in a variable.
+  It read the values the tuple was built from again at each use, so a later
+  assignment or store changed the tuple. This swap gave `[2.0, 2.0]` for
+  `[1.0, 2.0]`:
+
+  ```julia
+  t = (x[1], x[2])
+  x[1] = t[2]
+  x[2] = t[1]
+  ```
+- **Fixed:** a `js_source` module raises the error of an operand that JavaScript
+  would skip or that nothing reads. Before, it returned a value:
+  - `ifelse(x > 0, log(x), 0.0)` gave `0.0` for `x = -1`. Julia computes both
+    values and raises a `DomainError`. The same held for `&`, `|`,
+    `something(a, b)` and the dotted forms. Write `x > 0 ? log(x) : 0.0` to
+    compute one value only.
+  - `x .+ sqrt(s)` gave an empty vector for an empty `x` and `s = -1`.
+  - A helper that computes `log(x)` without using it, and `zero(log(x))`,
+    ignored the error.
+- Export a module again to get both fixes.
+- A broadcast in a `js_source` module computes the numbers it reads once.
+  `w ./ sum(w)` computed the sum again for every entry.
+
+## 0.2.296
+
+- **Added:** a function of a `jax_source` module takes a named-tuple input as a `dict` by
+  field name, `f(x, {"scale": 0.7, "w": w})`, at any depth and in any order. Before, only
+  a tuple in field order worked, `f(x, (0.7, w))`, and a dict stopped with `KeyError: 0`.
+  The tuple still works. A named tuple that a module function returns is a dict, so it can
+  now be passed back in.
+- **Changed:** a missing or unknown field name, or a tuple of another length, is a
+  `ValueError` that lists the fields. This is new for the functions, and for the named
+  tuples `prepare_data` takes: it ignored an unknown name, and a missing one was a
+  `KeyError`.
+
+## 0.2.295
+
+- `flatppl_source` translates one small vector per row, such as the mixture weights
+  `vcat.(1 .- w, w)` or `vcat(1 - p, p)` within a plate. A helper of your own that
+  returns a vector can be called with a dot as well, and so can a function of
+  such rows, as in `sum.(rows)`.
+- It also translates `copy(x)`, `Vector(x)` and `Array(x)` of an array. The values
+  are those of `x`, and a helper that receives the copy is selected by its Julia
+  type, for example `Vector` for the copy of a view.
+
+## 0.2.294
+
+- Requires RuntimeGeneratedFunctions 0.5.27; before, any 0.5 version was accepted.
+  An environment that holds an older one is now refused when it resolves. With the
+  older versions:
+  - **Wrong values without an error, 0.5.19 to 0.5.26:** two kernels that differ only
+    in literals that print alike shared one program. After a kernel with `x + 0.1f0`,
+    the same kernel with `x + 0.1` returned the first one's value.
+  - A kernel with an argument or a value named `id`, `argnames` or `cache_tag` did not
+    compile, up to 0.5.26.
+  - ReactiveKernels did not load, up to 0.5.12.
+
+## 0.2.293
+
+- **Fixed:** `prepare` did not return for a kernel that calls a function which calls
+  itself with a larger argument type every time, such as
+  `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. The type-stability check
+  followed that recursion for ever. It now checks the first few calls, whose findings name
+  the same source as any later one. A recursion that takes a tuple apart is still checked to
+  its end.
 
 ## 0.2.292
 

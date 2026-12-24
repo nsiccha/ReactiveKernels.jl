@@ -199,7 +199,7 @@ end
     checks = [l for l in split(src, '\n') if occursin("tuple index out of bounds", l)]
     # Only the read over `1:size(M, 2)` keeps a check, decided while tracing.
     @test length(checks) == 1
-    @test occursin(r"^\s*if not \(\(M\.shape\[1\]\) <= 3\): _rk_check\(", only(checks))
+    @test occursin(r"^\s*holds\w* = \(.*\) if not \(\(M\.shape\[1\]\) <= 3\) else None$"m, src)
     x = 0.7
     expected(M) = x + 2x * x^2 + 1.5x + 6x + sum(M[1, j] * (j * x) for j in axes(M, 2); init = 0.0)
     for M in (zeros(1, 0), [0.5 -1.0], [0.5 -1.0 2.0])

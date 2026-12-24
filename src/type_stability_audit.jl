@@ -23,7 +23,9 @@
 # (`_code_frames`): after inlining, its method alone does not say. It also
 # records the calls through which the audit reached that method from the
 # audited call (`_CodeCall`): a callee's own frames do not say which statement
-# of the prepared program calls it, nor with which argument types.
+# of the prepared program calls it, nor with which argument types. A recursion
+# whose argument types grow at every call is followed for a few calls only
+# (`_code_outgrows`).
 
 # One frame of a statement's source: a function or a macro expansion, and the
 # line it was written on.
@@ -355,20 +357,156 @@ function _rk_or_generated(modules::Module...)
          any(root -> _within_module(m.module, root), modules)
 end
 
+# A function may call itself with a type built from its own argument's type:
+# `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. The call ends
+# with `n`, and Julia compiles only the signatures it reaches, but by the types
+# alone there is always another signature. So the audit does not enter a call
+# whose signature outgrows one of the same method that the audit is inside of,
+# once it outgrows `_CODE_FINDINGS_MAX_GROWTH` of those entered during that
+# recursion (snag `type-audit-growi-e1152d8a`). Counting only the signatures the
+# audit is inside of would let a body with several such calls, which inlining
+# multiplies, reach a power of that number. Every level has the same source, so
+# the audited levels already name its statements.
+#
+# A signature outgrows another if every argument's type has each type name and
+# value at least as often as there, and at least one more often. Recursions that
+# end by their types do not grow in this sense and are followed to their end:
+# - one that takes a tuple apart, also while another argument collects its
+#   results: the tuple loses an entry at every call;
+# - a generated program that calls another: one method runs all of them, but the
+#   type of each holds its own id.
+# An `Int` in a type counts once per 32. A recursion over the positions of a
+# tuple (`Val(1)`, `Val(2)`, ...) ends at the tuple's length, but looks the same
+# as one without end, so the audit follows it for the first 31.
+#
+# With this every audit ends. A program's types hold finitely many names and
+# values other than `Int`s, and one set of counts fits finitely many signatures.
+# So a path without end would hold a sequence of signatures of one method, each
+# of which outgrows all before it (Dickson's lemma).
+const _CODE_FINDINGS_MAX_GROWTH = 3
+
+# Add to `counts` how often each type name and value occurs in `x`.
+_code_count!(counts, @nospecialize(x)) = _code_tally!(counts, x, 1)
+_code_count!(counts, x::Int) =
+    _code_tally!(counts, Int, Int(min(unsigned(abs(x)) >> 5, UInt(1) << 40)))
+function _code_count!(counts, @nospecialize(x::DataType))
+    _code_tally!(counts, x.name, 1)
+    for p in x.parameters
+        _code_count!(counts, p)
+    end
+end
+function _code_count!(counts, @nospecialize(x::Tuple))
+    for i in 1:nfields(x)
+        _code_count!(counts, getfield(x, i))
+    end
+end
+_code_count!(counts, @nospecialize(x::Union)) = (_code_count!(counts, x.a); _code_count!(counts, x.b))
+_code_count!(counts, @nospecialize(x::UnionAll)) = (_code_count!(counts, x.var); _code_count!(counts, x.body))
+_code_count!(counts, x::TypeVar) = (_code_count!(counts, x.lb); _code_count!(counts, x.ub))
+function _code_count!(counts, x::Core.TypeofVararg)
+    isdefined(x, :T) && _code_count!(counts, x.T)
+    isdefined(x, :N) && _code_count!(counts, x.N)
+end
+_code_tally!(counts::IdDict{Any,Int}, @nospecialize(label), n::Int) =
+    (counts[label] = get(counts, label, 0)::Int + n; nothing)
+
+# The counts of each argument of signature `tt` of `method`, the function
+# itself first. The arguments a `Vararg` collects count together.
+function _code_signature_counts(method::Method, @nospecialize(tt))
+    counts = IdDict{Any,Int}[IdDict{Any,Int}() for _ in 1:method.nargs]
+    parameters = (Base.unwrap_unionall(tt)::DataType).parameters
+    for i in 1:length(parameters)
+        _code_count!(counts[min(i, length(counts))], parameters[i])
+    end
+    counts
+end
+
+function _code_outgrows(new::Vector{IdDict{Any,Int}}, old::Vector{IdDict{Any,Int}})
+    more = false
+    for i in eachindex(new, old)
+        for (label, n) in old[i]
+            get(new[i], label, 0)::Int >= n || return false
+        end
+        for (label, n) in new[i]
+            more |= n > get(old[i], label, 0)::Int
+        end
+    end
+    more
+end
+
+# The audit's calls of one method, from entering a signature of it until leaving
+# that one: the signatures it is inside of, outermost first, and all it entered.
+struct _CodeRecursion
+    inside::Vector{Any}
+    entered::Vector{Any}
+end
+_CodeRecursion() = _CodeRecursion(Any[], Any[])
+
+# The signatures entered so far, the recursion of each method, and the counts
+# taken, by signature.
+struct _CodePath
+    seen::Base.IdSet{Any}
+    recursions::IdDict{Method,_CodeRecursion}
+    counts::IdDict{Any,Vector{IdDict{Any,Int}}}
+end
+_CodePath() = _CodePath(Base.IdSet{Any}(), IdDict{Method,_CodeRecursion}(),
+                        IdDict{Any,Vector{IdDict{Any,Int}}}())
+
+# Whether the audit leaves out the call of `method` with signature `tt`.
+function _code_growing(path::_CodePath, recursion::_CodeRecursion, method::Method,
+                       @nospecialize(tt))
+    # Only a method this deep in calls of itself has its signatures counted.
+    length(recursion.entered) >= _CODE_FINDINGS_MAX_GROWTH || return false
+    _code_outgrown(path, recursion.inside, method, tt) > 0 &&
+        _code_outgrown(path, recursion.entered, method, tt) >= _CODE_FINDINGS_MAX_GROWTH
+end
+
+# How many of `signatures` the signature `tt` outgrows. A loop, not a closure:
+# Julia would compile one again for every signature it is called with.
+function _code_outgrown(path::_CodePath, signatures::Vector{Any}, method::Method,
+                        @nospecialize(tt))
+    n = 0
+    for s in signatures
+        n += _code_outgrows(_code_counts(path, method, tt), _code_counts(path, method, s))
+    end
+    n
+end
+
+function _code_counts(path::_CodePath, method::Method, @nospecialize(tt))
+    counts = get(path.counts, tt, nothing)
+    counts === nothing || return counts
+    path.counts[tt] = _code_signature_counts(method, tt)
+end
+
 """
     _code_findings(f, argtypes; recurse = _rk_or_generated()) -> Vector{_CodeFinding}
 
 Audit `f` called with arguments of types `argtypes`, recursing into every
 statically invoked callee whose method `recurse` accepts. A callee compiled
-for one signature is audited once, through the first call that reaches it.
+for one signature is audited once, through the first call that reaches it. A
+recursion whose argument types grow at every call is audited for its first few
+signatures (`_CODE_FINDINGS_MAX_GROWTH`).
 """
 _code_findings(@nospecialize(f), @nospecialize(argtypes); recurse = _rk_or_generated()) =
-    _code_audit!(_CodeFinding[], Base.IdSet{Any}(), Base.signature_type(f, argtypes), "call",
+    _code_audit!(_CodeFinding[], _CodePath(), Base.signature_type(f, argtypes), "call",
                  recurse)
 
-function _code_audit!(found, seen, @nospecialize(tt), where, recurse)
-    tt in seen && return found
-    push!(seen, tt)
+# Audit the signature `tt` of `method`, a callee, unless the audit has entered
+# it before or its recursion only grows.
+function _code_audit_callee!(found, path, method::Method, @nospecialize(tt), recurse)
+    tt in path.seen && return found
+    recursion = get!(_CodeRecursion, path.recursions, method)
+    _code_growing(path, recursion, method, tt) && return found
+    push!(recursion.inside, tt)
+    push!(recursion.entered, tt)
+    _code_audit!(found, path, tt, _code_label(method), recurse)
+    pop!(recursion.inside)
+    isempty(recursion.inside) && empty!(recursion.entered)
+    found
+end
+
+function _code_audit!(found, path, @nospecialize(tt), where, recurse)
+    push!(path.seen, tt)
     for (ci, _) in _code_typed_by_type(tt; optimize = true, debuginfo = :source)
         ci isa Core.CodeInfo || continue
         live, reads = _code_returning(ci), _code_used(ci)
@@ -403,12 +541,12 @@ function _code_audit!(found, seen, @nospecialize(tt), where, recurse)
             dynamic && push!(found, _CodeFinding(:dynamic, where, i, T,
                                                  _code_statement_text(statement), frames))
             first_new = length(found) + 1
-            recursing && _code_audit!(found, seen, mi.specTypes, _code_label(callee), recurse)
+            recursing && _code_audit_callee!(found, path, callee, mi.specTypes, recurse)
             if boundary !== nothing
                 for target in boundary
                     method = which(target)
                     recurse(method) || continue
-                    _code_audit!(found, seen, target, _code_label(method), recurse)
+                    _code_audit_callee!(found, path, method, target, recurse)
                 end
             end
             # Formatting a compiled call signature can traverse large types.

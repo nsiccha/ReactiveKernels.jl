@@ -39,14 +39,14 @@ The emitter maps a loop when it can prove all of the following:
 
 - The loop runs over `1:n`, `eachindex(x)` or `enumerate(x)`, to the last entry
   of the axis it writes. The array's allocation must show that length: `n`,
-  `length(x)` or `size(out, 2)`, for example. Since 0.2.293 the loop may start
+  `length(x)` or `size(out, 2)`, for example. Since 0.2.300 the loop may start
   later, as `2:n` does. The entries before it stay as they are.
 - Every array it writes is a new vector or matrix of numbers or `Bool`, from
   `zeros`, `ones`, `fill`, `similar`, `copy` or `Array{T}(undef, ...)`. Nothing
   has read or shared the array before the loop.
 - Each read and write has the loop variable in the same position of that array,
   such as `out[i]`, `out[i, 2]` or `out[k, i]`. A step may also update its own
-  entries, as `out[i] += x` and `out[:, i] .= x` do (since 0.2.293). Several
+  entries, as `out[i] += x` and `out[:, i] .= x` do (since 0.2.300). Several
   writes and writes under an `if` are fine. Entries that no step writes keep
   their initial values.
 - The loop carries no other variable from one step to the next, and has no

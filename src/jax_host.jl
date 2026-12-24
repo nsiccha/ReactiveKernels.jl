@@ -3724,10 +3724,17 @@ end
 
 const _JAX_FIELDS = """
 def _rk_fields(x, names):
-    # A named-tuple input of `prepare_data` (the value of a definition it takes
-    # as an input, `UNTRANSLATED`): a dict by field name, or its values in
-    # field order.
-    if isinstance(x, dict):
+    # A named tuple as the program reads it, the tuple of its fields, from what
+    # a caller gives: a dict by field name, or the values in field order.
+    if hasattr(x, "keys"):
+        given = list(x.keys())
+        missing = [n for n in names if n not in given]
+        unknown = [str(k) for k in given if k not in names]
+        if missing or unknown:
+            raise ValueError("expected the fields (%s)%s%s" % (
+                ", ".join(names),
+                "; missing: " + ", ".join(missing) if missing else "",
+                "; unknown: " + ", ".join(unknown) if unknown else ""))
         return tuple(x[n] for n in names)
     x = tuple(x)
     if len(x) != len(names):
@@ -3788,17 +3795,9 @@ def _rk_char_input(value):
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     end
     T isa Type && T <: NamedTuple && isconcretetype(T) || return code
-    mod = ctx.mod
-    if !haskey(mod.helper_names, (:helper, "_rk_fields"))
-        mod.helper_names[(:helper, "_rk_fields")] = "_rk_fields"
-        push!(mod.used, "_rk_fields")
-        push!(mod.helpers, rstrip(_JAX_FIELDS))
-    end
-    names = String.(fieldnames(T))
     fields = _jax_fresh(ctx, occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ?
                              Symbol(code, :_fields) : :fields)
-    _jax_emit!(ctx, fields * " = _rk_fields(" * code * ", (" * join(repr.(names), ", ") *
-                    (length(names) == 1 ? ",))" : "))"))
+    _jax_emit!(ctx, fields * " = " * _jax_named_fields!(ctx.mod, code, T))
     parts = [_host_input!(ctx, fields * "[" * string(k - 1) * "]", fieldtype(T, k))
              for k in 1:fieldcount(T)]
     "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
