@@ -1021,6 +1021,30 @@ opaque_location(m) = Base.inferencebarrier(2 .* m)
     return total
 end
 
+@kernel grouped_opaque_stage(ys::Vector{Vector{Float64}}, ms::Vector{Vector{Float64}}, s::Float64) = begin
+    locations = plate(ms) do mg
+        opaque_location(mg)
+    end
+    totals = plate(ys, locations) do yg, location
+        rows = plate(yg, location) do y, m
+            -0.5 * ((y - m) / s)^2 - log(s)
+        end
+        sum(rows)
+    end
+    total::Float64 = sum(totals)
+    return total
+end
+@kernel grouped_undeclared(ys, ms, s) = begin
+    totals = plate(ys, ms) do yg, mg
+        rows = plate(yg, mg) do y, m
+            -0.5 * ((y - m) / s)^2 - log(s)
+        end
+        sum(rows)
+    end
+    total = sum(totals)
+    return total
+end
+
 @testset "a nested plate's sum is taken apart once" begin
     # The plate written into its outer plate's cell was factored there before:
     # its own loop, which runs where the factored one may not, is left as it is.
@@ -1036,11 +1060,20 @@ end
         @test k(ys, ms, s) ≈ sum(sum(normal.(y, m, s)) for (y, m) in zip(ys, ms))
     end
     # Beside a value of unknown type every loop stays in the compiled program,
-    # and Enzyme differentiates them all: taken apart twice, the sum kept it
-    # compiling for half an hour.
-    opaque = @test_logs (:warn, r"not concretely typed") match_mode = :any prepare(grouped_opaque)
-    @test holds(opaque.ast) && !again(opaque.ast)
-    @test opaque(ys, ms, 1.7) ≈ sum(sum(normal.(y, 2 .* m, 1.7)) for (y, m) in zip(ys, ms))
+    # and Enzyme differentiates them all: a nested plate keeps its one loop there,
+    # whether the value comes from the cell or from another plate.
+    loops(x) = (Meta.isexpr(x, (:for, :while)) ? 1 : 0) + sum(loops, parts(x); init = 0)
+    plain = sum(sum(normal.(y, 2 .* m, 1.7)) for (y, m) in zip(ys, ms))
+    for spec in (grouped_opaque, grouped_opaque_stage)
+        opaque = @test_logs (:warn, r"not concretely typed") match_mode = :any prepare(spec)
+        @test !holds(opaque.ast)
+        @test opaque(ys, ms, 1.7) ≈ plain
+    end
+    @test loops(prepare(grouped_opaque).ast) == 2
+    # A type that is merely not declared is known when the kernel is called.
+    undeclared = prepare(grouped_undeclared)
+    @test holds(undeclared.ast) && !again(undeclared.ast)
+    @test undeclared(ys, ms, 1.7) ≈ sum(sum(normal.(y, m, 1.7)) for (y, m) in zip(ys, ms))
 end
 
 @testset "the opt-in plate reverse keeps the factored sum" begin

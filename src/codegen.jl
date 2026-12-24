@@ -5542,7 +5542,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_native!(
         output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
         contract_types = nothing, element_type, into, nonempty::Bool,
         total_fold = sum, bound = nothing, total_seed = nothing,
-        program::Bool = false, deferred = nothing)
+        program::Bool = false, deferred = nothing, one_loop::Bool = false)
     # The cell's own operations come first; the condition and the empty-domain
     # cells read them there. Every arm stores into one container
     # type and seeds one total: the element type the cell's branch gives.
@@ -5575,7 +5575,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_native!(
         prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
         recycled, input_type_hints, contract_types, element_type,
         into = into || allocate, nonempty, types, total_fold, bound, total_seed,
-        program, deferred)
+        program, deferred, one_loop)
     allocate && push!(body.args, :($pointwise_lhs =
         $(GlobalRef(@__MODULE__, :_plate_finish_output))($marker, $pointwise_lhs)))
     body
@@ -5588,7 +5588,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
         contract_types = nothing, element_type, into, nonempty::Bool, types,
         total_fold = sum, bound = nothing, total_seed = nothing,
-        program::Bool = false, deferred = nothing)
+        program::Bool = false, deferred = nothing, one_loop::Bool = false)
     held, invariants = bound, Expr(:block)
     if branch.value !== nothing
         inner = getfield(inner_kernel, :plan)::Plan
@@ -5633,7 +5633,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
             callvalues, raw_arguments, prepared, marker, output_axes,
             pointwise_lhs, total_lhs; recycled, input_type_hints, contract_types,
             element_type, into, nonempty = true, total_fold, bound = held, total_seed,
-            program, deferred = own, kwargs...)
+            program, deferred = own, one_loop, kwargs...)
         # No program of this copy took its preparation: keep only what the copy reads.
         if own !== nothing && !isempty(own)
             needed = _needed_deferred(own, block)
@@ -6213,14 +6213,39 @@ end
 # The ports themselves are declared untyped; a plate nested in the cell reads
 # these to tell a number shared by all of its cells (a branch condition it
 # decides once per call, `_plate_shared_branch`) from a per-cell array.
+# An entry `Any` says that the elements of a known array have no known type
+# (`_cell_unknown_values`); a port whose operand has no declared type has none.
 Base.@nospecializeinfer function _nested_cell_have_types(
         inner::Plan, scalar::Plan, @nospecialize(atomic), @nospecialize(callvalues))
     types = Dict{ValueId,Any}()
     for (position, v) in enumerate(inner.have)
-        T = _plate_cell_value_type(valtype(callvalues[position]), position in atomic)
-        T === Any || (types[canon_id(scalar.graph, v.id)] = T)
+        operand = valtype(callvalues[position])
+        T = _plate_cell_value_type(operand, position in atomic)
+        T === Any && !(operand <: AbstractArray) ||
+            (types[canon_id(scalar.graph, v.id)] = T)
     end
     types
+end
+
+# The values that the plates of a cell plan `p` read, or that these are computed
+# from, whose type Julia cannot know in the compiled program either: the
+# elements of an array of unknown element type, and what a
+# recipe computes when Julia infers no concrete type although it knows those of
+# the inputs, or when one of the inputs is such a value. A type that is merely
+# not declared is known when the kernel is called. `have_types`:
+# `_nested_cell_have_types`.
+function _cell_unknown_values(p::Plan, have_types::Dict{ValueId,Any})
+    types = _plate_inferred_input_types(p; have_types, infer_ranks = true)
+    known(id) = Base.isdispatchelem(get(types, id, Any))
+    unknown = Set{ValueId}(id for (id, T) in have_types if T === Any)
+    for r in p.recipes
+        inputs = _operand_ids(p.graph, r.inputs)
+        _all_of(known, inputs) || _any_of(id -> id in unknown, inputs) || continue
+        for id in _operand_ids(p.graph, r.outputs)
+            haskey(types, id) && !known(id) && push!(unknown, id)
+        end
+    end
+    unknown
 end
 
 # Each authored plate carries a generated kernel type. The lowering itself is
@@ -6248,7 +6273,7 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
         @nospecialize(total_fold = sum), program::Bool = false,
         @nospecialize(readonly_slices = Set{Int}()),
         @nospecialize(batch = nothing), @nospecialize(cell::Union{Nothing,Symbol} = nothing),
-        one::Bool = false)
+        one::Bool = false, one_loop::Bool = false)
     # `into`: `pointwise_lhs` already holds a buffer at least as long as the
     # plate, of its element type; the cells are written into it in place and
     # the binding is left alone (a strip refill, `_lower_authored_scan_strips!`).
@@ -6259,6 +6284,10 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
     # cell per label, `_partition_single`); its body runs once at that cell,
     # checked (`_plate_one_cell`), as a `cell` plate's does. Its nested plates
     # keep their loops.
+    # `one_loop`: an operand's type stays unknown in the compiled program
+    # (`_cell_unknown_values`). Every cell then looks the value up at run time,
+    # so a second loop gains nothing, but stays in the program, where Enzyme
+    # differentiates each.
     cell === nothing || pointwise_lhs === nothing && total_lhs === nothing ||
         throw(ArgumentError("internal: a one-cell plate has no pointwise or total output"))
     cell === nothing || push!(body.args, Expr(:local, cell))
@@ -6377,7 +6406,7 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
         inner_kernel, atomic, callargs, callvalues, raw_arguments,
         prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
         recycled, input_type_hints, contract_types, element_type, into, total_fold, program,
-        deferred, readonly_slices, batch, cell, one)
+        deferred, readonly_slices, batch, cell, one, one_loop)
     # No program took the prepared arguments: prepare only what the remaining body reads.
     if deferred !== nothing && !isempty(deferred)
         needed = _needed_deferred(deferred, Expr(:block, body.args[deferred_at:end]...))
@@ -6430,7 +6459,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
         @nospecialize(readonly_slices = Set{Int}()), @nospecialize(batch = nothing),
         @nospecialize(cell = nothing), one::Bool = false, @nospecialize(bound = nothing),
-        @nospecialize(total_seed = nothing))
+        @nospecialize(total_seed = nothing), one_loop::Bool = false)
     # One cell (`cell`, or a domain of one cell by construction, `one`): a
     # shared branch is decided at that cell, where its body runs.
     one |= cell !== nothing
@@ -6450,7 +6479,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs; recycled, input_type_hints,
             contract_types, element_type, into, nonempty, total_fold, bound,
-            total_seed, program, deferred)
+            total_seed, program, deferred, one_loop)
     end
     plate_eltype = gensym(:plate_eltype)
     index = gensym(:plate_index)
@@ -6537,7 +6566,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes,
             program, deferred = fast_deferred,
             readonly_slices, batch = nothing, cell, one, bound, total_seed, contract_types,
-            type_guarded = true)
+            type_guarded = true, one_loop)
         _lower_authored_plate_loop_native!(fallback, inner, inner_kernel, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs, recycled, nested, into, cells,
@@ -6545,7 +6574,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             dependencies, locals, op_offset, scan_offsets, plate_type_exprs,
             lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
             deferred, readonly_slices, batch = nothing, cell, one, bound, total_seed,
-            contract_types)
+            contract_types, one_loop)
         push!(body.args, Expr(:if, guard, fast, fallback))
         return body
     end
@@ -6557,7 +6586,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
         deferred, readonly_slices,
         batch = one ? nothing : batch, cell, one,
-        bound, total_seed, contract_types)
+        bound, total_seed, contract_types, one_loop)
 end
 
 # Append a cell kernel's operations to the table and build the type expression
@@ -6843,7 +6872,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         @nospecialize(cell = nothing), one::Bool = false,
         @nospecialize(bound = nothing), @nospecialize(total_seed = nothing),
         @nospecialize(contract_types = nothing),
-        type_guarded::Bool = false)
+        type_guarded::Bool = false, one_loop::Bool = false)
     late_split = nested === nothing ?
         _plate_late_split(inner, atomic, callvalues, contract_types; type_guarded) : nothing
     late_shared = late_split === nothing ? Set{Int}() : late_split.late_shared
@@ -7397,7 +7426,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # before an embedded kernel renames locals: late macro expansion can
     # interpret its renamed index as a module global.
     # A cell that fills lane slots carries state from one cell to the next.
-    simple_sum = !one && accumulator !== nothing && pointwise_lhs === nothing &&
+    simple_sum = !one && !one_loop && accumulator !== nothing && pointwise_lhs === nothing &&
         total_fold === sum && !has_scheduled_groups && nested === nothing &&
         isempty(released) && _all_of(r -> !r.effectful, inner.recipes) &&
         !_plate_has_loop_control(loopbody)
@@ -9315,6 +9344,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         pushdowns = inline_embedded && pushdowns && type_hints === nothing, outline)
     g = p.graph
     contract_value_types = nothing
+    unknown_values = nothing
     names = _varnames(p)
     if value_ids !== nothing
         for (id, name) in names
@@ -9630,6 +9660,12 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                     _plate_identity_sum_type(r.op, callvalues, valtype(only(total_recipe.outputs)))
                 end
                 raw_total = sum_type === nothing ? total_lhs : gensym(:group_sum)
+                one_loop = false
+                if cell_have_types !== nothing
+                    unknown_values === nothing &&
+                        (unknown_values = _cell_unknown_values(p, cell_have_types))
+                    one_loop = _any_of(id -> id in unknown_values, _operand_ids(g, r.inputs))
+                end
                 # A plate without axes returns its cell, so a typed local holds
                 # that cell and never the array the plate fills.
                 lone_cell = pointwise_type !== nothing && _plate_without_axes(r.op, callvalues)
@@ -9638,7 +9674,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                     plate_body, runtime_ops, runtime_recipes, r.op, callargs, callvalues,
                     filled, raw_total; recycled = recycled(pointwise_id),
                     total_fold, contract_types, program = own_program,
-                    readonly_slices, batch,
+                    readonly_slices, batch, one_loop,
                     element_type = lone_cell ? nothing : plate_element_types ?
                         first(_declared_array_layout(valtype(pointwise))) : pointwise_type,
                     input_type_hints = type_hints === nothing ? nothing :
