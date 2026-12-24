@@ -213,14 +213,12 @@ end
 # themselves are compared in ReactiveKernelsPPL's test_jax_named_helpers.jl).
 @testset "ReactiveKernels' packages and their extensions are its own, by UUID" begin
     root = pkgdir(ReactiveKernels)
-    uuids = ReactiveKernels._rk_repository_package_uuids()
     own = ReactiveKernels._rk_repository_package
     packages = [joinpath(root, "packages", d, "Project.toml") for d in readdir(joinpath(root, "packages"))]
     projects = [TOML.parsefile(file) for file in [joinpath(root, "Project.toml"); filter(isfile, packages)]]
-    @test any(p -> p["name"] == "ReactiveKernelsDistributionKernels", projects)
-    elsewhere = ReactiveKernels._RK_PACKAGES_ELSEWHERE
-    @test any(id -> id.name == "ReactiveKernelsPPL", elsewhere)
-    @test uuids == union(Set(Base.UUID(p["uuid"]) for p in projects), Set(id.uuid for id in elsewhere))
+    # The core's list is what the repository holds, and ReactiveKernelsPPL.
+    ppl = "ReactiveKernelsPPL" => "e266ea2a-6817-46cd-8bec-6238f0035f44"
+    @test Set(ReactiveKernels._RK_PACKAGES) == Set([[p["name"] => p["uuid"] for p in projects]; ppl])
     for project in projects
         uuid = Base.UUID(project["uuid"])
         @test own(Base.PkgId(uuid, project["name"]))
@@ -231,32 +229,11 @@ end
             @test !own(Base.PkgId(Base.uuid5(uuid, ext), ext * "Other"))
         end
     end
-    # A package kept in a repository of its own is ReactiveKernels' without
-    # `packages/` holding it, as ReactiveKernels' tree has it since
-    # ReactiveKernelsPPL was split out; so are its extensions, which only its
-    # own Project.toml lists.
-    for id in elsewhere
-        trimmed = mktempdir() do dir
-            cp(joinpath(root, "Project.toml"), joinpath(dir, "Project.toml"))
-            for d in readdir(joinpath(root, "packages"))
-                file = joinpath(root, "packages", d, "Project.toml")
-                (d == id.name || !isfile(file)) && continue
-                mkpath(joinpath(dir, "packages", d))
-                cp(file, joinpath(dir, "packages", d, "Project.toml"))
-            end
-            @test !isdir(joinpath(dir, "packages", id.name))
-            ReactiveKernels._rk_repository_package_uuids(dir)
-        end
-        @test trimmed == uuids
-        @test own(id)
-        # An extension only its own repository declares.
-        ext = "$(id.name)NewExt"
-        @test own(Base.PkgId(Base.uuid5(id.uuid, ext), ext))
-        # While `packages/` still holds it, its Project.toml there names
-        # the same package.
-        file = joinpath(root, "packages", id.name, "Project.toml")
-        isfile(file) && @test Base.UUID(TOML.parsefile(file)["uuid"]) == id.uuid
-    end
+    # ReactiveKernelsPPL is ReactiveKernels' without `packages/` holding it, and
+    # so are its extensions, which only its own Project.toml lists.
+    id = Base.PkgId(Base.UUID(last(ppl)), first(ppl))
+    @test own(id)
+    @test own(Base.PkgId(Base.uuid5(id.uuid, "ReactiveKernelsPPLNewExt"), "ReactiveKernelsPPLNewExt"))
     @test !own(Base.PkgId(Base.UUID("5f3a6a52-6b3e-4d1c-9a51-7f6e0c2b9d41"), "ReactiveKernelsLookalike"))
     @test !own(Base.PkgId("Main"))
     @test ReactiveKernels._jax_internal_module(ReactiveKernels)

@@ -481,6 +481,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_nothing_arguments.jl",
     "test_cpp_findfirst_loops.jl",
     "test_kernel_object_values.jl",
+    "test_emission.jl",
     "test_procedures.jl",
     "test_procedure_table.jl",
     "test_procedure_together.jl",

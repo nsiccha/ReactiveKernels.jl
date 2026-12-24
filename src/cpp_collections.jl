@@ -238,7 +238,7 @@ _cpp_param_name(p) = p isa Symbol ? p : p.args[1]
 # A local named function is a closure of the names it reads (`_CppClosure`).
 function _cpp_define_function!(ctx, ex)
     named = _cpp_named_function(ex)
-    named === nothing && _cpp_error(ctx, "the local function `", _jax_strip_lnns(ex.args[1]), "` is not translated ",
+    named === nothing && _cpp_error(ctx, "the local function `", Emission.without_line_numbers(ex.args[1]), "` is not translated ",
         "yet; one of positional parameters, each a name with or without a declared type, is")
     name, params, body = named
     _cpp_bind_closure!(ctx, name, _cpp_closure(ctx, Expr(:(->), Expr(:tuple, params...), body)))
@@ -291,7 +291,7 @@ function _cpp_scope_locals(ex, outer)
         append!(explicit, _cpp_param_name.(named[2]))
         body = named[3]
     elseif (literal = _cpp_function_literal(ex)) !== nothing
-        append!(explicit, _jax_binder_names!(Set{Symbol}(), literal[1]))
+        append!(explicit, Emission.binder_names!(Set{Symbol}(), literal[1]))
         body = literal[2]
     end
     names = Set{Symbol}(explicit)
@@ -336,7 +336,7 @@ function _cpp_inlined(ex, rest, depth, outer)
     bound = _cpp_bound_names!(Set{Symbol}(), body)
     isempty(intersect(setdiff(bound, names), outer)) || return nothing
     union!(bound, names)
-    free = setdiff!(Set{Symbol}(_jax_symbols_read!(Symbol[], body, copy(names))), bound)
+    free = setdiff!(Set{Symbol}(Emission.symbols_read!(Symbol[], body, copy(names))), bound)
     changed = any(n -> n in free && (n in _cpp_pushed_names!(Set{Symbol}(), body) || _cpp_changes_table(body, n)),
                   free)
     changed || return nothing

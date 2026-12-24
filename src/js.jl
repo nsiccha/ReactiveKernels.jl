@@ -16,16 +16,9 @@
 # irrational constant written in the source (`π`) is known from its type: a
 # call with it translates Julia's method for it, which rounds it to a float.
 
-"""
-    JSEmissionError(message)
-
-`js_source` cannot translate a construct to JavaScript. The message names the
-construct and where it was met.
-"""
-struct JSEmissionError <: Exception
-    message::String
-end
-Base.showerror(io::IO, e::JSEmissionError) = print(io, "JSEmissionError: ", e.message)
+# The target JavaScript requests are answered by (`Emission.emit`).
+struct JSTarget <: Emission.Target end
+Emission.register_target!(:js, JSTarget())
 
 # --- JavaScript values -------------------------------------------------------
 
@@ -3121,9 +3114,9 @@ end
 struct _JsStableScope
     values::Dict{ValueId,Any}
 end
-_stable_find(scope::_JsStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
-_stable_link(::_JsStableScope, ::Graph, ::Value) = nothing
-_stable_type(::_JsStableScope, x) = _js_argtype(x)
+Emission.translated_value(scope::_JsStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
+Emission.enclosing_value(::_JsStableScope, ::Graph, ::Value) = nothing
+Emission.translated_type(::_JsStableScope, x) = _js_argtype(x)
 function _js_stable_recipe(p::Plan, recipe::Recipe, inputs, values)
     producers, operands = Pair{Int,Recipe}[], copy(inputs)
     for (i, v) in enumerate(recipe.inputs)
@@ -3783,16 +3776,18 @@ matrix, a scan with `history`, `rk_ode_bdf_tol`) raises
 functions use JavaScript's `Math` and products sum in their own order, so
 results may differ from Julia's in the last bits.
 """
-function js_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
+js_source
+
+function Emission.emission(::JSTarget, ::typeof(js_source), spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
                    want = _kernel_default_want_shape(spec), types = nothing, name = :kernel)
     p = plan(spec; have, want = _kernel_want_leaves(want))
     js_source(p; types, name, shape = want)
 end
 
-# Translated in the latest world, as `jax_source` is (`_translate_in_latest_world`).
-js_source(p::Plan; types = nothing, name = :kernel,
+# Translated in the latest world, as `jax_source` is (`Emission.in_latest_world`).
+Emission.emission(::JSTarget, ::typeof(js_source), p::Plan; types = nothing, name = :kernel,
           shape = length(p.want) == 1 ? only(p.want).name : Tuple(v.name for v in p.want)) =
-    _translate_in_latest_world(() -> _js_source(p, types, name, shape), String)
+    Emission.in_latest_world(() -> _js_source(p, types, name, shape), String)
 
 function _js_source(p::Plan, types, name, shape)
     argtypes = _js_have_types(p, types)
@@ -3849,7 +3844,9 @@ computes. `types` defaults to the exemplar types the kernel was prepared
 with, if any. A recipe of another kernel may call such a kernel too; its
 function is then translated from the kernel's plan the same way.
 """
-js_source(k::PreparedKernel; types = nothing, name = :kernel) =
+js_source(k::PreparedKernel)
+
+Emission.emission(::JSTarget, ::typeof(js_source), k::PreparedKernel; types = nothing, name = :kernel) =
     _js_prepared_source(k; types, name)
 
 function _js_prepared_source(k::PreparedKernel; types, kwargs...)
@@ -3860,7 +3857,7 @@ function _js_prepared_source(k::PreparedKernel; types, kwargs...)
     end
 end
 
-function js_source(k::_ShapedKernel{S}; types = nothing, name = :kernel) where {S}
+function Emission.emission(::JSTarget, ::typeof(js_source), k::_ShapedKernel{S}; types = nothing, name = :kernel) where {S}
     target = k.target
     target isa PreparedKernel || throw(ArgumentError(
         "js_source: this kernel fills keyword arguments or defaults of its signature; " *

@@ -66,7 +66,9 @@ function returns the first failure beside the results. Where the map of a
 batch is the only step that can fail, the function returns `(error, results)`
 itself, and `outputs` in the source's `functions` begins with `"error"`.
 """
-function jax_source(p::Procedures.Procedure; name = p.name, externals::NamedTuple = NamedTuple(),
+jax_source(p::Procedures.Procedure)
+
+function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Procedure; name = p.name, externals::NamedTuple = NamedTuple(),
                     static = ProceduresJAX.jax_static(p), runtime_checks = :debug_check, doc = nothing)
     static = static isa Symbol ? [static] : collect(Symbol, static)
     uses = _callee_uses(p, static)

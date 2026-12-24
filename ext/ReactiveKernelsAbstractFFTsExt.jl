@@ -31,7 +31,8 @@
 module ReactiveKernelsAbstractFFTsExt
 
 using ReactiveKernels
-using ReactiveKernels: _JaxContext, _PyVal, _CppValue, _fourier_weight
+using ReactiveKernels: _JaxContext, _PyVal, _fourier_weight
+using ReactiveKernels: _plain_rfft, _plain_irfft, _plain_brfft, _plain_fft, _plain_ifft, _plain_bfft
 import AbstractFFTs
 
 const _KINDS = ((AbstractFFTs.rfft, :rfft), (AbstractFFTs.irfft, :irfft), (AbstractFFTs.brfft, :brfft),
@@ -39,15 +40,7 @@ const _KINDS = ((AbstractFFTs.rfft, :rfft), (AbstractFFTs.irfft, :irfft), (Abstr
 
 for (f, kind) in _KINDS
     plain = Symbol(:_plain_, kind)
-    @eval begin
-        $plain(args...) = $f(args...)
-        ReactiveKernels._cpp_external_call(ctx, ::typeof($plain), args) =
-            ReactiveKernels._cpp_fft(ctx, $(QuoteNode(kind)), args)
-        ReactiveKernels._cpp_external_call(ctx, ::typeof($f), args) =
-            _cpp_fourier_call(ctx, $(QuoteNode(kind)), args)
-        ReactiveKernels._jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal}) =
-            ReactiveKernels._jax_fft(ctx, $(QuoteNode(kind)), args)
-    end
+    @eval ReactiveKernels.$plain(args...) = $f(args...)
 end
 
 @kernel fourier_rfft_graph(x::Vector, x_dot::Vector, X_bar::Vector) = begin
@@ -118,34 +111,13 @@ for (name, graph, input) in ((:fourier_fft, fourier_fft_graph, :z), (:fourier_bf
         name = $(QuoteNode(name)))
 end
 
-# The rule for a transform's operands, or `nothing` where `_cpp_fft` refuses
-# them (a `dims` argument, an element type it does not take), so that it
-# reports them as before.
-function _fourier_rule(kind, args)
-    x = first(args)
-    x isa _CppValue && x.T <: Vector || return nothing
-    E = eltype(x.T)
-    real_input = E in (Float64, Float32)
-    real_input || E in (ComplexF64, ComplexF32) || return nothing
-    if kind === :rfft
-        length(args) == 1 && real_input ? fourier_rfft : nothing
-    elseif kind in (:irfft, :brfft)
-        length(args) == 2 && !real_input || return nothing
-        d = args[2]
-        d isa _CppValue && d.T in (Int64, Int32) || return nothing
-        kind === :irfft ? fourier_irfft : fourier_brfft
-    else
-        length(args) == 1 || return nothing
-        kind === :fft ? (real_input ? fourier_fft_real : fourier_fft) :
-        kind === :bfft ? (real_input ? fourier_bfft_real : fourier_bfft) :
-        (real_input ? fourier_ifft_real : fourier_ifft)
-    end
-end
-
-function _cpp_fourier_call(ctx, kind::Symbol, args)
-    rule = _fourier_rule(kind, args)
-    rule === nothing && return ReactiveKernels._cpp_fft(ctx, kind, args)
-    ReactiveKernels._cpp_derivative_rule_call(ctx, rule, args)
+function ReactiveKernels._fourier_rule(kind::Symbol, real_input::Bool)
+    kind === :rfft ? fourier_rfft :
+    kind === :irfft ? fourier_irfft :
+    kind === :brfft ? fourier_brfft :
+    kind === :fft ? (real_input ? fourier_fft_real : fourier_fft) :
+    kind === :bfft ? (real_input ? fourier_bfft_real : fourier_bfft) :
+    (real_input ? fourier_ifft_real : fourier_ifft)
 end
 
 # Like the owned matrix exponential, select the primitive only at resolved
@@ -156,23 +128,19 @@ for (f, kind) in _KINDS
     native = Symbol(:_native_, kind)
     rule = Symbol(:fourier_, kind)
     @eval begin
-        @inline $native(args::Vararg{Any,N}) where {N} = $f(args...)
+        @inline ReactiveKernels.$native(args::Vararg{Any,N}) where {N} = $f(args...)
         ReactiveKernels._native_function_replacement(::typeof($f)) =
-            GlobalRef(@__MODULE__, $(QuoteNode(native)))
-        ReactiveKernels._cpp_external_call(ctx, ::typeof($native), args) =
-            _cpp_fourier_call(ctx, $(QuoteNode(kind)), args)
-        ReactiveKernels._jax_function_call(ctx::_JaxContext, ::typeof($native), args::Vector{_PyVal}) =
-            ReactiveKernels._jax_fft(ctx, $(QuoteNode(kind)), args)
+            GlobalRef(ReactiveKernels, $(QuoteNode(native)))
     end
     if kind === :rfft
-        @eval @inline $native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $rule(x)
+        @eval @inline ReactiveKernels.$native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $rule(x)
     elseif kind in (:irfft, :brfft)
-        @eval @inline $native(x::Vector{Complex{T}}, d::Integer) where {T<:Union{Float32,Float64}} = $rule(x, d)
+        @eval @inline ReactiveKernels.$native(x::Vector{Complex{T}}, d::Integer) where {T<:Union{Float32,Float64}} = $rule(x, d)
     else
         real_rule = Symbol(rule, :_real)
         @eval begin
-            @inline $native(x::Vector{Complex{T}}) where {T<:Union{Float32,Float64}} = $rule(x)
-            @inline $native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $real_rule(x)
+            @inline ReactiveKernels.$native(x::Vector{Complex{T}}) where {T<:Union{Float32,Float64}} = $rule(x)
+            @inline ReactiveKernels.$native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $real_rule(x)
         end
     end
 end
@@ -218,9 +186,10 @@ end
 # `js_source` translates each transform, under any of its three names, with
 # the bundled one-dimensional FFT (`src/js_complex.jl`); no derivative is taken
 # there. Julia 1.14 rejects a function object in the overlay definition's
-# name position, so interpolate the qualified name for the public function.
-for (_, kind) in _KINDS,
-        g in (:(AbstractFFTs.$kind), Symbol(:_plain_, kind), Symbol(:_native_, kind))
+# name position, so interpolate the function's qualified name.
+for kind in ReactiveKernels.Emission.FOURIER_KINDS,
+        g in (:(AbstractFFTs.$kind), :(ReactiveKernels.$(Symbol(:_plain_, kind))),
+              :(ReactiveKernels.$(Symbol(:_native_, kind))))
     if kind in (:irfft, :brfft)
         @eval Base.Experimental.@overlay _JS_FFT_METHODS $g(x::Vector{ComplexF64}, d::Int) =
             Vector{Float64}(undef, d)
@@ -233,6 +202,26 @@ for (_, kind) in _KINDS,
     end
     @eval ReactiveKernels._js_function_call(ir::ReactiveKernels._JsIR, ::typeof($g), args, T) =
         ReactiveKernels._js_fft(ir, $(QuoteNode(kind)), args, T)
+end
+
+# `jax_source` translates each transform, as authored and as native lowering
+# names it, through `jnp.fft`.
+for kind in ReactiveKernels.Emission.FOURIER_KINDS,
+        f in (:(AbstractFFTs.$kind), :(ReactiveKernels.$(Symbol(:_native_, kind))))
+    @eval ReactiveKernels._jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal}) =
+        ReactiveKernels._jax_fft(ctx, $(QuoteNode(kind)), args)
+end
+
+# `cpp_source` translates each transform, as authored and as native lowering
+# names it, as a call of its rule, and the plain calls inside the rules' graphs
+# through pocketfft (`src/cpp_fft.jl`).
+for kind in ReactiveKernels.Emission.FOURIER_KINDS
+    for f in (:(AbstractFFTs.$kind), :(ReactiveKernels.$(Symbol(:_native_, kind))))
+        @eval ReactiveKernels._cpp_external_call(ctx, ::typeof($f), args) =
+            ReactiveKernels._cpp_fourier_call(ctx, $(QuoteNode(kind)), args)
+    end
+    @eval ReactiveKernels._cpp_external_call(ctx, ::typeof(ReactiveKernels.$(Symbol(:_plain_, kind))), args) =
+        ReactiveKernels._cpp_fft(ctx, $(QuoteNode(kind)), args)
 end
 
 end

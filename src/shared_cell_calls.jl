@@ -70,15 +70,18 @@ Base.isequal(a::_SameObject, b::_SameObject) = a.x === b.x
 # of a package or of the authoring module. Base's and Core's generic functions
 # (indexing, arithmetic, concatenation) cost about what their key costs, and
 # ReactiveKernels' own operations (plates, scans, derivative rules) are
-# structure the lowering reads, so neither is shared. One method for every
-# operation type: this runs for every recipe of every rebinding.
+# structure the lowering reads, so neither is shared. The transforms that stand
+# for AbstractFFTs' functions are calls of that package (`_native_transform`).
+# One method for every operation type: this runs for every recipe of every
+# rebinding.
 Base.@nospecializeinfer function _shared_call_op(@nospecialize(op))
     op isa _KernelSourceOp && return true
     # The `on_error = :ignore` twin of a call (error_policy.jl).
     op isa _IgnoredThrowFunction && return _shared_call_op(getfield(op, :f))
     op isa Function || return false
     root = Base.moduleroot(parentmodule(typeof(op)))
-    !(root === Base || root === Core || root === Base.moduleroot(@__MODULE__))
+    root === Base.moduleroot(@__MODULE__) && return _native_transform(op)
+    !(root === Base || root === Core)
 end
 
 # A value that is a few numbers: cheaper to compute than to key.

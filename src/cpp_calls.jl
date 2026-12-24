@@ -871,7 +871,7 @@ function _cpp_library_call(ctx, f, args)
     f === permutedims && return _cpp_permutedims(ctx, args)
     f in (_readonly_gather, _readonly_gather_runs, _gather_copy) && return _cpp_gather_call(ctx, f, args)
     f in (<<, >>, >>>) && return _cpp_shift(ctx, f, args)
-    f in _BIT_COUNTS && return _cpp_bit_count(ctx, f, args)
+    f in Emission.BIT_COUNTS && return _cpp_bit_count(ctx, f, args)
     f === div && return _cpp_integer_division(ctx, div, args)
     f === rem && return _cpp_rem(ctx, rem, args)
     # Of other operands (floats), these stay a recorded or provided source's.
