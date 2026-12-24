@@ -1,0 +1,108 @@
+module JAXDataPartTests
+# `prepare_data` ran whole statements of data only. A part of a statement or of a plate's
+# cell, `loggamma.(y .+ 1)` beside a parameter, was computed again at every call.
+
+using ReactiveKernels, Test
+using SpecialFunctions: loggamma
+include("jax_python.jl")
+
+const V = Vector{Float64}
+const M = Matrix{Float64}
+const B = [0.3, -0.2]
+const X = [1.0 0.5; 1.0 -1.5; 1.0 2.0; 1.0 0.0]
+const Y = [2.0, 0.0, 5.0, 1.0]
+const COUNTS = [2, 0, 5, 1]
+const CASES = NamedTuple[]
+check(name, kernel, args, have; data = have[2:end], grad = true) =
+    push!(CASES, (; name, kernel, args, have, data, want = :total, grad))
+
+@kernel poisson(b::V, X::M, y::V) = begin
+    eta = X * b
+    total = sum(y .* eta .- exp.(eta) .- loggamma.(y .+ 1))
+    return total
+end
+@kernel two_parts(b::V, X::M, y::V) = begin
+    eta = X * b
+    total = sum(loggamma.(y .+ 1) .* eta) + b[1] * sum(abs2, y) - b[2] * log(sum(y))
+    return total
+end
+@kernel normal_equations(b::V, X::M, y::V) = begin
+    total = b' * (X' * X) * b - 2 * sum(b .* (X' * y))
+    return total
+end
+@kernel cells(b::V, x::V, y::Vector{Int}) = begin
+    terms = plate(x, y, Ref(b)) do x, y, b
+        eta = b[1] + b[2] * x
+        y * eta - exp(eta) - loggamma(y + 1.0)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel named_cells(b::V, x::V, y::Vector{Int}) = begin
+    terms = plate(x, y, Ref(b)) do x, y, b
+        constant = loggamma(y + 1.0)
+        eta = b[1] + b[2] * x
+        y * eta - exp(eta) - constant
+    end
+    total = sum(terms)
+    return total
+end
+# A part of a lazy branch stays there: `log` of a negative number throws in Julia.
+@kernel guarded(b::V, x::V) = begin
+    terms = plate(x, Ref(b)) do x, b
+        x > 0 ? b[1] * log(x) : b[2] * x
+    end
+    total = sum(terms)
+    return total
+end
+@kernel throwing(b::V, y::V) = begin
+    total = b[1] * sum(log.(y))
+    return total
+end
+# A length of data stays a static size.
+@kernel sized(b::V, y::V) = begin
+    grid = b[1] .* collect(range(0.0, 1.0; length = length(y) + 1))
+    total = sum(grid) + b[2] * sum(y)
+    return total
+end
+# Two functions of one module share a part.
+@kernel names(b::V, y::V, total_data1::V) = begin
+    total = sum(b[1] .* loggamma.(y .+ 1)) + b[2] * sum(sqrt.(total_data1))
+    return total
+end
+check("a Poisson likelihood", poisson, (B, X, Y), (:b, :X, :y))
+check("two parts", two_parts, (B, X, Y), (:b, :X, :y))
+check("normal equations", normal_equations, (B, X, Y), (:b, :X, :y))
+check("columns that do not fit", poisson, (B, X, Y[1:3]), (:b, :X, :y))
+for (name, k) in ("a cell" => cells, "a named cell value" => named_cells)
+    check(name, k, (B, X[:, 2], COUNTS), (:b, :x, :y))
+    check("$name, no cells", k, (B, V(), Int[]), (:b, :x, :y))
+    check("$name, one count for all", k, (B, X[:, 2], [3]), (:b, :x, :y))
+    check("$name, columns that do not fit", k, (B, X[:, 2], COUNTS[1:3]), (:b, :x, :y))
+end
+check("a part of a branch", guarded, (B, [1.5, -1.0, 0.5]), (:b, :x))
+check("a part that throws", throwing, (B, [1.5, -1.0]), (:b, :y))
+check("a size of data", sized, (B, Y), (:b, :y))
+check("an input with a part's name", names, (B, Y, [1.0, 4.0]), (:b, :y, :total_data1))
+
+@testset "data-only parts give Julia's results" begin
+    rk_jax_test_cases(CASES)
+end
+
+kernel_text(k, have) = split(jax_source(k; have, want = :total, data = have[2:end]).text, "\ndef kernel(")[2]
+@testset "$name leaves the functions" for (name, k, have, gone) in (
+        ("a part", poisson, (:b, :X, :y), "gammaln"), ("two parts", two_parts, (:b, :X, :y), "gammaln"),
+        ("a matrix product", normal_equations, (:b, :X, :y), "X"),
+        ("a cell's part", cells, (:b, :x, :y), "gammaln"),
+        ("a cell's value", named_cells, (:b, :x, :y), "gammaln"))
+    @test !occursin(Regex("\\b$gone\\b"), kernel_text(k, have))
+end
+@testset "arithmetic on data stays" begin
+    @kernel shifted(b::V, y::V) = begin
+        total = sum((y .+ 1) .* b[1])
+        return total
+    end
+    @test occursin("(b, y)", kernel_text(shifted, (:b, :y))) || occursin("b, y", kernel_text(shifted, (:b, :y)))
+end
+
+end

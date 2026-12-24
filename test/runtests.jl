@@ -407,6 +407,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_joined_rows.jl",
     "test_jax_named_conditions.jl",
     "test_jax_row_statements.jl",
+    "test_jax_data_parts.jl",
     "test_jax_padded_ranges.jl",
     "test_jax_guarded_rows.jl",
     "test_jax_checked_conversions.jl",

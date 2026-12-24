@@ -3512,6 +3512,94 @@ function _jax_constant_failure(mod::_JaxModule, plans, excluded, e::JAXEmissionE
     nothing
 end
 
+# ---------------------------------------------------------------------------
+# The data-only parts of a statement.
+#
+# `sum(y .* eta .- exp.(eta) .- loggamma.(y .+ 1))` reads a parameter, so the statement
+# stays in the functions, but `loggamma.(y .+ 1)` is the same at every call. It becomes a
+# statement of its own, which `prepare_data` runs. `_kernel_split_nodes` says which parts
+# are worth it, as for native binding: arithmetic on data is not, and neither is a part of
+# a lazy branch, which only some calls run. A whole number stays, since the functions may
+# need it as a static size.
+
+# The id of part `i` of statement `r`: the same in every attempt to emit the module, and
+# apart from every graph recipe's id and the prefixes above.
+const _JAX_PART_BASE = -(Int(1) << 43)
+_jax_part_id(statement::Int, i::Int) = _JAX_PART_BASE - (statement << 8) - i
+_jax_prepared_part(T) = T isa Type && isconcretetype(T) &&
+    (T <: AbstractFloat || T <: Array{<:AbstractFloat} && ndims(T) <= 2)
+
+# `(; parts, rest)`: the recipes of the data-only parts of `r` and the statement reading
+# their values, which are new values of `g`, or `nothing`. `owned` holds the values of data
+# alone, `typeof_value` gives a value's type, and a part in `excluded` stays where it is.
+function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded::Set{Int}, typeof_value)
+    (r.effectful || !(0 <= r.id < Int(1) << 32) ||
+     all(v -> canon_id(g, v.id) in owned, r.inputs)) && return nothing
+    found = _partial_split_parts(r)
+    found === nothing && return nothing
+    native, nodes = found.native, found.split.nodes
+    record = getfield(native, :root)
+    length(nodes) < 256 && record isa _KernelSource && _source_native(record) === nothing &&
+        isempty(_source_captures(record)) || return nothing
+    data = Bool[!isempty(node.own) && all(p -> canon_id(g, r.inputs[p].id) in owned, node.own)
+                for node in nodes]
+    for (i, node) in enumerate(nodes)
+        data[i] && _each(k -> data[k] = false, node.kids)   # part of a larger one
+    end
+    any(data) || return nothing
+    token, mod = kernel_sourceop_token(r.op), _kernel_endpoint_source_module(r.op)
+    spelled = _kernel_collect_symbols!(Set{Symbol}(), r.source)
+    union!(spelled, (v.name for v in values(g.values)))
+    label = first(r.outputs).name
+    parts, names, taken = Recipe[], Symbol[], IdDict{Any,Any}()
+    for (i, node) in enumerate(nodes)
+        id = _jax_part_id(r.id, i)
+        data[i] && !(id in excluded) || continue
+        op = _KernelSourceOp(Val(Symbol(token, :_data, i)), Val(:fused), getfield(native, :wholes)[i],
+                             nothing, nothing, mod)
+        T = _partial_prefix_type(op, Any[typeof_value(r.inputs[p]) for p in node.own])
+        _jax_prepared_part(T) || continue
+        name = Symbol(label, :_data, length(names) + 1)
+        while name in spelled
+            name = Symbol(name, :_)
+        end
+        push!(names, name)
+        taken[node.expr] = name
+        push!(parts, Recipe(id, Tuple(r.inputs[p] for p in node.own), (value!(g, name, T),), op,
+                            r.cost, nothing, false, node.expr))
+    end
+    isempty(parts) && return nothing
+    body = _kernel_split_replace(r.source, taken)
+    ports = collect(Symbol, first(_kernel_split_spec(native)))
+    reads = Set(_kernel_free_ports(body, Set(ports)))
+    direct = Int[i for i in eachindex(ports) if ports[i] in reads]
+    op = _partial_source_op(token, :_rest, [ports[direct]; names], body, mod; form = kernel_sourceop_form(r.op))
+    op === nothing && return nothing
+    rest = Recipe(r.id, (r.inputs[direct]..., (only(x.outputs) for x in parts)...), r.outputs, op,
+                  r.cost, nothing, false, body)
+    (; parts, rest)
+end
+
+# `p` with the data-only parts of its statements as statements of their own, or `p` itself.
+# `split` holds the statements split for another function of the module, by recipe id.
+function _jax_split_statements(p::Plan, owned::Set{ValueId}, excluded::Set{Int}, types, split)
+    g = p.graph
+    owned = last(_partial_split(p, owned, excluded))
+    context = _bound_shape_context(p, types)
+    typeof_value(v) = _bound_shape_type(context, v)
+    recipes = Recipe[]
+    for r in p.recipes
+        s = r.op isa _KernelSourceOp && !(r.id in excluded) ?
+            get!(() -> _jax_split_statement(g, r, owned, excluded, typeof_value), split, r.id) : nothing
+        s === nothing ? push!(recipes, r) : append!(recipes, s.parts, (s.rest,))
+    end
+    length(recipes) == length(p.recipes) ? p : _partial_subplan(p, p.have, p.want, recipes)
+end
+_jax_graph_copy(g::Graph) = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
+                                  g.version, nothing, copy(g.checks))
+_jax_on_graph(p::Plan, g::Graph) =
+    Plan(g, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+
 """
     _jax_prepare_split(plans, data_ports) -> (; prefix, constants, residual)
 
@@ -3525,8 +3613,13 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                             cells = Dict{Int,Set{Int}}(), host_constants = Set{Int}(),
                             layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}(),
                             helper_names = Dict{Any,Any}())
+    g = _jax_graph_copy(first(plans).second[1].graph)
+    split = Dict{Int,Any}()
+    plans = [fname => (_jax_split_statements(_jax_on_graph(p, g),
+                           Set{ValueId}(canon_id(g, v.id) for v in p.have if v.name in data_ports), excluded,
+                           Dict(canon_id(g, v.id) => have_types[v.name] for v in p.have), split), w)
+             for (fname, (p, w)) in plans]
     p1 = first(plans).second[1]
-    g = p1.graph
     prefix = Recipe[]
     seen_recipes = Set{Int}()
     constants = Value[]
@@ -3626,11 +3719,21 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                     for (port, input) in _zip(body.have, r.inputs)
                     if canon_id(g, input.id) in dependent)
                 refused = Set{Int}(id for ((plate, id), _) in cell_reasons if plate == r.id)
-                pre_cell, _, _ = _partial_split(body, bound, refused)
                 types = Dict{ValueId,Any}()
                 for (port, T, iterated) in _zip(body.have, input_types, mapped)
                     types[canon_id(body.graph, port.id)] = iterated ? eltype(T) : _jax_unref(T)
                 end
+                if layout !== :chains && isempty(body.checks)
+                    whole = _jax_on_graph(body, _jax_graph_copy(body.graph))
+                    parted = _jax_split_statements(whole, bound, refused, types, Dict{Int,Any}())
+                    if parted !== whole
+                        body = parted
+                        r = Recipe(r.id, r.inputs, r.outputs,
+                                   _authored_plate_op((; plan = body), atomic, r.op.axis_checks),
+                                   r.cost, r.cse_key, r.effectful, r.source)
+                    end
+                end
+                pre_cell, _, _ = _partial_split(body, bound, refused)
                 for producer in pre_cell
                     ins = [canon_id(body.graph, v.id) for v in producer.inputs]
                     outs = [canon_id(body.graph, v.id) for v in producer.outputs]
@@ -3643,7 +3746,9 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                     # scan's `2:H` of a prepared `StaticInt`, it stays in the
                     # cell rather than crossing as a prepared copy (0.1.165).
                     if chain || (T !== Union{} && T <: AbstractVector{<:Integer} &&
-                                 !(T <: AbstractRange))
+                                 !(T <: AbstractRange)) ||
+                       (T !== Union{} && T <: AbstractFloat && _has_source(producer) &&
+                        _kernel_split_worthwhile(producer.source))
                         push!(get!(Set{Int}, cells, r.id), producer.id)
                     end
                     union!(bound, outs)
