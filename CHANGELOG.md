@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.293
+
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this.
+  - `Diagonal(w) * r` gave `NaN` where a weight of zero met an infinite entry of another row.
+    Julia multiplies each entry by its own weight, and so does the module now.
+  - `prepare_data` cut numbers off where Julia throws: `Int(0.5)`, `Int32(2e10)`, `Bool(2.0)`,
+    and a store of 0.5 into an array of integers.
+- Modules of `jax_source` are faster. Export a module again to get this.
+  - Loops: `for t in 2:n` with independent steps, a step that reads or updates its own entry
+    (`y[t] += v`), a step that writes with dots (`A[:, j] .= v`), and an array filled through
+    a view run their steps side by side.
+  - Generators: `sum(x[i] * y[i] for i in eachindex(x))` no longer looks up each entry.
+  - Indices: a mask that is data is searched once, by `prepare_data`. `r = 2:n; x[r]` is a
+    slice. Indices from `eachindex`, `axes` and `1:n` in a scan or plate are checked while JAX
+    traces. `counts[f(x)] += v` computes `f(x)` once.
+  - Rows: windows and groups given by a vector of offsets are as wide as the widest one, and
+    a column of a matrix per cell is as long as its rows. Ragged cells that call `loggamma`,
+    `sin`, `erf` and similar functions run side by side.
+  - Scans: work that every step repeats runs once, before the scan.
+  - Matrices: `Diagonal` scales rows or columns, and longer products are multiplied in the
+    order that Julia chooses.
+  - `prepare_data` translates `A .= x`, `A[:, j] .= x` and writes through views, so statements
+    with them leave the JAX functions.
+- The last digits can differ from older modules: products of three or more matrices follow
+  Julia's order, and `prepare_data` computes `x^3` as `x * x * x`, as Julia does.
+
 ## 0.2.292
 
 - **Fixed, wrong results:** a local function of a `jax_source` module reads the variables
