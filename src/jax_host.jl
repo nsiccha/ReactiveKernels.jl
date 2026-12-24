@@ -3532,7 +3532,8 @@ _jax_prepared_part(T) = T isa Type && isconcretetype(T) &&
 # `(; parts, rest)`: the recipes of the data-only parts of `r` and the statement reading
 # their values, which are new values of `g`, or `nothing`. `owned` holds the values of data
 # alone, `typeof_value` gives a value's type, and a part in `excluded` stays where it is.
-function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded::Set{Int}, typeof_value)
+# A part is named after the statement, or after `label` where that has no authored name.
+function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded::Set{Int}, typeof_value, label)
     (r.effectful || !(0 <= r.id < Int(1) << 32) ||
      all(v -> canon_id(g, v.id) in owned, r.inputs)) && return nothing
     found = _partial_split_parts(r)
@@ -3550,7 +3551,8 @@ function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded
     token, mod = kernel_sourceop_token(r.op), _kernel_endpoint_source_module(r.op)
     spelled = _kernel_collect_symbols!(Set{Symbol}(), r.source)
     union!(spelled, (v.name for v in values(g.values)))
-    label = first(r.outputs).name
+    name = first(r.outputs).name
+    label !== nothing && occursin('#', String(name)) || (label = name)
     parts, names, taken = Recipe[], Symbol[], IdDict{Any,Any}()
     for (i, node) in enumerate(nodes)
         id = _jax_part_id(r.id, i)
@@ -3582,7 +3584,7 @@ end
 
 # `p` with the data-only parts of its statements as statements of their own, or `p` itself.
 # `split` holds the statements split for another function of the module, by recipe id.
-function _jax_split_statements(p::Plan, owned::Set{ValueId}, excluded::Set{Int}, types, split)
+function _jax_split_statements(p::Plan, owned::Set{ValueId}, excluded::Set{Int}, types, split; label = nothing)
     g = p.graph
     owned = last(_partial_split(p, owned, excluded))
     context = _bound_shape_context(p, types)
@@ -3590,7 +3592,7 @@ function _jax_split_statements(p::Plan, owned::Set{ValueId}, excluded::Set{Int},
     recipes = Recipe[]
     for r in p.recipes
         s = r.op isa _KernelSourceOp && !(r.id in excluded) ?
-            get!(() -> _jax_split_statement(g, r, owned, excluded, typeof_value), split, r.id) : nothing
+            get!(() -> _jax_split_statement(g, r, owned, excluded, typeof_value, label), split, r.id) : nothing
         s === nothing ? push!(recipes, r) : append!(recipes, s.parts, (s.rest,))
     end
     length(recipes) == length(p.recipes) ? p : _partial_subplan(p, p.have, p.want, recipes)
@@ -3725,7 +3727,8 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                 end
                 if layout !== :chains && isempty(body.checks)
                     whole = _jax_on_graph(body, _jax_graph_copy(body.graph))
-                    parted = _jax_split_statements(whole, bound, refused, types, Dict{Int,Any}())
+                    parted = _jax_split_statements(whole, bound, refused, types, Dict{Int,Any}();
+                                                   label = first(r.outputs).name)
                     if parted !== whole
                         body = parted
                         r = Recipe(r.id, r.inputs, r.outputs,

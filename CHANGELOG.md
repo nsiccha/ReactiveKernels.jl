@@ -38,6 +38,13 @@ are recorded in the git history only.
   from several inputs. The module searched for them at every call.
 - A branch on data runs only the arm that each cell takes also where the condition has a name,
   `censored = y <= lo`.
+- `prepare_data` computes the data-only part of a statement or of a plate's cell that also reads
+  a parameter, such as `loggamma.(y .+ 1)` in a Poisson likelihood. The functions computed it at
+  every call. The part is one more input of theirs, `total_data1` for a statement `total = ...`,
+  which `prepare_data` returns with the others.
+- A plate over rows of different lengths that sums an inner plate runs only the entries that
+  exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
+  statement made every row as long as the longest.
 
 ## 0.2.301
 

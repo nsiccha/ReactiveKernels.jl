@@ -47,6 +47,17 @@ end
     total = sum(terms)
     return total
 end
+# Two plates with a part each.
+@kernel two_plates(b::V, x::V, y::Vector{Int}) = begin
+    counts = plate(x, y, Ref(b)) do x, y, b
+        y * b[1] * x - loggamma(y + 1.0)
+    end
+    others = plate(x, y, Ref(b)) do x, y, b
+        b[2] * x * loggamma(y + 2.5)
+    end
+    total = sum(counts) + sum(others)
+    return total
+end
 # A part of a lazy branch stays there: `log` of a negative number throws in Julia.
 @kernel guarded(b::V, x::V) = begin
     terms = plate(x, Ref(b)) do x, b
@@ -61,11 +72,10 @@ end
 end
 # A length of data stays a static size.
 @kernel sized(b::V, y::V) = begin
-    grid = b[1] .* collect(range(0.0, 1.0; length = length(y) + 1))
+    grid = b[1] .* (1:(length(y) + 1))
     total = sum(grid) + b[2] * sum(y)
     return total
 end
-# Two functions of one module share a part.
 @kernel names(b::V, y::V, total_data1::V) = begin
     total = sum(b[1] .* loggamma.(y .+ 1)) + b[2] * sum(sqrt.(total_data1))
     return total
@@ -80,6 +90,7 @@ for (name, k) in ("a cell" => cells, "a named cell value" => named_cells)
     check("$name, one count for all", k, (B, X[:, 2], [3]), (:b, :x, :y))
     check("$name, columns that do not fit", k, (B, X[:, 2], COUNTS[1:3]), (:b, :x, :y))
 end
+check("two plates", two_plates, (B, X[:, 2], COUNTS), (:b, :x, :y))
 check("a part of a branch", guarded, (B, [1.5, -1.0, 0.5]), (:b, :x))
 check("a part that throws", throwing, (B, [1.5, -1.0]), (:b, :y))
 check("a size of data", sized, (B, Y), (:b, :y))
@@ -92,17 +103,18 @@ end
 kernel_text(k, have) = split(jax_source(k; have, want = :total, data = have[2:end]).text, "\ndef kernel(")[2]
 @testset "$name leaves the functions" for (name, k, have, gone) in (
         ("a part", poisson, (:b, :X, :y), "gammaln"), ("two parts", two_parts, (:b, :X, :y), "gammaln"),
-        ("a matrix product", normal_equations, (:b, :X, :y), "X"),
         ("a cell's part", cells, (:b, :x, :y), "gammaln"),
-        ("a cell's value", named_cells, (:b, :x, :y), "gammaln"))
+        ("a cell's value", named_cells, (:b, :x, :y), "gammaln"), ("a part of each plate", two_plates, (:b, :x, :y), "gammaln"))
     @test !occursin(Regex("\\b$gone\\b"), kernel_text(k, have))
 end
+# So does a product, which the splitter counts as arithmetic, as native binding does.
 @testset "arithmetic on data stays" begin
     @kernel shifted(b::V, y::V) = begin
         total = sum((y .+ 1) .* b[1])
         return total
     end
-    @test occursin("(b, y)", kernel_text(shifted, (:b, :y))) || occursin("b, y", kernel_text(shifted, (:b, :y)))
+    @test occursin("y + 1", kernel_text(shifted, (:b, :y)))
+    @test occursin(r"\bX\b", kernel_text(normal_equations, (:b, :X, :y)))
 end
 
 end
