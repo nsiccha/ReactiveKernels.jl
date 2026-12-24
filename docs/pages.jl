@@ -60,6 +60,7 @@ const SITE_PAGES = [
         "JAX ODE solves" => "jax-ode.md",
         "WebGPU shaders" => "webgpu.md",
         "WebGPU: populations, lists and records" => "webgpu-populations.md",
+        "WebGPU on your device" => "webgpu-timing.md",
         "Derivative graphs" => "manual-derivative-rules.md",
     ],
     "Examples" => [

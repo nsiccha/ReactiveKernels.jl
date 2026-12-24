@@ -93,6 +93,10 @@ are recorded in the git history only.
 - `DeviceGradient` takes vectors of a list and lists beside the parameters, and densities
   that make a list with a comprehension or a `plate`.
 - `ProceduresDevice.OnArrays` no longer writes to the vectors of an example list.
+- The guide has a page, [WebGPU on your device](docs/src/webgpu-timing.md),
+  with a button that times one kernel in the reader's browser: as a shader, and
+  as WebAssembly on one core and on all of them. The documentation build
+  compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
 
 ## 0.2.287
 
