@@ -320,3 +320,30 @@ end
         @test warm_bytes(gradient!, g, q, y) == 0
     end
 end
+
+# A kernel that a loop calls has a joined loop of its own. Its array still counts
+# as its own, so the loop keeps it from one pass to the next.
+@kernel joined_child(a::Vector{Float64}, b::Vector{Float64}) = begin
+    y = a .- 2 .* b
+    s = sum(abs2, a)
+end
+@kernel joined_child_loop(points::Matrix{Float64}, b::Vector{Float64}) = begin
+    out = begin
+        out = zeros(size(points, 2))
+        for k in axes(points, 2)
+            r = joined_child(points[:, k], b)
+            r = joined_child(r.y, b)
+            out[k] = r.s
+        end
+        out
+    end
+end
+@testset "joined loops: a kernel that a loop calls" begin
+    points, b = [sin(i + 2j) for i in 1:4, j in 1:6], cos.(1:4)
+    @test joined_loops(prepare_nonallocating(joined_child, b, b)) == 1
+    k = prepare_nonallocating(joined_child_loop, points, b)
+    for scale in (1.0, -0.5)
+        @test k(scale .* points, b) ≈ [sum(abs2, scale .* p .- 2 .* b) for p in eachcol(points)]
+    end
+    @test warm_bytes(k, points, b) == 0
+end

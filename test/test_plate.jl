@@ -33,6 +33,15 @@ function _names_recipe(statement, k::Int)
         occursin("__constants__[$k]", text)
 end
 
+# The statements of `k`'s program before its loops, and the loops: a direct one
+# for arrays and one for any other argument.
+_loops(x) = x isa Expr ? x.head === :for ? Any[x] : mapreduce(_loops, vcat, x.args; init = Any[]) : Any[]
+function _around_loops(k)
+    body = code_expr(k).args[2].args
+    at = something(findfirst(s -> !isempty(_loops(s)), body), length(body) + 1)
+    body[1:(at - 1)], mapreduce(_loops, vcat, body[at:end]; init = Any[])
+end
+
 @testset "plate: graph dependencies determine broadcast-axis frequency" begin
     graph = Graph()
     x = value!(graph, :x, Float64)
@@ -221,16 +230,13 @@ _plate_call(k, xs, μ, logσ) = k(xs, μ, logσ)
     @testset "invariant `exp(logσ)` is hoisted ABOVE the loop (Stan-parity)" begin
         # Recipe 1 is `σ = exp(logσ)`. It must be emitted once, above the
         # loop, and NOT recomputed per element.
-        body = code_expr(k).args[2].args
-        fori = findfirst(s -> s isa Expr && s.head === :for, body)
-        @test fori !== nothing
-        pre = body[1:(fori - 1)]
-        loopbody = body[fori].args[2].args
+        pre, loops = _around_loops(k)
+        @test !isempty(loops)
         @test any(s -> _names_recipe(s, 1), pre)
-        @test !any(s -> _names_recipe(s, 1), loopbody)
+        @test !any(s -> _names_recipe(s, 1), loops)
         # The batch-dependent recipes DO run in the loop.
-        @test any(s -> _names_recipe(s, 2), loopbody)
-        @test any(s -> _names_recipe(s, 3), loopbody)
+        @test all(s -> _names_recipe(s, 2), loops)
+        @test all(s -> _names_recipe(s, 3), loops)
     end
 
     @testset "no per-element materialization (allocation is O(1) in the batch)" begin
@@ -264,13 +270,10 @@ _plate_call(k, xs, μ, logσ) = k(xs, μ, logσ)
             sum(-0.5 * log(2π) - logσ - 0.5 * ((xs[i] - μs[i]) / exp(logσ))^2
                 for i in eachindex(xs))
 
-        body = code_expr(km).args[2].args
-        fori = findfirst(s -> s isa Expr && s.head === :for, body)
-        pre = body[1:(fori - 1)]
-        loopbody = body[fori].args[2].args
+        pre, loops = _around_loops(km)
         # The shared-scale recipe is hoisted once; both batched ports are indexed.
         @test any(s -> _names_recipe(s, 1), pre)
-        @test !any(s -> _names_recipe(s, 1), loopbody)
+        @test !any(s -> _names_recipe(s, 1), loops)
     end
 
     @testset "collect mode (reduce=nothing) — per-observation vector, hoisted" begin
@@ -291,9 +294,8 @@ _plate_call(k, xs, μ, logσ) = k(xs, μ, logσ)
         ks = plate(plate_nlogpdf; have = (:x, :μ, :logσ), want = :ld, batched = (:x,))
         @test sum(got) ≈ ks(xs, μ, logσ)
 
-        body = code_expr(kv).args[2].args
-        fori = findfirst(s -> s isa Expr && s.head === :for, body)
-        @test any(s -> _names_recipe(s, 1), body[1:(fori - 1)])
-        @test !any(s -> _names_recipe(s, 1), body[fori].args[2].args)
+        pre, loops = _around_loops(kv)
+        @test any(s -> _names_recipe(s, 1), pre)
+        @test !isempty(loops) && !any(s -> _names_recipe(s, 1), loops)
     end
 end

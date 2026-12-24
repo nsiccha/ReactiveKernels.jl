@@ -627,7 +627,9 @@ end
             end
         end
     end
+    # Nor has `mapreduce(f, +, xs; init)` a JAX translation, for any `f`.
     for (name, spec, reference, gradient) in ELEMENT_CASES
+        name === :elem_folded && continue
         source = jax_source(spec; want=:result)
         if rk_jax_available()
             xs, a = [1.0, -2.0, 3.0], 0.5

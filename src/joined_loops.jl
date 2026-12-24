@@ -103,6 +103,12 @@ arguments is written (`_ad_na_write_targets`).
     end
 end
 
+# The arrays among the arguments of a `_joined_run!` call, or `nothing` for any
+# other expression. The call returns them and numbers, and none of its operands.
+_joined_buffers(ex) = Meta.isexpr(ex, :call) && first(ex.args) == GlobalRef(@__MODULE__, :_joined_run!) ?
+    ex.args[4:(3 + _joined_steps(ex.args[2]))] : nothing
+_joined_steps(::_JoinedLoop{Steps}) where {Steps} = fieldcount(Steps)
+
 # The loop, in a call of its own with nothing beside it: Enzyme then runs it and
 # its reverse in one pass over the rows.
 @noinline @generated function _joined_rows!(::_JoinedLoop{Steps,Elements,Sums,Totals}, n::Int,

@@ -4177,8 +4177,9 @@ function _nonalloc_holds_no_references(@nospecialize(T), depth::Int = 0)
     all(F -> _nonalloc_holds_no_references(F, depth + 1), fieldtypes(T))
 end
 
-# The storage the value of `ex` may share: its own buffer for a step's call,
-# everything its operands may share for any other expression.
+# The storage the value of `ex` may share: its own buffer for a step's call, the
+# buffers it filled for a joined loop, everything its operands may share for any
+# other expression.
 function _nonalloc_reached(origins::Dict{Symbol,Set{Any}}, ops_length::Int, ex)
     reached = Set{Any}()
     _nonalloc_reached!(reached, origins, ops_length, ex)
@@ -4192,7 +4193,8 @@ function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int, ex)
         if j !== nothing
             push!(reached, j)
         else
-            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, a), ex.args)
+            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, a),
+                    something(_joined_buffers(ex), ex.args))
         end
     end
     reached
