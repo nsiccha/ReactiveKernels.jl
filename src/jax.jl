@@ -8194,7 +8194,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     args = _jax_float_operands(ctx, f, args)
     args = _jax_bool_operands(f, args)
     any(a -> !a.static, args) && (args = map(a -> _jax_float_static(ctx, a), args))
-    args = _jax_literal_operands(ctx, f, args)
+    args = _jax_double_beside_single(ctx, f, _jax_literal_operands(ctx, f, args))
     if haskey(_JAX_INFIX, f)
         op = _JAX_INFIX[f]
         length(args) == 1 && f === (-) &&
@@ -8384,6 +8384,29 @@ function _jax_float_static(ctx::_JaxContext, a::_PyVal)
     code = _host_float_value(a.code, a.T)
     code == a.code ? a : _PyVal(code, a.T, true, a.extent, a.limit, a.padded, a.origin, a.field_extents)
 end
+
+# Julia computes `0.1 * y` of a `Float32` y as a `Float64`. A Python number, a literal or an
+# input that the caller gives as one, has no dtype of its own beside an array: JAX and NumPy
+# would take the array's and compute in single precision. Beside a value of a smaller float
+# type, a `Float64` number is written with its dtype. The base of a power is converted instead,
+# whose exponent may be a literal that the translation reads (`_jax_power_code`).
+function _jax_double_beside_single(ctx::_JaxContext, f, args::Vector{_PyVal})
+    _jax_float_type() === Float64 && any(a -> _jax_is_single(a) && !a.static, args) || return args
+    api = ctx.host === nothing ? "jnp" : "np"
+    if f === (^) && length(args) == 2 && args[2].T === Float64 && args[2].static
+        x = first(args)
+        T = x.T <: AbstractArray ? Array{Float64,ndims(x.T)} : Float64
+        return [_PyVal(api * ".asarray(" * x.code * ", dtype=" * api * ".float64)", T, false, x.extent,
+                       x.limit, x.padded, nothing), args[2]]
+    end
+    map(args) do a
+        a.T === Float64 || return a
+        _PyVal(api * ".float64(" * a.code * ")", Float64, a.static, a.extent, a.limit, a.padded, a.origin,
+               a.field_extents)
+    end
+end
+_jax_is_single(a::_PyVal) = (E = a.T isa Type ? _jax_eltype(a.T) : nothing;
+                             E isa Type && E !== Union{} && E <: Union{Float32,Float16,ComplexF32})
 
 # A call on scalars is its elementwise form. A call with an array argument
 # has Julia's array semantics (`exp(A)` is the matrix exponential), except the
@@ -11321,6 +11344,7 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     if direct_char && (haskey(_JAX_INFIX, f) || f === (*) || f === (^) ||
        _jax_elementwise_name(ctx, f, scalars) !== nothing)
         any(a -> !a.static, padded) && (padded = map(a -> _jax_float_static(ctx, a), padded))
+        padded = _jax_double_beside_single(ctx, f, padded)
         v = if f === (*)
             _PyVal(_jax_product_code(ctx, padded), E)
         elseif f === (^)
