@@ -50,6 +50,7 @@ const SITE_PAGES = [
         "JAX array operations and loops" => "jax-array-loops.md",
         "Loops with independent steps in JAX" => "jax-independent-loops.md",
         "JAX matrices of varying size" => "jax-matrices.md",
+        "Integers in JAX data" => "jax-data.md",
         "JAX host preparation" => "jax-host.md",
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",

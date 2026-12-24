@@ -3766,12 +3766,117 @@ def _rk_keyword_inputs(data, names):
     return tuple(data[n] for n in names)
 """
 
+# Raw integers and `Bool`s are checked before they are cast. `path` names the entry in
+# the error: a string, or a tuple of strings and row numbers (`("rows", 2)`).
+const _HOST_INTEGER_NAMES =
+    ("_rk_integers", "_rk_integer", "_rk_integer_range", "_rk_integer_holds", "_rk_integer_refused")
+const _HOST_INTEGERS = """
+def _rk_integers(value, path, type_name, dtype):
+    # Raw data declared as an array of the integer type or Bool `type_name`, at its dtype.
+    # Another width and whole floats are cast. A number the type does not hold raises:
+    # NumPy's cast alone makes 1.5 a 1, and 300 a 44 in a UInt8.
+    raw = np.asarray(value)
+    if raw.dtype.kind not in "biu" and not hasattr(value, "dtype"):
+        # A list with floats among its integers would round them all to float64.
+        raw = np.asarray(value, dtype=object)
+    if np.can_cast(raw.dtype, dtype, "safe"):
+        return np.asarray(raw, dtype=dtype)
+    low, high = _rk_integer_range(dtype)
+    if raw.dtype.kind in "iuf":
+        # A float holds the power of two `high + 1` exactly; `high` would round up to it.
+        with np.errstate(all="ignore"):
+            held = (raw >= low) & (raw < high + 1)
+            if raw.dtype.kind == "f":
+                held = held & (raw == np.trunc(raw))
+    else:
+        held = np.array([_rk_integer_holds(x, low, high) for x in raw.flat], dtype=bool).reshape(raw.shape)
+    if not np.all(held):
+        at = tuple(np.argwhere(~held)[0])
+        _rk_integer_refused(raw[at], (*path, *at), type_name)
+    return np.asarray(raw, dtype=dtype)
+
+
+def _rk_integer(value, path, type_name, dtype):
+    # One raw number, checked as `_rk_integers` checks an array. An integer stays the value
+    # it was given as. `dtype` is None for a type without one (BigInt): any whole number.
+    raw = value if hasattr(value, "dtype") else np.asarray(value)
+    kinds = "b" if dtype is np.bool_ else "iu"
+    if raw.ndim or raw.dtype.kind in kinds and (dtype is None or np.can_cast(raw.dtype, dtype, "safe")):
+        return value
+    x = raw.item()
+    if not _rk_integer_holds(x, *_rk_integer_range(dtype)):
+        _rk_integer_refused(x, path, type_name)
+    return value if raw.dtype.kind in kinds else bool(x) if dtype is np.bool_ else int(x)
+
+
+def _rk_integer_range(dtype):
+    if dtype is None:
+        return -np.inf, np.inf
+    return (0, 1) if dtype is np.bool_ else (int(np.iinfo(dtype).min), int(np.iinfo(dtype).max))
+
+
+def _rk_integer_holds(x, low, high):
+    # Text is left to the cast, which reads an integer from it or raises. As a Bool, any
+    # text is true, also "0".
+    if isinstance(x, (str, bytes)):
+        return high != 1
+    try:
+        return bool(int(x) == x and low <= x <= high)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _rk_integer_refused(x, path, type_name):
+    name = "".join(p if isinstance(p, str) else "[%d]" % p for p in path)
+    raise ValueError("`%s` is %r, which %s does not hold" % (
+        name, x.item() if isinstance(x, np.generic) else x, type_name))
+"""
+
+# The path of an entry of the raw data: Python's name of the input, then `.m` for a field,
+# `[0]` for a position and, as a `Symbol`, the local that counts the rows. Joined strings
+# stay one string.
+_host_path(path::Tuple, part::String) = !isempty(path) && last(path) isa String ?
+    (Base.front(path)..., last(path) * part) : (path..., part)
+_host_path(path::Tuple, row::Symbol) = (path..., row)
+_host_path(::Nothing, _) = nothing
+function _host_path_text(path::Tuple)
+    # Julia escapes `$` in a string, Python does not.
+    parts = [p isa Symbol ? String(p) : replace(repr(p), "\\\$" => "\$") for p in path]
+    length(parts) == 1 ? only(parts) : "(" * join(parts, ", ") * ")"
+end
+
+# Whether raw data of type `T` hold integers to check. A struct counts as one that may.
+_host_checked(@nospecialize(T)) = T isa Type && T !== Union{} &&
+    (T <: Integer || _record_struct(T) || T <: AbstractArray && _host_checked(eltype(T)) ||
+     T <: Union{Tuple,NamedTuple} && isconcretetype(T) && any(_host_checked, fieldtypes(T)))
+
+# Raw data `code`, an array of the element type `E` or, with `scalar`, one value of it.
+function _host_numbers!(ctx::_JaxContext, code::AbstractString, @nospecialize(E), path; scalar::Bool = false)
+    dtype = _host_dtype(E)
+    path !== nothing && E <: Integer ||
+        return scalar ? code : "np.asarray(" * code * ", dtype=" * dtype * ")"
+    _jax_module_helper!(ctx.mod, "_rk_integers", _HOST_INTEGERS)
+    union!(ctx.mod.used, _HOST_INTEGER_NAMES)
+    scalar && E !== Bool && !haskey(_JAX_INTEGER_DTYPES, E) && (dtype = "None")
+    (scalar ? "_rk_integer(" : "_rk_integers(") * code * ", " * _host_path_text(path) * ", " *
+        repr(string(E)) * ", " * dtype * ")"
+end
+# The list of the rows of `code`, each named `row` and read by `read(path)`. The rows are
+# counted only where an error can name them.
+function _host_input_rows(read, ctx::_JaxContext, code::AbstractString, row::AbstractString, path)
+    path === nothing && return "[" * read(nothing) * " for " * row * " in " * code * "]"
+    i = _jax_fresh(ctx, :i)
+    "[" * read(_host_path(path, Symbol(i))) * " for " * i * ", " * row * " in enumerate(" * code * ")]"
+end
+
 # A raw `prepare_data` input as the host code reads it: a numeric array as a
 # NumPy array of its element type, a ragged one as a list of them, and a named
 # tuple (the value of a definition without a host translation, `g =
 # prep(labels)`) as the tuple of its fields, each read the same way. Returns
-# the expression; a named tuple's fields are read into a local first.
-function _host_input!(ctx::_JaxContext, code::AbstractString, @nospecialize(T))
+# the expression; a named tuple's fields are read into a local first. `path`
+# (`_host_path`) names the caller's data. A value that `prepare_data` computed
+# has none, and its integers are cast unchecked.
+function _host_input!(ctx::_JaxContext, code::AbstractString, @nospecialize(T), path = nothing)
     if T === Char || _stored_array(T) && T <: AbstractArray{Char}
         helper = _jax_helper!(ctx, "_rk_char_input", raw"""
 def _rk_char_input(value):
@@ -3787,28 +3892,41 @@ def _rk_char_input(value):
         return "(np.asarray(" * code * ") if np.asarray(" * code * ").dtype == np.uint32 else " *
                "np.vectorize(" * helper * ", otypes=[np.uint32])(np.asarray(" * code * ", dtype=object)))"
     end
-    _jax_nested_rows(T) && return "[[np.asarray(row, dtype=" * _host_dtype(_jax_nested_eltype(T)) *
-        ") for row in group] for group in " * code * "]"
-    _jax_ragged(T) && return "[np.asarray(a, dtype=" * _host_dtype(eltype(eltype(T))) *
-        ") for a in " * code * "]"
+    _host_checked(T) || (path = nothing)
+    if _jax_nested_rows(T)
+        E = _jax_nested_eltype(T)
+        return _host_input_rows(ctx, code, "group", path) do group_path
+            _host_input_rows(at -> _host_numbers!(ctx, "row", E, at), ctx, "group", "row", group_path)
+        end
+    end
+    _jax_ragged(T) &&
+        return _host_input_rows(at -> _host_numbers!(ctx, "a", eltype(eltype(T)), at), ctx, code, "a", path)
     if _host_tuple_vector(T)
         E = eltype(T)
-        helper, _ = _host_nested_function!(ctx, :record, [:row], [E], () ->
-            _PyVal(_host_input!(ctx, ctx.locals[:row].code, E), E, true))
+        counted = path === nothing ? Symbol[] : [:i]
+        helper, _ = _host_nested_function!(ctx, :record, [:row; counted], Any[E; fill(Int, length(counted))], () -> begin
+            at = isempty(counted) ? nothing : _host_path(path, Symbol(ctx.locals[:i].code))
+            _PyVal(_host_input!(ctx, ctx.locals[:row].code, E, at), E, true)
+        end)
         row = _jax_fresh(ctx, :row)
-        return "[" * helper * "(" * row * ") for " * row * " in " * code * "]"
+        return _host_input_rows(ctx, code, row, path) do at
+            helper * "(" * row * (at === nothing ? "" : ", " * String(last(at))) * ")"
+        end
     end
-    _jax_is_array(T) && return "np.asarray(" * code * ", dtype=" * _host_dtype(eltype(T)) * ")"
+    _jax_is_array(T) && return _host_numbers!(ctx, code, eltype(T), path)
     if T isa Type && T <: Tuple && isconcretetype(T) || _record_struct(T)
-        parts = [_host_input!(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k))
+        parts = [_host_input!(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k),
+                              _host_path(path, T <: Tuple ? "[" * string(k - 1) * "]" : "." * String(fieldname(T, k))))
                  for k in 1:fieldcount(T)]
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     end
+    T isa Type && T <: Integer && return _host_numbers!(ctx, code, T, path; scalar = true)
     T isa Type && T <: NamedTuple && isconcretetype(T) || return code
     fields = _jax_fresh(ctx, occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ?
                              Symbol(code, :_fields) : :fields)
     _jax_emit!(ctx, fields * " = " * _jax_named_fields!(ctx.mod, code, T))
-    parts = [_host_input!(ctx, fields * "[" * string(k - 1) * "]", fieldtype(T, k))
+    parts = [_host_input!(ctx, fields * "[" * string(k - 1) * "]", fieldtype(T, k),
+                          _host_path(path, "." * String(fieldname(T, k))))
              for k in 1:fieldcount(T)]
     "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
 end
@@ -3850,9 +3968,9 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
                         ", (" * py_tuple(repr.(param_names[keyword])) * "))")
     end
     known = Dict{Symbol,_PyVal}()
-    for (v, T, param) in _zip(params, raw_types, input_locals)
+    for (v, T, param, name) in _zip(params, raw_types, input_locals, param_names)
         known[v.name] = _PyVal(param, T, true)
-        code = _host_input!(ctx, param, T)
+        code = _host_input!(ctx, param, T, (name,))
         code == param || _jax_emit!(ctx, param * " = " * code)
     end
     # The data definitions, in order, over the parameters and the definitions

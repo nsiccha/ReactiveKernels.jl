@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.312
+
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this.
+  `prepare_data` computed with another number than it was given where the kernel declares an
+  integer or `Bool`. It cut 1.5 off to 1 in arrays and most scalars, used 1.5 for other
+  scalars and for fields of records, and read 300 in an array of `UInt8` as 44. It now raises
+  a `ValueError` that names the entry, `` `cfg.m` is 1.5, which Int64 does not hold ``. The
+  text `"0"` for a `Bool`, which was true, raises as well. A single number or a list entry out
+  of range, such as -1 for a `UInt8`, raised an `OverflowError` without a name and now raises
+  this `ValueError`. Casts that keep the number remain: whole floats, other widths, and 0 or 1
+  for a `Bool`.
+
 ## 0.2.311
 
 - **Fixed:** a script can again give a variable the name of a kernel's input when
