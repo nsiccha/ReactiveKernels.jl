@@ -27,13 +27,12 @@ are recorded in the git history only.
 - **Breaking:** `@kernel` refuses a statement that writes into an array it did
   not make: another statement's, an input of the kernel, or one that comes from
   outside a scan step or a plate cell. A scan step that writes into its carry is
-  one of them. A write into another statement's array
-  could give a wrong number without a message, and a write into an input changed
-  the caller's array in native Julia, while `cpp_source` refused it. In a step
-  with `buf = copy(w)` and `s = begin buf[1] += item; sum(buf) end`, `buf` was
-  made once for all steps, so the second step found the first one's change:
-  `[4.0, 11.0]` where the loop gives `[4.0, 10.0]`. The message names the
-  statement and the array.
+  one of them. A write into another statement's array could give a wrong number
+  without a message, and a write into an input changed the caller's array in
+  native Julia, while `cpp_source` refused it. In a step with `buf = copy(w)` and
+  `s = begin buf[1] += item; sum(buf) end`, `buf` was made once for all steps, so
+  the second step found the first one's change: `[4.0, 11.0]` where the loop
+  gives `[4.0, 10.0]`. The message names the statement and the array.
 
   **What to change:** make the array and write into it in one statement, for
   example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
