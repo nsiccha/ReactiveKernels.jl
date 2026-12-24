@@ -676,10 +676,10 @@ def _rk_checked_rows(position, arrays, axes, steps, count, reach=None, ordered=F
             return taken(rows)
         return jax.lax.cond(step <= reach, taken, skipped, rows)
     rows, checks = _rk_steps(run, arrays, axes, steps, ordered)
-    return rows, _rk_first_failure(checks)
+    return rows, _rk_first_failed_step(checks)
 """
-const _JAX_FIRST_FAILURE = """
-def _rk_first_failure(checks):
+const _JAX_FIRST_FAILED_STEP = """
+def _rk_first_failed_step(checks):
     # The checks of a loop's steps, one value per step each, as one check each.
     held = [k for k, check in enumerate(checks) if check is not None]
     if not held:
@@ -708,7 +708,7 @@ def _rk_recurring_rows(position, arrays, axes, steps, count, before, state):
     rows = tuple(jnp.moveaxis(array, axis, 0) for array, axis in zip(arrays, axes))
     (_, state), (rows, checks) = jax.lax.scan(run, (before(), state), (jnp.arange(1, steps + 1), rows))
     rows = tuple(jnp.moveaxis(new, 0, axis) for new, axis in zip(rows, axes))
-    return rows, state, _rk_first_failure(checks)
+    return rows, state, _rk_first_failed_step(checks)
 """
 
 # The name a loop's body indexes with: its variable, or the position's name in
@@ -1029,7 +1029,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
     mapped = _jax_fresh(ctx, :mapped_rows)
     left = recurring ? _jax_fresh(ctx, :loop_state) : ""
     recurring || _jax_helper!(ctx, "_rk_steps", _JAX_STEPS)
-    (recurring || !isempty(checks)) && _jax_helper!(ctx, "_rk_first_failure", _JAX_FIRST_FAILURE)
+    (recurring || !isempty(checks)) && _jax_helper!(ctx, "_rk_first_failed_step", _JAX_FIRST_FAILED_STEP)
     if isempty(checks) && !recurring
         _jax_emit!(ctx, mapped * " = " * _jax_helper!(ctx, "_rk_mapped_rows", _JAX_MAPPED_ROWS) * call)
     else
