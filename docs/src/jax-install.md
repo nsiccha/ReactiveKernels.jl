@@ -2,7 +2,7 @@
 
 `jax_requirements(source)` returns the Python packages a
 [`jax_source`](jax.md) module imports, as `pip` takes them (ReactiveKernels
-0.2.301 and later). This module runs on a released JAX:
+0.2.304 and later). This module runs on a released JAX:
 
 ```@example requirements
 using ReactiveKernels

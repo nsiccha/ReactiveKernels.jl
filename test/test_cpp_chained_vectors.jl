@@ -313,6 +313,14 @@ const SUMMED = (; summed_tail, summed_head, summed_number, summed_range, summed_
     result = vcat(sqrt.(abs.(u)), u, 0.25)
 end
 
+# Whether the kernel's own code tests an operand for an extent of 1, or calls
+# the runtime's read that does. The runtime defines that read in one template,
+# and names it without `rk_cpp::`.
+selects_repeat(source) = any(eachsplit(source, '\n')) do line
+    occursin("rk_cpp::broadcast_get(", line) ||
+        (occursin("== 1 ? 1 :", line) && !startswith(line, "template<"))
+end
+
 function check_summed(runtime)
     sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(SUMMED)]
     for (name, source) in zip(keys(SUMMED), sources)
@@ -321,7 +329,7 @@ function check_summed(runtime)
         # selects no repeat of an extent of 1. (`u .* u` reads `u` under two
         # names, so each of them may repeat.)
         name in (:summed_tail, :summed_head, :summed_integers) &&
-            @test (name, occursin("== 1 ? 1 :", source)) == (name, false)
+            @test (name, selects_repeat(source)) == (name, false)
         # In range, the portable stores compare no bound.
         runtime === :portable &&
             @test (name, occursin("rk_cpp::store(rk_context", source), occursin("rk_cpp::in_range_store(", source)) ==
@@ -397,7 +405,8 @@ const PLATED = (; plated_sole, plated_pair)
 
 @testset "C++ plate cells read their operands in range: $runtime" for runtime in RUNTIMES
     sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(PLATED)]
-    @test !any(s -> occursin("== 1 ? 1 :", s), sources[1:1])
+    # The second kernel's operand of one entry does repeat.
+    @test selects_repeat.(sources) == [false, true]
     if runtime === :portable
         @test occursin("rk_cpp::in_range_get(rk_u, rk_plate_index)", sources[1])
         @test occursin("rk_cpp::broadcast_get(", sources[2])

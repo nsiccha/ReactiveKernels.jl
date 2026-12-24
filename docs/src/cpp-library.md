@@ -1,7 +1,7 @@
 # Compile C++ entries into a library
 
 `cpp_library(source)` compiles the text of [`cpp_source`](cpp.md) into a shared
-library and returns its path (ReactiveKernels 0.2.301 and later). A kernel without
+library and returns its path (ReactiveKernels 0.2.304 and later). A kernel without
 a gradient needs a C++17 compiler:
 
 ```@example cpplibrary

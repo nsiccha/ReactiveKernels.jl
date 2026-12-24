@@ -2,7 +2,7 @@
 
 ## 0.1.1
 
-- Exports `jax_has_checks` and `jax_requirements`. Needs ReactiveKernels 0.2.301.
+- Exports `jax_has_checks` and `jax_requirements`. Needs ReactiveKernels 0.2.304.
 
 ## 0.1.0
 

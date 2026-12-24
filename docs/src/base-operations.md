@@ -111,8 +111,8 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   matrix is a column. An input is read-only, as for an indexed write. A
   broadcast into indexed entries (`A[1:2] .= 0`) is described in
   [C++ broadcasts](cpp-broadcasts.md).
-- `for j in a, i in b` is the loop nest Julia runs; a `break` leaves every
-  level, as in Julia. A loop, block or statement under `@inbounds`, `@simd` or
+- `for j in a, i in b` is Julia's loop nest: each pass binds both anew, and
+  `break` leaves every level. A loop, block or statement under `@inbounds`, `@simd` or
   `@boundscheck` (0.2.97 and later) translates as it does without the macro:
   every index is still checked, and a `@simd` loop runs its iterations in
   order.

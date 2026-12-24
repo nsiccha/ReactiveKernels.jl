@@ -179,8 +179,11 @@ const SIZES = (0, 1, 3, 8, 24)
         @test occursin("#include <Eigen/Cholesky>", source)
         @test occursin("RK_CPP_THIRD_PARTY_NOTICE", source) && occursin("Mozilla Public License", source)
         @test count("rk_cpp::linalg_cholesky<double>(rk_context, ", source) == 1
+        # A product needs Eigen's core only, and can be built without it.
         products = cpp_source(la_products; want = :MN, runtime = :portable)
-        @test !occursin("Eigen", products)
+        @test occursin("#include <Eigen/Core>", products) && !occursin("Eigen/Cholesky", products)
+        @test occursin("defined(RK_CPP_MATVEC_LOOP)", products)
+        @test !occursin("Eigen", cpp_source(la_products; want = :Mt, runtime = :portable))
         @test_throws CppEmissionError cpp_source(la_cholesky_solve; want = :x, runtime = :exceptions)
         # A dense `\` is an LU solve, which is not translated, nor is the
         # eigendecomposition of a matrix not wrapped as `Symmetric`, Julia's

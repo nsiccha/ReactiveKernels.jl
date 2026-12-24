@@ -141,6 +141,51 @@ const adapter_scaled_log = derivative_rule(adapter_scaled_log_graph; primal = :y
     lp = adapter_scaled_log(q, a, k)
 end
 
+# Inputs that only the reverse reads, an integer, a number and a vector. The
+# optimizer passes an arbitrary value for an argument the primal ignores, before
+# Enzyme hands the reverse the same arguments, so the primal has to read them.
+# y = sum(x .^ 2) and y = 2x; called with count = length(x), two = 2, ones = 1.
+@kernel adapter_reverse_only_graph(x::Vector{Float64}, count::Int64, two::Float64, ones::Vector{Float64},
+        ybar::Float64) = begin
+    y::Float64 = sum(abs2, x)
+    x_bar::Vector{Float64} = begin
+        g = zeros(count)
+        for i in 1:count
+            g[i] = two * ones[i] * x[i] * ybar
+        end
+        g
+    end
+end
+const adapter_reverse_only = derivative_rule(adapter_reverse_only_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :x_bar, count = nothing, two = nothing, ones = nothing), name = :adapter_reverse_only)
+@kernel adapter_reverse_only_vector_graph(x::Vector{Float64}, count::Int64, two::Float64, ones::Vector{Float64},
+        ybar::Vector{Float64}) = begin
+    y::Vector{Float64} = 2.0 .* x
+    x_bar::Vector{Float64} = begin
+        g = zeros(count)
+        for i in 1:count
+            g[i] = two * ones[i] * ybar[i]
+        end
+        g
+    end
+end
+const adapter_reverse_only_vector = derivative_rule(adapter_reverse_only_vector_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :x_bar, count = nothing, two = nothing, ones = nothing), name = :adapter_reverse_only_vector)
+# The primal reads the size of `ones` alone, the reverse its entries.
+# y = sum(x .^ 2) + length(ones).
+@kernel adapter_size_only_graph(x::Vector{Float64}, ones::Vector{Float64}, ybar::Float64) = begin
+    y::Float64 = sum(abs2, x) + length(ones)
+    x_bar::Vector{Float64} = 2.0 .* ones .* x .* ybar
+end
+const adapter_size_only = derivative_rule(adapter_size_only_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :x_bar, ones = nothing), name = :adapter_size_only)
+# lp = sum(q .^ 2) + 4 sum(q .^ 2) + sum(q .^ 2) + 3, gradient 12q.
+@kernel adapter_reverse_only_model(q::Vector{Float64}, half::Float64, ones::Vector{Float64}) = begin
+    lp = adapter_reverse_only(q, length(q), 4.0 * half, ones) +
+         sum(abs2, adapter_reverse_only_vector(q, length(q), 4.0 * half, ones)) +
+         adapter_size_only(q, ones)
+end
+
 const Q = [1.5, -0.5, 2.0]
 const W = [0.7, 1.1, 0.3]
 const S = 1.3
@@ -397,6 +442,21 @@ end
             log = joinpath(dir, "refusal.log")
             @test !success(pipeline(`$program refuse`; stdout = devnull, stderr = log))
             @test occursin("RK rule adapter_wss: data-only input w is active", read(log, String))
+        end
+        @testset "inputs only the reverse reads, $optimization" for optimization in ("-O1", "-O2", "-O3")
+            source = cpp_source(adapter_reverse_only_model; want = :lp, name = :reverse_only,
+                                runtime = :portable, gradient = :q)
+            # Of two levels clang takes the last: this one, for the code Enzyme reads.
+            handle = Libdl.dlopen(cpp_library(source; flags = [optimization]))
+            try
+                value, dq = Ref(NaN), fill(NaN, 3)
+                @test ccall(Libdl.dlsym(handle, :reverse_only_gradient), Cint,
+                            (Ptr{Cdouble}, Int64, Cdouble, Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}),
+                            Q, 3, 0.5, ones(3), 3, value, dq) == 0
+                @test value[] ≈ 6sum(abs2, Q) + 3 && dq ≈ 12 .* Q
+            finally
+                Libdl.dlclose(handle)
+            end
         end
         # RK's portable export (an int status, the result through a pointer)
         # is differentiated in split mode. There a custom rule with a constant

@@ -32,16 +32,16 @@ values and gradients stay finite: `log(exp(u))` is `u`.
 
 ## Vectors and matrices
 
-`LinearAlgebra.dot` of two real vectors, and
-`transpose(p) * m` or `p' * m` of a real vector `p` (read through `vec`; times
-a vector it is a dot product) emit runtime loops. They accumulate in index
-order from zero, as LinearAlgebra's generic methods do; native Julia calls
-BLAS, so values agree to rounding. Dense `Float64`/`Float32` matrix-vector
-products call Eigen, with native CBLAS and loop build options described in
-[C++ linear algebra](cpp-linear-algebra.md). Base arithmetic with vector operands
+`LinearAlgebra.dot` of two real vectors, also written `transpose(p) * v` or
+`p' * v`, emits a runtime loop that accumulates in index order from zero;
+native Julia calls BLAS, so values agree to rounding. `sum` of 16 or more
+stored floats keeps eight running totals where Julia sums pairwise, so it
+agrees to rounding too; fewer are added from left to right, as in Julia.
+Base arithmetic with vector operands
 follows Julia too: negation, scaling by a number (`a * x`, `x * a`, `x / a`),
 and sums and differences of vectors. Mismatched lengths are a
-`DimensionMismatch`. Matrix products, transposed matrices, factorizations and
+`DimensionMismatch`. Matrix products and their Eigen, CBLAS and loop builds,
+transposed matrices, factorizations and
 solves are in [C++ linear algebra](cpp-linear-algebra.md), Fourier transforms and
 complex numbers in [Fourier transforms](cpp-fourier.md). Other arithmetic
 with an array operand raises `CppEmissionError`; write elementwise work with
