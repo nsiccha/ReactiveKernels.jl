@@ -497,7 +497,7 @@ end
                                                  [cos(i + j) for i in 1:10, j in 1:1000], cos.(1:10) ./ 3)),
         ("one column", scaled_rows, plain_scaled, ([sin(i) for i in 1:1000, _ in 1:1],
                                                    [cos(i) for i in 1:1000, _ in 1:1], cos.(1:1000) ./ 3)),
-        ("a scale per row, wide", row_scales, plain_row_scales, ([sin(i * j) for i in 1:10, j in 1:1000], cos.(1:10) ./ 3)),
+        ("a scale per row, wide", row_scales, plain_row_scales, ([sin(i * j) for i in 1:50, j in 1:200], cos.(1:50) ./ 3)),
         ("a scale per row, long", row_scales, plain_row_scales, ([sin(i * j) for i in 1:1000, j in 1:10], cos.(1:1000) ./ 3)),
         ("a sum over one axis", row_squares, X -> sum(abs2, X; dims = 2), ([sin(i * j) for i in 1:2000, j in 1:50],)))
     na = prepare_nonallocating(spec, args...)
