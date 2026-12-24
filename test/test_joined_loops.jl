@@ -95,13 +95,16 @@ end
     z = 2 .* x
     w = 3 .* x
     lp::Float64 = sum(z) + sum(abs2, z)
-    late::Float64 = first(bump!(w, 1.0)) + sum(w)
+    late::Float64 = begin
+        own = copy(w)
+        first(bump!(own, 1.0)) + sum(own)
+    end
 end
-# The number a step multiplies by comes from a call that writes into another step.
+# The number a step multiplies by comes from a call that writes into a copy of another step.
 bump_sum!(z) = (z[1] += 1; sum(z))
 @kernel joined_writing_step(x::Vector{Float64}) = begin
     z = 2 .* x
-    w = x .* bump_sum!(z)
+    w = x .* bump_sum!(copy(z))
     lp::Float64 = sum(w) + sum(abs2, w) + sum(z)
 end
 # A total that the next loop reads: two loops.
