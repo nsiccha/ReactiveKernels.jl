@@ -26,12 +26,21 @@ const _NoView = Union{Base.ReshapedArray{<:Any,<:Any,<:DeviceArray}, PermutedDim
 # loop with whole numbers of 64 bits. Read by one position, the view finds the entry itself.
 @inline Base.reshape(a::Union{SubArray{<:Any,<:Any,<:DeviceArray},PermutedDimsArray{<:Any,<:Any,<:Any,<:Any,<:DeviceArray},_Flipped}, dims::Dims) =
     reshape(_within(a), dims)
-@inline Base.reshape(a::Base.ReshapedArray{<:Any,<:Any,<:Within}, dims::Dims) = reshape(parent(a), dims)
-@inline function Base.reshape(a::Within{T,N}, dims::Dims{M}) where {T,N,M}
+@inline Base.reshape(a::Base.ReshapedArray{<:Any,<:Any,<:DeviceArray}, dims::Dims) = reshape(parent(a), dims)
+@inline function Base.reshape(a::DeviceArray{T,N}, dims::Dims{M}) where {T,N,M}
     _entries(dims) == length(a) || _other_length(length(a), dims)
-    M == N == 1 ? a.array : Base.ReshapedArray(a, dims, ())
+    M == N == 1 ? (a isa Within ? a.array : a) : Base.ReshapedArray(a, dims, ())
 end
-@noinline _other_length(n, dims) = throw(DimensionMismatch("an array of $n entries cannot have the size $dims"))
+# A device cannot put a message together. This one is put together where it is printed.
+@noinline _other_length(n, dims) = throw(DimensionMismatch(LazyString("an array of ", n, " entries cannot have the size ", dims)))
+# `a[indices]`. Base throws where the new array has another size, with a message a device
+# cannot make. Here it has one only when the storage ran out, which the arena has noted.
+@inline function Base._unsafe_getindex(::IndexStyle, a::Union{DeviceArray,Wrapped}, index::Vararg{Union{Real,AbstractArray},N}) where {N}
+    shape = Base.index_shape(index...)
+    out = similar(a, shape)
+    map(length, axes(out)) == map(length, shape) && Base._unsafe_getindex!(out, a, index...)
+    out
+end
 # One index into an array of more axes counts through all its entries: a view of the
 # reshaped array.
 for N in 2:4, A in (:(DeviceArray{<:Any,$N}), :(SubArray{<:Any,$N,<:DeviceArray}), :(Base.ReshapedArray{<:Any,$N,<:DeviceArray}),

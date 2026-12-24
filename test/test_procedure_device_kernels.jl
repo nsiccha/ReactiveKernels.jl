@@ -707,6 +707,14 @@ struct PlainBuffer <: AbstractVector{Float64} end
         launch(m, numbers, (total,), (xs, rows))
         @test all(iszero, numbers) && total == stack(interpret(p, xs[:, s], at(s)) for s in 1:3)
     end
+    # A slot whose storage runs out at `x[r]` reports the number of its step, as for any other array.
+    small, long = prepare_device(p, 3; storage = [Float64 => 7, Int => 8, Bool => 0]), [[[1], [2]], [[1, 2, 3, 4], [4, 3, 2, 1]], [[3], [4]]]
+    for launch in (launch!, (a...) -> launch!(KernelAbstractions.CPU(), a...))
+        numbers, total = fill(-9, 3), zeros(2, 3)
+        launch(small, numbers, (total,), (xs, SlotLists(long)))
+        @test numbers == [0, 1, 0] && total[:, 1] == xs[1:2, 1] && total[:, 3] == xs[3:4, 3]
+    end
+    @test_throws BoundsError prepare_nonallocating(p)(x, [[1, 5]])
     # Julia has no sum of no vectors.
     p = method(no_vectors, (:y,), ([[1]],))
     @test prepare_nonallocating(p)([[1, 2], [3]]) == 6

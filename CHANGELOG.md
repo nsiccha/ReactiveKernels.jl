@@ -89,6 +89,9 @@ are recorded in the git history only.
   The whole numbers of 32 bits had wrapped. It gives -1 now.
 - Fixed: `x^y` in a shader with `NaN` for `x` or `y` gives what Julia gives, also
   `1.0^NaN == 1.0`. In 0.2.286 it ended the item.
+- Fixed: the device form takes `x[r]` with a vector of positions, and `vec` or `reshape`
+  of an array it made, with KernelAbstractions 0.10, which compiles for the processor as
+  for a graphics card. Base builds an error message there that such a device cannot compile.
 - `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
   printed a shader in which every item failed.
 - `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
