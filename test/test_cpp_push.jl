@@ -293,12 +293,16 @@ end
     out
 end
 
-@form REFUSED input_grown push!(x, 1.0)
-@form REFUSED renamed_input begin
+# A kernel refuses a statement that writes into an input; a function whose name
+# does not say that it writes is found by the translation.
+@traceable written_in_input_grown(x) = push!(x, 1.0)
+@form REFUSED input_grown written_in_input_grown(x)
+@traceable function written_in_renamed_input(x)
     out = x
     push!(out, 1.0)
     out
 end
+@form REFUSED renamed_input written_in_renamed_input(x)
 @form REFUSED other_name begin
     a = zeros(n)
     out = a

@@ -10,6 +10,7 @@ module ValueAndGradientTests
 # the JAX checks only when `RK_JAX_PYTHON` names a Python with jax
 # (`jax_python.jl`).
 using ReactiveKernels, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
+import ReactiveKernelsJS
 import Eigen_jll
 include("jax_python.jl")
 # A portable source with a matrix-vector product includes <Eigen/Core>

@@ -4,6 +4,7 @@
 # No downstream source is rewritten or copied into RK's implementation.
 module JSBRMHSGP
 using ReactiveKernels, Test, SHA
+import ReactiveKernelsJS
 const consumer = joinpath(only(ARGS), "statistical_preparation.jl")
 @assert bytes2hex(sha256(read(consumer))) ==
     "612b64eeb004032e0d399755333cc07b172d34b3ecf518c499b6fdb38749f0d4"

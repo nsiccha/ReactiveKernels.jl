@@ -4,11 +4,14 @@ using ReactiveKernels, Test, Libdl
 @kernel complex_parts(z, x) = begin
     result = (z, copy(x), nothing)
 end
+# A kernel refuses a statement that writes into an input; a function whose name
+# does not say that it writes is found by the translation.
+@traceable function written_in_complex_write(x)
+    x[1] = complex(1.0, 0.0)
+    x
+end
 @kernel complex_write(x::Vector{ComplexF64}) = begin
-    result = begin
-        x[1] = complex(1.0, 0.0)
-        x
-    end
+    result = written_in_complex_write(x)
 end
 @kernel range_checkpoint(a::Int, b::Int) = begin
     checkpoint = (a:b, nothing)

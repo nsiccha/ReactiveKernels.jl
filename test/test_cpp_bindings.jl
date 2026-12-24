@@ -740,8 +740,11 @@ end
 
             # The built binary installs and runs with network and compilers blocked.
             python = Sys.which("python3")
-            if python === nothing || Sys.which("bwrap") === nothing || Sys.which("strace") === nothing
-                @test_skip "check_binary.py needs python3, bwrap and strace"
+            # AppArmor can forbid a process that already runs inside `bwrap` to start another one.
+            isolates = Sys.which("bwrap") !== nothing &&
+                success(pipeline(`bwrap --unshare-net --ro-bind / / true`; stderr = devnull))
+            if python === nothing || !isolates || Sys.which("strace") === nothing
+                @test_skip "check_binary.py needs python3, strace and a bwrap that can create a network namespace"
             else
                 archive = only(filter(f -> startswith(f, "rkbindvalue_") && endswith(f, ".tar.gz"), readdir(dir)))
                 check = joinpath(dir, "isolated.R")

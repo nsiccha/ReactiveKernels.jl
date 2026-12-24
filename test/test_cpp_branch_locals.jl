@@ -236,27 +236,31 @@ end
     end
 end
 # Julia writes the input `x` through `y` on the paths that assigned it.
-@kernel written_after_input(x::Vector{Float64}, flag::Bool) = begin
-    result = begin
-        y = zeros(Float64, length(x))
-        if flag
-            y = x
-        end
-        y[1] = 1.0
-        y
+# A kernel refuses a statement that writes into an input; a function whose name
+# does not say that it writes is found by the translation.
+@traceable function written_in_written_after_input(x, flag)
+    y = zeros(Float64, length(x))
+    if flag
+        y = x
     end
+    y[1] = 1.0
+    y
+end
+@kernel written_after_input(x::Vector{Float64}, flag::Bool) = begin
+    result = written_in_written_after_input(x, flag)
+end
+@traceable function written_in_written_before_input(x, n)
+    y = zeros(Float64, length(x))
+    k = 0
+    while k < n
+        y[1] = 1.0
+        y = x
+        k = k + 1
+    end
+    y
 end
 @kernel written_before_input(x::Vector{Float64}, n::Int64) = begin
-    result = begin
-        y = zeros(Float64, length(x))
-        k = 0
-        while k < n
-            y[1] = 1.0
-            y = x
-            k = k + 1
-        end
-        y
-    end
+    result = written_in_written_before_input(x, n)
 end
 # A kernel called as a helper rebinds its own parameter, not the caller's local.
 @kernel rebinding_helper(p::Vector{Float64}) = begin
@@ -274,12 +278,10 @@ end
 end
 # Julia writes the caller's vector through the parameter before rebinding it:
 # portable arrays share their data, the exception runtime's parameter is a copy.
-@kernel writing_helper(p::Vector{Float64}) = begin
-    total = begin
-        p[1] = 0.0
-        p = 3.0 .* p
-        sum(p)
-    end
+@traceable function writing_helper(p)
+    p[1] = 0.0
+    p = 3.0 .* p
+    sum(p)
 end
 @kernel writing_caller(x::Vector{Float64}) = begin
     result = begin

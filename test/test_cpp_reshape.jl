@@ -177,11 +177,14 @@ const REFUSED = Pair{Symbol,Any}[]
 @form REFUSED no_narrow_extent vec(reshape(x, Int32(2), n))
 @form REFUSED no_permutation vec(permutedims(reshape(x, 2, n), (2, 1)))
 @form REFUSED no_transposed vec(reshape(transpose(reshape(x, 2, n)), 2, n))
-@form REFUSED no_input_write begin
+# A kernel refuses a statement that writes into an input; a function whose name
+# does not say that it writes is found by the translation.
+@traceable function written_in_no_input_write(x, n)
     M = reshape(x, 2, n)
     M[1, 1] = 1.0
     vec(M)
 end
+@form REFUSED no_input_write written_in_no_input_write(x, n)
 
 # With a `:` beside an extent of 0, Julia through 1.11 raises a `DivideError`;
 # from 1.12 the `:` of an empty array is 0 and any other length is refused.

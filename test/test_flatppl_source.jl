@@ -3635,6 +3635,72 @@ end
     @test evaluate(emit(error_functions, (; x=x[2:end])), (; x=x[2:end])) ≈ native(error_functions, (; x=x[2:end]))
 end
 
+# A package's own translation, which it declares valid where RK passes 1.
+root_of(x) = sqrt(x)
+function RK._flatppl_function_call(ctx, ::typeof(root_of), args)
+    x = only(args)
+    RK._FlatPPL.Term("sqrt$(x.n === nothing ? "" : ".")($x)", Float64, x.n, nothing, x.mapped)
+end
+RK._flatppl_valid_in_arm(ctx, ::typeof(root_of)) = true
+@kernel rooted(x::Vector{Float64}, s::Float64) = y = plate(x) do v
+    v > 0 ? s * root_of(v) : v
+end
+@kernel shares(v::Vector{Float64}, k::Vector{Int}) = y = plate(k) do i
+    i > 0 ? v[i] - LogExpFunctions.logsumexp(v) : -Inf
+end
+@kernel one_share(v::Vector{Float64}, s::Float64) = y = s > 0 ? LogExpFunctions.logsumexp(v) : s
+@kernel added(x::Vector{Float64}, w::Vector{Float64}) = y = plate(x, w) do u, v
+    u >= 0 ? LogExpFunctions.logaddexp(log(u), v) : v
+end
+@traceable function scaled_pair(k, a)
+    p, q = promote(k, a)
+    p * q - q
+end
+@kernel promoted(k::Int, a::Float64) = y = a > 0 ? scaled_pair(k, a) : 0.0
+@kernel opposite(x::Vector{Float64}, k::Int) = y = x[1] > 0 ? x[4 + -k] * -k : sum(x) * -k
+@kernel promoted_counts(k::Int, n::Int, a::Float64) = y = a > 0 ? a * scaled_pair(k, n) : 0.0
+
+@testset "An arm calls a function that a package translates" begin
+    d = (x=[4.0, -1.0, 0.0], s=0.5)
+    src = emit(rooted, d; want=:y)
+    # The root of a negative number throws in Julia, so the evaluation shows
+    # that the arm which is not selected reads 1.
+    @test evaluate(src, d) == native(rooted, d; want=:y) == [1.0, -1.0, 0.0]
+    @test occursin("sqrt.(ifelse.(", src.text)
+    @test src.text == emit(rooted, (; d..., x=ones(300)); want=:y).text
+    # The cells share the vector, so one condition covers all of them.
+    d = (v=[0.1, -0.4, 2.0], k=[3, 0, 1])
+    src = emit(shares, d; want=:y)
+    @test occursin("logsumexp(ifelse.(lany(", src.text)
+    for k in (d.k, [0, 0, 0])
+        @test evaluate(src, (; d..., k)) ≈ native(shares, (; d..., k); want=:y)
+    end
+    src = emit(one_share, (; d.v, s=1.0))
+    for s in (1.0, -1.0)
+        @test evaluate(src, (; d.v, s)) ≈ native(one_share, (; d.v, s))
+    end
+end
+
+@testset "The negative of an integer" begin
+    for x in ([1.0, 2.0, 3.0], [-1.0, 2.0, 3.0])
+        d = (; x, k=2)
+        @test evaluate(emit(opposite, d), d) == native(opposite, d) == (x[1] > 0 ? -4.0 : -8.0)
+    end
+    @test_throws "not proven inside 1:3" emit(opposite, (x=[1.0, 2.0, 3.0], k=4))
+end
+
+@testset "An arm adds two exponentials and promotes two numbers" begin
+    d = (x=[0.5, -1.0, 0.0, 0.0, 1e-300, Inf], w=[0.3, 0.2, -Inf, 1.5, 700.0, Inf])
+    src = emit(added, d; want=:y)
+    @test isequal(evaluate(src, d), native(added, d; want=:y))
+    @test src.text == emit(added, (x=ones(300), w=ones(300)); want=:y).text
+    for a in (0.5, -1.0)
+        @test evaluate(emit(promoted, (; k=3, a)), (; k=3, a)) == native(promoted, (; k=3, a))
+        e = (; k=3, n=4, a)
+        @test evaluate(emit(promoted_counts, e), e) == native(promoted_counts, e)
+    end
+end
+
 halves(s, n) = fill(0.5 * s, n)
 @traceable gate(s, n, on) = on ? fill(s, n) : fill(2.0, n)
 @kernel filled(s::Float64, y::Vector{Float64}, n::Int, k::Int) =

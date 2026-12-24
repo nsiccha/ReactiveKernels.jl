@@ -92,12 +92,13 @@ end
 @kernel la_dense_solve(A::Matrix{Float64}, b::Vector{Float64}) = begin x = A \ b end
 @kernel la_plain_eigen(A::Matrix{Float64}) = begin v = eigvals(A) end
 @kernel la_implicit_q(A::Matrix{Float64}, y::Vector{Float64}) = begin x = qr(A).Q * y end
+@traceable function written_in_la_wrapper_write(A)
+    T = LowerTriangular(A)
+    T[2, 1] = 1.0
+    T
+end
 @kernel la_wrapper_write(A::Matrix{Float64}) = begin
-    L = begin
-        T = LowerTriangular(A)
-        T[2, 1] = 1.0
-        T
-    end
+    L = written_in_la_wrapper_write(A)
 end
 @kernel la_double_transpose(M::Matrix{Float64}) = begin P = transpose(M) * transpose(M) end
 

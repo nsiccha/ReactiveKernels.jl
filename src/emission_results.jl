@@ -176,24 +176,9 @@ Base.show(io::IO, e::CppEntry) = print(io, "CppEntry(:", e.name, ", ",
 """
     CppDataSplit
 
-The two cuts [`cpp_data_split`](@ref) returns:
-
-- `data`: the kernel of the values computed once per data set, from the data
-  inputs to `prepared`, or `nothing` when there is none.
-- `varying`: the kernel of the requested `want`, whose inputs are the
-  requested `have` followed by `prepared`.
-- `prepared`: the names of those values, a `Vector{Symbol}`.
-- `types`: a `NamedTuple` of input types, the ones given and those of
-  `prepared`: the `types` of either kernel's `cpp_entry`.
+What [`cpp_data_split`](@ref) returns, a [`DataSplit`](@ref ReactiveKernels.DataSplit).
 """
-struct CppDataSplit
-    data::Union{Nothing,KernelSpec}
-    varying::KernelSpec
-    prepared::Vector{Symbol}
-    types::NamedTuple
-end
-Base.show(io::IO, s::CppDataSplit) =
-    print(io, "CppDataSplit(prepared = (", join(s.prepared, ", "), "))")
+const CppDataSplit = DataSplit
 
 # --- JavaScript
 

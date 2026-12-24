@@ -16,6 +16,9 @@ plan, its recipes and operations); those are not declared.
   [`is_internal_module`](@ref).
 - Asked of a target by the stable rewrites: [`translated_value`](@ref),
   [`enclosing_value`](@ref), [`translated_type`](@ref).
+- Asked of a [`SplitJudge`](@ref) when a cut is split around its data:
+  [`split_input!`](@ref), [`split_read!`](@ref), [`split_prepares`](@ref),
+  [`split_bind!`](@ref), [`split_type`](@ref).
 - Tables: [`BIT_COUNTS`](@ref), [`FOURIER_KINDS`](@ref).
 - Copies: [`deepcopy_code_fields`](@ref).
 - Names in written Python: [`python_identifier`](@ref), [`python_parameter`](@ref),
@@ -38,6 +41,7 @@ export operation_body, recorded_lambda, translates_whole_branch, captured_values
     desugar_do, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
     in_latest_world, is_internal_function, is_internal_module,
     translated_value, enclosing_value, translated_type,
+    SplitJudge, split_input!, split_read!, split_prepares, split_bind!, split_type,
     BIT_COUNTS, FOURIER_KINDS, deepcopy_code_fields,
     PYTHON_RESERVED, python_identifier, python_parameter,
     Target, MissingTargetError, register_target!, has_target, emit, emission
@@ -597,6 +601,57 @@ function enclosing_value end
 The Julia type of the target's translated value `x`.
 """
 function translated_type end
+
+# --- asked of a target by the data-versus-varying split -----------------------
+
+"""
+    SplitJudge
+
+Decides which values a split of a cut around its data inputs computes once per
+data set. `ReactiveKernels.data_split` has a judge that reads Julia's code; a
+target that has rules of its own (`cpp_data_split`) defines a subtype and the
+five functions below for it. Values are named by their canonical `ValueId`.
+"""
+abstract type SplitJudge end
+
+"""
+    split_input!(judge, id, name, T)
+
+The value `id` is a data input called `name` of the concrete type `T`.
+"""
+function split_input! end
+
+"""
+    split_read!(judge, plan, bound)
+
+Look at the recipes of `plan` that read the values `bound` alone, directly or
+through each other, and remember what the judge needs to know of their results.
+Called again for each later plan, which may select other recipes.
+"""
+function split_read! end
+
+"""
+    split_prepares(judge, id) -> Bool
+
+Whether the data kernel computes the value `id`. Otherwise the varying kernel
+does, from what the value's recipe reads.
+"""
+function split_prepares end
+
+"""
+    split_bind!(judge, id)
+
+From now on the value `id` is an input of the varying kernel.
+"""
+function split_bind! end
+
+"""
+    split_type(judge, id) -> Union{Type,Nothing}
+
+The type the value `id` arrives as in the varying kernel, or `nothing` if it is
+no value of data.
+"""
+function split_type end
 
 # --- tables ---------------------------------------------------------------------
 

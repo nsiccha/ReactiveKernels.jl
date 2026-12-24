@@ -59,7 +59,7 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
 
 A covariance computed from parameters can lose its factor to rounding at a trial
 point. `rk_cholesky_lower(A)` then throws a `PosDefException`, which stops the
-fit. Since 0.2.304 it takes the exception to throw instead, and a
+fit. Since 0.2.308 it takes the exception to throw instead, and a
 `ReactiveKernels.FactorizationFailure` marks the point as one to reject:
 
 ```@example dense

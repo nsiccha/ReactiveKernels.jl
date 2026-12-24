@@ -1,6 +1,7 @@
 module TestBackendDeclarations
 
 using ReactiveKernels
+import ReactiveKernelsJS
 using Test
 include("jax_python.jl")
 
@@ -272,7 +273,7 @@ end
 end
 
 @testset "authored declarations in JavaScript" begin
-    if ReactiveKernels._js_default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
         @test js(scalar_input, 2.0) == 3.0
         @test_throws ErrorException js(scalar_input, [2.0])
         @test_throws ErrorException js(vector_input, 2.0)

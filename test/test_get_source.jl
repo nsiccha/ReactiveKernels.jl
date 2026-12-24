@@ -8,6 +8,7 @@ module GetSourceTests
 # it. The compiled gradients run only when `RK_CPP_ENZYME_PLUGIN` names an
 # LLVM 21 Enzyme plugin and clang++-21 and opt-21 are found.
 using ReactiveKernels, Test, Libdl
+import ReactiveKernelsJS
 using ReactiveKernels: cpp_source, js_source, js_run, CppEmissionError, JSEmissionError
 
 # One array, one index, one default.
@@ -202,7 +203,7 @@ end
 end
 
 @testset "js_source: get(array, index, default)" begin
-    if ReactiveKernels._js_default_node() === nothing
+    if ReactiveKernelsJS.default_node() === nothing
         @test_skip "no node on the PATH"
     else
         # JavaScript numbers hold integers up to 2^53 exactly.

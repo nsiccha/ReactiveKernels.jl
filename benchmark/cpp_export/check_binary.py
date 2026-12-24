@@ -18,7 +18,8 @@ network namespace is not the host's, and a local server the host started is
 unreachable. `strace` records every program the install and check execute,
 and none may be a blocked one. OUTPUT (a new directory) keeps the logs, the
 execution trace and `receipt.json`; the last line printed is
-`BINARY_ISOLATION_PASS <libs/NAME.so sha256>`.
+`BINARY_ISOLATION_PASS <libs/NAME.so sha256>`. After a failure the ends of the
+logs are printed instead.
 """
 import argparse
 import hashlib
@@ -31,6 +32,7 @@ import shlex
 import shutil
 import socketserver
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -47,6 +49,14 @@ COMMANDS.update(f"{name}-{version}" for name in ("clang", "clang++", "opt", "llc
 def sha(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def show_logs(out, lines=30):
+    for name in ("isolation.log", "blocked-tools.log", "binary-install.log",
+                 "library-selection.log", "check.log"):
+        path = out / name
+        if path.is_file() and (text := path.read_text(errors="replace").splitlines()):
+            print(f"--- the end of {name}", *text[-lines:], sep="\n", file=sys.stderr, flush=True)
 
 
 def main():
@@ -189,6 +199,7 @@ strace -f -qq -s 512 -e trace=execve -o /tmp/work/package-exec.log /bin/sh /tmp/
         receipt["status"] = "PASS"
     except BaseException as error:
         receipt.update(status="FAIL", error=repr(error))
+        show_logs(out)
         raise
     finally:
         server.shutdown()

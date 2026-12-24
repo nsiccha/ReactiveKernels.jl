@@ -65,10 +65,11 @@ end
 # another name the translation may hold as a copy, or caller storage: each
 # raises `CppEmissionError` (todo `0t0jiyu`, "A write that could reach an
 # input, or an alias kept elsewhere, still raises").
-@kernel input_row(rows::Vector{Vector{Int64}}) = v = begin
+@traceable function write_input_row(rows)
     rows[1][1] = 5
     rows[1][1]
 end
+@kernel input_row(rows::Vector{Vector{Int64}}) = v = write_input_row(rows)
 @kernel input_rows(rows::Vector{Vector{Int64}}) = v = begin
     copied = [r for r in rows]
     copied[1][1] = 5

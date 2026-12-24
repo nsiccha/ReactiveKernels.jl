@@ -185,24 +185,12 @@ end
     end
     r = weighed(ys)
 end
-# A step that writes an array of an earlier statement needs a new one each time,
-# as this loop makes it. A graph's statements are meant to be pure, and the native
-# kernel makes the array once for all steps, so the loop is what this compares with.
-function scan_buffer(x)
-    w, c, ys = 2.0 .* x .+ 1.0, 0.0, V()
-    for item in x
-        buf = copy(w)
-        buf[1] += item
-        c += sum(buf)
-        push!(ys, c)
-    end
-    weighed(ys)
-end
+# A step that writes into an array makes a new one each time.
 @kernel k_scan_buffer(x::V) = begin
     w = 2.0 .* x .+ 1.0
     ys = scan(x, Ref(w); init = 0.0) do c, item, w
-        buf = copy(w)
         s = begin
+            buf = copy(w)
             buf[1] += item
             sum(buf)
         end
@@ -211,26 +199,16 @@ end
     end
     r = weighed(ys)
 end
-
-# A step that writes into its carry writes into the array the last step returned.
-function scan_carry(x)
-    w, ys = 2.0 .* x .+ 1.0, V()
-    c = copy(w)
-    for item in x
-        c .+= item
-        push!(ys, sum(c))
-        c = 2.0 .* w
-    end
-    weighed(ys)
-end
+# A carry that is an array: the arrays of a step are new, the carry the last step's.
 @kernel k_scan_carry(x::V) = begin
     w = 2.0 .* x .+ 1.0
     ys = scan(x, Ref(w); init = copy(w)) do c, item, w
         s = begin
-            c .+= item
-            sum(c)
+            a = copy(c)
+            a .+= item
+            sum(a)
         end
-        (2.0 .* w, s)
+        (2.0 .* w .+ s, s)
     end
     r = weighed(ys)
 end
@@ -352,7 +330,7 @@ function sanitizers(dir)
     ok ? flags : String[]
 end
 # What native Julia gives, or `nothing` where it throws.
-native(k, x) = try k === k_scan_buffer ? scan_buffer(x) : k === k_scan_carry ? scan_carry(x) : prepare(k; want = :r)(x) catch; nothing end
+native(k, x) = try prepare(k; want = :r)(x) catch; nothing end
 
 @testset "C++ loops over whole vectors" begin
     # The sources Julia runs, on literal values.
