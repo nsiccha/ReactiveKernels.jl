@@ -10,11 +10,13 @@ module NativeSpeedTests
 using ReactiveKernels, MutatingFunctions, LogExpFunctions, LinearAlgebra, Test
 
 const LIMIT = 1.6
-const SINK = Ref(0.0)
+const SINK, ARRAY_SINK = Ref(0.0), Ref{Any}(nothing)
+keep(x::Float64) = (SINK[] = x; nothing)
+keep(x) = (ARRAY_SINK[] = x; nothing)
 @noinline function sample(f::F, args::Vararg{Any,N}) where {F,N}
     start = time_ns()
     for _ in 1:10
-        SINK[] = f(args...)
+        keep(f(args...))
     end
     time_ns() - start
 end
@@ -360,7 +362,7 @@ end
     k = vectorize(prepare(shared_solve); batched = :b)
     plain(S, b) = cholesky(Symmetric(S)) \ b
     @test k(S, b) ≈ plain(S, b) rtol = 1e-12
-    @test size(k(S, b[:, 1:0])) == (60, 0)
+    @test isempty(k(S, b[:, 1:0]))
     @test least_ratio(k, plain, S, b) < 4
     x = sin.(1.0:1000)
     summed = plate(shared_terms; have = (:x, :s), want = :y, batched = :x)
@@ -369,6 +371,15 @@ end
     @test least_ratio(summed, terms, x, 0.3) < LIMIT
     cells = plate(shared_terms; have = (:x, :s), want = :y, batched = :x, reduce = nothing)
     @test cells(x, 0.3) ≈ x .* exp(-0.3) .+ log1p(exp(0.3)) rtol = 1e-12
+    # Arguments of any other shape broadcast as before.
+    both = plate(shared_terms; have = (:x, :s), want = :y, batched = (:x, :s), reduce = nothing)
+    want(x, s) = x .* exp.(.-s) .+ log1p.(exp.(s))
+    X = [sin(i + 5j) for i in 1:4, j in 1:3]
+    for (a, b) in ((X, X), (X, X[:, 1]), (X, 0.3), (X[:, 1:1], X[1:1, :]), (0.2, X), (view(X, 1:2:3, :), X[1:2, :]),
+                   (Tuple(X[:, 1]), X[:, 2]), (X[:, 1:0], 0.3), (fill(0.2), fill(0.3)))
+        @test both(a, b) ≈ want(a, b) rtol = 1e-12
+        @test plate(shared_terms; have = (:x, :s), want = :y, batched = (:x, :s))(a, b) ≈ sum(want(a, b)) rtol = 1e-12
+    end
 end
 
 # A child kernel in `mapreduce` was looked up again for every element.

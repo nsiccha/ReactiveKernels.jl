@@ -10921,31 +10921,36 @@ function lower_batched(p::Plan; batched, reduce = :+)
         push!(body.args, Expr(:local, Expr(:(::), nm(out), valtype(out))))
         push!(get!(() -> Int[], groups, roots), k)
     end
-    for (roots, members) in sort!(collect(groups);
-                                  by = group -> (length(first(group)), first(last(group))))
-        block = Expr(:block)
-        reads = Dict{ValueId,Symbol}()
+    ordered_groups = sort!(collect(groups);
+        by = group -> (length(first(group)), first(last(group))))
+    # The statements of `members`: `name(v)` names a value and `read(port)` is
+    # a batched port's entry at the current coordinate, read once in `reads`.
+    function group_statements!(block, members, name, read, reads = Dict{ValueId,Symbol}())
         for k in members
             r = p.recipes[k]
             args = Any[]
             for input in r.inputs
                 cid = canon_id(g, input.id)
                 if haskey(prepared_arguments, cid)
-                    # `_broadcast_getindex` implements Julia's scalar, Ref, and
-                    # singleton projection at the current Cartesian coordinate.
                     push!(args, get!(reads, cid) do
                         element = gensym(Symbol(:plate_element_, input.name))
-                        push!(block.args, Expr(:(=), element,
-                            Expr(:call, GlobalRef(Base.Broadcast, :_broadcast_getindex),
-                                 prepared_arguments[cid], index)))
+                        push!(block.args, Expr(:(=), element, read(cid)))
                         element
                     end)
                 else
-                    push!(args, nm(input))
+                    push!(args, name(input))
                 end
             end
-            push!(block.args, Expr(:(=), nm(only(r.outputs)), callexpr(k, r, args)))
+            push!(block.args, Expr(:(=), name(only(r.outputs)), callexpr(k, r, args)))
         end
+        block
+    end
+    for (roots, members) in ordered_groups
+        # `_broadcast_getindex` implements Julia's scalar, Ref, and singleton
+        # projection at the current Cartesian coordinate.
+        block = group_statements!(Expr(:block), members, nm, cid ->
+            Expr(:call, GlobalRef(Base.Broadcast, :_broadcast_getindex),
+                 prepared_arguments[cid], index))
         changed = foldl((left, right) -> Expr(:||, left, right),
             (Expr(:call, GlobalRef(@__MODULE__, :_plate_dependency_changed),
                   index, previous, prepared_arguments[root])
@@ -10977,15 +10982,68 @@ function lower_batched(p::Plan; batched, reduce = :+)
     push!(loopbody.args, Expr(:(=), first_coordinate, false))
     pushfirst!(loopbody.args, Expr(:if, first_coordinate,
                                    Expr(:(=), previous, index)))
-    push!(body.args, Expr(:(=), previous, nothing))
-    push!(body.args, Expr(:(=), first_coordinate, true))
     iteration = Expr(:call, GlobalRef(Base, :CartesianIndices), output_axes)
-    push!(body.args, Expr(:for, Expr(:(=), index, iteration), loopbody))
+    broadcast_loop = Expr(:block, Expr(:(=), previous, nothing),
+        Expr(:(=), first_coordinate, true),
+        Expr(:for, Expr(:(=), index, iteration), loopbody))
+    direct_loop = reduce === nothing || reduce === :+ ?
+        _batched_direct_loop(p, ordered_groups, group_statements!, nm, raw_arguments,
+                             output_axes, result, reduce, want) : nothing
+    push!(body.args, direct_loop === nothing ? broadcast_loop : Expr(:if,
+        foldl((left, right) -> Expr(:&&, left, right),
+              Any[Expr(:call, GlobalRef(@__MODULE__, :_plate_spans_axis), output_axes,
+                       raw_arguments[canon_id(g, value.id)]) for value in analysis.mapped]),
+        direct_loop, broadcast_loop))
     # Without a cell: what Julia's `reduce` gives or throws.
     reduce === nothing || reduce === :+ || push!(body.args, Expr(:if, first_coordinate,
         Expr(:(=), result, Expr(:call, GlobalRef(Base, :reduce_empty), reduce, valtype(want)))))
     push!(body.args, Expr(:return, result))
     Expr(:function, Expr(:tuple, argexprs...), body)
+end
+
+# The loop of `lower_batched` where every batched argument is an array with the
+# plate's axes: each cell reads its own entries (`_plate_read`), so no value is
+# kept from the cell before, and the compiler can make the loop vector code.
+# The general loop's kept values and their tests ran it one cell at a time, 8
+# times slower for a cell of two operations. It names its own locals, as the
+# direct copy of an authored plate's loop does (`_plate_direct_read_loop`).
+# `nothing` where a cell writes outside itself or leaves the loop.
+function _batched_direct_loop(p::Plan, groups, group_statements!, name, raw_arguments,
+                              output_axes, result::Symbol, reduce, want::Value)
+    any(r -> r.effectful, p.recipes) && return nothing
+    g = p.graph
+    looped = Dict{ValueId,Symbol}()
+    declarations = Any[]
+    for (_, members) in groups, k in members
+        out = only(p.recipes[k].outputs)
+        direct = looped[canon_id(g, out.id)] = _plate_direct_local(name(out))
+        push!(declarations, Expr(:local, Expr(:(::), direct, valtype(out))))
+    end
+    # A want that is a batched port or no cell's value keeps the general loop.
+    haskey(looped, canon_id(g, want.id)) || return nothing
+    index, linear = gensym(:plate_index), gensym(:plate_linear)
+    cell = Expr(:block, Expr(:(=), index, Expr(:call, GlobalRef(Base, :CartesianIndex), linear)),
+                declarations...)
+    reads = Dict{ValueId,Symbol}()
+    for (_, members) in groups
+        group_statements!(cell, members, v -> get(looped, canon_id(g, v.id), name(v)), cid ->
+            _inbounds_value(Expr(:call, GlobalRef(@__MODULE__, :_plate_read),
+                                 raw_arguments[cid], index)), reads)
+    end
+    # The locals an inlined source binds have one name per recipe.
+    bound = Dict{Symbol,Symbol}(local_name => _plate_direct_local(local_name)
+        for local_name in _local_symbols!(Set{Symbol}(), cell)
+        if _inline_local_parts(local_name) !== nothing)
+    cell = _substitute_symbols(cell, bound)
+    value = looped[canon_id(g, want.id)]
+    push!(cell.args, reduce === nothing ?
+        _inbounds_expr(Expr(:(=), Expr(:ref, result, index), value)) :
+        Expr(:(=), result, Expr(:call, reduce, result, value)))
+    _plate_has_loop_control(cell) && return nothing
+    loop = Expr(:for, Expr(:(=), linear,
+        Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)), cell)
+    macroexpand(@__MODULE__, Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
+                                  LineNumberNode(0), loop))
 end
 
 # The parts of a statement's right-hand side that is an inlined lazy branch,
