@@ -40,6 +40,9 @@ are recorded in the git history only.
   A function in `externals` that is only for a `Vector`, such as a gradient prepared
   elsewhere, gets copies as with `OnArrays`, and nothing else is allocated. Before, both
   stopped with a `MethodError`.
+- A WebGPU shader takes a reduction inside of another one, as `sum(v -> sum(x .* v), x)`
+  or `maximum(v -> sum(x .* v), x)`, also with `do` and three deep. Before, `wgsl_source`
+  refused it with "a value of the type `Any`".
 - `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
   have Julia's result in the device form and in a shader. Before, the item failed.
 

@@ -83,6 +83,7 @@ struct _BoundToArena{F,A} <: Function
     arena::A
 end
 @inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
+ProceduresDevice._code_of(::Type{<:_BoundToArena{F}}) where {F} = ProceduresDevice._code_of(F)
 # What runs in a slot has to be plain data, also where a branch is a way of another.
 _without_plans(f) = f
 _without_plans(b::_KernelBranch) = _PlainBranch(map(part -> _without_plans(getfield(b, part)), (:call, :condition, :then_arm, :else_arm))...)

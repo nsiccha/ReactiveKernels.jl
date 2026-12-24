@@ -47,6 +47,17 @@ end
     nested = [sum([x * z for z in xs]) for x in xs]
     total = sum(y) + sum(table) + sum([x^2 for x in xs])
 end
+# Reductions inside of reductions, of an expression and with the names of the outer one.
+@kernel nested_reductions(x::Vector{Float64}) = begin
+    summed = sum(v -> sum(x .* v), x)
+    with_do = sum(x) do v
+        sum(x .* v)
+    end
+    largest = maximum(v -> sum(x .* v), x)
+    of_largest = sum(v -> maximum(x .* v), x)
+    three::Float64 = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
+    along = vec(sum(v -> sum(x .* v), reshape(x, 1, :); dims = 1))
+end
 # Pairs of values; entries that the arena has no room for, and a number of them
 # that only a run tells, which stay Julia's own arrays.
 @kernel listed(xs::Vector{Float64}, both::Tuple{Vector{Float64},Vector{Float64}}) = begin
@@ -935,6 +946,15 @@ device_rows_only(l::Vector{Vector{Float64}}) = sum(sum, l)
         device_vector_only([v, 2v])
     end
 end
+@testset "reductions inside of reductions" begin
+    x = [0.3, 0.1, 0.25]
+    for want in nested_reductions.want_names
+        alone = prepare_nonallocating(plated_method(nested_reductions, (want,), (x,)))
+        @test alone(x) ≈ prepare(nested_reductions; want)(x)
+        @test (bytes_of(alone, (x,)); bytes_of(alone, (x,))) == 0
+    end
+end
+
 @testset "what needs Julia's own arrays" begin
     x, rows = [0.3, 0.1, 0.2, 0.4], [[1.0, 2.0], [3.0, 4.0, 5.0]]
     for k in (needs_arrays, calls_for_arrays, calls_vectors_only, needs_none), want in k.want_names

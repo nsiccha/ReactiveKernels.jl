@@ -534,9 +534,10 @@ end
 end
 @inline _neutral(op::Union{typeof(+),typeof(Base.add_sum)}, ::Type{R}) where {R} = zero(Base.promote_op(op, R, R))
 @inline _neutral(op::Union{typeof(*),typeof(Base.mul_prod)}, ::Type{R}) where {R} = one(Base.promote_op(op, R, R))
-# What `mapreduce(f, op, T[])` is, or `nothing`.
+# What `mapreduce(f, op, T[])` is, or `nothing`. `Base.promote_op` would ask for the type in
+# a method of its own, and Julia takes such a question within another one for a recursion.
 @inline _of_none(f, op, ::Type) = nothing
-@inline _of_none(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, ::Type{T}) where {T} = _neutral(op, Base.promote_op(f, T))
+@inline _of_none(f, op::Union{typeof(+),typeof(Base.add_sum),typeof(*),typeof(Base.mul_prod)}, ::Type{T}) where {T} = _neutral(op, Core.Compiler.return_type(f, Tuple{T}))
 @inline _of_none(f::Union{typeof(abs),typeof(abs2)}, ::typeof(max), ::Type{T}) where {T} = f(zero(T))
 @inline _of_none(::typeof(identity), ::typeof(&), ::Type{Bool}) = true
 @inline _of_none(::typeof(identity), ::typeof(|), ::Type{Bool}) = false

@@ -1009,6 +1009,28 @@ end
     @test_throws "the method of `wgsl_only_vectors` for Vector{Float64} cannot take" wgsl_source(wgsl_calls_only_vectors, x)
 end
 
+# Julia's own reductions with one of an expression inside.
+@kernel wgsl_nested(x::Vector{Float64}) = begin
+    summed::Float64 = sum(v -> sum(x .* v), x)
+    with_do::Float64 = sum(x) do v
+        sum(x .* v)
+    end
+    largest::Float64 = maximum(v -> sum(x .* v), x)
+    three::Float64 = sum(v -> sum(w -> maximum(x .* (v * w)), x), x)
+end
+@testset "wgsl_source: reductions inside of reductions" begin
+    want, x = (:summed, :with_do, :largest, :three), [0.3, 0.1, 0.25, -0.5, 1.5, 2.0]
+    source = wgsl_source(wgsl_nested, x[1:3]; want)
+    if rk_wgsl_available(source)
+        natives = [prepare(wgsl_nested; want)(x[r]) for r in (1:3, 4:6)]
+        got = rk_wgsl_evaluate(source, (; x), 2)
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], getindex.(natives, k); rtol = 2e-6)
+        end
+    end
+end
+
 # A plate of vectors that is both kept and summed, and a reduction of no entries.
 @kernel wgsl_both_ways(x::Vector{Float64}, k::Vector{Float64}) = begin
     cells::Vector{Vector{Float64}} = plate(k) do a

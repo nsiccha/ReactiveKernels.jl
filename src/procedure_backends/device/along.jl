@@ -26,21 +26,21 @@ end
 
 @inline function _along(f, op, a::DeviceArray, axis::Int, start)
     out = fill!(_results(typeof(start), a, axis, false), start)
-    length(out) == 0 || _combine!(out, f, op, a, axis, 1)
+    length(out) == 0 || _combine!(f, op, out, a, axis, 1)
     out
 end
 @inline function _along(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T}
-    out = _results(Base.promote_op(f, T), a, axis, true)
+    out = _results(Core.Compiler.return_type(f, Tuple{T}), a, axis, true)
     length(out) == 0 && return out
     side, n, blocks = _lanes(size(a), axis)
     for block in 1:blocks, i in 1:side
         _write!(out, f(_read(a, i + side * n * (block - 1))), i + side * (block - 1))
     end
-    _combine!(out, f, op, a, axis, 2)
+    _combine!(f, op, out, a, axis, 2)
     out
 end
 # In the order of the entries in memory.
-@inline function _combine!(out, f, op, a, axis, from)
+@inline function _combine!(f, op, out, a, axis, from)
     side, n, blocks = _lanes(size(a), axis)
     for block in 1:blocks, k in from:n, i in 1:side
         o = i + side * (block - 1)
@@ -51,7 +51,7 @@ end
 @inline _over(f, op, a, ::Colon, init) = mapreduce(f, op, a; init)
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} = _along(f, op, a, axis, _of_none(f, op, T))
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, init::Number) where {T} =
-    _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Base.promote_op(f, T)), init))
+    _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Core.Compiler.return_type(f, Tuple{T})), init))
 for (name, op) in ((:sum, :(Base.add_sum)), (:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
     @eval @inline Base.$name(a::DeviceArray; dims = :, init = nothing) = _over(identity, $op, a, dims, init)
     @eval @inline Base.$name(f, a::DeviceArray; dims = :, init = nothing) = _over(f, $op, a, dims, init)
@@ -62,6 +62,32 @@ for (name, op, start) in ((:any, :_some, false), (:all, :_every, true))
     @eval @inline Base.$name(f::Function, a::DeviceArray; dims = :) =
         dims isa Colon ? Base.$(Symbol(:_, name))(f, a, :) : _along(f, $op, a, dims, $start)
     @eval @inline Base.$name(a::DeviceArray{Bool}; dims = :) = $name(identity, a; dims)
+end
+
+# In `sum(v -> sum(x .* v), x)` these methods come back to themselves with a larger type of
+# array. Julia takes that for a recursion without an end and gives up on the types, which no
+# shader can hold. It has an end where the inner one goes through its array with the code of
+# another function than every outer one: a program has only so many of them.
+const _REDUCTIONS = (sum, prod, maximum, minimum, mapreduce, _over, _along, _combine!, _reduce, _fold, _of_none, _over_vectors, _next_vectors)
+_code_of(@nospecialize(F)) = F isa DataType ? F.name : nothing
+# That function stands behind the reduction itself, also where keyword arguments come first.
+function _reduced_with(@nospecialize(signature))
+    parts = collect(Any, Base.unwrap_unionall(signature).parameters)
+    k = findfirst(P -> any(r -> P === typeof(r), _REDUCTIONS), parts)
+    k === nothing || k == length(parts) ? nothing : _code_of(parts[k+1])
+end
+function _has_an_end(@nospecialize(method), @nospecialize(callee), @nospecialize(inner), @nospecialize(outer))
+    code = _reduced_with(inner)
+    code !== nothing && !(_reduced_with(outer) in (nothing, code))
+end
+if hasfield(Method, :recursion_relation)
+    for r in _REDUCTIONS, m in methods(r, @__MODULE__)
+        # One with keyword arguments has two more methods: for a call that gives some, and for its code.
+        keywords = isempty(Base.kwarg_decl(m)) ? [] : [methods(Core.kwcall, Tuple{NamedTuple,m.sig.parameters...}, @__MODULE__); methods(Base.bodyfunction(m))]
+        for each in [m; keywords]
+            each.recursion_relation = _has_an_end
+        end
+    end
 end
 
 # Running results, `cumsum(a; dims = 2)` and `accumulate(max, x)`. Base finds the axis
