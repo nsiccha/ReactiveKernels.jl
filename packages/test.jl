@@ -30,5 +30,6 @@ end
         Pkg.test(package; coverage = false)
     end
     # Load all extension triggers only after the package subprocesses finish.
+    isempty(ARGS) && include("test_backend_loading.jl")
     isempty(ARGS) && include("test_piracies.jl")
 end

@@ -7,7 +7,7 @@
 This descent asks for a slope before its loop and in it. `cut_at` makes a method that returns the arguments of the call and is entered again with its results.
 
 ```@example drivers
-using ReactiveKernels, ReactiveKernels.Procedures
+using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernelsJS
 
 @kernel moved(x::Vector{Float64}, v::Vector{Float64}, h::Float64) = begin
     y = x .+ h .* v
@@ -37,7 +37,7 @@ It goes behind the module of the method, `js_source(KernelSpec(cut.procedure))`.
 `jax_driver` prints the loop in Python. It goes behind the text of `jax_source(cut.procedure)`. Pass `jax.jit` of that module's function as `enter`.
 
 ```@example drivers
-print(ReactiveKernels.ProceduresJAX.jax_driver(cut))
+print(ReactiveKernels.jax_driver(cut))
 ```
 
 The loop runs outside of `jax.jit`: only the cut method is compiled, and there is no callback. JAX compiles for arrays of one size, so the first entries run uncompiled until the method has made every array it keeps. Pass one dictionary as `kept` to all runs of the same sizes, and later runs start with the arrays of the run before.

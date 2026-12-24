@@ -31,9 +31,7 @@ Private = false
 
 ## JavaScript driver
 
-```@docs
-ReactiveKernels.js_driver
-```
+[`js_driver`](@ref ReactiveKernels.js_driver) is on the [core API](api.md#Functions) page.
 
 ## Device form
 

@@ -4,7 +4,7 @@
 # An `AbstractArray` among them is such a record too, not stored entries: its
 # `*`, `getindex` or `size` read its fields (a lazily applied design matrix
 # holds a transform's plan, not its entries), so the translations must not
-# take it for dense storage. `js_source` has the same rule (`js_records.jl`).
+# take it for dense storage. `js_source` has the same rule (`packages/ReactiveKernelsJS/src/js_records.jl`).
 
 # Whether Julia or one of its standard libraries owns `m`: their methods reach
 # internals that no source records.

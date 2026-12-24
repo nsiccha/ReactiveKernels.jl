@@ -8,6 +8,7 @@ module TestBackendPlanRules
 # drops or moves a rule fails here.
 
 using ReactiveKernels, Test, Libdl
+import ReactiveKernelsJS
 import ReactiveKernels as RK
 include("jax_python.jl")
 
@@ -360,7 +361,7 @@ end
     end
 
     @testset "in JavaScript" begin
-        if RK._js_default_node() === nothing
+        if ReactiveKernelsJS.default_node() === nothing
             @test_skip "Node.js is needed to run the emitted module"
         else
             evaluate(kernel, args) = only(RK.js_run(RK.js_source(kernel; have = keys(args), want = :z,

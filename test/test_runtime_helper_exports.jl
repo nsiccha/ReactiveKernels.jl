@@ -1,5 +1,6 @@
 module RuntimeHelperExportTests
 using ReactiveKernels, Test, Libdl
+import ReactiveKernelsJS
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, Statistics
 include("jax_python.jl")

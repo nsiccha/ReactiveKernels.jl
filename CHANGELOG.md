@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.303
+## 0.2.305
 
 - **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one
   or an error. Export a module again to get this.
@@ -45,6 +45,57 @@ are recorded in the git history only.
 - A plate over rows of different lengths that sums an inner plate runs only the entries that
   exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
   statement made every row as long as the longest.
+
+## 0.2.304
+
+- **Breaking:** the JavaScript back end is now a package of its own,
+  `ReactiveKernelsJS` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsJS` before `js_source`, `js_run` or `js_driver`. Without
+  it, they stop with an error that says so.
+- **Breaking:** the private names of the JavaScript back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsJS`, such as
+  `translate_call` for `_js_function_call` and `default_node` for
+  `_js_default_node`.
+- A change to the JavaScript back end no longer makes ReactiveKernels compile
+  again in a checkout.
+- `ReactiveKernels.jax_driver` prints the loop that drives a cut method in
+  Python, as `js_driver` does in JavaScript.
+  `ReactiveKernels.ProceduresJAX.jax_driver` is the same function.
+- `ReactiveKernels.data_split(spec; data, have, want, types, keep)` splits a
+  kernel around its data inputs, as `cpp_data_split` does, without asking a back
+  end: it reads the Julia code of each statement. It returns a
+  `ReactiveKernels.DataSplit`, and `CppDataSplit` is now another name for that type.
+- `ReactiveKernels.Emission` declares what a back end answers when it judges such
+  a split by rules of its own: `SplitJudge` and five functions, `split_input!`,
+  `split_read!`, `split_prepares`, `split_bind!` and `split_type`.
+- **Added:** `ReactiveKernelsFlatPPL.input_parts` and
+  `ReactiveKernelsFlatPPL.is_field_name`, for a package that writes the data of
+  a `flatppl_source` program. The first returns the parts of an input that the
+  program holds as a record, or `nothing`. The second tells whether FlatPPL can
+  spell the name of a part. No generated program changes.
+
+## 0.2.303
+
+- **Faster:** `cpp_source` writes these as plain C++ would be written.
+  - Matrix products (`A * B`, `A' * B`, `A * B'`, `x' * A`) and a triangle times a
+    vector (`LowerTriangular(A) * x`) call Eigen, as `A * x` did.
+  - `x .^ 3` and `x .^ -2` multiply instead of calling `pow`.
+  - `sum(x)` of 16 or more floats keeps eight running totals.
+  - Comprehensions over one range or vector, slices `x[a:b]`, and `y .= f.(y, x)`
+    skip a fill, a copy or a bounds check that nothing needs.
+  - What a scan's steps share, such as `x[index]` of two inputs, is computed once
+    ahead of the scan.
+  - Dotted calls check the lengths of their operands once, ahead of the loop, and
+    no longer at every entry.
+- **Changed, by rounding:** `sum` and the products above can differ from 0.2.296 in
+  the last digits, as they can from Julia. `x .^ 3` and `x .^ -2` now equal Julia's.
+- **Changed, for builds:** a source with one of these products includes
+  `<Eigen/Core>`, as one with `A * x` does. Without Eigen, define
+  `RK_CPP_MATVEC_LOOP` for plain loops or `RK_CPP_MATVEC_BLAS` for a BLAS library.
+- **Fixed, wrong results:** the C++ gradient of your own `derivative_rule` could be
+  wrong, or crash, if only the rule's reverse reads one of its inputs, for example a
+  count the value does not need, or an array of which the value needs only the size.
+  The compiler passed an arbitrary value for it.
 
 ## 0.2.302
 

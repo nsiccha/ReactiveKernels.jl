@@ -1,4 +1,5 @@
 using Test, ReactiveKernels
+import ReactiveKernelsJS
 include("jax_python.jl")
 
 @kernel runtime_alias_sum(raw::Vector{Float64}, scale::Float64) = begin
@@ -55,7 +56,7 @@ end
         end
       end
     end
-    if ReactiveKernels._js_default_node() === nothing
+    if ReactiveKernelsJS.default_node() === nothing
         @test_skip "Node.js is needed for emitted alias checks"
     else
       for vectors in (:array,:float64array)
@@ -112,7 +113,7 @@ end
 end
 
 @testset "JavaScript matrix and ragged alias checks" begin
-    if ReactiveKernels._js_default_node() === nothing
+    if ReactiveKernelsJS.default_node() === nothing
         @test_skip "Node.js is needed for emitted alias checks"
     else
         cases = (([Float64[],[1.0,2.0],[3.0]], [Float64[],[1.0,4.0],[3.0]]),
