@@ -22,6 +22,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.304
+
+- **Breaking:** the JavaScript back end is now a package of its own,
+  `ReactiveKernelsJS` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsJS` before `js_source`, `js_run` or `js_driver`. Without
+  it, they stop with an error that says so.
+- **Breaking:** the private names of the JavaScript back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsJS`, such as
+  `translate_call` for `_js_function_call` and `default_node` for
+  `_js_default_node`.
+- A change to the JavaScript back end no longer makes ReactiveKernels compile
+  again in a checkout.
+- `ReactiveKernels.jax_driver` prints the loop that drives a cut method in
+  Python, as `js_driver` does in JavaScript.
+  `ReactiveKernels.ProceduresJAX.jax_driver` is the same function.
+- `ReactiveKernels.data_split(spec; data, have, want, types, keep)` splits a
+  kernel around its data inputs, as `cpp_data_split` does, without asking a back
+  end: it reads the Julia code of each statement. It returns a
+  `ReactiveKernels.DataSplit`, and `CppDataSplit` is now another name for that type.
+- `ReactiveKernels.Emission` declares what a back end answers when it judges such
+  a split by rules of its own: `SplitJudge` and five functions, `split_input!`,
+  `split_read!`, `split_prepares`, `split_bind!` and `split_type`.
+- **Added:** `ReactiveKernelsFlatPPL.input_parts` and
+  `ReactiveKernelsFlatPPL.is_field_name`, for a package that writes the data of
+  a `flatppl_source` program. The first returns the parts of an input that the
+  program holds as a record, or `nothing`. The second tells whether FlatPPL can
+  spell the name of a part. No generated program changes.
+
 ## 0.2.303
 
 - **Faster:** `cpp_source` writes these as plain C++ would be written.

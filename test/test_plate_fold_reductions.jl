@@ -1,5 +1,6 @@
 module PlateFoldReductionTests
 using ReactiveKernels, Enzyme, Test
+import ReactiveKernelsJS
 using LinearAlgebra: dot
 using Statistics: mean
 using LogExpFunctions: logsumexp

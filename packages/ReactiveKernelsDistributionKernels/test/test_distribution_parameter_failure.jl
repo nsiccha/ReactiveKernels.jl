@@ -1,6 +1,7 @@
 module DistributionParameterFailureTests
 
 using Test, Libdl, ReactiveKernels
+import ReactiveKernelsJS
 using ReactiveKernels: DistributionParameterFailure, NumericalFailure, js_source, js_run
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     _checked_distribution_parameter, _checked_trial_distribution_parameter
@@ -83,7 +84,7 @@ end
 @testset "JavaScript retains the exception type" begin
     source = js_source(checked_pair; have = (:x, :b), want = :score, name = :density)
     @test occursin("DistributionParameterFailure", source)
-    if ReactiveKernels._js_default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
         good, trial, negative, fixed = js_run(source, :density,
             [(0.25, 2.0), (NaN, 2.0), (-1.0, 2.0), (0.25, NaN)])
         @test good.value == 0.5

@@ -1,5 +1,6 @@
 module JuliaSyntaxExports
 using ReactiveKernels, Test
+import ReactiveKernelsJS
 include("jax_python.jl")
 
 # Julia-syntax sweep (0qvzfus). Compare the public return value, including
@@ -98,7 +99,7 @@ end
     A = [1.0 2.0; 3.0 4.0; 5.0 6.0]
     expected = (x', transpose(x), x' * A, A')
     @test prepare(rows; have, want)(x, A) == expected
-    if ReactiveKernels._js_default_node() === nothing
+    if ReactiveKernelsJS.default_node() === nothing
         @test_skip "no node on the PATH"
     else
         js = ReactiveKernels.js_source(rows; have, want)

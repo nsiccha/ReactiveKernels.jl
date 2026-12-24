@@ -3,6 +3,7 @@
 # reference, on toy data only.
 module BoundStatisticsTests
 using ReactiveKernels, LinearAlgebra, Random, Test
+import ReactiveKernelsJS
 import Enzyme
 using Enzyme: Const, Active, Duplicated
 using DifferentiationInterface: AutoEnzyme

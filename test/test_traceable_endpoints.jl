@@ -1,5 +1,6 @@
 module TraceableEndpointTests
 using ReactiveKernels, DifferentiationInterface, Enzyme, Libdl, Test
+import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     lognormal, normal, standard_normal
 include(joinpath(@__DIR__, "jax_python.jl"))
@@ -221,7 +222,7 @@ end
 @testset "JAX and JavaScript sources of a @traceable endpoint call" begin
     have = (:x, :a, :b)
     types = (; x = Float64, a = Float64, b = Float64)
-    node = ReactiveKernels._js_default_node() !== nothing
+    node = ReactiveKernelsJS.default_node() !== nothing
     for (label, helper, direct, points) in CASES
         native = prepare(direct; want = :value)
         @testset "$label" begin
