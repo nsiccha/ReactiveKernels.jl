@@ -3049,7 +3049,7 @@ function _kernel_mutating_callee(callee)
                callee.args[2] isa QuoteNode && callee.args[2].value isa Symbol ?
                callee.args[2].value : nothing
     name === nothing && return true
-    name !== :! && endswith(String(name), "!")
+    name !== :! && endswith(String(name::Symbol), "!")
 end
 
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||

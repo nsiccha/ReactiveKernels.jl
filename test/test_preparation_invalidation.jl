@@ -8,7 +8,8 @@ using ReactiveKernels, Test
 # FillArrays extends `broadcasted`, and BayesianRegressionModels gives its
 # components (`Function`s) a `nameof` and a `parentmodule`. StaticArrays extends
 # `convert` to a `Vector`, FillArrays `all`, and CategoricalArrays `isequal`
-# between a level and a plain value. Each invalidated
+# between a level and a plain value. Tables extends `endswith` for its column
+# references. Each invalidated
 # lowering, `build_kernel` and gradient preparation from RK's image, so a
 # first small BRM model took minutes to its first gradient (snag
 # rkbrmi-small-mod-28bf1629). A fresh process prepares a gradient, then
@@ -121,6 +122,10 @@ shapes = Any[
         :(Base.isequal(::Union{AbstractChar,AbstractString,Number}, ::GuardLevel) = false),
     "CategoricalArrays isequal(level, value)" =>
         :(Base.isequal(::GuardLevel, ::Union{AbstractChar,AbstractString,Number}) = false),
+    "Tables endswith(column, suffix)" => quote
+        struct GuardColumn end
+        Base.endswith(::GuardColumn, ::AbstractString) = false
+    end,
     # ReactiveKernels' own functions that its extensions, ReactiveKernelsPPL
     # and ReactiveKernelsDistributionKernels add methods to.
     ("ReactiveKernels " * String(f) =>
@@ -147,7 +152,7 @@ end
         _, name, n = split(line, '\t')
         counts[name] = parse(Int, n)
     end
-    @test length(counts) == 23
+    @test length(counts) == 24
     # The count sees RK's own invalidated method instances at all.
     @test get(counts, "control", 0) > 0
     for (name, n) in counts
