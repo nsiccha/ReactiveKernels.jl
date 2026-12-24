@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.313
+
+- **Faster:** a prepared cell (`plate_cell`, `plate_partition`) with bound data
+  no longer repeats, at every evaluation, work that reads bound data alone.
+  Preparation computes it once at every position, as it does for the whole
+  kernel, and the cell reads its own position's value. This also holds for
+  `prepare!` with a cache and for `prepare_nonallocating`. Preparing the cell
+  therefore does more work than before. If that work throws at any position,
+  the cell stays as it was, so an error of a position that the cell does not
+  read is still not raised.
+
 ## 0.2.312
 
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this.
