@@ -79,6 +79,20 @@ are recorded in the git history only.
   `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
   chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
   simulate a whole population and give percentiles across its subjects.
+- `wgsl_source` and the device form take lists of vectors of different lengths,
+  `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
+  an array of arrays. A kernel can also make such a list with a comprehension or a
+  `plate` that has a vector per cell, and join it with `reduce(vcat, cells)`, which
+  copies nothing. `prepare_nonallocating` runs a
+  method with such a kernel without allocation after the first call.
+  `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- An input declared with an abstract type, such as `AbstractVector{Vector{Int64}}`,
+  is accepted in the device form as in native Julia. Before, it was a `MethodError`.
+- A comprehension in a shader whose cells hold arrays without being vectors of numbers,
+  such as a list of lists, is refused. Before, cells could read each other's entries.
+- `DeviceGradient` takes vectors of a list and lists beside the parameters, and densities
+  that make a list with a comprehension or a `plate`.
+- `ProceduresDevice.OnArrays` no longer writes to the vectors of an example list.
 
 ## 0.2.287
 

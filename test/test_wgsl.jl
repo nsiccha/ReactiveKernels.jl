@@ -496,6 +496,76 @@ end
     shares::Vector{Vector{Float64}} = [x[r] ./ sum(x[r]) for r in rows]
     joined::Vector{Float64} = reduce(vcat, shares)
 end
+@kernel wgsl_arrays_in_cells(x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    groups = [[x[r] .* k for r in rows] for k in 1:2]
+    pairs = [(x[r], sum(x[r])) for r in rows]
+    nested::Float64 = sum(sum, groups[1])
+    paired::Float64 = sum(pairs[1][1])
+end
+# A vector for each cell of a plate, with steps, a condition and a plate in the cell.
+@kernel wgsl_plated(x::Vector{Float64}, rows::AbstractVector{Vector{Int64}}) = begin
+    shares::Vector{Vector{Float64}} = plate(eachindex(rows)) do s
+        w = x .* 2
+        seen = w[rows[s]]
+        part = seen .* exp(-x[1]) .+ length(w)
+        part ./ sum(part)
+    end
+    nested::Vector{Vector{Float64}} = plate(rows) do r
+        squares = plate(r) do i
+            x[i] * x[i]
+        end
+        length(r) > 1 ? squares ./ (1 + sum(squares)) : x[r]
+    end
+    joined::Vector{Float64} = reduce(vcat, shares)
+    nested_joined::Vector{Float64} = reduce(vcat, nested)
+end
+@kernel wgsl_loose_rows(x::Vector{Float64}, rows::AbstractVector{Vector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+end
+@kernel wgsl_looser_rows(x::AbstractVector{Float64}, rows::AbstractVector{<:AbstractVector{Int64}}) = begin
+    total::Vector{Float64} = [sum(x[r]) for r in rows]
+end
+# A variable without a value for some numbers, where Julia throws.
+function given_above(x)
+    if x > 1.0
+        value = 2.0 * x
+    end
+    value + 1.0
+end
+@kernel wgsl_undefined(x::Float64) = begin
+    y::Float64 = given_above(x)
+end
+@testset "wgsl_source: a variable that has no value" begin
+    source = wgsl_source(wgsl_undefined, 2.0)
+    @test_throws UndefVarError prepare(wgsl_undefined)(0.5)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x = [2.0, 0.5, 3.0]), 3)
+        @test iszero.(got["failures"]) == [true, false, true] && got["y"][[1, 3]] == [5.0, 7.0]
+    end
+end
+
+@testset "wgsl_source: a vector for each cell of a plate" begin
+    x, items, want = [0.3, 0.1, 0.2, 0.4], 3, (:joined, :nested_joined)
+    xs = [x .+ i for i in 1:items]
+    shared, own = [wgsl_source(wgsl_plated, x, [[1, 2, 4], [3], [2, 3]]; shared, want) for shared in ((:rows,), ())]
+    # Declared with abstract types.
+    for (kernel, inputs) in ((wgsl_loose_rows, (x, [[1, 2], [3], [4, 1]])), (wgsl_looser_rows, (x, [[1, 2], [3], [4, 1]])))
+        source = wgsl_source(kernel, inputs...; shared = (:rows,))
+        rk_wgsl_available(source) || continue
+        @test rk_wgsl_evaluate(source, (; x, rows = inputs[2]), 1)["total"] ≈ prepare(kernel)(inputs...) rtol = 1e-6
+    end
+    if rk_wgsl_available(shared)
+        rows_of = [[[4], [1, 2, 3], Int[]], [[2, 2, 1, 1]], [[1], [2], [3], [4]]]
+        for (source, rows, at) in ((shared, rows_of[1], i -> rows_of[1]), (own, rows_of, i -> rows_of[i]))
+            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, xs), rows), items; sizes = "{ joined: [4], nested_joined: [4] }, storage: { Float64: 60, Int64: 60 }")
+            native = [prepare(wgsl_plated; want)(xs[i], at(i)) for i in 1:items]
+            @test all(iszero, got["failures"])
+            @test got["joined"] ≈ reduce(vcat, first.(native)) rtol = 1e-6
+            @test got["nested_joined"] ≈ reduce(vcat, last.(native)) rtol = 1e-6
+        end
+    end
+end
+
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
     xs = [x .+ i for i in 1:items]
@@ -557,6 +627,10 @@ end
             @test got[string(name)] ≈ reduce(vcat, (vec(collect(Float64, v[k])) for v in native)) rtol = 1e-6
         end
     end
+    # Arrays in the cells of a list, which the shader has no place for, are not taken for plain numbers.
+    for want in (:nested, :paired)
+        @test_throws WGSLEmissionError wgsl_source(wgsl_arrays_in_cells, x, [[1, 2], [3]]; want)
+    end
     @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_joined_cells, x, 3; want = (:cells, :joined))
 end
 @kernel wgsl_other_input(x::Float64, r) = begin
@@ -568,6 +642,7 @@ end
             @test_throws "the input `r` is a `$(typeof(other))`" wgsl_source(wgsl_other_input, 1.0, other; shared)
         end
     end
+    @test_throws "the input `r` is a `ComplexF64`" wgsl_source(wgsl_other_input, 1.0, 1.0 + 2im)
     @test_throws "the input `r.b` is a `$(typeof([:a]))`" wgsl_source(wgsl_other_input, 1.0, (; a = 1.0, b = [:a]))
 end
 
