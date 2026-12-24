@@ -26,6 +26,14 @@ end
             v * k
         end)
     end
+    # The input, and only after that a name of the block.
+    before = begin
+        s = sum(plate(x) do v
+            v * k
+        end)
+        k = 2.0
+        s * k
+    end
     argument = begin
         x = 10 .* x
         sum(plate(x) do v
@@ -85,7 +93,7 @@ end
     P, x, y = PlateInBlocks, [1.0, 2.0], [0.5, 0.7, 0.9]
     results(k, args...) = [prepare(k; want)(args...) for want in k.want_names]
     @test prepare(P.counted)([0.3, 0.1], y) == 0.4
-    @test results(P.shadowed, x, 100.0) == [6.0, 303.0, 60.0, 9.0, 100.0]
+    @test results(P.shadowed, x, 100.0) == [6.0, 303.0, 600.0, 60.0, 9.0, 100.0]
     @test results(P.scoped, x, y) == [36.0, 9.0]
     @test prepare(P.mixed)(x) == 33.0
     @test results(P.kept, x, 2.0) == [11.0, 106.0]

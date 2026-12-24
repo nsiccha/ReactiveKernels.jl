@@ -6195,7 +6195,7 @@ function _kernel_unfold_block!(result, statement, mod, locals)
     scoped || !isempty(read) || return push!(result, statement)
     # The last statement gives the value, also as `s = value`.
     Meta.isexpr(steps[end], :(=), 2) && steps[end].args[1] isa Symbol && (steps[end] = steps[end].args[2])
-    if !((scoped || Meta.isexpr(body, :block)) && _kernel_plain_steps(steps, mod, names) &&
+    if !((scoped || Meta.isexpr(body, :block)) && _kernel_plain_steps(steps, mod, names, locals) &&
          !_any_of(name -> name in read, _kernel_binders!(Symbol[], steps[end], false)))
         set = isempty(read) ? sort!(collect(names)) : read
         shown = join(("`$name`" for name in set), ", ", " and ")
@@ -6216,14 +6216,14 @@ function _kernel_unfold_block!(result, statement, mod, locals)
     _kernel_unfold_block!(result, Expr(statement.head, statement.args[1:whole-1]..., value), mod, locals)
 end
 # Whether each step but the last is a plain assignment that can be a statement of the kernel: it sets names that
-# nothing else in the block binds, no step writes into an array of another one, and none reads what a later one sets,
-# as a function does that is called after it.
-function _kernel_plain_steps(steps, mod, names)
+# nothing else in the block binds, no step writes into an array of another one, and none has a function that reads
+# what a later one sets: it can be called after that.
+function _kernel_plain_steps(steps, mod, names, locals)
     counts, later = _kernel_binders!(Symbol[], Expr(:block, steps...), true), Set{Symbol}()
     once(name) = name isa Symbol && count(==(name), counts) == 1
     for k in length(steps):-1:1
         step = steps[k]
-        isempty(_written_values(step, mod, names)) && isempty(_kernel_free_ports(step, later)) || return false
+        isempty(_written_values(step, mod, names)) && !_kernel_function_reads(step, later, mod, locals) || return false
         k == length(steps) && continue
         Meta.isexpr(step, :(=), 2) || return false
         target = Meta.isexpr(step.args[1], :(::), 2) ? step.args[1].args[1] : step.args[1]
@@ -6234,6 +6234,12 @@ function _kernel_plain_steps(steps, mod, names)
     end
     true
 end
+# Whether a function in `ex` reads one of `names`. The cells of a `plate` are computed where it stands.
+_kernel_function_reads(ex, names, mod, locals) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (ex.head in (:(->), :function) ? !isempty(_kernel_free_ports(ex, names)) :
+     Meta.isexpr(ex, :do, 2) && _kernel_call_binding(mod, ex.args[1], locals) === plate ?
+        _kernel_function_reads(ex.args[1], names, mod, locals) :
+     _any_of(a -> _kernel_function_reads(a, names, mod, locals), ex.args))
 
 # Promote every GENUINE RK `@node(expr)` in a recipe block into a distinct hygienic
 # recipe node immediately before its enclosing statement, replacing each occurrence
