@@ -49,8 +49,7 @@ item(f::F, callees, buffers, slot::Int, slots::Int, results, inputs) where {F} =
 # A function that WGSL has itself. The argument, of the result's type, stands for it.
 struct Builtin{Name} end
 @noinline (::Builtin)(x::T, rest::T...) where {T} = Base.compilerbarrier(:const, x)::T
-# Where Julia throws. The item ends with this number.
-const THREW = -5
+# Where Julia throws. The item ends with the number `THREW`.
 @noinline threw() = throw(ArgumentError("the item ends"))
 
 Base.Experimental.@MethodTable METHODS

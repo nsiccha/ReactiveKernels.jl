@@ -557,7 +557,9 @@ output, with the slots as its last axis. A value that is a tuple is a tuple of s
 that the method keeps is `method.kept.name`. Named tuples are matched by their
 names. `numbers` gets each slot's number: 0,
 or where it failed ([`device_function`](@ref)), and a slot that failed writes
-no result. An array with another number of slots is a `DimensionMismatch`. For arrays of another device, load KernelAbstractions; the call
+no result. On a device, a slot that an error ended has the number -9, which can hide an
+earlier failure, such as storage that ran out. On ordinary arrays without a backend, the
+error ends the launch, unless the slot had failed before. An array with another number of slots is a `DimensionMismatch`. For arrays of another device, load KernelAbstractions; the call
 returns when the device has finished.
 
     launch!(backend, method, numbers, results, inputs)

@@ -815,6 +815,82 @@ end
     end
 end
 
+# Ways that are branches themselves, a condition that all cells share, and draws.
+@kernel branching(w::Vector{Float64}, a::Float64, key::UInt64, x::Vector{Float64}, rows::Vector{Vector{Int64}}) = begin
+    nested::Vector{Float64} = plate(w) do v
+        v > 2 ? sum([v * i for i in 1:3]) : v > 1 ? maximum([v - i for i in 1:2]) * 3 : (u = zeros(2) .+ v; sum(u))
+    end
+    # Asked once, before the cells. Its first way does not read `a`.
+    shared::Vector{Float64} = plate(w) do v
+        a > 2 ? sum([v * i for i in 1:3]) : v * a
+    end
+    guarded::Vector{Bool} = plate(w) do v
+        v > 1 && sum([v * i for i in 1:3]) > 10
+    end
+    drawn::Vector{Float64} = plate(w) do v
+        v > 1 ? sum(random_normals(key, 1, 2)) * v : v
+    end
+    chosen::Vector{Vector{Float64}} = plate(rows) do r
+        length(r) > 1 ? [x[i] * 2 for i in r] : x[r]
+    end
+    joined::Vector{Float64} = reduce(vcat, chosen)
+end
+@testset "branches in branches of cells, also for many slots" begin
+    x, rows, w, key = [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], Int[], [3]], [0.5, 1.5, 2.5], UInt64(7)
+    ws, as = w .+ (0:2)', [2.5, 1.0, 3.0]
+    for want in (:nested, :shared, :guarded, :drawn, :joined)
+        p = plated_method(branching, (want,), (w, 1.0, key, x, rows))
+        alone = prepare_nonallocating(p)
+        for a in as
+            @test alone(w, a, key, x, rows) == interpret(p, w, a, key, x, rows)
+            @test bytes_of(alone, (w, a, key, x, rows)) == 0
+        end
+        m = prepare_device(p, 3; storage = storage_needed(p, w, 2.5, key, x, rows))
+        expected = [interpret(p, ws[:, s], as[s], key, x, rows) for s in 1:3]
+        for launch in (launch!, (a...) -> launch!(KernelAbstractions.CPU(), a...))
+            numbers, result = fill(-1, 3), destination(expected[1], 3)
+            launch(m, numbers, (result,), (ws, as, fill(key, 3), Shared(x), Shared(rows)))
+            @test all(iszero, numbers) && all(s -> result[:, s] ≈ expected[s], 1:3)
+        end
+    end
+    # Each cell gives back what its way took: a cell more takes an input and a result more.
+    for v in (0.5, 1.5, 2.5)
+        few, many = [Dict(storage_needed(plated_method(branching, (:nested,), (w, 1.0, key, x, rows)), fill(v, n), 1.0, key, x, rows)) for n in (10, 20)]
+        @test many[Float64] - few[Float64] == 20
+    end
+end
+
+# An error that one slot throws, on a device: KernelAbstractions 0.10 compiles for the processor as for one.
+@kernel reading(x::Vector{Float64}, r::Vector{Int64}, n::Int64) = begin
+    taken::Float64 = sum(x[r])
+    seen::Float64 = (s = view(x, 1:n); s[1] + s[n])
+    late::Float64 = (w = zeros(n) .+ x[1]; s = view(w, 1:2); s[1] + s[2])
+    after::Float64 = (top = maximum(x[1:n]); view(x .* 3, 1:2)[1] + top)
+end
+@testset "an error ends only its own slot on a device" begin
+    xs, on = [i / 10 + s for i in 1:3, s in 1:4], KernelAbstractions.CPU()
+    good, inputs = (xs, [1 2 3 1; 3 2 1 1], [2, 3, 2, 3]), [:x => V, :r => Vector{Int64}, :n => Int64]
+    for (want, bad, storage) in ((:taken, (xs, [1 2 9 1; 3 2 1 1], good[3]), nothing), (:seen, (xs, good[2], [2, 3, 7, 3]), nothing),
+            # The slot fails before the error, which hides that: the storage runs out, or a maximum has no entry.
+            (:late, (xs, good[2], [2, 3, 4000, 3]), [Float64 => 16, Int => 8, Bool => 0]), (:after, (xs, good[2], [2, 3, 0, 3]), nothing))
+        p = Procedure(:reading; inputs, outputs = (want,), body = [Call(want, KernelCallee(reading; want), (:x, :r, :n))])
+        at(inputs, s) = map(a -> part(a, s), inputs)
+        m = prepare_device(p, 4; storage = something(storage, storage_needed(p, at(good, 2)...)))
+        # The numbers of an earlier launch are no answer of this one.
+        numbers, y = fill(D.THREW, 4), zeros(4)
+        right(inputs, slots) = all(s -> y[s] ≈ interpret(p, at(inputs, s)...), slots)
+        if pkgversion(KernelAbstractions) >= v"0.10"
+            @test launch!(on, m, numbers, (y,), bad) === numbers == [0, 0, D.THREW, 0]
+            @test right(bad, (1, 2, 4))
+        end
+        launch!(on, m, numbers, (y,), good)
+        @test all(iszero, numbers) && right(good, 1:4)
+        # One slot after another on ordinary arrays: the error is the caller's, unless the slot had failed before.
+        want in (:late, :after) ? (@test launch!(m, numbers, (y,), bad) == [0, 0, want === :late ? D.OUT_OF_STORAGE : D.EMPTY, 0]) :
+            @test_throws BoundsError launch!(m, numbers, (y,), bad)
+    end
+end
+
 struct DeviceHolder
     held::Vector{Float64}
 end

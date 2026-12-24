@@ -45,6 +45,14 @@ are recorded in the git history only.
   refused it with "a value of the type `Any`".
 - `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
   have Julia's result in the device form and in a shader. Before, the item failed.
+- On a graphics card, an error that one item throws ends only that item. `launch!`
+  gives it the number -9 in `numbers` (`ProceduresDevice.THREW`), and the other items
+  have their results. Before, the launch ended with a `KernelException` that did not
+  say which item it was. -9 can also stand for storage that ran out before the error.
+  In a WebGPU shader an error has the same number now, in place of -5.
+- Fixed: a method and `wgsl_source` stopped with a name that is `not defined` where all
+  cells of a `plate` share the condition of a branch and one of its ways makes an array,
+  as `a > 2 ? sum([v, 2v]) : v * a` for `v` in the cells.
 
 ## 0.2.297
 
