@@ -122,7 +122,8 @@ a loop does better in a sum. Nothing else may read `value`: its steps are gone t
 """
 function for_a_sum!(b::Builder, value)
     loop, b.as_a_loop = b.as_a_loop, nothing
-    loop !== nothing && loop.value === value && loop.last == length(b.steps) || return value
+    # The whole branch would be refused for a loop in one of its arms.
+    !b.in_an_arm && loop !== nothing && loop.value === value && loop.last == length(b.steps) || return value
     before, parent = loop.before, copy(b.parent)
     steps, sizes = b.steps[before.steps+1:end], b.sizes[before.sizes+1:end]
     take_back!(b, before)

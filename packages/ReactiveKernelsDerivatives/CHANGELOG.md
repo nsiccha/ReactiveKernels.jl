@@ -27,7 +27,8 @@
   different sizes the error is that of the logarithm.
 - The sum of a dotted call in which all entries share a branch, such as
   `sum(normal(m, s).logpdf.(y))` with one mean and one scale, is one loop, if nothing else
-  reads the entries. The last digits of such a sum can change.
+  reads the entries. The last digits of such a sum can change. In an arm of a branch, which
+  holds no loop, it keeps its steps.
 - A call of constants alone, such as `log(2π)`, `loggamma(8.0)` or the question whether the
   scale `0.8` is 0, is worked out when the gradient is written, if it runs a method of
   Julia's, or of a package whose function has a derivative here, on numbers of Julia's. A

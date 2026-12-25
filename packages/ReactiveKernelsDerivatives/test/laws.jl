@@ -252,6 +252,24 @@ for name in (:written_out, :named_again, :in_another, :beside_it, :step_of_it)
     end
 end
 of_a_total(y, m, s) = (cells = normal(m, s).logpdf.(y); total = sum(cells); half = 0.5; half * total)
+@kernel sum_in_an_arm(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = q[1] > 1 ? sum(normal(q[1], q[2]).logpdf.(y)) : 0.5 * q[2]
+end
+@kernel named_sum_in_an_arm(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = (if q[1] > 1
+        cells = normal(q[1], q[2]).logpdf.(y)
+        sum(cells)
+    else
+        q[2]
+    end) + q[1]
+end
+in_an_arm(y, m, s) = m > 1 ? (cells = normal(m, s).logpdf.(y); sum(cells)) : sum(normal(m, 2s).logpdf.(y))
+@kernel sum_in_an_arm_of_a_helper(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = in_an_arm(y, q[1], q[2])
+end
+@kernel sum_in_an_arm_by_the_data(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = length(y) > 1 ? sum(normal(q[1], q[2]).logpdf.(y)) : q[1]
+end
 @kernel sum_of_a_total(q::V, X::Matrix{Float64}, y::V) = begin
     lp = of_a_total(y, q[1], q[2])
 end

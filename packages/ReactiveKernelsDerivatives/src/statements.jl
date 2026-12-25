@@ -78,14 +78,16 @@ mutable struct Builder
     # Forgotten where something other than that sum may come to hold its value or a step of it:
     # when a step is found again, and where another name is given to it.
     as_a_loop::Any
+    # Set in an arm of a branch, which holds no loop (`only_computes`).
+    in_an_arm::Bool
 end
-Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing)
+Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing, false)
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
     Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells)
+        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells, nothing, b.in_an_arm)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")

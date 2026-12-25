@@ -98,6 +98,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
     condition isa Each && return choice_in_cells!(b, s, condition, yes, no; value)
     arms = map((yes, no)) do ex
         arm, inside = nested(b), copy(s)
+        arm.in_an_arm = true
         result = value ? lower!(arm, inside, ex) : lower_statement!(arm, inside, ex)
         (; b = arm, names = inside.names, result)
     end
