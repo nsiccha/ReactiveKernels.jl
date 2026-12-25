@@ -21,6 +21,8 @@ const WHOLE = Union{Nothing,Symbol,AbstractString,AbstractChar,Type,Function,Int
     Tuple{Vararg{Union{Type,Function,Integer,Symbol}}}}
 # These give what is there already.
 const ONLY_PICKS = union(SHAPES, Any[getindex, getfield, tuple])
+# These look at a value, or at what it holds, and do not call it.
+const ONLY_LOOKS = Set{Any}(Any[getproperty, getfield, typeof, typeassert, isa, ===, isdefined, nfields, fieldtype, Core.apply_type])
 # These write into something that can be read later.
 const STORES = known_names(Core, (:arrayset, :setfield!, :memoryrefset!))
 union!(STORES, known_names(Core.Intrinsics, (:pointerset,)))
@@ -61,6 +63,7 @@ of Julia itself that asks for the bits is therefore refused whatever it does wit
 function takes_bits(sig)
     f = called_function(sig)
     f in SHAPES && all(T -> T <: Union{Array,AbstractRange,Tuple,Integer}, sig.parameters[2:end]) && return false
+    is_input_check(f) && return takes_bits(Tuple{sig.parameters[2:end]...})
     CAN_READ_CODE || return true
     # Again until a function that comes back to itself has the same answer twice.
     known = Dict{Tuple{Any,Bool},Symbol}()
@@ -95,6 +98,7 @@ function author_reads_bits(sig, seen = Set{Any}(), here::Bool = true)
     isempty(found) || any(c -> !(first(c) isa Core.CodeInfo), found) || any(c -> asks_for_bits(first(c), seen, here), found)
 end
 function asks_for_bits(code::Core.CodeInfo, seen, here)
+    code.ssavaluetypes isa Vector || return !is_constant(code)
     wide(T) = Core.Compiler.widenconst(T)
     type_of(x) = x isa Core.SSAValue ? wide(code.ssavaluetypes[x.id]) : x isa Core.SlotNumber ? wide(code.slottypes[x.id]) :
         x isa Core.Argument ? wide(code.slottypes[x.n]) : x isa QuoteNode ? Core.Typeof(x.value) :
@@ -110,35 +114,59 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
     for (i, s) in enumerate(code.code)
         Meta.isexpr(s, :(=)) && (s = s.args[2])
         Meta.isexpr(s, (:foreigncall, :cfunction)) && return true
+        # What an object or a closure holds can be called later.
+        Meta.isexpr(s, (:new, :splatnew)) && any(a -> handed_on_reads_bits(type_of(a), seen), s.args[2:end]) && return true
         Meta.isexpr(s, :call) || continue
         values = Any[value_of(a) for a in s.args]
-        types = Any[type_of(a) for a in s.args[2:end]]
+        head, types = type_of(s.args[1]), Any[type_of(a) for a in s.args[2:end]]
+        if values[1] === Core._apply_iterate && all(T -> T <: Tuple && isconcretetype(T), types[3:end])
+            # `f(xs...)`, where it is known what stands in `xs`.
+            head, types = types[2], Any[T for each in types[3:end] for T in fieldtypes(each)]
+            values = Any[values[3]; Any[T isa DataType && isdefined(T, :instance) ? T.instance : nothing for T in types]]
+        end
+        is_input_check(values[1]) && ((head, types, values) = (types[1], types[2:end], values[2:end]))
         moves = !all(T -> T <: WHOLE, types)
         # As the called function, or handed to `map` or to a dot.
         moves && any(v -> v !== nothing && v in WAYS_TO_BITS, values) && return true
-        for T in types
-            of_the_author(T) || continue
-            called = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
-            any(m -> author_reads_bits(m.spec_types, seen, false), called) && return true
-        end
-        callee = Tuple{type_of(s.args[1]),types...}
+        callee = Tuple{head,types...}
         method = Base._which(callee; raise = false)
-        # Where the method is not known here, it is not known on the bits' way either.
-        method === nothing && continue
-        if of_julia(method.method.module)
-            # A text is left to the bits' way, which leaves out what stands before an error.
-            here && moves && !(wide(code.ssavaluetypes[i]) <: Union{Bool,AbstractFloat,Nothing,AbstractString,Array{<:AbstractFloat}}) &&
-                !(values[1] in ONLY_PICKS) && takes_bits(callee) && return true
-        else
+        if method !== nothing && !of_julia(method.method.module)
+            # Read with the types it is called with, and so is a function among its arguments.
             author_reads_bits(callee, seen, here) && return true
+            continue
         end
+        values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), types) || return true
+        # What the compiler has built in has no code to read.
+        values[1] isa Core.Builtin && is_harmless(values[1]) && continue
+        if method === nothing
+            # One of the author's with declared types, called with types that are not known here.
+            # Of any other call the bits' way does not know the method either.
+            of_the_author(head) &&
+                any(m -> author_reads_bits(m.spec_types, seen, false), Base._methods_by_ftype(callee, -1, Base.get_world_counter())) &&
+                return true
+            continue
+        end
+        # A text is left to the bits' way, which leaves out what stands before an error.
+        here && moves && !(wide(code.ssavaluetypes[i]) <: Union{Bool,AbstractFloat,Nothing,AbstractString,Array{<:AbstractFloat}}) &&
+            !(values[1] in ONLY_PICKS) && takes_bits(callee) && return true
     end
     false
 end
+"""
+Whether a function of the author's of type `T` asks for bits, where it is handed to
+one of Julia's functions or stored: it is called later, with types not known here.
+"""
+handed_on_reads_bits(T, seen) = of_the_author(T) && any(m -> author_reads_bits(m.spec_types, seen, false),
+    Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter()))
+"Whether `f(check, args...)` is the core's way to call `check(args...)`. It is read as that call."
+is_input_check(f) = false
 of_julia(m::Module) = Base.moduleroot(m) in (Base, Core)
+"Whether nothing is left of a function but a value that the compiler has found, as Julia writes it from 1.11 on."
+is_constant(code::Core.CodeInfo) = length(code.code) == 1 && only(code.code) isa Core.ReturnNode &&
+    !(isdefined(only(code.code), :val) && only(code.code).val isa Union{Core.SSAValue,Core.Argument,Core.SlotNumber})
 "Whether a value of type `T` can be a function, or a type, that is not Julia's own."
 function of_the_author(T)
-    T isa DataType && T <: Type && (T = only(T.parameters))
+    T isa DataType && T <: Type && length(T.parameters) == 1 && (T = only(T.parameters))
     T isa DataType && !of_julia(parentmodule(T))
 end
 "The function that a call with the signature `sig` calls, or `nothing` if it holds data."
@@ -183,6 +211,7 @@ function bits_leave(sig, known, seen, handed)
     found = Base.code_typed_by_type(sig; optimize = true)
     length(found) == 1 && first(only(found)) isa Core.CodeInfo || return :memory
     code, result = only(found)
+    code.ssavaluetypes isa Vector || return is_constant(code) ? :nowhere : :memory
     only_an_error(Core.Compiler.widenconst(result)) && return :nowhere
     types = Any[Core.Compiler.widenconst(T) for T in code.ssavaluetypes]
     any(T -> T !== Union{} && T <: Base.ReinterpretArray, types) && return :memory

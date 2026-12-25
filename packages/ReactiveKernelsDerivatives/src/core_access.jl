@@ -12,6 +12,9 @@ using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlo
 const native_exp = RK._native_scalar_exp
 const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
 
+# How the core calls the check of an input.
+is_input_check(::typeof(RK._input_check)) = true
+
 # In the form that runs on a GPU nothing throws: the call gets a number that
 # says what went wrong. Arrays there have no transposed product of their own.
 @inline sizes_differ(x::DeviceArray, y) = fail!(x.arena, WRONG_SHAPE)

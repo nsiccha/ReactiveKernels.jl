@@ -45,7 +45,8 @@
   through may be written into a text or an error, but not read back from it. On a
   Julia version later than 1.13, a function that gives whole numbers from what the
   gradient flows through is refused, unless it reads only a shape, such as `length`.
-  On 1.11 to 1.13 so is one that uses `push!` on an array of whole numbers.
+  On every version so is one that uses `unique`, or puts whole numbers into a `Set`
+  or a `Dict`, and on 1.11 to 1.13 one that uses `push!` on an array of them.
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.

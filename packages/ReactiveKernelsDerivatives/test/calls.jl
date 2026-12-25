@@ -165,7 +165,40 @@ struct Read
 end
 two_ways(v) = as_float(v)
 two_ways(v::Int) = v
-const HANDED_ON = (x -> round(Int, sum(v -> Float64(reinterpret(Int32, v)), x)),
+typed(x::Float32) = Float64(reinterpret(Int32, x))
+two_types(x::Float32) = Float64(reinterpret(Int32, x))
+two_types(x::Float64) = Float64(reinterpret(Int64, x))
+far(x::Float32) = as_float(x)
+mixed(x) = 1.0
+mixed(x::AbstractFloat) = as_float(x)
+with_a_keyword(x::Float32; by = 1.0) = as_float(x) * by
+forwards_a_reader(x) = round(Int, forward(as_float, x[1]))
+forward(f, xs...) = f(xs...)
+_input_check(f, args...) = (f(args...); nothing)
+const CACHE = Ref{Any}(0)
+keeps(x) = (CACHE[] = reinterpret(Int64, Float64(x)); nothing)
+positive(x, s) = s > 0 || throw(DomainError(s, "the scale is $s"))
+each_of(f, x) = sum(f, x)
+struct Applied{F}
+    f::F
+end
+(a::Applied)(v) = a.f(v)
+struct Held{F}
+    f::F
+end
+@generated generated_size(x) = :(length(x) + $(x === Vector{Float64} ? 1 : 2))
+@generated generated_bits(x) = :(Float64(reinterpret(Int32, Float32(x))))
+reads_where(x::T) where {T<:AbstractFloat} = Float64(reinterpret(Int32, Float32(x)))
+const HANDED_ON = (x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
+    x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
+    x -> (h = Held(as_float); round(Int, sum(v -> h.f(v), x))), x -> round(Int, sum(h -> h.f(x[1]), [Held(as_float)])),
+    x -> round(Int, Applied(generated_bits)(x[1])), Applied(x -> round(Int, typed(x[1]))),
+    x -> _input_check(keeps, x[1]), forwards_a_reader, x -> round(Int, sum(v -> reads_where(v), x)),
+    x -> (t = x[1]; round(Int, sum(v -> as_float(v - t), x))),
+    x -> round(Int, sum(v -> typed(v), x)), x -> round(Int, sum([typed(v) for v in x])),
+    x -> round(Int, sum(two_types(v) for v in x)), x -> round(Int, sum([far(v) for v in x])), x -> round(Int, sum(typed, x)),
+    x -> round(Int, sum([mixed(v) for v in x])), x -> round(Int, sum([with_a_keyword(v; by = 2.0) for v in x])),
+    x -> round(Int, sum(v -> Float64(reinterpret(Int32, v)), x)),
     x -> round(Int, sum([Float64(reinterpret(Int32, v)) for v in x])),
     x -> round(Int, sum(Float64(reinterpret(Int32, v)) for v in x)),
     x -> round(Int, sum(map(x) do v; Float64(reinterpret(Int32, v)); end)),
@@ -178,7 +211,15 @@ struct Scaled
     by::Float64
 end
 (s::Scaled)(v) = floor(Int, v / s.by)
-const HARMLESS = (x -> count(v -> v > 0.5, x), x -> sum(v -> round(Int, v), x), x -> sum([floor(Int, v) for v in x]),
+rounded_type(x::Float64) = round(Int, x)
+rounded_type(x::Float32) = round(Int, 2x)
+const HARMLESS = (x -> (_input_check(generated_size, x); length(x)), Applied(generated_size), x -> each_of(rounded_type, x),
+    x -> sum(Applied(rounded_type), x), x -> _input_check(positive, x[1], x[2]), x -> forward(rounded_type, x[1]), x -> (t = x[1]; count(v -> v > t, x)),
+    x -> count(i -> x[i] > 0.5, eachindex(x)), x -> sum([floor(Int, x[i]) for i in eachindex(x)]),
+    x -> ntuple(k -> floor(Int, x[k]), 2)[1], x -> count(>(zero(eltype(x))), x),
+    x -> sum([rounded_type(v) for v in x]), x -> sum(v -> count(w -> w <= v, x), x),
+    x -> count(v -> v > zero(typeof(v)), x), x -> eltype(x) === Float64 ? 1 : 2, x -> 3, x -> round(Int, sum(x) * zero(eltype(x))),
+    x -> count(v -> v > 0.5, x), x -> sum(v -> round(Int, v), x), x -> sum([floor(Int, v) for v in x]),
     x -> sum(floor(Int, v) for v in x), x -> sortperm(x; by = v -> abs(v))[1], x -> mapreduce(v -> round(Int, 2v), +, x),
     x -> length(filter(v -> v > 0, x)), x -> sum(Scaled(0.1), x))
 through_a_text(x) = parse(Int, bitstring(x)[2:20]; base = 2)
