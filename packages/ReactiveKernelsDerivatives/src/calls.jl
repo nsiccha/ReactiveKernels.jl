@@ -89,8 +89,7 @@ function opened_body!(b::Builder, f, source, args, types)
     # another vector here alone, nor `w[i] = x`, whose slope its later reads would miss.
     scope, before = Scope(names, source.module_, source.body, Symbol[], Any[args...]), length(b.steps)
     result = has_loop(source.body) ? region!(b, scope, source.body, [:from_a_loop]) : lower!(b, scope, source.body)
-    written = stored_arrays(b.steps[before+1:end])
-    isempty(written) || all(a -> isdisjoint(memory(b, a), written), args) || refuse("it writes into an array it is given")
+    only_into_its_own(b, args, @view b.steps[before+1:end])
     # A recorded body does not have the type that the function declares for its result.
     declared = Base.promote_op(f, types...)
     given = atom_type(b, result)
@@ -99,6 +98,12 @@ function opened_body!(b::Builder, f, source, args, types)
     source.recorded && is_number(declared) && is_number(given) && isconcretetype(declared) ||
         refuse("the result is a ", declared, ", not a ", given)
     as_number!(b, declared, result)
+end
+
+"Refuse a statement or a function that is given `args` and whose steps, `steps`, write into an array that one of them shows."
+function only_into_its_own(b::Builder, args, steps)
+    written = stored_arrays(steps)
+    isempty(written) || all(a -> isdisjoint(memory(b, a), written), args) || refuse("it writes into an array it is given")
 end
 
 "A call of a kernel inside an expression, as the steps of its graph `p`."

@@ -672,6 +672,27 @@ end
     end
 end
 
+# A statement that writes into the array of another one, under a name of its own.
+handed_back(x) = x
+@kernel another_statements_array(q::V) = begin
+    w = q .* 2.0
+    s::Float64 = begin
+        v = handed_back(w)
+        v[1] = q[1]
+        sum(v)
+    end
+    lp::Float64 = s + sum(w)
+end
+@kernel another_statements_part(q::V) = begin
+    w = q .* 2.0
+    s::Float64 = begin
+        v = (w, 1.0)[1]
+        v[1] = q[1]
+        sum(v)
+    end
+    lp::Float64 = s + sum(w)
+end
+
 # A column and a row of an active matrix, outside of any loop.
 @kernel columns_and_rows(q::M, y::V) = begin
     column = q[:, 2]
@@ -835,7 +856,7 @@ end
     @test occursin("anew in every pass", message(VK.in_a_loop))
     @test message(VK.grows) != "nothing"
     @test occursin("a write into `a`", message(VK.writes_into_the_start))
-    for kernel in (VK.filled_by_a_function, VK.filled_by_a_recorded_function)
+    for kernel in (VK.filled_by_a_function, VK.filled_by_a_recorded_function, VK.another_statements_array, VK.another_statements_part)
         @test occursin("writes into an array it is given", message(kernel))
     end
     # Refused as not known, or, where the steps of the function are asked, for the write itself.
