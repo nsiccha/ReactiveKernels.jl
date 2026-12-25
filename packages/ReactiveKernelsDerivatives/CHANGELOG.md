@@ -32,6 +32,21 @@
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
   such as `rk_log1pexp` and the log-gamma function of the distributions: on
   numbers, with a dot over arrays, and as `sum(f, x)`.
+- A function that the kernel calls and that has no derivative of its own is taken
+  apart into the steps of its body, on numbers, on whole arrays and with a dot. So
+  is a kernel called inside an expression or a branch, and a function that a value
+  holds. The `logpdf`, `logcdf` and `logccdf` of the laws in
+  ReactiveKernelsDistributionKernels work this way. A function that calls itself,
+  writes into its arguments or hands out the bits of a number is refused by name. So
+  is a tuple or a `Ref` beside an array under a dot. Bits that go on in a
+  floating-point number or in a text are not followed. On Julia 1.11 and
+  later a function of your own that gives whole numbers from what the gradient flows
+  through is refused, as its code is read on 1.10 only.
+- Such a function can also be called in the cell of a plate, take keyword arguments
+  (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
+  arguments of Julia's own functions and with a dot are refused by name.
+- `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
+  gradient flows through `x`.
 
 ## 0.1.1
 

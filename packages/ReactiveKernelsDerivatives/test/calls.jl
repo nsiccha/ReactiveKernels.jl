@@ -1,0 +1,222 @@
+# Called functions, owned rules and the laws of ReactiveKernelsDistributionKernels.
+# Each gradient against Enzyme and against a central difference.
+
+module Calls
+using ReactiveKernels, ReactiveKernelsDerivatives, Test
+using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+using DifferentiationInterface: AutoEnzyme
+import Enzyme, MutatingFunctions, ReactiveKernelsJS
+
+module In64
+const T = Float64
+include("calling.jl")
+end
+module In32
+const T = Float32
+include("calling.jl")
+end
+module Laws
+include("laws.jl")
+end
+
+central(f, x::Vector; step = cbrt(eps())) = map(eachindex(x)) do i
+    h = step * max(1, abs(x[i]))
+    up, down = copy(x), copy(x)
+    up[i] += h
+    down[i] -= h
+    (f(up) - f(down)) / (up[i] - down[i])
+end
+function compare(kernel, q::Vector{T}, data...; step = cbrt(eps())) where {T}
+    value, given = prepare(gradient_kernel(kernel; active = :q))(q, data...)
+    theirs, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
+    @test typeof(value) === typeof(theirs) && given isa Vector{T}
+    @test value ≈ theirs rtol = 16eps(T)
+    @test given ≈ expected rtol = 64eps(T) atol = 64eps(T)
+    density = prepare(kernel)
+    T === Float64 && @test given ≈ central(x -> density(x, data...), q; step) rtol = 1e-6 atol = 1e-9
+end
+
+allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+
+@testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
+        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
+        :calls_a_kernel, :of_a_value, :of_a_closure, :of_a_reference)
+    # A step that a value rounded to 32 bits still shows.
+    step = name === :converted_result ? 2.0^-7 : cbrt(eps())
+    foreach(q -> compare(getglobal(M, name), q, M.T[0.75, -0.5]; step), (M.T[0.5, 1.25], M.T[1.5, 0.25]))
+end
+
+@testset "calls: the method for the types it is written for" begin
+    chosen(k) = prepare(gradient_kernel(In64.chooses; active = :q, types = (; k = typeof(k))); want = :q_bar)([0.5, 1.0], k)
+    @test chosen(3.0) == [3.0, 0.0]
+    @test chosen(Int32(3)) == [9.0, 0.0]
+end
+
+# One call of a gradient in the form that runs on a GPU, and what a second one allocates.
+@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+function on_device(g, q::V, y::Y) where {V,Y}
+    once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :y => Y], outputs = (:lp, :slope),
+        body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :y))])
+    p = update_in_place(once)
+    m = prepare_device(p, 1; storage = storage_needed(p, q, y))
+    results, inputs = (zeros(1), zeros(length(q), 1)), (reshape(q, :, 1), y isa Number ? [y] : reshape(y, :, 1))
+    numbers = [-1]
+    @test all(iszero, launch!(m, numbers, results, inputs))
+    bytes(m, numbers, results, inputs)
+    @test bytes(m, numbers, results, inputs) == 0
+    results[1][1], results[2][:, 1]
+end
+@testset "calls: other targets, $name" for (name, M, y) in ((:lowered, In64, [0.75, -0.5]), (:tuple_result, In64, [0.75, -0.5]),
+        (:whole_arrays, In64, [0.75, -0.5]), (:dotted_helper, In64, [0.75, -0.5]), (:calls_a_kernel, In64, [0.75, -0.5]),
+        (:of_normal, Laws, 0.5), (:of_poisson_log_rate, Laws, 3), (:of_binomial_logit, Laws, 3))
+    g, q = gradient_kernel(getglobal(M, name); active = :q), [1.5, 0.75]
+    value, slope = prepare(g)(q, y)
+    close((v, s)) = isapprox(v, value; rtol = 8eps()) && isapprox(s, slope; rtol = 16eps())
+    @test close(on_device(g, q, y))
+    ReactiveKernelsJS.default_node() === nothing ||
+        @test close(only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value)
+end
+
+@testset "calls: no entry, no call, $(M.T)" for M in (In64, In32)
+    slope = prepare(gradient_kernel(M.only_for_entries; active = :q))
+    @test slope(M.T[], M.T[-1]) == (0, M.T[])
+    @test_throws DomainError slope(M.T[2], M.T[-1])
+    compare(M.only_for_entries, M.T[1.5, 1.25], M.T[0.75, 0.5])
+end
+
+@testset "calls in the cells of a plate: $name, $(M.T)" for M in (In64, In32), name in (:recorded_in_cells,
+        :shared_in_cells, :branch_in_cells, :array_in_cells, :tuple_in_cells, :only_for_cells, :keywords_in_cells)
+    kernel = getglobal(M, name)
+    for y in (M.T[0.75, -0.5, 1.5], M.T[0.75], M.T[]), q in (M.T[0.5, 1.25], M.T[1.5, 0.25])
+        compare(kernel, q, y)
+        reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, y)
+        @test last(reused(q, y)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, y)) rtol = 64eps(M.T)
+        @test allocated(reused, q, y) == 0
+    end
+end
+@testset "calls in the cells of a plate: a scale that throws" begin
+    slope = prepare(gradient_kernel(In64.only_for_cells; active = :q))
+    @test slope([0.5, -1.0], Float64[]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError slope([0.5, -1.0], [1.0])
+end
+@testset "calls in the cells of a plate: places of type $K" for K in (Int, Int32, UInt8)
+    slope = prepare(gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Vector{K})))
+    density = prepare(In64.places_in_cells)
+    for k in (K[1, 3, 3, 2], K[3], K[]), q in ([0.5, 1.25, -0.5],)
+        @test last(slope(q, k)) ≈ central(x -> density(x, k), q) rtol = 1e-6 atol = 1e-9
+    end
+end
+
+@testset "calls: bits of the data" begin
+    # Enzyme does not compile this one.
+    k = collect(reinterpret(Int, [1.5, -0.25]))
+    q = [0.5, 1.25]
+    @test prepare(gradient_kernel(In64.bits_of_the_data; active = :q))(q, k) == (prepare(In64.bits_of_the_data)(q, k), [3.0, -0.25])
+end
+
+# A whole number that is made from the bits of a number, and one that is not.
+module Whole
+bits(x) = reinterpret(Int64, x)
+in_a_branch(x) = x > 0 ? bits(x) & 7 : 0
+@noinline apart(x) = bits(x) + 1
+through_a_call(x) = apart(x) - 1
+@noinline put!(v, x) = (v[1] = bits(x); nothing)
+through_an_array(x) = (v = [0]; put!(v, x); v[1])
+comes_back(x, n) = n == 0 ? bits(x) : comes_back(x, n - 1)
+of_an_array(x) = reinterpret(Int64, x)[1]
+in_a_tuple(x) = last((x, bits(x)))
+struct Halves
+    low::UInt32
+    high::UInt32
+end
+as_a_tuple(x) = reinterpret(Tuple{UInt32,UInt32}, x)
+as_bytes(x) = reinterpret(NTuple{8,UInt8}, x)
+as_a_struct(x) = reinterpret(Halves, x)
+as_a_named_tuple(x) = reinterpret(@NamedTuple{low::UInt32, high::UInt32}, x)
+through_a_pointer(x) = (r = Ref(x); GC.@preserve r unsafe_load(Ptr{Tuple{UInt32,UInt32}}(pointer_from_objref(r))))
+const KEPT = Ref(0)
+@noinline keep!(i) = (KEPT[] = i; nothing)
+kept_for_later(x) = (keep!(bits(x)); 0)
+@noinline plus_one(i) = i + 1
+handed_back(x) = plus_one(bits(x))
+powers(x) = trunc(Int, x^2.5) + round(Int, round(x; digits = 2)) + floor(Int, ldexp(x, 3)) + Int(mod(round(x), 4.0))
+by_c(x) = ccall(:lrint, Clong, (Cdouble,), x)
+by_the_compiler(x) = Base.llvmcall("%r = bitcast double %0 to i64\nret i64 %r", Int64, Tuple{Float64}, x)
+chosen_later(x, f) = f[](x)::Int
+@noinline by_another_method(x) = bits(x)
+@noinline by_another_method(x::Float64) = invoke(by_another_method, Tuple{Any}, x)
+rounded(x) = round(Int, x) + floor(Int, x) + trunc(Int, exp(x))
+sign_number(x) = signbit(x) ? -1 : 1
+checked(x) = x > 0 ? round(Int, x) : throw(DomainError(x, "x is $x"))
+how_many(x) = count(>(0.5), x) + length(x)
+place(x) = argmax(x) + argmin(x) + searchsortedfirst(x, 0.5)
+order(x) = sortperm(x)
+sizes(x) = size(x, 1) + last(eachindex(x)) + cmp(x[1], x[2]) + length(findall(>(0.0), x))
+@noinline copies(x) = vcat(x[2:end], copy(x))
+after_copies(x) = floor(Int, log(sum(abs, copies(x))) / 0.1)
+end
+@testset "calls: whether a whole number is made from bits" begin
+    asked(f, types...) = ReactiveKernelsDerivatives.takes_bits(Tuple{typeof(f),types...})
+    for f in (Whole.bits, Whole.in_a_branch, Whole.through_a_call, Whole.through_an_array, Whole.in_a_tuple,
+            Whole.by_another_method, hash, objectid, exponent, Whole.as_a_tuple, Whole.as_bytes, Whole.as_a_struct,
+            Whole.as_a_named_tuple, Whole.through_a_pointer, Whole.by_the_compiler, Whole.by_c,
+            Whole.kept_for_later, Whole.handed_back)
+        @test asked(f, Float64)
+    end
+    @test asked(Whole.comes_back, Float64, Int) && asked(Whole.of_an_array, Vector{Float64})
+    @test asked(Whole.chosen_later, Float64, Base.RefValue{Any})
+    for f in (length, size, axes, eachindex, firstindex, lastindex, argmax, argmin, sortperm), T in (Float64, Float32)
+        @test !asked(f, Vector{T})
+    end
+    @test !asked(size, Matrix{Float64}, Int)
+    # What cannot be read at all.
+    @test ReactiveKernelsDerivatives.takes_bits(Int) && asked(Whole.bits)
+    # On a version whose code is not read, nothing is known to be harmless.
+    closed = !ReactiveKernelsDerivatives.CAN_READ_CODE
+    @test closed == !(v"1.10" <= VERSION < v"1.11-")
+    for f in (Whole.rounded, Whole.sign_number, Whole.checked, Whole.powers), T in (Float64, Float32)
+        @test asked(f, T) == closed
+    end
+    for f in (Whole.how_many, Whole.place, Whole.order, Whole.sizes, Whole.after_copies), T in (Float64, Float32)
+        @test asked(f, Vector{T}) == closed
+    end
+end
+
+@testset "calls: refused by name" begin
+    @test_throws "`rand` reads none of them" gradient_kernel(In64.draws; active = :q)
+    @test_throws "`sum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
+    @test_throws "`calls_itself` calls itself" gradient_kernel(In64.recursive; active = :q)
+    @test_throws "`fills!` changes what it is given" gradient_kernel(In64.writes_an_array; active = :q)
+    @test_throws "reads the bits" gradient_kernel(In64.reads_bits; active = :q)
+    for kernel in (In64.reads_far_bits, In64.bits_under_a_dot, In64.bits_out_of_a_branch, In64.bits_in_a_helper)
+        @test_throws "`bits_two_calls_away` may hand out the bits" gradient_kernel(kernel; active = :q)
+    end
+    @test_throws "reads the bits" gradient_kernel(In64.bits_in_halves; active = :q)
+    @test_throws "`rounded_in_c` may hand out the bits" gradient_kernel(In64.calls_c; active = :q)
+    @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
+    @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
+    @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
+    # Over all entries at once, `log` would also run for those that do not take its
+    # side of the branch, and throw where Julia does not.
+    for kernel in (Laws.normal_dotted, Laws.normal_in_cells)
+        @test_throws "where `log` can throw" gradient_kernel(kernel; active = :q)
+    end
+end
+
+@testset "laws: $name" for (name, points) in pairs(Laws.LAWS)
+    for y in points, q in ([1.5, 0.75], [0.6, 2.0])
+        compare(getglobal(Laws, name), q, y)
+    end
+end
+@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),
+        (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]))
+    kernel = getglobal(Laws, name)
+    for observed in (y, y[1:1], y[1:0]), q in ([1.5, 0.75], [0.6, 2.0])
+        X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
+        compare(kernel, q, X, observed)
+        reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
+        @test last(reused(q, X, observed)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, X, observed)) rtol = 64eps()
+        @test allocated(reused, q, X, observed) == 0
+    end
+end
+end

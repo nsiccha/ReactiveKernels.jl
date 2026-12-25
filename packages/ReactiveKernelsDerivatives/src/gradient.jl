@@ -24,15 +24,15 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, tuples and
-named tuples, kernels called from the kernel, plates whose cells compute with
+and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
+tuples, functions and kernels that the kernel calls, plates whose cells compute with
 numbers, and `for` loops over a range, `eachindex`, `enumerate`, `zip` or a vector.
 
 A loop may carry numbers from one pass to the next and write into arrays that its
 statement makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is
 data. So is that of a `scan`, whose carry and output are numbers. A loop whose
-number of passes depends on `active`, a `while` loop, `break` and a scan's
-`history` are refused.
+number of passes depends on `active`, a `while` loop, `break` and a scan's `history`
+are refused.
 
 A plate that no gradient flows through can be any plate. In the others a cell can
 decide a branch for itself if no gradient flows through the branch and Julia proves
@@ -40,11 +40,15 @@ that neither side throws, as for arithmetic and comparisons; what it proves can
 differ between Julia versions. Loops, scans and plates inside a cell and other
 branches of a cell are refused.
 
-These, matrix factorizations and functions without a known derivative raise a
-[`GradientError`](@ref) that names them. The arrays of one elementwise expression
-or one plate must have one size: where Julia would repeat an axis of length 1, the
-kernel throws a `DimensionMismatch`. An assignment that nobody reads is not run,
-also not for the error it would throw.
+These, matrix factorizations and functions that have no known derivative and cannot
+be taken apart raise a [`GradientError`](@ref) that names them. The arrays of one
+elementwise expression or one plate must have one size: where Julia would repeat an
+axis of length 1, the kernel throws a `DimensionMismatch`. An assignment that nobody
+reads is not run, also not for the error it would throw.
+
+A function that has no derivative of its own is taken apart into the steps of its
+body. The gradient holds that body as it is on the day the gradient is written: a
+new definition of the function reaches it only when `gradient_kernel` runs again.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
@@ -237,6 +241,10 @@ function bound!(b::Builder, name, value)
     b.types[n] = Core.Typeof(value)
     n
 end
+
+# A value known while the reverse is written: a number as it is, else by name.
+known_value(b::Builder, a) = a isa Symbol ? get(b.bindings, a, nothing) : a
+constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? value : bound!(b, name, value)
 
 function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]

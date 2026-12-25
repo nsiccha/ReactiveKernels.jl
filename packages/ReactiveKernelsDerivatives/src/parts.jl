@@ -107,12 +107,23 @@ function assign_parts!(b::Builder, s::Scope, left, value)
         name isa Symbol || refuse("the assignment to `", target, "`")
         x = value isa Parts ? part(value, by_name ? name : k) :
             by_name ? write!(b, getproperty, value, QuoteNode(name)) : write!(b, getindex, value, k)
-        (name, typed ? converted!(b, x, lower!(b, s, target.args[2])) : x)
+        typed && (x = converted!(b, x, lower!(b, s, target.args[2])))
+        (name, with_local_type!(b, s, name, x))
     end
     # All parts are read before any name is set: `a, b = b, a`.
     foreach(((name, x),) -> s.names[name] = x, set)
     value
 end
+
+# `local x::T` converts whatever is assigned to `x` later. The scope keeps the type.
+type_slot(name::Symbol) = Symbol(name, "::")
+function with_local_type!(b::Builder, s::Scope, name, value)
+    type = get(s.names, type_slot(name), nothing)
+    type isa Union{Nothing,Unreadable} ? value : converted!(b, value, type)
+end
+
+"An index with `end` for a tuple of `n` parts."
+with_end(x, n::Int) = x === :end ? n : x isa Expr ? Expr(x.head, (with_end(a, n) for a in x.args)...) : x
 
 # A tuple as the tuple type `T`, one part at a time.
 function with_type!(b::Builder, p::Parts, T::Type)

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `x = throw(e)` prints as a `throw` statement. Before, the module did not parse.
+- `zeros(T, n)` and `ones(T, n)` print for `T` `Int` and `Bool`, not only `Float64`.
 
 ## 0.1.1
 
