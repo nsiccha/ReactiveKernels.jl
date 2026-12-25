@@ -2238,6 +2238,7 @@ end
 @traceable second_two_fields(u) = (; p = u, q = u)
 @traceable second_two_arrays(u) = (; p = u, q = 2 .* u)
 @traceable second_field_and_other!(s) = begin w = s.p; w .+= 1; sum(s.q) end
+@traceable second_entry_and_other!(t) = begin u = t[1]; u .+= 1; sum(t[2]) end
 @kernel jax_second_through_calls(x::Vector{Float64}) = begin
     back = let a = copy(x), b = second_handed_back(a); b .+= 1; sum(a) end
     from_list = let a = copy(x), b = get([a], 1, x); b .+= 1; sum(a) end
@@ -2303,6 +2304,14 @@ end
         refused(:(let a = copy(x), r = $helper(a); r[1] .+= 1; sum(r[2]) end), "translated")
     end
     refused(:(let a = copy(x), s = second_two_fields(a); second_field_and_other!(s) end), "gives the function as `s` too")
+    # A record that holds such a list, alone or beside the function that writes, and a tuple
+    # of two views that share an entry.
+    refused(:(let a = copy(x), o = (; r = second_twins(a)); o.r[1] .+= 1; sum(o.r[2]) end),
+            "the assignment target `o.r[1]` has no JAX translation")
+    refused(:(let a = copy(x), o = (; f = w -> (w .+= 1; nothing), r = [a, a]); o.f(o.r[1]); sum(o.r[2]) end),
+            "gives a local function one array under two names")
+    refused(:(let a = copy(x); second_entry_and_other!((view(a, 1:2), view(a, 2:3))) end), "gives the function as `t` too")
+    refused(:(let a = x .* x'; second_entry_and_other!((view(a, :, 1), view(a, :, 1))) end), "gives the function as `t` too")
     # A loop puts one array at each place, or the array of the place before.
     filled(value, store) = :(let a = copy(x), o = (; q = a), r = [copy(x), 2 .* x], f = w -> (w .+= 1; nothing)
         for k in 1:2; r[k] = $value; end
