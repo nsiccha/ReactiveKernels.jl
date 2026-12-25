@@ -3,6 +3,7 @@
 
 module LoopedPlates
 using ReactiveKernels
+using LogExpFunctions: logaddexp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const V, M = Vector{Float64}, Matrix{Float64}
 
@@ -49,6 +50,13 @@ end
             exp(-(yi - m)^2 / 2)
         end
         log(sum(parts))
+    end
+    lp::Float64 = sum(cells)
+end
+# `logaddexp` of two numbers has steps of its own for its two shares.
+@kernel joined(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? logaddexp(q[1] * yi, q[2] * yi) : q[1] * yi^2
     end
     lp::Float64 = sum(cells)
 end
@@ -378,6 +386,12 @@ end # module
     y, q = toy(7, 0.7), [0.3, -0.2]
     @assert any(>(0), y) && any(<(0), y)
     L = LoopedPlates
+    check(L.joined, q, y; name = "`logaddexp` on one side of a branch")
+    # Equal arguments, where each share is a half and Enzyme's slope is wrong.
+    value, slopes = prepare(gradient(L.joined))([0.3, 0.3], y)
+    above, below = filter(>(0), y), filter(<=(0), y)
+    @test value ≈ 0.3 * sum(above) + length(above) * log(2) + 0.3 * sum(abs2, below)
+    @test slopes ≈ [sum(above) / 2 + sum(abs2, below), sum(above) / 2]
     check(L.lazy, q, y; name = "a branch that each cell decides")
     check(L.active_condition, q, y; name = "a branch on an active value")
     check(L.weighted, q, y, toy(7, 0.1); name = "a branch in weighted cells")
