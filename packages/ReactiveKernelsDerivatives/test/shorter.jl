@@ -372,8 +372,9 @@ end
     @test slope(Shorter.log_of_weight, :w, [1.0], [700.0]) ≈ 1 rtol = 1e-13
     @test_broken slope(Shorter.log_of_weight, :w, [1.0], [720.0]) ≈ 1             # Inf
     @test slope(Shorter.root_of_weight, :w, [1.0], [700.0]) ≈ exp(-350) / 2 rtol = 1e-13
-    @test_broken isfinite(slope(Shorter.root_of_weight, :w, [1e-300], [800.0]))   # Inf
-    @test_broken isfinite(slope(Shorter.root_of_weight, :q, [1e-300], [800.0]))   # NaN
+    # The root is 0 there, and so are both slopes. The one in `q` is about -1e-324.
+    @test slope(Shorter.root_of_weight, :q, [1e-300], [800.0]) == 0
+    @test_broken slope(Shorter.root_of_weight, :w, [1e-300], [800.0]) ≈ exp(150 * log(10) - 400) / 2   # 0
 end
 
 @testset "a quotient by what is no product of two entries, or has more of them" begin

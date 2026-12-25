@@ -28,17 +28,22 @@
   of an own type that Julia's code is handed beside the array, as in `sum(Steps(x))`,
   since it may call a method of yours that writes. `h.a`, `f.(x)` with an own object
   `f`, and a closure over such an object are taken, `h |> f` and `f ∘ g` with one are not.
+  So is a law of yours that holds only numbers, in `logpdf.(Ref(d), x)`,
+  `map(logpdf, ds, x)` and `sum(Base.Fix1(logpdf, d), x)`: its methods get one number at a
+  time there. One that holds an array is refused in these.
   A function that fills an array it has made itself, or a copy, is taken; one that does
   so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
   it, as over data. Refused without need are others of Julia's with a `!` into an own
   array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
   `maximum!`, a function that puts the given array into a list, a `Ref`, a `Dict` or a
   field of its own and then only reads it, and one that logs the array with `@info`.
-  Not found, and then the gradient can be wrong without an error, are four kinds of
+  Not found, and then the gradient can be wrong without an error, are five kinds of
   writes: by your own method for an own array type, such as a `getindex`, where Julia
   does not know the object's type, as in a field that is declared as `AbstractVector` or
-  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; and by
-  `Base.materialize!` with a style before the array.
+  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; by
+  `Base.materialize!` with a style before the array; and by your own method of a function
+  that Julia's code calls with the array and a law of yours, or a list of them, such as
+  `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as
@@ -79,7 +84,7 @@
   `x = -600`, and `NaN` from -750 down, both as with Enzyme. `log(3 * logistic(x))` has
   `Inf` instead of 1 at -720, where Enzyme has `NaN`. `log(w / exp(x))` has `Inf` instead
   of 1 in `w` at `x = 720`, as with Enzyme. `sqrt(w / exp(x))`, whose value is 0 at
-  `x = 800` for `w = 1e-300`, has `NaN` in `x` and `Inf` in `w`, where Enzyme has 0 for both.
+  `x = 800` for `w = 1e-300`, has slope 0 instead of 9.6e-25 in `w`, as with Enzyme.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.
@@ -109,6 +114,17 @@
   the sum itself is multiplied by a number with an infinite slope, as in
   `sum(x) * (1 / q)` or `sum(x) * q^0.5` at `q == 0`, that slope is 0 too, and
   Enzyme's is `NaN`.
+- Where the slope of a function is infinite or undefined at a single point and Enzyme
+  gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its
+  operands are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`,
+  `acosh` and `pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one
+  is infinite, and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1. One such
+  entry made the whole gradient `NaN` or infinite, as in `sum(sqrt.(q[1]^2 .* l))` where
+  one `l` is 0. Where the slope of a root is summed, its last digits can change. With 10
+  rows the choice takes 3 to 4 ns: the gradients of `sum(sqrt.(q[1]^2 .* x .^ 2))` and
+  of the length of a vector took about a tenth longer there, and as long as before with
+  1,000.
+- The slope of `x^k` in `x` is 0 for `k = 0`, also at `x = 0`, where it was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),

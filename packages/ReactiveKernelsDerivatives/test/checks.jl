@@ -105,10 +105,12 @@ end
 @testset "parts of a matrix that moves, in WebGPU" begin
     q, X, k = Float32[1.3, -0.4], Float32[sin(i + 2j) for i in 1:5, j in 1:4], Int32(2)
     g = gradient_kernel(column_and_row; active = :q, want = :lp)
+    value, slope = prepare(g)(q, X, k)
+    A = X .* q[1] .+ q[2]
+    @test slope ≈ [2 * sum(A[:, k] .* X[:, k]) + sum(abs2, X[1, :]), 2 * sum(A[:, k]) + sum(X[1, :]) + sum(X[:, 1])]
     source = wgsl_source(g, q, X, k)
     if rk_wgsl_available(source)
         got = rk_wgsl_evaluate(source, (; q, X, k = [k]), 1)
-        value, slope = prepare(g)(q, X, k)
         @test all(iszero, got["failures"])
         @test isapprox(only(got["lp"]), value; rtol = 1e-4)
         @test isapprox(Float32.(vec(got["q_bar"])), slope; rtol = 1e-4)

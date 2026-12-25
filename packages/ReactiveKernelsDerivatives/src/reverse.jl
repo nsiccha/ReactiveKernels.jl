@@ -259,6 +259,12 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
         return side === nothing ? nothing :
             is_zero(y) ? select!(b, T, condition, side, y) : select!(b, T, condition, x, side)
     end
+    if Meta.isexpr(p, :call) && p.args[1] === unless_zero
+        # Around the product, as `c` can be infinite there. Later factors meet it as a number.
+        side = scaled!(b, T, c, p.args[2], rule)
+        return side === nothing ? nothing :
+            over_entries!(b, unless_zero, side isa Number ? T(side) : side, partial!(b, T, p.args[3], rule))
+    end
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
     end
@@ -354,6 +360,7 @@ function backwards!(w::Sweep, steps)
             hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             hand_back_unfactored!(w, s) && continue
+            hand_back_parts!(w, s) && continue
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
         elseif s isa Union{Region,Loop,Store}
@@ -362,6 +369,69 @@ function backwards!(w::Sweep, steps)
         # (A loop looks at what its passes read itself.)
         w.inside !== nothing && s isa Union{Statement,Choice,Known} && check_reads(w, s, before)
     end
+end
+
+# Where only parts of an elementwise matrix are read, as `A[:, j]` of `A = f.(X, q)`, its operands
+# get theirs from `f.(X[:, j], q)`, and no matrix of zeros is made. With many parts, one matrix that
+# collects them all is less code.
+const MOST_PARTS = 8
+function hand_back_parts!(w::Sweep, s::Statement)
+    b = w.b
+    w.inside === nothing && is_elementwise_matrix(b, s) && !haskey(w.whole, s.name) && haskey(w.entries, s.name) &&
+        all(((c, index),) -> !is_update(c) && length(index) == 2, w.entries[s.name]) || return false
+    places = by_place(b, eltype(b.types[s.name]), w.entries[s.name])
+    length(places) <= MOST_PARTS || return false
+    for (c, index) in places
+        part, args = part_of!(b, s.name, index), Any[part_of!(b, a, index) for a in s.args]
+        moving = unique((a, x) for (a, x) in zip(s.args, args) if is_active(b, a))
+        foreach(((_, x),) -> push!(b.active, x), moving)
+        # A sweep of its own: a part may also be a step that the author wrote.
+        own = Sweep(b)
+        hand_back!(own, Statement(part, s.f, s.ref, args, is_array(atom_type(b, part))), c)
+        for (a, x) in moving
+            is_number(atom_type(b, a)) && (foreach(p -> give!(w, a, p), get(own.whole, x, ())); continue)
+            share = total!(own, x)
+            share === nothing || give_entry!(w, a, share, index)
+        end
+    end
+    keep_stored!(b, s)
+    true
+end
+# Where parts are all that is read of the array `s` makes, it is written as `stored(...)`.
+function keep_stored!(b::Builder, s)
+    reads, parts = Dict{Symbol,Int}(), 0
+    for step in b.steps
+        count_names!(reads, step)
+        parts += step isa Statement && step.f === getindex && !step.dotted && first(step.args) === s.name
+    end
+    reads[s.name] == parts || return
+    made = fresh!(b, s.name)
+    b.types[made] = b.types[s.name]
+    b.definitions[made] = Statement(made, s.f, s.ref, s.args, s.dotted)
+    push!(b.own, made)
+    at = findfirst(step -> step === s, b.steps)
+    splice!(b.steps, at:at, Any[b.definitions[made],
+        Statement(s.name, stored, GlobalRef(@__MODULE__, :stored), Any[made], false)])
+    nothing
+end
+# A dot over numbers and matrices that are known to have one size: Julia repeats a matrix of one row.
+is_elementwise_matrix(b::Builder, s) = s isa Statement && s.dotted && b.types[s.name] <: Matrix &&
+    all(a -> is_number(atom_type(b, a)) || a isa Symbol && b.types[a] <: Matrix, s.args) &&
+    allequal(size_name(b, a) for a in s.args if a isa Symbol && b.types[a] <: Matrix)
+
+# `a[index...]`. For an elementwise `a` it is computed from the same parts of the operands, so that
+# nobody has to store `a`, unless it is read already or costs more to compute than to store. Only
+# a call that gives the same again is made twice: not `rand`, and not one whose array was written to.
+function part_of!(b::Builder, a, index)
+    is_number(atom_type(b, a)) && return a
+    s = get(b.definitions, a, nothing)
+    is_elementwise_matrix(b, s) && s.f in ALWAYS_THE_SAME && found(b, getindex, Any[a, index...], false) === nothing &&
+        (is_cheap(s.f) || any(i -> atom_type(b, i) <: Integer, index)) || return write!(b, getindex, a, index...)
+    args = Any[part_of!(b, x, index) for x in s.args]
+    arrays = filter(x -> is_array(atom_type(b, x)), args)
+    part = call!(b, s.f, s.ref, args; dotted = !isempty(arrays))
+    isempty(arrays) || size_name(b, part) !== part || size_name(b, first(arrays)) === part || shaped_like!(b, part, first(arrays))
+    part
 end
 
 function hand_back!(w::Sweep, s::Statement, c)
@@ -442,6 +512,7 @@ function counted_by(b::Builder, c)
     is_sum(s) && return write!(b, length, rows(b, last(s.args)))
     s.f === unless_empty && return s.args[2]
     s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args))
+    s.f === unless_zero && return counted_by(b, first(s.args))
     s.f in (*, /) && length(s.args) == 2 || return nothing
     known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
@@ -463,6 +534,7 @@ function zero_without_entries(b::Builder, c, count)
     is_sum(s) && return rows(b, last(s.args)) === rows_counted(b, count)
     s.f === unless_empty && return rows_counted(b, s.args[2]) === rows_counted(b, count)
     s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
+    s.f === unless_zero && return zero_without_entries(b, first(s.args), count)
     s.f in (*, /) && length(s.args) == 2 || return false
     known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
