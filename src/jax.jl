@@ -4959,8 +4959,7 @@ _jax_written_arguments(ctx::_JaxContext) =
 # Each recorded `@traceable` source of `f` (`_traceable_source`, and
 # `_traceable_keyword_source` for a method with keywords), whatever argument
 # types select it, as `(names, body, module, vararg, captures)`. Only a
-# record's constant part (its formal names, body and module) is read, so each
-# registry method is called with `Union{}` for every argument type it matches.
+# record's constant part (its formal names, body and module) is read.
 # A `compile_helper` function has one source, its own body, whose free names
 # read its captures first.
 function _jax_recorded_sources(f::_CompiledHelper)
@@ -4971,24 +4970,15 @@ function _jax_recorded_sources(f)
     f isa Type && return ()
     records = Tuple[]
     for registry in (_traceable_source, _traceable_keyword_source)
-        for m in methods(registry, Tuple{Type{typeof(f)},Vararg{Any}})
-            signature = Base.unwrap_unionall(m.sig)
-            length(signature.parameters) >= 2 && signature.parameters[2] == Type{typeof(f)} ||
-                continue
-            last = signature.parameters[end]
-            fixed = length(signature.parameters) - 2 - Base.isvarargtype(last)
-            count = Base.isvarargtype(last) && isdefined(last, :N) && last.N isa Int ? last.N : 0
-            record = Base.invoke(registry, Base.tuple_type_tail(m.sig), typeof(f),
-                                 ntuple(_ -> Union{}, fixed + count)...)
-            record isa Tuple && length(record) >= 6 || continue
+        for (; source) in _recorded_sources(f, registry)
             # The names of its keywords, and of arguments that this method leaves out.
             others = Set{Symbol}()
-            for list in record[7:end]
+            for list in source[7:end]
                 list isa Union{Tuple,AbstractVector} && _each(d -> _jax_binder_names!(others, d), list)
             end
-            keywords = length(record) >= 7 ? Any[d for d in record[7] if Meta.isexpr(d, :kw, 2)] : Any[]
+            keywords = length(source) >= 7 ? Any[d for d in source[7] if Meta.isexpr(d, :kw, 2)] : Any[]
             defaults = Pair{Symbol,Any}[only(_jax_binder_names!(Set{Symbol}(), d.args[1])) => d.args[2] for d in keywords]
-            push!(records, (record[1], record[2], record[3], record[6] === true, (;), sort!(collect(others)), defaults))
+            push!(records, (source[1], source[2], source[3], source[6] === true, (;), sort!(collect(others)), defaults))
         end
     end
     records

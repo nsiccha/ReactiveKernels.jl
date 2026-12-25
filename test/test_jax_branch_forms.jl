@@ -136,6 +136,43 @@ end
     end
 end
 
+# A `plate` in an arm of a branch, in a loop, and in the cell of another one there.
+@kernel jax_form_lazy_plates(a::Float64, x::Vector{Float64}) = begin
+    asked = a > 0 ? sum(plate(x) do v
+        w = v * a
+        w^2 + 1.0
+    end) : 0.0
+    counted = let s = 0.0
+        for k in 1:3
+            s += sum(plate(x, a) do v, b
+                v * b + k
+            end)
+        end
+        s
+    end
+    within::Float64 = a > 0 ? sum(plate(x) do v
+        sum(plate(x) do u
+            u * v * a
+        end)
+    end) : -1.0
+    lp = asked + counted + within
+end
+
+@testset "jax_source: a plate that its statement does not always run" begin
+    native = prepare(jax_form_lazy_plates; have = (:a, :x), want = :lp)
+    src = jax_source(jax_form_lazy_plates; have = (:a, :x), want = :lp)
+    @test native(2.0, [1.0, 2.0]) == 22.0 + 30.0 + 18.0
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for args in ((2.0, [1.0, 2.0]), (-2.0, [1.0, 2.0, 0.5]))
+            r = rk_jax_evaluate(src, "kernel", args; grad = true)
+            @test r.value ≈ native(args...) rtol = 1e-14
+            @test r.grad ≈ fd(a -> native(a, args[2]), args[1]) rtol = 1e-6
+        end
+    end
+end
+
 # Constants computed once, then read at fixed positions inside the arms of a
 # branch on a value that varies along a plate (snag traced-one-batch-bd4eb2bf).
 @traceable function jax_form_constants(a)
