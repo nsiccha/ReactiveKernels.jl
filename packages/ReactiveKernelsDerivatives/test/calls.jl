@@ -594,12 +594,14 @@ end
     again(f, args...) = Base.invokelatest(f, args...)
     gradient() = prepare(gradient_kernel(Laws.of_an_own_slope; active = :q))
     f, slope = prepare(Laws.of_an_own_slope), gradient()
-    @test f([3.0], 0.5) == 4.5 && slope([3.0], 0.5) == (4.5, [3.0])
+    enzyme = ad_value_and_gradient_kernel(Laws.of_an_own_slope, AutoEnzyme(); active = :q, want = :lp)
+    @test f([3.0], 0.5) == 4.5 && slope([3.0], 0.5) == enzyme([3.0], 0.5) == (4.5, [3.0])
     Core.eval(Laws, :(bent(x) = x^3))
     try
         # The docstring says so: the old gradient keeps the old function, and a new one has the new.
         @test again(f, [3.0], 0.5) == 13.5 && again(slope, [3.0], 0.5) == (4.5, [3.0])
         @test again(again(gradient), [3.0], 0.5) == (13.5, [13.5])
+        @test again(enzyme, [3.0], 0.5) == (13.5, [13.5])
     finally
         Core.eval(Laws, :(bent(x) = x^2))
     end
