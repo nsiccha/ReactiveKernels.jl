@@ -118,7 +118,9 @@ const _Real32 = Union{Float32,Float64}
 @on_gpu Base.inv(w::ComplexF64) = _device_inverse(w)
 @inline function _device_inverse(w::ComplexF64)
     c, d = reim(w)
-    (isinf(c) | isinf(d)) && return complex(copysign(0.0, c), flipsign(-0.0, d))
+    # Julia has `flipsign(-0.0, d)` here, which takes the 64 bits of `d` apart. This is
+    # the same number for every `d`.
+    (isinf(c) | isinf(d)) && return complex(copysign(0.0, c), copysign(0.0, -d))
     absc, absd = abs(c), abs(d)
     cd = ifelse(absc > absd, absc, absd)
     ϵ = eps(Float64)
