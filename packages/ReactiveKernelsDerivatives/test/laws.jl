@@ -178,6 +178,15 @@ const own_rule = ReactiveKernels.scalar_derivative_rule(own_rule_graph; primal =
 @kernel throws_if_taken(q::V, y::Float64) = begin
     lp = q[1] > 100 ? q[1] * log(-1.0) + loggamma(-0.5) : q[1] * q[2] * y
 end
+# The scale is a number of the data: all rows share the law's question whether it is 0.
+row_with_scale(y, eta, s) = normal(eta, s).logpdf(y)
+@kernel normal_with_a_known_scale(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(row_with_scale.(y, q[1] .+ q[2] .* X[:, 1], abs(sum(X)) + 0.5))
+end
+one_of_two(y, x, s) = s > 0 ? y * s : y
+@kernel reads_one_of_two(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(one_of_two.(y, X, q[2])) * q[1]
+end
 # A constant that throws: only where there is a row.
 @kernel scale_below_zero(q::V, X::Matrix{Float64}, y::V) = begin
     lp = sum(logged.(y, -1.0)) * q[1]

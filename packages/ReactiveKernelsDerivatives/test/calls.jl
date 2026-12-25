@@ -517,6 +517,7 @@ end
 end
 @testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]), (:log_of_one_scale, [0.5, 2.5, -1.0]),
         (:normal_of_a_line, [0.5, 2.5, -1.0]), (:normal_of_a_line_dotted, [0.5, 2.5, -1.0]),
+        (:normal_with_a_known_scale, [0.5, 2.5, -1.0]),
         (:binomial_of_a_line, [0, 3, 7]), (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
         # One side of the law's branch can throw: a loop runs only the one that is taken.
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
@@ -524,7 +525,7 @@ end
     # An array that is made anew in each call can stay unnoticed for a few rows.
     for observed in (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
-        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted) && continue
+        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted, :normal_with_a_known_scale) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
@@ -586,6 +587,14 @@ end
             Core.eval(Laws, as_before)
         end
     end
+end
+@testset "laws of many observations: a value that runs over an array is not handed on again for it" begin
+    # Two such steps around the density made its pass six times slower.
+    @test !occursin(r"\bafter\b", string(code_expr(gradient_kernel(Laws.normal_with_a_known_scale; active = :q))))
+    # `one_of_two` reads only `y`, and has a value for each entry of the matrix beside it.
+    @test prepare(gradient_kernel(Laws.reads_one_of_two; active = :q))([2.0, 3.0], ones(3, 2), [1.0, 2.0, 4.0]) == (84.0, [42.0, 28.0])
+    # Julia's dot alone would repeat the one entry.
+    @test_throws DimensionMismatch prepare(gradient_kernel(Laws.normal_with_a_known_scale; active = :q))([2.0, 3.0], ones(3, 2), [1.0])
 end
 @testset "laws of many observations: a step that all rows share runs once" begin
     g = gradient_kernel(Laws.log_of_one_scale; active = :q)

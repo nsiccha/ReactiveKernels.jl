@@ -63,9 +63,25 @@ function over_all!(b::Builder, value, args)
     for a in args
         a isa Symbol && is_array(atom_type(b, a)) || continue
         value isa Symbol && is_array(b.types[value]) && size_name(b, value) === size_name(b, a) && continue
+        # Where a gradient flows, the step also has the sizes compared.
+        value isa Symbol && !is_active(b, value) && runs_over(b, value, a) && continue
         value = over_entries!(b, after, value, a)
     end
     value
+end
+
+# Whether `value` comes from dotted calls over `a`, so that it has an entry for each of `a`.
+function runs_over(b::Builder, value::Symbol, a::Symbol)
+    open, seen = Symbol[value], Set{Symbol}()
+    while !isempty(open)
+        x = pop!(open)
+        x === a && return true
+        x in seen && continue
+        push!(seen, x)
+        s = get(b.definitions, x, nothing)
+        s isa Statement && s.dotted && append!(open, (y for y in s.args if y isa Symbol))
+    end
+    false
 end
 
 # Whether one call can stand for a call at every entry, and for none.
