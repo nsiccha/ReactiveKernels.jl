@@ -605,7 +605,7 @@ end
 
 # What costs less to compute again than to keep.
 const AGAIN = Any[+, -, *, abs, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, zero, one, ifelse, min, max, convert,
-    length, size, eachindex, firstindex, lastindex, first, last, (:)]
+    length, size, axes, eachindex, firstindex, lastindex, first, last, (:)]
 # Of whole numbers these are as cheap.
 const AGAIN_WHOLE = Any[rem, mod, div, fld, cld, mod1, fld1]
 # How many of these it may take to have one value again.
@@ -625,7 +625,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
     steps, kept, rooms = Any[], Tuple{Symbol,Symbol}[], Any[]
     function runs_again(s::Statement)
         s.f === getindex && return stays_readable(w, s)
-        any(f -> f === s.f, (length, size, eachindex, firstindex, lastindex)) && return true
+        any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex)) && return true
         cheap = s.f isa Type || any(f -> f === s.f, AGAIN) || s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3 ||
             any(f -> f === s.f, AGAIN_WHOLE) && all(a -> atom_type(b, a) <: Integer, s.args)
         cheap && !any(in(written), s.args)

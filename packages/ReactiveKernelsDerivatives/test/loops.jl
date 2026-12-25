@@ -1308,6 +1308,16 @@ end
         sum(abs2, W)
     end
 end
+# The way back asks a matrix that the pass writes into for its axes again.
+@kernel fills_by_axes(q::V, x::V) = begin
+    lp::Float64 = begin
+        W = zeros(2, length(x))
+        for j in axes(W, 2), i in axes(W, 1)
+            W[i, j] = q[i] * x[j]^2
+        end
+        sum(abs2, W)
+    end
+end
 # These stay as they are written.
 @kernel sized_as_another(q::V, x::V) = begin
     lp::Float64 = begin
@@ -1591,7 +1601,7 @@ const LOOPS = [
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
     ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
-    ((kernel, active, n -> (series(3, 0.4), series(n))) for active in (:q, :x), kernel in (LK.fills_similar, LK.fills_zero, LK.two_similar, LK.fills_sized, LK.fills_sized_matrix))...,
+    ((kernel, active, n -> (series(3, 0.4), series(n))) for active in (:q, :x), kernel in (LK.fills_similar, LK.fills_zero, LK.two_similar, LK.fills_sized, LK.fills_sized_matrix, LK.fills_by_axes))...,
     (LK.fills_a_matrix, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
     (LK.fills_a_matrix, :X, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
     (LK.beside_a_view, :q, n -> (series(n + 1, 0.4), series(n))),
