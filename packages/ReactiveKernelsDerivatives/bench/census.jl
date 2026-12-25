@@ -1,7 +1,10 @@
 # Which kernels `gradient_kernel` takes, and what stands in the way of the rest.
 # It computes nothing, times nothing and needs no Enzyme.
 #
-#   julia --project=<env> census.jl [--output=<file.tsv>]
+#   julia --project=<env> census.jl [--output=<file.tsv>] [--plates=<file.tsv>]
+#
+# `--plates` also prepares every model with a plate and writes which of its plates
+# the core's own generated reverse takes, and why not the others.
 #
 # `<env>` has ReactiveKernels, ReactiveKernelsDerivatives,
 # ReactiveKernelsDistributionKernels and ReactiveKernelsPPLExamples.
@@ -239,9 +242,36 @@ function write_rows(path, rows, not_built)
     end
 end
 
+"For each plate of each model: \"rule\" where the core generates its reverse, else why not."
+function core_plates(models; io = stdout, path = nothing)
+    lines = NTuple{3,String}[]
+    for m in models
+        any(r -> recipe_kind(r) === :plate, plan(m.kernel; want = (m.want,)).recipes) || continue
+        said = try
+            kernel = prepare(m.kernel; have = Tuple(m.kernel.have_names), want = m.want)
+            plate_reverse_report(kernel, findfirst(==(only(m.active)), m.kernel.have_names))
+        catch e
+            e isa InterruptException && rethrow()
+            [:none => "this script could not prepare it: " * first(sprint(showerror, e), 200)]
+        end
+        # A plate that is fused away is in no report.
+        isempty(said) && (said = [:none => "no plate is left after preparation"])
+        append!(lines, [(m.name, string(k), replace(v, r"\s+" => " ")) for (k, v) in said])
+    end
+    println(io, "\n== plates and the core's generated reverse: ", length(lines), " plates of ", length(unique(first.(lines))), " models")
+    foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(last, lines))
+    path === nothing || open(path, "w") do file
+        println(file, "model\tplate\tcore_reverse")
+        foreach(l -> println(file, join(l, '\t')), sort(lines))
+    end
+    lines
+end
+
 if !isempty(ARGS) || abspath(PROGRAM_FILE) == @__FILE__
     models, not_built = Base.invokelatest(example_models)
     rows = census(models, not_built)
     at = findfirst(startswith("--output="), ARGS)
     at === nothing || write_rows(ARGS[at][10:end], rows, not_built)
+    at = findfirst(startswith("--plates="), ARGS)
+    at === nothing || Base.invokelatest(core_plates, models; path = ARGS[at][10:end])
 end
