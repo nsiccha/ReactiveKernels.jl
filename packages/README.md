@@ -92,3 +92,7 @@ unregistered test-only dependencies (MutatingFunctions, from
 ReactiveKernelsPPL from an exact checkout of its pinned commit the same way:
 `Pkg.test` builds its sandbox from the pruned parent manifest, so a test
 extra that is neither registered nor pinned there fails to resolve.
+
+From Julia 1.11 on, `setup.jl` leaves the packages that `packages/Project.toml`
+names by URL (ReactiveKernelsPPL and FourierTools) to Pkg, which reads the same
+pins from `[sources]` and refuses to develop those packages by path.

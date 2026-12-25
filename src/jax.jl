@@ -1446,6 +1446,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name === _JAX_ADDED_STORE && return _jax_added_store(ctx, ex)
     name === _JAX_REFUSED_FUNCTION && _jax_error(ex.args[2].value, _jax_where(ctx))
     name === _JAX_SHARED_CALL && return _jax_shared_call(ctx, ex)
+    name === _JAX_POSITIONS_APART && return _jax_positions_apart(ctx, ex)
     name === Symbol("@views") && ctx.host === nothing &&
         return _jax_expr(ctx, _jax_views_arguments(ctx, ex.args[end]))
     ctx.host !== nothing && name in (Symbol("@view"), Symbol("@views")) &&
@@ -5241,7 +5242,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         T = _jax_is_tuple(result.T) && result.T <: Tuple && _jax_is_scalar(fieldtype(result.T, k + 1)) ?
             fieldtype(result.T, k + 1) : b.T
         ctx.locals[n] = _PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false, b.extent,
-                               b.limit, b.padded, _jax_carried_origin(b))
+                               b.limit, b.padded, _jax_carried_origin(b), b.field_extents)
     end
     # A fresh local has the branch's type for it; an integer keeps the larger
     # of the arms' bounds, as the branch's own value does (`_jax_branch_bound`).
@@ -10510,12 +10511,34 @@ for (f, name) in ((ones, "jnp.ones"), (zeros, "jnp.zeros"))
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(fill), args::Vector{_PyVal})
     x, dims = args[1], args[2:end]
+    _jax_is_array(x.T) && return _jax_filled_rows(ctx, x, _jax_dimension_values(dims))
     E = _jax_eltype(x.T)
     padded = _jax_padded_dims(ctx, fill, dims)
     padded === nothing || return _PyVal("jnp.full(" * padded[1] * ", " * x.code * ", dtype=" *
                                         _jax_dtype(E) * ")", Array{E,padded[4]}, false, padded[2], "", padded[3])
     shape, N = _jax_dims(ctx, fill, dims)
     _PyVal("jnp.full(" * shape * ", " * x.code * ", dtype=" * _jax_dtype(E) * ")", Array{E,N})
+end
+# `fill(x, n)` of an array is a list that has `x` at each of its `n` places, as `[x, x]` is.
+function _jax_filled_rows(ctx::_JaxContext, x::_PyVal, dims::Vector{_PyVal})
+    x = _jax_bind!(ctx, :filled, x)
+    if ctx.host === nothing && length(dims) == 1 && dims[1].T isa Type && dims[1].T <: Integer &&
+       x.T <: AbstractVector{<:Number}
+        # One row per place, with the rows' lengths beside them.
+        size, count = _jax_allocation_size(ctx, only(dims))
+        v = _jax_bind!(ctx, :filled_rows, _PyVal("jnp.broadcast_to(" * x.code * ", (" * size * ",) + " *
+                                                 _py_atom(x.code) * ".shape)", Vector{_jax_argument_type(x)}))
+        sizes = _jax_fresh(ctx, :filled_lengths)
+        _jax_emit!(ctx, sizes * " = (" * (isempty(count) ? size : count) * ", jnp.full((" * size * ",), " *
+                        (isempty(x.extent) ? _py_atom(x.code) * ".shape[0]" : x.extent) * "))")
+        rows, lengths = _jax_length_pair(sizes)
+        isempty(x.extent) && (ctx.scope.flat_positions[lengths] = _JAX_FULL_ROWS)
+        return _jax_group_value(v.code, v.T, rows, lengths)
+    end
+    count = length(dims) == 1 && occursin(r"^[1-9][0-9]?$", dims[1].code) ? parse(Int, dims[1].code) : 0
+    count == 0 && _jax_error("`fill` of this array has no JAX translation: `fill(x, n)` of a vector of numbers and ",
+                             "`fill(A, 2)` of an array with a written length from 1 to 99 have one", _jax_where(ctx))
+    _jax_function_call(ctx, Base.vect, _PyVal[x for _ in 1:count])
 end
 # `similar(A)` and `similar(A, T)`: a new numerical array of `A`'s shape, with
 # its padding (a padded row's length), of `A`'s element type or `T`. Julia
@@ -12168,7 +12191,7 @@ end
 function _jax_inside_call(translate, ctx::_JaxContext, f, types)
     signature = Tuple{Core.Typeof(f),types...}
     endless = _translation_endless(_JAX_SOURCE_CALLS, signature)
-    endless === nothing || _jax_error("`", f, "` ", first(endless), ". Its translation follows every ",
+    endless === nothing || _jax_error("the function `", f, "` ", first(endless), ". Its translation follows every ",
         "call, so it has no end. Use a loop", _jax_where(ctx))
     push!(_JAX_SOURCE_CALLS, signature)
     try
@@ -14887,12 +14910,17 @@ end
 # A cell's extent expression `extent`, over its parameters `params`, as the
 # plate's: each parameter replaced by its argument (`args`, mapped where `axes`
 # is "0"), or `nothing` when it reads anything else or reads a mapped argument
-# by more than its value (`row.shape`, `row[i]`).
+# by more than its value (`row.shape`, `row[i]`). An extent that reads no mapped
+# argument (the length of a row the cells share) is one length for every cell,
+# not the plate's vector of them, and is `nothing` too. No extent (a field that
+# is not padded, beside one that is) stays none.
 function _jax_outer_extent(extent::AbstractString, params, args, axes;
                            field_lengths = Dict{String,Tuple{String,String}}())
+    isempty(extent) && return ""
     mapping = Dict(_zip(params, _zip(args, axes)))
     out = IOBuffer()
     last = 1
+    per_cell = false
     for m in eachmatch(r"(?<![.\w])[A-Za-z_]\w*", extent)
         print(out, SubString(extent, last, prevind(extent, m.offset)))
         last = m.offset + ncodeunits(m.match)
@@ -14911,8 +14939,10 @@ function _jax_outer_extent(extent::AbstractString, params, args, axes;
         end
         next = last <= ncodeunits(extent) ? extent[last] : ' '
         axis == "0" && next in ('.', '[') && return nothing
+        per_cell |= axis == "0"
         print(out, _py_atom(arg))
     end
+    per_cell || return nothing
     print(out, SubString(extent, last))
     String(take!(out))
 end
