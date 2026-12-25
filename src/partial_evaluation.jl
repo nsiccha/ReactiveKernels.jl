@@ -2990,7 +2990,7 @@ Base.@nospecializeinfer function _partition_arm_plates(
                 _lower_with_ops(arm_plan; inline_embedded = false)...)
             _prepared_kernel(prepared.f, prepared.constants, prepared.callables,
                 prepared.inputs, prepared.outputs, prepared.plan, prepared.ast,
-                _tuple(readable[r.id] for r in arm_recipes))
+                _tuple(r === replaced ? replaced : readable[r.id] for r in arm_recipes))
         else
             prepared = _prepare(spliced.plan,
                 _lower_with_ops(spliced.plan; inline_embedded = false)...)

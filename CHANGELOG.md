@@ -49,6 +49,9 @@ are recorded in the git history only.
 - **Fixed:** in a cell of a plate a branch inside an arm of a branch over shared values
   could take the wrong arm, also in an ordinary kernel: `on ? (a > 2 ? a : b) : 2a` gave
   `2a` where it should give `b`.
+- **Fixed:** a kernel prepared with bound data could give a wrong value and gradient when
+  an arm of a branch over that data is a branch itself. With `x = exp(u)` in the cell and
+  `c` bound, `c > 1 ? log(x) : (x > 2 ? x : 2x)` gave `u` where it should give `x`.
 - **Fixed:** in such a method a branch with an array made in one of its arms,
   `a > 2 ? sum([a, 1.0]) : a` in a cell of a plate, failed with "type _BoundToArena has
   no field condition". So did a sum over a generator that makes an array,
@@ -57,6 +60,9 @@ are recorded in the git history only.
   loop kept the plan of the kernel, which a device cannot take.
 - **Fixed:** a branch over bound data in a cell of a plate, `b > 1 ? 2a : a` with `b` bound,
   can run on a device in such a method. It did not compile there.
+- In such a method, arrays of different lengths in a plate are a failure of the item, with
+  the number for a wrong shape. A plate over two arrays did not compile for a GPU, where
+  the message of the error has no place.
 - The loop of a plate stands in the method's own code. A plate allocated there on
   every call, and an array made in its cells, `[a, b]`, now takes the method's storage.
 

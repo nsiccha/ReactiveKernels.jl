@@ -328,6 +328,27 @@ end
         body = [Call((:x, :y), c, (:q,)), Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
     same_as_julia(p, ([i + 3.0 * s for i in 1:3, s in 0:2],), (zeros(3, 3), zeros(3, 3), zeros(3), zeros(3, 3));
         externals = (; slope = DeviceGradient(KernelCallee(bound_density; have = (:q,), want = :lp, bound = (; y0)))))
+    # An arm that is a branch over the item's own values has its own condition and arms.
+    @kernel nested_live(q::V, y0::V) = begin
+        x = plate(q, y0) do a, b
+            b > 1 ? (a > 2 ? 2a : a) : sum([a, 1.0])
+        end
+        y = plate(q, y0) do a, b
+            sum([b, 1.0]) > 2 ? (a > b ? 2a : a) : 0.0
+        end
+        z = plate(q, y0, q) do a, b, d
+            b > 1 ? (d > 2 ? a : sum([a, 1.0])) : 0.0
+        end
+    end
+    c = KernelCallee(nested_live; have = (:q,), want = (:x, :y, :z), bound = (; y0))
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:x, :y, :z), types = (; x = V, y = V, z = V), body = [Call((:x, :y, :z), c, (:q,))])
+    q, results = [1.0 3.0 1.7; 1.4 3.0 1.6; 1.1 3.0 2.5], (zeros(3, 3), zeros(3, 3), zeros(3, 3))
+    same_as_julia(p, (q,), results)
+    @test all(results .≈ ([2.0 4.0 2.7; 1.4 6.0 1.6; 1.1 6.0 5.0], [0.0 0.0 0.0; 1.4 6.0 3.2; 1.1 6.0 5.0], [0.0 0.0 0.0; 2.4 3.0 2.6; 2.1 3.0 2.5]))
+    # A vector with another number of entries than the bound one.
+    m, numbers = prepare_device(p, 3; storage = storage_needed(p, q[:, 1])), zeros(Int, 3)
+    launch!(m, numbers, results, (q[1:2, :],))
+    @test all(==(ProceduresDevice.WRONG_SHAPE), numbers)
 end
 # Those cells' entries of an argument, against the ones that ordinary Julia picks.
 @testset "the entries that an arm reads" begin
@@ -343,6 +364,7 @@ end
                 collect(ReactiveKernels._LaneGather()(x, lanes, Ref(n)))
             catch e
                 e isa DimensionMismatch || rethrow()
+                nothing
             end
             for y in (shared(x), ProceduresDevice.unstored(shared(x)), view(shared([-x x]), :, 2))
                 fill!(numbers, 0)
@@ -355,7 +377,32 @@ end
         outer = picked(shared([1.0, 2.0, 3.0, 4.0]), [1, 2, 4], 4)
         inner = picked(outer, [1, 3], 3)
         @test inner isa ProceduresDevice.Wrapped && entries(inner) == [1.0, 4.0]
+        # The arms' results in the order of the cells.
+        joined(W, order, parts) = (fill!(numbers, 0); ReactiveKernels._LanesInOrder{W}()(arena, shared(order), map(shared, parts)...))
+        for W in (false, true), (order, parts) in (([2, 1, 3], ([1.0], [2.0, 3.0])), ([1, 3, 2], ([1.0, 2.0], [3])),
+                ([1, 2], ([1.0, 2.0],)), ([1], ([1.0],)), ([1], ([1.0, 2.0],)), (Int[], (Float64[],)))
+            found = entries(joined(W, order, parts))
+            @test numbers[1] == 0 && found == ReactiveKernels._LaneAssemble{W}()(order, parts...)
+        end
+        @test isempty(joined(true, [1, 2, 3], ([1.0],))) && numbers[1] == ProceduresDevice.WRONG_SHAPE
     end
+end
+@testset "a plate over two arrays" begin
+    @kernel both(x::V, y::V) = begin
+        cells::V = plate(x, y) do a, b
+            a * b
+        end
+        total = sum(cells)
+    end
+    p = method(both, [:x => V, :y => V], (:total,))
+    x, y = [i + 0.1 * s for i in 1:3, s in 1:3], [2.0, 3.0, 4.0]
+    same_as_julia(p, (x, Shared(y)), (zeros(3),))
+    same_as_julia(p, (x, Shared([2.0])), (zeros(3),))
+    # Two that do not fit are a failure of the item, for one item an error.
+    m, numbers = prepare_device(p, 3; storage = storage_needed(p, x[:, 1], y)), zeros(Int, 3)
+    launch!(m, numbers, (zeros(3),), (x, Shared([2.0, 3.0])))
+    @test all(==(ProceduresDevice.WRONG_SHAPE), numbers)
+    @test_throws DimensionMismatch prepare_nonallocating(p)(x[:, 1], [2.0, 3.0])
 end
 
 @kernel cells_with_slope(q::V, y::V, unit::Vector{Int}) = begin

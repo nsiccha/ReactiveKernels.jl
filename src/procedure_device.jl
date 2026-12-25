@@ -163,6 +163,22 @@ Base.IndexStyle(::Type{<:_PositionsIn}) = IndexLinear()
     _entries_at(x, _LanePositions(lanes, kind, cells))
 end
 _arena_callable(::_LaneGather, recipe) = _InArena(_lane_entries, ())
+# The results of its arms in the order of the cells (`_LaneAssemble`). There an entry is
+# looked up with a check whose message has the lengths, which a GPU cannot compile.
+struct _LanesInOrder{W} end
+@inline function (::_LanesInOrder{W})(arena, order, parts::Vararg{Any,N}) where {W,N}
+    T, n = Base.promote_eltypeof(parts...), length(order)
+    ProceduresDevice._holds(arena, T) || return _LaneAssemble{W}()(order, parts...)
+    joined = ProceduresDevice._joined(arena, T, parts)
+    W && (n <= 1 || _lane_whole_part(n, parts...)) && return joined
+    n <= length(joined) || ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
+    out = ProceduresDevice.allocate(arena, T, (ProceduresDevice.status(arena) == 0 ? n : 0,))
+    for i in 1:length(out)
+        ProceduresDevice._write!(out, ProceduresDevice._read(joined, ProceduresDevice._read(order, i)), i)
+    end
+    out
+end
+_arena_callable(::_LaneAssemble{W}, recipe) where {W} = _InArena(_LanesInOrder{W}(), ())
 # A filtered comprehension or one with nested `for` clauses has no size before
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
@@ -273,6 +289,8 @@ function _with_arena_locals(ex, types, mod = nothing)
     made = _made_call(ex)
     made === nothing ||
         return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, (_with_arena_locals(a, types, mod) for a in made)...)
+    ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_plate_broadcast_shape) &&
+        return Expr(:call, GlobalRef(@__MODULE__, :_shape_in_arena), _ARENA, ex.args[2:end]...)
     converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
     if ex.head === :(=)
         target, value = ex.args[1], _with_arena_locals(ex.args[2], types, mod)
@@ -281,6 +299,26 @@ function _with_arena_locals(ex, types, mod = nothing)
         isempty(names) || return Expr(:block, Expr(:(=), target, value), (Expr(:(=), n, converted(n, n)) for n in names)...)
     end
     Expr(ex.head, Any[_with_arena_locals(a, types, mod) for a in ex.args]...)
+end
+# The common axes of the arrays of a plate. Of two, Base's `broadcast_shape` puts the
+# lengths into a message where they do not fit, which a graphics card cannot compile. This
+# works them out without a branch, and arrays that do not fit fail the item.
+@inline _shape_in_arena(arena, shapes::Tuple) = _plate_broadcast_shape(shapes)
+@inline @generated function _shape_in_arena(arena, shapes::Tuple{S,S2,Vararg{Any}}) where {S<:Tuple,S2<:Tuple}
+    axes = fieldtypes(shapes)
+    all(s -> s <: Tuple{Vararg{Base.OneTo{Int}}}, axes) || return :(_plate_broadcast_shape(shapes))
+    code = Any[:(fits = true)]
+    lengths = map(1:maximum(fieldcount, axes)) do d
+        n = Symbol(:n, d)
+        push!(code, :($n = 1))
+        for (k, s) in enumerate(axes)
+            fieldcount(s) >= d || continue
+            push!(code, :(m = length(getfield(getfield(shapes, $k), $d))), :(fits &= (m == $n) | (m == 1) | ($n == 1)), :($n = ifelse($n == 1, m, $n)))
+        end
+        n
+    end
+    Expr(:block, code..., :(fits || ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)),
+        Expr(:tuple, (:(Base.OneTo(ifelse(fits, $n, 0))) for n in lengths)...))
 end
 @inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
