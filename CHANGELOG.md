@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.317
+
+- **Fixed:** `@kernel` finds more of the writes into an array that a statement did not
+  make, which it refuses since 0.2.305. It accepted these, and a call changed the
+  caller's array, or an array that another statement had made:
+  - a write into an entry that a function takes by its index, as in
+    `plate(eachindex(X)) do i; f!(X[i]) end`. It was found in `@plate for` and in
+    other loops, and now is in a function that `plate`, `scan`, `map`, `sum`,
+    `foreach` and their like call on `eachindex(X)`, `axes(X, 1)`, `a:b` or
+    `enumerate(X)`;
+  - `map(f!, X)` where generated code names `f!` by a `GlobalRef`, or puts in the
+    function itself, and `f!(X[lastindex(X)])` or `f!(X[i + 1])` with `lastindex` or
+    `+` named by a `GlobalRef` or as `Base.lastindex`.
+
+  Make the array in the statement that writes into it, for example `f!(copy(X[i]))`.
+- **Fixed:** `@kernel` accepts a statement that makes its own array in one branch and
+  stops with `Base.error(…)` or `Base.throw(…)` in the other, as it does with `error(…)`.
+
 ## 0.2.316
 
 - **Fixed, wrong results:** in `jax_source`, more stores through a second name of
