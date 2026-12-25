@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.330
+## 0.2.331
 
 - **Fixed:** `cpp_source`, `jax_source` and `flatppl_source` refuse a helper that
   calls itself until a value ends it, such as
@@ -42,6 +42,18 @@ are recorded in the git history only.
 - **Fixed, an error for a valid program:** `jax_source` translates a dotted call of a
   function that a local value holds, such as `d.cdf.(x)` for `d = lognormal(mu, sigma)`
   or `o.f.(x)` for a named tuple `o`. It stopped with "`d` is not defined in module".
+
+## 0.2.330
+
+- **Fixed:** `@kernel` takes a call with keywords on both sides of a `;`, such as
+  `f(k = a, b; l = c)` or `sum(abs2, x, init = 0.0; dims = 1)`, as Julia does.
+  It stopped with `syntax: invalid syntax ; l = c`.
+- **Fixed:** in a local function of a kernel, `p = 2a` before the `;` is an optional
+  positional argument, as in Julia. `g(p = 2a; q = 5.0) = …` stopped with
+  `syntax: "; q = 5.0" is not a valid function argument name`. `g(p = 2a) = …` took
+  `p` as a keyword, so that `g(b)` raised a `MethodError`.
+  **Breaking** for a kernel that relied on it: write `g(b)` for `g(p = b)`, or
+  declare the keyword, `g(; p = 2a) = …`.
 
 ## 0.2.329
 
