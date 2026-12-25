@@ -11,13 +11,19 @@ nothing written before it is found again.
 """
 pure(step) = false
 
+struct Same
+    value::Any
+end
+Base.:(==)(a::Same, b::Same) = a.value === b.value
+Base.hash(a::Same, h::UInt) = hash(objectid(a.value), h)
+
 # What tells one call from another. `1`, `1.0` and `true` are equal and give
 # results of different types, and `-0.0` is not `0.0`. What can change is equal
 # only to itself.
 call_key(f, args, dotted::Bool) = Any[f, dotted, map(atom_key, args)...]
-atom_key(a) = (typeof(a), ismutable(a) ? objectid(a) : a)
+atom_key(a) = Same(a)
 atom_key(a::GlobalRef) = (GlobalRef, a.mod, a.name)
-atom_key(a::QuoteNode) = (QuoteNode, atom_key(a.value)...)
+atom_key(a::QuoteNode) = (QuoteNode, atom_key(a.value))
 
 "The steps of one block that can be found again: its first `seen`, up to `last`, are in `names`."
 mutable struct Calls

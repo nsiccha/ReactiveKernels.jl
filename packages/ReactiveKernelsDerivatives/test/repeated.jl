@@ -130,7 +130,9 @@ end
     @test D.write!(b, sin, :x) === kept && D.write!(b, cos, :x) !== gone
     one_array, other = [1.0, 2.0], [1.0, 2.0]
     @test D.atom_key(one_array) == D.atom_key(one_array) != D.atom_key(other)
-    @test D.atom_key(QuoteNode(one_array)) != D.atom_key(QuoteNode(other))
+    @test D.atom_key(QuoteNode(one_array)) != D.atom_key(QuoteNode(other)) != D.atom_key(other)
+    @test D.atom_key((one_array,)) == D.atom_key((one_array,)) != D.atom_key((other,))
+    @test D.atom_key(NaN) == D.atom_key(NaN) && D.atom_key(0.0) != D.atom_key(-0.0)
     @test D.atom_key(:x) == D.atom_key(Symbol("x")) && D.atom_key(1) != D.atom_key(1.0)
 end
 
