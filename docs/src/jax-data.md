@@ -11,5 +11,10 @@ kernel declares. For an integer or `Bool` it must be the same number after the c
 | `Bool` | `True`, `1`, `0.0` | `2`, `"0"` |
 
 The error names the entry as Python indexes it, counting from 0, and a field by its name:
-`` `counts[0]` is 1.5, which Int64 does not hold `` or `` `cfg.m` is 1.5, which Int64 does not hold ``.
+
+```text
+`counts[0]` is 1.5, which Int64 does not hold
+`cfg.m` is 1.5, which Int64 does not hold
+```
+
 The native kernel is stricter: it refuses every `Float64` for an `Int`, also `2.0`.
