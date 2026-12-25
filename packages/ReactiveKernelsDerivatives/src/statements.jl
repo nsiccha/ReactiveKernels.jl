@@ -124,6 +124,10 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
+    if b.forward
+        x = softplus_operand(b, f, args, dotted)
+        x === nothing || return write!(b, log1pexp, x; dotted, base)
+    end
     # A function of the author may give another value each time, like `rand`.
     known = b.forward && !(f in ALWAYS_THE_SAME) ? nothing : found(b, f, args, dotted)
     known === nothing || return known
@@ -224,8 +228,8 @@ function spelled(b::Builder, ref::GlobalRef)
 end
 spelled(::Builder, x) = x
 function spelled(b::Builder, s::Statement, args)
-    head = spelled(b, s.ref)
-    s.dotted || return Expr(:call, head, args...)
+    s.dotted || return Expr(:call, spelled(b, s.ref), args...)
+    head = s.f === exp ? GlobalRef(RK, :_native_scalar_exp) : spelled(b, s.ref)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
         return Expr(:call, Symbol(".", head), args...)
     Expr(:., head, Expr(:tuple, args...))
@@ -267,10 +271,12 @@ function written(b::Builder, block::Block)
     assignments = Any[]
     for s in steps
         if s isa Statement
-            ex = spelled(b, s, Any[operand(a) for a in s.args])
+            args = Any[operand(a) for a in s.args]
+            ex = is_softplus_sum(b, s) ? larger_and_rest!(assignments, b, s, args) : spelled(b, s, args)
             once = uses[s.name] == 1 || again(s) &&
                 (eltype(b.types[s.name]) === Bool || uses[s.name] == get(by_entry, s.name, 0))
-            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
+            alone = s.dotted && s.f in OWN_LOOP
+            if once && !alone && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
                 again(s) && push!(cheap, s.name)
                 moved[s.name] = ex
             else

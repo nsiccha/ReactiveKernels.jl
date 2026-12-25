@@ -5,4 +5,5 @@ using Test
     include("checks.jl")
     include("repeated.jl")
     include("shorter.jl")
+    include("softplus.jl")
 end

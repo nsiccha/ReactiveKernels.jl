@@ -163,12 +163,13 @@ end
 
 # A function in an expression of the table: named there, a name of Base, or the
 # function itself.
-table_name(::Rule, x::GlobalRef) = x
 function table_name(rule::Rule, x::Function)
     mod, name = parentmodule(x), nameof(x)
     isdefined(mod, name) && getglobal(mod, name) === x || unknown(rule, x)
-    GlobalRef(mod, name)
+    table_name(rule, GlobalRef(mod, name))
 end
+# `logistic` branches, which keeps a loop from running several entries at a time.
+table_name(::Rule, x::GlobalRef) = named(x) === logistic ? GlobalRef(@__MODULE__, :softplus_slope) : x
 table_name(rule::Rule, x::Symbol) = isdefined(Base, x) ? GlobalRef(Base, x) : unknown(rule, x)
 table_name(rule::Rule, x) = unknown(rule, x)
 named(ref::GlobalRef) = getglobal(ref.mod, ref.name)

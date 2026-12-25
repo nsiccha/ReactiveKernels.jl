@@ -416,12 +416,17 @@ if VERSION < v"1.11-"
     end
 end
 
-# One derivative made wrong on purpose: that of `exp` gets one part in a
-# thousand too large. The first check has to see it.
+# Two derivatives made wrong on purpose: those of `exp` and of `log(1 + exp(x))` get
+# one part in a thousand too large. The first check has to see it.
+import LogExpFunctions
 ReactiveKernelsDerivatives.scalar_partials(::typeof(exp), result::Symbol, args::Vector{Any}) =
     Any[Expr(:call, GlobalRef(Base, :*), 1.001, result)]
+ReactiveKernelsDerivatives.scalar_partials(::typeof(LogExpFunctions.log1pexp), result::Symbol, args::Vector{Any}) =
+    Any[Expr(:call, GlobalRef(Base, :*), 1.001, Expr(:call, GlobalRef(LogExpFunctions, :logistic), only(args)))]
 const WRONG = [(d, prepare(gradient_of(d))) for d in D64]
-Base.delete_method(which(ReactiveKernelsDerivatives.scalar_partials, (typeof(exp), Symbol, Vector{Any})))
+for f in (exp, LogExpFunctions.log1pexp)
+    Base.delete_method(which(ReactiveKernelsDerivatives.scalar_partials, (typeof(f), Symbol, Vector{Any})))
+end
 @testset "7. the first check sees a wrong derivative" begin
     @test !any(((d, prepared),) -> agrees_with_enzyme(d, prepared), WRONG)
 end
