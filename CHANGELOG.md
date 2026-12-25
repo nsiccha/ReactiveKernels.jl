@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.333
+
+- **Fixed:** `jax_source` stopped with "is not defined in module" on a plate or statement
+  whose own name is generated (`gensym`) and that has a part of data only, such as
+  `sqrt(x[i])` beside a parameter. ReactiveKernelsPPL generates such a name for a plate's
+  local that several observations read. Since 0.2.317, `prepare_data` computes these parts.
+
 ## 0.2.332
 
 - **Fixed:** `prepare_data` of a `jax_source` module takes an input declared as a

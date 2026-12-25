@@ -14236,9 +14236,12 @@ function _spelled_parameter_name(name::Symbol, spelled)
     length(matches) == 1 ? only(matches) : name
 end
 # `_canonical_locals` adds a counter to an unnumbered `##name` too. A
-# plain `name` in the same source is a distinct binding.
+# plain `name` in the same source is a distinct binding. It drops every
+# counter of a name derived from a generated one, not only a last one: a
+# prepared part `##terms#371_data1` becomes `##terms_data1#2`.
 _parameter_base_matches(s::Symbol, base) =
-    s === Symbol("##", base) || _gensym_base(s) == base
+    s === Symbol("##", base) || _gensym_base(s) == base ||
+    _lowering_gensym(s) && lstrip(replace(String(s), r"#\d+" => ""), '#') == base
 
 # The same for the parameters of a source over `inputs` (the recipe's values,
 # one per parameter in order). A companion spells several parameters of one
