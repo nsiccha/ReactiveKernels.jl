@@ -8,17 +8,17 @@ const WRITES_FIRST = Set{Any}(Any[setindex!, setproperty!, Core.setfield!, copyt
 """
 Which of its operands `f`, one of `WRITES_FIRST`, may write into. Four of them may be
 handed a function before it, as in `sum!(abs, r, A)`. Where the type leaves open whether
-the first operand is one, each may be written into.
+the first operand is one, or which, each may be written into.
 """
 function written_by(f, types)
     f in (sum!, prod!, get!, merge!) && length(types) > 2 || return 2:2
-    types[2] <: Union{Function,Type} ? (3:3) :
+    types[2] <: Union{Function,Type} && isconcretetype(types[2]) ? (3:3) :
         typeintersect(types[2], Union{Function,Type}) === Union{} ? (2:2) : 2:length(types)
 end
 # Functions of Julia's whose result is a new array. What it holds is not new.
 const MAKES_NEW = Set{Any}(Any[copy, deepcopy, collect, similar, zeros, ones, fill, trues, falses, map, filter,
     +, -, /, \, vcat, hcat, cat, sort, sortperm, unique, reverse, findall, cumsum, cumprod, diff, inv,
-    accumulate, mapslices, Base.vect, Base.collect_similar])
+    accumulate, mapslices, Base.vect, Base.collect_similar, Base.copymutable])
 "Whether a call of Julia's function `f` gives, as its result of type `T`, an array that shares nothing with an operand."
 is_new(f, types, T) = T <: Array && only_numbers_in(T) && (f in MAKES_NEW || f isa Type ||
     # With one operand these hand it back, and `repeat` may with keywords.
@@ -27,15 +27,107 @@ is_new(f, types, T) = T <: Array && only_numbers_in(T) && (f in MAKES_NEW || f i
     f === permutedims && (length(types) > 2 || typeintersect(types[2], AbstractVector) === Union{}) ||
     # This computes a dot, and hands back a plain array.
     f === Base.materialize && types[2] <: Base.Broadcast.Broadcasted || f === getindex && only_numbers_in(types[2]))
+# These give text or a number, also where the compiler does not say so, as 1.11 does for a message.
+const HOLDS_NOTHING = Set{Any}(Any[string, repr, summary, join, length, ndims, isempty, hash, nameof])
 only_numbers_in(T) = T <: AbstractArray && isbitstype(eltype(T))
 # These call a function they are handed with the entries of an array, not with the array.
 const CALLS_WITH_ENTRIES = Set{Any}(Any[map, foreach, sum, prod, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr, filter, any, all,
     count, findall, findfirst, findlast, maximum, minimum, extrema, argmax, argmin, accumulate, broadcast, Base.broadcasted, Base.Generator])
+# With these Julia makes a closure, from 1.12 on, where it was `typeof` before.
+const TYPE_OF_CAPTURED = known_names(Core, (:_typeof_captured_variable, :Typeof))
 # These call nothing that they are handed.
 const NEVER_CALLS = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, /, \, ^, ==, !=, <, <=, >, >=, isless, isequal, max, min, muladd, copy,
     deepcopy, collect, similar, zeros, ones, fill, trues, falses, vcat, hcat, cat, repeat, Base.vect, Base.materialize, iterate,
     Base.indexed_iterate, first, last, zero, one, oneunit, eltype, isempty, in, dot, convert, oftype, promote, vec, reshape, view,
-    adjoint, transpose, zip, enumerate, haskey, string, throw])
+    adjoint, transpose, zip, enumerate, haskey, string, throw, Base.structdiff], TYPE_OF_CAPTURED)
+# All of Julia's functions that write into nothing they are handed. A function that they
+# are handed may, and is asked by itself. Julia proves many of these too, but not on every
+# version, and nothing that makes an array.
+const ONLY_READS = union(NEVER_CALLS, CALLS_WITH_ENTRIES, MAKES_NEW,
+    # Arrays, lists and what runs over them.
+    known_names(Base, (:length, :size, :axes, :eachindex, :firstindex, :lastindex, :ndims, :keys, :values, :pairs, :get, :only, :hash,
+        :permutedims, :circshift, :replace, :stack, :hvcat, :typed_vcat, :typed_hcat, :typed_hvcat, :selectdim, :dropdims, :eachcol, :eachrow,
+        :eachslice, :issorted, :allunique, :issubset, :union, :intersect, :setdiff, :merge, :mergewith, :findmax, :findmin, :searchsorted,
+        :searchsortedfirst, :searchsortedlast, :partialsort, :partialsortperm, :isapprox, :skipmissing, :checkbounds, :isassigned, :maybeview,
+        :dotview, :tail, :front, :setindex, :range, :(:), :(=>), :rest, :split_rest, :to_index, :rot180, :rotl90, :rotr90, :symdiff, :isdisjoint,
+        :issetequal, :indexin, :invperm, :isperm, :promote_shape, :hvncat, :≉, :⊇, :⊈, :⊉, :⊊, :⊋, :objectid)),
+    known_names(Base.Broadcast, (:broadcastable, :combine_axes, :broadcast_axes, :broadcast_shape, :instantiate)),
+    known_names(Base.Iterators, (:map, :filter, :product, :flatten, :partition, :take, :drop, :reverse)),
+    # These call what they are handed, or hand it back.
+    known_names(Base, (:|>, :ntuple, :invokelatest, :afoldl, :identity, :ifelse, :something, :coalesce)),
+    # Numbers. Some take a matrix, and give a new one.
+    known_names(Base, (:abs, :abs2, :sign, :signbit, :copysign, :flipsign, :exp, :exp2, :exp10, :expm1, :log, :log2, :log10, :log1p, :sqrt,
+        :cbrt, :hypot, :sin, :cos, :tan, :asin, :acos, :atan, :sinh, :cosh, :tanh, :asinh, :acosh, :atanh, :sincos, :sinpi, :cospi, :sec, :csc,
+        :cot, :float, :real, :imag, :conj, :floor, :ceil, :round, :trunc, :mod, :rem, :div, :fld, :cld, :mod1, :divrem, :fldmod, :clamp, :minmax,
+        :cmp, :isnan, :isfinite, :isinf, :isone, :iszero, :isodd, :iseven, :isreal, :isinteger, :ismissing, :isnothing, :!, :&, :|, :xor, :~, :<<,
+        :>>, :>>>, :gcd, :lcm, :factorial, :binomial, :widen, :ldexp, :significand, :exponent, :frexp, :modf, :deg2rad, :rad2deg, :literal_pow,
+        :typemax, :typemin, :eps, :floatmin, :floatmax, :signed, :unsigned, :complex, :reim, :cis, :evalpoly, :csch, :sech, :coth, :acsc, :asec,
+        :acot, :acsch, :asech, :acoth, :sind, :cosd, :tand, :sincosd, :secd, :cscd, :cotd, :asind, :acosd, :atand, :asecd, :acscd, :acotd)),
+    # Text, for a message.
+    known_names(Base, (:print, :println, :printstyled, :show, :repr, :sprint, :summary, :join, :lpad, :rpad, :error, :nameof, :supertype)),
+    known_names(LinearAlgebra, (:norm, :opnorm, :normalize, :cross, :kron, :tr, :det, :logdet, :logabsdet, :rank, :cond, :condskeel, :nullspace,
+        :pinv, :diag, :diagm, :triu, :tril, :issymmetric, :ishermitian, :isposdef, :isdiag, :istriu, :istril, :isbanded, :issuccess, :factorize,
+        :cholesky, :lu, :qr, :lq, :ldlt, :bunchkaufman, :svd, :svdvals, :eigen, :eigvals, :eigvecs, :eigmin, :eigmax, :schur, :hessenberg,
+        :lyap, :sylvester, :checksquare, :diagind, :hermitianpart, :symmetric, :hermitian, :diagview)))
+# `Statistics` is not loaded for this. These are its functions that only read.
+const READS_FOR_STATISTICS = (:mean, :median, :quantile, :var, :varm, :std, :stdm, :cov, :cor, :middle)
+# What a constructor of Julia's makes without writing into what it is handed.
+const MADE_WITHOUT_WRITING = Union{Number,AbstractArray,Tuple,NamedTuple,AbstractDict,AbstractSet,Ref,Pair,AbstractString,AbstractChar,Symbol,Expr,
+    Exception,Base.Generator,Base.Iterators.Zip,Base.Iterators.Enumerate,Base.Broadcast.Broadcasted,LinearAlgebra.Factorization,Some,Nothing}
+# Reading from one of these, or writing text into it, changes it.
+const CHANGED_BY_READING = Union{IO,Base.Iterators.Stateful,AbstractChannel}
+# Values that call the functions they hold.
+const HOLDS_WHAT_IT_CALLS = Union{ComposedFunction,Base.Fix1,Base.Fix2,Base.Splat}
+"""
+Whether Julia's function `f`, called with a signature of these types, writes into none of
+its operands itself. Julia is asked first: it proves that for some calls. What a function
+does that `f` is handed is not part of the answer.
+"""
+only_reads(f, types) = f isa Type ? f <: MADE_WITHOUT_WRITING : is_listed(f) || types[1] <: HOLDS_WHAT_IT_CALLS || is_proven(f, types)
+is_listed(f) = f in ONLY_READS || f in WRITES_FIRST || is_harmless(f) ||
+    f isa Function && is_statistics(Base.moduleroot(parentmodule(f))) && nameof(f) in READS_FOR_STATISTICS
+# With a type of the author's the proof can be wrong on 1.10, so it does not count.
+is_proven(f, types) = f isa Function && !any(T -> !isempty(held_in(T)), types) &&
+    Core.Compiler.is_effect_free(Base.infer_effects(f, Tuple{types[2:end]...}))
+"""
+The types of the author's among which `T` is or which it names, where Julia's code may
+call the author's methods for them. A function of the author's is only called, and what
+it holds is reached by its own code, which is read. So is an object under a dot, `f.(x)`.
+"""
+function own_data_in(T, found = Any[])
+    T isa Union && return (own_data_in(T.a, found); own_data_in(T.b, found))
+    T isa TypeVar && return own_data_in(T.ub, found)
+    T isa Core.TypeofVararg && return own_data_in(isdefined(T, :T) ? T.T : Any, found)
+    T isa Type && !(T <: Type) || return found
+    named = Base.unwrap_unionall(T)
+    of_the_author(T) && !by_convention(home_of(T)) && return T <: Function || T in found ? found : push!(found, T)
+    named isa DataType || return found
+    called = named <: Base.Broadcast.Broadcasted && length(named.parameters) == 4 && is_called(named.parameters[3]) ? 3 : 0
+    foreach(k -> k == called || own_data_in(named.parameters[k], found), eachindex(named.parameters))
+    found
+end
+"Whether a value of type `T` is an object of the author's that can be called."
+is_called(T::Union) = all(is_called, Base.uniontypes(T))
+is_called(T) = T isa Type && !(T <: Function) && of_the_author(T) && !isempty(Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter()))
+# These look at what stands there, and call no method of the author's for it.
+const LOOKS_ONLY = union(ONLY_LOOKS, Any[tuple, identity, ifelse], TYPE_OF_CAPTURED)
+# The last ones take keywords apart.
+const LOOKS_INTO_JULIAS = Set{Any}(Any[getindex, iterate, Base.indexed_iterate, length, size, axes, eachindex, firstindex, lastindex, first, last,
+    keys, values, pairs, isempty, haskey, Base.structdiff])
+calls_nothing_own(f, types) = f in LOOKS_ONLY || is_harmless(f) || f === Base.vect || f isa Type && f <: Union{Tuple,NamedTuple,Base.RefValue,Exception} ||
+    f in LOOKS_INTO_JULIAS && types[2] <: Union{Array,Tuple,NamedTuple} && all(T -> isempty(own_data_in(T)), types[3:end])
+# These call a function that they find among their operands, or in a list that is one.
+const CALLS_THE_REST = union(CALLS_WITH_ENTRIES, Any[|>, Base.invokelatest, ntuple])
+# Keywords stand in a named tuple, as in `sort(xs; by = f)`.
+may_be_a_function(T) = T <: NamedTuple || !isconcretetype(T) && typeintersect(T, Function) !== Union{}
+calls_the_rest(T) = any(N -> N <: Base.Splat || N isa DataType && isdefined(N, :instance) && N.instance in CALLS_THE_REST, named_in(T))
+# Whether Julia's `G` has a method that takes one of the types `Xs`. `abs` takes no array.
+takes_one(G, Xs) = any(Base._methods_by_ftype(Tuple{Core.Typeof(G),Vararg{Any}}, -1, Base.get_world_counter())) do m
+    any(Base.unwrap_unionall(m.method.sig).parameters[2:end]) do P
+        P = Base.rewrap_unionall(P isa Core.TypeofVararg ? (isdefined(P, :T) ? P.T : Any) : P, m.method.sig)
+        any(X -> typeintersect(P, X) !== Union{}, Xs)
+    end
+end
 "Whether Julia's function `f` hands what an operand of type `T` holds to a function so that it could be written into."
 hands_on(f, T) = !((f isa Type && f <: Base.Generator || f in CALLS_WITH_ENTRIES) && only_numbers_in(T))
 # By its name, or as one of the compiler's own.
@@ -45,7 +137,9 @@ holds_a_writer(T) = any(N -> N isa DataType && isdefined(N, :instance) && writes
 "Whether a value of type `T` may be a function that is not known here, or hold one, as a `Vector{Function}` does."
 may_be_unknown(T) = !only_numbers_in(T) && any(U -> !isconcretetype(U) && !(U <: Type) && typeintersect(U, Function) !== Union{}, named_in(T))
 by_convention(m::Module) = by_convention(Base.moduleroot(m), nothing)
-by_convention(root, _) = root in (Base, Core) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
+by_convention(root, _) = root in (Base, Core) || is_statistics(root) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
+# From Julia 1.11 on it can also come from the registry, and lies in another folder then.
+is_statistics(root) = Base.PkgId(root).uuid === Base.UUID("10745b16-79ce-11e8-11f9-7d13ad32a3b2")
 home_of(F) = F <: Type && F isa DataType ? home_of(only(F.parameters)) : parentmodule(Base.unwrap_unionall(F))
 # What can be written into through a value of type `T`, or what it holds.
 can_be_written(T) = !(T <: Union{AbstractString,Symbol,Type,Module,Nothing}) && (T <: Ptr || !isbitstype(T))
@@ -54,84 +148,137 @@ can_hold(T) = can_be_written(T) && !(T <: Union{AbstractArray,Ref,AbstractDict,A
 
 """
 Whether the call with the signature `sig` writes into one of its operands or into what
-one holds. A function of Julia's own, or of its standard library, is taken by its name:
-there one that writes ends in `!`, also where another function is handed it. Any other is
-read, with all that it calls, before functions are inlined. What cannot be read counts as
-writing, and so does a function that is not known.
+one holds. A function of the author's is read, with all that it calls, before functions
+are inlined. One of Julia's own, or of its standard library, is not read. It writes if its
+name ends in `!`. It only reads if Julia proves that, see `is_proven`, or if it is on the
+list `ONLY_READS`. Any other counts as writing. So does what is not known: a function out
+of a list, the address of an array, and an operand whose type is or names one of the
+author's, for which Julia's code may call the author's own methods, such as `iterate`.
 
-Not found are writes by a method that the author adds to one of Julia's functions which
-only read, such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it,
-as `sum` and `sort` do; by a function that is not known and stands in one list with
-the array; by a pointer made from a whole number; of bytes through an `IOBuffer` over
-the array; and by `Core.eval`.
+Not found are writes by such a method where the compiler does not know that the operand
+is of the author's type, as for an object in a field `data::AbstractVector`, in a field
+without a type, out of `Base.invokelatest`, or on 1.10 out of a function with many types
+of results; by an opaque closure; and by `copyto!` and `Base.materialize!` with a style
+before the array.
+
+Of the usual functions that compute with whole arrays none is refused for an array of
+numbers: `kron`, `det`, `inv`, `lu`, `qr`, `eigen`, `accumulate`, `findall`, `unique`,
+`circshift` and `quantile` are on the list.
 """
-function writes_into_operands(sig)
+writes_into_operands(sig) = why_it_writes(sig) !== nothing
+"What a refusal says about a call that `writes_into_operands`, or `nothing`."
+function why_it_writes(sig)
     types = Any[sig.parameters...]
     # What an object of the author's keeps for itself is not what the call is given.
     given = Bool[!of_the_author(types[1]) && can_be_written(types[1]); map(can_be_written, types[2:end])]
-    any(given) || return false
-    try
-        first(call_writes(signature_function(sig), types, given, Any, Dict{Any,NTuple{3,Bool}}()))
+    any(given) || return nothing
+    asked = WriteAnswers(Dict{Any,NTuple{3,Bool}}(), "")
+    writes = try
+        first(call_writes(signature_function(sig), types, given, Any, asked))
     catch e
         e isa InterruptException && rethrow()
         true
     end
+    !writes ? nothing : isempty(asked.why) ? " writes into an array it is given" : asked.why
+end
+# The answers so far, and what is not known about a call, where that is why one is a yes.
+mutable struct WriteAnswers
+    known::Dict{Any,NTuple{3,Bool}}
+    why::String
+end
+function not_known(asked, what...)
+    isempty(asked.why) && (asked.why = string(what...))
+    true, true, true
 end
 
-"Whether the call `f(args...)` in a kernel's statement writes into one of its operands."
-function writes_into_operands(b::Builder, f, args, dotted::Bool)
+"What a refusal says about the call `f(args...)` in a kernel's statement if it writes into one of its operands."
+function why_it_writes(b::Builder, f, args, dotted::Bool)
     types = Any[atom_type(b, a) for a in args]
     # A dot hands on the entries, and what a `Ref` holds.
     dotted && (types = Any[T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T for T in types])
     callee = Tuple{Core.Typeof(f),types...}
     # One without a method is refused further on, with its types.
-    Base._methods_by_ftype(callee, -1, Base.get_world_counter()) != [] && writes_into_operands(callee)
+    Base._methods_by_ftype(callee, -1, Base.get_world_counter()) == [] ? nothing : why_it_writes(callee)
 end
 
 # For a call whose operands `given` come from outside: whether it writes into one of
 # them, whether its result, of type `T`, may be one of them or hold one, and whether it
 # may put one into something else.
-function call_writes(f, types, given, T, known)
+function call_writes(f, types, given, T, asked)
     any(given) || return false, false, false
     shares = can_be_written(T)
     if f === Core._apply_iterate
         # `f(xs...)`. Of what stands in `xs` the types are known for a tuple only.
         rest, held = Any[], Bool[]
+        for X in types[4:end], N in own_data_in(X)
+            X <: Union{Array,Tuple,NamedTuple} && continue
+            return not_known(asked, " takes a `", nameof(Base.unwrap_unionall(N)), "` apart, whose `iterate` may write into an array it is given")
+        end
         for (X, g) in zip(types[4:end], given[4:end])
             inside = X <: Tuple && isconcretetype(X) ? collect(Any, fieldtypes(X)) : Any[Any]
             append!(rest, inside); append!(held, [g && can_be_written(I) for I in inside])
         end
         F = types[3]
-        return call_writes(isdefined(F, :instance) ? F.instance : nothing, Any[F; rest], [given[3]; held], T, known)
+        return call_writes(isdefined(F, :instance) ? F.instance : nothing, Any[F; rest], [given[3]; held], T, asked)
     end
     callee = Tuple{types...}
     method = Base._which(callee; raise = false)
     if method !== nothing ? by_convention(method.method.module) : f isa Function && by_convention(parentmodule(f))
         # A function with keywords is called through `kwcall`, which has another name.
         f === Core.kwcall && isdefined(types[3], :instance) &&
-            return julias_writes(types[3].instance, Any[types[3:end]; types[2]], [given[3:end]; given[2]], T, known)
-        return julias_writes(f, types, given, T, known)
+            return julias_writes(types[3].instance, Any[types[3:end]; types[2]], [given[3:end]; given[2]], T, asked)
+        return julias_writes(f, types, given, T, asked)
     end
-    method === nothing || return code_writes(method.method, callee, given, known)
+    method === nothing || return code_writes(method.method, callee, given, asked)
     f === nothing && !of_the_author(types[1]) && return true, shares, true
     # Types that are not known here: every method that may be meant.
     found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
-    found === nothing || isempty(found) ? (true, shares, true) : any_of(code_writes(m.method, m.spec_types, given, known) for m in found)
+    found === nothing || isempty(found) ? (true, shares, true) : any_of(code_writes(m.method, m.spec_types, given, asked) for m in found)
 end
 any_of(answers) = reduce((a, b) -> a .| b, answers; init = (false, false, false))
 
-function julias_writes(f, types, given, T, known)
-    shares = can_be_written(T) && !is_new(f, types, T)
+name_of(f, types) = f === nothing ? types[1] : f isa Function ? nameof(f) : f
+function julias_writes(f, types, given, T, asked)
+    shares = can_be_written(T) && !is_new(f, types, T) && !(f in HOLDS_NOTHING)
     writes_by_name(f) && any(f in WRITES_FIRST ? given[written_by(f, types)] : given) && return true, shares, true
+    any(given) || return false, shares, false
+    if !(f in LOOKS_ONLY)
+        for (X, g) in zip(types, given), N in (g ? named_in(X) : ())
+            N <: CHANGED_BY_READING && return not_known(asked, " hands `", name_of(f, types), "` a `", nameof(Base.unwrap_unionall(N)), "` it is given, which that may change")
+        end
+    end
+    # The address of an array can be written to after it was made a whole number.
+    T !== Union{} && T <: Ptr && return not_known(asked, " takes the address of an array it is given, with `", name_of(f, types), "`")
+    f === nothing && types[1] isa DataType && types[1] <: Type && length(types[1].parameters) == 1 && (f = only(types[1].parameters))
+    # Julia's code would call the author's methods for such an operand.
+    if !calls_nothing_own(f, types)
+        # The one that `map(f, x)` calls is read.
+        for (k, X) in enumerate(types), N in own_data_in(X)
+            k == 2 && f in CALLS_WITH_ENTRIES && is_called(X) && continue
+            return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a `", nameof(Base.unwrap_unionall(N)),
+                "`, whose methods may write into it")
+        end
+    end
     # A dot is looked at where it is put together, in `broadcasted`.
     f in NEVER_CALLS && return false, shares, false
     # What Julia calls and does not know itself, such as one that a list of functions held.
-    f === nothing && !isconcretetype(types[1]) && !(types[1] <: Type) && return true, shares, true
+    f === nothing && !isconcretetype(types[1]) && return not_known(asked, " hands an array it is given to a function that is not known")
+    only_reads(f, types) || return not_known(asked, " hands an array it is given to `", name_of(f, types), "`, and it is not known that this only reads it")
     beside(k) = any(j -> j != k && given[j] && hands_on(f, types[j]), eachindex(types))
     keeps = false
     for k in (writes_by_name(f) ? 2 : 1):length(types)
         holds_a_writer(types[k]) && return true, shares, true
-        !(f isa Type && !(f <: Base.Generator)) && may_be_unknown(types[k]) && beside(k) && return true, shares, true
+        !(f isa Type && !(f <: Base.Generator)) && may_be_unknown(types[k]) &&
+            (beside(k) || given[k] && (any(calls_the_rest, types[2:end]) || k > 1 && length(types) > 2 && may_be_a_function(types[k]))) &&
+            return not_known(asked, " hands an array it is given to a function that is not known")
+        # One of Julia's that it is handed, called with types that are not known here.
+        writable = Any[X for j in eachindex(types) if given[j] for X in named_in(types[j]) if can_be_written(X) && !(X <: Function)]
+        for N in named_in(types[k])
+            (N === types[1] || !(beside(k) || N !== types[k] && given[k])) && continue
+            G = N isa DataType && isdefined(N, :instance) ? N.instance : N isa DataType && N <: Type && length(N.parameters) == 1 ? only(N.parameters) : nothing
+            G isa Union{Function,Type} && !of_the_author(N) && !(G isa Type ? G <: MADE_WITHOUT_WRITING : is_listed(G) || G isa HOLDS_WHAT_IT_CALLS) &&
+                takes_one(G, writable) && return not_known(asked, " hands an array it is given to `", G, "`, and it is not known that this only reads it")
+        end
         # Julia's function calls the ones it is handed, with what else it is handed. One that
         # another holds, as `Base.Fix1(put, x)` does, is called with what stands beside it.
         for F in held_in(types[k])
@@ -140,7 +287,7 @@ function julias_writes(f, types, given, T, known)
             handed || given[k] || continue
             for m in Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter())
                 n = length(Base.unwrap_unionall(m.spec_types).parameters)
-                writes, _, kept = code_writes(m.method, m.spec_types, Bool[given[k]; fill(handed, n - 1)], known)
+                writes, _, kept = code_writes(m.method, m.spec_types, Bool[given[k]; fill(handed, n - 1)], asked)
                 writes && return true, shares, true
                 keeps |= kept
             end
@@ -149,22 +296,22 @@ function julias_writes(f, types, given, T, known)
     false, shares, keeps
 end
 
-function code_writes(method::Method, sig, given, known)
+function code_writes(method::Method, sig, given, asked)
     # All of `xs...` stands in the last variable.
     n = Int(method.nargs)
     method.isva && (given = [given[1:n-1]; any(given[n:end])])
     key = (sig, given)
-    haskey(known, key) && return known[key]
+    haskey(asked.known, key) && return asked.known[key]
     # One that comes back to itself: its writes are found where they stand.
-    known[key] = (false, true, true)
+    asked.known[key] = (false, true, true)
     found = Base.code_typed_by_type(sig; optimize = false)
-    known[key] = isempty(found) || !all(c -> first(c) isa Core.CodeInfo, found) ? (true, true, true) :
-        any_of(body_writes(first(c), given, known) for c in found)
+    asked.known[key] = isempty(found) || !all(c -> first(c) isa Core.CodeInfo, found) ? (true, true, true) :
+        any_of(body_writes(first(c), given, asked) for c in found)
 end
 
 # One function's code, followed from step to step with the variables that hold something
 # given. A variable can be given first and hold a copy later, as after `x = copy(x)`.
-function body_writes(code::Core.CodeInfo, given, known)
+function body_writes(code::Core.CodeInfo, given, asked)
     code.ssavaluetypes isa Vector || return !is_constant(code), true, true
     type_of, value_of = types_and_values(code)
     begins = BitSet(k for k in eachindex(given) if given[k])
@@ -190,7 +337,7 @@ function body_writes(code::Core.CodeInfo, given, known)
             args = is_input_check(value_of(s.args[1])) ? s.args[2:end] : s.args
             types, marks = Any[type_of(a) for a in args], Bool[is_given(a) for a in args]
             f, T = value_of(args[1]), type_of(Core.SSAValue(i))
-            writes, from_outside, keeps = call_writes(f, types, marks, T, known)
+            writes, from_outside, keeps = call_writes(f, types, marks, T, asked)
             writes && return true, true, true
             keepers = Any[a for (a, is_one, X) in zip(args, marks, types) if !is_one && can_hold(X)]
             # One that writes into an operand of its own may put a given one there.
