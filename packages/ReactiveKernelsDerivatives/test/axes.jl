@@ -308,3 +308,11 @@ end
     args = ([0.4], [1.0, 2.0], [0.5, 0.1, -3.0])
     @test close_to(ours(args...)[2], difference((a...) -> density(a...), args, 1); tolerance = 1e-8)
 end
+
+# Without rows `s` counts for nothing, also where the slope behind the sum is infinite.
+@testset "a shift of a matrix without rows" begin
+    @kernel shifted_sum(q::Vector{Float64}, B::Matrix{Float64}) = begin; lp::Float64 = sqrt(sum(B + q[1] * I)); end
+    ours = prepare(gradient_kernel(shifted_sum; active = :q))
+    @test ours([0.3], zeros(0, 0)) == (0.0, [0.0])
+    @test ours([0.3], ones(2, 2))[2] ≈ [2 / (2 * sqrt(4.6))]
+end
