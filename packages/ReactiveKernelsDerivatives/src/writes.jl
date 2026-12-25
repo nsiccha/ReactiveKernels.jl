@@ -152,8 +152,14 @@ one holds. A function of the author's is read, with all that it calls, before fu
 are inlined. One of Julia's own, or of its standard library, is not read. It writes if its
 name ends in `!`. It only reads if Julia proves that, see `is_proven`, or if it is on the
 list `ONLY_READS`. Any other counts as writing. So does what is not known: a function out
-of a list, the address of an array, and an operand of a type of the author's, for which
-Julia's code may call the author's own methods, such as `iterate` or `getindex`.
+of a list, the address of an array, and an operand whose type is or names one of the
+author's, for which Julia's code may call the author's own methods, such as `iterate`.
+
+Not found are writes by such a method where the compiler does not know that the operand
+is of the author's type, as for an object in a field `data::AbstractVector`, in a field
+without a type, out of `Base.invokelatest`, or on 1.10 out of a function with many types
+of results; by an opaque closure; and by `copyto!` and `Base.materialize!` with a style
+before the array.
 
 Of the usual functions that compute with whole arrays none is refused for an array of
 numbers: `kron`, `det`, `inv`, `lu`, `qr`, `eigen`, `accumulate`, `findall`, `unique`,

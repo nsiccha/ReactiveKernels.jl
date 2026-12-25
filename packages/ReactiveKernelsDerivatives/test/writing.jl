@@ -274,6 +274,22 @@ const NOT_KNOWN = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(st
     by_an_address = (x, v) -> (n = UInt(pointer(x)); unsafe_store!(Ptr{Float64}(n), v); 0.0),
     by_an_expression = (x, v) -> (Core.eval(Main, :($x[1] = $v)); 0.0),
     by_bytes = (x, v) -> (io = IOBuffer(reinterpret(UInt8, x); write = true); write(io, v); 0.0))
+# These write, and the answer today is that they do not.
+struct Changes <: AbstractVector{Float64}
+    a::Numbers
+end
+Base.size(c::Changes) = size(c.a)
+Base.getindex(c::Changes, k::Int) = (c.a[1] = 7.0; c.a[k])
+struct Loose
+    data::AbstractVector{Float64}
+end
+mutable struct Untyped
+    data
+end
+const LET_THROUGH = (field_without_type = (x, v) -> (h = Untyped(Changes(x)); sum(h.data) * v),
+    out_of_invokelatest = (x, v) -> sum(Base.invokelatest(Changes, x)) * v,
+    opaque_closure = (x, v) -> (f = Base.Experimental.@opaque(a -> (x[1] = a; a)); f(v)), copy_with_a_style = (x, v) -> (copyto!(IndexLinear(), x, IndexLinear(), [v, v]); v),
+    dot_with_a_style = (x, v) -> (Base.materialize!(Base.Broadcast.DefaultArrayStyle{1}(), x, Base.broadcasted(+, [v, v], 1.0)); v))
 # What the refusal names for some of them.
 const NAMED_IN_A_REFUSAL = (iterate = "`sum` an array it is given beside a `Steps`", show = "`string` an array it is given beside a `Shown`",
     getindex = "`sum` an array it is given beside a `Backed`", in_one_list = "a function that is not known", taken_apart = "takes a `Steps` apart",

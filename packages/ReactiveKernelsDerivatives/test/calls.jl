@@ -343,6 +343,18 @@ end
         @test occursin(get(Writing.NAMED_IN_A_REFUSAL, name, ""), why(f))
     end
     foreach(f -> @test(f([0.5, 0.25], 1.0) isa Float64 && writes(f, Writing.Numbers, Float64)), Writing.NOT_KNOWN_TO_READ)
+    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
+    for f in Writing.LET_THROUGH
+        x = [0.5, 0.25]
+        f(x, 1.0)
+        @test x != [0.5, 0.25]
+        @test_broken writes(f, Writing.Numbers, Float64)
+    end
+    # The first of these is found where the helper makes the object itself, and not where it is handed one.
+    handed(h, v) = sum(h.data) * v
+    made(x, v) = handed(Writing.Loose(Writing.Changes(x)), v)
+    @test handed(Writing.Loose(Writing.Changes([0.5, 0.25])), 1.0) == made([0.5, 0.25], 1.0) == 7.25
+    @test_broken writes(handed, Writing.Loose, Float64)
     # What is used up by reading it, and what text is written into.
     for (f, a) in ((sum, Iterators.Stateful([0.5, 0.25])), (first, Iterators.Stateful([0.5, 0.25])), ((io, v) -> print(io, v), IOBuffer()), ((io, v) -> join(io, (v, v)), IOBuffer()))
         call = (a, v) -> f === sum || f === first ? f(a) * v : (f(a, v); v)
