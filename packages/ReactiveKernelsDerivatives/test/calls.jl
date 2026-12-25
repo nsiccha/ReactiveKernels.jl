@@ -152,6 +152,35 @@ binned(x) = (n = zeros(Int, 3); for v in x; n[clamp(floor(Int, v), 1, 3)] += 1; 
 near(x) = floor(Int, nextfloat(x) + eps(x) + hypot(x, 1.0) + evalpoly(x, (1.0, 2.0)) + rem2pi(x, RoundNearest) + sin(x))
 by_print(x) = (io = IOBuffer(); print(io, x); round(Int, parse(Float64, String(take!(io)))))
 by_string(x) = round(Int, parse(Float64, string(x)))
+splatted(x) = round(Int32, Float64(reinterpret(Int32, (x,)...)))
+from_a_tuple(x) = (t = (Int32, x); round(Int32, Float64(reinterpret(t...))))
+maybe(x) = (y = x > 0 ? x : nothing; y === nothing ? Int32(0) : round(Int32, Float64(reinterpret(Int32, y))))
+as_float(x) = Float64(reinterpret(Int32, x))
+reader_of() = v -> Float64(reinterpret(Int32, v))
+struct Reader end
+(::Reader)(v) = as_float(v)
+struct Read
+    value::Float64
+    Read(v) = new(as_float(v))
+end
+two_ways(v) = as_float(v)
+two_ways(v::Int) = v
+const HANDED_ON = (x -> round(Int, sum(v -> Float64(reinterpret(Int32, v)), x)),
+    x -> round(Int, sum([Float64(reinterpret(Int32, v)) for v in x])),
+    x -> round(Int, sum(Float64(reinterpret(Int32, v)) for v in x)),
+    x -> round(Int, sum(map(x) do v; Float64(reinterpret(Int32, v)); end)),
+    x -> round(Int, sum(Float64 ∘ (v -> reinterpret(Int32, v)), x)),
+    x -> round(Int, sum(x .|> (v -> Float64(reinterpret(Int32, v))))),
+    x -> round(Int, sum(reader_of(), x)), x -> round(Int, sum(Reader(), x)), x -> round(Int, sum(two_ways, x)),
+    x -> round(Int, map(Read, x)[1].value), x -> round(Int, sum([Float64(hash(v) >> 12) for v in x])),
+    x -> sortperm(x; by = v -> Float64(reinterpret(Int32, v)))[1])
+struct Scaled
+    by::Float64
+end
+(s::Scaled)(v) = floor(Int, v / s.by)
+const HARMLESS = (x -> count(v -> v > 0.5, x), x -> sum(v -> round(Int, v), x), x -> sum([floor(Int, v) for v in x]),
+    x -> sum(floor(Int, v) for v in x), x -> sortperm(x; by = v -> abs(v))[1], x -> mapreduce(v -> round(Int, 2v), +, x),
+    x -> length(filter(v -> v > 0, x)), x -> sum(Scaled(0.1), x))
 through_a_text(x) = parse(Int, bitstring(x)[2:20]; base = 2)
 by_c(x) = ccall(:lrint, Clong, (Cdouble,), x)
 by_the_compiler(x) = Base.llvmcall("%r = bitcast double %0 to i64\nret i64 %r", Int64, Tuple{Float64}, x)
@@ -179,6 +208,12 @@ end
     end
     @test asked(Whole.through_a_float, Float32) && asked(Whole.through_a_float_in_a_call, Float32)
     @test all(f -> asked(f, Float64), (Whole.by_exponent, Whole.by_hash, Whole.by_decompose))
+    @test all(f -> asked(f, Float32), (Whole.splatted, Whole.from_a_tuple, Whole.maybe))
+    for f in Whole.HANDED_ON
+        @test asked(f, Vector{Float32})
+    end
+    # A call of C inside Julia: only the bits' way can tell.
+    @test asked(x -> Int(round(BigFloat(x))), Float64)
     @test asked(Whole.by_map, Vector{Float64}) && asked(Whole.by_a_dot, Vector{Float64})
     @test asked(Whole.comes_back, Float64, Int) && asked(Whole.of_an_array, Vector{Float64})
     @test asked(Whole.chosen_later, Float64, Base.RefValue{Any})
@@ -194,7 +229,7 @@ end
         @test asked(f, T) == closed
     end
     for f in (Whole.how_many, Whole.place, Whole.order, Whole.sizes, Whole.after_copies,
-            Whole.picked, Whole.binned, argmax, argmin, sortperm), T in (Float64, Float32)
+            Whole.picked, Whole.binned, argmax, argmin, sortperm, Whole.HARMLESS...), T in (Float64, Float32)
         @test asked(f, Vector{T}) == closed
     end
 end
@@ -212,8 +247,11 @@ end
         @test_throws "the bits of a number" gradient_kernel(kernel; active = :q)
     end
     @test_throws "`rounded_in_c` may hand out the bits" gradient_kernel(In64.calls_c; active = :q)
-    for kernel in (In64.read_from_a_text, In64.read_from_one_of_two)
-        @test_throws "of a text that is computed" gradient_kernel(kernel; active = :q)
+    for kernel in (In64.read_from_a_text, In64.read_from_one_of_two, In64.read_in_a_statement, In64.read_by_its_digits)
+        @test_throws "reads a text or an error" gradient_kernel(kernel; active = :q)
+    end
+    for kernel in (In64.read_in_the_cells, In64.read_from_a_buffer, In64.read_from_an_error)
+        @test_throws GradientError gradient_kernel(kernel; active = :q)
     end
     @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
     @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)

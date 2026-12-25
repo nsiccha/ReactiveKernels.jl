@@ -16,6 +16,15 @@ function has_reverse(b::Builder, f, args, types, dotted::Bool)
         all(k -> !is_active(b, args[k]) || partials[k] !== nothing, eachindex(args))
 end
 
+# A number that is written into a text or an error can be shown and compared there. No
+# gradient flows through either, so it must not come back out as a number.
+const ONLY_TELLS = Union{Bool,AbstractString,Exception}
+is_message(T) = T <: Union{AbstractString,AbstractChar,Symbol,Exception} || T <: AbstractArray && is_message(eltype(T)) ||
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) && any(is_message, fieldtypes(T))
+"Whether `a` is a text or an error, or holds one, that something moving went into."
+tells_of_moving(b::Builder, a) = a isa Parts ? any(x -> tells_of_moving(b, x), a.atoms) :
+    whole(a) isa Symbol && haskey(b.types, whole(a)) && is_message(atom_type(b, a)) && reads_active(b, whole(a))
+
 """
     opened!(builder, f, ref, args, dotted) -> the result's atom, or nothing
 
@@ -31,18 +40,16 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         return value === nothing ? nothing : one_per_cell!(b, value, args)
     end
     dotted = dotted && any(is_array, types)
-    # A text with a moving number in it is fine for a message, but `parse` reads it back.
-    any(((a, T),) -> T <: AbstractString && reads_active(b, a), zip(args, types)) &&
-        !(Base.promote_op(f, types...) <: Union{AbstractString,Exception,Bool,Nothing}) &&
-        refuse(show_call(ref, dotted), " makes something else of a text that is computed")
+    entries = dotted ? Type[is_array(T) ? eltype(T) : T for T in types] : types
+    any(a -> tells_of_moving(b, a), args) && !(Base.promote_op(f, entries...) <: ONLY_TELLS) &&
+        refuse(show_call(ref, dotted), " reads a text or an error made from a value that the gradient flows through")
     any(a -> is_active(b, a), args) || return nothing
     has_reverse(b, f, args, types, dotted) && return nothing
     f in READS_BITS && refuse(show_call(ref, dotted), " reads the bits of a number")
-    entries = dotted ? Type[is_array(T) ? eltype(T) : T for T in types] : types
     # A comparison, a length or a whole number does not move with the operands.
     result = Base.promote_op(f, entries...)
     if is_discrete(result)
-        result <: Union{Bool,AbstractString,Exception} || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
+        result <: ONLY_TELLS || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
             refuse(show_call(ref, dotted), " may hand out the bits of a number")
         return nothing
     end

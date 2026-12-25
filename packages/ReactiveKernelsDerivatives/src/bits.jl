@@ -13,8 +13,12 @@ known_names(mod, names) = Set{Any}(getglobal(mod, n) for n in names if isdefined
 # These read only the shape of Julia's own arrays, by their definition and on every version.
 const SHAPES = Set{Any}(Any[length, size, axes, eachindex, firstindex, lastindex, ndims])
 # These hand on the bits of a number, or a way to them, where a function writes them.
-const WAYS_TO_BITS = union(READS_BITS, Any[unsafe_load, unsafe_wrap, unsafe_copyto!, pointer, pointer_from_objref,
-    Base.unsafe_convert, Base.llvmcall])
+const WAYS_TO_BITS = union(READS_BITS, Any[Base.decompose, hash, objectid, bitstring, unsafe_load, unsafe_wrap,
+    unsafe_copyto!, pointer, pointer_from_objref, Base.unsafe_convert, Base.llvmcall])
+# What is of such a type is no floating-point number and holds none. A function can hold
+# one, but its own code is read where it is handed on.
+const WHOLE = Union{Nothing,Symbol,AbstractString,AbstractChar,Type,Function,Integer,AbstractArray{<:Integer},
+    Tuple{Vararg{Union{Type,Function,Integer,Symbol}}}}
 # These give what is there already.
 const ONLY_PICKS = union(SHAPES, Any[getindex, getfield, tuple])
 # These write into something that can be read later.
@@ -73,19 +77,24 @@ function takes_bits(sig)
     end
 end
 """
-Whether a function outside of Julia itself, the called one or one that it calls,
-applies a reader of bits to a floating-point value or is given bits by a function of
-Julia's. What it does with them then does not matter. The code is read before
-functions are inlined, where a step still shows whose source it is from.
+Whether a function outside of Julia itself, the called one or one that it calls or
+hands on, applies a reader of bits to a floating-point value or is given bits by a
+function of Julia's. What it does with them then does not matter. The code is read
+before functions are inlined, where a step still shows whose source it is from.
+
+`here` is `false` for a function that is handed on, such as the body of a
+comprehension. Julia calls it later, and the types of its arguments are not known here.
 """
-function author_reads_bits(sig, seen = Set{Any}())
-    sig in seen && return false
-    push!(seen, sig)
+function author_reads_bits(sig, seen = Set{Any}(), here::Bool = true)
+    (sig, here) in seen && return false
+    push!(seen, (sig, here))
     called = Base._which(sig; raise = false)
     (called === nothing || of_julia(called.method.module)) && return false
     found = Base.code_typed_by_type(sig; optimize = false)
-    length(found) == 1 && first(only(found)) isa Core.CodeInfo || return true
-    code = first(only(found))
+    # Several methods where the types are not known.
+    isempty(found) || any(c -> !(first(c) isa Core.CodeInfo), found) || any(c -> asks_for_bits(first(c), seen, here), found)
+end
+function asks_for_bits(code::Core.CodeInfo, seen, here)
     wide(T) = Core.Compiler.widenconst(T)
     type_of(x) = x isa Core.SSAValue ? wide(code.ssavaluetypes[x.id]) : x isa Core.SlotNumber ? wide(code.slottypes[x.id]) :
         x isa Core.Argument ? wide(code.slottypes[x.n]) : x isa QuoteNode ? Core.Typeof(x.value) :
@@ -104,24 +113,34 @@ function author_reads_bits(sig, seen = Set{Any}())
         Meta.isexpr(s, :call) || continue
         values = Any[value_of(a) for a in s.args]
         types = Any[type_of(a) for a in s.args[2:end]]
-        moves = any(T -> T <: Union{AbstractFloat,AbstractArray{<:AbstractFloat},Ref{<:AbstractFloat},Ptr}, types)
+        moves = !all(T -> T <: WHOLE, types)
         # As the called function, or handed to `map` or to a dot.
         moves && any(v -> v !== nothing && v in WAYS_TO_BITS, values) && return true
+        for T in types
+            of_the_author(T) || continue
+            called = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
+            any(m -> author_reads_bits(m.spec_types, seen, false), called) && return true
+        end
         callee = Tuple{type_of(s.args[1]),types...}
         method = Base._which(callee; raise = false)
         # Where the method is not known here, it is not known on the bits' way either.
         method === nothing && continue
         if of_julia(method.method.module)
             # A text is left to the bits' way, which leaves out what stands before an error.
-            moves && !(wide(code.ssavaluetypes[i]) <: Union{Bool,AbstractFloat,Nothing,AbstractString,Array{<:AbstractFloat}}) &&
+            here && moves && !(wide(code.ssavaluetypes[i]) <: Union{Bool,AbstractFloat,Nothing,AbstractString,Array{<:AbstractFloat}}) &&
                 !(values[1] in ONLY_PICKS) && takes_bits(callee) && return true
         else
-            author_reads_bits(callee, seen) && return true
+            author_reads_bits(callee, seen, here) && return true
         end
     end
     false
 end
 of_julia(m::Module) = Base.moduleroot(m) in (Base, Core)
+"Whether a value of type `T` can be a function, or a type, that is not Julia's own."
+function of_the_author(T)
+    T isa DataType && T <: Type && (T = only(T.parameters))
+    T isa DataType && !of_julia(parentmodule(T))
+end
 "The function that a call with the signature `sig` calls, or `nothing` if it holds data."
 called_function(sig) = sig isa DataType && !isempty(sig.parameters) && isdefined(sig.parameters[1], :instance) ?
     sig.parameters[1].instance : nothing
