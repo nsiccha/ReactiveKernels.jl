@@ -2702,6 +2702,42 @@ end
     end
 end
 
+# `copy(xs)` reads no step's value, so it runs once, before the first step; with
+# an `Int` seed the first step itself also runs before the loop
+# (`_nonalloc_composed_reader!`).
+module NaadScanBeforeLoop
+using ReactiveKernels
+const SPEC = @kernel naad_scan_before_loop(x::Vector{Float64}, v::Vector{Float64}, seed) = begin
+    outs::Vector{Float64} = scan(v, Ref(x); init = seed) do carry, vi, xs
+        shared = copy(xs)
+        scaled = vi .* xs
+        own = copy(scaled)
+        next = carry + shared[1] * vi + sum(shared) + sum(own)
+        (next, next)
+    end
+    total::Float64 = sum(outs)
+end
+end
+
+@testset "reverse through a scan's calls that run before its loop" begin
+    v = [1.0, 10.0, 100.0]
+    n = length(v)
+    for seed in (0.0, 0), x in ([2.0, -1.0, 0.5], collect(1.0:50.0))
+        kernel = prepare_nonallocating(NaadScanBeforeLoop.SPEC, x, v, seed; want = :total)
+        reverse = prepare_ad(kernel, NA_AD_BACKEND, x, v, seed; active = :x)
+        # Step `j` adds `x[1] * v[j] + sum(x) + v[j] * sum(x)` to outputs `j` to `n`.
+        weight = [n - j + 1 for j in 1:n]
+        for shift in (0.0, 1.0)     # the second pass reads the buffers of the first
+            at = x .+ shift
+            expected = fill(sum(weight .* (1 .+ v)), length(x))
+            expected[1] += sum(weight .* v)
+            value, gradient = ad_value_and_gradient(reverse, at, v, seed)
+            @test value ≈ sum(weight .* (at[1] .* v .+ sum(at) .* (1 .+ v)))
+            @test gradient ≈ expected
+        end
+    end
+end
+
 # A scan whose step builds its next state with a plate that reads the previous
 # one, as in `ScanPlateStepsFixture` (test_nonallocating.jl); `HISTORY` runs
 # its first step before the loop. `LAGGED` and `GROWING` also sum over earlier
