@@ -408,6 +408,10 @@ with_entries!(b::Builder, T::Type, y) = eltype(atom_type(b, y)) === T ? y :
 # The matrix that the factorization `C` reads, and the triangle it reads.
 function factorized(b::Builder, C)
     s = get(b.definitions, C, nothing)
+    # A factorization that waits for a check.
+    s isa Statement && s.f === after && return factorized(b, first(s.args))
+    any(step -> step isa Choice && C in step.names, b.steps) &&
+        refuse("a solve with a Cholesky factorization that a branch chooses, or a triangle of it; let the branch choose the matrix")
     s isa Statement && s.f === cholesky && length(s.args) == 1 ||
         refuse("a Cholesky factorization that is not the result of `cholesky(A)`")
     A = only(s.args)
@@ -462,6 +466,9 @@ function start_of_total(b::Builder, x::Symbol, whole, entries = nothing)
         Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, whole))
 end
 total_type(T::Type) = is_structured(T) ? Matrix{eltype(T)} : T
+# The cotangent `c` of `x` as each arm of a branch hands it out: of one type.
+handed_out!(b::Builder, x::Symbol, c) = !is_structured(b.types[x]) ? of_type!(b, x, c) :
+    c !== nothing && atom_type(b, c) == total_type(b.types[x]) ? c : write!(b, all_entries, x, c === nothing ? 0 : c)
 
 # `s * u * v'` as the cotangent of `x`, handed on to the plain matrix below it.
 function give_outer!(w::Sweep, x, s, u, v)

@@ -1,0 +1,34 @@
+# What `scoreboard.jl` loads. `benchmark/enzyme_variants.jl --project=` takes this
+# directory. The census also needs ReactiveKernelsPPLExamples.
+[deps]
+DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
+MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+ReactiveKernelsDerivatives = "fa88d159-6ba8-4c00-a26d-76e1401565a9"
+ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+
+[compat]
+DifferentiationInterface = "0.7"
+Enzyme = "0.13"
+LogExpFunctions = "0.3.6, 1.0.2"
+MutatingFunctions = "0.1.10"
+ReactiveKernels = "0.2.318"
+ReactiveKernelsDistributionKernels = "0.1"
+SpecialFunctions = "2"
+julia = "1.10"
+
+[sources.ReactiveKernels]
+path = "../../.."
+
+[sources.ReactiveKernelsDerivatives]
+path = ".."
+
+[sources.ReactiveKernelsDistributionKernels]
+path = "../../ReactiveKernelsDistributionKernels"

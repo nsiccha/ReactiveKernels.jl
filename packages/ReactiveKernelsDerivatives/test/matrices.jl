@@ -259,3 +259,77 @@ end
     end
 end
 end
+
+# A factorization that a branch assigns, or that waits for a check, keeps its gradient.
+module FactorsInBranches
+using ReactiveKernels, LinearAlgebra
+const M, V = Matrix{Float64}, Vector{Float64}
+@kernel assigned_in_arms(A::M, y::V, k::Int) = begin
+    lp::Float64 = begin
+        scale = 1.0
+        if k > 0
+            C = cholesky(Symmetric(A))
+            scale = 2.0
+        else
+            C = cholesky(Symmetric(A + 0.5 * I))
+        end
+        -scale * sum(abs2, y) / 2 - logdet(C) / 2
+    end
+end
+@kernel solve_with_chosen(A::M, y::V, k::Int) = begin
+    C = k > 0 ? cholesky(Symmetric(A)) : cholesky(Symmetric(A + 0.5 * I))
+    lp::Float64 = -dot(y, C \ y) / 2
+end
+@kernel assigned_when(A::M, y::V, k::Int) = begin
+    lp::Float64 = begin
+        L = cholesky(Symmetric(A)).L
+        if k > 0
+            L = cholesky(Symmetric(A + 0.5 * I)).L
+        end
+        -sum(abs2, L \ y) / 2 - logdet(L)
+    end
+end
+# What the arms read is made outside, and one arm reads less than the other.
+@kernel factor_from_outside(A::M, y::V, k::Int) = begin
+    C = cholesky(Symmetric(A))
+    L = cholesky(Symmetric(A + I)).L
+    D = Diagonal(y)
+    lp::Float64 = logdet(L) + (k > 0 ? -dot(y, C \ y) / 2 - logdet(C) : k == 0 ? sum(abs2, L \ y) + sum(sin, D * y) : y[1])
+end
+@kernel after_a_check(A::M, y::V, k::Int) = begin
+    lp::Float64 = begin
+        size(A, 1) == length(y) || throw(DimensionMismatch("`A` and `y`"))
+        C = cholesky(Symmetric(A))
+        k >= 0 || throw(DomainError(k, "k must not be negative"))
+        -dot(y, C \ y) / 2 - logdet(C) / 2
+    end
+end
+@kernel checked_factor(A::M, y::V, k::Int) = begin
+    C = begin
+        k >= 0 || throw(DomainError(k, "k must not be negative"))
+        cholesky(Symmetric(A))
+    end
+    lp::Float64 = -dot(y, C \ y) / 2 - logdet(C.L)
+end
+@kernel number_from_an_arm(A::M, y::V, k::Int) = begin
+    lp::Float64 = sum(abs2, y) + (k > 0 ? logdet(cholesky(Symmetric(A))) : tr(A) * y[1])
+end
+end
+
+@testset "factorizations and branches: $name, k = $k" for (name, ks) in (
+        :assigned_in_arms => (1, 0), :assigned_when => (1, 0), :factor_from_outside => (1, 0, -1), :after_a_check => (1,), :checked_factor => (1,), :number_from_an_arm => (1, 0)), k in ks
+    kernel = getglobal(FactorsInBranches, name)
+    A, _, y = points_of(4)
+    density = prepare(extract(kernel; want = :lp))
+    lp, A_bar, y_bar = prepare(gradient_kernel(kernel; active = (:A, :y)))(A, y, k)
+    @test lp ≈ density(A, y, k)
+    @test close_to(A_bar, difference(density, (A, y, k), 1); tolerance = 1e-8)
+    @test close_to(y_bar, difference(density, (A, y, k), 2); tolerance = 1e-8)
+end
+@testset "a factorization after a check that fails" begin
+    slope = prepare(gradient_kernel(FactorsInBranches.after_a_check; active = (:A, :y)))
+    A, _, y = points_of(4)
+    @test_throws DomainError slope(A, y, -1)
+    @test_throws DimensionMismatch slope(A, y[1:3], 1)
+    @test_throws "that a branch chooses" gradient_kernel(FactorsInBranches.solve_with_chosen; active = (:A, :y))
+end

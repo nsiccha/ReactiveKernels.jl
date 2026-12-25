@@ -333,41 +333,9 @@ function array_rule!(w::Sweep, ::typeof(Base.vect), s::Statement, c)
     end
 end
 
-# --- branches ---------------------------------------------------------------------------------
-
-# The branch taken on the way forward is taken on the way back: it runs again and
-# then backwards, and gives the cotangents of what it read from outside.
-function hand_back!(w::Sweep, s::Choice)
-    b = w.b
-    c = total!(w, only(s.names))
-    arms = map((s.yes, s.no)) do block
-        inside = nested(b)
-        append!(inside.steps, block.steps)
-        arm = Sweep(inside)
-        result = only(block.results)
-        give!(arm, result, c)
-        backwards!(arm, block.steps)
-        made = Set{Symbol}(n for step in block.steps for n in results_of(step))
-        arm, made
-    end
-    reached = sort!(unique(Symbol[x for (arm, made) in arms for d in (arm.whole, arm.entries)
-                                  for x in keys(d) if !(x in made)]))
-    isempty(reached) && return
-    blocks = map(arms, (s.yes, s.no)) do (arm, _), block
-        Block(arm.b.steps, Any[sized!(arm.b, of_type!(arm.b, x, total!(arm, x)), block.sizes) for x in reached])
-    end
-    names = Symbol[fresh!(b, string(x, "_bar")) for x in reached]
-    for (x, n) in zip(reached, names)
-        b.types[n] = b.types[x]
-        is_array(b.types[x]) && (b.parent[n] = size_name(b, x))
-    end
-    push!(b.steps, Choice(names, s.condition, blocks...))
-    foreach((x, n) -> give!(w, x, n), reached, names)
-end
-
 "The cotangent `c` of `x` with the type and the size of `x`."
 function of_type!(b::Builder, x::Symbol, c)
     is_structured(b.types[x]) && refuse("a gradient that has to be a ", b.types[x],
-        ", as that of an input or of what a branch reads from outside")
+        ", as that of an input")
     c === nothing ? over_entries!(b, zero, x) : atom_type(b, c) == b.types[x] ? c : over_entries!(b, of_kind, x, c)
 end
