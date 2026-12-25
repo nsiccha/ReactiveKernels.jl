@@ -315,8 +315,10 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     zeros_ = !dotted && (f === similar || f === zero) && !isempty(args) ? zeros_like!(b, f, args[1], args[2:end]) : nothing
     zeros_ === nothing || return zeros_
     # The type is known here.
-    f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
+    if f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1])
+        note_types!(b, f, args, dotted)
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
+    end
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
             last_ones = apply!(b, f, ref, args[end-1:end], dotted)

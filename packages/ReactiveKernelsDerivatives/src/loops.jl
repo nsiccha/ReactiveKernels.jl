@@ -366,9 +366,10 @@ Whether a pass of the loop computes the same as in Julia, although each of its c
 pass makes `given` of them. Those of another type than their `types` are followed through the
 steps of the pass, as if they had it. `nothing`, or the first of them that a pass may differ for.
 
-An `Int` may become an `Int` again, which holds the same number up to 2^53, or 2^24 in 32 bits,
-and any other step has to make the same type of it: `s / 3` is a `Float64` for an `Int`, and a
-`Float32` for a `Float32`. Of the others only a 0 with fewer bits is taken, where each step
+A step may make an `Int` of an `Int` again, which holds the same number up to 2^53, or 2^24 in
+32 bits. Any other step has to make the same type of it: `s / 3` is a `Float64` for an `Int`,
+and a `Float32` for a `Float32`. And it has to be one of `SAME_FOR_WHOLE`: a function may go by
+the type, as `c === 3` does. Of the others only a 0 with fewer bits is taken, where each step
 that reads it computes in the wide type in any case: `c * 1f30 * 1.0` is infinite for a
 `Float32`, and a number for a `Float64`.
 """
@@ -377,12 +378,13 @@ function changes_type(b::Builder, inside, types, seeds, given)
     differs(j, a) = (T = atom_type(b, a); T !== types[j] && T !== Nothing)
     for (j, a) in enumerate(inside)
         S, T = atom_type(b, seeds[j]), atom_type(b, given[j])
-        differs(j, seeds[j]) && (S === Int || S in (Float16, Float32) && is_zero(b, seeds[j]) ? (narrow[a] = S) : return j)
-        differs(j, given[j]) && (T === Int && get(narrow, a, Int) === Int ? (narrow[a] = T) : return j)
+        whole = types[j] <: AbstractFloat
+        differs(j, seeds[j]) && (S === Int && whole || S in (Float16, Float32) && is_zero(b, seeds[j]) ? (narrow[a] = S) : return j)
+        differs(j, given[j]) && (T === Int && whole && get(narrow, a, Int) === Int ? (narrow[a] = T) : return j)
     end
     isempty(narrow) && return nothing
     first_one = findfirst(a -> haskey(narrow, a), inside)
-    stays_same!(b, narrow, b.steps, inside, given) ? nothing : first_one
+    stays_same!(b, narrow, b.steps, inside, given) && !goes_by_type(b, narrow) ? nothing : first_one
 end
 """
 Follow the values that may have the type in `narrow` in place of their own through the `steps`,
@@ -406,15 +408,22 @@ function step_stays_same!(b::Builder, narrow, s::Statement)
     # `s^-1` is `inv(s)`: the exponent stands in the source.
     f, args = s.f === (^) && s.args[2] isa Int && s.args[2] < 0 ? (inv, s.args[1:1]) : (s.f, s.args)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
-    made(type) = Base.promote_op(f, (entry(type(a)) for a in args)...)
-    small, wide = made(a -> get(narrow, a, atom_type(b, a))), made(a -> atom_type(b, a))
-    small === wide && return all(a -> !haskey(narrow, a) || eltype(narrow[a]) === Int || mixes_with(b, s, a, narrow[a]), s.args)
-    eltype(small) === Int || return false
-    narrow[s.name] = s.dotted && is_array(b.types[s.name]) ? Array{small,ndims(b.types[s.name])} : small
+    small, wide = Type[entry(get(narrow, a, atom_type(b, a))) for a in args], Type[entry(atom_type(b, a)) for a in args]
+    whole = !any(a -> haskey(narrow, a) && eltype(narrow[a]) !== Int, args)
+    (whole ? same_for_whole(f, narrow, args) : all(a -> !haskey(narrow, a) || mixes_with(b, s, a, narrow[a]), args)) || return false
+    # A sum or product of several numbers is computed from left to right.
+    result = nothing
+    for n in (f in (+, *) && length(args) > 2 ? (2:length(args)) : (length(args):length(args)))
+        now, then = Base.promote_op(f, small[1:n]...), Base.promote_op(f, wide[1:n]...)
+        result = now === then ? nothing : whole && may_be_whole(now, then) ? now : return false
+    end
+    result === nothing || (narrow[s.name] = result <: AbstractArray ? result : s.dotted && is_array(b.types[s.name]) ? Array{Int,ndims(b.types[s.name])} : Int)
     true
 end
+# `ifelse(c, s, 0.5)` gives the one or the other.
+may_be_whole(now, then) = now !== Union{} && (now <: AbstractArray ? eltype(now) === Int : Int <: now <: Union{Int,then})
 # An array has one type of entries, whatever is written into it.
-step_stays_same!(b::Builder, narrow, s::Store) = !any(a -> haskey(narrow, a), s.index)
+step_stays_same!(b::Builder, narrow, s::Store) = !haskey(narrow, s.array) && !any(a -> haskey(narrow, a), s.index)
 function step_stays_same!(b::Builder, narrow, s::Choice)
     all(arm -> stays_same!(b, narrow, arm.steps, s.names, arm.results), (s.yes, s.no))
 end
@@ -426,6 +435,42 @@ function step_stays_same!(b::Builder, narrow, s::Loop)
     all(((a, x),) -> hands_on!(narrow, a, x), zip(s.finals, s.carried))
 end
 step_stays_same!(b::Builder, narrow, s) = !any(a -> haskey(narrow, a), names_read((s,)))
+"""
+What gives the same for `3` and `3.0`, up to the type of the result. Each number is taken for what
+it is and not for its type, and those that are computed with take one type first.
+"""
+const SAME_FOR_WHOLE = Any[+, -, *, /, ^, muladd, abs, abs2, inv, sqrt, exp, expm1, log, log1p, log2, log10, sin, cos, tan, sinpi, cospi, asin,
+    acos, atan, sinh, cosh, tanh, sech, asinh, acosh, atanh, zero, one, min, max, clamp, sign, signbit, floor, ceil, round, trunc, ==, !=, <, <=,
+    >, >=, isless, isequal, iszero, isone, isnan, isinf, isfinite, isinteger, !, ifelse, identity, float, convert, sum, prod, dot, maximum, minimum,
+    logsumexp, logaddexp, fill, copy, Base.vect, vcat, hcat, getindex, view, length, size, eachindex, vec, adjoint, transpose, only]
+same_for_whole(f, narrow, args) = any(g -> g === f, SAME_FOR_WHOLE) || f isa Type && f <: Real ||
+    any(g -> g === f, (after, with_one_size, with_rows_of, with_columns_of)) ||
+    f === of_kind && !haskey(narrow, first(args))
+"""
+Note that the call `f(args...)` was written for the types of `args` and has left no step that
+says so: `typeof(x)`, and a function that is taken apart, of which these types pick the method.
+"""
+function note_types!(b::Builder, f, args, dotted::Bool)
+    any(a -> a isa Symbol, args) || return
+    mark = fresh!(b, :types)
+    b.types[mark] = Nothing
+    b.definitions[mark] = Statement(mark, ByType(f, dotted), GlobalRef(@__MODULE__, :ByType), Any[args...], false)
+end
+struct ByType
+    f::Any
+    dotted::Bool
+end
+"Whether a call that was written for the types of its operands is another one for those in `narrow`."
+goes_by_type(b::Builder, narrow) = any(values(b.definitions)) do d
+    d isa Statement && d.f isa ByType && any(a -> haskey(narrow, a), d.args) || return false
+    f = d.f.f
+    f in (typeof, eltype) && return true
+    entry(T) = d.f.dotted && T <: AbstractArray ? eltype(T) : T
+    of(type) = Base._which(Tuple{Core.Typeof(f),(entry(type(a)) for a in d.args)...}; raise = false)
+    now, then = of(a -> get(narrow, a, atom_type(b, a))), of(a -> atom_type(b, a))
+    # A method with a `where` can read the type.
+    now === nothing || then === nothing || now.method !== then.method || now.method.sig isa UnionAll
+end
 is_zero(b::Builder, x) = x isa Number ? iszero(x) :
     x isa Symbol && (d = get(b.definitions, x, nothing); d isa Statement && d.f === zero)
 "Whether the first number that the step `s` takes together with `a` makes the type of `a` of it, although `a` is a `T`. Julia goes from left to right."

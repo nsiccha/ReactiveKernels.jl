@@ -9,6 +9,12 @@ module LoopHeads
 using ReactiveKernels
 const V = Vector{Float64}
 const ROWS = NamedTuple[]
+# Functions that go by the type of a number, and one that does not.
+half(c::Int) = c ÷ 2
+half(c::Float64) = c / 2
+bend(v, c::Int) = v^2 + c
+bend(v, c::Float64) = v^2 - c
+add(a, b) = a + b
 "A row of the table: the statement `source` over `q`, `y` and `n = length(y)`, and what a refusal of it says."
 function row!(name, source, refusal = nothing)
     kernel, plain = Symbol(name, :_kernel), Symbol(name, :_plain)
@@ -104,6 +110,15 @@ row!(:from_a_whole_one_to_32_bits, passes(:(c = 1), :(v = q), :(s += c * v; c = 
 row!(:divided_as_64_bits, passes(:(c = 1), :(v = q), :(s += c / 3 * 1.0f30 * 1.0f30 / 1.0e60 * v; c = 1.0f0)), ANOTHER_TYPE(Int, Float32))
 row!(:doubled_and_scaled, passes(:(c = 1), :(v = q), :(s += 2c * 1.0f30 * 1.0f30 / 1.0e60 * v; c = 1.0)), ANOTHER_TYPE(Int, Float64))
 row!(:doubled_and_divided, passes(:(c = 1), :(v = q), :(s += 2c / 3 * v; c = 1.0f0)), ANOTHER_TYPE(Int, Float32))
+row!(:three_factors, passes(:(c = 1), :(v = q), :(s += c * 1.0f30 * 1.0f30 * 1.0e-60 * v; c = 1.0)), ANOTHER_TYPE(Int, Float64))
+row!(:three_factors_of_64_bits, passes(:(c = 1), :(v = q), :(s += 2 * c * v; c = v + c + 1)))
+row!(:without_a_sign, passes(:(c = 1), :(v = q), :(s += (c - 2) * v; c = 0x0000000000000001)), ANOTHER_TYPE(Int, UInt64))
+row!(:another_method, passes(:(c = 3), :(v = q), :(s += half(c) * v; c = 3.0)), ANOTHER_TYPE(Int, Float64))
+row!(:another_method_for_what_moves, passes(:(c = 3), :(v = q), :(s += bend(v, c); c = 3.0)), ANOTHER_TYPE(Int, Float64))
+row!(:the_same_method, passes(:(c = 0), :(v = q), :(c = add(c, v); s += add(v, c)^2)))
+row!(:the_same_number, passes(:(c = 3), :(v = q), :(s += ifelse(c === 3, v, 2v); c = 3.0)), ANOTHER_TYPE(Int, Float64))
+row!(:the_type_itself, passes(:(c = 3), :(v = q), :(s += (typeof(c) === Int ? 1.0 : 2.0) * v; c = 3.0)), ANOTHER_TYPE(Int, Float64))
+row!(:compared, passes(:(c = 0), :(v = q), :(s += c == 0 ? v : max(c, 2v)^2; c = c + v)))
 row!(:two_whole_numbers, passes(:(c = 1; d = 2), :(v = q), :(s += c / d * v; c = 1.0f0; d = 2.0f0)), ANOTHER_TYPE(Int, Float32))
 row!(:whole_in_both_arms, passes(:(c = 0), :(v = q), :(if v > 0.5; c += v; else; c -= 2v; end; s += c^2)))
 row!(:whole_in_an_inner_loop, passes(:(c = 0), :(v = q), :(for w in y; c += v * w; end; s += c)))
