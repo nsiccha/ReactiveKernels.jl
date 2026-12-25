@@ -144,6 +144,41 @@ end
         1 / sum(x)
     end
 end
+# The same with a dotted call that is written as a loop, with the cells of a plate, which
+# the kernel adds up from `0.0` on, and with a function that is handed the cells.
+shape(x, w) = w > 0 ? log(w) * x : w * x
+one_over(cells) = 1 / sum(cells)
+@kernel one_over_a_dotted_sum(q::V, y::V) = begin
+    lp::Float64 = 1 / sum(shape.(q[1], y))
+end
+@kernel one_over_the_entries(q::V, y::V) = begin
+    lp::Float64 = 1 / sum(q[1] .* y)
+end
+@kernel one_over_plain_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        q[1] * yi
+    end
+    lp::Float64 = 1 / sum(cells)
+end
+@kernel one_over_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : yi * q[1]
+    end
+    lp::Float64 = 1 / sum(cells)
+end
+@kernel one_over_cells_read_again(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : yi * q[1]
+    end
+    again = isempty(y) ? 0.0 : cells[1]
+    lp::Float64 = 1 / sum(cells) + again
+end
+@kernel one_over_cells_in_a_function(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : yi * q[1]
+    end
+    lp::Float64 = one_over(cells)
+end
 # A loop over an array that is a constant of the module.
 const WEIGHTS = [0.5, -1.5, 2.0]
 @kernel over_a_constant(q::V, y::V) = begin
@@ -217,6 +252,19 @@ end # module
     reciprocal = prepare(gradient(L.one_over_the_sum))
     @test first(reciprocal([1.0, 0.0], [-0.0, -0.0])) == 1 / sum([-0.0, -0.0]) == -Inf
     @test first(reciprocal([1.0, 0.0], Float64[])) == 1 / sum(Float64[]) == Inf
+    # Whose sum it is decides the sign: the kernel's own, or Julia's. The long array is added
+    # up several entries at a time.
+    for (spec, sign) in ((L.one_over_a_dotted_sum, -1), (L.one_over_the_entries, -1), (L.one_over_plain_cells, 1),
+                         (L.one_over_cells, 1), (L.one_over_cells_read_again, 1), (L.one_over_cells_in_a_function, -1))
+        kernel, slope = prepare(spec), prepare(gradient(spec))
+        for n in (0, 1, 2, 100)
+            y = fill(-0.0, n)
+            @test first(slope([1.0, 0.0], y)) === kernel([1.0, 0.0], y) === (n == 0 ? Inf : sign * Inf)
+        end
+    end
+    for (spec, k) in ((L.of_counts, Int[]), (L.of_counts, [3]), (L.of_shares, Int[]), (L.of_shares, [3]))
+        @test first(prepare(gradient(spec))([1.7, 2.5], k)) === prepare(spec)([1.7, 2.5], k)
+    end
     check(L.over_a_product, q, [sin(0.3i * j) for i in 1:7, j in 1:2], y; name = "a loop over a product")
     @test_throws "whose number of passes depends" gradient(L.as_often_as_a_value)
     @test prepare(gradient(L.only_the_sum))(q, Float64[]) == (0.0, [0.0, 0.0])

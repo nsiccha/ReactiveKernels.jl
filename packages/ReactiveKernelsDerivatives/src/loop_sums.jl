@@ -20,6 +20,10 @@ function sum_in_the_loop!(b::Builder, x::Symbol)
     made_by!(b, region)
     total
 end
+function from_zero!(b::Builder, total)
+    T = atom_type(b, total)
+    total isa Symbol && T <: AbstractFloat ? write!(b, +, total, zero(T)) : total
+end
 # A name for the number `n` that is the same for `length(y)`, `length(eachindex(y))` and
 # `length(1:length(y))`: the vector it counts, or `n` itself.
 count_of(b::Builder, n) = n
@@ -67,8 +71,6 @@ function total_of!(b::Builder, steps, x::Symbol, active::Bool)
     push!(l.carried, sofar)
     push!(l.finals, final)
     made_by!(b, l)
-    # The kernel itself adds up the cells of a plate from `0.0` on.
-    any_order(b, l) && (push!(l.seeds, zero(T)); return final)
     # `sum` gives `-0.0` where every entry is that, and `0.0` where there is none.
     push!(l.seeds, -zero(T))
     rest = nested(b, steps)

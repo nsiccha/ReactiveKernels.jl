@@ -98,6 +98,10 @@ their order, and the positions of the inputs that every cell reads whole.
 plate_parts(r::Recipe) =
     (; cell = RK.plate_body(r), shared = RK._plate_atomic_positions(r.op), checks = r.op.axis_checks)
 
+"Whether the statement `r` of the plan `p` is a sum over a plate that the kernel adds up in the plate's own loop."
+adds_up_cells(p, r::Recipe) = length(r.inputs) == 1 && length(r.outputs) == 1 &&
+    any(q -> recipe_kind(q) === :plate && length(q.outputs) == 1 && RK._authored_plate_sum_recipe(p, q) === r, p.recipes)
+
 """
 The recipe `r` of `spec` as a kernel of its own, from the recipe's inputs to its
 only result; `nothing` where one of them has no name in `spec`.

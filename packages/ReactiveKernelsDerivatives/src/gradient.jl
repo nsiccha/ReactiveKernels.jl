@@ -53,7 +53,7 @@ known derivative and cannot be taken apart raise a [`GradientError`](@ref) that 
 them.
 
 The matrices of one elementwise expression must have one size, and so must the
-arrays of one plate. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
+arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
 `dims` may stand beside matrices, with one number per row or per column. Where Julia
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`. An
 assignment that nobody reads is not run, also not for the error it would throw.
@@ -240,6 +240,9 @@ function recipe!(b::Builder, p, values, r::Recipe)
             throw(GradientError(second.message, e.try_a_loop))
         end
     end
+    # The kernel adds up the cells of a plate from `0.0` on. Julia's `sum` of nothing but
+    # `-0.0` is `-0.0`.
+    adds_up_cells(p, r) && (results = Any[from_zero!(b, only(results))])
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
         isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
