@@ -318,11 +318,12 @@ end
     # The shape changes its formula once more, where its logarithm is near 703.
     # The slope at that very number was 0.
     large = log(floatmax(Float64)) - log(log(floatmax(Float64)))
+    # The closure reads a name that is set once: Enzyme refuses a boxed variable.
+    near_one = prevfloat(1.0)
     for t in (prevfloat(large), large, nextfloat(large)), n in (0, 3, 70)
-        q = prevfloat(1.0)
         r = exp(big(t))
-        expected_dt = sum(j -> r / (r + j), 0:n-1; init = big(0.0)) + r * log(big(q))
-        @test DI.derivative(z -> law(z, q, n), ad, t) ≈ Float64(expected_dt) rtol=1e-12
+        expected_dt = sum(j -> r / (r + j), 0:n-1; init = big(0.0)) + r * log(big(near_one))
+        @test DI.derivative(z -> law(z, near_one, n), ad, t) ≈ Float64(expected_dt) rtol=1e-12
     end
     source = jax_source(negative_binomial.logpdf; have=(:log_r, :p, :observed), want=:logpdf)
     if rk_jax_available()
