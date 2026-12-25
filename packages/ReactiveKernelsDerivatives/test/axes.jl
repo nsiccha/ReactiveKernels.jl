@@ -360,7 +360,52 @@ end
     A = X .* q[1] .+ q[2]
     lp::Float32 = sum(abs2, X[:, 1] .* q[1]) + sum(abs2, A[:, k]) + sum(A[1:2, :])
 end
-const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside)
+@kernel parts_only(q::V, X::M, k::Int) = begin
+    A = exp.(X .* q[1] .- q[2]) .* X .+ X .^ 2
+    lp::Float64 = sum(A[:, k]) * A[2, 1] + sum(sin, A[1, :] .* X[1, :]) + sum(abs2, A[:, k]) + A[2, 1]
+end
+# Parts that share entries, a part beside the whole matrix, and parts without entries at `k == 2`.
+@kernel overlapping(q::V, X::M, k::Int) = begin
+    A = sin.(X .* q[1]) .+ q[2]
+    lp::Float64 = sum(abs2, A[1:2, :]) + sum(cos, A[:, 1]) + A[1, 1]^3 + sum(abs2, A[[1, 1, 2], k])
+end
+@kernel beside_the_whole(q::V, X::M, k::Int) = begin
+    A = sin.(X .* q[1]) .+ q[2]
+    lp::Float64 = sum(abs2, A) + sum(A[:, k]) * q[1] + sum(abs2, A[1, :])
+end
+@kernel without_entries(q::V, X::M, k::Int) = begin
+    A = sin.(X .* q[1]) .+ q[2]
+    lp::Float64 = sum(A[:, 1:k-2]) + sum(abs2, A[3:k, :]) + A[1, 1] * q[1]
+end
+# Julia repeats the one row of the first matrix.
+@kernel repeated_row(q::V, X::M, k::Int) = begin
+    A = (X[1:1, :] .* X) .* q[1]
+    lp::Float64 = sum(sin, A[k, :]) + sum(abs2, A[:, 1]) * q[2]
+end
+@kernel parts_in_an_arm(q::V, X::M, k::Int) = begin
+    lp::Float64 = if k > 1
+        A = sin.(X .* q[1]) .+ q[2]
+        sum(abs2, A[:, k]) + A[1, 1]
+    else
+        sum(X) * q[1]
+    end
+end
+# What is written to, and what another call would give anew, is read from where it is stored.
+@kernel written_between(q::V, X::M, k::Int) = begin
+    lp::Float64 = begin
+        B = X .* 2.0
+        B[1, 1] = 7.0
+        A = B .* q[1]
+        sum(A[:, k])
+    end
+end
+const calls = Ref(0)
+counted(x) = (calls[] += 1; x + calls[])
+@kernel another_each_time(q::V, X::M, k::Int) = begin
+    A = counted.(X) .* q[1]
+    lp::Float64 = sum(A[:, k]) + sum(A[2, :])
+end
+const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside, parts_only, overlapping, beside_the_whole, without_entries, repeated_row, parts_in_an_arm, written_between)
 end
 @testset "a slice of a matrix: $name" for (name, kernel) in pairs(Slices.KERNELS)
     g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
@@ -405,4 +450,31 @@ end
         @test same(ours, theirs(kernel, args...; active = (:q, :X)))
         @test close_to(ours[3], difference((a...) -> density(a...), args, 2); tolerance = 1e-7)
     end
+end
+@testset "parts of a matrix: the gradient in the matrix, and no zeros for the whole of it" begin
+    q, X = [0.3, -0.4], Float64[sin(i + 2j) for i in 1:5, j in 1:4]
+    for kernel in (Slices.parts_only, Slices.of_moving, Slices.view_beside, Slices.overlapping, Slices.beside_the_whole, Slices.without_entries, Slices.parts_in_an_arm)
+        density = prepare(extract(kernel; want = :lp))
+        f(args...) = density(args...)
+        slope = prepare(gradient_kernel(kernel; active = :X))(q, X, 2)[2]
+        @test close_to(slope, difference(f, (q, X, 2), 2); tolerance = 1e-7)
+        @test close_to(slope, ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :X, want = :lp)(q, X, 2)[2]; tolerance = 1e-11)
+    end
+    # The arm that makes no matrix, after the one that does.
+    in_an_arm = prepare_nonallocating(gradient_kernel(Slices.parts_in_an_arm; active = :q, want = :lp), q, X, 2)
+    in_an_arm(q, X, 2); in_an_arm(q, X, 1); in_an_arm(q, X, 1)
+    @test close_to(in_an_arm(q, X, 1)[2], [sum(X), 0.0]; tolerance = 1e-13)
+    @test allocated(in_an_arm, (q, X, 1)) == 0
+    # The matrix as it was made once, not made anew for the way back.
+    made_once = prepare(gradient_kernel(Slices.another_each_time; active = :q, want = :lp))
+    primal = prepare(extract(Slices.another_each_time; want = :lp))
+    from_zero(call, args...) = (Slices.calls[] = 0; call(args...))
+    for k in (1, 2)
+        @test close_to(from_zero(made_once, q, X, k)[2], difference((a...) -> from_zero(primal, a...), (q, X, k), 1); tolerance = 1e-7)
+    end
+    # An entry that is not read has no say, also where it is infinite.
+    X[5, 4] = Inf
+    @test all(isfinite, prepare(gradient_kernel(Slices.parts_only; active = :q))(q, X, 2)[2])
+    steps(kernel) = [string(r.source) for r in gradient_kernel(kernel; active = :q).graph.recipes]
+    @test !any(contains("add_at!(Base.zero.(v"), steps(Slices.parts_only)) && !any(contains("add_at!(Base.zero.(v"), steps(Slices.view_beside))
 end

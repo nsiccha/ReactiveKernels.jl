@@ -1321,6 +1321,35 @@ end
         s
     end
 end
+@kernel range_by_input(q::V, x::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 0.5:q[1]
+            s += t * q[2]
+        end
+        s
+    end
+end
+@kernel entry_by_input(q::V, x::V) = begin
+    part = [x[1:round(Int, q[1])], x][1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
+@kernel entry_by_position(q::V, x::V) = begin
+    part = [x[1:round(Int, q[1])], x][CartesianIndex(1)]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
 @kernel column_by_input(q::V, x::V) = begin
     part = zeros(round(Int, q[1]), 2)[:, 1]
     lp::Float64 = begin
@@ -1506,6 +1535,8 @@ end
     # The other loop of this one has three passes.
     @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
     @test f(LK.squared_later, :A)(zeros(0, 0), none, none) == (0.0, zeros(0, 0))
+    @test f(LK.over_a_column, :q)([0.3, 0.4], zeros(0, 2)) == (0.0, [0.0, 0.0])
+    @test f(LK.over_a_factor, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
     @test f(LK.times_first, :q)([0.3, 0.4, 0.5], none) == (0.0, zeros(3))
     @test f(LK.carried_result, :q)([0.3, 0.4], none) == (0.3, [1.0, 0.0])
     # An infinite factor of a sum over no passes.
@@ -1609,7 +1640,7 @@ end
     @test occursin("number of passes depends", message(LK.size_by_input))
     @test occursin("number of passes depends", message(LK.axis_by_input))
     @test occursin("number of passes depends", message(LK.size_under_a_dot))
-    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input)
+    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position)
         @test occursin("number of passes depends", message(kernel))
     end
     for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
