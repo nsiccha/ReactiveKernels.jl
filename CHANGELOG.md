@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.347
+
+- **Fixed:** `merge` and `compose` read `@. exp(xs) + x` and `exp.(xs) .+ x` as one
+  statement. Two kernels that give a name once in each spelling were refused as
+  computing one value differently, and in 0.2.343 the message showed the same
+  text for both. `@.` writes an operator between two operands as a call with a
+  dot, `(+).(a, b)`, which Julia lowers to the same code as `a .+ b`.
+- An operator with three or more operands stays two statements: `@. a + b + c` is
+  one call of `+` with three operands and `a .+ b .+ c` calls it twice. The
+  refusal now shows the first as it is recorded, `(+).(a, b, c)`, and says so.
+- **Fixed:** `prepare_nonallocating` threw `deepcopy of Modules not supported`
+  for a kernel whose block makes an array and raises a number to a power that
+  is not a whole number written in place, such as a variable, as in
+  `g = zeros(length(q)); p = q[1]^n; g[1] += p`. The
+  program generated for such a block holds a module, and the copy that
+  `prepare_nonallocating` reads to decide which arrays the block keeps now
+  shares it.
+
 ## 0.2.346
 
 - **Breaking:** the C++ back end is now a package of its own,
