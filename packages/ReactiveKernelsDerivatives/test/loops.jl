@@ -1023,6 +1023,42 @@ end
         s
     end
 end
+@kernel two_sizes(q::Vector{Float32}, y::V) = begin
+    mu, sigma = q[1], q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += -((y[t] - mu) / sigma)^2 / 2
+        end
+        s
+    end
+end
+@kernel small_factor(q::Vector{Float32}, y::V) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * (1e-60 * y[t]); end; s; end
+end
+@kernel small_divisor(q::Vector{Float32}, y::V) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * (y[t] / 1e-60); end; s; end
+end
+@kernel small_addend(q::Vector{Float32}, y::V, sigma::Float32) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] / sigma * (y[t] + 1e-60); end; s; end
+end
+@kernel small_total(q::Vector{Float32}, y::V) = begin
+    total::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * y[t]; end; s; end
+    lp::Float64 = 1e-60 * total
+end
+@kernel two_shares(q::Vector{Float32}, y::V, z::V) = begin
+    w = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += (w * y[t] + (1 - w) * z[t]) * 1e-60; end; s; end
+end
+@kernel two_sizes_of_numbers(mu::Float32, sigma::Float32, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += -((y[t] - mu) / sigma)^2 / 2
+        end
+        s
+    end
+end
 @kernel single(q::Vector{Float32}, y::Vector{Float32}) = begin
     lp::Float32 = begin
         x, s = 0.0f0, 0.0f0
@@ -1765,6 +1801,40 @@ end
     reference, slopes = ad_value_and_gradient_kernel(LK.single, AutoEnzyme(); active = :q, want = :lp)(q, y)
     @test (value, slope) isa Tuple{Float32,Vector{Float32}}
     @test near(value, reference, 1.0f-5) && near(slope, slopes, 1.0f-5)
+end
+
+# `z / sigma` is added up as `z`, which can be too small or too large for the 32 bits of
+# `mu` where the slope is not.
+@testset "loops: a parameter of 32 bits and data of 64" begin
+    g = gradient_kernel(LK.two_sizes; active = :q, want = :lp)
+    of_numbers = prepare(gradient_kernel(LK.two_sizes_of_numbers; active = (:mu, :sigma), want = :lp))
+    enzyme = ad_value_and_gradient_kernel(LK.two_sizes, AutoEnzyme(); active = :q, want = :lp)
+    density(mu, sigma, y) = -sum(abs2, (big.(y) .- mu) ./ big(sigma)) / 2
+    for (q, y) in ((Float32[0, 1f-30], fill(1e-80, 3)), (Float32[0, 1f30], fill(1e80, 3)), (Float32[0.3, 0.8], [1.0, 2.0, -0.5]))
+        # The density is a square in `mu`, so that a central difference has no error of its own.
+        h = big(sum(abs, y))
+        slope = Float32((density(q[1] + h, q[2], y) - density(q[1] - h, q[2], y)) / 2h)
+        reference = last(enzyme(q, y))
+        for run in (prepare(g), prepare_nonallocating(g, q, y))
+            slopes = last(run(q, y))
+            @test slopes isa Vector{Float32} && slopes[1] ≈ slope && isapprox(slopes, reference; rtol = 1.0f-5)
+        end
+        slopes = of_numbers(q[1], q[2], y)[2:3]
+        @test slopes isa NTuple{2,Float32} && slopes[1] ≈ slope && isapprox(slopes[2], reference[2]; rtol = 1.0f-5)
+    end
+    @test prepare(g)(Float32[0.3, 0.8], Float64[]) == (0.0, Float32[0, 0])
+    # Numbers in the source and what stands before the loop's result keep their 64 bits too.
+    for (kernel, slope, data...) in ((LK.small_factor, 3f-10, fill(1e50, 3)), (LK.small_divisor, 3f10, fill(1e-50, 3)),
+            (LK.small_total, 3f-10, fill(1e50, 3)), (LK.two_shares, 3f-10, fill(3e50, 3), fill(2e50, 3)), (LK.small_addend, 3f-30, zeros(3), 1f-30))
+        g = gradient_kernel(kernel; active = :q, want = :lp)
+        reference = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(Float32[2], data...))
+        # Enzyme takes the slope of `q[1] / sigma`, a number of 32 bits, in 32 bits.
+        @test only(reference) ≈ (kernel === LK.small_addend ? 0 : slope)
+        for run in (prepare(g), prepare_nonallocating(g, Float32[2], data...))
+            slopes = last(run(Float32[2], data...))
+            @test slopes isa Vector{Float32} && only(slopes) ≈ slope
+        end
+    end
 end
 
 @testset "scans: no step, one length, and whole numbers" begin

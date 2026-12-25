@@ -147,6 +147,9 @@
   `sum(w .* (v .* q))` had the slope `w .* v` in 32 bits: off by up to 7e-8, and infinite
   where the product is beyond 3e38. The same went for quotients, sums, products with a
   matrix, and slopes that square the data, as that of `atan.(q, v)` does.
+- A loop with parameters of 32 bits and data or numbers of 64 adds up the slopes in 64 bits.
+  The slope in `mu` of `-((y[t] - mu) / sigma)^2 / 2` was 0 at `sigma = 1f-30` and
+  `y[t] = 1e-80`, where 1e-20 for each pass is right, and infinite at `1f30` and `1e80`.
 - `loggamma(a + m) - loggamma(a)`, as in the negative binomial, has the slope of the one
   function that ReactiveKernels computes for it. It was the difference of two slopes, which
   was off by up to 0.2 percent at `a = 1e12` and 0 at `a = 1e16`. The value beside

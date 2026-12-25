@@ -335,8 +335,10 @@ function hand_back!(w::Sweep, l::Loop)
         if length(alike) == 1
             running_sums!(after, pass, x, total!(arm, x))
         elseif x === first(alike)
-            parts = Any[(c = total!(arm, y); last(came_from[y]) ? negative!(arm.b, b.types[y], c) : c) for y in alike]
-            running_sums!(after, pass, origin, foldl((a, c) -> plus!(arm.b, b.types[origin], a, c), parts); joined = true)
+            totals = Any[total!(arm, y) for y in alike]
+            S = with_bits_of(b, b.types[origin], totals...)
+            parts = Any[last(came_from[y]) ? negative!(arm.b, S, c) : c for (y, c) in zip(alike, totals)]
+            running_sums!(after, pass, origin, foldl((a, c) -> plus!(arm.b, S, a, c), parts); joined = true)
         end
     end
     finish!(pass, unit ? Any[] : given)
@@ -344,13 +346,13 @@ function hand_back!(w::Sweep, l::Loop)
         reached[j] && give!(w, seed, sums[j] ? given[j] : pass.ends[slopes[j]])
     end
     for (x, c, factors) in after
-        T = b.types[x]
+        unit && (factors = Any[(*, given[findfirst(reached)]); factors])
+        T = with_bits_of(b, b.types[x], c, last.(factors)...)
         for (f, a) in Iterators.reverse(factors)
             c = f === (*) ? times!(b, T, c, a) : f === (/) ? over!(b, T, c, a) : negative!(b, T, c)
         end
-        unit && (c = times!(b, T, c, given[findfirst(reached)]))
         # Without a pass nothing is handed back, whatever the factors are.
-        isempty(factors) && !unit || c isa Number || (c = write!(b, if_any, l.passes, c))
+        isempty(factors) || c isa Number || (c = write!(b, if_any, l.passes, c))
         give!(w, x, c)
     end
 end
@@ -493,6 +495,14 @@ function varying_part(pass::LoopReverse, a)
         s.f === (/) && fixed(2) || s.f === (-) && length(s.args) == 1 ? varying_part(pass, s.args[1]) : a
 end
 
+# The type in which a slope of type `T` is computed from `parts`: with the bits of all of them,
+# also where `T` has fewer. What is too small or too large for `T` on the way may not be so
+# after the next factor.
+with_bits_of(b::Builder, T::Type, parts...) = mapreduce(promote_type, parts; init = T) do a
+    S = a === nothing ? T : eltype(atom_type(b, a))
+    S <: AbstractFloat ? S : T
+end
+
 """
 The number `x` from outside gets `c` from every pass. Adds to `after` the sums of
 what differs from pass to pass, each with `x` and with the factors and signs that
@@ -504,7 +514,7 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
     # It is the same in every pass, up to how many there are.
     same = outside_loop!(pass, c)
     same === nothing ||
-        return push!(after, (x, times!(b, T, same isa Number ? T(same) : same, pass.loop.passes), Any[factors; (*, 1)]))
+        return push!(after, (x, times!(b, T, same isa Number ? with_bits_of(b, T, same)(same) : same, pass.loop.passes), Any[factors; (*, 1)]))
     s = made_by(b, c)
     fixed(a) = outside_loop!(pass, a)
     if s !== nothing && s.f === (*) && length(s.args) == 2
@@ -519,17 +529,18 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
         running_sums!(after, pass, x, s.args[1], factors; joined)
         return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors; (-, nothing)] : factors; joined)
     end
+    S = with_bits_of(b, T, c)
     # Two values can get the same sum, up to their factors.
     for (k, a) in enumerate(pass.next)
         s = get(b.definitions, a, nothing)
         s isa Statement && s.f === (+) && s.args[1] === pass.carried[k] && s.args[2] === c && !(pass.carried[k] in pass.slopes) &&
-            b.types[pass.finals[k]] === T && return push!(after, (x, pass.finals[k], factors))
+            b.types[pass.finals[k]] === S && return push!(after, (x, pass.finals[k], factors))
     end
     name = fresh!(b, string(x, "_sum"))
-    b.types[name] = T
+    b.types[name] = S
     next = write!(pass.arm.b, +, name, c)
-    b.types[next] === T || (next = write!(pass.arm.b, convert, type_name(T), next))
-    push!(after, (x, carry!(pass, name, zero(T), next, string(x, "_bar")), factors))
+    b.types[next] === S || (next = write!(pass.arm.b, convert, type_name(S), next))
+    push!(after, (x, carry!(pass, name, zero(S), next, string(x, "_bar")), factors))
 end
 
 """
