@@ -7,6 +7,13 @@
   gradient written for different ones. An input declared for several types, such as
   `AbstractVector{Float64}`, is taken as `Vector{Float64}` unless `types` says
   otherwise.
+- Branches: names assigned in an arm can be read after the branch, an `if` may
+  have no `else`, and a check such as `x > 0 || throw(DomainError(x))` stays a
+  check, also where only the gradient is asked for. Only the arm that is taken
+  runs. A name that is not set in every arm, or has another type after each, is
+  refused by name when it is read.
+- A call whose result nobody reads is refused if it could do something else, such
+  as `push!`.
 
 ## 0.1.1
 
