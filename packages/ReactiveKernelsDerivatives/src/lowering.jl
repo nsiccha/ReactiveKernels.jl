@@ -230,7 +230,10 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
         b.as_a_loop = nothing
-        return write_asked!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[lower!(b, s, args[2])], true)))
+        x = lower!(b, s, args[2])
+        # Not where the author has a `sum` of their own for this function and this array.
+        runs_an_own_method(b, sum, Any[Core.Typeof(g), atom_type(b, x)]) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
+        return write_asked!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
@@ -300,6 +303,18 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     # The type is known here.
     f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
+    if !dotted && b.forward && any(a -> is_active(b, a), args) && runs_an_own_method(b, f, types)
+        own = string(show_call(ref, false), " runs a method of yours here, whose steps the gradient follows. Write its result with dots, as in `2 .* (x .- p)`")
+        value = try
+            opened!(b, f, ref, args, false)
+        catch e
+            e isa GradientError || rethrow()
+            refuse_inside(e, own, ": ")
+        end
+        value === nothing || return value
+        is_discrete(Base.promote_op(f, types...)) && return call!(b, f, ref, args; dotted)
+        refuse(own, ": its types are not known")
+    end
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
             last_ones = apply!(b, f, ref, args[end-1:end], dotted)
@@ -321,8 +336,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
             row = row_call!(b, f, ref, args)
             row === nothing || return row
             dotted = true
-            # The author's own method for these arrays was read above. The dots are another call.
-            # That the method goes entry by entry, as Julia's does, is not looked into.
+            # The method for these arrays was read above. The dots are another call. A method of
+            # another package is taken to go entry by entry, as Julia's does.
             why = why_its_dots_write(b, f, args)
             why === nothing || refuse(show_call(ref, true), why)
         end

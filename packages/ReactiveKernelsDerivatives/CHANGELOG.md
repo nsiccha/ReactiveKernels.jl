@@ -83,15 +83,27 @@
     numbers as fields, is taken in all these places but the loop. One that holds an address
     (`Ptr`) is not.
   - A number of a type of yours is taken there, unless it holds an array or an address.
-  - Refused as well is a dot that is run by your own `BroadcastStyle`, or that of a package,
-    beside an operand with memory: `f.(s, Ref(y))` with an `SVector` `s`. Its methods get all the
-    operands. So is a dot for which you have a method of `broadcasted`.
-  - Not found, and then given a wrong slope without an error, are methods that the rule "a call
-    must not change its inputs" forbids, and dots that do not go entry by entry: your own `getindex` for a `Vector`
-    of your own numbers that writes into it after it has read, under a dot, in `sum(f, x)` and in
-    `for v in x`; your own method for Julia's `Broadcasted` that writes, such as
-    `axes(::Broadcasted{DefaultArrayStyle{1},<:Any,typeof(f)})`; and dots over arrays without
-    memory alone, or your own `+` and `-` for them, that do not go entry by entry.
+  - Refused as well is a dot that is run by your own `BroadcastStyle`, or by a method that you or
+    a package have for `broadcasted`, for `broadcastable` of an array, or for Julia's
+    `Broadcasted`, such as `axes(::Broadcasted{DefaultArrayStyle{1},<:Any,typeof(f)})`: it gets
+    all the operands, and need not go entry by entry. `exp.(x)` for a `Fill` of `FillArrays` is
+    one: write `exp.(Vector(x))`.
+    That holds for `sum(f, x)` as well, which the gradient writes as `sum(f.(x))`: with a style
+    of yours it was wrong without an error, also over data.
+  - The style of a package is refused too. Two `ArrayPartition`s of `RecursiveArrayTools` with
+    parts of different lengths gave a wrong slope. That of `StaticArrays` alone is taken to go
+    entry by entry and to write into nothing it is given: beside numbers, arrays without memory
+    and arrays that the kernel's own dots have made. `f.(s, Ref(y))` with an `SVector` `s` is not
+    taken.
+  - Not found is a `getindex` of yours for a `Vector` of your own numbers that writes into it
+    after it has read. Under a dot with one of Julia's functions, as in `sum(x .* q)`, the slope
+    is then wrong without an error, unless you have a `*` of your own for these numbers. A kernel
+    must not call such a method: "a call must not change its inputs".
+- A method of yours for a function of Julia's or of a package's, such as a `-`, a `dot` or a
+  `sum(f, x)` for an array type or a number type of yours, is taken apart like any function of
+  yours. Before, the
+  gradient used the derivative of the function's own method, and was wrong without an error
+  where yours computes something else.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written
@@ -175,6 +187,14 @@
 
   Pass a `Vector` as the data. `Vector(MyArray(y))` in the kernel is refused too. `x[k]` is
   taken as before.
+- Refused now as well: a dot with an array type without memory that has a `BroadcastStyle` of
+  yours or of a package other than `StaticArrays`, such as `p .* q[1]` with an `ArrayPartition`
+  of `SVector`s. Write `Vector(p) .* q[1]`. So are `exp.(x)` with a `Fill` and `x .* q` with a
+  `Zeros` of `FillArrays`. Write `exp.(Vector(x))` and `Vector(x) .* q`.
+- Refused now as well: a `-`, `+`, `*` or `/` of yours for a type of yours that no gradient can
+  be written for as for a function of yours, such as one that ends in `[a, b]` or in
+  `[f(v) for v in x]`. Where it gives the same as Julia's, the gradient was right before. Write
+  its result with dots, as `2 .* (x .- p)`.
 - Refused now as well: `f.(s, Ref(y))` and `f.(s, (y,))` with an `SVector` `s`, for which you
   write `f.(Vector(s), Ref(y))` instead. The message is "is run by the methods for
   `StaticArrayStyle`, which may write into an array it is given".

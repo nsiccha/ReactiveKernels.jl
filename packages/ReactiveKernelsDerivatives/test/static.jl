@@ -71,7 +71,6 @@ end
     @test_throws "a loop over a" gradient_kernel(Static.a_loop; active = :q)
 end
 
-# The gradient writes a difference of arrays as dots, which read such an array with Julia's code.
 module WithMemory
 using ReactiveKernels
 struct Own <: AbstractVector{Float64}
@@ -83,10 +82,22 @@ Base.:-(x::Vector{Float64}, s::Own) = 2 .* (x .- s.a)
 @kernel difference(q::Vector{Float64}, y::Vector{Float64}) = begin
     lp = sum(abs2, q - Own(y))
 end
+struct Other <: AbstractVector{Float64}
+    a::Vector{Float64}
 end
-@testset "static: an own difference with an array that holds memory is refused" begin
-    @test WithMemory.difference([0.3, 0.8], [1.5, 2.5]) ≈ 4 * (1.2^2 + 1.7^2)
-    @test_throws "reads a `Own` with Julia's code" gradient_kernel(WithMemory.difference; active = :q)
+Base.size(s::Other) = size(s.a)
+Base.getindex(s::Other, k::Int) = s.a[k]
+@kernel julias(q::Vector{Float64}, y::Vector{Float64}) = begin
+    lp = sum(abs2, q - Other(y))
+end
+end
+@testset "static: an own difference with an array that holds memory gives its own slope" begin
+    value, slope = gradient_kernel(WithMemory.difference; active = :q, want = :lp)([0.3, 0.8], [1.5, 2.5])
+    @test value ≈ WithMemory.difference([0.3, 0.8], [1.5, 2.5]) ≈ 4 * (1.2^2 + 1.7^2)
+    @test slope ≈ 8 .* [0.3 - 1.5, 0.8 - 2.5]
+end
+@testset "static: a difference of Julia's with an array that holds memory is refused" begin
+    @test_throws "beside a `Other`, whose methods may write into it" gradient_kernel(WithMemory.julias; active = :q)
 end
 
 # Array types of the author's without memory.
@@ -157,7 +168,7 @@ end
     lp = sum(times.(a, q))
 end
 end
-@testset "static: an own type that only reads is taken, $name" for name in (:plain_under_a_dot, :plain_beside_data, :plain_dot_product, :plain_difference, :plain_in_a_helper, :own_style_alone)
+@testset "static: an own type that only reads is taken, $name" for name in (:plain_under_a_dot, :plain_beside_data, :plain_dot_product, :plain_difference, :plain_in_a_helper)
     kernel, p = OwnBits.CASES[name]
     against_differences(kernel, [0.3, 0.8], [1.5, 2.5], p)
 end
@@ -173,7 +184,7 @@ end
     against_differences(kernel, [0.3, 0.8], [1.5, 2.5], Base.invokelatest(T, 1.0, 2.0))
     against_differences(Static.in_a_plate, [0.3, 0.8], [1.5, 2.5], S2(0.7, -1.2))
     @test_throws "is run by the methods for `Mine`" gradient_kernel(first(OwnBits.CASES[:plate_own_style]); active = :q)
-    @test_throws "is run by a method of the author's for `broadcasted`" gradient_kernel(first(OwnBits.CASES[:plate_own_product]); active = :q)
+    @test_throws "is run by a method for `broadcasted` that is not Julia's" gradient_kernel(first(OwnBits.CASES[:plate_own_product]); active = :q)
     for (name, given) in (:plate_own_array => identity, :plate_own_rows => y -> [y, y])
         (kernel, T), y = OwnBits.CASES[name], [1.5, 2.5]
         Base.invokelatest(kernel, [0.3, 0.8], [1.0, 1.0], Base.invokelatest(T, given(y)))
@@ -187,9 +198,83 @@ end
     @test y == [9.0, 2.5]
     @test_throws r"with Julia's code|writes? into" gradient_kernel(kernel; active = :q)
 end
+# Methods of the author's for what the gradient knows from Julia. It must not take them for Julia's.
+module OwnMethods
+using ReactiveKernels, LinearAlgebra, LogExpFunctions
+const B = Base.Broadcast
+const V, SVector = Vector{Float64}, parentmodule(@__MODULE__).Static.SVector
+for (T, more) in ((:Plain, :()), (:Listed, :()), (:Styled, :(B.BroadcastStyle(::Type{Styled}) = B.ArrayStyle{Styled}())), (:Writing, :(B.BroadcastStyle(::Type{Writing}) = B.ArrayStyle{Writing}())), (:Whole, :(B.broadcastable(p::Whole) = Ref(p))), (:Ranked, :()), (:Sevens, :(B.BroadcastStyle(::Type{Sevens}) = B.ArrayStyle{Sevens}())))
+    @eval struct $T <: AbstractVector{Float64}
+        a::Float64
+        b::Float64
+    end
+    @eval Base.size(::$T) = (2,)
+    @eval Base.getindex(p::$T, k::Int) = k == 1 ? p.a : p.b
+    @eval $more
+end
+Base.:-(x::V, p::Plain) = 2 .* (x .- p)
+Base.:*(p::Plain, x::Float64) = 3 .* p .* x
+Base.:+(x::V, p::Plain) = x .* p
+Base.:/(p::Plain, x::Float64) = 4 .* p ./ x
+LinearAlgebra.dot(p::Plain, x::V) = 2 * p.a * x[1] + p.b * x[2]
+at_first_only(x) = x^2
+# Julia takes the second of these for a `Vector`, and its own `+`.
+Base.:-(x::AbstractVector, p::Ranked) = 5 .* (x .- p)
+Base.:-(x::V, p::Ranked) = 2 .* (x .- p)
+Base.:-(x::V, p::Listed) = [2 * (x[1] - p.a), 2 * (x[2] - p.b)]
+Base.:+(x::V, p::Listed) = [x[k] * p[k] for k in 1:2]
+Base.similar(bc::B.Broadcasted{B.ArrayStyle{Writing}}, ::Type{T}) where {T} = (foreach(x -> x isa V && (x[1] = 9.0), bc.args); V(undef, 2))
+Base.copy(bc::B.Broadcasted{B.ArrayStyle{Sevens}}) = [7.0, 7.0]
+Base.sum(::typeof(abs2), p::Plain) = 10 * p.a
+Base.sum(::typeof(at_first_only), x::V) = 3 * x[1]
+struct Num <: Real
+    x::Float64
+end
+Base.:*(a::Num, x::Float64) = 2 * a.x * x
+LogExpFunctions.xlogy(a::Num, x::Float64) = 3 * a.x * log(x)
+# By their name these run in Julia's way, and Julia asks the author's methods on it.
+sized(a, x) = a * x
+copied(a, x) = a * x
+B.axes(bc::B.Broadcasted{B.DefaultArrayStyle{1},<:Any,typeof(sized)}) = (bc.args[2][1] = 9.0; axes(bc.args[2]))
+Base.copy(bc::B.Broadcasted{<:B.AbstractArrayStyle{1},<:Any,typeof(copied),<:Tuple{SVector{2,Float64},Float64}}) = [2 * bc.args[1][1] * bc.args[2], 7.0]
+in_a_helper(q, y) = sum(sized.(q, y))
+at_first(t, x) = t[1] * x
+for (name, T, a) in ((:difference, :Plain, :(sum(abs2, q - p))), (:product, :Plain, :(sum(abs2, p * q[1]))), (:total, :Plain, :(sum(abs2, q + p))), (:quotient, :Plain, :(sum(abs2, p / q[1]))),
+        (:sum_of_data, :Plain, :(sum(abs2, p) * q[1])), (:own_sum, :Plain, :(sum(at_first_only, q))), (:of_a_package, :Plain, :(xlogy(Num(1.5), q[1]) + sum(xlogy.(Num(1.5), q)))), (:the_special_one, :Ranked, :(sum(abs2, q - p))), (:julias, :Ranked, :(sum(abs2, q + p) + sum(abs2, p * q[1]))), (:comprehension, :Listed, :(sum(abs2, q + p))), (:dot_product, :Plain, :(dot(p, q))), (:own_number, :Plain, :(Num(1.5) * q[1] + sum(Num(1.5) .* q))),
+        (:listed, :Listed, :(sum(abs2, q - p))), (:styled, :Styled, :(sum(p .* q[1]))), (:styled_as_a_vector, :Styled, :(sum(Vector(p) .* q[1]))), (:whole, :Whole, :(sum(at_first.(p, q)))),
+        (:squares_of_data, :Sevens, :(sum(abs2, p) * q[1])), (:writes_into_a_made_one, :Writing, :(u = q .* y; sum(u .* p))), (:sizes, :Plain, :(sum(sized.(q, y)))), (:sizes_of_broadcast, :Plain, :(sum(broadcast(sized, q, y)))), (:sizes_in_a_helper, :Plain, :(in_a_helper(q, y))),
+        (:sizes_of_dots_inside, :Plain, :(sum(sized.(q, y) .* 2.0))), (:a_copy, :(SVector{2,Float64}), :(sum(copied.(p, q[1])))))
+    @eval @kernel $name(q::V, y::V, p::$T) = begin
+        lp = $a + sum(abs2, q)
+    end
+end
+end
+@testset "static: an own method for a function that the gradient knows gives its own slope, $name" for name in (:difference, :product, :total, :quotient, :dot_product, :own_number, :sum_of_data, :own_sum, :of_a_package, :the_special_one, :julias, :styled_as_a_vector)
+    T = name === :styled_as_a_vector ? OwnMethods.Styled : name in (:the_special_one, :julias) ? OwnMethods.Ranked : OwnMethods.Plain
+    against_differences(getglobal(OwnMethods, name), [0.3, 0.8], [1.5, 2.5], T(1.0, 2.0))
+end
+@testset "static: an own method that need not do what Julia's does is refused, $name" for (name, says) in (:listed => "`-` runs a method of yours here, whose steps the gradient follows. Write its result with dots", :comprehension => "`+` runs a method of yours here, whose steps the gradient follows. Write its result with dots", :styled => "is run by the methods for `Styled`, which need not go entry by entry",
+        :whole => "reads a `Whole` with Julia's code", :squares_of_data => "is run by the methods for `Sevens`, which need not go entry by entry", :writes_into_a_made_one => "is run by the methods for `Writing`, which may write into an array it is given",
+        :sizes => "OwnMethods` for `axes` of a `Broadcasted`", :sizes_of_broadcast => "OwnMethods` for `axes` of a `Broadcasted`", :sizes_in_a_helper => "OwnMethods` for `axes` of a `Broadcasted`",
+        :sizes_of_dots_inside => "OwnMethods` for `axes` of a `Broadcasted`", :a_copy => "OwnMethods` for `copy` of a `Broadcasted`")
+    @test_throws says gradient_kernel(getglobal(OwnMethods, name); active = :q)
+end
+# What the refusals above are for: the kernel's value is not the one that the entries give.
+@testset "static: these own methods run in Julia" begin
+    q, y = [0.3, 0.8], [1.5, 2.5]
+    @test OwnMethods.listed(q, y, OwnMethods.Listed(1.0, 2.0)) ≈ 4 * (0.7^2 + 1.2^2) + 0.73
+    # The gradient writes this sum with dots, which give 14 here.
+    @test OwnMethods.squares_of_data(q, y, OwnMethods.Sevens(1.0, 2.0)) ≈ 5 * 0.3 + 0.73
+    @test OwnMethods.whole(q, y, OwnMethods.Whole(1.0, 2.0)) ≈ 1.1 + 0.73
+    @test OwnMethods.writes_into_a_made_one(q, y, OwnMethods.Writing(1.0, 2.0)) ≈ 9.0 + 4.0 + 0.73
+    @test OwnMethods.a_copy(q, y, OwnMethods.SVector(1.0, 2.0)) ≈ 0.6 + 7.0 + 0.73
+    @test OwnMethods.sizes(q, y, OwnMethods.Plain(1.0, 2.0)) ≈ 2.7 + 2.0 + 0.73
+    @test y == [9.0, 2.5]
+end
+
 # Entry by entry the slope of this product would be half of the right one.
 @testset "static: an own method for a dotted product is refused" begin
     kernel, p = OwnBits.CASES[:own_product_under_a_dot]
     @test Base.invokelatest(kernel, [0.3, 0.8], [1.5, 2.5], p) ≈ 3.8 + 0.73
-    @test_throws "is run by a method of the author's for `broadcasted`" gradient_kernel(kernel; active = :q)
+    @test_throws "is run by a method for `broadcasted` that is not Julia's" gradient_kernel(kernel; active = :q)
 end
