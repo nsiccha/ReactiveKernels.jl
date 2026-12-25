@@ -316,7 +316,16 @@ end
 # `any` and `all` over a broadcast read each entry where their loop needs it, so
 # a mask such as `x .> c` takes no array of its own. Called, the step builds the
 # mask and reduces it, as the source does.
-const _Truth = Union{typeof(any),typeof(all)}
+# `any(p, x; dims)` has no mask in the source. Its result has the type `T` that Julia
+# gives it, where that of a mask is a `BitArray`.
+struct _TruthOf{T,F}
+    f::F
+end
+_TruthOf{T}(f::F) where {T,F} = _TruthOf{T,F}(f)
+@inline (t::_TruthOf{T})(mask; dims) where {T} = convert(T, t.f(mask; dims))
+const _Truth = Union{typeof(any),typeof(all),_TruthOf}
+_decides(f) = f === any
+_decides(t::_TruthOf) = t.f === any
 @inline (op::_RowReduceStep{<:_Truth})(bc::Base.Broadcast.Broadcasted) =
     op.f(Base.Broadcast.materialize(bc); dims = op.dims)
 
@@ -330,7 +339,7 @@ const _Truth = Union{typeof(any),typeof(all)}
 # `any(entries; dims)` or `all(entries; dims)` into `out`, which has the reduced
 # axes. `entries` is an array or a broadcast that `Broadcast.preprocess` prepared.
 @inline function _fill_truth!(f::_Truth, out::AbstractArray{Bool}, entries, dims)
-    decided = f === any
+    decided = _decides(f)
     fill!(out, !decided)
     @inbounds for I in CartesianIndices(axes(entries))
         _entry_at(entries, I) === decided && (out[_lane_start(I, dims)] = decided)
@@ -3006,6 +3015,7 @@ function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
         X = _static_type(Base.Broadcast.materialize, _static_type(Base.Broadcast.broadcasted,
             typeof(identity), fieldtype(fieldtype(B, :args), 1)))
         T = _static_type((p, x) -> f(p, x; dims), P, X)
+        reduction = _TruthOf{T}(f)
     elseif length(positional) == 1
         d = _decompose(ctx, only(positional), true)
         d === nothing && return nothing
@@ -3013,12 +3023,12 @@ function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
         M = B isa DataType && B <: Base.Broadcast.Broadcasted ?
             _static_type(Base.Broadcast.materialize, B) : B
         M isa Type && M <: AbstractArray{Bool} || return nothing
-        T = _static_dims_type(f, dims, M)
+        T, reduction = _static_dims_type(f, dims, M), f
     else
         return nothing
     end
     T isa DataType && isconcretetype(T) && T <: Union{Array{Bool},BitArray} || return nothing
-    (_emit_step!(ctx, _RowReduceStep(f, dims), T, entries), T)
+    (_emit_step!(ctx, _RowReduceStep(reduction, dims), T, entries), T)
 end
 
 # `argmin`/`argmax(A; dims)`, and `findmin`/`findmax` as the entries of `A` at

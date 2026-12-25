@@ -35,6 +35,9 @@ are recorded in the git history only.
 - **Fixed, changed inputs.** A non-allocating kernel or reactive state no longer keeps an
   array of the caller as its buffer where the first result of a step is that array. A
   product `A * x` can return `x` itself for a matrix type of a package.
+- **Fixed:** in a non-allocating kernel, `any(isnan, x; dims = 2)` and other calls of `any`
+  and `all` with a function and `dims` returned a `BitMatrix` at the first call and a
+  `Matrix{Bool}` later. It is a `Matrix{Bool}` at every call, as in Julia.
 - **Fixed, reactive states.** `freeze!`, `checkpoint`, `copy` and `copyto!` of
   a `CompiledReactiveState` share no array that a state fills again.
   A non-allocating state overwrote an array given to `freeze!` and the values
