@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.337
+
+- **Fixed:** `jax_source` of a kernel that calls `quantile`, or that gives a record
+  with a local function, such as `o = (; f = w -> 2 * sum(w), n = 1)`, to a
+  `@traceable` helper whose body has a string, such as
+  `length(u) > 0 || error("empty input")`. Since 0.2.316 it ended with
+  `type Set has no field helper_names`. It now translates the kernel, or refuses
+  it with the message that it gives without the string.
+
 ## 0.2.336
 
 - **New:** `jax_source` translates a local function that has a name of its own,
