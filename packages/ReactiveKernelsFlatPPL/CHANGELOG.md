@@ -4,7 +4,7 @@
 
 - **Fixed:** `flatppl_source` refuses a helper that calls itself with argument types
   that grow at every call, with an error that names the helper. It did not return, or
-  overflowed the stack. This needs ReactiveKernels 0.2.336.
+  overflowed the stack. This needs ReactiveKernels 0.2.340.
 
 ## 0.1.4
 

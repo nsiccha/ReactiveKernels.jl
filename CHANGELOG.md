@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.336
+## 0.2.340
 
 - **Fixed:** `cpp_source`, `jax_source` and `flatppl_source` refuse a helper that
   calls itself until a value ends it, such as
@@ -52,6 +52,71 @@ are recorded in the git history only.
   stopped with `TypeError: ... returned a value of type <class
   'model._RKChainRow'>`, because the module computes such a row on demand and
   JAX stacks only arrays. The other layouts were not affected.
+
+## 0.2.339
+
+- **Fixed, wrong results** of `jax_source` with `plate_layout = :chains`: a vector indexed by
+  a mask, `v[mask]`, read the entry before each one that the mask selects. If the mask
+  selects the first entry, the module raised a `BoundsError`. The other layouts were right.
+  Export a module again to get the fix.
+- **Fixed:** with `plate_layout = :chains`, a mask of a row inside a plate, `y[mask]`, failed
+  inside JAX with a `TypeError`.
+- **Fixed, wrong results** of `jax_source`: a slice or a gather of a vector of records,
+  `rows[1:end-1]` or `rows[[3, 1]]`, lost the lengths of a field that is a vector. In a
+  shorter row, a sum over that field then counted its padding. Export a module again to get
+  the fix. With `plate_layout = :chains` such a module failed inside JAX.
+- **New:** such rows can be selected by a mask, and by a slice whose ends are known only when
+  the module runs. The first was refused, the second failed inside JAX.
+- **New:** `jax_source` takes a data vector of immutable structs, `rows::Vector{Obs}`, and of
+  records that hold records, `rows::Vector{@NamedTuple{a::Int, inner::Obs}}`, at any depth.
+  `prepare_data` takes the list of the rows, each a dict by field name or a tuple in field
+  order. A call of the module failed inside JAX before, unless only `prepare_data` read the
+  rows.
+- **Changed:** where a data row has a vector inside another record, `length`, `end`, a loop, a
+  comprehension and a `plate` over the rows are refused with an error that says what works.
+  Such a module failed in Python with "'list' object has no attribute 'size'" or the like.
+- **Changed:** `prepare_data` returns a vector of nested records by columns, as it does for
+  flat ones. It returned the list of the rows. A single struct in the data may be given as a
+  dict by field name, as a named tuple may.
+
+## 0.2.338
+
+- **Added:** a kernel called in a kernel's text takes the arguments that Julia's own
+  call would: declared keywords (`child(x; s = 2)`, `child(x, s = 2)`, `child(x; s)`),
+  omitted defaults of positional and keyword arguments, and splats. On a straight line
+  the child's recipes still join the caller's graph, and an omitted default is a recipe
+  of it. A splat of a value (`child(both...)`) applies the child prepared once, as a
+  call in a lazy arm does. So does a call with a `do` block, as before, now also with
+  keywords and omitted defaults. These calls were refused with "nested KernelSpec call
+  arguments must be declared graph ports" or "require a positional-only boundary".
+  A `KernelSpec` called directly takes keywords too: `spec(x; s = 2)` is
+  `prepare(spec)(x; s = 2)`.
+- **Changed:** a call that the child cannot take is refused where it is written, in every
+  place of a statement, and the message names the kernel, the argument and the call to
+  write: "`child(v = x)` gives the keyword `v`, but the kernel `child` takes `v` by
+  position: write `child(x)`". In a lazy arm, a loop or a closure such a call was a
+  `MethodError` when it ran.
+
+## 0.2.337
+
+- **Fixed:** `jax_source` of a kernel that calls `quantile`, or that gives a record
+  with a local function, such as `o = (; f = w -> 2 * sum(w), n = 1)`, to a
+  `@traceable` helper whose body has a string, such as
+  `length(u) > 0 || error("empty input")`. Since 0.2.316 it ended with
+  `type Set has no field helper_names`. It now translates the kernel, or refuses
+  it with the message that it gives without the string.
+
+## 0.2.336
+
+- **New:** `jax_source` translates a local function that has a name of its own,
+  `g(a, p) = a * p` or `function g(a, p) … end`, in a `@traceable` function or within a
+  value of a kernel, `y = let … end`. It stopped with "`a` is not defined in module"; only
+  `g = (a, p) -> a * p` was translated.
+- **New:** `jax_source` and `cpp_source` translate default arguments and keywords of a
+  local function, as in `g(a, p = 2a; q = p + 1) = a * p + q`. As in Julia, a default is
+  computed at the call, from the arguments before it. A function with defaults that is
+  used other than in a call after its definition, as in `map(g, x)`, is refused with an
+  error that names its signature; write `map(a -> g(a), x)`.
 
 ## 0.2.335
 

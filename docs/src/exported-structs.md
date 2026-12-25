@@ -48,7 +48,8 @@ print(cpp_header(apply))
 
 Both C records name the struct's fields, with the `rk_` prefix of
 [aggregate records](cpp-aggregate.md). In a JAX module, a struct that enters or
-leaves a function is the tuple of its fields in declaration order.
+leaves a function is the tuple of its fields in declaration order. A vector of
+structs in its data is given as [a list of rows](jax-records.md).
 
 ## Which method runs
 
