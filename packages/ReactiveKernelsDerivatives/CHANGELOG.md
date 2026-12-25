@@ -85,7 +85,8 @@
   - Refused as well is one of Julia's functions that gets an array beside such a type of yours,
     as in `dot(p, q)`, `q - p` or `p' * q`, unless the call runs a method of yours itself. Julia's
     code may hand both to another method of yours: `p' * q` runs `dot(p, q)`, and the gradient
-    had the slope of Julia's `dot` without an error.
+    had the slope of Julia's `dot` without an error. So is an object of Julia's that holds the
+    two, such as an input `zip(p, y)`, if you have a method for it, such as an `iterate`.
   - A number of a type of yours is taken there, unless it holds an array or an address.
   - Refused as well is a dot that is run by your own `BroadcastStyle`, or by a method that you or
     a package have for `broadcasted`, for `broadcastable` of an array, or for Julia's
@@ -205,7 +206,8 @@
   without memory, as in `dot(p, q)`, `q - p`, `dot(q, A, p)`, `vcat(q, p)` or `y[p]`, where no
   method of yours is called by it itself. The message is "gets an array beside a `MyPair`". Write
   `q .- p`, or give the call `Array(p)`. `p .* q`, `p * q[1]` and `sum(p)` are taken as before, and
-  so is an `SVector`.
+  so is an `SVector`. An input `zip(p, y)` for which you have a method, such as an `iterate`, is
+  refused too: "reads a `Zip` that holds an array beside a `MyPair`". Give the kernel `p` and `y`.
 - Refused now as well: a `-`, `+`, `*` or `/` of yours for a type of yours that no gradient can
   be written for as for a function of yours, such as one that ends in `[a, b]` or in
   `[f(v) for v in x]`. Where it gives the same as Julia's, the gradient was right before. Write

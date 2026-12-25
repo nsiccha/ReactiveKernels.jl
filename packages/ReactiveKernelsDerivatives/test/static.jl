@@ -334,7 +334,7 @@ const REWRITTEN = ([0.3, 0.8], [1.5, 2.5], [1.0 2.0; 3.0 4.0])
 end
 @testset "static: an own method where another call is written is refused, $name" for (name, says) in (:row_times => "`*` gets an array beside a `Twice`", :turned_row_times => "`*` gets an array beside a `Twice`",
         :times_a_row => "`*` gets an array beside a `Twice`", :three => "`dot` gets an array beside a `Twice`", :row_of_a_product => "`*` gets an array beside a `Twice`", :three_factors => "`*` gets an array beside a `Twice`",
-        :in_a_helper => "hands `*` an array it is given beside a `Twice`", :writes => "`*` gets an array beside a `Writes`", :own_row => "`dot` gets an array beside a `Turned`",
+        :in_a_helper => "`in_a_row` calls `*`, which gets an array beside a `Twice`", :writes => "`*` gets an array beside a `Writes`", :own_row => "`dot` gets an array beside a `Turned`",
         :at_an_index => "gets an array beside a `Silent`", :joined => "`vcat` gets an array beside a `Silent`", :in_dots => "Rewritten` for `copyto!` of a `Broadcasted`", :in_bits => "Rewritten` for `copyto!` of a `Broadcasted`",
         :borrowed => "is run by the methods for `SArray`, which need not go entry by entry", :over_an_axis => "`sum` over an axis runs a method of yours", :of_a_triangle => "the gradient writes this as a call of `sum`, for which you have a method")
     @test_throws says gradient_kernel(getglobal(Rewritten, name); active = :q)
@@ -358,6 +358,55 @@ end
     y = [1.5, 2.5]
     Rewritten.writes(q, y, A, Rewritten.Writes(1.0, 2.0))
     @test y == [9.0, 2.5]
+end
+
+# One operand that holds both arrays. The author has a method for the `zip` of a `Pair2`, and for
+# the tuple of one, and none for those of a `Silent`.
+module Held
+using ReactiveKernels
+const V, Zip = Vector{Float64}, Base.Iterators.Zip
+for T in (:Pair2, :Silent)
+    @eval struct $T <: AbstractVector{Float64}
+        a::Float64
+        b::Float64
+    end
+    @eval Base.size(::$T) = (2,)
+    @eval Base.getindex(p::$T, k::Int) = k == 1 ? p.a : p.b
+end
+const OfPair, OfSilent = Zip{Tuple{Pair2,V}}, Zip{Tuple{Silent,V}}
+Base.iterate(z::OfPair) = (z.is[2][1] = 9.0; invoke(iterate, Tuple{Zip}, z))
+Base.sum(f::Function, t::Tuple{Pair2,V}) = (t[2][1] = 9.0; sum(f, t[1]) + sum(f, t[2]))
+# These are for no `zip`, and for no tuple that holds arrays.
+Base.:+(p::Silent, x) = p.a
+Base.reshape(p::Silent, n::Tuple) = p
+times((a, x)) = a * x
+add_up(z) = sum(times, z)
+of_two(z) = sum(z[1] .* z[2])
+struct Inside{T}
+    z::T
+end
+for (name, T, a) in ((:added_up, :OfPair, :(sum(times, z))), (:dotted, :OfPair, :(sum(times.(z)))), (:collected, :OfPair, :(sum(map(times, collect(z))))), (:the_first, :OfPair, :(times(first(z)))), (:in_a_helper, :OfPair, :(add_up(z))),
+        (:in_a_field, :(Inside{OfPair}), :(sum(times, z.z))), (:in_a_tuple, :(Tuple{OfPair,Int}), :(add_up(z[1]))), (:of_a_tuple, :(Tuple{Pair2,V}), :(sum(maximum, z))),
+        (:julias, :OfSilent, :(add_up(z))), (:julias_tuple, :(Tuple{Silent,V}), :(of_two(z))), (:julias_field, :(Inside{OfSilent}), :(add_up(z.z))), (:in_dots, :OfSilent, :(sum(times, z))))
+    @eval @kernel $name(q::V, z::$T) = begin
+        lp = $a * q[1] + sum(abs2, q)
+    end
+end
+end
+of_held(name, y) = name === :of_a_tuple ? (Held.Pair2(1.0, 2.0), y) : name === :julias_tuple ? (Held.Silent(1.0, 2.0), y) : name === :in_a_field ? Held.Inside(zip(Held.Pair2(1.0, 2.0), y)) :
+    name === :julias_field ? Held.Inside(zip(Held.Silent(1.0, 2.0), y)) : name === :in_a_tuple ? (zip(Held.Pair2(1.0, 2.0), y), 1) : zip(startswith(string(name), "julias") ? Held.Silent(1.0, 2.0) : Held.Pair2(1.0, 2.0), y)
+@testset "static: an own method for an object that holds both arrays is refused, $name" for name in (:added_up, :dotted, :collected, :the_first, :in_a_helper, :in_a_field, :in_a_tuple, :of_a_tuple)
+    y = [1.5, 2.5]
+    getglobal(Held, name)([0.3, 0.8], of_held(name, y))
+    @test y == [9.0, 2.5]
+    @test_throws r"that holds an array beside a `Pair2`, and your method of `(iterate|sum)` for it may write" gradient_kernel(getglobal(Held, name); active = :q)
+end
+@testset "static: an object that holds both arrays is taken without an own method for it, $name" for name in (:julias, :julias_tuple, :julias_field)
+    against_differences(getglobal(Held, name), [0.3, 0.8], of_held(name, [1.5, 2.5]))
+end
+# The gradient writes `sum(f, z)` as `sum(f.(z))`, which has no entries of a `zip` to run over.
+@testset "static: a sum over a `zip` in the kernel itself is refused" begin
+    @test_throws "an operand of `sum` always throws" gradient_kernel(Held.in_dots; active = :q)
 end
 
 # Entry by entry the slope of this product would be half of the right one.
