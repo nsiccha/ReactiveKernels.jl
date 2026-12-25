@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.3
+
+- **Added:** `cpp_source` and `cpp_entry` translate `vcat` and `hcat` (`[a; b]`, `[a b]`) with
+  transposed operands, `vcat(M, transpose(v))`, `vcat(transpose(u), transpose(v))` or
+  `hcat(transpose(A), B)`. They raised `CppEmissionError` ("a transposed vector has no C++
+  storage of its own"). The operand is read in place. `hcat` of transposed vectors is a
+  transposed vector, as in Julia.
+- **Fixed:** in `cpp_source`, `z = vcat(M, w .+ 1)` with a matrix `M` of one column, right after
+  `w = x .* 2` that only this statement reads, is a matrix, as in Julia. The source did not
+  compile, because it declared a vector.
+
 ## 0.1.2
 
 - The C++ generator's files are in this package now: `cpp_source` and its

@@ -224,6 +224,79 @@ end
     result = [vec(copy(row)); vec(copy(P)); vec(collect(P)); vec(Matrix(row)); vec(permutedims(row)); vec(Matrix(P))]
 end
 
+# Joined to other arrays, into a matrix, or a longer row where Julia keeps one.
+@traceable under(M, row) = vcat(M, transpose(row))
+@form BOTH joined_under begin
+    M = permutedims(reshape(x, 2, n))
+    result = vec(under(M, [0.5, -2.0]))
+end
+@form BOTH joined_over begin
+    row = [0.5, -2.0]'
+    M = permutedims(reshape(x, 2, n))
+    result = vec([row; M; row])
+end
+@form BOTH joined_rows begin
+    result = vec(vcat(transpose(x), x', transpose(x .* 2.0)))
+end
+@form BOTH joined_alone begin
+    result = vec(vcat(transpose(x)))
+end
+@form BOTH joined_column begin
+    result = vec(vcat(transpose([0.5]), 2.0, x))
+end
+@form BOTH joined_dotted begin
+    result = vec(vcat(transpose([0.5]), x .* 2.0))
+end
+# Transposed matrices, over one another and side by side.
+@form BOTH joined_transposes begin
+    M = reshape(x, 2, n)
+    result = vec(vcat(transpose(M), [1.0 2.0], M'))
+end
+@form BOTH joined_transposes_across begin
+    M = reshape(x, 2, n)
+    P = permutedims(M)
+    result = vec(hcat(transpose(M), P, M', 1:n))
+end
+# Integer entries beside floats, in a row and in a matrix.
+@form BOTH joined_promoted begin
+    result = vec(vcat(transpose(x), transpose(k), transpose(1:(2n))))
+end
+@form BOTH joined_row_wide begin
+    row = hcat(transpose(x), 1, transpose(k))
+    result = [row * vcat(x, 1.0, x); vec(row); size(row, 1); row isa Transpose ? 1.0 : 0.0]
+end
+@form BOTH joined_row_adjoint begin
+    row = [x' 0.5]
+    result = [vec(row); row isa Adjoint ? 1.0 : 0.0]
+end
+# A row of both wrappers, or beside a matrix, is a dense matrix.
+@form BOTH joined_row_mixed begin
+    A = hcat(x', transpose(x))
+    B = hcat(transpose(x), permutedims(x), [3.0])
+    result = [vec(copy(A)); vec(copy(B)); A isa Matrix ? 1.0 : 0.0; B isa Matrix ? 1.0 : 0.0]
+end
+# A Stan-like generator: a column of zeros, then a last row.
+@traceable widened(G, r) = vcat(hcat(G, zeros(size(G, 1))), transpose([r; 0.0]))
+@form BOTH joined_generator begin
+    G = [0.5, -1.0] .* transpose([2.0, 3.0]) .+ sum(x)
+    result = vec(widened(G, [0.25, -0.5]))
+end
+# Extents that differ, which Julia refuses when the kernel runs.
+@form BOTH bad_join_under begin
+    M = permutedims(reshape(x, 2, n))
+    result = vec(vcat(M, transpose([1.0, 2.0, 3.0])))
+end
+@form BOTH bad_join_rows begin
+    result = vec(vcat(transpose(x), transpose([x; 1.0])))
+end
+@form BOTH bad_join_across begin
+    result = vec(hcat(transpose(x), [1.0, 2.0]))
+end
+@form BOTH bad_join_transposes begin
+    M = reshape(x, 2, n)
+    result = vec(hcat(transpose(M), ones(n + 1)))
+end
+
 # Indices out of range, which Julia refuses when the kernel runs.
 @form BOTH bad_row begin
     row = transpose(x)
@@ -347,8 +420,25 @@ end
     end
 end
 
+# A dotted operand that reads the vector of the statement before it, beside a
+# matrix or a row of one column: the result is a matrix.
+@form PORTABLE joined_step_under begin
+    M = permutedims(x)
+    c = permutedims(M)
+    w = x .* 2.0
+    z = vcat(c, w .+ 1.0)
+    result = vec(z) .* size(z, 2)
+end
+@form PORTABLE joined_step_row begin
+    row = transpose([0.5])
+    w = x .* 2.0
+    z = vcat(row, w .+ 1.0)
+    result = vec(z) .* size(z, 2)
+end
+
 # A transposed array has no storage of its own.
 @form REFUSED no_output begin result = transpose(x) end
+@form REFUSED no_joined_output begin result = hcat(transpose(x), 1.0) end
 @form REFUSED no_tuple begin
     row = transpose(x)
     result = begin
@@ -390,6 +480,7 @@ end
 end
 
 status_of(::BoundsError) = 3
+status_of(::DimensionMismatch) = 1
 # The empty extremum is Julia's MethodError or ArgumentError by version; the
 # other ArgumentError here is `stack`'s of no rows.
 status_of(::MethodError) = 10
@@ -402,6 +493,7 @@ const CHECKED = raw"""
 template<class F> int rk_checked(F f) {
   try { f(); return 0; }
   catch (const std::out_of_range&) { return 3; }
+  catch (const std::invalid_argument&) { return 1; }
   catch (const std::runtime_error&) { return 10; }
   catch (...) { return 99; }
 }
@@ -445,6 +537,12 @@ struct MatrixOut; data::Ptr{Float64}; capacity::Int64; rows::Int64; cols::Int64;
     at_anchor = wave_basis(transpose(anchor), modes, center, width)
     shifted = transpose(center)
     lp = sum(vec(at_anchor) .* q) + shifted * q
+end
+
+@traceable stacked_row(G, a) = vcat(G, transpose([0.0, a, -a]))
+@kernel stacked(G::Matrix{Float64}, a::Float64) = begin
+    M::Matrix{Float64} = stacked_row(G, a)
+    return M
 end
 
 @testset "C++ transposed values" begin
@@ -494,6 +592,32 @@ end
                         status == 0 && length(value) == length(expected) && value ≈ expected
                     same || @info "C++ and native differ" runtime name n expected status value
                     @test same
+                end
+            end
+        end
+    end
+
+    # The report's kernel, whose result is a matrix port.
+    @testset "a row under a matrix as an output" begin
+        source = cpp_entry(stacked; name = :stacked).source
+        # The row is read where it lies: one array for the literal, one for the result.
+        @test count("filled_matrix<double>(", source) == 1
+        @test !occursin("rk_cpp::reshaped", source)
+        compiled([source]; flags = ["-fno-exceptions"]) do symbol
+            for (m, n) in ((2, 3), (0, 3), (5, 3), (2, 2))
+                G = reshape(collect(1.0:m*n), m, n)
+                expected = try prepare(stacked)(G, 0.5) catch err; err end
+                buffer = fill(-99.0, 3 * (m + 1))
+                GC.@preserve G buffer begin
+                    inputs = Ref((MatrixIn(pointer(G), m, n), 0.5))
+                    out = Ref(MatrixOut(pointer(buffer), length(buffer), -1, -1))
+                    status = ccall(symbol(:stacked), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, out)
+                    if expected isa Exception
+                        @test status == status_of(expected) == 1
+                    else
+                        @test status == 0 && (out[].rows, out[].cols) == size(expected) == (m + 1, 3)
+                        @test reshape(buffer, m + 1, 3) == expected
+                    end
                 end
             end
         end

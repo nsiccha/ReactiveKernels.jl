@@ -24,8 +24,8 @@ end
 _CppRowVector(vector) = _CppRowVector(vector, transpose)
 _cpp_value(ctx, ::_CppRowVector) = _cpp_error(ctx,
     "a transposed vector has no C++ storage of its own: it is translated where it is named, passed to a ",
-    "kernel or function, measured, indexed, reduced, or an operand of `*`, `vec`, `transpose`, `adjoint` or a ",
-    "dotted call; to return or store it, copy it with `permutedims(x)`")
+    "kernel or function, measured, indexed, reduced, or an operand of `*`, `vec`, `transpose`, `adjoint`, `vcat`, ",
+    "`hcat` or a dotted call; to return or store it, copy it with `permutedims(x)`")
 
 const _CPP_REAL_ELEMENTS = (Float64, Float32, Int64, Int32)
 
