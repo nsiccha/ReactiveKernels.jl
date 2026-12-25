@@ -50,7 +50,9 @@
   `Base.mapreduce(::typeof(f), op, ::Vector{Float64})`, which `sum(f, x)` calls, or
   `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
   The last is by a method of a type whose name the helper's code does
-  not show, and which comes from another package than the helper.
+  not show, and which comes from another package than the helper: `sum(m.w)` with a field
+  `w::AbstractVector{Float64}` that holds an array type of another package, whose
+  `getindex` writes.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as
