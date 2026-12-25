@@ -3,6 +3,9 @@
 ## Unreleased
 
 - `x = throw(e)` prints as a `throw` statement. Before, the module did not parse.
+- A matrix column or row read through `view` can stand under a dot, as in
+  `view(m, :, k) .+ 1`, and be stored into another matrix's column or row. A
+  broadcast reads it from a copy taken before its loop. Both were refused.
 
 ## 0.1.1
 
