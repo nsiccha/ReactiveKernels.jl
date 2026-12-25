@@ -75,7 +75,7 @@ end
             @test_throws P.exception(site) run_cut(enter, c, f, arguments...)
         end
     end
-    @test cuts == 28
+    @test cuts == 32
 end
 
 const add = FunctionCallee(:add, (x, delta) -> x + delta)
@@ -139,6 +139,73 @@ const zero_columns = FunctionCallee(:zero_columns, (col, n) -> zeros(eltype(col)
     end
     @test_throws ArgumentError f(0.0, 0.5, -1)
     @test_throws ArgumentError interpret(p, 0.0, 0.5, -1)
+end
+
+@testset "a counted loop that runs at least once" begin
+    case(name) = PROCEDURE_CASES[findfirst(k -> k.procedure.name === name, PROCEDURE_CASES)].procedure
+    calls(block, name) = sum(s -> (s isa Call && P.callee_name(s.callee) === name) + sum(b -> calls(b, name), P.blocks(s); init = 0), block; init = 0)
+    # Without a first pass of its own the round stands in the procedure once.
+    p = case(:rounds)
+    round, finish, none = p.body[3].yes[1].body, p.body[3].yes[2:end], p.body[3].no
+    @test calls(p.body, :gradient) == 1
+    twice = Procedure(:twice; inputs = [n => P.type_of(p, n) for n in p.inputs], p.outputs,
+        body = peeled_repeat(:steps; first = round, body = round, finish, empty = none, captured = :captured, positive = :any))
+    @test calls(twice.body, :gradient) == 2
+    for steps in 0:3
+        arguments = ([0.3, -1.2], [1.0, 0.5], 0.1, steps)
+        @test interpret(p, arguments...; externals = CASE_FUNCTIONS) == interpret(twice, arguments...; externals = CASE_FUNCTIONS)
+    end
+    # What only the passes make has no value before the loop, and one after it.
+    loop, facts = p.body[3].yes[1], liveness(p)[3].inner[1][1]
+    @test joined(loop, facts) == [:g, :p, :q, :value]
+    @test facts.before == Set([:captured, :q, :p, :h])
+    @test joined(p.body[3], liveness(p)[3]) == [:p, :q, :value]
+    @test inferred(case(:last_pass), Vector{Float64}, Int; externals = CASE_FUNCTIONS) ===
+        NamedTuple{(:last, :i),Tuple{Vector{Float64},Int}}
+    @test occursin("repeat captured, at least once\n", sprint(show, MIME("text/plain"), p))
+
+    # No pass at all is a failure of the loop itself.
+    q = case(:last_pass)
+    @test first(error_sites(q)) == P.REPEAT_NONE
+    for n in (0, -1)
+        @test_throws P.exception(P.REPEAT_NONE) interpret(q, [1.0], n; externals = CASE_FUNCTIONS)
+        @test_throws P.exception(P.REPEAT_NONE) compiled(q; externals = CASE_FUNCTIONS)([1.0], n)
+    end
+    for more in ((; first = 2), (; first = :n), (; until = :go), (; next = :n))
+        @test_throws ProcedureError Repeat(:n, Step[]; at_least_once = true, more...)
+    end
+    inputs = [:x => Float64, :flag => Bool, :n => Int]
+    # A plain loop may not run, also behind a test of its count, and a name that
+    # one arm of the body assigns has no value for certain.
+    @test_throws "`y` is read by" Procedure(:refused; inputs, outputs = :x, body = [Positive(:any, :n),
+        If(:any, [Repeat(:n, [Assign(:y, :x)]), Assign(:x, :y)])])
+    @test_throws "`y` is read by" Procedure(:refused; inputs, outputs = :x,
+        body = [Repeat(:n, [If(:flag, [Assign(:y, :x)])]; at_least_once = true), Assign(:x, :y)])
+    @test_throws "also carries [:y]" Procedure(:refused; inputs, outputs = :x,
+        body = [Repeat(:n, [Assign(:y, :x)]; at_least_once = true, carried = ()), Assign(:x, :y)])
+
+    # A gradient made for all items at once needs no array to be put into.
+    V, M = Vector{Float64}, Matrix{Float64}
+    all_gradients = External(:gradients; inputs = (M,), outputs = (V, M))
+    b = batched(p; whole = (:h, :steps), at_once = (; gradient = all_gradients))
+    @test !(:g_all in b.inputs)
+    functions = (; CASE_FUNCTIONS..., gradients = q -> (vec(-sum(abs2, q; dims = 1) / 2), -q))
+    q0, p0 = [0.3 1.0; -1.2 0.5], [1.0 0.0; 0.5 -0.25]
+    for steps in (0, 1, 3)
+        given = Dict(:items => 2, :q_all => q0, :p_all => p0, :h => 0.1, :steps => steps, :value_all => zeros(2))
+        items = [interpret(p, q0[:, k], p0[:, k], 0.1, steps; externals = CASE_FUNCTIONS) for k in 1:2]
+        @test interpret(b, (given[n] for n in b.inputs)...; externals = functions) ==
+            (q = stacked_items([r.q for r in items]), p = stacked_items([r.p for r in items]), value = [r.value for r in items])
+    end
+
+    # Passes that a target may run together still need one.
+    doubled = Procedure(:doubled; inputs = [:xs => V, :n => Int], outputs = :xs, body = [Repeat(:n,
+        [ReadSlice(:x, :xs, :k; dimension = 1), Call(:x, add, (:x, :x)), ReplaceSlice(:xs, :xs, :k, :x; dimension = 1)];
+        index = :k, at_least_once = true)])
+    together = run_together(doubled)
+    @test only(together.body).independent && only(together.body).at_least_once
+    @test interpret(together, [1.0, 2.0], 2) == [2.0, 4.0]
+    @test_throws P.exception(P.REPEAT_NONE) interpret(together, [1.0, 2.0], 0)
 end
 
 @testset "slices, a record result and the three failures" begin

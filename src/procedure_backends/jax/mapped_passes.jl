@@ -149,7 +149,7 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
     carried, place, body = joined(s, live), "the loop over `$(s.count)`", s.body
     _sized(w, scope, carried, place)
     count, C = _id(w, s.count), type_of(w.procedure, s.count)
-    _check!(w, out, indent, scope, count * " >= 0", REPEAT_COUNT)
+    _check_count!(w, out, indent, scope, s)
     arrays = _sliced(w, scope, s, carried)
     own = Symbol[a.name for a in arrays if a.own]
     replacements = Dict(a.name => _replacement(w, scope, s, a) for a in arrays if a.written && !a.own)

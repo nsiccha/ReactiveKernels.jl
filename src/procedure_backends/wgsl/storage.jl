@@ -100,6 +100,53 @@ const _Real32 = Union{Float32,Float64}
 @noinline is_infinite(x::T) where {T} = Base.compilerbarrier(:const, false)::Bool
 @on_gpu Base.isinf(x::T) where {T<:_Real32} = is_infinite(x)
 @on_gpu Base.isfinite(x::T) where {T<:_Real32} = !is_infinite(x) & (x == x)
+# A `Float64` of the kernel is a number of 32 bits here, so its smallest normal
+# number and its largest are those of 32 bits. A guard such as
+# `abs(c) >= floatmin(c)`, which the lowering of a summed plate puts in front of
+# a shared factor, then asks on the device what it asks in Julia; the 64-bit
+# numbers themselves are ones that 32 bits cannot hold. A pair has the same largest
+# number here, though it can be larger by half the last digit of 32 bits:
+# `logrising.jl` asks `floatmax(a) > floatmax(Float32)` whether a number has a wider
+# range than 32 bits, and a pair has not.
+@on_gpu Base.floatmin(::Type{Float64}) = Float64(floatmin(Float32))
+@on_gpu Base.floatmax(::Type{Float64}) = Float64(floatmax(Float32))
+# Julia's `inv` of a complex number without its short way, which squares the larger
+# part from `sqrt(floatmin / 2)` on: such a square can be below the smallest normal
+# number, and a device takes it for 0. The rest is Julia's text (`complex.jl`), so the
+# signs of zeros are Julia's. The division `one(w) / w` is no way out: it keeps a call
+# (`scaling_cdiv`), which is refused, and gives other signs.
+@on_gpu Base.inv(w::ComplexF64) = _device_inverse(w)
+@inline function _device_inverse(w::ComplexF64)
+    c, d = reim(w)
+    # Julia has `flipsign(-0.0, d)` here, which takes the 64 bits of `d` apart. This is
+    # the same number for every `d`.
+    (isinf(c) | isinf(d)) && return complex(copysign(0.0, c), copysign(0.0, -d))
+    absc, absd = abs(c), abs(d)
+    cd = ifelse(absc > absd, absc, absd)
+    ϵ = eps(Float64)
+    bs = 2 / (ϵ * ϵ)
+    s = 1.0
+    if cd >= floatmax(Float64) / 2
+        c *= 0.5; d *= 0.5; s = 0.5
+    elseif cd <= 2floatmin(Float64) / ϵ
+        c *= bs; d *= bs; s = bs
+    end
+    if absd <= absc
+        p, q = Base.robust_cinv(c, d)
+    else
+        q, p = Base.robust_cinv(-d, -c)
+    end
+    ComplexF64(p * s, q * s)
+end
+# A device takes a number below the smallest normal one for 0, where Julia keeps some
+# of its digits. The check of a summed plate's sum of squares rests on those digits
+# (`_plate_square_sum_usable` in `summed_plate_factors.jl`), so here it asks for more.
+# Each square that became 0 was below 2^-126. From 2^-100 a cell on, all of them
+# together are less than a quarter of the last digit of the sum.
+@on_gpu @inline _plate_square_sum_usable(partial::Float32, count, term::Float32, factor::Float32) =
+    isfinite(partial) && partial >= count * 7.888609f-31
+@in_singles @inline _plate_square_sum_usable(partial::Float64, count, term::Float64, factor::Float64) =
+    isfinite(partial) && partial >= count * 0x1p-100
 @in_singles Base.exp(x::T) where {T<:_Real32} = Builtin{:exp}()(x)
 @in_singles Base.exp2(x::T) where {T<:_Real32} = Builtin{:exp2}()(x)
 @in_singles Base.exp10(x::T) where {T<:_Real32} = Builtin{:pow}()(T(10), x)

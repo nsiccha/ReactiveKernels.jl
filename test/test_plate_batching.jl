@@ -52,6 +52,15 @@ end
     return dens
 end
 
+# Two shared matrices in front of the cell's vector.
+@kernel low_rank(U::Matrix{Float64}, V::Matrix{Float64}, x::Vector{Vector{Float64}}, a::Float64) = begin
+    out = plate(x) do c
+        sum(abs2, a * U * V' * c)
+    end
+    total = sum(out)
+    return total
+end
+
 # The field itself, a vector per cell.
 @kernel rows(θ::Vector{Float64}, frequency::Matrix{Float64}, coordinates::Vector{Vector{Float64}},
              C::Int) = begin
@@ -217,6 +226,20 @@ end
     @test _batched(prepared)
     @test _selecting(B.mixed, args)
     @test _close(prepared(args...), baseline(args...))
+end
+
+@testset "shared matrices apply to the cells' vectors from the right" begin
+    n, r = 1500, 3
+    U = [sin(i * j) for i in 1:n, j in 1:r]
+    V = [cos(i + j) for i in 1:n, j in 1:r]
+    x = [[sin(i * k / 7) for i in 1:n] for k in 1:20]
+    args = (U, V, x, 0.5)
+    prepared = prepare(B.low_rank; exemplars = args)
+    @test _batched(prepared)
+    @test prepared(args...) ≈ sum(sum(abs2, 0.5 * (U * (V' * c))) for c in x) rtol = 1e-10
+    # `U * V'` alone would take n * n numbers.
+    prepared(args...)
+    @test @allocated(prepared(args...)) < 8 * n * n / 4
 end
 
 @testset "a partition runs its rows batched" begin

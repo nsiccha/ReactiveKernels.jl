@@ -75,6 +75,7 @@ const PROCEDURE_CASES = let
     scale_index = open_call(:scale_index, (V, Int), V)
 
     negative = ErrorSite(:argument, "repeat count must be nonnegative")
+    none = ErrorSite(:argument, "repeat count must be positive")
     out_of_range = ErrorSite(:argument, "indexed storage index is out of range")
     wrong_axes = ErrorSite(:dimension, "replacement slice axes")
     no_case = ErrorSite(:argument, "switch selector is out of range")
@@ -102,6 +103,20 @@ const PROCEDURE_CASES = let
                     finish = [step], empty = [Literal(:x, -1.0)], captured = :captured, positive = :any)),
             [(0.0, 0.5, count) for count in 0:4];
             failures = [(0.0, 0.5, -1) => negative]),
+        # The same without a first pass of its own: a number and a vector that only
+        # the passes make are read after the last one.
+        ProcedureCase(Procedure(:rounds; inputs = [:q => V, :p => V, :h => Float64, :steps => Int], outputs = (:q, :p, :value),
+                body = peeled_repeat(:steps; body = [Call(:q, drift, (:q, :p, :h)), Call((:value, :g), gradient, :q),
+                        Call(:p, kick, (:p, :g, :h))],
+                    finish = [Call(:p, kick, (:p, :g, :h))], empty = [Literal(:value, -1.0)], captured = :captured, positive = :any)),
+            [(q, p, 0.1, steps) for steps in (0, 1, 7)];
+            failures = [(q, p, 0.1, -1) => negative]),
+        # A loop that runs at least once and hands on nothing but what a pass
+        # makes, its index among it.
+        ProcedureCase(Procedure(:last_pass; inputs = [:q => V, :n => Int], outputs = (:last, :i),
+                body = [Repeat(:n, [Call(:last, scale_index, (:q, :i))]; index = :i, at_least_once = true)]),
+            [(q, n) for n in (1, 3)];
+            failures = [(q, 0) => none]),
         # A zero-based row read, scaled and written back; several results.
         ProcedureCase(Procedure(:rows; inputs = [:bank => M, :level => Int, :factor => Float64],
                 outputs = (:bank, :total, :row), output_names = (:bank, :sum, :row),

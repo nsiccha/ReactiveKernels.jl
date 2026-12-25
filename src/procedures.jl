@@ -21,7 +21,7 @@ export Procedure, Variable, ProcedureError, ErrorSite,
        Callee, External, FunctionCallee, Mapped,
        callees, externals, callables, interpret, Reserved, blank_value, liveness, joined, julia_function,
        assigned_in, while_state, Known, static_names, unknown_sizes, sites, error_sites,
-       REPEAT_COUNT, SLICE_RANGE, SLICE_AXES, SWITCH_RANGE, MAPPED_EMPTY, MAPPED_LENGTHS, MAPPED_RESULTS, INDEPENDENT_PASSES,
+       REPEAT_COUNT, REPEAT_NONE, SLICE_RANGE, SLICE_AXES, SWITCH_RANGE, MAPPED_EMPTY, MAPPED_LENGTHS, MAPPED_RESULTS, INDEPENDENT_PASSES,
        with_body, update_in_place, slice_copies, cut_at, Cut, CutCall, run_cut, batched, run_together, loops_in_order,
        # What a printer reads besides the steps themselves.
        blocks, reads, writes, type_of, callee_name, output_types,

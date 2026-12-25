@@ -85,6 +85,23 @@ end
     total = sum(b[1] .* loggamma.(y .+ 1)) + b[2] * sum(sqrt.(total_data1))
     return total
 end
+# A plate and a statement whose own names are generated, as models built by a program have
+# them (`gensym`). The part's name then holds the generated one's counter in the middle.
+@kernel generated_cells(b::V, x::V, y::Vector{Int}) = begin
+    var"##terms#371" = plate(x, y, Ref(b)) do x, y, b
+        y * b[1] * loggamma(x + 3.0) - b[2] * loggamma(y + 1.0)
+    end
+    var"##terms#372" = plate(x, y, Ref(b)) do x, y, b
+        b[2] * x * loggamma(y + 2.5)
+    end
+    total = sum(var"##terms#371") + sum(var"##terms#372")
+    return total
+end
+@kernel generated_statement(b::V, x::V, y::Vector{Int}) = begin
+    var"##eta#9" = b[1] .* loggamma.(y .+ 1) .+ b[2] .* x
+    total = sum(var"##eta#9")
+    return total
+end
 check("a Poisson likelihood", poisson, (B, X, Y), (:b, :X, :y))
 check("two parts", two_parts, (B, X, Y), (:b, :X, :y))
 check("normal equations", normal_equations, (B, X, Y), (:b, :X, :y))
@@ -96,6 +113,8 @@ for (name, k) in ("a cell" => cells, "a named cell value" => named_cells)
     check("$name, columns that do not fit", k, (B, X[:, 2], COUNTS[1:3]), (:b, :x, :y))
 end
 check("two plates", two_plates, (B, X[:, 2], COUNTS), (:b, :x, :y))
+check("plates with generated names", generated_cells, (B, X[:, 2], COUNTS), (:b, :x, :y))
+check("a statement with a generated name", generated_statement, (B, X[:, 2], COUNTS), (:b, :x, :y))
 check("a part of a branch", guarded, (B, [1.5, -1.0, 0.5]), (:b, :x))
 check("a part that throws", throwing, (B, [1.5, -1.0]), (:b, :y))
 check("a size of data", sized, (B, Y), (:b, :y))
@@ -110,12 +129,18 @@ kernel_text(k, have) = split(jax_source(k; have, want = :total, data = have[2:en
 @testset "$name leaves the functions" for (name, k, have, gone) in (
         ("a part", poisson, (:b, :X, :y), "gammaln"), ("two parts", two_parts, (:b, :X, :y), "gammaln"),
         ("a cell's part", cells, (:b, :x, :y), "gammaln"),
-        ("a cell's value", named_cells, (:b, :x, :y), "gammaln"), ("a part of each plate", two_plates, (:b, :x, :y), "gammaln"))
+        ("a cell's value", named_cells, (:b, :x, :y), "gammaln"), ("a part of each plate", two_plates, (:b, :x, :y), "gammaln"),
+        ("a part of a plate with a generated name", generated_cells, (:b, :x, :y), "gammaln"),
+        ("a part of a statement with a generated name", generated_statement, (:b, :x, :y), "gammaln"))
     @test !occursin(Regex("\\b$gone\\b"), kernel_text(k, have))
 end
 @testset "a plate's part has the plate's name" begin
     text = jax_source(cells; have = (:b, :x, :y), want = :total, data = (:x, :y)).text
     @test occursin("terms_data1", text) && !occursin("plate_value__", text)
+end
+@testset "the module's text does not hold a generated name's counter" begin
+    text = jax_source(generated_cells; have = (:b, :x, :y), want = :total, data = (:x, :y)).text
+    @test occursin("terms_data1", text) && !occursin(r"terms_*37[12]", text)
 end
 # The functions no longer take these inputs, so `prepare_data` checks their shape.
 @kernel only_parts(b::V, Xs::Vector{M}, y::V, k::Float64) = begin

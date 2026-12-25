@@ -133,6 +133,12 @@ function _cell_positions!(state::CompiledReactiveState, source, index)
     empty!(positions)
     if index isa Union{Integer,CartesianIndex}
         _push_cell_position!(positions, source, index)
+    elseif index isa AbstractArray{Bool}
+        # A mask names the elements it holds `true` for, as in `source[index]`.
+        checkbounds(source, index)
+        for (k, chosen) in enumerate(index)
+            chosen && push!(positions, k)
+        end
     else
         for i in index
             _push_cell_position!(positions, source, i)
@@ -141,6 +147,8 @@ function _cell_positions!(state::CompiledReactiveState, source, index)
     positions
 end
 
+_push_cell_position!(positions, source, i::Bool) = throw(ArgumentError(
+    "an index of touch! or mutate! is an integer or a CartesianIndex; got $i"))
 function _push_cell_position!(positions, source, i::Integer)
     checkbounds(source, i)
     push!(positions, i - first(LinearIndices(source)) + 1)

@@ -722,7 +722,8 @@ const _JAX_HOLDING_CALLS = (identity, tuple, NamedTuple, merge, getindex, getfie
                             ifelse, something, reverse, Pair, ∘, Base.Fix1, Base.Fix2)
 # Functions that call none of their arguments.
 const _JAX_CALLING_NONE = (identity, tuple, NamedTuple, merge, getfield, getproperty, ifelse, something, coalesce, Pair, copy, vec,
-                           reshape, vcat, hcat, view, length, size, axes, eachindex, similar, zero, +, -, *, /)
+                           reshape, vcat, hcat, view, length, size, axes, eachindex, similar, zero, +, -, *, /,
+                           isa, ===, !==, ==, !=, isequal, <, <=, >, >=)
 # Whether the call of `f` hands no array to a function that it is given. One of Base with
 # one argument, `sum(c)`, has no array to give to it.
 _jax_calls_none(f, arguments) = _any_of(g -> g === f, _JAX_CALLING_NONE) ||

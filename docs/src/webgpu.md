@@ -4,7 +4,7 @@
 
 The word *shader* is older than this use. A WebGPU *compute shader* draws nothing: it takes arrays and returns arrays, like a CUDA kernel. It is how a web page calculates on the graphics card.
 
-Use it to simulate many items at once in a browser. It has no gradients and only 32-bit numbers. For 64 bits in a browser, or for a few items, generate [WebAssembly](cpp-bindings.md) instead. On your own machine use [JAX](jax.md) or the [device form](procedures.md), which run on a graphics card with 64 bits.
+Use it to simulate many items at once in a browser. It has only 32-bit numbers. For a gradient, print what `ReactiveKernelsDerivatives` writes: `wgsl_source(gradient_kernel(density; active = :q), q, data)`. For 64 bits in a browser, or for a few items, generate [WebAssembly](cpp-bindings.md) instead. On your own machine use [JAX](jax.md) or the [device form](procedures.md), which run on a graphics card with 64 bits.
 
 ## A kernel
 
@@ -93,7 +93,7 @@ With two compartments, seven doses and 481 times, a kernel in this form had a la
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and gradients. An array of an item is an `AbstractVector` and no `Vector`, so code that needs a `Vector` is refused too, such as `Vector{Float64}[x]`, or `x isa Vector` in a kernel. A function that a kernel calls [is not read for such questions](procedures.md).
+The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and automatic differentiation. An array of an item is an `AbstractVector` and no `Vector`, so code that needs a `Vector` is refused too, such as `Vector{Float64}[x]`, or `x isa Vector` in a kernel. A function that a kernel calls [is not read for such questions](procedures.md).
 
 Loops, branches, comprehensions, plates, scans, broadcasts, nested reductions and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, `LowerTriangular` and `UpperTriangular` included, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number, as in `(sin, cos)[k](x)`.
 

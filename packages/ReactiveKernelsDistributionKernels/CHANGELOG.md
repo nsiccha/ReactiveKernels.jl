@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.52
+## 0.1.53
 
 - **Fixed:** the slope of three laws was wrong at single numbers, where a law holds
   a parameter at a limit of `Float64`: the negative binomial's in `log_r` was 0 at
@@ -8,6 +8,19 @@
   Weibull's in `log_k` was 1 at `log_k = 709.782712893384`, and a location-scale
   law's in `log_scale` missed a term at `log_scale = -1419.565425786768`. The values
   there and the slopes beside these numbers were right.
+
+## 0.1.52
+
+- `categorical_logit` and `categorical_logit_ref` compute their normalizer once
+  for all observations that share the logits.
+- `beta` from a mean logit and a precision computes its normalizer once for all
+  observations that share them.
+- `geometric(1.0).logpdf(0)` is 0 (it was NaN), and `lkj_corr_cholesky` of a
+  1 x 1 factor is 0.
+- The tails of `binomial` and its zero-inflated form keep a success probability
+  below 1e-16: `binomial(10, 1e-17).ccdf(0)` is 1e-16 (it was 0).
+- `standard_student_t(Inf).quantile(p)` is the normal quantile (it never
+  returned).
 
 ## 0.1.51
 
