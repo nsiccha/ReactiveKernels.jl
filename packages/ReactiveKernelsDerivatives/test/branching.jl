@@ -62,6 +62,17 @@ end
         r * r
     end
 end
+# An entry that only one arm reads, and that need not be there for the other.
+@kernel third_or_first(q::V, k::Int) = begin
+    a = k > 0 ? q[3] * 2 : q[1] * q[1]
+    lp = a * q[2]
+end
+@kernel first_or_none(q::V, k::Int) = begin
+    lp = k > 0 ? q[1] * 2 : T(k)
+end
+@kernel first_or_failure(q::V, k::Int) = begin
+    lp = k > 0 ? q[1] * q[2] : throw(DomainError(k))
+end
 # A function under a name, a tuple without parts, and calls that nobody reads.
 @kernel after_a_check(q::V, k::Int) = begin
     lp = begin

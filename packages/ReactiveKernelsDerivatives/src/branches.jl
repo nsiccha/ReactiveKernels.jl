@@ -207,7 +207,8 @@ function partials_beside!(w::Sweep, s::Choice, k::Int)
     T = b.types[s.names[k]]
     seed = Any[j == k ? 1 : nothing for j in eachindex(s.names)]
     arms = map(block -> arm_backwards(w, s, block, seed), (s.yes, s.no))
-    # A number, or an entry of an array at a place that is known outside.
+    # A number, or an entry of an array at a place that is known outside and that
+    # is read whichever arm runs.
     reached = Any[]
     for arm in arms
         for x in keys(arm.sweep.whole)
@@ -224,6 +225,11 @@ function partials_beside!(w::Sweep, s::Choice, k::Int)
         end
     end
     unique!(reached)
+    # An entry that one arm alone reads may not be there when the other one runs.
+    for (x, index) in reached, arm in arms
+        index === nothing || arm.throws !== nothing ||
+            any(((_, read),) -> read == index, get(arm.sweep.entries, x, ())) || return false
+    end
     sort!(reached; by = string)
     blocks = map(arms, (s.yes, s.no)) do arm, block
         inside = arm.sweep.b
