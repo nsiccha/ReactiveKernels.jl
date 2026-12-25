@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.329
+
+- **Fixed:** a `jax_source` module can read the rows of a plate inside a cell when
+  every row is as long as a row of that outer cell. An example is `sites[q][j]`
+  with `sites = plate(ks) do k; k .* t; end` inside `plate(ts) do t`. The module
+  passed one length for all rows where a read takes one per row, and the call
+  raised `IndexError: tuple index out of range`. The same holds for such rows
+  passed to another plate, and for rows as long as one shared row (`k .* ts[1]`).
+
 ## 0.2.328
 
 - `prepare_nonallocating`: a row or column of an input vector, `permutedims(x)`,
