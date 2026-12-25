@@ -236,6 +236,31 @@ end
 @kernel normal_for_a_matrix(q::V, X::Matrix{Float64}, y::V) = begin
     lp = law_of_all(X, q[1], q[2])
 end
+# Here something else still reads the entries of the sum, or a step of them, and does not
+# do so by the name that the sum reads.
+of_a_row(y, m) = ifelse(m > 0, y - m, y + m)
+total_of(y, m) = sum(ifelse.(m > 0, y .- m, y .+ m))
+half_squares(u, v) = 0.5 * sum(abs2.(u)) + v
+written_out(y, m, s) = (x = of_a_row.(y, m); sum(ifelse.(m > 0, y .- m, y .+ m)) + s * sum(abs2.(x)))
+named_again(y, m, s) = (x = of_a_row.(y, m); cells = ifelse.(m > 0, y .- m, y .+ m); sum(cells) + s * sum(abs2.(x)))
+in_another(y, m, s) = (x = of_a_row.(y, m); s * total_of(y, m) + sum(abs2.(x)))
+beside_it(y, m, s) = (x = of_a_row.(y, m); s * half_squares(x, total_of(y, m)))
+step_of_it(y, m, s) = (cells = of_a_row.(y, m); s * half_squares(y .- m, sum(cells)))
+for name in (:written_out, :named_again, :in_another, :beside_it, :step_of_it)
+    @eval @kernel $(Symbol(:sum_, name))(q::V, X::Matrix{Float64}, y::V) = begin
+        lp = $name(y, q[1], q[2])
+    end
+end
+@kernel sum_chained(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = (a = cells = normal(q[1], q[2]).logpdf.(y); sum(cells) + 0.5 * sum(abs2.(a)))
+end
+@kernel sum_step_in_the_graph(q::V, X::Matrix{Float64}, y::V) = begin
+    m = q[1]
+    cells = of_a_row.(y, m)
+    u = y .- m
+    total = sum(cells)
+    lp = q[2] * total - 0.5 * sum(abs2.(u))
+end
 # A constant that throws: only where there is a row.
 @kernel scale_below_zero(q::V, X::Matrix{Float64}, y::V) = begin
     lp = sum(logged.(y, -1.0)) * q[1]

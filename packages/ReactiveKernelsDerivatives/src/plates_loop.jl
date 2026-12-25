@@ -97,8 +97,10 @@ function dotted_for_this(s::Scope, x::Symbol)
     length(given) == 1 && mentions(s.body, x) == 2 && dotted_for_this(s, only(given))
 end
 mentions(ex, x::Symbol) = ex isa Expr ? sum(Int[mentions(a, x) for a in ex.args]) : ex === x ? 1 : 0
-assigned_to(ex, x::Symbol) = !(ex isa Expr) ? Any[] :
-    Any[ex.head === :(=) && ex.args[1] === x ? Any[ex.args[2]] : Any[]; [a for e in ex.args for a in assigned_to(e, x)]]
+# What the statements of blocks assign to `x`. The value of any other assignment, as in
+# `a = x = f.(y)` or at the end of a block, can be read without the name.
+assigned_to(ex, x::Symbol) = !(ex isa Expr) ? Any[] : Any[a for (k, e) in enumerate(ex.args)
+    for a in (ex.head === :block && k < length(ex.args) && Meta.isexpr(e, :(=), 2) && e.args[1] === x ? Any[e.args[2]] : assigned_to(e, x))]
 
 # Whether one recipe alone reads the value `v`, which another one gives, and under one name.
 function read_by_one(p, values, v)

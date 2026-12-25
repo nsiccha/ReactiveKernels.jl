@@ -75,6 +75,8 @@ mutable struct Builder
     # Set while the cell of a plate is written, where no loop can stand.
     in_cells::Bool
     # How the last dotted call can be written as one loop instead, if that does better in a sum.
+    # Forgotten where something other than that sum may come to hold its value or a step of it:
+    # when a step is found again, and before another value is worked out.
     as_a_loop::Any
 end
 Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing)
@@ -161,7 +163,11 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     moves = b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
     # A step of a rule carries no gradient, so it does not answer a call that needs one.
     skipped = known !== nothing && moves && (carries(b.types[known]) || is_followed(b.types[known])) && !is_active(b, known)
-    known === nothing || skipped || return known
+    if known !== nothing && !skipped
+        # Two places read it now, so no loop may take its step away.
+        b.as_a_loop = nothing
+        return known
+    end
     Union{} in types && refuse("an operand of ", show_call(ref, dotted), " always throws")
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :

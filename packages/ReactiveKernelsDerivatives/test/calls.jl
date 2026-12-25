@@ -520,7 +520,9 @@ end
         (:normal_with_a_known_scale, [0.5, 2.5, -1.0]),
         (:normal_for_all, [0.5, 2.5, -1.0]), (:normal_for_all_weighted, [0.5, 2.5, -1.0]),
         (:normal_for_all_in_steps, [0.5, 2.5, -1.0]), (:normal_for_all_in_helpers, [0.5, 2.5, -1.0]), (:normal_for_all_in_a_helper, [0.5, 2.5, -1.0]),
-        (:normal_for_all_named, [0.5, 2.5, -1.0]), (:normal_for_all_twice, [0.5, 2.5, -1.0]), (:normal_for_a_matrix, [0.5, 2.5, -1.0]),
+        (:normal_for_all_named, [0.5, 2.5, -1.0]), (:normal_for_all_twice, [0.5, 2.5, -1.0]), (:sum_written_out, [0.5, 2.5, -1.0]), (:sum_named_again, [0.5, 2.5, -1.0]), (:sum_in_another, [0.5, 2.5, -1.0]), (:sum_beside_it, [0.5, 2.5, -1.0]),
+        (:sum_step_of_it, [0.5, 2.5, -1.0]), (:sum_chained, [0.5, 2.5, -1.0]), (:sum_step_in_the_graph, [0.5, 2.5, -1.0]),
+        (:normal_for_a_matrix, [0.5, 2.5, -1.0]),
         (:binomial_of_a_line, [0, 3, 7]), (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
         # One side of the law's branch can throw: a loop runs only the one that is taken.
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))

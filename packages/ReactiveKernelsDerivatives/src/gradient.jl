@@ -197,6 +197,7 @@ end
 function recipe!(b::Builder, p, values, r::Recipe)
     inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
     flows = any(a -> is_active(b, a), inputs)
+    b.as_a_loop === nothing || any(a -> a === b.as_a_loop.value, inputs) || (b.as_a_loop = nothing)
     before = mark(b)
     results = try
         statement = recipe_statement(r)

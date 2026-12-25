@@ -68,6 +68,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :(=)
         name = args[1] isa Symbol ? args[1] : Meta.isexpr(args[1], :(::), 2) ? args[1].args[1] : nothing
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
+        b.as_a_loop = nothing
         value = lower!(b, s, args[2])
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = with_local_type!(b, s, name, value)
@@ -226,10 +227,13 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
+        b.as_a_loop = nothing
         return write!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[lower!(b, s, args[2])], true)))
     end
+    in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
+    in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
     atoms = Any[lower!(b, s, a) for a in args]
-    f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1]) && (atoms[1] = for_a_sum!(b, atoms[1]))
+    in_a_sum && (atoms[1] = for_a_sum!(b, atoms[1]))
     apply!(b, f, ref, atoms, dotted)
 end
 
