@@ -804,7 +804,23 @@ struct _CppEqual
     x::Any
 end
 Base.:(==)(a::_CppEqual, b::_CppEqual) = a.x === b.x || _cpp_same_value(a.x, b.x)
-Base.hash(a::_CppEqual, h::UInt) = hash(a.x, h)
+Base.hash(a::_CppEqual, h::UInt) = _cpp_hash(a.x, h)
+# The hash that agrees with `_cpp_same_value`, over the same parts. A function
+# written in source hashes here by its body, not through a `Base.hash` method:
+# such a method on a subtype of `Function` answers some calls of `hash` with a
+# `Function` or an untyped value, so loading RK would invalidate every package's
+# cached code with such a call, Enzyme's and GPUCompiler's above all.
+_cpp_hash(x, h::UInt) = hash(x, h)
+_cpp_hash(x::Expr, h::UInt) = _cpp_hash_each(x.args, hash(x.head, h))
+_cpp_hash(x::QuoteNode, h::UInt) = _cpp_hash(x.value, hash(:quote, h))
+_cpp_hash(x::Union{Tuple,NamedTuple}, h::UInt) = _cpp_hash_each(x, h)
+_cpp_hash(x::AbstractArray, h::UInt) = isbitstype(eltype(x)) ? hash(x, h) : _cpp_hash_each(x, hash(size(x), h))
+function _cpp_hash_each(xs, h::UInt)
+    for x in xs
+        h = _cpp_hash(x, h)::UInt
+    end
+    h
+end
 _cpp_same_value(a, b) = typeof(a) === typeof(b) && _cpp_same_typed(a, b)
 _cpp_same_typed(a::Expr, b::Expr) = a.head === b.head && length(a.args) == length(b.args) &&
     all(i -> _cpp_same_value(a.args[i], b.args[i]), eachindex(a.args))
@@ -4247,10 +4263,19 @@ Emission.translated_type(::_CppStableScope, x) = _cpp_operand_type(x)
 # so `log(exp(u))`, and `log(v)` of `v = exp(u)`, are computed as native
 # computes them. The rewritten expression is lowered over the values it reads;
 # the helpers it calls (`_rk_log_of`, …) lower from their recorded sources.
-# Re-reading a producer's operand is safe: an operand's storage passes on only
-# through a `copy` (`_cpp_pass_storage!`), which no rule reads through.
+# The recipe then reads a producer's operand after the producer did, so that
+# read counts for the operand (`_cpp_plan_reads`): its storage may not pass on
+# to the producer's result.
 # `nothing` when no rule applies: the recipe lowers as written.
 function _cpp_stable_recipe(ctx, scope, plan::Plan, recipe::Recipe, args, captures)
+    stable = _cpp_stable_form(scope, plan, recipe, args)
+    stable === nothing && return nothing
+    (; expr, names, values, mod) = stable
+    _cpp_lambda(ctx, expr; locals = Dict{Symbol,Any}(_zip(names, values)), mod, captures, arguments = names)
+end
+# The rewritten expression of `recipe` with the names and values it reads and
+# its module, or `nothing` when no rule applies.
+function _cpp_stable_form(scope, plan::Plan, recipe::Recipe, args)
     _simplify() || return nothing
     view = _stable_view(recipe)
     view === nothing && return nothing
@@ -4263,9 +4288,25 @@ function _cpp_stable_recipe(ctx, scope, plan::Plan, recipe::Recipe, args, captur
     # of it.
     reads = _rw_reads!(Dict{Symbol,Int}(), stable.expr)
     read = [get(reads, name, 0) > 0 for name in stable.names]
-    names = stable.names[read]
-    _cpp_lambda(ctx, stable.expr; locals = Dict{Symbol,Any}(_zip(names, stable.values[read])),
-                mod = stable.mod, captures, arguments = names)
+    (; stable.expr, names = stable.names[read], values = stable.values[read], stable.mod)
+end
+
+# The scope that names the graph values a stable form reads, before any of them
+# is lowered. Without their types, a typed local that might round its value is
+# taken to hold it unchanged (`_stable_rounds`), so a form is never missed.
+struct _CppStableReads end
+Emission.translated_value(::_CppStableReads, ::Graph, v::Value) = v
+Emission.enclosing_value(::_CppStableReads, ::Graph, ::Value) = nothing
+_stable_rounds(::_CppStableReads, ::Recipe, values) = false
+# The values that `recipe` reads in its stable form beside its inputs: operands
+# of the recipes that computed those inputs.
+function _cpp_stable_operands(plan::Plan, recipe::Recipe)
+    id(v) = canon_id(plan.graph, v.id)
+    any(v -> haskey(plan.producer, id(v)), recipe.inputs) || return ()
+    stable = _cpp_stable_form(_CppStableReads(), plan, recipe, Any[recipe.inputs...])
+    stable === nothing && return ()
+    inputs = Set{ValueId}(id(v) for v in recipe.inputs)
+    unique(id, Value[v for v in stable.values if !(id(v) in inputs)])
 end
 
 # A source record is lowered from its generated body, the code native runs.
@@ -4526,11 +4567,16 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
     Any[_cpp_current(ctx, _cpp_value(ctx, values[canon_id(plan.graph, v.id)]), v.name) for v in plan.want]
 end
-# How many times the plan's recipes and WANTs read each value.
+# How many times the plan's recipes and WANTs read each value. A recipe that
+# lowers in its stable form reads operands of its producers too: `log.(b)` of
+# `b = exp.(a)` reads `a`, after `exp.(a)` did.
 function _cpp_plan_reads(plan)
     reads = Dict{ValueId,Int}()
     read!(v) = (id = canon_id(plan.graph, v.id); reads[id] = get(reads, id, 0) + 1)
-    _each(r -> _each(read!, r.inputs), plan.recipes)
+    _each(plan.recipes) do r
+        _each(read!, r.inputs)
+        _each(read!, _cpp_stable_operands(plan, r))
+    end
     _each(read!, plan.want)
     reads
 end

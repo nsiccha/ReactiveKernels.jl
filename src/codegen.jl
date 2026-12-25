@@ -11396,6 +11396,8 @@ _nest_own_names(target, names) =
 # The variables a loop binds, in their order.
 function _nest_variables!(names::Vector{Symbol}, target)
     target isa Symbol && push!(names, target)
+    # Inference then knows `target.args`: JSON extends `foreach`.
+    target isa Expr || return names
     Meta.isexpr(target, :(::), 2) && _nest_variables!(names, target.args[1])
     Meta.isexpr(target, (:tuple, :parameters)) && foreach(a -> _nest_variables!(names, a), target.args)
     names

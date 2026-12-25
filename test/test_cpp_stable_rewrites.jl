@@ -46,9 +46,84 @@ end
 @kernel cs_log_sum(x::Vector{Float64}) = begin out::Float64 = log(sum(exp.(x))) end
 @kernel cs_log_sum32(x::Vector{Float32}) = begin out::Float32 = log(sum(exp.(x))) end
 
+# An array only `a` holds, which the stable form of a later statement reads
+# after `exp.(a)` did: portable C++ may not write that result over it (snag
+# `cpp-portable-mod-3e444921`: `cs_held` was `sum(exp.(x))`).
+@kernel cs_held(x::Vector{Float64}) = begin
+    a::Vector{Float64} = x .* 1.0
+    b::Vector{Float64} = exp.(a)
+    c::Vector{Float64} = log.(b)
+    out::Float64 = sum(c)
+end
+@kernel cs_held_log1p(x::Vector{Float64}) = begin
+    a = x .* 1.0
+    b = exp.(a)
+    c = log1p.(b)
+    out::Float64 = sum(c)
+end
+# Read again inside a difference, and through a second name of the result.
+@kernel cs_held_shift(x::Vector{Float64}) = begin
+    a = x .* 1.0
+    d = x .* 0.5
+    b = exp.(a .- d)
+    out::Float64 = sum(log.(b))
+end
+@kernel cs_held_renamed(x::Vector{Float64}) = begin
+    a = x .* 1.0
+    b = logistic.(a)
+    p::Vector{Float64} = b
+    c = log1p.(.-p)
+    out::Float64 = sum(c)
+end
+# The input of a called kernel, which that call alone holds, and a plate's cell.
+@kernel cs_held_inner(a::Vector{Float64}) = begin
+    b = exp.(a)
+    c = log.(b)
+    r::Vector{Float64} = c .* 2.0
+end
+@kernel cs_held_called(x::Vector{Float64}) = begin
+    r::Vector{Float64} = cs_held_inner(x .* 1.0)
+    out::Float64 = sum(r)
+end
+@kernel cs_held_cell(x::Vector{Float64}) = begin
+    r = plate(x, Ref(x)) do _, v
+        a = v .* 0.5
+        b = exp.(a)
+        c = log.(b)
+        sum(c)
+    end
+    out::Float64 = sum(r)
+end
+# Read again by two statements, one of them beside another array.
+@kernel cs_held_mixed(x::Vector{Float64}) = begin
+    a = x .* 1.0
+    b = exp.(a)
+    c = sqrt.(b)
+    d = log.(1.0 .+ b) .+ x
+    out::Float64 = sum(c) + sum(d)
+end
+# Read again in the arms of a branch.
+@kernel cs_held_branch(x::Vector{Float64}) = begin
+    a = x .* 1.0
+    b = exp.(a)
+    c = length(x) > 2 ? log.(b) : log1p.(b)
+    out::Float64 = sum(c)
+end
+# No rule reads through `tanh`, so `tanh.(a)` does write over `a`.
+@kernel cs_handed(x::Vector{Float64}) = begin
+    a = x .* 1.0
+    b = tanh.(a)
+    c = b .* 2.0
+    out::Float64 = sum(c)
+end
+
 const SCALAR = (:cs_log_exp, :cs_two, :cs_branch, :cs_log1p_exp, :cs_log_add, :cs_pow2,
                 :cs_log_sigmoid, :cs_log1m_logistic, :cs_logit_logistic)
-const VECTOR = (:cs_dot, :cs_log_sum)
+const HELD = (:cs_held, :cs_held_log1p, :cs_held_shift, :cs_held_called, :cs_held_cell, :cs_held_mixed,
+              :cs_held_branch)
+const VECTOR = (:cs_dot, :cs_log_sum, HELD..., :cs_handed)
+# Only the portable runtime gives an owned array a second name.
+vector_names(runtime) = runtime === :portable ? (VECTOR..., :cs_held_renamed) : VECTOR
 # At -720 and -709.9 `exp(u)` is not zero and `exp(-u)` overflows.
 const POINTS = (-800.0, -745.5, -720.0, -709.9, -40.0, -1.0, -1.0e-9, 0.0, 0.5, 30.0, 709.9, 800.0)
 
@@ -103,6 +178,19 @@ vectors(T) = vcat([T[u, u / 4, -2] for u in POINTS],
     end
 end
 
+# A loop that takes the storage of an array it reads for the last time.
+const REUSE = r"rk_broadcast_output\w* = rk_\w+\.n == rk_broadcast_length\w* \? rk_\w+ :"
+@testset "an array a stable form reads again keeps its storage" begin
+    # `exp.(a)` takes the storage of `a` only in the literal program, whose
+    # `log.(b)` does not read `a` and in turn takes the storage of `b`.
+    for name in (:cs_held, :cs_held_log1p)
+        @test count(REUSE, emit(name, :portable)) == 0
+        @test count(REUSE, emit(name, :portable; simplify = false)) == 2
+    end
+    @test count(REUSE, emit(:cs_handed, :portable)) == 2
+    @test !occursin(REUSE, emit(:cs_handed, :exceptions))
+end
+
 # Each distinct C++ compiler of the host among these names.
 function compilers()
     found = Dict{String,String}()
@@ -124,9 +212,9 @@ end
         @test_skip "a C++17 compiler is needed to compile the emitted sources"
         return
     end
-    names = (SCALAR..., :cs_scale, :cs_log_exp32, VECTOR..., :cs_log_sum32)
     mktempdir() do dir
         for runtime in (:exceptions, :portable)
+            names = (SCALAR..., :cs_scale, :cs_log_exp32, vector_names(runtime)..., :cs_log_sum32)
             flags = runtime === :portable ? ["-fno-exceptions"] : String[]
             file = joinpath(dir, "stable_$runtime.cpp")
             write(file, join((emit(name, runtime) for name in names), "\n"))
@@ -149,7 +237,7 @@ end
         return
     end
     for runtime in (:exceptions, :portable)
-        names = (SCALAR..., :cs_scale, :cs_log_exp32, VECTOR..., :cs_log_sum32)
+        names = (SCALAR..., :cs_scale, :cs_log_exp32, vector_names(runtime)..., :cs_log_sum32)
         sources = String[emit(name, runtime) for name in names]
         # Literal exponential compositions as overflow/underflow controls.
         for name in (:cs_log_exp, :cs_log_sum)
@@ -182,7 +270,7 @@ end
                 for u in Float32.((-120, -104.5, -1, 0, 0.5, 30, 90))
                     compare(:cs_log_exp32, u)
                 end
-                for name in VECTOR, x in vectors(Float64)
+                for name in vector_names(runtime), x in vectors(Float64)
                     compare(name, x)
                 end
                 for x in vectors(Float32)
@@ -207,7 +295,7 @@ end
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
-    entries = [(:cs_log_exp, :u), (:cs_two, :u), (:cs_log_add, :u), (:cs_dot, :x), (:cs_log_sum, :x)]
+    entries = [(:cs_log_exp, :u), (:cs_two, :u), (:cs_log_add, :u), (:cs_dot, :x), (:cs_log_sum, :x), (:cs_held, :x)]
     sources = String[]
     for (name, port) in entries, simplify in (true, false)
         push!(sources, RK._with_simplify(simplify) do
@@ -240,8 +328,14 @@ end
                 @test agrees(value, prepare(cs_log_add)(u))
                 @test du ≈ 1 + logistic(u) rtol = 1e-14
                 x = [u, u / 4, -2.0]
-                value, dx = vector(:cs_dot, x)
-                @test value ≈ sum(x) && dx == ones(3)
+                for name in (:cs_dot, :cs_held)
+                    value, dx = vector(name, x)
+                    @test value ≈ sum(x)
+                    # `cs_held` still fills `b = exp.(a)`, which nothing reads:
+                    # where `exp(u)` overflows, its derivative is 0 * Inf (snag
+                    # `cpp-gradient-nan-5bd73959`).
+                    @test dx == ones(3) broken = (name === :cs_held && isinf(exp(u)))
+                end
                 value, dx = vector(:cs_log_sum, x)
                 @test agrees(value, prepare(cs_log_sum)(x))
                 @test dx ≈ exp.(x .- maximum(x)) ./ sum(exp.(x .- maximum(x))) rtol = 1e-14

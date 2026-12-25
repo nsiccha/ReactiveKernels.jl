@@ -54,12 +54,7 @@ _cpp_unlift_operand(a::_CppBroadcast, bound) = _cpp_unlift_operands(a, bound)
 _cpp_unlift_operand(a, bound) = _cpp_unlift(a, bound)
 
 # Whether a stable rewrite (`_cpp_stable_recipe`) applies to `recipe`.
-function _cpp_stable_applies(scope, plan, recipe, args)
-    _simplify() || return false
-    view = _stable_view(recipe)
-    view === nothing && return false
-    _stable_rewrite(scope, plan, view, recipe.inputs, args; alone = !(recipe.op isa Function)) !== nothing
-end
+_cpp_stable_applies(scope, plan, recipe, args) = _cpp_stable_form(scope, plan, recipe, args) !== nothing
 
 # The generated body a source recipe lowers (`_cpp_source_call`), with its
 # formals, captures and module, or `nothing` for one lowered otherwise.

@@ -188,7 +188,7 @@ _cpp_closure_key(f::_CppClosure) = (f.params, f.param_types, Emission.without_li
                                     f.source_captures, f.names, f.captures)
 _cpp_same_typed(a::_CppClosure, b::_CppClosure) =
     _cpp_same_value(_cpp_closure_key(a), _cpp_closure_key(b))
-Base.hash(f::_CppClosure, h::UInt) = hash(Emission.without_line_numbers(f.body), hash(f.params, h))
+_cpp_hash(f::_CppClosure, h::UInt) = _cpp_hash(Emission.without_line_numbers(f.body), hash(f.params, h))
 
 # A local that holds a function (`g = v -> a * v`) names it while translating.
 # It keeps one function: which one a conditional or a loop left in it is not

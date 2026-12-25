@@ -1016,7 +1016,8 @@ end
 
 # A block this pass produced: one of its statements binds the count.
 _spf_produced(ex::Expr) = ex.head === :block && any(ex.args) do a
-    Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol && endswith(String(a.args[1]), _spf_mark() * "_count")
+    Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol &&
+        endswith(String(a.args[1]::Symbol), _spf_mark() * "_count")
 end
 
 function _lower_summed_plate_factors_native(body::Expr, ops, recipes = nothing)
