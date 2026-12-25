@@ -51,7 +51,7 @@ search through the whole repository, and results that differed from Julia's.
   takes a number below that one for 0, so the squares of a plate's cells are added up
   apart from a shared scale only where their sum is large enough for the lost ones not
   to show: from 2^-100 a cell on, and 2^-74 with `pairs = true`. `inv` of a complex
-  number is the division `1 / w` there, which does not square its parts.
+  number takes Julia's long way there, which does not square its parts.
 - **Fixed:** these gave another value than Julia, or none.
   - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
   - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.

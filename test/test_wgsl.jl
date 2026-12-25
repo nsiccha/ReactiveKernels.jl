@@ -917,15 +917,28 @@ end
     end
     @test prepare(wgsl_squares; want = :total)([1.0e-19, 1.6e-19], 1.0e-19) ≈ 3.56
 end
-# Julia's `inv` of a complex number takes the short way from 7.67e-20 on, with the smallest
-# normal number of 32 bits. The square of 8e-20 is below that number.
+# Julia's `inv` of a complex number takes a short way from 7.67e-20 on, with the smallest
+# normal number of 32 bits, and squares the larger part there. The square of 8e-20 is below
+# that number. A device has Julia's long way alone: with the first part the larger one, with
+# the second, and below 1.06e-22, where both are scaled first.
+# The device's `inv` beside Julia's, in Julia: the same signs, zeros and infinities, and the same
+# number but for the last digit, where the short way rounds differently.
+function wgsl_inverse_as_julia(a, b)
+    x, y = inv(complex(a, b)), ReactiveKernels.ProceduresWGSL._device_inverse(complex(a, b))
+    signbit.(reim(x)) == signbit.(reim(y)) && (isequal(x, y) || isapprox(x, y; rtol = 4eps()))
+end
 @kernel wgsl_inverse(a::Float64, b::Float64) = begin
-    r::Float64 = real(inv(complex(a, b)))
+    first_part::Float64 = real(inv(complex(a, b)))
+    second_part::Float64 = imag(inv(complex(a, b)))
 end
 @testset "wgsl_precision: `inv` of a complex number whose square a device takes for 0" begin
-    for pairs in (false, true), (a, b) in ((8.0e-20, 0.0), (8.0e-20, 3.0e-20), (3.0, -4.0))
+    for pairs in (false, true), (a, b) in ((8.0e-20, 0.0), (8.0e-20, 3.0e-20), (3.0e-20, 8.0e-20), (5.0e-23, 2.0e-23), (3.0, -4.0))
         report = wgsl_precision(wgsl_inverse, (a, b); pairs)
-        @test only(report.results).relative < 1e-5
+        @test length(report.results) == 2 && all(r -> r.relative < 1e-5, report.results)
+    end
+    for w in ((2.0, 0.0), (2.0, -0.0), (-2.0, 0.0), (0.0, 2.0), (-0.0, -2.0), (0.5, 0.0), (Inf, 0.0), (0.0, -Inf), (-Inf, Inf),
+              (0.0, 0.0), (3.0, -4.0), (1.0e-25, 1.0e-30), (1.0e300, -1.0e300), (5.0e-324, 0.0))
+        @test wgsl_inverse_as_julia(w...)
     end
 end
 

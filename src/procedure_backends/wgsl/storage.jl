@@ -110,10 +110,32 @@ const _Real32 = Union{Float32,Float64}
 # range than 32 bits, and a pair has not.
 @on_gpu Base.floatmin(::Type{Float64}) = Float64(floatmin(Float32))
 @on_gpu Base.floatmax(::Type{Float64}) = Float64(floatmax(Float32))
-# Julia's `inv` of a complex number squares the larger part where that is above
-# `sqrt(floatmin / 2)`. Such a square can be below the smallest normal number, and a
-# device takes it for 0. The division does not square.
-@on_gpu Base.inv(w::ComplexF64) = one(w) / w
+# Julia's `inv` of a complex number without its short way, which squares the larger
+# part from `sqrt(floatmin / 2)` on: such a square can be below the smallest normal
+# number, and a device takes it for 0. The rest is Julia's text (`complex.jl`), so the
+# signs of zeros are Julia's. The division `one(w) / w` is no way out: it keeps a call
+# (`scaling_cdiv`), which is refused, and gives other signs.
+@on_gpu Base.inv(w::ComplexF64) = _device_inverse(w)
+@inline function _device_inverse(w::ComplexF64)
+    c, d = reim(w)
+    (isinf(c) | isinf(d)) && return complex(copysign(0.0, c), flipsign(-0.0, d))
+    absc, absd = abs(c), abs(d)
+    cd = ifelse(absc > absd, absc, absd)
+    ϵ = eps(Float64)
+    bs = 2 / (ϵ * ϵ)
+    s = 1.0
+    if cd >= floatmax(Float64) / 2
+        c *= 0.5; d *= 0.5; s = 0.5
+    elseif cd <= 2floatmin(Float64) / ϵ
+        c *= bs; d *= bs; s = bs
+    end
+    if absd <= absc
+        p, q = Base.robust_cinv(c, d)
+    else
+        q, p = Base.robust_cinv(-d, -c)
+    end
+    ComplexF64(p * s, q * s)
+end
 # A device takes a number below the smallest normal one for 0, where Julia keeps some
 # of its digits. The check of a summed plate's sum of squares rests on those digits
 # (`_plate_square_sum_usable` in `summed_plate_factors.jl`), so here it asks for more.
