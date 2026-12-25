@@ -1567,7 +1567,7 @@ end
     # No index and no `Bool` is kept, only the numbers that they come from.
     @test !occursin(r"zeros\((Core\.)?(Int|Bool)", source(LK.index_again, :q) * source(LK.condition_again, :q))
     # `log1p(exp(x))` and its slope share the exponential.
-    @test length(collect(eachmatch(r"\bexp\(", source(LK.sum_in_arms, :q)))) == 1
+    @test length(collect(eachmatch(r"\b(_native_)?exp\(", source(LK.sum_in_arms, :q)))) == 1
     # What `phi * c` and `c` add up to in all passes takes one sum.
     @test !occursin(r"_sum \+ \(", source(LK.around_the_mean, :q))
     # The entries of a scan are written once each, so what they hand back is read where it is.

@@ -126,7 +126,7 @@ end
     @test occursin(r"^(\w+ = )?log1pexp\.\(q\)$"m, text(of(:by_name)))
     @test occursin("_native_scalar_exp.(q)", text(of(:exp_too)))
     # One number has no loop, and its value and its slope share the exponential.
-    @test length(collect(eachmatch(r"\bexp\(", text(of(:one_number))))) == 1
+    @test length(collect(eachmatch(r"\b(_native_)?exp\(", text(of(:one_number))))) == 1
     wide = getglobal(Softplus, T === Float64 ? :wide_one : :wide_one32)
     value, slopes = prepare(of(:wide_one))(q, y)
     @test value isa Float64
