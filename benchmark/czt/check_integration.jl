@@ -1,7 +1,7 @@
 # Develop both the RK and FourierTools candidate checkouts in the environment.
 # This remains a candidate acceptance harness until both dependencies land.
 module CZTIntegrationChecks
-using ReactiveKernels, FourierTools, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, FourierTools, Test, Libdl
 
 @kernel transform(x::Vector{Float64}, xi::Vector{Float64}, phase::Float64, step::Float64, n::Int) = begin
     c = complex.(x, xi)

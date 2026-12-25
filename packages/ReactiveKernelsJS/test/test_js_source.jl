@@ -899,14 +899,15 @@ agree(a, b) = false
         end
         @test e isa ReactiveKernels.JSEmissionError
         @test occursin("C function `sin`", e.message) && occursin("js_c_sin", e.message)
-        # The recipe is quoted without the place of its macro call.
+        # The recipe is quoted with its dots written out, as it is recorded
+        # (ReactiveKernels 0.2.343), and so without the place of a macro call.
         e = try
             ReactiveKernels.js_source(js_dotted_c_call; have = (:x,), want = :y, types = (; x = Vector{Float64}))
         catch err
             err
         end
         @test e isa ReactiveKernels.JSEmissionError
-        @test occursin("recipe `y = @__dot__", e.message) && !occursin("#=", e.message)
+        @test occursin("recipe `y = js_c_sin.(x) .+ 1`", e.message) && !occursin("#=", e.message)
         e = try
             ReactiveKernels.js_source(js_fma; have = (:a, :b), want = :y, types = (; a = Float64, b = Float64))
         catch err

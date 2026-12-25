@@ -1,6 +1,6 @@
 module CppGenericRecurrence
 
-using ReactiveKernels, SHA, TOML
+using ReactiveKernels, ReactiveKernelsCpp, SHA, TOML
 
 @kernel recurrence(x::Vector{Float64}, a::Float64) = begin
     trajectory = begin
@@ -62,7 +62,7 @@ function generate(directory)
     open(joinpath(out, "cases.toml"), "w") do io
         TOML.print(io, Dict("cases" => cases))
     end
-    files = ["src/cpp.jl", "src/cpp_loops.jl", "src/cpp_portable.jl",
+    files = ["packages/ReactiveKernelsCpp/src/cpp.jl", "packages/ReactiveKernelsCpp/src/cpp_loops.jl", "packages/ReactiveKernelsCpp/src/cpp_portable.jl",
              "benchmark/cpp_export/generic_recurrence.jl", "benchmark/cpp_export/generic_enzyme.cpp",
              "benchmark/cpp_export/export.py"]
     provenance = Dict(

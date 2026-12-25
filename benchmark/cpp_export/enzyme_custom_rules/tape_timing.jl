@@ -5,7 +5,7 @@
 #   residual (the partial);
 # - <dir>/affl.cpp, a sum of `rk_affine_logistic(lo, hi, q[i])`, whose reverse
 #   reads three (the partials in lo, hi and u).
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 @kernel tape_l1pe(q::Vector{Float64}) = begin
     y = begin
         v = 0.0

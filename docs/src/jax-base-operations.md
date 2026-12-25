@@ -29,7 +29,10 @@ of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. Fro
 `b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
 share an array but need not (`b = flag ? A : C`), or no store spells the entry (a
 list that holds one array twice, `rows = [A, A]`), a later read of the other name is
-refused. So is one of an array that a local function (`f = w -> …`) wrote into. From
+refused. So is one of an array that a local function (`f = w -> …`) wrote into.
+`rows[1] = y` puts another array into a list: a name that was read before, by
+`a = rows[1]` or `(a, b) = rows`, keeps the old one, also where a helper makes the
+store (from 0.2.350; before, `a` got the new values without an error). From
 0.2.316 the same holds for one array given to a `@traceable` function for two of its
 arguments (`f!(A, A)`, `v = view(A, :, 1); f!(v, A)`, or `f!(A)` of `f!(A; B = A)`), for the
 array that a local function returns (`b = f(A); b .+= 1`), and for loops over
@@ -48,9 +51,9 @@ such a way hands back what it wrote. As in Julia, a function is given the array 
 which a later argument may write into: `f(A, g!(A))`. A store through a view at an index
 vector, `v = view(A, ix); v .+= 1`, needs an index without repeats: in Julia the two
 places of a position that `ix` names twice are one entry, and the translated view has two.
-From 0.2.320 the module checks an index that is an input, or that the kernel computes,
+From 0.2.326 the module checks an index that is an input, or that the kernel computes,
 when it runs, and raises where a position comes twice. Before, it gave other values than
-Julia, without an error. A view that is only read is not checked. From 0.2.320 a
+Julia, without an error. A view that is only read is not checked. From 0.2.326 a
 wrapper such as `Diagonal(A)` is a second name of `A` too, which no statement can give a
 store: read it before the store into `A`, or wrap `copy(A)`. A function that calls itself is
 refused, as its translation has no end; write a loop.

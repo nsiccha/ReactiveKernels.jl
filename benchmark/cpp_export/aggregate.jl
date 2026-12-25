@@ -5,8 +5,8 @@
 # The default requires both ordinary reverse routes to pass.
 # RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE name the maintained tools; optionally set
 # RK_CPP_ENZYME_CLANG / RK_CPP_ENZYME_OPT (defaults clang++-21 / opt-21).
-using ReactiveKernels, Enzyme, Test
-include(joinpath(@__DIR__, "..", "..", "test", "fixtures", "cpp_aggregate_kernels.jl"))
+using ReactiveKernels, ReactiveKernelsCpp, Enzyme, Test
+include(joinpath(@__DIR__, "..", "..", "packages", "ReactiveKernelsCpp", "test", "fixtures", "cpp_aggregate_kernels.jl"))
 
 const transition_native = prepare(aggregate_transition; want = (:result, :score))
 function native_loss(theta, n, active)
@@ -60,7 +60,7 @@ opt = get(ENV, "RK_CPP_ENZYME_OPT", "opt-21")
 plugin, cbe = ENV["RK_CPP_ENZYME_PLUGIN"], ENV["RK_CPP_CBE"]
 exportdir = joinpath(output, "export")
 run(`python3 $(@__DIR__)/export.py $output/aggregate.cpp $exportdir --clang $clang --opt $opt --enzyme $plugin --cbe $cbe`)
-host = joinpath(@__DIR__, "..", "..", "test", "fixtures", "cpp_aggregate_host.c")
+host = joinpath(@__DIR__, "..", "..", "packages", "ReactiveKernelsCpp", "test", "fixtures", "cpp_aggregate_host.c")
 cc = get(ENV, "CC", "cc")
 defines = primal_only ? String[] : ["-DRK_AGGREGATE_AD"]
 run(`$cc -std=c11 -O2 $defines -I$exportdir -c $host -o $output/host.o`)

@@ -33,7 +33,7 @@ upstream `main` `2096b78b`. At `-O0` and `-O3` no undefined shadow is emitted
 for this program and the result is right.
 
 `cpp_source`'s adapters for rules with a vector result choose their derivative
-case by this comparison (`_cpp_rule_vector_functions!` in `src/cpp_rules.jl`),
+case by this comparison (`_cpp_rule_vector_functions!` in `packages/ReactiveKernelsCpp/src/cpp_rules.jl`),
 so exported gradients can be wrong. LLVM folds the bit of the rule's first
 input to 0 (inactive) and the bit of a second input to 2 (active). With a rule
 `r(s, x)` and its result `s .* x`, ReactiveKernels 0.2.290 and

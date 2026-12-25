@@ -7,7 +7,7 @@ module GetSourceTests
 # nothing, so the array receives no cotangent and the default receives all of
 # it. The compiled gradients run only when `RK_CPP_ENZYME_PLUGIN` names an
 # LLVM 21 Enzyme plugin and clang++-21 and opt-21 are found.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import ReactiveKernelsJS
 using ReactiveKernels: cpp_source, js_source, js_run, CppEmissionError, JSEmissionError
 

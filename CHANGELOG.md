@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.343
+## 0.2.351
 
 - `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:
   the module applies `f` to each row, in every plate layout. Numbers, `Ref`s and
@@ -34,6 +34,158 @@ are recorded in the git history only.
   of selected rows as lengths inside each row and failed in JAX.
 - `jax_source` translates `getfield(row, :b)` and `row[:b]` on a record, so
   `getfield.(rows, :b)` too. They were refused before.
+
+## 0.2.350
+
+- **Fixed:** `jax_source` gave a wrong value without an error where a name keeps an array that
+  a store has replaced in its list: `(p, q) = b; b[1] = y; p[1]`, and `e = b[1]` before a call
+  of a helper that does `b[1] = y`. In Julia `p` and `e` keep the old array, and the module
+  read them from `b` again. Now they keep it. Where the helper may also write into the old
+  array, or a later store goes into it and the source does not show which names still have
+  it, the program is refused. `prepare_data` translates some programs of this kind that it
+  refused.
+
+## 0.2.349
+
+- **Fixed, wrong results:** in `jax_source`, a vector that is the value of an `if` has its
+  length, also where the arms assign another local,
+  `v = if c; n = 1; x[x .> 1]; else; n = 2; x; end`. The padding counted as entries, so
+  `sum(v)` and `length(v)` gave other values, without an error.
+- **Fixed, wrong results:** in `jax_source`, a vector of records that hold records keeps its
+  number of rows when an `if`, a loop or a function hands it out. Where a branch or a step
+  gives it another number of rows, the program is refused with a message. The padding
+  counted as rows, or the module raised a Python error, such as for `length(r)`.
+
+## 0.2.348
+
+- `prepare` reports a name that a kernel's code uses and its module does not
+  define, such as a misspelled function. Until now `prepare` succeeded without a
+  word, and the first call threw `UndefVarError`. It now also warns, once per
+  process for each name and place:
+
+  ```
+  `nowhere` is not defined in module `Main`; the recipe `y = nowhere(x + 1)` will
+  throw unless it is defined before it runs.
+  ```
+
+  The check covers recipes, plate cells, scan steps, nested functions and child
+  kernels, and needs no input types. What a prepared kernel computes does not
+  change, and a name defined after `prepare` still works. To refuse such a kernel
+  with an `UnboundNameError` instead, pass `unbound_names = :error` to `prepare`,
+  `prepare!` or `prepare_nonallocating`, or set the preference
+  `unbound_names = "error"` for a whole project. The ordinary functions a kernel
+  calls are not read.
+
+## 0.2.347
+
+- **Fixed:** `merge` and `compose` read `@. exp(xs) + x` and `exp.(xs) .+ x` as one
+  statement. Two kernels that give a name once in each spelling were refused as
+  computing one value differently, and in 0.2.343 the message showed the same
+  text for both. `@.` writes an operator between two operands as a call with a
+  dot, `(+).(a, b)`, which Julia lowers to the same code as `a .+ b`.
+- An operator with three or more operands stays two statements: `@. a + b + c` is
+  one call of `+` with three operands and `a .+ b .+ c` calls it twice. The
+  refusal now shows the first as it is recorded, `(+).(a, b, c)`, and says so.
+- **Fixed:** `prepare_nonallocating` threw `deepcopy of Modules not supported`
+  for a kernel whose block makes an array and raises a number to a power that
+  is not a whole number written in place, such as a variable, as in
+  `g = zeros(length(q)); p = q[1]^n; g[1] += p`. The
+  program generated for such a block holds a module, and the copy that
+  `prepare_nonallocating` reads to decide which arrays the block keeps now
+  shares it.
+
+## 0.2.346
+
+- **Breaking:** the C++ back end is now a package of its own,
+  `ReactiveKernelsCpp` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsCpp` before `cpp_source`, `cpp_header`, `cpp_entry`,
+  `cpp_data_split`, `cpp_library`, `cpp_library_tools` or one of the `cpp_r_`
+  and `cpp_wasm_` functions. Without it, they stop with an error that says so.
+- **Breaking:** the private names of the C++ back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsCpp`, such as
+  `translate_call` for `_cpp_external_call` and `Operand` for `_CppValue`.
+  `ReactiveKernels.ProceduresCpp` is `ReactiveKernelsCpp.ProceduresCpp`.
+  ReactiveKernelsPPL uses the declared names from its version 0.2.150 on; an
+  earlier one does not load with this version.
+- A change to the C++ back end no longer makes ReactiveKernels compile again in
+  a checkout. The generated programs are unchanged.
+
+## 0.2.345
+
+- **Fixed:** a `float_type = Float32` module of `jax_source` that draws nothing takes a typed
+  JAX key and hands it on, as a module that draws already did. It stopped with
+  `Cannot convert_element_type from key<fry> to int32`, or refused the argument of a kernel
+  that declares `key::Int64`. This concerns a method cut into one module for each step, where
+  some steps only pass the stream on. What the module computes from integers does not change.
+
+## 0.2.344
+
+- **Fixed, wrong results:** in `jax_source`, a vector that an `if` or a loop gives another
+  length has that length afterwards, `if c; v = v[v .> 1]; end` or
+  `for k in 1:2; v = v[v .> k]; end`. The module kept the length from before beside the new
+  entries, so `sum(v)`, `length(v)` and all that reads `v` gave other values, without an
+  error. This also holds for a vector in a tuple or named tuple, for the rows of a matrix and
+  for a list of vectors, and in a `while`, which kept no length at all. A vector of tuples
+  is refused with a message.
+- **Fixed, wrong results:** in `jax_source`, what is allocated with a count that an `if`
+  changes, `if c; n = 9; end; ones(n)`, has the new length. It was cut to what the old count
+  allowed. `if c; n = 7; else; n = 3; end; ones(n)` raised a Python error.
+- **Added:** in `jax_source`, both arms of an `if` can assign a vector of another length to a
+  local for the first time, and the arms can differ in how many entries they store.
+
+## 0.2.343
+
+Kernels that were slower than the same calculation in plain Julia, found by a
+search through the whole repository, and results that differed from Julia's.
+`test/test_native_speed.jl` now compares kernels with plain Julia loops.
+
+- **Faster:** `prepare_nonallocating` runs neighbouring elementwise statements and
+  the sums over them as one loop, without a buffer for a value that only this
+  loop reads. The last digits of such a sum can change.
+- **Faster:** a value that does not change from row to row is computed once: the
+  exponential of a scale, a scale per group, the shared part of a law whose
+  location reads its row's group, and a child kernel given to `mapreduce`, a fold
+  or a search.
+- **Faster:** plates over matrices, over Boolean columns, and ahead of a `scan`.
+- **Changed:** a Boolean mask in front of a `plate_partition` or a `plate_cell` was
+  taken for a list of rows, and the result was wrong. The mask makes a cell depend
+  on all rows, so the request now stops with a `PartitionLocalityError`;
+  `locality = :warn` computes the right value.
+- **Changed:** a statement written with `@.` is recorded with its dots written out, so
+  that `prepare_nonallocating` reads `@. y * log(p)` as `y .* log.(p)`. A message that
+  quotes such a statement shows that form: `merge` names `exp.(xs) .+ x` where the
+  kernel says `@. exp(xs) + x`, and `wgsl_refusals` lists the step that way.
+- **Fixed:** `wgsl_source` writes the largest 32-bit number as `3.4028234e38f`. Julia's
+  text for it, `3.4028235e38f`, lies above the number, and Chrome refuses a shader that
+  holds it: "value cannot be represented as 'f32'". A kernel of 32-bit numbers that asks
+  for `floatmax` printed such a shader.
+- **Changed:** for `wgsl_source`, `floatmin` and `floatmax` of a number are those of
+  32 bits, as every number is on the device. The 64-bit ones were refused as numbers
+  that 32 bits cannot hold. The lowering of a summed plate whose cells share a factor
+  asks for the smallest normal number, so such a plate needs this to print. A device
+  takes a number below that one for 0, so the squares of a plate's cells are added up
+  apart from a shared scale only where their sum is large enough for the lost ones not
+  to show: from 2^-100 a cell on, and 2^-74 with `pairs = true`. `inv` of a complex
+  number takes Julia's long way there, which does not square its parts.
+- **Fixed:** these gave another value than Julia, or none.
+  - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
+  - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.
+  - `p = logistic.(a .+ X * b)` and `@. y * log(p) + (1 - y) * log1p(-p)` gave `NaN`
+    from a predictor of about 37 on.
+  - `exp(x)^0` was not 1 where `x` is infinite or `NaN`.
+  - `log.(1 .- exp(A))` and its relatives took the exponential of each entry of a
+    matrix `A` instead of the matrix exponential.
+  - Grouped rows were counted wrongly if their declared element type cannot hold the
+    count.
+  - One cell's read of a `reshape` did not check the length.
+  - A Boolean mask in `touch!` marked entries 0 and 1 instead of the selected ones.
+  - A condition with a side effect, such as one that counts its calls, ran once for
+    a whole summed plate if it read only shared values. So did one that reads what
+    the rows change, such as that count, and the total was wrong. Both run for each
+    row again.
+- **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
+  an array of arrays. A later change could overwrite a checkpoint, or the array given
+  to `freeze!`.
 
 ## 0.2.342
 

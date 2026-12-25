@@ -176,20 +176,35 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     f, ref = callee(b, s, head)
     f isa KernelSpec && refuse("the kernel `", head, "` is called inside an expression or a branch; ",
         "give its result a name of its own")
-    # `sum(f, x)` is `sum(f.(x))`.
+    # `sum(f, x)` is `sum(f.(x))` for an array and for a number. Over anything else it
+    # stays the call it is. `sum` runs over what is in a tuple, a `zip`, a pair or a
+    # string, and the last two are one value under a dot, so the question here is not
+    # the dot's (`one_under_a_dot`).
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
-        return write!(b, sum, call!(b, g, gref, Any[lower!(b, s, args[2])]; dotted = true))
+        x = lower!(b, s, args[2])
+        T = atom_type(b, x)
+        if !is_array(T) && !is_number(T)
+            gref isa GlobalRef || refuse("`sum(", args[1], ", …)`", not_one_value(T))
+            return call!(b, f, ref, Any[gref, x])
+        end
+        return write!(b, sum, call!(b, g, gref, Any[x]; dotted = true))
     end
     apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
 end
 
 # `*`, `+`, `-` and `/` of arrays that work entry by entry are written that way,
-# and a product of several factors two at a time.
+# and a product of several factors two at a time. A product that ends in a matrix
+# times a vector starts there, as Julia's does: `A * B * x` is two products with
+# a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
     types = Type[atom_type(b, a) for a in args]
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
+        if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
+            last_ones = apply!(b, f, ref, args[end-1:end], dotted)
+            return apply!(b, f, ref, Any[args[1:end-2]; last_ones], dotted)
+        end
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)
     elseif !dotted && any(a -> is_active(b, a), args) && any(is_array, types)

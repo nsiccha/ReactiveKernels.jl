@@ -208,6 +208,70 @@ end
     end
 end
 
+# An `if`, a loop or a function hands such rows out. The number of rows is kept beside them,
+# and it used to be lost there: the padding counted as rows, another value without an error,
+# or `length(r)` was a Python error. It leaves with the rows where it stays the same, and the
+# program is refused where a branch or a step gives another one.
+above(c) = :(rows[[x * i > $c for i in 1:length(rows)]])
+@traceable above_one(x, rows) = rows[[x * i > 1.0 for i in 1:length(rows)]]
+@traceable doubled(r) = (a = r.a, inner = (p = 2 * r.inner.p, q = r.inner.q))
+@traceable function read_all(r, x)
+    s = x * length(r) + 3.0 * r[end].inner.q + 5.0 * sum(map(v -> value_nested(v, x), r))
+    s += 7.0 * sum(value_nested(v, x) for v in r; init = 0.0)
+    for v in r
+        s = 0.5s + value_nested(v, x)
+    end
+    s
+end
+const SAME_COUNT = [
+    :branch => :(let r = rows; if x > 0.5; r = rows[[4, 3, 2, 1]]; end; read_all(r, x) end),
+    :both_arms => :(let; if x > 0.5; r = rows[[4, 3, 2, 1]]; else; r = rows; end; read_all(r, x) end),
+    :ternary => :(let r = x > 0.5 ? rows[[4, 3, 2, 1]] : rows; read_all(r, x) end),
+    :loop => :(let r = rows; for k in 1:3; r = r[[2, 1, 4, 3]]; end; read_all(r, x) end),
+    :selected => :(let r = $(above(0.65)); if x > 0.5; r = map(doubled, r); end; read_all(r, x) end),
+    :selected_loop => :(let r = $(above(0.65)); for k in 1:2; r = map(doubled, r); end; read_all(r, x) end),
+    :helper => :(let r = above_one(x, rows); read_all(r, x) end),
+    :beside => :(let t = ($(above(0.65)), 1.0); if x > 0.5; t = (t[1], 3.0); end; t[2] * read_all(t[1], x) end),
+]
+const OTHER_COUNT = [
+    :branch => :(let r = $(above(0.0)); if x > 0.5; r = $(above(1.0)); end; read_all(r, x) end),
+    :from_all => :(let r = rows; if x > 0.5; r = $(above(1.0)); end; read_all(r, x) end),
+    :both_arms => :(let; if x > 0.5; r = $(above(1.0)); else; r = $(above(0.5)); end; read_all(r, x) end),
+    :ternary => :(let r = x > 0.5 ? $(above(1.0)) : rows; read_all(r, x) end),
+    :for => :(let r = $(above(0.0)); for k in 1:2; r = rows[[x * i > k / 2 for i in 1:length(rows)]]; end; read_all(r, x) end),
+    :while => :(let r = $(above(0.0)), k = 0; while k < 2; k += 1; r = rows[[x * i > k / 2 for i in 1:length(rows)]]; end; read_all(r, x) end),
+    :tuple => :(let t = (1.0, $(above(0.0))); if x > 0.5; t = (2.0, $(above(1.0))); end; t[1] * read_all(t[2], x) end),
+]
+for (kind, forms) in (:same => SAME_COUNT, :other => OTHER_COUNT), (form, body) in forms
+    @eval @kernel $(Symbol(kind, :_count_, form))(x::Float64, rows::Vector{Nested}) = begin
+        total = $body
+    end
+end
+
+@testset "jax_source: nested records that an `if`, a loop or a function hands out" begin
+    source(k) = jax_source(k; have = (:x, :rows), want = :total, data = (:rows,))
+    @testset "another number of rows: $form" for (form, _) in OTHER_COUNT
+        @test_throws "has no JAX translation yet" source(getfield(@__MODULE__, Symbol(:other_count_, form)))
+    end
+    if rk_jax_available()
+        rows = Nested[nested(k) for k in 1:4]
+        # The branch is taken and not. The masks select all four rows or three, and two or one.
+        cases = [(; form, x, k, src = source(k)) for (form, _) in SAME_COUNT
+                 for k in (getfield(@__MODULE__, Symbol(:same_count_, form)),) for x in (0.7, 0.3)]
+        got = rk_jax_evaluate_cases([(; c.src, args = (c.x, python(rows)), grad = true, prepare = true) for c in cases])
+        @testset "$(c.form), x = $(c.x)" for (c, g) in zip(cases, got)
+            f = prepare(c.k; have = (:x, :rows), want = :total)
+            @test !haskey(g, :error)
+            haskey(g, :error) && (@info "failed" c.form c.x g.error; continue)
+            @test g.value ≈ f(c.x, rows) rtol = 1e-12
+            # Near these `x` every total is linear in it.
+            @test g.grad ≈ (f(c.x + 1e-3, rows) - f(c.x - 1e-3, rows)) / 2e-3 rtol = 1e-9 atol = 1e-9
+        end
+    else
+        @test_skip "RK_JAX_PYTHON names no Python with jax"
+    end
+end
+
 # A vector inside a record of the row: `prepare_data` returns the list of such rows.
 const Deep = @NamedTuple{a::Int, inner::@NamedTuple{p::Vector{Float64}, q::Float64}}
 @traceable deep_value(r, x) = x * r.a + sum(r.inner.p) * r.inner.q

@@ -17,7 +17,7 @@ use their logical lengths, excluding padding. Ordinary backend AD differentiates
 the checked read.
 
 ```@example singleton_source
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 @kernel scalar_coordinate(u::Vector{Float64}) = only(u)
 f = prepare(scalar_coordinate)
 python_source = jax_source(scalar_coordinate);
@@ -35,7 +35,7 @@ axis. A ragged row ends at its own length. So one superposition cell serves
 native runs and both modules:
 
 ```@example total_read
-using ReactiveKernels, ReactiveKernelsJS
+using ReactiveKernels, ReactiveKernelsCpp, ReactiveKernelsJS
 @kernel superposed(units::Vector{Float64}, weights::Vector{Float64}, shifts::Vector{Int}) = begin
     cells = plate(1:length(units), Ref(units), Ref(weights), Ref(shifts)) do t, u, w, s
         sum(w[j] * get(u, t - s[j], 0.0) for j in eachindex(w); init = 0.0)

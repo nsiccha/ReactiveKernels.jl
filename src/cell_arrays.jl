@@ -396,6 +396,251 @@ end
     _native_broadcast_materialize(_cell_array_materialize(bc))
 end
 @inline _cell_array_broadcast(x) = _native_broadcast_materialize(x)
+
+# Whether reading an entry of a composed value costs more than reading it from
+# storage: its broadcast calls something other than this arithmetic.
+const _CellCheap = Union{typeof(+),typeof(-),typeof(*),typeof(/),typeof(\),typeof(inv),
+    typeof(_native_mul),typeof(muladd),typeof(abs),typeof(abs2),typeof(min),typeof(max),
+    typeof(sign),typeof(sqrt),typeof(identity),typeof(float),typeof(ifelse),
+    typeof(Base.literal_pow),typeof(==),typeof(!=),typeof(<),typeof(<=),typeof(>),typeof(>=),
+    typeof(!),typeof(&),typeof(|),Type}
+function _cell_costly(@nospecialize(T))
+    T isa DataType || return false
+    T <: Base.Broadcast.Broadcasted &&
+        return !(T.parameters[3] <: _CellCheap) || _cell_costly(T.parameters[4])
+    T <: _CellBroadcast && return _cell_costly(T.parameters[3])
+    T <: Union{_CellHcat,_CellGather} && return _cell_costly(T.parameters[2])
+    T <: Tuple && return any(_cell_costly, T.parameters)
+    false
+end
+# A matrix's broadcast reads an entry of a vector operand once per column. A
+# nested broadcast over vectors is then computed again for each column: the
+# exponential of `(Y .- m) ./ exp.(log_sigma)`, which Julia computes once per
+# row where `sigma = exp.(log_sigma)` has a name. One that costs more than a
+# read, and cannot raise, is stored first; so are the two factors of a stable
+# division by an exponential (`_rk_div_by_half_of`).
+function _spread_column(@nospecialize(T))
+    T isa DataType || return false
+    T <: Base.Broadcast.Broadcasted || return T <: AbstractVector
+    length(T.parameters) == 4 && T.parameters[1] <: Base.Broadcast.DefaultArrayStyle{1}
+end
+_spread_costly(@nospecialize(T)) = T isa DataType && T <: Base.Broadcast.Broadcasted &&
+    _spread_column(T) && _cell_costly(T)
+# The shared part of a division's helper and the helper that reads it.
+_spread_division(@nospecialize(F)) =
+    F === typeof(_rk_div_by_of) ? (_rk_half_scale, _rk_div_by_half_of) :
+    F === typeof(_rk_div_by_unit_of) ? (_rk_unit_half_scale, _rk_div_by_unit_half_of) : nothing
+_spread_matrix(@nospecialize(T)) = T isa DataType && T <: Base.Broadcast.Broadcasted &&
+    length(T.parameters) == 4 && T.parameters[1] isa DataType &&
+    T.parameters[1] <: Base.Broadcast.DefaultArrayStyle &&
+    T.parameters[1].parameters[1] isa Int && T.parameters[1].parameters[1] >= 2
+function _spread_expr(@nospecialize(T), x)
+    F, Args = T.parameters[3], T.parameters[4].parameters
+    changed = false
+    items = Any[]
+    for (i, A) in enumerate(Args)
+        a = :(getfield($x.args, $i))
+        if _spread_costly(A)
+            changed = true
+            a = :(_spread_operand($a))
+        elseif _spread_matrix(A)
+            inner = _spread_expr(A, a)
+            inner === nothing || (changed = true; a = inner)
+        end
+        push!(items, a)
+    end
+    f = :($x.f)
+    division = _spread_division(F)
+    if division !== nothing && _spread_column(last(Args))
+        part, helper = division
+        push!(items, :(_spread_operand(Base.Broadcast.broadcasted($part, $(items[2:end]...)), _RwFn(nothing))))
+        f, changed = helper, true
+    end
+    changed || return nothing
+    :(Base.Broadcast.Broadcasted($x.style, $f, ($(items...),), $x.axes))
+end
+@generated _spreads_operands(bc) = _spread_matrix(bc) && _spread_expr(bc, :bc) !== nothing
+@inline @generated _spread_operands(bc) = _spread_expr(bc, :bc)
+@inline _spread_operand(bc, other = bc) =
+    _cell_broadcast_composable(bc) ? _native_broadcast_materialize(bc) : other
+
+# Decided from the type alone, so the branch it selects folds at compile time.
+@generated _cell_recomputes(a) = _cell_costly(a)
+
+# A composed value that is only gathered, `sigma[group]` of
+# `sigma = exp.(log_sigma)`: its rows would each compute the entry they read,
+# one exponential per observation instead of one per group. A costly one is
+# stored, as Julia stores `sigma`: every entry, or with fewer positions than
+# entries only those the gathers read. The gathers check their positions.
+@inline function _cell_array_gathered_source(bc, indices...)
+    a = _cell_array_broadcast(bc)
+    a isa _CellBroadcast && _cell_recomputes(a) && indices isa Tuple{Vararg{Vector{Int}}} ||
+        return a
+    _cell_array_fill_gathered!(similar(Array{eltype(a)}, axes(a)), a.broadcast, indices...)
+end
+_cell_array_fill_gathered!(stored::Vector, bc) = copyto!(stored, bc)
+function _cell_array_fill_gathered!(stored::Vector, bc, indices::Vararg{Vector{Int},N}) where {N}
+    if sum(length, indices) >= length(stored)
+        copyto!(stored, bc)
+    else
+        for positions in indices, i in positions
+            checkbounds(Bool, stored, i) && (@inbounds stored[i] = bc[i])
+        end
+    end
+    stored
+end
+
+# The index vectors of the gathers in `statements` when they are the only
+# readers of the value statement `i` makes under `names`, and each is known
+# there; otherwise `nothing`. `assigned` counts each name's assignments.
+function _cell_array_gather_indices(statements, i, names, aliases, assigned)
+    indices = Symbol[]
+    for (k, other) in enumerate(statements)
+        (k == i || k in aliases) && continue
+        rhs = _assignment_symbol(other) === nothing ? nothing : other.args[2]
+        if Meta.isexpr(rhs, :call, 3) &&
+                _cell_array_function(rhs.args[1]) === _cell_array_gather &&
+                rhs.args[2] isa Symbol && _symbol_in(rhs.args[2], names)
+            index = rhs.args[3]
+            index isa Symbol && !_symbol_in(index, names) || return nothing
+            count = _symbol_get(assigned, index, 0)
+            count == 0 || count == 1 && _any_of(s -> _assignment_symbol(s) === index,
+                                                @view statements[1:i-1]) || return nothing
+            _symbol_in(index, indices) || push!(indices, index)
+        elseif _nonalloc_entry_reads(other, names) > 0
+            return nothing
+        end
+    end
+    isempty(indices) ? nothing : indices
+end
+
+# `names` grown by the plain aliases (`b = a`) of the value statement `i`
+# makes, and the statements that make them.
+function _cell_array_statement_aliases!(names::Set{Symbol}, statements, i, assigned)
+    aliases = Set{Int}()
+    grew = true
+    while grew
+        grew = false
+        for (k, other) in enumerate(statements)
+            (k in aliases || k == i) && continue
+            alias = _assignment_symbol(other)
+            alias === nothing && continue
+            _symbol_in(other.args[2], names) || continue
+            _nonalloc_plate_marker(alias) && continue
+            get(assigned, alias, 0) == 1 || continue
+            push!(aliases, k); push!(names, alias); grew = true
+        end
+    end
+    aliases
+end
+function _cell_array_assignments(statements)
+    assigned = Dict{Symbol,Int}()
+    for stmt in statements
+        name = _assignment_symbol(stmt)
+        name === nothing || (assigned[name] = get(assigned, name, 0) + 1)
+    end
+    assigned
+end
+
+# Whether a loop hands the whole vector to a broadcast or an inner plate, which
+# then reads every entry again on each iteration: the weights `w = exp.(logw)`
+# that a plate over the components reads inside a plate over the rows.
+_cell_array_repeated(statements, i, names, aliases) =
+    _any_of(((k, s),) -> k != i && !(k in aliases) && _cell_array_repeated(s, names, false),
+            enumerate(statements))
+function _cell_array_repeated(node, names::Set{Symbol}, inside::Bool)
+    node isa Expr && !(node.head in (:quote, :inert)) || return false
+    if inside && node.head === :call
+        f = _cell_array_function(first(node.args))
+        (f === Base.broadcastable || _rw_is_broadcasted(f)) &&
+            _any_of(a -> _symbol_in(a, names), @view node.args[2:end]) && return true
+    end
+    looped = inside || node.head === :for || node.head === :while
+    _any_of(a -> _cell_array_repeated(a, names, looped), node.args)
+end
+
+# Store the costly composed values of a program that are only gathered
+# (`_cell_array_gathered_source`) or read again on each iteration of a loop
+# (`_cell_array_repeated`). After the stable rewrites, which can take a
+# reader away: `log(sigma[g])` reads `log_sigma[g]`.
+function _store_gathered_cells(ast::Expr)
+    Meta.isexpr(ast, :function, 2) && Meta.isexpr(ast.args[2], :block) || return ast
+    statements = ast.args[2].args
+    assigned = _cell_array_assignments(statements)
+    stored = nothing
+    for (i, stmt) in enumerate(statements)
+        name = _assignment_symbol(stmt)
+        name === nothing && continue
+        rhs = stmt.args[2]
+        assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
+            rhs.args[1] == _cell_array_ref(:_cell_array_broadcast) || continue
+        names = Set([name::Symbol])
+        aliases = _cell_array_statement_aliases!(names, statements, i, assigned)
+        indices = _cell_array_gather_indices(statements, i, names, aliases, assigned)
+        indices === nothing && !_cell_array_repeated(statements, i, names, aliases) && continue
+        indices = something(indices, ())
+        stored === nothing && (stored = copy(statements))
+        stored[i] = Expr(:(=), name, Expr(:call, _cell_array_ref(:_cell_array_gathered_source),
+                                          rhs.args[2], indices...))
+    end
+    spread = _store_spread_cells(something(stored, statements), assigned)
+    spread === statements ? ast : Expr(:function, ast.args[1], Expr(:block, spread...))
+end
+
+# A plate over a matrix reads each entry of a vector argument once per column:
+# the rows' scales `s = exp.(logs)` of `plate(Y, s)`. A costly composed vector is
+# stored for it (`_cell_array_spread_source`), as Julia stores `s`.
+function _store_spread_cells(statements, assigned)
+    result = nothing
+    for (raw, (name, others)) in _plate_argument_sources(statements)
+        i = findfirst(s -> _assignment_symbol(s) === name, statements)
+        i !== nothing && assigned[name] == 1 && Meta.isexpr(statements[i].args[2], :call, 2) &&
+            statements[i].args[2].args[1] == _cell_array_ref(:_cell_array_broadcast) || continue
+        result === nothing && (result = copy(statements))
+        k = findfirst(s -> _assignment_symbol(s) === raw, result)
+        source = gensym(:plate_source)
+        splice!(result, k:k, Any[
+            Expr(:(=), source, Expr(:call, _cell_array_ref(:_cell_array_spread_source), name, others...)),
+            Expr(:(=), raw, Expr(:call, GlobalRef(Base, :broadcastable), source))])
+    end
+    something(result, statements)
+end
+@inline _cell_array_spread_source(a, others...) =
+    _cell_array_spreads(a, others...) ? _cell_array_materialize(a) : a
+# Ahead of the generated function that calls it.
+_cell_array_matrix(@nospecialize(T)) = T isa DataType && T <: AbstractArray && ndims(T) >= 2
+@generated _cell_array_spreads(a, others...) =
+    a <: _CellBroadcast && ndims(a) == 1 && _cell_costly(a) && any(_cell_array_matrix, others)
+
+# The arguments of the plates among `statements` that run over several: the name
+# a plate gives one (`raw = Base.broadcastable(name)`) => `name` and the names of
+# the plate's other arguments. In the order of the statements.
+function _plate_argument_sources(statements)
+    names, sources = Dict{Symbol,Symbol}(), Pair{Symbol,Tuple{Symbol,Vector{Symbol}}}[]
+    for statement in statements
+        lhs = _assignment_symbol(statement)
+        lhs === nothing && continue
+        rhs = statement.args[2]
+        if Meta.isexpr(rhs, :call, 2) && rhs.args[1] == GlobalRef(Base, :broadcastable) && rhs.args[2] isa Symbol
+            names[lhs] = rhs.args[2]::Symbol
+        elseif Meta.isexpr(rhs, :call, 2) && rhs.args[1] == _cell_array_ref(:_plate_require_axes) &&
+                Meta.isexpr(rhs.args[2], :call, 2) &&
+                rhs.args[2].args[1] == _cell_array_ref(:_plate_broadcast_shape) &&
+                Meta.isexpr(rhs.args[2].args[2], :tuple)
+            raws = Symbol[]
+            for a in rhs.args[2].args[2].args
+                raw = Meta.isexpr(a, :call, 2) ? last(a.args) : nothing
+                raw isa Symbol && haskey(names, raw) && push!(raws, raw)
+            end
+            for raw in raws
+                others = Symbol[names[r] for r in raws if r !== raw]
+                isempty(others) || any(p -> first(p) === raw, sources) ||
+                    push!(sources, raw => (names[raw], others))
+            end
+        end
+    end
+    sources
+end
 # A composed broadcast that is an operand of another joins it as its own
 # broadcast: the result is one fused dotted call over stored operands, whose
 # entry read is Base's. Kept as a recipe of its own, the operand's entry read
@@ -664,7 +909,7 @@ function _cell_array_lane_reads(fn, x, names)
     if fn === _authored_plate_is_axis || fn === _plate_unconditional_root
         return length(x.args) == 2 && named(x.args[2])
     elseif fn === _plate_dependency_changed || fn === _plate_total_seed ||
-            fn === _plate_spans_axis
+            fn === _plate_spans_axis || fn === _plate_rows_inside
         return length(x.args) >= 3 && named(last(x.args)) && free(x.args[2:end-1])
     elseif fn === _plate_finish_output || fn === _plate_finish_total
         # The plate's finished value or total: the axis marker only selects
@@ -908,7 +1153,11 @@ function _cell_array_body_reads(body, sources, repeated, aliases, recipes, autho
             lhs = ex.args[1]
             # `sources` holds a name's last assignment; a name assigned
             # more than once (a plate's running total) is read here.
-            rhs = _symbol_in(lhs, repeated) ? ex.args[2] : get(sources, lhs, ex.args[2])
+            # Its statement may hold a recipe's source inlined in place, as each
+            # of a plate's two loop copies does: that source is what it reads.
+            rhs = !_symbol_in(lhs, repeated) ? get(sources, lhs, ex.args[2]) :
+                Meta.isexpr(ex.args[2], :let) ? _cell_array_expand_call(ex.args[2], recipes) :
+                ex.args[2]
             valid[] = _cell_array_reads(rhs, aliases; alias=_symbol_in(lhs, aliases),
                 internal=rhs === ex.args[2], authored_checks)
         elseif ex.head === :local && length(ex.args) == 1 &&
@@ -943,13 +1192,18 @@ function _cell_array_program_names(program, call, names)
     Set{Symbol}(p for (p, a) in zip(parameters, captures) if a isa Symbol && _symbol_in(a, names))
 end
 
+# Whether assigning `rhs` to `name` can give it another value than `sources`
+# holds. Copies of one loop each bind a local to the same array by its name.
+_cell_array_rebinds(sources, name::Symbol, rhs) =
+    _symbol_haskey(sources, name) && !(rhs isa Symbol && sources[name] === rhs)
+
 # A program's definitions: each name's expression with calls expanded, the
 # names assigned more than once, and those declared with a type.
 function _cell_array_program_definitions(body, recipes)
     sources, repeated, typed = Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}()
     _index_run_visit(body) do ex
         if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
-            _symbol_haskey(sources, ex.args[1]) && push!(repeated, ex.args[1])
+            _cell_array_rebinds(sources, ex.args[1], ex.args[2]) && push!(repeated, ex.args[1])
             sources[ex.args[1]] = _cell_array_expand_call(ex.args[2], recipes)
         elseif ex.head === :local && length(ex.args) == 1 &&
                 Meta.isexpr(only(ex.args), :(::)) && only(ex.args).args[1] isa Symbol
@@ -1019,7 +1273,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
         if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
             name = ex.args[1]
             push!(ordered, name)
-            _symbol_haskey(statements, name) && push!(repeated, name)
+            _cell_array_rebinds(sources, name, ex.args[2]) && push!(repeated, name)
             statements[name] = ex
             sources[name] = _cell_array_expand_call(ex.args[2], recipes)
         elseif ex.head === :call

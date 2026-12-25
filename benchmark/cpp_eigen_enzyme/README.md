@@ -1,7 +1,7 @@
 # Static Enzyme through Eigen's Cholesky factorization (before libEnzyme a3d684b9)
 
 `cpp_source(...; runtime = :portable)` translates `rk_cholesky_lower` to
-Eigen's in-place `LLT<Ref<MatrixXd>, Lower>` (`src/cpp_linalg.jl`). Static
+Eigen's in-place `LLT<Ref<MatrixXd>, Lower>` (`packages/ReactiveKernelsCpp/src/cpp_linalg.jl`). Static
 Enzyme differentiates that factorization from libEnzyme `a3d684b9` on.
 `llt_inplace.cpp` is the backend-only reproducer: it differentiates half the
 log-determinant of a 3 × 3 matrix through the same in-place `LLT` over a copy
@@ -37,5 +37,5 @@ max |gradient - reference| = 0.000e+00
 ```
 
 and the `8d0630fb` plugin still stopped as above. The test `la_cholesky_loss`
-in `test/test_cpp_linear_algebra.jl` compares both C++ gradients of a kernel
+in `packages/ReactiveKernelsCpp/test/test_cpp_linear_algebra.jl` compares both C++ gradients of a kernel
 that calls `rk_cholesky_lower` with native Julia's.

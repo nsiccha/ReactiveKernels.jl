@@ -39,7 +39,7 @@ With `prepared = module.prepare_data(rows=rows)`, the total is
 such a tuple where the field is a record. The generated functions take only that form, and
 raise a `TypeError` for rows.
 
-A dotted call applies its function to each row (RK 0.2.343), as `map` does. This total is the
+A dotted call applies its function to each row (RK 0.2.351), as `map` does. This total is the
 one above:
 
 ```@example jaxrecords

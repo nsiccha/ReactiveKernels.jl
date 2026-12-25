@@ -27,6 +27,32 @@ end
         end
     end
 end
+@testset "ragged data, masks and views beside the active inputs" begin
+    a=ones(6); point=(a,Ref(1.)); gradient=(zeros(6),Ref(0.))
+    rows=[ones(i) for i in 1:4]
+    for context in (rows,[rows,rows],BitVector([1,0,1]),view(ones(6),2:3),view(ones(6),[1,3]))
+        contexts=(Constant(context),)
+        @test EXT._structured_destinations(point,gradient,contexts)
+        @test small_guard_bytes(point,gradient,contexts)==0
+    end
+    d=gradient[1]
+    for context in ([rows;[d]],[rows,[d]],view(d,2:3))
+        @test !EXT._structured_destinations(point,gradient,(Constant(context),))
+    end
+    GC.@preserve d begin
+        part=unsafe_wrap(Array,pointer(d,3),(2,);own=false)
+        @test !EXT._structured_destinations(point,gradient,(Constant([ones(2),part]),))
+    end
+    spec=@kernel ragged_beside(a::Vector{Float64},s::Float64,rows::Vector{Vector{Float64}})=begin
+        total::Float64=s*sum(abs2,a)+sum(rows[1])
+    end
+    x=collect(1.0:1000); da=similar(x); ds=Ref(0.)
+    r=prepare_ad(spec,AutoEnzyme(mode=Enzyme.Reverse),x,2.0,rows;active=(:a,:s),want=:total)
+    bytes(r,da,ds,x,rows)=(ad_value_and_gradient!(r,(da,ds),x,2.0,rows);
+        @allocated ad_value_and_gradient!(r,(da,ds),x,2.0,rows))
+    @test bytes(r,da,ds,x,rows)<1000
+    @test da==4 .* x && ds[]==sum(abs2,x)
+end
 @testset "interval guard equivalence and ownership" begin
     rng=MersenneTwister(819)
     work=ShadowIntervals()

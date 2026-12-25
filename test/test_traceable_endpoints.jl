@@ -1,5 +1,5 @@
 module TraceableEndpointTests
-using ReactiveKernels, DifferentiationInterface, Enzyme, Libdl, Test
+using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Libdl, Test
 import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     lognormal, normal, standard_normal

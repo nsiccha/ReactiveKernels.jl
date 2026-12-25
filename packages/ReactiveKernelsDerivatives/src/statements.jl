@@ -108,11 +108,25 @@ end
 
 show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted ? "." : "", "`")
 
+"""
+Whether Julia's dot takes a value of this type as one value, as it does a number,
+a name or a function. It runs over what is in a tuple, a `zip` or a `Ref`, so a
+call of one of those is another call without its dot.
+"""
+one_under_a_dot(T::Type) = T <: Union{Number,AbstractChar} ||
+    Base.promote_op(Base.broadcastable, T) === Base.RefValue{T}
+# "runs over what is in a `Zip`, which is no array"
+not_one_value(T::Type) = string(" runs over what is in a `", T isa DataType ? nameof(T) : T, "`, which is no array")
+
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
     types = Type[atom_type(b, a) for a in args]
-    # A dot over numbers alone is an ordinary call.
-    dotted = dotted && any(is_array, types)
+    # A dot over single values alone is an ordinary call.
+    if dotted && !any(is_array, types)
+        k = findfirst(!one_under_a_dot, types)
+        k === nothing || refuse(show_call(ref, true), not_one_value(types[k]))
+        dotted = false
+    end
     T = dotted ? Base.promote_op(broadcast, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)

@@ -5,7 +5,7 @@ library and returns its path (ReactiveKernels 0.2.308 and later). A kernel witho
 a gradient needs a C++17 compiler:
 
 ```@example cpplibrary
-using ReactiveKernels, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Libdl
 
 @kernel scaled_energy(s::Float64, x::Vector{Float64}) = begin
     energy = 0.5 * s * sum(abs2, x)

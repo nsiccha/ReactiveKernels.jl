@@ -176,7 +176,8 @@ isdefined(@__MODULE__, :InnerPlatePartialEvaluation) ||
             @test C.calls[] == 0
             @test typeof(none) == typeof(full)
             @test none(2.0) == 0.0
-            @test full(2.0) == prepare(spec)(2.0, [1.0, 2.0, 4.0], values(extra)...)
+            # A bound plate adds in vector lanes, so the last digit can differ.
+            @test isapprox(full(2.0), prepare(spec)(2.0, [1.0, 2.0, 4.0], values(extra)...); rtol = 4eps())
             @test C.calls[] == 3
         end
         # Without a branch_arms setting and with either one.
@@ -205,7 +206,7 @@ isdefined(@__MODULE__, :InnerPlatePartialEvaluation) ||
         @test bound(3.0) == 3sum(2 .* data .+ 1)
         coefs = [0.1, 0.2]
         atomic = prepare(C.atomic; bound = (; data, coefficients = coefs))
-        @test atomic(2.0) == prepare(C.atomic)(2.0, data, coefs)
+        @test isapprox(atomic(2.0), prepare(C.atomic)(2.0, data, coefs); rtol = 4eps())
         @test length(caches(atomic.plan)) == 1
         expected_inline = prepare(C.inline)(2.0, data)
         C.calls[] = 0

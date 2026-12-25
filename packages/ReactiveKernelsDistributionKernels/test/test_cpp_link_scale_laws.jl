@@ -1,6 +1,6 @@
 module CppLinkScaleLawTests
 
-using Test, Libdl, ReactiveKernels
+using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     bernoulli, beta, beta_binomial, binomial, gamma, gumbel, negative_binomial

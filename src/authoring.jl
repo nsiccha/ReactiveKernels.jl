@@ -1756,6 +1756,17 @@ function _kernel_normalize_call_kwargs(ex)
             return Expr(:call,
                 (_kernel_normalize_call_kwargs(arg) for arg in call_args)...)
         end
+    elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+        # `round.(x, digits = 2)`: the same for a dotted call's arguments.
+        keywords = Any[arg for arg in ex.args[2].args if Meta.isexpr(arg, :kw)]
+        if !isempty(keywords)
+            positional = Any[arg for arg in ex.args[2].args if !Meta.isexpr(arg, :kw)]
+            given = !isempty(positional) && Meta.isexpr(first(positional), :parameters) ?
+                popfirst!(positional).args : Any[]
+            dotted = Any[Expr(:parameters, keywords..., given...), positional...]
+            return Expr(:., _kernel_normalize_call_kwargs(ex.args[1]),
+                Expr(:tuple, (_kernel_normalize_call_kwargs(arg) for arg in dotted)...))
+        end
     end
     return Expr(ex.head,
         (_kernel_normalize_call_kwargs(arg) for arg in ex.args)...)
@@ -2639,7 +2650,7 @@ end
 
 # The function a recipe applies to elements when it names a child kernel there:
 # the callee of `child.(xs, ...)`, or `child` in `map(child, xs)` and in the
-# reductions of `_kernel_applies_to_elements`. Left as written, the function was
+# other functions of `_kernel_applied_functions`. Left as written, the function was
 # the `KernelSpec` itself, whose positional call looks its prepared kernel up
 # in the graph's cache for every element. Inference cannot see through that
 # lookup, so an empty input gave a `Vector{Any}`, and native Enzyme refused to
@@ -2677,12 +2688,27 @@ function _kernel_element_function(callee, operands, mod, locals, nested_specs,
     Expr(:->, Expr(:tuple, elements...), _kernel_record_value(record, Expr(:call, child, elements...)))
 end
 
-# Julia's functions that apply their first argument to elements of the others:
-# to one of each for `map` and `broadcast`, to one of a single collection for
-# the reductions.
-_kernel_applies_to_elements(f) =
-    f === map || f === broadcast || f === sum || f === prod || f === maximum ||
-    f === minimum || f === any || f === all || f === count
+# The functions that Julia's `f` applies to elements, given the positional
+# arguments of its call: the position of each and the arguments of one
+# application. One element of each collection for `map`, one of a single
+# collection for the reductions and searches, and two for an operation that
+# combines elements.
+function _kernel_applied_functions(@nospecialize(f), arguments)
+    pair(x) = Any[x, x]
+    if f === map || f === broadcast || f === sum || f === prod || f === maximum ||
+       f === minimum || f === any || f === all || f === count || f === extrema ||
+       f === findfirst || f === findlast || f === findall || f === filter ||
+       f === argmax || f === argmin ||
+       f isa Function && _nameof(f) === :mean && nameof(_parentmodule(f)) === :Statistics
+        length(arguments) >= 2 && return Any[(1, arguments[2:end])]
+    elseif f === mapreduce || f === mapfoldl || f === mapfoldr
+        length(arguments) >= 3 &&
+            return Any[(1, arguments[3:end]), (2, pair(arguments[3]))]
+    elseif f === reduce || f === foldl || f === foldr || f === accumulate
+        length(arguments) >= 2 && return Any[(1, pair(arguments[2]))]
+    end
+    Any[]
+end
 
 # `ex` with the child kernel it applies to elements lowered
 # (`_kernel_element_function`), or `nothing` where it applies none.
@@ -2696,17 +2722,25 @@ function _kernel_elementwise_child(ex::Expr, mod, locals, nested_specs, scoped, 
     # The keywords of `sum(child, xs; init = 0.0)` are the reduction's.
     at = Meta.isexpr(ex.args[2], :parameters) ? 3 : 2
     child = ex.args[at]
-    # Most calls end here: their first argument is a value of the body.
-    child isa Symbol && (child in locals || child in scoped) && return nothing
+    # Most calls end here: their first argument is a value of the body, and the
+    # second is no name of another function (`mapreduce(f, child, xs)`).
+    isvalue(arg) = arg isa Symbol && (arg in locals || arg in scoped)
+    isvalue(child) && (length(ex.args) == at || !(ex.args[at+1] isa Symbol) ||
+                       isvalue(ex.args[at+1])) && return nothing
     # A name the body binds is not Julia's function of that name.
     applied = _kernel_call_binding(mod, ex, locals)
-    _kernel_applies_to_elements(applied) &&
-        _kernel_call_binding(mod, ex, scoped) === applied || return nothing
-    operands = Any[arg for arg in ex.args[at+1:end] if !Meta.isexpr(arg, :kw)]
-    isempty(operands) && return nothing
-    f = _kernel_element_function(child, operands, mod, locals, nested_specs, scoped, context)
-    f === nothing && return nothing
-    Expr(:call, ex.args[1:at-1]..., f, ex.args[at+1:end]...)
+    positions = Int[i for i in at:length(ex.args) if !Meta.isexpr(ex.args[i], :kw)]
+    applications = _kernel_applied_functions(applied, Any[ex.args[i] for i in positions])
+    isempty(applications) && return nothing
+    _kernel_call_binding(mod, ex, scoped) === applied || return nothing
+    args = copy(ex.args)
+    for (i, operands) in applications
+        isvalue(args[positions[i]]) && continue
+        f = _kernel_element_function(args[positions[i]], operands, mod, locals,
+                                     nested_specs, scoped, context)
+        f === nothing || (args[positions[i]] = f)
+    end
+    args == ex.args ? nothing : Expr(:call, args...)
 end
 
 # Whether a child's planned recipes hold an authored plate or scan, or a recipe
@@ -2736,7 +2770,8 @@ _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
 # A child with keyword inputs or defaults prepares to a callable that fills
 # them; that callable is applied as it is, as a runtime helper applies it
 # (`_helper_capture`).
-_kernel_prepare_child(name, spec) = _kernel_prepared_child(name, prepare(spec))
+_kernel_prepare_child(name, spec) =
+    _kernel_prepared_child(name, _deferring_unbound_names(() -> prepare(spec)))
 _kernel_prepared_child(name, @nospecialize(kernel::PreparedKernel)) = _KernelPreparedChild(name, kernel)
 _kernel_prepared_child(name, @nospecialize(callable::_KernelSignatureCallable)) = callable
 
@@ -3269,9 +3304,12 @@ end
 # skips it when the plate has no cells.
 #
 # Only strict positions are entered, as for `@node`: call and broadcast
-# arguments, field reads, indexing and tuple elements. A branch, loop,
+# arguments, field reads, indexing, adjoints and tuple elements. A branch, loop,
 # generator, closure or macro call keeps its own evaluation (its whole call may
-# still be lifted when it reads only shared values), a mutating (`!`) call
+# still be lifted when it reads only shared values). A branch's condition always
+# runs, so costly shared work in one that also reads the cell is lifted; a
+# condition over shared values alone stays, as the lowering decides it once
+# for all cells. A mutating (`!`) call
 # keeps its arguments, and an index expression reading `end`/`begin` stays in
 # its brackets. A subexpression that reads no shared value (`2 * pi`) is left
 # to Julia. Returns `body` itself when nothing is lifted.
@@ -3326,10 +3364,10 @@ function _kernel_hoist_cell_invariants(body, varying::Set{Symbol},
 end
 
 function _kernel_lift_invariant_operands!(lifted, ex, variant, invariant,
-                                          indexing::Bool)
+                                          indexing::Bool, costly::Bool = false)
     ex isa Expr || return ex
     head = ex.head
-    liftable = (head === :call && !_kernel_mutating_callee(ex.args[1])) ||
+    liftable = head === Symbol("'") || (head === :call && !_kernel_mutating_callee(ex.args[1])) ||
                (head === :. && length(ex.args) == 2 &&
                 (ex.args[2] isa QuoteNode ||
                  (Meta.isexpr(ex.args[2], :tuple) &&
@@ -3337,13 +3375,14 @@ function _kernel_lift_invariant_operands!(lifted, ex, variant, invariant,
                head === :ref
     if liftable && isempty(_kernel_free_ports(ex, variant)) &&
        !isempty(_kernel_free_ports(ex, invariant)) &&
-       !(indexing && _kernel_reads_index_bound(ex))
+       !(indexing && _kernel_reads_index_bound(ex)) &&
+       (!costly || _kernel_split_worthwhile(ex) || _kernel_split_matrix_work(ex))
         name = _kernel_gensym(:cell_invariant)
         push!(lifted, Expr(:(=), name, ex))
         return name
     end
-    lift(arg, indexing = indexing) =
-        _kernel_lift_invariant_operands!(lifted, arg, variant, invariant, indexing)
+    lift(arg, indexing = indexing, costly = costly) =
+        _kernel_lift_invariant_operands!(lifted, arg, variant, invariant, indexing, costly)
     if head === :call
         _kernel_mutating_callee(ex.args[1]) && return ex
         return Expr(:call, ex.args[1], Any[lift(arg) for arg in ex.args[2:end]]...)
@@ -3366,6 +3405,10 @@ function _kernel_lift_invariant_operands!(lifted, ex, variant, invariant,
         return Expr(:kw, ex.args[1], lift(ex.args[2]))
     elseif head in (:(::), :(...)) && !isempty(ex.args)
         return Expr(head, lift(ex.args[1]), ex.args[2:end]...)
+    elseif head === Symbol("'") && length(ex.args) == 1
+        return Expr(head, lift(ex.args[1]))
+    elseif head in (:if, :&&, :||) && !isempty(_kernel_free_ports(ex.args[1], variant))
+        return Expr(head, lift(ex.args[1], indexing, true), ex.args[2:end]...)
     end
     ex
 end
@@ -4048,7 +4091,7 @@ end
 function _kernel_authored_scan(spec::KernelSpec, ::Val{A},
                                ::Val{I} = Val(false),
                                ::Val{H} = Val(false)) where {A,I,H}
-    kernel = _scan_split_shared(prepare(spec), A, H)
+    kernel = _scan_split_shared(_deferring_unbound_names(() -> prepare(spec)), A, H)
     _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 
@@ -4244,9 +4287,28 @@ end
 # iterator: a tuple's fold is Base's unrolled one, which a loop over a
 # heterogeneous tuple is not.
 function _kernel_native_body(ex, mod, names)
+    ex = _kernel_expand_dots(ex, mod)
     shadowed = _local_symbols!(Set{Symbol}(names), ex)
     _kernel_native_broadcasts(_kernel_native_calls(
         _kernel_native_folds(ex, mod, shadowed), mod, shadowed))
+end
+
+# Base's `@.` is a purely syntactic rewrite. It is expanded before the passes
+# read the body's calls, so that `@. y * log(p)` is the same kernel as
+# `y .* log.(p)`. A dotted assignment stays as written.
+function _kernel_expand_dots(ex, mod)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert, :meta) && return ex
+    if ex.head === :macrocall
+        mod isa Module || return ex
+        args = Any[a for a in ex.args if !(a isa LineNumberNode)]
+        length(args) == 2 && !(args[2] isa Expr && _kernel_assignment_head(args[2].head)) ||
+            return ex
+        expanded = _lane_expand_dot(Expr(:macrocall, args...), mod)
+        return expanded === nothing ? ex : _kernel_expand_dots(expanded, mod)
+    end
+    args = Any[_kernel_expand_dots(a, mod) for a in ex.args]
+    _all_of(i -> args[i] === ex.args[i], eachindex(args)) ? ex : Expr(ex.head, args...)
 end
 
 # Julia's untyped vector and concatenation literals as ordinary Base calls.
@@ -5880,6 +5942,23 @@ function _kernel_split_worthwhile(ex)
     _any_of(_kernel_split_worthwhile, ex.args)
 end
 
+# Whether evaluating `ex` does the work of a matrix although each name in it is
+# a cheap one: a solve `K \ y`, or a product, quotient or inverse of a
+# transposed value (`X' * X`). Between numbers, `\` and `'` are hardly written.
+function _kernel_split_matrix_work(ex)
+    ex isa Expr || return false
+    ex.head in (:quote, :inert) && return false
+    if ex.head === :call && length(ex.args) > 1
+        name = _kernel_split_callee_name(ex.args[1])
+        name === :\ && return true
+        (name === :* || name === :/ || name === :inv) &&
+            _any_of(_kernel_split_transposed, @view(ex.args[2:end])) && return true
+    end
+    _any_of(_kernel_split_matrix_work, _kernel_split_children(ex))
+end
+_kernel_split_transposed(ex) = Meta.isexpr(ex, Symbol("'"), 1) || Meta.isexpr(ex, :call, 2) &&
+    _symbol_in(_kernel_split_callee_name(ex.args[1]), (:adjoint, :transpose))
+
 # A subexpression that can be evaluated on its own: a call (whose callee does
 # not end in `!`), a field read, a dotted call or an index.
 _kernel_split_liftable(ex) = ex isa Expr && (
@@ -5904,6 +5983,8 @@ function _kernel_split_children(ex)
     elseif head === :ref && !isempty(ex.args)
         return Any[ex.args[1],
                    (arg for arg in ex.args[2:end] if !_kernel_reads_index_bound(arg))...]
+    elseif head === Symbol("'") && length(ex.args) == 1
+        return (ex.args[1],)
     elseif head in (:tuple, :vect, :parameters)
         return Any[arg isa Expr && arg.head in (:(=), :kw) && length(arg.args) == 2 ?
                        arg.args[2] : arg for arg in ex.args]
@@ -6094,7 +6175,8 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false, m
                 literal = isempty(reads) && !factors && _kernel_literal_scalar_call(child, mod)
                 if !fused_child && (!isempty(reads) || literal) && issubset(reads, enclosing) &&
                    (reduction || (length(reads) < length(enclosing) &&
-                                  _kernel_split_worthwhile(child)))
+                                  (_kernel_split_worthwhile(child) ||
+                                   !factors && _kernel_split_matrix_work(child))))
                     inner = walk(child, reads, in_sum)
                     push!(found, (child, reads, inner))
                     push!(kids, length(found))
@@ -7229,6 +7311,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             nothing : get(branch_arm_specs, outputs[1][1], nothing)
         branch_arms === nothing &&
             (branch_arms = get(ordinary_branch_arms, authored_rhs, nothing))
+        # The recorded source is what every later reader sees, so an `@.` in it
+        # is expanded here, as it is in the operation's own body.
+        plate_expr === nothing && (rhs = _kernel_expand_dots(rhs, mod))
         op = plate_expr === nothing ? _kernel_operation(
             rhs, deps, known; pure = !effectful, mod = mod,
             nested_specs = nested_specs, branch_arms = branch_arms) :
@@ -8077,7 +8162,7 @@ Base.@nospecializeinfer function _kernel_bound_pairs(@nospecialize(spec::KernelS
 end
 
 """
-    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> callable
+    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> callable
 
 Prepare an authored kernel. With a non-empty `bound` NamedTuple
 (`bound = (; X, y)`), the [`partial_evaluation`](@ref) pre-pass runs first:
@@ -8111,7 +8196,8 @@ policy continues execution; it does not catch exceptions or return a fallback.
 
 `type_stability` selects whether preparation warns about a type instability or
 refuses it, and `type_stability_level` how far it checks, as for
-[`prepare`](@ref) on a `Plan`.
+[`prepare`](@ref) on a `Plan`. `unbound_names` selects the same for a name the
+kernel reads and its module does not define: `:warn` or `:error`.
 
 `want` is a port name, whose value the kernel returns, or a tuple of them,
 returned as a tuple (one name returns its value). It may also be a shaped
@@ -8128,14 +8214,15 @@ function _prepare_spec(spec::KernelSpec{Nothing}, @nospecialize(signature); have
                  want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                  bound = NamedTuple(), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
-                 type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
-                 _nonallocating = nothing)
+                 type_stability_level = nothing, unbound_names = nothing,
+                 branch_arms = nothing, simplify = nothing, bound_statistics = nothing,
+                 _data_cache = nothing, _nonallocating = nothing)
     flat_want, shape = _kernel_want_shape(want)
     # A shaped WANT and the default boundary wrap the kernel they prepare; a
     # non-allocating one is prepared only where it is returned as it is.
     selection = shape === nothing && have !== _KERNEL_DEFAULT_BOUNDARY ? _nonallocating : nothing
-    _kernel_shaped(shape, _with_branch_arms(branch_arms) do
+    _kernel_shaped(shape, _with_unbound_names(unbound_names) do
+    _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
             isempty(bound) || return prepare(spec.graph;
@@ -8149,11 +8236,12 @@ function _prepare_spec(spec::KernelSpec{Nothing}, @nospecialize(signature); have
             _kernel_signature_callable(prepared, signature)
         end
     end
+    end
     end)
 end
 
 """
-    prepare!(cache, spec::KernelSpec; have, want, passes=(), bound=(;), type_stability=nothing, type_stability_level=nothing) -> callable
+    prepare!(cache, spec::KernelSpec; have, want, passes=(), bound=(;), type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> callable
 
 Like [`prepare`](@ref) on an authored kernel, reusing `cache`. With a
 non-empty `bound` NamedTuple the [`partial_evaluation`](@ref) pre-pass runs as
@@ -8169,22 +8257,22 @@ function prepare!(cache::PreparationCache, spec::KernelSpec;
                   have = _KERNEL_DEFAULT_BOUNDARY,
                   want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                   bound = NamedTuple(), on_error = nothing, type_stability = nothing,
-                  type_stability_level = nothing, simplify = nothing,
-                  bound_statistics = nothing)
+                  type_stability_level = nothing, unbound_names = nothing,
+                  simplify = nothing, bound_statistics = nothing)
     flat_want, shape = _kernel_want_shape(want)
     shape === nothing || return _kernel_shaped(shape, prepare!(cache, spec; have,
         want = flat_want, passes, bound, on_error, type_stability, type_stability_level,
-        simplify, bound_statistics))
+        unbound_names, simplify, bound_statistics))
     isempty(bound) || return prepare!(cache, spec.graph;
         have = _kernel_selected_values(spec, have, spec.have_names, :have),
         want = _kernel_selected_values(spec, want, spec.want_names, :want),
         passes = passes, bound = _kernel_bound_pairs(spec, bound), on_error = on_error,
-        type_stability, type_stability_level, simplify, bound_statistics)
+        type_stability, type_stability_level, unbound_names, simplify, bound_statistics)
     prepared = prepare!(cache, spec.graph;
                         have = _kernel_selection(spec, have, spec.have_names, :have),
                         want = _kernel_selection(spec, want, spec.want_names, :want),
                         passes = passes, on_error = on_error, type_stability,
-                        type_stability_level, simplify)
+                        type_stability_level, unbound_names, simplify)
     have === _KERNEL_DEFAULT_BOUNDARY || return prepared
     _kernel_signature_callable(prepared, spec.call_signature)
 end
@@ -8194,16 +8282,16 @@ function prepare_nonallocating(spec::KernelSpec, exemplars...;
                                want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                                bound = NamedTuple(), simplify = nothing,
                                bound_statistics = nothing, type_stability = nothing,
-                               type_stability_level = nothing)
+                               type_stability_level = nothing, unbound_names = nothing)
     isempty(bound) || return prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
         passes = passes, bound = _kernel_bound_pairs(spec, bound), simplify,
-        bound_statistics, type_stability, type_stability_level)
+        bound_statistics, type_stability, type_stability_level, unbound_names)
     prepared = prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
-        passes = passes, simplify, type_stability, type_stability_level)
+        passes = passes, simplify, type_stability, type_stability_level, unbound_names)
     have === _KERNEL_DEFAULT_BOUNDARY || return prepared
     _kernel_signature_callable(prepared, spec.call_signature)
 end

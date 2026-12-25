@@ -14,7 +14,7 @@ workspace as its first argument, and `name_workspace_new` and
 the entry, with the opaque type `rk_cpp_workspace`:
 
 ```@example cppworkspace
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel pair_products(q::Vector{Float64}, s::Float64) = begin
     lp = begin

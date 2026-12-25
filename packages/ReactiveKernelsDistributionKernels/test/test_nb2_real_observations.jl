@@ -1,6 +1,6 @@
 module NB2RealObservationTests
 
-using Test, Libdl, ReactiveKernels, ReactiveKernelsDistributionKernels
+using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp, ReactiveKernelsDistributionKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: negative_binomial2
 using DifferentiationInterface: AutoEnzyme, gradient
 import Distributions as D
