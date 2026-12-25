@@ -17,6 +17,17 @@
   each side.
 - A dotted call of a function in which each entry decides a branch, also where a side
   can throw, such as the log density of a normal law with a scale for each row.
+  With one scale for all rows its logarithm is taken once, and the gradient makes no
+  array anew in a call, whatever the number of rows.
+  Such a step runs before the sizes are compared: with a negative scale and arrays of
+  different sizes the error is that of the logarithm.
+- A call of constants alone, such as `log(2π)`, `loggamma(8.0)` or the question whether the
+  scale `0.8` is 0, is worked out when the gradient is written, if it runs a method of
+  Julia's, or of a package whose function has a derivative here, on numbers of Julia's. A
+  function or a number type of yours is asked each time, so that you can define it again,
+  also inside one of Julia's such as `sin ∘ f`. A method of Julia's that you define again
+  for Julia's own numbers, such as `log(::Float64)`, is not: the gradient keeps the value
+  it was written with. A branch on such an answer keeps one side.
 - A called function that writes into an array it is given is refused, whatever its
   name. The function's own code is read for it, with all that it calls. One of Julia's
   or of its standard library is not read: it writes if its name ends in `!`, and only
@@ -37,13 +48,22 @@
   array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
   `maximum!`, a function that puts the given array into a list, a `Ref`, a `Dict` or a
   field of its own and then only reads it, and one that logs the array with `@info`.
-  Not found, and then the gradient can be wrong without an error, are five kinds of
-  writes: by your own method for an own array type, such as a `getindex`, where Julia
-  does not know the object's type, as in a field that is declared as `AbstractVector` or
-  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; by
-  `Base.materialize!` with a style before the array; and by your own method of a function
-  that Julia's code calls with the array and a law of yours, or a list of them, such as
+  Refused too is a helper that hands Julia's functions an object it is given, or reads out
+  of one, where the object's type is not known and may be one of yours, as for a field
+  that has no type, or one that is declared as `AbstractVector` in a module with an array
+  type of its own: declare the field with its full type.
+  Not found, and then the gradient can be wrong without an error, are three kinds of
+  writes. One is by your own method of one of Julia's functions, such as `==`, into its
+  other operand, where Julia's code calls it for an object of yours that a helper reads
+  from a constant whose type does not name yours, as in `x in LIST` with a
+  `LIST = Any[...]`. Another is by your own method of a function that Julia's code calls
+  with the array and a function or a law of yours, such as
+  `Base.mapreduce(::typeof(f), op, ::Vector{Float64})`, which `sum(f, x)` calls, or
   `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
+  The last is by a method of a type whose name the helper's code does
+  not show, and which comes from another package than the helper: `sum(m.w)` with a field
+  `w::AbstractVector{Float64}` that holds an array type of another package, whose
+  `getindex` writes.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

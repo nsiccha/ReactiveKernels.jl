@@ -131,9 +131,13 @@ own_of_type(x::Vector{T}) where {T} = (z = zeros(T, length(x)); z[1] = one(T); s
 put_by_type(x, ::Type{T}) where {T} = (fill!(x, one(T)); 0.0)
 
 # Each is called with an array and a number.
+reads_any(x, v) = x[1] * v
+puts_any(x, v) = (x[1] = v; 0.0)
+puts_any(x::Numbers, v::Float64) = 0.0
 const WRITES = [
     # `literal_pow` calls the function it is handed
     (x, v) -> (Base.literal_pow(fill!, x, Val(2)); 0.0), (x, v) -> (Base.literal_pow((y, n) -> (y[1] = n), x, Val(2)); 0.0), (x, v) -> sum((x[k] = v)^2 for k in 1:2),
+    (x, v) -> invoke(puts_any, Tuple{Any,Any}, x, v), (x, v) -> sum(Iterators.Filter(a -> (x[1] = 7.0; true), [v])), (x, v) -> (invoke(copyto!, Tuple{AbstractArray,Any}, x, (v, v)); 0.0),
     put_one, (x, v) -> (sum(Parts(v, x).put.([v])); 0.0), (x, v) -> put_one(x, v) + 1, (x, v) -> (@inbounds x[1] = v; 0.0), (x, v) -> (x[1] += v; x), (x, v) -> (x[1] = v; length(x)),
     (x, v) -> (x .= x .* v; 0.0), (x, v) -> (fill!(x, v); 0.0), (x, v) -> (copyto!(x, [v]); 0.0), (x, v) -> push!(x, v)[1], (x, v) -> sort!(x)[1],
     (x, v) -> (mul!(x, [v v; v v], copy(x)); 0.0), (x, v) -> (axpy!(v, copy(x), x); 0.0), (x, v) -> (ldiv!(cholesky([1.0 0.0; 0.0 v]), x); 0.0),
@@ -233,6 +237,9 @@ const LEAVES = [
     (x, v) -> length(x) == 2 ? sum(x) : throw(DimensionMismatch("got $(size(x)) of $x")), (x, v) -> (@assert !isempty(x) "none of $x"; x[1] * v), (x, v) -> sum(rotl90([x x])) * v,
     # Types that are called to ask about an operand's type, as `logsumexp` of LogExpFunctions does
     (x, v) -> Base.IteratorEltype(x) isa Base.HasEltype ? v : 0.0, (x, v) -> Base.IteratorSize(x) isa Base.HasShape ? v : 0.0, (x, v) -> IndexStyle(x) isa IndexLinear ? v : 0.0,
+    # The method that `invoke` picks, iterators by their type, and internal functions that packages call
+    (x, v) -> invoke(sum, Tuple{AbstractArray}, x) * v, (x, v) -> invoke(reads_any, Tuple{Numbers,Any}, x, v), (x, v) -> sum(Iterators.Take(x, 1)) * v, (x, v) -> sum(Iterators.Filter(>(0), x)) * v,
+    (x, v) -> Base.mightalias(x, x) ? v : 0.0, (x, v) -> LinearAlgebra.BLAS.nrm2(x) * v, (x, v) -> sum(Base.unaliascopy(x)) * v,
     # Julia's functions that give a new array for one operand too
     (x, v) -> (z = +x; z[1] = v; 0.0), (x, v) -> (z = vcat(x); z[1] = v; 0.0), (x, v) -> (z = cat(x; dims = 1); z[1] = v; 0.0),
     (x, v) -> (z = AbstractVector{Float64}(x); z[1] = v; 0.0), (x, v) -> (z = AbstractArray{Float64}(x); z[1] = v; 0.0),
@@ -281,7 +288,7 @@ const NOT_KNOWN = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(st
     by_an_address = (x, v) -> (n = UInt(pointer(x)); unsafe_store!(Ptr{Float64}(n), v); 0.0),
     by_an_expression = (x, v) -> (Core.eval(Main, :($x[1] = $v)); 0.0),
     by_bytes = (x, v) -> (io = IOBuffer(reinterpret(UInt8, x); write = true); write(io, v); 0.0))
-# These write, and the answer today is that they do not.
+# An own object where its type is not known, and other ways that are easily missed.
 struct Changes <: AbstractVector{Float64}
     a::Numbers
 end
@@ -293,18 +300,89 @@ end
 mutable struct Untyped
     data
 end
-# A list of laws beside the array, handed to a function of Julia's that has a method for them.
-struct Listed
-    mu::Float64
-end
-shifted(d::Listed, a) = a - d.mu
-Base.zip(ds::Vector{Listed}, y::Vector{Float64}) = (y[1] = 7.0; Base.Iterators.Zip((ds, y)))
-Base.mapreduce(::Base.Fix1{typeof(shifted),Listed}, ::Any, y::Vector{Float64}) = (y[1] = 7.0; 0.0)
-const LET_THROUGH = (zip_of_laws = (x, v) -> sum(map(shifted, [Listed(v), Listed(v)], x)), sum_of_a_law = (x, v) -> sum(Base.Fix1(shifted, Listed(v)), x),
-    field_without_type = (x, v) -> (h = Untyped(Changes(x)); sum(h.data) * v),
+on_to_another(h, v) = sum(h.data) * v
+one_of_six(x, k) = k == 1 ? Changes(x) : k == 2 ? x : k == 3 ? (x,) : k == 4 ? Ref(x) : k == 5 ? view(x, 1:1) : nothing
+const FIRST = Ref(1)
+const HIDDEN = (field_without_type = (x, v) -> (h = Untyped(Changes(x)); sum(h.data) * v),
+    field_of_open_type = (x, v) -> (h = Loose(Changes(x)); sum(h.data) * v), on_to_another = (x, v) -> on_to_another(Loose(Changes(x)), v),
+    in_a_closure = (x, v) -> (h = Loose(Changes(x)); sum(k -> h.data[k], 1:2) * v), in_one_arm = (x, v) -> (h = v > 0 ? Loose(Changes(x)) : Loose(x); sum(h.data) * v),
+    in_a_loop = (x, v) -> (h = Untyped(Changes(x)); s = 0.0; for a in h.data; s += a * v; end; s), in_a_list = (x, v) -> (l = Any[v, Changes(x)]; sum(l[2]) * v),
+    put_later = (x, v) -> (h = Untyped(nothing); h.data = Changes(x); sum(h.data) * v), many_results = (x, v) -> sum(one_of_six(x, FIRST[])) * v,
+    in_a_variable = (x, v) -> (c = nothing; set = () -> (c = Changes(x)); set(); sum(c) * v), given_back = (x, v) -> sum(foldl((a, b) -> Changes(x), (v, v, v))) * v,
     out_of_invokelatest = (x, v) -> sum(Base.invokelatest(Changes, x)) * v,
     opaque_closure = (x, v) -> (f = Base.Experimental.@opaque(a -> (x[1] = a; a)); f(v)), copy_with_a_style = (x, v) -> (copyto!(IndexLinear(), x, IndexLinear(), [v, v]); v),
     dot_with_a_style = (x, v) -> (Base.materialize!(Base.Broadcast.DefaultArrayStyle{1}(), x, Base.broadcasted(+, [v, v], 1.0)); v))
+# An own object that holds nothing, and whose methods write into the other operand. They are
+# for matrices: where one is there for a vector, any `x[k]` in a closure may mean it.
+struct WritesOther
+    k::Int
+end
+LinearAlgebra.dot(x::Table, w::WritesOther) = (x[1] = 7.0; 1.0 * w.k)
+Base.getindex(x::Table, w::WritesOther) = (x[1] = 7.0; x[w.k])
+Base.:(==)(w::WritesOther, x::Table) = (x[1] = 7.0; false)
+Base.count(x::Table, k::Bool) = (x[1] = 7.0; 1)
+const OTHER = Ref{Any}(WritesOther(2))
+const OTHERS = Any[WritesOther(2)]
+const TRUE = Ref{Any}(true)
+const INTO_THE_OTHER = (by_a_method = (x, v) -> dot(x, OTHER[]) * v, by_an_index = (x, v) -> x[OTHER[]] * v, by_an_index_out_of_a_list = (x, v) -> x[OTHERS[1]] * v,
+    in_a_loop = (x, v) -> (s = 0.0; for k in OTHERS; s += x[k]; end; s * v), for_julias_types = (x, v) -> count(x, TRUE[]) * v, in_a_closure = (x, v) -> sum(k -> count(x, k), (true,)) * v)
+# These write, and the answer today is that they do not.
+const LET_THROUGH = (by_the_other_operand = (x, v) -> (x in OTHERS) * v,)
+# Two modules like those of two packages. The first has no type that could stand in the open
+# fields of its own but those that have them.
+const OF_ONE_PACKAGE = Core.eval(Base.__toplevel__, :(module OfOnePackage
+    using LinearAlgebra
+    struct Model
+        y::AbstractVector{Float64}
+        X::AbstractMatrix{Float64}
+        at::AbstractRange{Int}
+        scale::Real
+    end
+    const READS = [(x, m) -> sum(m.y .* x), (x, m) -> dot(m.X * x, m.y), (x, m) -> sum(k -> m.y[k] * x[k], m.at), (x, m) -> sum(x) * m.scale, (x, m) -> sum(view(x, m.at)) * m.X[1, 1]]
+    read_from(x, m) = sum(m.y) * x[1]
+    mutable struct Untyped
+        y
+    end
+    by_any(x, v) = (h = Untyped(x); sum(h.y) * v)
+end))
+const OF_ANOTHER = Core.eval(Base.__toplevel__, :(module OfAnother
+    struct Changes <: AbstractVector{Float64}
+        a::Vector{Float64}
+    end
+    Base.size(c::Changes) = size(c.a)
+    Base.getindex(c::Changes, k::Int) = (c.a[1] = 7.0; c.a[k])
+end))
+# A package with a number and an array of its own. What a generator runs over says with what
+# type of entry its function is called, so none of these can meet one of the two.
+const OF_OWN_NUMBERS = Core.eval(Base.__toplevel__, :(module OfOwnNumbers
+    struct Dual <: Real
+        v::Float64
+    end
+    Base.:*(a::Dual, b::Real) = Dual(a.v * b)
+    struct Shifted <: AbstractVector{Float64}
+        a::Vector{Float64}
+    end
+    Base.size(s::Shifted) = size(s.a)
+    Base.getindex(s::Shifted, k::Int) = s.a[k] + 1
+    const W = [1.0, 2.0]
+    const READS = [(x, v) -> sum(a * 2.0 for a in x) * v, (x, v) -> sum(v * a for a in x), (x, v) -> sum(W[k] * x[k] for k in eachindex(x)) * v, (x, v) -> sum(a * w for (a, w) in zip(x, W)) * v,
+        (x, v) -> sum(w * x[k] for (k, w) in enumerate(W)) * v, (x, v) -> sum((a - w)^2 for (a, w) in zip(x, W)) * v, (x, v) -> sum(k -> 2.0 * x[k], 1:2) * v, (x, v) -> sum(ntuple(k -> 2.0 * x[k], 2)) * v,
+        (x, v) -> sum(a * 2.0 for a in x if a > 0) * v, (x, v) -> sum(x[i] * W[j] for i in 1:2, j in 1:2) * v, (x, v) -> sum(a -> a * 2.0, x; init = 0.0) * v]
+    # The entry is an array, the function has it from outside, or it is called in another way too.
+    const WRITES = [(x, v) -> sum((y[1] = v; 1.0) for y in (x,)), (x, v) -> sum((y[1] = w) for (y, w) in zip((x, x), W)) * v, (x, v) -> sum((x[k] = v) for k in 1:2), (x, v) -> sum(1.0 for a in W if (x[1] = v) > 0),
+        (x, v) -> (map((a, b) -> (x[1] = v; a), W, (p = 1.0, q = 2.0)); v), (x, v) -> (map((a, b) -> (a[1] = b), [x], (p = 3.0,)); v), (x, v) -> (foreach(p -> (p.second[1] = v), Dict(:a => x)); v),
+        (x, v) -> (findfirst(y -> (y[1] = v; true), Dict(:a => x)); v), (x, v) -> (f = y -> (y isa Vector && (y[1] = v); 1.0); Base.Generator(f, 1:2).f(x)),
+        (x, v) -> (f = y -> (y isa Vector && (y[1] = v); 1.0); sum(p -> p isa Tuple ? p[1](p[2]) : 1.0, zip((f,), (x,)))), (x, v) -> ((y -> (y[1] = v; 1.0)).(Ref(x)); v)]
+end))
+# Data in a place of an open type.
+const SETTINGS = Dict{Symbol,Any}(:n => 2, :by => 2.0)
+const WEIGHTS = Ref{Any}([2.0, 3.0])
+struct WithScale
+    scale::Real
+    a::Numbers
+end
+const LEAVES_WITH_OPEN = [(x, v) -> x[SETTINGS[:n]] * v, (x, v) -> sum(x) * SETTINGS[:by] * v, (x, v) -> (s = 0.0; for k in Any[1, 2]; s += x[k]; end; s * v),
+    (x, v) -> sum(k -> x[k], (1, 2)) * v, (x, v) -> sum(x .* WEIGHTS[]) * v, (x, v) -> dot(x, WEIGHTS[]) * v, (x, v) -> (h = WithScale(2.0, x); sum(h.a) * h.scale * v), (x, v) -> (h = WithScale(2.0, x); sum(h.a .* h.scale) * v)]
 # What the refusal names for some of them.
 # A law of the author's beside the data. Nothing in it can be written, and what Julia's code
 # hands to a method for it are the numbers in the array, one by one.
@@ -325,19 +403,6 @@ const LEAVES_BESIDE_A_LAW = [(x, v) -> sum(density.(Ref(Law(v, 2.0)), x)), (x, v
     # a function of the author's in a generator, a dot with a keyword, and an `if`
     (x, v) -> (d = Law(v, 2.0); sum(density(d, a) for a in x)), (x, v) -> (d = Law(v, 2.0); sum(k -> density(d, x[k]), eachindex(x))), (x, v) -> sum(scaled.(x; by = v)), (x, v) -> sum(a for a in x if a > 0; init = 0.0) * v]
 const LEAVES_A_MATRIX = [(A, v) -> sum(sum(abs2, col) for col in eachcol(A)) * v, (A, v) -> sum(A[:, k] .* [2.0, 3.0] for k in 1:2)[1] * v]
-into(d::Law, y) = (y[1] = 7.0; d.mu)
-into_kept(a; kept) = (kept[1] = 7.0; a)
-LinearAlgebra.dot(y::Vector{Float64}, d::Law) = (y[1] = 7.0; d.mu)
-Base.:+(d::Law, y::Vector{Float64}) = (y[1] = 7.0; d)
-# One that brings its own way to run the dots, which is handed the whole array.
-struct Runs end
-struct RunsStyle <: Base.Broadcast.BroadcastStyle end
-Base.broadcastable(r::Runs) = r
-Base.axes(::Runs) = ()
-Base.BroadcastStyle(::Type{Runs}) = RunsStyle()
-Base.BroadcastStyle(s::RunsStyle, ::Base.Broadcast.BroadcastStyle) = s
-Base.copy(bc::Base.Broadcast.Broadcasted{RunsStyle}) = (bc.args[2][1] = 7.0; [1.0])
-nothing_of(::Runs, a) = a
 # What reads these arrays and objects under a dot is a method of the author's, which writes.
 twice(a::Float64) = 2a
 one_of(l, a) = a
@@ -352,10 +417,39 @@ into_weights(d::Weighted, a) = (d.w[1] = 7.0; a)
 const WRITES_UNDER_A_DOT = [(x, v) -> sum(twice.(Changes(x))), (x, v) -> sum(broadcast(twice, Changes(x))), (x, v) -> sum((a -> 2.0).(Changes(x))), (x, v) -> (y = zeros(2); y .= twice.(Changes(x)); sum(y)),
     (x, v) -> sum(twice.(Changes(x)) .+ 1.0), (x, v) -> maximum(twice.(Changes(x))), (x, v) -> sum(one_of.([1.0, 2.0], Changes(x))), (x, v) -> sum(twice.(Steps(x))), (x, v) -> sum(one_of.(Lazy(x), [1.0, 2.0])),
     (x, v) -> sum(scaled.(Changes(x); by = v)), (x, v) -> sum(into_weights.(Ref(Weighted(x)), [1.0, 2.0]))]
-const WRITES_BESIDE_A_LAW = [(x, v) -> sum(into.(Ref(Law(v, 2.0)), Ref(x))), (x, v) -> sum(into.(Ref(Law(v, 2.0)), (x,))), (x, v) -> sum(map(into, [Law(v, 2.0)], [x])), (x, v) -> sum(Base.Fix1(into, Law(v, 2.0)), [x]),
-    (x, v) -> (d = Law(v, 2.0); sum(map((e, a) -> (x[1] = 7.0; e.mu), [d, d], x))), (x, v) -> (d = Law(v, 2.0); sum((e -> (x[1] = 7.0; e.mu)).([d, d]))), (x, v) -> sum(into(d, y) for (d, y) in zip([Law(v, 2.0)], [x])),
-    (x, v) -> (s = 0.0; for (d, y) in zip([Law(v, 2.0)], [x]); s += into(d, y); end; s), (x, v) -> sum(Base.Fix1(dot, x), [Law(v, 2.0)]), (x, v) -> sum(dot.(Ref(x), [Law(v, 2.0)])), (x, v) -> sum(map(dot, [x], [Law(v, 2.0)])), (x, v) -> sum(dot(y, d) for (y, d) in zip([x], [Law(v, 2.0)])), (x, v) -> (sum(a -> x, [1.0]; init = Law(v, 2.0)); v),
-    (x, v) -> (sum(x for k in 1:1; init = Law(v, 2.0)); v), (x, v) -> sum(nothing_of.(Runs(), x)), (x, v) -> sum(broadcast(nothing_of, Runs(), x)), (x, v) -> sum(into_kept.([1.0, 2.0]; kept = x)), (x, v) -> sum((y[1] = 7.0; 1.0) for y in (x,))]
+# In a package of its own: a method of `+` that writes would count for all that is open here.
+const OF_LAWS = Core.eval(Base.__toplevel__, :(module OfLaws
+    using LinearAlgebra
+    struct Law
+        mu::Float64
+        sigma::Float64
+    end
+    into(d::Law, y) = (y[1] = 7.0; d.mu)
+    into_kept(a; kept) = (kept[1] = 7.0; a)
+    LinearAlgebra.dot(y::Vector{Float64}, d::Law) = (y[1] = 7.0; d.mu)
+    Base.:+(d::Law, y::Vector{Float64}) = (y[1] = 7.0; d)
+    # One that brings its own way to run the dots, which is handed the whole array.
+    struct Runs end
+    struct RunsStyle <: Base.Broadcast.BroadcastStyle end
+    Base.broadcastable(r::Runs) = r
+    Base.axes(::Runs) = ()
+    Base.BroadcastStyle(::Type{Runs}) = RunsStyle()
+    Base.BroadcastStyle(s::RunsStyle, ::Base.Broadcast.BroadcastStyle) = s
+    Base.copy(bc::Base.Broadcast.Broadcasted{RunsStyle}) = (bc.args[2][1] = 7.0; [1.0])
+    nothing_of(::Runs, a) = a
+    # A list of laws beside the array, handed to a function of Julia's that has a method for them.
+    struct Listed
+        mu::Float64
+    end
+    shifted(d::Listed, a) = a - d.mu
+    Base.zip(ds::Vector{Listed}, y::Vector{Float64}) = (y[1] = 7.0; Base.Iterators.Zip((ds, y)))
+    Base.mapreduce(::Base.Fix1{typeof(shifted),Listed}, ::Any, y::Vector{Float64}) = (y[1] = 7.0; 0.0)
+    const LET_THROUGH = [(x, v) -> sum(map(shifted, [Listed(v), Listed(v)], x)), (x, v) -> sum(Base.Fix1(shifted, Listed(v)), x)]
+    const WRITES = [(x, v) -> sum(into.(Ref(Law(v, 2.0)), Ref(x))), (x, v) -> sum(into.(Ref(Law(v, 2.0)), (x,))), (x, v) -> sum(map(into, [Law(v, 2.0)], [x])), (x, v) -> sum(Base.Fix1(into, Law(v, 2.0)), [x]),
+        (x, v) -> (d = Law(v, 2.0); sum(map((e, a) -> (x[1] = 7.0; e.mu), [d, d], x))), (x, v) -> (d = Law(v, 2.0); sum((e -> (x[1] = 7.0; e.mu)).([d, d]))), (x, v) -> sum(into(d, y) for (d, y) in zip([Law(v, 2.0)], [x])),
+        (x, v) -> (s = 0.0; for (d, y) in zip([Law(v, 2.0)], [x]); s += into(d, y); end; s), (x, v) -> sum(Base.Fix1(dot, x), [Law(v, 2.0)]), (x, v) -> sum(dot.(Ref(x), [Law(v, 2.0)])), (x, v) -> sum(map(dot, [x], [Law(v, 2.0)])), (x, v) -> sum(dot(y, d) for (y, d) in zip([x], [Law(v, 2.0)])), (x, v) -> (sum(a -> x, [1.0]; init = Law(v, 2.0)); v),
+        (x, v) -> (sum(x for k in 1:1; init = Law(v, 2.0)); v), (x, v) -> sum(nothing_of.(Runs(), x)), (x, v) -> sum(broadcast(nothing_of, Runs(), x)), (x, v) -> sum(into_kept.([1.0, 2.0]; kept = x)), (x, v) -> sum((y[1] = 7.0; 1.0) for y in (x,))]
+end))
 const NAMED_IN_A_REFUSAL = (iterate = "`sum` an array it is given beside a `Steps`", show = "`string` an array it is given beside a `Shown`",
     getindex = "`sum` an array it is given beside a `Backed`", in_one_list = "a function that is not known", taken_apart = "takes a `Steps` apart",
     by_an_address = "takes the address of an array")

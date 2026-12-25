@@ -147,6 +147,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
+    value = dotted ? nothing : worked_out(f, args)
+    value === nothing || return value
     if b.forward
         # One number: the value and the slope share an exponential.
         f === log1pexp && !dotted && is_active(b, only(args)) && return softplus_number!(b, only(args); base)
@@ -160,11 +162,12 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A step of a rule carries no gradient, so it does not answer a call that needs one.
     skipped = known !== nothing && moves && (carries(b.types[known]) || is_followed(b.types[known])) && !is_active(b, known)
     known === nothing || skipped || return known
+    Union{} in types && refuse("an operand of ", show_call(ref, dotted), " always throws")
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
     # A call that always throws has this type too.
-    T === Union{} && (dotted || !hasmethod(f, Tuple{types...}) || Union{} in types) &&
+    T === Union{} && (dotted || !hasmethod(f, Tuple{types...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
     # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
     N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing

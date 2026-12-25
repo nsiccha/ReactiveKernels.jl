@@ -111,6 +111,102 @@ all_of(y, m, s) = sum(normal(m, s).logpdf.(y))
 @kernel method_with_a_dot(q::V, X::Matrix{Float64}, y::V) = begin
     lp = all_of(y, q[1], q[2])
 end
+# One scale for all rows: its logarithm is taken once, and not at all without a row.
+logged(y, s) = y * log(s)
+@kernel log_of_one_scale(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(logged.(y, q[2])) * q[1]
+end
+scaled_log(a, b, s) = a * b * log(s)
+@kernel log_beside_a_matrix(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(scaled_log.(y, X, q[2])) * q[1]
+end
+positive_only(y, s) = s > 0 ? y * log(s) : throw(DomainError(s, "the scale must be positive"))
+@kernel scale_is_checked(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(positive_only.(y, q[2])) * q[1]
+end
+# The scale is written there, so whether it is 0 is known when the gradient is written.
+@kernel normal_of_a_line(q::V, X::Matrix{Float64}, y::V) = begin
+    x = X[:, 1]
+    @plate for i in eachindex(y)
+        cells[i] = normal(q[1] + q[2] * x[i], 0.8).logpdf(y[i])
+    end
+    lp::Float64 = sum(cells)
+end
+line_row(y, eta) = normal(eta, 0.8).logpdf(y)
+@kernel normal_of_a_line_dotted(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(line_row.(y, q[1] .+ q[2] .* X[:, 1]))
+end
+# `loggamma(n + 1)` of the fixed `n` is the same for all rows.
+@kernel binomial_of_a_line(q::V, X::Matrix{Float64}, y::Vector{Int}) = begin
+    x = X[:, 1]
+    @plate for i in eachindex(y)
+        cells[i] = binomial(; n = 7, logit = q[1] + q[2] * x[i]).logpdf(y[i])
+    end
+    lp::Float64 = sum(cells)
+end
+halved(x) = x / 2
+@kernel of_an_own_constant(q::V, y::Float64) = begin
+    lp = q[1] * halved(0.8) * y
+end
+# Functions of Julia's that hold one of the author's.
+const HALVED_SIZE = abs ∘ halved
+scaled(s, x) = s * x / 4
+const SCALED_BY_TWO = Base.Fix1(scaled, 2.0)
+is_small(x) = x < 1
+const NOT_SMALL = !is_small
+@kernel of_an_own_function_held(q::V, y::Float64) = begin
+    lp = q[1] * SCALED_BY_TWO(0.8) * y
+end
+@kernel of_an_own_question(q::V, y::Float64) = begin
+    lp = q[1] * (NOT_SMALL(0.8) ? 0.2 : 0.4) * y
+end
+# The gradient flows through this one.
+bent(x) = x^2
+@kernel of_an_own_slope(q::V, y::Float64) = begin
+    lp = bent(q[1]) * y
+end
+@kernel of_an_own_function_inside(q::V, y::Float64) = begin
+    lp = q[1] * HALVED_SIZE(0.8) * y
+end
+# Julia's own `==` and `*` ask the author's methods here.
+struct OwnNumber <: Real
+    x::Float64
+end
+Base.promote_rule(::Type{OwnNumber}, ::Type{Int}) = OwnNumber
+Base.convert(::Type{OwnNumber}, x::Int) = OwnNumber(x)
+Base.:(==)(a::OwnNumber, b::OwnNumber) = a.x == b.x
+const OWN_ZERO = OwnNumber(0.0)
+@kernel of_an_own_number(q::V, y::Float64) = begin
+    lp = q[1] * (OWN_ZERO == 0 ? 0.4 : 0.2) * y
+end
+Base.@irrational own_ratio 0.2 big(0.2)
+@kernel of_an_own_irrational(q::V, y::Float64) = begin
+    lp = q[1] * (2 * own_ratio) * y
+end
+# A rule of the author's own, with a function in it that can be defined again.
+@kernel own_rule_graph(x::Float64) = begin
+    y::Float64 = halved(x)^2
+    dy_dx::Float64 = halved(x)
+    return y, dy_dx
+end
+const own_rule = ReactiveKernels.scalar_derivative_rule(own_rule_graph; primal = :y, partials = (x = :dy_dx,), name = :own_rule)
+# Both calls throw, in an arm that is not taken for a small `q[1]`.
+@kernel throws_if_taken(q::V, y::Float64) = begin
+    lp = q[1] > 100 ? q[1] * log(-1.0) + loggamma(-0.5) : q[1] * q[2] * y
+end
+# The scale is a number of the data: all rows share the law's question whether it is 0.
+row_with_scale(y, eta, s) = normal(eta, s).logpdf(y)
+@kernel normal_with_a_known_scale(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(row_with_scale.(y, q[1] .+ q[2] .* X[:, 1], abs(sum(X)) + 0.5))
+end
+one_of_two(y, x, s) = s > 0 ? y * s : y
+@kernel reads_one_of_two(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(one_of_two.(y, X, q[2])) * q[1]
+end
+# A constant that throws: only where there is a row.
+@kernel scale_below_zero(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(logged.(y, -1.0)) * q[1]
+end
 # In a loop only the side of a law's branch that is taken runs.
 @kernel normal_in_a_loop(q::V, X::Matrix{Float64}, y::V) = begin
     mu = X * q

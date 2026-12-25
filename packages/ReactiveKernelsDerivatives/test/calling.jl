@@ -167,6 +167,12 @@ end
     end
     lp = sum(cells)
 end
+@kernel under_a_dot(q::V, k, x::V) = begin
+    lp = sum(q[k] .* x)
+end
+@kernel by_its_field(q::V, k) = begin
+    lp = q[k].re
+end
 
 # A kernel inside an expression, and in one arm of a branch.
 @kernel square_and_more(x::T, s::T) = begin
