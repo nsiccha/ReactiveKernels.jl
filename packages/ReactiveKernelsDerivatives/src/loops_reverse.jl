@@ -331,7 +331,7 @@ function hand_back!(w::Sweep, l::Loop)
             running_sums!(after, pass, x, total!(arm, x))
         elseif x === first(alike)
             parts = Any[(c = total!(arm, y); last(came_from[y]) ? negative!(arm.b, b.types[y], c) : c) for y in alike]
-            running_sums!(after, pass, origin, foldl((a, c) -> plus!(arm.b, b.types[origin], a, c), parts))
+            running_sums!(after, pass, origin, foldl((a, c) -> plus!(arm.b, b.types[origin], a, c), parts); joined = true)
         end
     end
     finish!(pass, unit ? Any[] : given)
@@ -491,9 +491,10 @@ end
 """
 The number `x` from outside gets `c` from every pass. Adds to `after` the sums of
 what differs from pass to pass, each with `x` and with the factors and signs that
-it is still to be given.
+it is still to be given. A `joined` one is small beside its two sides, so it stays one sum
+also where one side is the same in every pass.
 """
-function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[])
+function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; joined::Bool = false)
     b, T = pass.w.b, pass.w.b.types[x]
     # It is the same in every pass, up to how many there are.
     same = outside_loop!(pass, c)
@@ -503,15 +504,15 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[])
     fixed(a) = outside_loop!(pass, a)
     if s !== nothing && s.f === (*) && length(s.args) == 2
         k = findfirst(a -> fixed(a) !== nothing, s.args)
-        k === nothing || return running_sums!(after, pass, x, s.args[3-k], Any[factors; (*, fixed(s.args[k]))])
+        k === nothing || return running_sums!(after, pass, x, s.args[3-k], Any[factors; (*, fixed(s.args[k]))]; joined)
     elseif s !== nothing && s.f === (/)
-        fixed(s.args[2]) === nothing || return running_sums!(after, pass, x, s.args[1], Any[factors; (/, fixed(s.args[2]))])
+        fixed(s.args[2]) === nothing || return running_sums!(after, pass, x, s.args[1], Any[factors; (/, fixed(s.args[2]))]; joined)
     elseif s !== nothing && s.f === (-) && length(s.args) == 1
-        return running_sums!(after, pass, x, only(s.args), Any[factors; (-, nothing)])
+        return running_sums!(after, pass, x, only(s.args), Any[factors; (-, nothing)]; joined)
     elseif s !== nothing && s.f in (+, -) && length(s.args) == 2 &&
-            (any(a -> fixed(a) !== nothing, s.args) || allequal(varying_part(pass, a) for a in s.args))
-        running_sums!(after, pass, x, s.args[1], factors)
-        return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors; (-, nothing)] : factors)
+            (!joined && any(a -> fixed(a) !== nothing, s.args) || allequal(varying_part(pass, a) for a in s.args))
+        running_sums!(after, pass, x, s.args[1], factors; joined)
+        return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors; (-, nothing)] : factors; joined)
     end
     # Two values can get the same sum, up to their factors.
     for (k, a) in enumerate(pass.next)

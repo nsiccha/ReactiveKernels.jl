@@ -131,7 +131,11 @@
 - The slope of a weight `w` that is made before a loop and read in it as `w` and `1 - w`, as
   in a mixture, is one sum over the passes and no longer the difference of two. For two
   parts that are nearly alike the slope was up to 1.9e-10 off after 1,000 passes, and is now
-  as exact as with `w` made in the loop: 3.7e-12 at most in the same 42 cases.
+  as exact as with `w` made in the loop: 3.7e-12 at most in the same 42 cases. The same
+  holds where one of the two is read alone, as in `w + (1 - w) * y[t]`: that slope was `n`
+  minus the sum of `y`, which loses digits where every `y[t]` is close to 1. A multiple such
+  as `3 * w`, and `log(w)` and `log1p(-w)` made before the loop, still have a sum each, and
+  lose digits as with Enzyme.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also

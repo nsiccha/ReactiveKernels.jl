@@ -1495,6 +1495,17 @@ end
         s
     end
 end
+# One of the two slopes is the same in every pass.
+@kernel level_or_data(q::V, y::V) = begin
+    w = logistic(q[1])
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += w + (1 - w) * y[t]; end; s; end
+end
+# Both get the same slope, which has a part that is the same in every pass.
+@kernel level_twice(q::V, y::V) = begin
+    w = logistic(q[1])
+    v = 1 - w
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); z = w + y[t] - v; s += z * y[t] - z; end; s; end
+end
 # The number comes from outside both loops, and from the pass before.
 @kernel weights_in_loops(q::V, y::V) = begin
     w = logistic(q[1])
@@ -1547,6 +1558,8 @@ const LOOPS = [
     (LK.weight_before, :q, n -> ([0.3, -0.4], series(n))),
     (LK.weight_before, :y, n -> ([0.3, -0.4], series(n))),
     (LK.weights_before, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.level_or_data, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.level_twice, :q, n -> ([0.3, -0.4], series(n))),
     (LK.weights_in_loops, :q, n -> ([0.3, -0.4], series(n))),
     (LK.weights_in_loops, :y, n -> ([0.3, -0.4], series(n))),
     (LK.signs_before, :q, n -> ([0.3, -0.4], series(n))),
@@ -1891,6 +1904,12 @@ end
             one, two = exp.(-big.(y) .^ 2 ./ 2), exp.(-(big.(y) .- mean) .^ 2 ./ 2)
             @test first(last(g([x, mean], y))) ≈ w * (1 - w) * sum((one .- two) ./ (w .* one .+ (1 - w) .* two)) rtol = 1e-11
         end
+    end
+    # `n - sum(y)` would lose half of the digits.
+    y, w = 1 .+ y ./ 10_000, 1 / (1 + exp(-big(0.3)))
+    for (kernel, times) in ((LK.level_or_data, 1), (LK.level_twice, -2))
+        g = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+        @test first(last(g([0.3], y))) ≈ times * w * (1 - w) * sum(1 .- big.(y)) rtol = 1e-12
     end
 end
 
