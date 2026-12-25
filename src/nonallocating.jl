@@ -5865,6 +5865,27 @@ end
     Base.ReshapedArray(x, dims, ())
 end
 
+# The reader of the reshaped vector `name` and the call that reads the whole tree, as
+# `_nonalloc_header_call!` takes them, when statements `i + 1` to the end read the name
+# `reads` times and each of them in place. The last reader stands for the others,
+# which are checked here. `E` is the vector's element type.
+function _nonalloc_shared_reader(prog, stmts, i, name, reads, E, types, definitions, constants)
+    reader = outer = nothing
+    for st in @view stmts[i+1:end]
+        Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[2], :call) || continue
+        call = st.args[2]
+        dotted = length(call.args) == 4 && _sweep_broadcasted(call.args[4])
+        n = dotted ? _nonalloc_broadcast_reads(call.args[4], name) : count(a -> a === name, call.args)
+        n == 0 && continue
+        reader, outer = dotted ? call.args[4] : call, call
+        (dotted ? _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants) :
+            _nonalloc_product_reader(prog, name, reader, E, types, definitions, constants)) ||
+            return nothing, nothing
+        reads -= n
+    end
+    reads == 0 ? (reader, outer) : (nothing, nothing)
+end
+
 # The type of a named array: its step's buffer, or else its planned type.
 function _nonalloc_array_type(prog, name, owners, types)
     name isa Symbol || return Any
@@ -6096,6 +6117,20 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                     _any_of(a -> a === name, outer.args) && (_nonalloc_product_step(prog, outer) ||
                                            _nonalloc_concatenate_step(prog, outer)))
                 reader = outer
+            end
+        end
+        # The row or column of a vector without a slot, such as an input, has no
+        # header to keep. Several statements can still read the vector in place.
+        if header && reader === nothing && counts[name] > 2 && length(rhs.args) == 4 &&
+                _nonalloc_callee(first(rhs.args), prog.ops) === reshape
+            parent = rhs.args[2]::Symbol
+            owner = get(owners, parent, nothing)
+            A = _nonalloc_array_type(prog, parent, owners, types)
+            if !(owner !== nothing && prog.caches[owner] isa Base.RefValue) &&
+                    A isa DataType && A <: Vector{<:Base.IEEEFloat}
+                reader, shared = _nonalloc_shared_reader(prog, body.args, i, name, counts[name] - 1,
+                                                         eltype(A), types, definitions, constants)
+                reader === nothing || (outer = shared)
             end
         end
         # A single arithmetic broadcast can read the checked indices

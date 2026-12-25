@@ -200,10 +200,6 @@ mutable struct _JaxNamesPass
     # The statements that write a name by giving it to a call, with that name:
     # each such name then has its whole array as the call leaves it.
     called::Set{Tuple{Any,Symbol}}
-    # The local functions that a statement reads after an array or a number they
-    # read has changed, each with its definition: a translated function keeps
-    # what it read when it was made, and Julia's does not.
-    renewed::IdDict{Any,Dict{Symbol,Any}}
     # The local functions met so far, `f = w -> ...`: the parameters and the
     # body of each, in which a name that a scope hides has the name it has there.
     functions::Dict{Symbol,Vector{Any}}
@@ -224,10 +220,6 @@ mutable struct _JaxNamesPass
     arguments::Set{Symbol}
     # Whether the caller sees the stores of `lent`.
     lend::Bool
-    # A bare name that ends a block has no statement of its own: the expression
-    # it is in, and what is renewed there.
-    tail::Any
-    tails::IdDict{Any,Dict{Symbol,Any}}
     # The names stored through so far, and the expressions that read an argument
     # before a later one writes into it.
     stored::Vector{Symbol}
@@ -251,6 +243,12 @@ mutable struct _JaxNamesPass
     inside::Vector{Tuple{Any,Vector{Symbol}}}
     # The variables of loops over ranges that `apart` of a missed store names.
     counting::Set{Symbol}
+    # The names that the source steps one way alone, `k += 1`: a store that an earlier value
+    # placed is at another position. Each with the stores missed before it had another value.
+    stepped::Dict{Symbol,Set{Any}}
+    # The stores through a view whose index may have one position twice: the arrays that
+    # are viewed, each with the indices (`_jax_check_positions!`).
+    indexed::IdDict{Any,Vector{Tuple{Any,Vector{Any}}}}
 end
 _JaxNamesPass(callee, memo, live, names, symbols, source; added = IdDict{Any,Vector{_JaxAddedStore}}(),
               used = IdDict{Any,Bool}(), counters = IdDict{Any,Symbol}(), counted = Set{Symbol}(),
@@ -258,20 +256,21 @@ _JaxNamesPass(callee, memo, live, names, symbols, source; added = IdDict{Any,Vec
               returned = Dict{Any,Any}(),
               writers = _jax_local_writers(source, callee, memo),
               links = _JaxLink[], back = live, shared = IdDict{Any,_JaxShared}(),
-              renewed = IdDict{Any,Dict{Symbol,Any}}(),
               functions = Dict{Symbol,Vector{Any}}(),
               hidden = Set{Symbol}(), holders = Set{Symbol}(), renamed = Set{Symbol}(), lend = true,
-              tails = IdDict{Any,Dict{Symbol,Any}}(), values = Ref{Any}(nothing)) =
+              values = Ref{Any}(nothing),
+              indexed = IdDict{Any,Vector{Tuple{Any,Vector{Any}}}}()) =
     _JaxNamesPass(callee, memo, Set{Symbol}(live), Set{Symbol}(names), symbols,
                   _JaxNamesState(copy(links), Dict{Symbol,Vector{_JaxMissed}}(), Set{Symbol}()), source, false, added,
                   used, counters, counted, Set{Symbol}(), sites, Dict{Symbol,Bool}(),
                   _field(IdDict{Any,Set{Symbol}}, followed),
                   Set{Tuple{Symbol,Any}}(), returned, nothing, writers, Tuple{Symbol,_JaxMissed}[], (),
-                  IdDict{Any,Symbol}(), shared, Set{Symbol}(back), Set{Tuple{Any,Symbol}}(), renewed, functions,
+                  IdDict{Any,Symbol}(), shared, Set{Symbol}(back), Set{Tuple{Any,Symbol}}(), functions,
                   Set{Tuple{Any,Symbol}}(), hidden, holders, Dict{Tuple{Any,Symbol},Vector{_JaxUnseen}}(),
-                  Set{Tuple{Any,Symbol,Bool}}(), renamed, Set{Symbol}(names), lend, nothing, tails,
+                  Set{Tuple{Any,Symbol,Bool}}(), renamed, Set{Symbol}(names), lend,
                   Symbol[], Symbol[], nothing, Set{Any}(), Dict{Any,Vector{_JaxMissed}}(), IdDict{Any,Bool}(), IdDict{Any,Bool}(),
-                  Symbol[names...], source, values, links, Tuple{Any,Vector{Symbol}}[], Set{Symbol}())
+                  Symbol[names...], source, values, links, Tuple{Any,Vector{Symbol}}[], Set{Symbol}(),
+                  _jax_stepped_names(source), indexed)
 
 # `source` with the stores its other names of an array need. `callee` gives the
 # function a call's head names, or `nothing`; `live` are the names whose arrays
@@ -430,9 +429,9 @@ function _jax_complete_writes(source, names, callee; live = (),
     setdiff!(hidden, Symbol[n for n in hidden if !(n in replaced) && known(n) isa Function])
     callee = isempty(replaced) ? known : (head -> _symbol_in(head, replaced) ? nothing : known(head))
     writers = writers === nothing ? _jax_local_writers(source, callee, memo) : copy(writers)
-    shared, renewed, tails = IdDict{Any,_JaxShared}(), IdDict{Any,Dict{Symbol,Any}}(), IdDict{Any,Dict{Symbol,Any}}()
+    shared = IdDict{Any,_JaxShared}()
     w = _JaxNamesPass(callee, memo, live, names, symbols, source; followed, returned, writers, links, back, shared,
-                      renewed, hidden, holders, renamed, lend, tails)
+                      hidden, holders, renamed, lend)
     while true
         _jax_names_statement!(w, source, true)
         _jax_names_end!(w)
@@ -447,7 +446,7 @@ function _jax_complete_writes(source, names, callee; live = (),
         # The added stores are walked too: they may need others.
         w = _JaxNamesPass(callee, memo, live, names, symbols, source; followed, w.added, w.used, w.values,
                           w.counters, w.counted, w.sites, w.returned, w.writers, links, back, shared,
-                          renewed, hidden, holders, renamed, lend, tails)
+                          hidden, holders, renamed, lend, w.indexed)
     end
     _jax_rebinding_sites!(w)
     if !isempty(w.rebinding)
@@ -455,7 +454,7 @@ function _jax_complete_writes(source, names, callee; live = (),
         apart === source || return _jax_complete_writes(apart, names, inner; live, memo, followed,
                                                         writers = given_writers, holders, lend, returned, links, back)
     end
-    isempty(w.added) && isempty(w.counted) && isempty(shared) && isempty(renewed) && isempty(tails) && return source
+    isempty(w.added) && isempty(w.counted) && isempty(shared) && isempty(w.indexed) && return source
     # What such a function reads is not in the loop that calls it.
     closures = union!(_jax_closure_names!(Set{Symbol}(), source), hidden, holders, renamed, keys(writers))
     _jax_stores_after_loops(_jax_with_added(source, w), closures)
@@ -815,21 +814,21 @@ end
 # Statements, in the order Julia runs them. `used` says that the value of `ex`
 # is read. Both arms of a branch start alike, and a loop's body is walked until
 # another pass over it finds nothing new.
-function _jax_names_statement!(w::_JaxNamesPass, ex, used::Bool, inside = nothing)
+function _jax_names_statement!(w::_JaxNamesPass, ex, used::Bool)
     ex isa LineNumberNode && return
     head = ex isa Expr ? ex.head : :none
     if head === :block
         last = findlast(s -> !(s isa LineNumberNode), ex.args)
         for (k, s) in enumerate(ex.args)
-            _jax_names_statement!(w, s, used && k == last, ex)
+            _jax_names_statement!(w, s, used && k == last)
         end
     elseif head in (:if, :elseif, :&&, :||)
         _jax_names_statement!(w, ex.args[1], true)
         before = copy(w.state)
-        _jax_names_statement!(w, ex.args[2], used, ex)
+        _jax_names_statement!(w, ex.args[2], used)
         after = w.state
         w.state = before
-        length(ex.args) == 3 && _jax_names_statement!(w, ex.args[3], used, ex)
+        length(ex.args) == 3 && _jax_names_statement!(w, ex.args[3], used)
         w.state = _jax_names_join(after, w.state)
     elseif head === :for
         _jax_names_for!(w, ex, Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1])
@@ -854,15 +853,13 @@ function _jax_names_statement!(w::_JaxNamesPass, ex, used::Bool, inside = nothin
         _jax_names_statement!(w, ex.args[end], used)
         w.views = views
     elseif head === :return
-        _jax_names_statement!(w, ex.args[1], true, ex)
+        _jax_names_statement!(w, ex.args[1], true)
         _jax_names_end!(w)
     elseif head === :continue || head === :break
         w.left = w.left === nothing ? copy(w.state) : _jax_names_join(w.left, w.state)
     else
         if !(ex isa Expr)
-            w.tail = inside
             _jax_names_read!(w, ex)
-            w.tail = nothing
             return
         end
         site = w.site
@@ -897,14 +894,16 @@ _jax_caller_name(n) = Symbol(n, " as the caller gave it")
 function _jax_names_repeat!(body, w::_JaxNamesPass)
     while true
         before, outer = copy(w.state), w.left
+        steps = _jax_steps_known(w)
         w.left = nothing
         body()
         w.left === nothing || (w.state = _jax_names_join(w.state, w.left))
         w.left = outer
         w.state = _jax_names_join(before, w.state)
-        _jax_same_names(before, w.state) && return
+        _jax_same_names(before, w.state) && _jax_steps_known(w) == steps && return
     end
 end
+_jax_steps_known(w) = sum(length, values(w.stepped); init = 0)
 function _jax_names_for!(w, ex, iterations)
     isempty(iterations) && return _jax_names_statement!(w, ex.args[2], false)
     iteration = first(iterations)
@@ -940,6 +939,14 @@ function _jax_names_for!(w, ex, iterations)
     # The lists of which the source shows what the loop leaves at each place.
     exact = Symbol[r for (r, _) in puts if _jax_only_at(ex.args[2], r, variable) && !_jax_skips_steps(ex.args[2])]
     had = isempty(exact) ? Set{Any}() : Set{Any}(_jax_link_key(l) for l in w.state.links)
+    # `r[k] = vec(a)` puts one array at each place, too.
+    plain && _each(_jax_looped_shares(ex.args[2], variable)) do (r, value)
+        r in w.known && holds(r, value) || return
+        # A copy is another array in each pass.
+        _all_of(l -> l.kind === :rows || l.whole === _JAX_NEW_NAME, _jax_names_links(w, _JAX_NEW_NAME, value)) && return
+        a = _jax_names_part!(w, value, "each pass")
+        a === nothing || (puts = Tuple{Symbol,Symbol}[puts...; (r, a)])
+    end
     # A name that the body declares `local` is its own, as the loop's variables are.
     own = length(iterations) == 1 ? _jax_declared_locals!(copy(bound), ex.args[2]) : bound
     _jax_names_scope!(w, own, iteration) do outer
@@ -993,6 +1000,18 @@ function _jax_looped_puts(body, k)
         r, a = s.args[1].args[1], s.args[2]
         r isa Symbol && a isa Symbol && a !== k && last(_jax_puts_into!(Any[], body, r)) === s &&
             !_jax_rebinds(body, a) && !_jax_rebinds(body, r) && push!(found, (r, a))
+    end
+    found
+end
+# The same for what is no name: `(r, value)`, where `value` reads nothing that the loop gives a value.
+function _jax_looped_shares(body, k)
+    found = Tuple{Symbol,Any}[]
+    bound = push!(_jax_bound_names!(Set{Symbol}(), body), k)
+    for s in (Meta.isexpr(body, :block) ? body.args : ())
+        Meta.isexpr(s, :(=), 2) && Meta.isexpr(s.args[1], :ref, 2) && s.args[1].args[2] === k || continue
+        r, value = s.args[1].args[1], s.args[2]
+        r isa Symbol && value isa Expr && !(r in bound) && last(_jax_puts_into!(Any[], body, r)) === s &&
+            isdisjoint(_jax_all_symbols!(Set{Symbol}(), value), bound) && !_jax_reads_name(value, r) && push!(found, (r, value))
     end
     found
 end
@@ -1139,14 +1158,45 @@ function _jax_next_pass!(w, counts, before)
     end
 end
 _jax_missed_keys(w) = Set{Any}((name, _jax_missed_key(m)) for (name, list) in w.state.missed for m in list)
+# `k => 1` for `k += 1` or `k = k + 1`, and `k => -1` for `k -= 2`; `nothing` for all else.
+function _jax_step(ex)
+    ex isa Expr && length(ex.args) == 2 || return nothing
+    k, by = ex.args
+    Meta.isexpr(k, :(::), 2) && (k = k.args[1])
+    k isa Symbol || return nothing
+    head = ex.head === :(+=) ? :+ : ex.head === :(-=) ? :- : nothing
+    if ex.head === :(=) && Meta.isexpr(by, :call, 3) && by.args[1] in (:+, :-) && by.args[2] === k
+        head, by = by.args[1], by.args[3]
+    end
+    head === nothing || !(by isa Int) || by == 0 ? nothing : k => (head === :+ ? 1 : -1) * sign(by)
+end
+# The names that every step in `ex` moves one way, and that no function in it steps or sets.
+function _jax_stepped_names(ex)
+    ways, inner = Dict{Symbol,Int}(), Set{Symbol}()
+    _jax_steps!(ways, inner, ex, false)
+    Dict{Symbol,Set{Any}}(k => Set{Any}() for (k, way) in ways if way != 0 && !(k in inner))
+end
+function _jax_steps!(ways, inner, ex, within)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    step = _jax_step(ex)
+    if step !== nothing
+        k, way = step
+        ways[k] = get(ways, k, way) == way ? way : 0
+    end
+    within && (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && _jax_write_target!(inner, Set{Symbol}(), ex.args[1])
+    within |= ex.head in (:->, :function, :do, :generator) || ex.head === :(=) && Meta.isexpr(ex.args[1], :call)
+    _each(a -> _jax_steps!(ways, inner, a, within), ex.args)
+end
 # `k` is another variable, or has a value that a loop did not give it.
 function _jax_end_count!(w, k)
+    haskey(w.stepped, k) && union!(w.stepped[k], _jax_missed_keys(w))
     k in w.counting || return
     for (_, list) in w.state.missed
         map!(m -> m.apart === nothing || m.apart[1] !== k ? m :
                   _JaxMissed(m.site, m.written, m.steps, m.through, m.field, m.start), list, list)
         _unique!(_jax_missed_key, list)
     end
+    haskey(w.stepped, k) && union!(w.stepped[k], _jax_missed_keys(w))
 end
 _jax_rebinds(ex, name) = (rebound = Set{Symbol}(); _jax_write_targets!(rebound, Set{Symbol}(), ex); name in rebound)
 # The field `f` of the record `a` that a loop over `a.f` or `eachcol(a.f)` runs over.
@@ -1283,7 +1333,7 @@ function _jax_names_let!(w, ex, used)
     for b in list, a in get(w.added, b, ())
         _jax_names_added!(w, a)
     end
-    _jax_names_statement!(w, body, used, ex)
+    _jax_names_statement!(w, body, used)
     used && _jax_keep_value!(w, ex, Any[body])
     _jax_names_show!(w, outer)
 end
@@ -1353,9 +1403,9 @@ _jax_reads_name(ex, s::Symbol) = ex === s || ex isa Expr && any(a -> _jax_reads_
 # `s` takes a new value. Its old array stays among the links without a name of
 # its own, as two other names may share it, and the caller may read it later.
 # Returns what the links call it.
-function _jax_names_rebind!(w, s::Symbol)
+function _jax_names_rebind!(w, s::Symbol, stepped = false)
     push!(w.known, s)
-    _jax_end_count!(w, s)
+    stepped ? _jax_next_pass!(w, Symbol[s], w.stepped[s]) : _jax_end_count!(w, s)
     caller = s in w.live && !haskey(w.unnamed, _jax_caller_name(s))
     old = caller ? _jax_caller_name(s) : _jax_unnamed!(w, string(s, " before statement ", _jax_site_number(w)))
     caller || delete!(w.state.missed, s)
@@ -1506,9 +1556,6 @@ function _jax_for_any!(w, s, m)
 end
 function _jax_give_stores!(w, s, missed)
     s in w.live && !haskey(w.unnamed, _jax_caller_name(s)) && append!(w.handed, [(s, m) for m in missed])
-    captured = filter(m -> !isempty(m.steps) && last(m.steps)[1].kind === :captured, missed)
-    # It stays without them: every later read of it is renewed.
-    isempty(captured) || _jax_renew!(w, s) && (missed = filter(m -> !(m in captured), missed))
     adding = w.adding
     for m in _unique!(_jax_missed_key, map(_jax_given_missed, missed))
         # What is only for entries that may be arrays is part of what is for any.
@@ -1531,30 +1578,6 @@ function _jax_give_stores!(w, s, missed)
     nothing
 end
 
-# The statement in hand takes the definition of the local function `s` in place of
-# its name, with what the function reads as it is now; `false` where the names it
-# reads mean something else here.
-function _jax_renew!(w, s)
-    definition = _jax_definition_now(w, s)
-    definition === nothing && return false
-    get!(() -> Dict{Symbol,Any}(), w.tail === nothing ? w.renewed : w.tails, something(w.tail, w.site))[s] = definition
-    true
-end
-function _jax_definition_now(w, s)
-    links = filter(l -> l.whole === s && l.kind === :captured, w.state.links)
-    !isempty(links) && all(l -> l.sure && l.read == first(links).read && !haskey(w.unnamed, l.part), links) || return nothing
-    definition = first(links).read
-    for l in links
-        if any(m -> !isempty(m.steps) && last(m.steps)[1].kind === :captured, get(w.state.missed, l.part, ()))
-            inner = _jax_definition_now(w, l.part)
-            inner === nothing && return nothing
-            definition = _jax_respelled(definition, inner, l.part)
-        else
-            _jax_names_value!(w, l.part)
-        end
-    end
-    definition
-end
 _jax_missed_by_call(m::_JaxMissed) = _any_of(((l, _),) -> l.given, m.steps)
 
 # Julia gives a function the array that `a` names, and a later argument may write
@@ -2835,8 +2858,9 @@ function _jax_same_places(s, ex, depth = 0)
     named(a) = _jax_one_spelling(s, a) !== nothing
     if ex isa Symbol
         values = get(s.values, ex, Any[])
-        own = ex in s.parameters || ex in s.bound || haskey(s.stored, ex) || haskey(s.inner, ex)
-        return own || length(values) != 1 ? none : again(only(values))
+        own = ex in s.parameters || ex in s.bound || haskey(s.inner, ex)
+        own || length(values) != 1 || return haskey(s.stored, ex) ? _jax_places_after_puts(s, ex, only(values)) : again(only(values))
+        return none
     elseif ex.head === :block
         k = findlast(a -> !(a isa LineNumberNode), ex.args)
         return k === nothing ? none : again(ex.args[k])
@@ -2880,6 +2904,36 @@ function _jax_same_places(s, ex, depth = 0)
     for a in returned
         k = findfirst(==(a), names)
         union!(found, k !== nothing && k <= length(given) ? again(given[k]) : _jax_same_places(inside, a, depth + 1))
+    end
+    found
+end
+# The same of the list `r`, which was `made` and into which stores put arrays.
+function _jax_places_after_puts(s, r, made)
+    Meta.isexpr(made, :vect) && !_any_of(a -> Meta.isexpr(a, :...), made.args) && Meta.isexpr(s.source, :block) || return Tuple{Int,Int}[]
+    entries = Any[_jax_one_spelling(s, a) for a in made.args]
+    # What a loop or a branch puts there, each with its place, 0 where that is not written.
+    perhaps = Tuple{Any,Int}[]
+    for statement in s.source.args
+        looped = _any_of(h -> _jax_mentions_head(statement, h), (:for, :while))
+        for put in _jax_puts_into!(Any[], statement, r)
+            v = _jax_one_spelling(s, put.args[2])
+            i = Meta.isexpr(put.args[1], :ref, 2) && put.args[1].args[2] isa Int ? put.args[1].args[2] : 0
+            if put === statement && i in eachindex(entries)
+                entries[i] = v
+                filter!(((_, j),) -> j != i, perhaps)
+            elseif v !== nothing
+                push!(perhaps, (v, i))
+                # A loop puts it at several places, unless each pass has one of its own.
+                looped && i == 0 && isdisjoint(_jax_all_symbols!(Set{Symbol}(), Expr(:tuple, v)), _jax_bound_names!(Set{Symbol}(), statement)) &&
+                    push!(perhaps, (v, i))
+            end
+        end
+    end
+    found = Tuple{Int,Int}[(i, j) for (i, a) in enumerate(entries) for (j, b) in enumerate(entries) if i != j && a !== nothing && a == b]
+    apart(i, j) = i == 0 || j == 0 || i != j
+    for (k, (v, i)) in enumerate(perhaps)
+        (_any_of(((j, a),) -> a == v && apart(i, j), collect(enumerate(entries))) ||
+         _any_of(((u, j),) -> u == v && apart(i, j), perhaps[1:k-1])) && return push!(found, (0, 0))
     end
     found
 end
@@ -3841,7 +3895,7 @@ function _jax_names_assignment!(w, ex)
             k === nothing ? _jax_give_stores!(w, r, list) :
                 append!(taken, filter(m -> !((m.field isa Int ? m.field : QuoteNode(m.field)) in links[k].args), list))
         end
-        _jax_names_bind!(w, [lhs], [links])
+        _jax_names_bind!(w, [lhs], [links]; stepped = haskey(w.stepped, lhs) && _jax_step(ex) !== nothing)
         ex.head === :(=) && _jax_names_twice!(w, lhs, rhs)
         isempty(taken) || _each(m -> _jax_miss!(get!(() -> _JaxMissed[], w.state.missed, lhs), m), taken)
         view && push!(w.state.views, lhs)
@@ -3874,6 +3928,9 @@ function _jax_names_assignment!(w, ex)
     # copied: the entries of `rows` are arrays, unless they are views themselves.
     views = any(l -> l.whole === root && l.kind === :entry && l.part in w.state.views, w.state.links)
     _jax_names_store!(w, root, path, dotted)
+    # `@views a[ix] .+= 1` reads the view that it writes, entry by entry; `a[ix] .+= 1` reads a copy.
+    dotted && w.views && Meta.isexpr(lhs, :ref) && length(path) == 1 && (ex.head !== Symbol(".=") || _jax_contains(rhs, lhs)) &&
+        _jax_check_positions!(w, root, Any[lhs.args[2:end]...])
     if ex.head === :(=) && length(path) == 1 && only(path) isa Vector && (views || !_jax_names_view(w, rhs))
         perhaps = views || _jax_perhaps_view(w, rhs isa Symbol ? filter(l -> l.part === rhs, w.state.links) :
                                                     _jax_names_links(w, _JAX_NEW_NAME, rhs))
@@ -4118,13 +4175,13 @@ function _jax_names_targets!(targets, links, w, target, value)
 end
 # Binds `targets` together: a link to a name that is bound here means the array
 # this name had before (`a, b = b, a`). `outer` gives the names a scope hides.
-function _jax_names_bind!(w, targets, links, outer = nothing)
+function _jax_names_bind!(w, targets, links, outer = nothing; stepped = false)
     before = Dict{Symbol,Symbol}(outer === nothing ? [] : outer)
     # `k = 2` after `f = i -> a[i + k]`: `f` reads the new `k`.
     held = outer === nothing ? filter(l -> l.kind === :captured && !(l.whole in targets) &&
                                            any(in(targets), l.args), w.state.links) : _JaxLink[]
     for t in targets
-        old = _jax_names_rebind!(w, t)
+        old = _jax_names_rebind!(w, t, stepped)
         outer === nothing && (before[t] = old)
     end
     for (t, list) in _zip(targets, links), l in list
@@ -4180,6 +4237,25 @@ function _jax_repeating(s::_JaxSourceValues, ex, depth = 0)
     items = Meta.isexpr(ex, (:vect, :vcat)) ? ex.args : Meta.isexpr(ex, :call) && _jax_known_head(s, ex.args[1]) === vcat ? ex.args[2:end] : Any[]
     _any_of(again, items) || !allunique(filter(!isnothing, Any[_jax_fixed_number(s, i) for i in items])) ||
         !allunique(filter(i -> i isa Symbol, items))
+end
+# A store through `view(a, ix)` is right only where `ix` has no position twice, and the
+# source of an index that a kernel is given or computes does not show that. The statement
+# in hand then checks it when it runs (`_jax_positions_apart`).
+function _jax_check_positions!(w, whole, args)
+    s = _jax_values(w)
+    apart(i) = i in w.positions || _jax_plain_index(s, i) || _jax_known_apart(s, i)
+    (_all_of(apart, args) || _jax_repeats(w, args)) && return nothing
+    list = get!(() -> Tuple{Any,Vector{Any}}[], w.indexed, w.site)
+    _any_of(((a, given),) -> a == whole && given == args, list) || push!(list, (whole, args))
+    nothing
+end
+_jax_contains(ex, part) = ex == part || ex isa Expr && _any_of(a -> _jax_contains(a, part), ex.args)
+# An index that a function makes which gives no position twice.
+function _jax_known_apart(s, i, depth = 0)
+    depth > 4 && return false
+    i isa Symbol && return !(i in s.parameters) && !(i in s.bound) && !haskey(s.stored, i) && !haskey(s.inner, i) &&
+        haskey(s.values, i) && _all_of(v -> _jax_known_apart(s, v, depth + 1), s.values[i])
+    Meta.isexpr(i, :call) && _any_of(f -> f === _jax_known_head(s, i.args[1]), (sortperm, findall, unique, eachindex, axes))
 end
 # The number that `i` is, `nothing` where the source has none.
 function _jax_fixed_number(s, i, depth = 0)
@@ -4320,6 +4396,12 @@ function _jax_names_links(w, name::Symbol, ex)
             names = [Symbol("element ", k) for k in eachindex(rest)]
             return _jax_names_links(w, name, Expr(:comprehension, Expr(:generator, Expr(:call, a, names...),
                 [Expr(:(=), n, over) for (n, over) in _zip(names, rest)]...)))
+        elseif f === ntuple && length(rest) == 1
+            # `ntuple(k -> a, Val(2))` is `(a, a)`.
+            n = only(rest)
+            Meta.isexpr(n, :call, 2) && n.args[1] in (:Val, QuoteNode(Val)) && (n = n.args[2])
+            return _jax_names_links(w, name, n isa Int && 0 <= n <= 16 ? Expr(:tuple, (Expr(:call, a, k) for k in 1:n)...) :
+                Expr(:comprehension, Expr(:generator, Expr(:call, a, Symbol("element 1")), Expr(:(=), Symbol("element 1"), Expr(:call, :(:), 1, n)))))
         elseif f === fill || f === filter || f === reverse || f === repeat
             return f === fill || f === repeat ? _jax_vector_links(w, name, Any[f === fill || !Meta.isexpr(a, :vect) ? Expr(:vect, a) : a], true, true) :
                 _jax_vector_links(w, name, Any[last(ex.args)])
@@ -4341,9 +4423,21 @@ function _jax_names_links(w, name::Symbol, ex)
             f === tuple ? (return _jax_names_links(w, name, Expr(:tuple, a, rest...))) :
             (f === getfield || f === getproperty) && length(rest) == 1 && (only(rest) isa Union{QuoteNode,Int}) ?
                 (return _jax_names_links(w, name, Expr(:., a, only(rest) isa Int ? QuoteNode(only(rest)) : only(rest)))) : nothing
-        if f === get && length(rest) == 2 && first(rest) isa QuoteNode
-            # The field of a record, or what stands in for it.
-            return map(_jax_unsure, _JaxLink[_jax_names_links(w, name, Expr(:., a, first(rest))); _jax_names_links(w, name, last(rest))])
+        if f === get && length(rest) == 2
+            # An entry of a list or a field of a record, or what stands in for it: `get(list, i, b)`
+            # or `get(() -> b, list, i)`.
+            called = Meta.isexpr(a, (:->, :function), 2) ||
+                a isa Symbol && (haskey(w.functions, a) || !(a in w.known) && w.callee(a) isa Function)
+            list, i = called ? rest : (a, first(rest))
+            instead = called ? Expr(:call, a) : last(rest)
+            if Meta.isexpr(list, :vect) && !_any_of(b -> Meta.isexpr(b, :...), list.args)
+                i isa Int && return _jax_names_links(w, name, i in eachindex(list.args) ? list.args[i] : instead)
+                return map(_jax_unsure, _JaxLink[l for b in Any[list.args; Any[instead]] for l in _jax_names_links(w, name, b)])
+            end
+            entry = i isa QuoteNode ? Expr(:., list, i) : Expr(:ref, list, (Meta.isexpr(i, :tuple) ? i.args : Any[i])...)
+            return map(_jax_unsure, _JaxLink[_jax_names_links(w, name, entry); _jax_names_links(w, name, instead)])
+        elseif _any_of(g -> g === f, _JAX_WRAPPERS)
+            return link(:other, a, Any[], nothing; sure = false)
         elseif f === something || f === coalesce
             # The first that is there.
             there = filter(b -> b !== :nothing && b !== nothing && b !== :missing, Any[a; rest])
@@ -4366,6 +4460,9 @@ function _jax_names_links(w, name::Symbol, ex)
     end
     _JaxLink[]
 end
+# What wraps an array and reads its memory. No statement hands a store on to one.
+const _JAX_WRAPPERS = (Diagonal, Symmetric, Hermitian, UpperTriangular, LowerTriangular, UnitUpperTriangular,
+                       UnitLowerTriangular, PermutedDimsArray)
 # Whether each step of a comprehension, whose variable is `_JAX_SOME_ENTRY`, has
 # an array of its own: `view(a, :, k)`, `rows[k + 1]` or `vec(rows[k])`.
 function _jax_own_entry(w, ex)
@@ -4419,7 +4516,24 @@ end
 function _jax_returned_links(w, name, f, ex, field = nothing)
     positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
     any(a -> Meta.isexpr(a, :...), positional) && return _JaxLink[]
+    # `same(a)` of `same(u) = u` is `a`.
+    k = field === nothing ? _jax_gives_back(w.returned, f, w.memo, length(positional)) : 0
+    k == 0 || return _jax_names_links(w, name, positional[k])
     _jax_result_links(w, name, _jax_returned_arguments!(w.returned, f, w.memo), positional, field, _jax_given_keywords(ex.args[2:end]))
+end
+# The position of the argument, of `count`, that `f` does nothing with but return it; 0 for none.
+_jax_gives_back(returned, f, memo, count) = get!(returned, (f, :gives_back, count)) do
+    sources = _jax_has_source(returned, f) ? _jax_sources_of(returned, f, memo) : ()
+    length(sources) == 1 && last(only(sources)) !== nothing && length(first(only(sources))) == count || return 0
+    names, s = only(sources)
+    value = s.source
+    while Meta.isexpr(value, :block)
+        items = filter(a -> !(a isa LineNumberNode), value.args)
+        length(items) == 1 || return 0
+        value = only(items)
+    end
+    Meta.isexpr(value, :return, 1) && (value = value.args[1])
+    something(findfirst(n -> n === value, names), 0)
 end
 # `found` are the arguments a result may share, as `_jax_returned_arguments!` has them: the
 # position of each, or the name of a keyword.
@@ -4439,7 +4553,7 @@ function _jax_result_links(w, name, found, positional, field = nothing, keywords
         end
         push!(links, key === nothing || field !== nothing ?
             _JaxLink(name, part, sliced ? :entry : :other, sliced ? Any[:(:)] : Any[], nothing, part, false) :
-            _JaxLink(part, name, :field, Any[key], key isa Int ? Expr(:ref, name, key) : Expr(:., name, key), name, false))
+            _JaxLink(part, name, :field, Any[key], key isa Int ? Expr(:ref, name, key) : Expr(:., name, key), name, false, true))
     end
     links
 end
@@ -4794,8 +4908,11 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
                 passed = other === s || any(((o, u),) -> (u ? o.whole : o.part) === other, steps)
                 # `r = (; p = a, q = a); b = r.p`: from `b` through `r` to `a`, and
                 # back to `r` at its other field. So for `v = [a, a]; r = v` and `r[1]`.
+                # After `r[k] = r[k-1]` the array read at `k - 1` is at `k` too.
+                moved_on = !isempty(steps) && !last(last(steps)) && first(last(steps)).kind === :entry &&
+                    first(last(steps)).whole === other && first(last(steps)).args != l.args
                 back = again || up && (_jax_one_field(l) || l.args == Any[_JAX_ANOTHER_ENTRY] ||
-                                       l.kind === :entry && l.put && _all_of(i -> i isa Int, l.args))
+                                       l.kind === :entry && l.put && (moved_on || _all_of(i -> i isa Int, l.args)))
                 passed && other !== s && !back && continue
                 _jax_store_reaches(l, at, through, up) && get(visits, other, 0) < 3 || continue
                 visits[other] = get(visits, other, 0) + 1
@@ -4818,6 +4935,7 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
             # `u` and `v` of `q = [w, w]; u = q[1]; v = q[2]` are one array.
             twin = !up && through && l.kind === :entry && !l.put && at !== nothing && !isempty(at) && !_jax_store_reaches(l, at, through, up) &&
                 _any_of(((i, j),) -> i == 0 || first(at) == Any[i] && l.args == Any[j], _jax_same_places_here(w, l.container))
+            up && l.kind === :view && l.sure && _all_of(((o, u),) -> u && o.sure, steps) && _jax_check_positions!(w, l.container, l.args)
             if !twin && !_jax_store_reaches(l, at, through, up)
                 # `rows[1] = x` puts another array there: a name of the old one is
                 # on its own. `rows[k] = x` may.
@@ -5065,67 +5183,25 @@ function _jax_with_added(ex, w::_JaxNamesPass)
         isempty(elements) || (args = Any[length(steps) == 1 ? only(steps) : Expr(:block, steps...),
             Expr(:let, length(elements) == 1 ? only(elements) : Expr(:block, elements...), args[2])])
     end
-    if haskey(w.tails, ex)
-        first_value = ex.head in (:let, :if, :elseif) ? 2 : 1
-        args = Any[k >= first_value && a isa Symbol ? get(w.tails[ex], a, a) : a for (k, a) in enumerate(args)]
-    end
     result = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
-    if haskey(w.renewed, ex)
-        for (n, definition) in sort!(collect(w.renewed[ex]); by = first)
-            result = _jax_with_definition(result, n, definition)
-        end
-    end
     haskey(w.shared, ex) && (result = Expr(:macrocall, _JAX_SHARED_CALL, QuoteNode(w.shared[ex]),
                                            Expr(:tuple, w.shared[ex].hidden...), result))
-    haskey(added, ex) && !_jax_let_binding(ex, used) || return result
-    stores = Any[_jax_added_statement(w, a) for a in added[ex]]
+    checks = Any[_jax_positions_statement(whole, given) for (whole, given) in get(w.indexed, ex, ())]
+    if _jax_let_binding(ex, used)
+        # The binding stays one: its value comes after the check.
+        return isempty(checks) || !Meta.isexpr(result, :(=), 2) ? result :
+            Expr(:(=), result.args[1], Expr(:block, checks..., result.args[2]))
+    end
+    haskey(added, ex) && (result = _jax_with_stores(ex, result, Any[_jax_added_statement(w, a) for a in added[ex]], used, symbols))
+    isempty(checks) ? result : Expr(:block, checks..., result)
+end
+# The statement `ex`, translated as `result`, with the stores that come after it.
+function _jax_with_stores(ex, result, stores, used, symbols)
     get(used, ex, false) || return Expr(:block, result, stores...)
     (ex.head === :(=) || _jax_dotted_store(ex)) && ex.args[1] isa Symbol &&
         return Expr(:block, result, stores..., ex.args[1])
     value = _jax_unused_name(symbols, "written_value")
     Expr(:block, Expr(:(=), value, result), stores..., value)
-end
-# `ex` with `definition` where it reads the local function `n`. A place that
-# names another `n` keeps it: a target, a parameter, the key of a record.
-function _jax_with_definition(ex, n, definition)
-    with(a) = _jax_with_definition(a, n, definition)
-    ex === n && return definition
-    ex isa Expr && !(ex.head in (:quote, :inert, :local, :global)) || return ex
-    binds(target) = n in _jax_binder_names!(Set{Symbol}(), target)
-    declares(body) = n in _jax_declared_locals!(Set{Symbol}(), body)
-    if ex.head in (:->, :function)
-        return binds(ex.args[1]) || declares(ex.args[2]) ? ex : Expr(ex.head, ex.args[1], with(ex.args[2]))
-    elseif ex.head in (:(=), :kw) && length(ex.args) == 2
-        target = ex.args[1]
-        return Expr(ex.head, Meta.isexpr(target, (:ref, :.)) ? with(target) : target, with(ex.args[2]))
-    elseif ex.head === :parameters
-        return Expr(ex.head, Any[a === n ? Expr(:kw, n, definition) : with(a) for a in ex.args]...)
-    elseif ex.head === :let
-        list, bound = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]], false
-        bindings = map(list) do b
-            b = bound || !Meta.isexpr(b, :(=), 2) ? b : with(b)
-            bound |= binds(Meta.isexpr(b, :(=), 2) ? b.args[1] : b)
-            b
-        end
-        bound |= declares(ex.args[2])
-        head = Meta.isexpr(ex.args[1], :block) ? Expr(:block, bindings...) : only(bindings)
-        return Expr(:let, head, bound ? ex.args[2] : with(ex.args[2]))
-    elseif ex.head in (:for, :generator)
-        at = ex.head === :for ? 2 : 1
-        iterations = ex.head === :for ? (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1]) : ex.args[2:end]
-        bound = _any_of(i -> Meta.isexpr(i, :(=), 2) && binds(i.args[1]), iterations) || declares(ex.args[at])
-        return Expr(ex.head, Any[k == at && bound ? a : with(a) for (k, a) in enumerate(ex.args)]...)
-    elseif ex.head === :while
-        return Expr(:while, with(ex.args[1]), declares(ex.args[2]) ? ex.args[2] : with(ex.args[2]))
-    elseif ex.head === :block
-        bound = false
-        return Expr(:block, map(ex.args) do a
-            a = bound ? a : with(a)
-            bound |= Meta.isexpr(a, :(=), 2) && binds(a.args[1])
-            a
-        end...)
-    end
-    Expr(ex.head, map(with, ex.args)...)
 end
 # A `let` binding is no statement of its own.
 _jax_let_binding(ex, used) = !haskey(used, ex)
@@ -5147,6 +5223,11 @@ function _jax_stores_after_loops(ex, closures)
     args = Any[_jax_stores_after_loops(a, closures) for a in ex.args]
     ex = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
     ex.head === :for || return ex
+    checked = _jax_checks_before_loop(ex)
+    checked === ex || return Expr(:block, checked.args[1:end-1]..., _jax_stores_after_loop(checked.args[end], closures))
+    _jax_stores_after_loop(ex, closures)
+end
+function _jax_stores_after_loop(ex, closures)
     added = _JaxAddedStore[]
     _jax_each_added(a -> push!(added, a), ex)
     moved = Dict{Any,Any}()
@@ -5205,6 +5286,62 @@ end
 
 const _JAX_ADDED_STORE = Symbol("@second_name")
 const _JAX_SHARED_CALL = Symbol("@shared_arguments")
+const _JAX_POSITIONS_APART = Symbol("@positions_apart")
+_jax_positions_statement(whole, indices) = Expr(:macrocall, _JAX_POSITIONS_APART, nothing, whole, indices...)
+_jax_is_positions_check(ex) = Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_POSITIONS_APART
+# Each position is marked with its place in the index: one that comes twice keeps one mark.
+const _JAX_POSITIONS_APART_HELPER = """
+def _rk_positions_apart(at: ArrayLike, n: int) -> jax.Array:
+    # Whether the index `at` (from 0) names none of `n` positions twice.
+    place = jnp.arange(at.shape[0])
+    return jnp.all(jnp.zeros(n, place.dtype).at[at].set(place)[at] == place)
+"""
+# The check that a store through `view(a, ix)` needs. In Julia the two places of a position
+# that `ix` names twice are one entry, and the translated view has two.
+function _jax_positions_apart(ctx::_JaxContext, ex)
+    whole, indices = ex.args[3], ex.args[4:end]
+    for (k, i) in enumerate(indices)
+        (i isa Symbol || i isa Expr) && !(i in (:(:), :end, :begin)) && !_jax_written_slice(i) || continue
+        extent = length(indices) == 1 ? Expr(:call, QuoteNode(length), whole) : Expr(:call, QuoteNode(size), whole, k)
+        at = _jax_expr(ctx, _jax_respelled(i, extent, :end))
+        T = at.T
+        T isa Type && T <: AbstractVector && !(T <: AbstractRange) && eltype(T) <: Integer && eltype(T) !== Bool || continue
+        valid = _jax_helper!(ctx, "_rk_positions_apart", _JAX_POSITIONS_APART_HELPER) * "(" *
+            join((_jax_minus_one(at), _jax_expr(ctx, extent).code), ", ") * ")"
+        message = string("the index `", _jax_as_written(i), "` has a position twice, and the kernel writes through a view of `",
+                         whole, "` at that index. The translation would lose a store: use an index without repeats, or write into `",
+                         whole, "` itself")
+        _jax_check_once!(ctx, valid, message) do
+            _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool), _PyVal(repr(message), ArgumentError)])
+        end
+    end
+    _PyVal("None", Nothing)
+end
+# A check in a loop that changes neither the index nor the array is made once, before it.
+function _jax_checks_before_loop(ex)
+    checks = Any[]
+    bound = _jax_bound_names!(_jax_loop_names(ex), ex.args[2])
+    function without(a)
+        a isa Expr && !(a.head in (:quote, :inert, :->, :function)) || return a
+        kept = Any[]
+        for x in a.args
+            if _jax_is_positions_check(x) && isdisjoint(_jax_all_symbols!(Set{Symbol}(), Expr(:tuple, x.args[4:end]...)), bound) &&
+                    !_symbol_in(_jax_path_root(x.args[3]), bound)
+                _any_of(==(x), checks) || push!(checks, x)
+            else
+                push!(kept, without(x))
+            end
+        end
+        length(kept) == length(a.args) && all(kept .=== a.args) ? a : Expr(a.head, kept...)
+    end
+    body = without(ex.args[2])
+    isempty(checks) ? ex : Expr(:block, checks..., Expr(:for, ex.args[1], body))
+end
+function _jax_loop_names(ex)
+    names = Set{Symbol}()
+    _each(i -> Meta.isexpr(i, :(=), 2) && _jax_binder_names!(names, i.args[1]), Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1])
+    names
+end
 _jax_added_statement(a::_JaxAddedStore) =
     Expr(:macrocall, _JAX_ADDED_STORE, QuoteNode(a), a.statement)
 function _jax_added_statement(w, a::_JaxAddedStore)
@@ -5289,7 +5426,9 @@ function _jax_added_store(ctx::_JaxContext, ex)
         "of a view was read. JAX emission cannot follow the view afterwards: give the index a name first, as in `i = ",
         a.name, "[1]`", _jax_where(ctx)) : return _PyVal("None", Nothing))
     # "`(a, b)` of statement 3" and "a before statement 2" are names of the pass.
-    name = String(a.name)
+    # A local function that reads the array is no name to write into.
+    captured = !isempty(a.missed.steps) && first(last(a.missed.steps)).kind === :captured
+    name = String(captured ? first(last(a.missed.steps)).part : a.name)
     name = startswith(name, '`') ? String(split(name, '`')[2]) : String(first(split(name, ' ')))
     if isempty(a.missed.steps)
         T = _jax_source_type(ctx, a.name)
@@ -5361,7 +5500,7 @@ _jax_as_written(ex) = !(ex isa Expr) ? ex :
     Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_SHARED_CALL ? _jax_as_written(ex.args[end]) :
     begin
         args = Any[_jax_as_written(a) for a in ex.args
-                   if !(Meta.isexpr(a, :macrocall) && a.args[1] === _JAX_ADDED_STORE)]
+                   if !(Meta.isexpr(a, :macrocall) && a.args[1] === _JAX_ADDED_STORE || _jax_is_positions_check(a))]
         # The block that an added store came with is no part of it.
         ex.head === :block && length(args) == 1 && length(ex.args) > 1 ? only(args) : Expr(ex.head, args...)
     end
