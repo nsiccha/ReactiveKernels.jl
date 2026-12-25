@@ -55,6 +55,19 @@ end
     @test_throws ArgumentError prepare(gradient_kernel(In64.throws_in_an_arm; active = :q))([0.5, 1.0], -1)
 end
 
+@testset "branches: an entry that only the other arm reads, $(M.T)" for M in (In64, In32)
+    T = M.T
+    lazy, empty = (prepare(gradient_kernel(k; active = :q)) for k in (M.third_or_first, M.first_or_none))
+    @test lazy(T[1, 2], 0) == (2, T[4, 1])
+    @test lazy(T[1, 2, 3], 1) == (12, T[0, 6, 4])
+    @test_throws BoundsError lazy(T[1, 2], 1)
+    @test empty(T[], -2) == (-2, T[])
+    @test empty(T[3, 5], 1) == (6, T[2, 0])
+    failing = prepare(gradient_kernel(M.first_or_failure; active = :q))
+    @test failing(T[3, 5], 1) == (15, T[5, 3])
+    @test_throws DomainError failing(T[], 0)
+end
+
 @testset "branches: checks in front of a function, whole numbers, small arrays" begin
     checked = gradient_kernel(In64.after_a_check; active = :q)
     for want in ((:lp, :q_bar), :q_bar)
@@ -92,7 +105,8 @@ function on_device(g, q::V, k::Int) where {T,V<:Vector{T}}
     @test bytes(m, numbers, results, inputs) == 0
     results[1][1], results[2][:, 1]
 end
-@testset "branches: other targets, $name" for name in (:two_names, :only_when, :arrays_in_arms, :log_or_zero, :entry_at_an_index)
+@testset "branches: other targets, $name" for name in (:two_names, :only_when, :arrays_in_arms, :log_or_zero, :entry_at_an_index,
+        :first_or_none)
     for M in (In64, In32), k in (0, 1)
         g, q = gradient_kernel(getglobal(M, name); active = :q), M.T[0.5, 1.25]
         value, slope = prepare(g)(q, k)
