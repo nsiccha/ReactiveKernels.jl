@@ -399,6 +399,7 @@ hands_on(x, q, v) = put(x, q, v) + zero(v)
 plain_put(x, v) = (x[1] = v; zero(v))
 fills_it(x, v) = (fill!(x, v); zero(v))
 copies_into(x, q) = (copyto!(x, q); q[1])
+sums_into(x, v) = (sum!(abs, x, [v v; v v]); zero(v))
 with_a_dot(x, q, v) = (x .= q .* v; zero(v))
 counts_and_puts(x, v) = (x[1] = v; length(x))
 puts_by_map(x, v) = (map(k -> (x[k] = v), 1:1); zero(v))
@@ -407,7 +408,7 @@ const WRITING_CALLS = (writes_in_a_loop = :(put(x, q, y[1])), writes_data = :(pu
     writes_and_sums = :(put_and_sum(x, q, y[1])), writes_a_second_name = :(under_another_name(x, q[2])), adds_to_it = :(adds_to(x, q[2])),
     hands_it_back = :(sum(written_and_back(x, q[2]))), writes_in_a_tuple = :(in_a_tuple((x, 1), q[2])), writes_a_keyword = :(by_a_keyword(q[2]; into = x)),
     writes_by_another = :(hands_on(x, q, y[1])), writes_plainly = :(plain_put(x, q[2])), writes_by_fill = :(fills_it(x, q[2])),
-    writes_by_copy = :(copies_into(x, q)), writes_by_a_dot = :(with_a_dot(x, q, y[1])), writes_and_counts = :(counts_and_puts(x, q[2])),
+    writes_by_copy = :(copies_into(x, q)), writes_behind_a_function = :(sums_into(x, q[2])), writes_by_a_dot = :(with_a_dot(x, q, y[1])), writes_and_counts = :(counts_and_puts(x, q[2])),
     writes_by_map = :(puts_by_map(x, q[2])))
 # Julia's own functions, which are handed one that writes. And a dot over a tuple, which
 # hands on the array in it: the method for a tuple writes nothing.

@@ -323,7 +323,7 @@ end
         @test !writes(f, Writing.Numbers, Float64)
     end
     # Known ways to a wrong gradient: these write, and the answer today is that they do not.
-    for f in Writing.BY_OWN_METHODS
+    for f in Writing.LET_THROUGH
         x = [0.5, 0.25]
         f(x, 1.0)
         @test x != [0.5, 0.25]

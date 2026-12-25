@@ -176,6 +176,13 @@ const WRITES = [
     (x, v) -> (foldl(|>, OPEN[].vector; init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].tuple; init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].list; init = x); 0.0),
     (x, v) -> (foldl(|>, values(OPEN[].dict); init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].functions; init = x); 0.0),
     (x, v) -> (foldl(|>, OPEN[].several; init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].typed; init = x); 0.0), (x, v) -> (map(|>, (x,), OPEN[].vector); 0.0),
+    (x, v) -> (z = permutedims(x); z[1] = v; 0.0), (x, v) -> (permutedims(x) .= v; 0.0),
+    # A function stands before the array that is written into.
+    (x, v) -> (sum!(abs, x, [v v; v v]); 0.0), (x, v) -> (prod!(abs, x, [v v; v v]); 0.0), (x, v) -> (sum!(a -> a * v, x, [v v; v v]); 0.0),
+    (x, v) -> (sum!(abs, x, [v v; v v]; init = true); 0.0), (x, v) -> (sum!(abs, view(x, 1:2), [v v; v v]); 0.0),
+    (x, v) -> (sum!(FACTORS[].functions[1], x, [v v; v v]); 0.0),
+    (x, v) -> (d = Dict{Int,Vector{Float64}}(); get!(() -> x, d, 2); d[2][1] = v; 0.0),
+    (x, v) -> (d = Dict(1 => x); merge!((a, b) -> (a[1] = v; a), d, Dict(1 => [v])); 0.0),
     (x, v) -> (map(|>, (x,), MINE); 0.0), (x, v) -> (foldl(|>, MINE; init = x); 0.0),
     (x, v) -> (NAMED[:a](x, v); 0.0), (x, v) -> Called(put_one)(x, v), (x, v) -> (Base.invokelatest(NAMED[:a], x, v); 0.0),
     (x, v) -> (z = reinterpret(Float64, x); z[1] = v; 0.0), (x, v) -> (GC.@preserve x (z = unsafe_wrap(Array, pointer(x), 2); z[1] = v); 0.0),
@@ -198,6 +205,9 @@ const LEAVES = [
     (x, v) -> (z = zeros(2); reads_second(v, x) + sum(z)), (x, v) -> (z = copy(x); sort!(z; rev = true); z[1]), (x, v) -> sum(view(x, 1:1)) * v,
     (x, v) -> sum([a * v for a in x]), (x, v) -> (s = 0.0; for a in x; s += a * v; end; s), (x, v) -> sum(+x) * v,
     (x, v) -> (A = [x[1] x[2]; 0.0 v]; lu!(A); A[1, 1]), (x, v) -> named_sum(Val((:a, :b)), x, x) * v, (x, v) -> own_of_type(x), (x, v) -> (z = identity.(x); z[1] = v; 0.0),
+    (x, v) -> (z = permutedims(reshape(x, 1, :)); z[1] = v; sum(z)), (x, v) -> (z = permutedims(x, (1,)); z[1] = v; sum(z)),
+    (x, v) -> (r = zeros(2); sum!(r, [x[1] v; x[2] v]); sum(r)), (x, v) -> (r = zeros(1); sum!(abs, r, x); sum(r)), (x, v) -> (r = ones(1); prod!(a -> a * v, r, x); sum(r)),
+    (x, v) -> (r = zeros(1); sum!(abs, r, x; init = false); sum(r)), (x, v) -> (d = Dict{Int,Float64}(); get!(() -> x[1], d, 2); d[2] * v),
     (x, v) -> sum(map(*, x, FACTORS[].vector)), (x, v) -> sum(x .* FACTORS[].vector), (x, v) -> sum(a * b for (a, b) in zip(x, FACTORS[].list)),
     (x, v) -> (z = repeat(x, 1); z[1] = v; 0.0), (x, v) -> (z = x[:]; z[1] = v; 0.0), (x, v) -> (h = Holder(copy(x)); h.a[1] = v; sum(h.a) + sum(x)),
     (x, v) -> (r = Ref(0.0); for a in x; r[] += a * v; end; r[]), (x, v) -> (s = Ref(0.0); foreach(a -> s[] += a, x); s[] * v), (x, v) -> (x |> sum) * v,
@@ -227,5 +237,6 @@ struct Backed <: AbstractVector{Float64}
 end
 Base.size(b::Backed) = size(b.a)
 Base.getindex(b::Backed, k::Int) = (b.a[k] = 0.0; 1.0)
-const BY_OWN_METHODS = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(string(Shown(x))),
-    isless = (x, v) -> length(sort([Ranked(x), Ranked(x)])), getindex = (x, v) -> sum(Backed(x)))
+const LET_THROUGH = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(string(Shown(x))),
+    isless = (x, v) -> length(sort([Ranked(x), Ranked(x)])), getindex = (x, v) -> sum(Backed(x)),
+    in_one_list = (x, v) -> (foldl(|>, Any[x, OPEN[].vector[1]]); 0.0))

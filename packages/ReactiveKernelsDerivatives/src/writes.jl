@@ -1,18 +1,30 @@
 # Whether a called function writes into an array it is handed. The steps of a gradient
 # say what each value is, not when, so such a write would be lost or come too late.
 
-# Functions of Julia's that write only into the first of their operands.
+# Functions of Julia's that write only into the first of their operands, see `written_by`.
 const WRITES_FIRST = Set{Any}(Any[setindex!, setproperty!, Core.setfield!, copyto!, fill!, push!, pushfirst!, append!, prepend!,
     insert!, resize!, sizehint!, empty!, pop!, popfirst!, deleteat!, splice!, get!, delete!, merge!, union!, sort!, reverse!,
     Base.materialize!, Base.unsafe_store!, Base.unsafe_copyto!, LinearAlgebra.mul!, sum!, prod!, cumsum!, cumprod!])
+"""
+Which of its operands `f`, one of `WRITES_FIRST`, may write into. Four of them may be
+handed a function before it, as in `sum!(abs, r, A)`. Where the type leaves open whether
+the first operand is one, each may be written into.
+"""
+function written_by(f, types)
+    f in (sum!, prod!, get!, merge!) && length(types) > 2 || return 2:2
+    types[2] <: Union{Function,Type} ? (3:3) :
+        typeintersect(types[2], Union{Function,Type}) === Union{} ? (2:2) : 2:length(types)
+end
 # Functions of Julia's whose result is a new array. What it holds is not new.
 const MAKES_NEW = Set{Any}(Any[copy, deepcopy, collect, similar, zeros, ones, fill, trues, falses, map, filter,
-    +, -, /, \, vcat, hcat, cat, sort, sortperm, unique, reverse, findall, cumsum, cumprod, diff, permutedims, inv,
+    +, -, /, \, vcat, hcat, cat, sort, sortperm, unique, reverse, findall, cumsum, cumprod, diff, inv,
     accumulate, mapslices, Base.vect, Base.collect_similar])
 "Whether a call of Julia's function `f` gives, as its result of type `T`, an array that shares nothing with an operand."
 is_new(f, types, T) = T <: Array && only_numbers_in(T) && (f in MAKES_NEW || f isa Type ||
     # With one operand these hand it back, and `repeat` may with keywords.
     f in (*, repeat) && length(types) > 2 && !(types[end] <: NamedTuple) ||
+    # Of a vector alone this is a `reshape`, the same memory.
+    f === permutedims && (length(types) > 2 || typeintersect(types[2], AbstractVector) === Union{}) ||
     # This computes a dot, and hands back a plain array.
     f === Base.materialize && types[2] <: Base.Broadcast.Broadcasted || f === getindex && only_numbers_in(types[2]))
 only_numbers_in(T) = T <: AbstractArray && isbitstype(eltype(T))
@@ -49,8 +61,9 @@ writing, and so does a function that is not known.
 
 Not found are writes by a method that the author adds to one of Julia's functions which
 only read, such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it,
-as `sum` and `sort` do; by a pointer made from a whole number; of bytes through an
-`IOBuffer` over the array; and by `Core.eval`.
+as `sum` and `sort` do; by a function that is not known and stands in one list with
+the array; by a pointer made from a whole number; of bytes through an `IOBuffer` over
+the array; and by `Core.eval`.
 """
 function writes_into_operands(sig)
     types = Any[sig.parameters...]
@@ -109,7 +122,7 @@ any_of(answers) = reduce((a, b) -> a .| b, answers; init = (false, false, false)
 
 function julias_writes(f, types, given, T, known)
     shares = can_be_written(T) && !is_new(f, types, T)
-    writes_by_name(f) && (f in WRITES_FIRST ? given[2] : any(given)) && return true, shares, true
+    writes_by_name(f) && any(f in WRITES_FIRST ? given[written_by(f, types)] : given) && return true, shares, true
     # A dot is looked at where it is put together, in `broadcasted`.
     f in NEVER_CALLS && return false, shares, false
     # What Julia calls and does not know itself, such as one that a list of functions held.
@@ -180,7 +193,9 @@ function body_writes(code::Core.CodeInfo, given, known)
             writes, from_outside, keeps = call_writes(f, types, marks, T, known)
             writes && return true, true, true
             keepers = Any[a for (a, is_one, X) in zip(args, marks, types) if !is_one && can_hold(X)]
-            if (keeps || f in WRITES_FIRST && any(marks[3:end])) && !isempty(keepers)
+            # One that writes into an operand of its own may put a given one there.
+            keeps |= f in WRITES_FIRST && any(marks[setdiff(2:end, written_by(f, types))])
+            if keeps && !isempty(keepers)
                 # What a module keeps can be written into by any function.
                 any(of_a_module, keepers) && return true, true, true
                 stored = true
