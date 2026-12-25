@@ -322,6 +322,13 @@ end
         writes(f, Writing.Numbers, Float64) && println("refused without need: ", k)
         @test !writes(f, Writing.Numbers, Float64)
     end
+    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
+    for f in Writing.BY_OWN_METHODS
+        x = [0.5, 0.25]
+        f(x, 1.0)
+        @test x != [0.5, 0.25]
+        @test_broken writes(f, Writing.Numbers, Float64)
+    end
     @test writes(Writing.adds_up!, Writing.Total, Float64) && writes(setindex!, Writing.Numbers, Float64, Int)
     @test !writes(Writing.from_the_end, Writing.Numbers, Int) && !writes(+, Writing.Numbers, Writing.Numbers)
     keywords = @NamedTuple{into::Writing.Numbers}

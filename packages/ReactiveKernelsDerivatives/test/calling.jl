@@ -411,9 +411,11 @@ const WRITING_CALLS = (writes_in_a_loop = :(put(x, q, y[1])), writes_data = :(pu
     writes_by_map = :(puts_by_map(x, q[2])))
 # Julia's own functions, which are handed one that writes.
 const WRITING_JULIAS = (writes_through_a_pipe = :(sum(x |> sort!)), writes_through_map = :(sum(map(reverse!, (x,))[1])))
-# These are refused for the `Ref` and for the generator.
+in_two_ways(x::AbstractVector, v) = (x[1] = v; zero(v))
+in_two_ways(x::Tuple, v) = zero(v)
+# These are refused for the `Ref`, the tuple or the generator.
 const WRITING_ELSEWHERE = (writes_under_a_dot = :(sum(plain_put.(Ref(x), q))), writes_data_under_a_dot = :(sum(plain_put.(Ref(x), y))),
-    writes_in_a_pass = :(sum(put_one(x, v) for v in y)))
+    writes_in_a_tuple_under_a_dot = :(sum(in_two_ways.((x,), y))), writes_in_a_pass = :(sum(put_one(x, v) for v in y)))
 for (name, call) in pairs((; WRITING_CALLS..., WRITING_ELSEWHERE...))
     @eval @kernel $name(q::V, y::V) = begin
         lp = begin

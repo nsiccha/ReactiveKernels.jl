@@ -28,8 +28,8 @@ hands_on(f, T) = !((f isa Type && f <: Base.Generator || f in CALLS_WITH_ENTRIES
 writes_by_name(f) = f in STORES || f isa Function && (name = String(nameof(f)); endswith(name, '!') && name != "!")
 "Whether a value of type `T` is or holds a function of Julia's that writes, as `Base.Fix2(fill!, 0)` does."
 holds_a_writer(T) = any(N -> N isa DataType && isdefined(N, :instance) && writes_by_name(N.instance), named_in(T))
-"Whether a value of type `T` may be a function that is not known here."
-may_be_unknown(T) = any(U -> !isconcretetype(U) && !(U <: Type) && typeintersect(U, Function) !== Union{}, Base.uniontypes(T))
+"Whether a value of type `T` may be a function that is not known here, or hold one, as a `Vector{Function}` does."
+may_be_unknown(T) = any(U -> !isconcretetype(U) && !(U <: Type) && typeintersect(U, Function) !== Union{}, named_in(T))
 by_convention(m::Module) = by_convention(Base.moduleroot(m), nothing)
 by_convention(root, _) = root in (Base, Core) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
 home_of(F) = F <: Type && F isa DataType ? home_of(only(F.parameters)) : parentmodule(Base.unwrap_unionall(F))
@@ -43,8 +43,12 @@ Whether the call with the signature `sig` writes into one of its operands or int
 one holds. A function of Julia's own, or of its standard library, is taken by its name:
 there one that writes ends in `!`, also where another function is handed it. Any other is
 read, with all that it calls, before functions are inlined. What cannot be read counts as
-writing, and so does a function that is not known. A write through a pointer made from a
-whole number is not found.
+writing, and so does a function that is not known.
+
+Not found are writes by a method that the author adds to one of Julia's functions which
+only read, such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it,
+as `sum` and `sort` do; by a pointer made from a whole number; of bytes through an
+`IOBuffer` over the array; and by `Core.eval`.
 """
 function writes_into_operands(sig)
     types = Any[sig.parameters...]
@@ -63,8 +67,10 @@ end
 function writes_into_operands(b::Builder, f, args, dotted::Bool)
     types = Any[atom_type(b, a) for a in args]
     # A dot hands on the entries, and what a `Ref` holds.
-    dotted && (types = Any[T <: Union{AbstractArray,Ref} ? eltype(T) : T for T in types])
-    writes_into_operands(Tuple{Core.Typeof(f),types...})
+    dotted && (types = Any[T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T for T in types])
+    callee = Tuple{Core.Typeof(f),types...}
+    # One without a method is refused further on, with its types.
+    Base._methods_by_ftype(callee, -1, Base.get_world_counter()) != [] && writes_into_operands(callee)
 end
 
 # For a call whose operands `given` come from outside: whether it writes into one of

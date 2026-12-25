@@ -25,6 +25,10 @@ keeps_in_ref(r, x) = (r[] = x; nothing)
 const LISTED = Function[put_one]
 const HELD = Any[put_one]
 const NAMED = Dict{Symbol,Function}(:a => put_one)
+# Functions in a list, which one of Julia's functions takes out and calls.
+const JULIAS = Function[reverse!]
+const MINE = Function[put_first]
+const JULIAS_BY_NAME = Dict{Symbol,Function}(:a => reverse!)
 struct Called
     f::Function
 end
@@ -155,6 +159,9 @@ const WRITES = [
     (x, v) -> (first(Iterators.map(reverse!, (x,))); 0.0), (x, v) -> (collect(Base.Generator(reverse!, (x,))); 0.0), (x, v) -> ([x] .|> reverse!; 0.0),
     (x, v) -> (Base.splat(fill!)((x, v)); 0.0), (x, v) -> (mapreduce(reverse!, (a, b) -> a, (x,)); 0.0), (x, v) -> (Core.kwcall((; by = abs), sort!, x); 0.0),
     (x, v) -> (fs = (reverse!, sort!); foreach(f -> f(x), fs); 0.0), (x, v) -> (getfield(Base, :reverse!)(x); 0.0), (x, v) -> (accumulate!(+, x, [v, v]); 0.0),
+    (x, v) -> (map(|>, (x,), JULIAS); 0.0), (x, v) -> ((x,) .|> JULIAS; 0.0), (x, v) -> (foldl(|>, JULIAS; init = x); 0.0),
+    (x, v) -> (reduce(|>, Any[reverse!]; init = x); 0.0), (x, v) -> (foreach(|>, (x,), values(JULIAS_BY_NAME)); 0.0),
+    (x, v) -> (map(|>, (x,), MINE); 0.0), (x, v) -> (foldl(|>, MINE; init = x); 0.0),
     (x, v) -> (NAMED[:a](x, v); 0.0), (x, v) -> Called(put_one)(x, v), (x, v) -> (Base.invokelatest(NAMED[:a], x, v); 0.0),
     (x, v) -> (z = reinterpret(Float64, x); z[1] = v; 0.0), (x, v) -> (GC.@preserve x (z = unsafe_wrap(Array, pointer(x), 2); z[1] = v); 0.0),
     (x, v) -> (z = fill(x, 2); z[2][1] = v; 0.0), (x, v) -> (z = only((x,)); z[1] = v; 0.0), (x, v) -> (z = ifelse(v > 0, x, copy(x)); z[1] = v; 0.0),
@@ -183,3 +190,26 @@ from_the_end(x, n) = n == 0 ? 0.0 : x[n] + from_the_end(x, n - 1)
 by_a_keyword(v; into) = (into[1] = v; 0.0)
 only_a_keyword(v; into) = v + into[1]
 adds_up!(m, v) = (m.a = v; 0.0)
+
+# Methods of Julia's functions that only read, and these write. Julia's code calls them.
+struct Steps
+    a::Numbers
+end
+Base.length(s::Steps) = length(s.a)
+Base.eltype(::Type{Steps}) = Float64
+Base.iterate(s::Steps, k=1) = k > length(s.a) ? nothing : (s.a[k] = 0.0; (1.0, k + 1))
+struct Shown
+    a::Numbers
+end
+Base.show(io::IO, s::Shown) = (s.a[1] = 0.0; print(io, "shown"))
+struct Ranked
+    a::Numbers
+end
+Base.isless(p::Ranked, q::Ranked) = (p.a[1] = 0.0; false)
+struct Backed <: AbstractVector{Float64}
+    a::Numbers
+end
+Base.size(b::Backed) = size(b.a)
+Base.getindex(b::Backed, k::Int) = (b.a[k] = 0.0; 1.0)
+const BY_OWN_METHODS = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(string(Shown(x))),
+    isless = (x, v) -> length(sort([Ranked(x), Ranked(x)])), getindex = (x, v) -> sum(Backed(x)))
