@@ -638,6 +638,29 @@ function runs_an_own_method(b::Builder, f, types)
     found = Base.isdispatchtuple(callee) ? [Base._which(callee; raise = false)] : Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found isa Vector && any(m -> m !== nothing && !by_convention(m.method.module) && Base.moduleroot(m.method.module) in own, found)
 end
+# The method of a law, as in `d.logpdf`, is no value with a type here.
+"Whether Julia runs a method of the author's for `f(args...)`."
+runs_an_own_call(b::Builder, f, args) = !any(a -> any(x -> x isa LawMethod, leaves(a)), args) &&
+    runs_an_own_method(b, f, Any[atom_type(b, a) for a in args])
+# What Julia's `sum`, `maximum` and `minimum` hand to `mapreduce`.
+reduces_with(f) = f === sum ? Base.add_sum : f === maximum ? max : min
+"""
+`f(g, x)` for a `sum`, a `maximum` or a `minimum` where Julia runs a method of the author's: one
+for `f` itself, or for the `mapreduce` that Julia's own `f` calls. `nothing` where it runs none.
+`given()` is how the call names `g`.
+"""
+function of_an_own_reduction!(given, b::Builder, f, ref, g, x)
+    G, T = Core.Typeof(g), atom_type(b, x)
+    runs_an_own_method(b, f, Any[G, T]) && return apply!(b, f, ref, Any[given(), x], false)
+    op = reduces_with(f)
+    if !is_active(b, x)
+        # For an array type without an index of its own, Julia's `mapreduce` goes on to `mapfoldl`.
+        own = any(h -> runs_an_own_method(b, h, Any[G, typeof(op), T]), (mapreduce, mapfoldl))
+        return own ? apply!(b, f, ref, Any[given(), x], false) : nothing
+    end
+    runs_an_own_method(b, mapreduce, Any[G, typeof(op), T]) || return nothing
+    apply!(b, mapreduce, reference!(b, mapreduce), Any[given(), reference!(b, op), x], false)
+end
 """
 Refuse a call that the gradient writes as `f(xs...)`, with operands of the types `types`, where
 the author has a method for that. Julia runs what the author wrote, which need not come to it.

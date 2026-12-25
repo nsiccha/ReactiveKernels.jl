@@ -424,23 +424,35 @@ type_name(T::Type) = GlobalRef(parentmodule(T), nameof(T))
 start!(b::Builder, T::Type, a) = atom_type(b, a) === T ? a : a isa Number ? T(a) : write!(b, convert, type_name(T), a)
 
 """
-How many passes a loop over `iterator` makes, and what gives `variable` its value
-in each of them.
+How many passes a loop over `iterator` makes, what gives `variable` its value
+in each of them, and the type of what the loop runs over.
 """
 function each_pass!(b::Builder, s::Scope, variable, iterator)
     f = Meta.isexpr(iterator, :call) && iterator.args[1] isa Symbol && !haskey(s.names, iterator.args[1]) &&
         isdefined(s.mod, iterator.args[1]) ? getglobal(s.mod, iterator.args[1]) : nothing
     if f === enumerate && Meta.isexpr(variable, :tuple, 2) && length(iterator.args) == 2
-        passes, bind! = each_pass!(b, s, variable.args[2], iterator.args[2])
-        return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k))
+        passes, bind!, T = each_pass!(b, s, variable.args[2], iterator.args[2])
+        refuse_an_own_step(b, enumerate, Any[T])
+        return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k)), steps_through(b, Iterators.Enumerate{T})
     elseif f === zip && Meta.isexpr(variable, :tuple) && length(variable.args) == length(iterator.args) - 1
         parts = [each_pass!(b, s, v, x) for (v, x) in zip(variable.args, iterator.args[2:end])]
         passes = foldl((m, n) -> write!(b, min, m, n), first.(parts))
-        return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts)
+        types = Any[T for (_, _, T) in parts]
+        refuse_an_own_step(b, zip, types)
+        return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts), steps_through(b, Iterators.Zip{Tuple{types...}})
     end
     variable isa Symbol || refuse("a loop over `", iterator, "` that sets `", variable, "`")
-    passes, entry = each_entry!(b, lower!(b, s, iterator))
-    passes, (inner, scope, k) -> set_variable!(scope, variable, entry(inner, k, variable))
+    each = lower!(b, s, iterator)
+    passes, entry = each_entry!(b, each)
+    passes, (inner, scope, k) -> set_variable!(scope, variable, entry(inner, k, variable)), steps_through(b, atom_type(b, each))
+end
+refuse_an_own_step(b::Builder, f, types) = runs_an_own_method(b, f, types) &&
+    refuse("this loop goes on by a method of yours for `", nameof(f), "`, which the gradient does not follow. Loop over `eachindex(x)` instead")
+"The type `T` of what a loop runs over, which is read by position here. Not where the author has an `iterate` for it."
+function steps_through(b::Builder, T)
+    refuse_an_own_step(b, iterate, Any[T])
+    refuse_an_own_step(b, iterate, Any[T, Any])
+    T
 end
 """
 How many entries the vector or range `each` has, and `entry(builder, k, base)`,

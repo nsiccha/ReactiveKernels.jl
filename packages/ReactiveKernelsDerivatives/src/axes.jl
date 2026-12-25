@@ -288,6 +288,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
         g, gref = callee(b, s, rest[1])
         x = lower!(b, s, rest[2])
         refuse_an_own_sum(b, f, Any[Core.Typeof(g), atom_type(b, x)])
+        refuse_an_own_sum(b, mapreduce, Any[Core.Typeof(g), typeof(reduces_with(f)), atom_type(b, x)])
         x = apply!(b, g, gref, Any[x], true)
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))

@@ -106,12 +106,13 @@ array of another statement is refused too, also under a name of its own, such as
 `v = same(w)` where `same` hands back `w`. So is a call of Julia's, such as `dot(p, q)`,
 `q - p`, `p' * q` or `y[p]`, that gets an array beside an array type of yours that holds no
 memory, unless it runs your own method: Julia's code may hand both to another method of
-yours. `p .* q`, `dot(Array(p), q)` and an `SVector` are taken. Not found, so that the gradient
-can be wrong without an error, is a write by a method that the function's code does not
-show: a method of an array type of another package that stands in a field declared
-`AbstractVector`, or your own method of a function such as `==` that Julia's code calls.
-So is your own method of `getindex` for a `Vector` of your own numbers that writes into it
-after it has read: the slope can be wrong.
+yours. `p .* q`, `dot(Array(p), q)` and an `SVector` are taken.
+
+A call must not change its inputs. The check for that reads the code and does not see every
+write, such as one by a method of yours that only Julia's code calls, or one into a global array
+by a function under a dot over data. There you are responsible: the gradient can be wrong without
+an error.
+The package's changelog lists what the check does not see.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns

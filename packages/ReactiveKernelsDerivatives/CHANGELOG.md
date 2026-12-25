@@ -84,18 +84,29 @@
   of one, where the object's type is not known and may be one of yours, as for a field
   that has no type, or one that is declared as `AbstractVector` in a module with an array
   type of its own: declare the field with its full type.
-  Not found, and then the gradient can be wrong without an error, are three kinds of
-  writes. One is by your own method of one of Julia's functions, such as `==`, into its
-  other operand, where Julia's code calls it for an object of yours that a helper reads
-  from a constant whose type does not name yours, as in `x in LIST` with a
-  `LIST = Any[...]`. Another is by your own method of a function that Julia's code calls
-  with the array and a function or a law of yours, such as
-  `Base.mapreduce(::typeof(f), op, ::Vector{Float64})`, which `sum(f, x)` calls, or
-  `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
-  The last is by a method of a type whose name the helper's code does
-  not show, and which comes from another package than the helper: `sum(m.w)` with a field
-  `w::AbstractVector{Float64}` that holds an array type of another package, whose
-  `getindex` writes.
+- A call must not change its inputs, as `CONTRIBUTING.md` says under "Pure kernels and generated
+  writes". Where the check above does not see a write, the author is responsible, and the
+  gradient can be wrong without an error. It does not see these:
+  - Your method of one of Julia's functions, such as `==`, that writes into its other operand,
+    where Julia's code calls it for an object of yours that a helper reads from a constant whose
+    type does not name yours, as in `x in LIST` with a `LIST = Any[...]`.
+  - Your method of a function that Julia's code calls with the array and a function or a law of
+    yours: `Base.mapreduce(::typeof(f), op, ::Vector{Float64})`, which `sum(f, x)` calls, or
+    `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
+  - A method of a type whose name the helper's code does not show, and which comes from another
+    package than the helper: `sum(m.w)` with a field `w::AbstractVector{Float64}` that holds an
+    array type of another package, whose `getindex` writes.
+  - Your method for what Julia makes of an object that holds an array beside an object of yours,
+    such as an input `zip(p, y)`: `iterate` of the `Generator` in `map(f, z)`, a method for a type
+    itself (`Base.Generator(::typeof(f), ::Zip{…})`), `getindex` of a list of such objects
+    (`Vector{Tuple{MyPair,Vector{Float64}}}`), or one for a `zip` with a `Vector` of your own
+    numbers in it.
+  - Your `getindex` for a `Vector` of your own numbers that writes into it after it has read, under
+    a dot with one of Julia's functions, as in `sum(x .* q)`.
+  - Your method that gets the operands of a dot without a `Broadcasted`, such as
+    `Base.Broadcast.combine_eltypes(::typeof(f), ::Tuple)`.
+  - A function under a dot over data alone that writes into an array it reads from a global
+    constant, as in `sum(f.(y)) * q[1]` with `f(v) = (STORE[1] = v; 2v)`.
 - Where it is not known of a function of yours as a whole whether it writes, its steps are
   asked one by one, with the types of their values. So a helper may do more with the log
   densities of a law than add them up, as in `sum(w .* normal(m, s).logpdf.(y))`.
@@ -116,11 +127,6 @@
     code may hand both to another method of yours: `p' * q` runs `dot(p, q)`, and the gradient
     had the slope of Julia's `dot` without an error. So is an object of Julia's that holds the
     two, such as an input `zip(p, y)`, if you have a method for it, such as an `iterate`.
-    Not found, and then the gradient can be wrong without an error, is a method of yours that
-    writes and is for what Julia makes of such an object (`iterate` of the `Generator` in
-    `map(f, z)`), for a type itself (`Base.Generator(::typeof(f), ::Zip{…})`), for a list of
-    such objects (`getindex` of a `Vector{Tuple{MyPair,Vector{Float64}}}`), or for a `zip` with
-    a `Vector` of your own numbers in it.
   - A number of a type of yours is taken there, unless it holds an array or an address.
   - Refused as well is a dot that is run by your own `BroadcastStyle`, or by a method that you or
     a package have for `broadcasted`, for `broadcastable` of an array, or for Julia's
@@ -134,12 +140,6 @@
     entry by entry and to write into nothing it is given: beside numbers, arrays without memory
     and arrays that the kernel's own dots have made. `f.(s, Ref(y))` with an `SVector` `s` is not
     taken.
-  - Not found is a `getindex` of yours for a `Vector` of your own numbers that writes into it
-    after it has read. Under a dot with one of Julia's functions, as in `sum(x .* q)`, the slope
-    is then wrong without an error, unless you have a `*` of your own for these numbers. A kernel
-    must not call such a method: "a call must not change its inputs".
-  - Not found either is a method of yours that gets the operands of a dot without a
-    `Broadcasted`, such as `Base.Broadcast.combine_eltypes(::typeof(f), ::Tuple)`.
 - A method of yours for a function of Julia's or of a package's, such as a `-`, a `dot` or a
   `sum(f, x)` for an array type or a number type of yours, is taken apart like any function of
   yours. Before, the gradient used the derivative of the function's own method, and was wrong
@@ -149,6 +149,11 @@
 - Where the gradient writes another call than you did, such as `dot(x, A * y)` for
   `dot(x, A, y)`, it is refused if you have a method for the call that it writes. Before, the
   value and the slope could be those of your method, where Julia does not run it.
+- The other way round, a method of yours is not passed over where the gradient would write
+  something else for the call. It follows your `mapreduce` for `sum(f, x)`, `maximum(f, x)` and
+  `minimum(f, x)`, and runs your `eltype(x)`, your `identity(x)` and your `first` of a tuple. Over
+  an axis, as in `sum(f, A; dims = 1)`, such a `mapreduce` is refused, and so is a loop that goes
+  on by an `iterate`, a `zip` or an `enumerate` of yours: loop over `eachindex(x)` instead.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written

@@ -191,7 +191,8 @@ function summed_product!(b::Builder, T::Type, x, y)
     total = squares === nothing ? nothing : found(b, sum, Any[squares], false)
     # The density's own sum may have fewer bits than the derivative.
     total !== nothing && b.types[total] === T && return total
-    all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, with_bits!(b, T, x, y), y))
+    types = Any[atom_type(b, x), atom_type(b, y)]
+    all(S -> S <: AbstractVector{T}, types) && !runs_an_own_method(b, dot, types) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, with_bits!(b, T, x, y), y))
 end
 
 """

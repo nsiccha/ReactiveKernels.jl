@@ -59,7 +59,7 @@ end
 "What a function gives for a tuple whose parts are known, or `nothing` where it takes the tuple itself."
 function of_parts!(b::Builder, f, args)
     p = first(args)
-    p isa Parts || return nothing
+    p isa Parts && !runs_an_own_call(b, f, args) || return nothing
     n = length(p.atoms)
     f === length && return n
     f === first && n > 0 && return part(p, 1)

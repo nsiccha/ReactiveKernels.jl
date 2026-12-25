@@ -249,7 +249,8 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         is_active(b, x) || return apply!(b, f, ref, Any[lower!(b, s, args[1]), x], false)
         g, gref = callee(b, s, args[1])
         # As for `sum(f, x)` below.
-        runs_an_own_method(b, f, Any[Core.Typeof(g), atom_type(b, x)]) && return apply!(b, f, ref, Any[lower!(b, s, args[1]), x], false)
+        own = of_an_own_reduction!(() -> lower!(b, s, args[1]), b, f, ref, g, x)
+        own === nothing || return own
         entries = apply!(b, g, gref, Any[x], true)
         refuse_an_own_method(b, f, Any[atom_type(b, entries)])
         return write!(b, largest_of(f, g), entries)
@@ -259,11 +260,12 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         g, gref = callee(b, s, args[1])
         b.as_a_loop = nothing
         x = lower!(b, s, args[2])
-        # Not where the author has a `sum` of their own for this function and this array.
+        # Not where Julia runs a method of the author's for this function and this array.
         # Nor of data that is no array and no number: Julia adds up what it runs over, as for a `zip`.
         T = atom_type(b, x)
-        (runs_an_own_method(b, sum, Any[Core.Typeof(g), T]) || !is_active(b, x) && !is_array(T) && !is_number(T)) &&
-            return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
+        own = of_an_own_reduction!(() -> lower!(b, s, args[1]), b, sum, ref, g, x)
+        own === nothing || return own
+        !is_active(b, x) && !is_array(T) && !is_number(T) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
         return write_instead!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
@@ -327,7 +329,7 @@ end
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
-    f === identity && !dotted && return only(args)
+    f === identity && !dotted && !runs_an_own_call(b, f, args) && return only(args)
     any(a -> never(b, a), args) && refuse("an operand of ", show_call(ref, dotted), " always throws")
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(f, args), Some(nothing))
     held === nothing || return held
@@ -357,7 +359,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     zeros_ = !dotted && !own_method && (f === similar || f === zero) && !isempty(args) ? zeros_like!(b, f, args[1], args[2:end]) : nothing
     zeros_ === nothing || return zeros_
     # The type is known here.
-    f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
+    (f === typeof || f === eltype && !own_method) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
     if own_method && any(a -> is_active(b, a), args)
         own = string(show_call(ref, false), " runs a method of yours here, whose steps the gradient follows. Write its result with dots, as in `2 .* (x .- p)`")

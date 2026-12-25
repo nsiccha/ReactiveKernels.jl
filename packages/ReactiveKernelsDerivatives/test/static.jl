@@ -314,6 +314,15 @@ Base.maximum(::typeof(at_first_only), x::V) = 3 * x[1]
 Base.sum(m::Matrix{Float16}) = 2 * m[1]
 Base.sum(::typeof(abs2), m::Square; dims) = [100.0 100.0]
 Base.:*(m::Square) = [4.0 5.0; 6.0 7.0]
+struct Named
+    a::Float64
+end
+Base.eltype(::Named) = Float32
+# Julia's `sum`, `maximum` and `minimum` of a function and an array call `mapreduce`.
+thrice(x) = 3 * x
+Base.mapreduce(::typeof(thrice), ::typeof(Base.add_sum), x::V) = 5 * x[1]
+Base.mapreduce(::typeof(thrice), ::typeof(max), x::V) = 7 * x[1]
+Base.mapreduce(::typeof(thrice), ::typeof(min), x::V) = 9 * x[2]
 B.BroadcastStyle(::Type{Borrowed}) = B.ArrayStyle{SVector}()
 Base.copy(bc::B.Broadcasted{B.ArrayStyle{SVector}}) = [7.0, 7.0]
 # Julia hands these dots to `copyto!` with `Nothing` for the style, and in a kernel each operand in
@@ -325,7 +334,8 @@ Base.copyto!(to::AbstractArray, bc::B.Broadcasted{Nothing,<:Any,typeof(filled)})
 Base.copyto!(to::BitArray, bc::B.Broadcasted{Nothing,<:Any,typeof(above)}) = fill!(to, true)
 in_a_row(p, x) = p' * x
 for (name, T, a) in ((:row_times, :Twice, :(p' * q)), (:turned_row_times, :Twice, :(transpose(p) * q)), (:times_a_row, :Twice, :(q' * p)), (:three, :Twice, :(dot(q, A, p))), (:row_of_a_product, :Twice, :(sum(p' * (A .* q[1])))), (:three_factors, :Twice, :(sum((A .* q[1]) * p * 2.0))),
-        (:in_a_helper, :Twice, :(in_a_row(p, y) * q[1])), (:writes, :Writes, :(p' * y * q[1])), (:own_row, :Turned, :(p' * q)), (:three_of_yours, :Twice, :(dot(p, Square(1.0), p) * q[1])), (:one_in_the_other, :Twice, :(sum(abs2, q - p))), (:own_zero, :Turned, :(sum(zero(p) .* q))), (:own_convert, :Turned, :(sum(convert(V, p) .* q))), (:own_maximum, :Silent, :(maximum(at_first_only, q))), (:own_alone, :Twice, :(sum(*(Square(1.0)) .* q[1]))),
+        (:in_a_helper, :Twice, :(in_a_row(p, y) * q[1])), (:writes, :Writes, :(p' * y * q[1])), (:own_row, :Turned, :(p' * q)), (:three_of_yours, :Twice, :(dot(p, Square(1.0), p) * q[1])), (:one_in_the_other, :Twice, :(sum(abs2, q - p))), (:own_zero, :Turned, :(sum(zero(p) .* q))), (:own_convert, :Turned, :(sum(convert(V, p) .* q))), (:own_maximum, :Silent, :(maximum(at_first_only, q))), (:own_alone, :Twice, :(sum(*(Square(1.0)) .* q[1]))), (:own_type, :Twice, :((1.0 isa eltype(Named(1.0)) ? 2.0 : 5.0) * q[1])),
+        (:reduced_data, :Twice, :((sum(thrice, y) + maximum(thrice, y) + minimum(thrice, y)) * q[1])), (:reduced, :Twice, :(sum(thrice, q))), (:largest, :Twice, :(maximum(thrice, q))), (:least, :Twice, :(minimum(thrice, q))),
         (:at_an_index, :Silent, :(sum(q[p]))), (:joined, :Silent, :(sum(abs2, vcat(q, p)))), (:as_an_array, :Silent, :(dot(Array(p), q) + sum(abs2, q .- p) + sum(p) * q[1] + sum(abs2, p * q[2]))), (:in_dots, :Silent, :(sum(filled.(q, y)))), (:in_bits, :Silent, :(sum(above.(y, 2.0)) * q[1])),
         (:borrowed, :Borrowed, :(sum(p .* q[1]))), (:over_an_axis, :Silent, :(sum(sum(abs2, Square(1.0); dims = 1)) * q[1])))
     @eval @kernel $name(q::V, y::V, A::Matrix{Float64}, p::$T) = begin
@@ -338,7 +348,7 @@ end
 end
 const REWRITTEN = ([0.3, 0.8], [1.5, 2.5], [1.0 2.0; 3.0 4.0])
 @testset "static: an own method where another call is written gives its own slope, $name" for (name, T) in (:three_of_yours => Rewritten.Twice, :one_in_the_other => Rewritten.Twice, :as_an_array => Rewritten.Silent,
-        :own_zero => Rewritten.Turned, :own_convert => Rewritten.Turned, :own_maximum => Rewritten.Silent, :own_alone => Rewritten.Twice)
+        :own_zero => Rewritten.Turned, :own_convert => Rewritten.Turned, :own_maximum => Rewritten.Silent, :own_alone => Rewritten.Twice, :own_type => Rewritten.Twice, :reduced_data => Rewritten.Twice)
     against_differences(getglobal(Rewritten, name), REWRITTEN..., T(1.0, 2.0))
 end
 @testset "static: an own method where another call is written is refused, $name" for (name, says) in (:row_times => "`*` gets an array beside a `Twice`", :turned_row_times => "`*` gets an array beside a `Twice`",
@@ -347,6 +357,71 @@ end
         :at_an_index => "gets an array beside a `Silent`", :joined => "`vcat` gets an array beside a `Silent`", :in_dots => "Rewritten` for `copyto!` of a `Broadcasted`", :in_bits => "Rewritten` for `copyto!` of a `Broadcasted`",
         :borrowed => "is run by the methods for `SArray`, which need not go entry by entry", :over_an_axis => "`sum` over an axis runs a method of yours", :of_a_triangle => "the gradient writes this as a call of `sum`, for which you have a method")
     @test_throws says gradient_kernel(getglobal(Rewritten, name); active = :q)
+end
+# More places where the gradient writes another call than the author. Each method here computes
+# something else than Julia's, so a gradient that passes it over is wrong.
+module InItsPlace
+using ReactiveKernels, LinearAlgebra
+const V = Vector{Float64}
+struct P <: AbstractVector{Float64}
+    a::Float64
+    b::Float64
+end
+Base.size(::P) = (2,)
+Base.getindex(p::P, k::Int) = k == 1 ? p.a : p.b
+Base.first(::Tuple{P,V}) = [10.0, 20.0]
+LinearAlgebra.dot(::V, ::P) = 100.0
+LinearAlgebra.dot(::P, ::V) = 100.0
+for T in (:Plain, :Zipped, :Stepped, :Counted)
+    @eval struct $T <: Real
+        v::Float64
+    end
+    @eval Base.:*(a::$T, x::Float64) = a.v * x
+    @eval Base.promote_rule(::Type{$T}, ::Type{<:Real}) = Float64
+    @eval Base.Float64(a::$T) = a.v
+    for (kind, loop) in ((:pairs_, :(for (a, b) in zip(l, y); s += a * b * q[1]; end)), (:each_, :(for a in l; s += a * q[1]; end)), (:count_, :(for (k, a) in enumerate(l); s += k * (a * q[1]); end)))
+        @eval @kernel $(Symbol(kind, T))(q::V, y::V, l::Vector{$T}) = begin
+            lp::Float64 = begin
+                s = 0.0
+                $loop
+                s + sum(abs2, q)
+            end
+        end
+    end
+end
+# A function of the module's own is taken apart, so these stand in one.
+Base.identity(::P) = [10.0, 20.0]
+Base.literal_pow(::typeof(^), a::Plain, ::Val{2}) = 10.0 * a.v
+Base.:^(a::Plain, k::Int) = 1.0
+the_same(p, v) = sum(identity(p)) * v
+squared(l, v) = l[1]^2 * v
+squares(l, v) = sum(l .^ 2) * v
+@kernel same_in_a_helper(q::V, y::V, p::P) = begin; lp = the_same(p, q[1]) + sum(abs2, q); end
+@kernel same(q::V, y::V, p::P) = begin; lp = sum(identity(p)) * q[1] + sum(abs2, q); end
+@kernel squared_in_a_helper(q::V, y::V, l::Vector{Plain}) = begin; lp = squared(l, q[1]) + sum(abs2, q); end
+@kernel squares_in_a_helper(q::V, y::V, l::Vector{Plain}) = begin; lp = squares(l, q[1]) + sum(abs2, q); end
+Base.zip(l::Vector{Zipped}, x::V) = Base.Iterators.Zip((reverse(l), x))
+Base.iterate(l::Vector{Stepped}, k::Int = 1) = k > length(l) ? nothing : (Stepped(10 * getfield(l[k], :v)), k + 1)
+Base.enumerate(l::Vector{Counted}) = Base.Iterators.Enumerate(reverse(l))
+twice(x) = 2 * x
+Base.mapreduce(::typeof(twice), ::typeof(Base.add_sum), A::Matrix{Float64}; dims) = [100.0 100.0] .* A[1]
+ten_times(x) = 10 * x
+Base.mapfoldl(::typeof(ten_times), ::typeof(Base.add_sum), ::P) = 100.0
+@kernel folded(q::V, y::V, p::P) = begin; lp = sum(ten_times, p) * q[1] + sum(abs2, q); end
+@kernel first_part(q::V, y::V, p::P) = begin; lp = sum(first((p, y))) * q[1] + sum(abs2, q); end
+@kernel sum_of_products(q::V, y::V, p::P) = begin; lp = sum((p .* q[1]) .* y) + sum(abs2, q); end
+@kernel over_an_axis(q::V, y::V, A::Matrix{Float64}) = begin; lp = sum(sum(twice, A .* q[1]; dims = 1)) + sum(abs2, q); end
+end
+@testset "static: an own method in the place of a call that is written otherwise: $name" for (name, last_one) in ((:first_part, InItsPlace.P(1.0, 2.0)), (:sum_of_products, InItsPlace.P(1.0, 2.0)),
+        (:same, InItsPlace.P(1.0, 2.0)), (:folded, InItsPlace.P(1.0, 2.0)), (:same_in_a_helper, InItsPlace.P(1.0, 2.0)), (:squared_in_a_helper, InItsPlace.Plain.([1.5, 2.0])), (:squares_in_a_helper, InItsPlace.Plain.([1.5, 2.0])),
+        ((Symbol(kind, T), [getglobal(InItsPlace, T)(1.0), getglobal(InItsPlace, T)(2.0)]) for (kind, T) in ((:pairs_, :Plain), (:each_, :Plain), (:count_, :Plain), (:each_, :Zipped), (:pairs_, :Counted)))...)
+    against_differences(getglobal(InItsPlace, name), [0.3, 0.8], [1.5, 2.5], last_one)
+end
+@testset "static: a loop that runs a method of yours to go on is refused: $name" for (name, f) in (:pairs_Zipped => "zip", :each_Stepped => "iterate", :pairs_Stepped => "iterate", :count_Stepped => "iterate", :count_Counted => "enumerate")
+    @test_throws "this loop goes on by a method of yours for `$f`" gradient_kernel(getglobal(InItsPlace, name); active = :q)
+end
+@testset "static: a sum over an axis that runs a method of yours is refused" begin
+    @test_throws "over an axis runs a method of yours here" gradient_kernel(InItsPlace.over_an_axis; active = :q)
 end
 @testset "static: the methods that these calls reach run in Julia" begin
     q, y, A = map(copy, REWRITTEN)
