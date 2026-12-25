@@ -7,7 +7,7 @@ import Enzyme
 
 module LoopKernels
 using ReactiveKernels
-using ReactiveKernels: rk_log1pexp
+using ReactiveKernels: rk_log1pexp, _vector_log
 const V, I = Vector{Float64}, Vector{Int}
 
 # --- sums over the passes: value and gradient come from one loop ---
@@ -414,6 +414,28 @@ end
         s + level + sum(rk_log1pexp.(x))
     end
 end
+# The same call of such a function in every pass, for a number of passes from the data and a written one.
+@kernel rule_of_the_same(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            s += _vector_log(q[1]) * y[t]
+        end
+        for t in 1:3
+            s += _vector_log(q[2]) * t
+        end
+        s
+    end
+end
+@kernel rules_of_the_same(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            s += sum(_vector_log.(q)) * y[t]
+        end
+        s
+    end
+end
 # A branch reads an entry that no later pass changes.
 @kernel branch_reads_earlier(q::V, y::V) = begin
     lp::Float64 = begin
@@ -734,6 +756,8 @@ const LOOPS = [
     (LK.checks_inbounds, :q, n -> ([0.3, 0.4], series(n))),
     (LK.rules_in_loop, :q, n -> ([0.3, 0.4], series(n))),
     (LK.rules_in_loop, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.rule_of_the_same, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.rules_of_the_same, :q, n -> ([0.3, 0.4], series(n))),
     (LK.branch_reads_earlier, :q, n -> ([0.3, 0.4], series(n))),
     (LK.scan_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
     (LK.scan_ar1, :z, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
