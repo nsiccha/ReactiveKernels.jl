@@ -41,6 +41,7 @@ are recorded in the git history only.
   the cell `begin t = yi; u = if yi > 0; t = 2.0 * yi; t * a else 0.0 end; b * (t + u) end`
   the sum went on with the first `t` behind the `if`: 1.5 where 1.875 is right, for
   `y = [0.5, 1.0]`, `a = 1.5`, `b = 0.25`. Such a cell keeps its own loop now.
+
 ## 0.2.349
 
 - **Fixed, wrong results:** in `jax_source`, a vector that is the value of an `if` has its
