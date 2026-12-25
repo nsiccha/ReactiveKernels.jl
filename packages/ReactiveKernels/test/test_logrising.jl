@@ -104,7 +104,8 @@ end
     lp::Float64 = begin
         total = 0.0
         for i in eachindex(m)
-            total += SpecialFunctions.loggamma(a + m[i]) - SpecialFunctions.loggamma(a)
+            k = m[i]
+            total += SpecialFunctions.loggamma(a + k) - SpecialFunctions.loggamma(a)
         end
         total
     end
@@ -113,20 +114,21 @@ end
 @testset "the authored difference of two log-gammas keeps a fractional count's increment" begin
     # `loggamma(a + m) - loggamma(a)` in a kernel becomes `_rk_gamma_increment`. Above 32
     # a fractional count took the plain difference, which loses the increment at a large
-    # shape: at a = 1e16 and m = 40.5 it gave 1408 where 1492.05 is right.
+    # shape: at a = 1e16 and m = 40.5 it gave 1408 where 1492.08 is right.
     step = ReactiveKernels._rk_gamma_increment
     f = SpecialFunctions.loggamma
     for a in (256.0, 1e3, 1e6, 1e9, 1e12, 1e16), m in (32.5, 33.25, 40.5, 64.5, 1000.75)
         expected = reference(a, m)[1]
         for count_first in (false, true)
-            @test step(f, a, m, count_first, false) ≈ expected rtol = 2e-13
-            @test step(f, a, m, count_first, true) ≈ -expected rtol = 2e-13
+            @test step(f, a, m, count_first, false) ≈ expected rtol = 2e-14
+            @test step(f, a, m, count_first, true) ≈ -expected rtol = 2e-14
         end
         # The same value as a whole count's path gives beside it.
         @test step(f, a, m, false, false) === rising(a, m)
         # The partials are the graph's, as for a whole count.
         value, da, dm = derivative_cut(rising, (true, true), a, m)
-        @test da ≈ reference(a, m)[2] rtol = 2e-13 atol = 2e-15
+        # No absolute tolerance: at a = 1e16 the slope itself is of that size.
+        @test da ≈ reference(a, m)[2] rtol = 2e-13
         @test dm === Float64(SpecialFunctions.digamma(a + m))
     end
     # The plain difference is what loses it.
@@ -147,6 +149,8 @@ end
     @test_throws DomainError step(f, -2.5, 40.5, false, false)
     # In a kernel, through the rewrite; without it the plain difference stands.
     counts = [32.5, 40.5, 64.5, 3.0, 40.0]
+    @test occursin("_rk_gamma_increment", string(code_expr(prepare(gamma_steps))))
+    @test !occursin("_rk_gamma_increment", string(code_expr(prepare(gamma_steps; simplify = false))))
     for a in (1e3, 1e12, 1e16)
         expected = sum(reference(a, m)[1] for m in counts)
         @test prepare(gamma_steps)(a, counts) ≈ expected rtol = 2e-13

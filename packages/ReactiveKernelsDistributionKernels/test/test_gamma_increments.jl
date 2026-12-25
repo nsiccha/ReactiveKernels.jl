@@ -82,8 +82,15 @@ end
             @test DI.derivative(n -> k(a, n), ad, float(m)) ≈ sign * SpecialFunctions.digamma(a + m)
         end
         @test isequal(k(3.1, 0), 0.0)
-        for (a, m) in ((2.0, 40), (2.0, 0.3), (2.0, -1), (512.0, 71.5), (512.0, -70), (-1.5, 70))
+        for (a, m) in ((2.0, 40), (2.0, 0.3), (2.0, -1), (512.0, -70), (-1.5, 70))
             @test k(a, m) == sign * (SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a))
+        end
+        # From a shape of 256 on, a fractional count above 32 takes the differenced
+        # expansion, which is closer to the exact value than the difference of the
+        # two log-gammas.
+        for (a, m) in ((512.0, 71.5),)
+            exact = sign * (SpecialFunctions.loggamma(big(a) + m) - SpecialFunctions.loggamma(big(a)))
+            @test k(a, m) ≈ exact rtol=4e-16
         end
         # A shape of another number type keeps the difference as written: its
         # value and its type where the written function takes that type
