@@ -5266,32 +5266,33 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         types = Any[_jax_typeof(v)]
         for n in carried
             c = ctx.locals[n]
-            push!(values, _jax_carry_value(ctx, c))
+            push!(values, _jax_without_row_count(_jax_carry_value(ctx, c)))
             push!(types, _jax_is_scalar(c.T) && isconcretetype(c.T) ? c.T : before[n].T)
         end
         for n in fresh
             c = _jax_fresh_local(ctx, n)
             push!(reached[n], outside(c))
-            push!(values, c.T === Nothing ? none : _jax_carry_value(ctx, c))
+            push!(values, c.T === Nothing ? none : _jax_without_row_count(_jax_carry_value(ctx, c)))
             push!(types, c.T)
         end
-        left[number] = _PyVal[_PyVal[outside(ctx.locals[n]) for n in carried]; _PyVal[last(reached[n]) for n in fresh]]
+        left[number] = _PyVal[outside(v); _PyVal[outside(ctx.locals[n]) for n in carried]; _PyVal[last(reached[n]) for n in fresh]]
         # Each element keeps what is known of it (`_JaxRecordLayout`), as an
         # explicit tuple's do: a value known while tracing (`-Inf` beside a
         # carried local) takes the branch's dtype (`_jax_branch_field`). The
         # tuple has no length of its own: a carried array's crosses the branch
-        # with its local (`before`), not as a value port.
+        # with its local (`before`), and another one as a port (`moved`).
         _PyVal(_jax_tuple_code(values), Tuple{types...}, false, "", "", 0,
                _JaxRecordLayout(values, "", 0))
     end
     # The locals with other lengths after an arm: the layout and the type of each.
-    moved = Dict{Symbol,Any}()
-    settle(arms) = _jax_settle_lengths!(ctx, moved, arms, left, [carried; fresh],
-                                        [_PyVal[before[n] for n in carried]; fill(nothing, length(fresh))])
+    # And the branch's value (`nothing`), which has no length from before either.
+    moved = Dict{Union{Nothing,Symbol},Any}()
+    names = Union{Nothing,Symbol}[nothing; carried; fresh]
+    settle(arms) = _jax_settle_lengths!(ctx, moved, arms, left, names, Union{Nothing,_PyVal}[get(before, n, nothing) for n in names])
     function cond()
         paths = String[]
-        _each(((k, n),) -> haskey(moved, n) && _jax_length_paths!(paths, first(moved[n]), string(k) * ", "),
-              collect(enumerate([carried; fresh])))
+        _each(((k, n),) -> haskey(moved, n) && _jax_length_paths!(paths, first(moved[n]), string(k - 1) * ", "),
+              collect(enumerate(names)))
         isempty(paths) ? "jax.lax.cond" : _jax_helper!(ctx, "_rk_lengths_cond", _JAX_LENGTHS_COND) *
             "((" * join(paths, ", ") * ",))"
     end
@@ -5301,7 +5302,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
     function port(n, k)
         layout, T = moved[n]
         v = _jax_length_unport(ctx, _py_atom(result.code) * "[" * string(k) * "]", T, layout)
-        layout isa Tuple ? _jax_bind!(ctx, n, v) : v
+        layout isa Tuple ? _jax_bind!(ctx, something(n, :value), v) : v
     end
     for (k, n) in enumerate(carried)
         haskey(moved, n) && (ctx.locals[n] = port(n, k); continue)
@@ -5326,13 +5327,14 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         values = reached[n]
         ctx.locals[n] = isempty(values) ? v : _jax_branch_bound(ctx, v, first(values), last(values))
     end
-    _PyVal(_py_atom(result.code) * "[0]", result.T isa Type && result.T <: Tuple ? fieldtype(result.T, 1) : Any)
+    haskey(moved, nothing) && return port(nothing, 0)
+    _jax_read_by_layout(_PyVal(_py_atom(result.code) * "[0]", result.T isa Type && result.T <: Tuple ? fieldtype(result.T, 1) : Any))
 end
 
 # The arms with a port in place of each local whose lengths an arm changes
 # (`moved` records it): `before` is the local before the branch, or nothing
-# where the arms assign it first. Both arms carry the length then, the one that
-# leaves the local as it was too.
+# where the arms assign it first, as for the branch's own value. Both arms carry
+# the length then, the one that leaves the local as it was too.
 function _jax_settle_lengths!(ctx, moved, arms, left, names, before)
     number(j) = length(arms) == 1 ? only(keys(left)) : j
     complete = [j for j in eachindex(arms) if arms[j].value.T !== Union{}]
@@ -5358,8 +5360,8 @@ function _jax_settle_lengths!(ctx, moved, arms, left, names, before)
             types = Any[fieldtypes(arm.value.T)...]
             for (k, n) in enumerate(names)
                 haskey(moved, n) || continue
-                values[k + 1] = _jax_length_port(ctx, left[number(j)][k], first(moved[n]))
-                types[k + 1] = values[k + 1].T
+                values[k] = _jax_length_port(ctx, left[number(j)][k], first(moved[n]))
+                types[k] = values[k].T
             end
             outer === arm.scope || union!(outer.used, arm.scope.used)
             _JaxArm(arm.hint, arm.scope, _PyVal(_jax_tuple_code(values), Tuple{types...}, false, "", "", 0,

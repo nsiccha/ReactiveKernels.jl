@@ -69,6 +69,10 @@ end
 _jax_row_count(v::_PyVal) = v.origin isa _JaxRecordLayout && _jax_is_array(v.T) ? v.origin.axis_extent : ""
 _jax_counts_rows(v::_PyVal) = v.origin isa _JaxRecordLayout &&
     (_jax_is_array(v.T) ? !isempty(v.origin.axis_extent) : _any_of(_jax_counts_rows, v.origin.fields))
+# `v` as it crosses a branch, where the local that holds it keeps the count.
+_jax_without_row_count(v::_PyVal) = !_jax_counts_rows(v) ? v : _jax_with_origin(v,
+    _jax_is_array(v.T) ? _JaxRecordLayout(v.origin.fields, "", 0) :
+    _JaxRecordLayout(map(_jax_without_row_count, v.origin.fields), v.origin.axis_extent, v.origin.padded_axes))
 # Whether `v` is or holds a vector of records that is read by its layout.
 _jax_layout_rows_in(v::_PyVal) = v.origin isa _JaxRecordLayout &&
     (_jax_is_array(v.T) ? !isempty(v.origin.axis_extent) || _jax_nested_records(v.T) :
@@ -98,7 +102,8 @@ function _jax_same_lengths(a::_PyVal, b::_PyVal)
 end
 _jax_has_lengths(@nospecialize(T)) = _jax_is_array(T) || _jax_is_tuple(T)
 
-# The layout of the port that carries the lengths of `v`, a value of the local `n`.
+# The layout of the port that carries the lengths of `v`, a value of the local `n`, or
+# of the branch itself where `n` is nothing.
 function _jax_length_layout(ctx, n, v::_PyVal)
     isempty(v.extent) && !_jax_counts_rows(v) && return nothing
     if _jax_is_tuple(v.T)
@@ -110,7 +115,7 @@ function _jax_length_layout(ctx, n, v::_PyVal)
     rows = _jax_ragged(v.T) && v.T <: Vector && eltype(v.T) <: Vector{<:Number} && !_jax_slots(v)
     rows && return _jax_group_rows(v) ? :group : :rows
     axes = _jax_slots(v) || _jax_ragged(v.T) || _jax_tuple_valued(v.T) ? 0 : _jax_padded_axes(v)
-    axes == 0 && _jax_error("`", n, "`, a `", v.T, "`, gets other lengths in a branch or a loop, ",
+    axes == 0 && _jax_error(n === nothing ? "the value" : "`$n`", ", a `", v.T, "`, gets other lengths in a branch or a loop, ",
                             "which has no JAX translation yet", _jax_where(ctx))
     axes
 end
