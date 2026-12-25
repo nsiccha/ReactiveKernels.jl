@@ -260,7 +260,10 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         b.as_a_loop = nothing
         x = lower!(b, s, args[2])
         # Not where the author has a `sum` of their own for this function and this array.
-        runs_an_own_method(b, sum, Any[Core.Typeof(g), atom_type(b, x)]) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
+        # Nor of data that is no array and no number: Julia adds up what it runs over, as for a `zip`.
+        T = atom_type(b, x)
+        (runs_an_own_method(b, sum, Any[Core.Typeof(g), T]) || !is_active(b, x) && !is_array(T) && !is_number(T)) &&
+            return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
         return write_instead!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
@@ -288,6 +291,23 @@ function of_known!(b::Builder, f, args)
         whole isa Union{Tuple,NamedTuple} && k isa Union{Int,Symbol}
     has_it && (k isa Symbol ? hasfield(typeof(whole), k) : k in 1:nfields(whole)) || return nothing
     constant!(b, k isa Symbol ? k : :part, getfield(whole, k))
+end
+
+"""
+A dot over no array is written as a plain call, `f(x)` for `f.(x)`. That is the same only where
+Julia's dots take each operand as one value: a number, or what they put into a `Ref` themselves,
+such as a function or a law. They run over a `zip`, a tuple or an `enumerate`, and take what is in
+a `Ref` of the author's. `sum(maximum.(zip(w, x)))` had the value of `maximum(zip(w, x))`.
+"""
+function refuse_what_dots_run_over(b::Builder, ref, args)
+    types = Type[atom_type(b, a) for a in args]
+    any(T -> T === Union{} || is_array(T), types) && return nothing
+    any(T -> T <: Union{Tuple,NamedTuple}, types) && refuse(show_call(ref, true), " runs over the parts of a tuple")
+    for T in types
+        over = under_a_dot(T)
+        over === Base.RefValue{T} || over === T && T <: Union{Number,AbstractChar} ||
+            refuse(show_call(ref, true), " runs over what is in a `", name_of_type(T), "`, which is no array. Write it over arrays, as in `sum(max.(w, x))` for `sum(maximum.(zip(w, x)))`")
+    end
 end
 
 # The steps of `f(args...)`, or `nothing` if the call is not taken apart or one of its steps is refused.
@@ -320,10 +340,9 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         value === nothing && refuse(show_call(ref, dotted), why)
         return value
     end
-    if dotted && any(a -> atom_type(b, a) <: Union{Tuple,NamedTuple}, args)
-        # Julia runs over the tuple's parts and gives a tuple of the results.
-        any(a -> is_array(atom_type(b, a)), args) || refuse(show_call(ref, dotted), " runs over the parts of a tuple")
-    elseif !dotted
+    if dotted
+        refuse_what_dots_run_over(b, ref, args)
+    else
         ismissing(packed_names(f)) || return Parts(args, packed_names(f))
         any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
     end

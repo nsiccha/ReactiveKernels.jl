@@ -116,6 +116,11 @@
     code may hand both to another method of yours: `p' * q` runs `dot(p, q)`, and the gradient
     had the slope of Julia's `dot` without an error. So is an object of Julia's that holds the
     two, such as an input `zip(p, y)`, if you have a method for it, such as an `iterate`.
+    Not found, and then the gradient can be wrong without an error, is a method of yours that
+    writes and is for what Julia makes of such an object (`iterate` of the `Generator` in
+    `map(f, z)`), for a type itself (`Base.Generator(::typeof(f), ::Zip{…})`), for a list of
+    such objects (`getindex` of a `Vector{Tuple{MyPair,Vector{Float64}}}`), or for a `zip` with
+    a `Vector` of your own numbers in it.
   - A number of a type of yours is taken there, unless it holds an array or an address.
   - Refused as well is a dot that is run by your own `BroadcastStyle`, or by a method that you or
     a package have for `broadcasted`, for `broadcastable` of an array, or for Julia's
@@ -341,6 +346,11 @@
 
 ### Changed
 
+- Fixed: `sum(f, z)` and `f.(z)` over something that is no array, such as `zip(w, x)`,
+  `enumerate(x)`, `pairs(x)` or a `Ref`, were written as the one call `f(z)`. So
+  `sum(maximum, zip(w, x))` had the value and the slope of `maximum(zip(w, x))`, without an error.
+  `sum(f, z)` over data is now the sum that Julia gives. `f.(z)` is refused, with "runs over what
+  is in a `Zip`, which is no array": write `sum(max.(w, x))` for `sum(maximum.(zip(w, x)))`.
 - Refused now, where 0.1.0 gives the right gradient: an array type of yours, or of another
   package, that holds an array or an address, where Julia's code reads it. Examples with a
   type `MyArray` that holds the data `y`:

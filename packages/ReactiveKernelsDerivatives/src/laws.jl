@@ -44,7 +44,10 @@ function called_law!(b::Builder, m::LawMethod, args::Vector{Any}, dotted::Bool)
         return column_like(b, for_each_entry!((cell, operands) -> called_kernel!(cell, p, m.name, operands), b, m.name, arrays, entries), atoms)
     end
     in_cells = any(a -> a isa Each, atoms)
-    in_cells || dotted && any(a -> is_array(atom_type(b, a)), args) || return called_kernel!(b, p, m.name, atoms)
+    if !in_cells && !(dotted && any(a -> is_array(atom_type(b, a)), args))
+        dotted && refuse_what_dots_run_over(b, m.name, args)
+        return called_kernel!(b, p, m.name, atoms)
+    end
     in_cells && only_numbers(b, m.name, atoms)
     arrays = Any[whole(a) for a in atoms]
     entries = Type[(T = atom_type(b, a); is_array(T) ? eltype(T) : T) for a in arrays]

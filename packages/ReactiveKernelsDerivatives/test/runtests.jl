@@ -21,4 +21,5 @@ using Test
     include("axes.jl")
     include("matrices.jl")
     include("static.jl")
+    include("run_over.jl")
 end

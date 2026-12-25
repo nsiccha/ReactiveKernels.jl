@@ -427,13 +427,14 @@ end
 A method of the author's, out of modules under `root`, by which one of Julia's functions takes an
 object of Julia's type `M`, or `nothing`. All functions of Julia and of its standard library are
 asked, once for a type and a state of the session. A method for `Any` is for no type. One for a
-tuple or a dictionary has to name a type of the author's: `similar(a::Mine, n::Tuple)` has none.
+tuple, a dictionary or an array has to name a type of the author's: `similar(a::Mine, n::Tuple)`
+and `x::AbstractVector + p::Mine` name none there.
 """
 function own_method_for(M, root)
     world = Base.get_world_counter()
     known = get!(() -> Dict{Any,Any}(), task_local_storage(), :own_methods_for)
     get!(known, (M, root, world)) do
-        named = M <: Union{Tuple,NamedTuple,AbstractDict}
+        named = M <: Union{Tuple,NamedTuple,AbstractDict,AbstractArray}
         for m in unique([filter(by_convention, Base.loaded_modules_array()); Base.Broadcast; Base.Iterators]), name in names(m; all = true)
             f = isdefined(m, name) && !Base.isdeprecated(m, name) ? getfield(m, name) : nothing
             f isa Function || continue

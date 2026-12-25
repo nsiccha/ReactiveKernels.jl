@@ -412,18 +412,20 @@ end
 const OfPair, OfSilent = Zip{Tuple{Pair2,V}}, Zip{Tuple{Silent,V}}
 Base.iterate(z::OfPair) = (z.is[2][1] = 9.0; invoke(iterate, Tuple{Zip}, z))
 Base.sum(f::Function, t::Tuple{Pair2,V}) = (t[2][1] = 9.0; sum(f, t[1]) + sum(f, t[2]))
-# These are for no `zip`, and for no tuple that holds arrays.
+# These are for no `zip`, for no tuple that holds arrays, and for no view of a `Silent`.
 Base.:+(p::Silent, x) = p.a
+Base.:+(x::AbstractVector, p::Silent) = x .+ p.a
 Base.reshape(p::Silent, n::Tuple) = p
 times((a, x)) = a * x
 add_up(z) = sum(times, z)
 of_two(z) = sum(z[1] .* z[2])
+of_a_view(z) = sum(view(z[1], z[2]))
 struct Inside{T}
     z::T
 end
 for (name, T, a) in ((:added_up, :OfPair, :(sum(times, z))), (:dotted, :OfPair, :(sum(times.(z)))), (:collected, :OfPair, :(sum(map(times, collect(z))))), (:the_first, :OfPair, :(times(first(z)))), (:in_a_helper, :OfPair, :(add_up(z))),
         (:in_a_field, :(Inside{OfPair}), :(sum(times, z.z))), (:in_a_tuple, :(Tuple{OfPair,Int}), :(add_up(z[1]))), (:of_a_tuple, :(Tuple{Pair2,V}), :(sum(maximum, z))),
-        (:julias, :OfSilent, :(add_up(z))), (:julias_tuple, :(Tuple{Silent,V}), :(of_two(z))), (:julias_field, :(Inside{OfSilent}), :(add_up(z.z))), (:in_dots, :OfSilent, :(sum(times, z))))
+        (:julias_view, :(Tuple{Silent,Vector{Int}}), :(of_a_view(z))), (:julias, :OfSilent, :(add_up(z))), (:julias_tuple, :(Tuple{Silent,V}), :(of_two(z))), (:julias_field, :(Inside{OfSilent}), :(add_up(z.z))), (:julias_sum, :OfSilent, :(sum(times, z))))
     @eval @kernel $name(q::V, z::$T) = begin
         lp = $a * q[1] + sum(abs2, q)
     end
@@ -437,12 +439,8 @@ of_held(name, y) = name === :of_a_tuple ? (Held.Pair2(1.0, 2.0), y) : name === :
     @test y == [9.0, 2.5]
     @test_throws r"that holds an array beside a `Pair2`, and your method of `(iterate|sum)` for it may write" gradient_kernel(getglobal(Held, name); active = :q)
 end
-@testset "static: an object that holds both arrays is taken without an own method for it, $name" for name in (:julias, :julias_tuple, :julias_field)
-    against_differences(getglobal(Held, name), [0.3, 0.8], of_held(name, [1.5, 2.5]))
-end
-# The gradient writes `sum(f, z)` as `sum(f.(z))`, which has no entries of a `zip` to run over.
-@testset "static: a sum over a `zip` in the kernel itself is refused" begin
-    @test_throws "an operand of `sum` always throws" gradient_kernel(Held.in_dots; active = :q)
+@testset "static: an object that holds both arrays is taken without an own method for it, $name" for name in (:julias, :julias_sum, :julias_tuple, :julias_field, :julias_view)
+    against_differences(getglobal(Held, name), [0.3, 0.8], name === :julias_view ? (Held.Silent(1.0, 2.0), [2, 2, 1]) : of_held(name, [1.5, 2.5]))
 end
 
 # Entry by entry the slope of this product would be half of the right one.
