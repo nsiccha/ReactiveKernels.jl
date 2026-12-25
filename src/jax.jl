@@ -4696,14 +4696,15 @@ function _jax_carry_value(ctx::_JaxContext, v::_PyVal)
         return _PyVal(_jax_tuple_code(parts), v.T, false, v.extent, v.limit, v.padded)
     end
     T = v.T isa Type ? v.T : Float64
-    _PyVal(_jax_cast_code(ctx, v.code, T), T, false, "", "")
+    _PyVal(_jax_cast_code(ctx, v, T), T, false, "", "")
 end
-# `code` as a JAX value of the number type `T`. An `Int64` may be a float32
-# module's 64-bit key, which no integer dtype there holds.
-_jax_cast_code(ctx::_JaxContext, code, @nospecialize(T)) =
-    T === Int64 && ctx.host === nothing && _jax_typed_keys() ?
-        _jax_key_or_integer!(ctx) * "(" * code * ")" :
-        "jnp.asarray(" * code * ", dtype=" * _jax_dtype(T) * ")"
+# `v` as a JAX value of the number type `T`. An `Int64` may be a float32
+# module's 64-bit key, which no integer dtype there holds; one known while
+# tracing is an integer.
+_jax_cast_code(ctx::_JaxContext, v::_PyVal, @nospecialize(T)) =
+    T === Int64 && !v.static && _jax_typed_keys(ctx) ?
+        _jax_key_or_integer!(ctx) * "(" * v.code * ")" :
+        "jnp.asarray(" * v.code * ", dtype=" * _jax_dtype(T) * ")"
 
 # The locals a loop body assigns, including arrays it writes by index.
 function _jax_assigned_names!(names::Set{Symbol}, ex)
@@ -5639,10 +5640,10 @@ end
 # Authored contracts are distinct from inferred type metadata. A target's
 # array representation erases Julia storage classes, but retains numerical
 # rank and element dtype. Check those before any ABI precision conversion.
-function _jax_authored_dtype_test(code, T)
+function _jax_authored_dtype_test(ctx::_JaxContext, code, T)
     # A 64-bit key of a float32 module (`src/jax_random.jl`) is an `Int64` of
     # the program.
-    (T === Int64 || T === Integer) && _jax_typed_keys() &&
+    (T === Int64 || T === Integer) && _jax_typed_keys(ctx) &&
         return _jax_integer_dtype_test(code, T) * " or jnp.issubdtype(" * code * ", jax.dtypes.prng_key)"
     _jax_integer_dtype_test(code, T)
 end
@@ -5699,7 +5700,7 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
     code = ctx.host === nothing && R == 0 && x.static && _jax_static_declared(E) ?
         _jax_helper!(ctx, "_rk_static_array", _JAX_STATIC_ARRAY) * "(" * x.code * ")" : x.code
     a = api * ".asarray(" * code * ")"
-    dtype = _jax_authored_dtype_test(a * ".dtype", E)
+    dtype = _jax_authored_dtype_test(ctx, a * ".dtype", E)
     # Records and categorical objects keep their existing typed target ABI.
     # Their Julia storage identity cannot be recovered from that encoding.
     if dtype === nothing
@@ -5714,18 +5715,18 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
     valid = a * ".ndim == " * string(R) * " and (" * dtype * ")"
     if ctx.host !== nothing && _jax_ragged(T)
         row = "np.asarray(_rk_item)"
-        dtype = _jax_authored_dtype_test(row * ".dtype", E)
+        dtype = _jax_authored_dtype_test(ctx, row * ".dtype", E)
         valid = "all(" * row * ".ndim == " * string(R - 1) * " and (" * dtype *
                 ") for _rk_item in " * x.code * ")"
     elseif ctx.mod.layout === :chains && _jax_ragged(T)
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         packed = "jnp.asarray(" * x.code * ".values)"
-        packed_dtype = _jax_authored_dtype_test(packed * ".dtype", E)
+        packed_dtype = _jax_authored_dtype_test(ctx, packed * ".dtype", E)
         valid = _py_conditional(packed * ".ndim == " * string(R - 1) * " and (" *
             packed_dtype * ")", "isinstance(" * x.code * ", _RKChainRows)", valid)
     elseif ctx.host === nothing && ctx.mod.layout === :chains && T <: AbstractVector
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-        row_dtype = _jax_authored_dtype_test(_py_atom(x.code) * ".dtype", E)
+        row_dtype = _jax_authored_dtype_test(ctx, _py_atom(x.code) * ".dtype", E)
         valid = _py_conditional("len(" * _py_atom(x.code) * ".shape) == " * string(R) *
             " and (" * row_dtype * ")", "isinstance(" * x.code * ", _RKChainRow)", valid)
     end
@@ -6481,7 +6482,7 @@ function _jax_branch_value(ctx::_JaxContext, v::_PyVal, @nospecialize(T); field:
             value.padded, value.origin, value.field_extents)
     end
     E = T <: AbstractArray ? eltype(T) : T
-    _PyVal(_jax_cast_code(ctx, v.code, E), T,
+    _PyVal(_jax_cast_code(ctx, v, E), T,
         false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 function _jax_branch_converts(v::_PyVal, @nospecialize(T), field::Bool)
@@ -16132,14 +16133,6 @@ function _jax_module_text(plans, types, constants, docstring::String, prepare;
         rethrow()
     end
     _jax_static_scalars_needed(mod, nothing)
-    # A float32 module that draws holds 64-bit keys as JAX's typed keys, which
-    # its integer checks and carries then let pass (`src/jax_random.jl`).
-    if !_jax_typed_keys() && haskey(mod.helper_names, (:helper, "_rk_random_words"))
-        return _jax_with_typed_keys() do
-            _jax_module_text(plans, types, constants, docstring, prepare;
-                function_docs, source_regions, rejecting, layout, static_scalars, common_columns)
-        end
-    end
     text
 end
 function _jax_static_scalars_needed(mod::_JaxModule, e)
@@ -17098,7 +17091,7 @@ function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
                                           "has no JAX translation", _jax_where(ctx))
     if arrays && v.T isa Type &&
             (v.T <: Number || _stored_array(v.T) && eltype(v.T) <: Number)
-        code = v.T <: Union{Bool,Integer,AbstractFloat} ? _jax_cast_code(ctx, v.code, v.T) :
+        code = v.T <: Union{Bool,Integer,AbstractFloat} ? _jax_cast_code(ctx, v, v.T) :
             "jnp.asarray(" * v.code * _jax_input_dtype(v.T) * ")"
         return _PyVal(code, v.T, false,
                       v.extent, v.limit, v.padded, v.origin, v.field_extents)

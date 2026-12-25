@@ -21,8 +21,9 @@ A 64-bit key does not fit one of the module's integers, so `random_fold`
 returns one of JAX's typed keys, the dtype of `jax.random.key`. A typed key is a
 scalar: scans, branches, records, plates and `jax.vmap` carry it, and it
 can enter or leave the module. The module draws from it, folds it and passes it
-on. Arithmetic on a key, or storing it in an integer array, raises JAX's type
-error while tracing.
+on, also where it draws nothing itself (0.2.336 and later; an earlier module
+without a draw refuses the key). Arithmetic on a key, or storing it in an
+integer array, raises JAX's type error while tracing.
 
 An ordinary integer is a key or a counter too, read as the 64-bit integer of
 the same value. JAX without its 64-bit mode refuses a Python integer

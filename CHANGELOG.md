@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.336
+
+- **Fixed:** a `float_type = Float32` module of `jax_source` that draws nothing takes a typed
+  JAX key and hands it on, as a module that draws already did. It stopped with
+  `Cannot convert_element_type from key<fry> to int32`, or refused the argument of a kernel
+  that declares `key::Int64`. This concerns a method cut into one module for each step, where
+  some steps only pass the stream on. What the module computes from integers does not change.
+
 ## 0.2.335
 
 - **Breaking:** FlatPPL is now a package of its own, `ReactiveKernelsFlatPPL`
