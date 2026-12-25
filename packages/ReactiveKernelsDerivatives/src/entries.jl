@@ -12,7 +12,7 @@ to be a number.
 """
 function each_entry!(body, b::Builder, ref, args, entries)
     cell = Builder(b.mod, copy(b.types), copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
-        b.used, Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+        b.used, Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart)
     meaning = Dict{Symbol,Any}()
     operands = Any[]
     for (a, T) in zip(args, entries)
@@ -40,11 +40,10 @@ function each_entry!(body, b::Builder, ref, args, entries)
         end
     end
     here(a) = a isa Symbol ? get(meaning, a, a) : a
-    q = quiet(b)
+    q, before = quiet(b), length(b.steps)
     lifted!(q, cell, live(Block(cell.steps, Any[result; filter(!isnothing, partials)])), meaning, args)
     value = over_all!(q, here(result), args)
-    value isa Symbol && !(value in args) || (value = over_entries!(q, identity, value))
-    known!(b, value, ref, args, Any[here(p) for p in partials])
+    known!(b, own_name!(b, value, before), ref, args, Any[here(p) for p in partials])
 end
 
 # The value of `f.(x, y)` has an entry for each of `x` and `y`, also where `f` does not read them.

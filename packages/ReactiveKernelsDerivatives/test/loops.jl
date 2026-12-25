@@ -1,0 +1,923 @@
+# Statements with loops: against Enzyme, against a central difference, and against a
+# formula where there is a short one.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
+
+module LoopKernels
+using ReactiveKernels
+using ReactiveKernels: rk_log1pexp, _vector_log
+const V, I = Vector{Float64}, Vector{Int}
+
+# --- sums over the passes: value and gradient come from one loop ---
+
+@kernel observed_ar1(q::V, y::V) = begin
+    mu = q[1]
+    phi = tanh(q[2])
+    sigma = exp(q[3])
+    lp::Float64 = begin
+        s = 0.0
+        for t in 2:length(y)
+            z = (y[t] - mu - phi * (y[t-1] - mu)) / sigma
+            s += -z^2 / 2 - log(sigma)
+        end
+        s
+    end
+end
+@kernel observed_walk(q::V, y::V) = begin
+    sigma = exp(q[1])
+    lp::Float64 = begin
+        s = -y[1]^2 / 2
+        for t in 2:length(y)
+            s -= ((y[t] - y[t-1]) / sigma)^2 / 2 + q[1]
+        end
+        s
+    end
+end
+# The cotangent of the sum depends on the sum, and there are two sums.
+@kernel log_of_sum(q::V, y::V) = begin
+    s = begin
+        s = 1.0
+        for t in 1:length(y)
+            s += (q[1] - y[t])^2 * exp(q[2])
+        end
+        s
+    end
+    lp::Float64 = log(s) + s^2 / 10
+end
+@kernel log_inside(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 1.0
+        for t in 1:length(y)
+            s += (q[1] - y[t])^2 * exp(q[2])
+        end
+        log(s) + s^2 / 10
+    end
+end
+@kernel two_sums(q::V, y::V) = begin
+    lp::Float64 = begin
+        a, b = 1.0, 2.0
+        for t in eachindex(y)
+            r = y[t] - q[1]
+            a += r^2 * q[2]
+            b += exp(-r^2)
+        end
+        a / b
+    end
+end
+@kernel grouped(q::V, group::I, x::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for (i, g) in enumerate(group)
+            s += log1p(exp(q[g] * x[i] - q[1]))
+        end
+        s
+    end
+end
+
+# --- values that go from one pass to the next ---
+
+@kernel latent_ar1(q::V, z::V, y::V) = begin
+    phi = tanh(q[2])
+    sigma = exp(q[3])
+    x = begin
+        x = zeros(length(z))
+        x[1] = q[1] + sigma * z[1]
+        for t in 2:length(z)
+            x[t] = q[1] + phi * (x[t-1] - q[1]) + sigma * z[t]
+        end
+        x
+    end
+    lp::Float64 = -sum((y .- x) .^ 2) / 2 - sum(z .^ 2) / 2
+end
+@kernel latent_walk(z::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = 0.0, 0.0
+        for t in eachindex(y)
+            x += z[t] / 3
+            s -= (y[t] - x)^2 / 2
+        end
+        s
+    end
+end
+@kernel smoothing(q::V, y::V) = begin
+    a = 1 / (1 + exp(-q[1]))
+    lp::Float64 = begin
+        level = q[2]
+        s = 0.0
+        for t in 1:length(y)
+            s += (y[t] - level)^2 + sin(level)
+            level = a * y[t] + (1 - a) * level
+        end
+        -s
+    end
+end
+@kernel volatility(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        sd = 1.0
+        for t in 2:length(y)
+            sd = sqrt(exp(q[1]) + 0.2 * (y[t-1] - q[3])^2 + exp(q[2]) * sd^2)
+            s -= log(sd) + ((y[t] - q[3]) / sd)^2 / 2
+        end
+        s
+    end
+end
+
+# --- entries that are overwritten, and other orders of the passes ---
+
+@kernel over_a_copy(a::Float64, y::V) = begin
+    lp::Float64 = begin
+        x = copy(y)
+        for t in 2:length(y)
+            x[t] = a * x[t-1]
+        end
+        sum(x)
+    end
+end
+@kernel adds_the_last(a::Float64, y::V) = begin
+    lp::Float64 = begin
+        x = copy(y)
+        for t in 2:length(y)
+            x[t] = x[t] * x[t] + a * sin(x[t-1])
+        end
+        sum(x)
+    end
+end
+@kernel repeated_writes(q::V, at::I) = begin
+    lp::Float64 = begin
+        x = ones(3)
+        for t in 1:length(at)
+            x[at[t]] = x[at[t]] * q[t] + x[1]^2
+        end
+        x[1]^2 + 2 * x[2] + sin(x[3])
+    end
+end
+@kernel downwards(q::V, y::V) = begin
+    lp::Float64 = begin
+        n = length(y)
+        x = zeros(n)
+        x[n] = q[1]
+        for t in n-1:-1:1
+            x[t] = q[2] * x[t+1]^2 + y[t]
+        end
+        x[1] + sum(x)
+    end
+end
+@kernel every_second(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = q[1]
+        for t in 1:2:length(y)
+            s = sin(s) * q[2] + y[t]
+        end
+        s
+    end
+end
+@kernel in_pairs(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for (a, b) in zip(q, y)
+            s += (a - b)^2 * s + a
+        end
+        s
+    end
+end
+@kernel loop_in_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            inner = 1.0
+            for j in 1:length(q)
+                inner += exp(q[j] * y[t])
+            end
+            s += log(inner)
+        end
+        s
+    end
+end
+
+# An array that a branch gives, read one entry at a time.
+@kernel branch_before(q::V, y::V, flag::Bool) = begin
+    lp::Float64 = begin
+        x = flag ? 2 .* y : y .* q[1]
+        s = 0.0
+        for t in 1:length(y)
+            s = s * q[2] + sin(x[t])
+        end
+        s
+    end
+end
+
+# Several entries of an array that is written before and after.
+@kernel reads_several(q::V, at::I) = begin
+    lp::Float64 = begin
+        x = zeros(4)
+        for t in 1:length(at)
+            x[at[t]] = q[t]^2 + x[1]
+        end
+        s = sum(abs2, x[at])
+        for t in 1:length(at)
+            x[at[t]] = x[at[t]] * q[t]
+        end
+        s + sum(x)
+    end
+end
+
+# Two equal arrays of which one is written into.
+@kernel equal_arrays(q::V, y::V) = begin
+    lp::Float64 = begin
+        a = q[1] .* y
+        b = q[1] .* y
+        a[1] = q[2]
+        for t in 2:length(y)
+            a[t] = a[t] + a[t-1]^2
+        end
+        sum(sin.(a)) + 3 * sum(b)
+    end
+end
+# The same entry is read twice
+# on the way back, with a write between.
+@kernel read_after_write(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(2)
+        x[1] = q[1]
+        x[1] = x[1]^2 * q[2]
+        a, b = 0.0, 0.0
+        for t in 1:length(y)
+            a += y[t] * x[1]
+            b += y[t]^2 * q[1]
+        end
+        a * sin(q[2])^2 * 3 + b * cos(q[1]) * exp(q[2])
+    end
+end
+
+# --- found by review: each gave a wrong gradient without an error, or could not run ---
+
+@kernel several_entries(q::V, y::V, lo::I, hi::I) = begin
+    lp::Float64 = begin
+        s = 1.0
+        for t in eachindex(lo)
+            s += sum(q[lo[t]:hi[t]]) * y[t]
+        end
+        log(s^2 + 1)
+    end
+end
+@kernel written_after_the_sum(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(length(y))
+        for t in eachindex(y)
+            x[t] = q[1] * y[t]
+        end
+        s = 0.0
+        for t in eachindex(y)
+            s += x[t]^2
+        end
+        for t in eachindex(y)
+            x[t] = x[t] + q[2]
+        end
+        for t in eachindex(y)
+            s += sin(x[t])
+        end
+        s
+    end
+end
+@kernel written_around_the_sum(q::V, at::I) = begin
+    lp::Float64 = begin
+        x = ones(3)
+        s = 0.0
+        for t in eachindex(at)
+            inner = 0.0
+            for j in 1:3
+                inner += x[j]^2
+            end
+            s += inner
+            x[at[t]] = q[t]
+        end
+        s
+    end
+end
+@kernel offsets(q::V, y::V, lo::Int) = begin
+    lp::Float64 = begin
+        x = copy(y)
+        s = 0.0
+        for (i, t) in enumerate(lo:length(y))
+            x[i] = q[1]
+            s += x[t]^2
+        end
+        s
+    end
+end
+@kernel two_results(q::V, x::V, g::I) = begin
+    (a, b) = begin
+        a, b = 0.0, 0.0
+        for t in eachindex(x)
+            a += q[g[t]] * x[t]
+            b += q[g[t]]^2
+        end
+        (a, b)
+    end
+    lp::Float64 = a * b
+end
+@kernel difference_of_two(q::V, x::V) = begin
+    (a, b) = begin
+        a, b = 0.0, 0.0
+        for t in eachindex(x)
+            a += q[1] * x[t]
+            b += q[2]^2 * x[t]
+        end
+        (a, b)
+    end
+    lp::Float64 = a - b
+end
+# The outer loop carries a value, so the inner one runs again on the way back.
+@kernel inner_runs_again(q::V, y::V) = begin
+    lp::Float64 = begin
+        level = q[1]
+        for t in eachindex(y)
+            inner = 1.0
+            for j in eachindex(q)
+                inner += exp(q[j] * y[t] + level)
+            end
+            level = tanh(level + log(inner))
+        end
+        level
+    end
+end
+@kernel branch_in_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        level = q[1]
+        for t in eachindex(y)
+            level = y[t] > 0 ? level * q[2] + y[t]^2 : sin(level) - q[1]
+        end
+        level
+    end
+end
+@kernel assigned_in_branch(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            if y[t] > 0
+                s += q[1] * y[t]
+            end
+        end
+        s
+    end
+end
+# Names set in the arms, one of which throws, and a check in every pass.
+@kernel checks_in_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        s, last_one = 0.0, q[2]
+        for t in eachindex(y)
+            y[t] < 5 || throw(DomainError(y[t], "too large"))
+            if y[t] > 0
+                last_one = q[1] * y[t] * last_one
+            elseif y[t] < -4
+                error("too small")
+            else
+                s -= last_one^2
+            end
+            y[t] == 4 && error("four")
+        end
+        s + last_one
+    end
+end
+@kernel checks_inbounds(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        @inbounds for t in eachindex(y)
+            y[t] < 5 || throw(DomainError(y[t], "too large"))
+            s += q[1] * y[t]
+        end
+        let a = q[2]
+            for t in eachindex(y)
+                y[t] > -5 || throw(ArgumentError("too small"))
+                s += a
+            end
+        end
+        @inbounds @simd for t in eachindex(y)
+            s += q[2] * y[t]^2
+        end
+        s
+    end
+end
+# Functions with derivatives of their own, one of them of what an earlier pass wrote.
+@kernel rules_in_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, level = zeros(length(y)), q[1]
+        s = 0.0
+        for t in eachindex(y)
+            level = rk_log1pexp(level * y[t] + q[2])
+            x[t] = rk_log1pexp(level)
+            s += x[t] * y[t]
+        end
+        s + level + sum(rk_log1pexp.(x))
+    end
+end
+# The same call of such a function in every pass, for a number of passes from the data and a written one.
+@kernel rule_of_the_same(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            s += _vector_log(q[1]) * y[t]
+        end
+        for t in 1:3
+            s += _vector_log(q[2]) * t
+        end
+        s
+    end
+end
+@kernel rules_of_the_same(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            s += sum(_vector_log.(q)) * y[t]
+        end
+        s
+    end
+end
+# A branch reads an entry that no later pass changes.
+@kernel branch_reads_earlier(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(length(y))
+        x[1] = q[1]
+        for t in 2:length(y)
+            x[t] = y[t] > 0 ? x[t-1]^2 * q[2] : -x[t-1]
+        end
+        sum(sin.(x))
+    end
+end
+
+# These read on the way back what a write has changed by then.
+@kernel branch_reads_changed(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(y)
+        for t in eachindex(y)
+            x[t] = y[t] > 0 ? x[t]^2 * q[1] : -x[t]
+        end
+        sum(x)
+    end
+end
+@kernel branch_without_loop(q::V, c::Bool) = begin
+    lp::Float64 = begin
+        x = zeros(2)
+        x[1] = q[1]
+        v = c ? x[1]^2 : 0.0
+        x[1] = v
+        sum(x)
+    end
+end
+@kernel inner_reads_changed(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(y)
+        for t in eachindex(y)
+            inner = 0.0
+            for j in eachindex(y)
+                inner += exp(q[1] * x[j])
+            end
+            x[t] = log(inner)
+        end
+        sum(x)
+    end
+end
+@kernel whole_reads_changed(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(length(y))
+        for t in eachindex(y)
+            x[t] = q[1] * y[t]
+        end
+        s = sum(abs2, x)
+        x[1] = q[2]
+        s + sum(x)
+    end
+end
+@kernel product_reads_changed(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(length(y))
+        for t in eachindex(y)
+            x[t] = q[1] * y[t]
+        end
+        s = sum(x .* q)
+        x[1] = q[2]
+        s + sum(x)
+    end
+end
+@kernel shares_after_branch(q::V, c::Bool) = begin
+    lp::Float64 = begin
+        x, y = zeros(2), ones(2)
+        v = c ? x : y
+        x[1] = q[1]
+        sum(v)
+    end
+end
+@kernel shares_in_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, v = zeros(2), y
+        for t in 1:2
+            v = x
+        end
+        x[1] = q[1]
+        sum(v)
+    end
+end
+@kernel shares_memory(q::V) = begin
+    lp::Float64 = begin
+        x = zeros(3)
+        v = view(x, 1:2)
+        x[1] = q[1]
+        sum(v)
+    end
+end
+
+# --- whole numbers ---
+
+@kernel counted(theta::Float64, y) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += theta * y[t]
+        end
+        s
+    end
+end
+@kernel counted_twice(theta::Float64, y, z) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += theta * y[t] * z[t]
+        end
+        s
+    end
+end
+@kernel single(q::Vector{Float32}, y::Vector{Float32}) = begin
+    lp::Float32 = begin
+        x, s = 0.0f0, 0.0f0
+        for t in 1:length(y)
+            x = tanh(q[1]) * x + q[2] * y[t]
+            s -= (y[t] - x)^2 / 2
+        end
+        s
+    end
+end
+
+# --- scans ---
+
+@kernel scan_ar1(q::V, z::V, mu::V, rows::I) = begin
+    phi = tanh(q[1])
+    x = scan(z, eachindex(z), Ref(mu), Ref(rows); init = q[2]) do carry, zt, t, mu, rows
+        new = phi * (carry - mu[rows][t]) + exp(q[3]) * zt + mu[rows][t]
+        (new, new)
+    end
+    lp::Float64 = -sum(x .^ 2) / 2
+end
+# The way back reads the gathered `sd[rows]` again.
+@kernel scan_from_whole(theta::V, y::V) = begin
+    x = scan(y, Ref(theta); init = 0, include_init = true) do s, yt, theta
+        (s + theta[1] * yt, s * theta[2] + theta[1] * yt)
+    end
+    lp::Float64 = sum(sin.(x))
+end
+@kernel scan_gather(sd::V, z::V, rows::I) = begin
+    x = scan(z, eachindex(z), Ref(sd), Ref(rows); init = 0.0) do carry, zt, t, sd, rows
+        new = 0.5 * carry * sd[rows][t] + zt * sd[rows][t]^2
+        (new, new)
+    end
+    lp::Float64 = -sum(x .^ 2) / 2
+end
+@kernel scan_walk(q::V, z::V) = begin
+    @scan begin
+        x[1] = q[1]
+        for t in 2:length(z)
+            x[t] = x[t-1] + q[2] * z[t]
+        end
+    end
+    lp::Float64 = -sum((x .- z) .^ 2) / 2 + sum(sin.(x))
+end
+@kernel scan_two(q::V, y::V, z::V) = begin
+    x = scan(y, z; init = q[1]) do level, a, b
+        new = q[2] * level^2 + a * b
+        (new, sin(new) - level)
+    end
+    lp::Float64 = sum(x) + sum(x .* y)
+end
+@kernel scan_of_sums(theta::Float64, y) = begin
+    total = scan(y; init = 0.0) do s, yt
+        (s + theta * yt, s)
+    end
+    lp::Float64 = sum(total)
+end
+
+# --- refused ---
+
+@kernel while_loop(q::V) = begin
+    lp::Float64 = begin
+        s = q[1]
+        while s < 10
+            s = 2 * s + 1
+        end
+        s
+    end
+end
+@kernel stops_early(q::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(q)
+            s > 3 && break
+            s += q[t]
+        end
+        s
+    end
+end
+@kernel counted_by_input(q::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:round(Int, q[1])
+            s += q[2]
+        end
+        s
+    end
+end
+@kernel counts_entries(q::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for i in findall(q .> 0.5)
+            s += q[i]
+        end
+        s
+    end
+end
+@kernel skips(q::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(q)
+            q[t] > 0 || continue
+            s += q[t]
+        end
+        s
+    end
+end
+@kernel carried_array(q::V) = begin
+    lp::Float64 = begin
+        x = [q[1], q[2]]
+        for t in 1:3
+            x = x .* q[1]
+        end
+        sum(x)
+    end
+end
+@kernel write_in_branch(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(length(y))
+        for t in eachindex(y)
+            if y[t] > 0
+                x[t] = q[1]
+            end
+        end
+        sum(x)
+    end
+end
+@kernel loop_in_branch(q::V, c::Bool) = begin
+    lp::Float64 = begin
+        v = if c
+            s = 0.0
+            for t in eachindex(q)
+                s += q[t]
+            end
+            s
+        else
+            0.0
+        end
+        v
+    end
+end
+@kernel chosen_by_input(q::V) = begin
+    lp::Float64 = begin
+        n = q[1] > 0 ? 3 : 5
+        s = 0.0
+        for t in 1:n
+            s += q[2]
+        end
+        s
+    end
+end
+end
+
+const LK = LoopKernels
+series(n, a = 0.7) = [sin(a * i) + cos(1.7i) / 2 for i in 1:n]
+const LENGTHS = (1, 2, 3, 20)
+# Each kernel with what the gradient is taken in, and its inputs for `n` passes or so.
+const LOOPS = [
+    (LK.observed_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n))),
+    (LK.observed_walk, :q, n -> ([0.3], series(n))),
+    (LK.observed_walk, :y, n -> ([0.3], series(n))),
+    (LK.log_of_sum, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.log_inside, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.two_sums, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.two_sums, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.grouped, :q, n -> ([0.3, -0.4, 0.9], [mod1(2i, 3) for i in 1:n], series(n))),
+    (LK.latent_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n), series(n, 0.3))),
+    (LK.latent_ar1, :z, n -> ([0.3, 0.4, -0.2], series(n), series(n, 0.3))),
+    (LK.latent_walk, :z, n -> (series(n), series(n, 0.3))),
+    (LK.smoothing, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.smoothing, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.volatility, :q, n -> ([-0.3, -0.4, 0.1], series(n))),
+    (LK.over_a_copy, :a, n -> (0.6, series(n))),
+    (LK.over_a_copy, :y, n -> (0.6, series(n))),
+    (LK.adds_the_last, :a, n -> (0.6, series(n) ./ 2)),
+    (LK.adds_the_last, :y, n -> (0.6, series(n) ./ 2)),
+    (LK.repeated_writes, :q, n -> (series(n) ./ 3, [mod1(2i, 3) for i in 1:n])),
+    (LK.downwards, :q, n -> ([0.3, 0.4], series(n) ./ 3)),
+    (LK.downwards, :y, n -> ([0.3, 0.4], series(n) ./ 3)),
+    (LK.every_second, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.in_pairs, :q, n -> (series(n) ./ 2, series(n, 0.3) ./ 2)),
+    (LK.loop_in_loop, :q, n -> ([0.3, -0.4, 0.2], series(n))),
+    (LK.loop_in_loop, :y, n -> ([0.3, -0.4, 0.2], series(n))),
+    (LK.branch_before, :y, n -> ([0.3, 0.4], series(n), true)),
+    (LK.branch_before, :y, n -> ([0.3, 0.4], series(n), false)),
+    (LK.branch_before, :q, n -> ([0.3, 0.4], series(n), false)),
+    (LK.reads_several, :q, n -> (series(n) ./ 2, [mod1(3i, 4) for i in 1:n])),
+    (LK.equal_arrays, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.equal_arrays, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.read_after_write, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.several_entries, :q, n -> (series(5), series(n, 0.3), [mod1(i, 3) for i in 1:n], [mod1(i, 3) + i % 3 for i in 1:n])),
+    (LK.written_after_the_sum, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.offsets, :q, n -> ([0.3], series(n + 2), 3)),
+    (LK.offsets, :y, n -> ([0.3], series(n + 2), 3)),
+    (LK.two_results, :q, n -> ([0.3, -0.4, 0.9], series(n), [mod1(2i, 3) for i in 1:n])),
+    (LK.difference_of_two, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.inner_runs_again, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.inner_runs_again, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.branch_in_loop, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.branch_in_loop, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.assigned_in_branch, :q, n -> ([0.3], series(n))),
+    (LK.assigned_in_branch, :y, n -> ([0.3], series(n))),
+    (LK.checks_in_loop, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.checks_in_loop, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.checks_inbounds, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.rules_in_loop, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.rules_in_loop, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.rule_of_the_same, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.rules_of_the_same, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.branch_reads_earlier, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.scan_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
+    (LK.scan_ar1, :z, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
+    (LK.scan_ar1, :mu, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
+    (LK.scan_gather, :sd, n -> ([0.5, 1.2], series(n), [mod1(i, 2) for i in 1:n])),
+    (LK.scan_gather, :z, n -> ([0.5, 1.2], series(n), [mod1(i, 2) for i in 1:n])),
+    (LK.scan_from_whole, :theta, n -> ([0.5, 1.2], series(n))),
+    (LK.scan_walk, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.scan_walk, :z, n -> ([0.3, 0.4], series(n))),
+    (LK.scan_two, :q, n -> ([0.3, 0.4], series(n) ./ 2, series(n, 0.3) ./ 2)),
+    (LK.scan_two, :y, n -> ([0.3, 0.4], series(n) ./ 2, series(n, 0.3) ./ 2)),
+]
+moved_by(x::Number, i, h) = x + h
+moved_by(x::Vector, i, h) = (x = copy(x); x[i] += h; x)
+central(f, args, k; h = 1e-5) = map(args[k] isa Number ? 1 : eachindex(args[k])) do i
+    at(h) = f((j == k ? moved_by(a, i, h) : a for (j, a) in enumerate(args))...)
+    (at(h) - at(-h)) / 2h
+end
+near(a, b, tolerance) = all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
+bytes_of(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
+
+# The core makes every array anew where a branch gives several names and one arm
+# always throws, also in a kernel written that way by hand.
+const NOT_REUSED = (LK.checks_in_loop,)
+@testset "loops: $(kernel.want_names[1]) of $k, in $active" for (k, (kernel, active, inputs)) in enumerate(LOOPS)
+    ours = prepare(gradient_kernel(kernel; active, want = :lp))
+    density = prepare(extract(kernel; want = :lp))
+    enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)
+    at = findfirst(==(active), kernel.have_names)
+    for n in LENGTHS
+        args = inputs(n)
+        value, slope = ours(args...)
+        reference, slopes = enzyme(args...)
+        @test near(value, reference, 1e-13) && near(slope, slopes, 1e-11)
+        @test near(slope, central(density, args, at), 1e-6)
+        @test typeof(slope) == typeof(args[at])
+        reused = prepare_nonallocating(gradient_kernel(kernel; active, want = :lp), args...)
+        # The core takes `log(exp(x))` as `x` in one of the two programs only.
+        again, slopes = reused(args...)
+        @test near(again, value, 1e-13) && near(slopes, slope, 1e-12)
+        @test bytes_of(reused, args) == 0 broken = kernel in NOT_REUSED
+    end
+end
+
+@testset "loops: no pass, and what is not a number" begin
+    f(kernel, active) = prepare(gradient_kernel(kernel; active, want = :lp))
+    none = Float64[]
+    @test f(LK.log_inside, :q)([0.3, 0.4], none) == (0.1, [0.0, 0.0])
+    @test f(LK.two_sums, :y)([0.3, 0.4], none) == (0.5, none)
+    @test f(LK.latent_walk, :z)(none, none) == (0.0, none)
+    @test f(LK.smoothing, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
+    @test f(LK.every_second, :q)([0.3, 0.4], none) == (0.3, [1.0, 0.0])
+    @test f(LK.rules_of_the_same, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
+    # The other loop of this one has three passes.
+    @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
+    # An infinite factor of a sum over no passes.
+    @test f(LK.observed_ar1, :q)([0.3, 0.4, -800.0], [1.0]) == (0.0, zeros(3))
+    y = series(5)
+    y[3] = NaN
+    value, slope = f(LK.observed_ar1, :q)([0.3, 0.4, 0.1], y)
+    @test isnan(value) && all(isnan, slope)
+    value, slope = f(LK.latent_walk, :z)(series(5), y)
+    @test isnan(value) && all(isnan, slope[1:3]) && !any(isnan, slope[4:5])
+end
+
+@testset "loops: whole numbers do not wrap around, and Float32 stays" begin
+    of(kernel, args...) = prepare(gradient_kernel(kernel; active = :theta,
+        types = NamedTuple{Tuple(kernel.have_names[2:end])}(map(typeof, args))))(0.5, args...)
+    @test of(LK.counted, fill(Int32(2)^30, 4)) == (2.0^31, 2.0^32)
+    @test of(LK.counted, fill(0xff, 2)) == (255.0, 510.0)
+    @test of(LK.counted_twice, fill(Int32(50_000), 2), fill(Int32(50_000), 2)) == (2.5e9, 5e9)
+    @test of(LK.counted_twice, fill(0xff, 2), fill(0xff, 2)) == (65025.0, 130050.0)
+    q, y = Float32[0.3, 0.4], Float32.(series(20))
+    value, slope = prepare(gradient_kernel(LK.single; active = :q))(q, y)
+    reference, slopes = ad_value_and_gradient_kernel(LK.single, AutoEnzyme(); active = :q, want = :lp)(q, y)
+    @test (value, slope) isa Tuple{Float32,Vector{Float32}}
+    @test near(value, reference, 1.0f-5) && near(slope, slopes, 1.0f-5)
+end
+
+@testset "scans: no step, one length, and whole numbers" begin
+    f(kernel, active; types...) = prepare(gradient_kernel(kernel; active, want = :lp, types = (; types...)))
+    none = Float64[]
+    @test f(LK.scan_two, :q)([0.3, 0.4], none, none) == (0.0, [0.0, 0.0])
+    @test f(LK.scan_two, :y)([0.3, 0.4], none, none) == (0.0, none)
+    # The initial value is the only entry.
+    @test f(LK.scan_walk, :q)([0.3, 0.4], [0.5])[2] ≈ [0.2 + cos(0.3), 0.0]
+    # A read that no step makes does not fail.
+    @test f(LK.scan_ar1, :q)([0.3, 0.4, 0.1], none, none, [7]) == (0.0, zeros(3))
+    @test_throws DimensionMismatch f(LK.scan_two, :q)([0.3, 0.4], [1.0, 2.0], [1.0, 2.0, 3.0])
+    @test f(LK.scan_of_sums, :theta; y = Vector{Int32})(0.5, fill(Int32(2)^30, 5)) == (5 * 2.0^30, 10 * 2.0^30)
+end
+
+@testset "loops: the steps are written once, and sums need one loop" begin
+    source(kernel, active) = string([r.source for r in gradient_kernel(kernel; active, want = :lp).graph.recipes])
+    loops(kernel, active) = length(collect(eachmatch(r"for ", source(kernel, active))))
+    @test loops(LK.observed_ar1, :q) == 1
+    @test loops(LK.observed_walk, :y) == 1
+    @test loops(LK.smoothing, :q) == 2
+    # An array written once for each entry is its own record.
+    @test !occursin("_kept", source(LK.latent_ar1, :q))
+end
+
+@testset "loops: what is refused, and why" begin
+    message(kernel, active = :q) = try
+        gradient_kernel(kernel; active)
+        "nothing"
+    catch e
+        e isa GradientError ? sprint(showerror, e) : rethrow()
+    end
+    @test occursin("while", message(LK.while_loop))
+    @test occursin("break", message(LK.stops_early))
+    @test occursin("number of passes depends", message(LK.counted_by_input))
+    @test occursin("number of passes depends", message(LK.chosen_by_input))
+    @test occursin("number of passes depends", message(LK.counts_entries))
+    for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
+        @test message(kernel) != "nothing"
+    end
+    @testset "what a write has changed" for (kernel, active) in ((LK.written_around_the_sum, :q), (LK.branch_reads_changed, :q),
+            (LK.branch_reads_changed, :y), (LK.branch_without_loop, :q), (LK.inner_reads_changed, :q),
+            (LK.whole_reads_changed, :q), (LK.product_reads_changed, :q))
+        @test occursin("written over", message(kernel, active))
+    end
+    @test occursin("another value may share", message(LK.shares_memory))
+    @test occursin("another value may share", message(LK.shares_after_branch))
+    @test occursin("carries the array `v`", message(LK.shares_in_loop))
+end
+
+@testset "loops: several arrays from one loop" begin
+    D = parentmodule(gradient_kernel)
+    # On the way back too, where a call that is there already is not written again.
+    for forward in (true, false)
+        b = D.Builder(LoopKernels)
+        b.forward = forward
+        push!(b.used, :y)
+        b.types[:y] = Vector{Float64}
+        n = D.write!(b, length, :y)
+        both = D.filled!(b, [:root, :twice], (Float64, Float64), n) do body, k
+            x = D.write!(body, getindex, :y, k)
+            Any[D.write!(body, sqrt, x), D.write!(body, *, x, 2)]
+        end
+        steps, atoms = D.written(b, D.Block(b.steps, both.atoms))
+        f = Base.eval(LoopKernels, Expr(:->, :y, Expr(:block, steps..., Expr(:tuple, atoms...))))
+        @test Base.invokelatest(f, [4.0, 9.0]) == ([2.0, 3.0], [8.0, 18.0])
+        @test Base.invokelatest(f, Float64[]) == (Float64[], Float64[])
+        @test count(s -> occursin("for ", string(s)), steps) == 1
+    end
+end
+
+@testset "loops: a check in a pass" begin
+    for active in (:q, :y), want in ((:lp, Symbol(active, :_bar)), Symbol(active, :_bar), :lp)
+        slope = prepare(gradient_kernel(LK.checks_in_loop; active); want)
+        slope([0.3, 0.4], [1.0, -1.0])
+        slope([0.3, 0.4], Float64[])
+        @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0, -1.0])
+        @test_throws ErrorException slope([0.3, 0.4], [1.0, 4.0, -1.0])
+        @test_throws ErrorException slope([0.3, 0.4], [-5.0, -1.0])
+    end
+    for want in ((:lp, :q_bar), :q_bar, :lp)
+        slope = prepare(gradient_kernel(LK.checks_inbounds; active = :q); want)
+        @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0])
+        @test_throws ArgumentError slope([0.3, 0.4], [1.0, -6.0])
+    end
+end

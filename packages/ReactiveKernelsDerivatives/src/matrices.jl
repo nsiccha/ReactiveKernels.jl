@@ -56,7 +56,7 @@ entry_of(c::Number, places...) = c
 entry_of(c::AbstractArray, places...) = c[places...]
 
 # The plain matrix of the size of `x` with `c` at each place.
-ReactiveKernels.@traceable all_entries(x, c) = add_all!(zeros(eltype(x), size(x, 1), size(x, 2)), c)
+ReactiveKernels.@traceable all_entries(x, c) = add_entries!(zeros(eltype(x), size(x, 1), size(x, 2)), c)
 # `A + s * I`.
 ReactiveKernels.@traceable shifted(A, s) = add_to_diagonal!(identity.(A), s, LinearAlgebra.checksquare(A))
 # `A .+ s .* Matrix(I, rows, columns)`.
@@ -68,8 +68,8 @@ ReactiveKernels.@traceable unit_matrix(T, rows, columns) = add_to_diagonal!(zero
 # `Matrix{T}(s * I, rows, columns)`, which has zeros beside the diagonal for any `s`.
 ReactiveKernels.@traceable scaled_unit(T, rows, columns, s) = add_to_diagonal!(zeros(T, rows, columns), s)
 # The structured matrix `x` as a plain one.
-ReactiveKernels.@traceable dense(x) = add_all!(zeros(eltype(x), size(x, 1), size(x, 2)), x)
-function add_all!(out, c)
+ReactiveKernels.@traceable dense(x) = add_entries!(zeros(eltype(x), size(x, 1), size(x, 2)), x)
+function add_entries!(out, c)
     out .+= c
     out
 end
@@ -282,6 +282,8 @@ from_lower(A) = Symmetric(A, :L)
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
     from_lower, checked_symmetric, diagonal, dense, unit_matrix, scaled_unit, transposed_times])
+# These give arrays of their own, so what they read may be written into afterwards.
+append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, transposed_times])
 
 # --- from the author's calls to steps ----------------------------------------------------
 
@@ -449,7 +451,6 @@ end
 # `y` with entries of the type `T`.
 with_entries!(b::Builder, T::Type, y) = eltype(atom_type(b, y)) === T ? y :
     call!(b, T, type_name(T), Any[y]; dotted = true)
-type_name(T::Type) = GlobalRef(parentmodule(T), nameof(T))
 
 # The matrix that the factorization `C` reads, and a triangle of it that a cotangent
 # can be given to. That need not be the triangle `C` holds: of a symmetric matrix
@@ -510,9 +511,22 @@ struct Fresh
     expression::Any
     type::Type
 end
-added(new, c::Fresh, args) = added(new, Update(GlobalRef(@__MODULE__, :add_all!)), Any[c.expression])
+added(new, c::Fresh, args) = added(new, Update(GlobalRef(@__MODULE__, :add_entries!)), Any[c.expression])
 
 is_update(::Union{Update,FactorUpdate,Fresh}) = true
+
+# The same as a step of its own, in a statement with loops: a later write there may change
+# what the call reads, so it does not wait for the other parts.
+function update_now!(w::Sweep, x::Symbol, c, args)
+    b, parts = w.b, Tuple{Any,Vector{Any}}[(c, args)]
+    new = start_of_total(b, x, nothing, parts)
+    foreach(((c, args),) -> new = added(new, c, args), parts)
+    name = fresh!(b, string(x, "_bar"))
+    b.types[name] = total_type(b.types[x])
+    shaped_like!(b, name, x)
+    push!(b.steps, Written(name, new, true))
+    give!(w, x, name)
+end
 
 # What the cotangents of `x` are added to: one of them that is a new array, or an
 # array of zeros, or the sum of those that are whole. Takes the first out of `entries`.
@@ -524,7 +538,7 @@ function start_of_total(b::Builder, x::Symbol, whole, entries = nothing)
     if is_structured(T)
         zeros_ = Expr(:call, GlobalRef(Base, :zeros), Expr(:call, GlobalRef(Base, :eltype), x),
             Expr(:call, GlobalRef(Base, :size), x, 1), Expr(:call, GlobalRef(Base, :size), x, 2))
-        return whole === nothing ? zeros_ : added(zeros_, Update(GlobalRef(@__MODULE__, :add_all!)), Any[whole])
+        return whole === nothing ? zeros_ : added(zeros_, Update(GlobalRef(@__MODULE__, :add_entries!)), Any[whole])
     end
     whole === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) : computed_anew(b, x, whole)
 end

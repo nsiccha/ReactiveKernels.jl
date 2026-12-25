@@ -5,7 +5,8 @@
 """
 A value whose derivatives are known: `partials[k]` is that in `args[k]`, or
 `nothing` where none is needed. It stands behind the steps that compute them, and
-writes nothing itself. The reverse stops here and does not look at those steps.
+writes nothing itself. The reverse stops here: the step that gives the value is the
+rule's own, and is not run backwards.
 """
 struct Known
     name::Symbol
@@ -20,10 +21,9 @@ only_gives_its_result(::Builder, ::Known) = nothing
 function hand_back!(w::Sweep, s::Known)
     b = w.b
     c = total!(w, s.name)
-    # The steps that made the value get nothing.
-    delete!(w.whole, s.name)
-    delete!(w.entries, s.name)
     c === nothing && return
+    # The step beside it is not run backwards, but one elsewhere would be.
+    w.inside === nothing || s.name in w.inside.own || refuse("the value `", s.name, "` of a rule apart from its derivatives")
     T = eltype(b.types[s.name])
     for (x, p) in zip(s.args, s.partials)
         is_active(b, x) && p !== nothing || continue
@@ -34,7 +34,7 @@ end
 
 # The same steps without a gradient in them.
 quiet(b::Builder) = Builder(b.mod, b.types, Set{Symbol}(), b.bindings, b.definitions, b.own, b.used,
-    b.calls, b.axes, b.parent, b.sizes, b.steps, true)
+    b.calls, b.axes, b.parent, b.sizes, b.steps, true, b.apart)
 
 "The call `rule(args...)` of an owned rule into which a gradient flows, with a dot or without."
 function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any}, dotted::Bool)
@@ -55,6 +55,7 @@ end
 function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any})
     flags = Tuple(is_active(b, a) for a in args)
     cut = rule_cut(rule, flags)
+    before = length(b.steps)
     q = quiet(b)
     names, types = Dict{Symbol,Any}(zip(cut.names, args)), Dict{Symbol,Type}()
     for step in cut.steps
@@ -75,10 +76,12 @@ function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any})
     end
     results = Any[names[n] for n in cut.results]
     value, partials = results[1], results[2:end]
-    # A graph can return an operand or a number as it is; the value needs its own name.
-    value isa Symbol && !any(a -> a === value, args) || (value = write!(q, identity, value))
-    known!(b, value, ref, args, Any[flag ? popfirst!(partials) : nothing for flag in flags])
+    known!(b, own_name!(b, value, before), ref, args, Any[flag ? popfirst!(partials) : nothing for flag in flags])
 end
+
+"`value` under a name that a step after the first `before` gave: not a number, an operand or a step of the author's."
+own_name!(b::Builder, value, before::Int) =
+    any(s -> value in results_of(s), @view b.steps[before+1:end]) ? value : over_entries!(quiet(b), identity, value)
 
 "Let the gradient flow through `value` by its known derivatives, from here on."
 function known!(b::Builder, value::Symbol, ref, args::Vector{Any}, partials::Vector{Any})
@@ -106,6 +109,7 @@ function operation!(b::Builder, op, args::Vector{Any}, n::Int)
         n > 1 && Meta.isexpr(body, :tuple, n) && return Any[lower!(b, inside, a) for a in body.args]
         lower!(b, inside, body)
     end
+    value isa Parts && n > 1 && return Any[part(value, k) for k in 1:n]
     n == 1 ? Any[value] : Any[write!(b, getindex, value, k) for k in 1:n]
 end
 

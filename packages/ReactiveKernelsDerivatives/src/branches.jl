@@ -13,6 +13,7 @@ never(b::Builder, a) = a isa Symbol && b.types[a] === Union{}
 
 # Two checks as one, and a value that waits for a check.
 both!(b::Builder, x, y) = x === nothing ? y : y === nothing || never(b, x) ? x : never(b, y) ? y : write!(b, after, x, y; base = :check)
+checked!(b::Builder, p::Parts, check) = never(b, check) ? check : like(p, Any[checked!(b, a, check) for a in p.atoms])
 function checked!(b::Builder, value, check)
     check === nothing || never(b, value) ? value : never(b, check) || value === nothing ? check : begin
         name = write!(b, after, value, check; base = value isa Symbol ? value : :v)
@@ -42,9 +43,14 @@ function lower_statement!(b::Builder, s::Scope, ex)
         arms = head === :&& ? (args[end], nothing) : (nothing, args[end])
         return choice!(b, s, condition, arms...; value = false)
     elseif head === :macrocall
-        return lower_statement!(b, s, macroexpand(s.mod, ex))
+        return lower_statement!(b, s, without_macro(s, ex))
     elseif head === :let
         return lower_let!(lower_statement!, b, s, args)
+    elseif head === :local
+        assigned = filter(a -> Meta.isexpr(a, :(=), 2), args)
+        return foldl((check, a) -> both!(b, check, lower_statement!(b, s, a)), assigned; init = nothing)
+    elseif head === :for || head === :while
+        return lower_loop!(b, s, ex)
     elseif head in (:call, :ref) || head === :. && length(args) == 2 && Meta.isexpr(args[2], :tuple)
         before = length(b.steps)
         result = lower!(b, s, ex)
@@ -56,8 +62,9 @@ function lower_statement!(b::Builder, s::Scope, ex)
         needed = live(Block(b.steps, Any[result]))
         return any(step -> can_throw(b, step), needed) ? write!(b, after, nothing, result; base = :check) : nothing
     end
-    lower!(b, s, ex)
-    nothing
+    # `x = for ... end` gives `x` the check of the loop.
+    result = lower!(b, s, ex)
+    result isa Symbol && (never(b, result) || b.types[result] === Nothing) ? result : nothing
 end
 
 # What the compiler knows about a step. A dotted one makes a new array and else does
@@ -91,14 +98,23 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         result = value ? lower!(arm, inside, ex) : lower_statement!(arm, inside, ex)
         (; b = arm, names = inside.names, result)
     end
+    foreach(arm -> only_computes(arm.b.steps), arms)
     # What the arms give, one pair of atoms for each name of the branch.
     names, pairs = Symbol[], Any[]
     foreach(arm -> remember_sizes!(b, arm.b), arms)
     function give(base, atoms)
+        if any(a -> a isa Parts, atoms)
+            # Each part of a tuple is a result of its own.
+            any(a -> never(b, a), atoms) || same_parts(atoms...) ||
+                refuse("a branch that gives a tuple written there or one that was made elsewhere")
+            whole = atoms[1] isa Parts ? atoms[1] : atoms[2]
+            of(a, k) = a isa Parts ? a.atoms[k] : a
+            return like(whole, Any[give(name, map(a -> of(a, k), atoms)) for (k, name) in enumerate(part_names(base, whole))])
+        end
         # In the cell of a plate, one arm can give the same in every cell.
         cells = findfirst(a -> a isa Each, atoms)
-        like = cells === nothing ? nothing : size_name(b, atoms[cells].name)
-        like === nothing || (atoms = map((arm, a) -> never(b, a) ? a : in_all_cells!(arm.b, a, like), arms, atoms))
+        every = cells === nothing ? nothing : size_name(b, atoms[cells].name)
+        every === nothing || (atoms = map((arm, a) -> never(b, a) ? a : in_all_cells!(arm.b, a, every), arms, atoms))
         types = Type[atom_type(b, a) for a in atoms]
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
@@ -107,8 +123,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         note_axes!(b, name, atoms)
         push!(names, name)
         push!(pairs, atoms)
-        like === nothing && return name
-        b.parent[name] = like
+        every === nothing && return name
+        b.parent[name] = every
         Each(name)
     end
     ends = map(arm -> never(b, arm.result), arms)
@@ -148,6 +164,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         Block(arm.b.steps, Any[is_active(b, pair[k]) ? sized!(arm.b, pair[k], arm.b.sizes) : pair[k] for pair in pairs], arm.b.sizes)
     end
     push!(b.steps, Choice(names, condition, blocks...))
+    made_by!(b, last(b.steps))
     result
 end
 "What is known of the sizes of the arrays made in `arm`: the way back through it reads them too."
@@ -173,26 +190,29 @@ end
 # The cotangents of the results are known only later, unless they are numbers in
 # the source. A branch that is read for one number gives its derivatives, and the
 # cotangent is multiplied in afterwards. Any other runs a second time, where the
-# cotangents are known.
+# cotangents are known. So does every branch in a loop, whose passes may run back in
+# a loop of their own.
 function hand_back!(w::Sweep, s::Choice)
     b = w.b
-    given = findall(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names)
+    given = findall(n -> has_cotangent(w, n), s.names)
     cotangents = Any[k in given ? total!(w, s.names[k]) : nothing for k in eachindex(s.names)]
     later = !all(k -> cotangents[k] isa Number, given)
-    once = !later || length(given) == 1 && is_number(b.types[s.names[only(given)]])
+    once = w.inside === nothing && (!later || length(given) == 1 && is_number(b.types[s.names[only(given)]]))
     factor = once && later ? cotangents[only(given)] : nothing
     factor === nothing || (cotangents[only(given)] = 1)
     parent = once ? sizes_known_before(b, s) : b.parent
+    forward = s
     s = once ? s : Choice(Symbol[], s.condition, again(s.yes), again(s.no))
     arms = map((s.yes, s.no)) do block
-        arm = Sweep(nested(b, block.steps, copy(parent)))
+        steps = copy(block.steps)
+        arm = Sweep(nested(b, block.steps, copy(parent)), inside_arm(w, forward, steps))
         made = Set{Symbol}(n for step in block.steps for n in results_of(step))
         # An arm that throws has no way back, and its error stands for every result.
         k = findfirst(a -> never(b, a), block.results)
         thrown = k === nothing ? nothing : block.results[k]
         if thrown === nothing
             foreach((a, c) -> c === nothing || give!(arm, a, c), block.results, cotangents)
-            backwards!(arm, copy(block.steps))
+            backwards!(arm, steps)
         end
         once || empty!(block.results)
         arm, made, thrown
@@ -213,7 +233,8 @@ function hand_back!(w::Sweep, s::Choice)
         part = factor === nothing ? n : scaled_slope!(b, eltype(T), factor, n)
         index === nothing ? give!(w, x, part) : give_entry!(w, x, part, outside)
     end
-    once || isempty(s.names) || push!(b.steps, s)
+    # An arm that only adds to the shadow of an array gives nothing, and still has to run.
+    once || isempty(s.names) && isempty(stored_arrays((s,))) || push!(b.steps, s)
     nothing
 end
 

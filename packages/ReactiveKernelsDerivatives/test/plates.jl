@@ -22,6 +22,15 @@ const V, M = Vector{Float64}, Matrix{Float64}
     end
     lp::Float64 = sum(cells) - length(y) * q[2]
 end
+# Without a cell, what the cells share is divided by all the same.
+@kernel divided_by_shared(q::V, y::V) = begin
+    a, b = q[1], q[2]
+    cells = plate(y) do yi
+        t = a * b
+        (yi - a) / t
+    end
+    lp::Float64 = sum(cells) + b
+end
 @kernel linear(q::V, X::M, y::V) = begin
     s = exp(q[end])
     eta = X * q[1:end-1]
@@ -126,6 +135,32 @@ end
         plain ? yi * q[1] : q[2]
     end
     lp::Float64 = sum(cells)
+end
+# The cells are those of an array with a gradient, and what stands beside them has
+# none: a number written in a side, or what stands for the cells where there are none.
+@kernel literal_in_an_arm(q::V, plain::Bool) = begin
+    cells = plate(q) do qi
+        plain ? qi * 2 : 0.0
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel impossible(q::V, valid::Bool) = begin
+    cells = plate(q) do qi
+        valid ? -qi^2 / 2 : -Inf
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel data_in_an_arm(q::V, w::V, plain::Bool) = begin
+    cells = plate(q) do qi
+        plain ? qi * w[1] : qi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel same_number(q::V, w::V) = begin
+    cells = plate(q) do qi
+        log(w[1])
+    end
+    lp::Float64 = sum(cells) + q[1]
 end
 # No gradient flows through this condition, so both sides may be computed.
 @kernel within(q::V, y::V) = begin
@@ -408,6 +443,13 @@ end
     check(Plates.zipped_and_whole, toy(4, 0.4); name = "zipped and captured")
     check(Plates.shared_branch, [0.3, -0.2], y, true; name = "a shared branch, first side")
     check(Plates.shared_branch, [0.3, -0.2], y, false; name = "a shared branch, second side")
+    for plain in (true, false)
+        side = plain ? "first side" : "second side"
+        check(Plates.literal_in_an_arm, toy(4, 0.4), plain; name = "a number in an arm, $side")
+        check(Plates.data_in_an_arm, toy(4, 0.4), [0.7, 0.2], plain; name = "data in an arm, $side")
+    end
+    check(Plates.impossible, toy(4, 0.4), true; name = "`-Inf` in an arm")
+    check(Plates.same_number, toy(4, 0.4), [0.7]; name = "one number without a gradient for all cells")
     check(Plates.shared_in_an_arm, [0.3, -0.2], y, true; name = "shared work in an arm, first side")
     check(Plates.shared_in_an_arm, [0.3, -0.2], y, false; name = "shared work in an arm, second side")
     check(Plates.first_of_another, [0.3], y, [0.4]; name = "the first entry of another array")
@@ -462,10 +504,17 @@ end
         @test call(Plates.shared_in_an_arm, q, Float64[], plain) == (0.0, [0.0, 0.0])
     end
     @test call(Plates.shared_branch, [Inf, NaN], Float64[], true) == (0.0, [0.0, 0.0])
+    # The cells are those of `q` itself, and `w[1]` is not there.
+    for plain in (true, false)
+        @test call(Plates.literal_in_an_arm, Float64[], plain) == (0.0, Float64[])
+        @test call(Plates.data_in_an_arm, Float64[], Float64[], plain) == (0.0, Float64[])
+    end
+    @test call(Plates.impossible, [0.3, -0.2], false) == (-Inf, [0.0, 0.0])
     @test call(Plates.shared_array, [Inf, 1.0], Int[], Float64[]; types = (; group = Vector{Int})) == (0.0, [0.0, 0.0])
     @test call(Plates.owned_rule, [0.3, Inf], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.outer_log_scale, [0.3, 800.0], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.constant_scale, [0.3], Float64[]) == (0.0, [0.0])
+    @test call(Plates.divided_by_shared, [0.3, 0.7], Float64[]) == (0.7, [0.0, 1.0])
     @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])
     @test_throws BoundsError call(Plates.first_of_another, [0.3], [1.0], Float64[])
     # Then `q` need not have the entries either that the cells would read.

@@ -10,16 +10,29 @@ struct Sweep
     whole::Dict{Symbol,Vector{Any}}
     # Cotangents of single entries, each with the entries' index.
     entries::Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}
+    # What it knows of the statement with loops it stands in (`loops_reverse.jl`).
+    inside::Any
 end
-Sweep(b::Builder) = Sweep(b, Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}())
+Sweep(b::Builder, inside = nothing) =
+    Sweep(b, Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}(), inside)
 
 give!(w::Sweep, x, ::Nothing) = nothing
 function give!(w::Sweep, x, c)
+    is_active(w.b, x) && w.inside !== nothing && x in w.inside.shadows.written && return give_written!(w, x, c)
     is_active(w.b, x) && push!(get!(Vector{Any}, w.whole, x), c)
     nothing
 end
-give_entry!(w::Sweep, x, c, index::Vector{Any}) =
-    (is_active(w.b, x) && push!(get!(Vector{Tuple{Any,Vector{Any}}}, w.entries, x), (c, index)); nothing)
+function give_entry!(w::Sweep, x, c, index::Vector{Any})
+    is_active(w.b, x) || return
+    w.inside !== nothing && is_update(c) && return update_now!(w, x, c, index)
+    if is_shadowed(w, x)
+        one = all(i -> atom_type(w.b, i) <: Integer, index)
+        push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))
+        return
+    end
+    push!(get!(Vector{Tuple{Any,Vector{Any}}}, w.entries, x), (c, index))
+    nothing
+end
 
 # --- numbers and products, with what is known left out --------------------------------
 
@@ -268,6 +281,11 @@ end
 function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
+    if w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+        x in w.inside.shadows.handed_on && refuse("the gradient of `", x, "` handed back twice")
+        push!(w.inside.shadows.handed_on, x)
+        whole = Any[w.inside.shadows.names[x]; whole]
+    end
     sum_ = isempty(whole) ? nothing : foldl((a, c) -> plus!(b, eltype(b.types[x]), a, c), whole)
     entries = get(w.entries, x, nothing)
     entries === nothing && return sum_
@@ -285,22 +303,36 @@ function total!(w::Sweep, x::Symbol)
     name
 end
 
+has_cotangent(w::Sweep, x) = haskey(w.whole, x) || haskey(w.entries, x) ||
+    w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+
 "Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
+    # What gives the value of a rule is the rule's own step, of whatever kind.
+    known = Set{Symbol}(s.name for s in steps if s isa Known)
     for s in Iterators.reverse(steps)
+        any(in(known), results_of(s)) && continue
+        before = length(w.b.steps)
         if s isa Choice
-            any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
+            any(n -> has_cotangent(w, n), s.names) && hand_back!(w, s)
         elseif s isa Known
             hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             hand_back_unfactored!(w, s) && continue
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
+        elseif s isa Union{Region,Loop,Store}
+            hand_back!(w, s)
         end
+        # (A loop looks at what its passes read itself.)
+        w.inside !== nothing && s isa Union{Statement,Choice,Known} && check_reads(w, s, before)
     end
 end
 
 function hand_back!(w::Sweep, s::Statement, c)
+    # What such an array holds at first does not move.
+    any(f -> f === s.f, (zeros, ones, similar)) && return
+    s.f === fill && return give!(w, s.args[1], summed!(w.b, eltype(w.b.types[s.name]), filled!(w.b, s.name, c)))
     types = Type[atom_type(w.b, a) for a in s.args]
     # `Matrix(s * I, n, n)` makes an array of numbers alone.
     s.dotted || !is_array(w.b.types[s.name]) && all(T -> is_number(T) || T <: Type, types) ?
@@ -319,6 +351,7 @@ function entry_rule!(w::Sweep, s::Statement, c)
         is_active(b, y) && hand_entries!(w, s, y, select!(b, T, condition, 0, c))
         return
     end
+    # `in_each.(like, value)` has the entries of `value`; of `like` it has only the size.
     s.f === in_each && return hand_entries!(w, s, s.args[2], c)
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
@@ -332,9 +365,11 @@ function entry_rule!(w::Sweep, s::Statement, c)
 end
 
 # A number that the elementwise step `s` read for every entry collects all of them.
+# What has no gradient, such as a number written in the source, collects nothing.
 hand_entries!(w::Sweep, s, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s, x, c)
     b = w.b
+    is_active(b, x) || return
     is_array(b.types[s.name]) && (c = over_axes!(w, s, x, c))
     atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])

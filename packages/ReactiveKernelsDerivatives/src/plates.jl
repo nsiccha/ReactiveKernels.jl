@@ -30,6 +30,7 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     # A tuple beside an array has a say in the number of cells too.
     over = Any[a for (k, a) in enumerate(inputs) if !(k in plate_parts(r).shared) && !is_number(atom_type(b, a))]
     length(over) == 1 && is_array(atom_type(b, only(over))) && shaped_like!(b, name, only(over))
+    inputs = Any[whole!(b, a) for a in inputs]
     push!(b.steps, Written(name, Expr(:call, bound!(b, string("plate_of_", name), kernel), inputs...), false))
     true
 end
@@ -117,6 +118,8 @@ end
 # A step can stand in another's operands, where it gives several values at once.
 arrays_read(b::Builder, a) = a isa Symbol && is_array(b.types[a]) ? Symbol[a] : Symbol[]
 arrays_read(b::Builder, s::Statement) = reduce(vcat, (arrays_read(b, a) for a in s.args); init = Symbol[])
+# Such a statement would have to run in a branch of its own.
+needs_a_cell(b::Builder, s::Region, like) = refuse("a loop in the cell of a plate")
 needs_a_cell(b::Builder, s::Choice, like) =
     any(block -> any(step -> needs_a_cell(b, step, like), block.steps), (s.yes, s.no))
 # An array with an entry for each cell has none without a cell.
@@ -132,6 +135,8 @@ cannot_fail(b::Builder, s::Statement) = pure_nothrow(s.f,
 function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     some, none = nested(b), nested(b)
     foreach(q -> recipe!(some, cell, values, q), recipes)
+    # Also one that all cells share, if it reads what waits for a cell.
+    any(s -> s isa Region, some.steps) && refuse("a loop in the cell of a plate")
     remember_sizes!(b, some)
     made = Set{Symbol}(n for s in some.steps for n in results_of(s))
     # What the branch gives: the names inside it, those outside, and what stands
@@ -153,7 +158,7 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     ids = [canon_id(cell.graph, v.id) for q in recipes for v in q.outputs]
     # The core multiplies instead of dividing by `exp(t)` if it sees the `exp`. This
     # may follow the branch: it never throws. `t` always comes through the branch, also
-    # from outside the plate: without a cell it is 0 there, and `exp(t)` is not infinite.
+    # from outside the plate: without a cell it is 1 there, and `exp(t)` is not infinite.
     powers = Dict{Any,Any}()
     for id in ids
         s = get(b.definitions, whole(values[id]), nothing)
@@ -162,10 +167,12 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     end
     for id in ids
         haskey(powers, id) && continue
-        a = values[id]
-        is_made(whole(a)) || continue
-        values[id] = a isa Each ? Each(through(a.name)) : through(a)
-        a isa Each && shaped_like!(b, values[id].name, like)
+        # A tuple comes through part by part.
+        values[id] = with_leaves(values[id], map(leaves(values[id])) do a
+            is_made(whole(a)) || return a
+            a isa Each || return through(a)
+            Each(shaped_like!(b, through(a.name), like))
+        end)
     end
     if !isempty(names)
         results = Any[is_active(b, a) ? sized!(some, a, some.sizes) : a for a in given]
@@ -179,10 +186,11 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     end
 end
 
-# What stands for a value of type `T` where `like` is empty. Nobody reads it.
+# What stands for a value of type `T` where `like` is empty: 1 for a number. The way
+# back divides a sum of no entries by it, and 0 / 0 would be the gradient.
 function without_entries!(b::Builder, T::Type, like::Symbol)
     T === Union{} && refuse("work that the cells of a plate share and that always throws")
-    is_number(T) && zero(T) isa T && return zero(T)
+    is_number(T) && one(T) isa T && return one(T)
     if is_array(T) && is_number(eltype(T))
         name = in_all_cells!(b, zero(eltype(T)), like)
         b.types[name] === T && return name

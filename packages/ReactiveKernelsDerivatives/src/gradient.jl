@@ -24,18 +24,29 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, kernels called
-from the kernel, and plates whose cells compute with numbers. Of linear algebra it
-covers `cholesky`, `rk_cholesky_lower`, `logdet` of a factorization or a triangle,
-`\\` with either, `diag`, `tr`, `LowerTriangular`, `UpperTriangular`, `Symmetric`,
-`Hermitian`, `Diagonal` and `A + s * I`; JavaScript and WebGPU have no form of the
-factorization and the triangles, and refuse a kernel with them.
+and a vector or a matrix, reads such as `effect[group]`, branches, tuples and
+named tuples, kernels called from the kernel, plates whose cells compute with
+numbers, and `for` loops over a range, `eachindex`, `enumerate`, `zip` or a vector.
+
+Of linear algebra it covers `cholesky`, `rk_cholesky_lower`, `logdet` of a
+factorization or a triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`,
+`UpperTriangular`, `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`; JavaScript
+and WebGPU have no form of the factorization and the triangles, and refuse a kernel
+with them.
+
+A loop may carry numbers from one pass to the next and write into arrays that its
+statement makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is
+data. So is that of a `scan`, whose carry and output are numbers. A loop whose
+number of passes depends on `active`, a `while` loop, `break` and a scan's
+`history` are refused.
 
 A plate that no gradient flows through can be any plate. In the others a cell can
 decide a branch for itself if no gradient flows through the branch and Julia proves
 that neither side throws, as for arithmetic and comparisons; what it proves can
-differ between Julia versions. Loops, scans, plates inside a cell, other branches of
-a cell, other factorizations and functions without a known derivative raise a
+differ between Julia versions. Loops, scans and plates inside a cell and other
+branches of a cell are refused.
+
+These, other factorizations and functions without a known derivative raise a
 [`GradientError`](@ref) that names them.
 
 The matrices of one elementwise expression must have one size, and so must the
@@ -116,6 +127,10 @@ function made_here(b::Builder, c, steps = b.steps)
     s isa Statement && return s.dotted || s.f in (transposed_times, *, \, solve_factored)
     any(steps) do s
         s isa Written && return s.new && s.name === c
+        if s isa Region
+            a = c in s.names ? s.results[findfirst(==(c), s.names)] : nothing
+            return a isa Symbol && count(==(a), s.results) == 1 && any(s -> s isa Written && s.new && s.name === a, s.steps)
+        end
         s isa Choice || return false
         # Made inside both arms, and handed out once. What an arm hands on from
         # outside may be handed out there as well.
@@ -167,16 +182,25 @@ function recipe!(b::Builder, p, values, r::Recipe)
     before = mark(b)
     results = try
         statement = recipe_statement(r)
+        any(a -> a isa Each, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
+            refuse("a loop in the cell of a plate")
         if statement !== nothing
             names = Dict{Symbol,Any}(zip(statement.names, inputs))
             for (name, value) in pairs(statement.captures)
                 names[name] = bound!(b, name, value)
             end
+            has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
+        elseif recipe_kind(r) === :scan && flows
+            Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) === :plate
             Any[plate!(b, r, inputs)]
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
+        elseif !ismissing(packed_names(r.op))
+            Any[Parts(inputs, packed_names(r.op))]
+        elseif destructured_element(r.op) !== nothing && only(inputs) isa Parts
+            Any[part(only(inputs), destructured_element(r.op))]
         elseif called_function(r.op) isa Union{Function,Type}
             f = called_function(r.op)
             Any[apply!(b, f, f isa Type ? type_name(f) : reference!(b, f), inputs, false)]
@@ -195,10 +219,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
     end
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
-        if isconcretetype(T) && atom_type(b, a) !== T
-            type = is_number(T) ? GlobalRef(parentmodule(T), nameof(T)) : bound!(b, :declared_type, T)
-            a = write!(b, convert, type, a)
-        end
+        isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
         values[canon_id(p.graph, v.id)] = a
     end
 end
@@ -213,11 +234,12 @@ function take_back!(b::Builder, before)
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
-    if length(r.outputs) == 1
-        return Any[lower!(b, s, source)]
-    end
-    Meta.isexpr(source, :tuple, length(r.outputs)) || refuse("one expression with several results")
-    Any[lower!(b, s, a) for a in source.args]
+    names = Symbol[v.name for v in r.outputs]
+    value = has_loop(source) ? region!(b, s, source, names) : lower!(b, s, source)
+    length(names) == 1 && return Any[value]
+    never(b, value) && return Any[value for _ in names]
+    value isa Parts && length(value.atoms) >= length(names) || refuse("one expression with several results")
+    value.atoms[1:length(names)]
 end
 
 function bound!(b::Builder, name, value)
@@ -231,6 +253,7 @@ function bound!(b::Builder, name, value)
 end
 
 function called_whole!(b::Builder, r::Recipe, inputs)
+    inputs = Any[whole!(b, a) for a in inputs]
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
@@ -239,6 +262,7 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     name = fresh!(b, only_name(r))
     b.types[name] = T
     push!(b.steps, Written(name, Expr(:call, op, inputs...), false))
+    made_by!(b, last(b.steps))
     Any[name]
 end
 only_name(r::Recipe) = first(r.outputs).name

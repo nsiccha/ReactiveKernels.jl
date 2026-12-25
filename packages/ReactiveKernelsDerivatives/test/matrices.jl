@@ -561,3 +561,154 @@ end
     @test allocated(reusing, args) == 0
 end
 end
+
+# Loops that fill a matrix, or read the entries of a factor, and what must not wait there:
+# a later write can change what a cotangent is computed from.
+module LoopsAndMatrices
+using ReactiveKernels, LinearAlgebra
+const M, V = Matrix{Float64}, Vector{Float64}
+@kernel covariance_by_loop(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        n = length(y)
+        K = zeros(n, n)
+        for i in 1:n, j in 1:n
+            K[i, j] = exp(-abs2(m[i] - m[j])) + (i == j) * (1 + exp(y[1]))
+        end
+        C = cholesky(Symmetric(K))
+        -dot(y, C \ y) / 2 - logdet(C) / 2 + sum(A)
+    end
+end
+@kernel covariance_apart(A::M, m::V, y::V) = begin
+    K::M = begin
+        B = zeros(length(y), length(y))
+        for i in 1:length(y), j in 1:length(y)
+            B[i, j] = m[i] * m[j] + (i == j) * (2 + A[i, j]^2)
+        end
+        B
+    end
+    L = rk_cholesky_lower(K)
+    lp::Float64 = -sum(abs2, L \ y) / 2 - sum(log, diag(L))
+end
+@kernel entries_of_the_factor(A::M, m::V, y::V) = begin
+    L = cholesky(Symmetric(A)).L
+    u::V = begin
+        u = zeros(length(y))
+        for i in 1:length(y), j in 1:i
+            u[i] += L[i, j] * y[j]
+        end
+        u
+    end
+    t = sum(u .* m)
+    lp::Float64 = t^2 + sum(log, diag(L))
+end
+@kernel entries_of_a_plain_factor(A::M, m::V, y::V) = begin
+    L = rk_cholesky_lower(A)
+    u::V = begin
+        u = zeros(length(y))
+        for i in 1:length(y), j in 1:i
+            u[i] += L[i, j] * y[j]
+        end
+        u
+    end
+    t = sum(u .* m)
+    lp::Float64 = t^2 + sum(log, diag(L)) - sum(abs2, L \ y)
+end
+@kernel entries_of_a_symmetric(A::M, m::V, y::V) = begin
+    S = Symmetric(A, :L)
+    u::V = begin
+        u = zeros(length(y))
+        for i in 1:length(y), j in 1:length(y)
+            u[i] += S[i, j] * y[j]
+        end
+        u
+    end
+    t = sum(u .* m .^ 2)
+    lp::Float64 = t + dot(y, S * m)
+end
+@kernel beside_a_loop(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for yi in y
+            t += yi * m[1]
+        end
+        t + logdet(cholesky(Symmetric(A))) + sum(abs2, LowerTriangular(A) \ y) + tr(A) * m[1]
+    end
+end
+@kernel factor_in_a_loop(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for k in 1:3
+            t += logdet(cholesky(Symmetric(A))) * y[1] * k
+        end
+        t
+    end
+end
+@kernel view_then_write(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        B = copy(A)
+        S = Symmetric(B)
+        B[1, 1] = m[1]
+        sum(S * y)
+    end
+end
+@kernel solve_then_write(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        z = copy(y)
+        u = LowerTriangular(A) \ z
+        z[1] = m[1]
+        dot(u, z)
+    end
+end
+@kernel product_then_write(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        z = copy(y)
+        u = Symmetric(A) * z
+        z[1] = m[1]
+        dot(u, z)
+    end
+end
+@kernel factor_then_write(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        B = copy(A)
+        L = rk_cholesky_lower(B)
+        B[1, 1] = m[1]
+        sum(abs2, L \ y) + sum(sin, B)
+    end
+end
+@kernel sums_beside_a_loop(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        s = sum(A; dims = 1)
+        t = 0.0
+        for i in 1:length(y)
+            t += s[1, i] * y[i]
+        end
+        t + sum(s .* A) + sum(A .* m)
+    end
+end
+const KERNELS = (; covariance_by_loop, covariance_apart, entries_of_the_factor, entries_of_a_plain_factor, entries_of_a_symmetric,
+    beside_a_loop, factor_in_a_loop, factor_then_write, sums_beside_a_loop)
+end
+@testset "loops and matrices" begin
+symmetric_points(n) = ((A, m, y) = points_of(n); (Matrix(Symmetric(A)), m, y))
+@testset "$name, $n rows" for (name, kernel) in pairs(LoopsAndMatrices.KERNELS), n in (4, 1)
+    args = symmetric_points(n)
+    g, density = gradient_kernel(kernel; active = (:A, :m, :y)), prepare(extract(kernel; want = :lp))
+    value, slopes... = prepare(g)(args...)
+    f(args...) = density(args...)
+    @test value ≈ f(args...)
+    theirs = Tuple(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)[2])
+    @test all(close_to(a, b; tolerance = 1e-10) for (a, b) in zip(slopes, theirs))
+    # `rk_cholesky_lower(A)` takes no matrix with one entry moved.
+    by_differences = name in (:entries_of_a_plain_factor, :factor_then_write) ? (2:3) : (1:3)
+    @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), by_differences)
+    reusing = prepare_nonallocating(g, args...)
+    @test all(close_to(a, b; tolerance = 1e-13) for (a, b) in zip(Tuple(reusing(args...))[2:end], slopes))
+    reusing(args...)
+    # A loop and a factorization in one statement make their matrices anew.
+    name in (:covariance_apart, :entries_of_the_factor, :entries_of_a_plain_factor) && @test allocated(reusing, args) == 0
+end
+@testset "refused: $name" for (name, why) in (:view_then_write => "which another value may share",
+        :solve_then_write => "after the statement has written over them", :product_then_write => "after the statement has written over them")
+    @test_throws why gradient_kernel(getglobal(LoopsAndMatrices, name); active = (:A, :m, :y))
+end
+end
