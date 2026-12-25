@@ -371,8 +371,10 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         value = over_entries!(b, of_kind, array, value)
     else
         V <: AbstractArray && ndims(V) == ndims(T) && eltype(V) === eltype(T) || refuse("a write of a ", V, " into all of `", target, "`, a ", T)
-        # The entries of a range, which is still one after `copy` and computes in another way.
-        V <: AbstractRange && (value = copied!(b, value))
+        # The entries of a triangle, a range or a row `v'`, which is still one after `copy` and
+        # computes in another way: `x * Inf` leaves out the zeros of a `Diagonal`.
+        value = only(plain!(b, Any[value]))
+        V <: Union{AbstractRange,RowVector} && (value = copied!(b, value))
         # What a dot has just made is new. What a name has, two names would have after this.
         d, one_size = get(b.definitions, value, nothing), size_name(b, value) === size_name(b, array)
         d isa Statement && d.dotted && !any(a -> value in memory(b, a), held(s)) || (value = write!(b, copy, value; base = target))

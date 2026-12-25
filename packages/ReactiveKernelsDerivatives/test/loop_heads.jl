@@ -7,6 +7,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 
 module LoopHeads
 using ReactiveKernels
+using LinearAlgebra: Diagonal, LowerTriangular
 const V = Vector{Float64}
 const ROWS = NamedTuple[]
 # Functions that go by the type of a number, and one that does not.
@@ -150,6 +151,13 @@ row!(:filled_by_a_named_range, :(begin r = 1.0:n; x = zeros(n); x .= r; sum(exp.
 row!(:filled_by_a_range_that_moves, :(begin x = zeros(n); x .= (1.0:n) .* q[1]; sum(abs2, x) end))
 row!(:filled_by_a_range_in_a_loop, passes(:(x = zeros(n)), :(i = 1:2), :(x .= (1.0:n) .* i; s += sum(exp.(-(x ./ 0.0))) + sum(x) * sum(q))))
 row!(:a_range_is_added, :(begin x = zeros(n); x .+= 1.0:n; sum(exp.(-(x ./ 0.0))) + sum(q) end))
+# --- matrices with zeros that are not stored, and rows ----------------------------------------
+row!(:filled_by_a_diagonal, :(begin x = zeros(n, n); x .= Diagonal(y); (isnan(sum(x * Inf)) ? 1.0 : 2.0) * sum(q) end))
+row!(:filled_by_a_diagonal_that_moves, :(begin x = zeros(length(q), length(q)); x .= Diagonal(q); sum(exp.(x)) end))
+row!(:filled_by_a_triangle, :(begin x = zeros(n, n); x .= LowerTriangular(y .* y'); (isnan(sum(exp.(-(x / 0.0)))) ? 1.0 : 2.0) * sum(x) * sum(q) end))
+row!(:times_a_diagonal, :(begin x = ones(length(q), length(q)); x .*= Diagonal(q); sum(exp.(x)) end))
+row!(:filled_by_a_row, :(begin x = zeros(1, n); x .= y'; sum(x * x') * sum(q) end))
+row!(:filled_by_a_row_that_moves, :(begin x = zeros(1, length(q)); x .= q'; sum(abs2, x) + sum(exp.(x)) end))
 const CARRIES_A_RANGE = "carries the range `x` from pass to pass"
 row!(:carried_range, passes(:(x = (1.0:n) ./ 2.0), :(i = 1:2), :(s += sum(exp.(-(x ./ 0.0))) + sum(q); x = x .* 2.0)), CARRIES_A_RANGE)
 row!(:becomes_a_range, passes(:(x = zeros(n)), :(i = 1:2), :(s += sum(x) * sum(q); x = (1.0:n) .* i)), CARRIES_A_RANGE)
