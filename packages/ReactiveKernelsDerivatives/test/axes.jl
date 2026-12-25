@@ -391,6 +391,8 @@ end
         g = gradient_kernel(kernel; active = :q, want = :lp)
         @test same(prepare(g)(args...), theirs(kernel, args...))
         @test same(prepare_nonallocating(g, args...)(args...), prepare(g)(args...))
+        # Both are linear in `q[1]`.
+        kernel in (Slices.gathered, Slices.one_of_each) && @test prepare(g)(args...)[2] ≈ [prepare(g)(args...)[1] / q[1], 0]
     end
     args = Float32.(q), Float32.(X), 2
     value, slope = prepare(gradient_kernel(Slices.in_32_bits; active = :q))(args...)
