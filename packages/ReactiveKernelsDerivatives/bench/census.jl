@@ -19,6 +19,7 @@ const RK, RKD = ReactiveKernels, ReactiveKernelsDerivatives
 
 include("causes.jl")
 include("example_models.jl")
+include("versions.jl")
 
 # --- all obstacles of one kernel --------------------------------------------------------
 
@@ -52,8 +53,8 @@ function result_types(r::Recipe, types)
         return Type[fieldtypes(T)...], false
     # Of a plate, inference may give only `Vector`: its cell says the element type.
     if length(declared) == 1 && recipe_kind(r) === :plate && T isa UnionAll && T <: Array
-        cell = Base.promote_op(r.op.kernel, body_types(r, types)...)
-        isconcretetype(cell) && isconcretetype(T{cell}) && return Type[T{cell}], false
+        cell, axes = Base.promote_op(r.op.kernel, body_types(r, types)...), Base.unwrap_unionall(T).parameters[2]
+        isconcretetype(cell) && axes isa Int && return Type[Array{cell,axes}], false
     end
     guesses = map(stand_in, declared)
     Type[first(g) for g in guesses], any(last, guesses)
@@ -204,6 +205,7 @@ count_by(f, xs) = (d = Dict{String,Int}(); foreach(x -> (k = f(x); d[k] = get(d,
 
 function census(models, not_built; io = stdout)
     UNMATCHED[] = 0
+    foreach(((k, v),) -> println(io, k, ": ", v), examined())
     chosen = filter(m -> !isempty(m.active) && !(only(m.active) in USUAL_NAMES), models)
     isempty(chosen) || println(io, "active input chosen by its type: ", join((string(m.name, " ", only(m.active)) for m in chosen), ", "))
     rows = map(models) do m
@@ -236,9 +238,12 @@ function census(models, not_built; io = stdout)
     rows
 end
 
+examined() = ["reactivekernels" => version_of(ReactiveKernels), "derivatives" => version_of(ReactiveKernelsDerivatives),
+    "examples" => examples_commit(), "script" => commit_at(@__DIR__), "julia" => string(VERSION)]
 function write_rows(path, rows, not_built)
     clean(x) = replace(string(x), r"[\t\n]+" => " ")
     open(path, "w") do io
+        foreach(((k, v),) -> println(io, "# ", k, ": ", v), examined())
         println(io, "group\tmodel\toutcome\tfirst_cause\tall_obstacles\tmessage")
         for r in sort(rows; by = r -> (r.group, r.name))
             println(io, join(clean.((r.group, r.name, r.result, r.first, r.structure, r.message)), '\t'))
@@ -266,6 +271,7 @@ function core_plates(models; io = stdout, path = nothing)
     println(io, "\n== plates and the core's generated reverse: ", length(lines), " plates of ", length(unique(first.(lines))), " models")
     foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(last, lines))
     path === nothing || open(path, "w") do file
+        foreach(((k, v),) -> println(file, "# ", k, ": ", v), examined())
         println(file, "model\tplate\tcore_reverse")
         foreach(l -> println(file, join(l, '\t')), sort(lines))
     end
