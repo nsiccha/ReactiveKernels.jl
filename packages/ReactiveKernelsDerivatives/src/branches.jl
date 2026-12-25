@@ -195,11 +195,18 @@ function hand_back!(w::Sweep, s::Choice)
         b.types[n] = T
         index === nothing && is_array(T) && (b.parent[n] = size_name(b, x))
         push!(s.names, n)
-        part = factor === nothing ? n : times!(b, eltype(T), factor, n)
+        part = factor === nothing ? n : scaled_slope!(b, eltype(T), factor, n)
         index === nothing ? give!(w, x, part) : give_entry!(w, x, part, outside)
     end
     once || isempty(s.names) || push!(b.steps, s)
     nothing
+end
+
+is_arithmetic(::typeof(scaled_slope)) = true
+function scaled_slope!(b::Builder, T::Type, c, slope)
+    minus, c = unsigned(b, c)
+    part = over_entries!(b, scaled_slope, c, slope)
+    minus ? negative!(b, T, part) : part
 end
 
 # A block of its own with the same steps, to write more behind them.

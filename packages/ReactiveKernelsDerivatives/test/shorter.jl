@@ -113,6 +113,19 @@ end
 @kernel read_by_both(q::V, flag::Bool) = begin
     lp = exp(q[1]) * (flag ? q[2] * q[1] : q[1] + tanh(q[2]))
 end
+# What is multiplied in after the branch can be infinite.
+@kernel weighted_arm(q::V, y::V, w::Float64, flag::Bool) = begin
+    s = flag ? sum(tanh.(q)) : sum(y)
+    lp = w * s
+end
+@kernel weighted_rows(q::V, y::V, w::Float64, flag::Bool) = begin
+    s = flag ? sum(q[1] .* y) : 0.0
+    lp = -(w * s)
+end
+@kernel weighted_group(q::V, group::Vector{Int}, w::Float64, flag::Bool) = begin
+    s = flag ? sum(q[group]) : sum(ifelse.(q .> 0, 2 .* q, 1.0))
+    lp = w * s
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -324,4 +337,31 @@ end
         @test value ≈ sum(k .* q .- exp.(q) .- log.(k .+ 2.0)) && slopes ≈ k .- exp.(q)
     end
     @test prepare(gradient_kernel(Shorter.counts; active = :q, types = (; k = Vector{Int})))(Float64[], Int[]) == (0.0, Float64[])
+end
+
+@testset "what an arm does not read gets 0, also times infinity" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    q, y = [0.3, -0.7], [1.0, 2.0]
+    @test slopes(Shorter.weighted_arm, q, y, Inf, false) == [0.0, 0.0]
+    @test slopes(Shorter.weighted_arm, q, y, Inf, true) == [Inf, Inf]
+    @test slopes(Shorter.weighted_rows, q, Float64[], Inf, true) == [0.0, 0.0]
+    @test slopes(Shorter.weighted_rows, q, y, Inf, true) == [-Inf, 0.0]
+    @test slopes(Shorter.weighted_group, q, [1, 1], Inf, true) == [Inf, 0.0]
+    @test slopes(Shorter.weighted_group, q, [1, 1], Inf, false) == [Inf, 0.0]
+    @test all(isnan, slopes(Shorter.weighted_arm, q, y, NaN, true))
+    for flag in (true, false)
+        @test agrees(Shorter.weighted_arm, q, y, 1.5, flag)
+        @test agrees(Shorter.weighted_rows, q, y, 1.5, flag)
+        @test agrees(Shorter.weighted_group, q, [1, 2, 1], -1.5, flag)
+    end
+    enzyme = ad_value_and_gradient_kernel(Shorter.weighted_arm, AutoEnzyme(); active = :q, want = :lp)
+    for (w, flag) in ((1.5, true), (1.5, false), (Inf, true), (Inf, false))
+        @test slopes(Shorter.weighted_arm, q, y, w, flag) ≈ last(enzyme(q, y, w, flag))
+    end
+    if ReactiveKernelsJS.default_node() !== nothing
+        source = ReactiveKernels.js_source(gradient_kernel(Shorter.weighted_rows; active = :q); name = :f)
+        for flag in (true, false)
+            @test last(only(ReactiveKernels.js_run(source, :f, [(q, y, 1.5, flag)])).value) ≈ slopes(Shorter.weighted_rows, q, y, 1.5, flag)
+        end
+    end
 end

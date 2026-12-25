@@ -48,6 +48,10 @@ end
 # that something is.
 @inline unless_empty(total, count) = ifelse(count == 0, zero(total), total)
 
+# The cotangent `c` of a branch's result times the slope an arm gave. What that arm does
+# not read has a slope of exactly 0 and gets 0, also where `c` is infinite.
+@inline scaled_slope(c, slope) = ifelse(iszero(slope), zero(c * slope), c * slope)
+
 # `value`, once the two arrays of an elementwise expression are known to have
 # one size. Julia also accepts an axis of length 1 there and repeats it. The
 # reverse does not, so this stops instead of giving a wrong gradient.
