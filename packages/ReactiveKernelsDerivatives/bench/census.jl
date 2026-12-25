@@ -143,7 +143,7 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
         end
         try
             if s isa RKD.Choice
-                foreach(((n, c),) -> RKD.give!(w, n, c), seeds)
+                foreach(((n, c),) -> n in reached && RKD.give!(w, n, c), seeds)
                 RKD.hand_back!(w, s)
             else
                 RKD.hand_back!(w, s, last(only(seeds)))
