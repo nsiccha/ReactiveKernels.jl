@@ -178,14 +178,13 @@ _host_emit_lines!(ctx::_JaxContext, lines, extra::Int = 0) =
 
 # --- locals ---------------------------------------------------------------------------
 
+# Host code holds every vector of tuples or named tuples as the sequence of its rows,
+# each the tuple of its fields: raw data, a plate's records, a scan's outputs. The
+# functions hold it as columns (`_jax_columns`).
+_host_tuple_vector(T) = T isa Type && T <: AbstractVector && eltype(T) <: Union{Tuple,NamedTuple}
 # A local read as a value: a list is read as an array.
-_host_tuple_vector(T) = T isa Type && T <: AbstractVector && eltype(T) <: Tuple
-# A list of named tuples, written as one (`[f(x) for x in xs]`). A named scan's
-# outputs have the same type and are held as columns.
-_host_record_list(T) = T isa Type && T <: AbstractVector && eltype(T) <: NamedTuple
-_host_record_list(v::_PyVal) = _host_record_list(v.T) && startswith(v.code, "[") && endswith(v.code, "]")
 _host_read(ctx::_JaxContext, v::_PyVal) = ctx.host !== nothing &&
-    (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) && !_host_record_list(v.T) ?
+    (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) ?
     _PyVal("np.asarray(" * v.code * ", dtype=" * _host_dtype(_jax_eltype(v.T)) * ")", v.T, true) : v
 # A local read in place (appended to, indexed, measured, iterated).
 _host_raw(ctx::_JaxContext, ex) = ex isa Symbol && haskey(ctx.locals, ex) ? ctx.locals[ex] :
@@ -349,7 +348,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     _jax_translation_only(v) && (ctx.locals[lhs] = v; return)
     v.T === Union{} && return
     h = ctx.host
-    listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T) || _host_record_list(v)
+    listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T)
     # A local a loop grows stays a list whatever it is bound to: a fresh one.
     lhs in h.growing && !listed && _jax_is_array(v.T) &&
         (v = _PyVal("list(" * v.code * ")", v.T, true); listed = true)
@@ -2179,13 +2178,9 @@ function _host_scan(ctx::_JaxContext, recipe::Recipe, op::_AuthoredScanOp{K,A,I,
                     join([carry; targets; shared_args], ", ") * ")")
     _jax_emit!(ctx, "    " * outputs * ".append(" * output * ")")
     I && _jax_emit!(ctx, outputs * ".insert(0, " * inputs[1].code * ")")
-    if _jax_numeric_namedtuple(E)
-        I && _jax_error("a scan that keeps its initial value and outputs `", E, "`", _jax_where(ctx))
-        columns = "tuple(np.asarray([o[k] for o in " * outputs * "]) for k in range(" *
-                  string(fieldcount(E)) * "))"
-        return [_PyVal(columns, Vector{E}, true)]
-    end
-    E <: Number || _jax_error("a scan whose step outputs `", E, "` has no host translation",
+    named = _jax_numeric_namedtuple(E)
+    I && named && _jax_error("a scan that keeps its initial value and outputs `", E, "`", _jax_where(ctx))
+    E <: Number || named || _jax_error("a scan whose step outputs `", E, "` has no host translation",
                               _jax_where(ctx))
     [_host_collected(outputs, E)]
 end
@@ -3152,8 +3147,8 @@ def _rk_record_columns_np(value, dtypes, vectors, pack=None):
 
 # An array of numeric tuples or a vector of named numbers crosses to the
 # functions as the tuple of its columns (`_jax_columns`), the device form.
-# Host code keeps a scan's stacked outputs as columns, a comprehension as a
-# list of row tuples, and a collected product as an object array of tuples.
+# Host code keeps a vector of them as a list of row tuples, and a collected
+# product as an object array of tuples.
 const _JAX_COLUMNS_NP = """
 def _rk_columns_np(value, dtypes):
     # An array of tuples as the functions take it: the tuple of its columns,
@@ -3915,6 +3910,16 @@ def _rk_fields(x, names):
     return x
 """
 
+const _JAX_RECORD_ROWS = """
+def _rk_record_rows(rows, names):
+    # A vector of named tuples as a caller gives it: its rows, each read by `_rk_fields`.
+    # Its columns are refused: with as many fields as rows they would pass for rows.
+    if hasattr(rows, "keys") or isinstance(rows, tuple) and any(getattr(c, "ndim", 0) for c in rows):
+        raise TypeError("a vector of named tuples is given as the list of its rows, each a dict by "
+                        "field name or a tuple of the fields (%s), not as its columns" % ", ".join(names))
+    return rows
+"""
+
 const _JAX_KEYWORD_INPUTS = """
 def _rk_keyword_inputs(data, names):
     # The `prepare_data` inputs no parameter can be named for (`class`), which
@@ -4065,6 +4070,7 @@ def _rk_char_input(value):
     _jax_ragged(T) &&
         return _host_input_rows(at -> _host_numbers!(ctx, "a", eltype(eltype(T)), at), ctx, code, "a", path)
     if _host_tuple_vector(T)
+        code = _host_record_rows!(ctx, code, eltype(T))
         E = eltype(T)
         counted = path === nothing ? Symbol[] : [:i]
         helper, _ = _host_nested_function!(ctx, :record, [:row; counted], Any[E; fill(Int, length(counted))], () -> begin
@@ -4109,6 +4115,12 @@ function _host_input_rank!(ctx::_JaxContext, code::AbstractString, @nospecialize
     end
     _jax_emit!(ctx, "if " * wrong * ": raise ValueError(" * repr("authored argument requires " * string(T)) * ")")
 end
+
+# The caller's vector of tuples `E`: named ones are checked to be rows, not columns.
+_host_record_rows!(::_JaxContext, code::AbstractString, @nospecialize(E)) = code
+_host_record_rows!(ctx::_JaxContext, code::AbstractString, ::Type{E}) where {E<:NamedTuple} =
+    isconcretetype(E) ? _jax_module_helper!(ctx.mod, "_rk_record_rows", _JAX_RECORD_ROWS) *
+        "(" * code * ", " * _jax_field_names_code(E) * ")" : code
 
 # `prepare_data` over the raw data ports of `split`: the host code of its
 # prefix, returning a `dict` of the boundary values under `names` (a ragged

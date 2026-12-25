@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.332
+## 0.2.333
 
 - **New:** `jax_source` translates a local function that has a name of its own,
   `g(a, p) = a * p` or `function g(a, p) … end`, in a `@traceable` function or a
@@ -33,6 +33,32 @@ are recorded in the git history only.
   computed at the call, from the arguments before it. A function with defaults that is
   used other than in a call after its definition, as in `map(g, x)`, is refused with an
   error that names its signature; write `map(a -> g(a), x)`.
+
+## 0.2.332
+
+- **Fixed:** `prepare_data` of a `jax_source` module takes an input declared as a
+  vector of named tuples, `rows::Vector{@NamedTuple{a::Int, b::Float64}}`, as a list
+  of rows: dicts by field name, or tuples in field order. It raised `KeyError` or
+  `TypeError` for both. Columns given in place of the rows raise a `TypeError` that
+  says so.
+- **Fixed:** data-only code that `prepare_data` runs reads such a vector by row, also
+  one that a plate or a scan with named outputs computed there. `rows[i].a`,
+  `first(rows)` and a loop over a named scan's outputs could read a field in place of
+  a row: a wrong number without a message, or an `IndexError`. Export a module again
+  to get the fix.
+
+## 0.2.331
+
+- **Fixed, wrong results** of `jax_source`: a `Bool` matrix times a matrix with infinite or
+  `NaN` entries gave `NaN` where Julia gives a number. Export a module again to get this.
+  - `B * X` and `X * B` now leave out the entries of `X` that meet only `false`, as `B * x`
+    of a vector already did. So do `x' * B`, `x * b'`, `dot(x, B, y)`, ragged rows and
+    matrices, and `prepare_data`.
+  - The gradient of `sum(sqrt.(B * X))` was `NaN` if a row of `B` is all `false`.
+  - `X * b` and `b' * X` with a vector of flags stay `NaN` there, as in Julia. Julia 1.11 and
+    1.12 themselves give `NaN` for some of the products of two matrices.
+  - The check costs a CPU gradient of such a product about 10 % for one chain and 15 to 25 %
+    for eight. On a GPU there is no difference.
 
 ## 0.2.330
 
