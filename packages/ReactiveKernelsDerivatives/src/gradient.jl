@@ -174,6 +174,9 @@ end
 # The assignments as a kernel's definition. The results get their names last.
 function kernel_of(b::Builder, signature, result::Symbol, wrt, outputs)
     steps, atoms = written(b, Block(b.steps, outputs))
+    there = union!(Set{Symbol}(x.args[1] for x in signature), keys(b.bindings))
+    foreach(x -> only_assigned!(b, there, x), steps)
+    foreach(x -> only_assigned!(b, there, x), atoms)
     published = Symbol[result; (Symbol(x, "_bar") for x in wrt)...]
     # A name the kernel already uses inside gives way to a result's name.
     renamed = Dict{Symbol,Any}()
