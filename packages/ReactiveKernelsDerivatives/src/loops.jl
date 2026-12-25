@@ -462,6 +462,9 @@ function reads_active(b::Builder, a, seen = Set{Symbol}())
     s isa Statement && return any(x -> reads_active(b, x, seen), s.args)
     any(x -> haskey(b.types, x) && reads_active(b, x, seen), names_read((s,)))
 end
+# The size of what these give follows from the sizes of the arrays they read. A number beside
+# them is a value.
+const SIZED_BY_ARRAYS = Any[*, +, -, /, copy, collect, vec, adjoint, transpose, eachindex]
 "Whether the size of `a` depends on a value that the gradient flows through."
 function size_reads_active(b::Builder, a, seen)
     s = a isa Symbol ? get(b.definitions, a, nothing) : nothing
@@ -469,13 +472,23 @@ function size_reads_active(b::Builder, a, seen)
     sizes(xs) = any(x -> size_reads_active(b, x, seen), xs)
     s isa Region && return sizes(s.results[k] for k in findall(==(a), s.names))
     s isa Statement || return reads_active(b, a, seen)
-    is_array(b.types[a]) || return reads_active(b, a, seen)
-    (s.dotted || any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes))) && return sizes(s.args)
-    s.f === getindex && return sizes(s.args[2:end])
-    any(f -> f === s.f, (*, +, -, /)) && return sizes(x for x in s.args if is_array(atom_type(b, x)))
+    is_array(b.types[a]) || b.types[a] <: LinearAlgebra.Factorization || return reads_active(b, a, seen)
+    # A number under a dot has no size: `q[1] .+ q[2] .* x` has that of `x`. In `zeros.(n)` it
+    # is the size, but `call!` makes a dot over numbers alone an ordinary call.
+    s.dotted && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
+    s.f === axes && return sizes(s.args)
+    s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end])
+    any(f -> f === s.f, SIZED_BY_ARRAYS) && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
         any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
+end
+# What an index has to do with the size of the part it reads: `:` takes the size of the array,
+# a mask counts what is `true` in it, and a list or a range has a size of its own.
+function index_size_reads_active(b::Builder, array, i, seen)
+    T = atom_type(b, i)
+    T === Colon ? size_reads_active(b, array, seen) :
+        T <: AbstractArray{Bool} ? reads_active(b, i, seen) : size_reads_active(b, i, seen)
 end
 "Note which step made the names of `s`, for `reads_active`."
 made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
