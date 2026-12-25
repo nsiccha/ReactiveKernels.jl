@@ -1939,7 +1939,7 @@ function _jax_record_field(x::_PyVal, k::Integer)
     code = _py_atom(x.code) * "[" * string(k - 1) * "]"
     extent = _jax_field_extent(x, k, T)
     x.origin isa _JaxPreparedRecord && return _jax_prepared_field(x.origin, k, T, code, x.static, extent)
-    x.origin isa _JaxRecordLayout || return _PyVal(code, T, x.static, extent)
+    x.origin isa _JaxRecordLayout || return _jax_read_by_layout(_PyVal(code, T, x.static, extent))
     field = x.origin.fields[k]
     # Field extents in the original cell use that cell's local names. Project
     # the returned lengths tree instead when the record has crossed a scope.
@@ -3772,7 +3772,7 @@ function _jax_loop_carried(ctx::_JaxContext, result::AbstractString, k::Int, v::
         return _jax_is_array(v.T) && !_jax_ragged(v.T) ? _jax_repeat_last_valid(ctx, moved) : moved
     end
     carried = _PyVal(result * "[" * string(k - 1) * "]", v.T, false, v.extent, v.limit,
-                     v.padded, _jax_carried_origin(v), v.field_extents)
+                     v.padded, _jax_handed_origin(v), v.field_extents)
     if carried.origin === nothing
         carried = _jax_authored_branch_types(carried, v, after)
         if carried.origin isa NamedTuple && haskey(carried.origin, :authored_type_alternatives)
@@ -5309,7 +5309,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         T = _jax_is_tuple(result.T) && result.T <: Tuple && _jax_is_scalar(fieldtype(result.T, k + 1)) ?
             fieldtype(result.T, k + 1) : b.T
         ctx.locals[n] = _PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false, b.extent,
-                               b.limit, b.padded, _jax_carried_origin(b), b.field_extents)
+                               b.limit, b.padded, _jax_handed_origin(b), b.field_extents)
         # A count an arm changes has the larger of the arms' bounds, not the one from before.
         ends = _PyVal[left[j][k] for j in sort!(collect(keys(left)))]
         _all_of(v -> v.code == b.code && v.limit == b.limit, ends) || isempty(b.limit) || _jax_is_array(T) ||
@@ -5322,7 +5322,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         k = length(carried) + j
         haskey(moved, n) && (ctx.locals[n] = port(n, k); continue)
         T = _jax_is_tuple(result.T) && result.T <: Tuple ? fieldtype(result.T, k + 1) : Any
-        v = _PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false)
+        v = _jax_read_by_layout(_PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false))
         values = reached[n]
         ctx.locals[n] = isempty(values) ? v : _jax_branch_bound(ctx, v, first(values), last(values))
     end
@@ -5340,7 +5340,7 @@ function _jax_settle_lengths!(ctx, moved, arms, left, names, before)
     for (k, n) in enumerate(names)
         ends = _PyVal[left[number(j)][k] for j in complete]
         _all_of(v -> _jax_has_lengths(v.T), ends) || continue
-        same(v) = before[k] === nothing ? isempty(v.extent) : _jax_same_lengths(before[k], v)
+        same(v) = before[k] === nothing ? isempty(v.extent) && !_jax_counts_rows(v) : _jax_same_lengths(before[k], v)
         _all_of(same, ends) && continue
         layout, T = _jax_length_layout(ctx, n, first(ends)), first(ends).T
         for v in ends[2:end]
@@ -5479,7 +5479,7 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
     end
     # A Python conditional returns the taken arm's value as Julia does.
     bounded(v) = begin
-        result = _jax_branch_bound(ctx, v, _jax_bound_outside(then_built.scope, then_built.value),
+        result = _jax_branch_bound(ctx, _jax_read_by_layout(v), _jax_bound_outside(then_built.scope, then_built.value),
                                    _jax_bound_outside(else_built.scope, else_built.value))
         condition.static ? result : _jax_authored_branch_types(result, then_built.value, else_built.value)
     end
@@ -13185,6 +13185,8 @@ _jax_map_origin(o::_JaxOrigin, code) =
     _JaxOrigin(o.key, o.position, code(o.offset), o.path, code(o.scale))
 _jax_map_origin(o::_JaxBetween, code) =
     _JaxBetween(_jax_map_value(o.lo, code), _jax_map_value(o.hi, code))
+_jax_map_origin(o::_JaxRecordLayout, code) = isempty(o.axis_extent) ? o :
+    _JaxRecordLayout(o.fields, code(o.axis_extent), o.padded_axes)
 
 # A module-level function cannot close over a caller's branch/plate mask.
 # Pass that mask explicitly, then translate the body in its own guard scope.
