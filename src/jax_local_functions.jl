@@ -121,6 +121,13 @@ function _jax_current_functions(source, names, callee, memo; host::Bool)
         walk(_JaxFunctionsPass(callee, host, memo, functions, replaced, typed))
 end
 
+# A definition that `_local_functions_anonymous` left as written.
+_jax_refused_local_function(ctx, signature) =
+    _jax_error("the local function `", Emission.without_line_numbers(signature), "` has no JAX translation. One has if ",
+               "its name has one definition and no other value, its parameters are names with or without a type, and it ",
+               "does not call itself. If it has default arguments or keywords, it must also be used only in calls ",
+               "that come after its definition", _jax_where(ctx))
+
 # Whether `ex` declares the type of a local somewhere, `k::Int = v` or `local k::Int`.
 _jax_typed_name(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol
 function _jax_declares_type(ex)

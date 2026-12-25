@@ -239,7 +239,8 @@ _cpp_param_name(p) = p isa Symbol ? p : p.args[1]
 function _cpp_define_function!(ctx, ex)
     named = _cpp_named_function(ex)
     named === nothing && _cpp_error(ctx, "the local function `", Emission.without_line_numbers(ex.args[1]), "` is not translated ",
-        "yet; one of positional parameters, each a name with or without a declared type, is")
+        "yet; one of positional parameters, each a name with or without a declared type, is. Default arguments and keywords ",
+        "are too, if the function's name has one definition and is used only in calls after it")
     name, params, body = named
     _cpp_bind_closure!(ctx, name, _cpp_closure(ctx, Expr(:(->), Expr(:tuple, params...), body)))
     nothing
@@ -259,7 +260,8 @@ struct _CppInlined
     # The binders around the definition, which a call keeps.
     depth::Int
 end
-_cpp_source_body(body) = _cpp_inline_local_functions(_split_property_destructuring(_kernel_native_broadcasts(body)))
+_cpp_source_body(body) =
+    _cpp_inline_local_functions(_local_functions_filled(_split_property_destructuring(_kernel_native_broadcasts(body))))
 function _cpp_inline_local_functions(body)
     _cpp_defines_function(body) || return body
     outer = union!(Set{Symbol}(_cpp_assigned_names!(Symbol[], body)), _cpp_declared_locals!(Symbol[], body))
