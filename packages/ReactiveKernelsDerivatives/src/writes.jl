@@ -6,13 +6,15 @@ const WRITES_FIRST = Set{Any}(Any[setindex!, setproperty!, Core.setfield!, copyt
     insert!, resize!, sizehint!, empty!, pop!, popfirst!, deleteat!, splice!, get!, delete!, merge!, union!, sort!, reverse!,
     Base.materialize!, Base.unsafe_store!, Base.unsafe_copyto!, LinearAlgebra.mul!, sum!, prod!, cumsum!, cumprod!])
 # Functions of Julia's whose result is a new array. What it holds is not new.
-const MAKES_NEW = Set{Any}(Any[copy, deepcopy, collect, similar, zeros, ones, fill, trues, falses, map, filter, Base.materialize,
+const MAKES_NEW = Set{Any}(Any[copy, deepcopy, collect, similar, zeros, ones, fill, trues, falses, map, filter,
     +, -, /, \, vcat, hcat, cat, sort, sortperm, unique, reverse, findall, cumsum, cumprod, diff, permutedims, inv,
     accumulate, mapslices, Base.vect, Base.collect_similar])
 "Whether a call of Julia's function `f` gives, as its result of type `T`, an array that shares nothing with an operand."
 is_new(f, types, T) = T <: Array && only_numbers_in(T) && (f in MAKES_NEW || f isa Type ||
     # With one operand these hand it back, and `repeat` may with keywords.
-    f in (*, repeat) && length(types) > 2 && !(types[end] <: NamedTuple) || f === getindex && only_numbers_in(types[2]))
+    f in (*, repeat) && length(types) > 2 && !(types[end] <: NamedTuple) ||
+    # This computes a dot, and hands back a plain array.
+    f === Base.materialize && types[2] <: Base.Broadcast.Broadcasted || f === getindex && only_numbers_in(types[2]))
 only_numbers_in(T) = T <: AbstractArray && isbitstype(eltype(T))
 # These call a function they are handed with the entries of an array, not with the array.
 const CALLS_WITH_ENTRIES = Set{Any}(Any[map, foreach, sum, prod, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr, filter, any, all,
