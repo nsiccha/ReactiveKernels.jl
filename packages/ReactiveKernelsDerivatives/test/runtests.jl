@@ -6,6 +6,7 @@ using Test
     include("calls.jl")
     include("checks.jl")
     include("loops.jl")
+    include("views.jl")
     include("parts.jl")
     include("repeated.jl")
     include("plates.jl")

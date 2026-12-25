@@ -64,8 +64,9 @@ is_shadowed(w::Sweep, x) = w.inside !== nothing && (x in w.inside.shadows.writte
 function shadow_name!(b::Builder, shadows::Shadows, x::Symbol)
     T = b.types[x]
     x in shadows.passing && refuse("a write into `", x, "`, or a read of its entries, where a loop makes the array anew in every pass")
-    # A triangle or a symmetric matrix has a plain matrix for its cotangent.
-    T <: StridedArray || is_structured(T) || refuse("a loop that reads entries of a ", T)
+    # A triangle or a symmetric matrix has a plain matrix for its cotangent, and any part of
+    # an array a plain array, also one picked by a list of indices.
+    T <: Union{StridedArray,SubArray{<:Number,<:Any,<:Array}} || is_structured(T) || refuse("a loop that reads entries of a ", T)
     name = shadows.names[x] = fresh!(b, string(x, "_bar"))
     b.types[name] = is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}
     shaped_like!(b, name, x)

@@ -433,7 +433,8 @@ function each_entry!(b::Builder, each)
         before = from isa Int ? from - 1 : write!(b, -, from, 1; base = :before)
         return passes, (inner, k, base) -> write!(inner, +, k, before; base)
     end
-    T <: Array || T <: AbstractRange || refuse("a loop over a ", T)
+    # Of a part of an array too: what goes to its entries goes on to that array.
+    T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
     passes, (inner, k, base) -> write!(inner, getindex, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
@@ -460,11 +461,16 @@ function size_reads_active(b::Builder, a, seen)
     s isa Statement || return reads_active(b, a, seen)
     is_array(b.types[a]) || return reads_active(b, a, seen)
     (s.dotted || any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes))) && return sizes(s.args)
-    s.f === getindex && return sizes(s.args[2:end])
+    any(f -> f === s.f, (getindex, view)) && return any(i -> part_reads_active(b, s.args[1], i, seen), s.args[2:end])
     any(f -> f === s.f, (*, +, -, /)) && return sizes(x for x in s.args if is_array(atom_type(b, x)))
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
         any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
+end
+"The same for the part of `x` along one of its indices: `true`s are counted, and `:` takes all there is."
+function part_reads_active(b::Builder, x, i, seen)
+    T = atom_type(b, i)
+    T <: AbstractArray{Bool} ? reads_active(b, i, seen) : size_reads_active(b, T <: Colon ? x : i, seen)
 end
 "Note which step made the names of `s`, for `reads_active`."
 made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
