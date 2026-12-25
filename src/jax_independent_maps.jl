@@ -937,8 +937,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
         isempty(carried) ||
             _jax_emit!(ctx, _jax_tuple_code([_PyVal(n, Any) for n in state_names]) * " = " * state)
         for (n, name, v) in _zip(carried, state_names, carry_in)
-            ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v),
-                                   v.field_extents)
+            ctx.locals[n] = _jax_carried_local(ctx, name, v)
         end
         names = [_jax_identifier(inner.used, A) for (A, _) in arrays]
         _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") * " = " * buffers)
@@ -973,7 +972,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
         end
         returned = [ctx.locals[first(rows[A])].code for (A, _) in arrays]
         returned = "(" * join(returned, ", ") * (length(returned) == 1 ? ",)" : ")")
-        append!(carry_out, [ctx.locals[n] for n in carried])
+        append!(carry_out, [_jax_carried_left(ctx, ctx.locals[n], v) for (n, v) in _zip(carried, carry_in)])
         any(_jax_translation_only, carry_out) &&
             _jax_error("carrying a callable or type across a loop has no JAX translation", _jax_where(ctx))
         # `earlier` is a parameter of the step, unknown after the loop.
