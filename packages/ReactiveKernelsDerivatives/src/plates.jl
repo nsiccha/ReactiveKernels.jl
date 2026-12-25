@@ -51,6 +51,8 @@ function cell_inputs(b::Builder, r::Recipe, inputs)
             # Rows, such as those of a `Vector{Vector{Float64}}`, are data.
             is_array(T) && isconcretetype(eltype(T)) && a isa Symbol && (is_number(eltype(T)) ||
                 T <: AbstractVector && eltype(T) <: AbstractArray{<:Number} && !is_active(b, a)) || refuse("a plate over a ", T)
+            own = read_by_own_methods(T)
+            own === nothing || refuse("a plate", by_own_methods(own))
             like === nothing && (like = a)
             a = Each(a)
         end
@@ -247,6 +249,9 @@ function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
         T <: AbstractFloat && ((f, ref, args) = (T, args[1], args[2:2]))
     end
     only_numbers(b, ref, args)
+    # The author's own way to run the dots is not that of the plate.
+    why = why_its_dots_write(b, f, Any[whole(a) for a in args])
+    why === nothing || refuse(show_call(ref, true), why)
     one_per_cell!(b, call!(b, f, ref, Any[whole(a) for a in args]; dotted = true, base), args)
 end
 # With a dot a call would take the entries of a shared array apart, one for each cell.

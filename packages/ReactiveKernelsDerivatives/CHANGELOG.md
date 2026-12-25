@@ -36,7 +36,7 @@
   or of its standard library is not read: it writes if its name ends in `!`, and only
   reads if Julia proves that or if it is on the package's list of functions that do,
   which has the usual ones for arrays, numbers, matrices and text. A call of any other
-  is refused, and the message names it, as in "hands an array it is given to `filesize`,
+  is refused, and the message names it, as in "hands an array it is given to `rand`,
   and it is not known that this only reads it". The same holds for a function that is
   not known, such as one out of a list, for the address of an array, and for an object
   of an own type that Julia's code is handed beside the array, as in `sum(Steps(x))`,
@@ -70,15 +70,30 @@
 - Where it is not known of a function of yours as a whole whether it writes, its steps are
   asked one by one, with the types of their values. So a helper may do more with the log
   densities of a law than add them up, as in `sum(w .* normal(m, s).logpdf.(y))`.
-- An array of a type of yours is refused under a dot, in `for v in x`, and at an index that
-  Julia's code reads, as `x[1:2]`: any method of that type may be called there, and one that
-  writes into the data would give a wrong gradient. The entry `x[k]` by your own `getindex` is
-  taken if that only reads. Give the dot or the loop an `Array` instead.
-  - An array type of another package counts as yours, such as an `SVector` of `StaticArrays`.
-  - So does one of Julia's that computes its entries from what you hold in it: a range or an
-    adjoint of numbers of a type of yours that hold an array.
-  - A number of a type of yours is taken under a dot, unless it holds an array or has a
-    `BroadcastStyle` of its own.
+- An array of a type of yours that holds an array is refused under a dot, in `for v in x`, in a
+  plate, and at an index that Julia's code reads, as `x[1:2]`: any method of that type may be
+  called there, and one that writes into the data would give a wrong gradient. The entry `x[k]`
+  by your own `getindex` is taken if that only reads. Give these an `Array` instead, made before
+  the gradient is called.
+  - One of Julia's arrays that computes its entries from what you hold in it counts too: a view
+    of such an array, and a range or an adjoint of numbers of yours that hold an array. A view
+    of a list of objects of yours that hold an array is refused too, though it calls no method
+    of yours.
+  - An array type without memory, such as an `SVector` of `StaticArrays` or one of yours with
+    numbers as fields, is taken in all these places but the loop. One that holds an address
+    (`Ptr`) is not.
+  - A number of a type of yours is taken there, unless it holds an array or an address.
+  - Refused as well is a dot that is run by your own `BroadcastStyle`, or that of a package,
+    beside an operand with memory: `f.(s, Ref(y))` with an `SVector` `s`. Its methods get all the
+    operands. So is a dot for which you have a method of `broadcasted`.
+  - Not found, and then given a wrong slope without an error, are methods that the rule "a call
+    must not change its inputs" forbids, and dots that do not go entry by entry: your own `getindex` for a `Vector`
+    of your own numbers that writes into it after it has read, under a dot, in `sum(f, x)` and in
+    `for v in x`; your own method for Julia's `Broadcasted` that writes, such as
+    `axes(::Broadcasted{DefaultArrayStyle{1},<:Any,typeof(f)})`; and dots over arrays without
+    memory alone, or your own `+` and `-` for them, that do not go entry by entry.
+- A call that always throws, such as one that says in its message which sizes do not fit, is not
+  asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as
@@ -147,6 +162,22 @@
   now ("deepcopy of Modules"); `prepare` works and allocates.
 - `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
   gradient flows through `x`.
+
+### Changed
+
+- Refused now, where 0.1.0 gives the right gradient: an array type of yours, or of another
+  package, that holds an array or an address, where Julia's code reads it. Examples with a
+  type `MyArray` that holds the data `y`:
+  - `sum(MyArray(y) .* q)` and `sum(MyArray(y)[1:2] .* q)`, with "reads a `MyArray` with Julia's
+    code, which may call any method of that type";
+  - `dot(MyArray(y), q)`, with "hands `dot` an array it is given beside a `MyArray`, whose
+    methods may write into it".
+
+  Pass a `Vector` as the data. `Vector(MyArray(y))` in the kernel is refused too. `x[k]` is
+  taken as before.
+- Refused now as well: `f.(s, Ref(y))` and `f.(s, (y,))` with an `SVector` `s`, for which you
+  write `f.(Vector(s), Ref(y))` instead. The message is "is run by the methods for
+  `StaticArrayStyle`, which may write into an array it is given".
 
 ## 0.1.1
 

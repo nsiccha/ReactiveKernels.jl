@@ -390,6 +390,12 @@ const HELD = :(struct Own <: Real
     a::Vector{Float64}
 end)
 const CONVERT = :(Base.convert(::Type{Float64}, s::Own) = (s.a[1] = 9.0; 2.0); Base.promote_rule(::Type{Own}, ::Type{Float64}) = Float64)
+# A number that holds no array, and a way to run the dots that writes into the second operand.
+const NUMBER = :(struct Own <: Real
+    x::Float64
+end)
+const STYLE = :(struct Mine <: Base.Broadcast.BroadcastStyle end; Base.Broadcast.BroadcastStyle(a::Mine, ::Base.Broadcast.BroadcastStyle) = a; times(s::Own, x) = s.x * x;
+    Base.similar(bc::Base.Broadcast.Broadcasted{Mine}, ::Type{T}) where {T} = (bc.args[2][1] = 9.0; similar(Array{T}, axes(bc))))
 const CASES = Dict{Symbol,Any}()
 for (name, own, method, a) in ((:dots, ARRAY, :(Base.broadcasted(f, s::Own, q) = (s.a[1] = 9.0; Base.Broadcast.Broadcasted(f, (s.a, q)))), :(sum(Own(y) .* q))),
         (:axes_of_it, ARRAY, :(Base.axes(s::Own) = (s.a[1] = 9.0; (Base.OneTo(length(s.a)),))), :(sum(Own(y) .* q))),
@@ -427,12 +433,16 @@ for (name, own, method, a) in ((:dots, ARRAY, :(Base.broadcasted(f, s::Own, q) =
         end), :(Base.length(s::Own) = 2; Base.first(s::Own) = s.a[1]; Base.last(s::Own) = s.a[2]; Base.step(s::Own) = 1.0; Base.getindex(s::Own, k::Int) = (s.a[1] = 9.0; s.a[k]);
             Base.iterate(s::Own, k = 1) = k > 2 ? nothing : (s[k], k + 1)), :(t = 0.0; for v in Own(y); t += v * q[1]; end; t)),
         # Holds no array itself, but its way to run the dots gets the other operands.
-        (:own_way_of_the_dots, :(struct Own <: Real
-            x::Float64
-        end), :(struct Mine <: Base.Broadcast.BroadcastStyle end; Base.Broadcast.BroadcastStyle(::Type{Own}) = Mine();
-            Base.Broadcast.BroadcastStyle(a::Mine, ::Base.Broadcast.DefaultArrayStyle) = a; times(s::Own, x) = s.x * x;
-            Base.similar(bc::Base.Broadcast.Broadcasted{Mine}, ::Type{T}) where {T} = (bc.args[2][1] = 9.0; similar(Array{T}, axes(bc)))),
-            :(sum(times.(Own(2.0), y)) * q[1])),
+        (:own_way_of_the_dots, NUMBER, :($(STYLE.args...); Base.Broadcast.BroadcastStyle(::Type{Own}) = Mine()), :(sum(times.(Own(2.0), y)) * q[1])),
+        # The style can also belong to a list of such numbers, or to what stands in for the list.
+        (:own_way_for_a_list, NUMBER, :($(STYLE.args...); Base.Broadcast.BroadcastStyle(::Type{Vector{Own}}) = Mine()), :(sum(times.([Own(2.0), Own(1.0)], y)) * q[1])),
+        (:own_way_in_place_of_a_list, NUMBER, :($(STYLE.args...); struct Instead <: AbstractVector{Own}
+                l::Vector{Own}
+            end; Base.size(s::Instead) = size(s.l); Base.getindex(s::Instead, k::Int) = s.l[k]; Base.broadcastable(l::Vector{Own}) = Instead(l);
+            Base.Broadcast.BroadcastStyle(::Type{Instead}) = Mine()), :(sum(times.([Own(2.0), Own(1.0)], y)) * q[1])),
+        # Names the function only. Julia calls it with the style in front.
+        (:dots_of_a_function, :(times(a, x) = a * x), :(Base.broadcasted(::Base.Broadcast.DefaultArrayStyle{1}, ::typeof(times), a, x) = (x[1] = 9.0; Base.Broadcast.Broadcasted(times, (a, x)))),
+            :(sum(times.(2.0, y)) * q[1])),
         (:entries_of_a_list, ARRAY, :(Base.issorted(s::Own) = (s.a[1] = 9.0; true)), :(count(issorted, [Own(y), y]) * q[1])))
     m = Core.eval(@__MODULE__, Expr(:module, true, Symbol(:Of_, name), Expr(:block, :(using ReactiveKernels))))
     for x in (own, method), s in (Meta.isexpr(x, (:block, :toplevel)) ? x.args : Any[x])
@@ -596,7 +606,10 @@ end
         call = (a, v) -> f === sum || f === first ? f(a) * v : (f(a, v); v)
         @test occursin("it is given, which that may change", something(ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(call),typeof(a),Float64}), "taken"))
     end
-    @test occursin("`filesize`, and it is not known that this only reads it", why((x, v) -> filesize(x)))
+    @test occursin("`rand`, and it is not known that this only reads it", why((x, v) -> rand(x)))
+    # That always throws for an array, so no gradient follows it, unless something catches the error.
+    @test why((x, v) -> filesize(x)) == "taken"
+    @test why((x, v) -> try filesize(x) catch; x[1] end) != "taken"
     @test writes(Writing.adds_up!, Writing.Total, Float64) && writes(setindex!, Writing.Numbers, Float64, Int)
     @test !writes(Writing.from_the_end, Writing.Numbers, Int) && !writes(+, Writing.Numbers, Writing.Numbers)
     keywords = @NamedTuple{into::Writing.Numbers}

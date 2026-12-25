@@ -321,6 +321,10 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
             row = row_call!(b, f, ref, args)
             row === nothing || return row
             dotted = true
+            # The author's own method for these arrays was read above. The dots are another call.
+            # That the method goes entry by entry, as Julia's does, is not looked into.
+            why = why_its_dots_write(b, f, args)
+            why === nothing || refuse(show_call(ref, true), why)
         end
     end
     f isa OwnedRule && b.forward && any(a -> is_active(b, a), args) &&

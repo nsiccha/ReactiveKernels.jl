@@ -15,4 +15,5 @@ using Test
     include("stable.jl")
     include("axes.jl")
     include("matrices.jl")
+    include("static.jl")
 end

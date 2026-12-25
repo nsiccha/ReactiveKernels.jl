@@ -76,6 +76,8 @@ that makes its array itself and hands it back is taken. Not found, so that the g
 can be wrong without an error, is a write by a method that the function's code does not
 show: a method of an array type of another package that stands in a field declared
 `AbstractVector`, or your own method of a function such as `==` that Julia's code calls.
+So is your own method of `getindex` for a `Vector` of your own numbers that writes into it
+after it has read: it is taken with a wrong slope.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
