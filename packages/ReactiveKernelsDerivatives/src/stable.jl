@@ -51,8 +51,10 @@ The call `f(args...)` in the steps by which the core computes it together with t
 calls that made `args`, or `nothing` where it computes it as it is written.
 """
 function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
-    # The slopes of arithmetic lose nothing as it is written.
-    ref isa GlobalRef && !is_cheap(f) && f !== (/) && any(a -> is_active(b, a), args) || return nothing
+    ref isa GlobalRef && any(a -> is_active(b, a), args) || return nothing
+    # The slopes of arithmetic lose nothing as it is written, but for one difference.
+    f === (-) && return gamma_difference!(b, ref, args, dotted; base)
+    (is_cheap(f) || f === (/)) && return nothing
     asked = Asked(Set{Symbol}(), Dict{Symbol,Any}(), Dict{Expr,Symbol}())
     foreach(a -> define!(asked, b, a, 6), args)
     isempty(asked.definitions) && return nothing
@@ -88,6 +90,39 @@ function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
     # `log.(exp.(x))` is `x`, in an array of its own as the author wrote it: a write into
     # one of the two leaves the other as it is.
     dotted && x in operands ? call!(b, identity, GlobalRef(Base, :identity), Any[x]; dotted, base, as_written = true) : x
+end
+
+# `loggamma(a + m) - loggamma(a)` goes to 0 beside its two terms where `a` is large, and so
+# does its slope beside their slopes: at `a = 1e16` nothing is left of it. The core's
+# function for the two has a rule with a slope of its own.
+function gamma_difference!(b::Builder, ref, args, dotted; base)
+    made(a) = a isa Symbol ? get(b.definitions, a, nothing) : nothing
+    calls = map(made, args)
+    length(args) == 2 && all(s -> s isa Statement && s.ref isa GlobalRef && is_loggamma(s.f), calls) || return nothing
+    dotted || !any(a -> is_array(atom_type(b, a)), args) || return nothing
+    # The core sees the two together where their calls stand in the difference, and the sum
+    # in its call. The other operand keeps its name, also where it is a sum itself.
+    names = Symbol[]
+    noted(a) = (a isa Symbol && !(a in names) && push!(names, a); a)
+    function spelled(s, open)
+        x = only(s.args)
+        sum = open ? made(x) : nothing
+        inner = sum isa Statement && sum.f === (+) && sum.ref isa GlobalRef ? core_spelling(sum.ref, map(noted, sum.args), dotted) : noted(x)
+        core_spelling(s.ref, Any[inner], dotted)
+    end
+    for open in ((true, false), (false, true))
+        form = stable_form(core_spelling(ref, Any[spelled(s, o) for (s, o) in zip(calls, open)], dotted), Dict{Symbol,Any}(), names)
+        form !== nothing && form.f === gamma_increment && return gamma_step!(b, form.operands, dotted; base)
+    end
+    nothing
+end
+function gamma_step!(b::Builder, operands, dotted; base)
+    _, a, m, _, swapped = operands
+    entry(x) = (T = atom_type(b, x); dotted && is_array(T) ? eltype(T) : T)
+    # For other types the core computes the difference as it is written.
+    entry(a) === Float64 && entry(m) <: Union{Float64,Base.BitInteger} || return nothing
+    x = apply!(b, logrising, GlobalRef(RK, :_rk_logrising), Any[a, m], dotted)
+    swapped ? call!(b, -, GlobalRef(Base, :-), Any[x]; dotted, base, as_written = true) : x
 end
 
 # What the core's form reads: a value of these steps, a number, a function, or `-x`.

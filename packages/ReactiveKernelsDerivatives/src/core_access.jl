@@ -46,6 +46,10 @@ function recorded_source(f, types)
     (; names, body, module_, constants)
 end
 const tie_exact_logaddexp = RK._tie_exact_logaddexp
+# `loggamma(a + m) - loggamma(a)`, how the core joins the two, and its rule for them.
+is_loggamma(f) = RK._rw_loggamma(f) !== nothing
+const gamma_increment = RK._rk_gamma_increment
+const logrising = RK._rk_logrising
 const shifted_logsumexp = RK._rk_logsumexp
 
 # How the core calls the check of an input.

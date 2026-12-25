@@ -90,6 +90,12 @@
   `sum(w .* (v .* q))` had the slope `w .* v` in 32 bits: off by up to 7e-8, and infinite
   where the product is beyond 3e38. The same went for quotients, sums, products with a
   matrix, and slopes that square the data, as that of `atan.(q, v)` does.
+- `loggamma(a + m) - loggamma(a)`, as in the negative binomial, has the slope of the one
+  function that ReactiveKernels computes for it. It was the difference of two slopes, which
+  was off by up to 0.2 percent at `a = 1e12` and 0 at `a = 1e16`. The gradient's value is
+  that of the one function too. The kernel's own value is the plain difference where the
+  cells of a plate share `a`, and for a fractional `m` above 32: for counts 3 and 40 at
+  `a = 1e16` it is 1536 in a plate, where the gradient gives the right 1584.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.
