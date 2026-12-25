@@ -231,14 +231,24 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
     bases = reduce(vcat, map(leaf_names, carried, seeds); init = Any[])
+    overwritten = Set{Symbol}()
     finals = loop!(b, passes, [bases; :check], [leaves(whole); nothing]) do inner, position, inside
-        scope = copy(s)
-        foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
-        foreach(n -> scope.names[n] = NOT_SET, own)
-        bind!(inner, scope, position)
-        # A later pass finds in an array what an earlier one wrote.
-        foreach(n -> out_of_date!(inner, get(scope.names, n, nothing)), written_names!(Set{Symbol}(), body))
-        check = lower_statement!(inner, scope, body)
+        local scope, check
+        start = snapshot(inner)
+        while true
+            scope = copy(s)
+            foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
+            foreach(n -> scope.names[n] = NOT_SET, own)
+            # A later pass finds in an array what an earlier one wrote.
+            foreach(a -> out_of_date!(inner, a), overwritten)
+            bind!(inner, scope, position)
+            check = lower_statement!(inner, scope, body)
+            more = filter(a -> !(a in overwritten) && any(d -> is_read_from(d..., a), first(start)[3]), stored_arrays(inner.steps))
+            isempty(more) && break
+            union!(overwritten, more)
+            restore!(inner, start)
+            empty!(inner.sizes)
+        end
         for n in carried
             scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
             same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
@@ -488,6 +498,7 @@ function lower_store!(b::Builder, s::Scope, target, source)
     n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
         refuse("a write into `", target, "`, which is more than one entry")
     value = lower!(b, s, source)
+    out_of_date!(b, array)
     store!(b, array, value, index)
     value
 end
@@ -499,35 +510,22 @@ function store!(b::Builder, array::Symbol, value, index)
         V === T || (value = write!(b, convert, type_name(T), value))
         push!(b.active, array)
     end
-    out_of_date!(b, array)
     push!(b.steps, Store(array, value, index, false))
 end
 
-# From a write into it on, an array is no longer what the call that made it gave, and
-# what was computed from it before is a value of its own. `stable.jl` reads such calls.
+# From an author's write into it on, an array is no longer what the call that made it gave,
+# and what was computed from it before is a value of its own: no step may stand for that
+# call again. Only the number of entries is what it was.
 earlier(xs...) = nothing
-out_of_date!(b::Builder, x) = nothing
+is_sum(s::Statement) = s.f in (sum, dot) || s.f === earlier && !s.dotted
+is_read_from(name, s, array) =
+    s isa Statement && (s.dotted || s.f === sum) && s.f !== earlier && (name === array || array in s.args)
 function out_of_date!(b::Builder, array::Symbol)
-    is_array(b.types[array]) || return
     for (name, s) in collect(b.definitions)
-        s isa Statement && (s.dotted || s.f === sum) && (name === array || array in s.args) || continue
+        is_read_from(name, s, array) || continue
         b.definitions[name] = Statement(name, earlier, GlobalRef(@__MODULE__, :earlier), s.args, s.dotted)
     end
 end
-"The names by which `x` may write into an array: that of a write, and the other name in `y = x`."
-written_names!(names, x) = names
-function written_names!(names, x::Expr)
-    x.head in (:->, :function, :quote) && return names
-    if x.head === :(=) || updates(x.head) !== nothing
-        array_name!(names, x.args[1])
-        (x.args[2] isa Symbol || Meta.isexpr(x.args[2], :tuple)) && variables!(names, x.args[2])
-    end
-    foreach(a -> written_names!(names, a), x.args)
-    names
-end
-array_name!(names, target) = nothing
-array_name!(names, target::Expr) = target.head in (:ref, :(::)) &&
-    (target.args[1] isa Symbol ? target.head === :ref && push!(names, target.args[1]) : array_name!(names, target.args[1]))
 
 # --- back to source ------------------------------------------------------------------
 

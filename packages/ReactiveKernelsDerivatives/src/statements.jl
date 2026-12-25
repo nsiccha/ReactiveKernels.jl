@@ -155,8 +155,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(f, Tuple{types...}) || Union{} in types) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
-    # A type is known here.
-    T isa DataType && T <: Type{<:Number} && pure_nothrow(f, types) && return type_name(only(T.parameters))
+    # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
+    N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing
+    N isa DataType && isempty(N.parameters) && pure_nothrow(f, types) && return type_name(N)
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),
         " does not follow from its arguments' types ", join(types, ", "))
     name = fresh!(b, base)
@@ -280,7 +281,7 @@ size_of(x::Expr) = 1 + sum(size_of, x.args; init = 0)
 const LONGEST = 80
 
 # What costs less to compute again than to keep in an array of its own.
-is_cheap(f) = f in (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
+is_cheap(f) = f in (identity, abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
 
 # Of these the compiler makes a loop that runs several entries at a time. Any other
 # function is called entry by entry.

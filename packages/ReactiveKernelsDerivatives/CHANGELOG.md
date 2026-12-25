@@ -30,6 +30,8 @@
   `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
   `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
   value is finite. `logsumexp(x)` of a whole array is taken now.
+- DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
+  loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,

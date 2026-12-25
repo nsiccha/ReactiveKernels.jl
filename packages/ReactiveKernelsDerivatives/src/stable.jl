@@ -79,7 +79,10 @@ function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
                 dotted, base = s.name === result ? base : :v, as_written = true) :
             entry(x) === T ? x : with_entries!(b, T, x)
     end
-    here(result)
+    x = here(result)
+    # `log.(exp.(x))` is `x`, in an array of its own as the author wrote it: a write into
+    # one of the two leaves the other as it is.
+    dotted && x in operands ? call!(b, identity, GlobalRef(Base, :identity), Any[x]; dotted, base, as_written = true) : x
 end
 
 # What the core's form reads: a value of these steps, a number, a function, or `-x`.

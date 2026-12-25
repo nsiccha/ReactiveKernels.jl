@@ -6,6 +6,7 @@ import Enzyme
 
 module Stable
 using ReactiveKernels
+using LinearAlgebra: I
 using LogExpFunctions: logistic, logit, logsumexp
 const FORMS = [
     # Its name, the call of one number, the value, the slope, and where they are looked at.
@@ -164,6 +165,106 @@ for T in (Float64, Float32)
                 sum(log1p.(-logistic.(x)))
             end
         end
+        @kernel $(here(:there_and_back))(q::$V) = begin
+            y = log.(exp.(q))
+            lp::$T = sum(abs2, y) + sum(y)
+        end
+        @kernel $(here(:typed))(q::$V) = begin lp::$T = sum(q) + one(eltype(q)) end
+        # A type whose name alone is another type, and one that is a union.
+        @kernel $(here(:complex_type))(q::$V, z::Vector{ComplexF32}) = begin
+            lp::$T = begin c = convert(eltype(z), 0.1); sum(q) * real(c) end
+        end
+        @kernel $(here(:union_type))(q::$V, z::Vector{Union{Float64,Int}}) = begin
+            lp::$T = begin c = convert(eltype(z), 1); sum(q) * c end
+        end
+        # `y` is `x`, as another array.
+        @kernel $(here(:second_written))(q::$V) = begin
+            lp::$T = begin x = 2 .* q; y = log.(exp.(x)); y[1] = 3; sum(y) + x[1] end
+        end
+        @kernel $(here(:first_written))(q::$V) = begin
+            lp::$T = begin x = 2 .* q; y = logit.(logistic.(x)); x[1] = 3; sum(y) + 0 * x[1] end
+        end
+        @kernel $(here(:input_as_it_is))(q::$V) = begin
+            lp::$T = begin y = log.(exp.(q)); y[1] = 3; sum(y) end
+        end
+        # The array has a second name in the loop.
+        @kernel $(here(:renamed_in_loop))(q::$V) = begin
+            lp::$T = begin
+                x = 2 .* q
+                e = exp.(x)
+                total = zero($T)
+                for i in 1:length(q)
+                    total += sum(log.(e))
+                    y = identity(x)
+                    y[i] = 3
+                end
+                total
+            end
+        end
+        @kernel $(here(:typed_in_loop))(q::$V) = begin
+            lp::$T = begin
+                x = 2 .* q
+                e = exp.(x)
+                total = zero($T)
+                for i in 1:length(q), j in 1:2
+                    total += sum(log.(e))
+                    y = x::$V
+                    y[i] = j
+                end
+                total
+            end
+        end
+        # Other names for the same memory.
+        @kernel $(here(:as_vector))(q::$V) = begin
+            lp::$T = begin x = 2 .* q; e = exp.(x); y = vec(x); y[1] = 3; sum(log.(e)) end
+        end
+        @kernel $(here(:as_matrix))(q::$V) = begin
+            lp::$T = begin x = 2 .* q; e = exp.(x); y = reshape(x, 1, 2); y[1, 1] = 3; sum(log.(e)) end
+        end
+        @kernel $(here(:beside_vector))(q::$V) = begin
+            lp::$T = begin x = 2 .* q; y = vec(x); x[1] = 3; sum(y) end
+        end
+        @kernel $(here(:beside_matrix))(q::$V) = begin
+            lp::$T = begin x = 2 .* q; y = reshape(x, 1, 2); x[1] = 3; sum(y) end
+        end
+        # `x[index]` is filled once, before the loop: nothing overwrites it.
+        @kernel $(here(:gathered_in_loop))(q::$V, x::$V, index::Vector{Int}) = begin
+            lp::$T = begin
+                total = zero($T)
+                for t in eachindex(q)
+                    total += sum(x[index]) * sqrt(q[t])
+                end
+                total
+            end
+        end
+        @kernel $(here(:gathered_twice))(q::$V, x::$V, index::Vector{Int}) = begin
+            lp::$T = begin
+                total = zero($T)
+                for t in eachindex(q)
+                    r = q[t] .* x[index]
+                    total += sum(r) + sum(abs2, r)
+                end
+                total
+            end
+        end
+        # A sum of no entries is 0, whatever is written into the array after it.
+        @kernel $(here(:summed_before))(q::$V, y::$V) = begin
+            lp::$T = begin
+                x = 2 .* y
+                s = sum(x)
+                for i in eachindex(x)
+                    x[i] = 3
+                end
+                s * sqrt(q[1]) + sum(x)
+            end
+        end
+        @kernel $(here(:unit_overwritten))(q::$V, A::$M) = begin
+            lp::$T = begin
+                S = q[1] .* Matrix(I, 2, 2)
+                S[1, 2] = 5
+                sum(abs2, A .+ S)
+            end
+        end
         # The function of a matrix, and those of its entries.
         @kernel $(here(:matrix_function))(q::$M) = begin lp::$T = sum(log.(exp(q))) end
         @kernel $(here(:matrix_entries))(q::$M) = begin lp::$T = log(sum(exp.(q))) + sum(log1p.(-logistic.(q))) end
@@ -270,13 +371,32 @@ end
     value, slopes = g(:filled_before, q, far)
     @test slopes ≈ T[-sum(sigmoid.(big.(far) .+ q[1])), 0] rtol = 8eps(T)
     @test value === only(prepare(of(:filled_before, T))(q, far))
-    @test_throws GradientError gradient_kernel(of(:matrix_function, T); active = :q)
+    @test g(:second_written, q) == (2, [2, 2]) && g(:input_as_it_is, q) == (2, [0, 1])
+    @test all(g(:first_written, q) .≈ (-1, [2, 2]))
+    @test g(:renamed_in_loop, q) == (-2, [4, 4]) && g(:typed_in_loop, q) == (-4, [8, 8])
+    none = Int[]
+    @test g(:gathered_in_loop, T[0], T[1, 2], none) == (0, [0]) && g(:gathered_in_loop, T[4], T[1, 2], [2, 2]) == (8, [1])
+    @test g(:summed_before, T[0], T[]) == (0, [0]) && g(:summed_before, T[4], T[1, 2]) == (18, [1.5])
+    @test g(:gathered_twice, T[2, 1], T[1, 3], [2, 1, 2]) == (7 * 3 + 19 * 5, [7 + 2 * 2 * 19, 7 + 2 * 19])
+    fixed = prepare_nonallocating(gradient_kernel(of(:gathered_twice, T); active = :q), T[2, 1], T[1, 3], [2, 1, 2])
+    @test bytes(fixed, T[2, 1], T[1, 3], [2, 1, 2]) == 0
+    A = T[1 2; 3 4]
+    @test g(:unit_overwritten, T[2], A) == (sum(abs2, A + [2 5; 0 2]), [2 * (3 + 6)])
+    for name in (:as_vector, :as_matrix, :beside_vector, :beside_matrix, :matrix_function)
+        @test_throws GradientError gradient_kernel(of(name, T); active = :q)
+    end
     A = T[1 2; 3 maximum(far)]
     value, slopes = g(:matrix_entries, A)
     @test slopes isa Matrix{T} && isapprox(slopes, T.(exp.(big.(A)) ./ sum(exp.(big.(A))) .- sigmoid.(big.(A))); rtol = 8eps(T))
 end
 
 @testset "types, and what the core computes as it is written" begin
+    for T in (Float64, Float32)
+        @test slope_of(:typed, T)(T[1, 2]) == (4, [1, 1]) && slope_of(:there_and_back, T)(T[1, 800]) == (640802, [3, 1601])
+    end
+    for name in (:complex_type, :union_type)
+        @test_throws GradientError gradient_kernel(of(name, Float64); active = :q)
+    end
     value, slopes = slope_of(:wide_one, Float32)(Float32[40, 1])
     @test value isa Float64 && slopes isa Vector{Float32} && slopes ≈ Float32.(.-sigmoid.(big.([40, 1])))
     @test value === only(prepare(Stable.wide_one32)(Float32[40, 1]))
@@ -287,7 +407,7 @@ end
 end
 
 @testset "in JavaScript: $name" for (name, data) in ((:observed, ([1.0, 0.0, 0.0], [33.0, 700.0, -700.0])), (:in_cells, ([33.0, 700.0, -700.0],)),
-        (:sum_of_exps, ([800.0, 0.0, 799.0],)), (:two_exps, ([800.0, 0.0, 799.0],)), (:difference, ()), (:log1p_not_exp_dotted, ()), (:written_out, ()))
+        (:sum_of_exps, ([800.0, 0.0, 799.0],)), (:two_exps, ([800.0, 0.0, 799.0],)), (:difference, ()), (:log1p_not_exp_dotted, ()), (:written_out, ()), (:there_and_back, ()))
     q = [-0.5, -40.0, -1.0]
     g = gradient_kernel(of(name, Float64); active = :q)
     value, slopes = prepare(g)(q, data...)
@@ -297,7 +417,7 @@ end
 
 # A shader computes with 32 bits.
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
-@testset "in WebGPU: $name" for (name, data) in ((:observed32, (; y = Float32[1, 0, 0], far = Float32[14, 40, -40])), (:log1p_not_dotted32, (;)), (:difference32, (;)))
+@testset "in WebGPU: $name" for (name, data) in ((:observed32, (; y = Float32[1, 0, 0], far = Float32[14, 40, -40])), (:log1p_not_dotted32, (;)), (:difference32, (;)), (:there_and_back32, (;)))
     q = Float32[0.5, -0.25, 1]
     g = gradient_kernel(getglobal(Stable, name); active = :q)
     source = wgsl_source(g, q, data...)
