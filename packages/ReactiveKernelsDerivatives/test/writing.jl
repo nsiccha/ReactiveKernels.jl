@@ -132,6 +132,8 @@ put_by_type(x, ::Type{T}) where {T} = (fill!(x, one(T)); 0.0)
 
 # Each is called with an array and a number.
 const WRITES = [
+    # `literal_pow` calls the function it is handed
+    (x, v) -> (Base.literal_pow(fill!, x, Val(2)); 0.0), (x, v) -> (Base.literal_pow((y, n) -> (y[1] = n), x, Val(2)); 0.0), (x, v) -> sum((x[k] = v)^2 for k in 1:2),
     put_one, (x, v) -> (sum(Parts(v, x).put.([v])); 0.0), (x, v) -> put_one(x, v) + 1, (x, v) -> (@inbounds x[1] = v; 0.0), (x, v) -> (x[1] += v; x), (x, v) -> (x[1] = v; length(x)),
     (x, v) -> (x .= x .* v; 0.0), (x, v) -> (fill!(x, v); 0.0), (x, v) -> (copyto!(x, [v]); 0.0), (x, v) -> push!(x, v)[1], (x, v) -> sort!(x)[1],
     (x, v) -> (mul!(x, [v v; v v], copy(x)); 0.0), (x, v) -> (axpy!(v, copy(x), x); 0.0), (x, v) -> (ldiv!(cholesky([1.0 0.0; 0.0 v]), x); 0.0),
@@ -210,6 +212,9 @@ const WRITES = [
     (x, v) -> (z = something(nothing, x); z[1] = v; 0.0), (x, v) -> (z = get(Dict{Int,Numbers}(), 1, x); z[1] = v; 0.0)]
 const LEAVES = [
     (x, v) -> x[1] * v + sum(x) + dot(x, x) + norm(x), (x, v) -> sum(map((a, b) -> a * b, x, x)) * v, (x, v) -> sum(abs2(a) for a in x),
+    # A power that is written out as a number, where the type of the entry is not known
+    (x, v) -> sum(a^2 for a in x) * v, (x, v) -> maximum(a^-1 for a in x) * v, (x, v) -> sum(x[k]^2 for k in eachindex(x)) * v, (x, v) -> sum(k -> x[k]^3, 1:2) * v,
+    (x, v) -> sum((a - b)^2 for (a, b) in zip(x, x)) * v, (x, v) -> sum(ntuple(k -> x[k]^2, 2)) * v, (x, v) -> sum(-0.5 * ((a - v) / 2.0)^2 - log(2.0) for a in x),
     (x, v) -> (z = zeros(length(x)); for k in eachindex(x); z[k] = x[k] * v; end; z), (x, v) -> (z = zeros(length(x)); put_one(z, v); sum(z)),
     (x, v) -> (z = copy(x); z[1] = v; sum(z)), (x, v) -> (x = copy(x); x[1] = v; sum(x)), (x, v) -> (z = similar(x); copyto!(z, x); z[1] = v; z),
     (x, v) -> (z = Float64[]; for a in x; push!(z, a); end; z), (x, v) -> sort(x)[1], (x, v) -> (z = copy(x); sort!(z); z[1]),

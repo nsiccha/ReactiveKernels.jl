@@ -262,7 +262,8 @@ function julias_writes(f, types, given, T, asked)
         end
     end
     # A dot is looked at where it is put together, in `broadcasted`.
-    f in NEVER_CALLS && return false, shares, false
+    # `a^2` is `literal_pow(^, a, Val(2))`, which calls `^`, and any other function it is handed.
+    (f in NEVER_CALLS || f === Base.literal_pow && types[2] === typeof(^)) && return false, shares, false
     # What Julia calls and does not know itself, such as one that a list of functions held.
     f === nothing && !isconcretetype(types[1]) && return not_known(asked, " hands an array it is given to a function that is not known")
     only_reads(f, types) || return not_known(asked, " hands an array it is given to `", name_of(f, types), "`, and it is not known that this only reads it")
