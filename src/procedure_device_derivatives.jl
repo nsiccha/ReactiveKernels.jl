@@ -73,9 +73,15 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
-# A kernel that asks for the type of an array can do that for one inside another value.
 @inline (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N} =
-    ProceduresDevice._stored_in(b.arena, b.f.f(_ad_without_slot_arrays(arguments)...))
+    ProceduresDevice._stored_in(b.arena, b.f.f(map(_for_a_question, arguments)...))
+# An argument of a kernel that asks for the type of an array, as Julia has it. A view and
+# an array inside another value would need Julia's own arrays there.
+@inline _for_a_question(x) = ProceduresDevice._without_one_of_a_slot(x)
+@inline _for_a_question(x::Union{Tuple,NamedTuple}) = map(_for_a_question, x)
+@inline _for_a_question(x::ProceduresDevice.SharedArray) = x.array
+@inline _for_a_question(x::Union{ProceduresDevice._AsArray,ProceduresDevice.RecordArray,ProceduresDevice.ArrayList,Array}) =
+    only(_ad_without_slot_arrays((x,)))
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, g::Union{_SlotGradient,_JuliaDerivative}, arguments::Vararg{Any,N}) where {N} = g(arena, arguments...)
 
 # What stands in a slot for a value that the code of a kernel names, or `nothing` for one

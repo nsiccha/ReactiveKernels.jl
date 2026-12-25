@@ -497,6 +497,9 @@ end
 @kernel asking_inside(q::V, p) = begin
     out = p.y isa Vector ? sum(abs2, slope(q, p.y)[2]) : -1.0
 end
+@kernel asking_for_a_view(q::V, p) = begin
+    out = p isa Vector ? sum(abs2, slope(q, p)[2]) : -1.0
+end
 @kernel joined_in_one(q::V, data::V, list::Vector{V}) = begin
     out = begin
         value = slope(q, data)[1]
@@ -516,14 +519,26 @@ end
     @kernel in_arm(q::V, data::V, on::Bool) = begin
         y = on ? asking_child(q, data) : 0.0
         z = on ? asking_in_one(q, data) : 1.0
-        x = 2 * asking_inside(q, Problem(data))
     end
-    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z, :x); types = (; y = Float64, z = Float64, x = Float64))
-    @test all(!=(-1.0), values(prepare_nonallocating(p)(Q[:, 1], DATA, true)))
-    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3), zeros(3)); named = false, allocates = true)
+    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z); types = (; y = Float64, z = Float64))
+    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3)); named = false, allocates = true)
+    m = prepare_nonallocating(p)
+    @test all(!=(-1.0), values(m(Q[:, 1], DATA, true)))
+    # Only those kernels run on Julia's own arrays, and not the method.
+    @test occursin("isa Vector", sprint(show, m)) && !occursin("holds an array", sprint(show, m))
+    # They can ask for one inside another value, and for a view, which is no `Vector`.
+    @kernel inside_arm(q::V, data::V, on::Bool) = begin
+        y = on ? asking_inside(q, Problem(data)) : 2.0
+        z = on ? asking_for_a_view(q, view(data, 1:2)) : 1.0
+    end
+    p = method(inside_arm, [:q => V, :data => V, :on => Bool], (:y, :z); types = (; y = Float64, z = Float64))
+    @test interpret(p, Q[:, 1], DATA, true).y > 0 && interpret(p, Q[:, 1], DATA, true).z == -1.0
+    for data in (Q, Shared(DATA))
+        same_as_julia(p, (Q, data, [true, false, true]), (zeros(3), zeros(3)); named = false, allocates = true)
+    end
     # The gradient of a kernel that calls such a one is ordinary Julia's.
-    @kernel calls_asking(q::V, data::V) = begin
-        out = 2 * asking_in_one(q, data)
+    @kernel calls_asking(q::V, data::V, on::Bool) = begin
+        out = on ? asking_in_one(q, data) : 0.0
     end
     asked = ad_value_and_gradient_kernel(calls_asking, AutoEnzyme(); active = :q, want = :out)
     @test ReactiveKernels._slot_derivative(asked) isa ReactiveKernels._JuliaDerivative
@@ -612,6 +627,10 @@ end
 struct Loose
     held::Any
 end
+struct Vertex
+    weight::Float64
+    next::Vector{Vertex}
+end
 data_of(p::AbstractVector{Float64}) = p
 data_of(p::AbstractVector) = data_of(p[1])
 data_of(p::Vector{Any}) = p[1]::V
@@ -663,7 +682,19 @@ end
     knot = Any[1.0]
     push!(knot, knot)
     chain = foldl((next, k) -> Loose((k, next)), 1:100_000; init = Loose(1.0))
-    @test ProceduresDevice._holds_one_of_a_slot(chain) === false
+    first_one, last_one = Vertex(1.0, Vertex[]), Vertex(2.0, Vertex[])
+    push!(first_one.next, last_one, last_one)
+    push!(last_one.next, first_one, first_one)
+    again = n -> n <= 1 ? 1.0 : n * again(n - 1)
+    # Each part is twice in the next one.
+    shared = foldl((next, _) -> Loose((next, next)), 1:60; init = Loose(1.0))
+    for x in (chain, first_one, again, shared)
+        @test ProceduresDevice._holds_one_of_a_slot(x) === false
+    end
+    # Also through a function, and through several values without a type.
+    found(y) = count(ProceduresDevice._holds_one_of_a_slot, (FunctionCallee(:f, () -> y), Loose(y), Any[1.0, (; y = Any[y])])) + 0.0
+    p = Procedure(:evaluate; inputs = [:y => V], outputs = :n, body = [Call(:n, FunctionCallee(:found, found), (:y,))])
+    @test prepare_nonallocating(p)(DATA) == 3.0 && found(DATA) == 0.0
     for x in (Any[DATA], Dict(:y => DATA), Loose((DATA, 1.0)), knot, collect(()), density, prepare(density; want = :lp))
         @test ProceduresDevice._holds_one_of_a_slot(x) === false
         @test ReactiveKernels._ad_without_slot_arrays((x, 1.0)) === (x, 1.0)
