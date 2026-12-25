@@ -367,6 +367,7 @@ end
     model(y) = one.Model(y, [1.0 2.0; 3.0 4.0], 1:2, 2.0)
     foreach(f -> @test(f([0.5, 0.25], model([1.0, 2.0])) isa Float64 && !writes(f, Writing.Numbers, one.Model)), one.READS)
     @test writes(one.by_any, Writing.Numbers, Float64)
+    @test all(ReactiveKernelsDerivatives.by_convention, (Base, Core, Core.Compiler, Writing.LinearAlgebra)) && !ReactiveKernelsDerivatives.by_convention(Writing)
     # Known way to a wrong gradient: an array type of another package stands there.
     changed = [0.5, 0.25]
     one.read_from([1.0], model(another.Changes(changed)))

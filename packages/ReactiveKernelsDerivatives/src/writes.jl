@@ -234,7 +234,8 @@ holds_a_writer(T) = any(N -> N isa DataType && isdefined(N, :instance) && writes
 "Whether a value of type `T` may be a function that is not known here, or hold one, as a `Vector{Function}` does."
 may_be_unknown(T) = !only_numbers_in(T) && any(U -> U <: Core.OpaqueClosure || !isconcretetype(U) && !(U <: Type) && typeintersect(U, Function) !== Union{}, named_in(T))
 by_convention(m::Module) = by_convention(Base.moduleroot(m), nothing)
-by_convention(root, _) = root in (Base, Core) || is_statistics(root) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
+# From Julia 1.12 on the compiler is a top module of its own.
+by_convention(root, _) = root in (Base, Core, Base.moduleroot(Core.Compiler)) || is_statistics(root) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
 # From Julia 1.11 on it can also come from the registry, and lies in another folder then.
 is_statistics(root) = Base.PkgId(root).uuid === Base.UUID("10745b16-79ce-11e8-11f9-7d13ad32a3b2")
 home_of(F) = F <: Type && F isa DataType ? home_of(only(F.parameters)) : parentmodule(Base.unwrap_unionall(F))
@@ -305,7 +306,7 @@ function types_in(m::Module, found = Any[])
     for name in names(m; all = true)
         isdefined(m, name) && !Base.isdeprecated(m, name) || continue
         x = getglobal(m, name)
-        x isa Module ? x !== m && parentmodule(x) === m && types_in(x, found) :
+        x isa Module ? x !== m && parentmodule(x) === m && !by_convention(x) && types_in(x, found) :
             x isa Type && !(x <: Function) && !isempty(own_data_in(x)) && push!(found, x)
     end
     found
