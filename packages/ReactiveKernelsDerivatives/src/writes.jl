@@ -336,10 +336,10 @@ end
 "What a refusal says about the call `f(args...)` in a kernel's statement if it writes into one of its operands."
 function why_it_writes(b::Builder, f, args, dotted::Bool)
     types = Any[atom_type(b, a) for a in args]
-    # A dot hands on the entries, and what a `Ref` holds.
-    dotted && (types = Any[T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T for T in types])
     # An operand that always throws: the call never runs. No tuple type can name it.
     Union{} in types && return nothing
+    # A dot hands on the entries, and what a `Ref` holds.
+    dotted && (types = Any[T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T for T in types])
     callee = Tuple{Core.Typeof(f),types...}
     # One without a method is refused further on, with its types.
     Base._methods_by_ftype(callee, -1, Base.get_world_counter()) == [] ? nothing : why_it_writes(callee)

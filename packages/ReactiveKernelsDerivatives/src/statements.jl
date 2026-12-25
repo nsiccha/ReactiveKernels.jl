@@ -157,11 +157,12 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A step of a rule carries no gradient, so it does not answer a call that needs one.
     skipped = known !== nothing && moves && (carries(b.types[known]) || is_followed(b.types[known])) && !is_active(b, known)
     known === nothing || skipped || return known
+    Union{} in types && refuse("an operand of ", show_call(ref, dotted), " always throws")
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
     # A call that always throws has this type too.
-    T === Union{} && (dotted || Union{} in types || !hasmethod(f, Tuple{types...})) &&
+    T === Union{} && (dotted || !hasmethod(f, Tuple{types...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
     # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
     N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing

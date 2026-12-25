@@ -80,14 +80,17 @@ end
 function once_for_all!(b::Builder, cell::Builder, s::Statement, operands, args)
     T, e = cell.types[s.name], effects(cell, s)
     same_each_time = all(ok -> ok(e), (Core.Compiler.is_consistent, Core.Compiler.is_effect_free, Core.Compiler.is_terminates))
-    k = findfirst(a -> a isa Symbol && is_array(atom_type(b, a)), args)
-    !b.in_cells && same_each_time && k !== nothing && is_number(T) && one(T) isa T || return nothing
+    arrays = Symbol[a for a in args if a isa Symbol && is_array(b.types[a])]
+    # `Union{}`, the type of a call that always throws, is a number type to Julia too.
+    !b.in_cells && same_each_time && !isempty(arrays) && T !== Union{} && is_number(T) && one(T) isa T || return nothing
     some = nested(b)
     value = call!(some, s.f, s.ref, operands)
     name = fresh!(b, s.name)
     b.types[name] = atom_type(b, value)
     is_active(b, value) && push!(b.active, name)
-    push!(b.steps, Choice(Symbol[name], write!(b, isempty, args[k]), Block(Any[], Any[one(T)]), Block(some.steps, Any[value], some.sizes)))
+    # An entry beside none is no entry.
+    none = foldl((c, a) -> write!(b, ifelse, c, true, write!(b, isempty, a)), arrays[2:end]; init = write!(b, isempty, arrays[1]))
+    push!(b.steps, Choice(Symbol[name], none, Block(Any[], Any[one(T)]), Block(some.steps, Any[value], some.sizes)))
     name
 end
 function for_every_entry!(b::Builder, s::Statement, operands, args)

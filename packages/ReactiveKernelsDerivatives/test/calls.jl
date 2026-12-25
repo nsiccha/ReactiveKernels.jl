@@ -480,7 +480,9 @@ end
 end
 @testset "calls: refused where an operand always throws" begin
     # `q[ki]` at a `Float64`, which is not a place in an array.
-    @test_throws "cannot be called with" gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Float64))
+    for kernel in (In64.places_in_cells, In64.under_a_dot, In64.by_its_field)
+        @test_throws "always throws" gradient_kernel(kernel; active = :q, types = (; k = Float64))
+    end
     @test gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Vector{Int})) isa KernelSpec
 end
 @testset "calls: refused where it writes, for another reason, $name" for name in keys(In64.WRITING_ELSEWHERE)
@@ -534,6 +536,11 @@ end
     f, X = prepare(g), zeros(0, 2)
     @test f([2.0, -1.0], X, Float64[]) == (0.0, [0.0, 0.0])
     @test_throws DomainError f([2.0, -1.0], X, [1.0])
+    # An entry beside none is no entry, whichever comes first.
+    h = prepare(gradient_kernel(Laws.log_beside_a_matrix; active = :q))
+    @test h([2.0, -1.0], zeros(2, 0), [1.0, 2.0]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError h([2.0, -1.0], ones(2, 1), [1.0, 2.0])
+    @test_throws "`throw` reads none of them" gradient_kernel(Laws.scale_is_checked; active = :q)
     @test length(collect(eachmatch(r"\blog\b", string(code_expr(g))))) == 1 && !occursin(r"broadcasted\([\w.]*\blog\b", string(code_expr(g)))
 end
 end

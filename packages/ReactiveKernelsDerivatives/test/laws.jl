@@ -116,6 +116,14 @@ logged(y, s) = y * log(s)
 @kernel log_of_one_scale(q::V, X::Matrix{Float64}, y::V) = begin
     lp = sum(logged.(y, q[2])) * q[1]
 end
+scaled_log(a, b, s) = a * b * log(s)
+@kernel log_beside_a_matrix(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(scaled_log.(y, X, q[2])) * q[1]
+end
+positive_only(y, s) = s > 0 ? y * log(s) : throw(DomainError(s, "the scale must be positive"))
+@kernel scale_is_checked(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(positive_only.(y, q[2])) * q[1]
+end
 # In a loop only the side of a law's branch that is taken runs.
 @kernel normal_in_a_loop(q::V, X::Matrix{Float64}, y::V) = begin
     mu = X * q
