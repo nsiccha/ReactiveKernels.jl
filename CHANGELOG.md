@@ -62,6 +62,9 @@ are recorded in the git history only.
   can run on a device in such a method. It did not compile there.
 - **Fixed:** a plate over two arrays in such a method can run on a GPU. The check of their
   lengths did not compile there. Arrays that do not fit are a failure of the item.
+- **Fixed:** `prepare_nonallocating(procedure)` throws a `DimensionMismatch` when arrays of
+  different sizes meet in a kernel, and an `ArgumentError` for an index out of range, as
+  its documentation says. It threw an `ErrorException` that said only which call failed.
 - The loop of a plate stands in the method's own code. A plate allocated there on
   every call, and an array made in its cells, `[a, b]`, now takes the method's storage.
 

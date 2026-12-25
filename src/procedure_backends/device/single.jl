@@ -84,7 +84,7 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
         elseif number == 0
             return _result(m.results)
         else
-            _throw_failure(m.sites, m.name, number)
+            _throw_failure(m.sites, m.name, number, state)
         end
     end
 end
@@ -96,11 +96,13 @@ end
     foreach(b -> resize!(b, n), m.buffers)
     foreach(b -> isempty(b) || fill!(resize!(b, n), zero(eltype(b))), m.shadows)
 end
-@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int)
-    number > 0 && throw(exception(sites[number]))
-    number == WRONG_SHAPE && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$name`"))
-    throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$name`" :
-        "a reduction of no entries has no value in a call of procedure `$name`"))
+# `state` is the arena's own status. A call that has a number says only that it failed,
+# and the arena knows what went wrong in it.
+@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int, state::Int)
+    number > 0 && (state == 0 || sites[number].kind !== :failure) && throw(exception(sites[number]))
+    place = number > 0 ? string(" in procedure `", name, "`: ", sites[number].message) : string(" in a call of procedure `", name, "`")
+    state == WRONG_SHAPE && throw(DimensionMismatch(string("arrays of different sizes meet", place)))
+    throw(ArgumentError(string(state == OUT_OF_RANGE ? "an index is out of range" : "a reduction of no entries has no value", place)))
 end
 
 """

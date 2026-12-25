@@ -497,7 +497,7 @@ function _run_measured(p::Procedure, f, called::Tuple, types::Tuple, taken::Tupl
         end
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE
-            number == 0 || _throw_failure(error_sites(p), p.name, number)
+            number == 0 || _throw_failure(error_sites(p), p.name, number, numbers[1])
             return Pair[T => numbers[2n+k+1] - taken[k] for (k, T) in enumerate(types)]
         end
         entries > 2^30 && throw(ProcedureError("procedure `", p.name, "` finds no storage for these inputs"))

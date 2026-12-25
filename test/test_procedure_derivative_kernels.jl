@@ -419,7 +419,21 @@ end
     m, numbers = prepare_device(p, 3; storage = storage_needed(p, x[:, 1], y)), zeros(Int, 3)
     launch!(m, numbers, (zeros(3),), (x, Shared([2.0, 3.0])))
     @test numbers == [1, 1, 1]
-    @test_throws DimensionMismatch prepare_nonallocating(p)(x[:, 1], [2.0, 3.0])
+    # As in ordinary Julia, also for an elementwise expression.
+    @kernel added(x::V, y::V) = begin
+        total = sum(x .+ y)
+    end
+    for q in (p, method(added, [:x => V, :y => V], (:total,)))
+        @test_throws DimensionMismatch interpret(q, x[:, 1], [2.0, 3.0])
+        @test_throws DimensionMismatch prepare_nonallocating(q)(x[:, 1], [2.0, 3.0])
+        @test_throws DimensionMismatch storage_needed(q, x[:, 1], [2.0, 3.0])
+    end
+    @kernel entry(x::V, n::Int) = begin
+        total = 2 * x[n]
+    end
+    one = prepare_nonallocating(method(entry, [:x => V, :n => Int], (:total,)))
+    @test one([1.0, 2.0], 2) == 4.0
+    @test_throws ArgumentError one([1.0, 2.0], 3)
 end
 
 @kernel cells_with_slope(q::V, y::V, unit::Vector{Int}) = begin
