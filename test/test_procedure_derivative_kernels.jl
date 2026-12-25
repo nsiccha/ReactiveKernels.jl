@@ -25,7 +25,8 @@ of_item(x, s) = x
 
 # The method with `inputs` per item, on ordinary arrays, on a named backend and for one
 # item, against ordinary Julia. `CPU()` compiles the kernel as for a GPU, but there
-# Enzyme's derivative of `exp` or of a matrix product does not compile: `named = false`.
+# Enzyme's derivative of `exp`, of a matrix product or through a branch over bound data does
+# not compile: `named = false`.
 # Ordinary Julia cannot call a `DeviceGradient`: `ordinary` has the open calls for it.
 function same_as_julia(p, inputs, results; externals = (;), ordinary = externals, named = true, allocates = false)
     slots = length(last(filter(r -> r isa AbstractVector, (results..., zeros(3)))))
@@ -360,14 +361,6 @@ end
             b > 1 ? -b * a^2 : 3a
         end)
     end
-    bound_slope = ad_value_and_gradient_kernel(bound_density, AutoEnzyme(); active = :q, want = :lp)
-    y0 = [0.5, 1.5, 1.2]
-    c = KernelCallee(with_bound; have = (:q,), want = (:x, :y), bound = (; data = DATA, y0))
-    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:x, :y, :lp, :g), types = (; x = V, y = V),
-        body = [Call((:x, :y), c, (:q,)), Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
-    same_as_julia(p, ([i + 3.0 * s for i in 1:3, s in 0:2],), (zeros(3, 3), zeros(3, 3), zeros(3), zeros(3, 3));
-        externals = (; slope = DeviceGradient(KernelCallee(bound_density; have = (:q,), want = :lp, bound = (; y0)))),
-        ordinary = (; slope = q -> bound_slope(q, y0)))
     # A plate that only a sum reads becomes a sum per arm. Here the arms' results are joined.
     @kernel joined_density(q::V, y0::V) = begin
         x = plate(q, y0) do a, b
@@ -375,12 +368,18 @@ end
         end
         lp = sum(abs2, x)
     end
+    y0, q = [0.5, 1.5, 1.2], [i + 3.0 * s for i in 1:3, s in 0:2]
+    c = KernelCallee(with_bound; have = (:q,), want = (:x, :y), bound = (; data = DATA, y0))
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:x, :y), types = (; x = V, y = V), body = [Call((:x, :y), c, (:q,))])
+    same_as_julia(p, (q,), (zeros(3, 3), zeros(3, 3)))
     p = Procedure(:evaluate; inputs = [:q => V], outputs = (:lp, :g),
         body = [Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
-    q, results = [i + 3.0 * s for i in 1:3, s in 0:2], (zeros(3), zeros(3, 3))
-    joined_slope = ad_value_and_gradient_kernel(joined_density, AutoEnzyme(); active = :q, want = :lp)
-    same_as_julia(p, (q,), results; externals = (; slope = DeviceGradient(KernelCallee(joined_density; have = (:q,), want = :lp, bound = (; y0)))),
-        ordinary = (; slope = q -> joined_slope(q, y0)), named = false)
+    results = (zeros(3), zeros(3, 3))
+    for density in (bound_density, joined_density)
+        native = ad_value_and_gradient_kernel(density, AutoEnzyme(); active = :q, want = :lp)
+        same_as_julia(p, (q,), results; externals = (; slope = DeviceGradient(KernelCallee(density; have = (:q,), want = :lp, bound = (; y0)))),
+            ordinary = (; slope = q -> native(q, y0)), named = false)
+    end
     @test results[2] ≈ [b > 1 ? 4b^2 * a^3 : 18a for (a, b) in zip(q, repeat(y0, 1, 3))]
     # An arm that is a branch over the item's own values has its own condition and arms.
     @kernel nested_live(q::V, y0::V) = begin

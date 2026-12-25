@@ -121,7 +121,7 @@ An open call takes such a gradient kernel from `externals` as it is, `externals 
 
 Elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. An array that the density stores, a matrix product among them, is different: Enzyme saves its entries in memory that it allocates. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
 
-With KernelAbstractions 0.10, `launch!(CPU(), …)` compiles the kernel as for a device and has narrower limits than an NVIDIA GPU: a gradient through `exp`, `sin` or a matrix product does not compile there. Test such a density on ordinary arrays or on the GPU.
+With KernelAbstractions 0.10, `launch!(CPU(), …)` compiles the kernel as for a device and has narrower limits than an NVIDIA GPU: a gradient through `exp`, `sin`, a matrix product or a branch over bound data does not compile there. Test such a density on ordinary arrays or on the GPU.
 
 ## Gradients between the kernels
 
