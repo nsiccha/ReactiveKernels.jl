@@ -372,6 +372,9 @@ end
 @testset "calls: a function over the entries of a triangle, $(M.T)" for M in (In64, In32)
     compare(M.over_a_triangle, M.T[0.3, -0.4], M.T[2.0, 1.5])
 end
+@testset "calls: a factorization that a helper hands back, $(M.T)" for M in (In64, In32)
+    compare(M.of_a_factorization, M.T[0.3, -0.4], M.T[2 0.5; 0.5 1])
+end
 @testset "calls: a field of an object that can be called, $(M.T)" for M in (In64, In32)
     compare(M.field_of_a_callable, M.T[0.3, -0.4], M.Counter(2, [0]))
 end

@@ -2,7 +2,7 @@
 # included in.
 
 using ReactiveKernels
-using LinearAlgebra: dot, LowerTriangular
+using LinearAlgebra: dot, LowerTriangular, Symmetric, cholesky, logdet
 
 const V = Vector{T}
 
@@ -333,6 +333,13 @@ ReactiveKernels.@traceable branches_at_zero(x) = x > 0 ? x * x : 1 - x
 @kernel over_a_triangle(q::V, y::V) = begin
     A = q * y'
     lp = sum(above_zero.(LowerTriangular(A))) * q[1] + sum(branches_at_zero.(LowerTriangular(A)))
+end
+# A factorization made in one helper and read by another function.
+factored(A, s) = cholesky(Symmetric(A .* s))
+centered_density(x, F) = -(dot(x, F \ x) + logdet(F)) / 2
+@kernel of_a_factorization(q::V, A::Matrix{T}) = begin
+    F = factored(A, exp(q[1]))
+    lp = centered_density(q, F) + logdet(factored(A, q[2]^2))
 end
 # Reading a field does not call the object.
 mutable struct Counter

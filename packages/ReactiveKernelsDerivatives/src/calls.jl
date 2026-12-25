@@ -7,7 +7,7 @@ const OPEN_CALLS = :ReactiveKernelsDerivatives_open_calls
 # Whether the reverse has a rule for a call of `f` with these operands.
 function has_reverse(b::Builder, f, args, types, dotted::Bool)
     (f isa Type || f === ifelse || f === getproperty || f in FLAT) && return true
-    if !dotted && any(is_array, types)
+    if !dotted && any(T -> is_array(T) || is_followed(T), types)
         return which(array_rule!, Tuple{Sweep,Core.Typeof(f),Statement,Any}) !==
             which(array_rule!, Tuple{Sweep,Any,Statement,Any})
     end
