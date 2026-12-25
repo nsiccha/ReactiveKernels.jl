@@ -147,6 +147,11 @@
   `sum(w .* (v .* q))` had the slope `w .* v` in 32 bits: off by up to 7e-8, and infinite
   where the product is beyond 3e38. The same went for quotients, sums, products with a
   matrix, and slopes that square the data, as that of `atan.(q, v)` does.
+- A loop with parameters of 32 bits and data or numbers of 64 adds up the slopes in 64 bits.
+  The slope in `mu` of `-((y[t] - mu) / sigma)^2 / 2` was 0 at `sigma = 1f-30` and
+  `y[t] = 1e-80`, where 1e-20 for each pass is right, and infinite at `1f30` and `1e80`.
+  A number of 32 bits that the loop hands from pass to pass, or reads from an array, keeps
+  its slope in 32 bits.
 - `loggamma(a + m) - loggamma(a)`, as in the negative binomial, has the slope of the one
   function that ReactiveKernels computes for it. It was the difference of two slopes, which
   was off by up to 0.2 percent at `a = 1e12` and 0 at `a = 1e16`. The value beside
@@ -155,6 +160,13 @@
   the sum or one of the calls has a name of its own. Not so yet where `loggamma(a)` serves
   many differences, as in a plate that shares `a` or in a loop behind it: there slope and
   value are still plain differences, also where the kernel's own value is not.
+- A loop that adds up `-z^2 / 2` with `z = x / sigma`, as in a normal density, divides the
+  slope in `sigma` once behind the loop, and no longer in each pass. Where the loop adds up
+  nothing else, that slope is made from the value's own sum. A term with `z` below
+  2.7e-162 (4.6e-23 in 32 bits) has the slope 0 in `sigma`, as it has the value 0; between
+  that and 2.1e-154 (1.5e-19) the slope loses the digits the term has lost. For each
+  pass and a factor of 1 that is at most 3.2e-154 (2.3e-19). A parameter that `sigma` is
+  computed from loses that times the slope of `sigma` in it.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.

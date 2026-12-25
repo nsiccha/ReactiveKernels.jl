@@ -63,6 +63,120 @@ end
         s
     end
 end
+@kernel squares_only(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += (y[t] / sigma)^2; end; s; end
+end
+@kernel squares_only32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    sigma = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); s += (y[t] / sigma)^2; end; s; end
+end
+@kernel half_squares(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel half_squares32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    sigma = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel steep_sigma(q::V, y::V) = begin
+    sigma = 1e300 * q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel observed_ar1_32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    mu = q[1]
+    phi = tanh(q[2])
+    sigma = exp(q[3])
+    lp::Float32 = begin
+        s = 0f0
+        for t in 2:length(y)
+            z = (y[t] - mu - phi * (y[t-1] - mu)) / sigma
+            s += -z^2 / 2 - log(sigma)
+        end
+        s
+    end
+end
+@kernel square_in_a_branch(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); z = y[t] / sigma; s += z > 0 ? z^2 : z * y[t]; end; s; end
+end
+@kernel square_and_product(q::V, y::V, w::Float64) = begin
+    a = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); v = y[t]; s += a * (v * (v / w)) - v^2; end; s; end
+end
+@kernel square_and_quotient(q::V, y::V, w::Float64) = begin
+    a = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); v = y[t]; s += a * v / w * v - v^2; end; s; end
+end
+@kernel square_and_quotient32(q::Vector{Float32}, y::Vector{Float32}, w::Float32) = begin
+    a = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); v = y[t]; s += a * v / w * v - v^2; end; s; end
+end
+@kernel square_in_exp(q::V, y::V, w::Float64) = begin
+    a = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); v = y[t]; s += a * (v * (v / w)) + exp(-v^2); end; s; end
+end
+@kernel half_squares_two_sizes(q::Vector{Float32}, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel square_after_start(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 1e12; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel square_and_log(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2 - log(sigma); end; s; end
+end
+@kernel square_asked(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); z = y[t] / sigma; s += -z^2 / 2 + (z > 1 ? 1.0 : 0.0); end; s; end
+end
+@kernel square_handed_on(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; last = 0.0; for t in 1:length(y); z = y[t] / sigma; s += -z^2 / 2 + last; last = z; end; s; end
+end
+@kernel square_stored(q::V, y::V) = begin
+    sigma = q[1]
+    zs = begin; out = zeros(length(y)); for t in 1:length(y); z = y[t] / sigma; out[t] = z^2 / 2 + z; end; out; end
+    lp::Float64 = -sum(zs)
+end
+@kernel half_squares_true(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(true * (y[t] / sigma)^2) / 2; end; s; end
+end
+@kernel half_squares_unsigned(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s -= (y[t] / sigma)^2 / UInt64(2); end; s; end
+end
+@kernel half_squares_pi(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(π * (y[t] / sigma)^2) / 2; end; s; end
+end
+@kernel halves_times(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -0.5 * (y[t] / sigma)^2; end; s; end
+end
+@kernel half_squares_in_columns(q::V, Y::M) = begin
+    lp::Float64 = begin
+        total = 0.0
+        for g in 1:size(Y, 2)
+            sigma = exp(q[g])
+            s = 0.0
+            for t in 1:size(Y, 1); s += -(Y[t, g] / sigma)^2 / 2; end
+            total += s * q[1]
+        end
+        total
+    end
+end
+@kernel weighted_ratio(q::V, y::V, w::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += w[t] * (y[t] / sigma); end; s; end
+end
+@kernel weighted_ratio32(q::Vector{Float32}, y::Vector{Float32}, w::Vector{Float32}) = begin
+    sigma = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); s += w[t] * (y[t] / sigma); end; s; end
+end
 # The cotangent of the sum depends on the sum, and there are two sums.
 @kernel log_of_sum(q::V, y::V) = begin
     s = begin
@@ -1023,6 +1137,42 @@ end
         s
     end
 end
+@kernel two_sizes(q::Vector{Float32}, y::V) = begin
+    mu, sigma = q[1], q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += -((y[t] - mu) / sigma)^2 / 2
+        end
+        s
+    end
+end
+@kernel small_factor(q::Vector{Float32}, y::V) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * (1e-60 * y[t]); end; s; end
+end
+@kernel small_divisor(q::Vector{Float32}, y::V) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * (y[t] / 1e-60); end; s; end
+end
+@kernel small_addend(q::Vector{Float32}, y::V, sigma::Float32) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] / sigma * (y[t] + 1e-60); end; s; end
+end
+@kernel small_total(q::Vector{Float32}, y::V) = begin
+    total::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * y[t]; end; s; end
+    lp::Float64 = 1e-60 * total
+end
+@kernel two_shares(q::Vector{Float32}, y::V, z::V) = begin
+    w = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += (w * y[t] + (1 - w) * z[t]) * 1e-60; end; s; end
+end
+@kernel two_sizes_of_numbers(mu::Float32, sigma::Float32, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += -((y[t] - mu) / sigma)^2 / 2
+        end
+        s
+    end
+end
 @kernel single(q::Vector{Float32}, y::Vector{Float32}) = begin
     lp::Float32 = begin
         x, s = 0.0f0, 0.0f0
@@ -1767,6 +1917,40 @@ end
     @test near(value, reference, 1.0f-5) && near(slope, slopes, 1.0f-5)
 end
 
+# `z / sigma` is added up as `z`, which can be too small or too large for the 32 bits of
+# `mu` where the slope is not.
+@testset "loops: a parameter of 32 bits and data of 64" begin
+    g = gradient_kernel(LK.two_sizes; active = :q, want = :lp)
+    of_numbers = prepare(gradient_kernel(LK.two_sizes_of_numbers; active = (:mu, :sigma), want = :lp))
+    enzyme = ad_value_and_gradient_kernel(LK.two_sizes, AutoEnzyme(); active = :q, want = :lp)
+    density(mu, sigma, y) = -sum(abs2, (big.(y) .- mu) ./ big(sigma)) / 2
+    for (q, y) in ((Float32[0, 1f-30], fill(1e-80, 3)), (Float32[0, 1f30], fill(1e80, 3)), (Float32[0.3, 0.8], [1.0, 2.0, -0.5]))
+        # The density is a square in `mu`, so that a central difference has no error of its own.
+        h = big(sum(abs, y))
+        slope = Float32((density(q[1] + h, q[2], y) - density(q[1] - h, q[2], y)) / 2h)
+        reference = last(enzyme(q, y))
+        for run in (prepare(g), prepare_nonallocating(g, q, y))
+            slopes = last(run(q, y))
+            @test slopes isa Vector{Float32} && slopes[1] ≈ slope && isapprox(slopes, reference; rtol = 1.0f-5)
+        end
+        slopes = of_numbers(q[1], q[2], y)[2:3]
+        @test slopes isa NTuple{2,Float32} && slopes[1] ≈ slope && isapprox(slopes[2], reference[2]; rtol = 1.0f-5)
+    end
+    @test prepare(g)(Float32[0.3, 0.8], Float64[]) == (0.0, Float32[0, 0])
+    # Numbers in the source and what stands before the loop's result keep their 64 bits too.
+    for (kernel, slope, data...) in ((LK.small_factor, 3f-10, fill(1e50, 3)), (LK.small_divisor, 3f10, fill(1e-50, 3)),
+            (LK.small_total, 3f-10, fill(1e50, 3)), (LK.two_shares, 3f-10, fill(3e50, 3), fill(2e50, 3)), (LK.small_addend, 3f-30, zeros(3), 1f-30))
+        g = gradient_kernel(kernel; active = :q, want = :lp)
+        reference = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(Float32[2], data...))
+        # Enzyme takes the slope of `q[1] / sigma`, a number of 32 bits, in 32 bits.
+        @test only(reference) ≈ (kernel === LK.small_addend ? 0 : slope)
+        for run in (prepare(g), prepare_nonallocating(g, Float32[2], data...))
+            slopes = last(run(Float32[2], data...))
+            @test slopes isa Vector{Float32} && only(slopes) ≈ slope
+        end
+    end
+end
+
 @testset "scans: no step, one length, and whole numbers" begin
     f(kernel, active; types...) = prepare(gradient_kernel(kernel; active, want = :lp, types = (; types...)))
     none = Float64[]
@@ -1786,6 +1970,13 @@ end
     @test loops(LK.observed_ar1, :q) == 1
     @test loops(LK.observed_walk, :y) == 1
     @test loops(LK.smoothing, :q) == 2
+    # `-z^2 / 2` is in the density: the slope in `sigma` adds up `z^2` and divides once behind
+    # the loop. Where the density has no such product, `z / sigma` stays in the loop.
+    in_loop(kernel) = count(" / ", match(r"for .*?\n    end"s, source(kernel, :q)).match)
+    @test in_loop(LK.half_squares) == 2 && in_loop(LK.square_in_a_branch) == 2 && in_loop(LK.weighted_ratio) == 2
+    # The value's own sum serves for the slope, unless it starts elsewhere or holds more.
+    sums(kernel) = count(r"_sum\w* = 0", source(kernel, :q))
+    @test sums(LK.half_squares) == 0 && sums(LK.square_after_start) == 1 && sums(LK.square_and_log) == 1
     # An array written once for each entry is its own record.
     @test !occursin("_kept", source(LK.latent_ar1, :q))
     # A sum goes on through the arms of a branch, whose condition is asked once in a
@@ -1924,6 +2115,68 @@ end
         g = prepare(gradient_kernel(kernel; active = :q, want = :lp))
         @test first(last(g([0.3], y))) ≈ times * w * (1 - w) * sum(1 .- big.(y)) rtol = 1e-12
     end
+end
+
+# A loop forms no product that the density does not have: that can be 0 or infinite where
+# the value and the slope are ordinary numbers.
+@testset "loops: the same data in another unit" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    q, y = [0.3, 0.4, -0.2], [0.5, -1.0, 2.0, 0.25]
+    plain = slopes(LK.observed_ar1, q, y)
+    for u in (1e-170, 1e170)
+        got = slopes(LK.observed_ar1, [0.3u, 0.4, -0.2 + log(u)], y .* u)
+        @test got[2] ≈ plain[2] rtol = 1e-10
+        @test got[3] ≈ plain[3] rtol = 1e-10
+        @test got[1] ≈ plain[1] / u rtol = 1e-10
+        @test only(slopes(LK.weighted_ratio, [u], fill(u, 3), fill(u, 3))) ≈ -3 rtol = 1e-14
+    end
+    plain = slopes(LK.observed_ar1_32, Float32.(q), Float32.(y))
+    for u in (1f-23, 1f20)
+        got = slopes(LK.observed_ar1_32, [0.3f0 * u, 0.4f0, -0.2f0 + log(u)], Float32.(y) .* u)
+        @test all(isapprox.(got, plain ./ [u, 1, 1]; rtol = 1f-3))
+        @test only(slopes(LK.weighted_ratio32, [u], fill(u, 3), fill(u, 3))) ≈ -3 rtol = 1f-6
+    end
+    # The square is there, and the product comes from another term, whose slope is not small.
+    for u in (1.0, 1e-160, 1e-170)
+        @test only(slopes(LK.square_and_product, [2.0], fill(u, 3), u)) ≈ 3u rtol = 1e-14
+        @test only(slopes(LK.square_and_quotient, [2.0], fill(u, 3), u)) ≈ 3u rtol = 1e-14
+    end
+    @test only(slopes(LK.square_and_quotient32, [2f0], fill(1f-23, 3), 1f-23)) ≈ 3f-23 rtol = 1f-6
+    @test only(slopes(LK.square_in_exp, [2.0], fill(1e170, 3), 1e170)) ≈ 3e170 rtol = 1e-14
+    # `sigma` has 32 bits and the square 64: 3e-110 / 1e-90.
+    @test only(slopes(LK.half_squares_two_sizes, [1f-30], fill(1e-55, 3))) ≈ 3f-20 rtol = 1f-5
+    # The pass reads `z` elsewhere too, starts its sum at another number or adds more to it.
+    for sigma in (0.5, 2.0)
+        squares, rest = sum(abs2, y) / sigma^3, sum(y) / sigma^2
+        @test only(slopes(LK.square_asked, [sigma], y)) ≈ squares
+        @test only(slopes(LK.square_after_start, [sigma], y)) ≈ squares
+        @test only(slopes(LK.square_and_log, [sigma], y)) ≈ squares - length(y) / sigma
+        @test only(slopes(LK.square_stored, [sigma], y)) ≈ squares + rest
+        @test only(slopes(LK.square_handed_on, [sigma], y)) ≈ squares - sum(y[1:end-1]) / sigma^2
+    end
+    @test only(slopes(LK.square_after_start, [1.0], fill(1e-3, 6))) ≈ 6e-6 rtol = 1e-14
+    # Factors that are a power of two, and others that `ispow2` or a minus sign does not take.
+    for (kernel, times) in ((LK.half_squares_true, 1), (LK.half_squares_unsigned, 1), (LK.halves_times, 1), (LK.half_squares_pi, π))
+        @test only(slopes(kernel, [2.0], y)) ≈ times * sum(abs2, y) / 8
+    end
+    # The value's own sum in a loop in a loop, with a scale for each outer pass.
+    Y, q = [0.5 -1.0 2.0; 0.25 0.75 -1.5], [0.3, 0.4, -0.2]
+    inner = vec(sum(abs2, Y; dims = 1)) .* exp.(-2 .* q)
+    @test slopes(LK.half_squares_in_columns, q, Y) ≈ inner .* q[1] .- [sum(inner) / 2, 0, 0]
+    # A term `-z^2 / 2` that is too small for the numbers is 0 in the value, and its slope in
+    # `sigma` is 0 with it: 3e-240 and 3f-36 by Enzyme.
+    @test prepare(gradient_kernel(LK.half_squares; active = :q))([1e-100], fill(1e-270, 3)) == (0.0, [0.0])
+    @test prepare(gradient_kernel(LK.half_squares32; active = :q))([1f-10], fill(1f-33, 3)) == (0f0, [0f0])
+    # The squares add up to 3e308, which is too large, and their halves do not.
+    value, slope = prepare(gradient_kernel(LK.half_squares; active = :q))([1e100], fill(1e254, 3))
+    @test value ≈ -1.5e308 && only(slope) ≈ 3e208
+    @test only(slopes(LK.square_and_log, [1e100], fill(1e254, 3))) ≈ 3e208
+    # `sigma = 1e300 * q`: 1e-4 by Enzyme, and where the squares are divided in each pass.
+    @test only(slopes(LK.steep_sigma, [1e-320], [1e-162 * (1e300 * 1e-320)])) == 0
+    # The slope of `z^2` alone is `2z`, which is divided in each pass.
+    @test only(slopes(LK.squares_only, [1e-100], fill(1e-270, 3))) ≈ -6e-240 rtol = 1e-14
+    @test only(slopes(LK.squares_only32, [1f-10], fill(1f-33, 3))) ≈ -6f-36 rtol = 1f-6
+    @test only(slopes(LK.half_squares, [2.0], y)) ≈ sum(abs2, y) / 8 && slopes(LK.half_squares, [2.0], Float64[]) == [0.0]
 end
 
 # The total starts as a number without a gradient, so the pass is written a second time.

@@ -335,8 +335,10 @@ function hand_back!(w::Sweep, l::Loop)
         if length(alike) == 1
             running_sums!(after, pass, x, total!(arm, x))
         elseif x === first(alike)
-            parts = Any[(c = total!(arm, y); last(came_from[y]) ? negative!(arm.b, b.types[y], c) : c) for y in alike]
-            running_sums!(after, pass, origin, foldl((a, c) -> plus!(arm.b, b.types[origin], a, c), parts); joined = true)
+            totals = Any[total!(arm, y) for y in alike]
+            S = with_bits_of(b, b.types[origin], totals...)
+            parts = Any[last(came_from[y]) ? negative!(arm.b, S, c) : c for (y, c) in zip(alike, totals)]
+            running_sums!(after, pass, origin, foldl((a, c) -> plus!(arm.b, S, a, c), parts); joined = true)
         end
     end
     finish!(pass, unit ? Any[] : given)
@@ -344,13 +346,13 @@ function hand_back!(w::Sweep, l::Loop)
         reached[j] && give!(w, seed, sums[j] ? given[j] : pass.ends[slopes[j]])
     end
     for (x, c, factors) in after
-        T = b.types[x]
+        unit && (factors = Any[(*, given[findfirst(reached)]); factors])
+        T = with_bits_of(b, b.types[x], c, last.(factors)...)
         for (f, a) in Iterators.reverse(factors)
             c = f === (*) ? times!(b, T, c, a) : f === (/) ? over!(b, T, c, a) : negative!(b, T, c)
         end
-        unit && (c = times!(b, T, c, given[findfirst(reached)]))
         # Without a pass nothing is handed back, whatever the factors are.
-        isempty(factors) && !unit || c isa Number || (c = write!(b, if_any, l.passes, c))
+        isempty(factors) || c isa Number || (c = write!(b, if_any, l.passes, c))
         give!(w, x, c)
     end
 end
@@ -493,6 +495,59 @@ function varying_part(pass::LoopReverse, a)
         s.f === (/) && fixed(2) || s.f === (-) && length(s.args) == 1 ? varying_part(pass, s.args[1]) : a
 end
 
+# The type in which a slope of type `T` is computed from `parts`: with the bits of all of them,
+# also where `T` has fewer. What is too small or too large for `T` on the way may not be so
+# after the next factor.
+with_bits_of(b::Builder, T::Type, parts...) = mapreduce(promote_type, parts; init = T) do a
+    S = a === nothing ? T : eltype(atom_type(b, a))
+    S <: AbstractFloat ? S : T
+end
+
+# Whether the passes of the density read `z` for its square alone. A slope with `z` in it
+# comes from that square then, and not from a product that is there where the square is 0.
+function only_squared(l::Loop, z)
+    reads, squares = Dict{Symbol,Int}(), Dict{Symbol,Int}()
+    foreach(s -> count_names!(reads, s), l.body.steps)
+    foreach(a -> count_names!(reads, a), l.body.results)
+    foreach(s -> is_square(s, z) && count_names!(squares, s), l.body.steps)
+    0 < get(squares, z, 0) == get(reads, z, 0)
+end
+is_square(s, z) = s isa Statement && !s.dotted && !isempty(s.args) && s.args[1] === z &&
+    (s.f === abs2 || s.f === (^) && s.args[2] === 2 || s.f === (*) && length(s.args) == 2 && s.args[2] === z)
+# The density's own sum of `z^2 / 2` or `-z^2 / 2` and of nothing else, from 0 on: its name
+# and what it takes to be the sum of `z^2`. Or `nothing`.
+function sum_of_halves(pass::LoopReverse, z, T::Type)
+    b, l = pass.w.b, pass.loop
+    for (k, result) in enumerate(l.body.results)
+        s = result isa Symbol ? get(b.definitions, result, nothing) : nothing
+        b.types[l.finals[k]] === T && is_zero(l.seeds[k]) && s isa Statement && s.f in (+, -) &&
+            length(s.args) == 2 && s.args[1] === l.carried[k] || continue
+        times = squares_in(b, s.args[2], z)
+        times in (2, -2) && return l.finals[k], s.f === (-) ? -times : times
+    end
+end
+# What `x` has to be multiplied with to be `z^2`, if that is a power of two.
+function squares_in(b::Builder, x, z)
+    s = x isa Symbol ? get(b.definitions, x, nothing) : nothing
+    is_square(s, z) && return 1
+    s isa Statement && !s.dotted || return nothing
+    # Not `true` or `π`, which `ispow2` does not take, nor `UInt64(2)`, whose `-` wraps around.
+    power(a) = a isa Union{Base.BitSigned,Base.IEEEFloat} && ispow2(abs(a))
+    s.f === (-) && length(s.args) == 1 && return times_of(squares_in(b, s.args[1], z), -1)
+    s.f === (/) && power(s.args[2]) && return times_of(squares_in(b, s.args[1], z), s.args[2])
+    s.f === (*) && length(s.args) == 2 || return nothing
+    k = findfirst(power, s.args)
+    k === nothing ? nothing : times_of(squares_in(b, s.args[3-k], z), inv(s.args[k]))
+end
+times_of(times, a) = times === nothing ? nothing : times * a
+# Whether something that the pass hands on or stores reads `a`, as far as it is written.
+function stays_in(pass::LoopReverse, a)
+    steps = pass.arm.b.steps
+    read = union!(Set{Symbol}(x for x in pass.next if x isa Symbol), stored_arrays(steps))
+    needed_steps!(read, steps)
+    a in read
+end
+
 """
 The number `x` from outside gets `c` from every pass. Adds to `after` the sums of
 what differs from pass to pass, each with `x` and with the factors and signs that
@@ -504,10 +559,23 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
     # It is the same in every pass, up to how many there are.
     same = outside_loop!(pass, c)
     same === nothing ||
-        return push!(after, (x, times!(b, T, same isa Number ? T(same) : same, pass.loop.passes), Any[factors; (*, 1)]))
+        return push!(after, (x, times!(b, T, same isa Number ? with_bits_of(b, T, same)(same) : same, pass.loop.passes), Any[factors; (*, 1)]))
     s = made_by(b, c)
     fixed(a) = outside_loop!(pass, a)
     if s !== nothing && s.f === (*) && length(s.args) == 2
+        # `z * (z / y)` as `z^2 / y`, unless the pass needs `z / y` for something else. Only
+        # where it comes from the square in the density: any other can be 0 or infinite where
+        # the value and the slope are neither. Halves are added up, as in the density: their
+        # sum is not too large where its own is not.
+        for (z, quotient) in (s.args, reverse(s.args))
+            of = made_by(b, quotient)
+            of !== nothing && of.f === (/) && of.args[1] === z && fixed(of.args[2]) !== nothing &&
+                b.types[z] === T && only_squared(pass.loop, z) && !stays_in(pass, quotient) || continue
+            behind(times) = Any[factors; (*, times); (/, fixed(of.args[2]))]
+            own = sum_of_halves(pass, z, T)
+            own === nothing || return push!(after, (x, own[1], behind(own[2])))
+            return add_up!(after, pass, x, write!(pass.arm.b, /, times!(pass.arm.b, T, z, z), 2), behind(2))
+        end
         k = findfirst(a -> fixed(a) !== nothing, s.args)
         k === nothing || return running_sums!(after, pass, x, s.args[3-k], Any[factors; (*, fixed(s.args[k]))]; joined)
     elseif s !== nothing && s.f === (/)
@@ -519,6 +587,11 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
         running_sums!(after, pass, x, s.args[1], factors; joined)
         return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors; (-, nothing)] : factors; joined)
     end
+    add_up!(after, pass, x, c, factors)
+end
+function add_up!(after, pass::LoopReverse, x::Symbol, c, factors)
+    b = pass.w.b
+    T = with_bits_of(b, b.types[x], c)
     # Two values can get the same sum, up to their factors.
     for (k, a) in enumerate(pass.next)
         s = get(b.definitions, a, nothing)
