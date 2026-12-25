@@ -102,6 +102,32 @@ end
     p = (; a = q[1], b = y)
     lp::Float64 = total_of(p)
 end
+# Two arms whose tuples differ, or have one type but not both their parts here.
+@kernel other_names(q::V, k::Int) = begin
+    lp::Float64 = begin
+        p = k > 0 ? (; a = q[1], b = q[2]) : (; b = q[1], a = q[2])
+        p.a
+    end
+end
+@kernel other_length(q::V, k::Int) = begin
+    lp::Float64 = begin
+        p = (q[1], q[2])
+        k > 0 && (p = (q[1],))
+        p[1]
+    end
+end
+@kernel from_the_data(q::V, data::@NamedTuple{a::Float64, b::Float64}, k::Int) = begin
+    lp::Float64 = begin
+        p = k > 0 ? data : (; a = 1.0, b = 2.0)
+        p.a * q[1]
+    end
+end
+@kernel or_throws(q::V, k::Int) = begin
+    lp::Float64 = begin
+        p = k >= 0 ? (; a = q[1], b = q[2]) : throw(DomainError(k))
+        p.a * p.b
+    end
+end
 @kernel no_such_part(q::V) = begin
     lp::Float64 = begin
         p = (; a = q[1])
@@ -140,6 +166,7 @@ const CASES = [
     (K.in_an_array, (series(2),)),
     (K.inside_a_statement, (series(2), series(2) .+ 1)),
     (K.chosen_tuple, (0, 1, 2)),
+    (K.or_throws, (0, 1)),
     (K.carried, (series(5), Float64[], series(1))),
     (K.swapped, (series(5), Float64[], series(1))),
     (K.given_by_a_loop, (series(5), Float64[], series(1))),
@@ -178,6 +205,10 @@ end
 
 @testset "tuples: refused by name" begin
     @test_throws "a tuple that the gradient flows through is handed on whole" gradient_kernel(K.handed_on_active; active = :q, want = :lp)
+    @test_throws "a branch gives" gradient_kernel(K.other_names; active = :q, want = :lp)
+    @test_throws "after one arm of a branch" gradient_kernel(K.other_length; active = :q, want = :lp)
+    @test_throws "one that was made elsewhere" gradient_kernel(K.from_the_data; active = :q, want = :lp)
+    @test_throws DomainError prepare(gradient_kernel(K.or_throws; active = :q, want = :lp))(Q, -1)
     @test_throws "part `b` of a tuple without it" gradient_kernel(K.no_such_part; active = :q, want = :lp)
     @test_throws "a loop in which `p` is a" gradient_kernel(K.changes_names; active = :q, want = :lp)
 end

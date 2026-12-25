@@ -360,6 +360,22 @@ function gather!(b::Builder, condition, s::Statement)
         Any[]
     end
 end
+"""
+    filled!(entry, builder, bases, types, n) -> Parts of the arrays' names
+
+Arrays of `n` numbers of the given `types`, all filled in one loop over their
+places: `entry(body, k)` writes the steps for the place `k` into the builder `body`
+and returns one value for each array. So a call that gives several numbers at
+once runs once for each place.
+"""
+filled!(entry, b::Builder, bases, types, n) = region_of!(b, bases) do inner
+    arrays = Any[write!(inner, zeros, type_name(T), n; base) for (base, T) in zip(bases, types)]
+    loop!(inner, n, Symbol[], Any[]) do body, k, _
+        foreach((array, value) -> store!(body, array, value, Any[k]), arrays, entry(body, k))
+        Any[]
+    end
+    Parts(arrays)
+end
 "The step `s` where `condition` holds, and elsewhere 0 for a number and an empty array for an array."
 function only_if!(b::Builder, condition, s::Statement)
     T, inside = b.types[s.name], fresh!(b, s.name)
