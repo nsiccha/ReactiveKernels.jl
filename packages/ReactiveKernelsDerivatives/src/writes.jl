@@ -73,7 +73,9 @@ const ONLY_READS = union(NEVER_CALLS, CALLS_WITH_ENTRIES, MAKES_NEW,
 const READS_FOR_STATISTICS = (:mean, :median, :quantile, :var, :varm, :std, :stdm, :cov, :cor, :middle)
 # What a constructor of Julia's makes without writing into what it is handed.
 const MADE_WITHOUT_WRITING = Union{Number,AbstractArray,Tuple,NamedTuple,AbstractDict,AbstractSet,Ref,Pair,AbstractString,AbstractChar,Symbol,Expr,
-    Exception,Base.Generator,Base.Iterators.Zip,Base.Iterators.Enumerate,Base.Broadcast.Broadcasted,LinearAlgebra.Factorization,Some,Nothing}
+    Exception,Base.Generator,Base.Iterators.Zip,Base.Iterators.Enumerate,Base.Broadcast.Broadcasted,LinearAlgebra.Factorization,Some,Nothing,
+    # Types that are called to ask about the type of an operand.
+    Base.IteratorSize,Base.IteratorEltype,IndexStyle,Base.Broadcast.BroadcastStyle,Base.OrderStyle,Base.ArithmeticStyle,Base.RangeStepStyle}
 # Reading from one of these, or writing text into it, changes it.
 const CHANGED_BY_READING = Union{IO,Base.Iterators.Stateful,AbstractChannel}
 # Values that call the functions they hold.
