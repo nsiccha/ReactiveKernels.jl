@@ -26,11 +26,11 @@ are recorded in the git history only.
 
 - **Added:** a kernel called in a kernel's text takes the arguments that Julia's own
   call would: declared keywords (`child(x; s = 2)`, `child(x, s = 2)`, `child(x; s)`),
-  omitted defaults of positional and keyword arguments, and splats, also with a `do`
-  block, whose function is the first argument (`child(x; s = 2) do v … end`). On a straight line
+  omitted defaults of positional and keyword arguments, and splats. On a straight line
   the child's recipes still join the caller's graph, and an omitted default is a recipe
   of it. A splat of a value (`child(both...)`) applies the child prepared once, as a
-  call in a lazy arm does. These calls were refused with "nested KernelSpec call
+  call in a lazy arm does. So does a call with a `do` block, as before, now also with
+  keywords and omitted defaults. These calls were refused with "nested KernelSpec call
   arguments must be declared graph ports" or "require a positional-only boundary".
   A `KernelSpec` called directly takes keywords too: `spec(x; s = 2)` is
   `prepare(spec)(x; s = 2)`.

@@ -2865,7 +2865,8 @@ end
 
 function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local_types,
                                       context, materialized, cell_locals, straight,
-                                      scoped, endpoint_cache, lift_scope, boundary_types)
+                                      scoped, endpoint_cache, lift_scope, boundary_types,
+                                      applied::Bool = false)
     _symbol_in(ex.head, (:quote, :inert)) && return ex, nothing
     # A nested plate/scan owns a different scalar caller scope. Its authoring
     # pass rewrites the do-block after registering that region's formals and
@@ -2876,8 +2877,13 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         if _kernel_call_binding(mod, call, locals) in (plate, scan)
             return ex, nothing
         end
+        # A child with a `do` block is applied, prepared once, on a straight line
+        # too (`applied`).
         _kernel_called_spec(call, mod, locals, nested_specs, scoped) === nothing ||
-            (ex = _kernel_do_call(call, ex.args[2]))
+            return _kernel_constructed_endpoint(
+                _kernel_do_call(call, ex.args[2]), mod, locals, nested_specs, local_types,
+                context, materialized, cell_locals, false, scoped, endpoint_cache,
+                lift_scope, boundary_types, true)
     end
 
     # `object(owner_args...).endpoint(endpoint_args...)` is source-level graph
@@ -3193,7 +3199,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         rewritten_ex = _kernel_bound_call(rewritten[1], spec, rewritten[2:end])
     elseif spec !== nothing &&
            (lowering = _kernel_unspliced_call_lowering(
-                rewritten_ex, spec, nested_specs, whole)) !== nothing
+                rewritten_ex, spec, nested_specs, whole && !applied)) !== nothing
         # The splicer cannot reach a lazy arm or a deferred lexical scope, so
         # the call would stay a runtime `(spec::KernelSpec)(args...)`, which
         # looks the child's kernel up in its graph's cache (and prepares it at
@@ -7517,11 +7523,12 @@ kernel's recipes into this graph during construction. The call takes what the
 kernel's signature takes, as in Julia: arguments by position, declared keywords
 (`child(x; s = 2)`), and omitted defaults, which become recipes of this graph.
 A splat of a value (`child(both...)`), whose length only the running program
-knows, applies the prepared child instead. A call that the signature cannot
-take is refused here. Destructure the nested default output boundary exactly. Every
-call site receives fresh internal value identities, so repeated calls remain
-independent while the outer planner can prune or CSE their recipes. No nested
-runtime call remains in a prepared kernel.
+knows, applies the prepared child instead, and so does a call with a `do`
+block. A call that the signature cannot take is refused here. Destructure the
+nested default output boundary exactly. Every call site receives fresh internal
+value identities, so repeated calls remain independent while the outer planner
+can prune or CSE their recipes. No nested runtime call remains in a prepared
+kernel.
 
 A child applied to elements, as in `child.(xs)`, `map(child, xs)` or
 `sum(child, xs)`, is lowered as the call `child(x)` in a comprehension is: its
