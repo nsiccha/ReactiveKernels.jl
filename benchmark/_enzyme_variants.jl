@@ -207,7 +207,6 @@ function select_enzyme!(variant::Variant)
         replay = get(ENV, "RK_ENZYME_REGISTERED_VERSION", "")
         bound = isempty(replay) ? _root_enzyme_compat() : "=$replay"
         _set_compat!(project_path, project, compat, Dict("Enzyme" => bound), ("EnzymeCore",))
-        selection["latest_registered"] = _latest_registered_enzyme()
         target = if isempty(replay)
             selection["request"] = "newest registered release admitted by the environment"
             # `update` finds the newest admitted release; the targeted `add`
@@ -223,6 +222,9 @@ function select_enzyme!(variant::Variant)
         _resolve_with_fallback!(selection) do preserve
             Pkg.add(Pkg.PackageSpec(name = "Enzyme", version = VersionNumber(target)); preserve)
         end
+        # Read after the resolve: it refreshes the registry, and a copy read
+        # before it can name an older release than the one that ran.
+        selection["latest_registered"] = _latest_registered_enzyme()
     else
         dogfood = variant.dogfood
         dogfood isa DogfoodSource || throw(dogfood)
