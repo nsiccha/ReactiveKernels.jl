@@ -4,29 +4,9 @@
 # The calls being taken apart, so that one that comes back to itself ends.
 const OPEN_CALLS = :ReactiveKernelsDerivatives_open_calls
 
-# These read the bits of a number. What they give looks like a whole number,
-# which has no derivative, but the number can be put together from it again.
-const READS_BITS = Set{Any}(Any[reinterpret, Core.bitcast, Base.significand, Base.exponent, Base.frexp])
-
-const FROM_BITS = Set{Any}(Any[reinterpret, Core.bitcast])
-
-# A function may read the bits far inside, and what it gives is taken for a whole
-# number. A number put together from computed bits may move with the inputs, and
-# that cannot be told here. The bits of an input are data.
-function refuse_computed_bits(b::Builder, ref, args, types, dotted::Bool)
-    any(T -> T <: Type{<:AbstractFloat}, types) || return
-    any(((a, T),) -> is_discrete(T) && haskey(b.definitions, a), zip(args, types)) &&
-        refuse(show_call(ref, dotted), " makes a number from its bits, and those are computed")
-end
-
-reads_bits(mod::Module, x) = false
-reads_bits(mod::Module, x::Symbol) = isdefined(mod, x) && getglobal(mod, x) in READS_BITS
-reads_bits(mod::Module, x::GlobalRef) = isdefined(x.mod, x.name) && getglobal(x.mod, x.name) in READS_BITS
-reads_bits(mod::Module, x::Expr) = any(a -> reads_bits(mod, a), x.args)
-
 # Whether the reverse has a rule for a call of `f` with these operands.
 function has_reverse(b::Builder, f, args, types, dotted::Bool)
-    f isa Type || f === ifelse || f === getproperty || f in FLAT && return true
+    (f isa Type || f === ifelse || f === getproperty || f in FLAT) && return true
     if !dotted && any(is_array, types)
         return which(array_rule!, Tuple{Sweep,Core.Typeof(f),Statement,Any}) !==
             which(array_rule!, Tuple{Sweep,Any,Statement,Any})
@@ -51,20 +31,20 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         return value === nothing ? nothing : one_per_cell!(b, value, args)
     end
     dotted = dotted && any(is_array, types)
-    f in FROM_BITS && refuse_computed_bits(b, ref, args, types, dotted)
     any(a -> is_active(b, a), args) || return nothing
     has_reverse(b, f, args, types, dotted) && return nothing
     f in READS_BITS && refuse(show_call(ref, dotted), " reads the bits of a number")
     entries = dotted ? Type[is_array(T) ? eltype(T) : T for T in types] : types
-    # Which method runs has to follow from the types alone.
-    f isa Function && Base.isdispatchtuple(Tuple{Core.Typeof(f),entries...}) || return nothing
-    source = source_of(f, entries)
     # A comparison, a length or a whole number does not move with the operands.
-    if is_discrete(Base.promote_op(f, entries...))
-        source isa NamedTuple && reads_bits(source.module_, source.body) &&
+    result = Base.promote_op(f, entries...)
+    if is_discrete(result)
+        result === Bool || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
             refuse(show_call(ref, dotted), " reads the bits of a number")
         return nothing
     end
+    # Which method runs has to follow from the types alone.
+    f isa Function && Base.isdispatchtuple(Tuple{Core.Typeof(f),entries...}) || return nothing
+    source = source_of(f, entries)
     source === nothing && return nothing
     source isa String && refuse("no derivative is known for ", show_call(ref, dotted), ": ", source)
     # The same function with other types is another method, such as the one that

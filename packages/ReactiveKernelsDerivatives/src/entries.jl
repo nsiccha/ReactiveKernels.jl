@@ -11,7 +11,10 @@ chooses between finished derivatives, as only that of the arm that is taken has
 to be a number.
 """
 function each_entry!(body, b::Builder, ref, args, entries)
-    cell = Builder(b.mod, copy(b.types), copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
+    # Julia takes a tuple or a `Ref` under a dot apart in its own way.
+    all(a -> (T = atom_type(b, a); is_array(T) || is_number(T) || T <: Union{Type,Function}), args) ||
+        refuse(show_call(ref, true), " runs over something that is neither a number nor an array")
+    cell = Builder(b.mod, b.types, copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
         b.used, Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart)
     meaning = Dict{Symbol,Any}()
     operands = Any[]

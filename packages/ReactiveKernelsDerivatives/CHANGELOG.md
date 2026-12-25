@@ -27,7 +27,8 @@
   is a kernel called inside an expression or a branch, and a function that a value
   holds. The `logpdf`, `logcdf` and `logccdf` of the laws in
   ReactiveKernelsDistributionKernels work this way. A function that calls itself,
-  writes into its arguments or reads the bits of a number is refused by name.
+  writes into its arguments or hands out the bits of a number is refused by name. So
+  is a tuple or a `Ref` beside an array under a dot.
 - `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
   gradient flows through `x`.
 

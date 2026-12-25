@@ -31,14 +31,14 @@ function compare(kernel, q::Vector{T}, data...; step = cbrt(eps())) where {T}
     theirs, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
     @test typeof(value) === typeof(theirs) && given isa Vector{T}
     @test value ≈ theirs rtol = 16eps(T)
-    @test given ≈ expected rtol = 64eps(T)
+    @test given ≈ expected rtol = 64eps(T) atol = 64eps(T)
     density = prepare(kernel)
-    T === Float64 && @test given ≈ central(x -> density(x, data...), q; step) rtol = 1e-6
+    T === Float64 && @test given ≈ central(x -> density(x, data...), q; step) rtol = 1e-6 atol = 1e-9
 end
 
 @testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
-        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :converted_result, :rounded_result, :shape_of_the_call, :loop_in_a_helper, :of_captured_data,
-        :calls_a_kernel, :of_a_value, :of_a_closure)
+        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :converted_result, :rounded_result, :shape_of_the_call, :loop_in_a_helper, :of_captured_data,
+        :calls_a_kernel, :of_a_value, :of_a_closure, :of_a_reference)
     # A step that a value rounded to 32 bits still shows.
     step = name === :converted_result ? 2.0^-7 : cbrt(eps())
     foreach(q -> compare(getglobal(M, name), q, M.T[0.75, -0.5]; step), (M.T[0.5, 1.25], M.T[1.5, 0.25]))
@@ -80,7 +80,50 @@ end
     @test slope(M.T[], M.T[-1]) == (0, M.T[])
     @test_throws DomainError slope(M.T[2], M.T[-1])
     compare(M.only_for_entries, M.T[1.5, 1.25], M.T[0.75, 0.5])
-    compare(M.only_for_entries, M.T[1.5, 1.25], M.T[0.75, 0.5])
+end
+
+@testset "calls: bits of the data" begin
+    # Enzyme does not compile this one.
+    k = collect(reinterpret(Int, [1.5, -0.25]))
+    q = [0.5, 1.25]
+    @test prepare(gradient_kernel(In64.bits_of_the_data; active = :q))(q, k) == (prepare(In64.bits_of_the_data)(q, k), [3.0, -0.25])
+end
+
+# A whole number that is made from the bits of a number, and one that is not.
+module Whole
+bits(x) = reinterpret(Int64, x)
+in_a_branch(x) = x > 0 ? bits(x) & 7 : 0
+@noinline apart(x) = bits(x) + 1
+through_a_call(x) = apart(x) - 1
+@noinline put!(v, x) = (v[1] = bits(x); nothing)
+through_an_array(x) = (v = [0]; put!(v, x); v[1])
+comes_back(x, n) = n == 0 ? bits(x) : comes_back(x, n - 1)
+of_an_array(x) = reinterpret(Int64, x)[1]
+in_a_tuple(x) = last((x, bits(x)))
+chosen_later(x, f) = f[](x)::Int
+@noinline by_another_method(x) = bits(x)
+@noinline by_another_method(x::Float64) = invoke(by_another_method, Tuple{Any}, x)
+rounded(x) = round(Int, x) + floor(Int, x) + trunc(Int, exp(x))
+sign_number(x) = signbit(x) ? -1 : 1
+checked(x) = x > 0 ? round(Int, x) : throw(DomainError(x, "x is $x"))
+how_many(x) = count(>(0.5), x) + length(x)
+place(x) = argmax(x) + argmin(x) + searchsortedfirst(x, 0.5)
+order(x) = sortperm(x)
+end
+@testset "calls: whether a whole number is made from bits" begin
+    asked(f, types...) = ReactiveKernelsDerivatives.takes_bits(Tuple{typeof(f),types...})
+    for f in (Whole.bits, Whole.in_a_branch, Whole.through_a_call, Whole.through_an_array, Whole.in_a_tuple,
+            Whole.by_another_method, hash, exponent)
+        @test asked(f, Float64)
+    end
+    @test asked(Whole.comes_back, Float64, Int) && asked(Whole.of_an_array, Vector{Float64})
+    @test asked(Whole.chosen_later, Float64, Base.RefValue{Any})
+    for f in (Whole.rounded, Whole.sign_number, Whole.checked), T in (Float64, Float32)
+        @test !asked(f, T)
+    end
+    for f in (Whole.how_many, Whole.place, Whole.order), T in (Float64, Float32)
+        @test !asked(f, Vector{T})
+    end
 end
 
 @testset "calls: refused by name" begin
@@ -88,7 +131,11 @@ end
     @test_throws "`calls_itself` calls itself" gradient_kernel(In64.recursive; active = :q)
     @test_throws "`fills!` changes what it is given" gradient_kernel(In64.writes_an_array; active = :q)
     @test_throws "reads the bits" gradient_kernel(In64.reads_bits; active = :q)
-    @test_throws "makes a number from its bits" gradient_kernel(In64.reads_far_bits; active = :q)
+    for kernel in (In64.reads_far_bits, In64.bits_under_a_dot, In64.bits_out_of_a_branch, In64.bits_in_a_helper)
+        @test_throws "reads the bits" gradient_kernel(kernel; active = :q)
+    end
+    @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
+    @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
     @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
 end
 

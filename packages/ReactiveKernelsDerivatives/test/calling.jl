@@ -71,6 +71,20 @@ end
 @kernel converted_result(q::V, y::V) = begin
     lp = q[1] * declares_result(q[2])
 end
+# All three arms, with the number that all entries share in each place.
+@kernel dotted_branch(q::V, y::V) = begin
+    lp = sum(returns_early.(q, q[2])) + sum(returns_early.(y, q[1])) + sum(returns_early.(q, q))
+end
+sign_apart(x) = signbit(x) ? -x : 2x
+# Whole numbers made from moving ones, none of them from their bits. No point of the
+# tests is where one of them jumps.
+steps_of(x) = round(Int, 4x) + floor(Int, x) + trunc(Int, x)
+@kernel whole_numbers(q::V, y::V) = begin
+    lp = q[argmax(q)] * steps_of(q[2]) + sum(q[sortperm(q)] .* y) + sum(steps_of.(q) .* q)
+end
+@kernel sign_of_a_number(q::V, y::V) = begin
+    lp = sign_apart(q[1]) * q[2] + sum(sign_apart.(q .* y))
+end
 @kernel only_for_entries(q::V, y::V) = begin
     lp = sum(times_log.(q, y[1]))
 end
@@ -131,6 +145,35 @@ end
 end
 @kernel reads_bits(q::Vector{Float64}) = begin
     lp = through_the_bits(q[1])
+end
+make_a_number(i) = reinterpret(Float64, i)
+from_given_bits(x, i) = x * reinterpret(Float64, i)
+@kernel bits_in_a_helper(q::Vector{Float64}) = begin
+    lp = make_a_number(bits_two_calls_away(q[1])) * 2.0
+end
+@kernel bits_under_a_dot(q::Vector{Float64}) = begin
+    lp = sum(from_given_bits.(q, bits_two_calls_away(q[1])))
+end
+@kernel bits_out_of_a_branch(q::Vector{Float64}) = begin
+    lp = begin
+        i = q[2] > 0 ? bits_two_calls_away(q[1]) : 0
+        reinterpret(Float64, i) * 2.0
+    end
+end
+# The bits of the data are data.
+@kernel bits_of_the_data(q::Vector{Float64}, k::Vector{Int}) = begin
+    lp = q[1] * make_a_number(k[1]) + sum(from_given_bits.(q, k))
+end
+weighted_sum(x, w) = x * sum(w)
+@kernel tuple_beside_an_array(q::V, y::V) = begin
+    lp = sum(weighted_sum.(q, (y[1], y[2])))
+end
+@kernel reference_beside_an_array(q::V, y::V) = begin
+    lp = sum(weighted_sum.(q, Ref(y)))
+end
+# What a function closed over is read when the gradient runs.
+const of_a_reference = let factor = Ref(T(2))
+    over_all_entries(x -> x * factor[])
 end
 @kernel reads_far_bits(q::Vector{Float64}) = begin
     lp = from_far_bits(q[1])
