@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.336
+## 0.2.338
 
 - **Breaking:** the C++ back end is now a package of its own,
   `ReactiveKernelsCpp` under `packages/`. Add it to your project and write
@@ -37,6 +37,27 @@ are recorded in the git history only.
   earlier one does not load with this version.
 - A change to the C++ back end no longer makes ReactiveKernels compile again in
   a checkout. The generated programs are unchanged.
+
+## 0.2.337
+
+- **Fixed:** `jax_source` of a kernel that calls `quantile`, or that gives a record
+  with a local function, such as `o = (; f = w -> 2 * sum(w), n = 1)`, to a
+  `@traceable` helper whose body has a string, such as
+  `length(u) > 0 || error("empty input")`. Since 0.2.316 it ended with
+  `type Set has no field helper_names`. It now translates the kernel, or refuses
+  it with the message that it gives without the string.
+
+## 0.2.336
+
+- **New:** `jax_source` translates a local function that has a name of its own,
+  `g(a, p) = a * p` or `function g(a, p) … end`, in a `@traceable` function or within a
+  value of a kernel, `y = let … end`. It stopped with "`a` is not defined in module"; only
+  `g = (a, p) -> a * p` was translated.
+- **New:** `jax_source` and `cpp_source` translate default arguments and keywords of a
+  local function, as in `g(a, p = 2a; q = p + 1) = a * p + q`. As in Julia, a default is
+  computed at the call, from the arguments before it. A function with defaults that is
+  used other than in a call after its definition, as in `map(g, x)`, is refused with an
+  error that names its signature; write `map(a -> g(a), x)`.
 
 ## 0.2.335
 

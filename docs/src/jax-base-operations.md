@@ -59,12 +59,7 @@ refused, as its translation has no end; write a loop.
 
 ## Local functions and variables that change
 
-A local function reads the variables around it when it is called (RK 0.2.292): in
-`f = y -> y * c; c = 2.0; f(3.0)` it reads the new `c`. Where `c` may have changed since `f`
-was made, the module has the body of `f` at the place of the call. `JAXEmissionError` names
-the variable where that is not possible: another `c` hides the one `f` reads, the call that
-receives `f` writes the array it reads, or `f` is part of another value, as in
-`Base.Fix2(f, 2.0)`. Make the function where it is used instead.
+See [local functions in JAX](jax-local-functions.md).
 
 ## Reads outside an array in JAX
 

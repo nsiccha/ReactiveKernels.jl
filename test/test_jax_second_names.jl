@@ -1917,6 +1917,25 @@ end
           (16.0, 24.0, 35.0, 27.0, 10.0, 25.0)
 end
 
+# The body of a helper that calls a function of a record has a string.
+@traceable second_checked_field(o, u) = begin
+    length(u) > 0 || error("empty input")
+    o.f(u)
+end
+@traceable second_checked_field_then(o, u) = begin
+    length(u) > 0 || error("empty input")
+    o.f(u)
+    sum(u)
+end
+@kernel jax_second_checked(x::Vector{Float64}) = begin
+    y = let a = copy(x), o = (; f = w -> 2 * sum(w), n = 1)
+        second_checked_field(o, a) + sum(a)
+    end
+end
+@testset "jax_source: a string in a helper that calls a function of a record" begin
+    @test second_compared(jax_second_checked, [1.0, 3.0, 4.0]).y == 24.0
+end
+
 @traceable second_calls_default(f, a, b = a) = f(b)
 @traceable second_twins(u) = [u, u]
 @traceable second_twins_named(u) = begin w = u; [u, identity(w)] end
@@ -2113,6 +2132,9 @@ end
     for read in (:(sum(a[:, 1])), :(sum(a)), :(a[2, 1]), :(sum(view(a, :, 1))), :(sum(a[1, :])))
         refused(:(let a = copy(m), f = $add, s = f(view(a, :, 1)); s + $read end), "writes into an array that `a` shares")
     end
+    # The helper that calls the function has a string in its body.
+    refused(:(let a = copy(x), o = (; f = w -> begin w .*= 2.0; nothing end, n = 1); second_checked_field_then(o, a) end),
+            "passes `u` to a local function that writes into it")
     # The list has a second name, or takes its own entry.
     for body in (:(for (i, q) in pairs(r); q .+= i; end), :(r[1] .+= 1))
         refused(:(let a = copy(x), v = [a, a], r = v; a = 2 .* x; $body; sum(r[2]) end), "writes into an array that `r` shares")
