@@ -118,6 +118,7 @@ arrays_read(b::Builder, a) = a isa Symbol && is_array(b.types[a]) ? Symbol[a] : 
 arrays_read(b::Builder, s::Statement) = reduce(vcat, (arrays_read(b, a) for a in s.args); init = Symbol[])
 needs_a_cell(b::Builder, s::Choice, like) =
     any(block -> any(step -> needs_a_cell(b, step, like), block.steps), (s.yes, s.no))
+needs_a_cell(b::Builder, s::Region, like) = true
 # An array with an entry for each cell has none without a cell.
 needs_a_cell(b::Builder, s, like) = size_name(b, s.name) !== size_name(b, like) &&
     (is_active(b, s.name) || is_array(b.types[s.name]) || !cannot_fail(b, s))

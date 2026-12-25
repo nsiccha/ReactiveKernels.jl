@@ -48,6 +48,34 @@ function recipe_statement(r::Recipe)
        captures = RK._source_captures(record))
 end
 
+"The function that makes a named tuple with these names from its values."
+record_of(names::Tuple) = RK._KernelRecord{names}()
+"The names of the results that a graph packs into one value, `nothing` for a plain tuple, `missing` for another function."
+packed_names(f) = missing
+packed_names(::typeof(RK._kernel_tuple_pack)) = nothing
+packed_names(f::RK._KernelRecord) = collect(RK._record_names(f))
+"Which element of a tuple the function `f` reads, as `a, b = t` does, or `nothing`."
+destructured_element(f) = f === RK._kernel_destructure_first ? 1 : nothing
+destructured_element(::RK._KernelDestructureElement{K}) where {K} = K
+
+"""
+    scan_parts(recipe) -> (; plan, have, want, each, shared, includes_init, history)
+
+A scan as its step sees it. The step's inputs `have` are the carried value, one
+entry of each sequence and the shared values, in this order; `each` and `shared`
+say which inputs of `recipe` these come from. The step's results `want` are the
+next carried value and the output.
+"""
+function scan_parts(r::Recipe)
+    op = r.op::RK._AuthoredScanOp
+    plan, whole = op.kernel.plan, typeof(op).parameters[2]
+    history = RK._scan_has_history(op)
+    others = 2:length(r.inputs)-history
+    (; plan, have = [canon_id(plan.graph, v.id) for v in plan.have], want = [canon_id(plan.graph, v.id) for v in plan.want],
+       each = [i for i in others if !(i in whole)], shared = [i for i in others if i in whole],
+       includes_init = RK._scan_includes_init(op), history)
+end
+
 """
     plate_parts(recipe) -> (; cell, shared, checks)
 

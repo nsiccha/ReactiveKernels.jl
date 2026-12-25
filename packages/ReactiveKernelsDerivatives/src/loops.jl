@@ -1,0 +1,574 @@
+# Statements with loops. Such a statement becomes one `Region`: steps that run in
+# order, may write into arrays the statement makes itself, and repeat. The number
+# of passes is data; a body is written once, whatever that number is.
+
+"One entry of an array that the region has made: `array[index...] = value`, or `+=`."
+struct Store
+    array::Symbol
+    value::Any
+    index::Vector{Any}
+    adds::Bool
+end
+
+"""
+`array .+= value`, entry by entry, for an array that the region has made. With an
+`index` such as a vector of positions it is added to the entries that this reads.
+"""
+struct StoreAll
+    array::Symbol
+    value::Any
+    index::Vector{Any}
+end
+StoreAll(array, value) = StoreAll(array, value, Any[])
+
+"""
+    Loop
+
+`passes` times the steps of `body`, with `position` counting from 1. `carried` are names whose value goes from one pass to
+the next: they start as `seeds`, `body.results` are their next values, and
+`finals` name what they hold after the last pass. `kept` are pairs of an array
+and a number of the body: each pass writes the number to its position. A loop that
+runs from the last pass to the first has a `counter` of its own.
+"""
+struct Loop
+    position::Symbol
+    passes::Any
+    carried::Vector{Symbol}
+    seeds::Vector{Any}
+    finals::Vector{Symbol}
+    body::Block
+    kept::Vector{Tuple{Symbol,Symbol}}
+    counter::Union{Symbol,Nothing}
+end
+
+"One statement whose steps run in order. `names` take its results."
+mutable struct Region
+    names::Vector{Symbol}
+    steps::Vector{Any}
+    results::Vector{Any}
+end
+# A write is not `pure`: what was read before it is read again after it.
+pure(s::Loop) = isempty(stored_arrays((s,)))
+pure(::Region) = true
+results_of(::Union{Store,StoreAll}) = ()
+results_of(s::Loop) = (s.finals..., (array for (array, _) in s.kept)...)
+results_of(s::Region) = s.names
+
+function count_names!(uses, s::Union{Store,StoreAll})
+    count_names!(uses, s.array)
+    count_names!(uses, s.value)
+    foreach(a -> count_names!(uses, a), s.index)
+end
+function count_names!(uses, s::Loop)
+    count_names!(uses, s.passes)
+    foreach(a -> count_names!(uses, a), s.seeds)
+    foreach(a -> count_names!(uses, a), s.body.results)
+    foreach(a -> count_names!(uses, a), s.body.steps)
+    foreach(((_, a),) -> count_names!(uses, a), s.kept)
+end
+function count_names!(uses, s::Region)
+    foreach(a -> count_names!(uses, a), s.results)
+    foreach(a -> count_names!(uses, a), s.steps)
+end
+
+"The names that `steps` read, those of their own values included."
+function names_read(steps)
+    uses = Dict{Symbol,Int}()
+    foreach(s -> count_names!(uses, s), steps)
+    Set{Symbol}(keys(uses))
+end
+
+"Call `f` on each step, also on those inside loops and branches."
+function each_step(f, steps)
+    for s in steps
+        f(s)
+        s isa Loop && each_step(f, s.body.steps)
+        s isa Region && each_step(f, s.steps)
+        s isa Choice && (each_step(f, s.yes.steps); each_step(f, s.no.steps))
+    end
+end
+function stored_arrays(steps)
+    stored = Set{Symbol}()
+    each_step(s -> s isa Union{Store,StoreAll} && push!(stored, s.array), steps)
+    stored
+end
+
+"What a step gives to those after it: its results, and the arrays it writes into."
+changes(s) = union!(stored_arrays((s,)), results_of(s))
+"The names that a step reads and does not make itself."
+names_from_outside(s) = names_read((s,))
+names_from_outside(s::Region) = names_from_outside(s.steps, s.results)
+names_from_outside(s::Choice) =
+    union!(names_read((Written(:_, s.condition, false),)), (names_from_outside(a.steps, a.results) for a in (s.yes, s.no))...)
+function names_from_outside(s::Loop)
+    inside = names_from_outside(s.body.steps, Any[s.body.results; Any[a for (_, a) in s.kept]])
+    setdiff!(inside, s.carried, (s.position,))
+    union!(inside, Symbol[a for a in (s.passes, s.seeds...) if a isa Symbol])
+end
+function names_from_outside(steps, results)
+    read = Set{Symbol}(a for a in results if a isa Symbol)
+    foreach(s -> union!(read, names_from_outside(s)), steps)
+    setdiff!(read, names_made(steps))
+end
+names_made(steps) = Set{Symbol}(n for s in steps for n in results_of(s))
+
+# --- from the author's source ------------------------------------------------------
+
+is_entry(x) = Meta.isexpr(x, :ref) || Meta.isexpr(x, :(::), 2) && is_entry(x.args[1])
+
+"Whether a statement repeats or writes into an array, so that it has to be a `Region`."
+has_loop(x) = false
+function has_loop(x::Expr)
+    x.head in (:quote, :inert, :->, :function) && return false
+    x.head in (:for, :while) && return true
+    (x.head === :(=) || updates(x.head) !== nothing) && is_entry(x.args[1]) && return true
+    any(has_loop, x.args)
+end
+
+"The statement `source` as one region of `b`, with a name for each of its results."
+function region!(b::Builder, s::Scope, source, bases)
+    region_of!(b, bases) do inner
+        inner.apart = true
+        lower!(inner, s, source)
+    end
+end
+
+# What an arm of a branch may do so far: compute.
+function only_computes(steps)
+    isempty(stored_arrays(steps)) || refuse("a write into an array inside a branch")
+    any(a -> a isa Loop, steps) && refuse("a loop inside a branch")
+end
+
+"What `fill` writes into a builder of its own, as one region of `b`."
+function region_of!(fill, b::Builder, bases)
+    inner = nested(b)
+    value = fill(inner)
+    never(b, value) && refuse("a statement with a loop or a write that always throws")
+    results = Any[sized!(inner, a, inner.sizes) for a in leaves(value)]
+    length(bases) == length(results) || (bases = leaf_names(bases, value))
+    names = Symbol[]
+    for (base, a) in zip(bases, results)
+        name = fresh!(b, base)
+        b.types[name] = atom_type(b, a)
+        is_active(b, a) && push!(b.active, name)
+        push!(names, name)
+    end
+    push!(b.steps, Region(names, inner.steps, results))
+    made_by!(b, last(b.steps))
+    with_leaves(value, names)
+end
+
+# Leaving a loop early makes the number of passes depend on values.
+refuse_jumps(x) = nothing
+function refuse_jumps(x::Expr)
+    x.head in (:break, :continue, :return) && refuse("a loop with `", x.head,
+        "`: how many passes run has to be known before the loop starts")
+    x.head in (:->, :function, :quote) || foreach(refuse_jumps, x.args)
+end
+
+# The names `x` assigns in the scope it stands in.
+assigned_names!(names, x) = names
+function assigned_names!(names, x::Expr)
+    x.head in (:->, :function, :quote, :generator, :comprehension) && return names
+    if x.head === :(=) || updates(x.head) !== nothing
+        for target in targets(x.args[1])
+            name = bound_name(target)
+            name === nothing || name in names || push!(names, name)
+        end
+    elseif x.head === :let
+        # What its head binds or its body declares `local` is its own.
+        bindings = Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]]
+        own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))),
+            local_names!(Set{Symbol}(), x.args[2]))
+        foreach(n -> n in own || n in names || push!(names, n), assigned_names!(Symbol[], x.args[2]))
+        return names
+    elseif x.head === :for
+        own = local_names!(Set{Symbol}(), x.args[2])
+        foreach(v -> variables!(own, Meta.isexpr(v, :(=), 2) ? v.args[1] : nothing),
+            Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]])
+        foreach(n -> n in own || n in names || push!(names, n), assigned_names!(Symbol[], x.args[2]))
+        return names
+    end
+    foreach(a -> assigned_names!(names, a), x.args)
+    names
+end
+variables!(names, x) = names
+variables!(names, x::Symbol) = push!(names, x)
+variables!(names, x::Expr) = (foreach(a -> variables!(names, a), x.args); names)
+
+# What a second attempt at a loop's body must not find of the first.
+tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent)
+snapshot(b::Builder) = (map(copy, tables(b)), length(b.steps))
+function restore!(b::Builder, (saved, steps))
+    for (now, before) in zip(tables(b), saved)
+        empty!(now)
+        now isa Dict ? merge!(now, before) : union!(now, before)
+    end
+    resize!(b.steps, steps)
+    forget!(b.calls)
+end
+
+# Returns the check of its passes, as `lower_statement!` does: one value for all of
+# them, which has none before the first.
+function lower_loop!(b::Builder, s::Scope, ex::Expr)
+    ex.head === :while && refuse("a `while` loop: how many passes run has to be known before the loop starts")
+    ex.head === :for || refuse("a loop (`", ex.head, "`)")
+    spec, body = ex.args
+    if Meta.isexpr(spec, :block)
+        # `for i in a, j in b` is a loop over `j` in a loop over `i`.
+        specs = filter(a -> !(a isa LineNumberNode), spec.args)
+        return lower_loop!(b, s, foldr((a, inner) -> Expr(:for, a, inner), specs; init = body))
+    end
+    refuse_jumps(body)
+    own = local_names!(Set{Symbol}(), body)
+    variables!(own, spec.args[1])
+    carried = filter(n -> haskey(s.names, n) && !(n in own), assigned_names!(Symbol[], body))
+    seeds = Any[s.names[n] for n in carried]
+    for (n, a) in zip(carried, seeds)
+        # It has no value before the loop, so none after a loop without a pass.
+        a isa Unreadable && refuse("`", n, "` ", a.why)
+    end
+    passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
+    # Each part of a carried tuple is carried on its own.
+    whole = Parts(seeds)
+    bases = reduce(vcat, map(leaf_names, carried, seeds); init = Any[])
+    finals = loop!(b, passes, [bases; :check], [leaves(whole); nothing]) do inner, position, inside
+        scope = copy(s)
+        foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
+        foreach(n -> scope.names[n] = NOT_SET, own)
+        bind!(inner, scope, position)
+        check = lower_statement!(inner, scope, body)
+        for n in carried
+            scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
+            same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
+                " and then a ", atom_type(b, scope.names[n]))
+        end
+        Any[leaves(Parts(Any[scope.names[n] for n in carried])); check]
+    end
+    foreach((n, a) -> s.names[n] = a, carried, with_leaves(whole, finals[1:end-1]).atoms)
+    last(finals)
+end
+
+"""
+    loop!(body, builder, passes, bases, seeds) -> finals
+
+A loop of `passes` passes. `body(inner, position, inside)` writes one pass, given
+the names that the carried values have in it, and returns their next values. A
+value whose type or whose gradient only shows at the end of a pass is carried as
+such from the start, so the body can be written more than once.
+"""
+function loop!(body, b::Builder, passes, bases, seeds)
+    reads_active(b, passes) && refuse("a loop whose number of passes depends on an input that the gradient is taken in")
+    types = Type[atom_type(b, a) for a in seeds]
+    # What such a name shows could change with a write into an array it once stood for.
+    for (n, T) in zip(bases, types)
+        T <: AbstractArray && refuse("a loop that carries the array `", n, "` from pass to pass")
+    end
+    active = Bool[is_active(b, a) for a in seeds]
+    saved = snapshot(b)
+    arrays = Set{Symbol}()
+    for _ in 1:2length(seeds)+16
+        inner = nested(b)
+        position = fresh!(b, :k)
+        b.types[position] = Int
+        inside = Symbol[fresh!(b, n) for n in bases]
+        for (a, T, moves) in zip(inside, types, active)
+            b.types[a] = T
+            moves && push!(b.active, a)
+        end
+        before = copy(b.active)
+        next = body(inner, position, inside)
+        again = false
+        for (j, a) in enumerate(next)
+            T = atom_type(b, a)
+            if T !== types[j]
+                wide = T <: Number && types[j] <: Number ? promote_type(T, types[j]) : Any
+                isconcretetype(wide) || refuse("a loop in which `", bases[j], "` is a ", types[j], " and then a ", T)
+                wide === types[j] ? (next[j] = write!(inner, convert, type_name(wide), a)) : (types[j] = wide; again = true)
+            end
+            is_active(b, next[j]) && !active[j] && (active[j] = again = true)
+        end
+        # Arrays from before the loop that the gradient flows through from now on.
+        for a in stored_arrays(inner.steps)
+            a in b.active && !(a in before) && haskey(first(first(saved)), a) && (push!(arrays, a); again = true)
+        end
+        if again
+            restore!(b, saved)
+            union!(b.active, arrays)
+            continue
+        end
+        isempty(inner.sizes) || refuse("a loop with elementwise expressions over several arrays")
+        leaves_loop!(b, inner.steps, Set{Symbol}((position, inside...)), passes)
+        # What is `nothing` after every pass need not be carried.
+        gone = isempty(next) || last(next) !== nothing || types[end] !== Nothing ? 0 : 1
+        foreach(list -> resize!(list, length(next) - gone), gone == 0 ? () : (inside, next))
+        seeds = Any[start!(b, T, a) for (T, a, _) in zip(types, seeds, inside)]
+        finals = Any[]
+        for (n, T, moves, _) in zip(bases, types, active, inside)
+            name = fresh!(b, n)
+            b.types[name] = T
+            moves && push!(b.active, name)
+            push!(finals, name)
+        end
+        push!(b.steps, Loop(position, passes, inside, seeds, Symbol[finals...], Block(inner.steps, next), Tuple{Symbol,Symbol}[], nothing))
+        made_by!(b, last(b.steps))
+        return gone == 0 ? finals : push!(finals, nothing)
+    end
+    refuse("a loop whose values have no type that stays the same")
+end
+
+# Calls of numbers that no value of them makes throw, and those that can.
+const NEVER_THROWS = (+, -, *, /, zero, one, abs, exp, expm1, tanh, sinh, cosh, sech, atan, inv)
+const MAY_THROW = (getindex, log, log2, log10, log1p, sqrt, sin, cos, tan, sinpi, cospi, asin, acos, acosh, atanh, ^)
+
+"""
+Take the steps whose value is the same in every pass out of a loop's body. A
+loop without a pass runs none of them, so one that can throw asks for a pass.
+"""
+function leaves_loop!(b::Builder, steps, changing::Set{Symbol}, passes)
+    written, some = stored_arrays(steps), nothing
+    is_fixed(a) = !(a in changing) && !(a in written)
+    # The gradient takes the derivatives in `Known` instead of the step beside it, which
+    # it can only do where both are in one block.
+    known = Set{Symbol}(s.name for s in steps if s isa Known)
+    filter!(steps) do s
+        # An array made anew in every pass, such as `mu[rows]`, would cost its length each time.
+        leaves = s isa Statement && (is_number(b.types[s.name]) || b.types[s.name] <: Array) && !(s.name in written) && !(s.name in known) &&
+            any(f -> f === s.f, (NEVER_THROWS..., MAY_THROW...)) && all(is_fixed, s.args)
+        if !leaves
+            union!(changing, results_of(s))
+        elseif all(a -> is_number(atom_type(b, a)), s.args) && any(f -> f === s.f, NEVER_THROWS) || passes isa Int && passes > 0
+            push!(b.steps, s)
+        else
+            some === nothing && (some = write!(b, >, passes, 0; base = :some))
+            is_gather(b, s) ? gather!(b, some, s) : push!(b.steps, only_if!(b, some, s))
+        end
+        !leaves
+    end
+end
+is_gather(b::Builder, s::Statement) = !s.dotted && s.f === getindex && length(s.args) == 2 &&
+    b.types[s.args[1]] <: Vector{<:Number} && atom_type(b, s.args[2]) <: AbstractVector{<:Integer} && !(atom_type(b, s.args[2]) <: AbstractVector{Bool})
+"""
+The entries `x[index]` of the step `s`, one at a time into an array made with
+`zeros`, which a non-allocating kernel makes once. It is empty unless `condition` holds.
+"""
+function gather!(b::Builder, condition, s::Statement)
+    x, index = s.args
+    n = write!(b, ifelse, condition, write!(b, length, index), 0; base = :n)
+    made = Statement(s.name, zeros, GlobalRef(Base, :zeros), Any[type_name(eltype(b.types[x])), n], false)
+    push!(b.steps, made)
+    b.definitions[s.name] = made
+    loop!(b, n, Symbol[], Any[]) do body, k, _
+        store!(body, s.name, write!(body, getindex, x, write!(body, getindex, index, k)), Any[k])
+        Any[]
+    end
+end
+"""
+    filled!(entry, builder, bases, types, n) -> Parts of the arrays' names
+
+Arrays of `n` numbers of the given `types`, all filled in one loop over their
+places: `entry(body, k)` writes the steps for the place `k` into the builder `body`
+and returns one value for each array. So a call that gives several numbers at
+once runs once for each place. `entry` itself is called again when an array turns
+out to carry a gradient, so it keeps nothing from an earlier call.
+"""
+filled!(entry, b::Builder, bases, types, n) = region_of!(b, bases) do inner
+    arrays = Any[write!(inner, zeros, type_name(T), n; base) for (base, T) in zip(bases, types)]
+    loop!(inner, n, Symbol[], Any[]) do body, k, _
+        foreach((array, value) -> store!(body, array, value, Any[k]), arrays, entry(body, k))
+        Any[]
+    end
+    Parts(arrays)
+end
+"The step `s` where `condition` holds, and elsewhere 0 for a number and an empty array for an array."
+function only_if!(b::Builder, condition, s::Statement)
+    T, inside = b.types[s.name], fresh!(b, s.name)
+    b.types[inside] = T
+    s.name in b.active && push!(b.active, inside)
+    b.forward && push!(b.own, inside)
+    b.definitions[inside] = Statement(inside, s.f, s.ref, s.args, s.dotted)
+    otherwise = nested(b)
+    nought = is_number(T) ? zero(T) : write!(otherwise, zeros, type_name(eltype(T)), (0 for _ in 1:ndims(T))...)
+    choice = Choice([s.name], condition, Block(Any[b.definitions[inside]], Any[inside]), Block(otherwise.steps, Any[nought]))
+    made_by!(b, choice)
+    choice
+end
+type_name(T::Type) = GlobalRef(parentmodule(T), nameof(T))
+start!(b::Builder, T::Type, a) = atom_type(b, a) === T ? a : a isa Number ? T(a) : write!(b, convert, type_name(T), a)
+
+"""
+How many passes a loop over `iterator` makes, and what gives `variable` its value
+in each of them.
+"""
+function each_pass!(b::Builder, s::Scope, variable, iterator)
+    f = Meta.isexpr(iterator, :call) && iterator.args[1] isa Symbol && !haskey(s.names, iterator.args[1]) &&
+        isdefined(s.mod, iterator.args[1]) ? getglobal(s.mod, iterator.args[1]) : nothing
+    if f === enumerate && Meta.isexpr(variable, :tuple, 2) && length(iterator.args) == 2
+        passes, bind! = each_pass!(b, s, variable.args[2], iterator.args[2])
+        return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k))
+    elseif f === zip && Meta.isexpr(variable, :tuple) && length(variable.args) == length(iterator.args) - 1
+        parts = [each_pass!(b, s, v, x) for (v, x) in zip(variable.args, iterator.args[2:end])]
+        passes = foldl((m, n) -> write!(b, min, m, n), first.(parts))
+        return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts)
+    end
+    variable isa Symbol || refuse("a loop over `", iterator, "` that sets `", variable, "`")
+    passes, entry = each_entry!(b, lower!(b, s, iterator))
+    passes, (inner, scope, k) -> set_variable!(scope, variable, entry(inner, k, variable))
+end
+"""
+How many entries the vector or range `each` has, and `entry(builder, k, base)`,
+which writes the entry at the position `k`.
+"""
+function each_entry!(b::Builder, each)
+    T = atom_type(b, each)
+    T <: AbstractVector && isconcretetype(T) && eltype(T) <: Number || refuse("a loop over a ", T)
+    d = each isa Symbol ? get(b.definitions, each, nothing) : nothing
+    passes = write!(b, length, each; base = :n)
+    if T <: Base.OneTo || T <: AbstractUnitRange{Int} && d isa Statement && d.f === (:) && d.args[1] === 1
+        return passes, (inner, k, base) -> k
+    elseif T <: AbstractUnitRange{Int}
+        from = d isa Statement && d.f === (:) ? d.args[1] : write!(b, first, each)
+        before = from isa Int ? from - 1 : write!(b, -, from, 1; base = :before)
+        return passes, (inner, k, base) -> write!(inner, +, k, before; base)
+    end
+    T <: Array || T <: AbstractRange || refuse("a loop over a ", T)
+    passes, (inner, k, base) -> write!(inner, getindex, each, k; base)
+end
+set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
+
+"Whether the value of `a`, not only its size, depends on something the gradient flows through."
+function reads_active(b::Builder, a, seen = Set{Symbol}())
+    a isa Symbol && !(a in seen) || return false
+    push!(seen, a)
+    a in b.active && return true
+    s = get(b.definitions, a, nothing)
+    s === nothing && return false
+    # The size of an array says nothing about its entries.
+    s isa Statement && any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex, ndims, common_length)) &&
+        return any(x -> size_reads_active(b, x, seen), s.args)
+    s isa Statement && return any(x -> reads_active(b, x, seen), s.args)
+    any(x -> haskey(b.types, x) && reads_active(b, x, seen), names_read((s,)))
+end
+"Whether the size of `a` depends on a value that the gradient flows through."
+function size_reads_active(b::Builder, a, seen)
+    s = a isa Symbol ? get(b.definitions, a, nothing) : nothing
+    s === nothing && return false
+    sizes(xs) = any(x -> size_reads_active(b, x, seen), xs)
+    s isa Region && return sizes(s.results[k] for k in findall(==(a), s.names))
+    s isa Statement || return reads_active(b, a, seen)
+    is_array(b.types[a]) || return reads_active(b, a, seen)
+    (s.dotted || any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes))) && return sizes(s.args)
+    s.f === getindex && return sizes(s.args[2:end])
+    # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
+    any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
+        any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
+end
+"Note which step made the names of `s`, for `reads_active`."
+made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
+
+# `x[i] = value` for an array that the statement itself has made.
+const OWN_MEMORY = Any[getindex, copy, collect, length, size, axes, eachindex, +, -, *, /, similar]
+const MAKES_ARRAY = Any[zeros, ones, fill, copy, collect, similar, Base.vect]
+function lower_store!(b::Builder, s::Scope, target, source)
+    Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
+    array = lower!(b, s, target.args[1])
+    made = array isa Symbol ? get(b.definitions, array, nothing) : nothing
+    made isa Statement && (made.dotted || any(f -> f === made.f, MAKES_ARRAY)) && b.types[array] <: Array ||
+        refuse("a write into `", target.args[1], "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
+    for (other, d) in b.definitions
+        # A view shares its memory, and what it shows changes with this write.
+        reads = d isa Statement ? array in d.args : d isa Written ? array in names_read((d,)) :
+            d isa Choice && any(arm -> array in arm.results, (d.yes, d.no))
+        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY))) &&
+            refuse("a write into `", target.args[1], "`, which another value may share")
+    end
+    n = length(target.args) - 1
+    index = Any[lower!(b, s, with_end(i, target.args[1], k, n)) for (k, i) in enumerate(target.args[2:end])]
+    n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
+        refuse("a write into `", target, "`, which is more than one entry")
+    value = lower!(b, s, source)
+    store!(b, array, value, index)
+    value
+end
+function store!(b::Builder, array::Symbol, value, index)
+    T, V = eltype(b.types[array]), atom_type(b, value)
+    V <: Number || refuse("a write of a ", V, " into an array of ", T)
+    if is_active(b, value)
+        carries(T) || refuse("a write of a value the gradient flows through into an array of ", T)
+        V === T || (value = write!(b, convert, type_name(T), value))
+        push!(b.active, array)
+    end
+    push!(b.steps, Store(array, value, index, false))
+end
+
+# --- back to source ------------------------------------------------------------------
+
+"""
+The steps that `used` needs, and nothing else; the names they need join `used`.
+In a loop, a value that one pass needs keeps what an earlier pass does for it.
+"""
+function needed_steps!(used::Set{Symbol}, steps)
+    kept = Any[]
+    for s in Iterators.reverse(steps)
+        any(in(used), changes(s)) || continue
+        s = s isa Loop ? needed_part(used, s) : s
+        pushfirst!(kept, s)
+        union!(used, names_from_outside(s))
+    end
+    kept
+end
+function needed_part(used::Set{Symbol}, l::Loop)
+    kept = filter(((array, _),) -> array in used, l.kept)
+    needs = Bool[f in used for f in l.finals]
+    inside = union!(copy(used), Symbol[a for (_, a) in kept])
+    while true
+        foreach((a, needed) -> needed && a isa Symbol && push!(inside, a), l.body.results, needs)
+        steps = needed_steps!(copy(inside), l.body.steps)
+        read = union!(names_read(steps), Symbol[a for a in l.body.results[needs] if a isa Symbol], inside)
+        more = Bool[needs[j] || l.carried[j] in read for j in eachindex(needs)]
+        arrays = intersect(read, stored_arrays(l.body.steps))
+        if more == needs && arrays ⊆ inside
+            return Loop(l.position, l.passes, l.carried[needs], l.seeds[needs], l.finals[needs],
+                Block(steps, l.body.results[needs]), kept, l.counter)
+        end
+        needs = more
+        union!(inside, arrays)
+    end
+end
+
+"A region as one assignment to those of its names that something reads."
+function lines_of(b::Builder, r::Region, uses, operand, stored)
+    read = [k for (k, n) in enumerate(r.names) if haskey(uses, n)]
+    names, results = r.names[read], r.results[read]
+    steps = needed_steps!(Set{Symbol}(a for a in results if a isa Symbol), r.steps)
+    lines, atoms = written(b, Block(steps, results); steps, stored = stored_arrays(steps))
+    value = Expr(:block, lines..., length(atoms) == 1 ? only(atoms) : Expr(:tuple, atoms...))
+    Any[Expr(:(=), length(names) == 1 ? only(names) : Expr(:tuple, names...), value)]
+end
+lines_of(b::Builder, s::Store, uses, operand, stored) =
+    Any[Expr(s.adds ? :(+=) : :(=), Expr(:ref, s.array, map(operand, s.index)...), operand(s.value))]
+lines_of(b::Builder, s::StoreAll, uses, operand, stored) =
+    Any[isempty(s.index) ? Expr(:call, GlobalRef(@__MODULE__, :add_all!), s.array, operand(s.value)) :
+        Expr(:call, GlobalRef(@__MODULE__, :add_at!), s.array, operand(s.value), map(operand, s.index)...)]
+
+function lines_of(b::Builder, l::Loop, uses, operand, stored)
+    lines = Any[Expr(:(=), x, operand(a)) for (x, a) in zip(l.carried, l.seeds)]
+    for (array, a) in l.kept
+        push!(lines, Expr(:(=), array, Expr(:call, GlobalRef(Base, :zeros), type_name(b.types[a]), l.passes)))
+    end
+    values = Any[l.body.results; Any[a for (_, a) in l.kept]]
+    inside, atoms = written(b, Block(l.body.steps, values); steps = l.body.steps, stored)
+    foreach(((array, a),) -> push!(inside, Expr(:(=), Expr(:ref, array, l.position), a)), l.kept)
+    next = [(x, a) for (x, a) in zip(l.carried, atoms) if x !== a]
+    if any(((_, a),) -> a in l.carried, next)
+        push!(inside, Expr(:(=), Expr(:tuple, first.(next)...), Expr(:tuple, last.(next)...)))
+    else
+        foreach(((x, a),) -> push!(inside, Expr(:(=), x, a)), next)
+    end
+    counter = something(l.counter, l.position)
+    l.counter === nothing ||
+        pushfirst!(inside, Expr(:(=), l.position, Expr(:call, :-, Expr(:call, :+, l.passes, 1), counter)))
+    push!(lines, Expr(:for, Expr(:(=), counter, Expr(:call, :(:), 1, l.passes)), Expr(:block, inside...)))
+    foreach((f, x) -> haskey(uses, f) && push!(lines, Expr(:(=), f, x)), l.finals, l.carried)
+    lines
+end

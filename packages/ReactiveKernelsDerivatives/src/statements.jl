@@ -41,7 +41,8 @@ pure(::Statement) = true
 pure(::Written) = true       # it writes only into an array of its own
 pure(s::Choice) = all(pure, s.yes.steps) && all(pure, s.no.steps)
 # A copy is made because a second array is wanted.
-found_again(s::Statement) = s.f !== copy
+# (Two arrays made to be written into are two.)
+found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar))
 
 """
     Builder
@@ -67,13 +68,15 @@ mutable struct Builder
     const sizes::Vector{Tuple{Symbol,Symbol}}
     const steps::Vector{Any}
     forward::Bool
+    # Set where the author may write into an array: two equal calls then give two.
+    apart::Bool
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward)
+        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -103,7 +106,7 @@ neither this nor `carries` (a tuple of numbers, say) is refused where the
 gradient flows into it, as the way out of it could not be followed.
 """
 is_discrete(T::Type) = T <: Union{Integer,AbstractArray{<:Integer},Nothing,Symbol,AbstractChar,AbstractString,Type,Colon,Exception} ||
-    T <: Tuple && isconcretetype(T) && all(is_discrete, fieldtypes(T))
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(is_discrete, fieldtypes(T))
 is_active(b::Builder, a) = a isa Symbol && a in b.active
 
 # Functions whose result does not move with their argument, except in jumps.
@@ -128,7 +131,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
     # A function of the author may give another value each time, like `rand`.
-    known = b.forward && !(f in ALWAYS_THE_SAME) ? nothing : found(b, f, args, dotted)
+    known = b.forward && (!(f in ALWAYS_THE_SAME) || b.apart && dotted) ? nothing : found(b, f, args, dotted)
     moves = b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
     # A step of a rule carries no gradient, so it does not answer a call that needs one.
     known === nothing || moves && carries(b.types[known]) && !is_active(b, known) || return known
@@ -208,7 +211,7 @@ function count_names!(uses, s::Choice)
 end
 function count_names!(uses, block::Block)
     foreach(a -> count_names!(uses, a), block.results)
-    foreach(s -> count_names!(uses, s), live(block))
+    foreach(s -> count_names!(uses, s), isempty(stored_arrays(block.steps)) ? live(block) : block.steps)
 end
 
 "The steps of a block that its results need."
@@ -231,7 +234,15 @@ function spelled(b::Builder, ref::GlobalRef)
     n in b.used || !isdefined(b.mod, n) || getglobal(b.mod, n) !== getglobal(ref.mod, n) ? ref : n
 end
 spelled(::Builder, x) = x
+"In place of a function's name: a named tuple with these names is made."
+struct Record
+    names::Vector{Symbol}
+end
+Base.show(io::IO, r::Record) = print(io, "(; ", join(r.names, ", "), ")")
 function spelled(b::Builder, s::Statement, args)
+    # The names are quoted, so that none is taken for a variable.
+    s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
+        Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
     head = spelled(b, s.ref)
     s.dotted || return Expr(:call, head, args...)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
@@ -254,19 +265,24 @@ The block as Julia assignments. A step that is read once goes where it is read,
 so that elementwise steps become one loop, as an author would write them. So does
 a comparison of entries each time it is read: an array of `Bool` packs its bits,
 and that takes longer than comparing again.
+
+`steps` are those of the block that count. A step that reads or makes one of the
+arrays `stored`, which other steps write into, stays where it is.
 """
-function written(b::Builder, block::Block)
-    steps = live(block)
+function written(b::Builder, block::Block; steps = live(block), stored = ())
     uses = Dict{Symbol,Int}()
-    count_names!(uses, Block(steps, block.results))
+    foreach(a -> count_names!(uses, a), block.results)
+    foreach(s -> count_names!(uses, s), steps)
     kept = Set{Symbol}(a for a in block.results if a isa Symbol)
     # Only a call's operand is a place to write another call.
     read_by_calls = Dict{Symbol,Int}()
     for s in steps
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
+        s isa Union{Store,StoreAll} && count_names!(read_by_calls, s.value)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
+    stays(s) = s.name in stored || any(a -> a isa Symbol && a in stored, s.args)
     again(s) = s.dotted && s.f in CHEAP && all(a -> !haskey(moved, a) || a in cheap, s.args)
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
     assignments = Any[]
@@ -274,7 +290,7 @@ function written(b::Builder, block::Block)
         if s isa Statement
             ex = spelled(b, s, Any[operand(a) for a in s.args])
             once = uses[s.name] == 1 || again(s) && eltype(b.types[s.name]) === Bool
-            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
+            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && !stays(s) && size_of(ex) <= LONGEST
                 again(s) && push!(cheap, s.name)
                 moved[s.name] = ex
             else
@@ -282,10 +298,12 @@ function written(b::Builder, block::Block)
             end
         elseif s isa Written
             push!(assignments, Expr(:(=), s.name, with_moved(s.expression, moved)))
+        elseif s isa Union{Region,Loop,Store,StoreAll}
+            append!(assignments, lines_of(b, s, uses, operand, stored))
         else
-            chosen = Expr(:if, s.condition, inner(b, s.yes), inner(b, s.no))
+            chosen = Expr(:if, s.condition, inner(b, s.yes, stored), inner(b, s.no, stored))
             names = length(s.names) == 1 ? only(s.names) : Expr(:tuple, s.names...)
-            push!(assignments, Expr(:(=), names, chosen))
+            push!(assignments, isempty(s.names) ? chosen : Expr(:(=), names, chosen))
         end
     end
     assignments, Any[spelled(b, a) for a in block.results]
@@ -293,7 +311,10 @@ end
 with_moved(x, moved) = x
 with_moved(x::Symbol, moved) = get(moved, x, x)
 with_moved(x::Expr, moved) = Expr(x.head, (with_moved(a, moved) for a in x.args)...)
-function inner(b::Builder, block::Block)
-    assignments, results = written(b, block)
-    Expr(:block, assignments..., length(results) == 1 ? only(results) : Expr(:tuple, results...))
+function inner(b::Builder, block::Block, stored = ())
+    # Its writes count for what follows it, whatever its own results are.
+    steps = isempty(stored) ? live(block) :
+        needed_steps!(union!(stored_arrays(block.steps), Symbol[a for a in block.results if a isa Symbol]), block.steps)
+    assignments, results = written(b, block; steps, stored)
+    Expr(:block, assignments..., length(results) == 1 ? only(results) : isempty(results) ? :nothing : Expr(:tuple, results...))
 end

@@ -13,6 +13,7 @@ never(b::Builder, a) = a isa Symbol && b.types[a] === Union{}
 
 # Two checks as one, and a value that waits for a check.
 both!(b::Builder, x, y) = x === nothing ? y : y === nothing || never(b, x) ? x : never(b, y) ? y : write!(b, after, x, y; base = :check)
+checked!(b::Builder, p::Parts, check) = never(b, check) ? check : like(p, Any[checked!(b, a, check) for a in p.atoms])
 function checked!(b::Builder, value, check)
     check === nothing || never(b, value) ? value : never(b, check) || value === nothing ? check : begin
         name = write!(b, after, value, check; base = value isa Symbol ? value : :v)
@@ -42,9 +43,14 @@ function lower_statement!(b::Builder, s::Scope, ex)
         arms = head === :&& ? (args[end], nothing) : (nothing, args[end])
         return choice!(b, s, condition, arms...; value = false)
     elseif head === :macrocall
-        return lower_statement!(b, s, macroexpand(s.mod, ex))
+        return lower_statement!(b, s, without_macro(s, ex))
     elseif head === :let
         return lower_let!(lower_statement!, b, s, args)
+    elseif head === :local
+        assigned = filter(a -> Meta.isexpr(a, :(=), 2), args)
+        return foldl((check, a) -> both!(b, check, lower_statement!(b, s, a)), assigned; init = nothing)
+    elseif head === :for || head === :while
+        return lower_loop!(b, s, ex)
     elseif head in (:call, :ref) || head === :. && length(args) == 2 && Meta.isexpr(args[2], :tuple)
         before = length(b.steps)
         result = lower!(b, s, ex)
@@ -56,8 +62,9 @@ function lower_statement!(b::Builder, s::Scope, ex)
         needed = live(Block(b.steps, Any[result]))
         return any(step -> can_throw(b, step), needed) ? write!(b, after, nothing, result; base = :check) : nothing
     end
-    lower!(b, s, ex)
-    nothing
+    # `x = for ... end` gives `x` the check of the loop.
+    result = lower!(b, s, ex)
+    result isa Symbol && (never(b, result) || b.types[result] === Nothing) ? result : nothing
 end
 
 # What the compiler knows about a step. A dotted one makes a new array and else does
@@ -91,14 +98,21 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         result = value ? lower!(arm, inside, ex) : lower_statement!(arm, inside, ex)
         (; b = arm, names = inside.names, result)
     end
+    foreach(arm -> only_computes(arm.b.steps), arms)
     # What the arms give, one pair of atoms for each name of the branch.
     names, pairs = Symbol[], Any[]
     foreach(arm -> remember_sizes!(b, arm.b), arms)
     function give(base, atoms)
+        if any(a -> a isa Parts, atoms)
+            # Each part of a tuple is a result of its own.
+            whole = atoms[1] isa Parts ? atoms[1] : atoms[2]
+            of(a, k) = a isa Parts ? a.atoms[k] : a
+            return like(whole, Any[give(name, map(a -> of(a, k), atoms)) for (k, name) in enumerate(part_names(base, whole))])
+        end
         # In the cell of a plate, one arm can give the same in every cell.
         cells = findfirst(a -> a isa Each, atoms)
-        like = cells === nothing ? nothing : size_name(b, atoms[cells].name)
-        like === nothing || (atoms = map((arm, a) -> never(b, a) ? a : in_all_cells!(arm.b, a, like), arms, atoms))
+        shape = cells === nothing ? nothing : size_name(b, atoms[cells].name)
+        shape === nothing || (atoms = map((arm, a) -> never(b, a) ? a : in_all_cells!(arm.b, a, shape), arms, atoms))
         types = Type[atom_type(b, a) for a in atoms]
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
@@ -106,8 +120,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         b.forward && carries(T) && any(a -> is_active(b, a), atoms) && push!(b.active, name)
         push!(names, name)
         push!(pairs, atoms)
-        like === nothing && return name
-        b.parent[name] = like
+        shape === nothing && return name
+        b.parent[name] = shape
         Each(name)
     end
     ends = map(arm -> never(b, arm.result), arms)
@@ -147,6 +161,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         Block(arm.b.steps, Any[is_active(b, pair[k]) ? sized!(arm.b, pair[k], arm.b.sizes) : pair[k] for pair in pairs], arm.b.sizes)
     end
     push!(b.steps, Choice(names, condition, blocks...))
+    made_by!(b, last(b.steps))
     result
 end
 "What is known of the sizes of the arrays made in `arm`: the way back through it reads them too."
@@ -168,15 +183,16 @@ end
 
 function hand_back!(w::Sweep, s::Choice)
     b = w.b
-    results = findall(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names)
-    if length(results) == 1 && is_number(b.types[s.names[only(results)]])
+    results = findall(n -> has_cotangent(w, n), s.names)
+    if w.inside === nothing && length(results) == 1 && is_number(b.types[s.names[only(results)]])
         partials_beside!(w, s, only(results)) && return
     end
     cotangents = Any[k in results ? total!(w, s.names[k]) : nothing for k in eachindex(s.names)]
-    arms = map(block -> arm_backwards(b, block, cotangents), (s.yes, s.no))
+    arms = map(block -> arm_backwards(w, s, block, cotangents), (s.yes, s.no))
     reached = sort!(unique(Symbol[x for arm in arms for d in (arm.sweep.whole, arm.sweep.entries)
                                   for x in keys(d) if !(x in arm.made)]))
-    isempty(reached) && return
+    # An arm that only adds to the shadow of an array gives nothing, and still has to run.
+    isempty(reached) && all(arm -> isempty(stored_arrays(arm.sweep.b.steps)), arms) && return
     blocks = map(arms, (s.yes, s.no)) do arm, block
         inside = arm.sweep.b
         Block(inside.steps, Any[arm.throws !== nothing ? arm.throws :
@@ -192,10 +208,11 @@ function hand_back!(w::Sweep, s::Choice)
 end
 
 # One arm run again and then backwards. An arm that throws has no way back.
-function arm_backwards(b::Builder, block::Block, cotangents)
+function arm_backwards(w::Sweep, s::Choice, block::Block, cotangents)
+    b = w.b
     inside = nested(b)
     append!(inside.steps, block.steps)
-    sweep = Sweep(inside)
+    sweep = Sweep(inside, inside_arm(w, s, block))
     k = findfirst(a -> never(b, a), block.results)
     if k === nothing
         foreach((a, c) -> give!(sweep, a, c), block.results, cotangents)
@@ -216,7 +233,7 @@ function partials_beside!(w::Sweep, s::Choice, k::Int)
     place === nothing && return false
     T = b.types[s.names[k]]
     seed = Any[j == k ? 1 : nothing for j in eachindex(s.names)]
-    arms = map(block -> arm_backwards(b, block, seed), (s.yes, s.no))
+    arms = map(block -> arm_backwards(w, s, block, seed), (s.yes, s.no))
     # A number, or an entry of an array at a place that is known outside and that
     # is read whichever arm runs.
     reached = Any[]
