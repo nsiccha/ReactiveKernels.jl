@@ -31,6 +31,15 @@ end
     end
     lp::Float64 = sum(cells) + b
 end
+# `1 - p` is 0 for what stands for `p` where there is no cell.
+@kernel complement(q::V, w::V, y::V) = begin
+    a = q[1]
+    cells = plate(y) do yi
+        p = w[1]
+        (yi - a) / (1 - p)
+    end
+    lp::Float64 = sum(cells) + a
+end
 @kernel linear(q::V, X::M, y::V) = begin
     s = exp(q[end])
     eta = X * q[1:end-1]
@@ -162,6 +171,25 @@ end
     end
     lp::Float64 = sum(cells) + q[1]
 end
+# A plate that no gradient flows through is kept whole. A function in its cell may read an
+# array that all cells share, but not write into it: another statement may read the array
+# before the plate or after it.
+first_times(x, v) = x[1] * v
+put_first(x, v) = (x[1] = v; v)
+@kernel kept_and_reads(q::V, y::V) = begin
+    x = y .* 2
+    cells = plate(y) do yi
+        first_times(x, yi) + yi
+    end
+    lp = (sum(cells) + sum(x)) * q[1]
+end
+@kernel kept_and_writes(q::V, y::V) = begin
+    x = y .* 2
+    cells = plate(y) do yi
+        put_first(x, yi) + yi
+    end
+    lp = (sum(cells) + sum(x)) * q[1]
+end
 # No gradient flows through this condition, so both sides may be computed.
 @kernel within(q::V, y::V) = begin
     cells = plate(y) do yi
@@ -284,6 +312,13 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# The rule gives two numbers for each `k`, and the cells share them.
+@kernel shared_rule_of_two(q::V, k::Vector{Int}, y::V) = begin
+    cells = plate(y) do yi
+        yi * sum(logrising.(1 + q[1]^2, k)) * q[2]
+    end
+    lp::Float64 = sum(cells)
+end
 @kernel owned_rule_of_all(q::V, k::Vector{Int}, y::V) = begin
     cells = plate(y) do yi
         sum(logrising(1 + q[1]^2 * yi^2, k))
@@ -352,12 +387,6 @@ end
     end
     lp::Float64 = sum(cells)
 end
-@kernel lazy(q::V, y::V) = begin
-    cells = plate(y) do yi
-        yi > 0 ? log(yi) * q[1] : q[2]
-    end
-    lp::Float64 = sum(cells)
-end
 
 module Single
 using ReactiveKernels
@@ -382,7 +411,7 @@ toy(n, a) = [sin(a * i) + cos(1.7i) / 2 for i in 1:n]
 gradient(kernel; kw...) = gradient_kernel(kernel; active = :q, kw...)
 function quotient(kernel, q, data...)
     f = prepare(extract(kernel; want = :lp))
-    map(eachindex(q)) do i
+    map(CartesianIndices(q)) do i
         h = cbrt(eps(eltype(q)))
         up, down = copy(q), copy(q)
         up[i] += h
@@ -433,10 +462,12 @@ end
             types = (; group = Vector{K}), js = NODE && K === Int64)
     end
     check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
+    check(Plates.complement, [0.3], [0.4], y; name = "a shared number taken from 1")
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
     check(Plates.outer_log_scale, [0.3, -0.2], y; name = "`exp` of a number from outside")
     check(Plates.owned_rule, [0.3, -0.2], y; name = "an owned rule in the cells")
     check(Plates.owned_rule_of_two, [0.3, -0.2], [3, 1, 0, 2, 5, 1, 4], y; name = "an owned rule of two numbers")
+    check(Plates.shared_rule_of_two, [0.3, -0.2], [3, 1, 0, 2, 5, 1, 4], y; name = "an owned rule that the cells share")
     check(Plates.shared_arithmetic, [0.3, -0.2], y; name = "shared arithmetic inside the cells")
     check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
     check(Plates.only_the_entry, toy(4, 0.4); name = "the entry itself")
@@ -453,6 +484,7 @@ end
     check(Plates.shared_in_an_arm, [0.3, -0.2], y, true; name = "shared work in an arm, first side")
     check(Plates.shared_in_an_arm, [0.3, -0.2], y, false; name = "shared work in an arm, second side")
     check(Plates.first_of_another, [0.3], y, [0.4]; name = "the first entry of another array")
+    check(Plates.kept_and_reads, [0.3, -0.2], y; name = "cells without a gradient that read a shared array")
     check(Plates.within, [0.3, -0.2], y; name = "a condition without a gradient")
     check(Plates.may_throw, [0.3, -0.2], y; name = "shared work that may throw")
     check(Plates.inside_and_outside, [0.3, 0.7], y; name = "the same work inside and outside")
@@ -471,10 +503,26 @@ end
 
 # A shader computes with 32 bits.
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
-@testset "a plate in WebGPU: $name" for (name, kernel, q, data) in (
-        ("normal", Plates.Single.normal, [0.3f0, -0.2f0], (Float32.(toy(7, 0.7)),)),
-        ("`@plate for`, repeated indices", Plates.Single.groups, Float32.(toy(4, 0.4)),
-            ([1, 3, 3, 1, 2, 3, 1], Float32.(toy(7, 0.7)), Float32.(isodd.(1:7)))))
+# Julia takes scratch space for a comparison of 256 entries or more under a dot, which
+# the seven cells above do not show.
+bytes_of_many(kernel, q, data...) = let f = prepare_nonallocating(gradient(kernel), q, data...)
+    f(q, data...)
+    bytes_of(f, (q, data...))
+    bytes_of(f, (q, data...))
+end
+@testset "a thousand cells without allocation" begin
+    y, q, group = toy(1000, 0.7), [0.3, -0.2], [1 + i % 3 for i in 1:1000]
+    for kernel in (:normal, :robust, :owned_rule, :within, :shared_inside, :may_throw, :data_plate)
+        @test bytes_of_many(getglobal(Plates, kernel), q, y) == 0
+    end
+    @test bytes_of_many(Plates.lazy_data_plate, [0.3], y) == 0
+    @test bytes_of_many(Plates.weighted, q, y, toy(1000, 0.1)) == 0
+    @test bytes_of_many(Plates.looped, toy(3, 0.4), group, y) == 0
+    @test bytes_of_many(Plates.logistic, toy(5, 0.4), group, y, Float64.(isodd.(1:1000))) == 0
+    @test bytes_of_many(Plates.owned_rule_of_two, q, [i % 6 for i in 1:1000], y) == 0
+end
+
+check_webgpu(name, kernel, q, data...) = @testset "a plate in WebGPU: $name" begin
     g = gradient(kernel)
     source = wgsl_source(g, q, data...)
     if rk_wgsl_available(source)
@@ -487,6 +535,10 @@ isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKer
         @test_broken false
     end
 end
+
+check_webgpu("normal", Plates.Single.normal, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
+check_webgpu("`@plate for`, repeated indices", Plates.Single.groups, Float32.(toy(4, 0.4)),
+    [1, 3, 3, 1, 2, 3, 1], Float32.(toy(7, 0.7)), Float32.(isodd.(1:7)))
 
 @testset "plates at the edges" begin
     call(kernel, args...; kw...) = prepare(gradient(kernel; kw...))(args...)
@@ -515,6 +567,7 @@ end
     @test call(Plates.outer_log_scale, [0.3, 800.0], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.constant_scale, [0.3], Float64[]) == (0.0, [0.0])
     @test call(Plates.divided_by_shared, [0.3, 0.7], Float64[]) == (0.7, [0.0, 1.0])
+    @test call(Plates.complement, [0.3], Float64[], Float64[]) == (0.3, [1.0])
     @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])
     @test_throws BoundsError call(Plates.first_of_another, [0.3], [1.0], Float64[])
     # Then `q` need not have the entries either that the cells would read.
@@ -552,18 +605,18 @@ end
     for kernel in (Plates.array_in_each, Plates.doubled_in_each)
         @test_throws "`cells`: a plate whose cells give a Vector{Float64}" gradient(kernel)
     end
-    @test_throws GradientError gradient(Plates.owned_rule_of_all)
+    @test_throws "`logrising` of a Vector{Int64} in the cell of a plate" gradient(Plates.owned_rule_of_all)
+    @test_throws "`cells` writes into an array it is given" gradient(Plates.kept_and_writes)
     @test_throws GradientError gradient(Plates.always_throws)
     @test_throws "evalpoly" gradient(Plates.whole_array)
     @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
-    @test_throws "`cells`" gradient(Plates.lazy)
-    @test_throws GradientError gradient(Plates.lazy)
 end
 
 # All work that the cells share stands in one branch, there and on the way back:
 # a branch between the elementwise steps would split their loop.
 @testset "one branch for what the cells share" begin
-    for kernel in (Plates.shared_inside, Plates.shared_arithmetic, Plates.owned_rule, Plates.owned_rule_of_two)
+    for kernel in (Plates.shared_inside, Plates.shared_arithmetic, Plates.owned_rule, Plates.owned_rule_of_two,
+            Plates.shared_rule_of_two)
         source = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
         @test count(r"\bif\b", source) == 2
     end
@@ -582,3 +635,7 @@ end
         @test x_bar !== u_bar
     end
 end
+
+include("loop_sums.jl")
+include("plates_loop.jl")
+include("hidden_loops.jl")

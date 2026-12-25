@@ -141,6 +141,8 @@ end
 
 "What `fill` writes into a builder of its own, as one region of `b`."
 function region_of!(fill, b::Builder, bases)
+    # Regions in the loop over a plate's cells are not covered by tests against Enzyme yet.
+    b.apart && b.in_cells && refuse("a loop in the cell of a plate")
     inner = nested(b)
     value = fill(inner)
     never(b, value) && refuse("a statement with a loop or a write that always throws")
@@ -461,6 +463,7 @@ function size_reads_active(b::Builder, a, seen)
     s.dotted && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes)) && return sizes(s.args)
     s.f === getindex && return sizes(s.args[2:end])
+    any(f -> f === s.f, (*, +, -, /)) && return sizes(x for x in s.args if is_array(atom_type(b, x)))
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
         any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
@@ -544,7 +547,7 @@ function lines_of(b::Builder, r::Region, uses, operand, stored)
     names, results = r.names[read], r.results[read]
     steps = needed_steps!(Set{Symbol}(a for a in results if a isa Symbol), r.steps)
     lines, atoms = written(b, Block(steps, results); steps, stored = stored_arrays(steps))
-    value = Expr(:block, lines..., length(atoms) == 1 ? only(atoms) : Expr(:tuple, atoms...))
+    value = marked(Expr(:block, lines..., length(atoms) == 1 ? only(atoms) : Expr(:tuple, atoms...)))
     Any[Expr(:(=), length(names) == 1 ? only(names) : Expr(:tuple, names...), value)]
 end
 lines_of(b::Builder, s::Store, uses, operand, stored) =
@@ -570,7 +573,7 @@ function lines_of(b::Builder, l::Loop, uses, operand, stored)
     counter = something(l.counter, l.position)
     l.counter === nothing ||
         pushfirst!(inside, Expr(:(=), l.position, Expr(:call, :-, Expr(:call, :+, l.passes, 1), counter)))
-    push!(lines, Expr(:for, Expr(:(=), counter, Expr(:call, :(:), 1, l.passes)), Expr(:block, inside...)))
+    push!(lines, arranged(b, l, Expr(:for, Expr(:(=), counter, Expr(:call, :(:), 1, l.passes)), Expr(:block, inside...))))
     foreach((f, x) -> haskey(uses, f) && push!(lines, Expr(:(=), f, x)), l.finals, l.carried)
     lines
 end

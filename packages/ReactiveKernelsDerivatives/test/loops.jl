@@ -1308,6 +1308,14 @@ end
         end
         D.write!(pass, *, D.write!(pass, sum, both.atoms[2]), yi)
     end
+    # The way back of the square needs the array itself.
+    function squared(pass, yi)
+        both = D.filled!(pass, [:root, :twice], (Float64, Float64), D.write!(pass, length, :q)) do body, k
+            x = D.write!(body, getindex, :q, k)
+            Any[D.write!(body, sqrt, x), D.write!(body, *, x, 2)]
+        end
+        D.write!(pass, *, D.write!(pass, D.dot, both.atoms[2], both.atoms[2]), yi)
+    end
     added(pass, yi) = D.region_of!(pass, [:s]) do own
         only(D.loop!(own, D.write!(own, length, :q), [:s], Any[0.0]) do body, k, held
             x = D.write!(body, getindex, :q, k)
@@ -1337,10 +1345,13 @@ end
         Base.invokelatest(f, q, y)
     end
     q, y = [4.0, 9.0], [1.0, 0.5]
-    @test all(slope(added, false, q, y) .== (39.0, [3.0, 3.0]))
-    @test all(slope(added, true, q, y) .== (156.0, [51.0, 12.0]))
-    @test all(slope(added, true, q, Float64[]) .== (0.0, [0.0, 0.0]))
+    # The sum of the filled array is added up in the loop that fills it.
+    for statement in (added, filled)
+        @test all(slope(statement, false, q, y) .== (39.0, [3.0, 3.0]))
+        @test all(slope(statement, true, q, y) .== (156.0, [51.0, 12.0]))
+        @test all(slope(statement, true, q, Float64[]) .== (0.0, [0.0, 0.0]))
+    end
     for factor in (false, true)
-        @test_throws "from every pass" slope(filled, factor, q, y)
+        @test_throws "from every pass" slope(squared, factor, q, y)
     end
 end
