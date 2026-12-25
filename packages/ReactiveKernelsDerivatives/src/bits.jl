@@ -119,41 +119,45 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
             values = Any[values[3]; Any[T isa DataType && isdefined(T, :instance) ? T.instance : nothing for T in types]]
         end
         is_input_check(values[1]) && ((head, types, values) = (types[1], types[2:end], values[2:end]))
-        moves = !all(T -> T <: WHOLE, types)
-        # As the called function, or handed to `map` or to a dot.
-        moves && any(v -> v !== nothing && v in WAYS_TO_BITS, values) && return true
-        callee = Tuple{head,types...}
-        method = Base._which(callee; raise = false)
-        if method !== nothing && !of_julia(method.method.module)
-            # Read with the types it is called with, and so is a function among its arguments.
-            author_reads_bits(callee, seen, here) && return true
-            continue
+        # One of two is called in `(c ? f : g)(x)`. Each is looked at by itself.
+        heads = Base.uniontypes(head)
+        for F in heads
+            length(heads) > 1 && (values[1] = F isa DataType && isdefined(F, :instance) ? F.instance : nothing)
+            call_asks_for_bits(F, types, values, type_of(Core.SSAValue(i)), seen, here) && return true
         end
-        # Julia's code calls what it is given, and what it is itself made of, as a `ComposedFunction` is.
-        values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), of_the_author(head) ? types : Any[head; types]) ||
-            return true
-        # What the compiler has built in has no code to read.
-        values[1] isa Core.Builtin && is_harmless(values[1]) && continue
-        if method === nothing
-            # One of the author's with declared types, called with types that are not known here.
-            # Of any other call the bits' way does not know the method either.
-            of_the_author(head) &&
-                any(m -> author_reads_bits(m.spec_types, seen, false), Base._methods_by_ftype(callee, -1, Base.get_world_counter())) &&
-                return true
-            continue
-        end
-        here && moves && !(values[1] in ONLY_PICKS) || continue
-        result = type_of(Core.SSAValue(i))
-        if result === Any
-            # On the way to an error Julia 1.10 and 1.11 do not work out the types here.
-            found = Base.code_typed_by_type(callee; optimize = false)
-            isempty(found) || (result = reduce(Base.typejoin, Any[Core.Compiler.widenconst(last(c)) for c in found]))
-        end
-        # A text or an error is left to the bits' way, which leaves out what stands before an error.
-        result <: Union{Bool,AbstractFloat,Nothing,AbstractString,Exception,Array{<:AbstractFloat}} ||
-            !takes_bits(callee) || return true
     end
     false
+end
+"The same for one call in that code, of a function of type `head` with operands of these types. `values` has the function first."
+function call_asks_for_bits(head, types, values, result, seen, here)
+    moves = !all(T -> T <: WHOLE, types)
+    # As the called function, or handed to `map` or to a dot.
+    moves && any(v -> v !== nothing && v in WAYS_TO_BITS, values) && return true
+    callee = Tuple{head,types...}
+    method = Base._which(callee; raise = false)
+    # Read with the types it is called with, and so is a function among its arguments.
+    method !== nothing && !of_julia(method.method.module) && return author_reads_bits(callee, seen, here)
+    # Julia's code calls what it is given, and what it is itself made of, as a `ComposedFunction` is.
+    values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), of_the_author(head) ? types : Any[head; types]) ||
+        return true
+    # What the compiler has built in has no code to read.
+    values[1] isa Core.Builtin && is_harmless(values[1]) && return false
+    if method === nothing
+        # One of the author's with declared types, called with types that are not known here.
+        # Of any other call the bits' way does not know the method either.
+        of_the_author(head) || return false
+        found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
+        # Without a method there is nothing to read, and nothing is known.
+        return isempty(found) || any(m -> author_reads_bits(m.spec_types, seen, false), found)
+    end
+    here && moves && !(values[1] in ONLY_PICKS) || return false
+    if result === Any
+        # On the way to an error Julia 1.10 and 1.11 do not work out the types here.
+        found = Base.code_typed_by_type(callee; optimize = false)
+        isempty(found) || (result = reduce(Base.typejoin, Any[Core.Compiler.widenconst(last(c)) for c in found]))
+    end
+    # A text or an error is left to the bits' way, which leaves out what stands before an error.
+    !(result <: Union{Bool,AbstractFloat,Nothing,AbstractString,Exception,Array{<:AbstractFloat}}) && takes_bits(callee)
 end
 # Julia 1.10 writes a variable this way where it knows more about it than elsewhere.
 is_typed_slot(x) = isdefined(Core.Compiler, :TypedSlot) && x isa Core.Compiler.TypedSlot

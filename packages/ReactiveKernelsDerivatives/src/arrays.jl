@@ -86,6 +86,11 @@ end
 sizes_differ(x, y) = throw(DimensionMismatch(
     "the gradient of an elementwise expression needs arrays of one size"))
 
+# The array itself. ReactiveKernels does not look into this call, so it stores what is in it and has
+# buffers for the rows and blocks read from there. An array that is only read by index it keeps as
+# an expression, and a row of that would be a new array at each call.
+@inline stored(x::AbstractArray) = x
+
 # The cotangent of `x` in `A * x`, given that of the product. Traceable, so that
 # a non-allocating kernel gives the product a buffer.
 ReactiveKernels.@traceable transposed_times(A, c) = transpose(A) * c

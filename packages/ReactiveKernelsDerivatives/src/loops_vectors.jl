@@ -172,10 +172,6 @@ function read_in_place!(b::Builder, steps, results)
             elseif s isa Statement && s.dotted && s.f === (^) && s.args[2] === 2 && eltype(b.types[s.name]) <: Real &&
                     eltype(atom_type(b, s.args[1])) <: Real
                 steps[k] = Statement(s.name, abs2, GlobalRef(Base, :abs2), s.args[1:1], true)
-            elseif s isa Statement && s.f === similar && length(s.args) == 1 && b.types[s.name] === atom_type(b, only(s.args)) &&
-                    eltype(b.types[s.name]) <: Number
-                # Whatever stands there is written over before it is read.
-                steps[k] = Statement(s.name, zero, GlobalRef(Base, :zero), s.args, true)
             end
             s isa Statement && s.f === getindex && any(a -> atom_type(b, a) === Colon, s.args) && rests(s.args[1]) && !(s.name in handed_on) &&
                 (steps[k] = Statement(s.name, view, GlobalRef(Base, :view), s.args, false))

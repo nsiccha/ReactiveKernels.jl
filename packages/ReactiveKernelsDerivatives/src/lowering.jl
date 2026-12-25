@@ -259,7 +259,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(f, args), Some(nothing))
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
-    writes_into_operands(b, f, args, dotted) && refuse(show_call(ref, dotted), " writes into an array it is given")
+    why = why_it_writes(b, f, args, dotted)
+    why === nothing || refuse(show_call(ref, dotted), why)
     if dotted && any(a -> atom_type(b, a) <: Union{Tuple,NamedTuple}, args)
         # Julia runs over the tuple's parts and gives a tuple of the results.
         any(a -> is_array(atom_type(b, a)), args) || refuse(show_call(ref, dotted), " runs over the parts of a tuple")
@@ -270,6 +271,9 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     types = Type[atom_type(b, a) for a in args]
     # Julia hands back the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
     f === (*) && !dotted && length(args) == 1 && only(types) <: AbstractMatrix{<:Number} && return only(args)
+    zeros_ = !dotted && (f === similar || f === zero) && length(args) == 1 ? zeros_like!(b, f, only(args)) : nothing
+    zeros_ === nothing || return zeros_
+    !dotted && (f === eachindex || f === length) && length(args) == 1 && (args = Any[made_like(b, only(args))])
     # The type is known here.
     f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
@@ -302,6 +306,30 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     step === nothing || return step
     result = opened!(b, f, ref, args, dotted)
     result === nothing ? call!(b, f, ref, args; dotted) : result
+end
+
+"""
+`similar(x)` or `zero(x)` of an array of numbers as `zeros` of its size, or `nothing`: what
+stands in the first is open, and ReactiveKernels uses the memory of `zeros` again.
+"""
+function zeros_like!(b::Builder, f, x)
+    T = Base.promote_op(f, atom_type(b, x))
+    x isa Symbol && T <: Array{<:Number} && isconcretetype(T) || return nothing
+    sizes = ndims(T) == 1 ? Any[write!(b, length, x; base = :n)] : Any[write!(b, size, x, k; base = :n) for k in 1:ndims(T)]
+    name = write!(b, zeros, type_name(eltype(T)), sizes...)
+    shaped_like!(b, name, x)
+    name
+end
+# The vector whose size `x` was made with, or `x`. A loop that needs only the sum of what it
+# writes into `x` then leaves no array behind that is made to be counted.
+made_like(b::Builder, x) = x
+function made_like(b::Builder, x::Symbol)
+    made = get(b.definitions, x, nothing)
+    made isa Statement && made.f === zeros && b.types[x] <: Vector || return x
+    n = get(b.definitions, last(made.args), nothing)
+    n isa Statement && n.f === length && !n.dotted && only(n.args) isa Symbol || return x
+    y = only(n.args)
+    b.types[y] <: Vector && size_name(b, y) === size_name(b, x) ? y : x
 end
 
 # `x[i]`, with `end` and `:`.

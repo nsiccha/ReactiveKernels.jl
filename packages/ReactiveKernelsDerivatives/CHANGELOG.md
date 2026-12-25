@@ -18,21 +18,32 @@
 - A dotted call of a function in which each entry decides a branch, also where a side
   can throw, such as the log density of a normal law with a scale for each row.
 - A called function that writes into an array it is given is refused, whatever its
-  name. The function's own code is read for it, with all that it calls; a function
-  of Julia's or of its standard library counts as writing if its name ends in `!`,
-  also where another one is handed it, as in `foreach(reverse!, (x,))`, or if it is
-  handed the array beside a function that is not known, such as one out of a list.
+  name. The function's own code is read for it, with all that it calls. One of Julia's
+  or of its standard library is not read: it writes if its name ends in `!`, and only
+  reads if Julia proves that or if it is on the package's list of functions that do,
+  which has the usual ones for arrays, numbers, matrices and text. A call of any other
+  is refused, and the message names it, as in "hands an array it is given to `filesize`,
+  and it is not known that this only reads it". The same holds for a function that is
+  not known, such as one out of a list, for the address of an array, and for an object
+  of an own type that Julia's code is handed beside the array, as in `sum(Steps(x))`,
+  since it may call a method of yours that writes. `h.a`, `f.(x)` with an own object
+  `f`, and a closure over such an object are taken, `h |> f` and `f ∘ g` with one are not.
+  So is a law of yours that holds only numbers, in `logpdf.(Ref(d), x)`,
+  `map(logpdf, ds, x)` and `sum(Base.Fix1(logpdf, d), x)`: its methods get one number at a
+  time there. One that holds an array is refused in these.
   A function that fills an array it has made itself, or a copy, is taken; one that does
   so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
   it, as over data. Refused without need are others of Julia's with a `!` into an own
   array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
-  `maximum!`, and a function that puts the given array into a list, a `Ref`, a
-  `Dict` or a field of its own and then only reads it. Not found, and then lost or too
-  late, is a write by a method of your own for one of Julia's functions that only read,
-  such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it, as
-  `sum` and `sort` do. Not found either are a write by a function that is not known and
-  stands in one list with the array, a write through a pointer made from a whole
-  number, one of bytes through an `IOBuffer` over the array, and one by `Core.eval`.
+  `maximum!`, a function that puts the given array into a list, a `Ref`, a `Dict` or a
+  field of its own and then only reads it, and one that logs the array with `@info`.
+  Not found, and then the gradient can be wrong without an error, are five kinds of
+  writes: by your own method for an own array type, such as a `getindex`, where Julia
+  does not know the object's type, as in a field that is declared as `AbstractVector` or
+  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; by
+  `Base.materialize!` with a style before the array; and by your own method of a function
+  that Julia's code calls with the array and a law of yours, or a list of them, such as
+  `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as
@@ -49,6 +60,10 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- `exp` of a number in a loop that fills an array, as in a mixture over the cells of a
+  plate, takes less time under `prepare_nonallocating`: over 1,000 rows the gradient took
+  about a sixth less with 16 parts and a twelfth less with 3. Under `prepare` nothing
+  changes, and neither do the numbers: no digit differed in the cases tried.
 - The slope of a composition that ReactiveKernels computes as one function follows that
   function. The slope of `log1p(-logistic(x))` was 2e-8 off at `x = 20`, 3% at 34 and
   infinite from 40 on, without an error and beside an exact value. So were those of
@@ -67,6 +82,9 @@
   an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
   comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
   range of a loop.
+- An array made with `similar(x)` can be written into where the gradient flows through `x`,
+  and a loop may run over it or over `zero(x)`. Both were refused. In the gradient both are
+  `zeros` of the size of `x`.
 - `*(A)` of one matrix is `A` itself, as in Julia. A write into it afterwards was lost
   under the other name, and value and gradient were wrong.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its

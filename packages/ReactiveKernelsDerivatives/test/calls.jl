@@ -215,6 +215,8 @@ captured(f) = map(call -> call(f), (f -> (fs = (f, twice); x -> round(Int, sum(g
     f -> (fs = (; f, twice); x -> round(Int, sum(g -> g(x[1]), fs))), f -> (fs = [f]; x -> round(Int, sum(g -> g(x[1]), fs))),
     f -> (c = Base.Fix1(map, f); x -> round(Int, sum(c(x)))), f -> (c = f ∘ twice; x -> round(Int, c(x[1]))),
     f -> (c = f ∘ twice; x -> round(Int, sum(map(c, x)))), f -> (b = Box((f, twice)); x -> round(Int, sum(g -> g(x[1]), b.held)))))
+const ONE_OF_TWO = (x -> (x[1] > 0 ? exponent : twice)(x[1]) + 1.0, x -> (f = x[1] > 0 ? twice : exponent; f(x[2])), x -> sum(map(x[1] > 0 ? exponent : twice, x)),
+    x -> (x[1] > 0 ? exponent : x[1] < -1 ? abs : twice)(x[1]) + 1.0)
 const HANDED_ON = (from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
     x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
     x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
@@ -282,6 +284,13 @@ end
     for f in Whole.HANDED_ON
         @test asked(f, Vector{Float32})
     end
+    # One of two functions is called. On 1.10 Julia finds no methods for the two together
+    # where they stand in a module that has no name in `Main`.
+    for T in (Float32, Float64), f in Whole.ONE_OF_TWO
+        @test asked(f, Vector{T})
+    end
+    apart = Base.include_string(Module(), "as_float(x) = Float64(reinterpret(Int32, x)); twice(x) = 2x; x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1]))")
+    @test asked(apart, Vector{Float32})
     # A parameter of the method is a value in its code.
     @test asked(Whole.by_a_parameter, Float64, Val{Int64})
     # A call of C inside Julia: only the bits' way can tell.
@@ -314,13 +323,31 @@ include("writing.jl")
 end
 @testset "calls: whether a function writes into what it is given" begin
     writes(f, types...) = ReactiveKernelsDerivatives.writes_into_operands(Tuple{Core.Typeof(f),types...})
+    why(f) = something(ReactiveKernelsDerivatives.why_it_writes(Tuple{Core.Typeof(f),Writing.Numbers,Float64}), "taken")
     for (k, f) in enumerate(Writing.WRITES)
         writes(f, Writing.Numbers, Float64) || println("not seen: writer ", k)
         @test writes(f, Writing.Numbers, Float64)
     end
     for (k, f) in enumerate(Writing.LEAVES)
-        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k)
+        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k, " in line ", first(methods(f)).line, ", ", why(f))
         @test !writes(f, Writing.Numbers, Float64)
+    end
+    foreach(f -> (h = Writing.Holder([0.5, 0.25]); f(h, 1.0); @test h.a != [0.5, 0.25] && writes(f, Writing.Holder, Float64)), Writing.WRITES_INTO_OWN)
+    foreach(f -> @test(f(Writing.Holder([0.5, 0.25]), 1.0) isa Float64 && !writes(f, Writing.Holder, Float64)), Writing.LEAVES_OWN)
+    # These write by a way that the check cannot follow, so what it does not know is refused.
+    for (name, f) in pairs(Writing.NOT_KNOWN)
+        x = [0.5, 0.25]
+        f(x, 1.0)
+        @test x != [0.5, 0.25]
+        @test writes(f, Writing.Numbers, Float64)
+        @test occursin(get(Writing.NAMED_IN_A_REFUSAL, name, ""), why(f))
+    end
+    foreach(f -> @test(f([0.5, 0.25], 1.0) isa Float64 && writes(f, Writing.Numbers, Float64)), Writing.NOT_KNOWN_TO_READ)
+    for (cases, start, written) in ((Writing.LEAVES_BESIDE_A_LAW, [0.5, 0.25], false), (Writing.LEAVES_A_MATRIX, [0.5 0.25; 1.0 2.0], false), (Writing.WRITES_BESIDE_A_LAW, [0.5, 0.25], true), (Writing.WRITES_UNDER_A_DOT, [0.5, 0.25], true)), (k, f) in enumerate(cases)
+        x = copy(start)
+        @test f(x, 1.0) isa Float64 && (x != start) == written
+        writes(f, typeof(x), Float64) == written || println("beside a law: ", k, " of those that ", written ? "write" : "read", ", ", why(f))
+        @test writes(f, typeof(x), Float64) == written
     end
     # Known ways to a wrong gradient: these write, and the answer today is that they do not.
     for f in Writing.LET_THROUGH
@@ -329,6 +356,17 @@ end
         @test x != [0.5, 0.25]
         @test_broken writes(f, Writing.Numbers, Float64)
     end
+    # The first of these is found where the helper makes the object itself, and not where it is handed one.
+    handed(h, v) = sum(h.data) * v
+    made(x, v) = handed(Writing.Loose(Writing.Changes(x)), v)
+    @test handed(Writing.Loose(Writing.Changes([0.5, 0.25])), 1.0) == made([0.5, 0.25], 1.0) == 7.25
+    @test_broken writes(handed, Writing.Loose, Float64)
+    # What is used up by reading it, and what text is written into.
+    for (f, a) in ((sum, Iterators.Stateful([0.5, 0.25])), (first, Iterators.Stateful([0.5, 0.25])), ((io, v) -> print(io, v), IOBuffer()), ((io, v) -> join(io, (v, v)), IOBuffer()))
+        call = (a, v) -> f === sum || f === first ? f(a) * v : (f(a, v); v)
+        @test occursin("it is given, which that may change", something(ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(call),typeof(a),Float64}), "taken"))
+    end
+    @test occursin("`filesize`, and it is not known that this only reads it", why((x, v) -> filesize(x)))
     @test writes(Writing.adds_up!, Writing.Total, Float64) && writes(setindex!, Writing.Numbers, Float64, Int)
     @test !writes(Writing.from_the_end, Writing.Numbers, Int) && !writes(+, Writing.Numbers, Writing.Numbers)
     keywords = @NamedTuple{into::Writing.Numbers}

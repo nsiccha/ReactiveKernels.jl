@@ -12,6 +12,11 @@ using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlo
 # several entries at a time.
 const native_exp = RK._native_scalar_exp
 const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
+# The same for a call without a dot, by the name that the core puts there itself and that
+# all its printers know. It can go when `prepare_nonallocating` puts it there as well: in
+# a loop that fills an array it leaves Julia's `exp`, a call, since `_traced_update_expr`
+# (`src/nonallocating.jl` of the core) does not apply `_kernel_native_calls`.
+const NATIVE_EXP_OF_A_NUMBER = GlobalRef(RK, :_native_exp)
 
 "A call as the core's rewriting reads it."
 core_spelling(ref, args, dotted::Bool) =

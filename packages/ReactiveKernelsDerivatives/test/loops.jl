@@ -1237,6 +1237,47 @@ end
         s
     end
 end
+# What `similar` and `zero` give has the size of their argument, and nothing of its values.
+@kernel fills_similar(q::V, x::V) = begin
+    lp::Float64 = begin
+        w, s = similar(q), 0.0
+        for t in eachindex(x)
+            for j in eachindex(w)
+                w[j] = q[j] * x[t]
+            end
+            s += sin(sum(w))
+        end
+        s
+    end
+end
+@kernel fills_zero(q::V, x::V) = begin
+    lp::Float64 = begin
+        w = zero(q)
+        for j in eachindex(w)
+            w[j] = q[j]^2 * x[1]
+        end
+        sum(w)
+    end
+end
+@kernel fills_a_matrix(q::V, X::Matrix{Float64}) = begin
+    lp::Float64 = begin
+        W = similar(X)
+        for j in 1:size(X, 2), i in 1:size(X, 1)
+            W[i, j] = q[1] * X[i, j]^2 + q[2]
+        end
+        sum(W)
+    end
+end
+@kernel similar_by_input(q::V) = begin
+    w = similar(q, round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(w)
+            s += q[2] * i
+        end
+        s
+    end
+end
 # A part of an array has the size of its index.
 @kernel beside_a_view(q::V, x::V) = begin
     mu = q[1] .+ view(q, 1:length(x)) .* x
@@ -1313,6 +1354,35 @@ end
 end
 @kernel mask_by_input(q::V, x::V) = begin
     part = x[x .> q[1]]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
+@kernel range_by_input(q::V, x::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 0.5:q[1]
+            s += t * q[2]
+        end
+        s
+    end
+end
+@kernel entry_by_input(q::V, x::V) = begin
+    part = [x[1:round(Int, q[1])], x][1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
+@kernel entry_by_position(q::V, x::V) = begin
+    part = [x[1:round(Int, q[1])], x][CartesianIndex(1)]
     lp::Float64 = begin
         s = 0.0
         for i in eachindex(part)
@@ -1447,6 +1517,9 @@ const LOOPS = [
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
     ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
+    ((kernel, active, n -> (series(3, 0.4), series(n))) for active in (:q, :x), kernel in (LK.fills_similar, LK.fills_zero))...,
+    (LK.fills_a_matrix, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
+    (LK.fills_a_matrix, :X, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
     (LK.beside_a_view, :q, n -> (series(n + 1, 0.4), series(n))),
     (LK.times_a_view, :q, n -> (series(3, 0.4), [series(n) cos.(series(n))])),
     (LK.over_a_column, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
@@ -1509,6 +1582,8 @@ end
     # The other loop of this one has three passes.
     @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
     @test f(LK.squared_later, :A)(zeros(0, 0), none, none) == (0.0, zeros(0, 0))
+    @test f(LK.over_a_column, :q)([0.3, 0.4], zeros(0, 2)) == (0.0, [0.0, 0.0])
+    @test f(LK.over_a_factor, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
     @test f(LK.times_first, :q)([0.3, 0.4, 0.5], none) == (0.0, zeros(3))
     @test f(LK.carried_result, :q)([0.3, 0.4], none) == (0.3, [1.0, 0.0])
     # An infinite factor of a sum over no passes.
@@ -1612,7 +1687,7 @@ end
     @test occursin("number of passes depends", message(LK.size_by_input))
     @test occursin("number of passes depends", message(LK.axis_by_input))
     @test occursin("number of passes depends", message(LK.size_under_a_dot))
-    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input)
+    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position, LK.similar_by_input)
         @test occursin("number of passes depends", message(kernel))
     end
     for kernel in (LK.skips, LK.write_in_branch, LK.loop_in_branch)
