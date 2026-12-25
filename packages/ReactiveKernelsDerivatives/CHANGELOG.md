@@ -21,6 +21,11 @@
   array anew in a call, whatever the number of rows.
   Such a step runs before the sizes are compared: with a negative scale and arrays of
   different sizes the error is that of the logarithm.
+- A call of constants alone, such as `log(2π)`, `loggamma(8.0)` or the question whether the
+  scale `0.8` is 0, is worked out when the gradient is written, if it runs a method of
+  Julia's, or of a package whose function has a derivative here, on numbers of Julia's. A
+  function or a number type of yours is asked each time, so that you can define it again.
+  A branch on such an answer keeps one side.
 - A called function that writes into an array it is given is refused, whatever its
   name. The function's own code is read for it, with all that it calls. One of Julia's
   or of its standard library is not read: it writes if its name ends in `!`, and only

@@ -146,6 +146,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
+    value = dotted ? nothing : worked_out(f, args)
+    value === nothing || return value
     if b.forward
         x = as_written ? nothing : as_the_core!(b, f, ref, args, dotted; base)
         x === nothing || return x

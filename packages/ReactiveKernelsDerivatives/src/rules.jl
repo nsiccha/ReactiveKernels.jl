@@ -54,17 +54,23 @@ end
 # The same for one entry, as the steps of the rule's graph.
 function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any})
     flags = Tuple(is_active(b, a) for a in args)
-    cut = rule_cut(rule, flags)
     before = length(b.steps)
-    q = quiet(b)
+    results = cut_results!(quiet(b), rule, flags, ref, args)
+    value, partials = results[1], results[2:end]
+    known!(b, own_name!(b, value, before), ref, args, Any[flag ? popfirst!(partials) : nothing for flag in flags])
+end
+
+"The value of `rule(args...)` and its derivatives in the flagged operands, by the steps of its graph."
+function cut_results!(q::Builder, rule::OwnedRule, flags, ref, args::Vector{Any})
+    cut = rule_cut(rule, flags)
     names, types = Dict{Symbol,Any}(zip(cut.names, args)), Dict{Symbol,Type}()
     for step in cut.steps
         if step.kind === :declare
             types[step.output] = step.what
         elseif step.kind === :check
             # The operands' types are known here, so the check is made here.
-            Base.promote_op(step.what, (atom_type(b, names[a]) for a in step.args)...) === Nothing ||
-                refuse(show_call(ref, false), " cannot be called with ", join((atom_type(b, a) for a in args), ", "))
+            Base.promote_op(step.what, (atom_type(q, names[a]) for a in step.args)...) === Nothing ||
+                refuse(show_call(ref, false), " cannot be called with ", join((atom_type(q, a) for a in args), ", "))
         else
             outputs = step.output isa Symbol ? (step.output,) : step.output
             values = operation!(q, step.what, Any[a isa Symbol ? names[a] : a for a in step.args], length(outputs))
@@ -74,9 +80,7 @@ function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any})
             end
         end
     end
-    results = Any[names[n] for n in cut.results]
-    value, partials = results[1], results[2:end]
-    known!(b, own_name!(b, value, before), ref, args, Any[flag ? popfirst!(partials) : nothing for flag in flags])
+    Any[names[n] for n in cut.results]
 end
 
 "`value` under a name that a step after the first `before` gave: not a number, an operand or a step of the author's."

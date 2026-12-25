@@ -516,12 +516,13 @@ end
     end
 end
 @testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]), (:log_of_one_scale, [0.5, 2.5, -1.0]),
-        (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
+        (:normal_of_a_line, [0.5, 2.5, -1.0]), (:normal_of_a_line_dotted, [0.5, 2.5, -1.0]),
+        (:binomial_of_a_line, [0, 3, 7]), (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
         # One side of the law's branch can throw: a loop runs only the one that is taken.
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
     kernel = getglobal(Laws, name)
     # An array that is made anew in each call can stay unnoticed for a few rows.
-    for observed in (y, y[1:1], y[1:0], [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
+    for observed in (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
         isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
@@ -529,6 +530,58 @@ end
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
         @test last(reused(q, X, observed)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, X, observed)) rtol = 64eps()
         @test allocated(reused, q, X, observed) == 0
+    end
+end
+@testset "laws of many observations: a call of constants is worked out once, when the gradient is written" begin
+    worked_out(f, args...) = ReactiveKernelsDerivatives.worked_out(f, Any[args...])
+    asks_for_zero(kernel) = occursin(r"== 0\b", string(code_expr(gradient_kernel(kernel; active = :q))))
+    @test worked_out(==, 0.8, 0) === false && worked_out(log, 0.8) === log(0.8) && worked_out(*, 2, GlobalRef(Base, :π)) === 2π
+    @test !asks_for_zero(Laws.normal_of_a_line) && !asks_for_zero(Laws.normal_of_a_line_dotted)
+    # Not with a parameter or data among the operands: a name stands for them.
+    @test worked_out(==, :s, 0) === nothing && worked_out(+) === nothing
+    @test asks_for_zero(Laws.normal_in_cells) && asks_for_zero(Laws.of_normal)
+    # Not where Julia does not prove that it gives the same each time and does nothing else.
+    counted, times = Ref(0), Ref(2.0)
+    counts(x) = (counted[] += 1; x)
+    @test worked_out(counts, 0.5) === nothing && counted[] == 0
+    @test worked_out(x -> x * times[], 0.5) === nothing && worked_out(x -> x + rand(), 0.5) === nothing
+    # A function with a rule for numbers depends on its operands alone, though Julia proves it for none of these.
+    lgamma = Laws.SpecialFunctions.loggamma
+    @test worked_out(lgamma, 8.0) === lgamma(8.0) && worked_out(lgamma, 8.0f0) === lgamma(8.0f0) && worked_out(lgamma, -0.5) === nothing
+    @test worked_out(Laws.loggamma, 8.0) === Laws.loggamma(8.0) && worked_out(Laws.own_rule, 0.8) === nothing
+    @test worked_out(Laws.logbeta, 2.0, 3.5) === Laws.logbeta(2.0, 3.5) && worked_out(Laws.loggamma, -0.5) === nothing
+    @test worked_out(x -> lgamma(x), 8.0) === nothing
+    @test !occursin(r"loggamma\(8", string(code_expr(gradient_kernel(Laws.binomial_of_a_line; active = :q))))
+    @test prepare(gradient_kernel(Laws.throws_if_taken; active = :q))([2.0, 3.0], 0.5) == (3.0, [1.5, 1.0])
+    @test_throws DomainError prepare(gradient_kernel(Laws.throws_if_taken; active = :q))([200.0, 3.0], 0.5)
+    # Not a method of the author's, nor one of Julia's that calls it: it can be defined again.
+    @test worked_out(Laws.halved, 0.8) === nothing && worked_out(==, Laws.OWN_ZERO, 0) === nothing
+    @test worked_out(*, 2, Laws.own_ratio) === worked_out(*, 2, GlobalRef(Laws, :own_ratio)) === nothing && worked_out(Laws.OwnNumber, 0.8) === nothing
+    @test worked_out(*, 2, π) === worked_out(*, 2, GlobalRef(Base, :π)) === 2π
+    @test occursin("halved(0.8)", string(code_expr(gradient_kernel(Laws.of_an_own_constant; active = :q))))
+    # `identity` gives a value a name.
+    @test worked_out(identity, 2.0) === nothing
+    # One that throws does so only where the gradient comes to it, and `exp` is the core's.
+    @test worked_out(log, -1.0) === nothing && worked_out(/, 1, 0) === nothing && worked_out(exp, 0.5) === nothing
+    f = prepare(gradient_kernel(Laws.scale_below_zero; active = :q))
+    @test f([2.0, 1.0], zeros(0, 2), Float64[]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError f([2.0, 1.0], zeros(1, 2), [1.0])
+end
+@testset "laws of many observations: what the author defines again after the gradient is written" begin
+    again(f, args...) = Base.invokelatest(f, args...)
+    for (name, other, as_before) in (
+            (:of_an_own_constant, :(halved(x) = x / 4), :(halved(x) = x / 2)),
+            (:of_an_own_number, :(Base.:(==)(a::OwnNumber, b::OwnNumber) = false), :(Base.:(==)(a::OwnNumber, b::OwnNumber) = a.x == b.x)),
+            (:of_an_own_irrational, :(Base.Float64(::Irrational{:own_ratio}) = 0.1), :(Base.Float64(::Irrational{:own_ratio}) = 0.2)))
+        kernel = getfield(Laws, name)
+        f, slope = prepare(kernel), prepare(gradient_kernel(kernel; active = :q))
+        @test f([3.0], 0.5) ≈ first(slope([3.0], 0.5)) ≈ 0.4 * 3 * 0.5 && last(slope([3.0], 0.5)) ≈ [0.2]
+        Core.eval(Laws, other)
+        try
+            @test again(f, [3.0], 0.5) ≈ first(again(slope, [3.0], 0.5)) ≈ 0.2 * 3 * 0.5 && last(again(slope, [3.0], 0.5)) ≈ [0.1]
+        finally
+            Core.eval(Laws, as_before)
+        end
     end
 end
 @testset "laws of many observations: a step that all rows share runs once" begin
