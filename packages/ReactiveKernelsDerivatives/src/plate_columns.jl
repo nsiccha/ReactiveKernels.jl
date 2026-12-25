@@ -42,7 +42,7 @@ column_like(b::Builder, A::Symbol, args) = (a = the_column(args); Column(A, Vect
 # What stands for the operands of a dotted call: a number of the cell stands beside its
 # column, and a vector that all cells share beside each.
 beside_columns!(b::Builder, ref, args) = Any[
-    a isa Each ? write!(b, adjoint, a.name) :
+    a isa Each ? write!(b, eltype(b.types[a.name]) <: Real ? adjoint : transpose, a.name) :
     a isa Column || is_number(atom_type(b, a)) || atom_type(b, a) <: Union{Type,AbstractVector{<:Number}} ? whole(a) :
     refuse_without_loop(show_call(ref, true), " of a ", atom_type(b, a), " and a column in the cell of a plate") for a in args]
 
@@ -84,12 +84,20 @@ function call_with_columns!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool;
         return write!(b, size, a.name, 1; base)
     elseif length(args) == 2 && f === getindex && a isa Column && (I = atom_type(b, args[2])) <: Integer && I !== Bool
         return number(write!(b, column_entries, a.name, whole(args[2]); base))
-    elseif length(args) == 2 && f === LinearAlgebra.dot && all(x -> atom_type(b, x) <: AbstractVector, args)
+    elseif length(args) == 2 && f === LinearAlgebra.dot && all(x -> atom_type(b, x) <: AbstractVector, args) && adds_products(b, args...)
         total = call_with_columns!(b, sum, GlobalRef(Base, :sum), Any[call_with_columns!(b, *, GlobalRef(Base, :*), args, true)], false)
         # The product repeats an axis of length 1, and `dot` does not.
         return number(write!(b, with_rows_of, total.name, whole(args[1]), whole(args[2]); base))
     end
     refuse_without_loop(show_call(ref, false), " of a column in the cell of a plate, where the gradient flows through the matrix")
+end
+
+# Whether `dot(x, y)` is `sum(x .* y)`: `dot` takes the conjugate of `x`, and it stays in the type of small whole
+# numbers, which their sum leaves.
+function adds_products(b::Builder, x, y)
+    X, Y = eltype(atom_type(b, x)), eltype(atom_type(b, y))
+    P = Base.promote_op(*, X, Y)
+    X <: Real && Base.promote_op(+, P, P) === Base.promote_op(Base.add_sum, P, P)
 end
 
 # `A[i, k]` for each column `k`, with one row `i` for all or one for each.
