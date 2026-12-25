@@ -95,12 +95,14 @@ is_array(T::Type) = T <: AbstractArray
 is_number(T::Type) = T <: Number
 "Whether a value of this type can carry a derivative."
 carries(T::Type) = T <: AbstractFloat || T <: AbstractArray{<:AbstractFloat}
+# The type of what never returns is below every other type.
+carries(::Type{Union{}}) = false
 """
 Whether a value of this type has no part that could carry a derivative. What is
 neither this nor `carries` (a tuple of numbers, say) is refused where the
 gradient flows into it, as the way out of it could not be followed.
 """
-is_discrete(T::Type) = T <: Union{Integer,AbstractArray{<:Integer},Nothing,Symbol,AbstractChar,AbstractString,Type,Colon} ||
+is_discrete(T::Type) = T <: Union{Integer,AbstractArray{<:Integer},Nothing,Symbol,AbstractChar,AbstractString,Type,Colon,Exception} ||
     T <: Tuple && isconcretetype(T) && all(is_discrete, fieldtypes(T))
 is_active(b::Builder, a) = a isa Symbol && a in b.active
 
@@ -134,8 +136,10 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     T = dotted ? Base.promote_op(broadcast, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
-    T === Union{} && refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
-    isconcretetype(T) || refuse("the type of the result of ", show_call(ref, dotted),
+    # A call that always throws has this type too.
+    T === Union{} && (dotted || !hasmethod(f, Tuple{types...}) || Union{} in types) &&
+        refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),
         " does not follow from its arguments' types ", join(types, ", "))
     name = fresh!(b, base)
     b.types[name] = T
@@ -215,6 +219,7 @@ function live(block::Block)
     kept = Any[]
     for s in Iterators.reverse(block.steps)
         any(n -> haskey(uses, n), results_of(s)) || continue
+        s isa Choice && (s = with_used(s, uses))
         pushfirst!(kept, s)
         count_names!(uses, s)
     end

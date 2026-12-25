@@ -11,7 +11,6 @@ Base.copy(s::Scope) = Scope(copy(s.names), s.mod)
 struct Unreadable
     why::String
 end
-const SET_IN_BRANCH = Unreadable("is assigned inside a branch and read after it")
 const NOT_SET = Unreadable("is read before it is set")
 
 bound_name(x) = nothing
@@ -25,6 +24,14 @@ function local_names!(names, x::Expr)
     x.head === :local && union!(names, filter(!isnothing, map(bound_name, x.args)))
     foreach(a -> local_names!(names, a), x.args)
     names
+end
+
+# The function of an update such as `total += x`, or `nothing`.
+function updates(head::Symbol)
+    text = String(head)
+    length(text) > 1 && endswith(text, '=') && Base.isoperator(Symbol(chop(text))) &&
+        !(head in (:(==), :(<=), :(>=), :(!=), :(===), :(!==), :(:=), :(.=))) || return nothing
+    startswith(text, '.') ? nothing : Symbol(chop(text))
 end
 
 const LOOPS = (:for, :while, :generator, :comprehension, :typed_comprehension, :flatten)
@@ -43,17 +50,22 @@ end
 function lower!(b::Builder, s::Scope, ex::Expr)
     head, args = ex.head, ex.args
     if head === :block
-        result = nothing
-        for a in args
-            a isa LineNumberNode || (result = lower!(b, s, a))
+        steps = filter(a -> !(a isa LineNumberNode), args)
+        isempty(steps) && return nothing
+        check = nothing
+        for a in steps[1:end-1]
+            check = both!(b, check, lower_statement!(b, s, a))
+            never(b, check) && return check
         end
-        result
+        checked!(b, lower!(b, s, last(steps)), check)
     elseif head === :(=)
         name = args[1] isa Symbol ? args[1] : Meta.isexpr(args[1], :(::), 2) ? args[1].args[1] : nothing
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
         value = lower!(b, s, args[2])
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = value
+    elseif length(args) == 2 && args[1] isa Symbol && updates(head) !== nothing
+        lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
         foreach(a -> Meta.isexpr(a, :(=), 2) && lower!(b, s, a), args)
         nothing
@@ -100,6 +112,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         write!(b, adjoint, lower!(b, s, args[1]))
     elseif head === :macrocall
         lower!(b, s, macroexpand(s.mod, ex))
+    elseif head === :string
+        write!(b, string, (lower!(b, s, a) for a in args)...)
     elseif head === :meta || head === :inbounds
         nothing
     elseif head in LOOPS
@@ -124,30 +138,6 @@ function converted!(b::Builder, value, type)
     T isa Type && atom_type(b, value) <: T && return value
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
     write!(b, convert, type, value)
-end
-
-# Both blocks are written apart from each other, so that only one of them runs.
-function choice!(b::Builder, s::Scope, condition, yes, no)
-    assigned = Set{Symbol}()
-    blocks = map((yes, no)) do ex
-        arm, inside = nested(b), copy(s)
-        result = lower!(arm, inside, ex)
-        for (name, value) in inside.names
-            haskey(s.names, name) && s.names[name] === value || push!(assigned, name)
-        end
-        checked = sized!(arm, result, arm.sizes)
-        Block(arm.steps, Any[checked], arm.sizes)
-    end
-    # An `if` has no names of its own, so these are seen after it.
-    foreach(name -> s.names[name] = SET_IN_BRANCH, assigned)
-    types = Type[atom_type(b, only(block.results)) for block in blocks]
-    allequal(types) || refuse("a branch gives ", join(types, " or "))
-    name = fresh!(b, :chosen)
-    b.types[name] = first(types)
-    b.forward && carries(first(types)) &&
-        any(block -> is_active(b, only(block.results)), blocks) && push!(b.active, name)
-    push!(b.steps, Choice([name], condition, blocks...))
-    name
 end
 
 # --- calls -------------------------------------------------------------------------
@@ -184,12 +174,20 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
 end
 
+# A call that changes what it is given. The steps say what each value is, not when.
+function changes_its_operands(f)
+    f isa Function || return false
+    name = String(nameof(f))
+    endswith(name, '!') && name != "!"
+end
+
 # `*`, `+`, `-` and `/` of arrays that work entry by entry are written that way,
 # and a product of several factors two at a time. A product that ends in a matrix
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
+    changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
     types = Type[atom_type(b, a) for a in args]
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
