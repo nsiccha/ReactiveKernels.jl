@@ -11,7 +11,13 @@ end
 
 # What `tolerance` is relative to: the largest slope, and 1 if that is smaller.
 largest_or_one(slopes) = max(1, maximum(abs, slopes; init = 0.0))
-close_to(a, b; tolerance, size_of = largest_or_one) = length(a) == length(b) && all(abs.(vec(a) .- vec(b)) .<= tolerance .* size_of(vec(b)))
+function close_to(a, b; tolerance, size_of = largest_or_one)
+    length(a) == length(b) || return false
+    a, b = vec(a), vec(b)
+    # An infinite entry is matched by itself alone, and says nothing about the size of the others.
+    limit = tolerance .* size_of(ifelse.(isfinite.(b), b, zero.(b)))
+    all((a .== b) .| (isfinite.(b) .& (abs.(a .- b) .<= limit)))
+end
 
 """
     like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance, size_of = largest_or_one)
