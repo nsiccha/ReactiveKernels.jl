@@ -258,12 +258,27 @@ end
 end
 end # module
 
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 @testset "the sum of an array from a loop" begin
     y, q = toy(7, 0.7), [0.3, -0.2]
     L = LoopSums
     check(L.of_a_rule, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule")
     check(L.of_a_rule_of_data, q, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule, data alone")
-    check(L.of_a_law, q, y; name = "the sum of a law's density")
+    # Against the formula and not with `check`: registered Enzyme is known to get this one wrong.
+    @testset "the sum of a law's density" begin
+        g, z = gradient(L.of_a_law), (y .- q[1]) ./ exp(q[2])
+        exact, slopes = 2 * sum(-q[2] - log(2pi) / 2 .- z .^ 2 ./ 2), [2 * sum(z) / exp(q[2]), 2 * sum(z .^ 2 .- 1)]
+        theirs = last(ad_value_and_gradient_kernel(L.of_a_law, AutoEnzyme(); active = :q, want = :lp)(q, y))
+        fixed = prepare_nonallocating(g, q, y)
+        runs = Any[prepare(g)(q, y), fixed(q, y)]
+        NODE && push!(runs, only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value)
+        for (value, ours) in runs
+            @test isapprox(value, exact; rtol = 1e-12) && size(ours) == size(slopes)
+            like_enzyme((ours,), (theirs,), (slopes,))
+        end
+        bytes_of(fixed, (q, y))
+        @test bytes_of(fixed, (q, y)) == 0
+    end
     check(L.of_counts, [1.7, 2.5], [2, 0, 3, 7]; name = "the sum of a law of counts, which has a rule")
     check(L.of_shares, [1.7, 2.5], [2, 0, 3, 7]; name = "the sum of a law of shares, which has a rule")
     check(L.own_loop, q, y; name = "the sum of an array from a loop")
@@ -283,18 +298,21 @@ end # module
     check(L.anew_in_each_pass, q, y, [0.5, -1.0, 2.0]; name = "an array made anew in each pass")
     check(L.over_a_constant, q, y; name = "a loop over a constant of the module")
     # What cancels leaves the last digits of the terms, whose absolute values add up to
-    # 2e8, in a sum of 0.7. Seen: the logarithm 8e-10 away from Enzyme's, and against
-    # exact numbers an error of 3e-10 of the sum, Enzyme's 1e-9.
+    # 2e8, in a sum of 0.7. Seen: an error of 3e-10 of the sum, and Enzyme's 1e-9. So both are
+    # held against numbers of many digits.
     big = [1e6 * v for v in toy(500, 0.7)]
     large, small = [big; -reverse(big)], [1e-3 * (1 + sin(0.3i)^2) for i in 1:1000]
     r = [0.3, 0.7]
     value, slopes = prepare(gradient(L.log_of_the_sum))(r, large, small)
-    reference, expected = ad_value_and_gradient_kernel(L.log_of_the_sum, AutoEnzyme(); active = :q, want = :lp)(r, large, small)
-    allowed = 1000 * eps() * sum(abs, r[1] .* large .+ r[2]^2 .* small) / exp(reference)
+    theirs = last(ad_value_and_gradient_kernel(L.log_of_the_sum, AutoEnzyme(); active = :q, want = :lp)(r, large, small))
+    whole = sum(BigFloat(r[1]) .* large .+ BigFloat(r[2])^2 .* small)
+    exact, first_, second = Float64(log(whole)), Float64(sum(BigFloat, large) / whole), Float64(2 * BigFloat(r[2]) * sum(BigFloat, small) / whole)
+    allowed = 1000 * eps() * sum(abs, r[1] .* large .+ r[2]^2 .* small) / exp(exact)
     @test 1e-6 < allowed < 1e-4
-    @test abs(value - reference) <= allowed && isapprox(slopes[2], expected[2]; rtol = allowed)
-    # The first slope is a sum that cancels itself.
-    @test abs(slopes[1] - expected[1]) <= 1000 * eps() * sum(abs, large) / exp(reference)
+    @test abs(value - exact) <= allowed && length(slopes) == 2
+    like_enzyme((slopes[2:2],), (theirs[2:2],), ([second],); tolerance = allowed, size_of = x -> abs.(x))
+    # The first slope is a sum that cancels itself, so what is allowed does not depend on its size.
+    like_enzyme((slopes[1:1],), (theirs[1:1],), ([first_],); tolerance = 1000 * eps() * sum(abs, large) / exp(exact), size_of = x -> 1)
     reciprocal = prepare(gradient(L.one_over_the_sum))
     @test first(reciprocal([1.0, 0.0], [-0.0, -0.0])) == 1 / sum([-0.0, -0.0]) == -Inf
     @test first(reciprocal([1.0, 0.0], Float64[])) == 1 / sum(Float64[]) == Inf

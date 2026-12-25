@@ -249,11 +249,13 @@ end # module
 # `prepare_nonallocating` of the core throws ("deepcopy of Modules") for the gradients of
 # the kernels here that call `poly`: it cannot copy the power `yi^j`, whose exponent is a
 # variable. `check` calls it as well, so these are compared with `prepare` alone.
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 same_as_enzyme(kernel, q, y; name, active = :q) = @testset "$name" begin
     value, slopes = prepare(gradient_kernel(kernel; active, want = :lp))(q, y)
-    reference, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)(q, y)
-    @test isapprox(value, reference; atol = 1e-13) && isapprox(slopes, expected; atol = 1e-12)
-    active === :q && @test isapprox(slopes, quotient(kernel, q, y); rtol = 1e-5, atol = 1e-8)
+    density = prepare(extract(kernel; want = :lp))
+    @test isapprox(value, density(q, y); atol = 1e-13) && size(slopes) == size(active === :q ? q : y)
+    theirs = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)(q, y))
+    like_enzyme((slopes,), (theirs,), (difference((a...) -> density(a...), (q, y), active === :q ? 1 : 2),); tolerance = 1e-12, known = 1e-8)
 end
 
 @testset "a loop in a function that a loop calls" begin
