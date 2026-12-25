@@ -2509,9 +2509,15 @@ _js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
 _js_numbers_first!(ir::_JsIR, v) =
     v isa _JsVal && !v.static && v.T isa Type && v.T <: Number ? _js_simple!(ir, v, "s") : v
 
+# A broadcast reads a matrix slice, `view(m, :, k) .+ 1`, from a copy taken
+# before its loop, as the functions of a whole slice do (`_js_slice_copy`).
+_js_slices_first!(ir::_JsIR, v::_JsBroadcast) =
+    _JsBroadcast(v.f, Any[_js_slices_first!(ir, a) for a in v.args], v.T)
+_js_slices_first!(ir::_JsIR, v) = _js_isslice(v) ? _js_slice_copy(ir, v) : v
+
 function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
-    bc = _js_bcvalues(mod, bc)
+    bc = _js_slices_first!(ir, _js_bcvalues(mod, bc))
     dest === nothing && _js_bc2d(bc) && return _js_materialize2!(ir, bc, T)
     leaves = _js_leaves!(Any[], bc)
     for l in leaves

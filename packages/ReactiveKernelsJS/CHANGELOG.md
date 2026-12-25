@@ -6,6 +6,9 @@
 - A branch that gives a tuple in one arm and throws in the other prints. Before,
   `js_source` stopped with an `ArgumentError` about the empty type.
 - `zeros(T, n)` and `ones(T, n)` print for `T` `Int` and `Bool`, not only `Float64`.
+- A matrix column or row read through `view` can stand under a dot, as in
+  `view(m, :, k) .+ 1`, and be stored into another matrix's column or row. A
+  broadcast reads it from a copy taken before its loop. Both were refused.
 
 ## 0.1.1
 

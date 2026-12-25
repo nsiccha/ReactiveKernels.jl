@@ -335,6 +335,19 @@ js_spread(x) = (e = extrema(x); e[2] - e[1])
     return spans
 end
 
+# Matrix slices under a dot, alone, with a vector, in a store and beside a matrix,
+# and a slice stored into a column and into a row.
+@kernel js_slices_under_dots(A, i, j, x) = begin
+    alone = 2 .* view(A, i, :)
+    beside = view(A, :, j) .+ x .* view(A, :, j)
+    stored = (v = copy(x); v .= view(A, :, j) .- v; v)
+    spread = A .- view(A, :, j)
+    folded = sum(abs2.(view(A, :, j)))
+    moved = (B = copy(A); B[:, 1] = view(A, :, j); B)
+    rows = (B = copy(A); B[1, :] = view(B, i, :); B)
+    return alone
+end
+
 # A tuple predicate that may not return a `Bool` is refused, naming it.
 js_not_bool(x) = all(v -> v > 0 ? true : nothing, (x, x))
 @kernel js_tuple_not_bool(x) = begin
@@ -461,6 +474,12 @@ const CASES = [
       ([1.0 2.0; 3.0 4.0], 3, 1, [1.0]),        # view(A, 3, :): a BoundsError
       ([1.0 2.0; 3.0 4.0], 1, 1, Float64[]),     # extrema(Float64[]): an error
       (zeros(0, 2), 1, 1, [1.0])]),              # extrema of an empty column
+    (:js_slices_under_dots, js_slices_under_dots, (:A, :i, :j, :x), (:alone, :beside, :stored, :spread, :folded, :moved, :rows),
+     (; A = M, i = Int, j = Int, x = V),
+     [([1.0 -2.0 0.5; 3.0 NaN -1.0], 2, 3, [2.0, -1.0]), ([4.0 5.0], 1, 2, [-0.5]),
+      ([1.0 2.0; 3.0 4.0], 1, 2, [3.0]),         # x is repeated, but the store does not fit
+      ([1.0 2.0; 3.0 4.0], 1, 3, [1.0, 2.0]),    # view(A, :, 3): a BoundsError
+      (zeros(0, 2), 1, 1, Float64[])]),          # view(A, 1, :): a BoundsError
     (:js_cell_destructuring, js_cell_destructuring, (:xs, :ys, :w),
      (:products, :spans, :named, :firsts, :dropped, :shared), (; xs = V, ys = V, w = V),
      [([0.5, 1.0, -2.0], [1.0, 0.0, 3.0], [1.0, -2.0]), (Float64[], Float64[], Float64[]),
