@@ -110,8 +110,19 @@ foreach(on_the_host, (by_column, by_renamed_column, by_two_helpers, by_flip, by_
 end
 @traceable row_alone(x) = begin r = copy(x); rows = [r, 2 .* x]; write_first!(rows); rows[1][1] + rows[2][1] end
 @traceable rows_apart(x) = begin rows = [copy(x), 2 .* x]; t = rows[2]; rows[1][1] = 50.0; t[1] + 10rows[1][1] end
+# A Python list holds the array that is put there, or that a loop makes for it.
+@traceable put_in_a_list(x) = begin rows = [zeros(4) for k in 1:2]; r = copy(x); rows[1] = r; rows[1][1] = 50.0; r[1] + 10rows[2][1] end
+@traceable written_by_name(x) = begin rows = [zeros(4) for k in 1:2]; r = copy(x); rows[1] = r; r[1] = 50.0; r[2] + 10rows[1][1] end
+@traceable pushed(x) = begin rows = [zeros(4) for k in 1:2]; r = copy(x); push!(rows, r); r[1] = 50.0; r[2] + 10rows[3][1] end
+@traceable grown(x) = begin
+    rows = Vector{Float64}[]; s = 0.0
+    for k in 1:3; r = zeros(k + 1); push!(rows, r); rows[k][1] = x[1] + k; s += r[1]; end
+    s + 10rows[1][1]
+end
+@traceable list_of_the_same(x) = begin rows = [zeros(4) for k in 1:2]; other = copy(rows); rows[1][1] = x[1]; other[1][1] + rows[2][1] end
 foreach(on_the_host, (of_a_record, of_a_record_by_helper, of_a_helpers_record, of_a_tuple, of_a_list, of_a_loop,
-                      row_alone, rows_apart))
+                      row_alone, rows_apart, put_in_a_list, written_by_name, pushed, grown,
+                      list_of_the_same))
 
 # Integers, and what the type does not hold.
 @traceable whole_numbers(x) = begin n = zeros(Int, 4); n .= 2 .* round.(x); n[1] = 2x[1]; n[2] += 3; sum(n) / 4 end
@@ -138,11 +149,14 @@ end
 end
 
 # A helper's slice is a copy in the JAX functions too, and its view is none.
-@testset "$f without data" for f in (by_column, by_tuple, of_a_record_by_helper, of_a_helpers_record)
+# `prepare_data` cannot run this one, where NumPy would put a copy of `r` into `rows`.
+@traceable row_written_by_name(x) = begin rows = [copy(x), 2 .* x]; r = copy(x); rows[2] = r; r[1] = 50.0; rows[2][1] end
+@testset "$f in the JAX functions" for (f, data) in ((by_column, ()), (by_tuple, ()), (of_a_record_by_helper, ()),
+        (of_a_helpers_record, ()), (row_written_by_name, ()), (row_written_by_name, (:x,)))
     k = @eval @kernel $(Symbol(:device_, f))(s::Float64, x::V) = begin
         total = s * $f(x)
     end
-    rk_jax_test_cases([(; name = string(f), kernel = k, args = (2.0, X), have = (:s, :x), data = (), want = :total, grad = true)])
+    rk_jax_test_cases([(; name = string(f), kernel = k, args = (2.0, X), have = (:s, :x), data, want = :total, grad = true)])
 end
 @traceable first_view(B) = view(B, :, 1)
 @traceable first_of_slice(rows) = rows[1:2][1]
@@ -154,8 +168,20 @@ end
 @traceable row_read_after_helper(x) = begin r = copy(x); rows = [r, 2 .* x]; write_first!(rows); r[1] end
 @traceable row_read_after_loop(x) = begin r = copy(x); rows = [r, 2 .* x]; for k in 1:2; rows[k][1] = 50.0; end; r[1] end
 @traceable row_held_twice(x) = begin r = copy(x); rows = [r, r]; rows[1][1] = 50.0; rows[2][1] end
+# `[r, s]` is one NumPy array, which takes a copy of what is put there later too.
+@traceable row_put_later(x) = begin rows = [copy(x), 2 .* x]; rows[1][1] = 1.0; r = copy(x); rows[2] = r; rows[2][1] = 50.0; r[1] end
+@traceable row_put_in_a_loop(x) = begin
+    rows = [copy(x), 2 .* x]; r = copy(x); s = 0.0
+    for k in 1:2; rows[1][1] = 50.0 + k; s += r[1]; rows[1] = r; end
+    s
+end
+@traceable row_put_in_an_arm(x) = begin rows = [copy(x), 2 .* x]; r = copy(x); if x[1] > 0; rows[1] = r; end; r[1] = 50.0; rows[1][1] end
+@traceable row_put_twice(x) = begin rows = [copy(x), 2 .* x]; rows[1][1] = 1.0; rows[2] = rows[1]; rows[1][1] = 50.0; rows[2][1] end
+@traceable row_pushed(x) = begin rows = [zeros(4) for k in 1:2]; r = copy(x); push!(rows, r); rows[3][1] = 50.0; r[1] end
+@traceable rows_in_two_lists(x) = begin rows = [zeros(4) for k in 1:2]; other = [rows[1], rows[2]]; rows[1][1] = x[1]; other[1][1] end
 @traceable row_of_a_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; t = first_of_slice(rows); rows[1][1] = 50.0; t[1] end
-@testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice)
+@testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
+        row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists)
     k = @eval @kernel $(Symbol(:refused_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

@@ -46,9 +46,13 @@ are recorded in the git history only.
   `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B`
   was reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
   `collect(B)` in a helper. `t` then changed with a later store into `B`. It is a copy
-  now, as in Julia. A store through `rows[1][1] = v` after `rows = [r, s]` did not reach
-  `r`. Where `r` is read afterwards, `jax_source` now refuses it with a
-  `JAXEmissionError`.
+  now, as in Julia.
+- **Fixed, wrong results** of `jax_source` with vectors of arrays in `prepare_data`. After
+  `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did
+  not always reach `r`, nor one into `r` reach `rows`. Where the other name is read
+  afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
+  instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
+  This also refuses a few such programs with `push!` that came out right.
 - **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
   it refused as if that were a view. A store into an array that a list holds, or that
   `eachcol` runs over, no longer ends in a `MethodError`.

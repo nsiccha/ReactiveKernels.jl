@@ -43,13 +43,17 @@ mutable struct _HostState
     views::Bool          # inside `@view` or `@views`: a slice shares its array
     view::String         # the last view made of an array this frame allocated:
                          # a store through its name reaches that array
+    apart::Set{Tuple{String,String}} # a vector of arrays and the name of one that
+                         # Julia keeps in it, and of which NumPy put a copy there;
+                         # `(name, "")`: a vector that may be one NumPy array
     missed::Vector{_JaxAddedStore} # the names of an array that the source
                          # reads after it stored through another one
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
-               Set{Tuple{String,String}}(), Set{String}(), false, "", _JaxAddedStore[])
+               Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
+               _JaxAddedStore[])
 # Whether the Python expression `code` reads an array that this frame, one around
 # it or its caller writes in place.
 _host_reads_written(h::_HostState, code::AbstractString) =
@@ -63,13 +67,37 @@ function _host_note_holder!(h::_HostState, name::AbstractString, v::_PyVal)
     (outer !== nothing && outer[1] in h.enclosing ||
         !_jax_is_scalar(v.T) && !_host_is_numeric_array(v.T) && _host_reads_written(h, v.code)) &&
         push!(h.enclosing, name)
+    _host_note_rows!(h, name, v)
     nothing
 end
+_py_names(code::AbstractString) = (m.match for m in eachmatch(r"[A-Za-z_][A-Za-z_0-9]*", code))
+# `name` was bound to `v`. `np.stack([r, s])` copies the rows of a Julia vector that
+# holds `r` and `s` themselves, and so does the copy of such an array. A Python list
+# holds them.
+function _host_note_rows!(h::_HostState, name::AbstractString, v::_PyVal)
+    (isempty(h.missed) || name == v.code) && return
+    # Another name of an array is apart from what that one is.
+    apart = Tuple{String,String}[(name, p[1] == v.code ? p[2] : p[1]) for p in h.apart if v.code in p]
+    if _host_rows(v.T) && !startswith(v.code, "[")
+        copy = endswith(v.code, ".copy()") ? chopsuffix(v.code, ".copy()") : nothing
+        array = copy === nothing ? !_host_row_list(h, v.code) : !_host_row_list(h, copy)
+        array && push!(apart, (name, ""))
+        (occursin(r"^j?np\.stack\(", v.code) || copy !== nothing && array) &&
+            append!(apart, ((name, String(m)) for m in _py_names(v.code)))
+    end
+    filter!(p -> !(name in p), h.apart)
+    union!(h.apart, apart)
+    nothing
+end
+# Whether the name `code` of a vector of arrays is known to be a Python list.
+_host_row_list(h::_HostState, code::AbstractString) =
+    code in h.lists || code in h.frame && !((code, "") in h.apart)
+_host_rows(@nospecialize(T)) = T isa Type && T <: AbstractArray && !_jax_is_scalar(_jax_eltype(T))
 # A frame inside the one of `h` (`nothing`: no host frame) knows the arrays that one
 # writes, so that what it slices from them is a copy (`_host_detached`).
 _host_inside!(host::_HostState, ::Nothing) = host
 _host_inside!(host::_HostState, h::_HostState) =
-    (union!(host.enclosing, h.safe, h.deep, h.enclosing); host)
+    (union!(host.enclosing, h.safe, h.deep, h.enclosing); union!(host.apart, h.apart); host)
 # Which of the values `passed` to a function the caller writes in place. A function
 # called both ways is emitted once for each.
 _host_written_arguments(ctx, passed) =
@@ -103,13 +131,14 @@ _host_listed(ctx::_JaxContext, code::AbstractString) =
 # after each, and may be one if it may be after either. With `owned`, it is
 # also its frame's allocation after both only if it is after each.
 _host_facts(h::_HostState) =
-    (copy(h.lists), copy(h.maybe), copy(h.safe), copy(h.deep), copy(h.shares))
+    (copy(h.lists), copy(h.maybe), copy(h.safe), copy(h.deep), copy(h.shares), copy(h.apart))
 function _host_join_facts!(h::_HostState, a, b; owned::Bool = false)
     lists = intersect(a[1], b[1])
     maybe = setdiff(union(a[1], b[1], a[2], b[2]), lists)
     empty!(h.lists); union!(h.lists, lists)
     empty!(h.maybe); union!(h.maybe, maybe)
     empty!(h.shares); union!(h.shares, a[5], b[5])
+    empty!(h.apart); union!(h.apart, a[6], b[6])
     owned || return
     empty!(h.safe); union!(h.safe, intersect(a[3], b[3]))
     empty!(h.deep); union!(h.deep, intersect(a[4], b[4]))
@@ -330,6 +359,10 @@ function _host_note_names!(ctx::_JaxContext, source, names; live = ())
         memo = _jax_written_arguments(ctx),
         followed = get!(() -> IdDict{Any,Set{Symbol}}(), ctx.mod.helper_names, :followed_stores))
     _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
+    # What a vector of arrays is that comes from outside, is not known here.
+    isempty(ctx.host.missed) || _each(values(ctx.locals)) do v
+        _host_rows(v.T) && !(v.code in ctx.host.lists) && push!(ctx.host.apart, (v.code, ""))
+    end
 end
 # `lhs = a` or `lhs = view(a, ...)`, one of whose names is read after a store
 # through the other: the frame owns `a` first, so that the store reaches both.
@@ -355,7 +388,7 @@ function _host_check_names!(ctx::_JaxContext, s::Symbol, owned::Bool)
         reader = ctx.locals[Symbol(name)]
         any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
         if name == String(a.name)
-            owned && reader.code in h.safe && continue
+            owned && reader.code in h.safe && !_host_apart(ctx, a) && continue
             if reader.code in h.params && !(reader.code in h.safe)
                 _host_copying!(h, reader.code, :own)
                 continue
@@ -428,6 +461,7 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     name = _host_name!(ctx, s)
     _jax_emit!(ctx, name * " = " * v.code * ".copy()")
     _host_share!(ctx.host, name, nothing)
+    _host_note_rows!(ctx.host, name, v)
     v.code in ctx.host.lists && push!(ctx.host.lists, name)
     v.code in ctx.host.maybe && push!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
@@ -458,6 +492,9 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     startswith(indexed.code, target.code * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
     _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, target, v).code)
+    # An array of rows takes a copy of the row, a list the row itself.
+    isempty(ctx.host.missed) || !_host_rows(target.T) || _host_row_list(ctx.host, target.code) ||
+        _each(m -> push!(ctx.host.apart, (target.code, String(m))), _py_names(v.code))
     nothing
 end
 
@@ -513,29 +550,55 @@ def _rk_deepcopy(x):
 # it and its elements, unless it allocated them (a list of allocations).
 function _host_own_deep!(ctx::_JaxContext, s::Symbol)
     v = ctx.locals[s]
-    v.code in ctx.host.deep && return v
-    v.code in ctx.host.params || _host_check_rows!(ctx, s)
+    owned = v.code in ctx.host.deep
+    owned || !(v.code in ctx.host.params) || return _host_deep_copy!(ctx, s, v)
+    _host_check_rows!(ctx, s; owned)
+    owned ? v : _host_deep_copy!(ctx, s, v)
+end
+function _host_deep_copy!(ctx::_JaxContext, s::Symbol, v::_PyVal)
     _host_copying!(ctx.host, v.code, :deep)
     name = _host_name!(ctx, s)
     _jax_emit!(ctx, name * " = " * _jax_helper!(ctx, "_rk_deepcopy", _HOST_DEEPCOPY) *
                     "(" * v.code * ")")
+    _host_note_rows!(ctx.host, name, v)
     v.code in ctx.host.lists && push!(ctx.host.lists, name)
     v.code in ctx.host.maybe && push!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
     push!(ctx.host.deep, name)
+    # The copy is apart from every name that shared an array with `s`.
+    for a in ctx.host.missed, (x, y) in _host_joined_names(ctx, a)
+        (x === s) == (y === s) || push!(ctx.host.apart, (name, ctx.locals[x === s ? y : x].code))
+    end
     ctx.locals[s] = _PyVal(name, v.T, true)
 end
+# The pairs of locals that lead from the array a store wrote to the name that misses it.
+function _host_joined_names(ctx::_JaxContext, a::_JaxAddedStore)
+    names = Symbol[a.missed.written]
+    for (l, up) in a.missed.steps
+        push!(names, up ? l.whole : l.part)
+    end
+    filter!(n -> haskey(ctx.locals, n), names)
+    _zip(names[1:end-1], names[2:end])
+end
+_host_apart(ctx::_JaxContext, a::_JaxAddedStore) =
+    any(_host_joined_names(ctx, a)) do (x, y)
+        p, q = ctx.locals[x].code, ctx.locals[y].code
+        (p, q) in ctx.host.apart || (q, p) in ctx.host.apart
+    end
 
 # A store is about to go into an array that the collection `s` holds, `rows[1][1] = v`
 # after `rows = [r, r]`. The copy of `s` is apart from `r`, and has two copies of it.
-function _host_check_rows!(ctx::_JaxContext, s::Symbol)
+# One that is `owned` already shares what was put there since, unless NumPy copied it.
+# `s = nothing`: the end of a loop's body, whose next pass may store.
+function _host_check_rows!(ctx::_JaxContext, s; owned::Bool)
     for a in ctx.host.missed
-        a.missed.written === s && a.missed.through || continue
+        s === nothing || a.missed.written === s && a.missed.through || continue
+        owned && !_host_apart(ctx, a) && continue
         name = Symbol(first(split(String(a.name), ' ')))
         haskey(ctx.locals, name) || continue
         any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
         _jax_error("`", a.missed.site, "` writes into an array that ",
-                   name === s ? string("`", s, "` holds twice") : string("`", name, "` names too"),
+                   name === a.missed.written ? string("`", name, "` holds twice") : string("`", name, "` names too"),
                    ", and `", name, "` is read afterwards. NumPy keeps the two apart here, so this has ",
                    "no host translation", _jax_where(ctx))
     end
@@ -632,6 +695,7 @@ function _host_listify!(ctx::_JaxContext, s::Symbol)
     name = _host_name!(ctx, s)
     _jax_emit!(ctx, name * " = list(" * v.code * ")")
     _host_share!(h, name, nothing)
+    _host_note_rows!(h, name, v)
     push!(ctx.host.lists, name)
     delete!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
@@ -705,6 +769,7 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
                 v.code in ctx.host.maybe && push!(ctx.host.maybe, name)
                 # The frame's name holds the value the outer one did.
                 _host_share!(ctx.host, name, v.code)
+                _host_note_rows!(ctx.host, name, v)
                 ctx.locals[s] = _PyVal(name, v.T, true)
             end
         elseif conditional && s in assigned
@@ -1034,6 +1099,7 @@ end
 function _host_loop_body!(ctx::_JaxContext, body)
     _jax_hide_body_locals!(ctx, body)
     _host_body!(ctx, body)
+    _host_check_rows!(ctx, nothing; owned = true)
 end
 
 function _host_for(ctx::_JaxContext, ex)

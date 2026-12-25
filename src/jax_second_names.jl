@@ -846,9 +846,21 @@ function _jax_names_call!(w, ex)
     end
     (f === nothing || any(a -> Meta.isexpr(a, :...), arguments)) && return
     positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), arguments)
+    grows = f === push! || f === append!
     for (k, a) in enumerate(positional)
+        grows && k == 1 && continue
         a isa Symbol && a in w.known && _jax_may_write(f, k, w.memo; perhaps = true) &&
             _jax_names_store!(w, a, nothing, true)
+    end
+    # `push!(rows, r)` leaves the entries of `rows` as they are, and it holds `r` now.
+    if grows && !isempty(positional) && positional[1] isa Symbol && positional[1] in w.known
+        rows = positional[1]
+        for (k, a) in enumerate(positional[2:end])
+            part = _jax_names_part!(w, a, (:grown, k))
+            part === nothing || part === rows || _jax_push_link!(w, f === push! ?
+                _JaxLink(part, rows, :entry, Any[_JAX_SOME_ENTRY], nothing, rows, false, true) :
+                _JaxLink(rows, part, :rows, Any[], nothing, part, false))
+        end
     end
     # A field that `f` writes through a view: its translation hands none back.
     _jax_returned_arguments!(w.returned, f, w.memo)
@@ -1211,7 +1223,7 @@ function _jax_names_links(w, name::Symbol, ex)
         f === view || f === Base.maybeview ? (return link(:view, a, rest)) :
             f === vec || f === reshape ? (return link(:shape, a, rest)) :
             f === transpose || f === adjoint ? (return link(:flip, a, Any[])) :
-            f === identity ? (return _jax_names_links(w, name, a)) :
+            f === identity || f === push! || f === append! ? (return _jax_names_links(w, name, a)) :
             f === float ? (return link(:same, a, Any[])) :
             (f === first || f === last) && !isempty(rest) ? (return _jax_vector_links(w, name, Any[a])) :
             f === first ? (return link(:entry, a, Any[1], Expr(:ref, a, 1))) :
