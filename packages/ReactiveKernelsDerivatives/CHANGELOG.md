@@ -92,10 +92,12 @@
   matrix, and slopes that square the data, as that of `atan.(q, v)` does.
 - `loggamma(a + m) - loggamma(a)`, as in the negative binomial, has the slope of the one
   function that ReactiveKernels computes for it. It was the difference of two slopes, which
-  was off by up to 0.2 percent at `a = 1e12` and 0 at `a = 1e16`. The gradient's value is
-  that of the one function too. The kernel's own value is the plain difference where the
-  cells of a plate share `a`, and for a fractional `m` above 32: for counts 3 and 40 at
-  `a = 1e16` it is 1536 in a plate, where the gradient gives the right 1584.
+  was off by up to 0.2 percent at `a = 1e12` and 0 at `a = 1e16`. Over arrays it takes about
+  half the time of Enzyme for counts up to 8. The value beside the gradient is that of the
+  one function too. The kernel's own value is the plain difference, which loses digits for
+  a large `a`, for a fractional `m` above 32, and where the sum or one of the calls has a
+  name of its own. Not so yet where many entries share one number `a`, as in a plate: there
+  the slope is still the difference of two.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.

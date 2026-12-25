@@ -4,10 +4,12 @@
 # `x = 34`, and beyond 800 it is not a number. So these steps follow the core. It is
 # asked how it computes a call that the gradient flows through, and that is taken apart.
 #
-# The value beside the gradient is then the core's, bit for bit, but for `log1pexp` of one
-# number, also written as `log1p(exp(x))` or `log(1 + exp(x))`. There the value shares the
+# The value beside the gradient is then the core's, bit for bit, with two exceptions.
+# `log1pexp` of one number, also written as `log1p(exp(x))` or `log(1 + exp(x))`, shares the
 # slope's exponential (`softplus_number!`) and is at most 2 units in the last place from
-# the exact one.
+# the exact one. And `loggamma(a + m) - loggamma(a)` is the core's one function also where
+# the core takes the plain difference: for a fractional `m` above 32, or where the sum or
+# one of the calls has a name of its own. The value here is then the more exact one.
 #
 # What the core computes this way does not depend on the kernel being prepared with
 # `simplify = false`: the density that comes with the gradient is this one then too.
@@ -99,7 +101,10 @@ function gamma_difference!(b::Builder, ref, args, dotted; base)
     made(a) = a isa Symbol ? get(b.definitions, a, nothing) : nothing
     calls = map(made, args)
     length(args) == 2 && all(s -> s isa Statement && s.ref isa GlobalRef && is_loggamma(s.f), calls) || return nothing
-    dotted || !any(a -> is_array(atom_type(b, a)), args) || return nothing
+    # Not where many entries share the number `a`. There `loggamma(a)` runs once, and the one
+    # function took four times as long for counts above 32. The core takes the plain
+    # difference in the cells of such a plate too.
+    is_array(atom_type(b, args[1])) == is_array(atom_type(b, args[2])) == dotted || return nothing
     # The core sees the two together where their calls stand in the difference, and the sum
     # in its call. The other operand keeps its name, also where it is a sum itself.
     names = Symbol[]

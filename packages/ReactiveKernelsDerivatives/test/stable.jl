@@ -8,6 +8,7 @@ module Stable
 using ReactiveKernels
 using LinearAlgebra: I
 using LogExpFunctions: logistic, logit, logsumexp
+import SpecialFunctions
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: bernoulli, loggamma
 @kernel seen_or_not(q::Vector{Float64}, far::Vector{Float64}, seen::Vector{Bool}) = begin
     cells = plate(seen, far, q) do yi, e, a
@@ -30,7 +31,7 @@ end
     lp::Float64 = sum(cells)
 end
 @kernel gamma_by_count(q::Vector{Float64}, a::Vector{Float64}) = begin lp::Float64 = sum(loggamma.(a .+ q) .- loggamma.(a)) end
-@kernel gamma_rise32(q::Vector{Float32}, m::Vector{Int}) = begin lp::Float32 = sum(loggamma.(q .+ m) .- loggamma.(q)) end
+@kernel gamma_rise32(q::Vector{Float32}, m::Vector{Int}) = begin lp::Float32 = sum(SpecialFunctions.loggamma.(q .+ m) .- SpecialFunctions.loggamma.(q)) end
 @kernel gamma_apart(q::Vector{Float64}, m::Vector{Int}) = begin lp::Float64 = sum(loggamma.(q .+ m) .- loggamma.(2 .* q)) end
 const FORMS = [
     # Its name, the call of one number, the value, the slope, and where they are looked at.
@@ -440,39 +441,50 @@ end
 end
 
 # At `a = 1e16` the slopes of the two terms are the same number.
-@testset "loggamma(a + m) - loggamma(a), $name" for name in (:gamma_rise, :gamma_fall, :gamma_number, :gamma_in_cells, :gamma_of_shared)
+rises(a, m) = sum((log(big(a) + j) for j in 0:m-1); init = big(0.0))
+its_slope(a, m) = sum((1 / (big(a) + j) for j in 0:m-1); init = big(0.0))
+@testset "loggamma(a + m) - loggamma(a), $name" for name in (:gamma_rise, :gamma_fall, :gamma_number)
     kernel, sign = of(name, Float64), name === :gamma_fall ? -1 : 1
     g = gradient_kernel(kernel; active = :q)
     for a in (0.5, 3.0, 300.0, 1e8, 1e12, 1e16), m in (0, 1, 3, 32, 40)
-        name === :gamma_of_shared && (a /= 2)       # it takes `2q`
-        shape, times = name === :gamma_of_shared ? (2a, 2) : (a, 1)
-        rises(x) = sum((log(big(x) + j) for j in 0:m-1); init = big(0.0))
-        slope = times * sum((1 / (big(shape) + j) for j in 0:m-1); init = big(0.0))
         for simplify in (true, false)
             value, slopes = prepare(g; simplify)([a], [m])
-            @test isapprox(value, sign * rises(shape); rtol = 1e-13, atol = 1e-13) && isapprox(only(slopes), sign * slope; rtol = 1e-12)
+            @test isapprox(value, sign * rises(a, m); rtol = 1e-13, atol = 1e-13) && isapprox(only(slopes), sign * its_slope(a, m); rtol = 1e-12)
         end
-        # The core computes `loggamma(a)` once for the cells of a plate, and then the plain
-        # difference: at `a = 1e16` it is 1536 where the gradient has the right 1584.
-        name === :gamma_in_cells && shape > 300 && continue
-        @test first(prepare(g)([a], [m])) ≈ only(prepare(kernel)([a], [m])) rtol = 1e-13
+        @test first(prepare(g)([a], [m])) ≈ only(prepare(kernel)([a], [m])) rtol = 1e-14
     end
     fixed = prepare_nonallocating(g, [1e12], [3])
-    @test bytes(fixed, [1e12], [3]) == 0 && last(fixed([1e12], [3])) ≈ [sign * 3e-12] rtol = 1e-11
+    @test bytes(fixed, [1e12], [3]) == 0
+    @test last(fixed([1e12], [3])) ≈ [sign * 3e-12] rtol = 1e-11
+end
+@testset "loggamma(a + m) - loggamma(a), where the cells of a plate share a" begin
+    # `loggamma(a)` runs once, and the slope is the difference of two. The second takes `2q`.
+    counts = [3, 40, 0]
+    for (kernel, k) in ((Stable.gamma_in_cells, 1), (Stable.gamma_of_shared, 2))
+        g = prepare(gradient_kernel(kernel; active = :q))
+        for a in (0.5, 3.0, 200.0)
+            value, slopes = g([a / k], counts)
+            @test value ≈ sum(m -> rises(a, m), counts) rtol = 1e-13
+            @test only(slopes) ≈ k * sum(m -> its_slope(a, m), counts) rtol = 1e-12
+        end
+        @test_broken only(last(g([1e12 / k], counts))) ≈ k * sum(m -> its_slope(1e12, m), counts) rtol = 1e-6
+        @test g([0.5], Int[]) == (0.0, [0.0])
+    end
 end
 @testset "loggamma(a + m) - loggamma(a), in the count, in 32 bits, and of two arguments" begin
     difference(f, x, h = big"1e-25") = (f(x + h) - f(x - h)) / 2h
+    exactly = Stable.SpecialFunctions.loggamma       # also takes a `BigFloat`
     for a in (0.5, 3.0, 300.0, 1e8, 1e12), m in (0.25, 3.0, 31.5, 40.5)
         _, slopes = prepare(gradient_kernel(Stable.gamma_by_count; active = :q))([m], [a])
-        @test only(slopes) ≈ difference(x -> Stable.loggamma(a + x), big(m)) rtol = 1e-13
+        @test only(slopes) ≈ difference(x -> exactly(a + x), big(m)) rtol = 1e-13
         _, slopes = prepare(gradient_kernel(Stable.gamma_by_count; active = :a))([m], [a])
-        @test only(slopes) ≈ difference(x -> Stable.loggamma(x + m) - Stable.loggamma(x), big(a)) rtol = 1e-9
+        @test only(slopes) ≈ difference(x -> exactly(x + m) - exactly(x), big(a)) rtol = 1e-9
     end
     value, slopes = prepare(gradient_kernel(Stable.gamma_rise32; active = :q))(Float32[0.5, 7], [3, 2])
     @test value isa Float32 && slopes isa Vector{Float32} && slopes ≈ Float32[1 / 0.5 + 1 / 1.5 + 1 / 2.5, 1 / 7 + 1 / 8]
     # `loggamma(2a)` is another function: the two stay apart.
     _, slopes = prepare(gradient_kernel(Stable.gamma_apart; active = :q))([3.0], [2])
-    @test only(slopes) ≈ difference(x -> Stable.loggamma(x + 2) - Stable.loggamma(2x), big(3.0)) rtol = 1e-13
+    @test only(slopes) ≈ difference(x -> exactly(x + 2) - exactly(2x), big(3.0)) rtol = 1e-13
     @test last(prepare(gradient_kernel(Stable.gamma_rise; active = :q))(Float64[], Int[])) == Float64[]
 end
 

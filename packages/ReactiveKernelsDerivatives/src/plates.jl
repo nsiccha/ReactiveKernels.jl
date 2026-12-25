@@ -204,15 +204,6 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
             Each(shaped_like!(b, through(a.name), like))
         end)
     end
-    # The core computes `loggamma(a + m) - loggamma(a)` together. Only calls over the cells
-    # read these names, so that what holds where there is a cell is enough.
-    for (a, name) in zip(given, names)
-        s = a isa Symbol ? get(b.definitions, a, nothing) : nothing
-        s isa Statement && !s.dotted && is_loggamma(s.f) || continue
-        x = only(s.args)
-        is_made(x) && !any(y -> y === x, given) && continue
-        b.definitions[name] = Statement(name, s.f, s.ref, Any[is_made(x) ? through(x) : x], false)
-    end
     if !isempty(names)
         results = Any[is_active(b, a) ? sized!(some, a, some.sizes) : a for a in given]
         condition = write!(b, isempty, like)
