@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.344
+## 0.2.345
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled
@@ -93,6 +93,21 @@ are recorded in the git history only.
   accepted. A draw in a function that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.344
+
+- **Fixed, wrong results:** in `jax_source`, a vector that an `if` or a loop gives another
+  length has that length afterwards, `if c; v = v[v .> 1]; end` or
+  `for k in 1:2; v = v[v .> k]; end`. The module kept the length from before beside the new
+  entries, so `sum(v)`, `length(v)` and all that reads `v` gave other values, without an
+  error. This also holds for a vector in a tuple or named tuple, for the rows of a matrix and
+  for a list of vectors, and in a `while`, which kept no length at all. A vector of tuples
+  is refused with a message.
+- **Fixed, wrong results:** in `jax_source`, what is allocated with a count that an `if`
+  changes, `if c; n = 9; end; ones(n)`, has the new length. It was cut to what the old count
+  allowed. `if c; n = 7; else; n = 3; end; ones(n)` raised a Python error.
+- **Added:** in `jax_source`, both arms of an `if` can assign a vector of another length to a
+  local for the first time, and the arms can differ in how many entries they store.
 
 ## 0.2.343
 
