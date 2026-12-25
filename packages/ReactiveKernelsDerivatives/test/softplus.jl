@@ -110,7 +110,8 @@ end
         @test value isa T && slopes isa Vector{T}
         @test slopes ≈ expected && isfinite(value)
         theirs, their_slopes = enzyme(q, y)
-        @test value ≈ first(density(q, y)) && value ≈ theirs
+        @test value ≈ first(density(q, y))
+        @test value ≈ theirs
         like_enzyme((slopes,), (their_slopes,), (expected,); tolerance = sqrt(eps(T)))
     end
     whole && @test g(T[], T[]) == (0, T[])

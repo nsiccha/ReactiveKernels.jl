@@ -1859,9 +1859,12 @@ const NOT_REUSED = (LK.checks_in_loop, LK.beside_a_ref)
         args = inputs(n)
         value, slope = ours(args...)
         reference, slopes = enzyme(args...)
-        @test near(value, density(args...), 1e-13) && near(value, reference, 1e-13)
+        @test near(value, density(args...), 1e-13)
+        @test near(value, reference, 1e-13)
+        true_ones = central(density, args, at)
+        @test near(slope, true_ones, 1e-6)
         # `[x;]` is an array for a number too.
-        like_enzyme(([slope;],), ([slopes;],), ([central(density, args, at);],); known = 1e-6)
+        like_enzyme(([slope;],), ([slopes;],), ([true_ones;],); known = 1e-6)
         @test typeof(slope) == typeof(args[at])
         reused = prepare_nonallocating(gradient_kernel(kernel; active, want = :lp), args...)
         # The core takes `log(exp(x))` as `x` in one of the two programs only.
@@ -1917,8 +1920,11 @@ end
     reference, slopes = ad_value_and_gradient_kernel(LK.single, AutoEnzyme(); active = :q, want = :lp)(q, y)
     @test (value, slope) isa Tuple{Float32,Vector{Float32}}
     in_64(q) = (x = s = 0.0; for yt in y; x = tanh(q[1]) * x + q[2] * yt; s -= (yt - x)^2 / 2; end; s)
-    @test near(value, in_64(Float64.(q)), 1.0f-5) && near(value, reference, 1.0f-5)
-    like_enzyme((slope,), (slopes,), (central(in_64, (Float64.(q),), 1),); tolerance = 1.0f-5)
+    @test near(value, in_64(Float64.(q)), 1.0f-5)
+    @test near(value, reference, 1.0f-5)
+    true_ones = central(in_64, (Float64.(q),), 1)
+    @test near(slope, true_ones, 1.0f-5)
+    like_enzyme((slope,), (slopes,), (true_ones,); tolerance = 1.0f-5)
 end
 
 # Slopes as shares of the true ones: `like_enzyme` has an absolute tolerance below 1, and

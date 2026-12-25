@@ -787,8 +787,11 @@ vectors_shut(kernel, (q, y, moves), which) = (q, y, [vectors_leads(which, (kerne
         args = which === :all ? inputs(n, m) : vectors_shut(kernel, inputs(n, m), which)
         value, slope = ours(args...)
         reference, slopes = enzyme(args...)
-        @test vectors_near(value, density(args...), 1e-13) && vectors_near(value, reference, 1e-13)
-        like_enzyme((slope,), (slopes,), (vectors_central(density, args, at),); known = 1e-6)
+        @test vectors_near(value, density(args...), 1e-13)
+        @test vectors_near(value, reference, 1e-13)
+        true_ones = vectors_central(density, args, at)
+        @test vectors_near(slope, true_ones, 1e-6)
+        like_enzyme((slope,), (slopes,), (true_ones,); known = 1e-6)
         reused = prepare_nonallocating(gradient_kernel(kernel; active, want = :lp), args...)
         again, slopes = reused(args...)
         @test vectors_near(again, value, 1e-13) && vectors_near(slopes, slope, 1e-12)
@@ -833,7 +836,9 @@ end
     by_hand = [q[:, 2] (q[:, 1] .+ share) zeros(2)]
     by_hand[1, :] .+= 2 .* y[1] .* q[1, :]
     at_hand = sum(q[:, 2] .* q[:, 1]) + log(sum(exp, q[:, 2])) + sum(abs2, q[1, :]) * y[1]
-    @test vectors_near(value, at_hand, 1e-14) && vectors_near(value, reference, 1e-14)
+    @test vectors_near(value, at_hand, 1e-14)
+    @test vectors_near(value, reference, 1e-14)
+    @test vectors_near(slope, by_hand, 1e-14)
     like_enzyme((slope,), (slopes,), (by_hand,); tolerance = 1e-14)
     reused = prepare_nonallocating(gradient_kernel(VK.columns_and_rows; active = :q, want = :lp), q, y)
     @test vectors_bytes(reused, (q, y)) == 0
