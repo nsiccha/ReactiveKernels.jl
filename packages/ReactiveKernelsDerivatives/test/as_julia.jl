@@ -45,6 +45,8 @@ const TOGETHER, ARRAYS = [TUPLES; NAMED; PAIRS], [VECTORS; MATRICES]
 const FACTORS = Dict('n' => (:(q[1]), :(i[1]), :(v[1])), 'v' => (:q, :i, :v), 'r' => (:(q'), :(i'), :(v')), 'm' => (:(A .* q[1]), :H, :A), 't' => (:((A .* q[1])'), :(H'), :(A')))
 product(kinds::String, at, whole) = Expr(:call, :*, (FACTORS[k][j == at ? 1 : whole ? 2 : 3] for (j, k) in enumerate(kinds))...)
 product(::Symbol, at, whole) = "a product, the gradient through factor $at, $(whole ? "whole" : "Float64") data"
+# The two factors of an operand such as `(C, u)`, and two names for the line that prints the row.
+both(p) = Meta.isexpr(p, :tuple) ? p.args : (p, :c)
 const TWO = vec([join(kinds) for kinds in Iterators.product("nvrmt", "nvrmt")])
 const THREE = vec([join(kinds) for kinds in Iterators.product("nvrmt", "nvrmt", "nvrmt")])
 # `M` is a matrix or a transposed one.
@@ -77,8 +79,8 @@ const FORMS = [
     "dot of three" => (DOTS, [identity]),
     # Whole numbers that never meet, so no order can wrap around.
     "a factor between whole ones" => ([:H, :B, :i], [p -> :($p' * (A .* q[1]) * $p), p -> :($p' * Diagonal(q) * $p), p -> :(dot($p, Diagonal(q), $p)), p -> :(dot($p, A .* q[1], $p))]),
-    "products of a type" => ([:(C, u), :(H, i), :(hcat(j, j), j)], [p -> :(dot(q, $(p.args...))), p -> :(q' * $(p.args[1]) * $(p.args[2])), p -> :(q[1] * $(p.args[1]) * $(p.args[2])), p -> :($(p.args[1]) * $(p.args[2]) * q[1]),
-        p -> :(sum(q[1] * $(p.args[1]) * $(p.args[2]))), p -> :($(p.args[2]) * $(p.args[2])' * (A .* q[1])), p -> :($(p.args[2])' * $(p.args[1]) * q)]),
+    "products of a type" => ([:(C, u), :(H, i), :(hcat(j, j), j)], [p -> :(dot(q, $(both(p)...))), p -> :(q' * $(both(p)[1]) * $(both(p)[2])), p -> :(q[1] * $(both(p)[1]) * $(both(p)[2])), p -> :($(both(p)[1]) * $(both(p)[2]) * q[1]),
+        p -> :(sum(q[1] * $(both(p)[1]) * $(both(p)[2]))), p -> :($(both(p)[2]) * $(both(p)[2])' * (A .* q[1])), p -> :($(both(p)[2])' * $(both(p)[1]) * q)]),
     # `let`, as the names of several cells would be the same ones.
     "a declared type" => (NUMBERS, [p -> :(let; n::Float64 = 0; n = $p; n * n; end), p -> :(let; (n::Float64, m) = (0, 1); n = $p; n * n + m; end), p -> :(let; n = $p; m = n; n::Float64 = 1; m * m; end),
         p -> :(let; if b[1]; n = $p; else; n::Float64 = 1; end; n * n; end), p -> :(let; if q[1] > 1; n::Float64 = 1; else; n = $p; end; n * n; end), p -> :(let; local n::Float64 = 1; let n = $p; n * n; end; end)]),
