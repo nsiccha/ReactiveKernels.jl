@@ -316,7 +316,8 @@ end
     @test slope(tuple_as_data, [0.3], [0.5]) == [3.0]
     @test prepare(gradient_kernel(set_in_a_let; active = :q))([0.3]) == (0.6, [2.0])
     @test slope(local_to_a_let, [-0.4, 0.3]) ≈ [0.3, -0.4]
-    @test_throws "`scale` is assigned inside a branch" gradient_kernel(set_in_a_branch; active = :q)
+    @test prepare(gradient_kernel(set_in_a_branch; active = :q))([0.5, 3.0], true) == (1.5, [3.0, 0.5])
+    @test prepare(gradient_kernel(set_in_a_branch; active = :q))([0.5, 3.0], false) == (3.0, [6.0, 1.0])
     _, x_bar, y_bar = prepare(gradient_kernel(two_inputs; active = (:x, :y)))([1.0, 2.0], [3.0, 4.0])
     @test x_bar == y_bar == [8.0, 12.0] && x_bar !== y_bar
     rec = (; y = [1.0, 2.0])
