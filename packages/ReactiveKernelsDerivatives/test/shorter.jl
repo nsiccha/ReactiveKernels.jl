@@ -170,6 +170,15 @@ end
     end
     lp::Float64 = sum(cells .* cells .+ y .* cells)
 end
+# The arrays made in an arm are read once each.
+@kernel scaled_in_arm(q::V, y::V, flag::Bool) = begin
+    s = flag ? sum(((y .- q[1]) ./ exp(q[2])) .^ 2) : q[1]
+    lp = -s / 2 - q[2]
+end
+@kernel rates_in_arm(q::V, y::V, x::V, flag::Bool) = begin
+    s = flag ? sum(exp.(q[1] .+ q[2] .* x) .* y) : sum(y .* q[1])
+    lp = -2.5 * s
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -441,4 +450,18 @@ end
     @test last(prepare(gradient(Shorter.weighted_cells))([0.3, 1.0], [1.0], Inf)) == [Inf, 0.0]
     # What is the same in every cell needs no array of its own.
     @test agrees(Shorter.same_cells, q, y) && !occursin(r"= \S*in_each\.\(\w+, \w+\)$"m, source_of(gradient(Shorter.same_cells)))
+end
+
+@testset "an arm keeps no array for its length alone" begin
+    q, y, x = [0.3, -0.7], [1.0, 0.5, -2.0], [0.1, 0.2, 0.3]
+    for (kernel, args) in ((Shorter.scaled_in_arm, (y,)), (Shorter.rates_in_arm, (y, x)))
+        g = gradient_kernel(kernel; active = :q)
+        @test !occursin("length(v", source_of(g))
+        for flag in (true, false)
+            @test agrees(kernel, q, args..., flag)
+            none = map(_ -> Float64[], args)
+            @test last(prepare(g)(q, none..., flag)) == last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, none..., flag))
+        end
+    end
+    @test_throws DimensionMismatch prepare(gradient_kernel(Shorter.rates_in_arm; active = :q))(q, y, x[1:2], true)
 end

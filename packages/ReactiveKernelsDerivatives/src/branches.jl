@@ -181,10 +181,10 @@ function hand_back!(w::Sweep, s::Choice)
     once = !later || length(given) == 1 && is_number(b.types[s.names[only(given)]])
     factor = once && later ? cotangents[only(given)] : nothing
     factor === nothing || (cotangents[only(given)] = 1)
+    parent = once ? sizes_known_before(b, s) : b.parent
     s = once ? s : Choice(Symbol[], s.condition, again(s.yes), again(s.no))
     arms = map((s.yes, s.no)) do block
-        # What is known about sizes further on can be the size of a later array.
-        arm = Sweep(nested(b, block.steps, once ? Dict{Symbol,Symbol}() : copy(b.parent)))
+        arm = Sweep(nested(b, block.steps, copy(parent)))
         made = Set{Symbol}(n for step in block.steps for n in results_of(step))
         # An arm that throws has no way back, and its error stands for every result.
         k = findfirst(a -> never(b, a), block.results)
@@ -221,6 +221,22 @@ function scaled_slope!(b::Builder, T::Type, c, slope)
     minus, c = unsigned(b, c)
     part = over_entries!(b, scaled_slope, c, slope)
     minus ? negative!(b, T, part) : part
+end
+
+# What is known about sizes, without the arrays that are made behind the branch `s`:
+# there one of these can stand for the size of an array before it.
+function sizes_known_before(b::Builder, s::Choice)
+    k = findlast(step -> step === s, b.steps)
+    later = Set{Symbol}(n for step in @view b.steps[k:end] for n in results_of(step))
+    parent = Dict{Symbol,Symbol}()
+    for x in keys(b.parent)
+        y = x
+        while haskey(b.parent, y) && !(b.parent[y] in later)
+            y = b.parent[y]
+        end
+        y === x || (parent[x] = y)
+    end
+    parent
 end
 
 # A block of its own with the same steps, to write more behind them.
