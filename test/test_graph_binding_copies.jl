@@ -21,6 +21,10 @@ end
 const OPAQUE = Union{Symbol,String,Module,Method,Core.MethodInstance,DataType,Union,
                      UnionAll,Task,GlobalRef}
 
+# Since Julia 1.11 a dictionary keeps its entries in a `Memory`, whose fields do
+# not name them.
+const Entries = isdefined(Core, :GenericMemory) ? Union{Array,Core.GenericMemory} : Array
+
 # Visits every object reachable from `root` until `visit` returns true. A
 # `WeakRef`'s value is not read: in a defective copy that read is a use of
 # freed memory.
@@ -34,7 +38,7 @@ function walk(visit, root)
         seen[x] = nothing
         visit(x) && return true
         x isa WeakRef && continue
-        if x isa Array
+        if x isa Entries
             for i in eachindex(x)
                 isassigned(x, i) && push!(stack, x[i])
             end
@@ -52,6 +56,14 @@ function weak_refs(root)
     found
 end
 strongly_holds(root, target) = walk(x -> x === target, root)
+
+@testset "the walk finds what a container holds" begin
+    held = Ref{Any}([1.0])
+    for container in (Any[held], Dict{Any,Any}(:a => held), IdDict{Any,Any}(:a => held))
+        @test strongly_holds(container, held)
+        @test !strongly_holds(container, Ref{Any}([1.0]))
+    end
+end
 
 # Whether the collector cleared `r`, read without dereferencing what it names.
 function cleared(r::WeakRef)

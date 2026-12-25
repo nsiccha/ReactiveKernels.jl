@@ -107,6 +107,50 @@ end
     end
 end
 
+@testset "arrays that a dictionary or a set holds" begin
+    v = [1.0, 2.0]
+    for held in (Dict{Symbol,Any}(:a => v), IdDict{Any,Any}(:a => v), Set{Any}([v]),
+                 (; nested = Dict(:t => Dict(:a => v))))
+        found = Base.IdSet{Any}()
+        RK._worker_arrays!(found, held)
+        @test v in found
+    end
+end
+
+weigh(table, x) = x .* table[:w]
+@kernel weighed(x::Vector{Float64}, table) = begin
+    z = weigh(table, x)
+    total = sum(abs2, z)
+end
+@testset "workers of a kernel that holds a dictionary" begin
+    table = Dict(:w => [1.0, 2.0, 3.0])
+    x = ones(3)
+    b = prepare(weighed; have=(:x, :table), want=:total, bound=(; table))
+    p = prepare_ad(prepare_nonallocating(b, x), backend, x; active=:x)
+    workers = prepare_workers(p, 2)
+    # Registered Enzyme (0.13.233) refuses the gradient of a read from a constant `Dict` on
+    # Julia 1.13, also without ReactiveKernels. Enzyme dogfood gives it.
+    reads_dictionaries = try
+        g = zero(x)
+        Enzyme.autodiff(Enzyme.Reverse, (t, x) -> sum(abs2, weigh(t, x)), Enzyme.Active,
+                        Enzyme.Const(table), Enzyme.Duplicated(x, g))
+        g == [2.0, 8.0, 18.0]
+    catch error
+        nameof(typeof(error)) === :EnzymeRuntimeActivityError || rethrow()
+        false
+    end
+    fill!(table[:w], 0)
+    for w in workers
+        @test w.kernel(x) == 14
+        gradient() = (g = similar(x); (first(ad_value_and_gradient!(w.prepared, g, x)), g))
+        if reads_dictionaries
+            @test gradient() == (14.0, [2.0, 8.0, 18.0])
+        else
+            @test_broken gradient() == (14.0, [2.0, 8.0, 18.0])
+        end
+    end
+end
+
 const builds = Ref(0)
 function coefficients(A)
     builds[] += 1

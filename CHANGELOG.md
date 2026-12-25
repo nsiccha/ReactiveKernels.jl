@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.334
+
+- **Fixed, an input was overwritten:** on Julia 1.11 and later, `prepare_into` refuses an
+  output array that a dictionary or a set among the inputs holds, as it does on Julia
+  1.10. With `t = Dict(:a => a)` as an input and `a` as the output, the call wrote its
+  result into `a` without an error.
+- **Fixed:** on Julia 1.11 and later, `prepare_workers` takes a kernel that holds a
+  dictionary or a set. It stopped with "cannot isolate a captured Ptr{Nothing}".
+
 ## 0.2.333
 
 - **New:** a `plate` can stand in an arm of a branch, behind `&&` or `||`, in a loop and in a
