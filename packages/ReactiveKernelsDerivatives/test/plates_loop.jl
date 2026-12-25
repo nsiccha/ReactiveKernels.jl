@@ -3,6 +3,7 @@
 
 module LoopedPlates
 using ReactiveKernels
+using ReactiveKernels: _rk_logrising as logrising
 using LogExpFunctions: logaddexp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -57,6 +58,14 @@ end
 @kernel joined(q::V, y::V) = begin
     cells = plate(y) do yi
         yi > 0 ? logaddexp(q[1] * yi, q[2] * yi) : q[1] * yi^2
+    end
+    lp::Float64 = sum(cells)
+end
+# A function with a derivative rule of its own, on one side of a branch: the rule belongs
+# to the cell's own number, which the loop adds up.
+@kernel rule_on_one_side(q::V, y::V, k::Vector{Int}) = begin
+    cells = plate(y, k) do yi, ki
+        yi > 0 ? logrising(q[1]^2 + yi, ki) : q[2] * yi
     end
     lp::Float64 = sum(cells)
 end
@@ -386,6 +395,7 @@ end # module
     y, q = toy(7, 0.7), [0.3, -0.2]
     @assert any(>(0), y) && any(<(0), y)
     L = LoopedPlates
+    check(L.rule_on_one_side, q, y, [2, 0, 3, 1, 4, 2, 5]; name = "a function with a rule on one side of a branch")
     check(L.joined, q, y; name = "`logaddexp` on one side of a branch")
     # Equal arguments, where each share is a half and Enzyme's slope is wrong.
     value, slopes = prepare(gradient(L.joined))([0.3, 0.3], y)
