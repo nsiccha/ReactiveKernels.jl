@@ -1,5 +1,5 @@
 # Products of matrices as Julia multiplies them: a `Diagonal` scales rows or
-# columns, and `A * B * x` runs from the right.
+# columns, a `Bool` matrix selects them, and `A * B * x` runs from the right.
 
 # --- a diagonal matrix ----------------------------------------------------------------
 
@@ -76,6 +76,130 @@ function _jax_diagonal_lengths!(ctx::_JaxContext, n::_PyVal, m::_PyVal)
         _PyVal(repr("matrix multiplication: incompatible dimensions"), DimensionMismatch)])
     _jax_unless_cell_verdict!(ctx, mark, () -> _jax_equal_sizes_proof(ctx, n, m))
     nothing
+end
+
+# --- a matrix of flags ----------------------------------------------------------------
+
+# Julia's `false * x` is zero for an infinite or NaN `x` too (`_rk_bool_times`), so a
+# `Bool` matrix leaves out the rows or columns it does not select. The product of the
+# two as floats is NaN there. A product without a NaN is thus the right one, and only
+# another is computed again: the sum of the selected entries alone takes tens of times
+# as long as the product.
+const _JAX_BOOL_MATMUL_MARKED = """
+def _rk_bool_matmul_marked(a, b):
+    # Finite numbers are multiplied, the others counted where a true flag meets them.
+    flags_first = a.dtype == bool
+    x = b if flags_first else a
+
+    def times(x):
+        return a @ x if flags_first else x @ b
+
+    def meets(marked):
+        return times(marked.astype(x.dtype)) > 0
+    up, down, nan = meets(x == jnp.inf), meets(x == -jnp.inf), meets(jnp.isnan(x))
+    product = times(jnp.where(jnp.isfinite(x), x, 0))
+    product = jnp.where(down, -jnp.inf, jnp.where(up, jnp.inf, product))
+    return jnp.where(nan | (up & down), jnp.nan, product)
+"""
+const _JAX_BOOL_MATMUL = """
+def _rk_bool_matmul_lane(a, b):
+    # A NaN in the product as floats is wrong where a false flag meets an infinite or NaN
+    # number. The smaller of the product and the numbers tells whether that can be.
+    product = a @ b
+    x = b if a.dtype == bool else a
+    suspect = jnp.isnan(product) if product.size < x.size else ~jnp.isfinite(x)
+    return jax.lax.cond(_rk_any_active(suspect),
+                        lambda: _rk_bool_matmul_marked(a, b), lambda: product)
+
+
+_rk_bool_matmul_lanes = jax.custom_batching.custom_vmap(_rk_bool_matmul_lane)
+
+
+@_rk_bool_matmul_lanes.def_vmap
+def _rk_bool_matmul_batch(lanes, mapped, a, b):
+    # The rows or the columns of all lanes make one product, which takes less copying.
+    if all(mapped):
+        return jax.vmap(_rk_bool_matmul_lane)(a, b), True
+    n, k, m = a.shape[-2], a.shape[-1], b.shape[-1]
+    if mapped[0]:
+        product = _rk_bool_matmul_lanes(a.reshape(lanes * n, k), b)
+        return product.reshape(lanes, n, m), True
+    product = _rk_bool_matmul_lanes(a, jnp.moveaxis(b, 0, 1).reshape(k, lanes * m))
+    return jnp.moveaxis(product.reshape(n, lanes, m), 1, 0), True
+
+
+@jax.custom_jvp
+def _rk_bool_matmul(a, b):
+    # Julia's product of two matrices, one of them Bool: a false flag gives zero for
+    # an infinite or NaN number too.
+    return _rk_bool_matmul_lanes(a, b)
+
+
+@_rk_bool_matmul.defjvp
+def _rk_bool_matmul_jvp(primals, tangents):
+    (a, b), (da, db) = primals, tangents
+    if a.dtype == bool:
+        slope, selects = a @ db, jnp.any(a, axis=1)[:, None]
+    else:
+        slope, selects = da @ b, jnp.any(b, axis=0)
+    # An entry that sums nothing is constant, also where a root of it is steep.
+    return _rk_bool_matmul(a, b), jnp.where(selects, slope, 0)
+"""
+const _HOST_BOOL_MATMUL = """
+def _rk_bool_matmul(a, b):
+    # Julia's product of two matrices, one of them Bool: a false flag gives zero for
+    # an infinite or NaN number too. Their product as floats has a NaN there.
+    with np.errstate(invalid="ignore"):
+        product = a @ b
+    return _rk_bool_matmul_marked_np(a, b) if np.any(np.isnan(product)) else product
+"""
+function _jax_bool_matmul!(ctx::_JaxContext, known::Bool)
+    if known
+        _host_helper!(ctx, "_rk_bool_matmul_marked", _JAX_BOOL_MATMUL_MARKED)
+        return _host_helper!(ctx, "_rk_bool_matmul", _HOST_BOOL_MATMUL)
+    end
+    _jax_helper!(ctx, "_rk_any_active", _JAX_ANY_ACTIVE)
+    _jax_helper!(ctx, "_rk_bool_matmul_marked", _JAX_BOOL_MATMUL_MARKED)
+    _jax_helper!(ctx, "_rk_bool_matmul", _JAX_BOOL_MATMUL)
+end
+
+# How the product of `a` and `b` selects by flags, or `nothing` where it is the product
+# of two arrays of numbers: `code(left, right)` prints it, and `product` and `times` are
+# Python functions of two factors whose flags may be integers, padded with zeros.
+# Julia converts a vector of flags to floats beside a matrix (`X * b`, `b' * X`).
+function _jax_selecting_product(ctx::_JaxContext, a::_PyVal, b::_PyVal)
+    row, column = _jax_adjoint_vector(a.T), b.T <: AbstractVector
+    leading = _jax_is_bool(a) && !row && _jax_maybe_nonfinite(b)
+    leading || _jax_is_bool(b) && !column && _jax_maybe_nonfinite(a) || return nothing
+    known = _jax_known(ctx, a) && _jax_known(ctx, b)
+    code(left, right) = if leading ? column : row
+        # One vector: the sum of its entries at the flags of each row or column.
+        flags, x = leading ? (left, right) : (_py_atom(right) * ".T", left)
+        _jax_bool_dot(ctx, _PyVal(flags, Matrix{Bool}, known), _PyVal(x, Vector{Float64}, known))
+    else
+        _jax_bool_matmul!(ctx, known) * "(" * left * ", " * right * ")"
+    end
+    product = "lambda a, b: " * (leading ? code("a != 0", "b") : code("a", "b != 0"))
+    flag, x = leading ? ("a != 0", "b") : ("b != 0", "a")
+    times() = "lambda a, b: " * _jax_bool_times(ctx, _PyVal(flag, Bool, known), _PyVal(x, Float64, known))
+    (; code, product, times)
+end
+function _jax_matmul_code(ctx::_JaxContext, a::_PyVal, b::_PyVal, left::AbstractString, right::AbstractString)
+    selecting = _jax_selecting_product(ctx, a, b)
+    selecting === nothing ? _py_infix("@", [left, right]) : selecting.code(left, right)
+end
+# The arguments that make a helper for packed matrices select by flags.
+function _jax_selecting_arguments(ctx::_JaxContext, a::_PyVal, b::_PyVal)
+    selecting = _jax_selecting_product(ctx, a, b)
+    selecting === nothing ? String[] : ["product=" * selecting.product, "times=" * selecting.times()]
+end
+# A vector times a row: each entry of the one meets each of the other.
+function _jax_outer_code(ctx::_JaxContext, a::_PyVal, b::_PyVal)
+    column(v) = _PyVal(_py_atom(v.code) * "[:, None]", v.T, v.static)
+    row(v) = _PyVal(_py_atom(v.code) * "[None, :]", v.T, v.static)
+    _jax_is_bool(a) && _jax_maybe_nonfinite(b) ? _jax_bool_times(ctx, column(a), row(b)) :
+        _jax_is_bool(b) && _jax_maybe_nonfinite(a) ? _jax_bool_times(ctx, row(b), column(a)) :
+        "jnp.outer(" * a.code * ", " * b.code * ")"
 end
 
 # --- the order of a longer product ----------------------------------------------------
