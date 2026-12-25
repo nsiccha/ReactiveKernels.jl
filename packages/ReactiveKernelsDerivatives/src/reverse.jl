@@ -313,10 +313,7 @@ function entry_rule!(w::Sweep, s::Statement, c)
         return
     end
     # `in_each.(like, value)` has the entries of `value`; of `like` it has only the size.
-    if s.f === in_each
-        is_active(b, s.args[2]) && hand_entries!(w, s, s.args[2], c)
-        return
-    end
+    s.f === in_each && return hand_entries!(w, s, s.args[2], c)
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
     rule, partials = rule_of(s)
@@ -329,9 +326,11 @@ function entry_rule!(w::Sweep, s::Statement, c)
 end
 
 # A number that the elementwise step `s` read for every entry collects all of them.
+# What has no gradient, such as a number written in the source, collects nothing.
 hand_entries!(w::Sweep, s, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s, x, c)
     b = w.b
+    is_active(b, x) || return
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))
         c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, count)
