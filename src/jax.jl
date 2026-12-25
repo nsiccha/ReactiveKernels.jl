@@ -1433,6 +1433,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name === _JAX_ADDED_STORE && return _jax_added_store(ctx, ex)
     name === _JAX_REFUSED_FUNCTION && _jax_error(ex.args[2].value, _jax_where(ctx))
     name === _JAX_SHARED_CALL && return _jax_shared_call(ctx, ex)
+    name === _JAX_POSITIONS_APART && return _jax_positions_apart(ctx, ex)
     name === Symbol("@views") && ctx.host === nothing &&
         return _jax_expr(ctx, _jax_views_arguments(ctx, ex.args[end]))
     ctx.host !== nothing && name in (Symbol("@view"), Symbol("@views")) &&
