@@ -201,6 +201,8 @@ struct Wrapped
 end
 Base.Float64(w::Wrapped) = Float64(reinterpret(Int32, w.x))
 through_julia(x) = round(Int, sum(Float64, map(Wrapped, x)))
+# A variable that Julia 1.10 knows more about where it is read than where it is made.
+from_a_loop(xs) = (last_one = nothing; for x in xs; last_one = x; end; last_one === nothing ? 0 : round(Int, typed(last_one)))
 struct Box{F}
     held::F
 end
@@ -211,7 +213,7 @@ captured(f) = map(call -> call(f), (f -> (fs = (f, twice); x -> round(Int, sum(g
     f -> (fs = (; f, twice); x -> round(Int, sum(g -> g(x[1]), fs))), f -> (fs = [f]; x -> round(Int, sum(g -> g(x[1]), fs))),
     f -> (c = Base.Fix1(map, f); x -> round(Int, sum(c(x)))), f -> (c = f ∘ twice; x -> round(Int, c(x[1]))),
     f -> (c = f ∘ twice; x -> round(Int, sum(map(c, x)))), f -> (b = Box((f, twice)); x -> round(Int, sum(g -> g(x[1]), b.held)))))
-const HANDED_ON = (captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
+const HANDED_ON = (from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
     x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
     x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
     x -> (h = Held(as_float); round(Int, sum(v -> h.f(v), x))), x -> round(Int, sum(h -> h.f(x[1]), [Held(as_float)])),
@@ -303,6 +305,28 @@ end
     closed || @test_broken asked(Whole.through_julia, Vector{Float32})
 end
 
+module Writing
+include("writing.jl")
+end
+@testset "calls: whether a function writes into what it is given" begin
+    writes(f, types...) = ReactiveKernelsDerivatives.writes_into_operands(Tuple{Core.Typeof(f),types...})
+    for (k, f) in enumerate(Writing.WRITES)
+        writes(f, Writing.Numbers, Float64) || println("not seen: writer ", k)
+        @test writes(f, Writing.Numbers, Float64)
+    end
+    for (k, f) in enumerate(Writing.LEAVES)
+        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k)
+        @test !writes(f, Writing.Numbers, Float64)
+    end
+    @test writes(Writing.adds_up!, Writing.Total, Float64) && writes(setindex!, Writing.Numbers, Float64, Int)
+    @test !writes(Writing.from_the_end, Writing.Numbers, Int) && !writes(+, Writing.Numbers, Writing.Numbers)
+    keywords = @NamedTuple{into::Writing.Numbers}
+    @test writes(Core.kwcall, keywords, typeof(Writing.by_a_keyword), Float64)
+    @test !writes(Core.kwcall, keywords, typeof(Writing.only_a_keyword), Float64)
+    # A method that does not exist, and a function that is not known.
+    @test writes(Writing.put_at, Writing.Numbers) && ReactiveKernelsDerivatives.writes_into_operands(Tuple{Function,Writing.Numbers})
+end
+
 @testset "calls: refused by name" begin
     @test_throws "`rand` reads none of them" gradient_kernel(In64.draws; active = :q)
     @test_throws "`sum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
@@ -329,6 +353,19 @@ end
     # side of the branch, and throw where Julia does not.
     for kernel in (Laws.normal_dotted, Laws.normal_in_cells)
         @test_throws "where `log` can throw" gradient_kernel(kernel; active = :q)
+    end
+end
+
+@testset "calls: refused for writing into an array it is given, $name" for name in (keys(In64.WRITING_CALLS)...,
+        :writes_for_another, :writes_data_for_another, :writes_in_a_cell, :writes_in_an_outer_loop)
+    @test_throws "writes into an array it is given" gradient_kernel(getglobal(In64, name); active = :q)
+end
+@testset "calls: refused where it writes, for another reason, $name" for name in keys(In64.WRITING_ELSEWHERE)
+    @test_throws GradientError gradient_kernel(getglobal(In64, name); active = :q)
+end
+@testset "calls: a helper that writes only into its own array, $name, $(M.T)" for M in (In64, In32), name in keys(M.OWN_WRITES)
+    for q in ([0.3, 0.4], [1.5, -0.75])
+        compare(getglobal(M, name), M.T.(q), M.T[2.0])
     end
 end
 

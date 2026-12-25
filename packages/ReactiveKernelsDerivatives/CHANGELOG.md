@@ -7,6 +7,10 @@
   (`effect[group[i]]`), and share work, which runs only if the plate has a cell. A
   plate that no gradient flows through can be any plate. In the others a cell's own
   lazy branch, an entry of a matrix, a plate inside a cell and rows are refused.
+- A called function that writes into an array it is given is refused, whatever its
+  name. The function's own code is read for it, with all that it calls; a function
+  of Julia's or of its standard library counts as writing if its name ends in `!`.
+  A function that fills an array it has made itself, or a copy, is taken.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

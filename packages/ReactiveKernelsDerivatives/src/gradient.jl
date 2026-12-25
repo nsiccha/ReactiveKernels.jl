@@ -49,6 +49,8 @@ reads is not run, also not for the error it would throw.
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is on the day the gradient is written: a
 new definition of the function reaches it only when `gradient_kernel` runs again.
+A function that writes into an array it is given is refused, whatever its name. One
+that makes its array itself and hands it back is taken.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
@@ -256,6 +258,7 @@ constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? val
 
 function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
+    writes_into_operands(b, r.op, inputs, false) && refuse("`", only_name(r), "` writes into an array it is given")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
