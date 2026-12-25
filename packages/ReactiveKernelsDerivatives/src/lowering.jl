@@ -88,7 +88,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         lower_call!(b, s, args[1], args[2].args, true)
     elseif head === :. && length(args) == 2 && args[2] isa QuoteNode
         owner = module_of(s, args[1])
-        owner === nothing ? write!(b, getproperty, lower!(b, s, args[1]), args[2]) : GlobalRef(owner, args[2].value)
+        owner === nothing || return GlobalRef(owner, args[2].value)
+        apply!(b, getproperty, GlobalRef(Base, :getproperty), Any[lower!(b, s, args[1]), args[2]], false)
     elseif head === :ref
         lower_read!(b, s, args)
     elseif head === :vect
@@ -144,7 +145,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no)
     allequal(types) || refuse("a branch gives ", join(types, " or "))
     name = fresh!(b, :chosen)
     b.types[name] = first(types)
-    b.forward && carries(first(types)) &&
+    b.forward && (carries(first(types)) || is_followed(first(types))) &&
         any(block -> is_active(b, only(block.results)), blocks) && push!(b.active, name)
     push!(b.steps, Choice([name], condition, blocks...))
     name
@@ -198,7 +199,10 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         end
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)
-    elseif !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
+    end
+    step = dotted ? nothing : matrix_call!(b, f, args)
+    step === nothing || return step
+    if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
         if f === (*) && length(args) == 2 && all(is_array, types)
             row = get(b.definitions, args[1], nothing)
             if row isa Statement && row.f in (adjoint, transpose) && all(T -> T <: AbstractVector,

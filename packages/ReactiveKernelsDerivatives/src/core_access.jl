@@ -48,6 +48,9 @@ function recipe_statement(r::Recipe)
        captures = RK._source_captures(record))
 end
 
+"The function a recipe without a source calls: a `Type` is kept in an object of its own."
+called_function(op) = op isa RK._TypeOperation ? RK._type_operation_type(op) : op
+
 """
     scalar_partials(f, result, args) -> Vector or nothing
 

@@ -1,0 +1,230 @@
+# Triangles, symmetric matrices, Cholesky factorizations and solves with them. Toy
+# data. Each gradient is compared with a central difference of the density itself
+# and, where Enzyme takes the density, with Enzyme.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
+import ReactiveKernelsJS, MutatingFunctions, Enzyme
+using DifferentiationInterface: AutoEnzyme
+using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+
+module Matrices
+using ReactiveKernels, LinearAlgebra
+const V, M = Vector{Float64}, Matrix{Float64}
+const DISTANCES = Dict{Int,M}(n => M([abs2(i - j) / 4 for i in 1:n, j in 1:n]) for n in (1, 4, 70))
+
+@kernel normal_factor(A::M, m::V, y::V) = begin
+    z = LowerTriangular(A) \ (y .- m)
+    lp::Float64 = -sum(abs2, z) / 2 - sum(log, diag(A))
+end
+@kernel normal_covariance(A::M, m::V, y::V) = begin
+    r = y .- m
+    C = cholesky(Symmetric(A))
+    lp::Float64 = -dot(r, C \ r) / 2 - sum(log, diag(C.factors))
+end
+@kernel normal_lower_triangle(A::M, m::V, y::V) = begin
+    r = y .- m
+    C = cholesky(Symmetric(A, :L))
+    lp::Float64 = -dot(r, C \ r) / 2 - logdet(C) / 2
+end
+@kernel normal_checked(A::M, m::V, y::V) = begin
+    L = rk_cholesky_lower(A)
+    z = L \ (y .- m)
+    lp::Float64 = -sum(abs2, z) / 2 - sum(log, diag(L))
+end
+@kernel normal_precision(A::M, m::V, y::V) = begin
+    z = transpose(LowerTriangular(A)) * (y .- m)
+    lp::Float64 = -sum(abs2, z) / 2 + sum(log, diag(A))
+end
+@kernel lower_of_factor(A::M, m::V, y::V) = begin
+    L = cholesky(Symmetric(A)).L
+    f = L * m
+    lp::Float64 = -sum(abs2, y .- f) / 2 + logdet(L)
+end
+@kernel upper_of_factor(A::M, m::V, y::V) = begin
+    U = cholesky(Symmetric(A)).U
+    lp::Float64 = sum(sin, U * m) + sum(abs2, U' \ y) + sum(abs2, U)
+end
+@kernel upper_solve(A::M, m::V, y::V) = begin
+    z = UpperTriangular(A) \ (y .- m)
+    lp::Float64 = -sum(abs2, z) / 2 - logdet(UpperTriangular(A))
+end
+@kernel many_right_sides(A::M, m::V, y::V) = begin
+    R = y * m'
+    C = cholesky(Symmetric(A))
+    lp::Float64 = sum(sin, C \ R) + sum(cos, LowerTriangular(A) \ R)
+end
+# A structure in a call that knows nothing of it.
+@kernel sum_of_triangle(A::M, m::V, y::V) = begin
+    lp::Float64 = sum(LowerTriangular(A)) + sum(UpperTriangular(A)) * y[1] + sum(tril(A) .* triu(A))
+end
+@kernel triangle_by_entry(A::M, m::V, y::V) = begin
+    B = y * m'
+    lp::Float64 = sum(LowerTriangular(A) .* B) + sum(exp, LowerTriangular(A)) + sum(abs2, UpperTriangular(A))
+end
+@kernel symmetric_entries(A::M, m::V, y::V) = begin
+    S = Symmetric(A)
+    lp::Float64 = S[2, 1] * y[1] + S[1, 2] + S[2, 2] + sum(S) + sum(sin, Symmetric(A, :L))
+end
+@kernel symmetric_product(A::M, m::V, y::V) = begin
+    lp::Float64 = dot(y, Symmetric(A) * m) + sum(sin, Symmetric(A, :L) * y)
+end
+@kernel scaled_triangle(A::M, m::V, y::V) = begin
+    L = exp(y[1]) * LowerTriangular(A)
+    lp::Float64 = sum(sin, L * m) + sum(abs2, (L * 2) \ y) - sum(sin, -L) + sum(L / 3)
+end
+@kernel used_twice(A::M, m::V, y::V) = begin
+    L = LowerTriangular(A)
+    z = L \ y
+    lp::Float64 = sum(sin, A) + sum(sin, z) + sum(cos, L * m) + logdet(cholesky(Symmetric(A)))
+end
+@kernel shared_cotangent(A::M, m::V, y::V) = begin
+    L = rk_cholesky_lower(A)
+    K = L * transpose(L) + Symmetric(A)
+    lp::Float64 = logdet(cholesky(Symmetric(K))) + sum(abs2, L)
+end
+@kernel diagonal_matrix(A::M, m::V, y::V) = begin
+    D = Diagonal(m)
+    lp::Float64 = sum(sin, D * y) + sum(cos, D * A) + sum(abs2, A * Diagonal(A)) + sum(sin, Matrix(D))
+end
+@kernel factor_in_branch(A::M, m::V, y::V) = begin
+    C = y[1] > 0 ? cholesky(Symmetric(A)) : cholesky(Symmetric(2 .* A))
+    lp::Float64 = logdet(C)
+end
+@kernel from_parameters(A::M, m::V, y::V) = begin
+    K = exp(m[1]) .* exp.(-exp(y[1]) .* DISTANCES[length(m)]) .+ 0.5 .* Matrix(I, length(m), length(m))
+    lp::Float64 = -dot(y, cholesky(K) \ y) / 2 - logdet(cholesky(K)) / 2
+end
+const KERNELS = (; normal_factor, normal_covariance, normal_lower_triangle, normal_checked, normal_precision,
+    lower_of_factor, upper_of_factor, upper_solve, many_right_sides, sum_of_triangle, triangle_by_entry,
+    symmetric_entries, symmetric_product, scaled_triangle, used_twice, shared_cotangent, diagonal_matrix, factor_in_branch, from_parameters)
+end
+
+# Positive definite whichever triangle is read, and the two triangles differ.
+matrix_of(n) = Float64[(i == j) * (2.5 + i / n) + sin(i + 2j) / n for i in 1:n, j in 1:n]
+points_of(n) = (matrix_of(n), Float64[cos(i) for i in 1:n], Float64[1 / 2 + sin(i) for i in 1:n])
+
+function difference(f, args, k)
+    map(eachindex(args[k])) do i
+        moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))
+        h = 1e-4
+        (8 * (moved(h) - moved(-h)) - (moved(2h) - moved(-2h))) / 12h
+    end
+end
+close_to(a, b; tolerance) = length(a) == length(b) && all(abs.(vec(a) .- vec(b)) .<= tolerance * max(1, maximum(abs, b; init = 0.0)))
+allocated(f::F, args) where {F} = @allocated f(args...)
+
+@testset "a structured matrix" begin
+@testset "$name, $n rows" for (name, kernel) in pairs(Matrices.KERNELS), n in (4, 1, 70)
+    n == 1 && name === :symmetric_entries && continue
+    args = points_of(n)
+    g = gradient_kernel(kernel; active = (:A, :m, :y))
+    value, slopes... = prepare(g)(args...)
+    density = prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    @test value ≈ f(args...)
+    if n < 70
+        for k in 1:3
+            @test close_to(slopes[k], difference(f, args, k); tolerance = 1e-8)
+        end
+    end
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)
+    @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+end
+
+@testset "no bytes, and the buffers follow the sizes: $name" for (name, kernel) in pairs(Matrices.KERNELS)
+    g = gradient_kernel(kernel; active = (:A, :m, :y))
+    fresh, reusing = prepare(g), prepare_nonallocating(g, points_of(4)...)
+    reusing(points_of(4)...)
+    # The value may be added up in another order.
+    alike(ours, theirs) = ours[1] ≈ theirs[1] && all(map(isequal, Tuple(ours)[2:end], Tuple(theirs)[2:end]))
+    @test allocated(reusing, points_of(4)) == 0
+    first_ones = deepcopy(reusing(points_of(4)...))
+    @test alike(first_ones, fresh(points_of(4)...))
+    other = map(x -> x .* 1.25, points_of(4))
+    @test alike(deepcopy(reusing(other...)), fresh(other...))
+    @test alike(deepcopy(reusing(points_of(70)...)), fresh(points_of(70)...))
+    @test alike(deepcopy(reusing(points_of(4)...)), first_ones)
+end
+
+@testset "number types" begin
+    @kernel whole_numbers(A::Matrix{Float64}, y::Vector{Int32}, Y::Matrix{UInt8}) = begin
+        C = cholesky(Symmetric(A))
+        lp::Float64 = dot(y, C \ y) + sum(abs2, LowerTriangular(A) \ y) + sum(sin, C \ Y)
+    end
+    A, y, Y = matrix_of(4), Int32[3, 0, -2, 5], UInt8[250 1; 3 0; 0 7; 9 255]
+    value, slope = prepare(gradient_kernel(whole_numbers; active = :A))(A, y, Y)
+    f(A, y, Y) = Base.invokelatest(prepare(extract(whole_numbers; want = :lp)), A, y, Y)
+    @test value ≈ f(A, y, Y)
+    @test close_to(slope, difference(f, (A, y, Y), 1); tolerance = 1e-8)
+
+    # Half the digits in one operand: the result has them all, as in Julia.
+    @kernel mixed(A::Matrix{Float32}, y::Vector{Float64}, z::Vector{Float32}) = begin
+        L = rk_cholesky_lower(A)
+        lp::Float64 = dot(y, cholesky(Symmetric(A)) \ y) + sum(abs2, L \ z) + sum(abs2, LowerTriangular(A) \ y)
+    end
+    y, z = [0.3, -0.2, 0.9, 1.1], Float32[0.1, 0.5, -0.7, 0.2]
+    ours = prepare(gradient_kernel(mixed; active = (:A, :y, :z)))(Float32.(A), y, z)
+    @test map(typeof, Tuple(ours)) == (Float64, Matrix{Float32}, Vector{Float64}, Vector{Float32})
+    @kernel all_in_64(A::Matrix{Float64}, y::Vector{Float64}, z::Vector{Float64}) = begin
+        L = rk_cholesky_lower(A)
+        lp::Float64 = dot(y, cholesky(Symmetric(A)) \ y) + sum(abs2, L \ z) + sum(abs2, LowerTriangular(A) \ y)
+    end
+    exact = prepare(gradient_kernel(all_in_64; active = (:A, :y, :z)))(Float64.(Float32.(A)), y, Float64.(z))
+    @test all(close_to(a, b; tolerance = 1e-5) for (a, b) in zip(Tuple(ours)[2:end], Tuple(exact)[2:end]))
+end
+
+@testset "the errors of the density are the errors of the gradient" begin
+    A, m, y = points_of(4)
+    run(name, A) = prepare(gradient_kernel(Matrices.KERNELS[name]; active = (:A, :m, :y)))(A, m, y)
+    @test_throws PosDefException run(:normal_covariance, -A)
+    @test_throws PosDefException run(:normal_checked, fill(NaN, 4, 4))
+    singular = try prepare(extract(Matrices.normal_factor; want = :lp))(zeros(4, 4), m, y) catch e; e end
+    @test_throws typeof(singular) run(:normal_factor, zeros(4, 4))
+    @test_throws DimensionMismatch run(:normal_covariance, A[:, 1:3])
+    @test_throws DimensionMismatch run(:normal_factor, matrix_of(3))
+    # `cholesky` of a matrix that is not marked as symmetric looks whether it is.
+    @kernel unmarked(A::Matrix{Float64}) = begin; lp::Float64 = logdet(cholesky(A)); end
+    @test_throws PosDefException prepare(gradient_kernel(unmarked; active = :A))(A)
+    S = Matrix(Symmetric(A))
+    @test close_to(prepare(gradient_kernel(unmarked; active = :A))(S)[2],
+        ad_value_and_gradient_kernel(unmarked, AutoEnzyme(); active = :A, want = :lp)(S)[2]; tolerance = 1e-11)
+    @test isnan(run(:normal_factor, A .* NaN)[1])
+end
+
+@testset "data that arrives with a structure" begin
+    @kernel given(L::LowerTriangular{Float64,Matrix{Float64}}, C::Cholesky{Float64,Matrix{Float64}}, y::Vector{Float64}) = begin
+        lp::Float64 = sum(abs2, L \ y) + dot(y, C \ y) + sum(sin, L * y) + logdet(C)
+    end
+    A, _, y = points_of(4)
+    args = (LowerTriangular(A), cholesky(Symmetric(A)), y)
+    value, slope = prepare(gradient_kernel(given; active = :y))(args...)
+    f(args...) = Base.invokelatest(prepare(extract(given; want = :lp)), args...)
+    @test close_to(slope, difference(f, args, 3); tolerance = 1e-8)
+    for active in (:L, :C)
+        @test_throws GradientError gradient_kernel(given; active)
+    end
+end
+
+message(f) = try f(); "no error" catch e; e isa GradientError ? sprint(showerror, e) : rethrow() end
+@testset "what is refused, by name" begin
+    @kernel all_factors(A::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(A)).factors); end
+    @kernel eigenvalues(A::Matrix{Float64}) = begin; lp::Float64 = sum(eigvals(Symmetric(A))); end
+    @kernel unit(A::Matrix{Float64}) = begin; lp::Float64 = sum(sin, UnitLowerTriangular(A) \ [1.0, 2.0]); end
+    @kernel inverse(A::Matrix{Float64}) = begin; lp::Float64 = sum(inv(A)); end
+    @kernel in_a_tuple(A::Matrix{Float64}) = begin; lp::Float64 = sum(first((LowerTriangular(A), 1))); end
+    for (kernel, name) in ((all_factors, "factors"), (eigenvalues, "eigvals"), (unit, "UnitLowerTriangular"),
+            (inverse, "inv"), (in_a_tuple, "tuple"))
+        @test occursin(name, message(() -> gradient_kernel(kernel; active = :A)))
+    end
+end
+
+# Neither printer has a triangle or a factorization yet. Both say so for the density
+# and for its gradient, and print nothing.
+@testset "not in JavaScript and not in WebGPU: $name" for name in (:normal_factor, :normal_covariance, :normal_checked)
+    kernel = Matrices.KERNELS[name]
+    for k in (extract(kernel; want = :lp), gradient_kernel(kernel; active = (:A, :m, :y)))
+        @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(k; name = :f)
+        @test_throws ProcedureError wgsl_source(k, map(x -> Float32.(x), points_of(4))...)
+    end
+end
+end

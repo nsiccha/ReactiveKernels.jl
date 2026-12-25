@@ -88,7 +88,7 @@ end
 # counts as not, which costs a copy.
 function made_here(b::Builder, c)
     s = get(b.definitions, c, nothing)
-    s isa Statement ? s.dotted || s.f === transposed_times || s.f === (*) :
+    s isa Statement ? s.dotted || s.f in (transposed_times, *, \, solve_factored) :
         any(s -> s isa Written && s.new && s.name === c, b.steps)
 end
 
@@ -139,8 +139,9 @@ function recipe!(b::Builder, p, values, r::Recipe)
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
-        elseif r.op isa Function
-            Any[apply!(b, r.op, GlobalRef(parentmodule(r.op), nameof(r.op)), inputs, false)]
+        elseif called_function(r.op) isa Union{Function,Type}
+            f = called_function(r.op)
+            Any[apply!(b, f, GlobalRef(parentmodule(f), nameof(f)), inputs, false)]
         else
             refuse("an operation of type ", typeof(r.op))
         end

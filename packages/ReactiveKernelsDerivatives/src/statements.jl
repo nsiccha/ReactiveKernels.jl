@@ -110,6 +110,11 @@ show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted 
 
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
+    # What a dot makes of a triangle depends on the numbers. Its entries as a plain
+    # matrix are the same numbers and always give a plain matrix.
+    if dotted && any(a -> keeps_zeros(atom_type(b, a)), args) && (!b.forward || any(a -> is_active(b, a), args))
+        args = Any[keeps_zeros(atom_type(b, a)) ? write!(b, dense, a) : a for a in args]
+    end
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
@@ -122,9 +127,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     name = fresh!(b, base)
     b.types[name] = T
     if b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
-        carries(T) || is_discrete(T) || refuse("the result of ", show_call(ref, dotted), " is a ", T,
+        carries(T) || is_followed(T) || is_discrete(T) || refuse("the result of ", show_call(ref, dotted), " is a ", T,
             ", and no gradient is followed through that")
-        carries(T) && push!(b.active, name)
+        (carries(T) || is_followed(T)) && push!(b.active, name)
     end
     dotted && is_array(T) && one_size!(b, name, ref, args, types)
     s = Statement(name, f, ref, args, dotted)

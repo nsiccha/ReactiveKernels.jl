@@ -187,7 +187,7 @@ end
 "The cotangent `c` of the array `x` as an array."
 function filled!(b::Builder, x, c)
     is_array(atom_type(b, x)) && is_number(atom_type(b, c)) || return c
-    over_entries!(b, of_kind, x, c)
+    is_structured(atom_type(b, x)) ? write!(b, all_entries, x, c) : over_entries!(b, of_kind, x, c)
 end
 
 # What has reached `x`, or `nothing`.
@@ -199,17 +199,18 @@ function total!(w::Sweep, x::Symbol)
     entries === nothing && return sum_
     # One new array of the kind of `x`, then each entry's part added to it, in
     # one expression.
-    new = sum_ === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) :
-        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, sum_))
+    new = start_of_total(b, x, sum_)
     for (c, index) in entries
-        new = Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
+        new = updated(new, c, index)
     end
     name = fresh!(b, string(x, "_bar"))
-    b.types[name] = b.types[x]
+    b.types[name] = total_type(b.types[x])
     b.parent[name] = size_name(b, x)
     push!(b.steps, Written(name, new, true))
     name
 end
+
+updated(new, c, index) = Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
 
 "Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
@@ -287,11 +288,13 @@ end
 function array_rule!(w::Sweep, ::typeof(*), s::Statement, c)
     b = w.b
     A, x = s.args
+    atom_type(b, A) <: AbstractVector && return give_outer_factors!(w, s, c)
     atom_type(b, A) <: AbstractMatrix && atom_type(b, x) <: AbstractVecOrMat ||
         return invoke(array_rule!, Tuple{Sweep,Any,Statement,Any}, w, *, s, c)
     c = filled!(b, s.name, c)
     is_active(b, x) && give!(w, x, atom_type(b, x) <: AbstractVector ?
         write!(b, transposed_times, A, c) : write!(b, *, write!(b, transpose, A), c))
+    is_structured(atom_type(b, A)) && return give_outer!(w, A, 1, c, x)
     is_active(b, A) && give!(w, A, atom_type(b, x) <: AbstractVector ?
         over_entries!(b, *, c, write!(b, transpose, x)) : write!(b, *, c, write!(b, transpose, x)))
 end
@@ -358,5 +361,8 @@ function hand_back!(w::Sweep, s::Choice)
 end
 
 "The cotangent `c` of `x` with the type and the size of `x`."
-of_type!(b::Builder, x::Symbol, ::Nothing) = over_entries!(b, zero, x)
-of_type!(b::Builder, x::Symbol, c) = atom_type(b, c) == b.types[x] ? c : over_entries!(b, of_kind, x, c)
+function of_type!(b::Builder, x::Symbol, c)
+    is_structured(b.types[x]) && refuse("a gradient that has to be a ", b.types[x],
+        ", as that of an input or of what a branch reads from outside")
+    c === nothing ? over_entries!(b, zero, x) : atom_type(b, c) == b.types[x] ? c : over_entries!(b, of_kind, x, c)
+end
