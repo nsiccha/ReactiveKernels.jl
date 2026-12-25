@@ -5466,8 +5466,11 @@ Base.@nospecializeinfer function _plate_branch_arm_kernel(
         arm_op = _KernelSourceOp(Val(Symbol(token, :_, side)), Val(form),
             getfield(native, then ? :then_arm : :else_arm), nothing, nothing,
             _kernel_endpoint_source_module(r.op))
+        # The arm has only its own inputs, so its source is its part of the branch.
+        parts = _kernel_branch_parts(r.source)
         Recipe[Recipe(r.id, Tuple(r.inputs[i] for i in positions), r.outputs,
-                      arm_op, r.cost, nothing, false, r.source)]
+                      arm_op, r.cost, nothing, false,
+                      parts === nothing ? r.source : parts[then ? 2 : 3])]
     else
         _plate_branch_arm_recipes!(copied, _plate_arm_shared_plan(spec, shared),
                                   r, names, fresh)

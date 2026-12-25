@@ -133,7 +133,7 @@ end
         y::Vector{Float64} = @. exp(xs) - x
     end
     text = message(() -> merge(dotted_a, dotted_c))
-    # A statement written with `@.` is recorded with its dots written out (0.2.320),
+    # A statement written with `@.` is recorded with its dots written out (0.2.323),
     # so the message quotes that form. It has no macro call, and so no place.
     @test occursin("exp.(xs) .+ x", text) && occursin("exp.(xs) .- x", text) && !occursin("#=", text)
     @kernel cheaper(x::Float64) = begin

@@ -38,6 +38,7 @@ end
 # One HMC transition: leapfrog steps, then the choice between two points.
 moved(x, v, h) = x .+ h .* v
 halved(h) = h / 2
+halves(x) = x ./ 2
 total(value, v) = value - sum(abs2, v) / 2
 slope(q) = (-sum(abs2, q) / 2, .-q)
 accepts(u, new, old) = log(u) < new - old
@@ -51,13 +52,16 @@ end
 
 @testset "one HMC transition of any size" begin
     wants_arrays(q::V) = slope(q)
-    for (name, given) in ("array code" => slope, "a function of an `Array`" => OnArrays(wants_arrays, [0.0]))
+    # It keeps its result, as a gradient prepared elsewhere does.
+    own = zeros(0)
+    keeps_own(q::V) = (length(own) == length(q) || resize!(own, length(q)); own .= .-q; (-sum(abs2, q) / 2, own))
+    for (name, given) in ("array code" => slope, "a function of an `Array`" => OnArrays(wants_arrays, [0.0]), "one without `OnArrays`" => keeps_own)
         m = prepare_single(HMC; externals = (; slope = given))
         for n in (3, 100, 1000, 7), u in (0.3, 1.0)
             q, v = [sin(i) for i in 1:n], [cos(3i) for i in 1:n]
             expected = interpret(HMC, q, v, u, 0.9, 5; externals = (; slope))
             @test same(m(q, v, u, 0.9, 5), expected)
-            name == "array code" && @test bytes(m, (q, v, u, 0.9, 5)) == 0
+            name == "a function of an `Array`" || @test bytes(m, (q, v, u, 0.9, 5)) == 0
             # What it returned, as its next input: a chain.
             state, reference = q, q
             for _ in 1:3
@@ -66,7 +70,16 @@ end
             @test state ≈ reference
         end
     end
-    @test_throws MethodError prepare_single(HMC; externals = (; slope = wants_arrays))(ones(2), ones(2), 0.5, 0.1, 1)
+    # The method says which function gets copies; one that takes any array gets none.
+    m = prepare_single(HMC; externals = (; slope = wants_arrays))
+    @test string(m) == "SingleMethod(hmc), which copies the arrays for `wants_arrays`"
+    @test string(prepare_single(HMC; externals = (; slope))) == "SingleMethod(hmc)"
+    # Also one of two arrays of the same type, whichever that is.
+    S = External(:joined; inputs = (V, V), outputs = (V,))
+    p = Procedure(:joins; inputs = [:x => V], outputs = (:y,), body = [Call(:z, f(halves), :x), Call(:y, S, (:x, :z))])
+    joined(a::T, b::T) where {T} = a .+ b
+    m = prepare_single(p; externals = (; joined))
+    @test m([1.0, 3.0]) == [1.5, 4.5] && (bytes(m, ([1.0, 3.0],)); bytes(m, ([1.0, 3.0],))) == 0 && string(m) == "SingleMethod(joins)"
 end
 
 # Forty arrays that every pass exchanges, a hundred inputs that are written before

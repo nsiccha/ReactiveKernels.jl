@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.49
+## 0.1.50
 
 - `categorical_logit` and `categorical_logit_ref` compute their normalizer once
   for all observations that share the logits.
@@ -12,6 +12,14 @@
   below 1e-16: `binomial(10, 1e-17).ccdf(0)` is 1e-16 (it was 0).
 - `standard_student_t(Inf).quantile(p)` is the normal quantile (it never
   returned).
+
+## 0.1.49
+
+- The gradient of `hmm_logdensity` with two hidden states takes about half
+  the time. `normal_hmm_logdensity` and `exponential_hmm_logdensity` call it
+  and gain the same amount. Reverse mode no longer stores the outcome of the
+  check for lost weights at every step, and has nothing to undo for the scale
+  of a step that keeps it. Values and gradients are unchanged.
 
 ## 0.1.48
 
