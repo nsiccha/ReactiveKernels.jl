@@ -109,6 +109,13 @@ end
         p = method(kernel, [:q => V, :data => V], want; types = NamedTuple{(want,)}((V,)))
         same_as_julia(p, (Q, Shared(DATA)), (zeros(2, 3),))
     end
+    # A plate in an arm is a dotted call of a function.
+    @kernel armed(q::V, data::V) = begin
+        total = q[1] > 2 ? sum(plate(q) do a
+            number_slope(a, data)[2]
+        end) : 0.0
+    end
+    same_as_julia(method(armed, [:q => V, :data => V], :total), (Q, Shared(DATA)), (zeros(3),))
 end
 
 @kernel joint(a::V, s::Float64, m::M, control::V, data::V) = begin
@@ -680,9 +687,9 @@ end
             body = [Call((:value, :d), callee, (:a, :x, :y))])
         same_as_julia(p, (Q[2, :], Q, Shared(DATA)), (zeros(3), zeros(3)); named = false, allocates = true)
     end
-    # A function that the kernel makes, with what it reads.
+    # A function that the kernel makes, with what it reads. Julia does not infer what it returns.
     @kernel of_function(a::Float64, f) = begin
-        lp = -sum(abs2, a .- data_of(f())) / 2 + 3a
+        lp = -sum(abs2, a .- data_of(f()::Vector{Any})) / 2 + 3a
     end
     made = ad_value_and_gradient_kernel(of_function, AutoEnzyme(); active = :a, want = :lp)
     @kernel in_function(a::Float64, y::V) = begin
