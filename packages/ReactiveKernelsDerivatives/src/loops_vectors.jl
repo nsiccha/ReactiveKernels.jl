@@ -168,7 +168,7 @@ end
 # --- a column is read where it stands ------------------------------------------------------
 
 "Whether `f` only reads an array it is given, and hands on nothing of it."
-only_reads(f) = any(g -> g === f, (sum, prod, maximum, minimum, dot, logsumexp, length, size, eachindex, firstindex, lastindex,
+only_reads(f) = any(g -> g === f, (sum, prod, maximum, minimum, dot, logsumexp, length, isempty, size, eachindex, firstindex, lastindex,
     getindex, copy, +, -, *, as_row, as_column, entries_of, row_sums, column_sums, totals_of_rows, totals_of_columns,
     logsumexp_of_rows, logsumexp_of_columns))
 "The names in the expression `x` whose arrays its value may be, or that a call in it gets hold of."

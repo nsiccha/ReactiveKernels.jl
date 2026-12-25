@@ -622,6 +622,20 @@ end
     end
 end
 
+# What a function called with a dot does with numbers alone is written once, for an array
+# that is not empty. A column is asked for that where it stands.
+less_log(x, s) = x / s - log(s)
+@kernel column_in_a_function(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = q .* 2.0, 0.0
+        for t in eachindex(y)
+            x .= x .* y[t]
+            s += sum(less_log.(x, q[1]))
+        end
+        s
+    end
+end
+
 # Written over by a function that is handed the array.
 fill_it(w, t) = (w .= t; sum(w))
 @kernel filled_by_a_function(q::V) = begin
@@ -676,7 +690,7 @@ const VECTORS = [
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2)) for k in (VK.smooth, VK.last_only, VK.by_entry,
         VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before,
         VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array,
-        VK.starts_with_a_copy, VK.change_places, VK.beside_a_law) for active in (:q, :y)];
+        VK.starts_with_a_copy, VK.change_places, VK.beside_a_law, VK.column_in_a_function) for active in (:q, :y)];
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
