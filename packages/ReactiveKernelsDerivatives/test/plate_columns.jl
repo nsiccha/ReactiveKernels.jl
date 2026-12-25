@@ -238,8 +238,9 @@ end
         like_enzyme((slope,), (theirs(args...)[2],), (difference(f, args, 1),); known = 1e-6)
         reusing(args...); reusing(args...)
         # The whole cell of `law_of_entries` is one statement, so all of it stands in the branch
-        # for a matrix without columns. The core makes the header of `vec` anew there: 80 bytes
-        # on Julia 1.10, and no numbers. When `_nonalloc_headers!` keeps it, the limit is 0.
+        # for a matrix without columns. The core makes the header of `vec` anew there, and no
+        # numbers: 80 bytes on Julia 1.10, and 32 expected from 1.11 on, not measured. The goal
+        # is 0 on each, and the limit becomes 0 when `_nonalloc_headers!` keeps that header.
         @test allocated(reusing, args) <= (name === :law_of_entries ? 80 : 0)
         @test close_to(reusing(args...)[2], slope; tolerance = 1e-13)
     end
