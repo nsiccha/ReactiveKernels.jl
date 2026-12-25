@@ -62,9 +62,9 @@
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.
-- A loop can call a function that has a loop itself. Where the gradient flows through
-  several numbers that the function takes, `prepare_nonallocating` throws for now;
-  `prepare` works, and the gradient allocates in every pass.
+- A loop can call a function that has a loop itself. If a gradient computes a power
+  whose exponent is a variable, such as `x^k`, `prepare_nonallocating` may throw for
+  now ("deepcopy of Modules"); `prepare` works and allocates.
 - `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
   gradient flows through `x`.
 

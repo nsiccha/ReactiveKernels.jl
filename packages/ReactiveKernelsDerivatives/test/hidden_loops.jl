@@ -246,9 +246,9 @@ ReactiveKernels.@traceable waves(x, y) = (sc = sincos(y); sc[1] * x + sc[2] * x^
 end
 end # module
 
-# `prepare_nonallocating` of the core throws for a block with several results in a loop
-# ("deepcopy of Modules"), as in the gradients of `helper_numbers`, `carried_unread` and
-# others here, and `check` calls it as well. With `prepare` these allocate in every pass.
+# `prepare_nonallocating` of the core throws ("deepcopy of Modules") for the gradients of
+# the kernels here that call `poly`: it cannot copy the power `yi^j`, whose exponent is a
+# variable. `check` calls it as well, so these are compared with `prepare` alone.
 same_as_enzyme(kernel, q, y; name, active = :q) = @testset "$name" begin
     value, slopes = prepare(gradient_kernel(kernel; active, want = :lp))(q, y)
     reference, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)(q, y)
