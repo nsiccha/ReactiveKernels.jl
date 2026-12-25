@@ -460,6 +460,11 @@ end
         @test close_to(slope, difference(f, (q, X, 2), 2); tolerance = 1e-7)
         @test close_to(slope, ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :X, want = :lp)(q, X, 2)[2]; tolerance = 1e-11)
     end
+    # The arm that makes no matrix, after the one that does.
+    in_an_arm = prepare_nonallocating(gradient_kernel(Slices.parts_in_an_arm; active = :q, want = :lp), q, X, 2)
+    in_an_arm(q, X, 2); in_an_arm(q, X, 1); in_an_arm(q, X, 1)
+    @test close_to(in_an_arm(q, X, 1)[2], [sum(X), 0.0]; tolerance = 1e-13)
+    @test allocated(in_an_arm, (q, X, 1)) == 0
     # The matrix as it was made once, not made anew for the way back.
     made_once = prepare(gradient_kernel(Slices.another_each_time; active = :q, want = :lp))
     primal = prepare(extract(Slices.another_each_time; want = :lp))
