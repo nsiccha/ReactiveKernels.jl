@@ -27,7 +27,9 @@ const PDB = Base.require(Base.PkgId(Base.UUID("1c4bc282-d2f5-44f9-b6d1-8c4424a23
 
 const SCALES = (0.4, 1.0, 2.5)
 # Generated loops read without checking the bounds. Behind the end of this vector
-# its own memory holds NaN, so a density that reads too far is not finite.
+# its own memory holds NaN, so a density that reads too far is not finite. Not
+# noticed are a read more than `behind` entries too far, one before the start, and
+# a value that is read and not used.
 function point(n, k; behind = 4096)
     q = [i <= n ? SCALES[k] * cos(1.7k + 2.3i) : NaN for i in 1:n+behind]
     resize!(q, n)
@@ -39,6 +41,17 @@ function least_length(f, data; most = 3000)
         value isa Exception || !isfinite(value) || return n
     end
     error("no length up to $most gives a finite density")
+end
+
+"The points at which the density and its differences are finite: inputs, value and differences."
+function usable_points(density, n, data)
+    tried = map(eachindex(SCALES)) do k
+        args = (point(n, k), data...)
+        result_of(() -> (args, Float64(Base.invokelatest(density, args...)), Base.invokelatest(by_differences, density, args)))
+    end
+    usable = filter(t -> !(t isa Exception) && isfinite(t[2]) && all(isfinite, t[3]), tried)
+    length(usable) >= 2 || error("the density is finite at only $(length(usable)) of $(length(SCALES)) points")
+    usable
 end
 
 # The model's inputs after the parameters, by name, from the data of the registry.
@@ -61,12 +74,8 @@ function check(m)
     density = prepare(m.kernel; have = inputs, want = m.want)
     ours = prepare(gradient)
     n = least_length(density, data)
-    points = filter(k -> isfinite(Base.invokelatest(density, point(n, k), data...)), eachindex(SCALES))
-    length(points) >= 2 || error("the density is finite at only $(length(points)) of $(length(SCALES)) points")
-    map(points) do k
-        args = (point(n, k), data...)
+    map(usable_points(density, n, data)) do (args, value, slopes)
         row = Dict{String,Any}("generated" => "accepted", "length" => n)
-        value, slopes = Float64(Base.invokelatest(density, args...)), Base.invokelatest(by_differences, density, args)
         v, slope = outcome_of(ours, args)
         row["generated_same_value"] = same_value(v, value, 1)
         row["generated_error_to_differences"], _ = largest_error(slope, slopes)
@@ -85,13 +94,14 @@ end
 
 function check_examples(; output = nothing, only_models = String[])
     models, not_built = example_models()
-    chosen = filter(m -> m.group == "ReactiveKernelsPPLExamples" && !isempty(m.active) &&
-        (isempty(only_models) || m.name in only_models), models)
+    examples = filter(m -> m.group == "ReactiveKernelsPPLExamples" && (isempty(only_models) || m.name in only_models), models)
+    chosen = filter(m -> !isempty(m.active), examples)
     taken = filter(m -> !(result_of(() -> gradient_kernel(m.kernel; active = only(m.active), want = m.want)) isa Exception), chosen)
     lost = filter(((name, _),) -> isempty(only_models) || name in only_models, not_built)
     foreach(((name, why),) -> println("not built: ", name, ": ", why), lost)
     isempty(chosen) && error("no example model to check; ", length(lost), " could not be built")
-    println(length(taken), " of ", length(chosen), " example models are taken, ", length(lost), " more could not be built")
+    println(length(taken), " of ", length(chosen), " example models are taken, ", length(lost), " more could not be built, ",
+        length(examples) - length(chosen), " have no input to take a gradient in")
     lines = map(taken) do m
         rows = result_of(() -> Base.invokelatest(check, m))
         rows isa Exception && return (m.name, "not checked: " * short(rows), "-", "-", "-", "-", "-", "-")
