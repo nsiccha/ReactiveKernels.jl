@@ -215,9 +215,42 @@ captured(f) = map(call -> call(f), (f -> (fs = (f, twice); x -> round(Int, sum(g
     f -> (fs = (; f, twice); x -> round(Int, sum(g -> g(x[1]), fs))), f -> (fs = [f]; x -> round(Int, sum(g -> g(x[1]), fs))),
     f -> (c = Base.Fix1(map, f); x -> round(Int, sum(c(x)))), f -> (c = f ∘ twice; x -> round(Int, c(x[1]))),
     f -> (c = f ∘ twice; x -> round(Int, sum(map(c, x)))), f -> (b = Box((f, twice)); x -> round(Int, sum(g -> g(x[1]), b.held)))))
+# A callable in a plain field, which the type of the object does not name in its parameters.
+struct ReadsBits
+    a::Float64
+end
+(r::ReadsBits)(x) = as_float(x) * r.a
+struct Scales
+    a::Float64
+end
+(s::Scales)(x) = s.a * x
+struct ReadingModel
+    part::ReadsBits
+    next::Union{ReadingModel,Nothing}
+end
+struct ScalingModel
+    part::Scales
+    next::Union{ScalingModel,Nothing}
+end
+# The field's type leaves its own parameter open.
+struct Tagged{P,T}
+    part::P
+    tag::T
+end
+struct ReadingInside
+    inner::Tagged{ReadsBits}
+end
+struct ScalingInside
+    inner::Tagged{Scales}
+end
+two_deep(m) = map(call -> call(m), (m -> (x -> round(Int, sum(map(q -> q.inner.part(x[1]), [m])))), m -> (x -> round(Int, sum(q -> q.inner.part(x[1]), (m,)))),
+    m -> (x -> round(Int, sum(q.inner.part(x[1]) for q in [m])))))
+in_a_field(m) = map(call -> call(m), (m -> (x -> round(Int, m.part(x[1]))), m -> (ms = [m]; x -> round(Int, sum(map(q -> q.part(x[1]), ms)))),
+    m -> (ms = (m, m); x -> round(Int, sum(q -> q.part(x[1]), ms))), m -> (ms = (Box(m),); x -> round(Int, sum(q -> q.held.part(x[1]), ms))),
+    m -> (x -> round(Int, sum(map(q -> q.part(x[1]), [typeof(m)(typeof(m.part)(2.0), nothing)]))))))
 const ONE_OF_TWO = (x -> (x[1] > 0 ? exponent : twice)(x[1]) + 1.0, x -> (f = x[1] > 0 ? twice : exponent; f(x[2])), x -> sum(map(x[1] > 0 ? exponent : twice, x)),
     x -> (x[1] > 0 ? exponent : x[1] < -1 ? abs : twice)(x[1]) + 1.0)
-const HANDED_ON = (from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
+const HANDED_ON = (two_deep(ReadingInside(Tagged(ReadsBits(2.0), 1)))..., in_a_field(ReadingModel(ReadsBits(2.0), nothing))..., from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
     x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
     x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
     x -> (h = Held(as_float); round(Int, sum(v -> h.f(v), x))), x -> round(Int, sum(h -> h.f(x[1]), [Held(as_float)])),
@@ -242,7 +275,7 @@ end
 (s::Scaled)(v) = floor(Int, v / s.by)
 rounded_type(x::Float64) = round(Int, x)
 rounded_type(x::Float32) = round(Int, 2x)
-const HARMLESS = (captured(abs2)..., captured(rounded_type)..., x -> round(Int, (x[1] > 0 ? rounded_type : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? abs2 : twice, x))),
+const HARMLESS = (two_deep(ScalingInside(Tagged(Scales(2.0), 1)))..., in_a_field(ScalingModel(Scales(2.0), nothing))..., captured(abs2)..., captured(rounded_type)..., x -> round(Int, (x[1] > 0 ? rounded_type : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? abs2 : twice, x))),
     x -> asserted(x[1]), x -> x[1] > 0 ? round(Int, x[1]) : bad(x[1]),
     x -> (_input_check(generated_size, x); length(x)), Applied(generated_size), x -> each_of(rounded_type, x),
     x -> sum(Applied(rounded_type), x), x -> _input_check(positive, x[1], x[2]), x -> forward(rounded_type, x[1]), x -> (t = x[1]; count(v -> v > t, x)),
