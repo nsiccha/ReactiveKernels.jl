@@ -207,7 +207,9 @@ function named_in(T, found = Any[], fields = false)
     # Where the type leaves open what it holds: the widest that may be.
     T isa TypeVar && return named_in(T.ub, found, fields)
     T isa Core.TypeofVararg && return named_in(isdefined(T, :T) ? T.T : Any, found, fields)
-    T isa Type && !(T in found) || return found
+    # No value has the type `Union{}`, which stands in the type of empty keywords, and it is below
+    # every other type: asked whether it may be a function, it would say yes.
+    T isa Type && T !== Union{} && !(T in found) || return found
     push!(found, T)
     named = Base.unwrap_unionall(T)
     named isa DataType && !(named <: Type) && foreach(P -> named_in(P, found, fields), named.parameters)

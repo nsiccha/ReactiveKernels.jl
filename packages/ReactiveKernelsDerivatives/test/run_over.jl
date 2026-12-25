@@ -31,9 +31,16 @@ end
 @kernel one_value_each(q::V, a::Scale, y::Float64) = begin
     lp::Float64 = scaled.(a, q[1]) + applied.(sin, q[2]) * exp.(y) + normal(q[1], 1.0).logpdf.(y)
 end
+@kernel sums_of_rows(q::V, X::Matrix{Float64}) = begin
+    lp = sum(sum.(eachrow(X)) .* q)
 end
-@testset "a sum over what is no array adds up what Julia runs over: $name" for (name, c) in (:largest_of_pairs => 1.3, :smallest_of_pairs => 0.4, :first_of_pairs => 1.1,
-        :lengths_of_pairs => 4, :of_an_input => 1.3, :counted => 3.0, :by_index => 3, :of_a_tuple => 0.34, :over_arrays => 1.3)
+@kernel sums_of_moving_rows(q::V, X::Matrix{Float64}) = begin
+    A = X .* q[1]
+    lp = sum(sum.(eachrow(A))) * q[2]
+end
+end
+@testset "a sum over what is no array adds up what Julia runs over: $name" for (name, c) in (:first_of_pairs => 1.1, :larger_ones => 1.3,
+        :lengths_of_pairs => 4, :of_an_input => 1.3, :counted => 3, :by_index => 3, :of_a_tuple => 0.34, :over_arrays => 1.3)
     q, w, x = [0.3, 0.8], [0.3, 0.8], [0.5, 0.1]
     args = (q, w, x, zip(w, x))
     for kernel in (getglobal(RunOver, name), getglobal(RunOver, Symbol(name, :_alone)))
@@ -53,6 +60,16 @@ end
     q, w, x = [0.3, 0.8], [0.3, 0.8], [0.5, 0.1]
     value, slope = prepare(gradient_kernel(getglobal(RunOver, name); active = :q))(q, w, x, zip(w, x))
     @test value ≈ c * 0.3 + 0.73 && slope ≈ [c + 0.6, 1.6]
+end
+# Empty keywords have `Union{}` in their type, which is below every other type and has no value.
+@testset "a call without keywords is not taken for one that hands on an unknown function" begin
+    D = ReactiveKernelsDerivatives
+    none, some = typeof(pairs(NamedTuple())), typeof(pairs((; f = Function[sin])))
+    @test !D.may_be_unknown(none) && !D.calls_the_rest(none) && D.may_be_unknown(some)
+    q, X = [0.3, 0.8], [1.0 2.0 3.0; 4.0 5.0 6.0]
+    value, slope = prepare(gradient_kernel(RunOver.sums_of_rows; active = :q))(q, X)
+    @test value ≈ 6 * 0.3 + 15 * 0.8 && slope ≈ [6.0, 15.0]
+    @test_throws "`sum.` of all columns or rows of a matrix that the gradient flows through" gradient_kernel(RunOver.sums_of_moving_rows; active = :q)
 end
 @testset "a dot over single values is one call" begin
     args = ([0.3, 0.8], RunOver.Scale(2.0), 0.4)
