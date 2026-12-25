@@ -92,11 +92,25 @@ end
 
 # --- a region ----------------------------------------------------------------------
 
+"""
+A copy of the region `r` in its place. The way back adds to a region, and through the
+pass of a loop it may be written twice, each time from the same steps.
+"""
+function replaced!(w::Sweep, r::Region)
+    new = Region(copy(r.names), copy(r.steps), copy(r.results))
+    # In an arm that runs again, the steps that run are those of the builder.
+    lists = filter(list -> any(s -> s === r, list), (w.inside.forward, w.b.steps))
+    isempty(lists) && refuse("a statement with a loop in a place where its reverse has none")
+    foreach(list -> list[findfirst(s -> s === r, list)] = new, lists)
+    made_by!(w.b, new)
+    new
+end
 function hand_back!(w::Sweep, r::Region)
     b = w.b
     given = Any[n in b.active ? total!(w, n) : nothing for n in r.names]
     reached = findall(!isnothing, given)
     isempty(reached) && return
+    w.inside === nothing || (r = replaced!(w, r))
     passing = Set{Symbol}()
     for s in r.steps
         s isa Loop || continue

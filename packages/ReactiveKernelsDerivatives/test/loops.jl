@@ -1206,3 +1206,52 @@ end
         @test_throws ArgumentError slope([0.3, 0.4], [1.0, -6.0])
     end
 end
+
+# A statement of its own inside a pass, as the call of a helper with a loop makes one. The
+# way back through the pass is written twice here, for the factor `q[1]` of the total.
+@testset "loops: a statement with a loop inside a pass" begin
+    D = parentmodule(gradient_kernel)
+    # Arrays filled in the pass, or one number that a loop there adds up.
+    function filled(pass, yi)
+        both = D.filled!(pass, [:root, :twice], (Float64, Float64), D.write!(pass, length, :q)) do body, k
+            x = D.write!(body, getindex, :q, k)
+            Any[D.write!(body, sqrt, x), D.write!(body, *, x, 2)]
+        end
+        D.write!(pass, *, D.write!(pass, sum, both.atoms[2]), yi)
+    end
+    added(pass, yi) = D.region_of!(pass, [:s]) do own
+        only(D.loop!(own, D.write!(own, length, :q), [:s], Any[0.0]) do body, k, held
+            x = D.write!(body, getindex, :q, k)
+            Any[D.write!(body, +, held[1], D.write!(body, *, D.write!(body, *, x, 2), yi))]
+        end)
+    end
+    function slope(statement, factor, q, y)
+        b = D.Builder(LoopKernels)
+        for x in (:q, :y)
+            push!(b.used, x)
+            b.types[x] = Vector{Float64}
+        end
+        push!(b.active, :q)
+        total = D.region_of!(b, [:total]) do inner
+            first_entry = D.write!(inner, getindex, :q, 1)
+            sums = D.loop!(inner, D.write!(inner, length, :y), [:t], Any[0.0]) do pass, position, inside
+                Any[D.write!(pass, +, inside[1], statement(pass, D.write!(pass, getindex, :y, position)))]
+            end
+            factor ? D.write!(inner, *, only(sums), first_entry) : only(sums)
+        end
+        b.forward = false
+        w = D.Sweep(b)
+        D.give!(w, total, 1)
+        D.backwards!(w, copy(b.steps))
+        steps, atoms = D.written(b, D.Block(b.steps, Any[total, D.total!(w, :q)]))
+        f = Base.eval(LoopKernels, Expr(:->, Expr(:tuple, :q, :y), Expr(:block, steps..., Expr(:tuple, atoms...))))
+        Base.invokelatest(f, q, y)
+    end
+    q, y = [4.0, 9.0], [1.0, 0.5]
+    @test all(slope(added, false, q, y) .== (39.0, [3.0, 3.0]))
+    @test all(slope(added, true, q, y) .== (156.0, [51.0, 12.0]))
+    @test all(slope(added, true, q, Float64[]) .== (0.0, [0.0, 0.0]))
+    for factor in (false, true)
+        @test_throws "from every pass" slope(filled, factor, q, y)
+    end
+end
