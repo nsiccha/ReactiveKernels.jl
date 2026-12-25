@@ -117,7 +117,56 @@ sizes_differ(x, y) = throw(DimensionMismatch(
 
 # The cotangent of `x` in `A * x`, given that of the product. Traceable, so that
 # a non-allocating kernel gives the product a buffer.
-ReactiveKernels.@traceable transposed_times(A, c) = transpose(A) * c
+ReactiveKernels.@traceable transposed_times(A, c) =
+    few_entries(A, c) ? column_dots!(zeros(eltype(A), size(A, 2)), A, c) : transpose(A) * c
+# Below these sizes the call of BLAS costs more than the sums.
+few_entries(A, c) = false
+few_entries(A::StridedMatrix{T}, c::StridedVector{T}) where {T<:Union{Float32,Float64}} =
+    size(A, 2) <= 50 && length(A) <= 10_000 && !Base.has_offset_axes(A, c)
+# What `@simd` tells the compiler, that a sum may take several entries at a time, without
+# its calls, which the JavaScript printer does not have. It stands last in the loop.
+macro several_at_a_time()
+    esc(Expr(:loopinfo, Symbol("julia.simdloop")))
+end
+# `out[j] = dot(A[:, j], c)`, four columns at a time. The form that runs on a GPU has a loop of
+# its own (`core_access.jl`): there nothing throws, and the array comes from the arena.
+function column_dots!(out, A, c)
+    size(A, 1) == length(c) || sizes_differ(A, c)
+    j = 1
+    while j + 3 <= length(out)
+        first_ = second = third = fourth = zero(eltype(out))
+        @inbounds for i in 1:length(c)
+            x = c[i]
+            first_ += A[i, j] * x
+            second += A[i, j+1] * x
+            third += A[i, j+2] * x
+            fourth += A[i, j+3] * x
+            @several_at_a_time
+        end
+        out[j] = first_
+        out[j+1] = second
+        out[j+2] = third
+        out[j+3] = fourth
+        j += 4
+    end
+    while j <= length(out)
+        total = zero(eltype(out))
+        @inbounds for i in 1:length(c)
+            total += A[i, j] * c[i]
+            @several_at_a_time
+        end
+        out[j] = total
+        j += 1
+    end
+    out
+end
+# C++ and JAX have a product of their own: their printers never meet the loop.
+printed_as(f, types) = nothing
+printed_as(::typeof(few_entries), types) = ReactiveKernels.TraceableSource((:A, :c), false, @__MODULE__)
+# (`transposed_times` alone calls `column_dots!`, and reads its result only, so that this may leave
+# `out` as it is. The last digits may differ.)
+printed_as(::typeof(column_dots!), types) =
+    ReactiveKernels.TraceableSource((:out, :A, :c), :(transpose(A) * c), @__MODULE__)
 
 # The derivative of `power = x^y` in `y`. A positive power of 0 stays 0, and `0^0` adds 0
 # as in Enzyme. A power of a negative number exists only for whole `y`, so that it has no

@@ -68,4 +68,6 @@ include("loop_sums.jl")
 include("loop_sides.jl")
 include("plates_loop.jl")
 
+__init__() = ReactiveKernels.register_source_provider!(printed_as)
+
 end

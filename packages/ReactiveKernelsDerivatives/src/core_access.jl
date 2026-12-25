@@ -60,7 +60,8 @@ const shifted_logsumexp = RK._rk_logsumexp
 is_input_check(::typeof(RK._input_check)) = true
 
 # In the form that runs on a GPU nothing throws: the call gets a number that
-# says what went wrong. Arrays there have no transposed product of their own.
+# says what went wrong. Arrays there have no transposed product of their own, so that this
+# loop does what `column_dots!` does for Julia's arrays.
 @inline sizes_differ(x::DeviceArray, y) = fail!(x.arena, WRONG_SHAPE)
 @inline sizes_differ(x, y::DeviceArray) = fail!(y.arena, WRONG_SHAPE)
 @inline sizes_differ(x::DeviceArray, y::DeviceArray) = fail!(x.arena, WRONG_SHAPE)
