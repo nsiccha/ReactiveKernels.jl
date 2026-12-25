@@ -35,12 +35,22 @@ function each_column!(b::Builder, each)
     how_many!(b, each), (inner, k, base) -> write!(inner, view, A, (d.f === eachcol ? (every, k) : (k, every))...; base)
 end
 
+# `array[index...]`, in the source or as what a loop runs over.
+function read_at!(b::Builder, array, index...; base = :v)
+    step = matrix_call!(b, getindex, Any[array, index...])
+    step === nothing ? write!(b, getindex, array, index...; base) : step
+end
 # `eachcol(A)[k]`, and an entry of such a column, which is one of `A`: the way back then
 # needs no array for the column.
 function matrix_call!(b::Builder, ::typeof(getindex), args)
     single(a) = (T = atom_type(b, a); T <: Integer && T !== Bool)
     length(args) == 2 && args[1] isa Symbol && single(args[2]) || return nothing
-    columns_in(b, args[1]) === nothing || return last(each_column!(b, args[1]))(b, args[2], :v)
+    # In the cell of a plate, `args[2]` may be a number of each cell.
+    if columns_in(b, args[1]) !== nothing
+        args[2] isa Each && refuse_without_loop("a read of a column or row that each cell of a plate chooses")
+        return last(each_column!(b, args[1]))(b, args[2], :v)
+    end
+    args[2] isa Each && return nothing
     d = get(b.definitions, args[1], nothing)
     d isa Statement && !d.dotted && d.f === view && length(d.args) == 3 && atom_type(b, d.args[1]) <: Matrix || return nothing
     A, i, j = d.args

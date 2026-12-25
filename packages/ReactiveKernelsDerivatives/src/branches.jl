@@ -119,7 +119,10 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
         b.types[name] = T
-        b.forward && (carries(T) || is_followed(T)) && any(a -> is_active(b, a), atoms) && push!(b.active, name)
+        moves = b.forward && any(a -> is_active(b, a), atoms)
+        # Such as `eachrow(A)`: what is read of it later would count as data.
+        moves && !(carries(T) || is_followed(T)) && refuse("a branch that gives a ", T)
+        moves && push!(b.active, name)
         note_axes!(b, name, atoms)
         push!(names, name)
         push!(pairs, atoms)

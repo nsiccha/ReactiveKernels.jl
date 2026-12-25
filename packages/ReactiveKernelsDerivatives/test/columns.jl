@@ -5,12 +5,23 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
 import ReactiveKernelsJS, MutatingFunctions, Enzyme
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
 
 module ColumnLoops
 using ReactiveKernels, LinearAlgebra
 using LogExpFunctions: logsumexp
 const V, M = Vector{Float64}, Matrix{Float64}
-@kernel over_columns(q::V, X::M) = begin
+const V32, M32 = Vector{Float32}, Matrix{Float32}
+in32(x) = x isa Float64 ? Float32(x) : x === :V ? :V32 : x === :M ? :M32 : x === :Float64 ? :Float32 :
+    x isa Expr ? Expr(x.head, map(in32, x.args)...) : x
+"The kernel, and the same with numbers of 32 bits as `name32`, for WebGPU."
+macro both(kernel)
+    short = in32(kernel)
+    call = short.args[end].args[1]
+    call.args[1] = Symbol(call.args[1], 32)
+    esc(Expr(:block, kernel, short))
+end
+@both @kernel over_columns(q::V, X::M) = begin
     A = X .* q[1]
     lp::Float64 = begin
         s = 0.0
@@ -21,7 +32,7 @@ const V, M = Vector{Float64}, Matrix{Float64}
     end
 end
 # The way back needs the row again.
-@kernel with_a_carry(q::V, X::M) = begin
+@both @kernel with_a_carry(q::V, X::M) = begin
     A = X .* q[1]
     lp::Float64 = begin
         s = 0.0
@@ -32,7 +43,7 @@ end
     end
 end
 # Rows with a name, counted and read one at a time.
-@kernel by_number(q::V, X::M) = begin
+@both @kernel by_number(q::V, X::M) = begin
     A = X .* q[1]
     rows = eachrow(A)
     lp::Float64 = begin
@@ -44,7 +55,7 @@ end
     end
 end
 # A row in one arm of a branch.
-@kernel in_an_arm(q::V, X::M) = begin
+@both @kernel in_an_arm(q::V, X::M) = begin
     A = X .* q[1]
     lp::Float64 = begin
         s = 0.0
@@ -54,7 +65,7 @@ end
         s
     end
 end
-@kernel of_data(q::V, X::M) = begin
+@both @kernel of_data(q::V, X::M) = begin
     lp::Float64 = begin
         s = 0.0
         for column in eachcol(X)
@@ -64,7 +75,7 @@ end
     end
 end
 # A matrix that a loop of the same statement fills.
-@kernel filled(q::V, X::M) = begin
+@both @kernel filled(q::V, X::M) = begin
     lp::Float64 = begin
         A = zeros(size(X, 1), size(X, 2))
         for i in 1:size(X, 1), j in 1:size(X, 2)
@@ -77,7 +88,7 @@ end
         s
     end
 end
-@kernel scanned(q::V, X::M) = begin
+@both @kernel scanned(q::V, X::M) = begin
     A = X .* q[1]
     s = scan(eachrow(A); init = 0.0) do carry, row
         next = carry * 0.5 + sum(row) * row[1]
@@ -85,12 +96,39 @@ end
     end
     lp::Float64 = sum(s) * q[2]
 end
-@kernel first_and_second(q::V, X::M) = begin
+@both @kernel first_and_second(q::V, X::M) = begin
     A = X .* q[1]
     rows = eachrow(A)
     lp::Float64 = sum(sin.(first(rows))) + sum(cos.(rows[2])) * q[2]
 end
-const KERNELS = (; first_and_second, over_columns, with_a_carry, by_number, in_an_arm, of_data, filled, scanned)
+@both @kernel over_entries(q::V, X::M) = begin
+    A = X .* q[1]
+    lp::Float64 = begin
+        s = 0.0
+        for row in eachrow(A)
+            for v in row
+                s += sin(v) * q[2]
+            end
+        end
+        s
+    end
+end
+# In the cells of a plate: each chooses its row, and each reads an entry of one row.
+@both @kernel by_the_cell(q::V, X::M) = begin
+    A = X .* q[1]
+    rows = eachrow(A)
+    lp::Float64 = sum(plate(1:size(X, 1)) do k
+        sum(sin.(rows[k])) * q[2]
+    end)
+end
+@both @kernel one_row(q::V, X::M) = begin
+    A = X .* q[1]
+    row = view(A, 2, :)
+    lp::Float64 = sum(plate(1:size(X, 2)) do j
+        sin(row[j]) * q[2] + row[j]
+    end)
+end
+const KERNELS = (; by_the_cell, one_row, over_entries, first_and_second, over_columns, with_a_carry, by_number, in_an_arm, of_data, filled, scanned)
 @kernel of_the_matrix(A::M) = begin
     lp::Float64 = begin
         s = 0.0
@@ -130,6 +168,50 @@ end
         s
     end
 end
+# A branch hands on `eachrow(A)` or `eachrow(X)`. With `c` the gradient flows through its rows.
+@kernel chosen(q::V, X::M, c::Bool) = begin
+    A = X .* q[1]
+    rows = c ? eachrow(A) : eachrow(X)
+    lp::Float64 = sum(rows[1]) * q[2]
+end
+@kernel chosen_by_if(q::V, X::M, c::Bool) = begin
+    A = X .* q[1]
+    lp::Float64 = begin
+        if c
+            columns = eachcol(A)
+        else
+            columns = eachcol(X)
+        end
+        sum(columns[1]) * q[2]
+    end
+end
+@kernel chosen_for_a_loop(q::V, X::M, c::Bool) = begin
+    A = X .* q[1]
+    rows = c ? eachrow(A) : eachrow(X)
+    lp::Float64 = begin
+        s = 0.0
+        for row in rows
+            s += sum(row) * q[2]
+        end
+        s
+    end
+end
+@kernel chosen_for_a_scan(q::V, X::M, c::Bool) = begin
+    A = X .* q[1]
+    rows = c ? eachrow(A) : eachrow(X)
+    s = scan(rows; init = 0.0) do carry, row
+        next = carry + sum(row)
+        next, next
+    end
+    lp::Float64 = sum(s) * q[2]
+end
+@kernel chosen_for_a_plate(q::V, X::M, c::Bool) = begin
+    A = X .* q[1]
+    rows = c ? eachrow(A) : eachrow(X)
+    lp::Float64 = sum(plate(rows) do row
+        sum(row)
+    end) * q[2]
+end
 @kernel dotted(q::V, X::M) = begin
     A = X .* q[1]
     lp::Float64 = sum(sum.(eachrow(A)))
@@ -146,7 +228,7 @@ end
     theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
     input(rows, columns) = ([0.3, -0.4], Float64[sin(i + 2j) for i in 1:rows, j in 1:columns])
     reusing = prepare_nonallocating(g, input(5, 4)...)
-    for args in (input(5, 4), input(2, 1), input(name === :first_and_second ? 2 : 0, 3), input(3, 60))
+    for args in (input(5, 4), input(2, 1), input(name in (:first_and_second, :one_row) ? 2 : 0, 3), input(3, 60))
         value, slope = prepare(g)(args...)
         @test value ≈ f(args...)
         @test close_to(slope, difference(f, args, 1); tolerance = 1e-6)
@@ -155,21 +237,40 @@ end
         @test allocated(reusing, args) == 0
         @test close_to(reusing(args...)[2], slope; tolerance = 1e-13)
     end
-    # The printer has no `logsumexp` of a row, and no `eachrow`, which `first(rows)` counts.
-    if name in (:with_a_carry, :first_and_second)
+    # The printer has no `logsumexp` of a row, no `eachrow`, which `first(rows)` counts, and
+    # no `row[1:n]`, which the plate over the entries of a row reads.
+    if name in (:with_a_carry, :first_and_second, :one_row)
         @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
     elseif ReactiveKernelsJS.default_node() !== nothing
         args = input(4, 3)
         there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
         @test first(there) ≈ f(args...) && last(there) ≈ prepare(g)(args...)[2]
     end
+    # That of WebGPU has no `sum` of a row.
+    args = input(4, 3)
+    g32, args32 = gradient_kernel(getglobal(ColumnLoops, Symbol(name, 32)); active = :q, want = :lp), map(x -> Float32.(x), args)
+    if !(name in (:first_and_second, :in_an_arm, :by_the_cell, :over_entries, :one_row))
+        @test_throws WGSLEmissionError wgsl_source(g32, args32...)
+    else
+        source = wgsl_source(g32, args32...)
+        if rk_wgsl_available(source)
+            got = rk_wgsl_evaluate(source, (; q = args32[1], X = args32[2]), 1)
+            @test all(iszero, got["failures"]) && isapprox(only(got["lp"]), f(args...); rtol = 1e-4) &&
+                isapprox(Float32.(vec(got["q_bar"])), prepare(g)(args...)[2]; rtol = 1e-4)
+        else
+            @warn "no Chrome with WebGPU: the shader was printed and did not run"
+            @test_broken false
+        end
+    end
 end
 @testset "rows of the matrix in `active`" begin
     A = [1.0 2 3; -4 5 6]
     @test prepare(gradient_kernel(ColumnLoops.of_the_matrix; active = :A))(A) == (92, [12 13 12; 14 15 14])
 end
+const CHOSEN = r"a branch that gives a (Row|Column)Slices"
 @testset "columns and rows, refused: $name" for (name, why) in (:writes_an_entry => "a write into `row`",
-        :writes_a_row => "`row .= q[2]`", :writes_the_matrix => "a write into `A`", :dotted => "", :handed_on => "")
+        :writes_a_row => r"a write into `row`|`row \.= q\[2\]`", :writes_the_matrix => "a write into `A`", :dotted => "and it is not known that this only reads it", :handed_on => "the type of the result of `sum` does not follow",
+        :chosen => CHOSEN, :chosen_by_if => CHOSEN, :chosen_for_a_loop => CHOSEN, :chosen_for_a_scan => CHOSEN, :chosen_for_a_plate => CHOSEN)
     @test_throws GradientError gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)
     @test_throws why gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)
 end

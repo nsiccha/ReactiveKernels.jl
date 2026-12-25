@@ -86,8 +86,9 @@
   Enzyme. Of no entries, `maximum(abs, x)` and `maximum(abs2, x)` are 0, as in Julia; the
   others throw the error that Julia throws.
 - A loop or a `scan` may run over `eachcol(A)` or `eachrow(A)`, also where the gradient
-  flows through `A`, and read `eachrow(A)[k]`. Nothing is copied. A write into such a row,
-  or into `A` while a row is there, is refused.
+  flows through `A`, read `eachrow(A)[k]`, and run over the entries of such a row. Nothing
+  is copied. A write into such a row, or into `A` while a row is there, is refused, and so
+  is a branch that gives `eachrow(A)`.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed

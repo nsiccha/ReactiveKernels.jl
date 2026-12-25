@@ -364,8 +364,7 @@ function lower_read!(b::Builder, s::Scope, args)
         i === :(:) && return GlobalRef(Base, :(:))
         lower!(b, inside, with_end(i, args[1], k, length(args) - 1))
     end
-    step = matrix_call!(b, getindex, Any[array; index])
-    step === nothing ? write!(b, getindex, array, index...) : step
+    read_at!(b, array, index...)
 end
 with_end(x, array, k, n) = x
 with_end(x::Symbol, array, k, n) = x !== :end ? x :

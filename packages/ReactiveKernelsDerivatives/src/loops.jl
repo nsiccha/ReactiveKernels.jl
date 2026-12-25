@@ -448,7 +448,7 @@ function each_entry!(b::Builder, each)
     end
     # Of a part of an array too: what goes to its entries goes on to that array.
     T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
-    passes, (inner, k, base) -> write!(inner, getindex, each, k; base)
+    passes, (inner, k, base) -> read_at!(inner, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
 
