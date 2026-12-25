@@ -44,7 +44,15 @@ results[1]
 
 `failures` holds 0 for an item that succeeded, a position in `error_sites(walk)` for a failure the method states, and a negative number when an array operation failed. -1 means that the storage ran out. Where that happens in a call that has a position in `error_sites`, the item reports the position.
 
+An error that the item's code throws, such as `x[r]` with a position outside of `x`, ends only that item on a graphics card. Its number is -9, and the other items give their results. -9 can also mean that the storage ran out first and that the code then read an entry that is not there. Do not use the results of an item with any number but 0. CUDA also prints a line for such an error. Which functions throw depends on the device: `sqrt(-1.0)` does on an NVIDIA card, and gives `NaN` on `CPU()` with KernelAbstractions 0.10. On ordinary arrays without a backend, an error ends `launch!` instead, unless the item had failed before.
+
+## Arrays inside a kernel
+
+A kernel that a method calls writes its arrays into the item's storage. That goes for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, products of matrices and vectors, `sort`, `sortperm`, and, with Statistics loaded, `median` and `quantile`. What a sort needs besides its result is given back at once, and so is what an entry of a `stack` or a comprehension needs, except for the first entry of a `stack`, which tells the size. Where Julia throws, the item fails: -2 for a position or a probability out of range, -3 for shapes that do not fit together, -4 for a median or a quantile of nothing, and -8 for a quantile of entries of which one is NaN.
+
 ## How much storage
+
+An item needs room for what one pass of a loop makes and for what later passes read, not for all passes. That holds for the loops of a method and for a `for` or `while` in the code of a kernel. So measure with a few passes, at least two, and run any number of them. A loop in a kernel keeps everything where its code does not show what is read later: with a list or a `Ref` of arrays, with a name that only some passes give a value and a later one reads, or with a `try` or a function that has a name, as `f = v -> v / i`, in the same statement as the loop. So does a loop inside of a `@traceable` function, until the function returns. Then measure with the most passes. A function that the loop calls must not put its arrays into a global variable for a later pass: the code of the loop does not show that.
 
 `storage_needed` measures one run, so it sees only the branches that run takes. `storage_bound` takes the same arguments and works from the steps: it covers every branch of the method and any number of passes, for arrays of these sizes and with these integers.
 
@@ -107,7 +115,7 @@ launch!(climbing, zeros(Int, 3), climbed, (positions, controls, Shared(target)))
 climbed
 ```
 
-An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. The other derivative kernels run as ordinary Julia: they give the same numbers on ordinary arrays and allocate, and a method that calls one is refused on a device. So does a gradient with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. Give a derivative the arrays of the method as arguments of their own, or in tuples and named tuples: one inside another value, such as `Problem(data)`, is refused.
+An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. The other derivative kernels run as ordinary Julia: they give the same numbers on ordinary arrays and allocate, and a method that calls one is refused on a device. So does a gradient with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. Give a derivative the arrays of the method as arguments of their own, or in tuples and named tuples: with one inside another value, such as `Problem(data)`, a processor runs the method with Julia's own arrays, which it allocates, and a device refuses it.
 
 `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density that is not a kernel. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
 

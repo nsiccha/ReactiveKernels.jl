@@ -241,9 +241,9 @@ struct _LoopInArena{O,R}
     op::O
     rows::R
 end
-_arena_callable(f::_PartitionLoop{T}, recipe) where {T} = _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
+_arena_callable(f::_PartitionLoop{T}, recipe, known) where {T} = _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
 struct _LabelInArena end
-_arena_callable(::_PartitionKnownLabel, recipe) = _LabelInArena()
+_arena_callable(::_PartitionKnownLabel, recipe, known) = _LabelInArena()
 @inline _with_arena(arena, f::Union{_LoopInArena,_LabelInArena}) = _BoundToArena(f, arena)
 @inline (b::_BoundToArena{<:_LoopInArena})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
 # The kernels of its cells, for what they call and for their data.

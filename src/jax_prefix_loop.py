@@ -107,8 +107,10 @@ def _rk_cuda_prefix(run, args, initial):
     try:
         from jax.experimental import pallas
         from jax.experimental.pallas import triton
-    except ImportError:
-        return run(*args)
+    except ImportError:  # JAX 0.12.2 removed it; jax-triton replaces it.
+        triton = None
+        if not _rk_has_triton():
+            return run(*args)
     leaves, arg_tree = jax.tree.flatten(args)
 
     def kernel(*refs):
@@ -118,9 +120,34 @@ def _rk_cuda_prefix(run, args, initial):
             dest[()] = value
 
     outputs = [jax.ShapeDtypeStruct((), jax.typeof(x).dtype) for x in jax.tree.leaves(initial)]
-    call = pallas.pallas_call(kernel, grid=(1,), out_shape=outputs,
-                              compiler_params=triton.CompilerParams(num_warps=1, num_stages=1))
+    if triton is None:
+        call = _rk_triton_loops(kernel, outputs)
+        leaves = [jnp.asarray(x, jax.typeof(x).dtype) for x in leaves]
+    else:
+        call = pallas.pallas_call(kernel, grid=(1,), out_shape=outputs,
+                                  compiler_params=triton.CompilerParams(num_warps=1, num_stages=1))
     return jax.tree.unflatten(jax.tree.structure(initial), call(*leaves))
+
+
+def _rk_triton_loops(kernel, outputs):
+    # jax-triton takes no `jax.vmap`: the loops of a batch are the programs of one kernel.
+    # A leaf is one number for all of them or a vector with one for each.
+    @jax.custom_batching.custom_vmap
+    def loops(*leaves):
+        shape = next((x.shape for x in leaves if x.shape), ())
+        return tuple(_rk_triton_call(kernel, leaves, [jax.ShapeDtypeStruct(shape, o.dtype) for o in outputs]))
+
+    @loops.def_vmap
+    def batch(size, batched, *leaves):
+        inner = next((x.shape[b:] for x, b in zip(leaves, batched) if x.shape[b:]), ())
+        if inner:
+            leaves = [x if not x.shape else
+                      jnp.broadcast_to(x[:, None] if b and x.ndim == 1 else x, (size, *inner)).reshape(-1)
+                      for x, b in zip(leaves, batched)]
+        out = loops(*leaves)
+        return tuple(x.reshape(size, *inner) for x in out), (True,) * len(out)
+
+    return loops
 
 
 # `live` is the condition the loop's code runs under (a branch arm, a plate

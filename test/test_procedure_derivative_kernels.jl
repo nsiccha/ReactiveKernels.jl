@@ -488,8 +488,9 @@ end
 @kernel of_problem(a::Float64, p) = begin
     lp = -sum(abs2, a .- p.y) / 2 + 3a
 end
-# Through such a value the derivative would lack what the density stores, without a sign of it.
-@testset "an array of the method inside another value is refused" begin
+# Through such a value the derivative would lack what the density stores, without a sign of
+# it. The method then runs with Julia's own arrays.
+@testset "an array of the method inside another value" begin
     for derivative in (ad_value_and_gradient_kernel, ad_value_and_pushforward_kernel)
         g, rest = derivative(of_problem, AutoEnzyme(); active = :a, want = :lp), derivative === ad_value_and_gradient_kernel ? () : (1.0,)
         call = FunctionCallee(:call, (a, y) -> g(a, Problem(y), rest...); outputs = 2)
@@ -500,9 +501,12 @@ end
             p = Procedure(:evaluate; inputs = [:a => Float64, :y => V], outputs = (:value, :d), types = (; value = Float64, d = Float64),
                 body = [Call((:value, :d), callee, (:a, :y))])
             @test interpret(p, 2.0, DATA).d ≈ 1.0
-            for y in (DATA, Shared(DATA))
-                @test_throws "holds an array of the method" prepare_nonallocating(p)(2.0, y)
+            for y in (Q, Shared(DATA))
+                same_as_julia(p, (Q[2, :], y), (zeros(3), zeros(3)); named = false, allocates = true)
             end
+            m = prepare_nonallocating(p)
+            m(2.0, DATA)
+            @test occursin("holds an array of the method", sprint(show, m))
         end
     end
 end
@@ -526,8 +530,8 @@ end
     @kernel given(q::V, data::V) = begin
         value, g = by(q, data, slope)
     end
-    p = method(given, [:q => V, :data => V], (:value, :g))
-    @test_throws "name it in that kernel" prepare_nonallocating(p)(Q[:, 1], DATA)
+    # One that is an argument would take its derivative in the storage of the outer one.
+    same_as_julia(method(given, [:q => V, :data => V], (:value, :g)), (Q, Shared(DATA)), (zeros(3), zeros(2, 3)); named = false, allocates = true)
 end
 
 @testset "what is left to ordinary Julia" begin
