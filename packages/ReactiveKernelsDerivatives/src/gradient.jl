@@ -104,11 +104,13 @@ function made_here(b::Builder, c, steps = b.steps)
     any(steps) do s
         s isa Written && return s.new && s.name === c
         s isa Choice || return false
-        # Made in both arms, and handed out once.
+        # Made inside both arms, and handed out once. What an arm hands on from
+        # outside may be handed out there as well.
         k = findfirst(==(c), s.names)
         k !== nothing && all((s.yes, s.no)) do block
             a = block.results[k]
-            a isa Symbol && count(==(a), block.results) == 1 && made_here(b, a, block.steps)
+            a isa Symbol && any(s -> a in results_of(s), block.steps) &&
+                count(==(a), block.results) == 1 && made_here(b, a, block.steps)
         end
     end
 end

@@ -20,13 +20,16 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     recipe_kind(r) === :plate && length(r.outputs) == 1 || return false
     inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
     any(a -> is_active(b, a), inputs) && return false
-    T = result_type(r, Type[atom_type(b, a) for a in inputs])
+    # The kernel converts its result to the type that `r` declares.
+    T = valtype(only(r.outputs))
+    isconcretetype(T) || (T = result_type(r, Type[atom_type(b, a) for a in inputs]))
     kernel = isconcretetype(T) ? kernel_of_recipe(spec, r) : nothing
     kernel === nothing && return false
     name = values[canon_id(p.graph, only(r.outputs).id)] = fresh!(b, only_name(r))
     b.types[name] = T
-    over = Symbol[a for (k, a) in enumerate(inputs) if !(k in plate_parts(r).shared) && is_array(atom_type(b, a))]
-    length(over) == 1 && (b.parent[name] = size_name(b, only(over)))
+    # A tuple beside an array has a say in the number of cells too.
+    over = Any[a for (k, a) in enumerate(inputs) if !(k in plate_parts(r).shared) && !is_number(atom_type(b, a))]
+    length(over) == 1 && is_array(atom_type(b, only(over))) && (b.parent[name] = size_name(b, only(over)))
     push!(b.steps, Written(name, Expr(:call, bound!(b, string("plate_of_", name), kernel), inputs...), false))
     true
 end
@@ -50,7 +53,7 @@ function plate!(b::Builder, r::Recipe, inputs)
         values[id(v)] = a
     end
     if like === nothing
-        # Without an array there is one cell, and its value is a number.
+        # Without an array there is one cell, and the plate is its value.
         foreach(q -> recipe!(b, cell, values, q), cell.recipes)
         return values[id(only(cell.want))]
     end
@@ -66,7 +69,10 @@ function plate!(b::Builder, r::Recipe, inputs)
     for q in each
         without_a_cell!(b, cell, values, q, like) || if_there_is_a_cell!(b, cell, values, [q], like)
     end
-    in_all_cells!(b, values[id(only(cell.want))], size_name(b, like))
+    value = values[id(only(cell.want))]
+    # `in_each.(like, w)` would take the entries of `w` apart, one for each cell.
+    value isa Each || is_number(atom_type(b, value)) || refuse("a plate whose cells give a ", atom_type(b, value))
+    in_all_cells!(b, value, size_name(b, like))
 end
 
 # Every array of a plate has an entry for each cell, also one that meets no other
@@ -113,13 +119,13 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     made = Set{Symbol}(n for s in some.steps for n in results_of(s))
     # What the branch gives: the names inside it, those outside, and what stands
     # for them without a cell.
-    given, names, instead = Symbol[], Symbol[], Any[]
-    function outside(a)
-        a isa Symbol && a in made || return a
-        k = findfirst(==(a), given)
+    given, names, instead = Any[], Symbol[], Any[]
+    is_made(a) = a isa Symbol && a in made
+    function through(a)
+        k = findfirst(x -> x === a, given)
         k === nothing || return names[k]
-        T = b.types[a]
-        name = fresh!(b, a)
+        T = atom_type(b, a)
+        name = fresh!(b, a isa Symbol ? a : :shared)
         b.types[name] = T
         is_active(b, a) && push!(b.active, name)
         push!(instead, without_entries!(none, T, like))
@@ -129,17 +135,19 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     end
     ids = [canon_id(cell.graph, v.id) for q in recipes for v in q.outputs]
     # The core multiplies instead of dividing by `exp(t)` if it sees the `exp`. This
-    # may follow the branch: it never throws, and is 1 for the 0 of an empty plate.
+    # may follow the branch: it never throws. `t` always comes through the branch, also
+    # from outside the plate: without a cell it is 0 there, and `exp(t)` is not infinite.
     powers = Dict{Any,Any}()
     for id in ids
         s = get(b.definitions, whole(values[id]), nothing)
         s isa Statement && s.f === exp && s.name in made && is_number(b.types[s.name]) || continue
-        powers[id] = (s, outside(only(s.args)))
+        powers[id] = (s, through(only(s.args)))
     end
     for id in ids
         haskey(powers, id) && continue
         a = values[id]
-        values[id] = a isa Each ? Each(outside(a.name)) : outside(a)
+        is_made(whole(a)) || continue
+        values[id] = a isa Each ? Each(through(a.name)) : through(a)
         a isa Each && (b.parent[values[id].name] = size_name(b, like))
     end
     if !isempty(names)
@@ -156,6 +164,7 @@ end
 
 # What stands for a value of type `T` where `like` is empty. Nobody reads it.
 function without_entries!(b::Builder, T::Type, like::Symbol)
+    T === Union{} && refuse("work that the cells of a plate share and that always throws")
     is_number(T) && zero(T) isa T && return zero(T)
     if is_array(T) && is_number(eltype(T))
         name = in_all_cells!(b, zero(eltype(T)), like)

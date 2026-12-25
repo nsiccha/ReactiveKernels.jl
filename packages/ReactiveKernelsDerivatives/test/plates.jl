@@ -8,6 +8,7 @@ import Enzyme
 
 module Plates
 using ReactiveKernels
+using LinearAlgebra: dot
 const V, M = Vector{Float64}, Matrix{Float64}
 
 @kernel normal(q::V, y::V) = begin
@@ -217,6 +218,70 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# A plate that no gradient flows through, with a declared result, and one where a
+# tuple decides how many cells there are.
+@kernel declared_data_plate(q::V, y::V) = begin
+    logs::Vector{Float32} = plate(y) do yi
+        log(yi)
+    end
+    lp::Float64 = q[1] * sum(logs)
+end
+@kernel data_plate_with_a_tuple(q::V, y::V, t::NTuple{3,Float64}) = begin
+    logs = plate(y, t) do yi, ti
+        yi > 0 ? log(yi) + ti : ti
+    end
+    lp::Float64 = sum(q .* logs)
+end
+# `exp` inside the cells of a number from outside the plate, and of a constant.
+@kernel outer_log_scale(q::V, y::V) = begin
+    t = q[2]
+    cells = plate(y) do yi
+        (yi - q[1]) * exp(t)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel constant_scale(q::V, y::V) = begin
+    cells = plate(y) do yi
+        (yi - q[1]) * exp(800.0)
+    end
+    lp::Float64 = sum(cells)
+end
+# Cells that give an array all of them share.
+@kernel array_in_each(q::V, y::V) = begin
+    cells = plate(y) do yi
+        q
+    end
+    lp::Float64 = dot(cells, cells)
+end
+@kernel doubled_in_each(q::V, y::V) = begin
+    cells = plate(y) do yi
+        q .* 2
+    end
+    lp::Float64 = dot(cells, cells)
+end
+@kernel array_in_one(q::V, y::Float64) = begin
+    cell = plate(y) do yi
+        q .* yi
+    end
+    lp::Float64 = sum(cell)
+end
+@kernel always_throws(q::V, y::V) = begin
+    cells = plate(y) do yi
+        s = throw(DomainError(1.0, "never"))
+        yi * q[1] + s
+    end
+    lp::Float64 = sum(cells)
+end
+# A branch that hands on an array from outside, which goes elsewhere as well.
+@kernel handed_on(x::V, u::V, flag::Bool) = begin
+    z = flag ? x : 2 .* x
+    lp::Float64 = sum(exp.(z .+ u))
+end
+@kernel handed_on_forward(x::V, u::V, d::V, flag::Bool) = begin
+    t = 2 .* d
+    z = flag ? t : exp.(d)
+    lp::Float64 = sum(x .* z) + sum(u .* t)
+end
 @kernel counts(q::V, k) = begin
     cells = plate(k) do ki
         ki * ki * q[1]
@@ -311,6 +376,7 @@ end
     end
     check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
+    check(Plates.outer_log_scale, [0.3, -0.2], y; name = "`exp` of a number from outside")
     check(Plates.shared_arithmetic, [0.3, -0.2], y; name = "shared arithmetic inside the cells")
     check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
     check(Plates.only_the_entry, toy(4, 0.4); name = "the entry itself")
@@ -326,7 +392,9 @@ end
     check(Plates.weighted, [0.3, -0.2], y, toy(7, 0.1); name = "weighted cells")
     check(Plates.data_plate, [0.3, -0.2], y; name = "a plate of data alone")
     check(Plates.lazy_data_plate, [0.3], y; name = "a plate of data with a branch in each cell")
+    check(Plates.declared_data_plate, [0.3], abs.(y) .+ 1; name = "a plate of data with a declared type", tolerance = 1e-6, js = false)
     # One cell.
+    check(Plates.array_in_one, [0.3, -0.2], 2.0; name = "an array from the only cell", js = false)
     check(Plates.normal, [0.3, -0.2], [0.4]; name = "normal, one cell")
     check(Plates.logistic, toy(2, 0.4), [1], [0.3], [1.0]; name = "logistic, one cell")
     check(Plates.Single.normal, [0.3f0, -0.2f0], Float32.(y); name = "Float32", tolerance = 1.0f-5, js = false, steps = 1e-3)
@@ -370,6 +438,8 @@ end
     end
     @test call(Plates.shared_branch, [Inf, NaN], Float64[], true) == (0.0, [0.0, 0.0])
     @test call(Plates.shared_array, [Inf, 1.0], Int[], Float64[]; types = (; group = Vector{Int})) == (0.0, [0.0, 0.0])
+    @test call(Plates.outer_log_scale, [0.3, 800.0], Float64[]) == (0.0, [0.0, 0.0])
+    @test call(Plates.constant_scale, [0.3], Float64[]) == (0.0, [0.0])
     @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])
     @test_throws BoundsError call(Plates.first_of_another, [0.3], [1.0], Float64[])
     # Then `q` need not have the entries either that the cells would read.
@@ -399,6 +469,15 @@ end
     @test_throws DimensionMismatch call(Plates.unmatched, [0.5], [1.0, 2.0], [1.0, 2.0, 3.0])
     @test_throws DimensionMismatch call(Plates.unmatched, [0.5], [1.0, 2.0], [1.0])
     @test_throws DimensionMismatch call(Plates.one_beside_many, [0.5], [1.0], [1.0, 2.0, 3.0, 4.0, 5.0])
+    # Three cells, though the array has one entry.
+    @test call(Plates.data_plate_with_a_tuple, [1.0, 2.0, 3.0], [2.0], (1.0, 2.0, 3.0))[2] ≈ log(2) .+ [1, 2, 3]
+    @test_throws DimensionMismatch call(Plates.data_plate_with_a_tuple, [1.0], [2.0], (1.0, 2.0, 3.0))
+    # `dot(cells, cells)` counts `q` once for each cell; one entry for each cell would not.
+    @test prepare(Plates.array_in_each)([0.1, 0.2], [1.0, 2.0]) ≈ 2 * 0.05
+    for kernel in (Plates.array_in_each, Plates.doubled_in_each)
+        @test_throws "`cells`: a plate whose cells give a Vector{Float64}" gradient(kernel)
+    end
+    @test_throws GradientError gradient(Plates.always_throws)
     @test_throws "evalpoly" gradient(Plates.whole_array)
     @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
     @test_throws "`cells`" gradient(Plates.lazy)
@@ -411,5 +490,19 @@ end
     for kernel in (Plates.shared_inside, Plates.shared_arithmetic)
         source = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
         @test count(r"\bif\b", source) == 2
+    end
+end
+
+# Who writes into one gradient must not change the other.
+@testset "each gradient is an array of its own" begin
+    x, u, d = [0.1, 0.2], [0.3, -0.4], [0.5, 0.6]
+    for flag in (true, false)
+        z = flag ? x : 2x
+        value, x_bar, u_bar = prepare(gradient_kernel(Plates.handed_on; active = (:x, :u)))(x, u, flag)
+        @test value ≈ sum(exp.(z .+ u)) && u_bar ≈ exp.(z .+ u) && x_bar ≈ (flag ? 1 : 2) .* u_bar
+        @test x_bar !== u_bar
+        value, x_bar, u_bar = prepare(gradient_kernel(Plates.handed_on_forward; active = (:x, :u)))(x, u, d, flag)
+        @test x_bar ≈ (flag ? 2d : exp.(d)) && u_bar ≈ 2d
+        @test x_bar !== u_bar
     end
 end
