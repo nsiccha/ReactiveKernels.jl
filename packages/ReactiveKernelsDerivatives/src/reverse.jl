@@ -272,7 +272,7 @@ function total!(w::Sweep, x::Symbol)
     # one expression.
     new = sum_ === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) : computed_anew(b, x, sum_)
     for (c, index) in by_place(b, eltype(b.types[x]), entries)
-        new = Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
+        new = added(new, c, index)
     end
     name = fresh!(b, string(x, "_bar"))
     b.types[name] = b.types[x]

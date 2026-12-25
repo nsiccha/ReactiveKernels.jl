@@ -12,6 +12,14 @@
   check, also where only the gradient is asked for. Only the arm that is taken
   runs. A name that is not set in every arm, or has another type after each, is
   refused by name when it is read.
+- A branch that gives one number runs once: its derivatives are computed beside it.
+  Before, the arm ran a second time in the reverse.
+- Gradients take less time: what the density or the reverse has computed already is
+  not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
+  `log1mlogistic` and `exp` over a vector run as vector code. The slope of
+  `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- A sum over no entries hands back 0, also where it is multiplied by infinity or
+  divided by 0; the gradient was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`.
 

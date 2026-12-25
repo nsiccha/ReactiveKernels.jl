@@ -38,6 +38,12 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Int
     out
 end
 
+# The same for an entry that is there only if `runs`: one arm of a branch reads it.
+@inline add_if!(out::AbstractVector, runs::Bool, value::Number, index::Integer) =
+    runs ? add_at!(out, value, index) : out
+@inline add_if!(out::AbstractMatrix, runs::Bool, value::Number, i::Integer, j::Integer) =
+    runs ? add_at!(out, value, i, j) : out
+
 # `total`, a sum over `count` entries times something, where 0 entries give 0 whatever
 # that something is.
 @inline unless_empty(total, count) = ifelse(count == 0, zero(total), total)

@@ -1,7 +1,7 @@
 # What the reverse leaves out: a quotient that is multiplied back, a second total,
-# the side of an `ifelse` that is not chosen.
+# the side of an `ifelse` that is not chosen, a second run of a branch.
 
-using ReactiveKernels, ReactiveKernelsDerivatives, Test
+using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 
@@ -56,6 +56,74 @@ end
 @kernel huber(q::V, y::V) = begin
     r = y .- q[1]
     lp = -sum(ifelse.(abs.(r) .< 1, r .^ 2 ./ 2, abs.(r) .- 0.5))
+end
+# --- branches
+@kernel entries(q::V, flag::Bool) = begin
+    lp = 3 * (flag ? tanh(q[1]) * q[2] : q[2]^2)
+end
+@kernel later_factor(q::V, y::V, flag::Bool) = begin
+    s = flag ? sum(tanh.(q .* y)) : sum(q)
+    lp = s * exp(s / 10) + q[1]
+end
+# In `s`, only the size of `w` is known to be that of `q`, and `w` comes later.
+@kernel size_known_later(q::V, y::V, flag::Bool) = begin
+    s = flag ? sum(q[1] .* y) + sum(q .+ 1) : 0.0
+    w = exp.(y)
+    lp = s + sum(w .* q) + sum(q .+ s)
+end
+@kernel gives_an_array(q::V, y::V, flag::Bool) = begin
+    a = flag ? tanh.(q) : q .* y
+    lp = sum(a .* a .* y)
+end
+@kernel in_each_other(q::V, y::V, flag::Bool, other::Bool) = begin
+    s = flag ? (other ? sum(tanh.(q)) * q[1] : q[2]) : (other ? q[1] : sum(q .* y))
+    lp = s^2 + s
+end
+@kernel array_of_branches(q::V, y::V, flag::Bool, other::Bool) = begin
+    a = flag ? q .* (other ? q[1] : sum(tanh.(q))) : q .+ y
+    lp = sum(a .^ 2 .* y)
+end
+@kernel counts_in_a_branch(q::V, k, flag::Bool) = begin
+    lp = flag ? sum(k .* (k .* q)) : q[1] * k[1] * k[1]
+end
+@kernel different_sizes(q::V, y::V, flag::Bool) = begin
+    lp = flag ? sum(q .* y) : q[1]
+end
+# Only one arm reads the entry, and it may not be there when the other one runs.
+@kernel third_or_first(q::V, third::Bool) = begin
+    lp = third ? q[3] * 2 : q[1] * q[1]
+end
+@kernel one_or_none(q::V, k::Int, flag::Bool) = begin
+    lp = flag ? q[k]^2 : 0.5 * length(q)
+end
+@kernel one_of_a_matrix(q::Matrix{Float64}, flag::Bool) = begin
+    lp = 3 * (flag ? q[2, 1]^2 : 1.0)
+end
+@kernel read_by_both(q::V, flag::Bool) = begin
+    lp = exp(q[1]) * (flag ? q[2] * q[1] : q[1] + tanh(q[2]))
+end
+@kernel one_arm_throws(q::V, flag::Bool) = begin
+    lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
+end
+@kernel two_results(q::V, y::V, flag::Bool) = begin
+    lp = begin
+        if flag
+            a = q[1] * q[1]
+            b = sum(tanh.(q .* y))
+        else
+            a = q[2]
+            b = a * 3
+        end
+        a * b + a
+    end
+end
+end
+module Shorter32
+using ReactiveKernels
+const V = Vector{Float32}
+@kernel branch(q::V, y::V, flag::Bool) = begin
+    s = flag ? q[1] : sum(ifelse.(q .> 0, q .^ 2 ./ 2, 0.1f0 .* y))
+    lp::Float32 = 3 * s * s
 end
 end
 
@@ -154,4 +222,61 @@ end
     g = prepare(gradient_kernel(Shorter.one_side; active = :x))
     @test last(g([0.0, 4.0, 0.0], [2.0, -1.0, 0.5])) == [3 + 1, -0.25, 3 + 1]
     @test agrees(Shorter.huber, [0.2], [0.5, 3.0, -2.0]) && agrees(Shorter.huber, [0.2], Float64[])
+end
+
+@testset "a branch runs once" begin
+    q, y = [0.3, -0.7, 1.1], [0.2, 0.9, -0.4]
+    for flag in (true, false)
+        @test agrees(Shorter.entries, q, flag)
+        @test agrees(Shorter.later_factor, q, y, flag) && agrees(Shorter.later_factor, q[1:1], y[1:1], flag)
+        @test agrees(Shorter.size_known_later, q, y, flag)
+        @test agrees(Shorter.gives_an_array, q, y, flag)
+        for other in (true, false)
+            @test agrees(Shorter.in_each_other, q, y, flag, other)
+            @test agrees(Shorter.array_of_branches, q, y, flag, other)
+        end
+        for K in (UInt8, Int32)
+            k = K[K === UInt8 ? 200 : 50_000, 3, 7]
+            g = prepare(gradient_kernel(Shorter.counts_in_a_branch; active = :q, types = (; k = Vector{K})))
+            @test last(g(q, k, flag)) == (flag ? Float64.(k) .^ 2 : [Float64(k[1])^2, 0.0, 0.0])
+        end
+        q32, y32 = Float32.(q), Float32.(y)
+        value, slopes = prepare(gradient_kernel(Shorter32.branch; active = :q))(q32, y32, flag)
+        s = flag ? q32[1] : sum(ifelse.(q32 .> 0, q32 .^ 2 ./ 2, 0.1f0 .* y32))
+        @test value isa Float32 && slopes isa Vector{Float32}
+        @test slopes ≈ 6s .* (flag ? Float32[1, 0, 0] : ifelse.(q32 .> 0, q32, 0.0f0))
+    end
+    later = source_of(gradient_kernel(Shorter.later_factor; active = :q))
+    @test count("tanh", later) == 1
+    # A single entry read in a branch comes back as a number.
+    @test count("zero", source_of(gradient_kernel(Shorter.entries; active = :q))) == 1
+    different = prepare(gradient_kernel(Shorter.different_sizes; active = :q))
+    @test_throws DimensionMismatch different([1.0], y, true)
+    @test last(different([1.0], y, false)) == [1.0]
+end
+
+@testset "an entry that only one arm reads" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    @test slopes(Shorter.third_or_first, [0.5], false) == [1.0]
+    @test slopes(Shorter.third_or_first, [0.5, 0.1, 0.2], true) == [0.0, 0.0, 2.0]
+    @test_throws BoundsError slopes(Shorter.third_or_first, [0.5], true)
+    @test_throws BoundsError slopes(Shorter.third_or_first, Float64[], false)
+    @test slopes(Shorter.one_or_none, Float64[], 1, false) == Float64[]
+    @test slopes(Shorter.one_or_none, [0.5, 0.25], 7, false) == [0.0, 0.0]
+    @test slopes(Shorter.one_or_none, [0.5, 0.25], 2, true) == [0.0, 0.5]
+    @test slopes(Shorter.one_of_a_matrix, [1.0 2.0], false) == [0.0 0.0]
+    @test slopes(Shorter.one_of_a_matrix, [1.0 2.0; 3.0 4.0], true) == [0.0 0.0; 18.0 0.0]
+    @test !occursin("add_if!", source_of(gradient_kernel(Shorter.read_by_both; active = :q)))
+    @test_throws ArgumentError slopes(Shorter.one_arm_throws, [0.5, 0.25], false)
+    @test slopes(Shorter.one_arm_throws, [0.5, 0.25], true) == [0.0, 1.0]
+    for flag in (true, false)
+        @test agrees(Shorter.read_by_both, [0.3, 0.7], flag)
+        @test agrees(Shorter.two_results, [0.3, -0.7], [0.2, 0.9], flag)
+    end
+    if ReactiveKernelsJS.default_node() !== nothing
+        source = ReactiveKernels.js_source(gradient_kernel(Shorter.third_or_first; active = :q); name = :f)
+        for args in (([0.5], false), ([0.5, 0.1, 0.2], true))
+            @test last(only(ReactiveKernels.js_run(source, :f, [args])).value) == slopes(Shorter.third_or_first, args...)
+        end
+    end
 end
