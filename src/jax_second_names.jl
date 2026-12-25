@@ -2826,8 +2826,9 @@ function _jax_same_places(s, ex, depth = 0)
     named(a) = _jax_one_spelling(s, a) !== nothing
     if ex isa Symbol
         values = get(s.values, ex, Any[])
-        own = ex in s.parameters || ex in s.bound || haskey(s.stored, ex) || haskey(s.inner, ex)
-        return own || length(values) != 1 ? none : again(only(values))
+        own = ex in s.parameters || ex in s.bound || haskey(s.inner, ex)
+        own || length(values) != 1 || return haskey(s.stored, ex) ? _jax_places_after_puts(s, ex, only(values)) : again(only(values))
+        return none
     elseif ex.head === :block
         k = findlast(a -> !(a isa LineNumberNode), ex.args)
         return k === nothing ? none : again(ex.args[k])
@@ -2872,6 +2873,26 @@ function _jax_same_places(s, ex, depth = 0)
         k = findfirst(==(a), names)
         union!(found, k !== nothing && k <= length(given) ? again(given[k]) : _jax_same_places(inside, a, depth + 1))
     end
+    found
+end
+# The same of the list `r`, which was `made` and into which stores put arrays.
+function _jax_places_after_puts(s, r, made)
+    Meta.isexpr(made, :vect) && !_any_of(a -> Meta.isexpr(a, :...), made.args) && Meta.isexpr(s.source, :block) || return Tuple{Int,Int}[]
+    entries, elsewhere = Any[_jax_one_spelling(s, a) for a in made.args], Any[]
+    for statement in s.source.args, put in _jax_puts_into!(Any[], statement, r)
+        v = _jax_one_spelling(s, put.args[2])
+        i = Meta.isexpr(put.args[1], :ref, 2) ? put.args[1].args[2] : nothing
+        if put === statement && i isa Int && i in eachindex(entries)
+            entries[i] = v
+        else
+            v === nothing && continue
+            # A loop puts it at several places, unless each pass has one of its own.
+            own = put !== statement && !isdisjoint(_jax_all_symbols!(Set{Symbol}(), Expr(:tuple, v)), _jax_bound_names!(Set{Symbol}(), statement))
+            own || push!(elsewhere, v, (put === statement ? () : (v,))...)
+        end
+    end
+    found = Tuple{Int,Int}[(i, j) for (i, a) in enumerate(entries) for (j, b) in enumerate(entries) if i != j && a !== nothing && a == b]
+    _any_of(((k, v),) -> _any_of(==(v), entries) || _any_of(==(v), elsewhere[1:k-1]), collect(enumerate(elsewhere))) && push!(found, (0, 0))
     found
 end
 _jax_flattened(lists) = Any[a for list in lists for a in list.args]
@@ -4333,6 +4354,12 @@ function _jax_names_links(w, name::Symbol, ex)
             names = [Symbol("element ", k) for k in eachindex(rest)]
             return _jax_names_links(w, name, Expr(:comprehension, Expr(:generator, Expr(:call, a, names...),
                 [Expr(:(=), n, over) for (n, over) in _zip(names, rest)]...)))
+        elseif f === ntuple && length(rest) == 1
+            # `ntuple(k -> a, Val(2))` is `(a, a)`.
+            n = only(rest)
+            Meta.isexpr(n, :call, 2) && n.args[1] in (:Val, QuoteNode(Val)) && (n = n.args[2])
+            return _jax_names_links(w, name, n isa Int && 0 <= n <= 16 ? Expr(:tuple, (Expr(:call, a, k) for k in 1:n)...) :
+                Expr(:comprehension, Expr(:generator, Expr(:call, a, Symbol("element 1")), Expr(:(=), Symbol("element 1"), Expr(:call, :(:), 1, n)))))
         elseif f === fill || f === filter || f === reverse || f === repeat
             return f === fill || f === repeat ? _jax_vector_links(w, name, Any[f === fill || !Meta.isexpr(a, :vect) ? Expr(:vect, a) : a], true, true) :
                 _jax_vector_links(w, name, Any[last(ex.args)])
@@ -4357,6 +4384,14 @@ function _jax_names_links(w, name::Symbol, ex)
         if f === get && length(rest) == 2 && first(rest) isa QuoteNode
             # The field of a record, or what stands in for it.
             return map(_jax_unsure, _JaxLink[_jax_names_links(w, name, Expr(:., a, first(rest))); _jax_names_links(w, name, last(rest))])
+        elseif f === get && length(rest) == 2
+            # An entry of a list, or what stands in for it.
+            i, instead = rest
+            Meta.isexpr(a, :vect) && i isa Int && !_any_of(b -> Meta.isexpr(b, :...), a.args) &&
+                return _jax_names_links(w, name, i in eachindex(a.args) ? a.args[i] : instead)
+            return map(_jax_unsure, _JaxLink[_jax_vector_links(w, name, Any[a]); _jax_names_links(w, name, instead)])
+        elseif _any_of(g -> g === f, _JAX_WRAPPERS)
+            return link(:other, a, Any[], nothing; sure = false)
         elseif f === something || f === coalesce
             # The first that is there.
             there = filter(b -> b !== :nothing && b !== nothing && b !== :missing, Any[a; rest])
@@ -4379,6 +4414,9 @@ function _jax_names_links(w, name::Symbol, ex)
     end
     _JaxLink[]
 end
+# What wraps an array and reads its memory. No statement hands a store on to one.
+const _JAX_WRAPPERS = (Diagonal, Symmetric, Hermitian, UpperTriangular, LowerTriangular, UnitUpperTriangular,
+                       UnitLowerTriangular, PermutedDimsArray)
 # Whether each step of a comprehension, whose variable is `_JAX_SOME_ENTRY`, has
 # an array of its own: `view(a, :, k)`, `rows[k + 1]` or `vec(rows[k])`.
 function _jax_own_entry(w, ex)
@@ -4432,7 +4470,24 @@ end
 function _jax_returned_links(w, name, f, ex, field = nothing)
     positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
     any(a -> Meta.isexpr(a, :...), positional) && return _JaxLink[]
+    # `same(a)` of `same(u) = u` is `a`.
+    k = field === nothing ? _jax_gives_back(w.returned, f, w.memo, length(positional)) : 0
+    k == 0 || return _jax_names_links(w, name, positional[k])
     _jax_result_links(w, name, _jax_returned_arguments!(w.returned, f, w.memo), positional, field, _jax_given_keywords(ex.args[2:end]))
+end
+# The position of the argument, of `count`, that `f` does nothing with but return it; 0 for none.
+_jax_gives_back(returned, f, memo, count) = get!(returned, (f, :gives_back, count)) do
+    sources = _jax_has_source(returned, f) ? _jax_sources_of(returned, f, memo) : ()
+    length(sources) == 1 && last(only(sources)) !== nothing && length(first(only(sources))) == count || return 0
+    names, s = only(sources)
+    value = s.source
+    while Meta.isexpr(value, :block)
+        items = filter(a -> !(a isa LineNumberNode), value.args)
+        length(items) == 1 || return 0
+        value = only(items)
+    end
+    Meta.isexpr(value, :return, 1) && (value = value.args[1])
+    something(findfirst(n -> n === value, names), 0)
 end
 # `found` are the arguments a result may share, as `_jax_returned_arguments!` has them: the
 # position of each, or the name of a keyword.
@@ -4452,7 +4507,7 @@ function _jax_result_links(w, name, found, positional, field = nothing, keywords
         end
         push!(links, key === nothing || field !== nothing ?
             _JaxLink(name, part, :other, Any[], nothing, part, false) :
-            _JaxLink(part, name, :field, Any[key], key isa Int ? Expr(:ref, name, key) : Expr(:., name, key), name, false))
+            _JaxLink(part, name, :field, Any[key], key isa Int ? Expr(:ref, name, key) : Expr(:., name, key), name, false, true))
     end
     links
 end
