@@ -1445,8 +1445,7 @@ end
     # module is the same program for every data length.
     @test !occursin(r"^\s*for "m, text)
     loop = string(jax_source(jax_loop; have = (:rho, :R, :kappa), want = :s))
-    @test occursin("jax.lax.fori_loop(", loop)
-    @test occursin(".at[", loop)
+    @test occursin("_rk_recurring_rows(position", loop) && occursin("jax.lax.scan(", loop)
     @test !occursin(r"^\s*for "m, loop)
     generators = string(jax_source(jax_generators; have = (:w, :x), want = :t))
     # Elements of one expression are `lambda`s, named nowhere (RK 0.1.246).
@@ -1831,7 +1830,7 @@ end
     R = [[0.5, 1.0], [2.0], [0.1, 0.2, 0.3]]
     flat = jax_source(jax_prep_flat; have = (:a, :R), want = :total, data = (; R))
     @test "R_flat" in first.(flat.functions[2].inputs)
-    @test occursin("jnp.nonzero(", string(flat))
+    @test occursin(r"flat = _rk_located_entries\(\w+, R_flat, ", string(flat))
     xr = [0.5, -1.0, 2.0, 3.5, 0.2, 1.1]
     reshaped = jax_source(jax_prep_reshapes; have = (:a, :x), want = :total, data = (; x = xr))
     host_reshape = split(split(string(reshaped), "def prepare_data")[2], "\ndef kernel")[1]

@@ -52,6 +52,7 @@ const SITE_PAGES = [
         "JAX matrices of varying size" => "jax-matrices.md",
         "Integers in JAX data" => "jax-data.md",
         "JAX host preparation" => "jax-host.md",
+        "Data-only parts of a statement in JAX" => "jax-prepared-parts.md",
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",
         "Positions and truth values along a dimension" => "reductions-along-a-dimension.md",
