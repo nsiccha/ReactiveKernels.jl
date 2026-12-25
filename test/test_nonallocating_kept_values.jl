@@ -431,3 +431,45 @@ end
         @test isequal(kept(y, b, [4, 4]), plain(y, b, [4, 4]))
     end
 end
+
+# A branch that gives several names, one arm of which never returns: the names have the
+# types of the other arm, so the arrays of the loop are kept.
+kv_stop(v) = throw(DomainError(v, "too large"))
+kv_after(total, check) = total
+for (name, arm) in ((:kv_by_error, :(error("too large"))), (:kv_by_message, :(error("too large: ", v))),
+                    (:kv_by_throw, :(throw(DomainError(v, "too large")))), (:kv_by_helper, :(kv_stop(v))))
+    @eval @kernel $name(y::Vector{Float64}) = lp = begin
+        kept = zeros(Float64, length(y))
+        s = 0.0
+        check = nothing
+        for k in 1:length(y)
+            v = y[k]
+            (c, w) = if v < 5
+                (nothing, v)
+            else
+                $arm
+            end
+            kept[k] = w * s
+            s = s + v
+            check = c
+        end
+        r = 0.0
+        for k in 1:length(y)
+            r += kept[k]
+        end
+        kv_after(r, check)
+    end
+end
+@testset "an arm that never returns has no type (kernel $k)" for (k, kernel) in
+        enumerate((kv_by_error, kv_by_message, kv_by_throw, kv_by_helper))
+    plain = prepare(kernel; want = :lp)
+    for n in (0, 1, 4, 400)
+        y = [sin(1.0i) for i in 1:n]
+        kept = prepare_nonallocating(kernel, y; want = :lp)
+        @test kept(y) == plain(y)
+        @test kv_bytes(kept, y) == 0
+        # The arm still throws what it threw.
+        n > 1 && @test_throws (k <= 2 ? ErrorException : DomainError) kept([y[1:end-1]; 6.0])
+        @test kept(y) == plain(y)
+    end
+end
