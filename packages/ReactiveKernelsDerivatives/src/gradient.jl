@@ -56,12 +56,13 @@ A number that a loop or a `scan` carries has one type in every pass. Where it st
 an `Int` and a pass makes a `Float64` of it, as `s = 0` in a sum, it is a `Float64` from
 the start. That differs from the kernel only for whole numbers above 2^53, or 2^24 where
 it becomes a `Float32`, where whole numbers overflow, and in the sign of a zero, as in
-`atan(-s, -1.0)`. Where a pass goes by the type of such a number, as `c === 0`, a
-function with a method of its own for `Int` or a function that the gradient does not
-know, the loop is refused. A start of another type that a pass changes is refused, such
-as `c = 0xff`, and so is one of 32 bits, such as `c = 1f0`, unless it is 0 and every step
-that reads it computes with a number of 64 bits. A loop over the entries of `x` that
-writes into all of `x`, as in `x .= 2 .* x`, is refused too.
+`atan(-s, -1.0)`. After a loop without a pass the kernel still has the `Int`, and the
+gradient kernel the `Float64` of the same value. Where a pass goes by the type of such a
+number, as `c === 0`, a function with a method of your own or a function that the
+gradient does not know, the loop is refused. A start of another type that a pass changes
+is refused, such as `c = 0xff`, and so is one of 32 bits, such as `c = 1f0`, unless it
+is 0 and every step that reads it computes with a number of 64 bits. A loop over the
+entries of `x` that writes into all of `x`, as in `x .= 2 .* x`, is refused too.
 
 A factor that all entries share is multiplied with the sum over the entries, not with
 each entry. With `n` entries the slope can therefore be infinite or `NaN` where a number
