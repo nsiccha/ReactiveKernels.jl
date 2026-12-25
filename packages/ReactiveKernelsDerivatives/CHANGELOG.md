@@ -38,10 +38,9 @@
   holds. The `logpdf`, `logcdf` and `logccdf` of the laws in
   ReactiveKernelsDistributionKernels work this way. A function that calls itself,
   writes into its arguments or hands out the bits of a number is refused by name. So
-  is a tuple or a `Ref` beside an array under a dot. Bits that go on in a
-  floating-point number or in a text are not followed. On Julia 1.11 and
-  later a function of your own that gives whole numbers from what the gradient flows
-  through is refused, as its code is read on 1.10 only.
+  is a tuple or a `Ref` beside an array under a dot. On a Julia
+  version later than 1.13, a function that gives whole numbers from what the gradient
+  flows through is refused, unless it reads only a shape, such as `length`.
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.

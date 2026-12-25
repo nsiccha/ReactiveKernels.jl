@@ -229,10 +229,40 @@ end
         reinterpret(Float64, i) * 2.0
     end
 end
+# Each in a statement of its own, whose result is a whole number.
+@kernel bits_in_a_statement(q::Vector{Float64}) = begin
+    i = bits_two_calls_away(q[1])
+    lp = reinterpret(Float64, i) * q[2]
+end
+@kernel bits_of_a_sum(q::Vector{Float64}) = begin
+    i = begin
+        s = 0.0
+        for x in q
+            s += x
+        end
+        reinterpret(Int64, s)
+    end
+    lp = reinterpret(Float64, i) * q[2]
+end
 halves(x) = reinterpret(Tuple{UInt32,UInt32}, x)
 @kernel bits_in_halves(q::Vector{Float64}) = begin
     h = halves(q[1])
     lp = reinterpret(Float64, h) * q[2]
+end
+@kernel read_from_a_text(q::Vector{Float64}) = begin
+    lp = parse(Float64, string(q[1])) * q[2]
+end
+@kernel read_from_one_of_two(q::Vector{Float64}) = begin
+    lp = parse(Float64, q[1] > 0 ? string(q[1]) : "1.0") * q[2]
+end
+# A text that no moving number is in.
+@kernel read_from_the_data(q::V, y::V) = begin
+    lp = parse(Float64, string(round(y[1]))) * q[2]
+end
+# A text in the message of an error.
+says_what(x, s) = s > 0 ? x * s : throw(DomainError(s, "the scale is $s"))
+@kernel text_of_an_error(q::V, y::V) = begin
+    lp = says_what(q[1], q[2])
 end
 # A call of C, about which nothing is known.
 rounded_in_c(x) = ccall(:lrint, Clong, (Cdouble,), x)
