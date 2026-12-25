@@ -59,6 +59,7 @@ Whatever is not known here counts as handing them out, also an error while the c
 The trail ends in a floating-point number that is made from the bits, as every `log`
 makes one, though all 32 bits of a `Float32` fit into a `Float64`. A function outside
 of Julia itself that asks for the bits is therefore refused whatever it does with them.
+`author_reads_bits` says which functions that does not reach.
 """
 function takes_bits(sig)
     f = called_function(sig)
@@ -84,6 +85,10 @@ Whether a function outside of Julia itself, the called one or one that it calls 
 hands on, applies a reader of bits to a floating-point value or is given bits by a
 function of Julia's. What it does with them then does not matter. The code is read
 before functions are inlined, where a step still shows whose source it is from.
+
+Not read is a method that the author adds to one of Julia's functions for a type of
+their own, such as `Base.Float64(x::Mine)`, where Julia's code calls it, as `sum` does.
+If it puts the bits into a floating-point number, the answer is `false` all the same.
 
 `here` is `false` for a function that is handed on, such as the body of a
 comprehension. Julia calls it later, and the types of its arguments are not known here.
@@ -146,9 +151,16 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
                 return true
             continue
         end
-        # A text is left to the bits' way, which leaves out what stands before an error.
-        here && moves && !(wide(code.ssavaluetypes[i]) <: Union{Bool,AbstractFloat,Nothing,AbstractString,Array{<:AbstractFloat}}) &&
-            !(values[1] in ONLY_PICKS) && takes_bits(callee) && return true
+        here && moves && !(values[1] in ONLY_PICKS) || continue
+        result = wide(code.ssavaluetypes[i])
+        if result === Any
+            # On the way to an error Julia 1.10 and 1.11 do not work out the types here.
+            found = Base.code_typed_by_type(callee; optimize = false)
+            isempty(found) || (result = reduce(Base.typejoin, Any[wide(last(c)) for c in found]))
+        end
+        # A text or an error is left to the bits' way, which leaves out what stands before an error.
+        result <: Union{Bool,AbstractFloat,Nothing,AbstractString,Exception,Array{<:AbstractFloat}} ||
+            !takes_bits(callee) || return true
     end
     false
 end
@@ -167,6 +179,9 @@ is_constant(code::Core.CodeInfo) = length(code.code) == 1 && only(code.code) isa
 "Whether a value of type `T` can be a function, or a type, that is not Julia's own."
 function of_the_author(T)
     T isa DataType && T <: Type && length(T.parameters) == 1 && (T = only(T.parameters))
+    # One of two, as in `(c ? f : g)(x)`: the compiler takes such a call apart, so the bits' way does not stop at it.
+    T isa Union && return any(of_the_author, Base.uniontypes(T))
+    T = Base.unwrap_unionall(T)
     T isa DataType && !of_julia(parentmodule(T))
 end
 "The function that a call with the signature `sig` calls, or `nothing` if it holds data."
