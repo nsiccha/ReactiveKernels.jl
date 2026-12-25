@@ -974,6 +974,57 @@ end
         s
     end
 end
+# A loop over an array that moves, whose size does not.
+@kernel over_a_dotted_array(q::V, x::V) = begin
+    mu = q[1] .+ q[2] .* x
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += sin(mu[i]) * x[i]
+        end
+        s
+    end
+end
+@kernel up_to_its_length(q::V, x::V) = begin
+    mu = q[1] .+ q[2] .* x
+    lp::Float64 = begin
+        s = 0.0
+        for i in 1:length(mu)
+            s += mu[i]^2
+        end
+        s
+    end
+end
+@kernel up_to_its_columns(q::V, x::V) = begin
+    A = (x .* x') .* q[1] .+ q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for j in 1:size(A, 2)
+            s += A[1, j]^2 * x[j]
+        end
+        s
+    end
+end
+@kernel size_by_input(q::V) = begin
+    mu = q[2] .+ zeros(round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]
+        end
+        s
+    end
+end
+@kernel axis_by_input(q::V, x::V) = begin
+    A = q[2] .* x
+    lp::Float64 = begin
+        s = 0.0
+        for i in 1:size(A, round(Int, q[1]))
+            s += q[2]
+        end
+        s
+    end
+end
 end
 
 const LK = LoopKernels
@@ -1052,6 +1103,7 @@ const LOOPS = [
             LK.one_sum_then_function, LK.active_factor, LK.function_in_each_pass,
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
+    ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
 ]
 moved_by(x::Number, i, h) = x + h
 moved_by(x::Array, i, h) = (x = copy(x); x[i] += h; x)
@@ -1157,6 +1209,8 @@ end
     @test occursin("number of passes depends", message(LK.counted_by_input))
     @test occursin("number of passes depends", message(LK.chosen_by_input))
     @test occursin("number of passes depends", message(LK.counts_entries))
+    @test occursin("number of passes depends", message(LK.size_by_input))
+    @test occursin("number of passes depends", message(LK.axis_by_input))
     for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
         @test message(kernel) != "nothing"
     end

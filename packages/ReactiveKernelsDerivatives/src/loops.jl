@@ -456,7 +456,9 @@ function size_reads_active(b::Builder, a, seen)
     s isa Region && return sizes(s.results[k] for k in findall(==(a), s.names))
     s isa Statement || return reads_active(b, a, seen)
     is_array(b.types[a]) || return reads_active(b, a, seen)
-    (s.dotted || any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes))) && return sizes(s.args)
+    # A number under a dot has no size: `q[1] .+ q[2] .* x` has that of `x`.
+    s.dotted && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
+    any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes)) && return sizes(s.args)
     s.f === getindex && return sizes(s.args[2:end])
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
