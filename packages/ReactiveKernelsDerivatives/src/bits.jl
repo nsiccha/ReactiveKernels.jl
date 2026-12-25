@@ -40,20 +40,17 @@ Whether a call with the signature `sig` hands out the bits of a floating-point
 number, itself or in what it calls: in its result, or in something it writes into.
 Whatever is not known here counts as handing them out, also an error while the code is read.
 
-The trail ends in three places, and the answer is no although the bits go on:
+The trail ends in two places, and the answer is no although the bits go on:
 - in a floating-point number made from them, as every `log` makes one. All 32 bits of
   a `Float32` fit into a `Float64`.
 - in a text. It is taken for the message of an error, also where `parse` reads it.
-- in an argument. A function that is given bits and keeps them where only a later
-  call finds them, such as a global, is not seen. Something that is handed to it
-  beside the bits is taken for written.
 """
 function takes_bits(sig)
     f = called_function(sig)
     f in SIZES_AND_PLACES && all(T -> T <: Union{Array,Integer}, sig.parameters[2:end]) && return false
     CAN_READ_CODE || return true
     # Again until a function that comes back to itself has the same answer twice.
-    known = Dict{Any,Symbol}()
+    known = Dict{Tuple{Any,Bool},Symbol}()
     try
         while true
             before = copy(known)
@@ -69,12 +66,14 @@ end
 called_function(sig) = sig isa DataType && !isempty(sig.parameters) && isdefined(sig.parameters[1], :instance) ?
     sig.parameters[1].instance : nothing
 "`:nowhere`, `:result`, or `:memory` where the call may write bits into something."
-function where_bits_go(sig, known, seen)
-    before = get(known, sig, :nowhere)
-    (sig in seen || before === :memory) && return before
-    push!(seen, sig)
-    now = bits_leave(sig, known, seen)
-    known[sig] = now === :nowhere ? before : now
+function where_bits_go(sig, known, seen, handed::Bool = false)
+    # A function that is handed bits is read again, with its whole numbers taken for them.
+    key = (sig, handed)
+    before = get(known, key, :nowhere)
+    (key in seen || before === :memory) && return before
+    push!(seen, key)
+    now = bits_leave(sig, known, seen, handed)
+    known[key] = now === :nowhere ? before : now
 end
 
 # The steps after which nothing but an error can come. Julia does not infer their types.
@@ -95,7 +94,7 @@ function before_an_error(code)
     BitSet(i for k in eachindex(blocks) if ends[k] for i in blocks[k].stmts.start:blocks[k].stmts.stop)
 end
 
-function bits_leave(sig, known, seen)
+function bits_leave(sig, known, seen, handed)
     # Sorting compares numbers by their bits, and gives only an order.
     called = Base._which(sig; raise = false)
     called !== nothing && called.method.module === Base.Sort && return :nowhere
@@ -123,7 +122,7 @@ function bits_leave(sig, known, seen)
     end
     # The steps whose value is made of bits.
     made = falses(length(types))
-    bits(x) = x isa Core.SSAValue && made[x.id]
+    bits(x) = x isa Core.SSAValue ? made[x.id] : handed && x isa Core.Argument && x.n > 1 && holds_bits(type_of(x))
     # Where the bits go that the step `s` of type `T` has or takes.
     function goes(s, T)
         s isa Core.PiNode && return bits(s.val) ? :result : :nowhere
@@ -142,7 +141,7 @@ function bits_leave(sig, known, seen)
             instance = s.args[1]::Core.MethodInstance
             called = Base._which(instance.specTypes; raise = false)
             called !== nothing && called.method === instance.def || return :memory
-            inside = where_bits_go(instance.specTypes, known, seen)
+            inside = where_bits_go(instance.specTypes, known, seen, given)
             return inside === :nowhere && given ? :result : inside
         elseif s.head === :foreigncall
             name = value_of(s.args[1])
