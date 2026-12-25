@@ -202,13 +202,17 @@ const _LOGRISING_SHORT_MAX = _logrising_short_max()
     _logrising_product_domain(a, m) &
         ((m <= _logrising_short_max()) | (a >= _logrising_stirling_min()))
 
-# The expansion holds for any finite count m >= 0 once both a and a + m are
-# at least _LOGRISING_STIRLING_MIN; whole counts are not required. It takes
-# what `_logrising_large_domain` leaves: a fractional count, and a shape of a
-# number type that has no large-shape threshold of its own.
+# The expansion holds for any finite count once both a and a + m are at least
+# _LOGRISING_STIRLING_MIN; whole counts are not required. A count below zero
+# is taken down to half the shape: there the two log-gammas lose the increment
+# as they do for a count above zero, and further down `log1p(m / a)` loses the
+# slope while the two log-gammas are accurate. It takes what
+# `_logrising_large_domain` leaves: a fractional count, a count below zero,
+# and a shape of a number type that has no large-shape threshold of its own.
 @_record_source @inline function _logrising_stirling_domain(a, m)
-    return (a >= _logrising_stirling_min()) & isfinite(a) &
-        (m >= 0) & isfinite(zero(a) + m)
+    high = a + m
+    return (a >= _logrising_stirling_min()) & isfinite(a) & isfinite(zero(a) + m) &
+        (high >= _logrising_stirling_min()) & (high >= a / 2)
 end
 
 # The product reads `count`, zero off its domain, so an evaluation of both

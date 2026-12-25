@@ -159,4 +159,40 @@ end
         sum(reference(1e16, m)[1] for m in counts); rtol = 1e-2)
 end
 
+@testset "a count below zero keeps the increment at a large shape" begin
+    # `loggamma(a + m) - loggamma(a)` with m < 0 took the plain difference at every
+    # shape. At a = 1e16 that is 2.9 % off for m = -40.5, and wholly wrong for -0.5.
+    # From a shape of 256 on, with a + m at least 256 and at least half the shape, it
+    # takes the differenced expansion.
+    step = ReactiveKernels._rk_gamma_increment
+    f = SpecialFunctions.loggamma
+    for a in (1e3, 1e6, 1e9, 1e12, 1e16), m in (-0.5, -3, -40.5, -70, -200.25)
+        expected, expected_slope = reference(a, m)
+        @test rising(a, m) ≈ expected rtol = 2e-14
+        for count_first in (false, true)
+            @test step(f, a, m, count_first, false) ≈ expected rtol = 2e-14
+            @test step(f, a, m, count_first, true) ≈ -expected rtol = 2e-14
+        end
+        value, da, dm = derivative_cut(rising, (true, true), a, m)
+        @test value === rising(a, m)
+        @test da ≈ expected_slope rtol = 2e-13
+        @test dm ≈ Float64(SpecialFunctions.digamma(big(a) + big(m))) rtol = 2e-13
+    end
+    @test !isapprox(f(1e16 - 40.5) - f(1e16), reference(1e16, -40.5)[1]; rtol = 1e-2)
+    # Where a + m is below 256 or below half the shape the plain difference stands,
+    # and it is accurate there.
+    for (a, m) in ((600.0, -400.0), (1000.0, -600.0), (300.0, -44.5), (2.5, -1), (240.0, -3.5))
+        @test rising(a, m) === f(a + m) - f(a)
+        @test step(f, a, m, false, false) === f(a + m) - f(a)
+        @test rising(a, m) ≈ reference(a, m)[1] rtol = 2e-13
+    end
+    # A count above zero answers as before the change of the domain.
+    for a in (0.7, 240.0, 256.0, 1e12), m in (0, 1, 33, 3.5, 40.5, Inf, NaN)
+        before = (a >= 256) & isfinite(a) & (m >= 0) & isfinite(zero(a) + m)
+        @test ReactiveKernels._logrising_stirling_domain(a, m) === before
+    end
+    @test !ReactiveKernels._logrising_stirling_domain(1e6, -Inf)
+    @test !ReactiveKernels._logrising_stirling_domain(Inf, -1.0)
+end
+
 end
