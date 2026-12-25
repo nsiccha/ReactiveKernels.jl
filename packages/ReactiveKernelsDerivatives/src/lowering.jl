@@ -229,6 +229,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     end
     args = Any[whole!(b, a) for a in args]
     types = Type[atom_type(b, a) for a in args]
+    # Julia hands back the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
+    f === (*) && !dotted && length(args) == 1 && only(types) <: AbstractMatrix{<:Number} && return only(args)
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
             last_ones = apply!(b, f, ref, args[end-1:end], dotted)
