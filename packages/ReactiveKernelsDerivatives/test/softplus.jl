@@ -221,3 +221,22 @@ end
         end
     end
 end
+
+# A shader computes with 32 bits.
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "logaddexp of two numbers in WebGPU: $name" for name in (:one_pair32, :one_by_one32)
+    g = gradient_kernel(getglobal(Softplus, name); active = :q)
+    y = Float32[0.5, 1, -2]
+    source = wgsl_source(g, Float32[0.3, -1.2], y)
+    if rk_wgsl_available(source)
+        for q in (Float32[0.3, -1.2], Float32[-1.2, 0.3], Float32[2, 2], Float32[60, 1])
+            got = rk_wgsl_evaluate(source, (; q, y), 1)
+            value, slopes = prepare(g)(q, y)
+            @test all(iszero, got["failures"])
+            @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(got["q_bar"], slopes; rtol = 1e-4)
+        end
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end
