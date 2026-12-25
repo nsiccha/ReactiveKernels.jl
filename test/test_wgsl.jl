@@ -942,6 +942,19 @@ end
     end
 end
 
+# `logrising.jl` asks `floatmax(a) > floatmax(Float32)` whether a number has a wider range than
+# 32 bits, and multiplies up to 32 factors where it has. No number of a device has, a pair
+# neither. Julia's own number has, so Julia takes the first arm here and a device the second:
+# the two differ by 2 where the device's answer is the right one.
+@kernel wgsl_wide(a::Float64) = begin
+    r::Float64 = floatmax(a) > floatmax(Float32) ? 3.0 * a : 5.0 * a
+end
+@testset "wgsl_precision: no number of a device has a wider range than 32 bits" begin
+    for pairs in (false, true)
+        @test only(wgsl_precision(wgsl_wide, (1.0,); pairs).results).absolute == 2.0
+    end
+end
+
 # Records and tuples per cell, that stand in the item's storage: of a comprehension and of
 # a plate, read by a scan at a place, the steps of a scan, one record in another, with
 # fields of different types, and as an input and a result of the shader.
