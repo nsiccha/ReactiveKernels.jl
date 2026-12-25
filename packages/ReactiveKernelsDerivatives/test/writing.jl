@@ -131,9 +131,13 @@ own_of_type(x::Vector{T}) where {T} = (z = zeros(T, length(x)); z[1] = one(T); s
 put_by_type(x, ::Type{T}) where {T} = (fill!(x, one(T)); 0.0)
 
 # Each is called with an array and a number.
+reads_any(x, v) = x[1] * v
+puts_any(x, v) = (x[1] = v; 0.0)
+puts_any(x::Numbers, v::Float64) = 0.0
 const WRITES = [
     # `literal_pow` calls the function it is handed
     (x, v) -> (Base.literal_pow(fill!, x, Val(2)); 0.0), (x, v) -> (Base.literal_pow((y, n) -> (y[1] = n), x, Val(2)); 0.0), (x, v) -> sum((x[k] = v)^2 for k in 1:2),
+    (x, v) -> invoke(puts_any, Tuple{Any,Any}, x, v), (x, v) -> sum(Iterators.Filter(a -> (x[1] = 7.0; true), [v])), (x, v) -> (invoke(copyto!, Tuple{AbstractArray,Any}, x, (v, v)); 0.0),
     put_one, (x, v) -> (sum(Parts(v, x).put.([v])); 0.0), (x, v) -> put_one(x, v) + 1, (x, v) -> (@inbounds x[1] = v; 0.0), (x, v) -> (x[1] += v; x), (x, v) -> (x[1] = v; length(x)),
     (x, v) -> (x .= x .* v; 0.0), (x, v) -> (fill!(x, v); 0.0), (x, v) -> (copyto!(x, [v]); 0.0), (x, v) -> push!(x, v)[1], (x, v) -> sort!(x)[1],
     (x, v) -> (mul!(x, [v v; v v], copy(x)); 0.0), (x, v) -> (axpy!(v, copy(x), x); 0.0), (x, v) -> (ldiv!(cholesky([1.0 0.0; 0.0 v]), x); 0.0),
@@ -233,6 +237,9 @@ const LEAVES = [
     (x, v) -> length(x) == 2 ? sum(x) : throw(DimensionMismatch("got $(size(x)) of $x")), (x, v) -> (@assert !isempty(x) "none of $x"; x[1] * v), (x, v) -> sum(rotl90([x x])) * v,
     # Types that are called to ask about an operand's type, as `logsumexp` of LogExpFunctions does
     (x, v) -> Base.IteratorEltype(x) isa Base.HasEltype ? v : 0.0, (x, v) -> Base.IteratorSize(x) isa Base.HasShape ? v : 0.0, (x, v) -> IndexStyle(x) isa IndexLinear ? v : 0.0,
+    # The method that `invoke` picks, iterators by their type, and internal functions that packages call
+    (x, v) -> invoke(sum, Tuple{AbstractArray}, x) * v, (x, v) -> invoke(reads_any, Tuple{Numbers,Any}, x, v), (x, v) -> sum(Iterators.Take(x, 1)) * v, (x, v) -> sum(Iterators.Filter(>(0), x)) * v,
+    (x, v) -> Base.mightalias(x, x) ? v : 0.0, (x, v) -> LinearAlgebra.BLAS.nrm2(x) * v, (x, v) -> sum(Base.unaliascopy(x)) * v,
     # Julia's functions that give a new array for one operand too
     (x, v) -> (z = +x; z[1] = v; 0.0), (x, v) -> (z = vcat(x); z[1] = v; 0.0), (x, v) -> (z = cat(x; dims = 1); z[1] = v; 0.0),
     (x, v) -> (z = AbstractVector{Float64}(x); z[1] = v; 0.0), (x, v) -> (z = AbstractArray{Float64}(x); z[1] = v; 0.0),

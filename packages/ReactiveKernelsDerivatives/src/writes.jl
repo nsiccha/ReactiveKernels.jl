@@ -58,6 +58,13 @@ const ONLY_READS = union(NEVER_CALLS, CALLS_WITH_ENTRIES, MAKES_NEW,
         :issetequal, :indexin, :invperm, :isperm, :promote_shape, :hvncat, :≉, :⊇, :⊈, :⊉, :⊊, :⊋, :objectid)),
     known_names(Base.Broadcast, (:broadcastable, :combine_axes, :broadcast_axes, :broadcast_shape, :instantiate)),
     known_names(Base.Iterators, (:map, :filter, :product, :flatten, :partition, :take, :drop, :reverse)),
+    # Internal ones that packages call with an array.
+    known_names(Base, (:mightalias, :dataids, :unalias, :unaliascopy, :reducedim_init, :reduced_indices, :unsafe_indices, :_cat, :_collect,
+        :summarysize, :print_to_string)),
+    known_names(Base.Broadcast, (:broadcast_unalias, :preprocess)),
+    known_names(LinearAlgebra, (:norm2, :normInf, :generic_norm1, :generic_norm2, :generic_normInf, :chkstride1, :copy_oftype,
+        :copymutable_oftype, :copy_similar, :promote_leaf_eltypes, :choltype, :wrap)),
+    known_names(LinearAlgebra.BLAS, (:dot, :nrm2, :asum)), known_names(LinearAlgebra.LAPACK, (:chkfinite,)),
     # These call what they are handed, or hand it back.
     known_names(Base, (:|>, :ntuple, :invokelatest, :afoldl, :identity, :ifelse, :something, :coalesce)),
     # Numbers. Some take a matrix, and give a new one.
@@ -75,10 +82,12 @@ const ONLY_READS = union(NEVER_CALLS, CALLS_WITH_ENTRIES, MAKES_NEW,
         :cholesky, :lu, :qr, :lq, :ldlt, :bunchkaufman, :svd, :svdvals, :eigen, :eigvals, :eigvecs, :eigmin, :eigmax, :schur, :hessenberg,
         :lyap, :sylvester, :checksquare, :diagind, :hermitianpart, :symmetric, :hermitian, :diagview)))
 # `Statistics` is not loaded for this. These are its functions that only read.
-const READS_FOR_STATISTICS = (:mean, :median, :quantile, :var, :varm, :std, :stdm, :cov, :cor, :middle)
+const READS_FOR_STATISTICS = (:mean, :median, :quantile, :var, :varm, :std, :stdm, :cov, :cor, :middle, :_mean, :_var, :centralize_sumabs2)
 # What a constructor of Julia's makes without writing into what it is handed.
 const MADE_WITHOUT_WRITING = Union{Number,AbstractArray,Tuple,NamedTuple,AbstractDict,AbstractSet,Ref,Pair,AbstractString,AbstractChar,Symbol,Expr,
-    Exception,Base.Generator,Base.Iterators.Filter,Base.Iterators.Zip,Base.Iterators.Enumerate,Base.Broadcast.Broadcasted,LinearAlgebra.Factorization,Some,Nothing,
+    Exception,Base.Generator,Base.Iterators.Zip,Base.Iterators.Enumerate,Base.Broadcast.Broadcasted,LinearAlgebra.Factorization,Some,Nothing,
+    Base.SkipMissing,(getglobal(Base.Iterators, name) for name in (:Reverse, :Filter, :Flatten, :Take, :Drop, :TakeWhile, :DropWhile, :Cycle, :Rest,
+        :Repeated, :Accumulate, :PartitionIterator, :Count))...,
     # Types that are called to ask about the type of an operand.
     Base.IteratorSize,Base.IteratorEltype,IndexStyle,Base.Broadcast.BroadcastStyle,Base.OrderStyle,Base.ArithmeticStyle,Base.RangeStepStyle}
 # Reading from one of these, or writing text into it, changes it.
@@ -359,6 +368,15 @@ function call_writes(f, types, given, veiled, T, asked)
         end
         F = types[3]
         return call_writes(isdefined(F, :instance) ? F.instance : nothing, Any[F; rest], [given[3]; held], [veiled[3]; behind], T, asked)
+    end
+    if f === Core.invoke && length(types) > 2 && types[3] isa DataType && types[3] <: Type{<:Tuple} && only(types[3].parameters) isa DataType
+        # `invoke(f, T, xs...)` is `f(xs...)` with the method that `T` picks.
+        F, picked = types[2], Tuple{types[2],only(types[3].parameters).parameters...}
+        method = Base._which(picked; raise = false)
+        kept = [2; 4:length(types)]
+        method === nothing || return by_convention(method.method.module) ?
+            julias_writes(signature_function(picked), types[kept], given[kept], veiled[kept], T, asked) :
+            code_writes(method.method, picked, given[kept], veiled[kept], asked)
     end
     callee = Tuple{types...}
     method = Base._which(callee; raise = false)
