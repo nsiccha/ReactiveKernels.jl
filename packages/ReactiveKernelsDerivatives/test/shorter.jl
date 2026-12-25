@@ -647,10 +647,11 @@ end
 
 @testset "the last digits of a value that is a bare sum" begin
     # It is added up in the loop over the entries, the kernel's own value after that loop. With
-    # 100 numbers the two differed in 46 % of 3,000 sets, with 3 and with 10 in none; where the
-    # processor adds 2 numbers at a time and not 4, they can differ from 5 numbers on. The mean
-    # error with 100, 1,000 and 100,000 numbers was 0.36, 0.73 and 0.92 `eps`, 0.31, 0.66 and
-    # 0.24 for the kernel's own value and 0.34, 0.68 and 1.33 for Enzyme's.
+    # 100 numbers the two differed in 46 % of 3,000 sets, with 3 and with 10 in none. That holds
+    # for roots and a processor that adds 4 numbers at a time: with 2 at a time they differ from
+    # 4 numbers on, and products, which are rounded once with the addition, differ with 2.
+    # The mean error with 100, 1,000 and 100,000 numbers was 0.36, 0.73 and 0.92 `eps`, 0.31,
+    # 0.66 and 0.24 for the kernel's own value and 0.34, 0.68 and 1.33 for Enzyme's.
     g = gradient_kernel(ShorterBare.roots; active = :q)
     for (n, sets, limit) in ((3, 20, 0), (10, 20, 3), (100, 20, 3), (1000, 20, 4), (100_000, 5, 8))
         f, kernel = prepare_nonallocating(g, ones(n)), prepare_nonallocating(ShorterBare.roots, ones(n); want = :lp)
@@ -687,8 +688,10 @@ end
             x, y = X[mod(7i, 5) for i in 1:n], Y[sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
             f = prepare_nonallocating(g, q, x, y)
             value, slopes = f(q, x, y)
-            # The value keeps the division.
-            @test value === prepare_nonallocating(kernel, q, x, y; want = :lp)(q, x, y)
+            # The value keeps the division. Both loops add up in one order here, but nothing
+            # makes them do so for more rows than one.
+            own = prepare_nonallocating(kernel, q, x, y; want = :lp)(q, x, y)
+            @test n <= 1 ? value === own : abs(value - own) <= 3 * eps() * abs(own)
             z = (y .- q[1] .- q[2] .* x) ./ c
             terms = (big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)) ./ big(c)^2
             exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]

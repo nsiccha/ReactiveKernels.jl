@@ -527,6 +527,7 @@ its_slope(a, m) = sum((1 / (big(a) + j) for j in 0:m-1); init = big(0.0))
             t = exp.(2 .* big.(q)) ./ nu
             @test value ≈ sum(log1p.(t)) && value ≈ only(prepare(Stable.student_in_cells)(q, nu))
             @test slopes ≈ (active === :q ? 2 .* t ./ (1 .+ t) : -sum(t ./ (1 .+ t)) / nu) rtol = 1e-13
+            # The same bits: the prepared gradient has no joined loop here, which could add up in another order.
             @test last(prepare_nonallocating(g, q, nu)(q, nu)) == slopes
         end
         there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, 3.0)])).value
