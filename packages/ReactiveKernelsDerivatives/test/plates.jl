@@ -294,10 +294,10 @@ end
     check(Plates.robust, [0.3, -0.2], y; name = "robust")
     check(Plates.looped, toy(3, 0.4), group, y; name = "`@plate for`, repeated indices")
     check(Plates.looped_schools, toy(9, 0.4), y, 1 .+ abs.(toy(7, 0.2)); name = "`@plate for`, an array with a gradient")
-    # The index of a group can be any whole number.
+    # The index of a group can be any whole number. JavaScript has inputs of `Int64` only.
     for K in (Int64, Int32, UInt8)
         check(Plates.shared_array, toy(4, 0.4), K.(group), y; name = "a shared array read by $K",
-            types = (; group = Vector{K}))
+            types = (; group = Vector{K}), js = NODE && K === Int64)
     end
     check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
@@ -361,6 +361,9 @@ end
     @test call(Plates.shared_array, [Inf, 1.0], Int[], Float64[]; types = (; group = Vector{Int})) == (0.0, [0.0, 0.0])
     @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])
     @test_throws BoundsError call(Plates.first_of_another, [0.3], [1.0], Float64[])
+    # Then `q` need not have the entries either that the cells would read.
+    @test call(Plates.first_of_another, Float64[], Float64[], Float64[]) == (0.0, Float64[])
+    @test call(Plates.shared_in_an_arm, Float64[], Float64[], true) == (0.0, Float64[])
     @test call(Plates.looped, [0.3], Int[], Float64[]) == (0.0, [0.0])
     @test call(Plates.looped_schools, [0.3, -0.2], Float64[], Float64[]) == (-(0.3^2 + 0.2^2) / 2, [-0.3, 0.2])
     # The way back multiplies `-Inf` by the number of cells, 0 (`hand_entries!`).
