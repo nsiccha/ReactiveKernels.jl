@@ -193,21 +193,26 @@ later, with types not known here.
 handed_on_reads_bits(T, seen) = any(held_in(T)) do F
     any(m -> author_reads_bits(m.spec_types, seen, false), Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()))
 end
-"The types in `T`, itself among them, whose values can be functions that are not Julia's own."
-held_in(T) = filter(of_the_author, named_in(T))
+"""
+The types in `T`, itself among them, whose values can be functions that are not Julia's own:
+those that `T` names, and those of the fields of the author's own types.
+"""
+held_in(T) = filter(of_the_author, named_in(T, Any[], true))
 """
 Every type that `T` names, itself among them. A tuple, an array, a `ComposedFunction` or
 a closure names in its type what it holds.
 """
-function named_in(T, found = Any[])
-    T isa Union && return (named_in(T.a, found); named_in(T.b, found))
+function named_in(T, found = Any[], fields = false)
+    T isa Union && return (named_in(T.a, found, fields); named_in(T.b, found, fields))
     # Where the type leaves open what it holds: the widest that may be.
-    T isa TypeVar && return named_in(T.ub, found)
-    T isa Core.TypeofVararg && return named_in(isdefined(T, :T) ? T.T : Any, found)
+    T isa TypeVar && return named_in(T.ub, found, fields)
+    T isa Core.TypeofVararg && return named_in(isdefined(T, :T) ? T.T : Any, found, fields)
     T isa Type && !(T in found) || return found
     push!(found, T)
     named = Base.unwrap_unionall(T)
-    named isa DataType && !(named <: Type) && foreach(P -> named_in(P, found), named.parameters)
+    named isa DataType && !(named <: Type) && foreach(P -> named_in(P, found, fields), named.parameters)
+    # A field's type can be one that leaves its own parameters open.
+    fields && named isa DataType && !isabstracttype(named) && of_the_author(T) && foreach(P -> named_in(P, found, fields), fieldtypes(named))
     found
 end
 "Whether `f(check, args...)` is the core's way to call `check(args...)`. It is read as that call."

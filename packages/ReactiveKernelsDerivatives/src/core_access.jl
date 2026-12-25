@@ -274,17 +274,18 @@ The graph of an owned rule for its value and its derivatives in the flagged
 inputs. `names` are its inputs, and `results` the names of the value and of those
 derivatives. A step has a `kind`: `:call` runs `what` on `args` and sets `output`,
 `:declare` gives `output` the type `what`, and `:check` runs a check of `args`.
+Without a flag it is what a plain call of the rule runs.
 """
 function rule_cut(rule::RK.ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts}, flags) where {Name,N,Inputs,Primal,Cuts}
     mask = RK._activity_mask(flags, 1)
-    names, body, results = Cuts[mask]
-    operations = getfield(rule, :cut_ops)[mask]
+    names, body, results = mask == 0 ? Primal : Cuts[mask]
+    operations = mask == 0 ? getfield(rule, :primal_ops) : getfield(rule, :cut_ops)[mask]
     steps = map(body) do (output, op, args)
         op === :local ? (; kind = :declare, output, what = RK._rule_step_declared_type(args), args = ()) :
             output === nothing ? (; kind = :check, output, what = RK._rule_step_check(op), args) :
             (; kind = :call, output, what = operations[op], args)
     end
-    (; names, steps, results)
+    (; names, steps, results = results isa Symbol ? (results,) : results)
 end
 
 "The source of a graph's operation, as `recipe_statement` gives it, or `nothing` for a plain function."

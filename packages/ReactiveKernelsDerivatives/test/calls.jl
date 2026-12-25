@@ -215,9 +215,42 @@ captured(f) = map(call -> call(f), (f -> (fs = (f, twice); x -> round(Int, sum(g
     f -> (fs = (; f, twice); x -> round(Int, sum(g -> g(x[1]), fs))), f -> (fs = [f]; x -> round(Int, sum(g -> g(x[1]), fs))),
     f -> (c = Base.Fix1(map, f); x -> round(Int, sum(c(x)))), f -> (c = f ∘ twice; x -> round(Int, c(x[1]))),
     f -> (c = f ∘ twice; x -> round(Int, sum(map(c, x)))), f -> (b = Box((f, twice)); x -> round(Int, sum(g -> g(x[1]), b.held)))))
+# A callable in a plain field, which the type of the object does not name in its parameters.
+struct ReadsBits
+    a::Float64
+end
+(r::ReadsBits)(x) = as_float(x) * r.a
+struct Scales
+    a::Float64
+end
+(s::Scales)(x) = s.a * x
+struct ReadingModel
+    part::ReadsBits
+    next::Union{ReadingModel,Nothing}
+end
+struct ScalingModel
+    part::Scales
+    next::Union{ScalingModel,Nothing}
+end
+# The field's type leaves its own parameter open.
+struct Tagged{P,T}
+    part::P
+    tag::T
+end
+struct ReadingInside
+    inner::Tagged{ReadsBits}
+end
+struct ScalingInside
+    inner::Tagged{Scales}
+end
+two_deep(m) = map(call -> call(m), (m -> (x -> round(Int, sum(map(q -> q.inner.part(x[1]), [m])))), m -> (x -> round(Int, sum(q -> q.inner.part(x[1]), (m,)))),
+    m -> (x -> round(Int, sum(q.inner.part(x[1]) for q in [m])))))
+in_a_field(m) = map(call -> call(m), (m -> (x -> round(Int, m.part(x[1]))), m -> (ms = [m]; x -> round(Int, sum(map(q -> q.part(x[1]), ms)))),
+    m -> (ms = (m, m); x -> round(Int, sum(q -> q.part(x[1]), ms))), m -> (ms = (Box(m),); x -> round(Int, sum(q -> q.held.part(x[1]), ms))),
+    m -> (x -> round(Int, sum(map(q -> q.part(x[1]), [typeof(m)(typeof(m.part)(2.0), nothing)]))))))
 const ONE_OF_TWO = (x -> (x[1] > 0 ? exponent : twice)(x[1]) + 1.0, x -> (f = x[1] > 0 ? twice : exponent; f(x[2])), x -> sum(map(x[1] > 0 ? exponent : twice, x)),
     x -> (x[1] > 0 ? exponent : x[1] < -1 ? abs : twice)(x[1]) + 1.0)
-const HANDED_ON = (from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
+const HANDED_ON = (two_deep(ReadingInside(Tagged(ReadsBits(2.0), 1)))..., in_a_field(ReadingModel(ReadsBits(2.0), nothing))..., from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
     x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
     x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
     x -> (h = Held(as_float); round(Int, sum(v -> h.f(v), x))), x -> round(Int, sum(h -> h.f(x[1]), [Held(as_float)])),
@@ -242,7 +275,7 @@ end
 (s::Scaled)(v) = floor(Int, v / s.by)
 rounded_type(x::Float64) = round(Int, x)
 rounded_type(x::Float32) = round(Int, 2x)
-const HARMLESS = (captured(abs2)..., captured(rounded_type)..., x -> round(Int, (x[1] > 0 ? rounded_type : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? abs2 : twice, x))),
+const HARMLESS = (two_deep(ScalingInside(Tagged(Scales(2.0), 1)))..., in_a_field(ScalingModel(Scales(2.0), nothing))..., captured(abs2)..., captured(rounded_type)..., x -> round(Int, (x[1] > 0 ? rounded_type : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? abs2 : twice, x))),
     x -> asserted(x[1]), x -> x[1] > 0 ? round(Int, x[1]) : bad(x[1]),
     x -> (_input_check(generated_size, x); length(x)), Applied(generated_size), x -> each_of(rounded_type, x),
     x -> sum(Applied(rounded_type), x), x -> _input_check(positive, x[1], x[2]), x -> forward(rounded_type, x[1]), x -> (t = x[1]; count(v -> v > t, x)),
@@ -343,24 +376,57 @@ end
         @test occursin(get(Writing.NAMED_IN_A_REFUSAL, name, ""), why(f))
     end
     foreach(f -> @test(f([0.5, 0.25], 1.0) isa Float64 && writes(f, Writing.Numbers, Float64)), Writing.NOT_KNOWN_TO_READ)
-    for (cases, start, written) in ((Writing.LEAVES_BESIDE_A_LAW, [0.5, 0.25], false), (Writing.LEAVES_A_MATRIX, [0.5 0.25; 1.0 2.0], false), (Writing.WRITES_BESIDE_A_LAW, [0.5, 0.25], true), (Writing.WRITES_UNDER_A_DOT, [0.5, 0.25], true)), (k, f) in enumerate(cases)
+    for (cases, start, written) in ((Writing.LEAVES_BESIDE_A_LAW, [0.5, 0.25], false), (Writing.LEAVES_A_MATRIX, [0.5 0.25; 1.0 2.0], false), (Writing.OF_LAWS.WRITES, [0.5, 0.25], true), (Writing.WRITES_UNDER_A_DOT, [0.5, 0.25], true)), (k, f) in enumerate(cases)
         x = copy(start)
         @test f(x, 1.0) isa Float64 && (x != start) == written
         writes(f, typeof(x), Float64) == written || println("beside a law: ", k, " of those that ", written ? "write" : "read", ", ", why(f))
         @test writes(f, typeof(x), Float64) == written
     end
-    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
-    for f in Writing.LET_THROUGH
+    @test occursin(r"calls `count` for a value whose type is not known, and that may mean the method at writing.jl:\d+, which writes",
+        ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(Writing.INTO_THE_OTHER.for_julias_types),Writing.Table,Float64}))
+    for (cases, start) in ((Writing.HIDDEN, [0.5, 0.25]), (Writing.INTO_THE_OTHER, [0.5 0.25])), (name, f) in pairs(cases)
+        x = copy(start)
+        f(x, 1.0)
+        writes(f, typeof(x), Float64) || println("not seen: ", name)
+        @test x != start && writes(f, typeof(x), Float64)
+    end
+    @test writes(Writing.on_to_another, Writing.Loose, Float64) && writes(Writing.on_to_another, Writing.Untyped, Float64)
+    for (k, f) in enumerate(Writing.LEAVES_WITH_OPEN)
+        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k, " with an open type, ", why(f))
+        @test f([0.5, 0.25], 1.0) isa Float64 && !writes(f, Writing.Numbers, Float64)
+    end
+    # Fields of an open type, in a package that has no type which could stand there.
+    one, another = Writing.OF_ONE_PACKAGE, Writing.OF_ANOTHER
+    model(y) = one.Model(y, [1.0 2.0; 3.0 4.0], 1:2, 2.0)
+    foreach(f -> @test(f([0.5, 0.25], model([1.0, 2.0])) isa Float64 && !writes(f, Writing.Numbers, one.Model)), one.READS)
+    @test writes(one.by_any, Writing.Numbers, Float64)
+    @test all(ReactiveKernelsDerivatives.by_convention, (Base, Core, Core.Compiler, Writing.LinearAlgebra)) && !ReactiveKernelsDerivatives.by_convention(Writing)
+    for (cases, written) in ((Writing.OF_OWN_NUMBERS.READS, false), (Writing.OF_OWN_NUMBERS.WRITES, true)), (k, f) in enumerate(cases)
         x = [0.5, 0.25]
         f(x, 1.0)
-        @test x != [0.5, 0.25]
-        @test_broken writes(f, Writing.Numbers, Float64)
+        writes(f, Writing.Numbers, Float64) == written || println("beside own numbers: ", k, " in line ", first(methods(f)).line, ", ", why(f))
+        @test (x != [0.5, 0.25]) == written && writes(f, Writing.Numbers, Float64) == written
     end
-    # The first of these is found where the helper makes the object itself, and not where it is handed one.
-    handed(h, v) = sum(h.data) * v
-    made(x, v) = handed(Writing.Loose(Writing.Changes(x)), v)
-    @test handed(Writing.Loose(Writing.Changes([0.5, 0.25])), 1.0) == made([0.5, 0.25], 1.0) == 7.25
-    @test_broken writes(handed, Writing.Loose, Float64)
+    # Known way to a wrong gradient: an array type of another package stands there.
+    changed = [0.5, 0.25]
+    one.read_from([1.0], model(another.Changes(changed)))
+    @test changed != [0.5, 0.25]
+    @test_broken writes(one.read_from, Writing.Numbers, one.Model)
+    # From Julia 1.11 on one array can be given the memory of another.
+    if hasfield(Writing.Numbers, :ref)
+        for f in ((x, v) -> (y = [1.0, 2.0]; setfield!(y, :ref, getfield(x, :ref)); y[1] = v; 0.0), (x, v) -> (y = [1.0, 2.0]; setfield!(y, 1, Base.memoryref(x.ref.mem)); fill!(y, v); 0.0))
+            x = [0.5, 0.25]
+            f(x, 1.0)
+            @test x != [0.5, 0.25] && writes(f, Writing.Numbers, Float64)
+        end
+    end
+    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
+    for (cases, start) in ((Writing.LET_THROUGH, [0.5 0.25]), (Writing.OF_LAWS.LET_THROUGH, [0.5, 0.25])), f in cases
+        x = copy(start)
+        f(x, 1.0)
+        @test x != start
+        @test_broken writes(f, typeof(x), Float64)
+    end
     # What is used up by reading it, and what text is written into.
     for (f, a) in ((sum, Iterators.Stateful([0.5, 0.25])), (first, Iterators.Stateful([0.5, 0.25])), ((io, v) -> print(io, v), IOBuffer()), ((io, v) -> join(io, (v, v)), IOBuffer()))
         call = (a, v) -> f === sum || f === first ? f(a) * v : (f(a, v); v)
@@ -412,6 +478,13 @@ end
         :writes_for_another, :writes_data_for_another, :writes_in_a_cell, :writes_in_an_outer_loop)
     @test_throws "writes into an array it is given" gradient_kernel(getglobal(In64, name); active = :q)
 end
+@testset "calls: refused where an operand always throws" begin
+    # `q[ki]` at a `Float64`, which is not a place in an array.
+    for kernel in (In64.places_in_cells, In64.under_a_dot, In64.by_its_field)
+        @test_throws "always throws" gradient_kernel(kernel; active = :q, types = (; k = Float64))
+    end
+    @test gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Vector{Int})) isa KernelSpec
+end
 @testset "calls: refused where it writes, for another reason, $name" for name in keys(In64.WRITING_ELSEWHERE)
     @test_throws GradientError gradient_kernel(getglobal(In64, name); active = :q)
 end
@@ -442,19 +515,113 @@ end
         compare(getglobal(Laws, name), q, y)
     end
 end
-@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),
-        (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
+@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]), (:log_of_one_scale, [0.5, 2.5, -1.0]),
+        (:normal_of_a_line, [0.5, 2.5, -1.0]), (:normal_of_a_line_dotted, [0.5, 2.5, -1.0]),
+        (:normal_with_a_known_scale, [0.5, 2.5, -1.0]),
+        (:binomial_of_a_line, [0, 3, 7]), (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
         # One side of the law's branch can throw: a loop runs only the one that is taken.
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
     kernel = getglobal(Laws, name)
-    for observed in (y, y[1:1], y[1:0]), q in ([1.5, 0.75], [0.6, 2.0])
+    # An array that is made anew in each call can stay unnoticed for a few rows.
+    for observed in (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
-        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales) && continue
+        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted, :normal_with_a_known_scale) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
         @test last(reused(q, X, observed)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, X, observed)) rtol = 64eps()
         @test allocated(reused, q, X, observed) == 0
     end
+end
+@testset "laws of many observations: a call of constants is worked out once, when the gradient is written" begin
+    worked_out(f, args...) = ReactiveKernelsDerivatives.worked_out(f, Any[args...])
+    asks_for_zero(kernel) = occursin(r"== 0\b", string(code_expr(gradient_kernel(kernel; active = :q))))
+    @test worked_out(==, 0.8, 0) === false && worked_out(log, 0.8) === log(0.8) && worked_out(*, 2, GlobalRef(Base, :π)) === 2π
+    @test !asks_for_zero(Laws.normal_of_a_line) && !asks_for_zero(Laws.normal_of_a_line_dotted)
+    # Not with a parameter or data among the operands: a name stands for them.
+    @test worked_out(==, :s, 0) === nothing && worked_out(+) === nothing
+    @test asks_for_zero(Laws.normal_in_cells) && asks_for_zero(Laws.of_normal)
+    # Not where Julia does not prove that it gives the same each time and does nothing else.
+    counted, times = Ref(0), Ref(2.0)
+    counts(x) = (counted[] += 1; x)
+    @test worked_out(counts, 0.5) === nothing && counted[] == 0
+    @test worked_out(x -> x * times[], 0.5) === nothing && worked_out(x -> x + rand(), 0.5) === nothing
+    # A function with a rule for numbers depends on its operands alone, though Julia proves it for none of these.
+    lgamma = Laws.SpecialFunctions.loggamma
+    @test worked_out(lgamma, 8.0) === lgamma(8.0) && worked_out(lgamma, 8.0f0) === lgamma(8.0f0) && worked_out(lgamma, -0.5) === nothing
+    @test worked_out(Laws.loggamma, 8.0) === Laws.loggamma(8.0) && worked_out(Laws.own_rule, 0.8) === nothing
+    @test worked_out(Laws.logbeta, 2.0, 3.5) === Laws.logbeta(2.0, 3.5) && worked_out(Laws.loggamma, -0.5) === nothing
+    @test worked_out(x -> lgamma(x), 8.0) === nothing
+    @test !occursin(r"loggamma\(8", string(code_expr(gradient_kernel(Laws.binomial_of_a_line; active = :q))))
+    @test prepare(gradient_kernel(Laws.throws_if_taken; active = :q))([2.0, 3.0], 0.5) == (3.0, [1.5, 1.0])
+    @test_throws DomainError prepare(gradient_kernel(Laws.throws_if_taken; active = :q))([200.0, 3.0], 0.5)
+    # Not a method of the author's, nor one of Julia's that calls it: it can be defined again.
+    @test worked_out(Laws.halved, 0.8) === nothing && worked_out(==, Laws.OWN_ZERO, 0) === nothing
+    @test worked_out(*, 2, Laws.own_ratio) === worked_out(*, 2, GlobalRef(Laws, :own_ratio)) === nothing && worked_out(Laws.OwnNumber, 0.8) === nothing
+    @test worked_out(*, 2, π) === worked_out(*, 2, GlobalRef(Base, :π)) === 2π
+    # Nor a function of Julia's that holds one.
+    @test all(f -> worked_out(f, 0.8) === nothing, (sin ∘ Laws.halved, Laws.SCALED_BY_TWO, Base.Fix2(Laws.scaled, 2.0), Laws.NOT_SMALL))
+    @test occursin("halved(0.8)", string(code_expr(gradient_kernel(Laws.of_an_own_constant; active = :q))))
+    # `identity` gives a value a name.
+    @test worked_out(identity, 2.0) === nothing
+    # One that throws does so only where the gradient comes to it, and `exp` is the core's.
+    @test worked_out(log, -1.0) === nothing && worked_out(/, 1, 0) === nothing && worked_out(exp, 0.5) === nothing
+    f = prepare(gradient_kernel(Laws.scale_below_zero; active = :q))
+    @test f([2.0, 1.0], zeros(0, 2), Float64[]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError f([2.0, 1.0], zeros(1, 2), [1.0])
+end
+@testset "laws of many observations: what the author defines again after the gradient is written" begin
+    again(f, args...) = Base.invokelatest(f, args...)
+    for (name, other, as_before) in (
+            (:of_an_own_constant, :(halved(x) = x / 4), :(halved(x) = x / 2)),
+            (:of_an_own_function_inside, :(halved(x) = x / 4), :(halved(x) = x / 2)),
+            (:of_an_own_function_held, :(scaled(s, x) = s * x / 8), :(scaled(s, x) = s * x / 4)),
+            (:of_an_own_question, :(is_small(x) = x < 0.5), :(is_small(x) = x < 1)),
+            (:of_an_own_number, :(Base.:(==)(a::OwnNumber, b::OwnNumber) = false), :(Base.:(==)(a::OwnNumber, b::OwnNumber) = a.x == b.x)),
+            (:of_an_own_irrational, :(Base.Float64(::Irrational{:own_ratio}) = 0.1), :(Base.Float64(::Irrational{:own_ratio}) = 0.2)))
+        kernel = getfield(Laws, name)
+        f, slope = prepare(kernel), prepare(gradient_kernel(kernel; active = :q))
+        @test f([3.0], 0.5) ≈ first(slope([3.0], 0.5)) ≈ 0.4 * 3 * 0.5 && last(slope([3.0], 0.5)) ≈ [0.2]
+        Core.eval(Laws, other)
+        try
+            @test again(f, [3.0], 0.5) ≈ first(again(slope, [3.0], 0.5)) ≈ 0.2 * 3 * 0.5 && last(again(slope, [3.0], 0.5)) ≈ [0.1]
+        finally
+            Core.eval(Laws, as_before)
+        end
+    end
+end
+@testset "calls: a function that the gradient flows through is defined again" begin
+    again(f, args...) = Base.invokelatest(f, args...)
+    gradient() = prepare(gradient_kernel(Laws.of_an_own_slope; active = :q))
+    f, slope = prepare(Laws.of_an_own_slope), gradient()
+    @test f([3.0], 0.5) == 4.5 && slope([3.0], 0.5) == (4.5, [3.0])
+    Core.eval(Laws, :(bent(x) = x^3))
+    try
+        # The docstring says so: the old gradient keeps the old function, and a new one has the new.
+        @test again(f, [3.0], 0.5) == 13.5 && again(slope, [3.0], 0.5) == (4.5, [3.0])
+        @test again(again(gradient), [3.0], 0.5) == (13.5, [13.5])
+    finally
+        Core.eval(Laws, :(bent(x) = x^2))
+    end
+end
+@testset "laws of many observations: a value that runs over an array is not handed on again for it" begin
+    # Two such steps around the density made its pass six times slower.
+    @test !occursin(r"\bafter\b", string(code_expr(gradient_kernel(Laws.normal_with_a_known_scale; active = :q))))
+    # `one_of_two` reads only `y`, and has a value for each entry of the matrix beside it.
+    @test prepare(gradient_kernel(Laws.reads_one_of_two; active = :q))([2.0, 3.0], ones(3, 2), [1.0, 2.0, 4.0]) == (84.0, [42.0, 28.0])
+    # Julia's dot alone would repeat the one entry.
+    @test_throws DimensionMismatch prepare(gradient_kernel(Laws.normal_with_a_known_scale; active = :q))([2.0, 3.0], ones(3, 2), [1.0])
+end
+@testset "laws of many observations: a step that all rows share runs once" begin
+    g = gradient_kernel(Laws.log_of_one_scale; active = :q)
+    f, X = prepare(g), zeros(0, 2)
+    @test f([2.0, -1.0], X, Float64[]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError f([2.0, -1.0], X, [1.0])
+    # An entry beside none is no entry, whichever comes first.
+    h = prepare(gradient_kernel(Laws.log_beside_a_matrix; active = :q))
+    @test h([2.0, -1.0], zeros(2, 0), [1.0, 2.0]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError h([2.0, -1.0], ones(2, 1), [1.0, 2.0])
+    @test_throws "`throw` reads none of them" gradient_kernel(Laws.scale_is_checked; active = :q)
+    @test length(collect(eachmatch(r"\blog\b", string(code_expr(g))))) == 1 && !occursin(r"broadcasted\([\w.]*\blog\b", string(code_expr(g)))
 end
 end

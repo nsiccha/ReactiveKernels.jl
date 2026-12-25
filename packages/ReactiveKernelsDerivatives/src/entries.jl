@@ -63,9 +63,25 @@ function over_all!(b::Builder, value, args)
     for a in args
         a isa Symbol && is_array(atom_type(b, a)) || continue
         value isa Symbol && is_array(b.types[value]) && size_name(b, value) === size_name(b, a) && continue
+        # Where a gradient flows, the step also has the sizes compared.
+        value isa Symbol && !is_active(b, value) && runs_over(b, value, a) && continue
         value = over_entries!(b, after, value, a)
     end
     value
+end
+
+# Whether `value` comes from dotted calls over `a`, so that it has an entry for each of `a`.
+function runs_over(b::Builder, value::Symbol, a::Symbol)
+    open, seen = Symbol[value], Set{Symbol}()
+    while !isempty(open)
+        x = pop!(open)
+        x === a && return true
+        x in seen && continue
+        push!(seen, x)
+        s = get(b.definitions, x, nothing)
+        s isa Statement && s.dotted && append!(open, (y for y in s.args if y isa Symbol))
+    end
+    false
 end
 
 # Whether one call can stand for a call at every entry, and for none.
@@ -73,6 +89,25 @@ function runs_once(b::Builder, s::Statement)
     e = effects(b, s)
     s.f in ALWAYS_THE_SAME && !can_throw(b, s) || all(ok -> ok(e), (Core.Compiler.is_consistent,
         Core.Compiler.is_effect_free, Core.Compiler.is_nothrow, Core.Compiler.is_terminates))
+end
+# A call of numbers alone gives the same for every entry, as `log(s)` with one `s` for all of
+# them does. If it can throw, it may run only where there is an entry: a branch before the
+# entries runs it once. `nothing` where it is not known to be the same each time.
+function once_for_all!(b::Builder, cell::Builder, s::Statement, operands, args)
+    T, e = cell.types[s.name], effects(cell, s)
+    same_each_time = all(ok -> ok(e), (Core.Compiler.is_consistent, Core.Compiler.is_effect_free, Core.Compiler.is_terminates))
+    arrays = Symbol[a for a in args if a isa Symbol && is_array(b.types[a])]
+    # `Union{}`, the type of a call that always throws, is a number type to Julia too.
+    !b.in_cells && same_each_time && !isempty(arrays) && T !== Union{} && is_number(T) && one(T) isa T || return nothing
+    some = nested(b)
+    value = call!(some, s.f, s.ref, operands)
+    name = fresh!(b, s.name)
+    b.types[name] = atom_type(b, value)
+    is_active(b, value) && push!(b.active, name)
+    # An entry beside none is no entry.
+    none = foldl((c, a) -> write!(b, ifelse, c, true, write!(b, isempty, a)), arrays[2:end]; init = write!(b, isempty, arrays[1]))
+    push!(b.steps, Choice(Symbol[name], none, Block(Any[], Any[one(T)]), Block(some.steps, Any[value], some.sizes)))
+    name
 end
 function for_every_entry!(b::Builder, s::Statement, operands, args)
     k = findfirst(a -> is_number(atom_type(b, a)), operands)
@@ -102,6 +137,11 @@ function several!(b::Builder, s::Statement, operands, T::Type, args)
     parts
 end
 
+# Whether both arms only work out answers of yes or no, and cannot throw. An array of them for
+# each arm would be made anew in each call, and an answer has no slope.
+only_asks(cell::Builder, s::Choice) = all(n -> cell.types[n] === Bool, s.names) &&
+    all(block -> all(step -> step isa Statement && !can_throw(cell, step), live(block)), (s.yes, s.no))
+
 "The steps of one entry, each over all entries. `meaning` says what a name of the entry's steps is here."
 function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool = false)
     here(a) = a isa Symbol ? there(get(meaning, a, a)) : a
@@ -118,10 +158,14 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
                 continue
             end
             # Julia calls nothing for arrays without entries.
-            any(a -> is_array(atom_type(b, a)), operands) || runs_once(cell, s) || (operands = for_every_entry!(b, s, operands, args))
+            if !(any(a -> is_array(atom_type(b, a)), operands) || runs_once(cell, s))
+                once = once_for_all!(b, cell, s, operands, args)
+                once === nothing || (meaning[s.name] = once; continue)
+                operands = for_every_entry!(b, s, operands, args)
+            end
             meaning[s.name] = cell.types[s.name] <: Tuple ? several!(b, s, operands, cell.types[s.name], args) :
                 call!(b, s.f, s.ref, operands; dotted = true)
-        elseif is_number(atom_type(b, here(s.condition)))
+        elseif is_number(atom_type(b, here(s.condition))) && !only_asks(cell, s)
             # One arm for all entries.
             blocks = map((s.yes, s.no)) do block
                 arm = nested(b)
