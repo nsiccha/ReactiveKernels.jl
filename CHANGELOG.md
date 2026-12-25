@@ -27,8 +27,9 @@ are recorded in the git history only.
 - **New:** a `plate` can stand in an arm of a branch, behind `&&` or `||`, in a loop and in a
   function inside of a kernel: `a > 0 ? sum(plate(x) do v; v * a; end) : 0.0`. It runs only when
   that code runs. Before, such a kernel stopped with a `MethodError` when it was called, also
-  for a `plate` in the condition of a branch. The documentation of `@kernel` says when an
-  arm should be a kernel of its own instead.
+  for a `plate` in the condition of a branch. JAX, C++, JavaScript and shaders take it too.
+  Only a shader refuses a `plate` in the cell of another one there. The documentation of
+  `@kernel` says when an arm should be a kernel of its own instead.
 
 ## 0.2.325
 

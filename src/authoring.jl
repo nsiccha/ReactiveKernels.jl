@@ -6293,21 +6293,21 @@ function _kernel_lift_nodes(block, mod)
     length(result.args) == length(block.args) ? block : result
 end
 
-# `ex` with each `plate` as a `broadcast`, which has the same cells. For code that its statement does not run
-# once: an arm of a branch, a loop, a function. A `plate` there is no region of the graph, and stays lazy.
+# `ex` with each `plate` as a dotted call, `(v -> cell).(xs)`, which has the same cells. For code that its
+# statement does not run once: an arm of a branch, a loop, a function. A `plate` there is no region of the graph,
+# and stays lazy.
 function _kernel_deferred_plates(ex, mod, locals)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
     if Meta.isexpr(ex, :do, 2)
         callee = _kernel_call_binding(mod, ex.args[1], locals)
         callee === scan && return ex
-        callee === plate &&
-            (ex = Expr(:do, Expr(:call, GlobalRef(Base, :broadcast), ex.args[1].args[2:end]...), ex.args[2]))
+        callee === plate && (ex = Expr(:., ex.args[2], Expr(:tuple, ex.args[1].args[2:end]...)))
     end
     Expr(ex.head, Any[_kernel_deferred_plates(a, mod, locals) for a in ex.args]...)
 end
 
 # Lift a plate used as a sub-expression into a named region in the same
-# straight-line scope. Deferred and lazy scopes keep theirs as a `broadcast`; a
+# straight-line scope. Deferred and lazy scopes keep theirs as a dotted call; a
 # plate's own body is processed recursively when its scalar graph is constructed.
 function _kernel_lift_plate_expressions(statements, mod, locals)
     result = Any[]
@@ -7195,7 +7195,7 @@ recipes are inlined, or a child that holds a plate or a scan is prepared once,
 when this kernel is defined.
 
 A `plate` in an arm of a branch, a loop or a function runs only when that code does,
-as a `broadcast` over the same cells. It then has no storage of its own, and Julia may
+as the dotted call `(v -> cell).(xs)` with the same cells. It then has no storage of its own, and Julia may
 not infer the type of one `plate` inside another there. If that costs time, give the
 arm a kernel of its own and call it: `n > 0 ? total(x) : 0.0`. A `plate` in the
 condition always runs, so it is computed like any other.

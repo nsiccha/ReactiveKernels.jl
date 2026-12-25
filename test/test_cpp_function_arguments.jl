@@ -183,6 +183,22 @@ end
     end
     lp = sum(y)
 end
+# A `plate` in an arm of a branch and in a loop.
+@kernel lazy_plates(x::Vector{Float64}, a::Float64, n::Int64) = begin
+    asked = a > 0.5 ? sum(plate(x) do v
+        w = v * a
+        w + n
+    end) : 0.0
+    counted = let s = 0.0
+        for k in 1:n
+            s += sum(plate(x, a) do v, b
+                v * b + k
+            end)
+        end
+        s
+    end
+    lp = asked + counted
+end
 # What a function captured is read at each call, as in Julia: `b` after its new
 # assignment, and `w` as it was although `clobber` writes a copy of it.
 @traceable function clobber(w)
@@ -321,7 +337,7 @@ end
 end
 
 const MODELS = (; arrow, do_block, long_form, named, nested, scaled_thrice, made, arrays, helpers,
-                in_cell, captured_later, bound_in_loop, renewal_rule, guarded, groups_rule, delay_mass)
+                in_cell, lazy_plates, captured_later, bound_in_loop, renewal_rule, guarded, groups_rule, delay_mass)
 # The exception runtime does not carry arrays through a scan, with or without
 # a function argument.
 const PORTABLE_ONLY = (:groups_rule,)
