@@ -257,6 +257,7 @@ is_cheap(f) = f in (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, 
 # function is called entry by entry.
 is_arithmetic(f) = is_cheap(f) || f in (/, abs2, max, min, muladd, inv, sqrt, float, exp)
 calls_out(s::Statement) = s.dotted && !is_arithmetic(s.f) && !(s.f === (^) && s.args[2] isa Integer)
+reads_an_array(f) = f === exp
 # Whether it makes floating-point numbers of the whole numbers in an array.
 whole(T::Type) = T <: AbstractArray{<:Integer} && !(eltype(T) <: Bool)
 converts(b::Builder, s::Statement) = s.dotted && eltype(b.types[s.name]) <: AbstractFloat &&
@@ -270,6 +271,10 @@ so that elementwise steps become one loop, as an author would write them. Cheap
 arithmetic goes there each time it is read, if only elementwise steps read it: that
 takes less time than an array of its own. So does a comparison of entries for every
 reader, as an array of `Bool` packs its bits.
+
+The operand of `exp` goes to an array first if it takes several steps. The loop that
+Julia fills an array with picks each entry's index anew, and with both in it, it runs
+one entry at a time: `exp.(q[1] .+ q[2] .* x)` took 1.8 times as long as the two loops.
 
 A loop that calls a function converts no whole numbers: these go to an array first.
 On x86 the conversion keeps half of the register it writes to, which the call before
@@ -293,6 +298,8 @@ function written(b::Builder, block::Block)
     again(s) = s.dotted && is_cheap(s.f) && all(a -> !haskey(moved, a) || a in cheap, s.args)
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
     assignments = Any[]
+    waits(a) = a isa Symbol && haskey(moved, a) && is_array(b.types[a])
+    several_steps(a) = waits(a) && any(waits, b.definitions[a].args)
     # The steps that wait for their reader, and have a call or a conversion inside.
     calling, converting = Set{Symbol}(), Set{Symbol}()
     function keep!(names, args)
@@ -306,6 +313,7 @@ function written(b::Builder, block::Block)
         if s isa Statement
             inside(names) = any(a -> a isa Symbol && a in names, s.args)
             if s.dotted
+                reads_an_array(s.f) && keep!(Set{Symbol}(a for a in s.args if several_steps(a)), s.args)
                 calls_out(s) && keep!(converting, s.args)
                 (converts(b, s) || inside(converting)) && keep!(calling, s.args)
             end
