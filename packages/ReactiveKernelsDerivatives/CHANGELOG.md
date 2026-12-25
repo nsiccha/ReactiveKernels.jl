@@ -53,6 +53,15 @@
   plate, takes less time under `prepare_nonallocating`: over 1,000 rows the gradient took
   about a sixth less with 16 parts and a twelfth less with 3. Under `prepare` nothing
   changes, and neither do the numbers: no digit differed in the cases tried.
+- The slope of a composition that ReactiveKernels computes as one function follows that
+  function. The slope of `log1p(-logistic(x))` was 2e-8 off at `x = 20`, 3% at 34 and
+  infinite from 40 on, without an error and beside an exact value. So were those of
+  `log(p) - log1p(-p)` with `p = logistic(x)`, and with `simplify = false` that of
+  `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
+  `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
+  value is finite. `logsumexp(x)` of a whole array is taken now.
+- DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
+  loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,

@@ -7,7 +7,13 @@ version = "0.1.1"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 
+# Not loaded here, only its version matters: ReactiveKernels reads the slopes from it, and
+# before 1.18.1 that of `logistic(x)` loses its digits for a large `x`.
+[weakdeps]
+DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
+
 [compat]
+DiffRules = "1.18.1"
 DifferentiationInterface = "0.7"
 Enzyme = "0.13"
 LogExpFunctions = "0.3.6, 1.0.2"

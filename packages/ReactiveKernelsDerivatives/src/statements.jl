@@ -133,7 +133,7 @@ with_dots(f, xs...) = f.(xs...)
 plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write!(b, dense, a) : a for a in args]
 
 "Write one call and return the name of its result."
-function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
+function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false)
     args = Any[whole!(b, a) for a in args]
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol
@@ -147,8 +147,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
     if b.forward
-        x = softplus_operand(b, f, args, dotted)
-        x === nothing || return write!(b, log1pexp, x; dotted, base)
+        x = as_written ? nothing : as_the_core!(b, f, ref, args, dotted; base)
+        x === nothing || return x
         is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; dotted, base)
     end
     # A function of the author may give another value each time, like `rand`.
@@ -163,6 +163,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(f, Tuple{types...}) || Union{} in types) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
+    N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing
+    N isa DataType && isempty(N.parameters) && pure_nothrow(f, types) && return type_name(N)
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),
         " does not follow from its arguments' types ", join(types, ", "))
     name = fresh!(b, base)
@@ -240,8 +243,10 @@ function count_names!(uses, s::Choice)
 end
 function count_names!(uses, block::Block)
     foreach(a -> count_names!(uses, a), block.results)
-    foreach(s -> count_names!(uses, s), isempty(stored_arrays(block.steps)) ? live(block) : block.steps)
+    foreach(s -> count_names!(uses, s), written_steps(block))
 end
+"The steps of an arm that count: with a write among them all, as it counts for what follows."
+written_steps(block::Block) = isempty(stored_arrays(block.steps)) ? live(block) : block.steps
 
 "The steps of a block that its results need."
 function live(block::Block)
@@ -272,6 +277,8 @@ function spelled(b::Builder, s::Statement, args)
     # The names are quoted, so that none is taken for a variable.
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
+    # ReactiveKernels has a buffer for a row, a column or a block `A[:, j]` in this form only.
+    s.f === getindex && !s.dotted && length(args) > 2 && is_array(b.types[s.name]) && return Expr(:ref, args...)
     s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP_OF_A_NUMBER : spelled(b, s.ref), args...)
     s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
     head = s.f === exp ? NATIVE_EXP : spelled(b, s.ref)
@@ -286,7 +293,7 @@ size_of(x::Expr) = 1 + sum(size_of, x.args; init = 0)
 const LONGEST = 80
 
 # What costs less to compute again than to keep in an array of its own.
-is_cheap(f) = f in (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
+is_cheap(f) = f in (identity, abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
 
 # Of these the compiler makes a loop that runs several entries at a time. Any other
 # function is called entry by entry.

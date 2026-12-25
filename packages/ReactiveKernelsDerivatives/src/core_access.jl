@@ -18,6 +18,36 @@ const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
 # (`src/nonallocating.jl` of the core) does not apply `_kernel_native_calls`.
 const NATIVE_EXP_OF_A_NUMBER = GlobalRef(RK, :_native_exp)
 
+"A call as the core's rewriting reads it."
+core_spelling(ref, args, dotted::Bool) =
+    dotted ? Expr(:call, GlobalRef(RK, :_native_broadcasted), ref, args...) : Expr(:call, ref, args...)
+
+"""
+    stable_form(call, definitions, names) -> (; f, operands) or nothing
+
+The one function by which the core computes `call` together with the calls that made
+its operands, or `nothing` where it computes `call` as it is written. `definitions`
+has the calls that made some of the `names`. All are in `core_spelling`.
+"""
+function stable_form(call::Expr, definitions::Dict{Symbol,Any}, names)
+    program = Expr(:->, Expr(:tuple, names...), Expr(:block, call))
+    form = last(RK._stable_rewrites(program, (), definitions; parts = false).args[2].args)
+    dotted = call.args[1] == GlobalRef(RK, :_native_broadcasted)
+    ref, operands... = dotted ? form.args[2:end] : form.args
+    ref == call.args[dotted ? 2 : 1] ? nothing :
+        (; f = getglobal(ref.mod, ref.name), operands = Any[RK._rw_unwrap_fn(a) for a in operands])
+end
+
+"What was written for the function `f` of operands of these types, or `nothing`."
+function recorded_source(f, types)
+    source = RK._traceable_source(Core.Typeof(f), types...)
+    source === nothing && return nothing
+    names, body, module_, _, constants, _ = source
+    (; names, body, module_, constants)
+end
+const tie_exact_logaddexp = RK._tie_exact_logaddexp
+const shifted_logsumexp = RK._rk_logsumexp
+
 # How the core calls the check of an input.
 is_input_check(::typeof(RK._input_check)) = true
 
