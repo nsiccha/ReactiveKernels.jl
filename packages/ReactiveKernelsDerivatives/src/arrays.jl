@@ -162,8 +162,10 @@ function column_dots!(out, A, c)
     end
     out
 end
-# C++ and JAX have a product of their own: their printers never meet the loop.
-printed_as(f, types) = nothing
+# What the printers for C++ and JAX read for a function of this package that is not traceable: its
+# lowered code. For another package's functions they do so by themselves, for the core's own not.
+printed_as(f, types) = f isa Function && parentmodule(f) === @__MODULE__() ? lowered_as_written(f, types) : nothing
+# They have a product of their own, and never meet the loop.
 printed_as(::typeof(adds_itself), types) = ReactiveKernels.TraceableSource((:A, :c), false, @__MODULE__)
 # (`transposed_times` alone calls `column_dots!`, and reads its result only, so that this may leave
 # `out` as it is. The last digits may differ.)

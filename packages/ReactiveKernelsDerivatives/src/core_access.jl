@@ -12,6 +12,8 @@ using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlo
 # several entries at a time.
 const native_exp = RK._native_scalar_exp
 const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
+# Its printer for C++ does not know this name.
+printed_as(::typeof(native_exp), types) = RK.TraceableSource((:x,), :(exp(x)), @__MODULE__)
 # The same for a call without a dot, by the name that the core puts there itself and that
 # all its printers know. It can go when `prepare_nonallocating` puts it there as well: in
 # a loop that fills an array it leaves Julia's `exp`, a call, since `_traced_update_expr`
@@ -249,6 +251,12 @@ function source_of(f, types)
     source = RK._lowered_source(f, types)
     source isa Union{String,Nothing} && return source
     (; names = source[1], body = source[2], module_ = source[3], trailing = source[4], recorded = false)
+end
+
+"The lowered code of `f` as a printer takes it, or `nothing` where that has no form of its own, as for a loop."
+function lowered_as_written(f, types)
+    source = RK._lowered_source(f, types.parameters)
+    source isa Tuple && source[4] === nothing ? RK.TraceableSource(source[1:3]...) : nothing
 end
 
 "The global name of the function `f`, or `nothing` when it has none."
