@@ -41,10 +41,6 @@ _field_hides_array(@nospecialize(F)) =
 @inline _same_array(a::A, b::A) where {A<:Array} = a === b
 @inline _same_array(a, b) = false
 
-# The arrays with a place for each entry, which can be undefined. A `Dict` keeps its
-# values in a `Memory` from Julia 1.11 on.
-const _StoredArray = isdefined(Base, :Memory) ? Union{Array,getfield(Base, :Memory)} : Array
-
 # Whether two values share memory in any array inside them. Two that both hold arrays
 # in containers are compared by the identities of all their arrays (`Base.dataids`), so
 # two disjoint views of one array count as sharing.
@@ -65,7 +61,7 @@ function _storage_ids!(ids::Set{UInt}, @nospecialize(value), seen)
         push!(seen, value)
     end
     value isa AbstractArray && union!(ids, Base.dataids(value))
-    if value isa _StoredArray
+    if value isa _ElementStorage
         isbitstype(eltype(value)) && return ids
         for i in eachindex(value)
             isassigned(value, i) && _storage_ids!(ids, value[i], seen)

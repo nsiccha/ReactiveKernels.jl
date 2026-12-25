@@ -4,6 +4,12 @@
 # consulted inside a prepared kernel (see codegen.jl); the hot path sees only
 # ordinary Julia values.
 
+# What stores elements that its fields do not name. A walk over the objects that
+# a value holds reads these by index. Since Julia 1.11 a dictionary or a set
+# keeps its entries in a `Memory`, not in an `Array`.
+const _ElementStorage = @static isdefined(Core, :GenericMemory) ?
+    Union{Array,Core.GenericMemory} : Array
+
 # Every `Value` has an identity independent of its name or of any particular
 # graph. Identity must not depend solely on the name (gist §5), so two values
 # may share a name yet remain distinct.

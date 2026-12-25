@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.51
+
+- The FlatPPL form of a checked distribution parameter loads together with
+  `ReactiveKernelsFlatPPL`. `flatppl_law` needs no back end, as before. This
+  needs ReactiveKernels 0.2.335.
+
 ## 0.1.50
 
 - `bernoulli` and `binomial` take `probit`, the standard normal quantile of

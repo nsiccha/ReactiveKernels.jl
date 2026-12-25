@@ -11223,7 +11223,7 @@ function _program_modules!(found::Vector{Module}, @nospecialize(x), seen::IdDict
     else
         T = typeof(x)
         _program_modules!(found, T, seen)
-        if x isa Array || (@static isdefined(Core, :GenericMemory) ? x isa Core.GenericMemory : false)
+        if x isa _ElementStorage
             isprimitivetype(eltype(x)) && return nothing
             for i in eachindex(x)
                 isassigned(x, i) && _program_modules!(found, x[i], seen)
@@ -12974,7 +12974,7 @@ function _replicated_alias(cache::AbstractArray, arg::AbstractArray)
 end
 # An entry of an `Array` may be undefined. It holds no array, and a program that
 # never reads it runs, so the walk passes over it.
-function _replicated_alias(cache::AbstractArray, arg::_StoredArray)
+function _replicated_alias(cache::AbstractArray, arg::_ElementStorage)
     _shares_storage(cache, arg) && return true
     _replicated_may_contain_array(eltype(arg)) || return false
     for i in eachindex(arg)

@@ -3,6 +3,7 @@ using Pkg
 const _REPOSITORY_ROOT = normpath(joinpath(@__DIR__, ".."))
 const _ROOT_PROJECT = joinpath(_REPOSITORY_ROOT, "Project.toml")
 const _ROOT_TEST_PACKAGE_PATHS = (
+    joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsFlatPPL"),
     joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsJS"),
     joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsDerivatives"),
     joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsCompatibilityExamples"),
@@ -102,9 +103,6 @@ const _MATRIX_CORE_TESTS = (
     "test_slurped_names.jl",
     "test_runtime_helpers.jl",
     "test_runtime_helper_exports.jl",
-    "test_flatppl_source.jl",
-    "test_flatppl_records.jl",
-    "test_flatppl_work.jl",
     "test_nested_helper_inference.jl",
     "test_julia_syntax_bindings.jl",
     "test_symbol_invalidation.jl",

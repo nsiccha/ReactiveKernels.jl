@@ -38,6 +38,21 @@ end
 @kernel wp_same(x::Vector{Float64}, y::Float64) = begin
     z = x .+ y
 end
+# A `plate` in an arm of a branch and in a loop.
+@kernel wp_lazy(x::Vector{Float64}, a::Float64) = begin
+    asked = a > 0 ? sum(plate(x) do v
+        w = v * a
+        w + 1.0
+    end) : 0.0
+    counted = let s = 0.0
+        for k in 1:3
+            s += sum(plate(x, a) do v, b
+                v * b + k
+            end)
+        end
+        s
+    end
+end
 wp_record(p, x) = (; total = p.scale * sum(x), logs = (log(p.scale), log1p.(x)))
 wp_method(name, f, inputs, output) = Procedure(name; inputs, outputs = (:r,), types = (; r = output),
     body = [Call(:r, FunctionCallee(name, f), Tuple(first.(inputs)))])
@@ -45,6 +60,10 @@ wp_result(report, name) = only(r for r in report.results if r.name == name)
 wp_steps(report, name) = [report.steps[s.step].code for s in wp_result(report, name).lost]
 
 const WP_TIMES = collect(0.0:2.0:24.0)
+@testset "wgsl_precision: a plate that its statement does not always run" begin
+    report = wgsl_precision(wp_lazy, [([1.0, 2.0], 2.0), ([1.0, 2.0], -2.0)]; want = (:asked, :counted))
+    @test isempty(report.failures) && all(r -> r.relative < 1e-6, report.results)
+end
 @testset "wgsl_precision: the guide's two kernels" begin
     near = [(1.0, 1.0 - d, 10.0, WP_TIMES) for d in (0.9, 1e-2, 1e-4, 1e-5, 0.0)]
     # Equal rates have no curve in the first form, in 64 bits neither.

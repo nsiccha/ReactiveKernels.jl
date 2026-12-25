@@ -358,7 +358,7 @@ end
     isbitstype(eltype(value)) && return false
     # A lazy array's getindex can compute or throw, even in an arm the kernel
     # never takes. Inspect its stored operands without evaluating its elements.
-    value isa _StoredArray || return _into_fields_alias(dst, value, seen)
+    value isa _ElementStorage || return _into_fields_alias(dst, value, seen)
     seen = _into_seen(value, seen)
     seen === nothing && return false
     any(i -> isassigned(value, i) && _into_aliases(dst, value[i], seen), eachindex(value))
