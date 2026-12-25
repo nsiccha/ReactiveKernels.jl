@@ -50,7 +50,8 @@ js_apart(x, t::Tuple) = first(t) * js_apart(x, Base.tail(t)) + 1.0
     total::Float64 = js_apart(x, (1.0, 2.0, 3.0, 4.0, 5.0))
 end
 js_from(t::NTuple{N,Float64}, ::Val{N}) where {N} = t[N]
-js_from(t::NTuple{N,Float64}, ::Val{K}) where {N,K} = t[K] - js_from(t, Val(K + 1))
+# Julia infers no type for a walk that counts up in `Val`, so the call states it.
+js_from(t::NTuple{N,Float64}, ::Val{K}) where {N,K} = t[K] - js_from(t, Val(K + 1))::Float64
 @kernel js_fn_positions(x::Float64) = begin
     entries = ntuple(i -> x * i, Val(40))
     total::Float64 = js_from(entries, Val(1))
