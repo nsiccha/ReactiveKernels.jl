@@ -944,6 +944,14 @@ function _jax_names_for!(w, ex, iterations)
     # The lists of which the source shows what the loop leaves at each place.
     exact = Symbol[r for (r, _) in puts if _jax_only_at(ex.args[2], r, variable) && !_jax_skips_steps(ex.args[2])]
     had = isempty(exact) ? Set{Any}() : Set{Any}(_jax_link_key(l) for l in w.state.links)
+    # `r[k] = vec(a)` puts one array at each place, too.
+    plain && _each(_jax_looped_shares(ex.args[2], variable)) do (r, value)
+        r in w.known && holds(r, value) || return
+        # A copy is another array in each pass.
+        _all_of(l -> l.kind === :rows || l.whole === _JAX_NEW_NAME, _jax_names_links(w, _JAX_NEW_NAME, value)) && return
+        a = _jax_names_part!(w, value, "each pass")
+        a === nothing || (puts = Tuple{Symbol,Symbol}[puts...; (r, a)])
+    end
     # A name that the body declares `local` is its own, as the loop's variables are.
     own = length(iterations) == 1 ? _jax_declared_locals!(copy(bound), ex.args[2]) : bound
     _jax_names_scope!(w, own, iteration) do outer
@@ -997,6 +1005,18 @@ function _jax_looped_puts(body, k)
         r, a = s.args[1].args[1], s.args[2]
         r isa Symbol && a isa Symbol && a !== k && last(_jax_puts_into!(Any[], body, r)) === s &&
             !_jax_rebinds(body, a) && !_jax_rebinds(body, r) && push!(found, (r, a))
+    end
+    found
+end
+# The same for what is no name: `(r, value)`, where `value` reads nothing that the loop gives a value.
+function _jax_looped_shares(body, k)
+    found = Tuple{Symbol,Any}[]
+    bound = push!(_jax_bound_names!(Set{Symbol}(), body), k)
+    for s in (Meta.isexpr(body, :block) ? body.args : ())
+        Meta.isexpr(s, :(=), 2) && Meta.isexpr(s.args[1], :ref, 2) && s.args[1].args[2] === k || continue
+        r, value = s.args[1].args[1], s.args[2]
+        r isa Symbol && value isa Expr && !(r in bound) && last(_jax_puts_into!(Any[], body, r)) === s &&
+            isdisjoint(_jax_all_symbols!(Set{Symbol}(), value), bound) && !_jax_reads_name(value, r) && push!(found, (r, value))
     end
     found
 end
@@ -4855,8 +4875,11 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
                 passed = other === s || any(((o, u),) -> (u ? o.whole : o.part) === other, steps)
                 # `r = (; p = a, q = a); b = r.p`: from `b` through `r` to `a`, and
                 # back to `r` at its other field. So for `v = [a, a]; r = v` and `r[1]`.
+                # After `r[k] = r[k-1]` the array read at `k - 1` is at `k` too.
+                moved_on = !isempty(steps) && !last(last(steps)) && first(last(steps)).kind === :entry &&
+                    first(last(steps)).whole === other && first(last(steps)).args != l.args
                 back = again || up && (_jax_one_field(l) || l.args == Any[_JAX_ANOTHER_ENTRY] ||
-                                       l.kind === :entry && l.put && _all_of(i -> i isa Int, l.args))
+                                       l.kind === :entry && l.put && (moved_on || _all_of(i -> i isa Int, l.args)))
                 passed && other !== s && !back && continue
                 _jax_store_reaches(l, at, through, up) && get(visits, other, 0) < 3 || continue
                 visits[other] = get(visits, other, 0) + 1
