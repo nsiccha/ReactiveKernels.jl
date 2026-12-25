@@ -52,8 +52,9 @@ dotted_visits(0.5, [Visit(1, Dose(10.0, 0.0)), Visit(2, Dose(20.0, 2.0))])
 ```
 
 Beside the rows, numbers, `Ref`s and vectors may stand, of which one with a single entry
-repeats. `jax_source` refuses a matrix or a tuple there. For rows selected by a mask, as in
-`rows[mask]`, a vector beside them has to be selected by the same mask.
+repeats. `jax_source` refuses a matrix or a tuple there. It also refuses a vector beside rows
+selected by a computed mask, `rows[mask]`, even if the same mask selects the vector. Make that
+vector a field of the rows, so that one selection covers both.
 
 A field may also be a vector of numbers with a length of its own in each row, unless it is
 inside another record. Rows with a vector inside another record stay a list. A statement that

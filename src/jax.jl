@@ -3083,7 +3083,12 @@ end
 # length per entry of a ragged vector of vectors, or a lengths tree per
 # record of a vector of records with padded fields.
 _jax_entry_lengths(c::_PyVal) = !isempty(c.extent) && _jax_is_array(c.T) &&
-    ((_jax_ragged(c.T) && !_jax_outer_rows(c)) || _jax_is_tuple(eltype(c.T)))
+    ((_jax_ragged(c.T) && !_jax_outer_rows(c)) || _jax_holds_vectors(eltype(c.T)))
+# Whether a record has an array among its fields, or in a record it holds. Where
+# it has none, the extent of a vector of such records counts its rows, as after
+# a selection by a mask.
+_jax_holds_vectors(@nospecialize(T)) = _jax_is_tuple(T) &&
+    any(F -> !(F isa Type) || F <: AbstractArray || _jax_holds_vectors(F), fieldtypes(T))
 
 const _jax_desugar_do = Emission.desugar_do
 
@@ -13792,6 +13797,9 @@ function _jax_call_positional(ctx::_JaxContext,
         x.T.T <: Tuple && length(args) == 2 && return _jax_tuple_element(ctx, x, args[2])
         x.T.T <: Ref && f === getindex && length(args) == 1 && return only(x.T.fields)
     end
+    # A field by its name, as in `getfield.(rows, :b)`.
+    _jax_is_tuple(x.T) && length(args) == 2 && args[2].T === Symbol && (f === getfield || x.T <: NamedTuple) &&
+        return _jax_property(ctx, x, _jax_static_symbol(ctx, args[2]))
     _jax_is_tuple(x.T) && length(args) >= 2 && return _jax_tuple_element(ctx, x, args[2])
     if f !== getfield && _jax_is_array(x.T)
         v = _jax_index_values(ctx, x, args[2:end])

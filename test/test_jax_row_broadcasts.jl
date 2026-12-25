@@ -76,6 +76,12 @@ end
 @kernel fields(x::Float64, rows::Vector{Flat}) = begin
     total = x * sum(getfield.(rows, :b))
 end
+@kernel named_fields(x::Float64, rows::Vector{Flat}) = begin
+    total = x * sum(getindex.(rows, :b))
+end
+@kernel properties(x::Float64, rows::Vector{Obs}) = begin
+    total = x * sum(getproperty.(rows, :b))
+end
 @kernel lasts(x::Float64, rows::Vector{Tuples}) = begin
     total = x * sum(last.(rows))
 end
@@ -87,6 +93,9 @@ end
 # Some of the rows, and all of them in each cell of a plate.
 @kernel masked(x::Float64, rows::Vector{Flat}) = begin
     total = sum(value_flat.(rows[[x * i > 1.0 for i in 1:length(rows)]], x))
+end
+@kernel masked_map(x::Float64, rows::Vector{Flat}) = begin
+    total = sum(map(r -> value_flat(r, x), rows[[x * i > 1.0 for i in 1:length(rows)]]))
 end
 @kernel sliced(x::Float64, rows::Vector{Flat}) = begin
     total = sum(value_flat.(rows[2:end], x))
@@ -111,17 +120,22 @@ for (nrows, n) in ((3, 3), (3, 1), (1, 3), (1, 1), (0, 0), (0, 1), (1, 0), (3, 2
 end
 for n in (0, 1, 4)
     rows = table(:flat, n)
-    for kernel in (:beside_range, :anonymous, :fields, :records, :masked)
+    for kernel in (:beside_range, :anonymous, :fields, :named_fields, :records, :masked, :masked_map)
         add(getfield(@__MODULE__, kernel), "$kernel, $n rows", (; x = 0.7, rows))
     end
     n == 0 || add(sliced, "sliced, $n rows", (; x = 0.7, rows))
     add(lasts, "lasts, $n rows", (; x = 0.7, rows = table(:tuples, n)))
+    add(properties, "properties, $n rows", (; x = 0.7, rows = table(:obs, n)))
     add(beside_ref, "beside_ref, $n rows", (; x = [0.7, 0.2], rows))
     add(in_plate, "in_plate, $n rows", (; x = [0.7, 0.2], rows))
 end
 
 emitted(kernel, args, plate_layout) = jax_source(kernel; have = keys(args), want = :total,
     data = Tuple(k for k in keys(args) if k !== :x), plate_layout)
+# The rows of a struct as Python gets them, by their fields.
+fields_of(x) = x
+fields_of(r::Union{Obs,Span,Visit}) = NamedTuple{fieldnames(typeof(r))}(ntuple(k -> fields_of(getfield(r, k)), fieldcount(typeof(r))))
+fields_of(rows::Vector{<:Union{Obs,Visit}}) = map(fields_of, rows)
 # The gradient, by differences where an entry of the input is one.
 slope(f, x::Number) = first(rk_fd_gradient(v -> f(v[1]), [x]))
 slope(f, x) = isempty(x) ? Float64[] : rk_fd_gradient(f, x)
@@ -129,7 +143,7 @@ slope(f, x) = isempty(x) ? Float64[] : rk_fd_gradient(f, x)
 @testset "jax_source: a dotted call over a vector of records" begin
     if rk_jax_available()
         jobs = [(; c..., layout) for c in CASES for layout in (:padded, :groups, :chains)]
-        got = rk_jax_evaluate_cases([(; src = emitted(j.kernel, j.args, j.layout), args = Any[values(j.args)...],
+        got = rk_jax_evaluate_cases([(; src = emitted(j.kernel, j.args, j.layout), args = Any[map(fields_of, values(j.args))...],
                                         grad = true, prepare = true) for j in jobs])
         @testset "$(j.name), $(j.layout)" for (j, g) in zip(jobs, got)
             f(x) = prepare(j.kernel; have = keys(j.args), want = :total)(x, Base.tail(values(j.args))...)
@@ -162,6 +176,10 @@ end
 @kernel beside_masked(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
     total = sum(weighted.(rows[[x * i > 1.0 for i in 1:length(rows)]], w, x))
 end
+@kernel both_masked(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    keep = [x * i > 1.0 for i in 1:length(rows)]
+    total = sum(weighted.(rows[keep], w[keep], x))
+end
 @traceable first_of(r, t) = t * r.a
 @kernel listed(x::Float64, rows::Vector{Deep}) = begin
     total = sum(first_of.(rows, x))
@@ -173,6 +191,7 @@ end
         refused("only numbers, `Ref`s and vectors", beside_matrix, :rows, :w)
         refused("only numbers, `Ref`s and vectors", beside_tuple, :rows)
         refused("vectors padded to different lengths", beside_masked, :rows, :w)
+        refused("vectors padded to different lengths", both_masked, :rows, :w)
         refused("are not stored by columns", listed, :rows)
     end
 end

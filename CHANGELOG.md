@@ -27,7 +27,13 @@ are recorded in the git history only.
 - `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:
   the module applies `f` to each row, in every plate layout. Numbers, `Ref`s and
   vectors may stand beside the rows. The module used to be written and then failed
-  in JAX. A matrix or a tuple beside the rows is refused with an error.
+  in JAX. A matrix or a tuple beside the rows is refused with an error, and so is a
+  vector beside rows selected by a computed mask.
+- `jax_source`: `f.(rows, x)` and `map(f, rows)` over records selected by a computed
+  mask, `rows[mask]`, run. Where the records hold no vectors, the module read the number
+  of selected rows as lengths inside each row and failed in JAX.
+- `jax_source` translates `getfield(row, :b)` and `row[:b]` on a record, so
+  `getfield.(rows, :b)` too. They were refused before.
 
 ## 0.2.342
 
