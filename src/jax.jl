@@ -2132,8 +2132,11 @@ end
 # A vector of records with a record layout, read at `at` (a Python index into its own axis):
 # the same entries of each field's array. `extent` is the number of rows read where the
 # rest are padding.
-function _jax_layout_at(x::_PyVal, at::AbstractString, @nospecialize(T), extent::AbstractString)
-    select(code) = "jax.tree_util.tree_map(lambda a: a[" * at * "], " * code * ")"
+function _jax_layout_at(ctx::_JaxContext, x::_PyVal, at::AbstractString, @nospecialize(T), extent::AbstractString)
+    # A field's rows that the chains layout packs are selected as rows, not as its arrays.
+    packed = ctx.mod.layout === :chains && _jax_field_lengths(x) ? ", is_leaf=lambda a: isinstance(a, _RKChainRows)" : ""
+    isempty(packed) || _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+    select(code) = "jax.tree_util.tree_map(lambda a: a[" * at * "], " * code * packed * ")"
     _PyVal(select(x.code), T, false, isempty(x.extent) ? "" : select(x.extent), "",
            _jax_padded_fields(x), _JaxRecordLayout(x.origin.fields, extent, isempty(extent) ? 0 : 1))
 end
@@ -2147,7 +2150,7 @@ function _jax_layout_rows(ctx::_JaxContext, x::_PyVal, index)
     extent = i === nothing ? "" : i.extent
     # Each array is read at the positions, which are computed once.
     i === nothing || occursin(':', part) || (part = _jax_bind!(ctx, :positions, _PyVal(part, Vector{Int})).code)
-    _jax_layout_at(x, part, x.T, extent)
+    _jax_layout_at(ctx, x, part, x.T, extent)
 end
 
 # Index `x` with Julia indices `indices` (source expressions). An assignment
@@ -2208,6 +2211,18 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     !target && _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
     prefix = target ? nothing : _jax_prefix(ctx, x, indices)
     prefix === nothing || return prefix
+    # A slice, a gather or a mask of rows whose vector fields have lengths of their own
+    # keeps those lengths apart from its number of rows, as a record layout does.
+    if ctx.host === nothing && !target && x.T <: AbstractVector && _jax_field_lengths(x) && length(indices) == 1
+        rows = x.origin isa _JaxRecordLayout ? x : _jax_with_origin(x, _jax_element_layout(eltype(x.T)))
+        index = only(indices)
+        if !_jax_written_slice(index)
+            index = _jax_bound_expr(ctx, _jax_column(rows, 1), 1, index)
+            indices = [index]
+        end
+        index isa _PyVal && index.T isa Type && index.T <: Integer && index.T !== Bool ||
+            return _jax_layout_rows(ctx, rows, index)
+    end
     # A record table's own axis is separate from the lengths of its fields.
     # Resolve `end` on that axis before projecting any field columns.
     if ctx.host === nothing && !target && x.T <: AbstractVector &&
@@ -2217,7 +2232,7 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         indices = [i]
         if !_jax_columns(x.T) && i.T isa Type && i.T <: Integer && i.T !== Bool
             at = _jax_minus_one(_jax_bind!(ctx, :record_index, i))
-            return _jax_bind_record_entry(ctx, _jax_layout_at(x, at, eltype(x.T), ""))
+            return _jax_bind_record_entry(ctx, _jax_layout_at(ctx, x, at, eltype(x.T), ""))
         end
     end
     if ctx.host === nothing && !target && x.T <: AbstractVector && !_jax_columns(x.T) &&
@@ -14993,8 +15008,13 @@ function _jax_column(x::_PyVal, k::Integer)
     code = _py_atom(x.code) * "[" * string(k - 1) * "]"
     # A vector field whose rows have their own lengths: a padded row per
     # element, with that field's lengths.
-    _jax_field_lengths(x) && return _PyVal(code, Array{F,ndims(x.T)}, x.static,
-                                          _jax_field_extent(x, k, F))
+    if _jax_field_lengths(x)
+        lengths = _jax_field_extent(x, k, F)
+        # The rows past a selection's own number of rows are padding.
+        count = x.origin isa _JaxRecordLayout && ndims(x.T) == 1 ? x.origin.axis_extent : ""
+        isempty(count) || isempty(lengths) || return _jax_group_value(code, Vector{F}, count, lengths)
+        return _PyVal(code, Array{F,ndims(x.T)}, x.static, isempty(lengths) ? count : lengths)
+    end
     # A vector field's rows all have the stacked width.
     _PyVal(code, Array{F,ndims(x.T)}, x.static, F <: Number ? x.extent :
            "jnp.full((" * code * ".shape[0],), " * code * ".shape[1])")

@@ -105,6 +105,52 @@ end
     total = sum(parts)
 end
 
+# Rows with a vector of their own length. A selection of rows used to lose those lengths, so
+# that the padding of a shorter row counted as its entries.
+const Series = @NamedTuple{t::Vector{Float64}, y::Float64}
+struct Timed
+    t::Vector{Float64}
+    y::Float64
+end
+const SERIES = (; series = Series, timed = Timed)
+series(t, y) = (; t, y)
+timed(t, y) = Timed(t, y)
+@traceable value_series(r, x) = x * sum(r.t) + r.y + 0.1 * length(r.t)
+for (kind, T) in pairs(SERIES)
+    name(way) = Symbol(way, :_, kind)
+    @eval begin
+        @traceable $(name(:slices))(x, rows) =
+            sum(value_series(r, x) for r in rows[1:end-1]; init = 0.0) +
+            3.0 * sum(map(r -> value_series(r, x), rows[2:end]))
+        @traceable $(name(:gathers))(x, rows) = sum(map(r -> value_series(r, x), rows[[3, 1, 4, 1]]))
+        @traceable $(name(:masks))(x, rows) =
+            sum(value_series(r, x) for r in rows[[x * i > 1.0 for i in 1:length(rows)]]; init = 0.0)
+        @traceable function $(name(:ends))(x, rows)
+            s = 0.0
+            for r in rows[(x > 0.5 ? 2 : 1):end]
+                s = 0.5s + value_series(r, x)
+            end
+            s
+        end
+        @traceable function $(name(:entries))(x, rows)
+            rest = rows[2:end]
+            value_series(rest[1], x) + length(rest) - 2.0 * value_series(rest[end], x) + rest[1].t[2]
+        end
+        @kernel $(name(:slice))(x::Float64, rows::Vector{$T}) = begin total = $(name(:slices))(x, rows) end
+        @kernel $(name(:gather))(x::Float64, rows::Vector{$T}) = begin total = $(name(:gathers))(x, rows) end
+        @kernel $(name(:mask))(x::Float64, rows::Vector{$T}) = begin total = $(name(:masks))(x, rows) end
+        @kernel $(name(:end))(x::Float64, rows::Vector{$T}) = begin total = $(name(:ends))(x, rows) end
+        @kernel $(name(:entry))(x::Float64, rows::Vector{$T}) = begin total = $(name(:entries))(x, rows) end
+        @kernel $(name(:plated))(x::Float64, rows::Vector{$T}) = begin
+            some = rows[2:end]
+            parts = plate(some, Ref(x)) do r, t
+                value_series(r, t)
+            end
+            total = sum(parts)
+        end
+    end
+end
+
 # A row as Python gives it: the values of its fields in order.
 python(x::Number) = x
 python(x::AbstractVector) = map(python, x)
@@ -133,6 +179,29 @@ python(x) = ntuple(k -> python(getfield(x, k)), fieldcount(typeof(x)))
             @test g.value ≈ f(0.7, c.rows) rtol = 1e-12
             # Near 0.7 every total is linear in `x`.
             @test g.grad ≈ (f(0.71, c.rows) - f(0.69, c.rows)) / 0.02 rtol = 1e-9 atol = 1e-9
+        end
+    else
+        @test_skip "RK_JAX_PYTHON names no Python with jax"
+    end
+end
+
+@testset "jax_source: selected rows keep the lengths of their vectors" begin
+    data = (([1.0], 2.0), ([2.0, 3.0, 5.0], 4.0), (Float64[], 8.0), ([7.0, 11.0], 16.0))
+    # The mask selects rows 2 to 4, row 4, all rows and none.
+    cases = [(; way, kind, layout, x, spec, rows = SERIES[kind][getfield(@__MODULE__, kind)(d...) for d in data],
+                src = jax_source(spec; have = (:x, :rows), want = :total, data = (:rows,), plate_layout = layout))
+             for way in (:slice, :gather, :mask, :end, :entry, :plated) for kind in keys(SERIES)
+             for spec in (getfield(@__MODULE__, Symbol(way, :_, kind)),)
+             for layout in (:padded, :chains) for x in (way in (:mask, :end) ? (0.7, 0.3, 1.5, 0.2) : (0.7,))]
+    if rk_jax_available()
+        got = rk_jax_evaluate_cases([(; c.src, args = (c.x, python(c.rows)), grad = true, prepare = true) for c in cases])
+        natives = Dict(c.spec => prepare(c.spec; have = (:x, :rows), want = :total) for c in cases)
+        @testset "$(c.way), $(c.kind), $(c.layout), x = $(c.x)" for (c, g) in zip(cases, got)
+            f = natives[c.spec]
+            @test !haskey(g, :error)
+            haskey(g, :error) && (@info "failed" c.way c.kind c.layout g.error; continue)
+            @test g.value ≈ f(c.x, c.rows) rtol = 1e-12
+            @test g.grad ≈ (f(c.x + 1e-3, c.rows) - f(c.x - 1e-3, c.rows)) / 2e-3 rtol = 1e-9 atol = 1e-9
         end
     else
         @test_skip "RK_JAX_PYTHON names no Python with jax"
