@@ -1678,6 +1678,7 @@ end
 function _jax_assign!(ctx::_JaxContext, lhs, rhs)
     ctx.host !== nothing && lhs isa Expr && lhs.head === :call &&
         return _host_local_function!(ctx, lhs, rhs)
+    Meta.isexpr(lhs, (:call, :where)) && _jax_refused_local_function(ctx, lhs)
     name = lhs isa Expr && lhs.head === :(::) ? lhs.args[1] : lhs
     ctx.host === nothing || _host_own_shared!(ctx, name)
     # On the host `y = x` of a local names the same value, as Julia's does, so
@@ -14078,6 +14079,8 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
     _jax_slots_inputs!(ctx, inputs)
     ctx.source_module = mod
     ctx.captures = captures
+    source = _local_functions_filled(source)
+    ctx.host === nothing && (source = _local_functions_anonymous(source))
     source = _jax_current_functions(source, names, head -> _jax_call_callee(ctx, head),
                                     _jax_written_arguments(ctx); host = ctx.host !== nothing)
     ctx.host === nothing && (source = _jax_complete_writes(source, names,
