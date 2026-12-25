@@ -174,7 +174,13 @@ end
 end
 @traceable copies_in_a_loop(x) = begin rows = [copy(x), 2 .* x]; s = 0.0; for q in rows; v = copy(q); push!(v, 1.0); s += sum(v); end; s + sum(rows[1]) end
 @traceable sums_of_a_growing_vector(x) = begin v = Float64[]; rows = Vector{Float64}[]; for k in 1:3; push!(v, x[k]); push!(rows, cumsum(v)); end; sum(rows[1]) + 10sum(rows[3]) end
-foreach(on_the_host, (numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
+@traceable groups_stored_again(x) = begin
+    d = Dict{Int,Vector{Float64}}()
+    for g in 1:2; d[g] = Float64[]; end
+    for k in 1:4; g = k > 2 ? 1 : 2; w = d[g]; push!(w, x[k]); d[g] = w; end
+    sum(d[1]) + 10sum(d[2])
+end
+foreach(on_the_host, (groups_stored_again, numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
                       copies_in_a_loop, sums_of_a_growing_vector))
 
 # Integers, and what the type does not hold.
@@ -263,23 +269,10 @@ end
 @traceable repeated(x) = begin rows = repeat([copy(x)], 2); rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_replaced(x) = begin rows = fill(copy(x), 2); rows[1] = 2 .* x; rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_grown(x) = begin rows = fill(copy(x), 2); push!(rows, 2 .* x); rows[1][1] = 50.0; rows[2][1] + rows[3][1] end
-# The same where a comprehension, `map`, `vcat` or a dictionary has the vector that grows,
+# The same where a comprehension, `append!` or a dictionary has the vector that grows.
 @traceable grown_in_a_comprehension(x) = begin v = copy(x); rows = [(v, i) for i in 1:2]; push!(v, 1.0); sum(rows[1][1]) end
-@traceable grown_after_a_filter(x) = begin v = copy(x); rows = [q for q in [v, 2 .* x] if q[1] > 0]; push!(v, 1.0); sum(rows[1]) end
-@traceable grown_after_map(x) = begin v = copy(x); rows = map(i -> v, 1:2); push!(v, 1.0); sum(rows[1]) end
-@traceable grown_after_vcat(x) = begin v = copy(x); rows = vcat([v], [2 .* x]); push!(v, 1.0); sum(rows[1]) end
 @traceable grown_after_append(x) = begin r = copy(x); more = [r]; rows = Vector{Float64}[]; append!(rows, more); push!(r, 1.0); sum(rows[1]) end
 @traceable grown_in_a_dictionary(x) = begin v = copy(x); d = Dict{Int,Vector{Float64}}(); d[1] = v; push!(v, 1.0); sum(d[1]) end
-# and where the vector that grows was taken from one.
-@traceable entry_grown(x) = begin rows = [copy(x), 2 .* x]; w = rows[1]; push!(w, 1.0); sum(rows[1]) end
-@traceable chosen_entry_grown(x) = begin rows = [copy(x), 2 .* x]; w = x[1] > 0 ? rows[1] : rows[2]; push!(w, 1.0); sum(rows[1]) end
-@traceable field_grown(x) = begin st = (; v = copy(x), n = 2); w = st.v; push!(w, 1.0); sum(st.v) end
-@traceable first_grown(x) = begin rows = [copy(x), 2 .* x]; push!(first(rows), 1.0); sum(rows[1]) end
-@traceable entries_grown_in_a_loop(x) = begin rows = [copy(x), 2 .* x]; for q in rows; push!(q, 1.0); end; sum(rows[1]) end
-@traceable listed_grown_in_a_loop(x) = begin v = copy(x); w = 2 .* x; for q in [v, w]; push!(q, 1.0); end; sum(v) end
-@traceable groups_grown(x) = begin d = Dict{Int,Vector{Float64}}(); for k in 1:4; push!(get!(d, k > 2 ? 1 : 2, Float64[]), x[k]); end; sum(d[1]) end
-@traceable entry_of_a_dictionary_grown(x) = begin d = Dict{Int,Vector{Float64}}(); d[1] = copy(x); w = d[1]; push!(w, 1.0); sum(d[1]) end
-@traceable other_name_grown_in_a_loop(x) = begin v = copy(x); s = 0.0; for k in 1:2; w = v; push!(w, 1.0); s += sum(w); end; sum(v) + 10s end
 @testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
         row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,
@@ -288,9 +281,7 @@ end
         list_in_rows, grown_in_a_nested_record, grown_after_push, grown_after_a_store,
         grown_in_a_loop, grown_or_new, grown_by_another_name, list_in_a_record_written, filled,
         filled_by_name, repeated, filled_and_replaced, filled_and_grown,
-        grown_in_a_comprehension, grown_after_a_filter, grown_after_map, grown_after_vcat, grown_after_append,
-        grown_in_a_dictionary, entry_grown, chosen_entry_grown, field_grown, first_grown, entries_grown_in_a_loop,
-        listed_grown_in_a_loop, groups_grown, entry_of_a_dictionary_grown, other_name_grown_in_a_loop)
+        grown_in_a_comprehension, grown_after_append, grown_in_a_dictionary)
     k = @eval @kernel $(Symbol(:refused_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

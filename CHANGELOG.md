@@ -57,12 +57,14 @@ are recorded in the git history only.
   `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did
   not always reach `r`, nor one into `r` reach `rows`. The same held for rows from
   `append!`, `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Nor
-  did a record or vector that holds `v` see a later `push!(v, x)`, nor `rows` one to
-  `w = rows[1]`, to `q` in `for q in rows` or to `get!(d, k, v)`. These are refused now:
-  put a `copy` there, or store the grown vector again. Where the other name is read
+  did a record, vector or dictionary that was given `v` see a later `push!(v, x)`: this is
+  refused now, so put a `copy(v)` there. Where the other name is read
   afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
   instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
-  This also refuses a few such programs with `push!` that came out right.
+  This also refuses a few such programs with `push!` that came out right. One gap is left:
+  after `w = rows[1]; push!(w, x)`, `rows` still has the shorter vector, without an error.
+  The same goes for `q` in `for q in rows` and for `v` after `rows = vcat([v], more)` or
+  `map(i -> v, 1:n)`. In a dictionary, store the grown vector again: `d[k] = w`.
 - **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
   it refused as if that were a view.
 - **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random

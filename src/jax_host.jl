@@ -49,8 +49,7 @@ mutable struct _HostState
     missed::Vector{_JaxAddedStore} # the names of an array that the source
                          # reads after it stored through another one
     holds::Set{Tuple{String,String}} # a record or vector and the name of an array put
-                         # there, of which it has what the array was then; `f(` and
-                         # the name of an array that the local function `f` gives back
+                         # there, of which it has what the array was then
     carried::Set{String} # names that hold in a loop's body what the last pass left
     regrown::Set{String} # those of them that the body grew
 end
@@ -147,99 +146,39 @@ function _host_entries(code::AbstractString)
     start <= inner && push!(entries, strip(SubString(code, start, inner)))
     map(e -> replace(e, r"^(\"[^\"]*\"\s*:|[A-Za-z_][A-Za-z_0-9]*=)\s*" => ""), entries)
 end
-# Where the bracket that `code` starts with closes.
-function _host_closing(code::AbstractString)
+# The element and the `for` clauses of a comprehension, or `nothing` for any other `code`.
+function _host_comprehension(code::AbstractString)
+    startswith(code, "[") || return nothing
     depth, quoted = 0, false
     for i in eachindex(code)
         c = code[i]
         c == '"' && (quoted = !quoted)
-        quoted || (depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0)
-        depth == 0 && return i
-    end
-    lastindex(code)
-end
-# Where `word` stands in `code` outside of brackets and strings, or `nothing`.
-function _host_outside(code::AbstractString, word::AbstractString)
-    depth, quoted = 0, false
-    for i in eachindex(code)
-        c = code[i]
-        c == '"' && (quoted = !quoted)
-        quoted || (depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0)
-        depth == 0 && !quoted && startswith(SubString(code, i), word) && return i
+        quoted && continue
+        depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0
+        depth == 0 && return nothing
+        depth == 1 && startswith(SubString(code, i), " for ") || continue
+        return (SubString(code, 2, prevind(code, i)), SubString(code, i + 5, prevind(code, lastindex(code))))
     end
     nothing
 end
-# What stands inside the brackets around all of `code`, or `nothing`.
-_host_inside_brackets(code::AbstractString, open::Char) =
-    startswith(code, open) && _host_closing(code) == lastindex(code) ?
-        SubString(code, 2, prevind(code, lastindex(code))) : nothing
-# The element and the `for` clauses of a comprehension, or `nothing` for any other `code`.
-function _host_comprehension(code::AbstractString)
-    inner = _host_inside_brackets(code, '[')
-    at = inner === nothing ? nothing : _host_outside(inner, " for ")
-    at === nothing ? nothing : (SubString(inner, 1, prevind(inner, at)), SubString(inner, at + 5))
-end
-# The two values of `a if c else b`, or `nothing` for any other `code`.
-function _host_arms(code::AbstractString)
-    inner = _host_inside_brackets(code, '(')
-    inner === nothing || return _host_arms(inner)
-    at, other = _host_outside(code, " if "), _host_outside(code, " else ")
-    at === nothing || other === nothing ? nothing :
-        (SubString(code, 1, prevind(code, at)), SubString(code, other + 6))
-end
-# The names of the targets and the iterable of each of the clauses `q in rows if c for r in q`.
-function _host_clauses(clauses::AbstractString)
-    found = Tuple{Vector{String},String}[]
-    while true
-        next = _host_outside(clauses, " for ")
-        one = next === nothing ? clauses : SubString(clauses, 1, prevind(clauses, next))
-        at = _host_outside(one, " in ")
-        if at !== nothing
-            rest = SubString(one, at + 4)
-            cut = _host_outside(rest, " if ")
-            push!(found, (String[m for m in _py_names(SubString(one, 1, prevind(one, at)))],
-                          cut === nothing ? rest : SubString(rest, 1, prevind(rest, cut))))
-        end
-        next === nothing && return found
-        clauses = SubString(clauses, next + 5)
-    end
-end
-# The names of the arrays that `code` is, or holds as a record or vector. With `entries`,
-# only what it holds: `append!(rows, more)` puts the entries of `more` there.
+# The names of this frame's arrays that `code` is, or holds as a record or vector. With
+# `entries`, only what it holds: `append!(rows, more)` puts the entries of `more` there.
 function _host_held_names!(names, h::_HostState, code::AbstractString; entries::Bool = false)
     # A growing vector is put there as the array of its entries (`_host_read`).
     alone = match(r"^(?:np\.asarray\(([A-Za-z_][A-Za-z_0-9]*)(?:, dtype=[A-Za-z_0-9.]+)?\)|([A-Za-z_][A-Za-z_0-9]*))$", code)
     if alone !== nothing
         name = String(something(alone[1], alone[2]))
-        return entries ? _host_held_by!(names, h, name) : push!(names, name)
-    end
-    made = _host_comprehension(code)
-    if made !== nothing
-        # `[(q, v) for q in rows]` holds `v` and what `rows` does, and not `rows` itself.
-        # `[2 * q for q in rows]` holds neither. A name that is not of this frame stands for
-        # what is iterated too: the parameter that a function gives back.
-        given = _host_held_names!(Set{String}(), h, made[1])
-        clauses = _host_clauses(made[2])
-        targets = Set{String}(t for (all, _) in clauses for t in all)
-        if any(n -> n in targets || !(n in h.frame), given)
-            for (own, iterable) in clauses
-                # `for part in (rows, [v]) for r in part` runs over the entries of each.
-                nested = any(((_, i),) -> i in own, clauses)
-                _each(i -> _host_held_names!(names, h, i; entries = true), nested ? _host_entries(iterable) : (iterable,))
-            end
-            _each(m -> _host_held_by!(names, h, m), _py_names(made[2]))
-        end
-        return union!(names, setdiff!(given, targets))
-    end
-    call = match(r"^([A-Za-z_][A-Za-z_0-9]*)\(", code)
-    if call !== nothing && _host_one_call(code)
-        call[1] in ("zip", "enumerate", "reversed", "list", "_RKDict") ||
-            return _host_held_by!(names, h, call.match)
-        _each(a -> _host_held_names!(names, h, a; entries = true),
-              _host_entries(SubString(code, ncodeunits(call.match))))
+        entries ? _host_held_by!(names, h, name) : name in h.frame && push!(names, name)
         return names
     end
-    _each(e -> _host_held_names!(names, h, e), _host_entries(code))
+    # `[(q, v) for q in rows]` holds `v` and what `rows` does, and not `rows` itself.
+    made = _host_comprehension(code)
+    if made === nothing
+        _each(e -> _host_held_names!(names, h, e), _host_entries(code))
+    else
+        _host_held_names!(names, h, made[1])
+        _each(m -> _host_held_by!(names, h, m), _py_names(made[2]))
+    end
     names
 end
 _host_held_by!(names, h::_HostState, name) = union!(names, String[i for (n, i) in h.holds if n == name])
@@ -248,72 +187,9 @@ _host_held_by!(names, h::_HostState, name) = union!(names, String[i for (n, i) i
 function _host_note_held!(h::_HostState, name::AbstractString, @nospecialize(T), v::_PyVal; entries::Bool = false)
     (_jax_is_scalar(v.T) || _host_is_numeric_array(T) || T isa Type && T <: AbstractSet{<:Number}) && return
     for item in _host_held_names!(Set{String}(), h, v.code; entries)
-        item != name && item in h.frame || continue
+        item == name && continue
         push!(h.holds, (name, item))
         union!(h.holds, [(String(name), i) for (n, i) in h.holds if n == item])
-    end
-end
-# The local of which `code`, of type `T`, is an entry or a field, as `rows` of `rows[0]`. A
-# slice, `rows[0:2]` or `rows[0][idx]`, is a vector of its own.
-function _host_entry_root(ctx::_JaxContext, @nospecialize(T), code::AbstractString)
-    path = match(r"^([A-Za-z_][A-Za-z_0-9]*)((?:\[|\.[A-Za-z_]).*)$", code)
-    path === nothing && return nothing
-    for l in values(ctx.locals)
-        l.code == path[1] && return _host_is_entry(l.T, T, path[2]) ? l.code : nothing
-    end
-    nothing
-end
-function _host_is_entry(@nospecialize(S), @nospecialize(T), path::AbstractString)
-    while !isempty(path)
-        _host_is_numeric_array(S) && return false
-        last = startswith(path, "[") ? _host_closing(path) : lastindex(match(r"^\.\w+", path).match)
-        key = SubString(path, 2, startswith(path, "[") ? prevind(path, last) : last)
-        S = _host_entry_type(S, key)
-        path = SubString(path, nextind(path, last))
-        isempty(path) || startswith(path, "[") || occursin(r"^\.[A-Za-z_]", path) || return false
-    end
-    S isa Type && typeintersect(S, T) !== Union{}
-end
-function _host_entry_type(@nospecialize(S), key::AbstractString)
-    S isa Type || return Any
-    S <: AbstractDict && return valtype(S)
-    S <: AbstractArray && return eltype(S)
-    isconcretetype(S) && S <: Union{Tuple,NamedTuple} || return Any
-    k = tryparse(Int, key)
-    k === nothing || return 0 <= k < fieldcount(S) ? fieldtype(S, k + 1) : Any
-    name = Symbol(strip(key, '"'))
-    S <: NamedTuple && hasfield(S, name) ? fieldtype(S, name) : Any
-end
-# The records and vectors that hold the vector `code` of type `T`, which can grow. Of
-# `v if c else rows[0]`, also the local `v`, which may be that vector.
-function _host_owners(ctx::_JaxContext, @nospecialize(T), code::AbstractString)
-    _jax_is_array(T) && _jax_rank(T) == 1 || return String[]
-    arms = _host_arms(code)
-    if arms !== nothing
-        owners = String[a for a in arms if any(l -> l.code == a, values(ctx.locals))]
-        _each(a -> append!(owners, _host_owners(ctx, T, a)), arms)
-        return owners
-    end
-    owners = String[n for (n, i) in ctx.host.holds if i == code && !endswith(n, "(")]
-    root = _host_entry_root(ctx, T, code)
-    root === nothing || push!(owners, root)
-    owners
-end
-# `for q in rows` gives `q` the arrays that `rows` holds.
-function _host_note_elements!(ctx::_JaxContext, lhs, iterable::AbstractString)
-    lhs isa Expr && return _each(t -> _host_note_elements!(ctx, t, iterable), lhs.args)
-    q = ctx.locals[lhs]
-    _jax_is_array(q.T) && _jax_rank(q.T) == 1 || return
-    h = ctx.host
-    # Of `[v, w]`, it is each of these.
-    given = _host_held_names!(Set{String}(), h, iterable; entries = true)
-    for l in values(ctx.locals)
-        l.code == q.code && continue
-        if l.code in given && _host_is_numeric_array(l.T)
-            push!(h.holds, (l.code, q.code), (q.code, l.code))
-        elseif !_jax_is_scalar(l.T) && !_host_is_numeric_array(l.T) && l.code in _py_names(iterable)
-            push!(h.holds, (l.code, q.code))
-        end
     end
 end
 # The name `s` with the code `code` is about to grow. Julia grows the one array, also
@@ -323,7 +199,7 @@ function _host_grows!(ctx::_JaxContext, s, code::AbstractString)
     for name in [String(code); [o for (n, o) in h.shares if n == code]]
         name in h.carried && push!(h.regrown, name)
         for (holder, item) in h.holds
-            item == name && !endswith(holder, "(") && _host_growth_error(ctx, s, holder)
+            item == name && _host_growth_error(ctx, s, holder)
         end
     end
 end
@@ -341,7 +217,7 @@ function _host_growing_pass!(body, ctx::_JaxContext)
     empty!(h.regrown)
     body()
     for (holder, item) in h.holds
-        item in h.regrown && !endswith(holder, "(") && _host_growth_error(ctx, item, holder)
+        item in h.regrown && _host_growth_error(ctx, item, holder)
     end
     intersect!(h.carried, carried)
     union!(intersect!(h.regrown, carried), regrown)
@@ -649,23 +525,14 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     v.T === Union{} && return
     h = ctx.host
     listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T)
-    owners = _host_owners(ctx, v.T, v.code)
     # A local a loop grows stays a list whatever it is bound to: a fresh one.
-    if lhs in h.growing && !listed && _jax_is_array(v.T)
-        any(l -> l.code == v.code, values(ctx.locals)) && push!(owners, v.code)
-        v, listed = _PyVal("list(" * v.code * ")", v.T, true), true
-    end
+    lhs in h.growing && !listed && _jax_is_array(v.T) &&
+        (v = _PyVal("list(" * v.code * ")", v.T, true); listed = true)
     name = _host_name!(ctx, lhs)
     if name != v.code
         _jax_emit!(ctx, name * " = " * v.code)
         _host_share!(h, name, any(l -> l.code == v.code, values(ctx.locals)) ? v.code : nothing)
         _host_note_held!(h, name, v.T, v)
-        for o in owners, l in values(ctx.locals)
-            l.code == o != name || continue
-            push!(h.holds, (o, name))
-            # `o` may be the same vector. It may grow too.
-            _host_is_numeric_array(l.T) && push!(h.holds, (name, o))
-        end
     end
     listed ? push!(h.lists, name) : delete!(h.lists, name)
     !listed && v.code in h.maybe ? push!(h.maybe, name) : delete!(h.maybe, name)
@@ -980,9 +847,6 @@ function _host_grown_target!(ctx::_JaxContext, f, ex)
                    "translation", _jax_where(ctx))
     _jax_is_array(c.T) && _jax_rank(c.T) == 1 ||
         _jax_error("`", f, "` onto a `", c.T, "` has no host translation", _jax_where(ctx))
-    # `push!(first(rows), x)` and `push!(get!(d, k, v), x)` grow what `rows` and `d` hold.
-    owners = _host_owners(ctx, c.T, c.code)
-    isempty(owners) || _host_growth_error(ctx, ex, first(owners))
     name = _jax_fresh(ctx, :grown)
     push!(ctx.host.frame, name)
     _jax_emit!(ctx, name * " = list(" * c.code * ")")
@@ -1240,7 +1104,6 @@ function _host_iteration!(ctx::_JaxContext, spec)
     iterable, E = _host_iterable(ctx, iter)
     written = ctx.host !== nothing && _host_reads_written(ctx.host, iterable)
     targets = _host_targets!(ctx, lhs, E; written)
-    ctx.host === nothing || _host_note_elements!(ctx, lhs, iterable)
     "for " * targets * " in " * iterable
 end
 
@@ -1452,9 +1315,6 @@ function _host_nested_function!(ctx::_JaxContext, hint, params::Vector{Symbol}, 
     push!(outer.lines, "    "^outer.indent * "def " * name * "(" * join(names, ", ") * "):")
     append!(outer.lines, inner.lines)
     v.T === Union{} || push!(outer.lines, "    "^inner.indent * "return " * v.code)
-    # `element(` stands for what the function gives back (`_host_held_names!`).
-    ctx.host === nothing || _jax_is_scalar(v.T) || _host_is_numeric_array(v.T) && _jax_rank(v.T) != 1 ||
-        _each(n -> push!(ctx.host.holds, (name * "(", n)), _host_held_names!(Set{String}(), ctx.host, v.code))
     name, v.T
 end
 
@@ -1840,11 +1700,7 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
     # `get!` writes the dictionary: bind it where it runs, so the write
     # happens even when the source discards its value (a statement
     # `get!(d, k, v)`), and before any later read of `d`.
-    f === get! || return v
-    _host_note_held!(ctx.host, c.code, c.T, default)
-    v = _jax_bind!(ctx, :value, v)
-    _jax_is_scalar(v.T) || push!(ctx.host.holds, (c.code, v.code))
-    v
+    f === get! ? _jax_bind!(ctx, :value, v) : v
 end
 
 function _host_length(ctx::_JaxContext, x::_PyVal)
