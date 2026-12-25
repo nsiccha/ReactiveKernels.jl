@@ -619,6 +619,8 @@ Base.size(t::Thin) = size(t.entries)
 Base.getindex(t::Thin, i::Int) = t.entries[i]
 Base.vcat(t::Thin, v::Vector{Float64}) = Thin(vcat(t.entries, v))
 Base.hcat(t::Thin, v::Vector{Float64}) = view(hcat(t.entries, v), :, :)
+Base.hcat(L::LowerTriangular{Float64,M}, t::Thin) = view(hcat(M(L), t.entries), :, :)
+@kernel beside_a_triangle(q::V, t::Thin) = begin; lp::Float64 = sum(sin.(hcat(LowerTriangular(q * q'), t))); end
 @kernel beside_a_thin_one(q::V, t::Thin) = begin; lp::Float64 = sum(sin.(hcat(t, q))); end
 @kernel below_a_thin_one(q::V, t::Thin) = begin; lp::Float64 = sum(sin.(vcat(t, q))); end
 # `permutedims(x)` of a vector shows the memory of `x`, and `hcat(x, x)` does not.
@@ -654,7 +656,8 @@ end
     @test_throws GradientError gradient_kernel(BesideKernels.several_rows; active = :q)
     @test_throws GradientError gradient_kernel(BesideKernels.splat; active = :q)
 end
-@testset "arrays beside each other that give no plain array: $name" for (name, f) in ((:beside_a_thin_one, "hcat"), (:below_a_thin_one, "vcat"))
+@testset "arrays beside each other that give no plain array: $name" for (name, f) in ((:beside_a_thin_one, "hcat"),
+        (:below_a_thin_one, "vcat"), (:beside_a_triangle, "hcat"))
     @test_throws "`$f` that gives a" gradient_kernel(getglobal(BesideKernels, name); active = :q)
 end
 @testset "a write into a vector that an array was made of" begin
@@ -718,7 +721,17 @@ end
 @kernel magnitude(q::V, X::M) = begin; lp::Float64 = maximum(abs, X .* q[1]) + maximum(abs2, vec(X) .* q[2]) + maximum(abs, X) + q[1]; end
 @kernel magnitudes_by_row(q::V, X::M) = begin; lp::Float64 = sum(sin.(maximum(abs, X .* q[1]; dims = 2))) + sum(maximum(abs2, X; dims = 2)) * q[2]; end
 @kernel magnitudes_by_column(q::V, X::M) = begin; lp::Float64 = sum(sin.(maximum(abs2, X .* q[1]; dims = 1))) + q[2]; end
+# An assignment inside an operand runs once.
+@kernel assigned_inside(q::V, y::V) = begin
+    lp::Float64 = begin
+        c = 1.0
+        m = maximum(abs, begin c = c + 1.0; y .* c end)
+        n = minimum(abs, begin c = c * 3.0; y .* q[1] .* c end)
+        q[1] * m + n + q[2] * c
+    end
+end
 @kernel first_largest(x::Vector{Float64}) = begin; lp::Float64 = maximum(x) * 2; end
+@kernel of_a_vector(x::Vector{Float64}) = begin; lp::Float64 = sum(maximum(abs, x; dims = 1)); end
 @kernel last_smallest(x::Vector{Float64}) = begin; lp::Float64 = minimum(x) * 2; end
 @kernel along_both(A::Matrix{Float64}) = begin
     lp::Float64 = sum(sin, maximum(A; dims = 2)) + sum(cos, minimum(A; dims = 2)) + sum(exp, maximum(A; dims = 1)) + sum(abs2, minimum(A; dims = 1))
@@ -770,6 +783,7 @@ end
     # Nothing is the largest of no entries: the error is the kernel's own.
     @test_throws Union{MethodError,ArgumentError} prepare(Extremes.first_largest)(Float64[])
     @test_throws Union{MethodError,ArgumentError} ours(Extremes.first_largest, :x, Float64[])
+    @test_throws "`maximum` over an axis of a" gradient_kernel(Extremes.of_a_vector; active = :x)
 end
 @testset "the largest `abs` of no entries is 0, as in Julia: $name" for name in (:magnitude, :magnitudes_by_row, :magnitudes_by_column)
     kernel = getglobal(Extremes, name)
@@ -780,6 +794,10 @@ end
         @test value ≈ density(q, X)
         @test close_to(slope, difference(density, (q, X), 1); tolerance = 1e-6)
     end
+end
+@testset "an assignment inside the operand of an extremum runs once" begin
+    @test prepare(extract(Extremes.assigned_inside; want = :lp))([0.5, 2.0], [1.0, -3.0, 2.0]) == 18
+    @test prepare(gradient_kernel(Extremes.assigned_inside; active = :q))([0.5, 2.0], [1.0, -3.0, 2.0]) == (18, [12, 6])
 end
 @testset "an extremum that is not among the entries is an error" begin
     D = ReactiveKernelsDerivatives
@@ -805,13 +823,15 @@ for T in (Float64, Float32)
         @kernel $(here(:turned))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(permutedims(X .* q[1]) .* q[2])); end
         @kernel $(here(:extremes))(q::$V, x::$V, X::$M) = begin; lp::$T = maximum(x .* q[1]) + minimum(X .* q[2]) * q[1]; end
         @kernel $(here(:along))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(maximum(X .* q[1]; dims = 2))) + sum(sin.(minimum(X .* q[2]; dims = 1))); end
+        @kernel $(here(:magnitude))(q::$V, x::$V, X::$M) = begin; lp::$T = maximum(abs, x .* q[1]) * q[2]; end
+        @kernel $(here(:magnitude_along))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(maximum(abs, X .* q[1]; dims = 2)) * q[2]; end
         @kernel $(here(:running))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(cumsum(x .* q[1]) .* q[2])); end
         @kernel $(here(:running_along))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(cumsum(X .* q[1]; dims = 1) .* q[2])); end
     end
 end
 end
 @testset "in JavaScript and WebGPU: $name" for (name, in_js, on_gpu) in ((:beside, false, false), (:end_to_end, true, true), (:turned, true, false),
-        (:extremes, true, true), (:along, true, true), (:running, true, false), (:running_along, false, true))
+        (:extremes, true, true), (:along, true, true), (:magnitude, true, true), (:magnitude_along, false, true), (:running, true, false), (:running_along, false, true))
     args = ([0.3, -0.4], [0.5, -1.0, 2.0], [sin(i + 2j) for i in 1.0:3, j in 1.0:2])
     g = gradient_kernel(getglobal(Printed, name); active = :q, want = :lp)
     value, slope = prepare(g)(args...)

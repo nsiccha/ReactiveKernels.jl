@@ -279,10 +279,10 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     taken === nothing && return nothing
     axis, rest = taken
     f, _ = callee(b, s, head)
+    g = nothing
     if f in (sum, maximum, minimum) && length(rest) == 2
         g, gref = callee(b, s, rest[1])
         x = apply!(b, g, gref, Any[lower!(b, s, rest[2])], true)
-        f = largest_of(f, g)
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))
     else
@@ -291,7 +291,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     f === cumsum && axis == 1 && atom_type(b, x) <: AbstractVector && return write!(b, cumsum, x)
     atom_type(b, x) <: AbstractMatrix || refuse("`", nameof(f), "` over an axis of a ", atom_type(b, x))
     is_structured(atom_type(b, x)) && (x = write!(b, dense, x))
-    write!(b, OVER_AN_AXIS[f][axis], x)
+    write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
 end
 # What stands for each with `dims = 1` and with `dims = 2`.
 const OVER_AN_AXIS = IdDict{Any,Tuple{Function,Function}}(sum => (totals_of_columns, totals_of_rows),
@@ -360,7 +360,7 @@ append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, runn
 
 # These keep their call, which has a reverse above.
 function matrix_call!(b::Builder, f::Beside, args)
-    any(a -> is_active(b, a), args) && all(a -> atom_type(b, a) <: PLAIN_PARTS, args) || return nothing
+    any(a -> is_active(b, a), args) || return nothing
     # `hcat(x', y')` is the row `vcat(x, y)'`.
     if f === hcat && any(a -> atom_type(b, a) <: RowVector, args) && all(a -> atom_type(b, a) <: Union{Number,RowVector}, args)
         row = row_call!(b, vcat, GlobalRef(Base, :vcat), args)
@@ -369,7 +369,7 @@ function matrix_call!(b::Builder, f::Beside, args)
     # Beside a sparse vector it is a sparse array, for one.
     T = Base.promote_op(f, (atom_type(b, a) for a in args)...)
     T <: Union{Vector,Matrix} || refuse("`", nameof(f), "` that gives a ", T)
-    write!(b, f, args...)
+    all(a -> atom_type(b, a) <: PLAIN_PARTS, args) ? write!(b, f, args...) : nothing
 end
 matrix_call!(b::Builder, f::Union{typeof(maximum),typeof(minimum),typeof(permutedims),typeof(cumsum)}, args) =
     length(args) == 1 && is_active(b, only(args)) && atom_type(b, only(args)) <: Union{AbstractVector,Matrix} ?

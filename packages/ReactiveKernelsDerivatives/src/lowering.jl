@@ -223,15 +223,17 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         dotted && refuse("an operation of a graph with a dot")
         return operation!(b, f, Any[lower!(b, s, a) for a in args])
     end
-    # `sum(f, x)` is `sum(f.(x))`.
-    if f in (sum, maximum, minimum) && !dotted && length(args) == 2
-        before = mark(b)
+    # `maximum(f, x)` is that of `f.(x)`. Of data it stays the call it is.
+    if f in (maximum, minimum) && !dotted && length(args) == 2
         x = lower!(b, s, args[2])
-        if f === sum || is_active(b, x)
-            g, gref = callee(b, s, args[1])
-            return write!(b, largest_of(f, g), apply!(b, g, gref, Any[x], true))
-        end
-        take_back!(b, before)
+        is_active(b, x) || return apply!(b, f, ref, Any[lower!(b, s, args[1]), x], false)
+        g, gref = callee(b, s, args[1])
+        return write!(b, largest_of(f, g), apply!(b, g, gref, Any[x], true))
+    end
+    # `sum(f, x)` is `sum(f.(x))`.
+    if f === sum && !dotted && length(args) == 2
+        g, gref = callee(b, s, args[1])
+        return write!(b, sum, apply!(b, g, gref, Any[lower!(b, s, args[2])], true))
     end
     apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
 end
