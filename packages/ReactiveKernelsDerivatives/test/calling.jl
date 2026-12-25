@@ -409,13 +409,26 @@ const WRITING_CALLS = (writes_in_a_loop = :(put(x, q, y[1])), writes_data = :(pu
     writes_by_another = :(hands_on(x, q, y[1])), writes_plainly = :(plain_put(x, q[2])), writes_by_fill = :(fills_it(x, q[2])),
     writes_by_copy = :(copies_into(x, q)), writes_by_a_dot = :(with_a_dot(x, q, y[1])), writes_and_counts = :(counts_and_puts(x, q[2])),
     writes_by_map = :(puts_by_map(x, q[2])))
-# These are refused for the `Ref` and for the generator.
+# Julia's own functions, which are handed one that writes.
+const WRITING_JULIAS = (writes_through_a_pipe = :(sum(x |> sort!)), writes_through_map = :(sum(map(reverse!, (x,))[1])))
+in_two_ways(x::AbstractVector, v) = (x[1] = v; zero(v))
+in_two_ways(x::Tuple, v) = zero(v)
+# These are refused for the `Ref`, the tuple or the generator.
 const WRITING_ELSEWHERE = (writes_under_a_dot = :(sum(plain_put.(Ref(x), q))), writes_data_under_a_dot = :(sum(plain_put.(Ref(x), y))),
-    writes_in_a_pass = :(sum(put_one(x, v) for v in y)))
+    writes_in_a_tuple_under_a_dot = :(sum(in_two_ways.((x,), y))), writes_in_a_pass = :(sum(put_one(x, v) for v in y)))
 for (name, call) in pairs((; WRITING_CALLS..., WRITING_ELSEWHERE...))
     @eval @kernel $name(q::V, y::V) = begin
         lp = begin
             x = q .* 2
+            t = $call
+            sum(x) * q[1] + t
+        end
+    end
+end
+for (name, call) in pairs(WRITING_JULIAS)
+    @eval @kernel $name(q::V, y::V) = begin
+        lp = begin
+            x = y .* 2
             t = $call
             sum(x) * q[1] + t
         end
@@ -453,6 +466,39 @@ end
         put_one(x, v) + v
     end
     lp = sum(each) + sum(x)
+end
+# Plates that only data goes into.
+@kernel cells_that_write(q::V, y::V) = begin
+    x = y .* 2
+    each = plate(y) do v
+        put_one(x, v) + v
+    end
+    lp = (sum(each) + sum(x)) * q[1]
+end
+@kernel cells_that_read(q::V, y::V) = begin
+    x = y .* 2
+    each = plate(y) do v
+        only_reads(x, v)
+    end
+    lp = (sum(each) + sum(x)) * q[1]
+end
+@kernel cells_of_cells_that_write(q::V, y::V, x::V) = begin
+    each = plate(y) do v
+        inner = plate(x) do w
+            put_one(x, v) + w
+        end
+        sum(inner)
+    end
+    lp = sum(each) * q[1]
+end
+@kernel cells_of_cells_that_read(q::V, y::V, x::V) = begin
+    each = plate(y) do v
+        inner = plate(x) do w
+            only_reads(x, v) + w
+        end
+        sum(inner)
+    end
+    lp = sum(each) * q[1]
 end
 @kernel writes_in_an_outer_loop(q::V, y::V) = begin
     lp = begin

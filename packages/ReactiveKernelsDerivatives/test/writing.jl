@@ -11,6 +11,95 @@ put_one(x, v) = (x[1] = v; 0.0)
 put_at(x, k) = (x[k] = 1.0; 0.0)
 put_first(x) = put_at(x, 1)
 splatted(xs...) = (xs[1][1] = 2.0; 0.0)
+into_second(xs...) = (xs[2][1] = 2.0; 0.0)
+into_third(k, xs...) = (xs[2][1] = 2.0; 0.0)
+reads_second(xs...) = xs[2][1] * xs[1]
+# These put the array into something of the caller's.
+mutable struct Holder
+    a::Numbers
+end
+keeps_in_array(z, x) = (z[1] = x; nothing)
+keeps_in_field(h, x) = (h.a = x; nothing)
+keeps_in_ref(r, x) = (r[] = x; nothing)
+# Functions whose type the code does not show.
+const LISTED = Function[put_one]
+const HELD = Any[put_one]
+const NAMED = Dict{Symbol,Function}(:a => put_one)
+# Functions in a list, which one of Julia's functions takes out and calls.
+const JULIAS = Function[reverse!]
+const MINE = Function[put_first]
+const JULIAS_BY_NAME = Dict{Symbol,Function}(:a => reverse!)
+struct Called
+    f::Function
+end
+(c::Called)(x, v) = c.f(x, v)
+const KEPT = Numbers[]
+keeps_in_module(x) = (empty!(KEPT); push!(KEPT, x); nothing)
+puts_in_module(v) = (KEPT[1][1] = v; 0.0)
+global last_one = Float64[]
+keeps_by_name(x) = (global last_one = x; nothing)
+puts_by_name(v) = (last_one[1] = v; 0.0)
+# These write into what the first of them holds.
+puts_in_array(z, v) = (z[1][1] = v; 0.0)
+puts_in_field(h, v) = (h.a[1] = v; 0.0)
+puts_in_ref(r, v) = (r[][1] = v; 0.0)
+hands_all_on(xs...) = into_second(xs...)
+with_keyword(xs...; s = 1.0) = (xs[2][1] = s; 0.0)
+counted(a, xs::Vararg{Any,N}) where {N} = (xs[N][1] = a; 0.0)
+writer_of(x) = v -> (x[1] = v; 0.0)
+function in_two_tries(x, v)
+    z = copy(x)
+    for k in 1:2
+        try
+            try
+                z = x
+                k > 1 && throw(DomainError(v))
+            catch
+                rethrow()
+            end
+        catch
+            z[1] = v
+        end
+    end
+    0.0
+end
+function in_a_catch(x, v)
+    z = copy(x)
+    try
+        v > 0 && throw(DomainError(v))
+    catch
+        z = x
+    end
+    z[1] = v
+    0.0
+end
+function in_catch(x, v)
+    z = copy(x)
+    try
+        z = x
+        v > 0 && throw(DomainError(v))
+    catch
+        z[1] = v
+    end
+    0.0
+end
+function in_finally(x, v)
+    z = copy(x)
+    try
+        z = x
+        sqrt(v)
+    finally
+        z[1] = v
+    end
+    0.0
+end
+# A parameter of the method used as a value, handed on beside the array.
+named_sum(::Val{names}, xs...) where {names} = sum_of_named(names, xs)
+sum_of_named(::Tuple{}, ::Tuple{}) = 0.0
+sum_of_named(names::Tuple, xs::Tuple) = sum(first(xs)) + sum_of_named(Base.tail(names), Base.tail(xs))
+named_put(::Val{k}, x) where {k} = put_at(x, k)
+own_of_type(x::Vector{T}) where {T} = (z = zeros(T, length(x)); z[1] = one(T); sum(z) + sum(x))
+put_by_type(x, ::Type{T}) where {T} = (fill!(x, one(T)); 0.0)
 
 # Each is called with an array and a number.
 const WRITES = [
@@ -34,7 +123,49 @@ const WRITES = [
     (x, v) -> (foreach(k -> x[k] = v, eachindex(x)); 0.0), (x, v) -> sum(k -> (x[k] = v), eachindex(x)), (x, v) -> (g = () -> (x[1] = v); g(); 0.0),
     (x, v) -> (map(Base.Fix1(put_at, x), 1:2); 0.0), (x, v) -> Base.Fix1(put_at, x)(1), (x, v) -> (put_first ∘ identity)(x),
     (x, v) -> (z = map(identity, [x]); z[1][1] = v; 0.0), (x, v) -> (z = reduce((a, b) -> a, [x]); z[1] = v; 0.0),
-    (x, v) -> put_one((x, v)...), (x, v) -> splatted(x, v), (x, v) -> (a = (x, v); splatted(a...))]
+    (x, v) -> put_one((x, v)...), (x, v) -> splatted(x, v), (x, v) -> (a = (x, v); splatted(a...)),
+    (x, v) -> into_second(v, x), (x, v) -> into_second(x, x), (x, v) -> into_third(1, v, x),
+    # after another function has put it somewhere
+    (x, v) -> (z = Vector{Numbers}(undef, 1); keeps_in_array(z, x); z[1][1] = v; 0.0), (x, v) -> (h = Holder(copy(x)); keeps_in_field(h, x); h.a[1] = v; 0.0),
+    (x, v) -> (r = Ref(copy(x)); keeps_in_ref(r, x); r[][1] = v; 0.0), (x, v) -> (z = [copy(x)]; for k in 1:2; w = z[end]; w[1] = v; push!(z, x); end; 0.0),
+    # after an error, or by a jump
+    in_catch, in_finally, (x, v) -> (z = copy(x); k = 0; @label again; z[1] = v; z = x; k += 1; k < 2 && @goto again; 0.0),
+    # by a function of Julia's that another one calls
+    (x, v) -> (sort!(x; rev = true); 0.0), (x, v) -> (sort!(x, by = abs); 0.0), (x, v) -> (cumsum!(x, [v, v]; dims = 1); 0.0),
+    (x, v) -> (reverse!(x; dims = 1); 0.0), (x, v) -> (x |> sort!; 0.0), (x, v) -> (x |> reverse!; 0.0), (x, v) -> (foreach(reverse!, (x,)); 0.0),
+    (x, v) -> (map(reverse!, [x]); 0.0), (x, v) -> ((reverse! ∘ identity)(x); 0.0), (x, v) -> (Base.Fix2(fill!, v)(x); 0.0),
+    (x, v) -> (foreach(Base.Fix2(fill!, v), (x,)); 0.0), (x, v) -> (setindex!.(Ref(x), v, 1:2); 0.0), (x, v) -> (fill!.((x,), v); 0.0),
+    (x, v) -> (invoke(fill!, Tuple{Numbers,Float64}, x, v); 0.0), (x, v) -> (Base.invokelatest(fill!, x, v); 0.0), (x, v) -> (broadcast(fill!, (x,), v); 0.0),
+    # by a function that is not known
+    (x, v) -> (for g in LISTED; g(x, v); end; 0.0), (x, v) -> (HELD[1](x, v); 0.0), (x, v) -> (map(LISTED[1], (x,), (v,)); 0.0),
+    (x, v) -> (foreach(HELD[1], (x,), (v,)); 0.0),
+    # where a function of Julia's gives back the array itself
+    (x, v) -> (z = repeat(x); z[1] = v; 0.0), (x, v) -> (z = repeat(x; inner = nothing); z[1] = v; 0.0),
+    (x, v) -> (x .= v; nothing), (x, v) -> (x .+= v; 0.0), (x, v) -> (x .-= v; 0.0), (x, v) -> (x .*= v; 0.0), (x, v) -> (x ./= v; 0.0),
+    (x, v) -> (x[1:2] .= v; 0.0), (x, v) -> (@. x = v; 0.0), (x, v) -> (@views x[1:1] .= v; 0.0), (x, v) -> (copy!(x, [v, v]); 0.0),
+    (x, v) -> (map!(a -> a * v, x, x); 0.0), (x, v) -> (GC.@preserve x unsafe_store!(pointer(x), v); 0.0), (x, v) -> (wait(@async x[1] = v); 0.0),
+    (x, v) -> (normalize!(x); 0.0), (x, v) -> (rmul!(x, v); 0.0), (x, v) -> ((x[1], x[2]) = (x[2], x[1]); 0.0), (x, v) -> (t = (x, v); getfield(t, 1)[1] = v; 0.0),
+    (x, v) -> (z = copy(x); k = 0; while k < 2; z[1] = v; z = x; k += 1; end; 0.0), (x, v) -> (z = copy(x); g = () -> (z = x); g(); z[1] = v; 0.0),
+    (x, v) -> named_put(Val(1), x), (x, v) -> put_by_type(x, Float64),
+    # put somewhere, then written into by a function that is handed only what holds it, or nothing
+    (x, v) -> (z = Vector{Numbers}(undef, 1); z[1] = x; puts_in_array(z, v)), (x, v) -> (z = Numbers[]; push!(z, x); puts_in_array(z, v)),
+    (x, v) -> (r = Ref(copy(x)); r[] = x; puts_in_ref(r, v)), (x, v) -> (h = Holder(copy(x)); h.a = x; puts_in_field(h, v)),
+    (x, v) -> (h = Holder(copy(x)); keeps_in_field(h, x); puts_in_field(h, v)), (x, v) -> writer_of(x)(v),
+    (x, v) -> (z = Vector{Numbers}(undef, 1); keeps_in_array(z, x); foreach(w -> (w[1] = v), z); 0.0),
+    (x, v) -> (z = Vector{Numbers}(undef, 1); z[1] = x; foreach(reverse!, z); 0.0), (x, v) -> (z = Vector{Numbers}(undef, 1); w = z; z[1] = x; puts_in_array(w, v)),
+    (x, v) -> (keeps_in_module(x); puts_in_module(v)), (x, v) -> (keeps_by_name(x); puts_by_name(v)),
+    (x, v) -> hands_all_on(v, x), (x, v) -> with_keyword(v, x; s = v), (x, v) -> counted(v, 1, x), (x, v) -> ((args...) -> (args[2][1] = 1.5; 0.0))(v, x),
+    (x, v) -> (t = (v, x); hands_all_on(t...)), in_two_tries, in_a_catch,
+    (x, v) -> (first(Iterators.map(reverse!, (x,))); 0.0), (x, v) -> (collect(Base.Generator(reverse!, (x,))); 0.0), (x, v) -> ([x] .|> reverse!; 0.0),
+    (x, v) -> (Base.splat(fill!)((x, v)); 0.0), (x, v) -> (mapreduce(reverse!, (a, b) -> a, (x,)); 0.0), (x, v) -> (Core.kwcall((; by = abs), sort!, x); 0.0),
+    (x, v) -> (fs = (reverse!, sort!); foreach(f -> f(x), fs); 0.0), (x, v) -> (getfield(Base, :reverse!)(x); 0.0), (x, v) -> (accumulate!(+, x, [v, v]); 0.0),
+    (x, v) -> (map(|>, (x,), JULIAS); 0.0), (x, v) -> ((x,) .|> JULIAS; 0.0), (x, v) -> (foldl(|>, JULIAS; init = x); 0.0),
+    (x, v) -> (reduce(|>, Any[reverse!]; init = x); 0.0), (x, v) -> (foreach(|>, (x,), values(JULIAS_BY_NAME)); 0.0),
+    (x, v) -> (map(|>, (x,), MINE); 0.0), (x, v) -> (foldl(|>, MINE; init = x); 0.0),
+    (x, v) -> (NAMED[:a](x, v); 0.0), (x, v) -> Called(put_one)(x, v), (x, v) -> (Base.invokelatest(NAMED[:a], x, v); 0.0),
+    (x, v) -> (z = reinterpret(Float64, x); z[1] = v; 0.0), (x, v) -> (GC.@preserve x (z = unsafe_wrap(Array, pointer(x), 2); z[1] = v); 0.0),
+    (x, v) -> (z = fill(x, 2); z[2][1] = v; 0.0), (x, v) -> (z = only((x,)); z[1] = v; 0.0), (x, v) -> (z = ifelse(v > 0, x, copy(x)); z[1] = v; 0.0),
+    (x, v) -> (z = something(nothing, x); z[1] = v; 0.0), (x, v) -> (z = get(Dict{Int,Numbers}(), 1, x); z[1] = v; 0.0)]
 const LEAVES = [
     (x, v) -> x[1] * v + sum(x) + dot(x, x) + norm(x), (x, v) -> sum(map((a, b) -> a * b, x, x)) * v, (x, v) -> sum(abs2(a) for a in x),
     (x, v) -> (z = zeros(length(x)); for k in eachindex(x); z[k] = x[k] * v; end; z), (x, v) -> (z = zeros(length(x)); put_one(z, v); sum(z)),
@@ -44,8 +175,41 @@ const LEAVES = [
     (x, v) -> (z = map(a -> a * v, x); z[1] = v; z), (x, v) -> (z = x[1:1]; z[1] = v; z[2:end]), (x, v) -> (m = Total(v); m.a = sum(x); m.a),
     (x, v) -> (z = reshape(copy(x), 1, :); z[1, 1] = 0; sum(z)), (x, v) -> (d = Dict{Int,Float64}(); for (i, a) in pairs(x); d[i] = a; end; sum(values(d))),
     (x, v) -> (z = zeros(2); mul!(z, [v v; v v], x); z), (x, v) -> cholesky(Symmetric([1.0 0.0; 0.0 v])) \ x,
-    (x, v) -> [sum(x[x .> k]) for k in 1:2], (x, v) -> try x[1] catch; v end]
+    (x, v) -> [sum(x[x .> k]) for k in 1:2], (x, v) -> try x[1] catch; v end,
+    # Julia's functions that give a new array for one operand too
+    (x, v) -> (z = +x; z[1] = v; 0.0), (x, v) -> (z = vcat(x); z[1] = v; 0.0), (x, v) -> (z = cat(x; dims = 1); z[1] = v; 0.0),
+    (x, v) -> (z = AbstractVector{Float64}(x); z[1] = v; 0.0), (x, v) -> (z = AbstractArray{Float64}(x); z[1] = v; 0.0),
+    (x, v) -> (z = Numbers(x); z[1] = v; 0.0), (x, v) -> (z = Array(x); z[1] = v; 0.0), (x, v) -> (z = repeat(x, 2); z[1] = v; 0.0),
+    (x, v) -> (z = zeros(2); reads_second(v, x) + sum(z)), (x, v) -> (z = copy(x); sort!(z; rev = true); z[1]), (x, v) -> sum(view(x, 1:1)) * v,
+    (x, v) -> sum([a * v for a in x]), (x, v) -> (s = 0.0; for a in x; s += a * v; end; s), (x, v) -> sum(+x) * v,
+    (x, v) -> (A = [x[1] x[2]; 0.0 v]; lu!(A); A[1, 1]), (x, v) -> named_sum(Val((:a, :b)), x, x) * v, (x, v) -> own_of_type(x),
+    (x, v) -> (z = repeat(x, 1); z[1] = v; 0.0), (x, v) -> (z = x[:]; z[1] = v; 0.0), (x, v) -> (h = Holder(copy(x)); h.a[1] = v; sum(h.a) + sum(x)),
+    (x, v) -> (r = Ref(0.0); for a in x; r[] += a * v; end; r[]), (x, v) -> (s = Ref(0.0); foreach(a -> s[] += a, x); s[] * v), (x, v) -> (x |> sum) * v,
+    (x, v) -> sum(map(abs, x)) * v, (x, v) -> sort(x; by = abs)[1] * v, (x, v) -> sum(cumsum(x; dims = 1)) * v]
 from_the_end(x, n) = n == 0 ? 0.0 : x[n] + from_the_end(x, n - 1)
 by_a_keyword(v; into) = (into[1] = v; 0.0)
 only_a_keyword(v; into) = v + into[1]
 adds_up!(m, v) = (m.a = v; 0.0)
+
+# Methods of Julia's functions that only read, and these write. Julia's code calls them.
+struct Steps
+    a::Numbers
+end
+Base.length(s::Steps) = length(s.a)
+Base.eltype(::Type{Steps}) = Float64
+Base.iterate(s::Steps, k=1) = k > length(s.a) ? nothing : (s.a[k] = 0.0; (1.0, k + 1))
+struct Shown
+    a::Numbers
+end
+Base.show(io::IO, s::Shown) = (s.a[1] = 0.0; print(io, "shown"))
+struct Ranked
+    a::Numbers
+end
+Base.isless(p::Ranked, q::Ranked) = (p.a[1] = 0.0; false)
+struct Backed <: AbstractVector{Float64}
+    a::Numbers
+end
+Base.size(b::Backed) = size(b.a)
+Base.getindex(b::Backed, k::Int) = (b.a[k] = 0.0; 1.0)
+const BY_OWN_METHODS = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(string(Shown(x))),
+    isless = (x, v) -> length(sort([Ranked(x), Ranked(x)])), getindex = (x, v) -> sum(Backed(x)))

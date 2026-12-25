@@ -157,16 +157,23 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
 end
 # Julia 1.10 writes a variable this way where it knows more about it than elsewhere.
 is_typed_slot(x) = isdefined(Core.Compiler, :TypedSlot) && x isa Core.Compiler.TypedSlot
+"The value of a type parameter that stands in the code as a value, as `N` of `Val{N}`; `nothing` where it is not known."
+function parameter_of(code, x::Expr)
+    Meta.isexpr(x, :static_parameter) && isdefined(code, :parent) && code.parent isa Core.MethodInstance || return nothing
+    value = code.parent.sparam_vals[x.args[1]]
+    value isa TypeVar ? nothing : value
+end
 "What an operand in the code of one function, read before others are inlined, has as its type and, where it is known, its value."
 function types_and_values(code::Core.CodeInfo)
     wide(T) = Core.Compiler.widenconst(T)
     type_of(x) = is_typed_slot(x) ? wide(x.typ) : x isa Core.SSAValue ? wide(code.ssavaluetypes[x.id]) : x isa Core.SlotNumber ? wide(code.slottypes[x.id]) :
         x isa Core.Argument ? wide(code.slottypes[x.n]) : x isa QuoteNode ? Core.Typeof(x.value) :
         x isa GlobalRef ? (isdefined(x.mod, x.name) && isconst(x.mod, x.name) ? Core.Typeof(getglobal(x.mod, x.name)) : Any) :
-        Core.Typeof(x)
+        x isa Expr ? (value = parameter_of(code, x); value === nothing ? Any : Core.Typeof(value)) : Core.Typeof(x)
     function value_of(x)
         x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
         x isa QuoteNode && return x.value
+        x isa Expr && return parameter_of(code, x)
         T = x isa Core.SSAValue ? code.ssavaluetypes[x.id] : is_typed_slot(x) ? x.typ : nothing
         T isa Core.Const && return T.val
         T = type_of(x)
@@ -182,16 +189,18 @@ later, with types not known here.
 handed_on_reads_bits(T, seen) = any(held_in(T)) do F
     any(m -> author_reads_bits(m.spec_types, seen, false), Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()))
 end
+"The types in `T`, itself among them, whose values can be functions that are not Julia's own."
+held_in(T) = filter(of_the_author, named_in(T))
 """
-The types in `T`, itself among them, whose values can be functions that are not Julia's own.
-A tuple, an array, a `ComposedFunction` or a closure names in its type what it holds.
+Every type that `T` names, itself among them. A tuple, an array, a `ComposedFunction` or
+a closure names in its type what it holds.
 """
-function held_in(T, found = Any[])
-    T isa Union && return (held_in(T.a, found); held_in(T.b, found))
+function named_in(T, found = Any[])
+    T isa Union && return (named_in(T.a, found); named_in(T.b, found))
     T isa Type && !(T in found) || return found
-    of_the_author(T) && push!(found, T)
+    push!(found, T)
     named = Base.unwrap_unionall(T)
-    named isa DataType && !(named <: Type) && foreach(P -> P isa Type && held_in(P, found), named.parameters)
+    named isa DataType && !(named <: Type) && foreach(P -> named_in(P, found), named.parameters)
     found
 end
 "Whether `f(check, args...)` is the core's way to call `check(args...)`. It is read as that call."

@@ -117,6 +117,8 @@ end
 # A whole number that is made from the bits of a number, and one that is not.
 module Whole
 bits(x) = reinterpret(Int64, x)
+as_bits(::Type{I}, x) where {I} = reinterpret(I, x)
+by_a_parameter(x, ::Val{I}) where {I} = round(Int, Float64(as_bits(I, x)))
 in_a_branch(x) = x > 0 ? bits(x) & 7 : 0
 @noinline apart(x) = bits(x) + 1
 through_a_call(x) = apart(x) - 1
@@ -280,6 +282,8 @@ end
     for f in Whole.HANDED_ON
         @test asked(f, Vector{Float32})
     end
+    # A parameter of the method is a value in its code.
+    @test asked(Whole.by_a_parameter, Float64, Val{Int64})
     # A call of C inside Julia: only the bits' way can tell.
     @test asked(x -> Int(round(BigFloat(x))), Float64)
     @test asked(Whole.by_map, Vector{Float64}) && asked(Whole.by_a_dot, Vector{Float64})
@@ -318,13 +322,28 @@ end
         writes(f, Writing.Numbers, Float64) && println("refused without need: ", k)
         @test !writes(f, Writing.Numbers, Float64)
     end
+    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
+    for f in Writing.BY_OWN_METHODS
+        x = [0.5, 0.25]
+        f(x, 1.0)
+        @test x != [0.5, 0.25]
+        @test_broken writes(f, Writing.Numbers, Float64)
+    end
     @test writes(Writing.adds_up!, Writing.Total, Float64) && writes(setindex!, Writing.Numbers, Float64, Int)
     @test !writes(Writing.from_the_end, Writing.Numbers, Int) && !writes(+, Writing.Numbers, Writing.Numbers)
     keywords = @NamedTuple{into::Writing.Numbers}
     @test writes(Core.kwcall, keywords, typeof(Writing.by_a_keyword), Float64)
     @test !writes(Core.kwcall, keywords, typeof(Writing.only_a_keyword), Float64)
+    @test writes((A, v) -> (z = *(A); z[1] = v; 0.0), Writing.Table, Float64) && !writes((A, v) -> (z = A * A; z[1] = v; 0.0), Writing.Table, Float64)
     # A method that does not exist, and a function that is not known.
     @test writes(Writing.put_at, Writing.Numbers) && ReactiveKernelsDerivatives.writes_into_operands(Tuple{Function,Writing.Numbers})
+end
+
+@testset "calls: whether the cell of a plate writes into what it is given" for (name, expected) in
+        (:cells_that_write => true, :cells_that_read => false, :cells_of_cells_that_write => true, :cells_of_cells_that_read => false)
+    k = getglobal(In64, name)
+    r = only(r for r in k.graph.recipes if ReactiveKernels.recipe_kind(r) === :plate)
+    @test ReactiveKernelsDerivatives.writes_into_operands(r, [Vector{Float64} for _ in r.inputs]) == expected
 end
 
 @testset "calls: refused by name" begin
@@ -351,7 +370,7 @@ end
     @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
 end
 
-@testset "calls: refused for writing into an array it is given, $name" for name in (keys(In64.WRITING_CALLS)...,
+@testset "calls: refused for writing into an array it is given, $name" for name in (keys(In64.WRITING_CALLS)..., keys(In64.WRITING_JULIAS)...,
         :writes_for_another, :writes_data_for_another, :writes_in_a_cell, :writes_in_an_outer_loop)
     @test_throws "writes into an array it is given" gradient_kernel(getglobal(In64, name); active = :q)
 end
