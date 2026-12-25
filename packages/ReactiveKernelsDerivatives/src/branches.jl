@@ -105,6 +105,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
     function give(base, atoms)
         if any(a -> a isa Parts, atoms)
             # Each part of a tuple is a result of its own.
+            any(a -> never(b, a), atoms) || same_parts(atoms...) ||
+                refuse("a branch that gives a tuple written there or one that was made elsewhere")
             whole = atoms[1] isa Parts ? atoms[1] : atoms[2]
             of(a, k) = a isa Parts ? a.atoms[k] : a
             return like(whole, Any[give(name, map(a -> of(a, k), atoms)) for (k, name) in enumerate(part_names(base, whole))])

@@ -25,24 +25,26 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, functions and kernels that the kernel calls, `for` loops, and plates.
+tuples, functions and kernels that the kernel calls, plates whose cells compute with
+numbers, and `for` loops over a range, `eachindex`, `enumerate`, `zip` or a vector.
 
-- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
-  carry numbers from one pass to the next and write into arrays that their statement
-  makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
-  that of a `scan`, whose carry and output are numbers.
-- **Plates** have cells that compute with numbers. A plate that no gradient flows
-  through can be any plate. In the others a cell can decide a branch for itself if no
-  gradient flows through the branch and Julia proves that neither side throws, as for
-  arithmetic and comparisons; what it proves can differ between Julia versions.
+A loop may carry numbers from one pass to the next and write into arrays that its
+statement makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is
+data. So is that of a `scan`, whose carry and output are numbers. A loop whose
+number of passes depends on `active`, a `while` loop, `break` and a scan's `history`
+are refused.
 
-A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
-`history`, a loop, a scan or a plate inside a cell, other branches of a cell, matrix
-factorizations and functions that have no known derivative and cannot be taken apart
-raise a [`GradientError`](@ref) that names them.
-The arrays of one elementwise expression or one plate must have one size: where Julia
-would repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An
-assignment that nobody reads is not run, also not for the error it would throw.
+A plate that no gradient flows through can be any plate. In the others a cell can
+decide a branch for itself if no gradient flows through the branch and Julia proves
+that neither side throws, as for arithmetic and comparisons; what it proves can
+differ between Julia versions. Loops, scans and plates inside a cell and other
+branches of a cell are refused.
+
+These, matrix factorizations and functions that have no known derivative and cannot
+be taken apart raise a [`GradientError`](@ref) that names them. The arrays of one
+elementwise expression or one plate must have one size: where Julia would repeat an
+axis of length 1, the kernel throws a `DimensionMismatch`. An assignment that nobody
+reads is not run, also not for the error it would throw.
 
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is on the day the gradient is written: a
