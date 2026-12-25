@@ -144,6 +144,35 @@ end
     @test prepare_into(declared_read)(observed, input) == expected
 end
 
+@kernel scaled_entry(t, s::Float64) = begin
+    a = t[:a]
+    y = s .* a[end:-1:1]
+    return y
+end
+first_scaled(set, s) = s .* reverse(first(set))
+@kernel scaled_member(set, s::Float64) = begin
+    y = first_scaled(set, s)
+    return y
+end
+
+@testset "a destination that a dictionary or a set holds is refused" begin
+    for (kernel, hold) in ((scaled_entry, a -> Dict{Symbol,Vector{Float64}}(:a => a)),
+                           (scaled_entry, a -> Dict{Symbol,Any}(:a => a)),
+                           (scaled_entry, a -> IdDict{Any,Any}(:a => a)),
+                           (scaled_entry, a -> Dict(:a => a, :rows => view(a, 1:2))),
+                           (scaled_member, a -> Set([a])))
+        a = [1.0, 2.0, 3.0]
+        held = hold(a)
+        port = first(prepare(kernel).inputs)
+        for call in (dst -> prepare_into(kernel, held, 2.0)(dst, held, 2.0),
+                     dst -> prepare_into(kernel; bound = (port => held,))(dst, 2.0))
+            @test call(zeros(3)) == [6.0, 4.0, 2.0]
+            @test_throws ArgumentError call(a)
+            @test a == [1.0, 2.0, 3.0]
+        end
+    end
+end
+
 @testset "caller-owned prepared outputs" begin
     x = [1., 2., 4.]
     g = [3., 2., 1.]
