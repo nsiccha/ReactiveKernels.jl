@@ -203,6 +203,68 @@ one_of_two(y, x, s) = s > 0 ? y * s : y
 @kernel reads_one_of_two(q::V, X::Matrix{Float64}, y::V) = begin
     lp = sum(one_of_two.(y, X, q[2])) * q[1]
 end
+# One law for all rows, in a helper: summed, weighted and over a matrix.
+law_of_all(y, m, s) = sum(normal(m, s).logpdf.(y))
+@kernel normal_for_all(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = law_of_all(y, q[1], q[2])
+end
+@kernel normal_for_all_weighted(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(cos.(y) .* normal(q[1], q[2]).logpdf.(y))
+end
+@kernel normal_for_all_in_steps(q::V, X::Matrix{Float64}, y::V) = begin
+    cells = normal(q[1], q[2]).logpdf.(y)
+    total = sum(cells)
+    lp = 2 * total
+end
+# The names of a helper: one is read once, one twice, and one has a second name.
+sum_of_named(y, m, s) = (cells = normal(m, s).logpdf.(y); sum(cells))
+sum_of_two_names(y, m, s) = (cells = row_with_scale.(y, m, s); same = cells; sum(same) + 0.5 * sum(abs2.(cells)))
+sum_and_squares(x) = sum(x) + 0.5 * sum(abs2.(x))
+@kernel normal_for_all_in_helpers(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum_of_named(y, q[1], q[2]) + sum_of_two_names(y, q[1], q[2]) + sum_and_squares(normal(q[1], 2q[2]).logpdf.(y))
+end
+@kernel normal_for_all_in_a_helper(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum_of_named(y, q[1], q[2])
+end
+@kernel normal_for_all_named(q::V, X::Matrix{Float64}, y::V) = begin
+    cells = normal(q[1], q[2]).logpdf.(y)
+    lp = sum(cells) + 0.5 * sum(abs2.(cells))
+end
+@kernel normal_for_all_twice(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(normal(q[1], q[2]).logpdf.(y)) + sum(sin.(y) .* normal(q[1], q[2]).logpdf.(y))
+end
+@kernel normal_for_a_matrix(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = law_of_all(X, q[1], q[2])
+end
+# Here something else still reads the entries of the sum, or a step of them, and does not
+# do so by the name that the sum reads.
+of_a_row(y, m) = ifelse(m > 0, y - m, y + m)
+total_of(y, m) = sum(ifelse.(m > 0, y .- m, y .+ m))
+half_squares(u, v) = 0.5 * sum(abs2.(u)) + v
+written_out(y, m, s) = (x = of_a_row.(y, m); sum(ifelse.(m > 0, y .- m, y .+ m)) + s * sum(abs2.(x)))
+named_again(y, m, s) = (x = of_a_row.(y, m); cells = ifelse.(m > 0, y .- m, y .+ m); sum(cells) + s * sum(abs2.(x)))
+in_another(y, m, s) = (x = of_a_row.(y, m); s * total_of(y, m) + sum(abs2.(x)))
+beside_it(y, m, s) = (x = of_a_row.(y, m); s * half_squares(x, total_of(y, m)))
+step_of_it(y, m, s) = (cells = of_a_row.(y, m); s * half_squares(y .- m, sum(cells)))
+for name in (:written_out, :named_again, :in_another, :beside_it, :step_of_it)
+    @eval @kernel $(Symbol(:sum_, name))(q::V, X::Matrix{Float64}, y::V) = begin
+        lp = $name(y, q[1], q[2])
+    end
+end
+of_a_total(y, m, s) = (cells = normal(m, s).logpdf.(y); total = sum(cells); half = 0.5; half * total)
+@kernel sum_of_a_total(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = of_a_total(y, q[1], q[2])
+end
+@kernel sum_chained(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = (a = cells = normal(q[1], q[2]).logpdf.(y); sum(cells) + 0.5 * sum(abs2.(a)))
+end
+@kernel sum_step_in_the_graph(q::V, X::Matrix{Float64}, y::V) = begin
+    m = q[1]
+    cells = of_a_row.(y, m)
+    u = y .- m
+    total = sum(cells)
+    lp = q[2] * total - 0.5 * sum(abs2.(u))
+end
 # A constant that throws: only where there is a row.
 @kernel scale_below_zero(q::V, X::Matrix{Float64}, y::V) = begin
     lp = sum(logged.(y, -1.0)) * q[1]

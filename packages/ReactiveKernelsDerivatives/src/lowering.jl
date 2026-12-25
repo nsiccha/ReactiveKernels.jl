@@ -1,12 +1,15 @@
 # From what the author wrote to steps. Only the forms listed here are taken
 # apart. Anything else that the gradient flows through is refused by name.
 
-"What names mean inside one recipe."
+"What names mean inside one recipe. `body` is all that is read there, and nothing else reads the names in `only_here`."
 struct Scope
     names::Dict{Symbol,Any}
     mod::Module
+    body::Any
+    only_here::Vector{Symbol}
 end
-Base.copy(s::Scope) = Scope(copy(s.names), s.mod)
+Scope(names, mod, body = nothing) = Scope(names, mod, body, Symbol[])
+Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here)
 "What a name holds that cannot be read here, and why."
 struct Unreadable
     why::String
@@ -65,7 +68,10 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :(=)
         name = args[1] isa Symbol ? args[1] : Meta.isexpr(args[1], :(::), 2) ? args[1].args[1] : nothing
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
+        before = b.as_a_loop
         value = lower!(b, s, args[2])
+        # A second name for the entries of an older dotted call, not the first of a new one.
+        before !== nothing && before === b.as_a_loop && value === before.value && (b.as_a_loop = nothing)
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = with_local_type!(b, s, name, value)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing
@@ -223,9 +229,14 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
-        return write!(b, sum, apply!(b, g, gref, Any[lower!(b, s, args[2])], true))
+        b.as_a_loop = nothing
+        return write!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[lower!(b, s, args[2])], true)))
     end
-    apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
+    in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
+    in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
+    atoms = Any[lower!(b, s, a) for a in args]
+    in_a_sum && (atoms[1] = for_a_sum!(b, atoms[1]))
+    apply!(b, f, ref, atoms, dotted)
 end
 
 # A call that changes what it is given. The steps say what each value is, not when.

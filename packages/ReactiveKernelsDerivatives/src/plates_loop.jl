@@ -72,11 +72,82 @@ function cell_recipe!(b::Builder, cell, values, q::Recipe)
     end
 end
 
+# Whether one loop with running sums does better for a sum than the steps from `before` on,
+# which take a pass each with an array in between: a branch that all entries share is among
+# them, and the gradient flows into numbers alone. The slope of an array would be written in
+# the loop, which Julia then does not run several entries at a time.
+sums_in_one_loop(b::Builder, args, before) = !b.in_cells && !b.apart &&
+    !any(a -> is_active(b, a) && is_array(atom_type(b, a)), args) &&
+    any(@view b.steps[before.steps+1:end]) do s
+        s isa Choice ? any(n -> is_array(b.types[n]), s.names) :
+            s isa Statement && s.f === ifelse && s.dotted && is_number(atom_type(b, s.args[1]))
+    end
+
+# Whether `x` is a dotted call, or a name for one, that nothing but this place reads.
+dotted_for_this(s::Scope, x) = false
+function dotted_for_this(s::Scope, x::Expr)
+    Meta.isexpr(x, :., 2) && return Meta.isexpr(x.args[2], :tuple)
+    # As Julia's lowering writes it.
+    Meta.isexpr(x, :call) && (x.args[1] === Base.broadcasted || x.args[1] === Base.materialize && dotted_for_this(s, x.args[2]))
+end
+function dotted_for_this(s::Scope, x::Symbol)
+    s.body === nothing && return false
+    x in s.only_here && return mentions(s.body, x) == 1
+    given = assigned_to(s.body, x)
+    length(given) == 1 && mentions(s.body, x) == 2 && dotted_for_this(s, only(given))
+end
+mentions(ex, x::Symbol) = ex isa Expr ? sum(Int[mentions(a, x) for a in ex.args]) : ex === x ? 1 : 0
+# What the statements of blocks assign to `x`. The value of any other assignment, as in
+# `a = x = f.(y)` or at the end of a block, can be read without the name.
+function assigned_to(ex, x::Symbol)
+    ex isa Expr || return Any[]
+    args = filter(a -> !(a isa LineNumberNode), ex.args)
+    Any[a for (k, e) in enumerate(args) for a in (ex.head === :block && k < length(args) && Meta.isexpr(e, :(=), 2) && e.args[1] === x ?
+        Any[e.args[2]] : assigned_to(e, x))]
+end
+
+# Whether one recipe alone reads the value `v`, which another one gives, and under one name.
+function read_by_one(p, values, v)
+    id = canon_id(p.graph, v.id)
+    same(u) = canon_id(p.graph, u.id) == id
+    !any(same, p.have) && !any(same, p.want) && count(same, (u for q in p.recipes for u in q.inputs)) == 1 &&
+        count(==(values[id]), Base.values(values)) == 1
+end
+
+"""
+    for_a_sum!(builder, value) -> the array whose sum is taken
+
+`value`, or the same array from one loop, if `value` is what the last dotted call gave and
+a loop does better in a sum. Nothing else may read `value`: its steps are gone then.
+"""
+function for_a_sum!(b::Builder, value)
+    loop, b.as_a_loop = b.as_a_loop, nothing
+    loop !== nothing && loop.value === value && loop.last == length(b.steps) || return value
+    before, parent = loop.before, copy(b.parent)
+    steps, sizes = b.steps[before.steps+1:end], b.sizes[before.sizes+1:end]
+    take_back!(b, before)
+    try
+        called_in_a_loop!(loop.body, b, loop.args)
+    catch e
+        e isa GradientError || rethrow()
+        # Such as one over the entries of a matrix.
+        take_back!(b, before)
+        append!(b.steps, steps)
+        append!(b.sizes, sizes)
+        copy!(b.parent, parent)
+        value
+    end
+end
+
 "The steps of `f.(args...)`, where `body` writes those of one entry: for all entries at once if that can be, else as a loop."
 function for_each_entry!(body, b::Builder, ref, args, entries)
     before = mark(b)
+    b.as_a_loop = nothing
     try
-        each_entry!(body, b, ref, args, entries)
+        value = each_entry!(body, b, ref, args, entries)
+        is_active(b, value) && sums_in_one_loop(b, args, before) &&
+            (b.as_a_loop = (; value, before, last = length(b.steps), body, args))
+        value
     catch e
         # In a plate the whole cell becomes the loop, and a loop holds no other statement.
         e isa GradientError && e.try_a_loop && !b.in_cells && !b.apart || rethrow()
