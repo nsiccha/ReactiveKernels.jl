@@ -43,6 +43,8 @@ are recorded in the git history only.
   a mask, `v[mask]`, read the entry before each one that the mask selects. If the mask
   selects the first entry, the module raised a `BoundsError`. The other layouts were right.
   Export a module again to get the fix.
+- **Fixed:** with `plate_layout = :chains`, a mask of a row inside a plate, `y[mask]`, failed
+  inside JAX with a `TypeError`.
 
 ## 0.2.332
 
