@@ -44,7 +44,7 @@ const FORMS = [
     "a function first" => ([TOGETHER; NUMBERS; ARRAYS], [p -> :($f($g, $p)) for f in (:sum, :maximum, :minimum) for g in (:abs2, :abs, :identity, :cos, :half_of)]),
     "a part" => ([TOGETHER; NUMBERS; VECTORS], [p -> :(first($p, 1)), p -> :(first($p, 2)), p -> :(last($p, 2)), p -> :($p[1]), p -> :($p[2]), p -> :($p[end]), p -> :(getfield($p, 1)),
         p -> :(begin; x, y = $p; told(x) + 2 * told(y); end), p -> :(begin; x::Two = $p; x; end)]),
-    "a name" => ([NAMED; PAIRS; TUPLES[1:2]], [p -> :($p.a), p -> :($p[:a]), p -> :(begin; (; a) = $p; a; end), p -> :(isdefined($p, :a)), p -> :(getfield($p, :a)), p -> :(haskey($p, :a)),
+    "a name" => ([NAMED; PAIRS; TUPLES[1:3]], [p -> :($p.a), p -> :($p[:a]), p -> :(begin; (; a) = $p; a; end), p -> :(isdefined($p, :a)), p -> :(getfield($p, :a)), p -> :(haskey($p, :a)),
         p -> :(pairs($p)), p -> :(first(pairs($p))), p -> :(last(pairs($p))), p -> :(values(pairs($p))), p -> :(isempty(pairs($p))),
         p -> :(length(pairs($p))), p -> :(pairs($p)[:a]), p -> :(begin; x, y = pairs($p); told(x) + 2 * told(y); end), p -> :(sum(pairs($p))), p -> :(eltype(pairs($p)))]),
     "numbers" => (NUMBERS, [p -> :($p^2), p -> :($p^-1), p -> :($p^0), p -> :($p * $p * $p), p -> :($p + $p + $p), p -> :(0 < $p < 0.45), p -> :(!($p > 0.45)), p -> :(-$p - $p), p -> :($p / $p)]),
