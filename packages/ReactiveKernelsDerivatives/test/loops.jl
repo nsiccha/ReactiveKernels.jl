@@ -749,6 +749,47 @@ end
         s
     end
 end
+# Two branches with one condition. The second one reads an entry that is written between them.
+@kernel branch_before_write(q::V, y::V) = begin
+    lp::Float64 = begin
+        z, s = zeros(length(y)), 0.0
+        for t in eachindex(y)
+            up = y[t] > 0
+            u = q[1] * y[t]
+            v = q[2] + y[t]
+            s += up ? u : v
+            z[t] = y[t]^2
+            s += up ? z[t] * q[1] : q[2]
+        end
+        s
+    end
+end
+@kernel write_before_branches(q::V, y::V) = begin
+    lp::Float64 = begin
+        z, s = zeros(length(y)), 0.0
+        for t in eachindex(y)
+            z[t] = y[t]^2
+            up = y[t] > 0
+            u = q[1] * y[t]
+            v = q[2] + y[t]
+            s += up ? u : v
+            s += up ? z[t] * q[1] : q[2]
+        end
+        s
+    end
+end
+# What the loop carries is part of the result, so its slope starts as 1.
+@kernel carried_result(q::V, y::V) = begin
+    phi = tanh(q[2])
+    lp::Float64 = begin
+        x, s = q[1], 0.0
+        for t in eachindex(y)
+            x = q[1] + phi * (x - q[1]) + y[t]
+            s -= (y[t] - x)^2 / 2
+        end
+        s + x
+    end
+end
 # Names set in the arms, one of which throws, and a check in every pass.
 @kernel checks_in_loop(q::V, y::V) = begin
     lp::Float64 = begin
@@ -1152,6 +1193,12 @@ const LOOPS = [
     (LK.written_twice, :y, n -> ([0.3, 0.4], series(n))),
     (LK.around_the_mean, :q, n -> ([0.3, 0.4], series(n))),
     (LK.around_the_mean, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.branch_before_write, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.branch_before_write, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.write_before_branches, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.write_before_branches, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.carried_result, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.carried_result, :y, n -> ([0.3, 0.4], series(n))),
     (LK.slope_in_factors, :q, n -> ([0.3, 0.4], series(n))),
     (LK.slope_in_factors, :y, n -> ([0.3, 0.4], series(n))),
     (LK.checks_in_loop, :q, n -> ([0.3, 0.4], series(n))),
@@ -1227,6 +1274,7 @@ end
     @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
     @test f(LK.squared_later, :A)(zeros(0, 0), none, none) == (0.0, zeros(0, 0))
     @test f(LK.times_first, :q)([0.3, 0.4, 0.5], none) == (0.0, zeros(3))
+    @test f(LK.carried_result, :q)([0.3, 0.4], none) == (0.3, [1.0, 0.0])
     # An infinite factor of a sum over no passes.
     @test f(LK.observed_ar1, :q)([0.3, 0.4, -800.0], [1.0]) == (0.0, zeros(3))
     y = series(5)
@@ -1290,6 +1338,13 @@ end
     @test !occursin("copy(", source(LK.scan_ar1, :z))
     # On the way back a product goes into the sum that reads it, the value stays as written.
     @test occursin("muladd(", source(LK.slope_in_factors, :q))
+    # A slope that each pass multiplies last is carried as its two factors.
+    for kernel in (LK.around_the_mean, LK.carried_result)
+        @test occursin("_left", source(kernel, :q)) && occursin("_right", source(kernel, :q))
+    end
+    # Each way back goes behind its own branch, so each of the two runs once. The other four
+    # read an entry of `q` before the loop and add to one after it, if there is a pass.
+    @test length(collect(eachmatch(r"\bif ", source(LK.branch_before_write, :q)))) == 2 + 4
     density, slope = split(source(LK.slope_in_factors, :q), "for back"; limit = 2)
     @test !occursin("muladd", density) && occursin("muladd", slope)
 end
