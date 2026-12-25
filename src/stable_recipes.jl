@@ -182,9 +182,7 @@ function _stable_producer(scope, p::Plan, v::Value)
     r.op isa _KernelSourceOp && !(r.op.f isa _KernelSource) && return nothing
     # A value that is another under a new name (`mu::AbstractVector = m`) is
     # defined as that value is.
-    r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
-        length(r.inputs) == 1 && _recipe_source_names(r) == [r.source] &&
-        return _stable_producer(scope, p, only(r.inputs))
+    _stable_renames(r) && return _stable_producer(scope, p, only(r.inputs))
     values = Any[]
     for u in r.inputs
         val = Emission.translated_value(scope, p.graph, u)
@@ -193,6 +191,21 @@ function _stable_producer(scope, p::Plan, v::Value)
     end
     _stable_rounds(scope, r, values) && return nothing
     r, values
+end
+# Whether recipe `r` gives its one input a new name (`p = b`).
+_stable_renames(r::Recipe) = r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
+    length(r.inputs) == 1 && _recipe_source_names(r) == [r.source]
+# Whether recipe `r` can go once nothing reads its value, as a statement of the
+# native program does (`_rw_drop_dead!`): a call of a pure, total inner function
+# of the rules (`exp.(a)`), or a new name for a value. Kept, its reverse could
+# still form `0 * Inf`. A typed local that can round or refuse the value stays.
+function _stable_droppable(r::Recipe)
+    length(r.outputs) == 1 && !_rounding_local(_assigned_type(r, only(r.outputs))) || return false
+    _stable_renames(r) && return true
+    view = _stable_view(r)
+    view === nothing && return false
+    ctx = _RwContext((), Dict{Symbol,Int}(), Set{Symbol}(), Ref(0), false, _RwLoop[], false, false, Any[], nothing)
+    _rw_pure(_stable_lazy(view), ctx)
 end
 # Whether the typed local that recipe `r` assigns can hold another value than
 # `r` computes from `values` (`_rounding_local`), so that it defines nothing.

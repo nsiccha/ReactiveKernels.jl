@@ -532,6 +532,142 @@ case("a Bool matrix times Inf", flags_matrix, ([Inf, 2.0], [false true; false fa
 case("a Bool matrix times a vector", flags_matrix, ([1.0, 2.0], [false true; true true]); have = (:x, :B), grad = true)
 case("a mask in prepare_data", masked_log_data, (1.0, [0, 3], [0.5, 0.0]); have = (:s, :y, :p), data = (:y, :p))
 
+# --- a product of matrices of which one is Bool ------------------------------
+
+@kernel flags_times(x::V, B::Matrix{Bool}) = begin
+    total = sum(B * reshape(x, 2, 2))
+    return total
+end
+@kernel times_flags(x::V, B::Matrix{Bool}) = begin
+    total = sum(reshape(x, 2, 2) * B)
+    return total
+end
+@kernel flags_first(x::M, B::Matrix{Bool}) = begin
+    p = B * x
+    total = p[1, 1]
+    return total
+end
+@kernel turned_flags(x::V, B::Matrix{Bool}) = begin
+    X = reshape(x, 2, 2)
+    total = sum(B' * X) + 2 * sum(X' * B) + 3 * sum(transpose(B) * X)
+    return total
+end
+@kernel row_times_flags(x::V, B::Matrix{Bool}) = begin
+    total = sum(x' * B)
+    return total
+end
+@kernel compared_flags(x::V, g::I, W::M) = begin
+    F = g .== (1:2)'
+    total = sum(F' * (x .* W))
+    return total
+end
+@kernel single_flags(x::Matrix{Float32}, B::Matrix{Bool}) = begin
+    total = sum(B * x)
+    return total
+end
+@kernel three_with_flags(x::M, B::Matrix{Bool}, C::M) = begin
+    total = sum(B * x * C)
+    return total
+end
+@kernel root_of_flags(x::V, B::Matrix{Bool}) = begin
+    X = reshape(x, 2, 2)
+    total = sum(sqrt.(B * X)) + sum(sqrt.(X * B'))
+    return total
+end
+@kernel outer_flags(x::V, b::Vector{Bool}) = begin
+    total = sum(x * b') + 2 * sum(b * x')
+    return total
+end
+@kernel column_times_flags(x::V, B::Matrix{Bool}) = begin
+    total = sum(x * B)
+    return total
+end
+@kernel dot_through_flags(x::V, B::Matrix{Bool}, y::V) = begin
+    total = dot(x, B, y)
+    return total
+end
+@kernel times_flag_vector(x::M, b::Vector{Bool}) = begin
+    p = x * b
+    total = p[1]
+    return total
+end
+@kernel flag_row_times(x::M, b::Vector{Bool}) = begin
+    p = b' * x
+    total = p[1]
+    return total
+end
+@kernel flags_in_cells(a::V, B::Matrix{Bool}, x::M) = begin
+    cells = plate(1:2) do i
+        sum(B * (a[i] .* x))
+    end
+    total = sum(cells)
+    return total
+end
+@kernel flags_of_rows(a::Float64, rows::Rows, groups::Vector{I}, W::M) = begin
+    cells = plate(rows, groups, Ref(a), Ref(W)) do r, g, a, W
+        F = g .== (1:2)'
+        sum(F' * (a .* r)) + sum(F' * (r .* W[1:1, :])) + sum((a .* r)' * F)
+    end
+    total = sum(cells)
+    return total
+end
+@kernel flag_blocks(a::Float64, Bs::Vector{Matrix{Bool}}, xs::Vector{M}) = begin
+    cells = plate(Bs, xs, Ref(a)) do B, x, a
+        sum(B * (a .* x)) + sum((a .* x)' * B') + sum(B * (a .* x[:, 1]))
+    end
+    total = sum(cells)
+    return total
+end
+@kernel listed_flags(x::V, Bs::Vector{Matrix{Bool}}) = begin
+    cells = plate(Bs, Ref(x)) do B, x
+        sum(B * x) + sum(B * (x .* [1.0 2.0]))
+    end
+    total = sum(cells)
+    return total
+end
+@kernel flags_data(s::Float64, B::Matrix{Bool}, x::M, y::V) = begin
+    p = B * x
+    q = x * B
+    r = y' * B
+    total = s * (sum(p) + sum(q) + sum(r))
+    return total
+end
+# Julia 1.11 and 1.12 multiply most of these as floats, and give NaN.
+const FLAGS_SELECT = !isnan(sum(falses(4, 4) * fill(Inf, 4, 4)))
+const HOLED = [Inf 1.0; 2.0 3.0]
+FLAGS_SELECT && for (what, k, args, have, data, grad) in (
+        ("a Bool matrix times Inf", flags_times, ([Inf, 2.0, 1.0, 3.0], [false true; false true]), (:x, :B), (), [0.0, 2.0, 0.0, 2.0]),
+        ("a matrix with Inf times a Bool matrix", times_flags, ([Inf, 2.0, 1.0, 3.0], [false false; true true]), (:x, :B), (), [0.0, 0.0, 2.0, 2.0]),
+        ("a Bool matrix times NaN", flags_times, ([NaN, 2.0, 1.0, 3.0], [false true; false true]), (:x, :B), (), [0.0, 2.0, 0.0, 2.0]),
+        ("turned Bool matrices and Inf", turned_flags, ([1.0, Inf, 3.0, -Inf], [true true; false false]), (:x, :B), (), [12.0, 0.0, 12.0, 0.0]),
+        ("a row times a Bool matrix", row_times_flags, ([Inf, 2.0], [false false; true true]), (:x, :B), (), [0.0, 2.0]),
+        ("a comparison as a matrix", compared_flags, ([Inf, 2.0, 3.0], [0, 2, 1], [1.0 1.0; 1.0 2.0; 1.0 3.0]), (:x, :g, :W), (:g, :W), [0.0, 3.0, 4.0]),
+        ("a Bool matrix times a Float32 Inf", single_flags, (Float32[Inf 1; 2 3], [false true; false true]), (:x, :B), (), false),
+        ("three factors, one Bool", three_with_flags, ([Inf 1.0; 2.0 3.0], [false true; false true], [1.0 2.0; 3.0 4.0]), (:x, :B, :C), (), false),
+        ("a Bool matrix in cells", flags_in_cells, ([1.0, 2.0], [false true; false true], HOLED), (:a, :B, :x), (:B, :x), false),
+        ("Bool matrices of ragged rows", flags_of_rows, (2.0, [[Inf, 2.0, 3.0], [4.0]], [[0, 2, 1], [2]], [1.0 2.0]), (:a, :rows, :groups, :W), (:rows, :groups, :W), false),
+        ("blocks of flags", flag_blocks, (2.0, [[false true true false true true], permutedims([true false false false false false])],
+          [permutedims([Inf 1.0 2.0 NaN 3.0 4.0]), [1.0 2.0 3.0 4.0 5.0 6.0]]), (:a, :Bs, :xs), (:Bs, :xs), false),
+        ("a list of Bool matrices", listed_flags, ([Inf, 2.0], [[false true; false true], [false true; false false; false true]]), (:x, :Bs), (:Bs,), [0.0, 16.0]),
+        ("Bool matrices in prepare_data", flags_data, (1.0, [false false; false true], [Inf 1.0; 2.0 3.0], [Inf, 2.0]), (:s, :B, :x, :y), (:B, :x, :y), false))
+    case(what, k, args; have, data, grad)
+end
+FLAGS_SELECT && for (what, x) in (("Inf", Inf), ("-Inf", -Inf), ("NaN", NaN), ("Inf and -Inf", nothing))
+    x = x === nothing ? [1.0 1.0; Inf 1.0; -Inf 1.0] : [NaN 1.0; x 1.0; 3.0 1.0]
+    case("a Bool matrix that selects $what", flags_first, (x, [false true true; true false true]); have = (:x, :B))
+end
+case("Bool matrices of finite numbers", turned_flags, ([0.5, 2.0, 1.0, 3.0], [true true; false true]); have = (:x, :B), grad = true)
+case("the root of an empty group", root_of_flags, ([0.5, 2.0, 1.0, 3.0], [true true; false false]); have = (:x, :B), grad = true)
+case("a mask in an outer product", outer_flags, ([Inf, 2.0], [false, false]); have = (:x, :b))
+case("a finite mask in an outer product", outer_flags, ([1.0, 2.0], [false, true]); have = (:x, :b), grad = true)
+case("a vector times a row of flags", column_times_flags, ([1.0, 2.0], [false true]); have = (:x, :B), grad = true)
+FLAGS_SELECT && case("a vector with Inf times a row of flags", column_times_flags, ([Inf, 2.0], [false false]); have = (:x, :B))
+case("dot through a Bool matrix", dot_through_flags, ([Inf, 2.0], [false false; true true], [3.0, 4.0]); have = (:x, :B, :y))
+case("dot through a finite Bool matrix", dot_through_flags, ([1.0, 2.0], [false true; true true], [3.0, 4.0]); have = (:x, :B, :y), grad = true)
+# Julia converts a vector of flags to floats beside a matrix.
+case("Inf times a Bool vector", times_flag_vector, (HOLED, [false, true]); have = (:x, :b))
+case("a Bool row times Inf", flag_row_times, (HOLED, [false, true]); have = (:x, :b))
+
 @testset "generated modules give Julia's results" begin
     rk_jax_test_cases(CASES)
 end
