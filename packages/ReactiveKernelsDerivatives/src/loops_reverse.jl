@@ -26,7 +26,8 @@ What a sweep inside a region knows: the names that the steps it runs back have m
 (`own`), those steps (`forward`), where a loop is replaced by one that keeps what its
 reverse reads, and in how many loops and branches it stands. `loop` is the one whose
 pass it runs back, if any, and `rewritten` are the arrays that something around these
-steps writes into after them.
+steps writes into after them. `before` are the names that have their value before these
+steps run on the way forward.
 """
 struct Inside
     shadows::Shadows
@@ -35,10 +36,15 @@ struct Inside
     depth::Int
     loop::Union{Loop,Nothing}
     rewritten::Set{Symbol}
+    before::Set{Symbol}
 end
 "The same for the arm of the branch `s` that has these `steps`."
 inside_arm(w, s::Choice, steps) = w.inside === nothing ? nothing :
-    Inside(w.inside.shadows, names_made(steps), steps, w.inside.depth + 1, nothing, written_after(w.inside, s))
+    Inside(w.inside.shadows, names_made(steps), steps, w.inside.depth + 1, nothing, written_after(w.inside, s),
+        made_before(w.inside, s))
+"The names that have their value once `step` begins to run on the way forward."
+made_before(inside::Inside, step) =
+    union(inside.before, names_made(inside.forward[1:findfirst(s -> s === step, inside.forward)-1]))
 "The arrays that are written into once `step` has run, also by a later pass of a loop around it."
 function written_after(inside::Inside, step)
     at = findfirst(s -> s === step, inside.forward)
@@ -98,7 +104,7 @@ function hand_back!(w::Sweep, r::Region)
     together = length(reached) == 1 && is_number(b.types[r.names[only(reached)]])
     shadows = Shadows(stored_arrays(r.steps), passing, Dict{Symbol,Symbol}(), Symbol[], Set{Symbol}(), together)
     forward = copy(r.steps)
-    arm = Sweep(nested(b), Inside(shadows, names_made(forward), forward, 0, nothing, Set{Symbol}()))
+    arm = Sweep(nested(b), Inside(shadows, names_made(forward), forward, 0, nothing, Set{Symbol}(), names_from_outside(r)))
     for k in reached
         give!(arm, r.results[k], together && !(given[k] isa Number) ? 1 : given[k])
     end
@@ -201,15 +207,17 @@ function hand_back!(w::Sweep, l::Loop)
         reached[j] && !is_number(b.types[a]) && refuse("a loop that carries a ", b.types[a])
     end
     sums = Bool[adds_up(b, l, j) for j in eachindex(l.finals)]
-    own = union!(names_made(l.body.steps), l.carried, (l.position,))
     stored = stored_arrays(l.body.steps)
     # The derivatives of a single sum can be added up while the sum is, before its own
     # cotangent is known, and multiplied by that afterwards.
     unit = count(reached) == 1 && all(j -> !reached[j] || sums[j] && !(given[j] isa Number), eachindex(sums))
-    local arm, slopes
+    local arm, own, slopes, there
     while true
+        own = union!(names_made(l.body.steps), l.carried, (l.position,))
         saved, had = snapshot(b), (copy(shadows.names), copy(shadows.early))
-        arm = Sweep(nested(b), Inside(shadows, own, copy(l.body.steps), w.inside.depth + 1, l, written_after(w.inside, l)))
+        there = Set{Symbol}(keys(b.types))
+        arm = Sweep(nested(b), Inside(shadows, own, copy(l.body.steps), w.inside.depth + 1, l, written_after(w.inside, l),
+            union!(made_before(w.inside, l), l.carried, (l.position,))))
         slopes = Dict{Int,Symbol}()
         for j in findall(reached)
             c = unit ? 1 : given[j]
@@ -222,7 +230,10 @@ function hand_back!(w::Sweep, l::Loop)
         backwards!(arm, l.body.steps)
         more = Bool[!reached[j] && haskey(arm.whole, x) for (j, x) in enumerate(l.carried)]
         late = Symbol[x for x in keys(shadows.names) if x in stored && !haskey(had[1], x)]
-        arrays = unit && (!isempty(stored_arrays(arm.b.steps)) || any(x -> !(x in own) && is_array(b.types[x]), keys(arm.whole)))
+        # A loop inside may have joined what it adds to its own passes on the way forward.
+        arrays = unit && (!isempty(stored_arrays(arm.b.steps)) ||
+            !isdisjoint(stored_arrays(arm.inside.forward), values(shadows.names)) ||
+            any(x -> !(x in own) && is_array(b.types[x]), keys(arm.whole)))
         any(more) || !isempty(late) || arrays || break
         # What is added to an array would need another pass over it.
         unit = false
@@ -233,7 +244,7 @@ function hand_back!(w::Sweep, l::Loop)
         reached .|= more
         foreach(x -> shadow!(w, x), late)
     end
-    pass = LoopReverse(w, arm, l, Set{Symbol}(values(slopes)))
+    pass = LoopReverse(w, arm, l, Set{Symbol}(values(slopes)), there)
     for (j, c) in sort!(collect(slopes); by = first)
         T = b.types[c]
         next = total!(arm, l.carried[j])
@@ -264,18 +275,22 @@ function hand_back!(w::Sweep, l::Loop)
     end
 end
 
-"The reverse of the loop `loop` while it is put together: what it carries, and what each pass runs."
+"""
+The reverse of the loop `loop` while it is put together: what it carries, and what each
+pass runs. `there` are the names there were before the reverse of a pass was written.
+"""
 struct LoopReverse
     w::Sweep
     arm::Sweep
     loop::Loop
     slopes::Set{Symbol}
+    there::Set{Symbol}
     carried::Vector{Symbol}
     seeds::Vector{Any}
     next::Vector{Any}
     finals::Vector{Symbol}
 end
-LoopReverse(w, arm, loop, slopes) = LoopReverse(w, arm, loop, slopes, Symbol[], Any[], Any[], Symbol[])
+LoopReverse(w, arm, loop, slopes, there) = LoopReverse(w, arm, loop, slopes, there, Symbol[], Any[], Any[], Symbol[])
 
 function carry!(pass::LoopReverse, name::Symbol, seed, next, base)
     b = pass.w.b
@@ -288,9 +303,9 @@ function carry!(pass::LoopReverse, name::Symbol, seed, next, base)
     final
 end
 
-# Whether `a` can have another value in each pass.
-varies(pass::LoopReverse, a) = a isa Symbol &&
-    (a in pass.arm.inside.own || a in pass.slopes || any(s -> a in results_of(s), pass.arm.b.steps))
+# Whether `a` can have another value in each pass: all but the names from outside, which
+# were there before and which the pass does not make.
+varies(pass::LoopReverse, a) = a isa Symbol && (a in pass.arm.inside.own || !(a in pass.there))
 
 "What `a` is outside the loop, where its value is the same in every pass, or `nothing`."
 function outside_loop!(pass::LoopReverse, a)
@@ -379,13 +394,14 @@ function moved_forward!(w::Sweep, arm::Sweep, at::Int, given)
         s isa Store && (fits &= s.adds)
         s isa Union{Store,StoreAll} && (fits &= s.array in early)
     end
-    later = names_made(inside.forward[at:end])
-    union!(later, values(shadows.names), shadows.written)
+    # Of a name that is not among these and that no step here makes, such as the slope
+    # that the way back of a loop around this one carries, nothing says when it is made.
+    before = setdiff!(made_before(inside, inside.forward[at]), values(shadows.names), shadows.written)
     moved = Any[]
     function known(a)
-        a isa Symbol || return true
+        a isa Symbol && !(a in before) || return true
         k = findfirst(s -> a in results_of(s), w.b.steps)
-        k === nothing && return !(a in later)
+        k === nothing && return false
         s = w.b.steps[k]
         s in moved && return true
         s isa Statement && all(known, s.args) || return false
@@ -423,7 +439,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
     function again!(new, a)
         a isa Symbol && !(a in known) && !any(s -> a in results_of(s), new) || return true
         s = get(made, a, nothing)
-        s === nothing && return !(a in l.carried)
+        s === nothing && return a in w.inside.before && !(a in l.carried)
         s isa Statement || return false
         readable = s.f === getindex ? stays_readable(w, s) : s.f isa Type || any(f -> f === s.f, AGAIN) ||
             s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3
@@ -447,7 +463,8 @@ function brought_back!(w::Sweep, read::Set{Symbol})
             a in known && continue
             needs = needed_steps!(Set{Symbol}(n for n in results_of(s) if n in read), Any[s])
             for x in sort!(collect(union(Set{Symbol}(), map(names_from_outside, needs)...)))
-                (x in known || x in results_of(s) || !haskey(made, x) && !(x in l.carried)) && continue
+                (x in known || x in results_of(s)) && continue
+                haskey(made, x) || x in l.carried || (x in w.inside.before ? continue : refuse("a loop inside a loop that reads `", x, "`"))
                 bring!(x)
             end
             foreach(again -> check_read_again(w, s, again), needs)
@@ -500,7 +517,8 @@ function steps_ahead(w::Sweep, a)
         s isa Statement && s.f in (+, -) && length(s.args) == 2 || return nothing
         x, n = s.args
         # The variable of a loop over `a:b` is the position plus `a - 1`.
-        x === position && n isa Symbol && s.f === (+) && return n in w.inside.own ? nothing : (n, ahead)
+        x === position && n isa Symbol && s.f === (+) &&
+            return n in w.inside.own || !(n in w.inside.before) ? nothing : (n, ahead)
         x isa Int && s.f === (+) && ((x, n) = (n, x))
         n isa Int || return nothing
         ahead += s.f === (+) ? n : -n

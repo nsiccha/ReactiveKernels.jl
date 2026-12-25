@@ -8,7 +8,7 @@ import Enzyme
 module LoopKernels
 using ReactiveKernels
 using ReactiveKernels: rk_log1pexp, _vector_log
-const V, I = Vector{Float64}, Vector{Int}
+const V, I, M = Vector{Float64}, Vector{Int}, Matrix{Float64}
 
 # --- sums over the passes: value and gradient come from one loop ---
 
@@ -364,6 +364,212 @@ end
         s
     end
 end
+# Loops in loops. The cotangent of an inner sum is known only on the way back through
+# the outer loop, or after what follows the loops.
+@kernel sum_over_pairs(A::M, m::V, y::V) = begin
+    S = A .* 2.0
+    total = begin
+        t = 0.0
+        for i in 1:length(y), j in 1:length(y)
+            t += S[i, j] * y[j] * m[i]^2
+        end
+        t
+    end
+    lp::Float64 = total + sum(m)
+end
+@kernel three(A::M, m::V, y::V) = lp::Float64 = begin
+    t = 0.0
+    for i in 1:length(y)
+        for j in 1:length(y)
+            for k in 1:length(y)
+                t += A[i, j] * y[j] * m[k]^2 * m[i]
+            end
+        end
+    end
+    t
+end
+@kernel three_scaled(A::M, m::V, y::V) = lp::Float64 = begin
+    t = 0.0
+    for i in 1:length(y)
+        u = 0.0
+        for j in 1:length(y)
+            s = 0.0
+            for k in 1:length(y)
+                s += A[i, k] * y[j] * m[k]^2
+            end
+            u += s * m[j]
+        end
+        t += u * m[i]
+    end
+    t
+end
+# The inner sum feeds two statements of the outer pass.
+@kernel feeds_two(A::M, m::V, y::V) = lp::Float64 = begin
+    t, u = 0.0, 0.1
+    for i in 1:length(y)
+        s = 0.0
+        for j in 1:length(y)
+            s += A[i, j] * y[j]
+        end
+        t += s^2 * m[i]
+        u = tanh(u * m[i]) + s
+    end
+    t * u
+end
+@kernel feeds_state(A::M, m::V, y::V) = lp::Float64 = begin
+    u = 0.1
+    for i in 1:length(y)
+        s = 0.0
+        for j in 1:length(y)
+            s += A[i, j] * y[j]
+        end
+        u = u * m[i] + s
+    end
+    u
+end
+# What multiplies the sum is computed after the loops.
+@kernel scaled_later(A::M, m::V, y::V) = lp::Float64 = begin
+    t = 0.0
+    for i in 1:length(y)
+        for j in 1:length(y)
+            t += A[i, j] * y[j]
+        end
+    end
+    w = exp(m[1])
+    t * w
+end
+@kernel squared_later(A::M, m::V, y::V) = lp::Float64 = begin
+    t = 0.0
+    for i in 1:length(y)
+        for j in 1:length(y)
+            t += A[i, j] * y[j]
+        end
+    end
+    t^2
+end
+# The loops themselves run again and again.
+@kernel in_a_third(A::M, m::V, y::V) = lp::Float64 = begin
+    r = 0.0
+    for k in 1:length(m)
+        t = 0.0
+        for i in 1:length(y)
+            for j in 1:length(y)
+                t += A[i, j] * y[j] * m[k]
+            end
+        end
+        r += t^2
+    end
+    r
+end
+@kernel state_in_a_third(A::M, m::V, y::V) = lp::Float64 = begin
+    r = 0.3
+    for k in 1:length(m)
+        t = r
+        for i in 1:length(y)
+            for j in 1:length(y)
+                t += A[i, j] * y[j] * m[k]
+            end
+        end
+        r = tanh(t)
+    end
+    r
+end
+# The inner loop adds to the gradient on its way forward, the total has a factor that is
+# known only after the loops.
+for (name, last) in ((:times_first, :(t * q[1])), (:squared_total, :(t * t)), (:exponential_total, :(exp(t))))
+    @eval @kernel $name(q::V, y::V) = lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(y)
+            s = 0.0
+            for j in eachindex(q)
+                s += q[j] * y[i]
+            end
+            t += s
+        end
+        $last
+    end
+end
+@kernel weighted_inner(q::V, y::V) = lp::Float64 = begin
+    t = 0.0
+    for i in eachindex(y)
+        w = y[i]^2
+        s = 0.0
+        for j in eachindex(q)
+            s += q[j] * y[i]
+        end
+        t += s * w
+    end
+    t * q[1]
+end
+@kernel three_deep(q::V, y::V) = lp::Float64 = begin
+    t = 0.0
+    for i in eachindex(y)
+        r = 0.0
+        for k in eachindex(y)
+            s = 0.0
+            for j in eachindex(q)
+                s += q[j] * y[k]
+            end
+            r += s
+        end
+        t += r * y[i]
+    end
+    t * q[1]
+end
+@kernel factor_before(q::V, y::V) = lp::Float64 = begin
+    a = q[1]
+    t = 0.0
+    for i in eachindex(y)
+        s = 0.0
+        for j in eachindex(q)
+            s += q[j] * y[i]
+        end
+        t += s
+    end
+    t * a
+end
+@kernel factor_after(q::V, y::V) = begin
+    total = begin
+        t = 0.0
+        for i in eachindex(y)
+            s = 0.0
+            for j in eachindex(q)
+                s += q[j] * y[i]
+            end
+            t += s
+        end
+        t
+    end
+    lp::Float64 = total * q[1]
+end
+
+# The innermost loop reads what both loops around it carry.
+@kernel reads_two_levels(q::V, y::V) = lp::Float64 = begin
+    level = q[1]
+    for t in eachindex(y)
+        mid = 0.0
+        for i in eachindex(q)
+            inner = 1.0
+            for j in eachindex(q)
+                inner += exp(q[j] * y[t] + level + mid)
+            end
+            mid = tanh(mid + log(inner) * q[i])
+        end
+        level = tanh(level + mid)
+    end
+    level
+end
+# A loop whose first index is a name.
+@kernel starts_at_name(q::V, y::V) = lp::Float64 = begin
+    x = zeros(length(y))
+    k = length(q)
+    x[k-1] = q[1]
+    for t in k:length(y)
+        x[t] = x[t-1]^2 * q[2] + y[t]
+    end
+    sum(sin.(x))
+end
+
 # Names set in the arms, one of which throws, and a check in every pass.
 @kernel checks_in_loop(q::V, y::V) = begin
     lp::Float64 = begin
@@ -769,10 +975,17 @@ const LOOPS = [
     (LK.scan_walk, :z, n -> ([0.3, 0.4], series(n))),
     (LK.scan_two, :q, n -> ([0.3, 0.4], series(n) ./ 2, series(n, 0.3) ./ 2)),
     (LK.scan_two, :y, n -> ([0.3, 0.4], series(n) ./ 2, series(n, 0.3) ./ 2)),
+    ((kernel, active, n -> (cos.((1:n) .+ 0.3 .* (1:n)'), series(n), series(n, 0.4))) for active in (:A, :m, :y), kernel in
+        (LK.sum_over_pairs, LK.three, LK.three_scaled, LK.feeds_two, LK.feeds_state,
+            LK.scaled_later, LK.squared_later, LK.in_a_third, LK.state_in_a_third))...,
+    ((kernel, active, n -> (series(3), series(n, 0.4))) for active in (:q, :y), kernel in
+        (LK.times_first, LK.squared_total, LK.exponential_total, LK.weighted_inner, LK.three_deep,
+            LK.factor_before, LK.factor_after, LK.reads_two_levels))...,
+    ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
 ]
 moved_by(x::Number, i, h) = x + h
-moved_by(x::Vector, i, h) = (x = copy(x); x[i] += h; x)
-central(f, args, k; h = 1e-5) = map(args[k] isa Number ? 1 : eachindex(args[k])) do i
+moved_by(x::Array, i, h) = (x = copy(x); x[i] += h; x)
+central(f, args, k; h = 1e-5) = map(args[k] isa Number ? 1 : LinearIndices(args[k])) do i
     at(h) = f((j == k ? moved_by(a, i, h) : a for (j, a) in enumerate(args))...)
     (at(h) - at(-h)) / 2h
 end
@@ -813,6 +1026,7 @@ end
     @test f(LK.rules_of_the_same, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
     # The other loop of this one has three passes.
     @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
+    @test f(LK.squared_later, :A)(zeros(0, 0), none, none) == (0.0, zeros(0, 0))
     # An infinite factor of a sum over no passes.
     @test f(LK.observed_ar1, :q)([0.3, 0.4, -800.0], [1.0]) == (0.0, zeros(3))
     y = series(5)
