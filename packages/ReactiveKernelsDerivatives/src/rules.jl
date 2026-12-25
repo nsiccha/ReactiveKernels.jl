@@ -22,6 +22,8 @@ function hand_back!(w::Sweep, s::Known)
     b = w.b
     c = total!(w, s.name)
     c === nothing && return
+    # The step beside it is not run backwards, but one elsewhere would be.
+    w.inside === nothing || s.name in w.inside.own || refuse("the value `", s.name, "` of a rule apart from its derivatives")
     T = eltype(b.types[s.name])
     for (x, p) in zip(s.args, s.partials)
         is_active(b, x) && p !== nothing || continue

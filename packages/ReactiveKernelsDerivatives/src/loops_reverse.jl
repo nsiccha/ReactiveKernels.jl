@@ -539,6 +539,7 @@ end
 reads_of(s::Written) = Any[(x, s) for x in values_read!(Set{Symbol}(), s.expression)]
 reads_of(s::Union{Store,StoreAll}) = Any[(a, s) for a in (s.value, s.index...) if a isa Symbol]
 reads_of(s::Choice) = Any[(x, s) for x in values_read!(Set{Symbol}(), s.condition)] ∪ reads_of(s.yes) ∪ reads_of(s.no)
+reads_of(s::Region) = reads_of(Block(s.steps, s.results))
 reads_of(s::Loop) = reads_of(Block(s.body.steps, Any[s.body.results; s.seeds; Any[a for (_, a) in s.kept]]))
 function reads_of(block::Block)
     needed = union!(stored_arrays(block.steps), Symbol[a for a in block.results if a isa Symbol])

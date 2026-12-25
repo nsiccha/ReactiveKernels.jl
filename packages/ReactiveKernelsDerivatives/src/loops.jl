@@ -328,9 +328,12 @@ loop without a pass runs none of them, so one that can throw asks for a pass.
 function leaves_loop!(b::Builder, steps, changing::Set{Symbol}, passes)
     written, some = stored_arrays(steps), nothing
     is_fixed(a) = !(a in changing) && !(a in written)
+    # The gradient takes the derivatives in `Known` instead of the step beside it, which
+    # it can only do where both are in one block.
+    known = Set{Symbol}(s.name for s in steps if s isa Known)
     filter!(steps) do s
         # An array made anew in every pass, such as `mu[rows]`, would cost its length each time.
-        leaves = s isa Statement && (is_number(b.types[s.name]) || b.types[s.name] <: Array) && !(s.name in written) &&
+        leaves = s isa Statement && (is_number(b.types[s.name]) || b.types[s.name] <: Array) && !(s.name in written) && !(s.name in known) &&
             any(f -> f === s.f, (NEVER_THROWS..., MAY_THROW...)) && all(is_fixed, s.args)
         if !leaves
             union!(changing, results_of(s))
@@ -366,7 +369,8 @@ end
 Arrays of `n` numbers of the given `types`, all filled in one loop over their
 places: `entry(body, k)` writes the steps for the place `k` into the builder `body`
 and returns one value for each array. So a call that gives several numbers at
-once runs once for each place.
+once runs once for each place. `entry` itself is called again when an array turns
+out to carry a gradient, so it keeps nothing from an earlier call.
 """
 filled!(entry, b::Builder, bases, types, n) = region_of!(b, bases) do inner
     arrays = Any[write!(inner, zeros, type_name(T), n; base) for (base, T) in zip(bases, types)]
