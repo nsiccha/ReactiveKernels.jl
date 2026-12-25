@@ -323,9 +323,9 @@ function entry_rule!(w::Sweep, s::Statement, c)
     end
 end
 
-# A number that an elementwise step read for every entry collects all of them.
-hand_entries!(w::Sweep, s::Statement, x, ::Nothing) = nothing
-function hand_entries!(w::Sweep, s::Statement, x, c)
+# A number that the elementwise step `s` read for every entry collects all of them.
+hand_entries!(w::Sweep, s, x, ::Nothing) = nothing
+function hand_entries!(w::Sweep, s, x, c)
     b = w.b
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))

@@ -7,6 +7,7 @@ import Enzyme
 
 module Shorter
 using ReactiveKernels
+using ReactiveKernels: _rk_logrising as logrising
 const V = Vector{Float64}
 @kernel scaled(q::V, y::V) = begin
     z = (y .- q[1]) ./ exp(q[2])
@@ -36,6 +37,10 @@ end
 end
 @kernel sum_beside_mean(q::V, y::V, a::V) = begin
     lp = sum(a) * (sum(y .- q[1]) / length(y))
+end
+# The derivative of `logrising` comes from a rule of ReactiveKernels.
+@kernel weighted_rule(q::V, k::Vector{Int}, w::Float64) = begin
+    lp = w * sum(logrising.(q[1], k))
 end
 @kernel weights32(q::V, w::Vector{Float32}) = begin
     lp = sum(ifelse.(q .> 0, q, 2 .* q) .* w)
@@ -189,6 +194,8 @@ end
     slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
     @test slopes(Shorter.scale_cancels, [0.3, 0.1], none, none, Inf) == [0.0, 0.0]
     @test slopes(Shorter.sum_beside_mean, [0.3], none, [1.0, 2.0]) == [0.0]
+    @test slopes(Shorter.weighted_rule, [0.3], Int[], Inf) == [0.0]
+    @test slopes(Shorter.weighted_rule, [0.3], [2, 1], 2.0) ≈ [2 * (1 / 0.3 + 1 / 1.3 + 1 / 0.3)]
     @test agrees(Shorter.scale_cancels, [0.3, 0.1], [1.0, 2.0], [0.5, -1.0], 2.0)
     @test agrees(Shorter.sum_beside_mean, [0.3], [1.0, 2.0], [1.0, 2.0])
 end

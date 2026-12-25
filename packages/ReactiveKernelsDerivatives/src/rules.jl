@@ -28,12 +28,7 @@ function hand_back!(w::Sweep, s::Known)
     for (x, p) in zip(s.args, s.partials)
         is_active(b, x) && p !== nothing || continue
         p isa Number && iszero(p) && continue
-        c_x = times!(b, T, c, p)
-        if is_number(atom_type(b, x)) && is_array(b.types[s.name])
-            c_x = is_array(atom_type(b, c_x)) ? summed!(b, eltype(b.types[x]), c_x) :
-                times!(b, eltype(b.types[x]), c_x, write!(b, length, size_name(b, s.name)))
-        end
-        give!(w, x, c_x)
+        hand_entries!(w, s, x, times!(b, T, c, p))
     end
 end
 
