@@ -5624,11 +5624,16 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
         resolved = generated_spec === nothing && mod isa Module && !callee_is_port ?
                    _kernel_resolve_binding(mod, callee) : generated_spec
         if (generated_spec !== nothing || resolved isa KernelSpec) && !callee_is_port
-            given = _kernel_bound_arguments(rhs, getfield(resolved, :call_signature))
+            # A call between an object's methods names the source of a graph that
+            # only the object's builder has, and gives each port by position.
+            spliced = resolved isa KernelSpec
+            given = spliced ? _kernel_bound_arguments(rhs, getfield(resolved, :call_signature)) : args
             for arg in given
                 arg isa Symbol && arg in known || throw(ArgumentError(string(
-                    "`", _kernel_call_text(rhs), "` gives the kernel `",
-                    _kernel_inline_callee_name(callee), "` the argument `", arg,
+                    spliced ? string("`", _kernel_call_text(rhs), "` gives the kernel `",
+                                     _kernel_inline_callee_name(callee), "`") :
+                              "a call of one of this object's methods gives",
+                    " the argument `", arg,
                     "`, which is no name of this kernel's text; give it one first")))
             end
             # Use the graph that expansion actually inspected. A second

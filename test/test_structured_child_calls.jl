@@ -817,6 +817,37 @@ end
     end
 end
 
+# The methods of an object call each other, and `inv` one of them, through a
+# graph that only the object's builder has.
+@kernel arg_methods(a::Float64) = begin
+    scaled(x::Float64)::Float64 = a * x
+    inv(scaled, y::Float64)::Float64 = y / a
+    shifted(x::Float64)::Float64 = begin
+        z = scaled(x)
+        z + 1
+    end
+    unshifted(y::Float64)::Float64 = begin
+        z = y - 1
+        inv(scaled, z)
+    end
+end
+
+@testset "a method's call of another method" begin
+    @kernel args_methods(x::Float64, a::Float64) = begin
+        up = arg_methods(a).shifted(x)
+        down = arg_methods(a).unshifted(up)
+    end
+    @test prepare(args_methods; want = :up)(3.0, 2.0) == 7.0
+    @test prepare(args_methods; want = :down)(3.0, 2.0) == 3.0
+    err = _nullary_construction_error(:(@kernel args_method_refused(a::Float64) = begin
+        scaled(x::Float64)::Float64 = a * x
+        shifted(x::Float64)::Float64 = scaled(unknown) + x
+    end))
+    @test err isa ArgumentError
+    @test occursin("a call of one of this object's methods gives the argument `unknown`, which " *
+                   "is no name of this kernel's text", sprint(showerror, err))
+end
+
 @testset "C++ values of a child's keywords, defaults and splats" begin
     compiler = Sys.which("c++")
     if compiler === nothing
