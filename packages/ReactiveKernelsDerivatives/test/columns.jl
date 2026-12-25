@@ -349,10 +349,11 @@ end
 module RowsAndACarriedVector
 using ReactiveKernels, LinearAlgebra
 const V, M = Vector{Float64}, Matrix{Float64}
-# After the first pass `x` is a row of `A`, and `x .= …` would write into `A`.
+# After the first pass `x` is a row of `A`, and `x .= …` writes into `A`. The core takes that
+# only of a matrix that the same statement makes.
 @kernel becomes_a_row(q::V, X::M, w::V) = begin
-    A = X .* q[1]
     lp::Float64 = begin
+        A = X .* q[1]
         x = copy(w)
         s = 0.0
         for row in eachrow(A)
@@ -389,22 +390,49 @@ end
     end
 end
 end
+# Enzyme's slope, or `NaN` in the shape of `like` where Enzyme throws, which `like_enzyme` counts as wrong:
+# in `hands_on_its_row` the vector that is carried is an array first and then a row of one.
+function slope_or_nan(theirs, args, like)
+    try
+        theirs(args...)[2]
+    catch e
+        e isa Enzyme.Compiler.IllegalTypeAnalysisException || rethrow()
+        println("  Enzyme throws in \"", Test.get_testset().description, "\", ", size(args[2]), ": ", first(split(sprint(showerror, e), '\n')))
+        fill(NaN, size(like))
+    end
+end
+# The slopes by hand.
+function slope_of_follows(q, X, w)
+    x, d, s = copy(w), zero(w), 0.0
+    for row in eachrow(X)
+        x, d = 0.5 .* x .+ q[1] .* row, 0.5 .* d .+ row
+        s += sum(cos.(x) .* d)
+    end
+    [s, 0.0]
+end
+function slope_of_hands_on(q, X, w)
+    n = size(X, 1)
+    n == 0 && return [0.0, 0.0]
+    first_one, others = dot(w, X[1, :]), sum(dot(X[k-1, :], X[k, :]) for k in 2:n; init = 0.0)
+    [q[2] * (first_one + 2q[1] * others) + 2q[1] * sum(abs2, X[n, :]), q[1] * first_one + q[1]^2 * others]
+end
 @testset "rows in a loop that carries a vector" begin
     K = RowsAndACarriedVector
     @test prepare(K.becomes_a_row; want = :lp)([1.0], [1.0 2; 3 4], [1.0, 1]) == 23
-    @test_throws GradientError gradient_kernel(K.becomes_a_row; active = :q, want = :lp)
+    @test_throws "which another value may share" gradient_kernel(K.becomes_a_row; active = :q, want = :lp)
     X, w = Float64[sin(i + 2j) for i in 1:4, j in 1:3], [0.3, -0.1, 0.5]
-    for kernel in (K.follows_the_rows, K.hands_on_its_row)
+    @testset "$name" for (name, by_hand) in (:follows_the_rows => slope_of_follows, :hands_on_its_row => slope_of_hands_on)
+        kernel = getglobal(K, name)
         g, f = prepare(gradient_kernel(kernel; active = :q, want = :lp)), prepare(kernel; want = :lp)
         theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
         for n in (4, 1, 0)
             args = [0.7, 0.2], X[1:n, :], w
             value, slope = g(args...)
             @test value ≈ f(args...)
-            like_enzyme((slope,), (theirs(args...)[2],), (difference(f, args, 1),); known = 1e-6)
+            like_enzyme((slope,), (slope_or_nan(theirs, args, slope),), (by_hand(args...),))
         end
         for short in ([0.3, 1.0], [0.3])    # `follows_the_rows` repeats a single entry
-            kernel === K.follows_the_rows && length(short) == 1 && continue
+            name === :follows_the_rows && length(short) == 1 && continue
             @test_throws DimensionMismatch f([0.7, 0.2], X, short)
             @test_throws Union{DimensionMismatch,BoundsError} g([0.7, 0.2], X, short)
         end
