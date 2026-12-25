@@ -29,6 +29,8 @@ const FORMS = [
     (:inv_exp, x -> :(inv(exp($x))), x -> exp(-x), x -> -exp(-x), :half),
     (:sqrt_exp, x -> :(sqrt(exp($x))), x -> exp(x / 2), x -> exp(x / 2) / 2, :far),
     (:power, x -> :(exp($x)^-2), x -> exp(-2x), x -> -2 * exp(-2x), :half),
+    # Computed as it is written, with a slope that has one exponential.
+    (:twice_logistic, x -> :(2 * logistic($x)), x -> 2 / (1 + exp(-x)), x -> 2 * exp(-x) / (1 + exp(-x))^2, :far),
 ]
 const POINTS = Dict((Float64, :far) => [5, 20, 34, 40, 700, 800, 0, -1, -40, -745, -800], (Float32, :far) => [5, 12, 16, 20, 80, 100, 0, -1, -40, -100],
     (Float64, :below) => [-1e-10, -1e-3, -1, -40, -745, -800], (Float32, :below) => [-1e-5, -1e-2, -1, -40, -100],
@@ -432,7 +434,8 @@ end
 end
 
 @testset "in JavaScript: $name" for (name, data) in ((:observed, ([1.0, 0.0, 0.0], [33.0, 700.0, -700.0])), (:in_cells, ([33.0, 700.0, -700.0],)),
-        (:sum_of_exps, ([800.0, 0.0, 799.0],)), (:two_exps, ([800.0, 0.0, 799.0],)), (:difference, ()), (:log1p_not_exp_dotted, ()), (:written_out, ()), (:there_and_back, ()))
+        (:sum_of_exps, ([800.0, 0.0, 799.0],)), (:two_exps, ([800.0, 0.0, 799.0],)), (:difference, ()), (:log1p_not_exp_dotted, ()), (:written_out, ()), (:there_and_back, ()),
+        (:twice_logistic_dotted, ()), (:twice_logistic_number, ()))
     q = [-0.5, -40.0, -1.0]
     g = gradient_kernel(of(name, Float64); active = :q)
     value, slopes = prepare(g)(q, data...)
@@ -442,7 +445,7 @@ end
 
 # A shader computes with 32 bits.
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
-@testset "in WebGPU: $name" for (name, data) in ((:observed32, (; y = Float32[1, 0, 0], far = Float32[14, 40, -40])), (:log1p_not_dotted32, (;)), (:difference32, (;)), (:there_and_back32, (;)))
+@testset "in WebGPU: $name" for (name, data) in ((:observed32, (; y = Float32[1, 0, 0], far = Float32[14, 40, -40])), (:log1p_not_dotted32, (;)), (:difference32, (;)), (:there_and_back32, (;)), (:twice_logistic_dotted32, (;)))
     q = Float32[0.5, -0.25, 1]
     g = gradient_kernel(getglobal(Stable, name); active = :q)
     source = wgsl_source(g, q, data...)
