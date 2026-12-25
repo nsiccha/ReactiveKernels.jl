@@ -9,20 +9,27 @@ function difference(f, args, k)
     end
 end
 
-close_to(a, b; tolerance) = length(a) == length(b) && all(abs.(vec(a) .- vec(b)) .<= tolerance * max(1, maximum(abs, b; init = 0.0)))
+# What `tolerance` is relative to: the largest slope, and 1 if that is smaller.
+largest_or_one(slopes) = max(1, maximum(abs, slopes; init = 0.0))
+close_to(a, b; tolerance, size_of = largest_or_one) = length(a) == length(b) && all(abs.(vec(a) .- vec(b)) .<= tolerance .* size_of(vec(b)))
 
 """
-    like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance)
+    like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance, size_of = largest_or_one)
 
 Compare the slopes `ours` with `true_ones`, known without Enzyme to the accuracy `known`,
 and with those of Enzyme, `theirs`, to `tolerance`. Each is a tuple with an array per input.
+
+Both limits are relative to `size_of(slopes)`, a number or one for each entry. The default
+is blind to a slope far below 1, or far below the largest in its array: 0 passes for 3e-30.
+`size_of = x -> max.(1e-40, abs.(x))` compares each entry with itself. Without a number
+below it, a true slope of 0 would allow no rounding at all.
 
 Registered Enzyme and `dogfood` do not get the same kernels wrong. Where the Enzyme of this
 run misses `true_ones`, the comparison with it counts as broken and a line says so. With an
 Enzyme that is right the same call is a `@test`, so the line and the broken check are gone.
 """
-function like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance)
-    near(a, b, tolerance) = length(a) == length(b) && all(close_to(x, y; tolerance) for (x, y) in zip(a, b))
+function like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance, size_of = largest_or_one)
+    near(a, b, tolerance) = length(a) == length(b) && all(close_to(x, y; tolerance, size_of) for (x, y) in zip(a, b))
     @test near(ours, true_ones, known)
     if near(theirs, true_ones, known)
         @test near(ours, theirs, tolerance)
