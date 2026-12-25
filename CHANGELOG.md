@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.331
+
+- **Fixed, wrong results** of `jax_source`: a `Bool` matrix times a matrix with infinite or
+  `NaN` entries gave `NaN` where Julia gives a number. Export a module again to get this.
+  - `B * X` and `X * B` now leave out the entries of `X` that meet only `false`, as `B * x`
+    of a vector already did. So do `x' * B`, `x * b'`, `dot(x, B, y)`, ragged rows and
+    matrices, and `prepare_data`.
+  - The gradient of `sum(sqrt.(B * X))` was `NaN` if a row of `B` is all `false`.
+  - `X * b` and `b' * X` with a vector of flags stay `NaN` there, as in Julia. Julia 1.11 and
+    1.12 themselves give `NaN` for some of the products of two matrices.
+  - The check costs a CPU gradient of such a product about 10 % for one chain and 15 to 25 %
+    for eight. On a GPU there is no difference.
+
 ## 0.2.330
 
 - **Fixed:** `@kernel` takes a call with keywords on both sides of a `;`, such as
