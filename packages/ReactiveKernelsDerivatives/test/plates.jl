@@ -31,6 +31,15 @@ end
     end
     lp::Float64 = sum(cells) + b
 end
+# `1 - p` is 0 for what stands for `p` where there is no cell.
+@kernel complement(q::V, w::V, y::V) = begin
+    a = q[1]
+    cells = plate(y) do yi
+        p = w[1]
+        (yi - a) / (1 - p)
+    end
+    lp::Float64 = sum(cells) + a
+end
 @kernel linear(q::V, X::M, y::V) = begin
     s = exp(q[end])
     eta = X * q[1:end-1]
@@ -359,12 +368,6 @@ end
     end
     lp::Float64 = sum(cells)
 end
-@kernel lazy(q::V, y::V) = begin
-    cells = plate(y) do yi
-        yi > 0 ? log(yi) * q[1] : q[2]
-    end
-    lp::Float64 = sum(cells)
-end
 
 module Single
 using ReactiveKernels
@@ -389,7 +392,7 @@ toy(n, a) = [sin(a * i) + cos(1.7i) / 2 for i in 1:n]
 gradient(kernel; kw...) = gradient_kernel(kernel; active = :q, kw...)
 function quotient(kernel, q, data...)
     f = prepare(extract(kernel; want = :lp))
-    map(eachindex(q)) do i
+    map(CartesianIndices(q)) do i
         h = cbrt(eps(eltype(q)))
         up, down = copy(q), copy(q)
         up[i] += h
@@ -440,6 +443,7 @@ end
             types = (; group = Vector{K}), js = NODE && K === Int64)
     end
     check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
+    check(Plates.complement, [0.3], [0.4], y; name = "a shared number taken from 1")
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
     check(Plates.outer_log_scale, [0.3, -0.2], y; name = "`exp` of a number from outside")
     check(Plates.owned_rule, [0.3, -0.2], y; name = "an owned rule in the cells")
@@ -479,10 +483,7 @@ end
 
 # A shader computes with 32 bits.
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
-@testset "a plate in WebGPU: $name" for (name, kernel, q, data) in (
-        ("normal", Plates.Single.normal, [0.3f0, -0.2f0], (Float32.(toy(7, 0.7)),)),
-        ("`@plate for`, repeated indices", Plates.Single.groups, Float32.(toy(4, 0.4)),
-            ([1, 3, 3, 1, 2, 3, 1], Float32.(toy(7, 0.7)), Float32.(isodd.(1:7)))))
+check_webgpu(name, kernel, q, data...) = @testset "a plate in WebGPU: $name" begin
     g = gradient(kernel)
     source = wgsl_source(g, q, data...)
     if rk_wgsl_available(source)
@@ -495,6 +496,10 @@ isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKer
         @test_broken false
     end
 end
+
+check_webgpu("normal", Plates.Single.normal, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
+check_webgpu("`@plate for`, repeated indices", Plates.Single.groups, Float32.(toy(4, 0.4)),
+    [1, 3, 3, 1, 2, 3, 1], Float32.(toy(7, 0.7)), Float32.(isodd.(1:7)))
 
 @testset "plates at the edges" begin
     call(kernel, args...; kw...) = prepare(gradient(kernel; kw...))(args...)
@@ -523,6 +528,7 @@ end
     @test call(Plates.outer_log_scale, [0.3, 800.0], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.constant_scale, [0.3], Float64[]) == (0.0, [0.0])
     @test call(Plates.divided_by_shared, [0.3, 0.7], Float64[]) == (0.7, [0.0, 1.0])
+    @test call(Plates.complement, [0.3], Float64[], Float64[]) == (0.3, [1.0])
     @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])
     @test_throws BoundsError call(Plates.first_of_another, [0.3], [1.0], Float64[])
     # Then `q` need not have the entries either that the cells would read.
@@ -560,12 +566,10 @@ end
     for kernel in (Plates.array_in_each, Plates.doubled_in_each)
         @test_throws "`cells`: a plate whose cells give a Vector{Float64}" gradient(kernel)
     end
-    @test_throws GradientError gradient(Plates.owned_rule_of_all)
+    @test_throws "`logrising` of a Vector{Int64} in the cell of a plate" gradient(Plates.owned_rule_of_all)
     @test_throws GradientError gradient(Plates.always_throws)
     @test_throws "evalpoly" gradient(Plates.whole_array)
     @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
-    @test_throws "`cells`" gradient(Plates.lazy)
-    @test_throws GradientError gradient(Plates.lazy)
 end
 
 # All work that the cells share stands in one branch, there and on the way back:
@@ -593,3 +597,4 @@ end
 end
 
 include("loop_sums.jl")
+include("plates_loop.jl")

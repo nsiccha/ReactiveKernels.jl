@@ -27,9 +27,15 @@ names it. A kernel is refused as a whole; no gradient is left out silently.
 """
 struct GradientError <: Exception
     message::String
+    # Steps over all entries at once cannot express it, one loop over the entries may
+    # (`plates_loop.jl`). Every other refusal holds for the loop as well.
+    try_a_loop::Bool
 end
+GradientError(message) = GradientError(message, false)
 Base.showerror(io::IO, e::GradientError) = print(io, "GradientError: ", e.message)
 refuse(parts...) = throw(GradientError(string(parts...)))
+refuse_without_loop(parts...) = throw(GradientError(string(parts...), true))
+refuse_inside(e::GradientError, parts...) = throw(GradientError(string(parts..., e.message), e.try_a_loop))
 
 include("arrays.jl")
 include("core_access.jl")
@@ -51,5 +57,7 @@ include("laws.jl")
 include("gradient.jl")
 include("plates.jl")
 include("loop_sums.jl")
+include("loop_sides.jl")
+include("plates_loop.jl")
 
 end

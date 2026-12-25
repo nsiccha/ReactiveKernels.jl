@@ -35,24 +35,33 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     true
 end
 
-"The steps of a plate. Its result is an array with an entry for each cell."
-function plate!(b::Builder, r::Recipe, inputs)
+"What a cell of the plate `r` starts from, and the first of the plate's arrays, or `nothing`."
+function cell_inputs(b::Builder, r::Recipe, inputs)
     (; cell, shared, checks) = plate_parts(r)
     length(cell.want) == 1 || refuse("a plate whose cell has several results")
     isempty(checks) || refuse("a plate that compares the axes of its arrays")
-    any(a -> a isa Each, inputs) && refuse("a plate inside the cell of a plate")
+    any(a -> a isa Each, inputs) && refuse_without_loop("a plate inside the cell of a plate")
     id(v) = canon_id(cell.graph, v.id)
     values, like = Dict{Any,Any}(), nothing
     for (k, (v, a)) in enumerate(zip(cell.have, inputs))
         T = atom_type(b, a)
         if !(k in shared) && !is_number(T)
-            is_array(T) && is_number(eltype(T)) && isconcretetype(eltype(T)) && a isa Symbol ||
-                refuse("a plate over a ", T)
-            like === nothing ? (like = a) : same_cells!(b, like, a)
+            # Rows, such as those of a `Vector{Vector{Float64}}`, are data.
+            is_array(T) && isconcretetype(eltype(T)) && a isa Symbol && (is_number(eltype(T)) ||
+                T <: AbstractVector && eltype(T) <: AbstractArray{<:Number} && !is_active(b, a)) || refuse("a plate over a ", T)
+            like === nothing && (like = a)
             a = Each(a)
         end
         values[id(v)] = a
     end
+    cell, values, like
+end
+
+"The steps of a plate. Its result is an array with an entry for each cell."
+function plate!(b::Builder, r::Recipe, inputs)
+    cell, values, like = cell_inputs(b, r, inputs)
+    id(v) = canon_id(cell.graph, v.id)
+    foreach(v -> values[id(v)] isa Each && same_cells!(b, like, values[id(v)].name), cell.have)
     if like === nothing
         # Without an array there is one cell, and the plate is its value.
         foreach(q -> recipe!(b, cell, values, q), cell.recipes)
@@ -67,10 +76,28 @@ function plate!(b::Builder, r::Recipe, inputs)
         foreach(v -> push!(waited_for, id(v)), q.outputs)
     end
     if_there_is_a_cell!(b, cell, values, waiting, like)
-    for q in each
+    before = mark(b)
+    # A dot would run over the rows, not over what is in them.
+    if !any(v -> values[id(v)] isa Each && has_rows(b, values[id(v)]), cell.have)
+        try
+            return cells_by_entries!(b, cell, copy(values), each, like)
+        catch e
+            e isa GradientError && e.try_a_loop || rethrow()
+            take_back!(b, before)
+        end
+    end
+    name = region_of!(inner -> cells_in_a_loop!(inner, r, cell, values, each), b, Any[only_name(r)])
+    b.parent[name] = size_name(b, like)
+    name
+end
+has_rows(b::Builder, a::Each) = eltype(b.types[a.name]) <: AbstractArray
+
+"The cells of a plate as elementwise steps. The core joins these, and no index needs a check."
+function cells_by_entries!(b::Builder, cell, values, recipes, like::Symbol)
+    for q in recipes
         without_a_cell!(b, cell, values, q, like) || if_there_is_a_cell!(b, cell, values, [q], like)
     end
-    value = values[id(only(cell.want))]
+    value = values[canon_id(cell.graph, only(cell.want).id)]
     # `in_each.(like, w)` would take the entries of `w` apart, one for each cell.
     value isa Each || is_number(atom_type(b, value)) || refuse("a plate whose cells give a ", atom_type(b, value))
     in_all_cells!(b, value, size_name(b, like))
@@ -123,12 +150,14 @@ needs_a_cell(b::Builder, s::Choice, like) =
     any(block -> any(step -> needs_a_cell(b, step, like), block.steps), (s.yes, s.no))
 # An array with an entry for each cell has none without a cell.
 needs_a_cell(b::Builder, s, like) = size_name(b, s.name) !== size_name(b, like) &&
-    (is_active(b, s.name) || is_array(b.types[s.name]) || !cannot_fail(b, s))
+    (is_active(b, s.name) || is_array(b.types[s.name]) && !(b.types[s.name] <: AbstractRange) || !cannot_fail(b, s))
 
 "Whether a call, or one entry of a dotted one, is proven to do nothing but give its value."
 cannot_fail(b::Builder, s) = false
-cannot_fail(b::Builder, s::Statement) = pure_nothrow(s.f,
+cannot_fail(b::Builder, s::Statement) = s.f in SIZES && !can_throw(b, s) || pure_nothrow(s.f,
     Type[s.dotted && is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in s.args)])
+# The compiler does not count these as pure: a vector can grow.
+const SIZES = (length, size, axes, eachindex, firstindex, lastindex)
 
 "Lower `recipes` into one branch that runs only where there is a cell."
 function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
@@ -237,11 +266,11 @@ end
 "`x[i]` in a cell, where the cell has an index of its own."
 function read_in_cells!(b::Builder, ref, args::Vector{Any}; base = :v)
     T = atom_type(b, args[1])
+    at_integers = all(a -> (I = atom_type(b, a); I <: Integer && I !== Bool), args[2:end])
     args[1] isa Each && refuse("a read of one entry of a ", T)
     is_array(T) && is_number(eltype(T)) || refuse("a read of a ", T, " in the cell of a plate")
-    I = atom_type(b, args[2])
-    length(args) == 2 && ndims(T) == 1 && I <: Integer && I !== Bool ||
-        refuse("a read of a ", T, " at ", join((atom_type(b, a) for a in args[2:end]), ", "), " in the cell of a plate")
+    length(args) == 2 && ndims(T) == 1 && at_integers ||
+        (at_integers ? refuse_without_loop : refuse)("a read of a ", T, " at ", join((atom_type(b, a) for a in args[2:end]), ", "), " in the cell of a plate")
     one_per_cell!(b, call!(b, getindex, ref, Any[whole(a) for a in args]; base), args)
 end
 
@@ -266,7 +295,7 @@ end
 "A branch that each cell decides for itself."
 function choice_in_cells!(b::Builder, s::Scope, condition::Each, yes, no; value::Bool)
     here = "an `if` that each cell of a plate decides for itself"
-    value || refuse(here)
+    value || refuse_without_loop(here)
     before = length(b.steps)
     assigned = Set{Symbol}()
     results = map((yes, no)) do ex
@@ -277,8 +306,8 @@ function choice_in_cells!(b::Builder, s::Scope, condition::Each, yes, no; value:
     end
     # Both sides run for every cell. For a value that carries no gradient that is
     # the same; else what the side not taken does to the gradient would count.
-    any(a -> is_active(b, a), results) && refuse(here)
-    all(step -> cannot_fail(b, step), @view b.steps[before+1:end]) || refuse(here, ", with a side that may throw")
+    any(a -> is_active(b, a), results) && refuse_without_loop(here)
+    all(step -> cannot_fail(b, step), @view b.steps[before+1:end]) || refuse_without_loop(here, ", with a side that may throw")
     foreach(n -> s.names[n] = Unreadable(string("is set in ", here)), assigned)
     call_in_cells!(b, ifelse, GlobalRef(Base, :ifelse), Any[condition, results...])
 end

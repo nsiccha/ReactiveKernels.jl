@@ -5,12 +5,18 @@
 - `gradient_kernel` takes plates, `plate(xs...) do … end` and `@plate for`: cells
   that compute with numbers, read outer numbers and arrays by an index of their own
   (`effect[group[i]]`), and share work, which runs only if the plate has a cell. A
-  plate that no gradient flows through can be any plate. In the others a cell's own
-  lazy branch, an entry of a matrix, a plate inside a cell and rows are refused.
+  plate that no gradient flows through can be any plate.
+- Plates whose cells decide a branch for themselves, read entries of matrices, run
+  over rows of data of one or several lengths, or contain another plate. Only the
+  side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
+  give an array are refused. So is a function with a loop that a loop calls in a plate
+  without an array, which has a single cell.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
-- A loop over the entries of `X * q`: how many passes it makes does not depend on the
-  values in `q`.
+- A branch that all cells of such a plate share comes out of its loop: one loop for
+  each side.
+- A dotted call of a function in which each entry decides a branch, also where a side
+  can throw, such as the log density of a normal law with a scale for each row.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

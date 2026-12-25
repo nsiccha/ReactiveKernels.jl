@@ -110,7 +110,7 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
         if s isa Statement
             any(a -> is_array(atom_type(cell, a)), s.args) && refuse("an array inside a function that runs over entries")
             chosen && can_throw(cell, s) &&
-                refuse("a branch inside a function that runs over entries, where ", show_call(s.ref, false), " can throw")
+                refuse_without_loop("a branch inside a function that runs over entries, where ", show_call(s.ref, false), " can throw")
             operands = Any[here(a) for a in s.args]
             if s.f === getindex && operands[1] isa Parts
                 meaning[s.name] = part(operands...)

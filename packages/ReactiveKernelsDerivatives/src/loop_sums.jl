@@ -63,6 +63,8 @@ function total_of!(b::Builder, steps, x::Symbol)
     push!(l.carried, sofar)
     push!(l.finals, final)
     made_by!(b, l)
+    # The kernel itself adds up the cells of a plate from `0.0` on.
+    any_order(b, l) && (push!(l.seeds, zero(T)); return final)
     # `sum` gives `-0.0` where every entry is that, and `0.0` where there is none.
     push!(l.seeds, -zero(T))
     rest = nested(b, steps)

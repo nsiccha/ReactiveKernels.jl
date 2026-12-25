@@ -25,31 +25,30 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, functions and kernels that the kernel calls, plates whose cells compute with
-numbers, and `for` loops over a range, `eachindex`, `enumerate`, `zip` or a vector.
+tuples, functions and kernels that the kernel calls, plates and `for` loops.
 
-A loop may carry numbers from one pass to the next and write into arrays that its
-statement makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is
-data. So is that of a `scan`, whose carry and output are numbers. A loop whose
-number of passes depends on `active`, a `while` loop, `break` and a scan's `history`
-are refused.
+- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
+  carry numbers from one pass to the next and write into arrays that their statement
+  makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
+  that of a `scan`, whose carry and output are numbers.
+- **Plates** have cells that give one number each. A cell can decide a branch for
+  itself, read entries of vectors and matrices, run over a row of data, also where the
+  rows have different lengths, and contain another plate. What the cells share runs
+  only if there is a cell. A plate that no gradient flows through can be any plate.
 
-The sum of an array that a loop fills is added up in that loop, in order. `sum` of an
-array adds in another order, so the last digits of the value can differ from the
-kernel's. Where the terms cancel, these are the last digits of the terms, not of their
-sum.
+The sum of an array that a loop fills is added up in that loop, for a `for` loop in
+order. `sum` of an array adds in another order, so the last digits of the value can
+differ from the kernel's. Where the terms cancel, these are the last digits of the
+terms, not of their sum.
 
-A plate that no gradient flows through can be any plate. In the others a cell can
-decide a branch for itself if no gradient flows through the branch and Julia proves
-that neither side throws, as for arithmetic and comparisons; what it proves can
-differ between Julia versions. Loops, scans and plates inside a cell and other
-branches of a cell are refused.
-
-These, matrix factorizations and functions that have no known derivative and cannot
-be taken apart raise a [`GradientError`](@ref) that names them. The arrays of one
-elementwise expression or one plate must have one size: where Julia would repeat an
-axis of length 1, the kernel throws a `DimensionMismatch`. An assignment that nobody
-reads is not run, also not for the error it would throw.
+A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
+`history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate
+over the rows of an array in `active`, matrix factorizations and functions that have no
+known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names
+them.
+The arrays of one elementwise expression or one plate must have one size: where Julia
+would repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An
+assignment that nobody reads is not run, also not for the error it would throw.
 
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is on the day the gradient is written: a
@@ -213,10 +212,16 @@ function recipe!(b::Builder, p, values, r::Recipe)
         types = Type[atom_type(b, a) for a in inputs]
         T = flows ? result_type(r, types) : Any
         flows && !(isconcretetype(T) && is_discrete(T) && (T === Bool || !takes_bits(Tuple{Core.Typeof(r.op),types...}))) &&
-            refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
+            refuse_inside(e, "`", join((v.name for v in r.outputs), ", "), "`: ")
         # No gradient flows through this one, so it can stay whole.
         take_back!(b, before)
-        called_whole!(b, r, inputs)
+        try
+            called_whole!(b, r, inputs)
+        catch second
+            second isa GradientError || rethrow()
+            # Whether a loop may do it follows from why it could not be taken apart.
+            throw(GradientError(second.message, e.try_a_loop))
+        end
     end
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
