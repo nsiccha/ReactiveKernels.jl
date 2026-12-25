@@ -111,6 +111,8 @@ requirement is a commit of our JAX fork, which needs `git` to install.
 
 The list holds the packages ReactiveKernels itself writes imports for: `jax`,
 `numpy`, `scipy`, `diffrax` and `equinox`. Add those your own translations import.
+On a GPU with JAX 0.12.2 or later, `jax-triton` and `triton` make ODE solves and
+loops with an early exit faster. The module runs without them.
 
     write("requirements.txt", join(jax_requirements(src), "\n"))
 """

@@ -1,0 +1,43 @@
+# The compiler and C library with which the build makes WebAssembly:
+# https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-34
+[[wasi_sdk]]
+arch = "x86_64"
+git-tree-sha1 = "0e81ee183e1c51357f2b9de0ccf556291a91b7c6"
+lazy = true
+libc = "glibc"
+os = "linux"
+
+    [[wasi_sdk.download]]
+    sha256 = "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4"
+    url = "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz"
+
+[[wasi_sdk]]
+arch = "aarch64"
+git-tree-sha1 = "1743fd24da7da6cbba663602cc51287b218ae2ae"
+lazy = true
+libc = "glibc"
+os = "linux"
+
+    [[wasi_sdk.download]]
+    sha256 = "f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971"
+    url = "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-arm64-linux.tar.gz"
+
+[[wasi_sdk]]
+arch = "aarch64"
+git-tree-sha1 = "892593d26a7c07addca2427aa168314f5af75083"
+lazy = true
+os = "macos"
+
+    [[wasi_sdk.download]]
+    sha256 = "9c59398106b417f8f14913380fdf0097a8cc0ff4af9eb3ce0065a859e88d49e9"
+    url = "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-arm64-macos.tar.gz"
+
+[[wasi_sdk]]
+arch = "x86_64"
+git-tree-sha1 = "864b64185a4e3449caec017d9276eab1b51f472d"
+lazy = true
+os = "macos"
+
+    [[wasi_sdk.download]]
+    sha256 = "87d27fa8adc68dee59bfbf2e22a6d34ef717c34d6bf1d8af2a56fc929d9ce0eb"
+    url = "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-macos.tar.gz"

@@ -29,15 +29,15 @@ are recorded in the git history only.
   `for k in 1:2; v = v[v .> k]; end`. The module kept the length from before beside the new
   entries, so `sum(v)`, `length(v)` and all that reads `v` gave other values, without an
   error. This also holds for a vector in a tuple or named tuple, for the rows of a matrix and
-  for a list of vectors, and in a `while`, which kept no length at all. What has no
-  translation yet is refused with a message.
+  for a list of vectors, and in a `while`, which kept no length at all. A vector of tuples
+  is refused with a message.
 - **Fixed, wrong results:** in `jax_source`, what is allocated with a count that an `if`
   changes, `if c; n = 9; end; ones(n)`, has the new length. It was cut to what the old count
   allowed. `if c; n = 7; else; n = 3; end; ones(n)` raised a Python error.
 - **Added:** in `jax_source`, both arms of an `if` can assign a vector of another length to a
   local for the first time, and the arms can differ in how many entries they store.
 
-## 0.2.320
+## 0.2.325
 
 - **Fixed, wrong results:** in `jax_source`, a store through a view at an index vector,
   `v = view(a, ix); v .+= 1` or `@views a[ix] .+= 1`, checks when the module runs that
@@ -64,6 +64,247 @@ are recorded in the git history only.
   of `x` over the places instead: a wrong value without an error where `n` is `length(x)`,
   and an error when it ran elsewhere. A function that calls itself is refused with a message,
   instead of a `StackOverflowError`.
+
+## 0.2.324
+
+- **Fixed:** the text of `code_expr`, `string(code_expr(kernel))`, is Julia syntax
+  for four kinds of program whose text did not parse:
+  - a program that checks the arguments of a composed kernel's call. The check
+    printed the values the call computes, and a generated name such as
+    `##value#1` began a comment. It now holds none of them, as the compiled
+    program already did;
+  - a program with a chained comparison, `0 <= x <= n`, whose operators printed as
+    `Base.:<=`. A chain with an operator that is not Base's is called as a
+    function of its own;
+  - on Julia 1.10, a program with a pure method called in a lazy branch, which
+    captured the method's kernel under a name with a space;
+  - a program that holds a `KernelSpec`.
+- A `Value` prints a name that Julia cannot read bare as `var"lp.scale"::Float64`.
+  A `KernelSpec` prints as `KernelSpec(x, s -> lp; ports = 3, recipes = 4)`, and
+  each kernel without inputs as `() -> lp`.
+
+## 0.2.323
+
+- **Fixed, speed:** on a GPU with JAX 0.12.2 or later, which has no Pallas Triton backend, a module
+  of `jax_source` runs its `rk_ode_rk45_tol` solves one by one again, and a loop with an early exit
+  in one kernel. The module writes its kernels as Triton functions, and the package
+  [jax-triton](https://pypi.org/project/jax-triton/) runs them:
+  `pip install jax-triton triton`. Without it the solves use Diffrax, with a warning, and the loops
+  are XLA's. For 24 plate cells and 64 chains a gradient took 42 ms in Diffrax and takes 11 with
+  2 states, 134 and 43 with 5 (RTX 5060 Ti), as fast as with JAX 0.12.1. Compiling takes longer:
+  the first call of the 5-state gradient took 6 s and takes 31. A loop of 4,000 steps took 38 ms
+  and takes 0.9. Export a module again to get this. Older versions of JAX keep Pallas.
+
+## 0.2.322
+
+- Fixed a wrong result without a message: a `plate` in a `begin` block read a name that the
+  block sets from the kernel's inputs, where an input has the same name. In
+  `total = begin k = 2.0; sum(plate(v -> v * k, x)) end`, written with a `do` block, it took
+  the input `k`. So did `@node`. Without such an input the kernel stopped with an
+  `UndefVarError` when it was called. Both work now, also under `let`, where a `plate` was a
+  `MethodError`.
+- `@kernel` refuses a block that it cannot take apart, for example one that writes into an
+  array which the `plate` reads. The message names what needs a line of its own.
+- A WebGPU shader can read what another one computed, without a way through JavaScript.
+  `run({ …, leave: ["curve"] })` leaves the result `curve` on the device, and `run` or
+  `keep` of any module on the same device takes it as an input, also as a shared one.
+  Its numbers stand in the order of a Julia array with the items as its last axis, and
+  the items of the two shaders need not match. It may be larger than one portion of the
+  first run. `curve.destroy()` gives its memory back. For 147 MB on an NVIDIA RTX 5060
+  Ti, two shaders took 35 ms in place of 350 ms.
+- `wgsl_source` no longer gives each item storage for the inputs in `shared`, which it
+  reads where they are. More items run at once: with a shared input of 147 MB, a
+  shader took 24 ms in place of 184 ms. A page whose arrays are longer than in the
+  example may now have to give `storage`: `failures` is -1 then.
+- `wgsl_source` and the device form take lists of vectors of different lengths,
+  `Vector{Vector{T}}`, as inputs: one list for all items or one for each. A page gives
+  an array of arrays. A kernel can also make such a list with a comprehension or a
+  `plate` that has a vector per cell, and join it with `reduce(vcat, cells)`, which
+  copies nothing. `prepare_nonallocating` runs a
+  method with such a kernel without allocation after the first call.
+  `ProceduresDevice.SlotLists` gives `launch!` a list for each slot.
+- `wgsl_source` names an input whose type a shader cannot take, in a
+  `WGSLEmissionError`. Before, some were a `MethodError` from inside the package.
+- `wgsl_precision(kernel, items; want)` tells how far the results of the WebGPU
+  shader of a kernel or method are from those of 64 bits, and names the step where
+  the digits are lost, such as `ka - ke`. It needs no browser and no graphics card.
+- `wgsl_source(…; pairs = true)` computes with pairs of 32-bit numbers: about 14
+  digits in place of 7, `exp`, `log`, `sin` and the other functions included. A model
+  with two compartments took 18 ms in place of 10 ms on an NVIDIA card, and 2 s to
+  compile. `wgsl_precision` has the same keyword.
+- `isequal(x, -0.0)` in a WebGPU shader was answered as `isequal(x, 0.0)` in Chrome.
+- `sin`, `cos` and `tan` in a WebGPU shader are right to seven digits on an NVIDIA
+  card too. Its driver joined the steps that take whole turns off the angle, and
+  `sin(39.0)` had a relative error of 7e-5.
+- The JavaScript module of `wgsl_source` suits a page that runs the same shader
+  again and again. `runner.keep(inputs)` names the inputs that stay on the device,
+  so a later run sends only what has changed. `run` takes three more options:
+  `results` names the results to read back, `signal` stops a run that a newer one
+  replaces, and `milliseconds` is about how long the device computes without a pause.
+  The runner keeps its buffers for the next run; `runner.release()` gives the
+  device's memory back.
+- A long run goes in portions of about 50 ms, so that no browser stops the shader and
+  the display goes on. Before, everything that fitted into one buffer ran at once.
+- Fixed: the module of a kernel with an input that is also a result, as with
+  `want = (:z, :x)` for an input `x`, gave wrong numbers and no failure.
+- `run` says when the device is lost, in an error named `DeviceLostError`.
+- For 4,000 subjects at 481 times on an NVIDIA RTX 5060 Ti, a second run took 7.7 ms
+  instead of 11.1 ms, and 3.0 ms when only the dose is sent and two numbers per
+  subject are read back.
+  Callers of `run` need no change.
+- A WebGPU shader takes random draws: `random_uniform`, `random_normal`,
+  `random_gamma`, `random_index`, `random_bool` and those that draw several give
+  Julia's numbers for the same key, rounded to 32 bits. `random_fold` makes the key
+  of a draw.
+- The device form of a method, and so a WebGPU shader, takes `sort`, `sort!`,
+  `sortperm`, `median` and `quantile`, products of matrices, also of views and
+  reshaped arrays such as `reshape(view(x, 1:4), 2, 2)`, and with
+  `LowerTriangular` and `UpperTriangular`, `stack(f(x) for x in xs)`, and a function
+  chosen by a number and called at once, as in `(sin, cos)[k](x)`. One item can
+  simulate a whole population and give percentiles across its subjects.
+- Fixed: `wgsl_source` works on Julia 1.13. There it refused every kernel that makes an
+  array or calls a function with keywords, with "the function `memorynew` stays a call".
+  Julia handles the keywords of a call differently from 1.11 on.
+- Fixed: an item of a shader that needed very much storage, such as an array of 3,000,000
+  numbers beside 1,000 items, wrote into the storage of others and gave wrong numbers.
+  The whole numbers of 32 bits had wrapped. It gives -1 now.
+- Fixed: `x^y` in a shader with `NaN` for `x` or `y` gives what Julia gives, also
+  `1.0^NaN == 1.0`. In 0.2.286 it ended the item.
+- Fixed: the device form takes `x[r]` with a vector of positions, and `vec` or `reshape`
+  of an array it made, with KernelAbstractions 0.10, which compiles for the processor as
+  for a graphics card. Base builds an error message there that such a device cannot compile.
+- Fixed: a method compiles for a graphics card in Julia when a kernel in it has a `plate`
+  over two arrays, or a cell with a branch. On the processor both worked.
+- `wgsl_source` refuses a kernel that throws whatever its inputs are. Before, it
+  printed a shader in which every item failed.
+- `wgsl_source` prints every `plate`: with a number, a tuple or a record per cell,
+  a plate in a plate, one over two axes, and one that reads what another has made.
+  Before, a plate printed only where its cells went into a sum.
+- Arrays of tuples and records work in the device form of a method and in
+  `wgsl_source`, from a comprehension, a `plate` or a `scan`. A page gives and gets
+  one array for each field. `prepare_nonallocating` runs a method with such a kernel
+  without allocation after the first call.
+- `wgsl_refusals(kernel, inputs...)` lists every step of a kernel that
+  `wgsl_source` refuses, with its code, the line where known, and the reason.
+  `wgsl_source` itself stops at the first.
+- Fixed: a method stopped with an error where a branch in a cell of a `plate` made an
+  array, as `v > 0 ? sum([v, 2v]) : 0.0`.
+- Fixed a wrong result without a message: `prepare_nonallocating(procedure)` copied an
+  array of a kernel that went into a container for Julia's arrays, such as a
+  `Vector{Vector{Float64}}`, a `Dict{Int,Vector{Float64}}` or a field declared as a
+  `Vector`, also in a function that the kernel calls. A later write to the array did not
+  show there. And `x isa Vector{Float64}` in a kernel's code was false for such an array.
+  Julia now runs such a kernel with its own arrays, which it allocates, also where the
+  number was right before. The method says so, and why, when it is shown after its first
+  call. A shader refuses such a kernel with a message. A list written as `[a, b]` or as a
+  comprehension was right and stays as it is.
+- `cumsum`, `cumprod` and `accumulate`, also with `dims`, print as a shader, and
+  `prepare_nonallocating` runs them without allocation.
+- A plate over three or more arrays prints as a shader, and so does a comprehension
+  over `zip`.
+- `wgsl_refusals` tries a step that reads a view, a reshaped array or a list together
+  with the steps that make it, so that these are not listed when they are no obstacle.
+- In the device form, a plate gives back what a cell takes of an item's storage before
+  the next cell. An item needs the storage of the largest cell and not of all cells: for
+  a plate of 50 cells with vectors of 50 numbers, 150 numbers instead of 2,600. Where
+  the code does not show what later cells read, the plate gives nothing back.
+- Fixed: every item of a WebGPU shader failed when a loop kept an array from pass to
+  pass, as `x = f(x)` does in a `Repeat`.
+- Fixed: `cumsum`, `cumprod` and `accumulate` with `dims` below 1 fail in the device form,
+  as in Julia. Before, they gave back the array as it was.
+- `wgsl_source` prints a kernel in which a name may have no value yet, such as a plate
+  over two axes that keeps a value along one. An item that reads it without one fails.
+- An item of a shader that needs more storage than it has always gives -1. Before, it
+  gave another number where that happened inside a kernel.
+- An input declared with an abstract type, such as `AbstractVector{Vector{Int64}}`,
+  is accepted in the device form as in native Julia. Before, it was a `MethodError`.
+- A comprehension in a shader whose cells hold arrays without being vectors of numbers,
+  such as a list of lists, is refused. Before, cells could read each other's entries.
+- `DeviceGradient` takes vectors of a list and lists beside the parameters, and densities
+  that make a list with a comprehension or a `plate`.
+- `ProceduresDevice.OnArrays` no longer writes to the vectors of an example list.
+- The guide has a page, [WebGPU on your device](docs/src/webgpu-timing.md),
+  with a button that times one kernel in the reader's browser: as a shader, and
+  as WebAssembly on one core and on all of them. The documentation build
+  compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
+- A `for` or `while` that you write in a kernel gives its storage back after each pass, in
+  every device form: `prepare_nonallocating`, `prepare_device` and WebGPU. An item needs
+  the storage of about one pass, not of all of them. A loop over time steps with three
+  numbers in its state took 3,003 numbers for 1,000 steps and now takes 9, and a shader made
+  from an example with 10 steps is right for 1,000. What is read later stays, also through
+  another name, a tuple or a view. A loop keeps everything, as before, where its code does
+  not show what is read later: with a list or a `Ref` of arrays, with a name that only some
+  passes give a value, or with a `try` or a function that has a name, as `f = v -> v / i`,
+  in the same statement. So does a density whose gradient is taken, and a loop inside of a
+  `@traceable` function, until that returns.
+- `sum`, `prod`, `maximum`, `minimum`, `extrema` and `mapreduce` of a view, a reshaped array
+  or `x'` compile for a graphics card, also when only a run tells how long the view is. The
+  largest entry of an empty view ends its item and no other one. A reduction can also go
+  along two axes at once, `sum(x; dims = (1, 2))`. On a processor the sum of a view
+  takes less time than before, for a large view with gaps about a fifth of it.
+- `launch!` on a processor, without a backend, was several times slower than
+  `prepare_nonallocating` for each item. Now it takes about the same time, and 1.4 times
+  that for a loop in a kernel which has 100 numbers to move and little else to do in each
+  pass. A method that keeps values from launch to launch (`keep`) runs as before.
+- A `@traceable` function that a kernel calls by its name makes its arrays in the item's
+  storage, in the device form and in a WebGPU shader: with `zeros`, a comprehension or
+  broadcasting, also in a `plate`, in `f.(x)` and in a `@traceable` function that it
+  calls. What a call takes goes back when it returns, except for an array that it
+  returns. Before, `prepare_nonallocating` allocated on every call and `wgsl_source`
+  refused the kernel. For a function without `@traceable`, the refusal now says what to
+  do. Where a method of a `@traceable` function has no such form and takes only a
+  `Vector`, Julia runs the kernel with its own arrays, which it allocates.
+- A `plate` with a vector per cell can be kept and summed in the same kernel without
+  allocation, and in a WebGPU shader.
+- `prepare_nonallocating(procedure)` takes a kernel that calls a function which is only for
+  Julia's own arrays, as `f(v::Vector{Float64})` or `f(keep::BitVector)`. Julia runs such a
+  kernel with its own arrays, which it allocates; the method says so when it is shown.
+  A function in `externals` that is only for a `Vector`, such as a gradient prepared
+  elsewhere, gets copies as with `OnArrays`, and nothing else is allocated. Before, both
+  stopped with a `MethodError`.
+- A WebGPU shader takes a reduction inside of another one, as `sum(v -> sum(x .* v), x)`
+  or `maximum(v -> sum(x .* v), x)`, also with `do` and three deep. Before, `wgsl_source`
+  refused it with "a value of the type `Any`".
+- `maximum(abs, x)`, `maximum(abs2, x)`, `reduce(&, x)` and `reduce(|, x)` of no entries
+  have Julia's result in the device form and in a shader. Before, the item failed.
+- On a graphics card, an error that one item throws ends only that item. `launch!`
+  gives it the number -9 in `numbers` (`ProceduresDevice.THREW`), and the other items
+  have their results. Before, the launch ended with a `KernelException` that did not
+  say which item it was. -9 can also stand for storage that ran out before the error.
+  In a WebGPU shader an error has the same number now, in place of -5.
+- Fixed: a method and `wgsl_source` stopped with a name that is `not defined` where all
+  cells of a `plate` share the condition of a branch and one of its ways makes an array,
+  as `a > 2 ? sum([v, 2v]) : v * a` for `v` in the cells.
+
+## 0.2.321
+
+- **Fixed, wrong digits** of `jax_source`: a `Float64` number beside a `Float32` value gives a
+  `Float64`, as in Julia. JAX and NumPy give a Python number the type of the array beside it, so the
+  module computed `0.1 * x[1]` of an `x::Vector{Float32}` in single precision, and the result was
+  off in about the eighth digit. This holds for arithmetic, powers, comparisons, `max` and `clamp`,
+  for `sum` and `prod` with a `Float64` `init`, and in `prepare_data`. As in Julia, `pi * x[1]` stays
+  a `Float32`, `2pi * x[1]` is a `Float64`, and `pi isa Float64` is false.
+  A program with such numbers now computes in double precision, which can take longer. Write
+  `0.1f0 * x[1]` to stay in single precision. The numbers in modules without `Float32` values, and
+  in those with `float_type = Float32`, do not change. Export a module again to get this.
+
+## 0.2.320
+
+- **Fixed:** `@kernel` finds more of the writes into an array that a statement did not
+  make, which it refuses since 0.2.305. It accepted these, and a call changed the
+  caller's array, or an array that another statement had made:
+  - a write into an entry that a function takes by its index, as in
+    `plate(eachindex(X)) do i; f!(X[i]) end`. It was found in `@plate for` and in
+    other loops, and now is in a function that `plate`, `scan`, `map`, `sum`,
+    `foreach` and their like call on `eachindex(X)`, `axes(X, 1)`, `a:b` or
+    `enumerate(X)`;
+  - `map(f!, X)` where generated code names `f!` by a `GlobalRef`, or puts in the
+    function itself, and `f!(X[lastindex(X)])` or `f!(X[i + 1])` with `lastindex` or
+    `+` named by a `GlobalRef` or as `Base.lastindex`.
+
+  Make the array in the statement that writes into it, for example `f!(copy(X[i]))`.
+- **Fixed:** `@kernel` accepts a statement that makes its own array in one branch and
+  stops with `Base.error(…)` or `Base.throw(…)` in the other, as it does with `error(…)`.
 
 ## 0.2.319
 
