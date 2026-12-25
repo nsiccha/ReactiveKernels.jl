@@ -25,9 +25,11 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, functions and kernels that the kernel calls, plates and `for` loops.
+tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
+kernel calls, plates and `for` loops.
 
-- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
+- **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
+  or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
   carry numbers from one pass to the next and write into arrays that their statement
   makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
   that of a `scan`, whose carry and output are numbers.
@@ -35,6 +37,9 @@ tuples, functions and kernels that the kernel calls, plates and `for` loops.
   itself, read entries of vectors and matrices, run over a row of data, also where the
   rows have different lengths, and contain another plate. What the cells share runs
   only if there is a cell. A plate that no gradient flows through can be any plate.
+  Over `eachcol(A)` or `eachrow(A)` of a matrix that the gradient flows through, a cell
+  can compute elementwise with its column, read an entry of it, and take its `sum`,
+  `dot`, `maximum`, `minimum` or `logsumexp`.
 - **Linear algebra:** `cholesky`, `rk_cholesky_lower`, `logdet` of a factorization or a
   triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`, `UpperTriangular`,
   `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`. JavaScript and WebGPU have no
@@ -46,17 +51,34 @@ differ from the kernel's. Where the terms cancel, these are the last digits of t
 terms, not of their sum, and where a part of the sum overflows, the order decides
 between `Inf` and a finite number.
 
+A factor that all entries share is multiplied with the sum over the entries, not with
+each entry. With `n` entries the slope can therefore be infinite or `NaN` where a number
+on the way to it, for one entry, is within a factor of `n` of the largest one.
+
 A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
 `history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate
-over the rows of an array in `active`, other factorizations and functions that have no
+over the vectors of a list in `active`, other factorizations and functions that have no
 known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names
 them.
 
 The matrices of one elementwise expression must have one size, and so must the
-arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
-`dims` may stand beside matrices, with one number per row or per column. Where Julia
-would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`. An
-assignment that nobody reads is not run, also not for the error it would throw.
+arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum`, `logsumexp`,
+`maximum` or `minimum` with `dims` may stand beside matrices, with one number per row or per column. Where Julia
+would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`.
+
+An assignment that nobody reads is not run, also not for the error it would throw: with
+a line `t = sqrt(q[1])` and `t` read nowhere, the gradient gives a number for a negative
+`q[1]`, where the kernel throws, and Enzyme with it. A call on a line of its own, such as
+`sqrt(q[1])`, throws here too.
+
+Where the slope of a function is infinite or undefined at a single point and Enzyme
+gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its operands
+are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`, `acosh` and
+`pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one is infinite,
+and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1.
+
+Where several entries are equal to the `maximum`, the first of them has its slope, and
+where several are equal to the `minimum`, the last, as with Enzyme.
 
 A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
 triangle and zeros in the other. An entry that stands for two places has the sum of
@@ -67,15 +89,24 @@ A composition that ReactiveKernels computes as one function, such as
 value does. One that it computes as it is written, such as
 `log1p.(-(1 ./ (1 .+ exp.(-x))))`, loses digits for a large `x`, as with Enzyme.
 
+In a loop, a term `-z^2 / 2` with `z = x / sigma` below 2.7e-162 (4.6e-23 in 32 bits) has the
+slope 0 in `sigma`, as it has the value 0. Between that and 2.1e-154 (1.5e-19) the slope
+loses the digits that the term has lost. For each pass and a factor of 1 that is at
+most 3.2e-154 (2.3e-19). A parameter that `sigma` is computed from loses that times the
+slope of `sigma` in it. A number of 32 bits that a loop hands from pass to pass, or reads
+from an array, has its slope in 32 bits too, also beside data of 64.
+
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is when `gradient_kernel` is called. If you
 define the function again, call `gradient_kernel` again too: the old gradient goes on to
 give the old value and the old slope, without an error, where Enzyme follows the new
 definition. A function that writes into an array it is given is refused, whatever its name. One
-that makes its array itself and hands it back is taken. Refused too is a call of Julia's, such
-as `dot(p, q)`, `q - p`, `p' * q` or `y[p]`, that gets an array beside an array type of yours
-that holds no memory, unless it runs your own method: Julia's code may hand both to another
-method of yours. `p .* q`, `dot(Array(p), q)` and an `SVector` are taken. Not found, so that the gradient
+that makes its array itself and hands it back is taken. A statement that writes into the
+array of another statement is refused too, also under a name of its own, such as
+`v = same(w)` where `same` hands back `w`. So is a call of Julia's, such as `dot(p, q)`,
+`q - p`, `p' * q` or `y[p]`, that gets an array beside an array type of yours that holds no
+memory, unless it runs your own method: Julia's code may hand both to another method of
+yours. `p .* q`, `dot(Array(p), q)` and an `SVector` are taken. Not found, so that the gradient
 can be wrong without an error, is a write by a method that the function's code does not
 show: a method of an array type of another package that stands in a field declared
 `AbstractVector`, or your own method of a function such as `==` that Julia's code calls.
@@ -151,24 +182,27 @@ function made_here(b::Builder, c, steps = b.steps)
     any(steps) do s
         s isa Written && return s.new && s.name === c
         if s isa Region
-            a = c in s.names ? s.results[findfirst(==(c), s.names)] : nothing
-            return a isa Symbol && count(==(a), s.results) == 1 && any(s -> s isa Written && s.new && s.name === a, s.steps)
+            k = findfirst(==(c), s.names)
+            return k !== nothing && made_inside(b, s.results[k], s.results, s.steps)
         end
         s isa Choice || return false
         # Made inside both arms, and handed out once. What an arm hands on from
         # outside may be handed out there as well.
         k = findfirst(==(c), s.names)
-        k !== nothing && all((s.yes, s.no)) do block
-            a = block.results[k]
-            a isa Symbol && any(s -> a in results_of(s), block.steps) &&
-                count(==(a), block.results) == 1 && made_here(b, a, block.steps)
-        end
+        k !== nothing && all(block -> made_inside(b, block.results[k], block.results, block.steps), (s.yes, s.no))
     end
 end
+# A second name that the way back of a loop gives to an array of the way forward is not a new one.
+made_inside(b::Builder, a, results, steps) = a isa Symbol &&
+    any(s -> a in results_of(s) && !(s isa Written && !s.new), steps) &&
+    count(==(a), results) == 1 && made_here(b, a, steps)
 
 # The assignments as a kernel's definition. The results get their names last.
 function kernel_of(b::Builder, signature, result::Symbol, wrt, outputs)
     steps, atoms = written(b, Block(b.steps, outputs))
+    there = union!(Set{Symbol}(x.args[1] for x in signature), keys(b.bindings))
+    foreach(x -> only_assigned_line!(b, there, x), steps)
+    foreach(x -> only_assigned!(b, there, x), atoms)
     published = Symbol[result; (Symbol(x, "_bar") for x in wrt)...]
     # A name the kernel already uses inside gives way to a result's name.
     renamed = Dict{Symbol,Any}()
@@ -206,7 +240,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
     before = mark(b)
     results = try
         statement = recipe_statement(r)
-        any(a -> a isa Each, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
+        any(a -> a isa Union{Each,Column}, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
             refuse("a loop in the cell of a plate")
         if statement !== nothing
             names = Dict{Symbol,Any}(zip(statement.names, inputs))
@@ -215,7 +249,11 @@ function recipe!(b::Builder, p, values, r::Recipe)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             only_here = Symbol[n for (n, v) in zip(statement.names, r.inputs) if read_by_one(p, values, v)]
-            taken_apart!(b, Scope(names, statement.module_, statement.source, only_here), statement.source, r)
+            taken = taken_apart!(b, Scope(names, statement.module_, statement.source, only_here), statement.source, r)
+            # Under a name that the core does not see through, such as what a function hands back.
+            # A statement that writes is one step of its own, so the steps before it are all there.
+            only_into_its_own(b, inputs, @view b.steps[length(before.steps)+1:end])
+            taken
         elseif recipe_kind(r) === :scan && flows
             Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) === :plate
@@ -267,13 +305,14 @@ function recipe!(b::Builder, p, values, r::Recipe)
     end
 end
 
-# Where a recipe starts, and how to leave nothing of it.
-mark(b::Builder) = (; steps = length(b.steps), sizes = length(b.sizes), parent = copy(b.parent))
+# Where a recipe starts, and how to leave nothing of it. The steps before it are kept as
+# they are, not only counted: `for_a_sum!` can take some of them away.
+mark(b::Builder) = (; steps = copy(b.steps), sizes = copy(b.sizes), parent = copy(b.parent))
 function take_back!(b::Builder, before)
-    resize!(b.steps, before.steps)
-    resize!(b.sizes, before.sizes)
+    copy!(b.steps, before.steps)
+    copy!(b.sizes, before.sizes)
     copy!(b.parent, before.parent)
-    nothing
+    forget!(b.calls)
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
@@ -303,6 +342,7 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
     why = why_it_writes(r, Type[atom_type(b, a) for a in inputs], code_around(b))
     why === nothing || refuse("`", only_name(r), "`", why)
+    any(a -> a isa Column, inputs) && refuse("`", only_name(r), "`, which is called whole, of a column in the cell of a plate")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])

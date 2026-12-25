@@ -276,8 +276,8 @@ end
         same_as_enzyme(getglobal(H, kernel), [0.3, -0.2], Float64[]; name = "$kernel in $active, no pass", active)
     end
     # `sincos` calls `evalpoly` in a way that Julia gives no type for.
-    for (reason, kernels) in ("needs a Vector{Float64} from every pass" => (:two_levels, :helper_in_loop, :helper_scaled, :helper_through_exp),
-            "a loop with elementwise expressions over several arrays" => (:rule_scaled, :rule_through_exp),
+    for (reason, kernels) in ("needs a Vector{Float64} from every pass" => (:two_levels, :helper_in_loop, :helper_scaled, :helper_through_exp,
+                :rule_scaled, :rule_through_exp),
             "in `sincos`" => (:tuple_in_a_pass, :tuple_in_a_pass_scaled)), kernel in kernels
         @test_throws reason gradient(getglobal(H, kernel))
     end

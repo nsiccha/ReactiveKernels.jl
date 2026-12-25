@@ -303,6 +303,10 @@ Base.:*(m::Matrix{Float64}, p::Twice) = [5 * p.a, 5 * p.b]
 Base.:+(x::V, p::Twice) = 7 .* x .* p
 Base.:-(x::V, p::Twice) = 2 .* (x + p)
 Base.adjoint(p::Turned) = [3 * p.a, 3 * p.b]'
+Base.zero(p::Turned) = [5.0, 5.0]
+Base.convert(::Type{V}, p::Turned) = [6.0, 7.0]
+at_first_only(x) = x^2
+Base.maximum(::typeof(at_first_only), x::V) = 3 * x[1]
 # No other test has numbers of this type.
 Base.sum(m::Matrix{Float16}) = 2 * m[1]
 Base.sum(::typeof(abs2), m::Square; dims) = [100.0 100.0]
@@ -317,7 +321,7 @@ Base.copyto!(to::AbstractArray, bc::B.Broadcasted{Nothing,<:Any,typeof(filled)})
 Base.copyto!(to::BitArray, bc::B.Broadcasted{Nothing,<:Any,typeof(above)}) = fill!(to, true)
 in_a_row(p, x) = p' * x
 for (name, T, a) in ((:row_times, :Twice, :(p' * q)), (:turned_row_times, :Twice, :(transpose(p) * q)), (:times_a_row, :Twice, :(q' * p)), (:three, :Twice, :(dot(q, A, p))), (:row_of_a_product, :Twice, :(sum(p' * (A .* q[1])))), (:three_factors, :Twice, :(sum((A .* q[1]) * p * 2.0))),
-        (:in_a_helper, :Twice, :(in_a_row(p, y) * q[1])), (:writes, :Writes, :(p' * y * q[1])), (:own_row, :Turned, :(p' * q)), (:three_of_yours, :Twice, :(dot(p, Square(1.0), p) * q[1])), (:one_in_the_other, :Twice, :(sum(abs2, q - p))),
+        (:in_a_helper, :Twice, :(in_a_row(p, y) * q[1])), (:writes, :Writes, :(p' * y * q[1])), (:own_row, :Turned, :(p' * q)), (:three_of_yours, :Twice, :(dot(p, Square(1.0), p) * q[1])), (:one_in_the_other, :Twice, :(sum(abs2, q - p))), (:own_zero, :Turned, :(sum(zero(p) .* q))), (:own_convert, :Turned, :(sum(convert(V, p) .* q))), (:own_maximum, :Silent, :(maximum(at_first_only, q))),
         (:at_an_index, :Silent, :(sum(q[p]))), (:joined, :Silent, :(sum(abs2, vcat(q, p)))), (:as_an_array, :Silent, :(dot(Array(p), q) + sum(abs2, q .- p) + sum(p) * q[1] + sum(abs2, p * q[2]))), (:in_dots, :Silent, :(sum(filled.(q, y)))), (:in_bits, :Silent, :(sum(above.(y, 2.0)) * q[1])),
         (:borrowed, :Borrowed, :(sum(p .* q[1]))), (:over_an_axis, :Silent, :(sum(sum(abs2, Square(1.0); dims = 1)) * q[1])))
     @eval @kernel $name(q::V, y::V, A::Matrix{Float64}, p::$T) = begin
@@ -329,7 +333,8 @@ end
 end
 end
 const REWRITTEN = ([0.3, 0.8], [1.5, 2.5], [1.0 2.0; 3.0 4.0])
-@testset "static: an own method where another call is written gives its own slope, $name" for (name, T) in (:three_of_yours => Rewritten.Twice, :one_in_the_other => Rewritten.Twice, :as_an_array => Rewritten.Silent)
+@testset "static: an own method where another call is written gives its own slope, $name" for (name, T) in (:three_of_yours => Rewritten.Twice, :one_in_the_other => Rewritten.Twice, :as_an_array => Rewritten.Silent,
+        :own_zero => Rewritten.Turned, :own_convert => Rewritten.Turned, :own_maximum => Rewritten.Silent)
     against_differences(getglobal(Rewritten, name), REWRITTEN..., T(1.0, 2.0))
 end
 @testset "static: an own method where another call is written is refused, $name" for (name, says) in (:row_times => "`*` gets an array beside a `Twice`", :turned_row_times => "`*` gets an array beside a `Twice`",
@@ -358,6 +363,37 @@ end
     y = [1.5, 2.5]
     Rewritten.writes(q, y, A, Rewritten.Writes(1.0, 2.0))
     @test y == [9.0, 2.5]
+end
+
+# A loop that carries a vector keeps its passes in a matrix, and reads an entry there.
+module Carried
+using ReactiveKernels
+const V = Vector{Float64}
+struct Place <: Integer
+    k::Int
+end
+Base.Int(p::Place) = p.k
+Base.promote_rule(::Type{Place}, ::Type{Int}) = Int
+Base.checkindex(::Type{Bool}, r::AbstractUnitRange, p::Place) = true
+Base.to_index(p::Place) = p.k
+Base.to_index(x::V, p::Place) = (x[1] = 9.0; p.k)
+for (name, T) in ((:by_an_own_index, :Place), (:by_a_whole_number, :Int))
+    @eval @kernel $name(q::V, y::V, k::$T) = begin
+        lp = begin
+            x = 1.0 .* q
+            t = 0.0
+            for i in 1:2
+                x = x .* y
+                t += x[k]
+            end
+            t
+        end
+    end
+end
+end
+@testset "static: a loop that carries a vector refuses an own whole number as an index" begin
+    @test_throws "an index reads a `Place` with Julia's code" gradient_kernel(Carried.by_an_own_index; active = :q)
+    against_differences(Carried.by_a_whole_number, [0.3, 0.8], [1.5, 2.5], 2)
 end
 
 # One operand that holds both arrays. The author has a method for the `zip` of a `Pair2`, and for

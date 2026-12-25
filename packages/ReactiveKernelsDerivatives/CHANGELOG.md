@@ -11,8 +11,35 @@
   side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
   give an array are refused. In any plate, also in one without an array, which has a
   single cell, a statement with a loop cannot call a function with a loop.
+- A check of an input in a cell, such as the one the Student-t law makes of its
+  standardized value. One that the types always pass is left out. Any other stays where
+  it is written, and its cells run in a loop; so does a call on a line of its own that
+  nobody reads and that can fail, such as `positive(yi)`.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
+- **Faster:** the slope of a single entry of a parameter vector, as `q[2]` in
+  `q[1] .+ q[2] .* x`, is added up in the loop over the rows, and the array of their
+  differences is not made if nothing else reads it. For a straight line with a fixed
+  scale, written with arrays, the gradient takes 11 % less time with 10 rows, 32 % less
+  with 100 and 47 % less with 10,000. The last digits of such a slope can change.
+  With 100, 1,000 and 100,000 rows its mean error is 0.43, 0.53 and 0.74 `eps`, and 99 %
+  of the cases are below 1.3, 1.7 and 2.0. It was 0.43, 0.53 and 0.81 before, and
+  Enzyme's is 0.40, 0.49 and 4.9.
+- The value beside the gradient can differ from the kernel's own value in the last digits
+  where it is a bare `sum(x)`, as in `lp = sum(x)`: it is now added up in the loop over the
+  entries, the kernel's own value after that loop. From how many numbers on they can differ,
+  and which is the more exact, depends on the processor and on what is added up. For a sum
+  of products, as `sum(a .* b)`, they can differ at any length. On the processor we measured
+  on and for entries that are roots, as in `sum(sqrt.(q))`, they differed in none of 3,000
+  cases with 10 numbers and in 46 % with 100. The value beside the gradient is a little less
+  exact there. With 100, 1,000 and 100,000 numbers its mean error is 0.36, 0.73 and 0.92
+  `eps`, and 99 % of the cases are below 1.1, 2.2 and 3.2. For the kernel's own value the
+  means are 0.31, 0.66 and 0.24, and the marks 0.9, 2.0 and 0.7. For Enzyme's they are
+  0.34, 0.68 and 1.3, and 1.1, 2.2 and 4.2.
+- **Faster:** a slope that is divided by a fixed number, as by the 0.8 of
+  `(y .- mu) ./ 0.8`, is multiplied by its reciprocal. The value keeps the division. The
+  last digit of such a slope can differ from the division's and from Enzyme's. Each such
+  product is at most one unit in the last place more off than the division.
 - A branch that all cells of such a plate share comes out of its loop: one loop for
   each side.
 - A dotted call of a function in which each entry decides a branch, also where a side
@@ -23,7 +50,8 @@
   different sizes the error is that of the logarithm.
 - The sum of a dotted call in which all entries share a branch, such as
   `sum(normal(m, s).logpdf.(y))` with one mean and one scale, is one loop, if nothing else
-  reads the entries. The last digits of such a sum can change.
+  reads the entries. The last digits of such a sum can change. In an arm of a branch, which
+  holds no loop, it keeps its steps.
 - A call of constants alone, such as `log(2π)`, `loggamma(8.0)` or the question whether the
   scale `0.8` is 0, is worked out when the gradient is written, if it runs a method of
   Julia's, or of a package whose function has a derivative here, on numbers of Julia's. A
@@ -32,7 +60,8 @@
   for Julia's own numbers, such as `log(::Float64)`, is not: the gradient keeps the value
   it was written with. A branch on such an answer keeps one side.
 - A called function that writes into an array it is given is refused, whatever its
-  name. The function's own code is read for it, with all that it calls. One of Julia's
+  name, and so is a statement that writes into another statement's array under a name
+  that hides it, as after `v = same(w)`. The function's own code is read for it, with all that it calls. One of Julia's
   or of its standard library is not read: it writes if its name ends in `!`, and only
   reads if Julia proves that or if it is on the package's list of functions that do,
   which has the usual ones for arrays, numbers, matrices and text. A call of any other
@@ -133,22 +162,133 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- `exp` of a number in a loop that fills an array, as in a mixture over the cells of a
+  plate, takes less time under `prepare_nonallocating`: over 1,000 rows the gradient took
+  about a sixth less with 16 parts and a twelfth less with 3. Under `prepare` nothing
+  changes, and neither do the numbers: no digit differed in the cases tried.
 - The slope of a composition that ReactiveKernels computes as one function follows that
   function. The slope of `log1p(-logistic(x))` was 2e-8 off at `x = 20`, 3% at 34 and
   infinite from 40 on, without an error and beside an exact value. So were those of
   `log(p) - log1p(-p)` with `p = logistic(x)`, and with `simplify = false` that of
   `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
   `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
-  value is finite. `logsumexp(x)` of a whole array is taken now.
+  value is finite. `logsumexp(x)` of a whole array is taken now. Where all entries of
+  a `logsumexp` are `-Inf`, with or without `dims`, each hands on 0, as with Enzyme: the
+  slopes were `NaN`, also where the density is finite, as with a state of a hidden Markov
+  model that nothing leads to yet. An entry of `Inf` hands on 1. If there are two, both
+  do, and with Enzyme only the first.
+- `_student_log1p(nu, exp(x))`, a Student prior on a scale, had the value `Inf` and the slope
+  `NaN` beside a finite kernel from `x = 710` on. It now follows the core's function of `x`.
+  So does `_student_log1p(nu, (exp(x) - c) / s)` where `c` is written as 0; with a `c` that
+  is an input, it is as before. `student_t(nu, 0.0, s).logpdf(exp(x))` is finite beside its
+  gradient there, while the kernel alone gives `-Inf`.
+- `hcat` and `vcat` of numbers, vectors, rows and matrices, also of triangles, and also
+  written `[a; b]` and `[a b]`, and `permutedims` of a vector or a matrix. `[a b; c d]`
+  and `vcat(xs...)` are still refused, and so are `hcat` and `vcat` that give a sparse
+  array. `permutedims` of a vector shows the memory of that vector, so a write into the
+  vector after it is refused.
+- `maximum` and `minimum` of an array and with `dims = 1` or `2`, also with a function,
+  and `cumsum` of a vector and with `dims`. The slope of an extremum goes to its entry.
+  Of several equal ones it is the first for `maximum` and the last for `minimum`, as with
+  Enzyme. Of no entries, `maximum(abs, x)` and `maximum(abs2, x)` are 0, as in Julia; the
+  others throw the error that Julia throws.
+- A loop or a `scan` may run over `eachcol(A)` or `eachrow(A)`, also where the gradient
+  flows through `A`, read `eachrow(A)[k]`, and run over the entries of such a row. Nothing
+  is copied. A write into such a row, or into `A` while a row is there, is refused, and so
+  is a branch that gives `eachrow(A)`.
+- A plate may run over `eachcol(A)` or `eachrow(A)` of a matrix that the gradient flows
+  through. A cell can compute elementwise with its column, read an entry of it, take its
+  `sum`, `dot`, `maximum`, `minimum` or `logsumexp`, and call a law of it, as in
+  `categorical_logit(column).logpdf(class)`, or with a dot a law of its entries, as in
+  `normal(m, s).logpdf.(column)`. The steps run over the whole matrix at once,
+  and where a cell decides a branch for itself, over one column after the other.
+- The number of passes of a loop may come from the size of a `reshape(x, m, n)` whose
+  entries depend on `active`. Only the numbers `m` and `n` say how many there are.
+  A number of passes that depends on `active` is now refused also where the size stands
+  in a tuple, as in `zeros((n, 1))` or `reshape(x, (:, 1))`.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed
   beside LogExpFunctions 0.3, nor beside SpecialFunctions before 2.8.
+- The slope of a quotient is right where the quotient divided once more is 0 or infinite:
+  `log(w / exp(x))` had slope 0 instead of -1 at `x = 400`, without an error, and
+  `w * (y / exp(x))` had `NaN` at `x = 720`. The same holds for `inv(x)`, and for a
+  product below the line, as in `w / (3 * exp(x))`. It also holds where only a part is
+  read, as `A[:, 1]` of `A = inv.(W .* q)`, whose logarithm had slope 0 at `q = 1e200`.
+- Not right yet, where a step in between is 0 or infinite although the value is not:
+  `log1p(-(1 / (1 + exp(-x))))` over an array has slope 0 instead of -2.7e-261 at
+  `x = -600`, and `NaN` from -750 down, both as with Enzyme. `log(3 * logistic(x))` has
+  `Inf` instead of 1 at -720, where Enzyme has `NaN`. `log(w / exp(x))` has `Inf` instead
+  of 1 in `w` at `x = 720`, as with Enzyme. `sqrt(w / exp(x))`, whose value is 0 at
+  `x = 800` for `w = 1e-300`, has slope 0 instead of 9.6e-25 in `w`, as with Enzyme.
+- Data of 32 bits beside parameters of 64 keep the digits of 64 bits on the way back.
+  `sum(w .* (v .* q))` had the slope `w .* v` in 32 bits: off by up to 7e-8, and infinite
+  where the product is beyond 3e38. The same went for quotients, sums, products with a
+  matrix, and slopes that square the data, as that of `atan.(q, v)` does.
+- A loop with parameters of 32 bits and data or numbers of 64 adds up the slopes in 64 bits.
+  The slope in `mu` of `-((y[t] - mu) / sigma)^2 / 2` was 0 at `sigma = 1f-30` and
+  `y[t] = 1e-80`, where 1e-20 for each pass is right, and infinite at `1f30` and `1e80`.
+  A number of 32 bits that the loop hands from pass to pass, or reads from an array, keeps
+  its slope in 32 bits.
+- `loggamma(a + m) - loggamma(a)`, as in the negative binomial, has the slope of the one
+  function that ReactiveKernels computes for it. It was the difference of two slopes, which
+  was off by up to 0.2 percent at `a = 1e12` and 0 at `a = 1e16`. The value beside
+  the gradient is that of the one function too. The kernel's own value is the plain
+  difference, which loses digits for a large `a`, for a fractional `m` above 32, and where
+  the sum or one of the calls has a name of its own. Not so yet where `loggamma(a)` serves
+  many differences, as in a plate that shares `a` or in a loop behind it: there slope and
+  value are still plain differences, also where the kernel's own value is not.
+- A loop that adds up `-z^2 / 2` with `z = x / sigma`, as in a normal density, divides the
+  slope in `sigma` once behind the loop, and no longer in each pass. Where the loop adds up
+  nothing else, that slope is made from the value's own sum. A term with `z` below
+  2.7e-162 (4.6e-23 in 32 bits) has the slope 0 in `sigma`, as it has the value 0; between
+  that and 2.1e-154 (1.5e-19) the slope loses the digits the term has lost. For each
+  pass and a factor of 1 that is at most 3.2e-154 (2.3e-19). A parameter that `sigma` is
+  computed from loses that times the slope of `sigma` in it.
+- The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
+  slope takes one exponential, and over an array of 1,000 numbers the gradient takes
+  about 0.6 of the time.
 - A loop that is written in several attempts, because a running value changes its type
   or starts to depend on the inputs, keeps apart two functions of the same name that
   the kernel closes over: one could be called in place of the other.
+- A loop, a `zip`, a `scan` or a plate whose cells decide a branch may run over a part of
+  an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
+  comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
+  range of a loop.
+- The gradient of a kernel that reads a whole row or column of a matrix it moves with prints as
+  JavaScript again.
+- A loop may run over `axes(W, 1)` of a matrix that it writes into, inside another loop.
+- An array made with `similar(x)` can be written into where the gradient flows through `x`,
+  and a loop may run over it or over `zero(x)`. Both were refused. In the gradient both are
+  `zeros` of the size of `x`, and `similar(x, n)` is `zeros` of the size `n`.
+- `*(A)` of one matrix is `A` itself, as in Julia. A write into it afterwards was lost
+  under the other name, and value and gradient were wrong.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
+- **Changed:** the last digits of a gradient through a loop. Its sums are put together
+  in another order, with fused products. In three kernels, with 3, 20 and 1,000
+  steps, each entry is at most 64 units in the last place from the exact value, and
+  Enzyme's are about as far off. Where large terms cancel, it can be more with either.
+- **Changed:** `log1pexp` of one number beside its gradient, also written as
+  `log1p(exp(x))` or `log(1 + exp(x))`, takes one exponential for the value and the slope.
+  The value is no longer the one of `log1pexp` bit for bit. Between
+  -80 and 80 it is at most 2 units in the last place from the exact value.
+- The slope of a weight `w` that is made before a loop and read in it as `w` and `1 - w`, as
+  in a mixture, is one sum over the passes and no longer the difference of two. For two
+  parts that are nearly alike the slope was up to 1.9e-10 off after 1,000 passes, and is now
+  as exact as with `w` made in the loop: 3.7e-12 at most in the same 42 cases. The same
+  holds where one of the two is read alone, as in `w + (1 - w) * y[t]`: that slope was `n`
+  minus the sum of `y`, which loses digits where every `y[t]` is close to 1. A multiple such
+  as `3 * w`, and `log(w)` and `log1p(-w)` made before the loop, still have a sum each, and
+  lose digits as with Enzyme.
+- A loop may carry a vector from step to step, as the forward pass of a hidden Markov
+  model does: as a new vector (`alpha = …`), written over (`alpha .= work`), or as the
+  carry of a `scan`. It is refused where the loop stands in another loop and where a
+  second name holds the same vector.
+- The way back through a matrix times a vector takes less time for a small matrix, up to
+  50 columns and 10,000 entries. The last digits of such a slope may differ from before.
+- The same way back takes less time for a matrix of 32 bits beside parameters of 64, whatever
+  the size. The last digits may differ here too.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also
@@ -156,8 +296,21 @@
   the sum itself is multiplied by a number with an infinite slope, as in
   `sum(x) * (1 / q)` or `sum(x) * q^0.5` at `q == 0`, that slope is 0 too, and
   Enzyme's is `NaN`.
+- Where the slope of a function is infinite or undefined at a single point and Enzyme
+  gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its
+  operands are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`,
+  `acosh` and `pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one
+  is infinite, and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1. One such
+  entry made the whole gradient `NaN` or infinite, as in `sum(sqrt.(q[1]^2 .* l))` where
+  one `l` is 0. Where the slope of a root is summed, its last digits can change. With 10
+  rows the choice takes 3 to 4 ns: the gradients of `sum(sqrt.(q[1]^2 .* x .^ 2))` and
+  of the length of a vector took about a tenth longer there, and as long as before with
+  1,000.
+- The slope of `x^k` in `x` is 0 for `k = 0`, also at `x = 0`, where it was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
-  as `push!`.
+  as `push!`. One that can fail throws where the kernel throws, but an assignment that
+  nobody reads does not: with `t = sqrt(q[1])` and `t` unused the gradient gives a
+  number where the kernel throws.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
   such as `rk_log1pexp` and the log-gamma function of the distributions: on
   numbers, with a dot over arrays, and as `sum(f, x)`.

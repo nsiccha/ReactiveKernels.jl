@@ -54,6 +54,25 @@ function add_at!(out::AbstractMatrix, c, i::I, j::J) where {I,J}
     end
     out
 end
+# A whole column or a whole row, in steps that JavaScript has too. Its last entry is checked, once.
+function add_at!(out::AbstractMatrix, c, ::Colon, j::Integer)
+    n = size(out, 1)
+    c isa Number || length(c) == n || sizes_differ(out, c)
+    n == 0 || out[n, j]
+    @inbounds for i in 1:n
+        out[i, j] += c isa Number ? c : c[i]
+    end
+    out
+end
+function add_at!(out::AbstractMatrix, c, i::Integer, ::Colon)
+    n = size(out, 2)
+    c isa Number || length(c) == n || sizes_differ(out, c)
+    n == 0 || out[i, n]
+    @inbounds for j in 1:n
+        out[i, j] += c isa Number ? c : c[j]
+    end
+    out
+end
 along(out, axis, ::Colon) = 1:size(out, axis)
 along(out, axis, i::Integer) = i:i
 along(out, axis, i) = i
@@ -67,6 +86,11 @@ along(out, axis, i) = i
 # `total`, a sum over `count` entries times something, where 0 entries give 0 whatever
 # that something is.
 @inline unless_empty(total, count) = ifelse(count == 0, zero(total), total)
+
+# What an entry hands back that has an infinite slope where `root` is 0. It is written out
+# where it is called: a loop that fills an array ran one entry at a time with a call in it.
+@inline unless_zero(x, root) = ifelse(root == 0, zero(x), x)
+is_cheap(::typeof(unless_zero)) = true
 
 # The cotangent `c` of a branch's result times the slope an arm gave. What that arm does
 # not read has a slope of exactly 0 and gets 0, also where `c` is infinite.
@@ -86,14 +110,71 @@ end
 sizes_differ(x, y) = throw(DimensionMismatch(
     "the gradient of an elementwise expression needs arrays of one size"))
 
+# The array itself. ReactiveKernels does not look into this call, so it stores what is in it and has
+# buffers for the rows and blocks read from there. An array that is only read by index it keeps as
+# an expression, and a row of that would be a new array at each call.
+@inline stored(x::AbstractArray) = x
+
 # The cotangent of `x` in `A * x`, given that of the product. Traceable, so that
 # a non-allocating kernel gives the product a buffer.
-ReactiveKernels.@traceable transposed_times(A, c) = transpose(A) * c
+ReactiveKernels.@traceable transposed_times(A, c) =
+    adds_itself(A, c) ? column_dots!(zeros(eltype(c), size(A, 2)), A, c) : transpose(A) * c
+# Below these sizes the call of BLAS costs more than the sums.
+adds_itself(A, c) = false
+adds_itself(A::StridedMatrix{T}, c::StridedVector{T}) where {T<:Union{Float32,Float64}} =
+    size(A, 2) <= 50 && length(A) <= 10_000 && !Base.has_offset_axes(A, c)
+# BLAS takes no such pair, and Julia's own loop for it takes one entry at a time.
+adds_itself(A::StridedMatrix{Float32}, c::StridedVector{Float64}) = !Base.has_offset_axes(A, c)
+# What `@simd` tells the compiler, that a sum may take several entries at a time, without
+# its calls, which the JavaScript printer does not have. It stands last in the loop.
+macro several_at_a_time()
+    esc(Expr(:loopinfo, Symbol("julia.simdloop")))
+end
+# `out[j] = dot(A[:, j], c)`, four columns at a time. The form that runs on a GPU has a loop of
+# its own (`core_access.jl`): there nothing throws, and the array comes from the arena.
+function column_dots!(out, A, c)
+    size(A, 1) == length(c) || sizes_differ(A, c)
+    j = 1
+    while j + 3 <= length(out)
+        first_ = second = third = fourth = zero(eltype(out))
+        @inbounds for i in 1:length(c)
+            x = c[i]
+            first_ += A[i, j] * x
+            second += A[i, j+1] * x
+            third += A[i, j+2] * x
+            fourth += A[i, j+3] * x
+            @several_at_a_time
+        end
+        out[j] = first_
+        out[j+1] = second
+        out[j+2] = third
+        out[j+3] = fourth
+        j += 4
+    end
+    while j <= length(out)
+        total = zero(eltype(out))
+        @inbounds for i in 1:length(c)
+            total += A[i, j] * c[i]
+            @several_at_a_time
+        end
+        out[j] = total
+        j += 1
+    end
+    out
+end
+# C++ and JAX have a product of their own: their printers never meet the loop.
+printed_as(f, types) = nothing
+printed_as(::typeof(adds_itself), types) = ReactiveKernels.TraceableSource((:A, :c), false, @__MODULE__)
+# (`transposed_times` alone calls `column_dots!`, and reads its result only, so that this may leave
+# `out` as it is. The last digits may differ.)
+printed_as(::typeof(column_dots!), types) =
+    ReactiveKernels.TraceableSource((:out, :A, :c), :(transpose(A) * c), @__MODULE__)
 
-# The derivative of `power = x^y` in `y`. A positive power of 0 stays 0. A power of
-# a negative number exists only for whole `y`, so that it has no derivative.
-@inline by_exponent(x, y, power) = x > 0 ? power * oftype(power, log(x)) :
-    x == 0 && y > 0 ? zero(power) : oftype(power, NaN)
+# The derivative of `power = x^y` in `y`. A positive power of 0 stays 0, and `0^0` adds 0
+# as in Enzyme. A power of a negative number exists only for whole `y`, so that it has no
+# derivative.
+@inline by_exponent(x, y, power) = x > 0 ? power * log(oftype(power, x)) :
+    x == 0 && y >= 0 ? zero(power) : oftype(power, NaN)
 
 # `array .+= values`, for an array that the calling statement has made.
 function add_all!(array::AbstractArray, values::AbstractArray)
@@ -111,8 +192,8 @@ function add_all!(array::AbstractArray, value::Number)
 end
 
 # How many passes a scan over several sequences makes; they must have one length.
-@inline common_length(n::Int, x::AbstractVector) =
-    length(x) == n ? n : throw(DimensionMismatch("the sequences have different lengths"))
+@inline common_length(n::Int, x::AbstractVector) = common_length(n, length(x))
+@inline common_length(n::Int, m::Int) = m == n ? n : throw(DimensionMismatch("the sequences have different lengths"))
 
 # What a loop of `passes` passes hands back, `value`: nothing without a pass, also
 # where a factor of `value` is infinite.

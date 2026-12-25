@@ -274,6 +274,24 @@ end
 @kernel sum_of_a_block(q::V, X::Matrix{Float64}, y::V) = begin
     lp = of_a_block(y, q[1], q[2])
 end
+@kernel sum_in_an_arm(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = q[1] > 1 ? sum(normal(q[1], q[2]).logpdf.(y)) : 0.5 * q[2]
+end
+@kernel named_sum_in_an_arm(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = (if q[1] > 1
+        cells = normal(q[1], q[2]).logpdf.(y)
+        sum(cells)
+    else
+        q[2]
+    end) + q[1]
+end
+in_an_arm(y, m, s) = m > 1 ? (cells = normal(m, s).logpdf.(y); sum(cells)) : sum(normal(m, 2s).logpdf.(y))
+@kernel sum_in_an_arm_of_a_helper(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = in_an_arm(y, q[1], q[2])
+end
+@kernel sum_in_an_arm_by_the_data(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = length(y) > 1 ? sum(normal(q[1], q[2]).logpdf.(y)) : q[1]
+end
 @kernel sum_of_a_total(q::V, X::Matrix{Float64}, y::V) = begin
     lp = of_a_total(y, q[1], q[2])
 end
@@ -326,3 +344,101 @@ const LAWS = (; special_functions = REAL, of_normal = REAL, of_normal_log_scale 
     of_weibull = REAL, of_negative_binomial = COUNTS, of_inverse_gamma = REAL, of_beta_binomial = COUNTS,
     of_normal_logcdf = (0.5, 2.5, -20.0), of_normal_logccdf = (0.5, 2.5, 20.0), in_a_branch = (0.5, -0.5),
     keyword_law_in_a_helper = REAL, law_in_a_helper = REAL, count_law_in_a_helper = COUNTS, law_as_an_argument = REAL)
+
+# A statement with the sum of the array before it, which cannot be taken apart and is called
+# whole: the array has to be made for it all the same.
+module SumsBeforeACall
+using ReactiveKernels
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+import LogExpFunctions: log1pexp, logaddexp
+const V = Vector{Float64}
+bent(t, a) = a > 1 ? t * a : t + a
+odd(t, a) = t > 0 ? t * a : (a > 100 ? throw(DomainError(a)) : a)
+# The name that the array of `bent.(y, q[1])` gets in the gradient.
+chosen_2 = [1000.0, 1000.0, 1000.0]
+@kernel beside_a_global(q::V, y::V) = begin
+    cells = bent.(y, q[1])
+    more::Bool = begin
+        a = sum(cells); b = a * q[1]; c = b * a; d = c + b
+        any(t -> t > d, 100 .* y)
+    end
+    lp = more ? q[1]^2 : 3q[2]
+end
+@kernel of_a_law(q::V, y::V) = begin
+    cells = normal(q[1], q[2]).logpdf.(y)
+    more::Bool = begin
+        a = sum(cells)
+        any(t -> t > a, y)
+    end
+    lp = more ? q[1]^2 : 3q[2]
+end
+@kernel whole_number(q::V, y::V) = begin
+    cells = bent.(y, q[1])
+    many::Int = begin
+        a = sum(cells)
+        length([t for t in y if t > a])
+    end
+    lp = many > 0 ? q[1]^2 : 3q[2]
+end
+@kernel in_a_scan(q::V, y::V) = begin
+    x = scan(y, Ref(q), Ref(y); init = 0.5) do s, yt, q, y
+        cells = bent.(y, q[1])
+        more::Bool = begin
+            a = sum(cells)
+            any(e -> e > a, y)
+        end
+        next = more ? s * q[1] + yt : s + q[2] * yt
+        (next, next)
+    end
+    lp = sum(x)
+end
+# The first call of the statement is one that the slope of `log1pexp` has written already.
+@kernel after_a_softplus(q::V, y::V) = begin
+    t = q[1] - 2
+    a = log1pexp(t)
+    more::Bool = begin
+        d = abs(t)
+        any(e -> e > d, y)
+    end
+    b = abs(t) * q[2]
+    lp = more ? a + b : a - 2b
+end
+@kernel after_a_sum_of_exps(q::V, y::V) = begin
+    t = q[1] + 1.8
+    u = q[2]
+    a = logaddexp(t, u)
+    more::Bool = begin
+        d = t - u
+        any(e -> e > d, y)
+    end
+    b = (t - u) * u
+    lp = more ? a + b : a - 2b
+end
+# In the cell of a plate, at each place that takes steps back there.
+@kernel shared_by_cells(q::V, y::V) = begin
+    @plate for i in eachindex(y)
+        cells = bent.(y, q[1])
+        total = log(sum(cells))
+        a[i] = total * y[i]
+    end
+    lp = sum(a) + q[2]
+end
+@kernel shared_beside_a_loop(q::V, y::V) = begin
+    @plate for i in eachindex(y)
+        cells = bent.(y, q[1])
+        a[i] = sum(cells) * odd(y[i], q[2])
+    end
+    lp = sum(a)
+end
+@kernel shared_and_called(q::V, y::V) = begin
+    @plate for i in eachindex(y)
+        cells = bent.(y, q[1])
+        more::Bool = begin
+            t = sum(cells); u = t * q[1]; w = u + t
+            any(e -> e > w, y)
+        end
+        a[i] = more ? q[1] * y[i] : q[2]
+    end
+    lp = sum(a)
+end
+end

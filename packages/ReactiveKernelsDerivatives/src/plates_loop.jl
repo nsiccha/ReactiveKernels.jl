@@ -9,14 +9,15 @@ says what a cell starts from: an `Each` is read anew for each cell.
 """
 function cells_in_a_loop!(b::Builder, r::Recipe, cell, values, recipes)
     id(v) = canon_id(cell.graph, v.id)
-    each = [id(v) for v in cell.have if values[id(v)] isa Each]
-    arrays = unique(Symbol[values[i].name for i in each])
+    each = [id(v) for v in cell.have if values[id(v)] isa Union{Each,Column}]
+    array_of(a) = a isa Column ? a.each : a.name
+    arrays = unique(Symbol[array_of(values[i]) for i in each])
     for x in arrays
         b.types[x] <: AbstractVector || refuse("a plate over a ", b.types[x], " whose cells take more than elementwise steps")
     end
     in_one_loop!(b, arrays, only_name(r)) do body, entry
         inside = copy(values)
-        foreach(i -> inside[i] = entry[values[i].name], each)
+        foreach(i -> inside[i] = entry[array_of(values[i])], each)
         foreach(q -> cell_recipe!(body, cell, inside, q), recipes)
         inside[id(only(cell.want))]
     end
@@ -35,10 +36,11 @@ function in_one_loop!(value, b::Builder, arrays, base)
     passes = first(parts[first(arrays)])
     for x in arrays[2:end]
         parts[x] = entries!(b, x)
-        passes = write!(b, common_length, passes, x; base = :n)
+        passes = write!(b, common_length, passes, columns_in(b, x) === nothing ? x : first(parts[x]); base = :n)
     end
     array = Ref{Any}(nothing)
     loop!(b, passes, Symbol[], Any[]) do body, k, _
+        body.definitions[k] = AnyOrder(arrays)
         a = value(body, Dict{Symbol,Any}(x => last(parts[x])(body, k, :entry) for x in arrays))
         T = atom_type(body, a)
         T <: AbstractFloat && isconcretetype(T) || refuse("a plate whose cells give a ", T)
@@ -47,7 +49,6 @@ function in_one_loop!(value, b::Builder, arrays, base)
         store!(body, array[], a, Any[k])
         Any[]
     end
-    any_order!(b, last(b.steps))
     array[]
 end
 
@@ -78,7 +79,7 @@ end
 # the loop, which Julia then does not run several entries at a time.
 sums_in_one_loop(b::Builder, args, before) = !b.in_cells && !b.apart &&
     !any(a -> is_active(b, a) && is_array(atom_type(b, a)), args) &&
-    any(@view b.steps[before.steps+1:end]) do s
+    any(@view b.steps[length(before.steps)+1:end]) do s
         s isa Choice ? any(n -> is_array(b.types[n]), s.names) :
             s isa Statement && s.f === ifelse && s.dotted && is_number(atom_type(b, s.args[1]))
     end
@@ -122,19 +123,16 @@ a loop does better in a sum. Nothing else may read `value`: its steps are gone t
 """
 function for_a_sum!(b::Builder, value)
     loop, b.as_a_loop = b.as_a_loop, nothing
-    loop !== nothing && loop.value === value && loop.last == length(b.steps) || return value
-    before, parent = loop.before, copy(b.parent)
-    steps, sizes = b.steps[before.steps+1:end], b.sizes[before.sizes+1:end]
-    take_back!(b, before)
+    # The whole branch would be refused for a loop in one of its arms.
+    !b.in_an_arm && loop !== nothing && loop.value === value && loop.last == length(b.steps) || return value
+    in_steps = mark(b)
+    take_back!(b, loop.before)
     try
         called_in_a_loop!(loop.body, b, loop.args)
     catch e
         e isa GradientError || rethrow()
         # Such as one over the entries of a matrix.
-        take_back!(b, before)
-        append!(b.steps, steps)
-        append!(b.sizes, sizes)
-        copy!(b.parent, parent)
+        take_back!(b, in_steps)
         value
     end
 end
@@ -181,6 +179,6 @@ end
 
 # Rows, of one length or of several, are data: nothing but their entries is read.
 function entries!(b::Builder, x::Symbol)
-    eltype(b.types[x]) <: Number && return each_entry!(b, x)
+    (eltype(b.types[x]) <: Number || columns_in(b, x) !== nothing) && return each_entry!(b, x)
     write!(b, length, x; base = :n), (body, k, base) -> write!(body, getindex, x, k; base)
 end

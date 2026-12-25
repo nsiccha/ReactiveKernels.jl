@@ -3,10 +3,15 @@
 # steps over those entries, as if its author had dotted it: the reverse, the
 # simplifications and the printers then take it like any other step.
 
-"What a name holds inside a cell: the cell's own entry of the array `name`."
+"""
+What a name holds inside a cell: the cell's own entry of the array `name`. Where the cell
+has added up its own `exp.(column)`, `log_of` is the matrix of those columns.
+"""
 struct Each
     name::Symbol
+    log_of::Union{Nothing,Symbol}
 end
+Each(name::Symbol) = Each(name, nothing)
 atom_type(b::Builder, a::Each) = eltype(b.types[a.name])
 is_active(b::Builder, a::Each) = a.name in b.active
 whole(a::Each) = a.name
@@ -42,15 +47,22 @@ function cell_inputs(b::Builder, r::Recipe, inputs)
     (; cell, shared, checks) = plate_parts(r)
     length(cell.want) == 1 || refuse("a plate whose cell has several results")
     isempty(checks) || refuse("a plate that compares the axes of its arrays")
-    any(a -> a isa Each, inputs) && refuse_without_loop("a plate inside the cell of a plate")
+    any(a -> a isa Union{Each,Column}, inputs) && refuse_without_loop("a plate inside the cell of a plate")
     id(v) = canon_id(cell.graph, v.id)
     values, like = Dict{Any,Any}(), nothing
+    moving = any(a -> moving_columns(b, a), inputs)
     for (k, (v, a)) in enumerate(zip(cell.have, inputs))
         T = atom_type(b, a)
         if !(k in shared) && !is_number(T)
+            column = moving ? column_of_cell(b, a) : nothing
+            if column !== nothing
+                like === nothing && (like = column.cells)
+                values[id(v)] = column
+                continue
+            end
             # Rows, such as those of a `Vector{Vector{Float64}}`, are data.
             is_array(T) && isconcretetype(eltype(T)) && a isa Symbol && (is_number(eltype(T)) ||
-                T <: AbstractVector && eltype(T) <: AbstractArray{<:Number} && !is_active(b, a)) || refuse("a plate over a ", T)
+                T <: AbstractVector && eltype(T) <: AbstractArray{<:Number} && !is_active(b, a) && !moving) || refuse("a plate over a ", T, moving ? " and columns of a matrix that the gradient flows through" : "")
             own = read_by_own_methods(T)
             own === nothing || refuse("a plate", by_own_methods(own))
             like === nothing && (like = a)
@@ -65,14 +77,14 @@ end
 function plate!(b::Builder, r::Recipe, inputs)
     cell, values, like = cell_inputs(b, r, inputs)
     id(v) = canon_id(cell.graph, v.id)
-    foreach(v -> values[id(v)] isa Each && same_cells!(b, like, values[id(v)].name), cell.have)
+    foreach(v -> (a = values[id(v)]; a isa Union{Each,Column} && same_cells!(b, like, a isa Each ? a.name : a.cells)), cell.have)
     if like === nothing
         # Without an array there is one cell, and the plate is its value.
         foreach(q -> recipe!(b, cell, values, q), cell.recipes)
         return values[id(only(cell.want))]
     end
     atoms = Any[values[id(v)] for v in cell.have]
-    once, each = split_cell(cell, Type[atom_type(b, a) for a in atoms], Bool[!(a isa Each) for a in atoms])
+    once, each = split_cell(cell, Type[atom_type(b, a) for a in atoms], Bool[!(a isa Union{Each,Column}) for a in atoms])
     waiting, waited_for = Recipe[], Set{Any}()
     for q in once
         any(v -> id(v) in waited_for, q.inputs) || !without_a_cell!(b, cell, values, q, like) || continue
@@ -102,7 +114,7 @@ function cells_by_entries!(b::Builder, cell, values, recipes, like::Symbol)
     end
     value = values[canon_id(cell.graph, only(cell.want).id)]
     # `in_each.(like, w)` would take the entries of `w` apart, one for each cell.
-    value isa Each || is_number(atom_type(b, value)) || refuse("a plate whose cells give a ", atom_type(b, value))
+    value isa Each || !(value isa Column) && is_number(atom_type(b, value)) || refuse("a plate whose cells give a ", atom_type(b, value))
     in_all_cells!(b, value, size_name(b, like))
 end
 
@@ -128,9 +140,10 @@ end
 function without_a_cell!(b::Builder, cell, values, q::Recipe, like::Symbol)
     before = mark(b)
     recipe!(b, cell, values, q)
-    new = @view b.steps[before.steps+1:end]
+    new = @view b.steps[length(before.steps)+1:end]
     foreach(s -> sized_like_cells!(b, s, like), new)
-    any(s -> needs_a_cell(b, s, like), new) || return true
+    over = over_all_cells(values)
+    any(s -> !over_all_cells!(over, b, s) && needs_a_cell(b, s, like), new) || return true
     take_back!(b, before)
     false
 end
@@ -158,10 +171,12 @@ needs_a_cell(b::Builder, s, like) = size_name(b, s.name) !== size_name(b, like) 
 
 "Whether a call, or one entry of a dotted one, is proven to do nothing but give its value."
 cannot_fail(b::Builder, s) = false
-cannot_fail(b::Builder, s::Statement) = s.f in SIZES && !can_throw(b, s) || pure_nothrow(s.f,
+cannot_fail(b::Builder, s::Statement) = s.f in SIZES && (!can_throw(b, s) || has_axis(b, s.args)) || pure_nothrow(s.f,
     Type[s.dotted && is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in s.args)])
 # The compiler does not count these as pure: a vector can grow.
 const SIZES = (length, size, axes, eachindex, firstindex, lastindex)
+# `size(A, 1)`: it throws for an axis of 0 or less.
+has_axis(b::Builder, args) = length(args) == 2 && is_array(atom_type(b, args[1])) && args[2] isa Int && args[2] > 0
 
 "Lower `recipes` into one branch that runs only where there is a cell."
 function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
@@ -175,14 +190,15 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     # for them without a cell.
     given, names, instead = Any[], Symbol[], Any[]
     is_made(a) = a isa Symbol && a in made
-    function through(a)
+    # Beside columns, a vector that the cells share has an entry for each row.
+    function through(a, columns = matrix_of_columns(values))
         k = findfirst(x -> x === a, given)
         k === nothing || return names[k]
         T = atom_type(b, a)
         name = fresh!(b, a isa Symbol ? a : :shared)
         b.types[name] = T
         is_active(b, a) && push!(b.active, name)
-        push!(instead, without_entries!(none, T, like))
+        push!(instead, without_entries!(none, T, like, columns))
         push!(given, a)
         push!(names, name)
         name
@@ -202,8 +218,9 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
         # A tuple comes through part by part.
         values[id] = with_leaves(values[id], map(leaves(values[id])) do a
             is_made(whole(a)) || return a
+            a isa Column && refuse_without_loop("a column that a cell of a plate makes from what all cells share")
             a isa Each || return through(a)
-            Each(shaped_like!(b, through(a.name), like))
+            Each(shaped_like!(b, through(a.name, nothing), like))
         end)
     end
     if !isempty(names)
@@ -220,9 +237,11 @@ end
 
 # What stands for a value of type `T` where `like` is empty: 1 for a number. The way
 # back divides a sum of no entries by it, and 0 / 0 would be the gradient.
-function without_entries!(b::Builder, T::Type, like::Symbol)
+function without_entries!(b::Builder, T::Type, like::Symbol, A = nothing)
     T === Union{} && refuse("work that the cells of a plate share and that always throws")
     is_number(T) && one(T) isa T && return one(T)
+    # Beside the columns of `A`, of which there is none, it has an entry for each row.
+    A !== nothing && T <: Vector && is_number(eltype(T)) && return write!(b, zeros, type_name(eltype(T)), write!(b, size, A, 1))
     if is_array(T) && is_number(eltype(T))
         name = in_all_cells!(b, zero(eltype(T)), like)
         b.types[name] === T && return name
@@ -242,6 +261,9 @@ in_all_cells!(b::Builder, a, like::Symbol) = write!(b, in_each, like, a; dotted 
 "A call in a cell with an operand that has an entry for each cell."
 function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
     f === getindex && return read_in_cells!(b, ref, args; base)
+    is_input_check(f) && return checked_in_cells!(b, f, args)
+    f === after && refuse_without_loop("a check that all cells of a plate share")
+    f === log && (total = log_of_column_sums!(b, args)) !== nothing && return total
     if f === convert
         T = type_named(b, args[1])
         T === atom_type(b, args[2]) && return args[2]
@@ -254,6 +276,10 @@ function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
     why === nothing || refuse(show_call(ref, true), why)
     one_per_cell!(b, call!(b, f, ref, Any[whole(a) for a in args]; dotted = true, base), args)
 end
+# The check of an input gives nothing and carries no gradient. One that these types
+# always pass has nothing to do. Another stays where it is written, in a loop.
+checked_in_cells!(b::Builder, f, args) = pure_nothrow(f, Type[atom_type(b, a) for a in args]) ? nothing :
+    refuse_without_loop("a check that can fail in the cell of a plate")
 # With a dot a call would take the entries of a shared array apart, one for each cell.
 only_numbers(b::Builder, ref, args) = for a in args
     T = atom_type(b, a)

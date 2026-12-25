@@ -1,15 +1,20 @@
 # From what the author wrote to steps. Only the forms listed here are taken
 # apart. Anything else that the gradient flows through is refused by name.
 
-"What names mean inside one recipe. `body` is all that is read there, and nothing else reads the names in `only_here`."
+"""
+What names mean inside one recipe. `body` is all that is read there, and nothing else reads the
+names in `only_here`. `hidden`: values that no name in sight tells of, such as that of a name
+which a `let` binds anew. A write into a whole vector asks for them.
+"""
 struct Scope
     names::Dict{Symbol,Any}
     mod::Module
     body::Any
     only_here::Vector{Symbol}
+    hidden::Vector{Any}
 end
-Scope(names, mod, body = nothing) = Scope(names, mod, body, Symbol[])
-Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here)
+Scope(names, mod, body = nothing, only_here = Symbol[]) = Scope(names, mod, body, only_here, Any[])
+Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here, copy(s.hidden))
 "What a name holds that cannot be read here, and why."
 struct Unreadable
     why::String
@@ -74,6 +79,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         before !== nothing && before === b.as_a_loop && value === before.value && (b.as_a_loop = nothing)
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = with_local_type!(b, s, name, value)
+    elseif is_filled(ex)
+        lower_fill!(b, s, ex)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing
         lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
@@ -114,6 +121,9 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
         write_asked!(b, Base.vect, (lower!(b, s, a) for a in args)...)
+    elseif (head === :vcat || head === :hcat) && !any(a -> Meta.isexpr(a, (:row, :..., :nrow)), args)
+        f = head === :vcat ? vcat : hcat
+        apply!(b, f, GlobalRef(Base, nameof(f)), Any[lower!(b, s, a) for a in args], false)
     elseif head === :tuple
         parts!(b, s, args)
     elseif head === Symbol("'")
@@ -138,12 +148,13 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     inside = copy(s)
     bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
     check = nothing
-    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
     # What the head of the `let` binds or its body declares `local` is new.
     # Any other name of the outside is the same variable inside.
     declared = local_names!(Set{Symbol}(), args[2])
-    foreach(name -> inside.names[name] = NOT_SET, declared)
     own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
+    append!(inside.hidden, (s.names[name] for name in own if haskey(s.names, name)))
+    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
+    foreach(name -> inside.names[name] = NOT_SET, declared)
     result = lower_body!(b, inside, args[2])
     for (name, value) in inside.names
         haskey(s.names, name) && !(name in own) && (s.names[name] = value)
@@ -169,11 +180,17 @@ function module_of(s::Scope, x::Expr)
     owner isa Module && isdefined(owner, name) && getglobal(owner, name) isa Module ? getglobal(owner, name) : nothing
 end
 
+# To an array with the same entries, `convert` copies a view or a `reshape`. The core has a
+# buffer for a dotted step, and none for that `convert` or a `copy`.
+is_a_copy(b::Builder, a, T::Type) = a isa Symbol && T <: Array && (V = atom_type(b, a)) <: AbstractArray && eltype(V) === eltype(T) &&
+    Base.promote_op(copy, V) === T && !any(is_read, named_in(V))
+copied!(b::Builder, a) = write!(b, identity, a; dotted = true)
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
     T isa Type && atom_type(b, value) <: T && return value
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
+    T isa Type && is_a_copy(b, value, T) && return copied!(b, value)
     write_asked!(b, convert, type, value)
 end
 
@@ -225,6 +242,17 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     if ref === :operation
         dotted && refuse("an operation of a graph with a dot")
         return operation!(b, f, Any[lower!(b, s, a) for a in args])
+    end
+    # `maximum(f, x)` is that of `f.(x)`. Of data it stays the call it is.
+    if f in (maximum, minimum) && !dotted && length(args) == 2
+        x = lower!(b, s, args[2])
+        is_active(b, x) || return apply!(b, f, ref, Any[lower!(b, s, args[1]), x], false)
+        g, gref = callee(b, s, args[1])
+        # As for `sum(f, x)` below.
+        runs_an_own_method(b, f, Any[Core.Typeof(g), atom_type(b, x)]) && return apply!(b, f, ref, Any[lower!(b, s, args[1]), x], false)
+        entries = apply!(b, g, gref, Any[x], true)
+        refuse_an_own_method(b, f, Any[atom_type(b, entries)])
+        return write!(b, largest_of(f, g), entries)
     end
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
@@ -299,11 +327,16 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         ismissing(packed_names(f)) || return Parts(args, packed_names(f))
         any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
     end
+    !dotted && (f === eachindex || f === length) && length(args) == 1 && (args = Any[made_like(b, only(args))])
     types = Type[atom_type(b, a) for a in args]
+    # Julia hands back the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
+    f === (*) && !dotted && length(args) == 1 && only(types) <: AbstractMatrix{<:Number} && return only(args)
+    own_method = !dotted && b.forward && runs_an_own_method(b, f, types)
+    zeros_ = !dotted && !own_method && (f === similar || f === zero) && !isempty(args) ? zeros_like!(b, f, args[1], args[2:end]) : nothing
+    zeros_ === nothing || return zeros_
     # The type is known here.
     f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
-    own_method = !dotted && b.forward && runs_an_own_method(b, f, types)
     if own_method && any(a -> is_active(b, a), args)
         own = string(show_call(ref, false), " runs a method of yours here, whose steps the gradient follows. Write its result with dots, as in `2 .* (x .- p)`")
         value = try
@@ -351,6 +384,36 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     result === nothing ? call!(b, f, ref, args; dotted) : result
 end
 
+"""
+`zero(x)`, `similar(x)` or `similar(x, n...)` of an array of numbers as `zeros` of that size, or
+`nothing`: what stands in the last two is open, and ReactiveKernels uses the memory of `zeros` again.
+"""
+function zeros_like!(b::Builder, f, x, more)
+    x isa Symbol && !any(a -> a isa Union{Each,Parts}, more) || return nothing
+    types = Type[atom_type(b, a) for a in more]
+    all(T -> T <: Integer || T <: Type, types) || return nothing
+    T = Base.promote_op(f, atom_type(b, x), types...)
+    T <: Array{<:Number} && isconcretetype(T) || return nothing
+    # A type with parameters has no name that stands for it alone.
+    E = eltype(T)
+    E isa DataType && isempty(E.parameters) || return nothing
+    given = Any[a for (a, S) in zip(more, types) if S <: Integer]
+    isempty(given) || return write!(b, zeros, type_name(E), given...)
+    sizes = ndims(T) == 1 ? Any[write!(b, length, x; base = :n)] : Any[write!(b, size, x, k; base = :n) for k in 1:ndims(T)]
+    shaped_like!(b, write!(b, zeros, type_name(E), sizes...), x)
+end
+# The vector whose size `x` was made with, or `x`. A loop that needs only the sum of what it
+# writes into `x` then leaves no array behind that is made to be counted.
+made_like(b::Builder, x) = x
+function made_like(b::Builder, x::Symbol)
+    made = get(b.definitions, x, nothing)
+    made isa Statement && made.f === zeros && b.types[x] <: Vector || return x
+    n = get(b.definitions, last(made.args), nothing)
+    n isa Statement && n.f === length && !n.dotted && only(n.args) isa Symbol || return x
+    y = only(n.args)
+    b.types[y] <: Vector && size_name(b, y) === size_name(b, x) ? y : x
+end
+
 # `x[i]`, with `end` and `:`.
 function lower_read!(b::Builder, s::Scope, args)
     array = lower!(b, s, args[1])
@@ -371,7 +434,11 @@ function lower_read!(b::Builder, s::Scope, args)
     end
     why = why_an_index_writes(b, Any[array; index])
     why === nothing || refuse("an index", why)
-    write!(b, getindex, array, index...)
+    # An entry of a vector that a loop carries is one of the matrix that all of them are in.
+    column = column_of(b, array)
+    column === nothing || length(index) != 1 || !(atom_type(b, only(index)) <: Integer) || atom_type(b, only(index)) === Bool ||
+        return write!(b, getindex, column[1], only(index), column[2])
+    read_at!(b, array, index...)
 end
 with_end(x, array, k, n) = x
 with_end(x::Symbol, array, k, n) = x !== :end ? x :

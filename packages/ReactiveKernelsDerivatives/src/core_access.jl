@@ -12,6 +12,11 @@ using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlo
 # several entries at a time.
 const native_exp = RK._native_scalar_exp
 const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
+# The same for a call without a dot, by the name that the core puts there itself and that
+# all its printers know. It can go when `prepare_nonallocating` puts it there as well: in
+# a loop that fills an array it leaves Julia's `exp`, a call, since `_traced_update_expr`
+# (`src/nonallocating.jl` of the core) does not apply `_kernel_native_calls`.
+const NATIVE_EXP_OF_A_NUMBER = GlobalRef(RK, :_native_exp)
 
 "A call as the core's rewriting reads it."
 core_spelling(ref, args, dotted::Bool) =
@@ -41,13 +46,22 @@ function recorded_source(f, types)
     (; names, body, module_, constants)
 end
 const tie_exact_logaddexp = RK._tie_exact_logaddexp
+# The function `g` with `g(log(abs(z)), args...) == f(args..., z)`, or `nothing`, and how the
+# core calls it at `z = exp(x)` and at `z = (exp(x) - c) / s`.
+of_log_abs(f) = RK._rk_log_abs_form(f)
+const at_exp, at_exp_over = RK._rk_at_exp1, RK._rk_at_exp_std1
+# `loggamma(a + m) - loggamma(a)`, how the core joins the two, and its rule for them.
+is_loggamma(f) = RK._rw_loggamma(f) !== nothing
+const gamma_increment = RK._rk_gamma_increment
+const logrising = RK._rk_logrising
 const shifted_logsumexp = RK._rk_logsumexp
 
 # How the core calls the check of an input.
 is_input_check(::typeof(RK._input_check)) = true
 
 # In the form that runs on a GPU nothing throws: the call gets a number that
-# says what went wrong. Arrays there have no transposed product of their own.
+# says what went wrong. Arrays there have no transposed product of their own, so that this
+# loop does what `column_dots!` does for Julia's arrays.
 @inline sizes_differ(x::DeviceArray, y) = fail!(x.arena, WRONG_SHAPE)
 @inline sizes_differ(x, y::DeviceArray) = fail!(y.arena, WRONG_SHAPE)
 @inline sizes_differ(x::DeviceArray, y::DeviceArray) = fail!(x.arena, WRONG_SHAPE)
@@ -164,6 +178,26 @@ pure_nothrow(f, types) = RK._plate_pure_nothrow(f, Tuple{types...})
 result_type(r::Recipe, types) = recipe_kind(r) === :plate ? RK._plate_contract_output_type(r.op, types) :
     Base.promote_op(r.op, types...)
 
+# Where the slope of `y = f(args...)` is infinite or `0 / 0` though `y` is finite, Enzyme
+# lets the entry add 0 for the functions here, and so do these. Where Enzyme's is not finite
+# either, as for `cbrt` and `asin`, the table's stays. A name stands for the function of Base
+# or LogExpFunctions and for its twin in NaNMath: the table, which gives `nothing` for a
+# function it does not know, has no others.
+function finite_partials(f, y, args, partials)
+    partials === nothing && return nothing
+    name = f isa Function ? nameof(f) : :none
+    if name in (:sqrt, :acosh, :asech, :xlogx)
+        root = name === :xlogx ? only(args) : y
+        return Any[:($unless_zero($slope, $root)) for slope in partials]
+    end
+    name === :hypot && return Any[:($x / ifelse($y == 0, 1, $y)) for x in args]
+    name in (:^, :pow) || return partials
+    x, k = args
+    k isa Number && return iszero(k) ? Any[0, partials[2]] : partials
+    # The table's are `NaN` for `0^0`, and the one in the exponent for every power of 0.
+    Any[:($k * ifelse($k != 0, $f($x, $k - 1), 0)), :($by_exponent($x, $k, $y))]
+end
+
 """
     scalar_partials(f, result, args) -> Vector or nothing
 
@@ -175,11 +209,13 @@ behind it, so that ReactiveKernels has one table.
 function scalar_partials(f, result::Symbol, args::Vector{Any})
     # The table's `signbit` has no JavaScript.
     f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
+    # Nor has its `sech`. With `q = exp(-abs(x))` the first is `logistic(x) * logistic(-x)`.
+    f === logistic && (q = :(exp(-abs($(only(args))))); return Any[:($q / abs2(1 + $q))])
+    f === tanh && return Any[:(1 / cosh($(only(args)))^2)]
+    # As for `1 / x`. The square of a small `inv(x)` is 0.
+    f === inv && return Any[:(-$result / $(only(args)))]
     try
-        partials = RK._pr_partials(f, result, args)
-        # The table's is `NaN` for every power of 0.
-        f === (^) && args[2] isa Symbol && (partials[2] = :($by_exponent($(args[1]), $(args[2]), $result)))
-        partials
+        finite_partials(f, result, args, RK._pr_partials(f, result, args))
     catch e
         e isa RK._PRIneligible || rethrow()
         nothing

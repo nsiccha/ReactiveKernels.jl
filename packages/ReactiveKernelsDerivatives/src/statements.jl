@@ -42,7 +42,7 @@ pure(::Written) = true       # it writes only into an array of its own
 pure(s::Choice) = all(pure, s.yes.steps) && all(pure, s.no.steps)
 # A copy is made because a second array is wanted.
 # (Two arrays made to be written into are two.)
-found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar))
+found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar, columns))
 
 """
     Builder
@@ -78,14 +78,16 @@ mutable struct Builder
     # Forgotten where something other than that sum may come to hold its value or a step of it:
     # when a step is found again, and where another name is given to it.
     as_a_loop::Any
+    # Set in an arm of a branch, which holds no loop (`only_computes`).
+    in_an_arm::Bool
 end
-Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing)
+Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing, false)
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
     Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells)
+        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells, nothing, b.in_an_arm)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -118,8 +120,9 @@ is_discrete(T::Type) = T <: Union{Integer,AbstractArray{<:Integer},Nothing,Symbo
     T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(is_discrete, fieldtypes(T))
 is_active(b::Builder, a) = a isa Symbol && a in b.active
 
-# Functions whose result does not move with their argument, except in jumps.
-const FLAT = Set{Any}(Any[zero, one, oneunit, floor, ceil, round, trunc, sign, eps, typemin, typemax])
+# Functions whose result does not move with their argument, except in jumps. `similar(x)`
+# takes the size and the type of `x` only.
+const FLAT = Set{Any}(Any[zero, one, oneunit, floor, ceil, round, trunc, sign, eps, typemin, typemax, similar])
 
 # The name that stands for the size of `a`.
 function size_name(b::Builder, a::Symbol)
@@ -140,6 +143,7 @@ plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false)
     args = Any[whole!(b, a) for a in args]
+    any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol
         total = sum_in_the_loop!(b, only(args))
@@ -154,6 +158,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     value = dotted ? nothing : worked_out(f, args)
     value === nothing || return value
     if b.forward
+        # One number: the value and the slope share an exponential.
+        f === log1pexp && !dotted && length(args) == 1 && is_number(only(types)) && is_active(b, only(args)) &&
+            return softplus_number!(b, only(args); base)
         x = as_written ? nothing : as_the_core!(b, f, ref, args, dotted; base)
         x === nothing || return x
         is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; dotted, base)
@@ -199,8 +206,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     push!(b.steps, s)
     name
 end
+# The name of `:` is that of its type.
 write!(b::Builder, f::Function, args...; kw...) =
-    call!(b, f, GlobalRef(parentmodule(f), nameof(f)), Any[args...]; kw...)
+    call!(b, f, GlobalRef(parentmodule(f), f === (:) ? :(:) : nameof(f)), Any[args...]; kw...)
 
 # Whether to run over entries follows from the operands.
 over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; dotted = true, kw...)
@@ -285,15 +293,42 @@ struct Record
     names::Vector{Symbol}
 end
 Base.show(io::IO, r::Record) = print(io, "(; ", join(r.names, ", "), ")")
+"In place of `/` in the reverse: by a fixed number it is written as a product."
+struct ByReciprocal end
+Base.show(io::IO, ::ByReciprocal) = print(io, "/")
+# `1 / y`, or `nothing` where `y` is no fixed number or `1 / y` is infinite or has lost digits.
+function reciprocal(T::Type, y)
+    y isa Number && T <: AbstractFloat && !isone(y) || return nothing
+    by = inv(T(y))
+    floatmin(T) <= abs(by) <= floatmax(T) ? by : nothing
+end
 function spelled(b::Builder, s::Statement, args)
+    # A division takes several times as long as a product, and the slopes of single numbers
+    # wait for theirs at the end. The rules above see a division in either case.
+    if s.ref isa ByReciprocal
+        by = reciprocal(eltype(b.types[s.name]), args[2])
+        return by === nothing ? called(spelled(b, GlobalRef(Base, :/)), args, s.dotted) :
+            called(spelled(b, GlobalRef(Base, :*)), Any[args[1], by], s.dotted)
+    end
     # The names are quoted, so that none is taken for a variable.
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
     # ReactiveKernels has a buffer for a row, a column or a block `A[:, j]` in this form only.
     s.f === getindex && !s.dotted && length(args) > 2 && is_array(b.types[s.name]) && return Expr(:ref, args...)
-    s.dotted || return Expr(:call, spelled(b, s.ref), args...)
+    if s.f === unless_zero
+        x, root = args
+        call(name, args...) = called(spelled(b, GlobalRef(Base, name)), args, s.dotted)
+        nothing_at(a) = zero(eltype(atom_type(b, a)))
+        return call(:ifelse, call(:(==), root, nothing_at(s.args[2])), nothing_at(s.name), x)
+    end
+    # With its full name, as `v = sum(x)` of a plain name is no part of a loop for the core.
+    s.f in (sum, dot) && !s.dotted && return Expr(:call, GlobalRef(s.f === sum ? Base : LinearAlgebra, nameof(s.f)), args...)
+    s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP_OF_A_NUMBER : spelled(b, s.ref), args...)
     s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
-    head = s.f === exp ? NATIVE_EXP : spelled(b, s.ref)
+    called(s.f === exp ? NATIVE_EXP : spelled(b, s.ref), args, true)
+end
+function called(head, args, dotted::Bool)
+    dotted || return Expr(:call, head, args...)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
         return Expr(:call, Symbol(".", head), args...)
     Expr(:., head, Expr(:tuple, args...))
@@ -335,6 +370,10 @@ On x86 the conversion keeps half of the register it writes to, which the call be
 it has used. So each entry would wait for the last one, and `loggamma.(k .+ 1.0)`
 would take twice as long.
 
+A `dot` whose number goes into one entry of an array gets a statement of its own. Beside
+`add_at!`, which writes, the core gives a `dot` with an input a loop of its own, and otherwise
+it adds up in the loop that computes the entries, which then need no array.
+
 `steps` are those of the block that count. A step that reads or makes one of the
 arrays `stored`, which other steps write into, stays where it is.
 """
@@ -350,7 +389,8 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
         s isa Statement && s.dotted && foreach(a -> count_names!(by_entry, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
-        s isa Union{Store,StoreAll} && count_names!(read_by_calls, s.value)
+        # A whole column gets a name first: then its array takes the place of the last one.
+        s isa Union{Store,StoreAll} && !(s isa Store && is_column(s)) && count_names!(read_by_calls, s.value)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
     stays(s) = s.name in stored || any(a -> a isa Symbol && a in stored, s.args)
@@ -393,6 +433,10 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
                 push!(assignments, Expr(:(=), s.name, ex))
             end
         elseif s isa Written
+            parts = Dict{Symbol,Int}()
+            count_names!(parts, s.expression)
+            products = sort!([a for a in keys(parts) if has_dot(b, a, moved)])
+            keep!(Set(products), products)
             push!(assignments, Expr(:(=), s.name, with_moved(s.expression, moved)))
         elseif s isa Union{Region,Loop,Store,StoreAll}
             append!(assignments, lines_of(b, s, uses, operand, stored))
@@ -403,6 +447,12 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         end
     end
     assignments, Any[spelled(b, a) for a in block.results]
+end
+# Whether the number `a` waits for its reader and has a `dot` inside.
+function has_dot(b::Builder, a, moved)
+    a isa Symbol && haskey(moved, a) && is_number(b.types[a]) || return false
+    s = b.definitions[a]
+    s isa Statement && (s.f === dot || any(x -> has_dot(b, x, moved), s.args))
 end
 with_moved(x, moved) = x
 with_moved(x::Symbol, moved) = get(moved, x, x)

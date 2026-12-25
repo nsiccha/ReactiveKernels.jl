@@ -34,6 +34,10 @@ no rule for it. `nothing` where the call stays one step.
 function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     b.forward || return nothing
     types = Type[atom_type(b, a) for a in args]
+    if any(a -> a isa Column, args)
+        value = dotted ? opened!(b, f, ref, beside_columns!(b, ref, args), true) : nothing
+        return value === nothing ? nothing : column_like(b, value, args)
+    end
     if any(a -> a isa Each, args) && all(T -> is_number(T) || T <: Type, types)
         # In the cell of a plate: over the arrays that have an entry for each cell.
         value = opened!(b, f, ref, Any[whole(a) for a in args], true)
@@ -44,7 +48,11 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     any(a -> tells_of_moving(b, a), args) && !(Base.promote_op(f, entries...) <: ONLY_TELLS) &&
         refuse(show_call(ref, dotted), " reads a text or an error made from a value that the gradient flows through")
     any(a -> is_active(b, a), args) || return nothing
-    has_reverse(b, f, args, types, dotted) && !runs_an_own_method(b, f, entries) && return nothing
+    if !runs_an_own_method(b, f, entries)
+        has_reverse(b, f, args, types, dotted) && return nothing
+        value = at_log_abs!(b, f, ref, args, dotted)
+        value === nothing || return value
+    end
     f in READS_BITS && refuse(show_call(ref, dotted), " reads the bits of a number")
     # A comparison, a length or a whole number does not move with the operands.
     result = Base.promote_op(f, entries...)
@@ -83,8 +91,11 @@ function opened_body!(b::Builder, f, source, args, types)
         whole, rest = source.trailing
         names[whole] = Parts(Any[names[r] for r in rest])
     end
-    scope = Scope(names, source.module_, source.body)
+    # The caller hears of no write into what it hands in: neither `w .= x`, which gives `w`
+    # another vector here alone, nor `w[i] = x`, whose slope its later reads would miss.
+    scope, before = Scope(names, source.module_, source.body, Symbol[], Any[args...]), length(b.steps)
     result = has_loop(source.body) ? region!(b, scope, source.body, [:from_a_loop]) : lower!(b, scope, source.body)
+    only_into_its_own(b, args, @view b.steps[before+1:end])
     # A recorded body does not have the type that the function declares for its result.
     declared = Base.promote_op(f, types...)
     given = atom_type(b, result)
@@ -93,6 +104,12 @@ function opened_body!(b::Builder, f, source, args, types)
     source.recorded && is_number(declared) && is_number(given) && isconcretetype(declared) ||
         refuse("the result is a ", declared, ", not a ", given)
     as_number!(b, declared, result)
+end
+
+"Refuse a statement or a function that is given `args` and whose steps, `steps`, write into an array that one of them shows."
+function only_into_its_own(b::Builder, args, steps)
+    written = stored_arrays(steps)
+    isempty(written) || all(a -> isdisjoint(memory(b, a), written), args) || refuse("it writes into an array it is given")
 end
 
 "A call of a kernel inside an expression, as the steps of its graph `p`."

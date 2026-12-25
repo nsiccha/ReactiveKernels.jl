@@ -122,6 +122,7 @@ function has_loop(x::Expr)
     x.head in (:quote, :inert, :->, :function) && return false
     x.head in (:for, :while) && return true
     (x.head === :(=) || updates(x.head) !== nothing) && is_entry(x.args[1]) && return true
+    is_filled(x) && return true
     any(has_loop, x.args)
 end
 
@@ -136,6 +137,7 @@ end
 # What an arm of a branch may do so far: compute.
 function only_computes(steps)
     isempty(stored_arrays(steps)) || refuse("a write into an array inside a branch")
+    # `finish!` relies on this too: the way back through a branch works on copies.
     any(a -> a isa Loop, steps) && refuse("a loop inside a branch")
 end
 
@@ -155,6 +157,7 @@ function region_of!(fill, b::Builder, bases)
         is_active(b, a) && push!(b.active, name)
         push!(names, name)
     end
+    keep_sizes!(b, inner)
     push!(b.steps, Region(names, inner.steps, results))
     made_by!(b, last(b.steps))
     with_leaves(value, names)
@@ -172,7 +175,7 @@ end
 assigned_names!(names, x) = names
 function assigned_names!(names, x::Expr)
     x.head in (:->, :function, :quote, :generator, :comprehension) && return names
-    if x.head === :(=) || updates(x.head) !== nothing
+    if x.head === :(=) || updates(x.head) !== nothing || is_filled(x)
         for target in targets(x.args[1])
             name = bound_name(target)
             name === nothing || name in names || push!(names, name)
@@ -207,6 +210,8 @@ function restore!(b::Builder, (saved, steps))
         now isa Dict ? merge!(now, before) : union!(now, before)
     end
     resize!(b.steps, steps)
+    # The names are given back too, so what was entered could mean another value by now.
+    forget!(b.calls)
 end
 
 # Returns the check of its passes, as `lower_statement!` does: one value for all of
@@ -229,35 +234,46 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         # It has no value before the loop, so none after a loop without a pass.
         a isa Unreadable && refuse("`", n, "` ", a.why)
     end
+    filled = intersect(carried, filled_names!(Set{Symbol}(), body))
+    foreach(n -> not_shared(b, s, n, s.names[n]), filled)
     passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
+    # Each carried vector has a column of its own in a pass, also where another value has the same
+    # vector: since before the loop, or since the last pass. No write into one of these is taken.
+    beside = Any[Any[a for (n, a) in s.names if !(n in carried)]; s.hidden]
+    shared = Set{Int}(not_alone(b, leaves(whole), beside))
     bases = reduce(vcat, map(leaf_names, carried, seeds); init = Any[])
     overwritten = Set{Symbol}()
     finals = loop!(b, passes, [bases; :check], [leaves(whole); nothing]) do inner, position, inside
-        local scope, check
+        local scope, check, next
         start = snapshot(inner)
         while true
             scope = copy(s)
             foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
             foreach(n -> scope.names[n] = NOT_SET, own)
+            foreach(j -> shared!(inner, inside[j]), shared)
             # A later pass finds in an array what an earlier one wrote.
             foreach(a -> out_of_date!(inner, a), overwritten)
             bind!(inner, scope, position)
             check = lower_statement!(inner, scope, body)
+            for n in carried
+                scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
+                same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
+                    " and then a ", atom_type(b, scope.names[n]))
+            end
+            next = leaves(Parts(Any[scope.names[n] for n in carried]))
             more = filter(a -> !(a in overwritten) && any(d -> is_read_from(d..., a), first(start)[3]), stored_arrays(inner.steps))
-            isempty(more) && break
+            now_shared = setdiff(not_alone(inner, next, beside), shared)
+            isempty(more) && isempty(now_shared) && break
             union!(overwritten, more)
+            union!(shared, now_shared)
             restore!(inner, start)
             empty!(inner.sizes)
         end
-        for n in carried
-            scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
-            same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
-                " and then a ", atom_type(b, scope.names[n]))
-        end
-        Any[leaves(Parts(Any[scope.names[n] for n in carried])); check]
+        Any[next; check]
     end
+    foreach(j -> shared!(b, finals[j]), shared)
     foreach((n, a) -> s.names[n] = a, carried, with_leaves(whole, finals[1:end-1]).atoms)
     last(finals)
 end
@@ -272,11 +288,8 @@ such from the start, so the body can be written more than once.
 """
 function loop!(body, b::Builder, passes, bases, seeds)
     reads_active(b, passes) && refuse("a loop whose number of passes depends on an input that the gradient is taken in")
+    any(a -> is_array(atom_type(b, a)), seeds) && return loop_with_vectors!(body, b, passes, bases, seeds)
     types = Type[atom_type(b, a) for a in seeds]
-    # What such a name shows could change with a write into an array it once stood for.
-    for (n, T) in zip(bases, types)
-        T <: AbstractArray && refuse("a loop that carries the array `", n, "` from pass to pass")
-    end
     active = Bool[is_active(b, a) for a in seeds]
     saved = snapshot(b)
     arrays = Set{Symbol}()
@@ -310,7 +323,8 @@ function loop!(body, b::Builder, passes, bases, seeds)
             union!(b.active, arrays)
             continue
         end
-        isempty(inner.sizes) || refuse("a loop with elementwise expressions over several arrays")
+        check_in_pass!(inner, inner.sizes)
+        keep_sizes!(b, inner)
         leaves_loop!(b, inner.steps, Set{Symbol}((position, inside...)), passes)
         # What is `nothing` after every pass need not be carried.
         gone = isempty(next) || last(next) !== nothing || types[end] !== Nothing ? 0 : 1
@@ -433,6 +447,7 @@ How many entries the vector or range `each` has, and `entry(builder, k, base)`,
 which writes the entry at the position `k`.
 """
 function each_entry!(b::Builder, each)
+    columns_in(b, each) === nothing || return each_column!(b, each)
     T = atom_type(b, each)
     T <: AbstractVector && isconcretetype(T) && eltype(T) <: Number || refuse("a loop over a ", T)
     own = read_by_own_methods(T)
@@ -446,8 +461,9 @@ function each_entry!(b::Builder, each)
         before = from isa Int ? from - 1 : write!(b, -, from, 1; base = :before)
         return passes, (inner, k, base) -> write!(inner, +, k, before; base)
     end
-    T <: Array || T <: AbstractRange || refuse("a loop over a ", T)
-    passes, (inner, k, base) -> write!(inner, getindex, each, k; base)
+    # Of a part of an array too: what goes to its entries goes on to that array.
+    T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
+    passes, (inner, k, base) -> read_at!(inner, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
 
@@ -479,12 +495,21 @@ function size_reads_active(b::Builder, a, seen)
     # is the size, but `call!` makes a dot over numbers alone an ordinary call.
     s.dotted && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     s.f === axes && return sizes(s.args)
-    s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end])
+    s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
+        entry_size_reads_active(b, s, seen)
     any(f -> f === s.f, SIZED_BY_ARRAYS) && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
+    # `reshape(x, m, n)` has the size it is given, where `:` is what the size of `x` leaves.
+    s.f === reshape && return any(x -> reads_active(b, x, seen), s.args[2:end]) ||
+        any(x -> has_colon(atom_type(b, x)), s.args[2:end]) && size_reads_active(b, first(s.args), seen)
+    s.f === convert && return size_reads_active(b, last(s.args), seen)
+    # `similar(x)` has the size of `x`, or the one it is given. It reads no entry of `x`.
+    s.f === similar && return size_reads_active(b, first(s.args), seen) || any(x -> reads_active(b, x, seen), s.args[2:end])
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
-        any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
+        any(x -> atom_type(b, x) <: Union{Integer,Tuple} && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
 end
+"Whether `:` is among the sizes of type `T`, which can stand in a tuple."
+has_colon(T::Type) = T === Colon || T <: Tuple && (!isconcretetype(T) || Colon in fieldtypes(T))
 # What an index has to do with the size of the part it reads: `:` takes the size of the array,
 # a mask counts what is `true` in it, and a list or a range has a size of its own.
 function index_size_reads_active(b::Builder, array, i, seen)
@@ -492,25 +517,38 @@ function index_size_reads_active(b::Builder, array, i, seen)
     T === Colon ? size_reads_active(b, array, seen) :
         T <: AbstractArray{Bool} ? reads_active(b, i, seen) : size_reads_active(b, i, seen)
 end
+# An entry of a list of arrays has the size of what the list holds there. That of an input is fixed.
+entry_size_reads_active(b::Builder, s, seen) = !(eltype(atom_type(b, first(s.args))) <: Number) &&
+    haskey(b.definitions, first(s.args)) && reads_active(b, first(s.args), seen)
 "Note which step made the names of `s`, for `reads_active`."
 made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
 
 # `x[i] = value` for an array that the statement itself has made.
 const OWN_MEMORY = Any[getindex, copy, collect, length, size, axes, eachindex, +, -, *, /, similar]
 const MAKES_ARRAY = Any[zeros, ones, fill, copy, collect, similar, Base.vect]
-function lower_store!(b::Builder, s::Scope, target, source)
-    Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
-    array = lower!(b, s, target.args[1])
+"Refuse a write into `array`, known as `name`, unless the statement made it and nothing else, `but` aside, shows its memory."
+function own_array(b::Builder, name, array; but = nothing)
     made = array isa Symbol ? get(b.definitions, array, nothing) : nothing
     made isa Statement && (made.dotted || any(f -> f === made.f, MAKES_ARRAY)) && b.types[array] <: Array ||
-        refuse("a write into `", target.args[1], "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
+        refuse("a write into `", name, "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
+    shows_nowhere(b, name, array; but)
+end
+function shows_nowhere(b::Builder, name, array; but = nothing)
     for (other, d) in b.definitions
+        other === but && continue
         # A view shares its memory, and what it shows changes with this write.
         reads = d isa Statement ? array in d.args : d isa Written ? array in names_read((d,)) :
             d isa Choice && any(arm -> array in arm.results, (d.yes, d.no))
-        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY))) &&
-            refuse("a write into `", target.args[1], "`, which another value may share")
+        # What checks a size hands on its first argument.
+        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY) ||
+                d.f in (with_one_size, with_rows_of, with_columns_of) && first(d.args) !== array)) &&
+            refuse("a write into `", name, "`, which another value may share")
     end
+end
+function lower_store!(b::Builder, s::Scope, target, source)
+    Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
+    array = lower!(b, s, target.args[1])
+    own_array(b, target.args[1], array)
     n = length(target.args) - 1
     index = Any[lower!(b, s, with_end(i, target.args[1], k, n)) for (k, i) in enumerate(target.args[2:end])]
     n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
@@ -585,6 +623,7 @@ function lines_of(b::Builder, r::Region, uses, operand, stored)
     read = [k for (k, n) in enumerate(r.names) if haskey(uses, n)]
     names, results = r.names[read], r.results[read]
     steps = needed_steps!(Set{Symbol}(a for a in results if a isa Symbol), r.steps)
+    read_in_place!(b, steps, results)
     lines, atoms = written(b, Block(steps, results); steps, stored = stored_arrays(steps))
     value = marked(Expr(:block, lines..., length(atoms) == 1 ? only(atoms) : Expr(:tuple, atoms...)))
     Any[Expr(:(=), length(names) == 1 ? only(names) : Expr(:tuple, names...), value)]

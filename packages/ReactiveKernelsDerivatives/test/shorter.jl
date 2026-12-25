@@ -4,16 +4,66 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
+using LinearAlgebra: Diagonal, LowerTriangular, dot
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module Shorter
 using ReactiveKernels
 using ReactiveKernels: _rk_logrising as logrising
-using LogExpFunctions: logaddexp
+using LogExpFunctions: logaddexp, logistic
+using LinearAlgebra: I, LowerTriangular, Symmetric
 const V = Vector{Float64}
 @kernel scaled(q::V, y::V) = begin
     z = (y .- q[1]) ./ exp(q[2])
     lp = -sum(abs2, z) / 2 - length(y) * q[2]
+end
+@kernel log_of_quotient(q::V) = begin
+    lp::Float64 = sum(log.(1 ./ (1 .+ exp.(-q))))
+end
+@kernel weighted_quotients(q::V, y::V, w::V) = begin
+    lp::Float64 = sum(w .* (y ./ exp.(q)))
+end
+@kernel weighted_numbers(q::V, y::V, w::V) = begin
+    lp::Float64 = w[1] * (y[1] / exp(q[1])) + w[2] * (y[2] / exp(q[2])) + w[3] * (y[3] / (w[2] * exp(q[3])))
+end
+# Their slopes are still wrong where a step in between is 0 or infinite.
+@kernel log1p_of_quotient(q::V) = begin
+    lp::Float64 = sum(log1p.(-(1 ./ (1 .+ exp.(-q)))))
+end
+@kernel log_of_three_logistic(q::V) = begin
+    lp::Float64 = sum(log.(3 .* logistic.(q)))
+end
+@kernel log_of_weight(w::V, q::V) = begin
+    lp::Float64 = sum(log.(w ./ exp.(q)))
+end
+@kernel root_of_weight(w::V, q::V) = begin
+    lp::Float64 = sum(sqrt.(w ./ exp.(q)))
+end
+# Only a part of the inverse is read.
+@kernel log_of_column(q::V, W::Matrix{Float64}) = begin
+    A = inv.(W .* q)
+    lp::Float64 = sum(log.(A[:, 1]))
+end
+@kernel log_of_column32(q::Vector{Float32}, W::Matrix{Float32}) = begin
+    A = inv.(W .* q)
+    lp::Float32 = sum(log.(A[:, 1]))
+end
+# `v' * y` is a number written with `*`, and `y` is no factor of it.
+@kernel over_dot(q::V, y::V, v::V) = begin
+    w = y .* q
+    s = v' * y
+    lp::Float64 = sum(w ./ s)
+end
+@kernel over_own_dot(q::V, y::V) = begin
+    s = y' * q
+    lp::Float64 = sum((y .* q) ./ s) + sum(y ./ s) + 1 / s
+end
+# What is left after `u` cancels has the size of a row, or of a column.
+@kernel over_table(q::Matrix{Float64}, u::V, v::V) = begin
+    lp::Float64 = sum((u .* q) ./ (u .* v')) + sum((q .* v') ./ (u .* v'))
+end
+@kernel over_table_of_one(q::V, u::V, v::V) = begin
+    lp::Float64 = sum((u .* q) ./ (u .* v'))
 end
 @kernel sum_of_quotients(q::V, y::V) = begin
     lp = sum((y .- q[1]) ./ exp(q[2]))
@@ -50,6 +100,35 @@ end
 @kernel two_types(q::V, p::Vector{Float32}, w::Vector{Float32}, z::V) = begin
     lp = sum(ifelse.(z .> 0, q .* w, q .* z))
 end
+# Data of 32 bits beside parameters of 64. The kernel computes each of these with the
+# 64 bits of `q`, and the way back meets two values of the data.
+const W, W2 = Vector{Float32}, Matrix{Float32}
+const BY_DATA = Dict{Symbol,KernelSpec}(name => KernelSpec(
+    :($name(q::V, w::W, v::W, X::W2) = begin lp::Float64 = $body end); mod = @__MODULE__)
+    for (name, body) in (
+        :product => :(sum(w .* (v .* q))),
+        :square => :(sum(w .* (w .* q))),
+        :quotient => :(sum(w .* (q ./ v))),
+        :below => :(sum(w .* (q[1] .* v ./ q[2]))),
+        :added => :(sum(w .* q) + sum(v .* q)),
+        :taken_off => :(sum(w .* q) - sum(v .* q)),
+        :summed => :(sum(w .* q[1]) + sum(v .* q[2])),
+        :whole_number => :(sum(w .* (3 .* q))),
+        :matrix => :(sum(w .* (X * q))),
+        :matrix_and_product => :(sum(w .* (X * (v .* q)))),
+        :row => :(sum(w .* (q .* v'))),
+        :rows => :(sum(X .* (q .+ v'))),
+        :columns => :(sum(X .* (v .+ q'))),
+        :table => :(sum(w .* atan.(q, v))),
+        :exponent => :(sum(v .^ q)),
+        :solve => :(sum(w .* (LowerTriangular(X) \ q))),
+        :shift => :(sum(X .* (zeros(2, 2) + q[1] * I))),
+        :unit => :(sum(X .* Matrix(q[1] * I, 2, 2))),
+        :folded => :(sum(X .* Symmetric(q * q'))),
+        :own_squares => :(sum(w .* (w .* q[1])) + q[2] * sum(w .^ 2)),
+        :numbers => :(w[1] * (v[1] * q[1]) + w[2] * (q[2] / v[2])),
+        :loop => :(begin total = 0.0; for i in eachindex(w); total += w[i] * (v[i] * q[i]); end; total end),
+        :loop_below => :(begin total = 0.0; for i in eachindex(w); total += w[i] * (q[1] * v[i] / q[2]); end; total end)))
 # `loggamma` stands for any function that a loop calls entry by entry.
 @noinline called(x) = x < 0 ? -x : log(x + 1)
 @kernel counts(q::V, k) = begin
@@ -223,11 +302,26 @@ end
 @kernel outside_power(q::V, y::V) = begin
     lp = sum(y .- q[1]) * q[2]^0.5
 end
+@kernel straight_line(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, y .- q[1] .- q[2] .* x) / 2
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
 @kernel pair_of_numbers(q::V, y::V) = begin
     lp = logaddexp(q[1], q[2]) + sum(y .* q[1])
+end
+@kernel line(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = -sum(abs2, y .- X * q) / 2
+end
+@kernel line32(q::Vector{Float32}, X::Matrix{Float32}, y::Vector{Float32}) = begin
+    lp = -sum(abs2, y .- X * q) / 2
+end
+@kernel line_mixed(q::V, X::Matrix{Float32}, y::V) = begin
+    lp = -sum(abs2, y .- X * q) / 2
+end
+@kernel line_whole(q::V, X::Matrix{Int}, y::V) = begin
+    lp = -sum(abs2, y .- X * q) / 2
 end
 @kernel two_results(q::V, y::V, flag::Bool) = begin
     lp = begin
@@ -240,6 +334,45 @@ end
         end
         a * b + a
     end
+end
+end
+module ShorterFixed
+using ReactiveKernels
+const V = Vector{Float64}
+@kernel scale(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 0.8) / 2
+end
+@kernel whole(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 3) / 2
+end
+@kernel quarter(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 4) / 2
+end
+@kernel large(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 1.7e308 .* 1.0e300) / 2
+end
+@kernel given(q::V, x, y, s::Float64) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ s) / 2
+end
+@kernel short(q::Vector{Float32}, x, y) = begin
+    lp::Float32 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 0.8f0) / 2
+end
+@kernel shared_factor(q::V, y::V, a::Float64, b::Float64) = begin
+    lp::Float64 = -sum(abs2, (y .- (q[1] + q[2]^2)) ./ a .* b) / 2
+end
+end
+module ShorterBare
+using ReactiveKernels
+@kernel roots(q::Vector{Float64}) = begin
+    v = sqrt.(q)
+    lp::Float64 = sum(v)
+end
+end
+module ShorterDot
+using ReactiveKernels
+using LinearAlgebra: dot
+@kernel straight_line(q::Vector{Float64}, x, y) = begin
+    lp::Float64 = -sum(abs2, y .- q[1] .- q[2] .* x) / 2
 end
 end
 module Shorter32
@@ -302,6 +435,65 @@ end
     end
 end
 
+# `x / y / y` is 0 for `y = exp(400)`, and what it is multiplied by brings `y` back.
+@testset "the slope of a quotient in the number below" begin
+    slopes(kernel, args...; simplify = true) = last(prepare(gradient_kernel(kernel; active = :q); simplify)(args...))
+    # The entries are far apart: each is compared by itself.
+    close(got, right) = got isa Vector{Float64} && length(got) == length(right) && all(isapprox.(got, Float64.(right); rtol = 1e-13))
+    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], Float64[])
+        @test close(slopes(Shorter.log_of_quotient, q; simplify), 1 ./ (1 .+ exp.(big.(q))))
+    end
+    @test agrees(Shorter.log_of_quotient, [-3.0, 0.5, 2.0])
+    y, w = [1e300, 1e-300, 2.0], [1.5, 3.0, 4.0]
+    for q in ([720.0, -720.0, 1.0], [800.0, -760.0, 400.0], [400.0, 0.0, -300.0])
+        right = -big.(w) .* big.(y) .* exp.(-big.(q))
+        @test close(slopes(Shorter.weighted_quotients, q, y, w), right)
+        @test close(slopes(Shorter.weighted_numbers, q, y, w), [right[1], right[2], right[3] / w[2]])
+    end
+    @test slopes(Shorter.weighted_quotients, Float64[], Float64[], Float64[]) == Float64[]
+    enzyme = ad_value_and_gradient_kernel(Shorter.weighted_quotients, AutoEnzyme(); active = :q, want = :lp)
+    near = ([0.5, -1.0], [1.0, 2.0], [3.0, -0.5])
+    @test slopes(Shorter.weighted_quotients, near...) ≈ last(enzyme(near...)) && agrees(Shorter.weighted_quotients, near...)
+end
+
+# What is right here stands beside what is not: close to the point, the slopes are right.
+@testset "the slope of an inverse of which only a part is read" begin
+    slope(kernel, q, w) = last(prepare(gradient_kernel(kernel; active = :q))([q, 2q, 4q], w))
+    for s in (1e-200, 2.0, 1e200)
+        @test slope(Shorter.log_of_column, s, [1.0 5.0; 2.0 7.0; 4.0 8.0]) ≈ -1 ./ [s, 2s, 4s] rtol = 1e-14
+    end
+    for s in (1f-25, 2f0, 1f25)
+        @test slope(Shorter.log_of_column32, s, Float32[1 5; 2 7; 4 8]) ≈ -1 ./ [s, 2s, 4s] rtol = 1f-6
+    end
+end
+
+@testset "slopes that are still wrong far out" begin
+    slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))
+    @test slope(Shorter.log1p_of_quotient, :q, [-300.0]) ≈ -exp(-300) rtol = 1e-13
+    @test_broken slope(Shorter.log1p_of_quotient, :q, [-600.0]) ≈ -exp(-600)      # 0
+    @test slope(Shorter.log_of_three_logistic, :q, [-700.0]) ≈ 1 rtol = 1e-13
+    @test_broken slope(Shorter.log_of_three_logistic, :q, [-720.0]) ≈ 1           # Inf
+    @test slope(Shorter.log_of_weight, :w, [1.0], [700.0]) ≈ 1 rtol = 1e-13
+    @test_broken slope(Shorter.log_of_weight, :w, [1.0], [720.0]) ≈ 1             # Inf
+    @test slope(Shorter.root_of_weight, :w, [1.0], [700.0]) ≈ exp(-350) / 2 rtol = 1e-13
+    # The root is 0 there, and so are both slopes. The one in `q` is about -1e-324.
+    @test slope(Shorter.root_of_weight, :q, [1e-300], [800.0]) == 0
+    @test_broken slope(Shorter.root_of_weight, :w, [1e-300], [800.0]) ≈ exp(150 * log(10) - 400) / 2   # 0
+end
+
+@testset "a quotient by what is no product of two entries, or has more of them" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    theirs(kernel, args...) = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(args...))
+    q, y, v = [0.5, -1.0, 2.0], [1.0, 2.0, 4.0], [3.0, 0.5, -0.25]
+    @test slopes(Shorter.over_dot, q, y, v) ≈ y ./ sum(v .* y) ≈ theirs(Shorter.over_dot, q, y, v)
+    s = sum(y .* q)
+    @test slopes(Shorter.over_own_dot, q, y) ≈ -(sum(y) + 1) .* y ./ s^2 ≈ theirs(Shorter.over_own_dot, q, y)
+    Q, u, v = [1.0 2.0 3.0; 4.0 5.0 6.0], [2.0, -3.0], [3.0, 0.5, -0.25]
+    @test slopes(Shorter.over_table, Q, u, v) ≈ [1 / a + 1 / b for a in u, b in v] ≈ theirs(Shorter.over_table, Q, u, v)
+    @test slopes(Shorter.over_table_of_one, u, u, v) ≈ fill(sum(1 ./ v), 2) ≈ theirs(Shorter.over_table_of_one, u, u, v)
+    @test slopes(Shorter.over_table, zeros(0, 3), Float64[], v) == zeros(0, 3)
+end
+
 @testset "no entries give 0, whatever they would be multiplied by" begin
     none = Float64[]
     @test last(prepare(gradient_kernel(Shorter.weighted; active = :q))([0.3], none, Inf)) == [0.0]
@@ -323,16 +515,19 @@ end
 
 # Whether `g`, a gradient by `q`, gives the same in JavaScript and in the form that runs
 # on a GPU as here.
-function agree_elsewhere(g, q, data...)
+agree_elsewhere(g, q, data...) = agree_elsewhere(isequal, g, q, data...)
+# There sums over a matrix are taken in another order.
+agree_nearly(g, q, data...) = agree_elsewhere(isapprox, g, q, data...)
+function agree_elsewhere(same::Function, g, q, data...)
     value, slopes = prepare(g)(q, data...)
     names = Tuple(g.have_names)
     p = update_in_place(Procedure(:once; inputs = Pair{Symbol,DataType}[n => typeof(x) for (n, x) in zip(names, (q, data...))],
         outputs = (:lp, :slope), body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), names)]))
     lp, slope = zeros(1), zeros(length(q), 1)
     m = prepare_device(p, 1; storage = storage_needed(p, q, data...))
-    column(x) = x isa AbstractArray ? reshape(x, :, 1) : [x]
+    column(x) = x isa AbstractArray ? reshape(x, size(x)..., 1) : [x]
     all(iszero, launch!(m, [-1], (lp, slope), map(column, (q, data...)))) || return false
-    isequal(only(lp), value) && isequal(vec(slope), slopes) || return false
+    same(only(lp), value) && same(vec(slope), slopes) || return false
     ReactiveKernelsJS.default_node() === nothing && return true
     there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, data...)])).value
     isapprox(first(there), value; nans = true) && isapprox(last(there), slopes; nans = true)
@@ -359,6 +554,34 @@ end
     @test slopes(Shorter.two_types, [0.5, -0.5], w, w, [0.1, -0.3]) == [Float64(w[1]), -0.3]
 end
 
+@testset "two values of 32 bits meet on the way back to 64: $name" for name in sort!(collect(keys(Shorter.BY_DATA)))
+    g = gradient_kernel(Shorter.BY_DATA[name]; active = :q)
+    right = Dict(
+        :product => (q, w, v, X) -> w .* v, :square => (q, w, v, X) -> w .^ 2, :quotient => (q, w, v, X) -> w ./ v,
+        :below => (q, w, v, X) -> [sum(w .* v) / q[2], -q[1] * sum(w .* v) / q[2]^2],
+        :added => (q, w, v, X) -> w .+ v, :taken_off => (q, w, v, X) -> w .- v, :summed => (q, w, v, X) -> [sum(w), sum(v)],
+        :whole_number => (q, w, v, X) -> 3 .* w, :matrix => (q, w, v, X) -> X' * w, :matrix_and_product => (q, w, v, X) -> v .* (X' * w),
+        :rows => (q, w, v, X) -> vec(sum(X; dims = 2)), :columns => (q, w, v, X) -> vec(sum(X; dims = 1)),
+        :table => (q, w, v, X) -> w .* v ./ (q .^ 2 .+ v .^ 2),
+        :exponent => (q, w, v, X) -> v .^ q .* log.(v), :solve => (q, w, v, X) -> LowerTriangular(X)' \ w,
+        :shift => (q, w, v, X) -> [X[1, 1] + X[2, 2], 0], :unit => (q, w, v, X) -> [X[1, 1] + X[2, 2], 0], :folded => (q, w, v, X) -> (X + X') * q,
+        # The density itself adds up the slope in `q[2]` in 32 bits.
+        :own_squares => (q, w, v, X) -> [sum(w .^ 2), sum(Float32.(w) .^ 2)],
+        :row => (q, w, v, X) -> w .* sum(v), :numbers => (q, w, v, X) -> [w[1] * v[1], w[2] / v[2]], :loop => (q, w, v, X) -> w .* v)
+    right[:loop_below] = right[:below]
+    close(got, truth) = got isa Vector{Float64} && all(isapprox.(got, Float64.(truth); rtol = 8eps()))
+    q, X = [0.3, 1.7], Float32[0.1 0.2; 0.7 0.9]
+    # The products of the last pair are beyond the numbers of 32 bits.
+    for (w, v) in ((Float32[0.1, 0.7], Float32[0.3, 1.1]), (Float32[1f25, 3f22], Float32[1f20, 7f18]))
+        args = (q, w, v, X)
+        value, slopes = prepare(g; simplify = false)(args...)
+        @test close(slopes, right[name](big.(q), big.(w), big.(v), big.(X)))
+        @test close(last(prepare(g)(args...)), slopes) && value ≈ only(prepare(Shorter.BY_DATA[name])(args...))
+        fixed = prepare_nonallocating(g, args...)
+        @test last(fixed(args...)) ≈ slopes && bytes(fixed, args) == 0
+    end
+end
+
 @testset "one addition for each place" begin
     g = gradient_kernel(Shorter.same_entry; active = :q)
     @test last(prepare(g)([0.5])) == [2 + 2 * 0.5 + 3]       # `q[1]` is `q[end]`
@@ -370,6 +593,163 @@ end
     # Each read gives `k`, `2 * q` and 1.
     @test last(prepare(g)(q, group, k)) == [1 + 2 * 0.5 + 1, 0.0, (4.0e9 + 5) + 3 * 2 * 2.0 + 3]
     @test last(prepare(g)(q, Int[], Int32[])) == zeros(3)
+end
+
+@testset "a sum that goes into one entry is added up where the entries are computed" begin
+    q = [0.3, 0.8]
+    for (X, Y) in ((Float64, Float64), (Float32, Float64), (Int32, Float64), (UInt8, Float32))
+        g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{X}, y = Vector{Y}))
+        # Beside a write a `dot` runs as a loop of its own.
+        @test !any(l -> occursin("add_at!", l) && occursin(r"\bdot\(", l), split(source_of(g), "\n"))
+        enzyme = ad_value_and_gradient_kernel(Shorter.straight_line, AutoEnzyme(); active = :q, want = :lp)
+        for n in (0, 1, 10, 1025)
+            x, y = X[mod(7i, 5) for i in 1:n], Y[mod(3i, 7) / 4 for i in 1:n]
+            f = prepare_nonallocating(g, q, x, y)
+            r = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+            value, slopes = f(q, x, y)
+            @test value ≈ -sum(abs2, r) / 2 rtol = 1e-13
+            @test isapprox(slopes, [sum(r), sum(r .* x)]; rtol = 1e-13)
+            X === Y === Float64 && @test isapprox(slopes, last(enzyme(q, x, y)); rtol = 1e-13)
+            @test bytes(f, (q, x, y)) == 0
+        end
+    end
+    g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{Float64}, y = Vector{Float64}))
+    @test all(isnan, last(prepare(g)(q, [1.0, NaN], [2.0, 3.0])))
+    @test isequal(last(prepare(g)(q, [1.0, 2.0], [Inf, 3.0])), [Inf, Inf])
+    # These add up without rounding, in whatever order.
+    @test agree_elsewhere(g, [0.5, 0.25], [1.0, 2.0, 3.0], [1.0, 0.5, -2.0])
+    # The differences are not kept, also where the slope is the bare sum of them and where
+    # the kernel's module knows `dot` by its plain name.
+    x, y = [mod(7i, 5) / 4 for i in 1:10^5], [mod(3i, 7) / 4 for i in 1:10^5]
+    for kernel in (Shorter.straight_line, ShorterDot.straight_line)
+        f = prepare_nonallocating(gradient_kernel(kernel; active = :q, types = (; x = typeof(x), y = typeof(y))), q, x, y)
+        f(q, x, y)
+        @test Base.summarysize(f) < sizeof(x)
+    end
+end
+
+@testset "the last digits of such a slope" begin
+    # In units of `eps` of the sum of the absolute terms. With 30,000 sets of 100 random rows:
+    # mean 0.43 and 99 % of the sets below 1.33, 0.43 and 1.35 with BLAS's `dot` as before, 0.40
+    # and 1.27 for Enzyme. With 6,000 sets of 1,000 rows 0.53 and 1.71, 0.53 and 1.71, 0.49 and 1.64.
+    q = [0.3, 0.8]
+    g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{Float64}, y = Vector{Float64}))
+    enzyme = ad_value_and_gradient_kernel(Shorter.straight_line, AutoEnzyme(); active = :q, want = :lp)
+    for n in (10, 10_000)
+        x, y = [sin(0.3i) for i in 1:n], [sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
+        terms = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+        exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+        off(slopes) = Float64(maximum(abs.(slopes .- exact) ./ scale)) / eps()
+        slopes, d = last(prepare_nonallocating(g, q, x, y)(q, x, y)), y .- q[1] .- q[2] .* x
+        @test off(slopes) <= 2.5
+        @test off([sum(d), dot(d, x)]) <= 2.5
+        @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
+        @test isapprox(slopes, by_differences(p -> prepare(Shorter.straight_line)(p, x, y), q; h = 1e-3); rtol = 1e-7, atol = 1e-7)
+    end
+    # A single set says little, so many are compared by their mean and the mark that 99 % are below.
+    n, sets = 100, 3_000
+    any_number(i, k) = 4 * mod(sin(12.9898i + 78.233k) * 43758.5453, 1) - 2
+    f, theirs = prepare_nonallocating(g, q, zeros(n), zeros(n)), enzyme
+    errors = map(1:sets) do k
+        x, y = [any_number(i, k) for i in 1:n], [any_number(i, k + sets) for i in 1:n]
+        terms = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+        exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+        map(h -> Float64(maximum(abs.(last(h(q, x, y)) .- exact) ./ scale)) / eps(), (f, theirs))
+    end
+    ours, others = first.(errors), last.(errors)
+    mark(e) = sort(e)[ceil(Int, 0.99 * sets)]
+    @test sum(ours) / sets <= sum(others) / sets + 0.1
+    # From one draw of 3,000 sets to the next the mark moves by about 0.05.
+    @test mark(ours) <= mark(others) + 0.2
+end
+
+@testset "the last digits of a value that is a bare sum" begin
+    # It is added up in the loop over the entries, the kernel's own value after that loop. With
+    # 100 numbers the two differed in 46 % of 3,000 sets, with 3 and with 10 in none. That holds
+    # for roots and a processor that adds 4 numbers at a time: with 2 at a time they differ from
+    # 4 numbers on, and products, which are rounded once with the addition, differ with 2.
+    # The mean error with 100, 1,000 and 100,000 numbers was 0.36, 0.73 and 0.92 `eps`, 0.31,
+    # 0.66 and 0.24 for the kernel's own value and 0.34, 0.68 and 1.33 for Enzyme's.
+    g = gradient_kernel(ShorterBare.roots; active = :q)
+    for (n, sets, limit) in ((3, 20, 0), (10, 20, 3), (100, 20, 3), (1000, 20, 4), (100_000, 5, 8))
+        f, kernel = prepare_nonallocating(g, ones(n)), prepare_nonallocating(ShorterBare.roots, ones(n); want = :lp)
+        for k in 1:sets
+            q = [5.1 + 5sin(0.7i * k + k) for i in 1:n]
+            (value, slopes), own, exact = f(q), kernel(q), sum(big, sqrt.(q))
+            @test abs(value - own) <= limit * eps() * own
+            @test abs(value - exact) <= max(limit, 3) * eps() * exact
+            @test isapprox(slopes, 0.5 ./ sqrt.(q); rtol = 1e-15)
+        end
+    end
+end
+
+@testset "a slope over a fixed number is multiplied by its reciprocal" begin
+    q, floats = [0.3, 0.8], (; x = Vector{Float64}, y = Vector{Float64})
+    slope_lines(g) = join(filter(contains("add_at!"), split(source_of(g), "\n")), "\n")
+    reciprocal = ReactiveKernelsDerivatives.reciprocal
+    @test reciprocal(Float64, 0.8) === 1.25 && reciprocal(Float32, 0.8) === 1.25f0 && reciprocal(Float64, -3) === -1 / 3
+    # Not where the reciprocal has fewer digits or is no number, and not for a number that is only known in a call.
+    @test all(isnothing, (reciprocal(Float64, c) for c in (0, 0.0, 1, 1.0, 1e-310, 1.7e308, Inf, NaN, :s)))
+    @test reciprocal(Float32, 1e-39) === reciprocal(Float32, 3e38) === nothing
+    # Half a unit in the last place for the division, and at most one more for the product.
+    for T in (Float32, Float64), c in (0.8, 3, 0.1, 49, -7.3, 1e5)
+        by = reciprocal(T, c)
+        worst = maximum(x -> abs(big(x * by) - big(x) / big(T(c))) / eps(x / T(c)), T[sin(i) * 10.0^mod(i, 7) for i in 1:2000])
+        @test worst <= 1.5
+    end
+    for (kernel, c) in ((ShorterFixed.scale, 0.8), (ShorterFixed.whole, 3), (ShorterFixed.quarter, 4)),
+            (X, Y) in ((Float64, Float64), (Int32, Float64), (UInt8, Float32))
+        g = gradient_kernel(kernel; active = :q, types = (; x = Vector{X}, y = Vector{Y}))
+        @test occursin("* $(1 / c)", source_of(g)) && !occursin("/", slope_lines(g))
+        enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+        for n in (0, 1, 10, 10_000)
+            x, y = X[mod(7i, 5) for i in 1:n], Y[sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
+            f = prepare_nonallocating(g, q, x, y)
+            value, slopes = f(q, x, y)
+            # The value keeps the division. Both loops add up in one order here, but nothing
+            # makes them do so for more rows than one.
+            own = prepare_nonallocating(kernel, q, x, y; want = :lp)(q, x, y)
+            @test n <= 1 ? value === own : abs(value - own) <= 3 * eps() * abs(own)
+            z = (y .- q[1] .- q[2] .* x) ./ c
+            terms = (big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)) ./ big(c)^2
+            exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+            off(slopes) = n == 0 ? Float64(maximum(abs, slopes)) : Float64(maximum(abs.(slopes .- exact) ./ max.(scale, floatmin()))) / eps()
+            @test off(slopes) <= off([sum(z) / c, sum(z .* x) / c]) + 1
+            X === Y === Float64 && @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
+            @test bytes(f, (q, x, y)) == 0
+        end
+    end
+    large = gradient_kernel(ShorterFixed.large; active = :q, types = floats)
+    @test count("/ 1.7e308", source_of(large)) == 3
+    @test isapprox(last(prepare(large)(q, [0.5, 1.0], [2.0, 3.0])), [3.2, 2.55] .* (1e300 / 1.7e308)^2; rtol = 1e-14)
+    given = gradient_kernel(ShorterFixed.given; active = :q, types = floats)
+    @test count("/ s", source_of(given)) == 3
+    @test isapprox(last(prepare(given)(q, [0.5, 1.0], [2.0, 3.0], 0.8)), [3.2, 2.55] ./ 0.64; rtol = 1e-14)
+    short = gradient_kernel(ShorterFixed.short; active = :q, types = (; x = Vector{Float32}, y = Vector{Float32}))
+    slopes = last(prepare(short)(Float32[0.3, 0.8], Float32[0.5, 1], Float32[2, 3]))
+    @test slopes isa Vector{Float32} && isapprox(slopes, [3.2, 2.55] ./ 0.64; rtol = 1e-6)
+    # Other targets print the product. One row, so that there is no order of adding up.
+    @test agree_elsewhere(gradient_kernel(ShorterFixed.scale; active = :q, types = floats), q, [0.7], [1.9])
+    @test agree_elsewhere(gradient_kernel(ShorterFixed.quarter; active = :q, types = floats), [0.5, 0.25], [1.0, 2.0, 3.0], [1.0, 0.5, -2.0])
+end
+
+# A limit that the documentation of `gradient_kernel` names: the factor `b` that all entries
+# share is multiplied with their sum. Entry by entry, as with Enzyme, the slope is finite.
+@testset "a shared factor near the largest number" begin
+    g = gradient_kernel(ShorterFixed.shared_factor; active = :q, want = :lp)
+    enzyme = ad_value_and_gradient_kernel(ShorterFixed.shared_factor, AutoEnzyme(); active = :q, want = :lp)
+    q, y, n = [0.0, 0.0], ones(100), 100
+    # `100 * b` is above the largest number, and then below it.
+    for (b, fits) in ((floatmax() / 64, false), (floatmax() / 128, true))
+        by_entry = [sum((y .* b) ./ b), 0.0]
+        @test by_entry ≈ [n, 0] && last(enzyme(q, y, b, b)) ≈ by_entry
+        for run in (prepare(g), prepare_nonallocating(g, q, y, b, b))
+            value, slopes = run(q, y, b, b)
+            @test value ≈ -n / 2
+            # `q[2]^2` has the slope 0 here, and 0 times infinity is `NaN`.
+            @test fits ? slopes ≈ by_entry : slopes[1] == Inf && isnan(slopes[2])
+        end
+    end
 end
 
 @testset "the side that is not chosen adds nothing" begin
@@ -559,5 +939,118 @@ end
     g = gradient_kernel(Shorter.pair_of_numbers; active = :q)
     for q in ([0.3, -1.2], [-1.2, 0.3], [2.0, 2.0], [800.0, 0.0])
         @test agree_elsewhere(g, q, [1.0, 0.5])
+    end
+end
+
+# The way back through `X * q` adds up small matrices itself, several rows at a time, and
+# leaves the others to BLAS. The two add in another order, so the last digits may differ
+# from those of `transpose(X) * c`.
+@testset "the way back through a small matrix" begin
+    small = ReactiveKernelsDerivatives.adds_itself
+    of(kernel) = gradient_kernel(kernel; active = :q)
+    by_hand(q, X, y) = Float64.(transpose(big.(X)) * (big.(y) .- big.(X) * big.(q)))
+    g = of(Shorter.line)
+    @test occursin("transposed_times", source_of(g))
+    enzyme = ad_value_and_gradient_kernel(Shorter.line, AutoEnzyme(); active = :q, want = :lp)
+    # Each remainder of four columns, no rows, no columns, and both sides of the limits.
+    for (rows, columns, is_small) in ((7, 1, true), (7, 2, true), (5, 3, true), (6, 4, true), (1, 5, true), (4, 7, true), (9, 8, true),
+            (3, 50, true), (3, 51, false), (10_000, 1, true), (10_001, 1, false), (2000, 5, true), (0, 3, true), (5, 0, true))
+        q, X, y = randn(columns), randn(rows, columns), randn(rows)
+        @test small(X, y) == is_small
+        value, slopes = prepare(g)(q, X, y)
+        @test slopes ≈ by_hand(q, X, y) && slopes ≈ last(enzyme(q, X, y)) && value ≈ -sum(abs2, y .- X * q) / 2
+        fixed = prepare_nonallocating(g, q, X, y)
+        @test bytes(fixed, (q, X, y)) == 0 && last(fixed(q, X, y)) == slopes
+        rows > 0 && columns in (1, 3, 5, 8) && rows < 10 && @test agree_nearly(g, q, X, y)
+    end
+    q, X, y = randn(5), randn(6, 5), randn(6)
+    for (kernel, T, S) in ((Shorter.line32, Float32, Float32), (Shorter.line_mixed, Float64, Float32))
+        slopes = last(prepare(of(kernel))(T.(q), S.(X), T.(y)))
+        @test slopes isa Vector{T} && slopes ≈ by_hand(T.(q), S.(X), T.(y))
+    end
+    @test small(Float32.(X), Float32.(y)) && !small(rand(-3:3, 6, 5), y)
+    # Of 32 bits beside 64, whatever the size: BLAS takes no such pair.
+    for (T, S) in ((Float32, Float64), (Float64, Float32)), (rows, columns) in ((9, 4), (300, 60), (4000, 3), (0, 3), (5, 0))
+        A, c = randn(T, rows, columns), randn(S, rows)
+        slopes = ReactiveKernelsDerivatives.transposed_times(A, c)
+        @test small(A, c) == (T === Float32) && slopes isa Vector{Float64} && slopes ≈ Float64.(transpose(big.(A)) * big.(c))
+    end
+    g = of(Shorter.line_mixed)
+    # JavaScript has no matrix of 32 bits.
+    fixed = prepare_nonallocating(g, q, Float32.(X), y)
+    @test bytes(fixed, (q, Float32.(X), y)) == 0 && last(fixed(q, Float32.(X), y)) ≈ by_hand(q, Float32.(X), y)
+    whole = rand(-3:3, 6, 5)
+    @test last(prepare(of(Shorter.line_whole))(q, whole, y)) ≈ by_hand(q, whole, y)
+    # What is not finite, in the matrix or in the vector, gives what the product gives.
+    dots(A, c) = ReactiveKernelsDerivatives.transposed_times(A, c)
+    as_julia(A, c) = all(((ours, right),) -> isfinite(right) ? ours ≈ right : isequal(ours, right), zip(dots(A, c), transpose(A) * c))
+    for (T, S) in ((Float64, Float64), (Float32, Float32), (Float32, Float64)), columns in (1, 2, 3, 4, 5, 7), bad in (NaN, Inf, -Inf), column in 1:columns
+        A, c = randn(T, 6, columns), randn(S, 6)
+        A[2, column] = bad
+        @test as_julia(A, c)
+        # `0 * Inf` is `NaN`, also where the other factor is the 0.
+        c[2] = 0
+        @test as_julia(A, c) && isnan(dots(A, c)[column])
+        A[2, column] = 0
+        c[2] = bad
+        @test as_julia(A, c) && isnan(dots(A, c)[column])
+    end
+    @test_throws DimensionMismatch dots(X, y[1:5])
+    # A part of a matrix, and one that is not stored column by column.
+    X = randn(6, 5)
+    @test dots(view(X, 2:5, 1:2:5), y[1:4]) ≈ transpose(X[2:5, 1:2:5]) * y[1:4]
+    @test dots(view(X, 1:2:5, :), y[1:3]) ≈ transpose(X[1:2:5, :]) * y[1:3] && dots(X, view(randn(12), 1:2:12)) isa Vector{Float64}
+    @test dots(transpose(X), q) == X * q && dots(X', q) == X * q && dots(Diagonal(q), q) == q .^ 2
+    @test !any(A -> small(A, q), (transpose(X), X', Diagonal(q)))
+    # Rows that keep their numbers: the loop would read others.
+    @test !small(view(X, Base.IdentityUnitRange(2:4), :), y[2:4])
+end
+
+# C++ and JAX have a product of their own and never see the loop. Their slopes are computed
+# where there is a C++ compiler, and a Python with JAX by the name `RK_JAX_PYTHON`.
+@testset "the way back through a small matrix, in C++ and JAX" begin
+    g = gradient_kernel(Shorter.line; active = :q)
+    q, X, y = [0.2, -0.3, 0.1, 0.4, -0.1], [0.25 * mod(i + 3j, 4) - 0.1 * mod(i * j, 7) for i in 1:3, j in 1:5], [0.7, -0.2, 0.5]
+    right = transpose(X) * (y - X * q)
+    cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :line_slope)
+    jax = string(ReactiveKernels.jax_source(g; name = :line_slope))
+    @test count("jnp.transpose(A) @ c", jax) == 2 && !occursin("for ", jax) && !occursin("while", jax)
+    compiler, python = Sys.which("c++"), Sys.which(get(ENV, "RK_JAX_PYTHON", ""))
+    mktempdir() do folder
+        file(name) = joinpath(folder, name)
+        if compiler !== nothing
+            write(file("line.cpp"), cpp)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -DRK_CPP_MATVEC_LOOP $(file("line.cpp")) -o $(file("line.so"))`)
+            slopes = zeros(5)
+            GC.@preserve q X y slopes begin
+                inputs = Ref((pointer(q), Int64(5), pointer(X), Int64(3), Int64(5), pointer(y), Int64(3)))
+                outputs = Ref((pointer(slopes), Int64(5), Int64(0)))
+                library = Libc.Libdl.dlopen(file("line.so"))
+                @test ccall(Libc.Libdl.dlsym(library, :line_slope), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, outputs) == 0
+                Libc.Libdl.dlclose(library)
+            end
+            @test slopes ≈ right
+        end
+        if python !== nothing
+            write(file("line.py"), jax, "\nimport jax\njax.config.update('jax_enable_x64', True)\n",
+                "slope = line_slope(jnp.array($q), jnp.array($(collect.(eachrow(X)))), jnp.array($y))[1]\nprint(*slope.tolist())\n")
+            @test parse.(Float64, split(read(`$python $(file("line.py"))`, String))) ≈ right
+        end
+    end
+end
+
+# A shader computes with 32 bits.
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "the way back through a small matrix, in WebGPU" begin
+    g = gradient_kernel(Shorter.line32; active = :q)
+    q, X, y = Float32[0.2, -0.3, 0.1, 0.4, -0.1], Float32[0.25 * mod(i + 3j, 4) - 0.1 * mod(i * j, 7) for i in 1:3, j in 1:5], Float32[0.7, -0.2, 0.5]
+    source = wgsl_source(g, q, X, y)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; q, X, y), 1)
+        @test all(iszero, got["failures"]) && isapprox(got["q_bar"], transpose(X) * (y - X * q); rtol = 1e-5)
+        @test only(got["lp"]) ≈ -sum(abs2, y - X * q) / 2 rtol = 1e-5
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
     end
 end

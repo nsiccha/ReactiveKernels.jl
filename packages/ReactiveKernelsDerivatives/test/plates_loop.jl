@@ -3,9 +3,9 @@
 
 module LoopedPlates
 using ReactiveKernels
-using ReactiveKernels: _rk_logrising as logrising
+using ReactiveKernels: _input_check, _rk_logrising as logrising
 using LogExpFunctions: logaddexp
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, student_t
 const V, M = Vector{Float64}, Matrix{Float64}
 
 # Each cell decides; `log` of a negative number throws on the side not taken.
@@ -53,6 +53,19 @@ end
         log(sum(parts))
     end
     lp::Float64 = sum(cells)
+end
+# The loop over `q` keeps each `exp` for the way back.
+@kernel exponentials(q::V, y::V) = begin
+    cells = plate(y) do yi
+        parts = plate(q) do m
+            exp(m * yi)
+        end
+        sum(parts)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel exponential_of_numbers(a::Float64, b::Float64) = begin
+    lp::Float64 = exp(a) * b
 end
 # `logaddexp` of two numbers has steps of its own for its two shares.
 @kernel joined(q::V, y::V) = begin
@@ -348,6 +361,137 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# The law checks its standardized value in the cell: always a `Float64`.
+@kernel checked_law(q::V, y::V) = begin
+    weights = plate(q) do qi
+        student_t(3.0, 0.0, 1.0).logpdf(qi)
+    end
+    mu, sigma = q[1], exp(q[2])
+    cells = plate(y) do yi
+        student_t(4.0, mu, sigma).logpdf(yi)
+    end
+    lp::Float64 = sum(weights) + sum(cells)
+end
+# Checks that ask for the number itself: of data, of what a gradient flows through, and of
+# what all cells share.
+positive(x) = x > 0 || throw(DomainError(x, "not positive"))
+@kernel checked_data(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            _input_check(positive, yi)
+            log(yi) * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel checked_product(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            t = yi * q[1]
+            _input_check(positive, t)
+            log(t) + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel checked_once(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            _input_check(positive, q[1])
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+# Calls that nobody reads. The first needs the row's own entry, which is there. The second
+# needs that of another array at the same position, which may be too short. `@plate for`
+# makes that array one of the plate's own, and asks for one length before the first row.
+@kernel unread_own_entry(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            abs(yi)
+            yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_entry_of_another(q::V, y::V, w::V) = begin
+    cells = plate(eachindex(y), y) do i, yi
+        begin
+            t = w[i]
+            abs(t)
+            yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_entry_by_index(q::V, y::V, w::V) = begin
+    @plate for i in eachindex(y)
+        cells[i] = begin
+            t = w[i]
+            abs(t)
+            y[i] > 0 ? log(y[i]) * q[1] : q[2]^2 * y[i]
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+# These throw where the kernel does.
+@kernel unread_check(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            positive(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_check_of_a_product(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            positive(yi * q[1])
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_root(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            sqrt(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+root_and_double(x) = (sqrt(x), 2x)
+@kernel unread_tuple(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            root_and_double(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_shared_check(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            positive(q[1])
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+# One that cannot fail.
+@kernel unread_and_safe(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            isfinite(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
 # All cells take one side of the outer branch, and in the other each decides.
 @kernel sides(q::V, y::V) = begin
     s = q[2]
@@ -388,6 +532,15 @@ end
     end
     lp::Float32 = sum(cells)
 end
+@kernel exponentials(q::Vector{Float32}, y::Vector{Float32}) = begin
+    cells = plate(y) do yi
+        parts = plate(q) do m
+            exp(m * yi)
+        end
+        sum(parts)
+    end
+    lp::Float32 = sum(cells)
+end
 end
 end # module
 
@@ -409,6 +562,7 @@ end # module
     X = [sin(0.3i * j) for i in 1:3, j in 1:3]
     check(L.matrix_reads, reshape(toy(9, 0.4), 3, 3), X, [1, 3, 3, 2], [2, 1, 1, 3]; name = "entries of matrices")
     check(L.mixture, toy(3, 0.4), y; name = "a plate in a plate, under `log`")
+    check(L.exponentials, toy(3, 0.4), y; name = "a plate in a plate, `exp` of a product")
     check(L.ragged, toy(3, 0.4), [[0.2, 0.7], Float64[], [-1.2]]; name = "rows of different lengths")
     check(L.grouped_reads, q, [[1, 3], [2], Int[], [3, 3, 7]], y; name = "groups of rows",
         # The way back keeps the index `1 + i % 2` of every row, and JavaScript has no `zeros(Int, n)`.
@@ -420,6 +574,37 @@ end # module
     groups = [[0.2, 0.7], Float64[], [-1.2]]
     check(L.shared_in_a_group, [0.4, -0.2, 0.5], groups; name = "shared work in a group")
     check(L.log_of_a_group, [0.3, -0.2], [[0.2, 0.7], [0.1], [-1.2]]; name = "`log` of the sum of a group")
+    check(L.checked_law, q, y; name = "a check that always passes")
+    # It leaves nothing behind, where one that can fail stays in the loop.
+    written(kernel) = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+    @test !occursin("_input_check", written(L.checked_law)) && occursin("_input_check", written(L.checked_data))
+    check(L.unread_own_entry, q, y; name = "a call that nobody reads and that needs the row's entry")
+    @test !occursin("abs", written(L.unread_own_entry)) && !occursin("check", written(L.unread_own_entry))
+    for (kernel, stays, E) in ((L.unread_entry_of_another, true, BoundsError), (L.unread_entry_by_index, false, DimensionMismatch))
+        check(kernel, q, y, reverse(y); name = "a call that nobody reads and that needs an entry of another array", js = false)
+        @test occursin("abs", written(kernel)) == stays
+        native, short = prepare(kernel; want = :lp), y[1:end-1]
+        expected = try native(q, y, short) catch e; e end
+        @test expected isa E
+        for want in ((:lp, :q_bar), :q_bar)
+            @test_throws expected prepare(gradient(kernel); want)(q, y, short)
+        end
+    end
+    check(L.unread_and_safe, q, y; name = "a call that nobody reads and that cannot fail")
+    @test !occursin("for ", written(L.unread_and_safe)) && !occursin("isfinite", written(L.unread_and_safe))
+    for (name, wrong) in ((:checked_data, y), (:checked_product, y), (:checked_once, nothing), (:unread_check, y),
+            (:unread_check_of_a_product, y), (:unread_root, y), (:unread_tuple, y), (:unread_shared_check, nothing))
+        kernel, good = getglobal(L, name), abs.(y)
+        check(kernel, q, good; name = "a check that can fail: $name", js = false)
+        g, native = prepare(gradient(kernel)), prepare(kernel; want = :lp)
+        # The error of the kernel itself, whichever input is wrong.
+        args = wrong === nothing ? (-q, good) : (q, wrong)
+        expected = try native(args...) catch e; e end
+        @test expected isa DomainError
+        @test_throws expected g(args...)
+        # Without a cell nothing is checked.
+        @test native(args[1], Float64[]) == 0 && g(args[1], Float64[]) == (0.0, [0.0, 0.0])
+    end
     check(L.counts, q, [UInt8[200, 2, 255], UInt8[], UInt8[3]], Int32[3, 70_000, -2]; name = "whole numbers of few bits", js = false)
     check(L.lazy, q, [0.4]; name = "a branch, one cell")
     check(L.Single.lazy, Float32.(q), Float32.(y); name = "a branch, Float32", tolerance = 1.0f-5, js = false, steps = 1e-2)
@@ -456,7 +641,7 @@ end # module
     check(L.regression_first, q, rows, y; name = "a first array with a gradient")
     @test_throws DimensionMismatch prepare(gradient(L.regression))(q, rows, y[1:6])
     many = toy(1000, 0.7)
-    for kernel in (:lazy, :active_condition, :shared, :read_twice, :one_scale, :one_log_scale)
+    for kernel in (:lazy, :active_condition, :shared, :read_twice, :one_scale, :one_log_scale, :mixture)
         @test bytes_of_many(getglobal(L, kernel), q, many) == 0
     end
     @test bytes_of_many(L.weighted, q, many, many) == 0
@@ -504,6 +689,30 @@ end # module
     source = join((string(r.source) for r in plan(gradient(L.ragged)).recipes), "\n")
     @test count("zeros(", source) == 1
 end
+@testset "`exp` of a number, $T" for (T, kernel, points) in (
+        (Float64, LoopedPlates.exponentials, [709.0, 709.78, 710.0, -708.5, -740.0, -745.0, -746.0, Inf, -Inf, NaN, 0.0, -0.0]),
+        (Float32, LoopedPlates.Single.exponentials, Float32[88.0, 88.72, 89.0, -87.5, -103.0, -104.0, Inf, -Inf, NaN, 0.0, -0.0]))
+    g = gradient(kernel)
+    # By this name a loop that fills an array has the core's own under `prepare_nonallocating`
+    # too, where Julia's stays a call.
+    source = join((string(r.source) for r in plan(g).recipes), "\n")
+    @test count("exp(", source) == 1 == count("_native_exp(", source)
+    # Overflow, subnormal results, underflow: Julia's `exp` of one part, and of 16 the density's,
+    # up to the order they are added in: at -708.5 that moves the total by 2.2 `eps`.
+    for x in points, parts in (1, 16)
+        q, y = fill(x, parts), T[1]
+        for (value, slopes) in (prepare(g)(q, y), prepare_nonallocating(g, q, y)(q, y))
+            @test isequal(value, parts == 1 ? exp(x) : prepare(kernel; want = :lp)(q, y)) || parts == 16 && isapprox(value, 16 * exp(x); rtol = 4eps(T))
+            @test all(isequal(exp(x)), slopes)
+        end
+    end
+end
+# C++ does not know the name that a dotted `exp` has. It prints one result at a time.
+@testset "`exp` of a number in C++" begin
+    g = gradient_kernel(LoopedPlates.exponential_of_numbers; active = (:a, :b))
+    @test occursin("std::exp(", ReactiveKernels.cpp_source(extract(g; want = :a_bar)))
+end
+check_webgpu("`exp` of a number", LoopedPlates.Single.exponentials, Float32.(toy(3, 0.4)), Float32.(toy(7, 0.7)))
 check_webgpu("a branch that each cell decides", LoopedPlates.Single.lazy, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
 check_webgpu("a branch that all cells share", LoopedPlates.Single.sides, [0.3f0, 0.2f0], Float32.(toy(7, 0.7)))
 check_webgpu("a branch that all cells share, the other side", LoopedPlates.Single.sides, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))

@@ -3,10 +3,24 @@
 # cells do not depend on each other, so that their sums may add up in any order, as
 # in the core's own loop for a plate.
 
-"What `definitions` says of the position of a loop whose passes may run in any order."
-struct AnyOrder end
-any_order!(b::Builder, l::Loop) = (b.definitions[l.position] = AnyOrder(); l)
+"""
+What `definitions` says of the position of a loop over all entries of `arrays`, whose
+passes may run in any order.
+"""
+struct AnyOrder
+    arrays::Vector{Symbol}
+end
 any_order(b::Builder, l::Loop) = get(b.definitions, l.position, nothing) isa AnyOrder
+"""
+Whether the step reads an entry that is there in every pass of such a loop. The `getindex` of
+an array type of the author's or of a package's can throw for it all the same.
+"""
+reads_own_entry(b::Builder, s) = false
+function reads_own_entry(b::Builder, s::Statement)
+    s.f === getindex && !s.dotted && length(s.args) == 2 && s.args[2] isa Symbol || return false
+    over = get(b.definitions, s.args[2], nothing)
+    over isa AnyOrder && s.args[1] in over.arrays && !any(is_read, named_in(b.types[s.args[1]]))
+end
 
 "The expression `loop` that `l` has become, or what is written in its place."
 arranged(b::Builder, l::Loop, loop::Expr) = any_order(b, l) ? sides_apart(loop) : loop
@@ -23,10 +37,19 @@ end
 const SIMD = Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
 
 """
-The statement `x` of a region, without the marker if it writes into an array: the
-core would then allocate that array in every call.
+The statement `x` of a region, without the marker if it writes into an array or makes
+one: the core would then allocate that array in every call.
 """
-marked(x::Expr) = any_part(a -> a.head in (:(=), :(+=)) && Meta.isexpr(a.args[1], :ref), x) ? unmarked(x) : x
+marked(x::Expr) = any_part(uses_memory, x) ? unmarked(x) : x
+# `a[i] = value`, `add_at!(a, row, k, :)`, and `sin.(row)`, `row .* row` or `copy(row)`, which are arrays of their own.
+function uses_memory(x::Expr)
+    x.head === :call || return x.head in (:(=), :(+=)) && Meta.isexpr(x.args[1], :ref) || x.head === :. && Meta.isexpr(x.args[end], :tuple)
+    # A function stands there as a plain name if it means the same in the author's module.
+    f = x.args[1]
+    name = f isa GlobalRef ? f.name : f isa Function ? nameof(f) : f
+    name isa Symbol || return false
+    Base.isoperator(name) ? startswith(String(name), '.') : endswith(String(name), '!') || any(g -> nameof(g) === name, MAKES_ARRAY)
+end
 unmarked(x) = x
 unmarked(x::Expr) = Expr(x.head, (unmarked(a) for a in x.args if a != SIMD)...)
 any_part(f, x) = false

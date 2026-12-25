@@ -743,7 +743,9 @@ end
         (:normal_for_all, [0.5, 2.5, -1.0]), (:normal_for_all_weighted, [0.5, 2.5, -1.0]),
         (:normal_for_all_in_steps, [0.5, 2.5, -1.0]), (:normal_for_all_in_helpers, [0.5, 2.5, -1.0]), (:normal_for_all_in_a_helper, [0.5, 2.5, -1.0]),
         (:normal_for_all_named, [0.5, 2.5, -1.0]), (:normal_for_all_twice, [0.5, 2.5, -1.0]), (:sum_written_out, [0.5, 2.5, -1.0]), (:sum_named_again, [0.5, 2.5, -1.0]), (:sum_in_another, [0.5, 2.5, -1.0]), (:sum_beside_it, [0.5, 2.5, -1.0]),
-        (:sum_step_of_it, [0.5, 2.5, -1.0]), (:sum_chained, [0.5, 2.5, -1.0]), (:sum_of_a_total, [0.5, 2.5, -1.0]), (:sum_step_in_the_graph, [0.5, 2.5, -1.0]),
+        (:sum_step_of_it, [0.5, 2.5, -1.0]), (:sum_chained, [0.5, 2.5, -1.0]), (:sum_of_a_total, [0.5, 2.5, -1.0]),
+        (:sum_in_an_arm, [0.5, 2.5, -1.0]), (:named_sum_in_an_arm, [0.5, 2.5, -1.0]), (:sum_in_an_arm_of_a_helper, [0.5, 2.5, -1.0]),
+        (:sum_in_an_arm_by_the_data, [0.5, 2.5, -1.0]), (:sum_step_in_the_graph, [0.5, 2.5, -1.0]),
         (:normal_for_a_matrix, [0.5, 2.5, -1.0]),
         (:weighted_in_a_helper, [0.5, 2.5, -1.0]), (:rows_weighted_in_a_helper, [0.5, 2.5, -1.0]), (:squares_in_a_helper, [0.5, 2.5, -1.0]),
         (:sum_chained_in_a_helper, [0.5, 2.5, -1.0]), (:sum_of_a_block, [0.5, 2.5, -1.0]),
@@ -845,6 +847,61 @@ end
     # values than to add them up, the steps stay array by array.
     @test !any(name -> occursin("for ", written(name)), (:normal_for_a_matrix, :normal_with_a_known_scale,
         :normal_for_all_weighted, :normal_for_all_named))
+end
+# The loop took the steps of the array away, and nothing made it any more for a statement
+# that was called whole after all.
+@testset "laws of many observations: `$name` reads the array whose sum it takes" for name in (:beside_a_global, :of_a_law,
+        :whole_number, :in_a_scan, :after_a_softplus, :after_a_sum_of_exps, :shared_by_cells, :shared_beside_a_loop, :shared_and_called)
+    for q in ([1.3, 0.8], [0.6, 2.0]), y in ([1.5, 2.5, -1.0], [4.0, 0.5, 0.25])
+        compare(getglobal(Laws.SumsBeforeACall, name), q, y)
+    end
+    # The global of the module is one only as long as the array has this name.
+    name === :beside_a_global &&
+        @test occursin("chosen_2", string(code_expr(gradient_kernel(Laws.SumsBeforeACall.beside_a_global; active = :q))))
+end
+# Below all of it: a program that reads a name of ours without a value is never handed out.
+@testset "a gradient that reads what no line assigns is refused" begin
+    RKD = ReactiveKernelsDerivatives
+    function lines(ls...; names = (:a, :b, :c, :k))
+        b = RKD.Builder(Main)
+        union!(b.used, names)
+        there = Set{Symbol}((:a,))
+        foreach(x -> RKD.only_assigned_line!(b, there, x), ls)
+        there
+    end
+    lost = "which no line before it assigns"
+    @test_throws lost lines(:(b = a + c))
+    @test_throws lost lines(:(b = a + b))
+    @test_throws lost lines(:(b = c.x), :(c = a))
+    @test_throws lost lines(:(a[c] = 1.0))
+    @test_throws lost lines(:(a[1] += b))
+    @test_throws lost lines(:(b = f.(a, c)))
+    @test_throws lost lines(:(b = (; x = c)))
+    @test_throws lost lines(:(b = f(a; dims = c)))
+    @test_throws lost lines(:(b = if a; c = 1; c else 2 end), :(b = c))
+    # A name inside one line has no value in the next, whatever the block it stands in.
+    @test_throws lost lines(:(b = begin c = a; c + 1 end), :(k = c))
+    @test_throws lost lines(:(b = if a; c = 1; c else c = 2; c end), :(k = c))
+    @test_throws lost lines(:(b = begin k = (if a; c = 1 else 2 end); c end))
+    @test_throws lost lines(Expr(:for, :(k = 1:3), :(c = k)), :(b = c))
+    @test_throws lost lines(Expr(:for, :(k = 1:c), :(b = k)))
+    # What has a value, or is no name of ours.
+    @test lines(:(b = a), :(c = b)) == Set((:a, :b, :c))
+    @test lines(:((b, c) = if a; (1, 2) else (3, 4) end), :(k = b + c)) == Set((:a, :b, :c, :k))
+    @test lines(:(b = begin k = (if a; c = 1 else c = 2 end); c + k end)) == Set((:a, :b))
+    @test lines(:(b = begin c = 0.0; $(Expr(:for, :(k = 1:3), :(c = c + a[k]))); c end), :(k = b)) == Set((:a, :b, :k))
+    @test lines(:(b = f(a.c, y; k = 2)), :(c = (; k = a)), :(k = $(QuoteNode(:k)))) == Set((:a, :b, :c, :k))
+end
+@testset "taking steps back leaves those that stood there, whatever was taken away in between" begin
+    b = ReactiveKernelsDerivatives.Builder(Main)
+    one, two, three = (ReactiveKernelsDerivatives.Written(n, 1.0, false) for n in (:one, :two, :three))
+    append!(b.steps, (one, two))
+    before = ReactiveKernelsDerivatives.mark(b)
+    for left in (Any[one], Any[one, three], Any[three, three, three])
+        copy!(b.steps, left)
+        ReactiveKernelsDerivatives.take_back!(b, before)
+        @test length(b.steps) == 2 && b.steps[1] === one && b.steps[2] === two
+    end
 end
 @testset "laws of many observations: a value that runs over an array is not handed on again for it" begin
     # Two such steps around the density made its pass six times slower.

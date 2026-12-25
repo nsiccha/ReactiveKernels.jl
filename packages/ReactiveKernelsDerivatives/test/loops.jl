@@ -3,7 +3,7 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
-import Enzyme
+import Enzyme, ReactiveKernelsJS
 
 # Two functions of one maker have one name, and neither a name of its own in a module.
 module Twice
@@ -21,12 +21,21 @@ const KERNELS = Dict{Symbol,KernelSpec}(name => KernelSpec(
         :overwritten => :(begin x = 2 .* q; e = exp.(x); total = 0.0; for i in eachindex(q); total += sum(log.(e)) * fs.a(y[i]); w = identity(x); w[i] = 3; end; total + q[1] * fs.b(y[1]) end),
         :complex_type => :(begin total = 0.0; for i in eachindex(q); total += q[i] * real(convert(eltype(z), 0.1)); end; total end),
         :tuple_type => :(begin total = 0.0; for i in eachindex(q); p::Pair_ = (view(y, 1:i), q[1]); total += sum(p[1]) * p[2] * q[i]; end; total end)))
+# The step of a scan is written twice as well.
+KERNELS[:after_scan] = KernelSpec(:(after_scan(q::Vector{Float64}, y::Vector{Float64}, z::Vector{ComplexF32}) = begin
+    x = scan(q, y; init = 0) do s, qi, yi
+        new = s + qi * fs.a(yi)
+        (new, new)
+    end
+    lp::Float64 = sum(x) + q[1] * fs.b(y[1])
+end); mod = @__MODULE__, bindings = (; fs))
 end
 
 module LoopKernels
 using ReactiveKernels
 using ReactiveKernels: rk_log1pexp, _vector_log
 using LinearAlgebra: cholesky, Symmetric, I as unit
+using LogExpFunctions: logistic
 const V, I, M = Vector{Float64}, Vector{Int}, Matrix{Float64}
 
 # --- sums over the passes: value and gradient come from one loop ---
@@ -53,6 +62,120 @@ end
         end
         s
     end
+end
+@kernel squares_only(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += (y[t] / sigma)^2; end; s; end
+end
+@kernel squares_only32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    sigma = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); s += (y[t] / sigma)^2; end; s; end
+end
+@kernel half_squares(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel half_squares32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    sigma = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel steep_sigma(q::V, y::V) = begin
+    sigma = 1e300 * q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel observed_ar1_32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    mu = q[1]
+    phi = tanh(q[2])
+    sigma = exp(q[3])
+    lp::Float32 = begin
+        s = 0f0
+        for t in 2:length(y)
+            z = (y[t] - mu - phi * (y[t-1] - mu)) / sigma
+            s += -z^2 / 2 - log(sigma)
+        end
+        s
+    end
+end
+@kernel square_in_a_branch(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); z = y[t] / sigma; s += z > 0 ? z^2 : z * y[t]; end; s; end
+end
+@kernel square_and_product(q::V, y::V, w::Float64) = begin
+    a = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); v = y[t]; s += a * (v * (v / w)) - v^2; end; s; end
+end
+@kernel square_and_quotient(q::V, y::V, w::Float64) = begin
+    a = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); v = y[t]; s += a * v / w * v - v^2; end; s; end
+end
+@kernel square_and_quotient32(q::Vector{Float32}, y::Vector{Float32}, w::Float32) = begin
+    a = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); v = y[t]; s += a * v / w * v - v^2; end; s; end
+end
+@kernel square_in_exp(q::V, y::V, w::Float64) = begin
+    a = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); v = y[t]; s += a * (v * (v / w)) + exp(-v^2); end; s; end
+end
+@kernel half_squares_two_sizes(q::Vector{Float32}, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel square_after_start(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 1e12; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2; end; s; end
+end
+@kernel square_and_log(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(y[t] / sigma)^2 / 2 - log(sigma); end; s; end
+end
+@kernel square_asked(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); z = y[t] / sigma; s += -z^2 / 2 + (z > 1 ? 1.0 : 0.0); end; s; end
+end
+@kernel square_handed_on(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; last = 0.0; for t in 1:length(y); z = y[t] / sigma; s += -z^2 / 2 + last; last = z; end; s; end
+end
+@kernel square_stored(q::V, y::V) = begin
+    sigma = q[1]
+    zs = begin; out = zeros(length(y)); for t in 1:length(y); z = y[t] / sigma; out[t] = z^2 / 2 + z; end; out; end
+    lp::Float64 = -sum(zs)
+end
+@kernel half_squares_true(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(true * (y[t] / sigma)^2) / 2; end; s; end
+end
+@kernel half_squares_unsigned(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s -= (y[t] / sigma)^2 / UInt64(2); end; s; end
+end
+@kernel half_squares_pi(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(π * (y[t] / sigma)^2) / 2; end; s; end
+end
+@kernel halves_times(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -0.5 * (y[t] / sigma)^2; end; s; end
+end
+@kernel half_squares_in_columns(q::V, Y::M) = begin
+    lp::Float64 = begin
+        total = 0.0
+        for g in 1:size(Y, 2)
+            sigma = exp(q[g])
+            s = 0.0
+            for t in 1:size(Y, 1); s += -(Y[t, g] / sigma)^2 / 2; end
+            total += s * q[1]
+        end
+        total
+    end
+end
+@kernel weighted_ratio(q::V, y::V, w::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += w[t] * (y[t] / sigma); end; s; end
+end
+@kernel weighted_ratio32(q::Vector{Float32}, y::Vector{Float32}, w::Vector{Float32}) = begin
+    sigma = q[1]
+    lp::Float32 = begin; s = 0f0; for t in 1:length(y); s += w[t] * (y[t] / sigma); end; s; end
 end
 # The cotangent of the sum depends on the sum, and there are two sums.
 @kernel log_of_sum(q::V, y::V) = begin
@@ -657,6 +780,158 @@ end
     t * q[3]
 end
 
+# The sum goes on in both arms, and a loop inside the loop adds to it.
+@kernel sum_in_arms(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            if y[t] > 0
+                s += log1p(exp(q[1] * y[t]))
+            else
+                s -= q[2] * y[t]^2
+            end
+        end
+        s
+    end
+end
+@kernel sum_in_loops(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            for j in 1:2
+                s += sin(q[j] * y[t])
+            end
+        end
+        s
+    end
+end
+# The arms read the sum itself as well, so that it is no mere sum.
+@kernel sum_read_in_arms(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.1
+        for t in eachindex(y)
+            s = y[t] > 0 ? s + q[1] * y[t] : s + q[2] * s
+        end
+        s
+    end
+end
+# An index and a condition that the reverse needs again.
+@kernel index_again(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = 0.1
+        for t in eachindex(y)
+            x = tanh(q[rem(t, 2) + 1] * x + y[t])
+        end
+        x
+    end
+end
+@kernel condition_again(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = 0.1
+        for t in eachindex(y)
+            x = exp(x) > y[t] ? q[1] * x + y[t] : sin(q[2] * x)
+        end
+        x
+    end
+end
+# What the condition was to be computed from is needed elsewhere too.
+@kernel condition_shares(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = 0.1
+        for t in eachindex(y)
+            v = 2 * y[t]
+            large = v + exp(x) > 1
+            w = v + 3
+            x = large ? tanh(q[1] * x * w) : sin(q[2] * x)
+        end
+        x
+    end
+end
+# A slope that goes on as a product, with a difference and beside another reader.
+@kernel slope_in_factors(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = q[1], 0.0
+        for t in eachindex(y)
+            r = y[t] - x
+            s -= r^2 / 2 - x * y[t]
+            x = q[2] * x + q[1]
+        end
+        s
+    end
+end
+# Two loops write the same entries: what the first one wrote has no part in the sum
+# of the second.
+@kernel written_twice(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(length(y))
+        s = 0.0
+        for t in eachindex(y)
+            x[t] = sin(q[1] * y[t])
+        end
+        for t in eachindex(y)
+            s += x[t]^2
+        end
+        for t in eachindex(y)
+            x[t] = q[2] * y[t]
+        end
+        for t in eachindex(y)
+            s += x[t] * y[t]
+        end
+        s
+    end
+end
+@kernel around_the_mean(q::V, y::V) = begin
+    phi = tanh(q[2])
+    lp::Float64 = begin
+        x, s = q[1], 0.0
+        for t in eachindex(y)
+            x = q[1] + phi * (x - q[1]) + y[t]
+            s -= (y[t] - x)^2 / 2
+        end
+        s
+    end
+end
+# Two branches with one condition. The second one reads an entry that is written between them.
+@kernel branch_before_write(q::V, y::V) = begin
+    lp::Float64 = begin
+        z, s = zeros(length(y)), 0.0
+        for t in eachindex(y)
+            up = y[t] > 0
+            u = q[1] * y[t]
+            v = q[2] + y[t]
+            s += up ? u : v
+            z[t] = y[t]^2
+            s += up ? z[t] * q[1] : q[2]
+        end
+        s
+    end
+end
+@kernel write_before_branches(q::V, y::V) = begin
+    lp::Float64 = begin
+        z, s = zeros(length(y)), 0.0
+        for t in eachindex(y)
+            z[t] = y[t]^2
+            up = y[t] > 0
+            u = q[1] * y[t]
+            v = q[2] + y[t]
+            s += up ? u : v
+            s += up ? z[t] * q[1] : q[2]
+        end
+        s
+    end
+end
+# What the loop carries is part of the result, so its slope starts as 1.
+@kernel carried_result(q::V, y::V) = begin
+    phi = tanh(q[2])
+    lp::Float64 = begin
+        x, s = q[1], 0.0
+        for t in eachindex(y)
+            x = q[1] + phi * (x - q[1]) + y[t]
+            s -= (y[t] - x)^2 / 2
+        end
+        s + x
+    end
+end
 # Names set in the arms, one of which throws, and a check in every pass.
 @kernel checks_in_loop(q::V, y::V) = begin
     lp::Float64 = begin
@@ -822,6 +1097,26 @@ end
     end
 end
 
+# In Julia `*(A)` is the matrix itself, and `+x` a copy.
+@kernel same_matrix(q::V) = begin
+    lp::Float64 = begin
+        w = zeros(2, 2)
+        v = *(w)
+        w[1, 2] = q[1] * 3
+        sum(v) + q[2]
+    end
+end
+@kernel copied_vector(q::V, y::V) = begin
+    lp::Float64 = begin
+        w = q .* 2.0
+        v = +w
+        for t in eachindex(y)
+            w[1] = w[1] * y[t]
+        end
+        sum(abs2, v)
+    end
+end
+
 # --- whole numbers ---
 
 @kernel counted(theta::Float64, y) = begin
@@ -838,6 +1133,42 @@ end
         s = 0.0
         for t in 1:length(y)
             s += theta * y[t] * z[t]
+        end
+        s
+    end
+end
+@kernel two_sizes(q::Vector{Float32}, y::V) = begin
+    mu, sigma = q[1], q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += -((y[t] - mu) / sigma)^2 / 2
+        end
+        s
+    end
+end
+@kernel small_factor(q::Vector{Float32}, y::V) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * (1e-60 * y[t]); end; s; end
+end
+@kernel small_divisor(q::Vector{Float32}, y::V) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * (y[t] / 1e-60); end; s; end
+end
+@kernel small_addend(q::Vector{Float32}, y::V, sigma::Float32) = begin
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] / sigma * (y[t] + 1e-60); end; s; end
+end
+@kernel small_total(q::Vector{Float32}, y::V) = begin
+    total::Float64 = begin; s = 0.0; for t in 1:length(y); s += q[1] * y[t]; end; s; end
+    lp::Float64 = 1e-60 * total
+end
+@kernel two_shares(q::Vector{Float32}, y::V, z::V) = begin
+    w = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += (w * y[t] + (1 - w) * z[t]) * 1e-60; end; s; end
+end
+@kernel two_sizes_of_numbers(mu::Float32, sigma::Float32, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y)
+            s += -((y[t] - mu) / sigma)^2 / 2
         end
         s
     end
@@ -1065,6 +1396,123 @@ end
         s
     end
 end
+# What `similar` and `zero` give has the size of their argument, and nothing of its values.
+@kernel fills_similar(q::V, x::V) = begin
+    lp::Float64 = begin
+        w, s = similar(q), 0.0
+        for t in eachindex(x)
+            for j in eachindex(w)
+                w[j] = q[j] * x[t]
+            end
+            s += sin(sum(w))
+        end
+        s
+    end
+end
+@kernel fills_zero(q::V, x::V) = begin
+    lp::Float64 = begin
+        w = zero(q)
+        for j in eachindex(w)
+            w[j] = q[j]^2 * x[1]
+        end
+        sum(w)
+    end
+end
+@kernel fills_a_matrix(q::V, X::Matrix{Float64}) = begin
+    lp::Float64 = begin
+        W = similar(X)
+        for j in 1:size(X, 2), i in 1:size(X, 1)
+            W[i, j] = q[1] * X[i, j]^2 + q[2]
+        end
+        sum(W)
+    end
+end
+# Two calls of the same text are two arrays.
+@kernel two_similar(q::V, x::V) = begin
+    lp::Float64 = begin
+        a, c = similar(q), similar(q)
+        for j in eachindex(q)
+            a[j] = q[j] * x[1]
+            c[j] = q[j]^2
+        end
+        sum(a .* c)
+    end
+end
+@kernel fills_sized(q::V, x::V) = begin
+    lp::Float64 = begin
+        w, s = similar(q, length(x)), 0.0
+        for i in eachindex(w)
+            w[i] = q[1] * x[i]^2 + q[2]
+        end
+        for i in eachindex(w)
+            s += sin(w[i]) * w[1]
+        end
+        s
+    end
+end
+@kernel fills_sized_matrix(q::V, x::V) = begin
+    lp::Float64 = begin
+        W = similar(q, Float64, 2, length(x))
+        for j in 1:size(W, 2), i in 1:size(W, 1)
+            W[i, j] = q[i] * x[j]
+        end
+        sum(abs2, W)
+    end
+end
+# The way back asks a matrix that the pass writes into for its axes again.
+@kernel fills_by_axes(q::V, x::V) = begin
+    lp::Float64 = begin
+        W = zeros(2, length(x))
+        for j in axes(W, 2), i in axes(W, 1)
+            W[i, j] = q[i] * x[j]^2
+        end
+        sum(abs2, W)
+    end
+end
+# These stay as they are written.
+@kernel sized_as_another(q::V, x::V) = begin
+    lp::Float64 = begin
+        w, s = similar(q, size(x)), 0.0
+        for i in eachindex(w)
+            w[i] = q[1] * x[i]
+        end
+        for i in eachindex(w)
+            s += w[i]^2
+        end
+        s
+    end
+end
+@kernel zero_of_complex(q::V, z::Vector{ComplexF32}) = begin
+    lp::Float64 = begin
+        w, s = zero(z), 0.0
+        for i in eachindex(w)
+            s += q[1] * (real(w[i]) + i)
+        end
+        s
+    end
+end
+@kernel similar_of_complex(q::V, z::Vector{ComplexF32}) = begin
+    lp::Float64 = begin
+        w, s = similar(z), 0.0
+        for i in eachindex(w)
+            w[i] = z[i]
+        end
+        for i in eachindex(w)
+            s += q[1] * real(w[i])
+        end
+        s
+    end
+end
+@kernel similar_by_input(q::V) = begin
+    w = similar(q, round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(w)
+            s += q[2] * i
+        end
+        s
+    end
+end
 # A part of an array has the size of its index.
 @kernel beside_a_view(q::V, x::V) = begin
     mu = q[1] .+ view(q, 1:length(x)) .* x
@@ -1149,6 +1597,35 @@ end
         s
     end
 end
+@kernel range_by_input(q::V, x::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in 0.5:q[1]
+            s += t * q[2]
+        end
+        s
+    end
+end
+@kernel entry_by_input(q::V, x::V) = begin
+    part = [x[1:round(Int, q[1])], x][1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
+@kernel entry_by_position(q::V, x::V) = begin
+    part = [x[1:round(Int, q[1])], x][CartesianIndex(1)]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
 @kernel column_by_input(q::V, x::V) = begin
     part = zeros(round(Int, q[1]), 2)[:, 1]
     lp::Float64 = begin
@@ -1158,6 +1635,68 @@ end
         end
         s
     end
+end
+# The weights of a mixture, made before the loop: `1 - w` in the loop, with a name of its own
+# there or before the loop, and one that is `w` again, up to a number.
+@kernel weight_before(q::V, y::V) = begin
+    w = logistic(q[1])
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y); s += log(w * exp(-y[t]^2 / 2) + (1 - w) * exp(-(y[t] - q[2])^2 / 2)); end
+        s
+    end
+end
+@kernel weights_before(q::V, y::V) = begin
+    w = logistic(q[1])
+    v = 1 - w
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y); s += log(w * exp(-y[t]^2 / 2) + v * exp(-(y[t] - q[2])^2 / 2)); end
+        s
+    end
+end
+# One of the two slopes is the same in every pass.
+@kernel level_or_data(q::V, y::V) = begin
+    w = logistic(q[1])
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += w + (1 - w) * y[t]; end; s; end
+end
+# Both get the same slope, which has a part that is the same in every pass.
+@kernel level_twice(q::V, y::V) = begin
+    w = logistic(q[1])
+    v = 1 - w
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); z = w + y[t] - v; s += z * y[t] - z; end; s; end
+end
+# The number comes from outside both loops, and from the pass before.
+@kernel weights_in_loops(q::V, y::V) = begin
+    w = logistic(q[1])
+    lp::Float64 = begin
+        s, a = 0.0, w
+        for j in 1:3
+            u = j - w
+            r = 1 - a
+            for t in 1:length(y); s += log(w * exp(-y[t]^2 / 2) + u * exp(-(y[t] - q[2])^2 / 2)) + r * y[t] + a * sin(y[t]); end
+            a = a / 2 + u * q[2]
+        end
+        s
+    end
+end
+@kernel signs_before(q::V, y::V) = begin
+    a = q[1] * q[2]
+    b = -a
+    c = 3 - b
+    d = c - 1
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y); s += y[t] * exp(b / 3) + sin(c * y[t]) + d / (2 + cos(y[t])) + a * abs2(y[t]); end
+        s
+    end
+end
+# The same without a read of `a`, the number that both come from.
+@kernel origin_unread(q::V, y::V) = begin
+    a = q[1] * q[2]
+    b = -a
+    c = 3 - b
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += y[t] * exp(b / 3) + sin(c * y[t]); end; s; end
 end
 @kernel axis_by_input(q::V, x::V) = begin
     A = q[2] .* x
@@ -1176,7 +1715,20 @@ series(n, a = 0.7) = [sin(a * i) + cos(1.7i) / 2 for i in 1:n]
 const LENGTHS = (1, 2, 3, 20)
 # Each kernel with what the gradient is taken in, and its inputs for `n` passes or so.
 const LOOPS = [
+    (LK.weight_before, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.weight_before, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.weights_before, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.level_or_data, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.level_twice, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.weights_in_loops, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.weights_in_loops, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.signs_before, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.signs_before, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.origin_unread, :q, n -> ([0.3, -0.4], series(n))),
     (LK.observed_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n))),
+    # An entry is read in every pass and written over in some, also more than once.
+    (LK.written_around_the_sum, :q, n -> (series(n), [mod1(k^2, 3) for k in 1:n])),
+    (LK.carried_array, :q, n -> ([0.3 + n, -0.4],)),
     (LK.observed_walk, :q, n -> ([0.3], series(n))),
     (LK.observed_walk, :y, n -> ([0.3], series(n))),
     (LK.log_of_sum, :q, n -> ([0.3, -0.4], series(n))),
@@ -1220,6 +1772,30 @@ const LOOPS = [
     (LK.branch_in_loop, :y, n -> ([0.3, 0.4], series(n))),
     (LK.assigned_in_branch, :q, n -> ([0.3], series(n))),
     (LK.assigned_in_branch, :y, n -> ([0.3], series(n))),
+    (LK.sum_in_arms, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_in_arms, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_in_loops, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_in_loops, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_read_in_arms, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_read_in_arms, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.index_again, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.index_again, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_again, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_again, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_shares, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_shares, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.written_twice, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.written_twice, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.around_the_mean, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.around_the_mean, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.branch_before_write, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.branch_before_write, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.write_before_branches, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.write_before_branches, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.carried_result, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.carried_result, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.slope_in_factors, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.slope_in_factors, :y, n -> ([0.3, 0.4], series(n))),
     (LK.checks_in_loop, :q, n -> ([0.3, 0.4], series(n))),
     (LK.checks_in_loop, :y, n -> ([0.3, 0.4], series(n))),
     (LK.checks_inbounds, :q, n -> ([0.3, 0.4], series(n))),
@@ -1248,6 +1824,9 @@ const LOOPS = [
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
     ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
+    ((kernel, active, n -> (series(3, 0.4), series(n))) for active in (:q, :x), kernel in (LK.fills_similar, LK.fills_zero, LK.two_similar, LK.fills_sized, LK.fills_sized_matrix, LK.fills_by_axes))...,
+    (LK.fills_a_matrix, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
+    (LK.fills_a_matrix, :X, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
     (LK.beside_a_view, :q, n -> (series(n + 1, 0.4), series(n))),
     (LK.times_a_view, :q, n -> (series(3, 0.4), [series(n) cos.(series(n))])),
     (LK.over_a_column, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
@@ -1290,6 +1869,14 @@ const NOT_REUSED = (LK.checks_in_loop, LK.beside_a_ref)
     end
 end
 
+@testset "loops: an array under a second name" begin
+    value, slope = prepare(gradient_kernel(LK.same_matrix; active = :q, want = :lp))([0.3, 0.4])
+    @test value ≈ 1.3 && slope == [3.0, 1.0]
+    # The copy keeps 2q, whatever is written into `w`.
+    value, slope = prepare(gradient_kernel(LK.copied_vector; active = :q, want = :lp))([0.3, 0.4], [2.0, 1.5])
+    @test value ≈ 1.0 && slope ≈ [2.4, 3.2]
+end
+
 @testset "loops: no pass, and what is not a number" begin
     f(kernel, active) = prepare(gradient_kernel(kernel; active, want = :lp))
     none = Float64[]
@@ -1302,7 +1889,10 @@ end
     # The other loop of this one has three passes.
     @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
     @test f(LK.squared_later, :A)(zeros(0, 0), none, none) == (0.0, zeros(0, 0))
+    @test f(LK.over_a_column, :q)([0.3, 0.4], zeros(0, 2)) == (0.0, [0.0, 0.0])
+    @test f(LK.over_a_factor, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
     @test f(LK.times_first, :q)([0.3, 0.4, 0.5], none) == (0.0, zeros(3))
+    @test f(LK.carried_result, :q)([0.3, 0.4], none) == (0.3, [1.0, 0.0])
     # An infinite factor of a sum over no passes.
     @test f(LK.observed_ar1, :q)([0.3, 0.4, -800.0], [1.0]) == (0.0, zeros(3))
     y = series(5)
@@ -1327,6 +1917,40 @@ end
     @test near(value, reference, 1.0f-5) && near(slope, slopes, 1.0f-5)
 end
 
+# `z / sigma` is added up as `z`, which can be too small or too large for the 32 bits of
+# `mu` where the slope is not.
+@testset "loops: a parameter of 32 bits and data of 64" begin
+    g = gradient_kernel(LK.two_sizes; active = :q, want = :lp)
+    of_numbers = prepare(gradient_kernel(LK.two_sizes_of_numbers; active = (:mu, :sigma), want = :lp))
+    enzyme = ad_value_and_gradient_kernel(LK.two_sizes, AutoEnzyme(); active = :q, want = :lp)
+    density(mu, sigma, y) = -sum(abs2, (big.(y) .- mu) ./ big(sigma)) / 2
+    for (q, y) in ((Float32[0, 1f-30], fill(1e-80, 3)), (Float32[0, 1f30], fill(1e80, 3)), (Float32[0.3, 0.8], [1.0, 2.0, -0.5]))
+        # The density is a square in `mu`, so that a central difference has no error of its own.
+        h = big(sum(abs, y))
+        slope = Float32((density(q[1] + h, q[2], y) - density(q[1] - h, q[2], y)) / 2h)
+        reference = last(enzyme(q, y))
+        for run in (prepare(g), prepare_nonallocating(g, q, y))
+            slopes = last(run(q, y))
+            @test slopes isa Vector{Float32} && slopes[1] ≈ slope && isapprox(slopes, reference; rtol = 1.0f-5)
+        end
+        slopes = of_numbers(q[1], q[2], y)[2:3]
+        @test slopes isa NTuple{2,Float32} && slopes[1] ≈ slope && isapprox(slopes[2], reference[2]; rtol = 1.0f-5)
+    end
+    @test prepare(g)(Float32[0.3, 0.8], Float64[]) == (0.0, Float32[0, 0])
+    # Numbers in the source and what stands before the loop's result keep their 64 bits too.
+    for (kernel, slope, data...) in ((LK.small_factor, 3f-10, fill(1e50, 3)), (LK.small_divisor, 3f10, fill(1e-50, 3)),
+            (LK.small_total, 3f-10, fill(1e50, 3)), (LK.two_shares, 3f-10, fill(3e50, 3), fill(2e50, 3)), (LK.small_addend, 3f-30, zeros(3), 1f-30))
+        g = gradient_kernel(kernel; active = :q, want = :lp)
+        reference = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(Float32[2], data...))
+        # Enzyme takes the slope of `q[1] / sigma`, a number of 32 bits, in 32 bits.
+        @test only(reference) ≈ (kernel === LK.small_addend ? 0 : slope)
+        for run in (prepare(g), prepare_nonallocating(g, Float32[2], data...))
+            slopes = last(run(Float32[2], data...))
+            @test slopes isa Vector{Float32} && only(slopes) ≈ slope
+        end
+    end
+end
+
 @testset "scans: no step, one length, and whole numbers" begin
     f(kernel, active; types...) = prepare(gradient_kernel(kernel; active, want = :lp, types = (; types...)))
     none = Float64[]
@@ -1346,8 +1970,54 @@ end
     @test loops(LK.observed_ar1, :q) == 1
     @test loops(LK.observed_walk, :y) == 1
     @test loops(LK.smoothing, :q) == 2
+    # `-z^2 / 2` is in the density: the slope in `sigma` adds up `z^2` and divides once behind
+    # the loop. Where the density has no such product, `z / sigma` stays in the loop.
+    in_loop(kernel) = count(" / ", match(r"for .*?\n    end"s, source(kernel, :q)).match)
+    @test in_loop(LK.half_squares) == 2 && in_loop(LK.square_in_a_branch) == 2 && in_loop(LK.weighted_ratio) == 2
+    # The value's own sum serves for the slope, unless it starts elsewhere or holds more.
+    sums(kernel) = count(r"_sum\w* = 0", source(kernel, :q))
+    @test sums(LK.half_squares) == 0 && sums(LK.square_after_start) == 1 && sums(LK.square_and_log) == 1
     # An array written once for each entry is its own record.
     @test !occursin("_kept", source(LK.latent_ar1, :q))
+    # A sum goes on through the arms of a branch, whose condition is asked once in a
+    # pass, and through a loop inside.
+    for active in (:q, :y)
+        @test loops(LK.sum_in_arms, active) == 1
+        @test length(collect(eachmatch(r"\bif ", source(LK.sum_in_arms, active)))) == 1
+        @test loops(LK.sum_in_loops, active) == 2
+    end
+    @test loops(LK.sum_read_in_arms, :q) == 2
+    # No index and no `Bool` is kept, only the numbers that they come from.
+    @test !occursin(r"zeros\((Core\.)?(Int|Bool)", source(LK.index_again, :q) * source(LK.condition_again, :q))
+    # `log1p(exp(x))` and its slope share the exponential.
+    @test length(collect(eachmatch(r"\b(_native_)?exp\(", source(LK.sum_in_arms, :q)))) == 1
+    # What `phi * c` and `c` add up to in all passes takes one sum.
+    @test !occursin(r"_sum \+ \(", source(LK.around_the_mean, :q))
+    # The entries of a scan are written once each, so what they hand back is read where it is.
+    @test !occursin("copy(", source(LK.scan_ar1, :z))
+    # On the way back a product goes into the sum that reads it, the value stays as written.
+    @test occursin("muladd(", source(LK.slope_in_factors, :q))
+    # A slope that each pass multiplies last is carried as its two factors.
+    for kernel in (LK.around_the_mean, LK.carried_result)
+        @test occursin("_left", source(kernel, :q)) && occursin("_right", source(kernel, :q))
+    end
+    # Each way back goes behind its own branch, so each of the two runs once. The other four
+    # read an entry of `q` before the loop and add to one after it, if there is a pass.
+    @test length(collect(eachmatch(r"\bif ", source(LK.branch_before_write, :q)))) == 2 + 4
+    density, slope = split(source(LK.slope_in_factors, :q), "for back"; limit = 2)
+    @test !occursin("muladd", density) && occursin("muladd", slope)
+end
+
+@testset "loops: in JavaScript" begin
+    if ReactiveKernelsJS.default_node() !== nothing
+        for (kernel, q) in ((LK.observed_ar1, [0.3, 0.4, -0.2]), (LK.sum_in_arms, [0.3, 0.4]), (LK.index_again, [0.3, 0.4]),
+                (LK.condition_again, [0.3, 0.4]), (LK.slope_in_factors, [0.3, 0.4]), (LK.around_the_mean, [0.3, 0.4])), n in (0, 7)
+            g = gradient_kernel(kernel; active = :q, want = :lp)
+            value, slope = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, series(n))])).value
+            reference, slopes = prepare(g)(q, series(n))
+            @test near(value, reference, 1e-13) && near(slope, slopes, 1e-12)
+        end
+    end
 end
 
 @testset "loops: what is refused, and why" begin
@@ -1365,20 +2035,20 @@ end
     @test occursin("number of passes depends", message(LK.size_by_input))
     @test occursin("number of passes depends", message(LK.axis_by_input))
     @test occursin("number of passes depends", message(LK.size_under_a_dot))
-    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input)
+    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position, LK.similar_by_input)
         @test occursin("number of passes depends", message(kernel))
     end
-    for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
+    for kernel in (LK.skips, LK.write_in_branch, LK.loop_in_branch)
         @test message(kernel) != "nothing"
     end
-    @testset "what a write has changed" for (kernel, active) in ((LK.written_around_the_sum, :q), (LK.branch_reads_changed, :q),
+    @testset "what a write has changed" for (kernel, active) in ((LK.branch_reads_changed, :q),
             (LK.branch_reads_changed, :y), (LK.branch_without_loop, :q), (LK.inner_reads_changed, :q),
             (LK.whole_reads_changed, :q), (LK.product_reads_changed, :q))
         @test occursin("written over", message(kernel, active))
     end
     @test occursin("another value may share", message(LK.shares_memory))
     @test occursin("another value may share", message(LK.shares_after_branch))
-    @test occursin("carries the array `v`", message(LK.shares_in_loop))
+    @test occursin("another value may share", message(LK.shares_in_loop))
 end
 
 @testset "loops: several arrays from one loop" begin
@@ -1418,6 +2088,97 @@ end
     end
 end
 
+# `similar(q, size(x))`, and a type of entry whose name alone is another type.
+@testset "loops: an array made like another that is not written as zeros" begin
+    q, x, z = [0.5, -1.0], [1.0, 2.0, -0.5], ComplexF32[1 + 2im, 3, -0.5im]
+    slope(kernel, data) = prepare(gradient_kernel(kernel; active = :q, want = :lp))(q, data)
+    @test all(slope(LK.sized_as_another, x) .≈ (0.25 * sum(abs2, x), [sum(abs2, x), 0]))
+    @test all(slope(LK.zero_of_complex, z) .≈ (3.0, [6, 0]))
+    @test all(slope(LK.similar_of_complex, z) .≈ (2.0, [4, 0]))
+end
+
+# The slope of the weight is a sum of small differences. Taken as the difference of a sum for
+# `w` and one for `1 - w`, it would be up to 2e-10 off here.
+@testset "loops: the weights of two parts that are nearly alike" begin
+    y = series(1000)
+    for kernel in (LK.weight_before, LK.weights_before)
+        g = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+        for x in -2:0.25:2, mean in (0.01, -0.4)
+            w = 1 / (1 + exp(-big(x)))
+            one, two = exp.(-big.(y) .^ 2 ./ 2), exp.(-(big.(y) .- mean) .^ 2 ./ 2)
+            @test first(last(g([x, mean], y))) ≈ w * (1 - w) * sum((one .- two) ./ (w .* one .+ (1 - w) .* two)) rtol = 1e-11
+        end
+    end
+    # `n - sum(y)` would lose half of the digits.
+    y, w = 1 .+ y ./ 10_000, 1 / (1 + exp(-big(0.3)))
+    for (kernel, times) in ((LK.level_or_data, 1), (LK.level_twice, -2))
+        g = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+        @test first(last(g([0.3], y))) ≈ times * w * (1 - w) * sum(1 .- big.(y)) rtol = 1e-12
+    end
+end
+
+# A loop forms no product that the density does not have: that can be 0 or infinite where
+# the value and the slope are ordinary numbers.
+@testset "loops: the same data in another unit" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    q, y = [0.3, 0.4, -0.2], [0.5, -1.0, 2.0, 0.25]
+    plain = slopes(LK.observed_ar1, q, y)
+    for u in (1e-170, 1e170)
+        got = slopes(LK.observed_ar1, [0.3u, 0.4, -0.2 + log(u)], y .* u)
+        @test got[2] ≈ plain[2] rtol = 1e-10
+        @test got[3] ≈ plain[3] rtol = 1e-10
+        @test got[1] ≈ plain[1] / u rtol = 1e-10
+        @test only(slopes(LK.weighted_ratio, [u], fill(u, 3), fill(u, 3))) ≈ -3 rtol = 1e-14
+    end
+    plain = slopes(LK.observed_ar1_32, Float32.(q), Float32.(y))
+    for u in (1f-23, 1f20)
+        got = slopes(LK.observed_ar1_32, [0.3f0 * u, 0.4f0, -0.2f0 + log(u)], Float32.(y) .* u)
+        @test all(isapprox.(got, plain ./ [u, 1, 1]; rtol = 1f-3))
+        @test only(slopes(LK.weighted_ratio32, [u], fill(u, 3), fill(u, 3))) ≈ -3 rtol = 1f-6
+    end
+    # The square is there, and the product comes from another term, whose slope is not small.
+    for u in (1.0, 1e-160, 1e-170)
+        @test only(slopes(LK.square_and_product, [2.0], fill(u, 3), u)) ≈ 3u rtol = 1e-14
+        @test only(slopes(LK.square_and_quotient, [2.0], fill(u, 3), u)) ≈ 3u rtol = 1e-14
+    end
+    @test only(slopes(LK.square_and_quotient32, [2f0], fill(1f-23, 3), 1f-23)) ≈ 3f-23 rtol = 1f-6
+    @test only(slopes(LK.square_in_exp, [2.0], fill(1e170, 3), 1e170)) ≈ 3e170 rtol = 1e-14
+    # `sigma` has 32 bits and the square 64: 3e-110 / 1e-90.
+    @test only(slopes(LK.half_squares_two_sizes, [1f-30], fill(1e-55, 3))) ≈ 3f-20 rtol = 1f-5
+    # The pass reads `z` elsewhere too, starts its sum at another number or adds more to it.
+    for sigma in (0.5, 2.0)
+        squares, rest = sum(abs2, y) / sigma^3, sum(y) / sigma^2
+        @test only(slopes(LK.square_asked, [sigma], y)) ≈ squares
+        @test only(slopes(LK.square_after_start, [sigma], y)) ≈ squares
+        @test only(slopes(LK.square_and_log, [sigma], y)) ≈ squares - length(y) / sigma
+        @test only(slopes(LK.square_stored, [sigma], y)) ≈ squares + rest
+        @test only(slopes(LK.square_handed_on, [sigma], y)) ≈ squares - sum(y[1:end-1]) / sigma^2
+    end
+    @test only(slopes(LK.square_after_start, [1.0], fill(1e-3, 6))) ≈ 6e-6 rtol = 1e-14
+    # Factors that are a power of two, and others that `ispow2` or a minus sign does not take.
+    for (kernel, times) in ((LK.half_squares_true, 1), (LK.half_squares_unsigned, 1), (LK.halves_times, 1), (LK.half_squares_pi, π))
+        @test only(slopes(kernel, [2.0], y)) ≈ times * sum(abs2, y) / 8
+    end
+    # The value's own sum in a loop in a loop, with a scale for each outer pass.
+    Y, q = [0.5 -1.0 2.0; 0.25 0.75 -1.5], [0.3, 0.4, -0.2]
+    inner = vec(sum(abs2, Y; dims = 1)) .* exp.(-2 .* q)
+    @test slopes(LK.half_squares_in_columns, q, Y) ≈ inner .* q[1] .- [sum(inner) / 2, 0, 0]
+    # A term `-z^2 / 2` that is too small for the numbers is 0 in the value, and its slope in
+    # `sigma` is 0 with it: 3e-240 and 3f-36 by Enzyme.
+    @test prepare(gradient_kernel(LK.half_squares; active = :q))([1e-100], fill(1e-270, 3)) == (0.0, [0.0])
+    @test prepare(gradient_kernel(LK.half_squares32; active = :q))([1f-10], fill(1f-33, 3)) == (0f0, [0f0])
+    # The squares add up to 3e308, which is too large, and their halves do not.
+    value, slope = prepare(gradient_kernel(LK.half_squares; active = :q))([1e100], fill(1e254, 3))
+    @test value ≈ -1.5e308 && only(slope) ≈ 3e208
+    @test only(slopes(LK.square_and_log, [1e100], fill(1e254, 3))) ≈ 3e208
+    # `sigma = 1e300 * q`: 1e-4 by Enzyme, and where the squares are divided in each pass.
+    @test only(slopes(LK.steep_sigma, [1e-320], [1e-162 * (1e300 * 1e-320)])) == 0
+    # The slope of `z^2` alone is `2z`, which is divided in each pass.
+    @test only(slopes(LK.squares_only, [1e-100], fill(1e-270, 3))) ≈ -6e-240 rtol = 1e-14
+    @test only(slopes(LK.squares_only32, [1f-10], fill(1f-33, 3))) ≈ -6f-36 rtol = 1f-6
+    @test only(slopes(LK.half_squares, [2.0], y)) ≈ sum(abs2, y) / 8 && slopes(LK.half_squares, [2.0], Float64[]) == [0.0]
+end
+
 # The total starts as a number without a gradient, so the pass is written a second time.
 # What the first attempt gave a name, a function or a type, needs one again.
 @testset "loops: names given in a pass that is written twice" begin
@@ -1429,6 +2190,7 @@ end
     @test all(slope(:two_loops) .≈ (5 * sum(q .* y), 5 .* y))
     # The arrays that are written into are known after the first attempt only.
     @test all(slope(:overwritten) .≈ (2 * sum(q) * 2 * sum(y) + 3 * q[1] * y[1], fill(4 * sum(y), 3) .+ [3 * y[1], 0, 0]))
+    @test all(slope(:after_scan) .≈ (sum(cumsum(2 .* q .* y)) + 3 * q[1] * y[1], [3, 2, 1] .* 2 .* y .+ [3 * y[1], 0, 0]))
     @test all(slope(:complex_type) .≈ (sum(q) * 0.1f0, fill(0.1f0, 3)))
     @test all(slope(:tuple_type) .≈ (q[1] * sum(q .* cumsum(y)), q[1] .* cumsum(y) .+ [sum(q .* cumsum(y)), 0, 0]))
 end
@@ -1490,5 +2252,52 @@ end
     end
     for factor in (false, true)
         @test_throws "from every pass" slope(squared, factor, q, y)
+    end
+end
+
+# The densities of three of the kernels for any number type. In 256 bits a difference
+# quotient gives their gradients with more digits than a `Float64` has.
+module ExactLoops
+function observed_ar1(q, y)
+    mu, phi, sigma, s = q[1], tanh(q[2]), exp(q[3]), zero(q[1])
+    for t in 2:length(y)
+        s += -((y[t] - mu - phi * (y[t-1] - mu)) / sigma)^2 / 2 - log(sigma)
+    end
+    s
+end
+function around_the_mean(q, y)
+    phi, x, s = tanh(q[2]), q[1], zero(q[1])
+    for t in eachindex(y)
+        x = q[1] + phi * (x - q[1]) + y[t]
+        s -= (y[t] - x)^2 / 2
+    end
+    s
+end
+function volatility(q, y)
+    s, sd = zero(q[1]), one(q[1])
+    for t in 2:length(y)
+        sd = sqrt(exp(q[1]) + 0.2 * (y[t-1] - q[3])^2 + exp(q[2]) * sd^2)
+        s -= log(sd) + ((y[t] - q[3]) / sd)^2 / 2
+    end
+    s
+end
+slope(f, q, y) = setprecision(256) do
+    h = big"1e-25"
+    map(eachindex(q)) do i
+        moved(h) = (x = big.(q); x[i] += h; f(x, big.(y)))
+        (moved(h) - moved(-h)) / 2h
+    end
+end
+end
+# Products and sums are put together in another order than the density writes them, so the
+# last digits can change. On an x86 processor that fuses a product with a sum, ours are at
+# most 49 units off in this table and Enzyme's at most 66.
+@testset "loops: how far a gradient is off, $name, $n steps" for (name, m) in ((:observed_ar1, 3), (:around_the_mean, 2), (:volatility, 3)),
+        n in (3, 20, 1000)
+    ours = prepare(gradient_kernel(getfield(LK, name); active = :q, want = :lp))
+    y = [sin(1.3k) + 0.1 * cos(k^2) for k in 1:n]
+    for q in ([0.3, 0.4, 0.1], [-0.7, 0.2, -0.3], [1.1, -0.5, 0.2])
+        exact = ExactLoops.slope(getfield(ExactLoops, name), q[1:m], y)
+        @test all(abs.(ours(q[1:m], y)[2] .- exact) .<= 64 .* eps.(Float64.(exact)))
     end
 end

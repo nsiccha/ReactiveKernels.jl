@@ -17,6 +17,8 @@ atom_type(::Builder, m::LawMethod) = refuse("the method `", m.name, "` of a law 
 is_active(b::Builder, l::Law) = is_active(b, l.parameters)
 whole!(::Builder, l::Law) = refuse("a law is handed on whole")
 leaves(l::Law) = refuse("a law as the result of a statement with a loop")
+pieces(l::Law) = pieces(l.parameters)
+pieces(m::LawMethod) = pieces(m.law)
 
 function law!(b::Builder, object, head, args::Vector{Any}, names, values)
     isempty(names) || isempty(args) || refuse("the law `", head, "` with some parameters by name and some by position")
@@ -32,6 +34,15 @@ law_part(l::Law, name::Symbol) = name in l.parameters.names ? part(l.parameters,
 function called_law!(b::Builder, m::LawMethod, args::Vector{Any}, dotted::Bool)
     p = law_plan(m.law.object, Tuple(m.law.parameters.names), m.name)
     atoms = Any[m.law.parameters.atoms; args]
+    if any(a -> a isa Column, atoms)
+        # A law of a column: its steps are those of the cell.
+        dotted || return called_kernel!(b, p, m.name, atoms)
+        all(a -> is_number(atom_type(b, a)), m.law.parameters.atoms) ||
+            refuse_without_loop("`", m.name, "` with a dot, of a law of a column, in the cell of a plate")
+        arrays = beside_columns!(b, m.name, atoms)
+        entries = Type[(T = atom_type(b, a); is_array(T) ? eltype(T) : T) for a in arrays]
+        return column_like(b, for_each_entry!((cell, operands) -> called_kernel!(cell, p, m.name, operands), b, m.name, arrays, entries), atoms)
+    end
     in_cells = any(a -> a isa Each, atoms)
     in_cells || dotted && any(a -> is_array(atom_type(b, a)), args) || return called_kernel!(b, p, m.name, atoms)
     in_cells && only_numbers(b, m.name, atoms)
