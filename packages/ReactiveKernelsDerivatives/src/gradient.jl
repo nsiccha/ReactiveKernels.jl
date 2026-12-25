@@ -162,20 +162,20 @@ function made_here(b::Builder, c, steps = b.steps)
     any(steps) do s
         s isa Written && return s.new && s.name === c
         if s isa Region
-            a = c in s.names ? s.results[findfirst(==(c), s.names)] : nothing
-            return a isa Symbol && count(==(a), s.results) == 1 && any(s -> s isa Written && s.new && s.name === a, s.steps)
+            k = findfirst(==(c), s.names)
+            return k !== nothing && made_inside(b, s.results[k], s.results, s.steps)
         end
         s isa Choice || return false
         # Made inside both arms, and handed out once. What an arm hands on from
         # outside may be handed out there as well.
         k = findfirst(==(c), s.names)
-        k !== nothing && all((s.yes, s.no)) do block
-            a = block.results[k]
-            a isa Symbol && any(s -> a in results_of(s), block.steps) &&
-                count(==(a), block.results) == 1 && made_here(b, a, block.steps)
-        end
+        k !== nothing && all(block -> made_inside(b, block.results[k], block.results, block.steps), (s.yes, s.no))
     end
 end
+# A second name that the way back of a loop gives to an array of the way forward is not a new one.
+made_inside(b::Builder, a, results, steps) = a isa Symbol &&
+    any(s -> a in results_of(s) && !(s isa Written && !s.new), steps) &&
+    count(==(a), results) == 1 && made_here(b, a, steps)
 
 # The assignments as a kernel's definition. The results get their names last.
 function kernel_of(b::Builder, signature, result::Symbol, wrt, outputs)

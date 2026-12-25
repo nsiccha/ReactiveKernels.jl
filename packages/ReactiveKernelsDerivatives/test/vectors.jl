@@ -7,6 +7,7 @@ import Enzyme, ReactiveKernelsJS
 
 module VectorKernels
 using ReactiveKernels
+using LinearAlgebra: dot
 using LogExpFunctions: logsumexp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -424,6 +425,29 @@ end
     lp::Float64 = seen[end] - sum(abs2, q) / 2
 end
 
+# The slope of `X` is made in the loop's own statement, by a call with a dot.
+@kernel matrix_by_entry(q::V, X::M) = begin
+    lp::Float64 = begin
+        A, s = X .* q[1], 0.0
+        for i in 1:size(A, 1)
+            s += A[i, end]^2 * q[end]
+        end
+        s
+    end
+end
+# The slopes of `x` and of `z` are both `A`.
+@kernel two_results(q::V, x::V, z::V, y::V) = begin
+    (s, A) = begin
+        A = y .* q[1]
+        t = 0.0
+        for i in 1:length(y)
+            t += A[i]^2
+        end
+        (t + dot(A, x), A)
+    end
+    lp::Float64 = s + sum(A .* z)
+end
+
 # --- refused ---
 
 @kernel grows(q::V, y::V) = begin
@@ -734,6 +758,7 @@ const VECTORS = [
         VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array,
         VK.starts_with_a_copy, VK.change_places, VK.beside_a_law, VK.column_in_a_function, VK.one_number,
         VK.one_number_a_pass) for active in (:q, :y)];
+    [(VK.matrix_by_entry, active, (n, m) -> (vectors_series(m), [sin(1.3i) + 0.2j for i in 1:n, j in 1:m])) for active in (:q, :X)];
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
@@ -767,6 +792,16 @@ vectors_shut(kernel, (q, y, moves), which) = (q, y, [vectors_leads(which, (kerne
         again, slopes = reused(args...)
         @test vectors_near(again, value, 1e-13) && vectors_near(slopes, slope, 1e-12)
         @test vectors_bytes(reused, args) == 0
+    end
+end
+
+@testset "vectors: two slopes with the same numbers are two arrays" begin
+    g = gradient_kernel(VK.two_results; active = (:q, :x, :z), want = :lp)
+    args = ([0.7, 0.2], [0.1, -0.4, 0.3], [1.0, 0.5, -2.0], [0.6, -1.1, 0.9])
+    for ours in (prepare(g), prepare_nonallocating(g, args...))
+        value, q_bar, x_bar, z_bar = ours(args...)
+        @test vectors_near(q_bar, vectors_central(prepare(extract(VK.two_results; want = :lp)), args, 1), 1e-6)
+        @test x_bar == z_bar == 0.7 .* args[4] && x_bar !== z_bar
     end
 end
 
