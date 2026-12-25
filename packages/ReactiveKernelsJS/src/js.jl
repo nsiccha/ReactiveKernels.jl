@@ -2509,11 +2509,18 @@ _js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
 _js_numbers_first!(ir::_JsIR, v) =
     v isa _JsVal && !v.static && v.T isa Type && v.T <: Number ? _js_simple!(ir, v, "s") : v
 
-# A broadcast reads a matrix slice, `view(m, :, k) .+ 1`, from a copy taken
-# before its loop, as the functions of a whole slice do (`_js_slice_copy`).
+# A broadcast reads a matrix slice, `view(m, :, k) .+ 1`, and a part of a vector,
+# `view(x, 2:n) .+ 1`, from a copy taken before its loop, as the functions of a
+# whole slice do (`_js_slice_copy`).
 _js_slices_first!(ir::_JsIR, v::_JsBroadcast) =
     _JsBroadcast(v.f, Any[_js_slices_first!(ir, a) for a in v.args], v.T)
-_js_slices_first!(ir::_JsIR, v) = _js_isslice(v) ? _js_slice_copy(ir, v) : v
+_js_slices_first!(ir::_JsIR, v) = _js_isslice(v) ? _js_slice_copy(ir, v) : _js_vector_view(v) ? _js_view_copy(ir, v) : v
+function _js_view_copy(ir, v)
+    x, r = v.fields
+    start = "(" * _js_range_start(r) * " - 1)"
+    _js_rt(_js_runtime(ir.fn.mod, x).code * ".slice(" * start * ", " * start * " + " * _js_range_length(r) * ")",
+           Vector{eltype(_js_type(x))}; pure = false, bigint = _js_isbigint(x))
+end
 
 function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
@@ -2945,6 +2952,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
                       _js_range_stop(r) * ")", T)
     elseif f === length && length(args) == 1 && args[1] isa _JsStruct && args[1].T === view
         return _js_call!(ir, length, Any[args[1].fields[2]], Int64)
+    elseif f === isempty && length(args) == 1 && _js_vector_view(args[1])
+        return _js_call!(ir, isempty, Any[args[1].fields[2]], Bool)
     elseif f === getindex && length(args) == 2 && args[1] isa _JsStruct && args[1].T === view && _js_isint(args[2])
         x, r = args[1].fields
         i = _js_simple!(ir, args[2], "i")
