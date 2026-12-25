@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.345
+
+- **No bytes per call:** `prepare_nonallocating` keeps the array that `vec`, `reshape` or
+  `dropdims` makes over a buffer of its own also in a branch that gives a value, where the
+  arm names that array or a dotted call in the arm reads it, as in
+  `t = if c; vec(sum(x; dims = 1)) .* y; else; z; end`. Each call made it anew there, 80
+  bytes on Julia 1.10. It is still made anew where it is itself the value of the arm
+  (`if c; vec(sum(x; dims = 1)); else; z; end`), and in the arms from an `elseif` on.
+
 ## 0.2.344
 
 - **Fixed, wrong results:** in `jax_source`, a vector that an `if` or a loop gives another

@@ -6180,13 +6180,15 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         header === call ? replacement : header
     end
     for (i, st) in pairs(body.args)
-        if Meta.isexpr(st, :if) && !_has_plate_block(st)
-            for arm in st.args[2:end]
+        # A branch stands alone, or gives a name its value: `x = if c … else … end`.
+        branch = Meta.isexpr(st, :(=), 2) ? st.args[2] : st
+        if Meta.isexpr(branch, :if) && !_has_plate_block(branch)
+            for arm in branch.args[2:end]
                 Meta.isexpr(arm, :block) &&
                     _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts,
                                        declared, unsettled)
             end
-            continue
+            branch === st && continue
         elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
                 _nonalloc_step_loop(prog, st.args[2])
             _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts,
