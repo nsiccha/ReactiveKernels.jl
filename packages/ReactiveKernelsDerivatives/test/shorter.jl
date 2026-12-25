@@ -183,6 +183,36 @@ end
     eta = q[1] .+ q[2] .* x
     lp = sum(exp.(.-eta) .* y .- eta) - sum(exp.(.-(x .- q[1]) .^ 2 ./ 2))
 end
+# What the rows are multiplied by has an infinite slope at some `q[2]`.
+@kernel by_quotient(q::V, y::V) = begin
+    lp = sum((y .- q[1]) .* (1 / q[2]))
+end
+@kernel by_two(q::V, y::V) = begin
+    w = q[1] / q[2]
+    lp = sum((y .- q[1]) .* w)
+end
+@kernel by_logarithm(q::V, y::V) = begin
+    lp = -sum(y .* log(q[2])) / 2
+end
+@kernel by_chain(q::V, y::V) = begin
+    w = exp(1 / q[2])
+    lp = sum((y .- q[1]) .* w)
+end
+@kernel by_inverse(q::V, y::V) = begin
+    lp = sum((y .- q[1]) .* inv(q[2]))
+end
+@kernel by_root(q::V, y::V) = begin
+    lp = sum((y .- q[1]) .* sqrt(q[2]))
+end
+@kernel by_power(q::V, y::V) = begin
+    lp = sum((y .- q[1]) .* q[2]^-2)
+end
+@kernel by_exponential(q::V, y::V) = begin
+    lp = sum((y .- q[1]) .* exp(q[2]))
+end
+@kernel by_factor(q::V, y::V) = begin
+    lp = y[1] * (1 / q[2])
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -483,4 +513,21 @@ end
         g = gradient_kernel(Shorter.rates_twice; active = :q)
         @test bytes(prepare_nonallocating(g, args...), args) == 0
     end
+end
+
+@testset "no rows give 0 to all that they are computed from" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    y = [1.0, 0.5, -2.0]
+    for (kernel, at) in ((Shorter.by_quotient, 0.0), (Shorter.by_two, 0.0), (Shorter.by_logarithm, 0.0), (Shorter.by_chain, 0.0),
+        (Shorter.by_inverse, 0.0), (Shorter.by_root, 0.0), (Shorter.by_power, 0.0), (Shorter.by_exponential, 800.0))
+        enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+        @test slopes(kernel, [0.3, at], Float64[]) == last(enzyme([0.3, at], Float64[])) == [0.0, 0.0]
+        @test agrees(kernel, [0.3, 0.7], y)
+        @test slopes(kernel, [0.3, 0.7], y) ≈ last(enzyme([0.3, 0.7], y))
+    end
+    # A 0 in the data is an ordinary number, for Enzyme too.
+    enzyme = ad_value_and_gradient_kernel(Shorter.by_factor, AutoEnzyme(); active = :q, want = :lp)
+    @test isequal(slopes(Shorter.by_factor, [0.3, 0.0], [0.0]), last(enzyme([0.3, 0.0], [0.0])))
+    # One check is enough, around the last product.
+    @test count("unless_empty", source_of(gradient_kernel(Shorter.by_chain; active = :q))) <= 2
 end

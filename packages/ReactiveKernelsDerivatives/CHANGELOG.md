@@ -26,7 +26,8 @@
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0, also where it is multiplied by infinity or
-  divided by 0; the gradient was `NaN`.
+  divided by 0, and to everything that its factors are computed from, as in Enzyme;
+  the gradient was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
