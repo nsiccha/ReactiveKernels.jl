@@ -43,7 +43,7 @@ search through the whole repository, and results that differed from Julia's.
 - **Changed:** a statement written with `@.` is recorded with its dots written out, so
   that `prepare_nonallocating` reads `@. y * log(p)` as `y .* log.(p)`. A message that
   quotes such a statement shows that form: `merge` names `exp.(xs) .+ x` where the
-  kernel says `@. exp(xs) + x`.
+  kernel says `@. exp(xs) + x`, and `wgsl_refusals` lists the step that way.
 - **Fixed:** these gave another value than Julia, or none.
   - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
   - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.

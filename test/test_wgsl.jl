@@ -1364,6 +1364,11 @@ end
     part = (head = view(x, 1:2), n = 2)
     total::Float64 = sum(part.head) * part.n
 end
+# A step written with `@.` that reads what no shader takes.
+@kernel wgsl_dotted(x::Vector{Float64}) = begin
+    names = Dict(k => v for (k, v) in enumerate(x))
+    out::Vector{Float64} = @. exp(x) + names[1]
+end
 @testset "wgsl_refusals: every refused step of a kernel" begin
     x = [0.3, 0.1, 0.2]
     refused = wgsl_refusals(wgsl_mixed, x, 2)
@@ -1388,4 +1393,7 @@ end
     @test Set(r.step for r in refused) == Set(["a", "parts", "text"])
     # What reads a result that cannot be returned is no obstacle.
     @test [r.step for r in wgsl_refusals(wgsl_parted, x; want = (:part, :total))] == ["part"]
+    # A statement written with `@.` shows as dotted operators, not as the calls it is recorded as.
+    dotted = only(r for r in wgsl_refusals(wgsl_dotted, x) if r.step == "out")
+    @test occursin("exp.(x) .+ names[1]", dotted.source) && !occursin("(+)", dotted.source)
 end
