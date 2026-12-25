@@ -508,12 +508,13 @@ end
         compare(getglobal(Laws, name), q, y)
     end
 end
-@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),
+@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]), (:log_of_one_scale, [0.5, 2.5, -1.0]),
         (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
         # One side of the law's branch can throw: a loop runs only the one that is taken.
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
     kernel = getglobal(Laws, name)
-    for observed in (y, y[1:1], y[1:0]), q in ([1.5, 0.75], [0.6, 2.0])
+    # An array that is made anew in each call can stay unnoticed for a few rows.
+    for observed in (y, y[1:1], y[1:0], [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
         isempty(observed) && name in (:normal_dotted, :normal_dotted_scales) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
@@ -522,5 +523,12 @@ end
         @test last(reused(q, X, observed)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, X, observed)) rtol = 64eps()
         @test allocated(reused, q, X, observed) == 0
     end
+end
+@testset "laws of many observations: a step that all rows share runs once" begin
+    g = gradient_kernel(Laws.log_of_one_scale; active = :q)
+    f, X = prepare(g), zeros(0, 2)
+    @test f([2.0, -1.0], X, Float64[]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError f([2.0, -1.0], X, [1.0])
+    @test length(collect(eachmatch(r"\blog\b", string(code_expr(g))))) == 1 && !occursin(r"broadcasted\([\w.]*\blog\b", string(code_expr(g)))
 end
 end

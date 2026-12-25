@@ -111,6 +111,11 @@ all_of(y, m, s) = sum(normal(m, s).logpdf.(y))
 @kernel method_with_a_dot(q::V, X::Matrix{Float64}, y::V) = begin
     lp = all_of(y, q[1], q[2])
 end
+# One scale for all rows: its logarithm is taken once, and not at all without a row.
+logged(y, s) = y * log(s)
+@kernel log_of_one_scale(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(logged.(y, q[2])) * q[1]
+end
 # In a loop only the side of a law's branch that is taken runs.
 @kernel normal_in_a_loop(q::V, X::Matrix{Float64}, y::V) = begin
     mu = X * q
