@@ -190,6 +190,20 @@ end
     return y, dy_dx
 end
 const own_rule = ReactiveKernels.scalar_derivative_rule(own_rule_graph; primal = :y, partials = (x = :dy_dx,), name = :own_rule)
+# Helpers that do more with the log densities than add them up. Julia does not know their type there.
+weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))
+row_of(y, m, s) = normal(m, s).logpdf(y)
+weighted_rows(y, m, s, w) = sum(w .* row_of.(y, m, s))
+@kernel weighted_in_a_helper(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = weighted(y, q[1], q[2], X[:, 1])
+end
+@kernel rows_weighted_in_a_helper(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = weighted_rows(y, q[1], q[2], X[:, 1])
+end
+@kernel squares_in_a_helper(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = squares_of(y, q[1], q[2])
+end
+squares_of(y, m, s) = (cells = normal(m, s).logpdf.(y); sum(abs2.(cells)))
 # Both calls throw, in an arm that is not taken for a small `q[1]`.
 @kernel throws_if_taken(q::V, y::Float64) = begin
     lp = q[1] > 100 ? q[1] * log(-1.0) + loggamma(-0.5) : q[1] * q[2] * y
@@ -252,6 +266,14 @@ for name in (:written_out, :named_again, :in_another, :beside_it, :step_of_it)
     end
 end
 of_a_total(y, m, s) = (cells = normal(m, s).logpdf.(y); total = sum(cells); half = 0.5; half * total)
+chained(y, m, s) = (a = cells = normal(m, s).logpdf.(y); sum(cells) + 0.5 * sum(abs2.(a)))
+of_a_block(y, m, s) = (t = begin cells = normal(m, s).logpdf.(y) end; sum(cells) + 0.5 * sum(abs2.(t)))
+@kernel sum_chained_in_a_helper(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = chained(y, q[1], q[2])
+end
+@kernel sum_of_a_block(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = of_a_block(y, q[1], q[2])
+end
 @kernel sum_of_a_total(q::V, X::Matrix{Float64}, y::V) = begin
     lp = of_a_total(y, q[1], q[2])
 end

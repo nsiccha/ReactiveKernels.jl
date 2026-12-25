@@ -296,8 +296,9 @@ function why_it_writes(sig)
         e isa InterruptException && rethrow()
         first(not_known(asked, " may write into an array it is given, and its code could not be read (", first(split(sprint(showerror, e), '\n')), ")"))
     end
-    !writes ? nothing : isempty(asked.why) ? " writes into an array it is given" : asked.why
+    !writes ? nothing : isempty(asked.why) ? SURELY_WRITES : asked.why
 end
+const SURELY_WRITES = " writes into an array it is given"
 # The answers so far, what is not known about a call, where that is why one is a yes, and
 # the modules of the author's code read so far, with their top modules. Each has the types
 # in it that hold something, once they were asked for.
@@ -333,13 +334,21 @@ function not_known(asked, what...)
     true, true, true, true
 end
 
+# Whether an operand is or names a type of the author's, whose methods Julia's code calls for it.
+beside_own_data(b::Builder, args) = any(a -> !isempty(own_data_in(atom_type(b, a))), args)
 "What a refusal says about the call `f(args...)` in a kernel's statement if it writes into one of its operands."
 function why_it_writes(b::Builder, f, args, dotted::Bool)
     types = Any[atom_type(b, a) for a in args]
     # An operand that always throws: the call never runs. No tuple type can name it.
     Union{} in types && return nothing
+    # Beside an object of the author's Julia's code runs the dots by the author's methods for it.
+    if dotted && beside_own_data(b, args)
+        why = why_it_writes(Tuple{typeof(Base.broadcasted),Core.Typeof(f),types...})
+        why === nothing || return why
+    end
     # A dot hands on the entries, and what a `Ref` holds.
     dotted && (types = Any[T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T for T in types])
+    Union{} in types && return nothing
     callee = Tuple{Core.Typeof(f),types...}
     # One without a method is refused further on, with its types.
     Base._methods_by_ftype(callee, -1, Base.get_world_counter()) == [] ? nothing : why_it_writes(callee)

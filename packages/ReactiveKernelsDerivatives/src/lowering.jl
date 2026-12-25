@@ -259,6 +259,18 @@ function of_known!(b::Builder, f, args)
     constant!(b, k isa Symbol ? k : :part, getfield(whole, k))
 end
 
+# The steps of `f(args...)`, or `nothing` if the call is not taken apart or one of its steps is refused.
+function opened_or_nothing!(b::Builder, f, ref, args)
+    before = mark(b)
+    try
+        opened!(b, f, ref, args, false)
+    catch e
+        e isa GradientError && !e.try_a_loop || rethrow()
+        take_back!(b, before)
+        nothing
+    end
+end
+
 # `*`, `+`, `-` and `/` of arrays that work entry by entry are written that way,
 # and a product of several factors two at a time. A product that ends in a matrix
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
@@ -270,7 +282,13 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
     why = why_it_writes(b, f, args, dotted)
-    why === nothing || refuse(show_call(ref, dotted), why)
+    if why !== nothing
+        # What is not known of a function of the author's from Julia's types can be known of
+        # its steps, which have the types of their values and are each asked on their own.
+        value = why !== SURELY_WRITES && !dotted && is_read(Core.Typeof(f)) ? opened_or_nothing!(b, f, ref, args) : nothing
+        value === nothing && refuse(show_call(ref, dotted), why)
+        return value
+    end
     if dotted && any(a -> atom_type(b, a) <: Union{Tuple,NamedTuple}, args)
         # Julia runs over the tuple's parts and gives a tuple of the results.
         any(a -> is_array(atom_type(b, a)), args) || refuse(show_call(ref, dotted), " runs over the parts of a tuple")
@@ -331,6 +349,7 @@ function lower_read!(b::Builder, s::Scope, args)
         i === :(:) && return GlobalRef(Base, :(:))
         lower!(b, inside, with_end(i, args[1], k, length(args) - 1))
     end
+    beside_own_data(b, Any[array; index]) && (why = why_it_writes(b, getindex, Any[array; index], false)) !== nothing && refuse("an index", why)
     write!(b, getindex, array, index...)
 end
 with_end(x, array, k, n) = x

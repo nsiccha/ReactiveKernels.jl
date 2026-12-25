@@ -354,6 +354,43 @@ end
 module Writing
 include("writing.jl")
 end
+# The same functions as the author calls them: in a kernel, whose steps are read too where
+# the answer for the whole function is that it is not known.
+module WritingKernels
+using ReactiveKernels, LinearAlgebra
+using ..Writing: Changes, Lazy, OF_LAWS, twice, one_of
+const V = Vector{Float64}
+const Runs, nothing_of = OF_LAWS.Runs, OF_LAWS.nothing_of
+# An object of the author's writes into the data when Julia's code reads it.
+for (name, a) in pairs((under_a_dot = :(sum(twice.(Changes(y)))), under_two_dots = :(sum(twice.(Changes(y)) .+ 1.0)), largest = :(maximum(twice.(Changes(y)))),
+        beside_an_array = :(sum(one_of.([1.0, 2.0], Changes(y)))), when_the_dot_starts = :(sum(one_of.(Lazy(y), [1.0, 2.0]))),
+        by_its_own_dots = :(sum(nothing_of.(Runs(), y))), by_a_function = :(sum(twice, Changes(y))), by_an_index = :(Changes(y)[1]),
+        by_an_operator = :(sum(Changes(y) .+ q)), in_a_loop = :(c = Changes(y); s = 0.0; for k in 1:2; s += c[k]; end; s)))
+    @eval @kernel $name(q::V, y::V) = begin
+        a = $a
+        lp = a * q[1] + sum(y) * q[2]
+    end
+end
+end
+@testset "calls: refused in a kernel's own statement for what an object writes, $name" for name in (:under_a_dot, :under_two_dots, :largest,
+        :beside_an_array, :when_the_dot_starts, :by_its_own_dots, :by_a_function, :by_an_index, :by_an_operator, :in_a_loop)
+    @test_throws r"writes? into" gradient_kernel(getglobal(WritingKernels, name); active = :q)
+end
+@testset "calls: a function that writes is refused in a kernel too" begin
+    count = 0
+    for cases in (Writing.WRITES, Writing.NOT_KNOWN, Writing.HIDDEN, Writing.WRITES_UNDER_A_DOT, Writing.OF_LAWS.WRITES, Writing.OF_OWN_NUMBERS.WRITES), f in cases
+        writer, kernel = Symbol(:writer_, count += 1), Symbol(:calls_, count)
+        Core.eval(WritingKernels, quote
+            const $writer = $f
+            @kernel $kernel(q::V, y::V) = begin
+                a = $writer(y, q[1])
+                lp = a + sum(y)
+            end
+        end)
+        @test_throws GradientError Base.invokelatest(gradient_kernel, Base.invokelatest(getglobal, WritingKernels, kernel); active = :q)
+    end
+    @test count > 200
+end
 @testset "calls: whether a function writes into what it is given" begin
     writes(f, types...) = ReactiveKernelsDerivatives.writes_into_operands(Tuple{Core.Typeof(f),types...})
     why(f) = something(ReactiveKernelsDerivatives.why_it_writes(Tuple{Core.Typeof(f),Writing.Numbers,Float64}), "taken")
@@ -523,6 +560,8 @@ end
         (:normal_for_all_named, [0.5, 2.5, -1.0]), (:normal_for_all_twice, [0.5, 2.5, -1.0]), (:sum_written_out, [0.5, 2.5, -1.0]), (:sum_named_again, [0.5, 2.5, -1.0]), (:sum_in_another, [0.5, 2.5, -1.0]), (:sum_beside_it, [0.5, 2.5, -1.0]),
         (:sum_step_of_it, [0.5, 2.5, -1.0]), (:sum_chained, [0.5, 2.5, -1.0]), (:sum_of_a_total, [0.5, 2.5, -1.0]), (:sum_step_in_the_graph, [0.5, 2.5, -1.0]),
         (:normal_for_a_matrix, [0.5, 2.5, -1.0]),
+        (:weighted_in_a_helper, [0.5, 2.5, -1.0]), (:rows_weighted_in_a_helper, [0.5, 2.5, -1.0]), (:squares_in_a_helper, [0.5, 2.5, -1.0]),
+        (:sum_chained_in_a_helper, [0.5, 2.5, -1.0]), (:sum_of_a_block, [0.5, 2.5, -1.0]),
         (:binomial_of_a_line, [0, 3, 7]), (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
         # One side of the law's branch can throw: a loop runs only the one that is taken.
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
@@ -531,7 +570,7 @@ end
     for observed in (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
         isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted, :normal_with_a_known_scale,
-            :normal_for_all_in_helpers) && continue
+            :normal_for_all_in_helpers, :rows_weighted_in_a_helper) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
