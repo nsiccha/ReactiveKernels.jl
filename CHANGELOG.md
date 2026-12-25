@@ -24,6 +24,12 @@ are recorded in the git history only.
 
 ## 0.2.350
 
+- `@plate for` over arrays of different types at the loop index, as in
+  `r[i] = y[i] - effect[group[i]]`, is type stable. The check that each array has the
+  loop's indices ran over all arrays at once, so every call allocated 32 bytes,
+  `prepare(…; type_stability = :error)` refused the kernel, and `js_source` and
+  `wgsl_source` had no translation for it. The arrays are now checked one at a time. The
+  `DimensionMismatch` and its message are the same.
 - **No bytes per call:** `prepare_nonallocating` keeps the array that `vec`, `reshape` or
   `dropdims` makes over a buffer of its own also in a branch that gives a value, where the
   arm names that array or a dotted call in the arm reads it, as in
