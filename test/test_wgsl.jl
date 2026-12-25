@@ -903,7 +903,7 @@ end
 # The cells share the scale, so Julia may add up the squares of `r` alone and divide once,
 # where their sum is a normal number. A device takes a square below 2^-126 for 0, so there
 # the sum has to be larger for that (`_plate_square_sum_usable` in `storage.jl`).
-@kernel wgsl_squares(r::Vector{Float64}, s::Float64) = begin
+@kernel wgsl_square_sum(r::Vector{Float64}, s::Float64) = begin
     cells = plate(eachindex(r)) do i
         z::Float64 = (r[i] / s)^2
     end
@@ -912,10 +912,10 @@ end
 @testset "wgsl_precision: a square that a device takes for 0 is not lost from a plate's sum" begin
     # The first square is 1e-38, below the smallest normal number of 32 bits, and the sum is 3.56.
     for pairs in (false, true), (r, s) in (([1.0e-19, 1.6e-19], 1.0e-19), ([0.3, -1.2], 0.7))
-        report = wgsl_precision(wgsl_squares, (r, s); want = :total, pairs)
+        report = wgsl_precision(wgsl_square_sum, (r, s); want = :total, pairs)
         @test only(report.results).relative < 1e-5
     end
-    @test prepare(wgsl_squares; want = :total)([1.0e-19, 1.6e-19], 1.0e-19) ≈ 3.56
+    @test prepare(wgsl_square_sum; want = :total)([1.0e-19, 1.6e-19], 1.0e-19) ≈ 3.56
 end
 # Julia's `inv` of a complex number takes a short way from 7.67e-20 on, with the smallest
 # normal number of 32 bits, and squares the larger part there. The square of 8e-20 is below
