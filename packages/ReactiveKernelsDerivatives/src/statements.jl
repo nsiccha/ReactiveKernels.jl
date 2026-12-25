@@ -113,8 +113,9 @@ is_discrete(T::Type) = T <: Union{Integer,AbstractArray{<:Integer},Nothing,Symbo
     T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(is_discrete, fieldtypes(T))
 is_active(b::Builder, a) = a isa Symbol && a in b.active
 
-# Functions whose result does not move with their argument, except in jumps.
-const FLAT = Set{Any}(Any[zero, one, oneunit, floor, ceil, round, trunc, sign, eps, typemin, typemax])
+# Functions whose result does not move with their argument, except in jumps. `similar(x)`
+# takes the size and the type of `x` only.
+const FLAT = Set{Any}(Any[zero, one, oneunit, floor, ceil, round, trunc, sign, eps, typemin, typemax, similar])
 
 # The name that stands for the size of `a`.
 function size_name(b::Builder, a::Symbol)

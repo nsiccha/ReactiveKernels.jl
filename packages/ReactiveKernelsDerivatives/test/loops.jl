@@ -1237,6 +1237,113 @@ end
         s
     end
 end
+# What `similar` and `zero` give has the size of their argument, and nothing of its values.
+@kernel fills_similar(q::V, x::V) = begin
+    lp::Float64 = begin
+        w, s = similar(q), 0.0
+        for t in eachindex(x)
+            for j in eachindex(w)
+                w[j] = q[j] * x[t]
+            end
+            s += sin(sum(w))
+        end
+        s
+    end
+end
+@kernel fills_zero(q::V, x::V) = begin
+    lp::Float64 = begin
+        w = zero(q)
+        for j in eachindex(w)
+            w[j] = q[j]^2 * x[1]
+        end
+        sum(w)
+    end
+end
+@kernel fills_a_matrix(q::V, X::Matrix{Float64}) = begin
+    lp::Float64 = begin
+        W = similar(X)
+        for j in 1:size(X, 2), i in 1:size(X, 1)
+            W[i, j] = q[1] * X[i, j]^2 + q[2]
+        end
+        sum(W)
+    end
+end
+# Two calls of the same text are two arrays.
+@kernel two_similar(q::V, x::V) = begin
+    lp::Float64 = begin
+        a, c = similar(q), similar(q)
+        for j in eachindex(q)
+            a[j] = q[j] * x[1]
+            c[j] = q[j]^2
+        end
+        sum(a .* c)
+    end
+end
+@kernel fills_sized(q::V, x::V) = begin
+    lp::Float64 = begin
+        w, s = similar(q, length(x)), 0.0
+        for i in eachindex(w)
+            w[i] = q[1] * x[i]^2 + q[2]
+        end
+        for i in eachindex(w)
+            s += sin(w[i]) * w[1]
+        end
+        s
+    end
+end
+@kernel fills_sized_matrix(q::V, x::V) = begin
+    lp::Float64 = begin
+        W = similar(q, Float64, 2, length(x))
+        for j in 1:size(W, 2), i in 1:size(W, 1)
+            W[i, j] = q[i] * x[j]
+        end
+        sum(abs2, W)
+    end
+end
+# These stay as they are written.
+@kernel sized_as_another(q::V, x::V) = begin
+    lp::Float64 = begin
+        w, s = similar(q, size(x)), 0.0
+        for i in eachindex(w)
+            w[i] = q[1] * x[i]
+        end
+        for i in eachindex(w)
+            s += w[i]^2
+        end
+        s
+    end
+end
+@kernel zero_of_complex(q::V, z::Vector{ComplexF32}) = begin
+    lp::Float64 = begin
+        w, s = zero(z), 0.0
+        for i in eachindex(w)
+            s += q[1] * (real(w[i]) + i)
+        end
+        s
+    end
+end
+@kernel similar_of_complex(q::V, z::Vector{ComplexF32}) = begin
+    lp::Float64 = begin
+        w, s = similar(z), 0.0
+        for i in eachindex(w)
+            w[i] = z[i]
+        end
+        for i in eachindex(w)
+            s += q[1] * real(w[i])
+        end
+        s
+    end
+end
+@kernel similar_by_input(q::V) = begin
+    w = similar(q, round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(w)
+            s += q[2] * i
+        end
+        s
+    end
+end
 # A part of an array has the size of its index.
 @kernel beside_a_view(q::V, x::V) = begin
     mu = q[1] .+ view(q, 1:length(x)) .* x
@@ -1473,6 +1580,9 @@ const LOOPS = [
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
     ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
+    ((kernel, active, n -> (series(3, 0.4), series(n))) for active in (:q, :x), kernel in (LK.fills_similar, LK.fills_zero, LK.two_similar, LK.fills_sized, LK.fills_sized_matrix))...,
+    (LK.fills_a_matrix, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
+    (LK.fills_a_matrix, :X, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
     (LK.beside_a_view, :q, n -> (series(n + 1, 0.4), series(n))),
     (LK.times_a_view, :q, n -> (series(3, 0.4), [series(n) cos.(series(n))])),
     (LK.over_a_column, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
@@ -1640,7 +1750,7 @@ end
     @test occursin("number of passes depends", message(LK.size_by_input))
     @test occursin("number of passes depends", message(LK.axis_by_input))
     @test occursin("number of passes depends", message(LK.size_under_a_dot))
-    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position)
+    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position, LK.similar_by_input)
         @test occursin("number of passes depends", message(kernel))
     end
     for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
@@ -1691,6 +1801,15 @@ end
         @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0])
         @test_throws ArgumentError slope([0.3, 0.4], [1.0, -6.0])
     end
+end
+
+# `similar(q, size(x))`, and a type of entry whose name alone is another type.
+@testset "loops: an array made like another that is not written as zeros" begin
+    q, x, z = [0.5, -1.0], [1.0, 2.0, -0.5], ComplexF32[1 + 2im, 3, -0.5im]
+    slope(kernel, data) = prepare(gradient_kernel(kernel; active = :q, want = :lp))(q, data)
+    @test all(slope(LK.sized_as_another, x) .≈ (0.25 * sum(abs2, x), [sum(abs2, x), 0]))
+    @test all(slope(LK.zero_of_complex, z) .≈ (3.0, [6, 0]))
+    @test all(slope(LK.similar_of_complex, z) .≈ (2.0, [4, 0]))
 end
 
 # The total starts as a number without a gradient, so the pass is written a second time.
