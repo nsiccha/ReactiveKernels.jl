@@ -1,4 +1,4 @@
-# Elementwise steps over vectors, and the sums over them, as one loop.
+# Elementwise steps over vectors or matrices, and the sums over them, as one loop.
 #
 # A non-allocating program fills one buffer per dotted statement and then runs
 # one loop per `sum` or `dot`. A density and its gradient read the same rows in
@@ -13,13 +13,17 @@
 #   (`_JOINED_ARITHMETIC`) over vectors of floats, and `sum` and `dot` of
 #   vectors. An `exp` or a function of the author keeps its own loop: one call
 #   that does not vectorize would slow all the others down.
+# - Matrices join as vectors do, entry by entry in storage order, but not beside
+#   a vector: that spreads over the columns. `dot` of matrices keeps its own
+#   loop, as it asks for equal lengths only. So does what a row sweep may take
+#   (`_joined_apart`).
 # - What is one loop: steps and sums linked by a common vector, none of which
 #   needs a total of the same loop. Whatever needs one is in a later loop.
 # - What moves: statements between two that may write memory
 #   (`_sweep_barrier`). They are pure, so their order is free.
-# - Sizes: a check before the loop finds the vectors' common length. Where Base
-#   would repeat a vector of length 1, each step runs on its own,
-#   as written.
+# - Sizes: a check before the loop finds the vectors' common length, or that
+#   the matrices have one size. Where Base would repeat a vector of length 1 or
+#   a single row or column, each step runs on its own, as written.
 # - Sums: added up in blocks of 1024 entries, so that a long sum is about as
 #   accurate as Base's.
 #
@@ -73,12 +77,15 @@ end
 
 @inline _joined_at(x::Number, i) = x
 @inline _joined_at(x::Ref, i) = x[]
-@inline _joined_at(x::AbstractVector, i) = @inbounds x[i]
+@inline _joined_at(x::AbstractArray, i) = @inbounds x[i]
 
-# The common length of vectors, or -1.
+# The common length of vectors, or of matrices of one size, or -1. Where the
+# types say `Matrix`, a view of a vector as a matrix may stand (`_matrix_reader`).
 @inline _joined_length(x) = length(x)
 @inline _joined_length(x, y, rest...) =
-    length(x) == length(y) ? _joined_length(y, rest...) : -1
+    _joined_one_size(x, y) ? _joined_length(y, rest...) : -1
+@inline _joined_one_size(x::AbstractVector, y::AbstractVector) = length(x) == length(y)
+@inline _joined_one_size(x::AbstractMatrix, y::AbstractMatrix) = size(x) == size(y)
 
 const _JOINED_BLOCK = 1024
 
@@ -115,10 +122,15 @@ _joined_steps(::_JoinedLoop{Steps}) where {Steps} = fieldcount(Steps)
                                            xs::Vararg{Any,N}) where {Steps,Elements,Sums,Totals,N}
     steps, sums, S = fieldtypes(Steps), fieldtypes(Sums), fieldcount(Steps)
     name(prefix) = k -> Symbol(prefix, k)
-    x, entry, total, part, rows, factor = map(name, (:x_, :entry_, :total_, :part_, :rows_, :factor_))
-    source(read, i = :i) = E -> _joined_source(E, L -> L <: _JoinedEntry ? entry(only(L.parameters)) :
-        L <: _JoinedFactor ? factor(only(L.parameters)) : :($read($(x(S + only(L.parameters))), $i)))
-    each, spread, number = source(:_joined_at), source(:_joined_spread), source(:_joined_at, 1)
+    x, entry, total, part, rows, columns, factor =
+        map(name, (:x_, :entry_, :total_, :part_, :rows_, :columns_, :factor_))
+    source(read, at...) = E -> _joined_source(E, L -> L <: _JoinedEntry ? entry(only(L.parameters)) :
+        L <: _JoinedFactor ? factor(only(L.parameters)) : :($read($(x(S + only(L.parameters))), $(at...))))
+    # Matrices have rows and columns where each step runs on its own.
+    sides = any(X -> X <: AbstractMatrix, xs) ? ((:i, rows), (:j, columns)) : ((:i, rows),)
+    each, spread, number = source(:_joined_at, :i), source(:_joined_spread, map(first, sides)...), source(:_joined_at, 1)
+    all_sides(test) = foldl((a, b) -> :($a && $b), map(splat(test), sides))
+    inside(k) = all_sides((i, n) -> :($i <= $(n(k))))
     factors = Any[]
     isnumber(L) = L <: _JoinedLiteral ? only(L.parameters) isa _JoinedNumber :
         L <: _JoinedOperand && xs[S+only(L.parameters)] <: Union{_JoinedNumber,_RwFn{<:Base.IEEEFloat}}
@@ -134,13 +146,15 @@ _joined_steps(::_JoinedLoop{Steps}) where {Steps} = fieldcount(Steps)
         $((:($(x(k)) = getfield(xs, $k)) for k in 1:N)...)
         $((:($(factor(k)) = _joined_factor($(map(number, parts)...))) for (k, parts) in enumerate(factors))...)
         if $(foldl((a, k) -> :($a || !_joined_normal($(factor(k)))), eachindex(factors); init = :(n < 0)))
-            $(_joined_lengths_source(steps, sums, k -> x(S + k), rows)...)
-            $(start(k -> :($(rows(S + k)) == 0))...)
-            for i in 1:max($(map(rows, 1:S+length(sums))...))
-                $((:($(entry(k)) = i <= $(rows(k)) || $(rows(k)) == 1 ? $(spread(steps[k])) : $(zero(fieldtype(Elements, k)))) for k in 1:S)...)
-                $((:(i <= $(rows(k)) && (@inbounds $(x(k))[i] = $(entry(k)))) for k in stored)...)
-                $((:(i <= $(rows(S + k)) && ($(total(k)) += $(spread(sums[k])))) for k in eachindex(sums))...)
-            end
+            $((statement for (axis, (_, n)) in enumerate(sides)
+               for statement in _joined_lengths_source(steps, sums, k -> x(S + k), n, axis))...)
+            $(start(k -> foldl((a, b) -> :($a || $b), [:($(n(S + k)) == 0) for (_, n) in sides]))...)
+            $(foldl((rest, (i, n)) -> :(for $i in 1:max($(map(n, 1:S+length(sums))...)); $rest; end), sides; init = quote
+                $((:($(entry(k)) = $(all_sides((i, n) -> :(($i <= $(n(k)) || $(n(k)) == 1)))) ?
+                    $(spread(steps[k])) : $(zero(fieldtype(Elements, k)))) for k in 1:S)...)
+                $((:($(inside(k)) && (@inbounds $(x(k))[$(map(first, sides)...)] = $(entry(k)))) for k in stored)...)
+                $((:($(inside(S + k)) && ($(total(k)) += $(spread(sums[k])))) for k in eachindex(sums))...)
+            end))
             return $totals
         end
         $(start(k -> :(n == 0))...)
@@ -160,34 +174,43 @@ _joined_steps(::_JoinedLoop{Steps}) where {Steps} = fieldcount(Steps)
     end
 end
 
-# The lengths of the steps and then of the sums, as statements that name them.
-function _joined_lengths_source(steps, sums, operand, rows)
+# The lengths of the steps and then of the sums along `axis`, as statements that
+# name them.
+function _joined_lengths_source(steps, sums, operand, rows, axis)
     count(::Type{<:_JoinedLiteral}) = 1
-    count(::Type{_JoinedOperand{K}}) where {K} = :(_joined_count($(operand(K))))
+    count(::Type{_JoinedOperand{K}}) where {K} = :(_joined_count($(operand(K)), $axis))
     count(::Type{_JoinedEntry{K}}) where {K} = rows(K)
     count(::Type{_JoinedCall{f,Args}}) where {f,Args} =
         foldl((n, m) -> :(_joined_common($(f === _joined_product), $n, $m)), map(count, fieldtypes(Args)))
     [:($(rows(k)) = $(count(E))) for (k, E) in enumerate((steps..., sums...))]
 end
-# The length of step `K`. `xs` has the loop's vectors, and `nothing` for a number.
-@inline _joined_rows_of(loop, step, n::Int, xs::Vararg{Any,N}) where {N} =
-    n < 0 ? _joined_own_rows(loop, step, xs...) : n
-@noinline @generated function _joined_own_rows(::_JoinedLoop{Steps}, ::Val{K}, xs::Vararg{Any,N}) where {Steps,K,N}
+# The length of step `K` along `axis`. `xs` has the loop's vectors or matrices, and
+# `nothing` for a number.
+@inline _joined_rows_of(loop, step, axis::Val, n::Int, xs::Vararg{Any,N}) where {N} =
+    n < 0 ? _joined_own_rows(loop, step, axis, xs...) : _joined_side(axis, n, xs...)
+@inline _joined_side(axis, n, ::Nothing, xs::Vararg{Any,N}) where {N} = _joined_side(axis, n, xs...)
+@inline _joined_side(axis, n, ::AbstractVector, xs::Vararg{Any,N}) where {N} = n
+@inline _joined_side(::Val{axis}, n, x::AbstractMatrix, xs::Vararg{Any,N}) where {axis,N} = size(x, axis)
+@noinline @generated function _joined_own_rows(::_JoinedLoop{Steps}, ::Val{K}, ::Val{axis},
+                                               xs::Vararg{Any,N}) where {Steps,K,axis,N}
     rows(k) = Symbol(:rows_, k)
     quote
-        $(_joined_lengths_source(fieldtypes(Steps)[1:K], (), k -> :(getfield(xs, $k)), rows)...)
+        $(_joined_lengths_source(fieldtypes(Steps)[1:K], (), k -> :(getfield(xs, $k)), rows, axis)...)
         $(rows(K))
     end
 end
-@inline _joined_count(x) = 1
-@inline _joined_count(x::AbstractVector) = length(x)
+@inline _joined_count(x, axis) = 1
+@inline _joined_count(x::AbstractVector, axis) = length(x)
+@inline _joined_count(x::AbstractMatrix, axis) = size(x, axis)
 # A `dot` repeats nothing (`exact`).
 @inline _joined_common(exact::Bool, n::Int, m::Int) =
     n == m || !exact && m == 1 ? n : !exact && n == 1 ? m : _joined_mismatch(n, m)
 @noinline _joined_mismatch(n, m) =
-    throw(DimensionMismatch("vectors of lengths $n and $m do not match"))
+    throw(DimensionMismatch("arrays of lengths $n and $m along one axis do not match"))
 @inline _joined_spread(x, i) = _joined_at(x, i)
 @inline _joined_spread(x::AbstractVector, i) = @inbounds x[length(x) == 1 ? 1 : i]
+@inline _joined_spread(x, i, j) = _joined_at(x, i)
+@inline _joined_spread(x::AbstractMatrix, i, j) = @inbounds x[size(x, 1) == 1 ? 1 : i, size(x, 2) == 1 ? 1 : j]
 
 # --- which statements join ---------------------------------------------------
 
@@ -197,9 +220,11 @@ const _JOINED_ARITHMETIC = Set{Any}(Any[+, -, *, /, abs, abs2, inv, min, max, mu
 const _JoinedNumber = Union{Base.IEEEFloat,Base.BitInteger,Bool}
 const _JoinedVector = Union{Vector{<:_JoinedNumber},
     SubArray{<:_JoinedNumber,1,<:Vector,<:Tuple{AbstractUnitRange{Int}},true}}
+const _JoinedArray = Union{_JoinedVector,Matrix{<:_JoinedNumber}}
 
 # A step (`array` is its buffer's type) or a sum (`array` is `nothing`, `T` the
-# type of the total). `vectors` are read entry by entry, `reads` otherwise.
+# type of the total). `vectors`, or matrices, are read entry by entry, `reads`
+# otherwise.
 struct _JoinedNode
     name::Symbol
     value::Any
@@ -221,6 +246,11 @@ struct _JoinedContext
     moved::Dict{Int,Int}
     # Steps whose buffer only steps and sums read.
     private::Set{Symbol}
+    # Matrices that a row sweep may take.
+    apart::Set{Symbol}
+    # How many axes the arrays that a step reads have. The type of an array may be
+    # known by its second name alone.
+    axes::Dict{Symbol,Int}
 end
 # Whether a statement gives a value a second name, and the value it names. A name
 # with several values (`b = a`, then `flag && (b = x)`) is no second name.
@@ -248,7 +278,7 @@ _joined_power(ctx::_JoinedContext, ex) = length(ex.args) == 5 &&
     _nonalloc_callee(ex.args[3], ctx.prog.ops) === (^) && Meta.isexpr(ex.args[5], :call, 2) &&
     _nonalloc_callee(ex.args[5].args[1], ctx.prog.ops) === Val && ex.args[5].args[2] in (1, 2, 3)
 
-# Whether `ex` is plain arithmetic over vectors and numbers, which are noted.
+# Whether `ex` is plain arithmetic over arrays and numbers, which are noted.
 function _joined_operand!(vectors, reads, ctx::_JoinedContext, ex)
     call = _joined_call(ctx, ex)
     if call !== nothing
@@ -269,9 +299,11 @@ function _joined_operand!(vectors, reads, ctx::_JoinedContext, ex)
     end
     T = ctx.type_of(ex)
     T isa DataType && isconcretetype(T) || return false
-    if T <: _JoinedVector
+    if T <: _JoinedArray
         ex isa Symbol || return false
-        push!(vectors, _joined_name(ctx, ex))
+        name = _joined_name(ctx, ex)
+        ctx.axes[name] = ndims(T)
+        push!(vectors, name)
         return true
     end
     _nonalloc_mentions!(reads, ex)
@@ -285,11 +317,13 @@ function _joined_step(ctx::_JoinedContext, statement)
     j !== nothing && ctx.prog.ops[j] isa _MaterializeStep && length(value.args) == 4 &&
         ctx.prog.caches[j] isa Base.RefValue || return nothing
     A = _nonalloc_slot_value(eltype(ctx.prog.caches[j]))
-    A isa DataType && A <: Vector{<:Base.IEEEFloat} && isconcretetype(A) || return nothing
+    A isa DataType && A <: Union{Vector{<:Base.IEEEFloat},Matrix{<:Base.IEEEFloat}} && isconcretetype(A) &&
+        !(name in ctx.apart) || return nothing
     # A number among its operands may come from a call that writes.
     _joined_writes(ctx, value.args[4]) && return nothing
     vectors, reads = Symbol[], Set{Symbol}()
-    _joined_operand!(vectors, reads, ctx, value.args[4]) && !isempty(vectors) || return nothing
+    _joined_operand!(vectors, reads, ctx, value.args[4]) && !isempty(vectors) &&
+        all(v -> ctx.axes[v] == ndims(A), vectors) || return nothing
     _JoinedNode(name, value.args[4], statement, A, eltype(A), unique!(vectors), reads)
 end
 
@@ -357,7 +391,8 @@ function _joined_sum(ctx::_JoinedContext, ex)
     else
         return nothing
     end
-    all(v -> (A = ctx.type_of(v); A isa DataType && A <: _JoinedVector && eltype(A) <: Base.IEEEFloat), vectors) ||
+    joins = f === LinearAlgebra.dot ? _JoinedVector : _JoinedArray
+    all(v -> (A = ctx.type_of(v); A isa DataType && A <: joins && eltype(A) <: Base.IEEEFloat), vectors) ||
         return nothing
     T = ctx.type_of(ex)
     T isa DataType && T <: Base.IEEEFloat || return nothing
@@ -392,7 +427,8 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
     same = Dict{Symbol,Symbol}(name => value for (name, value) in definitions
         if value isa Symbol && (haskey(definitions, value) || !(value in assigned)))
     ctx = _JoinedContext(prog, recipes,
-        ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same, Dict{Int,Int}(), Set{Symbol}())
+        ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same, Dict{Int,Int}(), Set{Symbol}(),
+        _joined_apart(prog, body.args, same), Dict{Symbol,Int}())
     _joined_private!(ctx, body.args, definitions)
     written = _joined_early_sums(ctx, body.args, definitions)
     statements, joined = Any[], false
@@ -417,6 +453,39 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
         prog.caches[j] = nothing
     end
     body
+end
+
+# The matrices that a row sweep may take later (`_nonalloc_sweeps!`): broadcasts
+# that a running sum or an `hcat` reads or that read one, over any number of
+# steps, and those that a sum of each row reads beside gathered rows. `same` has
+# the second names.
+function _joined_apart(prog::_StepProgram, statements, same)
+    first_name(x) = haskey(same, x) ? first_name(same[x]) : x
+    mentions(ex) = Set{Symbol}(first_name(x) for x in _nonalloc_mentions!(Set{Symbol}(), ex))
+    apart = Set{Symbol}()
+    links = [(link.name, link.kind, mapreduce(mentions, union!, link.args; init = Set{Symbol}()))
+             for link in map(s -> _sweep_link(prog, s), statements) if link !== nothing]
+    names = Set{Symbol}(name for (name, _, _) in links)
+    if any(op -> op === _GatherStep(), prog.ops)
+        step_of(s) = Meta.isexpr(s, :(=), 2) ? _nonalloc_step_index(s.args[2], length(prog.ops)) : nothing
+        # A vector beside the gathered rows joins as before.
+        matrices = Set{Symbol}(s.args[1] for s in statements if step_of(s) !== nothing && s.args[1] isa Symbol &&
+            prog.caches[step_of(s)] isa Base.RefValue && _nonalloc_slot_value(eltype(prog.caches[step_of(s)])) <: Matrix)
+        for s in statements
+            j = step_of(s)
+            j !== nothing && prog.ops[j] === _RowReduceStep(sum, 2) && union!(apart, intersect(mentions(s.args[2]), matrices))
+        end
+    end
+    known = -1
+    while known != length(apart)
+        known = length(apart)
+        for (name, kind, reads) in links
+            kind === :broadcast && !(name in apart) && isdisjoint(reads, apart) && continue
+            push!(apart, name)
+            union!(apart, intersect(reads, names))
+        end
+    end
+    apart
 end
 
 # Whether a statement keeps its place: it may write memory, or it gives a value
@@ -593,11 +662,13 @@ function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNo
     sized = map(x -> _symbol_in(x, vectors) ? x : nothing, operands)
     arrays = map(enumerate(steps)) do (k, node)
         node.name in stored || return nothing
-        j = _step!(ctx.prog, _CollectStep{node.T,1}(), _nonalloc_slot(node.array))
+        D = ndims(node.array)
+        j = _step!(ctx.prog, _CollectStep{node.T,D}(), _nonalloc_slot(node.array))
         ctx.moved[_nonalloc_step_index(node.statement.args[2], length(ctx.prog.ops))] = j
         buffer = gensym(:joined_array)
         push!(statements, Expr(:(=), buffer, _step_call(j,
-            Expr(:call, here(:_joined_rows_of), loop, Val(k), rows, sized...), vectors..., others...)))
+            (Expr(:call, here(:_joined_rows_of), loop, Val(k), Val(axis), rows, sized...) for axis in 1:D)...,
+            vectors..., others...)))
         buffer
     end
     push!(statements, Expr(:(=), result, Expr(:call, here(:_joined_run!), loop, rows, arrays..., operands...)))

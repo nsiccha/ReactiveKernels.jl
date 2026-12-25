@@ -4,6 +4,7 @@ using ReactiveKernels, MutatingFunctions, Test
 import Enzyme
 using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot
+include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
 
 @kernel joined_density(q::Vector{Float64}, y::Vector{Float64}) = begin
     z = (y .- q[1]) .* q[2]
@@ -370,5 +371,187 @@ end
     s = sum(a) + sum(abs2, a)
     for (flag, b) in ((true, x), (false, a), (true, x))
         @test k(x, y, flag) ≈ s .* b
+    end
+end
+
+# Matrices join as vectors do.
+@kernel joined_matrix(q::Vector{Float64}, X::Matrix{Float64}) = begin
+    z = (X .- q[1]) .* q[2]
+    lp::Float64 = -sum(abs2, z) / 2 + sum(z) + sum(z .* X)
+end
+@kernel joined_matrix_single(q::Vector{Float32}, X::Matrix{Float32}) = begin
+    z = (X .- q[1]) .* q[2]
+    lp::Float32 = -sum(abs2, z) / 2 + sum(z) + sum(z .* X)
+end
+@kernel joined_matrix_stored(q::Vector{Float64}, X::Matrix{Float64}) = begin
+    z = (X .- q[1]) .* q[2]
+    w = z .* z
+    out = (sum(z) + z[2, 1], sum(w), w)
+end
+@kernel joined_matrix_sizes(a::Matrix{Float64}, b::Matrix{Float64}, c::Matrix{Float64}) = begin
+    first_ = a .* c
+    second = b .+ c
+    lp::Float64 = sum(first_) + sum(abs2, second) + sum(first_ .* 2)
+    kept::Matrix{Float64} = second
+end
+# `dot` asks for equal lengths only.
+@kernel joined_matrix_dot(a::Matrix{Float64}, b::Matrix{Float64}) = begin
+    z = a .* 2
+    lp::Float64 = dot(z, b) + sum(z) + sum(abs2, z)
+end
+# Beside a matrix, a vector spreads over the columns and a row over the rows.
+@kernel joined_matrix_spread(X::Matrix{Float64}, v::Vector{Float64}, w::Vector{Float64}) = begin
+    z = X .* v .+ w'
+    lp::Float64 = sum(z) + sum(abs2, z) + sum(v .* 2) + sum(abs2, v)
+end
+@kernel joined_matrix_view(X::Matrix{Float64}) = begin
+    z = view(X, :, 2:3) .* 2
+    lp::Float64 = sum(z) + sum(abs2, z)
+end
+@kernel joined_matrix_reshaped(X::Matrix{Float64}) = begin
+    z = 2 .* X
+    v = vec(z)
+    lp::Float64 = sum(z) + sum(abs2, z) + v[3]
+end
+# A running sum along the rows takes its operand and its reader in a row sweep.
+# The sum of each row takes the gathered rows; `v` beside them joins its own sum.
+@kernel joined_beside_gathered(W::Matrix{Float64}, index::Vector{Int}, w::Vector{Float64}) = begin
+    v = w .* 2.0
+    rows = W[index, :]
+    lp::Float64 = sum(abs2, v) + sum(abs2, vec(sum(rows .* v; dims = 2)))
+end
+@kernel joined_matrix_swept(X::Matrix{Float64}, b::Float64) = begin
+    a = X .* b
+    U = cumsum(a; dims = 2)
+    W = (U .+ 1) .* b
+    beside = X .- b
+    lp::Float64 = sum(W) + sum(abs2, W) + sum(beside) + sum(abs2, beside)
+end
+# A vector read as a matrix beside a matrix: the loop reads the vector's own entries.
+@kernel joined_matrix_of_a_vector(v::Vector{Float64}, X::Matrix{Float64}) = begin
+    a = reshape(v, 3, :) .* X
+    lp::Float64 = sum(a) + sum(abs2, a)
+end
+# The type of what the helper gives is known only by the name `y`.
+@traceable function joined_last_pass(x, n)
+    old = copy(x)
+    for t in 1:n
+        new = zeros(length(x))
+        for i in 1:length(x)
+            new[i] = old[length(x)+1-i] + x[i]
+        end
+        old = new
+    end
+    old
+end
+@kernel joined_after_a_helper(x::Vector{Float64}, n::Int) = begin
+    y = joined_last_pass(x, n)
+    lp::Float64 = sum(y .* y)
+end
+wavy_matrix(rows, columns) = Float64[sin(3i + 0.7j) for i in 1:rows, j in 1:columns]
+close_to(a::AbstractMatrix, b::AbstractMatrix) = size(a) == size(b) && close_to(vec(a), vec(b))
+
+@testset "joined loops: matrices" begin
+    q, X = [0.3, 0.8], wavy_matrix(50, 40)
+    for kernel in (joined_matrix, joined_matrix_stored)
+        k, reference = prepare_nonallocating(kernel, q, X), prepare(kernel)
+        @test joined_loops(k) == 1
+        for (rows, columns) in ((50, 40), (32, 32), (1025, 2), (2, 1), (7, 3))
+            Y = wavy_matrix(rows, columns)
+            @test close_to(k(q, Y), reference(q, Y))
+        end
+        @test warm_bytes(prepare_nonallocating(kernel, q, X), q, X) == 0
+    end
+    k, reference = prepare_nonallocating(joined_matrix, q, X), prepare(joined_matrix)
+    for Y in ([1.0 NaN; 2.0 3.0], [1.0 Inf], [Inf -Inf], [0.0 -0.0], zeros(0, 4), zeros(4, 0), zeros(0, 0))
+        @test close_to(k(q, Y), reference(q, Y))
+    end
+    q32, X32 = Float32.(q), Float32.(X)
+    k = prepare_nonallocating(joined_matrix_single, q32, X32)
+    @test joined_loops(k) == 1
+    @test k(q32, X32) isa Float32 && isapprox(k(q32, X32), prepare(joined_matrix_single)(q32, X32); rtol = 1e-4)
+    k = prepare_nonallocating(joined_matrix_reshaped, X)
+    @test joined_loops(k) == 1
+    @test close_to(k(X), prepare(joined_matrix_reshaped)(X)) && close_to(k(2X), prepare(joined_matrix_reshaped)(2X))
+    @test warm_bytes(k, X) == 0
+end
+
+@testset "joined loops: sizes of matrices" begin
+    a, b, c = wavy_matrix(3, 4), wavy_matrix(4, 3)', wavy_matrix(3, 4) .+ 2
+    b = Matrix(b)
+    k, reference = prepare_nonallocating(joined_matrix_sizes, a, b, c), prepare(joined_matrix_sizes)
+    @test joined_loops(k) == 1
+    one_, row, column, none = fill(2.0, 1, 1), wavy_matrix(1, 4), wavy_matrix(3, 1), zeros(0, 4)
+    for args in ((a, b, c), (a, b, one_), (a, b, row), (a, b, column), (row, b, column), (column, row, one_), (one_, one_, one_),
+                 (one_, b, c), (none, none, none), (none, row, row), (none, none, one_), (zeros(3, 0), column, column), (a, b, c))
+        @test close_to(k(args...), reference(args...))
+    end
+    # Twelve entries each, but not of one size.
+    for args in ((a, b, wavy_matrix(2, 6)), (a, wavy_matrix(2, 6), c), (wavy_matrix(4, 3), b, c), (a, b, wavy_matrix(12, 1)))
+        @test_throws DimensionMismatch reference(args...)
+        @test_throws DimensionMismatch k(args...)
+    end
+    k, reference = prepare_nonallocating(joined_matrix_dot, a, c), prepare(joined_matrix_dot)
+    @test close_to(k(a, c), reference(a, c)) && close_to(k(a, wavy_matrix(2, 6)), reference(a, wavy_matrix(2, 6)))
+    @test_throws DimensionMismatch k(a, wavy_matrix(2, 5))
+end
+
+@testset "joined loops: matrices that keep their steps" begin
+    X, v, w = wavy_matrix(5, 4), cos.(1:5), sin.(1:4)
+    for (kernel, args) in ((joined_matrix_spread, (X, v, w)), (joined_matrix_view, (X,)), (joined_matrix_swept, (X, 0.4)))
+        k, reference = prepare_nonallocating(kernel, args...), prepare(kernel)
+        @test close_to(k(args...), reference(args...)) && close_to(k(args...), reference(args...))
+        @test warm_bytes(k, args...) == 0
+    end
+    # The sweep takes what the running sum reads and what reads it; the matrix beside it joins.
+    k = prepare_nonallocating(joined_matrix_swept, X, 0.4)
+    @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(k)) == 1
+    @test joined_loops(k) == 2
+    args = (wavy_matrix(4, 3), [2, 4, 1, 2, 3], cos.(1.0:5.0))
+    k = prepare_nonallocating(joined_beside_gathered, args...)
+    @test joined_loops(k) == 1
+    @test k(args...) ≈ prepare(joined_beside_gathered)(args...)
+end
+
+@testset "joined loops: a view of a vector, and a type known by one name" begin
+    X, v = wavy_matrix(3, 4), cos.(1.0:12.0)
+    k, reference = prepare_nonallocating(joined_matrix_of_a_vector, v, X), prepare(joined_matrix_of_a_vector)
+    @test joined_loops(k) == 1
+    @test k(v, X) ≈ reference(v, X) && k(-v, 2 .* X) ≈ reference(-v, 2 .* X)
+    @test k(v[1:3], X[:, 1:1]) ≈ reference(v[1:3], X[:, 1:1])
+    @test k(v[1:3], X) ≈ reference(v[1:3], X)        # one column repeats
+    @test_throws DimensionMismatch k(v[1:6], X)
+    @test warm_bytes(k, v, X) == 0
+    k = prepare_nonallocating(joined_after_a_helper, [0.3, -0.7, 1.1], 3)
+    @test k([0.3, -0.7, 1.1], 3) ≈ prepare(joined_after_a_helper)([0.3, -0.7, 1.1], 3)
+end
+
+@testset "joined loops: gradients of matrices" begin
+    q = [0.3, 0.8]
+    difference(f, x, i) = (moved(h) = (y = copy(x); y[i] += h; f(y)); (moved(1e-5) - moved(-1e-5)) / 2e-5)
+    function check(kernel, args; active, at)
+        reference = prepare(kernel; want = :lp)
+        k = prepare_nonallocating(kernel, args...; want = :lp)
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active)
+        g = similar(args[at])
+        value, _ = ad_value_and_gradient!(p, g, args...)
+        @test close_to(value, reference(args...))
+        f(x) = reference(args[1:at-1]..., x, args[at+1:end]...)
+        @test all(i -> isapprox(g[i], difference(f, args[at], i); rtol = 1e-5, atol = 1e-6), eachindex(g))
+        gradient!(g, args...) = (ad_value_and_gradient!(p, g, args...); nothing)
+        @test warm_bytes(gradient!, g, args...) == 0
+    end
+    for (rows, columns) in ((3, 2), (40, 30))
+        check(joined_matrix, (q, wavy_matrix(rows, columns)); active = :q, at = 1)
+    end
+    check(joined_matrix, (q, wavy_matrix(5, 4)); active = :X, at = 2)
+    # A row and a column that repeat.
+    a, b = wavy_matrix(3, 4), wavy_matrix(3, 4) .+ 1
+    for c in (wavy_matrix(1, 4), wavy_matrix(3, 1)), (active, at) in ((:a, 1), (:c, 3))
+        check(joined_matrix_sizes, (a, b, c); active, at)
+    end
+    # A vector read as a matrix of the other one's size.
+    for (active, at) in ((:v, 1), (:X, 2))
+        check(joined_matrix_of_a_vector, (cos.(1.0:12.0), wavy_matrix(3, 4)); active, at)
     end
 end

@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.345
+
+- **Faster:** `prepare_nonallocating` runs neighbouring elementwise statements over
+  matrices of one size, and the sums over them, as one loop, as it does for vectors
+  since 0.2.343. A density like `sum(abs2, (X .- a) .* b)` and its gradient now take
+  as long for a matrix as for a vector with the same entries. The density took two to
+  seven times as long before. The last digits of such a sum can change.
+
 ## 0.2.344
 
 - **Fixed, wrong results:** in `jax_source`, a vector that an `if` or a loop gives another
