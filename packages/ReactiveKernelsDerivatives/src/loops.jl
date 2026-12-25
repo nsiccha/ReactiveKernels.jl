@@ -141,7 +141,7 @@ end
 
 "What `fill` writes into a builder of its own, as one region of `b`."
 function region_of!(fill, b::Builder, bases)
-    # The way back of a loop may run its pass twice, which a region in it does not allow for.
+    # Regions in the loop over a plate's cells are not covered by tests against Enzyme yet.
     b.apart && b.in_cells && refuse("a loop in the cell of a plate")
     inner = nested(b)
     value = fill(inner)

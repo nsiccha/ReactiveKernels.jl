@@ -197,4 +197,6 @@ end # module
     # The array is not made: the only one is the gradient's.
     source = join((string(r.source) for r in plan(gradient(L.only_the_sum)).recipes), "\n")
     @test count("zeros(", source) == 1
+    source = join((string(r.source) for r in plan(gradient(L.in_one_statement)).recipes), "\n")
+    @test count("zeros(", source) == 1
 end

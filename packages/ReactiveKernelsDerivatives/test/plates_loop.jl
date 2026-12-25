@@ -413,6 +413,10 @@ end # module
         reference, expected = ad_value_and_gradient_kernel(L.any_plate_without_gradient, AutoEnzyme(); active = :q, want = :lp)(q, data...)
         @test value ≈ reference && slopes ≈ expected
     end
+    # The inner plate makes no array. What is left is the gradient's own array, which the
+    # core does not use again where a cell calls a function it cannot read.
+    @test bytes_of_many(L.any_plate_without_gradient, q, toy(7, 0.7), toy(3, 0.1)) ==
+        bytes_of_many(L.any_plate_without_gradient, q, toy(1000, 0.7), toy(1000, 0.1))
     # Cells that are all `-0.0`: the sign of the total decides between two infinities.
     zeros_below = ([1.0, 0.0], [-1.0, -2.0])
     native(kernel) = prepare(kernel; have = (:q, :y), want = :lp)(zeros_below...)
@@ -427,6 +431,12 @@ end # module
     check(L.regression, q, rows, y; name = "a second array with a gradient")
     check(L.regression_first, q, rows, y; name = "a first array with a gradient")
     @test_throws DimensionMismatch prepare(gradient(L.regression))(q, rows, y[1:6])
+    many = toy(1000, 0.7)
+    for kernel in (:lazy, :active_condition, :shared, :read_twice, :one_scale, :one_log_scale)
+        @test bytes_of_many(getglobal(L, kernel), q, many) == 0
+    end
+    @test bytes_of_many(L.weighted, q, many, many) == 0
+    @test bytes_of_many(L.scale_per_row, [0.3, -0.4, 0.2], many, [1 + i % 2 for i in 1:1000]) == 0
     check(L.sides, [0.3, 0.2], y; name = "a branch that all cells share")
     check(L.sides, [0.3, -0.2], y; name = "a branch that all cells share, the other side")
     check(L.Single.sides, [0.3f0, 0.2f0], Float32.(y); name = "a branch that all cells share, Float32", tolerance = 1.0f-5, js = false, steps = 1e-2)

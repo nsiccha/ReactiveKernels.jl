@@ -483,6 +483,25 @@ end
 
 # A shader computes with 32 bits.
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+# Julia takes scratch space for a comparison of 256 entries or more under a dot, which
+# the seven cells above do not show.
+bytes_of_many(kernel, q, data...) = let f = prepare_nonallocating(gradient(kernel), q, data...)
+    f(q, data...)
+    bytes_of(f, (q, data...))
+    bytes_of(f, (q, data...))
+end
+@testset "a thousand cells without allocation" begin
+    y, q, group = toy(1000, 0.7), [0.3, -0.2], [1 + i % 3 for i in 1:1000]
+    for kernel in (:normal, :robust, :owned_rule, :within, :shared_inside, :may_throw, :data_plate)
+        @test bytes_of_many(getglobal(Plates, kernel), q, y) == 0
+    end
+    @test bytes_of_many(Plates.lazy_data_plate, [0.3], y) == 0
+    @test bytes_of_many(Plates.weighted, q, y, toy(1000, 0.1)) == 0
+    @test bytes_of_many(Plates.looped, toy(3, 0.4), group, y) == 0
+    @test bytes_of_many(Plates.logistic, toy(5, 0.4), group, y, Float64.(isodd.(1:1000))) == 0
+    @test bytes_of_many(Plates.owned_rule_of_two, q, [i % 6 for i in 1:1000], y) == 0
+end
+
 check_webgpu(name, kernel, q, data...) = @testset "a plate in WebGPU: $name" begin
     g = gradient(kernel)
     source = wgsl_source(g, q, data...)
@@ -598,3 +617,4 @@ end
 
 include("loop_sums.jl")
 include("plates_loop.jl")
+include("hidden_loops.jl")

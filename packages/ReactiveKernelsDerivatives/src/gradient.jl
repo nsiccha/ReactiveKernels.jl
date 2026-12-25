@@ -39,7 +39,8 @@ tuples, functions and kernels that the kernel calls, plates and `for` loops.
 The sum of an array that a loop fills is added up in that loop, for a `for` loop in
 order. `sum` of an array adds in another order, so the last digits of the value can
 differ from the kernel's. Where the terms cancel, these are the last digits of the
-terms, not of their sum.
+terms, not of their sum, and where a part of the sum overflows, the order decides
+between `Inf` and a finite number.
 
 A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
 `history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate

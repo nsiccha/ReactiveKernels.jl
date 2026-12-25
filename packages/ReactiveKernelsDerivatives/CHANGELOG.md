@@ -9,8 +9,8 @@
 - Plates whose cells decide a branch for themselves, read entries of matrices, run
   over rows of data of one or several lengths, or contain another plate. Only the
   side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
-  give an array are refused. So is a function with a loop that a loop calls in a plate
-  without an array, which has a single cell.
+  give an array are refused. In any plate, also in one without an array, which has a
+  single cell, a statement with a loop cannot call a function with a loop.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
 - A branch that all cells of such a plate share comes out of its loop: one loop for
@@ -60,6 +60,9 @@
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.
+- A loop can call a function that has a loop itself. Where the gradient flows through
+  several numbers that the function takes, `prepare_nonallocating` throws for now;
+  `prepare` works, and the gradient allocates in every pass.
 - `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
   gradient flows through `x`.
 
