@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.336
+## 0.2.337
 
 - **Fixed, wrong results** of `jax_source`: a slice or a gather of a vector of records,
   `rows[1:end-1]` or `rows[[3, 1]]`, lost the lengths of a field that is a vector. In a
@@ -42,7 +42,7 @@ are recorded in the git history only.
   flat ones. It returned the list of the rows. A single struct in the data may be given as a
   dict by field name, as a named tuple may.
 
-## 0.2.335
+## 0.2.336
 
 - **Fixed, wrong results** of `jax_source` with `plate_layout = :chains`: a vector indexed by
   a mask, `v[mask]`, read the entry before each one that the mask selects. If the mask
@@ -50,6 +50,20 @@ are recorded in the git history only.
   Export a module again to get the fix.
 - **Fixed:** with `plate_layout = :chains`, a mask of a row inside a plate, `y[mask]`, failed
   inside JAX with a `TypeError`.
+
+## 0.2.335
+
+- **Breaking:** FlatPPL is now a package of its own, `ReactiveKernelsFlatPPL`
+  under `packages/`. Add it to your project and write
+  `using ReactiveKernelsFlatPPL` before `flatppl_source` or `flatppl_segments`.
+  Without it, both stop with an error that says so.
+- **Breaking:** the private names of the FlatPPL back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsFlatPPL`:
+  `translate_call` for `_flatppl_function_call`, `valid_in_arm` for
+  `_flatppl_valid_in_arm`, `elementwise` for `_flatppl_elementwise` and
+  `translate_input` for `_flatppl_input`.
+- A change to the FlatPPL back end no longer makes ReactiveKernels compile again
+  in a checkout. The generated programs are unchanged.
 
 ## 0.2.334
 

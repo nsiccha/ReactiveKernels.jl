@@ -1,6 +1,7 @@
 module FlatPPLLawTests
 
 using Test
+import ReactiveKernelsFlatPPL
 import ReactiveKernelsDistributionKernels: flatppl_law, DistributionKernelSources as D
 
 normal(x,y) = x + y

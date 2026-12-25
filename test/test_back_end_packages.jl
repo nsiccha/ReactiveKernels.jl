@@ -4,6 +4,7 @@ module TestBackEndPackages
 # Julia version this suite runs on. On Linux with Julia 1.10 the package job of
 # `.github/workflows/test.yml` runs them, so this file leaves them out there.
 const BACK_ENDS = (
+    "ReactiveKernelsFlatPPL",
     "ReactiveKernelsJS",
 )
 
