@@ -34,13 +34,17 @@ end
 # The first call in `ex` that draws from a generator the statement did not make, or
 # `nothing`. `names` are values of the kernel, `own` the generators the statement made.
 function _find_draw(ex, mod, names, own::Set{Symbol})
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return nothing
-    head, args = ex.head, ex.args
-    if head === :(=) && args[1] isa Symbol
-        _makes_generator(args[2], mod, own) ? push!(own, args[1]) : delete!(own, args[1])
-    elseif head === :call || head === :. && Meta.isexpr(last(args), :tuple)
-        given = head === :call ? args[2:end] : last(args).args
-        positional = filter(a -> !Meta.isexpr(a, (:kw, :parameters)), given)
+    ex isa Expr || return nothing
+    head, args = ex.head::Symbol, ex.args::Vector{Any}
+    head in (:quote, :inert) && return nothing
+    place = get(args, 1, nothing)
+    if head === :(=) && place isa Symbol
+        _makes_generator(args[2], mod, own) ? push!(own, place) : delete!(own, place)
+    elseif head === :call || head === :. && Meta.isexpr(args[end], :tuple)
+        positional = Any[]
+        for a in (head === :call ? args[2:end] : (args[end]::Expr).args::Vector{Any})
+            Meta.isexpr(a, (:kw, :parameters)) || push!(positional, a)
+        end
         _is_draw(args[1], mod, names) &&
             (isempty(positional) || !_makes_generator(positional[1], mod, own)) && return ex
         # `map(randn, sizes)`
@@ -54,7 +58,7 @@ function _find_draw(ex, mod, names, own::Set{Symbol})
 end
 function _is_draw(f, mod, names)
     name = _called_name(f)
-    name isa Symbol && name in _DRAW_NAMES && !(name in names) || return false
+    name isa Symbol && _symbol_in(name, _DRAW_NAMES) && !(name in names) || return false
     g = _written_callee(mod, f)
     _any_of(draw -> draw === g, _DRAWS)
 end

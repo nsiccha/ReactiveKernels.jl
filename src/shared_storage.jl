@@ -14,12 +14,20 @@ function _hides_array(@nospecialize(T))
     T isa DataType && isconcretetype(T) || return true
     isbitstype(T) && return false
     T <: Union{SubArray,Base.ReshapedArray,Base.ReinterpretArray,Adjoint,Transpose} &&
-        return any(_field_hides_array, fieldtypes(T))
-    any(F -> !isbitstype(F) && !(F <: Union{Symbol,AbstractString,Type,Module}), fieldtypes(T))
+        return _any_field(_field_hides_array, T)
+    _any_field(F -> !isbitstype(F) && !(F <: Union{Symbol,AbstractString,Type,Module}), T)
+end
+# `any` of the types of its fields. Packages extend `any`, and a new method would
+# discard the compiled code of its callers here.
+function _any_field(f, @nospecialize(T))
+    for i in 1:fieldcount(T)
+        f(fieldtype(T, i))::Bool && return true
+    end
+    false
 end
 # `Base.dataids` of a view, a reshape or a transpose is that of the arrays in it.
 _field_hides_array(@nospecialize(F)) =
-    F isa DataType && F <: Tuple ? any(_field_hides_array, fieldtypes(F)) :
+    F isa DataType && F <: Tuple ? _any_field(_field_hides_array, F) :
     F <: AbstractArray && _hides_array(F)
 # The answer depends on the type alone, so it is a constant where a caller compiles.
 @generated _hides_storage(::Type{T}) where {T} = _hides_array(T)
