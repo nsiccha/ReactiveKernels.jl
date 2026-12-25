@@ -49,6 +49,10 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- `exp` of a number in a loop that fills an array, as in a mixture over the cells of a
+  plate, takes less time under `prepare_nonallocating`: with 16 parts and 1,000 rows the
+  gradient took 46 instead of 60 µs. Under `prepare` nothing changes, and neither do the
+  numbers: no digit differed in the cases tried.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
