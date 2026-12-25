@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module Shorter
 using ReactiveKernels
@@ -198,6 +199,25 @@ end
     @test slopes(Shorter.weighted_rule, [0.3], [2, 1], 2.0) ≈ [2 * (1 / 0.3 + 1 / 1.3 + 1 / 0.3)]
     @test agrees(Shorter.scale_cancels, [0.3, 0.1], [1.0, 2.0], [0.5, -1.0], 2.0)
     @test agrees(Shorter.sum_beside_mean, [0.3], [1.0, 2.0], [1.0, 2.0])
+end
+
+@testset "no entries, in JavaScript and in the form that runs on a GPU" begin
+    g = gradient_kernel(Shorter.sum_of_quotients; active = :q)
+    @test occursin("unless_empty", source_of(g))
+    V = Vector{Float64}
+    p = update_in_place(Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :y => V], outputs = (:lp, :slope),
+        body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :y))]))
+    for (q, y) in (([0.3, 800.0], Float64[]), ([0.3, 0.5], [1.0, 2.0]))
+        value, slopes = prepare(g)(q, y)
+        @test isempty(y) ? slopes == [0.0, 0.0] : slopes ≈ [-2, 2 * 0.3 - 3] ./ exp(0.5)
+        lp, slope = zeros(1), zeros(2, 1)
+        m = prepare_device(p, 1; storage = storage_needed(p, q, y))
+        @test all(iszero, launch!(m, [-1], (lp, slope), (reshape(q, :, 1), reshape(y, :, 1))))
+        @test only(lp) ≈ value && vec(slope) ≈ slopes
+        ReactiveKernelsJS.default_node() === nothing && continue
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value
+        @test first(there) ≈ value && last(there) ≈ slopes
+    end
 end
 
 @testset "a cotangent is a floating-point number, and the two sides of an ifelse have one type" begin

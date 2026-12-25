@@ -33,6 +33,26 @@ for T in (Float64, Float32)
         @kernel $(named(:log_odds))(q::$V, y::$V) = begin
             lp::$T = sum(y .* loglogistic.(q)) + sum((1 .- y) .* log1mlogistic.(q))
         end
+        # The steps of `logaddexp`, written by the author too, before it and after it.
+        @kernel $(named(:apart_before))(q::$V, y::$V) = begin
+            apart = ifelse.(q .== y, $(zero(T)), q .- y)
+            rest = log1pexp.(.-abs.(apart))
+            lp::$T = 3 * sum(apart) + sum(rest) + sum(logaddexp.(q, y))
+        end
+        @kernel $(named(:apart_after))(q::$V, y::$V) = begin
+            both = logaddexp.(q, y)
+            apart = ifelse.(q .== y, $(zero(T)), q .- y)
+            rest = log1pexp.(.-abs.(apart))
+            lp::$T = sum(both) + 3 * sum(apart) + sum(rest)
+        end
+        # The 1 has 64 bits, whatever `q` has, and so has the density.
+        @kernel $(named(:wide_one))(q::$V, y::$V) = begin
+            lp = sum(y .* q .- log.(1.0 .+ exp.(q)))
+        end
+        # Data that the gradient does not flow through, in whole numbers.
+        @kernel $(named(:whole_numbers))(q::$V, k::Vector{Int}, m::Vector{Int}) = begin
+            lp = sum(q .* logaddexp.(k, m))
+        end
         # The exponential is needed besides.
         @kernel $(named(:exp_too))(q::$V, y::$V) = begin
             e = exp.(q)
@@ -80,6 +100,29 @@ end
     @test last(fixed(q, y)) ≈ last(g(q, y))
 end
 
+@testset "what is written for log(1 + exp(x)), $T" for T in (Float64, Float32)
+    of(name) = gradient_kernel(getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32")); active = :q)
+    text(g) = join((string(r.source) for r in g.graph.recipes), "\n")
+    q, y = T[0.3, -1.2], T[0.5, 1]
+    # Its loop is its own, and the exponential is written out in the loop.
+    @test occursin(r"^(\w+ = )?log1pexp\.\(q\)$"m, text(of(:by_name)))
+    @test occursin("_native_scalar_exp.(q)", text(of(:exp_too)))
+    wide = getglobal(Softplus, T === Float64 ? :wide_one : :wide_one32)
+    value, slopes = prepare(of(:wide_one))(q, y)
+    @test value isa Float64
+    @test value ≈ only(prepare(extract(wide; want = (:lp,)))(q, y)) rtol = 4eps()
+    @test slopes isa Vector{T} && slopes ≈ y .- 1 ./ (1 .+ exp.(-q))
+    for name in (:apart_before, :apart_after)
+        value, slopes = prepare(of(name))(q, y)
+        d = q .- y
+        @test slopes ≈ 3 .- sign.(d) ./ (1 .+ exp.(abs.(d))) .+ 1 ./ (1 .+ exp.(-d))
+        @test value ≈ 3 * sum(d) + sum(log1p.(exp.(.-abs.(d)))) + sum(Softplus.logaddexp.(q, y))
+    end
+    k, m = [1, 5, 2], [1, 2, 700]
+    value, slopes = prepare(of(:whole_numbers))(T[1, 2, 3], k, m)
+    @test slopes isa Vector{T} && slopes ≈ T.(Softplus.logaddexp.(k, m)) && value ≈ sum(T[1, 2, 3] .* Softplus.logaddexp.(k, m))
+end
+
 @testset "log(1 + exp(x)) in JavaScript, and beside its exponential" begin
     q, y = [0.3, -1.2, 710.0, -745.0], [0.5, 1.0, 0.25, 0.75]
     generated = gradient_kernel(Softplus.as_written; active = :q)
@@ -111,4 +154,12 @@ end
     @test g(T[Inf, -Inf, 1], T[1, 1, Inf]) == (Inf, [2, 0, 0])
     @test g(T[-Inf], T[-Inf]) == (-Inf, [1]) && g(T[Inf], T[Inf]) == (Inf, [1]) && last(g(T[1], T[2])) == [1]
     @test all(isnan, (first(g(T[NaN], T[1])), only(last(g(T[NaN], T[1])))))
+    # An array of `Bool` would allocate from 256 entries on.
+    q, y = T.(randn(1000)), T.(randn(1000))
+    for name in (:two_ways, :one_beside_many, :log_odds)
+        fixed = prepare_nonallocating(gradient_kernel(getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32")); active = :q), q, y)
+        bytes(f, q, y) = @allocated f(q, y)
+        @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
+        @test last(fixed(q, y)) ≈ last(of(name)(q, y))
+    end
 end

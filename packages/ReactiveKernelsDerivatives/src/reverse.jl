@@ -256,7 +256,7 @@ end
 # else reads `c`.
 function computed_anew(b::Builder, x::Symbol, c)
     s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
-    s isa Statement && s.dotted && s.f in CHEAP && b.types[c] == b.types[x] ?
+    s isa Statement && s.dotted && is_cheap(s.f) && b.types[c] == b.types[x] ?
         spelled(b, s, Any[spelled(b, a) for a in s.args]) :
         Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, c))
 end

@@ -129,6 +129,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     if b.forward
         x = softplus_operand(b, f, args, dotted)
         x === nothing || return write!(b, log1pexp, x; dotted, base)
+        is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; base)
     end
     # A function of the author may give another value each time, like `rand`.
     known = b.forward && !(f in ALWAYS_THE_SAME) ? nothing : found(b, f, args, dotted)
@@ -180,7 +181,7 @@ function one_size!(b::Builder, name, ref, args, types)
             push!(b.sizes, (first_size, other))
             b.parent[other] = first_size
         end
-    elseif length(arrays) != 1 || count(!is_number, types) != 1
+    elseif length(arrays) != count(!is_number, types) || !allequal(size_name(b, a) for a in arrays)
         # The result can be larger than any one operand: it has a size of its own.
         return
     end
@@ -236,7 +237,8 @@ end
 spelled(::Builder, x) = x
 function spelled(b::Builder, s::Statement, args)
     s.dotted || return Expr(:call, spelled(b, s.ref), args...)
-    head = s.f === exp ? GlobalRef(RK, :_native_scalar_exp) : spelled(b, s.ref)
+    s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
+    head = s.f === exp ? NATIVE_EXP : spelled(b, s.ref)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
         return Expr(:call, Symbol(".", head), args...)
     Expr(:., head, Expr(:tuple, args...))
@@ -248,7 +250,7 @@ size_of(x::Expr) = 1 + sum(size_of, x.args; init = 0)
 const LONGEST = 80
 
 # What costs less to compute again than to keep in an array of its own.
-const CHEAP = (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan)
+is_cheap(f) = f in (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
 
 """
     written(builder, block) -> (assignments, results)
@@ -273,16 +275,16 @@ function written(b::Builder, block::Block)
         s isa Written && count_names!(read_by_calls, s.expression)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
-    again(s) = s.dotted && s.f in CHEAP && all(a -> !haskey(moved, a) || a in cheap, s.args)
+    again(s) = s.dotted && is_cheap(s.f) && all(a -> !haskey(moved, a) || a in cheap, s.args)
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
     assignments = Any[]
     for s in steps
         if s isa Statement
             args = Any[operand(a) for a in s.args]
-            ex = is_softplus_sum(b, s) ? larger_and_rest!(assignments, b, s, args) : spelled(b, s, args)
+            ex = spelled(b, s, args)
             once = uses[s.name] == 1 || again(s) &&
                 (eltype(b.types[s.name]) === Bool || uses[s.name] == get(by_entry, s.name, 0))
-            alone = s.dotted && s.f in OWN_LOOP
+            alone = s.dotted && runs_alone(s.f)
             if once && !alone && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
                 again(s) && push!(cheap, s.name)
                 moved[s.name] = ex
