@@ -150,6 +150,7 @@ function row_call!(b::Builder, f, ref, args)
         row.f === b.definitions[args[first(arrays)]].f || return nothing
         below[k] = only(row.args)
     end
+    refuse_an_own_method(b, f, Any[atom_type(b, a) for a in below])
     write!(b, b.definitions[args[first(arrays)]].f, apply!(b, f, ref, below, false))
 end
 # The cotangent of the row `x`, which is that of the vector it lies over.
@@ -162,6 +163,8 @@ end
 
 # --- the author's calls ---------------------------------------------------------------------
 
+refuse_an_own_sum(b::Builder, f, types) =
+    runs_an_own_method(b, f, types) && refuse("`", nameof(f), "` over an axis runs a method of yours here, which the gradient does not take")
 "The axis in `f(x; dims = 1)` or `f(x; dims = 2)`, and the call without it, or `nothing`."
 function taken_axis(args)
     keywords = Any[]
@@ -182,9 +185,13 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     f, _ = callee(b, s, head)
     if f === sum && length(rest) == 2
         g, gref = callee(b, s, rest[1])
-        x = apply!(b, g, gref, Any[lower!(b, s, rest[2])], true)
+        x = lower!(b, s, rest[2])
+        refuse_an_own_sum(b, f, Any[Core.Typeof(g), atom_type(b, x)])
+        x = apply!(b, g, gref, Any[x], true)
     elseif f in (sum, logsumexp) && length(rest) == 1
         x = lower!(b, s, only(rest))
+        # Over data the author's method runs as it stands.
+        is_active(b, x) && refuse_an_own_sum(b, f, Any[atom_type(b, x)])
     else
         return nothing
     end

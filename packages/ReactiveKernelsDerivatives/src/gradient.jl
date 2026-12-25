@@ -72,7 +72,10 @@ body. The gradient holds that body as it is when `gradient_kernel` is called. If
 define the function again, call `gradient_kernel` again too: the old gradient goes on to
 give the old value and the old slope, without an error, where Enzyme follows the new
 definition. A function that writes into an array it is given is refused, whatever its name. One
-that makes its array itself and hands it back is taken. Not found, so that the gradient
+that makes its array itself and hands it back is taken. Refused too is a call of Julia's, such
+as `dot(p, q)`, `q - p`, `p' * q` or `y[p]`, that gets an array beside an array type of yours
+that holds no memory, unless it runs your own method: Julia's code may hand both to another
+method of yours. `p .* q`, `dot(Array(p), q)` and an `SVector` are taken. Not found, so that the gradient
 can be wrong without an error, is a write by a method that the function's code does not
 show: a method of an array type of another package that stands in a field declared
 `AbstractVector`, or your own method of a function such as `==` that Julia's code calls.
@@ -298,7 +301,7 @@ constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? val
 
 function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
-    why = why_it_writes(r, Type[atom_type(b, a) for a in inputs])
+    why = why_it_writes(r, Type[atom_type(b, a) for a in inputs], code_around(b))
     why === nothing || refuse("`", only_name(r), "`", why)
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)

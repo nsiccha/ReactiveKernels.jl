@@ -25,7 +25,7 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     isconcretetype(T) || (T = result_type(r, Type[atom_type(b, a) for a in inputs]))
     kernel = isconcretetype(T) ? kernel_of_recipe(spec, r) : nothing
     kernel === nothing && return false
-    why = why_it_writes(r, Type[atom_type(b, a) for a in inputs])
+    why = why_it_writes(r, Type[atom_type(b, a) for a in inputs], code_around(b))
     why === nothing || refuse("`", only_name(r), "`", why)
     name = values[canon_id(p.graph, only(r.outputs).id)] = fresh!(b, only_name(r))
     b.types[name] = T

@@ -233,7 +233,7 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         x = lower!(b, s, args[2])
         # Not where the author has a `sum` of their own for this function and this array.
         runs_an_own_method(b, sum, Any[Core.Typeof(g), atom_type(b, x)]) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
-        return write_asked!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
+        return write_instead!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
@@ -303,7 +303,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     # The type is known here.
     f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
-    if !dotted && b.forward && any(a -> is_active(b, a), args) && runs_an_own_method(b, f, types)
+    own_method = !dotted && b.forward && runs_an_own_method(b, f, types)
+    if own_method && any(a -> is_active(b, a), args)
         own = string(show_call(ref, false), " runs a method of yours here, whose steps the gradient follows. Write its result with dots, as in `2 .* (x .- p)`")
         value = try
             opened!(b, f, ref, args, false)
@@ -323,14 +324,14 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)
     end
-    step = dotted ? nothing : matrix_call!(b, f, args)
+    step = dotted || own_method ? nothing : matrix_call!(b, f, args)
     step === nothing || return step
     if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
         if f === (*) && length(args) == 2 && all(is_array, types)
             row = get(b.definitions, args[1], nothing)
             if row isa Statement && row.f in (adjoint, transpose) && all(T -> T <: AbstractVector,
                     (atom_type(b, only(row.args)), types[2]))
-                return write!(b, dot, only(row.args), args[2])
+                return write_instead!(b, dot, only(row.args), args[2])
             end
         elseif f === (+) || f === (-) || f === (*) || f === (/) && is_number(types[2])
             row = row_call!(b, f, ref, args)

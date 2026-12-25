@@ -81,7 +81,11 @@
     of yours.
   - An array type without memory, such as an `SVector` of `StaticArrays` or one of yours with
     numbers as fields, is taken in all these places but the loop. One that holds an address
-    (`Ptr`) is not.
+    (`Ptr`) is not, and neither is `x[p]` with a `p` of yours.
+  - Refused as well is one of Julia's functions that gets an array beside such a type of yours,
+    as in `dot(p, q)`, `q - p` or `p' * q`, unless the call runs a method of yours itself. Julia's
+    code may hand both to another method of yours: `p' * q` runs `dot(p, q)`, and the gradient
+    had the slope of Julia's `dot` without an error.
   - A number of a type of yours is taken there, unless it holds an array or an address.
   - Refused as well is a dot that is run by your own `BroadcastStyle`, or by a method that you or
     a package have for `broadcasted`, for `broadcastable` of an array, or for Julia's
@@ -99,11 +103,17 @@
     after it has read. Under a dot with one of Julia's functions, as in `sum(x .* q)`, the slope
     is then wrong without an error, unless you have a `*` of your own for these numbers. A kernel
     must not call such a method: "a call must not change its inputs".
+  - Not found either is a method of yours that gets the operands of a dot without a
+    `Broadcasted`, such as `Base.Broadcast.combine_eltypes(::typeof(f), ::Tuple)`.
 - A method of yours for a function of Julia's or of a package's, such as a `-`, a `dot` or a
   `sum(f, x)` for an array type or a number type of yours, is taken apart like any function of
-  yours. Before, the
-  gradient used the derivative of the function's own method, and was wrong without an error
-  where yours computes something else.
+  yours. Before, the gradient used the derivative of the function's own method, and was wrong
+  without an error where yours computes something else. "Yours" is what is defined under the
+  top module of the kernel. What another package defines counts as that package's, also if you
+  wrote it.
+- Where the gradient writes another call than you did, such as `dot(x, A * y)` for
+  `dot(x, A, y)`, it is refused if you have a method for the call that it writes. Before, the
+  value and the slope could be those of your method, where Julia does not run it.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written
@@ -191,6 +201,11 @@
   yours or of a package other than `StaticArrays`, such as `p .* q[1]` with an `ArrayPartition`
   of `SVector`s. Write `Vector(p) .* q[1]`. So are `exp.(x)` with a `Fill` and `x .* q` with a
   `Zeros` of `FillArrays`. Write `exp.(Vector(x))` and `Vector(x) .* q`.
+- Refused now as well: one of Julia's functions that gets an array beside an array type of yours
+  without memory, as in `dot(p, q)`, `q - p`, `dot(q, A, p)`, `vcat(q, p)` or `y[p]`, where no
+  method of yours is called by it itself. The message is "gets an array beside a `MyPair`". Write
+  `q .- p`, or give the call `Array(p)`. `p .* q`, `p * q[1]` and `sum(p)` are taken as before, and
+  so is an `SVector`.
 - Refused now as well: a `-`, `+`, `*` or `/` of yours for a type of yours that no gradient can
   be written for as for a function of yours, such as one that ends in `[a, b]` or in
   `[f(v) for v in x]`. Where it gives the same as Julia's, the gradient was right before. Write

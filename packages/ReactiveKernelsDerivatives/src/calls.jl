@@ -142,8 +142,8 @@ What a refusal says about the recipe `r`, called as a whole with operands of the
 if it writes into one of them. Of a plate the recipes of its cell are asked, not the
 core's code around them.
 """
-function why_it_writes(r::Recipe, types)
-    recipe_kind(r) === :plate || return why_it_writes(Tuple{Core.Typeof(called_function(r.op)),types...})
+function why_it_writes(r::Recipe, types, around = ())
+    recipe_kind(r) === :plate || return why_it_writes(Tuple{Core.Typeof(called_function(r.op)),types...}, around)
     (; cell, shared) = plate_parts(r)
     id(v) = canon_id(cell.graph, v.id)
     known = Dict{Any,Any}(id(v) => k in shared || !(T <: Union{AbstractArray,Tuple,Ref}) ? T : eltype(T)
@@ -153,7 +153,7 @@ function why_it_writes(r::Recipe, types)
         for v in q.outputs
             known[id(v)] = isconcretetype(valtype(v)) || length(q.outputs) > 1 ? valtype(v) : result_type(q, inputs)
         end
-        why = why_it_writes(q, inputs)
+        why = why_it_writes(q, inputs, around)
         why === nothing || return why
     end
     nothing

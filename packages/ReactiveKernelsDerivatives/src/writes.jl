@@ -279,6 +279,9 @@ list `ONLY_READS`. Any other counts as writing. So does what is not known: a fun
 of a list, the address of an array, and an operand whose type is or names one of the
 author's, for which Julia's code may call the author's own methods, such as `iterate`.
 
+One of Julia's functions that gets an array beside an array type of the author's without
+memory counts as writing too, see `beside_memory`.
+
 The same holds for an operand that holds something from outside and of which the compiler
 does not know that it is of the author's type, as for an object in a field
 `data::AbstractVector` or in a field without a type.
@@ -299,14 +302,15 @@ numbers: `kron`, `det`, `inv`, `lu`, `qr`, `eigen`, `accumulate`, `findall`, `un
 writes_into_operands(sig) = why_it_writes(sig) !== nothing
 """
 What a refusal says about a call that `writes_into_operands`, or `nothing`. The call stands
-in code of the modules `around`, whose types may be what an open type hides.
+in code of the modules `around`, whose types may be what an open type hides. The first of them
+is the kernel's.
 """
 function why_it_writes(sig, around = ())
     types = Any[sig.parameters...]
     # What an object of the author's keeps for itself is not what the call is given.
     given = Bool[!of_the_author(types[1]) && can_be_written(types[1]); map(can_be_written, types[2:end])]
     any(given) || return nothing
-    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false)
+    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, isempty(around) ? nothing : Base.moduleroot(first(around)))
     writes = try
         foreach(m -> is_from(asked, m), around)
         foreach(T -> foreach(N -> is_from(asked, home_of(N)), held_in(T)), types)
@@ -329,6 +333,8 @@ mutable struct WriteAnswers
     from::Dict{Module,Union{Nothing,Vector{Any}}}
     # Whether code with a `try` was read. A call that throws need not end the gradient then.
     tries::Bool
+    # The kernel's own top module.
+    root::Union{Nothing,Module}
 end
 is_from(asked, m::Module) = by_convention(m) || foreach(M -> get!(asked.from, M, nothing), (m, Base.moduleroot(m)))
 function own_types(asked)
@@ -381,6 +387,23 @@ end
 holds_what_can_be_written(T) = T <: Ptr || can_be_written(T) && !(isconcretetype(T) && !ismutabletype(T) && !any(holds_what_can_be_written, fieldtypes(T)))
 # Which methods Julia calls for it differs from version to version, so none is looked into.
 by_own_methods(O) = string(" reads a `", nameof(Base.unwrap_unionall(O)), "` with Julia's code, which may call any method of that type")
+"""
+The array type of the author's, without memory and under the kernel's own top module `root`,
+that a call of one of Julia's functions gets beside an array with memory, or `nothing`. Julia's
+method can hand both on to a method of the author's that nothing asks: `p' * x` runs
+`dot(p, x)`, which may write into `x` or give another slope than the rule. `given` marks the
+operands that may be written into. Under a dot the type gets no other operand, unless
+`why_its_dots_write` finds a way.
+"""
+function beside_memory(f, types, given, root)
+    root === nothing || f in LOOKS_ONLY || f in (broadcast, Base.broadcasted) || is_harmless(f) || puts_as_is(f, types) ? nothing :
+        for (k, T) in enumerate(types), N in named_in(T)
+            N <: AbstractArray && is_read(N) && is_without_memory(N) && Base.moduleroot(home_of(N)) === root &&
+                any(j -> j != k && given[j] && !(types[j] <: Function), eachindex(types)) && return N
+        end
+end
+gets_it_beside(N) = string(" gets an array beside a `", nameof(Base.unwrap_unionall(N)), "`, and Julia's code may hand both to another method of yours. Write the call with dots, or give it `Array(…)` of the `",
+    nameof(Base.unwrap_unionall(N)), "`")
 # What Julia's dots run over for an operand of type `T`, such as a `Ref` of an object.
 under_a_dot(T) = Core.Compiler.return_type(Tuple{typeof(Base.broadcastable),T})
 # The style by which Julia runs the dots over what stands in `over`, or `Union{}` if it throws.
@@ -399,8 +422,8 @@ What a refusal says where a style that is not Julia's runs the dots over operand
 `types`, or `nothing`. Its methods get all the operands, so that one may write into another. An
 `SVector` beside a `Vector` leaves the dots to Julia's style.
 
-The dots of `StaticArrays` alone are taken to go entry by entry and to write into nothing they
-are given. So its style runs them over arrays without memory, and over those that the kernel's
+The dots of `StaticArrays` alone, told by the type of the style, are taken to go entry by entry
+and to write into nothing they are given. So its style runs them over arrays without memory, and over those that the kernel's
 own dots have `made`. Any other is refused there too in a statement of the kernel (`apart`),
 which the gradient takes entry by entry: the dots of two `ArrayPartition`s of
 `RecursiveArrayTools` go part by part, and gave a wrong slope. So did `sum(abs2, x)` over data
@@ -415,7 +438,7 @@ function why_not_by_its_style(types; made = falses(length(types)), apart = false
     isempty(own) && !isconcretetype(style) && style !== Union{} &&
         (own = filter(T -> has_own_method(Tuple{Type{Base.Broadcast.BroadcastStyle},Type{T}}), over))
     isempty(own) && return nothing
-    trusted = all(N -> is_static_arrays(Base.moduleroot(home_of(N))), own)
+    trusted = style isa DataType && all(N -> is_static_arrays(Base.moduleroot(home_of(N))), Any[style; own])
     by = string(" is run by the methods for `", nameof(Base.unwrap_unionall(first(own))), "`, which ")
     any(k -> written[k] && !(trusted && made[k]), eachindex(types)) && return by * "may write into an array it is given"
     apart && !trusted ? by * "need not go entry by entry" : nothing
@@ -448,6 +471,9 @@ end
 What a refusal says where a method of the author's for Julia's `Broadcasted` gets the operands
 of `f.(xs...)`, or `nothing`. A package's methods for a style that is not Julia's are not asked
 about, since `why_not_by_its_style` has judged that style. Those from the modules `around` are.
+
+Not found is a method that gets the operands without a `Broadcasted`, such as
+`Base.Broadcast.combine_eltypes(::typeof(f), ::Tuple)`.
 """
 function why_not_by_a_method_for_the_dots(F, types, around = ())
     methods = methods_for_the_dots()
@@ -455,6 +481,8 @@ function why_not_by_a_method_for_the_dots(F, types, around = ())
     over = Any[under_a_dot(T) for T in types]
     style = style_over(over)
     style === Union{} && return nothing
+    # `copyto!` gets the dots with `Nothing` for the style.
+    style = Union{style,Nothing}
     # An operand can be dots itself, as in `f.(x) .* y`.
     operands = Tuple{(Union{T,Base.Broadcast.Broadcasted} for T in over)...}
     # Compared one by one: `typeintersect` of two `Broadcasted` that have nothing in common need
@@ -470,7 +498,7 @@ function why_not_by_a_method_for_the_dots(F, types, around = ())
         of_a_style(P) = P isa DataType && !(Base.moduleroot(m.module) in roots(around)) && any(is_read, named_in(P.parameters[1]))
         any(k -> k < length(given) && names_the_dots(given[k+1]) && !of_a_style(Base.unwrap_unionall(given[k+1])) &&
                  meets(given[k+1], m.sig) &&
-                 typeintersect(m.sig, Tuple{Any,(k == 1 ? (Any,) : (Array, Any))...,Vararg{Any}}) !== Union{}, 1:2) || continue
+                 typeintersect(m.sig, Tuple{Any,(k == 1 ? (Any,) : (Union{Array,BitArray}, Any))...,Vararg{Any}}) !== Union{}, 1:2) || continue
         return string(" is run by the method of `", m.module, "` for `", m.name, "` of a `Broadcasted`, which need not go entry by entry")
     end
 end
@@ -526,6 +554,8 @@ function why_it_writes(b::Builder, f, args, dotted::Bool)
     if dotted
         why = why_its_dots_write(f, types, made, around)
         why === nothing || return why
+    elseif (N = beside_memory(b, f, args, types)) !== nothing
+        return gets_it_beside(N)
     elseif any(made) && !has_own_method(Tuple{Core.Typeof(f),types...})
         types = Any[by_dots ? Array{eltype(T),ndims(T)} : T for (T, by_dots) in zip(types, made)]
     end
@@ -536,6 +566,14 @@ function why_it_writes(b::Builder, f, args, dotted::Bool)
     # One without a method is refused further on, with its types.
     Base._methods_by_ftype(callee, -1, Base.get_world_counter()) == [] ? nothing : why_it_writes(callee, around)
 end
+# Asked where the gradient knows what Julia's method does. Any other function's code is read, or
+# taken apart, and each call in it is asked on its own.
+function beside_memory(b::Builder, f, args, types)
+    F, root = Core.Typeof(f), Base.moduleroot(b.mod)
+    Base.moduleroot(home_of(F)) === root && return nothing
+    N = beside_memory(f, types, map(can_be_written, types), root)
+    N !== nothing && (by_convention(home_of(F)) || has_reverse(b, f, args, types, false)) && !runs_an_own_method(b, f, types) ? N : nothing
+end
 """
 Whether the call `f(xs...)` with operands of the types `types` runs a method that the kernel's
 author has written for a function of Julia's or of a package's, such as a `-` for a type of
@@ -543,16 +581,31 @@ theirs, or may run one where the types leave that open. The rules know what the 
 that come with the function. Those of another package are taken to do the same.
 """
 function runs_an_own_method(b::Builder, f, types)
-    Base.moduleroot(home_of(Core.Typeof(f))) in roots(code_around(b)) && return false
+    # A method of the author's for Julia's `-` that is taken apart is not Julia's code.
+    own = filter(!by_convention, roots(code_around(b)))
+    Base.moduleroot(home_of(Core.Typeof(f))) in own && return false
     callee = Tuple{Core.Typeof(f),types...}
     found = Base.isdispatchtuple(callee) ? [Base._which(callee; raise = false)] : Base._methods_by_ftype(callee, -1, Base.get_world_counter())
-    found isa Vector && any(m -> m !== nothing && !by_convention(m.method.module) && Base.moduleroot(m.method.module) in roots(code_around(b)), found)
+    found isa Vector && any(m -> m !== nothing && !by_convention(m.method.module) && Base.moduleroot(m.method.module) in own, found)
+end
+"""
+Refuse a call that the gradient writes as `f(xs...)`, with operands of the types `types`, where
+the author has a method for that. Julia runs what the author wrote, which need not come to it.
+"""
+function refuse_an_own_method(b::Builder, f, types)
+    runs_an_own_method(b, f, types) || return
+    refuse("the gradient writes this as a call of `", nameof(f), "`, for which you have a method. Julia need not run that here")
 end
 # A call that is written as it stands, once it is known that it writes into nothing.
 function write_asked!(b::Builder, f, args...)
     why = why_it_writes(b, f, Any[args...], false)
     why === nothing || refuse("`", nameof(f), "`", why)
     write!(b, f, args...)
+end
+# The same for a call that stands in place of another one, which the author wrote.
+function write_instead!(b::Builder, f, args...)
+    refuse_an_own_method(b, f, Any[atom_type(b, a) for a in args])
+    write_asked!(b, f, args...)
 end
 """
 What a refusal says where Julia's code hands the array `x` of `x[index...]` to a method of the
@@ -581,6 +634,8 @@ function why_an_index_writes(b::Builder, args)
     # `T[a, b]` converts what it is given.
     why = types[1] <: Type || !(types[1] <: AbstractDict) && leaves_open(types[1]) ? why_it_writes(callee, around) : nothing
     why === nothing || return why
+    N = beside_memory(getindex, types, map(can_be_written, types), Base.moduleroot(b.mod))
+    N === nothing || return gets_it_beside(N)
     why = why_what_reads_it_writes(types, around)
     why === nothing || return why
     for T in types
@@ -693,6 +748,8 @@ function julias_writes(f, types, given, veiled, T, asked)
             why_not_by_its_style(f === Base.broadcasted ? types[3:end] : filter(X -> X <: AbstractArray, types))
         why === nothing || return not_known(asked, why)
     end
+    N = beside_memory(f, types[2:end], given[2:end], asked.root)
+    N === nothing || return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a `", nameof(Base.unwrap_unionall(N)), "`, whose methods may write into it")
     # Julia's code would call the author's methods for such an operand.
     # One that holds nothing from outside is not asked about here: its type is not known,
     # and data that a helper reads from a constant often stands in such a place.

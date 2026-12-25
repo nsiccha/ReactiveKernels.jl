@@ -316,10 +316,10 @@ matrix_call!(b::Builder, f, args) = nothing
 function matrix_call!(b::Builder, ::typeof(sum), args)
     length(args) == 1 && is_active(b, only(args)) || return nothing
     x = only(args)
-    keeps_zeros(atom_type(b, x)) && return write!(b, sum, write!(b, dense, x))
+    keeps_zeros(atom_type(b, x)) && return write_instead!(b, sum, write!(b, dense, x))
     # The sum of `v'` is that of `v`, which Julia also takes of no numbers at all.
     row = atom_type(b, x) <: RowVector ? get(b.definitions, x, nothing) : nothing
-    row isa Statement && row.f in (adjoint, transpose) ? write!(b, sum, only(row.args)) : nothing
+    row isa Statement && row.f in (adjoint, transpose) ? write_instead!(b, sum, only(row.args)) : nothing
 end
 function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
     T = atom_type(b, args[1])
@@ -353,9 +353,12 @@ function matrix_call!(b::Builder, ::typeof(*), args)
     length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
     row = get(b.definitions, args[1], nothing)
     # `x' * A` is `(A' * x)'`.
-    row isa Statement && atom_type(b, args[1]) <: RowVector && row.f in (adjoint, transpose) &&
-        atom_type(b, args[2]) <: AbstractMatrix && !(atom_type(b, args[2]) <: RowVector) &&
-        return write!(b, row.f, write!(b, transposed_times, args[2], only(row.args)))
+    if row isa Statement && atom_type(b, args[1]) <: RowVector && row.f in (adjoint, transpose) &&
+            atom_type(b, args[2]) <: AbstractMatrix && !(atom_type(b, args[2]) <: RowVector)
+        A, x = args[2], only(row.args)
+        refuse_an_own_method(b, *, Any[Base.promote_op(row.f, atom_type(b, A)), atom_type(b, x)])
+        return write!(b, row.f, write!(b, transposed_times, A, x))
+    end
     k, X = is_number(atom_type(b, args[1])) ? args : reverse(args)
     is_number(atom_type(b, k)) || return nothing
     for (wrapper, entries) in ((LowerTriangular, dense), (UpperTriangular, dense), (Diagonal, diagonal))
@@ -366,7 +369,7 @@ function matrix_call!(b::Builder, ::typeof(*), args)
     nothing
 end
 function matrix_call!(b::Builder, ::typeof(dot), args)
-    length(args) == 3 && return write!(b, dot, args[1], write!(b, *, args[2], args[3]))
+    length(args) == 3 && any(a -> is_active(b, a), args) && return write_instead!(b, dot, args[1], write_instead!(b, *, args[2], args[3]))
     # Julia takes matrices of different sizes here if they have as many entries.
     length(args) == 2 && any(a -> is_active(b, a), args) && all(a -> a isa Symbol && atom_type(b, a) <: AbstractMatrix, args) &&
         same_size!(b, size_name(b, args[1]), size_name(b, args[2]))

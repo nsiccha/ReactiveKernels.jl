@@ -168,7 +168,7 @@ end
     lp = sum(times.(a, q))
 end
 end
-@testset "static: an own type that only reads is taken, $name" for name in (:plain_under_a_dot, :plain_beside_data, :plain_dot_product, :plain_difference, :plain_in_a_helper)
+@testset "static: an own type that only reads is taken, $name" for name in (:plain_under_a_dot, :plain_beside_data, :plain_in_a_helper)
     kernel, p = OwnBits.CASES[name]
     against_differences(kernel, [0.3, 0.8], [1.5, 2.5], p)
 end
@@ -177,7 +177,12 @@ end
     (kernel, p), y = OwnBits.CASES[name], [1.5, 2.5]
     Base.invokelatest(kernel, [0.3, 0.8], y, p)
     @test y != [1.5, 2.5]
-    @test_throws r"writes? into an array it is given" gradient_kernel(kernel; active = :q)
+    @test_throws r"writes? into an array it is given|an array (it is given )?beside a `Pair2`" gradient_kernel(kernel; active = :q)
+end
+# Julia's method may hand both arrays on to a method of the author's. Nothing says that it does
+# not, so that these are refused although Julia reads the entries in them.
+@testset "static: one of Julia's functions is refused beside an own type, $name" for name in (:plain_dot_product, :plain_difference)
+    @test_throws "gets an array beside a `Pair2`" gradient_kernel(first(OwnBits.CASES[name]); active = :q)
 end
 @testset "static: in a plate" begin
     kernel, T = OwnBits.CASES[:plate_reads]
@@ -240,7 +245,7 @@ Base.copy(bc::B.Broadcasted{<:B.AbstractArrayStyle{1},<:Any,typeof(copied),<:Tup
 in_a_helper(q, y) = sum(sized.(q, y))
 at_first(t, x) = t[1] * x
 for (name, T, a) in ((:difference, :Plain, :(sum(abs2, q - p))), (:product, :Plain, :(sum(abs2, p * q[1]))), (:total, :Plain, :(sum(abs2, q + p))), (:quotient, :Plain, :(sum(abs2, p / q[1]))),
-        (:sum_of_data, :Plain, :(sum(abs2, p) * q[1])), (:own_sum, :Plain, :(sum(at_first_only, q))), (:of_a_package, :Plain, :(xlogy(Num(1.5), q[1]) + sum(xlogy.(Num(1.5), q)))), (:the_special_one, :Ranked, :(sum(abs2, q - p))), (:julias, :Ranked, :(sum(abs2, q + p) + sum(abs2, p * q[1]))), (:comprehension, :Listed, :(sum(abs2, q + p))), (:dot_product, :Plain, :(dot(p, q))), (:own_number, :Plain, :(Num(1.5) * q[1] + sum(Num(1.5) .* q))),
+        (:sum_of_data, :Plain, :(sum(abs2, p) * q[1])), (:own_sum, :Plain, :(sum(at_first_only, q))), (:of_a_package, :Plain, :(xlogy(Num(1.5), q[1]) + sum(xlogy.(Num(1.5), q)))), (:the_special_one, :Ranked, :(sum(abs2, q - p))), (:julias, :Ranked, :(sum(abs2, p * q[1]))), (:comprehension, :Listed, :(sum(abs2, q + p))), (:dot_product, :Plain, :(dot(p, q))), (:own_number, :Plain, :(Num(1.5) * q[1] + sum(Num(1.5) .* q))),
         (:listed, :Listed, :(sum(abs2, q - p))), (:styled, :Styled, :(sum(p .* q[1]))), (:styled_as_a_vector, :Styled, :(sum(Vector(p) .* q[1]))), (:whole, :Whole, :(sum(at_first.(p, q)))),
         (:squares_of_data, :Sevens, :(sum(abs2, p) * q[1])), (:writes_into_a_made_one, :Writing, :(u = q .* y; sum(u .* p))), (:sizes, :Plain, :(sum(sized.(q, y)))), (:sizes_of_broadcast, :Plain, :(sum(broadcast(sized, q, y)))), (:sizes_in_a_helper, :Plain, :(in_a_helper(q, y))),
         (:sizes_of_dots_inside, :Plain, :(sum(sized.(q, y) .* 2.0))), (:a_copy, :(SVector{2,Float64}), :(sum(copied.(p, q[1])))))
@@ -269,6 +274,89 @@ end
     @test OwnMethods.writes_into_a_made_one(q, y, OwnMethods.Writing(1.0, 2.0)) ≈ 9.0 + 4.0 + 0.73
     @test OwnMethods.a_copy(q, y, OwnMethods.SVector(1.0, 2.0)) ≈ 0.6 + 7.0 + 0.73
     @test OwnMethods.sizes(q, y, OwnMethods.Plain(1.0, 2.0)) ≈ 2.7 + 2.0 + 0.73
+    @test y == [9.0, 2.5]
+end
+
+# Calls that Julia, or the gradient, writes in another way than the author. An own method may run
+# in one of the two and not in the other.
+module Rewritten
+using ReactiveKernels, LinearAlgebra
+const B, V, SVector = Base.Broadcast, Vector{Float64}, parentmodule(@__MODULE__).Static.SVector
+for T in (:Twice, :Writes, :Turned, :Silent, :Borrowed)
+    @eval struct $T <: AbstractVector{Float64}
+        a::Float64
+        b::Float64
+    end
+    @eval Base.size(::$T) = (2,)
+    @eval Base.getindex(p::$T, k::Int) = k == 1 ? p.a : p.b
+end
+struct Square <: AbstractMatrix{Float64}
+    a::Float64
+end
+Base.size(::Square) = (2, 2)
+Base.getindex(m::Square, i::Int, j::Int) = m.a * (i + 2j)
+LinearAlgebra.dot(p::Twice, x::V) = 2 * (p.a * x[1] + p.b * x[2])
+LinearAlgebra.dot(x::V, p::Twice) = 3 * (p.a * x[1] + p.b * x[2])
+LinearAlgebra.dot(p::Twice, m::Square, r::Twice) = 77.0
+LinearAlgebra.dot(p::Writes, x::V) = (x[1] = 9.0; p.a * x[1] + p.b * x[2])
+Base.:*(m::Matrix{Float64}, p::Twice) = [5 * p.a, 5 * p.b]
+Base.:+(x::V, p::Twice) = 7 .* x .* p
+Base.:-(x::V, p::Twice) = 2 .* (x + p)
+Base.adjoint(p::Turned) = [3 * p.a, 3 * p.b]'
+# No other test has numbers of this type.
+Base.sum(m::Matrix{Float16}) = 2 * m[1]
+Base.sum(::typeof(abs2), m::Square; dims) = [100.0 100.0]
+B.BroadcastStyle(::Type{Borrowed}) = B.ArrayStyle{SVector}()
+Base.copy(bc::B.Broadcasted{B.ArrayStyle{SVector}}) = [7.0, 7.0]
+# Julia hands these dots to `copyto!` with `Nothing` for the style, and in a kernel each operand in
+# an `Extruded`.
+below(x) = x isa B.Extruded ? x.x : x
+filled(a, x) = a * x
+above(a, x) = a > x
+Base.copyto!(to::AbstractArray, bc::B.Broadcasted{Nothing,<:Any,typeof(filled)}) = (below(bc.args[2])[1] = 9.0; fill!(to, 7.0))
+Base.copyto!(to::BitArray, bc::B.Broadcasted{Nothing,<:Any,typeof(above)}) = fill!(to, true)
+in_a_row(p, x) = p' * x
+for (name, T, a) in ((:row_times, :Twice, :(p' * q)), (:turned_row_times, :Twice, :(transpose(p) * q)), (:times_a_row, :Twice, :(q' * p)), (:three, :Twice, :(dot(q, A, p))), (:row_of_a_product, :Twice, :(sum(p' * (A .* q[1])))), (:three_factors, :Twice, :(sum((A .* q[1]) * p * 2.0))),
+        (:in_a_helper, :Twice, :(in_a_row(p, y) * q[1])), (:writes, :Writes, :(p' * y * q[1])), (:own_row, :Turned, :(p' * q)), (:three_of_yours, :Twice, :(dot(p, Square(1.0), p) * q[1])), (:one_in_the_other, :Twice, :(sum(abs2, q - p))),
+        (:at_an_index, :Silent, :(sum(q[p]))), (:joined, :Silent, :(sum(abs2, vcat(q, p)))), (:as_an_array, :Silent, :(dot(Array(p), q) + sum(abs2, q .- p) + sum(p) * q[1] + sum(abs2, p * q[2]))), (:in_dots, :Silent, :(sum(filled.(q, y)))), (:in_bits, :Silent, :(sum(above.(y, 2.0)) * q[1])),
+        (:borrowed, :Borrowed, :(sum(p .* q[1]))), (:over_an_axis, :Silent, :(sum(sum(abs2, Square(1.0); dims = 1)) * q[1])))
+    @eval @kernel $name(q::V, y::V, A::Matrix{Float64}, p::$T) = begin
+        lp = $a + sum(abs2, q)
+    end
+end
+@kernel of_a_triangle(q::Vector{Float16}, A::Matrix{Float16}) = begin
+    lp = sum(LowerTriangular(A .* q[1]))
+end
+end
+const REWRITTEN = ([0.3, 0.8], [1.5, 2.5], [1.0 2.0; 3.0 4.0])
+@testset "static: an own method where another call is written gives its own slope, $name" for (name, T) in (:three_of_yours => Rewritten.Twice, :one_in_the_other => Rewritten.Twice, :as_an_array => Rewritten.Silent)
+    against_differences(getglobal(Rewritten, name), REWRITTEN..., T(1.0, 2.0))
+end
+@testset "static: an own method where another call is written is refused, $name" for (name, says) in (:row_times => "`*` gets an array beside a `Twice`", :turned_row_times => "`*` gets an array beside a `Twice`",
+        :times_a_row => "`*` gets an array beside a `Twice`", :three => "`dot` gets an array beside a `Twice`", :row_of_a_product => "`*` gets an array beside a `Twice`", :three_factors => "`*` gets an array beside a `Twice`",
+        :in_a_helper => "hands `*` an array it is given beside a `Twice`", :writes => "`*` gets an array beside a `Writes`", :own_row => "`dot` gets an array beside a `Turned`",
+        :at_an_index => "gets an array beside a `Silent`", :joined => "`vcat` gets an array beside a `Silent`", :in_dots => "Rewritten` for `copyto!` of a `Broadcasted`", :in_bits => "Rewritten` for `copyto!` of a `Broadcasted`",
+        :borrowed => "is run by the methods for `SArray`, which need not go entry by entry", :over_an_axis => "`sum` over an axis runs a method of yours", :of_a_triangle => "the gradient writes this as a call of `sum`, for which you have a method")
+    @test_throws says gradient_kernel(getglobal(Rewritten, name); active = :q)
+end
+@testset "static: the methods that these calls reach run in Julia" begin
+    q, y, A = map(copy, REWRITTEN)
+    p = Rewritten.Twice(1.0, 2.0)
+    # By the entries these are 1.9.
+    @test Rewritten.row_times(q, y, A, p) ≈ Rewritten.turned_row_times(q, y, A, p) ≈ 3.8 + 0.73
+    @test Rewritten.times_a_row(q, y, A, p) ≈ 5.7 + 0.73
+    # Here Julia does not run the author's `A * p`.
+    @test Rewritten.three(q, y, A, p) ≈ 0.3 * 5 + 0.8 * 11 + 0.73
+    @test Rewritten.own_row(q, y, A, Rewritten.Turned(1.0, 2.0)) ≈ 5.7 + 0.73
+    @test Rewritten.of_a_triangle(Float16[0.5], Float16[1 2; 3 4]) == 4
+    @test Rewritten.borrowed(q, y, A, Rewritten.Borrowed(1.0, 2.0)) ≈ 14.73
+    @test Rewritten.over_an_axis(q, y, A, Rewritten.Silent(1.0, 2.0)) ≈ 60.73
+    @test Rewritten.in_bits(q, y, A, Rewritten.Silent(1.0, 2.0)) ≈ 0.6 + 0.73
+    @test y == [1.5, 2.5]
+    @test Rewritten.in_dots(q, y, A, Rewritten.Silent(1.0, 2.0)) ≈ 14.73
+    @test y == [9.0, 2.5]
+    y = [1.5, 2.5]
+    Rewritten.writes(q, y, A, Rewritten.Writes(1.0, 2.0))
     @test y == [9.0, 2.5]
 end
 
