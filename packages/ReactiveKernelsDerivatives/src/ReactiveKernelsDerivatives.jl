@@ -14,7 +14,7 @@ stays the way to take a gradient: `ReactiveKernels.ad_value_and_gradient_kernel`
 module ReactiveKernelsDerivatives
 
 using LinearAlgebra: LinearAlgebra, Adjoint, BLAS, Cholesky, Diagonal, Hermitian, I, LowerTriangular, Symmetric,
-    Transpose, UpperTriangular, cholesky, diag, dot, ldiv!, logdet, mul!, tr, tril, tril!, triu, triu!
+    Transpose, UpperTriangular, cholesky, diag, dot, ldiv!, rdiv!, logdet, mul!, tr, tril, tril!, triu, triu!
 import ReactiveKernels
 using ReactiveKernels: KernelSpec, Recipe, canon_id, plan, recipe_kind, valtype
 
