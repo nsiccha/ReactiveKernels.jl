@@ -4,7 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
-using LinearAlgebra: LowerTriangular, dot
+using LinearAlgebra: Diagonal, LowerTriangular, dot
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module Shorter
@@ -311,6 +311,18 @@ end
 @kernel pair_of_numbers(q::V, y::V) = begin
     lp = logaddexp(q[1], q[2]) + sum(y .* q[1])
 end
+@kernel line(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = -sum(abs2, y .- X * q) / 2
+end
+@kernel line32(q::Vector{Float32}, X::Matrix{Float32}, y::Vector{Float32}) = begin
+    lp = -sum(abs2, y .- X * q) / 2
+end
+@kernel line_mixed(q::V, X::Matrix{Float32}, y::V) = begin
+    lp = -sum(abs2, y .- X * q) / 2
+end
+@kernel line_whole(q::V, X::Matrix{Int}, y::V) = begin
+    lp = -sum(abs2, y .- X * q) / 2
+end
 @kernel two_results(q::V, y::V, flag::Bool) = begin
     lp = begin
         if flag
@@ -503,16 +515,19 @@ end
 
 # Whether `g`, a gradient by `q`, gives the same in JavaScript and in the form that runs
 # on a GPU as here.
-function agree_elsewhere(g, q, data...)
+agree_elsewhere(g, q, data...) = agree_elsewhere(isequal, g, q, data...)
+# There sums over a matrix are taken in another order.
+agree_nearly(g, q, data...) = agree_elsewhere(isapprox, g, q, data...)
+function agree_elsewhere(same::Function, g, q, data...)
     value, slopes = prepare(g)(q, data...)
     names = Tuple(g.have_names)
     p = update_in_place(Procedure(:once; inputs = Pair{Symbol,DataType}[n => typeof(x) for (n, x) in zip(names, (q, data...))],
         outputs = (:lp, :slope), body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), names)]))
     lp, slope = zeros(1), zeros(length(q), 1)
     m = prepare_device(p, 1; storage = storage_needed(p, q, data...))
-    column(x) = x isa AbstractArray ? reshape(x, :, 1) : [x]
+    column(x) = x isa AbstractArray ? reshape(x, size(x)..., 1) : [x]
     all(iszero, launch!(m, [-1], (lp, slope), map(column, (q, data...)))) || return false
-    isequal(only(lp), value) && isequal(vec(slope), slopes) || return false
+    same(only(lp), value) && same(vec(slope), slopes) || return false
     ReactiveKernelsJS.default_node() === nothing && return true
     there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, data...)])).value
     isapprox(first(there), value; nans = true) && isapprox(last(there), slopes; nans = true)
@@ -924,5 +939,92 @@ end
     g = gradient_kernel(Shorter.pair_of_numbers; active = :q)
     for q in ([0.3, -1.2], [-1.2, 0.3], [2.0, 2.0], [800.0, 0.0])
         @test agree_elsewhere(g, q, [1.0, 0.5])
+    end
+end
+
+# The way back through `X * q` adds up small matrices itself, several rows at a time, and
+# leaves the others to BLAS. The two add in another order, so the last digits may differ
+# from those of `transpose(X) * c`.
+@testset "the way back through a small matrix" begin
+    small = ReactiveKernelsDerivatives.few_entries
+    of(kernel) = gradient_kernel(kernel; active = :q)
+    by_hand(q, X, y) = Float64.(transpose(big.(X)) * (big.(y) .- big.(X) * big.(q)))
+    g = of(Shorter.line)
+    @test occursin("transposed_times", source_of(g))
+    enzyme = ad_value_and_gradient_kernel(Shorter.line, AutoEnzyme(); active = :q, want = :lp)
+    # Each remainder of four columns, no rows, no columns, and both sides of the limits.
+    for (rows, columns, is_small) in ((7, 1, true), (7, 2, true), (5, 3, true), (6, 4, true), (1, 5, true), (4, 7, true), (9, 8, true),
+            (3, 50, true), (3, 51, false), (10_000, 1, true), (10_001, 1, false), (2000, 5, true), (0, 3, true), (5, 0, true))
+        q, X, y = randn(columns), randn(rows, columns), randn(rows)
+        @test small(X, y) == is_small
+        value, slopes = prepare(g)(q, X, y)
+        @test slopes ≈ by_hand(q, X, y) && slopes ≈ last(enzyme(q, X, y)) && value ≈ -sum(abs2, y .- X * q) / 2
+        fixed = prepare_nonallocating(g, q, X, y)
+        @test bytes(fixed, (q, X, y)) == 0 && last(fixed(q, X, y)) == slopes
+        rows > 0 && columns in (1, 3, 5, 8) && rows < 10 && @test agree_nearly(g, q, X, y)
+    end
+    q, X, y = randn(5), randn(6, 5), randn(6)
+    for (kernel, T, S) in ((Shorter.line32, Float32, Float32), (Shorter.line_mixed, Float64, Float32))
+        slopes = last(prepare(of(kernel))(T.(q), S.(X), T.(y)))
+        @test slopes isa Vector{T} && slopes ≈ by_hand(T.(q), S.(X), T.(y))
+    end
+    @test small(Float32.(X), Float32.(y)) && !small(Float32.(X), y)
+    whole = rand(-3:3, 6, 5)
+    @test last(prepare(of(Shorter.line_whole))(q, whole, y)) ≈ by_hand(q, whole, y)
+    # What is not finite, in the matrix or in the vector, gives what the product gives.
+    dots(A, c) = ReactiveKernelsDerivatives.transposed_times(A, c)
+    as_julia(A, c) = all(((ours, right),) -> isfinite(right) ? ours ≈ right : isequal(ours, right), zip(dots(A, c), transpose(A) * c))
+    for T in (Float64, Float32), columns in (1, 2, 3, 4, 5, 7), bad in (NaN, Inf, -Inf), column in 1:columns
+        A, c = randn(T, 6, columns), randn(T, 6)
+        A[2, column] = bad
+        @test as_julia(A, c)
+        # `0 * Inf` is `NaN`, also where the other factor is the 0.
+        c[2] = 0
+        @test as_julia(A, c) && isnan(dots(A, c)[column])
+        A[2, column] = 0
+        c[2] = bad
+        @test as_julia(A, c) && isnan(dots(A, c)[column])
+    end
+    @test_throws DimensionMismatch dots(X, y[1:5])
+    # A part of a matrix, and one that is not stored column by column.
+    X = randn(6, 5)
+    @test dots(view(X, 2:5, 1:2:5), y[1:4]) ≈ transpose(X[2:5, 1:2:5]) * y[1:4]
+    @test dots(view(X, 1:2:5, :), y[1:3]) ≈ transpose(X[1:2:5, :]) * y[1:3] && dots(X, view(randn(12), 1:2:12)) isa Vector{Float64}
+    @test dots(transpose(X), q) == X * q && dots(X', q) == X * q && dots(Diagonal(q), q) == q .^ 2
+    @test !any(A -> small(A, q), (transpose(X), X', Diagonal(q)))
+    # Rows that keep their numbers: the loop would read others.
+    @test !small(view(X, Base.IdentityUnitRange(2:4), :), y[2:4])
+end
+
+# C++ and JAX have a product of their own and never see the loop. Their slopes are computed
+# where there is a C++ compiler, and a Python with JAX by the name `RK_JAX_PYTHON`.
+@testset "the way back through a small matrix, in C++ and JAX" begin
+    g = gradient_kernel(Shorter.line; active = :q)
+    q, X, y = [0.2, -0.3, 0.1, 0.4, -0.1], [0.25 * mod(i + 3j, 4) - 0.1 * mod(i * j, 7) for i in 1:3, j in 1:5], [0.7, -0.2, 0.5]
+    right = transpose(X) * (y - X * q)
+    cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :line_slope)
+    jax = string(ReactiveKernels.jax_source(g; name = :line_slope))
+    @test count("jnp.transpose(A) @ c", jax) == 2 && !occursin("for ", jax) && !occursin("while", jax)
+    compiler, python = Sys.which("c++"), Sys.which(get(ENV, "RK_JAX_PYTHON", ""))
+    mktempdir() do folder
+        file(name) = joinpath(folder, name)
+        if compiler !== nothing
+            write(file("line.cpp"), cpp)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -DRK_CPP_MATVEC_LOOP $(file("line.cpp")) -o $(file("line.so"))`)
+            slopes = zeros(5)
+            GC.@preserve q X y slopes begin
+                inputs = Ref((pointer(q), Int64(5), pointer(X), Int64(3), Int64(5), pointer(y), Int64(3)))
+                outputs = Ref((pointer(slopes), Int64(5), Int64(0)))
+                library = Libc.Libdl.dlopen(file("line.so"))
+                @test ccall(Libc.Libdl.dlsym(library, :line_slope), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, outputs) == 0
+                Libc.Libdl.dlclose(library)
+            end
+            @test slopes ≈ right
+        end
+        if python !== nothing
+            write(file("line.py"), jax, "\nimport jax\njax.config.update('jax_enable_x64', True)\n",
+                "slope = line_slope(jnp.array($q), jnp.array($(collect.(eachrow(X)))), jnp.array($y))[1]\nprint(*slope.tolist())\n")
+            @test parse.(Float64, split(read(`$python $(file("line.py"))`, String))) ≈ right
+        end
     end
 end
