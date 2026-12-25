@@ -38,6 +38,7 @@ end
 @program PROGRAMS in_a_loop(x, n) = begin g(a, p = 2.0) = a * p; s = 0.0; for i in 1:n; s += g(x[i]) + g(s, 0.5); end; s end
 @program PROGRAMS in_a_function(x, n) = begin g(a, p = 2.0) = a * p; sum(map(t -> g(t) + g(t, t), x)) end
 @program PROGRAMS for_each_entry(x, n) = begin g(a, p = 2a) = a * p; sum(g.(x)) + sum(g.(x, 3.0)) end
+@program PROGRAMS in_a_dotted_expression(x, n) = begin g(a, p = 2a) = a * p; sum(exp.(g.(x)) .+ g.(x .* 0.5, x)) end
 @program PROGRAMS of_an_array(x, n) = begin g(a, w = 2 .* a) = sum(a .* w); g(x) + g(x, x) end
 
 @program REFUSED calls_itself(x, n) = begin g(k, s = 0.0) = k == 0 ? s : g(k - 1, s + k); x[1] * g(3) end
@@ -60,6 +61,13 @@ end
         g(x[1]) + g(x[2], 3.0) + g(x[2]; q = 1.0)
     end
 end
+# `@kernel` rewrites the dotted calls of its own source.
+@kernel dotted_in_a_kernel(x::Vector{Float64}, n::Int) = begin
+    total = let
+        g(a, p = 2a) = a * p
+        sum(g.(x)) + sum(exp.(g.(x, 3.0)) .+ 1.0)
+    end
+end
 
 const X = [0.5, 1.5, -0.25, 2.0]
 const CASES = NamedTuple[]
@@ -69,6 +77,7 @@ for f in PROGRAMS
     case("$f in prepare_data", HOST[f], (2.0, X, 3); have = (:s, :x, :n), data = (:x, :n))
 end
 case("in a kernel", in_a_kernel, (X, 3); have = (:x, :n), data = (:n,))
+case("dotted in a kernel", dotted_in_a_kernel, (X, 3); have = (:x, :n), data = (:n,))
 
 @testset "JAX: a local function and its defaults" begin
     rk_jax_test_cases(CASES)
@@ -94,7 +103,7 @@ end
 end
 
 @testset "C++: a local function and its defaults" begin
-    programs = [[f => DEVICE[f] for f in PROGRAMS]; :in_a_kernel => in_a_kernel]
+    programs = [[f => DEVICE[f] for f in PROGRAMS]; :in_a_kernel => in_a_kernel; :dotted_in_a_kernel => dotted_in_a_kernel]
     # C++ refuses a function that is used as a value of its own in other words.
     @testset "$f is refused" for f in REFUSED
         @test refusal(() -> cpp_source(DEVICE[f]; want = :total, name = :entry)) != "translated"

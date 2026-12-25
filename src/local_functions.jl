@@ -75,17 +75,23 @@ function _local_function_givings(ex, name)
 end
 _local_function_given_once(source, name) = _local_function_givings(source, name) == (1, 0)
 
-# `g.(x)` calls `g` for each entry.
+# `g.(x)` calls `g` for each entry. `_kernel_native_broadcasts` writes it as
+# `_native_broadcasted(g, x)`.
 _local_function_dotted(ex) = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+_local_function_lazy(ex) = Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
+    ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
+# Which entry of `ex.args` is the function that `ex` calls, or 0.
+_local_function_callee(ex) = _local_function_lazy(ex) ? 2 : Meta.isexpr(ex, :call) || _local_function_dotted(ex) ? 1 : 0
 # The calls of `name` in `ex`, or `false` once it is mentioned in another way.
 function _local_function_calls!(calls, ex, name)
     ex === name && return false
-    called = (Meta.isexpr(ex, :call) || _local_function_dotted(ex)) && ex.args[1] === name
+    at = _local_function_callee(ex)
+    called = at > 0 && ex.args[at] === name
     called && push!(calls, ex)
-    only_called = true
-    head = called
+    only_called, k = true, 0
     _each_code(ex) do a
-        head ? (head = false) : (only_called &= _local_function_calls!(calls, a, name))
+        k += 1
+        called && k == at || (only_called &= _local_function_calls!(calls, a, name))
     end
     only_called
 end
@@ -97,7 +103,7 @@ function _local_function_arguments(ex)
     keyword(a) = a isa Symbol ? (push!(keywords, a => a); true) :
         Meta.isexpr(a, (:kw, :(=)), 2) && a.args[1] isa Symbol ? (push!(keywords, a.args[1] => a.args[2]); true) : false
     dotted = _local_function_dotted(ex)
-    for a in (dotted ? ex.args[2].args : ex.args[2:end])
+    for a in (dotted ? ex.args[2].args : ex.args[_local_function_callee(ex)+1:end])
         # The keywords of `g.(x; k)` are the same for each entry, which a call by position is not.
         dotted && Meta.isexpr(a, (:parameters, :kw, :(=))) && return nothing
         if Meta.isexpr(a, :parameters)
@@ -153,7 +159,8 @@ function _local_function_filled(f::_LocalFunction, rest)
         haskey(replaced, ex) || return _with_args(ex, map(rewrite, ex.args))
         callee, arguments = replaced[ex]
         arguments = map(rewrite, arguments)
-        ex.head === :. ? Expr(:., callee, Expr(:tuple, arguments...)) : Expr(:call, callee, arguments...)
+        ex.head === :. ? Expr(:., callee, Expr(:tuple, arguments...)) :
+            Expr(:call, ex.args[1:_local_function_callee(ex)-1]..., callee, arguments...)
     end
     [added; map(rewrite, rest)]
 end
