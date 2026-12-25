@@ -207,3 +207,53 @@ array_rule!(w::Sweep, ::Union{typeof(logsumexp_of_rows),typeof(logsumexp_of_colu
     give!(w, only(s.args), over_entries!(w.b, share_of, only(s.args), s.name, c))
 array_rule!(w::Sweep, ::Union{typeof(reshape),typeof(vec)}, s::Statement, c) =
     is_number(atom_type(w.b, c)) ? give!(w, first(s.args), c) : give_update!(w, first(s.args), add_in_order!, c)
+
+# --- arrays beside and below each other ----------------------------------------------------
+
+const PLAIN_PARTS = Union{Number,AbstractVector,Matrix,RowVector}
+const Beside = Union{typeof(hcat),typeof(vcat)}
+# Of the cotangent of `hcat` each array gets its own columns, and of that of `vcat` its own rows.
+function array_rule!(w::Sweep, f::Beside, s::Statement, c)
+    b, axis = w.b, f === hcat ? 2 : 1
+    # A part of `c'` would be made anew each time.
+    d = atom_type(b, c) <: Union{Adjoint,Transpose} ? get(b.definitions, c, nothing) : nothing
+    d isa Statement && d.f in (adjoint, transpose) && atom_type(b, only(d.args)) <: Matrix && (c = write!(b, permutedims, only(d.args)))
+    plus(m, n) = m === 0 ? n : m isa Int && n isa Int ? m + n : write!(b, +, m, n)
+    before = 0
+    for x in s.args
+        T = atom_type(b, x)
+        # One column or row, or as many as the array has when the gradient runs.
+        count = T <: Union{Number,axis == 2 ? AbstractVector : RowVector} ? 1 :
+            T <: AbstractVector ? write!(b, length, x) : write!(b, size, x, axis)
+        upto = plus(before, count)
+        if is_active(b, x)
+            place = count === 1 ? upto : write!(b, (:), plus(before, 1), upto)
+            across = T <: Union{Number,axis == 2 ? RowVector : AbstractVector} ? 1 : GlobalRef(Base, :(:))
+            part = is_number(atom_type(b, c)) ? c :
+                write!(b, getindex, c, (b.types[s.name] <: AbstractVector ? (place,) : axis == 2 ? (across, place) : (place, across))...)
+            T <: RowVector ? give_row!(w, x, part) : give!(w, x, part)
+        end
+        before = upto
+    end
+end
+array_rule!(w::Sweep, ::typeof(permutedims), s::Statement, c) = is_number(atom_type(w.b, c)) ? give!(w, only(s.args), c) :
+    atom_type(w.b, only(s.args)) <: AbstractVector ? give_update!(w, only(s.args), add_in_order!, c) :
+    give!(w, only(s.args), write!(w.b, transpose, c))
+
+# Each makes an array of its own, whose size follows from those of its operands.
+append!(OWN_MEMORY, Any[hcat, vcat, permutedims])
+append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims])
+
+# These keep their call, which has a reverse above.
+function matrix_call!(b::Builder, f::Beside, args)
+    any(a -> is_active(b, a), args) && all(a -> atom_type(b, a) <: PLAIN_PARTS, args) || return nothing
+    # `hcat(x', y')` is the row `vcat(x, y)'`.
+    if f === hcat && any(a -> atom_type(b, a) <: RowVector, args) && all(a -> atom_type(b, a) <: Union{Number,RowVector}, args)
+        row = row_call!(b, vcat, GlobalRef(Base, :vcat), args)
+        row === nothing || return row
+    end
+    write!(b, f, args...)
+end
+matrix_call!(b::Builder, f::typeof(permutedims), args) =
+    length(args) == 1 && is_active(b, only(args)) && atom_type(b, only(args)) <: Union{AbstractVector,Matrix} ?
+        write!(b, f, only(args)) : nothing

@@ -190,8 +190,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     push!(b.steps, s)
     name
 end
+# The name of `:` is that of its type.
 write!(b::Builder, f::Function, args...; kw...) =
-    call!(b, f, GlobalRef(parentmodule(f), nameof(f)), Any[args...]; kw...)
+    call!(b, f, GlobalRef(parentmodule(f), f === (:) ? :(:) : nameof(f)), Any[args...]; kw...)
 
 # Whether to run over entries follows from the operands.
 over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; dotted = true, kw...)

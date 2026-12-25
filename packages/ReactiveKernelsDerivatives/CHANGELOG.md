@@ -70,7 +70,14 @@
   `log(p) - log1p(-p)` with `p = logistic(x)`, and with `simplify = false` that of
   `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
   `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
-  value is finite. `logsumexp(x)` of a whole array is taken now.
+  value is finite. `logsumexp(x)` of a whole array is taken now. Where all entries of
+  a `logsumexp` are `-Inf`, with or without `dims`, each hands on 0, as with Enzyme: the
+  slopes were `NaN`, also where the density is finite, as with a state of a hidden Markov
+  model that nothing leads to yet. An entry of `Inf` hands on 1. If there are two, both
+  do, and with Enzyme only the first.
+- `hcat` and `vcat` of numbers, vectors, rows and matrices, also of triangles, and also
+  written `[a; b]` and `[a b]`, and `permutedims` of a vector or a matrix. `[a b; c d]`
+  and `vcat(xs...)` are still refused.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed

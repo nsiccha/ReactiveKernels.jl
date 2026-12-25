@@ -108,6 +108,9 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
         write!(b, Base.vect, (lower!(b, s, a) for a in args)...)
+    elseif (head === :vcat || head === :hcat) && !any(a -> Meta.isexpr(a, (:row, :..., :nrow)), args)
+        f = head === :vcat ? vcat : hcat
+        apply!(b, f, GlobalRef(Base, nameof(f)), Any[lower!(b, s, a) for a in args], false)
     elseif head === :tuple
         parts!(b, s, args)
     elseif head === Symbol("'")

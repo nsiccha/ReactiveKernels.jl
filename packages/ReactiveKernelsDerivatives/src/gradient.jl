@@ -25,7 +25,8 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, functions and kernels that the kernel calls, plates and `for` loops.
+tuples, `hcat`, `vcat`, functions and kernels that the kernel calls, plates and `for`
+loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
   carry numbers from one pass to the next and write into arrays that their statement
