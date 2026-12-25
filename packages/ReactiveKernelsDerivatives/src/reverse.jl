@@ -78,11 +78,33 @@ end
 # `(x / y) * y` is `x`, also where `y` is 0 or infinite and the product is `NaN`.
 # Where the value of the density is `NaN` too, its derivative can then be finite.
 function undone(b::Builder, T::Type, c, p)
-    for (quotient, y) in ((c, p), (p, c))
-        s = made_by(b, quotient)
-        s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y && return floating!(b, T, s.args[1])
+    x = without(b, T, c, p)
+    x === nothing ? without(b, T, p, c) : x
+end
+# Whether `s` is `x * y` or `x / y`, entry by entry. The number `x' * y` has no factor `y`.
+by_entries(b::Builder, s) = s isa Statement && s.f in (*, /) && length(s.args) == 2 &&
+    (s.dotted || all(a -> is_number(atom_type(b, a)), s.args))
+# `x * y` where `x` is a quotient by `y`, or a product or a quotient of one: `((c / y) * z) * y`
+# is `c * z`. `nothing` where it is none.
+function without(b::Builder, T::Type, x, y)
+    s = made_by(b, x)
+    by_entries(b, s) || return nothing
+    one, two = s.args
+    is_y(a) = a isa Number && y isa Number ? a == y : a === y
+    if s.f === (/)
+        is_y(two) && return floating!(b, T, one)
+        # `one / (z * y)`, a product of the density: what is left is `one / z`.
+        product = two isa Symbol ? get(b.definitions, two, nothing) : nothing
+        if by_entries(b, product) && product.f === (*)
+            k = findfirst(is_y, product.args)
+            k === nothing || return over!(b, T, one, product.args[3-k])
+        end
     end
-    nothing
+    rest = without(b, T, one, y)
+    rest === nothing || return s.f === (/) ? over!(b, T, rest, two) : times!(b, T, rest, two)
+    s.f === (*) || return nothing
+    rest = without(b, T, two, y)
+    rest === nothing ? nothing : times!(b, T, one, rest)
 end
 # `ifelse.(condition, x, y)` of the reverse with a side that is the number 0, as
 # `(condition, x, y)`. What it is multiplied by goes to the other side alone: a
@@ -219,6 +241,14 @@ function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
     named(ref) === (/) ? over!(b, T, args...) : call!(b, named(ref), ref, args; dotted = true)
 end
 
+# Whether `p` is a value `x / y` or `-(x / y)`: the table has the slope of a quotient with
+# the quotient by name.
+function is_quotient(b::Builder, p, rule::Rule)
+    x = Meta.isexpr(p, :call, 2) && named(table_name(rule, p.args[1])) === (-) ? p.args[2] : p
+    s = x isa Symbol ? get(b.definitions, get(rule.names, x, nothing), nothing) : nothing
+    s isa Statement && s.f in (/, inv)
+end
+
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
 function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     p isa Number && iszero(p) && return nothing
@@ -242,6 +272,10 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
         f = named(table_name(rule, p.args[1]))
         f === inv && return over!(b, T, c, partial!(b, T, p.args[2], rule))
         f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3], rule))
+        # `x / y` has the slope `-(x / y) / y` in `y`, a quotient of a quotient. It can be 0
+        # where its product with `c` is not. `c / y` is the slope in `x` already.
+        f === (/) && !is_one(c) && is_quotient(b, p.args[2], rule) &&
+            return times!(b, T, over!(b, T, c, partial!(b, T, p.args[3], rule)), partial!(b, T, p.args[2], rule))
         # `(c / 2) * (2 * x)`, as in the reverse of `x^2 / 2`, is `c * x`.
         half = made_by(b, c)
         f === (*) && length(p.args) == 3 && p.args[2] isa Number && half !== nothing && half.f === (/) &&
