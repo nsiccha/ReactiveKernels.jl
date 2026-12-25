@@ -8,7 +8,7 @@ import Enzyme
 
 module Plates
 using ReactiveKernels
-using ReactiveKernels: rk_log1pexp
+using ReactiveKernels: rk_log1pexp, _rk_logrising as logrising
 using LinearAlgebra: dot
 const V, M = Vector{Float64}, Matrix{Float64}
 
@@ -241,6 +241,18 @@ end
     end
     lp::Float64 = sum(cells)
 end
+@kernel owned_rule_of_two(q::V, k::Vector{Int}, y::V) = begin
+    cells = plate(y, k) do yi, ki
+        logrising(1 + q[1]^2 * yi^2, ki) * q[2]
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel owned_rule_of_all(q::V, k::Vector{Int}, y::V) = begin
+    cells = plate(y) do yi
+        sum(logrising(1 + q[1]^2 * yi^2, k))
+    end
+    lp::Float64 = sum(cells)
+end
 # `exp` inside the cells of a number from outside the plate, and of a constant.
 @kernel outer_log_scale(q::V, y::V) = begin
     t = q[2]
@@ -387,6 +399,7 @@ end
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
     check(Plates.outer_log_scale, [0.3, -0.2], y; name = "`exp` of a number from outside")
     check(Plates.owned_rule, [0.3, -0.2], y; name = "an owned rule in the cells")
+    check(Plates.owned_rule_of_two, [0.3, -0.2], [3, 1, 0, 2, 5, 1, 4], y; name = "an owned rule of two numbers")
     check(Plates.shared_arithmetic, [0.3, -0.2], y; name = "shared arithmetic inside the cells")
     check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
     check(Plates.only_the_entry, toy(4, 0.4); name = "the entry itself")
@@ -488,6 +501,7 @@ end
     for kernel in (Plates.array_in_each, Plates.doubled_in_each)
         @test_throws "`cells`: a plate whose cells give a Vector{Float64}" gradient(kernel)
     end
+    @test_throws GradientError gradient(Plates.owned_rule_of_all)
     @test_throws GradientError gradient(Plates.always_throws)
     @test_throws "evalpoly" gradient(Plates.whole_array)
     @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
@@ -498,7 +512,7 @@ end
 # All work that the cells share stands in one branch, there and on the way back:
 # a branch between the elementwise steps would split their loop.
 @testset "one branch for what the cells share" begin
-    for kernel in (Plates.shared_inside, Plates.shared_arithmetic)
+    for kernel in (Plates.shared_inside, Plates.shared_arithmetic, Plates.owned_rule, Plates.owned_rule_of_two)
         source = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
         @test count(r"\bif\b", source) == 2
     end

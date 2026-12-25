@@ -96,10 +96,26 @@ end
 function without_a_cell!(b::Builder, cell, values, q::Recipe, like::Symbol)
     before = mark(b)
     recipe!(b, cell, values, q)
-    any(s -> needs_a_cell(b, s, like), @view b.steps[before.steps+1:end]) || return true
+    new = @view b.steps[before.steps+1:end]
+    foreach(s -> sized_like_cells!(b, s, like), new)
+    any(s -> needs_a_cell(b, s, like), new) || return true
     take_back!(b, before)
     false
 end
+# An elementwise step over arrays with an entry for each cell gives such an array.
+# The steps of an owned rule do not say so themselves.
+sized_like_cells!(b::Builder, s, like) = nothing
+sized_like_cells!(b::Builder, s::Choice, like) =
+    foreach(block -> foreach(step -> sized_like_cells!(b, step, like), block.steps), (s.yes, s.no))
+function sized_like_cells!(b::Builder, s::Statement, like)
+    s.dotted && size_name(b, s.name) !== size_name(b, like) || return
+    arrays = arrays_read(b, s)
+    isempty(arrays) || any(a -> size_name(b, a) !== size_name(b, like), arrays) || (b.parent[s.name] = size_name(b, like))
+    nothing
+end
+# A step can stand in another's operands, where it gives several values at once.
+arrays_read(b::Builder, a) = a isa Symbol && is_array(b.types[a]) ? Symbol[a] : Symbol[]
+arrays_read(b::Builder, s::Statement) = reduce(vcat, (arrays_read(b, a) for a in s.args); init = Symbol[])
 needs_a_cell(b::Builder, s::Choice, like) =
     any(block -> any(step -> needs_a_cell(b, step, like), block.steps), (s.yes, s.no))
 # An array with an entry for each cell has none without a cell.
@@ -190,12 +206,13 @@ function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
         # The table of derivatives knows `Float64(x)`.
         T <: AbstractFloat && ((f, ref, args) = (T, args[1], args[2:2]))
     end
-    for a in args
-        T = atom_type(b, a)
-        is_number(T) || T <: Type ||
-            refuse(show_call(ref, false), " of a ", T, " in the cell of a plate")
-    end
+    only_numbers(b, ref, args)
     one_per_cell!(b, call!(b, f, ref, Any[whole(a) for a in args]; dotted = true, base), args)
+end
+# With a dot a call would take the entries of a shared array apart, one for each cell.
+only_numbers(b::Builder, ref, args) = for a in args
+    T = atom_type(b, a)
+    is_number(T) || T <: Type || refuse(show_call(ref, false), " of a ", T, " in the cell of a plate")
 end
 type_named(::Builder, a::GlobalRef) = getglobal(a.mod, a.name)
 type_named(b::Builder, a::Symbol) = b.bindings[a]
