@@ -99,7 +99,7 @@ changes(s) = union!(stored_arrays((s,)), results_of(s))
 names_from_outside(s) = names_read((s,))
 names_from_outside(s::Region) = names_from_outside(s.steps, s.results)
 names_from_outside(s::Choice) =
-    union!(names_read((Written(:_, s.condition, false),)), (names_from_outside(a.steps, a.results) for a in (s.yes, s.no))...)
+    union!(names_read((Written(:_, s.condition, false),)), (names_from_outside(written_steps(a), a.results) for a in (s.yes, s.no))...)
 function names_from_outside(s::Loop)
     inside = names_from_outside(s.body.steps, Any[s.body.results; Any[a for (_, a) in s.kept]])
     setdiff!(inside, s.carried, (s.position,))
@@ -234,12 +234,24 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
     bases = reduce(vcat, map(leaf_names, carried, seeds); init = Any[])
+    overwritten = Set{Symbol}()
     finals = loop!(b, passes, [bases; :check], [leaves(whole); nothing]) do inner, position, inside
-        scope = copy(s)
-        foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
-        foreach(n -> scope.names[n] = NOT_SET, own)
-        bind!(inner, scope, position)
-        check = lower_statement!(inner, scope, body)
+        local scope, check
+        start = snapshot(inner)
+        while true
+            scope = copy(s)
+            foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
+            foreach(n -> scope.names[n] = NOT_SET, own)
+            # A later pass finds in an array what an earlier one wrote.
+            foreach(a -> out_of_date!(inner, a), overwritten)
+            bind!(inner, scope, position)
+            check = lower_statement!(inner, scope, body)
+            more = filter(a -> !(a in overwritten) && any(d -> is_read_from(d..., a), first(start)[3]), stored_arrays(inner.steps))
+            isempty(more) && break
+            union!(overwritten, more)
+            restore!(inner, start)
+            empty!(inner.sizes)
+        end
         for n in carried
             scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
             same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
@@ -496,6 +508,7 @@ function lower_store!(b::Builder, s::Scope, target, source)
     n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
         refuse("a write into `", target, "`, which is more than one entry")
     value = lower!(b, s, source)
+    out_of_date!(b, array)
     store!(b, array, value, index)
     value
 end
@@ -508,6 +521,20 @@ function store!(b::Builder, array::Symbol, value, index)
         push!(b.active, array)
     end
     push!(b.steps, Store(array, value, index, false))
+end
+
+# From an author's write into it on, an array is no longer what the call that made it gave,
+# and what was computed from it before is a value of its own: no step may stand for that
+# call again. Only the number of entries is what it was.
+earlier(xs...) = nothing
+is_sum(s::Statement) = s.f in (sum, dot) || s.f === earlier && !s.dotted
+is_read_from(name, s, array) =
+    s isa Statement && (s.dotted || s.f === sum) && s.f !== earlier && (name === array || array in s.args)
+function out_of_date!(b::Builder, array::Symbol)
+    for (name, s) in collect(b.definitions)
+        is_read_from(name, s, array) || continue
+        b.definitions[name] = Statement(name, earlier, GlobalRef(@__MODULE__, :earlier), s.args, s.dotted)
+    end
 end
 
 # --- back to source ------------------------------------------------------------------

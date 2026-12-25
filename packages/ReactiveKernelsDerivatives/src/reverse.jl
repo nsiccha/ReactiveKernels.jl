@@ -405,7 +405,7 @@ end
 function counted_by(b::Builder, c)
     s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
     s isa Statement && !s.dotted || return nothing
-    s.f in (sum, dot) && return write!(b, length, rows(b, last(s.args)))
+    is_sum(s) && return write!(b, length, rows(b, last(s.args)))
     s.f === unless_empty && return s.args[2]
     s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args))
     s.f in (*, /) && length(s.args) == 2 || return nothing
@@ -426,7 +426,7 @@ function zero_without_entries(b::Builder, c, count)
     c === count && return true
     s = get(b.definitions, c, nothing)
     s isa Statement && !s.dotted || return false
-    s.f in (sum, dot) && return rows(b, last(s.args)) === rows_counted(b, count)
+    is_sum(s) && return rows(b, last(s.args)) === rows_counted(b, count)
     s.f === unless_empty && return rows_counted(b, s.args[2]) === rows_counted(b, count)
     s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
     s.f in (*, /) && length(s.args) == 2 || return false
