@@ -130,12 +130,10 @@ def _rk_random_index_candidate(word, count):
     return jnp.where(retry, 0, remainder(high, low) + 1).astype(int)
 """)
 
-# Whether the module being emitted is a float32 one that draws, so that an
-# integer of the program may be a typed key: known once it is emitted, which
-# `_jax_module_text` then does again.
-const _JAX_TYPED_KEYS_KEY = :reactivekernels_jax_typed_keys
-_jax_typed_keys() = get(task_local_storage(), _JAX_TYPED_KEYS_KEY, false)::Bool
-_jax_with_typed_keys(f) = task_local_storage(f, _JAX_TYPED_KEYS_KEY, true)
+# Whether an `Int64` of the program may be a typed key: in every function of a
+# float32 module, since one that draws nothing may hand a key on. Host code
+# computes with NumPy, which holds no typed key.
+_jax_typed_keys(ctx::_JaxContext) = ctx.host === nothing && _jax_float_type() === Float32
 _jax_key_or_integer!(ctx::_JaxContext) = _jax_helper!(ctx, "_rk_key_or_integer", _JAX_KEY_OR_INTEGER)
 
 _jax_reads_integers(::Union{typeof(random_uniform),typeof(random_normal),
