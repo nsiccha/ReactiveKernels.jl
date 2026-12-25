@@ -4,4 +4,5 @@ using Test
 @testset verbose = true "ReactiveKernelsDerivatives" begin
     include("checks.jl")
     include("loops.jl")
+    include("repeated.jl")
 end
