@@ -29,6 +29,18 @@ const NAMED = Dict{Symbol,Function}(:a => put_one)
 const JULIAS = Function[reverse!]
 const MINE = Function[put_first]
 const JULIAS_BY_NAME = Dict{Symbol,Function}(:a => reverse!)
+# Lists whose type does not say what they hold.
+struct Lists{T}
+    vector::Vector
+    tuple::Tuple
+    list::AbstractVector
+    dict::Dict
+    functions::Vector{<:Function}
+    several::Tuple{Vararg{Function}}
+    typed::Vector{T}
+end
+const OPEN = Ref{Lists}(Lists([reverse!], (reverse!,), [reverse!], Dict(1 => reverse!), [reverse!], (reverse!,), Function[reverse!]))
+const FACTORS = Ref{Lists}(Lists([2.0, 3.0], (2.0, 3.0), [2.0, 3.0], Dict(1 => 2.0), [abs], (abs,), [2.0, 3.0]))
 struct Called
     f::Function
 end
@@ -161,6 +173,9 @@ const WRITES = [
     (x, v) -> (fs = (reverse!, sort!); foreach(f -> f(x), fs); 0.0), (x, v) -> (getfield(Base, :reverse!)(x); 0.0), (x, v) -> (accumulate!(+, x, [v, v]); 0.0),
     (x, v) -> (map(|>, (x,), JULIAS); 0.0), (x, v) -> ((x,) .|> JULIAS; 0.0), (x, v) -> (foldl(|>, JULIAS; init = x); 0.0),
     (x, v) -> (reduce(|>, Any[reverse!]; init = x); 0.0), (x, v) -> (foreach(|>, (x,), values(JULIAS_BY_NAME)); 0.0),
+    (x, v) -> (foldl(|>, OPEN[].vector; init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].tuple; init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].list; init = x); 0.0),
+    (x, v) -> (foldl(|>, values(OPEN[].dict); init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].functions; init = x); 0.0),
+    (x, v) -> (foldl(|>, OPEN[].several; init = x); 0.0), (x, v) -> (foldl(|>, OPEN[].typed; init = x); 0.0), (x, v) -> (map(|>, (x,), OPEN[].vector); 0.0),
     (x, v) -> (map(|>, (x,), MINE); 0.0), (x, v) -> (foldl(|>, MINE; init = x); 0.0),
     (x, v) -> (NAMED[:a](x, v); 0.0), (x, v) -> Called(put_one)(x, v), (x, v) -> (Base.invokelatest(NAMED[:a], x, v); 0.0),
     (x, v) -> (z = reinterpret(Float64, x); z[1] = v; 0.0), (x, v) -> (GC.@preserve x (z = unsafe_wrap(Array, pointer(x), 2); z[1] = v); 0.0),
@@ -183,6 +198,7 @@ const LEAVES = [
     (x, v) -> (z = zeros(2); reads_second(v, x) + sum(z)), (x, v) -> (z = copy(x); sort!(z; rev = true); z[1]), (x, v) -> sum(view(x, 1:1)) * v,
     (x, v) -> sum([a * v for a in x]), (x, v) -> (s = 0.0; for a in x; s += a * v; end; s), (x, v) -> sum(+x) * v,
     (x, v) -> (A = [x[1] x[2]; 0.0 v]; lu!(A); A[1, 1]), (x, v) -> named_sum(Val((:a, :b)), x, x) * v, (x, v) -> own_of_type(x), (x, v) -> (z = identity.(x); z[1] = v; 0.0),
+    (x, v) -> sum(map(*, x, FACTORS[].vector)), (x, v) -> sum(x .* FACTORS[].vector), (x, v) -> sum(a * b for (a, b) in zip(x, FACTORS[].list)),
     (x, v) -> (z = repeat(x, 1); z[1] = v; 0.0), (x, v) -> (z = x[:]; z[1] = v; 0.0), (x, v) -> (h = Holder(copy(x)); h.a[1] = v; sum(h.a) + sum(x)),
     (x, v) -> (r = Ref(0.0); for a in x; r[] += a * v; end; r[]), (x, v) -> (s = Ref(0.0); foreach(a -> s[] += a, x); s[] * v), (x, v) -> (x |> sum) * v,
     (x, v) -> sum(map(abs, x)) * v, (x, v) -> sort(x; by = abs)[1] * v, (x, v) -> sum(cumsum(x; dims = 1)) * v]

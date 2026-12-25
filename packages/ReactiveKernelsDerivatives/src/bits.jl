@@ -197,6 +197,9 @@ a closure names in its type what it holds.
 """
 function named_in(T, found = Any[])
     T isa Union && return (named_in(T.a, found); named_in(T.b, found))
+    # Where the type leaves open what it holds: the widest that may be.
+    T isa TypeVar && return named_in(T.ub, found)
+    T isa Core.TypeofVararg && return named_in(isdefined(T, :T) ? T.T : Any, found)
     T isa Type && !(T in found) || return found
     push!(found, T)
     named = Base.unwrap_unionall(T)
