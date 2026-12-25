@@ -176,10 +176,17 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     f, ref = callee(b, s, head)
     f isa KernelSpec && refuse("the kernel `", head, "` is called inside an expression or a branch; ",
         "give its result a name of its own")
-    # `sum(f, x)` is `sum(f.(x))`.
+    # `sum(f, x)` is `sum(f.(x))` for an array and for a single value. Over a tuple or a
+    # `zip` it stays the call it is: those are data, and no gradient goes through them.
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
-        return write!(b, sum, call!(b, g, gref, Any[lower!(b, s, args[2])]; dotted = true))
+        x = lower!(b, s, args[2])
+        T = atom_type(b, x)
+        if !is_array(T) && !one_under_a_dot(T)
+            gref isa GlobalRef || refuse("`sum(", args[1], ", …)`", not_one_value(T))
+            return call!(b, f, ref, Any[gref, x])
+        end
+        return write!(b, sum, call!(b, g, gref, Any[x]; dotted = true))
     end
     apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
 end
