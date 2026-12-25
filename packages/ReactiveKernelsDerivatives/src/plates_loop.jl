@@ -105,8 +105,7 @@ function called_in_a_loop!(body, b::Builder, args)
             body(pass, Any[a isa Symbol ? get(entry, a, a) : a for a in args])
         end
     end
-    b.parent[name] = size_name(b, first(arrays))
-    name
+    shaped_like!(b, name, first(arrays))
 end
 
 # Rows, of one length or of several, are data: nothing but their entries is read.

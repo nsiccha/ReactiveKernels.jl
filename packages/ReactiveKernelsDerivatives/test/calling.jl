@@ -2,7 +2,7 @@
 # included in.
 
 using ReactiveKernels
-using LinearAlgebra: dot
+using LinearAlgebra: dot, LowerTriangular, Symmetric, cholesky, logdet
 
 const V = Vector{T}
 
@@ -115,9 +115,9 @@ end
     end
     lp = sum(cells)
 end
-total_along(x) = sum(x; dims = 1)[1]
+total_from(x) = sum(x; init = zero(eltype(x)))
 @kernel keyword_of_base(q::V, y::V) = begin
-    lp = total_along(q)
+    lp = total_from(q)
 end
 
 # The same helpers in the cells of a plate: over its arrays, with what the cells
@@ -323,4 +323,155 @@ end
 end
 @kernel has_a_loop(q::Vector{Float64}) = begin
     lp = total_of(q)
+end
+
+# --- helpers that write ---------------------------------------------------------------
+
+# Neither is 0 at 0: under a dot they run over the zeros of a triangle too.
+above_zero(x) = x * x + cos(x)
+ReactiveKernels.@traceable branches_at_zero(x) = x > 0 ? x * x : 1 - x
+@kernel over_a_triangle(q::V, y::V) = begin
+    A = q * y'
+    lp = sum(above_zero.(LowerTriangular(A))) * q[1] + sum(branches_at_zero.(LowerTriangular(A)))
+end
+# A factorization made in one helper and read by another function.
+factored(A, s) = cholesky(Symmetric(A .* s))
+centered_density(x, F) = -(dot(x, F \ x) + logdet(F)) / 2
+@kernel of_a_factorization(q::V, A::Matrix{T}) = begin
+    F = factored(A, exp(q[1]))
+    lp = centered_density(q, F) + logdet(factored(A, q[2]^2))
+end
+# Reading a field does not call the object.
+mutable struct Counter
+    by::T
+    calls::Vector{Int}
+end
+(c::Counter)(x) = (c.calls[1] += 1; x * c.by)
+by_of(c, x) = c.by * x
+@kernel field_of_a_callable(q::V, c::Counter) = begin
+    lp = by_of(c, q[1]) * q[2] + c.by
+end
+
+ReactiveKernels.@traceable put(x, q, v) = begin
+    for k in eachindex(x)
+        x[k] = q[k] * v
+    end
+    zero(v)
+end
+ReactiveKernels.@traceable put_data(x, v) = begin
+    for k in eachindex(x)
+        x[k] = v
+    end
+    zero(v)
+end
+ReactiveKernels.@traceable put_one(x, v) = begin
+    x[1] = v
+    zero(v)
+end
+ReactiveKernels.@traceable put_and_sum(x, q, v) = begin
+    for k in eachindex(x)
+        x[k] = q[k] * v
+    end
+    sum(x)
+end
+ReactiveKernels.@traceable under_another_name(x, v) = begin
+    z = x
+    z[1] = v
+    zero(v)
+end
+ReactiveKernels.@traceable adds_to(x, v) = begin
+    x[1] += v
+    zero(v)
+end
+ReactiveKernels.@traceable written_and_back(x, v) = begin
+    x[1] = v
+    x
+end
+ReactiveKernels.@traceable in_a_tuple(xs, v) = begin
+    xs[1][1] = v
+    zero(v)
+end
+ReactiveKernels.@traceable by_a_keyword(v; into) = begin
+    into[1] = v
+    zero(v)
+end
+hands_on(x, q, v) = put(x, q, v) + zero(v)
+plain_put(x, v) = (x[1] = v; zero(v))
+fills_it(x, v) = (fill!(x, v); zero(v))
+copies_into(x, q) = (copyto!(x, q); q[1])
+with_a_dot(x, q, v) = (x .= q .* v; zero(v))
+counts_and_puts(x, v) = (x[1] = v; length(x))
+puts_by_map(x, v) = (map(k -> (x[k] = v), 1:1); zero(v))
+# The array `x` is made in the statement and handed to the call.
+const WRITING_CALLS = (writes_in_a_loop = :(put(x, q, y[1])), writes_data = :(put_data(x, y[1])), writes_one = :(put_one(x, q[2] * y[1])),
+    writes_and_sums = :(put_and_sum(x, q, y[1])), writes_a_second_name = :(under_another_name(x, q[2])), adds_to_it = :(adds_to(x, q[2])),
+    hands_it_back = :(sum(written_and_back(x, q[2]))), writes_in_a_tuple = :(in_a_tuple((x, 1), q[2])), writes_a_keyword = :(by_a_keyword(q[2]; into = x)),
+    writes_by_another = :(hands_on(x, q, y[1])), writes_plainly = :(plain_put(x, q[2])), writes_by_fill = :(fills_it(x, q[2])),
+    writes_by_copy = :(copies_into(x, q)), writes_by_a_dot = :(with_a_dot(x, q, y[1])), writes_and_counts = :(counts_and_puts(x, q[2])),
+    writes_by_map = :(puts_by_map(x, q[2])))
+# These are refused for the `Ref` and for the generator.
+const WRITING_ELSEWHERE = (writes_under_a_dot = :(sum(plain_put.(Ref(x), q))), writes_data_under_a_dot = :(sum(plain_put.(Ref(x), y))),
+    writes_in_a_pass = :(sum(put_one(x, v) for v in y)))
+for (name, call) in pairs((; WRITING_CALLS..., WRITING_ELSEWHERE...))
+    @eval @kernel $name(q::V, y::V) = begin
+        lp = begin
+            x = q .* 2
+            t = $call
+            sum(x) * q[1] + t
+        end
+    end
+end
+
+ReactiveKernels.@traceable fills_its_own(q, v) = begin
+    x = zeros(eltype(q), length(q))
+    for k in eachindex(x)
+        x[k] = q[k] * v
+    end
+    x
+end
+ReactiveKernels.@traceable into_a_copy(x, v) = begin
+    z = copy(x)
+    z[1] = v
+    sum(z)
+end
+only_reads(x, v) = x[1] * v + sum(x)
+smallest(y) = (z = copy(y); sort!(z); z[1])
+# The array and the call are two statements of the kernel.
+@kernel writes_for_another(q::V, y::V) = begin
+    x = q .* 2
+    t = put(x, q, y[1])
+    lp = sum(x) * q[1] + t
+end
+@kernel writes_data_for_another(q::V, y::V) = begin
+    x = y .* 2
+    t = put_data(x, y[1])
+    lp = sum(x) * q[1] + t
+end
+@kernel writes_in_a_cell(q::V, y::V) = begin
+    x = q .* 2
+    each = plate(q) do v
+        put_one(x, v) + v
+    end
+    lp = sum(each) + sum(x)
+end
+@kernel writes_in_an_outer_loop(q::V, y::V) = begin
+    lp = begin
+        x = q .* 2
+        t = 0 * q[1]
+        for i in eachindex(y)
+            t += put(x, q, y[i])
+        end
+        sum(x) * q[1] + t
+    end
+end
+const OWN_WRITES = (own_array_back = :(sum(fills_its_own(q, y[1]))), own_copy = :(into_a_copy(x, q[2] * y[1])), only_read = :(only_reads(x, q[2] * y[1])),
+    data_in_order = :(smallest(y) * q[2]))
+for (name, call) in pairs(OWN_WRITES)
+    @eval @kernel $name(q::V, y::V) = begin
+        lp = begin
+            x = q .* 2
+            t = $call
+            sum(x) * q[1] + t
+        end
+    end
 end

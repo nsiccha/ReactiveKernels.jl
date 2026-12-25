@@ -51,6 +51,7 @@ Where steps are written. `types` holds the type of every name, `active` the
 names the gradient flows through, and `bindings` the values the kernel closed
 over. `own` holds the names of the density's own steps: the reverse reads those
 and does not take them apart. `calls` finds what this block computes already.
+`axes` names the matrices that have one row or one column by their making.
 `parent` links arrays known to have one size; `sizes` are the pairs whose
 sizes this block still has to compare. `forward` is off while the reverse is
 written.
@@ -64,6 +65,7 @@ mutable struct Builder
     const own::Set{Symbol}
     const used::Set{Symbol}
     const calls::Calls
+    const axes::Dict{Symbol,Symbol}
     const parent::Dict{Symbol,Symbol}
     const sizes::Vector{Tuple{Symbol,Symbol}}
     const steps::Vector{Any}
@@ -74,11 +76,11 @@ mutable struct Builder
     in_cells::Bool
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells)
+        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -126,6 +128,10 @@ found(b::Builder, f, args::Vector{Any}, dotted::Bool) = written_already(b.calls,
 
 show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted ? "." : "", "`")
 
+# Not `broadcast`: that makes a row of a row, where a dot makes a matrix with one row.
+with_dots(f, xs...) = f.(xs...)
+plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write!(b, dense, a) : a for a in args]
+
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
     args = Any[whole!(b, a) for a in args]
@@ -134,6 +140,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
         total = sum_in_the_loop!(b, only(args))
         total === nothing || return total
     end
+    # What a dot makes of a triangle depends on the numbers. Its entries as a plain
+    # matrix are the same numbers and always give a plain matrix.
+    dotted && (!b.forward || any(a -> is_active(b, a), args)) && (args = plain!(b, args))
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
@@ -146,9 +155,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     known = b.forward && (!(f in ALWAYS_THE_SAME) || b.apart && dotted) ? nothing : found(b, f, args, dotted)
     moves = b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
     # A step of a rule carries no gradient, so it does not answer a call that needs one.
-    skipped = known !== nothing && moves && carries(b.types[known]) && !is_active(b, known)
+    skipped = known !== nothing && moves && (carries(b.types[known]) || is_followed(b.types[known])) && !is_active(b, known)
     known === nothing || skipped || return known
-    T = dotted ? Base.promote_op(broadcast, Core.Typeof(f), types...) :
+    T = dotted ? Base.promote_op(with_dots, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
     # A call that always throws has this type too.
@@ -159,12 +168,15 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     name = fresh!(b, base)
     b.types[name] = T
     if moves
-        carries(T) || is_discrete(T) || refuse("the result of ", show_call(ref, dotted), " is a ", T,
+        carries(T) || is_followed(T) || is_discrete(T) || refuse("the result of ", show_call(ref, dotted), " is a ", T,
             ", and no gradient is followed through that")
-        carries(T) && push!(b.active, name)
+        (carries(T) || is_followed(T)) && push!(b.active, name)
     end
-    dotted && is_array(T) && one_size!(b, name, ref, args, types)
     s = Statement(name, f, ref, args, dotted)
+    note_axes!(b, s)
+    dotted && is_array(T) && one_size!(b, name, ref, args, types)
+    # `-x` has the size of `x`, with a dot or without.
+    f === (-) && length(args) == 1 && is_array(T) && only(args) isa Symbol && shaped_like!(b, name, only(args))
     b.definitions[name] = s
     # The same call finds this step from now on.
     skipped && (b.calls.names[call_key(f, args, dotted)] = name)
@@ -183,6 +195,8 @@ over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; d
 function one_size!(b::Builder, name, ref, args, types)
     arrays = Symbol[a for (a, T) in zip(args, types) if is_array(T) && a isa Symbol]
     if name in b.active
+        all(T -> is_array(T) || is_number(T), types) && length(arrays) == count(is_array, types) &&
+            several_axes!(b, name, arrays) && return
         length(arrays) == count(is_array, types) &&
             all(a -> ndims(b.types[a]) == ndims(b.types[name]), arrays) || refuse(show_call(ref, true),
             " combines arrays with different numbers of axes, or an array that has no name")
@@ -206,8 +220,8 @@ end
 "`a`, handed on only when the arrays of each pair in `sizes` have one size."
 function sized!(b::Builder, a, sizes)
     for (x, y) in sizes
-        checked = write!(b, with_one_size, a, x, y; base = a isa Symbol ? a : :v)
-        a isa Symbol && is_array(b.types[a]) && (b.parent[checked] = size_name(b, a))
+        checked = write!(b, size_check(b, x, y), a, x, y; base = a isa Symbol ? a : :v)
+        a isa Symbol && is_array(b.types[a]) && shaped_like!(b, checked, a)
         a = checked
     end
     a

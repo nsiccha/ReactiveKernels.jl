@@ -17,7 +17,7 @@ checked!(b::Builder, p::Parts, check) = never(b, check) ? check : like(p, Any[ch
 function checked!(b::Builder, value, check)
     check === nothing || never(b, value) ? value : never(b, check) || value === nothing ? check : begin
         name = write!(b, after, value, check; base = value isa Symbol ? value : :v)
-        value isa Symbol && is_array(b.types[value]) && (b.parent[name] = size_name(b, value))
+        value isa Symbol && is_array(b.types[value]) && shaped_like!(b, name, value)
         name
     end
 end
@@ -119,7 +119,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
         b.types[name] = T
-        b.forward && carries(T) && any(a -> is_active(b, a), atoms) && push!(b.active, name)
+        b.forward && (carries(T) || is_followed(T)) && any(a -> is_active(b, a), atoms) && push!(b.active, name)
+        note_axes!(b, name, atoms)
         push!(names, name)
         push!(pairs, atoms)
         every === nothing && return name
@@ -219,15 +220,15 @@ function hand_back!(w::Sweep, s::Choice)
     reached = sort!(unique(Symbol[x for (arm, made) in arms for d in (arm.whole, arm.entries)
                                   for x in keys(d) if !(x in made)]))
     for x in reached, (index, outside) in places(arms, x, s.condition)
-        T = index === nothing ? b.types[x] : eltype(b.types[x])
+        T = index === nothing ? total_type(b.types[x]) : eltype(b.types[x])
         for ((arm, _, thrown), block) in zip(arms, (s.yes, s.no))
             part = thrown !== nothing ? thrown :
-                index === nothing ? of_type!(arm.b, x, total!(arm, x)) : number_at!(arm, T, x, index)
+                index === nothing ? handed_out!(arm.b, x, total!(arm, x)) : number_at!(arm, T, x, index)
             push!(block.results, once || thrown !== nothing ? part : sized!(arm.b, part, block.sizes))
         end
         n = fresh!(b, string(x, "_bar"))
         b.types[n] = T
-        index === nothing && is_array(T) && (b.parent[n] = size_name(b, x))
+        index === nothing && is_array(T) && shaped_like!(b, n, x)
         push!(s.names, n)
         part = factor === nothing ? n : scaled_slope!(b, eltype(T), factor, n)
         index === nothing ? give!(w, x, part) : give_entry!(w, x, part, outside)
@@ -278,8 +279,8 @@ function places(arms, x::Symbol, condition)
     found = Vector{Any}[]
     for (arm, made) in arms
         haskey(arm.whole, x) && return Any[(nothing, nothing)]
-        for (_, index) in get(arm.entries, x, ())
-            all(i -> atom_type(arm.b, i) <: Integer && !(i in made), index) || return Any[(nothing, nothing)]
+        for (c, index) in get(arm.entries, x, ())
+            !is_update(c) && all(i -> atom_type(arm.b, i) <: Integer && !(i in made), index) || return Any[(nothing, nothing)]
             any(other -> same_place(other, index), found) || push!(found, index)
         end
     end

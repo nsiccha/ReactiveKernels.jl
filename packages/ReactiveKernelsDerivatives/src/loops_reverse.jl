@@ -59,18 +59,19 @@ is_shadowed(w::Sweep, x) = w.inside !== nothing && (x in w.inside.shadows.writte
 function shadow_name!(b::Builder, shadows::Shadows, x::Symbol)
     T = b.types[x]
     x in shadows.passing && refuse("a write into `", x, "`, or a read of its entries, where a loop makes the array anew in every pass")
-    T <: StridedArray || refuse("a loop that reads entries of a ", T)
+    # A triangle or a symmetric matrix has a plain matrix for its cotangent.
+    T <: StridedArray || is_structured(T) || refuse("a loop that reads entries of a ", T)
     name = shadows.names[x] = fresh!(b, string(x, "_bar"))
-    b.types[name] = Array{eltype(T),ndims(T)}
-    b.parent[name] = size_name(b, x)
+    b.types[name] = is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}
+    shaped_like!(b, name, x)
     name
 end
 shadow!(w::Sweep, x::Symbol) = get(w.inside.shadows.names, x) do
     push!(w.inside.shadows.early, x)
     shadow_name!(w.b, w.inside.shadows, x)
 end
-sizes_of(T::Type, x::Symbol) = ndims(T) == 1 ? Any[Expr(:call, GlobalRef(Base, :length), x)] :
-    Any[Expr(:call, GlobalRef(Base, :size), x, k) for k in 1:ndims(T)]
+sizes_of(T::Type, x::Symbol) = !is_structured(T) && ndims(T) == 1 ? Any[Expr(:call, GlobalRef(Base, :length), x)] :
+    Any[Expr(:call, GlobalRef(Base, :size), x, k) for k in 1:ndims(total_type(T))]
 function new_shadow(b::Builder, shadows::Shadows, x::Symbol, sizes = sizes_of(b.types[x], x))
     T = b.types[x]
     Written(shadows.names[x], Expr(:call, GlobalRef(Base, :zeros), type_name(eltype(T)), sizes...), true)
@@ -157,7 +158,7 @@ function hand_back!(w::Sweep, r::Region)
         T = b.types[x]
         name = fresh!(b, string(x, "_bar"))
         b.types[name] = atom_type(b, a)
-        is_array(T) && (b.parent[name] = size_name(b, x))
+        is_array(T) && shaped_like!(b, name, x)
         push!(names, name)
     end
     if together
@@ -251,9 +252,9 @@ function hand_back!(w::Sweep, l::Loop)
         # A loop inside may have joined what it adds to its own passes on the way forward.
         arrays = unit && (!isempty(stored_arrays(arm.b.steps)) ||
             !isdisjoint(stored_arrays(arm.inside.forward), values(shadows.names)) ||
-            any(x -> !(x in own) && is_array(b.types[x]), keys(arm.whole)))
+            any(x -> !(x in own) && !is_number(b.types[x]), keys(arm.whole)))
         any(more) || !isempty(late) || arrays || break
-        # What is added to an array would need another pass over it.
+        # What is added to an array, or handed to a factorization, would need another pass.
         unit = false
         # An earlier pass has a cotangent of its own through these.
         restore!(b, saved)
@@ -275,7 +276,7 @@ function hand_back!(w::Sweep, l::Loop)
     after = Any[]
     for x in outside
         c = total!(arm, x)
-        is_array(b.types[x]) ? push!(arm.b.steps, StoreAll(shadow!(w, x), c)) : running_sums!(after, pass, x, c)
+        is_number(b.types[x]) ? running_sums!(after, pass, x, c) : push!(arm.b.steps, StoreAll(shadow!(w, x), c))
     end
     finish!(pass, unit ? Any[] : given)
     for (j, seed) in enumerate(l.seeds)

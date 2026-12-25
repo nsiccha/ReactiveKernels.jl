@@ -17,6 +17,10 @@
   each side.
 - A dotted call of a function in which each entry decides a branch, also where a side
   can throw, such as the log density of a normal law with a scale for each row.
+- A called function that writes into an array it is given is refused, whatever its
+  name. The function's own code is read for it, with all that it calls; a function
+  of Julia's or of its standard library counts as writing if its name ends in `!`.
+  A function that fills an array it has made itself, or a copy, is taken.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

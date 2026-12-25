@@ -62,7 +62,7 @@ of Julia itself that asks for the bits is therefore refused whatever it does wit
 `author_reads_bits` says which functions that does not reach.
 """
 function takes_bits(sig)
-    f = called_function(sig)
+    f = signature_function(sig)
     f in SHAPES && all(T -> T <: Union{Array,AbstractRange,Tuple,Integer}, sig.parameters[2:end]) && return false
     is_input_check(f) && return takes_bits(Tuple{sig.parameters[2:end]...})
     CAN_READ_CODE || return true
@@ -104,18 +104,7 @@ function author_reads_bits(sig, seen = Set{Any}(), here::Bool = true)
 end
 function asks_for_bits(code::Core.CodeInfo, seen, here)
     code.ssavaluetypes isa Vector || return !is_constant(code)
-    wide(T) = Core.Compiler.widenconst(T)
-    type_of(x) = x isa Core.SSAValue ? wide(code.ssavaluetypes[x.id]) : x isa Core.SlotNumber ? wide(code.slottypes[x.id]) :
-        x isa Core.Argument ? wide(code.slottypes[x.n]) : x isa QuoteNode ? Core.Typeof(x.value) :
-        x isa GlobalRef ? (isdefined(x.mod, x.name) && isconst(x.mod, x.name) ? Core.Typeof(getglobal(x.mod, x.name)) : Any) :
-        Core.Typeof(x)
-    function value_of(x)
-        x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
-        x isa QuoteNode && return x.value
-        x isa Core.SSAValue && (T = code.ssavaluetypes[x.id]; T isa Core.Const && return T.val)
-        T = type_of(x)
-        T isa DataType && isdefined(T, :instance) ? T.instance : nothing
-    end
+    type_of, value_of = types_and_values(code)
     for (i, s) in enumerate(code.code)
         Meta.isexpr(s, :(=)) && (s = s.args[2])
         Meta.isexpr(s, (:foreigncall, :cfunction)) && return true
@@ -154,17 +143,36 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
             continue
         end
         here && moves && !(values[1] in ONLY_PICKS) || continue
-        result = wide(code.ssavaluetypes[i])
+        result = type_of(Core.SSAValue(i))
         if result === Any
             # On the way to an error Julia 1.10 and 1.11 do not work out the types here.
             found = Base.code_typed_by_type(callee; optimize = false)
-            isempty(found) || (result = reduce(Base.typejoin, Any[wide(last(c)) for c in found]))
+            isempty(found) || (result = reduce(Base.typejoin, Any[Core.Compiler.widenconst(last(c)) for c in found]))
         end
         # A text or an error is left to the bits' way, which leaves out what stands before an error.
         result <: Union{Bool,AbstractFloat,Nothing,AbstractString,Exception,Array{<:AbstractFloat}} ||
             !takes_bits(callee) || return true
     end
     false
+end
+# Julia 1.10 writes a variable this way where it knows more about it than elsewhere.
+is_typed_slot(x) = isdefined(Core.Compiler, :TypedSlot) && x isa Core.Compiler.TypedSlot
+"What an operand in the code of one function, read before others are inlined, has as its type and, where it is known, its value."
+function types_and_values(code::Core.CodeInfo)
+    wide(T) = Core.Compiler.widenconst(T)
+    type_of(x) = is_typed_slot(x) ? wide(x.typ) : x isa Core.SSAValue ? wide(code.ssavaluetypes[x.id]) : x isa Core.SlotNumber ? wide(code.slottypes[x.id]) :
+        x isa Core.Argument ? wide(code.slottypes[x.n]) : x isa QuoteNode ? Core.Typeof(x.value) :
+        x isa GlobalRef ? (isdefined(x.mod, x.name) && isconst(x.mod, x.name) ? Core.Typeof(getglobal(x.mod, x.name)) : Any) :
+        Core.Typeof(x)
+    function value_of(x)
+        x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+        x isa QuoteNode && return x.value
+        T = x isa Core.SSAValue ? code.ssavaluetypes[x.id] : is_typed_slot(x) ? x.typ : nothing
+        T isa Core.Const && return T.val
+        T = type_of(x)
+        T isa DataType && isdefined(T, :instance) ? T.instance : nothing
+    end
+    type_of, value_of
 end
 """
 Whether a function of the author's asks for bits that a value of type `T` is or holds,
@@ -201,7 +209,7 @@ function of_the_author(T)
     T isa DataType && !of_julia(parentmodule(T))
 end
 "The function that a call with the signature `sig` calls, or `nothing` if it holds data."
-called_function(sig) = sig isa DataType && !isempty(sig.parameters) && isdefined(sig.parameters[1], :instance) ?
+signature_function(sig) = sig isa DataType && !isempty(sig.parameters) && isdefined(sig.parameters[1], :instance) ?
     sig.parameters[1].instance : nothing
 "`:nowhere`, `:result`, or `:memory` where the call may write bits into something."
 function where_bits_go(sig, known, seen, handed::Bool = false)
@@ -237,7 +245,7 @@ function bits_leave(sig, known, seen, handed)
     called = Base._which(sig; raise = false)
     called !== nothing && called.method.module === Base.Sort && return :nowhere
     # `reinterpret` to a tuple copies the bits through memory, where no step shows them.
-    called_function(sig) in READS_BITS && any(T -> T <: Union{AbstractFloat,AbstractArray{<:AbstractFloat}}, sig.parameters[2:end]) &&
+    signature_function(sig) in READS_BITS && any(T -> T <: Union{AbstractFloat,AbstractArray{<:AbstractFloat}}, sig.parameters[2:end]) &&
         return :result
     found = Base.code_typed_by_type(sig; optimize = true)
     length(found) == 1 && first(only(found)) isa Core.CodeInfo || return :memory

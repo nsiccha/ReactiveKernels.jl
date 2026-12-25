@@ -29,7 +29,7 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     b.types[name] = T
     # A tuple beside an array has a say in the number of cells too.
     over = Any[a for (k, a) in enumerate(inputs) if !(k in plate_parts(r).shared) && !is_number(atom_type(b, a))]
-    length(over) == 1 && is_array(atom_type(b, only(over))) && (b.parent[name] = size_name(b, only(over)))
+    length(over) == 1 && is_array(atom_type(b, only(over))) && shaped_like!(b, name, only(over))
     inputs = Any[whole!(b, a) for a in inputs]
     push!(b.steps, Written(name, Expr(:call, bound!(b, string("plate_of_", name), kernel), inputs...), false))
     true
@@ -87,8 +87,7 @@ function plate!(b::Builder, r::Recipe, inputs)
         end
     end
     name = region_of!(inner -> cells_in_a_loop!(inner, r, cell, values, each), b, Any[only_name(r)])
-    b.parent[name] = size_name(b, like)
-    name
+    shaped_like!(b, name, like)
 end
 has_rows(b::Builder, a::Each) = eltype(b.types[a.name]) <: AbstractArray
 
@@ -107,6 +106,7 @@ end
 # in any step of the cell.
 function same_cells!(b::Builder, a::Symbol, other::Symbol)
     ndims(b.types[a]) == ndims(b.types[other]) || refuse("a plate over arrays with different numbers of axes")
+    axes_of(b, a) === axes_of(b, other) || refuse("a plate over a matrix and one number per row or column of it")
     x, y = size_name(b, a), size_name(b, other)
     x === y && return
     push!(b.sizes, (x, y))
@@ -199,9 +199,7 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
         values[id] = with_leaves(values[id], map(leaves(values[id])) do a
             is_made(whole(a)) || return a
             a isa Each || return through(a)
-            name = through(a.name)
-            b.parent[name] = size_name(b, like)
-            Each(name)
+            Each(shaped_like!(b, through(a.name), like))
         end)
     end
     if !isempty(names)
@@ -259,8 +257,7 @@ type_named(b::Builder, a::Symbol) = b.bindings[a]
 type_named(::Builder, a) = a
 
 function one_per_cell!(b::Builder, name::Symbol, args)
-    b.parent[name] = size_name(b, args[findfirst(a -> a isa Each, args)].name)
-    Each(name)
+    Each(shaped_like!(b, name, args[findfirst(a -> a isa Each, args)].name))
 end
 
 "`x[i]` in a cell, where the cell has an index of its own."
@@ -285,7 +282,7 @@ function whole_in_cells!(b::Builder, r::Recipe, inputs)
     args = Any[shared(a) ? Expr(:call, GlobalRef(Base, :Ref), a) : whole(a) for a in inputs]
     types = Type[shared(a) ? Base.RefValue{atom_type(b, a)} : atom_type(b, whole(a)) for a in inputs]
     name = fresh!(b, only_name(r))
-    b.types[name] = Base.promote_op(broadcast, Core.Typeof(r.op), types...)
+    b.types[name] = Base.promote_op(with_dots, Core.Typeof(r.op), types...)
     push!(b.steps, Written(name, Expr(:., op, Expr(:tuple, args...)), true))
     Any[one_per_cell!(b, name, inputs)]
 end

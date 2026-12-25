@@ -7,7 +7,7 @@ const OPEN_CALLS = :ReactiveKernelsDerivatives_open_calls
 # Whether the reverse has a rule for a call of `f` with these operands.
 function has_reverse(b::Builder, f, args, types, dotted::Bool)
     (f isa Type || f === ifelse || f === getproperty || f in FLAT) && return true
-    if !dotted && any(is_array, types)
+    if !dotted && any(T -> is_array(T) || is_followed(T), types)
         return which(array_rule!, Tuple{Sweep,Core.Typeof(f),Statement,Any}) !==
             which(array_rule!, Tuple{Sweep,Any,Statement,Any})
     end
@@ -58,6 +58,8 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     source = source_of(f, entries)
     source === nothing && return nothing
     source isa String && refuse("no derivative is known for ", show_call(ref, dotted), ": ", source)
+    # Julia may leave the zeros of a triangle out; its entries as a plain matrix are the same.
+    dotted && (args = plain!(b, args))
     # The same function with other types is another method, such as the one that
     # fills in a default.
     key = (f, entries)
