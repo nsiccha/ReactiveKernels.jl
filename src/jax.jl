@@ -2310,6 +2310,8 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
                 # A mask gathers at its zero-based positions, which are on the axis
                 # (`_jax_array_bounds!`). `_rk_row_gather` counts from one.
                 i = _PyVal(_py_infix("+", [i.code, "1"]), i.T, i.static, i.extent)
+                # A row that is computed entry by entry has no gather of its own.
+                isempty(x.extent) || (x = _PyVal("_rk_vcat_tail(" * x.code * ")", x.T, x.static, x.extent))
             elseif !_jax_prefix_index_guard!(ctx, x, i)
                 valid = "_rk_valid_indices(" * join((i.code, nindices, row_length), ", ") * ")"
                 _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside subject row"))
@@ -2862,6 +2864,12 @@ function _jax_mask_part(ctx::_JaxContext, x::_PyVal, i::_PyVal, dim::Int; target
     if key !== nothing
         positions = _jax_prepared_bound!(ctx, rest === nothing ? :mask_positions : :rest_positions, key)
         return (positions, 1, _PyVal(positions, Vector{Int}))
+    end
+    if !isempty(i.extent) && ctx.mod.layout === :chains
+        # A `:chains` cell's mask can be an `_RKChainRow`, which `jnp.logical_and` does not take.
+        _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+        i = _jax_bind!(ctx, :row, _PyVal("_rk_vcat_tail(" * i.code * ")", i.T, i.static,
+            i.extent, i.limit, i.padded, i.origin, i.field_extents))
     end
     valid = isempty(i.extent) ? i.code : "jnp.logical_and(" * i.code * ", " * _jax_mask(i) * ")"
     mask = _jax_bind!(ctx, :mask, _PyVal(valid, Vector{Bool}))
