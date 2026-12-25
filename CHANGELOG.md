@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.316
+
+- **New:** `flatppl_source` translates more plates whose cells read arrays.
+  - Every cell can read a matrix of flags or integers that the kernel computes,
+    such as `same = rows .== transpose(rows)`.
+  - A cell can sum its own block of a packed parameter vector, scan over it,
+    return it, or combine it with scalars and with vectors of the same length.
+    Before, it could only read single positions of a block.
+  - An inner plate can read its cell's vector by position, as in
+    `plate(1:1) do e; v[e]; end`, for data and computed vectors, also in a condition
+    and if the cells have vectors of different lengths.
+- **Still refused:** an operation on whole blocks if the number of entries that the
+  cells select does not follow from an array size, and a scan over blocks of
+  different lengths. The error says so. See "FlatPPL vectors per cell".
+
 ## 0.2.315
 
 - **Fixed, wrong results:** the portable runtime of `cpp_source` could write a result over

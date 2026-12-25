@@ -4659,3 +4659,286 @@ end
 end
 
 end
+
+# What the cells of a plate read as arrays: a shared matrix of flags, a block of
+# a packed vector, and a vector of the group at the index of an inner plate.
+module FlatPPLCellArrayTests
+
+using Test
+import ReactiveKernels as RK
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: @kernel, plate, scan
+
+include("flatppl_target.jl")
+
+const V = Vector{Float64}
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+native(k, d) = RK.prepare(k; want=:out)(values(d)...)
+given(x) = x isa Union{Vector{V},Vector{Vector{Int}}} ? RK.flatppl_segments(x) : x
+flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+# The written text has Julia's value, in cell order.
+function check(k, d)
+    src, julia = emit(k, d), flat(native(k, d))
+    @test src.dims == size(julia)
+    @test flat(evaluate(src, map(given, d))) ≈ julia
+    src
+end
+
+@kernel flags(r::V, d::Matrix{Float64}) = begin
+    rows = 1:size(d, 1)
+    same = rows .== transpose(rows)
+    w = plate(r) do s
+        sum(ifelse.(same, 1.0, exp.(-s .* d)))
+    end
+    out = sum(w)
+end
+# The cell needs a matrix of its own beside the flags.
+@kernel flagged_factor(r::V, d::Matrix{Float64}) = begin
+    rows = 1:size(d, 1)
+    same = rows .== transpose(rows)
+    out = plate(r) do s
+        K = ifelse.(same, 2.0, exp.(-s .* d))
+        (L, ok) = RK.rk_try_cholesky_lower(K)
+        half = sum(log.(LinearAlgebra.diag(L)))
+        ok ? half : -Inf
+    end
+end
+
+@testset "Every cell reads the same matrix of flags" begin
+    d(n) = [abs(sin(i - j)) for i in 1:n, j in 1:n]
+    for k in (flags, flagged_factor)
+        src = check(k, (r=[0.3, 0.7], d=d(2)))
+        for (cells, n) in ((1, 2), (2, 1), (5, 3))
+            @test check(k, (r=collect(1.0:cells) ./ 4, d=d(n))).text == src.text
+        end
+    end
+end
+
+ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i in 1:length(offsets)-1]
+block(x, dims::Tuple{Int}) = x
+RK._flatppl_function_call(ctx, ::typeof(ranges), args) = RK._FlatPPL.block_ranges(ctx, only(args))
+RK._flatppl_function_call(ctx, ::typeof(block), args) = RK._FlatPPL.cell_vector(args...)
+
+@kernel block_scan(z, offsets, dims, pick) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    ends = plate(views) do v
+        h = scan(v; init=0.0) do prev, x
+            n = 0.5 * prev + x
+            (n, n)
+        end
+        sum(h)
+    end
+    out = sum(ends)
+end
+@kernel block_sum(z, offsets, dims, pick) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    out = plate(views) do v
+        sum(v .* 2.0)
+    end
+end
+# A scalar of each cell, a shared one, and data of the same lengths.
+@kernel block_residuals(z, offsets, dims, pick, s::V, a::Float64, y::Vector{V}) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    out = plate(views, s, y) do v, scale, obs
+        sum(((obs .- a) .- scale .* exp.(v)) .^ 2)
+    end
+end
+@kernel block_entries(z, offsets, dims, pick, s::V) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    out = plate(views, s) do v, scale
+        v ./ scale
+    end
+end
+# The inner plate iterates integers of the cell beside its block.
+@kernel block_counts(z, offsets, dims, pick, y::Vector{Vector{Int}}) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    out = plate(views, y) do v, counts
+        s = plate(counts, v) do n, eta
+            n * eta - exp(eta)
+        end
+        sum(s)
+    end
+end
+
+@testset "A cell uses its own block of a packed vector" begin
+    blocks(lengths, pick) = (z=sin.(1.0:sum(lengths)), offsets=[0; cumsum(lengths)],
+                             dims=[(n,) for n in lengths], pick)
+    shapes(d) = (; d..., dims=first.(d.dims))
+    function check_blocks(k, d)
+        src, julia = emit(k, d), flat(native(k, d))
+        @test src.dims == size(julia)
+        @test flat(evaluate(src, map(given, shapes(d)))) ≈ julia
+        src
+    end
+    for k in (block_scan, block_sum)
+        src = check_blocks(k, blocks([3, 3], [1, 2]))
+        @test !occursin("cumsum(", src.text)
+        # Any choice of equal blocks, of any length, has the same text.
+        for d in (blocks([3, 3], [2, 1]), blocks([3, 3, 3], [3, 3, 1, 2]), blocks([1, 1], [2, 2]),
+                  blocks([4, 4, 4], [2]))
+            @test check_blocks(k, d).text == src.text
+        end
+    end
+    # Blocks of unequal length, each used once, have that text too.
+    for d in (blocks([2, 3], [1, 2]), blocks([1, 4, 2], [3, 1, 2]))
+        @test check_blocks(block_sum, d).text == emit(block_sum, blocks([3, 3], [1, 2])).text
+    end
+    @test_throws "equal nonempty length" emit(block_scan, blocks([2, 3], [1, 2]))
+    for (lengths, pick) in (([3, 3], [2, 1]), ([2, 3], [2, 1]))
+        d = blocks(lengths, pick)
+        check_blocks(block_entries, (; d..., s=[0.5, 2.0]))
+        y = [cos.(1.0:n) for n in lengths[pick]]
+        check_blocks(block_residuals, (; d..., s=[0.5, 2.0], a=0.3, y))
+    end
+    # A data vector of the same lengths supplies a size that the blocks do not.
+    repeated = blocks([2, 3], [2, 2, 1])
+    check_blocks(block_residuals, (; repeated..., s=[0.5, 2.0, 1.0], a=0.3,
+                                   y=[cos.(1.0:n) for n in (3, 3, 2)]))
+    src = check_blocks(block_counts, (; repeated..., y=[[1, 0, 2], [3, 1, 0], [2, 2]]))
+    @test check_blocks(block_counts, (; blocks([1, 4], [2, 1])..., y=[[1, 0, 2, 5], [3]])).text == src.text
+    # FlatPPL fixes array sizes before it sees which blocks are selected.
+    @test_throws "does not follow from an array size" emit(block_sum, repeated)
+    @test_throws "empty block" emit(block_sum, blocks([0, 3], [1, 2]))
+end
+
+@kernel first_entry(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(1:1) do e
+            (v[e] - a)^2
+        end
+        sum(s)
+    end
+end
+@kernel first_computed(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        c = v .- a
+        s = plate(1:1) do e
+            c[e]^2
+        end
+        sum(s)
+    end
+end
+# Two entries of each group beside a number of the group.
+@kernel leading_pair(a::V, y::Vector{V}) = begin
+    out = plate(a, y) do m, v
+        c = v .* 2.0
+        s = plate(1:2) do e
+            m * c[e] + v[3-e]
+        end
+        sum(s)
+    end
+end
+# The inner plate iterates the data and reads another vector by position.
+@kernel by_position(a::Float64, y::Vector{V}, at::Vector{Vector{Int}}) = begin
+    out = plate(y, at) do v, rows
+        s = plate(v, rows) do x, j
+            x * exp(a * v[j])
+        end
+        sum(s)
+    end
+end
+@kernel at_positions(a::Float64, y::Vector{V}, at::Vector{Vector{Int}}) = begin
+    out = plate(y, at) do v, rows
+        c = v .- a
+        s = plate(rows) do j
+            c[j]^2 + v[j]
+        end
+        sum(s)
+    end
+end
+
+# A condition decides whether a position is read.
+@kernel in_condition(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        c = v .* a
+        s = plate(1:2) do e
+            before = e > 1 ? c[e-1] : 0.0
+            v[e] > 0 ? log(v[e]) + before : before
+        end
+        sum(s)
+    end
+end
+# The inner plate iterates one vector of its group and captures another.
+@kernel scaled_by_first(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        c = v .* a
+        s = plate(v) do x
+            x * c[1]
+        end
+        sum(s)
+    end
+end
+# The range of the inner plate depends on the group.
+@kernel steps_of(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(2:length(v)) do e
+            (v[e] - a * v[e-1])^2
+        end
+        sum(s)
+    end
+end
+# Each cell of the inner plate needs the whole vector.
+@kernel centred(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        c = v .* a
+        s = plate(1:2) do e
+            c[e] - sum(c)
+        end
+        sum(s)
+    end
+end
+
+@testset "An inner plate reads its group's vector by position" begin
+    y = [[0.3, -0.5, 0.2], [0.1, 0.4]]
+    for k in (first_entry, first_computed)
+        src = check(k, (; a=0.5, y))
+        for other in ([[0.7]], [[0.7, 0.1], [0.2], [0.3, 0.4, 0.5]])
+            @test check(k, (; a=0.5, y=other)).text == src.text
+        end
+        @test_throws "outside a vector of the outer cell" emit(k, (; a=0.5, y=[[0.3], Float64[]]))
+    end
+    src = check(leading_pair, (; a=[0.5, -1.0], y))
+    @test check(leading_pair, (; a=[0.5, -1.0, 2.0], y=[y; [[0.6, 0.9]]])).text == src.text
+    @test_throws "outside a vector of the outer cell" emit(leading_pair, (; a=[0.5, -1.0], y=[[0.3], [0.1, 0.4]]))
+    src = check(in_condition, (; a=0.5, y))
+    @test check(in_condition, (; a=0.5, y=[[-0.3, 0.5], [0.1, -0.4], [0.2, 0.3]])).text == src.text
+    src = check(scaled_by_first, (; a=0.5, y))
+    # A group without entries reads no position.
+    for other in ([[0.7, 0.1], Float64[]], [Float64[], [0.7, 0.1], Float64[], [0.3]])
+        @test check(scaled_by_first, (; a=0.5, y=other)).text == src.text
+    end
+    # These cells are functions of their vectors, which need one length.
+    for k in (steps_of, centred)
+        src = check(k, (; a=0.5, y=[[0.3, -0.5, 0.2], [0.1, 0.4, 0.6]]))
+        @test check(k, (; a=0.5, y=[[0.3, -0.5], [0.1, 0.4], [0.7, 0.1]])).text == src.text
+        @test_throws "equal nonempty" emit(k, (; a=0.5, y))
+    end
+    src = check(by_position, (; a=0.5, y, at=[[3, 1, 1], [2, 2]]))
+    @test check(by_position, (; a=0.5, y=[[0.7, 0.1]], at=[[1, 2]])).text == src.text
+    # An index vector alone, which can be longer than the vector it reads.
+    src = check(at_positions, (; a=0.5, y, at=[[3, 1, 1, 2], [2]]))
+    # A group can read no position.
+    for (y, at) in (([[0.7, 0.1]], [[1, 2]]), ([[0.7, 0.1], [0.2], [0.3]], [Int[], [1, 1], Int[]]))
+        @test check(at_positions, (; a=0.5, y, at)).text == src.text
+    end
+    @test_throws "outside a vector of the outer cell" emit(at_positions, (; a=0.5, y, at=[[3], [3]]))
+    @test_throws "unaligned ragged inputs" emit(by_position, (; a=0.5, y, at=[[3, 1], [2, 2]]))
+    @test_throws "outside a vector of the outer cell" emit(by_position, (; a=0.5, y, at=[[3, 1, 1], [2, 3]]))
+end
+
+end
