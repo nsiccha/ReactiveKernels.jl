@@ -73,7 +73,7 @@ const ONLY_READS = union(NEVER_CALLS, CALLS_WITH_ENTRIES, MAKES_NEW,
 const READS_FOR_STATISTICS = (:mean, :median, :quantile, :var, :varm, :std, :stdm, :cov, :cor, :middle)
 # What a constructor of Julia's makes without writing into what it is handed.
 const MADE_WITHOUT_WRITING = Union{Number,AbstractArray,Tuple,NamedTuple,AbstractDict,AbstractSet,Ref,Pair,AbstractString,AbstractChar,Symbol,Expr,
-    Exception,Base.Generator,Base.Iterators.Zip,Base.Iterators.Enumerate,Base.Broadcast.Broadcasted,LinearAlgebra.Factorization,Some,Nothing,
+    Exception,Base.Generator,Base.Iterators.Filter,Base.Iterators.Zip,Base.Iterators.Enumerate,Base.Broadcast.Broadcasted,LinearAlgebra.Factorization,Some,Nothing,
     # Types that are called to ask about the type of an operand.
     Base.IteratorSize,Base.IteratorEltype,IndexStyle,Base.Broadcast.BroadcastStyle,Base.OrderStyle,Base.ArithmeticStyle,Base.RangeStepStyle}
 # Reading from one of these, or writing text into it, changes it.
@@ -118,6 +118,75 @@ const LOOKS_INTO_JULIAS = Set{Any}(Any[getindex, iterate, Base.indexed_iterate, 
     keys, values, pairs, isempty, haskey, Base.structdiff])
 calls_nothing_own(f, types) = f in LOOKS_ONLY || is_harmless(f) || f === Base.vect || f isa Type && f <: Union{Tuple,NamedTuple,Base.RefValue,Exception} ||
     f in LOOKS_INTO_JULIAS && types[2] <: Union{Array,Tuple,NamedTuple} && all(T -> isempty(own_data_in(T)), types[3:end])
+# These call it with one entry of the operand behind it, and with nothing else.
+const CALLS_WITH_ONE = union(setdiff(CALLS_WITH_ENTRIES, Any[reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr, accumulate]),
+    Any[Base.Iterators.filter, Base.Iterators.Filter])
+# These hand on the entries of what they are given one by one, and the whole of it to nobody.
+const HANDS_ENTRIES = union(CALLS_WITH_ONE, Any[Base.materialize, zip, enumerate, iterate])
+# What the function gives, these only put away. `sum` hands it to `+`.
+const KEEPS_RESULTS = Set{Any}(Any[map, foreach, filter, Base.Generator, Base.Iterators.filter, Base.Iterators.Filter])
+"""
+The type of the entries that Julia's code takes out of a value of type `T`, one by one, or
+`Any` if that is not known. A lazy one, such as a generator, gives what its function gives.
+"""
+function entry_type(T)
+    T isa DataType && isconcretetype(T) || return Any
+    E = T <: Base.Iterators.Zip || T <: Base.Iterators.ProductIterator ? Tuple{map(entry_type, fieldtypes(T.parameters[1]))...} :
+        T <: Base.Iterators.Enumerate ? Tuple{Int,entry_type(T.parameters[1])} :
+        T <: Base.Iterators.Filter ? entry_type(T.parameters[2]) :
+        T <: Base.Generator ? given_by(T.parameters[2], entry_type(T.parameters[1])) :
+        T <: Base.Broadcast.Broadcasted ? (isempty(own_data_in(Tuple{T.parameters[1],T.parameters[2]})) ?
+            given_by(T.parameters[3], map(entry_type, fieldtypes(T.parameters[4]))...) : Any) :
+        T <: Union{Array,Base.RefValue,Tuple,Number} || T <: Union{AbstractArray,Base.Iterators.Reverse,Base.Iterators.Take,Base.Iterators.Drop,Base.SkipMissing} &&
+            isempty(own_data_in(T)) ? eltype(T) : Any
+    E === Union{} ? Any : E
+end
+# Not so one of the standard library, which `of_the_author` counts as the author's.
+is_read(F) = of_the_author(F) && !by_convention(home_of(F))
+# What a function gives. One of the author's is read where it is handed over. One of Julia's
+# is not, and may mean a method of the author's: that must not get an array either.
+given_by(F, entries...) = F isa Type && (is_read(F) || !any(can_be_written, (F, entries...))) ? Core.Compiler.return_type(Tuple{F,entries...}) : Any
+"""
+Whether all that a method can meet in this call of Julia's are entries into which nothing
+can be written, such as numbers. A law `Normal(mu, sigma)` of the author's may then stand
+beside the array, as in `logpdf.(Ref(d), x)`: a method for it gets no array.
+"""
+function meets_entries(f, types, given)
+    meets(T) = !can_be_written(T) || !can_be_written(entry_type(T))
+    f === Base.materialize! && return length(types) == 3 && types[2] <: Array && meets(types[3])
+    # Julia's code takes the entries out of each operand by the operand's own methods.
+    asked(ks) = all(k -> meets(types[k]) || !given[k] && isempty(own_data_in(types[k])), ks)
+    if f in (broadcast, Base.broadcasted)
+        # An object without a `Ref` can bring its own way to run the dots, which gets all of it.
+        made = Core.Compiler.return_type(Tuple{typeof(Base.broadcasted),types[2:end]...})
+        return made isa DataType && made <: Base.Broadcast.Broadcasted && meets(made) && asked((length(types) > 2 && is_read(types[2]) ? 3 : 2):length(types))
+    end
+    f in HANDS_ENTRIES && length(types) > 1 || return false
+    calls = length(types) > 2 && f in CALLS_WITH_ONE && is_read(types[2])
+    asked((calls ? 3 : 2):length(types)) &&
+        (!calls || !given[2] || f in KEEPS_RESULTS || !can_be_written(given_by(types[2], entry_type(types[3]))))
+end
+"""
+With what type of entry Julia's `f` calls the function `F` that its operand `k` is or
+holds, or `Any` where it may call it with something else too. The function of a
+generator and the one of a filter are called with the entries of what they run over.
+"""
+function called_with(F, f, types, k)
+    F === types[k] || return (found = Any[]; entries_for!(found, F, types[k]); length(found) == 1 ? only(found) : Any)
+    f === ntuple && k == 2 && return Int
+    # Keywords stand behind, but `map(f, xs, ys)` takes a named tuple as `ys`.
+    f in CALLS_WITH_ONE && k == 2 && (length(types) == 3 || length(types) == 4 && types[4] <: NamedTuple && !(f in (map, foreach, broadcast, Base.broadcasted))) ?
+        entry_type(types[3]) : Any
+end
+# One for each place in `T` where `F` stands.
+function entries_for!(found, F, T)
+    T === F && return push!(found, Any)
+    T isa DataType || return T isa Type && F in named_in(T) ? push!(found, Any) : found
+    over, own = T <: Base.Generator && length(T.parameters) == 2 ? T.parameters : T <: Base.Iterators.Filter && length(T.parameters) == 2 ? reverse(collect(T.parameters)) : (nothing, nothing)
+    own === F && over isa Type && return entries_for!(push!(found, entry_type(over)), F, over)
+    foreach(X -> entries_for!(found, F, X), T.parameters)
+    found
+end
 # These call a function that they find among their operands, or in a list that is one.
 const CALLS_THE_REST = union(CALLS_WITH_ENTRIES, Any[|>, Base.invokelatest, ntuple])
 # Keywords stand in a named tuple, as in `sort(xs; by = f)`.
@@ -227,6 +296,7 @@ function call_writes(f, types, given, T, asked)
     method = Base._which(callee; raise = false)
     if method !== nothing ? by_convention(method.method.module) : f isa Function && by_convention(parentmodule(f))
         # A function with keywords is called through `kwcall`, which has another name.
+        f === Core.kwcall && types[3] === typeof(Base.broadcasted_kwsyntax) && return dots_with_keywords(types, given, T, asked)
         f === Core.kwcall && isdefined(types[3], :instance) &&
             return julias_writes(types[3].instance, Any[types[3:end]; types[2]], [given[3:end]; given[2]], T, asked)
         return julias_writes(f, types, given, T, asked)
@@ -253,7 +323,7 @@ function julias_writes(f, types, given, T, asked)
     T !== Union{} && T <: Ptr && return not_known(asked, " takes the address of an array it is given, with `", name_of(f, types), "`")
     f === nothing && types[1] isa DataType && types[1] <: Type && length(types[1].parameters) == 1 && (f = only(types[1].parameters))
     # Julia's code would call the author's methods for such an operand.
-    if !calls_nothing_own(f, types)
+    if !calls_nothing_own(f, types) && !meets_entries(f, types, given)
         # The one that `map(f, x)` calls is read.
         for (k, X) in enumerate(types), N in own_data_in(X)
             k == 2 && f in CALLS_WITH_ENTRIES && is_called(X) && continue
@@ -286,9 +356,10 @@ function julias_writes(f, types, given, T, asked)
         # another holds, as `Base.Fix1(put, x)` does, is called with what stands beside it.
         for F in held_in(types[k])
             by_convention(home_of(F)) && continue
-            handed = beside(k) || F !== types[k] && given[k]
+            entry = called_with(F, f, types, k)
+            handed = (beside(k) || F !== types[k] && given[k]) && can_be_written(entry)
             handed || given[k] || continue
-            for m in Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter())
+            for m in Base._methods_by_ftype(entry === Any ? Tuple{F,Vararg{Any}} : Tuple{F,entry}, -1, Base.get_world_counter())
                 n = length(Base.unwrap_unionall(m.spec_types).parameters)
                 writes, _, kept = code_writes(m.method, m.spec_types, Bool[given[k]; fill(handed, n - 1)], asked)
                 writes && return true, shares, true
@@ -297,6 +368,13 @@ function julias_writes(f, types, given, T, asked)
         end
     end
     false, shares, keeps
+end
+
+# `f.(xs; by = s)`: the function is called with an entry and all of the keywords.
+function dots_with_keywords(types, given, T, asked)
+    entries = map(entry_type, types[5:end])
+    writes = first(call_writes(Core.kwcall, Any[types[1], types[2], types[4], entries...], [given[1], given[2], given[4], (g && can_be_written(E) for (g, E) in zip(given[5:end], entries))...], Any, asked))
+    writes ? (true, true, true) : julias_writes(Base.broadcasted, Any[typeof(Base.broadcasted), types[4:end]...], [false; given[4:end]], T, asked) .| (false, given[2], false)
 end
 
 function code_writes(method::Method, sig, given, asked)

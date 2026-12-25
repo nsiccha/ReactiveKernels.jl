@@ -28,17 +28,22 @@
   of an own type that Julia's code is handed beside the array, as in `sum(Steps(x))`,
   since it may call a method of yours that writes. `h.a`, `f.(x)` with an own object
   `f`, and a closure over such an object are taken, `h |> f` and `f ∘ g` with one are not.
+  So is a law of yours that holds only numbers, in `logpdf.(Ref(d), x)`,
+  `map(logpdf, ds, x)` and `sum(Base.Fix1(logpdf, d), x)`: its methods get one number at a
+  time there. One that holds an array is refused in these.
   A function that fills an array it has made itself, or a copy, is taken; one that does
   so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
   it, as over data. Refused without need are others of Julia's with a `!` into an own
   array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
   `maximum!`, a function that puts the given array into a list, a `Ref`, a `Dict` or a
   field of its own and then only reads it, and one that logs the array with `@info`.
-  Not found, and then the gradient can be wrong without an error, are four kinds of
+  Not found, and then the gradient can be wrong without an error, are five kinds of
   writes: by your own method for an own array type, such as a `getindex`, where Julia
   does not know the object's type, as in a field that is declared as `AbstractVector` or
-  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; and by
-  `Base.materialize!` with a style before the array.
+  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; by
+  `Base.materialize!` with a style before the array; and by your own method of a function
+  that Julia's code calls with the array and a law of yours, or a list of them, such as
+  `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as
