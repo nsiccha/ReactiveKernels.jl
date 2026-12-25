@@ -268,6 +268,18 @@ end
         reusing(q, B, n)
         @test allocated(reusing, (q, B, n)) == 0
     end
+    # The unit matrix is kept from call to call, in the entries that the author names.
+    @kernel times_unit(q::Vector{Float64}, B::Matrix{Float64}, n::Int) = begin
+        lp::Float64 = sum(sin, (q[1] .* B) * Matrix(1.0I, n, n)) + q[2] * sum(B * Matrix{Float32}(I, n, n))
+    end
+    for n in (3, 1)
+        q, B = [0.3, 1.7], matrix_of(n)
+        reusing = prepare_nonallocating(gradient_kernel(times_unit; active = :q), q, B, n)
+        value, slope = reusing(q, B, n)
+        @test value ≈ sum(sin, 0.3 .* B) + 1.7 * sum(B)
+        @test slope ≈ [sum(B .* cos.(0.3 .* B)), sum(B)]
+        @test allocated(reusing, (q, B, n)) == 0
+    end
     # Beside the diagonal there are zeros, also for an infinite number on it.
     @kernel infinite(q::Vector{Float64}, B::Matrix{Float64}) = begin
         lp::Float64 = sum(exp, Matrix(q[1] * I, 3, 3) .* 1.0) + sum(B) * q[2]
