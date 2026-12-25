@@ -68,8 +68,10 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :(=)
         name = args[1] isa Symbol ? args[1] : Meta.isexpr(args[1], :(::), 2) ? args[1].args[1] : nothing
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
-        b.as_a_loop = nothing
+        before = b.as_a_loop
         value = lower!(b, s, args[2])
+        # A second name for the entries of an older dotted call, not the first of a new one.
+        before !== nothing && before === b.as_a_loop && value === before.value && (b.as_a_loop = nothing)
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = with_local_type!(b, s, name, value)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing

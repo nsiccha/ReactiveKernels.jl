@@ -76,7 +76,7 @@ mutable struct Builder
     in_cells::Bool
     # How the last dotted call can be written as one loop instead, if that does better in a sum.
     # Forgotten where something other than that sum may come to hold its value or a step of it:
-    # when a step is found again, and before another value is worked out.
+    # when a step is found again, and where another name is given to it.
     as_a_loop::Any
 end
 Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing)

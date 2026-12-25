@@ -251,6 +251,10 @@ for name in (:written_out, :named_again, :in_another, :beside_it, :step_of_it)
         lp = $name(y, q[1], q[2])
     end
 end
+of_a_total(y, m, s) = (cells = normal(m, s).logpdf.(y); total = sum(cells); half = 0.5; half * total)
+@kernel sum_of_a_total(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = of_a_total(y, q[1], q[2])
+end
 @kernel sum_chained(q::V, X::Matrix{Float64}, y::V) = begin
     lp = (a = cells = normal(q[1], q[2]).logpdf.(y); sum(cells) + 0.5 * sum(abs2.(a)))
 end
