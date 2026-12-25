@@ -5,6 +5,7 @@ include("pages.jl")
 include("lint.jl")
 lint_docs(SITE_PAGES)
 include("Tutorials.jl")
+include("WebAssembly.jl")
 
 makedocs(
     sitename = "ReactiveKernels.jl",

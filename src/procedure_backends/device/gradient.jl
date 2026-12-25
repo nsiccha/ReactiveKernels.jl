@@ -62,21 +62,34 @@ Base.IndexStyle(::Type{<:Constant}) = IndexLinear()
 Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
 @inline _get(a::Constant, i::Int) = _get(a.buffer, _flat(a.before + i, a.slot, a.slots))
 
+# The same of a list, in its two arrays.
+struct _HeldList{E,P}
+    entries::E
+    ends::P
+    before::Int
+    count::Int
+end
+
 @inline _constant(x::Number) = x
 @inline _constant(a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
 @inline _constant(a::SharedArray) = a.array
+@inline _constant(r::Row) = _constant(copy(r))
+@inline _constant(l::ArrayList) = _HeldList(_constant(l.entries), _constant(l.ends), l.before, length(l))
 @inline _constant(a::Wrapped) = _constant(_stored_in(_arena(a), a))
 @inline _constant(x::Several) = _entries((_, y) -> _constant(y), nothing, x)
 # Inside the derivative the constants get the arena of `q`: what the density makes
 # from them and the parameters carries derivatives.
 @inline _given(arena, x) = x
 @inline _given(arena, x::AbstractArray) = unstored(SharedArray(arena, x))
+@inline _given(arena, l::_HeldList) = ArrayList(_given(arena, l.entries), _given(arena, l.ends), l.before, l.count)
 @inline _given(arena, x::Several) = _entries((a, y) -> _given(a, y), arena, x)
-@inline _with_data(density::F, q, constants, data...) where {F} =
-    @inline called(q.arena, density, unstored(q), _given(q.arena, constants)..., _given(q.arena, data)...)
+@inline function _with_data(density::F, q::ArenaArray{T}, constants, data...) where {F,T}
+    arena = _keeping(q.arena)
+    @inline called(arena, density, Unstored{T}(arena, q.dims, q), _given(arena, constants)..., _given(arena, data)...)
+end
 moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
 # The derivative is written beside the values of `q`, so `q` is the slot's own.
-@inline (c::DeviceGradient)(q::SharedArray, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {N} = c(copy(q), constants...)
+@inline (c::DeviceGradient)(q::Union{SharedArray,Row}, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {N} = c(copy(q), constants...)
 # In a kernel for another device the derivative is compiled with the kernel. On
 # the CPU that form looks its code up at every call, which allocates.
 @inline _autodiff(::Array) = autodiff
