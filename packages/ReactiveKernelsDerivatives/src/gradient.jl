@@ -193,8 +193,8 @@ function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
     value = has_loop(source) ? region!(b, s, source, names) : lower!(b, s, source)
     length(names) == 1 && return Any[value]
     never(b, value) && return Any[value for _ in names]
-    value isa Parts && length(value.atoms) == length(names) || refuse("one expression with several results")
-    value.atoms
+    value isa Parts && length(value.atoms) >= length(names) || refuse("one expression with several results")
+    value.atoms[1:length(names)]
 end
 
 function bound!(b::Builder, name, value)

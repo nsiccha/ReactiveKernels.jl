@@ -207,6 +207,7 @@ function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
     if w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+        x in w.inside.shadows.handed_on && refuse("the gradient of `", x, "` handed back twice")
         push!(w.inside.shadows.handed_on, x)
         whole = Any[w.inside.shadows.names[x]; whole]
     end

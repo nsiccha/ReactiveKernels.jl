@@ -243,8 +243,13 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     held = dotted ? nothing : of_known!(b, f, args)
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
-    ismissing(packed_names(f)) || return Parts(args, packed_names(f))
-    any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
+    if dotted && any(a -> atom_type(b, a) <: Union{Tuple,NamedTuple}, args)
+        # Julia runs over the tuple's parts and gives a tuple of the results.
+        any(a -> is_array(atom_type(b, a)), args) || refuse(show_call(ref, dotted), " runs over the parts of a tuple")
+    elseif !dotted
+        ismissing(packed_names(f)) || return Parts(args, packed_names(f))
+        any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
+    end
     types = Type[atom_type(b, a) for a in args]
     # The type is known here.
     f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
