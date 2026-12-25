@@ -482,11 +482,14 @@ end
     lp::Float64 = -log_sigma - (y / sigma)^2 / 2
 end
 
-# The statements of `k`'s program before its loop, and the loop's body.
+# The statements of `k`'s program before its loops, and the statement with the
+# loops: a direct one for an array and one for any other argument.
+_holds_loop(x) = x isa Expr && (x.head === :for || any(_holds_loop, x.args))
 function _around_loop(k)
     body = code_expr(k).args[2].args
-    at = findfirst(s -> s isa Expr && s.head === :for, body)
-    body[1:(at - 1)], body[at].args[2]
+    at = findfirst(_holds_loop, body)
+    @test !any(_holds_loop, body[(at + 1):end])
+    body[1:(at - 1)], body[at]
 end
 
 @testset "plate(spec; batched): the stable forms, hoisted values still hoisted" begin
@@ -1161,8 +1164,8 @@ end
     ast = Expr(:->, Expr(:tuple, :x, :ax),
                Expr(:block, :(t = 0.0), :(b = 0.0), cells(carried), :t))
     @test !occursin("_rk_log_of", string(RK._stable_rewrites(ast, ())))
-    # A loop that is not a plate has no prelude: nothing is hoisted out of it,
-    # literal operands included.
+    # Out of a loop that is not a plate, only the two factors of a division by
+    # an exponential are taken; every other call stays where it is.
     ast = :((y, n) -> begin
         t = 0.0
         for k in 1:n
@@ -1171,7 +1174,9 @@ end
         t
     end)
     rewritten = RK._stable_rewrites(ast, ())
-    @test !occursin("#stable_scale#", string(rewritten))
+    @test count("#stable_scale#", string(rewritten)) == 2
+    @test count("_rk_half_scale", string(rewritten)) == 1
+    @test occursin("student_log1p(3.0, exp(1.5))", string(rewritten))
     @test Base.invokelatest(eval(rewritten), 1.0, 3) ≈ 3 * (exp(-2.0) + student_log1p(3.0, exp(1.5)))
 end
 

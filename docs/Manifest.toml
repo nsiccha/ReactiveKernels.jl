@@ -1205,7 +1205,7 @@ version = "0.2.335"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.51"
+version = "0.1.52"
 weakdeps = ["ReactiveKernelsFlatPPL"]
 
     [deps.ReactiveKernelsDistributionKernels.extensions]

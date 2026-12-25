@@ -353,29 +353,90 @@ end
 # `compiledreactive-566bf27c`). The prepared recipe still reads and writes only
 # its own slots, so `freeze!`, `assign!` and invalidation are unchanged. The
 # reactive program runs no input checks, so neither does this plan; a recipe
-# reading one value twice, or with several outputs, keeps its call.
-function _reactive_native_op(plan::Plan, r::Recipe)
+# with several outputs keeps its call. A plate reads one value twice when its
+# cells also read a whole operand (`plate(x) do xi; xi / sum(x) end`): the plan
+# takes each value once. `in_place`: the plate writes the slot it is given
+# (`_PlateSlotOp`).
+function _reactive_native_op(plan::Plan, r::Recipe; in_place::Bool = false)
     graph = plan.graph
     length(r.outputs) == 1 || return r.op
-    allunique(canon_id(graph, v.id) for v in r.inputs) || return r.op
     output = only(r.outputs)
-    one = Plan(graph, collect(Value, r.inputs), Value[output], Recipe[r],
+    ids = [canon_id(graph, v.id) for v in r.inputs]
+    distinct = [i for i in eachindex(ids) if findfirst(==(ids[i]), ids) == i]
+    one = Plan(graph, Value[r.inputs[i] for i in distinct], Value[output], Recipe[r],
                Dict{ValueId,Recipe}(canon_id(graph, output.id) => r), r.cost,
                Recipe[r], InputCheck[])
-    _prepare_plan(one)
+    kernel = _prepare_plan(one)
+    if in_place
+        kernel = _plate_slot_op(kernel)
+        kernel === nothing && return r.op
+    end
+    length(distinct) == length(ids) ? kernel :
+        _DistinctInputs{Tuple(distinct),typeof(kernel)}(kernel)
+end
+
+# An operation over its distinct inputs, called with every input.
+struct _DistinctInputs{I,K}
+    op::K
+end
+@generated function (f::_DistinctInputs{I})(args::Vararg{Any,N}) where {I,N}
+    :($(Expr(:meta, :inline)); f.op($((:(args[$i]) for i in I)...)))
+end
+
+# A prepared plate and the same program writing its cells into a given array.
+struct _PlateSlotOp{K,F}
+    kernel::K
+    fill::F
+end
+@inline (op::_PlateSlotOp)(args::Vararg{Any,N}) where {N} = op.kernel(args...)
+@inline _plate_slot_fill(op::_PlateSlotOp, slot, args::Vararg{Any,N}) where {N} =
+    op.fill(getfield(op.kernel, :constants), getfield(op.kernel, :callables), slot, args...)
+@generated function _plate_slot_fill(f::_DistinctInputs{I}, slot, args::Vararg{Any,N}) where {I,N}
+    :($(Expr(:meta, :inline)); _plate_slot_fill(f.op, slot, $((:(args[$i]) for i in I)...)))
+end
+# The array the plate writes: the slot's own, or a new one where the slot has
+# another type or size or an input lies in its memory.
+@inline _plate_slot_output(slot, inputs::Tuple, marker, ::Type{T}, output_axes::Tuple{Vararg{Any,N}}) where {T,N} =
+    slot isa Array{T,N} && axes(slot) == output_axes && !_replicated_aliases(slot, inputs) ?
+        slot : _plate_similar_output(marker, T, output_axes)
+# `nothing` where the program does not make its result with one allocation.
+function _plate_slot_op(k)
+    k isa PreparedKernel && Meta.isexpr(k.ast, :function, 2) || return nothing
+    signature, body = k.ast.args
+    Meta.isexpr(signature, :tuple) && length(signature.args) >= 2 || return nothing
+    slot = gensym(:slot)
+    names = Any[Meta.isexpr(a, :(::), 2) ? a.args[1] : a for a in signature.args[3:end]]
+    _all_of(a -> a isa Symbol, names) || return nothing
+    allocated = 0
+    similar_output = GlobalRef(@__MODULE__, :_plate_similar_output)
+    written(x) = x
+    function written(x::Expr)
+        x.head in (:quote, :inert) && return x
+        if x.head === :call && length(x.args) == 4 && x.args[1] == similar_output
+            allocated += 1
+            return Expr(:call, GlobalRef(@__MODULE__, :_plate_slot_output), slot,
+                        Expr(:tuple, names...), x.args[2:end]...)
+        end
+        Expr(x.head, Any[written(a) for a in x.args]...)
+    end
+    program = Expr(:function, Expr(:tuple, signature.args[1:2]..., slot, signature.args[3:end]...),
+                   written(body))
+    allocated == 1 || return nothing
+    _PlateSlotOp(k, compile(program))
 end
 
 # The callables table of the getters: one operation per recipe. A plate, a
 # plate cell or a scan runs as `prepare` lowers it (`_reactive_native_op`);
-# any other operation is rewritten unless `simplify = false`. A recipe whose
-# slot is reused in place keeps its operation, which selects the in-place
-# method (`_mutating_slots`).
+# any other operation is rewritten unless `simplify = false`. A plate whose
+# slot is reused in place writes its cells there; another such recipe keeps its
+# operation, which selects the in-place method (`_mutating_slots`).
 function _reactive_ops(plan::Plan, index, mutating_slots::Set{Int})
     graph = plan.graph
     Tuple(begin
         in_place = length(recipe.outputs) == 1 &&
             get(index, canon_id(graph, only(recipe.outputs).id), 0) in mutating_slots
-        in_place ? recipe.op :
+        in_place ? (recipe.op isa _AuthoredPlateOp ?
+                    _reactive_native_op(plan, recipe; in_place) : recipe.op) :
             recipe.op isa _LoweredOnlyOp ? _reactive_native_op(plan, recipe) :
             _simplify() ? _stable_recipe_op(recipe) : recipe.op
     end for recipe in plan.recipes)
@@ -887,7 +948,8 @@ function freeze!(state::CompiledReactiveState, handle::ReactiveValue{I}, value) 
         "ReactiveProgram HAVE values are already authoritative; use set!",
     ))
     _invalidate_dependents!(state, I)
-    _tuple_slot(state.slots, Val(I))[] = value
+    # A copy: once unfrozen, a slot reused in place is overwritten.
+    _tuple_slot(state.slots, Val(I))[] = _copy_slot_value(value)
     state.valid[I] = true
     state.frozen[I] = true
     _note_override!(state, I)
@@ -928,20 +990,75 @@ function checkpoint(state::CompiledReactiveState, values)
         state.program.sources[_slot_index(handle)] && throw(ArgumentError(
             "checkpoint stores derived cut points; pass HAVE values to the new program instance",
         ))
-        result[canon_id(state.program.graph, handle.value.id)] = get!(state, handle)
+        # A copy: a slot reused in place is overwritten by its next value.
+        result[canon_id(state.program.graph, handle.value.id)] =
+            _copy_slot_value(get!(state, handle))
     end
     result
 end
 
-_copy_slot_value(value::AbstractArray) = copy(value)
+# An instance's own copy of a slot's value: of an array and of the arrays that
+# an array, a tuple or a named tuple holds, so that no write to one instance
+# reaches another. It has the value's type, which the slot is made for: the
+# `copy` of a view or an adjoint is an `Array`.
 _copy_slot_value(value) = value
-
-function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
-    axes(destination) == axes(source) || return copy(source)
-    copyto!(destination, source)
-    destination
+_copy_slot_value(value::Union{Tuple,NamedTuple}) = map(_copy_slot_value, value)
+function _copy_slot_value(value::AbstractArray)
+    T = eltype(value)
+    if !_slot_holds_arrays(T)
+        result = copy(value)
+        return result isa typeof(value) ? result : deepcopy(value)::typeof(value)
+    end
+    # Arrays of numbers are copied as a whole: views that share an array share its
+    # one copy. Other entries go one by one, as what is no array stays the same.
+    value isa Array && !(T <: AbstractArray && isconcretetype(T) && isbitstype(eltype(T))) ||
+        return deepcopy(value)::typeof(value)
+    result = copy(value)
+    for i in eachindex(value)
+        isassigned(value, i) && (result[i] = _copy_slot_value(value[i]))
+    end
+    result
 end
-_copy_slot_value!(destination, source) = source
+# Whether an array of this element type can hold an array.
+_slot_holds_arrays(T) = !isbitstype(T) &&
+    (!isconcretetype(T) || T <: Union{AbstractArray,Tuple,NamedTuple})
+const _SlotView = Union{SubArray,Base.ReshapedArray,Base.ReinterpretArray,PermutedDimsArray,
+                        LinearAlgebra.Adjoint,LinearAlgebra.Transpose}
+
+# The same into the arrays `destination` already has. An array of arrays gets
+# new ones: its entries may be one array (`fill(zeros(2), 3)`), which would keep
+# only the last entry written. So does a view, whose array another value may hold.
+_copy_slot_value!(destination, source) = _copy_slot_value(source)
+function _copy_slot_value!(destination::AbstractArray, source::AbstractArray)
+    axes(destination) == axes(source) && !(destination isa _SlotView) &&
+        !_slot_holds_arrays(eltype(source)) || return _copy_slot_value(source)
+    copyto!(destination, source)
+end
+# Inlined, so that a slot's tuple of arrays is not boxed for the call.
+@inline function _copy_slot_value!(destination::T, source::T) where {T<:Union{Tuple,NamedTuple}}
+    _slot_arrays_apart(_slot_arrays(destination), _slot_arrays(source)) ?
+        _fill_slot_value!(destination, source) : _copy_slot_value(source)
+end
+@inline _fill_slot_value!(destination, source) = _copy_slot_value!(destination, source)
+@inline _fill_slot_value!(destination::T, source::T) where {T<:Tuple} =
+    map(_fill_slot_value!, destination, source)
+@inline _fill_slot_value!(destination::T, source::T) where {T<:NamedTuple} =
+    T(map(_fill_slot_value!, Tuple(destination), Tuple(source)))
+# The arrays in a tuple or named tuple, and whether each can be filled without
+# writing to another one of either value.
+@inline _slot_arrays(x) = ()
+@inline _slot_arrays(x::AbstractArray) = (x,)
+@inline _slot_arrays(x::NamedTuple) = _slot_arrays(Tuple(x))
+@inline _slot_arrays(::Tuple{}) = ()
+@inline _slot_arrays(x::Tuple) = (_slot_arrays(first(x))..., _slot_arrays(Base.tail(x))...)
+@inline _slot_arrays_apart(::Tuple{}, ::Tuple{}) = true
+@inline _slot_arrays_apart(a::Tuple, b::Tuple) = length(a) == length(b) &&
+    _slot_array_apart(first(a), first(b), Base.tail(a), Base.tail(b)) &&
+    _slot_arrays_apart(Base.tail(a), Base.tail(b))
+@inline _slot_array_apart(x, y, ::Tuple{}, ::Tuple{}) = true
+@inline _slot_array_apart(x, y, a::Tuple, b::Tuple) =
+    !(Base.mightalias(x, first(a)) || Base.mightalias(x, first(b)) || Base.mightalias(first(a), y)) &&
+    _slot_array_apart(x, y, Base.tail(a), Base.tail(b))
 
 @generated function _copy_slots(slots::S, valid::BitVector) where {S<:Tuple}
     body = Expr(:tuple)

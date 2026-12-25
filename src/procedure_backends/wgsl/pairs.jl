@@ -135,6 +135,12 @@ const _PAIR_FUNCTIONS = Dict{Symbol,Tuple{Any,Tuple,Symbol}}(
 macro in_pairs(definition)
     esc(:(Base.Experimental.@overlay PAIR_METHODS $definition))
 end
+# The check of a summed plate's sum of squares, as in `storage.jl`. A pair has all its
+# digits from 2^-102 on. What a device takes for 0 while it squares a cell and adds it
+# is below 2^-123, and from 2^-74 a cell on that is less than a quarter of the last
+# digit of the sum.
+@in_pairs @inline _plate_square_sum_usable(partial::Float64, count, term::Float64, factor::Float64) =
+    isfinite(partial) && partial >= count * 0x1p-74
 @inline _doubled(e) = 2 * e + e * e
 # `exp(r) - 1` for the rest `r` of `x` after `n` times the logarithm of 2.
 @inline function _exp_parts(x::T) where {T}

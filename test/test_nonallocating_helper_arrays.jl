@@ -408,7 +408,7 @@ end
                 rest = args[2:end]
                 value, _ = ad_value_and_gradient!(actual, grad, point, rest...)
                 oracle, _ = ad_value_and_gradient!(expected, reference, point, rest...)
-                @test value == oracle
+                @test value ≈ oracle rtol = 1e-14
                 @test grad ≈ reference
             end
             bytes === nothing || @test ha_gradient_allocations(actual, grad, args) == bytes

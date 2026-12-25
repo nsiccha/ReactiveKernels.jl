@@ -22,6 +22,60 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.343
+
+Kernels that were slower than the same calculation in plain Julia, found by a
+search through the whole repository, and results that differed from Julia's.
+`test/test_native_speed.jl` now compares kernels with plain Julia loops.
+
+- **Faster:** `prepare_nonallocating` runs neighbouring elementwise statements and
+  the sums over them as one loop, without a buffer for a value that only this
+  loop reads. The last digits of such a sum can change.
+- **Faster:** a value that does not change from row to row is computed once: the
+  exponential of a scale, a scale per group, the shared part of a law whose
+  location reads its row's group, and a child kernel given to `mapreduce`, a fold
+  or a search.
+- **Faster:** plates over matrices, over Boolean columns, and ahead of a `scan`.
+- **Changed:** a Boolean mask in front of a `plate_partition` or a `plate_cell` was
+  taken for a list of rows, and the result was wrong. The mask makes a cell depend
+  on all rows, so the request now stops with a `PartitionLocalityError`;
+  `locality = :warn` computes the right value.
+- **Changed:** a statement written with `@.` is recorded with its dots written out, so
+  that `prepare_nonallocating` reads `@. y * log(p)` as `y .* log.(p)`. A message that
+  quotes such a statement shows that form: `merge` names `exp.(xs) .+ x` where the
+  kernel says `@. exp(xs) + x`, and `wgsl_refusals` lists the step that way.
+- **Fixed:** `wgsl_source` writes the largest 32-bit number as `3.4028234e38f`. Julia's
+  text for it, `3.4028235e38f`, lies above the number, and Chrome refuses a shader that
+  holds it: "value cannot be represented as 'f32'". A kernel of 32-bit numbers that asks
+  for `floatmax` printed such a shader.
+- **Changed:** for `wgsl_source`, `floatmin` and `floatmax` of a number are those of
+  32 bits, as every number is on the device. The 64-bit ones were refused as numbers
+  that 32 bits cannot hold. The lowering of a summed plate whose cells share a factor
+  asks for the smallest normal number, so such a plate needs this to print. A device
+  takes a number below that one for 0, so the squares of a plate's cells are added up
+  apart from a shared scale only where their sum is large enough for the lost ones not
+  to show: from 2^-100 a cell on, and 2^-74 with `pairs = true`. `inv` of a complex
+  number takes Julia's long way there, which does not square its parts.
+- **Fixed:** these gave another value than Julia, or none.
+  - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
+  - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.
+  - `p = logistic.(a .+ X * b)` and `@. y * log(p) + (1 - y) * log1p(-p)` gave `NaN`
+    from a predictor of about 37 on.
+  - `exp(x)^0` was not 1 where `x` is infinite or `NaN`.
+  - `log.(1 .- exp(A))` and its relatives took the exponential of each entry of a
+    matrix `A` instead of the matrix exponential.
+  - Grouped rows were counted wrongly if their declared element type cannot hold the
+    count.
+  - One cell's read of a `reshape` did not check the length.
+  - A Boolean mask in `touch!` marked entries 0 and 1 instead of the selected ones.
+  - A condition with a side effect, such as one that counts its calls, ran once for
+    a whole summed plate if it read only shared values. So did one that reads what
+    the rows change, such as that count, and the total was wrong. Both run for each
+    row again.
+- **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
+  an array of arrays. A later change could overwrite a checkpoint, or the array given
+  to `freeze!`.
+
 ## 0.2.342
 
 - `Procedures.peeled_repeat` takes a loop without a first pass of its own: leave

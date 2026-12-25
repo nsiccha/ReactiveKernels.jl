@@ -112,6 +112,24 @@ function _plate_condition_movable_generator(world::UInt, source, self, f, args)
     _plate_effects_answer(world, source, (:f,:args), (found,), movable)
 end
 
+# The same for an operand of a condition, which has any type.
+function _plate_operand_movable_generator(world::UInt, source, self, f, args)
+    @nospecialize
+    found = _plate_condition_effects(Tuple{f, args...}, world)
+    movable = found !== nothing && Core.Compiler.is_foldable(found.effects) &&
+        Core.Compiler.is_nothrow(found.effects)
+    _plate_effects_answer(world, source, (:f,:args), (found,), movable)
+end
+
+# Whether one cell (`cell`, a program that computes the first) is free of
+# effects. It may throw, or not be proven to end.
+function _plate_cell_effect_free_generator(world::UInt, source, self, cell, args)
+    @nospecialize
+    found = _plate_condition_effects(Tuple{cell, args...}, world; allow_type = true)
+    free = found !== nothing && Core.Compiler.is_effect_free(found.effects)
+    _plate_effects_answer(world, source, (:cell,:args), (found,), free)
+end
+
 # When the branch is the first recipe, these are the only cell operations
 # before its condition. Query their effects without performing the reads.
 # As in the cell loop, indices are in bounds in this nonempty domain.
@@ -138,6 +156,8 @@ function _plate_condition_at_entry_generator(world::UInt, source, self, f, reads
 end
 
 @_custom_generated _plate_condition_movable_generator function _plate_condition_movable(f, args...) end
+@_custom_generated _plate_operand_movable_generator function _plate_operand_movable(f, args...) end
+@_custom_generated _plate_cell_effect_free_generator function _plate_cell_effect_free(cell, args...) end
 @_custom_generated _plate_condition_at_entry_generator function _plate_condition_at_entry_movable(f, reads, axes, args...) end
 
 # Whether a run of plate invariants above the loop past the cell's own work
@@ -203,7 +223,20 @@ end
     _plate_hoist_guard(invariants, prefix, args...)
     false
 end
-# Whether `callee` names one of the two calls above, which take the first
-# cell's statements as programs (`_plate_hoist_guard_call`).
+# Whether a plate that has cells may decide `condition`, which reads only what
+# its cells share, once for all of them (`summed_plate_factors.jl`): a caller
+# observes no difference (CONTRIBUTING.md, Lazy branches). So it is where the
+# condition always gives the same `Bool` and cannot throw. Otherwise it may
+# read what a cell changes, such as a counter, and then no cell (`cell`
+# computes the first, the condition included) may have an effect. An error it
+# raises comes after those of the first cell's work ahead of it, as there.
+@inline function _plate_decided_once(condition::C, cell::P, args::Vararg{Any,N}) where {C,P,N}
+    _plate_condition_movable(condition, args...) && return true
+    _plate_cell_effect_free(cell, args...) || return false
+    _plate_hoist_guard(condition, cell, args...)
+    true
+end
+# Whether `callee` names one of the three calls above, which take the first
+# cell's statements as programs (`_plate_hoist_guard_call`, `_spf_decided`).
 _plate_first_cell_call(callee) = callee isa GlobalRef && callee.mod === @__MODULE__() &&
-    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead)
+    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead, :_plate_decided_once)

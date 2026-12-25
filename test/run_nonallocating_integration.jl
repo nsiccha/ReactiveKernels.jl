@@ -59,6 +59,8 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_reactive_nonallocating.jl"),
              joinpath(root, "packages", "ReactiveKernelsBatchingExamples",
                       "test", "test_batched_nonallocating.jl"),
+             joinpath(@__DIR__, "test_joined_loops.jl"),
+             joinpath(@__DIR__, "test_plate_direct_reads_nonallocating.jl"),
              # Last: it reruns all of test_stable_rewrites.jl, whose literal
              # negative controls fail on registered Enzyme (todo 0f0a3be),
              # and a failing file ends this loop.
