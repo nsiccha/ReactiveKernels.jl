@@ -8,6 +8,7 @@ const LOCAL_PACKAGE_PATHS = (
     joinpath(@__DIR__, "ReactiveKernelsCpp"),
     joinpath(@__DIR__, "ReactiveKernelsJS"),
     joinpath(@__DIR__, "ReactiveKernelsFlatPPL"),
+    joinpath(@__DIR__, "ReactiveKernelsWGSL"),
     joinpath(@__DIR__, "ReactiveKernelsDerivatives"),
     joinpath(@__DIR__, "ReactiveKernelsDistributionKernels"),
     joinpath(@__DIR__, "ReactiveKernelsKernelExamples"),

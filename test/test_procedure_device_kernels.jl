@@ -6,6 +6,7 @@ module ProcedureDeviceKernelTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
+using ReactiveKernelsWGSL
 using KernelAbstractions: KernelAbstractions
 using Test
 

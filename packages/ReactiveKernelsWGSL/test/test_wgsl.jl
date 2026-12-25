@@ -1,8 +1,8 @@
-using ReactiveKernels, ReactiveKernels.Procedures, LinearAlgebra, Statistics, Test
+using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernelsWGSL, LinearAlgebra, Statistics, Test
 
 isdefined(@__MODULE__, :rk_wgsl_available) || include("wgsl_chrome.jl")
 
-# A kernel or method as a WebGPU compute shader: `src/procedure_backends/wgsl`.
+# A kernel or method as a WebGPU compute shader: this package's `src`.
 # WGSL computes with 32 bits, so results are compared to some 1e-6.
 @kernel wgsl_curve(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     y = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))
@@ -226,14 +226,14 @@ end
 @testset "wgsl_source: random draws" begin
     want = (:uniform, :normals, :uniforms, :gammas, :picks, :coin, :chained, :either)
     # The ends of the 32-bit words of a block, where rounding would reach 0, 1/2 or 1.
-    unit(high, low) = ReactiveKernels.ProceduresWGSL._unit32(high, low)
-    signed(high, low) = ReactiveKernels.ProceduresWGSL._signed(unit, (high, low))
+    unit(high, low) = ReactiveKernelsWGSL._unit32(high, low)
+    signed(high, low) = ReactiveKernelsWGSL._signed(unit, (high, low))
     for high in (0x00000000, 0x00000001, 0x000000ff, 0x00000100, 0x7fffffff, 0x80000000, 0xffffffff), low in (0x00000000, 0x00000fff, 0x00001000, 0xffffffff)
         u = ReactiveKernels._random_unit((UInt64(high) << 32) | low)
         @test unit(high, low) == Float32(u, RoundToZero) && 0 < unit(high, low) < 1
         @test signed(high, low) == Float32(u < 0.5 ? u : u - 1.0, RoundToZero)
     end
-    index(word, n) = ReactiveKernels.ProceduresWGSL._index32((word >> 32) % UInt32, word % UInt32, n % UInt32) % Int
+    index(word, n) = ReactiveKernelsWGSL._index32((word >> 32) % UInt32, word % UInt32, n % UInt32) % Int
     @test all(index(w, n) == ReactiveKernels._random_index_candidate(w % Int64, n) for n in (1, 2, 3, 1000, 2^31 - 1)
               for w in (UInt64(0), UInt64(1), UInt64(3), UInt64(615), UInt64(616), typemax(UInt64), 0x0000000100000000, 0x123456789abcdef0))
     source = wgsl_source(wgsl_draws, 1, 3, 2.5, true; want)
@@ -910,9 +910,9 @@ end
         end
     end
     # The largest number and its negative, as numbers of a shader.
-    @test ReactiveKernels.ProceduresWGSL._number(floatmax(Float32), :f32) == "3.4028234e38f"
-    @test ReactiveKernels.ProceduresWGSL._number(-Float64(floatmax(Float32)), :f32) == "(-3.4028234e38f)"
-    @test ReactiveKernels.ProceduresWGSL._number(prevfloat(floatmax(Float32)), :f32) == "3.4028233e38f"
+    @test ReactiveKernelsWGSL._number(floatmax(Float32), :f32) == "3.4028234e38f"
+    @test ReactiveKernelsWGSL._number(-Float64(floatmax(Float32)), :f32) == "(-3.4028234e38f)"
+    @test ReactiveKernelsWGSL._number(prevfloat(floatmax(Float32)), :f32) == "3.4028233e38f"
     kernel = prepare(wgsl_limits; want = (:total, :kept))
     @test kernel(x, 0.5) == (sum(x .* 0.5), x)
 end
@@ -940,7 +940,7 @@ end
 # The device's `inv` beside Julia's, in Julia: the same signs, zeros and infinities, and the same
 # number but for the last digit, where the short way rounds differently.
 function wgsl_inverse_as_julia(a, b)
-    x, y = inv(complex(a, b)), ReactiveKernels.ProceduresWGSL._device_inverse(complex(a, b))
+    x, y = inv(complex(a, b)), ReactiveKernelsWGSL._device_inverse(complex(a, b))
     signbit.(reim(x)) == signbit.(reim(y)) && (isequal(x, y) || isapprox(x, y; rtol = 4eps()))
 end
 @kernel wgsl_inverse(a::Float64, b::Float64) = begin
@@ -1309,7 +1309,7 @@ end
 @testset "wgsl_source: the page of the guide" begin
     times = collect(0.0:0.5:24.0)
     source = wgsl_source(wgsl_concentration, 1.0, 0.1, 10.0, times; want = (:curve, :top), shared = (:v, :times))
-    page = read(joinpath(@__DIR__, "..", "docs", "src", "assets", "webgpu-curves.mjs"), String)
+    page = read(joinpath(@__DIR__, "..", "..", "..", "docs", "src", "assets", "webgpu-curves.mjs"), String)
     if rk_wgsl_available(source)
         answer = rk_wgsl_script(source, """
             const { curves } = await import("./webgpu-curves.mjs");
@@ -1319,7 +1319,7 @@ end
         numbers = parse.(Float64, split(answer))
         native = prepare(wgsl_concentration; want = :top)
         @test numbers ≈ [0, 0, native(1.0, 0.1, 10.0, times), native(2.0, 0.2, 10.0, times), 2 * length(times)] rtol = 1e-6
-        slider = read(joinpath(@__DIR__, "..", "docs", "src", "assets", "webgpu-slider.mjs"), String)
+        slider = read(joinpath(@__DIR__, "..", "..", "..", "docs", "src", "assets", "webgpu-slider.mjs"), String)
         answer = rk_wgsl_script(source, """
             const { follow } = await import("./webgpu-slider.mjs");
             const slider = Object.assign(document.createElement("input"), { type: "range", min: 1, max: 40, value: 10 }), drawn = [];
@@ -1336,7 +1336,7 @@ end
         answer = rk_wgsl_script(source, """
             const { bands } = await import("./webgpu-bands.mjs"), ka = Array.from({ length: 40 }, (_, i) => 1 + i / 20);
             return (await bands(ka, ka.map((k, i) => 0.1 + (7 * i % 40) / 200), $(rk_wgsl_literal(times)))).join(" ");""";
-            files = ("webgpu-bands.mjs" => read(joinpath(@__DIR__, "..", "docs", "src", "assets", "webgpu-bands.mjs"), String),
+            files = ("webgpu-bands.mjs" => read(joinpath(@__DIR__, "..", "..", "..", "docs", "src", "assets", "webgpu-bands.mjs"), String),
                      "concentration.mjs" => string(source), "bands.mjs" => string(percentiles)))
         curves = reduce(hcat, prepare(wgsl_concentration; want = :curve)(1 + i / 20, 0.1 + (7i % 40) / 200, 10.0, times) for i in 0:39)
         @test parse.(Float64, split(answer)) ≈ reduce(vcat, quantile(curves[k, :], [0.05, 0.5, 0.95]) for k in eachindex(times)) rtol = 1e-6

@@ -1,23 +1,35 @@
 """
-    ReactiveKernels.ProceduresWGSL
+    ReactiveKernelsWGSL
 
-Methods and kernels as compute shaders of WebGPU: the WGSL text, and a
-JavaScript module that runs it ([`wgsl_source`](@ref)).
+The WebGPU back end of ReactiveKernels: methods and kernels as compute shaders. Load
+it to call [`wgsl_source`](@ref ReactiveKernels.wgsl_source), which gives the WGSL text
+and a JavaScript module that runs it, `wgsl_precision` and `wgsl_refusals`. Everything
+else here is private.
 
 The shader is the device form of a method (`ReactiveKernels.ProceduresDevice`),
 which a GPU runs through KernelAbstractions too. In place of arrays it gets
 regions of the shader's buffers. Julia's compiler then leaves code of numbers,
 loops, and reads and writes of those buffers, and this module prints it.
 """
-module ProceduresWGSL
+module ReactiveKernelsWGSL
 
-using ..Procedures, ..ProceduresDevice
-using ..ProceduresDevice: Arena, THREW
-import ..Random123
-import ..random_fold, ..random_uniform, .._random_signed_uniform, .._random_index_candidate, .._random_unit
-import .._plate_square_sum_usable
+import ReactiveKernels
+using ReactiveKernels: wgsl_source, wgsl_precision, wgsl_refusals, WGSLEmissionError, WGSLSource, WGSLPrecision, WGSLRefusal, WGSLRefusals
+using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+using ReactiveKernels.ProceduresDevice: Arena, THREW
+# What ties the printer to the core: beside the declared `Emission` and the device
+# form, every core name its files read.
+using ReactiveKernels: Emission, KernelCallee, KernelSpec, Plan, Procedures, ProceduresDevice, Random123, Recipe,
+    Value, ValueId, _display_text, canon_id, extract, plan, prepare
+# The draws (`words.jl`) and the check of a summed plate (`storage.jl`, `pairs.jl`),
+# which have methods of their own in a shader.
+import ReactiveKernels: random_fold, random_uniform, _random_signed_uniform, _random_index_candidate, _random_unit,
+    _plate_square_sum_usable
 
-export WGSLEmissionError, WGSLSource, WGSLPrecision, wgsl_source, wgsl_precision, WGSLRefusal, WGSLRefusals, wgsl_refusals
+export wgsl_source, wgsl_precision, wgsl_refusals, WGSLEmissionError, WGSLSource, WGSLPrecision, WGSLRefusal, WGSLRefusals
+
+struct WGSLTarget <: Emission.Target end
+Emission.register_target!(:wgsl, WGSLTarget())
 
 include("storage.jl")
 include("words.jl")
@@ -32,5 +44,11 @@ include("refusals.jl")
 include("twin.jl")
 include("names.jl")
 include("precision.jl")
+include("kernels.jl")
+include("kernel_refusals.jl")
+
+# Registered above for this package's own precompilation; Julia keeps nothing
+# of that in another module, so each session registers it again.
+__init__() = Emission.register_target!(:wgsl, WGSLTarget())
 
 end

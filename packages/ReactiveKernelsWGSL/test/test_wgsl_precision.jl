@@ -1,4 +1,4 @@
-using ReactiveKernels, ReactiveKernels.Procedures, Test
+using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernelsWGSL, Test
 
 isdefined(@__MODULE__, :rk_wgsl_available) || include("wgsl_chrome.jl")
 

@@ -1,21 +1,5 @@
 # A whole shader, and the JavaScript module that runs it.
 
-"""
-    WGSLSource
-
-What [`wgsl_source`](@ref) returns. `source.shader` is the WGSL text and
-`string(source)` the JavaScript module that holds it.
-"""
-struct WGSLSource
-    shader::String
-    layout::String
-end
-Base.show(io::IO, s::WGSLSource) = print(io, "WGSLSource(", count(==('\n'), s.shader), " lines of WGSL)")
-Base.print(io::IO, s::WGSLSource) =
-    print(io, "const SHADER = `", _in_backticks(s.shader), "`;\nconst LAYOUT = ", s.layout, ";\n", _RUNNER, _LISTS)
-# Text as it stands between the backticks of a JavaScript string.
-_in_backticks(text) = replace(text, '\\' => "\\\\", '`' => "\\`", '$' => "\\\$")
-
 # The shader's inputs that are single numbers: a uniform buffer of 32-bit words.
 # `origin` says where each comes from, as `("size", "times", 1)`.
 struct Uniforms
@@ -102,10 +86,12 @@ function _port!(u::Uniforms, ports, key, @nospecialize(T), region, shared)
 end
 
 """
+    wgsl_source(kernel, inputs...; have, want, name = :kernel, options...) -> WGSLSource
     wgsl_source(procedure, inputs...; shared = (), externals = (;), storage, group = 64, pairs = false) -> WGSLSource
 
-A method that WebGPU runs for many items at once. `inputs` are those of one
-item: they give the types, and measure the storage an item needs
+A kernel or method that WebGPU runs for many items at once. `inputs` are those of one
+item. For a kernel, `have` and `want` choose its inputs and results, as in
+[`KernelCallee`](@ref ReactiveKernels.KernelCallee), and the other options are the same. The inputs give the types, and measure the storage an item needs
 (`storage`, as from `storage_needed`). They fix no size and no number. An input
 named in `shared` is the same for all items.
 
@@ -129,9 +115,11 @@ no failure. A driver may ignore infinities and NaN.
 With `pairs = true` each `Float64` is computed as the sum of two 32-bit numbers, which
 have about 14 digits together. Inputs give them as a `Float64Array` or an ordinary
 array; results still have 32 bits. The shader takes longer to run and to compile.
-[`wgsl_precision`](@ref) tells what a kernel needs.
+[`wgsl_precision`](@ref ReactiveKernels.wgsl_precision) tells what a kernel needs.
 """
-function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple = NamedTuple(), group::Integer = 64,
+wgsl_source
+
+function Emission.emission(::WGSLTarget, ::typeof(wgsl_source), p::Procedure, inputs...; shared = (), externals::NamedTuple = NamedTuple(), group::Integer = 64,
                      storage = nothing, pairs::Bool = false)
     _check_inputs(p, inputs, shared)
     storage === nothing && (storage = ProceduresDevice.storage_needed(p, map((n, x) -> n in shared ? _for_all(x) : x, Tuple(p.inputs), inputs)...; externals))
@@ -146,7 +134,8 @@ function wgsl_source(p::Procedure, inputs...; shared = (), externals::NamedTuple
     entries = Dict{Type,Int}(storage)
     stores = [string("{ type: ", repr(string(T)), ", class: ", repr(string(class)), ", entries: ", entries[T], " }") for (T, class) in held]
     WGSLSource(_shader(p, item_text(code), u, ports, length(held) + 1, group),
-        _layout(p, u, ports, stores, Iterators.flatten((zip(p.inputs, inputs), _results(p, inputs, externals)))))
+        _layout(p, u, ports, stores, Iterators.flatten((zip(p.inputs, inputs), _results(p, inputs, externals)))),
+        string(_RUNNER, _LISTS))
 end
 
 # What all items share is read where it is, and takes none of an item's storage.

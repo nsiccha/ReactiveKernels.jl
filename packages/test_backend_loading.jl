@@ -12,6 +12,7 @@ const BACK_ENDS = (
     "ReactiveKernelsCpp" => :cpp,
     "ReactiveKernelsFlatPPL" => :flatppl,
     "ReactiveKernelsJS" => :js,
+    "ReactiveKernelsWGSL" => :wgsl,
 )
 
 const PROBE = raw"""
@@ -25,6 +26,7 @@ request(::Val{:jax}, k) = jax_source(k).text
 request(::Val{:cpp}, k) = cpp_source(k)
 request(::Val{:js}, k) = RK.js_source(k)
 request(::Val{:flatppl}, k) = RK.flatppl_source(k, (; x = 1.0)).text
+request(::Val{:wgsl}, k) = wgsl_source(k, 1.0).shader
 # `target` is known only at run time, so the request is compiled by its types.
 compiled = precompile(request, (Val{target}, typeof(doubled)))
 guard(x::Int) = x > 0
@@ -45,7 +47,7 @@ function logged(expression)
 end
 others() = join(sort!([id.name for id in keys(Base.loaded_modules)
                        if id.name in ("ReactiveKernelsJAX", "ReactiveKernelsCpp",
-                                      "ReactiveKernelsJS", "ReactiveKernelsFlatPPL")]), ",")
+                                      "ReactiveKernelsJS", "ReactiveKernelsFlatPPL", "ReactiveKernelsWGSL")]), ",")
 println("COMPILED\t", compiled)
 println("BEFORE\t", RK.Emission.has_target(target), "\t", others())
 lost = logged(:(using $package))

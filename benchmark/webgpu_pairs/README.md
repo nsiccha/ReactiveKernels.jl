@@ -2,7 +2,7 @@
 
 Two probes, written by hand to decide whether `wgsl_source` should offer numbers with
 more digits. It does since: `pairs = true`, whose arithmetic is generated
-(`src/procedure_backends/wgsl/pairs.jl`). Nothing in the package uses the probes.
+(`packages/ReactiveKernelsWGSL/src/pairs.jl`). Nothing in the package uses the probes.
 
 - `arithmetic.mjs`: how far a device's `exp`, `exp2`, `log`, `x^y`, division and root
   are from 64 bits, and whether the correction of a sum or product survives its compiler.
@@ -11,7 +11,7 @@ more digits. It does since: `pairs = true`, whose arithmetic is generated
 
 Each exports a function that returns text. On Chrome's software device:
 
-    python3 test/wgsl_chrome.py "$(which google-chrome)" benchmark/webgpu_pairs/cost.mjs 100
+    python3 packages/ReactiveKernelsWGSL/test/wgsl_chrome.py "$(which google-chrome)" benchmark/webgpu_pairs/cost.mjs 100
 
 For a graphics card under Linux, start Chrome with `--use-angle=vulkan
 --enable-features=Vulkan,VulkanFromANGLE --disable-vulkan-surface` in place of
