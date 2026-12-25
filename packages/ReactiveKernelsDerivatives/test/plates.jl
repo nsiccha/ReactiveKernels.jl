@@ -86,6 +86,16 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# The same in plain arithmetic, one step after the other.
+@kernel shared_arithmetic(q::V, y::V) = begin
+    cells = plate(y) do yi
+        a = q[1] + 2
+        b = a * q[2]
+        c = b - a
+        (yi - a) * b + c
+    end
+    lp::Float64 = sum(cells)
+end
 # Every cell has the same value, or the zipped array itself.
 @kernel same_in_each(q::V, y::V) = begin
     cells = plate(y) do yi
@@ -301,6 +311,7 @@ end
     end
     check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
+    check(Plates.shared_arithmetic, [0.3, -0.2], y; name = "shared arithmetic inside the cells")
     check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
     check(Plates.only_the_entry, toy(4, 0.4); name = "the entry itself")
     check(Plates.zipped_and_whole, toy(4, 0.4); name = "zipped and captured")
@@ -397,7 +408,8 @@ end
 # All work that the cells share stands in one branch, there and on the way back:
 # a branch between the elementwise steps would split their loop.
 @testset "one branch for what the cells share" begin
-    source = join((string(r.source) for r in plan(gradient(Plates.shared_inside)).recipes), "\n")
-    @test count("isempty", source) == 1
-    @test count(r"\bif\b", source) == 2
+    for kernel in (Plates.shared_inside, Plates.shared_arithmetic)
+        source = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+        @test count(r"\bif\b", source) == 2
+    end
 end

@@ -111,30 +111,47 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     foreach(q -> recipe!(some, cell, values, q), recipes)
     remember_sizes!(b, some)
     made = Set{Symbol}(n for s in some.steps for n in results_of(s))
-    names, given, instead = Symbol[], Any[], Any[]
-    for q in recipes, v in q.outputs
-        id = canon_id(cell.graph, v.id)
-        a = whole(values[id])
-        a isa Symbol && a in made || continue
+    # What the branch gives: the names inside it, those outside, and what stands
+    # for them without a cell.
+    given, names, instead = Symbol[], Symbol[], Any[]
+    function outside(a)
+        a isa Symbol && a in made || return a
         k = findfirst(==(a), given)
-        if k === nothing
-            T = b.types[a]
-            name = fresh!(b, a)
-            b.types[name] = T
-            is_active(b, a) && push!(b.active, name)
-            values[id] isa Each && (b.parent[name] = size_name(b, like))
-            push!(instead, without_entries!(none, T, like))
-            push!(names, name)
-            push!(given, a)
-            k = length(names)
-        end
-        values[id] = values[id] isa Each ? Each(names[k]) : names[k]
+        k === nothing || return names[k]
+        T = b.types[a]
+        name = fresh!(b, a)
+        b.types[name] = T
+        is_active(b, a) && push!(b.active, name)
+        push!(instead, without_entries!(none, T, like))
+        push!(given, a)
+        push!(names, name)
+        name
     end
-    isempty(names) && return
-    results = Any[is_active(b, a) ? sized!(some, a, some.sizes) : a for a in given]
-    condition = write!(b, isempty, like)
-    push!(b.steps, Choice(names, condition, Block(none.steps, instead), Block(some.steps, results, some.sizes)))
-    nothing
+    ids = [canon_id(cell.graph, v.id) for q in recipes for v in q.outputs]
+    # The core multiplies instead of dividing by `exp(t)` if it sees the `exp`. This
+    # may follow the branch: it never throws, and is 1 for the 0 of an empty plate.
+    powers = Dict{Any,Any}()
+    for id in ids
+        s = get(b.definitions, whole(values[id]), nothing)
+        s isa Statement && s.f === exp && s.name in made && is_number(b.types[s.name]) || continue
+        powers[id] = (s, outside(only(s.args)))
+    end
+    for id in ids
+        haskey(powers, id) && continue
+        a = values[id]
+        values[id] = a isa Each ? Each(outside(a.name)) : outside(a)
+        a isa Each && (b.parent[values[id].name] = size_name(b, like))
+    end
+    if !isempty(names)
+        results = Any[is_active(b, a) ? sized!(some, a, some.sizes) : a for a in given]
+        condition = write!(b, isempty, like)
+        push!(b.steps, Choice(names, condition, Block(none.steps, instead), Block(some.steps, results, some.sizes)))
+    end
+    for id in ids
+        haskey(powers, id) || continue
+        s, t = powers[id]
+        values[id] = call!(b, exp, s.ref, Any[t]; base = s.name)
+    end
 end
 
 # What stands for a value of type `T` where `like` is empty. Nobody reads it.
