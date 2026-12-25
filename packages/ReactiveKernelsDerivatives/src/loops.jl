@@ -492,7 +492,7 @@ function index_size_reads_active(b::Builder, array, i, seen)
         T <: AbstractArray{Bool} ? reads_active(b, i, seen) : size_reads_active(b, i, seen)
 end
 # An entry of a list of arrays has the size of what the list holds there. That of an input is fixed.
-entry_size_reads_active(b::Builder, s, seen) = all(i -> atom_type(b, i) <: Integer, s.args[2:end]) &&
+entry_size_reads_active(b::Builder, s, seen) = !(eltype(atom_type(b, first(s.args))) <: Number) &&
     haskey(b.definitions, first(s.args)) && reads_active(b, first(s.args), seen)
 "Note which step made the names of `s`, for `reads_active`."
 made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))

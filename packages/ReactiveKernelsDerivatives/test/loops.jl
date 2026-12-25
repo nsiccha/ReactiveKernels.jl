@@ -1168,6 +1168,16 @@ end
         s
     end
 end
+@kernel entry_by_position(q::V, x::V) = begin
+    part = [x[1:round(Int, q[1])], x][CartesianIndex(1)]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
 @kernel column_by_input(q::V, x::V) = begin
     part = zeros(round(Int, q[1]), 2)[:, 1]
     lp::Float64 = begin
@@ -1386,7 +1396,7 @@ end
     @test occursin("number of passes depends", message(LK.size_by_input))
     @test occursin("number of passes depends", message(LK.axis_by_input))
     @test occursin("number of passes depends", message(LK.size_under_a_dot))
-    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input)
+    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position)
         @test occursin("number of passes depends", message(kernel))
     end
     for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
