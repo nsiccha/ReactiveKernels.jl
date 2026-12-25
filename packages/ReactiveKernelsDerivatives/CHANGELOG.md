@@ -12,13 +12,16 @@
   of Julia's or of its standard library counts as writing if its name ends in `!`,
   also where another one is handed it, as in `foreach(reverse!, (x,))`, or if it is
   handed the array beside a function that is not known, such as one out of a list.
-  A function that fills an array it has made itself, or a copy, is taken. Refused
-  without need are `axpy!`, `map!` and `ldiv!` into an own array while the given one
-  is only read, and a function that puts the given array into a list, a `Ref`, a
+  A function that fills an array it has made itself, or a copy, is taken; one that does
+  so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
+  it, as over data. Refused without need are others of Julia's with a `!` into an own
+  array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
+  `maximum!`, and a function that puts the given array into a list, a `Ref`, a
   `Dict` or a field of its own and then only reads it. Not found, and then lost or too
   late, is a write by a method of your own for one of Julia's functions that only read,
   such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it, as
-  `sum` and `sort` do. Not found either are a write through a pointer made from a whole
+  `sum` and `sort` do. Not found either are a write by a function that is not known and
+  stands in one list with the array, a write through a pointer made from a whole
   number, one of bytes through an `IOBuffer` over the array, and one by `Core.eval`.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
