@@ -2,7 +2,7 @@
 
 A kernel can take a table as a vector with one record per row. The record is a tuple, a
 named tuple or an immutable struct, and its fields may be such records in turn
-(RK 0.2.337).
+(RK 0.2.336).
 
 ```@example jaxrecords
 using ReactiveKernels
