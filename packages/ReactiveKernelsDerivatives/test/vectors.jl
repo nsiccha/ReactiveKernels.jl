@@ -640,6 +640,23 @@ ReactiveKernels.@traceable fill_recorded(w, t) = (w .= t; sum(w))
         s + sum(w)
     end
 end
+# The same behind a step for which Julia finds no type, so that it is not known what that calls.
+ReactiveKernels.@traceable fill_behind(w, y, m, t) = (a = sum(w .* normal(m, 1.0).logpdf.(y)); w .= t; a + sum(w))
+ReactiveKernels.@traceable store_behind(w, y, m, t) = (a = sum(w .* normal(m, 1.0).logpdf.(y)); w[1] = t; a + sum(w))
+@kernel filled_behind_a_step(q::V, y::V) = begin
+    lp::Float64 = begin
+        w = ones(2)
+        s = fill_behind(w, y, q[2], q[1])
+        s + sum(w)
+    end
+end
+@kernel stored_behind_a_step(q::V, y::V) = begin
+    lp::Float64 = begin
+        w = ones(2)
+        s = store_behind(w, y, q[2], q[1])
+        s + sum(w)
+    end
+end
 
 # A column and a row of an active matrix, outside of any loop.
 @kernel columns_and_rows(q::M, y::V) = begin
@@ -806,5 +823,9 @@ end
     @test occursin("a write into `a`", message(VK.writes_into_the_start))
     for kernel in (VK.filled_by_a_function, VK.filled_by_a_recorded_function)
         @test occursin("writes into an array it is given", message(kernel))
+    end
+    # Refused as not known, or, where the steps of the function are asked, for the write itself.
+    for kernel in (VK.filled_behind_a_step, VK.stored_behind_a_step)
+        @test occursin(r"writes? into|another value may share|not known", message(kernel))
     end
 end

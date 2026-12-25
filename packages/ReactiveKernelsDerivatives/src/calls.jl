@@ -85,8 +85,12 @@ function opened_body!(b::Builder, f, source, args, types)
         whole, rest = source.trailing
         names[whole] = Parts(Any[names[r] for r in rest])
     end
-    scope = Scope(names, source.module_, source.body)
+    # The caller hears of no write into what it hands in: neither `w .= x`, which gives `w`
+    # another vector here alone, nor `w[i] = x`, whose slope its later reads would miss.
+    scope, before = Scope(names, source.module_, source.body, Symbol[], Any[args...]), length(b.steps)
     result = has_loop(source.body) ? region!(b, scope, source.body, [:from_a_loop]) : lower!(b, scope, source.body)
+    written = stored_arrays(b.steps[before+1:end])
+    isempty(written) || all(a -> isdisjoint(memory(b, a), written), args) || refuse("it writes into an array it is given")
     # A recorded body does not have the type that the function declares for its result.
     declared = Base.promote_op(f, types...)
     given = atom_type(b, result)
