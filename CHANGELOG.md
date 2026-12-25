@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.316
+## 0.2.317
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled
@@ -65,6 +65,67 @@ are recorded in the git history only.
   accepted. A draw in a function that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.316
+
+- **Fixed, wrong results:** in `jax_source`, more stores through a second name of
+  an array reach it, where the other name kept the old values without an error.
+  One array may be given to a `@traceable` function for two arguments, also as a
+  view, a row of a list or a keyword: `f!(a, a)`, `v = view(a, :, 1); f!(v, a)`,
+  `f!(a; v = a)`, and `f!(a)` where `f!(a; v = a)` is the definition. A store into
+  what a local function returns reaches the array it came from,
+  `f = k -> view(a, :, k); b = f(1); b .+= 1`. A loop over `zip(a, x)` whose body
+  writes into `a` through another name of it takes each element as the passes
+  before left it.
+- **Fixed, wrong results:** in `jax_source`, a call that writes into an array and
+  gives its result to the name it wrote through, `b = a; b = f!(b)`, hands the
+  store on to the other names of the array. They took the result of the call.
+- **Fixed, wrong results:** in `jax_source`, `b = dropdims(a; dims = 2)`, and
+  `b = real(a)` and `b = conj(a)` of real numbers, are names of `a` that a store
+  reaches.
+- **Fixed, wrong results:** in `jax_source`, a local function that reads an array
+  which an argument of its call writes reads what that argument leaves:
+  `f = i -> a[1] + i; f(g!(a))`.
+- **Fixed, wrong results:** in `jax_source`, a call gives the function the array as
+  a later argument leaves it, `f(a, g!(a))`, `a .* 2 .+ g!(a)` and `a .+= g!(a)`; the
+  index of `a[k[1]] += g!(k)` is the one before the call; and what
+  a `@traceable` function wrote reaches the other names of the array where the call
+  has it under another name, in a record or as an argument: `h = g!; h(a)`,
+  `o.f(a)`, `apply(g!, a)`.
+- **Fixed, wrong results:** in `jax_source`, `u = r[2]` stays a name of the array `a`
+  of `r = [b, a]` when `r[2]` gets another array: `u .+= 1` reaches `a`.
+- **Breaking:** `jax_source` refuses the reading of an array after a store that it
+  cannot give to that name, where it gave the old values:
+  - `map` with a function that writes into the rows of a list that holds one array
+    twice, and a list that a store, a loop or a function made hold one array twice,
+    `r[2:3] = r[1:2]` or `for k in 1:2; r[k] = a; end`, or a store at `r[end]` of
+    `r = [a, a]`;
+  - a local function that is given one array under two names and writes into it, or
+    the entries of a list in turn where two of them may be one array
+    (`[a, vec(a)]`, two views of one column);
+  - a `@traceable` function that is given a list or a record which holds one array
+    twice, and writes one of the two and reads the other;
+  - a keyword argument that a function returns, `b = f(x; v = a); b .+= 1`;
+  - a local function that writes into a field of its argument, `o -> (v = o.p;
+    v .+= 1)`, where that field is read afterwards;
+  - a call whose arguments may share an array but need not,
+    `f!(a, flag ? a : copy(a))`;
+  - an array that a function without a name of its own wrote, however the call has
+    it: `g = f`, `o.f` of a record, also `o.f(o.p)`, `g = make(2.0)`, one that
+    another function is given, or `(w -> …)(a)`.
+
+  A few of these gave right values before, such as a `while` loop with a counter
+  `k` of its own in which a local function writes into column `k`;
+  `for k in 1:n` translates. Give the function a `copy`, or define it with
+  `@traceable`; the message says which.
+- In `jax_source`, `pairs` of a vector or of a list, writes into the rows that
+  `zip` hands out, `zip(eachindex(a), x)`, `zip(1:n, x)` and `enumerate(2 .* x)`
+  translate, and so does a local function that writes into a new array which
+  `sum(k -> f(a[:, k]), 1:n)` gives it.
+- In `jax_source`, a name that a loop's body declares `local` is another one than
+  that outside the loop, also where stores are handed to the names of an array. A
+  store that the outer name lacks, and that the body cannot give it, is refused:
+  `b = a; for k in 1:2; local b = copy(a); a .+= 1; end; sum(b)`.
 
 ## 0.2.315
 

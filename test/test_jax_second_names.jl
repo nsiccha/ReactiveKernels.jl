@@ -408,14 +408,6 @@ end
 end
 
 # A link the translation cannot follow is an error where it was a silent loss.
-@kernel jax_second_zip(x::Vector{Float64}) = begin
-    y = let a = [x .* i for i in 1:2]
-        for (row, s) in zip(a, [2.0, 3.0])
-            row .*= s
-        end
-        a[1]
-    end
-end
 @kernel jax_second_mapped(x::Vector{Float64}) = begin
     y = let a = [x .* i for i in 1:2]
         s = map(q -> begin
@@ -483,7 +475,7 @@ end
     catch e
         sprint(showerror, e)
     end
-    for spec in (jax_second_zip, jax_second_mapped, jax_second_moved, jax_second_nested,
+    for spec in (jax_second_mapped, jax_second_moved, jax_second_nested,
                  jax_second_reshaped)
         @test occursin(r"shares, and `[as]` is read afterwards|mutates the outer local `a`", refused(spec))
     end
@@ -740,6 +732,26 @@ end
     @test (@elapsed pass()) < 5
 end
 
+# Rewriting the source comes to an end: `a = value` needs no more names, and names that are
+# made from each other are followed together.
+@testset "jax_source: names given again in nested loops end" begin
+    again = :(let a = copy(x), b = 2 .* x, rows = [copy(x), 2 .* x], s = 0.0, either = t -> t ? a : b
+        let b = rows[1]
+            s += sum(b)
+        end
+        for (i, e) in pairs(b), j in 1:2
+            a = either(s > 55.0)
+            s += i * e
+        end
+        s + sum(a)
+    end)
+    chained = Expr(:block, :(a0 = [copy(x), 2 .* x]), Any[:($(Symbol(:a, k)) = [$(Symbol(:a, k - 1))[1], a0[2]]) for k in 1:20]...,
+                   :(for k in 1:2; a0[k] = a20[1]; end), :(u = a20[1]), :(u .+= 1), :(sum(a0[2])))
+    for source in (again, chained)
+        @test (@elapsed ReactiveKernels._jax_complete_writes(source, [:x], head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ()))) < 20
+    end
+end
+
 # What the pass leaves as an error for the translation, by the source alone.
 @testset "jax_source: stores that are errors where the other name is read" begin
     errors(ex) = begin
@@ -807,6 +819,8 @@ end
                :(a = copy(x); r = (; p = a, q = a, n = 2.0); b = r.p; b .= 0.0; r.n),
                :(r = (; p = copy(x), q = copy(x)); b = r.p; d = r.q; b .= 0.0; r.q .+ d),
                :(a = copy(m); r = vec(a[1:2, :]); r .= 0.0; a),
+               # A store somewhere in the array that a slice is a copy of.
+               :(a = copy(m); b = copy(x); for j in 1:2; b = view(a, :, 2); c = a[:, 2]; end; b .+= 3; x),
                :(r = [copy(x)]; q = first(r)[1:2]; q .= 0.0; r[1]))
         @test !errors(ex)
     end
@@ -859,4 +873,1281 @@ end
 end
 @testset "jax_source: helpers that call themselves or return nothing" begin
     second_compared(jax_second_self_call, [1.0, 3.0, 4.0])
+end
+
+# One array under two names of the function that is called with it.
+@traceable second_add_sum!(u, v) = begin
+    u .+= 1
+    sum(v)
+end
+@traceable second_add_both!(u, v) = begin
+    u .+= 1
+    v .*= 2
+    nothing
+end
+@traceable second_add_three!(u, v, z) = begin
+    u .+= z[1]
+    v .*= 2
+    sum(z)
+end
+@traceable second_outer!(u, v) = begin
+    s = second_add_sum!(u, v)
+    s + sum(v)
+end
+@traceable second_first_row!(rows, q) = begin
+    rows[1] .+= 1
+    sum(q)
+end
+@traceable second_swap!(p, q) = begin
+    held = copy(p)
+    p .= q
+    q .= held
+    nothing
+end
+@traceable second_by_keyword!(u; v, by = 1.0) = begin
+    u .+= by
+    sum(v)
+end
+@traceable second_by_default!(u, by = 1.0; v) = begin
+    u .+= by
+    sum(v)
+end
+@traceable second_of_rest!(u, vs...) = begin
+    u .+= 1
+    sum(vs[1])
+end
+@kernel jax_second_given(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    twice = let a = copy(x)
+        s = second_add_sum!(a, a)
+        s + sum(a)
+    end
+    both = let a = copy(x)
+        second_add_both!(a, a)
+        a
+    end
+    other_name = let a = copy(x), b = a
+        s = second_add_sum!(b, a)
+        s .+ a
+    end
+    three = let a = copy(x), b = a
+        s = second_add_three!(a, b, a)
+        s .+ a
+    end
+    apart = let a = copy(x), b = copy(x)
+        s = second_add_sum!(a, b)
+        s += second_add_sum!(a, a)
+        s .+ b
+    end
+    through = let a = copy(x)
+        second_outer!(a, a)
+    end
+    looped = let a = copy(x), s = 0.0
+        for i in 1:2
+            s += second_add_sum!(a, a)
+        end
+        s + sum(a)
+    end
+    # Columns, one column twice, and a column with its matrix.
+    two_columns = let a = copy(m), p = view(a, :, 1), q = view(a, :, 2)
+        s = second_add_sum!(p, q)
+        s .+ vec(a)
+    end
+    one_column = let a = copy(m), j = 1, k = 1, p = view(a, :, j), q = view(a, :, k)
+        s = second_add_sum!(p, q)
+        s .+ vec(a)
+    end
+    in_matrix = let a = copy(m), p = view(a, :, 1)
+        s = second_add_sum!(p, a)
+        s += second_add_sum!(a, p)
+        s .+ vec(a)
+    end
+    swapped = let a = copy(m), p = view(a, :, 1), q = view(a, :, 2)
+        second_swap!(p, q)
+        vec(a)
+    end
+    # A row with its list.
+    row = let r = [copy(x), 2 .* x], q = r[1]
+        s = second_first_row!(r, q)
+        s .+ r[1] .+ q
+    end
+    rows = let r = [copy(x), 2 .* x], q = r[1], s = 0.0
+        for p in r
+            s += second_add_sum!(p, q)
+        end
+        s .+ q
+    end
+    keyword = let a = copy(x)
+        s = second_by_keyword!(a; v = a)
+        s + second_by_default!(a, 2.0; v = a)
+    end
+    rest = let a = copy(x), b = copy(x)
+        second_of_rest!(a, b, x)
+    end
+end
+@testset "jax_source: one array given to a function for two arguments" begin
+    native = second_compared(jax_second_given, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.twice == 22.0
+    @test native.both == [4.0, 8.0, 10.0]
+    @test native.swapped == [1.0, 1.0, 3.0, 4.0, 2.0, 5.0]
+end
+
+# What a local function returns may be an argument, or an array around it.
+@kernel jax_second_returned(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    argument = let a = copy(x), f = w -> w
+        b = f(a)
+        b .+= 1
+        a
+    end
+    written_before = let a = copy(x), f = w -> w
+        b = f(a)
+        a .+= 1
+        b
+    end
+    column = let a = copy(m), f = k -> view(a, :, k)
+        p = f(1)
+        q = f(2)
+        p .+= 1
+        q .*= 2
+        vec(a)
+    end
+    entry = let r = [copy(x), 2 .* x], f = k -> r[k]
+        b = f(1)
+        b .+= 1
+        r[1]
+    end
+    block = let a = copy(x), f = w -> begin
+            t = 2.0
+            w
+        end
+        b = f(a)
+        b .+= 1
+        a
+    end
+    pair = let a = copy(x), f = w -> (w, 2.0)
+        (b, t) = f(a)
+        b .+= t
+        a
+    end
+    another = let a = copy(x), f = w -> w, g = w -> f(w)
+        b = g(a)
+        b .+= 1
+        a
+    end
+    in_place = let a = copy(x), b = (w -> w)(a)
+        b .+= 1
+        a
+    end
+    new = let a = copy(x), f = w -> w .+ 1
+        b = f(a)
+        b .+= 1
+        a .+ b
+    end
+end
+@testset "jax_source: the array that a local function returns" begin
+    native = second_compared(jax_second_returned, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.argument == [2.0, 4.0, 5.0]
+    @test native.column == [5.0, 3.0, 6.0, 2.0, 2.0, 6.0]
+end
+
+@kernel jax_second_together(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    zipped = let a = copy(x), b = a, s = 0.0
+        for (u, v) in zip(a, x)
+            b .+= 1
+            s += u * v
+        end
+        s
+    end
+    zipped_itself = let a = copy(x), s = 0.0
+        for (u, v) in zip(a, a)
+            a .+= 1
+            s += u * v
+        end
+        s
+    end
+    zipped_rows = let r = [x .* i for i in 1:2]
+        for (q, y) in zip(r, [2.0, 3.0])
+            q .*= y
+        end
+        r[1] .+ r[2]
+    end
+    one_list = let r = [copy(x), 2 .* x], s = 0.0
+        for (p, q) in zip(r, r)
+            p .*= 0.5
+            s += sum(q)
+        end
+        s
+    end
+    numbered = let r = [copy(x), 2 .* x], s = 0.0
+        for (k, (q, y)) in enumerate(zip(r, x))
+            q .*= y
+            s += k
+        end
+        s .+ r[1] .+ r[2]
+    end
+    nested = let r = [copy(x), 2 .* x], s = 0.0
+        for (q, y) in zip(r, x), (p, z) in zip(r, x)
+            q .*= y
+            s += sum(p) * z
+        end
+        s
+    end
+    columns = let a = copy(m), s = 0.0
+        for (q, y) in zip(eachcol(a), [2.0, 3.0])
+            q .*= y
+            s += sum(q)
+        end
+        s .+ vec(a)
+    end
+    positions = let a = copy(x), s = 0.0
+        for (i, v) in zip(eachindex(a), x)
+            a[i] = i * v
+        end
+        for (i, v) in zip(1:2, x)
+            s += i * v
+        end
+        s .+ a
+    end
+    # The tuple holds numbers, so the arrays stay apart.
+    tuples = let a = copy(x), c = 3 .* x, r = [a, c], k = 1, s = 0.0
+        for t in zip(a, c)
+            s += t[1] * t[2]
+        end
+        r[k] .= 1.0
+        s .+ a
+    end
+    paired = let a = copy(x), b = a, s = 0.0
+        for (i, v) in pairs(a)
+            b .+= 1
+            s += i * v
+        end
+        s
+    end
+    paired_rows = let r = [copy(x), 2 .* x], s = 0.0
+        for (k, q) in pairs(r)
+            q .*= k
+            s += sum(q)
+        end
+        s .+ r[1] .+ r[2]
+    end
+    paired_made = let s = 0.0
+        for (i, v) in pairs(2 .* x)
+            s += i * v
+        end
+        s
+    end
+end
+@testset "jax_source: loops over `zip` and `pairs` whose bodies write" begin
+    native = second_compared(jax_second_together, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.zipped == 2.0 * 1 + 5.0 * 3 + 7.0 * 4 - (1 + 3 + 4)
+    @test native.zipped_rows == 8.0 .* [1.0, 3.0, 4.0]
+    @test native.paired == 1.0 + 2 * 4.0 + 3 * 6.0
+end
+
+# A local function reads what is around it as that is when it is called.
+@traceable second_calls(f, i) = f(i)
+@kernel jax_second_functions(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    stored = let a = copy(x), f = i -> a[i]
+        a .+= 1
+        f(1)
+    end
+    number = let a = copy(x), k = 1, f = i -> a[i + k]
+        k = 2
+        f(1)
+    end
+    rebound = let a = copy(x), f = i -> a[i]
+        a = 2 .* a
+        f(1)
+    end
+    other_name = let a = copy(x), b = a, f = i -> a[i] + b[i]
+        b .+= 1
+        f(1)
+    end
+    looped = let a = copy(x), f = i -> a[i], s = 0.0
+        for i in 1:3
+            a .+= 1
+            s += f(i)
+        end
+        s
+    end
+    running = let a = copy(x), s = 0.0, f = i -> a[i] + s
+        for i in 1:3
+            s += f(i)
+        end
+        s
+    end
+    branch = let a = copy(x), f = i -> a[i]
+        if sum(a) > 1
+            a .+= 1
+        end
+        f(1)
+    end
+    of_another = let a = copy(x), f = i -> a[i], g = i -> 2 * f(i)
+        a .+= 1
+        g(1)
+    end
+    mapped = let a = copy(x), f = i -> a[i]
+        a .+= 1
+        map(i -> f(i) + 1, 1:3)
+    end
+    renamed = let a = copy(x), f = i -> a[i], g = f
+        a .+= 1
+        g(1) + second_calls(f, 2)
+    end
+    long = let a = copy(x), f = function (i)
+            a[i]
+        end
+        a .+= 1
+        s = f(1)
+        a .*= 2
+        s + f(1)
+    end
+    column = let a = copy(m), f = k -> view(a, :, k)
+        a .+= 1
+        b = f(1)
+        b .+= 1
+        vec(a)
+    end
+    unchanged = let a = copy(x), f = i -> a[i]
+        s = f(1)
+        a .+= 1
+        s
+    end
+end
+@testset "jax_source: local functions read what has changed since" begin
+    native = second_compared(jax_second_functions, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.stored == 2.0
+    @test native.number == 4.0
+    @test native.unchanged == 1.0
+end
+
+@traceable second_use(f, u) = begin
+    s = f(u)
+    s + sum(u)
+end
+@traceable second_only_calls(f, u) = f(u)
+@traceable second_grow!(f) = begin
+    b = f(1)
+    b .+= 1
+    nothing
+end
+@kernel jax_second_handed_on(x::Vector{Float64}) = begin
+    y = let a = copy(x), b = 2 .* x, f = w -> begin
+            w .+= 1
+            sum(w)
+        end
+        s = second_only_calls(f, a)
+        s .+ b
+    end
+end
+
+# Functions whose definitions the source of a call does not show: made by another
+# function, in a record, under another name, or given on.
+@traceable second_scaling(c) = w -> c * sum(w)
+@traceable second_filling(c) = w -> begin
+    w .= c
+    1.0
+end
+@traceable second_kept_reader(c) = begin
+    a = [c, 2c]
+    f = i -> a[i]
+    a .+= 1
+    f
+end
+@traceable second_bump!(u) = begin
+    u .+= 1
+    sum(u)
+end
+@traceable second_calls_by_keyword(u; f) = f(u)
+@traceable second_writes_keyword!(u; v) = begin
+    u .+= 1
+    v .*= 2
+    sum(u) + sum(v)
+end
+@traceable second_calls_field(o, u) = begin
+    s = o.read(u)
+    s + sum(u)
+end
+@traceable second_renames(f, u) = begin
+    g = f
+    s = g(u)
+    s + sum(u)
+end
+@traceable second_in_record(f, u) = begin
+    o = (; f, k = 1)
+    s = o.f(u)
+    s + sum(u)
+end
+@traceable second_in_tuple(f, u) = begin
+    (g, k) = (f, 1)
+    s = g(u)
+    s + sum(u)
+end
+@traceable second_later(f, u) = begin
+    s = second_calls_times(f, u, second_bump!(u))
+    s + sum(u)
+end
+@traceable second_calls_times(f, u, t) = f(u) * t
+@traceable second_next!(k) = begin
+    k .+= 1
+    nothing
+end
+@traceable second_field_column!(v, st) = begin
+    v .+= 1
+    sum(st.p) + 10 * sum(st.q)
+end
+@traceable second_two_fields!(v, st) = begin
+    v .+= 1
+    sum(st.p) - sum(st.q)
+end
+@kernel jax_second_held(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    # A function that only reads leaves the arrays as they are.
+    made = let a = copy(x), g = second_scaling(2.0)
+        s = g(a)
+        s += second_only_calls(g, a) + second_only_calls(second_scaling(3.0), a)
+        s + sum(a)
+    end
+    reading_field = let a = copy(x), o = (; read = w -> 2 * sum(w), write = w -> begin
+                w .+= 1
+                sum(w)
+            end)
+        second_calls_field(o, a) + o.read(a) + sum(a)
+    end
+    wrapped = let a = copy(x), g = second_scaling(2.0), f = w -> g(w) + 1
+        s = second_only_calls(f, a)
+        s + sum(a)
+    end
+    # What a function with a name wrote reaches the other names of the array.
+    renamed = let a = copy(x), b = a, h = second_bump!
+        s = h(a)
+        s + 10 * sum(b)
+    end
+    given_on = let a = copy(x), b = a
+        s = second_only_calls(second_bump!, a) + second_calls_by_keyword(a; f = second_bump!)
+        s + 10 * sum(b)
+    end
+    in_record = let a = copy(x), b = a, o = (; f = second_bump!, k = 1)
+        s = o.f(a)
+        s + 10 * sum(b) + 100 * sum(a)
+    end
+    # A function that writes may, where nothing reads the array afterwards.
+    not_read = let a = copy(x), s = sum(a), g = second_filling(2.0)
+        s + g(a)
+    end
+    where_written = let a = copy(x)
+        s = sum(a)
+        s + (w -> begin
+            w .+= 1
+            sum(w)
+        end)(a)
+    end
+    # The two calls give the function views of two fields.
+    fields = let st = (; p = copy(m), q = copy(m)), v = view(st.q, :, 1), w = view(st.p, :, 1)
+        s = second_field_column!(v, st)
+        s + 100 * second_field_column!(w, st)
+    end
+    # The function is the value of a block, a field, or hidden by another name.
+    ends_a_block = let g = let a = copy(x), f = i -> a[i]
+            a .+= 1
+            f
+        end
+        g(1)
+    end
+    ends_a_function = let g = second_kept_reader(3.0)
+        g(1)
+    end
+    a_field = let a = copy(x), f = i -> a[i]
+        a .+= 1
+        r = (; f = f, k = 1)
+        r.f(r.k)
+    end
+    hidden = let a = copy(x), f = i -> a[i]
+        a .+= 1
+        s = sum(map(f -> f + 1, x)) + f(1)
+        s + (let f = 2.0
+            f
+        end)
+    end
+end
+# What a function gives the function that it is given: a new array, one of its own
+# arguments, or an entry of one in each pass of a loop.
+@traceable second_with_buffer(f, a) = begin
+    b = zero(a)
+    f(b)
+end
+@traceable second_around_buffer(f, a) = second_with_buffer(f, a) + 1
+@traceable second_buffer_and(f, a) = begin
+    b = zero(a)
+    f(b, a)
+end
+@traceable second_calls_both(f, u, v) = f(u, v)
+@traceable second_calls_swapped(f, u, v) = f(v, u)
+@traceable second_each_column(f, a) = begin
+    s = 0.0
+    for k in axes(a, 2)
+        s += f(view(a, :, k))
+    end
+    s
+end
+@traceable second_each_row(f, rows) = begin
+    s = 0.0
+    for k in 1:2
+        s += f(rows[k])
+    end
+    s
+end
+@kernel jax_second_buffers(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    buffer = let a = copy(x)
+        s = second_with_buffer(w -> begin
+            w .= 2.0
+            sum(w)
+        end, a)
+        s + second_around_buffer(w -> begin
+            w .+= 1
+            sum(w)
+        end, a) + sum(a)
+    end
+    filled = let a = copy(x), b = 2 .* x
+        s = second_buffer_and((w, v) -> begin
+            w .= v
+            sum(w)
+        end, a)
+        s += second_calls_both((w, v) -> begin
+            w .+= v
+            sum(w)
+        end, b, a)
+        s + sum(a)
+    end
+    # A function with a name of its own, which writes the first that it is given.
+    first_only = let a = copy(x), b = 2 .* x, c = 3 .* x, f = (p, q) -> begin
+            p .+= 1
+            sum(p .* q)
+        end
+        s = second_calls_both(f, b, a) + second_calls_swapped(f, a, c)
+        s + sum(a)
+    end
+    columns = let a = copy(m), f = w -> begin
+            w .+= 1
+            sum(w)
+        end, s = 0.0
+        for k in 1:2
+            s += f(view(a, :, k))
+        end
+        s
+    end
+    given_columns = let a = copy(m)
+        second_each_column(w -> begin
+            w .*= 2
+            sum(w)
+        end, a)
+    end
+    summed_columns = let a = copy(m), f = w -> begin
+            w .+= 1
+            sum(w)
+        end
+        sum(k -> f(view(a, :, k)), 1:2) + sum([f(view(m, :, k) .* 2) for k in 1:2])
+    end
+    rows = let r = [copy(x), 2 .* x]
+        second_each_row(w -> begin
+            w .+= 1
+            sum(w)
+        end, r)
+    end
+    # The names of functions: a field, one in another scope, and one that a record holds.
+    field = let a = copy(x), b = a, o = (second_bump! = sum, k = 1)
+        s = second_bump!(a)
+        s + o.k + 10 * sum(b)
+    end
+    other_scope = let a = copy(x), b = a, t = let second_bump! = second_scaling(2.0)
+            second_bump!(x)
+        end
+        s = second_bump!(a)
+        s + t + 10 * sum(b)
+    end
+    readers = let a = copy(x), o = (; f = w -> sum(w), g = w -> 2 * sum(w))
+        s = o.f(a) + o.g(a)
+        s + sum(a)
+    end
+    # Only the function knows whether it writes the array of a view's index.
+    index = let a = copy(m), k = [1, 2], o = (; f = w -> sum(w), n = 1), p = view(a, :, k[1])
+        s = o.f(k)
+        p .+= 1
+        s + sum(a)
+    end
+end
+@testset "jax_source: what a function gives the function that it is given" begin
+    native = second_compared(jax_second_buffers, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.buffer == 18.0
+    @test native.columns == native.given_columns - 10
+    @test native.readers == 32.0
+end
+
+@testset "jax_source: functions that the call does not show" begin
+    native = second_compared(jax_second_held, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.made == 64.0
+    @test native.renamed == 121.0
+    @test native.ends_a_function == 4.0
+end
+
+# Julia gives a function the array itself, which a later argument may write into.
+@traceable second_times(u, t) = sum(u) * t
+@traceable second_times_keyword(u; t) = sum(u) * t
+@kernel jax_second_ordered(x::Vector{Float64}) = begin
+    name = let a = copy(x)
+        second_times(a, second_bump!(a))
+    end
+    other_name = let a = copy(x), b = a
+        second_times(b, second_bump!(a))
+    end
+    part = let a = copy(x)
+        second_times(view(a, 1:2), second_bump!(a))
+    end
+    keyword = let a = copy(x)
+        second_times_keyword(view(a, 1:2); t = second_bump!(a))
+    end
+    nested = let a = copy(x)
+        second_times(view(a, 1:2), second_times(a, second_bump!(a)))
+    end
+    dotted = let a = copy(x)
+        sum(a .+ second_bump!(a))
+    end
+    in_tuple = let a = copy(x), t = (a, second_bump!(a))
+        sum(t[1]) + t[2]
+    end
+    in_record = let a = copy(x), r = (; p = view(a, 1:2), q = second_bump!(a))
+        sum(r.p) + r.q
+    end
+    broadcast = let a = copy(x), b = copy(x)
+        sum(max.(a, second_bump!(a))) + sum(max.(2 .* a, second_bump!(b)))
+    end
+    added = let a = copy(x)
+        a .+= second_bump!(a)
+        sum(a)
+    end
+    entry_added = let a = copy(x)
+        a[1] += second_bump!(a)
+        a[2:3] .+= second_bump!(a)
+        sum(a)
+    end
+    index = let a = copy(x)
+        a[Int(second_bump!(a)) - 9] + 100 * a[end - Int(second_bump!(a)) + 14]
+    end
+    # The body of a function reads its array after the arguments.
+    in_body = let a = copy(x), f = i -> a[1] + i
+        f(second_bump!(a)) + 100 * (w -> a[1] + w)(second_bump!(a))
+    end
+    in_block = let a = copy(x), b = 2 .* x
+        second_calls_both(b, second_bump!(a)) do p, q
+            sum(p) * sum(a) + q
+        end
+    end
+    # A new array and a number are taken as they were, and so is a name that gets
+    # another array.
+    value = let a = copy(x)
+        second_times(a .* 1, second_bump!(a)) + 1000 * (a[1] + second_bump!(a))
+    end
+    rebound = let a = copy(x)
+        second_times(a, (a = 2 .* a; 1.0)) + 100 * sum(a)
+    end
+end
+@testset "jax_source: an argument that a later one writes into" begin
+    native = second_compared(jax_second_ordered, [1.0, 3.0, 4.0])
+    @test native.name == 121.0
+    @test native.part == 66.0
+    @test native.added == 44.0
+    @test native.index == 604.0
+    @test native.rebound == 1608.0
+end
+
+# What a method fills in, and loops whose two names are views of one array.
+@traceable second_default_read(a; b = a) = begin a .+= 1; sum(b) end
+@traceable second_default_part(a; b = view(a, 1:2)) = begin a .+= 1; sum(b) end
+@traceable second_early(a, k) = begin k == 1 && return a; copy(a) end
+@traceable second_index!(k) = begin k .+= 1; 1.0 end
+@kernel jax_second_filled(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    keyword = let a = copy(x)
+        second_default_read(a) + 100 * sum(a)
+    end
+    keyword_given = let a = copy(x), c = 2 .* x
+        second_default_read(a; b = c) + 100 * sum(a)
+    end
+    part = let a = copy(x)
+        second_default_part(a) + 100 * sum(a)
+    end
+    fused = let a = copy(x)
+        sum(a .* 2 .+ second_bump!(a))
+    end
+    index_first = let a = copy(x), k = map(v -> 1, x)
+        a[k[1]] += second_index!(k)
+        a[1] + 100 * a[2] + 1000 * k[1]
+    end
+    neighbours = let a = copy(m)
+        for i in 2:3
+            p = view(a, i - 1, :)
+            q = view(a, i, :)
+            q .+= p
+        end
+        a[3, 1] + 100 * a[3, 2]
+    end
+    both_elements = let r = [copy(x), 2 .* x], c = r[2], s = 0.0
+        for (e, t) in zip(c, c)
+            for (q, t) in zip(r, [2.0, 3.0])
+                q .*= t
+            end
+            s += e * t
+        end
+        s
+    end
+    # The index array is written, and the view is not used afterwards.
+    index_done = let a = copy(m), k = map(v -> 1, x), o = (; f = second_index!, n = 1), p = view(a, :, k[1])
+        s = sum(p)
+        s += o.f(k)
+        s + 100 * k[1]
+    end
+end
+@testset "jax_source: defaults and two views of one array" begin
+    native = second_compared(jax_second_filled, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.keyword == 1111.0
+    @test native.part == 1106.0
+    @test native.index_first == 2302.0
+    @test native.neighbours == 511.0
+    @test native.both_elements == 5512.0
+end
+
+# A statement of a kernel, with a function that reads its input or writes into it.
+@kernel jax_second_statement_reads(x::Vector{Float64}) = begin
+    z = 2 .* x
+    s = let g = second_scaling(2.0)
+        g(z)
+    end
+    y = s + sum(z)
+end
+@kernel jax_second_statement_writes(x::Vector{Float64}) = begin
+    z = 2 .* x
+    s = let g = second_filling(2.0)
+        g(z)
+    end
+    y = s + sum(z)
+end
+@testset "jax_source: a kernel's statement gives an input to such a function" begin
+    @test second_compared(jax_second_statement_reads, [1.0, 3.0, 4.0]).y == 48.0
+    err = try jax_source(jax_second_statement_writes; want = :y) catch e; e end
+    @test err isa JAXEmissionError
+    @test occursin("passes `z` to a local function that writes into it", sprint(showerror, err))
+end
+# The call that writes gives its result to the name that it wrote through.
+@traceable second_twice!(u) = begin u .+= 1; 2 .* u end
+@traceable second_total!(u) = begin u .+= 1; sum(u) end
+@kernel jax_second_rebound(x::Vector{Float64}) = begin
+    array = let a = copy(x), b = a
+        b = second_twice!(b)
+        sum(b) + 100 * sum(a)
+    end
+    number = let a = copy(x), b = a
+        b = second_total!(b)
+        b + 100 * sum(a)
+    end
+    parts = let a = copy(x), s = 0.0
+        for k in 1:2
+            b = view(a, k:k+1)
+            b = second_total!(b)
+            s += b
+        end
+        s + 100 * sum(a)
+    end
+    pair = let a = copy(x), b = a, c = 2 .* x
+        (b, c) = (second_twice!(b), second_twice!(c))
+        sum(b) + 100 * sum(a) + 1000 * sum(c)
+    end
+    scope = let a = copy(x), b = a
+        let b = second_total!(b)
+            b + 100 * sum(a)
+        end
+    end
+    binding = let a = copy(x), b = a, b = second_total!(b)
+        b + 100 * sum(a)
+    end
+    branch = let a = copy(x), b = a
+        if sum(x) > 1
+            b = second_twice!(b)
+        end
+        sum(b) + 100 * sum(a)
+    end
+end
+@testset "jax_source: a call that writes, and whose result takes the name" begin
+    native = second_compared(jax_second_rebound, [1.0, 3.0, 4.0])
+    @test native == (; array = 1122.0, number = 1111.0, parts = 1216.0, pair = 39122.0, scope = 1111.0,
+                     binding = 1111.0, branch = 1122.0)
+end
+
+# A name that a loop's body declares `local` is another one than that outside it.
+@kernel jax_second_loop_locals(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    view_written = let a = copy(m)
+        for k in 1:2
+            local v = view(a, :, k)
+            v .+= k
+        end
+        vec(a)
+    end
+    array_kept = let a = copy(m), v = copy(x)
+        for k in 1:2
+            local v = view(a, :, k)
+            v .+= 1
+        end
+        sum(a) + 10 * sum(v)
+    end
+    view_kept = let a = copy(m), v = view(a, :, 1)
+        for k in 1:2
+            local v = view(a, :, 2)
+            v .+= k
+        end
+        a[:, 1] .+= 1
+        sum(v)
+    end
+    written = let a = copy(x), d = a
+        for k in 1:2
+            local b = a
+            b .+= 1
+        end
+        sum(d)
+    end
+    in_a_list = let r = [copy(x), copy(x)], a = copy(x)
+        for k in 1:2
+            local a = k .* x
+            r[k] = a
+        end
+        r[1] .+= 1
+        sum(r[2]) + sum(a)
+    end
+    result = let a = copy(x), d = a, s = 0.0
+        for k in 1:2
+            local q = second_bump!(a)
+            s += q
+        end
+        s + 10 * sum(d)
+    end
+    a_function = let a = copy(x), f = i -> a[1] + i, s = 0.0
+        for k in 1:2
+            local f = i -> 2.0 * i
+            a .+= 1
+            s += f(k)
+        end
+        s + 10 * f(1.0)
+    end
+    in_a_while = let a = copy(x), f = i -> a[1] + i, s = 0.0, k = 0
+        while k < 2
+            k += 1
+            local f = i -> 2.0 * i
+            a .+= 1
+            s += f(k)
+        end
+        s + 10 * f(1.0)
+    end
+end
+@testset "jax_source: names that a loop's body declares local" begin
+    native = second_compared(jax_second_loop_locals, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.array_kept == 102.0
+    @test native.view_kept == 14.0
+    @test native.written == 14.0
+    @test native.a_function == native.in_a_while == 46.0
+end
+
+# A loop that fills a view gives the array its entries back after the last step,
+# unless something in the loop reads the array: here by a name that is not `a`.
+@traceable second_read_by(f, i) = f(i)
+@kernel jax_second_view_fills(x::Vector{Float64}, m::Matrix{Float64}) = begin
+    renamed = let a = copy(m), f = i -> a[i, 1], g = f, v = view(a, :, 1)
+        for i in 2:3
+            v[i] = g(i - 1) + x[i]
+        end
+        sum(a)
+    end
+    given = let a = copy(m), f = i -> a[i, 1], v = view(a, :, 1)
+        for i in 2:3
+            v[i] = second_read_by(f, i - 1) + x[i]
+        end
+        sum(a)
+    end
+    in_a_record = let a = copy(m), o = (; p = a), v = view(a, :, 1)
+        for i in 2:3
+            v[i] = o.p[i-1, 1] + x[i]
+        end
+        sum(a)
+    end
+    second_name = let a = copy(m), b = a, v = view(a, :, 1)
+        for i in 2:3
+            v[i] = b[i-1, 1] + x[i]
+        end
+        sum(a) + 100 * sum(b)
+    end
+end
+@testset "jax_source: loops that fill a view of an array they read" begin
+    native = second_compared(jax_second_view_fills, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
+    @test native.renamed == native.given == native.in_a_record == 27.0
+    @test native.second_name == 2727.0
+end
+
+# Names that share nothing, or that nothing writes: no store is added, and none refused.
+@kernel jax_second_apart(x::Vector{Float64}) = begin
+    in_a_loop = let b = 2 .* x, c = 3 .* x, later = w -> view(w, 1:3), rows = [b, c]
+        for j in 1:2
+            c = later(b)
+        end
+        sum(b) + 10 * sum(c) + 100 * sum(rows[2])
+    end
+    merged = let c = 3 .* x, rows = [x .* i for i in 1:2], same = w -> w, rec = (; p = zeros(3), n = 1)
+        rec = merge(rec, (; p = c))
+        for j in 1:2
+            c = same(rows[1])
+        end
+        sum(c) + 10 * sum(rec.p)
+    end
+    reads = let a = copy(x), o = (; r = w -> sum(w), p = a)
+        o.r(o.p) + 10 * sum(a)
+    end
+    new_arrays = let r = [x .* i for i in 1:2]
+        second_each_row(w -> begin w .+= 1; sum(w) end, r)
+    end
+    numbers = let a = copy(x), b = 2 .* x
+        a[1:2] = b[2:3]
+        a .+= 1
+        sum(b) + 100 * sum(a)
+    end
+end
+@testset "jax_source: names that share nothing translate" begin
+    native = second_compared(jax_second_apart, [1.0, 3.0, 4.0])
+    @test (native.in_a_loop, native.merged, native.reads, native.numbers) == (2576.0, 248.0, 88.0, 2116.0)
+end
+
+# What a call leaves out is filled in once, where Julia fills it in, and in its order.
+@traceable second_default_sum!(u; b = u) = begin u .+= 1; sum(b) end
+@traceable second_default_order!(u, n, m; b = u) = begin s = sum(b); u .+= n; s + 10m end
+@traceable second_default_into!(out, u; w = u) = begin out .= 2 .* w; sum(out) end
+@traceable second_default_view!(u, k; b = view(u, 1:k)) = begin u .+= 1; sum(b) end
+@traceable second_default_by!(u; b = u, k = 1.0) = begin u .+= k; sum(b) end
+@traceable second_default_scaled!(u, n; k = 1.0, b = u) = begin u .+= n; k * sum(b) end
+@traceable second_next_record!(u) = begin u .+= 1; (; p = copy(u)) end
+@traceable second_keyword_back(u; b = 0) = b
+@traceable second_first_two(q) = begin u = q[1]; v = q[2]; u .+= 1; sum(v) end
+@traceable second_puts_scaled!(r, v) = begin r[1] = v; v = 2 .* v; r[2] = v; nothing end
+@kernel jax_second_filled_in(x::Vector{Float64}) = begin
+    order = let a = copy(x), k = 1.0; second_default_order!(a, k, (k = 5.0; k)) + sum(a) end
+    once = let a = copy(x), out = zero(x); second_default_into!(out, second_next_record!(a).p) + sum(a) end
+    computed = second_default_sum!(abs.(x))
+    renamed = let a = copy(x), g = second_default_sum!; g(a) + sum(a) end
+    part = let a = copy(x), n = 1; second_default_view!(a, n + 1) + sum(a) end
+    given = let a = copy(x); second_default_by!(a; k = 2.0) + sum(a) end
+    # A list of arrays of their own, some of them stored in a loop.
+    stored = let r = [copy(x), 2 .* x]
+        for k in 1:2
+            b = 3 .* x
+            r[k] = b
+        end
+        second_each_row(w -> begin w .+= 1; sum(w) end, r)
+    end
+    own = let q = [copy(x) for k in 1:2]; second_first_two(q) end
+    # A helper puts two arrays into the list under one name.
+    scaled = let a = copy(x), r = [copy(x), copy(x)]; second_puts_scaled!(r, a); second_first_two(r) end
+    # A loop gives every entry a new array, or puts one array at the first two places.
+    filled = let a = copy(x), r = [a, a]
+        for k in 1:2; r[k] = k .* x; end
+        second_first_two(r)
+    end
+    each = let a = copy(x), r = [a, a]
+        for k in eachindex(r); r[k] = r[k] .+ k .* x; end
+        second_first_two(r)
+    end
+    beside = let a = copy(x), r = [copy(x), 2 .* x, 3 .* x]
+        for k in 1:2; r[k] = a; end
+        r[3] .+= 1
+        sum(r[1]) + sum(r[3])
+    end
+    copies = let a = copy(x), r = [copy(a), a]
+        for k in 1:2; r[k] .+= k; end
+        sum(r[1]) + sum(r[end])
+    end
+    # `u` is `a` after its place in the list has another array, too.
+    replaced = let a = copy(x), r = [copy(x), a], u = r[2]
+        r[2] = 2 .* x
+        u .+= 1
+        sum(a) + sum(r[2])
+    end
+    # With a keyword, Julia reads the name `n` last.
+    later = let a = copy(x), n = 1.0; second_default_scaled!(a, n; k = (n = 5.0; 2.0)) end
+    # Another two places of a list or a tuple are the same.
+    others = let a = copy(x), b = 2 .* x, n = 2.0, t = (n, n, a, b), u = t[3], v = t[4]
+        u .+= 1
+        sum(v)
+    end
+    third = let a = copy(x), q = [a, a, 2 .* x], u = q[1], v = q[3]
+        u .+= 1
+        sum(v)
+    end
+    # A local function writes one field or one column, and another is read.
+    field = let st = (; q = copy(x), p = 2 .* x), e = o -> (w = o.q; w .+= 1; sum(o.p)), s = e(st)
+        s + sum(st.p)
+    end
+    scratch = let st = (; q = copy(x), p = 2 .* x), e = o -> (w = o.q; w .= 1; sum(w) + sum(o.p)), s = 0.0
+        for k in 1:2; s += e(st); end
+        s
+    end
+    column = let a = [x 2 .* x], f = w -> begin w .+= 1; sum(w) end, s = f(view(a, :, 1))
+        a[:, 2] .+= 1
+        s + sum(a[:, 2]) + a[1, 2] + sum(view(a, :, 2))
+    end
+    range = let a = copy(x), f = w -> begin w .+= 1; sum(w) end, s = f(view(a, 1:2)); s + a[3] end
+    # A name that a source may have.
+    named = let a = copy(x), argument_value = a
+        argument_value = second_default_sum!(argument_value)
+        argument_value + sum(a)
+    end
+    conjugated = let a = copy(x), q = conj(a); q .+= 1; sum(a) end
+    dropped = let a = reshape(copy(x), 3, 1), b = dropdims(a; dims = 2), c = real(b)
+        b .+= 1; c .*= 2; sum(a)
+    end
+end
+@testset "jax_source: what a call leaves out, and lists of arrays of their own" begin
+    native = second_compared(jax_second_filled_in, [1.0, 3.0, 4.0])
+    @test (native.order, native.once, native.computed, native.renamed) == (69.0, 33.0, 11.0, 22.0)
+    @test (native.part, native.given, native.own, native.dropped) == (17.0, 28.0, 8.0, 22.0)
+    @test (native.named, native.conjugated) == (22.0, 11.0)
+    @test (native.later, native.others, native.third) == (46.0, 16.0, 16.0)
+    @test (native.field, native.scratch, native.column, native.scaled) == (32.0, 38.0, 52.0, 16.0)
+    @test (native.filled, native.each, native.beside, native.replaced, native.range, native.copies) ==
+          (16.0, 24.0, 35.0, 27.0, 10.0, 25.0)
+end
+
+@traceable second_calls_default(f, a, b = a) = f(b)
+@traceable second_twins(u) = [u, u]
+@traceable second_twins_named(u) = begin w = u; [u, identity(w)] end
+@traceable second_default_back(u; b = u) = b
+@traceable second_calls_into(f, u; b = u) = begin f(u); sum(b) end
+@traceable second_puts_two!(r, v) = begin r[1] = v; r[2] = v; nothing end
+@traceable second_puts_each!(r, v) = begin for k in 1:2; r[k] = v; end; nothing end
+@traceable second_puts_keyword!(r; v) = begin r[1] = v; nothing end
+@traceable second_each_keyword(f; q) = begin s = f(q[1]); s + sum(q[2]) end
+@traceable second_first_and!(r, u) = begin r[1] .+= 1; u .*= 2; sum(r[2]) end
+@traceable second_puts!(r, a) = begin r[1] = a; nothing end
+@traceable second_repeats!(r) = begin r[2] = r[1]; nothing end
+@traceable second_field_read(st) = begin u = st.u; u .+= 1; sum(st.v) end
+@traceable second_field_handed(st) = begin st2 = st; second_field_read(st2) end
+@traceable second_calls_default_keyword(f, a; b = a) = f(b)
+@traceable second_calls_something(f, a) = f(something(a))
+@traceable second_calls_result(f, g) = f(g(1))
+@traceable second_calls_two(f, g, a) = f(a) + g(a)
+@testset "jax_source: a store through a name that no statement can follow is refused" begin
+    # Each `y` is one that JAX emission once gave the old values of an array.
+    refused(ex, message) = begin
+        spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}, m::Matrix{Float64}) = begin
+            y = $ex
+        end))
+        found = try
+            jax_source(spec; want = :y)
+            "translated"
+        catch e
+            e isa JAXEmissionError ? sprint(showerror, e) : rethrow()
+        end
+        @test (ex, occursin(message, found) ? message : found) == (ex, message)
+    end
+    halve = :(q -> begin
+        q .*= 0.5
+        sum(q)
+    end)
+    # The outer `b` is `a`, and has no name where the body's own `b` hides it.
+    hidden(ex) = refused(ex, "writes into an array that `b` shares, and `b` is read afterwards")
+    hidden(:(let a = copy(x), b = a; for k in 1:2; local b = copy(a); b .+= 1; a .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a; for k in 1:2; local b; b = copy(a); b .+= 1; a .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a; for k in 1:2; local b, d = copy(a), a; b .+= 1; d .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a; for i in 1:2, j in 1:2; local b = copy(a); b .+= 1; a .+= j; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a, k = 0; while k < 2; k += 1; local b = copy(a); a .+= sum(b); end; sum(b) end))
+    hidden(:(let a = copy(x), b = a, k = 0
+        while k < 3; k += 1; local b = copy(a); if k == 2; a .+= 5; break; end; b .+= 1; end; sum(b) end))
+    hidden(:(let a = copy(x), b = a
+        for k in 1:3; local b = copy(a); if k == 2; a .+= 5; continue; end; b .+= 1; end; sum(b) end))
+    # The condition of the loop reads the outer one.
+    hidden(:(let a = copy(x), b = a; while b[1] < 3; local b = copy(a); b .+= 1; a .+= 1; end; sum(a) end))
+    # A list that holds one array twice.
+    refused(:(let a = copy(x), r = [a, a]; s = map($halve, r); sum(s) end), "writes into an array that `r` holds too")
+    refused(:(let a = copy(x), r = [a for i in 1:2]; s = map($halve, r); sum(s) end), "writes into an array that `r` holds too")
+    refused(:(let a = copy(x), r = [a, a], s = 0.0; for q in r; q .*= 0.5; s += sum(q); end; s end),
+            "writes into an array that `r` shares")
+    refused(:(let r = [copy(x), 2 .* x], q = [r[2], r[1]], s = 0.0
+        for (p, z) in zip(r, q); p .*= 0.5; s += sum(z); end; s end), "writes into an array that `z` shares")
+    # A record may hold it twice, too.
+    refused(:(let a = copy(x), b = a, st = (; p = a, q = b); second_two_fields!(b, st) end),
+            "this call gives the function as `st` too")
+    # The names share an array or not, as the data are.
+    refused(:(let a = copy(x), b = sum(x) > 0 ? a : copy(a); s = second_add_sum!(a, b); s + sum(a) end),
+            "this call gives the function as `v` too")
+    refused(:(let a = copy(x), b = 2 .* x, f = t -> t ? a : b; q = f(sum(x) > 0); q .+= 1; sum(a) + sum(b) end),
+            "writes into an array that `a` shares")
+    refused(:(let a = copy(x); second_of_rest!(a, a, x) end), "this call gives the function as `vs` too")
+    refused(:(let a = copy(x); second_by_default!(a; v = a) end), "write that argument out")
+    # Local functions hand no array back.
+    refused(:(let a = copy(x), f = (u, v) -> begin u .+= 1; sum(v) end; f(a, a) end),
+            "gives a local function one array under two names")
+    refused(:(let a = copy(x), f = u -> begin u .+= 1; sum(a) end; f(a) end),
+            "gives a local function one array under two names")
+    refused(:(let a = copy(x), f = w -> begin w .+= 1; sum(w) end; second_use(f, a) end),
+            "passes `u` to a local function that writes into it")
+    refused(:(let a = copy(x), f = w -> begin w .+= 1; sum(w) end; s = second_only_calls(f, a); s + sum(a) end),
+            "passes `a` to a local function that writes into it")
+    refused(:(let a = copy(m), f = w -> begin w .+= 1; sum(w) end; s = f(view(a, :, 1)); s + sum(a) end),
+            "writes into an array that `a` shares")
+    refused(:(let a = copy(x), f = k -> a; second_grow!(f); sum(a) end), "writes into an array that `f` shares")
+    # `a` means another array where the function is called (`_jax_current_functions`).
+    refused(:(let a = copy(x), f = i -> a[i], s = 0.0; a .+= 1; let a = 5 .* x; s = f(1) + a[1]; end; s end),
+            "the local function `f` reads `a`, which changes after `f` is made")
+    # So for a function under another name, in a record, made by another function,
+    # called where it is written, or called by one that is.
+    lost(ex) = refused(ex, "passes `a` to a local function that writes into it")
+    write = :(w -> begin w .= 0.0; 1.0 end)
+    lost(:(let a = copy(x), f = $write, g = f; s = g(a); s + sum(a) end))
+    lost(:(let a = copy(x), o = (; f = $write); s = o.f(a); s + sum(a) end))
+    lost(:(let a = copy(x), o = (; f = $write); s = second_only_calls(o.f, a); s + sum(a) end))
+    lost(:(let a = copy(x), g = second_filling(2.0); s = g(a); s + sum(a) end))
+    lost(:(let a = copy(x), g = second_filling(2.0); s = second_only_calls(g, a); s + sum(a) end))
+    lost(:(let a = copy(x), g = second_filling(2.0); s = second_calls_by_keyword(a; f = g); s + sum(a) end))
+    lost(:(let a = copy(x); s = second_only_calls(second_filling(2.0), a); s + sum(a) end))
+    lost(:(let a = copy(x), g = let c = 2.0; w -> begin w .= c; 1.0 end end; s = g(a); s + sum(a) end))
+    lost(:(let a = copy(x), h = c -> (w -> begin w .= c; 1.0 end), g = h(1.0); s = g(a); s + sum(a) end))
+    lost(:(let a = copy(x); s = $write(a); s + sum(a) end))
+    lost(:(let a = copy(x), g = second_filling(2.0), f = w -> g(w); s = f(a); s + sum(a) end))
+    lost(:(let a = copy(x), g = second_filling(2.0), f = i -> a[i]; g(a); f(1) end))
+    refused(:(let a = copy(x); (u, v) -> begin u .+= 1; sum(v) end; ((u, v) -> begin u .+= 1; sum(v) end)(a, a) end),
+            "gives a local function one array under two names")
+    # A function that a helper is given and calls under a name of its own.
+    for helper in (:second_renames, :second_in_record, :second_in_tuple, :second_later)
+        refused(:(let a = copy(x); $helper($write, a) end), "to a local function that writes into it")
+    end
+    # Two calls in one statement, of which one writes.
+    lost(:(let a = copy(x), o = (; f = $write, g = w -> sum(w)); s = o.f(a) + o.g(a); s + sum(a) end))
+    # The function reads around it what it is given.
+    twice = "gives a local function one array under two names"
+    refused(:(let a = copy(x), f = u -> begin u .+= 1; sum(a) end; second_only_calls(f, a) end), twice)
+    refused(:(let a = copy(x), o = (; f = u -> begin u .+= 1; sum(a) end); o.f(a) end), twice)
+    # A list or a record that holds one array twice, whose entries are written in turn.
+    refused(:(let a = copy(x), r = [a, a]; second_each_row(w -> begin w .+= 1; sum(w) end, r) end), twice)
+    refused(:(let a = copy(x), r = [a, a], f = w -> begin w .+= 1; sum(w) end; second_each_row(f, r) end), twice)
+    # The buffer may be the array, or is read as well.
+    refused(:(let a = copy(x); s = second_buffer_and((w, v) -> begin v .+= 1; sum(w) end, a); s + sum(a) end),
+            "writes into an array that `a` holds too")
+    refused(:(let a = copy(x); s = second_only_calls(w -> begin w .+= 1; sum(w) end, a); s + sum(a) end),
+            "writes into an array that `a` holds too")
+    # The passes of a loop write one column, or another one is read.
+    for part in (:(view(a, :, 1)), :(view(a, :, j)))
+        refused(:(let a = copy(m), f = w -> begin w .+= 1; sum(w) end, s = 0.0, j = 1
+            for k in 1:2; s += f($part); end; s end), "writes into an array that `a` shares")
+    end
+    refused(:(let a = copy(m), f = w -> begin w .+= 1; sum(w) end, s = 0.0
+        for k in 1:2; s += f(view(a, :, k)) + a[1, 2]; end; s end), "writes into an array that `a` shares")
+    refused(:(let a = copy(m), f = w -> begin w .+= 1; sum(w) end, s = 0.0
+        for i in 1:2, k in 1:2; s += f(view(a, :, k)); end; s end), "writes into an array that `a` shares")
+    # The index of a view, written by a function that hands it back.
+    refused(:(let a = copy(m), k = map(v -> 1, x), o = (; f = second_next!, n = 1), p = view(a, :, k[1])
+        o.f(k); p .+= 1; sum(a[:, 1]) end), "from which the index of a view was read")
+    # A keyword that the function writes, and that shares an array.
+    refused(:(let a = copy(m), p = view(a, :, 1); s = second_writes_keyword!(p; v = a); s + sum(a) end),
+            "writes its argument `v` in place")
+    # One name that is a view of the one field or of the other.
+    refused(:(let st = (; p = copy(m), q = copy(m)), v = view(st.p, :, 1)
+        if sum(x) > 0; v = view(st.p, :, 1); else; v = view(st.q, :, 1); end
+        v .+= 1; sum(st.p) + 10 * sum(st.q) end), "writes into an array that `st` shares")
+    # What a helper gives the function may be the array: a default, or the result of
+    # another function.
+    add = :(w -> begin w .+= 1; sum(w) end)
+    for call in (:(second_calls_default(f, a)), :(second_calls_something(f, a)), :(second_calls_result(f, g)))
+        lost(:(let a = copy(x), f = $add, g = i -> a; s = $call; s + sum(a) end))
+    end
+    refused(:(let a = copy(x), f = $add; s = second_calls_default_keyword(f, a); s + sum(a) end),
+            "`second_calls_default_keyword(f, a, b = a)` gives a local function one array under two names")
+    refused(:(let a = copy(x), b = second_early(a, 1); b .= 2.0; sum(a) end), "writes into an array that `a` shares")
+    # Two functions, of which each writes the array.
+    lost(:(let a = copy(x), f = $add, g = w -> begin w .*= 2; sum(w) end; s = second_calls_two(f, g, a); s + sum(a) end))
+    # Lists that hold one array at two places.
+    for list in (:([a, vec(a)]), :([a, b][[1, 1]]))
+        refused(:(let a = copy(x), b = 2 .* x, r = $list; second_each_row($add, r) end), twice)
+    end
+    for fill_list in (:(r[2:3] = r[1:2]), :(second_repeats!(r)), :(r[1:2] = fill(copy(x), 2)))
+        refused(:(let r = [copy(x), 2 .* x, 3 .* x]; $fill_list; second_each_row($add, r) end), twice)
+    end
+    refused(:(let a = copy(x), r = [a, something(a)]; second_each_row($add, r) end), twice)
+    # What a store puts into a list.
+    refused(:(let p = [copy(x), 2 .* x], r = [3 .* x, 4 .* x, 5 .* x]; r[1:2] = p; r[1] .+= 1; sum(p[1]) end),
+            "writes into an array that `p` shares")
+    refused(:(let a = copy(x), r = [copy(x), 2 .* x]; second_puts!(r, a); r[1] .+= 1; sum(a) end),
+            "writes into an array that `a` shares")
+    # One argument that holds one array twice.
+    for helper in (:second_field_read, :second_field_handed)
+        refused(:(let a = copy(x), st = (; u = a, v = a); $helper(st) end),
+                "this call gives the function as `st` too")
+    end
+    # The store that this takes has no translation.
+    refused(:(let c = 3 .* x, r = [c, 2 .* x]; second_first_and!(r, c) end), "this call gives the function as `u` too")
+    # The index is read from the array that is written.
+    refused(:(let a = map(v -> 1, x), v = view(a, a[1]:2); a .+= 1; sum(v) end), "writes into an array that `v` shares")
+    # A record that holds the function and the array.
+    own = :((; f = $add, p = a))
+    refused(:(let a = copy(x), o = $own; s = o.f(o.p); s + sum(a) end), "passes `a` to a local function that writes into it")
+    refused(:(let a = copy(x), o = $own; o = o.f(o.p); o + sum(a) end), "passes `a` to a local function that writes into it")
+    refused(:(let a = copy(x), f = $add, b = a; b = f(b); b + sum(a) end), "passes `b` to a local function that writes into it")
+    # A local function writes a field through a name of its own.
+    for body in (:(v = o.p; v .+= 1; nothing), :(v = view(o.p, 1:2); v .= 0; nothing))
+        refused(:(let a = copy(x), f = o -> begin $(body.args...) end; f((; p = a)); sum(a) end),
+                "writes into an array that `a` shares")
+    end
+    # A list that holds one array twice, given to a function as it is or by keyword.
+    both = "this call gives the function as `v` too"
+    refused(:(let a = copy(x), q = [a for k in 1:2]; second_first_two(q) end), both)
+    refused(:(let a = copy(x), q = [a, a]; second_first_two(q) end), both)
+    refused(:(let a = copy(x), f = q -> begin u = q[1]; u .+= 1; sum(q[2]) end; f([a, a]) end), twice)
+    refused(:(let f = w -> [w, w], q = f(copy(x)); second_each_row($add, q) end), twice)
+    refused(:(let a = copy(x); second_each_keyword($add; q = [a, a]) end), twice)
+    refused(:(let q = second_twins(copy(x)), u = q[1], v = q[2]; u .+= 1; sum(v) end), "writes into an array that `v` shares")
+    refused(:(let q = second_twins(copy(x)); second_first_two(q) end), both)
+    # The field or the column itself is read, or all of it.
+    for read in (:(sum(st.q)), :(e(st)))
+        lost_field = :(let st = (; q = copy(x), p = 2 .* x), e = o -> (w = o.q; w .+= 1; sum(w)); e(st) + $read end)
+        refused(lost_field, "passes `st` to a local function that writes into it")
+    end
+    for read in (:(sum(a[:, 1])), :(sum(a)), :(a[2, 1]), :(sum(view(a, :, 1))), :(sum(a[1, :])))
+        refused(:(let a = copy(m), f = $add, s = f(view(a, :, 1)); s + $read end), "writes into an array that `a` shares")
+    end
+    # The list has a second name, or takes its own entry.
+    for body in (:(for (i, q) in pairs(r); q .+= i; end), :(r[1] .+= 1))
+        refused(:(let a = copy(x), v = [a, a], r = v; a = 2 .* x; $body; sum(r[2]) end), "writes into an array that `r` shares")
+    end
+    refused(:(let r = [copy(x), 2 .* x]; r[2] = r[1]; second_each_row($add, r) end), twice)
+    # A helper puts the array into a list.
+    refused(:(let a = copy(x), r = [zero(x) for k in 1:2]; second_puts!(r, a); a .+= 1; sum(r[1]) end),
+            "writes into an array that `r` shares")
+    refused(:(let a = copy(x), r = [copy(x), copy(x)]; second_puts_keyword!(r; v = a); a .+= 1; sum(r[1]) end),
+            "writes into an array that `r` shares")
+    # A helper gives a keyword back, or its default, or has one that a function writes.
+    for call in (:(second_keyword_back(x; b = a)), :(second_default_back(a)))
+        refused(:(let a = copy(x), q = $call; q .+= 1; sum(a) end), "writes into an array that `a` shares")
+    end
+    refused(:(let a = copy(x); second_calls_into(a) do w; w .+= 1; nothing end end), "gives a local function one array under two names")
+    # A helper puts one array at two places, or gives a list that has one.
+    for put in (:second_puts_two!, :second_puts_each!)
+        refused(:(let a = copy(x), r = [copy(x), 2 .* x]; $put(r, a); second_first_two(r) end), both)
+    end
+    for q in (:(second_twins(copy(x))), :(second_twins_named(copy(x))))
+        refused(:(let q = $q; q[1] .+= 1; sum(q[2]) end), "writes into an array that `q` shares")
+    end
+    # The place that is written may be either of the two.
+    for k in (:end, :n)
+        refused(:(let a = copy(x), r = [a, a], n = 2; r[$k] .+= 1; sum(r[1]) end), "writes into an array that `r` shares")
+    end
+    # `r[1]` is the array that the next pass of the loop writes, too.
+    refused(:(let a = copy(x), r = [copy(x), 2 .* x]
+        for k in 1:2; r[k] = a; a .+= 1; end
+        sum(r[1])
+    end), "writes into an array that `r` shares")
+    refused(:(let a = copy(x), r = [copy(x), 2 .* x]
+        for k in 1:2; r[k] = a; end
+        second_first_two(r) end), both)
+    # The call does not show that the function has a default.
+    refused(:(let a = copy(x), o = (; f = second_default_sum!); o.f(a) end), "leaves out the keyword `b`")
+    refused(:(let a = copy(x), o = (; k = 2.0); second_default_by!(a; o...) end), "the keyword argument `o...`")
+    @test second_compared(jax_second_handed_on, [1.0, 3.0, 4.0]).y == 11.0 .+ [2.0, 6.0, 8.0]
 end
