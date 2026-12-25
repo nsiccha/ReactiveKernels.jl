@@ -136,6 +136,10 @@ plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
     args = Any[whole!(b, a) for a in args]
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
+    if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol
+        total = sum_in_the_loop!(b, only(args))
+        total === nothing || return total
+    end
     # What a dot makes of a triangle depends on the numbers. Its entries as a plain
     # matrix are the same numbers and always give a plain matrix.
     dotted && (!b.forward || any(a -> is_active(b, a), args)) && (args = plain!(b, args))

@@ -5,8 +5,18 @@
 - `gradient_kernel` takes plates, `plate(xs...) do … end` and `@plate for`: cells
   that compute with numbers, read outer numbers and arrays by an index of their own
   (`effect[group[i]]`), and share work, which runs only if the plate has a cell. A
-  plate that no gradient flows through can be any plate. In the others a cell's own
-  lazy branch, an entry of a matrix, a plate inside a cell and rows are refused.
+  plate that no gradient flows through can be any plate.
+- Plates whose cells decide a branch for themselves, read entries of matrices, run
+  over rows of data of one or several lengths, or contain another plate. Only the
+  side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
+  give an array are refused. In any plate, also in one without an array, which has a
+  single cell, a statement with a loop cannot call a function with a loop.
+- `sum(x)` of an array that a loop fills is added up in that loop, and the array is
+  not made if nothing else reads it. The last digits of such a sum can change.
+- A branch that all cells of such a plate share comes out of its loop: one loop for
+  each side.
+- A dotted call of a function in which each entry decides a branch, also where a side
+  can throw, such as the log density of a normal law with a scale for each row.
 - A called function that writes into an array it is given is refused, whatever its
   name. The function's own code is read for it, with all that it calls; a function
   of Julia's or of its standard library counts as writing if its name ends in `!`,
@@ -73,6 +83,9 @@
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.
+- A loop can call a function that has a loop itself. If a gradient computes a power
+  whose exponent is a variable, such as `x^k`, `prepare_nonallocating` may throw for
+  now ("deepcopy of Modules"); `prepare` works and allocates.
 - `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
   gradient flows through `x`.
 

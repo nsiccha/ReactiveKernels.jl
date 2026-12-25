@@ -97,6 +97,9 @@ end
 @kernel normal_dotted(q::V, X::Matrix{Float64}, y::V) = begin
     lp = sum(normal_score.(y, X * q, q[1]))
 end
+@kernel normal_dotted_scales(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(normal_score.(y, q[1], exp.(X * q)))
+end
 @kernel normal_in_cells(q::V, X::Matrix{Float64}, y::V) = begin
     mu = X * q
     cells = plate(y, mu) do yi, mi

@@ -11,7 +11,8 @@ chooses between finished derivatives, as only that of the arm that is taken has
 to be a number.
 """
 function each_entry!(body, b::Builder, ref, args, entries)
-    # Julia takes a tuple or a `Ref` under a dot apart in its own way.
+    # Julia takes a tuple or a `Ref` under a dot apart in its own way. This check stays the
+    # first: `for_each_entry!` tries a loop only for what has passed it.
     all(a -> (T = atom_type(b, a); is_array(T) || is_number(T) || T <: Union{Type,Function}), args) ||
         refuse(show_call(ref, true), " runs over something that is neither a number nor an array")
     cell = Builder(b.mod, b.types, copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
@@ -110,7 +111,7 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
         if s isa Statement
             any(a -> is_array(atom_type(cell, a)), s.args) && refuse("an array inside a function that runs over entries")
             chosen && can_throw(cell, s) &&
-                refuse("a branch inside a function that runs over entries, where ", show_call(s.ref, false), " can throw")
+                refuse_without_loop("a branch inside a function that runs over entries, where ", show_call(s.ref, false), " can throw")
             operands = Any[here(a) for a in s.args]
             if s.f === getindex && operands[1] isa Parts
                 meaning[s.name] = part(operands...)

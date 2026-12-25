@@ -68,11 +68,11 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     length(open) < 100 || refuse(show_call(ref, dotted), " is called from within 100 other calls")
     task_local_storage(OPEN_CALLS, (open..., key)) do
         try
-            dotted ? each_entry!((cell, operands) -> opened_body!(cell, f, source, operands, entries), b, ref, args, entries) :
+            dotted ? for_each_entry!((cell, operands) -> opened_body!(cell, f, source, operands, entries), b, ref, args, entries) :
                 opened_body!(b, f, source, args, types)
         catch e
             e isa GradientError || rethrow()
-            refuse("in ", show_call(ref, dotted), ": ", e.message)
+            refuse_inside(e, "in ", show_call(ref, dotted), ": ")
         end
     end
 end

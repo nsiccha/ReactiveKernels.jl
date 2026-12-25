@@ -368,11 +368,6 @@ end
     @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
     @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
     @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
-    # Over all entries at once, `log` would also run for those that do not take its
-    # side of the branch, and throw where Julia does not.
-    for kernel in (Laws.normal_dotted, Laws.normal_in_cells)
-        @test_throws "where `log` can throw" gradient_kernel(kernel; active = :q)
-    end
 end
 
 @testset "calls: refused for writing into an array it is given, $name" for name in (keys(In64.WRITING_CALLS)..., keys(In64.WRITING_JULIAS)...,
@@ -410,9 +405,13 @@ end
     end
 end
 @testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),
-        (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]))
+        (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
+        # One side of the law's branch can throw: a loop runs only the one that is taken.
+        (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
     kernel = getglobal(Laws, name)
     for observed in (y, y[1:1], y[1:0]), q in ([1.5, 0.75], [0.6, 2.0])
+        # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
+        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
