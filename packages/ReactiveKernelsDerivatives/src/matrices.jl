@@ -593,14 +593,14 @@ function give_outer_factors!(w::Sweep, s::Statement, c)
     x, row = s.args
     d = get(b.definitions, row, nothing)
     d isa Statement && d.f in (adjoint, transpose) || refuse("a vector times a ", atom_type(b, row))
-    y, C = only(d.args), filled!(b, s.name, c)
+    y, C = only(d.args), with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c))
     is_active(b, x) && give!(w, x, write!(b, *, C, y))
     is_active(b, y) && give!(w, y, write!(b, transposed_times, C, x))
 end
 function array_rule!(w::Sweep, ::typeof(transposed_times), s::Statement, c)
     b = w.b
     A, x = s.args
-    c = filled!(b, s.name, c)
+    c = with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c))
     is_active(b, x) && give!(w, x, write!(b, *, A, c))
     is_structured(atom_type(b, A)) && return give_outer!(w, A, 1, x, c)
     is_active(b, A) && give!(w, A, over_entries!(b, *, x, write!(b, transpose, c)))
@@ -610,14 +610,14 @@ function array_rule!(w::Sweep, ::typeof(shifted), s::Statement, c)
     A, shift = s.args[1:2]
     give!(w, A, c)
     is_active(b, shift) || return
-    is_number(atom_type(b, c)) || return give!(w, shift, write!(b, tr, c))
+    is_number(atom_type(b, c)) || return give!(w, shift, write!(b, tr, with_bits!(b, b.types[shift], c)))
     T, count = b.types[shift], write!(b, size, A, 1)
     give!(w, shift, counted!(b, T, times!(b, T, c, count), count))
 end
 function array_rule!(w::Sweep, ::typeof(scaled_unit), s::Statement, c)
     b = w.b
     _, rows, columns, shift = s.args
-    is_number(atom_type(b, c)) || return give!(w, shift, write!(b, diagonal_sum, c))
+    is_number(atom_type(b, c)) || return give!(w, shift, write!(b, diagonal_sum, with_bits!(b, b.types[shift], c)))
     T, count = b.types[shift], write!(b, min, rows, columns)
     give!(w, shift, counted!(b, T, times!(b, T, c, count), count))
 end
@@ -633,7 +633,7 @@ array_rule!(w::Sweep, ::Type{Diagonal}, s::Statement, c) =
 below_diagonal(b::Builder, s::Statement) = atom_type(b, only(s.args)) <: AbstractVector ? only(s.args) :
     refuse("`Diagonal` of a ", atom_type(b, only(s.args)))
 array_rule!(w::Sweep, ::Union{Type{Symmetric},Type{Hermitian},typeof(from_lower)}, s::Statement, c) =
-    give_update!(w, first(s.args), add_folded!, c, QuoteNode(triangle_of(s)))
+    give_update!(w, first(s.args), add_folded!, with_bits!(w.b, eltype(w.b.types[s.name]), c), QuoteNode(triangle_of(s)))
 # Only `diagonal` reads it, so nothing of `c` lies outside the triangle.
 array_rule!(w::Sweep, ::typeof(stored_triangle), s::Statement, c) = give!(w, only(s.args), c)
 array_rule!(w::Sweep, ::typeof(checked_symmetric), s::Statement, c) = give!(w, only(s.args), c)
@@ -693,7 +693,7 @@ function array_rule!(w::Sweep, ::typeof(\), s::Statement, c)
     atom_type(b, A) <: Triangle || refuse("a solve with a ", atom_type(b, A))
     F, k = factor_below(b, A), multiple_of(b, c, s.name)
     if F === nothing || k === nothing || !is_active(b, F)
-        y_bar = write!(b, \, write!(b, transpose, A), filled!(b, s.name, c))
+        y_bar = write!(b, \, write!(b, transpose, A), with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c)))
         give!(w, y, y_bar)
         return give_outer!(w, A, -1, y_bar, s.name)
     end
@@ -716,7 +716,7 @@ function array_rule!(w::Sweep, ::typeof(solve_factored), s::Statement, c)
     # In `dot(y, C \ y)` the second solve would give the first one's result again.
     k = multiple_of(b, c, y)
     if k === nothing
-        y_bar = write!(b, solve_factored, C, filled!(b, s.name, c))
+        y_bar = write!(b, solve_factored, C, with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c)))
         give!(w, y, y_bar)
         is_active(b, C) || return
         A, uplo = factorized(b, C)

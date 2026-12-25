@@ -86,6 +86,10 @@
   `Inf` instead of 1 at -720, where Enzyme has `NaN`. `log(w / exp(x))` has `Inf` instead
   of 1 in `w` at `x = 720`, as with Enzyme. `sqrt(w / exp(x))`, whose value is 0 at
   `x = 800` for `w = 1e-300`, has slope 0 instead of 9.6e-25 in `w`, as with Enzyme.
+- Data of 32 bits beside parameters of 64 keep the digits of 64 bits on the way back.
+  `sum(w .* (v .* q))` had the slope `w .* v` in 32 bits: off by up to 7e-8, and infinite
+  where the product is beyond 3e38. The same went for quotients, sums, products with a
+  matrix, and slopes that square the data, as that of `atan.(q, v)` does.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.

@@ -4,12 +4,14 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
+using LinearAlgebra: LowerTriangular
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module Shorter
 using ReactiveKernels
 using ReactiveKernels: _rk_logrising as logrising
 using LogExpFunctions: logaddexp, logistic
+using LinearAlgebra: I, LowerTriangular, Symmetric
 const V = Vector{Float64}
 @kernel scaled(q::V, y::V) = begin
     z = (y .- q[1]) ./ exp(q[2])
@@ -98,6 +100,35 @@ end
 @kernel two_types(q::V, p::Vector{Float32}, w::Vector{Float32}, z::V) = begin
     lp = sum(ifelse.(z .> 0, q .* w, q .* z))
 end
+# Data of 32 bits beside parameters of 64. The kernel computes each of these with the
+# 64 bits of `q`, and the way back meets two values of the data.
+const W, W2 = Vector{Float32}, Matrix{Float32}
+const BY_DATA = Dict{Symbol,KernelSpec}(name => KernelSpec(
+    :($name(q::V, w::W, v::W, X::W2) = begin lp::Float64 = $body end); mod = @__MODULE__)
+    for (name, body) in (
+        :product => :(sum(w .* (v .* q))),
+        :square => :(sum(w .* (w .* q))),
+        :quotient => :(sum(w .* (q ./ v))),
+        :below => :(sum(w .* (q[1] .* v ./ q[2]))),
+        :added => :(sum(w .* q) + sum(v .* q)),
+        :taken_off => :(sum(w .* q) - sum(v .* q)),
+        :summed => :(sum(w .* q[1]) + sum(v .* q[2])),
+        :whole_number => :(sum(w .* (3 .* q))),
+        :matrix => :(sum(w .* (X * q))),
+        :matrix_and_product => :(sum(w .* (X * (v .* q)))),
+        :row => :(sum(w .* (q .* v'))),
+        :rows => :(sum(X .* (q .+ v'))),
+        :columns => :(sum(X .* (v .+ q'))),
+        :table => :(sum(w .* atan.(q, v))),
+        :exponent => :(sum(v .^ q)),
+        :solve => :(sum(w .* (LowerTriangular(X) \ q))),
+        :shift => :(sum(X .* (zeros(2, 2) + q[1] * I))),
+        :unit => :(sum(X .* Matrix(q[1] * I, 2, 2))),
+        :folded => :(sum(X .* Symmetric(q * q'))),
+        :own_squares => :(sum(w .* (w .* q[1])) + q[2] * sum(w .^ 2)),
+        :numbers => :(w[1] * (v[1] * q[1]) + w[2] * (q[2] / v[2])),
+        :loop => :(begin total = 0.0; for i in eachindex(w); total += w[i] * (v[i] * q[i]); end; total end),
+        :loop_below => :(begin total = 0.0; for i in eachindex(w); total += w[i] * (q[1] * v[i] / q[2]); end; total end)))
 # `loggamma` stands for any function that a loop calls entry by entry.
 @noinline called(x) = x < 0 ? -x : log(x + 1)
 @kernel counts(q::V, k) = begin
@@ -464,6 +495,34 @@ end
     @test slopes(Shorter.weights32, [0.5, -0.5], w) == [Float64(w[1]), 2 * Float64(w[2])]
     # One side is in 32 bits and the other in 64: both keep their digits.
     @test slopes(Shorter.two_types, [0.5, -0.5], w, w, [0.1, -0.3]) == [Float64(w[1]), -0.3]
+end
+
+@testset "two values of 32 bits meet on the way back to 64: $name" for name in sort!(collect(keys(Shorter.BY_DATA)))
+    g = gradient_kernel(Shorter.BY_DATA[name]; active = :q)
+    right = Dict(
+        :product => (q, w, v, X) -> w .* v, :square => (q, w, v, X) -> w .^ 2, :quotient => (q, w, v, X) -> w ./ v,
+        :below => (q, w, v, X) -> [sum(w .* v) / q[2], -q[1] * sum(w .* v) / q[2]^2],
+        :added => (q, w, v, X) -> w .+ v, :taken_off => (q, w, v, X) -> w .- v, :summed => (q, w, v, X) -> [sum(w), sum(v)],
+        :whole_number => (q, w, v, X) -> 3 .* w, :matrix => (q, w, v, X) -> X' * w, :matrix_and_product => (q, w, v, X) -> v .* (X' * w),
+        :rows => (q, w, v, X) -> vec(sum(X; dims = 2)), :columns => (q, w, v, X) -> vec(sum(X; dims = 1)),
+        :table => (q, w, v, X) -> w .* v ./ (q .^ 2 .+ v .^ 2),
+        :exponent => (q, w, v, X) -> v .^ q .* log.(v), :solve => (q, w, v, X) -> LowerTriangular(X)' \ w,
+        :shift => (q, w, v, X) -> [X[1, 1] + X[2, 2], 0], :unit => (q, w, v, X) -> [X[1, 1] + X[2, 2], 0], :folded => (q, w, v, X) -> (X + X') * q,
+        # The density itself adds up the slope in `q[2]` in 32 bits.
+        :own_squares => (q, w, v, X) -> [sum(w .^ 2), sum(Float32.(w) .^ 2)],
+        :row => (q, w, v, X) -> w .* sum(v), :numbers => (q, w, v, X) -> [w[1] * v[1], w[2] / v[2]], :loop => (q, w, v, X) -> w .* v)
+    right[:loop_below] = right[:below]
+    close(got, truth) = got isa Vector{Float64} && all(isapprox.(got, Float64.(truth); rtol = 8eps()))
+    q, X = [0.3, 1.7], Float32[0.1 0.2; 0.7 0.9]
+    # The products of the last pair are beyond the numbers of 32 bits.
+    for (w, v) in ((Float32[0.1, 0.7], Float32[0.3, 1.1]), (Float32[1f25, 3f22], Float32[1f20, 7f18]))
+        args = (q, w, v, X)
+        value, slopes = prepare(g; simplify = false)(args...)
+        @test close(slopes, right[name](big.(q), big.(w), big.(v), big.(X)))
+        @test close(last(prepare(g)(args...)), slopes) && value ≈ only(prepare(Shorter.BY_DATA[name])(args...))
+        fixed = prepare_nonallocating(g, args...)
+        @test last(fixed(args...)) ≈ slopes && bytes(fixed, args) == 0
+    end
 end
 
 @testset "one addition for each place" begin

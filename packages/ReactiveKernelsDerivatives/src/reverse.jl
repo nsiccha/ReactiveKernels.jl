@@ -61,6 +61,14 @@ function negative!(b::Builder, T::Type, c)
     minus, x = unsigned(b, c)
     minus ? x : over_entries!(b, -, c)
 end
+# Two values with fewer bits than the derivative, such as data of 32 bits beside a
+# parameter of 64, would be multiplied or added up in the fewer bits, and what is larger
+# than those hold would be infinite. `x` gets the bits of `T` before it meets `y`.
+function with_bits!(b::Builder, T::Type, x, y = x)
+    S = promote_type(eltype(atom_type(b, x)), eltype(atom_type(b, y)))
+    S <: AbstractFloat && S !== T && promote_type(S, T) === T || return x
+    x isa Number ? T(x) : over_entries!(b, *, one(T), x)
+end
 times!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) * Float64(p))
 function times!(b::Builder, T::Type, c, p)
     p = floating!(b, T, p)
@@ -71,7 +79,7 @@ function times!(b::Builder, T::Type, c, p)
     (minus, c), (other, p) = unsigned(b, c), unsigned(b, p)
     c, count = entries_behind(b, c, p)
     product = undone(b, T, c, p)
-    product === nothing && (product = over_entries!(b, *, c, p))
+    product === nothing && (product = over_entries!(b, *, with_bits!(b, T, c, p), p))
     count === nothing || (product = counted!(b, T, product, count))
     minus == other ? product : negative!(b, T, product)
 end
@@ -132,6 +140,7 @@ function plus!(b::Builder, T::Type, c, p)
         is_zero(one[2]) && is_zero(two[3]) && alike(two[2], one[3]) && return select!(b, T, one[1], two[2], one[3])
     end
     (minus, x), (other, y) = unsigned(b, c), unsigned(b, p)
+    x = with_bits!(b, T, x, y)
     other ? (minus ? negative!(b, T, over_entries!(b, +, x, y)) : over_entries!(b, -, x, y)) :
         minus ? over_entries!(b, -, y, x) : over_entries!(b, +, x, y)
 end
@@ -139,7 +148,8 @@ over!(b::Builder, T::Type, c::Number, y::Number) = literal(T, T(c) / T(y))
 function over!(b::Builder, T::Type, c, y)
     minus, x = unsigned(b, c)
     x, count = entries_behind(b, x, y)
-    quotient = over_entries!(b, /, x, floating!(b, T, y))
+    y = floating!(b, T, y)
+    quotient = over_entries!(b, /, with_bits!(b, T, x, y), y)
     count === nothing || (quotient = counted!(b, T, quotient, count))
     minus ? negative!(b, T, quotient) : quotient
 end
@@ -147,11 +157,11 @@ end
 "The sum of the array `c`. Signs and numbers move out of it, and a product needs no array."
 function summed!(b::Builder, T::Type, c)
     s = made_by(b, c)
-    s === nothing && return write!(b, sum, c)
+    s === nothing && return write!(b, sum, with_bits!(b, T, c))
     s.f === (-) && length(s.args) == 1 && return negative!(b, T, summed!(b, T, only(s.args)))
     s.f === (/) && is_number(atom_type(b, s.args[2])) && return over!(b, T, summed!(b, T, s.args[1]), s.args[2])
     s.f === (*) && length(s.args) == 2 && return summed_product!(b, T, s.args...)
-    write!(b, sum, c)
+    write!(b, sum, with_bits!(b, T, c))
 end
 function summed_product!(b::Builder, T::Type, x, y)
     # A number stays with whole numbers, which it makes floating-point ones: a sum
@@ -174,8 +184,9 @@ function summed_product!(b::Builder, T::Type, x, y)
     squares = x === y ? found(b, abs2, Any[x], true) : nothing
     squares === nothing && x === y && (squares = found(b, ^, Any[x, 2], true))
     total = squares === nothing ? nothing : found(b, sum, Any[squares], false)
-    total === nothing || return total
-    all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, x, y))
+    # The density's own sum may have fewer bits than the derivative.
+    total !== nothing && b.types[total] === T && return total
+    all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, with_bits!(b, T, x, y), y))
 end
 
 """
@@ -241,6 +252,8 @@ function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
     ref = table_name(rule, ex.args[1])
     args = Any[partial!(b, T, a, rule) for a in ex.args[2:end]]
     named(ref) === ifelse && (args[2:3] = [a isa Number ? T(a) : a for a in args[2:3]])
+    # The square of a number of 32 bits, as in the slope of `atan(x, y)`.
+    any(a -> eltype(atom_type(b, a)) === T, args) || (args[1] = with_bits!(b, T, args[1]))
     named(ref) === (/) ? over!(b, T, args...) : call!(b, named(ref), ref, args; dotted = true)
 end
 
@@ -580,7 +593,7 @@ function array_rule!(w::Sweep, ::typeof(*), s::Statement, c)
     atom_type(b, A) <: AbstractVector && return give_outer_factors!(w, s, c)
     atom_type(b, A) <: AbstractMatrix && atom_type(b, x) <: AbstractVecOrMat ||
         return invoke(array_rule!, Tuple{Sweep,Any,Statement,Any}, w, *, s, c)
-    c = filled!(b, s.name, c)
+    c = with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c))
     is_active(b, x) && give!(w, x, atom_type(b, x) <: AbstractVector ?
         write!(b, transposed_times, A, c) : write!(b, *, write!(b, transpose, A), c))
     is_structured(atom_type(b, A)) && return give_outer!(w, A, 1, c, x)

@@ -103,7 +103,7 @@ ReactiveKernels.@traceable transposed_times(A, c) = transpose(A) * c
 # The derivative of `power = x^y` in `y`. A positive power of 0 stays 0, and `0^0` adds 0
 # as in Enzyme. A power of a negative number exists only for whole `y`, so that it has no
 # derivative.
-@inline by_exponent(x, y, power) = x > 0 ? power * oftype(power, log(x)) :
+@inline by_exponent(x, y, power) = x > 0 ? power * log(oftype(power, x)) :
     x == 0 && y >= 0 ? zero(power) : oftype(power, NaN)
 
 # `array .+= values`, for an array that the calling statement has made.
