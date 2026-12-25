@@ -6964,7 +6964,10 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
     if ctx.host !== nothing
         ctx.host = _host_inside!(
             _HostState(Set{String}(a.code for a in bound_args if !_jax_translation_only(a))), saved[4])
-        _host_note_names!(ctx, f.body, [f.params; f.capture_names]; live = f.capture_names)
+        _host_rebound_arguments!(ctx, f)
+        # The caller may read what the function writes, in an argument as in a capture.
+        names = [f.params; f.capture_names]
+        _host_note_names!(ctx, f.body, names; live = names)
     end
     frame === nothing || push!(_jax_frames(), frame)
     try

@@ -180,7 +180,39 @@ end
     for k in 1:4; g = k > 2 ? 1 : 2; w = d[g]; push!(w, x[k]); d[g] = w; end
     sum(d[1]) + 10sum(d[2])
 end
-foreach(on_the_host, (groups_stored_again, numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
+@traceable stored_again_by_index(x) = begin
+    d = Dict{Int,Vector{Float64}}(); g = [1, 2]
+    for k in 1:2; d[g[k]] = Float64[]; end
+    for k in 1:4; w = get(d, g[1 + k % 2], Float64[]); push!(w, x[k]); d[g[1 + k % 2]] = w; end
+    sum(d[1]) + 10sum(d[2])
+end
+@traceable grown_by_a_local_function(x) = begin v = Float64[]; add!(i, t) = push!(v, i * t); for i in 1:3; add!(i, x[i]); end; st = (; v); sum(st.v) end
+@traceable rows_put_by_a_local_function(x) = begin
+    rows = Vector{Float64}[]; add!(q) = push!(rows, q); a = copy(x); add!(a); add!(2 .* a); sum(a) + 10sum(rows[2])
+end
+@traceable grown_twice_at_once(x) = begin v = Float64[]; push!(push!(v, x[1]), x[2]); append!(sizehint!(v, 5), x); sum(v) end
+@traceable lengthened!(v, t) = begin push!(v, t); nothing end
+@traceable in_order!(v) = begin sort!(v); nothing end
+@traceable grown_by_a_helper(x) = begin v = copy(x); lengthened!(v, 1.0); lengthened!(v, 2.0); sum(v) + 10length(v) end
+@traceable sorted_by_a_helper(x) = begin v = copy(x); in_order!(v); w = sort!(copy(x)); w[1] = 9.0; v[1] + 10w[1] end
+@traceable grown_from_zip(x) = begin b = Float64[]; y = 2 .* x; for (p, q) in zip(x, y); push!(b, p * q); end; t = (; b); sum(t.b) end
+@traceable own_loop_in_a_local_function(x) = begin
+    out = Float64[]; add!(i, q) = (for k in 1:2; push!(out, i * q * k); end)
+    for k in 1:3; add!(k, x[k]); end
+    t = (; out); sum(t.out)
+end
+# A function written in place may give its argument another value, which the caller does not see.
+@traceable argument_copied(x) = begin v = copy(x); f = w -> begin w = copy(w); w[1] = 9.0; sum(w) end; f(v) + f(2 .* v) + 10v[1] end
+@traceable argument_replaced(x) = begin f = w -> begin w = 2 .* w; w[1] = 9.0; sum(w) end; f(x) + 10x[1] end
+@traceable argument_replaced_in_a_branch(x) = begin v = copy(x); f = w -> begin if w[1] > 0; w = 2 .* w; end; sum(w) end; f(v) + 10v[1] end
+@traceable argument_replaced_in_a_loop(x) = begin v = copy(x); f = w -> begin for k in 1:3; w = 2 .* w; end; sum(w) end; f(v) + 10v[1] end
+@traceable argument_copied_and_grown(x) = begin
+    v = Float64[]; push!(v, x[1]); f = w -> begin w = copy(w); push!(w, 9.0); sum(w) end; f(v) + sum(v) + 10length(v)
+end
+@traceable argument_counted(x) = begin n = 3.0; f = t -> begin t += 1; 2t end; f(n) + 10n + x[1] end
+foreach(on_the_host, (own_loop_in_a_local_function, argument_copied, argument_replaced, argument_replaced_in_a_branch,
+                      argument_replaced_in_a_loop, argument_copied_and_grown, argument_counted, stored_again_by_index, grown_by_a_local_function, rows_put_by_a_local_function, grown_twice_at_once,
+                      grown_by_a_helper, sorted_by_a_helper, grown_from_zip, groups_stored_again, numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
                       copies_in_a_loop, sums_of_a_growing_vector))
 
 # Integers, and what the type does not hold.
@@ -269,10 +301,60 @@ end
 @traceable repeated(x) = begin rows = repeat([copy(x)], 2); rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_replaced(x) = begin rows = fill(copy(x), 2); rows[1] = 2 .* x; rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_grown(x) = begin rows = fill(copy(x), 2); push!(rows, 2 .* x); rows[1][1] = 50.0; rows[2][1] + rows[3][1] end
-# The same where a comprehension, `append!` or a dictionary has the vector that grows.
+# The same where a comprehension, `map`, `vcat` or a dictionary has the vector that grows,
 @traceable grown_in_a_comprehension(x) = begin v = copy(x); rows = [(v, i) for i in 1:2]; push!(v, 1.0); sum(rows[1][1]) end
+@traceable grown_after_a_filter(x) = begin v = copy(x); rows = [q for q in [v, 2 .* x] if q[1] > 0]; push!(v, 1.0); sum(rows[1]) end
+@traceable grown_after_map(x) = begin v = copy(x); rows = map(i -> v, 1:2); push!(v, 1.0); sum(rows[1]) end
+@traceable grown_after_vcat(x) = begin v = copy(x); rows = vcat([v], [2 .* x]); push!(v, 1.0); sum(rows[1]) end
 @traceable grown_after_append(x) = begin r = copy(x); more = [r]; rows = Vector{Float64}[]; append!(rows, more); push!(r, 1.0); sum(rows[1]) end
 @traceable grown_in_a_dictionary(x) = begin v = copy(x); d = Dict{Int,Vector{Float64}}(); d[1] = v; push!(v, 1.0); sum(d[1]) end
+# and where the vector that grows was taken from one.
+@traceable entry_grown(x) = begin rows = [copy(x), 2 .* x]; w = rows[1]; push!(w, 1.0); sum(rows[1]) end
+@traceable chosen_entry_grown(x) = begin rows = [copy(x), 2 .* x]; w = x[1] > 0 ? rows[1] : rows[2]; push!(w, 1.0); sum(rows[1]) end
+@traceable field_grown(x) = begin st = (; v = copy(x), n = 2); w = st.v; push!(w, 1.0); sum(st.v) end
+@traceable first_grown(x) = begin rows = [copy(x), 2 .* x]; push!(first(rows), 1.0); sum(rows[1]) end
+@traceable entries_grown_in_a_loop(x) = begin rows = [copy(x), 2 .* x]; for q in rows; push!(q, 1.0); end; sum(rows[1]) end
+@traceable listed_grown_in_a_loop(x) = begin v = copy(x); w = 2 .* x; for q in [v, w]; push!(q, 1.0); end; sum(v) end
+@traceable groups_grown(x) = begin d = Dict{Int,Vector{Float64}}(); for k in 1:4; push!(get!(d, k > 2 ? 1 : 2, Float64[]), x[k]); end; sum(d[1]) end
+@traceable entry_of_a_dictionary_grown(x) = begin d = Dict{Int,Vector{Float64}}(); d[1] = copy(x); w = d[1]; push!(w, 1.0); sum(d[1]) end
+@traceable other_name_grown_in_a_loop(x) = begin v = copy(x); s = 0.0; for k in 1:2; w = v; push!(w, 1.0); s += sum(w); end; sum(v) + 10s end
+@traceable grown_after_zip(x) = begin v = copy(x); d = Dict(zip([1, 2], [v, 2 .* x])); push!(v, 1.0); sum(d[1]) end
+@traceable grown_after_a_nested_store(x) = begin v = copy(x); g = [[copy(x)], [2 .* x]]; g[1][1] = v; push!(v, 1.0); sum(g[1][1]) end
+@traceable grown_and_split(x) = begin rows = [copy(x), 2 .* x]; a, b = rows[1], rows[2]; push!(a, 1.0); sum(rows[1]) end
+@traceable grown_in_map(x) = begin rows = [copy(x), 2 .* x]; n = map(q -> sum(push!(q, 1.0)), rows); sum(rows[1]) end
+@traceable grown_after_rebinding(x) = begin v = copy(x); rows = [v]; rows = vcat(rows, [2 .* x]); push!(v, 1.0); sum(rows[1]) end
+@traceable grown_in_a_new_record(x) = begin v = copy(x); st = (; v = v, n = 1); st = merge(st, (; n = 2)); push!(v, 1.0); sum(st.v) end
+@traceable held_grown_by_a_helper(x) = begin v = copy(x); rows = [v]; lengthened!(v, 1.0); sum(rows[1]) end
+@traceable held_grown_by_a_local_function(x) = begin v = Float64[]; st = (; v = v); add!(t) = push!(v, t); add!(x[1]); sum(st.v) end
+@traceable given_back_and_grown(x) = begin v = copy(x); t = same_array(v); push!(v, 1.0); sum(t) end
+@traceable stored_under_another_key(x) = begin d = Dict{Int,Vector{Float64}}(); d[1] = copy(x); k = 1; w = d[k]; push!(w, 1.0); k = 2; d[k] = w; sum(d[1]) end
+@traceable read_before_stored_again(x) = begin d = Dict{Int,Vector{Float64}}(); d[1] = copy(x); w = d[1]; push!(w, 1.0); s = sum(d[1]); d[1] = w; s end
+# A store into an array that such a dictionary or list has, or that was taken from one.
+@traceable zipped_written(x) = begin v = copy(x); d = Dict(zip([1, 2], [v, 2 .* x])); v[1] = 50.0; d[1][1] end
+@traceable collected_zip_written(x) = begin v = copy(x); ps = collect(zip([1, 2], [v, 2 .* x])); v[1] = 50.0; ps[1][2][1] end
+@traceable nested_put_written(x) = begin v = copy(x); g = [[copy(x)], [2 .* x]]; g[1][1] = v; v[1] = 50.0; g[1][1][1] end
+@traceable got_or_put_written(x) = begin d = Dict{Int,Vector{Float64}}(); w = get!(d, 1, copy(x)); w[1] = 50.0; d[1][1] end
+@traceable values_written(x) = begin d = Dict{Int,Vector{Float64}}(); d[1] = copy(x); for q in values(d); q[1] = 50.0; end; d[1][1] end
+@traceable sorted_in_rows(x) = begin v = copy(x); rows = [v, 2 .* x]; sort!(v); rows[1][1] end
+@traceable sorted_in_rows_by_a_helper(x) = begin v = copy(x); rows = [v, 2 .* x]; in_order!(v); rows[1][1] end
+@traceable written_by_a_local_function(x) = begin v = copy(x); rows = [v, 2 .* x]; set!(t) = (v[1] = t); set!(50.0); rows[1][1] end
+@traceable written_by_an_earlier_local_function(x) = begin v = copy(x); set!(t) = (v[1] = t); rows = [v, 2 .* x]; set!(50.0); rows[1][1] end
+@traceable entries_written_in_place(x) = begin r = [copy(x)]; f = w -> begin for q in w; q .*= 2; end; nothing end; f(r); r[1][1] end
+@traceable entries_written_after_a_scope(x) = begin
+    r = [copy(x)]; f = w -> begin for q in w; q[1] = 9.0; end; nothing end
+    s = 0.0; for q in 1:3; s += q; end
+    f(r); r[1][1] + s
+end
+@traceable written_after_a_scope(x) = begin
+    v = copy(x); c = 50.0; rows = [v, 2 .* x]; set!(t) = (v[1] = c * t); s = 0.0; for c in 1:3; s += c; end; set!(s); rows[1][1]
+end
+# Where the function is called, the name is another variable.
+@traceable name_of_another_number(x) = begin out = Float64[]; c = 2.0; add!(t) = push!(out, c * t); for c in 1:3; add!(x[c]); end; sum(out) end
+@traceable name_of_another_array(x) = begin
+    v = copy(x); rows = [v, 2 .* x]; set!(t) = (v[1] = t); let v = 2 .* x; set!(50.0 + v[1]); end; rows[1][1]
+end
+# The argument is the array of the caller first, and then another one.
+@traceable argument_written_and_replaced(x) = begin v = copy(x); f = w -> begin w[1] = 7.0; w = 2 .* w; sum(w) end; f(v) + v[1] end
 @testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
         row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,
@@ -281,7 +363,15 @@ end
         list_in_rows, grown_in_a_nested_record, grown_after_push, grown_after_a_store,
         grown_in_a_loop, grown_or_new, grown_by_another_name, list_in_a_record_written, filled,
         filled_by_name, repeated, filled_and_replaced, filled_and_grown,
-        grown_in_a_comprehension, grown_after_append, grown_in_a_dictionary)
+        grown_in_a_comprehension, grown_after_a_filter, grown_after_map, grown_after_vcat, grown_after_append,
+        grown_in_a_dictionary, entry_grown, chosen_entry_grown, field_grown, first_grown, entries_grown_in_a_loop,
+        listed_grown_in_a_loop, groups_grown, entry_of_a_dictionary_grown, other_name_grown_in_a_loop, grown_after_zip,
+        grown_after_a_nested_store, grown_and_split, grown_in_map, grown_after_rebinding, grown_in_a_new_record,
+        held_grown_by_a_helper, held_grown_by_a_local_function, given_back_and_grown, stored_under_another_key,
+        read_before_stored_again, zipped_written, collected_zip_written, nested_put_written, got_or_put_written,
+        values_written, sorted_in_rows, sorted_in_rows_by_a_helper, written_by_a_local_function,
+        written_by_an_earlier_local_function, entries_written_in_place, entries_written_after_a_scope,
+        written_after_a_scope, name_of_another_number, name_of_another_array, argument_written_and_replaced)
     k = @eval @kernel $(Symbol(:refused_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

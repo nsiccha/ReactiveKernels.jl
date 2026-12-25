@@ -399,6 +399,37 @@ function _host_note_names!(ctx::_JaxContext, source, names; live = ())
         _host_rows(v.T) && !(v.code in ctx.host.lists) && push!(ctx.host.apart, (v.code, ""))
     end
 end
+# The body of `f = w -> begin w = 2 .* w; ...; end` is written where `f(v)` is called, and its
+# `w` is `v` there, which a store `w[1] = t` reaches. A new value of `w` is not one of `v`: an
+# argument that the body gives a value has a Python name of its own.
+function _host_rebound_arguments!(ctx::_JaxContext, f)
+    assigned, _, _ = _host_targets((f.body,))
+    statements = _host_statements!(Any[], f.body)
+    for p in f.params
+        v = ctx.locals[p]
+        p in assigned && !_jax_translation_only(v) || continue
+        if !_jax_is_scalar(v.T)
+            # A store before the new value goes into the array of the caller.
+            k = findfirst(s -> s isa Expr && (s.head === :(=) || haskey(_JAX_UPDATING, s.head)) && length(s.args) == 2 && s.args[1] === p, statements)
+            before = k === nothing ? statements : statements[1:k-1]
+            body, callee, memo = Expr(:block, before...), head -> _jax_call_callee(ctx, head), _jax_written_arguments(ctx)
+            written = _jax_written_names(body, Set((p,)), callee, memo, _jax_local_writers(f.body, callee, memo))
+            isempty(written) || _jax_error("a function written in place stores into its argument `", p, "` and gives `", p,
+                                           "` another value: use another name for the new value", _jax_where(ctx))
+        end
+        name = _jax_fresh(ctx, p)
+        _jax_emit!(ctx, name * " = " * v.code)
+        h = ctx.host
+        push!(h.frame, name)
+        _host_share!(h, name, v.code)
+        for names in (h.lists, h.maybe)
+            v.code in names && push!(names, name)
+        end
+        ctx.locals[p] = _PyVal(name, v.T, true)
+    end
+end
+_host_statements!(list, ex) = Meta.isexpr(ex, :block) ? (_each(a -> _host_statements!(list, a), ex.args); list) :
+    ex isa LineNumberNode ? list : push!(list, ex)
 # `lhs = a` or `lhs = view(a, ...)`, one of whose names is read after a store
 # through the other: the frame owns `a` first, so that the store reaches both.
 function _host_own_shared!(ctx::_JaxContext, lhs)

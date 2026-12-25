@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.337
+
+- **Fixed, wrong results** of `jax_source` with vectors that grow in `prepare_data`. Export a
+  module again to get this. After `w = rows[1]; push!(w, x)`, `rows` kept the shorter vector.
+  So did a record, list or dictionary that holds `v` after `push!(v, x)`, `append!`, `filter!`
+  or `unique!`, also for `q` in `for q in rows`, after `vcat([v], more)`, `map(i -> v, 1:n)`
+  or `Dict(zip(names, [v, w]))`, and where a helper or a local function grows `v`. This is
+  now a `JAXEmissionError` where the shorter vector is read afterwards. Grow the vector before
+  you put it into the list, or put it back: `d[k] = w` after `w = d[k]; push!(w, x)`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a store such as `v[1] = 0.0` did
+  not reach the array of the same data in `Dict(zip(names, [v, w]))`, `collect(zip(names, [v, w]))`,
+  `get!(d, k, v)`, `values(d)` or `g[1][1] = v`. Nor did `sort!(v)` or `reverse!(v)`, a local
+  function `set!(t) = (v[1] = t)`, or `f(rows)` with `f = w -> for q in w; q .*= 2; end`. Where
+  the other name is read afterwards, this is a `JAXEmissionError` now.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: after `f = w -> begin w = copy(w);
+  w[1] = 0.0; sum(w) end`, a call `f(v)` replaced `v` by what the function made of it.
+
 ## 0.2.336
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
@@ -61,10 +78,8 @@ are recorded in the git history only.
   refused now, so put a `copy(v)` there. Where the other name is read
   afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
   instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
-  This also refuses a few such programs with `push!` that came out right. One gap is left:
-  after `w = rows[1]; push!(w, x)`, `rows` still has the shorter vector, without an error.
-  The same goes for `q` in `for q in rows` and for `v` after `rows = vcat([v], more)` or
-  `map(i -> v, 1:n)`. In a dictionary, store the grown vector again: `d[k] = w`.
+  This also refuses a few such programs with `push!` that came out right. 0.2.337
+  closes the gaps that this left.
 - **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
   it refused as if that were a view.
 - **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random

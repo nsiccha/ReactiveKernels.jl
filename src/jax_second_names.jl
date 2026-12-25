@@ -2144,13 +2144,20 @@ function _jax_names_local_body!(w, call, definitions, arguments)
     for (signature, body) in definitions
         names = Any[Meta.isexpr(a, :(::), 2) ? a.args[1] : a for a in signature]
         length(names) == length(arguments) && _all_of(n -> n isa Symbol, names) || continue
-        around = filter!(n -> n in w.known && !(n in names), _jax_read_symbols!(Set{Symbol}(), body))
+        hidden(n) = get(w.unnamed, n, false) === true
+        around = Set{Symbol}(n for n in _jax_symbols_read!(Symbol[], body, Set{Symbol}(names)) if n in w.known || hidden(n))
         # `around` changes with what is known, and the source does not.
         writes = get!(w.returned, (objectid(body), around, :writes_around)) do
             (body, !isempty(around) && !isempty(_jax_written_names(body, around, w.callee, w.memo, w.writers)))
         end
         walking = (objectid(body), :walked)
         last(writes) && !get(w.returned, walking, false) || continue
+        # Another variable has the name here: the body has it respelled, and no statement of the source.
+        for n in sort!(collect(around))
+            hidden(n) && _jax_error("the local function `", call.args[1], "` writes into an array around it, and its `",
+                                    first(split(string(n), " outside of scope ")), "` is another variable where it is called: ",
+                                    "give one of them another name")
+        end
         # One object for each call: its statements are the sites of the stores.
         _, block = get!(w.returned, (objectid(call), objectid(body), :body_of_call)) do
             (call, Expr(:let, Expr(:block, Any[Expr(:(=), n, a) for (n, a) in _zip(names, arguments)]...), body))
@@ -3912,14 +3919,25 @@ end
 function _jax_rename_functions!(w, from, to)
     haskey(w.functions, from) && (w.functions[to] = pop!(w.functions, from))
     for (name, known) in w.functions
-        any(((_, body),) -> _jax_reads_name(body, from), known) || continue
+        any(((_, body),) -> _jax_reads_around(body, from), known) || continue
         w.functions[name] = map(known) do (parameters, body)
             own = reduce(union!, [_jax_binder_names!(Set{Symbol}(), Meta.isexpr(p, :kw) ? p.args[1] : p)
                                   for p in parameters]; init = Set{Symbol}())
-            (parameters, from in own ? body : _jax_respelled(body, to, from))
+            from in own || !_jax_reads_around(body, from) ? (parameters, body) : (parameters, _jax_body_with(w, body, to, from))
         end
     end
 end
+# `body` with the name `to` for `from`. Its statements are the sites of stores, so the way back
+# gives the object that the source has.
+function _jax_body_with(w, body, to, from)
+    _, made = get!(w.returned, (objectid(body), from, to, :respelled)) do
+        (body, _jax_respelled(body, to, from))
+    end
+    w.returned[(objectid(made), to, from, :respelled)] = (made, body)
+    made
+end
+# Whether `ex` reads an `s` that it does not bind itself, as `for s in v` does.
+_jax_reads_around(ex, s::Symbol) = s in _jax_symbols_read!(Symbol[], ex)
 _jax_parameters(signature) = Meta.isexpr(signature, :tuple) ? signature.args : Any[signature]
 # What the head of a call may be: the local functions of that name, or the
 # anonymous one that is written there.
