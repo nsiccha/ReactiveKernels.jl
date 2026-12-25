@@ -128,6 +128,7 @@ function only_with_cells!(b::Builder, cell, values, r::Recipe, before::Int, like
     is_number(b.types[result]) ||
         refuse("`", only_name(r), "`, a ", b.types[result], " that all cells of a plate share and that may throw")
     resize!(b.steps, before + first_one - 1)
+    forget!(b.calls)
     foreach(s -> foreach(name -> delete!(b.shared, name), results_of(s)), guarded)
     none = write!(b, isempty, like)
     name = values[id] = fresh!(b, result)

@@ -118,6 +118,13 @@ end
     end
     lp::Float64 = sum(cells) + q[2]
 end
+# The same work inside the cells and outside them.
+@kernel inside_and_outside(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi * exp(q[1]) + log(q[2])
+    end
+    lp::Float64 = sum(cells) + exp(q[1]) + log(q[2])
+end
 # One array of a single entry next to one of five.
 @kernel one_beside_many(q::V, y::V, x::V) = begin
     cells = plate(y, x) do yi, xi
@@ -244,6 +251,7 @@ end
     check(Plates.shared_branch, [0.3, -0.2], y, false; name = "a shared branch, second side")
     check(Plates.within, [0.3, -0.2], y; name = "a condition without a gradient")
     check(Plates.may_throw, [0.3, -0.2], y; name = "shared work that may throw")
+    check(Plates.inside_and_outside, [0.3, 0.7], y; name = "the same work inside and outside")
     check(Plates.weighted, [0.3, -0.2], y, toy(7, 0.1); name = "weighted cells")
     check(Plates.data_plate, [0.3, -0.2], y; name = "a plate of data alone")
     # One cell.
@@ -284,6 +292,9 @@ end
     for q in ([0.0, 0.0], [-1.0, 0.0], [Inf, 1.0])
         @test call(Plates.may_throw, q, Float64[]) == (q[2], [0.0, 1.0])
     end
+    # What the kernel computes outside the cells as well still counts there.
+    value, slopes = call(Plates.inside_and_outside, [0.3, 0.7], Float64[])
+    @test value ≈ exp(0.3) + log(0.7) && slopes ≈ [exp(0.3), 1 / 0.7]
     @test call(Plates.same_in_each, [Inf, 0.0], Float64[]) == (0.0, [0.0, 0.0])
     reference = ad_value_and_gradient_kernel(Plates.may_throw, AutoEnzyme(); active = :q, want = :lp)
     @test reference([0.0, 0.0], Float64[]) == (0.0, [0.0, 1.0])

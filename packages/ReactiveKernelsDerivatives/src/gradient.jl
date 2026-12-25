@@ -155,6 +155,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
         resize!(b.steps, steps)
         resize!(b.sizes, sizes)
         copy!(b.parent, parent)
+        forget!(b.calls)
         called_whole!(b, r, inputs)
     end
     for (v, a) in zip(r.outputs, results)
