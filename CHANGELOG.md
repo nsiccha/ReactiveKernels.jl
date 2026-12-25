@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.333
+
+- **New:** a `plate` can stand in an arm of a branch, behind `&&` or `||`, in a loop and in a
+  function inside of a kernel: `a > 0 ? sum(plate(x) do v; v * a; end) : 0.0`. It runs only when
+  that code runs. Before, such a kernel stopped with a `MethodError` when it was called, also
+  for a `plate` in the condition of a branch. JAX, C++, JavaScript and shaders take it too.
+  Only a shader refuses a `plate` in the cell of another one there. The documentation of
+  `@kernel` says when an arm should be a kernel of its own instead.
+- **Fixed:** a function written as `g(s) = sum(plate(x) do v; v * s; end)` inside of a kernel
+  uses its own `s`. If the kernel had an input `s` too, it read that one and gave a wrong value
+  without an error. The same holds for `g(p) = sum(p)` where `p` is also a `plate`. An `@node`
+  in such a function is refused now, as it was in `function g(s) … end`.
+
 ## 0.2.332
 
 - **Fixed:** `prepare_data` of a `jax_source` module takes an input declared as a
