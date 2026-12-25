@@ -235,6 +235,7 @@ function hand_back!(w::Sweep, s::Choice)
     end
     # An arm that only adds to the shadow of an array gives nothing, and still has to run.
     once || isempty(s.names) && isempty(stored_arrays((s,))) || push!(b.steps, s)
+    w.inside === nothing || (w.inside.shadows.came_from[s] = forward)
     nothing
 end
 

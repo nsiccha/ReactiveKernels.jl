@@ -55,6 +55,10 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- `exp` of a number in a loop that fills an array, as in a mixture over the cells of a
+  plate, takes less time under `prepare_nonallocating`: over 1,000 rows the gradient took
+  about a sixth less with 16 parts and a twelfth less with 3. Under `prepare` nothing
+  changes, and neither do the numbers: no digit differed in the cases tried.
 - The slope of a composition that ReactiveKernels computes as one function follows that
   function. The slope of `log1p(-logistic(x))` was 2e-8 off at `x = 20`, 3% at 34 and
   infinite from 40 on, without an error and beside an exact value. So were those of
@@ -76,8 +80,22 @@
 - A loop that is written in several attempts, because a running value changes its type
   or starts to depend on the inputs, keeps apart two functions of the same name that
   the kernel closes over: one could be called in place of the other.
+- A loop, a `zip`, a `scan` or a plate whose cells decide a branch may run over a part of
+  an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
+  comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
+  range of a loop.
+- `*(A)` of one matrix is `A` itself, as in Julia. A write into it afterwards was lost
+  under the other name, and value and gradient were wrong.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
+- **Changed:** the last digits of a gradient through a loop. Its sums are put together
+  in another order, with fused products. In three kernels, with 3, 20 and 1,000
+  steps, each entry is at most 64 units in the last place from the exact value, and
+  Enzyme's are about as far off. Where large terms cancel, it can be more with either.
+- **Changed:** `log1pexp` of one number beside its gradient, also written as
+  `log1p(exp(x))` or `log(1 + exp(x))`, takes one exponential for the value and the slope.
+  The value is no longer the one of `log1pexp` bit for bit. Between
+  -80 and 80 it is at most 2 units in the last place from the exact value.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also

@@ -136,6 +136,7 @@ end
 # What an arm of a branch may do so far: compute.
 function only_computes(steps)
     isempty(stored_arrays(steps)) || refuse("a write into an array inside a branch")
+    # `finish!` relies on this too: the way back through a branch works on copies.
     any(a -> a isa Loop, steps) && refuse("a loop inside a branch")
 end
 
@@ -444,7 +445,8 @@ function each_entry!(b::Builder, each)
         before = from isa Int ? from - 1 : write!(b, -, from, 1; base = :before)
         return passes, (inner, k, base) -> write!(inner, +, k, before; base)
     end
-    T <: Array || T <: AbstractRange || refuse("a loop over a ", T)
+    # Of a part of an array too: what goes to its entries goes on to that array.
+    T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
     passes, (inner, k, base) -> write!(inner, getindex, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)

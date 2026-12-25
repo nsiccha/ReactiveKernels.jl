@@ -267,6 +267,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
     end
     types = Type[atom_type(b, a) for a in args]
+    # Julia hands back the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
+    f === (*) && !dotted && length(args) == 1 && only(types) <: AbstractMatrix{<:Number} && return only(args)
     # The type is known here.
     f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
