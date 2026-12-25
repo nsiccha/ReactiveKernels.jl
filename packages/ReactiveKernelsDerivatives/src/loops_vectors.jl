@@ -401,11 +401,12 @@ makes_new(::Builder, d::Written) = d.new
 function makes_new(b::Builder, d::Statement)
     only_numbers_in(b.types[d.name]) || return false
     d.dotted && return true
-    # `+x` is `x`, and an entry of a list of arrays is one of them.
+    # `+x` is `x`. So is `sum([x])`, and an entry of a list or a tuple of arrays is one of them.
     d.f in (+, *) && length(d.args) == 1 && return false
-    d.f === getindex && return only_numbers_in(atom_type(b, first(d.args)))
+    all(a -> holds_no_array(atom_type(b, a)), d.args) || return false
     only_reads(d.f) || d.f in MAKES_NEW || any(f -> f === d.f, OWN_MEMORY) || any(f -> f === d.f, MAKES_ARRAY)
 end
+holds_no_array(T) = isbitstype(T) || only_numbers_in(T) || T <: Union{Type,LinearAlgebra.Factorization}
 """
 Which of the values `of` are arrays whose memory another value may show: another one of them, one
 of `beside`, what no step here has made, or one that `shared!` was told of.

@@ -545,6 +545,28 @@ end
         sum(z)
     end
 end
+# The sum of a list or a tuple with one array is that array.
+@kernel sum_of_a_list(q::V, y::V, ys::Vector{V}) = begin
+    lp::Float64 = begin
+        x = sum(ys)
+        z = ys[1]
+        for t in eachindex(y)
+            x = x .* q[1]
+        end
+        x .= 2 .* x
+        sum(z) + sum(x) * q[2]
+    end
+end
+@kernel sum_of_a_tuple(q::V, y::V, one::Tuple{V}) = begin
+    lp::Float64 = begin
+        x = sum(one)
+        for t in eachindex(y)
+            x = x .* q[1]
+        end
+        x .= 2 .* x
+        sum(one[1]) + sum(x) * q[2]
+    end
+end
 # The next pass writes into what `z` shows.
 @kernel shows_a_work_array(q::V, y::V) = begin
     lp::Float64 = begin
@@ -763,7 +785,7 @@ end
     end
     for kernel in (VK.two_names, VK.in_a_tuple, VK.through_a_view, VK.view_handed_on, VK.hidden_by_let, VK.one_after_the_loop,
             VK.one_without_a_pass, VK.seen_between_two, VK.named_between_two, VK.one_before_the_loop, VK.one_since_the_last_pass,
-            VK.two_views, VK.part_of_a_tuple)
+            VK.two_views, VK.part_of_a_tuple, VK.sum_of_a_list, VK.sum_of_a_tuple)
         @test occursin("another value may share", message(kernel))
     end
     @test occursin("hands on", message(VK.entry_of_carried))
