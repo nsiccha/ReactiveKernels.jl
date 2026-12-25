@@ -368,6 +368,17 @@ const Both = @NamedTuple{w::Vector{Float64}, x::Vector{Float64}}
 @kernel sum_over_a_record(q::Vector{Float64}, both::Both) = begin
     lp = sum(first, both) * q[1] + sum(abs2, q)
 end
+# A pair and a string are one value under a dot, and `sum` runs over what is in them.
+@kernel sum_over_a_pair(q::Vector{Float64}, w::Vector{Float64}, x::Vector{Float64}) = begin
+    lp = sum(maximum, w => x) * q[1] + sum(abs2, q)
+end
+@kernel sum_over_a_string(q::Vector{Float64}) = begin
+    lp = sum(isascii, "abc") * q[1] + sum(abs2, q)
+end
+# The gradient would have to flow through the tuple.
+@kernel sum_over_a_tuple_of_parameters(q::Vector{Float64}, x::Vector{Float64}) = begin
+    lp = sum(maximum, (q, x))
+end
 @kernel sum_over_pairs(q::Vector{Float64}, w::Vector{Float64}, x::Vector{Float64}) = begin
     lp = sum(max.(w, x)) * q[1] + sum(abs2, q)
 end
@@ -394,18 +405,22 @@ end
     @test close(both(sum_over_numbered, w, x), right(0.3 + 0.8))
     @test close(both(sum_over_a_record, (; w, x)), right(0.3 + 0.5))
     @test close(both(sum_over_pairs, w, x), right(0.5 + 0.8))
+    @test close(both(sum_over_a_pair, w, x), right(0.8 + 0.5))
+    @test close(both(sum_over_a_string), right(3))
     a = 0.7
     @test close(both(dots_over_numbers, a), (a^2 * sum(q) + exp(a) * q[1] + 2q[2], [a^2 + exp(a), a^2 + 2]))
     # They agree with the kernels themselves.
     for (kernel, data) in ((sum_over_a_zip, (w, x)), (sum_over_a_tuple, (w, x)), (sum_over_numbered, (w, x)),
-            (sum_over_a_record, ((; w, x),)), (sum_over_pairs, (w, x)), (dots_over_numbers, (a,)))
+            (sum_over_a_record, ((; w, x),)), (sum_over_pairs, (w, x)), (sum_over_a_pair, (w, x)),
+            (sum_over_a_string, ()), (dots_over_numbers, (a,)))
         @test first(both(kernel, data...)) ≈ prepare(kernel)(q, data...)
     end
     for (kernel, named) in ((dot_over_a_tuple, "`maximum.` runs over what is in a `Tuple`, which is no array"),
             (dot_over_a_zip, "`maximum.` runs over what is in a `Zip`, which is no array"),
             (dot_over_a_ref, "`length.` runs over what is in a `RefValue`, which is no array"),
             (sum_of_no_known_type_over_a_zip, "the type of the result of `sum` does not follow from its arguments' types"),
-            (sum_of_no_known_type_over_numbered, "the type of the result of `sum` does not follow from its arguments' types"))
+            (sum_of_no_known_type_over_numbered, "the type of the result of `sum` does not follow from its arguments' types"),
+            (sum_over_a_tuple_of_parameters, "the result of `tuple` is a Tuple{Vector{Float64}, Vector{Float64}}, and no gradient is followed through that"))
         @test_throws GradientError gradient_kernel(kernel; active = :q)
         @test_throws named gradient_kernel(kernel; active = :q)
     end
