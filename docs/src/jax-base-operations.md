@@ -101,6 +101,12 @@ gradient is zero too, as Enzyme computes it in Julia. That holds for an
 expression written in the product. With `lp = log.(p)` as a statement of its own
 the gradient at a masked zero is NaN in both.
 
+A `Bool` matrix selects in the same way (RK 0.2.326): `B * X` and `X * B` leave out
+the infinite and NaN entries of `X` that meet only `false`. A vector of flags does
+not, as Julia converts it to floats beside a matrix: `X * b` is NaN where `false`
+meets an infinite entry. Julia 1.11 and 1.12 give NaN for some of the products of
+two matrices too. A module does what Julia 1.10 and 1.13 do.
+
 ## Shared arrays in `prepare_data`
 
 Arrays are shared and copied as in Julia (RK 0.2.291). `tmp = B[:, 1]` is a copy,
