@@ -20,6 +20,7 @@ function target(src)
                        error("linsolve requires a nonsingular matrix");
                    record(; fields...) = (; fields...);
                    cat(xs...) = vcat(xs...);
+                   scan(f, init, xs) = columns(accumulate(f, xs; init));
                    scan(f, init, xs, data) = columns(accumulate((s, x) -> f(s, x, data), xs; init));
                    # A scan over a record returns one array for each field.
                    columns(xs) = xs;

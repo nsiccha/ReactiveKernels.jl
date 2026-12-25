@@ -732,6 +732,8 @@ function call!(ctx, f, args; broadcast=false)
         return Term(code, Float64, sum(x -> something(x.n, 1), args))
     end
     if f === (:) && length(args) == 2
+        # Each cell has a range of its own, such as 2:length(x) for its vector x.
+        ctx.columns && any(x -> x.mapped, args) && throw(NeedsWholeCell())
         start, stop = args
         all(x -> x.n === nothing && x.bounds !== nothing &&
                  first(x.bounds) == last(x.bounds), args) || unsupported("range $start:$stop")
@@ -1753,6 +1755,14 @@ function scan_argument!(ctx, inner, x::MatrixTerm, name, whole)
     push!(inner.cell.actual, "[$(x.code)]")
     MatrixTerm(name, x.rows, x.cols, x.julia_type, nothing)
 end
+# `vec` of a reshaped index vector reads that vector, a second argument.
+function scan_argument!(ctx, inner, x::DiscreteMatrix, name, whole)
+    whole || unsupported("a plate whose cells need whole arrays must iterate over vectors")
+    push!(inner.cell.actual, "[$(x.code)]")
+    values = x.values.code == x.code ? rename(x.values, name) :
+        scan_argument!(ctx, inner, x.values, "arg$(length(inner.cell.actual)+1)", whole)
+    DiscreteMatrix(name, x.rows, x.cols, x.julia_type, values)
+end
 
 function scan_argument!(ctx, inner, x::CellInput{Vector{Int}}, name, whole)
     (x.mapped || whole) && unsupported("a cell that needs whole arrays cannot take this operand")
@@ -1765,6 +1775,12 @@ function scan_argument!(ctx, inner, x::CellValues, name, whole)
     x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
     blocks, width = uniform_blocks(x)
     scan_argument!(ctx, inner, CellSeries(blocks, x.n, width, nothing), name, whole)
+end
+
+# Blocks of one length, as one vector for each cell.
+function scan_argument!(ctx, inner, x::BlockColumn, name, whole)
+    x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
+    scan_argument!(ctx, inner, map_cells(cell_values!(ctx, x, equal_layout(ctx, x)), false), name, whole)
 end
 
 @noinline function scan_argument!(ctx, inner, x::Term, name, whole)
@@ -1790,24 +1806,27 @@ end
 scan_plate!(ctx, body, args, shared) =
     whole_cells!((inner, params) -> only(body!(inner, body, params)), ctx, args, shared)
 function whole_cells!(cell_value, ctx, args, shared)
+    # An operand of an outer cell reaches the function only through that cell's.
+    ctx.columns && any(in_cell, args) && throw(NeedsWholeCell())
     iterated = [j for j in eachindex(args) if !(j in shared || args[j] isa Static)]
-    all(j -> args[j] isa Union{Series,CellInput{Vector{Int}}} || args[j] isa CellValues && !args[j].mapped ||
+    all(j -> args[j] isa Union{Series,CellInput{Vector{Int}}} || args[j] isa Union{CellValues,BlockColumn} && !args[j].mapped ||
              (args[j] isa Term && args[j].n !== nothing), iterated) || unsupported("a plate whose cells need whole arrays must iterate over vectors")
     n = axis(args[iterated])
     n === nothing && unsupported("scan plate needs a cell axis")
     actual = String[]
     cell = (; parent=ctx, shared=IdDict{Term,Term}(), actual, ranges=IdDict{Term,Tuple{Int,Term}}(), scalars=String[])
     inner = merge(local_context(ctx), (; cell, columns=false))
-    # Every cell gets the fields of a shared record that its function reads.
+    # Every cell gets the fields of a shared record that its function reads, and
+    # the index vector of a matrix if it reads that too.
     optional = Int[]
     params = map(enumerate(args)) do (j, x)
         x isa Static && return x
         argument(y) = scan_argument!(ctx, inner, y, "arg$(length(actual)+1)", j in shared)
-        x isa Group && j in shared || return argument(x)
-        first_field = length(actual) + 1
-        x = map_fields(argument, x)
-        append!(optional, first_field:length(actual))
-        x
+        fields = x isa Group && j in shared
+        first_optional = length(actual) + (fields ? 1 : 2)
+        param = fields ? map_fields(argument, x) : argument(x)
+        append!(optional, first_optional:length(actual))
+        param
     end
     y = cell_value(inner, params)
     y isa ScanRows || (y isa Term && !y.mapped && y.element === Float64) ||
@@ -1843,16 +1862,9 @@ function dotted_cells!(ctx, f, args)
     end
 end
 
-# A scan steps through the vectors of its cell, and an inner plate can share
-# one, for example to read the first entry of each series. The cell is then a
-# FlatPPL function of its vectors.
-function reads_whole_cell(r, body, args)
-    kind = RK.recipe_kind(r)
-    kind === :scan && return true
-    key(v) = RK.canon_id(body.graph, v.id)
-    vectors = [key(v) for (v, x) in zip(body.have, args) if x isa CellValues && !x.mapped]
-    kind === :plate && any(j -> key(r.inputs[j]) in vectors, RK._plate_atomic(r.op))
-end
+# A scan steps through the vectors of its cell. The cell is then a FlatPPL
+# function of its vectors.
+reads_whole_cell(r) = RK.recipe_kind(r) === :scan
 
 # A cell can ignore what the plate iterates, like a Jacobian that is constant. Its
 # one value then fills the axis of the cells.
@@ -1866,14 +1878,18 @@ cell_axis(x::Term) = x.element === Vector{Float64} ? "$x.ends" : x.code
 cell_axis(x::CellInput) = x.code
 cell_axis(x::CellInput{Vector{Int}}) = "$x.ends"
 cell_axis(x::CellValues) = "$(x.layout.record).ends"
+cell_axis(x::BlockColumn) = first(block_views(x)).selection.index.code
+cell_axis(x::SegmentItems) = cell_axis(x.column)
 cell_axis(x) = unsupported("a cell with the same value for every block")
 
 # A plate as one expression, in which a column stands for the scalars of all cells.
 function column_plate!(ctx, r, args, shared)
-    if any(j -> args[j] isa CellValues && args[j].mapped ||
-                !(j in shared) && is_cell_vector(args[j]), eachindex(args))
+    if any(is_cell_vector, args)
         return inner_cells!(ctx, r, args, shared)
     end
+    # A plate within a cell that reads another value of that cell. Equal numbers
+    # of cells would not show that the two plates have different axes.
+    any(in_cell, args) && throw(NeedsWholeCell())
     # Keep a column-major vector only when every iterated matrix
     # has one. Otherwise lift all cell operations over both axes.
     grid = nothing
@@ -1897,6 +1913,7 @@ function column_plate!(ctx, r, args, shared)
                 unsupported("invalid ragged plate argument")
             return map_cells(x, true)
         end
+        x isa DiscreteMatrix && j in shared && return x
         if x isa MatrixTerm
             j in shared && return x
             packed && return mapped(x.packed.values, true)
@@ -1906,7 +1923,6 @@ function column_plate!(ctx, r, args, shared)
         x isa Group && (j in shared || unsupported("a plate over structs. Give it one vector for each field"))
         x isa Group && return x
         x isa Term || unsupported("non-vector plate argument")
-        x.mapped && unsupported("nested plate")
         mapped(x, !(j in shared))
     end
     n = axis(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
@@ -1947,7 +1963,7 @@ function recipe!(ctx, r, args)
             return mapped(y, false)
         end
         body = RK.plate_body(r)
-        if any(x -> x isa Series, args) || any(q -> reads_whole_cell(q, body, args), body.recipes)
+        if any(x -> x isa Series, args) || any(reads_whole_cell, body.recipes)
             return scan_plate!(ctx, body, args, shared)
         end
         # Most cells are one expression over the columns of all cells. A cell that
@@ -2105,6 +2121,7 @@ function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
     # do so only if no function reads another field of that record.
     ctx = merge(ctx, (; literals=any(holds_integer, params)))
     result = only(body!(ctx, plan, params; inputs=bound, have, checks))
+    result isa BlockColumn && (result = map_cells(cell_values!(ctx, result), false))
     if result isa CellSeries && result.fields === nothing
         result = Term("joinblocks($(result.code))", Float64, result.n * result.width)
     end

@@ -1,7 +1,6 @@
 name: Run tests
 on:
-  push:
-    branches: [main, dev]
+  workflow_dispatch:
   pull_request:
     # `synchronize` fires on new commits pushed to a PR (unlike `edited`, which
     # only fires on title/body edits), so a pushed fix re-runs the suite.

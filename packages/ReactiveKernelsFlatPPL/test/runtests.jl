@@ -19,6 +19,39 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(root_of), args) =
     ReactiveKernelsFlatPPL.Operand("sqrt($(only(args)))", Float64)
 @kernel rooted(x::Float64) = y = x > 0 ? root_of(x) : 0.0
 
+# Functions that FlatPPL cannot read, because they write in a loop or throw. Each
+# has a graph for FlatPPL alone, a prepared kernel that its translation calls.
+function running_total(x)
+    y = copy(x)
+    for i in 2:length(y)
+        y[i] += y[i-1]
+    end
+    y
+end
+@kernel total_graph(x) = y = cumsum(x)
+const total_flat = prepare(total_graph)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(running_total), args) =
+    ReactiveKernelsFlatPPL.call(ctx, total_flat, args)
+@kernel totals(x) = y = running_total(x)
+@kernel totals_direct(x) = y = total_flat(x)
+
+factor_times(K, z) = ReactiveKernels.rk_cholesky_lower(K) * z
+@kernel function factor_graph(K, z)
+    (L, factored) = ReactiveKernels.rk_try_cholesky_lower(K)
+    return L * z
+end
+const factor_flat = prepare(factor_graph)
+@kernel factored(K, z) = y = factor_times(K, z)
+@kernel factored_direct(K, z) = y = factor_flat(K, z)
+
+# `call` with an ordinary function in place of a prepared kernel.
+halved(x) = error("read by its translation alone")
+half(x) = x / 2
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(halved), args) =
+    ReactiveKernelsFlatPPL.call(ctx, half, args)
+@kernel halves(x::Float64) = y = halved(x)
+@kernel halves_direct(x::Float64) = y = half(x)
+
 @testset "ReactiveKernelsFlatPPL" begin
     @test_throws "package translation of root_of" flatppl_source(rooted, (; x = 1.5))
     @eval ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(root_of)) = true
@@ -51,4 +84,17 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(root_of), args) =
     @test F.gather(offsets, F.Operand("lengthof(offsets)", Int, nothing, (3, 3))).element === Int
     m = F.stack_columns(F.Operand("v", Float64, 4), F.Operand("2", Int, nothing, (2, 2)), 2, 2, Matrix{Float64})
     @test m isa F.MatrixOperand && (m.rows, m.cols) == (2, 2)
+    # A call of a graph from a translation is written as the call of that graph.
+    @test flatppl_source(totals, (; x = [1.0, 2.0, 3.0])).text ==
+        flatppl_source(totals_direct, (; x = [1.0, 2.0, 3.0])).text
+    matrix = (; K = [4.0 2.0; 2.0 3.0], z = [1.0, -1.0])
+    @test_throws ArgumentError flatppl_source(factored, matrix)
+    @eval ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(factor_times), args) =
+        ReactiveKernelsFlatPPL.call(ctx, factor_flat, args)
+    graph = flatppl_source(factored, matrix)
+    @test graph.dims == (2,) && occursin("cholesky", graph.text)
+    @test graph.text == flatppl_source(factored_direct, matrix).text
+    # The graph computes what the function does.
+    @test factor_flat(matrix.K, matrix.z) ≈ factor_times(matrix.K, matrix.z)
+    @test flatppl_source(halves, (; x = 3.0)).text == flatppl_source(halves_direct, (; x = 3.0)).text
 end
