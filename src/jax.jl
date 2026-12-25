@@ -2203,12 +2203,12 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
             return _jax_bind_record_entry(ctx, row)
         end
     end
-    # Tuple arrays cross to JAX as columns. Host arrays retain their rows,
-    # except for a named scan's outputs, which are stacked as columns too.
-    if _jax_columns(x.T) && (ctx.host === nothing || eltype(x.T) <: NamedTuple)
+    # Tuple arrays cross to JAX as columns. Host arrays retain their rows
+    # (`_host_tuple_vector`).
+    if _jax_columns(x.T) && ctx.host === nothing
         E = eltype(x.T)
         types = _jax_column_types(E)
-        if ctx.host === nothing && !target && x.T <: AbstractVector && _jax_uniform_record(E) &&
+        if !target && x.T <: AbstractVector && _jax_uniform_record(E) &&
            length(indices) == 1 && !_jax_written_slice(only(indices))
             i = _jax_bound_expr(ctx, _jax_column(x, 1), 1, only(indices))
             if i.T isa Type && i.T <: Integer && i.T !== Bool
@@ -16655,9 +16655,13 @@ _jax_named_depth(@nospecialize(T)) = _jax_is_tuple(T) ?
 # fields.
 function _jax_named_fields!(mod, code::AbstractString, @nospecialize(T))
     helper = _jax_module_helper!(mod, "_rk_fields", _JAX_FIELDS)
+    helper * "(" * code * ", " * _jax_field_names_code(T) * ")"
+end
+# The Python tuple of a named tuple's field names.
+function _jax_field_names_code(@nospecialize(T))
     # Julia escapes `$` in a string, Python does not.
     names = [replace(repr(String(n)), "\\\$" => "\$") for n in fieldnames(T)]
-    helper * "(" * code * ", (" * join(names, ", ") * (length(names) == 1 ? ",))" : "))")
+    "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")")
 end
 # The dtype a column of an input vector of tuples is cast to, or `None`.
 _jax_column_dtype(@nospecialize(F)) = (d = _jax_input_dtype(F); isempty(d) ? "None" : chopprefix(d, ", dtype="))
