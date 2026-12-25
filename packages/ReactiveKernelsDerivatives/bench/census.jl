@@ -50,6 +50,11 @@ function result_types(r::Recipe, types)
     length(declared) == 1 && isconcretetype(T) && return Type[T], false
     T isa DataType && T <: Tuple && isconcretetype(T) && fieldcount(T) == length(declared) &&
         return Type[fieldtypes(T)...], false
+    # Of a plate, inference may give only `Vector`: its cell says the element type.
+    if length(declared) == 1 && recipe_kind(r) === :plate && T isa UnionAll && T <: Array
+        cell = Base.promote_op(r.op.kernel, body_types(r, types)...)
+        isconcretetype(cell) && isconcretetype(T{cell}) && return Type[T{cell}], false
+    end
     guesses = map(stand_in, declared)
     Type[first(g) for g in guesses], any(last, guesses)
 end
