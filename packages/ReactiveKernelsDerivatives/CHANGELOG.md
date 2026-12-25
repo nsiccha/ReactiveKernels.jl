@@ -71,6 +71,11 @@
   `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
   `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
   value is finite. `logsumexp(x)` of a whole array is taken now.
+- `_student_log1p(nu, exp(x))`, a Student prior on a scale, had the value `Inf` and the slope
+  `NaN` beside a finite kernel from `x = 710` on. It now follows the core's function of `x`.
+  So does `_student_log1p(nu, (exp(x) - c) / s)` where `c` is written as 0; with a `c` that
+  is an input, it is as before. `student_t(nu, 0.0, s).logpdf(exp(x))` is finite beside its
+  gradient there, while the kernel alone gives `-Inf`.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed

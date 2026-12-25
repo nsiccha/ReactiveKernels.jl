@@ -46,6 +46,10 @@ function recorded_source(f, types)
     (; names, body, module_, constants)
 end
 const tie_exact_logaddexp = RK._tie_exact_logaddexp
+# The function `g` with `g(log(abs(z)), args...) == f(args..., z)`, or `nothing`, and how the
+# core calls it at `z = exp(x)` and at `z = (exp(x) - c) / s`.
+of_log_abs(f) = RK._rk_log_abs_form(f)
+const at_exp, at_exp_over = RK._rk_at_exp1, RK._rk_at_exp_std1
 # `loggamma(a + m) - loggamma(a)`, how the core joins the two, and its rule for them.
 is_loggamma(f) = RK._rw_loggamma(f) !== nothing
 const gamma_increment = RK._rk_gamma_increment

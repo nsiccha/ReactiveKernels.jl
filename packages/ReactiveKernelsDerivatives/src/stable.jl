@@ -47,6 +47,15 @@ same_function(::typeof(tie_exact_logaddexp), ref) = logaddexp, GlobalRef(RK.LogE
 array_rule!(w::Sweep, ::Union{typeof(shifted_logsumexp),typeof(logsumexp)}, s::Statement, c) =
     give!(w, only(s.args), over_entries!(w.b, share_of, only(s.args), s.name, c))
 
+"The function by which the core computes the call, and its operands as atoms, or `nothing`."
+function form_of_the_core!(b::Builder, ref, args::Vector{Any}, dotted::Bool)
+    asked = Asked(Set{Symbol}(), Dict{Symbol,Any}(), Dict{Expr,Symbol}())
+    foreach(a -> define!(asked, b, a, 6), args)
+    isempty(asked.definitions) && return nothing
+    form = stable_form(core_spelling(ref, args, dotted), asked.definitions, asked.names)
+    form === nothing ? nothing : (; form.f, operands = Any[operand!(b, asked, a) for a in form.operands])
+end
+
 """
     as_the_core!(builder, f, ref, args, dotted; base) -> the result's atom, or nothing
 
@@ -58,12 +67,9 @@ function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
     # The slopes of arithmetic lose nothing as it is written, but for one difference.
     f === (-) && return gamma_difference!(b, ref, args, dotted; base)
     (is_cheap(f) || f === (/)) && return nothing
-    asked = Asked(Set{Symbol}(), Dict{Symbol,Any}(), Dict{Expr,Symbol}())
-    foreach(a -> define!(asked, b, a, 6), args)
-    isempty(asked.definitions) && return nothing
-    form = stable_form(core_spelling(ref, args, dotted), asked.definitions, asked.names)
+    form = form_of_the_core!(b, ref, args, dotted)
     form === nothing && return nothing
-    operands = Any[operand!(b, asked, a) for a in form.operands]
+    operands = form.operands
     entry(a) = (T = atom_type(b, a); dotted && is_array(T) ? eltype(T) : T)
     source = recorded_source(form.f, map(entry, operands))
     source === nothing && return nothing
@@ -93,6 +99,30 @@ function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
     # `log.(exp.(x))` is `x`, in an array of its own as the author wrote it: a write into
     # one of the two leaves the other as it is.
     dotted && x in operands ? call!(b, identity, GlobalRef(Base, :identity), Any[x]; dotted, base, as_written = true) : x
+end
+
+"""
+The call `f(args..., z)` of `z = exp(x)`, or of `z = (exp(x) - 0.0) / s`, by the function of
+`log(abs(z))` that `f` has for the core, or `nothing`. It is finite where `z` is not, as for a
+Student prior on a scale `exp(x)`. The numbers are converted first, as the core does.
+"""
+function at_log_abs!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
+    g = of_log_abs(f)
+    g !== nothing && ref isa GlobalRef || return nothing
+    form = form_of_the_core!(b, ref, args, dotted)
+    form === nothing && return nothing
+    call(h, xs...) = apply!(b, h, GlobalRef(parentmodule(h), nameof(h)), Any[xs...], dotted)
+    entry(a) = is_array(atom_type(b, a)) ? eltype(atom_type(b, a)) : atom_type(b, a)
+    # Whether a `c` from outside is 0 shows in the call only. Then `f` runs as it is written.
+    x, over... = form.f === at_exp ? form.operands[3:3] :
+        form.f === at_exp_over && form.operands[4] isa Number && iszero(form.operands[4]) ? form.operands[3:5] : return nothing
+    more = form.operands[(form.f === at_exp ? 4 : 6):end]
+    T = float(promote_type(entry(x), map(entry, over)...))
+    Base.promote_op(g, T, map(entry, more)...) === Base.promote_op(f, map(entry, args)...) || return nothing
+    as_float(a) = entry(a) === T ? a : a isa Number ? T(a) : with_entries!(b, T, a)
+    x = as_float(x)
+    isempty(over) || (x = call(-, x, call(log, call(abs, as_float(last(over))))))
+    call(g, x, more...)
 end
 
 # `loggamma(a + m) - loggamma(a)` goes to 0 beside its two terms where `a` is large, and so

@@ -9,7 +9,7 @@ using ReactiveKernels
 using LinearAlgebra: I
 using LogExpFunctions: logistic, logit, logsumexp
 import SpecialFunctions
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: bernoulli, loggamma
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: bernoulli, loggamma, _student_log1p, student_t
 @kernel seen_or_not(q::Vector{Float64}, far::Vector{Float64}, seen::Vector{Bool}) = begin
     cells = plate(seen, far, q) do yi, e, a
         bernoulli(logistic(e + a)).logpdf(yi)
@@ -25,6 +25,19 @@ end
     cells = plate(m) do k; loggamma(k + a) - loggamma(a); end
     lp::Float64 = sum(cells)
 end
+# A Student prior on many scales, with a gradient for its degrees of freedom, and with a
+# place that is an input.
+@kernel student_in_cells(q::Vector{Float64}, nu::Float64) = begin
+    cells = plate(q) do x; _student_log1p(nu, exp(x)); end
+    lp::Float64 = sum(cells)
+end
+@kernel student_moved(q::Vector{Float64}, c::Float64) = begin lp::Float64 = _student_log1p(3.0, (exp(q[1]) - c) / 2.5) end
+@kernel student_scaled(q::Vector{Float64}) = begin lp::Float64 = _student_log1p(3.0, (exp(q[1]) - 0.0) / q[2]) end
+@kernel student_law(q::Vector{Float64}) = begin lp::Float64 = student_t(3.0, 0.0, 2.5).logpdf(exp(q[1])) end
+# Data of 32 bits, and all of 32 bits but for the 0, which makes the call one of 64.
+@kernel student_by32(q::Vector{Float64}, s::Float32) = begin lp::Float64 = _student_log1p(3.0, (exp(q[1]) - 0.0) / s) end
+@kernel student_all32(q::Vector{Float32}, s::Float32, nu::Float32) = begin lp::Float64 = _student_log1p(nu, (exp(q[1]) - 0.0) / s) end
+@kernel student_whole(k::Vector{Int}, q::Vector{Float32}, nu::Float32) = begin lp::Float64 = sum(_student_log1p.(nu, exp.(k .+ q))) end
 # Here the shape is a value that the cells share, and may have none.
 @kernel gamma_of_shared(q::Vector{Float64}, m::Vector{Int}) = begin
     cells = plate(m, q[1]) do k, r; a = 2 * r; loggamma(a + k) - loggamma(a); end
@@ -88,6 +101,9 @@ const MORE_FORMS = [
     (:exp_log_square, x -> :(exp(log(abs2($x)))), abs2, [0.5, -3, 1e-100]),
     (:exp_log_exp, x -> :(exp(log(exp($x)))), exp, [400, 1, -400]),
     (:log_two_exp, x -> :(log(exp($x) + exp(2 * $x))), x -> log(exp(x) + exp(2x)), [800, 1, -800]),
+    # A Student prior on a scale, as such and divided by a scale of its own.
+    (:student_of_exp, x -> :(_student_log1p(3.0, exp($x))), x -> log(1 + exp(2x) / 3), [712, 5000, 1, -40]),
+    (:student_over, x -> :(_student_log1p(3.0, (exp($x) - 0.0) / 2.5)), x -> log(1 + exp(2x) / big(18.75)), [712, 5000, 1, -40]),
     # The number is one call for the core, the dotted one is computed as it is written.
     (:sigmoid, x -> :(log(1 / (1 + exp(-$x)))), x -> log(sigmoid(x)), [800, 1, -30, -700]),
 ]
@@ -501,6 +517,59 @@ end
 # At `a = 1e16` the slopes of the two terms are the same number.
 rises(a, m) = sum((log(big(a) + j) for j in 0:m-1); init = big(0.0))
 its_slope(a, m) = sum((1 / (big(a) + j) for j in 0:m-1); init = big(0.0))
+@testset "a Student prior on a scale" begin
+    @testset "in the cells of a plate, $active" for active in (:q, :nu)
+        q, g = [712.0, 5000.0, 1.0, -40.0], gradient_kernel(Stable.student_in_cells; active)
+        for nu in (3.0, 0.5, 1e6)
+            value, slopes = prepare(g)(q, nu)
+            t = exp.(2 .* big.(q)) ./ nu
+            @test value ≈ sum(log1p.(t)) && value ≈ only(prepare(Stable.student_in_cells)(q, nu))
+            @test slopes ≈ (active === :q ? 2 .* t ./ (1 .+ t) : -sum(t ./ (1 .+ t)) / nu) rtol = 1e-13
+            @test last(prepare_nonallocating(g, q, nu)(q, nu)) == slopes
+        end
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, 3.0)])).value
+        @test last(there) ≈ last(prepare(g)(q, 3.0))
+        # No scale at all, one, and the errors of the kernel.
+        @test first(prepare(g)(Float64[], 3.0)) == 0 && all(iszero, last(prepare(g)(Float64[], 3.0)))
+        @test_throws DomainError prepare(g)(q, -1.0)
+        @test first(prepare(g)(Float64[], -1.0)) == 0
+    end
+    # With a slope for the scale of the prior, of either sign, and as the law.
+    g = prepare(gradient_kernel(Stable.student_scaled; active = :q))
+    for (x, s) in ((712.0, 2.5), (712.0, -2.5), (1.0, 2.5), (1.0, -2.5))
+        t = (exp(big(x)) / s)^2 / 3
+        @test all(isapprox.(g([x, s]), (log1p(t), 2t / (1 + t) .* [1, -1 / s]); rtol = 1e-13))
+    end
+    # The kernel of the law gives `-Inf` at 712, where the density is finite.
+    for x in (712.0, 1.0)
+        value, slopes = prepare(gradient_kernel(Stable.student_law; active = :q))([x])
+        t(x) = (exp(big(x)) / 2.5)^2 / 3
+        @test value ≈ only(prepare(Stable.student_law)([1.0])) - 2 * (log1p(t(x)) - log1p(t(1))) rtol = 1e-13
+        @test slopes ≈ [-4t(x) / (1 + t(x))] rtol = 1e-13
+    end
+    # The digits of 64 bits are kept beside data of 32.
+    for (x, s) in ((1.0, 0.1f0), (-5.0, 1.0f-3), (712.0, 0.1f0))
+        t = (exp(big(x)) / s)^2 / 3
+        @test all(isapprox.(prepare(gradient_kernel(Stable.student_by32; active = :q))([x], s), (log1p(t), [2t / (1 + t)]); rtol = 1e-14))
+    end
+    for x in (1.0f0, -5.0f0, 100.0f0)
+        t = (exp(big(x)) / 0.1f0)^2 / 3
+        value, slopes = prepare(gradient_kernel(Stable.student_all32; active = :q))([x], 0.1f0, 3.0f0)
+        @test value ≈ only(prepare(Stable.student_all32)([x], 0.1f0, 3.0f0)) rtol = 1e-14
+        @test slopes isa Vector{Float32} && slopes ≈ [2t / (1 + t)]
+    end
+    value, slopes = prepare(gradient_kernel(Stable.student_whole; active = :q))([1, 100], Float32[0.5, 0.5], 3.0f0)
+    @test value ≈ only(prepare(Stable.student_whole)([1, 100], Float32[0.5, 0.5], 3.0f0)) && slopes isa Vector{Float32} && slopes[2] ≈ 2
+    # An infinite number of degrees of freedom is the normal prior.
+    g = prepare(gradient_kernel(Stable.student_in_cells; active = :q))
+    @test all(g([1.0, -2.0], Inf) .≈ (exp(2.0) + exp(-4.0), [2 * exp(2.0), 2 * exp(-4.0)]))
+    # Around a place other than 0 the call is taken as it is written.
+    g = prepare(gradient_kernel(Stable.student_moved; active = :q))
+    for c in (0.0, 1.5), x in (1.0, -40.0)
+        z = (exp(big(x)) - c) / 2.5
+        @test all(isapprox.(g([x], c), (log1p(z^2 / 3), [2z / (3 + z^2) * exp(big(x)) / 2.5]); rtol = 1e-13))
+    end
+end
 @testset "loggamma(a + m) - loggamma(a), $name" for name in (:gamma_rise, :gamma_fall, :gamma_number)
     kernel, sign = of(name, Float64), name === :gamma_fall ? -1 : 1
     g = gradient_kernel(kernel; active = :q)
