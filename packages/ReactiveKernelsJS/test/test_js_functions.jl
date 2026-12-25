@@ -251,6 +251,23 @@ end
     end
 end
 
+# Vectors of whole numbers and of Bool that a program fills itself.
+function js_fn_fill_counts(x, k)
+    counts, large, places = zeros(Int, k), zeros(Bool, length(x)), ones(Int, length(x))
+    all_small = ones(Bool, k)
+    for i in eachindex(x)
+        slot = (i - 1) % k + 1
+        counts[slot] += 1
+        large[i] = x[i] > 1
+        places[i] += i
+        x[i] > 1 && (all_small[slot] = false)
+    end
+    (counts, large, places, all_small)
+end
+@kernel js_fn_counts(x::V, k::Int) = begin
+    r = js_fn_fill_counts(x, k)
+end
+
 @testset "js_source of plain-helper idioms" begin
     @testset "Node agrees with native: $name ($vectors)" for (name, k, have, want, types, cases) in CASES,
                                                              vectors in (:array, :float64array)
@@ -396,6 +413,18 @@ end
             good, bad = ReactiveKernels.js_run(source, :f, [([2.0, 5.0], 0), ([2.0, 5.0], 1)])
             @test good.value == 10.0
             @test bad.julia_error && bad.error == "DomainError"
+        end
+    end
+
+    @testset "zeros and ones of whole numbers and of Bool" begin
+        source = ReactiveKernels.js_source(js_fn_counts; have = (:x, :k), want = :r, types = (; x = V, k = Int), name = :f)
+        if NODE
+            cases = [([0.5, 2.0, 3.0], 2), ([0.5], 1), (Float64[], 3), (Float64[], 0)]
+            for (case, got) in zip(cases, ReactiveKernels.js_run(source, :f, cases))
+                counts, large, places, all_small = js_fn_fill_counts(case...)
+                @test Tuple(map(collect, got.value)) == (counts, large, places, all_small)
+                @test all(b -> b isa Bool, got.value[2]) && all(b -> b isa Bool, got.value[4])
+            end
         end
     end
 
