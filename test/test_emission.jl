@@ -74,6 +74,16 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         g = deepcopy(f)
         @test g.body == f.body && g.body !== f.body
         @test g.source_module === Main
+        # Equal functions are one key of the C++ translator, alone and inside
+        # the values that hold them; a different literal type is another key.
+        key(x) = (e = RK._CppEqual(x); (e, hash(e)))
+        for wrap in (identity, x -> (x, 1), x -> Any[x, "a"], x -> Expr(:call, x, 2),
+                     x -> QuoteNode(x), x -> (; inner = (x,)))
+            (a, ha), (b, hb) = key(wrap(f)), key(wrap(g))
+            @test isequal(a, b) && ha == hb
+        end
+        @test !isequal(RK._CppEqual((f, 1)), RK._CppEqual((g, 1.0)))
+        @test length(Dict(RK._CppEqual(f) => 1, RK._CppEqual(g) => 2)) == 1
     end
     @testset "Python names" begin
         used = Set{String}()
