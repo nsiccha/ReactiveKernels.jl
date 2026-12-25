@@ -7,7 +7,7 @@ import Enzyme, ReactiveKernelsJS
 
 module ViewKernels
 using ReactiveKernels
-const V = Vector{Float64}
+const V, M = Vector{Float64}, Matrix{Float64}
 
 @kernel centered(q::V, y::V) = begin
     theta = view(q, 3:length(q))
@@ -92,6 +92,24 @@ end
     end
     lp::Float64 = sum(cells)
 end
+@kernel over_a_column(q::M, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in view(q, :, 2)
+            s += t^2
+        end
+        s
+    end
+end
+@kernel over_a_row(q::M, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in view(q, 2, :)
+            s += t^2
+        end
+        s
+    end
+end
 @kernel single(q::Vector{Float32}, y::Vector{Float32}) = begin
     lp::Float32 = begin
         s = 0.0f0
@@ -148,6 +166,7 @@ const VIEWS = [
         (VW.centered, :q), (VW.centered, :y), (VW.zipped, :q), (VW.zipped, :y), (VW.counted, :q), (VW.up_to_its_length, :q),
         (VW.up_to_its_length, :y), (VW.entries_twice, :q), (VW.part_of_a_part, :q), (VW.branch_in_cell, :q),
         (VW.scale_in_cell, :q)))...,
+    ((kernel, :q, n -> ([0.2i - 0.3j for i in 1:max(n, 2), j in 1:3], Float64[])) for kernel in (VW.over_a_column, VW.over_a_row))...,
 ]
 views_moved(x, i, h) = (x = copy(x); x[i] += h; x)
 views_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
