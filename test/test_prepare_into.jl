@@ -156,18 +156,19 @@ first_scaled(set, s) = s .* reverse(first(set))
 end
 
 @testset "a destination that a dictionary or a set holds is refused" begin
-    for (kernel, hold) in ((scaled_entry, a -> Dict{Symbol,Vector{Float64}}(:a => a)),
-                           (scaled_entry, a -> Dict{Symbol,Any}(:a => a)),
-                           (scaled_entry, a -> IdDict{Any,Any}(:a => a)),
-                           (scaled_entry, a -> Dict(:a => a, :rows => view(a, 1:2))),
-                           (scaled_member, a -> Set([a])))
+    for (kernel, port, hold) in (
+            (scaled_entry, :t, a -> Dict{Symbol,Vector{Float64}}(:a => a)),
+            (scaled_entry, :t, a -> Dict{Symbol,Any}(:a => a)),
+            (scaled_entry, :t, a -> IdDict{Any,Any}(:a => a)),
+            (scaled_entry, :t, a -> Dict(:a => a, :rows => view(a, 1:2))),
+            (scaled_member, :set, a -> Set([a])))
         a = [1.0, 2.0, 3.0]
         held = hold(a)
-        port = first(prepare(kernel).inputs)
+        bound = NamedTuple{(port,)}((held,))
         for call in (dst -> prepare_into(kernel, held, 2.0)(dst, held, 2.0),
-                     dst -> prepare_into(kernel; bound = (port => held,))(dst, 2.0))
+                     dst -> prepare_into(kernel; bound)(dst, 2.0))
             @test call(zeros(3)) == [6.0, 4.0, 2.0]
-            @test_throws ArgumentError call(a)
+            @test_throws "destination overlaps an input" call(a)
             @test a == [1.0, 2.0, 3.0]
         end
     end
