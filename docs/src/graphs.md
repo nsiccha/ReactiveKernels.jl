@@ -333,8 +333,11 @@ Tutorials.generated(square)
 ```
 
 A generated expression may reference the prepared object's `constants` and
-`callables` tuples. It is an inspection view of that object, not necessarily a
-standalone function that can be pasted into another session. The
+`callables` tuples, and it holds some objects, such as an input check, as
+values. Its text is Julia syntax, where such an object is `$(QuoteNode(…))`
+around what `show` prints for it (0.2.317 and later). It is an inspection view
+of the prepared object, not necessarily a standalone function that can be pasted
+into another session. The
 [visualization guide](visualization.md) covers graph and expression exports.
 
 Use [bound regression](bound-regression.md) to select predictions and residuals

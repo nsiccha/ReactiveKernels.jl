@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.317
+
+- **Fixed:** the text of `code_expr`, `string(code_expr(kernel))`, is Julia syntax
+  for four kinds of program whose text did not parse:
+  - a program that checks the arguments of a composed kernel's call. The check
+    printed the values the call computes, and a generated name such as
+    `##value#1` began a comment. It now holds none of them, as the compiled
+    program already did;
+  - a program with a chained comparison, `0 <= x <= n`, whose operators printed as
+    `Base.:<=`. A chain with an operator that is not Base's is called as a
+    function of its own;
+  - on Julia 1.10, a program with a pure method called in a lazy branch, which
+    captured the method's kernel under a name with a space;
+  - a program that holds a `KernelSpec`.
+- A `Value` prints a name that Julia cannot read bare as `var"lp.scale"::Float64`.
+  A `KernelSpec` prints as `KernelSpec(x, s -> lp; ports = 3, recipes = 4)`, and
+  each kernel without inputs as `() -> lp`.
+
 ## 0.2.316
 
 - **Fixed, wrong results:** in `jax_source`, more stores through a second name of
