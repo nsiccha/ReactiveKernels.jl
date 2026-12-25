@@ -205,8 +205,6 @@ end
 const V = Vector{Float64}
 const SERIES = [3.0, 12.5, 7.25, 20.0, 1.5, 11.0]
 const CASES = [
-    (:js_fn_lazy_plates, js_fn_lazy_plates, (:x, :a, :n), (:asked, :counted, :within), (; x = V, a = Float64, n = Int),
-     [([1.0, 2.0], 2.0, 3), ([1.0, 2.0], -2.0, 0), (Float64[], 1.0, 2)]),
     (:js_fn_merge, js_fn_merge, (:a, :b, :c), (:total, :head, :tail, :middle), (; a = Float64, b = Float64, c = Float64),
      [(5.0, 2.0, 0.5), (-0.0, NaN, 3.0)]),
     (:js_fn_find, js_fn_find, (:key, :keys, :values, :x, :level, :b, :n, :c),
@@ -250,6 +248,8 @@ const CASES = [
       (SERIES, 7),      # outside the series' index range
       (SERIES, 5),      # 10:-3:1 has four elements
       (Float64[], 1)]),
+    (:js_fn_lazy_plates, js_fn_lazy_plates, (:x, :a, :n), (:asked, :counted, :within), (; x = V, a = Float64, n = Int),
+     [([1.0, 2.0], 2.0, 3), ([1.0, 2.0], -2.0, 0), (Float64[], 1.0, 2)]),
 ]
 
 agree(a::Real, b::Real) = (isnan(a) && isnan(b)) ||
