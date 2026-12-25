@@ -664,6 +664,71 @@ end
     end
     lp::Float64 = t + logdet(C) * m[1]
 end
+# A single sum runs with a slope of 1 and is multiplied afterwards, unless a pass hands its
+# part to something that is not a number: also where that is a factorization alone.
+@kernel factor_alone_in_a_sum(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        C = cholesky(Symmetric(A))
+        t = 0.0
+        for k in 1:length(y)
+            t += logdet(C) * k
+        end
+        sin(t) * m[1]
+    end
+end
+@kernel solve_alone_in_a_sum(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        C = cholesky(Symmetric(A))
+        t = 0.0
+        for k in 1:length(y)
+            t += logdet(C) * y[k] + dot(m, C \ y) * k
+        end
+        exp(t / 4)
+    end
+end
+@kernel triangle_alone_in_a_sum(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        L = LowerTriangular(A)
+        t = 0.0
+        for k in 1:length(y)
+            t += sum(abs2, L \ y) * k
+        end
+        sin(t) * m[1]
+    end
+end
+@kernel shift_in_a_sum(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        J = exp(A[1, 1]) * I
+        t = 0.0
+        for k in 1:length(y)
+            t += logdet(cholesky(Symmetric(A + J))) * k
+        end
+        sin(t) * m[1]
+    end
+end
+# The factorization and the shift come from outside the loop's statement.
+@kernel factor_apart_then_met(A::M, m::V, y::V) = begin
+    C = cholesky(Symmetric(A))
+    t = begin
+        t = 0.0
+        for k in 1:length(y)
+            t += logdet(C) * y[k] + dot(m, C \ y) * k
+        end
+        t
+    end
+    lp::Float64 = sin(t) * m[1] + logdet(C)
+end
+@kernel shift_from_outside(A::M, m::V, y::V) = begin
+    J = exp(A[1, 1]) * I
+    t = begin
+        t = 0.0
+        for k in 1:length(y)
+            t += sum(abs2, A + J) * k
+        end
+        t
+    end
+    lp::Float64 = sin(t / 1000) * m[1]
+end
 # One sum over both loops, which then meets other numbers in the same statement.
 @kernel one_sum_over_a_factor(A::M, m::V, y::V) = begin
     L = cholesky(Symmetric(A)).L
@@ -778,6 +843,7 @@ end
 end
 const KERNELS = (; covariance_by_loop, covariance_apart, entries_of_the_factor, entries_of_a_plain_factor, entries_of_a_symmetric,
     beside_a_loop, factor_in_a_loop, factor_before_a_loop, factor_apart_from_a_loop, factor_then_write, sums_beside_a_loop,
+    factor_alone_in_a_sum, factor_apart_then_met, shift_from_outside,
     one_sum_over_a_factor, one_sum_over_a_symmetric, inner_sum_over_a_factor, entries_of_triangles, entries_of_a_diagonal, entries_of_rows)
 end
 @testset "loops and matrices" begin
@@ -798,7 +864,8 @@ symmetric_points(n) = ((A, m, y) = points_of(n); (Matrix(Symmetric(A)), m, y))
     name in (:covariance_apart, :entries_of_the_factor, :entries_of_a_plain_factor) && @test allocated(reusing, args) == 0
 end
 @testset "refused: $name" for (name, why) in (:view_then_write => "which another value may share",
-        :solve_then_write => "after the statement has written over them", :product_then_write => "after the statement has written over them")
+        :solve_then_write => "after the statement has written over them", :product_then_write => "after the statement has written over them",
+        :solve_alone_in_a_sum => "from every pass", :triangle_alone_in_a_sum => "from every pass", :shift_in_a_sum => "from every pass")
     @test_throws why gradient_kernel(getglobal(LoopsAndMatrices, name); active = (:A, :m, :y))
 end
 end

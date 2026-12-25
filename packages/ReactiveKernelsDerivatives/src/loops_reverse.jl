@@ -234,9 +234,9 @@ function hand_back!(w::Sweep, l::Loop)
         # A loop inside may have joined what it adds to its own passes on the way forward.
         arrays = unit && (!isempty(stored_arrays(arm.b.steps)) ||
             !isdisjoint(stored_arrays(arm.inside.forward), values(shadows.names)) ||
-            any(x -> !(x in own) && is_array(b.types[x]), keys(arm.whole)))
+            any(x -> !(x in own) && !is_number(b.types[x]), keys(arm.whole)))
         any(more) || !isempty(late) || arrays || break
-        # What is added to an array would need another pass over it.
+        # What is added to an array, or handed to a factorization, would need another pass.
         unit = false
         # An earlier pass has a cotangent of its own through these.
         restore!(b, saved)

@@ -268,3 +268,43 @@ end
         @test allocated(reusing, args) == 0
     end
 end
+
+# A matrix without rows or columns beside a vector: no entries, whatever the vector has.
+# The slope behind each sum is infinite at `q[2] == 0`.
+module NoEntries
+using ReactiveKernels
+const M, V = Matrix{Float64}, Vector{Float64}
+@kernel vector_first(q::V, m::V, A::M) = begin; lp::Float64 = sum(m .* (A .* (1 / q[2]))); end
+@kernel matrix_first(q::V, m::V, A::M) = begin; lp::Float64 = sum((A .* (1 / q[2])) .* m); end
+@kernel both_active(q::V, m::V, A::M) = begin; lp::Float64 = sum((m .* q[1]) .* (A .* (1 / q[2]))); end
+@kernel by_row(q::V, m::V, A::M) = begin; lp::Float64 = sum(m' .* (A' .* (1 / q[2]))); end
+@kernel two_sums(q::V, m::V, A::M) = begin; lp::Float64 = sum(sin.(m .+ q[1]) .* A) * q[1] + sum(m .* (A .* (2 / q[2]))); end
+@kernel column_and_row(q::V, x::V, y::V) = begin; lp::Float64 = sum(x .+ y') * q[1]^0.5; end
+const KERNELS = (; vector_first, matrix_first, both_active, by_row, two_sums)
+end
+@testset "a matrix without entries beside a vector: $name" for (name, kernel) in pairs(NoEntries.KERNELS)
+    g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    for (rows, columns) in ((3, 0), (0, 2), (0, 0))
+        args = ([0.5, 0.0], ones(rows), ones(rows, columns))
+        @test prepare(g)(args...) == (0.0, [0.0, 0.0])
+        @test enzyme(args...)[2] == [0.0, 0.0]
+    end
+    args = ([0.5, 0.7], [0.3, -1.0, 2.0], [1.0 2.0; 0.5 -1.0; 3.0 0.1])
+    value, slope = prepare(g)(args...)
+    @test value ≈ f(args...)
+    @test close_to(slope, difference(f, args, 1); tolerance = 1e-8)
+    @test close_to(slope, enzyme(args...)[2]; tolerance = 1e-11)
+    reusing = prepare_nonallocating(g, args...)
+    reusing(args...); reusing(args...)
+    @test allocated(reusing, args) == 0
+end
+@testset "a column and a row without entries" begin
+    # Enzyme gives `NaN` for a number outside the sum; the true slope is 0.
+    ours, density = prepare(gradient_kernel(NoEntries.column_and_row; active = :q)), prepare(extract(NoEntries.column_and_row; want = :lp))
+    @test ours([0.0], [1.0, 2.0], Float64[]) == (0.0, [0.0])
+    @test ours([0.0], Float64[], [1.0, 2.0]) == (0.0, [0.0])
+    args = ([0.4], [1.0, 2.0], [0.5, 0.1, -3.0])
+    @test close_to(ours(args...)[2], difference((a...) -> density(a...), args, 1); tolerance = 1e-8)
+end
