@@ -210,6 +210,8 @@ function restore!(b::Builder, (saved, steps))
         now isa Dict ? merge!(now, before) : union!(now, before)
     end
     resize!(b.steps, steps)
+    # The names are given back too, so what was entered could mean another value by now.
+    forget!(b.calls)
 end
 
 # Returns the check of its passes, as `lower_statement!` does: one value for all of
