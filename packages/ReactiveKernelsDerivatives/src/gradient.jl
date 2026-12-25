@@ -25,8 +25,8 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, `hcat`, `vcat`, functions and kernels that the kernel calls, plates and `for`
-loops.
+tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
+kernel calls, plates and `for` loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
   carry numbers from one pass to the next and write into arrays that their statement
@@ -54,8 +54,8 @@ known derivative and cannot be taken apart raise a [`GradientError`](@ref) that 
 them.
 
 The matrices of one elementwise expression must have one size, and so must the
-arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
-`dims` may stand beside matrices, with one number per row or per column. Where Julia
+arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum`, `logsumexp`,
+`maximum` or `minimum` with `dims` may stand beside matrices, with one number per row or per column. Where Julia
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`. An
 assignment that nobody reads is not run, also not for the error it would throw.
 
@@ -64,6 +64,9 @@ gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its o
 are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`, `acosh` and
 `pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one is infinite,
 and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1.
+
+Where several entries are equal to the `maximum`, the first of them has its slope, and
+where several are equal to the `minimum`, the last, as with Enzyme.
 
 A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
 triangle and zeros in the other. An entry that stands for two places has the sum of

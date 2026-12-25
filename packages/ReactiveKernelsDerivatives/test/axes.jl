@@ -593,7 +593,17 @@ end
         total
     end
 end
-const KERNELS = (; in_a_loop, columns, matrix_and_vector, counted_only, numbers, vectors, literal, row_above, rows_below, turned, turned_after, used_twice)
+# Running totals, as in a vector whose entries add up to 0.
+@kernel running(q::V, x::V, X::M) = begin
+    w = x .* q[1]
+    total = sum(w) .- cumsum(w) .+ w
+    lp::Float64 = sum(sin.(vcat(sum(total) * q[3], total .* q[2], cumsum(q)))) + sum(cumsum(w; dims = 1))
+end
+@kernel running_along_axes(q::V, x::V, X::M) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(sin.(cumsum(A; dims = 1))) + sum(cos.(cumsum(A; dims = 2) .* q[2])) + sum(cumsum(A; dims = 2)) * q[3]
+end
+const KERNELS = (; running, running_along_axes, in_a_loop, columns, matrix_and_vector, counted_only, numbers, vectors, literal, row_above, rows_below, turned, turned_after, used_twice)
 @kernel of_inputs(A::M, B::M, x::V) = begin; lp::Float64 = sum(sin, hcat(A, x, B) .* 2) + sum(cos, vcat(A', B')); end
 @kernel triangles(q::V, X::M) = begin
     L = LowerTriangular(X .* q[1])
@@ -647,4 +657,75 @@ end
     value, slope = prepare(gradient_kernel(BesideKernels.in_32_bits; active = :q))(q, x)
     @test (typeof(value), typeof(slope)) == (Float32, Vector{Float32})
     @test slope ≈ [sum(x .* cos.(x .* q[1])) + 2q[1], 2q[2]]
+end
+
+# The largest and the smallest entry: the slope goes to that entry.
+module Extremes
+using ReactiveKernels, LinearAlgebra
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel of_a_triangle(q::V, X::M) = begin
+    L = LowerTriangular(X .* q[1])
+    lp::Float64 = maximum(L) + sum(sin.(maximum(L; dims = 2))) * q[2] + sum(sin.(cumsum(L; dims = 1)))
+end
+@kernel largest(q::V, x::V, X::M) = begin; m = maximum(x .* q[1] .+ q[2]); lp::Float64 = m + log(sum(exp.(x .* q[1] .+ q[2] .- m))); end
+@kernel by_a_function(q::V, x::V, X::M) = begin; lp::Float64 = maximum(abs, x .* q[1]) * q[2] + minimum(abs2, x .- q[2]); end
+@kernel smallest(q::V, x::V, X::M) = begin; lp::Float64 = minimum(x .* q[1]) * q[2] - minimum(X .* q[1]); end
+@kernel by_row(q::V, x::V, X::M) = begin
+    L = X .* q[1] .+ q[2]
+    m = vec(maximum(L; dims = 2))
+    lp::Float64 = sum(m .+ log.(vec(sum(exp.(L .- m); dims = 2)))) + sum(sin, minimum(L; dims = 2))
+end
+@kernel by_column(q::V, x::V, X::M) = begin; lp::Float64 = sum(sin, maximum(X .* q[1]; dims = 1)) + sum(minimum(abs2, X .- q[2]; dims = 1)); end
+@kernel first_largest(x::Vector{Float64}) = begin; lp::Float64 = maximum(x) * 2; end
+@kernel last_smallest(x::Vector{Float64}) = begin; lp::Float64 = minimum(x) * 2; end
+@kernel along_both(A::Matrix{Float64}) = begin
+    lp::Float64 = sum(sin, maximum(A; dims = 2)) + sum(cos, minimum(A; dims = 2)) + sum(exp, maximum(A; dims = 1)) + sum(abs2, minimum(A; dims = 1))
+end
+@kernel of_each_row(A::Matrix{Float64}) = begin; lp::Float64 = sum(sin, maximum(A; dims = 2)); end
+const KERNELS = (; largest, by_a_function, smallest, by_row, by_column)
+end
+@testset "the largest and the smallest entry: $name" for (name, kernel) in pairs(Extremes.KERNELS)
+    g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    input(rows, columns) = ([0.7, -0.4], Float64[cos(i) for i in 1:rows], Float64[sin(i + 2j) for i in 1:rows, j in 1:columns])
+    reusing = prepare_nonallocating(g, input(5, 4)...)
+    for args in (input(5, 4), input(1, 1), input(1, 6), input(40, 7), input(300, 3))
+        value, slope = prepare(g)(args...)
+        @test value ≈ f(args...)
+        @test close_to(slope, difference(f, args, 1); tolerance = 1e-6)
+        @test close_to(slope, theirs(args...)[2]; tolerance = 1e-11)
+        reusing(args...); reusing(args...)
+        @test allocated(reusing, args) == 0
+        @test close_to(reusing(args...)[2], slope; tolerance = 1e-13)
+    end
+end
+@testset "extremes and running totals of a triangle" begin
+    args = ([0.3, -0.4], [1.0 2 -1; 3 0.5 2; 0.2 1 4])
+    density = prepare(extract(Extremes.of_a_triangle; want = :lp))
+    slope = prepare(gradient_kernel(Extremes.of_a_triangle; active = :q))(args...)[2]
+    @test close_to(slope, difference((a...) -> density(a...), args, 1); tolerance = 1e-7)
+end
+@testset "equal entries: the slope is where Enzyme has it" begin
+    enzyme(kernel, active, x) = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)(x)[2]
+    ours(kernel, active, x) = prepare(gradient_kernel(kernel; active))(x)[2]
+    for (n, at) in ((3, [1, 2]), (5, [1, 3, 5]), (17, [4, 12]), (300, [7, 150, 290]))
+        x = [sin(1.0i) / 2 for i in 1:n]
+        x[at] .= 2
+        @test ours(Extremes.first_largest, :x, x) == enzyme(Extremes.first_largest, :x, x) == [i == first(at) ? 2 : 0 for i in 1:n]
+        x[at] .= -2
+        @test ours(Extremes.last_smallest, :x, x) == enzyme(Extremes.last_smallest, :x, x) == [i == last(at) ? 2 : 0 for i in 1:n]
+    end
+    for x in ([-0.0, 0.0, -1.0], [0.0, -0.0, -1.0], [0.0, -0.0, 1.0], [-0.0, 0.0, 1.0])
+        @test ours(Extremes.first_largest, :x, x) == enzyme(Extremes.first_largest, :x, x)
+        @test ours(Extremes.last_smallest, :x, x) == enzyme(Extremes.last_smallest, :x, x)
+    end
+    A = [1.0 3 3 0; 2 2 1 2; 0 0.5 0.25 0.5; 3 1 0 0; 3 0 1 2]
+    @test ours(Extremes.along_both, :A, A) ≈ enzyme(Extremes.along_both, :A, A)
+    @test all(isnan, ours(Extremes.first_largest, :x, [1.0, NaN, 2.0]))
+    # Without rows there is nothing to find in any of them.
+    @test prepare(gradient_kernel(Extremes.of_each_row; active = :A))(zeros(0, 3)) == (0.0, zeros(0, 3))
+    # Nothing is the largest of no entries: the error is the kernel's own.
+    @test_throws MethodError prepare(Extremes.first_largest)(Float64[])
+    @test_throws MethodError ours(Extremes.first_largest, :x, Float64[])
 end
