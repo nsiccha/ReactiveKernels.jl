@@ -2244,6 +2244,8 @@ end
     default = let a = copy(x), b = get([2 .* x], 5, a); b .+= 1; sum(a) end
     # Nothing is shared.
     not_the_default = let a = copy(x), b = get([2 .* x], 1, a); a .+= 1; sum(a) + sum(b) end
+    only_read = let a = copy(x), r = [a, 2 .* x], b = get(r, 1, x); r[2] .+= 1; sum(a) + sum(b) + sum(r[2]) end
+    number = let a = copy(x), b = get(a, 2, 0.0), c = get(() -> 0.0, a, 7); a .+= 1; b + c + sum(a) end
     tuple = let a = copy(x), t = ntuple(k -> k .* a, Val(2)), b = t[1]; b .+= 1; sum(a) + sum(t[2]) end
     moved = let a = copy(x), r = second_moved(a); r[1] .+= 1; sum(r[2]) end
     made = let a = copy(x), r = second_made_in_a_loop(a); r[1] .+= 1; sum(r[2]) end
@@ -2265,6 +2267,7 @@ end
 @testset "an array that a call gives back, wraps or puts into something" begin
     native = second_compared(jax_second_through_calls, [1.0, 2.0, 4.0])
     @test (native.back, native.from_list, native.default, native.not_the_default) == (10.0, 10.0, 10.0, 24.0)
+    @test (native.only_read, native.number) == (31.0, 12.0)
     @test (native.tuple, native.moved, native.made, native.fields, native.one_place) == (21.0, 7.0, 14.0, 14.0, 21.0)
     @test (native.wrapped, native.wrapped_before, native.scaled, native.copied) == (49.0, 31.0, 14.0, 14.0)
     # Each is one that JAX emission once gave the old values of an array.
@@ -2284,6 +2287,12 @@ end
     refused(:(let a = copy(x), d = Diagonal(a); a .+= 1; sum(d) end), shared(:d))
     refused(:(let a = x .* x', d = Symmetric(a); a[1, 2] = 9.0; sum(d) end), shared(:d))
     refused(:(let a = copy(x), t = ntuple(k -> a, Val(2)), b = t[1]; b .+= 1; sum(t[2]) end), "writes into an array that")
+    # `get` gives an entry of the list or what stands in for it: `b` may be either.
+    for value in (:(get(r, 1, x)), :(get(r, length(x) - 2, x)), :(get(() -> 3 .* x, r, 1)), :(get(() -> a, [2 .* x], length(x))),
+                  :(get([a, 2 .* x], length(x) - 2, x)), :(get(g, r, 5)))
+        refused(:(let a = copy(x), g = () -> a, r = [a, 2 .* x], b = $value; b .+= 1; sum(a) end), shared(:a))
+    end
+    refused(:(let a = copy(x), r = [a, 2 .* x], b = get(r, 1, x); a .+= 1; sum(b) end), shared(:b))
     refused(:(let a = copy(x), r = second_put_again(a); r[1] .+= 1; sum(r[2]) end), shared(:r))
     refused(:(let a = copy(x), r = second_put_in_a_loop(a); r[1] .+= 1; sum(r[2]) end), shared(:r))
     # A branch may put it at a second place, or only at one.
@@ -2323,6 +2332,10 @@ end
         while k >= 1; s += f(view(a, :, k)); k = k - 1; end
         s
     end
+    typed = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k::Int = 1
+        while k <= 3; s += f(view(a, :, k)); k += 1; end
+        s
+    end
     first = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 0
         while k < 3; k += 1; s += f(view(a, :, k)); end
         s
@@ -2340,7 +2353,7 @@ end
 @traceable second_calls_itself(r, n) = n == 0 ? sum(r) : second_calls_itself(2 .* r, n - 1)
 @testset "counters of `while` loops, `fill` of an array and functions that call themselves" begin
     native = second_compared(jax_second_counters, [1.0, 2.0, 4.0])
-    @test values(native) == (58.0, 58.0, 58.0, 27.0, 84.0)
+    @test values(native) == (58.0, 58.0, 58.0, 58.0, 27.0, 84.0)
     refused(ex, message) = begin
         spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}) = begin
             y = $ex

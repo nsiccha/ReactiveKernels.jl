@@ -31,9 +31,9 @@ are recorded in the git history only.
   made where the store is, once before a loop, and not for an index that the source
   shows to have no repeats, as a range or `sortperm(x)`.
 - **Fixed, wrong results:** in `jax_source`, more ways to get a second name of an array
-  are known, where that name kept the old values without an error. `b = get(list, k, a)`
-  and `b = f(a)` of a helper that returns its argument give `a` the stores into `b`. The
-  kernel is refused where a wrapper such as `Diagonal(a)`, `ntuple(k -> a, Val(2))`, a list
+  are known, where that name kept the old values without an error. `b = f(a)` of a helper
+  that returns its argument gives `a` the stores into `b`. The kernel is refused where
+  `b = get(list, k, c)`, a wrapper such as `Diagonal(a)`, `ntuple(k -> a, Val(2))`, a list
   that a helper builds and then changes, a record with one array in two fields, or a loop
   such as `for k in 2:n; r[k] = r[k-1]; end` leaves an array under a name that no statement
   can give the store.

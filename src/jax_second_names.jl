@@ -4410,19 +4410,19 @@ function _jax_names_links(w, name::Symbol, ex)
             f === tuple ? (return _jax_names_links(w, name, Expr(:tuple, a, rest...))) :
             (f === getfield || f === getproperty) && length(rest) == 1 && (only(rest) isa Union{QuoteNode,Int}) ?
                 (return _jax_names_links(w, name, Expr(:., a, only(rest) isa Int ? QuoteNode(only(rest)) : only(rest)))) : nothing
-        if f === get && length(rest) == 2 && first(rest) isa QuoteNode
-            # The field of a record, or what stands in for it.
-            return map(_jax_unsure, _JaxLink[_jax_names_links(w, name, Expr(:., a, first(rest))); _jax_names_links(w, name, last(rest))])
-        elseif f === get && length(rest) == 2 && Meta.isexpr(a, (:->, :function), 2)
-            # `get(() -> a, list, k)`
-            return map(_jax_unsure, _JaxLink[_jax_vector_links(w, name, Any[first(rest)]);
-                                             something(_jax_value_links(w, name, a.args[2]), _JaxLink[])])
-        elseif f === get && length(rest) == 2
-            # An entry of a list, or what stands in for it.
-            i, instead = rest
-            Meta.isexpr(a, :vect) && i isa Int && !_any_of(b -> Meta.isexpr(b, :...), a.args) &&
-                return _jax_names_links(w, name, i in eachindex(a.args) ? a.args[i] : instead)
-            return map(_jax_unsure, _JaxLink[_jax_vector_links(w, name, Any[a]); _jax_names_links(w, name, instead)])
+        if f === get && length(rest) == 2
+            # An entry of a list or a field of a record, or what stands in for it: `get(list, i, b)`
+            # or `get(() -> b, list, i)`.
+            called = Meta.isexpr(a, (:->, :function), 2) ||
+                a isa Symbol && (haskey(w.functions, a) || !(a in w.known) && w.callee(a) isa Function)
+            list, i = called ? rest : (a, first(rest))
+            instead = called ? Expr(:call, a) : last(rest)
+            if Meta.isexpr(list, :vect) && !_any_of(b -> Meta.isexpr(b, :...), list.args)
+                i isa Int && return _jax_names_links(w, name, i in eachindex(list.args) ? list.args[i] : instead)
+                return map(_jax_unsure, _JaxLink[l for b in Any[list.args; Any[instead]] for l in _jax_names_links(w, name, b)])
+            end
+            entry = i isa QuoteNode ? Expr(:., list, i) : Expr(:ref, list, (Meta.isexpr(i, :tuple) ? i.args : Any[i])...)
+            return map(_jax_unsure, _JaxLink[_jax_names_links(w, name, entry); _jax_names_links(w, name, instead)])
         elseif _any_of(g -> g === f, _JAX_WRAPPERS)
             return link(:other, a, Any[], nothing; sure = false)
         elseif f === something || f === coalesce
