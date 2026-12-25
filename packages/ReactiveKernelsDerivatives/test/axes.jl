@@ -382,7 +382,30 @@ end
     A = (X[1:1, :] .* X) .* q[1]
     lp::Float64 = sum(sin, A[k, :]) + sum(abs2, A[:, 1]) * q[2]
 end
-const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside, parts_only, overlapping, beside_the_whole, without_entries, repeated_row)
+@kernel parts_in_an_arm(q::V, X::M, k::Int) = begin
+    lp::Float64 = if k > 1
+        A = sin.(X .* q[1]) .+ q[2]
+        sum(abs2, A[:, k]) + A[1, 1]
+    else
+        sum(X) * q[1]
+    end
+end
+# What is written to, and what another call would give anew, is read from where it is stored.
+@kernel written_between(q::V, X::M, k::Int) = begin
+    lp::Float64 = begin
+        B = X .* 2.0
+        B[1, 1] = 7.0
+        A = B .* q[1]
+        sum(A[:, k])
+    end
+end
+const calls = Ref(0)
+counted(x) = (calls[] += 1; x + calls[])
+@kernel another_each_time(q::V, X::M, k::Int) = begin
+    A = counted.(X) .* q[1]
+    lp::Float64 = sum(A[:, k]) + sum(A[2, :])
+end
+const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside, parts_only, overlapping, beside_the_whole, without_entries, repeated_row, parts_in_an_arm, written_between)
 end
 @testset "a slice of a matrix: $name" for (name, kernel) in pairs(Slices.KERNELS)
     g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
@@ -430,12 +453,19 @@ end
 end
 @testset "parts of a matrix: the gradient in the matrix, and no zeros for the whole of it" begin
     q, X = [0.3, -0.4], Float64[sin(i + 2j) for i in 1:5, j in 1:4]
-    for kernel in (Slices.parts_only, Slices.of_moving, Slices.view_beside, Slices.overlapping, Slices.beside_the_whole, Slices.without_entries)
+    for kernel in (Slices.parts_only, Slices.of_moving, Slices.view_beside, Slices.overlapping, Slices.beside_the_whole, Slices.without_entries, Slices.parts_in_an_arm)
         density = prepare(extract(kernel; want = :lp))
         f(args...) = density(args...)
         slope = prepare(gradient_kernel(kernel; active = :X))(q, X, 2)[2]
         @test close_to(slope, difference(f, (q, X, 2), 2); tolerance = 1e-7)
         @test close_to(slope, ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :X, want = :lp)(q, X, 2)[2]; tolerance = 1e-11)
+    end
+    # The matrix as it was made once, not made anew for the way back.
+    made_once = prepare(gradient_kernel(Slices.another_each_time; active = :q, want = :lp))
+    primal = prepare(extract(Slices.another_each_time; want = :lp))
+    from_zero(call, args...) = (Slices.calls[] = 0; call(args...))
+    for k in (1, 2)
+        @test close_to(from_zero(made_once, q, X, k)[2], difference((a...) -> from_zero(primal, a...), (q, X, k), 1); tolerance = 1e-7)
     end
     # An entry that is not read has no say, also where it is infinite.
     X[5, 4] = Inf

@@ -349,8 +349,9 @@ function hand_back_parts!(w::Sweep, s::Statement)
         own = Sweep(b)
         hand_back!(own, Statement(part, s.f, s.ref, args, is_array(atom_type(b, part))), c)
         for (a, x) in moving
-            is_number(atom_type(b, a)) ? foreach(p -> give!(w, a, p), get(own.whole, x, ())) :
-                give_entry!(w, a, total!(own, x), index)
+            is_number(atom_type(b, a)) && (foreach(p -> give!(w, a, p), get(own.whole, x, ())); continue)
+            share = total!(own, x)
+            share === nothing || give_entry!(w, a, share, index)
         end
     end
     keep_stored!(b, s)
@@ -379,11 +380,12 @@ is_elementwise_matrix(b::Builder, s) = s isa Statement && s.dotted && b.types[s.
     allequal(size_name(b, a) for a in s.args if a isa Symbol && b.types[a] <: Matrix)
 
 # `a[index...]`. For an elementwise `a` it is computed from the same parts of the operands, so that
-# nobody has to store `a`, unless it is read already or costs more to compute than to store.
+# nobody has to store `a`, unless it is read already or costs more to compute than to store. Only
+# a call that gives the same again is made twice: not `rand`, and not one whose array was written to.
 function part_of!(b::Builder, a, index)
     is_number(atom_type(b, a)) && return a
     s = get(b.definitions, a, nothing)
-    is_elementwise_matrix(b, s) && found(b, getindex, Any[a, index...], false) === nothing &&
+    is_elementwise_matrix(b, s) && s.f in ALWAYS_THE_SAME && found(b, getindex, Any[a, index...], false) === nothing &&
         (is_cheap(s.f) || any(i -> atom_type(b, i) <: Integer, index)) || return write!(b, getindex, a, index...)
     args = Any[part_of!(b, x, index) for x in s.args]
     arrays = filter(x -> is_array(atom_type(b, x)), args)
