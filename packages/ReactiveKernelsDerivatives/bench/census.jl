@@ -70,6 +70,13 @@ function body_types(r::Recipe, types)
     Type[keeps(k) ? types[k] : eltype(types[k]) for k in eachindex(types)]
 end
 
+# The names that a step reads and could give a gradient to. A check that a value waits
+# for gets none.
+read_by(s::RKD.Statement) = s.f === RKD.after ? s.args[1:1] : s.args
+read_by(s::RKD.Choice) = Any[x for block in (s.yes, s.no) for x in Any[block.results; reduce(vcat, map(read_by, block.steps); init = Any[])]]
+read_by(s::RKD.Known) = Any[x for (x, d) in zip(s.args, s.partials) if d !== nothing]
+read_by(_) = Any[]
+
 function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "", guessed = false)
     found = Obstacle[]
     note(message) = push!(found, Obstacle(place, cause(message), message, guessed))
@@ -77,6 +84,9 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
     mods = unique!(Module[s.module_ for s in map(RKD.recipe_statement, p.recipes) if s !== nothing])
     b = RKD.Builder(length(mods) == 1 ? only(mods) : RKD)
     values = Dict{Any,Any}()
+    reached = Set{Symbol}()
+    # What a cell of a plate reads of an array has the array's name.
+    reach!(names) = foreach(x -> RKD.is_active(b, x) && push!(reached, x isa Symbol ? x : x.name), names)
     # A factorization carries the gradient too, once somebody writes its reverse.
     follow!(n, T, flows) = flows && !RKD.is_discrete(T) && push!(b.active, n)
     for (v, flows, T) in zip(p.have, active, types)
@@ -87,12 +97,16 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
     for r in p.recipes
         inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
         flows = Bool[RKD.is_active(b, a) for a in inputs]
+        before = length(b.steps)
         try
             RKD.recipe!(b, p, values, r)
             continue
         catch e
             note(e)
         end
+        # Behind a refusal nobody knows what the gradient would reach, so all of it counts.
+        reach!(inputs)
+        foreach(s -> s isa RKD.Statement && s.f === RKD.after || reach!(RKD.results_of(s)), b.steps[before+1:end])
         input_types = Type[RKD.atom_type(b, a) for a in inputs]
         output_types, guess = result_types(r, input_types)
         guess |= any(flows) && any(T -> !RKD.carries(T) && !RKD.is_discrete(T), output_types)
@@ -114,10 +128,13 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
             follow!(n, T, any(flows))
         end
     end
-    # Each step on its own, backwards.
+    # Each step on its own, backwards, if the gradient reaches it. A value with known
+    # derivatives hands it on past the steps that made the value.
+    reach!(Any[values[canon_id(p.graph, v.id)] for v in p.want])
     b.forward = false
-    for s in copy(b.steps)
-        s isa Union{RKD.Statement,RKD.Choice} && any(n -> RKD.is_active(b, n), RKD.results_of(s)) || continue
+    for s in reverse(b.steps)
+        s isa RKD.Known && s.name in reached && (delete!(reached, s.name); reach!(read_by(s)))
+        s isa Union{RKD.Statement,RKD.Choice} && any(in(reached), RKD.results_of(s)) || continue
         w = RKD.Sweep(b)
         seeds = map(collect(RKD.results_of(s))) do n
             c = RKD.fresh!(b, :seed)
@@ -126,13 +143,15 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
         end
         try
             if s isa RKD.Choice
-                foreach(((n, c),) -> RKD.give!(w, n, c), seeds)
+                foreach(((n, c),) -> n in reached && RKD.give!(w, n, c), seeds)
                 RKD.hand_back!(w, s)
             else
                 RKD.hand_back!(w, s, last(only(seeds)))
             end
+            reach!(keys(w.whole)); reach!(keys(w.entries))
         catch e
             note(e)
+            reach!(read_by(s))
         end
     end
     found
