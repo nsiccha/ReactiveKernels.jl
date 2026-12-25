@@ -98,9 +98,14 @@ total_of(p) = p.a + sum(p.b)
     c::Float64 = total_of(data)
     lp::Float64 = q[1] * c + q[2] * data.a
 end
+# A function whose steps are read gets the parts.
 @kernel handed_on_active(q::V, y::V) = begin
-    p = (; a = q[1], b = y)
-    lp::Float64 = total_of(p)
+    p = (; a = q[1] * q[2], b = q[2] .* y)
+    lp::Float64 = total_of(p) * q[1]
+end
+@kernel wrapped_active(q::V, y::V) = begin
+    p = Some((; a = q[1], b = y))
+    lp::Float64 = total_of(p.value)
 end
 # Two arms whose tuples differ, or have one type but not both their parts here.
 @kernel other_names(q::V, k::Int) = begin
@@ -332,6 +337,7 @@ const CASES = [
     (K.scan_of_a_tuple, (series(5), Float64[], series(1))),
     (K.results_of_a_kernel, (series(2), -series(2))),
     (K.handed_on, (series(5), Float64[])),
+    (K.handed_on_active, (series(5), Float64[], series(1))),
     (K.in_a_cell, (series(5), Float64[], series(1))),
     (K.whole_in_a_plate_of_data, (series(5), Float64[])),
     (K.plate_and_loop, (series(5), Float64[], series(1))),
@@ -369,7 +375,7 @@ end
 end
 
 @testset "tuples: refused by name" begin
-    @test_throws "a tuple that the gradient flows through is handed on whole" gradient_kernel(K.handed_on_active; active = :q, want = :lp)
+    @test_throws "a tuple that the gradient flows through is handed on whole" gradient_kernel(K.wrapped_active; active = :q, want = :lp)
     @test_throws "a branch gives" gradient_kernel(K.other_names; active = :q, want = :lp)
     @test_throws "after one arm of a branch" gradient_kernel(K.other_length; active = :q, want = :lp)
     @test_throws "one that was made elsewhere" gradient_kernel(K.from_the_data; active = :q, want = :lp)

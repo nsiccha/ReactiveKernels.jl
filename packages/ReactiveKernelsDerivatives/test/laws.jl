@@ -1,0 +1,148 @@
+# One density of each kind of law, with everything that a gradient can be taken
+# in read from `q`. The laws compute with 64 bits.
+
+using ReactiveKernels
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: DistributionKernelSources as D,
+    normal, poisson, binomial, bernoulli, gamma, beta, exponential, lognormal, student_t, cauchy, laplace,
+    logistic, geometric, weibull, negative_binomial, inverse_gamma, beta_binomial, loggamma, logbeta
+import SpecialFunctions, LogExpFunctions
+
+const V = Vector{Float64}
+
+@kernel special_functions(q::V, y::Float64) = begin
+    lp = SpecialFunctions.loggamma(q[1]) + SpecialFunctions.erf(q[2]) * SpecialFunctions.erfc(q[1]) +
+        SpecialFunctions.digamma(q[1]) + SpecialFunctions.logbeta(q[1], q[2]) +
+        LogExpFunctions.log1pexp(q[1] * y) + LogExpFunctions.logistic(q[2]) + LogExpFunctions.logit(q[2] / 10)
+end
+@kernel of_normal(q::V, y::Float64) = begin
+    lp = normal(q[1], q[2]).logpdf(y)
+end
+@kernel of_normal_log_scale(q::V, y::Float64) = begin
+    lp = normal(; location = q[1], log_scale = q[2]).logpdf(y)
+end
+@kernel of_poisson(q::V, y::Int) = begin
+    lp = poisson(q[1]).logpdf(y)
+end
+@kernel of_poisson_log_rate(q::V, y::Int) = begin
+    lp = poisson(; log_rate = q[1]).logpdf(y)
+end
+@kernel of_binomial(q::V, y::Int) = begin
+    lp = binomial(7, q[2] / 10).logpdf(y)
+end
+@kernel of_binomial_logit(q::V, y::Int) = begin
+    lp = binomial(; n = 7, logit = q[1] - q[2]).logpdf(y)
+end
+@kernel of_bernoulli_logit(q::V, y::Bool) = begin
+    lp = bernoulli(; logit = q[1] - q[2]).logpdf(y)
+end
+@kernel of_gamma(q::V, y::Float64) = begin
+    lp = gamma(q[1], q[2]).logpdf(y)
+end
+@kernel of_beta(q::V, y::Float64) = begin
+    lp = beta(q[1], q[2]).logpdf(y)
+end
+@kernel of_exponential(q::V, y::Float64) = begin
+    lp = exponential(q[1]).logpdf(y) * q[2]
+end
+@kernel of_lognormal(q::V, y::Float64) = begin
+    lp = lognormal(q[1], q[2]).logpdf(y)
+end
+@kernel of_student_t(q::V, y::Float64) = begin
+    lp = student_t(3.0 + q[1], q[1], q[2]).logpdf(y)
+end
+@kernel of_cauchy(q::V, y::Float64) = begin
+    lp = cauchy(q[1], q[2]).logpdf(y)
+end
+@kernel of_laplace(q::V, y::Float64) = begin
+    lp = laplace(q[1], q[2]).logpdf(y)
+end
+@kernel of_logistic(q::V, y::Float64) = begin
+    lp = logistic(q[1], q[2]).logpdf(y)
+end
+@kernel of_weibull(q::V, y::Float64) = begin
+    lp = weibull(q[1], q[2]).logpdf(y)
+end
+@kernel of_negative_binomial(q::V, y::Int) = begin
+    lp = negative_binomial(q[1], q[2] / 10).logpdf(y)
+end
+@kernel of_inverse_gamma(q::V, y::Float64) = begin
+    lp = inverse_gamma(q[1], q[2]).logpdf(y)
+end
+@kernel of_beta_binomial(q::V, y::Int) = begin
+    lp = beta_binomial(7, q[1], q[2]).logpdf(y)
+end
+@kernel of_normal_logcdf(q::V, y::Float64) = begin
+    lp = normal(q[1], q[2]).logcdf(y)
+end
+@kernel of_normal_logccdf(q::V, y::Float64) = begin
+    lp = normal(q[1], q[2]).logccdf(y)
+end
+# A law inside an ordinary function, and one that is handed to a function.
+normal_score(y, m, s) = normal(; location = m, log_scale = s).logpdf(y)
+poisson_score(y, eta) = poisson(; log_rate = eta).logpdf(y)
+by_position(y, m, s) = (law = normal(m, s); law.logpdf(y) + law.logcdf(y) * law.location)
+score(law, y) = law.logpdf(y) * law.scale
+@kernel keyword_law_in_a_helper(q::V, y::Float64) = begin
+    lp = normal_score(y, q[1], q[2])
+end
+@kernel law_in_a_helper(q::V, y::Float64) = begin
+    lp = by_position(y, q[1], q[2])
+end
+@kernel count_law_in_a_helper(q::V, y::Int) = begin
+    lp = poisson_score(y, q[1]) * q[2]
+end
+@kernel law_as_an_argument(q::V, y::Float64) = begin
+    lp = score(normal(q[1], q[2]), y)
+end
+@kernel normal_dotted(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(normal_score.(y, X * q, q[1]))
+end
+@kernel normal_dotted_scales(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(normal_score.(y, q[1], exp.(X * q)))
+end
+@kernel normal_in_cells(q::V, X::Matrix{Float64}, y::V) = begin
+    mu = X * q
+    cells = plate(y, mu) do yi, mi
+        normal_score(yi, mi, q[1])
+    end
+    lp = sum(cells)
+end
+all_of(y, m, s) = sum(normal(m, s).logpdf.(y))
+@kernel method_with_a_dot(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = all_of(y, q[1], q[2])
+end
+# In a loop only the side of a law's branch that is taken runs.
+@kernel normal_in_a_loop(q::V, X::Matrix{Float64}, y::V) = begin
+    mu = X * q
+    lp = begin
+        total = 0.0
+        for i in eachindex(y)
+            total += normal_score(y[i], mu[i], q[1])
+        end
+        total
+    end
+end
+@kernel counts_in_a_loop(q::V, X::Matrix{Float64}, y::V) = begin
+    mu = X * q
+    lp = begin
+        total = 0.0
+        for i in eachindex(y)
+            total += poisson_score(i, mu[i]) * y[i]
+        end
+        total
+    end
+end
+# A law on one side of a branch.
+@kernel in_a_branch(q::V, y::Float64) = begin
+    lp = y > 0 ? normal(q[1], q[2]).logpdf(y) : poisson(; log_rate = q[1]).logpdf(3)
+end
+
+const REAL = (0.5, 2.5)
+const COUNTS = (0, 1, 3, 7)
+const LAWS = (; special_functions = REAL, of_normal = REAL, of_normal_log_scale = REAL,
+    of_poisson = COUNTS, of_poisson_log_rate = COUNTS, of_binomial = COUNTS, of_binomial_logit = COUNTS,
+    of_bernoulli_logit = (true, false), of_gamma = REAL, of_beta = (0.25, 0.75), of_exponential = REAL,
+    of_lognormal = REAL, of_student_t = REAL, of_cauchy = REAL, of_laplace = REAL, of_logistic = REAL,
+    of_weibull = REAL, of_negative_binomial = COUNTS, of_inverse_gamma = REAL, of_beta_binomial = COUNTS,
+    of_normal_logcdf = (0.5, 2.5, -20.0), of_normal_logccdf = (0.5, 2.5, 20.0), in_a_branch = (0.5, -0.5),
+    keyword_law_in_a_helper = REAL, law_in_a_helper = REAL, count_law_in_a_helper = COUNTS, law_as_an_argument = REAL)
