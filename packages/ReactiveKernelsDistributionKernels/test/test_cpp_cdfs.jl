@@ -3,6 +3,7 @@ module CppCdfTests
 using Test, Libdl, ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, lognormal, weibull, gamma
 import SpecialFunctions
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel cdfs(x::Float64, a::Float64, b::Float64) = begin
     normal_cdf = normal(a, b).cdf(x)
@@ -46,9 +47,15 @@ end
         gamma_wants = (:gamma_cdf, :gamma_ccdf, :gamma_logcdf, :gamma_logccdf)
         gamma_native = Dict(want => prepare(gamma_cdfs; want) for want in gamma_wants)
         total = prepare(discretised; want = :result)
+        header = "boost/math/special_functions/digamma.hpp"
+        boost_flags, boost = cpp_boost(header; compiler)
+        boost || @test_skip cpp_boost_skip(header)
         for runtime in (:exceptions, :portable)
+            gamma_sources = Dict(want => cpp_source(gamma_cdfs; want, name = Symbol(:cdf_, want), runtime) for want in gamma_wants)
+            # Without Boost, the results whose C++ includes it are left out.
+            gamma_here = filter(want -> boost || !occursin(header, gamma_sources[want]), gamma_wants)
             source = join(cpp_source(cdfs; want, name = Symbol(:cdf_, want), runtime) for want in wants) *
-                join(cpp_source(gamma_cdfs; want, name = Symbol(:cdf_, want), runtime) for want in gamma_wants) *
+                join(gamma_sources[want] for want in gamma_here) *
                 cpp_source(guarded_cdf; want = :result, name = :cdf_guarded, runtime) *
                 cpp_source(discretised; want = :result, name = :cdf_discretised, runtime)
             # The plate over a runtime vector stays one loop.
@@ -56,7 +63,7 @@ end
             mktempdir() do dir
                 file = joinpath(dir, "cdfs.cpp"); library = joinpath(dir, "cdfs." * Libdl.dlext)
                 write(file, source)
-                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                flags = runtime === :portable ? ["-fno-exceptions"; boost_flags] : boost_flags
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
                 handle = Libdl.dlopen(library)
                 try
@@ -78,7 +85,7 @@ end
                             @test isequal(scalar(x, 0.3, 0.8), native[want](x, 0.3, 0.8))
                         end
                     end
-                    for want in gamma_wants
+                    for want in gamma_here
                         fn = Libdl.dlsym(handle, Symbol(:cdf_, want))
                         scalar(x, a, b) = if runtime === :portable
                             @test ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}), x, a, b, out) == 0

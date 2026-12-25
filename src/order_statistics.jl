@@ -32,6 +32,9 @@ end
     0 <= p <= 1 || throw(ArgumentError("input probability out of [0,1] range"))
     0 <= alpha <= 1 || throw(ArgumentError("alpha parameter out of [0,1] range"))
     0 <= beta <= 1 || throw(ArgumentError("beta parameter out of [0,1] range"))
+    return _quantile_between(s, p, alpha, beta, P, near)
+end
+@_record_source function _quantile_between(s, p, alpha, beta, P, near)
     n = length(s)
     place = n * p + P(alpha + p * (1 - alpha - beta))
     j = max(min(trunc(Int64, place), n - 1), 1)

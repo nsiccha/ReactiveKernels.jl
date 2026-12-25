@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.49
+## 0.1.50
 
 - **Fixed:** the slope of three laws was wrong at single numbers, where a law holds
   a parameter at a limit of `Float64`: the negative binomial's in `log_r` was 0 at
@@ -8,6 +8,14 @@
   Weibull's in `log_k` was 1 at `log_k = 709.782712893384`, and a location-scale
   law's in `log_scale` missed a term at `log_scale = -1419.565425786768`. The values
   there and the slopes beside these numbers were right.
+
+## 0.1.49
+
+- The gradient of `hmm_logdensity` with two hidden states takes about half
+  the time. `normal_hmm_logdensity` and `exponential_hmm_logdensity` call it
+  and gain the same amount. Reverse mode no longer stores the outcome of the
+  check for lost weights at every step, and has nothing to undo for the scale
+  of a step that keeps it. Values and gradients are unchanged.
 
 ## 0.1.48
 

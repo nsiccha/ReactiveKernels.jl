@@ -134,7 +134,7 @@ end
     # No sibling value is computed ahead of the branch.
     @test !occursin("sib = ", string(code_expr(f)))
     @test !(:sib in outputs(f))
-    @test occursin(r"if x > 0\s+var\"prepared sib\"\(scale, x\)",
+    @test occursin(r"if x > 0\s+var\"prepared:sib\"\(scale, x\)",
                    string(only(top_sources(f))))
 
     logpdf = prepare(guarded_half.logpdf)
