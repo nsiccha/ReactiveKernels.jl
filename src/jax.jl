@@ -2932,6 +2932,9 @@ function _jax_expr(ctx::_JaxContext, ::Val{:.}, ex)
                 (callee.head === :function && length(callee.args) == 2 &&
                  !(Meta.isexpr(callee.args[1], :call) || Meta.isexpr(callee.args[1], :where))))
             _jax_lambda_expr(ctx, callee).T.f
+        elseif _jax_local_rooted(ctx, callee)
+            # `d.cdf.(x)` of a local kernel object or record `d`.
+            _jax_callable(_jax_expr(ctx, callee))
         else
             _jax_resolve(ctx, callee)
         end
