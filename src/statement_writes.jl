@@ -172,7 +172,7 @@ function _local_names!(names, ex)
 end
 # Whether what follows `ex` never runs after it.
 _leaves(ex) = Meta.isexpr(ex, (:return, :break, :continue)) ||
-    Meta.isexpr(ex, :call) && _symbol_in(ex.args[1], (:error, :throw, :rethrow)) ||
+    Meta.isexpr(ex, :call) && _symbol_in(_called_name(ex.args[1]), (:error, :throw, :rethrow)) ||
     Meta.isexpr(ex, :block) && _any_of(_leaves, ex.args) ||
     Meta.isexpr(ex, (:if, :elseif), 3) && _leaves(ex.args[2]) && _leaves(ex.args[3])
 
@@ -272,7 +272,8 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
         merge!(scope.functions, inner.functions)
         return arrays
     elseif head === :do
-        return _follow_call!(found, args[1], _follow_function!(found, args[2], mod, values, scope), mod, values, scope)
+        ranges = _entry_ranges(_called_function(args[1].args[1], mod, values, scope), args[1], args[2])
+        return _follow_call!(found, args[1], _follow_function!(found, args[2], mod, values, scope, ranges), mod, values, scope)
     elseif head === :call
         return _follow_call!(found, ex, nothing, mod, values, scope)
     elseif head === :. && Meta.isexpr(last(args), :tuple)
@@ -321,9 +322,14 @@ function _without_macros(ex)
     ex
 end
 # Whether the index `i` takes one entry, as far as its spelling says.
-_is_one_index(i, counters) = i isa Integer || _symbol_in(i, (:end, :begin)) || i isa Symbol && i in counters || Meta.isexpr(i, :call) &&
-    (_symbol_in(i.args[1], (:length, :firstindex, :lastindex)) || i.args[1] === :size && length(i.args) == 3 ||
-     _symbol_in(i.args[1], (:+, :-, :*, :÷, :%, :div, :rem, :mod, :mod1, :min, :max)) && _all_of(a -> _is_one_index(a, counters), i.args[2:end]))
+function _is_one_index(i, counters)
+    i isa Symbol && return i in counters || i in (:end, :begin)
+    Meta.isexpr(i, :call) || return i isa Integer
+    called = _called_name(i.args[1])
+    _symbol_in(called, (:length, :firstindex, :lastindex)) || called === :size && length(i.args) == 3 ||
+        _symbol_in(called, (:+, :-, :*, :÷, :%, :div, :rem, :mod, :mod1, :min, :max)) &&
+        _all_of(a -> _is_one_index(a, counters), i.args[2:end])
+end
 
 function _follow_loop!(found, ex, mod, values, scope)
     head = ex.head
@@ -358,7 +364,7 @@ end
 # Whether a loop over `range` surely runs, as far as its spelling says.
 _runs(range) = Meta.isexpr(range, :block) ? _all_of(_runs, range.args) : Meta.isexpr(range, :(=), 2) && _is_filled(range.args[2])
 _is_filled(range) = Meta.isexpr(range, (:tuple, :vect)) ? !isempty(range.args) :
-    Meta.isexpr(range, :call, 3) && range.args[1] === :(:) && _all_of(a -> a isa Integer, range.args[2:3]) && range.args[2] <= range.args[3]
+    Meta.isexpr(range, :call, 3) && _called_name(range.args[1]) === :(:) && _all_of(a -> a isa Integer, range.args[2:3]) && range.args[2] <= range.args[3]
 # The names that the headers of a loop bind.
 function _bound_names(ranges)
     names = Set{Symbol}()
@@ -372,12 +378,10 @@ function _loop_variable!(found, target, range, mod, values, scope)
     assign!(name, arrays) = _assign_array!(found, name, arrays, mod, values, scope)
     called = Meta.isexpr(range, :call) ? _called_name(range.args[1]) : nothing
     parts = Meta.isexpr(range, :call) ? range.args[2:end] : Any[]
-    counter = nothing
     if Meta.isexpr(target, :tuple, 2) && _symbol_in(called, (:enumerate, :pairs)) && length(parts) == 1
         # A position, and the entry there.
         assign!(target.args[1], Symbol[])
         assign!(target.args[2], follow(parts[1]))
-        counter = target.args[1]
     elseif Meta.isexpr(target, :tuple, length(parts)) && called === :zip
         for (k, name) in enumerate(target.args)
             assign!(name, follow(parts[k]))
@@ -388,11 +392,56 @@ function _loop_variable!(found, target, range, mod, values, scope)
     else
         # An entry of the range, or what it views (`eachcol(buf)`).
         assign!(target, follow(range))
-        (_symbol_in(called, (:(:), :eachindex)) || called === :axes && length(parts) == 2) && (counter = target)
     end
+    counter = _counter_name(target, range)
     counter isa Symbol && push!(scope.counters, counter)
     nothing
 end
+# The name in `target` that counts, where `target` takes the entries of `range` in
+# turn, or `nothing`.
+function _counter_name(target, range)
+    Meta.isexpr(range, :call) || return nothing
+    args = range.args::Vector{Any}
+    called, n = _called_name(args[1]), length(args) - 1
+    if _symbol_in(called, (:enumerate, :pairs)) && n == 1
+        Meta.isexpr(target, :tuple, 2) || return nothing
+        target = target.args[1]
+    elseif !(_symbol_in(called, (:(:), :eachindex)) || called === :axes && n == 2)
+        return nothing
+    end
+    Meta.isexpr(target, :(::), 2) && (target = target.args[1])
+    target isa Symbol ? target : nothing
+end
+# What the parameters of the function `given` take the entries of, in their order,
+# where `f`, the function that `call` calls, is known to call it on the entries of the
+# other arguments. A `do` block is not among the arguments.
+function _entry_ranges(f, call, given)
+    ranges = Any[]
+    f === nothing && return ranges
+    if f === scan
+        push!(ranges, nothing)    # the carry
+    elseif f !== plate && !_any_of(g -> g === f, _ENTRYWISE_FUNCTIONS)
+        return ranges
+    end
+    for a in (call.args::Vector{Any})[2:end]
+        Meta.isexpr(a, :(...)) && break
+        a === given || Meta.isexpr(a, (:kw, :parameters)) || push!(ranges, a)
+    end
+    ranges
+end
+# The parameters of a function that count, where they take the entries of `ranges`.
+function _counting_parameters(head, ranges)
+    names, k = Symbol[], 0
+    for parameter in _parameter_list(head)
+        (parameter isa LineNumberNode || Meta.isexpr(parameter, :parameters)) && continue
+        (k += 1) <= length(ranges) || break
+        name = _counter_name(parameter, ranges[k])
+        name isa Symbol && push!(names, name)
+    end
+    names
+end
+_parameter_list(head) = Meta.isexpr(head, :call) ? head.args[2:end] :
+    Meta.isexpr(head, (:tuple, :block)) ? head.args : Any[head]
 
 # A function written in the statement: `x -> …`, `function (x) … end`, `f(x) = …`.
 _is_function_expression(ex) = Meta.isexpr(ex, :->, 2) || Meta.isexpr(ex, :function, 2) ||
@@ -400,14 +449,15 @@ _is_function_expression(ex) = Meta.isexpr(ex, :->, 2) || Meta.isexpr(ex, :functi
 _is_function_head(target) = Meta.isexpr(target, (:call, :where)) ||
     Meta.isexpr(target, :(::)) && _is_function_head(target.args[1])
 # Follows it, and gives the positions of the parameters it writes into: they are its caller's arrays.
-function _follow_function!(found, ex, mod, values, scope)
+# The parameters take the entries of `ranges`, as far as that is known.
+function _follow_function!(found, ex, mod, values, scope, ranges = Any[])
     head = ex.args[1]
     while Meta.isexpr(head, (:where, :(::))) && head.args[1] isa Expr
         head = head.args[1]
     end
     name = Meta.isexpr(head, :call) && ex.head !== :-> && head.args[1] isa Symbol ? head.args[1]::Symbol : nothing
     name === nothing || (scope.arrays[name] = Symbol[])
-    parameters = Meta.isexpr(head, :call) ? head.args[2:end] : Meta.isexpr(head, (:tuple, :block)) ? head.args : Any[head]
+    parameters = _parameter_list(head)
     inner = _inner_scope(scope; left = _StatementScope[])
     marks, writes = Symbol[], Symbol[]
     for (position, parameter) in enumerate(filter(p -> !(p isa LineNumberNode), parameters))
@@ -425,6 +475,7 @@ function _follow_function!(found, ex, mod, values, scope)
         foreach(name -> inner.arrays[name] = keyword ? Symbol[] : Symbol[last(marks)], own)
         setdiff!(inner.counters, own)
     end
+    union!(inner.counters, _counting_parameters(head, ranges))
     _follow_writes!(writes, ex.args[2], mod, values, inner)
     append!(found, filter(name -> !(name in marks), writes))
     positions = Int[k for (k, mark) in enumerate(marks) if mark in writes]
@@ -461,10 +512,9 @@ end
 # A call; `passed` are the positions that the function of a `do` block writes into.
 function _follow_call!(found, call, passed, mod, values, scope)
     arrays = passed === nothing ? Vector{Symbol}[] : [Symbol[]]
-    count = _positional_count(call)
     for a in call.args[2:end]
         if isempty(arrays) && !Meta.isexpr(a, (:kw, :parameters))
-            passed = _passed_function!(found, a, count - 1, mod, values, scope)
+            passed = _passed_function!(found, a, call, mod, values, scope)
             passed === nothing || (push!(arrays, Symbol[]); continue)
         end
         own = _follow_writes!(found, Meta.isexpr(a, :kw) ? a.args[2] : a, mod, values, scope)::Vector{Symbol}
@@ -480,7 +530,7 @@ function _follow_call!(found, call, passed, mod, values, scope)
         _each(write!, _symbol_get(scope.functions, callee, ()))
         return Symbol[]
     end
-    f = callee isa Symbol && callee in values ? nothing : _written_callee(mod, callee)
+    f = _called_function(callee, mod, values, scope)
     f isa KernelSpec && return Symbol[]
     if f !== nothing && _any_of(g -> g === f, _ENTRYWISE_FUNCTIONS)
         passed === nothing || _each(position -> write!(position + 1), passed)
@@ -490,16 +540,21 @@ function _follow_call!(found, call, passed, mod, values, scope)
     # The array follows a type in `reinterpret(T, a)`.
     f !== nothing && _any_of(g -> g === f, _VIEWING_FUNCTIONS) ? arrays[passed === nothing ? 1 : end] : Symbol[]
 end
+# What `callee` names outside the statement and its values, or `nothing`.
+_called_function(callee, mod, values, scope) =
+    callee isa Symbol && (haskey(scope.arrays, callee) || callee in values) ? nothing : _written_callee(mod, callee)
 _positional_count(call) = count(a -> !Meta.isexpr(a, (:kw, :parameters)), call.args) - 1
-# The positions that a function passed as the argument `a` writes into where it gets `n`
-# arguments, or `nothing` for another value.
-function _passed_function!(found, a, n, mod, values, scope)
-    _is_function_expression(a) && return _follow_function!(found, a, mod, values, scope)
+# The positions that a function writes into which is passed as `a`, the first argument
+# of `call`, or `nothing` for another value.
+function _passed_function!(found, a, call, mod, values, scope)
+    _is_function_expression(a) && return _follow_function!(found, a, mod, values, scope,
+        _entry_ranges(_called_function(call.args[1], mod, values, scope), call, a))
     a isa Symbol && haskey(scope.arrays, a) && return get(scope.functions, a, nothing)
-    a isa Symbol && !(a in values) || Meta.isexpr(a, :.) || return nothing
+    # Named by a Symbol, `M.f` or a GlobalRef, or the function itself.
+    (a isa Symbol ? !(a in values) : a isa Union{GlobalRef,Function,Type} || Meta.isexpr(a, :.)) || return nothing
     f = _written_callee(mod, a)
     f isa Function || f isa Type || return nothing
-    _is_writing_name(a) ? [_written_argument(f, Expr(:call, a), n, false)] : Int[]
+    _is_writing_name(a) ? [_written_argument(f, Expr(:call, a), _positional_count(call) - 1, false)] : Int[]
 end
 # Functions that call their first argument on the entries of the others.
 const _ENTRYWISE_FUNCTIONS = (foreach, map, sum, prod, maximum, minimum, any, all, count, filter)
@@ -528,9 +583,9 @@ function _written_argument(f, call, n::Int, after_function::Bool)
         return n
     elseif is(Random.rand!)
         # `rand!(rng, a)` or `rand!(a, values)`.
-        written_out(a) = Meta.isexpr(a, (:tuple, :vect)) || Meta.isexpr(a, :call) && a.args[1] === :(:)
+        written_out(a) = Meta.isexpr(a, (:tuple, :vect)) || Meta.isexpr(a, :call) && _called_name(a.args[1]) === :(:)
         return n == 2 ? (written_out(last(call.args)) ? 1 : 0) : max(1, n - 1)
-    elseif is(replace!) && !after_function && n == 2 && !_any_of(a -> Meta.isexpr(a, :call) && a.args[1] === :(=>), call.args)
+    elseif is(replace!) && !after_function && n == 2 && !_any_of(a -> Meta.isexpr(a, :call) && _called_name(a.args[1]) === :(=>), call.args)
         return 0    # `replace!(f, a)` or `replace!(a, pair)`
     end
     after_function ? 2 : 1

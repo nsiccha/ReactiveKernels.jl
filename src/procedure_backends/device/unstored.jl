@@ -26,7 +26,7 @@ struct Unstored{T,N,S,A<:Arena} <: AbstractArray{T,N}
 end
 @inline Unstored{T}(arena::A, dims::NTuple{N,Int}, source::S) where {T,N,S,A<:Arena} = Unstored{T,N,S,A}(arena, dims, source)
 @inline unstored(x) = x
-@inline unstored(x::Union{ArenaArray{T},SharedArray{T}}) where {T} = Unstored{T}(x.arena, size(x), x)
+@inline unstored(x::Union{ArenaArray{T},SharedArray{T},RecordArray{T}}) where {T} = Unstored{T}(x.arena, size(x), x)
 @inline unstored(x::Union{Tuple,NamedTuple}) = _entries((_, y) -> unstored(y), nothing, x)
 
 # What the entries come from: an array, a part of one from `before + 1` on, the
@@ -55,7 +55,7 @@ end
 Base.size(a::Unstored) = a.dims
 Base.IndexStyle(::Type{<:Unstored}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::Unstored{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return zero(T))
+    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return _blank(T))
     _read(a, i)
 end
 Base.@propagate_inbounds Base.getindex(a::Unstored{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(a.dims, index)]
@@ -90,7 +90,7 @@ end
     total
 end
 @inline Base.copy(a::Unstored{T}) where {T} = store_all!(allocate(a.arena, T, a.dims), a)
-@inline Base.similar(a::Unstored, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
+@inline Base.similar(a::Unstored, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 
 # The vector of a product is read once per row, so an expression is stored first.
 @inline _once(x) = x

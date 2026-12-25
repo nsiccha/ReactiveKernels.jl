@@ -624,7 +624,8 @@ end
                     jax.effects_barrier()
                 print(len(steps) > 0, len(traces), repr(float(jnp.ravel(values)[-1])), *(repr(float(g)) for g in jnp.ravel(grads)[-3:]))
                 steps.clear()
-            jax.default_backend = lambda: 'gpu'  # a GPU does need it, and the module says so
+            jax.default_backend = lambda: 'gpu'  # a GPU needs it or jax-triton, and the module says so
+            m._rk_has_triton = lambda: False
             with warnings.catch_warnings(record=True) as seen:
                 warnings.simplefilter('always')
                 print(m._rk_ode_mode(), sum('Triton' in str(w.message) for w in seen))
@@ -639,6 +640,51 @@ end
             query = x -> native(x, data.doses, data.times)
             @test parse(Float64, row[3]) ≈ query(u) rtol = 1e-8
             @test parse.(Float64, row[4:end]) ≈ gradient(query, backend, u) rtol = 1e-6
+        end
+    else
+        @test_skip false
+    end
+end
+
+# Without Pallas' Triton backend the module writes the kernel as a Triton function itself.
+# `triton_numpy.py` runs that function in NumPy, so this needs no GPU. All lanes of a
+# batch are one kernel call: 5 cells of 2 chains are 10 lanes, one program of 32.
+@testset "the CUDA path without Pallas' Triton backend" begin
+    if _JAX_ODE_PALLAS && success(`$RK_JAX_PYTHON -c "import scipy"`)
+        native = prepare(jax_ode_cells; have = (:u, :doses, :times), want = :total)
+        file = joinpath(mktempdir(), "cells.py")
+        write(file, jax_source(jax_ode_cells; have = (:u, :doses, :times), want = :total, data = (:doses, :times)))
+        program = """
+            import importlib.util, sys
+            import jax, jax.numpy as jnp, numpy as np
+            jax.config.update('jax_platforms', 'cpu')
+            sys.modules['jax.experimental.pallas.triton'] = None  # as in JAX 0.12.2
+            sys.path.insert(0, $(_rk_py(@__DIR__)))
+            import triton_numpy
+            triton_numpy.install()
+            spec = importlib.util.spec_from_file_location('cells', $(_rk_py(file)))
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            jax.lax.platform_dependent = lambda *xs, cuda, default: cuda(*xs)
+            jax.default_backend = lambda: 'gpu'
+            assert m._rk_ode_mode() == 'cuda'
+            doses = np.array([80.0 + 10 * i for i in range(1, 6)])
+            times = [np.array([0.5 + 0.75 * k for k in range(2 + i % 4)]) for i in range(1, 6)]
+            data = m.prepare_data(doses=doses, times=times)
+            f = jax.jit(jax.vmap(jax.value_and_grad(lambda u: m.kernel(u, **data))))
+            for _ in range(2):
+                values, grads = f(jnp.asarray([[0.1, -0.3, 1.0], [0.2, -0.2, 0.9]]))
+            for value, grad in zip(values, grads):
+                print(repr(float(value)), *(repr(float(g)) for g in grad))
+            print(*triton_numpy.calls)
+            """
+        rows = split.(split(withenv(() -> readchomp(`$RK_JAX_PYTHON -c $program`), "RK_JAX_ODE_KERNEL" => nothing), '\n'))
+        @test pop!(rows) == ["1", "1"]
+        backend, data = AutoEnzyme(; mode = Enzyme.Reverse), jax_ode_case(5)
+        query = x -> native(x, data.doses, data.times)
+        for (row, u) in zip(rows, ([0.1, -0.3, 1.0], [0.2, -0.2, 0.9]))
+            @test parse(Float64, row[1]) ≈ query(u) rtol = 1e-8
+            @test parse.(Float64, row[2:end]) ≈ gradient(query, backend, u) rtol = 1e-6
         end
     else
         @test_skip false

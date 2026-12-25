@@ -400,6 +400,25 @@ function _inline_qualify(ex, mod::Module, renamed::Dict{Symbol,Symbol})
         owner = _inline_qualify(ex.args[1], mod, renamed)
         owner === nothing && return nothing
         return Expr(:., owner, ex.args[2])
+    elseif head === :comparison
+        # A chain (`0 <= x <= n`) keeps its operators as spelled: Julia has no
+        # syntax for one whose operators are qualified, so the text of such a
+        # program does not parse. A bare operator in the body is Base's, so a
+        # chain with another module's operator keeps its call.
+        args = Any[]
+        for (i, arg) in pairs(ex.args)
+            if iseven(i)
+                arg isa Symbol && !haskey(renamed, arg) || return nothing
+                value = _global_value(mod, arg)
+                value !== nothing && value === _global_value(Base, arg) || return nothing
+                push!(args, arg)
+            else
+                rewritten = _inline_qualify(arg, mod, renamed)
+                rewritten === nothing && return nothing
+                push!(args, rewritten)
+            end
+        end
+        return Expr(head, args...)
     end
     args = Any[]
     for arg in ex.args

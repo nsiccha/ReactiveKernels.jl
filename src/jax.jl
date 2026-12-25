@@ -1119,9 +1119,19 @@ function _jax_literal(x::Complex)
     code = "complex(" * _jax_scalar_text(real(x)) * ", " * _jax_scalar_text(imag(x)) * ")"
     _PyVal(code, typeof(x), true)
 end
-_jax_literal(x::Irrational{:π}) = _PyVal("jnp.pi", Float64, true)
-_jax_literal(x::Irrational{:ℯ}) = _PyVal("jnp.e", Float64, true)
-_jax_literal(x::Irrational) = _jax_literal(Float64(x))
+# `pi` alone is a `Float64` wherever a number is stored or returned. Beside a `Float32` value
+# Julia rounds it to `Float32`, so the value keeps its type (`_jax_constants_beside_single`).
+struct _JaxIrrational
+    T::Type
+end
+# `Float64(pi)`, or `pi` in a `Float64` local, is a number as any other.
+_jax_rounded(v::_PyVal) = v.origin isa _JaxIrrational ? _PyVal(v.code, v.T, v.static) : v
+# `pi isa Float64` is false: a declared local converts it for that reason.
+_jax_authored_type(v::_PyVal) = v.origin isa _JaxIrrational ? v.origin.T : _jax_argument_type(v)
+_jax_irrational(code, x::Irrational) = _PyVal(code, Float64, true, "", "", 0, _JaxIrrational(typeof(x)))
+_jax_literal(x::Irrational{:π}) = _jax_irrational("jnp.pi", x)
+_jax_literal(x::Irrational{:ℯ}) = _jax_irrational("jnp.e", x)
+_jax_literal(x::Irrational) = _jax_irrational(_jax_literal(Float64(x)).code, x)
 _jax_literal(::Nothing) = _PyVal("None", Nothing, true)
 _jax_literal(x::AbstractString) = _PyVal(repr(String(x)), String, true)
 # Julia stores a Char as UTF-8 bytes packed into a UInt32, most significant
@@ -3630,6 +3640,9 @@ function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
         k === :init && f in (sum, prod) ||
             _jax_error("the keyword `", k, "` of `", f, "` over a generator", _jax_where(ctx))
         init = _jax_expr(ctx, v)
+        # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
+        _jax_float_type() === Float64 && init.T === Float64 && _jax_is_single(result) &&
+            (result = _PyVal(reduce * "(jnp.asarray(" * operand * ", dtype=jnp.float64))", Float64))
         result = _PyVal(_py_infix(f === sum ? "+" : "*", [init.code, result.code]),
                         promote_type(_jax_typeof(init), R))
     end
@@ -4188,6 +4201,9 @@ function _jax_break_loop(ctx, ex, bounds = nothing)
     end
 end
 
+# Runs a kernel traced with JAX as a Triton function, where Pallas has no Triton.
+Base.include_dependency(joinpath(@__DIR__, "jax_lane_triton.py"))
+const _JAX_LANE_TRITON = read(joinpath(@__DIR__, "jax_lane_triton.py"), String)
 Base.include_dependency(joinpath(@__DIR__, "jax_prefix_loop.py"))
 const _JAX_PREFIX_FORI = read(joinpath(@__DIR__, "jax_prefix_loop.py"), String)
 
@@ -4475,6 +4491,7 @@ end
 
 function _jax_fori_call(ctx, args, carried, running; last_step = nothing)
     isnothing(running) && isnothing(last_step) && return "jax.lax.fori_loop(" * args * ")"
+    isnothing(running) || _jax_helper!(ctx, "_rk_triton_call", _JAX_LANE_TRITON)
     _jax_helper!(ctx, "_rk_prefix_fori", _JAX_PREFIX_FORI)
     slot = isnothing(running) ? "None" : string(_jax_running_slot(carried, running))
     # The loop takes no step where its code is inactive (`_jax_live_loop`).
@@ -5789,7 +5806,7 @@ function _jax_declared_conversion(ctx, T, x::_PyVal; whole::Bool = false)
                        alternatives, " erased by JAX promotion", _jax_where(ctx))
         end
     end
-    S isa Type && S <: T && return x
+    S isa Type && S <: T && return _jax_rounded(x)
     if S isa Type && _jax_return_type(convert, Any[Type{T}, S]) === Union{}
         _jax_error("authored local conversion from ", S, " to ", T,
                    " has no returning Julia method", _jax_where(ctx))
@@ -7110,8 +7127,20 @@ function _jax_call_keywords(ctx::_JaxContext,
     length(args) in (1, 2) && _jax_fixed_tuple_type(args[end]) !== nothing &&
         return _jax_tuple_fold(ctx, f, length(args) == 2 ? _jax_function_of(args[1]) : nothing,
                                args[end], last(only(kw)))
-    reduced = _jax_call_positional(ctx, f, args)
+    reduced = _jax_call_positional(ctx, f, _jax_entries_beside_init(ctx, args, last(only(kw))))
     _jax_call(ctx, f === sum ? (+) : (*), [last(only(kw)), reduced])
+end
+# Julia combines the entries with `init` one by one, so from a `Float64` it adds up `Float32`
+# entries as `Float64`s: they are converted before the reduction, not its result after it.
+function _jax_entries_beside_init(ctx::_JaxContext, args::Vector{_PyVal}, init::_PyVal)
+    x = last(args)
+    _jax_float_type() === Float64 && init.T === Float64 && _jax_is_array(x.T) && !_jax_ragged(x.T) &&
+        _jax_is_single(x) || return args
+    if length(args) == 2
+        mapped = _jax_broadcast(ctx, _jax_function_of(args[1]), [x])
+        x = _PyVal(mapped.code, mapped.T, mapped.static, x.extent, "", _jax_padded_axes(x))
+    end
+    _PyVal[_jax_is_single(x) ? _jax_broadcast(ctx, Float64, [x]) : x]
 end
 # A padded array reduces over `dims = d` when its padded axes are known, it is
 # stored with its own axes (not an adjoint vector's one) and `d` is an integer
@@ -8216,10 +8245,11 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     end
     any(c -> c === f, _JAX_COMPARISONS) && length(args) == 2 && all(_jax_int_literal, args) &&
         return _jax_literal(f(parse(Int, args[1].code), parse(Int, args[2].code)))
+    args = _jax_constants_beside_single(f, args)
     args = _jax_float_operands(ctx, f, args)
     args = _jax_bool_operands(f, args)
     any(a -> !a.static, args) && (args = map(a -> _jax_float_static(ctx, a), args))
-    args = _jax_literal_operands(ctx, f, args)
+    args = _jax_double_beside_single(ctx, f, _jax_literal_operands(ctx, f, args))
     if haskey(_JAX_INFIX, f)
         op = _JAX_INFIX[f]
         length(args) == 1 && f === (-) &&
@@ -8409,6 +8439,42 @@ function _jax_float_static(ctx::_JaxContext, a::_PyVal)
     code = _host_float_value(a.code, a.T)
     code == a.code ? a : _PyVal(code, a.T, true, a.extent, a.limit, a.padded, a.origin, a.field_extents)
 end
+
+# Julia computes `0.1 * y` of a `Float32` y as a `Float64`. A Python number, a literal or an
+# input that the caller gives as one, has no dtype of its own beside an array: JAX and NumPy
+# would take the array's and compute in single precision. Beside a value of a smaller float
+# type, a `Float64` number is written with its dtype. The base of a power is converted instead,
+# whose exponent may be a literal that the translation reads (`_jax_power_code`).
+function _jax_double_beside_single(ctx::_JaxContext, f, args::Vector{_PyVal})
+    _jax_float_type() === Float64 &&
+        any(a -> _jax_is_single(a) && (ctx.host !== nothing || !a.static), args) || return args
+    api = ctx.host === nothing ? "jnp" : "np"
+    if f === (^) && length(args) == 2 && args[2].T === Float64 && args[2].static
+        x = first(args)
+        T = x.T <: AbstractArray ? Array{Float64,ndims(x.T)} : Float64
+        return [_PyVal(api * ".asarray(" * x.code * ", dtype=" * api * ".float64)", T, x.static, x.extent,
+                       x.limit, x.padded, nothing), args[2]]
+    end
+    map(args) do a
+        a.T === Float64 || return a
+        _PyVal(api * ".float64(" * a.code * ")", Float64, a.static, a.extent, a.limit, a.padded, a.origin,
+               a.field_extents)
+    end
+end
+# Julia's `pi * x` of a `Float32` x is a `Float32`, and `2pi * x` a `Float64`: `pi` takes the
+# type of the value it meets, in a longer sum or product that of the terms before it.
+function _jax_constants_beside_single(f, args::Vector{_PyVal})
+    constant(a) = a.origin isa _JaxIrrational
+    any(constant, args) && any(_jax_is_single, args) || return args
+    E = Any[constant(a) ? a.origin.T : a.T isa Type ? _jax_eltype(a.T) : Any for a in args]
+    chained = f in ((+), (*)) && length(args) > 2
+    met(k) = !chained || k <= 2 ? (chained ? E[1:2] : E) : Any[_jax_return_type(f, E[1:k-1]), E[k]]
+    _PyVal[(R = constant(a) ? _jax_return_type(f, met(k)) : nothing;
+            R isa Type && R !== Union{} && R <: Union{Float32,Float16} ? _PyVal(a.code, R, true) : a)
+           for (k, a) in enumerate(args)]
+end
+_jax_is_single(a::_PyVal) = (E = a.T isa Type ? _jax_eltype(a.T) : nothing;
+                             E isa Type && E !== Union{} && E <: Union{Float32,Float16,ComplexF32})
 
 # A call on scalars is its elementwise form. A call with an array argument
 # has Julia's array semantics (`exp(A)` is the matrix exponential), except the
@@ -10022,7 +10088,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(convert), args::Vector{_P
     T = length(args) == 2 ? _jax_type_of_value(args[1]) : nothing
     x = args[end]
     T isa Type && x.T isa Type || return _jax_traceable_or_lowered(ctx, convert, args)
-    x.T <: T && return x
+    x.T <: T && return _jax_rounded(x)
     isconcretetype(T) && T <: Union{AbstractFloat,Integer} && x.T <: Real &&
         return _jax_declared_conversion(ctx, T, x)
     _jax_traceable_or_lowered(ctx, convert, args)
@@ -10966,10 +11032,10 @@ _jax_type_of(v::_PyVal) = v.T isa _JaxCallable ? v.T.f : something(_jax_type_of_
 _jax_call_positional(ctx::_JaxContext, ::typeof(eltype), args::Vector{_PyVal}) =
     _jax_type_value(eltype(_jax_type_of(only(args))))
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeof), args::Vector{_PyVal}) =
-    _jax_type_value(_jax_argument_type(only(args)))
+    _jax_type_value(_jax_authored_type(only(args)))
 function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyVal})
     x, target = args
-    S, T = _jax_argument_type(x), _jax_type_of_value(target)
+    S, T = _jax_authored_type(x), _jax_type_of_value(target)
     if S isa Type && T isa Type
         S <: T && return _jax_literal(true)
         # An abstract annotation is an upper bound. Only disjoint types prove
@@ -11100,6 +11166,7 @@ end
 
 # A Julia type called as a function: a conversion.
 function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
+    T <: Real && length(args) == 1 && (args = [_jax_rounded(only(args))])
     # The standard empty constructor uses the literal record representation.
     isempty(args) && T === NamedTuple &&
         return _jax_record_value(_PyVal[], typeof(NamedTuple()))
@@ -11222,7 +11289,7 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     any(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
     f === getindex && length(args) == 2 && _jax_positions(args[1].T) &&
         return _jax_position_column(ctx, args...)
-    args = _jax_literal_operands(ctx, f, args)
+    args = _jax_literal_operands(ctx, f, _jax_constants_beside_single(f, args))
     any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
     # Stable forms and literal powers broadcast their numeric operands;
     # functions and `Val`s keep their Julia dispatch role (`_JaxStableForm`).
@@ -11346,6 +11413,7 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     if direct_char && (haskey(_JAX_INFIX, f) || f === (*) || f === (^) ||
        _jax_elementwise_name(ctx, f, scalars) !== nothing)
         any(a -> !a.static, padded) && (padded = map(a -> _jax_float_static(ctx, a), padded))
+        padded = _jax_double_beside_single(ctx, f, padded)
         v = if f === (*)
             _PyVal(_jax_product_code(ctx, padded), E)
         elseif f === (^)
@@ -14017,7 +14085,7 @@ function _jax_branch(ctx::_JaxContext, p::Plan, recipe::Recipe, b::_KernelBranch
     env = Dict{Symbol,_PyVal}(_zip(names, inputs))
     mod = _jax_source_module(recipe.op)
     # The branch's source closes over the values its record captured (a
-    # distribution's `prepared standardized` child, say).
+    # distribution's `prepared:standardized` child, say).
     captures = _jax_captures(b.call)
     condition = _jax_lane_decision(ctx, source)
     condition === nothing &&

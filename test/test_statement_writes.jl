@@ -201,7 +201,53 @@ end
     end)))
 end
 
+# The entries of `rows = [copy(w), 2 .* w]` are arrays, which `double!` writes into.
+double!(a) = (a .*= 2.0; sum(a))
+# A function as generated code names it.
+named(name) = GlobalRef(name === :double! ? StatementWriteTests : Base, name)
+@testset "refused, an entry: $write" for write in (
+    # A function's parameter counts where it takes the entries of a range.
+    :(plate(eachindex(rows)) do i; double!(rows[i]) end), :(plate(i -> double!(rows[i]), eachindex(rows))),
+    :(plate(1:length(rows)) do i::Int; double!(rows[i]) end), :(plate(w, axes(rows, 1)) do v, i; v + double!(rows[i]) end),
+    :(plate(eachindex(rows)) do i; t = double!(rows[i]); t + 1.0 end),
+    :(plate(eachindex(rows)) do i; i > 1 ? double!(rows[i]) : 0.0 end),
+    :(scan(eachindex(rows); init = 0.0) do c, i; t = c + double!(rows[i]); (t, t) end),
+    :(map(eachindex(rows)) do i; double!(rows[i]) end), :(sum(i -> double!(rows[i]), eachindex(rows))),
+    :(map((v, i) -> v + double!(rows[i]), w, 1:2)), :(map(((i, v),) -> v + double!(rows[i]), enumerate(w))),
+    # A function named by a GlobalRef or a module, or given itself, is the one a Symbol names.
+    :(map($(named(:double!)), rows)), :(map($double!, rows)), :(map(StatementWriteTests.double!, rows)),
+    :(foreach($(named(:double!)), rows)), :($(named(:map))(double!, rows)),
+    :(double!(rows[$(named(:lastindex))(rows)])), :(double!(rows[Base.lastindex(rows)])),
+    :(begin i = 1; double!(rows[$(named(:+))(i, 1)]) end), :(for i in $(named(:(:)))(1, 2); double!(rows[i]) end),
+)
+    @test occursin(r"writes into `rows`, which (another statement makes|comes from outside a)", refusal(:(@kernel k(w::V) = begin
+        rows = [copy(w), 2 .* w]
+        s = $write
+        y = sum(sum(rows))
+    end)))
+end
+@testset "refused, an entry of what another statement of a cell makes" begin
+    @test occursin("writes into `own`, which another statement makes", refusal(:(@kernel k(rows::Vector{V}) = begin
+        ys = plate(eachindex(rows)) do i
+            own = map(copy, rows)
+            s = double!(own[i])
+            s + sum(own[i])
+        end
+    end)))
+end
+
 @testset "accepted: $write" for (write, value) in (
+    # Copies of entries, by index and through a GlobalRef, and entries of the statement's own array.
+    :(sum(map(i -> double!(copy(rows[i])), eachindex(rows)))) => 18.0,
+    :(sum(map($(named(:double!)), map(copy, rows)))) => 18.0,
+    :(sum(map($(named(:sum)), rows))) => 9.0,
+    :(own = map(copy, rows); sum(map(i -> double!(own[i]), eachindex(own)))) => 18.0,
+    # The index is an array, so the entries are a new one.
+    :(sum(map(at -> double!(buf[at]), ([1, 2], [2])))) => 20.0,
+    # A parameter hides a name that counts.
+    :(total = 0.0; for i in 1:2; total += sum(map(i -> double!(buf[i]), ([1], [2]))); end; total) => 24.0,
+    # A branch that leaves through a GlobalRef.
+    :(b = buf; if length(b) > 1; b = copy(b) else $(named(:error))("too short") end; b[1] = 0.0; sum(b)) => 4.0,
     # A new array under any name, the other statement's included.
     :(b = copy(buf); b[1] = 0.0; sum(b)) => 4.0,
     :(buf = copy(buf); buf[1] = 0.0; sum(buf)) => 4.0,
@@ -257,8 +303,9 @@ end
         buf = 2 .* w
         m = [w w]
         mask = w .> 1.5
+        rows = [copy(w), 2 .* w]
         s = begin $(statements...) end
-        y = s + 0.0 * (sum(buf) + sum(m) + sum(mask))
+        y = s + 0.0 * (sum(buf) + sum(m) + sum(mask) + sum(sum(rows)))
     end))
     w = [1.0, 2.0]
     @test Base.invokelatest(prepare(k; want = :s), w, 0.5) == value

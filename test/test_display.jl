@@ -307,3 +307,90 @@ _body(entry) = entry.kind === :plate ? plate_body(entry.recipe) : scan_body(entr
         @test length(recipe_lines) == length(recipe_inventory(graph))
     end
 end
+
+# The scale is a formal of its own, so the endpoint's caller cannot prove the
+# argument types and the program keeps the call's check.
+@kernel display_checked_total(x::Float64, scale) = begin
+    return 2.0 * display_normal(0.0, scale).logpdf(x)
+end
+
+# A sibling called in a lazy arm is captured as a prepared child, and here the
+# arm is a graph of its own that the program's operation holds.
+@kernel display_tailed(scale::Float64) = begin
+    tail(x::Float64)::Float64 = log(scale) * x
+    logpdf(x::Float64)::Float64 = x > 0 ? tail(x) : -Inf
+end
+@kernel display_lazy_child(x::Float64, scale) = begin
+    lp = scale > 0 ? display_tailed(scale).logpdf(x) : -Inf
+    return lp
+end
+
+@kernel display_chain(x::Float64, n::Float64) = begin
+    return 0 <= x < n ? 1.0 : 2.0
+end
+module DisplayOperators
+⪯(a, b) = a <= b
+end
+using .DisplayOperators: ⪯
+@kernel display_other_chain(x::Float64, n::Float64) = begin
+    return 0 ⪯ x ⪯ n ? 1.0 : 2.0
+end
+
+@kernel display_constant() = begin
+    unit::Float64 = 1.0
+    return unit
+end
+
+_display_embedded(x) = Any[]
+_display_embedded(node::QuoteNode) = Any[node.value]
+_display_embedded(ex::Expr) = reduce(vcat, map(_display_embedded, ex.args); init = Any[])
+_display_parse_error(x) = x isa Expr &&
+    (x.head in (:error, :incomplete) || any(_display_parse_error, x.args))
+_display_text(program) = string(Base.remove_linenums!(deepcopy(program)))
+_display_parses(text) = !_display_parse_error(Meta.parseall(text))
+
+@testset "the text of a program is Julia syntax" begin
+    @testset "$name" for (name, kernel, args, expected) in (
+            ("a checked call", display_checked_total, (0.3, 2.0),
+             2 * (-0.5 * log(2π) - 0.5 * 0.15^2 - log(2.0))),
+            ("a prepared child in a lazy arm", display_lazy_child, (0.3, 2.0), log(2.0) * 0.3),
+            ("a chained comparison", display_chain, (0.3, 2.0), 1.0),
+            ("a chain of another module's operator", display_other_chain, (0.3, 2.0), 1.0))
+        prepared = prepare(kernel)
+        @test prepared(args...) ≈ expected
+        for program in (code_expr(plan(kernel)), code_expr(prepared))
+            @test _display_parses(_display_text(program))
+        end
+    end
+    @test prepare(display_lazy_child)(0.3, -1.0) == -Inf
+    @test prepare(display_chain)(2.0, 2.0) == prepare(display_other_chain)(3.0, 2.0) == 2.0
+    @test occursin("0 <= var\"#x#op1\" < var\"#n#op1\"",
+                   _display_text(code_expr(plan(display_chain))))
+
+    # A call inside an expression gives its result a generated name. The check
+    # of its arguments used to print that name, whose `#` began a comment. The
+    # values a call computes order the plan; the program holds none.
+    for program in (code_expr(plan(display_checked_total)),
+                    code_expr(prepare(display_checked_total)))
+        checks = filter(f -> f isa ReactiveKernels._AuthoredCallCheck,
+                        _display_embedded(program))
+        @test !isempty(checks) && all(check -> isempty(check.body), checks)
+    end
+    @test_throws MethodError prepare(display_checked_total)(0.3, 2) # still checked
+
+    # A name Julia cannot read bare prints as `var"…"`, as in a typed local.
+    @test repr(value(:x, Float64)) == "x::Float64"
+    @test repr(value(Symbol("##value#1"), Float64)) == "var\"##value#1\"::Float64"
+    @test repr(value(Symbol("lp.scale"), Vector{Float64})) ==
+          "var\"lp.scale\"::Vector{Float64}"
+    argument(name) = repr(ReactiveKernels._AuthoredInputCheck{Float64,name}())
+    @test argument(:x) == "@kernel argument :x::Float64"
+    @test argument(Symbol("##value#1")) == "@kernel argument Symbol(\"##value#1\")::Float64"
+    # The kernels a program can hold.
+    @test startswith(repr(display_chain), "KernelSpec(x, n -> ")
+    @test startswith(repr(display_constant), "KernelSpec(() -> ")
+    for kernel in (display_chain, prepare(display_chain),
+                   display_constant, prepare(display_constant))
+        @test _display_parses("f($(repr(kernel)), 1)")
+    end
+end

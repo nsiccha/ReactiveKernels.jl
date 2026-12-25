@@ -1407,6 +1407,10 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     # Julia adds a `Bool` or a narrow integer as the wider integer it sums to;
     # Python's `sum` of NumPy's narrow integers would wrap around.
     f === sum && R !== E && (element = "int(" * element * ")")
+    # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
+    starts = Dict(k => _jax_expr(ctx, v) for (k, v) in kwargs if k === :init)
+    _jax_float_type() === Float64 && E === Float32 && any(v -> v.T === Float64, values(starts)) &&
+        (element = "np.float64(" * element * ")")
     entries = "[" * element * " " * clauses * "]"
     # Julia has no value for `sum` and `prod` of nothing; Python gives 0 and 1.
     some = f in (sum, prod) && !any(kw -> first(kw) === :init, kwargs)
@@ -1421,7 +1425,7 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     for (k, v) in kwargs
         k === :init && f in (sum, prod) ||
             _jax_error("the keyword `", k, "` of `", f, "` over a generator", _jax_where(ctx))
-        init = _jax_expr(ctx, v)
+        init = starts[k]
         result = _PyVal(_py_infix(f === sum ? "+" : "*", [init.code, result.code]),
                         promote_type(_jax_typeof(init), R), true)
     end
