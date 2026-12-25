@@ -25,8 +25,11 @@
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
-- A sum over no entries hands back 0, also where it is multiplied by infinity or
-  divided by 0; the gradient was `NaN`.
+- A sum over no entries hands back 0 to all that its entries are computed from, also
+  where a slope on the way is infinite, as in Enzyme; the gradient was `NaN`. Where
+  the sum itself is multiplied by a number with an infinite slope, as in
+  `sum(x) * (1 / q)` or `sum(x) * q^0.5` at `q == 0`, that slope is 0 too, and
+  Enzyme's is `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
