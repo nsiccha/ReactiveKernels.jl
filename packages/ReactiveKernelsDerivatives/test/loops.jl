@@ -955,6 +955,26 @@ end
     end
 end
 
+# In Julia `*(A)` is the matrix itself, and `+x` a copy.
+@kernel same_matrix(q::V) = begin
+    lp::Float64 = begin
+        w = zeros(2, 2)
+        v = *(w)
+        w[1, 2] = q[1] * 3
+        sum(v) + q[2]
+    end
+end
+@kernel copied_vector(q::V, y::V) = begin
+    lp::Float64 = begin
+        w = q .* 2.0
+        v = +w
+        for t in eachindex(y)
+            w[1] = w[1] * y[t]
+        end
+        sum(abs2, v)
+    end
+end
+
 # --- whole numbers ---
 
 @kernel counted(theta::Float64, y) = begin
@@ -1259,6 +1279,14 @@ const NOT_REUSED = (LK.checks_in_loop,)
         @test near(again, value, 1e-13) && near(slopes, slope, 1e-12)
         @test bytes_of(reused, args) == 0 broken = kernel in NOT_REUSED
     end
+end
+
+@testset "loops: an array under a second name" begin
+    value, slope = prepare(gradient_kernel(LK.same_matrix; active = :q, want = :lp))([0.3, 0.4])
+    @test value ≈ 1.3 && slope == [3.0, 1.0]
+    # The copy keeps 2q, whatever is written into `w`.
+    value, slope = prepare(gradient_kernel(LK.copied_vector; active = :q, want = :lp))([0.3, 0.4], [2.0, 1.5])
+    @test value ≈ 1.0 && slope ≈ [2.4, 3.2]
 end
 
 @testset "loops: no pass, and what is not a number" begin
