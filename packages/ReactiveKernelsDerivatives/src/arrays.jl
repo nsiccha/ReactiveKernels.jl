@@ -40,8 +40,9 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Int
     end
     out
 end
-# What was read as `out[i, j]`: a row, a column or a block.
-function add_at!(out::AbstractMatrix, c, i, j)
+# What was read as `out[i, j]`: a row, a column or a block. (`:` is a function, and Julia compiles
+# a method for one that is only handed on where its type has a name.)
+function add_at!(out::AbstractMatrix, c, i::I, j::J) where {I,J}
     rows, columns = along(out, 1, i), along(out, 2, j)
     checkbounds(out, rows, columns)
     n = length(rows)

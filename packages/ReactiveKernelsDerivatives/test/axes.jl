@@ -354,6 +354,12 @@ end
     A = X .* q[1] .+ q[2]
     lp::Float64 = sum(view(A, :, k)) + sum(abs2, A[:, k]) + sum(abs2, view(A, 1, :))
 end
+@kernel gathered(q::V, X::M, rows::Vector{Int}, cols::Vector{Int}) = begin; lp::Float64 = sum(getindex.(Ref(X), rows, cols) .* q[1]); end
+@kernel one_of_each(q::V, Xs::Vector{M}) = begin; lp::Float64 = sum(getindex.(Xs, 2, 1) .* q[1]); end
+@kernel in_32_bits(q::Vector{Float32}, X::Matrix{Float32}, k::Int) = begin
+    A = X .* q[1] .+ q[2]
+    lp::Float32 = sum(abs2, X[:, 1] .* q[1]) + sum(abs2, A[:, k]) + sum(A[1:2, :])
+end
 const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside)
 end
 @testset "a slice of a matrix: $name" for (name, kernel) in pairs(Slices.KERNELS)
@@ -372,4 +378,29 @@ end
         @test isequal(reusing(args...)[2], slope)
     end
     @test_throws BoundsError prepare(g)([0.3, -0.4], ones(5, 4), 6)
+end
+@testset "a slice of a matrix: under a dot, empty, in 32 bits, and of what the gradient is taken in" begin
+    q, X = [1.3, -0.4], Float64[sin(i + 2j) for i in 1:5, j in 1:4]
+    function theirs(kernel, args...; active = :q)
+        value, slopes = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)(args...)
+        slopes isa NamedTuple ? (value, slopes...) : (value, slopes)
+    end
+    same(ours, reference) = ours[1] ≈ reference[1] && all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(ours[2:end], reference[2:end]))
+    for (kernel, args) in ((Slices.gathered, (q, X, [1, 2, 5], [4, 4, 1])), (Slices.one_of_each, (q, [X, 2X, 3X])),
+            (Slices.blocks, (q, X, 0)), (Slices.columns, (q, zeros(0, 4), 2)), (Slices.of_moving, (q, X[:, 1:1], 1)))
+        g = gradient_kernel(kernel; active = :q, want = :lp)
+        @test same(prepare(g)(args...), theirs(kernel, args...))
+        @test same(prepare_nonallocating(g, args...)(args...), prepare(g)(args...))
+    end
+    args = Float32.(q), Float32.(X), 2
+    value, slope = prepare(gradient_kernel(Slices.in_32_bits; active = :q))(args...)
+    @test value isa Float32 && slope isa Vector{Float32}
+    @test isapprox(slope, theirs(Slices.in_32_bits, args...)[2]; rtol = 1e-5)
+    for name in (:columns, :blocks, :of_moving, :lists_of_moving, :column_in_a_pass, :column_in_an_arm, :view_beside)
+        kernel, args = Slices.KERNELS[name], (q, X, 2)
+        density = prepare(extract(kernel; want = :lp))
+        ours = prepare(gradient_kernel(kernel; active = (:q, :X), want = :lp))(args...)
+        @test same(ours, theirs(kernel, args...; active = (:q, :X)))
+        @test close_to(ours[3], difference((a...) -> density(a...), args, 2); tolerance = 1e-7)
+    end
 end
