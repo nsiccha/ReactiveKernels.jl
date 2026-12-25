@@ -243,18 +243,18 @@ end
 # `y' + transpose(z)` Julia makes a matrix with one row.
 function row_call!(b::Builder, f, ref, args)
     arrays = findall(a -> is_array(atom_type(b, a)), args)
-    below, turns = copy(args), Set{Any}()
+    rows = Type[atom_type(b, args[k]) for k in arrays]
+    turn = first(rows) <: Adjoint ? adjoint : transpose
+    all(T -> T <: RowVector && (T <: Adjoint) === (turn === adjoint), rows) || return nothing
+    below = copy(args)
     for k in arrays
-        T = atom_type(b, args[k])
-        T <: RowVector || return nothing
-        push!(turns, T <: Adjoint ? adjoint : transpose)
         row = get(b.definitions, args[k], nothing)
         # A row of data such as `y' * A` is turned back.
-        below[k] = row isa Statement && row.f === first(turns) ? only(row.args) :
-            is_active(b, args[k]) || length(turns) > 1 ? (return nothing) : write!(b, first(turns), args[k])
+        below[k] = row isa Statement && row.f === turn ? only(row.args) :
+            is_active(b, args[k]) ? (return nothing) : write!(b, turn, args[k])
     end
     refuse_an_own_method(b, f, Any[atom_type(b, a) for a in below])
-    write!(b, only(turns), apply!(b, f, ref, below, false))
+    write!(b, turn, apply!(b, f, ref, below, false))
 end
 # The cotangent of the row `x`, which is that of the vector it lies over.
 function give_row!(w::Sweep, x, c)

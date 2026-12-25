@@ -231,7 +231,9 @@ end
 @testset "rows of two kinds" begin
     @kernel two_kinds(x::Vector{Float64}, m::Vector{Float64}, y::Vector{Float64}) = begin
         r = (x' + transpose(m)) * y
-        lp::Float64 = sum(sin, r) + (x' + m') * y
+        # The other one first, and a row of data between two others.
+        t = (transpose(m) + x') * y + (x' - transpose([3.0, 4.0]) + x') * y
+        lp::Float64 = sum(sin, r) + sum(cos, t) + (x' + m') * y
     end
     args = ([1.0, 2.0], [0.5, -1.0], [0.3, 0.7])
     f(args...) = Base.invokelatest(prepare(extract(two_kinds; want = :lp)), args...)
