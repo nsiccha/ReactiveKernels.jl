@@ -5637,9 +5637,9 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         block = _lower_authored_plate_cells_native!(
             Expr(:block), runtime_ops, runtime_recipes, kernel, atomic, callargs,
             callvalues, raw_arguments, prepared, marker, output_axes,
-            pointwise_lhs, total_lhs; recycled, input_type_hints, contract_types,
+            pointwise_lhs, total_lhs, one_loop; recycled, input_type_hints, contract_types,
             element_type, into, nonempty = true, total_fold, bound = held, total_seed,
-            program, deferred = own, one_loop, kwargs...)
+            program, deferred = own, kwargs...)
         # No program of this copy took its preparation: keep only what the copy reads.
         if own !== nothing && !isempty(own)
             needed = _needed_deferred(own, block)
@@ -5698,7 +5698,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
     empty_block = _lower_authored_plate_cells_native!(Expr(:block), runtime_ops,
         runtime_recipes, inner_kernel, atomic, callargs, callvalues,
         raw_arguments, prepared_arguments, marker, output_axes, pointwise_lhs,
-        total_lhs; recycled, input_type_hints, element_type, into,
+        total_lhs, false; recycled, input_type_hints, element_type, into,
         unswitch = false, cells = false, types, total_fold, total_seed)
     has_cells = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isempty),
         Expr(:call, GlobalRef(Base, :CartesianIndices), output_axes)))
@@ -6408,9 +6408,9 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
         Expr(:call, GlobalRef(@__MODULE__, :_plate_require_axes), combined_axes)))
     result = _lower_authored_plate_cells_native!(body, runtime_ops, runtime_recipes,
         inner_kernel, atomic, callargs, callvalues, raw_arguments,
-        prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
+        prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs, one_loop;
         recycled, input_type_hints, contract_types, element_type, into, total_fold, program,
-        deferred, readonly_slices, batch, cell, one, one_loop)
+        deferred, readonly_slices, batch, cell, one)
     # No program took the prepared arguments: prepare only what the remaining body reads.
     if deferred !== nothing && !isempty(deferred)
         needed = _needed_deferred(deferred, Expr(:block, body.args[deferred_at:end]...))
@@ -6454,7 +6454,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(inner_kernel),
         @nospecialize(atomic), @nospecialize(callargs), @nospecialize(callvalues),
         @nospecialize(raw_arguments), @nospecialize(prepared_arguments), @nospecialize(marker),
-        @nospecialize(output_axes), @nospecialize(pointwise_lhs), @nospecialize(total_lhs);
+        @nospecialize(output_axes), @nospecialize(pointwise_lhs), @nospecialize(total_lhs),
+        one_loop::Bool;
         @nospecialize(recycled = nothing),
         @nospecialize(input_type_hints = nothing), @nospecialize(contract_types = nothing),
         @nospecialize(element_type = nothing), into::Bool = false,
@@ -6463,7 +6464,11 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
         @nospecialize(readonly_slices = Set{Int}()), @nospecialize(batch = nothing),
         @nospecialize(cell = nothing), one::Bool = false, @nospecialize(bound = nothing),
-        @nospecialize(total_seed = nothing), one_loop::Bool = false)
+        @nospecialize(total_seed = nothing))
+    # `one_loop` is the last positional argument and no keyword. The function that
+    # holds this body takes the keywords first, and Julia records `@nospecialize`
+    # for its first 32 arguments only: one more keyword would move `total_lhs`
+    # past them, and Julia would compile the body again for each type of it.
     # One cell (`cell`, or a domain of one cell by construction, `one`): a
     # shared branch is decided at that cell, where its body runs.
     one |= cell !== nothing
@@ -6567,18 +6572,18 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             plate_eltype, gensym(:plate_index), gensym(:plate_previous),
             gensym(:plate_first), root_positions,
             dependencies, fastlocals, op_offset, scan_offsets, plate_type_exprs,
-            lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes,
+            lane_arms, one_loop; nonempty, total_fold, runtime_ops, runtime_recipes,
             program, deferred = fast_deferred,
             readonly_slices, batch = nothing, cell, one, bound, total_seed, contract_types,
-            type_guarded = true, one_loop)
+            type_guarded = true)
         _lower_authored_plate_loop_native!(fallback, inner, inner_kernel, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs, recycled, nested, into, cells,
             plate_eltype, index, previous, first_coordinate, root_positions,
             dependencies, locals, op_offset, scan_offsets, plate_type_exprs,
-            lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
+            lane_arms, one_loop; nonempty, total_fold, runtime_ops, runtime_recipes, program,
             deferred, readonly_slices, batch = nothing, cell, one, bound, total_seed,
-            contract_types, one_loop)
+            contract_types)
         push!(body.args, Expr(:if, guard, fast, fallback))
         return body
     end
@@ -6587,10 +6592,10 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         output_axes, pointwise_lhs, total_lhs, recycled, nested, into, cells,
         plate_eltype, index, previous, first_coordinate, root_positions,
         dependencies, locals, op_offset, scan_offsets, plate_type_exprs,
-        lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
+        lane_arms, one_loop; nonempty, total_fold, runtime_ops, runtime_recipes, program,
         deferred, readonly_slices,
         batch = one ? nothing : batch, cell, one,
-        bound, total_seed, contract_types, one_loop)
+        bound, total_seed, contract_types)
 end
 
 # Append a cell kernel's operations to the table and build the type expression
@@ -6868,7 +6873,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         @nospecialize(pointwise_lhs), @nospecialize(total_lhs), @nospecialize(recycled),
         @nospecialize(nested), into::Bool, cells::Bool, @nospecialize(plate_eltype),
         index, previous, first_coordinate, root_positions, dependencies, locals,
-        op_offset, scan_offsets, plate_type_exprs, lane_arms;
+        op_offset, scan_offsets, plate_type_exprs, lane_arms, one_loop::Bool;
         nonempty::Bool = false, @nospecialize(total_fold = sum),
         @nospecialize(runtime_ops), @nospecialize(runtime_recipes), program::Bool = false,
         @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
@@ -6876,7 +6881,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         @nospecialize(cell = nothing), one::Bool = false,
         @nospecialize(bound = nothing), @nospecialize(total_seed = nothing),
         @nospecialize(contract_types = nothing),
-        type_guarded::Bool = false, one_loop::Bool = false)
+        type_guarded::Bool = false)
+    # `one_loop` is positional for the reason given at
+    # `_lower_authored_plate_cells_native!`: as a keyword it moved `plate_eltype`
+    # past the 32 arguments Julia records `@nospecialize` for.
     late_split = nested === nothing ?
         _plate_late_split(inner, atomic, callvalues, contract_types; type_guarded) : nothing
     late_shared = late_split === nothing ? Set{Int}() : late_split.late_shared
