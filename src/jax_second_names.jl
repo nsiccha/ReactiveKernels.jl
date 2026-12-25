@@ -724,7 +724,8 @@ const _JAX_HOLDING_CALLS = (identity, tuple, NamedTuple, merge, getindex, getfie
                             ifelse, something, reverse, Pair, ∘, Base.Fix1, Base.Fix2)
 # Functions that call none of their arguments.
 const _JAX_CALLING_NONE = (identity, tuple, NamedTuple, merge, getfield, getproperty, ifelse, something, coalesce, Pair, copy, vec,
-                           reshape, vcat, hcat, view, length, size, axes, eachindex, similar, zero, +, -, *, /)
+                           reshape, vcat, hcat, view, length, size, axes, eachindex, similar, zero, +, -, *, /,
+                           isa, ===, !==, ==, !=, isequal, <, <=, >, >=)
 # Whether the call of `f` hands no array to a function that it is given. One of Base with
 # one argument, `sum(c)`, has no array to give to it.
 _jax_calls_none(f, arguments) = _any_of(g -> g === f, _JAX_CALLING_NONE) ||
@@ -1094,7 +1095,7 @@ function _jax_filled_anew(w, body, k, over)
     for s in body.args
         Meta.isexpr(s, :(=), 2) && Meta.isexpr(s.args[1], :ref, 2) && s.args[1].args[2] === k || continue
         r, value = s.args[1].args[1], s.args[2]
-        r isa Symbol && r in w.known && _jax_only_at(body, r, k) && _jax_covers(_jax_values(w), over, r) || continue
+        r isa Symbol && r in w.known && _jax_only_at(body, r, k) && _jax_loop_covers(_jax_values(w), over, r) || continue
         own = _JaxLink[l for l in w.state.links if r in (l.part, l.whole)]
         alone(l, o) = l === o || l.part === o.part || l.args == o.args || _jax_disjoint(l.args, o.args)
         _all_of(l -> l.whole === r && l.kind === :entry && _all_of(o -> alone(l, o), own), own) || continue
@@ -1120,7 +1121,7 @@ function _jax_names_near(w, name)
     near
 end
 # Whether a loop over `over` reaches every place of the list `r`.
-function _jax_covers(s, over, r)
+function _jax_loop_covers(s, over, r)
     Meta.isexpr(over, :call) || return false
     over in (:(eachindex($r)), :(1:length($r)), :(axes($r, 1)), :(keys($r))) && return true
     Meta.isexpr(over, :call, 3) && over.args[1] === :(:) && over.args[2] === 1 || return false
@@ -3338,11 +3339,11 @@ _jax_named_fields(returned, f, k) = get!(returned, (f, :named_fields, k)) do
     fields = Set{Symbol}()
     for (names, body, _, vararg, _) in _jax_recorded_sources(f)
         k > length(names) - vararg && return nothing
-        _jax_named_fields!(fields, body, names[k]) || return nothing
+        _jax_collect_fields!(fields, body, names[k]) || return nothing
     end
     sort!(collect(fields))
 end
-function _jax_named_fields!(fields, ex, n)
+function _jax_collect_fields!(fields, ex, n)
     ex === n && return false
     ex isa Expr && !(ex.head in (:quote, :inert)) || return true
     if Meta.isexpr(ex, :., 2) && ex.args[1] === n
@@ -3350,7 +3351,7 @@ function _jax_named_fields!(fields, ex, n)
         push!(fields, ex.args[2].value)
         return true
     end
-    _all_of(a -> _jax_named_fields!(fields, a, n), ex.args)
+    _all_of(a -> _jax_collect_fields!(fields, a, n), ex.args)
 end
 # The positions of the arguments that the local function `head` writes, which a
 # call names or has as its head, `(w -> ...)(a)`.

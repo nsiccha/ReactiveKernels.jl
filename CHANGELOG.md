@@ -22,24 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.337
-
-- **Fixed, wrong results** of `jax_source` with vectors that grow in `prepare_data`. Export a
-  module again to get this. After `w = rows[1]; push!(w, x)`, `rows` kept the shorter vector.
-  So did a record, list or dictionary that holds `v` after `push!(v, x)`, `append!`, `filter!`
-  or `unique!`, also for `q` in `for q in rows`, after `vcat([v], more)`, `map(i -> v, 1:n)`
-  or `Dict(zip(names, [v, w]))`, and where a helper or a local function grows `v`. This is
-  now a `JAXEmissionError` where the shorter vector is read afterwards. Grow the vector before
-  you put it into the list, or put it back: `d[k] = w` after `w = d[k]; push!(w, x)`.
-- **Fixed, wrong results** of `jax_source` in `prepare_data`: a store such as `v[1] = 0.0` did
-  not reach the array of the same data in `Dict(zip(names, [v, w]))`, `collect(zip(names, [v, w]))`,
-  `get!(d, k, v)`, `values(d)` or `g[1][1] = v`. Nor did `sort!(v)` or `reverse!(v)`, a local
-  function `set!(t) = (v[1] = t)`, or `f(rows)` with `f = w -> for q in w; q .*= 2; end`. Where
-  the other name is read afterwards, this is a `JAXEmissionError` now.
-- **Fixed, wrong results** of `jax_source` in `prepare_data`: after `f = w -> begin w = copy(w);
-  w[1] = 0.0; sum(w) end`, a call `f(v)` replaced `v` by what the function made of it.
-
-## 0.2.336
+## 0.2.344
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled
@@ -73,13 +56,22 @@ are recorded in the git history only.
 - **Fixed, wrong results** of `jax_source` with vectors of arrays in `prepare_data`. After
   `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did
   not always reach `r`, nor one into `r` reach `rows`. The same held for rows from
-  `append!`, `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Nor
-  did a record, vector or dictionary that was given `v` see a later `push!(v, x)`: this is
-  refused now, so put a `copy(v)` there. Where the other name is read
+  `append!`, `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Where the other name is read
   afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
   instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
-  This also refuses a few such programs with `push!` that came out right. 0.2.337
-  closes the gaps that this left.
+- **Fixed, wrong results** of `jax_source` with vectors that grow in `prepare_data`. After
+  `w = rows[1]; push!(w, x)`, `rows` kept the shorter vector. So did a record, list or dictionary that holds `v` after `push!(v, x)`, `append!`, `filter!`
+  or `unique!`, also for `q` in `for q in rows`, after `vcat([v], more)`, `map(i -> v, 1:n)`
+  or `Dict(zip(names, [v, w]))`, and where a helper or a local function grows `v`. This is
+  now a `JAXEmissionError` where the shorter vector is read afterwards. Grow the vector before
+  you put it into the list, or put it back: `d[k] = w` after `w = d[k]; push!(w, x)`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a store such as `v[1] = 0.0` did
+  not reach the array of the same data in `Dict(zip(names, [v, w]))`, `collect(zip(names, [v, w]))`,
+  `get!(d, k, v)`, `values(d)` or `g[1][1] = v`. Nor did `sort!(v)` or `reverse!(v)`, a local
+  function `set!(t) = (v[1] = t)`, or `f(rows)` with `f = w -> for q in w; q .*= 2; end`. Where
+  the other name is read afterwards, this is a `JAXEmissionError` now.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: after `f = w -> begin w = copy(w);
+  w[1] = 0.0; sum(w) end`, a call `f(v)` replaced `v` by what the function made of it.
 - **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
   it refused as if that were a view.
 - **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random
@@ -91,6 +83,152 @@ are recorded in the git history only.
   accepted. A draw in a function that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.343
+
+Kernels that were slower than the same calculation in plain Julia, found by a
+search through the whole repository, and results that differed from Julia's.
+`test/test_native_speed.jl` now compares kernels with plain Julia loops.
+
+- **Faster:** `prepare_nonallocating` runs neighbouring elementwise statements and
+  the sums over them as one loop, without a buffer for a value that only this
+  loop reads. The last digits of such a sum can change.
+- **Faster:** a value that does not change from row to row is computed once: the
+  exponential of a scale, a scale per group, the shared part of a law whose
+  location reads its row's group, and a child kernel given to `mapreduce`, a fold
+  or a search.
+- **Faster:** plates over matrices, over Boolean columns, and ahead of a `scan`.
+- **Changed:** a Boolean mask in front of a `plate_partition` or a `plate_cell` was
+  taken for a list of rows, and the result was wrong. The mask makes a cell depend
+  on all rows, so the request now stops with a `PartitionLocalityError`;
+  `locality = :warn` computes the right value.
+- **Changed:** a statement written with `@.` is recorded with its dots written out, so
+  that `prepare_nonallocating` reads `@. y * log(p)` as `y .* log.(p)`. A message that
+  quotes such a statement shows that form: `merge` names `exp.(xs) .+ x` where the
+  kernel says `@. exp(xs) + x`, and `wgsl_refusals` lists the step that way.
+- **Fixed:** `wgsl_source` writes the largest 32-bit number as `3.4028234e38f`. Julia's
+  text for it, `3.4028235e38f`, lies above the number, and Chrome refuses a shader that
+  holds it: "value cannot be represented as 'f32'". A kernel of 32-bit numbers that asks
+  for `floatmax` printed such a shader.
+- **Changed:** for `wgsl_source`, `floatmin` and `floatmax` of a number are those of
+  32 bits, as every number is on the device. The 64-bit ones were refused as numbers
+  that 32 bits cannot hold. The lowering of a summed plate whose cells share a factor
+  asks for the smallest normal number, so such a plate needs this to print. A device
+  takes a number below that one for 0, so the squares of a plate's cells are added up
+  apart from a shared scale only where their sum is large enough for the lost ones not
+  to show: from 2^-100 a cell on, and 2^-74 with `pairs = true`. `inv` of a complex
+  number takes Julia's long way there, which does not square its parts.
+- **Fixed:** these gave another value than Julia, or none.
+  - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
+  - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.
+  - `p = logistic.(a .+ X * b)` and `@. y * log(p) + (1 - y) * log1p(-p)` gave `NaN`
+    from a predictor of about 37 on.
+  - `exp(x)^0` was not 1 where `x` is infinite or `NaN`.
+  - `log.(1 .- exp(A))` and its relatives took the exponential of each entry of a
+    matrix `A` instead of the matrix exponential.
+  - Grouped rows were counted wrongly if their declared element type cannot hold the
+    count.
+  - One cell's read of a `reshape` did not check the length.
+  - A Boolean mask in `touch!` marked entries 0 and 1 instead of the selected ones.
+  - A condition with a side effect, such as one that counts its calls, ran once for
+    a whole summed plate if it read only shared values. So did one that reads what
+    the rows change, such as that count, and the total was wrong. Both run for each
+    row again.
+- **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
+  an array of arrays. A later change could overwrite a checkpoint, or the array given
+  to `freeze!`.
+
+## 0.2.342
+
+- `Procedures.peeled_repeat` takes a loop without a first pass of its own: leave
+  out `first`, and `body` runs for 1 to the count. Its steps then stand once in the
+  procedure and in what is printed from it, and `finish` may read what they assign.
+  A step of HMC printed as C++ or JAX calls its target at one place instead of two.
+- `Procedures.Repeat(…; at_least_once = true)` is the loop behind it. A count of zero
+  fails (`REPEAT_NONE`), so what every pass assigns has a value after the loop, on
+  every target and through every transform.
+
+## 0.2.341
+
+- **Fixed:** `jax_source` translates a branch on the type of what a function argument or a
+  local function returns, such as `B = f(M)` and then `if B isa AbstractMatrix`. It
+  translated the arm that Julia does not run as well, and refused the function when that
+  arm did not fit the value. This began with 0.2.316.
+- **Fixed:** such a condition may also have a name (`matrix = B isa AbstractMatrix`), be
+  negated (`!(B isa AbstractMatrix)`) or hold a call that writes into its argument. Only
+  the arm that Julia runs is translated, in `prepare_data` too.
+
+## 0.2.340
+
+- **Fixed:** `jax_source` stopped with "is not defined in module" on a plate or statement
+  whose own name is generated (`gensym`) and that has a part of data only, such as
+  `sqrt(x[i])` beside a parameter. ReactiveKernelsPPL generates such a name for a plate's
+  local that several observations read. Since 0.2.317, `prepare_data` computes these parts.
+
+## 0.2.339
+
+- **Fixed, wrong results** of `jax_source` with `plate_layout = :chains`: a vector indexed by
+  a mask, `v[mask]`, read the entry before each one that the mask selects. If the mask
+  selects the first entry, the module raised a `BoundsError`. The other layouts were right.
+  Export a module again to get the fix.
+- **Fixed:** with `plate_layout = :chains`, a mask of a row inside a plate, `y[mask]`, failed
+  inside JAX with a `TypeError`.
+- **Fixed, wrong results** of `jax_source`: a slice or a gather of a vector of records,
+  `rows[1:end-1]` or `rows[[3, 1]]`, lost the lengths of a field that is a vector. In a
+  shorter row, a sum over that field then counted its padding. Export a module again to get
+  the fix. With `plate_layout = :chains` such a module failed inside JAX.
+- **New:** such rows can be selected by a mask, and by a slice whose ends are known only when
+  the module runs. The first was refused, the second failed inside JAX.
+- **New:** `jax_source` takes a data vector of immutable structs, `rows::Vector{Obs}`, and of
+  records that hold records, `rows::Vector{@NamedTuple{a::Int, inner::Obs}}`, at any depth.
+  `prepare_data` takes the list of the rows, each a dict by field name or a tuple in field
+  order. A call of the module failed inside JAX before, unless only `prepare_data` read the
+  rows.
+- **Changed:** where a data row has a vector inside another record, `length`, `end`, a loop, a
+  comprehension and a `plate` over the rows are refused with an error that says what works.
+  Such a module failed in Python with "'list' object has no attribute 'size'" or the like.
+- **Changed:** `prepare_data` returns a vector of nested records by columns, as it does for
+  flat ones. It returned the list of the rows. A single struct in the data may be given as a
+  dict by field name, as a named tuple may.
+
+## 0.2.338
+
+- **Added:** a kernel called in a kernel's text takes the arguments that Julia's own
+  call would: declared keywords (`child(x; s = 2)`, `child(x, s = 2)`, `child(x; s)`),
+  omitted defaults of positional and keyword arguments, and splats. On a straight line
+  the child's recipes still join the caller's graph, and an omitted default is a recipe
+  of it. A splat of a value (`child(both...)`) applies the child prepared once, as a
+  call in a lazy arm does. So does a call with a `do` block, as before, now also with
+  keywords and omitted defaults. These calls were refused with "nested KernelSpec call
+  arguments must be declared graph ports" or "require a positional-only boundary".
+  A `KernelSpec` called directly takes keywords too: `spec(x; s = 2)` is
+  `prepare(spec)(x; s = 2)`.
+- **Changed:** a call that the child cannot take is refused where it is written, in every
+  place of a statement, and the message names the kernel, the argument and the call to
+  write: "`child(v = x)` gives the keyword `v`, but the kernel `child` takes `v` by
+  position: write `child(x)`". In a lazy arm, a loop or a closure such a call was a
+  `MethodError` when it ran.
+
+## 0.2.337
+
+- **Fixed:** `jax_source` of a kernel that calls `quantile`, or that gives a record
+  with a local function, such as `o = (; f = w -> 2 * sum(w), n = 1)`, to a
+  `@traceable` helper whose body has a string, such as
+  `length(u) > 0 || error("empty input")`. Since 0.2.316 it ended with
+  `type Set has no field helper_names`. It now translates the kernel, or refuses
+  it with the message that it gives without the string.
+
+## 0.2.336
+
+- **New:** `jax_source` translates a local function that has a name of its own,
+  `g(a, p) = a * p` or `function g(a, p) … end`, in a `@traceable` function or within a
+  value of a kernel, `y = let … end`. It stopped with "`a` is not defined in module"; only
+  `g = (a, p) -> a * p` was translated.
+- **New:** `jax_source` and `cpp_source` translate default arguments and keywords of a
+  local function, as in `g(a, p = 2a; q = p + 1) = a * p + q`. As in Julia, a default is
+  computed at the call, from the arguments before it. A function with defaults that is
+  used other than in a call after its definition, as in `map(g, x)`, is refused with an
+  error that names its signature; write `map(a -> g(a), x)`.
 
 ## 0.2.335
 

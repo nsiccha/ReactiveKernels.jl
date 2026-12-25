@@ -556,6 +556,20 @@ _dense_shadow_pair(x::Base.RefValue{T}, dx::Base.RefValue{T}) where {T} =
     end
 end
 @inline _shadow_disjoint(dx::Base.RefValue, x::Array) = _ref_array_disjoint(dx, x)
+# Ragged data: an array of rows holds references, which share no memory with a
+# dense destination, so only the rows can.
+@inline _shadow_disjoint(dx::Array, x::Array{<:Array}) = _rows_disjoint(dx, x)
+@inline _shadow_disjoint(dx::Base.RefValue, x::Array{<:Array}) = _rows_disjoint(dx, x)
+function _rows_disjoint(dx, x)
+    isbitstype(eltype(dx)) || return false
+    for i in eachindex(x)
+        isassigned(x, i) && !_shadow_disjoint(dx, x[i]) && return false
+    end
+    true
+end
+@inline _shadow_disjoint(dx, x::BitArray) = _shadow_disjoint(dx, x.chunks)
+@inline _shadow_disjoint(dx, x::SubArray{<:Any,<:Any,<:Array}) =
+    _shadow_disjoint(dx, parent(x)) && _shadow_disjoint(dx, parentindices(x))
 @inline function _shadow_disjoint(dx::Array, x::Base.RefValue{T}) where {T}
     isbitstype(T) && return _ref_array_disjoint(x, dx)
     T !== Any && (!isassigned(x) || _shadow_disjoint(dx, x[]))

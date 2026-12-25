@@ -446,9 +446,10 @@ end
     quantile(p::Float64)::Float64 = begin
         lower::Bool = p < 0.5
         tail::Float64 = ifelse(lower, p, 1 - p)
-        beta_x::Float64 = first(beta_inc_inv(nu / 2, 0.5, 2 * tail, 1 - 2 * tail))
+        # The incomplete beta's inverse does not return at an infinite shape.
+        beta_x::Float64 = first(beta_inc_inv(ifelse(nu == Inf, 1.0, nu) / 2, 0.5, 2 * tail, 1 - 2 * tail))
         z_magnitude::Float64 = sqrt(nu * (1 - beta_x) / beta_x)
-        ifelse(lower, -z_magnitude, z_magnitude)
+        nu == Inf ? -sqrt(2) * erfcinv(2p) : ifelse(lower, -z_magnitude, z_magnitude)
     end
 end
 
@@ -962,7 +963,7 @@ using LogExpFunctions: log1pexp
     log1mp::Float64 = -log1pexp(logitp)
 
     logpdf(observed::Int)::Float64 =
-        ifelse(observed >= 0, logp + observed * log1mp, -Inf)
+        ifelse(observed >= 0, logp + ifelse(observed == 0, 0.0, observed * log1mp), -Inf)
     cdf(observed::Int)::Float64 =
         ifelse(observed >= 0, -expm1((observed + 1) * log1mp), 0.0)
     quantile(q::Float64)::Int =
@@ -1052,7 +1053,8 @@ const CATEGORICAL_LOGIT_KERNEL_SOURCE = raw"""
 using LogExpFunctions: logsumexp
 
 @kernel categorical_logit(logits::AbstractVector{Float64}) = begin
-    logpdf(observed::Int)::Float64 = logits[observed] - logsumexp(logits)
+    log_normalizer::Float64 = logsumexp(logits)
+    logpdf(observed::Int)::Float64 = logits[observed] - log_normalizer
 end
 """
 
@@ -1066,9 +1068,9 @@ const CATEGORICAL_LOGIT_REF_KERNEL_SOURCE = raw"""
 using LogExpFunctions: logaddexp, logsumexp
 
 @kernel categorical_logit_ref(nonreference_logits::AbstractVector{Float64}) = begin
+    log_normalizer::Float64 = logaddexp(0.0, logsumexp(nonreference_logits))
     logpdf(observed::Int)::Float64 =
-        (observed == 1 ? 0.0 : nonreference_logits[observed - 1]) -
-        logaddexp(0.0, logsumexp(nonreference_logits))
+        (observed == 1 ? 0.0 : nonreference_logits[observed - 1]) - log_normalizer
 end
 """
 
@@ -1351,7 +1353,10 @@ ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
     log_x::Float64 = inside ? log(x) : 0.0
     log1m_x::Float64 = inside ? log1p(-x) : 0.0
     value::Float64 = if inside && precision > 0
-        linked_a, linked_b, odds = _beta_logit_shapes(logit_mu, precision)
+        shapes = _beta_logit_shapes(logit_mu, precision)
+        linked_a = shapes[1]
+        linked_b = shapes[2]
+        odds = shapes[3]
         # B(a+1,b+1) = B(a,b) a b / (precision (1+precision)).
         normalization = if min(linked_a, linked_b) < _min_normal_shape()
             log_odds = ifelse(logit_mu > 0, -logit_mu, logit_mu)
@@ -1475,11 +1480,11 @@ import LogExpFunctions
     cdf(observed::Int)::Float64 =
         observed < 0 ? 0.0 :
             (observed >= n ? 1.0 :
-             first(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+             last(beta_inc(observed + 1.0, float(n - observed), p)))
     ccdf(observed::Int)::Float64 =
         observed < 0 ? 1.0 :
             (observed >= n ? 0.0 :
-             last(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+             first(beta_inc(observed + 1.0, float(n - observed), p)))
 
 end
 """
@@ -1856,14 +1861,16 @@ using LinearAlgebra: diag
         Kf::Float64 = size(L, 1)
         kernel_term::Float64 =
             sum(((Kf + 2 * (eta - 1)) .- collect(1:size(L, 1))) .* log.(diag(L)))
-        alpha::Float64 = eta + 0.5 * Kf - 1
+        # Both sides of the choice below are computed: `alpha` stays positive.
+        alpha::Float64 = eta + 0.5 * max(Kf, 2.0) - 1
         loginvconst::Float64 =
             (2 * eta + Kf - 3) * log(2.0) +
             (log(π) / 4) * (Kf * (Kf - 1) - 2) +
             logbeta(alpha, alpha) -
             (Kf - 2) * loggamma(eta + 0.5 * (Kf - 1)) +
             sum(loggamma.(eta .+ 0.5 .* collect(0:(size(L, 1) - 3))); init = 0.0)
-        kernel_term - loginvconst
+        # A 1x1 factor is the constant 1, with density 1.
+        ifelse(Kf > 1, kernel_term - loginvconst, 0.0)
     end
 end
 """
@@ -2029,10 +2036,10 @@ import LogExpFunctions
 
     cdf(observed::Int)::Float64 = observed < 0 ? 0.0 :
         (observed >= n ? 1.0 :
-         zi + (1 - zi) * first(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+         zi + (1 - zi) * last(beta_inc(observed + 1.0, float(n - observed), p)))
     ccdf(observed::Int)::Float64 = observed < 0 ? 1.0 :
         (observed >= n ? 0.0 :
-         (1 - zi) * last(beta_inc(float(n - observed), observed + 1.0, 1 - p)))
+         (1 - zi) * first(beta_inc(observed + 1.0, float(n - observed), p)))
 
 end
 """

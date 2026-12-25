@@ -380,6 +380,9 @@ end
 
 @testset "the printed C++ reads as written by hand" begin
     printed(name) = cpp_function(only(c.procedure for c in PROCEDURE_CASES if c.procedure.name === name))
+    # A loop without a first pass of its own calls its target at one place.
+    @test count("gradient(rk_context, q)", printed(:rounds)) == 1
+    @test occursin("(int64_t t3 : rk_cpp::range{1, t2})", printed(:rounds))
     @test printed(:leapfrog) == """
     struct leapfrog_result {
       rk_cpp::view<double> q;

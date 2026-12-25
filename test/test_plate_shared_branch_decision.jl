@@ -1,7 +1,8 @@
-# AD preparation of a batched plate (`plate(spec; have, want, batched)`)
-# decides a terminal branch once per call when its condition is a `Bool` held
-# before its loop: an argument no batched port decides, or the value of a
-# recipe that reads none (`_batched_decide_shared_branch`). It then runs one
+# AD preparation of a batched plate (`plate(spec; have, want, batched)`), and
+# preparation for the plate's direct loop, decide a terminal branch once per
+# call when its condition is a `Bool` held before the loop: an argument no
+# batched port decides, or the value of a recipe that reads none
+# (`_batched_decide_shared_branch`, `_batched_decided_cells`). It then runs one
 # loop per arm. The claims: values and ordinary reverse derivatives are the
 # cell's in both arms; the arm not taken is never evaluated; every statement
 # runs once per coordinate and a batched argument is read as the cell reads
@@ -222,20 +223,25 @@ end
     y::Float64 = positive ? c * log(t) : -log(t)
 end
 
-# A decided program holds its loop three times: once per arm, and once as
-# written for a value that is not a `Bool` when the program runs.
+# A program holds its loop twice: a direct copy for arrays of the plate's own
+# shape, and the general one for anything Julia broadcasts. A decided loop is
+# there three times: once per arm, and once as written for a value that is not a
+# `Bool` when the program runs. Preparation decides the direct copy
+# (`_batched_decided_cells`), and AD preparation the general loop as well.
 loops(prepared) = count("for ", string(Base.remove_linenums!(deepcopy(code_expr(prepared)))))
-const DECIDED = 3
+const WRITTEN = 2
+const PREPARED = 3 + 1
+const DECIDED = 3 + 3
 
 @testset "a batched plate decides a branch on a shared Bool once" begin
     k = plate(guarded; have = (:x, :c), want = :y, batched = (:x,))
     collected = plate(guarded; have = (:x, :c), want = :y, batched = (:x,), reduce = nothing)
-    @test loops(k) == 1
+    @test loops(k) == PREPARED
     @test loops(ad_program(k)) == DECIDED
     @test ad_program(k, 2) === k
     @test ad_program(k, (2,)) === k
     @test loops(ad_program(k, (2, 1))) == DECIDED
-    @test loops(collected) == 1
+    @test loops(collected) == PREPARED
     @test loops(ad_program(collected)) == DECIDED
 
     @testset "values and ordinary reverse derivatives in both arms" begin
@@ -337,7 +343,7 @@ end
         # The caller's array is read by every cell, and a read that throws
         # raises: neither a value nor an arm is decided from the first read.
         k = ad_plate(by_element; have = (:x, :c), want = :y, batched = :x)
-        @test loops(k) == 1
+        @test loops(k) == WRITTEN
         for c in (-1.0, 1.0)
             threshold = Threshold(c, Int[], 100)
             expected = sum(c > 0 ? log(x) + x : x - log(x) for x in (2.0, 3.0, 4.0))
@@ -366,7 +372,7 @@ end
         # ordinary reverse derivatives are the cell's in either arm.
         primal = plate(by_comparison; have = (:x, :c), want = :y, batched = :x, reduce = nothing)
         k = ad_program(primal)
-        @test 1 <= loops(k) <= DECIDED
+        @test WRITTEN <= loops(k) <= DECIDED
         for xs in (Float64[], [2.0], [2.0, 3.0, 4.0]), c in (1.5, -1.5, 0.0, NaN, 1.5f0, -1.5f0, 1, -1)
             @test k(xs, c) == [c > 0 ? log(x) + x : x - log(x) for x in xs]
         end
@@ -380,7 +386,7 @@ end
             @test WATCHED[] == length(xs)
         end
         summed = plate(by_comparison; have = (:x, :c), want = :y, batched = :x)
-        @test 1 <= loops(ad_program(summed)) <= DECIDED
+        @test WRITTEN <= loops(ad_program(summed)) <= DECIDED
         xs = [2.0, 3.0, 4.0]
         for c in (1.5, -1.5)
             slopes = ad_gradient(prepare_ad(summed, BACKEND, xs, c; active = :x), xs, c)
@@ -390,7 +396,7 @@ end
 
     @testset "a counting call" begin
         k = ad_plate(counted_call; have = (:x, :c), want = :y, batched = (:x,))
-        @test loops(k) == 1
+        @test loops(k) == WRITTEN
         xs = collect(range(0.5, 3.0; length = 40))
         @test counts(() -> k(xs, 1.7)) ==
             (named = 0, conditions = 40, ahead = 40, taken = 40, otherwise = 0)
@@ -404,7 +410,7 @@ end
 
     @testset "a method for another argument type than the declared one" begin
         k = ad_plate(by_gate; have = (:x, :c), want = :y, batched = :x, reduce = nothing)
-        @test loops(k) == 1
+        @test loops(k) == WRITTEN
         xs = [2.0, 3.0, 4.0]
         empty!(GATE_CALLS)
         @test k(xs, 1.0) == [log(x) + x for x in xs]
@@ -453,14 +459,15 @@ end
 @testset "branches the lowering leaves in the cell" begin
     # A named value that a batched port decides is each cell's own.
     cell = plate(by_cell; have = (:x, :c), want = :y, batched = (:x,))
-    @test loops(ad_program(cell)) == 1
+    @test loops(ad_program(cell)) == WRITTEN
     for reduce in (:+, nothing)
         inner = plate(adjusted; have = (:x, :c), want = :y, batched = :x, reduce)
         @test ad_program(inner) === inner
     end
     @test cell([0.5, 1.5, 2.5], 2.0) ≈ (2.0 - 0.5) + 3.0 + 5.0
     both = plate(two_branches; have = (:x, :c, :d), want = :y, batched = (:x,))
-    @test loops(ad_program(both)) == 1
+    # The general loop keeps both; the direct one decides the last, its result.
+    @test loops(ad_program(both)) == PREPARED
     for c in (1.5, -1.5), d in (0.5, -0.5)
         xs = [0.5, 1.5, 2.5]
         @test both(xs, c, d) ≈ sum((c > 0 ? c * x : -x) + (d > 0 ? d : -x) for x in xs)
@@ -473,7 +480,7 @@ end
 
 @testset "a decided plate spliced into an outer kernel" begin
     outer = prepare(embedding; have = (:x, :c), want = :shifted)
-    @test loops(outer) == 1
+    @test loops(outer) == PREPARED
     @test !any(op -> op isa ReactiveKernels.PreparedKernel, outer.callables)
     xs = [0.5, 1.5, 2.5]
     for c in (1.7, -2.3)
@@ -530,7 +537,7 @@ end
     # The outer program holds the plate's traversal; the program handed to AD
     # decides it there for a gradient in the observations, and is the outer
     # program itself for a gradient in the shared argument alone.
-    @test loops(outer) == 1
+    @test loops(outer) == PREPARED
     @test loops(ad_program(outer)) == DECIDED
     @test loops(ad_program(outer, (2, 1))) == DECIDED
     @test ad_program(outer, 2) === outer
@@ -573,7 +580,7 @@ end
 
     @testset "each plate of an outer kernel on its own value" begin
         two = prepare(embedding_two; have = (:x, :c, :d), want = :y)
-        @test loops(two) == 2
+        @test loops(two) == 2 * PREPARED
         @test loops(ad_program(two)) == 2 * DECIDED
         @test ad_program(two, (2, 3)) === two
         for c in (1.7, -2.3), d in (0.6, -0.4)

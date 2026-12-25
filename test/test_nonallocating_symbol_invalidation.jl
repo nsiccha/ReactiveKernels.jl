@@ -72,7 +72,8 @@ if VERSION < v"1.11-"
             @assert kernel(D, x) == 6.0 + 8.0 + 6.0 + 5.0 + 9.0 + 5.0 + 10.0 + 6.0
             # The fixture must reach the lookups, or this log cannot show them.
             @assert any(op -> op isa RK._FillForUpdate, kernel.callables)
-            @assert count(op -> op isa RK._CollectStep, kernel.callables) == 2
+            # A joined loop fills its array through the same step as a comprehension.
+            @assert count(op -> op isa RK._CollectStep, kernel.callables) >= 2
             @assert any(op -> op isa RK._CopyForUpdate, kernel.callables)
             for f in (RK._update_callee, RK._update_initial_step, RK._body_buffers!,
                       RK._traced_static_condition, RK._traced_singleton_type,

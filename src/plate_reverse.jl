@@ -928,7 +928,8 @@ end
 const _PR_PROGRAM_INERT = Any[Base.typeof, Base.eltype, Base.axes, Base.size,
     Base.length, Base.eachindex, Base.isempty, Base.CartesianIndices, Base.CartesianIndex, Base.:!,
     _promote_op, _plate_result_eltype, _plate_require_axes, _plate_broadcast_shape,
-    _plate_simd_cells, _plate_spans_axis, _plate_total_seed,
+    _plate_simd_cells, _plate_linear_axes, _plate_spans_axis, _plate_rows_inside,
+    _plate_total_seed,
     Base.zero, Base.one, Base.:<, Base.:(==)]
 
 function _pr_call_function(head, mod::Module, values::Dict{Symbol,Any})
@@ -3664,17 +3665,9 @@ end
 # cell work for a generated reverse, so the backend differentiates it.
 _pr_reads_statistics(x) = x isa Expr && x.head !== :quote &&
     (_index_run_call(x, GlobalRef(@__MODULE__, :_ls_rss)) || any(_pr_reads_statistics, x.args))
-# A block the factoring pass produced, also after an embedded plan renamed its
-# locals: the count's name then carries the renaming suffix, which
-# `_spf_produced` does not accept, and the outer lowering factors the kept loop
-# again inside the renamed block's fallback arm.
-_pr_factored_block(x) = x isa Expr && x.head === :block && any(x.args) do a
-    Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol &&
-        occursin(_spf_mark() * "_count", String(a.args[1]))
-end
 function _pr_factored_source(ast)
     _index_run_replace(ast) do node
-        _pr_factored_block(node) || return node
+        _spf_produced(node) || return node
         _pr_reads_statistics(node) && _pr_fail("the plate is summed from bound statistics")
         fallback = node.args[end]
         Meta.isexpr(fallback, :if, 2) || _pr_fail("unrecognized factored plate")

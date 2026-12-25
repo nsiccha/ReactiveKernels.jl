@@ -131,7 +131,7 @@ function _in_rounds(s::Procedures.Repeat, body, read::Procedures.ReadSlice, touc
         Procedures.ReplaceSlice(taken, taken, s.index, yes; dimension = 1, origin = read.origin)]
     Procedures.Step[
         Procedures.Call(taken, none_taken, read.array),
-        Procedures.Repeat(s.count, _way_to(s.body, touching, takes, assigned); s.index, s.first, independent = true),
+        Procedures.Repeat(s.count, _way_to(s.body, touching, takes, assigned); s.index, s.first, independent = true, s.at_least_once),
         Procedures.Call(rounds, rounds_of, (read.array, taken)),
         Procedures.Call(last_round, last_of, rounds),
         Procedures.Literal(origin, read.origin),
@@ -161,7 +161,7 @@ function _together(p, block, facts, used, ordered)
         if position === nothing
             push!(out, Procedures.with_blocks(s, inner...))
         elseif first(position) === nothing
-            push!(out, Procedures.Repeat(s.count, only(inner); s.index, s.first, independent = true))
+            push!(out, Procedures.Repeat(s.count, only(inner); s.index, s.first, independent = true, s.at_least_once))
         else
             append!(out, _in_rounds(s, only(inner), position..., used))
         end

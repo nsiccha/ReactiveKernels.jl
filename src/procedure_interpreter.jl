@@ -198,7 +198,8 @@ _run!(m::_Machine, s::Positive) = m.values[s.destination] = loop_count(_value(m,
 _run!(m::_Machine, s::Check) = _value(m, s.condition, s) || throw(exception(s.site))
 _run!(m::_Machine, s::If) = _run!(m, _value(m, s.condition, s) ? s.yes : s.no)
 function _run!(m::_Machine, s::Repeat)
-    count = loop_count(_value(m, s.count, s))
+    count = _value(m, s.count, s)
+    count < _least_count(s) && throw(exception(_count_site(s)))
     pass = s.first isa Symbol ? _value(m, s.first, s) : oftype(count, s.first)
     left() = s.until !== nothing && _value(m, s.until, s)
     passes = s.independent ?

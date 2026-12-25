@@ -294,13 +294,18 @@ Row/column reduction with a preparation-constant `dims` keyword
 (`sum`/`prod`/`minimum`/`maximum`). The callable is the exact allocating
 semantics (`f(A; dims = ...)`); the MutatingFunctions extension reuses the
 destination through Base's `reducedim!` family, which runs the same
-per-lane `mapreducedim` pass as the allocating twin.
+per-lane `mapreducedim` pass as the allocating twin. `map` is the function a
+mapped reduction, `sum(abs2, A; dims = 2)`, calls on each entry.
 """
-struct _RowReduceStep{F,D}
+struct _RowReduceStep{F,D,G}
     f::F
     dims::D
+    map::G
 end
-@inline (op::_RowReduceStep)(A) = op.f(A; dims = op.dims)
+_RowReduceStep(f, dims) = _RowReduceStep(f, dims, identity)
+@inline (op::_RowReduceStep)(A) = _row_reduce(op.f, op.map, A, op.dims)
+@inline _row_reduce(f, g, A, dims) = f(g, A; dims)
+@inline _row_reduce(f, ::typeof(identity), A, dims) = f(A; dims)
 
 # The entries for a fused sum are still a broadcast when the reduction
 # receives them. A fresh destination follows the same path as a reused one.
@@ -741,6 +746,11 @@ _sweep_reads_value(@nospecialize(X)) = any(fieldtypes(fieldtype(X, :args))) do A
     A <: _SweepValue || A <: Base.Broadcast.Broadcasted && _sweep_reads_value(A)
 end
 
+# Whether a sweep of `X` carries a running scan's value along each row.
+_sweep_scans(@nospecialize(X)) = X <: _SweepScan ||
+    X <: _SweepHcat && any(_sweep_scans, fieldtypes(fieldtype(X, :pieces))) ||
+    X <: Base.Broadcast.Broadcasted && any(_sweep_scans, fieldtypes(fieldtype(X, :args)))
+
 # An index of an operand that a broadcast may extrude (`_sweep_code!`):
 # `index` where the operand keeps the axis, else 1; `index` itself in the
 # loop that runs when the check before it found no extruded sweep value.
@@ -950,17 +960,18 @@ end
 # When none is, which a check before the loop establishes, a second copy of
 # the loop reads each sweep value at the indices it is given, avoiding the
 # per-entry index selection in both the forward pass and its reverse.
+#
+# Without a running scan nothing is carried along a row, and the loop runs
+# down the columns, in storage order.
 @generated function _sweep_rows!(dest::AbstractMatrix, x, rows::AbstractUnitRange{Int},
                                  n::Int)
     code = _SweepCode(Any[], Any[], 0, nothing)
     body, v = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
-    loop(mode) = quote
-        for i in rows
-            for j in 1:n
-                $(map(s -> _sweep_indices(s, mode), body)...)
-                @inbounds dest[i - i0 + 1, j] = $v
-            end
-        end
+    function loop(mode)
+        entry = Expr(:block, map(s -> _sweep_indices(s, mode), body)...,
+                     :(@inbounds dest[i - i0 + 1, j] = $v))
+        _sweep_scans(x) ? :(for i in rows, j in 1:n; $entry; end) :
+            :(for j in 1:n; @simd for i in rows; $entry; end; end)
     end
     sweep = isempty(code.checks) ? loop(:general) :
         Expr(:if, foldl((a, b) -> :($a && $b), code.checks), loop(:direct), loop(:general))
@@ -1086,8 +1097,13 @@ _StepProgram(ops, caches, cache_apply) =
 # call, as in the ordinary program. Copying it into an owned vector instead
 # cost a gather per call and a scatter in the reverse pass, and left the seeds
 # models' non-allocating gradients 3-5 % slower than the ordinary ones.
+# The entries of a composed vector that gathers read
+# (`_cell_array_gathered_source`), in a buffer as long as the vector.
+struct _GatheredSourceStep end
+@inline (::_GatheredSourceStep)(bc, indices...) = _cell_array_fill_gathered!(
+    Vector{Base.Broadcast.combine_eltypes(bc.f, bc.args)}(undef, length(bc)), bc, indices...)
 _nonalloc_fresh_step(op) = false
-_nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
+_nonalloc_fresh_step(::Union{_GatheredSourceStep,_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
                              _ConcatenateStep,_FillConstructorStep,
                              _RowReduceStep,_RowPositionStep,_AccumulateStep,_LogSumExpPass,
                              _SweepStep,_CollectStep}) = true
@@ -1734,22 +1750,33 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return _decompose_positions(ctx, f, something(dimsval), only(positional))
     end
     if kwargs !== nothing
-        (f === Base.sum || f === Base.prod ||
-         f === Base.minimum || f === Base.maximum) &&
-            length(positional) == 1 || return nothing
+        f === Base.sum || f === Base.prod ||
+            f === Base.minimum || f === Base.maximum || return nothing
+        # `sum(abs2, X; dims)` calls `abs2` on each entry it adds.
+        g = identity
+        if length(positional) == 2
+            g = first(positional)
+            g isa Symbol && haskey(ctx.argmap, g) && return nothing
+            entrywise = _nonalloc_resolve_function(ctx.mod, g)
+            entrywise !== nothing && first(entrywise) isa _EntrywiseFunction || return nothing
+            g = first(entrywise)
+        end
+        length(positional) in (1, 2) || return nothing
         dimsval = _nonalloc_dims_const(only(kwargs))
         dimsval === nothing && return nothing
         # A dimensional reduction retains singleton axes, including when
         # its operand already has just one entry.
-        decomposed = _decompose_arguments(ctx, positional)
+        decomposed = _decompose_arguments(ctx, positional[end:end])
         decomposed === nothing && return nothing
         args, types = decomposed
         length(types) == 1 && types[1] isa Type || return nothing
+        g === identity || types[1] <: Array{<:Base.IEEEFloat} || return nothing
         D = something(dimsval)
-        T = _static_dims_type(f, D, only(types))
+        step = _RowReduceStep(f, D, g)
+        T = g === identity ? _static_dims_type(f, D, only(types)) : _static_type(step, only(types))
         T isa DataType && isconcretetype(T) && T <: AbstractArray ||
             return nothing
-        return (_emit_step!(ctx, _RowReduceStep(f, D), T, args...), T)
+        return (_emit_step!(ctx, step, T, args...), T)
     end
     rawargs = positional
     f === Base.vcat && any(_nonalloc_vect_operand, rawargs) &&
@@ -3259,9 +3286,33 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         # Whether its loop folds (`_materialize_direct!`), read before it runs.
         _vector_folds()
     end
+    BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
+    # A costly vector operand of a matrix's broadcast is stored first
+    # (`_spread_expr`), in a buffer of its own.
+    if _spread_matrix(BT)
+        store(ex, B) = (S = _static_type(Base.Broadcast.materialize, B);
+            S isa Type && _cell_broadcast_tree_eltype(B, Base.get_world_counter(), Any[]) !== nothing ?
+                (_materialize_broadcast!(ctx, ex, S), S) : nothing)
+        for i in eachindex(args)
+            _spread_costly(types[i]) || continue
+            stored = store(args[i], types[i])
+            stored === nothing || ((args[i], types[i]) = stored)
+        end
+        division = _spread_division(ftype)
+        if division !== nothing && _spread_column(last(types))
+            part, helper = division
+            ref(g) = GlobalRef(@__MODULE__, _nameof(g))
+            stored = store(Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), ref(part), args[2:end]...),
+                _static_type(Base.Broadcast.broadcasted, typeof(part), types[2:end]...))
+            if stored !== nothing
+                push!(args, stored[1]); push!(types, stored[2])
+                f, fref, ftype = helper, ref(helper), typeof(helper)
+            end
+        end
+        BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
+    end
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
               fref, args...)
-    BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
     T isa Type || return nothing
@@ -4383,10 +4434,11 @@ function _nonalloc_holds_no_references(@nospecialize(T), depth::Int = 0)
     all(F -> _nonalloc_holds_no_references(F, depth + 1), fieldtypes(T))
 end
 
-# The storage the value of `ex` may share: its own buffer for a step's call,
-# everything its operands may share for any other expression. A step of `holders`
-# gives a value that can hold references, such as the vector of arrays
-# `fill(z, 1)`: its value may share its operands' storage as well.
+# The storage the value of `ex` may share: its own buffer for a step's call, the
+# buffers it filled for a joined loop, everything its operands may share for any
+# other expression. A step of `holders` gives a value that can hold references,
+# such as the vector of arrays `fill(z, 1)`: its value may share its operands'
+# storage as well.
 function _nonalloc_reached(origins::Dict{Symbol,Set{Any}}, ops_length::Int,
                            holders::Set{Int}, ex)
     reached = Set{Any}()
@@ -4400,8 +4452,9 @@ function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int,
     elseif ex isa Expr
         j = _nonalloc_step_index(ex, ops_length)
         j === nothing || push!(reached, j)
+        operands = j === nothing ? something(_joined_buffers(ex), ex.args) : ex.args
         (j === nothing || j in holders) &&
-            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, holders, a), ex.args)
+            foreach(a -> _nonalloc_reached!(reached, origins, ops_length, holders, a), operands)
     end
     reached
 end
@@ -5068,16 +5121,11 @@ end
 function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,Any},
                                        body::Expr)
     statements = body.args
-    assigned = Dict{Symbol,Int}()
+    assigned = _cell_array_assignments(statements)
     operands = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :call && _rw_is_broadcasted(_cell_array_function(first(ex.args))) &&
             _cell_array_operand_names!(operands, ex)
-    end
-    for stmt in statements
-        name = _assignment_symbol(stmt)
-        name === nothing && continue
-        assigned[name] = get(assigned, name, 0) + 1
     end
     stored = false
     for (i, stmt) in enumerate(statements)
@@ -5098,19 +5146,20 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
             continue
         # The value's names: itself and every plain alias of it.
         names = Set([name::Symbol])
-        aliases = Set{Int}()
-        grew = true
-        while grew
-            grew = false
-            for (k, other) in enumerate(statements)
-                (k in aliases || k == i) && continue
-                alias = _assignment_symbol(other)
-                alias === nothing && continue
-                _symbol_in(other.args[2], names) || continue
-                _nonalloc_plate_marker(alias) && continue
-                get(assigned, alias, 0) == 1 || continue
-                push!(aliases, k); push!(names, alias); grew = true
+        aliases = _cell_array_statement_aliases!(names, statements, i, assigned)
+        # A costly value that is only gathered (`_cell_array_gathered_source`).
+        indices = _cell_costly(T) ?
+            _cell_array_gather_indices(statements, i, names, aliases, assigned) : nothing
+        if indices !== nothing && all(I -> get(types, I, Any) === Vector{Int}, indices)
+            A = Array{eltype(T),1}
+            j = _step!(prog, _GatheredSourceStep(), _nonalloc_slot(A))
+            statements[i] = Expr(:(=), name, _step_call(j,
+                Expr(:call, GlobalRef(@__MODULE__, :_cell_broadcast_recipe), rhs), indices...))
+            stored = true
+            for n in names
+                types[n] = A
             end
+            continue
         end
         if isdisjoint(names, operands) || _cell_broadcast_fits(T.parameters[3])
             for n in names
@@ -5121,7 +5170,11 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
                 k == i || k in aliases || (readers += _nonalloc_entry_reads(other, names))
                 readers >= 2 && break
             end
-            readers >= 2 || continue
+            readers >= 2 || _cell_costly(T) &&
+                (_nonalloc_matrix_reads(body, names, types, prog.ops) ||
+                 any(((_, (source, others)),) -> source in names &&
+                     any(o -> _cell_array_matrix(get(types, o, Any)), others),
+                     _plate_argument_sources(statements))) || continue
         end
         A = Array{eltype(T),1}
         j = _step!(prog, _MaterializeStep(), _nonalloc_slot(A))
@@ -5133,6 +5186,17 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
         end
     end
     body
+end
+# Whether a matrix's broadcast reads one of `names`: it reads each entry of a
+# vector once per column (`tau .* L`, of `tau = exp.(log_tau)`), as a plate over
+# a matrix does.
+function _nonalloc_matrix_reads(node, names::Set{Symbol}, types, ops)
+    node isa Expr && !(node.head in (:quote, :inert)) || return false
+    if node.head === :call && _rw_is_broadcasted(_cell_array_function(first(node.args))) &&
+            _nonalloc_entry_reads(node, names) > 0
+        return _spread_matrix(_nonalloc_expr_type(types, node, ops))
+    end
+    any(a -> _nonalloc_matrix_reads(a, names, types, ops), node.args)
 end
 # The name `_lower_authored_plate_native!` gives a plate's axis marker
 # (`gensym(:plate_axis)`).
@@ -5166,7 +5230,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
         end
         if length(node.args) >= 3 && named(last(node.args)) &&
                 (fn === _plate_dependency_changed || fn === _plate_total_seed ||
-                 fn === _plate_spans_axis)
+                 fn === _plate_spans_axis || fn === _plate_rows_inside)
             return sum(a -> _nonalloc_entry_reads(a, names), node.args[2:end-1]; init = 0)
         end
         callee = node.args[1]
@@ -6042,6 +6106,59 @@ _nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
     first(ex.args) in (GlobalRef(@__MODULE__, :_LinearColumn), GlobalRef(@__MODULE__, :_matrix_reader),
                        GlobalRef(@__MODULE__, :_vector_reader))
 
+# What a matrix's broadcast would compute again for each column, such as the
+# exponential of `(Y .- m) ./ exp.(u)`, gets a step of its own before it. The
+# ordinary program stores the same operands where it fills the matrix
+# (`_spread_operands`).
+function _nonalloc_spread_operands!(prog, types, constants, body)
+    definitions = _nonalloc_table_definitions(body)
+    here(name) = GlobalRef(@__MODULE__, name)
+    kind(x) = _nonalloc_static_type(x, types, definitions, constants, prog.ops)
+    stored = Any[]
+    # The name of the operand's array, or `nothing` where the cells keep it.
+    function store(x)
+        T = kind(Expr(:call, here(:_spread_operand), x, QuoteNode(_RwFn(nothing))))
+        T isa DataType && T <: Array || return nothing
+        name = gensym(:spread)
+        push!(stored, Expr(:(=), name, _step_call(_step!(prog, _MaterializeStep(), _nonalloc_slot(T)), x)))
+        types[name] = T
+        name
+    end
+    broadcasted(x) = _sweep_broadcasted(x) || Meta.isexpr(x, :call) && first(x.args) == here(:_native_broadcasted)
+    function spread(bc)
+        T = broadcasted(bc) ? kind(bc) : nothing
+        T !== nothing && _spread_matrix(T) || return bc
+        args = copy(bc.args)
+        operands = fieldtypes(T.parameters[4])
+        length(args) == length(operands) + 2 || return bc
+        for (i, A) in pairs(operands)
+            args[i+2] = _spread_costly(A) && broadcasted(args[i+2]) ?
+                something(store(args[i+2]), args[i+2]) : spread(args[i+2])
+        end
+        division = _spread_division(T.parameters[3])
+        if division !== nothing && _spread_column(last(operands))
+            part, helper = map(f -> here(nameof(f)), division)
+            half = store(Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), part, args[4:end]...))
+            half === nothing || (args[2] = helper; push!(args, half))
+        end
+        Expr(:call, args...)
+    end
+    statements = Any[]
+    for statement in body.args
+        if Meta.isexpr(statement, :(=), 2)
+            call = statement.args[2]
+            j = _nonalloc_step_index(call, length(prog.ops))
+            j !== nothing && _unresized(prog.ops[j]) === _MaterializeStep() && length(call.args) == 4 &&
+                (call.args[4] = spread(call.args[4]))
+        end
+        append!(statements, stored)
+        empty!(stored)
+        push!(statements, statement)
+    end
+    copy!(body.args, statements)
+    body
+end
+
 # Only straight-line storage is shared between calls. A loop iteration may
 # retain its own array results, and its body and nested lexical scopes stay
 # intact, except in the body of a loop the loop rule rewrote, whose steps
@@ -6256,6 +6373,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # the operand of a buffered `mu = logistic.(eta)`), store shared values
     # and broadcast operands too deep to fuse.
     _nonalloc_store_shared_cells!(prog, types, body)
+    _nonalloc_spread_operands!(prog, types, constants, body)
     # A value the native lowering never materializes (a summed plate, a scan
     # streamed into its plate, a row computed in a cell) leaves its lane unused.
     mentioned = _nonalloc_mentions!(Set{Symbol}(), body)
@@ -6287,6 +6405,9 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         j = _step!(prog, _NonallocPlateLane(), Base.RefValue{Union{Nothing,A}}(nothing))
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
+    # In the program that differentiation reads as well: a gradient of the
+    # same sums runs one loop too.
+    body = _nonalloc_joined_loops!(prog, types, recipe_list, constants, body)
     prepend!(body.args, lanes)
     # Sweep last, so both bodies keep the same linear reads and the
     # original steps occupy the same slots in both tables.

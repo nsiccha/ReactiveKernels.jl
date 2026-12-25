@@ -555,6 +555,9 @@ function calls_of(f, ast)
         ex isa RK._PlateProgram && return visit(ex.ast, depth)
         ex isa Expr || return
         ex.head in (:quote, :inert, :meta, :line) && return
+        # The programs of the first cell say what the cells compute; they stand
+        # ahead of the loop and are no part of it.
+        ex.head === :call && RK._plate_first_cell_call(first(ex.args)) && return
         ex.head === :call && RK._rw_resolve(first(ex.args), RK) === f &&
             push!(found, (depth, length(ex.args) - 1))
         foreach(a -> visit(a, depth + (ex.head in (:for, :while))), ex.args)

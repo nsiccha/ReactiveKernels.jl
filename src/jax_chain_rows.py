@@ -21,6 +21,14 @@ class _RKChainRows:
     def __getitem__(self, i):
         offsets = jnp.asarray(self.offsets)
         values = jnp.asarray(self.values)
+        if isinstance(i, slice) or np.ndim(i):
+            # Several rows: one array, each row's last entry repeated to the longest row's length.
+            start, stop = offsets[:-1][i], offsets[1:][i]
+            if not values.shape[0]:
+                return jnp.zeros((start.shape[0], self.max_length) + values.shape[1:], dtype=values.dtype)
+            last = jnp.maximum(stop - start - 1, 0)[:, None]
+            at = start[:, None] + jnp.minimum(jnp.arange(self.max_length), last)
+            return values[jnp.minimum(at, values.shape[0] - 1)]
         start = offsets[i]
         return _RKChainRow.from_array(values, start, offsets[i + 1] - start, self.max_length)
 

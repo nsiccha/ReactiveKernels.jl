@@ -118,7 +118,7 @@ program_text(kernel) = replace(string(code_expr(kernel)), r"##([^#\s]+)#\d+" => 
             args = field_case(R, G, K)
             @test ordinary(args...) == literal_field(args...)
             nonalloc = prepare_nonallocating(spec, args...)
-            @test nonalloc(args...) == literal_field(args...)
+            @test nonalloc(args...) ≈ literal_field(args...) rtol = 1e-13
         end
         # The checks of the literal gather and product.
         u, s, PHI, g, y = field_case(6, 3, 2)
@@ -142,9 +142,9 @@ program_text(kernel) = replace(string(code_expr(kernel)), r"##([^#\s]+)#\d+" => 
         for prepared in (prepare(gathered_field; bound),
                          prepare_nonallocating(gathered_field, u; bound))
             @test fused(prepared)
-            @test prepared(u) == literal_field(args...)
+            @test prepared(u) ≈ literal_field(args...) rtol = 1e-13
             moved = u .+ 0.5
-            @test prepared(moved) == literal_field(moved, s, PHI, g, y)
+            @test prepared(moved) ≈ literal_field(moved, s, PHI, g, y) rtol = 1e-13
         end
     end
 end

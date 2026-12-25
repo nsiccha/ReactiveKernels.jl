@@ -758,6 +758,9 @@ end
     # site; the descriptor stays lazy until this materialization boundary.
     # Respect axes supplied by a specialized broadcasted implementation.
     bc.axes === nothing || return Base.materialize(bc)
+    _native_broadcast_fill(_spreads_operands(bc) ? _spread_operands(bc) : bc)
+end
+@inline function _native_broadcast_fill(bc)
     if _native_broadcast_wide(bc)
         # Computing these axes already checks every pair, just as Base's
         # instantiate does when the original descriptor has no axes.
@@ -2768,6 +2771,12 @@ end
 # with `CartesianIndex`, which accepts either element.
 @inline _plate_simd_cells(axes::Tuple{Any}) = only(axes)
 @inline _plate_simd_cells(axes::Tuple) = CartesianIndices(axes)
+
+# The one axis of a plate over arrays of several dimensions that all have its
+# axes: the cells in memory order, read by linear index. Base's `@simd` over
+# `CartesianIndices` starts a new vector loop at every column, 24 times slower
+# than this one where a column has four rows.
+@inline _plate_linear_axes(axes::Tuple) = (Base.OneTo(prod(map(length, axes))),)
 
 # The leftover cells of a vector-softplus plate (vector_tails.jl). `width` is
 # the cells one vector step holds (`_vector_doubles`). A primal call runs the

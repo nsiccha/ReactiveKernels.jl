@@ -218,7 +218,9 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
             @test prepared_calls == count_per_lane * length(y)
             @test !isempty(caches(bound.plan))
             for (x, reference, derivative) in zip((q, -3 .* q, 2 .* q), expected, derivatives)
-                @test bound(x) == reference
+                # Without the calls the loop can use vector instructions, and
+                # `@simd` then adds the cells in another order.
+                @test bound(x) ≈ reference rtol = 1e-14
                 @test C.calls[] == prepared_calls
                 @test gradient(bound, x) == derivative
             end
@@ -441,7 +443,8 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
                             bound = (; nu = df))
             @test C.calls[] == Int(df != Inf)
             @test !occursin("counted_term", actual_code(bound))
-            @test map(bound, xs) == expected
+            # The bound plate has one array, so its loop adds in vector lanes.
+            @test all(map((a, b) -> isapprox(a, b; rtol = 4eps()), map(bound, xs), expected))
             @test map(x -> gradient(bound, x), xs) == derivatives
             @test C.calls[] == Int(df != Inf)
         end

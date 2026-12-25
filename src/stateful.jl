@@ -365,29 +365,90 @@ end
 # `compiledreactive-566bf27c`). The prepared recipe still reads and writes only
 # its own slots, so `freeze!`, `assign!` and invalidation are unchanged. The
 # reactive program runs no input checks, so neither does this plan; a recipe
-# reading one value twice, or with several outputs, keeps its call.
-function _reactive_native_op(plan::Plan, r::Recipe)
+# with several outputs keeps its call. A plate reads one value twice when its
+# cells also read a whole operand (`plate(x) do xi; xi / sum(x) end`): the plan
+# takes each value once. `in_place`: the plate writes the slot it is given
+# (`_PlateSlotOp`).
+function _reactive_native_op(plan::Plan, r::Recipe; in_place::Bool = false)
     graph = plan.graph
     length(r.outputs) == 1 || return r.op
-    allunique(canon_id(graph, v.id) for v in r.inputs) || return r.op
     output = only(r.outputs)
-    one = Plan(graph, collect(Value, r.inputs), Value[output], Recipe[r],
+    ids = [canon_id(graph, v.id) for v in r.inputs]
+    distinct = [i for i in eachindex(ids) if findfirst(==(ids[i]), ids) == i]
+    one = Plan(graph, Value[r.inputs[i] for i in distinct], Value[output], Recipe[r],
                Dict{ValueId,Recipe}(canon_id(graph, output.id) => r), r.cost,
                Recipe[r], InputCheck[])
-    _prepare_plan(one)
+    kernel = _prepare_plan(one)
+    if in_place
+        kernel = _plate_slot_op(kernel)
+        kernel === nothing && return r.op
+    end
+    length(distinct) == length(ids) ? kernel :
+        _DistinctInputs{Tuple(distinct),typeof(kernel)}(kernel)
+end
+
+# An operation over its distinct inputs, called with every input.
+struct _DistinctInputs{I,K}
+    op::K
+end
+@generated function (f::_DistinctInputs{I})(args::Vararg{Any,N}) where {I,N}
+    :($(Expr(:meta, :inline)); f.op($((:(args[$i]) for i in I)...)))
+end
+
+# A prepared plate and the same program writing its cells into a given array.
+struct _PlateSlotOp{K,F}
+    kernel::K
+    fill::F
+end
+@inline (op::_PlateSlotOp)(args::Vararg{Any,N}) where {N} = op.kernel(args...)
+@inline _plate_slot_fill(op::_PlateSlotOp, slot, args::Vararg{Any,N}) where {N} =
+    op.fill(getfield(op.kernel, :constants), getfield(op.kernel, :callables), slot, args...)
+@generated function _plate_slot_fill(f::_DistinctInputs{I}, slot, args::Vararg{Any,N}) where {I,N}
+    :($(Expr(:meta, :inline)); _plate_slot_fill(f.op, slot, $((:(args[$i]) for i in I)...)))
+end
+# The array the plate writes: the slot's own, or a new one where the slot has
+# another type or size or an input lies in its memory.
+@inline _plate_slot_output(slot, inputs::Tuple, marker, ::Type{T}, output_axes::Tuple{Vararg{Any,N}}) where {T,N} =
+    slot isa Array{T,N} && axes(slot) == output_axes && !_replicated_aliases(slot, inputs) ?
+        slot : _plate_similar_output(marker, T, output_axes)
+# `nothing` where the program does not make its result with one allocation.
+function _plate_slot_op(k)
+    k isa PreparedKernel && Meta.isexpr(k.ast, :function, 2) || return nothing
+    signature, body = k.ast.args
+    Meta.isexpr(signature, :tuple) && length(signature.args) >= 2 || return nothing
+    slot = gensym(:slot)
+    names = Any[Meta.isexpr(a, :(::), 2) ? a.args[1] : a for a in signature.args[3:end]]
+    _all_of(a -> a isa Symbol, names) || return nothing
+    allocated = 0
+    similar_output = GlobalRef(@__MODULE__, :_plate_similar_output)
+    written(x) = x
+    function written(x::Expr)
+        x.head in (:quote, :inert) && return x
+        if x.head === :call && length(x.args) == 4 && x.args[1] == similar_output
+            allocated += 1
+            return Expr(:call, GlobalRef(@__MODULE__, :_plate_slot_output), slot,
+                        Expr(:tuple, names...), x.args[2:end]...)
+        end
+        Expr(x.head, Any[written(a) for a in x.args]...)
+    end
+    program = Expr(:function, Expr(:tuple, signature.args[1:2]..., slot, signature.args[3:end]...),
+                   written(body))
+    allocated == 1 || return nothing
+    _PlateSlotOp(k, compile(program))
 end
 
 # The callables table of the getters: one operation per recipe. A plate, a
 # plate cell or a scan runs as `prepare` lowers it (`_reactive_native_op`);
-# any other operation is rewritten unless `simplify = false`. A recipe whose
-# slot is reused in place keeps its operation, which selects the in-place
-# method (`_mutating_slots`).
+# any other operation is rewritten unless `simplify = false`. A plate whose
+# slot is reused in place writes its cells there; another such recipe keeps its
+# operation, which selects the in-place method (`_mutating_slots`).
 function _reactive_ops(plan::Plan, index, mutating_slots::Set{Int})
     graph = plan.graph
     Tuple(begin
         in_place = length(recipe.outputs) == 1 &&
             get(index, canon_id(graph, only(recipe.outputs).id), 0) in mutating_slots
-        in_place ? recipe.op :
+        in_place ? (recipe.op isa _AuthoredPlateOp ?
+                    _reactive_native_op(plan, recipe; in_place) : recipe.op) :
             recipe.op isa _LoweredOnlyOp ? _reactive_native_op(plan, recipe) :
             _simplify() ? _stable_recipe_op(recipe) : recipe.op
     end for recipe in plan.recipes)
@@ -990,10 +1051,23 @@ const _NoStorage = Union{Function,Type,Module,Symbol,AbstractString,
                          KernelSpec,PreparedKernel,Plan,Graph}
 # A copy of a slot's value that shares no array with it, at any depth.
 _copy_value(x::_NoStorage) = x
-_copy_value(x::Array) = _entries_copied(eltype(x)) ? copy(x) : deepcopy(x)
-_copy_value(x::SubArray) = _entries_copied(eltype(x)) ? copy(x) : deepcopy(copy(x))
+_copy_value(x::Array) = _entries_copied(eltype(x)) ? copy(x) : _copy_entry(x, IdDict())
+_copy_value(x::SubArray) = _copy_value(copy(x))
 _copy_value(x::Union{Tuple,NamedTuple}) = map(_copy_value, x)
 _copy_value(x) = isbitstype(typeof(x)) ? x : deepcopy(x)
+# The entries of an array, each array among them copied once: `held` has the copies.
+_copy_entry(x::_NoStorage, held) = x
+_copy_entry(x::Union{Tuple,NamedTuple}, held) = map(v -> _copy_entry(v, held), x)
+_copy_entry(x, held) = Base.deepcopy_internal(x, held)
+function _copy_entry(x::Array, held)
+    haskey(held, x) && return held[x]::typeof(x)
+    held[x] = y = copy(x)
+    _entries_copied(eltype(x)) && return y
+    for i in eachindex(x)
+        isassigned(x, i) && (y[i] = _copy_entry(x[i], held))
+    end
+    y
+end
 # Whether a copy of an array of `T`s shares nothing with it: numbers, names, `missing`.
 _entry_copied(@nospecialize(T)) = T isa Union ? _entry_copied(T.a) && _entry_copied(T.b) :
     isbitstype(T) || T === String || T === Symbol

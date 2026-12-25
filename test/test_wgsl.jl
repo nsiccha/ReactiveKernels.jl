@@ -876,6 +876,101 @@ end
     end
 end
 
+# The smallest normal number and the largest are those of 32 bits on the device. The
+# lowering puts a guard with the first in front of a factor that the cells of a summed
+# plate share (`total`), also where the plate stands in another plate's cell (`inner` of
+# `wgsl_plates`); a kernel may ask for both itself (`kept`).
+@kernel wgsl_limits(x::Vector{Float64}, c::Float64) = begin
+    cells = plate(eachindex(x)) do s
+        scaled::Float64 = x[s] * c
+    end
+    total::Float64 = sum(cells)
+    kept::Vector{Float64} = [floatmin(v) <= abs(v) <= floatmax(v) ? v : 0.0 for v in x]
+end
+@testset "wgsl_source: the smallest normal number and the largest are those of 32 bits" begin
+    x = [0.3, -2.0, 0.0, 4.5]
+    # The largest is written with one digit less than Julia's text for it, which lies
+    # above the number and which Chrome refuses (`_digits` in `print.jl`).
+    smallest, largest = string(floatmin(Float32), "f"), "3.4028234e38f"
+    @test parse(Float32, "3.4028234e38") === floatmax(Float32)
+    @test parse(Float64, "3.4028234e38") < floatmax(Float32) < parse(Float64, string(floatmax(Float32)))
+    for want in ((:total,), (:kept,), (:total, :kept)), pairs in (false, true)
+        source = wgsl_source(wgsl_limits, x, 0.5; want, pairs)
+        @test occursin(smallest, source.shader)
+        @test occursin(largest, source.shader) == (:kept in want)
+        @test !occursin(string(floatmax(Float32)), source.shader)
+        # No number that only 64 bits hold.
+        @test !occursin(r"e-30[0-9]|e30[0-9]", source.shader)
+        # The device compiles the shader and keeps every entry that Julia keeps.
+        if rk_wgsl_available(source)
+            got = rk_wgsl_evaluate(source, (; x, c = [0.5]), 1; sizes = "{ kept: [$(length(x))] }")
+            @test all(iszero, got["failures"])
+            :kept in want && @test got["kept"] == Float32.(x)
+            :total in want && @test isapprox(only(got["total"]), sum(x .* 0.5); rtol = 1e-6)
+        end
+    end
+    # The largest number and its negative, as numbers of a shader.
+    @test ReactiveKernels.ProceduresWGSL._number(floatmax(Float32), :f32) == "3.4028234e38f"
+    @test ReactiveKernels.ProceduresWGSL._number(-Float64(floatmax(Float32)), :f32) == "(-3.4028234e38f)"
+    @test ReactiveKernels.ProceduresWGSL._number(prevfloat(floatmax(Float32)), :f32) == "3.4028233e38f"
+    kernel = prepare(wgsl_limits; want = (:total, :kept))
+    @test kernel(x, 0.5) == (sum(x .* 0.5), x)
+end
+# The cells share the scale, so Julia may add up the squares of `r` alone and divide once,
+# where their sum is a normal number. A device takes a square below 2^-126 for 0, so there
+# the sum has to be larger for that (`_plate_square_sum_usable` in `storage.jl`).
+@kernel wgsl_square_sum(r::Vector{Float64}, s::Float64) = begin
+    cells = plate(eachindex(r)) do i
+        z::Float64 = (r[i] / s)^2
+    end
+    total::Float64 = sum(cells)
+end
+@testset "wgsl_precision: a square that a device takes for 0 is not lost from a plate's sum" begin
+    # The first square is 1e-38, below the smallest normal number of 32 bits, and the sum is 3.56.
+    for pairs in (false, true), (r, s) in (([1.0e-19, 1.6e-19], 1.0e-19), ([0.3, -1.2], 0.7))
+        report = wgsl_precision(wgsl_square_sum, (r, s); want = :total, pairs)
+        @test only(report.results).relative < 1e-5
+    end
+    @test prepare(wgsl_square_sum; want = :total)([1.0e-19, 1.6e-19], 1.0e-19) ≈ 3.56
+end
+# Julia's `inv` of a complex number takes a short way from 7.67e-20 on, with the smallest
+# normal number of 32 bits, and squares the larger part there. The square of 8e-20 is below
+# that number. A device has Julia's long way alone: with the first part the larger one, with
+# the second, and below 1.06e-22, where both are scaled first.
+# The device's `inv` beside Julia's, in Julia: the same signs, zeros and infinities, and the same
+# number but for the last digit, where the short way rounds differently.
+function wgsl_inverse_as_julia(a, b)
+    x, y = inv(complex(a, b)), ReactiveKernels.ProceduresWGSL._device_inverse(complex(a, b))
+    signbit.(reim(x)) == signbit.(reim(y)) && (isequal(x, y) || isapprox(x, y; rtol = 4eps()))
+end
+@kernel wgsl_inverse(a::Float64, b::Float64) = begin
+    first_part::Float64 = real(inv(complex(a, b)))
+    second_part::Float64 = imag(inv(complex(a, b)))
+end
+@testset "wgsl_precision: `inv` of a complex number whose square a device takes for 0" begin
+    for pairs in (false, true), (a, b) in ((8.0e-20, 0.0), (8.0e-20, 3.0e-20), (3.0e-20, 8.0e-20), (5.0e-23, 2.0e-23), (3.0, -4.0))
+        report = wgsl_precision(wgsl_inverse, (a, b); pairs)
+        @test length(report.results) == 2 && all(r -> r.relative < 1e-5, report.results)
+    end
+    for w in ((2.0, 0.0), (2.0, -0.0), (-2.0, 0.0), (0.0, 2.0), (-0.0, -2.0), (0.5, 0.0), (Inf, 0.0), (0.0, -Inf), (-Inf, Inf),
+              (0.0, 0.0), (3.0, -4.0), (1.0e-25, 1.0e-30), (1.0e300, -1.0e300), (5.0e-324, 0.0))
+        @test wgsl_inverse_as_julia(w...)
+    end
+end
+
+# `logrising.jl` asks `floatmax(a) > floatmax(Float32)` whether a number has a wider range than
+# 32 bits, and multiplies up to 32 factors where it has. No number of a device has, a pair
+# neither. Julia's own number has, so Julia takes the first arm here and a device the second:
+# the two differ by 2 where the device's answer is the right one.
+@kernel wgsl_wide(a::Float64) = begin
+    r::Float64 = floatmax(a) > floatmax(Float32) ? 3.0 * a : 5.0 * a
+end
+@testset "wgsl_precision: no number of a device has a wider range than 32 bits" begin
+    for pairs in (false, true)
+        @test only(wgsl_precision(wgsl_wide, (1.0,); pairs).results).absolute == 2.0
+    end
+end
+
 # Records and tuples per cell, that stand in the item's storage: of a comprehension and of
 # a plate, read by a scan at a place, the steps of a scan, one record in another, with
 # fields of different types, and as an input and a result of the shader.
@@ -1364,6 +1459,11 @@ end
     part = (head = view(x, 1:2), n = 2)
     total::Float64 = sum(part.head) * part.n
 end
+# A step written with `@.` that reads what no shader takes.
+@kernel wgsl_dotted(x::Vector{Float64}) = begin
+    names = Dict(k => v for (k, v) in enumerate(x))
+    out::Vector{Float64} = @. exp(x) + names[1]
+end
 @testset "wgsl_refusals: every refused step of a kernel" begin
     x = [0.3, 0.1, 0.2]
     refused = wgsl_refusals(wgsl_mixed, x, 2)
@@ -1388,4 +1488,7 @@ end
     @test Set(r.step for r in refused) == Set(["a", "parts", "text"])
     # What reads a result that cannot be returned is no obstacle.
     @test [r.step for r in wgsl_refusals(wgsl_parted, x; want = (:part, :total))] == ["part"]
+    # A statement written with `@.` shows as dotted operators, not as the calls it is recorded as.
+    dotted = only(r for r in wgsl_refusals(wgsl_dotted, x) if r.step == "out")
+    @test occursin("exp.(x) .+ names[1]", dotted.source) && !occursin("(+)", dotted.source)
 end
