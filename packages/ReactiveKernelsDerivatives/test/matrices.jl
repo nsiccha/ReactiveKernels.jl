@@ -94,7 +94,21 @@ end
     K = exp(m[1]) .* exp.(-exp(y[1]) .* DISTANCES[length(m)]) .+ 0.5 .* Matrix(I, length(m), length(m))
     lp::Float64 = -dot(y, cholesky(K) \ y) / 2 - logdet(cholesky(K)) / 2
 end
-const KERNELS = (; normal_factor, normal_covariance, normal_lower_triangle, normal_checked, normal_precision,
+@kernel diagonal_of_wrapped(A::M, m::V, y::V) = begin
+    L = LowerTriangular(A)
+    lp::Float64 = sum(Diagonal(L)) + sum(sin, Diagonal(L) * y) + sum(cos, Diagonal(Symmetric(A))) +
+        sum(Diagonal(cholesky(Symmetric(A)).L) * m) + sum(sin, diag(Diagonal(y))) + sum(exp, diag(copy(Symmetric(A, :L))))
+end
+# Only the value of `S` says which triangle its factorization reads.
+@kernel triangle_unseen(A::M, m::V, y::V) = begin
+    S = copy(Symmetric(A, :L))
+    C = cholesky(S)
+    lp::Float64 = -dot(y, C \ y) / 2 - logdet(C) / 2 + sum(sin, C \ m) + logdet(cholesky(Symmetric(Symmetric(A, :L))))
+end
+@kernel row_times_matrix(A::M, m::V, y::V) = begin
+    lp::Float64 = sum(m' * A) + (m' * A) * y + sum(sin, y' * LowerTriangular(A))
+end
+const KERNELS = (; diagonal_of_wrapped, triangle_unseen, row_times_matrix, normal_factor, normal_covariance, normal_lower_triangle, normal_checked, normal_precision,
     lower_of_factor, upper_of_factor, upper_solve, many_right_sides, sum_of_triangle, triangle_by_entry,
     symmetric_entries, symmetric_product, scaled_triangle, used_twice, shared_cotangent, diagonal_matrix, factor_in_branch, from_parameters)
 end
@@ -104,6 +118,7 @@ matrix_of(n) = Float64[(i == j) * (2.5 + i / n) + sin(i + 2j) / n for i in 1:n, 
 points_of(n) = (matrix_of(n), Float64[cos(i) for i in 1:n], Float64[1 / 2 + sin(i) for i in 1:n])
 
 include("differences.jl")
+const M64, M32 = Matrix{Float64}, Matrix{Float32}
 
 @testset "a structured matrix" begin
 @testset "$name, $n rows" for (name, kernel) in pairs(Matrices.KERNELS), n in (4, 1, 150)
@@ -114,9 +129,16 @@ include("differences.jl")
     density = prepare(extract(kernel; want = :lp))
     f(args...) = density(args...)
     @test value ≈ f(args...)
-    if n < 150
-        for k in 1:3
+    for k in 1:3
+        if n < 150
             @test close_to(slopes[k], difference(f, args, k); tolerance = 1e-8)
+        else
+            # Here two blocks of the reverse run and more: one difference along a direction.
+            towards = [sin(3i) / sqrt(length(args[k])) for i in LinearIndices(args[k])]
+            along(h) = f(args[1:k-1]..., args[k] .+ h .* towards, args[k+1:end]...)
+            h = 1e-3
+            expected = (8 * (along(h) - along(-h)) - (along(2h) - along(-2h))) / 12h
+            @test dot(slopes[k], towards) ≈ expected rtol = 1e-7 atol = 1e-7
         end
     end
     theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)
@@ -128,14 +150,52 @@ end
     fresh, reusing = prepare(g), prepare_nonallocating(g, points_of(4)...)
     reusing(points_of(4)...)
     # The value may be added up in another order.
+    # `copy` of a symmetric matrix has no buffer, in the density neither: one matrix.
+    copies(points) = name in (:diagonal_of_wrapped, :triangle_unseen) ? allocated(copy, points[1:1]) : 0
     alike(ours, theirs) = ours[1] ≈ theirs[1] && all(map(isequal, Tuple(ours)[2:end], Tuple(theirs)[2:end]))
-    @test allocated(reusing, points_of(4)) == 0
+    @test allocated(reusing, points_of(4)) <= copies(points_of(4))
     first_ones = deepcopy(reusing(points_of(4)...))
     @test alike(first_ones, fresh(points_of(4)...))
     other = map(x -> x .* 1.25, points_of(4))
     @test alike(deepcopy(reusing(other...)), fresh(other...))
     @test alike(deepcopy(reusing(points_of(150)...)), fresh(points_of(150)...))
+    @test allocated(reusing, points_of(150)) <= copies(points_of(150))
     @test alike(deepcopy(reusing(points_of(4)...)), first_ones)
+end
+
+# These read `y[1]`, `m[1]` or an entry of `A`.
+reads_an_entry = (:symmetric_entries, :scaled_triangle, :factor_in_branch, :from_parameters, :sum_of_triangle)
+@testset "no rows at all: $name" for (name, kernel) in pairs(Matrices.KERNELS)
+    name in reads_an_entry && continue
+    g, args = gradient_kernel(kernel; active = (:A, :m, :y)), points_of(0)
+    reusing = prepare_nonallocating(g, args...)
+    for slope in (prepare(g), reusing)
+        value, slopes... = slope(args...)
+        # The density may throw here: Julia 1.10 has no `sum(sin, x)` of no numbers.
+        @test value == 0
+        @test map(size, slopes) == ((0, 0), (0,), (0,))
+    end
+    @test Tuple(deepcopy(reusing(points_of(4)...)))[2:end] == Tuple(prepare(g)(points_of(4)...))[2:end]
+end
+
+@testset "`Matrix{T}(…)` keeps its `T`" begin
+    @kernel typed(A::Matrix{Float32}, s::Float32) = begin
+        lp::Float64 = sum(Matrix{Float64}(LowerTriangular(A)) ./ 3) + sum(Matrix{Float32}(I, 2, 2) ./ 3 .* A) +
+            sum(sin, A .+ s .* Matrix{Float64}(I, 2, 2)) + sum(Matrix(LowerTriangular(A)) ./ 3)
+    end
+    @kernel by_another_name(A::Matrix{Float32}, s::Float32) = begin
+        lp::Float64 = sum(M64(LowerTriangular(A)) ./ 3) + sum(M32(I, 2, 2) ./ 3 .* A) +
+            sum(sin, A .+ s .* M64(I, 2, 2)) + sum(Matrix(LowerTriangular(A)) ./ 3)
+    end
+    A, s = Float32[1.1 0.2; 0.7 2.3], 0.4f0
+    @test Tuple(prepare(gradient_kernel(by_another_name; active = (:A, :s)))(A, s)) == Tuple(prepare(gradient_kernel(typed; active = (:A, :s)))(A, s))
+    value, A_bar, s_bar = prepare(gradient_kernel(typed; active = (:A, :s)))(A, s)
+    @test value === prepare(extract(typed; want = :lp))(A, s)
+    exact = cos.(Float64.(A) .+ s .* [1 0; 0 1])
+    @test A_bar isa Matrix{Float32}
+    @test A_bar ≈ exact .+ [1 0; 2/3 1] rtol = 1e-6
+    @test s_bar isa Float32
+    @test s_bar ≈ exact[1, 1] + exact[2, 2] rtol = 1e-6
 end
 
 # `cholesky(K)` and what the reverse takes from it are written once each.
@@ -217,6 +277,8 @@ end
     @kernel unmarked(A::Matrix{Float64}) = begin; lp::Float64 = logdet(cholesky(A)); end
     @test_throws PosDefException prepare(gradient_kernel(unmarked; active = :A))(A)
     S = Matrix(Symmetric(A))
+    # The formula: `inv(S)`, with both places of an entry in the triangle that is read.
+    @test prepare(gradient_kernel(unmarked; active = :A))(S)[2] ≈ triu(2 .* inv(S)) - Diagonal(diag(inv(S)))
     @test close_to(prepare(gradient_kernel(unmarked; active = :A))(S)[2],
         ad_value_and_gradient_kernel(unmarked, AutoEnzyme(); active = :A, want = :lp)(S)[2]; tolerance = 1e-11)
     @test isnan(run(:normal_factor, A .* NaN)[1])
@@ -243,7 +305,10 @@ message(f) = try f(); "no error" catch e; e isa GradientError ? sprint(showerror
     @kernel unit(A::Matrix{Float64}) = begin; lp::Float64 = sum(sin, UnitLowerTriangular(A) \ [1.0, 2.0]); end
     @kernel inverse(A::Matrix{Float64}) = begin; lp::Float64 = sum(inv(A)); end
     @kernel in_a_tuple(A::Matrix{Float64}) = begin; lp::Float64 = sum(first((LowerTriangular(A), 1))); end
-    for (kernel, name) in ((all_factors, "factors"), (eigenvalues, "eigvals"), (unit, "UnitLowerTriangular"),
+    @kernel held_unseen(A::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(copy(Symmetric(A, :L))).L); end
+    @kernel held_twice(A::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(Symmetric(A, :L))).U); end
+    for (kernel, name) in ((held_unseen, "`.L` or `.U` of a factorization"), (held_twice, "`.L` or `.U` of a factorization"),
+            (all_factors, "factors"), (eigenvalues, "eigvals"), (unit, "UnitLowerTriangular"),
             (inverse, "inv"), (in_a_tuple, "tuple"))
         @test occursin(name, message(() -> gradient_kernel(kernel; active = :A)))
     end
@@ -251,8 +316,7 @@ end
 
 # Neither printer has a triangle or a factorization yet. Both say so for the density
 # and for its gradient, and print nothing.
-@testset "not in JavaScript and not in WebGPU: $name" for name in (:normal_factor, :normal_covariance, :normal_checked)
-    kernel = Matrices.KERNELS[name]
+@testset "not in JavaScript and not in WebGPU: $name" for (name, kernel) in pairs(Matrices.KERNELS)
     for k in (extract(kernel; want = :lp), gradient_kernel(kernel; active = (:A, :m, :y)))
         @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(k; name = :f)
         @test_throws ProcedureError wgsl_source(k, map(x -> Float32.(x), points_of(4))...)

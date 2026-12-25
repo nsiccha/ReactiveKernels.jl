@@ -166,6 +166,10 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
             head, dotted = head isa GlobalRef ? GlobalRef(head.mod, plain) : plain, true
         end
     end
+    if Meta.isexpr(head, :curly) && !dotted
+        made = typed_matrix!(b, s, head, args)
+        made === nothing || return made
+    end
     f, ref = callee(b, s, head)
     f isa KernelSpec && refuse("the kernel `", head, "` is called inside an expression or a branch; ",
         "give its result a name of its own")

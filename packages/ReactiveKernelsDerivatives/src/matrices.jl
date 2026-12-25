@@ -54,8 +54,8 @@ ReactiveKernels.@traceable shifted(A, s) = add_to_diagonal!(copy(A), s, LinearAl
 ReactiveKernels.@traceable shifted(A, s, rows, columns) =
     add_to_diagonal!(copy(with_size(A, rows, columns)), s, rows)
 @inline with_size(A, rows, columns) = (size(A, 1) == rows == columns == size(A, 2) || sizes_differ(A, A); A)
-# `Matrix(I, rows, columns)`.
-ReactiveKernels.@traceable unit_matrix(rows, columns) = add_to_diagonal!(zeros(Bool, rows, columns), true)
+# `Matrix{T}(I, rows, columns)`.
+ReactiveKernels.@traceable unit_matrix(T, rows, columns) = add_to_diagonal!(zeros(T, rows, columns), true)
 # The structured matrix `x` as a plain one.
 ReactiveKernels.@traceable dense(x) = add_all!(zeros(eltype(x), size(x, 1), size(x, 2)), x)
 function add_all!(out, c)
@@ -270,7 +270,7 @@ from_lower(A) = Symmetric(A, :L)
 # Written twice, these are computed once.
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
-    from_lower, checked_symmetric, diagonal, dense, unit_matrix])
+    from_lower, checked_symmetric, diagonal, dense, unit_matrix, transposed_times])
 
 # --- from the author's calls to steps ----------------------------------------------------
 
@@ -278,13 +278,32 @@ union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTria
 matrix_call!(b::Builder, f, args) = nothing
 
 # These read a triangle as the plain matrix with its entries, which gets a buffer.
-matrix_call!(b::Builder, ::typeof(sum), args) = length(args) == 1 && any(a -> is_active(b, a), args) &&
-    keeps_zeros(atom_type(b, only(args))) ? write!(b, sum, write!(b, dense, only(args))) : nothing
-function matrix_call!(b::Builder, ::Type{<:Matrix}, args)
-    T = atom_type(b, args[1])
-    length(args) == 3 && T === LinearAlgebra.UniformScaling{Bool} && return write!(b, unit_matrix, args[2], args[3])
-    length(args) == 1 && is_structured(T) && !(T <: Cholesky) ? write!(b, dense, args[1]) : nothing
+function matrix_call!(b::Builder, ::typeof(sum), args)
+    length(args) == 1 && is_active(b, only(args)) || return nothing
+    x = only(args)
+    keeps_zeros(atom_type(b, x)) && return write!(b, sum, write!(b, dense, x))
+    # The sum of `v'` is that of `v`, which Julia also takes of no numbers at all.
+    row = atom_type(b, x) <: RowVector ? get(b.definitions, x, nothing) : nothing
+    row isa Statement && row.f in (adjoint, transpose) ? write!(b, sum, only(row.args)) : nothing
 end
+function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
+    T = atom_type(b, args[1])
+    # `Matrix(…)` keeps the type of the entries, `Matrix{Float64}(…)` names it.
+    E = M === Matrix ? eltype(T) : M isa DataType ? eltype(M) : Any
+    isconcretetype(E) || return nothing
+    length(args) == 3 && T === LinearAlgebra.UniformScaling{Bool} && return write!(b, unit_matrix, type_name(E), args[2], args[3])
+    length(args) == 1 && is_structured(T) && !(T <: Cholesky) ? with_entries!(b, E, write!(b, dense, args[1])) : nothing
+end
+# `Matrix{Float64}(…)`, whose type is an expression and not a name.
+function typed_matrix!(b::Builder, s::Scope, head::Expr, args)
+    parts = Any[named_constant(s, a) for a in head.args]
+    length(parts) == 2 && first(parts) === Matrix && last(parts) isa Type || return nothing
+    matrix_call!(b, Matrix{last(parts)}, Any[lower!(b, s, a) for a in args])
+end
+named_constant(s::Scope, x) = x
+named_constant(s::Scope, x::Expr) = nothing
+named_constant(s::Scope, x::GlobalRef) = isdefined(x.mod, x.name) && isconst(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+named_constant(s::Scope, x::Symbol) = haskey(s.names, x) ? nothing : named_constant(s, GlobalRef(s.mod, x))
 matrix_call!(b::Builder, f::Union{typeof(tril),typeof(triu)}, args) =
     length(args) == 1 && atom_type(b, only(args)) <: StridedMatrix && is_active(b, only(args)) ?
     write!(b, dense, call!(b, f === tril ? LowerTriangular : UpperTriangular,
@@ -315,7 +334,7 @@ function matrix_call!(b::Builder, ::typeof(dot), args)
 end
 # `I(n)`.
 matrix_call!(b::Builder, f::LinearAlgebra.UniformScaling, args) =
-    f === I && length(args) == 1 && atom_type(b, only(args)) <: Integer ? write!(b, unit_matrix, args[1], args[1]) : nothing
+    f === I && length(args) == 1 && atom_type(b, only(args)) <: Integer ? write!(b, unit_matrix, type_name(Bool), args[1], args[1]) : nothing
 # `A + s * I`, for which there is no buffer otherwise.
 matrix_call!(b::Builder, ::typeof(+), args) = plus_identity!(b, args, identity)
 matrix_call!(b::Builder, ::typeof(-), args) = plus_identity!(b, args, -)
@@ -345,17 +364,19 @@ function plus_unit_matrix!(b::Builder, args)
         s isa Statement && s.dotted && s.f === (*) && length(s.args) == 2 || continue
         for (shift, unit) in (s.args, reverse(s.args))
             u = get(b.definitions, unit, nothing)
-            u isa Statement && u.f === unit_matrix && is_number(atom_type(b, shift)) && u.args[1] === u.args[2] || continue
-            A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift)), A)
-            return write!(b, shifted, A, shift, u.args...)
+            u isa Statement && u.f === unit_matrix && is_number(atom_type(b, shift)) && u.args[2] === u.args[3] || continue
+            A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift), eltype(atom_type(b, unit))), A)
+            return write!(b, shifted, A, shift, u.args[2:3]...)
         end
     end
     nothing
 end
 constant(a) = a isa GlobalRef ? getglobal(a.mod, a.name) : nothing
 function matrix_call!(b::Builder, ::Type{Diagonal}, args)
-    length(args) == 1 && atom_type(b, only(args)) <: StridedMatrix || return nothing
-    call!(b, Diagonal, GlobalRef(LinearAlgebra, :Diagonal), Any[write!(b, diagonal, only(args))])
+    length(args) == 1 && atom_type(b, only(args)) <: AbstractMatrix || return nothing
+    d = matrix_call!(b, diag, args)
+    d === nothing && return is_active(b, only(args)) ? refuse("`Diagonal` of a ", atom_type(b, only(args))) : nothing
+    call!(b, Diagonal, GlobalRef(LinearAlgebra, :Diagonal), Any[d])
 end
 function matrix_call!(b::Builder, ::typeof(\), args)
     C, y = args
@@ -378,6 +399,7 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
     while true
         s = get(b.definitions, A, nothing)
         s isa Statement && !s.dotted || break
+        s.f === Diagonal && atom_type(b, only(s.args)) <: AbstractVector && return only(s.args)
         if s.f in (LowerTriangular, UpperTriangular, Symmetric, Hermitian, from_lower, transpose, adjoint) &&
                 atom_type(b, first(s.args)) <: AbstractMatrix
             A = first(s.args)
@@ -388,7 +410,7 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
         end
     end
     atom_type(b, A) <: Triangle{<:Any,<:Matrix} && (A = write!(b, stored_triangle, A))
-    atom_type(b, A) <: StridedMatrix ? write!(b, diagonal, A) : nothing
+    atom_type(b, A) <: Union{StridedMatrix,Symmetric,Hermitian,Triangle} ? write!(b, diagonal, A) : nothing
 end
 function matrix_call!(b::Builder, ::typeof(getproperty), args)
     C, name = args
@@ -396,16 +418,20 @@ function matrix_call!(b::Builder, ::typeof(getproperty), args)
     name = name.value
     name === :factors && return write!(b, stored_factor, C)
     name in (:L, :U) || refuse("`.", name, "` of a Cholesky factorization")
-    upper = last(factorized(b, C)) === :U
+    upper = triangle_held(b, C) === :U
     triangle = write!(b, upper ? upper_factor : lower_factor, C)
     upper == (name === :U) ? triangle : write!(b, transpose, triangle)
 end
 
 # `y` with entries of the type `T`.
 with_entries!(b::Builder, T::Type, y) = eltype(atom_type(b, y)) === T ? y :
-    call!(b, T, GlobalRef(parentmodule(T), nameof(T)), Any[y]; dotted = true)
+    call!(b, T, type_name(T), Any[y]; dotted = true)
+type_name(T::Type) = GlobalRef(parentmodule(T), nameof(T))
 
-# The matrix that the factorization `C` reads, and the triangle it reads.
+# The matrix that the factorization `C` reads, and a triangle of it that a cotangent
+# can be given to. That need not be the triangle `C` holds: of a symmetric matrix
+# that is not made here, such as `copy(Symmetric(A, :L))`, only the value says which
+# it reads. Its own rule folds what it is given, so there either triangle will do.
 function factorized(b::Builder, C)
     s = get(b.definitions, C, nothing)
     # A factorization that waits for a check.
@@ -414,9 +440,22 @@ function factorized(b::Builder, C)
         refuse("a solve with a Cholesky factorization that a branch chooses, or a triangle of it; let the branch choose the matrix")
     s isa Statement && s.f === cholesky && length(s.args) == 1 ||
         refuse("a Cholesky factorization that is not the result of `cholesky(A)`")
-    A = only(s.args)
+    w = view_read(b, only(s.args))
+    w === nothing ? (only(s.args), :U) : (first(w.args), triangle_of(w))
+end
+# The call that says which triangle of a plain matrix `A` is, or `nothing`.
+function view_read(b::Builder, A)
     w = get(b.definitions, A, nothing)
-    is_symmetric_view(w) ? (first(w.args), triangle_of(w)) : (A, :U)
+    w isa Statement && w.f === after && return view_read(b, first(w.args))
+    is_symmetric_view(w) && !(atom_type(b, first(w.args)) <: Union{Symmetric,Hermitian}) ? w : nothing
+end
+function triangle_held(b::Builder, C)
+    first(factorized(b, C))     # refuses what is no factorization of a matrix known here
+    s = b.definitions[C]
+    s.f === after && return triangle_held(b, first(s.args))
+    w = view_read(b, only(s.args))
+    w === nothing ? refuse("`.L` or `.U` of a factorization of a symmetric matrix that is not written as ",
+        "`cholesky(Symmetric(A))` or `cholesky(Symmetric(A, :L))`") : triangle_of(w)
 end
 is_symmetric_view(s) = s isa Statement && s.f in (Symmetric, Hermitian, from_lower)
 triangle_of(s::Statement) = s.f === from_lower ? :L : length(s.args) == 1 ? :U : s.args[2] isa QuoteNode ? s.args[2].value :
@@ -482,8 +521,9 @@ function give_outer!(w::Sweep, x, s, u, v)
         is_symmetric_view(d) &&
             return give_update!(w, first(d.args), add_symmetric_outer!, QuoteNode(triangle_of(d)), s, u, v)
         d.f === Diagonal &&
-            return give_update!(w, only(d.args), add_diagonal_outer!, s, u, v)
+            return give_update!(w, below_diagonal(w.b, d), add_diagonal_outer!, s, u, v)
     end
+    atom_type(w.b, x) <: AbstractVector && refuse("a row vector times a ", atom_type(w.b, v))
     give_update!(w, x, add_outer!, s, u, v)
 end
 
@@ -519,7 +559,9 @@ array_rule!(w::Sweep, ::Type{UpperTriangular}, s::Statement, c) = give_update!(w
 array_rule!(w::Sweep, ::typeof(lower_factor), s::Statement, c) = give_update!(w, only(s.args), add_lower!, c)
 array_rule!(w::Sweep, ::typeof(upper_factor), s::Statement, c) = give_update!(w, only(s.args), add_upper!, c)
 array_rule!(w::Sweep, ::Type{Diagonal}, s::Statement, c) =
-    give!(w, only(s.args), is_number(atom_type(w.b, c)) ? c : write!(w.b, diagonal, c))
+    give!(w, below_diagonal(w.b, s), is_number(atom_type(w.b, c)) ? c : write!(w.b, diagonal, c))
+below_diagonal(b::Builder, s::Statement) = atom_type(b, only(s.args)) <: AbstractVector ? only(s.args) :
+    refuse("`Diagonal` of a ", atom_type(b, only(s.args)))
 array_rule!(w::Sweep, ::Union{Type{Symmetric},Type{Hermitian},typeof(from_lower)}, s::Statement, c) =
     give_update!(w, first(s.args), add_folded!, c, QuoteNode(triangle_of(s)))
 # Only `diagonal` reads it, so nothing of `c` lies outside the triangle.
