@@ -12,7 +12,7 @@ to be a number.
 """
 function each_entry!(body, b::Builder, ref, args, entries)
     cell = Builder(b.mod, copy(b.types), copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
-        b.used, Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart)
+        b.used, Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart)
     meaning = Dict{Symbol,Any}()
     operands = Any[]
     for (a, T) in zip(args, entries)
@@ -84,6 +84,7 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
                 b.types[n] === atom_type(b, blocks[2].results[k]) || refuse("a branch that gives arrays of two types")
                 like = findfirst(a -> a isa Symbol && is_array(b.types[a]), args)
                 b.parent[n] = size_name(b, args[like])
+                note_axes!(b, n, Any[block.results[k] for block in blocks])
                 meaning[s.names[k]] = n
             end
             push!(b.steps, Choice(names, here(s.condition), blocks...))

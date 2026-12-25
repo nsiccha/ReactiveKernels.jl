@@ -24,6 +24,7 @@ function give!(w::Sweep, x, c)
 end
 function give_entry!(w::Sweep, x, c, index::Vector{Any})
     is_active(w.b, x) || return
+    w.inside !== nothing && is_update(c) && return update_now!(w, x, c, index)
     if is_shadowed(w, x)
         one = all(i -> atom_type(w.b, i) <: Integer, index)
         push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))
@@ -249,16 +250,19 @@ end
 "The cotangent `c` of the array `x` as an array."
 function filled!(b::Builder, x, c)
     is_array(atom_type(b, x)) && is_number(atom_type(b, c)) || return c
-    over_entries!(b, of_kind, x, c)
+    is_structured(atom_type(b, x)) ? write!(b, all_entries, x, c) : over_entries!(b, of_kind, x, c)
 end
 
 same_place(one, other) = isequal(map(atom_key, one), map(atom_key, other))
+
+# Whether a part is a call that adds to the whole array, and not a number for one place.
+is_update(c) = false
 
 # Parts for one place, such as `q[2]` read twice, are added up before they go there.
 function by_place(b::Builder, T::Type, entries)
     places = Tuple{Any,Vector{Any}}[]
     for (c, index) in entries
-        k = findfirst(((_, other),) -> same_place(other, index), places)
+        k = is_update(c) ? nothing : findfirst(((d, other),) -> !is_update(d) && same_place(other, index), places)
         k === nothing ? push!(places, (c, index)) : (places[k] = (plus!(b, T, places[k][1], c), index))
     end
     places
@@ -288,21 +292,22 @@ function total!(w::Sweep, x::Symbol)
     entries === nothing && return sum_
     # One new array of the kind of `x`, then each entry's part added to it, in
     # one expression.
-    new = sum_ === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) : computed_anew(b, x, sum_)
+    entries = copy(entries)
+    new = start_of_total(b, x, sum_, entries)
     for (c, index) in by_place(b, eltype(b.types[x]), entries)
         new = added(new, c, index)
     end
     name = fresh!(b, string(x, "_bar"))
-    b.types[name] = b.types[x]
-    b.parent[name] = size_name(b, x)
+    b.types[name] = total_type(b.types[x])
+    shaped_like!(b, name, x)
     push!(b.steps, Written(name, new, true))
     name
 end
 
-"Run `steps` backwards. The cotangents of their results are in `w` already."
 has_cotangent(w::Sweep, x) = haskey(w.whole, x) || haskey(w.entries, x) ||
     w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
 
+"Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
     # What gives the value of a rule is the rule's own step, of whatever kind.
     known = Set{Symbol}(s.name for s in steps if s isa Known)
@@ -314,6 +319,7 @@ function backwards!(w::Sweep, steps)
         elseif s isa Known
             hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
+            hand_back_unfactored!(w, s) && continue
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
         elseif s isa Union{Region,Loop,Store}
@@ -329,7 +335,9 @@ function hand_back!(w::Sweep, s::Statement, c)
     any(f -> f === s.f, (zeros, ones, similar)) && return
     s.f === fill && return give!(w, s.args[1], summed!(w.b, eltype(w.b.types[s.name]), filled!(w.b, s.name, c)))
     types = Type[atom_type(w.b, a) for a in s.args]
-    s.dotted || s.f !== Base.vect && all(T -> is_number(T) || T <: Type, types) ? entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
+    # `Matrix(s * I, n, n)` makes an array of numbers alone.
+    s.dotted || !is_array(w.b.types[s.name]) && all(T -> is_number(T) || T <: Type, types) ?
+        entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
     nothing
 end
 
@@ -363,6 +371,8 @@ hand_entries!(w::Sweep, s, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s, x, c)
     b = w.b
     is_active(b, x) || return
+    is_array(b.types[s.name]) && (c = over_axes!(w, s, x, c))
+    atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))
         c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, count)
@@ -402,6 +412,11 @@ function counted_by(b::Builder, c)
     known(y) ? counted_by(b, x) : s.f === (*) && known(x) ? counted_by(b, y) : nothing
 end
 
+# What `count` is the length of; another number, such as `size(A, 1)`, stands for itself.
+function rows_counted(b::Builder, count)
+    s = get(b.definitions, count, nothing)
+    s isa Statement && s.f === length ? rows(b, only(s.args)) : count
+end
 # Whether it is by itself: a sum over these entries, or their number, times numbers in
 # the source. A factor that can be infinite makes it `NaN`, and so does a division by 0.
 zero_without_entries(b::Builder, c::Number, count) = iszero(c)
@@ -409,9 +424,8 @@ function zero_without_entries(b::Builder, c, count)
     c === count && return true
     s = get(b.definitions, c, nothing)
     s isa Statement && !s.dotted || return false
-    same_rows(x) = rows(b, x) === rows(b, only(b.definitions[count].args))
-    s.f in (sum, dot) && return same_rows(last(s.args))
-    s.f === unless_empty && return same_rows(only(b.definitions[s.args[2]].args))
+    s.f in (sum, dot) && return rows(b, last(s.args)) === rows_counted(b, count)
+    s.f === unless_empty && return rows_counted(b, s.args[2]) === rows_counted(b, count)
     s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
     s.f in (*, /) && length(s.args) == 2 || return false
     known(x) = x isa Number && isfinite(x) && !iszero(x)
@@ -442,7 +456,7 @@ array_rule!(w::Sweep, ::typeof(with_one_size), s::Statement, c) = give!(w, s.arg
 
 function array_rule!(w::Sweep, ::typeof(dot), s::Statement, c)
     x, y = s.args
-    all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || refuse("`dot` of anything but two vectors")
+    all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || all(a -> atom_type(w.b, a) <: AbstractMatrix, s.args) || refuse("`dot` of ", join((atom_type(w.b, a) for a in s.args), " and "))
     T = w.b.types[s.name]
     x === y && return give!(w, x, times!(w.b, T, times!(w.b, T, c, 2), x))
     is_active(w.b, x) && give!(w, x, times!(w.b, T, c, y))
@@ -452,17 +466,19 @@ end
 function array_rule!(w::Sweep, ::typeof(*), s::Statement, c)
     b = w.b
     A, x = s.args
+    atom_type(b, A) <: AbstractVector && return give_outer_factors!(w, s, c)
     atom_type(b, A) <: AbstractMatrix && atom_type(b, x) <: AbstractVecOrMat ||
         return invoke(array_rule!, Tuple{Sweep,Any,Statement,Any}, w, *, s, c)
     c = filled!(b, s.name, c)
     is_active(b, x) && give!(w, x, atom_type(b, x) <: AbstractVector ?
         write!(b, transposed_times, A, c) : write!(b, *, write!(b, transpose, A), c))
+    is_structured(atom_type(b, A)) && return give_outer!(w, A, 1, c, x)
     is_active(b, A) && give!(w, A, atom_type(b, x) <: AbstractVector ?
         over_entries!(b, *, c, write!(b, transpose, x)) : write!(b, *, c, write!(b, transpose, x)))
 end
 
 function array_rule!(w::Sweep, ::Union{typeof(adjoint),typeof(transpose)}, s::Statement, c)
-    atom_type(w.b, s.args[1]) <: AbstractMatrix || refuse("a row vector outside a product with a vector")
+    atom_type(w.b, s.args[1]) <: AbstractMatrix || return give_row!(w, s.name, c)
     give!(w, s.args[1], is_number(atom_type(w.b, c)) ? c : write!(w.b, transpose, c))
 end
 
@@ -491,5 +507,8 @@ function array_rule!(w::Sweep, ::typeof(Base.vect), s::Statement, c)
 end
 
 "The cotangent `c` of `x` with the type and the size of `x`."
-of_type!(b::Builder, x::Symbol, ::Nothing) = over_entries!(b, zero, x)
-of_type!(b::Builder, x::Symbol, c) = atom_type(b, c) == b.types[x] ? c : over_entries!(b, of_kind, x, c)
+function of_type!(b::Builder, x::Symbol, c)
+    is_structured(b.types[x]) && refuse("a gradient that has to be a ", b.types[x],
+        ", as that of an input")
+    c === nothing ? over_entries!(b, zero, x) : atom_type(b, c) == b.types[x] ? c : over_entries!(b, of_kind, x, c)
+end

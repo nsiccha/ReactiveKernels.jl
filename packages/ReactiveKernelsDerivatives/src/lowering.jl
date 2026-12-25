@@ -94,7 +94,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         owner = module_of(s, args[1])
         owner === nothing || return GlobalRef(owner, args[2].value)
         whole = lower!(b, s, args[1])
-        whole isa Parts ? part(whole, args[2].value) : write!(b, getproperty, whole, args[2])
+        whole isa Parts ? part(whole, args[2].value) : apply!(b, getproperty, GlobalRef(Base, :getproperty), Any[whole, args[2]], false)
     elseif head === :ref
         lower_read!(b, s, args)
     elseif head === :vect
@@ -176,6 +176,8 @@ function callee(b::Builder, s::Scope, x)
 end
 
 function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
+    summed = dotted ? nothing : over_one_axis!(b, s, head, args)
+    summed === nothing || return summed
     any(a -> Meta.isexpr(a, (:kw, :parameters, :...)), args) &&
         refuse("the call of `", head, "` with keyword arguments or a splat")
     any(a -> Meta.isexpr(a, :->), args) && refuse("the call of `", head, "` with a function written in place")
@@ -186,6 +188,10 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
             plain = Symbol(text[2:end])
             head, dotted = head isa GlobalRef ? GlobalRef(head.mod, plain) : plain, true
         end
+    end
+    if Meta.isexpr(head, :curly) && !dotted
+        made = typed_matrix!(b, s, head, args)
+        made === nothing || return made
     end
     f, ref = callee(b, s, head)
     f isa KernelSpec && refuse("the kernel `", head, "` is called inside an expression or a branch; ",
@@ -228,7 +234,10 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         end
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)
-    elseif !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
+    end
+    step = dotted ? nothing : matrix_call!(b, f, args)
+    step === nothing || return step
+    if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
         if f === (*) && length(args) == 2 && all(is_array, types)
             row = get(b.definitions, args[1], nothing)
             if row isa Statement && row.f in (adjoint, transpose) && all(T -> T <: AbstractVector,
@@ -236,12 +245,15 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
                 return write!(b, dot, only(row.args), args[2])
             end
         elseif f === (+) || f === (-) || f === (*) || f === (/) && is_number(types[2])
+            row = row_call!(b, f, ref, args)
+            row === nothing || return row
             dotted = true
         end
     end
     f isa OwnedRule && b.forward && any(a -> is_active(b, a), args) &&
-        return ruled!(b, f, ref, args, dotted && any(is_array, types))
-    call!(b, f, ref, args; dotted)
+        return ruled!(b, f, ref, dotted ? plain!(b, args) : args, dotted && any(is_array, types))
+    step = dotted && f === (+) ? plus_unit_matrix!(b, args) : nothing
+    step === nothing ? call!(b, f, ref, args; dotted) : step
 end
 
 # `x[i]`, with `end` and `:`.
