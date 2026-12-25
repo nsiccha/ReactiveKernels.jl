@@ -395,6 +395,12 @@
   were multiplied with each other first, and that product wraps around in its small type:
   the gradient's value and slopes were then wrong without an error. Where Julia chooses the
   order by the sizes, as for three matrices, such a product is refused; write the brackets.
+- **Fixed:** a type declared on an assignment inside a statement, as in
+  `n::Float64 = 0; n = k * k; n * n`, holds for every assignment of the name in its scope, as in
+  Julia, also for one before that line and in the other arm of a branch. Before, only that line
+  converted its value: with `k = 100_000` the product `n * n` wrapped around, and the
+  gradient's value and slope were wrong without an error. A `let` and a loop have names of
+  their own, whose types end with them. A type declared for the variable of a loop is refused.
 
 ## 0.1.1
 

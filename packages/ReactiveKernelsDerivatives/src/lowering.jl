@@ -4,7 +4,8 @@
 """
 What names mean inside one recipe. `body` is all that is read there, and nothing else reads the
 names in `only_here`. `hidden`: values that no name in sight tells of, such as that of a name
-which a `let` binds anew. A write into a whole vector asks for them.
+which a `let` binds anew. A write into a whole vector asks for them. `declared`: the types that
+the names are declared with, as written.
 """
 struct Scope
     names::Dict{Symbol,Any}
@@ -12,9 +13,11 @@ struct Scope
     body::Any
     only_here::Vector{Symbol}
     hidden::Vector{Any}
+    declared::Dict{Symbol,Any}
 end
-Scope(names, mod, body = nothing, only_here = Symbol[]) = Scope(names, mod, body, only_here, Any[])
-Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here, copy(s.hidden))
+Scope(names, mod, body = nothing, only_here = Symbol[], hidden = Any[]) =
+    Scope(names, mod, body, only_here, hidden, declared_types(body, keys(names)))
+Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here, copy(s.hidden), copy(s.declared))
 "What a name holds that cannot be read here, and why."
 struct Unreadable
     why::String
@@ -77,17 +80,13 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         value = lower!(b, s, args[2])
         # A second name for the entries of an older dotted call, not the first of a new one.
         before !== nothing && before === b.as_a_loop && value === before.value && (b.as_a_loop = nothing)
-        Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
-        s.names[name] = with_local_type!(b, s, name, value)
+        s.names[name] = as_declared!(b, s, args[1], value)
     elseif is_filled(ex)
         lower_fill!(b, s, ex)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing
         lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
         for a in args
-            # `local x::T` converts whatever is assigned to `x` later.
-            typed = Meta.isexpr(a, :(=), 2) ? a.args[1] : a
-            Meta.isexpr(typed, :(::), 2) && (s.names[type_slot(typed.args[1])] = lower!(b, s, typed.args[2]))
             Meta.isexpr(a, :(=), 2) && lower!(b, s, a)
         end
         nothing
@@ -153,6 +152,7 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     declared = local_names!(Set{Symbol}(), args[2])
     own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
     append!(inside.hidden, (s.names[name] for name in own if haskey(s.names, name)))
+    declare_own!(inside, own, Expr(:block, bindings..., args[2]))
     foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
     foreach(name -> inside.names[name] = NOT_SET, declared)
     result = lower_body!(b, inside, args[2])

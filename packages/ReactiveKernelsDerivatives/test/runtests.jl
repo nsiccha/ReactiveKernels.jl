@@ -24,4 +24,5 @@ using Test
     include("static.jl")
     include("run_over.jl")
     include("as_julia.jl")
+    include("declared_types.jl")
 end

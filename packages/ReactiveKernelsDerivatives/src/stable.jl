@@ -86,7 +86,7 @@ function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
         x = names[name] = fresh!(cell, name)
         cell.types[x], meaning[x] = entry(a), a
     end
-    result = lower!(cell, Scope(names, source.module_), source.body)
+    result = lower!(cell, Scope(names, source.module_, nothing, Symbol[], Any[], declared_types(source.body, keys(names))), source.body)
     steps = live(Block(cell.steps, Any[result]))
     all(s -> s isa Statement, steps) && atom_type(cell, result) === Base.promote_op(f, map(entry, args)...) || return nothing
 

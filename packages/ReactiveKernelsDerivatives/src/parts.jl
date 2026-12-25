@@ -112,24 +112,72 @@ function assign_parts!(b::Builder, s::Scope, left, value)
     T = atom_type(b, value)
     by_name || value isa Parts || T <: Union{Tuple,NamedTuple,Array} || refuse("a ", T, " assigned to several names")
     set = map(enumerate(left)) do (k, target)
-        typed = Meta.isexpr(target, :(::), 2)
-        name = typed ? target.args[1] : target
+        name = Meta.isexpr(target, :(::), 2) ? target.args[1] : target
         name isa Symbol || refuse("the assignment to `", target, "`")
         x = value isa Parts ? part(value, by_name ? name : k) :
             by_name ? write!(b, getproperty, value, QuoteNode(name)) : write!(b, getindex, value, k)
-        typed && (x = converted!(b, x, lower!(b, s, target.args[2])))
-        (name, with_local_type!(b, s, name, x))
+        (name, as_declared!(b, s, target, x))
     end
     # All parts are read before any name is set: `a, b = b, a`.
     foreach(((name, x),) -> s.names[name] = x, set)
     value
 end
 
-# `local x::T` converts whatever is assigned to `x` later. The scope keeps the type.
-type_slot(name::Symbol) = Symbol(name, "::")
-function with_local_type!(b::Builder, s::Scope, name, value)
-    type = get(s.names, type_slot(name), nothing)
-    type isa Union{Nothing,Unreadable} ? value : converted!(b, value, type)
+# --- types of names ---------------------------------------------------------------------------
+
+# `x::T = a` and `local x::T` give `x` a type in the whole scope it belongs to: Julia converts
+# what any assignment there sets, also one that stands before the declaration or in another arm.
+
+"The names that `x` sets in its own scope, without those it sets only in a loop or a `let` in it."
+set_here!(names, x) = names
+function set_here!(names, x::Expr)
+    x.head in OWN_SCOPES && return names
+    x.head === :local && union!(names, filter(!isnothing, map(bound_name, x.args)))
+    (x.head === :(=) || updates(x.head) !== nothing) &&
+        union!(names, filter(!isnothing, map(bound_name, targets(x.args[1]))))
+    foreach(a -> set_here!(names, a), x.args)
+    names
+end
+const OWN_SCOPES = (:let, :for, :while, :->, :function, :quote, :generator, :comprehension, :typed_comprehension)
+
+"The types that `body` declares for the names of its scope: those it sets there, and `known`."
+declared_types(body, known) = declared_types!(Dict{Symbol,Any}(), body, set_here!(Set{Symbol}(known), body))
+declared_types!(types, x, names) = types
+function declared_types!(types, x::Expr, names)
+    if x.head === :let || x.head === :for
+        # A name of its own is another variable.
+        names = setdiff(names, own_names(x))
+        foreach(a -> declared_types!(types, a, names), x.args)
+    elseif !(x.head in OWN_SCOPES)
+        for target in (x.head === :(=) ? targets(x.args[1]) : x.head === :local ? x.args : ())
+            Meta.isexpr(target, :(::), 2) && target.args[1] in names && (types[target.args[1]] = target.args[2])
+        end
+        foreach(a -> declared_types!(types, a, names), x.args)
+    end
+    types
+end
+"The names that a `let` or a loop has for itself: those in its head, and those its body calls `local`."
+function own_names(x::Expr)
+    own = local_names!(Set{Symbol}(), x.args[2])
+    for head in (Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]])
+        x.head === :for && Meta.isexpr(head, :(=), 2) ? variables!(own, head.args[1]) :
+            union!(own, filter(!isnothing, map(bound_name, targets(Meta.isexpr(head, :(=), 2) ? head.args[1] : head))))
+    end
+    own
+end
+
+"In the scope of a `let` or a loop with the names `own`: the types its `body` declares, and none that `own` had outside."
+function declare_own!(inside::Scope, own, body)
+    foreach(name -> delete!(inside.declared, name), own)
+    merge!(inside.declared, declared_types(body, own))
+end
+
+"What `target`, a name with or without a type, holds once `value` is assigned to it."
+function as_declared!(b::Builder, s::Scope, target, value)
+    name = bound_name(target)
+    haskey(s.declared, name) && return converted!(b, value, lower!(b, s, s.declared[name]))
+    Meta.isexpr(target, :(::)) && refuse("the type declared in `", target, "`: here it is not known which assignments it holds for")
+    value
 end
 
 "An index with `end` for a tuple of `n` parts."

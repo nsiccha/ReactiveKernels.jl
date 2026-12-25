@@ -26,6 +26,7 @@ told(x::Symbol) = x === :a ? 1.0 : 2.0
 told(::Type{T}) where {T<:Number} = kind(zero(T))
 told(x) = 0.5
 half_of(x) = x / 2
+const K, N, E = (0.5, UInt8(200)), (; a = UInt8(200), b = 0.1), (UInt8(200), UInt8(100))
 const Two = Tuple{Float64,Float64}
 end
 
@@ -76,6 +77,11 @@ const FORMS = [
     "dot of three" => (DOTS, [identity]),
     "products of a type" => ([:(C, u), :(H, i), :(hcat(j, j), j)], [p -> :(dot(q, $(p.args...))), p -> :(q' * $(p.args[1]) * $(p.args[2])), p -> :(q[1] * $(p.args[1]) * $(p.args[2])), p -> :($(p.args[1]) * $(p.args[2]) * q[1]),
         p -> :(sum(q[1] * $(p.args[1]) * $(p.args[2]))), p -> :($(p.args[2]) * $(p.args[2])' * (A .* q[1])), p -> :($(p.args[2])' * $(p.args[1]) * q)]),
+    # `let`, as the names of several cells would be the same ones.
+    "a declared type" => (NUMBERS, [p -> :(let; n::Float64 = 0; n = $p; n * n; end), p -> :(let; (n::Float64, m) = (0, 1); n = $p; n * n + m; end), p -> :(let; n = $p; m = n; n::Float64 = 1; m * m; end),
+        p -> :(let; if b[1]; n = $p; else; n::Float64 = 1; end; n * n; end), p -> :(let; if q[1] > 1; n::Float64 = 1; else; n = $p; end; n * n; end), p -> :(let; local n::Float64 = 1; let n = $p; n * n; end; end)]),
+    "of the module" => ([:(K[1]), :(K[2]), :(K[end]), :(first(K)), :(last(K)), :(length(K)), :(sum(K)), :(N.a), :(N[:a]), :(N[2]), :(first(N)), :(values(N)), :(keys(N)), :K, :N, :(first(K, 1)), :(sum(N)), :(E[1]), :(E[end]), :(sum(E)), :(maximum(E)), :(first(E, 1)), :(length(E)), :E,
+        :(0x64 + 0x64), :(7 / 2), :(0x02 * 0xc8), :(-0x01), :(2^3), :(2^-1), :(div(7, 2)), :(Float32(0.1)), :(1 + 0.5), :(0xc8 * 2), :(typemax(Int32) + Int32(1)), :(sum((0xc8, 0xc8))), :(*(0xc8)), :(+(0xc8, 0x64, 0x01))], [identity, p -> :(begin; x = $p; x; end)]),
 ]
 # Where Julia throws, a gradient may give a value for these: `sum(f, x)` and `sum(x')` over no
 # entries, and an array plus a number without a dot. The kernel itself throws there.
