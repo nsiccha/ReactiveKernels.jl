@@ -37,6 +37,10 @@ are recorded in the git history only.
   that a helper builds and then changes, a record with one array in two fields, or a loop
   such as `for k in 2:n; r[k] = r[k-1]; end` leaves an array under a name that no statement
   can give the store.
+- **Fixed, wrong results:** in `jax_source`, a list of arrays keeps the lengths of its rows
+  after an `if` that replaces one of them or writes into one, `if c; r[1] = 5 .* x; end`.
+  `sum(r[1])` then counted only as many entries as the list has rows, `length(r[2])` gave
+  all lengths, and `sum(r[2])` raised a Python error.
 - **Fixed:** in `jax_source`, a `while` loop that steps its own counter, `k += 1`, and in
   which a local function writes into column `k` translates again, as a `for` loop does. It
   was refused since 0.2.316.
