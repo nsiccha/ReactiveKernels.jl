@@ -5,8 +5,34 @@
 - `gradient_kernel` takes plates, `plate(xs...) do … end` and `@plate for`: cells
   that compute with numbers, read outer numbers and arrays by an index of their own
   (`effect[group[i]]`), and share work, which runs only if the plate has a cell. A
-  plate that no gradient flows through can be any plate. In the others a cell's own
-  lazy branch, an entry of a matrix, a plate inside a cell and rows are refused.
+  plate that no gradient flows through can be any plate.
+- Plates whose cells decide a branch for themselves, read entries of matrices, run
+  over rows of data of one or several lengths, or contain another plate. Only the
+  side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
+  give an array are refused. In any plate, also in one without an array, which has a
+  single cell, a statement with a loop cannot call a function with a loop.
+- `sum(x)` of an array that a loop fills is added up in that loop, and the array is
+  not made if nothing else reads it. The last digits of such a sum can change.
+- A branch that all cells of such a plate share comes out of its loop: one loop for
+  each side.
+- A dotted call of a function in which each entry decides a branch, also where a side
+  can throw, such as the log density of a normal law with a scale for each row.
+- A called function that writes into an array it is given is refused, whatever its
+  name. The function's own code is read for it, with all that it calls; a function
+  of Julia's or of its standard library counts as writing if its name ends in `!`,
+  also where another one is handed it, as in `foreach(reverse!, (x,))`, or if it is
+  handed the array beside a function that is not known, such as one out of a list.
+  A function that fills an array it has made itself, or a copy, is taken; one that does
+  so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
+  it, as over data. Refused without need are others of Julia's with a `!` into an own
+  array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
+  `maximum!`, and a function that puts the given array into a list, a `Ref`, a
+  `Dict` or a field of its own and then only reads it. Not found, and then lost or too
+  late, is a write by a method of your own for one of Julia's functions that only read,
+  such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it, as
+  `sum` and `sort` do. Not found either are a write by a function that is not known and
+  stands in one list with the array, a write through a pointer made from a whole
+  number, one of bytes through an `IOBuffer` over the array, and one by `Core.eval`.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as
@@ -26,13 +52,13 @@
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
 - **Changed:** the last digits of a gradient through a loop. Its sums are put together
-  in another order, with fused products. In three kernels of up to 1,000 steps each
-  entry is at most 64 units in the last place from the exact value; Enzyme's are up
-  to 66.
+  in another order, with fused products. In three kernels, with 3, 20 and 1,000
+  steps, each entry is at most 64 units in the last place from the exact value, and
+  Enzyme's are about as far off. Where large terms cancel, it can be more with either.
 - **Changed:** `log1pexp` of one number beside its gradient, also written as
   `log1p(exp(x))` or `log(1 + exp(x))`, takes one exponential for the value and the slope.
-  The value is no longer the one of `log1pexp` bit for bit. It is at most 2 units in
-  the last place from the exact value.
+  The value is no longer the one of `log1pexp` bit for bit. Between
+  -80 and 80 it is at most 2 units in the last place from the exact value.
 - A loop may carry a vector from step to step, as the forward pass of a hidden Markov
   model does: as a new vector (`alpha = …`), written over (`alpha .= work`), or as the
   carry of a `scan`. It is refused where the loop stands in another loop and where a
@@ -49,6 +75,30 @@
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
   such as `rk_log1pexp` and the log-gamma function of the distributions: on
   numbers, with a dot over arrays, and as `sum(f, x)`.
+- A function that the kernel calls and that has no derivative of its own is taken
+  apart into the steps of its body, on numbers, on whole arrays and with a dot. So
+  is a kernel called inside an expression or a branch, and a function that a value
+  holds. The `logpdf`, `logcdf` and `logccdf` of the laws in
+  ReactiveKernelsDistributionKernels work this way. A function that calls itself,
+  writes into its arguments or hands out the bits of a number is refused by name. So
+  is a tuple or a `Ref` beside an array under a dot. A number that the gradient flows
+  through may be written into a text or an error, but not read back from it. On a
+  Julia version later than 1.13, a function that gives whole numbers from what the
+  gradient flows through is refused, unless it reads only a shape, such as `length`.
+  On every version so is one that uses `unique`, or puts whole numbers into a `Set`
+  or a `Dict`, takes a function out of an array, and on 1.11 to 1.13 one that uses
+  `push!` on an array of them. Not found, and then given a gradient of 0, are the
+  bits that a method of your own for one of Julia's functions, such as
+  `Base.Float64(x::Mine)`, puts into a floating-point number, where Julia's code
+  calls it, as `sum` does.
+- Such a function can also be called in the cell of a plate, take keyword arguments
+  (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
+  arguments of Julia's own functions and with a dot are refused by name.
+- A loop can call a function that has a loop itself. If a gradient computes a power
+  whose exponent is a variable, such as `x^k`, `prepare_nonallocating` may throw for
+  now ("deepcopy of Modules"); `prepare` works and allocates.
+- `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
+  gradient flows through `x`.
 
 ## 0.1.1
 

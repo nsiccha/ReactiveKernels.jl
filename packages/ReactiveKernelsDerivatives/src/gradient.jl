@@ -24,33 +24,36 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, tuples and
-named tuples, kernels called from the kernel, plates whose cells compute with
-numbers, and `for` loops over a range, `eachindex`, `enumerate`, `zip` or a vector.
+and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
+tuples, functions and kernels that the kernel calls, plates and `for` loops.
 
-Of linear algebra it covers `cholesky`, `rk_cholesky_lower`, `logdet` of a
-factorization or a triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`,
-`UpperTriangular`, `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`; JavaScript
-and WebGPU have no form of the factorization and the triangles, and refuse a kernel
-with them.
+- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
+  carry numbers from one pass to the next and write into arrays that their statement
+  makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
+  that of a `scan`, whose carry and output are numbers.
+- **Plates** have cells that give one number each. A cell can decide a branch for
+  itself, read entries of vectors and matrices, run over a row of data, also where the
+  rows have different lengths, and contain another plate. What the cells share runs
+  only if there is a cell. A plate that no gradient flows through can be any plate.
+- **Linear algebra:** `cholesky`, `rk_cholesky_lower`, `logdet` of a factorization or a
+  triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`, `UpperTriangular`,
+  `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`. JavaScript and WebGPU have no
+  form of the factorization and the triangles, and refuse a kernel with them.
 
-A loop may carry numbers from one pass to the next and write into arrays that its
-statement makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is
-data. So is that of a `scan`, whose carry and output are numbers. A loop whose
-number of passes depends on `active`, a `while` loop, `break` and a scan's
-`history` are refused.
+The sum of an array that a loop fills is added up in that loop, for a `for` loop in
+order. `sum` of an array adds in another order, so the last digits of the value can
+differ from the kernel's. Where the terms cancel, these are the last digits of the
+terms, not of their sum, and where a part of the sum overflows, the order decides
+between `Inf` and a finite number.
 
-A plate that no gradient flows through can be any plate. In the others a cell can
-decide a branch for itself if no gradient flows through the branch and Julia proves
-that neither side throws, as for arithmetic and comparisons; what it proves can
-differ between Julia versions. Loops, scans and plates inside a cell and other
-branches of a cell are refused.
-
-These, other factorizations and functions without a known derivative raise a
-[`GradientError`](@ref) that names them.
+A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
+`history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate
+over the rows of an array in `active`, other factorizations and functions that have no
+known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names
+them.
 
 The matrices of one elementwise expression must have one size, and so must the
-arrays of one plate. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
+arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
 `dims` may stand beside matrices, with one number per row or per column. Where Julia
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`. An
 assignment that nobody reads is not run, also not for the error it would throw.
@@ -58,6 +61,12 @@ assignment that nobody reads is not run, also not for the error it would throw.
 A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
 triangle and zeros in the other. An entry that stands for two places has the sum of
 both, as with Enzyme.
+
+A function that has no derivative of its own is taken apart into the steps of its
+body. The gradient holds that body as it is on the day the gradient is written: a
+new definition of the function reaches it only when `gradient_kernel` runs again.
+A function that writes into an array it is given is refused, whatever its name. One
+that makes its array itself and hands it back is taken.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
@@ -194,7 +203,12 @@ function recipe!(b::Builder, p, values, r::Recipe)
         elseif recipe_kind(r) === :scan && flows
             Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) === :plate
-            Any[plate!(b, r, inputs)]
+            outside, b.in_cells = b.in_cells, true
+            try
+                Any[plate!(b, r, inputs)]
+            finally
+                b.in_cells = outside
+            end
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
         elseif !ismissing(packed_names(r.op))
@@ -210,13 +224,25 @@ function recipe!(b::Builder, p, values, r::Recipe)
     catch e
         e isa GradientError || rethrow()
         # What gives whole numbers, such as an index, hands no gradient back.
-        T = flows ? result_type(r, Type[atom_type(b, a) for a in inputs]) : Any
-        flows && !(isconcretetype(T) && is_discrete(T)) &&
-            refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
+        types = Type[atom_type(b, a) for a in inputs]
+        told = any(a -> tells_of_moving(b, a), inputs)
+        T = flows || told ? result_type(r, types) : Any
+        flows && !(isconcretetype(T) && is_discrete(T) && (T === Bool || !takes_bits(Tuple{Core.Typeof(r.op),types...}))) &&
+            refuse_inside(e, "`", join((v.name for v in r.outputs), ", "), "`: ")
+        told && !(T <: ONLY_TELLS) && refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
         # No gradient flows through this one, so it can stay whole.
         take_back!(b, before)
-        called_whole!(b, r, inputs)
+        try
+            called_whole!(b, r, inputs)
+        catch second
+            second isa GradientError || rethrow()
+            # Whether a loop may do it follows from why it could not be taken apart.
+            throw(GradientError(second.message, e.try_a_loop))
+        end
     end
+    # The kernel adds up the cells of a plate from `0.0` on. Julia's `sum` of nothing but
+    # `-0.0` is `-0.0`.
+    adds_up_cells(p, r) && (results = Any[from_zero!(b, only(results))])
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
         isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
@@ -252,8 +278,13 @@ function bound!(b::Builder, name, value)
     n
 end
 
+# A value known while the reverse is written: a number as it is, else by name.
+known_value(b::Builder, a) = a isa Symbol ? get(b.bindings, a, nothing) : a
+constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? value : bound!(b, name, value)
+
 function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
+    writes_into_operands(r, Type[atom_type(b, a) for a in inputs]) && refuse("`", only_name(r), "` writes into an array it is given")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])

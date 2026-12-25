@@ -230,7 +230,8 @@ end
 # Beside its slope the value is not the core's `log1pexp` bit for bit: both use one exponential.
 @testset "how far `log1pexp` of a number is off beside its slope, $T" for (T, name) in ((Float64, :just_one), (Float32, :just_one32))
     ours = prepare(gradient_kernel(getglobal(Softplus, name); active = :q))
-    for x in T[range(-80, 80; length = 2001); range(-1, 1; length = 1001)]
+    # The last two: next to the largest number whose exponential is finite, and to the smallest that has one.
+    for x in T[range(-80, 80; length = 2001); range(-1, 1; length = 1001); T === Float64 ? [700, -745] : [88, -100]]
         value, slope = ours([x])
         exact, exact_slope = setprecision(() -> (log1p(exp(big(x))), inv(1 + exp(-big(x)))), 256)
         @test abs(value - exact) <= 2 * eps(T(exact)) && abs(only(slope) - exact_slope) <= 2 * eps(T(exact_slope))

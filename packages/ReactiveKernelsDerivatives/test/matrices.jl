@@ -895,3 +895,132 @@ end
         @test allocated(reusing, args) == 0
     end
 end
+
+# A normal density over the columns of a matrix. With many columns for each row, the
+# product of the solution with itself comes before the second solve.
+module NormalColumns
+using ReactiveKernels, LinearAlgebra
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel upper(A::M, m::V, Y::M) = begin
+    C = cholesky(Symmetric(A))
+    lp::Float64 = -sum(abs2, C.L \ (Y .- m)) / 2 - size(Y, 2) * logdet(C) / 2
+end
+@kernel lower_weighted(A::M, m::V, Y::M) = begin
+    C = cholesky(Symmetric(A, :L))
+    lp::Float64 = -exp(m[1]) * sum(abs2, C.L \ (m .- Y)) - size(Y, 2) * logdet(C) / 2
+end
+@kernel weight_inside(A::M, m::V, Y::M) = begin
+    C = cholesky(Symmetric(A))
+    lp::Float64 = -sum(abs2.(C.L \ (Y .- m)) .* (1 / m[3])) - size(Y, 2) * logdet(C) / 2
+end
+@kernel checked(A::M, m::V, Y::M) = begin
+    L = rk_cholesky_lower(A)
+    lp::Float64 = -sum(abs2, L \ (Y .- m)) / 2 - size(Y, 2) * sum(log, diag(L))
+end
+@kernel mean_beside(A::M, m::V, Y::M) = begin
+    C = cholesky(Symmetric(A))
+    lp::Float64 = -sum(abs2, C.L \ Y) / 2 - size(Y, 2) * logdet(C) / 2 - sum(abs2, m)
+end
+@kernel factor_given(A::M, m::V, Y::M) = begin
+    lp::Float64 = -sum(abs2, LowerTriangular(A) \ (Y .- m)) / 2 - size(Y, 2) * sum(log, diag(A))
+end
+# Here the reverse reads every column of the second solution.
+@kernel mean_of_each(A::M, m::V, Y::M) = begin
+    C = cholesky(Symmetric(A))
+    lp::Float64 = -sum(abs2, C.L \ (Y .- m .* sum(Y; dims = 1))) / 2 - size(Y, 2) * logdet(C) / 2
+end
+@kernel residuals_twice(A::M, m::V, Y::M) = begin
+    C, R = cholesky(Symmetric(A)), Y .- m
+    lp::Float64 = -sum(abs2, C.L \ R) / 2 - size(Y, 2) * logdet(C) / 2 + sum(sin.(R))
+end
+@kernel weight_of_each(A::M, m::V, Y::M) = begin
+    C = cholesky(Symmetric(A))
+    lp::Float64 = -sum(abs2.(C.L \ (Y .- m)) .* abs2.(sum(Y; dims = 1))) - size(Y, 2) * logdet(C) / 2
+end
+const KERNELS = (; upper, lower_weighted, weight_inside, checked, mean_beside, factor_given, mean_of_each, residuals_twice, weight_of_each)
+@kernel in_32(A::Matrix{Float32}, m::Vector{Float32}, Y::Matrix{Float32}) = begin
+    C = cholesky(Symmetric(A))
+    lp::Float32 = -sum(abs2, C.L \ (Y .- m)) / 2 - size(Y, 2) * logdet(C) / 2
+end
+end
+columns_of(d, n) = Float64[sin(0.7i * j) + cos(1.7i) / 2 for j in 1:d, i in 1:n]
+
+@testset "a normal density over columns: $name" for (name, kernel) in pairs(NormalColumns.KERNELS)
+    edge = 3 * ReactiveKernelsDerivatives.COLUMNS_FOR_EACH_ROW
+    A, m = Matrix(Symmetric(matrix_of(3))), [0.1, -0.2, 0.3]
+    g, density = gradient_kernel(kernel; active = (:A, :m)), prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m), want = :lp)
+    ours, reusing = prepare(g), prepare_nonallocating(g, A, m, columns_of(3, edge))
+    for n in (0, 1, edge - 1, edge, edge + 1, 10, 100, 500, 1000)
+        args = (A, m, columns_of(3, n))
+        value, slopes... = ours(args...)
+        @test value ≈ f(args...)
+        @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), 1:2)
+        @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs(args...)[2])))
+        reusing(args...); reusing(args...)
+        @test allocated(reusing, args) == 0
+        @test all(map(isequal, Tuple(reusing(args...))[2:end], Tuple(slopes)))
+    end
+    written = join((string(r.source) for r in g.graph.recipes), "\n")
+    @test occursin("squares_solved", written) == (name in (:upper, :lower_weighted, :weight_inside, :checked, :mean_beside))
+end
+
+@testset "a normal density over columns that the gradient flows through too: $n" for n in (2, 40)
+    args = (Matrix(Symmetric(matrix_of(3))), [0.1, -0.2, 0.3], columns_of(3, n))
+    g, density = gradient_kernel(NormalColumns.upper; active = (:A, :m, :Y)), prepare(extract(NormalColumns.upper; want = :lp))
+    slopes = prepare(g)(args...)[2:4]
+    f(args...) = density(args...)
+    @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), 1:3)
+    theirs = ad_value_and_gradient_kernel(NormalColumns.upper, AutoEnzyme(); active = (:A, :m, :Y), want = :lp)(args...)
+    @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+    @test !occursin("squares_solved", string([r.source for r in g.graph.recipes]))
+end
+@testset "a normal density over few columns with many rows, and many of both" begin
+    ours, density = gradient_kernel(NormalColumns.upper; active = (:A, :m)), prepare(extract(NormalColumns.upper; want = :lp))
+    theirs = ad_value_and_gradient_kernel(NormalColumns.upper, AutoEnzyme(); active = (:A, :m), want = :lp)
+    f(args...) = density(args...)
+    for (d, n) in ((40, 10), (40, 200), (60, 150))
+        args = (Matrix(Symmetric(matrix_of(d))), columns_of(d, 1)[:], columns_of(d, n))
+        reusing = prepare_nonallocating(ours, args...)
+        slopes = reusing(args...)[2:3]
+        @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), 1:2)
+        @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs(args...)[2])))
+        @test allocated(reusing, args) == 0
+    end
+end
+@testset "a normal density over columns in 32 bits, and no printer: $n" for n in (2, 40)
+    args = (Matrix(Symmetric(matrix_of(3))), [0.1, -0.2, 0.3], columns_of(3, n))
+    g = gradient_kernel(NormalColumns.in_32; active = (:A, :m))
+    ours = prepare(g)(map(x -> Float32.(x), args)...)
+    @test map(typeof, Tuple(ours)) == (Float32, M32, Vector{Float32})
+    exact = prepare(gradient_kernel(NormalColumns.upper; active = (:A, :m)))(args...)
+    @test all(close_to(a, b; tolerance = 1e-5) for (a, b) in zip(Tuple(ours)[2:3], Tuple(exact)[2:3]))
+    @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
+    # A limit: the printer has no refusal here, it stops where `add_inverse!` meets its arrays.
+    @test_throws MethodError wgsl_source(g, map(x -> Float32.(x), args)...)
+end
+@testset "a normal density over no columns, with an infinite weight" begin
+    args = (Matrix(Symmetric(matrix_of(3))), [0.1, -0.2, 0.0], zeros(3, 0))
+    slopes = prepare(gradient_kernel(NormalColumns.weight_inside; active = (:A, :m)))(args...)[2:3]
+    @test slopes == (zeros(3, 3), zeros(3))
+end
+
+# `Z * Z'` is only multiplied by the inverse of the factor and never solved with, so its own
+# condition does not matter. The reference is the closed form in numbers of 256 bits.
+@testset "a normal density over columns, a covariance close to singular: $what" for (what, S) in (
+        "two rows alike" => [1.0 1-1e-10 0.3; 1-1e-10 1.0 0.3; 0.3 0.3 1.0],
+        "far apart in size" => [1e-12 3e-7 0.0; 3e-7 1.0 2e5; 0.0 2e5 1e12])
+    m, n = [0.1, -0.2, 0.3], 200
+    Y = m .+ cholesky(Symmetric(S)).L * columns_of(3, n)
+    R, inverse = big.(Y) .- big.(m), inv(big.(S))
+    whole = (inverse * R * R' * inverse - n * inverse) / 2
+    exact = ([i < j ? 2 * whole[i, j] : i == j ? whole[i, j] : big(0.0) for i in 1:3, j in 1:3], inverse * vec(sum(R; dims = 2)))
+    # Each entry in the size of its row and column, so that the small ones count too.
+    size_of = (sqrt.(diag(inverse) * diag(inverse)') .* n, sqrt.(diag(inverse)) .* n)
+    off(slopes) = [Float64(maximum(abs.(slopes[k] .- exact[k]) ./ size_of[k])) for k in 1:2]
+    kernel = NormalColumns.upper
+    ours = off(prepare(gradient_kernel(kernel; active = (:A, :m)))(S, m, Y)[2:3])
+    theirs = off(Tuple(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m), want = :lp)(S, m, Y)[2]))
+    @test all(ours .<= 10 .* max.(theirs, eps()))
+end
