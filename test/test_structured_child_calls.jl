@@ -673,7 +673,22 @@ end
     result = x > 0 ? arg_scaled(x; s = y) : arg_chained(y)
 end
 @kernel args_loop(x::Float64, y::Float64) = begin
-    result = sum([arg_scaled(t; s = y) + arg_optional(t) for t in (x, y)])
+    v = [x, y]
+    result = sum([arg_scaled(t; s = y) + arg_optional(t) for t in v])
+end
+# The function of a `do` block is the first argument.
+@kernel arg_applied(f, x; s = 2.0) = begin
+    out = s * f(x)
+end
+@kernel args_do(x::Float64, y::Float64) = begin
+    given = arg_applied(x; s = y) do v
+        w = v * y
+        w + 1
+    end
+    omitted = arg_applied(y) do v
+        v + x
+    end
+    result = given + omitted
 end
 @kernel args_scan(x::Float64, y::Float64) = begin
     v = [x, y]
@@ -707,6 +722,8 @@ const ARGUMENT_CASES = (
     (:args_arm, args_arm, (x, y) -> x > 0 ? x * y : 2(y + 1)^2,
      (x, y) -> x > 0 ? (y, x) : (0.0, 4(y + 1))),
     (:args_loop, args_loop, (x, y) -> (x + y) * (y + 3), (x, y) -> (y + 3, x + 2y + 3)),
+    (:args_do, args_do, (x, y) -> y * (x * y + 1) + 2(x + y),
+     (x, y) -> (y^2 + 2, 2x * y + 3)),
     (:args_scan, args_scan, (x, y) -> 10x + 5y, (x, y) -> (10.0, 5.0)),
     (:args_built, args_built, (x, y) -> 2(x + 1)^2 * y, (x, y) -> (4(x + 1) * y, 2(x + 1)^2)),
 )
@@ -777,6 +794,16 @@ const ARGUMENT_POINTS = [(1.0, 2.0), (-3.0, 4.0)]
         result = arg_scaled.(xs; s = 3.0)
     end)
     @test dotted([1.0, -2.0]) == [3.0, -6.0]
+end
+
+@testset "a child's call with a `do` block in a branch" begin
+    @kernel args_do_arm(x::Float64, y::Float64) = begin
+        result = x > 0 ? arg_applied(y; s = x) do v
+            v + 1
+        end : arg_applied(v -> v - 1, y)
+    end
+    @test prepare(args_do_arm)(3.0, 4.0) == 15.0
+    @test prepare(args_do_arm)(-3.0, 4.0) == 6.0
 end
 
 @testset "a child's call that Julia would refuse is refused where it is written" begin
@@ -877,6 +904,8 @@ end
 
 @testset "JavaScript and JAX values of a child's keywords, defaults and splats" begin
     for (name, spec, reference, _) in ARGUMENT_CASES
+        # `js_source` takes no function as an argument of a child.
+        name === :args_do && continue
         source = ReactiveKernels.js_source(spec; want=:result)
         if ReactiveKernelsJS.default_node() === nothing
             @test_skip "Node is needed"

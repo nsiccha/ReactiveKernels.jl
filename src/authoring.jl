@@ -2413,6 +2413,12 @@ function _kernel_place_argument!(positional::Vector{Any}, arg)
     positional
 end
 
+# `f(x; s = 2) do v … end` is `f(v -> …, x; s = 2)`, as in Julia.
+function _kernel_do_call(call::Expr, block)
+    at = length(call.args) > 1 && Meta.isexpr(call.args[2], :parameters) ? 2 : 1
+    Expr(:call, call.args[1:at]..., block, call.args[at+1:end]...)
+end
+
 # The positional arguments of a call, its keywords' names and values, and
 # whether a splat is left, whose length or names only the running program knows.
 function _kernel_call_arguments(arguments)
@@ -2870,6 +2876,8 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         if _kernel_call_binding(mod, call, locals) in (plate, scan)
             return ex, nothing
         end
+        _kernel_called_spec(call, mod, locals, nested_specs, scoped) === nothing ||
+            (ex = _kernel_do_call(call, ex.args[2]))
     end
 
     # `object(owner_args...).endpoint(endpoint_args...)` is source-level graph
