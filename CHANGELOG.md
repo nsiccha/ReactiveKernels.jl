@@ -30,6 +30,10 @@ are recorded in the git history only.
   for a `plate` in the condition of a branch. JAX, C++, JavaScript and shaders take it too.
   Only a shader refuses a `plate` in the cell of another one there. The documentation of
   `@kernel` says when an arm should be a kernel of its own instead.
+- **Fixed:** a function written as `g(s) = sum(plate(x) do v; v * s; end)` inside of a kernel
+  uses its own `s`. If the kernel had an input `s` too, it read that one and gave a wrong value
+  without an error. The same holds for `g(p) = sum(p)` where `p` is also a `plate`. An `@node`
+  in such a function is refused now, as it was in `function g(s) … end`.
 
 ## 0.2.330
 

@@ -6121,25 +6121,27 @@ function _kernel_resolve_binding(mod::Module, callee)
     end
 end
 
-# Heads under which lifting an `@node` OUT would change semantics: either CONTROL-
+# Code from which lifting an `@node` OUT would change semantics: either CONTROL-
 # DEPENDENT (branch/loop — the node would become unconditional in the static graph) or
 # a DEFERRED/LEXICAL scope (lambda/function/do/let/quote — the node would escape a local
 # binding it references, an accidental capture). A genuine `@node` beneath any of these
 # is rejected, never silently hoisted. (Syntactic only — no Julia IR inference.)
-_kernel_is_nonstraight_head(h) =
-    h in (:if, :(&&), :(||), :for, :while, :comprehension, :generator, :try,
-          :(->), :function, :do, :let, :quote)
+_kernel_is_nonstraight(ex::Expr) = _kernel_is_scope_expr(ex) || ex.head in (:if, :(&&), :(||), :quote)
 
 # The names that the straight-line code of `ex` assigns or, with `deep`, that any part of it binds: parameters
 # and loop variables too. A name counts as often as it is bound. `label`: `ex` stands in a tuple, `(k = 1,)`.
 function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = false)
     ex isa Expr || return out
     ex.head in (:quote, :inert) && return out
-    deep || !(_kernel_is_nonstraight_head(ex.head)) || return out
     bound = Set{Symbol}()
+    if !deep && _kernel_is_nonstraight(ex)
+        # The name of a function is set where the function stands.
+        ex.head in (:function, :(=)) && _kernel_function_name!(bound, ex.args[1])
+        return append!(out, bound)
+    end
     if ex.head === :(=) ? !label : _plan_update_head(ex.head)
         _kernel_assignment_names!(bound, ex.args[1])
-        deep && Meta.isexpr(ex.args[1], (:call, :where)) && _kernel_function_parameters!(bound, ex.args[1])
+        deep && _kernel_is_method_signature(ex.args[1]) && _kernel_function_parameters!(bound, ex.args[1])
     elseif ex.head in (:(->), :function)
         _kernel_function_parameters!(bound, ex.args[1])
     elseif ex.head === :try && ex.args[2] isa Symbol
@@ -6177,7 +6179,7 @@ function _kernel_lifted_parts!(parts::Vector{Any}, ex, mod, locals)
         push!(parts, ex.args[end])
         return parts
     end
-    _kernel_is_nonstraight_head(ex.head) || _each(a -> _kernel_lifted_parts!(parts, a, mod, locals), ex.args)
+    _kernel_is_nonstraight(ex) || _each(a -> _kernel_lifted_parts!(parts, a, mod, locals), ex.args)
     parts
 end
 
@@ -6262,7 +6264,8 @@ function _kernel_plain_steps(steps, mod, names, locals)
 end
 # Whether a function in `ex` reads one of `names`. The cells of a `plate` are computed where it stands.
 _kernel_function_reads(ex, names, mod, locals) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (ex.head in (:(->), :function) ? !isempty(_kernel_free_ports(ex, names)) :
+    (ex.head in (:(->), :function) || ex.head === :(=) && _kernel_is_method_signature(ex.args[1]) ?
+        !isempty(_kernel_free_ports(ex, names)) :
      Meta.isexpr(ex, :do, 2) && _kernel_call_binding(mod, ex.args[1], locals) === plate ?
         _kernel_function_reads(ex.args[1], names, mod, locals) :
      _any_of(a -> _kernel_function_reads(a, names, mod, locals), ex.args))
@@ -6300,7 +6303,7 @@ function _kernel_lift_nodes(block, mod)
                 return Expr(x.head, Any[rewrite(a, straight) for a in x.args]...)
             end
         end
-        sub = _kernel_is_nonstraight_head(x.head) ? false : straight
+        sub = _kernel_is_nonstraight(x) ? false : straight
         Expr(x.head, Any[rewrite(a, sub) for a in x.args]...)
     end
     for statement in block.args
@@ -6348,7 +6351,7 @@ function _kernel_lift_plate_expressions(statements, mod, locals)
                 # The condition runs whenever the statement does.
                 return Expr(ex.head, rewrite(ex.args[1]), Any[deferred(a) for a in ex.args[2:end]]...)
             end
-            _kernel_is_nonstraight_head(ex.head) && return deferred(ex)
+            _kernel_is_nonstraight(ex) && return deferred(ex)
             Expr(ex.head, (rewrite(arg) for arg in ex.args)...)
         end
         rewritten = if statement isa Expr && statement.head === :(=)
@@ -6410,7 +6413,7 @@ function _kernel_lift_plate_folds(statements, mod, locals)
         ex isa Expr || return
         f = fold_function(ex)
         f === nothing || push!(get!(Set{Any}, folds, last(ex.args)::Symbol), f)
-        _kernel_is_nonstraight_head(ex.head) && return
+        _kernel_is_nonstraight(ex) && return
         foreach(collect!, ex.args)
     end
     for st in statements
@@ -6443,7 +6446,7 @@ function _kernel_lift_plate_folds(statements, mod, locals)
                 end
                 return name
             end
-            _kernel_is_nonstraight_head(ex.head) && return ex
+            _kernel_is_nonstraight(ex) && return ex
             Expr(ex.head, (rewrite(arg) for arg in ex.args)...)
         end
         rewritten = assignment(st) ?

@@ -113,6 +113,12 @@ end
     refused("f", :(begin f = v -> v * k; k = 2.0; sum(plate(x) do v; f(v) end) end))
     # A block inside of a call.
     refused("k", :(sum(begin k = 2.0; plate(x) do v; k * v end end)))
+    refused("g", :(begin g(v) = v * k; sum(plate(x) do v; g(v) end) end))
+    refused("g", :(begin function g(v) v * k end; sum(plate(x) do v; g(v) end) end))
+    for body in (:(begin g(k) = @node(2k); g(1.0) end), :(begin function g(k) @node(2k) end; g(1.0) end))
+        kernel = :(refused(k::Float64) = begin total = $body end)
+        @test_throws "straight-line" macroexpand(PlateInBlocks, :(@kernel $kernel))
+    end
 end
 
 module PlateInBranches
@@ -171,6 +177,36 @@ end
         end) : a
     end
 end
+# A function's parameter has the name of an input or of a `plate`, in each form of a function.
+@kernel functions(x::V, a::Float64) = begin
+    p = plate(x) do v
+        v * a
+    end
+    short = begin
+        g(a) = sum(plate(x) do v
+            v * a
+        end)
+        g(2.0) + g(3.0)
+    end
+    typed = begin
+        g(a::Float64)::Float64 = sum(plate(x) do v
+            v * a
+        end)
+        g(2.0) + g(3.0)
+    end
+    long = begin
+        function g(a)
+            sum(plate(x) do v
+                v * a
+            end)
+        end
+        g(2.0) + g(3.0)
+    end
+    total = begin
+        g(p) = sum(p)
+        g([1.0, 1.0]) + sum(p)
+    end
+end
 # A name that the code itself gives to something else.
 @kernel own(x::V, a::Float64) = begin
     y = a > 0 ? (let plate = (f, z) -> -1.0
@@ -191,6 +227,7 @@ end
     @test_throws "must not run" prepare(P.arms; want = :chain)(x, 3.0)
     @test results(P.condition, x, 1.0) == [6.0]
     @test results(P.condition, x, -1.0) == [-1.0]
+    @test [prepare(P.functions; want)(x, 100.0) for want in (:short, :typed, :long, :total)] == [15.0, 15.0, 15.0, 302.0]
     @test results(P.turns, x, 3) == [18.0, [3.0, 6.0, 9.0]]
     @test results(P.inside, x, 7.0) == [[7.0, 6.0]]
     @test results(P.own, x, 1.0) == [-1.0]
