@@ -647,11 +647,12 @@ end
 
 @testset "the last digits of a value that is a bare sum" begin
     # It is added up in the loop over the entries, the kernel's own value after that loop. With
-    # 100 numbers the two differed in 46 % of 3,000 sets, with 3 and with 10 in none. The mean
+    # 100 numbers the two differed in 46 % of 3,000 sets, with 3 and with 10 in none; where the
+    # processor adds 2 numbers at a time and not 4, they can differ from 5 numbers on. The mean
     # error with 100, 1,000 and 100,000 numbers was 0.36, 0.73 and 0.92 `eps`, 0.31, 0.66 and
     # 0.24 for the kernel's own value and 0.34, 0.68 and 1.33 for Enzyme's.
     g = gradient_kernel(ShorterBare.roots; active = :q)
-    for (n, sets, limit) in ((10, 20, 0), (100, 20, 3), (1000, 20, 4), (100_000, 5, 8))
+    for (n, sets, limit) in ((3, 20, 0), (10, 20, 3), (100, 20, 3), (1000, 20, 4), (100_000, 5, 8))
         f, kernel = prepare_nonallocating(g, ones(n)), prepare_nonallocating(ShorterBare.roots, ones(n); want = :lp)
         for k in 1:sets
             q = [5.1 + 5sin(0.7i * k + k) for i in 1:n]

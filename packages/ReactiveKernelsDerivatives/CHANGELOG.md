@@ -23,12 +23,14 @@
   Enzyme's is 0.40, 0.49 and 4.9.
 - The value beside the gradient can differ from the kernel's own value in the last digits
   where it is a bare `sum(x)`, as in `lp = sum(x)`: it is now added up in the loop over the
-  entries, the kernel's own value after that loop. The two differed in none of 3,000
-  cases with 10 numbers and in 46 % with 100. The value beside the gradient is a little
-  less exact. With 100, 1,000 and 100,000 numbers its mean error is 0.36, 0.73 and 0.92
-  `eps`, and 99 % of the cases are below 1.1, 2.2 and 3.2. For the kernel's own value the
-  means are 0.31, 0.66 and 0.24, and the marks 0.9, 2.0 and 0.7. For Enzyme's they are
-  0.34, 0.68 and 1.3, and 1.1, 2.2 and 4.2.
+  entries, the kernel's own value after that loop. From how many numbers on the two can
+  differ, and which is the more exact, depends on how many numbers the processor adds at a
+  time. On ours, which adds 4, they differed in none of 3,000 cases with 10 numbers and in
+  46 % with 100, and the value beside the gradient is a little less exact. With 100,
+  1,000 and 100,000 numbers its mean error is 0.36, 0.73 and 0.92 `eps`, and 99 % of the
+  cases are below 1.1, 2.2 and 3.2. For the kernel's own value the means are 0.31, 0.66
+  and 0.24, and the marks 0.9, 2.0 and 0.7. For Enzyme's they are 0.34, 0.68 and 1.3, and
+  1.1, 2.2 and 4.2.
 - **Faster:** a slope that is divided by a fixed number, as by the 0.8 of
   `(y .- mu) ./ 0.8`, is multiplied by its reciprocal. The value keeps the division. The
   last digit of such a slope can differ from the division's and from Enzyme's. Each such
