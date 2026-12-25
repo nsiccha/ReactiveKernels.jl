@@ -7,7 +7,8 @@ using ReactiveKernels, Test
 include("jax_python.jl")
 
 # The first two take the branch `x[1] > 0`, the others do not; the last has no entry above 0.
-const INPUTS = ([1.0, 2.0, 4.0], [0.5, 2.5, 4.0, 3.5, 0.75], [-0.5, 2.5, 4.0], [-1.0, -2.0, -3.0])
+# No entry is at a limit such as `x .> 1`, where the length jumps and there is no derivative.
+const INPUTS = ([0.9, 2.1, 4.1], [0.6, 2.4, 4.1, 3.4, 0.8], [-0.4, 2.4, 4.1], [-0.9, -2.1, -3.1])
 
 const BRANCHES = [
     :narrowed => :(let v = x[x .> 0]; if x[1] > 0; v = x[x .> 1]; end; sum(v) + length(v) end),
