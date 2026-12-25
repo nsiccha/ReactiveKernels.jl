@@ -122,12 +122,40 @@
   `log(p) - log1p(-p)` with `p = logistic(x)`, and with `simplify = false` that of
   `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
   `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
-  value is finite. `logsumexp(x)` of a whole array is taken now.
+  value is finite. `logsumexp(x)` of a whole array is taken now. Where all entries of
+  a `logsumexp` are `-Inf`, with or without `dims`, each hands on 0, as with Enzyme: the
+  slopes were `NaN`, also where the density is finite, as with a state of a hidden Markov
+  model that nothing leads to yet. An entry of `Inf` hands on 1. If there are two, both
+  do, and with Enzyme only the first.
 - `_student_log1p(nu, exp(x))`, a Student prior on a scale, had the value `Inf` and the slope
   `NaN` beside a finite kernel from `x = 710` on. It now follows the core's function of `x`.
   So does `_student_log1p(nu, (exp(x) - c) / s)` where `c` is written as 0; with a `c` that
   is an input, it is as before. `student_t(nu, 0.0, s).logpdf(exp(x))` is finite beside its
   gradient there, while the kernel alone gives `-Inf`.
+- `hcat` and `vcat` of numbers, vectors, rows and matrices, also of triangles, and also
+  written `[a; b]` and `[a b]`, and `permutedims` of a vector or a matrix. `[a b; c d]`
+  and `vcat(xs...)` are still refused, and so are `hcat` and `vcat` that give a sparse
+  array. `permutedims` of a vector shows the memory of that vector, so a write into the
+  vector after it is refused.
+- `maximum` and `minimum` of an array and with `dims = 1` or `2`, also with a function,
+  and `cumsum` of a vector and with `dims`. The slope of an extremum goes to its entry.
+  Of several equal ones it is the first for `maximum` and the last for `minimum`, as with
+  Enzyme. Of no entries, `maximum(abs, x)` and `maximum(abs2, x)` are 0, as in Julia; the
+  others throw the error that Julia throws.
+- A loop or a `scan` may run over `eachcol(A)` or `eachrow(A)`, also where the gradient
+  flows through `A`, read `eachrow(A)[k]`, and run over the entries of such a row. Nothing
+  is copied. A write into such a row, or into `A` while a row is there, is refused, and so
+  is a branch that gives `eachrow(A)`.
+- A plate may run over `eachcol(A)` or `eachrow(A)` of a matrix that the gradient flows
+  through. A cell can compute elementwise with its column, read an entry of it, take its
+  `sum`, `dot`, `maximum`, `minimum` or `logsumexp`, and call a law of it, as in
+  `categorical_logit(column).logpdf(class)`, or with a dot a law of its entries, as in
+  `normal(m, s).logpdf.(column)`. The steps run over the whole matrix at once,
+  and where a cell decides a branch for itself, over one column after the other.
+- The number of passes of a loop may come from the size of a `reshape(x, m, n)` whose
+  entries depend on `active`. Only the numbers `m` and `n` say how many there are.
+  A number of passes that depends on `active` is now refused also where the size stands
+  in a tuple, as in `zeros((n, 1))` or `reshape(x, (:, 1))`.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed

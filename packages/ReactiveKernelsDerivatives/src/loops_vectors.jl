@@ -273,7 +273,7 @@ end
 function is_costly(b::Builder, made, a)
     s = a isa Symbol ? get(made, a, nothing) : nothing
     s isa Statement && is_array(b.types[a]) || return false
-    any(f -> f === s.f, AGAIN) || s.f in (getindex, copy, identity, vec, of_kind, with_one_size, with_rows_of, with_columns_of, muladd) ||
+    any(f -> f === s.f, AGAIN) || s.f in (getindex, view, copy, identity, vec, of_kind, with_one_size, with_rows_of, with_columns_of, muladd) ||
         return true
     any(x -> is_costly(b, made, x), s.args)
 end

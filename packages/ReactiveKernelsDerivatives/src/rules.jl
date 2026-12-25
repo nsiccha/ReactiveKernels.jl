@@ -38,6 +38,10 @@ quiet(b::Builder, forward::Bool = true) = Builder(b.mod, b.types, Set{Symbol}(),
 
 "The call `rule(args...)` of an owned rule into which a gradient flows, with a dot or without."
 function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any}, dotted::Bool)
+    if any(a -> a isa Column, args)
+        dotted || refuse(show_call(ref, false), " of a column in the cell of a plate")
+        return column_like(b, ruled!(b, rule, ref, beside_columns!(b, ref, args), true), args)
+    end
     # In the cell of a plate: over the arrays that have an entry for each cell.
     if any(a -> a isa Each, args)
         only_numbers(b, ref, args)
