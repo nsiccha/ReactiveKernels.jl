@@ -348,6 +348,19 @@ end
     return alone
 end
 
+# A part of a vector under a dot, alone, beside a vector, in a store into the vector it
+# is part of, and beside a matrix, and whether it has entries.
+@kernel js_views_under_dots(x, a, y, A) = begin
+    part = view(x, a:length(x))
+    alone = 2 .* part .+ 1
+    beside = part .- y .* part
+    stored = (w = copy(x); w .= view(w, 1:length(w)) .- w ./ 2; w)
+    spread = A .* view(y, 1:size(A, 1))
+    folded = sum(abs2.(part))
+    none = isempty(part)
+    return alone
+end
+
 # A tuple predicate that may not return a `Bool` is refused, naming it.
 js_not_bool(x) = all(v -> v > 0 ? true : nothing, (x, x))
 @kernel js_tuple_not_bool(x) = begin
@@ -480,6 +493,15 @@ const CASES = [
       ([1.0 2.0; 3.0 4.0], 1, 2, [3.0]),         # x is repeated, but the store does not fit
       ([1.0 2.0; 3.0 4.0], 1, 3, [1.0, 2.0]),    # view(A, :, 3): a BoundsError
       (zeros(0, 2), 1, 1, Float64[])]),          # view(A, 1, :): a BoundsError
+    (:js_views_under_dots, js_views_under_dots, (:x, :a, :y, :A), (:alone, :beside, :stored, :spread, :folded, :none),
+     (; x = V, a = Int, y = V, A = M),
+     [([1.0, -2.0, 0.5, NaN], 2, [3.0, -1.0, 0.25], [1.0 2.0; 3.0 -4.0]), ([-0.5, 4.0], 2, [2.0], [1.5 -0.0]),
+      ([1.0, 2.0], 3, Float64[], zeros(0, 2)),   # 3:2 has no entries
+      (Float64[], 1, Float64[], zeros(0, 0)),
+      ([1.0, 2.0], 7, Float64[], zeros(0, 1)),   # 7:6 has none either
+      ([1.0, 2.0], 0, [1.0, 2.0, 3.0], zeros(0, 1)),   # view(x, 0:2): a BoundsError
+      ([1.0, 2.0, 3.0], 2, [1.0, 2.0, 3.0], zeros(0, 1)),   # two entries beside three
+      ([1.0, 2.0], 1, [1.0, 2.0], ones(3, 1))]),   # view(y, 1:3): a BoundsError
     (:js_cell_destructuring, js_cell_destructuring, (:xs, :ys, :w),
      (:products, :spans, :named, :firsts, :dropped, :shared), (; xs = V, ys = V, w = V),
      [([0.5, 1.0, -2.0], [1.0, 0.0, 3.0], [1.0, -2.0]), (Float64[], Float64[], Float64[]),
