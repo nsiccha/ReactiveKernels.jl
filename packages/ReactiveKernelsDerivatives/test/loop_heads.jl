@@ -15,6 +15,9 @@ half(c::Float64) = c / 2
 bend(v, c::Int) = v^2 + c
 bend(v, c::Float64) = v^2 - c
 add(a, b) = a + b
+first_of((c, v)::Tuple{Int,Float64}) = v^2 + c
+first_of((c, v)::Tuple{Float64,Float64}) = v^2 - c
+earlier_entry(z, t) = z[t]
 "A row of the table: the statement `source` over `q`, `y` and `n = length(y)`, and what a refusal of it says."
 function row!(name, source, refusal = nothing)
     kernel, plain = Symbol(name, :_kernel), Symbol(name, :_plain)
@@ -115,6 +118,8 @@ row!(:three_factors_of_64_bits, passes(:(c = 1), :(v = q), :(s += 2 * c * v; c =
 row!(:without_a_sign, passes(:(c = 1), :(v = q), :(s += (c - 2) * v; c = 0x0000000000000001)), ANOTHER_TYPE(Int, UInt64))
 row!(:another_method, passes(:(c = 3), :(v = q), :(s += half(c) * v; c = 3.0)), ANOTHER_TYPE(Int, Float64))
 row!(:another_method_for_what_moves, passes(:(c = 3), :(v = q), :(s += bend(v, c); c = 3.0)), ANOTHER_TYPE(Int, Float64))
+row!(:another_method_for_a_tuple, passes(:(c = 3), :(v = q), :(s += first_of((c, v)); c = 3.0)), ANOTHER_TYPE(Int, Float64))
+row!(:from_a_byte_without_a_pass, passes(:(c = 0x00), :(v = q[1:0]), :(c += v; s += c)), ANOTHER_TYPE(UInt8, Float64))
 row!(:the_same_method, passes(:(c = 0), :(v = q), :(c = add(c, v); s += add(v, c)^2)))
 row!(:the_same_number, passes(:(c = 3), :(v = q), :(s += ifelse(c === 3, v, 2v); c = 3.0)), ANOTHER_TYPE(Int, Float64))
 row!(:the_type_itself, passes(:(c = 3), :(v = q), :(s += (typeof(c) === Int ? 1.0 : 2.0) * v; c = 3.0)), ANOTHER_TYPE(Int, Float64))
@@ -131,6 +136,10 @@ row!(:from_a_byte, passes(:(c = 0xff), :(v = q), :(c = (c + 0x01) * 1.0; s += c 
 row!(:from_false, passes(:(c = false), :(v = q), :(s += v + c * Inf; c = c * 1)), ANOTHER_TYPE(Bool, Int))
 row!(:to_a_byte, passes(:(c = 1.0), :(v = q), :(s += (c + 0xff) * v; c = 0x01)), ANOTHER_TYPE(Float64, UInt8))
 row!(:to_32_bits, passes(:(c = 1.0), :(v = q), :(s += c * 1.0f30 * 1.0f30 / 1.0e60 * v; c = 1.0f0)), ANOTHER_TYPE(Float64, Float32))
+
+# A function that is given an array does not hold it afterwards.
+row!(:written_after_a_call, :(begin z = zeros(n + 1); z[1] = q[1]; for t in 1:n; z[t+1] = earlier_entry(z, t) * y[t]; z[t+1] += q[1]; end; sum(z) end))
+row!(:written_after_a_type, :(begin z = zeros(n + 1); for t in 1:n; z[t] = q[1] * one(eltype(z)); z[t] += y[t]^2; end; sum(z) end))
 
 # --- assignments inside of others -----------------------------------------------------------
 row!(:value_before_its_type, :(begin a = (b::Float32 = q[1] / 3); s = 0.0; for i in 1:n; s += a * i; end; s + b * 0 end))

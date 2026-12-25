@@ -451,7 +451,7 @@ Note that the call `f(args...)` was written for the types of `args` and has left
 says so: `typeof(x)`, and a function that is taken apart, of which these types pick the method.
 """
 function note_types!(b::Builder, f, args, dotted::Bool)
-    any(a -> a isa Symbol, args) || return
+    any(a -> any(x -> x isa Symbol, pieces(a)), args) || return
     mark = fresh!(b, :types)
     b.types[mark] = Nothing
     b.definitions[mark] = Statement(mark, ByType(f, dotted), GlobalRef(@__MODULE__, :ByType), Any[args...], false)
@@ -462,9 +462,10 @@ struct ByType
 end
 "Whether a call that was written for the types of its operands is another one for those in `narrow`."
 goes_by_type(b::Builder, narrow) = any(values(b.definitions)) do d
-    d isa Statement && d.f isa ByType && any(a -> haskey(narrow, a), d.args) || return false
+    d isa Statement && d.f isa ByType && any(a -> any(x -> haskey(narrow, x), pieces(a)), d.args) || return false
     f = d.f.f
-    f in (typeof, eltype) && return true
+    # Of a tuple with such a number no type is made up here.
+    (f in (typeof, eltype) || any(a -> !(a isa Symbol) && any(x -> haskey(narrow, x), pieces(a)), d.args)) && return true
     entry(T) = d.f.dotted && T <: AbstractArray ? eltype(T) : T
     of(type) = Base._which(Tuple{Core.Typeof(f),(entry(type(a)) for a in d.args)...}; raise = false)
     now, then = of(a -> get(narrow, a, atom_type(b, a))), of(a -> atom_type(b, a))
@@ -674,6 +675,8 @@ function own_array(b::Builder, name, array; but = nothing)
 end
 function shows_nowhere(b::Builder, name, array; but = nothing)
     for (other, d) in b.definitions
+        # A note about types holds no array.
+        d isa Statement && d.f isa ByType && continue
         other === but && continue
         # A view shares its memory, and what it shows changes with this write.
         reads = d isa Statement ? array in d.args : d isa Written ? array in names_read((d,)) :
