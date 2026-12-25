@@ -1990,7 +1990,7 @@ end
 # plate's. The cell reads its own position's.
 function _partial_cell_recipe(g, recipe, known, rewrites, one_object::Set{ValueId}, context)
     cell = recipe.op::_AuthoredPlateCellOp
-    inputs = Tuple(recipe.inputs[k] for k in 2:length(recipe.inputs))
+    inputs = _tuple(recipe.inputs[k] for k in 2:length(recipe.inputs))
     plate = Recipe(recipe.id, inputs, recipe.outputs, cell.plate, recipe.cost, nothing,
                    recipe.effectful, recipe.source)
     specialized = _partial_plate_recipe(g, plate, known, cell.plate, rewrites, one_object,
