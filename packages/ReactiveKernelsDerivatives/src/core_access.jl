@@ -169,6 +169,24 @@ pure_nothrow(f, types) = RK._plate_pure_nothrow(f, Tuple{types...})
 result_type(r::Recipe, types) = recipe_kind(r) === :plate ? RK._plate_contract_output_type(r.op, types) :
     Base.promote_op(r.op, types...)
 
+# Where the slope of `y = f(args...)` is infinite or `0 / 0` though `y` is finite, Enzyme
+# lets the entry add 0 for the functions here, and so do these. Where Enzyme's is not finite
+# either, as for `cbrt` and `asin`, the table's stays. A name stands for the function of Base
+# or LogExpFunctions and for its twin in NaNMath: the table has no others.
+function finite_partials(f, y, args, partials)
+    name = f isa Function ? nameof(f) : :none
+    if name in (:sqrt, :acosh, :asech, :xlogx)
+        root = name === :xlogx ? only(args) : y
+        return Any[:($unless_zero($slope, $root)) for slope in partials]
+    end
+    name === :hypot && return Any[:($x / ifelse($y == 0, 1, $y)) for x in args]
+    name in (:^, :pow) || return partials
+    x, k = args
+    k isa Number && return iszero(k) ? Any[0, partials[2]] : partials
+    # The table's are `NaN` for `0^0`, and the one in the exponent for every power of 0.
+    Any[:($k * ifelse($k != 0, $f($x, $k - 1), 0)), :($by_exponent($x, $k, $y))]
+end
+
 """
     scalar_partials(f, result, args) -> Vector or nothing
 
@@ -181,10 +199,7 @@ function scalar_partials(f, result::Symbol, args::Vector{Any})
     # The table's `signbit` has no JavaScript.
     f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
     try
-        partials = RK._pr_partials(f, result, args)
-        # The table's is `NaN` for every power of 0.
-        f === (^) && args[2] isa Symbol && (partials[2] = :($by_exponent($(args[1]), $(args[2]), $result)))
-        partials
+        finite_partials(f, result, args, RK._pr_partials(f, result, args))
     catch e
         e isa RK._PRIneligible || rethrow()
         nothing

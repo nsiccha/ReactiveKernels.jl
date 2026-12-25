@@ -9,6 +9,7 @@ using Test
     include("parts.jl")
     include("repeated.jl")
     include("plates.jl")
+    include("roots.jl")
     include("rules.jl")
     include("shorter.jl")
     include("softplus.jl")

@@ -229,6 +229,12 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
         return side === nothing ? nothing :
             is_zero(y) ? select!(b, T, condition, side, y) : select!(b, T, condition, x, side)
     end
+    if Meta.isexpr(p, :call) && p.args[1] === unless_zero
+        # Around the product, as `c` can be infinite there. Later factors meet it as a number.
+        side = scaled!(b, T, c, p.args[2], rule)
+        return side === nothing ? nothing :
+            over_entries!(b, unless_zero, side isa Number ? T(side) : side, partial!(b, T, p.args[3], rule))
+    end
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
     end
@@ -408,6 +414,7 @@ function counted_by(b::Builder, c)
     is_sum(s) && return write!(b, length, rows(b, last(s.args)))
     s.f === unless_empty && return s.args[2]
     s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args))
+    s.f === unless_zero && return counted_by(b, first(s.args))
     s.f in (*, /) && length(s.args) == 2 || return nothing
     known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
@@ -429,6 +436,7 @@ function zero_without_entries(b::Builder, c, count)
     is_sum(s) && return rows(b, last(s.args)) === rows_counted(b, count)
     s.f === unless_empty && return rows_counted(b, s.args[2]) === rows_counted(b, count)
     s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
+    s.f === unless_zero && return zero_without_entries(b, first(s.args), count)
     s.f in (*, /) && length(s.args) == 2 || return false
     known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
