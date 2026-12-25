@@ -69,6 +69,14 @@ end
         @test_throws DomainError prepare(before; want)([0.5, -1.0], 1)
         @test_throws BoundsError prepare(before; want)([0.5, 1.0], 3)
     end
+    own = gradient_kernel(In64.lines_of_their_own; active = :q)
+    @test prepare(own)([0.5, 1.0], 0) == (1.0, [2.0, 0.0])
+    for want in ((:lp, :q_bar), :q_bar), (q, k) in (([0.5, -1.0], 0), ([0.5, 1.0], -1))
+        @test_throws DomainError prepare(own; want)(q, k)
+    end
+    nested = prepare(gradient_kernel(In64.third_in_an_arm; active = :q))
+    @test nested([1.0, 2.0], 0) == (1.0, [1.0, 0.0])
+    @test nested([1.0, 2.0, 3.0], 1) == (6.0, [0.0, 0.0, 2.0])
     # In 32 bits 50_000^2 is -1794967296.
     @test prepare(gradient_kernel(In64.whole_numbers; active = :q))([0.5, 3.0], Int32(50_000)) == (1.25e9, [2.5e9, 0.0])
     arrays = prepare(gradient_kernel(In64.arrays_in_arms; active = :q))
@@ -105,6 +113,7 @@ end
 
 @testset "branches: refused by name" begin
     @test_throws "`push!` changes what it is given" gradient_kernel(In64.prints_nobody_reads; active = :q)
+    @test_throws "the result of `println.` is not used" gradient_kernel(In64.prints_every_entry; active = :q)
     @test_throws "`only_here` is not set in every arm" gradient_kernel(In64.not_in_every_arm; active = :q)
     @test_throws "`s` is a Float64 after one arm" gradient_kernel(In64.of_two_types; active = :q)
 end

@@ -70,19 +70,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         foreach(a -> Meta.isexpr(a, :(=), 2) && lower!(b, s, a), args)
         nothing
     elseif head === :let
-        inside = copy(s)
-        bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
-        foreach(a -> lower!(b, inside, a), bindings)
-        # What the head of the `let` binds or its body declares `local` is new.
-        # Any other name of the outside is the same variable inside.
-        declared = local_names!(Set{Symbol}(), args[2])
-        foreach(name -> inside.names[name] = NOT_SET, declared)
-        own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
-        result = lower!(b, inside, args[2])
-        for (name, value) in inside.names
-            haskey(s.names, name) && !(name in own) && (s.names[name] = value)
-        end
-        result
+        lower_let!(lower!, b, s, args)
     elseif head === :(::) && length(args) == 2
         lower!(b, s, args[1])
     elseif head === :if || head === :elseif
@@ -121,6 +109,23 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     else
         refuse("`", ex, "` (", head, ")")
     end
+end
+
+# A `let`, whose body `lower_body!` lowers: for its value, or as a line of its own.
+function lower_let!(lower_body!, b::Builder, s::Scope, args)
+    inside = copy(s)
+    bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
+    foreach(a -> lower!(b, inside, a), bindings)
+    # What the head of the `let` binds or its body declares `local` is new.
+    # Any other name of the outside is the same variable inside.
+    declared = local_names!(Set{Symbol}(), args[2])
+    foreach(name -> inside.names[name] = NOT_SET, declared)
+    own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
+    result = lower_body!(b, inside, args[2])
+    for (name, value) in inside.names
+        haskey(s.names, name) && !(name in own) && (s.names[name] = value)
+    end
+    result
 end
 
 module_of(s::Scope, x) = nothing
