@@ -208,6 +208,53 @@ end
     end
 end
 
+# A vector inside a record of the row: `prepare_data` returns the list of such rows.
+const Deep = @NamedTuple{a::Int, inner::@NamedTuple{p::Vector{Float64}, q::Float64}}
+@traceable deep_value(r, x) = x * r.a + sum(r.inner.p) * r.inner.q
+@traceable deep_list(rows) = [deep_value(r, 1.0) for r in rows]
+@traceable deep_second(x, rows) = x * rows[2].inner.p[3]
+@traceable deep_loop(x, rows) = (s = 0.0; for r in rows; s += deep_value(r, x); end; s)
+@kernel deep_fixed(x::Float64, rows::Vector{Deep}) = begin
+    total = x * rows[1].inner.q + deep_value(first(rows), x) + deep_second(x, rows)
+end
+@kernel deep_prepared(x::Float64, rows::Vector{Deep}) = begin
+    v = deep_list(rows)
+    total = x * sum(v) + rows[1].a
+end
+@kernel deep_count(x::Float64, rows::Vector{Deep}) = begin total = x * length(rows) end
+@kernel deep_last(x::Float64, rows::Vector{Deep}) = begin total = x * rows[end].a end
+@kernel deep_looped(x::Float64, rows::Vector{Deep}) = begin total = deep_loop(x, rows) end
+@kernel deep_plate(x::Float64, rows::Vector{Deep}) = begin
+    parts = plate(rows, Ref(x)) do r, t
+        t * r.a
+    end
+    total = sum(parts)
+end
+@kernel deep_comprehension(x::Float64, rows::Vector{Deep}) = begin
+    total = sum([x * r.a for r in rows])
+end
+
+@testset "jax_source: rows with a vector inside a record" begin
+    source(k, plate_layout) = jax_source(k; have = (:x, :rows), want = :total, data = (:rows,), plate_layout)
+    for k in (deep_count, deep_last, deep_looped, deep_plate, deep_comprehension), layout in (:padded, :groups, :chains)
+        @test_throws "input `rows`, a `$(Vector{Deep})`, are not stored by columns" source(k, layout)
+    end
+    if rk_jax_available()
+        rows = Deep[(a = k, inner = (p = collect(1.0:n), q = 2.0^k)) for (k, n) in ((1, 1), (2, 3), (3, 2))]
+        listed = [(r.a, (r.inner.p, r.inner.q)) for r in rows]
+        cases = [(; k, layout) for k in (deep_fixed, deep_prepared) for layout in (:padded, :groups, :chains)]
+        got = rk_jax_evaluate_cases([(; src = source(c.k, c.layout), args = (0.7, listed), grad = true, prepare = true)
+                                     for c in cases])
+        for (c, g) in zip(cases, got)
+            f = prepare(c.k; have = (:x, :rows), want = :total)
+            @test g.value ≈ f(0.7, rows) rtol = 1e-12
+            @test g.grad ≈ f(1.7, rows) - f(0.7, rows) rtol = 1e-10
+        end
+    else
+        @test_skip "RK_JAX_PYTHON names no Python with jax"
+    end
+end
+
 @testset "jax_source: the forms such rows are given in" begin
     if rk_jax_available()
         mktempdir() do dir

@@ -35,6 +35,9 @@ are recorded in the git history only.
   `prepare_data` takes the list of the rows, each a dict by field name or a tuple in field
   order. A call of the module failed inside JAX before, unless only `prepare_data` read the
   rows.
+- **Changed:** where a data row has a vector inside another record, `length`, `end`, a loop, a
+  comprehension and a `plate` over the rows are refused with an error that says what works.
+  Such a module failed in Python with "'list' object has no attribute 'size'" or the like.
 - **Changed:** `prepare_data` returns a vector of nested records by columns, as it does for
   flat ones. It returned the list of the rows. A single struct in the data may be given as a
   dict by field name, as a named tuple may.

@@ -40,4 +40,7 @@ such a tuple where the field is a record. The generated functions take only that
 raise a `TypeError` for rows.
 
 A field may also be a vector of numbers with a length of its own in each row, unless it is
-inside another record.
+inside another record. Rows with a vector inside another record stay a list. A statement that
+only `prepare_data` computes can read them in any way. The generated functions can read a row
+at a fixed index, as in `rows[1]`; `jax_source` refuses `length`, `end`, a loop, a
+comprehension and a `plate` over them. Make the vector a field of the row to use those.
