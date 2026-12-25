@@ -19,6 +19,8 @@
   can throw, such as the log density of a normal law with a scale for each row.
   With one scale for all rows its logarithm is taken once, and the gradient makes no
   array anew in a call, whatever the number of rows.
+  Such a step runs before the sizes are compared: with a negative scale and arrays of
+  different sizes the error is that of the logarithm.
 - A called function that writes into an array it is given is refused, whatever its
   name. The function's own code is read for it, with all that it calls. One of Julia's
   or of its standard library is not read: it writes if its name ends in `!`, and only
