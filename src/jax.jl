@@ -2129,6 +2129,27 @@ function _jax_bind_record_entry(ctx, row)
     entry
 end
 
+# A vector of records with a record layout, read at `at` (a Python index into its own axis):
+# the same entries of each field's array. `extent` is the number of rows read where the
+# rest are padding.
+function _jax_layout_at(x::_PyVal, at::AbstractString, @nospecialize(T), extent::AbstractString)
+    select(code) = "jax.tree_util.tree_map(lambda a: a[" * at * "], " * code * ")"
+    _PyVal(select(x.code), T, false, isempty(x.extent) ? "" : select(x.extent), "",
+           _jax_padded_fields(x), _JaxRecordLayout(x.origin.fields, extent, isempty(extent) ? 0 : 1))
+end
+# `rows[2:end]`, `rows[positions]` or `rows[mask]` of such a vector. The index is written and
+# checked as one into a vector of numbers as long as `rows`.
+function _jax_layout_rows(ctx::_JaxContext, x::_PyVal, index)
+    axis = _jax_record_axis(x)
+    part, _, i = _jax_index_part(ctx, axis, 1, index)
+    part == ":" && return x
+    _jax_array_bounds!(ctx, axis, [part], Union{Nothing,_PyVal}[i], nothing)
+    extent = i === nothing ? "" : i.extent
+    # Each array is read at the positions, which are computed once.
+    i === nothing || occursin(':', part) || (part = _jax_bind!(ctx, :positions, _PyVal(part, Vector{Int})).code)
+    _jax_layout_at(x, part, x.T, extent)
+end
+
 # Index `x` with Julia indices `indices` (source expressions). An assignment
 # `target` reads the position only, so its gather carries no extent.
 function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
@@ -2196,13 +2217,12 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         indices = [i]
         if !_jax_columns(x.T) && i.T isa Type && i.T <: Integer && i.T !== Bool
             at = _jax_minus_one(_jax_bind!(ctx, :record_index, i))
-            select(code) = "jax.tree_util.tree_map(lambda a: a[" * at * "], " * code * ")"
-            lengths = isempty(x.extent) ? "" : select(x.extent)
-            layout = _JaxRecordLayout(x.origin.fields, "", 0)
-            row = _PyVal(select(x.code), eltype(x.T), false, lengths, "",
-                         _jax_padded_fields(x), layout)
-            return _jax_bind_record_entry(ctx, row)
+            return _jax_bind_record_entry(ctx, _jax_layout_at(x, at, eltype(x.T), ""))
         end
+    end
+    if ctx.host === nothing && !target && x.T <: AbstractVector && !_jax_columns(x.T) &&
+       x.origin isa _JaxRecordLayout && length(indices) == 1
+        return _jax_layout_rows(ctx, x, only(indices))
     end
     # Tuple arrays cross to JAX as columns. Host arrays retain their rows
     # (`_host_tuple_vector`).
