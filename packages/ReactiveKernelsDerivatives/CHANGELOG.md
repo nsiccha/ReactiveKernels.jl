@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The kernel of a gradient takes exactly the input types its gradient was written
+  for, and throws for others. Before, a call with other element types ran a
+  gradient written for different ones. An input declared for several types, such as
+  `AbstractVector{Float64}`, is taken as `Vector{Float64}` unless `types` says
+  otherwise.
+
 ## 0.1.1
 
 - The kernel of a gradient is also checked in WebGPU: `wgsl_source` prints it,
