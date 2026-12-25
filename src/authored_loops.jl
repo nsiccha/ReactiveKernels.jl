@@ -557,13 +557,20 @@ its index has exactly the loop's indices, so the arrays zip with the domain
 cell by cell and none is repeated across it.
 """
 function _plate_loop_axes(::Val{names}, domain, arrays::Vararg{Any,N}) where {names,N}
-    for (name, array) in zip(names, arrays)
-        eachindex(array) == domain || throw(DimensionMismatch(
-            "`@plate for` reads `$name` at the loop index, so its indices " *
-            "$(eachindex(array)) must equal the loop's $(domain)"))
-    end
+    _check_plate_loop_axes(names, domain, arrays)
     domain
 end
+# One array at a time, so that arrays of different types keep theirs.
+_check_plate_loop_axes(::Tuple{}, domain, ::Tuple{}) = nothing
+function _check_plate_loop_axes(names::Tuple, domain, arrays::Tuple)
+    name, array = first(names), first(arrays)
+    _same_indices(eachindex(array), domain) || throw(DimensionMismatch(
+        "`@plate for` reads `$name` at the loop index, so its indices " *
+        "$(eachindex(array)) must equal the loop's $(domain)"))
+    _check_plate_loop_axes(Base.tail(names), domain, Base.tail(arrays))
+end
+_same_indices(a, b) = a == b
+_same_indices(a::Base.OneTo, b::Base.OneTo) = last(a) == last(b)
 
 """
     @scan begin
