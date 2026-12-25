@@ -301,6 +301,7 @@ end
 # Base knows the index geometry of views. For contiguous dense storage, also
 # catch distinct array headers around overlapping regions of the same memory.
 _into_storage_overlap(dst, src) = _shares_storage(dst, src)
+_into_storage_overlap(dst::_ComparedArray, src) = _shares_storage(dst.array, src)
 const _IntoDense = Union{Array,SubArray{<:Any,<:Any,<:Array}}
 @inline function _into_storage_overlap(dst::_IntoDense, src::_IntoDense)
     if isbitstype(eltype(dst)) && isbitstype(eltype(src)) &&

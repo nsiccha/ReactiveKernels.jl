@@ -73,6 +73,17 @@ function _worker_blas_read(@nospecialize(sig), position)
     method !== nothing && method.method.module in (LinearAlgebra, BLAS)
 end
 
+# Whether a new result is an array of the caller (`_keeps_result`). For dense arrays of
+# numbers this compares addresses, which the ordinary proof refuses to follow.
+function _worker_result_read(@nospecialize(sig), position)
+    sig isa DataType && isconcretetype(sig) && first(sig.parameters) === typeof(_keeps_result) ||
+        return false
+    plain(T) = _readonly_holds_no_reference(T) ||
+        T <: Array && isconcretetype(T) && _readonly_holds_no_reference(eltype(T))
+    _, _, result, args = sig.parameters
+    position in (3, 4) && plain(result) && args <: Tuple && all(plain, fieldtypes(args))
+end
+
 # Collect storage by identity, not by position in a table. In particular a
 # view and its indices can have different owners. Look through closures and
 # through private state too: write access via *any* path wins over a proof

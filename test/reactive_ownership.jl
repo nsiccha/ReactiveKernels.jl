@@ -1,6 +1,7 @@
 # What a compiled reactive state shares with its caller and with other states. Included
 # by `test_stateful.jl` with `prepare_reactive`, and by `test_reactive_nonallocating.jl`
 # with `prepare_reactive_nonallocating`, whose slots are filled again in place.
+using LinearAlgebra: Diagonal
 function test_reactive_ownership(make)
     head(v) = view(v, 1:2)
     chain = Graph()

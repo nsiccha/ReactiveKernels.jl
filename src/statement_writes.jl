@@ -47,7 +47,7 @@ _is_julias(f) = f isa Function && Base.moduleroot(_parentmodule(f)) in (Base, Co
 function _check_kernel_writes(statements, mod, declarations)
     arrays = Set{Symbol}(name for (name, T) in declarations if !_is_bits_type(_written_callee(mod, T)))
     made = _made_names(statements, mod)
-    names = union(made, (name for (name, _) in declarations))
+    names = union(made, Set{Symbol}(name for (name, _) in declarations))
     for statement in statements
         _kernel_is_line(statement) || _check_statement_writes(statement, mod, union(arrays, made), name ->
             name in made ? "which another statement makes" : "an input of the kernel"; names)

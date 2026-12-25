@@ -34,11 +34,19 @@ _field_hides_array(@nospecialize(F)) =
 
 @inline _shares_storage(a::A, b::B) where {A<:AbstractArray,B<:AbstractArray} =
     Base.mightalias(a, b) ||
-    (_hides_storage(B) ? _into_fields_alias(a, b, nothing) :
-     _hides_storage(A) && _into_fields_alias(b, a, nothing))
+    (_hides_storage(B) ? _into_fields_alias(_ComparedArray(a), b, nothing) :
+     _hides_storage(A) && _into_fields_alias(_ComparedArray(b), a, nothing))
+
+# The array that the walk over the fields of another one looks for. It is compared with
+# each array there by this same question, so with a plain one by `Base.mightalias`.
+# `prepare_into` asks more of its destination (`_into_storage_overlap`).
+struct _ComparedArray{A<:AbstractArray}
+    array::A
+end
 
 # Whether a step may keep `result`, which its operation just returned for `args`, as
 # the array its later calls fill. It may not where that is an array of the caller:
 # `A * x` is `x` itself for a matrix type whose product returns its argument.
-@inline _keeps_result(op, result, args) = !_replicated_aliases(result, args)
+# It stays a call of its own, which the proof for workers knows (`_worker_result_read`).
+@noinline _keeps_result(op, result, args) = !_replicated_aliases(result, args)
 @inline _keeps_result(op, result, args::Tuple{Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}}) = true
