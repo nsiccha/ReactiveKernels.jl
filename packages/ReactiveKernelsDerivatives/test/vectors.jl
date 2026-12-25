@@ -519,6 +519,42 @@ end
         sum(abs2, x)
     end
 end
+# The way back needs two parts of the vector that a pass makes.
+@kernel steps_of_a_path(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = copy(q), 0.0
+        for t in eachindex(y)
+            x = x .* y[t] .+ q
+            s += sum(abs2, x[2:end] .- x[1:end-1])
+        end
+        s + sum(x)
+    end
+end
+# `z .= …` gives `z` a new vector, so the part keeps its numbers.
+@kernel part_before_a_write(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            z = q .* y[t]
+            a = z[1:end]
+            z .= z .* 3
+            s += sum(abs2, a) + sum(abs2, z)
+        end
+        s
+    end
+end
+# Made again on the way back, `z` would lack the 3 that the pass has written into it.
+@kernel part_after_a_write(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        for t in eachindex(y)
+            z = y .* t
+            z[1] = 3.0
+            x = x .* z[1:end]
+        end
+        sum(x)
+    end
+end
 # Only the data says that the next vector is shorter.
 @kernel gets_shorter(q::V, y::V) = begin
     lp::Float64 = begin
@@ -827,7 +863,7 @@ const VECTORS = [
         VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before,
         VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array,
         VK.starts_with_a_copy, VK.change_places, VK.beside_a_law, VK.column_in_a_function, VK.one_number,
-        VK.one_number_a_pass, VK.moves_on, VK.moves_back) for active in (:q, :y)];
+        VK.one_number_a_pass, VK.moves_on, VK.moves_back, VK.steps_of_a_path) for active in (:q, :y)];
     [(VK.matrix_by_entry, active, (n, m) -> (vectors_series(m), [sin(1.3i) + 0.2j for i in 1:n, j in 1:m])) for active in (:q, :X)];
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
@@ -997,6 +1033,11 @@ end
     end
 end
 
+@testset "vectors: a part of a vector that a pass makes and changes" begin
+    value, slope = prepare(gradient_kernel(VK.part_before_a_write; active = :q, want = :lp))([0.3, 0.4], [1.5, 0.5])
+    @test value ≈ 10 * 2.5 * 0.25 && slope ≈ 20 * 2.5 .* [0.3, 0.4]
+end
+
 @testset "vectors: what is refused, and why" begin
     message(kernel) = try
         gradient_kernel(kernel; active = :q, want = :lp)
@@ -1018,6 +1059,9 @@ end
         @test occursin("the vector `x` gets longer", message(kernel))
     end
     @test occursin("gets longer", message(VK.grows_in_a_scan))
+    # The slope is `[9, 0.5]`, and `[4.5, 0.5]` where the write is forgotten.
+    @test prepare(extract(VK.part_after_a_write; want = :lp))([0.3, 0.4], [1.5, 0.5]) ≈ 2.9
+    @test occursin("needs a Vector{Float64} from every pass", message(VK.part_after_a_write))
     # Whichever of the two finds it.
     @test try
         prepare(gradient_kernel(VK.longer_than_itself; active = :q, want = :lp))([0.3, 0.4], [1.5], [1.0, 2.0])

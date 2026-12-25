@@ -730,6 +730,8 @@ function brought_back!(w::Sweep, read::Set{Symbol})
             any(f -> f === s.f, AGAIN_WHOLE) && all(a -> atom_type(b, a) <: Integer, s.args)
         cheap && !any(in(written), s.args)
     end
+    # A part of an array that the pass itself makes, `x[2:end]`: that array is brought back too.
+    is_whole_again(s) = first(s.args) in w.inside.shadows.passing && !any(in(written), s.args)
     # Add to `new` the steps that compute `a`, or say that they are too many.
     function again!(new, a)
         a isa Symbol && !(a in known) && !any(s -> a in results_of(s), new) || return true
@@ -763,7 +765,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
             bring_args!(s, s.args)
             push!(steps, s)
         elseif is_array(b.types[a]) && s isa Statement && makes_again(s.f) &&
-                (s.f === getindex ? stays_readable(w, s) : !any(in(written), s.args))
+                (s.f === getindex ? stays_readable(w, s) || is_whole_again(s) : !any(in(written), s.args))
             column = is_costly(b, made, a) ? keep_column!(w, rooms, l, a, length_before(w, rooms, a)) : nothing
             column === nothing || return (append!(steps, column); push!(known, a))
             # An array of the pass is made again from the numbers and arrays it comes from.
