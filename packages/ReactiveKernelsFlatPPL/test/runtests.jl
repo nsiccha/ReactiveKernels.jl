@@ -98,3 +98,8 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(halved), args) =
     @test factor_flat(matrix.K, matrix.z) ≈ factor_times(matrix.K, matrix.z)
     @test flatppl_source(halves, (; x = 3.0)).text == flatppl_source(halves_direct, (; x = 3.0)).text
 end
+
+include("test_plan_rules.jl")
+include("test_flatppl_source.jl")
+include("test_flatppl_records.jl")
+include("test_flatppl_work.jl")
