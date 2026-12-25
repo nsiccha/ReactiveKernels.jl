@@ -103,17 +103,14 @@ const bounded_rule = scalar_derivative_rule(bounded_graph; primal=:y,
 end
 
 @testset "C++ gradient entry: a struct tape returned through memory, beside an array" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
     source = cpp_source(bounded_model; want=:y, name=:bounded, runtime=:portable, gradient=:q)
     rule = only(cpp_registered_rules(source))
     @test occursin("struct $(rule)_tape { double r0; double r1; double r2; };", source)
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
-            write(joinpath(dir,"bounded.cpp"), source * """
+            source_text = source * """
             #include <cstdio>
             int main() {
               double q[2]={0.7,9}, x[5]={0.5,-1.25,2,0.125,3}, v=0, dq[2]={7,7};
@@ -127,14 +124,9 @@ end
               }
               bounded_workspace_free(ws);
             }
-            """)
-            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"bounded.cpp")) -o $(joinpath(dir,"p.ll"))`)
-            log = joinpath(dir,"enzyme.log")
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
-                stderr=log))
-            ok || error("static Enzyme failed:\n" * read(log,String))
-            run(`$clang $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"a.out"))`)
-            lines = readlines(`$(joinpath(dir,"a.out"))`)
+            """
+            program = cpp_program(source_text; dir)
+            lines = readlines(`$program`)
             @test length(lines) == 3
             x = [0.5,-1.25,2.0,0.125,3.0]
             logistic = 1 / (1 + exp(-0.7))
@@ -151,9 +143,6 @@ end
 end
 
 @testset "C++ scalar rules: a result that only decides a branch ($runtime)" for runtime in (:exceptions, :portable)
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
     models = (compared_value=compared_value, compared_struct=compared_struct, compared_heap=compared_heap)
     sources = map((name, model) -> cpp_source(model; want=:y, name, runtime), keys(models), values(models))
     for source in sources
@@ -164,7 +153,7 @@ end
     @test occursin(runtime === :portable ?
         "if (rk_rule_out_shadow == rk_rule_out) { rk_cpp::workspace_give(rk_rule_tape, rk_caller_context.ws); return; }" :
         "if (rk_rule_out_shadow == rk_rule_out) { std::free(rk_rule_tape); return; }", last(sources))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         # The portable wrapper reads the status, so Enzyme splits the export
@@ -186,14 +175,9 @@ end
           for (double* q : points) {
         """ * join(check.(keys(models))) * "  }\n}\n"
         mktempdir() do dir
-            write(joinpath(dir,"compared.cpp"), join(sources) * driver)
-            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"compared.cpp")) -o $(joinpath(dir,"p.ll"))`)
-            log = joinpath(dir,"enzyme.log")
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
-                stderr=log))
-            ok || error("static Enzyme failed:\n" * read(log,String))
-            run(`$clang -O2 $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"a.out"))`)
-            rows = [parse.(Float64,split(line)) for line in readlines(`$(joinpath(dir,"a.out"))`)]
+            source_text = join(sources) * driver
+            program = cpp_program(source_text; dir, exceptions = runtime === :exceptions)
+            rows = [parse.(Float64,split(line)) for line in readlines(`$program`)]
             @test length(rows) == 6
             # Below each threshold y = s*q[1], above it y = q[1]*q[2].
             @test all(row -> row ≈ [0.75*1.3, 1.3, 0.0], rows[1:3])
@@ -203,9 +187,6 @@ end
 end
 
 @testset "C++ scalar rule graph adapters" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
     for runtime in (:exceptions, :portable)
         source = cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
         source32 = cpp_source(scalar_model32; want=:y, name=:scalar32, runtime)
@@ -232,7 +213,7 @@ end
         @test count("&rk_rule_result_double);", three) == 3
         @test !occursin("rk_rule_result_float", three)
         @test occursin("float rk_rule_result_float{};", cube32)
-        if isempty(plugin) || clang === nothing || opt === nothing
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
             continue
         end
@@ -278,21 +259,12 @@ end
         }
         """
         mktempdir() do dir
-            write(joinpath(dir,"driver.cpp"), source * source32 * mixed * cube32 * driver)
-            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"driver.cpp")) -o $(joinpath(dir,"p.ll"))`)
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
-                stderr=joinpath(dir,"enzyme.log")))
-            if !ok
-                retained = mktempdir(; prefix="cpp-scalar-rule-failure-", cleanup=false)
-                cp(dir, joinpath(retained,"reproducer"))
-                error("static Enzyme failed; retained at $retained\n" * read(joinpath(dir,"enzyme.log"),String))
-            end
-            ir=read(joinpath(dir,"e.ll"),String)
+            source_text = source * source32 * mixed * cube32 * driver
+            program = cpp_program(source_text; dir, exceptions = runtime === :exceptions)
+            ir=cpp_enzyme_ir(dir)
             @test occursin(Regex("call [^\n]*$(square)_augment"),ir)
             @test occursin(Regex("call [^\n]*$(square)_reverse"),ir)
-            run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
-            run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
-            lines=readlines(`$(joinpath(dir,"a.out"))`)
+            lines=readlines(`$program`)
             @test length(lines)==6
             q=[1.0,-2.0,0.5,3.0,-4.0]
             for (line,n) in zip(lines[1:3],(0,1,5))
@@ -314,7 +286,7 @@ end
         runtime === :portable || continue
         callthree = "double v=0; if (three(q,n,s,&v)) return 1e300; return v;"
         mktempdir() do dir
-            write(joinpath(dir,"three.cpp"), three * """
+            source_text = three * """
             #include <cstdio>
             extern "C" { extern int enzyme_dup, enzyme_const;
               double __enzyme_autodiff(void*, ...); }
@@ -324,17 +296,13 @@ end
               __enzyme_autodiff((void*)f,enzyme_dup,q,dq,enzyme_const,(int64_t)3,enzyme_const,1.3);
               std::printf("%.17g %.17g %.17g %.17g\\n",f(q,3,1.3),dq[0],dq[1],dq[2]);
             }
-            """)
-            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"three.cpp")) -o $(joinpath(dir,"p.ll"))`)
-            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
-                stderr=joinpath(dir,"enzyme.log")))
-            ir=read(joinpath(dir,"e.ll"),String)
+            """
+            program = cpp_program(source_text; dir)
+            ir=cpp_enzyme_ir(dir)
             @test occursin("@augmented_three_ws(", ir)
             # A slot per call kept three.
             @test count(r"call [^\n]*@malloc\([^\n]*!enzyme_fromstack", ir) <= 1
-            run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
-            run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
-            v=parse.(Float64,split(readchomp(`$(joinpath(dir,"a.out"))`)))
+            v=parse.(Float64,split(readchomp(`$program`)))
             q, s = [0.5,-2.0,1.5], 1.3
             @test v[1] ≈ s*q[1]^2 + (s*q[2]^2)*(s*q[3]^2)
             @test v[2:4] ≈ [2s*q[1], 2s*q[2]*s*q[3]^2, s*q[2]^2*2s*q[3]]

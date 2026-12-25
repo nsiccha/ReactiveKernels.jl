@@ -450,27 +450,17 @@ end
         @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(vg_outer; want = :value)
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    (; clang, opt, plugin) = cpp_library_tools()
+    if any(isnothing, (clang, opt, plugin))
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
         flags = isempty(boost) ? String[] : ["-isystem", boost]
         mktempdir() do dir
-            file = joinpath(dir, "vg.cpp")
-            write(file, join(sources))
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                stderr = joinpath(dir, "enzyme.log")))
-            ok || error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
-            ir = read(joinpath(dir, "e.ll"), String)
+            library = cpp_library(join(sources); dir, name = "vg", flags)
+            file, ir = joinpath(dir, "vg.cpp"), read(joinpath(dir, "vg.enzyme.ll"), String)
             @test !occursin(r"call [^\n]*@__enzyme_autodiff", ir)
             @test !occursin(r"declare [^\n]*@digamma\(", ir)
-            run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-            library = joinpath(dir, "vg." * Libdl.dlext)
-            run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
             check_library(library)
             cbe = get(ENV, "RK_CPP_CBE", "")
             if isempty(cbe)
@@ -517,20 +507,16 @@ end
         # freeze (`cannot find deal with ptr that isnt arg`); the backend-only
         # reproducer is benchmark/repro_enzyme_frozen_owned_pair.ll.
         mktempdir() do dir
-            file = joinpath(dir, "vgo.cpp")
-            write(file, owned_source)
-            run(`$clang -std=c++17 -O2 -mllvm -inline-threshold=25 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
-            @test occursin("freeze { ptr, i64 }", read(joinpath(dir, "p.ll"), String))
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                stderr = joinpath(dir, "enzyme.log")))
-            log = read(joinpath(dir, "enzyme.log"), String)
-            if !ok && occursin("cannot find deal with ptr that isnt arg", log)
-                @test_broken ok
+            library = try
+                cpp_library(owned_source; dir, name = "vgo", flags = ["-mllvm", "-inline-threshold=25"])
+            catch e
+                e isa CppBuildError && occursin("cannot find deal with ptr that isnt arg", e.output) || rethrow()
+                nothing
+            end
+            @test occursin("freeze { ptr, i64 }", read(joinpath(dir, "vgo.ll"), String))
+            if library === nothing
+                @test_broken false
             else
-                ok || error("static Enzyme failed:\n" * log)
-                run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-                library = joinpath(dir, "vgo." * Libdl.dlext)
-                run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
                 check_owned_library(library, owned_native)
             end
         end
@@ -544,16 +530,8 @@ end
         # backend-only reproducer
         # benchmark/repro_enzyme_const_record_matrix_view.md).
         mktempdir() do dir
-            file = joinpath(dir, "vgm.cpp")
-            write(file, record_matrix_source * RECORD_MATRIX_DRIVER)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
-                stderr = joinpath(dir, "enzyme.log")))
-            ok || error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
-            run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
-            library = joinpath(dir, "vgm." * Libdl.dlext)
-            run(`$clang -shared -fPIC $(joinpath(dir, "o.bc")) -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(record_matrix_source * RECORD_MATRIX_DRIVER; dir,
+                flags = ["-isystem", EIGEN_INCLUDE]))
             try
                 M, vals = copy(RECORD_MATRIX), fill(NaN, 2)
                 @test ccall(Libdl.dlsym(handle, :vgm_check), Cint, (Ptr{Float64}, Ptr{Float64}), M, vals) == 0

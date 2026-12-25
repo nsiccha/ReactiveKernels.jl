@@ -137,7 +137,7 @@ host_source = jax_source(ex.exponential; have=(:scale, :A), want=:total, data=(:
 print(host_source)
 ```
 
-After `write("matrix_model.py", host_source)`, run `python examples/jax_translations.py matrix_model.py` with a Python that has JAX and SciPy. This consumer checks the result and gradient against SciPy and that preparation returns NumPy arrays:
+After `write("matrix_model.py", host_source)`, run `python examples/jax_translations.py matrix_model.py` with a Python that has JAX and SciPy. This consumer checks the result and gradient against SciPy and that preparation returns NumPy values:
 
 ```@example jax
 python_file = joinpath(pkgdir(ReactiveKernels), "examples", "jax_translations.py") # hide

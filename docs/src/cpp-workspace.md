@@ -94,16 +94,8 @@ bodies in [C++ gradient entries](cpp-gradient.md) (`8c0a239e`) includes
 that change. An entry that allocates an array and calls a derivative rule
 with several partials can need `105f4496`, as that guide describes.
 
-Run Enzyme as `-passes=preserve-nvvm,enzyme,preserve-nvvm-end`, as
-`benchmark/cpp_export/export.py` does. `preserve-nvvm` makes the registered
-functions external while Enzyme reads them, and `preserve-nvvm-end` makes them
-internal again. Without it, each file defines them as strong symbols, so two
-exported files do not link into one library.
-
-Optimize the result with `-passes='default<O2>'`, and pass `-O2` to the clang
-that compiles that bitcode too. Clang's default there is `-O0`, which gives
-unoptimized machine code from optimized bitcode: a gradient of a 50-element
-chain took 2.6 µs that way and 0.7 µs with `-O2`.
+[`cpp_library`](cpp-library.md) builds such a source, and that page lists the
+compiler calls and passes.
 
 Enzyme's own caches are not the program's arrays: they come from `malloc`,
 or from Enzyme's pool (see [C++ gradient entries](cpp-gradient.md)). With

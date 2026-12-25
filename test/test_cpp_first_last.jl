@@ -268,27 +268,14 @@ record(a::Vector) = VectorRecord(pointer(a), Int64(length(a)))
 end
 
 @testset "cpp_source: the gradient through first(v, n) and last(v, n)" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
     source = cpp_source(fl_leading; want = :total, name = :fl_leading, runtime = :portable, gradient = :x) *
              cpp_source(fl_counted; want = :total, name = :fl_counted, runtime = :portable, gradient = :x)
     mktempdir() do dir
-        file, ll, ell = (joinpath(dir, "grad" * ext) for ext in (".cpp", ".ll", ".e.ll"))
-        write(file, source)
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        log = joinpath(dir, "enzyme.log")
-        ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
-                              stderr = log))
-        ok || error("static Enzyme failed:\n" * read(log, String))
-        library = joinpath(dir, "grad." * Libdl.dlext)
-        run(`$opt -passes=default\<O2\> $ell -o $(joinpath(dir, "grad.bc"))`)
-        run(`$clang -shared -fPIC $(joinpath(dir, "grad.bc")) -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(source; dir))
         try
             leading, counted = Libdl.dlsym(handle, :fl_leading_gradient), Libdl.dlsym(handle, :fl_counted_gradient)
             for x in ([0.5, -1.0, 2.0, 0.25, 1.5, -0.75], [0.1 * k for k in 1:31])

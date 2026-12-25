@@ -141,9 +141,8 @@ end
     file = joinpath(ROOT, "matvec.cpp")
     write(file, source)
     write(joinpath(ROOT, "matvec.h"), join(cpp_header.(sources), "\n"))
-    clang, opt = Sys.which("clang++-21"), Sys.which("opt-21")
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    if clang === nothing || opt === nothing || isempty(plugin)
+    (; clang) = cpp_library_tools()
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         for backend in ("loop", "eigen", "blas")
@@ -161,14 +160,10 @@ end
             end
             flags = backend == "loop" ? ["-DRK_CPP_MATVEC_LOOP"] :
                     backend == "blas" ? ["-DRK_CPP_MATVEC_BLAS"] : ["-isystem", EIGEN_INCLUDE]
-            library = joinpath(ROOT, backend * ".so")
-            ll, ad, bc = (joinpath(ROOT, backend * ext) for ext in (".ll", ".ad.ll", ".bc"))
-            run(`$clang -std=c++17 -O2 -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $ll`)
-            run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ad`;
-                         stderr = joinpath(ROOT, backend * ".enzyme.log")))
-            run(`$opt -passes=default\<O2\> $ad -o $bc`)
             link = backend == "blas" ? ["-lblas"] : String[]
-            run(`$clang -shared -fPIC $bc $link -o $library`)
+            library = cpp_library(source; dir = ROOT, name = backend, link_flags = link,
+                flags = ["-fno-vectorize"; "-fno-slp-vectorize"; "-fno-unroll-loops"; flags])
+            bc = joinpath(ROOT, backend * ".bc")
             if Sys.islinux()
                 allocations = joinpath(ROOT, backend * "-allocations")
                 driver = joinpath(@__DIR__, "cpp_matvec_allocations.cpp")

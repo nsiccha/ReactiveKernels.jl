@@ -249,7 +249,7 @@ end
 # asks only whether the two kernels say the same.
 function _kernel_same_recipe(graph::Graph, a::Recipe, b::Recipe)
     length(a.inputs) == length(b.inputs) && length(a.outputs) == length(b.outputs) &&
-        _kernel_shown_statement(a.source) == _kernel_shown_statement(b.source) &&
+        _lane_strip_lines(a.source) == _lane_strip_lines(b.source) &&
         _kernel_same_operation(a.op, b.op) &&
         all(_kernel_same_value(graph, u, v) for (u, v) in zip(a.inputs, b.inputs))
 end
@@ -290,7 +290,7 @@ function _kernel_same_cell(a::Plan, b::Plan)
     partner = Dict{ValueId,ValueId}(u.id => v.id for (u, v) in zip(a.have, b.have))
     for (r, s) in zip(a.recipes, b.recipes)
         length(r.inputs) == length(s.inputs) && length(r.outputs) == length(s.outputs) &&
-            _kernel_shown_statement(r.source) == _kernel_shown_statement(s.source) &&
+            _lane_strip_lines(r.source) == _lane_strip_lines(s.source) &&
             _kernel_same_operation(r.op, s.op) &&
             all(get(partner, u.id, nothing) == v.id for (u, v) in zip(r.inputs, s.inputs)) ||
             return false

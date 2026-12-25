@@ -22,11 +22,20 @@ loop's index vector (`collect(eachindex(v))`, `collect(axes(v, d))`,
 `z[group]` with `group::AbstractVector{Int}`), or a cell that Julia's
 inference shows returns a number. A
 plate over undeclared arguments only might be a plate over scalars, which
-returns its cell value itself, so it is computed whole. So is a plate read only by cells at the same
-position (several `plate_cell` values sharing `index`): each of those cells
-runs it at that position. Every other value the cell reads is planned as
-usual. A cell outside the plate's domain throws `BoundsError`; the plate's
-broadcast-domain checks are kept.
+returns its cell value itself, so it is computed whole. A plate read only by
+cells at the same position (several `plate_cell` values sharing `index`) is
+composed too: each of those cells runs it at that position. Every other value
+the cell reads is planned as usual. A cell outside the plate's domain throws
+`BoundsError`; the plate's broadcast-domain checks are kept.
+
+With bound data (`prepare(…; bound)`), what the cell and the plates composed
+into it compute from bound data alone is computed at every position once, at
+preparation, as it is for the whole kernel, and an evaluation reads its own
+position's value. If that throws at any position, the cell is left as it is, so
+preparing it raises no error of a position that it does not read. An
+expression that also reads a live captured array (`log_k[i] + f(x[i])`) is
+not split and runs at every evaluation; give its data-only part a name of its
+own (`c = f(x[i])`) to have it computed once.
 
 The default boundary of the result is the original HAVE ports plus `index`,
 and the WANT `name`. `spec` is unchanged: the result has its own graph, sharing

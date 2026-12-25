@@ -3,8 +3,8 @@ using ReactiveKernels, Test
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
 
 # A tuple assignment that writes arrays by index (`a[i], b[i] = u, v`) inside
-# a loop or a branch rebinds those arrays, so the loop or branch carries them
-# as it carries a single `a[i] = u` write. Before, only the tuple's bare names
+# a loop or a branch rebinds those arrays, so the loop or branch stores them
+# as it stores a single `a[i] = u` write. Before, only the tuple's bare names
 # were carried and the writes were silently dropped (found while handling
 # snag emit-an-rk-kerne-6bbd4365: a helper's `loc[p], scale[p] = l, s` left
 # both arrays zero in JAX).
@@ -30,8 +30,8 @@ end
 
 @testset "jax_source: tuple writes to indexed arrays are carried" begin
     src = jax_source(jax_tuple_writes_kernel; have = (:x,), want = :total)
-    # Both written arrays and the scalar are the loop's carry.
-    @test occursin(r"\(a\w*, b\w*, s\w*\) = carry", string(src))
+    # Both written arrays are the rows the loop stores, and the scalar is its state.
+    @test occursin(r"\(s\w*,\) = state\n\s*\(a\w*, b\w*\) = rows\n", string(src))
     if !rk_jax_available()
         @test_skip false
     else

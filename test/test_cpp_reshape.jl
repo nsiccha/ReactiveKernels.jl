@@ -373,24 +373,16 @@ end
     end
 
     @testset "static Enzyme gradients" begin
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if !isfile(plugin) || clang === nothing || opt === nothing
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
             mktempdir() do dir
-                unit, primal, reverse_bc, library =
-                    (joinpath(dir, f) for f in ("unit.cpp", "unit.ll", "unit.bc", "unit." * Libdl.dlext))
-                write(unit, join((cpp_source(grad_copy; want = :result, name = :grad_copy, runtime = :portable, gradient = :x),
-                                  cpp_source(grad_shared; want = :result, name = :grad_shared, runtime = :portable, gradient = :x),
-                                  cpp_source(grad_row; want = :result, name = :grad_row, runtime = :portable, gradient = :x),
-                                  cpp_source(series_loss; want = :result, name = :series_loss, runtime = :portable,
-                                             gradient = (:R, :past))), "\n"))
-                run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $unit -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse_bc`)
-                run(`$clang -O2 -shared -fPIC $reverse_bc -o $library`)
-                handle = Libdl.dlopen(library)
+                source = join((cpp_source(grad_copy; want = :result, name = :grad_copy, runtime = :portable, gradient = :x),
+                               cpp_source(grad_shared; want = :result, name = :grad_shared, runtime = :portable, gradient = :x),
+                               cpp_source(grad_row; want = :result, name = :grad_row, runtime = :portable, gradient = :x),
+                               cpp_source(series_loss; want = :result, name = :series_loss, runtime = :portable,
+                                          gradient = (:R, :past))), "\n")
+                handle = Libdl.dlopen(cpp_library(source; dir))
                 for (name, spec) in (:grad_copy => grad_copy, :grad_shared => grad_shared, :grad_row => grad_row),
                         n in (1, 3, 6)
                     x, c = collect(range(-1.3; step = 0.31, length = 2n)), collect(range(0.4; step = 0.17, length = 2n))

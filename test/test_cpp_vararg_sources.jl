@@ -258,21 +258,12 @@ end
     end
 
     @testset "static Enzyme gradients" begin
-        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-        if !isfile(plugin) || clang === nothing || opt === nothing
+        if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
             mktempdir() do dir
-                unit, primal, reverse, library =
-                    (joinpath(dir, f) for f in ("unit.cpp", "unit.ll", "unit.bc", "unit." * Libdl.dlext))
-                write(unit, join((cpp_source(loss; want = :result, name, runtime = :portable, gradient = :x)
-                                  for (loss, name) in ((vararg_loss, :vararg_loss), (merge_loss, :merge_loss))), "\n"))
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $unit -o $primal`)
-                run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
-                run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-                handle = Libdl.dlopen(library)
+                handle = Libdl.dlopen(cpp_library(join((cpp_source(loss; want = :result, name, runtime = :portable, gradient = :x)
+                                  for (loss, name) in ((vararg_loss, :vararg_loss), (merge_loss, :merge_loss))), "\n"); dir))
                 function gradient(name, x, n, k)
                     value, slopes = Ref(NaN), fill(NaN, length(x))
                     status = ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
