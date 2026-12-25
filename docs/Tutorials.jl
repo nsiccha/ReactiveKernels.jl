@@ -7,6 +7,8 @@ using Documenter, DocumenterVitepress
 
 const ROOT = @__DIR__
 const RECEIPTS = joinpath(ROOT, "build", "receipts")
+# What pages write for the browser to load, a folder for each page.
+const PAGE_FILES = joinpath(ROOT, "build", "page-files")
 
 struct BuildAssets <: Documenter.Plugin end
 
@@ -15,8 +17,9 @@ function DocumenterVitepress.vitepress_assets(::BuildAssets)
     generated = joinpath(ROOT, "build", ".documenter", "generated-assets")
     mkpath(generated)
     cp(AlgebraOfVega.vega_vendor_dir(), joinpath(generated, "aov"); force=true)
-    cp(joinpath(ROOT, "build", ".documenter", "receipts"),
-        joinpath(generated, "receipts"); force=true)
+    for folder in ("receipts", "page-files")
+        cp(joinpath(ROOT, "build", ".documenter", folder), joinpath(generated, folder); force=true)
+    end
     return [generated]
 end
 
@@ -88,6 +91,14 @@ function export_index(mod; undocumented=false)
         push!(rows, "| `$(name)` | $kind | [$label]($target) |")
     end
     return Markdown.parse(join(rows, "\n"))
+end
+
+"""
+The new folder `page-files/<slug>` of the site, with the files of `src/assets/<slug>` in it.
+"""
+function page_files(slug)
+    mkpath(PAGE_FILES)
+    return cp(joinpath(ROOT, "src", "assets", slug), joinpath(PAGE_FILES, slug); force=true)
 end
 
 function receipt(slug; checks)

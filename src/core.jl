@@ -2245,6 +2245,16 @@ end
     :(Base.@inline getfield(branch, :call)($(forwarded...)))
 end
 
+# A `_KernelBranch` as plain data, which a graphics card can hold (`_without_plans`):
+# what generated code reads and calls, without the two graphs that only lowering reads.
+struct _PlainBranch{F,C,T,E}
+    call::F
+    condition::C
+    then_arm::T
+    else_arm::E
+end
+@inline (branch::_PlainBranch)(args::Vararg{Any,N}) where {N} = Base.@inline getfield(branch, :call)(args...)
+
 """
     _KernelSplit{S}(call, wholes, splits, root)
 
@@ -2386,7 +2396,7 @@ function _branch_call_body(b, @nospecialize(B), P, path)
     end
 end
 function _branch_arm_body(arm, @nospecialize(A), P, path)
-    if A <: _KernelBranch && fieldtype(A, :call) <: _KernelBranchCall
+    if A <: Union{_KernelBranch,_PlainBranch} && fieldtype(A, :call) <: _KernelBranchCall
         return _branch_call_body(:(getfield($arm, :call)), fieldtype(A, :call), P, path)
     end
     :(Base.@inline $arm($((:(getfield(args, $i)) for i in P)...)))
