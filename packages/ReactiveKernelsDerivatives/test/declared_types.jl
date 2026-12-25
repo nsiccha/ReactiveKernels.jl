@@ -27,6 +27,16 @@ const BLOCKS = [
     :(begin; if x > 1; y::Float32 = x; else; y = x / 3; end; Float64(y); end) => 1 / 3,
     :(begin; y::Float32 = x; s = y; for i in 1:2; y = x / 3; s += y; end; Float64(s); end) => 1 + 2 / 3,
     :(begin; s = 0.0; for i in 1:2; y::Float32 = x; y = x / 3; s += y; end; s; end) => 2 / 3,
+    # An assignment has the value on its right, before it is converted.
+    :(begin; y::Float32 = 0; y = x / 3; end) => 1 / 3,
+    :(begin; y::Float32 = 0; a = (y = x / 3); a; end) => 1 / 3,
+    :(begin; y::Float32 = 0; a = y = x / 3; a; end) => 1 / 3,
+    :(begin; y::Float32 = 0; a = (y += x / 3); a + (a isa Float32); end) => 1 / 3,
+    :(begin; y::Float32 = 0; if x > 0; y = x / 3; else; y = x; end; end) => 1 / 3,
+    :(begin; y::Float32 = 0; let; y = x / 3; end; end) => 1 / 3,
+    :(begin; y::Float32 = 0; a, z = (y, w) = (x / 3, x); a + z; end) => 4 / 3,
+    # The `y` of a named tuple is no name of the block.
+    :(begin; p = (y = 1, z = 2); s = 0.0; for i in 1:1; y::Float32 = 1; s += y; end; for i in 1:1; y = x / 3; s += y; end; s * p.y; end) => 1 / 3,
     # Names of their own, which the type does not hold for.
     :(begin; local y::Float32 = 1; let y = x / 3; y; end; end) => 1 / 3,
     :(begin; y::Float32 = 1; let; local y = x / 3; y; end; end) => 1 / 3,

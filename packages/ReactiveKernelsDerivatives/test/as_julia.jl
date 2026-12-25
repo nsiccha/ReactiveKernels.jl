@@ -12,7 +12,7 @@ using LogExpFunctions: logsumexp
 const V, M = Vector{Float64}, Matrix{Float64}
 const v, u, j, b = [0.5, 0.1], UInt8[200, 100], Int32[typemax(Int32), 1], [true, true]
 const A, C = [0.5 -0.1; 2.0 0.3], UInt8[200 1; 100 2]
-const i, H = Int8[90, 40], Int8[100 50; 27 3]
+const i, H, B = Int8[90, 40], Int8[100 50; 27 3], [true false; true true]
 # A number that tells two results apart, by their type and by their value.
 for (k, T) in enumerate((Bool, Int, UInt, UInt8, Int32, Float64, Pair, NamedTuple, Tuple, Vector, Matrix, AbstractArray, Type, Any))
     @eval kind(::$T) = $(float(k))
@@ -75,6 +75,8 @@ const FORMS = [
     "products of three" => (THREE, [p -> product(p, at, whole) for at in 1:3 for whole in (true, false)]),
     "products of four" => (FOUR, [p -> product(p, at, whole) for at in 1:4 for whole in (true, false)]),
     "dot of three" => (DOTS, [identity]),
+    # Whole numbers that never meet, so no order can wrap around.
+    "a factor between whole ones" => ([:H, :B, :i], [p -> :($p' * (A .* q[1]) * $p), p -> :($p' * Diagonal(q) * $p), p -> :(dot($p, Diagonal(q), $p)), p -> :(dot($p, A .* q[1], $p))]),
     "products of a type" => ([:(C, u), :(H, i), :(hcat(j, j), j)], [p -> :(dot(q, $(p.args...))), p -> :(q' * $(p.args[1]) * $(p.args[2])), p -> :(q[1] * $(p.args[1]) * $(p.args[2])), p -> :($(p.args[1]) * $(p.args[2]) * q[1]),
         p -> :(sum(q[1] * $(p.args[1]) * $(p.args[2]))), p -> :($(p.args[2]) * $(p.args[2])' * (A .* q[1])), p -> :($(p.args[2])' * $(p.args[1]) * q)]),
     # `let`, as the names of several cells would be the same ones.
@@ -90,8 +92,8 @@ known_to_throw(form) = Meta.isexpr(form, :call) && (form.args[1] === :sum && (le
 # `pairs(p)` is not taken apart, so a row in which it is refuses every tuple.
 takes_pairs_apart(form) = occursin("= pairs(p)", string(form))
 
-const GIVEN = Any[:(q::V), :(v::V), :(u::Vector{UInt8}), :(j::Vector{Int32}), :(b::Vector{Bool}), :(A::M), :(C::Matrix{UInt8}), :(i::Vector{Int8}), :(H::Matrix{Int8})]
-const Q, DATA = [0.4, 0.7], (Cells.v, Cells.u, Cells.j, Cells.b, Cells.A, Cells.C, Cells.i, Cells.H)
+const GIVEN = Any[:(q::V), :(v::V), :(u::Vector{UInt8}), :(j::Vector{Int32}), :(b::Vector{Bool}), :(A::M), :(C::Matrix{UInt8}), :(i::Vector{Int8}), :(H::Matrix{Int8}), :(B::Matrix{Bool})]
+const Q, DATA = [0.4, 0.7], (Cells.v, Cells.u, Cells.j, Cells.b, Cells.A, Cells.C, Cells.i, Cells.H, Cells.B)
 cell(form) = :(begin; r = $form; told(r) * q[1] + kind(r); end)
 in_julia(form, q) = Core.eval(Cells, :(let q = $q; $(cell(form)); end))
 gives(f, args...) = try f(args...) catch e; e isa InterruptException && rethrow(); e end

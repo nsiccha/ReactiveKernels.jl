@@ -135,7 +135,8 @@ function set_here!(names, x::Expr)
     x.head === :local && union!(names, filter(!isnothing, map(bound_name, x.args)))
     (x.head === :(=) || updates(x.head) !== nothing) &&
         union!(names, filter(!isnothing, map(bound_name, targets(x.args[1]))))
-    foreach(a -> set_here!(names, a), x.args)
+    # `(a = 1, b = 2)` names two entries and sets no name.
+    foreach(a -> set_here!(names, x.head === :tuple && Meta.isexpr(a, :(=), 2) ? a.args[2] : a), x.args)
     names
 end
 const OWN_SCOPES = (:let, :for, :while, :->, :function, :quote, :generator, :comprehension, :typed_comprehension)

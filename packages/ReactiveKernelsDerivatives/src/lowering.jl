@@ -81,6 +81,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         # A second name for the entries of an older dotted call, not the first of a new one.
         before !== nothing && before === b.as_a_loop && value === before.value && (b.as_a_loop = nothing)
         s.names[name] = as_declared!(b, s, args[1], value)
+        # `a = (b::Float32 = x)` gives `a` the `x` that `b` was converted from.
+        value
     elseif is_filled(ex)
         lower_fill!(b, s, ex)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing

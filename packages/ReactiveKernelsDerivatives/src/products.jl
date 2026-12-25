@@ -1,9 +1,14 @@
 # Products of three and more factors, where the order of the pairs shows in the value.
 
 # A product of two arrays of whole numbers stays in their type and wraps around: `X * c` of
-# `UInt8`s can be 47 for 303. With at most one factor of whole numbers every pair has a
-# floating-point one, the order changes the last digit alone, and speed chooses it.
+# `UInt8`s can be 47 for 303. Where every pair has a floating-point factor in any order, the
+# order changes the last digit alone, and speed chooses it.
 is_whole(T) = (is_array(T) ? eltype(T) : T) <: Integer
+"Whether some order multiplies two factors of whole numbers: two neighbours, or a number, which Julia moves, and any other."
+function can_meet(types)
+    whole = findall(is_whole, types)
+    length(whole) > 1 && (any(k -> is_number(types[k]), whole) || any(k -> k + 1 in whole, whole))
+end
 
 "A letter for what a factor is to Julia's `*`: a number, a vector, a row, a matrix, a transposed (`t`) matrix, or another array."
 function factor_kind(T)
@@ -15,13 +20,13 @@ function factor_kind(T)
 end
 
 """
-`*(args...)` in the order in which Julia takes the pairs, where two or more factors hold whole
-numbers. `nothing` for other factors. `LinearAlgebra` has a method for each form of three and
+`*(args...)` in the order in which Julia takes the pairs, where two factors of whole numbers can
+meet. `nothing` for other factors. `LinearAlgebra` has a method for each form of three and
 four factors that is not taken from the left (`matmul.jl`).
 """
 function in_julias_order!(b::Builder, ref, args)
     types = Type[atom_type(b, a) for a in args]
-    any(is_array, types) && count(is_whole, types) > 1 || return nothing
+    any(is_array, types) && can_meet(types) || return nothing
     times(xs...) = apply!(b, *, ref, Any[xs...], false)
     # A number times an array, entry by entry.
     scaled(k, x) = apply!(b, *, ref, Any[k, x], true)
@@ -47,11 +52,11 @@ function in_julias_order!(b::Builder, ref, args)
         "Write the brackets, as in `A * (B * x)`: such a product can leave the range of its type")
 end
 
-"`dot(x, A, y)`, where two or more operands hold whole numbers: Julia sums over the columns of `A`, or of what `A` is the transposed of."
+"`dot(x, A, y)`, where `A` and another operand hold whole numbers: Julia sums over the columns of `A`, or of what `A` is the transposed of."
 function dot_in_julias_order!(b::Builder, args)
     types = Type[atom_type(b, a) for a in args]
-    count(is_whole, types) > 1 || return nothing
     x, A, y = args
+    is_whole(types[2]) && (is_whole(types[1]) || is_whole(types[3])) || return nothing
     kinds = String(map(factor_kind, types))
     kinds == "vtv" && return write_instead!(b, dot, x, write_instead!(b, *, A, y))
     kinds == "vmv" || refuse("`dot` of three operands, of which two or more hold whole numbers, for these arrays. Write the brackets, as in `dot(x, A * y)`")
