@@ -75,7 +75,8 @@ function opened_body!(b::Builder, f, source, args, types)
     # A recorded body does not have the type that the function declares for its result.
     declared = Base.promote_op(f, types...)
     given = atom_type(b, result)
-    given === declared && return result
+    # Julia may know less about the result than the steps do, as for a law made inside.
+    given <: declared && return result
     source.recorded && is_number(declared) && is_number(given) && isconcretetype(declared) ||
         refuse("the result is a ", declared, ", not a ", given)
     as_number!(b, declared, result)

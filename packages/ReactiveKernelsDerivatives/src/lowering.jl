@@ -99,6 +99,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         owner = module_of(s, args[1])
         owner === nothing || return GlobalRef(owner, args[2].value)
         whole = lower!(b, s, args[1])
+        whole isa Law && return law_part(whole, args[2].value)
         held = of_known!(b, getproperty, Any[whole, args[2]])
         held === nothing || return held
         whole isa Parts ? part(whole, args[2].value) : write!(b, getproperty, whole, args[2])
@@ -176,6 +177,7 @@ end
 function callee(b::Builder, s::Scope, x)
     atom = x isa Expr ? lower!(b, s, x) : x isa Symbol ? lower!(b, s, x) : x isa QuoteNode ? x.value : x
     atom isa GlobalRef && return getglobal(atom.mod, atom.name), atom
+    (atom isa LawMethod || is_law(atom)) && return atom, :law
     atom isa Symbol && haskey(b.bindings, atom) && return b.bindings[atom], atom
     atom isa Union{Function,Type} && return atom, reference!(b, atom)
     (destructured_element(atom) !== nothing || operation_source(atom) !== nothing) && return atom, :operation
@@ -184,8 +186,7 @@ function callee(b::Builder, s::Scope, x)
 end
 
 function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
-    any(a -> Meta.isexpr(a, (:kw, :parameters, :...)), args) &&
-        refuse("the call of `", head, "` with keyword arguments or a splat")
+    args, keywords, given = by_keyword(head, args)
     any(a -> Meta.isexpr(a, :->), args) && refuse("the call of `", head, "` with a function written in place")
     name = head isa Symbol ? head : head isa GlobalRef ? head.name : nothing
     if name isa Symbol && !(head isa Symbol && haskey(s.names, head))
@@ -196,6 +197,13 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         end
     end
     f, ref = callee(b, s, head)
+    if is_law(f)
+        dotted && refuse("the law `", head, "` with a dot")
+        return law!(b, f, head, Any[lower!(b, s, a) for a in args], keywords, Any[lower!(b, s, a) for a in given])
+    end
+    isempty(keywords) ||
+        return with_keywords!(b, f, head, Any[lower!(b, s, a) for a in args], keywords, Any[lower!(b, s, a) for a in given], dotted)
+    f isa LawMethod && return called_law!(b, f, Any[lower!(b, s, a) for a in args], dotted)
     p = kernel_plan(f)
     if p !== nothing
         dotted && refuse("a call of the kernel `", head, "` with a dot")
@@ -240,7 +248,7 @@ end
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
-    held = dotted ? nothing : of_known!(b, f, args)
+    held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(f, args), Some(nothing))
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
     if dotted && any(a -> atom_type(b, a) <: Union{Tuple,NamedTuple}, args)

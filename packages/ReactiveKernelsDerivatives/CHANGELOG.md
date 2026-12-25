@@ -29,6 +29,9 @@
   ReactiveKernelsDistributionKernels work this way. A function that calls itself,
   writes into its arguments or hands out the bits of a number is refused by name. So
   is a tuple or a `Ref` beside an array under a dot.
+- Such a function can also be called in the cell of a plate, take keyword arguments
+  (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
+  arguments of Julia's own functions and with a dot are refused by name.
 - `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
   gradient flows through `x`.
 

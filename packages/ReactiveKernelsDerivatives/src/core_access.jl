@@ -177,6 +177,22 @@ kernel_plan(f) = nothing
 kernel_plan(f::KernelSpec) = plan(f)
 kernel_plan(f::RK._KernelPreparedChild) = f.kernel.plan
 
+"Whether `f(parameters...)` is a law or another object with methods, such as `normal`."
+is_law(f) = f isa Union{RK._KernelObjectSkeleton,RK.KernelObjectSpec}
+"The names of the parameters that `object` takes by position, or `nothing`."
+law_parameters(object) = RK._kernel_object_parameter_names(object)
+"The type of the law `object` with the named tuple type `P` of parameters."
+law_type(object, P) = RK.KernelObjectValue{typeof(object),P}
+"The graph of a law's method, from the parameters `names` and then the method's own arguments."
+function law_plan(object, names, method::Symbol)
+    try
+        plan(RK._kernel_object_value_endpoint(object, names, method))
+    catch e
+        e isa ArgumentError || rethrow()
+        refuse(e.msg)
+    end
+end
+
 "A number whose derivatives ReactiveKernels owns, as one graph with its value."
 const OwnedRule = RK.ScalarDerivativeRule
 

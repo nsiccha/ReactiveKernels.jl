@@ -99,6 +99,67 @@ end
     lp = sum(ignores_entries.(q, y[1] * q[2])) + sum(constant_entries.(q)) * q[1]
 end
 
+# Keywords: given, filled in, and with a default that reads another one.
+scaled(x; by = 2, plus = by + 1) = x * by + plus
+ReactiveKernels.@traceable shifted(x; by = 1) = x - by
+with_keywords(x, s) = scaled(x; by = s) * x + shifted(s; by = x^2)
+@kernel keywords(q::V, y::V) = begin
+    lp = scaled(q[1]; by = q[2]) + scaled(q[2]) * scaled(q[1]; plus = q[1] * q[2]) + shifted(q[1]; by = q[2])
+end
+@kernel keywords_in_a_helper(q::V, y::V) = begin
+    lp = with_keywords(q[1], q[2]) + sum(with_keywords.(q, y))
+end
+@kernel keywords_in_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        with_keywords(yi * q[1], q[2])
+    end
+    lp = sum(cells)
+end
+total_along(x) = sum(x; dims = 1)[1]
+@kernel keyword_of_base(q::V, y::V) = begin
+    lp = total_along(q)
+end
+
+# The same helpers in the cells of a plate: over its arrays, with what the cells
+# share, and with an array that every cell reads whole.
+ReactiveKernels.@traceable weighted(x, weights) = x * sum(weights) + x^2
+@kernel recorded_in_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        softened(yi * q[1], 1 + q[2]^2) + nested_twice(q[1], yi)
+    end
+    lp = sum(cells)
+end
+@kernel shared_in_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        plain(q[1], q[2]) * yi
+    end
+    lp = sum(cells) + q[1]
+end
+@kernel branch_in_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        returns_early(yi * q[1], q[2])
+    end
+    lp = sum(cells)
+end
+@kernel array_in_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        weighted(yi * q[1], q)
+    end
+    lp = sum(cells)
+end
+@kernel only_for_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        times_log(yi * q[1], q[2])
+    end
+    lp = sum(cells)
+end
+@kernel places_in_cells(q::V, k) = begin
+    cells = plate(k) do ki
+        plain(q[ki], q[1]) * ki
+    end
+    lp = sum(cells)
+end
+
 # A kernel inside an expression, and in one arm of a branch.
 @kernel square_and_more(x::T, s::T) = begin
     z = x * s

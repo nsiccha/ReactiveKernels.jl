@@ -46,6 +46,7 @@ include("entries.jl")
 include("rules.jl")
 include("bits.jl")
 include("calls.jl")
+include("laws.jl")
 include("gradient.jl")
 include("plates.jl")
 

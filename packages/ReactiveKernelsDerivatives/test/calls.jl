@@ -5,7 +5,7 @@ module Calls
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 using DifferentiationInterface: AutoEnzyme
-import Enzyme, ReactiveKernelsJS
+import Enzyme, MutatingFunctions, ReactiveKernelsJS
 
 module In64
 const T = Float64
@@ -36,8 +36,10 @@ function compare(kernel, q::Vector{T}, data...; step = cbrt(eps())) where {T}
     T === Float64 && @test given ≈ central(x -> density(x, data...), q; step) rtol = 1e-6 atol = 1e-9
 end
 
+allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+
 @testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
-        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :converted_result, :rounded_result, :shape_of_the_call, :loop_in_a_helper, :of_captured_data,
+        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
         :calls_a_kernel, :of_a_value, :of_a_closure, :of_a_reference)
     # A step that a value rounded to 32 bits still shows.
     step = name === :converted_result ? 2.0^-7 : cbrt(eps())
@@ -80,6 +82,29 @@ end
     @test slope(M.T[], M.T[-1]) == (0, M.T[])
     @test_throws DomainError slope(M.T[2], M.T[-1])
     compare(M.only_for_entries, M.T[1.5, 1.25], M.T[0.75, 0.5])
+end
+
+@testset "calls in the cells of a plate: $name, $(M.T)" for M in (In64, In32), name in (:recorded_in_cells,
+        :shared_in_cells, :branch_in_cells, :array_in_cells, :only_for_cells, :keywords_in_cells)
+    kernel = getglobal(M, name)
+    for y in (M.T[0.75, -0.5, 1.5], M.T[0.75], M.T[]), q in (M.T[0.5, 1.25], M.T[1.5, 0.25])
+        compare(kernel, q, y)
+        reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, y)
+        @test last(reused(q, y)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, y)) rtol = 64eps(M.T)
+        @test allocated(reused, q, y) == 0
+    end
+end
+@testset "calls in the cells of a plate: a scale that throws" begin
+    slope = prepare(gradient_kernel(In64.only_for_cells; active = :q))
+    @test slope([0.5, -1.0], Float64[]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError slope([0.5, -1.0], [1.0])
+end
+@testset "calls in the cells of a plate: places of type $K" for K in (Int, Int32, UInt8)
+    slope = prepare(gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Vector{K})))
+    density = prepare(In64.places_in_cells)
+    for k in (K[1, 3, 3, 2], K[3], K[]), q in ([0.5, 1.25, -0.5],)
+        @test last(slope(q, k)) ≈ central(x -> density(x, k), q) rtol = 1e-6 atol = 1e-9
+    end
 end
 
 @testset "calls: bits of the data" begin
@@ -128,6 +153,7 @@ end
 
 @testset "calls: refused by name" begin
     @test_throws "`rand` reads none of them" gradient_kernel(In64.draws; active = :q)
+    @test_throws "`sum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
     @test_throws "`calls_itself` calls itself" gradient_kernel(In64.recursive; active = :q)
     @test_throws "`fills!` changes what it is given" gradient_kernel(In64.writes_an_array; active = :q)
     @test_throws "reads the bits" gradient_kernel(In64.reads_bits; active = :q)
@@ -137,11 +163,26 @@ end
     @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
     @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
     @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
+    # Over all entries at once, `log` would also run for those that do not take its
+    # side of the branch, and throw where Julia does not.
+    for kernel in (Laws.normal_dotted, Laws.normal_in_cells)
+        @test_throws "where `log` can throw" gradient_kernel(kernel; active = :q)
+    end
 end
 
 @testset "laws: $name" for (name, points) in pairs(Laws.LAWS)
     for y in points, q in ([1.5, 0.75], [0.6, 2.0])
         compare(getglobal(Laws, name), q, y)
+    end
+end
+@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),)
+    kernel = getglobal(Laws, name)
+    for observed in (y, y[1:1], y[1:0]), q in ([1.5, 0.75], [0.6, 2.0])
+        X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
+        compare(kernel, q, X, observed)
+        reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
+        @test last(reused(q, X, observed)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, X, observed)) rtol = 64eps()
+        @test allocated(reused, q, X, observed) == 0
     end
 end
 end

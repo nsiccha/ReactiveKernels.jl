@@ -77,6 +77,37 @@ end
 @kernel of_normal_logccdf(q::V, y::Float64) = begin
     lp = normal(q[1], q[2]).logccdf(y)
 end
+# A law inside an ordinary function, and one that is handed to a function.
+normal_score(y, m, s) = normal(; location = m, log_scale = s).logpdf(y)
+poisson_score(y, eta) = poisson(; log_rate = eta).logpdf(y)
+by_position(y, m, s) = (law = normal(m, s); law.logpdf(y) + law.logcdf(y) * law.location)
+score(law, y) = law.logpdf(y) * law.scale
+@kernel keyword_law_in_a_helper(q::V, y::Float64) = begin
+    lp = normal_score(y, q[1], q[2])
+end
+@kernel law_in_a_helper(q::V, y::Float64) = begin
+    lp = by_position(y, q[1], q[2])
+end
+@kernel count_law_in_a_helper(q::V, y::Int) = begin
+    lp = poisson_score(y, q[1]) * q[2]
+end
+@kernel law_as_an_argument(q::V, y::Float64) = begin
+    lp = score(normal(q[1], q[2]), y)
+end
+@kernel normal_dotted(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = sum(normal_score.(y, X * q, q[1]))
+end
+@kernel normal_in_cells(q::V, X::Matrix{Float64}, y::V) = begin
+    mu = X * q
+    cells = plate(y, mu) do yi, mi
+        normal_score(yi, mi, q[1])
+    end
+    lp = sum(cells)
+end
+all_of(y, m, s) = sum(normal(m, s).logpdf.(y))
+@kernel method_with_a_dot(q::V, X::Matrix{Float64}, y::V) = begin
+    lp = all_of(y, q[1], q[2])
+end
 # A law on one side of a branch.
 @kernel in_a_branch(q::V, y::Float64) = begin
     lp = y > 0 ? normal(q[1], q[2]).logpdf(y) : poisson(; log_rate = q[1]).logpdf(3)
@@ -89,4 +120,5 @@ const LAWS = (; special_functions = REAL, of_normal = REAL, of_normal_log_scale 
     of_bernoulli_logit = (true, false), of_gamma = REAL, of_beta = (0.25, 0.75), of_exponential = REAL,
     of_lognormal = REAL, of_student_t = REAL, of_cauchy = REAL, of_laplace = REAL, of_logistic = REAL,
     of_weibull = REAL, of_negative_binomial = COUNTS, of_inverse_gamma = REAL, of_beta_binomial = COUNTS,
-    of_normal_logcdf = (0.5, 2.5, -20.0), of_normal_logccdf = (0.5, 2.5, 20.0), in_a_branch = (0.5, -0.5))
+    of_normal_logcdf = (0.5, 2.5, -20.0), of_normal_logccdf = (0.5, 2.5, 20.0), in_a_branch = (0.5, -0.5),
+    keyword_law_in_a_helper = REAL, law_in_a_helper = REAL, count_law_in_a_helper = COUNTS, law_as_an_argument = REAL)
