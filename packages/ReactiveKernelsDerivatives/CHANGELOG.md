@@ -74,6 +74,12 @@
   `log(w / exp(x))` had slope 0 instead of -1 at `x = 400`, without an error, and
   `w * (y / exp(x))` had `NaN` at `x = 720`. The same holds for `inv(x)`, and for a
   product below the line, as in `w / (3 * exp(x))`.
+- Not right yet, where a step in between is 0 or infinite although the value is not:
+  `log1p(-(1 / (1 + exp(-x))))` over an array has slope 0 instead of -2.7e-261 at
+  `x = -600`, and `NaN` from -750 down, both as with Enzyme. `log(3 * logistic(x))` has
+  `Inf` instead of 1 at -720, where Enzyme has `NaN`. `log(w / exp(x))` has `Inf` instead
+  of 1 in `w` at `x = 720`, as with Enzyme. `sqrt(w / exp(x))`, whose value is 0 at
+  `x = 800` for `w = 1e-300`, has `NaN` in `x` and `Inf` in `w`, where Enzyme has 0 for both.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.
