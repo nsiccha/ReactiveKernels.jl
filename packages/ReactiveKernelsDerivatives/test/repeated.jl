@@ -31,6 +31,16 @@ end
     m = sort(exp.(z))[1] + sum(x -> x^2, z)
     lp = sum(q .* exp.(z)) + m
 end
+# It gives another value each time, as `rand` does.
+const CALLS = Ref(0)
+counted(y) = (CALLS[] += 1; y .* CALLS[])
+@kernel of_the_author(q::V, y::V) = begin
+    lp = sum(q .* counted(y)) + sum(q .* counted(y))
+end
+@kernel robust(q::V, y::V) = begin
+    r = (y .- q[1]) ./ exp(q[2])
+    lp = -sum(ifelse.(abs.(r) .< 1, r .^ 2 ./ 2, abs.(r) .- 0.5))
+end
 @kernel three_inputs(x::V, y::V, z::V) = begin
     lp = sum(abs2, (x .+ y) .+ z)
 end
@@ -88,6 +98,10 @@ end
     @test allunique(map(objectid, (x_bar, y_bar, z_bar)))
 end
 
+@testset "a function of the author keeps each of its calls" begin
+    @test count("counted", steps_of(gradient_kernel(Repeated.of_the_author; active = :q))) == 2
+end
+
 # Kinds of steps that another file adds are left alone until they say otherwise.
 struct UnknownStep end
 @testset "behind a step that may write, nothing is found again" begin
@@ -101,4 +115,28 @@ struct UnknownStep end
     second = D.write!(b, sin, :x)
     @test second !== first_ && D.write!(b, sin, :x) === second
     @test D.write!(D.nested(b), sin, :x) ∉ (first_, second)
+end
+
+@testset "steps taken back are not found, and an array is equal only to itself" begin
+    D = ReactiveKernelsDerivatives
+    b = D.Builder(@__MODULE__)
+    b.types[:x] = Float64
+    b.forward = false
+    kept = D.write!(b, sin, :x)
+    gone = D.write!(b, cos, :x)
+    # Nothing is said to the table, and as many steps are there as before.
+    pop!(b.steps)
+    D.write!(b, tan, :x)
+    @test D.write!(b, sin, :x) === kept && D.write!(b, cos, :x) !== gone
+    one_array, other = [1.0, 2.0], [1.0, 2.0]
+    @test D.atom_key(one_array) == D.atom_key(one_array) != D.atom_key(other)
+    @test D.atom_key(QuoteNode(one_array)) != D.atom_key(QuoteNode(other)) != D.atom_key(other)
+    @test D.atom_key((one_array,)) == D.atom_key((one_array,)) != D.atom_key((other,))
+    @test D.atom_key(NaN) == D.atom_key(NaN) && D.atom_key(0.0) != D.atom_key(-0.0)
+    @test D.atom_key(:x) == D.atom_key(Symbol("x")) && D.atom_key(1) != D.atom_key(1.0)
+end
+
+@testset "cheap arithmetic that two loops read gets no array of its own" begin
+    source = steps_of(gradient_kernel(Repeated.robust; active = :q))
+    @test !occursin("= abs", source) && count("abs.(", source) >= 2
 end
