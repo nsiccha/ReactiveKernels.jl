@@ -531,7 +531,7 @@ function _device_gradient(given, kernel, data)
         have, " inputs and ", want, " outputs"))
     density = _device_binding(given)
     # Both would keep their derivatives in the same storage.
-    _calls_derivative(density) && throw(Procedures.ProcedureError(
+    _calls_derivative(density isa ProceduresDevice.OnJulias ? _DeviceKernel(kernel) : density) && throw(Procedures.ProcedureError(
         "a kernel whose gradient is taken inside a method takes a derivative itself; a `DeviceGradient` takes first derivatives only"))
     ProceduresDevice.DeviceGradient(_Density(density, given), ())
 end

@@ -115,7 +115,7 @@ launch!(climbing, zeros(Int, 3), climbed, (positions, controls, Shared(target)))
 climbed
 ```
 
-An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. Every other derivative runs as ordinary Julia, which allocates, and a device refuses the method: a pushforward, Jacobian or pullback kernel, a gradient with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. So does one that gets an array of the method inside another value, such as `Problem(data)`. Pass the array itself, or a tuple or named tuple of arrays.
+An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. Every other derivative runs as ordinary Julia, which allocates, and a device refuses the method: a pushforward, Jacobian or pullback kernel, a gradient that a function calls, one with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. So does one that gets an array of the method inside another value, such as `Problem(data)`. Pass the array itself, or a tuple or named tuple of arrays.
 
 `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density that is not a kernel. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
 

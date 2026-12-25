@@ -15,6 +15,7 @@ module ProceduresDevice
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
 import .._canonical_locals, .._displaces, .._quantile_between, .._quantile_types
+import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
 

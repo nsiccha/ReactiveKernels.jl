@@ -204,7 +204,12 @@ end
 
 # Any other way to the call, here through a function, gives it the slot's arrays as
 # ordinary ones: right numbers, and no silent 0.
+@traceable size_of_slope(q, data) = sum(abs2, slope(1 .* q, data)[2])
 @testset "a derivative kernel called by a function" begin
+    @kernel by_function(q::V, data::V) = begin
+        y = size_of_slope(q, data)
+    end
+    same_as_julia(method(by_function, [:q => V, :data => V], :y), (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
     p = Procedure(:evaluate; inputs = [:a => Float64, :data => V], outputs = (:value, :g),
         body = [Call((:value, :g), FunctionCallee(:indirect, (a, data) -> number_slope(a, 1 .* data); outputs = 2), (:a, :data))])
     same_as_julia(p, (Q[2, :], Q), (zeros(3), zeros(3)); named = false, allocates = true)
@@ -476,7 +481,10 @@ end
     @test !all(isempty, m.shadows)
 end
 
-# Two that ask for the type of an array get Julia's own, and so say what they say in Julia.
+struct Problem{A}
+    y::A
+end
+# Those that ask for the type of an array get Julia's own, and so say what they say in Julia.
 @kernel asking_child(q::V, data::V) = begin
     cells = plate(q) do a
         number_slope(a, data)[2]
@@ -485,6 +493,15 @@ end
 end
 @kernel asking_in_one(q::V, data::V) = begin
     out = q isa Vector ? sum(abs2, slope(q, data)[2]) : -1.0
+end
+@kernel asking_inside(q::V, p) = begin
+    out = p.y isa Vector ? sum(abs2, slope(q, p.y)[2]) : -1.0
+end
+@kernel joined_in_one(q::V, data::V, list::Vector{V}) = begin
+    out = begin
+        value = slope(q, data)[1]
+        reduce(vcat, list)
+    end
 end
 @kernel joined_child(q::V, data::V, list::Vector{V}) = begin
     cells = plate(q) do a
@@ -499,24 +516,39 @@ end
     @kernel in_arm(q::V, data::V, on::Bool) = begin
         y = on ? asking_child(q, data) : 0.0
         z = on ? asking_in_one(q, data) : 1.0
+        x = 2 * asking_inside(q, Problem(data))
     end
-    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z))
-    @test prepare_nonallocating(p)(Q[:, 1], DATA, true).y != -1.0
-    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3)); named = false, allocates = true)
+    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z, :x); types = (; y = Float64, z = Float64, x = Float64))
+    @test all(!=(-1.0), values(prepare_nonallocating(p)(Q[:, 1], DATA, true)))
+    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3), zeros(3)); named = false, allocates = true)
     # The gradient of a kernel that calls such a one is ordinary Julia's.
-    asked = ad_value_and_gradient_kernel(asking_in_one, AutoEnzyme(); active = :q, want = :out)
+    @kernel calls_asking(q::V, data::V) = begin
+        out = 2 * asking_in_one(q, data)
+    end
+    asked = ad_value_and_gradient_kernel(calls_asking, AutoEnzyme(); active = :q, want = :out)
     @test ReactiveKernels._slot_derivative(asked) isa ReactiveKernels._JuliaDerivative
+    @test_throws "first derivatives only" DeviceGradient(KernelCallee(asking_in_one; have = (:q, :data), want = :out))
+    # One that takes no derivative has a gradient, as before.
+    @kernel asking(q::V) = begin
+        lp = q isa Vector ? -sum(abs2, q) : 0.0
+    end
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:value, :g),
+        body = [Call((:value, :g), External(:asked; inputs = (V,), outputs = (Float64, V)), :q)])
+    m = prepare_nonallocating(p; externals = (; asked = DeviceGradient(asking)))
+    @test m(DATA).value ≈ -sum(abs2, DATA) && m(DATA).g ≈ -2 .* DATA
     # The caller writes into the joined list, which leaves the list as it is.
     @kernel writes(q::V, data::V) = begin
         y = begin
-            list = [1.0 .* q]
-            joined = joined_child(q, data, list)
+            list = [k .* q for k in 1:1]
+            joined, other = joined_child(q, data, list), joined_in_one(q, data, list)
             joined[1] = 100.0
-            list[1][1] + joined[1] + joined[2]
+            other[1] = 1000.0
+            list[1][1] + joined[1] + joined[2] + other[1]
         end
     end
-    @test interpret(method(writes, [:q => V, :data => V], :y), Q[:, 1], DATA) ≈ 105.0
-    same_as_julia(method(writes, [:q => V, :data => V], :y), (Q, Shared(DATA)), (zeros(3),); named = false)
+    p = method(writes, [:q => V, :data => V], :y; types = (; y = Float64))
+    @test interpret(p, Q[:, 1], DATA) ≈ 1105.0
+    same_as_julia(p, (Q, Shared(DATA)), (zeros(3),); named = false)
 end
 
 @testset "a range, a tuple and a wrapped array" begin
@@ -550,9 +582,6 @@ end
     same_as_julia(p, (Q[2, :], [sin(i * j * k) for i in 1:3, j in 1:2, k in 1:3]), (zeros(3), zeros(3)); named = false)
 end
 
-struct Problem{A}
-    y::A
-end
 @kernel of_problem(a::Float64, p) = begin
     lp = -sum(abs2, a .- p.y) / 2 + 3a
 end
@@ -616,10 +645,26 @@ end
             body = [Call((:value, :d), callee, (:a, :x, :y))])
         same_as_julia(p, (Q[2, :], Q, Shared(DATA)), (zeros(3), zeros(3)); named = false, allocates = true)
     end
+    # A function that the kernel makes, with what it reads.
+    @kernel of_function(a::Float64, f) = begin
+        lp = -sum(abs2, a .- data_of(f())) / 2 + 3a
+    end
+    made = ad_value_and_gradient_kernel(of_function, AutoEnzyme(); active = :a, want = :lp)
+    @kernel in_function(a::Float64, y::V) = begin
+        value, d = begin
+            held = Any[y]
+            made(a, () -> held)
+        end
+    end
+    p = method(in_function, [:a => Float64, :y => V], (:value, :d); types = (; value = Float64, d = Float64))
+    @test interpret(p, 2.0, DATA).d ≈ 1.0
+    same_as_julia(p, (Q[2, :], Shared(DATA)), (zeros(3), zeros(3)); named = false, allocates = true)
     # What holds none stays as it is.
     knot = Any[1.0]
     push!(knot, knot)
-    for x in (Any[DATA], Dict(:y => DATA), Loose((DATA, 1.0)), knot, density, prepare(density; want = :lp))
+    chain = foldl((next, k) -> Loose((k, next)), 1:100_000; init = Loose(1.0))
+    @test ProceduresDevice._holds_one_of_a_slot(chain) === false
+    for x in (Any[DATA], Dict(:y => DATA), Loose((DATA, 1.0)), knot, collect(()), density, prepare(density; want = :lp))
         @test ProceduresDevice._holds_one_of_a_slot(x) === false
         @test ReactiveKernels._ad_without_slot_arrays((x, 1.0)) === (x, 1.0)
     end

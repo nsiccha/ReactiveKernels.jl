@@ -229,11 +229,10 @@ ad_value_and_pushforward_kernel(spec::KernelSpec,
                                 active::Union{Symbol,Tuple{Vararg{Symbol}}}, want::Symbol) =
     _ad_derivative_kernel(:pushforward, spec, backend, active, want)
 
-function (g::ADDerivativeKernel{:pushforward,A})(given::Vararg{Any,N}) where {A,N}
+function (g::ADDerivativeKernel{:pushforward,A})(args::Vararg{Any,N}) where {A,N}
     N == g.inputs + 1 || _ad_kernel_arguments_error(g, N)
-    args = _ad_without_slot_arrays(given)
     active, point, contexts, call = _ad_kernel_operands(g, Base.front(args))
-    direction = _ad_kernel_direction(Val(A), active, last(args))
+    direction = _ad_kernel_direction(Val(A), active, only(_ad_without_slot_arrays((last(args),))))
     # The point's scalars are references in a tuple of active ports, and so
     # are the direction's.
     A isa Symbol || (direction = map(_ad_active_point_component, direction))
@@ -341,12 +340,11 @@ ad_value_and_pullback_kernel(spec::KernelSpec,
                              active::Union{Symbol,Tuple{Vararg{Symbol}}}, want::Symbol) =
     _ad_derivative_kernel(:pullback, spec, backend, active, want)
 
-function (g::ADDerivativeKernel{:pullback})(given::Vararg{Any,N}) where {N}
+function (g::ADDerivativeKernel{:pullback})(args::Vararg{Any,N}) where {N}
     N == g.inputs + 1 || _ad_kernel_arguments_error(g, N)
-    args = _ad_without_slot_arrays(given)
     _, point, contexts, call = _ad_kernel_operands(g, Base.front(args))
     value = _ad_kernel_primal(call, point, contexts)
-    cotangent = _ad_like_value(value, last(args), "the cotangent of :$(g.want)")
+    cotangent = _ad_like_value(value, only(_ad_without_slot_arrays((last(args),))), "the cotangent of :$(g.want)")
     value, _ad_kernel_result(g, point,
         _ad_kernel_pullback(g.call, call, g.backend, point, cotangent, contexts))
 end

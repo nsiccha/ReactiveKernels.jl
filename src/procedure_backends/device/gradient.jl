@@ -78,32 +78,45 @@ end
 # code that looks for it, where the type does not say so. Through a value that is neither
 # an array nor a tuple a derivative would not see what the density stores in that arena.
 const _OfASlot = Union{Arena,DeviceArray}
-# What a kernel keeps without a concrete type is its graph and its code, never a value of a call.
-_kept_by_a_kernel(inside) = any(T -> Base.moduleroot(parentmodule(T)) === Base.moduleroot(@__MODULE__), inside)
+# What holds no value of a call. A kernel has its graph, which is large and has no types.
+const _HoldsNone = Union{Type,Module,Method,Expr,Symbol,AbstractString,AbstractChar,Number,Nothing,Missing,Procedures.Callee,Procedures.Procedure,
+    KernelSpec,PreparedKernel,Graph,Plan,ADDerivativeKernel}
 function _of_a_slot(@nospecialize(T), code, inside = ())
+    # Also `Union{}`, the entries of an empty array, which is a type of everything.
+    T <: _HoldsNone && return false
     T <: _OfASlot && return true
-    T <: Union{Type,Module,Symbol,AbstractString,AbstractChar,Number,Nothing,Missing} && return false
-    isconcretetype(T) && !(T in inside) || return _kept_by_a_kernel(inside) ? false : :(_holds_one_of_a_slot($code, seen))
+    isconcretetype(T) && !(T in inside) && length(inside) < 8 || return :(_look_later!(open, $code))
+    inside = (inside..., T)
+    # A function in the code of a kernel, with what it reads from around it.
+    T <: _KernelSource && return _of_a_slot(fieldtype(T, :captures), :(getfield($code, :captures)), inside)
     if _on_heap(T)
-        held = _of_a_slot(eltype(T), code, (inside..., T))
-        return held isa Bool ? held : :(_entries_hold_one($code, seen))
+        held = _of_a_slot(eltype(T), code, inside)
+        return held isa Bool ? held : :(_look_at_entries!(open, $code))
     end
     isstructtype(T) || return false
     looks = Any[]
     for (k, F) in enumerate(fieldtypes(T))
-        held = _of_a_slot(F, :(getfield($code, $k)), (inside..., T))
+        held = _of_a_slot(F, :(getfield($code, $k)), inside)
         held === true && return true
         held === false || push!(looks, :(isdefined($code, $k) && $held))
     end
     isempty(looks) ? false : foldr((a, b) -> :($a || $b), looks)
 end
-_holds_one_of_a_slot(x) = _holds_one_of_a_slot(x, Base.IdSet{Any}())
-# `seen` has the mutable values on the way: one can hold itself.
-@generated function _holds_one_of_a_slot(x, seen)
+# `open` has the values that are still to be looked at, and `seen` the mutable ones that were:
+# one can hold itself.
+function _holds_one_of_a_slot(x)
+    seen, open = Base.IdSet{Any}(), Any[x]
+    while !isempty(open)
+        _holds_one_here(pop!(open), seen, open) && return true
+    end
+    false
+end
+@generated function _holds_one_here(x, seen, open)
     held = _of_a_slot(x, :x)
     held isa Bool || !ismutabletype(x) ? held : :(x in seen ? false : (push!(seen, x); $held))
 end
-_entries_hold_one(x, seen) = any(k -> isassigned(x, k) && _holds_one_of_a_slot(x[k], seen), eachindex(x))
+_look_later!(open, x) = (x isa _HoldsNone || push!(open, x); false)
+_look_at_entries!(open, x) = (foreach(k -> isassigned(x, k) && _look_later!(open, x[k]), eachindex(x)); false)
 @generated function _without_one_of_a_slot(x)
     held = _of_a_slot(x, :x)
     Expr(:block, Expr(:meta, :inline), held === false ? :x : held === true ? :(_held_in_another(x)) : :(_holds_one_of_a_slot(x) ? _held_in_another(x) : x))

@@ -73,6 +73,9 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
+# A kernel that asks for the type of an array can do that for one inside another value.
+@inline (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N} =
+    ProceduresDevice._stored_in(b.arena, b.f.f(_ad_without_slot_arrays(arguments)...))
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, g::Union{_SlotGradient,_JuliaDerivative}, arguments::Vararg{Any,N}) where {N} = g(arena, arguments...)
 
 # What stands in a slot for a value that the code of a kernel names, or `nothing` for one
@@ -91,12 +94,17 @@ end
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
-    f = _source_callable(op.f, op.source, op.mod, n, (), known)
+    f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
     _calls_derivative(f) || return nothing
     record = _source_record(op.f)
     asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(_source_params(record, n)) ∪ keys(_source_captures(record)))
     asks === nothing ? f : ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`"))
 end
+# With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its
+# value (`_joined_last`): the code around may write into it.
+_own_last(ex) = Meta.isexpr(ex, :let, 2) || Meta.isexpr(ex, :block) && !isempty(ex.args) ? Expr(ex.head, ex.args[1:end-1]..., _own_last(ex.args[end])) :
+    Meta.isexpr(ex, (:if, :elseif)) ? Expr(ex.head, ex.args[1], map(_own_last, ex.args[2:end])...) :
+    _is_join(ex) ? Expr(:block, Expr(:(=), Symbol("#joined"), ex), Symbol("#joined")) : ex
 # The values that the code of a kernel took from around it are among its constants.
 _slot_constant(x) = (form = _slot_form(x); form === nothing ? x : form)
 @inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena}) = _with_arena(arena, f)
