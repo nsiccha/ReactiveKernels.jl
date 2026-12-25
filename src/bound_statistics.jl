@@ -2097,7 +2097,7 @@ end
 # is statement `at` of `block`; `nothing` for anything else.
 function _ls_factored_block(ex)
     ex isa Expr && ex.head === :if && length(ex.args) == 2 && ex.args[1] isa Symbol &&
-        endswith(String(ex.args[1]), _spf_mark()) && Meta.isexpr(ex.args[2], :block) ||
+        endswith(String(ex.args[1]::Symbol), _spf_mark()) && Meta.isexpr(ex.args[2], :block) ||
         return nothing
     block = ex.args[2]
     positions = [k for (k, a) in enumerate(block.args) if !(a isa LineNumberNode)]
