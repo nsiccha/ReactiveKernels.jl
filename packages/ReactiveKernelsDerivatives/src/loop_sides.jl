@@ -34,10 +34,19 @@ end
 const SIMD = Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
 
 """
-The statement `x` of a region, without the marker if it writes into an array: the
-core would then allocate that array in every call.
+The statement `x` of a region, without the marker if it writes into an array or makes
+one: the core would then allocate that array in every call.
 """
-marked(x::Expr) = any_part(a -> a.head in (:(=), :(+=)) && Meta.isexpr(a.args[1], :ref), x) ? unmarked(x) : x
+marked(x::Expr) = any_part(uses_memory, x) ? unmarked(x) : x
+# `a[i] = value`, `add_at!(a, row, k, :)`, and `sin.(row)`, `row .* row` or `copy(row)`, which are arrays of their own.
+function uses_memory(x::Expr)
+    x.head === :call || return x.head in (:(=), :(+=)) && Meta.isexpr(x.args[1], :ref) || x.head === :. && Meta.isexpr(x.args[end], :tuple)
+    # A function stands there as a plain name if it means the same in the author's module.
+    f = x.args[1]
+    name = f isa GlobalRef ? f.name : f isa Function ? nameof(f) : f
+    name isa Symbol || return false
+    Base.isoperator(name) ? startswith(String(name), '.') : endswith(String(name), '!') || any(g -> nameof(g) === name, MAKES_ARRAY)
+end
 unmarked(x) = x
 unmarked(x::Expr) = Expr(x.head, (unmarked(a) for a in x.args if a != SIMD)...)
 any_part(f, x) = false

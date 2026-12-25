@@ -64,9 +64,9 @@ ReactiveKernels.@traceable shifted(A, s, rows, columns) =
     add_to_diagonal!(identity.(with_size(A, rows, columns)), s, rows)
 @inline with_size(A, rows, columns) = (size(A, 1) == rows == columns == size(A, 2) || sizes_differ(A, A); A)
 # `Matrix{T}(I, rows, columns)`.
-ReactiveKernels.@traceable unit_matrix(T, rows, columns) = add_to_diagonal!(zeros(T, rows, columns), true)
+ReactiveKernels.@traceable unit_matrix(::Type{T}, rows, columns) where {T} = add_to_diagonal!(zeros(T, rows, columns), true)
 # `Matrix{T}(s * I, rows, columns)`, which has zeros beside the diagonal for any `s`.
-ReactiveKernels.@traceable scaled_unit(T, rows, columns, s) = add_to_diagonal!(zeros(T, rows, columns), s)
+ReactiveKernels.@traceable scaled_unit(::Type{T}, rows, columns, s) where {T} = add_to_diagonal!(zeros(T, rows, columns), s)
 # The structured matrix `x` as a plain one.
 ReactiveKernels.@traceable dense(x) = add_entries!(zeros(eltype(x), size(x, 1), size(x, 2)), x)
 function add_entries!(out, c)

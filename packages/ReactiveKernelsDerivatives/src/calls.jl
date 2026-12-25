@@ -34,6 +34,10 @@ no rule for it. `nothing` where the call stays one step.
 function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     b.forward || return nothing
     types = Type[atom_type(b, a) for a in args]
+    if any(a -> a isa Column, args)
+        value = dotted ? opened!(b, f, ref, beside_columns!(b, ref, args), true) : nothing
+        return value === nothing ? nothing : column_like(b, value, args)
+    end
     if any(a -> a isa Each, args) && all(T -> is_number(T) || T <: Type, types)
         # In the cell of a plate: over the arrays that have an entry for each cell.
         value = opened!(b, f, ref, Any[whole(a) for a in args], true)

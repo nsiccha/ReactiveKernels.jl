@@ -121,6 +121,9 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
         write!(b, Base.vect, (lower!(b, s, a) for a in args)...)
+    elseif (head === :vcat || head === :hcat) && !any(a -> Meta.isexpr(a, (:row, :..., :nrow)), args)
+        f = head === :vcat ? vcat : hcat
+        apply!(b, f, GlobalRef(Base, nameof(f)), Any[lower!(b, s, a) for a in args], false)
     elseif head === :tuple
         parts!(b, s, args)
     elseif head === Symbol("'")
@@ -177,11 +180,17 @@ function module_of(s::Scope, x::Expr)
     owner isa Module && isdefined(owner, name) && getglobal(owner, name) isa Module ? getglobal(owner, name) : nothing
 end
 
+# To an array with the same entries, `convert` copies a view or a `reshape`. The core has a
+# buffer for a dotted step, and none for that `convert` or a `copy`.
+is_a_copy(b::Builder, a, T::Type) = a isa Symbol && T <: Array && (V = atom_type(b, a)) <: AbstractArray && eltype(V) === eltype(T) &&
+    Base.promote_op(copy, V) === T
+copied!(b::Builder, a) = write!(b, identity, a; dotted = true)
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
     T isa Type && atom_type(b, value) <: T && return value
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
+    T isa Type && is_a_copy(b, value, T) && return copied!(b, value)
     write!(b, convert, type, value)
 end
 
@@ -233,6 +242,13 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     if ref === :operation
         dotted && refuse("an operation of a graph with a dot")
         return operation!(b, f, Any[lower!(b, s, a) for a in args])
+    end
+    # `maximum(f, x)` is that of `f.(x)`. Of data it stays the call it is.
+    if f in (maximum, minimum) && !dotted && length(args) == 2
+        x = lower!(b, s, args[2])
+        is_active(b, x) || return apply!(b, f, ref, Any[lower!(b, s, args[1]), x], false)
+        g, gref = callee(b, s, args[1])
+        return write!(b, largest_of(f, g), apply!(b, g, gref, Any[x], true))
     end
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
@@ -378,7 +394,7 @@ function lower_read!(b::Builder, s::Scope, args)
     column = column_of(b, array)
     column === nothing || length(index) != 1 || !(atom_type(b, only(index)) <: Integer) || atom_type(b, only(index)) === Bool ||
         return write!(b, getindex, column[1], only(index), column[2])
-    write!(b, getindex, array, index...)
+    read_at!(b, array, index...)
 end
 with_end(x, array, k, n) = x
 with_end(x::Symbol, array, k, n) = x !== :end ? x :

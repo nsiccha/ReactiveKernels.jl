@@ -447,6 +447,7 @@ How many entries the vector or range `each` has, and `entry(builder, k, base)`,
 which writes the entry at the position `k`.
 """
 function each_entry!(b::Builder, each)
+    columns_in(b, each) === nothing || return each_column!(b, each)
     T = atom_type(b, each)
     T <: AbstractVector && isconcretetype(T) && eltype(T) <: Number || refuse("a loop over a ", T)
     d = each isa Symbol ? get(b.definitions, each, nothing) : nothing
@@ -460,7 +461,7 @@ function each_entry!(b::Builder, each)
     end
     # Of a part of an array too: what goes to its entries goes on to that array.
     T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
-    passes, (inner, k, base) -> write!(inner, getindex, each, k; base)
+    passes, (inner, k, base) -> read_at!(inner, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
 
@@ -495,12 +496,18 @@ function size_reads_active(b::Builder, a, seen)
     s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
         entry_size_reads_active(b, s, seen)
     any(f -> f === s.f, SIZED_BY_ARRAYS) && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
+    # `reshape(x, m, n)` has the size it is given, where `:` is what the size of `x` leaves.
+    s.f === reshape && return any(x -> reads_active(b, x, seen), s.args[2:end]) ||
+        any(x -> has_colon(atom_type(b, x)), s.args[2:end]) && size_reads_active(b, first(s.args), seen)
+    s.f === convert && return size_reads_active(b, last(s.args), seen)
     # `similar(x)` has the size of `x`, or the one it is given. It reads no entry of `x`.
     s.f === similar && return size_reads_active(b, first(s.args), seen) || any(x -> reads_active(b, x, seen), s.args[2:end])
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
-        any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
+        any(x -> atom_type(b, x) <: Union{Integer,Tuple} && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
 end
+"Whether `:` is among the sizes of type `T`, which can stand in a tuple."
+has_colon(T::Type) = T === Colon || T <: Tuple && (!isconcretetype(T) || Colon in fieldtypes(T))
 # What an index has to do with the size of the part it reads: `:` takes the size of the array,
 # a mask counts what is `true` in it, and a list or a range has a size of its own.
 function index_size_reads_active(b::Builder, array, i, seen)

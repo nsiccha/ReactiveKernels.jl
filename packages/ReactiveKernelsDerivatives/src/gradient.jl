@@ -25,9 +25,11 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, functions and kernels that the kernel calls, plates and `for` loops.
+tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
+kernel calls, plates and `for` loops.
 
-- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
+- **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
+  or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
   carry numbers from one pass to the next and write into arrays that their statement
   makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
   that of a `scan`, whose carry and output are numbers.
@@ -35,6 +37,9 @@ tuples, functions and kernels that the kernel calls, plates and `for` loops.
   itself, read entries of vectors and matrices, run over a row of data, also where the
   rows have different lengths, and contain another plate. What the cells share runs
   only if there is a cell. A plate that no gradient flows through can be any plate.
+  Over `eachcol(A)` or `eachrow(A)` of a matrix that the gradient flows through, a cell
+  can compute elementwise with its column, read an entry of it, and take its `sum`,
+  `dot`, `maximum`, `minimum` or `logsumexp`.
 - **Linear algebra:** `cholesky`, `rk_cholesky_lower`, `logdet` of a factorization or a
   triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`, `UpperTriangular`,
   `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`. JavaScript and WebGPU have no
@@ -52,13 +57,13 @@ on the way to it, for one entry, is within a factor of `n` of the largest one.
 
 A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
 `history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate
-over the rows of an array in `active`, other factorizations and functions that have no
+over the vectors of a list in `active`, other factorizations and functions that have no
 known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names
 them.
 
 The matrices of one elementwise expression must have one size, and so must the
-arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
-`dims` may stand beside matrices, with one number per row or per column. Where Julia
+arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum`, `logsumexp`,
+`maximum` or `minimum` with `dims` may stand beside matrices, with one number per row or per column. Where Julia
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`.
 
 An assignment that nobody reads is not run, also not for the error it would throw: with
@@ -71,6 +76,9 @@ gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its o
 are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`, `acosh` and
 `pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one is infinite,
 and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1.
+
+Where several entries are equal to the `maximum`, the first of them has its slope, and
+where several are equal to the `minimum`, the last, as with Enzyme.
 
 A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
 triangle and zeros in the other. An entry that stands for two places has the sum of
@@ -220,7 +228,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
     before = mark(b)
     results = try
         statement = recipe_statement(r)
-        any(a -> a isa Each, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
+        any(a -> a isa Union{Each,Column}, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
             refuse("a loop in the cell of a plate")
         if statement !== nothing
             names = Dict{Symbol,Any}(zip(statement.names, inputs))
@@ -322,6 +330,7 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
     why = why_it_writes(r, Type[atom_type(b, a) for a in inputs])
     why === nothing || refuse("`", only_name(r), "`", why)
+    any(a -> a isa Column, inputs) && refuse("`", only_name(r), "`, which is called whole, of a column in the cell of a plate")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])

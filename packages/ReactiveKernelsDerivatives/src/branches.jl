@@ -59,10 +59,10 @@ function lower_statement!(b::Builder, s::Scope, ex)
         # What it does beside its result would be lost.
         foreach(step -> only_gives_its_result(b, step), steps)
         # A call that was written before is found again, so what the result reads counts too.
-        results = Any[a for a in leaves(result) if a isa Union{Symbol,Each}]
+        results = Any[a for a in leaves(result) if a isa Union{Symbol,Each,Column}]
         needed = live(Block(b.steps, Any[whole(a) for a in results]))
         any(step -> can_throw(b, step) && !reads_own_entry(b, step), needed) || return nothing
-        any(a -> a isa Each, results) && refuse_without_loop("a call that can fail and that nobody reads, in the cell of a plate")
+        any(a -> a isa Union{Each,Column}, results) && refuse_without_loop("a call that can fail and that nobody reads, in the cell of a plate")
         return foldl((check, a) -> both!(b, check, write!(b, after, nothing, a; base = :check)), results; init = nothing)
     end
     # `x = for ... end` gives `x` the check of the loop.
@@ -106,6 +106,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
     # What the arms give, one pair of atoms for each name of the branch.
     names, pairs = Symbol[], Any[]
     foreach(arm -> remember_sizes!(b, arm.b), arms)
+    # Such as `eachrow(A)`: what is read of it later would count as data.
+    loses_slope(T, atoms) = b.forward && any(a -> is_active(b, a), atoms) && !(carries(T) || is_followed(T))
     function give(base, atoms)
         if any(a -> a isa Parts, atoms)
             # Each part of a tuple is a result of its own.
@@ -115,6 +117,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
             of(a, k) = a isa Parts ? a.atoms[k] : a
             return like(whole, Any[give(name, map(a -> of(a, k), atoms)) for (k, name) in enumerate(part_names(base, whole))])
         end
+        any(a -> a isa Column, atoms) && refuse_without_loop("a branch that gives a column in the cell of a plate")
         # In the cell of a plate, one arm can give the same in every cell.
         cells = findfirst(a -> a isa Each, atoms)
         every = cells === nothing ? nothing : size_name(b, atoms[cells].name)
@@ -123,7 +126,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
         b.types[name] = T
-        b.forward && (carries(T) || is_followed(T)) && any(a -> is_active(b, a), atoms) && push!(b.active, name)
+        loses_slope(T, atoms) && refuse("a branch that gives a ", T)
+        b.forward && any(a -> is_active(b, a), atoms) && push!(b.active, name)
         note_axes!(b, name, atoms)
         push!(names, name)
         push!(pairs, atoms)
@@ -158,6 +162,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
             elseif !any(ends) && atom_type(b, atoms[1]) !== atom_type(b, atoms[2])
                 Unreadable(string("is a ", atom_type(b, atoms[1]), " after one arm of a branch and a ",
                     atom_type(b, atoms[2]), " after the other"))
+            elseif !any(ends) && !any(a -> a isa Parts, atoms) && loses_slope(atom_type(b, atoms[1]), atoms)
+                Unreadable(string("is what a branch that gives a ", atom_type(b, atoms[1]), " leaves"))
             else
                 give(name, atoms)
             end

@@ -143,6 +143,7 @@ plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false)
     args = Any[whole!(b, a) for a in args]
+    any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol
         total = sum_in_the_loop!(b, only(args))
@@ -205,8 +206,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     push!(b.steps, s)
     name
 end
+# The name of `:` is that of its type.
 write!(b::Builder, f::Function, args...; kw...) =
-    call!(b, f, GlobalRef(parentmodule(f), nameof(f)), Any[args...]; kw...)
+    call!(b, f, GlobalRef(parentmodule(f), f === (:) ? :(:) : nameof(f)), Any[args...]; kw...)
 
 # Whether to run over entries follows from the operands.
 over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; dotted = true, kw...)
