@@ -125,6 +125,41 @@ end
     end
 end
 
+# A check of the author's fails in the gradient as it does in the kernel.
+isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "branches: a check in other targets, $name" for (name, failure) in (:checked_first => "DomainError",
+        :after_a_check => "DomainError", :throws_in_an_arm => "ArgumentError")
+    g, q = gradient_kernel(getglobal(In64, name); active = :q), [0.5, 1.25]
+    value, slope = prepare(g)(q, 1)
+    close((v, s), T) = isapprox(v, value; rtol = 8eps(T)) && isapprox(s, slope; rtol = 16eps(T))
+    @test close(on_device(g, q, 1), Float64)
+    @test_throws failure on_device(g, q, -1)
+    if ReactiveKernelsJS.default_node() !== nothing
+        good, bad = ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, 1), (q, -1)])
+        @test close(good.value, Float64)
+        @test bad.value === nothing && bad.error == failure
+    end
+    kernel, q = getglobal(In32, name), Float32[0.5, 1.25]
+    g = gradient_kernel(kernel; active = :q)
+    if name === :checked_first
+        # Its message holds a number, and a shader has no text: the kernel does not
+        # print either.
+        @test_throws "in a branch or a loop" wgsl_source(kernel, q, 1)
+        @test_throws "in a branch or a loop" wgsl_source(g, q, 1)
+    else
+        source = wgsl_source(g, q, 1)
+        if rk_wgsl_available(source)
+            got(k) = rk_wgsl_evaluate(source, (; q, k = [k]), 1)
+            good, bad = got(1), got(-1)
+            @test all(iszero, good["failures"]) && close((only(good["lp"]), good["q_bar"]), Float32)
+            @test !all(iszero, bad["failures"])
+        else
+            @warn "no Chrome with WebGPU: the shader was printed and did not run"
+            @test_broken false
+        end
+    end
+end
+
 @testset "branches: refused by name" begin
     @test_throws "`push!` changes what it is given" gradient_kernel(In64.prints_nobody_reads; active = :q)
     @test_throws "the result of `println.` is not used" gradient_kernel(In64.prints_every_entry; active = :q)
