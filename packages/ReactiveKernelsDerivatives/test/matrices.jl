@@ -664,6 +664,42 @@ end
     end
     lp::Float64 = t + logdet(C) * m[1]
 end
+# One sum over both loops, which then meets other numbers in the same statement.
+@kernel one_sum_over_a_factor(A::M, m::V, y::V) = begin
+    L = cholesky(Symmetric(A)).L
+    t = begin
+        t = 0.0
+        for i in 1:length(y), j in 1:i
+            t += L[i, j] * y[j] * m[i]
+        end
+        t
+    end
+    lp::Float64 = t^2 + sum(log, diag(L))
+end
+@kernel one_sum_over_a_symmetric(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        S = Symmetric(A, :L)
+        t = 0.0
+        for i in 1:length(y), j in 1:length(y)
+            t += S[i, j] * y[j] * m[i]^2
+        end
+        sin(t) * m[1]
+    end
+end
+@kernel inner_sum_over_a_factor(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        L = rk_cholesky_lower(A)
+        t = 0.0
+        for i in 1:length(y)
+            s = 0.0
+            for j in 1:length(y)
+                s += L[i, j] * y[j]
+            end
+            t += s
+        end
+        exp(t / 4) * m[1]
+    end
+end
 # The loop reads each triangle on both sides of its diagonal.
 @kernel entries_of_triangles(A::M, m::V, y::V) = begin
     L, U = LowerTriangular(A), UpperTriangular(A)
@@ -742,7 +778,7 @@ end
 end
 const KERNELS = (; covariance_by_loop, covariance_apart, entries_of_the_factor, entries_of_a_plain_factor, entries_of_a_symmetric,
     beside_a_loop, factor_in_a_loop, factor_before_a_loop, factor_apart_from_a_loop, factor_then_write, sums_beside_a_loop,
-    entries_of_triangles, entries_of_a_diagonal, entries_of_rows)
+    one_sum_over_a_factor, one_sum_over_a_symmetric, inner_sum_over_a_factor, entries_of_triangles, entries_of_a_diagonal, entries_of_rows)
 end
 @testset "loops and matrices" begin
 symmetric_points(n) = ((A, m, y) = points_of(n); (Matrix(Symmetric(A)), m, y))
