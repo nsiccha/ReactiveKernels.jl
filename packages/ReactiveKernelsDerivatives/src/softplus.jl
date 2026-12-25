@@ -67,16 +67,30 @@ end
 
 is_arithmetic(::Union{typeof(raised),typeof(softplus_slope)}) = true
 
-function softplus_sum!(b::Builder, x, y; base)
+# The same of two numbers, one pair at a time, as in a loop. `q` is `exp(-abs(apart))`: a
+# step of its own, which the value reads and both slopes.
+joined(x, y, q, apart) = max(x, y) + log1p(q)
+function scalar_partials(::typeof(joined), result::Symbol, args::Vector{Any})
+    q, apart = args[3], args[4]
+    share(is_larger) = :(ifelse($is_larger($apart, 0), 1, $q) / (1 + $q))
+    Any[share(:>=), share(:<=), 0, 0]
+end
+
+function softplus_sum!(b::Builder, x, y; dotted::Bool, base)
     T = promote_type(eltype(atom_type(b, x)), eltype(atom_type(b, y)))
     # From here on `x` and `y` have one size.
-    over_entries!(b, -, x, y)
+    dotted && over_entries!(b, -, x, y)
     # The last step has all of the derivative. The author may have written one of the
     # others too, and what is found again keeps the gradient it has.
     q = quiet(b)
     apart = over_entries!(q, ifelse, over_entries!(q, ==, x, y), zero(T), over_entries!(q, -, x, y))
-    rest = over_entries!(q, log1pexp, over_entries!(q, -, over_entries!(q, abs, apart)))
-    over_entries!(b, raised, x, y, rest, apart; base)
+    below = over_entries!(q, -, over_entries!(q, abs, apart))
+    dotted || return write!(b, joined, x, y, write!(q, exp, below), apart; base)
+    over_entries!(b, raised, x, y, over_entries!(q, log1pexp, below), apart; base)
 end
-is_softplus_sum(b::Builder, f, args::Vector{Any}, dotted::Bool) = f === logaddexp && dotted &&
-    length(args) == 2 && all(a -> eltype(atom_type(b, a)) <: Union{Float32,Float64}, args)
+function is_softplus_sum(b::Builder, f, args::Vector{Any}, dotted::Bool)
+    f === logaddexp && length(args) == 2 || return false
+    types = Type[atom_type(b, a) for a in args]
+    # Without a dot, `logaddexp` takes no arrays.
+    all(T -> eltype(T) <: Union{Float32,Float64}, types) && (dotted || all(is_number, types))
+end
