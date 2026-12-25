@@ -34,6 +34,7 @@ refuse(parts...) = throw(GradientError(string(parts...)))
 
 include("arrays.jl")
 include("core_access.jl")
+include("repeated.jl")
 include("statements.jl")
 include("lowering.jl")
 include("reverse.jl")

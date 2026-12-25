@@ -3,5 +3,6 @@ using Test
 # In one set, so that a check that fails does not stop those after it.
 @testset verbose = true "ReactiveKernelsDerivatives" begin
     include("checks.jl")
+    include("repeated.jl")
     include("matrices.jl")
 end
