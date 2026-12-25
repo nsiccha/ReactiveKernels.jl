@@ -3,20 +3,28 @@
 
 # These read the bits of a number.
 const READS_BITS = Set{Any}(Any[reinterpret, Core.bitcast, Base.significand, Base.exponent, Base.frexp])
-# Julia's own code differs between versions. It is read only where the tests of this
-# file have run; elsewhere every answer is that bits may be handed out.
-const CAN_READ_CODE = v"1.10" <= VERSION < v"1.11-"
+# Julia's own code differs between versions. It is read only on those on which the cases
+# in `test/calls.jl` have passed: 1.10 in every run of the tests, the others by hand on
+# this file alone, last on 1.11.9, 1.12.7 and 1.13.2. Run them there after a change.
+# Elsewhere every answer but that for a shape is that bits may be handed out.
+const CHECKED_VERSIONS = ((1, 10), (1, 11), (1, 12), (1, 13))
+const CAN_READ_CODE = (VERSION.major, VERSION.minor) in CHECKED_VERSIONS && isempty(VERSION.prerelease)
 known_names(mod, names) = Set{Any}(getglobal(mod, n) for n in names if isdefined(mod, n))
-# What these give for Julia's own arrays is a size or a place, by their definition and
-# on every version.
-const SIZES_AND_PLACES = Set{Any}(Any[length, size, axes, eachindex, firstindex, lastindex, ndims, argmax, argmin, sortperm])
+# These read only the shape of Julia's own arrays, by their definition and on every version.
+const SHAPES = Set{Any}(Any[length, size, axes, eachindex, firstindex, lastindex, ndims])
+# These hand on the bits of a number, or a way to them, where a function writes them.
+const WAYS_TO_BITS = union(READS_BITS, Any[unsafe_load, unsafe_wrap, unsafe_copyto!, pointer, pointer_from_objref,
+    Base.unsafe_convert, Base.llvmcall])
+# These give what is there already.
+const ONLY_PICKS = union(SHAPES, Any[getindex, getfield, tuple])
 # These write into something that can be read later.
-const STORES = known_names(Core, (:arrayset, :setfield!))
+const STORES = known_names(Core, (:arrayset, :setfield!, :memoryrefset!))
 union!(STORES, known_names(Core.Intrinsics, (:pointerset,)))
 # These compute their result from their operands and do nothing else.
 const ONLY_COMPUTES = known_names(Core, (:(===), :isa, :(<:), :typeof, :typeassert, :getfield, :isdefined, :fieldtype,
     :nfields, :sizeof, :tuple, :ifelse, :arrayref, :const_arrayref, :arraysize, :svec, :apply_type, :throw, :applicable,
-    :getglobal, :compilerbarrier, :donotdelete, :_typevar))
+    :getglobal, :compilerbarrier, :donotdelete, :_typevar, :memoryref, :memoryrefnew, :memoryrefget, :memoryrefoffset,
+    :memoryref_isassigned, :memorynew, :_svec_ref, :_svec_len))
 # All that the compiler has for numbers, without what reads and writes memory in other ways.
 const NOT_ARITHMETIC = known_names(Core.Intrinsics, (:llvmcall, :cglobal, :pointerset, :atomic_fence, :atomic_pointerref,
     :atomic_pointerset, :atomic_pointerswap, :atomic_pointermodify, :atomic_pointerreplace))
@@ -24,14 +32,16 @@ only_computes(f) = f isa Core.IntrinsicFunction ? !(f in NOT_ARITHMETIC) : f isa
 # These make arrays and change their length.
 const MAKES_ARRAYS = Set{Symbol}((:jl_alloc_array_1d, :jl_alloc_array_2d, :jl_alloc_array_3d, :jl_new_array, :jl_array_copy,
     :jl_reshape_array, :jl_array_ptr, :jl_array_grow_end, :jl_array_grow_beg, :jl_array_grow_at, :jl_array_del_end,
-    :jl_array_del_beg, :jl_array_del_at, :jl_array_sizehint))
+    :jl_array_del_beg, :jl_array_del_at, :jl_array_sizehint, :jl_alloc_genericmemory, :jl_alloc_genericmemory_unchecked,
+    :jl_genericmemory_copy_slice, :jl_genericmemory_copyto, :jl_genericmemory_owner))
 # Steps of these kinds give no value that is computed, or one that is made of their operands.
 const KNOWN_STEPS = Set{Symbol}((:new, :splatnew, :boundscheck, :gc_preserve_begin, :gc_preserve_end, :meta, :loopinfo,
     :static_parameter, :enter, :leave, :pop_exception, :the_exception, :inbounds, :code_coverage_effect, :isdefined,
     :throw_undef_if_not, :undefcheck))
 
-# An error and its message: nothing is computed with them.
-only_an_error(T) = T <: Union{Exception,AbstractString}
+only_an_error(T) = T <: Exception
+# A `MemoryRef` of floating-point numbers, which Julia has from 1.11 on.
+holds_floats(T) = T isa DataType && T.name.name === :GenericMemoryRef && T.parameters[2] <: AbstractFloat
 # A comparison of bits is not the bits, and a floating-point number is not a whole one.
 holds_bits(T) = !(T <: Union{Bool,AbstractFloat,Nothing,Type,Array{<:AbstractFloat},Array{Bool}})
 
@@ -40,18 +50,18 @@ Whether a call with the signature `sig` hands out the bits of a floating-point
 number, itself or in what it calls: in its result, or in something it writes into.
 Whatever is not known here counts as handing them out, also an error while the code is read.
 
-The trail ends in two places, and the answer is no although the bits go on:
-- in a floating-point number made from them, as every `log` makes one. All 32 bits of
-  a `Float32` fit into a `Float64`.
-- in a text. It is taken for the message of an error, also where `parse` reads it.
+The trail ends in a floating-point number that is made from the bits, as every `log`
+makes one, though all 32 bits of a `Float32` fit into a `Float64`. A function outside
+of Julia itself that asks for the bits is therefore refused whatever it does with them.
 """
 function takes_bits(sig)
     f = called_function(sig)
-    f in SIZES_AND_PLACES && all(T -> T <: Union{Array,Integer}, sig.parameters[2:end]) && return false
+    f in SHAPES && all(T -> T <: Union{Array,AbstractRange,Tuple,Integer}, sig.parameters[2:end]) && return false
     CAN_READ_CODE || return true
     # Again until a function that comes back to itself has the same answer twice.
     known = Dict{Tuple{Any,Bool},Symbol}()
     try
+        author_reads_bits(sig) && return true
         while true
             before = copy(known)
             answer = where_bits_go(sig, known, Set{Any}())
@@ -62,6 +72,56 @@ function takes_bits(sig)
         return true
     end
 end
+"""
+Whether a function outside of Julia itself, the called one or one that it calls,
+applies a reader of bits to a floating-point value or is given bits by a function of
+Julia's. What it does with them then does not matter. The code is read before
+functions are inlined, where a step still shows whose source it is from.
+"""
+function author_reads_bits(sig, seen = Set{Any}())
+    sig in seen && return false
+    push!(seen, sig)
+    called = Base._which(sig; raise = false)
+    (called === nothing || of_julia(called.method.module)) && return false
+    found = Base.code_typed_by_type(sig; optimize = false)
+    length(found) == 1 && first(only(found)) isa Core.CodeInfo || return true
+    code = first(only(found))
+    wide(T) = Core.Compiler.widenconst(T)
+    type_of(x) = x isa Core.SSAValue ? wide(code.ssavaluetypes[x.id]) : x isa Core.SlotNumber ? wide(code.slottypes[x.id]) :
+        x isa Core.Argument ? wide(code.slottypes[x.n]) : x isa QuoteNode ? Core.Typeof(x.value) :
+        x isa GlobalRef ? (isdefined(x.mod, x.name) && isconst(x.mod, x.name) ? Core.Typeof(getglobal(x.mod, x.name)) : Any) :
+        Core.Typeof(x)
+    function value_of(x)
+        x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+        x isa QuoteNode && return x.value
+        x isa Core.SSAValue && (T = code.ssavaluetypes[x.id]; T isa Core.Const && return T.val)
+        T = type_of(x)
+        T isa DataType && isdefined(T, :instance) ? T.instance : nothing
+    end
+    for (i, s) in enumerate(code.code)
+        Meta.isexpr(s, :(=)) && (s = s.args[2])
+        Meta.isexpr(s, (:foreigncall, :cfunction)) && return true
+        Meta.isexpr(s, :call) || continue
+        values = Any[value_of(a) for a in s.args]
+        types = Any[type_of(a) for a in s.args[2:end]]
+        moves = any(T -> T <: Union{AbstractFloat,AbstractArray{<:AbstractFloat},Ref{<:AbstractFloat},Ptr}, types)
+        # As the called function, or handed to `map` or to a dot.
+        moves && any(v -> v !== nothing && v in WAYS_TO_BITS, values) && return true
+        callee = Tuple{type_of(s.args[1]),types...}
+        method = Base._which(callee; raise = false)
+        # Where the method is not known here, it is not known on the bits' way either.
+        method === nothing && continue
+        if of_julia(method.method.module)
+            # A text is left to the bits' way, which leaves out what stands before an error.
+            moves && !(wide(code.ssavaluetypes[i]) <: Union{Bool,AbstractFloat,Nothing,AbstractString,Array{<:AbstractFloat}}) &&
+                !(values[1] in ONLY_PICKS) && takes_bits(callee) && return true
+        else
+            author_reads_bits(callee, seen) && return true
+        end
+    end
+    false
+end
+of_julia(m::Module) = Base.moduleroot(m) in (Base, Core)
 "The function that a call with the signature `sig` calls, or `nothing` if it holds data."
 called_function(sig) = sig isa DataType && !isempty(sig.parameters) && isdefined(sig.parameters[1], :instance) ?
     sig.parameters[1].instance : nothing
@@ -117,6 +177,8 @@ function bits_leave(sig, known, seen, handed)
             s = x isa Core.SSAValue ? code.code[x.id] : nothing
             Meta.isexpr(s, :call) || return false
             f = value_of(s.args[1])
+            # From Julia 1.11 on an array has a field with the pointer to its entries.
+            f === Core.getfield && value_of(s.args[3]) === :ptr_or_offset && return holds_floats(type_of(s.args[2]))
             x = f === Core.bitcast ? s.args[3] : f in (Core.Intrinsics.add_ptr, Core.Intrinsics.sub_ptr) ? s.args[2] : return false
         end
     end
@@ -138,13 +200,18 @@ function bits_leave(sig, known, seen, handed)
             only_an_error(T) && return :nowhere
             given && !all(a -> isbitstype(type_of(a)), s.args[3:end]) && return :memory
             # `invoke` can call another method than the one these types select.
-            instance = s.args[1]::Core.MethodInstance
+            instance = s.args[1]
+            # From Julia 1.12 on it is the compiled code of one.
+            instance isa Core.MethodInstance || (instance = instance.def)
+            instance isa Core.MethodInstance || return :memory
             called = Base._which(instance.specTypes; raise = false)
             called !== nothing && called.method === instance.def || return :memory
             inside = where_bits_go(instance.specTypes, known, seen, given)
             return inside === :nowhere && given ? :result : inside
         elseif s.head === :foreigncall
-            name = value_of(s.args[1])
+            # From Julia 1.13 on the name stands in a tuple.
+            name = s.args[1]
+            name = value_of(Meta.isexpr(name, :tuple, 1) ? only(name.args) : name)
             given && return :memory
             name in MAKES_ARRAYS && return :nowhere
             # Which array it is, not what is in it. For a number it is made from the bits.

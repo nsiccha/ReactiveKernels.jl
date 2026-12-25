@@ -31,6 +31,10 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         return value === nothing ? nothing : one_per_cell!(b, value, args)
     end
     dotted = dotted && any(is_array, types)
+    # A text with a moving number in it is fine for a message, but `parse` reads it back.
+    any(((a, T),) -> T <: AbstractString && reads_active(b, a), zip(args, types)) &&
+        !(Base.promote_op(f, types...) <: Union{AbstractString,Exception,Bool,Nothing}) &&
+        refuse(show_call(ref, dotted), " makes something else of a text that is computed")
     any(a -> is_active(b, a), args) || return nothing
     has_reverse(b, f, args, types, dotted) && return nothing
     f in READS_BITS && refuse(show_call(ref, dotted), " reads the bits of a number")
@@ -38,7 +42,7 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     # A comparison, a length or a whole number does not move with the operands.
     result = Base.promote_op(f, entries...)
     if is_discrete(result)
-        result === Bool || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
+        result <: Union{Bool,AbstractString,Exception} || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
             refuse(show_call(ref, dotted), " may hand out the bits of a number")
         return nothing
     end

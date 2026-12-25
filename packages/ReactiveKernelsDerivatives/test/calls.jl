@@ -39,7 +39,7 @@ end
 allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
 
 @testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
-        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
+        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :text_of_an_error, :read_from_the_data, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
         :calls_a_kernel, :of_a_value, :of_a_closure, :of_a_reference)
     # A step that a value rounded to 32 bits still shows.
     step = name === :converted_result ? 2.0^-7 : cbrt(eps())
@@ -140,6 +140,19 @@ kept_for_later(x) = (keep!(bits(x)); 0)
 @noinline plus_one(i) = i + 1
 handed_back(x) = plus_one(bits(x))
 powers(x) = trunc(Int, x^2.5) + round(Int, round(x; digits = 2)) + floor(Int, ldexp(x, 3)) + Int(mod(round(x), 4.0))
+through_a_float(x) = round(Int32, Float64(reinterpret(Int32, x)))
+through_a_float_in_a_call(x) = 1 + through_a_float(x)
+by_exponent(x) = Float64(exponent(x))
+by_hash(x) = Float64(hash(x) >> 12)
+by_decompose(x) = round(Int, Float64(Base.decompose(x)[1]))
+by_map(x) = length(map(bits, x))
+by_a_dot(x) = sum(reinterpret.(Int64, x))
+picked(x) = (findmax(x)[2], sort(x)[2] > 0.5, clamp(round(Int, x[1]), 1, 3))
+binned(x) = (n = zeros(Int, 3); for v in x; n[clamp(floor(Int, v), 1, 3)] += 1; end; n[2])
+near(x) = floor(Int, nextfloat(x) + eps(x) + hypot(x, 1.0) + evalpoly(x, (1.0, 2.0)) + rem2pi(x, RoundNearest) + sin(x))
+by_print(x) = (io = IOBuffer(); print(io, x); round(Int, parse(Float64, String(take!(io)))))
+by_string(x) = round(Int, parse(Float64, string(x)))
+through_a_text(x) = parse(Int, bitstring(x)[2:20]; base = 2)
 by_c(x) = ccall(:lrint, Clong, (Cdouble,), x)
 by_the_compiler(x) = Base.llvmcall("%r = bitcast double %0 to i64\nret i64 %r", Int64, Tuple{Float64}, x)
 chosen_later(x, f) = f[](x)::Int
@@ -160,24 +173,28 @@ end
     for f in (Whole.bits, Whole.in_a_branch, Whole.through_a_call, Whole.through_an_array, Whole.in_a_tuple,
             Whole.by_another_method, hash, objectid, exponent, Whole.as_a_tuple, Whole.as_bytes, Whole.as_a_struct,
             Whole.as_a_named_tuple, Whole.through_a_pointer, Whole.by_the_compiler, Whole.by_c,
-            Whole.kept_for_later, Whole.handed_back)
+            Whole.kept_for_later, Whole.handed_back, Whole.through_a_text,
+            Whole.by_string, Whole.by_print)
         @test asked(f, Float64)
     end
+    @test asked(Whole.through_a_float, Float32) && asked(Whole.through_a_float_in_a_call, Float32)
+    @test all(f -> asked(f, Float64), (Whole.by_exponent, Whole.by_hash, Whole.by_decompose))
+    @test asked(Whole.by_map, Vector{Float64}) && asked(Whole.by_a_dot, Vector{Float64})
     @test asked(Whole.comes_back, Float64, Int) && asked(Whole.of_an_array, Vector{Float64})
     @test asked(Whole.chosen_later, Float64, Base.RefValue{Any})
-    for f in (length, size, axes, eachindex, firstindex, lastindex, argmax, argmin, sortperm), T in (Float64, Float32)
+    for f in (length, size, axes, eachindex, firstindex, lastindex), T in (Float64, Float32)
         @test !asked(f, Vector{T})
     end
     @test !asked(size, Matrix{Float64}, Int)
     # What cannot be read at all.
     @test ReactiveKernelsDerivatives.takes_bits(Int) && asked(Whole.bits)
-    # On a version whose code is not read, nothing is known to be harmless.
+    # On a version whose code is not read, nothing else is known to be harmless.
     closed = !ReactiveKernelsDerivatives.CAN_READ_CODE
-    @test closed == !(v"1.10" <= VERSION < v"1.11-")
-    for f in (Whole.rounded, Whole.sign_number, Whole.checked, Whole.powers), T in (Float64, Float32)
+    for f in (Whole.rounded, Whole.sign_number, Whole.checked, Whole.powers, Whole.near), T in (Float64, Float32)
         @test asked(f, T) == closed
     end
-    for f in (Whole.how_many, Whole.place, Whole.order, Whole.sizes, Whole.after_copies), T in (Float64, Float32)
+    for f in (Whole.how_many, Whole.place, Whole.order, Whole.sizes, Whole.after_copies,
+            Whole.picked, Whole.binned, argmax, argmin, sortperm), T in (Float64, Float32)
         @test asked(f, Vector{T}) == closed
     end
 end
@@ -191,8 +208,13 @@ end
     for kernel in (In64.reads_far_bits, In64.bits_under_a_dot, In64.bits_out_of_a_branch, In64.bits_in_a_helper)
         @test_throws "`bits_two_calls_away` may hand out the bits" gradient_kernel(kernel; active = :q)
     end
-    @test_throws "reads the bits" gradient_kernel(In64.bits_in_halves; active = :q)
+    for kernel in (In64.bits_in_halves, In64.bits_in_a_statement, In64.bits_of_a_sum)
+        @test_throws "the bits of a number" gradient_kernel(kernel; active = :q)
+    end
     @test_throws "`rounded_in_c` may hand out the bits" gradient_kernel(In64.calls_c; active = :q)
+    for kernel in (In64.read_from_a_text, In64.read_from_one_of_two)
+        @test_throws "of a text that is computed" gradient_kernel(kernel; active = :q)
+    end
     @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
     @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
     @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
