@@ -22,6 +22,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.350
+
+- **No bytes per call:** `prepare_nonallocating` keeps the array that `vec`, `reshape` or
+  `dropdims` makes over a buffer of its own also in a branch that gives a value, where the
+  arm names that array or a dotted call in the arm reads it, as in
+  `t = if c; vec(sum(x; dims = 1)) .* y; else; z; end`. Each call made it anew there, 80
+  bytes on Julia 1.10. It is still made anew where it is itself the value of the arm
+  (`if c; vec(sum(x; dims = 1)); else; z; end`), and in the arms from an `elseif` on.
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a statement whose
+  branch has an arm that never returns, as in
+  `(c, w) = if v < 5; (nothing, v); else; error("…"); end`. The arm that throws gave the
+  branch's value the type `Any`, so the names had no type that the body could be compiled
+  with, and a loop with such a check made its arrays anew in every call. The arm now adds
+  nothing to the type, for `throw`, `error` and a helper that always throws. A name that
+  the arm sets itself, `stop = pair; stop(v)`, is not taken for a function of the module
+  with that name.
+- **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over
+  reused buffers also where the loop has the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it. Such
+  a statement was called whole and made the array anew in every call, 8,128 bytes at 1,000
+  entries. The mark stays in the code. The promise of `@simd ivdep` is not handed on: all
+  passes share one reused buffer, so the compiler has to check memory itself.
+
 ## 0.2.349
 
 - **Fixed, wrong results:** in `jax_source`, a vector that is the value of an `if` has its
