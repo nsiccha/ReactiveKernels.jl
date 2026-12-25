@@ -59,8 +59,11 @@ function lower_statement!(b::Builder, s::Scope, ex)
         # What it does beside its result would be lost.
         foreach(step -> only_gives_its_result(b, step), steps)
         # A call that was written before is found again, so what the result reads counts too.
-        needed = live(Block(b.steps, Any[result]))
-        return any(step -> can_throw(b, step), needed) ? write!(b, after, nothing, result; base = :check) : nothing
+        results = Any[a for a in leaves(result) if a isa Union{Symbol,Each}]
+        needed = live(Block(b.steps, Any[whole(a) for a in results]))
+        any(step -> can_throw(b, step), needed) || return nothing
+        any(a -> a isa Each, results) && refuse_without_loop("a call that can fail and that nobody reads, in the cell of a plate")
+        return foldl((check, a) -> both!(b, check, write!(b, after, nothing, a; base = :check)), results; init = nothing)
     end
     # `x = for ... end` gives `x` the check of the loop.
     result = lower!(b, s, ex)

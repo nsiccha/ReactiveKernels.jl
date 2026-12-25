@@ -241,6 +241,7 @@ in_all_cells!(b::Builder, a, like::Symbol) = write!(b, in_each, like, a; dotted 
 function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
     f === getindex && return read_in_cells!(b, ref, args; base)
     is_input_check(f) && return checked_in_cells!(b, f, args)
+    f === after && refuse_without_loop("a check that all cells of a plate share")
     if f === convert
         T = type_named(b, args[1])
         T === atom_type(b, args[2]) && return args[2]

@@ -372,20 +372,91 @@ end
     end
     lp::Float64 = sum(weights) + sum(cells)
 end
-# A check that asks for the number itself, of data and of what a gradient flows through.
+# Checks that ask for the number itself: of data, of what a gradient flows through, and of
+# what all cells share.
 positive(x) = x > 0 || throw(DomainError(x, "not positive"))
 @kernel checked_data(q::V, y::V) = begin
     cells = plate(y) do yi
-        _input_check(positive, yi)
-        log(yi) * q[1] + q[2]^2 * yi
+        begin
+            _input_check(positive, yi)
+            log(yi) * q[1] + q[2]^2 * yi
+        end
     end
     lp::Float64 = sum(cells)
 end
 @kernel checked_product(q::V, y::V) = begin
     cells = plate(y) do yi
-        t = yi * q[1]
-        _input_check(positive, t)
-        t^2 + q[2] * yi
+        begin
+            t = yi * q[1]
+            _input_check(positive, t)
+            log(t) + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel checked_once(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            _input_check(positive, q[1])
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+# Calls that nobody reads, and that throw where the kernel does.
+@kernel unread_check(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            positive(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_check_of_a_product(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            positive(yi * q[1])
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_root(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            sqrt(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+root_and_double(x) = (sqrt(x), 2x)
+@kernel unread_tuple(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            root_and_double(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_shared_check(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            positive(q[1])
+            yi * q[1] + q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+# One that cannot fail.
+@kernel unread_and_safe(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            isfinite(yi)
+            yi * q[1] + q[2]^2 * yi
+        end
     end
     lp::Float64 = sum(cells)
 end
@@ -475,11 +546,20 @@ end # module
     # It leaves nothing behind, where one that can fail stays in the loop.
     written(kernel) = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
     @test !occursin("_input_check", written(L.checked_law)) && occursin("_input_check", written(L.checked_data))
-    for kernel in (L.checked_data, L.checked_product)
-        check(kernel, q, abs.(y); name = "a check that can fail", js = false)
-        g = prepare(gradient(kernel))
-        @test_throws DomainError(-1.0 * (kernel === L.checked_product ? q[1] : 1), "not positive") g(q, [0.5, -1.0])
-        @test g(q, Float64[]) == (0.0, [0.0, 0.0])
+    check(L.unread_and_safe, q, y; name = "a call that nobody reads and that cannot fail")
+    @test !occursin("for ", written(L.unread_and_safe)) && !occursin("isfinite", written(L.unread_and_safe))
+    for (name, wrong) in ((:checked_data, y), (:checked_product, y), (:checked_once, nothing), (:unread_check, y),
+            (:unread_check_of_a_product, y), (:unread_root, y), (:unread_tuple, y), (:unread_shared_check, nothing))
+        kernel, good = getglobal(L, name), abs.(y)
+        check(kernel, q, good; name = "a check that can fail: $name", js = false)
+        g, native = prepare(gradient(kernel)), prepare(kernel; want = :lp)
+        # The error of the kernel itself, whichever input is wrong.
+        args = wrong === nothing ? (-q, good) : (q, wrong)
+        expected = try native(args...) catch e; e end
+        @test expected isa DomainError
+        @test_throws expected g(args...)
+        # Without a cell nothing is checked.
+        @test native(args[1], Float64[]) == 0 && g(args[1], Float64[]) == (0.0, [0.0, 0.0])
     end
     check(L.counts, q, [UInt8[200, 2, 255], UInt8[], UInt8[3]], Int32[3, 70_000, -2]; name = "whole numbers of few bits", js = false)
     check(L.lazy, q, [0.4]; name = "a branch, one cell")
