@@ -101,6 +101,17 @@
   the sum itself is multiplied by a number with an infinite slope, as in
   `sum(x) * (1 / q)` or `sum(x) * q^0.5` at `q == 0`, that slope is 0 too, and
   Enzyme's is `NaN`.
+- Where the slope of a function is infinite or undefined at a single point and Enzyme
+  gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its
+  operands are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`,
+  `acosh` and `pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one
+  is infinite, and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1. One such
+  entry made the whole gradient `NaN` or infinite, as in `sum(sqrt.(q[1]^2 .* l))` where
+  one `l` is 0. Where the slope of a root is summed, its last digits can change. With 10
+  rows the choice takes 3 to 4 ns: the gradients of `sum(sqrt.(q[1]^2 .* x .^ 2))` and
+  of the length of a vector took about a tenth longer there, and as long as before with
+  1,000.
+- The slope of `x^k` in `x` is 0 for `k = 0`, also at `x = 0`, where it was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),

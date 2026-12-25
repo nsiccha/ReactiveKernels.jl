@@ -68,6 +68,11 @@ along(out, axis, i) = i
 # that something is.
 @inline unless_empty(total, count) = ifelse(count == 0, zero(total), total)
 
+# What an entry hands back that has an infinite slope where `root` is 0. It is written out
+# where it is called: a loop that fills an array ran one entry at a time with a call in it.
+@inline unless_zero(x, root) = ifelse(root == 0, zero(x), x)
+is_cheap(::typeof(unless_zero)) = true
+
 # The cotangent `c` of a branch's result times the slope an arm gave. What that arm does
 # not read has a slope of exactly 0 and gets 0, also where `c` is infinite.
 @inline scaled_slope(c, slope) = ifelse(iszero(slope), zero(c * slope), c * slope)
@@ -95,10 +100,11 @@ sizes_differ(x, y) = throw(DimensionMismatch(
 # a non-allocating kernel gives the product a buffer.
 ReactiveKernels.@traceable transposed_times(A, c) = transpose(A) * c
 
-# The derivative of `power = x^y` in `y`. A positive power of 0 stays 0. A power of
-# a negative number exists only for whole `y`, so that it has no derivative.
+# The derivative of `power = x^y` in `y`. A positive power of 0 stays 0, and `0^0` adds 0
+# as in Enzyme. A power of a negative number exists only for whole `y`, so that it has no
+# derivative.
 @inline by_exponent(x, y, power) = x > 0 ? power * oftype(power, log(x)) :
-    x == 0 && y > 0 ? zero(power) : oftype(power, NaN)
+    x == 0 && y >= 0 ? zero(power) : oftype(power, NaN)
 
 # `array .+= values`, for an array that the calling statement has made.
 function add_all!(array::AbstractArray, values::AbstractArray)
