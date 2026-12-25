@@ -941,6 +941,18 @@ end
 # annotates the call in a way the rule does not cover, the adapter records
 # that for the preparation that is evaluating, each time.
 gathered_call(rule, z, index, s, site) = rule(view(z, index), s, site)
+# The same call, whose caller then refills the storage or the indices behind the
+# view.
+function refilled_call(rule, z, index, s, site)
+    total = rule(view(z, index), s, site)
+    fill!(z, 99.0)
+    total
+end
+function reindexed_call(rule, z, index, s, site)
+    total = rule(view(z, index), s, site)
+    fill!(index, 1)
+    total
+end
 @testset "a rule call without a tape slot records the backend's refusal" begin
     ast = program([:(s * v1)])
     primal = RK.compile(ast)
@@ -1025,6 +1037,16 @@ gathered_call(rule, z, index, s, site) = rule(view(z, index), s, site)
     dz = zero(z)
     derivatives, value = differentiate(partial, dz)
     @test value ≈ 0.6sum(z[index]) && dz ≈ expected_z && derivatives[4] ≈ sum(z[index])
+    # So it does where the caller overwrites what the call read: the reverse
+    # reads the tape's copy, and reaches the shadow through that copy's indices.
+    for rule in (covered, partial), call in (refilled_call, reindexed_call)
+        refilled, reindexed, dz = copy(z), copy(index), zero(z)
+        derivatives, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, call, Enzyme.Active,
+            Enzyme.Const(rule), Enzyme.Duplicated(refilled, dz), Enzyme.Const(reindexed),
+            Enzyme.Active(0.6), Enzyme.Const(mark))
+        @test call === refilled_call ? all(==(99.0), refilled) : all(==(1), reindexed)
+        @test value ≈ 0.6sum(z[index]) && dz ≈ expected_z && derivatives[4] ≈ sum(z[index])
+    end
 end
 
 @kernel function _pr_int_bool_quotient_kernel(a, b, c, sigma, z, x, w, y, group)

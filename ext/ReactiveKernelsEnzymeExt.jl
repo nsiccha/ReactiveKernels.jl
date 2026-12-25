@@ -1231,7 +1231,7 @@ function EnzymeRules.augmented_primal(
         return AugmentedReturn(needs_primal(config) ? primal : nothing, nothing, nothing)
     end
     _pr_mark_declined!(_pr_slot(annotations))
-    tape = _pr_tape(Val(overwritten(config)), values)
+    tape = _pr_tape(Val(overwritten(config)), args)
     AugmentedReturn(needs_primal(config) ? primal : nothing, nothing, tape)
 end
 
@@ -1460,14 +1460,19 @@ end
 # reverse pass (`F` counts the function object at position 1) and nothing
 # else: the reverse pass reads every other operand from its annotation, so a
 # call whose operands stay intact keeps an empty tape and allocates none.
-@generated function _pr_tape(::Val{F}, values::Tuple) where {F}
-    Expr(:tuple, (F[i+1] && T <: AbstractArray ? :(_pr_snapshot(getfield(values, $i))) : :nothing
-                  for (i, T) in enumerate(values.parameters))...)
+@generated function _pr_tape(::Val{F}, args::Tuple) where {F}
+    Expr(:tuple, (F[i+1] && T.parameters[1] <: AbstractArray ? :(_pr_snapshot(getfield(args, $i))) : :nothing
+                  for (i, T) in enumerate(args.parameters))...)
 end
-_pr_snapshot(x) = copy(x)
+# The ordinary reverse pairs the copy of a differentiated operand with the
+# operand's shadow (`_pr_rewrap`), which needs both of one type: `copy` would
+# make a `Vector` of a view. A constant operand needs its entries only.
+_pr_snapshot(a::Annotation) = a.val isa Array{<:Number} ? copy(a.val) : deepcopy(a.val)
+_pr_snapshot(a::Const) = _pr_entries(a.val)
+_pr_entries(x) = copy(x)
 # A producer can refill ragged values or index rows after the primal. Preserve
 # the entries and their sharing when the backend marks the operand overwritten.
-_pr_snapshot(x::Vector{<:Vector}) = deepcopy(x)
+_pr_entries(x::Vector{<:Vector}) = deepcopy(x)
 # The operand values for the reverse pass: the tape's copy where it holds one.
 @generated function _pr_operands(tape::Tuple, args::Tuple)
     Expr(:tuple, (tape.parameters[i] === Nothing ? :(getfield(args, $i).val) :
@@ -1547,10 +1552,18 @@ end
 @inline (s::_PRSeeded)(args::Vararg{Any,N}) where {N} = s.seed * s.program(args...)
 
 @inline _pr_rewrap(a::Active, v) = Active(v)
-@inline _pr_rewrap(a::Union{Duplicated,DuplicatedNoNeed}, v) = Duplicated(v, a.dval)
+@inline _pr_rewrap(a::Union{Duplicated,DuplicatedNoNeed}, v) =
+    Duplicated(v, _pr_shadow_through(a.dval, v))
 @inline _pr_rewrap(a::Const, v) = Const(v)
 # Its shadow is a reference the ordinary reverse accumulates into in place.
 @inline _pr_rewrap(a::MixedDuplicated, v) = MixedDuplicated(v, a.dval)
+
+# A view's shadow can share the view's index array. Where the caller overwrites
+# that array after the primal, the shadow's storage is still reached through the
+# indices the call read, those of its copy `v`.
+@inline _pr_shadow_through(shadow, v) = shadow
+@inline _pr_shadow_through(shadow::T, v::T) where {T<:SubArray} =
+    Base.SubArray(_pr_shadow_through(parent(shadow), parent(v)), parentindices(v))::T
 
 # The reverse's return type for these annotations: the value type of each
 # Active operand, `nothing` for every other.
