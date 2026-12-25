@@ -82,8 +82,11 @@ printed, and the process exits successfully.
 - `status`: `completed`, `failed`, `environment_failed` or `not_requested`.
 - On failure, `error`, the exit code or signal, and the tail of the log.
 - `selection`: the requested Enzyme, the resolved `enzyme_version`, the newest
-  non-yanked registered release (`latest_registered`), and the resolver tier
-  used, including any reason for a tiered fallback.
+  non-yanked release in the registry copy that the resolve read
+  (`latest_registered`; a fresh selection refreshes the copy first, a replayed
+  pin only when the copy is more than a day old, so there it can trail the
+  registry), and the resolver tier used, including any reason for a tiered
+  fallback.
 - Setup and precompile seconds.
 - The manifest's SHA-256 and the resolved dependencies.
 - The exact body command, with the variant's paths made symbolic. Its

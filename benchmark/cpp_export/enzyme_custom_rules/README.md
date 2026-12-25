@@ -2,7 +2,7 @@
 
 `cpp_source` translates a call of an owned `derivative_rule` into a generated
 function and registers its augmented forward and reverse passes with static
-Enzyme (`src/cpp_rules.jl`). This folder records the static-Enzyme ABI
+Enzyme (`packages/ReactiveKernelsCpp/src/cpp_rules.jl`). This folder records the static-Enzyme ABI
 findings behind that design and the adapter's measured cost.
 
 The historical results below used clang++-21, opt-21 and static libEnzyme `6290f193` for LLVM 21
@@ -136,7 +136,7 @@ stack slot the reverse receives is kept on the heap until the reverse: one
 `malloc` and `free` per gradient for each slot, although the reverse never
 reads the result's primal. Before RK 0.1.541 each rule call had a slot of
 its own; since, the calls in one function share one slot per result
-type (`src/cpp_rules.jl`, "Result slot"). `test_cpp_scalar_rule_adapters.jl`
+type (`packages/ReactiveKernelsCpp/src/cpp_rules.jl`, "Result slot"). `test_cpp_scalar_rule_adapters.jl`
 checks that an export with three calls keeps one slot on the heap, where it
 kept three before.
 

@@ -322,7 +322,7 @@ def main():
 
     input_digest = digest(source)
     # RK's gradient entries hand Enzyme their workspace's pool where the plugin
-    # takes the caller's (src/cpp_gradient.jl, `RK_CPP_ENZYME_POOL`).
+    # takes the caller's (packages/ReactiveKernelsCpp/src/cpp_gradient.jl, `RK_CPP_ENZYME_POOL`).
     defines = list(args.define)
     matvec_defines = {d.split("=", 1)[0] for d in defines} & {"RK_CPP_MATVEC_LOOP", "RK_CPP_MATVEC_BLAS"}
     if len(matvec_defines) > 1 or (args.matvec is not None and matvec_defines):

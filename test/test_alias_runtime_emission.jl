@@ -1,4 +1,4 @@
-using Test, ReactiveKernels
+using Test, ReactiveKernels, ReactiveKernelsCpp
 import ReactiveKernelsJS
 include("jax_python.jl")
 

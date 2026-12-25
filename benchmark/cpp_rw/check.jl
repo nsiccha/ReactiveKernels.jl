@@ -1,4 +1,4 @@
-using ReactiveKernels, ReactiveKernelsPPL, BayesianRegressionModels
+using ReactiveKernels, ReactiveKernelsCpp, ReactiveKernelsPPL, BayesianRegressionModels
 using Enzyme, ADTypes, LogDensityProblems, Test, Libdl, SHA
 import Eigen_jll
 

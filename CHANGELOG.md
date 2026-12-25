@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.345
+## 0.2.350
 
 - **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line
   of a block in the cell throws, as the kernel does without `simplify`. In the cell
@@ -41,6 +41,78 @@ are recorded in the git history only.
   the cell `begin t = yi; u = if yi > 0; t = 2.0 * yi; t * a else 0.0 end; b * (t + u) end`
   the sum went on with the first `t` behind the `if`: 1.5 where 1.875 is right, for
   `y = [0.5, 1.0]`, `a = 1.5`, `b = 0.25`. Such a cell keeps its own loop now.
+## 0.2.349
+
+- **Fixed, wrong results:** in `jax_source`, a vector that is the value of an `if` has its
+  length, also where the arms assign another local,
+  `v = if c; n = 1; x[x .> 1]; else; n = 2; x; end`. The padding counted as entries, so
+  `sum(v)` and `length(v)` gave other values, without an error.
+- **Fixed, wrong results:** in `jax_source`, a vector of records that hold records keeps its
+  number of rows when an `if`, a loop or a function hands it out. Where a branch or a step
+  gives it another number of rows, the program is refused with a message. The padding
+  counted as rows, or the module raised a Python error, such as for `length(r)`.
+
+## 0.2.348
+
+- `prepare` reports a name that a kernel's code uses and its module does not
+  define, such as a misspelled function. Until now `prepare` succeeded without a
+  word, and the first call threw `UndefVarError`. It now also warns, once per
+  process for each name and place:
+
+  ```
+  `nowhere` is not defined in module `Main`; the recipe `y = nowhere(x + 1)` will
+  throw unless it is defined before it runs.
+  ```
+
+  The check covers recipes, plate cells, scan steps, nested functions and child
+  kernels, and needs no input types. What a prepared kernel computes does not
+  change, and a name defined after `prepare` still works. To refuse such a kernel
+  with an `UnboundNameError` instead, pass `unbound_names = :error` to `prepare`,
+  `prepare!` or `prepare_nonallocating`, or set the preference
+  `unbound_names = "error"` for a whole project. The ordinary functions a kernel
+  calls are not read.
+
+## 0.2.347
+
+- **Fixed:** `merge` and `compose` read `@. exp(xs) + x` and `exp.(xs) .+ x` as one
+  statement. Two kernels that give a name once in each spelling were refused as
+  computing one value differently, and in 0.2.343 the message showed the same
+  text for both. `@.` writes an operator between two operands as a call with a
+  dot, `(+).(a, b)`, which Julia lowers to the same code as `a .+ b`.
+- An operator with three or more operands stays two statements: `@. a + b + c` is
+  one call of `+` with three operands and `a .+ b .+ c` calls it twice. The
+  refusal now shows the first as it is recorded, `(+).(a, b, c)`, and says so.
+- **Fixed:** `prepare_nonallocating` threw `deepcopy of Modules not supported`
+  for a kernel whose block makes an array and raises a number to a power that
+  is not a whole number written in place, such as a variable, as in
+  `g = zeros(length(q)); p = q[1]^n; g[1] += p`. The
+  program generated for such a block holds a module, and the copy that
+  `prepare_nonallocating` reads to decide which arrays the block keeps now
+  shares it.
+
+## 0.2.346
+
+- **Breaking:** the C++ back end is now a package of its own,
+  `ReactiveKernelsCpp` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsCpp` before `cpp_source`, `cpp_header`, `cpp_entry`,
+  `cpp_data_split`, `cpp_library`, `cpp_library_tools` or one of the `cpp_r_`
+  and `cpp_wasm_` functions. Without it, they stop with an error that says so.
+- **Breaking:** the private names of the C++ back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsCpp`, such as
+  `translate_call` for `_cpp_external_call` and `Operand` for `_CppValue`.
+  `ReactiveKernels.ProceduresCpp` is `ReactiveKernelsCpp.ProceduresCpp`.
+  ReactiveKernelsPPL uses the declared names from its version 0.2.150 on; an
+  earlier one does not load with this version.
+- A change to the C++ back end no longer makes ReactiveKernels compile again in
+  a checkout. The generated programs are unchanged.
+
+## 0.2.345
+
+- **Fixed:** a `float_type = Float32` module of `jax_source` that draws nothing takes a typed
+  JAX key and hands it on, as a module that draws already did. It stopped with
+  `Cannot convert_element_type from key<fry> to int32`, or refused the argument of a kernel
+  that declares `key::Int64`. This concerns a method cut into one module for each step, where
+  some steps only pass the stream on. What the module computes from integers does not change.
 
 ## 0.2.344
 

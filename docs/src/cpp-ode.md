@@ -14,7 +14,7 @@ source without such a call is unchanged and needs none. `rk_ode_bdf_tol` has
 no C++ translation yet.
 
 ```@example cppode
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @traceable decay(t, y, rate) = [-rate * y[1]]
 

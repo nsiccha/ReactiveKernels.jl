@@ -1,3 +1,5 @@
+import ReactiveKernelsCpp
+
 # Read the registered primal names from the emitted ABI rather than depending
 # on private names (portable helpers are named by their complete definitions).
 cpp_registered_rules(source) = unique([m.captures[1] for m in
@@ -25,5 +27,5 @@ cpp_boost_skip(header) = "Boost's <$header> is needed; set RK_CPP_BOOST_INCLUDE 
 
 # The program of `source`, which has a `main`: `cpp_library`'s build, linked as a
 # program. Both leave the IR after Enzyme's pass in `dir`, which `cpp_enzyme_ir` reads.
-cpp_program(source; options...) = ReactiveKernels._cpp_build(source, "program"; options...)
+cpp_program(source; options...) = ReactiveKernelsCpp._cpp_build(source, "program"; options...)
 cpp_enzyme_ir(dir; name = "kernel") = read(joinpath(dir, name * ".enzyme.ll"), String)

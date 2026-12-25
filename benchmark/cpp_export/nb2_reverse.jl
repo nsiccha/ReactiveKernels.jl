@@ -1,4 +1,4 @@
-using ReactiveKernels, ReactiveKernelsDistributionKernels
+using ReactiveKernels, ReactiveKernelsCpp, ReactiveKernelsDistributionKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: negative_binomial2
 
 @kernel owned_nb2_reverse(q::Vector{Float64}, observed::Vector{Int64}) = begin

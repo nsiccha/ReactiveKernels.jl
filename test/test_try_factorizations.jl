@@ -10,7 +10,7 @@ module TryFactorizationTests
 # (`jax_python.jl`, `test_cpp_linear_algebra.jl`). The nonallocating kernels
 # are in `test_nonallocating_ownership.jl`.
 
-using ReactiveKernels, Test, Libdl, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, LinearAlgebra
 using DifferentiationInterface: AutoEnzyme, gradient
 import Enzyme, Eigen_jll
 include("jax_python.jl")
