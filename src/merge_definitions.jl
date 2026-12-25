@@ -245,12 +245,16 @@ function _kernel_other_names(spec::KernelSpec, name::Symbol)
 end
 
 # `dots` says whether a dotted call of an operator is shown as the operator
-# written by hand (`_display_expr`).
+# written by hand (`_display_expr`). Without it the calls are shown as they are
+# recorded, in the one spelling that the comparison reads (`_kernel_one_spelling`):
+# a call of an operator with two operands reads `a .+ b` in both kernels, so only
+# what the comparison tells apart stands out.
 function _kernel_definition_text(spec::KernelSpec, name::Symbol, dots::Bool = true)
     graph = getfield(spec, :graph)
     definers = _kernel_definers(spec, name)
     source = isempty(definers) ? _NO_KERNEL_SOURCE : graph.recipes[first(definers)].source
-    source === _NO_KERNEL_SOURCE || return string("`", _display_expr(source, dots), "`")
+    source === _NO_KERNEL_SOURCE || return string("`",
+        _display_expr(dots ? source : _kernel_one_spelling(source), dots), "`")
     others = sort!(_kernel_other_names(spec, name))
     isempty(others) ? "computed" : string("`", first(others), "`")
 end

@@ -11,6 +11,9 @@ scale(x) = 3x
 @kernel written(x::Float64) = begin
     y::Float64 = scale(x) + 1
 end
+@kernel dotted_macro(xs::Vector{Float64}) = begin
+    y::Vector{Float64} = @. scale(xs) + 1
+end
 end
 scale(x) = 2x
 
@@ -160,6 +163,26 @@ end
     @test occursin("`(exp.(xs) .+ x) .+ 1` in the second", text)
     @test occursin("one call of `+` with three operands", text)
     @test merge(three_macro, three_macro) isa RK.KernelSpec
+    # Inside the call with three operands, a call with two reads as written by
+    # hand in both kernels, so that only the three operands stand out.
+    @kernel mixed_macro(x::Float64, xs::Vector{Float64}) = begin
+        y::Vector{Float64} = @. exp(xs) * x + x + 1
+    end
+    @kernel mixed_hand(x::Float64, xs::Vector{Float64}) = begin
+        y::Vector{Float64} = exp.(xs) .* x .+ x .+ 1
+    end
+    text = message(() -> merge(mixed_macro, mixed_hand))
+    @test occursin("three operands", text) && !occursin("(*).", text)
+    # Two operands in the two spellings are one statement. These two are refused
+    # for another reason: `scale` is another function in each module. The refusal
+    # then shows one text for both, as for two statements written by hand, and
+    # does not give three operands as the reason.
+    @kernel module_hand(xs::Vector{Float64}) = begin
+        y::Vector{Float64} = scale.(xs) .+ 1
+    end
+    text = message(() -> merge(Other.dotted_macro, module_hand))
+    @test occursin("`y` is `scale.(xs) .+ 1` in the first kernel", text)
+    @test !occursin("three operands", text) && !occursin("(+).", text)
     @kernel cheaper(x::Float64) = begin
         @recipe (cost = 0.25) y::Float64 = exp(x)
     end
