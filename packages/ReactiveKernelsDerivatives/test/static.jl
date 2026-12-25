@@ -310,6 +310,7 @@ Base.maximum(::typeof(at_first_only), x::V) = 3 * x[1]
 # No other test has numbers of this type.
 Base.sum(m::Matrix{Float16}) = 2 * m[1]
 Base.sum(::typeof(abs2), m::Square; dims) = [100.0 100.0]
+Base.:*(m::Square) = [4.0 5.0; 6.0 7.0]
 B.BroadcastStyle(::Type{Borrowed}) = B.ArrayStyle{SVector}()
 Base.copy(bc::B.Broadcasted{B.ArrayStyle{SVector}}) = [7.0, 7.0]
 # Julia hands these dots to `copyto!` with `Nothing` for the style, and in a kernel each operand in
@@ -321,7 +322,7 @@ Base.copyto!(to::AbstractArray, bc::B.Broadcasted{Nothing,<:Any,typeof(filled)})
 Base.copyto!(to::BitArray, bc::B.Broadcasted{Nothing,<:Any,typeof(above)}) = fill!(to, true)
 in_a_row(p, x) = p' * x
 for (name, T, a) in ((:row_times, :Twice, :(p' * q)), (:turned_row_times, :Twice, :(transpose(p) * q)), (:times_a_row, :Twice, :(q' * p)), (:three, :Twice, :(dot(q, A, p))), (:row_of_a_product, :Twice, :(sum(p' * (A .* q[1])))), (:three_factors, :Twice, :(sum((A .* q[1]) * p * 2.0))),
-        (:in_a_helper, :Twice, :(in_a_row(p, y) * q[1])), (:writes, :Writes, :(p' * y * q[1])), (:own_row, :Turned, :(p' * q)), (:three_of_yours, :Twice, :(dot(p, Square(1.0), p) * q[1])), (:one_in_the_other, :Twice, :(sum(abs2, q - p))), (:own_zero, :Turned, :(sum(zero(p) .* q))), (:own_convert, :Turned, :(sum(convert(V, p) .* q))), (:own_maximum, :Silent, :(maximum(at_first_only, q))),
+        (:in_a_helper, :Twice, :(in_a_row(p, y) * q[1])), (:writes, :Writes, :(p' * y * q[1])), (:own_row, :Turned, :(p' * q)), (:three_of_yours, :Twice, :(dot(p, Square(1.0), p) * q[1])), (:one_in_the_other, :Twice, :(sum(abs2, q - p))), (:own_zero, :Turned, :(sum(zero(p) .* q))), (:own_convert, :Turned, :(sum(convert(V, p) .* q))), (:own_maximum, :Silent, :(maximum(at_first_only, q))), (:own_alone, :Twice, :(sum(*(Square(1.0)) .* q[1]))),
         (:at_an_index, :Silent, :(sum(q[p]))), (:joined, :Silent, :(sum(abs2, vcat(q, p)))), (:as_an_array, :Silent, :(dot(Array(p), q) + sum(abs2, q .- p) + sum(p) * q[1] + sum(abs2, p * q[2]))), (:in_dots, :Silent, :(sum(filled.(q, y)))), (:in_bits, :Silent, :(sum(above.(y, 2.0)) * q[1])),
         (:borrowed, :Borrowed, :(sum(p .* q[1]))), (:over_an_axis, :Silent, :(sum(sum(abs2, Square(1.0); dims = 1)) * q[1])))
     @eval @kernel $name(q::V, y::V, A::Matrix{Float64}, p::$T) = begin
@@ -334,7 +335,7 @@ end
 end
 const REWRITTEN = ([0.3, 0.8], [1.5, 2.5], [1.0 2.0; 3.0 4.0])
 @testset "static: an own method where another call is written gives its own slope, $name" for (name, T) in (:three_of_yours => Rewritten.Twice, :one_in_the_other => Rewritten.Twice, :as_an_array => Rewritten.Silent,
-        :own_zero => Rewritten.Turned, :own_convert => Rewritten.Turned, :own_maximum => Rewritten.Silent)
+        :own_zero => Rewritten.Turned, :own_convert => Rewritten.Turned, :own_maximum => Rewritten.Silent, :own_alone => Rewritten.Twice)
     against_differences(getglobal(Rewritten, name), REWRITTEN..., T(1.0, 2.0))
 end
 @testset "static: an own method where another call is written is refused, $name" for (name, says) in (:row_times => "`*` gets an array beside a `Twice`", :turned_row_times => "`*` gets an array beside a `Twice`",

@@ -351,9 +351,9 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     end
     !dotted && (f === eachindex || f === length) && length(args) == 1 && (args = Any[made_like(b, only(args))])
     types = Type[atom_type(b, a) for a in args]
-    # Julia hands back the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
-    f === (*) && !dotted && length(args) == 1 && only(types) <: AbstractMatrix{<:Number} && return only(args)
     own_method = !dotted && b.forward && runs_an_own_method(b, f, types)
+    # Julia hands back the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
+    f === (*) && !dotted && !own_method && length(args) == 1 && only(types) <: AbstractMatrix{<:Number} && return only(args)
     zeros_ = !dotted && !own_method && (f === similar || f === zero) && !isempty(args) ? zeros_like!(b, f, args[1], args[2:end]) : nothing
     zeros_ === nothing || return zeros_
     # The type is known here.
