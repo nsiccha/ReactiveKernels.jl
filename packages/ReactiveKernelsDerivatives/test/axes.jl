@@ -611,6 +611,27 @@ const KERNELS = (; running, running_along_axes, in_a_loop, columns, matrix_and_v
 end
 @kernel several_rows(q::V, X::M) = begin; A = X .* q[1]; lp::Float64 = sum(sin.([A A; A A])); end
 @kernel splat(q::V, X::M) = begin; xs = (q .* 2, q); lp::Float64 = sum(sin.(vcat(xs...))); end
+# `permutedims(x)` of a vector shows the memory of `x`, and `hcat(x, x)` does not.
+@kernel shown_and_written(q::V) = begin
+    lp::Float64 = begin
+        x = zeros(2)
+        x[1] = q[1]
+        x[2] = q[2]
+        P = permutedims(x)
+        x[1] = q[3]
+        P[1, 1]^2 + x[2]
+    end
+end
+@kernel copied_and_written(q::V) = begin
+    lp::Float64 = begin
+        x = zeros(2)
+        x[1] = q[1]
+        x[2] = q[2]
+        P = hcat(x, x)
+        x[1] = q[3]
+        P[1, 1]^2 + x[2] + 3 * x[1]
+    end
+end
 # Two kinds of rows beside each other: Julia makes a matrix, and the core has no buffer for it.
 @kernel two_kinds(x::V) = begin; a = x .* 2; lp::Float64 = sum(sin.(hcat(a', transpose(x), a'))); end
 @kernel in_32_bits(q::Vector{Float32}, x::Vector{Float32}) = begin; lp::Float32 = sum(sin, hcat(x .* q[1], x)) + sum(abs2, vcat(q, x)); end
@@ -622,6 +643,11 @@ end
     @test close_to(slope, difference((a...) -> density(a...), args, 1); tolerance = 1e-7)
     @test_throws GradientError gradient_kernel(BesideKernels.several_rows; active = :q)
     @test_throws GradientError gradient_kernel(BesideKernels.splat; active = :q)
+end
+@testset "a write into a vector that an array was made of" begin
+    @test prepare(extract(BesideKernels.shown_and_written; want = :lp))([2.0, 5, 7]) == 54
+    @test_throws GradientError gradient_kernel(BesideKernels.shown_and_written; active = :q)
+    @test prepare(gradient_kernel(BesideKernels.copied_and_written; active = :q))([2.0, 5, 7]) == (30, [4, 1, 3])
 end
 @testset "arrays beside each other: $name" for (name, kernel) in pairs(BesideKernels.KERNELS)
     g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))

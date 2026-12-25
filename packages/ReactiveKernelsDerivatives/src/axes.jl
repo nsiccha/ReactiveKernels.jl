@@ -334,8 +334,9 @@ array_rule!(w::Sweep, ::typeof(permutedims), s::Statement, c) = is_number(atom_t
     atom_type(w.b, only(s.args)) <: AbstractVector ? give_update!(w, only(s.args), add_in_order!, c) :
     give!(w, only(s.args), write!(w.b, transpose, c))
 
-# Each makes an array of its own, whose size follows from those of its operands.
-append!(OWN_MEMORY, Any[hcat, vcat, permutedims, maximum, minimum, cumsum, running_down, running_across])
+# Each makes an array of its own, but for `permutedims`: of a vector it shows the vector's memory.
+append!(OWN_MEMORY, Any[hcat, vcat, maximum, minimum, cumsum, running_down, running_across])
+# The size of what these give follows from those of their operands.
 append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, running_across])
 
 # These keep their call, which has a reverse above.
