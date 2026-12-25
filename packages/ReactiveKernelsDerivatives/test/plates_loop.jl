@@ -54,6 +54,19 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# The loop over `q` keeps each `exp` for the way back.
+@kernel exponentials(q::V, y::V) = begin
+    cells = plate(y) do yi
+        parts = plate(q) do m
+            exp(m * yi)
+        end
+        sum(parts)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel exponential_of_numbers(a::Float64, b::Float64) = begin
+    lp::Float64 = exp(a) * b
+end
 # `logaddexp` of two numbers has steps of its own for its two shares.
 @kernel joined(q::V, y::V) = begin
     cells = plate(y) do yi
@@ -388,6 +401,15 @@ end
     end
     lp::Float32 = sum(cells)
 end
+@kernel exponentials(q::Vector{Float32}, y::Vector{Float32}) = begin
+    cells = plate(y) do yi
+        parts = plate(q) do m
+            exp(m * yi)
+        end
+        sum(parts)
+    end
+    lp::Float32 = sum(cells)
+end
 end
 end # module
 
@@ -409,6 +431,7 @@ end # module
     X = [sin(0.3i * j) for i in 1:3, j in 1:3]
     check(L.matrix_reads, reshape(toy(9, 0.4), 3, 3), X, [1, 3, 3, 2], [2, 1, 1, 3]; name = "entries of matrices")
     check(L.mixture, toy(3, 0.4), y; name = "a plate in a plate, under `log`")
+    check(L.exponentials, toy(3, 0.4), y; name = "a plate in a plate, `exp` of a product")
     check(L.ragged, toy(3, 0.4), [[0.2, 0.7], Float64[], [-1.2]]; name = "rows of different lengths")
     check(L.grouped_reads, q, [[1, 3], [2], Int[], [3, 3, 7]], y; name = "groups of rows",
         # The way back keeps the index `1 + i % 2` of every row, and JavaScript has no `zeros(Int, n)`.
@@ -456,7 +479,7 @@ end # module
     check(L.regression_first, q, rows, y; name = "a first array with a gradient")
     @test_throws DimensionMismatch prepare(gradient(L.regression))(q, rows, y[1:6])
     many = toy(1000, 0.7)
-    for kernel in (:lazy, :active_condition, :shared, :read_twice, :one_scale, :one_log_scale)
+    for kernel in (:lazy, :active_condition, :shared, :read_twice, :one_scale, :one_log_scale, :mixture)
         @test bytes_of_many(getglobal(L, kernel), q, many) == 0
     end
     @test bytes_of_many(L.weighted, q, many, many) == 0
@@ -504,6 +527,29 @@ end # module
     source = join((string(r.source) for r in plan(gradient(L.ragged)).recipes), "\n")
     @test count("zeros(", source) == 1
 end
+@testset "`exp` of a number, $T" for (T, kernel, points) in (
+        (Float64, LoopedPlates.exponentials, [709.0, 709.78, 710.0, -708.5, -740.0, -745.0, -746.0, Inf, -Inf, NaN, 0.0, -0.0]),
+        (Float32, LoopedPlates.Single.exponentials, Float32[88.0, 88.72, 89.0, -87.5, -103.0, -104.0, Inf, -Inf, NaN, 0.0, -0.0]))
+    g = gradient(kernel)
+    # By this name a loop that fills an array has the core's own under `prepare_nonallocating`
+    # too, where Julia's stays a call.
+    source = join((string(r.source) for r in plan(g).recipes), "\n")
+    @test count("exp(", source) == 1 == count("_native_exp(", source)
+    # Overflow, subnormal results, underflow: Julia's `exp` of one part, and of 16 the density's.
+    for x in points, parts in (1, 16)
+        q, y = fill(x, parts), T[1]
+        for (value, slopes) in (prepare(g)(q, y), prepare_nonallocating(g, q, y)(q, y))
+            @test isequal(value, parts == 1 ? exp(x) : prepare(kernel; want = :lp)(q, y)) || T === Float32 && isapprox(value, 16 * exp(x); rtol = 4eps(T))
+            @test all(isequal(exp(x)), slopes)
+        end
+    end
+end
+# C++ does not know the name that a dotted `exp` has. It prints one result at a time.
+@testset "`exp` of a number in C++" begin
+    g = gradient_kernel(LoopedPlates.exponential_of_numbers; active = (:a, :b))
+    @test occursin("std::exp(", ReactiveKernels.cpp_source(extract(g; want = :a_bar)))
+end
+check_webgpu("`exp` of a number", LoopedPlates.Single.exponentials, Float32.(toy(3, 0.4)), Float32.(toy(7, 0.7)))
 check_webgpu("a branch that each cell decides", LoopedPlates.Single.lazy, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
 check_webgpu("a branch that all cells share", LoopedPlates.Single.sides, [0.3f0, 0.2f0], Float32.(toy(7, 0.7)))
 check_webgpu("a branch that all cells share, the other side", LoopedPlates.Single.sides, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))

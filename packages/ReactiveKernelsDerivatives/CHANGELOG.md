@@ -55,6 +55,10 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- `exp` of a number in a loop that fills an array, as in a mixture over the cells of a
+  plate, takes less time under `prepare_nonallocating`: over 1,000 rows the gradient took
+  about a sixth less with 16 parts and a twelfth less with 3. Under `prepare` nothing
+  changes, and neither do the numbers: no digit differed in the cases tried.
 - The slope of a composition that ReactiveKernels computes as one function follows that
   function. The slope of `log1p(-logistic(x))` was 2e-8 off at `x = 20`, 3% at 34 and
   infinite from 40 on, without an error and beside an exact value. So were those of
