@@ -18,6 +18,8 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
+  take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0, also where it is multiplied by infinity or
   divided by 0; the gradient was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such

@@ -252,6 +252,15 @@ const LONGEST = 80
 # What costs less to compute again than to keep in an array of its own.
 is_cheap(f) = f in (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
 
+# Of these the compiler makes a loop that runs several entries at a time. Any other
+# function is called entry by entry.
+is_arithmetic(f) = is_cheap(f) || f in (/, abs2, max, min, muladd, inv, sqrt, float, exp)
+calls_out(s::Statement) = s.dotted && !is_arithmetic(s.f) && !(s.f === (^) && s.args[2] isa Integer)
+# Whether it makes floating-point numbers of the whole numbers in an array.
+whole(T::Type) = T <: AbstractArray{<:Integer} && !(eltype(T) <: Bool)
+converts(b::Builder, s::Statement) = s.dotted && eltype(b.types[s.name]) <: AbstractFloat &&
+    any(a -> whole(atom_type(b, a)), s.args)
+
 """
     written(builder, block) -> (assignments, results)
 
@@ -260,6 +269,11 @@ so that elementwise steps become one loop, as an author would write them. Cheap
 arithmetic goes there each time it is read, if only elementwise steps read it: that
 takes less time than an array of its own. So does a comparison of entries for every
 reader, as an array of `Bool` packs its bits.
+
+A loop that calls a function converts no whole numbers: these go to an array first.
+On x86 the conversion keeps half of the register it writes to, which the call before
+it has used. So each entry would wait for the last one, and `loggamma.(k .+ 1.0)`
+would take twice as long.
 """
 function written(b::Builder, block::Block)
     steps = live(block)
@@ -278,8 +292,22 @@ function written(b::Builder, block::Block)
     again(s) = s.dotted && is_cheap(s.f) && all(a -> !haskey(moved, a) || a in cheap, s.args)
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
     assignments = Any[]
+    # The steps that wait for their reader, and have a call or a conversion inside.
+    calling, converting = Set{Symbol}(), Set{Symbol}()
+    function keep!(names, args)
+        for a in args
+            a isa Symbol && a in names && haskey(moved, a) || continue
+            push!(assignments, Expr(:(=), a, pop!(moved, a)))
+            foreach(set -> delete!(set, a), (calling, converting, cheap))
+        end
+    end
     for s in steps
         if s isa Statement
+            inside(names) = any(a -> a isa Symbol && a in names, s.args)
+            if s.dotted
+                calls_out(s) && keep!(converting, s.args)
+                (converts(b, s) || inside(converting)) && keep!(calling, s.args)
+            end
             args = Any[operand(a) for a in s.args]
             ex = spelled(b, s, args)
             once = uses[s.name] == 1 || again(s) &&
@@ -287,6 +315,8 @@ function written(b::Builder, block::Block)
             alone = s.dotted && runs_alone(s.f)
             if once && !alone && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
                 again(s) && push!(cheap, s.name)
+                s.dotted && (calls_out(s) || inside(calling)) && push!(calling, s.name)
+                s.dotted && (converts(b, s) || inside(converting)) && push!(converting, s.name)
                 moved[s.name] = ex
             else
                 push!(assignments, Expr(:(=), s.name, ex))

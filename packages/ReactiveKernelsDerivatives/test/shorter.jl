@@ -49,6 +49,11 @@ end
 @kernel two_types(q::V, p::Vector{Float32}, w::Vector{Float32}, z::V) = begin
     lp = sum(ifelse.(z .> 0, q .* w, q .* z))
 end
+# `loggamma` stands for any function that a loop calls entry by entry.
+@noinline called(x) = x < 0 ? -x : log(x + 1)
+@kernel counts(q::V, k) = begin
+    lp = sum(k .* q .- exp.(q) .- called.(k .+ 1.0))
+end
 @kernel same_entry(q::V) = begin
     lp = q[1] * 2 + q[end]^2 + sum(q[1:1]) * 3
 end
@@ -306,4 +311,17 @@ end
             @test last(only(ReactiveKernels.js_run(source, :f, [args])).value) == slopes(Shorter.third_or_first, args...)
         end
     end
+end
+
+@testset "a loop that calls a function converts no whole numbers" begin
+    q = [0.3, -1.2, 0.7]
+    for k in ([3, 0, 2], Int32[3, 0, 2], UInt8[3, 0, 2], [3.0, 0.0, 2.0])
+        g = gradient_kernel(Shorter.counts; active = :q, types = (; k = typeof(k)))
+        text = source_of(g)
+        @test occursin(r"^(\w+ = )?k \.\+ 1\.0$"m, text) == (eltype(k) <: Integer)
+        @test occursin(r"^(\w+ = )?\S*called\.\(v\w*\)$"m, text) == (eltype(k) <: Integer)
+        value, slopes = prepare(g)(q, k)
+        @test value ≈ sum(k .* q .- exp.(q) .- log.(k .+ 2.0)) && slopes ≈ k .- exp.(q)
+    end
+    @test prepare(gradient_kernel(Shorter.counts; active = :q, types = (; k = Vector{Int})))(Float64[], Int[]) == (0.0, Float64[])
 end

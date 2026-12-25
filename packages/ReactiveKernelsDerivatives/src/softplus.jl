@@ -52,6 +52,8 @@ function scalar_partials(::typeof(raised), result::Symbol, args::Vector{Any})
     Any[share(:>=), share(:<=), 0, 0]
 end
 
+is_arithmetic(::Union{typeof(raised),typeof(softplus_slope)}) = true
+
 function softplus_sum!(b::Builder, x, y; base)
     T = promote_type(eltype(atom_type(b, x)), eltype(atom_type(b, y)))
     # From here on `x` and `y` have one size.
