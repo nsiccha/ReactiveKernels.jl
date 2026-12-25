@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Softplus
 using ReactiveKernels
@@ -108,9 +109,9 @@ end
         expected = whole ? y .- s : [y[1] - 2s[1]; zeros(T, length(q) - 1)]
         @test value isa T && slopes isa Vector{T}
         @test slopes ≈ expected && isfinite(value)
-        @test value ≈ first(density(q, y))
         theirs, their_slopes = enzyme(q, y)
-        @test value ≈ theirs && slopes ≈ their_slopes
+        @test value ≈ first(density(q, y)) && value ≈ theirs
+        like_enzyme((slopes,), (their_slopes,), (expected,); tolerance = sqrt(eps(T)))
     end
     whole && @test g(T[], T[]) == (0, T[])
     @test isequal(last(g(T[NaN], T[1])), T[NaN])
@@ -226,7 +227,8 @@ end
         a, b, h = big(q[1]), big(q[2]), big"1e-20"
         exact = [by_hand(a + h, b) - by_hand(a - h, b), by_hand(a, b + h) - by_hand(a, b - h)] ./ 2h
         @test isapprox(value, by_hand(a, b); rtol) && isapprox(slopes, exact; rtol, atol = rtol / 100)
-        @test isapprox(value, first(there); rtol) && isapprox(slopes, last(there); rtol, atol = rtol / 100)
+        @test isapprox(value, first(there); rtol)
+        like_enzyme((slopes,), (last(there),), (Float64.(exact),); tolerance = rtol)
         fixed = prepare_nonallocating(loop, q, y)
         @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0 && isapprox(last(fixed(q, y)), slopes)
         # JavaScript takes numbers of 64 bits only.
