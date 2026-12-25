@@ -22,6 +22,37 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.347
+
+- **Fixed:** `cpp_source`, `jax_source` and `flatppl_source` refuse a helper that
+  calls itself until a value ends it, such as
+  `f(x, n) = n == 0 ? x : f(2x, n - 1)`, with an error that names the helper. They
+  overflowed the stack, or did not return where an argument's type grows at every
+  call, as a tuple that collects values does. A recursion that its argument types
+  end is still translated. The refusal comes after 50 calls inside one another
+  whose argument types are equal or only grow.
+- **Fixed:** the text of `jax_source` stays short for a `@traceable` helper that
+  passes its trailing arguments on to itself, as `f(x, a, rest...) = f(x, rest...) + a`
+  does. Each call repeated the whole list for every element, so ten arguments gave
+  5.7 million characters.
+- **Fixed, an error for a valid program:** `jax_source` translates a kernel again that
+  gives a kernel object such as `d = lognormal(mu, sigma)` to a `@traceable` function
+  and reads `d` afterwards, as in `log_median(d) * d.scale`. Since 0.2.316 it stopped
+  with "passes `d` to a local function that writes into it", although nothing writes.
+- **Fixed, an error for a valid program:** `jax_source` translates a dotted call of a
+  function that a local value holds, such as `d.cdf.(x)` for `d = lognormal(mu, sigma)`
+  or `o.f.(x)` for a named tuple `o`. It stopped with "`d` is not defined in module".
+- **Fixed, an error for a valid program:** `jax_source` translates `reduce(vcat, z)`
+  again where every cell of `z` joins one shared vector with a row of the data, as in
+  `z = plate(b, Ref(s)) do y, t; vcat(t, y); end`. Since 0.2.329 it stopped with
+  "flattening a ragged value whose lengths are not those of a prepared ragged input".
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module can stack the
+  rows that the cells of a nested plate compute. An example is
+  `sites = plate(ks) do k; k .* t; end` inside `plate(ts) do t`. The call
+  stopped with `TypeError: ... returned a value of type <class
+  'model._RKChainRow'>`, because the module computes such a row on demand and
+  JAX stacks only arrays. The other layouts were not affected.
+
 ## 0.2.346
 
 - **Breaking:** the C++ back end is now a package of its own,

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3
+
+- **Fixed:** `js_source` did not return for a helper that calls itself with
+  argument types that grow at every call, as a tuple that collects values does. It
+  now refuses with an error that names the helper, after 100 such calls. A helper
+  that calls itself with the same types is still translated. This needs
+  ReactiveKernels 0.2.347.
+
 ## 0.1.2
 
 - A dotted call of a function that uses values around it translates, as in

@@ -444,6 +444,43 @@ function _code_outgrows(new::Vector{IdDict{Any,Int}}, old::Vector{IdDict{Any,Int
     more
 end
 
+# Whether translating the call `tt` inside the calls `inside`, the signatures
+# being translated, has no end: `nothing`, or the reason and the place in
+# `inside` of the first call of the same method. An export writes the code of
+# every call it meets. A recursion that a value of the running program ends has
+# no last call by its types, so there is always another one to write. The audit
+# leaves such a call out after a few levels. An export has to refuse it, and only
+# once `tt` equals or outgrows `levels` calls of its method that it is inside of.
+# Before that, the recursion may still end:
+# - by its types, as one that collects a tuple up to a given length;
+# - by a value the export knows, as a literal count in JavaScript.
+# Each level costs more than the one before where the types grow: with 100 levels,
+# the refusal of two helpers that call each other took minutes in FlatPPL.
+function _translation_endless(inside::Vector{Any}, @nospecialize(tt), levels::Int = 50)
+    length(inside) >= levels || return nothing
+    method = try which(tt) catch; return nothing end
+    counts, repeated, calls = _code_signature_counts(method, tt), 0, Int[]
+    for (k, S) in enumerate(inside)
+        S <: method.sig || continue
+        push!(calls, k)
+        repeated += S === tt || _code_outgrows(counts, _code_signature_counts(method, S))
+    end
+    repeated >= levels || return nothing
+    reason = inside[last(calls)] === tt ?
+        "calls itself with the same argument types at every call, " * _signature_types(tt) :
+        "calls itself with argument types that grow at every call: " *
+            join((_signature_types(inside[k]) for k in calls[1:3]), ", then ") * " and so on"
+    (reason, first(calls))
+end
+function _signature_types(@nospecialize(tt))
+    parameters = (Base.unwrap_unionall(tt)::DataType).parameters
+    text = "`("
+    for i in 2:length(parameters)
+        text *= (i == 2 ? "::" : ", ::") * string(parameters[i])::String
+    end
+    text * ")`"
+end
+
 # The audit's calls of one method, from entering a signature of it until leaving
 # that one: the signatures it is inside of, outermost first, and all it entered.
 struct _CodeRecursion
