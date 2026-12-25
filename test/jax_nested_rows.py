@@ -61,7 +61,7 @@ for module in (mapped_nested, mapped_visit):
     refused(lambda: module.prepare_data(rows=[(1, (0.5, 2.0, 3.0))]), ValueError, "(p, q)", "got 3 values")
     refused(lambda: module.prepare_data(rows=[(1.5, (0.5, 2.0))]), ValueError, "rows[0].a", "1.5")
     # The function takes what `prepare_data` returns, not the rows.
-    refused(lambda: module.kernel(10.0, rows), TypeError, "as prepare_data returns it")
+    refused(lambda: module.kernel(10.0, rows=rows), TypeError, "as prepare_data returns it")
 
 # As many fields as rows, and every field a record.
 rows = [((0.5, 2.0), (1.0, 4.0)), ((1.5, 3.0), (2.0, 5.0))]
