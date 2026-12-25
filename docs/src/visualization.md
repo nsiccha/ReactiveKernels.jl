@@ -31,6 +31,11 @@ prepared = prepare(shifted_square; have=:value, want=:squared)
 Tutorials.generated(prepared)
 ```
 
+`string(code_expr(kernel))` is Julia syntax (0.2.317 and later), so an editor or
+a formatter can read it. It is there to be read, not run: an object the program
+holds, such as an input check, is `$(QuoteNode(…))` around what `show` prints for
+it.
+
 The callable's output checks that the selected boundary consumes the supplied intermediate directly.
 
 ```@example inspection
