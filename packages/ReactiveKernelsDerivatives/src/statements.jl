@@ -161,7 +161,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
     # A call that always throws has this type too.
-    T === Union{} && (dotted || !hasmethod(f, Tuple{types...}) || Union{} in types) &&
+    T === Union{} && (dotted || Union{} in types || !hasmethod(f, Tuple{types...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
     # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
     N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing

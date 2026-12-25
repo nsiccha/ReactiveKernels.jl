@@ -478,6 +478,11 @@ end
         :writes_for_another, :writes_data_for_another, :writes_in_a_cell, :writes_in_an_outer_loop)
     @test_throws "writes into an array it is given" gradient_kernel(getglobal(In64, name); active = :q)
 end
+@testset "calls: refused where an operand always throws" begin
+    # `q[ki]` at a `Float64`, which is not a place in an array.
+    @test_throws "cannot be called with" gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Float64))
+    @test gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Vector{Int})) isa KernelSpec
+end
 @testset "calls: refused where it writes, for another reason, $name" for name in keys(In64.WRITING_ELSEWHERE)
     @test_throws GradientError gradient_kernel(getglobal(In64, name); active = :q)
 end
