@@ -308,14 +308,54 @@ end
     end
     p = method(with_loops, [:q => V, :data => V, :on => Bool], (:x,); types = (; x = V))
     same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(2, 3),))
+    # Of a branch over bound data each arm has a plate of its own, over its own cells.
     @kernel with_bound(q::V, data::V, y0::V) = begin
         x = plate(q, y0) do a, b
             b > 1 ? number_slope(a, data)[2] * b : a * b
         end
+        y = plate(q, y0) do a, b
+            b > 1 ? (b > 1.4 ? sum([a, b]) : 2a) : a - b
+        end
     end
-    c = KernelCallee(with_bound; have = (:q,), want = :x, bound = (; data = DATA, y0 = [0.5, 1.5]))
-    p = Procedure(:evaluate; inputs = [:q => V], outputs = :x, types = (; x = V), body = [Call(:x, c, (:q,))])
-    same_as_julia(p, (Q,), (zeros(2, 3),))
+    @kernel bound_density(q::V, y0::V) = begin
+        lp = sum(plate(q, y0) do a, b
+            b > 1 ? -b * a^2 : 3a
+        end)
+    end
+    y0 = [0.5, 1.5, 1.2]
+    c = KernelCallee(with_bound; have = (:q,), want = (:x, :y), bound = (; data = DATA, y0))
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:x, :y, :lp, :g), types = (; x = V, y = V),
+        body = [Call((:x, :y), c, (:q,)), Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
+    same_as_julia(p, ([i + 3.0 * s for i in 1:3, s in 0:2],), (zeros(3, 3), zeros(3, 3), zeros(3), zeros(3, 3));
+        externals = (; slope = DeviceGradient(KernelCallee(bound_density; have = (:q,), want = :lp, bound = (; y0)))))
+end
+# Those cells' entries of an argument, against the ones that ordinary Julia picks.
+@testset "the entries that an arm reads" begin
+    numbers = zeros(Int, 40)
+    GC.@preserve numbers begin
+        arena = ProceduresDevice.Arena((zeros(40), zeros(Int, 20)), ProceduresDevice.OwnCounters{false}(pointer(numbers), 3), 1, 1)
+        shared(x) = ProceduresDevice.SharedArray(arena, x)
+        picked(x, lanes, n) = ReactiveKernels._lane_entries(arena, x, shared(lanes), Ref(n))
+        entries(x) = [x[i] for i in 1:length(x)]
+        for n in 0:3, m in 0:3, lanes in unique((Int[], collect(1:n), collect(2:n)))
+            x = [10.0 + i for i in 1:m]
+            expected = try
+                collect(ReactiveKernels._LaneGather()(x, lanes, Ref(n)))
+            catch e
+                e isa DimensionMismatch || rethrow()
+            end
+            for y in (shared(x), ProceduresDevice.unstored(shared(x)), view(shared([-x x]), :, 2))
+                fill!(numbers, 0)
+                found = entries(picked(y, lanes, n))
+                @test expected === nothing ? numbers[1] == ProceduresDevice.WRONG_SHAPE && isempty(found) :
+                    numbers[1] == 0 && found == expected
+            end
+        end
+        # A branch in an arm picks from what the outer one picked, and still of the slot's array.
+        outer = picked(shared([1.0, 2.0, 3.0, 4.0]), [1, 2, 4], 4)
+        inner = picked(outer, [1, 3], 3)
+        @test inner isa ProceduresDevice.Wrapped && entries(inner) == [1.0, 4.0]
+    end
 end
 
 @kernel cells_with_slope(q::V, y::V, unit::Vector{Int}) = begin

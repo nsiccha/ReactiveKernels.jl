@@ -119,6 +119,50 @@ end
 @inline _with_arena(arena, b::_BranchInArena) =
     _BranchInArena(_with_arena(arena, b.call), _with_arena(arena, b.condition), _with_arena(arena, b.then_arm), _with_arena(arena, b.else_arm))
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena, ProceduresDevice._entries(_with_arena, arena, f.derivatives))
+# A branch over bound data makes one plate of each arm, and `_LaneGather` picks the
+# arm's entries of a live argument. Which view it returns depends on the number of
+# cells, its errors are thrown, and it asks for a `Base.RefValue`, which a GPU does
+# not have. In a slot a vector's entries are one type of view for all the cases.
+struct _LanePositions{L<:AbstractVector{Int}} <: AbstractVector{Int}
+    lanes::L
+    kind::Int
+    cells::Int
+end
+const _OWN_ENTRY, _FIRST_ENTRY, _EACH_ENTRY = 0, 1, 2
+Base.size(p::_LanePositions) = (p.cells,)
+Base.IndexStyle(::Type{<:_LanePositions}) = IndexLinear()
+@inline Base.getindex(p::_LanePositions, i::Int) =
+    p.kind == _EACH_ENTRY ? i : p.kind == _FIRST_ENTRY ? 1 : ProceduresDevice._read(p.lanes, i)
+# Positions in a view, as positions in the array it views.
+struct _PositionsIn{I<:AbstractVector{Int},P<:AbstractVector{Int}} <: AbstractVector{Int}
+    index::I
+    positions::P
+end
+Base.size(p::_PositionsIn) = size(p.positions)
+Base.IndexStyle(::Type{<:_PositionsIn}) = IndexLinear()
+@inline Base.getindex(p::_PositionsIn, i::Int) = ProceduresDevice._read(p.index, ProceduresDevice._read(p.positions, i))
+@inline _positions_in(index::Int, positions) = index
+@inline _positions_in(index::AbstractVector{Int}, positions) = _PositionsIn(index, positions)
+@inline _entries_at(x::AbstractVector, positions) = Base.SubArray(x, (positions,))
+@inline _entries_at(x::SubArray{<:Any,1,<:Any,<:Tuple{Vararg{Union{Int,AbstractVector{Int}}}}}, positions) =
+    Base.SubArray(parent(x), map(index -> _positions_in(index, positions), parentindices(x)))
+@inline _entries_at(x::ProceduresDevice.Unstored{T,1}, positions) where {T} =
+    ProceduresDevice.Unstored{T}(x.arena, size(positions), ProceduresDevice.Picked(x, positions))
+@inline _lane_entries(arena, x, lanes, count) = _LaneGather()(x, lanes, count)
+@inline _lane_entries(arena, x::Union{Number,Ref}, lanes, count) = x
+@inline function _lane_entries(arena, x::AbstractVector, lanes, count)
+    n, entries, cells = count[], length(x), length(lanes)
+    kind = _OWN_ENTRY
+    if entries != n
+        # One bound row beside a live array of any length, or one live entry beside many rows.
+        kind = n <= 1 ? _EACH_ENTRY : _FIRST_ENTRY
+        fits = n == 1 || entries == 1
+        fits || ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
+        cells = !fits || cells == 0 ? 0 : n == 1 ? entries : cells
+    end
+    _entries_at(x, _LanePositions(lanes, kind, cells))
+end
+_arena_callable(::_LaneGather, recipe) = _InArena(_lane_entries, ())
 # A filtered comprehension or one with nested `for` clauses has no size before
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&

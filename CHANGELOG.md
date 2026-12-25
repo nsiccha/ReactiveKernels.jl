@@ -55,6 +55,8 @@ are recorded in the git history only.
   `sum(a * w for w in [0.2, 0.8]; init = 0.0)`, with a `MethodError`.
 - **Fixed:** a kernel made by `plate_partition` can run on a GPU in such a method. Its
   loop kept the plan of the kernel, which a device cannot take.
+- **Fixed:** a branch over bound data in a cell of a plate, `b > 1 ? 2a : a` with `b` bound,
+  can run on a device in such a method. It did not compile there.
 - The loop of a plate stands in the method's own code. A plate allocated there on
   every call, and an array made in its cells, `[a, b]`, now takes the method's storage.
 
