@@ -154,6 +154,8 @@
   `minimum(f, x)`, and runs your `eltype(x)`, your `identity(x)` and your `first` of a tuple. Over
   an axis, as in `sum(f, A; dims = 1)`, such a `mapreduce` is refused, and so is a loop that goes
   on by an `iterate`, a `zip` or an `enumerate` of yours: loop over `eachindex(x)` instead.
+  Not seen is a method of yours for a function inside Julia that is not public, such as
+  `Base._mapreduce`: the gradient can then be that of Julia's own method, without an error.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written
