@@ -876,6 +876,31 @@ end
     end
 end
 
+# The smallest normal number and the largest are those of 32 bits on the device. The
+# lowering puts a guard with the first in front of a factor that the cells of a summed
+# plate share (`total`), also where the plate stands in another plate's cell (`inner` of
+# `wgsl_plates`); a kernel may ask for both itself (`kept`).
+@kernel wgsl_limits(x::Vector{Float64}, c::Float64) = begin
+    cells = plate(eachindex(x)) do s
+        scaled::Float64 = x[s] * c
+    end
+    total::Float64 = sum(cells)
+    kept::Vector{Float64} = [floatmin(v) <= abs(v) <= floatmax(v) ? v : 0.0 for v in x]
+end
+@testset "wgsl_source: the smallest normal number and the largest are those of 32 bits" begin
+    x = [0.3, -2.0, 0.0, 4.5]
+    smallest, largest = string(floatmin(Float32), "f"), string(floatmax(Float32), "f")
+    for want in ((:total,), (:kept,), (:total, :kept))
+        source = wgsl_source(wgsl_limits, x, 0.5; want)
+        @test occursin(smallest, source.shader)
+        @test occursin(largest, source.shader) == (:kept in want)
+        # No number that only 64 bits hold.
+        @test !occursin(r"e-30[0-9]|e30[0-9]", source.shader)
+    end
+    kernel = prepare(wgsl_limits; want = (:total, :kept))
+    @test kernel(x, 0.5) == (sum(x .* 0.5), x)
+end
+
 # Records and tuples per cell, that stand in the item's storage: of a comprehension and of
 # a plate, read by a scan at a place, the steps of a scan, one record in another, with
 # fields of different types, and as an input and a result of the shader.
