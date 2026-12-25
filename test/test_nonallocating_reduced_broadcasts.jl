@@ -67,14 +67,25 @@ function rb_gradient_bytes(ad, g, args::Vararg{Any,N}) where {N}
     ad_value_and_gradient!(ad, g, args...)
     @allocated ad_value_and_gradient!(ad, g, args...)
 end
+# Whether the prepared program adds a sum up in a loop it joined with the statements around
+# it. Such a loop adds the numbers in its own order, and how many it adds at a time depends
+# on the processor; Julia's `sum`, which the ordinary kernel calls, adds in pairs. The two
+# values then agree to a few units in the last place, on some processors bit for bit and on
+# others not (`julia -C x86-64` differs for `sum(a .* x .+ b)` at 4 and at 9 numbers).
+rb_joined(k) = occursin("_joined_run", string(code_expr(k)))
+# The value of the ordinary kernel: bit for bit where no loop is joined, and within the
+# limit of `test_joined_loops.jl` where one is.
+rb_same(k, value, reference) = rb_joined(k) ?
+    isequal(value, reference) || isapprox(value, reference; rtol = 8 * eps(typeof(reference)) * 32) :
+    value === reference
 function rb_agrees(k, ad, plain, ordinary, args)
     saved = deepcopy(args)
     u = first(args)
     g, refg = similar(u), similar(u)
-    @test k(args...) === ordinary(args...)
+    @test rb_same(k, k(args...), ordinary(args...))
     value, _ = ad_value_and_gradient!(ad, g, args...)
     refvalue, _ = ad_value_and_gradient!(plain, refg, args...)
-    @test value === refvalue
+    @test rb_same(k, value, refvalue)
     @test g ≈ refg
     @test args == saved
     g
