@@ -207,6 +207,25 @@ end
     total = sum(z .+ a) + sum(row)
 end
 
+# A row or a column of an input that several statements read: dotted calls, also twice in
+# one, and products. The statements read the caller's vector itself.
+@kernel shared_rows(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(q)
+    a = z .- row
+    b = a .* row .+ exp.(row .* 0.5)
+    column = reshape(q, :, 1)
+    c = z * column
+    d = sin.(column) .* 2.0
+    total = sum(abs2, a) + sum(b) + sum(abs2, c) + sum(d)
+end
+# The row is also a result.
+@kernel shared_result(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(q)
+    a = z .+ row
+    b = z .* row
+    out = (row, a, b)
+end
+
 # This declaration converts, so the assignment has to run.
 @kernel converted_column(q::Vector{Float64}, z::Matrix{Float64}) = begin
     w = q[1] .* z
@@ -383,6 +402,14 @@ end
     for flag in (true, false)
         @test kept(collect(1.0:6.0), A2, -A2, flag) == plain(collect(1.0:6.0), A2, -A2, flag)
     end
+    # A row of an input that several statements read has no header at all, in the
+    # gradient neither.
+    check(shared_rows, (:q, :z),
+          [(q, z), (-q, z[1:1, :]), (q[1:1], z[:, 1:1]), (repeat(x, 20), repeat(z, 10, 30))])
+    # One that is a result stays a `Matrix` over the caller's array, as Julia's is.
+    kept = prepare_nonallocating(shared_result; want = :out)
+    @test kept(q, z) == prepare(shared_result; want = :out)(q, z)
+    @test first(kept(q, z)) isa Matrix{Float64} && Base.mightalias(first(kept(q, z)), q)
     # The row of an input is the caller's array: read, and never written.
     given = copy(q)
     plain, kept = prepare(turned_input; want = :total), prepare_nonallocating(turned_input; want = :total)
