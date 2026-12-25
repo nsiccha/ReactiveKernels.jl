@@ -199,7 +199,7 @@ end
     refusal = try gradient_kernel(spec(:no_dot); active = :q) catch e; e end
     @test refusal isa GradientError && occursin("`logaddexp` cannot be called with", sprint(showerror, refusal))
     # The value and both slopes read one exponential.
-    @test count(r"\bexp\(", join((string(r.source) for r in gradient_kernel(spec(:one_pair); active = :q).graph.recipes), "\n")) == 1
+    @test count(r"\b(_native_)?exp\(", join((string(r.source) for r in gradient_kernel(spec(:one_pair); active = :q).graph.recipes), "\n")) == 1
 
     loop = gradient_kernel(spec(:one_by_one); active = :q)
     enzyme = ad_value_and_gradient_kernel(Softplus.one_by_one, AutoEnzyme(); active = :q, want = :lp)
