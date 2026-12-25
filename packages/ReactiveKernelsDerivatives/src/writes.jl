@@ -289,7 +289,9 @@ function why_it_writes(sig)
     asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}())
     writes = try
         foreach(T -> foreach(N -> is_from(asked, home_of(N)), held_in(T)), types)
-        first(call_writes(signature_function(sig), types, given, [leaves_open(T, asked) for T in types], Any, asked))
+        # What follows calls itself in a circle. Julia infers it once from here, and not again
+        # and again for each caller that does not know `sig`, which took minutes.
+        first(Base.inferencebarrier(call_writes)(signature_function(sig), types, given, [leaves_open(T, asked) for T in types], Any, asked))::Bool
     catch e
         e isa InterruptException && rethrow()
         first(not_known(asked, " may write into an array it is given, and its code could not be read (", first(split(sprint(showerror, e), '\n')), ")"))
