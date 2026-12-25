@@ -314,14 +314,12 @@ function loop!(body, b::Builder, passes, bases, seeds)
         end
         before = copy(b.active)
         next = body(inner, position, inside)
-        again = false
+        given, again = copy(next), false
         for (j, a) in enumerate(next)
             T = atom_type(b, a)
             if T !== types[j]
                 wide = T <: Number && types[j] <: Number ? promote_type(T, types[j]) : Any
                 isconcretetype(wide) || refuse("a loop in which `", bases[j], "` is a ", types[j], " and then a ", T)
-                as_if_wide(inner, inside[j], seeds[j], T, types[j], wide) || refuse("a loop in which `", bases[j], "` is a ", types[j],
-                    " and then a ", T, ", so that its passes compute with different types; give it one type from the start")
                 wide === types[j] ? (next[j] = write!(inner, convert, type_name(wide), a)) : (types[j] = wide; again = true)
             end
             is_active(b, next[j]) && !active[j] && (active[j] = again = true)
@@ -334,6 +332,12 @@ function loop!(body, b::Builder, passes, bases, seeds)
             restore!(b, saved)
             union!(b.active, arrays)
             continue
+        end
+        j = changes_type(inner, inside, types, seeds, given)
+        if j !== nothing
+            S, T = atom_type(b, seeds[j]), atom_type(b, given[j])
+            refuse("a loop in which `", bases[j], "` is a ", S, " and then a ", S === T ? types[j] : T,
+                ", so that its passes compute with different types; give it one type from the start")
         end
         check_in_pass!(inner, inner.sizes)
         keep_sizes!(b, inner)
@@ -357,42 +361,81 @@ function loop!(body, b::Builder, passes, bases, seeds)
 end
 
 """
-Whether the pass `b` gives the same if the carried value `a` has the type `wide` in every
-pass. It starts with `seed`, of the type `before`, and a pass makes a `T` of it. An `Int`
-differs where it overflows, has more digits than `wide`, or makes another type of what it
-meets: `s / 3` is a `Float64` for an `Int`, and a `Float32` for a `Float32`. The last is
-refused. Of the others only a 0 with fewer bits is taken, where each step that reads it
-computes in `wide` in any case: `c * 1f30 * 1.0` is infinite for a `Float32`, and a number
-for a `Float64`.
+Whether a pass of the loop computes the same as in Julia, although each of its carried values
+`inside` has one type in every pass: `types`. Before the first pass they are `seeds`, and the
+pass makes `given` of them. Those of another type than their `types` are followed through the
+steps of the pass, as if they had it. `nothing`, or the first of them that a pass may differ for.
+
+An `Int` may become an `Int` again, which holds the same number up to 2^53, or 2^24 in 32 bits,
+and any other step has to make the same type of it: `s / 3` is a `Float64` for an `Int`, and a
+`Float32` for a `Float32`. Of the others only a 0 with fewer bits is taken, where each step
+that reads it computes in the wide type in any case: `c * 1f30 * 1.0` is infinite for a
+`Float32`, and a number for a `Float64`.
 """
-function as_if_wide(b::Builder, a::Symbol, seed, T::Type, before::Type, wide::Type)
-    same = true
-    if (T === wide ? before : T) === Int
-        each_step(b.steps) do s
-            s isa Statement && a in s.args || return
-            of(V) = Base.promote_op(s.f, (x -> (U = x === a ? V : atom_type(b, x); s.dotted && U <: AbstractArray ? eltype(U) : U)).(s.args)...)
-            same &= of(Int) === Int || of(Int) === of(wide)
-        end
-        return same
+function changes_type(b::Builder, inside, types, seeds, given)
+    narrow = Dict{Symbol,Type}()
+    differs(j, a) = (T = atom_type(b, a); T !== types[j] && T !== Nothing)
+    for (j, a) in enumerate(inside)
+        S, T = atom_type(b, seeds[j]), atom_type(b, given[j])
+        differs(j, seeds[j]) && (S === Int || S in (Float16, Float32) && is_zero(b, seeds[j]) ? (narrow[a] = S) : return j)
+        differs(j, given[j]) && (T === Int && get(narrow, a, Int) === Int ? (narrow[a] = T) : return j)
     end
-    before in (Float16, Float32) && T === wide && is_zero(b, seed) || return false
-    each_step(b.steps) do s
-        a in names_read((s,)) || return
-        same &= s isa Store ? s.value === a && !(a in s.index) :
-            s isa Statement && s.f in (+, -, *, /) && mixes_with(b, s, a, before, wide)
-    end
-    same
+    isempty(narrow) && return nothing
+    first_one = findfirst(a -> haskey(narrow, a), inside)
+    stays_same!(b, narrow, b.steps, inside, given) ? nothing : first_one
 end
+"""
+Follow the values that may have the type in `narrow` in place of their own through the `steps`,
+again and again where these hand `next` on as `carried`. What the steps make of them joins
+`narrow`. `false` where a step computes with another type.
+"""
+function stays_same!(b::Builder, narrow, steps, carried, next)
+    while true
+        all(s -> step_stays_same!(b, narrow, s), steps) || return false
+        before = length(narrow)
+        for (a, x) in zip(carried, next)
+            hands_on!(narrow, a, x) || return false
+        end
+        length(narrow) == before && return true
+    end
+end
+# An `Int` is handed on. A number with fewer bits is one only at the start.
+hands_on!(narrow, a, x) = !haskey(narrow, x) || eltype(narrow[x]) === Int && (narrow[a] = narrow[x]; true)
+function step_stays_same!(b::Builder, narrow, s::Statement)
+    any(a -> haskey(narrow, a), s.args) || return true
+    # `s^-1` is `inv(s)`: the exponent stands in the source.
+    f, args = s.f === (^) && s.args[2] isa Int && s.args[2] < 0 ? (inv, s.args[1:1]) : (s.f, s.args)
+    entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
+    made(type) = Base.promote_op(f, (entry(type(a)) for a in args)...)
+    small, wide = made(a -> get(narrow, a, atom_type(b, a))), made(a -> atom_type(b, a))
+    small === wide && return all(a -> !haskey(narrow, a) || eltype(narrow[a]) === Int || mixes_with(b, s, a, narrow[a]), s.args)
+    eltype(small) === Int || return false
+    narrow[s.name] = s.dotted && is_array(b.types[s.name]) ? Array{small,ndims(b.types[s.name])} : small
+    true
+end
+# An array has one type of entries, whatever is written into it.
+step_stays_same!(b::Builder, narrow, s::Store) = !any(a -> haskey(narrow, a), s.index)
+function step_stays_same!(b::Builder, narrow, s::Choice)
+    all(arm -> stays_same!(b, narrow, arm.steps, s.names, arm.results), (s.yes, s.no))
+end
+step_stays_same!(b::Builder, narrow, s::Region) = stays_same!(b, narrow, s.steps, s.names, s.results)
+function step_stays_same!(b::Builder, narrow, s::Loop)
+    haskey(narrow, s.passes) && return false
+    all(((a, x),) -> hands_on!(narrow, a, x), zip(s.carried, s.seeds)) || return false
+    stays_same!(b, narrow, s.body.steps, s.carried, s.body.results) || return false
+    all(((a, x),) -> hands_on!(narrow, a, x), zip(s.finals, s.carried))
+end
+step_stays_same!(b::Builder, narrow, s) = !any(a -> haskey(narrow, a), names_read((s,)))
 is_zero(b::Builder, x) = x isa Number ? iszero(x) :
     x isa Symbol && (d = get(b.definitions, x, nothing); d isa Statement && d.f === zero)
-"Whether the first number that the step `s` takes together with `a` makes a `wide` of it. Julia goes from left to right."
-function mixes_with(b::Builder, s::Statement, a::Symbol, T::Type, wide::Type)
+"Whether the first number that the step `s` takes together with `a` makes the type of `a` of it, although `a` is a `T`. Julia goes from left to right."
+function mixes_with(b::Builder, s::Statement, a::Symbol, T::Type)
     k = findall(==(a), s.args)
-    length(k) == 1 && length(s.args) > 1 || return false
+    s.f in (+, -, *, /) && length(k) == 1 && length(s.args) > 1 || return false
     types = Type[(V = atom_type(b, x); V <: AbstractArray ? eltype(V) : V) for x in s.args]
     all(V -> V <: Number, types) || return false
     with = only(k) == 1 ? types[2] : promote_type(types[1:only(k)-1]...)
-    promote_type(T, with) === promote_type(wide, with)
+    promote_type(T, with) === promote_type(types[only(k)], with)
 end
 
 # Calls of numbers that no value of them makes throw, and those that can.
@@ -598,8 +641,10 @@ function shows_nowhere(b::Builder, name, array; but = nothing)
 end
 function lower_store!(b::Builder, s::Scope, target, source)
     Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
-    set = assigned_names!(Symbol[], source)
-    any(n -> mentions(target, n), set) && refuse("the write `", target, " = …`, whose right side sets a name that `", target, "` reads")
+    # Julia takes the right side before the index.
+    for (sets, side, reads, other) in ((source, "right", target, "left"), (target, "left", source, "right")), n in assigned_names!(Symbol[], sets)
+        mentions(reads, n) > 0 && refuse("the write `", target, " = …`, whose ", side, " side sets `", n, "`, which its ", other, " side reads")
+    end
     array = lower!(b, s, target.args[1])
     own_array(b, target.args[1], array)
     n = length(target.args) - 1
@@ -611,7 +656,6 @@ function lower_store!(b::Builder, s::Scope, target, source)
     store!(b, array, value, index)
     value
 end
-mentions(x, name::Symbol) = x === name || x isa Expr && any(a -> mentions(a, name), x.args)
 function store!(b::Builder, array::Symbol, value, index)
     T, V = eltype(b.types[array]), atom_type(b, value)
     V <: Number || refuse("a write of a ", V, " into an array of ", T)

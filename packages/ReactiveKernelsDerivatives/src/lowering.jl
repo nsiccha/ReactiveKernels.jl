@@ -25,10 +25,10 @@ bound_name(x) = nothing
 bound_name(x::Symbol) = x
 bound_name(x::Expr) = x.head in (:(=), :(::)) ? bound_name(x.args[1]) : nothing
 # The names a `let` body declares with `local`. They are its own from its first
-# line on; those of a `let` inside it are not.
+# line on; those of a `let` or a loop inside it are not. The same for the body of a loop.
 local_names!(names, x) = names
 function local_names!(names, x::Expr)
-    x.head === :let && return names
+    x.head in (:let, :for, :while) && return names
     x.head === :local && union!(names, filter(!isnothing, map(bound_name, x.args)))
     foreach(a -> local_names!(names, a), x.args)
     names

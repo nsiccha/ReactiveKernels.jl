@@ -72,6 +72,10 @@ row!(:second_is_set, passes(nothing_before, heads(:(i = eachindex(q)), :(j = eac
 row!(:both_of_three_are_set, passes(nothing_before, heads(:(i = 1:2), :(k = 1:3), :(j = i:n)),
     :(i = i + k; k = i * j; s += q[1] * i * k)))
 row!(:set_beside_an_outer_one, :(begin s = 0.0; i = 7; for i in 1:n, j in 1:2; i = i + j; s += q[1] * i; end; s + i * q[1] end))
+# What an inner loop or a `let` declares `local` is not the variable of that name around it.
+row!(:local_in_an_inner_loop, :(begin t, s = 0.0, 0.0; for i in eachindex(q); for j in 1:2; local t = q[i] * j; s += t; end; t = q[i]; end; s + t end))
+row!(:local_in_a_loop_in_a_let, :(begin t, s = 0.0, 0.0; let; for i in eachindex(q); local t = q[i]^2; s += t; end; t = s / 2; end; s + 3t end))
+row!(:local_in_the_loop, :(begin t, s = 0.0, 0.0; for i in eachindex(q); local t; t = q[i]; s += t^2; end; s + t end))
 # In a loop in a loop, the inner one does carry `i` on.
 row!(:in_a_loop, :(begin s = 0.0; for i in eachindex(q); for j in eachindex(y); i = min(i, j); s += q[i] * y[j]; end; end; s end))
 
@@ -98,6 +102,13 @@ row!(:back_to_whole_numbers, passes(:(c = 1.5), :(i = eachindex(q)), :(s += c * 
 row!(:doubled_from_a_whole_zero, passes(:(c = 0), :(v = q), :(c = 2c + v; s += c^2)))
 row!(:from_a_whole_one_to_32_bits, passes(:(c = 1), :(v = q), :(s += c * v; c = c * 2.0f0)))
 row!(:divided_as_64_bits, passes(:(c = 1), :(v = q), :(s += c / 3 * 1.0f30 * 1.0f30 / 1.0e60 * v; c = 1.0f0)), ANOTHER_TYPE(Int, Float32))
+row!(:doubled_and_scaled, passes(:(c = 1), :(v = q), :(s += 2c * 1.0f30 * 1.0f30 / 1.0e60 * v; c = 1.0)), ANOTHER_TYPE(Int, Float64))
+row!(:doubled_and_divided, passes(:(c = 1), :(v = q), :(s += 2c / 3 * v; c = 1.0f0)), ANOTHER_TYPE(Int, Float32))
+row!(:two_whole_numbers, passes(:(c = 1; d = 2), :(v = q), :(s += c / d * v; c = 1.0f0; d = 2.0f0)), ANOTHER_TYPE(Int, Float32))
+row!(:whole_in_both_arms, passes(:(c = 0), :(v = q), :(if v > 0.5; c += v; else; c -= 2v; end; s += c^2)))
+row!(:whole_in_an_inner_loop, passes(:(c = 0), :(v = q), :(for w in y; c += v * w; end; s += c)))
+row!(:divided_in_an_inner_loop, passes(:(c = 1), :(v = q), :(for j in 1:2; s += c / 3 * v; end; c = 1.0f0)), ANOTHER_TYPE(Int, Float32))
+row!(:divided_in_an_arm, passes(:(c = 1), :(v = q), :(s += v > 0 ? c / 3 * v : v; c = 1.0f0)), ANOTHER_TYPE(Int, Float32))
 row!(:from_a_zero_of_32_bits, passes(:(c = 0.0f0), :(v = q), :(c += v; s += c * v)))
 row!(:from_a_zero_that_is_scaled, passes(:(c = 0.0f0), :(v = q), :(c = (c + 1.0f30) * 1.0f30 * 1.0; s += v / c)), ANOTHER_TYPE(Float32, Float64))
 row!(:from_a_large_one, passes(:(c = 1.0f30), :(v = q), :(c = c * 1.0f30 * 1.0; s += v / c)), ANOTHER_TYPE(Float32, Float64))
@@ -108,7 +119,8 @@ row!(:to_32_bits, passes(:(c = 1.0), :(v = q), :(s += c * 1.0f30 * 1.0f30 / 1.0e
 
 # --- assignments inside of others -----------------------------------------------------------
 row!(:value_before_its_type, :(begin a = (b::Float32 = q[1] / 3); s = 0.0; for i in 1:n; s += a * i; end; s + b * 0 end))
-row!(:index_set_on_the_right, :(begin z = zeros(3); i = 1; z[i] = (i = 2; q[1]); z[1] * 5 + z[2] * 7 end), "whose right side sets a name")
+row!(:index_set_on_the_right, :(begin z = zeros(3); i = 1; z[i] = (i = 2; q[1]); z[1] * 5 + z[2] * 7 end), "whose right side sets `i`")
+row!(:index_that_counts, :(begin z = zeros(3); k = 0; for v in q[1:min(end, 3)]; z[k += 1] = k + v; end; z[1] * 5 + z[2] * 7 + z[3] end), "whose left side sets `k`")
 row!(:another_name_set_on_the_right, :(begin z = zeros(3); i = 1; z[i] = (k = q[1]; k^2); z[1] * 5 + z[2] * 7 + k end))
 end
 
