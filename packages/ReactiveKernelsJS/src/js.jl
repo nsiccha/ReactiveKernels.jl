@@ -1418,7 +1418,12 @@ _js_isclosure(v) = v isa _JsStruct && v.T isa Type && v.T <: Function
 
 function _js_assign_slot!(ir::_JsIR, n, v)
     name = ir.slot_names[n]
-    if isempty(name) && v isa _JsComposite
+    if v isa _JsVal && !v.static && !v.ref && v.T === Union{}
+        # `x = throw(e)` assigns nothing, and JavaScript's `throw` is a statement.
+        _js_flush!(ir)
+        _js_line!(ir.fn, v.code * ";")
+        ir.slots[n] = v
+    elseif isempty(name) && v isa _JsComposite
         if !_js_settled(ir, v, ir.multiblock)
             _js_flush!(ir)
             v = _js_settle!(ir, v, ir.ci.slotnames[n]; everywhere = ir.multiblock)
