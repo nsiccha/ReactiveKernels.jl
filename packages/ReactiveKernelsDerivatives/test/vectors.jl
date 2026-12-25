@@ -497,6 +497,25 @@ end
         s + sum(x)
     end
 end
+@kernel moves_back(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        for t in eachindex(y)
+            x = [y[t] * sum(abs2, x) / 4; x[1:end-1]]
+        end
+        sum(abs2, x)
+    end
+end
+# Only the data says that the next vector is shorter.
+@kernel gets_shorter(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        for t in eachindex(y)
+            x = x[1:end-1]
+        end
+        sum(abs2, x) * sum(y)
+    end
+end
 # After the first pass `z` has the vector that `x` is written into.
 @kernel two_names(q::V, y::V) = begin
     lp::Float64 = begin
@@ -795,7 +814,7 @@ const VECTORS = [
         VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before,
         VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array,
         VK.starts_with_a_copy, VK.change_places, VK.beside_a_law, VK.column_in_a_function, VK.one_number,
-        VK.one_number_a_pass, VK.moves_on) for active in (:q, :y)];
+        VK.one_number_a_pass, VK.moves_on, VK.moves_back) for active in (:q, :y)];
     [(VK.matrix_by_entry, active, (n, m) -> (vectors_series(m), [sin(1.3i) + 0.2j for i in 1:n, j in 1:m])) for active in (:q, :X)];
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
@@ -935,6 +954,26 @@ isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKer
     else
         @warn "no Chrome with WebGPU: the shader was printed and did not run"
         @test_broken false
+    end
+end
+
+# All of them stand in one matrix. One entry must not be spread over a column of two.
+@testset "vectors: a vector of another length in the next pass" begin
+    g = gradient_kernel(VK.gets_shorter; active = :q, want = :lp)
+    for q in ([0.3, 0.4], [0.3, 0.4, 0.5], [0.3])
+        @test prepare(g)(q, Float64[]) == (0, zero(q))
+        @test_throws DimensionMismatch prepare(g)(q, [1.5])
+        reused = prepare_nonallocating(g, q, Float64[])
+        @test_throws DimensionMismatch reused(q, [1.5])
+    end
+    # From call to call the number of passes and the length may change.
+    for kernel in (VK.moves_on, VK.moves_back)
+        g = gradient_kernel(kernel; active = :q, want = :lp)
+        reused = prepare_nonallocating(g, [0.3, 0.4], [1.5])
+        for (q, y) in (([0.3, 0.4], [1.0, -0.5, 2.0, 0.7, 0.2]), ([0.6], [1.5, 0.5]), ([0.3, -0.4, 0.5], Float64[]))
+            (value, slope), (again, slopes) = prepare(g)(q, y), reused(q, y)
+            @test vectors_near(again, value, 1e-13) && vectors_near(slopes, slope, 1e-12)
+        end
     end
 end
 
