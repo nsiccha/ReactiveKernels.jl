@@ -477,7 +477,8 @@ function size_reads_active(b::Builder, a, seen)
     # is the size, but `call!` makes a dot over numbers alone an ordinary call.
     s.dotted && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     s.f === axes && return sizes(s.args)
-    s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end])
+    s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
+        entry_size_reads_active(b, s, seen)
     any(f -> f === s.f, SIZED_BY_ARRAYS) && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
@@ -490,6 +491,9 @@ function index_size_reads_active(b::Builder, array, i, seen)
     T === Colon ? size_reads_active(b, array, seen) :
         T <: AbstractArray{Bool} ? reads_active(b, i, seen) : size_reads_active(b, i, seen)
 end
+# An entry of a list of arrays has the size of what the list holds there. That of an input is fixed.
+entry_size_reads_active(b::Builder, s, seen) = all(i -> atom_type(b, i) <: Integer, s.args[2:end]) &&
+    haskey(b.definitions, first(s.args)) && reads_active(b, first(s.args), seen)
 "Note which step made the names of `s`, for `reads_active`."
 made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
 
