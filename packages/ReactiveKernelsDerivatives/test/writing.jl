@@ -226,6 +226,8 @@ const LEAVES = [
     (x, v) -> (A = [x x] + v * I; sum(lu(A).U) + sum(qr(A).R) + sum(eigen(Symmetric(A)).values)), (x, v) -> det([x x] + v * I) + sum(kron(x, x)) + inv([x x] + v * I)[1],
     (x, v) -> sum(accumulate(+, x)) + sum(unique(x)) * v, (x, v) -> length(findall(>(0), x)) * v, (x, v) -> circshift(x, 1)[1] * v, (x, v) -> ((a, b...) = x; a * b[1] * v),
     (x, v) -> length(x) == 2 ? sum(x) : throw(DimensionMismatch("got $(size(x)) of $x")), (x, v) -> (@assert !isempty(x) "none of $x"; x[1] * v), (x, v) -> sum(rotl90([x x])) * v,
+    # Types that are called to ask about an operand's type, as `logsumexp` of LogExpFunctions does
+    (x, v) -> Base.IteratorEltype(x) isa Base.HasEltype ? v : 0.0, (x, v) -> Base.IteratorSize(x) isa Base.HasShape ? v : 0.0, (x, v) -> IndexStyle(x) isa IndexLinear ? v : 0.0,
     # Julia's functions that give a new array for one operand too
     (x, v) -> (z = +x; z[1] = v; 0.0), (x, v) -> (z = vcat(x); z[1] = v; 0.0), (x, v) -> (z = cat(x; dims = 1); z[1] = v; 0.0),
     (x, v) -> (z = AbstractVector{Float64}(x); z[1] = v; 0.0), (x, v) -> (z = AbstractArray{Float64}(x); z[1] = v; 0.0),
