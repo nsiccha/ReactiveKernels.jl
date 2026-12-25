@@ -56,6 +56,26 @@ js_from(t::NTuple{N,Float64}, ::Val{K}) where {N,K} = t[K] - js_from(t, Val(K + 
     entries = ntuple(i -> x * i, Val(40))
     total::Float64 = js_from(entries, Val(1))
 end
+# A `plate` in an arm of a branch, in a loop, and in the cell of another one there.
+@kernel js_fn_lazy_plates(x::Vector{Float64}, a::Float64, n::Int) = begin
+    asked = a > 0 ? sum(plate(x) do v
+        w = v * a
+        w + 1.0
+    end) : 0.0
+    counted = let s = 0.0
+        for k in 1:n
+            s += sum(plate(x, a) do v, b
+                v * b + k
+            end)
+        end
+        s
+    end
+    within::Float64 = a > 0 ? sum(plate(x) do v
+        sum(plate(x) do u
+            u * v * a
+        end)
+    end) : -1.0
+end
 
 # Two arrays built and reduced in one expression: the first sum is still
 # pending where the second array's loop starts.
@@ -254,6 +274,8 @@ const CASES = [
       (SERIES, 7),      # outside the series' index range
       (SERIES, 5),      # 10:-3:1 has four elements
       (Float64[], 1)]),
+    (:js_fn_lazy_plates, js_fn_lazy_plates, (:x, :a, :n), (:asked, :counted, :within), (; x = V, a = Float64, n = Int),
+     [([1.0, 2.0], 2.0, 3), ([1.0, 2.0], -2.0, 0), (Float64[], 1.0, 2)]),
 ]
 
 agree(a::Real, b::Real) = (isnan(a) && isnan(b)) ||

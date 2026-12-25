@@ -89,7 +89,7 @@ function _worker_arrays!(arrays, @nospecialize(x), seen=Base.IdSet{Any}())
         x in seen && return
         push!(seen, x)
     end
-    if x isa Array
+    if x isa _ElementStorage
         push!(arrays, x)
         _readonly_holds_no_reference(eltype(x)) && return
         for i in eachindex(x)
@@ -247,7 +247,9 @@ function _worker_buffers(fixed, private, proven)
             j = i + 1
             while j <= length(arrays) && _contiguous_storage_overlaps(a, arrays[j])
                 b = arrays[j]
-                pointer(a) == pointer(b) && length(a) == length(b) &&
+                # Only an `Array` can be a second header of the same storage.
+                a isa Array && b isa Array &&
+                    pointer(a) == pointer(b) && length(a) == length(b) &&
                     eltype(a) === eltype(b) || throw(ArgumentError(
                         "prepare_workers cannot isolate overlapping dense headers. " *
                         "Use views of one parent array to preserve the overlap."))

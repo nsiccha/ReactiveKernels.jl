@@ -178,6 +178,13 @@ end
     Float64(value)
 end
 
+# The standard normal distribution function, the probit's inverse link. It has a
+# name because `kernel_input_port` finds a law's link coordinate by the
+# identity of the function in its recipe: `kernel_input_port(bernoulli, :p,
+# _normal_cdf)` is `:probit`.
+ReactiveKernels.@_record_source @inline _normal_cdf(z) =
+    0.5 * SpecialFunctions.erfc(-z / sqrt(2.0))
+
 ReactiveKernels.@_record_source function _normal_logcdf(z)
     result = zero(z)
     if z < 0
@@ -832,9 +839,14 @@ end
 const _log1mexp_negexp = scalar_derivative_rule(_log1mexp_negexp_graph;
     primal = :value, partials = (t = :partial,), name = :_log1mexp_negexp)
 
+# `probit` HAVE: P(observed) is the normal CDF at the predictor for a success
+# and at its negative for a failure, so one log CDF at the signed predictor
+# scores either outcome. Its rule's slope stays finite where `p` rounds to 0
+# or 1.
 const BERNOULLI_KERNEL_SOURCE = raw"""
 using ReactiveKernels: rk_log1pexp
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log1mexp_negexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log1mexp_negexp, _normal_cdf, _standard_normal_logcdf
+using SpecialFunctions: erfcinv
 
 import LogExpFunctions
 
@@ -843,6 +855,8 @@ import LogExpFunctions
     @recipe p::Float64 = LogExpFunctions.logistic(logit)
     cloglog::Float64 = log(-log1p(-p))
     @recipe p::Float64 = LogExpFunctions.cexpexp(cloglog)
+    probit::Float64 = -sqrt(2) * erfcinv(2p)
+    @recipe p::Float64 = _normal_cdf(probit)
     logp::Float64 = -rk_log1pexp(-logit)
     log1mp::Float64 = -rk_log1pexp(logit)
 
@@ -850,6 +864,7 @@ import LogExpFunctions
         lp::Float64 = -rk_log1pexp(ifelse(observed, -logit, logit))
         @recipe lp::Float64 = observed ? log(p) : log1p(-p)
         @recipe lp::Float64 = observed ? _log1mexp_negexp(cloglog) : -exp(cloglog)
+        @recipe lp::Float64 = _standard_normal_logcdf(ifelse(observed, probit, -probit))
         lp
     end
     cdf(observed::Bool)::Float64 = ifelse(observed, 1.0, 1 - p)
@@ -1410,10 +1425,10 @@ end
 # The lazy zero-count arms omit zero log-probability terms, including
 # the degenerate n=0 distribution and p=0/1 endpoint masses.
 const BINOMIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _log1mexp_negexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _log1mexp_negexp, _normal_cdf, _standard_normal_logcdf
 using LogExpFunctions: log1pexp
 using ReactiveKernels: @additive_endpoints, rk_log1pexp, rk_log1pexp_nonpositive
-using SpecialFunctions: beta_inc
+using SpecialFunctions: beta_inc, erfcinv
 
 import LogExpFunctions
 
@@ -1422,6 +1437,8 @@ import LogExpFunctions
     @recipe p::Float64 = LogExpFunctions.logistic(logit)
     cloglog::Float64 = log(-log1p(-p))
     @recipe p::Float64 = LogExpFunctions.cexpexp(cloglog)
+    probit::Float64 = -sqrt(2) * erfcinv(2p)
+    @recipe p::Float64 = _normal_cdf(probit)
     logp::Float64 = -log1pexp(-logit)
     log1mp::Float64 = -log1pexp(logit)
 
@@ -1454,6 +1471,9 @@ import LogExpFunctions
         @recipe lp::Float64 = (observed >= 0) & (observed <= n) ?
             coefficient + (observed == 0 ? 0.0 : observed * _log1mexp_negexp(cloglog)) -
             (observed == n ? 0.0 : (n - observed) * exp(cloglog)) : -Inf
+        @recipe lp::Float64 = (observed >= 0) & (observed <= n) ?
+            coefficient + (observed == 0 ? 0.0 : observed * _standard_normal_logcdf(probit)) +
+            (observed == n ? 0.0 : (n - observed) * _standard_normal_logcdf(-probit)) : -Inf
         lp
     end
     cdf(observed::Int)::Float64 =
@@ -2096,8 +2116,9 @@ as `Distributions.Bernoulli(p)`.
 
 Named bindings: `logit`, the log-odds `log(p / (1 - p))`, in place of `p`, as
 in `bernoulli(; logit = η).logpdf(y)`; it stays exact where `p` would round to
-0 or 1. `cloglog`, the complementary log-log value `log(-log1p(-p))`, also
-replaces `p` and evaluates either observed outcome directly.
+0 or 1. `cloglog`, the complementary log-log value `log(-log1p(-p))`, and
+`probit`, the standard normal quantile of `p`, also replace `p` and evaluate
+either observed outcome directly.
 
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `quantile(q)`.
 """
@@ -2268,7 +2289,7 @@ const beta = _OTHER_DISTRIBUTION_BINDINGS[12]
 Binomial law of the number of successes in `n` trials with success
 probability `p`: the same law as `Distributions.Binomial(n, p)`.
 
-Named bindings: `logit`, the log-odds `log(p / (1 - p))`, or `cloglog`, its complementary log-log coordinate, in place of `p`.
+Named bindings: `logit`, the log-odds `log(p / (1 - p))`, `cloglog`, its complementary log-log coordinate, or `probit`, its standard normal quantile, in place of `p`.
 
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `ccdf(observed)`, and the two
 terms whose sum is `logpdf`: `logkernel(observed)`, which reads `p`, and

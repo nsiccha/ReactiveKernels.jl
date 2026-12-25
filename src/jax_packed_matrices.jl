@@ -317,11 +317,12 @@ end
 # shorter storage. `limit` is a static bound on the rows, if known. `table` is that
 # rectangle where `prepare_data` has made it (`:matrix_table`).
 const _JAX_PACKED_MATMUL = """
-def _rk_packed_matmul(block, shape, factor, padded, limit=None, table=None):
+def _rk_packed_matmul(block, shape, factor, padded, limit=None, table=None,
+                      product=jnp.matmul, times=jnp.multiply):
     factor = jnp.asarray(factor)
     n = factor.shape[0]
     if table is not None and table.shape[1] == n and factor.size:
-        return table @ factor
+        return product(table, factor)
     bound = block.size if limit is None else limit
     if n and not padded:
         bound = min(bound, block.size // n)
@@ -333,7 +334,7 @@ def _rk_packed_matmul(block, shape, factor, padded, limit=None, table=None):
         valid = (i < shape[0]) & (j < shape[1])
         if padded:
             factor = jnp.where((j[0] < shape[1]).reshape((n,) + (1,) * (factor.ndim - 1)), factor, 0)
-        return jnp.where(valid, block[jnp.where(valid, i + shape[0] * j, 0)], 0) @ factor
+        return product(jnp.where(valid, block[jnp.where(valid, i + shape[0] * j, 0)], 0), factor)
     rows = jnp.maximum(shape[0], 1)
     i = jnp.arange(block.size)
     valid = i < shape[0] * jnp.minimum(shape[1], n)
@@ -341,7 +342,7 @@ def _rk_packed_matmul(block, shape, factor, padded, limit=None, table=None):
     block = jnp.where(valid, block, 0)
     if factor.ndim == 2:
         valid, block = valid[:, None], block[:, None]
-    return jax.ops.segment_sum(block * jnp.where(valid, factor[col], 0), i % rows, bound)
+    return jax.ops.segment_sum(times(block, jnp.where(valid, factor[col], 0)), i % rows, bound)
 """
 
 function _jax_packed_matmul(ctx, a::_PyVal, b::_PyVal)
@@ -362,6 +363,7 @@ function _jax_packed_matmul(ctx, a::_PyVal, b::_PyVal)
     limit == "None" || push!(args, limit)
     table = padded || limit != "None" ? nothing : _jax_cell_table!(ctx, a)
     table === nothing || push!(args, "table=" * table)
+    append!(args, _jax_selecting_arguments(ctx, a, b))
     code = helper * "(" * join(args, ", ") * ")"
     product = _jax_bind!(ctx, :product, _PyVal(code, T))
     # The entries bound the rows of a matrix with columns. Without any, the
@@ -399,21 +401,22 @@ _jax_matmul_check(ctx, valid, message) = _jax_call(ctx, _runtime_check,
 # dense product reads rectangles that are at most a few times the blocks;
 # otherwise each entry of `a` meets the row of `b` it multiplies.
 const _JAX_PACKED_PRODUCT = """
-def _rk_packed_product(a, a_shape, b, b_shape, rows, inner, cols):
+def _rk_packed_product(a, a_shape, b, b_shape, rows, inner, cols,
+                       product=jnp.matmul, times=jnp.multiply):
     rows = a.size if rows is None else max(rows, 0)
     cols = b.size if cols is None else max(cols, 0)
     inner = min(a.size, b.size) if inner is None else max(inner, 0)
     if not (a.size and b.size and rows and inner and cols):
         return jnp.zeros((rows, cols), dtype=jnp.result_type(a, b))
     if rows * inner <= 4 * a.size and inner * cols <= 4 * b.size:
-        return (_rk_stacked_storage(a, a_shape, rows, inner)
-                @ _rk_stacked_storage(b, b_shape, inner, cols))
+        return product(_rk_stacked_storage(a, a_shape, rows, inner),
+                       _rk_stacked_storage(b, b_shape, inner, cols))
     stride = jnp.maximum(a_shape[0], 1)
     p = jnp.arange(a.size)
     k = jnp.arange(cols)[None, :]
     valid = (p < a_shape[0] * jnp.minimum(a_shape[1], b_shape[0]))[:, None] & (k < b_shape[1])
     at = jnp.where(valid, (p // stride)[:, None] + b_shape[0] * k, 0)
-    terms = jnp.where(valid, a[:, None], 0) * jnp.where(valid, b[at], 0)
+    terms = times(jnp.where(valid, a[:, None], 0), jnp.where(valid, b[at], 0))
     return jax.ops.segment_sum(terms, p % stride, rows)
 """
 
@@ -425,7 +428,8 @@ function _jax_packed_product(ctx, a::_PyVal, b::_PyVal)
     bounds = [_jax_packed_bound(ctx, a, 1), _jax_packed_bound(ctx, b, 1), _jax_packed_bound(ctx, b, 2)]
     bounds[2] == "None" && (bounds[2] = _jax_packed_bound(ctx, a, 2))
     entries(x) = _jax_row_array(ctx, _jax_packed_vector(x)).code
-    code = helper * "(" * join([entries(a), a.extent, entries(b), b.extent, bounds...], ", ") * ")"
+    code = helper * "(" * join([entries(a), a.extent, entries(b), b.extent, bounds...,
+                                _jax_selecting_arguments(ctx, a, b)...], ", ") * ")"
     product = _jax_bind!(ctx, :product, _PyVal(code, _jax_result(*, [a, b], "").T))
     # Zeros without an inner size: only a recorded bound gives their count.
     unknown = [size * " <= " * product.code * ".shape[" * string(k - 1) * "]"

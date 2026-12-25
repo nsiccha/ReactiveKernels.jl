@@ -2476,6 +2476,8 @@ end
 
 function _js_broadcasted(ir, f, args, T)
     fv = first(args)
+    # A closure over runtime values: its captures are read where it is called, as in a comprehension.
+    _js_isclosure(fv) && return _JsBroadcast(fv, Any[args[2:end]...], T)
     fv isa _JsVal && fv.static || _js_error(ir.fn.mod, "a broadcast of a runtime function value")
     _JsBroadcast(fv.value, Any[args[2:end]...], T)
 end

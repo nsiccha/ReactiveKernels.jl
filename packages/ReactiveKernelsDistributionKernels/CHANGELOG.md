@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.50
+## 0.1.51
 
 - **Fixed:** the slope of three laws was wrong at single numbers, where a law holds
   a parameter at a limit of `Float64`: the negative binomial's in `log_r` was 0 at
@@ -8,6 +8,16 @@
   Weibull's in `log_k` was 1 at `log_k = 709.782712893384`, and a location-scale
   law's in `log_scale` missed a term at `log_scale = -1419.565425786768`. The values
   there and the slopes beside these numbers were right.
+
+## 0.1.50
+
+- `bernoulli` and `binomial` take `probit`, the standard normal quantile of
+  `p`, in place of `p`. The log density and its gradient stay finite where the
+  probability rounds to 0 or 1: an observed failure at `probit = 9` has log
+  density -43.63, and from `p` it has `-Inf`.
+- `ReactiveKernels.kernel_input_port(law, :p, DistributionKernelSources._normal_cdf)`
+  finds that input, so a model compiler can bind a probit link's predictor
+  to it.
 
 ## 0.1.49
 
