@@ -478,3 +478,73 @@ end
     steps(kernel) = [string(r.source) for r in gradient_kernel(kernel; active = :q).graph.recipes]
     @test !any(contains("add_at!(Base.zero.(v"), steps(Slices.parts_only)) && !any(contains("add_at!(Base.zero.(v"), steps(Slices.view_beside))
 end
+
+# A chain of three states, given by the logarithms of its steps. With steps of probability 0 nothing
+# leads to the third one: a whole column of logarithms is `-Inf`, and so is its `logsumexp`.
+module Unreachable
+using ReactiveKernels
+using LogExpFunctions: logsumexp
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel by_column(q::V, steps::M, y::V) = begin
+    before = steps[1, :] .+ q .* y
+    after = vec(logsumexp(before .+ steps; dims = 1)) .+ q .* y .^ 2
+    lp::Float64 = logsumexp(after)
+end
+@kernel by_row(q::V, steps::M, y::V) = begin
+    before = steps[1, :] .+ q .* y
+    after = vec(logsumexp(before' .+ steps'; dims = 2)) .+ q .* y .^ 2
+    lp::Float64 = logsumexp(after)
+end
+@kernel alone(q::V, steps::M, y::V) = begin
+    lp::Float64 = logsumexp(steps[:, 1] .+ q) + exp(logsumexp(steps[:, 3] .+ q .* y)) + log(sum(exp.(steps[:, 2] .+ q)))
+end
+@kernel nowhere(q::V, steps::M) = begin; lp::Float64 = logsumexp(steps[:, 3] .+ q); end
+@kernel nowhere_in_a_column(q::V, steps::M) = begin; lp::Float64 = sum(logsumexp(steps .+ q; dims = 1)); end
+@kernel printed(q::V, p::V, none::V) = begin
+    lp::Float64 = log(sum(exp.(log.(p) .+ q))) + exp(log(sum(exp.(log.(none) .+ q))))
+end
+@kernel printed32(q::Vector{Float32}, p::Vector{Float32}, none::Vector{Float32}) = begin
+    lp::Float32 = log(sum(exp.(log.(p) .+ q))) + exp(log(sum(exp.(log.(none) .+ q))))
+end
+end
+@testset "a state that nothing leads to: $name" for name in (:by_column, :by_row, :alone)
+    kernel, args = getglobal(Unreachable, name), ([0.3, 0.7, -0.2], log.([0.6 0.4 0.0; 0.3 0.7 0.0; 0.5 0.5 0.0]), [0.5, -1.0, 2.0])
+    density = prepare(extract(kernel; want = :lp))
+    reusing = prepare_nonallocating(gradient_kernel(kernel; active = :q, want = :lp), args...)
+    value, slope = reusing(args...)
+    slope = copy(slope)
+    @test isfinite(value) && value ≈ density(args...)
+    @test close_to(slope, difference((a...) -> density(a...), args, 1); tolerance = 1e-7)
+    reusing(args...)
+    @test allocated(reusing, args) == 0
+end
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "nothing leads anywhere: $name" for name in (:nowhere, :nowhere_in_a_column)
+    # The density is `-Inf` and has no slope. The entries of `-Inf` hand on 0, as with Enzyme.
+    args = ([0.3, 0.7, -0.2], log.([0.6 0.4 0.0; 0.3 0.7 0.0; 0.5 0.5 0.0]))
+    kernel = getglobal(Unreachable, name)
+    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(args...)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(args...)
+    @test value == first(theirs) == -Inf && all(isfinite, slope) && slope ≈ last(theirs)
+end
+@testset "a state that nothing leads to, in JavaScript and WebGPU" begin
+    q, p, none = [0.3, 0.7, -0.2], [0.6, 0.4, 0.0], zeros(3)
+    shares = p .* exp.(q) ./ sum(p .* exp.(q))
+    g = gradient_kernel(Unreachable.printed; active = :q, want = :lp)
+    @test last(prepare(g)(q, p, none)) ≈ shares
+    if ReactiveKernelsJS.default_node() !== nothing
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, p, none)])).value
+        @test last(there) ≈ shares
+    end
+    g32, args = gradient_kernel(Unreachable.printed32; active = :q, want = :lp), map(x -> Float32.(x), (q, p, none))
+    value, slope = prepare(g32)(args...)
+    @test slope isa Vector{Float32} && slope ≈ shares
+    source = wgsl_source(g32, args...)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; q = args[1], p = args[2], none = args[3]), 1)
+        @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(Float32.(vec(got["q_bar"])), slope; rtol = 1e-4)
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end

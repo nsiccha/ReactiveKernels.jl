@@ -9,8 +9,12 @@ ReactiveKernels.@traceable totals_of_rows(A) = sum(A; dims = 2)
 ReactiveKernels.@traceable totals_of_columns(A) = sum(A; dims = 1)
 ReactiveKernels.@traceable logsumexp_of_rows(A) = logsumexp(A; dims = 2)
 ReactiveKernels.@traceable logsumexp_of_columns(A) = logsumexp(A; dims = 1)
-# What `logsumexp` hands on to one of its entries `x`.
-@inline share_of(x, total, c) = c * exp(x - total)
+# What `logsumexp` hands on to one of its entries `x`. Where all of them are `-Inf`, none has a share,
+# as with Enzyme, and an entry of `Inf` is all of the total: `x - total` alone is `NaN` at both.
+@inline function share_of(x, total, c)
+    t = ifelse(total == typemin(total), zero(total), total)
+    c * exp(ifelse(x == t, zero(x - t), x - t))
+end
 # The same totals as vectors.
 ReactiveKernels.@traceable row_sums(A) = add_row_sums!(zeros(eltype(A), size(A, 1)), A)
 ReactiveKernels.@traceable column_sums(A) = add_column_sums!(zeros(eltype(A), size(A, 2)), A)
