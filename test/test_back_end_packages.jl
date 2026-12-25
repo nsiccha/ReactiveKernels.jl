@@ -13,7 +13,10 @@ if Sys.islinux() && VERSION < v"1.11-"
     @info "The back ends' tests are left out here; packages/test.jl runs them" BACK_ENDS
 else
     for package in BACK_ENDS
-        include(joinpath(@__DIR__, "..", "packages", package, "test", "runtests.jl"))
+        runner = joinpath(@__DIR__, "..", "packages", package, "test", "runtests.jl")
+        # Each in a module of its own, since they define the same names. `ARGS` is empty
+        # there: this suite's arguments are not names of a package's test files.
+        include_string(@__MODULE__, "module $(package)Tests\nconst ARGS = String[]\ninclude($(repr(runner)))\nend")
     end
 end
 
