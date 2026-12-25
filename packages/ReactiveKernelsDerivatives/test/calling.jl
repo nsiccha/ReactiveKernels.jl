@@ -255,6 +255,37 @@ end
 @kernel read_from_one_of_two(q::Vector{Float64}) = begin
     lp = parse(Float64, q[1] > 0 ? string(q[1]) : "1.0") * q[2]
 end
+# In a statement of its own nothing moving goes into the call.
+@kernel read_in_a_statement(q::Vector{Float64}) = begin
+    s = string(q[1])
+    v = parse(Float64, s)
+    lp = v * q[2]
+end
+@kernel read_by_its_digits(q::Vector{Float64}) = begin
+    s = string(q[1])
+    v = parse(Int, s[1:1])
+    lp = v * q[2]
+end
+@kernel read_in_the_cells(q::Vector{Float64}, y::Vector{Float64}) = begin
+    s = string(q[1])
+    cells = plate(y) do yi
+        parse(Float64, s) * yi
+    end
+    lp = sum(cells) * q[2]
+end
+@kernel read_from_a_buffer(q::Vector{Float64}) = begin
+    s = string(q[1])
+    v = begin
+        io = IOBuffer()
+        print(io, s)
+        parse(Float64, String(take!(io)))
+    end
+    lp = v * q[2]
+end
+@kernel read_from_an_error(q::Vector{Float64}) = begin
+    e = DomainError(q[1], "m")
+    lp = e.val * q[2]
+end
 # A text that no moving number is in.
 @kernel read_from_the_data(q::V, y::V) = begin
     lp = parse(Float64, string(round(y[1]))) * q[2]

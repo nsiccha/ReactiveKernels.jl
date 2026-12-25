@@ -19,7 +19,7 @@ as a kernel of its own. `false` where `r` is something else.
 function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     recipe_kind(r) === :plate && length(r.outputs) == 1 || return false
     inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
-    any(a -> is_active(b, a), inputs) && return false
+    any(a -> is_active(b, a) || tells_of_moving(b, a), inputs) && return false
     # The kernel converts its result to the type that `r` declares.
     T = valtype(only(r.outputs))
     isconcretetype(T) || (T = result_type(r, Type[atom_type(b, a) for a in inputs]))

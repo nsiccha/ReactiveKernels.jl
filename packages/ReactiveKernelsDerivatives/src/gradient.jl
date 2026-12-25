@@ -210,9 +210,11 @@ function recipe!(b::Builder, p, values, r::Recipe)
         e isa GradientError || rethrow()
         # What gives whole numbers, such as an index, hands no gradient back.
         types = Type[atom_type(b, a) for a in inputs]
-        T = flows ? result_type(r, types) : Any
+        told = any(a -> tells_of_moving(b, a), inputs)
+        T = flows || told ? result_type(r, types) : Any
         flows && !(isconcretetype(T) && is_discrete(T) && (T === Bool || !takes_bits(Tuple{Core.Typeof(r.op),types...}))) &&
             refuse_inside(e, "`", join((v.name for v in r.outputs), ", "), "`: ")
+        told && !(T <: ONLY_TELLS) && refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
         # No gradient flows through this one, so it can stay whole.
         take_back!(b, before)
         try
