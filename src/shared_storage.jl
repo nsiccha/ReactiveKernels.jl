@@ -33,9 +33,50 @@ _field_hides_array(@nospecialize(F)) =
 @generated _hides_storage(::Type{T}) where {T} = _hides_array(T)
 
 @inline _shares_storage(a::A, b::B) where {A<:AbstractArray,B<:AbstractArray} =
-    Base.mightalias(a, b) ||
+    Base.mightalias(a, b) || _same_array(a, b) ||
     (_hides_storage(B) ? _into_fields_alias(_ComparedArray(a), b, nothing) :
      _hides_storage(A) && _into_fields_alias(_ComparedArray(b), a, nothing))
+
+# From Julia 1.11 on, `Base.mightalias(x, x)` is false for an empty `x`, which can grow.
+@inline _same_array(a::A, b::A) where {A<:Array} = a === b
+@inline _same_array(a, b) = false
+
+# The arrays with a place for each entry, which can be undefined. A `Dict` keeps its
+# values in a `Memory` from Julia 1.11 on.
+const _StoredArray = isdefined(Base, :Memory) ? Union{Array,getfield(Base, :Memory)} : Array
+
+# Whether two values share memory in any array inside them. Two that both hold arrays
+# in containers are compared by the identities of all their arrays (`Base.dataids`), so
+# two disjoint views of one array count as sharing.
+@inline function _any_storage_shared(a::A, b::B) where {A,B}
+    (isbitstype(A) || isbitstype(B)) && return false
+    _is_plain_array(A) && return _replicated_alias(a, b)
+    _is_plain_array(B) && return _replicated_alias(b, a)
+    held = _storage_ids!(Set{UInt}(), a, Base.IdSet{Any}())
+    !isempty(held) && !isdisjoint(held, _storage_ids!(Set{UInt}(), b, Base.IdSet{Any}()))
+end
+_is_plain_array(::Type{T}) where {T} =
+    T <: AbstractArray && isbitstype(eltype(T)) && !_hides_storage(T)
+function _storage_ids!(ids::Set{UInt}, @nospecialize(value), seen)
+    T = typeof(value)
+    (isbitstype(T) || value isa _NoStorage) && return ids
+    if ismutable(value)
+        value in seen && return ids
+        push!(seen, value)
+    end
+    value isa AbstractArray && union!(ids, Base.dataids(value))
+    if value isa _StoredArray
+        isbitstype(eltype(value)) && return ids
+        for i in eachindex(value)
+            isassigned(value, i) && _storage_ids!(ids, value[i], seen)
+        end
+    else
+        for i in 1:nfields(value)
+            isdefined(value, i) && _storage_ids!(ids, getfield(value, i), seen)
+        end
+    end
+    ids
+end
 
 # The array that the walk over the fields of another one looks for. It is compared with
 # each array there by this same question, so with a plain one by `Base.mightalias`.

@@ -12974,7 +12974,7 @@ function _replicated_alias(cache::AbstractArray, arg::AbstractArray)
 end
 # An entry of an `Array` may be undefined. It holds no array, and a program that
 # never reads it runs, so the walk passes over it.
-function _replicated_alias(cache::AbstractArray, arg::Array)
+function _replicated_alias(cache::AbstractArray, arg::_StoredArray)
     _shares_storage(cache, arg) && return true
     _replicated_may_contain_array(eltype(arg)) || return false
     for i in eachindex(arg)

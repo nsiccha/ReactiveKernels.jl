@@ -124,6 +124,35 @@ foreach(on_the_host, (of_a_record, of_a_record_by_helper, of_a_helpers_record, o
                       row_alone, rows_apart, put_in_a_list, written_by_name, pushed, grown,
                       list_of_the_same))
 
+# Rows from other calls, a vector that grows, and functions that read an array they captured.
+@traceable two_rows(rows) = rows[1:2]
+@traceable same_array(B) = B
+@traceable grow_and_set!(rows, r) = begin push!(rows, r); rows[1][1] = 50.0; nothing end
+@traceable appended_fresh(x) = begin rows = Vector{Float64}[]; append!(rows, [copy(x), 2 .* x]); rows[1][1] = 50.0; rows[1][1] + rows[2][1] end
+@traceable rows_of_records(x) = begin recs = [(; m = x[1], n = 2.0), (; m = x[2], n = 3.0)]; recs[1] = (; m = 7.0, n = 1.0); recs[1].m + recs[2].n end
+@traceable column_of_a_reshape(x) = begin v = copy(x); M = reshape(v, 2, 2); t = M[:, 1]; v[1] = 50.0; t[1] + v[1] end
+@traceable column_of_a_helpers_matrix(x) = begin B = ones(2, 2); B .*= x[2]; C = same_array(B); t = C[:, 1]; B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable column_of_float(x) = begin B = ones(2, 2); B .*= x[2]; C = float(B); t = C[:, 1]; B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable part_of_vec(x) = begin B = ones(2, 2); B .*= x[2]; w = vec(B); t = w[1:2]; B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+@traceable grown_and_written_by_helper(x) = begin rows = [zeros(4) for k in 1:2]; grow_and_set!(rows, copy(x)); rows[1][1] end
+@traceable pushed_then_written(x) = begin rows = [zeros(4) for k in 1:2]; y = copy(x); push!(rows, y); y[1] = 50.0; rows[3][1] end
+@traceable read_before_the_store(x) = begin v = copy(x); M = reshape(v, 2, 2); t = M[:, 1]; w = sum(t); v[1] = 50.0; w + v[1] end
+@traceable copied_row_of_a_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; t = copy(two_rows(rows)[1]); t[1] = 50.0; rows[1][1] end
+@traceable rows_grown_each_pass(x) = begin rows = Vector{Float64}[]; for k in 1:3; v = copy(x); push!(v, 1.0 * k); push!(rows, v); end; sum(rows[1]) + rows[3][5] end
+@traceable filled_and_read(x) = begin rows = fill(copy(x), 2); rows[2][1] + 10rows[1][1] end
+@traceable grown_holder(x) = begin a = copy(x); rows = [zeros(4) for k in 1:2]; rows[1] = a; push!(rows, 2 .* x); sum(rows[3]) + rows[1][1] end
+@traceable segments(x) = begin rows = Vector{Float64}[]; v = Float64[]; for k in 1:4; if x[k] < 0; push!(rows, v); v = Float64[]; end; push!(v, x[k]); end; push!(rows, v); sum(rows[1]) + 10sum(rows[2]) end
+@traceable copies_of_a_growing_vector(x) = begin rows = Vector{Float64}[]; v = Float64[]; for k in 1:3; push!(v, x[k]); push!(rows, copy(v)); end; sum(rows[1]) end
+@traceable numbers_of_a_growing_vector(x) = begin v = Float64[]; for q in x; push!(v, q); end; st = (; a = sum(v), b = 2 .* v); push!(v, 1.0); st.a + sum(st.b) + sum(v) end
+@traceable closure_over_rows(x) = begin rows = [zeros(4) for k in 1:2]; r = copy(x); rows[1] = r; g = () -> rows[1][1]; r[1] = 50.0; g() + 10r[2] end
+@traceable closure_over_a_vector(x) = begin r = copy(x); g = () -> r[1]; r[1] = 50.0; g() + 10r[2] end
+@traceable closure_over_a_view(x) = begin B = copy(reshape(x, 2, 2)); t = view(B, :, 1); g = () -> t[1]; B[1, 1] = 50.0; g() + B[1, 1] end
+foreach(on_the_host, (appended_fresh, rows_of_records, column_of_a_reshape, column_of_a_helpers_matrix,
+                      column_of_float, part_of_vec, grown_and_written_by_helper, pushed_then_written,
+                      read_before_the_store, copied_row_of_a_slice, rows_grown_each_pass, filled_and_read,
+                      grown_holder, segments, copies_of_a_growing_vector, numbers_of_a_growing_vector,
+                      closure_over_rows, closure_over_a_vector, closure_over_a_view))
+
 # Integers, and what the type does not hold.
 @traceable whole_numbers(x) = begin n = zeros(Int, 4); n .= 2 .* round.(x); n[1] = 2x[1]; n[2] += 3; sum(n) / 4 end
 @traceable converted(x) = begin k = Int(x[4]); j = Int32(x[4]); b = Bool(x[4] - 1); k + j + b + 0.5 end
@@ -180,8 +209,44 @@ end
 @traceable row_pushed(x) = begin rows = [zeros(4) for k in 1:2]; r = copy(x); push!(rows, r); rows[3][1] = 50.0; r[1] end
 @traceable rows_in_two_lists(x) = begin rows = [zeros(4) for k in 1:2]; other = [rows[1], rows[2]]; rows[1][1] = x[1]; other[1][1] end
 @traceable row_of_a_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; t = first_of_slice(rows); rows[1][1] = 50.0; t[1] end
+# The same for a row of a helper's slice, for rows from `append!`, `vcat`, `fill` or a comprehension,
+# and for a vector that grows while a record or another vector has it.
+@traceable row_of_a_helpers_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; t = two_rows(rows)[1]; t[1] = 50.0; rows[1][1] end
+@traceable split_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; (t, u) = two_rows(rows); t[1] = 50.0; rows[1][1] end
+@traceable split_slice_read(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; (t, u) = two_rows(rows); rows[1][1] = 50.0; t[1] end
+@traceable named_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; s = two_rows(rows); t = s[1]; t[1] = 50.0; rows[1][1] end
+@traceable inline_slice(x) = begin rows = [copy(x), 2 .* x, 3 .* x]; s = rows[1:2]; t = s[1]; rows[1][1] = 50.0; t[1] end
+@traceable row_appended(x) = begin r = copy(x); rows = Vector{Float64}[]; append!(rows, [r]); r[1] = 50.0; rows[1][1] end
+@traceable rows_joined(x) = begin r = copy(x); s = 2 .* x; rows = vcat([r], [s]); r[1] = 50.0; rows[1][1] end
+@traceable rows_collected(x) = begin r = copy(x); s = 2 .* x; rows = [q for q in [r, s]]; r[1] = 50.0; rows[1][1] end
+@traceable joined_rows_written(x) = begin r = copy(x); s = 2 .* x; rows = vcat([r], [s]); rows[1][1] = 50.0; r[1] end
+@traceable record_put(x) = begin A = ones(2, 2); B = ones(2, 2); B .*= x[2]; recs = [(; m = A), (; m = 2 .* A)]; recs[1] = (; m = B); B[1, 1] = 50.0; recs[1].m[1, 1] end
+@traceable pushed_row_written(x) = begin rows = [zeros(4) for k in 1:2]; y = copy(x); push!(rows, y); rows[3][1] = 50.0; y[1] end
+@traceable grown_by_helper(x) = begin a = zeros(4); rows = [a, copy(x)]; grow_and_set!(rows, copy(x)); a[1] end
+@traceable grown_in_a_record(x) = begin v = copy(x); st = (; v); push!(v, 1.0); sum(st.v) end
+@traceable grown_in_a_tuple(x) = begin v = copy(x); st = (v, 1.0); push!(v, 1.0); sum(st[1]) + sum(v) end
+@traceable list_in_a_record(x) = begin v = Float64[]; push!(v, x[1]); st = (; v); push!(v, 1.0); sum(st.v) end
+@traceable list_in_rows(x) = begin v = Float64[]; push!(v, x[1]); rows = [v]; push!(v, 1.0); sum(rows[1]) end
+@traceable grown_in_a_nested_record(x) = begin v = copy(x); st = (; a = (; v), b = 1.0); push!(v, 1.0); sum(st.a.v) end
+@traceable grown_after_push(x) = begin rows = Vector{Float64}[]; v = Float64[]; push!(v, x[1]); push!(rows, v); push!(v, 2.0); sum(rows[1]) end
+@traceable grown_after_a_store(x) = begin rows = [zeros(4) for k in 1:2]; v = copy(x); rows[1] = v; push!(v, 1.0); sum(rows[1]) end
+@traceable grown_in_a_loop(x) = begin rows = Vector{Float64}[]; v = Float64[]; for k in 1:3; push!(v, x[k]); push!(rows, v); end; sum(rows[1]) end
+@traceable grown_or_new(x) = begin rows = Vector{Float64}[]; v = Float64[]; for k in 1:4; if x[k] < 0; v = Float64[]; end; push!(v, x[k]); push!(rows, v); end; sum(rows[1]) end
+@traceable grown_by_another_name(x) = begin v = Float64[]; push!(v, x[1]); w = v; st = (; v); push!(w, 1.0); sum(st.v) end
+@traceable list_in_a_record_written(x) = begin v = Float64[]; push!(v, x[1]); st = (; v); v[1] = 50.0; sum(st.v) end
+@traceable filled(x) = begin rows = fill(copy(x), 2); rows[1][1] = 50.0; rows[2][1] + 10rows[1][1] end
+@traceable filled_by_name(x) = begin r = copy(x); rows = fill(r, 2); r[1] = 50.0; rows[2][1] end
+@traceable repeated(x) = begin rows = repeat([copy(x)], 2); rows[1][1] = 50.0; rows[2][1] end
+@traceable filled_and_replaced(x) = begin rows = fill(copy(x), 2); rows[1] = 2 .* x; rows[1][1] = 50.0; rows[2][1] end
+@traceable filled_and_grown(x) = begin rows = fill(copy(x), 2); push!(rows, 2 .* x); rows[1][1] = 50.0; rows[2][1] + rows[3][1] end
 @testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
-        row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists)
+        row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
+        row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,
+        row_appended, rows_joined, rows_collected, joined_rows_written, record_put,
+        pushed_row_written, grown_by_helper, grown_in_a_record, grown_in_a_tuple, list_in_a_record,
+        list_in_rows, grown_in_a_nested_record, grown_after_push, grown_after_a_store,
+        grown_in_a_loop, grown_or_new, grown_by_another_name, list_in_a_record_written, filled,
+        filled_by_name, repeated, filled_and_replaced, filled_and_grown)
     k = @eval @kernel $(Symbol(:refused_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

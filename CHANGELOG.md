@@ -43,8 +43,11 @@ are recorded in the git history only.
   A non-allocating state overwrote an array given to `freeze!` and the values
   of a checkpoint. `copy` shared arrays inside tuples, records and vectors, and `copyto!`
   wrote into the array that the destination was created with. The first `copyto!` into a
-  state now makes arrays of its own, which later ones fill. A value frozen while it is a
-  view keeps its numbers.
+  state now makes arrays of its own, which later ones fill, also in tuples and records.
+  Vectors of arrays and other objects are copied anew at every call. A value frozen while
+  it is a view, or a part of a vector of arrays, a `Dict` or another container, keeps its
+  numbers, and so does what is computed from it. `freeze!(state, a, value)` can keep
+  `value` itself, so do not write into it afterwards.
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this. In
   `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B`
   was reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
@@ -52,7 +55,10 @@ are recorded in the git history only.
   now, as in Julia.
 - **Fixed, wrong results** of `jax_source` with vectors of arrays in `prepare_data`. After
   `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did
-  not always reach `r`, nor one into `r` reach `rows`. Where the other name is read
+  not always reach `r`, nor one into `r` reach `rows`. The same held for rows from
+  `append!`, `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Nor
+  did a record or vector that holds `v` see a later `push!(v, x)`: this is refused now, so
+  put a `copy(v)` there. Where the other name is read
   afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
   instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
   This also refuses a few such programs with `push!` that came out right.

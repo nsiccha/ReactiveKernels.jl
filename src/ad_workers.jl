@@ -74,12 +74,14 @@ function _worker_blas_read(@nospecialize(sig), position)
 end
 
 # Whether a new result is an array of the caller (`_keeps_result`). For dense arrays of
-# numbers this compares addresses, which the ordinary proof refuses to follow.
+# numbers, and for transposes and views of them, this compares addresses, which the
+# ordinary proof refuses to follow.
 function _worker_result_read(@nospecialize(sig), position)
     sig isa DataType && isconcretetype(sig) && first(sig.parameters) === typeof(_keeps_result) ||
         return false
     plain(T) = _readonly_holds_no_reference(T) ||
-        T <: Array && isconcretetype(T) && _readonly_holds_no_reference(eltype(T))
+        isconcretetype(T) && (T <: Array ? _readonly_holds_no_reference(eltype(T)) :
+            T <: Union{Adjoint,Transpose,SubArray,Base.ReshapedArray} && all(plain, fieldtypes(T)))
     _, _, result, args = sig.parameters
     position in (3, 4) && plain(result) && args <: Tuple && all(plain, fieldtypes(args))
 end

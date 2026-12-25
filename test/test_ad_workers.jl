@@ -147,6 +147,29 @@ end
     @test builds[] == made
 end
 
+@kernel through_transpose(x::Vector{Float64}, A) = begin
+    scores = A' * x
+    total = sum(abs2, scores)
+end
+@kernel through_view(x::Vector{Float64}, A) = begin
+    scores = view(A, :, 2:6) * x
+    total = sum(abs2, scores)
+end
+@testset "a matrix read through a wrapper is shared: $(name)" for (name, spec, f) in (
+        ("transpose", through_transpose, A -> A'), ("view", through_view, A -> A[:, 2:6]))
+    A = reshape(collect(1.:30.), 5, 6)
+    x = ones(5)
+    b = prepare(spec; have=(:x, :A), want=:total, bound=(; A))
+    p = prepare_ad(prepare_nonallocating(b, x), backend, x; active=:x)
+    workers = prepare_workers(p, 2)
+    @test matrix(workers[1]) === matrix(workers[2])
+    for w in workers
+        g = similar(x)
+        v, _ = ad_value_and_gradient!(w.prepared, g, x)
+        @test v ≈ sum(abs2, f(A) * x) && g ≈ 2 .* (f(A)' * (f(A) * x))
+    end
+end
+
 # A second path to one allocation can make even a read-only operand private.
 function mutate_alias(t)
     t.alias[1] = 9.0

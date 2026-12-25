@@ -94,12 +94,12 @@ function _pr_index_run_source(ast)
     source, runs
 end
 
-@inline _pr_run_overlap(a::AbstractArray, b::AbstractArray) = Base.mightalias(a, b)
+@inline _pr_run_overlap(a::AbstractArray, b::AbstractArray) = _shares_storage(a, b)
 @inline _pr_run_overlap(a, b) = false
 @inline _pr_run_shadow_overlap(a, b) = _pr_run_overlap(a, b)
 @inline function _pr_run_shadow_overlap(a::SubArray, b::SubArray)
     _pr_gather_value(typeof(a)) && _pr_gather_value(typeof(b)) ||
-        return Base.mightalias(a, b)
+        return _shares_storage(a, b)
     # The one-pass adapter gathers through disjoint slices of one tape. Base's
     # outer-view check sees the shared tape even when those slices are disjoint.
     # Writes stay in the parents; index arrays are read and must not overlap

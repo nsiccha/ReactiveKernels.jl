@@ -2,6 +2,12 @@
 # by `test_stateful.jl` with `prepare_reactive`, and by `test_reactive_nonallocating.jl`
 # with `prepare_reactive_nonallocating`, whose slots are filled again in place.
 using LinearAlgebra: Diagonal
+# An array type without a way to write an entry.
+struct NeverWritten <: AbstractVector{Float64}
+    entries::Vector{Float64}
+end
+Base.size(v::NeverWritten) = size(v.entries)
+Base.getindex(v::NeverWritten, i::Int) = v.entries[i]
 function test_reactive_ownership(make)
     head(v) = view(v, 1:2)
     chain = Graph()
@@ -37,6 +43,40 @@ function test_reactive_ownership(make)
         unfreeze!(state, top)
         @test get!(state, top) == [7.0, 8.0]
     end
+    @testset "what is computed from a frozen view follows it" begin
+        g = Graph()
+        input, twin, start, second, result = value!(g, :input, Vector{Float64}), value!(g, :twin, Vector{Float64}),
+            value!(g, :start, AbstractVector{Float64}), value!(g, :second, AbstractVector{Float64}), value!(g, :result, Float64)
+        add!(g, input => twin, copy)
+        add!(g, twin => start, head)
+        add!(g, start => second, v -> view(v, 2:2))
+        add!(g, second => result, sum)
+        state = make(g; have = (input,), want = (twin, start, second, result))([1.0, 2.0, 3.0])
+        @test get!(state, second) == [2.0]
+        freeze!(state, start)
+        set!(state, input, [7.0, 8.0, 9.0])
+        @test get!(state, twin) == [7.0, 8.0, 9.0]
+        @test get!(state, start) == [1.0, 2.0] && get!(state, second) == [2.0] && get!(state, result) == 2.0
+    end
+    @testset "a frozen part of a container keeps its values: $(T), $(part)" for (T, initial, part, change!) in (
+            (Vector{Vector{Float64}}, () -> [[1.0, 2.0], [3.0]], first, r -> r[1][1] = 100.0),
+            (Vector{Vector{Float64}}, () -> [[1.0, 2.0], [3.0]], r -> r[1:2], r -> r[1][1] = 100.0),
+            (Vector{Vector{Float64}}, () -> [[1.0, 2.0], [3.0]], r -> (; one = r[1], two = 2.0), r -> r[1][1] = 100.0),
+            (Dict{Symbol,Vector{Float64}}, () -> Dict(:loc => [1.0, 2.0]), d -> d[:loc], d -> d[:loc][1] = 100.0),
+            (Dict{Symbol,Vector{Float64}}, () -> Dict(:loc => [1.0, 2.0]), d -> [d[:loc]], d -> d[:loc][1] = 100.0),
+            (Base.RefValue{Vector{Float64}}, () -> Ref([1.0, 2.0]), r -> r[], r -> r[][1] = 100.0),
+            (Base.RefValue{Vector{Float64}}, () -> Ref([1.0, 2.0]), r -> (r[],), r -> r[][1] = 100.0))
+        g = Graph()
+        whole, some = value!(g, :whole, T), value!(g, :some, Any)
+        add!(g, whole => some, part)
+        state = make(g; have = (whole,), want = (some,))(initial())
+        before = deepcopy(get!(state, some))
+        freeze!(state, some)
+        mutate!(change!, state, whole)
+        @test get!(state, some) == before
+        unfreeze!(state, some)
+        @test get!(state, some) != before
+    end
     @testset "a checkpoint keeps its values" begin
         state = program([1.0, 2.0, 3.0])
         saved = checkpoint(state, (b,))
@@ -63,6 +103,33 @@ function test_reactive_ownership(make)
         @test again(destination, source) == 0
         @test get!(destination, x) === kept && kept == [7.0, 8.0, 9.0]
         @test copyto!(source, source) === source && get!(source, b) == [9.0, 8.0, 7.0]
+    end
+    @testset "copyto! again and again: $(T)" for (T, one, two, value, refilled) in (
+            (UnitRange{Int}, 1:3, 2:4, sum, false),
+            (NeverWritten, NeverWritten([1.0, 2.0]), NeverWritten([3.0, 4.0]), sum, false),
+            (BitVector, trues(2), falses(2), sum, true),
+            (Vector{String}, ["a", "b"], ["c", "dd"], v -> sum(length, v), true),
+            (Vector{Union{Missing,Float64}}, [1.0, missing], [missing, 3.0], v -> sum(skipmissing(v)), true),
+            (Diagonal{Float64,Vector{Float64}}, Diagonal([1.0, 2.0]), Diagonal([3.0, 4.0]), sum, true),
+            (@NamedTuple{loc::Vector{Float64}, n::Int}, (; loc = [1.0, 2.0], n = 1), (; loc = [3.0, 4.0], n = 2), r -> r.n * sum(r.loc), true),
+            (Vector{Vector{Float64}}, [[1.0, 2.0]], [[3.0, 4.0]], v -> sum(sum, v), false),
+            (Vector{Float64}, [1.0, 2.0], [3.0, 4.0, 5.0], sum, false))
+        g = Graph()
+        s, t = value!(g, :s, T), value!(g, :t, Float64)
+        add!(g, s => t, v -> Float64(value(v)))
+        state_of = make(g; have = (s,), want = (t,))
+        kept = deepcopy((one, two))
+        destination, first_one, second = state_of(one), state_of(one), state_of(two)
+        array(v) = v isa NamedTuple ? v.loc : v isa Diagonal ? v.diag : v
+        copyto!(destination, first_one)
+        before = array(get!(destination, s))
+        for source in (second, first_one, second)
+            copyto!(destination, source)
+            @test isequal(get!(destination, s), get!(source, s)) && get!(destination, t) == get!(source, t)
+            @test array(get!(destination, s)) !== array(get!(source, s)) || isbitstype(T)
+        end
+        refilled && @test array(get!(destination, s)) === before
+        @test isequal((one, two), kept)
     end
     @testset "copyto! of a value that is its input's array" begin
         g = Graph()

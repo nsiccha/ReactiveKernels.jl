@@ -4505,8 +4505,8 @@ function _jax_vector_links(w, name, parts, twice = false, once = false)
         push!(links, part === entry ? _JaxLink(name, whole, :rows, Any[], nothing, whole, false) :
             _JaxLink(whole, name, :entry, Any[place], nothing, name, false, true))
         twice && part !== entry || continue
-        # Two copies are two arrays, which may hold the same ones.
-        again = something(_jax_names_part!(w, entry, (i, j, "again")), whole)
+        # Two copies are two arrays, which may hold the same ones. `fill(copy(a), 2)` makes one.
+        again = once ? whole : something(_jax_names_part!(w, entry, (i, j, "again")), whole)
         push!(links, _JaxLink(again, name, :entry, Any[_JAX_ANOTHER_ENTRY], nothing, name, false, true))
     end
     links
@@ -4551,6 +4551,8 @@ function _jax_result_links(w, name, found, positional, field = nothing, keywords
             field in key.second && continue
             field === nothing && (push!(links, _JaxLink(name, part, :rest, copy(key.second), nothing, part, false)); continue)
         end
+        # Of a new array of entries, a field is one of those entries (`t, u = rows[1:2]`).
+        sliced &= key == field
         push!(links, key === nothing || field !== nothing ?
             _JaxLink(name, part, sliced ? :entry : :other, sliced ? Any[:(:)] : Any[], nothing, part, false) :
             _JaxLink(part, name, :field, Any[key], key isa Int ? Expr(:ref, name, key) : Expr(:., name, key), name, false, true))
@@ -4671,8 +4673,14 @@ function _jax_link_root(w, name, kind, container, args, read)
         inner = _jax_names_part!(w, root)
         inner === nothing && return _JaxLink[]
         entry = kind === :entry && isempty(path) && !any(_jax_written_slice, args)
-        return _JaxLink[_JaxLink(name, inner, entry ? :other : kind, args, nothing,
-                                 _jax_with_root(container, inner), false)]
+        links = _JaxLink[_JaxLink(name, inner, entry ? :other : kind, args, nothing,
+                                  _jax_with_root(container, inner), false)]
+        # `f(rows)[1]` of `f(rows) = rows[1:2]` is an entry of `rows`.
+        entry && for l in w.state.links
+            l.part === inner && l.kind === :entry && any(_jax_written_slice, l.args) &&
+                push!(links, _JaxLink(name, l.whole, :other, Any[], nothing, l.whole, false))
+        end
+        return links
     end
     root isa Symbol && _jax_names_has(w, root) || return _JaxLink[]
     # `view(r.a, :, 1)`: a new `r` takes the array with the entries stored back.

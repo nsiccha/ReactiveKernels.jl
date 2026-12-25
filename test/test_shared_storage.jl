@@ -43,6 +43,23 @@ Base.getindex(l::Loose, i::Int) = l.data[i]
     @test RK._shares_storage(view(x, 1:3), view(x, 3:6))
     @test !RK._shares_storage(view(x, 1:3), view(x, 4:6))
     @test !RK._shares_storage(view(x, 1:3), Reversed(view(x, 4:6)))
+    # An empty array can grow. From Julia 1.11 on, `Base.mightalias` says no even of itself.
+    empty = Float64[]
+    @test RK._shares_storage(empty, empty) && RK._shares_storage(empty, Diagonal(empty))
+    @test !RK._keeps_result(identity, empty, (empty,)) && RK._keeps_result(copy, Float64[], (empty,))
+    # Arrays in the containers of Julia, among them the `Memory` of a `Dict`.
+    for hold in (v -> Dict(:a => v), v -> Any[1, v], v -> Ref(v), v -> [[v]], v -> Dict(1 => (; v)), v -> (1, [v]))
+        @test RK._any_storage_shared(x, hold(x)) && RK._any_storage_shared(hold(x), x)
+        @test RK._any_storage_shared(hold(x), [x]) && RK._any_storage_shared([Diagonal(x)], hold(x))
+        @test !RK._any_storage_shared(x, hold(copy(x))) && !RK._any_storage_shared(hold(x), hold(copy(x)))
+        @test !RK._keeps_result(identity, x, (hold(x),)) && RK._keeps_result(identity, x, (hold(copy(x)),))
+    end
+    if isdefined(Base, :Memory)
+        slots = getfield(Base, :Memory){Vector{Float64}}(undef, 2)
+        slots[2] = x
+        @test RK._any_storage_shared(x, slots) && RK._any_storage_shared([x], slots) && !RK._any_storage_shared([copy(x)], slots)
+        @test !RK._keeps_result(identity, x, (slots,))
+    end
     # The types that Julia names correctly take its test alone, and no memory.
     for A in (Vector{Float64}, Matrix{Int}, BitVector, UnitRange{Int}, typeof(view(x, 1:3)), typeof(view(m, :, 1)),
               typeof(transpose(m)), typeof(reshape(view(x, 1:4), 2, 2)), Vector{Vector{Float64}})
