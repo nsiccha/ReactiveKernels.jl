@@ -368,6 +368,12 @@ end
     foreach(f -> @test(f([0.5, 0.25], model([1.0, 2.0])) isa Float64 && !writes(f, Writing.Numbers, one.Model)), one.READS)
     @test writes(one.by_any, Writing.Numbers, Float64)
     @test all(ReactiveKernelsDerivatives.by_convention, (Base, Core, Core.Compiler, Writing.LinearAlgebra)) && !ReactiveKernelsDerivatives.by_convention(Writing)
+    for (cases, written) in ((Writing.OF_OWN_NUMBERS.READS, false), (Writing.OF_OWN_NUMBERS.WRITES, true)), (k, f) in enumerate(cases)
+        x = [0.5, 0.25]
+        f(x, 1.0)
+        writes(f, Writing.Numbers, Float64) == written || println("beside own numbers: ", k, " in line ", first(methods(f)).line, ", ", why(f))
+        @test (x != [0.5, 0.25]) == written && writes(f, Writing.Numbers, Float64) == written
+    end
     # Known way to a wrong gradient: an array type of another package stands there.
     changed = [0.5, 0.25]
     one.read_from([1.0], model(another.Changes(changed)))

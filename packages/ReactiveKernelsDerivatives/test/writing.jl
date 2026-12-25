@@ -345,6 +345,28 @@ const OF_ANOTHER = Core.eval(Base.__toplevel__, :(module OfAnother
     Base.size(c::Changes) = size(c.a)
     Base.getindex(c::Changes, k::Int) = (c.a[1] = 7.0; c.a[k])
 end))
+# A package with a number and an array of its own. What a generator runs over says with what
+# type of entry its function is called, so none of these can meet one of the two.
+const OF_OWN_NUMBERS = Core.eval(Base.__toplevel__, :(module OfOwnNumbers
+    struct Dual <: Real
+        v::Float64
+    end
+    Base.:*(a::Dual, b::Real) = Dual(a.v * b)
+    struct Shifted <: AbstractVector{Float64}
+        a::Vector{Float64}
+    end
+    Base.size(s::Shifted) = size(s.a)
+    Base.getindex(s::Shifted, k::Int) = s.a[k] + 1
+    const W = [1.0, 2.0]
+    const READS = [(x, v) -> sum(a * 2.0 for a in x) * v, (x, v) -> sum(v * a for a in x), (x, v) -> sum(W[k] * x[k] for k in eachindex(x)) * v, (x, v) -> sum(a * w for (a, w) in zip(x, W)) * v,
+        (x, v) -> sum(w * x[k] for (k, w) in enumerate(W)) * v, (x, v) -> sum((a - w)^2 for (a, w) in zip(x, W)) * v, (x, v) -> sum(k -> 2.0 * x[k], 1:2) * v, (x, v) -> sum(ntuple(k -> 2.0 * x[k], 2)) * v,
+        (x, v) -> sum(a * 2.0 for a in x if a > 0) * v, (x, v) -> sum(x[i] * W[j] for i in 1:2, j in 1:2) * v, (x, v) -> sum(a -> a * 2.0, x; init = 0.0) * v]
+    # The entry is an array, the function has it from outside, or it is called in another way too.
+    const WRITES = [(x, v) -> sum((y[1] = v; 1.0) for y in (x,)), (x, v) -> sum((y[1] = w) for (y, w) in zip((x, x), W)) * v, (x, v) -> sum((x[k] = v) for k in 1:2), (x, v) -> sum(1.0 for a in W if (x[1] = v) > 0),
+        (x, v) -> (map((a, b) -> (x[1] = v; a), W, (p = 1.0, q = 2.0)); v), (x, v) -> (map((a, b) -> (a[1] = b), [x], (p = 3.0,)); v), (x, v) -> (foreach(p -> (p.second[1] = v), Dict(:a => x)); v),
+        (x, v) -> (findfirst(y -> (y[1] = v; true), Dict(:a => x)); v), (x, v) -> (f = y -> (y isa Vector && (y[1] = v); 1.0); Base.Generator(f, 1:2).f(x)),
+        (x, v) -> (f = y -> (y isa Vector && (y[1] = v); 1.0); sum(p -> p isa Tuple ? p[1](p[2]) : 1.0, zip((f,), (x,)))), (x, v) -> ((y -> (y[1] = v; 1.0)).(Ref(x)); v)]
+end))
 # Data in a place of an open type.
 const SETTINGS = Dict{Symbol,Any}(:n => 2, :by => 2.0)
 const WEIGHTS = Ref{Any}([2.0, 3.0])
