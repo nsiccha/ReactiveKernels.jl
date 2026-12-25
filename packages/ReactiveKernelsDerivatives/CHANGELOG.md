@@ -82,6 +82,8 @@
   an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
   comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
   range of a loop.
+- The gradient of a kernel that reads a whole row or column of a matrix it moves with prints as
+  JavaScript again.
 - An array made with `similar(x)` can be written into where the gradient flows through `x`,
   and a loop may run over it or over `zero(x)`. Both were refused. In the gradient both are
   `zeros` of the size of `x`.

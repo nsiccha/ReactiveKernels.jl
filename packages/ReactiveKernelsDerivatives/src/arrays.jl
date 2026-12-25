@@ -54,6 +54,25 @@ function add_at!(out::AbstractMatrix, c, i::I, j::J) where {I,J}
     end
     out
 end
+# A whole column or a whole row, in steps that JavaScript has too. Its last entry is checked, once.
+function add_at!(out::AbstractMatrix, c, ::Colon, j::Integer)
+    n = size(out, 1)
+    c isa Number || length(c) == n || sizes_differ(out, c)
+    n == 0 || out[n, j]
+    @inbounds for i in 1:n
+        out[i, j] += c isa Number ? c : c[i]
+    end
+    out
+end
+function add_at!(out::AbstractMatrix, c, i::Integer, ::Colon)
+    n = size(out, 2)
+    c isa Number || length(c) == n || sizes_differ(out, c)
+    n == 0 || out[i, n]
+    @inbounds for j in 1:n
+        out[i, j] += c isa Number ? c : c[j]
+    end
+    out
+end
 along(out, axis, ::Colon) = 1:size(out, axis)
 along(out, axis, i::Integer) = i:i
 along(out, axis, i) = i
