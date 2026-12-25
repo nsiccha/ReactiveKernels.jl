@@ -376,9 +376,107 @@ end
         :beside_an_array, :when_the_dot_starts, :by_its_own_dots, :by_a_function, :by_an_index, :by_an_operator, :in_a_loop)
     @test_throws r"writes? into" gradient_kernel(getglobal(WritingKernels, name); active = :q)
 end
+# `getindex` and `size` of these only read. Another method that Julia calls on its way to a
+# value writes into the data, which the call of each kernel shows.
+module HiddenWrites
+using ReactiveKernels
+const ARRAY = :(struct Own <: AbstractVector{Float64}
+    a::Vector{Float64}
+end; Base.size(s::Own) = size(s.a); Base.getindex(s::Own, k::Int) = s.a[k])
+const PLAIN = :(struct Own
+    a::Vector{Float64}
+end)
+const HELD = :(struct Own <: Real
+    a::Vector{Float64}
+end)
+const CONVERT = :(Base.convert(::Type{Float64}, s::Own) = (s.a[1] = 9.0; 2.0); Base.promote_rule(::Type{Own}, ::Type{Float64}) = Float64)
+const CASES = Dict{Symbol,Any}()
+for (name, own, method, a) in ((:dots, ARRAY, :(Base.broadcasted(f, s::Own, q) = (s.a[1] = 9.0; Base.Broadcast.Broadcasted(f, (s.a, q)))), :(sum(Own(y) .* q))),
+        (:axes_of_it, ARRAY, :(Base.axes(s::Own) = (s.a[1] = 9.0; (Base.OneTo(length(s.a)),))), :(sum(Own(y) .* q))),
+        (:extrude, ARRAY, :(Base.Broadcast.extrude(s::Own) = (s.a[1] = 9.0; s.a)), :(sum(Own(y) .* q))),
+        (:newindexer, ARRAY, :(Base.Broadcast.newindexer(s::Own) = (s.a[1] = 9.0; Base.Broadcast.shapeindexer(axes(s)))), :(sum(Own(y) .* q))),
+        (:style_of_an_index, ARRAY, :(Base.IndexStyle(s::Own) = (s.a[1] = 9.0; IndexLinear())), :(sum(Own(y)[1:2] .* q))),
+        (:bounds, ARRAY, :(Base.checkbounds(::Type{Bool}, s::Own, k...) = (s.a[1] = 9.0; true)), :(sum(Own(y)[1:2] .* q))),
+        (:similar_to_it, ARRAY, :(Base.similar(s::Own, ::Type{T}, d::Dims) where {T} = (s.a[1] = 9.0; Vector{T}(undef, d))), :(sum(Own(y)[1:2] .* q))),
+        (:as_an_index, PLAIN, :(Base.to_index(s::Own) = (s.a[1] = 9.0; 2)), :(q[1] * y[Own(y)])),
+        (:as_indices, PLAIN, :(Base.to_indices(A, I::Tuple{Own}) = (I[1].a[1] = 9.0; (2,))), :(q[1] * y[Own(y)])),
+        (:array_of_indices, :(struct Own <: AbstractVector{Int}
+            a::Vector{Float64}
+        end), :(Base.size(s::Own) = size(s.a); Base.getindex(s::Own, k::Int) = (s.a[1] = 9.0; k)), :(sum(y[Own(y)] .* q))),
+        (:number, :(struct Own <: Number
+            a::Vector{Float64}
+        end), :(Base.getindex(s::Own) = (s.a[1] = 9.0; s); Base.:*(s::Own, x::Float64) = s.a[2] * x), :(sum(Own(y) .* q))),
+        (:hash_of_a_key, PLAIN, :(Base.hash(s::Own, h::UInt) = (s.a[1] = 9.0; h); Base.:(==)(s::Own, t::Own) = true; const TABLE = Dict(Own([1.0]) => 2.0)), :(q[1] * TABLE[Own(y)])),
+        (:key_is_equal, PLAIN, :(Base.hash(s::Own, h::UInt) = h; Base.isequal(s::Own, t::Own) = (s.a[1] = t.a[1] = 9.0; true); const TABLE = Dict(Own([1.0]) => 2.0)),
+            :(q[1] * TABLE[Own(y)])),
+        (:turned, PLAIN, :(Base.adjoint(s::Own) = (s.a[1] = 9.0; 2.0)), :(Own(y)' * q[1])),
+        (:in_a_text, PLAIN, :(Base.print(io::IO, s::Own) = (s.a[1] = 9.0; print(io, "own"))), :(length("$(Own(y))") * q[1])),
+        (:in_a_list, HELD, CONVERT, :([Own(y), 1.0][2] * q[1])), (:in_a_typed_list, HELD, CONVERT, :(Float64[Own(y), 1.0][2] * q[1])),
+        (:entries_of_a_list, ARRAY, :(Base.issorted(s::Own) = (s.a[1] = 9.0; true)), :(count(issorted, [Own(y), y]) * q[1])))
+    m = Core.eval(@__MODULE__, Expr(:module, true, Symbol(:Of_, name), Expr(:block, :(using ReactiveKernels))))
+    for x in (own, method), s in (Meta.isexpr(x, (:block, :toplevel)) ? x.args : Any[x])
+        s isa Expr && Core.eval(m, s)
+    end
+    CASES[name] = Core.eval(m, :(@kernel kernel(q::Vector{Float64}, y::Vector{Float64}) = begin
+        lp = $a + sum(abs2, q)
+    end))
+end
+end
+@testset "calls: refused in a kernel's own statement for a write in another method, $name" for name in sort!(collect(keys(HiddenWrites.CASES)))
+    kernel, y = HiddenWrites.CASES[name], [1.5, 2.5]
+    Base.invokelatest(kernel, [0.3, 0.8], y)
+    @test y != [1.5, 2.5]
+    @test_throws r"writes? into|it is not known what" gradient_kernel(kernel; active = :q)
+end
+# Objects of the author's that only read, or whose methods Julia does not call there.
+module ReadingKernels
+using ReactiveKernels, LinearAlgebra
+const V = Vector{Float64}
+struct Config
+    scale::Float64
+    name::Symbol
+end
+struct Prior
+    mu::Float64
+    w::V
+end
+struct Shifted <: AbstractVector{Float64}
+    a::V
+    by::Float64
+end
+Base.size(s::Shifted) = size(s.a)
+Base.getindex(s::Shifted, k::Int) = s.a[k] + s.by
+struct Around{T,A<:AbstractVector{T}} <: AbstractVector{T}
+    parent::A
+end
+Base.size(s::Around) = size(s.parent)
+Base.@propagate_inbounds Base.getindex(s::Around, k::Int) = (@boundscheck checkbounds(s.parent, k); @inbounds s.parent[k])
+struct Key
+    name::Symbol
+end
+Base.hash(k::Key, h::UInt) = hash(k.name, h)
+Base.:(==)(a::Key, b::Key) = a.name === b.name
+Base.IndexStyle(::Type{<:Shifted}) = IndexLinear()
+const BY_KEY = Dict(Key(:a) => 2.0)
+const CONFIG = Ref(Config(2.0, :a))
+const HELD = Ref(Prior(0.5, [1.0, 2.0]))
+const PRIORS = Dict(:a => Prior(0.5, [1.0, 2.0]))
+const LIST = [Prior(0.5, [1.0, 2.0]), Prior(1.5, [3.0, 4.0])]
+for (name, a) in pairs((out_of_a_ref = :(q[1] * CONFIG[].scale), an_array_out_of_a_ref = :(dot(q, HELD[].w)), out_of_a_dict = :(q[1] * PRIORS[:a].mu),
+        out_of_a_list = :(dot(q, LIST[2].w)), own_array_under_a_dot = :(sum(Shifted(y, 0.5) .* q)), around_another = :(sum(Around(y) .* q)),
+        own_key = :(q[1] * BY_KEY[Key(:a)]), own_array_at_an_index = :(q[1] * Shifted(y, 0.5)[2]), part_of_an_own_array = :(sum(Shifted(y, 0.5)[1:2] .* q))))
+    @eval @kernel $name(q::V, y::V) = begin
+        lp = $a + sum(abs2, q)
+    end
+end
+end
+@testset "calls: an object that only reads is taken in a kernel's own statement, $name" for name in (:out_of_a_ref, :an_array_out_of_a_ref, :out_of_a_dict,
+        :out_of_a_list, :own_key, :own_array_under_a_dot, :around_another, :own_array_at_an_index, :part_of_an_own_array)
+    compare(getglobal(ReadingKernels, name), [0.3, 0.8], [1.5, 2.5])
+end
 @testset "calls: a function that writes is refused in a kernel too" begin
     count = 0
-    for cases in (Writing.WRITES, Writing.NOT_KNOWN, Writing.HIDDEN, Writing.WRITES_UNDER_A_DOT, Writing.OF_LAWS.WRITES, Writing.OF_OWN_NUMBERS.WRITES), f in cases
+    for cases in (Writing.WRITES, Writing.NOT_KNOWN, Writing.HIDDEN, Writing.WRITES_UNDER_A_DOT, Writing.OF_LAWS.WRITES, Writing.OF_OWN_NUMBERS.WRITES, Writing.OF_CONVERSIONS.WRITES), f in cases
         writer, kernel = Symbol(:writer_, count += 1), Symbol(:calls_, count)
         Core.eval(WritingKernels, quote
             const $writer = $f
@@ -438,7 +536,8 @@ end
     foreach(f -> @test(f([0.5, 0.25], model([1.0, 2.0])) isa Float64 && !writes(f, Writing.Numbers, one.Model)), one.READS)
     @test writes(one.by_any, Writing.Numbers, Float64)
     @test all(ReactiveKernelsDerivatives.by_convention, (Base, Core, Core.Compiler, Writing.LinearAlgebra)) && !ReactiveKernelsDerivatives.by_convention(Writing)
-    for (cases, written) in ((Writing.OF_OWN_NUMBERS.READS, false), (Writing.OF_OWN_NUMBERS.WRITES, true)), (k, f) in enumerate(cases)
+    for (cases, written) in ((Writing.OF_OWN_NUMBERS.READS, false), (Writing.OF_OWN_NUMBERS.WRITES, true), (Writing.OF_CONVERSIONS.READS, false),
+            (Writing.OF_CONVERSIONS.WRITES, true)), (k, f) in enumerate(cases)
         x = [0.5, 0.25]
         f(x, 1.0)
         writes(f, Writing.Numbers, Float64) == written || println("beside own numbers: ", k, " in line ", first(methods(f)).line, ", ", why(f))

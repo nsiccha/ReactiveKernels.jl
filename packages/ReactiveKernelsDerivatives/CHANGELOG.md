@@ -71,7 +71,9 @@
   asked one by one, with the types of their values. So a helper may do more with the log
   densities of a law than add them up, as in `sum(w .* normal(m, s).logpdf.(y))`.
 - An array type of yours that writes into the data when it is read is refused under a dot
-  and at an index in a kernel's own statement too, as it was in a function.
+  and at an index in a kernel's own statement too. Its methods for `getindex`, `size` and
+  the like are read for that, so one that only reads is taken there. One with a method for
+  what Julia calls inside, such as `broadcasted` or `checkbounds`, is refused.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

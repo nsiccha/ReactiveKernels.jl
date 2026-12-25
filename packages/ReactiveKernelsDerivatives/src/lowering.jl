@@ -113,17 +113,17 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         lower_read!(b, s, args)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
-        write!(b, Base.vect, (lower!(b, s, a) for a in args)...)
+        write_asked!(b, Base.vect, (lower!(b, s, a) for a in args)...)
     elseif head === :tuple
         parts!(b, s, args)
     elseif head === Symbol("'")
-        write!(b, adjoint, lower!(b, s, args[1]))
+        write_asked!(b, adjoint, lower!(b, s, args[1]))
     elseif head === :macrocall
         lower!(b, s, without_macro(s, ex))
     elseif head === :for || head === :while
         lower_loop!(b, s, ex)
     elseif head === :string
-        write!(b, string, (lower!(b, s, a) for a in args)...)
+        write_asked!(b, string, (lower!(b, s, a) for a in args)...)
     elseif head === :meta || head === :inbounds
         nothing
     elseif head in LOOPS
@@ -174,7 +174,7 @@ function converted!(b::Builder, value, type)
     T isa Type && atom_type(b, value) <: T && return value
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
-    write!(b, convert, type, value)
+    write_asked!(b, convert, type, value)
 end
 
 # --- calls -------------------------------------------------------------------------
@@ -230,7 +230,7 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
         b.as_a_loop = nothing
-        return write!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[lower!(b, s, args[2])], true)))
+        return write_asked!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[lower!(b, s, args[2])], true)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
@@ -349,7 +349,8 @@ function lower_read!(b::Builder, s::Scope, args)
         i === :(:) && return GlobalRef(Base, :(:))
         lower!(b, inside, with_end(i, args[1], k, length(args) - 1))
     end
-    beside_own_data(b, Any[array; index]) && (why = why_it_writes(b, getindex, Any[array; index], false)) !== nothing && refuse("an index", why)
+    why = why_an_index_writes(b, Any[array; index])
+    why === nothing || refuse("an index", why)
     write!(b, getindex, array, index...)
 end
 with_end(x, array, k, n) = x

@@ -303,7 +303,7 @@ end
 on_to_another(h, v) = sum(h.data) * v
 one_of_six(x, k) = k == 1 ? Changes(x) : k == 2 ? x : k == 3 ? (x,) : k == 4 ? Ref(x) : k == 5 ? view(x, 1:1) : nothing
 const FIRST = Ref(1)
-const HIDDEN = (field_without_type = (x, v) -> (h = Untyped(Changes(x)); sum(h.data) * v),
+const HIDDEN = (entries_of_a_list = (x, v) -> (l = [Changes(x), x]; count(issorted, l) * v), field_without_type = (x, v) -> (h = Untyped(Changes(x)); sum(h.data) * v),
     field_of_open_type = (x, v) -> (h = Loose(Changes(x)); sum(h.data) * v), on_to_another = (x, v) -> on_to_another(Loose(Changes(x)), v),
     in_a_closure = (x, v) -> (h = Loose(Changes(x)); sum(k -> h.data[k], 1:2) * v), in_one_arm = (x, v) -> (h = v > 0 ? Loose(Changes(x)) : Loose(x); sum(h.data) * v),
     in_a_loop = (x, v) -> (h = Untyped(Changes(x)); s = 0.0; for a in h.data; s += a * v; end; s), in_a_list = (x, v) -> (l = Any[v, Changes(x)]; sum(l[2]) * v),
@@ -373,6 +373,18 @@ const OF_OWN_NUMBERS = Core.eval(Base.__toplevel__, :(module OfOwnNumbers
         (x, v) -> (map((a, b) -> (x[1] = v; a), W, (p = 1.0, q = 2.0)); v), (x, v) -> (map((a, b) -> (a[1] = b), [x], (p = 3.0,)); v), (x, v) -> (foreach(p -> (p.second[1] = v), Dict(:a => x)); v),
         (x, v) -> (findfirst(y -> (y[1] = v; true), Dict(:a => x)); v), (x, v) -> (f = y -> (y isa Vector && (y[1] = v); 1.0); Base.Generator(f, 1:2).f(x)),
         (x, v) -> (f = y -> (y isa Vector && (y[1] = v); 1.0); sum(p -> p isa Tuple ? p[1](p[2]) : 1.0, zip((f,), (x,)))), (x, v) -> ((y -> (y[1] = v; 1.0)).(Ref(x)); v)]
+end))
+# Julia converts what it puts into a list of one type, by the author's method.
+const OF_CONVERSIONS = Core.eval(Base.__toplevel__, :(module OfConversions
+    struct Held <: Real
+        a::Vector{Float64}
+    end
+    Base.convert(::Type{Float64}, h::Held) = (h.a[1] = 7.0; 2.0)
+    Base.promote_rule(::Type{Held}, ::Type{Float64}) = Float64
+    const WRITES = [(x, v) -> (l = [Held(x), 1.0]; l[2] * v), (x, v) -> (l = Float64[Held(x), 1.0]; l[2] * v), (x, v) -> (l = Ref{Float64}(Held(x)); l[] * v),
+        (x, v) -> (l = Tuple{Float64}((Held(x),)); l[1] * v), (x, v) -> (l = NamedTuple{(:a,),Tuple{Float64}}((Held(x),)); l.a * v)]
+    const READS = [(x, v) -> (l = [x[1], 1]; l[2] * v), (x, v) -> (l = Float64[x[1], 1]; l[2] * v), (x, v) -> (l = [x, x]; sum(l[2]) * v), (x, v) -> (l = Ref(x); sum(l[]) * v),
+        (x, v) -> (l = (x, Held(x)); sum(l[1]) * v), (x, v) -> (l = (a = x, b = 1.0); sum(l.a) * v)]
 end))
 # Data in a place of an open type.
 const SETTINGS = Dict{Symbol,Any}(:n => 2, :by => 2.0)

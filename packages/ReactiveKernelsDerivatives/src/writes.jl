@@ -151,7 +151,17 @@ const LOOKS_ONLY = union(ONLY_LOOKS, Any[tuple, identity, ifelse], TYPE_OF_CAPTU
 # The last ones take keywords apart.
 const LOOKS_INTO_JULIAS = Set{Any}(Any[getindex, iterate, Base.indexed_iterate, length, size, axes, eachindex, firstindex, lastindex, first, last,
     keys, values, pairs, isempty, haskey, Base.structdiff])
-calls_nothing_own(f, types, veiled) = f in LOOKS_ONLY && !(f === getproperty && veiled[2]) || is_harmless(f) || f === Base.vect || f isa Type && f <: Union{Tuple,NamedTuple,Base.RefValue,Exception} ||
+# A list, a tuple or a `Ref` holds what it is given, unless that has to be converted first,
+# which an author's method for `convert` may do.
+function puts_as_is(f, types)
+    f isa Type && f <: Exception && return true
+    fits(E) = all(T -> T <: E, types)
+    f === Base.vect && return length(types) < 2 || all(isconcretetype, types) && fits(promote_type(types...))
+    f isa Type && f <: Union{Tuple,NamedTuple,Base.RefValue} || return false
+    f isa DataType || return true
+    fits(f <: Base.RefValue ? eltype(f) : f <: NamedTuple ? Union{f,f.parameters[2]} : f)
+end
+calls_nothing_own(f, types, veiled) = f in LOOKS_ONLY && !(f === getproperty && veiled[2]) || is_harmless(f) || puts_as_is(f, types[2:end]) ||
     f in LOOKS_INTO_JULIAS && types[2] <: Union{Array,Tuple,NamedTuple} && all(T -> isempty(own_data_in(T)), types[3:end]) && !any(veiled[3:end])
 # These call it with one entry of the operand behind it, and with nothing else.
 const CALLS_WITH_ONE = union(setdiff(CALLS_WITH_ENTRIES, Any[reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr, accumulate]),
@@ -280,14 +290,18 @@ numbers: `kron`, `det`, `inv`, `lu`, `qr`, `eigen`, `accumulate`, `findall`, `un
 `circshift` and `quantile` are on the list.
 """
 writes_into_operands(sig) = why_it_writes(sig) !== nothing
-"What a refusal says about a call that `writes_into_operands`, or `nothing`."
-function why_it_writes(sig)
+"""
+What a refusal says about a call that `writes_into_operands`, or `nothing`. The call stands
+in code of the modules `around`, whose types may be what an open type hides.
+"""
+function why_it_writes(sig, around = ())
     types = Any[sig.parameters...]
     # What an object of the author's keeps for itself is not what the call is given.
     given = Bool[!of_the_author(types[1]) && can_be_written(types[1]); map(can_be_written, types[2:end])]
     any(given) || return nothing
     asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}())
     writes = try
+        foreach(m -> is_from(asked, m), around)
         foreach(T -> foreach(N -> is_from(asked, home_of(N)), held_in(T)), types)
         # What follows calls itself in a circle. Julia infers it once from here, and not again
         # and again for each caller that does not know `sig`, which took minutes.
@@ -334,16 +348,78 @@ function not_known(asked, what...)
     true, true, true, true
 end
 
-# Whether an operand is or names a type of the author's, whose methods Julia's code calls for it.
-beside_own_data(b::Builder, args) = any(a -> !isempty(own_data_in(atom_type(b, a))), args)
+# Whether the author has a method that this call may run.
+function has_own_method(callee)
+    found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
+    found isa Vector && any(m -> !by_convention(m.method.module), found)
+end
+# Whether a signature names a type `O` of the author's, or one of the author's above it.
+names_it(P, O) = P isa TypeVar ? names_it(P.ub, O) : P isa Union ? names_it(P.a, O) || names_it(P.b, O) : P isa UnionAll ? names_it(P.body, O) :
+    P isa Core.TypeofVararg ? isdefined(P, :T) && names_it(P.T, O) : P isa DataType && (is_read(P) && O <: P.name.wrapper || any(Q -> names_it(Q, O), P.parameters))
+# What else Julia's code calls on its way to a value. An author who has a method for one of
+# these does something out of the ordinary, and it is not looked into.
+const ON_THE_WAY = (Base.broadcasted, Base.Broadcast.instantiate, Base.materialize, Base.Broadcast.preprocess, Base.Broadcast.broadcast_unalias, Base.unalias,
+    Base.mightalias, Base.Broadcast.extrude, Base.Broadcast.newindexer, Base.Broadcast.newindex, Base.Broadcast._broadcast_getindex, Base.Broadcast.combine_axes,
+    Base.Broadcast._axes, Base.axes1, checkbounds, checkindex, Base.to_index, to_indices, Base._getindex, Base.unsafe_getindex, Base._unsafe_getindex, copy, copyto!)
+on_the_way(O) = findfirst(f -> any(m -> !by_convention(m.module) && names_it(m.sig, O), methods(f)), ON_THE_WAY)
+"""
+What a refusal says if one of the author's methods writes that Julia's dots, or an index,
+call to read a value of type `T`, or `nothing`. That is so for an object of the author's
+and for one of Julia's arrays around such an array, as a view. For what a `Ref`, a list or
+a dictionary holds they call none.
+"""
+function why_reading_writes(T, dotted::Bool, around = ())
+    T isa Type && !(T <: Union{Function,Type}) || return nothing
+    read = is_read(T) ? Any[T] : T <: Union{Array,Base.RefValue,AbstractDict,Tuple,NamedTuple} ? Any[] :
+        T <: AbstractArray ? filter(O -> O <: AbstractArray, own_data_in(T)) : own_data_in(T)
+    for O in read
+        isconcretetype(O) || return string(" reads a `", type_text(O), "`, and it is not known what that does")
+        other = on_the_way(O)
+        other === nothing || return string(" reads a `", type_text(O), "`, and it is not known what its method for `", nameof(ON_THE_WAY[other]), "` does")
+        calls = Any[]
+        if O <: AbstractArray
+            N = ndims(O)
+            append!(calls, ((getindex, O, ntuple(_ -> Int, N)...), (getindex, O, Int), (getindex, O, CartesianIndex{N}), (size, O), (size, O, Int), (axes, O),
+                (axes, O, Int), (length, O), (eachindex, O), (IndexStyle, O), (IndexStyle, Type{O}), (similar, O, Type{eltype(O)}, Dims{1}), (similar, O, Type{eltype(O)}, Dims{N})))
+        end
+        # A key of a dictionary, and what is read as a `Ref` is.
+        O <: AbstractArray || append!(calls, ((getindex, O), (hash, O), (hash, O, UInt), (isequal, O, O), (==, O, O)))
+        dotted && append!(calls, ((Base.broadcastable, O), (Base.dataids, O), (Base.unaliascopy, O), (Base.Broadcast.BroadcastStyle, Type{O})))
+        for (f, operands...) in calls
+            callee = Tuple{Core.Typeof(f),operands...}
+            why = has_own_method(callee) ? why_it_writes(callee, around) : nothing
+            why === nothing || return string(" reads a `", type_text(O), "`, and `", nameof(f), "`", why)
+        end
+        dotted || continue
+        given = Core.Compiler.return_type(Tuple{typeof(Base.broadcastable),O})
+        # One of the author's for which Julia has no array is collected first.
+        why = given === O || given <: Union{Array,Ref,Tuple,Number} ? nothing : isconcretetype(given) && is_read(given) ? why_reading_writes(given, true, around) :
+            why_it_writes(Tuple{typeof(Base.broadcastable),O}, around)
+        why === nothing || return why
+    end
+    nothing
+end
+type_text(T) = nameof(Base.unwrap_unionall(T))
+# An object that brings its own way to run the dots is handed all of the operands.
+function runs_the_dots(T)
+    is_read(T) && !(T <: Function) || return false
+    given = Core.Compiler.return_type(Tuple{typeof(Base.broadcastable),T})
+    style = Core.Compiler.return_type(Tuple{Type{Base.Broadcast.BroadcastStyle},Type{given}})
+    !isconcretetype(style) || !isempty(own_data_in(style))
+end
+# Where the statement that is written stands: in the kernel, and in the functions it is in.
+code_around(b::Builder) = Module[b.mod; [home_of(Core.Typeof(first(key))) for key in get(task_local_storage(), OPEN_CALLS, ())]]
 "What a refusal says about the call `f(args...)` in a kernel's statement if it writes into one of its operands."
 function why_it_writes(b::Builder, f, args, dotted::Bool)
-    types = Any[atom_type(b, a) for a in args]
+    types, around = Any[atom_type(b, a) for a in args], code_around(b)
     # An operand that always throws: the call never runs. No tuple type can name it.
     Union{} in types && return nothing
-    # Beside an object of the author's Julia's code runs the dots by the author's methods for it.
-    if dotted && beside_own_data(b, args)
-        why = why_it_writes(Tuple{typeof(Base.broadcasted),Core.Typeof(f),types...})
+    if dotted
+        for T in types
+            why = why_reading_writes(T, true, around)
+            why === nothing || return why
+        end
+        why = any(runs_the_dots, types) ? why_it_writes(Tuple{typeof(Base.broadcasted),Core.Typeof(f),types...}, around) : nothing
         why === nothing || return why
     end
     # A dot hands on the entries, and what a `Ref` holds.
@@ -351,7 +427,28 @@ function why_it_writes(b::Builder, f, args, dotted::Bool)
     Union{} in types && return nothing
     callee = Tuple{Core.Typeof(f),types...}
     # One without a method is refused further on, with its types.
-    Base._methods_by_ftype(callee, -1, Base.get_world_counter()) == [] ? nothing : why_it_writes(callee)
+    Base._methods_by_ftype(callee, -1, Base.get_world_counter()) == [] ? nothing : why_it_writes(callee, around)
+end
+# A call that is written as it stands, once it is known that it writes into nothing.
+function write_asked!(b::Builder, f, args...)
+    why = why_it_writes(b, f, Any[args...], false)
+    why === nothing || refuse("`", nameof(f), "`", why)
+    write!(b, f, args...)
+end
+"The same for `x[index...]` with operands of the types `types`."
+function why_an_index_writes(b::Builder, args)
+    types, around = Any[atom_type(b, a) for a in args], code_around(b)
+    # An operand that always throws, as above.
+    Union{} in types && return nothing
+    callee = Tuple{typeof(getindex),types...}
+    # `T[a, b]` converts what it is given.
+    why = has_own_method(callee) || types[1] <: Type || !(types[1] <: AbstractDict) && leaves_open(types[1]) ? why_it_writes(callee, around) : nothing
+    why === nothing || return why
+    for T in types
+        why = why_reading_writes(T, false, around)
+        why === nothing || return why
+    end
+    nothing
 end
 
 # For a call whose operands `given` come from outside: whether it writes into one of
