@@ -1,6 +1,6 @@
 module CppNestedGathersTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: cpp_source, CppEmissionError
 
 # Selected rows of a nested input, in the order of `idx`, repeats included

@@ -5,7 +5,7 @@ module CppChainedVectorTests
 # into its result, and `cumsum` sums in place an array nothing else holds
 # (docs/src/cpp-arrays.md). Values, errors and inputs stay as in native Julia.
 
-using ReactiveKernels, Test, Libdl, Enzyme, LogExpFunctions
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme, LogExpFunctions
 using ReactiveKernels: cpp_source
 
 # An increasing vector and a point on the simplex on the log scale, each

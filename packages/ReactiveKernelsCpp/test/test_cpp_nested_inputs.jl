@@ -1,5 +1,5 @@
 module CppNestedInputsTests
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using CategoricalArrays: levels
 
 @kernel nested_score(q::Vector{Float64}, rows::Vector{Vector{Int64}}, enabled::Bool) = begin

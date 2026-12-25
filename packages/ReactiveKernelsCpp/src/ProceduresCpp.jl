@@ -1,5 +1,5 @@
 """
-    ReactiveKernels.ProceduresCpp
+    ReactiveKernelsCpp.ProceduresCpp
 
 A [`Procedure`](@ref ReactiveKernels.Procedures.Procedure) as one C++17
 function: [`cpp_function`](@ref). The walk over the steps is the shared one of
@@ -27,9 +27,9 @@ are. This module names those C++ types and nothing else of ReactiveKernels.
 """
 module ProceduresCpp
 
-using ..Procedures
+using ReactiveKernels.Procedures
 import ..ReactiveKernels: _each, _zip
-import ..Procedures: spelling, reserved_names, variable, temporary, literal, shifted, extent, within,
+import ReactiveKernels.Procedures: spelling, reserved_names, variable, temporary, literal, shifted, extent, within,
     at_least, more_than, at_most, negated, successor, fits, call_of, slice_of, copied, placeholder,
     block, assign!, assign_all!, check!, store!, branch!, counted!, forever!, leave_unless!, choose!
 

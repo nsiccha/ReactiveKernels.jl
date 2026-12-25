@@ -190,7 +190,7 @@ end
 @_record_source _cpp_mapped(f, x) = [f(v) for v in x]
 # Statistics' `median(x)` and `quantile(x, p; alpha, beta)` of a vector or a matrix
 # of numbers (`ReactiveKernelsStatisticsExt`): the recorded sources of
-# `src/order_statistics.jl`.
+# `../../src/order_statistics.jl`.
 function _cpp_ordered_values(ctx, f, x)
     x = _cpp_value(ctx, x isa _CppBroadcast ? _cpp_materialize(ctx, x) : x)
     x.T <: AbstractMatrix && _stored_array(x.T) && (x = _cpp_value(ctx, _cpp_call(ctx, vec, Any[x])))

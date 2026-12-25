@@ -1,6 +1,6 @@
 module CppSourceTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
 
 @kernel recurrence(x::Vector{Float64}, a::Float64) = begin

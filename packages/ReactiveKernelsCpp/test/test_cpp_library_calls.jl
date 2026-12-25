@@ -5,7 +5,7 @@ module CppLibraryCallsTests
 # and compared with the native `prepare` of the same kernel, in both runtimes
 # where the exception runtime's ABI supports the types.
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using LinearAlgebra: dot
 import LogExpFunctions
 import Eigen_jll

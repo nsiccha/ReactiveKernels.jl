@@ -1,6 +1,6 @@
 module CppIfelseTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 @kernel selection(flag::Bool, left::Float64, right::Float64) = begin
     result = ifelse(flag, left, right)

@@ -14,7 +14,7 @@ module CppEvalpolyTests
 # `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin, as in
 # test_cpp_first_last.jl.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 using LogExpFunctions: logcosh
 

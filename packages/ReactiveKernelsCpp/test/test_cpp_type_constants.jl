@@ -1,6 +1,6 @@
 module CppTypeConstantsTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 @kernel properties64(x::Float64) = begin
     result = [zero(x), one(x), floatmax(x), inv(x)]

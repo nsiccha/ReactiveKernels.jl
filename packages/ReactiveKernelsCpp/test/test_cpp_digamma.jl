@@ -1,6 +1,6 @@
 module CppDigammaTests
-using ReactiveKernels, SpecialFunctions, Test, Libdl
-include("cpp_test_helpers.jl")
+using ReactiveKernels, ReactiveKernelsCpp, SpecialFunctions, Test, Libdl
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel digamma_probe(x::Float64) = begin
     y = digamma(x)

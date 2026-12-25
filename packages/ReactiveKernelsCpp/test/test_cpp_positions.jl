@@ -2,9 +2,9 @@ module CppPositionsTests
 # `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` along a dimension in
 # C++: each kernel of the shared fixture compiled and compared with its native
 # `prepare`.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
-include("fixtures/reductions_along_dimension.jl")
+include("../../../test/fixtures/reductions_along_dimension.jl")
 
 @kernel along_position(x::Matrix{Float64}, i::Int64) = begin
     at = argmin(x; dims = 2)[i]

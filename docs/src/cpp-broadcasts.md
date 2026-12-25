@@ -139,7 +139,7 @@ above. A partition that counts each cell's rows and then fills every cell in
 place is one. Its translation writes each cell through `rk_cpp::writable`:
 
 ```@example cpp-nested-writes
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel partition(labels::Vector{Int}, n::Int) = rows = begin
     counts = zeros(Int, n)

@@ -13,7 +13,7 @@ module CppFirstLastTests
 # in test_cpp_gradient_entry.jl; they pass with the plugin of dogfood
 # libEnzyme `d4ea6e59` (LLVM 21.1.8).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # The walk's shape: a vector one longer than the data, its first `n`

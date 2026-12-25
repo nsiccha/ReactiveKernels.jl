@@ -8,7 +8,7 @@ module CppLoopSequenceTests
 # such an array, so its loop reads a copy; where the body also writes entries, it
 # is refused.
 
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 using ReactiveKernels: cpp_source, CppEmissionError
 
 const V = Vector{Float64}

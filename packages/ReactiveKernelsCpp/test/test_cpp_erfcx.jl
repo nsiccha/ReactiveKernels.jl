@@ -1,6 +1,6 @@
 module CppErfcxTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions
 using SpecialFunctions: erfcx
 
@@ -55,7 +55,7 @@ end
         @test occursin("RK_CPP_THIRD_PARTY_NOTICE", source) && occursin("Massachusetts Institute of Technology", source)
         @test !occursin("FADDEEVA_RE", source)
         # The section of the vendored file, with its listed changes only.
-        @test occursin(ReactiveKernels._cpp_faddeeva_erfcx(), source)
+        @test occursin(ReactiveKernelsCpp._cpp_faddeeva_erfcx(), source)
     end
     compiler = Sys.which("c++")
     if compiler === nothing

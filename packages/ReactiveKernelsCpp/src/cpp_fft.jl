@@ -48,7 +48,7 @@
 # extension): `cpp_source` translates the transform as a call of the rule,
 # whose generated reverse runs the adjoint transform, so static Enzyme
 # differentiates none of pocketfft's code. The rules' graphs call the plain
-# transforms below. `_fourier_weight` (src/fourier.jl) weighs a half spectrum in
+# transforms below. `_fourier_weight` (../../src/fourier.jl) weighs a half spectrum in
 # the adjoints of `rfft` and `brfft`.
 
 const _POCKETFFT_HEADER_PATH = joinpath(@__DIR__, "pocketfft", "pocketfft_hdronly.h")

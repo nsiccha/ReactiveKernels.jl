@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.336
+
+- **Breaking:** the C++ back end is now a package of its own,
+  `ReactiveKernelsCpp` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsCpp` before `cpp_source`, `cpp_header`, `cpp_entry`,
+  `cpp_data_split`, `cpp_library`, `cpp_library_tools` or one of the `cpp_r_`
+  and `cpp_wasm_` functions. Without it, they stop with an error that says so.
+- **Breaking:** the private names of the C++ back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsCpp`, such as
+  `translate_call` for `_cpp_external_call` and `Operand` for `_CppValue`.
+  `ReactiveKernels.ProceduresCpp` is `ReactiveKernelsCpp.ProceduresCpp`.
+- A change to the C++ back end no longer makes ReactiveKernels compile again in
+  a checkout. The generated programs are unchanged.
+
 ## 0.2.335
 
 - **Breaking:** FlatPPL is now a package of its own, `ReactiveKernelsFlatPPL`

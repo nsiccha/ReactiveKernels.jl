@@ -1,4 +1,4 @@
-using BayesianRegressionModels, ReactiveKernels, ReactiveKernelsPPL
+using BayesianRegressionModels, ReactiveKernels, ReactiveKernelsCpp, ReactiveKernelsPPL
 using Enzyme, ADTypes, LogDensityProblems, Test, Libdl, SHA
 import Eigen_jll
 
@@ -13,7 +13,7 @@ function bridge(entry, values)
     function field(T, v)
         if T <: AbstractArray
             push!(arrays, v)
-            a = "static_cast<const $(ReactiveKernels._cpp_type(eltype(T)))*>(arrays[$(length(arrays)-1)])"
+            a = "static_cast<const $(ReactiveKernelsCpp._cpp_type(eltype(T)))*>(arrays[$(length(arrays)-1)])"
             ns = String[]
             for n in size(v)
                 push!(sizes, n); push!(ns, "sizes[$(length(sizes)-1)]")
@@ -23,10 +23,10 @@ function bridge(entry, values)
             return ["{" * join((only(field(fieldtype(T, i), v[i])) for i in 1:fieldcount(T)), ", ") * "}"]
         elseif T <: AbstractFloat
             push!(floats, v)
-            return ["static_cast<$(ReactiveKernels._cpp_type(T))>(floats[$(length(floats)-1)])"]
+            return ["static_cast<$(ReactiveKernelsCpp._cpp_type(T))>(floats[$(length(floats)-1)])"]
         elseif T <: Integer
             push!(integers, v)
-            return ["static_cast<$(ReactiveKernels._cpp_type(T))>(integers[$(length(integers)-1)])"]
+            return ["static_cast<$(ReactiveKernelsCpp._cpp_type(T))>(integers[$(length(integers)-1)])"]
         end
         error("unsupported fixture field $T")
     end

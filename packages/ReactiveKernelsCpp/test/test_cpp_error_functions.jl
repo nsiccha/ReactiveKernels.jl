@@ -1,6 +1,6 @@
 module CppErrorFunctionTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions
 
 @kernel error_functions64(x::Float64) = begin

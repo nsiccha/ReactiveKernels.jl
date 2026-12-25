@@ -9,7 +9,7 @@ module CppNumberCollectionTests
 # vector, as BayesianRegressionModels' plate cells do. Each compiled entry is
 # compared with the native kernel, in both runtimes. The gradient check runs
 # where `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
 
 # The snag's two kernels.

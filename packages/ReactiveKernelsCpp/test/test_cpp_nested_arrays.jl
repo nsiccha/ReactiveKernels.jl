@@ -1,6 +1,6 @@
 module CppNestedArraysTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: cpp_source
 
 @kernel packed_arrays(q::Vector{Float64}) = begin

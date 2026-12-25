@@ -1,6 +1,6 @@
 module CppBranchArmCallTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 # A kernel called inside a lazy arm is prepared once and applied there; the
 # splicer does not reach into an arm.

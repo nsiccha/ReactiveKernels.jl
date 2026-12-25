@@ -1,14 +1,14 @@
 module CppStableRewritesTests
 # `cpp_source` computes a fragile composition in the stable form a prepared
-# program computes (`src/stable_rewrites.jl`), through the adapter every
-# source-reading target shares (`src/stable_recipes.jl`), and `simplify =
+# program computes (`../../src/stable_rewrites.jl`), through the adapter every
+# source-reading target shares (`../../src/stable_recipes.jl`), and `simplify =
 # false` keeps the literal arithmetic. The literal `log(exp(u))` is -Inf below
 # u = -745 and its reverse is NaN (snag `cpp-source-skips-2a29579b`). Values
 # are checked against native Julia in both runtimes; gradients, through static
 # Enzyme, against their closed forms. The compiled gradient checks run only
 # when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin, as in
 # test_cpp_gradient_entry.jl.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: LogExpFunctions
 
 const RK = ReactiveKernels

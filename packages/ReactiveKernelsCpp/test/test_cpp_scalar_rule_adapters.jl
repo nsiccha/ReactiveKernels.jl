@@ -1,6 +1,6 @@
 module CppScalarRuleAdapterTests
-using ReactiveKernels, Test
-include("cpp_test_helpers.jl")
+using ReactiveKernels, ReactiveKernelsCpp, Test
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel scalar_graph(x::Real, s::Real) = begin
     y::Real = s * x * x

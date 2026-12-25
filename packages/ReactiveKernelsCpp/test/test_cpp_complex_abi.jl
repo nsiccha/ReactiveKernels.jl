@@ -1,5 +1,5 @@
 module CppComplexABITests
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 @kernel complex_parts(z, x) = begin
     result = (z, copy(x), nothing)

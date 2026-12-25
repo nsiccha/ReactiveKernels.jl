@@ -1,6 +1,6 @@
 module CppNestedWritesTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: cpp_source, CppEmissionError
 
 # A row partition: one pass counts each cell's rows, a second fills every

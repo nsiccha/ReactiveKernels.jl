@@ -1,6 +1,6 @@
 module NamedTupleAssignments
 
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 include("jax_python.jl")
 
 @testset "Assignments inside named tuples" begin
@@ -10,7 +10,7 @@ include("jax_python.jl")
         (:(r = (; total = (a = y), b = z)), [:r, :a]),
         (:((u, v) = pair), [:u, :v]),
     )
-        @test ReactiveKernels._cpp_assigned_names!(Symbol[], expr) == expected
+        @test ReactiveKernelsCpp._cpp_assigned_names!(Symbol[], expr) == expected
         @test ReactiveKernels._jax_assigned_names!(Set{Symbol}(), expr) == Set(expected)
         @test ReactiveKernels._jax_scope_assigned!(Set{Symbol}(), expr) == Set(expected)
     end

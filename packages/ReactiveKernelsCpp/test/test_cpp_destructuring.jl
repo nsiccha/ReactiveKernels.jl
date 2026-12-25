@@ -9,7 +9,7 @@ module CppDestructuringTests
 # (snag `rk-cpp-entry-of-54850b5f`). Each emitted kernel is compiled and
 # compared with the native `prepare` of the same kernel, its errors with Julia's.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
 
 @traceable design(t, d) = (t + d, 2t, t * d)

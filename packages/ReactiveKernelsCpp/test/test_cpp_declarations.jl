@@ -1,6 +1,6 @@
 module CppDeclarationTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 @kernel declared(x::Float64) = begin
     y = x + 1.0

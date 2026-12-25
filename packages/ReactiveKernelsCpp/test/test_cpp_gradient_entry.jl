@@ -6,7 +6,7 @@ module CppGradientEntryTests
 # Enzyme plugin, of libEnzyme `8c0a239e` or later; `RK_CPP_BOOST_INCLUDE`
 # names Boost's headers if the compiler does not find them (the internal
 # `digamma` uses Boost.Math).
-using ReactiveKernels, SpecialFunctions, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, SpecialFunctions, Test, Libdl
 import Eigen_jll
 
 @kernel ge_model(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin

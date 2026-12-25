@@ -1,6 +1,6 @@
 module CppLoweredSourceTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # A plain helper, with neither `@traceable` nor a provider's source, is read

@@ -1,6 +1,6 @@
 module CppBesselixTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions
 
 @kernel real_order(nu::Float64, x::Float64) = begin

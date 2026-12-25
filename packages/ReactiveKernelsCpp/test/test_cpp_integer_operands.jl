@@ -5,9 +5,9 @@ module CppIntegerOperandTests
 # it (snag cpp-source-porta-bb2478fd: `rk_logbesselix(h[j], a)` of integer
 # harmonics `h` reaches `loggamma(nu + 1)` with an integer operand).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions, LogExpFunctions
-include("cpp_test_helpers.jl")
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel integer_special(n::Int, m::Int32, x::Float64) = begin
     result = [SpecialFunctions.loggamma(n), SpecialFunctions.loggamma(m + n),

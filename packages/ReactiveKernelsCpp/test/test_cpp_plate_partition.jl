@@ -2,10 +2,10 @@
 # label holds, summed in one loop, and one cell at a run-time position. The
 # gradient runs where `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin.
 module CppPlatePartitionTests
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
-include("plate_partition_cases.jl")
+include("../../../test/plate_partition_cases.jl")
 
 const TYPES = (; label = Int)
 const DATA = (:row, :y, :unit, :reading)

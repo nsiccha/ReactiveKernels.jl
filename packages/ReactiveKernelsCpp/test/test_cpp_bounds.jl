@@ -1,5 +1,5 @@
 module CppBoundsTests
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 
 @kernel bounds_dot(x::Vector{Float64}, lo::Int64, hi::Int64, n::Int64, on::Bool) = y = begin
     s = 0.0

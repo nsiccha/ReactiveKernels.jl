@@ -4,7 +4,7 @@
 made (0.2.85 and later), so a filter can be written as the usual loop:
 
 ```@example growing
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @traceable function positive(v)
     out = Float64[]

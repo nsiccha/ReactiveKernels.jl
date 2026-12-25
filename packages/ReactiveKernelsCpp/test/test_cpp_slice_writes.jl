@@ -5,7 +5,7 @@ module CppSliceWritesTests
 # slice of an owned vector or matrix (a colon or unit range among the
 # indices). Each compiled entry, in both runtimes, is compared with the native
 # kernel on the same inputs: its value, or its error by status (portable).
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import Enzyme
 using ReactiveKernels: cpp_source
 

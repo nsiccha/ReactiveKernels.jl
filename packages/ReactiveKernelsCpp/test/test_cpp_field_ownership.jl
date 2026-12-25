@@ -11,7 +11,7 @@ module CppFieldOwnershipTests
 # children read, a record also read whole, an element access after the read,
 # a read inside a loop. Each case's compiled values equal native evaluation.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # PreWarmupHMC's window update: write rows into a copy, return it in a tuple.

@@ -6,7 +6,7 @@ module CppDataSplitTests
 # whole kernel, and by the compiled entries. The gradient check runs where
 # `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin, as in
 # test_cpp_gradient_entry.jl.
-using ReactiveKernels, LinearAlgebra, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, LinearAlgebra, Test, Libdl
 import Eigen_jll
 
 # A smooth of one covariate: a basis matrix and a spectral matrix the data

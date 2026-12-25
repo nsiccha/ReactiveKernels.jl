@@ -8,7 +8,7 @@ module CppCategoricalLabelTests
 # both C++ runtimes, through the C ABI, and through the WebAssembly and R
 # bindings where their tools are present (R: R and Rscript; WebAssembly:
 # RK_WASI_SYSROOT, clang-21, wasm-ld and Node).
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using CategoricalArrays: CategoricalValue, categorical, levels, levels!, levelcode, unwrap
 
 const NumberLabel = CategoricalValue{Int64,UInt32}

@@ -10,7 +10,7 @@ module CppFindfirstLoopsTests
 # run when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin (with
 # clang++-21 and opt-21).
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: cpp_source, CppEmissionError
 
 const BOTH = Pair{Symbol,Any}[]

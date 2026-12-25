@@ -11,7 +11,7 @@ module CppMatrixViewTests
 # errors included: Julia's BoundsError is status 3 (`std::out_of_range` in the
 # exception runtime).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # A column of a matrix the kernel shapes from its input, as the result.

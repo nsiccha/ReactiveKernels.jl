@@ -15,9 +15,9 @@
 # still run.
 module CppOdeTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
-include("cpp_test_helpers.jl")
+include("../../../test/cpp_test_helpers.jl")
 
 const NATIVE = Base.get_extension(ReactiveKernels, :ReactiveKernelsLowOrderRKExt) !== nothing
 

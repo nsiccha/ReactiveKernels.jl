@@ -7,7 +7,7 @@ module CppViewWriteTests
 # them, so a dangling read fails even if the old value is still there.
 # The derivative checks run only when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21
 # Enzyme plugin and clang++-21 and opt-21 are found.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError, @traceable
 
 const V = Vector{Float64}

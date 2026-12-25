@@ -6,7 +6,7 @@ module CppUnaryOperatorTests
 # (`+` of a Bool). Snag unary-multiplica-9c7a936d: BRM's generated product of
 # a vector geometry's one shape extent is `*(n)`.
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 
 @kernel integer_product(n::Int64) = *(n)
 @kernel floating_product(x::Float64) = *(x)

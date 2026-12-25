@@ -8,7 +8,7 @@ module CppSlicesUnsignedTests
 # both runtimes where the exception runtime's ABI supports the types, errors
 # included: a Julia exception is the status its runtime documents.
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using LinearAlgebra: dot
 
 # Kernels of the forms an RNG and a NUTS step write.

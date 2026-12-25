@@ -1,7 +1,7 @@
 module CppAuthoredErrorTests
 
-using ReactiveKernels, Test, Libdl
-include("cpp_test_helpers.jl")
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel checked_repeat(x::Float64, count::Int64) = begin
     result = begin

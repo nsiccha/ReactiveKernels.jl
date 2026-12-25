@@ -146,7 +146,7 @@ result = run_cut(enter, cut, supplied, [1.0, -2.0], 0.5, 3)
 Three printers read a form without going through a kernel. The callees are parameters of what they print.
 
 - `julia_function(procedure)` is an ordinary Julia function.
-- `ReactiveKernels.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
+- `ReactiveKernelsCpp.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
 - `ReactiveKernels.ProceduresJAX.jax_function(procedure)` is a Python function for `jax.jit` and `jax.vmap`.
 
 ```@example methods

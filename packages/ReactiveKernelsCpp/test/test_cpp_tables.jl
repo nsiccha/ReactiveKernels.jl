@@ -10,7 +10,7 @@ module CppTablesTests
 # statement's block. Each emitted kernel is compiled and compared with the
 # native `prepare` of the same kernel, its errors with Julia's.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
 
 const BOTH = Pair{Symbol,Any}[]      # both runtimes
@@ -416,7 +416,7 @@ end
 
 # Refusals, each with the requirement it keeps.
 module Refused
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 const RATE = 0.5
 LIMIT = 3
 # Julia iterates a Dict in the order of its own hash function, which the

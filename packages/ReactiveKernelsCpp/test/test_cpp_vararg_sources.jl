@@ -8,7 +8,7 @@ module CppVarargSourcesTests
 # `cpp-source-a-tra-1fe3283c`). Each emitted kernel is compiled and compared
 # with the native `prepare` of the same kernel, its errors with Julia's.
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: cpp_source, cpp_entry, CppEmissionError
 
 # Every kernel takes a vector `x`, a number `n` and integers `k`, and gives a

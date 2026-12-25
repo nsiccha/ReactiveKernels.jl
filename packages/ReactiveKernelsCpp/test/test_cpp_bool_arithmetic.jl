@@ -6,7 +6,7 @@ module CppBoolArithmeticTests
 # step in the type of its two operands, so two `Int32` wrap before they meet a
 # wider number. C++ would convert the Bool to 0 or 1 and widen the integers.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 import Enzyme
 

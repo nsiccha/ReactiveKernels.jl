@@ -1,4 +1,4 @@
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel bounded_softplus_jacobian(u::Float64, lower::Float64, upper::Float64) = begin
     result = log(upper - lower) - rk_log1pexp(-u) - rk_log1pexp(u)

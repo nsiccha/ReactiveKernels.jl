@@ -2,7 +2,7 @@ module CppGradientStatusTests
 # A derivative rule that fails in the gradient but not in the primal: the gradient
 # entry returns the rule's error, keeps the value and zeroes the derivatives,
 # without and with a workspace, and a later call that succeeds is not affected.
-using ReactiveKernels, DifferentiationInterface, Enzyme, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Test, Libdl
 using ReactiveKernels: cpp_source, derivative_rule, ad_value_and_gradient_kernel
 
 const V = Vector{Float64}

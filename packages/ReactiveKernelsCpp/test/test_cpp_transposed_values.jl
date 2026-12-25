@@ -7,7 +7,7 @@ module CppTransposedValueTests
 # what it computes, so each emitted kernel is compiled and compared with the
 # native `prepare` of the same kernel, its errors with Julia's.
 
-using ReactiveKernels, LinearAlgebra, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, LinearAlgebra, Test, Libdl
 
 # Every kernel takes a vector `x` of `2n` numbers, `n` and the positions
 # `1:2n`, and returns a vector. `BOTH` runtimes translate the first list; the

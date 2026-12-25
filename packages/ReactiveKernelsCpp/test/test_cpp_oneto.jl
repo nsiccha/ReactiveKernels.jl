@@ -4,7 +4,7 @@ module CppOneToTests
 # the record ABI as a `UnitRange` does, by its endpoints, the first of them 1.
 # The gradient check runs only when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21
 # Enzyme plugin and clang++-21 and opt-21 are found.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, cpp_header
 
 @kernel oneto_loop(theta::Float64, n::Int64) = result = begin

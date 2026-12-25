@@ -1,6 +1,6 @@
 module CppComparisonTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 
 @kernel bounded_score(value::Float64, lower::Float64, upper::Float64) =
     lower <= value <= upper ? -value * value : -Inf

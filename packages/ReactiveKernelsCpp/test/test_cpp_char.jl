@@ -1,6 +1,6 @@
 module CppCharTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 @kernel char_flip(values, direction) = begin
     result = if direction == 'U'

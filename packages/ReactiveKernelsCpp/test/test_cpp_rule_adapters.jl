@@ -9,9 +9,9 @@ module CppRuleAdapterTests
 # Enzyme plugin (`LLVMEnzyme-21.so`) and clang++-21 and opt-21 are on PATH;
 # RK_CPP_ENZYME_CLANG / RK_CPP_ENZYME_OPT override the two tool names.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, derivative_rule, CppEmissionError
-include("cpp_test_helpers.jl")
+include("../../../test/cpp_test_helpers.jl")
 
 # y = s * sum(w .* x .^ 2), with `w` data-only. Reverse: x̄ = 2 s ȳ w .* x, s̄ = ȳ sum(w .* x .^ 2).
 @kernel adapter_wss_graph(x::Vector{Float64}, w::Vector{Float64}, s::Float64, ybar::Float64) = begin

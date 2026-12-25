@@ -2,7 +2,7 @@ module CppGatheredRowSumsTests
 
 # `cpp_source` lowers the gathered row sum `vec(sum(A .* table[k, :]; dims=2))`
 # that the plan rewrite recognizes for every target (`_lane_fuse_gathered_sums`,
-# src/lane_sources.jl) as one loop over the rows that reads each table row in
+# ../../src/lane_sources.jl) as one loop over the rows that reads each table row in
 # place (`_cpp_call` of a `_GatheredRowSum`, src/cpp_arrays.jl). Each kernel is
 # compiled with the portable runtime, whose aggregate records take matrices,
 # and compared with the native `prepare` of the same kernel on toy data: an
@@ -11,7 +11,7 @@ module CppGatheredRowSumsTests
 # error, status 3). The static Enzyme gradient of the exported loop matches
 # Enzyme's of the native kernel.
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 
 # Each row reads its group's coefficients: the `vec`, n-by-1 matrix and
 # `dropdims` forms, the gathered rows first, the product on its own line and

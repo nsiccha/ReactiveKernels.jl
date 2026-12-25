@@ -7,14 +7,14 @@
 # (see `test_cpp_gradient_entry.jl`).
 module CppFunctionArgumentTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import Enzyme
 using ReactiveKernels: cpp_source, CppEmissionError
 
 # The kernels and helpers that call the functions, in a module of their own:
 # a function's names resolve where it is written. Both modules define `shift`.
 module Callee
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 shift(v) = error("the caller's `shift` is meant")
 @kernel apply_each(f, x) = begin
     y = plate(eachindex(x)) do i

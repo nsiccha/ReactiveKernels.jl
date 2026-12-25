@@ -1,6 +1,6 @@
 module CppLogExpFunctionsTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: LogExpFunctions
 
 # The reported public path: an ordinary call inside a captured helper.

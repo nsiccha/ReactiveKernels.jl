@@ -8,7 +8,7 @@ that appends to the caller's vectors, `(; a, b) = x`, a module's `const`
 integer code, `iszero` and `>(c)`.
 
 ```@example tables
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @traceable function totals(group, amount)
     sums = Dict{Int,Float64}()

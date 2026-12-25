@@ -9,7 +9,7 @@ module CppReshapeTests
 # Static Enzyme gradients run when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21
 # Enzyme plugin (with clang++-21 and opt-21).
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 
 # Every kernel takes a vector `x` of `2n` numbers, `n` and the positions `1:2n`.
 const BOTH = Pair{Symbol,Any}[]

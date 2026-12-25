@@ -10,7 +10,7 @@ scalar WANT, `gradient` adds an entry that takes the same input record
 ([C++ gradient entries](cpp-gradient.md#Record-inputs)).
 
 ```@example cppaggregate
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel pair_export(pair::Tuple{Float64,Vector{Float64}}) = begin
     result = (pair[1] + sum(pair[2]), copy(pair[2]))

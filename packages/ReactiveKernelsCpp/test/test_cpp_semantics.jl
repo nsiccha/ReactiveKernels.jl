@@ -1,6 +1,6 @@
 module CppSemanticsTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 @kernel float_division(x::Float32, y::Float32) = begin
     result = x / y
@@ -296,9 +296,9 @@ end
                 name = Symbol("power_", index)
                 push!(sources, cpp_source(runtime_power; types = (base, exponent), want = :result, name, runtime))
                 portable && continue
-                input = ReactiveKernels._cpp_type(base)
-                count = ReactiveKernels._cpp_type(exponent)
-                result = ReactiveKernels._cpp_type(power_type(base, exponent))
+                input = ReactiveKernelsCpp._cpp_type(base)
+                count = ReactiveKernelsCpp._cpp_type(exponent)
+                result = ReactiveKernelsCpp._cpp_type(power_type(base, exponent))
                 push!(sources, """
                 extern "C" int checked_$name($input base, $count exponent, $result* output) {
                   try { *output = $name(base, exponent); return 0; }

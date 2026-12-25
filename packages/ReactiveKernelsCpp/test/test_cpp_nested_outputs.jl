@@ -1,5 +1,5 @@
 module CppNestedOutputsTests
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 include("fixtures/cpp_nested_outputs.jl")
 
 @kernel echo_rows(rows::Vector{Vector{Int64}}, k::Int64, enabled::Bool) = begin

@@ -1,5 +1,5 @@
 module CppMatvecTests
-using ReactiveKernels, Test, Libdl, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, LinearAlgebra
 import Enzyme, Eigen_jll
 using ReactiveKernels: cpp_source, rk_matvec, rk_matvec_transpose
 

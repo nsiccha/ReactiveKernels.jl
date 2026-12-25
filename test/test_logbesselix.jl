@@ -11,7 +11,7 @@ module LogBesselixTests
 # naming Boost's headers if the compiler does not find them; the JAX ones
 # only with `RK_JAX_PYTHON` (`jax_python.jl`).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions, Enzyme
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))

@@ -1,6 +1,6 @@
 module CppOrderingTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 import CategoricalArrays as CA
 
 @kernel ordered(x, needle) = begin

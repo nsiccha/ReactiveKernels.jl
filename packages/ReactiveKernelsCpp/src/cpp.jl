@@ -4307,7 +4307,7 @@ struct _CppStableReads
 end
 Emission.translated_value(scope::_CppStableReads, g::Graph, v::Value) = canon_id(g, v.id) in scope.known ? v : nothing
 Emission.enclosing_value(::_CppStableReads, ::Graph, ::Value) = nothing
-function _stable_rounds(scope::_CppStableReads, r::Recipe, values)
+function ReactiveKernels._stable_rounds(scope::_CppStableReads, r::Recipe, values)
     _rounding_local(_assigned_type(r, only(r.outputs))) && (scope.rounds[] = true)
     false
 end
@@ -5110,7 +5110,7 @@ its numerical function with the target's ordinary Enzyme integration.
 
 This initial coverage includes captured numerical source, recorded `@traceable`
 helpers, methods whose source a provider registered with
-[`register_source_provider!`](@ref) supplies, loops, lazy branches, scalar
+[`register_source_provider!`](@ref ReactiveKernels.register_source_provider!) supplies, loops, lazy branches, scalar
 math, tuples and fresh vector storage.
 Unsupported constructs raise `CppEmissionError` with their recipe context.
 Authored `throw` supports `ArgumentError`, `DimensionMismatch`, `DomainError`,

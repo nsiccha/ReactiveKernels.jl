@@ -1,6 +1,6 @@
 module CppLog1mexpTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using LogExpFunctions: log1mexp
 
 @kernel log1mexp64(x::Float64) = begin result = log1mexp(x) end

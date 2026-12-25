@@ -20,7 +20,7 @@ private helpers, including sub-kernel gradients and derivative-rule adapters,
 while retaining each public entry's ABI. Sources also compile independently.
 
 ```@example cppbindings
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel weighted(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin
     lp = begin

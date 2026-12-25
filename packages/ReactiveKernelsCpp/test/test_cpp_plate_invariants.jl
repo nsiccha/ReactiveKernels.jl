@@ -1,6 +1,6 @@
 module CppPlateInvariantTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 
 @kernel repeated(y::Vector{Float64}, t::Float64) = begin
     cells = plate(y) do yi

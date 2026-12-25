@@ -1,6 +1,6 @@
 module CppPortableTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 @traceable portable_alias(a) = a

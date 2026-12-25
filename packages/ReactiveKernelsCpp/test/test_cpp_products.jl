@@ -5,7 +5,7 @@ module CppProductTests
 # optional CBLAS, against native Julia. `test_cpp_matvec.jl` has the plain
 # matrix-vector product.
 
-using ReactiveKernels, Test, Libdl, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, LinearAlgebra
 import Enzyme, Eigen_jll
 using ReactiveKernels: cpp_library, cpp_library_tools, cpp_source, rk_matmul, rk_matmul_left, rk_matmul_right,
     rk_triangle_vector, rk_triangle_transpose_vector

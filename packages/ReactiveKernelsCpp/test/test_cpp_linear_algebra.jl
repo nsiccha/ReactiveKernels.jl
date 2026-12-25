@@ -10,7 +10,7 @@ module CppLinearAlgebraTests
 # `a3d684b9` or later (with clang++-21 and opt-21), and a WebAssembly build when `RK_WASI_SYSROOT` names a
 # wasi-sysroot and clang-21, clang++-21, wasm-ld and Node are installed.
 
-using ReactiveKernels, Test, Libdl, LinearAlgebra, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, LinearAlgebra, Enzyme
 import Eigen_jll
 
 const EIGEN_INCLUDE = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")

@@ -1,6 +1,6 @@
 module CppMatrixBroadcastTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 
 @kernel matrix_sum(A, B) = result = A .+ B
 @kernel matrix_fused(A, B) = result = (A .+ B) .* (A .- 2 .* B)

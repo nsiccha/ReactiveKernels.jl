@@ -1,6 +1,6 @@
 module TestEmission
 
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 import ReactiveKernelsJS
 using ReactiveKernels.Emission
 const RK = ReactiveKernels
@@ -69,21 +69,21 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         @test Emission.translated_value(scope, p.graph, only(p.want)) === nothing
     end
     @testset "a source value of a target is copied with its modules shared" begin
-        f = RK._CppClosure(:(x -> $(GlobalRef(Base, :sin))(x)), [:x], Any[nothing],
+        f = ReactiveKernelsCpp._CppClosure(:(x -> $(GlobalRef(Base, :sin))(x)), [:x], Any[nothing],
                            :($(Base).sin(x)), Main, nothing, Symbol[], Any[])
         g = deepcopy(f)
         @test g.body == f.body && g.body !== f.body
         @test g.source_module === Main
         # Equal functions are one key of the C++ translator, alone and inside
         # the values that hold them; a different literal type is another key.
-        key(x) = (e = RK._CppEqual(x); (e, hash(e)))
+        key(x) = (e = ReactiveKernelsCpp._CppEqual(x); (e, hash(e)))
         for wrap in (identity, x -> (x, 1), x -> Any[x, "a"], x -> Expr(:call, x, 2),
                      x -> QuoteNode(x), x -> (; inner = (x,)))
             (a, ha), (b, hb) = key(wrap(f)), key(wrap(g))
             @test isequal(a, b) && ha == hb
         end
-        @test !isequal(RK._CppEqual((f, 1)), RK._CppEqual((g, 1.0)))
-        @test length(Dict(RK._CppEqual(f) => 1, RK._CppEqual(g) => 2)) == 1
+        @test !isequal(ReactiveKernelsCpp._CppEqual((f, 1)), ReactiveKernelsCpp._CppEqual((g, 1.0)))
+        @test length(Dict(ReactiveKernelsCpp._CppEqual(f) => 1, ReactiveKernelsCpp._CppEqual(g) => 2)) == 1
     end
     @testset "Python names" begin
         used = Set{String}()

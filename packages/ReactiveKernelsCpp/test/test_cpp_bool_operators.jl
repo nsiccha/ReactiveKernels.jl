@@ -5,7 +5,7 @@ module CppBoolOperatorTests
 # portable store (`rk_cpp::store<T>` deduces `T` from the array and the value)
 # and every binding of it see `bool` (snag `portable-c-store-442bb5d8`).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 @kernel mask_and(a::Vector{Float64}, b::Vector{Float64}) = begin

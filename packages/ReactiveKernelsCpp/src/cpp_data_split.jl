@@ -161,7 +161,7 @@ alone once per data set instead of at every call:
 `split.data` computes the values `split.prepared` from the data inputs, and
 `split.varying` computes `want` from `have` followed by `split.prepared`. Both
 are ordinary kernels: `cpp_source`, `cpp_header`, `cpp_entry` and its R and
-WebAssembly bindings, `prepare`, [`extract`](@ref) and
+WebAssembly bindings, `prepare`, [`extract`](@ref ReactiveKernels.extract) and
 `ReactiveKernels.record_input` take them. `split.data` is `nothing` when there
 is nothing to prepare.
 

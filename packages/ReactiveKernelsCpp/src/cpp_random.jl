@@ -1,4 +1,4 @@
-# The random primitives of `src/random.jl` in emitted C++. The Threefry2x32
+# The random primitives of `../../src/random.jl` in emitted C++. The Threefry2x32
 # block is Random123's (D. E. Shaw Research, `include/Random123/threefry.h`):
 # its rotation constants, key-schedule parity and key injections, written out
 # for 20 rounds with 32-bit unsigned arithmetic only, so the source needs

@@ -1,6 +1,6 @@
 module CppGroupedSumTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: _grouped_sum
 
 # `_grouped_sum` is the optional sum producer of a port that also has a direct

@@ -2,8 +2,8 @@ module CppLibraryTests
 # `cpp_library`: from the text of `cpp_source` to a loaded library, with Enzyme's
 # pass for a source that differentiates (src/cpp_library.jl). The gradients of
 # the other C++ test files are built with it too.
-using ReactiveKernels, Test, Libdl
-include("cpp_test_helpers.jl")
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel energy_model(s::Float64, x::Vector{Float64}) = begin
     energy = 0.5 * s * sum(abs2, x)

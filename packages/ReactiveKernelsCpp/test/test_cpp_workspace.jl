@@ -13,7 +13,7 @@ module CppWorkspaceTests
 # workspace's own of `-enzyme-pool-allocations=caller` (libEnzyme `58f5a678`
 # or later), which the exported C checks also cover where `RK_CPP_CBE` names
 # llvm-cbe.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import Eigen_jll
 const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 

@@ -1,6 +1,6 @@
 module CppCalledFunctionsTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # The portable runtime emits a called source body once, as a C++ function of
@@ -212,7 +212,7 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
     functions = [m.captures[1] for m in eachmatch(r"^static double (rk_\w+)\(rk_cpp::context& rk_context"m, src)]
     @test count(functions[1] * "(rk_context, ", src) == 2
     @test count(functions[2] * "(rk_context, ", src) == 3
-    @test !occursin("RK_CPP_INLINE_LAMBDA -> double {\n  " * ReactiveKernels._cpp_error_check("double{}") * "\n  auto rk_x", src)
+    @test !occursin("RK_CPP_INLINE_LAMBDA -> double {\n  " * ReactiveKernelsCpp._cpp_error_check("double{}") * "\n  auto rk_x", src)
     child = cpp_source(calls_child; want = :total, name = :calls_child, runtime = :portable)
     # The child kernel's plan and its recipe `lp`, each once, for two calls.
     # `lp`'s `log(1.0 + mu * mu)` is its stable form `log1p(mu * mu)`, a
@@ -239,7 +239,7 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
     unmarked = r"if \((?!RK_CPP_UNLIKELY\()[^\n]*\) \{? ?(?:rk_context|ctx)\.error = |if \((?:rk_context|ctx)\.error\) return"
     @test occursin(unmarked, "  if (x < 0) { ctx.error = 4; return R{}; }") &&
           occursin(unmarked, "if (rk_context.error) return double{};")
-    for s in (src, child, ReactiveKernels._cpp_portable_runtime())
+    for s in (src, child, ReactiveKernelsCpp._cpp_portable_runtime())
         @test !occursin(unmarked, s)
     end
     # The exception runtime is unchanged: it inlines each call.
@@ -248,7 +248,7 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
 end
 
 @testset "bodies equal up to a literal's type are distinct functions" begin
-    E = ReactiveKernels._CppEqual
+    E = ReactiveKernelsCpp._CppEqual
     @test E(0) != E(0.0)
     @test E(false) != E(0)
     @test E(:(x + 0)) != E(:(x + 0.0))

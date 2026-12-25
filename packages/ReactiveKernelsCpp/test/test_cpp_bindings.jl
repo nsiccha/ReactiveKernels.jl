@@ -10,7 +10,7 @@ module CppBindingsTests
 # - WebAssembly: RK_WASI_SYSROOT (a wasi-sysroot), clang-21, wasm-ld and Node;
 #   gradient entries also through RK_WASM_ENZYME_PLUGIN (else
 #   RK_CPP_ENZYME_PLUGIN). Results are compared with native Julia.
-using ReactiveKernels, Test, Libdl, SHA
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, SHA
 import Eigen_jll
 
 @kernel cb_density(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin

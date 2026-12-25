@@ -13,7 +13,7 @@ module CppLoweredHelpersTests
 # Each kernel is compiled and compared with the native `prepare` of the same
 # kernel, its errors with Julia's, and in the exception runtime the message.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError, LogExpFunctions
 
 const FORMS = Pair{Symbol,Any}[]

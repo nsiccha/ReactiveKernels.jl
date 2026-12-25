@@ -6,7 +6,7 @@ module CppCubeTests
 # errors included: a BoundsError is status 3 (`std::out_of_range`), a wrong shape
 # status 1 (`std::invalid_argument`).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 using ReactiveKernels.Procedures
 import Eigen_jll

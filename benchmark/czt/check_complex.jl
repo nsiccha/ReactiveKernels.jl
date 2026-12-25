@@ -1,5 +1,5 @@
 module CZTComplexChecks
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 
 @kernel powers(re::Float64, im_part::Float64, p::Float64) = begin
     z = complex(re, im_part)

@@ -8,7 +8,7 @@ module CppResultStorageTests
 # (docs/src/cpp-workspace.md). Peaks are measured by wrapping the shared
 # library's own `malloc`, `calloc` and `free`.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # An owned result: the call fills its own storage.

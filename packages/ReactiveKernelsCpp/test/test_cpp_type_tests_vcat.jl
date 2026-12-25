@@ -1,6 +1,6 @@
 module CppTypeTestsVcatTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # A branch that the operand types decide, and `vcat` of numerical scalars and

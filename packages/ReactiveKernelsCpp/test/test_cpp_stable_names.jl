@@ -1,6 +1,6 @@
 module CppStableNamesTests
 
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 using ReactiveKernels: cpp_source
 
 # A composed call whose typed formals the caller does not prove keeps a private
@@ -70,7 +70,7 @@ end
         push!(taken, candidate)
         candidate
     end
-    ctx, taken = ReactiveKernels._CppContext(), Set{String}()
+    ctx, taken = ReactiveKernelsCpp._CppContext(), Set{String}()
     reserve!(names...) = (push!(ctx.taken, names...); push!(taken, names...))
     # Names taken outside `_cpp_name!` before and between the minted ones, and
     # bases whose own names are another base's numbered names (`x_2`, `x_3`).
@@ -80,7 +80,7 @@ end
     minted = String[]
     for (i, name) in enumerate(sequence)
         i == 8 && reserve!("rk_argument_6", "rk_x_7")
-        push!(minted, ReactiveKernels._cpp_name!(ctx, name))
+        push!(minted, ReactiveKernelsCpp._cpp_name!(ctx, name))
         @test minted[end] == scanned!(taken, name)
     end
     @test allunique(minted)
@@ -90,12 +90,12 @@ end
 
     # 50,000 names of one base: the scan from 1 took minutes (1.25e9 lookups;
     # 20,000 names took 54 s on gordito), now about a tenth of a second.
-    ctx = ReactiveKernels._CppContext()
-    ReactiveKernels._cpp_name!(ctx, :argument)
+    ctx = ReactiveKernelsCpp._CppContext()
+    ReactiveKernelsCpp._cpp_name!(ctx, :argument)
     elapsed = @elapsed for _ in 2:50_000
-        ReactiveKernels._cpp_name!(ctx, :argument)
+        ReactiveKernelsCpp._cpp_name!(ctx, :argument)
     end
-    @test ReactiveKernels._cpp_name!(ctx, :argument) == "rk_argument_50001"
+    @test ReactiveKernelsCpp._cpp_name!(ctx, :argument) == "rk_argument_50001"
     @test elapsed < 10
 end
 

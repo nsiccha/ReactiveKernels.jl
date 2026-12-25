@@ -1,6 +1,6 @@
 module CppSharedHelpersTests
-using ReactiveKernels, DifferentiationInterface, Enzyme, Test, Libdl
-include("cpp_test_helpers.jl")
+using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Test, Libdl
+include("../../../test/cpp_test_helpers.jl")
 
 # Runtime ragged ranges, including empty groups. The same callable occurs
 # under different callers and after other calls that mint local names.

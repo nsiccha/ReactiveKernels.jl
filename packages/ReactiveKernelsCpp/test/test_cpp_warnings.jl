@@ -23,7 +23,7 @@ module CppWarningTests
 #   own value, `false` or `true`, is not left as a statement, which
 #   -Wunused-value reports (snag `cpp-source-short-3c8a3c38`).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 import AbstractFFTs
 using AbstractFFTs: rfft, irfft, fft
@@ -229,7 +229,7 @@ end
 
 @testset "emitted C++ compiles without a warning under -Wall -pedantic" begin
     @testset "a statement condition keeps one pair of parentheses" begin
-        bare = ReactiveKernels._cpp_statement_condition
+        bare = ReactiveKernelsCpp._cpp_statement_condition
         @test bare("(a == b)") == "a == b"
         @test bare("((a == b))") == "a == b"
         @test bare("(a) == (b)") == "(a) == (b)"
@@ -268,7 +268,7 @@ end
                 @test !occursin("[[maybe_unused]]", cpp_source(spec; want = :y, runtime))
             end
         end
-        marked = ReactiveKernels._cpp_mark_unread
+        marked = ReactiveKernelsCpp._cpp_mark_unread
         unchanged(code) = marked(code) == code
         @test marked("  auto rk_t = f(rk_x);\n  return rk_x;") == "  auto rk_t [[maybe_unused]] = f(rk_x);\n  return rk_x;"
         @test marked("auto&& rk_t = rk_x;") == "auto&& rk_t [[maybe_unused]] = rk_x;"

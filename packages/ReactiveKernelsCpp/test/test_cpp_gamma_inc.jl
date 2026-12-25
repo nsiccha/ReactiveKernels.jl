@@ -1,6 +1,6 @@
 module CppGammaIncTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions
 
 @kernel incomplete(a::Float64, z::Float64) = begin

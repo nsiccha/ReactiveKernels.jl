@@ -12,7 +12,7 @@ module CppInt128Tests
 # wasm32 a 128-bit one calls compiler-rt's `__multi3`, which a link against
 # wasi-libc alone lacks (the WebAssembly items of `test_cpp_fft.jl`).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, cpp_entry, CppEmissionError
 
 # Whether `labels` span few enough values for a dense table. The range is

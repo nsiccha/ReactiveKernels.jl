@@ -1,6 +1,6 @@
 module CppViewTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # `view(v, a:b)` of a vector in C++ (snag `rkppl-portable-c-480e6ade`): a
@@ -123,11 +123,11 @@ function require_nonempty(x)
     nothing
 end
 ReactiveKernels.input_check!(checked_total, :x, require_nonempty, :x)
-function ReactiveKernels._cpp_external_call(ctx, ::typeof(require_nonempty), args)
-    x = ReactiveKernels._cpp_value(ctx, only(args))
-    ReactiveKernels._cpp_guard!(ctx, "rk_cpp::length($(x.code)) == 0", 1,
+function ReactiveKernelsCpp._cpp_external_call(ctx, ::typeof(require_nonempty), args)
+    x = ReactiveKernelsCpp._cpp_value(ctx, only(args))
+    ReactiveKernelsCpp._cpp_guard!(ctx, "rk_cpp::length($(x.code)) == 0", 1,
         "std::invalid_argument(\"an empty vector\")")
-    ReactiveKernels._CppValue("", Nothing)
+    ReactiveKernelsCpp._CppValue("", Nothing)
 end
 
 # `x[idx]` at a vector of integer positions (snag `rkppl-cpp-source-b9316b01`):

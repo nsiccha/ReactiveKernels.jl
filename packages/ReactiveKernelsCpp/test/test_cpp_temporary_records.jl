@@ -12,7 +12,7 @@ module CppTemporaryRecordsTests
 # Enzyme plugin. A matrix-vector product (`t[1] * b`) emits the matvec
 # runtime, which includes Eigen's headers by default (`test_cpp_matvec.jl`).
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 import Eigen_jll
 

@@ -7,7 +7,7 @@ module CppLoopStorageTests
 # at a few iterations and at many; the many-iteration call may allocate more
 # calls, never more live storage beyond its output.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 
 # An array local an authored `while` loop rebinds every iteration.

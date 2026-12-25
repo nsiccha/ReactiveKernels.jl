@@ -1,6 +1,6 @@
 module CppNothingArgumentsTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
 
 # A recorded helper whose formal holds `nothing`, in C++ (snag

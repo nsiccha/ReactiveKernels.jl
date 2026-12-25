@@ -1,5 +1,5 @@
 module CppAggregateTests
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 include("fixtures/cpp_aggregate_kernels.jl")
 
 @kernel mixed_ownership(x::Vector{Float64}) = begin

@@ -1,7 +1,8 @@
 module CppCumulativeTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
-using ReactiveKernels: cpp_source, _cpp_type
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
+using ReactiveKernels: cpp_source
+using ReactiveKernelsCpp: _cpp_type
 
 const TYPES = (Float32, Float64, Int32, Int64, UInt32, UInt64, Bool)
 const RUNTIMES = (:portable, :exceptions)

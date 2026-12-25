@@ -8,7 +8,7 @@ module CppSummaryOperationsTests
 # of records. Each emitted kernel is compiled and compared with the native
 # `prepare` of the same kernel, its errors with Julia's.
 
-using ReactiveKernels, Test, Libdl, Statistics
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Statistics
 using ReactiveKernels: cpp_source, cpp_entry, CppEmissionError
 
 # Every kernel takes a vector `x` of numbers, `n` and positions `k`, and gives

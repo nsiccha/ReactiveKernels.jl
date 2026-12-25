@@ -1,5 +1,5 @@
 module ChineseRestaurantProcessTests
-using Test, Libdl, ReactiveKernels
+using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 import ReactiveKernelsJS
 using ReactiveKernels: js_source, js_run
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:

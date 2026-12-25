@@ -12,12 +12,12 @@ module ProcedureCppTests
 # The compiler is `CXX`, or else `g++` or `clang++` from `PATH`. `CXXFLAGS`
 # adds options, for example `-fsanitize=address,undefined`.
 
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 using ReactiveKernels.Procedures
-using ReactiveKernels.ProceduresCpp
+using ReactiveKernelsCpp.ProceduresCpp
 using Test
 
-include("procedure_cases.jl")
+include("../../../test/procedure_cases.jl")
 
 const V, M = Vector{Float64}, Matrix{Float64}
 const State = NamedTuple{(:q, :h),Tuple{V,Float64}}
@@ -170,8 +170,8 @@ function run_function(k, p::Procedure)
 end
 
 program(procedures) = join([
-    ReactiveKernels._cpp_portable_runtime(), ReactiveKernels._cpp_portable_matrix_runtime(),
-    ReactiveKernels._cpp_cube_runtime(true), cpp_prelude(),
+    ReactiveKernelsCpp._cpp_portable_runtime(), ReactiveKernelsCpp._cpp_portable_matrix_runtime(),
+    ReactiveKernelsCpp._cpp_cube_runtime(true), cpp_prelude(),
     CPP_FUNCTIONS, PROGRAM_HEAD,
     (cpp_function(p; name = "procedure_$k") * run_function(k, p) for (k, p) in enumerate(procedures))...,
     """

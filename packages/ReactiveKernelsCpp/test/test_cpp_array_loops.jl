@@ -7,7 +7,7 @@ module CppArrayLoopTests
 # copies. Most kernels here are ones where something could: an operand that
 # writes the sliced array, or that shares the destination's storage.
 
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 import Enzyme, Libdl
 using ReactiveKernels: cpp_library, cpp_library_tools, cpp_source
 

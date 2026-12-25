@@ -1,6 +1,6 @@
 module CppBroadcastTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: cpp_source
 
 @kernel shift(x::Vector{Float64}, delta::Float64) = begin
