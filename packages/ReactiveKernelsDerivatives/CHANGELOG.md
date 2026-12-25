@@ -7,6 +7,10 @@
   (`effect[group[i]]`), and share work, which runs only if the plate has a cell. A
   plate that no gradient flows through can be any plate. In the others a cell's own
   lazy branch, an entry of a matrix, a plate inside a cell and rows are refused.
+- `sum(x)` of an array that a loop fills is added up in that loop, and the array is
+  not made if nothing else reads it. The last digits of such a sum can change.
+- A loop over the entries of `X * q`: how many passes it makes does not depend on the
+  values in `q`.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

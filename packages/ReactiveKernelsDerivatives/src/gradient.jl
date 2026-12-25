@@ -34,6 +34,11 @@ data. So is that of a `scan`, whose carry and output are numbers. A loop whose
 number of passes depends on `active`, a `while` loop, `break` and a scan's `history`
 are refused.
 
+The sum of an array that a loop fills is added up in that loop, in order. `sum` of an
+array adds in another order, so the last digits of the value can differ from the
+kernel's. Where the terms cancel, these are the last digits of the terms, not of their
+sum.
+
 A plate that no gradient flows through can be any plate. In the others a cell can
 decide a branch for itself if no gradient flows through the branch and Julia proves
 that neither side throws, as for arithmetic and comparisons; what it proves can

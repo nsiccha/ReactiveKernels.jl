@@ -130,6 +130,10 @@ show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted 
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
     args = Any[whole!(b, a) for a in args]
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
+    if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol
+        total = sum_in_the_loop!(b, only(args))
+        total === nothing || return total
+    end
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)

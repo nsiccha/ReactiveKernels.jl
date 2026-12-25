@@ -591,3 +591,5 @@ end
         @test x_bar !== u_bar
     end
 end
+
+include("loop_sums.jl")

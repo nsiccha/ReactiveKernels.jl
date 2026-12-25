@@ -50,5 +50,6 @@ include("calls.jl")
 include("laws.jl")
 include("gradient.jl")
 include("plates.jl")
+include("loop_sums.jl")
 
 end

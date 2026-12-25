@@ -458,6 +458,7 @@ function size_reads_active(b::Builder, a, seen)
     is_array(b.types[a]) || return reads_active(b, a, seen)
     (s.dotted || any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes))) && return sizes(s.args)
     s.f === getindex && return sizes(s.args[2:end])
+    any(f -> f === s.f, (*, +, -, /)) && return sizes(x for x in s.args if is_array(atom_type(b, x)))
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
     any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
         any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
