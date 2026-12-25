@@ -352,6 +352,35 @@ end
         level
     end
 end
+@kernel assigned_in_branch(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            if y[t] > 0
+                s += q[1] * y[t]
+            end
+        end
+        s
+    end
+end
+# Names set in the arms, one of which throws, and a check in every pass.
+@kernel checks_in_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        s, last_one = 0.0, q[2]
+        for t in eachindex(y)
+            y[t] < 5 || throw(DomainError(y[t], "too large"))
+            if y[t] > 0
+                last_one = q[1] * y[t] * last_one
+            elseif y[t] < -4
+                error("too small")
+            else
+                s -= last_one^2
+            end
+            y[t] == 4 && error("four")
+        end
+        s + last_one
+    end
+end
 # A branch reads an entry that no later pass changes.
 @kernel branch_reads_earlier(q::V, y::V) = begin
     lp::Float64 = begin
@@ -416,6 +445,14 @@ end
         s = sum(x .* q)
         x[1] = q[2]
         s + sum(x)
+    end
+end
+@kernel shares_after_branch(q::V, c::Bool) = begin
+    lp::Float64 = begin
+        x, y = zeros(2), ones(2)
+        v = c ? x : y
+        x[1] = q[1]
+        sum(v)
     end
 end
 @kernel shares_memory(q::V) = begin
@@ -557,17 +594,6 @@ end
         sum(x)
     end
 end
-@kernel assigned_in_branch(q::V, y::V) = begin
-    lp::Float64 = begin
-        s = 0.0
-        for t in eachindex(y)
-            if y[t] > 0
-                s += q[1] * y[t]
-            end
-        end
-        s
-    end
-end
 @kernel write_in_branch(q::V, y::V) = begin
     lp::Float64 = begin
         x = zeros(length(y))
@@ -652,6 +678,10 @@ const LOOPS = [
     (LK.inner_runs_again, :y, n -> ([0.3, -0.4], series(n))),
     (LK.branch_in_loop, :q, n -> ([0.3, 0.4], series(n))),
     (LK.branch_in_loop, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.assigned_in_branch, :q, n -> ([0.3], series(n))),
+    (LK.assigned_in_branch, :y, n -> ([0.3], series(n))),
+    (LK.checks_in_loop, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.checks_in_loop, :y, n -> ([0.3, 0.4], series(n))),
     (LK.branch_reads_earlier, :q, n -> ([0.3, 0.4], series(n))),
     (LK.scan_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
     (LK.scan_ar1, :z, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
@@ -672,6 +702,9 @@ end
 near(a, b, tolerance) = all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
 bytes_of(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
 
+# The core makes every array anew where a branch gives several names and one arm
+# always throws, also in a kernel written that way by hand.
+const NOT_REUSED = (LK.checks_in_loop,)
 @testset "loops: $(kernel.want_names[1]) of $k, in $active" for (k, (kernel, active, inputs)) in enumerate(LOOPS)
     ours = prepare(gradient_kernel(kernel; active, want = :lp))
     density = prepare(extract(kernel; want = :lp))
@@ -688,7 +721,7 @@ bytes_of(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
         # The core takes `log(exp(x))` as `x` in one of the two programs only.
         again, slopes = reused(args...)
         @test near(again, value, 1e-13) && near(slopes, slope, 1e-12)
-        @test bytes_of(reused, args) == 0
+        @test bytes_of(reused, args) == 0 broken = kernel in NOT_REUSED
     end
 end
 
@@ -759,7 +792,7 @@ end
     @test occursin("number of passes depends", message(LK.counted_by_input))
     @test occursin("number of passes depends", message(LK.chosen_by_input))
     @test occursin("number of passes depends", message(LK.counts_entries))
-    for kernel in (LK.skips, LK.carried_array, LK.assigned_in_branch, LK.write_in_branch, LK.loop_in_branch)
+    for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
         @test message(kernel) != "nothing"
     end
     @testset "what a write has changed" for (kernel, active) in ((LK.written_around_the_sum, :q), (LK.branch_reads_changed, :q),
@@ -768,4 +801,16 @@ end
         @test occursin("written over", message(kernel, active))
     end
     @test occursin("another value may share", message(LK.shares_memory))
+    @test occursin("another value may share", message(LK.shares_after_branch))
+end
+
+@testset "loops: a check in a pass" begin
+    for active in (:q, :y), want in ((:lp, Symbol(active, :_bar)), Symbol(active, :_bar), :lp)
+        slope = prepare(gradient_kernel(LK.checks_in_loop; active); want)
+        slope([0.3, 0.4], [1.0, -1.0])
+        slope([0.3, 0.4], Float64[])
+        @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0, -1.0])
+        @test_throws ErrorException slope([0.3, 0.4], [1.0, 4.0, -1.0])
+        @test_throws ErrorException slope([0.3, 0.4], [-5.0, -1.0])
+    end
 end

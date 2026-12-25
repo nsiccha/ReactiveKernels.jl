@@ -36,6 +36,8 @@ struct Inside
     loop::Union{Loop,Nothing}
     rewritten::Set{Symbol}
 end
+inside_arm(w, s::Choice, block::Block) = w.inside === nothing ? nothing :
+    Inside(w.inside.shadows, names_made(block.steps), block.steps, w.inside.depth + 1, nothing, written_after(w.inside, s))
 "The arrays that are written into once `step` has run, also by a later pass of a loop around it."
 function written_after(inside::Inside, step)
     at = findfirst(s -> s === step, inside.forward)

@@ -114,7 +114,6 @@ names_made(steps) = Set{Symbol}(n for s in steps for n in results_of(s))
 
 # --- from the author's source ------------------------------------------------------
 
-const UPDATES = Dict(:(+=) => :+, :(-=) => :-, :(*=) => :*, :(/=) => :/, :(^=) => :^)
 is_entry(x) = Meta.isexpr(x, :ref) || Meta.isexpr(x, :(::), 2) && is_entry(x.args[1])
 
 "Whether a statement repeats or writes into an array, so that it has to be a `Region`."
@@ -122,7 +121,7 @@ has_loop(x) = false
 function has_loop(x::Expr)
     x.head in (:quote, :inert, :->, :function) && return false
     x.head in (:for, :while) && return true
-    (x.head === :(=) || haskey(UPDATES, x.head)) && is_entry(x.args[1]) && return true
+    (x.head === :(=) || updates(x.head) !== nothing) && is_entry(x.args[1]) && return true
     any(has_loop, x.args)
 end
 
@@ -131,11 +130,18 @@ function region!(b::Builder, s::Scope, source, count::Int, bases)
     region_of!(b, bases) do inner
         inner.apart = true
         lines = Meta.isexpr(source, :block) ? filter(a -> !(a isa LineNumberNode), source.args) : Any[source]
-        foreach(a -> lower!(inner, s, a), lines[1:end-1])
-        count == 1 && return Any[lower!(inner, s, last(lines))]
+        count == 1 && return Any[lower!(inner, s, source)]
+        check = lower_statement!(inner, s, Expr(:block, lines[1:end-1]...))
+        never(b, check) && return Any[check for _ in 1:count]
         Meta.isexpr(last(lines), :tuple, count) || refuse("one expression with several results")
-        Any[lower!(inner, s, a) for a in last(lines).args]
+        Any[checked!(inner, lower!(inner, s, a), check) for a in last(lines).args]
     end
+end
+
+# What an arm of a branch may do so far: compute.
+function only_computes(steps)
+    isempty(stored_arrays(steps)) || refuse("a write into an array inside a branch")
+    any(a -> a isa Loop, steps) && refuse("a loop inside a branch")
 end
 
 "What `fill` writes into a builder of its own, as one region of `b`."
@@ -143,13 +149,6 @@ function region_of!(fill, b::Builder, bases)
     inner = nested(b)
     results = fill(inner)
     results = Any[sized!(inner, a, inner.sizes) for a in results]
-    each_step(inner.steps) do s
-        s isa Choice || return
-        for arm in (s.yes, s.no)
-            isempty(stored_arrays(arm.steps)) || refuse("a write into an array inside a branch")
-            any(a -> a isa Loop, arm.steps) && refuse("a loop inside a branch")
-        end
-    end
     names = Symbol[]
     for (base, a) in zip(bases, results)
         name = fresh!(b, base)
@@ -174,7 +173,7 @@ end
 assigned_names!(names, x) = names
 function assigned_names!(names, x::Expr)
     x.head in (:->, :function, :quote, :generator, :comprehension) && return names
-    if x.head === :(=) || haskey(UPDATES, x.head)
+    if x.head === :(=) || updates(x.head) !== nothing
         for target in (Meta.isexpr(x.args[1], :tuple) ? x.args[1].args : x.args[1:1])
             name = bound_name(target)
             name === nothing || name in names || push!(names, name)
@@ -212,6 +211,8 @@ function restore!(b::Builder, (saved, steps))
     forget!(b.calls)
 end
 
+# Returns the check of its passes, as `lower_statement!` does: one value for all of
+# them, which has none before the first.
 function lower_loop!(b::Builder, s::Scope, ex::Expr)
     ex.head === :while && refuse("a `while` loop: how many passes run has to be known before the loop starts")
     ex.head === :for || refuse("a loop (`", ex.head, "`)")
@@ -231,19 +232,19 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         a isa Unreadable && refuse("`", n, "` ", a.why)
     end
     passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
-    finals = loop!(b, passes, carried, seeds) do inner, position, inside
+    finals = loop!(b, passes, [carried; :check], [seeds; nothing]) do inner, position, inside
         scope = copy(s)
         foreach((n, a) -> scope.names[n] = a, carried, inside)
         foreach(n -> scope.names[n] = NOT_SET, own)
         bind!(inner, scope, position)
-        lower!(inner, scope, body)
+        check = lower_statement!(inner, scope, body)
         for n in carried
             scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
         end
-        Any[scope.names[n] for n in carried]
+        Any[Any[scope.names[n] for n in carried]; check]
     end
     foreach((n, a) -> s.names[n] = a, carried, finals)
-    nothing
+    last(finals)
 end
 
 """
@@ -292,17 +293,20 @@ function loop!(body, b::Builder, passes, bases, seeds)
         end
         isempty(inner.sizes) || refuse("a loop with elementwise expressions over several arrays")
         leaves_loop!(b, inner.steps, Set{Symbol}((position, inside...)), passes)
-        seeds = Any[start!(b, T, a) for (T, a) in zip(types, seeds)]
-        finals = Symbol[]
-        for (n, T, moves) in zip(bases, types, active)
+        # What is `nothing` after every pass need not be carried.
+        gone = isempty(next) || last(next) !== nothing || types[end] !== Nothing ? 0 : 1
+        foreach(list -> resize!(list, length(next) - gone), gone == 0 ? () : (inside, next))
+        seeds = Any[start!(b, T, a) for (T, a, _) in zip(types, seeds, inside)]
+        finals = Any[]
+        for (n, T, moves, _) in zip(bases, types, active, inside)
             name = fresh!(b, n)
             b.types[name] = T
             moves && push!(b.active, name)
             push!(finals, name)
         end
-        push!(b.steps, Loop(position, passes, inside, seeds, finals, Block(inner.steps, next), Tuple{Symbol,Symbol}[], nothing))
+        push!(b.steps, Loop(position, passes, inside, seeds, Symbol[finals...], Block(inner.steps, next), Tuple{Symbol,Symbol}[], nothing))
         made_by!(b, last(b.steps))
-        return finals
+        return gone == 0 ? finals : push!(finals, nothing)
     end
     refuse("a loop whose values have no type that stays the same")
 end
@@ -457,7 +461,8 @@ function lower_store!(b::Builder, s::Scope, target, source)
         refuse("a write into `", target.args[1], "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
     for (other, d) in b.definitions
         # A view shares its memory, and what it shows changes with this write.
-        reads = d isa Statement ? array in d.args : d isa Written && array in names_read((d,))
+        reads = d isa Statement ? array in d.args : d isa Written ? array in names_read((d,)) :
+            d isa Choice && any(arm -> array in arm.results, (d.yes, d.no))
         reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY))) &&
             refuse("a write into `", target.args[1], "`, which another value may share")
     end
