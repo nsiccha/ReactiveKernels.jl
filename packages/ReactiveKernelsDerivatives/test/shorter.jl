@@ -226,6 +226,9 @@ end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
+@kernel pair_of_numbers(q::V, y::V) = begin
+    lp = logaddexp(q[1], q[2]) + sum(y .* q[1])
+end
 @kernel two_results(q::V, y::V, flag::Bool) = begin
     lp = begin
         if flag
@@ -550,4 +553,11 @@ end
     end
     # One check is enough, around the last product.
     @test count("unless_empty", source_of(gradient_kernel(Shorter.by_chain; active = :q))) <= 2
+end
+
+@testset "logaddexp of two numbers, in JavaScript and in the form that runs on a GPU" begin
+    g = gradient_kernel(Shorter.pair_of_numbers; active = :q)
+    for q in ([0.3, -1.2], [-1.2, 0.3], [2.0, 2.0], [800.0, 0.0])
+        @test agree_elsewhere(g, q, [1.0, 0.5])
+    end
 end
