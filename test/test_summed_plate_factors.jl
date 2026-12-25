@@ -1085,4 +1085,57 @@ end
     @test _factored(k)
 end
 
+# A cell that is one block, with a line that nothing reads. Julia runs the
+# line, and so does the kernel's own loop: with a negative `y` both throw. The
+# factored loop bound the name and left the line out, so with the rewrites on
+# the kernel returned 0.375 for the data below (measured on 0.2.342).
+@kernel block_unread_root(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(yi * q[1])
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+_unread_root(a) = sqrt(a)
+@kernel block_unread_call(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = _unread_root(yi * q[1])
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# The same block with a line that cannot throw.
+@kernel block_unread_product(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = yi * q[1]
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+
+@testset "the factored sum keeps a block's unread line that throws" begin
+    y, q = [0.5, -1.0, 2.0], [1.5, 0.25]
+    positive = abs.(y)
+    @testset "$name" for (name, spec) in (("sqrt", block_unread_root),
+                                          ("a function of the author's", block_unread_call))
+        k = prepare(spec)
+        literal = prepare(spec; simplify = false)
+        @test_throws DomainError k(y, q)
+        @test_throws DomainError literal(y, q)
+        # The shared factor still leaves the sum.
+        @test _factored(k)
+        @test k(positive, q) ≈ literal(positive, q) ≈ 0.25 * sum(positive)
+        @test k(Float64[], q) == literal(Float64[], q) == 0.0
+    end
+    k = prepare(block_unread_product)
+    @test _factored(k)
+    @test k(y, q) ≈ prepare(block_unread_product; simplify = false)(y, q) ≈ 0.375
+end
+
 end

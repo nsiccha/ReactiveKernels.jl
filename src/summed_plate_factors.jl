@@ -246,9 +246,11 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         # value reads it. A name it assigns stays out of `env`, so a read of
         # it after the block aborts the pass.
         inner = length(statements) == 1 ? env : copy(env)
-        for s in statements[1:end-1]
+        for (k, s) in enumerate(statements[1:end-1])
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || throw(_SPFAbort())
-            inner[s.args[1]] = _spf_term(s.args[2], inner, ctx)
+            term = _spf_term(s.args[2], inner, ctx)
+            inner[s.args[1]] = term
+            _spf_read_later(s.args[1], statements, k) || _spf_unread!(ctx, term)
         end
         return _spf_term(statements[end], inner, ctx)
     elseif head === :let
@@ -503,13 +505,38 @@ function _spf_let(e::Expr, env, ctx)
     list = Meta.isexpr(bindings, :block) ? Any[b for b in bindings.args if !(b isa LineNumberNode)] :
         Any[bindings]
     inner = copy(env)
-    for b in list
+    for (k, b) in enumerate(list)
         Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || throw(_SPFAbort())
         term = _spf_term(b.args[2], inner, ctx)
         # A name in a context that is not algebra reads its value as written.
         inner[b.args[1]] = term
+        _spf_read_later(b.args[1], Any[list; Any[e.args[2]]], k) || _spf_unread!(ctx, term)
     end
     _spf_term(e.args[2], inner, ctx)
+end
+
+# Whether anything after statement `k` reads `name` before assigning it again.
+# The left side of a later assignment writes the name and does not read it.
+function _spf_read_later(name::Symbol, statements, k::Int)
+    for s in @view statements[k+1:end]
+        assigned = Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol
+        name in _spf_names!(Set{Symbol}(), assigned ? s.args[2] : s) && return true
+        assigned && s.args[1] === name && return false
+    end
+    false
+end
+# A name of a block or `let` that nothing reads. Julia still computes its
+# value, which may throw: `t = sqrt(y)` in a cell with a negative `y`. Bound
+# to its term and then left out, the line was lost from the factored loop, and
+# the kernel returned a number where its own loop throws. Every cell keeps the
+# value instead, as it keeps an operand that a decided `ifelse` does not use
+# (`ctx.effects`), and Julia removes it where it cannot throw. Code that a cell
+# evaluates only under a condition cannot be kept for every cell: such a cell
+# stays as written.
+function _spf_unread!(ctx::_SPFCtx, term::_SPFTerm)
+    ctx.guarded == 0 || throw(_SPFAbort())
+    push!(ctx.effects, term.orig)
+    nothing
 end
 
 # A plate cell's read of an argument at its index: one local per distinct read,
