@@ -105,6 +105,15 @@ end
     return total
 end
 
+# The functions multiply each entry, so they take the entries (`sum(M)` alone is prepared).
+@kernel raw_scaled(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
+    scores = plate(matrices) do M
+        sum(a .* M)
+    end
+    total = sum(scores)
+    return total
+end
+
 @kernel raw_score(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
     scores = plate(matrices) do M
         a * matrix_score(M)
@@ -347,7 +356,7 @@ end
         # both physical storage and the size of the differentiated program.
         mktempdir() do dir
             write(joinpath(dir, "raw.py"),
-                  jax_source(raw_total; have=(:a, :matrices), want=:total, data=(:matrices,),
+                  jax_source(raw_scaled; have=(:a, :matrices), want=:total, data=(:matrices,),
                              plate_layout=:groups))
             write(joinpath(dir, "packed.py"), src)
             write(joinpath(dir, "draw.py"), jax_source(packed_cells; have, want = :matrices, data))

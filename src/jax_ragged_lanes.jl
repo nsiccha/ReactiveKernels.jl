@@ -41,11 +41,13 @@ end
 # plans too, keeping only original scalar inputs available to the host. An arm
 # may use intermediate or live values; those never receive a data port.
 function _jax_lane_sources!(points, sources, body, ports, data, descend)
+    made = Dict{ValueId,Recipe}(canon_id(body.graph, only(r.outputs).id) => r
+                                for r in body.recipes if length(r.outputs) == 1)
     for r in body.recipes
         r.effectful && return false
         r.op isa _KernelSourceOp && _has_source(r) || continue
         push!(sources, r.source)
-        _jax_lane_points!(points, r, body.graph, ports, data)
+        _jax_lane_points!(points, r, body.graph, ports, data, made)
         branch = r.op.f
         descend && branch isa _KernelBranch || continue
         names = _recipe_source_names(r)
