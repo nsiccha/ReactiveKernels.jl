@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.338
+
+- **Added:** a kernel called in a kernel's text takes the arguments that Julia's own
+  call would: declared keywords (`child(x; s = 2)`, `child(x, s = 2)`, `child(x; s)`),
+  omitted defaults of positional and keyword arguments, and splats. On a straight line
+  the child's recipes still join the caller's graph, and an omitted default is a recipe
+  of it. A splat of a value (`child(both...)`) applies the child prepared once, as a
+  call in a lazy arm does. So does a call with a `do` block, as before, now also with
+  keywords and omitted defaults. These calls were refused with "nested KernelSpec call
+  arguments must be declared graph ports" or "require a positional-only boundary".
+  A `KernelSpec` called directly takes keywords too: `spec(x; s = 2)` is
+  `prepare(spec)(x; s = 2)`.
+- **Changed:** a call that the child cannot take is refused where it is written, in every
+  place of a statement, and the message names the kernel, the argument and the call to
+  write: "`child(v = x)` gives the keyword `v`, but the kernel `child` takes `v` by
+  position: write `child(x)`". In a lazy arm, a loop or a closure such a call was a
+  `MethodError` when it ran.
+
 ## 0.2.337
 
 - **Fixed:** `jax_source` of a kernel that calls `quantile`, or that gives a record

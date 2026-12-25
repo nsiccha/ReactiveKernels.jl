@@ -735,12 +735,12 @@ end
             return y
         end
         @test @inferred(prepare(nested_explicit_default)(2.0)) == 3.0
-        @test_throws ArgumentError begin
-            @kernel nested_missing_default() = begin
-                y::Float64 = nested_default()
-                return y
-            end
+        # An omitted default is the child's own, as in Julia.
+        @kernel nested_omitted_default() = begin
+            y::Float64 = nested_default()
+            return y
         end
+        @test @inferred(prepare(nested_omitted_default)()) == 2.0
     end
 
     @testset "a one-name tuple left side binds the first element" begin
