@@ -5,9 +5,8 @@
 # asked how it computes a call that the gradient flows through, and that is taken apart.
 #
 # The value beside the gradient is then the core's, bit for bit, but for `log1pexp` of one
-# number, also where the core puts it for something else, as for `log1p(-logistic(x))`.
-# There the value shares the slope's exponential (`softplus_number!`) and is at most 2
-# units in the last place from the exact one.
+# number, also written as `log1p(exp(x))`. There the value shares the slope's exponential
+# (`softplus_number!`) and is at most 2 units in the last place from the exact one.
 #
 # What the core computes this way does not depend on the kernel being prepared with
 # `simplify = false`: the density that comes with the gradient is this one then too.

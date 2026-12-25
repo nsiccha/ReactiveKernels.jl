@@ -326,11 +326,7 @@ end
         kernel = of(name, T)
         value, got = slope_of(name, T)(q, data...)
         own = only(prepare(extract(kernel; want = (:lp,)))(q, data...))
-        # These two add up `log1pexp` of single numbers, five and two of them. Each is at most 2
-        # units in the last place from the exact value, and the core's is not the same bits.
-        # All of them have one sign, so the sum has no larger share of errors than they have.
-        added = get(Dict(:in_loop => 5, :written_out => 2), name, 0)
-        @test name === :difference ? value ≈ own : added > 0 ? abs(value - own) <= 2added * eps(own) : value === own
+        @test name === :difference ? value ≈ own : value === own
         @test got isa Vector{T}
         haskey(slopes, name) && @test got ≈ T.(slopes[name]) rtol = 8eps(T)
         there = slope_of(name, T; simplify = false)(q, data...)
