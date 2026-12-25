@@ -348,6 +348,10 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     _jax_translation_only(v) && (ctx.locals[lhs] = v; return)
     v.T === Union{} && return
     h = ctx.host
+    # A truth value known while emitting stays known, as on the device. A local that a
+    # loop or branch assigns has a Python name by now (`_host_prepare!`): both paths set it.
+    _jax_known_truth(v) && !(haskey(ctx.locals, lhs) && ctx.locals[lhs].code in h.frame) &&
+        (ctx.locals[lhs] = v; return)
     listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T)
     # A local a loop grows stays a list whatever it is bound to: a fresh one.
     lhs in h.growing && !listed && _jax_is_array(v.T) &&

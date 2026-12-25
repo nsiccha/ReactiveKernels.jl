@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.333
+
+- **Fixed:** `jax_source` translates a branch on the type of what a function argument or a
+  local function returns, such as `B = f(M)` and then `if B isa AbstractMatrix`. It
+  translated the arm that Julia does not run as well, and refused the function when that
+  arm did not fit the value. 0.2.304 translated these branches and 0.2.325 did not.
+- **Fixed:** such a condition may also have a name (`matrix = B isa AbstractMatrix`), be
+  negated (`!(B isa AbstractMatrix)`) or hold a call that writes into its argument. Only
+  the arm that Julia runs is translated, in `prepare_data` too.
+
 ## 0.2.332
 
 - **Fixed:** `prepare_data` of a `jax_source` module takes an input declared as a
