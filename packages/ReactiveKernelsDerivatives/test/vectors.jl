@@ -745,14 +745,20 @@ vectors_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
 end
 vectors_near(a, b, tolerance) = size(a) == size(b) && all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
 vectors_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
+# Hidden Markov models once more where some logarithms are `-Inf`: nothing leads to state 2, or
+# each state leads only to itself and the next. By rows, `moves[j, i]` leads from i to j.
+const HIDDEN = (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.hmm_scan)
+vectors_leads(which, i, j) = which === :all || (which === :never ? j != 2 : j in (i, i + 1))
+vectors_shut(kernel, (q, y, moves), which) = (q, y, [vectors_leads(which, (kernel === VK.hmm_by_rows ? (j, i) : (i, j))...) ? moves[i, j] : -Inf
+    for i in axes(moves, 1), j in axes(moves, 2)])
 
 @testset "vectors: $(kernel.want_names[end]) of $k, in $active" for (k, (kernel, active, inputs)) in enumerate(VECTORS)
     ours = prepare(gradient_kernel(kernel; active, want = :lp))
     density = prepare(extract(kernel; want = :lp))
     enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)
     at = findfirst(==(active), kernel.have_names)
-    for n in (0, 1, 2, 7), m in (1, 3)
-        args = inputs(n, m)
+    for n in (0, 1, 2, 7), m in (1, 3), which in (kernel in HIDDEN && n > 1 && m > 1 ? (:all, :never, :forward) : (:all,))
+        args = which === :all ? inputs(n, m) : vectors_shut(kernel, inputs(n, m), which)
         value, slope = ours(args...)
         reference, slopes = enzyme(args...)
         @test vectors_near(value, reference, 1e-13) && vectors_near(slope, slopes, 1e-11)
