@@ -129,7 +129,9 @@ function over_axes!(w::Sweep, s, x, c)
     kind = axes_of(b, x)
     kind in (:none, result) && return c
     is_number(atom_type(b, c)) &&
-        return times!(b, eltype(b.types[x]), c, write!(b, size, s.name, kind === :column ? 2 : 1))
+        return let T = eltype(b.types[x]), count = write!(b, size, s.name, kind === :column ? 2 : 1)
+            counted!(b, T, times!(b, T, c, count), count)
+        end
     b.types[x] <: AbstractVector ? write!(b, row_sums, c) : b.types[x] <: RowVector ? write!(b, column_sums, c) :
         write!(b, kind === :column ? totals_of_rows : totals_of_columns, c)
 end

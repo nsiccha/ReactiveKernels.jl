@@ -478,7 +478,7 @@ struct Update
 end
 give_update!(w::Sweep, x, f, args...) =
     give_entry!(w, x, Update(GlobalRef(@__MODULE__, nameof(f))), Any[args...])
-updated(new, c::Update, args) = Expr(:call, c.f, new, args...)
+added(new, c::Update, args) = Expr(:call, c.f, new, args...)
 
 """
 What a use of the factor of `A` hands on. `through` is the `Update` of the factor's
@@ -489,14 +489,16 @@ struct FactorUpdate
     through::Tuple{Update,Vector{Any}}
     direct::Tuple{Symbol,Any,Any}       # :inverse, k, nothing or :square, s, x
 end
-updated(new, c::FactorUpdate, args) = updated(new, c.through...)
+added(new, c::FactorUpdate, args) = added(new, c.through...)
 
 "A new array that nothing else reads, as the cotangent of a whole matrix."
 struct Fresh
     expression::Any
     type::Type
 end
-updated(new, c::Fresh, args) = updated(new, Update(GlobalRef(@__MODULE__, :add_all!)), Any[c.expression])
+added(new, c::Fresh, args) = added(new, Update(GlobalRef(@__MODULE__, :add_all!)), Any[c.expression])
+
+is_update(::Union{Update,FactorUpdate,Fresh}) = true
 
 # What the cotangents of `x` are added to: one of them that is a new array, or an
 # array of zeros, or the sum of those that are whole. Takes the first out of `entries`.
@@ -508,10 +510,9 @@ function start_of_total(b::Builder, x::Symbol, whole, entries = nothing)
     if is_structured(T)
         zeros_ = Expr(:call, GlobalRef(Base, :zeros), Expr(:call, GlobalRef(Base, :eltype), x),
             Expr(:call, GlobalRef(Base, :size), x, 1), Expr(:call, GlobalRef(Base, :size), x, 2))
-        return whole === nothing ? zeros_ : updated(zeros_, Update(GlobalRef(@__MODULE__, :add_all!)), Any[whole])
+        return whole === nothing ? zeros_ : added(zeros_, Update(GlobalRef(@__MODULE__, :add_all!)), Any[whole])
     end
-    whole === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) :
-        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, whole))
+    whole === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) : computed_anew(b, x, whole)
 end
 total_type(T::Type) = is_structured(T) ? Matrix{eltype(T)} : T
 # The cotangent `c` of `x` as each arm of a branch hands it out: of one type.
@@ -697,10 +698,10 @@ function hand_back_unfactored!(w::Sweep, s::Statement)
         kind, factor, _ = c.direct
         kind === :inverse && (k = k === nothing ? factor : plus!(b, T, k, factor))
     end
-    k === nothing || (new = updated(new, Update(GlobalRef(@__MODULE__, :add_inverse!)), Any[s.name, k]))
+    k === nothing || (new = added(new, Update(GlobalRef(@__MODULE__, :add_inverse!)), Any[s.name, k]))
     for (c, _) in entries
         kind, factor, x = c.direct
-        kind === :square && (new = updated(new, Update(GlobalRef(@__MODULE__, :add_symmetric_square!)), Any[QuoteNode(uplo), factor, x]))
+        kind === :square && (new = added(new, Update(GlobalRef(@__MODULE__, :add_symmetric_square!)), Any[QuoteNode(uplo), factor, x]))
     end
     give_entry!(w, A, Fresh(new, Matrix{T}), Any[])
     true

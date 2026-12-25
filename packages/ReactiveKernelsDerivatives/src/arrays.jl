@@ -41,6 +41,20 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Int
     out
 end
 
+# The same for an entry that is there only if `runs`: one arm of a branch reads it.
+@inline add_if!(out::AbstractVector, runs::Bool, value::Number, index::Integer) =
+    runs ? add_at!(out, value, index) : out
+@inline add_if!(out::AbstractMatrix, runs::Bool, value::Number, i::Integer, j::Integer) =
+    runs ? add_at!(out, value, i, j) : out
+
+# `total`, a sum over `count` entries times something, where 0 entries give 0 whatever
+# that something is.
+@inline unless_empty(total, count) = ifelse(count == 0, zero(total), total)
+
+# The cotangent `c` of a branch's result times the slope an arm gave. What that arm does
+# not read has a slope of exactly 0 and gets 0, also where `c` is infinite.
+@inline scaled_slope(c, slope) = ifelse(iszero(slope), zero(c * slope), c * slope)
+
 # `value`, once the two arrays of an elementwise expression are known to have
 # one size. Julia also accepts an axis of length 1 there and repeats it. The
 # reverse does not, so this stops instead of giving a wrong gradient.

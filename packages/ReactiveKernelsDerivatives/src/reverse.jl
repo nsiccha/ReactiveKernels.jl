@@ -56,11 +56,47 @@ function times!(b::Builder, T::Type, c, p)
     p isa Number && p == -1 && return negative!(b, T, c)
     c isa Number && c == -1 && return negative!(b, T, p)
     (minus, c), (other, p) = unsigned(b, c), unsigned(b, p)
-    product = over_entries!(b, *, c, p)
+    product = undone(b, T, c, p)
+    product === nothing && (product = over_entries!(b, *, c, p))
     minus == other ? product : negative!(b, T, product)
 end
+# `(x / y) * y` is `x`, also where `y` is 0 or infinite and the product is `NaN`.
+# Where the value of the density is `NaN` too, its derivative can then be finite.
+function undone(b::Builder, T::Type, c, p)
+    for (quotient, y) in ((c, p), (p, c))
+        s, count = made_by(b, quotient), nothing
+        s !== nothing && s.f === unless_empty && ((total, count) = s.args; s = made_by(b, total))
+        s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y || continue
+        x = floating!(b, T, s.args[1])
+        return count === nothing ? x : counted!(b, T, x, count)
+    end
+    nothing
+end
+# `ifelse.(condition, x, y)` of the reverse with a side that is the number 0, as
+# `(condition, x, y)`. What it is multiplied by goes to the other side alone: a
+# derivative that is infinite where it is not chosen does not make `0 * Inf`.
+function selected(b::Builder, c)
+    s = made_by(b, c)
+    s !== nothing && s.f === ifelse && any(is_zero, s.args[2:3]) ? Tuple(s.args) : nothing
+end
+is_zero(x) = x isa Number && iszero(x)
+function select!(b::Builder, T::Type, condition, x, y)
+    # Both sides have one type. The 0 beside a name has that of the name's entries.
+    x isa Number && (x = number_type(b, T, y)(x))
+    y isa Number && (y = number_type(b, T, x)(y))
+    x isa Number && y isa Number && x === y ? x : over_entries!(b, ifelse, condition, x, y)
+end
+number_type(b::Builder, T::Type, x) = x isa Symbol && eltype(b.types[x]) <: AbstractFloat ? eltype(b.types[x]) : T
+
 plus!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) + Float64(p))
 function plus!(b::Builder, T::Type, c, p)
+    # The two sides of one `ifelse` meet again.
+    one, two = selected(b, c), selected(b, p)
+    if one !== nothing && two !== nothing && one[1] === two[1]
+        alike(x, y) = number_type(b, T, x) === number_type(b, T, y)
+        is_zero(one[3]) && is_zero(two[2]) && alike(one[2], two[3]) && return select!(b, T, one[1], one[2], two[3])
+        is_zero(one[2]) && is_zero(two[3]) && alike(two[2], one[3]) && return select!(b, T, one[1], two[2], one[3])
+    end
     (minus, x), (other, y) = unsigned(b, c), unsigned(b, p)
     other ? (minus ? negative!(b, T, over_entries!(b, +, x, y)) : over_entries!(b, -, x, y)) :
         minus ? over_entries!(b, -, y, x) : over_entries!(b, +, x, y)
@@ -98,6 +134,11 @@ function summed_product!(b::Builder, T::Type, x, y)
             leaves(n, rest) && return times!(b, T, summed_product!(b, T, rest, other), n)
         end
     end
+    # The density often has the sum of the squares already.
+    squares = x === y ? found(b, abs2, Any[x], true) : nothing
+    squares === nothing && x === y && (squares = found(b, ^, Any[x, 2], true))
+    total = squares === nothing ? nothing : found(b, sum, Any[squares], false)
+    total === nothing || return total
     all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, x, y))
 end
 
@@ -122,12 +163,13 @@ end
 
 # A function in an expression of the table: named there, a name of Base, or the
 # function itself.
-table_name(::Rule, x::GlobalRef) = x
 function table_name(rule::Rule, x::Function)
     mod, name = parentmodule(x), nameof(x)
     isdefined(mod, name) && getglobal(mod, name) === x || unknown(rule, x)
-    GlobalRef(mod, name)
+    table_name(rule, GlobalRef(mod, name))
 end
+# `logistic` branches, which keeps a loop from running several entries at a time.
+table_name(::Rule, x::GlobalRef) = named(x) === logistic ? GlobalRef(@__MODULE__, :softplus_slope) : x
 table_name(rule::Rule, x::Symbol) = isdefined(Base, x) ? GlobalRef(Base, x) : unknown(rule, x)
 table_name(rule::Rule, x) = unknown(rule, x)
 named(ref::GlobalRef) = getglobal(ref.mod, ref.name)
@@ -166,6 +208,13 @@ end
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
 function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     p isa Number && iszero(p) && return nothing
+    choice = selected(b, c)
+    if choice !== nothing
+        condition, x, y = choice
+        side = scaled!(b, T, is_zero(y) ? x : y, p, rule)
+        return side === nothing ? nothing :
+            is_zero(y) ? select!(b, T, condition, side, y) : select!(b, T, condition, x, side)
+    end
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
     end
@@ -190,6 +239,31 @@ function filled!(b::Builder, x, c)
     is_structured(atom_type(b, x)) ? write!(b, all_entries, x, c) : over_entries!(b, of_kind, x, c)
 end
 
+same_place(one, other) = isequal(map(atom_key, one), map(atom_key, other))
+
+# Whether a part is a call that adds to the whole array, and not a number for one place.
+is_update(c) = false
+
+# Parts for one place, such as `q[2]` read twice, are added up before they go there.
+function by_place(b::Builder, T::Type, entries)
+    places = Tuple{Any,Vector{Any}}[]
+    for (c, index) in entries
+        k = is_update(c) ? nothing : findfirst(((d, other),) -> !is_update(d) && same_place(other, index), places)
+        k === nothing ? push!(places, (c, index)) : (places[k] = (plus!(b, T, places[k][1], c), index))
+    end
+    places
+end
+
+# An expression for an array of the kind of `x` with the entries of `c` that no
+# other step holds. Arithmetic is written once more, and runs once if nothing
+# else reads `c`.
+function computed_anew(b::Builder, x::Symbol, c)
+    s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
+    s isa Statement && s.dotted && is_cheap(s.f) && b.types[c] == b.types[x] ?
+        spelled(b, s, Any[spelled(b, a) for a in s.args]) :
+        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, c))
+end
+
 # What has reached `x`, or `nothing`.
 function total!(w::Sweep, x::Symbol)
     b = w.b
@@ -201,8 +275,8 @@ function total!(w::Sweep, x::Symbol)
     # one expression.
     entries = copy(entries)
     new = start_of_total(b, x, sum_, entries)
-    for (c, index) in entries
-        new = updated(new, c, index)
+    for (c, index) in by_place(b, eltype(b.types[x]), entries)
+        new = added(new, c, index)
     end
     name = fresh!(b, string(x, "_bar"))
     b.types[name] = total_type(b.types[x])
@@ -210,8 +284,6 @@ function total!(w::Sweep, x::Symbol)
     push!(b.steps, Written(name, new, true))
     name
 end
-
-updated(new, c, index) = Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
 
 "Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
@@ -241,10 +313,8 @@ function entry_rule!(w::Sweep, s::Statement, c)
     T = eltype(b.types[s.name])
     if s.f === ifelse
         condition, x, y = s.args
-        c isa Number && (c = T(c))
-        nought = c isa Number ? zero(c) : over_entries!(b, zero, c)
-        is_active(b, x) && hand_entries!(w, s, x, over_entries!(b, ifelse, condition, c, nought))
-        is_active(b, y) && hand_entries!(w, s, y, over_entries!(b, ifelse, condition, nought, c))
+        is_active(b, x) && hand_entries!(w, s, x, select!(b, T, condition, c, 0))
+        is_active(b, y) && hand_entries!(w, s, y, select!(b, T, condition, 0, c))
         return
     end
     s.f === in_each && return hand_entries!(w, s, s.args[2], c)
@@ -259,17 +329,50 @@ function entry_rule!(w::Sweep, s::Statement, c)
     end
 end
 
-# A number that an elementwise step read for every entry collects all of them.
+# A number that the elementwise step `s` read for every entry collects all of them.
 hand_entries!(w::Sweep, s, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s, x, c)
     b = w.b
     is_array(b.types[s.name]) && (c = over_axes!(w, s, x, c))
     atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
-        c = is_array(atom_type(b, c)) ? summed!(b, eltype(b.types[x]), c) :
-            times!(b, eltype(b.types[x]), c, write!(b, length, size_name(b, s.name)))
+        T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))
+        c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, count)
+        c = counted!(b, T, c, count)
     end
     give!(w, x, c)
+end
+
+# `c`, which comes from `count` entries, as a number that is 0 when there are none.
+function counted!(b::Builder, T::Type, c, count)
+    zero_without_entries(b, c, count) && return c
+    minus, c = unsigned(b, c)
+    c = write!(b, unless_empty, c isa Number ? T(c) : c, count)
+    minus ? negative!(b, T, c) : c
+end
+# Whether it is by itself: a sum over these entries, or their number, times numbers in
+# the source. A factor that can be infinite makes it `NaN`, and so does a division by 0.
+zero_without_entries(b::Builder, c::Number, count) = iszero(c)
+function zero_without_entries(b::Builder, c, count)
+    c === count && return true
+    s = get(b.definitions, c, nothing)
+    s isa Statement && !s.dotted || return false
+    s.f in (sum, dot) && return rows(b, last(s.args)) === rows(b, only(b.definitions[count].args))
+    s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
+    s.f in (*, /) && length(s.args) == 2 || return false
+    known(x) = x isa Number && isfinite(x) && !iszero(x)
+    x, y = s.args
+    known(y) && zero_without_entries(b, x, count) || s.f === (*) && known(x) && zero_without_entries(b, y, count)
+end
+# The array that gives `x` its size. The elementwise steps of the reverse run over
+# arrays of one size, so any operand of theirs will do.
+function rows(b::Builder, x)
+    x isa Symbol || return x
+    x = size_name(b, x)
+    s = get(b.definitions, x, nothing)
+    s isa Statement && s.dotted && !(x in b.own) || return x
+    k = findfirst(a -> a isa Symbol && is_array(b.types[a]), s.args)
+    k === nothing ? x : rows(b, s.args[k])
 end
 
 # --- calls that take whole arrays ----------------------------------------------------------

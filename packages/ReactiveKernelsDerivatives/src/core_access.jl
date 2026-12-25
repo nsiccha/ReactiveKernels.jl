@@ -6,6 +6,12 @@
 const RK = ReactiveKernels
 const logsumexp = RK.LogExpFunctions.logsumexp
 using ReactiveKernels.ProceduresDevice: DeviceArray, WRONG_SHAPE, allocate, fail!
+using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic
+
+# `exp` of a number, written out where it is called, so that a loop with it can run
+# several entries at a time.
+const native_exp = RK._native_scalar_exp
+const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
 
 # In the form that runs on a GPU nothing throws: the call gets a number that
 # says what went wrong. Arrays there have no transposed product of their own.

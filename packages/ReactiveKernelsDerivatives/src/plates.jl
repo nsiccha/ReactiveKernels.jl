@@ -195,6 +195,7 @@ end
 # `value` for the cell that has `entry`: what is the same in every cell, as an
 # array with an entry for each.
 @inline in_each(entry, value) = value
+is_cheap(::typeof(in_each)) = true
 in_all_cells!(b::Builder, a::Each, like::Symbol) = a.name
 in_all_cells!(b::Builder, a, like::Symbol) = write!(b, in_each, like, a; dotted = true)
 
