@@ -36,11 +36,12 @@ function point(n, k; behind = 4096)
 end
 "The least length of the parameter vector for which the density is a finite number."
 function least_length(f, data; most = 3000)
+    last_one = nothing
     for n in 1:most
-        value = result_of(() -> Base.invokelatest(f, point(n, 1), data...))
-        value isa Exception || !isfinite(value) || return n
+        last_one = result_of(() -> Base.invokelatest(f, point(n, 1), data...))
+        last_one isa Exception || !isfinite(last_one) || return n
     end
-    error("no length up to $most gives a finite density")
+    error("no length up to $most gives a finite density; the last gave ", last_one isa Exception ? short(last_one) : last_one)
 end
 
 "The points at which the density and its differences are finite: inputs, value and differences."
@@ -61,7 +62,8 @@ function data_of(label, names)
     isempty(keys_of) && error("not in the registry")
     set = PDB.dataset(PDB.posterior(PDB.database(), first(keys_of)))
     bound = Base.invokelatest(All80Registry.REGISTRY[first(keys_of)].bind, PDB.load(set))
-    Any[haskey(bound, k) ? bound[k] : error("the registry has no `$k`") for k in names]
+    # The registry has truth values as a `BitVector`, which a kernel with a `Vector{Bool}` does not take.
+    Any[haskey(bound, k) ? (bound[k] isa BitArray ? Array(bound[k]) : bound[k]) : error("the registry has no `$k`") for k in names]
 end
 
 "One row for each point, with the keys of the scoreboard, or the reason why there is none."
