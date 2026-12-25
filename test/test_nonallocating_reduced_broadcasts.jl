@@ -112,7 +112,10 @@ end
     @testset "sums and products" begin
         k = rb_check(RB.reduced_whole, (:u, :x),
                      ((u, x), ([-0.2, 0.9, 0.1, 0.3, -0.6], x[1:4]), (u, Float64[])))
-        @test rb_views(k) == 3
+        # One sum of plain entries runs in a joined loop, and so does the call
+        # that the other sum repeats (`joined_loops.jl`).
+        @test rb_views(k) == 2
+        @test count("_joined_run!", string(code_expr(k))) == 2
     end
     @testset "extremes, and their error over no entries" begin
         k = rb_check(RB.reduced_extremes, (:u, :x), ((u, x), ([-0.4, 1.3], x[2:7])))

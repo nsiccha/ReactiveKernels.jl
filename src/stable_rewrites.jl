@@ -139,13 +139,20 @@ _cell_array_plain_operand(::_RwFn) = true
 # `c - f(x)` with `c` a literal one: the complement of a probability (the second
 # shape of a mean-precision Beta, `(1 - logistic(eta)) * kappa`) and of an
 # exponential (the cloglog link's `1 - exp(-exp(eta))`). `1 - logistic(x)` is
-# `logistic(-x)`, spelled `exp(-log1pexp(x))`: LogExpFunctions' `logistic`
-# computes `exp(x)` before it branches, so under an Enzyme release without
-# its rule its ordinary reverse is `0 * Inf = NaN` above x = 709
+# `logistic(-x)`, in the one exponential that cannot overflow: LogExpFunctions'
+# `logistic` computes `exp(x)` before it branches, so under an Enzyme release
+# without its rule its ordinary reverse is `0 * Inf = NaN` above x = 709
 # (`reactivekernels-use` §7ac), where this form's derivative stays finite.
+# `exp(-log1pexp(x))` says the same, 3.6 times slower and with 13 times the
+# rounding error.
 @_record_source @inline _rk_one_minus_of(c, f::F, x) where {F} = c - f(x)
 @_record_source @inline _rk_one_minus_of(c::Real, ::typeof(LogExpFunctions.logistic), x::Real) =
-    exp(-LogExpFunctions.log1pexp(convert(_rw_float(c, x), x)))
+    _rk_logistic_complement(convert(_rw_float(c, x), x))
+@_record_source @inline function _rk_logistic_complement(x)
+    upper = x >= 0
+    odds = exp(ifelse(upper, -x, x))
+    ifelse(upper, odds, one(odds)) / (one(odds) + odds)
+end
 @_record_source @inline _rk_one_minus_of(c::Real, ::_RwExp, x::Real) =
     -expm1(convert(_rw_float(c, x), x))
 
@@ -244,8 +251,10 @@ end
 @_record_source @inline _rk_div_by_unit_of(y::Real, c::Real, ::_RwExp, x::Real) =
     _rk_times_exp(y, -convert(_rw_float(c, x), x)) / c
 
+# The numbers whose exponential is a built-in float's: `exp(2)` is `exp(2.0)`.
+const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 # The parameter-only part of a rewritten division can run before a loop.
-# Only built-in floats have a pure, total reciprocal exponential: the generic
+# Only built-in floats and integers have a pure, total reciprocal exponential: the generic
 # method does no work, so a matrix or a user number keeps the original helper
 # at its original call site (including its exceptions and dispatch).
 # The lowering keeps this work inside the nonempty-plate guard. A cell reads
@@ -254,26 +263,26 @@ end
 # overflowed one is NaN, in a cell's value, and in reverse mode for an arm no
 # cell takes (a lazy denominator's, or a law's guard on its parameters).
 @_record_source @inline _rk_div_by_scale(f, x) = nothing
-@_record_source @inline _rk_div_by_scale(f::_RwExp, x::Base.IEEEFloat) = _rk_inv_of(f, x)
+@_record_source @inline _rk_div_by_scale(f::_RwExp, x::_RwPlainNumber) = _rk_inv_of(f, x)
 @_record_source @inline _rk_div_by_of(y, f, x, scale) = _rk_div_by_of(y, f, x)
-@_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
+@_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::_RwPlainNumber,
                                     scale::Base.IEEEFloat) = y * scale
 
 # A dotted division by one number's exponential (`y ./ exp(x)`) takes the two
 # equal factors of `_rk_times_exp` once for all entries. Each entry multiplies
 # by them as it would by its own, so its value is the same, and no copy of the
-# broadcast is needed for an overflowed reciprocal. Built-in floats only: for
+# broadcast is needed for an overflowed reciprocal. Built-in numbers only: for
 # any other `x` the part is `nothing` and the helper runs as it does without it.
 @_record_source @inline _rk_half_scale(f, x) = nothing
-@_record_source @inline _rk_half_scale(::_RwExp, x::Base.IEEEFloat) = exp(-x / 2)
+@_record_source @inline _rk_half_scale(::_RwExp, x::_RwPlainNumber) = exp(-float(x) / 2)
 @_record_source @inline _rk_div_by_half_of(y, f, x, half) = _rk_div_by_of(y, f, x)
-@_record_source @inline _rk_div_by_half_of(y::Real, ::_RwExp, x::Base.IEEEFloat,
+@_record_source @inline _rk_div_by_half_of(y::Real, ::_RwExp, x::_RwPlainNumber,
                                          half::Base.IEEEFloat) = y * half * half
 @_record_source @inline _rk_unit_half_scale(c, f, x) = nothing
-@_record_source @inline _rk_unit_half_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+@_record_source @inline _rk_unit_half_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
     exp(-convert(_rw_float(c, x), x) / 2)
 @_record_source @inline _rk_div_by_unit_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
-@_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::Base.IEEEFloat,
+@_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::_RwPlainNumber,
                                               half::Base.IEEEFloat) = y * half * half / c
 
 # A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
@@ -293,10 +302,10 @@ end
 # condition the loop never changes (`_plate_shared_branch`). Built-in floats
 # only.
 @_record_source @inline _rk_div_by_unit_scale(c, f, x) = nothing
-@_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+@_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
     _rk_finite_exp(-convert(_rw_float(c, x), x))
 @_record_source @inline _rk_div_by_finite_scale(f, x) = nothing
-@_record_source @inline _rk_div_by_finite_scale(::_RwExp, x::Base.IEEEFloat) = _rk_finite_exp(-x)
+@_record_source @inline _rk_div_by_finite_scale(::_RwExp, x::_RwPlainNumber) = _rk_finite_exp(-float(x))
 # `exp(t)` where it is finite: `log(floatmax)` itself may round up, so the
 # bound is strict, and a NaN `t` is not below it.
 @_record_source @inline _rk_finite_exp(t::Base.IEEEFloat) =
@@ -304,7 +313,7 @@ end
 # The reciprocal the cells of that copy read, for a unit division as
 # `_rk_div_by_scale` is for `_rk_div_by_of` (`_rw_part_value`).
 @_record_source @inline _rk_div_by_unit_inv(c, f, x) = nothing
-@_record_source @inline _rk_div_by_unit_inv(c::Real, ::_RwExp, x::Base.IEEEFloat) =
+@_record_source @inline _rk_div_by_unit_inv(c::Real, ::_RwExp, x::_RwPlainNumber) =
     exp(-convert(_rw_float(c, x), x))
 # Whether such a part selects the copy whose cells read it, and what they read.
 @_record_source @inline _rk_part_ok(part) = false
@@ -492,7 +501,7 @@ end
 # The helpers record their sources (`@_record_source`), so `jax_source`
 # translates the same stable forms native execution runs.
 const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p_neg_of, _rk_log_one_minus_of,
-    _rk_one_minus_of, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
+    _rk_one_minus_of, _rk_logistic_complement, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_unit_of,
     _rk_times_exp, _rk_div_by_scale, _rk_div_by_unit_inv, _rk_half_scale, _rk_div_by_half_of,
     _rk_unit_half_scale, _rk_div_by_unit_half_of, _rk_pow_of,
@@ -518,6 +527,9 @@ struct _RwLoop
     # A branch arm inside a plate cell: the plate whose copy where a part is
     # finite the arm's cells may read it (`_rw_arm_version`), or `nothing`.
     plate::Union{Nothing,_RwLoop}
+    # A plain `for`, as a scan's steps run in: only the two factors of a
+    # division by an exponential may be computed before it (`_rw_loop_half`).
+    halves::Bool
 end
 
 struct _RwContext
@@ -539,7 +551,12 @@ end
 # A loop or branch the walk is inside, where nothing can be computed once
 # before the cells: a plate loop's `available` names are readable before it.
 _rw_barrier(plate = nothing) =
-    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate)
+    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate, false)
+# A plain `for` over `ex`, whose steps may read what `env` holds before it and
+# the loop does not assign.
+_rw_plain_loop(ex, ctx, env) =
+    _RwLoop(setdiff(union(ctx.params, keys(env)), keys(_rw_count!(Dict{Symbol,Int}(), ex))),
+            Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], nothing, true)
 # The plate around a branch arm entered from `loops`: the innermost loop if it
 # is a plate, or the plate around the arm it is.
 _rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist ? l : l.plate)
@@ -1025,6 +1042,49 @@ _rw_emit(ctx::_RwContext, outer::_RwView, helper::Symbol, args...) = outer.broad
     Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), _rw_helper(helper),
          map(a -> _rw_dotted_operand(_rw_fresh(ctx, a)), args)...) :
     Expr(:call, _rw_helper(helper), map(a -> _rw_fresh(ctx, a), args)...)
+# A dotted call around the undotted `f(x)`, as `1 .- exp(s)`, reads one value.
+# Of a number, the stable form is computed once for all entries, as Julia
+# computes `exp(s)` once. Of a matrix, `f(x)` is the matrix function, whose
+# entries the call reads: the call stays as written. `before` and `after` are
+# the operands around `f(x)`, in the outer call and in the helper's.
+function _rw_emit_of(ctx::_RwContext, outer::_RwView, inner::_RwView, helper::Symbol,
+                     before, x, after; f = _rw_ref(inner.f), g = _rw_callable_ref(outer.f), authored = after)
+    ctx.parts && outer.broadcast && !inner.broadcast && g !== nothing ||
+        return _rw_emit(ctx, outer, helper, before..., f, x, after...)
+    Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
+         Expr(:call, GlobalRef(@__MODULE__, :_rw_once), _rw_helper(helper), g,
+              Expr(:tuple, before...), f, _rw_fresh(ctx, x), Expr(:tuple, after...),
+              Expr(:tuple, authored...)))
+end
+@inline _rw_once(helper, g, before::Tuple, f, x::Number, after::Tuple, authored::Tuple) =
+    helper(before..., f, x, after...)
+@inline _rw_once(helper, g, before::Tuple, f, x, after::Tuple, authored::Tuple) =
+    _native_broadcasted(g, before..., f(x), authored...)
+# The same for a helper of `before` and `f(x)` that spans more than one authored
+# call, as `log.(1 .+ exp(s))`: the entries of a matrix function `f(x)` go
+# through the helper with `identity` for `f`.
+function _rw_emit_around(ctx::_RwContext, outer::_RwView, dotted::Bool, helper::Symbol, before, f, x)
+    ctx.parts && outer.broadcast && !dotted || return _rw_emit(ctx, outer, helper, before..., f, x)
+    Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
+         Expr(:call, GlobalRef(@__MODULE__, :_rw_once_around), _rw_helper(helper),
+              Expr(:tuple, before...), f, _rw_fresh(ctx, x)))
+end
+_rw_emit_around(ctx::_RwContext, outer::_RwView, helper::Symbol, before, (inner, x)) =
+    _rw_emit_around(ctx, outer, inner.broadcast, helper, before, _rw_ref(inner.f), x)
+@inline _rw_once_around(helper, before::Tuple, f, x::Number) = helper(before..., f, x)
+@inline _rw_once_around(helper, before::Tuple, f, x) =
+    _native_broadcasted(helper, before..., _RwFn(identity), f(x))
+# The function and the operand of one of two terms (`exp(s) .+ exp.(x)`), which
+# are `(identity, f(x))` for a matrix function.
+function _rw_term(ctx::_RwContext, outer::_RwView, (inner, x))
+    f = _rw_ref(inner.f)
+    ctx.parts && outer.broadcast && !inner.broadcast || return (f, x)
+    map(part -> Expr(:call, _rw_helper(part), f, _rw_fresh(ctx, x)), (:_rw_term_function, :_rw_term_operand))
+end
+@inline _rw_term_function(f, x::Number) = _RwFn(f)
+@inline _rw_term_function(f, x) = _RwFn(identity)
+@inline _rw_term_operand(f, x::Number) = x
+@inline _rw_term_operand(f, x) = f(x)
 # A function operand (`_rw_ref`) of a dotted helper call as an immutable `_RwFn`.
 _rw_dotted_operand(a) = a isa GlobalRef && _rw_resolve(a, @__MODULE__) isa Function ?
     Expr(:call, GlobalRef(@__MODULE__, :_RwFn), a) : a
@@ -1106,15 +1166,15 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         hq = _rw_unary(q, ctx, env, outer, _rw_is_exp)
         if hp !== nothing && hq !== nothing && _rw_movable(hp[2], def, ctx, env) &&
            _rw_movable(hq[2], def, ctx, env)
-            return _rw_emit(ctx, outer, :_rk_log_add_of, _rw_ref(hp[1].f), hp[2],
-                            _rw_ref(hq[1].f), hq[2])
+            return _rw_emit(ctx, outer, :_rk_log_add_of, _rw_term(ctx, outer, hp)...,
+                            _rw_term(ctx, outer, hq)...)
         end
         # log(1 + exp(x)), log(1 + y)
         c, y = _rw_one(p) ? (p, q) : _rw_one(q) ? (q, p) : (nothing, nothing)
         c === nothing && return nothing
         hy = _rw_unary(y, ctx, env, outer, _rw_is_exp)
         if hy !== nothing && _rw_movable(hy[2], def, ctx, env)
-            return _rw_emit(ctx, outer, :_rk_log_one_plus_of, c, _rw_ref(hy[1].f), hy[2])
+            return _rw_emit_around(ctx, outer, :_rk_log_one_plus_of, (c,), hy)
         end
         _rw_movable(y, def, ctx, env) || return nothing
         return _rw_emit(ctx, outer, :_rk_log_one_plus, c, y)
@@ -1122,14 +1182,23 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         # log(1 - logistic(x)), log(1 - exp(x))
         hy = _rw_unary(inner.args[2], ctx, env, outer, _rw_exp_or_logistic)
         hy !== nothing && _rw_movable(hy[2], def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_one_minus_of, inner.args[1], _rw_ref(hy[1].f), hy[2])
+        return _rw_emit_around(ctx, outer, :_rk_log_one_minus_of, (inner.args[1],), hy)
     elseif inner.f === _rk_one_minus_of && length(inner.args) == 3
         # The same, read through a statement this pass already rewrote
         # (`q = 1 - logistic(x)` before `log(q)`).
         c, g, x = inner.args
         g = _rw_resolve(_rw_unwrap_fn(g), @__MODULE__)
         _rw_exp_or_logistic(g) && _rw_movable(x, def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_one_minus_of, c, _rw_ref(g), x)
+        return _rw_emit_around(ctx, outer, inner.broadcast, :_rk_log_one_minus_of, (c,), _rw_ref(g), x)
+    elseif inner.f === identity && inner.broadcast && length(inner.args) == 1
+        # The same for one number's `1 .- logistic(x)`, computed once (`_rw_once`).
+        once = _rw_view(only(inner.args), ctx, env)
+        once !== nothing && once.f === _rw_once &&
+            _rw_resolve(once.args[1], @__MODULE__) === _rk_one_minus_of || return nothing
+        g, x = _rw_resolve(once.args[4], @__MODULE__), once.args[5]
+        _rw_exp_or_logistic(g) && _rw_movable(x, def, ctx, env) || return nothing
+        return _rw_emit_around(ctx, outer, false, :_rk_log_one_minus_of, (only(once.args[3].args),),
+                               _rw_ref(g), x)
     elseif inner.f === (/) && length(inner.args) == 2
         # log(1 / (1 + exp(-u)))
         s = _rw_sigmoid(a, ctx, env, outer)
@@ -1142,11 +1211,11 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         c, y = _rw_one(inner.args[1]) ? (inner.args[1], inner.args[2]) : (inner.args[2], inner.args[1])
         hy = _rw_unary(y, ctx, env, outer, _rw_exp_or_logistic)
         hy !== nothing && _rw_movable(hy[2], def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_unit_of, c, _rw_ref(hy[1].f), hy[2])
+        return _rw_emit_around(ctx, outer, :_rk_log_unit_of, (c,), hy)
     elseif length(inner.args) == 1 && _rw_exp_or_logistic(inner.f)
         x = only(inner.args)
         _rw_movable(x, def, ctx, env) || return nothing
-        return _rw_emit(ctx, outer, :_rk_log_of, _rw_ref(inner.f), x)
+        return _rw_emit_of(ctx, outer, inner, :_rk_log_of, (), x, ())
     end
     nothing
 end
@@ -1156,7 +1225,7 @@ function _rw_rule_log1p(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     a = only(outer.args)
     hit = _rw_unary(a, ctx, env, outer, _rw_is_exp)
-    hit === nothing || return _rw_emit(ctx, outer, :_rk_log1p_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_log1p_of, (), hit[2], ())
     neg, def = _rw_operand(a, ctx, env)
     neg !== nothing && _rw_fits(outer, neg) && neg.f === (-) && length(neg.args) == 1 ||
         return nothing
@@ -1169,14 +1238,14 @@ function _rw_rule_log1p(outer::_RwView, ctx, env)
     # log1p(-logistic(x)), log1p(-exp(x))
     hit = _rw_unary(b, ctx, env, outer, _rw_exp_or_logistic)
     hit !== nothing && _rw_movable(hit[2], def, ctx, env) || return nothing
-    _rw_emit(ctx, outer, :_rk_log1p_neg_of, _rw_ref(hit[1].f), hit[2])
+    _rw_emit_around(ctx, outer, :_rk_log1p_neg_of, (), hit)
 end
 
 # `logit(…)`.
 function _rw_rule_logit(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_logistic)
-    hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_logit_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing ? nothing : _rw_emit_of(ctx, outer, hit[1], :_rk_logit_of, (), hit[2], ())
 end
 
 # `exp(log(p))` with `p` from a non-negative producer.
@@ -1186,7 +1255,9 @@ function _rw_rule_exp(outer::_RwView, ctx, env)
     hit === nothing && return nothing
     p = hit[2]
     producer, _ = _rw_operand(p, ctx, env)
+    # Dotted, only entry by entry: `log(P)` and `exp(A)` of matrices are not.
     producer !== nothing && _rw_fits(outer, producer) && _rw_ref(producer.f) !== nothing &&
+        (!outer.broadcast || hit[1].broadcast && producer.broadcast) &&
         (producer.f isa _RwNonNegative || _rw_logistic(producer.f)) || return nothing
     _rw_emit(ctx, outer, :_rk_exp_log_of, _rw_ref(producer.f), p)
 end
@@ -1217,11 +1288,11 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     a, b = outer.args
     if _rw_one(b)
         hit = _rw_unary(a, ctx, env, outer, _rw_is_exp)
-        hit === nothing || return _rw_emit(ctx, outer, :_rk_minus_one_of, _rw_ref(hit[1].f), hit[2], b)
+        hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_minus_one_of, (), hit[2], (b,))
     end
     if _rw_one(a)
         hit = _rw_unary(b, ctx, env, outer, _rw_exp_or_logistic)
-        hit === nothing || return _rw_emit(ctx, outer, :_rk_one_minus_of, a, _rw_ref(hit[1].f), hit[2])
+        hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_one_minus_of, (a,), hit[2], ())
     end
     la = _rw_view(a, ctx, env)
     lb = _rw_view(b, ctx, env)
@@ -1264,7 +1335,7 @@ end
 function _rw_rule_inv(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
-    hit === nothing || return _rw_emit(ctx, outer, :_rk_inv_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing || return _rw_emit_of(ctx, outer, hit[1], :_rk_inv_of, (), hit[2], ())
     unit = _rw_unit_exp(only(outer.args), ctx, env, outer)
     unit === nothing && return nothing
     _rw_emit(ctx, outer, :_rk_inv_of, unit.f, unit.x, unit.c, unit.unit_first)
@@ -1315,6 +1386,10 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
                 nothing) :
             lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, operands) :
             nothing
+        half = part === nothing && lazy === nothing && !outer.broadcast ?
+            _rw_loop_half(ctx, env, :_rk_unit_half_scale, operands) : nothing
+        half === nothing ||
+            return _rw_emit(ctx, outer, :_rk_div_by_unit_half_of, outer.args[1], c, f, x, half)
         return part === nothing ?
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x) :
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x, part)
@@ -1328,6 +1403,10 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
             _rw_or(_rw_loop_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x]),
                    () -> _rw_arm_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x])) : nothing) :
         lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_finite_scale, Any[f, x]) : nothing
+    half = scale === nothing && lazy === nothing && !outer.broadcast ?
+        _rw_loop_half(ctx, env, :_rk_half_scale, Any[f, x]) : nothing
+    half === nothing ||
+        return _rw_emit(ctx, outer, :_rk_div_by_half_of, outer.args[1], f, x, half)
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
         _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x, scale)
 end
@@ -1467,7 +1546,7 @@ end
 function _rw_plate_expr(ex, plate, ctx, env)
     assigned = keys(_rw_count!(Dict{Symbol,Int}(), ex))
     loop = _RwLoop(setdiff(union(ctx.params, keys(env)), assigned),
-                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[], nothing)
+                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[], nothing, false)
     push!(ctx.loops, loop)
     inner = ctx.hoisted ? Dict{Symbol,Any}(name => _RwOuter() for name in keys(env)) :
             copy(env)
@@ -1511,8 +1590,9 @@ end
 # `x` than the authored power's operands do, so where the program discards
 # the power (an unselected arm, a factor its plate does not use), reverse mode
 # would multiply its zero adjoint by an infinite slope, NaN where the authored
-# derivative is 0; and it extends no range there.
-_rw_fused_power(k::Real) = k < 1
+# derivative is 0; and it extends no range there. The power 0 is 1 for every
+# `x`, where `0 * x` is NaN at an infinite or NaN one.
+_rw_fused_power(k::Real) = k < 1 && !iszero(k)
 function _rw_rule_pow(outer::_RwView, ctx, env)
     length(outer.args) == 2 || return nothing
     k = outer.args[2]
@@ -1520,7 +1600,7 @@ function _rw_rule_pow(outer::_RwView, ctx, env)
     hit = _rw_unary(outer.args[1], ctx, env, outer, _rw_is_exp)
     hit === nothing && return nothing
     power = k isa Int ? Expr(:call, GlobalRef(Base, :Val), k) : k
-    _rw_emit(ctx, outer, :_rk_pow_of, _rw_ref(hit[1].f), hit[2], power)
+    _rw_emit_of(ctx, outer, hit[1], :_rk_pow_of, (), hit[2], (power,); authored = (k,))
 end
 function _rw_rule_literal_pow(outer::_RwView, ctx, env)
     length(outer.args) == 3 || return nothing
@@ -1530,12 +1610,13 @@ function _rw_rule_literal_pow(outer::_RwView, ctx, env)
         _rw_resolve(power.args[1], @__MODULE__) === Val || return nothing
     hit = _rw_unary(outer.args[2], ctx, env, outer, _rw_is_exp)
     hit === nothing && return nothing
-    _rw_emit(ctx, outer, :_rk_pow_of, _rw_ref(hit[1].f), hit[2], power)
+    _rw_emit_of(ctx, outer, hit[1], :_rk_pow_of, (), hit[2], (power,);
+                g = GlobalRef(Base, :^), authored = (power.args[2],))
 end
 function _rw_rule_sqrt(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
-    hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_sqrt_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing ? nothing : _rw_emit_of(ctx, outer, hit[1], :_rk_sqrt_of, (), hit[2], ())
 end
 
 # A reference the rewritten program calls `f` by: the binding it is the
@@ -1557,9 +1638,9 @@ _rw_site_operand(a) = a isa Union{Number,Symbol,QuoteNode,GlobalRef} ||
 # never assigns, a literal, a constant), else `nothing`. One name serves every
 # use of the same call in that loop.
 function _rw_loop_part(ctx::_RwContext, env, helper, operands,
-                       loop = isempty(ctx.loops) ? nothing : last(ctx.loops))
+                       loop = isempty(ctx.loops) ? nothing : last(ctx.loops); halves = false)
     loop === nothing && return nothing
-    loop.hoist || return nothing
+    loop.hoist || (halves && loop.halves) || return nothing
     resolved = Any[]
     for a in operands
         r = _rw_loop_operand(a, env, loop)
@@ -1573,6 +1654,13 @@ function _rw_loop_part(ctx::_RwContext, env, helper, operands,
         name
     end
 end
+
+# The two equal factors of a division by an exponential (`_rk_times_exp`),
+# computed once before the plain loop whose steps divide. Each step multiplies
+# by them as by its own, so its value is the same. Not in a branch arm.
+_rw_loop_half(ctx::_RwContext, env, helper::Symbol, operands) =
+    ctx.parts && !isempty(ctx.loops) && last(ctx.loops).halves ?
+        _rw_loop_part(ctx, env, helper, operands; halves = true) : nothing
 
 # A cell operand for a part computed once before the nearest plate's cells
 # (`_rw_loop_part`) that only some calls of it allow: the plate then runs in
@@ -1936,7 +2024,9 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
     elseif head in (:for, :while, :try)
         loops = copy(ctx.loops)
         empty!(ctx.loops)
-        (head !== :try || !isempty(loops)) && push!(ctx.loops, _rw_barrier())
+        plain = head === :for && ctx.parts && !ctx.hoisted ? _rw_plain_loop(ex, ctx, env) : nothing
+        (head !== :try || !isempty(loops)) &&
+            push!(ctx.loops, plain === nothing ? _rw_barrier() : plain)
         # A later pass through the body, its condition or a handler sees what
         # the body assigned, so no definition reading such a name reaches it.
         inner = head === :for && ctx.hoisted ?
@@ -1947,6 +2037,8 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
             Any[_rw_expr(a, ctx, copy(inner)) for a in ex.args[2:end]]...)
         empty!(ctx.loops)
         append!(ctx.loops, loops)
+        plain === nothing || isempty(plain.prelude) ||
+            return Expr(:block, plain.prelude..., result)
         return result
     elseif head === :(=) && length(ex.args) == 2
         return Expr(:(=), ex.args[1], _rw_expr(ex.args[2], ctx, env))
@@ -2129,7 +2221,52 @@ function _rw_hides_operand(ex, ctx::_RwContext)
         _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__)) &&
             !(ex.args[2] isa Union{Number,Symbol}) && return true
     end
+    _rw_dotted_inner(ex) && _rw_hides_call(ex.args[3]) && return true
     ex.head in (:call, :let, :block, :(=)) && any(a -> _rw_hides_operand(a, ctx), ex.args)
+end
+
+# A dotted call of one of the rules' inner functions.
+_rw_dotted_inner(ex) = Meta.isexpr(ex, :call, 3) &&
+    _rw_is_broadcasted(_rw_resolve(ex.args[1], @__MODULE__)) &&
+    _rw_exp_or_logistic(_rw_resolve(ex.args[2], @__MODULE__))
+# Whether an operand of a dotted call computes something no site can compute
+# again as it is (`_rw_movable_arithmetic`): an undotted call, as the matrix
+# product in `logistic.(a .+ X * b)`.
+function _rw_hides_call(x)
+    x isa Expr && x.head === :call && length(x.args) >= 2 || return false
+    f = _rw_resolve(x.args[1], @__MODULE__)
+    _rw_is_broadcasted(f) && return _any_of(_rw_hides_call, x.args[3:end])
+    f === (+) || f === (-) || f === (*) ? _any_of(_rw_hides_call, x.args[2:end]) :
+        !(f === _lane_gathered || f === _cell_array_gather)
+end
+# The dotted definition `ex` with those calls named, as the author could have
+# named them: `v1 = X * b; p = logistic.(a .+ v1)`. A lazy dotted call
+# evaluates nothing but its operands, in order, so every operand that is an
+# expression, up to the last such call, is named in that order.
+function _rw_lift_dotted!(group::_RwNamed, ex, ctx::_RwContext)
+    leaves = Any[]
+    function visit(x)
+        x isa Expr || return
+        f = x.head === :call && !isempty(x.args) ? _rw_resolve(x.args[1], @__MODULE__) : nothing
+        if _rw_is_broadcasted(f)
+            foreach(visit, x.args[3:end])
+        elseif _rw_wrapper(f) && length(x.args) >= 2
+            visit(last(x.args))
+        else
+            push!(leaves, x)
+        end
+        nothing
+    end
+    visit(ex)
+    last_call = findlast(_rw_hides_call, leaves)
+    last_call === nothing && return nothing
+    named = IdDict{Any,Symbol}()
+    for leaf in leaves[1:last_call]
+        named[leaf] = _rw_name!(group, leaf, ctx)
+    end
+    replace_leaves(x) = haskey(named, x) ? named[x] :
+        x isa Expr ? Expr(x.head, _runtime_map(replace_leaves, x.args)...) : x
+    replace_leaves(ex)
 end
 
 # The call an inlined source `let <param> = <arg>, … ; <call> end` makes, its
@@ -2168,6 +2305,8 @@ _rw_plain_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
 function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
     _rw_hides_operand(ex, ctx) || return ex
     _rw_plain_call(ex) || return nothing
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    (_rw_wrapper(f) || _rw_is_broadcasted(f)) && return _rw_lift_dotted!(group, ex, ctx)
     args = ex.args[2:end]
     if length(args) == 1 && _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__))
         return Expr(:call, ex.args[1], _rw_name!(group, only(args), ctx))

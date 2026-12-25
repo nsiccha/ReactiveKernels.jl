@@ -448,6 +448,22 @@ end
     @test RK._kernel_gensym(:v) !== RK._kernel_gensym(:v)
 end
 
+# A compiled source holds its parameters under the names `_canonical_locals` gives them.
+# Reading them back must give the names the source spells, for every generated name.
+@testset "a parameter's canonical name leads back to the source's name: $(join(names, ", "))" for names in (
+        [:a, Symbol("##terms#371")],
+        [:a, Symbol("##terms#371_data1")],                                  # a prepared part
+        [Symbol("##terms#371_data1"), Symbol("##terms#372_data1")],         # of two plates
+        [Symbol("##terms#371_data1"), Symbol("##terms#371_data2")],         # two of one plate
+        [Symbol("##terms#371"), Symbol("##terms#371_data1")],
+        [:terms_data1, Symbol("##terms#371_data1")],
+        [Symbol("lane_then_##terms#371")], [Symbol("##a#1#b#2")])
+    RK = ReactiveKernels
+    canonical = Symbol[RK._canonical_locals(Expr(:tuple, names...)).args...]
+    @test all(canonical .!= names .|| .!RK._lowering_gensym.(names))
+    @test RK._spelled_parameter_names(canonical, Set(names), Tuple((; name) for name in names)) == names
+end
+
 # One source with different meanings: two definitions spell the same generated
 # names, and must still be two computations in one graph.
 const _DET_SAME_ONE = let c = 1.0

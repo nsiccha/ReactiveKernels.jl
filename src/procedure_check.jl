@@ -189,8 +189,10 @@ function _check!(c::_Check, assigned, s::Repeat)
     s.until === nothing || _condition!(c, assigned, s.until, s)
     inside = copy(assigned)
     s.index === nothing || _assign!(c, inside, s.index, C, s)
-    # The body may not run, so what only it assigns is not assigned afterwards.
+    # Unless the loop runs at least once, the body may not run, and what only it
+    # assigns is not assigned afterwards.
     _check!(c, inside, s.body)
+    s.at_least_once && union!(assigned, inside)
     s.next === nothing || _assign!(c, assigned, s.next, C, s)
     assigned
 end

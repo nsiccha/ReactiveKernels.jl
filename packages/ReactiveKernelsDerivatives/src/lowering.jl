@@ -185,11 +185,17 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
 end
 
 # `*`, `+`, `-` and `/` of arrays that work entry by entry are written that way,
-# and a product of several factors two at a time.
+# and a product of several factors two at a time. A product that ends in a matrix
+# times a vector starts there, as Julia's does: `A * B * x` is two products with
+# a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
     types = Type[atom_type(b, a) for a in args]
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
+        if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
+            last_ones = apply!(b, f, ref, args[end-1:end], dotted)
+            return apply!(b, f, ref, Any[args[1:end-2]; last_ones], dotted)
+        end
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)
     elseif !dotted && any(a -> is_active(b, a), args) && any(is_array, types)

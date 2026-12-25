@@ -95,7 +95,8 @@ function _follow(x::_Needs, s::Repeat, states::_States)
     goes_on(states) = s.until === nothing ? states :
         (foreach(w -> _reads!(x, (s.until,), w), values(states)); _where(states, s.until, false))
     index = s.index === nothing ? () : (s.index,)
-    head = _around(h -> _follow(x, s.body, _written(goes_on(h), index)), states)
+    pass(h) = _follow(x, s.body, _written(goes_on(h), index))
+    head = _around(pass, s.at_least_once ? pass(states) : states)
     s.next === nothing ? head : _written(head, (s.next,))
 end
 function _follow(x::_Needs, s::While, states::_States)

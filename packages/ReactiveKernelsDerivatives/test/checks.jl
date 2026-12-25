@@ -77,6 +77,26 @@ else
     end
 end
 
+# A shader computes with 32 bits. The helpers run it in Chrome, on a device that
+# needs no graphics card.
+include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "2. the same kernel in WebGPU: $(d.name)" for d in D32
+    g = gradient_of(d)
+    source = wgsl_source(g, d.q, d.data...)
+    if rk_wgsl_available(source)
+        for args in points(d)
+            # One item, so a number is an array of one number.
+            inputs = NamedTuple{Tuple(g.have_names)}(map(x -> x isa Number ? [x] : x, args))
+            got = rk_wgsl_evaluate(source, inputs, 1)
+            @test all(iszero, got["failures"])
+            @test agree(d, (only(got["lp"]), got["q_bar"]), REFERENCE[(d.name, Float32)](args...))
+        end
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end
+
 # What is computed is added up, so that none of it can be left out.
 used(value::Number) = value
 used(both) = first(both) + sum(last(Tuple(both)))
@@ -275,6 +295,13 @@ end
 @kernel large_constants(q::Vector{Float64}) = begin
     lp = 1.0e9 * (1.0e9 * (1.0e9 * sum(q)))
 end
+@kernel chain_of_matrices(q::Vector{Float64}, A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    r = A * B * q
+    lp = sum(r .* r)
+end
+@kernel quadratic_form(q::Vector{Float64}, A::Matrix{Float64}) = begin
+    lp = -0.5 * q' * A * q
+end
 @testset "found by review" begin
     slope(kernel, args...) = prepare(gradient_kernel(kernel; active = :q); want = :q_bar)(args...)
     @test slope(larger_than_its_input, [0.3], [0.5]) == [3.0]
@@ -308,6 +335,14 @@ end
     end
     @test of(angle_to_count, Int32, [1.0], Int32(50_000)) ≈ [50_000 / (1 + 50_000.0^2)]
     @test slope(large_constants, [0.5, 1.0]) ≈ [1e27, 1e27]
+    # Products with a vector from the right: no product of two matrices is made.
+    A, B = [sin(i + 2j) for i in 1:120, j in 1:120], [cos(i * j) for i in 1:120, j in 1:120]
+    q = sin.(1.0:120)
+    chain = prepare(gradient_kernel(chain_of_matrices; active = :q); want = :q_bar)
+    @test chain(q, A, B) ≈ 2 .* (B' * (A' * (A * (B * q))))
+    @test slope(quadratic_form, q, A) ≈ -0.5 .* (A * q .+ A' * q)
+    chain(q, A, B)
+    @test (@allocated chain(q, A, B)) < sizeof(A)
 end
 
 # As a sampler calls it: the gradient many times in a loop, for many chains.

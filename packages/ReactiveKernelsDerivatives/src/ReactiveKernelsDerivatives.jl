@@ -3,7 +3,7 @@
 
 The gradient of a kernel, written as another ordinary kernel. Every printer of
 ReactiveKernels can then take it like a kernel somebody wrote by hand, also the
-one for JavaScript, which has no automatic differentiation.
+ones for JavaScript and WebGPU, which have no automatic differentiation.
 
 [`gradient_kernel`](@ref) is the one entry. The package adds no method to a
 function of another package, so loading it changes nothing that is compiled.

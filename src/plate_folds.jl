@@ -157,6 +157,16 @@ function _plate_output_converts(type_of, plate)
     T !== Any && T !== E
 end
 
+# Whether the typed local that holds a plate's array can hold its cells times
+# a row count, as grouped rows store them: `over::Vector{Bool} = plate(...)`
+# cannot hold the 3 of three equal rows, nor an `Int32` array every product.
+# A floating-point array holds the product as it holds the cells.
+function _plate_output_holds_counts(type_of, plate)
+    E = first(_declared_array_layout(_assigned_type(plate, only(plate.outputs))))
+    (E === nothing || E <: AbstractFloat) && return true
+    _cell_multiplicity_type(_fold_cell_type(type_of, plate)) === E
+end
+
 # Count the original broadcast domain. A partition or grouping may change
 # the number of cells its own sum visits. Its denominator must still be the
 # original length, including zero and all axes.

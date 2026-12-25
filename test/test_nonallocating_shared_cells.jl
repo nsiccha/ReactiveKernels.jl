@@ -43,6 +43,17 @@ const beta_law = ReactiveKernelsDistributionKernels.DistributionKernelSources.be
     total = sum(lp)
     return total
 end
+# The same questions for a lane beside a matrix, which some cells leave where it
+# was. Over vectors alone every cell moves, and a plate asks nothing.
+@kernel scheduled_rows(u::Float64, x::Vector{Float64}, y::Matrix{Float64}) = begin
+    a = u .+ 2.0 .* x
+    lp = plate(y, a) do yi, ai
+        less = ai - 1
+        less * log(yi)
+    end
+    total = sum(lp)
+    return total
+end
 # A stored broadcast under a declaration of its name, as RKPPL writes a
 # response's mean (`mu::AbstractVector = 0.5 .* erfc.(.-eta ./ sqrt(2))`), and
 # the same statement without one.
@@ -243,10 +254,16 @@ end
     x, y, kappa = [0.0, 0.5, -0.25], [0.2, 0.7, 0.4], 5.0
     k = prepare_nonallocating(F.scheduled_lanes)
     code = string(code_expr(k))
-    # The queries are there, so this pins what it says it pins.
-    @test occursin("_plate_dependency_changed", code)
+    @test !occursin("_plate_dependency_changed", code)
     @test occursin(r"\ba = ReactiveKernels\._cell_array_broadcast", code)
     @test occursin(r"\bb = ReactiveKernels\._cell_array_broadcast", code)
+    # Beside a matrix the queries are there, and the lane is still no buffer.
+    Y = [0.2 0.7; 0.4 0.6; 0.9 0.3]
+    rows = prepare_nonallocating(F.scheduled_rows)
+    rowcode = string(code_expr(rows))
+    @test occursin("_plate_dependency_changed", rowcode)
+    @test occursin(r"\ba = ReactiveKernels\._cell_array_broadcast", rowcode)
+    @test rows(0.3, x, Y) ≈ sum((0.3 .+ 2 .* x .- 1) .* log.(Y)) rtol=1e-13
     # Only the three-level operand of `a` exceeds the fusion limit.
     @test occursin(r"\bmu = __cache_apply__\(", code)
     @test count("_cell_broadcast_recipe", code) == 1
