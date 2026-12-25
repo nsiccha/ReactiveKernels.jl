@@ -136,6 +136,7 @@ function over_axes!(w::Sweep, s, x, c)
         return let T = eltype(b.types[x]), count = write!(b, size, s.name, kind === :column ? 2 : 1)
             counted!(b, T, times!(b, T, c, count), count)
         end
+    c = with_bits!(b, eltype(b.types[x]), c)
     if b.types[x] <: AbstractVector
         solved = solved_row_sums!(b, eltype(b.types[x]), c)
         return solved === nothing ? write!(b, row_sums, c) : first(solved)

@@ -45,6 +45,8 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         refuse(show_call(ref, dotted), " reads a text or an error made from a value that the gradient flows through")
     any(a -> is_active(b, a), args) || return nothing
     has_reverse(b, f, args, types, dotted) && return nothing
+    value = at_log_abs!(b, f, ref, args, dotted)
+    value === nothing || return value
     f in READS_BITS && refuse(show_call(ref, dotted), " reads the bits of a number")
     # A comparison, a length or a whole number does not move with the operands.
     result = Base.promote_op(f, entries...)

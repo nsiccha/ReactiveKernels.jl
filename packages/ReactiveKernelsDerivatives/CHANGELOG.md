@@ -98,6 +98,11 @@
   `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
   `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
   value is finite. `logsumexp(x)` of a whole array is taken now.
+- `_student_log1p(nu, exp(x))`, a Student prior on a scale, had the value `Inf` and the slope
+  `NaN` beside a finite kernel from `x = 710` on. It now follows the core's function of `x`.
+  So does `_student_log1p(nu, (exp(x) - c) / s)` where `c` is written as 0; with a `c` that
+  is an input, it is as before. `student_t(nu, 0.0, s).logpdf(exp(x))` is finite beside its
+  gradient there, while the kernel alone gives `-Inf`.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed
@@ -105,13 +110,26 @@
 - The slope of a quotient is right where the quotient divided once more is 0 or infinite:
   `log(w / exp(x))` had slope 0 instead of -1 at `x = 400`, without an error, and
   `w * (y / exp(x))` had `NaN` at `x = 720`. The same holds for `inv(x)`, and for a
-  product below the line, as in `w / (3 * exp(x))`.
+  product below the line, as in `w / (3 * exp(x))`. It also holds where only a part is
+  read, as `A[:, 1]` of `A = inv.(W .* q)`, whose logarithm had slope 0 at `q = 1e200`.
 - Not right yet, where a step in between is 0 or infinite although the value is not:
   `log1p(-(1 / (1 + exp(-x))))` over an array has slope 0 instead of -2.7e-261 at
   `x = -600`, and `NaN` from -750 down, both as with Enzyme. `log(3 * logistic(x))` has
   `Inf` instead of 1 at -720, where Enzyme has `NaN`. `log(w / exp(x))` has `Inf` instead
   of 1 in `w` at `x = 720`, as with Enzyme. `sqrt(w / exp(x))`, whose value is 0 at
   `x = 800` for `w = 1e-300`, has slope 0 instead of 9.6e-25 in `w`, as with Enzyme.
+- Data of 32 bits beside parameters of 64 keep the digits of 64 bits on the way back.
+  `sum(w .* (v .* q))` had the slope `w .* v` in 32 bits: off by up to 7e-8, and infinite
+  where the product is beyond 3e38. The same went for quotients, sums, products with a
+  matrix, and slopes that square the data, as that of `atan.(q, v)` does.
+- `loggamma(a + m) - loggamma(a)`, as in the negative binomial, has the slope of the one
+  function that ReactiveKernels computes for it. It was the difference of two slopes, which
+  was off by up to 0.2 percent at `a = 1e12` and 0 at `a = 1e16`. The value beside
+  the gradient is that of the one function too. The kernel's own value is the plain
+  difference, which loses digits for a large `a`, for a fractional `m` above 32, and where
+  the sum or one of the calls has a name of its own. Not so yet where `loggamma(a)` serves
+  many differences, as in a plate that shares `a` or in a loop behind it: there slope and
+  value are still plain differences, also where the kernel's own value is not.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.
@@ -137,6 +155,14 @@
   `log1p(exp(x))` or `log(1 + exp(x))`, takes one exponential for the value and the slope.
   The value is no longer the one of `log1pexp` bit for bit. Between
   -80 and 80 it is at most 2 units in the last place from the exact value.
+- The slope of a weight `w` that is made before a loop and read in it as `w` and `1 - w`, as
+  in a mixture, is one sum over the passes and no longer the difference of two. For two
+  parts that are nearly alike the slope was up to 1.9e-10 off after 1,000 passes, and is now
+  as exact as with `w` made in the loop: 3.7e-12 at most in the same 42 cases. The same
+  holds where one of the two is read alone, as in `w + (1 - w) * y[t]`: that slope was `n`
+  minus the sum of `y`, which loses digits where every `y[t]` is close to 1. A multiple such
+  as `3 * w`, and `log(w)` and `log1p(-w)` made before the loop, still have a sum each, and
+  lose digits as with Enzyme.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also
