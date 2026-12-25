@@ -35,7 +35,9 @@ include("arrays.jl")
 include("core_access.jl")
 include("statements.jl")
 include("lowering.jl")
+include("loops.jl")
 include("reverse.jl")
+include("loops_reverse.jl")
 include("gradient.jl")
 
 end

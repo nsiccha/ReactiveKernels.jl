@@ -27,7 +27,7 @@ function local_names!(names, x::Expr)
     names
 end
 
-const LOOPS = (:for, :while, :generator, :comprehension, :typed_comprehension, :flatten)
+const LOOPS = (:generator, :comprehension, :typed_comprehension, :flatten)
 
 lower!(b::Builder, s::Scope, x) = x
 lower!(b::Builder, s::Scope, ::LineNumberNode) = nothing
@@ -48,6 +48,12 @@ function lower!(b::Builder, s::Scope, ex::Expr)
             a isa LineNumberNode || (result = lower!(b, s, a))
         end
         result
+    elseif haskey(UPDATES, head)
+        lower!(b, s, Expr(:(=), args[1], Expr(:call, UPDATES[head], args[1], args[2])))
+    elseif head === :(=) && is_entry(args[1])
+        lower_store!(b, s, args[1], args[2])
+    elseif head === :(=) && Meta.isexpr(args[1], :tuple) && Meta.isexpr(args[2], :tuple)
+        lower_several!(b, s, args[1].args, args[2].args)
     elseif head === :(=)
         name = args[1] isa Symbol ? args[1] : Meta.isexpr(args[1], :(::), 2) ? args[1].args[1] : nothing
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
@@ -99,7 +105,10 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === Symbol("'")
         write!(b, adjoint, lower!(b, s, args[1]))
     elseif head === :macrocall
-        lower!(b, s, macroexpand(s.mod, ex))
+        # `@simd` only says that the order of the passes does not matter.
+        args[1] === Symbol("@simd") ? lower!(b, s, last(args)) : lower!(b, s, macroexpand(s.mod, ex))
+    elseif head === :for || head === :while
+        lower_loop!(b, s, ex)
     elseif head === :meta || head === :inbounds
         nothing
     elseif head in LOOPS
@@ -147,6 +156,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no)
     b.forward && carries(first(types)) &&
         any(block -> is_active(b, only(block.results)), blocks) && push!(b.active, name)
     push!(b.steps, Choice([name], condition, blocks...))
+    made_by!(b, last(b.steps))
     name
 end
 

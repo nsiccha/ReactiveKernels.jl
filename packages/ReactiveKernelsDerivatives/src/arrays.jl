@@ -60,3 +60,22 @@ ReactiveKernels.@traceable transposed_times(A, c) = transpose(A) * c
 # a negative number exists only for whole `y`, so that it has no derivative.
 @inline by_exponent(x, y, power) = x > 0 ? power * oftype(power, log(x)) :
     x == 0 && y > 0 ? zero(power) : oftype(power, NaN)
+
+# `array .+= values`, for an array that the calling statement has made.
+function add_all!(array::AbstractArray, values::AbstractArray)
+    one_size(array, values) || sizes_differ(array, values)
+    for k in 1:length(array)
+        array[k] += values[k]
+    end
+    nothing
+end
+function add_all!(array::AbstractArray, value::Number)
+    for k in 1:length(array)
+        array[k] += value
+    end
+    nothing
+end
+
+# What a loop of `passes` passes hands back, `value`: nothing without a pass, also
+# where a factor of `value` is infinite.
+@inline if_any(passes::Integer, value) = passes == 0 ? zero(value) : value

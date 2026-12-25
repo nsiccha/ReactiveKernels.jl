@@ -187,7 +187,7 @@ function count_names!(uses, s::Choice)
 end
 function count_names!(uses, block::Block)
     foreach(a -> count_names!(uses, a), block.results)
-    foreach(s -> count_names!(uses, s), live(block))
+    foreach(s -> count_names!(uses, s), isempty(stored_arrays(block.steps)) ? live(block) : block.steps)
 end
 
 "The steps of a block that its results need."
@@ -232,19 +232,24 @@ The block as Julia assignments. A step that is read once goes where it is read,
 so that elementwise steps become one loop, as an author would write them. So does
 a comparison of entries each time it is read: an array of `Bool` packs its bits,
 and that takes longer than comparing again.
+
+`steps` are those of the block that count. A step that reads or makes one of the
+arrays `stored`, which other steps write into, stays where it is.
 """
-function written(b::Builder, block::Block)
-    steps = live(block)
+function written(b::Builder, block::Block; steps = live(block), stored = ())
     uses = Dict{Symbol,Int}()
-    count_names!(uses, Block(steps, block.results))
+    foreach(a -> count_names!(uses, a), block.results)
+    foreach(s -> count_names!(uses, s), steps)
     kept = Set{Symbol}(a for a in block.results if a isa Symbol)
     # Only a call's operand is a place to write another call.
     read_by_calls = Dict{Symbol,Int}()
     for s in steps
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
+        s isa Union{Store,StoreAll} && count_names!(read_by_calls, s.value)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
+    stays(s) = s.name in stored || any(a -> a isa Symbol && a in stored, s.args)
     again(s) = s.dotted && s.f in CHEAP && all(a -> !haskey(moved, a) || a in cheap, s.args)
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
     assignments = Any[]
@@ -252,7 +257,7 @@ function written(b::Builder, block::Block)
         if s isa Statement
             ex = spelled(b, s, Any[operand(a) for a in s.args])
             once = uses[s.name] == 1 || again(s) && eltype(b.types[s.name]) === Bool
-            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
+            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && !stays(s) && size_of(ex) <= LONGEST
                 again(s) && push!(cheap, s.name)
                 moved[s.name] = ex
             else
@@ -260,10 +265,12 @@ function written(b::Builder, block::Block)
             end
         elseif s isa Written
             push!(assignments, Expr(:(=), s.name, with_moved(s.expression, moved)))
+        elseif s isa Union{Region,Loop,Store,StoreAll}
+            append!(assignments, lines_of(b, s, uses, operand, stored))
         else
-            chosen = Expr(:if, s.condition, inner(b, s.yes), inner(b, s.no))
+            chosen = Expr(:if, s.condition, inner(b, s.yes, stored), inner(b, s.no, stored))
             names = length(s.names) == 1 ? only(s.names) : Expr(:tuple, s.names...)
-            push!(assignments, Expr(:(=), names, chosen))
+            push!(assignments, isempty(s.names) ? chosen : Expr(:(=), names, chosen))
         end
     end
     assignments, Any[spelled(b, a) for a in block.results]
@@ -271,7 +278,10 @@ end
 with_moved(x, moved) = x
 with_moved(x::Symbol, moved) = get(moved, x, x)
 with_moved(x::Expr, moved) = Expr(x.head, (with_moved(a, moved) for a in x.args)...)
-function inner(b::Builder, block::Block)
-    assignments, results = written(b, block)
-    Expr(:block, assignments..., length(results) == 1 ? only(results) : Expr(:tuple, results...))
+function inner(b::Builder, block::Block, stored = ())
+    # Its writes count for what follows it, whatever its own results are.
+    steps = isempty(stored) ? live(block) :
+        needed_steps!(union!(stored_arrays(block.steps), Symbol[a for a in block.results if a isa Symbol]), block.steps)
+    assignments, results = written(b, block; steps, stored)
+    Expr(:block, assignments..., length(results) == 1 ? only(results) : isempty(results) ? :nothing : Expr(:tuple, results...))
 end

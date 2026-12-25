@@ -24,8 +24,12 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, and kernels
-called from the kernel. Loops, plates, scans, matrix factorizations and functions
+and a vector or a matrix, reads such as `effect[group]`, branches, kernels
+called from the kernel, and `for` loops over a range, `eachindex`, `enumerate`,
+`zip` or a vector. A loop may carry numbers from one pass to the next and write
+into arrays that its statement makes with `zeros`, `ones`, `fill` or `copy`. The
+number of passes is data. A loop whose number of passes depends on `active`, a
+`while` loop, `break`, plates, scans, matrix factorizations and functions
 without a known derivative raise a [`GradientError`](@ref) that names them. The
 arrays of one elementwise expression must have one size: where Julia would
 repeat an axis of length 1, the kernel throws a `DimensionMismatch`.
@@ -87,6 +91,11 @@ end
 # Whether `c` is an array that the kernel itself has just made. An unknown case
 # counts as not, which costs a copy.
 function made_here(b::Builder, c)
+    for r in b.steps
+        r isa Region && c in r.names || continue
+        a = r.results[findfirst(==(c), r.names)]
+        return any(s -> s isa Written && s.new && s.name === a, r.steps)
+    end
     s = get(b.definitions, c, nothing)
     s isa Statement ? s.dotted || s.f === transposed_times || s.f === (*) :
         any(s -> s isa Written && s.new && s.name === c, b.steps)
@@ -136,6 +145,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
             for (name, value) in pairs(statement.captures)
                 names[name] = bound!(b, name, value)
             end
+            has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
@@ -162,7 +172,9 @@ function recipe!(b::Builder, p, values, r::Recipe)
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
-    if length(r.outputs) == 1
+    if has_loop(source)
+        return Vector{Any}(region!(b, s, source, length(r.outputs), [v.name for v in r.outputs]))
+    elseif length(r.outputs) == 1
         return Any[lower!(b, s, source)]
     end
     Meta.isexpr(source, :tuple, length(r.outputs)) || refuse("one expression with several results")
@@ -188,6 +200,7 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     name = fresh!(b, only_name(r))
     b.types[name] = T
     push!(b.steps, Written(name, Expr(:call, op, inputs...), false))
+    made_by!(b, last(b.steps))
     Any[name]
 end
 only_name(r::Recipe) = first(r.outputs).name

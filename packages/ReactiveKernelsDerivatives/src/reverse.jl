@@ -10,16 +10,28 @@ struct Sweep
     whole::Dict{Symbol,Vector{Any}}
     # Cotangents of single entries, each with the entries' index.
     entries::Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}
+    # What it knows of the statement with loops it stands in (`loops_reverse.jl`).
+    inside::Any
 end
-Sweep(b::Builder) = Sweep(b, Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}())
+Sweep(b::Builder, inside = nothing) =
+    Sweep(b, Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}(), inside)
 
 give!(w::Sweep, x, ::Nothing) = nothing
 function give!(w::Sweep, x, c)
+    is_active(w.b, x) && w.inside !== nothing && x in w.inside.shadows.written && return give_written!(w, x, c)
     is_active(w.b, x) && push!(get!(Vector{Any}, w.whole, x), c)
     nothing
 end
-give_entry!(w::Sweep, x, c, index::Vector{Any}) =
-    (is_active(w.b, x) && push!(get!(Vector{Tuple{Any,Vector{Any}}}, w.entries, x), (c, index)); nothing)
+function give_entry!(w::Sweep, x, c, index::Vector{Any})
+    is_active(w.b, x) || return
+    if is_shadowed(w, x) && all(i -> atom_type(w.b, i) <: Integer, index)
+        push!(w.b.steps, Store(shadow!(w, x), c, index, true))
+        return
+    end
+    w.inside !== nothing && x in w.inside.shadows.written && refuse("a read of several entries of `", x, "`, which a loop writes into")
+    push!(get!(Vector{Tuple{Any,Vector{Any}}}, w.entries, x), (c, index))
+    nothing
+end
 
 # --- numbers and products, with what is known left out --------------------------------
 
@@ -194,6 +206,9 @@ end
 function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
+    if w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+        whole = Any[w.inside.shadows.names[x]; whole]
+    end
     sum_ = isempty(whole) ? nothing : foldl((a, c) -> plus!(b, eltype(b.types[x]), a, c), whole)
     entries = get(w.entries, x, nothing)
     entries === nothing && return sum_
@@ -219,11 +234,16 @@ function backwards!(w::Sweep, steps)
         elseif s isa Statement && s.name in w.b.active
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
+        elseif s isa Union{Region,Loop,Store}
+            hand_back!(w, s)
         end
     end
 end
 
 function hand_back!(w::Sweep, s::Statement, c)
+    # What such an array holds at first does not move.
+    any(f -> f === s.f, (zeros, ones, similar)) && return
+    s.f === fill && return give!(w, s.args[1], summed!(w.b, eltype(w.b.types[s.name]), filled!(w.b, s.name, c)))
     types = Type[atom_type(w.b, a) for a in s.args]
     s.dotted || all(T -> is_number(T) || T <: Type, types) ? entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
     nothing
@@ -335,7 +355,8 @@ function hand_back!(w::Sweep, s::Choice)
     arms = map((s.yes, s.no)) do block
         inside = nested(b)
         append!(inside.steps, block.steps)
-        arm = Sweep(inside)
+        arm = Sweep(inside, w.inside === nothing ? nothing :
+            Inside(w.inside.shadows, names_made(block.steps), block.steps, w.inside.depth + 1))
         result = only(block.results)
         give!(arm, result, c)
         backwards!(arm, block.steps)
@@ -344,7 +365,7 @@ function hand_back!(w::Sweep, s::Choice)
     end
     reached = sort!(unique(Symbol[x for (arm, made) in arms for d in (arm.whole, arm.entries)
                                   for x in keys(d) if !(x in made)]))
-    isempty(reached) && return
+    isempty(reached) && all(((arm, _),) -> isempty(stored_arrays(arm.b.steps)), arms) && return
     blocks = map(arms, (s.yes, s.no)) do (arm, _), block
         Block(arm.b.steps, Any[sized!(arm.b, of_type!(arm.b, x, total!(arm, x)), block.sizes) for x in reached])
     end
