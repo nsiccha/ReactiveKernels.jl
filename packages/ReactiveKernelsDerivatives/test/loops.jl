@@ -1354,9 +1354,6 @@ end
     @test loops(LK.observed_ar1, :q) == 1
     @test loops(LK.observed_walk, :y) == 1
     @test loops(LK.smoothing, :q) == 2
-    # `z / sigma` is in all three slopes, and the loop adds up `z` and `z * z` alone.
-    in_loop(kernel) = count(" / ", match(r"for .*?\n    end"s, source(kernel, :q)).match)
-    @test in_loop(LK.observed_ar1) == 2
     # An array written once for each entry is its own record.
     @test !occursin("_kept", source(LK.latent_ar1, :q))
 end

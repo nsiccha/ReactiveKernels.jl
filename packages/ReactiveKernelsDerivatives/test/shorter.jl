@@ -9,7 +9,7 @@ using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 module Shorter
 using ReactiveKernels
 using ReactiveKernels: _rk_logrising as logrising
-using LogExpFunctions: logaddexp
+using LogExpFunctions: logaddexp, logistic
 const V = Vector{Float64}
 @kernel scaled(q::V, y::V) = begin
     z = (y .- q[1]) ./ exp(q[2])
@@ -23,6 +23,19 @@ end
 end
 @kernel weighted_numbers(q::V, y::V, w::V) = begin
     lp::Float64 = w[1] * (y[1] / exp(q[1])) + w[2] * (y[2] / exp(q[2])) + w[3] * (y[3] / (w[2] * exp(q[3])))
+end
+# Their slopes are still wrong where a step in between is 0 or infinite.
+@kernel log1p_of_quotient(q::V) = begin
+    lp::Float64 = sum(log1p.(-(1 ./ (1 .+ exp.(-q)))))
+end
+@kernel log_of_three_logistic(q::V) = begin
+    lp::Float64 = sum(log.(3 .* logistic.(q)))
+end
+@kernel log_of_weight(w::V, q::V) = begin
+    lp::Float64 = sum(log.(w ./ exp.(q)))
+end
+@kernel root_of_weight(w::V, q::V) = begin
+    lp::Float64 = sum(sqrt.(w ./ exp.(q)))
 end
 # `v' * y` is a number written with `*`, and `y` is no factor of it.
 @kernel over_dot(q::V, y::V, v::V) = begin
@@ -347,6 +360,20 @@ end
     enzyme = ad_value_and_gradient_kernel(Shorter.weighted_quotients, AutoEnzyme(); active = :q, want = :lp)
     near = ([0.5, -1.0], [1.0, 2.0], [3.0, -0.5])
     @test slopes(Shorter.weighted_quotients, near...) ≈ last(enzyme(near...)) && agrees(Shorter.weighted_quotients, near...)
+end
+
+# What is right here stands beside what is not: close to the point, the slopes are right.
+@testset "slopes that are still wrong far out" begin
+    slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))
+    @test slope(Shorter.log1p_of_quotient, :q, [-300.0]) ≈ -exp(-300) rtol = 1e-13
+    @test_broken slope(Shorter.log1p_of_quotient, :q, [-600.0]) ≈ -exp(-600)      # 0
+    @test slope(Shorter.log_of_three_logistic, :q, [-700.0]) ≈ 1 rtol = 1e-13
+    @test_broken slope(Shorter.log_of_three_logistic, :q, [-720.0]) ≈ 1           # Inf
+    @test slope(Shorter.log_of_weight, :w, [1.0], [700.0]) ≈ 1 rtol = 1e-13
+    @test_broken slope(Shorter.log_of_weight, :w, [1.0], [720.0]) ≈ 1             # Inf
+    @test slope(Shorter.root_of_weight, :w, [1.0], [700.0]) ≈ exp(-350) / 2 rtol = 1e-13
+    @test_broken isfinite(slope(Shorter.root_of_weight, :w, [1e-300], [800.0]))   # Inf
+    @test_broken isfinite(slope(Shorter.root_of_weight, :q, [1e-300], [800.0]))   # NaN
 end
 
 @testset "a quotient by what is no product of two entries, or has more of them" begin
