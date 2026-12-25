@@ -237,6 +237,29 @@ end
     @test_throws DimensionMismatch g(A, 0.3, 3)
 end
 
+# `1.0I` is `1.0 * I`, and other numbers in its place count.
+@testset "`Matrix(s * I, n, n)`" begin
+    @kernel multiples(q::Vector{Float64}, B::Matrix{Float64}, n::Int) = begin
+        lp::Float64 = sum(sin, Matrix(exp(q[1]) * I, n, n) .+ B) + sum(cos, Matrix(2.5I, n, n) .* q[2]) +
+            sum(Matrix{Float64}(2I, n, n) .* B) * q[3] + sum(exp, q[1] .* B .+ q[2] .* Matrix(1.0I, n, n))
+    end
+    g, q, B = gradient_kernel(multiples; active = :q), [0.1, 0.2, -1.0], matrix_of(4)
+    f(q, B, n) = Base.invokelatest(prepare(extract(multiples; want = :lp)), q, B, n)
+    value, slope = prepare(g)(q, B, 4)
+    @test value ≈ f(q, B, 4)
+    @test close_to(slope, difference(f, (q, B, 4), 1); tolerance = 1e-8)
+    reusing = prepare_nonallocating(g, q, B, 4)
+    reusing(q, B, 4)
+    @test allocated(reusing, (q, B, 4)) == 0
+    # The number on the diagonal is added in place, without a second matrix.
+    @kernel covariance(q::Vector{Float64}, B::Matrix{Float64}) = begin
+        K::Matrix{Float64} = exp(q[1]) .* B .+ exp(q[2]) .* Matrix(1.0I, 4, 4)
+        lp::Float64 = logdet(cholesky(Symmetric(K)))
+    end
+    written = join((string(r.source) for r in gradient_kernel(covariance; active = :q).graph.recipes), "\n")
+    @test occursin("shifted(", written) && !occursin("unit_matrix(", written)
+end
+
 @testset "number types" begin
     @kernel whole_numbers(A::Matrix{Float64}, y::Vector{Int32}, Y::Matrix{UInt8}) = begin
         C = cholesky(Symmetric(A))

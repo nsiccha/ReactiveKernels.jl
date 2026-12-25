@@ -291,7 +291,13 @@ function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
     # `Matrix(…)` keeps the type of the entries, `Matrix{Float64}(…)` names it.
     E = M === Matrix ? eltype(T) : M isa DataType ? eltype(M) : Any
     isconcretetype(E) || return nothing
-    length(args) == 3 && T === LinearAlgebra.UniformScaling{Bool} && return write!(b, unit_matrix, type_name(E), args[2], args[3])
+    if length(args) == 3 && T <: LinearAlgebra.UniformScaling
+        unit = write!(b, unit_matrix, type_name(E), args[2], args[3])
+        T === LinearAlgebra.UniformScaling{Bool} && return unit
+        # `Matrix(1.0I, n, n)` is a common way to write `Matrix{Float64}(I, n, n)`.
+        shift = shift_of!(b, args[1])
+        return shift isa Number && isone(shift) ? unit : with_entries!(b, E, over_entries!(b, *, shift, unit))
+    end
     length(args) == 1 && is_structured(T) && !(T <: Cholesky) ? with_entries!(b, E, write!(b, dense, args[1])) : nothing
 end
 # `Matrix{Float64}(…)`, whose type is an expression and not a name.
@@ -342,18 +348,19 @@ function plus_identity!(b::Builder, args, sign_)
     length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
     A, J = sign_ === identity && atom_type(b, args[1]) <: LinearAlgebra.UniformScaling ? reverse(args) : args
     atom_type(b, J) <: LinearAlgebra.UniformScaling && atom_type(b, A) <: AbstractMatrix || return nothing
-    d = get(b.definitions, J, nothing)
-    if d isa Statement && d.f === (*) && any(is_number, atom_type.(Ref(b), d.args)) && I in constant.(d.args)
-        shift = d.args[findfirst(a -> is_number(atom_type(b, a)), d.args)]
-    elseif is_active(b, J)
-        refuse("a multiple of `I` that is not written as `s * I`")
-    else
-        shift = write!(b, getproperty, J, QuoteNode(:λ))
-    end
+    shift = shift_of!(b, J)
     sign_ === identity || (shift = write!(b, -, shift))
     A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift)), A)
     is_structured(atom_type(b, A)) && (A = write!(b, dense, A))
     write!(b, shifted, A, shift)
+end
+# The number `s` of `s * I`.
+function shift_of!(b::Builder, J)
+    d = get(b.definitions, J, nothing)
+    d isa Statement && d.f === (*) && any(is_number, atom_type.(Ref(b), d.args)) && I in constant.(d.args) &&
+        return d.args[findfirst(a -> is_number(atom_type(b, a)), d.args)]
+    is_active(b, J) && refuse("a multiple of `I` that is not written as `s * I`")
+    write!(b, getproperty, J, QuoteNode(:λ))
 end
 # `A .+ s .* Matrix(I, n, n)` needs no matrix for the second term.
 function plus_unit_matrix!(b::Builder, args)
