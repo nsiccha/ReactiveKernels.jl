@@ -30,6 +30,13 @@
 # - All ways are timed in turn, round after round, and the best round counts:
 #   whatever else the machine does only adds time.
 # - Plain reverse mode for Enzyme. If it fails on a model, that is its result.
+#   A spelling with a plate is also prepared with the core's own reverse for
+#   plates, in both its settings (`with_plate_reverse`), which is off by default
+#   and so has columns of its own. The fastest way that is right counts; one that
+#   is wrong is shown as wrong and not timed.
+# - A generated gradient that allocates counts with its mean over all rounds, as
+#   the garbage collector almost never runs in the best one. Enzyme always counts
+#   with its best round.
 # - The differences are wrong by more than 1e-6 where the density has a kink in its
 #   second derivative within a step, as `robust` can have at many points.
 # - `--first` measures the time to the first gradient, each in a process of its
@@ -44,6 +51,7 @@ using Printf
 
 include("written_models.jl")
 include("causes.jl")
+include("versions.jl")
 
 const REVERSE = AutoEnzyme(; mode = Enzyme.Reverse)
 @kernel warm_up(q::V, y::V) = begin
@@ -60,8 +68,15 @@ end
 
 # Each way without allocation first, then with it.
 density(kernel, args) = (() -> prepare_nonallocating(kernel, args...; want = :lp), () -> prepare(kernel; want = :lp))
-enzyme(kernel, args) = map(density(kernel, args)) do prepared
-    () -> InPlace(prepare_ad(prepared(), REVERSE, args...; active = :q), similar(args[1]))
+# The density is prepared under the same setting as its gradient, as the core asks.
+const PLATE_REVERSE = Dict{String,Union{Bool,Symbol}}("enzyme" => false, "enzyme_plates" => true, "enzyme_vector" => :vector)
+const ENZYME_WAYS = ("enzyme", "enzyme_plates", "enzyme_vector")
+enzyme_ways(kernel) = any(r -> recipe_kind(r) === :plate, plan(kernel; want = (:lp,)).recipes) ?
+    collect(ENZYME_WAYS) : ["enzyme"]
+enzyme(kernel, args, way = "enzyme") = map(density(kernel, args)) do prepared
+    () -> with_plate_reverse(PLATE_REVERSE[way]) do
+        InPlace(prepare_ad(prepared(), REVERSE, args...; active = :q), similar(args[1]))
+    end
 end
 function generated(kernel, args)
     gradient = gradient_kernel(kernel; active = :q, want = :lp)
@@ -124,7 +139,8 @@ end
 bytes(f::F, args::A) where {F,A} = (f(args...); f(args...); @allocated f(args...))
 function in_turn(fs, args; seconds = 0.6)
     foreach(f -> block(f, args, 1), fs)
-    calls = [clamp(round(Int, 2e4 / max(block(f, args, 3), 1.0)), 1, 2000) for f in fs]
+    # The best of several, as one bad estimate would give blocks that are too short.
+    calls = [clamp(round(Int, 2e4 / max(minimum(_ -> block(f, args, 3), 1:5), 1.0)), 1, 2000) for f in fs]
     best, total = fill(Inf, length(fs)), zeros(length(fs))
     stop, rounds = time() + seconds, 0
     while rounds < 20 || time() < stop && rounds < 400
@@ -136,7 +152,7 @@ function in_turn(fs, args; seconds = 0.6)
         rounds += 1
         rounds >= 5 && time() > stop + 5 && break
     end
-    best, total ./ rounds
+    best, total ./ rounds, calls
 end
 
 # --- one model at one size -----------------------------------------------------------------------
@@ -173,32 +189,29 @@ function measure(m, n)
         slopes = result_of(() -> Base.invokelatest(by_differences, f, args))
         slopes isa Exception && (row["differences"] = "failed: " * short(slopes); slopes = nothing)
         slopes === nothing || (found[spelling] = (value, slopes, 1e-6))
-        theirs = result_of() do
-            g, r, why = first_that_works(enzyme(kernel, args), args, outcome_of)
-            isempty(why) || (row["enzyme_without_allocation"] = "failed: " * why)
-            push!(ways, (spelling, "enzyme")); push!(fs, g)
-            r
-        end
-        if theirs isa Exception
-            row["enzyme"] = "failed: " * short(theirs)
-        else
-            row["enzyme"] = "ok"
-            if slopes !== nothing
-                row["enzyme_error_to_differences"], _ = largest_error(theirs[2], slopes)
+        # What the other gradients are compared with: the first of Enzyme's that is right, plain Enzyme if it is.
+        reference = nothing
+        for way in [enzyme_ways(kernel); row["generated"] == "accepted" ? ["generated"] : []]
+            got = result_of() do
+                first_that_works(way == "generated" ? generated(kernel, args) : enzyme(kernel, args, way), args, outcome_of)
             end
-            get(row, "enzyme_error_to_differences", 0.0) <= 1e-6 && (found[spelling] = (value, theirs[2], 1e-10))
+            if got isa Exception
+                row[way] = (way == "generated" ? "taken, but fails when it runs: " : "failed: ") * short(got)
+                continue
+            end
+            g, (v, slope), why = got
+            way == "generated" || (row[way] = "ok")
+            isempty(why) || (row[way * "_without_allocation"] = "failed: " * why)
+            row[way * "_same_value"] = same_value(v, value, n)
+            slopes === nothing || ((row[way * "_error_to_differences"], _) = largest_error(slope, slopes))
+            reference === nothing || ((row[way * "_error_to_enzyme"], row[way * "_error_at_entry"]) = largest_error(slope, reference))
+            # Only a gradient that is not wrong is timed.
+            startswith(verdict(row, way), "WRONG") || (push!(ways, (spelling, way)); push!(fs, g))
+            if way != "generated" && reference === nothing && is_right(row, way)
+                reference = slope
+                found[spelling] = (value, slope, 1e-10)
+            end
         end
-        row["generated"] == "accepted" || continue
-        ours = result_of() do
-            g, r, why = first_that_works(generated(kernel, args), args, outcome_of)
-            isempty(why) || (row["generated_without_allocation"] = "failed: " * why)
-            push!(ways, (spelling, "generated")); push!(fs, g)
-            r
-        end
-        ours isa Exception && (row["generated"] = "taken, but fails when it runs: " * short(ours); continue)
-        row["same_value"] = same_value(ours[1], value, n)
-        slopes === nothing || ((row["error_to_differences"], _) = largest_error(ours[2], slopes))
-        theirs isa Exception || ((row["error_to_enzyme"], row["error_at_entry"]) = largest_error(ours[2], theirs[2]))
     end
     # Is it one function in all spellings?
     if !isempty(found)
@@ -210,9 +223,10 @@ function measure(m, n)
         end
     end
     isempty(fs) && return rows
-    best, mean = Base.invokelatest(in_turn, fs, args)
-    for ((spelling, way), f, ns, all_rounds) in zip(ways, fs, best, mean)
+    best, mean, calls = Base.invokelatest(in_turn, fs, args)
+    for ((spelling, way), f, ns, all_rounds, n_calls) in zip(ways, fs, best, mean, calls)
         rows[spelling][way * "_ns"] = round(ns; sigdigits = 4)
+        rows[spelling][way * "_calls_per_block"] = n_calls
         b = rows[spelling][way * "_bytes"] = Base.invokelatest(bytes, f, args)
         # The garbage collector almost never runs in the best round.
         b == 0 || (rows[spelling][way * "_mean_ns"] = round(all_rounds; sigdigits = 4))
@@ -220,38 +234,27 @@ function measure(m, n)
     rows
 end
 
-"What the checks say about the generated gradient of one spelling."
-function verdict(row)
-    row["generated"] == "accepted" || return "-"
-    row["same_value"] || return "WRONG VALUE"
-    by_differences = haskey(row, "error_to_differences") ? row["error_to_differences"] <= 1e-6 : nothing
-    by_enzyme = haskey(row, "error_to_enzyme") ? row["error_to_enzyme"] <= 1e-10 : nothing
+"What the checks say about one way to take the gradient of one spelling."
+function verdict(row, way)
+    get(row, way, "-") in ("ok", "accepted") || return "-"
+    haskey(row, way * "_same_value") || return "not checked"
+    row[way * "_same_value"] || return "WRONG VALUE"
+    by_differences = haskey(row, way * "_error_to_differences") ? row[way * "_error_to_differences"] <= 1e-6 : nothing
+    by_enzyme = haskey(row, way * "_error_to_enzyme") ? row[way * "_error_to_enzyme"] <= 1e-10 : nothing
     by_enzyme === nothing && by_differences === nothing && return "not checked"
-    by_enzyme === nothing && return by_differences ? "right by differences, no Enzyme" : "WRONG"
+    by_enzyme === nothing && return by_differences ? "right by differences" : "WRONG by differences"
     by_differences === nothing && return by_enzyme ? "right by Enzyme, no differences" : "WRONG"
     by_enzyme && by_differences ? "right" : by_enzyme ? "agrees with Enzyme, off from differences" :
         by_differences ? "off from Enzyme, right by differences" : "WRONG"
 end
-is_right(row) = verdict(row) in ("right", "right by differences, no Enzyme", "right by Enzyme, no differences",
+is_right(row, way) = verdict(row, way) in ("right", "right by differences", "right by Enzyme, no differences",
     "off from Enzyme, right by differences")
-enzyme_verdict(row) = !haskey(row, "enzyme_error_to_differences") ? "-" :
-    row["enzyme_error_to_differences"] <= 1e-6 ? "right" : "off from differences"
 
 # --- output ------------------------------------------------------------------------------------------
 
-function commit_of(pkg)
-    dir = pkgdir(pkg)
-    try
-        head = readchomp(pipeline(`git -C $dir rev-parse HEAD`; stderr = devnull))
-        isempty(readchomp(`git -C $dir status --porcelain -- $dir`)) ? head : head * " with changes"
-    catch
-        "no git checkout"
-    end
-end
 header() = Dict{String,Any}(
-    "reactivekernels" => string(pkgversion(ReactiveKernels), " ", commit_of(ReactiveKernels)),
-    "derivatives" => string(pkgversion(ReactiveKernelsDerivatives), " ", commit_of(ReactiveKernelsDerivatives)),
-    "enzyme" => string(pkgversion(Enzyme), " ", commit_of(Enzyme)),
+    "reactivekernels" => version_of(ReactiveKernels), "derivatives" => version_of(ReactiveKernelsDerivatives),
+    "enzyme" => version_of(Enzyme), "script" => commit_at(@__DIR__),
     "julia" => string(VERSION), "host" => gethostname(), "cpu" => Sys.cpu_info()[1].model,
     "blas" => "one thread", "load_at_start" => collect(Sys.loadavg()))
 
@@ -259,23 +262,23 @@ points_of(key) = parse(Int, key[length("points_")+1:end])
 function write_tables(stem, head, results)
     lines = sort!([(m, s, points_of(k)) for (m, by_size) in results for (k, rows) in by_size for s in keys(rows)])
     row(m, s, n) = results[m]["points_$n"][s]
-    top = ["# " * k * ": " * string(head[k]) for k in ("reactivekernels", "derivatives", "enzyme", "julia")]
+    top = ["# " * k * ": " * string(head[k]) for k in ("reactivekernels", "derivatives", "enzyme", "script", "julia") if haskey(head, k)]
     open(stem * ".stable.tsv", "w") do io
         foreach(l -> println(io, l), top)
-        println(io, "model\tspelling\tpoints\tgenerated\tgradient\tgenerated_bytes\tenzyme\tenzyme_gradient\tenzyme_bytes\tsame_as_other_spellings\tdensity")
+        println(io, "model\tspelling\tpoints\tgenerated\tgradient\tgenerated_bytes\t", join((string(w, "\t", w, "_gradient\t", w, "_bytes") for w in ENZYME_WAYS), '\t'), "\tsame_as_other_spellings\tdensity")
         for (m, s, n) in lines
             r = row(m, s, n)
-            println(io, join((m, s, n, r["generated"], verdict(r), get(r, "generated_bytes", "-"), r["enzyme"], enzyme_verdict(r),
-                get(r, "enzyme_bytes", "-"), get(r, "same_as_other_spellings", "-"), r["density"]), '\t'))
+            println(io, join((m, s, n, r["generated"], verdict(r, "generated"), get(r, "generated_bytes", "-"),
+                ((get(r, w, "-"), verdict(r, w), get(r, w * "_bytes", "-")) for w in ENZYME_WAYS)..., get(r, "same_as_other_spellings", "-"), r["density"]), '\t'))
         end
     end
     open(stem * ".times.tsv", "w") do io
         foreach(l -> println(io, l), [top; "# host: $(head["host"]), $(head["cpu"])"; "# ns per call, best round, and the mean where a call allocates; load $(head["load_at_start"])"])
-        println(io, "model\tspelling\tpoints\tdensity_ns\tenzyme_ns\tgenerated_ns\tenzyme_mean_ns\tgenerated_mean_ns")
+        println(io, "model\tspelling\tpoints\tdensity_ns\tenzyme_ns\tenzyme_plates_ns\tenzyme_vector_ns\tgenerated_ns\tenzyme_mean_ns\tgenerated_mean_ns")
         for (m, s, n) in lines
             r = row(m, s, n)
             println(io, join((m, s, n, (get(r, k, "-") for k in
-                ("density_ns", "enzyme_ns", "generated_ns", "enzyme_mean_ns", "generated_mean_ns"))...), '\t'))
+                ("density_ns", "enzyme_ns", "enzyme_plates_ns", "enzyme_vector_ns", "generated_ns", "enzyme_mean_ns", "generated_mean_ns"))...), '\t'))
         end
     end
 end
@@ -285,26 +288,31 @@ function write_files(output, head, results, seconds)
     write_tables(splitext(output)[1], head, results)
 end
 
-"The fastest spelling of one way: its time, name and bytes per call, or `nothing`."
-function fastest(rows, way, counts = r -> true)
-    timed = [(r[way * "_ns"], s, r[way * "_bytes"]) for (s, r) in rows if haskey(r, way * "_ns") && counts(r)]
+const WAY_NAMES = Dict("enzyme" => "", "enzyme_plates" => " with plate reverse", "enzyme_vector" => " with vector plate reverse", "generated" => "")
+"The fastest of these ways over all spellings, of those that are right: its time, name and bytes per call, or `nothing`."
+function fastest(rows, ways)
+    time(r, w) = w == "generated" ? get(r, w * "_mean_ns", r[w * "_ns"]) : r[w * "_ns"]
+    timed = [(time(r, w), s * WAY_NAMES[w], r[w * "_bytes"]) for (s, r) in rows for w in ways if haskey(r, w * "_ns") && is_right(r, w)]
     isempty(timed) ? nothing : minimum(timed)
 end
 function print_summary(results, order)
-    println("\nmodel              points  Enzyme's best                  generated's best               ratio  gradient, and spellings not taken")
+    println("\nmodel              points  Enzyme's best                                generated's best               ratio  gradient, and spellings not taken")
     for (m, n) in order
         rows = results[m]["points_$n"]
-        e, g = fastest(rows, "enzyme"), fastest(rows, "generated", is_right)
+        e, g = fastest(rows, ENZYME_WAYS), fastest(rows, ("generated",))
         cell(x) = x === nothing ? "-" : string(@sprintf("%.4g ns, %s", x[1], x[2]), x[3] == 0 ? "" : ", $(x[3]) B")
         one = all(get(r, "same_as_other_spellings", true) for r in values(rows))
-        notes = unique(sort!([verdict(r) for r in values(rows) if verdict(r) != "-"]))
+        notes = unique(sort!([verdict(r, "generated") for r in values(rows) if verdict(r, "generated") != "-"]))
         one || pushfirst!(notes, "SPELLINGS DIFFER")
         for (s, r) in sort!(collect(rows); by = first)
             startswith(r["density"], "failed") && push!(notes, string(s, " density ", r["density"]))
             r["generated"] == "accepted" || push!(notes, string(s, " ", r["generated"]))
-            startswith(r["enzyme"], "failed") && push!(notes, string(s, " Enzyme failed"))
+            for w in ENZYME_WAYS
+                startswith(get(r, w, "-"), "failed") && push!(notes, string(s, " Enzyme", WAY_NAMES[w], " failed"))
+                is_right(r, w) || verdict(r, w) == "-" || push!(notes, string(s, " Enzyme", WAY_NAMES[w], ": ", verdict(r, w)))
+            end
         end
-        println(rpad(m, 19), rpad(n, 8), rpad(cell(e), 31), rpad(cell(g), 31),
+        println(rpad(m, 19), rpad(n, 8), rpad(cell(e), 45), rpad(cell(g), 31),
             rpad(e === nothing || g === nothing || !one ? "-" : @sprintf("%.2f", g[1] / e[1]), 7), join(notes, "; "))
     end
 end
@@ -312,7 +320,7 @@ end
 # --- the time to the first gradient ---------------------------------------------------------------------
 
 function first_gradient(name, spelling, way)
-    make = way == "enzyme" ? enzyme : generated
+    make(kernel, args) = way == "generated" ? generated(kernel, args) : enzyme(kernel, args, way)
     gradient(kernel, args) = first_that_works(make(kernel, args), args, outcome_of)
     small = ([0.3, -0.2], toy(3, 0.7))
     gradient(warm_up, small)
@@ -322,7 +330,7 @@ function first_gradient(name, spelling, way)
 end
 function first_gradients(names)
     found = Dict{String,Any}()
-    for m in WRITTEN, spelling in keys(m.spellings), way in ("enzyme", "generated")
+    for m in WRITTEN, spelling in keys(m.spellings), way in [enzyme_ways(m.spellings[spelling]); "generated"]
         m.name in names || continue
         command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(@__FILE__) --first-of=$(m.name),$spelling,$way`
         out, err = IOBuffer(), IOBuffer()
@@ -336,7 +344,7 @@ function first_gradients(names)
         else
             entry[way * "_first_seconds"] = said
         end
-        println(rpad(m.name, 19), rpad(spelling, 14), rpad(way, 10), said === nothing ? entry[way * "_first"] :
+        println(rpad(m.name, 19), rpad(spelling, 14), rpad(way, 15), said === nothing ? entry[way * "_first"] :
             @sprintf("%.2f s to the first gradient", said))
     end
     found
@@ -361,7 +369,7 @@ function scoreboard(; output = nothing, only_models = String[], sizes = Int[], f
         end
         get!(Dict{String,Any}, results, m.name)["points_$n"] = rows
         push!(order, (m.name, n))
-        println(stderr, m.name, " at ", n, ": ", join((string(s, " ", r["generated"], ", ", verdict(r)) for (s, r) in rows), "; "))
+        println(stderr, m.name, " at ", n, ": ", join((string(s, " ", r["generated"], ", ", verdict(r, "generated"), join((string(", Enzyme", WAY_NAMES[w], " ", verdict(r, w)) for w in ENZYME_WAYS[2:3] if haskey(r, w)))) for (s, r) in rows), "; "))
         output === nothing || write_files(output, head, results, seconds)
     end
     head["load_at_end"] = collect(Sys.loadavg())

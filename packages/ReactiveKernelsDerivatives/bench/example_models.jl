@@ -29,7 +29,8 @@ function density_of(kernel::KernelSpec)
         try
             plan(kernel; want = (name,))
             return name
-        catch
+        catch e
+            e isa InterruptException && rethrow()
         end
     end
     length(kernel.want_names) == 1 ? only(kernel.want_names) : Symbol("")
@@ -45,6 +46,19 @@ function position_of(kernel::KernelSpec)
     T(v) = ReactiveKernels.valtype(v)
     at = findfirst(v -> T(v) <: AbstractFloat || T(v) <: AbstractArray{<:AbstractFloat}, collect(p.have))
     at === nothing ? () : (kernel.have_names[at],)
+end
+
+# The examples may be loaded without their package, so their files say where they are.
+function examples_commit()
+    for name in names(ReactiveKernelsPPLExamples; all = true)
+        isdefined(ReactiveKernelsPPLExamples, name) && endswith(string(name), "Example") || continue
+        example = getglobal(ReactiveKernelsPPLExamples, name)
+        example isa Module || continue
+        for build in filter(n -> startswith(string(n), "build_"), names(example; all = true))
+            return commit_at(dirname(string(first(methods(getglobal(example, build))).file)))
+        end
+    end
+    "no examples"
 end
 
 "All models, and the names of those that could not be built with the reason."
@@ -73,6 +87,7 @@ function example_models()
                 active = want === Symbol("") ? () : position_of(kernel)
                 push!(models, Model("ReactiveKernelsPPLExamples", label, kernel, want, active, (;)))
             catch e
+                e isa InterruptException && rethrow()
                 push!(not_built, (label, first(sprint(showerror, e), 200)))
             end
         end
