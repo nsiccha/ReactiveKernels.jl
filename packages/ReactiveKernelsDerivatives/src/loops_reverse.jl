@@ -19,6 +19,8 @@ struct Shadows
     # Steps that set an entry of a shadow to 0 that nothing reads again.
     unread::Vector{Any}
     written_once::Set{Symbol}
+    # The branch that each way back through one came from.
+    came_from::IdDict{Any,Any}
     # Whether the reverse is part of the region it reverses. Else a region of its own
     # makes the shadows, and the cotangents it starts from come from outside.
     one_region::Bool
@@ -126,7 +128,8 @@ function hand_back!(w::Sweep, r::Region)
     # The gradient of one number is taken for the cotangent 1, together with the
     # number itself, and multiplied by the cotangent it has afterwards.
     together = length(reached) == 1 && is_number(b.types[r.names[only(reached)]])
-    shadows = Shadows(stored_arrays(r.steps), passing, Dict{Symbol,Symbol}(), Symbol[], Set{Symbol}(), Any[], written_once(b, r.steps), together)
+    shadows = Shadows(stored_arrays(r.steps), passing, Dict{Symbol,Symbol}(), Symbol[], Set{Symbol}(), Any[], written_once(b, r.steps),
+        IdDict{Any,Any}(), together)
     forward = copy(r.steps)
     arm = Sweep(nested(b), Inside(shadows, names_made(forward), forward, 0, nothing, Set{Symbol}(), names_from_outside(r)))
     for k in reached
@@ -516,7 +519,7 @@ function finish!(pass::LoopReverse, given)
     at = findfirst(s -> s === l, inside.forward)
     if isempty(pass.slopes) && moved_forward!(w, arm, at, given)
         at = findfirst(s -> s === l, inside.forward)
-        run_once!(arm.inside.forward, arm.b.steps, Set{Symbol}(a for a in pass.next if a isa Symbol))
+        run_once!(arm.inside.forward, arm.b.steps, Set{Symbol}(a for a in pass.next if a isa Symbol), inside.shadows.came_from)
         inside.forward[at] = Loop(l.position, l.passes, [l.carried; pass.carried], Any[l.seeds; pass.seeds],
             [l.finals; pass.finals], Block(Any[arm.inside.forward; arm.b.steps], Any[l.body.results; pass.next]), l.kept, l.counter)
         union!(inside.own, pass.finals)
@@ -541,15 +544,18 @@ end
 """
 Put the way back through a branch behind the branch's own steps in the pass, so that
 its condition and its arm run once. `back` are the steps of the way back of a pass that
-follows its `forward` steps at once, and `read` what else reads them. Only for a branch
-whose way back reads nothing that is made after the branch.
+follows its `forward` steps at once, `read` what else reads them, and `came_from` the
+branch of each way back. Another branch with the same condition will not do: an entry
+that the arm reads may be written between the two. Only for a branch whose way back reads
+nothing that is made after the branch.
 """
-function run_once!(forward, back, read::Set{Symbol})
+function run_once!(forward, back, read::Set{Symbol}, came_from)
     for c in filter(s -> s isa Choice, back)
-        # The way back began as a copy of the branch.
-        begins(a, b) = length(a.steps) <= length(b.steps) && all(k -> a.steps[k] === b.steps[k], eachindex(a.steps))
-        at = findfirst(s -> s isa Choice && s.condition === c.condition && begins(s.yes, c.yes) && begins(s.no, c.no), forward)
+        at = findfirst(s -> s === get(came_from, c, nothing), forward)
         at === nothing && continue
+        # The way back began as a copy of the branch. A branch inside it was copied too.
+        begins(a, b) = length(a.steps) <= length(b.steps) && all(k -> a.steps[k] === b.steps[k], eachindex(a.steps))
+        begins(forward[at].yes, c.yes) && begins(forward[at].no, c.no) || continue
         others = filter(s -> s !== c, back)
         isdisjoint(names_from_outside(c), union!(names_made(@view forward[at:end]), names_made(others))) || continue
         s, needed = forward[at], union(read, map(names_from_outside, others)...)
