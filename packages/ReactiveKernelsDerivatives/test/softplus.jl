@@ -49,6 +49,21 @@ for T in (Float64, Float32)
         @kernel $(named(:wide_one))(q::$V, y::$V) = begin
             lp = sum(y .* q .- log.(1.0 .+ exp.(q)))
         end
+        # Two numbers: by themselves, and in a loop where each pass reads the last one's.
+        @kernel $(named(:one_pair))(q::$V, y::$V) = begin
+            lp::$T = logaddexp(q[1], q[2]) + y[1] * q[1]
+        end
+        @kernel $(named(:one_by_one))(q::$V, y::$V) = begin
+            lp::$T = let total = 2 * q[1]
+                for k in 1:length(y)
+                    total = logaddexp(total, y[k] * q[2]) - q[1] / 4
+                end
+                total
+            end
+        end
+        @kernel $(named(:no_dot))(q::$V, y::$V) = begin
+            lp::$T = sum(logaddexp(q, y))
+        end
         # Data that the gradient does not flow through, in whole numbers.
         @kernel $(named(:whole_numbers))(q::$V, k::Vector{Int}, m::Vector{Int}) = begin
             lp = sum(q .* logaddexp.(k, m))
@@ -161,5 +176,67 @@ end
         bytes(f, q, y) = @allocated f(q, y)
         @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
         @test last(fixed(q, y)) ≈ last(of(name)(q, y))
+    end
+end
+
+@testset "logaddexp of two numbers, $T" for T in (Float64, Float32)
+    spec(name) = getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32"))
+    pair = prepare(gradient_kernel(spec(:one_pair); active = :q))
+    share(a, b) = T(1 / (1 + exp(big(b) - big(a))))
+    # The value is the one that `logaddexp` gives, to the last bit.
+    for (a, b) in ((0.5, -1), (-1, 0.5), (3, 3), (0, -0.0), (40, 1), (1, 40), (-700, -701), (1e-3, 90), (2, 2.0001))
+        value, slopes = pair(T[a, b], T[0.25])
+        @test value === Softplus.logaddexp(T(a), T(b)) + T(0.25) * T(a)
+        @test slopes ≈ [share(T(a), T(b)) + T(0.25), share(T(b), T(a))]
+    end
+    for (a, b) in ((Inf, 1), (1, Inf), (-Inf, 1), (Inf, Inf), (-Inf, -Inf), (Inf, -Inf))
+        value, slopes = pair(T[a, b], T[0])
+        @test isequal(value, Softplus.logaddexp(T(a), T(b)) + 0 * T(a))
+        @test slopes == (a == b ? [0.5, 0.5] : a > b ? [1, 0] : [0, 1])
+    end
+    @test all(isnan, [first(pair(T[NaN, 1], T[1])); last(pair(T[NaN, 1], T[1]))])
+    # Julia has no such call either, and the refusal names what the author wrote.
+    refusal = try gradient_kernel(spec(:no_dot); active = :q) catch e; e end
+    @test refusal isa GradientError && occursin("`logaddexp` cannot be called with", sprint(showerror, refusal))
+    # The value and both slopes read one exponential.
+    @test count(r"\bexp\(", join((string(r.source) for r in gradient_kernel(spec(:one_pair); active = :q).graph.recipes), "\n")) == 1
+
+    loop = gradient_kernel(spec(:one_by_one); active = :q)
+    enzyme = ad_value_and_gradient_kernel(Softplus.one_by_one, AutoEnzyme(); active = :q, want = :lp)
+    bytes(f, q, y) = @allocated f(q, y)
+    for (q, y) in ((T[0.3, 0.7], T[0.5, 1, -2]), (T[0.3, 0.7], T[]), (T[0.3, -90], T[1, 1]), (T[0.3, 0.7], T.(randn(1000))))
+        value, slopes = prepare(loop)(q, y)
+        there = enzyme(Float64.(q), Float64.(y))
+        # In 32 bits a long loop loses digits on both ways.
+        rtol = T === Float64 ? 1e-10 : 1e-3
+        @test isapprox(value, first(there); rtol) && isapprox(slopes, last(there); rtol, atol = rtol / 100)
+        fixed = prepare_nonallocating(loop, q, y)
+        @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0 && isapprox(last(fixed(q, y)), slopes)
+        # JavaScript takes numbers of 64 bits only.
+        T === Float64 && length(y) < 1000 && for g in (loop, gradient_kernel(spec(:one_pair); active = :q))
+            isempty(y) && g !== loop && continue
+            there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value
+            here = prepare(g)(q, y)
+            @test first(there) ≈ first(here) && last(there) ≈ last(here)
+        end
+    end
+end
+
+# A shader computes with 32 bits.
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "logaddexp of two numbers in WebGPU: $name" for name in (:one_pair32, :one_by_one32)
+    g = gradient_kernel(getglobal(Softplus, name); active = :q)
+    y = Float32[0.5, 1, -2]
+    source = wgsl_source(g, Float32[0.3, -1.2], y)
+    if rk_wgsl_available(source)
+        for q in (Float32[0.3, -1.2], Float32[-1.2, 0.3], Float32[2, 2], Float32[60, 1])
+            got = rk_wgsl_evaluate(source, (; q, y), 1)
+            value, slopes = prepare(g)(q, y)
+            @test all(iszero, got["failures"])
+            @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(got["q_bar"], slopes; rtol = 1e-4)
+        end
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
     end
 end

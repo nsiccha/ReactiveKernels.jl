@@ -570,6 +570,74 @@ end
     sum(sin.(x))
 end
 
+# Shapes of the bench lane: what the inner loop reads is not the input itself, and one
+# sum over both loops with nothing or with a function after it.
+@kernel of_a_copy(q::V, y::V) = lp::Float64 = begin
+    z = q .* q
+    s = 0.0
+    for i in eachindex(y)
+        inner = 0.0
+        for j in eachindex(z)
+            inner += z[j] * y[i]
+        end
+        s += inner
+    end
+    exp(s / 10)
+end
+@kernel one_sum(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y)
+        for j in eachindex(q)
+            s += q[j] * y[i]
+        end
+    end
+    s
+end
+@kernel one_sum_then_function(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y), j in eachindex(q)
+        s += (q[j] - y[i])^2
+    end
+    -s / 2 + log(1 + s)
+end
+@kernel active_factor(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y)
+        inner = 0.0
+        for j in eachindex(q)
+            inner += q[j]^2 * y[i]
+        end
+        s += inner
+    end
+    s * sin(q[1])
+end
+@kernel function_in_each_pass(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y)
+        inner = 1.0
+        for j in eachindex(q)
+            inner += (q[j] * y[i])^2
+        end
+        s += log(inner)
+    end
+    s^2 / 2
+end
+
+# The inner loop hands back numbers only, which get the factor afterwards.
+@kernel numbers_only(q::V, y::V) = lp::Float64 = begin
+    a = q[1]
+    c = q[2]
+    t = 0.0
+    for i in eachindex(y)
+        s = 0.0
+        for j in eachindex(y)
+            s += a * y[j] + c * y[i]
+        end
+        t += s
+    end
+    t * q[3]
+end
+
 # Names set in the arms, one of which throws, and a check in every pass.
 @kernel checks_in_loop(q::V, y::V) = begin
     lp::Float64 = begin
@@ -980,7 +1048,9 @@ const LOOPS = [
             LK.scaled_later, LK.squared_later, LK.in_a_third, LK.state_in_a_third))...,
     ((kernel, active, n -> (series(3), series(n, 0.4))) for active in (:q, :y), kernel in
         (LK.times_first, LK.squared_total, LK.exponential_total, LK.weighted_inner, LK.three_deep,
-            LK.factor_before, LK.factor_after, LK.reads_two_levels))...,
+            LK.factor_before, LK.factor_after, LK.reads_two_levels, LK.of_a_copy, LK.one_sum,
+            LK.one_sum_then_function, LK.active_factor, LK.function_in_each_pass,
+            LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
 ]
 moved_by(x::Number, i, h) = x + h
@@ -1027,6 +1097,7 @@ end
     # The other loop of this one has three passes.
     @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
     @test f(LK.squared_later, :A)(zeros(0, 0), none, none) == (0.0, zeros(0, 0))
+    @test f(LK.times_first, :q)([0.3, 0.4, 0.5], none) == (0.0, zeros(3))
     # An infinite factor of a sum over no passes.
     @test f(LK.observed_ar1, :q)([0.3, 0.4, -800.0], [1.0]) == (0.0, zeros(3))
     y = series(5)
@@ -1133,5 +1204,54 @@ end
         slope = prepare(gradient_kernel(LK.checks_inbounds; active = :q); want)
         @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0])
         @test_throws ArgumentError slope([0.3, 0.4], [1.0, -6.0])
+    end
+end
+
+# A statement of its own inside a pass, as the call of a helper with a loop makes one. The
+# way back through the pass is written twice here, for the factor `q[1]` of the total.
+@testset "loops: a statement with a loop inside a pass" begin
+    D = parentmodule(gradient_kernel)
+    # Arrays filled in the pass, or one number that a loop there adds up.
+    function filled(pass, yi)
+        both = D.filled!(pass, [:root, :twice], (Float64, Float64), D.write!(pass, length, :q)) do body, k
+            x = D.write!(body, getindex, :q, k)
+            Any[D.write!(body, sqrt, x), D.write!(body, *, x, 2)]
+        end
+        D.write!(pass, *, D.write!(pass, sum, both.atoms[2]), yi)
+    end
+    added(pass, yi) = D.region_of!(pass, [:s]) do own
+        only(D.loop!(own, D.write!(own, length, :q), [:s], Any[0.0]) do body, k, held
+            x = D.write!(body, getindex, :q, k)
+            Any[D.write!(body, +, held[1], D.write!(body, *, D.write!(body, *, x, 2), yi))]
+        end)
+    end
+    function slope(statement, factor, q, y)
+        b = D.Builder(LoopKernels)
+        for x in (:q, :y)
+            push!(b.used, x)
+            b.types[x] = Vector{Float64}
+        end
+        push!(b.active, :q)
+        total = D.region_of!(b, [:total]) do inner
+            first_entry = D.write!(inner, getindex, :q, 1)
+            sums = D.loop!(inner, D.write!(inner, length, :y), [:t], Any[0.0]) do pass, position, inside
+                Any[D.write!(pass, +, inside[1], statement(pass, D.write!(pass, getindex, :y, position)))]
+            end
+            factor ? D.write!(inner, *, only(sums), first_entry) : only(sums)
+        end
+        b.forward = false
+        w = D.Sweep(b)
+        D.give!(w, total, 1)
+        D.backwards!(w, copy(b.steps))
+        steps, atoms = D.written(b, D.Block(b.steps, Any[total, D.total!(w, :q)]))
+        f = Base.eval(LoopKernels, Expr(:->, Expr(:tuple, :q, :y), Expr(:block, steps..., Expr(:tuple, atoms...))))
+        Base.invokelatest(f, q, y)
+    end
+    q, y = [4.0, 9.0], [1.0, 0.5]
+    @test all(slope(added, false, q, y) .== (39.0, [3.0, 3.0]))
+    @test all(slope(added, true, q, y) .== (156.0, [51.0, 12.0]))
+    @test all(slope(added, true, q, Float64[]) .== (0.0, [0.0, 0.0]))
+    for factor in (false, true)
+        @test_throws "from every pass" slope(filled, factor, q, y)
     end
 end
