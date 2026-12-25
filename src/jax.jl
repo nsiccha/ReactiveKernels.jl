@@ -1108,6 +1108,8 @@ _py_negate(x::AbstractString) = (_py_precedence(x) < _PY_PRECEDENCE["unary"] ? "
 # --- literals -----------------------------------------------------------------------
 
 _jax_literal(x::Bool) = _PyVal(x ? "True" : "False", Bool, true)
+# Whether `v` is a truth value known while emitting, as a test of types is.
+_jax_known_truth(v::_PyVal) = v.T === Bool && v.static && v.code in ("True", "False")
 _jax_literal(x::Integer) = _PyVal(string(x), typeof(x), true)
 function _jax_literal(x::AbstractFloat)
     isnan(x) && return _PyVal("jnp.nan", typeof(x), true)
@@ -1739,6 +1741,9 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
         closed = _jax_closed_callable(v)
         closed === nothing || (ctx.locals[lhs] = closed; return)
         _jax_rebinding!(ctx, lhs)
+        # So does one of a truth value known while emitting (`matrix = B isa
+        # AbstractMatrix`): a branch on it translates only the arm Julia runs.
+        _jax_known_truth(v) && (ctx.locals[lhs] = v; return)
         name = _jax_fresh(ctx, lhs)
         _jax_emit!(ctx, name * " = " * v.code)
         _jax_bound_alias!(ctx, name, v)
@@ -7805,6 +7810,8 @@ a broadcast, elementwise to arrays, so its code must act elementwise. A
 package adds one for its own function with a method of this function.
 """
 _jax_elementwise_call(ctx::_JaxContext, f, args::Vector{_PyVal}) = nothing
+_jax_elementwise_call(ctx::_JaxContext, ::typeof(!), args::Vector{_PyVal}) =
+    length(args) == 1 && _jax_known_truth(args[1]) ? _jax_literal(args[1].code == "False") : nothing
 
 # The value of Python arithmetic on numeric literals and `pi` (`2 / jnp.pi`),
 # computed as Python does in float64, or `nothing` for any other code or a
@@ -12871,7 +12878,7 @@ _jax_source_captures_key(c::NamedTuple) =
 function _jax_input_key(ctx, a::_PyVal)
     # Authored Boolean literals can select a helper's branch while emitting.
     # Values read from data have identifiers, so remain runtime arguments.
-    a.T === Bool && a.static && a.code in ("True", "False") && return (:boolean_literal, a.code)
+    _jax_known_truth(a) && return (:boolean_literal, a.code)
     if a.T isa _JaxAggregate
         return (:aggregate, a.T.T, Tuple(_jax_input_key(ctx, f) for f in a.T.fields))
     elseif a.T isa _JaxCallable && a.T.f isa _JaxClosure
@@ -13771,7 +13778,7 @@ function _jax_static_parameter(ctx::_JaxContext, a::_PyVal)
     _jax_symbols(a) === nothing || return a.origin.value
     a.T isa Type && a.T <: Function && Base.issingletontype(a.T) && return a.T.instance
     a.T === Symbol && return _jax_static_symbol(ctx, a)
-    a.T === Bool && a.static && a.code in ("True", "False") && return a.code == "True"
+    _jax_known_truth(a) && return a.code == "True"
     if a.static && a.T isa Type && a.T <: Tuple{Vararg{Symbol}}
         ex = Meta.parse(a.code)
         ex isa Expr && ex.head === :tuple && all(x -> x isa String, ex.args) &&
