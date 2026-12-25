@@ -34,7 +34,7 @@ function updates(head::Symbol)
     startswith(text, '.') ? nothing : Symbol(chop(text))
 end
 
-const LOOPS = (:for, :while, :generator, :comprehension, :typed_comprehension, :flatten)
+const LOOPS = (:generator, :comprehension, :typed_comprehension, :flatten)
 
 lower!(b::Builder, s::Scope, x) = x
 lower!(b::Builder, s::Scope, ::LineNumberNode) = nothing
@@ -58,13 +58,17 @@ function lower!(b::Builder, s::Scope, ex::Expr)
             never(b, check) && return check
         end
         checked!(b, lower!(b, s, last(steps)), check)
+    elseif head === :(=) && is_entry(args[1])
+        lower_store!(b, s, args[1], args[2])
+    elseif head === :(=) && Meta.isexpr(args[1], :tuple)
+        assign_parts!(b, s, args[1].args, lower!(b, s, args[2]))
     elseif head === :(=)
         name = args[1] isa Symbol ? args[1] : Meta.isexpr(args[1], :(::), 2) ? args[1].args[1] : nothing
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
         value = lower!(b, s, args[2])
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = value
-    elseif length(args) == 2 && args[1] isa Symbol && updates(head) !== nothing
+    elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing
         lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
         foreach(a -> Meta.isexpr(a, :(=), 2) && lower!(b, s, a), args)
@@ -88,18 +92,22 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         lower_call!(b, s, args[1], args[2].args, true)
     elseif head === :. && length(args) == 2 && args[2] isa QuoteNode
         owner = module_of(s, args[1])
-        owner === nothing ? write!(b, getproperty, lower!(b, s, args[1]), args[2]) : GlobalRef(owner, args[2].value)
+        owner === nothing || return GlobalRef(owner, args[2].value)
+        whole = lower!(b, s, args[1])
+        whole isa Parts ? part(whole, args[2].value) : write!(b, getproperty, whole, args[2])
     elseif head === :ref
         lower_read!(b, s, args)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
         write!(b, Base.vect, (lower!(b, s, a) for a in args)...)
-    elseif head === :tuple && !any(a -> Meta.isexpr(a, (:(=), :parameters, :...)), args)
-        write!(b, tuple, (lower!(b, s, a) for a in args)...)
+    elseif head === :tuple
+        parts!(b, s, args)
     elseif head === Symbol("'")
         write!(b, adjoint, lower!(b, s, args[1]))
     elseif head === :macrocall
-        lower!(b, s, macroexpand(s.mod, ex))
+        lower!(b, s, without_macro(s, ex))
+    elseif head === :for || head === :while
+        lower_loop!(b, s, ex)
     elseif head === :string
         write!(b, string, (lower!(b, s, a) for a in args)...)
     elseif head === :meta || head === :inbounds
@@ -115,7 +123,8 @@ end
 function lower_let!(lower_body!, b::Builder, s::Scope, args)
     inside = copy(s)
     bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
-    foreach(a -> lower!(b, inside, a), bindings)
+    check = nothing
+    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
     # What the head of the `let` binds or its body declares `local` is new.
     # Any other name of the outside is the same variable inside.
     declared = local_names!(Set{Symbol}(), args[2])
@@ -125,7 +134,13 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     for (name, value) in inside.names
         haskey(s.names, name) && !(name in own) && (s.names[name] = value)
     end
-    result
+    checked!(b, result, check)
+end
+
+# `@inbounds` and `@simd` say how fast something may run, not what it does.
+function without_macro(s::Scope, ex::Expr)
+    name = ex.args[1] isa GlobalRef ? ex.args[1].name : Meta.isexpr(ex.args[1], :., 2) ? ex.args[1].args[2].value : ex.args[1]
+    name in (Symbol("@inbounds"), Symbol("@simd")) ? last(ex.args) : macroexpand(s.mod, ex; recursive = false)
 end
 
 module_of(s::Scope, x) = nothing
@@ -143,6 +158,7 @@ end
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
     T isa Type && atom_type(b, value) <: T && return value
+    value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
     write!(b, convert, type, value)
 end
@@ -196,6 +212,14 @@ end
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
+    if dotted && any(a -> atom_type(b, a) <: Union{Tuple,NamedTuple}, args)
+        # Julia runs over the tuple's parts and gives a tuple of the results.
+        any(a -> is_array(atom_type(b, a)), args) || refuse(show_call(ref, dotted), " runs over the parts of a tuple")
+    elseif !dotted
+        ismissing(packed_names(f)) || return Parts(args, packed_names(f))
+        any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
+    end
+    args = Any[whole!(b, a) for a in args]
     types = Type[atom_type(b, a) for a in args]
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
@@ -223,6 +247,11 @@ end
 # `x[i]`, with `end` and `:`.
 function lower_read!(b::Builder, s::Scope, args)
     array = lower!(b, s, args[1])
+    if array isa Parts
+        k = length(args) == 2 ? lower!(b, s, args[2] === :end ? length(array.atoms) : args[2]) : nothing
+        k isa Union{Int,QuoteNode} && return part(array, k isa QuoteNode ? k.value : k)
+        array = whole!(b, array)
+    end
     inside = copy(s)
     index = map(enumerate(args[2:end])) do (k, i)
         i === :(:) && return GlobalRef(Base, :(:))

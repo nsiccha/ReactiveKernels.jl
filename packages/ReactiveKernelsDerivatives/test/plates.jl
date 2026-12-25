@@ -22,6 +22,15 @@ const V, M = Vector{Float64}, Matrix{Float64}
     end
     lp::Float64 = sum(cells) - length(y) * q[2]
 end
+# Without a cell, what the cells share is divided by all the same.
+@kernel divided_by_shared(q::V, y::V) = begin
+    a, b = q[1], q[2]
+    cells = plate(y) do yi
+        t = a * b
+        (yi - a) / t
+    end
+    lp::Float64 = sum(cells) + b
+end
 @kernel linear(q::V, X::M, y::V) = begin
     s = exp(q[end])
     eta = X * q[1:end-1]
@@ -466,6 +475,7 @@ end
     @test call(Plates.owned_rule, [0.3, Inf], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.outer_log_scale, [0.3, 800.0], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.constant_scale, [0.3], Float64[]) == (0.0, [0.0])
+    @test call(Plates.divided_by_shared, [0.3, 0.7], Float64[]) == (0.7, [0.0, 1.0])
     @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])
     @test_throws BoundsError call(Plates.first_of_another, [0.3], [1.0], Float64[])
     # Then `q` need not have the entries either that the cells would read.
