@@ -75,11 +75,15 @@ is_copy(s) = s isa Statement && s.f === copy && !s.dotted && length(s.args) == 1
 Whether the array `x` of a pass is `like` with more entries behind or before it, `[x; y[t]]`,
 also with elementwise steps around it. A window that moves, `[x[2:end]; y[t]]`, is not.
 """
-function longer(b::Builder, x, like)
+function longer(b::Builder, x, like, asked = Set{Symbol}())
     x isa Symbol && is_array(atom_type(b, x)) || return false
-    s = get(b.definitions, size_name(b, x), nothing)
+    root = size_name(b, x)
+    # After `g = [z; y[t]]` and `g .+ z`, which throws, `z` has the size of `g`, which is made of `z`.
+    root in asked && return false
+    push!(asked, root)
+    s = get(b.definitions, root, nothing)
     s isa Statement && s.f === vcat && length(s.args) > 1 &&
-        any(a -> a isa Symbol && is_array(atom_type(b, a)) && (size_name(b, a) === like || longer(b, a, like)), s.args)
+        any(a -> a isa Symbol && is_array(atom_type(b, a)) && (size_name(b, a) === like || longer(b, a, like, asked)), s.args)
 end
 
 "`loop!` where some of the `seeds` are vectors."

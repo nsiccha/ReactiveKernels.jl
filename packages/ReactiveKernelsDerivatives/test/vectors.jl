@@ -486,6 +486,18 @@ end
     end
     lp::Float64 = sum(seen)
 end
+# `z` has to be as long as `g`, which is longer than `z`.
+@kernel longer_than_itself(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        for t in eachindex(y)
+            z = q[1] .* w
+            g = [z; y[t]]
+            x = g .+ z
+        end
+        sum(x)
+    end
+end
 # The length stays: a window that moves on.
 @kernel moves_on(q::V, y::V) = begin
     lp::Float64 = begin
@@ -998,6 +1010,13 @@ end
         @test occursin("the vector `x` gets longer", message(kernel))
     end
     @test occursin("gets longer", message(VK.grows_in_a_scan))
+    # Whichever of the two finds it.
+    @test try
+        prepare(gradient_kernel(VK.longer_than_itself; active = :q, want = :lp))([0.3, 0.4], [1.5], [1.0, 2.0])
+        false
+    catch e
+        e isa Union{GradientError,DimensionMismatch}
+    end
     @test occursin("a write into `a`", message(VK.writes_into_the_start))
     for kernel in (VK.filled_by_a_function, VK.filled_by_a_recorded_function, VK.another_statements_array, VK.another_statements_part)
         @test occursin("writes into an array it is given", message(kernel))
