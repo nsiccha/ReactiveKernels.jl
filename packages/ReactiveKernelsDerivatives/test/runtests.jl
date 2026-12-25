@@ -23,4 +23,5 @@ using Test
     include("matrices.jl")
     include("static.jl")
     include("run_over.jl")
+    include("as_julia.jl")
 end

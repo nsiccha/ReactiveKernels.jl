@@ -362,6 +362,61 @@ named(kernel) = only(n for n in names(K; all = true) if isdefined(K, n) && getfi
     end
 end
 
+# What Julia gives for a tuple is not always what its parts suggest.
+module AsJuliaHasThem
+using ReactiveKernels
+const V = Vector{Float64}
+is_pair(x) = x isa Pair ? 1.0 : 2.0
+is_named(x) = x isa NamedTuple ? 1.0 : 2.0
+with_rest(x; d = 1.0, rest...) = x * d * is_named(rest)
+with_none(x; d = 1.0, rest...) = isempty(rest) ? x * d : -x
+# The colours of a pixel: `sum` adds them as `Int`, and `+` would not.
+for T in (UInt8, Int8, Int16, Int32, Bool)
+    @eval @kernel $(Symbol(:sum_of_, T))(q::V, k::Vector{$T}) = begin
+        lp::Float64 = sum((k[1], k[2], k[3])) * q[1] + sum((k[1],)) * q[2]
+    end
+    @eval @kernel $(Symbol(:then_, T))(q::V, k::Vector{$T}) = begin
+        lp::Float64 = sum((k[1], k[2], q[1])) * q[2]
+    end
+end
+# The first part has a value for each cell.
+@kernel sum_in_a_cell(q::V, k::Vector{UInt8}) = begin
+    cells = plate(k) do x
+        sum((x, x)) * q[1] + sum((x, 0x64, q[2]))
+    end
+    lp::Float64 = sum(cells)
+end
+for (name, c) in ((:first_two, :(sum(first((q[1], q[2], q[1]), 2)))), (:last_two, :(sum(last((q[1], q[2], q[1]), 2)))),
+        (:first_two_of_data, :(sum(first((y[1], y[2], 5.0), 2)) * q[1])), (:last_two_of_data, :(sum(last((5.0, y[1], y[2]), 2)) * q[1])),
+        (:first_of_pairs, :(is_pair(first(pairs((; a = q[1], b = y[1])))) * q[1])), (:last_of_pairs, :(is_pair(last(pairs((; a = q[1], b = y[1])))) * q[1])),
+        (:type_of_pairs, :(is_named(pairs((; a = q[1]))) * q[1])), (:values_of_pairs, :(is_named(values(pairs((; a = q[1])))) * q[1])),
+        (:first_of_data_pairs, :(is_pair(first(pairs((; a = y[1], b = 2.0)))) * q[1])), (:type_of_no_pairs, :(is_named(pairs((;))) * q[1])),
+        (:rest_of_keywords, :(with_rest(q[1]; d = q[2]))), (:rest_with_one, :(with_rest(q[1]; d = q[2], e = 3.0))), (:no_rest, :(with_none(q[1]; d = q[2]))))
+    @eval @kernel $name(q::V, y::V) = begin; lp::Float64 = $c; end
+end
+end
+@testset "tuples: as Julia has them: $name" for (name, other, true_value, true_slope) in (
+        # `Q` is `[0.4, 0.7]`, and the values are Julia's by hand.
+        (:sum_of_UInt8, UInt8[200, 100, 50], 350 * 0.4 + 200 * 0.7, [350.0, 200.0]), (:sum_of_Int8, Int8[100, 100, 0], 200 * 0.4 + 100 * 0.7, [200.0, 100.0]),
+        (:sum_of_Int16, Int16[30000, 30000, 1], 60001 * 0.4 + 30000 * 0.7, [60001.0, 30000.0]), (:sum_of_Bool, [true, true, false], 2 * 0.4 + 0.7, [2.0, 1.0]),
+        (:sum_of_Int32, Int32[typemax(Int32), 1, 0], 2147483648 * 0.4 + 2147483647 * 0.7, [2147483648.0, 2147483647.0]),
+        (:then_UInt8, UInt8[200, 100], 300.4 * 0.7, [0.7, 300.4]), (:then_Int8, Int8[100, 100], 200.4 * 0.7, [0.7, 200.4]),
+        (:then_Int32, Int32[typemax(Int32), 1], 2147483648.4 * 0.7, [0.7, 2147483648.4]),
+        (:sum_in_a_cell, UInt8[200, 100], 600 * 0.4 + 500 + 2 * 0.7, [600.0, 2.0]),
+        (:first_two_of_data, [0.5, 0.1], 0.6 * 0.4, [0.6, 0.0]), (:last_two_of_data, [0.5, 0.1], 0.6 * 0.4, [0.6, 0.0]),
+        (:first_of_data_pairs, [0.5, 0.1], 0.4, [1.0, 0.0]), (:type_of_no_pairs, [0.5], 0.8, [2.0, 0.0]),
+        (:rest_of_keywords, [0.5], 0.4 * 0.7 * 2, [1.4, 0.8]), (:rest_with_one, [0.5], 0.4 * 0.7 * 2, [1.4, 0.8]), (:no_rest, [0.5], 0.4 * 0.7, [0.7, 0.4]))
+    kernel = getglobal(AsJuliaHasThem, name)
+    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(Q, other)
+    @test near(kernel(Q, other), true_value, 1e-13) && near(value, true_value, 1e-13)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    like_enzyme((slope,), (last(theirs(Q, other)),), (true_slope,); tolerance = 1e-12)
+end
+@testset "tuples: whole where Julia needs them: $name" for name in (:first_two, :last_two, :first_of_pairs, :last_of_pairs, :type_of_pairs, :values_of_pairs)
+    # Each was a wrong value without an error.
+    @test_throws "a tuple that the gradient flows through is handed on whole" gradient_kernel(getglobal(AsJuliaHasThem, name); active = :q, want = :lp)
+end
+
 @testset "tuples: other number types and JavaScript" begin
     value, slope = prepare(gradient_kernel(K.of_singles; active = :q))(Float32[3, 5], Int32(4))
     @test (value, slope) === (46.0f0, slope) && slope == Float32[24, 2] && slope isa Vector{Float32}

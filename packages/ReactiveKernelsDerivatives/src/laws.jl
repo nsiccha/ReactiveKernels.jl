@@ -77,14 +77,17 @@ function with_keywords!(b::Builder, f, head, args::Vector{Any}, names, values, d
         refuse("the call of `", head, "` with keyword arguments")
     apply!(b, Core.kwcall, GlobalRef(Core, :kwcall), Any[Parts(values, names), f, args...], false)
 end
+const NO_PAIRS = typeof(pairs(NamedTuple()))
 "What Julia's keyword method asks about the names of the keywords, or `nothing` for another call."
-function of_keywords(f, args)
+function of_keywords(b::Builder, f, args)
     p = isempty(args) ? nothing : first(args)
     f === (!) && p isa Bool && return !p
+    f === isempty && length(args) == 1 && p isa Symbol && atom_type(b, p) <: NO_PAIRS && return true
     p isa Parts && p.names !== nothing || return nothing
     f === isdefined && length(args) == 2 && args[2] isa QuoteNode && return args[2].value in p.names
     f === getfield && length(args) == 2 && args[2] isa QuoteNode && return part(p, args[2].value)
-    f === pairs && length(args) == 1 && return p
+    # Of names that are left over. What `pairs` gives holds `:a => p.a`, and is no named tuple.
+    f === pairs && length(args) == 1 && isempty(p.atoms) && return write!(b, pairs, whole!(b, p))
     f === isempty && length(args) == 1 && return isempty(p.atoms)
     if f === Base.structdiff && length(args) == 2 && args[2] isa Type && args[2] <: NamedTuple
         left = findall(n -> !(n in fieldnames(args[2])), p.names)

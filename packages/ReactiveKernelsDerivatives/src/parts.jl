@@ -61,15 +61,25 @@ function of_parts!(b::Builder, f, args)
     p = first(args)
     p isa Parts && !runs_an_own_call(b, f, args) || return nothing
     n = length(p.atoms)
-    f === length && return n
-    f === first && n > 0 && return part(p, 1)
-    f === last && n > 0 && return part(p, n)
-    f === values && return Parts(p.atoms)
+    # `first(p, 2)` is an array of two parts.
+    if length(args) == 1
+        f === length && return n
+        f === first && n > 0 && return part(p, 1)
+        f === last && n > 0 && return part(p, n)
+        f === values && return Parts(p.atoms)
+    end
     f === getindex && length(args) == 2 && args[2] isa Int && return part(p, args[2])
     f in (getindex, getproperty) && length(args) == 2 && args[2] isa QuoteNode && return part(p, args[2].value)
     f === sum && length(args) == 1 && n > 0 && all(a -> is_number(atom_type(b, a)), p.atoms) &&
-        return foldl((x, y) -> write!(b, +, x, y), p.atoms)
+        return foldl((x, y) -> write!(b, +, x, y), p.atoms[2:end]; init = first_added!(b, p.atoms[1]))
     nothing
+end
+
+"The first term `a` as Julia's `sum` adds the next to it: an `Int` for an `Int8` or a `Bool`."
+function first_added!(b::Builder, a)
+    T = atom_type(b, a)
+    S = Core.Compiler.return_type(Tuple{typeof(Base.reduce_first),typeof(Base.add_sum),T})
+    S === T ? a : isconcretetype(S) ? write!(b, convert, type_name(S), a) : refuse("a `sum` that starts with a ", T)
 end
 
 "A tuple as written: `(a, b)`, `(; a, b = 1, p.c)` or `(a = 1, b = 2)`."

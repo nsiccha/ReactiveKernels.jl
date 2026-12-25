@@ -331,7 +331,7 @@ end
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && !runs_an_own_call(b, f, args) && return only(args)
     any(a -> never(b, a), args) && refuse("an operand of ", show_call(ref, dotted), " always throws")
-    held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(f, args), Some(nothing))
+    held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(b, f, args), Some(nothing))
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
     dotted && any(a -> columns_in(b, a) !== nothing, args) &&
@@ -354,8 +354,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     !dotted && (f === eachindex || f === length) && length(args) == 1 && (args = Any[made_like(b, only(args))])
     types = Type[atom_type(b, a) for a in args]
     own_method = !dotted && b.forward && runs_an_own_method(b, f, types)
-    # Julia hands back the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
-    f === (*) && !dotted && !own_method && length(args) == 1 && only(types) <: AbstractMatrix{<:Number} && return only(args)
+    # Julia hands back the number or the matrix itself, so a later write into it shows here too. (`+A` is a copy.)
+    f === (*) && !dotted && !own_method && length(args) == 1 && only(types) <: Union{Number,AbstractMatrix{<:Number}} && return only(args)
     zeros_ = !dotted && !own_method && (f === similar || f === zero) && !isempty(args) ? zeros_like!(b, f, args[1], args[2:end]) : nothing
     zeros_ === nothing || return zeros_
     # The type is known here.
