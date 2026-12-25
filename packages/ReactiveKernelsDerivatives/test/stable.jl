@@ -55,6 +55,27 @@ const FORMS = [
     # Computed as it is written, with a slope that has one exponential.
     (:twice_logistic, x -> :(2 * logistic($x)), x -> 2 / (1 + exp(-x)), x -> 2 * exp(-x) / (1 + exp(-x))^2, :far),
 ]
+# The core's other forms: the call of one number, its value, and points at which the steps
+# as they are written lose the value or the slope, among others.
+sigmoid(x) = 1 / (1 + exp(-x))
+const MORE_FORMS = [
+    (:one_minus_logistic, x -> :(1 - logistic($x)), x -> sigmoid(-x), [40, 700, 0, -40, -700]),
+    (:one_minus_exp, x -> :(1 - exp($x)), x -> 1 - exp(x), [1e-10, 1, -1e-10, -40, -700]),
+    (:minus_one, x -> :(exp($x) - 1), x -> exp(x) - 1, [1e-10, 1, -1e-10, -40, 700]),
+    (:log_odds, x -> :(log(logistic($x)) - log1p(-logistic($x))), x -> x, [40, 800, 0.5, -40, -800]),
+    (:log_unit, x -> :(log(1.0 * exp($x))), x -> x, [800, 1, -800]),
+    (:log_unit_logistic, x -> :(log(1.0 * logistic($x))), x -> log(sigmoid(x)), [800, 1, -800]),
+    (:inv_unit, x -> :(inv(1.0 * exp($x))), x -> exp(-x), [300, 1, -300, 700]),
+    (:over_unit, x -> :(3.0 / (1.0 * exp($x))), x -> 3 * exp(-x), [400, 1, -400]),
+    (:half_power, x -> :(exp($x)^0.5), x -> exp(x / 2), [800, 1, -800]),
+    (:exp_log_abs, x -> :(exp(log(abs($x)))), abs, [0.5, -3, 1e-300, 1e300]),
+    (:exp_log_square, x -> :(exp(log(abs2($x)))), abs2, [0.5, -3, 1e-100]),
+    (:exp_log_exp, x -> :(exp(log(exp($x)))), exp, [400, 1, -400]),
+    (:log_two_exp, x -> :(log(exp($x) + exp(2 * $x))), x -> log(exp(x) + exp(2x)), [800, 1, -800]),
+    (:log_two_minus, x -> :(log(2 - logistic($x))), x -> log(2 - sigmoid(x)), [800, 1, -800]),
+    # The number is one call for the core, the dotted one is computed as it is written.
+    (:sigmoid, x -> :(log(1 / (1 + exp(-$x)))), x -> log(sigmoid(x)), [800, 1, -30, -700]),
+]
 const POINTS = Dict((Float64, :far) => [5, 20, 34, 40, 700, 800, 0, -1, -40, -745, -800], (Float32, :far) => [5, 12, 16, 20, 80, 100, 0, -1, -40, -100],
     (Float64, :below) => [-1e-10, -1e-3, -1, -40, -745, -800], (Float32, :below) => [-1e-5, -1e-2, -1, -40, -100],
     (Float64, :half) => [5, 300, 0, -5, -300], (Float32, :half) => [5, 40, 0, -5, -40],
@@ -71,6 +92,10 @@ function named(x::Expr)
     k = findfirst(a -> a isa Expr, x.args)
     y = copy(x.args); y[k] = :inner
     :(inner = $(x.args[k])), Expr(x.head, y...)
+end
+for (name, form, _, _) in MORE_FORMS
+    @eval @kernel $(Symbol(name, :_number))(q::Vector{Float64}) = begin lp::Float64 = $(form(:(q[1]))) end
+    @eval @kernel $(Symbol(name, :_dotted))(q::Vector{Float64}) = begin lp::Float64 = sum($(dots(form(:q)))) end
 end
 for T in (Float64, Float32)
     V, M = Vector{T}, Matrix{T}
@@ -437,6 +462,24 @@ end
         x = big.(far .+ q)
         @test value ≈ sum(ifelse.(seen, .-log1p.(exp.(-x)), .-log1p.(exp.(x))))
         @test all(isapprox.(slopes, ifelse.(seen, sigmoid.(-x), .-sigmoid.(x)); rtol = 1e-13))
+    end
+end
+
+@testset "what else the core computes as one function: $name" for (name, _, exact, points) in Stable.MORE_FORMS
+    for way in (:number, :dotted)
+        kernel = getfield(Stable, Symbol(name, :_, way))
+        g, plain = prepare(gradient_kernel(kernel; active = :q)), prepare(kernel)
+        for x in Float64.(points)
+            value, slopes = g([x])
+            # In 4096 bits a difference has digits enough for a slope of 1e-304.
+            truth, slope = setprecision(BigFloat, 4096) do
+                h = big"1e-600" * max(abs(big(x)), big"1e-300")
+                Float64(exact(big(x))), Float64((exact(big(x) + h) - exact(big(x) - h)) / 2h)
+            end
+            @test value ≈ truth rtol = 1e-13
+            @test only(slopes) ≈ slope rtol = 1e-13
+            @test value ≈ only(plain([x])) rtol = 1e-14
+        end
     end
 end
 
