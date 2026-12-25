@@ -3310,7 +3310,7 @@ function _jax_generated(code, @nospecialize(E), rank::Int)
     _PyVal(code, T, false, "", "", 0, origin)
 end
 _jax_element_layout(@nospecialize(E)) = _JaxRecordLayout(
-    [_PyVal("", F, false, "", "", 0, _jax_element_record(F) ? _jax_element_layout(F) : nothing) for F in fieldtypes(E)], "", 0)
+    [_PyVal("", F, false, "", "", 0, _jax_is_tuple(F) ? _jax_element_layout(F) : nothing) for F in fieldtypes(E)], "", 0)
 # A reduction, a filter and a range that ends at data take numbers only.
 _jax_number_element(ctx::_JaxContext, @nospecialize(E)) =
     E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
@@ -14952,6 +14952,14 @@ _jax_stacked_record(@nospecialize(T)) = _jax_is_tuple(T) && fieldcount(T) > 0 &&
 _jax_columns(@nospecialize(T)) = T isa Type && T <: AbstractArray &&
     (T <: AbstractVector && _jax_stacked_record(eltype(T)) || _jax_numeric_tuple(eltype(T)) ||
      _jax_position(eltype(T)))
+# A record whose fields are numbers and such records, at any depth.
+_jax_number_record(@nospecialize(E)) = _jax_is_tuple(E) && fieldcount(E) > 0 &&
+    all(F -> F <: Number || _jax_number_record(F), fieldtypes(E))
+# A vector of records that hold records is held as a plate's such records are, with a
+# layout (`_jax_element_layout`): the tuple of its fields, each one array of numbers or
+# such a tuple in turn.
+_jax_nested_records(@nospecialize(T)) = T isa Type && T <: AbstractVector && !_jax_columns(T) &&
+    _jax_number_record(eltype(T))
 # A vector of records some of whose fields are vectors. Prepared by
 # `prepare_data`, each vector field's column is padded as a ragged value is
 # and the record carries the tuple of those fields' lengths (`None` for a
@@ -16729,6 +16737,19 @@ def _rk_columns(value, dtypes, convert=jnp.asarray):
     return tuple(convert(c, dtype=d) for c, d in zip(value, dtypes))
 """
 
+const _JAX_NESTED_COLUMNS = """
+def _rk_nested_columns(value, dtypes):
+    # A vector of records that hold records as the functions read it: the tuple of its
+    # fields, each one JAX array, or such a tuple where the field is a record.
+    nested = isinstance(dtypes, tuple)
+    if nested != isinstance(value, tuple) or nested and len(value) != len(dtypes) or isinstance(value, list):
+        raise TypeError("a vector of records is passed as prepare_data returns it, "
+                        "the tuple of its fields, each one array or such a tuple")
+    if nested:
+        return tuple(_rk_nested_columns(c, d) for c, d in zip(value, dtypes))
+    return jnp.asarray(value, dtype=dtypes)
+"""
+
 # A value's dtype and rank, as module metadata describes an input.
 _jax_dtype_name(::Type{<:AbstractArray{T}}) where {T} = _jax_dtype_name(T)
 _jax_dtype_name(::Type{<:AbstractArray{<:AbstractArray{T}}}) where {T} = _jax_dtype_name(T)
@@ -16872,7 +16893,8 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         origin = cells !== nothing ? cells :
             prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) :
             !host && keyed && _jax_is_tuple(T) && _jax_integer_leaves(T) ?
-            _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) : nothing
+            _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) :
+            _jax_nested_records(T) ? _jax_element_layout(eltype(T)) : nothing
         scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, static, extent, "", fields, origin)
         # Callers may pass NumPy arrays; JAX indexes only its own arrays by a
         # traced index.
@@ -16900,6 +16922,10 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             _jax_emit!(ctx, param * " = " * helper * "(" * param * ", (" * dtypes * ")" * convert * ")")
             record_lengths && _jax_emit!(ctx, extent * " = tuple(None if n is None else " *
                                               "jnp.asarray(n) for n in " * extent * ")")
+        elseif _jax_nested_records(T)
+            helper = _jax_helper!(ctx, "_rk_nested_columns", _JAX_NESTED_COLUMNS)
+            _jax_emit!(ctx, param * " = " * helper * "(" * param * ", " *
+                            _jax_nested_dtypes(_jax_column_dtype, eltype(T)) * ")")
         elseif _jax_is_tuple(T)
             # A tuple or named-tuple input: its named tuples may be given by
             # field name (prepared data are the tuples `prepare_data` returned),
