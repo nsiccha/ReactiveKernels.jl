@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.325
+## 0.2.326
 
 - **Fixed:** `cpp_source`, `jax_source` and `flatppl_source` refuse a helper that
   calls itself until a value ends it, such as
@@ -42,6 +42,25 @@ are recorded in the git history only.
 - **Fixed, an error for a valid program:** `jax_source` translates a dotted call of a
   function that a local value holds, such as `d.cdf.(x)` for `d = lognormal(mu, sigma)`
   or `o.f.(x)` for a named tuple `o`. It stopped with "`d` is not defined in module".
+
+## 0.2.325
+
+- **New:** `flatppl_source` translates more plates whose cells read arrays.
+  - Every cell can read a matrix of flags or integers that the kernel computes,
+    such as `same = rows .== transpose(rows)`.
+  - A cell can sum its own block of a packed parameter vector, scan over it,
+    return it, or combine it with scalars and with vectors of the same length.
+    Before, it could only read single positions of a block.
+  - An inner plate can read its cell's vector by position, as in
+    `plate(1:1) do e; v[e]; end`, for data and computed vectors, also in a condition
+    and if the cells have vectors of different lengths.
+- **Fixed, wrong results** of `flatppl_source`: an inner plate that read a tuple of its
+  cell, or the `length` of its cell's integer vector, got the values of other cells if it
+  had as many entries as the outer plate has cells. Such a tuple now translates, and the
+  length of an integer vector is refused there. Write programs with such plates again.
+- **Still refused:** an operation on whole blocks if the number of entries that the
+  cells select does not follow from an array size, and a scan over blocks of
+  different lengths. The error says so. See "FlatPPL vectors per cell".
 
 ## 0.2.324
 

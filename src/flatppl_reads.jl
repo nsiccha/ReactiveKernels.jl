@@ -127,6 +127,16 @@ function guarded_read(ctx, x, i, active)
     result
 end
 
+# A position in a vector of the outer cell counts only where its arm is selected.
+# Every cell has a first entry in the target, be it a padding one.
+function guarded_read(ctx, x::CellReads, i, active)
+    scalar_index(i) || unsupported("lazy branch: expected a scalar integer index")
+    selected = active === nothing ? true : known(ctx, active)
+    inside(c, flag, j) = flag === false || j !== missing && 1 <= j <= x.lengths[c]
+    all(broadcast(inside, x.ids, selected, known(ctx, i))) || throw(NeedsWholeCell())
+    position_read(ctx, x, guarded_index(i, active))
+end
+
 function guarded_read(ctx, x, i, j, active)
     x isa MatrixTerm || unsupported("lazy branch: expected a matrix read")
     scalar_index(i) && scalar_index(j) || unsupported("lazy branch: expected scalar integer indices")
