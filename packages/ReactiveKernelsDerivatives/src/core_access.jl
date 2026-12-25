@@ -77,6 +77,47 @@ function scan_parts(r::Recipe)
 end
 
 """
+    plate_parts(recipe) -> (; cell, shared, checks)
+
+The plan of one cell of the plate `recipe`, whose inputs are the recipe's in
+their order, and the positions of the inputs that every cell reads whole.
+"""
+plate_parts(r::Recipe) =
+    (; cell = RK.plate_body(r), shared = RK._plate_atomic_positions(r.op), checks = r.op.axis_checks)
+
+"""
+The recipe `r` of `spec` as a kernel of its own, from the recipe's inputs to its
+only result; `nothing` where one of them has no name in `spec`.
+"""
+function kernel_of_recipe(spec::KernelSpec, r::Recipe)
+    named(v) = haskey(spec.ports, v.name) && canon_id(spec.graph, spec.ports[v.name].id) == canon_id(spec.graph, v.id)
+    all(named, r.inputs) && all(named, r.outputs) && allunique(v.name for v in r.inputs) || return nothing
+    RK.extract(spec; have = Tuple(v.name for v in r.inputs), want = only(r.outputs).name)
+end
+
+"""
+    split_cell(cell, types, shared) -> (once, each)
+
+The recipes of the plan `cell` of a plate: those that every back end runs once
+for all cells, if there is a cell, and the others. `types` holds the type of
+each input in the cell and `shared` whether it is the same for all cells.
+"""
+function split_cell(cell, types, shared)
+    split = RK._split_plate_invariants(cell, Any[s ? T : nothing for (T, s) in zip(types, shared)]; all_types = types)
+    split === nothing && return Recipe[], cell.recipes
+    # Shared work behind a recipe that may throw leaves the cell as well.
+    once = sort!([split.moved; RK._nested_late_invariants(cell, split; regions = true)])
+    cell.recipes[once], cell.recipes[setdiff(eachindex(cell.recipes), once)]
+end
+
+"Whether `f`, called with arguments of these types, is proven to do nothing but give its value."
+pure_nothrow(f, types) = RK._plate_pure_nothrow(f, Tuple{types...})
+
+"The type of what the operation of `r` gives for inputs of these types."
+result_type(r::Recipe, types) = recipe_kind(r) === :plate ? RK._plate_contract_output_type(r.op, types) :
+    Base.promote_op(r.op, types...)
+
+"""
     scalar_partials(f, result, args) -> Vector or nothing
 
 The derivative of `result = f(args...)`, all numbers, in each argument, as

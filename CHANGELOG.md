@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.318
+## 0.2.320
 
 Kernels that were slower than the same calculation in plain Julia, found by a
 search through the whole repository, and results that differed from Julia's.
@@ -40,6 +40,10 @@ search through the whole repository, and results that differed from Julia's.
   taken for a list of rows, and the result was wrong. The mask makes a cell depend
   on all rows, so the request now stops with a `PartitionLocalityError`;
   `locality = :warn` computes the right value.
+- **Changed:** a statement written with `@.` is recorded with its dots written out, so
+  that `prepare_nonallocating` reads `@. y * log(p)` as `y .* log.(p)`. A message that
+  quotes such a statement shows that form: `merge` names `exp.(xs) .+ x` where the
+  kernel says `@. exp(xs) + x`.
 - **Fixed:** these gave another value than Julia, or none.
   - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
   - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.
@@ -51,6 +55,8 @@ search through the whole repository, and results that differed from Julia's.
   - Grouped rows were counted wrongly if their declared element type cannot hold the
     count.
   - One cell's read of a `reshape` did not check the length.
+  - `@plate for` over arrays of different types allocated on every call and had no
+    JavaScript form, because the check of their indices was not type stable.
   - A Boolean mask in `touch!` marked entries 0 and 1 instead of the selected ones.
   - A condition with a side effect, such as one that counts its calls, ran once for
     a whole summed plate if it read only shared values. So did one that reads what
@@ -59,6 +65,35 @@ search through the whole repository, and results that differed from Julia's.
 - **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
   an array of arrays. A later change could overwrite a checkpoint, or the array given
   to `freeze!`.
+
+## 0.2.319
+
+- **Faster:** `prepare_nonallocating` of a `scan` whose step makes an array with
+  a call on a line of its own, such as `c = copy(xs)` or `z = cumsum(c)`, where
+  that line reads only shared values. The line runs once, before the first step,
+  and made a new array at every call. It now fills the same one again. So does
+  such a line in a first step that runs before the loop, as with `init = 0` and
+  a `Float64` carry. The values a call returns do not change. If the scan
+  collects such arrays, the next call can overwrite them, as it already could
+  for a dotted call such as `c = 2 .* xs`. Copy a result before you pass it to a
+  later call of the same kernel or keep it past one.
+
+## 0.2.318
+
+- **Fixed:** a statement of a `@kernel` can define a local function whose parameter
+  has the name of a kernel input. After `g(c) = c + 1.0`, or the same as
+  `function g(c) … end`, the statement no longer read the input `c`, so `g(c)`
+  stopped with ``UndefVarError: `c` not defined``. **Where the module has a global
+  `c`, the kernel used the global's value instead and returned a wrong result
+  without an error.** Only the function's own body now takes the name as the
+  parameter. The same holds for keyword and slurped parameters (`c...`), names
+  after `where`, and `g = function (c) … end`.
+- **Fixed:** a local function with a return type, `g(c)::Float64 = c + 1.0`, has its
+  parameters to itself too. They were read as inputs of the statement, so a
+  parameter named like the statement's result made the statement depend on itself.
+- A return type of a local function may be a kernel input in both forms, as in
+  Julia, where it is evaluated in the function's body. `function g(x)::T … end` was
+  refused; a parameter's type (`x::T`) still is.
 
 ## 0.2.317
 

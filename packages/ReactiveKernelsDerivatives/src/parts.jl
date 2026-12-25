@@ -50,6 +50,7 @@ end
 whole!(b::Builder, a) = a
 function whole!(b::Builder, p::Parts)
     is_active(b, p) && refuse("a tuple that the gradient flows through is handed on whole")
+    any(a -> a isa Each, leaves(p)) && refuse("a tuple with a value of its own for each cell of a plate, handed on whole")
     parts = Any[whole!(b, a) for a in p.atoms]
     p.names === nothing && return write!(b, tuple, parts...; base = :parts)
     call!(b, record_of(Tuple(p.names)), Record(p.names), parts; base = :parts)
