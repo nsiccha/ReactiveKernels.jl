@@ -420,7 +420,8 @@ end
         @test close_to(slope, theirs(args...)[2]; tolerance = 1e-11)
         reusing(args...); reusing(args...)
         @test allocated(reusing, args) == 0
-        @test isequal(reusing(args...)[2], slope)
+        # A sum of products is added up in the loop here and by BLAS there.
+        @test close_to(reusing(args...)[2], slope; tolerance = 1e-11)
     end
     @test_throws BoundsError prepare(g)([0.3, -0.4], ones(5, 4), 6)
 end

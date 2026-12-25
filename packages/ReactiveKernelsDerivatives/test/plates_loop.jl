@@ -653,11 +653,12 @@ end
     # too, where Julia's stays a call.
     source = join((string(r.source) for r in plan(g).recipes), "\n")
     @test count("exp(", source) == 1 == count("_native_exp(", source)
-    # Overflow, subnormal results, underflow: Julia's `exp` of one part, and of 16 the density's.
+    # Overflow, subnormal results, underflow: Julia's `exp` of one part, and of 16 the density's,
+    # up to the order they are added in: at -708.5 that moves the total by 2.2 `eps`.
     for x in points, parts in (1, 16)
         q, y = fill(x, parts), T[1]
         for (value, slopes) in (prepare(g)(q, y), prepare_nonallocating(g, q, y)(q, y))
-            @test isequal(value, parts == 1 ? exp(x) : prepare(kernel; want = :lp)(q, y)) || T === Float32 && isapprox(value, 16 * exp(x); rtol = 4eps(T))
+            @test isequal(value, parts == 1 ? exp(x) : prepare(kernel; want = :lp)(q, y)) || parts == 16 && isapprox(value, 16 * exp(x); rtol = 4eps(T))
             @test all(isequal(exp(x)), slopes)
         end
     end

@@ -17,6 +17,29 @@
   nobody reads and that can fail, such as `positive(yi)`.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
+- **Faster:** the slope of a single entry of a parameter vector, as `q[2]` in
+  `q[1] .+ q[2] .* x`, is added up in the loop over the rows, and the array of their
+  differences is not made if nothing else reads it. For a straight line with a fixed
+  scale, written with arrays, the gradient takes 11 % less time with 10 rows, 32 % less
+  with 100 and 47 % less with 10,000. The last digits of such a slope can change.
+  With 100, 1,000 and 100,000 rows its mean error is 0.43, 0.53 and 0.74 `eps`, and 99 %
+  of the cases are below 1.3, 1.7 and 2.0. It was 0.43, 0.53 and 0.81 before, and
+  Enzyme's is 0.40, 0.49 and 4.9.
+- The value beside the gradient can differ from the kernel's own value in the last digits
+  where it is a bare `sum(x)`, as in `lp = sum(x)`: it is now added up in the loop over the
+  entries, the kernel's own value after that loop. From how many numbers on they can differ,
+  and which is the more exact, depends on the processor and on what is added up. For a sum
+  of products, as `sum(a .* b)`, they can differ at any length. On the processor we measured
+  on and for entries that are roots, as in `sum(sqrt.(q))`, they differed in none of 3,000
+  cases with 10 numbers and in 46 % with 100. The value beside the gradient is a little less
+  exact there. With 100, 1,000 and 100,000 numbers its mean error is 0.36, 0.73 and 0.92
+  `eps`, and 99 % of the cases are below 1.1, 2.2 and 3.2. For the kernel's own value the
+  means are 0.31, 0.66 and 0.24, and the marks 0.9, 2.0 and 0.7. For Enzyme's they are
+  0.34, 0.68 and 1.3, and 1.1, 2.2 and 4.2.
+- **Faster:** a slope that is divided by a fixed number, as by the 0.8 of
+  `(y .- mu) ./ 0.8`, is multiplied by its reciprocal. The value keeps the division. The
+  last digit of such a slope can differ from the division's and from Enzyme's. Each such
+  product is at most one unit in the last place more off than the division.
 - A branch that all cells of such a plate share comes out of its loop: one loop for
   each side.
 - A dotted call of a function in which each entry decides a branch, also where a side

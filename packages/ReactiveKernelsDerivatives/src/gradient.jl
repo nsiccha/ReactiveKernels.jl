@@ -46,6 +46,10 @@ differ from the kernel's. Where the terms cancel, these are the last digits of t
 terms, not of their sum, and where a part of the sum overflows, the order decides
 between `Inf` and a finite number.
 
+A factor that all entries share is multiplied with the sum over the entries, not with
+each entry. With `n` entries the slope can therefore be infinite or `NaN` where a number
+on the way to it, for one entry, is within a factor of `n` of the largest one.
+
 A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
 `history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate
 over the rows of an array in `active`, other factorizations and functions that have no

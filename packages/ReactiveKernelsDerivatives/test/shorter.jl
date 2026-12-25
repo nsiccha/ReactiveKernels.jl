@@ -4,7 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
-using LinearAlgebra: LowerTriangular
+using LinearAlgebra: LowerTriangular, dot
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module Shorter
@@ -302,6 +302,9 @@ end
 @kernel outside_power(q::V, y::V) = begin
     lp = sum(y .- q[1]) * q[2]^0.5
 end
+@kernel straight_line(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, y .- q[1] .- q[2] .* x) / 2
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -319,6 +322,45 @@ end
         end
         a * b + a
     end
+end
+end
+module ShorterFixed
+using ReactiveKernels
+const V = Vector{Float64}
+@kernel scale(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 0.8) / 2
+end
+@kernel whole(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 3) / 2
+end
+@kernel quarter(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 4) / 2
+end
+@kernel large(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 1.7e308 .* 1.0e300) / 2
+end
+@kernel given(q::V, x, y, s::Float64) = begin
+    lp::Float64 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ s) / 2
+end
+@kernel short(q::Vector{Float32}, x, y) = begin
+    lp::Float32 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 0.8f0) / 2
+end
+@kernel shared_factor(q::V, y::V, a::Float64, b::Float64) = begin
+    lp::Float64 = -sum(abs2, (y .- (q[1] + q[2]^2)) ./ a .* b) / 2
+end
+end
+module ShorterBare
+using ReactiveKernels
+@kernel roots(q::Vector{Float64}) = begin
+    v = sqrt.(q)
+    lp::Float64 = sum(v)
+end
+end
+module ShorterDot
+using ReactiveKernels
+using LinearAlgebra: dot
+@kernel straight_line(q::Vector{Float64}, x, y) = begin
+    lp::Float64 = -sum(abs2, y .- q[1] .- q[2] .* x) / 2
 end
 end
 module Shorter32
@@ -536,6 +578,163 @@ end
     # Each read gives `k`, `2 * q` and 1.
     @test last(prepare(g)(q, group, k)) == [1 + 2 * 0.5 + 1, 0.0, (4.0e9 + 5) + 3 * 2 * 2.0 + 3]
     @test last(prepare(g)(q, Int[], Int32[])) == zeros(3)
+end
+
+@testset "a sum that goes into one entry is added up where the entries are computed" begin
+    q = [0.3, 0.8]
+    for (X, Y) in ((Float64, Float64), (Float32, Float64), (Int32, Float64), (UInt8, Float32))
+        g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{X}, y = Vector{Y}))
+        # Beside a write a `dot` runs as a loop of its own.
+        @test !any(l -> occursin("add_at!", l) && occursin(r"\bdot\(", l), split(source_of(g), "\n"))
+        enzyme = ad_value_and_gradient_kernel(Shorter.straight_line, AutoEnzyme(); active = :q, want = :lp)
+        for n in (0, 1, 10, 1025)
+            x, y = X[mod(7i, 5) for i in 1:n], Y[mod(3i, 7) / 4 for i in 1:n]
+            f = prepare_nonallocating(g, q, x, y)
+            r = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+            value, slopes = f(q, x, y)
+            @test value ≈ -sum(abs2, r) / 2 rtol = 1e-13
+            @test isapprox(slopes, [sum(r), sum(r .* x)]; rtol = 1e-13)
+            X === Y === Float64 && @test isapprox(slopes, last(enzyme(q, x, y)); rtol = 1e-13)
+            @test bytes(f, (q, x, y)) == 0
+        end
+    end
+    g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{Float64}, y = Vector{Float64}))
+    @test all(isnan, last(prepare(g)(q, [1.0, NaN], [2.0, 3.0])))
+    @test isequal(last(prepare(g)(q, [1.0, 2.0], [Inf, 3.0])), [Inf, Inf])
+    # These add up without rounding, in whatever order.
+    @test agree_elsewhere(g, [0.5, 0.25], [1.0, 2.0, 3.0], [1.0, 0.5, -2.0])
+    # The differences are not kept, also where the slope is the bare sum of them and where
+    # the kernel's module knows `dot` by its plain name.
+    x, y = [mod(7i, 5) / 4 for i in 1:10^5], [mod(3i, 7) / 4 for i in 1:10^5]
+    for kernel in (Shorter.straight_line, ShorterDot.straight_line)
+        f = prepare_nonallocating(gradient_kernel(kernel; active = :q, types = (; x = typeof(x), y = typeof(y))), q, x, y)
+        f(q, x, y)
+        @test Base.summarysize(f) < sizeof(x)
+    end
+end
+
+@testset "the last digits of such a slope" begin
+    # In units of `eps` of the sum of the absolute terms. With 30,000 sets of 100 random rows:
+    # mean 0.43 and 99 % of the sets below 1.33, 0.43 and 1.35 with BLAS's `dot` as before, 0.40
+    # and 1.27 for Enzyme. With 6,000 sets of 1,000 rows 0.53 and 1.71, 0.53 and 1.71, 0.49 and 1.64.
+    q = [0.3, 0.8]
+    g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{Float64}, y = Vector{Float64}))
+    enzyme = ad_value_and_gradient_kernel(Shorter.straight_line, AutoEnzyme(); active = :q, want = :lp)
+    for n in (10, 10_000)
+        x, y = [sin(0.3i) for i in 1:n], [sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
+        terms = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+        exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+        off(slopes) = Float64(maximum(abs.(slopes .- exact) ./ scale)) / eps()
+        slopes, d = last(prepare_nonallocating(g, q, x, y)(q, x, y)), y .- q[1] .- q[2] .* x
+        @test off(slopes) <= 2.5
+        @test off([sum(d), dot(d, x)]) <= 2.5
+        @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
+        @test isapprox(slopes, by_differences(p -> prepare(Shorter.straight_line)(p, x, y), q; h = 1e-3); rtol = 1e-7, atol = 1e-7)
+    end
+    # A single set says little, so many are compared by their mean and the mark that 99 % are below.
+    n, sets = 100, 3_000
+    any_number(i, k) = 4 * mod(sin(12.9898i + 78.233k) * 43758.5453, 1) - 2
+    f, theirs = prepare_nonallocating(g, q, zeros(n), zeros(n)), enzyme
+    errors = map(1:sets) do k
+        x, y = [any_number(i, k) for i in 1:n], [any_number(i, k + sets) for i in 1:n]
+        terms = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+        exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+        map(h -> Float64(maximum(abs.(last(h(q, x, y)) .- exact) ./ scale)) / eps(), (f, theirs))
+    end
+    ours, others = first.(errors), last.(errors)
+    mark(e) = sort(e)[ceil(Int, 0.99 * sets)]
+    @test sum(ours) / sets <= sum(others) / sets + 0.1
+    # From one draw of 3,000 sets to the next the mark moves by about 0.05.
+    @test mark(ours) <= mark(others) + 0.2
+end
+
+@testset "the last digits of a value that is a bare sum" begin
+    # It is added up in the loop over the entries, the kernel's own value after that loop. With
+    # 100 numbers the two differed in 46 % of 3,000 sets, with 3 and with 10 in none. That holds
+    # for roots and a processor that adds 4 numbers at a time: with 2 at a time they differ from
+    # 4 numbers on, and products, which are rounded once with the addition, differ with 2.
+    # The mean error with 100, 1,000 and 100,000 numbers was 0.36, 0.73 and 0.92 `eps`, 0.31,
+    # 0.66 and 0.24 for the kernel's own value and 0.34, 0.68 and 1.33 for Enzyme's.
+    g = gradient_kernel(ShorterBare.roots; active = :q)
+    for (n, sets, limit) in ((3, 20, 0), (10, 20, 3), (100, 20, 3), (1000, 20, 4), (100_000, 5, 8))
+        f, kernel = prepare_nonallocating(g, ones(n)), prepare_nonallocating(ShorterBare.roots, ones(n); want = :lp)
+        for k in 1:sets
+            q = [5.1 + 5sin(0.7i * k + k) for i in 1:n]
+            (value, slopes), own, exact = f(q), kernel(q), sum(big, sqrt.(q))
+            @test abs(value - own) <= limit * eps() * own
+            @test abs(value - exact) <= max(limit, 3) * eps() * exact
+            @test isapprox(slopes, 0.5 ./ sqrt.(q); rtol = 1e-15)
+        end
+    end
+end
+
+@testset "a slope over a fixed number is multiplied by its reciprocal" begin
+    q, floats = [0.3, 0.8], (; x = Vector{Float64}, y = Vector{Float64})
+    slope_lines(g) = join(filter(contains("add_at!"), split(source_of(g), "\n")), "\n")
+    reciprocal = ReactiveKernelsDerivatives.reciprocal
+    @test reciprocal(Float64, 0.8) === 1.25 && reciprocal(Float32, 0.8) === 1.25f0 && reciprocal(Float64, -3) === -1 / 3
+    # Not where the reciprocal has fewer digits or is no number, and not for a number that is only known in a call.
+    @test all(isnothing, (reciprocal(Float64, c) for c in (0, 0.0, 1, 1.0, 1e-310, 1.7e308, Inf, NaN, :s)))
+    @test reciprocal(Float32, 1e-39) === reciprocal(Float32, 3e38) === nothing
+    # Half a unit in the last place for the division, and at most one more for the product.
+    for T in (Float32, Float64), c in (0.8, 3, 0.1, 49, -7.3, 1e5)
+        by = reciprocal(T, c)
+        worst = maximum(x -> abs(big(x * by) - big(x) / big(T(c))) / eps(x / T(c)), T[sin(i) * 10.0^mod(i, 7) for i in 1:2000])
+        @test worst <= 1.5
+    end
+    for (kernel, c) in ((ShorterFixed.scale, 0.8), (ShorterFixed.whole, 3), (ShorterFixed.quarter, 4)),
+            (X, Y) in ((Float64, Float64), (Int32, Float64), (UInt8, Float32))
+        g = gradient_kernel(kernel; active = :q, types = (; x = Vector{X}, y = Vector{Y}))
+        @test occursin("* $(1 / c)", source_of(g)) && !occursin("/", slope_lines(g))
+        enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+        for n in (0, 1, 10, 10_000)
+            x, y = X[mod(7i, 5) for i in 1:n], Y[sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
+            f = prepare_nonallocating(g, q, x, y)
+            value, slopes = f(q, x, y)
+            # The value keeps the division. Both loops add up in one order here, but nothing
+            # makes them do so for more rows than one.
+            own = prepare_nonallocating(kernel, q, x, y; want = :lp)(q, x, y)
+            @test n <= 1 ? value === own : abs(value - own) <= 3 * eps() * abs(own)
+            z = (y .- q[1] .- q[2] .* x) ./ c
+            terms = (big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)) ./ big(c)^2
+            exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+            off(slopes) = n == 0 ? Float64(maximum(abs, slopes)) : Float64(maximum(abs.(slopes .- exact) ./ max.(scale, floatmin()))) / eps()
+            @test off(slopes) <= off([sum(z) / c, sum(z .* x) / c]) + 1
+            X === Y === Float64 && @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
+            @test bytes(f, (q, x, y)) == 0
+        end
+    end
+    large = gradient_kernel(ShorterFixed.large; active = :q, types = floats)
+    @test count("/ 1.7e308", source_of(large)) == 3
+    @test isapprox(last(prepare(large)(q, [0.5, 1.0], [2.0, 3.0])), [3.2, 2.55] .* (1e300 / 1.7e308)^2; rtol = 1e-14)
+    given = gradient_kernel(ShorterFixed.given; active = :q, types = floats)
+    @test count("/ s", source_of(given)) == 3
+    @test isapprox(last(prepare(given)(q, [0.5, 1.0], [2.0, 3.0], 0.8)), [3.2, 2.55] ./ 0.64; rtol = 1e-14)
+    short = gradient_kernel(ShorterFixed.short; active = :q, types = (; x = Vector{Float32}, y = Vector{Float32}))
+    slopes = last(prepare(short)(Float32[0.3, 0.8], Float32[0.5, 1], Float32[2, 3]))
+    @test slopes isa Vector{Float32} && isapprox(slopes, [3.2, 2.55] ./ 0.64; rtol = 1e-6)
+    # Other targets print the product. One row, so that there is no order of adding up.
+    @test agree_elsewhere(gradient_kernel(ShorterFixed.scale; active = :q, types = floats), q, [0.7], [1.9])
+    @test agree_elsewhere(gradient_kernel(ShorterFixed.quarter; active = :q, types = floats), [0.5, 0.25], [1.0, 2.0, 3.0], [1.0, 0.5, -2.0])
+end
+
+# A limit that the documentation of `gradient_kernel` names: the factor `b` that all entries
+# share is multiplied with their sum. Entry by entry, as with Enzyme, the slope is finite.
+@testset "a shared factor near the largest number" begin
+    g = gradient_kernel(ShorterFixed.shared_factor; active = :q, want = :lp)
+    enzyme = ad_value_and_gradient_kernel(ShorterFixed.shared_factor, AutoEnzyme(); active = :q, want = :lp)
+    q, y, n = [0.0, 0.0], ones(100), 100
+    # `100 * b` is above the largest number, and then below it.
+    for (b, fits) in ((floatmax() / 64, false), (floatmax() / 128, true))
+        by_entry = [sum((y .* b) ./ b), 0.0]
+        @test by_entry ≈ [n, 0] && last(enzyme(q, y, b, b)) ≈ by_entry
+        for run in (prepare(g), prepare_nonallocating(g, q, y, b, b))
+            value, slopes = run(q, y, b, b)
+            @test value ≈ -n / 2
+            # `q[2]^2` has the slope 0 here, and 0 times infinity is `NaN`.
+            @test fits ? slopes ≈ by_entry : slopes[1] == Inf && isnan(slopes[2])
+        end
+    end
 end
 
 @testset "the side that is not chosen adds nothing" begin
