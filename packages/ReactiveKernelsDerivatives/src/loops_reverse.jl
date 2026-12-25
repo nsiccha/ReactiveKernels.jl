@@ -16,18 +16,30 @@ struct Shadows
     early::Vector{Symbol}
     # Those whose cotangent went on to what the array was made from.
     handed_on::Set{Symbol}
+    # Whether the reverse is part of the region it reverses. Else a region of its own
+    # makes the shadows, and the cotangents it starts from come from outside.
+    one_region::Bool
 end
 
 """
 What a sweep inside a region knows: the names that the steps it runs back have made
 (`own`), those steps (`forward`), where a loop is replaced by one that keeps what its
-reverse reads, and in how many loops it stands.
+reverse reads, and in how many loops and branches it stands. `loop` is the one whose
+pass it runs back, if any, and `rewritten` are the arrays that something around these
+steps writes into after them.
 """
 struct Inside
     shadows::Shadows
     own::Set{Symbol}
     forward::Vector{Any}
     depth::Int
+    loop::Union{Loop,Nothing}
+    rewritten::Set{Symbol}
+end
+"The arrays that are written into once `step` has run, also by a later pass of a loop around it."
+function written_after(inside::Inside, step)
+    at = findfirst(s -> s === step, inside.forward)
+    union(inside.rewritten, stored_arrays(inside.loop === nothing ? inside.forward[at+1:end] : inside.forward))
 end
 is_shadowed(w::Sweep, x) = w.inside !== nothing && (x in w.inside.shadows.written || !(x in w.inside.own))
 
@@ -78,12 +90,12 @@ function hand_back!(w::Sweep, r::Region)
         union!(passing, s.carried, (s.position,), names_made(s.body.steps))
         each_step(a -> a isa Loop && union!(passing, a.carried, (a.position,), names_made(a.body.steps)), s.body.steps)
     end
-    shadows = Shadows(stored_arrays(r.steps), passing, Dict{Symbol,Symbol}(), Symbol[], Set{Symbol}())
-    forward = copy(r.steps)
-    arm = Sweep(nested(b), Inside(shadows, names_made(forward), forward, 0))
     # The gradient of one number is taken for the cotangent 1, together with the
     # number itself, and multiplied by the cotangent it has afterwards.
     together = length(reached) == 1 && is_number(b.types[r.names[only(reached)]])
+    shadows = Shadows(stored_arrays(r.steps), passing, Dict{Symbol,Symbol}(), Symbol[], Set{Symbol}(), together)
+    forward = copy(r.steps)
+    arm = Sweep(nested(b), Inside(shadows, names_made(forward), forward, 0, nothing, Set{Symbol}()))
     for k in reached
         give!(arm, r.results[k], together && !(given[k] isa Number) ? 1 : given[k])
     end
@@ -194,7 +206,7 @@ function hand_back!(w::Sweep, l::Loop)
     local arm, slopes
     while true
         saved, had = snapshot(b), (copy(shadows.names), copy(shadows.early))
-        arm = Sweep(nested(b), Inside(shadows, own, copy(l.body.steps), w.inside.depth + 1))
+        arm = Sweep(nested(b), Inside(shadows, own, copy(l.body.steps), w.inside.depth + 1, l, written_after(w.inside, l)))
         slopes = Dict{Int,Symbol}()
         for j in findall(reached)
             c = unit ? 1 : given[j]
@@ -343,7 +355,7 @@ function finish!(pass::LoopReverse, given)
         return
     end
     read = union!(names_read(arm.b.steps), Symbol[a for a in pass.next if a isa Symbol])
-    again, kept = brought_back!(w, l, arm.inside.forward, read)
+    again, kept = brought_back!(arm, read)
     inside.forward[at] = Loop(l.position, l.passes, l.carried, l.seeds, l.finals,
         Block(arm.inside.forward, l.body.results), [l.kept; kept], l.counter)
     union!(inside.own, first.(kept))
@@ -352,18 +364,20 @@ function finish!(pass::LoopReverse, given)
 end
 
 # The reverse of a pass can run right after the pass when it only adds to shadows
-# that exist by then, and when the cotangents it starts from can be known before the
+# that exist by then, of arrays that nothing writes into later: such a write takes
+# what was added so far. The cotangents it starts from have to be known before the
 # loop. The steps that compute those move there.
 function moved_forward!(w::Sweep, arm::Sweep, at::Int, given)
     inside, shadows = w.inside, w.inside.shadows
-    early = Set{Symbol}(shadows.names[x] for x in shadows.early)
-    fits = true
+    changes = written_after(inside, inside.forward[at])
+    early = Set{Symbol}(shadows.names[x] for x in shadows.early if !(x in changes))
+    fits = shadows.one_region || isempty(stored_arrays(arm.b.steps)) && !any(c -> c isa Symbol, given)
     each_step(arm.b.steps) do s
         s isa Store && (fits &= s.adds)
         s isa Union{Store,StoreAll} && (fits &= s.array in early)
     end
     later = names_made(inside.forward[at:end])
-    union!(later, values(shadows.names))
+    union!(later, values(shadows.names), shadows.written)
     moved = Any[]
     function known(a)
         a isa Symbol || return true
@@ -377,6 +391,7 @@ function moved_forward!(w::Sweep, arm::Sweep, at::Int, given)
     end
     fits && all(c -> c === nothing || known(c), given) || return false
     filter!(s -> !(s in moved), w.b.steps)
+    forget!(w.b.calls)
     splice!(inside.forward, at:at-1, moved)
     union!(inside.own, names_made(moved))
     true
@@ -396,8 +411,9 @@ values that have to be kept for them, each with the array it is kept in. Data is
 read again, and so is an entry of an array that nobody has written since; a value
 that takes few operations is computed again.
 """
-function brought_back!(w::Sweep, l::Loop, forward, read::Set{Symbol})
-    b = w.b
+function brought_back!(w::Sweep, read::Set{Symbol})
+    b, l, forward = w.b, w.inside.loop, w.inside.forward
+    written = w.inside.shadows.written
     made = Dict{Symbol,Any}(n => s for s in forward for n in results_of(s))
     known = Set{Symbol}((l.position,))
     steps, kept = Any[], Tuple{Symbol,Symbol}[]
@@ -407,8 +423,9 @@ function brought_back!(w::Sweep, l::Loop, forward, read::Set{Symbol})
         s = get(made, a, nothing)
         s === nothing && return !(a in l.carried)
         s isa Statement || return false
-        readable = s.f === getindex ? stays_readable(w, l, forward, s) : s.f isa Type || any(f -> f === s.f, AGAIN) ||
+        readable = s.f === getindex ? stays_readable(w, s) : s.f isa Type || any(f -> f === s.f, AGAIN) ||
             s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3
+        s.f in (getindex, length) || (readable &= !any(in(written), s.args))
         readable && all(x -> again!(new, x), s.args) && length(new) < MOST_AGAIN || return false
         push!(new, s)
         true
@@ -431,6 +448,7 @@ function brought_back!(w::Sweep, l::Loop, forward, read::Set{Symbol})
                 (x in known || x in results_of(s) || !haskey(made, x) && !(x in l.carried)) && continue
                 bring!(x)
             end
+            foreach(again -> check_read_again(w, s, again), needs)
             append!(steps, needs)
             union!(known, results_of(s))
             continue
@@ -448,39 +466,92 @@ function keep!(b::Builder, steps, kept, l::Loop, a::Symbol)
     push!(steps, Written(a, Expr(:ref, array, l.position), false))
 end
 
-"""
-Whether the entry that the step `s` read is still in its array when the loop runs
-backwards. An array written at `i + w` in pass `i` keeps an entry `i + c` with
-`c < w` from then on, and with `c == w` once it has been written.
-"""
-function stays_readable(w::Sweep, l::Loop, forward, s::Statement)
-    x = s.args[1]
-    shadows = w.inside.shadows
+"Whether the entry that the step `s` of a pass read is still in its array when the loop runs backwards."
+function stays_readable(w::Sweep, s::Statement)
+    x, shadows = s.args[1], w.inside.shadows
     x in shadows.passing && return false
-    x in shadows.written || return true
-    w.inside.depth == 0 || return false
-    at = findfirst(a -> a === l, w.inside.forward)
-    x in stored_arrays(w.inside.forward[at+1:end]) && return false
-    x in stored_arrays(l.body.steps) || return true
-    writes = findall(a -> a isa Store && a.array === x, forward)
-    length(writes) == 1 && count(a -> x in stored_arrays((a,)), forward) == 1 && length(s.args) == 2 || return false
-    to, from = steps_ahead(w.b, l, only(forward[only(writes)].index)), steps_ahead(w.b, l, s.args[2])
-    (to === nothing || from === nothing) && return false
-    from < to || from == to && findfirst(a -> a === s, forward) > only(writes)
+    !(x in shadows.written) || !(x in written_after(w.inside, s)) || keeps_entry(w, s, s)
 end
-"How far the index `a` is ahead of the position of the pass, up to a number that all passes share; or `nothing`."
-function steps_ahead(b::Builder, l::Loop, a)
-    ahead = 0
-    while a !== l.position
+"""
+Whether no later pass changes the entry that `read` reads, in the step `step` of a
+pass. An array written at `i + w` in pass `i` keeps an entry `i + c` with `c < w`
+from then on, and with `c == w` once it has been written.
+"""
+function keeps_entry(w::Sweep, step, read::Statement)
+    x, inside = read.args[1], w.inside
+    inside.loop !== nothing && !(x in inside.rewritten) && length(read.args) == 2 || return false
+    writes = findall(a -> x in stored_arrays((a,)), inside.forward)
+    length(writes) == 1 && inside.forward[only(writes)] isa Store || return false
+    to, from = steps_ahead(w, only(inside.forward[only(writes)].index)), steps_ahead(w, read.args[2])
+    (to === nothing || from === nothing || first(to) !== first(from)) && return false
+    last(from) < last(to) || last(from) == last(to) && findfirst(a -> a === step, inside.forward) > only(writes)
+end
+"""
+What the index `a` counts from, and how far it is ahead of the position of the pass
+from there: `(base, steps)`, where `base` is a name that has one value in all passes
+or `nothing`. Or `nothing` for another kind of index.
+"""
+function steps_ahead(w::Sweep, a)
+    b, position, ahead = w.b, w.inside.loop.position, 0
+    while a !== position
         s = a isa Symbol ? get(b.definitions, a, nothing) : nothing
         s isa Statement && s.f in (+, -) && length(s.args) == 2 || return nothing
         x, n = s.args
         # The variable of a loop over `a:b` is the position plus `a - 1`.
-        x === l.position && n isa Symbol && s.f === (+) && return ahead
+        x === position && n isa Symbol && s.f === (+) && return n in w.inside.own ? nothing : (n, ahead)
         x isa Int && s.f === (+) && ((x, n) = (n, x))
         n isa Int || return nothing
         ahead += s.f === (+) ? n : -n
         a = x
     end
-    ahead
+    (nothing, ahead)
+end
+
+"""
+Refuse the kernel when `again`, a step on the way back from `step`, reads what the
+statement has written over since: the gradient would be wrong.
+"""
+function check_read_again(w::Sweep, step, again)
+    changed = intersect!(written_after(w.inside, step), w.inside.shadows.written)
+    isempty(changed) && return
+    for (x, read) in reads_of(again)
+        x in changed || continue
+        read isa Statement && read.f === getindex && all(i -> atom_type(w.b, i) <: Integer, read.args[2:end]) &&
+            keeps_entry(w, step, read) && continue
+        refuse("an array whose values the gradient needs again after the statement has written over them; write into a copy")
+    end
+end
+# The steps that the way back from `step` has added after the first `before`, and
+# the arrays that it hands on as they are.
+function check_reads(w::Sweep, step, before::Int)
+    foreach(again -> check_read_again(w, step, again), w.b.steps[before+1:end])
+    step isa Statement || return
+    for a in step.args, c in (a isa Symbol ? get(w.whole, a, ()) : ())
+        c isa Symbol && check_read_again(w, step, Statement(a, identity, c, Any[c], false))
+    end
+end
+"The names whose values a step reads, each with the step inside it that does."
+function reads_of(s::Statement)
+    any(f -> f === s.f, (length, size, axes, zero)) ? Any[] : Any[(a, s) for a in s.args if a isa Symbol]
+end
+reads_of(s::Written) = Any[(x, s) for x in values_read!(Set{Symbol}(), s.expression)]
+reads_of(s::Union{Store,StoreAll}) = Any[(a, s) for a in (s.value, s.index...) if a isa Symbol]
+reads_of(s::Choice) = Any[(x, s) for x in values_read!(Set{Symbol}(), s.condition)] ∪ reads_of(s.yes) ∪ reads_of(s.no)
+reads_of(s::Loop) = reads_of(Block(s.body.steps, Any[s.body.results; s.seeds; Any[a for (_, a) in s.kept]]))
+function reads_of(block::Block)
+    needed = union!(stored_arrays(block.steps), Symbol[a for a in block.results if a isa Symbol])
+    reads = Any[(a, nothing) for a in block.results if a isa Symbol]
+    foreach(s -> append!(reads, reads_of(s)), needed_steps!(needed, block.steps))
+    reads
+end
+values_read!(names, x) = names
+values_read!(names, x::Symbol) = push!(names, x)
+function values_read!(names, x::Expr)
+    f = x.head in (:call, :.) ? x.args[1] : nothing
+    name = f isa GlobalRef ? f.name : f
+    # These ask for a size or a type only, the last one for that of its first array.
+    name in (:length, :size, :zero, :zeros) && return names
+    parts = name === :of_kind ? x.args[2].args[2:end] : f === nothing ? x.args : x.args[2:end]
+    foreach(a -> values_read!(names, a), parts)
+    names
 end

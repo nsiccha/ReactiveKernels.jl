@@ -22,10 +22,8 @@ function scan!(b::Builder, r::Recipe, inputs)
     region_of!(b, Any[only_name(r)]) do inner
         parts = [each_entry!(inner, x) for x in each]
         passes = length(each) == 1 ? first(only(parts)) : write!(inner, common_length, each...; base = :n)
-        out, before = Ref{Any}(nothing), length(inner.steps)
+        out = Ref{Any}(nothing)
         loop!(inner, passes, [:carry], Any[seed]) do body, k, inside
-            # A second attempt starts over.
-            resize!(inner.steps, before)
             values = Dict{Any,Any}(zip(scan.have, Any[only(inside); [entry(body, k, :x) for (_, entry) in parts]; shared]))
             foreach(q -> recipe!(body, scan.plan, values, q), scan.plan.recipes)
             next, output = values[scan.want[1]], values[scan.want[2]]

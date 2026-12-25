@@ -233,6 +233,7 @@ has_cotangent(w::Sweep, x) = haskey(w.whole, x) || haskey(w.entries, x) ||
 
 function backwards!(w::Sweep, steps)
     for s in Iterators.reverse(steps)
+        before = length(w.b.steps)
         if s isa Choice
             any(n -> has_cotangent(w, n), s.names) && hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
@@ -241,6 +242,8 @@ function backwards!(w::Sweep, steps)
         elseif s isa Union{Region,Loop,Store}
             hand_back!(w, s)
         end
+        # (A loop looks at what its passes read itself.)
+        w.inside !== nothing && s isa Union{Statement,Choice} && check_reads(w, s, before)
     end
 end
 
@@ -360,7 +363,7 @@ function hand_back!(w::Sweep, s::Choice)
         inside = nested(b)
         append!(inside.steps, block.steps)
         arm = Sweep(inside, w.inside === nothing ? nothing :
-            Inside(w.inside.shadows, names_made(block.steps), block.steps, w.inside.depth + 1))
+            Inside(w.inside.shadows, names_made(block.steps), block.steps, w.inside.depth + 1, nothing, written_after(w.inside, s)))
         result = only(block.results)
         give!(arm, result, c)
         backwards!(arm, block.steps)

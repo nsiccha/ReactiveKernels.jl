@@ -67,13 +67,15 @@ mutable struct Builder
     const sizes::Vector{Tuple{Symbol,Symbol}}
     const steps::Vector{Any}
     forward::Bool
+    # Set where the author may write into an array: two equal calls then give two.
+    apart::Bool
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward)
+        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -125,7 +127,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
     # A function of the author may give another value each time, like `rand`.
-    known = b.forward && !(f in ALWAYS_THE_SAME) ? nothing : found(b, f, args, dotted)
+    known = b.forward && (!(f in ALWAYS_THE_SAME) || b.apart && dotted) ? nothing : found(b, f, args, dotted)
     known === nothing || return known
     T = dotted ? Base.promote_op(broadcast, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :

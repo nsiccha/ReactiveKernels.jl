@@ -47,6 +47,9 @@ mutable struct Region
     steps::Vector{Any}
     results::Vector{Any}
 end
+# A write is not `pure`: what was read before it is read again after it.
+pure(s::Loop) = isempty(stored_arrays((s,)))
+pure(::Region) = true
 results_of(::Union{Store,StoreAll}) = ()
 results_of(s::Loop) = (s.finals..., (array for (array, _) in s.kept)...)
 results_of(s::Region) = s.names
@@ -126,6 +129,7 @@ end
 "The statement `source` as one region of `b`, with one name for each of its `count` results."
 function region!(b::Builder, s::Scope, source, count::Int, bases)
     region_of!(b, bases) do inner
+        inner.apart = true
         lines = Meta.isexpr(source, :block) ? filter(a -> !(a isa LineNumberNode), source.args) : Any[source]
         foreach(a -> lower!(inner, s, a), lines[1:end-1])
         count == 1 && return Any[lower!(inner, s, last(lines))]
@@ -197,12 +201,15 @@ variables!(names, x::Symbol) = push!(names, x)
 variables!(names, x::Expr) = (foreach(a -> variables!(names, a), x.args); names)
 
 # What a second attempt at a loop's body must not find of the first.
-snapshot(b::Builder) = (copy(b.types), copy(b.active), copy(b.definitions), copy(b.own), copy(b.used), copy(b.parent))
-function restore!(b::Builder, saved)
-    for (now, before) in zip((b.types, b.active, b.definitions, b.own, b.used, b.parent), saved)
+tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent)
+snapshot(b::Builder) = (map(copy, tables(b)), length(b.steps))
+function restore!(b::Builder, (saved, steps))
+    for (now, before) in zip(tables(b), saved)
         empty!(now)
         now isa Dict ? merge!(now, before) : union!(now, before)
     end
+    resize!(b.steps, steps)
+    forget!(b.calls)
 end
 
 function lower_loop!(b::Builder, s::Scope, ex::Expr)
@@ -230,6 +237,9 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         foreach(n -> scope.names[n] = NOT_SET, own)
         bind!(inner, scope, position)
         lower!(inner, scope, body)
+        for n in carried
+            scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
+        end
         Any[scope.names[n] for n in carried]
     end
     foreach((n, a) -> s.names[n] = a, carried, finals)
@@ -273,7 +283,7 @@ function loop!(body, b::Builder, passes, bases, seeds)
         end
         # Arrays from before the loop that the gradient flows through from now on.
         for a in stored_arrays(inner.steps)
-            a in b.active && !(a in before) && haskey(saved[1], a) && (push!(arrays, a); again = true)
+            a in b.active && !(a in before) && haskey(first(first(saved)), a) && (push!(arrays, a); again = true)
         end
         if again
             restore!(b, saved)
@@ -413,21 +423,31 @@ function reads_active(b::Builder, a, seen = Set{Symbol}())
     a in b.active && return true
     s = get(b.definitions, a, nothing)
     s === nothing && return false
-    if s isa Statement && any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex, ndims, common_length))
-        # The size of an array says nothing about its entries.
-        return any(s.args) do of
-            made = of isa Symbol ? get(b.definitions, of, nothing) : nothing
-            made isa Statement && (b.types[of] <: AbstractRange || any(f -> f === made.f, MAKES_ARRAY)) &&
-                any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), made.args)
-        end
-    end
+    # The size of an array says nothing about its entries.
+    s isa Statement && any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex, ndims, common_length)) &&
+        return any(x -> size_reads_active(b, x, seen), s.args)
     s isa Statement && return any(x -> reads_active(b, x, seen), s.args)
     any(x -> haskey(b.types, x) && reads_active(b, x, seen), names_read((s,)))
+end
+"Whether the size of `a` depends on a value that the gradient flows through."
+function size_reads_active(b::Builder, a, seen)
+    s = a isa Symbol ? get(b.definitions, a, nothing) : nothing
+    s === nothing && return false
+    sizes(xs) = any(x -> size_reads_active(b, x, seen), xs)
+    s isa Region && return sizes(s.results[k] for k in findall(==(a), s.names))
+    s isa Statement || return reads_active(b, a, seen)
+    is_array(b.types[a]) || return reads_active(b, a, seen)
+    (s.dotted || any(f -> f === s.f, (copy, collect, adjoint, transpose, eachindex, axes))) && return sizes(s.args)
+    s.f === getindex && return sizes(s.args[2:end])
+    # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
+    any(f -> f === s.f, (zeros, ones, fill, Base.vect, (:))) ?
+        any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), s.args) : any(x -> reads_active(b, x, seen), s.args)
 end
 "Note which step made the names of `s`, for `reads_active`."
 made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
 
 # `x[i] = value` for an array that the statement itself has made.
+const OWN_MEMORY = Any[getindex, copy, collect, length, size, axes, eachindex, +, -, *, /, similar]
 const MAKES_ARRAY = Any[zeros, ones, fill, copy, collect, similar, Base.vect]
 function lower_store!(b::Builder, s::Scope, target, source)
     Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
@@ -435,6 +455,12 @@ function lower_store!(b::Builder, s::Scope, target, source)
     made = array isa Symbol ? get(b.definitions, array, nothing) : nothing
     made isa Statement && (made.dotted || any(f -> f === made.f, MAKES_ARRAY)) && b.types[array] <: Array ||
         refuse("a write into `", target.args[1], "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
+    for (other, d) in b.definitions
+        # A view shares its memory, and what it shows changes with this write.
+        reads = d isa Statement ? array in d.args : d isa Written && array in names_read((d,))
+        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY))) &&
+            refuse("a write into `", target.args[1], "`, which another value may share")
+    end
     n = length(target.args) - 1
     index = Any[lower!(b, s, with_end(i, target.args[1], k, n)) for (k, i) in enumerate(target.args[2:end])]
     n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
