@@ -39,14 +39,16 @@ With `prepared = module.prepare_data(rows=rows)`, the total is
 such a tuple where the field is a record. The generated functions take only that form, and
 raise a `TypeError` for rows.
 
-A dotted call applies its function to each row (RK 0.2.343). These two totals are the one
-above:
+A dotted call applies its function to each row (RK 0.2.343), as `map` does. This total is the
+one above:
 
-```julia
+```@example jaxrecords
 @traceable amount_left(r, k) = r.dose.amount * exp(-k * r.dose.time)
-
-total = sum(amount_left.(rows, rate))
-total = sum(map(r -> amount_left(r, rate), rows))
+@kernel dotted_visits(rate::Float64, rows::Vector{Visit}) = begin
+    total = sum(amount_left.(rows, rate))
+end
+jax = jax_source(dotted_visits; want = :total, data = (:rows,))
+dotted_visits(0.5, [Visit(1, Dose(10.0, 0.0)), Visit(2, Dose(20.0, 2.0))])
 ```
 
 Beside the rows, numbers, `Ref`s and vectors may stand, of which one with a single entry
