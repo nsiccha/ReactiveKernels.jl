@@ -459,6 +459,44 @@ end
         sum(x)
     end
 end
+@kernel grows_in_front(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        for t in eachindex(y)
+            longer = vcat(y[t], x)
+            x = 2 .* longer
+        end
+        sum(x)
+    end
+end
+@kernel grows_twice(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        for t in eachindex(y)
+            once = [x; y[t]]
+            x = [once; q]
+        end
+        sum(x)
+    end
+end
+@kernel grows_in_a_scan(q::V, y::V) = begin
+    seen = scan(y; init = q) do x, yt
+        next = [x; yt]
+        next, sum(next)
+    end
+    lp::Float64 = sum(seen)
+end
+# The length stays: a window that moves on.
+@kernel moves_on(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = copy(q), 0.0
+        for t in eachindex(y)
+            x = [x[2:end]; q[1] * y[t]]
+            s += sum(abs2, x) * y[t]
+        end
+        s + sum(x)
+    end
+end
 # After the first pass `z` has the vector that `x` is written into.
 @kernel two_names(q::V, y::V) = begin
     lp::Float64 = begin
@@ -757,7 +795,7 @@ const VECTORS = [
         VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before,
         VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array,
         VK.starts_with_a_copy, VK.change_places, VK.beside_a_law, VK.column_in_a_function, VK.one_number,
-        VK.one_number_a_pass) for active in (:q, :y)];
+        VK.one_number_a_pass, VK.moves_on) for active in (:q, :y)];
     [(VK.matrix_by_entry, active, (n, m) -> (vectors_series(m), [sin(1.3i) + 0.2j for i in 1:n, j in 1:m])) for active in (:q, :X)];
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
@@ -917,7 +955,10 @@ end
         @test occursin("hand on a copy", message(kernel))
     end
     @test occursin("anew in every pass", message(VK.in_a_loop))
-    @test message(VK.grows) != "nothing"
+    for kernel in (VK.grows, VK.grows_in_front, VK.grows_twice)
+        @test occursin("the vector `x` gets longer", message(kernel))
+    end
+    @test occursin("gets longer", message(VK.grows_in_a_scan))
     @test occursin("a write into `a`", message(VK.writes_into_the_start))
     for kernel in (VK.filled_by_a_function, VK.filled_by_a_recorded_function, VK.another_statements_array, VK.another_statements_part)
         @test occursin("writes into an array it is given", message(kernel))

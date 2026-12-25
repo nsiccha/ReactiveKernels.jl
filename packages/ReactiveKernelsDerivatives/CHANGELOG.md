@@ -236,6 +236,8 @@
   model does: as a new vector (`alpha = …`), written over (`alpha .= work`), or as the
   carry of a `scan`. It is refused where the loop stands in another loop and where a
   second name holds the same vector.
+  A vector that gets longer in a pass, as in `x = [x; y[t]]`, is refused; a window that
+  moves on, `x = [x[2:end]; y[t]]`, is taken.
 - The way back through a matrix times a vector takes less time for a small matrix, up to
   50 columns and 10,000 entries. The last digits of such a slope may differ from before.
 - The same way back takes less time for a matrix of 32 bits beside parameters of 64, whatever
