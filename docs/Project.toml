@@ -18,6 +18,7 @@ Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
+ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
@@ -47,6 +48,9 @@ rev = "0d6d10698fac72c61f7094bfbe4b65f67330d84c"
 
 [sources.ReactiveKernelsJS]
 path = "../packages/ReactiveKernelsJS"
+
+[sources.ReactiveKernelsFlatPPL]
+path = "../packages/ReactiveKernelsFlatPPL"
 
 [sources.ReactiveKernelsDistributionKernels]
 path = "../packages/ReactiveKernelsDistributionKernels"

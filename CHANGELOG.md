@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.335
+## 0.2.336
 
 - **Fixed, wrong results:** in `jax_source`, a vector that an `if` or a loop gives another
   length has that length afterwards, `if c; v = v[v .> 1]; end` or
@@ -36,6 +36,20 @@ are recorded in the git history only.
   allowed. `if c; n = 7; else; n = 3; end; ones(n)` raised a Python error.
 - **Added:** in `jax_source`, both arms of an `if` can assign a vector of another length to a
   local for the first time, and the arms can differ in how many entries they store.
+
+## 0.2.335
+
+- **Breaking:** FlatPPL is now a package of its own, `ReactiveKernelsFlatPPL`
+  under `packages/`. Add it to your project and write
+  `using ReactiveKernelsFlatPPL` before `flatppl_source` or `flatppl_segments`.
+  Without it, both stop with an error that says so.
+- **Breaking:** the private names of the FlatPPL back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsFlatPPL`:
+  `translate_call` for `_flatppl_function_call`, `valid_in_arm` for
+  `_flatppl_valid_in_arm`, `elementwise` for `_flatppl_elementwise` and
+  `translate_input` for `_flatppl_input`.
+- A change to the FlatPPL back end no longer makes ReactiveKernels compile again
+  in a checkout. The generated programs are unchanged.
 
 ## 0.2.334
 
