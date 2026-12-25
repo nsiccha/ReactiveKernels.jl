@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.327
+
+- **Fixed:** a C++ gradient was `NaN` where an exponential overflowed that nothing read.
+  With `b = exp.(x)` and `c = log.(b)`, `c` is computed from `x`, so that it stays finite.
+  The C++ still filled `b`, and the reverse of that loop is `0 * Inf` for an entry above 709.
+  `cpp_source` now leaves out such an `exp` or `logistic`, of a number or of each entry of an
+  array, once no other statement reads it, as `prepare` does. The values are the same.
+  Generate C++ sources again to get this.
+
 ## 0.2.326
 
 - **Fixed, wrong results:** in `jax_source`, a store through a view at an index vector,
