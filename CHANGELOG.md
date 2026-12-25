@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.345
+
+- **Fixed:** `jax_source` gave a wrong value without an error where a name keeps an array that
+  a store has replaced in its list: `(p, q) = b; b[1] = y; p[1]`, and `e = b[1]` before a call
+  of a helper that does `b[1] = y`. In Julia `p` and `e` keep the old array, and the module
+  read them from `b` again. Now they keep it. Where the helper may also write into the old
+  array, or a later store goes into it and the source does not show which names still have
+  it, the program is refused. `prepare_data` translates some programs of this kind that it
+  refused.
+
 ## 0.2.341
 
 - **Fixed:** `jax_source` translates a branch on the type of what a function argument or a
