@@ -611,6 +611,16 @@ const KERNELS = (; running, running_along_axes, in_a_loop, columns, matrix_and_v
 end
 @kernel several_rows(q::V, X::M) = begin; A = X .* q[1]; lp::Float64 = sum(sin.([A A; A A])); end
 @kernel splat(q::V, X::M) = begin; xs = (q .* 2, q); lp::Float64 = sum(sin.(vcat(xs...))); end
+# Like a sparse vector: what it gives beside a vector is no plain array.
+struct Thin <: AbstractVector{Float64}
+    entries::Vector{Float64}
+end
+Base.size(t::Thin) = size(t.entries)
+Base.getindex(t::Thin, i::Int) = t.entries[i]
+Base.vcat(t::Thin, v::Vector{Float64}) = Thin(vcat(t.entries, v))
+Base.hcat(t::Thin, v::Vector{Float64}) = view(hcat(t.entries, v), :, :)
+@kernel beside_a_thin_one(q::V, t::Thin) = begin; lp::Float64 = sum(sin.(hcat(t, q))); end
+@kernel below_a_thin_one(q::V, t::Thin) = begin; lp::Float64 = sum(sin.(vcat(t, q))); end
 # `permutedims(x)` of a vector shows the memory of `x`, and `hcat(x, x)` does not.
 @kernel shown_and_written(q::V) = begin
     lp::Float64 = begin
@@ -644,9 +654,12 @@ end
     @test_throws GradientError gradient_kernel(BesideKernels.several_rows; active = :q)
     @test_throws GradientError gradient_kernel(BesideKernels.splat; active = :q)
 end
+@testset "arrays beside each other that give no plain array: $name" for (name, f) in ((:beside_a_thin_one, "hcat"), (:below_a_thin_one, "vcat"))
+    @test_throws "`$f` that gives a" gradient_kernel(getglobal(BesideKernels, name); active = :q)
+end
 @testset "a write into a vector that an array was made of" begin
     @test prepare(extract(BesideKernels.shown_and_written; want = :lp))([2.0, 5, 7]) == 54
-    @test_throws GradientError gradient_kernel(BesideKernels.shown_and_written; active = :q)
+    @test_throws "another value may share" gradient_kernel(BesideKernels.shown_and_written; active = :q)
     @test prepare(gradient_kernel(BesideKernels.copied_and_written; active = :q))([2.0, 5, 7]) == (30, [4, 1, 3])
 end
 @testset "arrays beside each other: $name" for (name, kernel) in pairs(BesideKernels.KERNELS)
@@ -702,6 +715,9 @@ end
     lp::Float64 = sum(m .+ log.(vec(sum(exp.(L .- m); dims = 2)))) + sum(sin, minimum(L; dims = 2))
 end
 @kernel by_column(q::V, x::V, X::M) = begin; lp::Float64 = sum(sin, maximum(X .* q[1]; dims = 1)) + sum(minimum(abs2, X .- q[2]; dims = 1)); end
+@kernel magnitude(q::V, X::M) = begin; lp::Float64 = maximum(abs, X .* q[1]) + maximum(abs2, vec(X) .* q[2]) + maximum(abs, X) + q[1]; end
+@kernel magnitudes_by_row(q::V, X::M) = begin; lp::Float64 = sum(sin.(maximum(abs, X .* q[1]; dims = 2))) + sum(maximum(abs2, X; dims = 2)) * q[2]; end
+@kernel magnitudes_by_column(q::V, X::M) = begin; lp::Float64 = sum(sin.(maximum(abs2, X .* q[1]; dims = 1))) + q[2]; end
 @kernel first_largest(x::Vector{Float64}) = begin; lp::Float64 = maximum(x) * 2; end
 @kernel last_smallest(x::Vector{Float64}) = begin; lp::Float64 = minimum(x) * 2; end
 @kernel along_both(A::Matrix{Float64}) = begin
@@ -752,6 +768,67 @@ end
     # Without rows there is nothing to find in any of them.
     @test prepare(gradient_kernel(Extremes.of_each_row; active = :A))(zeros(0, 3)) == (0.0, zeros(0, 3))
     # Nothing is the largest of no entries: the error is the kernel's own.
-    @test_throws MethodError prepare(Extremes.first_largest)(Float64[])
-    @test_throws MethodError ours(Extremes.first_largest, :x, Float64[])
+    @test_throws Union{MethodError,ArgumentError} prepare(Extremes.first_largest)(Float64[])
+    @test_throws Union{MethodError,ArgumentError} ours(Extremes.first_largest, :x, Float64[])
+end
+@testset "the largest `abs` of no entries is 0, as in Julia: $name" for name in (:magnitude, :magnitudes_by_row, :magnitudes_by_column)
+    kernel = getglobal(Extremes, name)
+    density, g = prepare(extract(kernel; want = :lp)), prepare(gradient_kernel(kernel; active = :q, want = :lp))
+    for (rows, columns) in ((0, 3), (3, 0), (0, 0), (1, 1), (4, 6))
+        q, X = [0.7, -0.4], Float64[sin(i + 2j) for i in 1:rows, j in 1:columns]
+        value, slope = g(q, X)
+        @test value ≈ density(q, X)
+        @test close_to(slope, difference(density, (q, X), 1); tolerance = 1e-6)
+    end
+end
+@testset "an extremum that is not among the entries is an error" begin
+    D = ReactiveKernelsDerivatives
+    @test_throws BoundsError D.add_at_maximum!(zeros(3), [1.0, 2, 3], 4.0, 1.0)
+    @test_throws BoundsError D.add_at_minimum!(zeros(3), [1.0, 2, 3], 4.0, 1.0)
+    @test_throws BoundsError D.add_at_maximum!(zeros(1, 3), [1.0 2 3], 4.0, 1.0)
+    @test_throws BoundsError D.add_at_minimum!(zeros(1, 3), [1.0 2 3], 4.0, 1.0)
+    @test_throws BoundsError D.add_at_minimum!(zeros(2, 2), [1.0 2; 3 4], 5.0, 1.0)
+    @test D.add_at_maximum!(zeros(2, 3), [1.0 2 9; 3 4 5], 9.0, 7.0) == [0 0 7; 0 0 0]
+    @test_throws BoundsError D.add_at_maximum_of_rows!(zeros(2, 2), [1.0 2; 3 4], [2.0, 5], 1.0)
+    @test_throws BoundsError D.add_at_minimum_of_columns!(zeros(2, 2), [1.0 2; 3 4], [0.0, 2], 1.0)
+end
+
+# The printers.
+module Printed
+using ReactiveKernels
+for T in (Float64, Float32)
+    here(name) = T === Float64 ? name : Symbol(name, 32)
+    V, M = Vector{T}, Matrix{T}
+    @eval begin
+        @kernel $(here(:beside))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(hcat(x .* q[1], X))) + sum(sin.(vcat(X .* q[2], X))); end
+        @kernel $(here(:end_to_end))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(vcat(q[1], x .* q[2], q))); end
+        @kernel $(here(:turned))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(permutedims(X .* q[1]) .* q[2])); end
+        @kernel $(here(:extremes))(q::$V, x::$V, X::$M) = begin; lp::$T = maximum(x .* q[1]) + minimum(X .* q[2]) * q[1]; end
+        @kernel $(here(:along))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(maximum(X .* q[1]; dims = 2))) + sum(sin.(minimum(X .* q[2]; dims = 1))); end
+        @kernel $(here(:running))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(cumsum(x .* q[1]) .* q[2])); end
+        @kernel $(here(:running_along))(q::$V, x::$V, X::$M) = begin; lp::$T = sum(sin.(cumsum(X .* q[1]; dims = 1) .* q[2])); end
+    end
+end
+end
+@testset "in JavaScript and WebGPU: $name" for (name, in_js, on_gpu) in ((:beside, false, false), (:end_to_end, true, true), (:turned, true, false),
+        (:extremes, true, true), (:along, true, true), (:running, true, false), (:running_along, false, true))
+    args = ([0.3, -0.4], [0.5, -1.0, 2.0], [sin(i + 2j) for i in 1.0:3, j in 1.0:2])
+    g = gradient_kernel(getglobal(Printed, name); active = :q, want = :lp)
+    value, slope = prepare(g)(args...)
+    if !in_js
+        @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
+    elseif ReactiveKernelsJS.default_node() !== nothing
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
+        @test first(there) ≈ value && last(there) ≈ slope
+    end
+    g32, args32 = gradient_kernel(getglobal(Printed, Symbol(name, 32)); active = :q, want = :lp), map(x -> Float32.(x), args)
+    on_gpu || (@test_throws WGSLEmissionError wgsl_source(g32, args32...); continue)
+    source = wgsl_source(g32, args32...)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; q = args32[1], x = args32[2], X = args32[3]), 1)
+        @test all(iszero, got["failures"]) && isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(Float32.(vec(got["q_bar"])), slope; rtol = 1e-4)
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
 end

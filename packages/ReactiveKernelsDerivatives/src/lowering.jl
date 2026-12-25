@@ -225,8 +225,13 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     end
     # `sum(f, x)` is `sum(f.(x))`.
     if f in (sum, maximum, minimum) && !dotted && length(args) == 2
-        g, gref = callee(b, s, args[1])
-        return write!(b, f, apply!(b, g, gref, Any[lower!(b, s, args[2])], true))
+        before = mark(b)
+        x = lower!(b, s, args[2])
+        if f === sum || is_active(b, x)
+            g, gref = callee(b, s, args[1])
+            return write!(b, largest_of(f, g), apply!(b, g, gref, Any[x], true))
+        end
+        take_back!(b, before)
     end
     apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
 end

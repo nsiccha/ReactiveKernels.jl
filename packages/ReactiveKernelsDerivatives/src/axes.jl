@@ -19,6 +19,12 @@ ReactiveKernels.@traceable maximum_of_rows(A) = maximum(A; dims = 2)
 ReactiveKernels.@traceable maximum_of_columns(A) = maximum(A; dims = 1)
 ReactiveKernels.@traceable minimum_of_rows(A) = minimum(A; dims = 2)
 ReactiveKernels.@traceable minimum_of_columns(A) = minimum(A; dims = 1)
+# `maximum(abs, x)` is 0 where `x` has no entries, and so is that of a row without entries.
+ReactiveKernels.@traceable largest_from_zero(x) = isempty(x) ? zero(eltype(x)) : maximum(x)
+ReactiveKernels.@traceable largest_from_zero_of_rows(A) = maximum(A; dims = 2, init = zero(eltype(A)))
+ReactiveKernels.@traceable largest_from_zero_of_columns(A) = maximum(A; dims = 1, init = zero(eltype(A)))
+"What `maximum(f, x)` is of `f.(x)`; `extremum` is `maximum` or another function."
+largest_of(extremum, f) = extremum === maximum && f in (abs, abs2) ? largest_from_zero : extremum
 # `c` at the entry of `x` that is the extremum `m`. Of several equal ones it is the first for
 # `maximum` and the last for `minimum`, as with Enzyme.
 add_at_maximum!(out, x, m, c) = add_at_extremum!(out, x, m, c, false)
@@ -26,13 +32,21 @@ add_at_minimum!(out, x, m, c) = add_at_extremum!(out, x, m, c, true)
 function add_at_extremum!(out, x, m, c, last)
     isnan(m) && return out .+= c * m
     n = length(x)
+    n == 0 && return out
     k = last ? n : 1
     # `0.0` and `-0.0` are two: only one of them is the extremum.
-    while 1 <= k <= n && x[k] !== m
+    while 1 <= k <= n && !(x[k] === m)
         k += last ? -1 : 1
     end
-    1 <= k <= n && (out[k] += c)
+    # One of them is it. Were it not, this would throw.
+    add_at_position!(out, k, c)
     out
+end
+add_at_position!(out, k, c) = out[k] += c
+# By row and column, for the JavaScript printer.
+function add_at_position!(out::AbstractMatrix, k, c)
+    before = div(k - 1, size(out, 1))
+    out[k - before * size(out, 1), before + 1] += c
 end
 # The same in each row or in each column of `A`, with an extremum and a cotangent for each.
 add_at_maximum_of_rows!(out, A, m, c) = add_at_extremum_along!(out, A, m, c, false, 2)
@@ -40,7 +54,8 @@ add_at_minimum_of_rows!(out, A, m, c) = add_at_extremum_along!(out, A, m, c, tru
 add_at_maximum_of_columns!(out, A, m, c) = add_at_extremum_along!(out, A, m, c, false, 1)
 add_at_minimum_of_columns!(out, A, m, c) = add_at_extremum_along!(out, A, m, c, true, 1)
 function add_at_extremum_along!(out, A, m, c, last, axis)
-    n = size(A, axis)
+    n = axis == 2 ? size(A, 2) : size(A, 1)
+    n == 0 && return out
     for one in 1:length(m)
         value = c isa Number ? c : c[one]
         if isnan(m[one])
@@ -50,10 +65,10 @@ function add_at_extremum_along!(out, A, m, c, last, axis)
             continue
         end
         k = last ? n : 1
-        while 1 <= k <= n && (axis == 2 ? A[one, k] : A[k, one]) !== m[one]
+        while 1 <= k <= n && !((axis == 2 ? A[one, k] : A[k, one]) === m[one])
             k += last ? -1 : 1
         end
-        1 <= k <= n && (axis == 2 ? (out[one, k] += value) : (out[k, one] += value))
+        axis == 2 ? (out[one, k] += value) : (out[k, one] += value)
     end
     out
 end
@@ -135,8 +150,9 @@ end
 # --- which axes an array has -------------------------------------------------------------
 
 const TOTALS = IdDict{Any,Symbol}(totals_of_rows => :column, logsumexp_of_rows => :column,
-    maximum_of_rows => :column, minimum_of_rows => :column,
-    totals_of_columns => :row, logsumexp_of_columns => :row, maximum_of_columns => :row, minimum_of_columns => :row)
+    maximum_of_rows => :column, largest_from_zero_of_rows => :column, minimum_of_rows => :column,
+    totals_of_columns => :row, logsumexp_of_columns => :row,
+    maximum_of_columns => :row, largest_from_zero_of_columns => :row, minimum_of_columns => :row)
 
 """
 The axes that `a` has of a matrix: `:full`, or `:column` or `:row` for one number
@@ -266,6 +282,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     if f in (sum, maximum, minimum) && length(rest) == 2
         g, gref = callee(b, s, rest[1])
         x = apply!(b, g, gref, Any[lower!(b, s, rest[2])], true)
+        f = largest_of(f, g)
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))
     else
@@ -279,6 +296,7 @@ end
 # What stands for each with `dims = 1` and with `dims = 2`.
 const OVER_AN_AXIS = IdDict{Any,Tuple{Function,Function}}(sum => (totals_of_columns, totals_of_rows),
     logsumexp => (logsumexp_of_columns, logsumexp_of_rows), maximum => (maximum_of_columns, maximum_of_rows),
+    largest_from_zero => (largest_from_zero_of_columns, largest_from_zero_of_rows),
     minimum => (minimum_of_columns, minimum_of_rows), cumsum => (running_down, running_across))
 
 # --- the reverse --------------------------------------------------------------------------------
@@ -293,7 +311,8 @@ array_rule!(w::Sweep, ::Union{typeof(reshape),typeof(vec)}, s::Statement, c) =
 
 for (f, add!) in ((:maximum, :add_at_maximum!), (:minimum, :add_at_minimum!), (:maximum_of_rows, :add_at_maximum_of_rows!),
         (:minimum_of_rows, :add_at_minimum_of_rows!), (:maximum_of_columns, :add_at_maximum_of_columns!),
-        (:minimum_of_columns, :add_at_minimum_of_columns!))
+        (:minimum_of_columns, :add_at_minimum_of_columns!), (:largest_from_zero, :add_at_maximum!),
+        (:largest_from_zero_of_rows, :add_at_maximum_of_rows!), (:largest_from_zero_of_columns, :add_at_maximum_of_columns!))
     @eval array_rule!(w::Sweep, ::typeof($f), s::Statement, c) =
         give_update!(w, only(s.args), $add!, only(s.args), s.name, c)
 end
@@ -334,8 +353,8 @@ array_rule!(w::Sweep, ::typeof(permutedims), s::Statement, c) = is_number(atom_t
     atom_type(w.b, only(s.args)) <: AbstractVector ? give_update!(w, only(s.args), add_in_order!, c) :
     give!(w, only(s.args), write!(w.b, transpose, c))
 
-# Each makes an array of its own, but for `permutedims`: of a vector it shows the vector's memory.
-append!(OWN_MEMORY, Any[hcat, vcat, maximum, minimum, cumsum, running_down, running_across])
+# Each makes an array of its own. `permutedims` does not: of a vector it shows the vector's memory.
+append!(OWN_MEMORY, Any[hcat, vcat, cumsum, running_down, running_across])
 # The size of what these give follows from those of their operands.
 append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, running_across])
 
@@ -347,6 +366,9 @@ function matrix_call!(b::Builder, f::Beside, args)
         row = row_call!(b, vcat, GlobalRef(Base, :vcat), args)
         row === nothing || return row
     end
+    # Beside a sparse vector it is a sparse array, for one.
+    T = Base.promote_op(f, (atom_type(b, a) for a in args)...)
+    T <: Union{Vector,Matrix} || refuse("`", nameof(f), "` that gives a ", T)
     write!(b, f, args...)
 end
 matrix_call!(b::Builder, f::Union{typeof(maximum),typeof(minimum),typeof(permutedims),typeof(cumsum)}, args) =

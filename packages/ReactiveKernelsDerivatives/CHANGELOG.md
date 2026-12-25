@@ -77,11 +77,14 @@
   do, and with Enzyme only the first.
 - `hcat` and `vcat` of numbers, vectors, rows and matrices, also of triangles, and also
   written `[a; b]` and `[a b]`, and `permutedims` of a vector or a matrix. `[a b; c d]`
-  and `vcat(xs...)` are still refused.
+  and `vcat(xs...)` are still refused, and so are `hcat` and `vcat` that give a sparse
+  array. `permutedims` of a vector shows the memory of that vector, so a write into the
+  vector after it is refused.
 - `maximum` and `minimum` of an array and with `dims = 1` or `2`, also with a function,
   and `cumsum` of a vector and with `dims`. The slope of an extremum goes to its entry.
   Of several equal ones it is the first for `maximum` and the last for `minimum`, as with
-  Enzyme.
+  Enzyme. Of no entries, `maximum(abs, x)` and `maximum(abs2, x)` are 0, as in Julia; the
+  others throw the error that Julia throws.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed
