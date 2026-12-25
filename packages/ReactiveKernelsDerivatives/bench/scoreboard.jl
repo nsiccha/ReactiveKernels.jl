@@ -269,7 +269,7 @@ function write_tables(stem, head, results)
         for (m, s, n) in lines
             r = row(m, s, n)
             println(io, join((m, s, n, r["generated"], verdict(r, "generated"), get(r, "generated_bytes", "-"),
-                ((get(r, w, "-"), verdict(r, w), get(r, w * "_bytes", "-")) for w in ENZYME_WAYS)..., get(r, "same_as_other_spellings", "-"), r["density"]), '\t'))
+                Iterators.flatten((get(r, w, "-"), verdict(r, w), get(r, w * "_bytes", "-")) for w in ENZYME_WAYS)..., get(r, "same_as_other_spellings", "-"), r["density"]), '\t'))
         end
     end
     open(stem * ".times.tsv", "w") do io
