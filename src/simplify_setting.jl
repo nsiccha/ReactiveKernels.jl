@@ -73,6 +73,24 @@ _with_setting(f, s::_PreparationSetting, value::Bool) = task_local_storage(f, s.
 _with_setting(f, s::_PreparationSetting, value) = throw(ArgumentError(
     "`$(s.name)` must be `true`, `false` or `nothing`; got $(repr(value))"))
 
+# `task_local_storage(() -> f(args...), key, value)` for arguments that hold a
+# kernel. Base's function is compiled for the type of the function it is given,
+# so for a closure over a kernel it is compiled again for every kernel, for a
+# type as long as the kernel's. This one is compiled once: pass a named function
+# and its arguments, not a closure.
+Base.@nospecializeinfer function _with_task_value(
+        @nospecialize(f), key::Symbol, @nospecialize(value), @nospecialize(args...))
+    storage = task_local_storage()
+    had = haskey(storage, key)
+    outer = get(storage, key, nothing)
+    storage[key] = value
+    try
+        return f(args...)
+    finally
+        had ? (storage[key] = outer) : delete!(storage, key)
+    end
+end
+
 # Whether the preparation in progress applies the stable rewrites.
 _simplify() = _setting(_SIMPLIFY)
 _with_simplify(f, value) = _with_setting(f, _SIMPLIFY, value)
