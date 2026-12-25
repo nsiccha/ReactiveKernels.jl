@@ -108,6 +108,9 @@
   an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
   comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
   range of a loop.
+- An array made with `similar(x)` can be written into where the gradient flows through `x`,
+  and a loop may run over it or over `zero(x)`. Both were refused. In the gradient both are
+  `zeros` of the size of `x`, and `similar(x, n)` is `zeros` of the size `n`.
 - `*(A)` of one matrix is `A` itself, as in Julia. A write into it afterwards was lost
   under the other name, and value and gradient were wrong.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
