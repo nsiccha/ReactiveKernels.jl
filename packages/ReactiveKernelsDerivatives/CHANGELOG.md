@@ -70,10 +70,15 @@
 - Where it is not known of a function of yours as a whole whether it writes, its steps are
   asked one by one, with the types of their values. So a helper may do more with the log
   densities of a law than add them up, as in `sum(w .* normal(m, s).logpdf.(y))`.
-- An array of a type of yours is refused under a dot, and at an index that Julia's code
-  reads, as `x[1:2]`: any method of that type may be called there, and one that writes into
-  the data would give a wrong gradient. The entry `x[k]` by your own `getindex` is taken
-  if that only reads. Give the dot an `Array` instead.
+- An array of a type of yours is refused under a dot, in `for v in x`, and at an index that
+  Julia's code reads, as `x[1:2]`: any method of that type may be called there, and one that
+  writes into the data would give a wrong gradient. The entry `x[k]` by your own `getindex` is
+  taken if that only reads. Give the dot or the loop an `Array` instead.
+  - An array type of another package counts as yours, such as an `SVector` of `StaticArrays`.
+  - So does one of Julia's that computes its entries from what you hold in it: a range or an
+    adjoint of numbers of a type of yours that hold an array.
+  - A number of a type of yours is taken under a dot, unless it holds an array or has a
+    `BroadcastStyle` of its own.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

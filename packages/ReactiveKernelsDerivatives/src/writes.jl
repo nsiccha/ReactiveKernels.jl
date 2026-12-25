@@ -355,21 +355,27 @@ function has_own_method(callee)
 end
 """
 The type of the author's whose methods Julia's code calls to read a value of type `T`, or
-`nothing`: `T` itself, or an array inside one of Julia's, as in a view. For what a `Ref`, a
-list or a dictionary holds Julia calls none.
+`nothing`: `T` itself, or what one of Julia's arrays computes its entries from, as a view of
+an own array does, and a range or an adjoint of own numbers. Numbers that hold no array have
+nothing to write into there. For what a `Ref`, an `Array` or a dictionary holds Julia calls none.
 """
 function read_by_own_methods(T)
     T isa Type && !(T <: Union{Function,Type}) || return nothing
     is_read(T) && return T
     T <: Union{Array,Base.RefValue,AbstractDict,Tuple,NamedTuple} && return nothing
-    own = T <: AbstractArray ? filter(O -> O <: AbstractArray, own_data_in(T)) : own_data_in(T)
+    own = own_data_in(T)
+    T <: AbstractArray && filter!(O -> O <: AbstractArray || holds_what_can_be_written(O), own)
     isempty(own) ? nothing : first(own)
 end
 # A name in an object, as in `Key(:a)`, is no array, though Julia stores it by its address.
 holds_what_can_be_written(T) = can_be_written(T) && !(isconcretetype(T) && !ismutabletype(T) && !any(holds_what_can_be_written, fieldtypes(T)))
 # Which methods Julia calls for it differs from version to version, so none is looked into.
 by_own_methods(O) = string(" reads a `", nameof(Base.unwrap_unionall(O)), "` with Julia's code, which may call any method of that type")
-"What a refusal says about an operand of type `T` under a dot, or `nothing`."
+"""
+What a refusal says about an operand of type `T` under a dot, or `nothing`. One case is not
+found: a number of the author's that is taken, and a method of theirs for Julia's own
+`Broadcasted`, such as `copy(::Broadcasted{…,<:Tuple{Num,Any}})`, that names it.
+"""
 function why_not_under_a_dot(T, around)
     O = read_by_own_methods(T)
     O === nothing && return nothing
@@ -380,8 +386,10 @@ function why_not_under_a_dot(T, around)
         isconcretetype(given) && read_by_own_methods(given) === nothing && !has_own_method(Tuple{Type{Base.Broadcast.BroadcastStyle},Type{given}}) &&
             return why_it_writes(callee, around)
     end
-    # A number that holds no array can hand none on.
-    O <: Number && !holds_what_can_be_written(O) && return nothing
+    # A number that holds no array can hand none on. With a style of its own, though, the
+    # author's methods get all the operands of the dots.
+    O <: Number && !holds_what_can_be_written(O) && !has_own_method(callee) &&
+        !has_own_method(Tuple{Type{Base.Broadcast.BroadcastStyle},Type{O}}) && return nothing
     by_own_methods(O)
 end
 # Where the statement that is written stands: in the kernel, and in the functions it is in.

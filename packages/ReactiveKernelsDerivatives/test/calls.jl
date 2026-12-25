@@ -426,6 +426,13 @@ for (name, own, method, a) in ((:dots, ARRAY, :(Base.broadcasted(f, s::Own, q) =
             a::Vector{Float64}
         end), :(Base.length(s::Own) = 2; Base.first(s::Own) = s.a[1]; Base.last(s::Own) = s.a[2]; Base.step(s::Own) = 1.0; Base.getindex(s::Own, k::Int) = (s.a[1] = 9.0; s.a[k]);
             Base.iterate(s::Own, k = 1) = k > 2 ? nothing : (s[k], k + 1)), :(t = 0.0; for v in Own(y); t += v * q[1]; end; t)),
+        # Holds no array itself, but its way to run the dots gets the other operands.
+        (:own_way_of_the_dots, :(struct Own <: Real
+            x::Float64
+        end), :(struct Mine <: Base.Broadcast.BroadcastStyle end; Base.Broadcast.BroadcastStyle(::Type{Own}) = Mine();
+            Base.Broadcast.BroadcastStyle(a::Mine, ::Base.Broadcast.DefaultArrayStyle) = a; times(s::Own, x) = s.x * x;
+            Base.similar(bc::Base.Broadcast.Broadcasted{Mine}, ::Type{T}) where {T} = (bc.args[2][1] = 9.0; similar(Array{T}, axes(bc)))),
+            :(sum(times.(Own(2.0), y)) * q[1])),
         (:entries_of_a_list, ARRAY, :(Base.issorted(s::Own) = (s.a[1] = 9.0; true)), :(count(issorted, [Own(y), y]) * q[1])))
     m = Core.eval(@__MODULE__, Expr(:module, true, Symbol(:Of_, name), Expr(:block, :(using ReactiveKernels))))
     for x in (own, method), s in (Meta.isexpr(x, (:block, :toplevel)) ? x.args : Any[x])
@@ -598,6 +605,51 @@ end
     @test writes((A, v) -> (z = *(A); z[1] = v; 0.0), Writing.Table, Float64) && !writes((A, v) -> (z = A * A; z[1] = v; 0.0), Writing.Table, Float64)
     # A method that does not exist, and a function that is not known.
     @test writes(Writing.put_at, Writing.Numbers) && ReactiveKernelsDerivatives.writes_into_operands(Tuple{Function,Writing.Numbers})
+end
+# One of Julia's arrays that computes its entries with the methods of the numbers it holds.
+# It stands behind the set above: with more methods of `*` and `+` Julia infers less there.
+module ComputedEntries
+using ReactiveKernels, LinearAlgebra
+const V = Vector{Float64}
+struct Held <: Real
+    a::V
+end
+Held(h::Held) = h
+Base.:*(k::Integer, h::Held) = (h.a[1] = 9.0; h)
+Base.:+(a::Held, b::Held) = a
+Base.float(h::Held) = h.a[2]
+Base.adjoint(h::Held) = (h.a[1] = 9.0; h)
+# Holds no array, so its methods have nothing to write into.
+struct Plain <: Real
+    x::Float64
+end
+Plain(p::Plain) = p
+Base.:*(k::Integer, p::Plain) = Plain(k * p.x)
+Base.:*(p::Plain, x::Float64) = p.x * x
+Base.:+(a::Plain, b::Plain) = Plain(a.x + b.x)
+Base.float(p::Plain) = p.x
+range_of(T, a, b) = StepRangeLen{T,T,T,Int}(T(a), T(b), 3, 1)
+const Steps, Turned, PlainSteps = typeof(range_of(Held, [1.0], [1.0])), Adjoint{Held,Vector{Held}}, typeof(range_of(Plain, 1.0, 1.0))
+for (name, T, a) in ((:entry_of_a_range, Steps, :(s[2].a[2] * q[1])), (:range_under_a_dot, Steps, :(sum(float.(s)) * q[1])), (:sum_over_a_range, Steps, :(sum(float, s) * q[1])),
+        (:loop_over_a_range, Steps, :(t = 0.0; for h in s; t += h.a[2] * q[1]; end; t)), (:entry_of_an_adjoint, Turned, :(s[1, 2].a[2] * q[1])),
+        (:adjoint_under_a_dot, Turned, :(sum(float.(s)) * q[1])), (:plain_range_under_a_dot, PlainSteps, :(sum(float.(s)) * q[1])),
+        (:plain_number_under_a_dot, Float64, :(sum(Plain(s) .* y) * q[1])))
+    @eval @kernel $name(q::V, y::V, s::$T) = begin
+        lp = $a + sum(abs2, q)
+    end
+end
+end
+@testset "calls: an array of Julia's that computes its entries with own methods is refused, $name" for name in (:entry_of_a_range, :range_under_a_dot,
+        :sum_over_a_range, :loop_over_a_range, :entry_of_an_adjoint, :adjoint_under_a_dot)
+    kernel, y = getglobal(ComputedEntries, name), [1.5, 2.5]
+    held = ComputedEntries.Held(y)
+    kernel([0.3, 0.8], y, endswith(string(name), "range") || name === :range_under_a_dot ? ComputedEntries.range_of(ComputedEntries.Held, y, y) : [held, held]')
+    @test y != [1.5, 2.5]
+    @test_throws "reads a `Held` with Julia's code" gradient_kernel(kernel; active = :q)
+end
+@testset "calls: own numbers that hold no array are taken there" begin
+    compare(ComputedEntries.plain_range_under_a_dot, [0.3, 0.8], [1.5, 2.5], ComputedEntries.range_of(ComputedEntries.Plain, 1.5, 0.5))
+    compare(ComputedEntries.plain_number_under_a_dot, [0.3, 0.8], [1.5, 2.5], 2.0)
 end
 
 @testset "calls: whether the cell of a plate writes into what it is given" for (name, expected) in
