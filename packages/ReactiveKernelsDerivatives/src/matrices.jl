@@ -584,10 +584,13 @@ function array_rule!(w::Sweep, ::typeof(transposed_times), s::Statement, c)
     is_active(b, A) && give!(w, A, over_entries!(b, *, x, write!(b, transpose, c)))
 end
 function array_rule!(w::Sweep, ::typeof(shifted), s::Statement, c)
+    b = w.b
     A, shift = s.args[1:2]
     give!(w, A, c)
-    is_active(w.b, shift) && give!(w, shift, is_number(atom_type(w.b, c)) ?
-        times!(w.b, w.b.types[shift], c, write!(w.b, size, A, 1)) : write!(w.b, tr, c))
+    is_active(b, shift) || return
+    is_number(atom_type(b, c)) || return give!(w, shift, write!(b, tr, c))
+    T, count = b.types[shift], write!(b, size, A, 1)
+    give!(w, shift, counted!(b, T, times!(b, T, c, count), count))
 end
 function array_rule!(w::Sweep, ::typeof(scaled_unit), s::Statement, c)
     b = w.b

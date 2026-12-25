@@ -239,3 +239,32 @@ end
     @test value ≈ f(args...)
     @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-8), 1:3)
 end
+
+# The slope of each is a sum over other rows, and is counted along an axis or a diagonal.
+module CountsOfTwoKinds
+using ReactiveKernels, LinearAlgebra
+const M, V = Matrix{Float64}, Vector{Float64}
+@kernel along_an_axis(A::M, m::V, y::V) = begin; lp::Float64 = sum(y) * sum(m .+ A); end
+@kernel along_both(A::M, m::V, y::V) = begin; lp::Float64 = sum(y) * sum(m .+ A) + sum(y) * sum(A .* 2 .- m) * m[1]; end
+@kernel on_a_diagonal(A::M, m::V, y::V) = begin
+    lp::Float64 = sum(y) * sum(Matrix(m[1] * I, length(m), 2)) + sum(y) * sum(A * A' + m[1] * I)
+end
+@kernel by_a_quotient(A::M, m::V, y::V) = begin; lp::Float64 = sum(sum(y) / m[1] .* (m .+ A)); end
+const KERNELS = (; along_an_axis, along_both, on_a_diagonal, by_a_quotient)
+end
+@testset "a sum over rows meets a count along an axis: $name" for (name, kernel) in pairs(CountsOfTwoKinds.KERNELS)
+    g = gradient_kernel(kernel; active = (:A, :m, :y))
+    density = prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    for (rows, columns, others) in ((3, 2, 4), (1, 1, 1), (3, 0, 4), (3, 2, 0))
+        args = (Float64[sin(i + 2j) for i in 1:rows, j in 1:columns], Float64[cos(i) for i in 1:rows], Float64[1 / 2 + i for i in 1:others])
+        value, slopes... = prepare(g)(args...)
+        @test value ≈ f(args...)
+        theirs = Tuple(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)[2])
+        @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, theirs))
+        @test all(k -> isempty(args[k]) || close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), 1:3)
+        reusing = prepare_nonallocating(g, args...)
+        reusing(args...); reusing(args...)
+        @test allocated(reusing, args) == 0
+    end
+end

@@ -342,12 +342,11 @@ message(f) = try f(); "no error" catch e; e isa GradientError ? sprint(showerror
     @kernel eigenvalues(A::Matrix{Float64}) = begin; lp::Float64 = sum(eigvals(Symmetric(A))); end
     @kernel unit(A::Matrix{Float64}) = begin; lp::Float64 = sum(sin, UnitLowerTriangular(A) \ [1.0, 2.0]); end
     @kernel inverse(A::Matrix{Float64}) = begin; lp::Float64 = sum(inv(A)); end
-    @kernel in_a_tuple(A::Matrix{Float64}) = begin; lp::Float64 = sum(first((LowerTriangular(A), 1))); end
     @kernel held_unseen(A::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(copy(Symmetric(A, :L))).L); end
     @kernel held_twice(A::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(Symmetric(A, :L))).U); end
     for (kernel, name) in ((held_unseen, "`.L` or `.U` of a factorization"), (held_twice, "`.L` or `.U` of a factorization"),
             (all_factors, "factors"), (eigenvalues, "eigvals"), (unit, "UnitLowerTriangular"),
-            (inverse, "inv"), (in_a_tuple, "tuple"))
+            (inverse, "inv"))
         @test occursin(name, message(() -> gradient_kernel(kernel; active = :A)))
     end
 end
@@ -643,6 +642,62 @@ end
         t
     end
 end
+# Each pass hands its part to the factorization, which is neither a number nor an array.
+@kernel factor_before_a_loop(A::M, m::V, y::V) = begin
+    lp::Float64 = begin
+        C = cholesky(Symmetric(A))
+        t = 0.0
+        for k in 1:length(y)
+            t += logdet(C) * y[k] + dot(m, C \ y) * k
+        end
+        t
+    end
+end
+@kernel factor_apart_from_a_loop(A::M, m::V, y::V) = begin
+    C = cholesky(Symmetric(A))
+    t = begin
+        t = 0.0
+        for k in 1:length(y)
+            t += logdet(C) * y[k] + dot(m, C \ y) * k
+        end
+        t
+    end
+    lp::Float64 = t + logdet(C) * m[1]
+end
+# The loop reads each triangle on both sides of its diagonal.
+@kernel entries_of_triangles(A::M, m::V, y::V) = begin
+    L, U = LowerTriangular(A), UpperTriangular(A)
+    u::V = begin
+        u = zeros(length(y))
+        for i in 1:length(y), j in 1:length(y)
+            u[i] += L[i, j] * y[j] + U[i, j]^2 * m[j]
+        end
+        u
+    end
+    lp::Float64 = sum(u .* m)
+end
+@kernel entries_of_a_diagonal(A::M, m::V, y::V) = begin
+    D = Diagonal(m)
+    u::V = begin
+        u = zeros(length(y))
+        for i in 1:length(y), j in 1:length(y)
+            u[i] += D[i, j] * y[j] + A[i, j]
+        end
+        u
+    end
+    lp::Float64 = sum(u .* m)
+end
+@kernel entries_of_rows(A::M, m::V, y::V) = begin
+    row, turned = m', transpose(A)
+    u::V = begin
+        u = zeros(length(y))
+        for i in 1:length(y), j in 1:length(y)
+            u[i] += row[1, j] * turned[i, j] * y[i]
+        end
+        u
+    end
+    lp::Float64 = sum(abs2, u)
+end
 @kernel view_then_write(A::M, m::V, y::V) = begin
     lp::Float64 = begin
         B = copy(A)
@@ -686,7 +741,8 @@ end
     end
 end
 const KERNELS = (; covariance_by_loop, covariance_apart, entries_of_the_factor, entries_of_a_plain_factor, entries_of_a_symmetric,
-    beside_a_loop, factor_in_a_loop, factor_then_write, sums_beside_a_loop)
+    beside_a_loop, factor_in_a_loop, factor_before_a_loop, factor_apart_from_a_loop, factor_then_write, sums_beside_a_loop,
+    entries_of_triangles, entries_of_a_diagonal, entries_of_rows)
 end
 @testset "loops and matrices" begin
 symmetric_points(n) = ((A, m, y) = points_of(n); (Matrix(Symmetric(A)), m, y))
@@ -698,9 +754,7 @@ symmetric_points(n) = ((A, m, y) = points_of(n); (Matrix(Symmetric(A)), m, y))
     @test value ≈ f(args...)
     theirs = Tuple(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)[2])
     @test all(close_to(a, b; tolerance = 1e-10) for (a, b) in zip(slopes, theirs))
-    # `rk_cholesky_lower(A)` takes no matrix with one entry moved.
-    by_differences = name in (:entries_of_a_plain_factor, :factor_then_write) ? (2:3) : (1:3)
-    @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), by_differences)
+    @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), 1:3)
     reusing = prepare_nonallocating(g, args...)
     @test all(close_to(a, b; tolerance = 1e-13) for (a, b) in zip(Tuple(reusing(args...))[2:end], slopes))
     reusing(args...)
@@ -711,4 +765,30 @@ end
         :solve_then_write => "after the statement has written over them", :product_then_write => "after the statement has written over them")
     @test_throws why gradient_kernel(getglobal(LoopsAndMatrices, name); active = (:A, :m, :y))
 end
+end
+
+module MatricesInTuples
+using ReactiveKernels, LinearAlgebra
+@kernel in_a_tuple(A::Matrix{Float64}) = begin; lp::Float64 = sum(first((LowerTriangular(A), 1))); end
+@kernel two_in_a_tuple(A::Matrix{Float64}, y::Vector{Float64}) = begin
+    C, S = cholesky(Symmetric(A)), Symmetric(A, :L)
+    held = (factor = C, both = (S, y))
+    lp::Float64 = logdet(held.factor) + sum(abs2, held.factor.L \ held.both[2]) + dot(y, held.both[1] * y)
+end
+end
+@testset "a matrix or a factorization in a tuple" begin
+    A, _, y = points_of(4)
+    A = Matrix(Symmetric(A))
+    for (kernel, args, active) in ((MatricesInTuples.in_a_tuple, (A,), (:A,)), (MatricesInTuples.two_in_a_tuple, (A, y), (:A, :y)))
+        g, density = gradient_kernel(kernel; active), prepare(extract(kernel; want = :lp))
+        value, slopes... = prepare(g)(args...)
+        f(args...) = density(args...)
+        @test value ≈ f(args...)
+        theirs = Tuple(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)(args...)[2])
+        @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, theirs))
+        @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), eachindex(args))
+        reusing = prepare_nonallocating(g, args...)
+        reusing(args...); reusing(args...)
+        @test allocated(reusing, args) == 0
+    end
 end
