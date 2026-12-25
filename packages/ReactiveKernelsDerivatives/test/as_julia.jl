@@ -69,8 +69,8 @@ const FORMS = [
     "over an axis" => (MATRICES, [[p -> :($f($p; dims = $d)) for f in (:sum, :maximum, :minimum, :cumsum, :logsumexp) for d in (1, 2)];
         [p -> :($f($g, $p; dims = $d)) for f in (:sum, :maximum, :minimum) for g in (:abs2, :abs, :cos) for d in (1, 2)]]),
     "loops" => (VECTORS, [p -> :(begin; s = 0.0; for x in $p; s += 2x; end; s; end), p -> :(begin; s = 0.0; for (k, x) in enumerate($p); s += k * x; end; s; end),
-        p -> :(begin; s = 0.0; for (x, y) in zip($p, v); s += x * y; end; s; end), p -> :(begin; s = 0.0; for k in eachindex($p); s += k * $p[k]; end; s; end)]),
-    "a loop with a small total" => (filter(p -> !(p in (:(q[1:0]), :(v[1:0]))), VECTORS), [p -> :(begin; s = 0x00; for x in $p; s += x; end; s; end)]),
+        p -> :(begin; s = 0.0; for (x, y) in zip($p, v); s += x * y; end; s; end), p -> :(begin; s = 0.0; for k in eachindex($p); s += k * $p[k]; end; s; end),
+        p -> :(begin; s = 0x00; for x in $p; s += x; end; s; end)]),
     "products of two" => (TWO, [p -> product(p, at, whole) for at in 1:2 for whole in (true, false)]),
     "products of three" => (THREE, [p -> product(p, at, whole) for at in 1:3 for whole in (true, false)]),
     "products of four" => (FOUR, [p -> product(p, at, whole) for at in 1:4 for whole in (true, false)]),
