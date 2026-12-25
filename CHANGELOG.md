@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.330
+## 0.2.331
 
 - **Fixed:** a method for many items (`prepare_device`), or for one without
   allocations (`prepare_nonallocating(procedure)`), could return a gradient of 0
@@ -62,6 +62,18 @@ are recorded in the git history only.
 - **Fixed:** `prepare_nonallocating(procedure)` throws a `DimensionMismatch` when arrays of
   different sizes meet in a kernel, and an `ArgumentError` for an index out of range, as
   its documentation says. It threw an `ErrorException` that said only which call failed.
+
+## 0.2.330
+
+- **Fixed:** `@kernel` takes a call with keywords on both sides of a `;`, such as
+  `f(k = a, b; l = c)` or `sum(abs2, x, init = 0.0; dims = 1)`, as Julia does.
+  It stopped with `syntax: invalid syntax ; l = c`.
+- **Fixed:** in a local function of a kernel, `p = 2a` before the `;` is an optional
+  positional argument, as in Julia. `g(p = 2a; q = 5.0) = …` stopped with
+  `syntax: "; q = 5.0" is not a valid function argument name`. `g(p = 2a) = …` took
+  `p` as a keyword, so that `g(b)` raised a `MethodError`.
+  **Breaking** for a kernel that relied on it: write `g(b)` for `g(p = b)`, or
+  declare the keyword, `g(; p = 2a) = …`.
 
 ## 0.2.329
 
