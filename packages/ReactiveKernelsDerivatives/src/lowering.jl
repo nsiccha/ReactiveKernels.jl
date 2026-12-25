@@ -257,7 +257,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(f, args), Some(nothing))
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
-    writes_into_operands(b, f, args, dotted) && refuse(show_call(ref, dotted), " writes into an array it is given")
+    why = why_it_writes(b, f, args, dotted)
+    why === nothing || refuse(show_call(ref, dotted), why)
     if dotted && any(a -> atom_type(b, a) <: Union{Tuple,NamedTuple}, args)
         # Julia runs over the tuple's parts and gives a tuple of the results.
         any(a -> is_array(atom_type(b, a)), args) || refuse(show_call(ref, dotted), " runs over the parts of a tuple")

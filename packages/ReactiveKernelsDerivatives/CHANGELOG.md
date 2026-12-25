@@ -18,22 +18,22 @@
 - A dotted call of a function in which each entry decides a branch, also where a side
   can throw, such as the log density of a normal law with a scale for each row.
 - A called function that writes into an array it is given is refused, whatever its
-  name. The function's own code is read for it, with all that it calls; a function
-  of Julia's or of its standard library counts as writing if its name ends in `!`,
-  also where another one is handed it, as in `foreach(reverse!, (x,))`, or if it is
-  handed the array beside a function that is not known, such as one out of a list.
+  name. The function's own code is read for it, with all that it calls. One of Julia's
+  or of its standard library is not read: it writes if its name ends in `!`, and only
+  reads if Julia proves that or if it is on the package's list of functions that do,
+  which has the usual ones for arrays, numbers, matrices and text. A call of any other
+  is refused, and the message names it, as in "hands an array it is given to `filesize`,
+  and it is not known that this only reads it". The same holds for a function that is
+  not known, such as one out of a list, for the address of an array, and for an object
+  of an own type that Julia's code is handed beside the array, as in `sum(Steps(x))`,
+  since it may call a method of yours that writes. `h.a`, `f.(x)` with an own object
+  `f`, and a closure over such an object are taken.
   A function that fills an array it has made itself, or a copy, is taken; one that does
   so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
   it, as over data. Refused without need are others of Julia's with a `!` into an own
   array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
-  `maximum!`, and a function that puts the given array into a list, a `Ref`, a
-  `Dict` or a field of its own and then only reads it. Not found, and then lost or too
-  late, is a write by a method of your own for one of Julia's functions that only read,
-  such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it, as
-  `sum` and `sort` do. Not found either are a write by a function that is not known and
-  stands in one list with the array, or that holds the array and comes out of a list,
-  as in `sum(fs[1], y)`; a write through a pointer made from a whole
-  number, one of bytes through an `IOBuffer` over the array, and one by `Core.eval`.
+  `maximum!`, a function that puts the given array into a list, a `Ref`, a `Dict` or a
+  field of its own and then only reads it, and one that logs the array with `@info`.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

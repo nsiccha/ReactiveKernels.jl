@@ -22,6 +22,23 @@ keeps_in_array(z, x) = (z[1] = x; nothing)
 keeps_in_field(h, x) = (h.a = x; nothing)
 keeps_in_ref(r, x) = (r[] = x; nothing)
 # Functions whose type the code does not show.
+struct Scales
+    by::Float64
+end
+(s::Scales)(a) = a * s.by
+# As a law's `logpdf` is read off it: the name stands in the type, and is not known there.
+struct Part{E,V}
+    of::V
+end
+Part{E}(of::V) where {E,V} = Part{E,V}(of)
+(p::Part{E})(a) where {E} = part_of(Val(E), getfield(p, :of), a)
+part_of(::Val{:scaled}, of, a) = a * getfield(of, :by)
+part_of(::Val{:put}, of, a) = (getfield(of, :into)[1] = a; a)
+struct Parts{T}
+    by::Float64
+    into::T
+end
+Base.getproperty(p::Parts, name::Symbol) = hasfield(typeof(p), name) ? getfield(p, name) : Part{name}(p)
 const LISTED = Function[put_one]
 const HELD = Any[put_one]
 const NAMED = Dict{Symbol,Function}(:a => put_one)
@@ -115,7 +132,7 @@ put_by_type(x, ::Type{T}) where {T} = (fill!(x, one(T)); 0.0)
 
 # Each is called with an array and a number.
 const WRITES = [
-    put_one, (x, v) -> put_one(x, v) + 1, (x, v) -> (@inbounds x[1] = v; 0.0), (x, v) -> (x[1] += v; x), (x, v) -> (x[1] = v; length(x)),
+    put_one, (x, v) -> (sum(Parts(v, x).put.([v])); 0.0), (x, v) -> put_one(x, v) + 1, (x, v) -> (@inbounds x[1] = v; 0.0), (x, v) -> (x[1] += v; x), (x, v) -> (x[1] = v; length(x)),
     (x, v) -> (x .= x .* v; 0.0), (x, v) -> (fill!(x, v); 0.0), (x, v) -> (copyto!(x, [v]); 0.0), (x, v) -> push!(x, v)[1], (x, v) -> sort!(x)[1],
     (x, v) -> (mul!(x, [v v; v v], copy(x)); 0.0), (x, v) -> (axpy!(v, copy(x), x); 0.0), (x, v) -> (ldiv!(cholesky([1.0 0.0; 0.0 v]), x); 0.0),
     # in a branch, in one pass of a loop, after an error
@@ -201,6 +218,14 @@ const LEAVES = [
     (x, v) -> (z = reshape(copy(x), 1, :); z[1, 1] = 0; sum(z)), (x, v) -> (d = Dict{Int,Float64}(); for (i, a) in pairs(x); d[i] = a; end; sum(values(d))),
     (x, v) -> (z = zeros(2); mul!(z, [v v; v v], x); z), (x, v) -> cholesky(Symmetric([1.0 0.0; 0.0 v])) \ x,
     (x, v) -> [sum(x[x .> k]) for k in 1:2], (x, v) -> try x[1] catch; v end,
+    # An object of an own type that is looked into, held by a closure, in a list, or called under a dot
+    (x, v) -> (h = Holder([v, v]); sum(h.a .* x)), (x, v) -> (h = Holder([v, v]); sum(k -> h.a[k] * x[k], 1:2)), (x, v) -> (hs = [Holder([v]), Holder([v])]; hs[2].a[1] * x[1]),
+    (x, v) -> sum(Parts(v, nothing).scaled.(x)), (x, v) -> sum(Scales(v).(x)), (x, v) -> sum(map(Scales(v), x)), (x, v) -> (n = 0.0; for h in (Holder([v]), Holder([v])); n += h.a[1] * x[1]; end; n),
+    # What Julia proves on no version or on some, and what a message needs
+    (x, v) -> det(kron([x[1] v; 0.0 1.0], [1.0 0.0; 0.0 1.0])), (x, v) -> tr(inv([x[1] v; 0.0 1.0])), (x, v) -> sum(eigvals(Symmetric([x[1] v; v x[2]]))),
+    (x, v) -> (A = [x x] + v * I; sum(lu(A).U) + sum(qr(A).R) + sum(eigen(Symmetric(A)).values)), (x, v) -> det([x x] + v * I) + sum(kron(x, x)) + inv([x x] + v * I)[1],
+    (x, v) -> sum(accumulate(+, x)) + sum(unique(x)) * v, (x, v) -> length(findall(>(0), x)) * v, (x, v) -> circshift(x, 1)[1] * v, (x, v) -> ((a, b...) = x; a * b[1] * v),
+    (x, v) -> length(x) == 2 ? sum(x) : throw(DimensionMismatch("got $(size(x)) of $x")), (x, v) -> (@assert !isempty(x) "none of $x"; x[1] * v), (x, v) -> sum(rotl90([x x])) * v,
     # Julia's functions that give a new array for one operand too
     (x, v) -> (z = +x; z[1] = v; 0.0), (x, v) -> (z = vcat(x); z[1] = v; 0.0), (x, v) -> (z = cat(x; dims = 1); z[1] = v; 0.0),
     (x, v) -> (z = AbstractVector{Float64}(x); z[1] = v; 0.0), (x, v) -> (z = AbstractArray{Float64}(x); z[1] = v; 0.0),
@@ -240,7 +265,24 @@ struct Backed <: AbstractVector{Float64}
 end
 Base.size(b::Backed) = size(b.a)
 Base.getindex(b::Backed, k::Int) = (b.a[k] = 0.0; 1.0)
-const LET_THROUGH = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(string(Shown(x))),
+const NOT_KNOWN = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(string(Shown(x))),
     isless = (x, v) -> length(sort([Ranked(x), Ranked(x)])), getindex = (x, v) -> sum(Backed(x)),
     out_of_an_own_list = (x, v) -> sum(Function[a -> (x[1] = a; a)][1], [v]),
-    in_one_list = (x, v) -> (foldl(|>, Any[x, OPEN[].vector[1]]); 0.0))
+    in_one_list = (x, v) -> (foldl(|>, Any[x, OPEN[].vector[1]]); 0.0),
+    by_a_keyword = (x, v) -> (sort([v, v]; by = Function[a -> (x[1] = a; a)][1]); 0.0),
+    taken_apart = (x, v) -> max(Steps(x)...),
+    by_an_address = (x, v) -> (n = UInt(pointer(x)); unsafe_store!(Ptr{Float64}(n), v); 0.0),
+    by_an_expression = (x, v) -> (Core.eval(Main, :($x[1] = $v)); 0.0),
+    by_bytes = (x, v) -> (io = IOBuffer(reinterpret(UInt8, x); write = true); write(io, v); 0.0))
+# What the refusal names for some of them.
+const NAMED_IN_A_REFUSAL = (iterate = "`sum` an array it is given beside a `Steps`", show = "`string` an array it is given beside a `Shown`",
+    getindex = "`sum` an array it is given beside a `Backed`", in_one_list = "a function that is not known", taken_apart = "takes a `Steps` apart",
+    by_an_address = "takes the address of an array")
+# These only read, and are refused, since it is not known that they do.
+struct Entries
+    a::Numbers
+end
+Base.length(e::Entries) = length(e.a)
+Base.iterate(e::Entries, k=1) = k > length(e.a) ? nothing : (e.a[k], k + 1)
+const SUMS = Function[sum]
+const NOT_KNOWN_TO_READ = [(x, v) -> sum(Entries(x)) * v, (x, v) -> foldl(|>, Any[x, SUMS[1]]) * v, (x, v) -> unsafe_load(pointer(x)) * v]

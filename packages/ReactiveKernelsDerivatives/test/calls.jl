@@ -314,21 +314,30 @@ include("writing.jl")
 end
 @testset "calls: whether a function writes into what it is given" begin
     writes(f, types...) = ReactiveKernelsDerivatives.writes_into_operands(Tuple{Core.Typeof(f),types...})
+    why(f) = something(ReactiveKernelsDerivatives.why_it_writes(Tuple{Core.Typeof(f),Writing.Numbers,Float64}), "taken")
     for (k, f) in enumerate(Writing.WRITES)
         writes(f, Writing.Numbers, Float64) || println("not seen: writer ", k)
         @test writes(f, Writing.Numbers, Float64)
     end
     for (k, f) in enumerate(Writing.LEAVES)
-        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k)
+        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k, " in line ", first(methods(f)).line, ", ", why(f))
         @test !writes(f, Writing.Numbers, Float64)
     end
-    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
-    for f in Writing.LET_THROUGH
+    # These write by a way that the check cannot follow, so what it does not know is refused.
+    for (name, f) in pairs(Writing.NOT_KNOWN)
         x = [0.5, 0.25]
         f(x, 1.0)
         @test x != [0.5, 0.25]
-        @test_broken writes(f, Writing.Numbers, Float64)
+        @test writes(f, Writing.Numbers, Float64)
+        @test occursin(get(Writing.NAMED_IN_A_REFUSAL, name, ""), why(f))
     end
+    foreach(f -> @test(f([0.5, 0.25], 1.0) isa Float64 && writes(f, Writing.Numbers, Float64)), Writing.NOT_KNOWN_TO_READ)
+    # What is used up by reading it, and what text is written into.
+    for (f, a) in ((sum, Iterators.Stateful([0.5, 0.25])), (first, Iterators.Stateful([0.5, 0.25])), ((io, v) -> print(io, v), IOBuffer()), ((io, v) -> join(io, (v, v)), IOBuffer()))
+        call = (a, v) -> f === sum || f === first ? f(a) * v : (f(a, v); v)
+        @test occursin("it is given, which that may change", something(ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(call),typeof(a),Float64}), "taken"))
+    end
+    @test occursin("`filesize`, and it is not known that this only reads it", why((x, v) -> filesize(x)))
     @test writes(Writing.adds_up!, Writing.Total, Float64) && writes(setindex!, Writing.Numbers, Float64, Int)
     @test !writes(Writing.from_the_end, Writing.Numbers, Int) && !writes(+, Writing.Numbers, Writing.Numbers)
     keywords = @NamedTuple{into::Writing.Numbers}
