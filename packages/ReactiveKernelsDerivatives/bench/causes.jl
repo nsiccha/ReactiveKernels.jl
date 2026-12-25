@@ -4,6 +4,10 @@
 function cause(message::AbstractString)
     message = replace(message, r"^(`[^`]*`(, )?)+: " => "")
     for (pattern, name) in (
+            # Three forms that need the same work: a whole array kept for every pass.
+            r"^a scan that carries" => "an array kept for every pass (scan)",
+            r"^a loop that carries" => "an array kept for every pass (loop)",
+            r"^an array whose values the gradient needs again" => "an array kept for every pass (written over)",
             r"^a plate" => "plate", r"^a scan" => "scan", r"^a loop \(`(\w+)`\)" => s"loop: \1",
             r"^the kernel `([^`]*)` is called inside" => s"kernel called inside an expression",
             r"^no derivative is known for `([^`]*)`" => s"no rule: \1",
