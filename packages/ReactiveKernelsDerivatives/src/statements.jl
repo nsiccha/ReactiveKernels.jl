@@ -140,7 +140,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     if b.forward
         x = softplus_operand(b, f, args, dotted)
         x === nothing || return write!(b, log1pexp, x; dotted, base)
-        is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; base)
+        is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; dotted, base)
     end
     # A function of the author may give another value each time, like `rand`.
     known = b.forward && (!(f in ALWAYS_THE_SAME) || b.apart && dotted) ? nothing : found(b, f, args, dotted)
