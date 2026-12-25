@@ -251,6 +251,9 @@ mutable struct _JaxNamesPass
     inside::Vector{Tuple{Any,Vector{Symbol}}}
     # The variables of loops over ranges that `apart` of a missed store names.
     counting::Set{Symbol}
+    # The names that the source steps one way alone, `k += 1`: a store that an earlier value
+    # placed is at another position. Each with the stores missed before it had another value.
+    stepped::Dict{Symbol,Set{Any}}
     # The stores through a view whose index may have one position twice: the arrays that
     # are viewed, each with the indices (`_jax_check_positions!`).
     indexed::IdDict{Any,Vector{Tuple{Any,Vector{Any}}}}
@@ -275,7 +278,8 @@ _JaxNamesPass(callee, memo, live, names, symbols, source; added = IdDict{Any,Vec
                   Set{Tuple{Any,Symbol}}(), hidden, holders, Dict{Tuple{Any,Symbol},Vector{_JaxUnseen}}(),
                   Set{Tuple{Any,Symbol,Bool}}(), renamed, Set{Symbol}(names), lend, nothing, tails,
                   Symbol[], Symbol[], nothing, Set{Any}(), Dict{Any,Vector{_JaxMissed}}(), IdDict{Any,Bool}(), IdDict{Any,Bool}(),
-                  Symbol[names...], source, values, links, Tuple{Any,Vector{Symbol}}[], Set{Symbol}(), indexed)
+                  Symbol[names...], source, values, links, Tuple{Any,Vector{Symbol}}[], Set{Symbol}(),
+                  _jax_stepped_names(source), indexed)
 
 # `source` with the stores its other names of an array need. `callee` gives the
 # function a call's head names, or `nothing`; `live` are the names whose arrays
@@ -901,14 +905,16 @@ _jax_caller_name(n) = Symbol(n, " as the caller gave it")
 function _jax_names_repeat!(body, w::_JaxNamesPass)
     while true
         before, outer = copy(w.state), w.left
+        steps = _jax_steps_known(w)
         w.left = nothing
         body()
         w.left === nothing || (w.state = _jax_names_join(w.state, w.left))
         w.left = outer
         w.state = _jax_names_join(before, w.state)
-        _jax_same_names(before, w.state) && return
+        _jax_same_names(before, w.state) && _jax_steps_known(w) == steps && return
     end
 end
+_jax_steps_known(w) = sum(length, values(w.stepped); init = 0)
 function _jax_names_for!(w, ex, iterations)
     isempty(iterations) && return _jax_names_statement!(w, ex.args[2], false)
     iteration = first(iterations)
@@ -1163,14 +1169,43 @@ function _jax_next_pass!(w, counts, before)
     end
 end
 _jax_missed_keys(w) = Set{Any}((name, _jax_missed_key(m)) for (name, list) in w.state.missed for m in list)
+# `k => 1` for `k += 1` or `k = k + 1`, and `k => -1` for `k -= 2`; `nothing` for all else.
+function _jax_step(ex)
+    ex isa Expr && length(ex.args) == 2 && ex.args[1] isa Symbol || return nothing
+    k, by = ex.args
+    head = ex.head === :(+=) ? :+ : ex.head === :(-=) ? :- : nothing
+    if ex.head === :(=) && Meta.isexpr(by, :call, 3) && by.args[1] in (:+, :-) && by.args[2] === k
+        head, by = by.args[1], by.args[3]
+    end
+    head === nothing || !(by isa Int) || by == 0 ? nothing : k => (head === :+ ? 1 : -1) * sign(by)
+end
+# The names that every step in `ex` moves one way, and that no function in it steps or sets.
+function _jax_stepped_names(ex)
+    ways, inner = Dict{Symbol,Int}(), Set{Symbol}()
+    _jax_steps!(ways, inner, ex, false)
+    Dict{Symbol,Set{Any}}(k => Set{Any}() for (k, way) in ways if way != 0 && !(k in inner))
+end
+function _jax_steps!(ways, inner, ex, within)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    step = _jax_step(ex)
+    if step !== nothing
+        k, way = step
+        ways[k] = get(ways, k, way) == way ? way : 0
+    end
+    within && (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && _jax_write_target!(inner, Set{Symbol}(), ex.args[1])
+    within |= ex.head in (:->, :function, :do, :generator) || ex.head === :(=) && Meta.isexpr(ex.args[1], :call)
+    _each(a -> _jax_steps!(ways, inner, a, within), ex.args)
+end
 # `k` is another variable, or has a value that a loop did not give it.
 function _jax_end_count!(w, k)
+    haskey(w.stepped, k) && union!(w.stepped[k], _jax_missed_keys(w))
     k in w.counting || return
     for (_, list) in w.state.missed
         map!(m -> m.apart === nothing || m.apart[1] !== k ? m :
                   _JaxMissed(m.site, m.written, m.steps, m.through, m.field, m.start), list, list)
         _unique!(_jax_missed_key, list)
     end
+    haskey(w.stepped, k) && union!(w.stepped[k], _jax_missed_keys(w))
 end
 _jax_rebinds(ex, name) = (rebound = Set{Symbol}(); _jax_write_targets!(rebound, Set{Symbol}(), ex); name in rebound)
 # The field `f` of the record `a` that a loop over `a.f` or `eachcol(a.f)` runs over.
@@ -1377,9 +1412,9 @@ _jax_reads_name(ex, s::Symbol) = ex === s || ex isa Expr && any(a -> _jax_reads_
 # `s` takes a new value. Its old array stays among the links without a name of
 # its own, as two other names may share it, and the caller may read it later.
 # Returns what the links call it.
-function _jax_names_rebind!(w, s::Symbol)
+function _jax_names_rebind!(w, s::Symbol, stepped = false)
     push!(w.known, s)
-    _jax_end_count!(w, s)
+    stepped ? _jax_next_pass!(w, Symbol[s], w.stepped[s]) : _jax_end_count!(w, s)
     caller = s in w.live && !haskey(w.unnamed, _jax_caller_name(s))
     old = caller ? _jax_caller_name(s) : _jax_unnamed!(w, string(s, " before statement ", _jax_site_number(w)))
     caller || delete!(w.state.missed, s)
@@ -3873,7 +3908,7 @@ function _jax_names_assignment!(w, ex)
             k === nothing ? _jax_give_stores!(w, r, list) :
                 append!(taken, filter(m -> !((m.field isa Int ? m.field : QuoteNode(m.field)) in links[k].args), list))
         end
-        _jax_names_bind!(w, [lhs], [links])
+        _jax_names_bind!(w, [lhs], [links]; stepped = haskey(w.stepped, lhs) && _jax_step(ex) !== nothing)
         ex.head === :(=) && _jax_names_twice!(w, lhs, rhs)
         isempty(taken) || _each(m -> _jax_miss!(get!(() -> _JaxMissed[], w.state.missed, lhs), m), taken)
         view && push!(w.state.views, lhs)
@@ -4153,13 +4188,13 @@ function _jax_names_targets!(targets, links, w, target, value)
 end
 # Binds `targets` together: a link to a name that is bound here means the array
 # this name had before (`a, b = b, a`). `outer` gives the names a scope hides.
-function _jax_names_bind!(w, targets, links, outer = nothing)
+function _jax_names_bind!(w, targets, links, outer = nothing; stepped = false)
     before = Dict{Symbol,Symbol}(outer === nothing ? [] : outer)
     # `k = 2` after `f = i -> a[i + k]`: `f` reads the new `k`.
     held = outer === nothing ? filter(l -> l.kind === :captured && !(l.whole in targets) &&
                                            any(in(targets), l.args), w.state.links) : _JaxLink[]
     for t in targets
-        old = _jax_names_rebind!(w, t)
+        old = _jax_names_rebind!(w, t, stepped)
         outer === nothing && (before[t] = old)
     end
     for (t, list) in _zip(targets, links), l in list

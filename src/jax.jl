@@ -10376,6 +10376,15 @@ for (f, name) in ((ones, "jnp.ones"), (zeros, "jnp.zeros"))
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(fill), args::Vector{_PyVal})
     x, dims = args[1], args[2:end]
+    if _jax_is_array(x.T)
+        # `fill(a, 2)` is `[a, a]`, a list that has one array at each place.
+        count = length(dims) == 1 && occursin(r"^[1-9][0-9]?$", dims[1].code) ? parse(Int, dims[1].code) : 0
+        count == 0 && _jax_error("`fill` of an array makes a list of arrays, which has a JAX translation only for a ",
+                                 "length from 1 to 99 that the source writes: write `fill(a, 2)` or ",
+                                 "`[a for _ in 1:n]`", _jax_where(ctx))
+        x = _jax_bind!(ctx, :filled, x)
+        return _jax_function_call(ctx, Base.vect, _PyVal[x for _ in 1:count])
+    end
     E = _jax_eltype(x.T)
     padded = _jax_padded_dims(ctx, fill, dims)
     padded === nothing || return _PyVal("jnp.full(" * padded[1] * ", " * x.code * ", dtype=" *
@@ -12021,8 +12030,26 @@ function _jax_traceable_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
         return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
     call = _jax_authored_call(ctx, f)
     given = call === nothing ? nothing : _jax_take_given!(ctx, call, args, inputs)
-    _jax_authored_function_call(ctx, f, names, body, mod, inputs, given)
+    _jax_not_endless(ctx, f, args) do
+        _jax_authored_function_call(ctx, f, names, body, mod, inputs, given)
+    end
 end
+# A function that calls itself is translated anew at each call, and its translation ends
+# only where a condition is known while emitting, or where the types differ.
+function _jax_not_endless(translate, ctx::_JaxContext, f, args)
+    key = (_JAX_CALLS_ITSELF, f, Tuple(Any[_jax_argument_type(a) for a in args]))
+    storage = task_local_storage()
+    depth = get(storage, key, 0)::Int
+    depth < 32 || _jax_error("the function `", f, "` calls itself, and its translation finds no end: JAX emission ",
+                             "translates each call, whatever the numbers are. Write the calls as a loop", _jax_where(ctx))
+    storage[key] = depth + 1
+    try
+        return translate()
+    finally
+        depth == 0 ? delete!(storage, key) : (storage[key] = depth)
+    end
+end
+const _JAX_CALLS_ITSELF = :jax_calls_itself
 
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.

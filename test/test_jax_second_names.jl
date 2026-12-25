@@ -2298,3 +2298,79 @@ end
         end), shared(:r))
     end
 end
+
+# A counter that a `while` loop steps one way is at another position in each pass, as the
+# variable of a `for` loop is.
+@kernel jax_second_counters(x::Vector{Float64}) = begin
+    up = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 1
+        while k <= 3; s += f(view(a, :, k)); k += 1; end
+        s
+    end
+    down = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 3
+        while k >= 1; s += f(view(a, :, k)); k = k - 1; end
+        s
+    end
+    first = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 0
+        while k < 3; k += 1; s += f(view(a, :, k)); end
+        s
+    end
+    list = let r = [copy(x), 2 .* x], f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 1
+        while k <= 2; s += f(r[k]); k += 1; end
+        s
+    end
+    # `fill` of an array is a list that has it at each place.
+    filled = let r = fill(2 .* x, 3), s = 0.0
+        for k in 1:3; s += k * sum(r[k]); end
+        s
+    end
+end
+@traceable second_calls_itself(r, n) = n == 0 ? sum(r) : second_calls_itself(2 .* r, n - 1)
+@testset "counters of `while` loops, `fill` of an array and functions that call themselves" begin
+    native = second_compared(jax_second_counters, [1.0, 2.0, 4.0])
+    @test values(native) == (58.0, 58.0, 58.0, 27.0, 84.0)
+    refused(ex, message) = begin
+        spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}) = begin
+            y = $ex
+        end))
+        found = try
+            jax_source(spec; want = :y)
+            "translated"
+        catch e
+            e isa JAXEmissionError ? sprint(showerror, e) : rethrow()
+        end
+        @test (ex, occursin(message, found) ? message : found) == (ex, message)
+    end
+    # Two stores at one position, by what the loop does or may do with its counter.
+    counted(start, condition, body...) = :(let a = x .* x', b = copy(x), r = [b, b], s = 0.0, n = 0, m = length(x) - 3
+        f = w -> begin w .+= 1; sum(w) end
+        $start
+        while $condition; $(body...); end
+        s + sum(a[:, 1])
+    end)
+    column, place = :(s += f(view(a, :, k))), :(s += f(r[k]))
+    shared(name) = "writes into an array that `$name` shares, and `$name` is read afterwards"
+    refused(counted(:(k = 1), :(k <= 3), column, :(k += 1)), shared(:a))
+    refused(counted(:(k = 1), :(k <= 2), place, :(k += 1)), shared(:r))
+    for (condition, body) in ((:(k <= 2), (column, column, :(k += 1))),
+                              (:(n < 4), (column, :(k += 1), column, :(k -= 1), :(n += 1))),
+                              (:(n < 4), (column, :(if n > 1; k += 1; end), :(n += 1))),
+                              (:(n < 3), (column, :(k += m), :(n += 1))),
+                              (:(n < 3), (column, :(k += 1), :(k = 1), :(n += 1))))
+        ex = counted(:(k = 1), condition, body...)
+        # Only the loop itself reads the columns.
+        ex.args[2].args[end] = :s
+        refused(ex, shared(:a))
+    end
+    again = :(let a = x .* x', s = 0.0
+        f = w -> begin w .+= 1; sum(w) end
+        for j in 1:2
+            k = 1
+            while k <= 3; s += f(view(a, :, k)); k += 1; end
+        end
+        s
+    end)
+    refused(again, shared(:a))
+    refused(:(let a = copy(x), r = fill(a, 2); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(let a = copy(x), n = length(x), r = fill(a, n); sum(r[1]) end), "`fill` of an array makes a list of arrays")
+    refused(:(second_calls_itself(x, 2)), "the function `second_calls_itself` calls itself")
+end
