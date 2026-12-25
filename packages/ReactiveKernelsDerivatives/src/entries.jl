@@ -85,6 +85,7 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
                 b.types[n] === atom_type(b, blocks[2].results[k]) || refuse("a branch that gives arrays of two types")
                 like = findfirst(a -> a isa Symbol && is_array(b.types[a]), args)
                 b.parent[n] = size_name(b, args[like])
+                note_axes!(b, n, Any[block.results[k] for block in blocks])
                 meaning[s.names[k]] = n
             end
             push!(b.steps, Choice(names, here(s.condition), blocks...))

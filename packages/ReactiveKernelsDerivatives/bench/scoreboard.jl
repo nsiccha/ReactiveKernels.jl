@@ -282,7 +282,7 @@ is_right(row, way) = verdict(row, way) in ("right", "right by differences", "rig
 
 header() = Dict{String,Any}(
     "reactivekernels" => version_of(ReactiveKernels), "derivatives" => version_of(ReactiveKernelsDerivatives),
-    "enzyme" => version_of(Enzyme), "script" => commit_at(@__DIR__),
+    "enzyme" => version_of(Enzyme), "enzyme_library" => native_library(Enzyme), "script" => commit_at(@__DIR__),
     "julia" => string(VERSION), "host" => gethostname(), "cpu" => Sys.cpu_info()[1].model,
     "blas" => "one thread")
 
@@ -326,7 +326,7 @@ end
 
 function write_tables(stem, head, runs)
     lines = measured(runs)
-    top = ["# " * k * ": " * string(head[k]) for k in ("reactivekernels", "derivatives", "enzyme", "script", "julia") if haskey(head, k)]
+    top = ["# " * k * ": " * string(head[k]) for k in ("reactivekernels", "derivatives", "enzyme", "enzyme_library", "script", "julia") if haskey(head, k)]
     machine = [top; ["# " * k * ": " * string(head[k]) for k in sort!(collect(keys(head))) if k in ("host", "cpu") || startswith(k, "load")]]
     write_rows(name, comments, columns, rows) = open(stem * name, "w") do io
         foreach(l -> println(io, l), comments)

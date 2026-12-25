@@ -44,5 +44,6 @@ include("rules.jl")
 include("axes.jl")
 include("matrices.jl")
 include("gradient.jl")
+include("plates.jl")
 
 end

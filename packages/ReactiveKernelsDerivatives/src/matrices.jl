@@ -19,9 +19,11 @@ keeps_zeros(T::Type) = T <: Union{LinearAlgebra.AbstractTriangular,Diagonal}
 is_followed(T::Type) = T <: Union{Factored,LinearAlgebra.UniformScaling{<:AbstractFloat}}
 
 # --- what a generated kernel calls ---------------------------------------------------
+# `identity.(A)`, not `copy(A)`: before MutatingFunctions 0.1.14 a copied matrix is a new
+# one at every call. Julia runs both as one `copyto!`.
 
 # Where `\` finds no buffer of its own. `b` has the entries of the result.
-ReactiveKernels.@traceable solve_factored(C, b) = ldiv!(C, copy(b))
+ReactiveKernels.@traceable solve_factored(C, b) = ldiv!(C, identity.(b))
 # `C.factors` as the triangle that holds the factor, not copied.
 upper_factor(C) = UpperTriangular(C.factors)
 lower_factor(C) = LowerTriangular(C.factors)
@@ -49,10 +51,10 @@ entry_of(c::AbstractArray, places...) = c[places...]
 # The plain matrix of the size of `x` with `c` at each place.
 ReactiveKernels.@traceable all_entries(x, c) = add_all!(zeros(eltype(x), size(x, 1), size(x, 2)), c)
 # `A + s * I`.
-ReactiveKernels.@traceable shifted(A, s) = add_to_diagonal!(copy(A), s, LinearAlgebra.checksquare(A))
+ReactiveKernels.@traceable shifted(A, s) = add_to_diagonal!(identity.(A), s, LinearAlgebra.checksquare(A))
 # `A .+ s .* Matrix(I, rows, columns)`.
 ReactiveKernels.@traceable shifted(A, s, rows, columns) =
-    add_to_diagonal!(copy(with_size(A, rows, columns)), s, rows)
+    add_to_diagonal!(identity.(with_size(A, rows, columns)), s, rows)
 @inline with_size(A, rows, columns) = (size(A, 1) == rows == columns == size(A, 2) || sizes_differ(A, A); A)
 # `Matrix{T}(I, rows, columns)`.
 ReactiveKernels.@traceable unit_matrix(T, rows, columns) = add_to_diagonal!(zeros(T, rows, columns), true)

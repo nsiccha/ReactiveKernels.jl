@@ -16,7 +16,7 @@ both!(b::Builder, x, y) = x === nothing ? y : y === nothing || never(b, x) ? x :
 function checked!(b::Builder, value, check)
     check === nothing || never(b, value) ? value : never(b, check) || value === nothing ? check : begin
         name = write!(b, after, value, check; base = value isa Symbol ? value : :v)
-        value isa Symbol && is_array(b.types[value]) && (b.parent[name] = size_name(b, value))
+        value isa Symbol && is_array(b.types[value]) && shaped_like!(b, name, value)
         name
     end
 end
@@ -85,6 +85,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         return value ? lower!(b, s, arm) : lower_statement!(b, s, arm)
     end
     atom_type(b, condition) === Bool || refuse("a branch on a ", atom_type(b, condition))
+    condition isa Each && return choice_in_cells!(b, s, condition, yes, no; value)
     arms = map((yes, no)) do ex
         arm, inside = nested(b), copy(s)
         result = value ? lower!(arm, inside, ex) : lower_statement!(arm, inside, ex)
@@ -92,15 +93,23 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
     end
     # What the arms give, one pair of atoms for each name of the branch.
     names, pairs = Symbol[], Any[]
+    foreach(arm -> remember_sizes!(b, arm.b), arms)
     function give(base, atoms)
+        # In the cell of a plate, one arm can give the same in every cell.
+        cells = findfirst(a -> a isa Each, atoms)
+        like = cells === nothing ? nothing : size_name(b, atoms[cells].name)
+        like === nothing || (atoms = map((arm, a) -> never(b, a) ? a : in_all_cells!(arm.b, a, like), arms, atoms))
         types = Type[atom_type(b, a) for a in atoms]
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
         b.types[name] = T
         b.forward && (carries(T) || is_followed(T)) && any(a -> is_active(b, a), atoms) && push!(b.active, name)
+        note_axes!(b, name, atoms)
         push!(names, name)
         push!(pairs, atoms)
-        name
+        like === nothing && return name
+        b.parent[name] = like
+        Each(name)
     end
     ends = map(arm -> never(b, arm.result), arms)
     result = nothing
@@ -141,6 +150,12 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
     push!(b.steps, Choice(names, condition, blocks...))
     result
 end
+"What is known of the sizes of the arrays made in `arm`: the way back through it reads them too."
+function remember_sizes!(b::Builder, arm::Builder)
+    for s in arm.steps, name in results_of(s)
+        size_name(arm, name) === name || (b.parent[name] = size_name(arm, name))
+    end
+end
 const NOT_SET_IN_EVERY_ARM = Unreadable("is not set in every arm of a branch before it")
 
 "The branch without the results that nobody reads."
@@ -171,7 +186,7 @@ function hand_back!(w::Sweep, s::Choice)
     names = Symbol[fresh!(b, string(x, "_bar")) for x in reached]
     for (x, n) in zip(reached, names)
         b.types[n] = total_type(b.types[x])
-        is_array(b.types[x]) && (b.parent[n] = size_name(b, x))
+        is_array(b.types[x]) && shaped_like!(b, n, x)
     end
     push!(b.steps, Choice(names, s.condition, blocks...))
     foreach((x, n) -> give!(w, x, n), reached, names)

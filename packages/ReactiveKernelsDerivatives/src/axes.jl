@@ -73,6 +73,20 @@ function note_axes!(b::Builder, s::Statement)
     nothing
 end
 
+"`name` stands for `like` or for its cotangent: it has the same size and the same axes."
+function shaped_like!(b::Builder, name::Symbol, like::Symbol)
+    b.parent[name] = size_name(b, like)
+    haskey(b.axes, like) && (b.axes[name] = b.axes[like])
+    name
+end
+"What a branch gives has the axes that both arms give."
+function note_axes!(b::Builder, name::Symbol, atoms)
+    is_array(b.types[name]) || return
+    kinds = unique!(Symbol[axes_of(b, a) for a in atoms if !never(b, a)])
+    length(kinds) == 1 && b.types[name] <: AbstractMatrix && only(kinds) !== :full && (b.axes[name] = only(kinds))
+    nothing
+end
+
 # The arrays of an elementwise call whose result is a matrix may have other axes
 # than it. Those with the same axes must have one size, and each must fit the
 # matrices among them. `false` where all have the same axes.

@@ -4603,8 +4603,7 @@ end
 function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
                                     stmt::Expr)
     lhs, rhs = stmt.args
-    _cell_array_has(rhs, prog.composed) || prog.loop_depth > 0 && _nonalloc_authored_call(rhs) ||
-        return Any[stmt]
+    _cell_array_has(rhs, prog.composed) || _nonalloc_authored_call(rhs) || return Any[stmt]
     all(name -> haskey(types, name), _nonalloc_value_names!(Set{Symbol}(), rhs)) ||
         return Any[stmt]
     ctx = _FusedDecomposition(@__MODULE__, Dict{Symbol,Any}(s => s for s in keys(types)),
@@ -4624,8 +4623,11 @@ function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
 end
 
 # A recipe that is one call of a function (`z = cumsum(c)`), as a scan's step
-# spells it: the call itself, with no table entry. Inside a loop it takes the
-# decomposition above too, so its array is filled again at every iteration.
+# spells it: the call itself, with no table entry. It takes the decomposition
+# above too. In the scan's loop its array is filled again at every iteration.
+# The step's statements that run before the loop, those that read only shared
+# values (`_authored_scan_invariant_locals`) and a first step of its own, fill
+# their arrays again at every call.
 _nonalloc_authored_call(rhs) = Meta.isexpr(rhs, :call) && rhs.args[1] isa GlobalRef &&
     rhs.args[1].mod !== (@__MODULE__)
 

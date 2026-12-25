@@ -236,6 +236,38 @@ end
     lp::Float64 = seen[end] - sum(abs2, q) / 2
 end
 
+# Three hidden states with one vector of their log weights, as such a model is
+# usually written: q = the means; `moves[i, j]` is the log probability from i to j.
+@kernel hmm_states_in_place(q::V, y::V, moves::M) = begin
+    seen::Float64 = let alpha = -(y[1] .- q) .^ 2 ./ 2, work = similar(q)
+        for t in 2:length(y)
+            for j in 1:length(q)
+                work[j] = logsumexp(alpha .+ moves[:, j]) - (y[t] - q[j])^2 / 2
+            end
+            alpha .= work
+        end
+        logsumexp(alpha)
+    end
+    lp::Float64 = seen - sum(abs2, q) / 2
+end
+@kernel hmm_states_carried(q::V, y::V, moves::M) = begin
+    seen::Float64 = let alpha = -(y[1] .- q) .^ 2 ./ 2
+        for t in 2:length(y)
+            alpha = vec(logsumexp(alpha .+ moves; dims = 1)) .- (y[t] .- q) .^ 2 ./ 2
+        end
+        logsumexp(alpha)
+    end
+    lp::Float64 = seen - sum(abs2, q) / 2
+end
+@kernel hmm_states_scan(q::V, y::V, moves::M) = begin
+    start = -(y[1] .- q) .^ 2 ./ 2
+    seen = scan(y[2:end]; init = start) do alpha, yt
+        next = vec(logsumexp(alpha .+ moves; dims = 1)) .- (yt .- q) .^ 2 ./ 2
+        (next, logsumexp(next))
+    end
+    lp::Float64 = seen[end] - sum(abs2, q) / 2
+end
+
 # --- matrices ------------------------------------------------------------------------------------
 # Rows from a normal distribution in three dimensions: q = three means, three log
 # scales, one logit of the common correlation.
@@ -398,6 +430,8 @@ const WRITTEN = [
     model("state", (loop = state_loop, scan = state_scan), n -> toy(n + 3, 0.4), n -> (toy(n, 0.7),)),
     model("walk", (arrays = walk_arrays, loop = walk_loop, scan = walk_scan), n -> toy(n + 2, 0.4), n -> (toy(n, 0.7),)),
     model("hmm", (loop = hmm_loop, scan = hmm_scan), n -> [-0.5, 0.8, 1.0, 0.5], n -> (toy(n, 0.7),)),
+    model("hmm_states", (in_place = hmm_states_in_place, carried = hmm_states_carried, scan = hmm_states_scan), n -> [-0.9, 0.2, 1.1],
+        n -> (toy(n, 0.7), log.([0.8 0.15 0.05; 0.1 0.7 0.2; 0.25 0.15 0.6]))),
     model("mvnormal", (arrays = mvnormal_cholesky, plus_identity = mvnormal_plus_identity), n -> [0.1, -0.2, 0.3, 0.1, -0.1, 0.2, 0.4],
         n -> ([sin(0.7i * j) + cos(1.7i) / 2 for j in 1:3, i in 1:n],)),
     # A gradient at 1,000 points factors a matrix of 1,000 by 1,000 numbers: about a

@@ -141,3 +141,81 @@ end
     @test allocated(reusing, args) == 0
 end
 end
+
+# What stands for a sum over one axis, or for its cotangent, still has one row or one
+# column: behind a branch, a minus without a dot, a check, or a plate.
+module AxesKept
+using ReactiveKernels
+const V, M = Vector{Float64}, Matrix{Float64}
+# A sum of the columns that a branch reads from outside.
+@kernel read_in_an_arm(A::M, y::V, flag::Bool) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = if flag
+        sum(sin.(s) .* A)
+    else
+        sum(abs2, s)
+    end
+end
+# A sum of the columns that a branch gives.
+@kernel given_by_the_arms(A::M, y::V, flag::Bool) = begin
+    s = if flag
+        sum(A; dims = 1)
+    else
+        2 .* sum(A; dims = 1)
+    end
+    lp::Float64 = sum(s .* sin.(A))
+end
+@kernel columns_given(A::M, y::V, flag::Bool) = begin
+    s = if flag
+        sum(A; dims = 2)
+    else
+        sum(sin, A; dims = 2)
+    end
+    lp::Float64 = sum(s .* A) + sum(y)
+end
+@kernel negated(A::M, y::V, flag::Bool) = begin
+    s = -sum(A; dims = 1)
+    r = -(sum(A; dims = 2))
+    lp::Float64 = sum(s .* sin.(A)) + sum(r .* A) + sum(y)
+end
+# A branch that the cells share, in a plate over a row.
+@kernel a_plate_over_a_row(A::M, y::V, flag::Bool) = begin
+    totals = sum(A; dims = 1)
+    cells = plate(totals) do t
+        if flag
+            sin(t)
+        else
+            t * t
+        end
+    end
+    lp::Float64 = sum(cells .* A) + sum(y)
+end
+@kernel shared_work_that_may_throw(A::M, y::V, flag::Bool) = begin
+    totals = sum(abs2, A; dims = 1)
+    k = y[1]
+    cells = plate(totals) do t
+        t * log(k)
+    end
+    lp::Float64 = sum(cells .* A) + sum(y)
+end
+const KERNELS = (; read_in_an_arm, given_by_the_arms, columns_given, negated, a_plate_over_a_row, shared_work_that_may_throw)
+end
+@testset "axes are kept" begin
+@testset "$name, $flag, $n rows and $k columns" for (name, kernel) in pairs(AxesKept.KERNELS), flag in (true, false), (n, k) in ((3, 4), (1, 3), (3, 1))
+    args = (Float64[1 + sin(i + 2j) / 2 for i in 1:n, j in 1:k], Float64[3 / 2 + cos(i) for i in 1:n], flag)
+    g, density = gradient_kernel(kernel; active = (:A, :y)), prepare(extract(kernel; want = :lp))
+    value, slopes... = prepare(g)(args...)
+    f(args...) = density(args...)
+    @test value ≈ f(args...)
+    @test all(i -> close_to(slopes[i], difference(f, args, i); tolerance = 1e-8), 1:2)
+    reusing = prepare_nonallocating(g, args...)
+    @test all(close_to(a, b; tolerance = 1e-13) for (a, b) in zip(Tuple(reusing(args...))[2:end], slopes))
+    @test allocated(reusing, args) == 0
+end
+@testset "Enzyme: $name" for (name, kernel) in pairs(AxesKept.KERNELS)
+    args = (Float64[1 + sin(i + 2j) / 2 for i in 1:3, j in 1:4], Float64[3 / 2 + cos(i) for i in 1:3], true)
+    _, slopes... = prepare(gradient_kernel(kernel; active = (:A, :y)))(args...)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :y), want = :lp)(args...)
+    @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+end
+end

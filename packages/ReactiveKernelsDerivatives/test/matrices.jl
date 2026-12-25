@@ -420,3 +420,61 @@ end
     @test_throws DimensionMismatch slope(A, y[1:3], 1)
     @test_throws "that a branch chooses" gradient_kernel(FactorsInBranches.solve_with_chosen; active = (:A, :y))
 end
+
+# Plates over what linear algebra gives, and what their cells share.
+module PlatesAndMatrices
+using ReactiveKernels, LinearAlgebra
+const M, V = Matrix{Float64}, Vector{Float64}
+@kernel cells_of_a_solve(A::M, m::V, y::V) = begin
+    L = cholesky(Symmetric(A)).L
+    z = L \ (y .- m)
+    scales = diag(L)
+    cells = plate(z, scales) do zi, si
+        -zi^2 / 2 - log(si)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel cells_of_sums(A::M, m::V, y::V) = begin
+    s = vec(sum(A; dims = 2))
+    totals = sum(exp.(A); dims = 1)
+    cells = plate(s, y) do si, yi
+        sin(si) * yi
+    end
+    more = plate(totals) do t
+        log(t)
+    end
+    lp::Float64 = sum(cells) + sum(more .* A) + sum(m)
+end
+@kernel shared_by_the_cells(A::M, m::V, y::V) = begin
+    C = cholesky(Symmetric(A))
+    half = logdet(C) / 2
+    mu = Symmetric(A) * m
+    cells = plate(y, mu) do yi, mi
+        yi * mi - half * yi^2
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel over_two_shapes(A::M, m::V, y::V) = begin
+    s = sum(A; dims = 2)
+    cells = plate(A, s) do a, si
+        a * si
+    end
+    lp::Float64 = sum(cells)
+end
+end
+@testset "plates and matrices: $name, $n rows" for name in (:cells_of_a_solve, :cells_of_sums, :shared_by_the_cells), n in (4, 1)
+    kernel, args = getglobal(PlatesAndMatrices, name), points_of(n)
+    g, density = gradient_kernel(kernel; active = (:A, :m, :y)), prepare(extract(kernel; want = :lp))
+    value, slopes... = prepare(g)(args...)
+    f(args...) = density(args...)
+    @test value ≈ f(args...)
+    @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-8), 1:3)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)
+    @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+    reusing = prepare_nonallocating(g, args...)
+    reusing(args...)
+    @test allocated(reusing, args) == 0
+end
+@testset "a plate over a matrix and the sums of its rows is refused" begin
+    @test_throws "one number per row or column" gradient_kernel(PlatesAndMatrices.over_two_shapes; active = (:A, :m, :y))
+end

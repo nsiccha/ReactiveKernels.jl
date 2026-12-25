@@ -128,6 +128,7 @@ show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted 
 with_dots(f, xs...) = f.(xs...)
 plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write!(b, dense, a) : a for a in args]
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
+    any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     # What a dot makes of a triangle depends on the numbers. Its entries as a plain
     # matrix are the same numbers and always give a plain matrix.
     dotted && (!b.forward || any(a -> is_active(b, a), args)) && (args = plain!(b, args))
@@ -158,7 +159,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     note_axes!(b, s)
     dotted && is_array(T) && one_size!(b, name, ref, args, types)
     # `-x` has the size of `x`, with a dot or without.
-    f === (-) && length(args) == 1 && is_array(T) && only(args) isa Symbol && (b.parent[name] = size_name(b, only(args)))
+    f === (-) && length(args) == 1 && is_array(T) && only(args) isa Symbol && shaped_like!(b, name, only(args))
     b.definitions[name] = s
     b.forward && push!(b.own, name)
     push!(b.steps, s)
@@ -201,7 +202,7 @@ end
 function sized!(b::Builder, a, sizes)
     for (x, y) in sizes
         checked = write!(b, size_check(b, x, y), a, x, y; base = a isa Symbol ? a : :v)
-        a isa Symbol && is_array(b.types[a]) && (b.parent[checked] = size_name(b, a))
+        a isa Symbol && is_array(b.types[a]) && shaped_like!(b, checked, a)
         a = checked
     end
     a
