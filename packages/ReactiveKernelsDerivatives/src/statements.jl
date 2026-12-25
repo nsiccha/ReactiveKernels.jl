@@ -282,9 +282,18 @@ function spelled(b::Builder, s::Statement, args)
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
     # ReactiveKernels has a buffer for a row, a column or a block `A[:, j]` in this form only.
     s.f === getindex && !s.dotted && length(args) > 2 && is_array(b.types[s.name]) && return Expr(:ref, args...)
+    if s.f === unless_zero
+        x, root = args
+        call(name, args...) = called(spelled(b, GlobalRef(Base, name)), args, s.dotted)
+        nothing_at(a) = zero(eltype(atom_type(b, a)))
+        return call(:ifelse, call(:(==), root, nothing_at(s.args[2])), nothing_at(s.name), x)
+    end
     s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP_OF_A_NUMBER : spelled(b, s.ref), args...)
     s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
-    head = s.f === exp ? NATIVE_EXP : spelled(b, s.ref)
+    called(s.f === exp ? NATIVE_EXP : spelled(b, s.ref), args, true)
+end
+function called(head, args, dotted::Bool)
+    dotted || return Expr(:call, head, args...)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
         return Expr(:call, Symbol(".", head), args...)
     Expr(:., head, Expr(:tuple, args...))

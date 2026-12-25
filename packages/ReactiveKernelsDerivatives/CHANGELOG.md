@@ -75,6 +75,19 @@
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed
   beside LogExpFunctions 0.3, nor beside SpecialFunctions before 2.8.
+- The slope of a quotient is right where the quotient divided once more is 0 or infinite:
+  `log(w / exp(x))` had slope 0 instead of -1 at `x = 400`, without an error, and
+  `w * (y / exp(x))` had `NaN` at `x = 720`. The same holds for `inv(x)`, and for a
+  product below the line, as in `w / (3 * exp(x))`.
+- Not right yet, where a step in between is 0 or infinite although the value is not:
+  `log1p(-(1 / (1 + exp(-x))))` over an array has slope 0 instead of -2.7e-261 at
+  `x = -600`, and `NaN` from -750 down, both as with Enzyme. `log(3 * logistic(x))` has
+  `Inf` instead of 1 at -720, where Enzyme has `NaN`. `log(w / exp(x))` has `Inf` instead
+  of 1 in `w` at `x = 720`, as with Enzyme. `sqrt(w / exp(x))`, whose value is 0 at
+  `x = 800` for `w = 1e-300`, has slope 0 instead of 9.6e-25 in `w`, as with Enzyme.
+- The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
+  slope takes one exponential, and over an array of 1,000 numbers the gradient takes
+  about 0.6 of the time.
 - A loop that is written in several attempts, because a running value changes its type
   or starts to depend on the inputs, keeps apart two functions of the same name that
   the kernel closes over: one could be called in place of the other.
@@ -86,7 +99,7 @@
   JavaScript again.
 - An array made with `similar(x)` can be written into where the gradient flows through `x`,
   and a loop may run over it or over `zero(x)`. Both were refused. In the gradient both are
-  `zeros` of the size of `x`.
+  `zeros` of the size of `x`, and `similar(x, n)` is `zeros` of the size `n`.
 - `*(A)` of one matrix is `A` itself, as in Julia. A write into it afterwards was lost
   under the other name, and value and gradient were wrong.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
@@ -110,6 +123,17 @@
   the sum itself is multiplied by a number with an infinite slope, as in
   `sum(x) * (1 / q)` or `sum(x) * q^0.5` at `q == 0`, that slope is 0 too, and
   Enzyme's is `NaN`.
+- Where the slope of a function is infinite or undefined at a single point and Enzyme
+  gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its
+  operands are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`,
+  `acosh` and `pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one
+  is infinite, and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1. One such
+  entry made the whole gradient `NaN` or infinite, as in `sum(sqrt.(q[1]^2 .* l))` where
+  one `l` is 0. Where the slope of a root is summed, its last digits can change. With 10
+  rows the choice takes 3 to 4 ns: the gradients of `sum(sqrt.(q[1]^2 .* x .^ 2))` and
+  of the length of a vector took about a tenth longer there, and as long as before with
+  1,000.
+- The slope of `x^k` in `x` is 0 for `k = 0`, also at `x = 0`, where it was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),

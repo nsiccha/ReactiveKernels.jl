@@ -58,6 +58,12 @@ arrays of one plate and of one dotted call of a function. In an expression a vec
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`. An
 assignment that nobody reads is not run, also not for the error it would throw.
 
+Where the slope of a function is infinite or undefined at a single point and Enzyme
+gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its operands
+are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`, `acosh` and
+`pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one is infinite,
+and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1.
+
 A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
 triangle and zeros in the other. An entry that stands for two places has the sum of
 both, as with Enzyme.
