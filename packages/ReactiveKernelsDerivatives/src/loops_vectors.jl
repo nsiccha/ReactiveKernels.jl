@@ -9,19 +9,19 @@ says `zeros` for it: what prints it in another language knows that name.
 columns(T, n, count) = zeros(T, n, count)
 write!(b::Builder, f::typeof(columns), args...; kw...) = call!(b, f, GlobalRef(Base, :zeros), Any[args...]; kw...)
 
-const WHOLE = GlobalRef(Base, :(:))
+const ALL_ROWS = GlobalRef(Base, :(:))
 is_columns(b::Builder, m) = m isa Symbol && (d = get(b.definitions, m, nothing); d isa Statement && d.f === columns)
 "The matrix of `columns` and the place in it that the vector `x` was read from, or `nothing`."
 function column_of(b::Builder, x)
     s = x isa Symbol ? get(b.definitions, x, nothing) : nothing
-    s isa Statement && s.f === getindex && length(s.args) == 3 && s.args[2] == WHOLE && is_columns(b, s.args[1]) ?
+    s isa Statement && s.f === getindex && length(s.args) == 3 && s.args[2] == ALL_ROWS && is_columns(b, s.args[1]) ?
         (s.args[1], s.args[3]) : nothing
 end
-is_column(s::Store) = length(s.index) == 2 && first(s.index) == WHOLE
+is_column(s::Store) = length(s.index) == 2 && first(s.index) == ALL_ROWS
 
 function put_column!(b::Builder, m::Symbol, x::Symbol, k)
     is_active(b, x) && push!(b.active, m)
-    push!(b.steps, Store(m, x, Any[WHOLE, k], false))
+    push!(b.steps, Store(m, x, Any[ALL_ROWS, k], false))
     # The author's vector goes on under two names, so nobody may write into it any more.
     mark = fresh!(b, :shares)
     b.types[mark] = Nothing
@@ -42,7 +42,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     rooms = Any[write!(b, columns, type_name(T), write!(b, length, seeds[j]; base = :n), count; base = bases[j]) for (j, T) in zip(of, kinds)]
     foreach((m, j) -> put_column!(b, m, seeds[j], 1), rooms, of)
     function column!(inner, m, k, j)
-        x = write!(inner, getindex, m, WHOLE, k; base = bases[j])
+        x = write!(inner, getindex, m, ALL_ROWS, k; base = bases[j])
         like = size_name(inner, seeds[j])
         x === like || (inner.parent[x] = like)
         x
@@ -270,10 +270,10 @@ function keep_column!(w::Sweep, rooms, l::Loop, a::Symbol, n)
     there = findfirst(s -> s isa Statement && s.f === vec && s.args == Any[a], w.inside.forward)
     flat = ndims(b.types[a]) == 1 ? a : there !== nothing ? w.inside.forward[there].name :
         step!(b, w.inside.forward, string(a, "_flat"), entries_of, a)
-    push!(w.inside.forward, Store(room, flat, Any[WHOLE, l.position], false))
-    flat === a && return Any[Statement(a, getindex, GlobalRef(Base, :getindex), Any[room, WHOLE, l.position], false)]
+    push!(w.inside.forward, Store(room, flat, Any[ALL_ROWS, l.position], false))
+    flat === a && return Any[Statement(a, getindex, GlobalRef(Base, :getindex), Any[room, ALL_ROWS, l.position], false)]
     back = Any[]
-    column = step!(b, back, string(a, "_flat"), getindex, room, WHOLE, l.position)
+    column = step!(b, back, string(a, "_flat"), getindex, room, ALL_ROWS, l.position)
     push!(back, Statement(a, as_row, GlobalRef(@__MODULE__, :as_row), Any[column], false))
 end
 

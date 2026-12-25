@@ -298,6 +298,16 @@ end
     end
 end
 
+# Written over by a function that is handed the array.
+fill_it(w, t) = (w .= t; sum(w))
+@kernel filled_by_a_function(q::V) = begin
+    lp::Float64 = begin
+        w = zeros(2)
+        s = fill_it(w, q[1])
+        s + sum(w)
+    end
+end
+
 # A column and a row of an active matrix, outside of any loop.
 @kernel columns_and_rows(q::M, y::V) = begin
     column = q[:, 2]
@@ -423,4 +433,5 @@ end
     @test occursin("anew in every pass", message(VK.in_a_loop))
     @test message(VK.grows) != "nothing"
     @test occursin("a write into `a`", message(VK.writes_into_the_start))
+    @test occursin("writes into an array it is given", message(VK.filled_by_a_function))
 end

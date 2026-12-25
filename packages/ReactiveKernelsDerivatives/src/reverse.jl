@@ -19,7 +19,7 @@ Sweep(b::Builder, inside = nothing) =
 give!(w::Sweep, x, ::Nothing) = nothing
 function give!(w::Sweep, x, c)
     column = is_active(w.b, x) ? column_of(w.b, x) : nothing
-    column === nothing || return give_entry!(w, column[1], c, Any[WHOLE, column[2]])
+    column === nothing || return give_entry!(w, column[1], c, Any[ALL_ROWS, column[2]])
     is_active(w.b, x) && w.inside !== nothing && x in w.inside.shadows.written && return give_written!(w, x, c)
     is_active(w.b, x) && push!(get!(Vector{Any}, w.whole, x), c)
     nothing
