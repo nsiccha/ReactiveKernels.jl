@@ -179,6 +179,10 @@ end
     s = flag ? sum(exp.(q[1] .+ q[2] .* x) .* y) : sum(y .* q[1])
     lp = -2.5 * s
 end
+@kernel rates_twice(q::V, y::V, x::V) = begin
+    eta = q[1] .+ q[2] .* x
+    lp = sum(exp.(.-eta) .* y .- eta) - sum(exp.(.-(x .- q[1]) .^ 2 ./ 2))
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -464,4 +468,19 @@ end
         end
     end
     @test_throws DimensionMismatch prepare(gradient_kernel(Shorter.rates_in_arm; active = :q))(q, y, x[1:2], true)
+end
+
+# The loop that fills an array runs `exp` several entries at a time if it does little else.
+@testset "the operand of exp, if it takes several steps, is an array" begin
+    written_out(kernel) = source_of(gradient_kernel(kernel; active = :q))
+    @test occursin(r"exp\.\(v\w*\)", written_out(Shorter.rates_in_arm))
+    # One of a single step stays where it is.
+    source = written_out(Shorter.rates_twice)
+    @test count(r"exp\.\(v\w*\)", source) == 1 && occursin(r"exp\.\(\(\.-\)\(\w+\)\)", source)
+    q, y, x = [0.3, -0.7], [1.0, 0.5, -2.0], [0.1, 0.2, 0.3]
+    @test agrees(Shorter.rates_twice, q, y, x)
+    for args in ((q, y, x), (q, randn(1000), randn(1000)))
+        g = gradient_kernel(Shorter.rates_twice; active = :q)
+        @test bytes(prepare_nonallocating(g, args...), args) == 0
+    end
 end
