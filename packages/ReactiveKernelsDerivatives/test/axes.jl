@@ -316,3 +316,34 @@ end
     @test ours([0.3], zeros(0, 0)) == (0.0, [0.0])
     @test ours([0.3], ones(2, 2))[2] ≈ [2 / (2 * sqrt(4.6))]
 end
+
+# A row, a column or a block of a matrix.
+module Slices
+using ReactiveKernels
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel columns(q::V, X::M, k::Int) = begin; lp::Float64 = sum(abs2, X[:, 1] .* q[1] .+ X[:, k] .* q[2]); end
+@kernel rows(q::V, X::M, k::Int) = begin; lp::Float64 = sum(sin.(X[1, :] .* q[1])) + sum(abs2, X[k, :] .* q[2]); end
+@kernel blocks(q::V, X::M, k::Int) = begin; lp::Float64 = sum(abs2, X[:, 1:2] * q) + sum(abs2, X[1:k, :] .* q[1]) + sum(X[1:2, 1:k]) * q[2]; end
+@kernel read_twice(q::V, X::M, k::Int) = begin
+    x = X[:, k]
+    lp::Float64 = sum(abs2, x .* q[1]) + sum(x) * q[2]
+end
+const KERNELS = (; columns, rows, blocks, read_twice)
+end
+@testset "a slice of a matrix: $name" for (name, kernel) in pairs(Slices.KERNELS)
+    g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    first_ones = ([0.3, -0.4], Float64[sin(i + 2j) for i in 1:5, j in 1:4], 2)
+    reusing = prepare_nonallocating(g, first_ones...)
+    for args in (first_ones, ([0.3, -0.4], Float64[cos(i * j) for i in 1:300, j in 1:400], 3))
+        value, slope = prepare(g)(args...)
+        @test value ≈ f(args...)
+        @test close_to(slope, difference(f, args, 1); tolerance = 1e-7)
+        @test close_to(slope, theirs(args...)[2]; tolerance = 1e-11)
+        reusing(args...); reusing(args...)
+        @test allocated(reusing, args) == 0
+        @test isequal(reusing(args...)[2], slope)
+    end
+    @test_throws BoundsError prepare(g)([0.3, -0.4], ones(5, 4), 6)
+end

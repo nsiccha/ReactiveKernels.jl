@@ -262,6 +262,8 @@ function spelled(b::Builder, s::Statement, args)
     # The names are quoted, so that none is taken for a variable.
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
+    # ReactiveKernels has a buffer for a row, a column or a block `A[:, j]` in this form only.
+    s.f === getindex && length(args) > 2 && is_array(b.types[s.name]) && return Expr(:ref, args...)
     s.dotted || return Expr(:call, spelled(b, s.ref), args...)
     s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
     head = s.f === exp ? NATIVE_EXP : spelled(b, s.ref)
