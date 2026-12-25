@@ -1,3 +1,4 @@
+using LinearAlgebra: Diagonal, Symmetric
 using ReactiveKernels, Test
 
 isdefined(@__MODULE__, :rk_jax_evaluate) || include("jax_python.jl")
@@ -2219,5 +2220,81 @@ end
         end
     else
         @test_skip rk_jax_available()
+    end
+end
+
+# An array that a call gives back, wraps, or puts into a list or a record, and lists that a
+# loop fills.
+@traceable second_handed_back(u) = u
+@traceable second_put_again(u) = begin r = [u, 2 .* u]; r[2] = u; r end
+@traceable second_put_in_a_loop(u) = begin r = [2 .* u, 3 .* u]; for k in 1:2; r[k] = u; end; r end
+@traceable second_moved(u) = begin r = [u, 2 .* u]; r[1] = 3 .* u; r[2] = u; r end
+@traceable second_made_in_a_loop(u) = begin r = [2 .* u, 3 .* u]; for k in 1:2; q = k .* u; r[k] = q; end; r end
+@traceable second_two_fields(u) = (; p = u, q = u)
+@traceable second_two_arrays(u) = (; p = u, q = 2 .* u)
+@traceable second_field_and_other!(s) = begin w = s.p; w .+= 1; sum(s.q) end
+@kernel jax_second_through_calls(x::Vector{Float64}) = begin
+    back = let a = copy(x), b = second_handed_back(a); b .+= 1; sum(a) end
+    from_list = let a = copy(x), b = get([a], 1, x); b .+= 1; sum(a) end
+    default = let a = copy(x), b = get([2 .* x], 5, a); b .+= 1; sum(a) end
+    # Nothing is shared.
+    not_the_default = let a = copy(x), b = get([2 .* x], 1, a); a .+= 1; sum(a) + sum(b) end
+    tuple = let a = copy(x), t = ntuple(k -> k .* a, Val(2)), b = t[1]; b .+= 1; sum(a) + sum(t[2]) end
+    moved = let a = copy(x), r = second_moved(a); r[1] .+= 1; sum(r[2]) end
+    made = let a = copy(x), r = second_made_in_a_loop(a); r[1] .+= 1; sum(r[2]) end
+    fields = let a = copy(x), s = second_two_arrays(a); second_field_and_other!(s) end
+    wrapped = let a = copy(x), d = Diagonal(a), b = 2 .* a; b .+= 1; sum(d * b) end
+    wrapped_before = let a = copy(x), y = Diagonal(a) * x; a .+= 1; sum(y) + sum(a) end
+    scaled = let a = copy(x), r = [copy(x), 2 .* x]
+        for k in 1:2; r[k] = 2 .* a; end
+        r[1] .+= 1
+        sum(r[2])
+    end
+    copied = let a = copy(x), r = [copy(x), 2 .* x]
+        for k in 1:2; r[k] = copy(a); end
+        r[1] .+= 1
+        sum(r[2]) + sum(a)
+    end
+end
+@testset "an array that a call gives back, wraps or puts into something" begin
+    native = second_compared(jax_second_through_calls, [1.0, 2.0, 4.0])
+    @test (native.back, native.from_list, native.default, native.not_the_default) == (10.0, 10.0, 10.0, 24.0)
+    @test (native.tuple, native.moved, native.made, native.fields) == (21.0, 7.0, 14.0, 14.0)
+    @test (native.wrapped, native.wrapped_before, native.scaled, native.copied) == (49.0, 31.0, 14.0, 14.0)
+    # Each is one that JAX emission once gave the old values of an array.
+    refused(ex, message) = begin
+        spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}) = begin
+            y = $ex
+        end))
+        found = try
+            jax_source(spec; want = :y)
+            "translated"
+        catch e
+            e isa JAXEmissionError ? sprint(showerror, e) : rethrow()
+        end
+        @test (ex, occursin(message, found) ? message : found) == (ex, message)
+    end
+    shared(n) = "writes into an array that `$n` shares, and `$n` is read afterwards"
+    refused(:(let a = copy(x), d = Diagonal(a); a .+= 1; sum(d) end), shared(:d))
+    refused(:(let a = x .* x', d = Symmetric(a); a[1, 2] = 9.0; sum(d) end), shared(:d))
+    refused(:(let a = copy(x), t = ntuple(k -> a, Val(2)), b = t[1]; b .+= 1; sum(t[2]) end), "writes into an array that")
+    refused(:(let a = copy(x), r = second_put_again(a); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(let a = copy(x), r = second_put_in_a_loop(a); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(let a = copy(x), s = second_two_fields(a); second_field_and_other!(s) end), "gives the function as `s` too")
+    # A loop puts one array at each place, or the array of the place before.
+    filled(value, store) = :(let a = copy(x), o = (; q = a), r = [copy(x), 2 .* x], f = w -> (w .+= 1; nothing)
+        for k in 1:2; r[k] = $value; end
+        $store
+        sum(r[2])
+    end)
+    for value in (:(second_handed_back(a)), :(vec(a)), :(o.q)), store in (:(r[1] .+= 1), :(f(r[1])))
+        refused(filled(value, store), shared(:r))
+    end
+    for store in (:(r[1] .+= 1), :(f(r[1])))
+        refused(:(let r = [copy(x), 2 .* x, 3 .* x], f = w -> (w .+= 1; nothing)
+            for k in 2:3; r[k] = r[k-1]; end
+            $store
+            sum(r[3])
+        end), shared(:r))
     end
 end
