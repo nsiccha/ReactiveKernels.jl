@@ -6,26 +6,26 @@ Emission.register_target!(:flatppl, FlatPPLTarget())
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Float64}})
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Int}})
 
-Pack a column of vectors for a FlatPPL plate that sums or counts each cell.
+Pack a column of vectors for a FlatPPL plate over the entries of each cell.
 Supply the returned `values`, `starts` and `ends` arrays as the fields
 of a single record argument. In `starts`, 1 begins a nonempty cell,
 0 continues it and 2 marks a padding zero for an empty cell. The
 outer column must contain at least one cell.
 
-Integer index vectors must have at least one entry in every cell.
 The integer record also contains `cells`, the one-based cell of each
-entry in `values`. Unlike a sum, a gather has no neutral padding index.
+entry in `values`. Integer data such as counts can have empty cells. A
+vector of positions, as in `z[g]`, needs an entry in every cell, because
+a gather has no neutral padding index.
 """
 flatppl_segments
 
 function Emission.emission(::FlatPPLTarget, ::typeof(flatppl_segments), groups::Union{Vector{Vector{Float64}},Vector{Vector{Int}}})
     isempty(groups) && throw(ArgumentError("FlatPPL kernel: empty outer column"))
     T = eltype(eltype(groups))
-    values, starts, ends = T[], Int[], Int[]
-    for xs in groups
+    values, starts, ends, cells = T[], Int[], Int[], Int[]
+    for (cell, xs) in enumerate(groups)
         if isempty(xs)
-            T === Float64 || throw(ArgumentError("FlatPPL kernel: empty index cell"))
-            push!(values, 0.0)
+            push!(values, zero(T))
         else
             append!(values, xs)
         end
@@ -35,9 +35,10 @@ function Emission.emission(::FlatPPLTarget, ::typeof(flatppl_segments), groups::
             push!(starts, 0)
         end
         push!(ends, length(values))
+        append!(cells, fill(cell, length(values) - length(cells)))
     end
     T === Float64 && return (; values, starts, ends)
-    (; values, starts, ends, cells=cumsum(starts))
+    (; values, starts, ends, cells)
 end
 
 module _FlatPPL
@@ -1872,7 +1873,8 @@ cell_axis(x) = unsupported("a cell with the same value for every block")
 
 # A plate as one expression, in which a column stands for the scalars of all cells.
 function column_plate!(ctx, r, args, shared)
-    if any(x -> x isa CellValues && x.mapped, args)
+    if any(j -> args[j] isa CellValues && args[j].mapped ||
+                !(j in shared) && is_cell_vector(args[j]), eachindex(args))
         return inner_cells!(ctx, r, args, shared)
     end
     # Keep a column-major vector only when every iterated matrix
@@ -2225,8 +2227,10 @@ For a per-cell sum or length, pass a vector of real vectors and bind the record 
 `ReactiveKernels.flatppl_segments`. A cell may apply pointwise operations
 to its vectors, shared scalars and one scalar per cell, and join them with
 `vcat`. A per-cell sum leaves out empty cells. A result per entry and a
-`vcat` need an entry in every cell. A dotted call can return one small vector per
-row, such as `vcat.(1 .- w, w)`, for a plate to take one per cell. For a plate
+`vcat` need an entry in every cell. Integer vectors such as counts work
+alike in these operations and in a plate over the rows of a cell. A dotted call can
+return one small vector per row, such as `vcat.(1 .- w, w)`, for a plate to take one
+per cell. For a plate
 of local gathers from packed vector blocks, bind the integer index
 column with `flatppl_segments` too. Every index cell must be nonempty.
 A vector result from each such cell is concatenated in cell order.

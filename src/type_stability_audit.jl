@@ -490,14 +490,16 @@ end
 _CodeRecursion() = _CodeRecursion(Any[], Any[])
 
 # The signatures entered so far, the recursion of each method, and the counts
-# taken, by signature.
+# taken, by signature. Those are `Vector{IdDict{Any,Int}}`s in a table of `Any`:
+# storing a value in an `IdDict` with a `Vector` value type compiles a `convert`
+# of any value to that `Vector`, so StaticArrays' `convert` methods would
+# discard the audit's cached code, and with it that of every caller.
 struct _CodePath
     seen::Base.IdSet{Any}
     recursions::IdDict{Method,_CodeRecursion}
-    counts::IdDict{Any,Vector{IdDict{Any,Int}}}
+    counts::IdDict{Any,Any}
 end
-_CodePath() = _CodePath(Base.IdSet{Any}(), IdDict{Method,_CodeRecursion}(),
-                        IdDict{Any,Vector{IdDict{Any,Int}}}())
+_CodePath() = _CodePath(Base.IdSet{Any}(), IdDict{Method,_CodeRecursion}(), IdDict{Any,Any}())
 
 # Whether the audit leaves out the call of `method` with signature `tt`.
 function _code_growing(path::_CodePath, recursion::_CodeRecursion, method::Method,
@@ -521,8 +523,10 @@ end
 
 function _code_counts(path::_CodePath, method::Method, @nospecialize(tt))
     counts = get(path.counts, tt, nothing)
-    counts === nothing || return counts
-    path.counts[tt] = _code_signature_counts(method, tt)
+    counts === nothing || return counts::Vector{IdDict{Any,Int}}
+    taken = _code_signature_counts(method, tt)
+    path.counts[tt] = taken
+    taken
 end
 
 """

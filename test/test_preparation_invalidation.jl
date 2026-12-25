@@ -8,7 +8,8 @@ using ReactiveKernels, Test
 # FillArrays extends `broadcasted`, and BayesianRegressionModels gives its
 # components (`Function`s) a `nameof` and a `parentmodule`. StaticArrays extends
 # `convert` to a `Vector`, FillArrays `all`, and CategoricalArrays `isequal`
-# between a level and a plain value. Each invalidated
+# between a level and a plain value. Tables extends `endswith` for its column
+# references. Each invalidated
 # lowering, `build_kernel` and gradient preparation from RK's image, so a
 # first small BRM model took minutes to its first gradient (snag
 # rkbrmi-small-mod-28bf1629). A fresh process prepares a gradient, then
@@ -121,6 +122,10 @@ shapes = Any[
         :(Base.isequal(::Union{AbstractChar,AbstractString,Number}, ::GuardLevel) = false),
     "CategoricalArrays isequal(level, value)" =>
         :(Base.isequal(::GuardLevel, ::Union{AbstractChar,AbstractString,Number}) = false),
+    "Tables endswith(column, suffix)" => quote
+        struct GuardColumn end
+        Base.endswith(::GuardColumn, ::AbstractString) = false
+    end,
     # ReactiveKernels' own functions that its extensions, ReactiveKernelsPPL
     # and ReactiveKernelsDistributionKernels add methods to.
     ("ReactiveKernels " * String(f) =>
@@ -147,11 +152,26 @@ end
         _, name, n = split(line, '\t')
         counts[name] = parse(Int, n)
     end
-    @test length(counts) == 23
+    @test length(counts) == 24
     # The count sees RK's own invalidated method instances at all.
     @test get(counts, "control", 0) > 0
     for (name, n) in counts
         name == "control" && continue
         @test (name, n) == (name, 0)
     end
+end
+
+# The other direction: RK's own methods must not invalidate the packages loaded
+# before it. A `hash`, `==` or `isequal` method for a subtype of `Function`
+# answers some calls that compare or hash a `Function` or an untyped value, so
+# one on the C++ translator's closures invalidated 305 of Enzyme's and
+# GPUCompiler's precompiled method instances.
+@testset "no equality or hash method on a function type" begin
+    owned = [m for f in (hash, ==, isequal) for m in methods(f)
+             if Base.moduleroot(m.module) === ReactiveKernels]
+    @test !isempty(owned)
+    on_functions = filter(owned) do m
+        any(T -> T isa Type && T !== Union{} && T <: Function, Base.unwrap_unionall(m.sig).parameters[2:end])
+    end
+    @test isempty(on_functions)
 end
