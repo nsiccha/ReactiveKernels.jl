@@ -2,8 +2,12 @@
 # pass, so all of them stand in one matrix: a column for the start and one for each pass. A
 # pass reads one column and writes the next one, so nothing is made anew for the next pass.
 
-"Room for `count` vectors of `n` numbers side by side, each written once and whole."
-ReactiveKernels.@traceable columns(T, n, count) = zeros(T, n, count)
+"""
+Room for `count` vectors of `n` numbers side by side, each written once and whole. A kernel
+says `zeros` for it: what prints it in another language knows that name.
+"""
+columns(T, n, count) = zeros(T, n, count)
+write!(b::Builder, f::typeof(columns), args...; kw...) = call!(b, f, GlobalRef(Base, :zeros), Any[args...]; kw...)
 
 const WHOLE = GlobalRef(Base, :(:))
 is_columns(b::Builder, m) = m isa Symbol && (d = get(b.definitions, m, nothing); d isa Statement && d.f === columns)
@@ -262,7 +266,10 @@ function keep_column!(w::Sweep, rooms, l::Loop, a::Symbol, n)
     b, T = w.b, eltype(w.b.types[a])
     isbitstype(T) && w.inside.depth == 1 && n !== nothing || return nothing
     room = step!(b, rooms, string(a, "_all"), columns, type_name(T), n, l.passes)
-    flat = ndims(b.types[a]) == 1 ? a : step!(b, w.inside.forward, string(a, "_flat"), entries_of, a)
+    # The author's `vec(a)` is that vector already; nothing may write into it.
+    there = findfirst(s -> s isa Statement && s.f === vec && s.args == Any[a], w.inside.forward)
+    flat = ndims(b.types[a]) == 1 ? a : there !== nothing ? w.inside.forward[there].name :
+        step!(b, w.inside.forward, string(a, "_flat"), entries_of, a)
     push!(w.inside.forward, Store(room, flat, Any[WHOLE, l.position], false))
     flat === a && return Any[Statement(a, getindex, GlobalRef(Base, :getindex), Any[room, WHOLE, l.position], false)]
     back = Any[]

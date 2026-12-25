@@ -1154,6 +1154,9 @@ const LENGTHS = (1, 2, 3, 20)
 # Each kernel with what the gradient is taken in, and its inputs for `n` passes or so.
 const LOOPS = [
     (LK.observed_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n))),
+    # An entry is read in every pass and written over in some, also more than once.
+    (LK.written_around_the_sum, :q, n -> (series(n), [mod1(k^2, 3) for k in 1:n])),
+    (LK.carried_array, :q, n -> ([0.3 + n, -0.4],)),
     (LK.observed_walk, :q, n -> ([0.3], series(n))),
     (LK.observed_walk, :y, n -> ([0.3], series(n))),
     (LK.log_of_sum, :q, n -> ([0.3, -0.4], series(n))),
@@ -1401,17 +1404,17 @@ end
     @test occursin("number of passes depends", message(LK.counted_by_input))
     @test occursin("number of passes depends", message(LK.chosen_by_input))
     @test occursin("number of passes depends", message(LK.counts_entries))
-    for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
+    for kernel in (LK.skips, LK.write_in_branch, LK.loop_in_branch)
         @test message(kernel) != "nothing"
     end
-    @testset "what a write has changed" for (kernel, active) in ((LK.written_around_the_sum, :q), (LK.branch_reads_changed, :q),
+    @testset "what a write has changed" for (kernel, active) in ((LK.branch_reads_changed, :q),
             (LK.branch_reads_changed, :y), (LK.branch_without_loop, :q), (LK.inner_reads_changed, :q),
             (LK.whole_reads_changed, :q), (LK.product_reads_changed, :q))
         @test occursin("written over", message(kernel, active))
     end
     @test occursin("another value may share", message(LK.shares_memory))
     @test occursin("another value may share", message(LK.shares_after_branch))
-    @test occursin("carries the array `v`", message(LK.shares_in_loop))
+    @test occursin("another value may share", message(LK.shares_in_loop))
 end
 
 @testset "loops: several arrays from one loop" begin

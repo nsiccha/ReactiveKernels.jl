@@ -163,6 +163,46 @@ end
     end
 end
 
+# A shader computes with 32 bits. The densities of these print for WebGPU.
+@kernel by_entry32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    lp::Float32 = begin
+        x, s = q .* 2.0f0, 0.0f0
+        for t in eachindex(y)
+            x = 0.5f0 .* x .+ y[t]
+            s -= x[1]^2 / 2
+        end
+        s
+    end
+end
+@kernel updated32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    lp::Float32 = begin
+        x = q .* 2.0f0
+        for t in eachindex(y)
+            x .= x .* y[t] .+ q
+        end
+        sum(abs2, x)
+    end
+end
+@kernel scanned32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    seen = scan(y; init = q .* 2.0f0) do x, yt
+        next = 0.5f0 .* x .+ yt
+        (next, sum(abs2, next))
+    end
+    lp::Float32 = sum(seen)
+end
+
+# What was computed from the vector before the loop keeps the numbers from before.
+@kernel read_before(q::V, y::V) = begin
+    lp::Float64 = begin
+        a = 2 .* q
+        e = exp.(a)
+        for t in eachindex(y)
+            a .= a .* y[t] .+ 1.0
+        end
+        sum(log1p.(e)) + sum(a)
+    end
+end
+
 # --- a hidden Markov model whose states share one vector of log weights ---
 
 @kernel hmm_in_place(q::V, y::V, moves::M) = begin
@@ -244,6 +284,20 @@ end
     end
 end
 
+# In Julia the first pass writes into the memory of `x`, which `e` was made from.
+@kernel writes_into_the_start(q::V) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        a = x
+        for i in eachindex(a)
+            a[i] = 3.0
+            a = a .+ 0.0
+        end
+        sum(log1p.(e)) + sum(a)
+    end
+end
+
 # A column and a row of an active matrix, outside of any loop.
 @kernel columns_and_rows(q::M, y::V) = begin
     column = q[:, 2]
@@ -256,7 +310,7 @@ vectors_series(n) = [0.4 * sin(1.7k) + 0.3 for k in 1:n]
 vectors_moves(n) = [log((1 + (i == j) + i / 7) / n) for i in 1:n, j in 1:n]
 const VECTORS = [
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2)) for k in (VK.smooth, VK.last_only, VK.by_entry,
-        VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state) for active in (:q, :y)];
+        VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before) for active in (:q, :y)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
         for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_scan) for active in (:q, :y, :moves)]
 ]
@@ -326,33 +380,32 @@ end
     end
 end
 
-# The generated code reads a column through `view`. An older JavaScript printer has no
-# translation for that under a dot, and says so.
-@kernel VK_column(m::Matrix{Float64}) = begin
-    y = view(m, :, 1) .+ 1
-end
-const COLUMNS_IN_JS = try
-    ReactiveKernels.js_source(VK_column; name = :f)
-    true
-catch
-    false
-end
-
 @testset "vectors: JavaScript, $name" for name in (:smooth, :by_entry, :filled_up, :updated, :two_vectors, :in_one_arm)
-    g = gradient_kernel(getfield(VK, name); active = :q, want = :lp)
-    source = try
-        ReactiveKernels.js_source(g; name = :f)
-    catch
-        COLUMNS_IN_JS && rethrow()
-        nothing
-    end
-    if source === nothing
-        @test_broken false
-    elseif ReactiveKernelsJS.default_node() !== nothing
+    if ReactiveKernelsJS.default_node() !== nothing
+        g = gradient_kernel(getfield(VK, name); active = :q, want = :lp)
         args = (vectors_series(3), vectors_series(5) .- 0.2)
-        there = only(ReactiveKernels.js_run(source, :f, [args])).value
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
         here = prepare(g)(args...)
         @test first(there) ≈ first(here) && last(there) ≈ last(here)
+    end
+end
+
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "vectors: WebGPU, $name" for name in (:smooth32, :by_entry32, :updated32, :scanned32)
+    kernel, q, y = getfield(VK, name), Float32[0.3, -0.4, 0.2], Float32[0.5, 1, -2, 0.7]
+    wgsl_source(kernel, q, y)
+    g = gradient_kernel(kernel; active = :q, want = :lp)
+    source = wgsl_source(g, q, y)
+    if rk_wgsl_available(source)
+        for q in (q, Float32[1.5, 0, -1])
+            got = rk_wgsl_evaluate(source, (; q, y), 1)
+            value, slopes = prepare(g)(q, y)
+            @test all(iszero, got["failures"])
+            @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(got["q_bar"], slopes; rtol = 1e-4)
+        end
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
     end
 end
 
@@ -369,4 +422,5 @@ end
     @test occursin("hands on", message(VK.entry_of_carried))
     @test occursin("anew in every pass", message(VK.in_a_loop))
     @test message(VK.grows) != "nothing"
+    @test occursin("a write into `a`", message(VK.writes_into_the_start))
 end
