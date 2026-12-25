@@ -12,15 +12,24 @@ loops, and reads and writes of those buffers, and this module prints it.
 module ProceduresWGSL
 
 using ..Procedures, ..ProceduresDevice
-using ..ProceduresDevice: Arena
+using ..ProceduresDevice: Arena, THREW
+import ..Random123
+import ..random_fold, ..random_uniform, .._random_signed_uniform, .._random_index_candidate, .._random_unit
 
-export WGSLEmissionError, WGSLSource, wgsl_source
+export WGSLEmissionError, WGSLSource, WGSLPrecision, wgsl_source, wgsl_precision, WGSLRefusal, WGSLRefusals, wgsl_refusals
 
 include("storage.jl")
+include("words.jl")
 include("blocks.jl")
 include("simplify.jl")
 include("structure.jl")
 include("print.jl")
+include("pairs.jl")
 include("source.jl")
+include("lists.jl")
+include("refusals.jl")
+include("twin.jl")
+include("names.jl")
+include("precision.jl")
 
 end
