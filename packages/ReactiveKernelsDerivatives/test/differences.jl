@@ -17,6 +17,7 @@ function close_to(a, b; tolerance, size_of = largest_or_one)
     a, b = vec(a), vec(b)
     # An infinite entry is matched by itself alone, and says nothing about the size of the others.
     limit = tolerance .* size_of(ifelse.(isfinite.(b), b, zero.(b)))
+    size(limit) in ((), size(b)) && all(isfinite, limit) || error("`size_of` has to give a finite number, or one for each entry")
     all((a .== b) .| (isfinite.(b) .& (abs.(a .- b) .<= limit)))
 end
 
@@ -24,7 +25,8 @@ end
     like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance, size_of = largest_or_one)
 
 Compare the slopes `ours` with `true_ones`, known without Enzyme to the accuracy `known`,
-and with those of Enzyme, `theirs`, to `tolerance`. Each is a tuple with an array per input.
+and with those of Enzyme, `theirs`, to `tolerance`. Each is a tuple with an array per input,
+also for one input. The value needs a test of its own.
 
 Both limits are relative to `size_of(slopes)`, a number or one for each entry. The default
 is blind to a slope far below 1, or far below the largest in its array: 0 passes for 3e-30.
@@ -32,10 +34,14 @@ is blind to a slope far below 1, or far below the largest in its array: 0 passes
 below it, a true slope of 0 would allow no rounding at all.
 
 Registered Enzyme and `dogfood` do not get the same kernels wrong. Where the Enzyme of this
-run misses `true_ones`, the comparison with it counts as broken and a line says so. With an
-Enzyme that is right the same call is a `@test`, so the line and the broken check are gone.
+run misses `true_ones`, the comparison with it counts as broken and a line says so; ours
+is then shown to `known` alone. With an Enzyme that is right the same call is a `@test`, so
+the line and the broken check are gone.
 """
 function like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance, size_of = largest_or_one)
+    # Enzyme gives one slope of its shape for each input. Any other form is a mistake of the call, not Enzyme's.
+    form(slopes) = map(size, Tuple(slopes))
+    @test !isempty(true_ones) && form(theirs) == form(true_ones)
     near(a, b, tolerance) = length(a) == length(b) && all(close_to(x, y; tolerance, size_of) for (x, y) in zip(a, b))
     @test near(ours, true_ones, known)
     if near(theirs, true_ones, known)
