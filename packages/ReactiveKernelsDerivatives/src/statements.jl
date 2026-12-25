@@ -279,8 +279,7 @@ Base.show(io::IO, r::Record) = print(io, "(; ", join(r.names, ", "), ")")
 "In place of `/` in the reverse: by a fixed number it is written as a product."
 struct ByReciprocal end
 Base.show(io::IO, ::ByReciprocal) = print(io, "/")
-# `1 / y`, or `nothing` where `y` is no fixed number or the product could leave the number
-# range where the quotient does not.
+# `1 / y`, or `nothing` where `y` is no fixed number or `1 / y` is infinite or has lost digits.
 function reciprocal(T::Type, y)
     y isa Number && T <: AbstractFloat && !isone(y) || return nothing
     by = inv(T(y))

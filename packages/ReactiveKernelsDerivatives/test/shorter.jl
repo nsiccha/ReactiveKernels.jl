@@ -346,6 +346,13 @@ end
     lp::Float32 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 0.8f0) / 2
 end
 end
+module ShorterBare
+using ReactiveKernels
+@kernel roots(q::Vector{Float64}) = begin
+    v = sqrt.(q)
+    lp::Float64 = sum(v)
+end
+end
 module ShorterDot
 using ReactiveKernels
 using LinearAlgebra: dot
@@ -604,8 +611,9 @@ end
 end
 
 @testset "the last digits of such a slope" begin
-    # In units of `eps` of the sum of the absolute terms. With 5 to 300 sets of random rows
-    # each, up to 100,000 rows: at most 2.0 here, 2.1 with BLAS's `dot` as before, 12.9 for Enzyme.
+    # In units of `eps` of the sum of the absolute terms. With 30,000 sets of 100 random rows:
+    # mean 0.43 and 99 % of the sets below 1.33, 0.43 and 1.35 with BLAS's `dot` as before, 0.40
+    # and 1.27 for Enzyme. With 6,000 sets of 1,000 rows 0.53 and 1.71, 0.53 and 1.71, 0.49 and 1.64.
     q = [0.3, 0.8]
     g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{Float64}, y = Vector{Float64}))
     enzyme = ad_value_and_gradient_kernel(Shorter.straight_line, AutoEnzyme(); active = :q, want = :lp)
@@ -619,6 +627,39 @@ end
         @test off([sum(d), dot(d, x)]) <= 2.5
         @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
         @test isapprox(slopes, by_differences(p -> prepare(Shorter.straight_line)(p, x, y), q; h = 1e-3); rtol = 1e-7, atol = 1e-7)
+    end
+    # A single set says little, so many are compared by their mean and the mark that 99 % are below.
+    n, sets = 100, 3_000
+    any_number(i, k) = 4 * mod(sin(12.9898i + 78.233k) * 43758.5453, 1) - 2
+    f, theirs = prepare_nonallocating(g, q, zeros(n), zeros(n)), enzyme
+    errors = map(1:sets) do k
+        x, y = [any_number(i, k) for i in 1:n], [any_number(i, k + sets) for i in 1:n]
+        terms = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+        exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+        map(h -> Float64(maximum(abs.(last(h(q, x, y)) .- exact) ./ scale)) / eps(), (f, theirs))
+    end
+    ours, others = first.(errors), last.(errors)
+    mark(e) = sort(e)[ceil(Int, 0.99 * sets)]
+    @test sum(ours) / sets <= sum(others) / sets + 0.1
+    # From one draw of 3,000 sets to the next the mark moves by about 0.05.
+    @test mark(ours) <= mark(others) + 0.2
+end
+
+@testset "the last digits of a value that is a bare sum" begin
+    # It is added up in the loop over the entries, the kernel's own value after that loop. With
+    # 100 numbers the two differed in 46 % of 3,000 sets, with 3 and with 10 in none. The mean
+    # error with 100, 1,000 and 100,000 numbers was 0.36, 0.73 and 0.92 `eps`, 0.31, 0.66 and
+    # 0.24 for the kernel's own value and 0.34, 0.68 and 1.33 for Enzyme's.
+    g = gradient_kernel(ShorterBare.roots; active = :q)
+    for (n, sets, limit) in ((10, 20, 0), (100, 20, 3), (1000, 20, 4), (100_000, 5, 8))
+        f, kernel = prepare_nonallocating(g, ones(n)), prepare_nonallocating(ShorterBare.roots, ones(n); want = :lp)
+        for k in 1:sets
+            q = [5.1 + 5sin(0.7i * k + k) for i in 1:n]
+            (value, slopes), own, exact = f(q), kernel(q), sum(big, sqrt.(q))
+            @test abs(value - own) <= limit * eps() * own
+            @test abs(value - exact) <= max(limit, 3) * eps() * exact
+            @test isapprox(slopes, 0.5 ./ sqrt.(q); rtol = 1e-15)
+        end
     end
 end
 
