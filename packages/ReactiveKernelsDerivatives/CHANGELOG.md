@@ -73,8 +73,22 @@
 - A loop that is written in several attempts, because a running value changes its type
   or starts to depend on the inputs, keeps apart two functions of the same name that
   the kernel closes over: one could be called in place of the other.
+- A loop, a `zip`, a `scan` or a plate whose cells decide a branch may run over a part of
+  an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
+  comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
+  range of a loop.
+- `*(A)` of one matrix is `A` itself, as in Julia. A write into it afterwards was lost
+  under the other name, and value and gradient were wrong.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
+- **Changed:** the last digits of a gradient through a loop. Its sums are put together
+  in another order, with fused products. In three kernels, with 3, 20 and 1,000
+  steps, each entry is at most 64 units in the last place from the exact value, and
+  Enzyme's are about as far off. Where large terms cancel, it can be more with either.
+- **Changed:** `log1pexp` of one number beside its gradient, also written as
+  `log1p(exp(x))` or `log(1 + exp(x))`, takes one exponential for the value and the slope.
+  The value is no longer the one of `log1pexp` bit for bit. Between
+  -80 and 80 it is at most 2 units in the last place from the exact value.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also

@@ -21,6 +21,9 @@ for T in (Float64, Float32)
         @kernel $(named(:one_number))(q::$V, y::$V) = begin
             lp::$T = y[1] * q[1] - log1p(exp(q[1])) - log(exp(q[1]) + 1)
         end
+        @kernel $(named(:just_one))(q::$V) = begin
+            lp::$T = log1pexp(q[1])
+        end
         @kernel $(named(:by_name))(q::$V, y::$V) = begin
             lp::$T = sum(y .* q .- log1pexp.(q))
         end
@@ -122,6 +125,8 @@ end
     # Its loop is its own, and the exponential is written out in the loop.
     @test occursin(r"^(\w+ = )?log1pexp\.\(q\)$"m, text(of(:by_name)))
     @test occursin("_native_scalar_exp.(q)", text(of(:exp_too)))
+    # One number has no loop, and its value and its slope share the exponential.
+    @test length(collect(eachmatch(r"\b(_native_)?exp\(", text(of(:one_number))))) == 1
     wide = getglobal(Softplus, T === Float64 ? :wide_one : :wide_one32)
     value, slopes = prepare(of(:wide_one))(q, y)
     @test value isa Float64
@@ -219,6 +224,18 @@ end
             here = prepare(g)(q, y)
             @test first(there) ≈ first(here) && last(there) ≈ last(here)
         end
+    end
+end
+
+# Beside its slope the value is not the core's `log1pexp` bit for bit: both use one exponential.
+@testset "how far `log1pexp` of a number is off beside its slope, $T" for (T, name) in ((Float64, :just_one), (Float32, :just_one32))
+    ours = prepare(gradient_kernel(getglobal(Softplus, name); active = :q))
+    # The last two: next to the largest number whose exponential is finite, and to the smallest that has one.
+    for x in T[range(-80, 80; length = 2001); range(-1, 1; length = 1001); T === Float64 ? [700, -745] : [88, -100]]
+        value, slope = ours([x])
+        exact, exact_slope = setprecision(() -> (log1p(exp(big(x))), inv(1 + exp(-big(x)))), 256)
+        @test abs(value - exact) <= 2 * eps(T(exact)) && abs(only(slope) - exact_slope) <= 2 * eps(T(exact_slope))
+        @test abs(value - Softplus.log1pexp(x)) <= 3 * eps(value)
     end
 end
 

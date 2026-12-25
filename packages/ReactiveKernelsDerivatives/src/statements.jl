@@ -147,6 +147,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
     if b.forward
+        # One number: the value and the slope share an exponential.
+        f === log1pexp && !dotted && is_active(b, only(args)) && return softplus_number!(b, only(args); base)
         x = as_written ? nothing : as_the_core!(b, f, ref, args, dotted; base)
         x === nothing || return x
         is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; dotted, base)

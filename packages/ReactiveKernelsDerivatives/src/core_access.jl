@@ -180,6 +180,8 @@ behind it, so that ReactiveKernels has one table.
 function scalar_partials(f, result::Symbol, args::Vector{Any})
     # The table's `signbit` has no JavaScript.
     f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
+    # Nor has its `sech`.
+    f === tanh && return Any[:(1 / cosh($(only(args)))^2)]
     try
         partials = RK._pr_partials(f, result, args)
         # The table's is `NaN` for every power of 0.
