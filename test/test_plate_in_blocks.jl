@@ -1,4 +1,5 @@
-# A `plate` or `@node` in a `begin` block or a `let` that sets a name they read.
+# A `plate` or `@node` in a `begin` block or a `let` that sets a name they read, and a `plate` in code that its
+# statement does not run once: an arm of a branch, a loop, a function.
 using ReactiveKernels, Test
 
 module PlateInBlocks
@@ -112,4 +113,85 @@ end
     refused("f", :(begin f = v -> v * k; k = 2.0; sum(plate(x) do v; f(v) end) end))
     # A block inside of a call.
     refused("k", :(sum(begin k = 2.0; plate(x) do v; k * v end end)))
+end
+
+module PlateInBranches
+using ReactiveKernels
+const V = Vector{Float64}
+double(v) = 2v
+fails(v) = error("this cell must not run")
+@kernel arms(x::V, a::Float64) = begin
+    asked = a > 0 ? sum(plate(x) do v
+        w = v * a
+        w + 1.0
+    end) : 0.0
+    chain = if a > 2
+        sum(plate(x) do v
+            fails(v)
+        end)
+    elseif sum(plate(x, a) do v, b
+        v * b
+    end) > 5
+        k = 2.0
+        sum(plate(x) do v
+            v * k
+        end)
+    else
+        -1.0
+    end
+    both = a > 0 && sum(plate(x) do v
+        v * a
+    end) > 1
+end
+# The condition always runs, so its `plate` is one of the graph.
+@kernel condition(x::V, a::Float64) = begin
+    chosen = sum(plate(x) do v
+        v * a
+    end) > 0 ? sum(plate(x) do v
+        double(v)
+    end) : -1.0
+end
+@kernel turns(x::V, n::Int) = begin
+    total = let s = 0.0
+        for k in 1:n
+            s += sum(plate(x) do v
+                v * k
+            end)
+        end
+        s
+    end
+    list = [sum(plate(x) do v
+        v * k
+    end) for k in 1:n]
+end
+@kernel inside(x::V, a::Float64) = begin
+    y = plate(x) do v
+        v > 1 ? sum(plate(x) do u
+            u * v
+        end) : a
+    end
+end
+# A name that the code itself gives to something else.
+@kernel own(x::V, a::Float64) = begin
+    y = a > 0 ? (let plate = (f, z) -> -1.0
+        plate(x) do v
+            v
+        end
+    end) : 0.0
+end
+end
+
+@testset "a plate that its statement does not always run" begin
+    P, x = PlateInBranches, [1.0, 2.0]
+    results(k, args...) = [prepare(k; want)(args...) for want in k.want_names]
+    @test results(P.arms, x, 1.0) == [5.0, -1.0, true]
+    @test results(P.arms, x, 2.0) == [8.0, 6.0, true]
+    # The arm that is not taken does not run, nor does the condition behind one that holds.
+    @test results(P.arms, x, -1.0) == [0.0, -1.0, false]
+    @test_throws "must not run" prepare(P.arms; want = :chain)(x, 3.0)
+    @test results(P.condition, x, 1.0) == [6.0]
+    @test results(P.condition, x, -1.0) == [-1.0]
+    @test results(P.turns, x, 3) == [18.0, [3.0, 6.0, 9.0]]
+    @test results(P.inside, x, 7.0) == [[7.0, 6.0]]
+    @test results(P.own, x, 1.0) == [-1.0]
 end
