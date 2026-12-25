@@ -68,19 +68,18 @@ function times!(b::Builder, T::Type, c, p)
     p isa Number && p == -1 && return negative!(b, T, c)
     c isa Number && c == -1 && return negative!(b, T, p)
     (minus, c), (other, p) = unsigned(b, c), unsigned(b, p)
+    c, count = entries_behind(b, c, p)
     product = undone(b, T, c, p)
     product === nothing && (product = over_entries!(b, *, c, p))
+    count === nothing || (product = counted!(b, T, product, count))
     minus == other ? product : negative!(b, T, product)
 end
 # `(x / y) * y` is `x`, also where `y` is 0 or infinite and the product is `NaN`.
 # Where the value of the density is `NaN` too, its derivative can then be finite.
 function undone(b::Builder, T::Type, c, p)
     for (quotient, y) in ((c, p), (p, c))
-        s, count = made_by(b, quotient), nothing
-        s !== nothing && s.f === unless_empty && ((total, count) = s.args; s = made_by(b, total))
-        s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y || continue
-        x = floating!(b, T, s.args[1])
-        return count === nothing ? x : counted!(b, T, x, count)
+        s = made_by(b, quotient)
+        s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y && return floating!(b, T, s.args[1])
     end
     nothing
 end
@@ -116,7 +115,9 @@ end
 over!(b::Builder, T::Type, c::Number, y::Number) = literal(T, T(c) / T(y))
 function over!(b::Builder, T::Type, c, y)
     minus, x = unsigned(b, c)
+    x, count = entries_behind(b, x, y)
     quotient = over_entries!(b, /, x, floating!(b, T, y))
+    count === nothing || (quotient = counted!(b, T, quotient, count))
     minus ? negative!(b, T, quotient) : quotient
 end
 
@@ -377,6 +378,30 @@ function counted!(b::Builder, T::Type, c, count)
     c = write!(b, unless_empty, c isa Number ? T(c) : c, count)
     minus ? negative!(b, T, c) : c
 end
+
+# What comes from no entries is 0, whatever it meets later; any other 0 is an ordinary
+# number. The number `c` meets the number `p` here, which can be infinite: `(c, count)`,
+# with the check for no entries taken off `c`, as it belongs around what the two give.
+# `count` is `nothing` where `c` does not come from entries alone.
+function entries_behind(b::Builder, c, p)
+    p isa Symbol && is_number(b.types[p]) && is_number(atom_type(b, c)) || return c, nothing
+    s = made_by(b, c)
+    s !== nothing && s.f === unless_empty ? Tuple(s.args) : (c, counted_by(b, c))
+end
+
+# The number of entries that `c` is a sum over, times numbers in the source.
+function counted_by(b::Builder, c)
+    s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
+    s isa Statement && !s.dotted || return nothing
+    s.f in (sum, dot) && return write!(b, length, rows(b, last(s.args)))
+    s.f === unless_empty && return s.args[2]
+    s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args))
+    s.f in (*, /) && length(s.args) == 2 || return nothing
+    known(x) = x isa Number && isfinite(x) && !iszero(x)
+    x, y = s.args
+    known(y) ? counted_by(b, x) : s.f === (*) && known(x) ? counted_by(b, y) : nothing
+end
+
 # Whether it is by itself: a sum over these entries, or their number, times numbers in
 # the source. A factor that can be infinite makes it `NaN`, and so does a division by 0.
 zero_without_entries(b::Builder, c::Number, count) = iszero(c)
@@ -384,7 +409,9 @@ function zero_without_entries(b::Builder, c, count)
     c === count && return true
     s = get(b.definitions, c, nothing)
     s isa Statement && !s.dotted || return false
-    s.f in (sum, dot) && return rows(b, last(s.args)) === rows(b, only(b.definitions[count].args))
+    same_rows(x) = rows(b, x) === rows(b, only(b.definitions[count].args))
+    s.f in (sum, dot) && return same_rows(last(s.args))
+    s.f === unless_empty && return same_rows(only(b.definitions[s.args[2]].args))
     s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
     s.f in (*, /) && length(s.args) == 2 || return false
     known(x) = x isa Number && isfinite(x) && !iszero(x)
