@@ -48,9 +48,9 @@ such a way hands back what it wrote. As in Julia, a function is given the array 
 which a later argument may write into: `f(A, g!(A))`. A store through a view at an index
 vector, `v = view(A, ix); v .+= 1`, needs an index without repeats: in Julia the two
 places of a position that `ix` names twice are one entry, and the translated view has two.
-From 0.2.317 the module checks an index that is an input, or that the kernel computes,
+From 0.2.318 the module checks an index that is an input, or that the kernel computes,
 when it runs, and raises where a position comes twice. Before, it gave other values than
-Julia, without an error. A view that is only read is not checked. From 0.2.317 a
+Julia, without an error. A view that is only read is not checked. From 0.2.318 a
 wrapper such as `Diagonal(A)` is a second name of `A` too, which no statement can give a
 store: read it before the store into `A`, or wrap `copy(A)`. A function that calls itself is
 refused, as its translation has no end; write a loop.

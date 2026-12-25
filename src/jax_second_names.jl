@@ -1160,8 +1160,10 @@ end
 _jax_missed_keys(w) = Set{Any}((name, _jax_missed_key(m)) for (name, list) in w.state.missed for m in list)
 # `k => 1` for `k += 1` or `k = k + 1`, and `k => -1` for `k -= 2`; `nothing` for all else.
 function _jax_step(ex)
-    ex isa Expr && length(ex.args) == 2 && ex.args[1] isa Symbol || return nothing
+    ex isa Expr && length(ex.args) == 2 || return nothing
     k, by = ex.args
+    Meta.isexpr(k, :(::), 2) && (k = k.args[1])
+    k isa Symbol || return nothing
     head = ex.head === :(+=) ? :+ : ex.head === :(-=) ? :- : nothing
     if ex.head === :(=) && Meta.isexpr(by, :call, 3) && by.args[1] in (:+, :-) && by.args[2] === k
         head, by = by.args[1], by.args[3]

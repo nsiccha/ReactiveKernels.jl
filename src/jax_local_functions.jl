@@ -84,21 +84,29 @@ mutable struct _JaxFunctionsPass
     written::Dict{Int,Any}
     count::Int
     sources::Int
+    # The types that variables are declared with, the variable of each assignment in
+    # order, and, in the second walk, the type that an assignment is written with.
+    declared::Dict{_JaxVariable,Any}
+    assigned::Vector{_JaxVariable}
+    typed::Dict{Int,Any}
 end
-_JaxFunctionsPass(callee, host, memo, names, replaced = Dict{Int,Union{Int,String}}()) =
+_JaxFunctionsPass(callee, host, memo, names, replaced = Dict{Int,Union{Int,String}}(),
+                  typed = Dict{Int,Any}()) =
     _JaxFunctionsPass(callee, host, memo, names, 0, Int[], Int[], 0,
         Dict{_JaxVariable,Vector{_JaxFunctionValue}}(), _JaxVariableWrite[],
-        Dict{_JaxVariable,Vector{_JaxVariable}}(), _JaxFunctionUse[], replaced, Dict{Int,Any}(), 0, 0)
+        Dict{_JaxVariable,Vector{_JaxVariable}}(), _JaxFunctionUse[], replaced, Dict{Int,Any}(), 0, 0,
+        Dict{_JaxVariable,Any}(), _JaxVariable[], typed)
 
 const _JAX_REFUSED_FUNCTION = Symbol("@refused_function")
 
 # `source` with each local function written out where a variable it reads may have
-# changed since. `names` are the source's arguments; `host` says that it is translated
-# for `prepare_data`.
+# changed since, and with a declared type (`k::Int = v`) at every assignment to its
+# variable, which all convert in Julia: `k += 1` becomes `k::Int += 1`. `names` are the
+# source's arguments; `host` says that it is translated for `prepare_data`.
 function _jax_current_functions(source, names, callee, memo; host::Bool)
     source isa Expr || return source
     functions = _jax_function_names!(Set{Symbol}(), source)
-    isempty(functions) && return source
+    isempty(functions) && !_jax_declares_type(source) && return source
     walk(s) = _jax_functions!(s, source, _jax_scope_variables(s, _JaxVariables(
         n => _JaxVariable(n, Int[], nothing) for n in names), source))
     s = _JaxFunctionsPass(callee, host, memo, functions)
@@ -108,7 +116,25 @@ function _jax_current_functions(source, names, callee, memo; host::Bool)
         r = _jax_replaced_function(s, u)
         r === nothing || (replaced[k] = r)
     end
-    isempty(replaced) ? source : walk(_JaxFunctionsPass(callee, host, memo, functions, replaced))
+    typed = Dict{Int,Any}(k => s.declared[v] for (k, v) in enumerate(s.assigned) if haskey(s.declared, v))
+    isempty(replaced) && isempty(typed) ? source :
+        walk(_JaxFunctionsPass(callee, host, memo, functions, replaced, typed))
+end
+
+# Whether `ex` declares the type of a local somewhere, `k::Int = v` or `local k::Int`.
+_jax_typed_name(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol
+function _jax_declares_type(ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    target(a) = _jax_typed_name(a) || Meta.isexpr(a, (:tuple, :parameters)) && any(target, a.args)
+    ex.head === :local && any(target, ex.args) ||
+        (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && target(ex.args[1]) ||
+        any(_jax_declares_type, ex.args)
+end
+# The target of an assignment to `v`, with the type that `v` is declared with.
+function _jax_typed_target!(s, target, v)
+    push!(s.assigned, v)
+    _jax_typed_name(target) && (s.declared[v] = target.args[2]; return target)
+    haskey(s.typed, length(s.assigned)) ? Expr(:(::), target, s.typed[length(s.assigned)]) : target
 end
 
 # The names that are given a function somewhere in `ex`, under any of their names.
@@ -245,6 +271,7 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
     elseif (head === :(=) || haskey(_JAX_UPDATING, head) || _jax_dotted_store(ex)) && length(ex.args) == 2
         return _jax_function_assignment!(s, ex, variables, variables)
     elseif head === :local
+        _each(a -> _jax_typed_name(a) && (s.declared[variables[a.args[1]]] = a.args[2]), ex.args)
         return _jax_with_args(ex, Any[Meta.isexpr(a, :(=), 2) ? walk(a) : a for a in ex.args])
     elseif head in (:tuple, :parameters)
         return _jax_with_args(ex, Any[Meta.isexpr(a, (:(=), :kw), 2) ?
@@ -346,6 +373,7 @@ function _jax_function_assignment!(s, ex, around, variables)
             now = _jax_moment(s)
             name in s.names && (value = _jax_unknown_function(s, now, held))
         end
+        lhs = _jax_typed_target!(s, lhs, v)
         value === nothing || push!(get!(() -> _JaxFunctionValue[], s.values, v), value)
         _jax_note_write!(s, v, :value, now)
         _jax_share!(variables, name, ex.args[2])
@@ -357,11 +385,13 @@ function _jax_function_assignment!(s, ex, around, variables)
     _jax_with_args(ex, Any[lhs, rhs])
 end
 function _jax_function_target!(s, target, variables, dotted)
-    if target isa Symbol
-        haskey(variables, target) || return target
-        v, now = variables[target], _jax_moment(s)
-        target in s.names && push!(get!(() -> _JaxFunctionValue[], s.values, v), _jax_unknown_function(s, now, ()))
+    name = _jax_typed_name(target) ? target.args[1] : target
+    if name isa Symbol
+        haskey(variables, name) || return target
+        v, now = variables[name], _jax_moment(s)
+        name in s.names && push!(get!(() -> _JaxFunctionValue[], s.values, v), _jax_unknown_function(s, now, ()))
         _jax_note_write!(s, v, dotted ? :whole : :value, now)
+        return dotted ? target : _jax_typed_target!(s, target, v)
     elseif Meta.isexpr(target, :(::))
         return _jax_with_args(target, Any[_jax_function_target!(s, target.args[1], variables, dotted); target.args[2:end]])
     elseif Meta.isexpr(target, (:tuple, :parameters))

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.317
+## 0.2.318
 
 - **Fixed, wrong results:** in `jax_source`, a store through a view at an index vector,
   `v = view(a, ix); v .+= 1` or `@views a[ix] .+= 1`, checks when the module runs that
@@ -44,6 +44,48 @@ are recorded in the git history only.
   an error when it ran. With a length that the source does not write, it is refused: write
   `[a for _ in 1:n]`. A function that calls itself is refused with a message, instead of a
   `StackOverflowError`.
+
+## 0.2.317
+
+- **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one
+  or an error. Export a module again to get this.
+  - A row number outside a list of rows raises. `x[4]` of three rows gave the numbers of
+    another row, in the value and in the gradient.
+  - A local with a declared type converts every value it is given: `k::Int = 0.5` raises, and
+    `a::Float32 = x` rounds. So do the entries of `Int[a, b]` and of a typed comprehension.
+  - `sum` and `prod` of a generator without elements raise, as `sum(x[i] for i in 1:0)` does in
+    Julia. They gave 0 and 1. With `init` they give `init`.
+  - `prepare_data` checks the number of axes of an input that it does not return. A vector given
+    for a matrix of which it needs only `sum(M)` gave a number.
+- **Fixed, an error for a valid program:** `reduce(vcat, cells)` over rows that an index selects
+  (`x[i]` for `i` in `which`) raised unless they had as many entries as the whole input.
+- `prepare_data` finds where the entries of joined rows are, also for rows whose lengths follow
+  from several inputs. The module searched for them at every call.
+- A branch on data runs only the arm that each cell takes also where the condition has a name,
+  `censored = y <= lo`.
+- `prepare_data` computes the data-only part of a statement or of a plate's cell that also reads
+  a parameter, such as `loggamma.(y .+ 1)` in a Poisson likelihood. The functions computed it at
+  every call. The part is one more input of theirs, `total_data1` for a statement `total = ...`,
+  which `prepare_data` returns with the others.
+- A plate over rows of different lengths that sums an inner plate runs only the entries that
+  exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
+  statement made every row as long as the longest.
+- **Fixed:** with JAX 0.12.2, which removed Pallas' Triton backend, a module of `jax_source` ran
+  every ODE solve in Diffrax without saying so. On a CPU, Float32 solves of `rk_ode_rk45_tol` run
+  one by one again, which they need for very short steps. On a CUDA device the module now warns:
+  solves there run in Diffrax, which is slower. JAX 0.12.1 still has the backend.
+- **Faster** modules of `jax_source`. Export a module again to get this.
+  - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
+    `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
+    with the square of the length: with 20,000 steps it took 61 ms and takes 0.05.
+  - `prepare_data` lays out a list of data matrices for a plate that multiplies each of them,
+    `X * beta`, if they have one number of columns. Every call looked up all their entries.
+  - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
+    vmapped chains) run one by one instead of in Diffrax's joint loop. For 64 solves with 4 states
+    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. With 5 cells and 64 chains, 2
+    states, the gradient took 30 ms and takes 13. The last digits can change, and compiling takes
+    longer. So systems with more than 300 numbers, states times (1 + states +
+    inputs), stay in Diffrax, and `RK_JAX_ODE_KERNEL=off` keeps all of them there.
 
 ## 0.2.316
 

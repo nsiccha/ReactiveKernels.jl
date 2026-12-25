@@ -24,7 +24,7 @@ end
     s
 end
 @kernel sliced(q::Float64, x::Vector{Float64}, n::Int) = begin
-    total = q * sum(x[1:n])
+    total = sum(q .* x[1:n])
     total
 end
 @kernel allocated(q::Float64, n::Int) = begin
@@ -61,14 +61,14 @@ end
 # One key traced, another static: each prepared scalar is classified by its
 # own uses.
 @kernel mixed(q::Float64, x::Vector{Float64}, n::Int, m::Int) = begin
-    total = q * n + q * sum(x[1:m])
+    total = q * n + sum(q .* x[1:m])
     total
 end
 # Two functions of one module share `prepare_data`: a scalar one of them needs
 # while tracing is a `StaticInt` for both.
 @kernel two_uses(q::Float64, x::Vector{Float64}, n::Int) = begin
     a = q * n
-    b = q * sum(x[1:n])
+    b = sum(q .* x[1:n])
     total = a + b
     total
 end
