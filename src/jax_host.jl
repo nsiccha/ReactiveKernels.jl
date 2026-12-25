@@ -146,25 +146,47 @@ function _host_entries(code::AbstractString)
     start <= inner && push!(entries, strip(SubString(code, start, inner)))
     map(e -> replace(e, r"^(\"[^\"]*\"\s*:|[A-Za-z_][A-Za-z_0-9]*=)\s*" => ""), entries)
 end
-# The names of this frame's arrays that `code` is, or holds as a record or vector.
-function _host_held_names!(names, h::_HostState, code::AbstractString)
+# The element and the `for` clauses of a comprehension, or `nothing` for any other `code`.
+function _host_comprehension(code::AbstractString)
+    startswith(code, "[") || return nothing
+    depth, quoted = 0, false
+    for i in eachindex(code)
+        c = code[i]
+        c == '"' && (quoted = !quoted)
+        quoted && continue
+        depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0
+        depth == 0 && return nothing
+        depth == 1 && startswith(SubString(code, i), " for ") || continue
+        return (SubString(code, 2, prevind(code, i)), SubString(code, i + 5, prevind(code, lastindex(code))))
+    end
+    nothing
+end
+# The names of this frame's arrays that `code` is, or holds as a record or vector. With
+# `entries`, only what it holds: `append!(rows, more)` puts the entries of `more` there.
+function _host_held_names!(names, h::_HostState, code::AbstractString; entries::Bool = false)
     # A growing vector is put there as the array of its entries (`_host_read`).
     alone = match(r"^(?:np\.asarray\(([A-Za-z_][A-Za-z_0-9]*)(?:, dtype=[A-Za-z_0-9.]+)?\)|([A-Za-z_][A-Za-z_0-9]*))$", code)
     if alone !== nothing
         name = String(something(alone[1], alone[2]))
-        name in h.frame && push!(names, name)
+        entries ? _host_held_by!(names, h, name) : name in h.frame && push!(names, name)
         return names
     end
-    # `[q for q in rows]` holds what `rows` does.
-    each = match(r"^\[([A-Za-z_][A-Za-z_0-9]*) for (.*)\]$", code)
-    each === nothing ? _each(e -> _host_held_names!(names, h, e), _host_entries(code)) :
-        _each(m -> m in h.frame && push!(names, String(m)), _py_names(each[2]))
+    # `[(q, v) for q in rows]` holds `v` and what `rows` does, and not `rows` itself.
+    made = _host_comprehension(code)
+    if made === nothing
+        _each(e -> _host_held_names!(names, h, e), _host_entries(code))
+    else
+        _host_held_names!(names, h, made[1])
+        _each(m -> _host_held_by!(names, h, m), _py_names(made[2]))
+    end
     names
 end
-# `v` was put into the record or vector `name`, or is what it is made of now.
-function _host_note_held!(h::_HostState, name::AbstractString, v::_PyVal)
-    _jax_is_scalar(v.T) && return
-    for item in _host_held_names!(Set{String}(), h, v.code)
+_host_held_by!(names, h::_HostState, name) = union!(names, String[i for (n, i) in h.holds if n == name])
+# `v` was put into the record or vector `name` of type `T`, or is what it is made of now. A
+# vector or a set of numbers holds no array: `append!(name, v)` and `name[1:2] = v` copy.
+function _host_note_held!(h::_HostState, name::AbstractString, @nospecialize(T), v::_PyVal; entries::Bool = false)
+    (_jax_is_scalar(v.T) || _host_is_numeric_array(T) || T isa Type && T <: AbstractSet{<:Number}) && return
+    for item in _host_held_names!(Set{String}(), h, v.code; entries)
         item == name && continue
         push!(h.holds, (name, item))
         union!(h.holds, [(String(name), i) for (n, i) in h.holds if n == item])
@@ -510,7 +532,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     if name != v.code
         _jax_emit!(ctx, name * " = " * v.code)
         _host_share!(h, name, any(l -> l.code == v.code, values(ctx.locals)) ? v.code : nothing)
-        _host_is_numeric_array(v.T) || _host_note_held!(h, name, v)
+        _host_note_held!(h, name, v.T, v)
     end
     listed ? push!(h.lists, name) : delete!(h.lists, name)
     !listed && v.code in h.maybe ? push!(h.maybe, name) : delete!(h.maybe, name)
@@ -582,6 +604,7 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
         length(lhs.args) == 2 || _jax_error("a dictionary key of several indices", _jax_where(ctx))
         key = _jax_expr(ctx, lhs.args[2])
         _jax_emit!(ctx, target.code * "[" * key.code * "] = " * v.code)
+        _host_note_held!(ctx.host, target.code, target.T, v)
         return
     end
     target = _host_own!(ctx, s)
@@ -589,7 +612,7 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     startswith(indexed.code, target.code * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
     _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, target, v).code)
-    _host_note_held!(ctx.host, target.code, v)
+    _host_note_held!(ctx.host, target.code, target.T, v)
     # An array of rows takes a copy of the row, a list the row itself.
     isempty(ctx.host.missed) || !_host_rows(target.T) || _host_row_list(ctx.host, target.code) ||
         _each(m -> push!(ctx.host.apart, (target.code, String(m))), _py_names(v.code))
@@ -1641,7 +1664,7 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
                  ".update(" * _host_set_keys(ctx, v) * ")") :
                 (f === push! ? ".append(" : ".extend(") * v.code * ")"
             _jax_emit!(ctx, _py_atom(c.code) * code)
-            _host_note_held!(ctx.host, c.code, v)
+            _host_note_held!(ctx.host, c.code, c.T, v; entries = f === append!)
             isempty(ctx.host.missed) || !_host_rows(c.T) || !_host_stacks(v.code) ||
                 _each(m -> push!(ctx.host.apart, (c.code, String(m))), _py_names(v.code))
         end
