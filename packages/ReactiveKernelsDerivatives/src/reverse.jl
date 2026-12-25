@@ -207,6 +207,7 @@ function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
     if w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+        x in w.inside.shadows.handed_on && refuse("the gradient of `", x, "` handed back twice")
         push!(w.inside.shadows.handed_on, x)
         whole = Any[w.inside.shadows.names[x]; whole]
     end
@@ -232,13 +233,14 @@ has_cotangent(w::Sweep, x) = haskey(w.whole, x) || haskey(w.entries, x) ||
     w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
 
 function backwards!(w::Sweep, steps)
+    known = Set{Symbol}(s.name for s in steps if s isa Known)
     for s in Iterators.reverse(steps)
         before = length(w.b.steps)
         if s isa Choice
             any(n -> has_cotangent(w, n), s.names) && hand_back!(w, s)
         elseif s isa Known
             hand_back!(w, s)
-        elseif s isa Statement && s.name in w.b.active
+        elseif s isa Statement && s.name in w.b.active && !(s.name in known)
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
         elseif s isa Union{Region,Loop,Store}
