@@ -3081,9 +3081,11 @@ function _jax_entry_axis_extent(c::_PyVal)
 end
 # Whether a collection's `extent` holds lengths inside each entry: one row
 # length per entry of a ragged vector of vectors, or a lengths tree per
-# record of a vector of records with padded fields.
+# record of a vector of records with padded fields. Without a record layout,
+# the extent of records that have no such field is their number (`rows[mask]`).
 _jax_entry_lengths(c::_PyVal) = !isempty(c.extent) && _jax_is_array(c.T) &&
-    ((_jax_ragged(c.T) && !_jax_outer_rows(c)) || _jax_is_tuple(eltype(c.T)))
+    ((_jax_ragged(c.T) && !_jax_outer_rows(c)) ||
+     _jax_is_tuple(eltype(c.T)) && (c.origin isa _JaxRecordLayout || _jax_padded_fields(c) != 0))
 
 const _jax_desugar_do = Emission.desugar_do
 
@@ -5091,7 +5093,8 @@ function _jax_range_ends(ctx::_JaxContext, iter)
                                               _jax_where(ctx))
             # Lengths inside the entries (a ragged vector's rows, a record
             # vector's fields) do not pad the vector itself.
-            hi = _jax_outer_rows(x) || _jax_entry_lengths(x) || x.origin isa _JaxRecordLayout ?
+            hi = _jax_outer_rows(x) || _jax_entry_lengths(x) || x.origin isa _JaxRecordLayout ||
+                 !isempty(x.extent) && _jax_is_tuple(eltype(x.T)) ?
                 _jax_function_call(ctx, length, [x]) :
                 isempty(x.extent) ? _PyVal(_py_atom(x.code) * ".shape[0]", Int, true) :
                 _PyVal(x.extent, Int, false, "", _py_atom(x.code) * ".shape[0]")

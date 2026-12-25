@@ -83,8 +83,10 @@ the column count against the length of `w` and returns one value per row.
 An `if` or a loop can give a vector another length, as in
 `if c; v = v[v .> 1]; end` or `v = if c; x[x .> 1]; else; x; end`. It then returns that
 length beside the entries. The vector can be in a tuple or a list. JAX has the gradient,
-except of a `while`. A vector of tuples or records, a list of lists, or a matrix that is
-then padded along another axis raises `JAXEmissionError`.
+except of a `while`. A list of lists, or a matrix that is then padded along another axis,
+raises `JAXEmissionError`. So does a vector of tuples or records, except as the value of
+an `if` that assigns nothing else, `r = c ? rows[mask] : rows`, where `rows` holds
+records of numbers.
 
 ## Loops with independent steps
 

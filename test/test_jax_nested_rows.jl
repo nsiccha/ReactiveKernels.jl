@@ -272,6 +272,64 @@ end
     end
 end
 
+# `map` over selected rows, and a conditional whose arms are such rows. The number of rows was
+# taken for lengths inside each row, or a row's vectors lost theirs, which ended in a Python
+# error or, where both arms select rows or a row has two vectors, in another value.
+const Flat = @NamedTuple{a::Float64, b::Float64}
+const Late = @NamedTuple{y::Float64, t::Vector{Float64}}
+const Two = @NamedTuple{t::Vector{Float64}, u::Vector{Float64}}
+@traceable row_value(r::Flat, x) = x * r.a + r.b
+@traceable row_value(r::Union{Series,Late}, x) = x * sum(r.t) + r.y + 0.1 * length(r.t)
+@traceable row_value(r::Two, x) = x * sum(r.t) + 3.0 * sum(r.u) + 0.1 * length(r.t) + 0.01 * length(r.u)
+@traceable function read_rows(r, x)
+    s = x * length(r) + 5.0 * sum(map(v -> row_value(v, x), r)) + 7.0 * sum(row_value(v, x) for v in r; init = 0.0)
+    for v in r
+        s = 0.5s + row_value(v, x)
+    end
+    s
+end
+const VECTORS = ([1.0], [2.0, 3.0, 5.0], Float64[], [7.0, 11.0])
+const SELECTED_ROWS = (; flat = Flat[(a = 1.0k, b = 2.0^k) for k in 1:4],
+    series = Series[(t = VECTORS[k], y = 2.0^k) for k in 1:4], late = Late[(y = 2.0^k, t = VECTORS[k]) for k in 1:4],
+    two = Two[(t = VECTORS[k], u = VECTORS[5-k]) for k in 1:4],
+    # As many rows as vectors in a row, so that one count can pass for the other.
+    pair = Two[(t = VECTORS[k], u = VECTORS[5-k]) for k in 2:3])
+const SELECTIONS = [
+    (:flat, :mask, above(0.65)),
+    (:flat, :mask_or_all, :(x > 0.5 ? $(above(1.0)) : rows)),
+    (:flat, :all_or_mask, :(x > 0.5 ? rows : $(above(0.5)))),
+    (:flat, :two_masks, :(x > 0.5 ? $(above(1.0)) : $(above(0.5)))),
+    (:flat, :none_or_all, :(x > 0.5 ? $(above(3.0)) : rows)),
+    # Two rows are stored in one arm, and four in the other.
+    (:flat, :mask_or_two, :(x > 0.5 ? $(above(1.0)) : rows[[2, 1]])),
+    [(kind, :order_or_all, :(x > 0.5 ? rows[[4, 3, 2, 1]] : rows)) for kind in (:flat, :series, :late, :two)]...,
+    (:pair, :order_or_all, :(x > 0.5 ? rows[[2, 1]] : rows)),
+]
+for (kind, form, body) in SELECTIONS
+    @eval @kernel $(Symbol(:selection_, form, :_, kind))(x::Float64, rows::$(typeof(SELECTED_ROWS[kind]))) = begin
+        total = let r = $body; read_rows(r, x) end
+    end
+end
+
+@testset "jax_source: `map` and conditionals over selected rows" begin
+    if rk_jax_available()
+        cases = [(; kind, form, x, k, src = jax_source(k; have = (:x, :rows), want = :total, data = (:rows,)))
+                 for (kind, form, _) in SELECTIONS for k in (getfield(@__MODULE__, Symbol(:selection_, form, :_, kind)),)
+                 for x in (0.7, 0.3)]
+        got = rk_jax_evaluate_cases([(; c.src, args = (c.x, python(SELECTED_ROWS[c.kind])), grad = true, prepare = true) for c in cases])
+        @testset "$(c.form), $(c.kind), x = $(c.x)" for (c, g) in zip(cases, got)
+            f, rows = prepare(c.k; have = (:x, :rows), want = :total), SELECTED_ROWS[c.kind]
+            @test !haskey(g, :error)
+            haskey(g, :error) && (@info "failed" c.form c.kind c.x g.error; continue)
+            @test g.value ≈ f(c.x, rows) rtol = 1e-12
+            # Near these `x` every total is at most quadratic in it.
+            @test g.grad ≈ (f(c.x + 1e-3, rows) - f(c.x - 1e-3, rows)) / 2e-3 rtol = 1e-9 atol = 1e-9
+        end
+    else
+        @test_skip "RK_JAX_PYTHON names no Python with jax"
+    end
+end
+
 # A vector inside a record of the row: `prepare_data` returns the list of such rows.
 const Deep = @NamedTuple{a::Int, inner::@NamedTuple{p::Vector{Float64}, q::Float64}}
 @traceable deep_value(r, x) = x * r.a + sum(r.inner.p) * r.inner.q
