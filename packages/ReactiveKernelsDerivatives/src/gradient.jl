@@ -28,7 +28,8 @@ and a vector or a matrix, reads such as `effect[group]`, branches, tuples and na
 tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
 kernel calls, plates and `for` loops.
 
-- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
+- **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
+  or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
   carry numbers from one pass to the next and write into arrays that their statement
   makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
   that of a `scan`, whose carry and output are numbers.

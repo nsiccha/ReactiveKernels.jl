@@ -616,7 +616,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
     known = Set{Symbol}((l.position,))
     steps, kept = Any[], Tuple{Symbol,Symbol}[]
     function runs_again(s::Statement)
-        s.f === getindex && return stays_readable(w, s)
+        (s.f === getindex || s.f === view) && return stays_readable(w, s)
         any(f -> f === s.f, (length, size, eachindex, firstindex, lastindex)) && return true
         cheap = s.f isa Type || any(f -> f === s.f, AGAIN) || s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3 ||
             any(f -> f === s.f, AGAIN_WHOLE) && all(a -> atom_type(b, a) <: Integer, s.args)

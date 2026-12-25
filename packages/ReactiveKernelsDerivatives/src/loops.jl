@@ -434,6 +434,7 @@ How many entries the vector or range `each` has, and `entry(builder, k, base)`,
 which writes the entry at the position `k`.
 """
 function each_entry!(b::Builder, each)
+    columns_in(b, each) === nothing || return each_column!(b, each)
     T = atom_type(b, each)
     T <: AbstractVector && isconcretetype(T) && eltype(T) <: Number || refuse("a loop over a ", T)
     d = each isa Symbol ? get(b.definitions, each, nothing) : nothing
