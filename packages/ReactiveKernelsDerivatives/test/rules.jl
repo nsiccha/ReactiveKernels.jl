@@ -48,6 +48,7 @@ end
 @testset "rules: with counts, $(M.T), $K" for M in (In64, In32), K in (Int, Int32, UInt8)
     for q in (M.T[0.5, 1.25], M.T[3.5, 0.25])
         foreach(k -> compare(M.rising_of_all, q, k), (K[0, 3], K[40, 1]))
+        foreach(k -> compare(M.long_argument, q, k), (K[0, 3], K[40, 1]))
         foreach(k -> compare(M.one_shape, q, k), (K[2, 5], K[0, 7]))
         compare(M.by_index, q, K[2, 1, 2, 2])
         K === Int && foreach(k -> compare(M.rising, q, k), (0, 3, 40))
@@ -93,8 +94,8 @@ function on_device(kernel, q::V, data) where {T,V<:Vector{T}}
     @test bytes(m, numbers, results, inputs) == 0
     results[1][1], results[2][:, 1]
 end
-@testset "rules: other targets, $name" for name in (NUMBERS..., :gammas_of_all, :rising_of_all, :one_shape)
-    data = name in (:rising_of_all, :one_shape) ? [3, 0] : [0.75, 0.5]
+@testset "rules: other targets, $name" for name in (NUMBERS..., :gammas_of_all, :rising_of_all, :long_argument, :one_shape)
+    data = name in (:rising_of_all, :long_argument, :one_shape) ? [3, 0] : [0.75, 0.5]
     kernel, q = getglobal(In64, name), [0.5, 1.25]
     value, slope = prepare(slope_of(kernel, data))(q, data)
     close((v, s)) = isapprox(v, value; rtol = 16eps()) && isapprox(s, slope; rtol = 32eps())

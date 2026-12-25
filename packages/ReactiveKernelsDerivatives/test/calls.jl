@@ -1,0 +1,422 @@
+# Called functions, owned rules and the laws of ReactiveKernelsDistributionKernels.
+# Each gradient against Enzyme and against a central difference.
+
+module Calls
+using ReactiveKernels, ReactiveKernelsDerivatives, Test
+using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+using DifferentiationInterface: AutoEnzyme
+import Enzyme, MutatingFunctions, ReactiveKernelsJS
+
+module In64
+const T = Float64
+include("calling.jl")
+end
+module In32
+const T = Float32
+include("calling.jl")
+end
+module Laws
+include("laws.jl")
+end
+
+central(f, x::Vector; step = cbrt(eps())) = map(eachindex(x)) do i
+    h = step * max(1, abs(x[i]))
+    up, down = copy(x), copy(x)
+    up[i] += h
+    down[i] -= h
+    (f(up) - f(down)) / (up[i] - down[i])
+end
+function compare(kernel, q::Vector{T}, data...; step = cbrt(eps())) where {T}
+    value, given = prepare(gradient_kernel(kernel; active = :q))(q, data...)
+    theirs, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
+    @test typeof(value) === typeof(theirs) && given isa Vector{T}
+    @test value ≈ theirs rtol = 16eps(T)
+    @test given ≈ expected rtol = 64eps(T) atol = 64eps(T)
+    density = prepare(kernel)
+    T === Float64 && @test given ≈ central(x -> density(x, data...), q; step) rtol = 1e-6 atol = 1e-9
+end
+
+allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+
+@testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
+        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :text_of_an_error, :read_from_the_data, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
+        :calls_a_kernel, :of_a_value, :of_a_closure, :of_a_reference)
+    # A step that a value rounded to 32 bits still shows.
+    step = name === :converted_result ? 2.0^-7 : cbrt(eps())
+    foreach(q -> compare(getglobal(M, name), q, M.T[0.75, -0.5]; step), (M.T[0.5, 1.25], M.T[1.5, 0.25]))
+end
+
+@testset "calls: the method for the types it is written for" begin
+    chosen(k) = prepare(gradient_kernel(In64.chooses; active = :q, types = (; k = typeof(k))); want = :q_bar)([0.5, 1.0], k)
+    @test chosen(3.0) == [3.0, 0.0]
+    @test chosen(Int32(3)) == [9.0, 0.0]
+end
+
+# One call of a gradient in the form that runs on a GPU, and what a second one allocates.
+@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+function on_device(g, q::V, y::Y) where {V,Y}
+    once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :y => Y], outputs = (:lp, :slope),
+        body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :y))])
+    p = update_in_place(once)
+    m = prepare_device(p, 1; storage = storage_needed(p, q, y))
+    results, inputs = (zeros(1), zeros(length(q), 1)), (reshape(q, :, 1), y isa Number ? [y] : reshape(y, :, 1))
+    numbers = [-1]
+    @test all(iszero, launch!(m, numbers, results, inputs))
+    bytes(m, numbers, results, inputs)
+    @test bytes(m, numbers, results, inputs) == 0
+    results[1][1], results[2][:, 1]
+end
+@testset "calls: other targets, $name" for (name, M, y) in ((:lowered, In64, [0.75, -0.5]), (:tuple_result, In64, [0.75, -0.5]),
+        (:whole_arrays, In64, [0.75, -0.5]), (:dotted_helper, In64, [0.75, -0.5]), (:calls_a_kernel, In64, [0.75, -0.5]),
+        (:of_normal, Laws, 0.5), (:of_poisson_log_rate, Laws, 3), (:of_binomial_logit, Laws, 3))
+    g, q = gradient_kernel(getglobal(M, name); active = :q), [1.5, 0.75]
+    value, slope = prepare(g)(q, y)
+    close((v, s)) = isapprox(v, value; rtol = 8eps()) && isapprox(s, slope; rtol = 16eps())
+    @test close(on_device(g, q, y))
+    ReactiveKernelsJS.default_node() === nothing ||
+        @test close(only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value)
+end
+
+@testset "calls: no entry, no call, $(M.T)" for M in (In64, In32)
+    slope = prepare(gradient_kernel(M.only_for_entries; active = :q))
+    @test slope(M.T[], M.T[-1]) == (0, M.T[])
+    @test_throws DomainError slope(M.T[2], M.T[-1])
+    compare(M.only_for_entries, M.T[1.5, 1.25], M.T[0.75, 0.5])
+end
+
+@testset "calls in the cells of a plate: $name, $(M.T)" for M in (In64, In32), name in (:recorded_in_cells,
+        :shared_in_cells, :branch_in_cells, :array_in_cells, :tuple_in_cells, :only_for_cells, :keywords_in_cells)
+    kernel = getglobal(M, name)
+    for y in (M.T[0.75, -0.5, 1.5], M.T[0.75], M.T[]), q in (M.T[0.5, 1.25], M.T[1.5, 0.25])
+        compare(kernel, q, y)
+        reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, y)
+        @test last(reused(q, y)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, y)) rtol = 64eps(M.T)
+        @test allocated(reused, q, y) == 0
+    end
+end
+@testset "calls in the cells of a plate: a scale that throws" begin
+    slope = prepare(gradient_kernel(In64.only_for_cells; active = :q))
+    @test slope([0.5, -1.0], Float64[]) == (0.0, [0.0, 0.0])
+    @test_throws DomainError slope([0.5, -1.0], [1.0])
+end
+@testset "calls in the cells of a plate: places of type $K" for K in (Int, Int32, UInt8)
+    slope = prepare(gradient_kernel(In64.places_in_cells; active = :q, types = (; k = Vector{K})))
+    density = prepare(In64.places_in_cells)
+    for k in (K[1, 3, 3, 2], K[3], K[]), q in ([0.5, 1.25, -0.5],)
+        @test last(slope(q, k)) ≈ central(x -> density(x, k), q) rtol = 1e-6 atol = 1e-9
+    end
+end
+
+@testset "calls: bits of the data" begin
+    # Enzyme does not compile this one.
+    k = collect(reinterpret(Int, [1.5, -0.25]))
+    q = [0.5, 1.25]
+    @test prepare(gradient_kernel(In64.bits_of_the_data; active = :q))(q, k) == (prepare(In64.bits_of_the_data)(q, k), [3.0, -0.25])
+end
+
+# A whole number that is made from the bits of a number, and one that is not.
+module Whole
+bits(x) = reinterpret(Int64, x)
+as_bits(::Type{I}, x) where {I} = reinterpret(I, x)
+by_a_parameter(x, ::Val{I}) where {I} = round(Int, Float64(as_bits(I, x)))
+in_a_branch(x) = x > 0 ? bits(x) & 7 : 0
+@noinline apart(x) = bits(x) + 1
+through_a_call(x) = apart(x) - 1
+@noinline put!(v, x) = (v[1] = bits(x); nothing)
+through_an_array(x) = (v = [0]; put!(v, x); v[1])
+comes_back(x, n) = n == 0 ? bits(x) : comes_back(x, n - 1)
+of_an_array(x) = reinterpret(Int64, x)[1]
+in_a_tuple(x) = last((x, bits(x)))
+struct Halves
+    low::UInt32
+    high::UInt32
+end
+as_a_tuple(x) = reinterpret(Tuple{UInt32,UInt32}, x)
+as_bytes(x) = reinterpret(NTuple{8,UInt8}, x)
+as_a_struct(x) = reinterpret(Halves, x)
+as_a_named_tuple(x) = reinterpret(@NamedTuple{low::UInt32, high::UInt32}, x)
+through_a_pointer(x) = (r = Ref(x); GC.@preserve r unsafe_load(Ptr{Tuple{UInt32,UInt32}}(pointer_from_objref(r))))
+const KEPT = Ref(0)
+@noinline keep!(i) = (KEPT[] = i; nothing)
+kept_for_later(x) = (keep!(bits(x)); 0)
+@noinline plus_one(i) = i + 1
+handed_back(x) = plus_one(bits(x))
+powers(x) = trunc(Int, x^2.5) + round(Int, round(x; digits = 2)) + floor(Int, ldexp(x, 3)) + Int(mod(round(x), 4.0))
+through_a_float(x) = round(Int32, Float64(reinterpret(Int32, x)))
+through_a_float_in_a_call(x) = 1 + through_a_float(x)
+by_exponent(x) = Float64(exponent(x))
+by_hash(x) = Float64(hash(x) >> 12)
+by_decompose(x) = round(Int, Float64(Base.decompose(x)[1]))
+by_map(x) = length(map(bits, x))
+by_a_dot(x) = sum(reinterpret.(Int64, x))
+picked(x) = (findmax(x)[2], sort(x)[2] > 0.5, clamp(round(Int, x[1]), 1, 3))
+binned(x) = (n = zeros(Int, 3); for v in x; n[clamp(floor(Int, v), 1, 3)] += 1; end; n[2])
+near(x) = floor(Int, nextfloat(x) + eps(x) + hypot(x, 1.0) + evalpoly(x, (1.0, 2.0)) + rem2pi(x, RoundNearest) + sin(x))
+by_print(x) = (io = IOBuffer(); print(io, x); round(Int, parse(Float64, String(take!(io)))))
+by_string(x) = round(Int, parse(Float64, string(x)))
+splatted(x) = round(Int32, Float64(reinterpret(Int32, (x,)...)))
+from_a_tuple(x) = (t = (Int32, x); round(Int32, Float64(reinterpret(t...))))
+maybe(x) = (y = x > 0 ? x : nothing; y === nothing ? Int32(0) : round(Int32, Float64(reinterpret(Int32, y))))
+as_float(x) = Float64(reinterpret(Int32, x))
+reader_of() = v -> Float64(reinterpret(Int32, v))
+struct Reader end
+(::Reader)(v) = as_float(v)
+struct Read
+    value::Float64
+    Read(v) = new(as_float(v))
+end
+two_ways(v) = as_float(v)
+two_ways(v::Int) = v
+typed(x::Float32) = Float64(reinterpret(Int32, x))
+two_types(x::Float32) = Float64(reinterpret(Int32, x))
+two_types(x::Float64) = Float64(reinterpret(Int64, x))
+far(x::Float32) = as_float(x)
+mixed(x) = 1.0
+mixed(x::AbstractFloat) = as_float(x)
+with_a_keyword(x::Float32; by = 1.0) = as_float(x) * by
+forwards_a_reader(x) = round(Int, forward(as_float, x[1]))
+forward(f, xs...) = f(xs...)
+_input_check(f, args...) = (f(args...); nothing)
+const CACHE = Ref{Any}(0)
+keeps(x) = (CACHE[] = reinterpret(Int64, Float64(x)); nothing)
+positive(x, s) = s > 0 || throw(DomainError(s, "the scale is $s"))
+each_of(f, x) = sum(f, x)
+struct Applied{F}
+    f::F
+end
+(a::Applied)(v) = a.f(v)
+struct Held{F}
+    f::F
+end
+@generated generated_size(x) = :(length(x) + $(x === Vector{Float64} ? 1 : 2))
+@generated generated_bits(x) = :(Float64(reinterpret(Int32, Float32(x))))
+reads_where(x::T) where {T<:AbstractFloat} = Float64(reinterpret(Int32, Float32(x)))
+twice(x) = 2x
+bad(x) = throw(ArgumentError("x must be positive, got " * string(x)))
+function asserted(x)
+    @assert x > 0 "x is $x"
+    round(Int, x)
+end
+# A method of the author's for one of Julia's functions, which only Julia's code calls.
+struct Wrapped
+    x::Float32
+end
+Base.Float64(w::Wrapped) = Float64(reinterpret(Int32, w.x))
+through_julia(x) = round(Int, sum(Float64, map(Wrapped, x)))
+# A variable that Julia 1.10 knows more about where it is read than where it is made.
+from_a_loop(xs) = (last_one = nothing; for x in xs; last_one = x; end; last_one === nothing ? 0 : round(Int, typed(last_one)))
+struct Box{F}
+    held::F
+end
+# Shapes in which a helper can find `f` that was put there outside of it.
+captured(f) = map(call -> call(f), (f -> (fs = (f, twice); x -> round(Int, sum(g -> g(x[1]), fs))),
+    f -> (fs = (f, twice); x -> round(Int, sum(map(g -> g(x[1]), fs)))),
+    f -> (fs = (f, twice); x -> (t = Ref(0.0); foreach(g -> (t[] += g(x[1])), fs); round(Int, t[]))),
+    f -> (fs = (; f, twice); x -> round(Int, sum(g -> g(x[1]), fs))), f -> (fs = [f]; x -> round(Int, sum(g -> g(x[1]), fs))),
+    f -> (c = Base.Fix1(map, f); x -> round(Int, sum(c(x)))), f -> (c = f ∘ twice; x -> round(Int, c(x[1]))),
+    f -> (c = f ∘ twice; x -> round(Int, sum(map(c, x)))), f -> (b = Box((f, twice)); x -> round(Int, sum(g -> g(x[1]), b.held)))))
+const HANDED_ON = (from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
+    x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
+    x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
+    x -> (h = Held(as_float); round(Int, sum(v -> h.f(v), x))), x -> round(Int, sum(h -> h.f(x[1]), [Held(as_float)])),
+    x -> round(Int, Applied(generated_bits)(x[1])), Applied(x -> round(Int, typed(x[1]))),
+    x -> _input_check(keeps, x[1]), forwards_a_reader, x -> round(Int, sum(v -> reads_where(v), x)),
+    x -> (t = x[1]; round(Int, sum(v -> as_float(v - t), x))),
+    x -> round(Int, sum(v -> typed(v), x)), x -> round(Int, sum([typed(v) for v in x])),
+    x -> round(Int, sum(two_types(v) for v in x)), x -> round(Int, sum([far(v) for v in x])), x -> round(Int, sum(typed, x)),
+    x -> round(Int, sum([mixed(v) for v in x])), x -> round(Int, sum([with_a_keyword(v; by = 2.0) for v in x])),
+    x -> round(Int, sum(v -> Float64(reinterpret(Int32, v)), x)),
+    x -> round(Int, sum([Float64(reinterpret(Int32, v)) for v in x])),
+    x -> round(Int, sum(Float64(reinterpret(Int32, v)) for v in x)),
+    x -> round(Int, sum(map(x) do v; Float64(reinterpret(Int32, v)); end)),
+    x -> round(Int, sum(Float64 ∘ (v -> reinterpret(Int32, v)), x)),
+    x -> round(Int, sum(x .|> (v -> Float64(reinterpret(Int32, v))))),
+    x -> round(Int, sum(reader_of(), x)), x -> round(Int, sum(Reader(), x)), x -> round(Int, sum(two_ways, x)),
+    x -> round(Int, map(Read, x)[1].value), x -> round(Int, sum([Float64(hash(v) >> 12) for v in x])),
+    x -> sortperm(x; by = v -> Float64(reinterpret(Int32, v)))[1])
+struct Scaled
+    by::Float64
+end
+(s::Scaled)(v) = floor(Int, v / s.by)
+rounded_type(x::Float64) = round(Int, x)
+rounded_type(x::Float32) = round(Int, 2x)
+const HARMLESS = (captured(abs2)..., captured(rounded_type)..., x -> round(Int, (x[1] > 0 ? rounded_type : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? abs2 : twice, x))),
+    x -> asserted(x[1]), x -> x[1] > 0 ? round(Int, x[1]) : bad(x[1]),
+    x -> (_input_check(generated_size, x); length(x)), Applied(generated_size), x -> each_of(rounded_type, x),
+    x -> sum(Applied(rounded_type), x), x -> _input_check(positive, x[1], x[2]), x -> forward(rounded_type, x[1]), x -> (t = x[1]; count(v -> v > t, x)),
+    x -> count(i -> x[i] > 0.5, eachindex(x)), x -> sum([floor(Int, x[i]) for i in eachindex(x)]),
+    x -> ntuple(k -> floor(Int, x[k]), 2)[1], x -> count(>(zero(eltype(x))), x),
+    x -> sum([rounded_type(v) for v in x]), x -> sum(v -> count(w -> w <= v, x), x),
+    x -> count(v -> v > zero(typeof(v)), x), x -> eltype(x) === Float64 ? 1 : 2, x -> 3, x -> round(Int, sum(x) * zero(eltype(x))),
+    x -> count(v -> v > 0.5, x), x -> sum(v -> round(Int, v), x), x -> sum([floor(Int, v) for v in x]),
+    x -> sum(floor(Int, v) for v in x), x -> sortperm(x; by = v -> abs(v))[1], x -> mapreduce(v -> round(Int, 2v), +, x),
+    x -> length(filter(v -> v > 0, x)), x -> sum(Scaled(0.1), x))
+through_a_text(x) = parse(Int, bitstring(x)[2:20]; base = 2)
+by_c(x) = ccall(:lrint, Clong, (Cdouble,), x)
+by_the_compiler(x) = Base.llvmcall("%r = bitcast double %0 to i64\nret i64 %r", Int64, Tuple{Float64}, x)
+chosen_later(x, f) = f[](x)::Int
+@noinline by_another_method(x) = bits(x)
+@noinline by_another_method(x::Float64) = invoke(by_another_method, Tuple{Any}, x)
+rounded(x) = round(Int, x) + floor(Int, x) + trunc(Int, exp(x))
+sign_number(x) = signbit(x) ? -1 : 1
+checked(x) = x > 0 ? round(Int, x) : throw(DomainError(x, "x is $x"))
+how_many(x) = count(>(0.5), x) + length(x)
+place(x) = argmax(x) + argmin(x) + searchsortedfirst(x, 0.5)
+order(x) = sortperm(x)
+sizes(x) = size(x, 1) + last(eachindex(x)) + cmp(x[1], x[2]) + length(findall(>(0.0), x))
+@noinline copies(x) = vcat(x[2:end], copy(x))
+after_copies(x) = floor(Int, log(sum(abs, copies(x))) / 0.1)
+end
+@testset "calls: whether a whole number is made from bits" begin
+    asked(f, types...) = ReactiveKernelsDerivatives.takes_bits(Tuple{typeof(f),types...})
+    for f in (Whole.bits, Whole.in_a_branch, Whole.through_a_call, Whole.through_an_array, Whole.in_a_tuple,
+            Whole.by_another_method, hash, objectid, exponent, Whole.as_a_tuple, Whole.as_bytes, Whole.as_a_struct,
+            Whole.as_a_named_tuple, Whole.through_a_pointer, Whole.by_the_compiler, Whole.by_c,
+            Whole.kept_for_later, Whole.handed_back, Whole.through_a_text,
+            Whole.by_string, Whole.by_print)
+        @test asked(f, Float64)
+    end
+    @test asked(Whole.through_a_float, Float32) && asked(Whole.through_a_float_in_a_call, Float32)
+    @test all(f -> asked(f, Float64), (Whole.by_exponent, Whole.by_hash, Whole.by_decompose))
+    @test all(f -> asked(f, Float32), (Whole.splatted, Whole.from_a_tuple, Whole.maybe))
+    for f in Whole.HANDED_ON
+        @test asked(f, Vector{Float32})
+    end
+    # A parameter of the method is a value in its code.
+    @test asked(Whole.by_a_parameter, Float64, Val{Int64})
+    # A call of C inside Julia: only the bits' way can tell.
+    @test asked(x -> Int(round(BigFloat(x))), Float64)
+    @test asked(Whole.by_map, Vector{Float64}) && asked(Whole.by_a_dot, Vector{Float64})
+    @test asked(Whole.comes_back, Float64, Int) && asked(Whole.of_an_array, Vector{Float64})
+    @test asked(Whole.chosen_later, Float64, Base.RefValue{Any})
+    for f in (length, size, axes, eachindex, firstindex, lastindex), T in (Float64, Float32)
+        @test !asked(f, Vector{T})
+    end
+    @test !asked(size, Matrix{Float64}, Int)
+    # What cannot be read at all.
+    @test ReactiveKernelsDerivatives.takes_bits(Int) && asked(Whole.bits)
+    # On a version whose code is not read, nothing else is known to be harmless.
+    closed = !ReactiveKernelsDerivatives.CAN_READ_CODE
+    for f in (Whole.rounded, Whole.sign_number, Whole.checked, Whole.powers, Whole.near), T in (Float64, Float32)
+        @test asked(f, T) == closed
+    end
+    for f in (Whole.how_many, Whole.place, Whole.order, Whole.sizes, Whole.after_copies,
+            Whole.picked, Whole.binned, argmax, argmin, sortperm, Whole.HARMLESS...), T in (Float64, Float32)
+        @test asked(f, Vector{T}) == closed
+    end
+    # A known way to a wrong gradient: this hands out bits, and the answer today is that it does
+    # not. `sum` finds the method by itself, and the trail ends in the floating-point number.
+    closed || @test_broken asked(Whole.through_julia, Vector{Float32})
+end
+
+module Writing
+include("writing.jl")
+end
+@testset "calls: whether a function writes into what it is given" begin
+    writes(f, types...) = ReactiveKernelsDerivatives.writes_into_operands(Tuple{Core.Typeof(f),types...})
+    for (k, f) in enumerate(Writing.WRITES)
+        writes(f, Writing.Numbers, Float64) || println("not seen: writer ", k)
+        @test writes(f, Writing.Numbers, Float64)
+    end
+    for (k, f) in enumerate(Writing.LEAVES)
+        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k)
+        @test !writes(f, Writing.Numbers, Float64)
+    end
+    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
+    for f in Writing.LET_THROUGH
+        x = [0.5, 0.25]
+        f(x, 1.0)
+        @test x != [0.5, 0.25]
+        @test_broken writes(f, Writing.Numbers, Float64)
+    end
+    @test writes(Writing.adds_up!, Writing.Total, Float64) && writes(setindex!, Writing.Numbers, Float64, Int)
+    @test !writes(Writing.from_the_end, Writing.Numbers, Int) && !writes(+, Writing.Numbers, Writing.Numbers)
+    keywords = @NamedTuple{into::Writing.Numbers}
+    @test writes(Core.kwcall, keywords, typeof(Writing.by_a_keyword), Float64)
+    @test !writes(Core.kwcall, keywords, typeof(Writing.only_a_keyword), Float64)
+    @test writes((A, v) -> (z = *(A); z[1] = v; 0.0), Writing.Table, Float64) && !writes((A, v) -> (z = A * A; z[1] = v; 0.0), Writing.Table, Float64)
+    # A method that does not exist, and a function that is not known.
+    @test writes(Writing.put_at, Writing.Numbers) && ReactiveKernelsDerivatives.writes_into_operands(Tuple{Function,Writing.Numbers})
+end
+
+@testset "calls: whether the cell of a plate writes into what it is given" for (name, expected) in
+        (:cells_that_write => true, :cells_that_read => false, :cells_of_cells_that_write => true, :cells_of_cells_that_read => false)
+    k = getglobal(In64, name)
+    r = only(r for r in k.graph.recipes if ReactiveKernels.recipe_kind(r) === :plate)
+    @test ReactiveKernelsDerivatives.writes_into_operands(r, [Vector{Float64} for _ in r.inputs]) == expected
+end
+
+@testset "calls: refused by name" begin
+    @test_throws "`rand` reads none of them" gradient_kernel(In64.draws; active = :q)
+    @test_throws "`sum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
+    @test_throws "`calls_itself` calls itself" gradient_kernel(In64.recursive; active = :q)
+    @test_throws "`fills!` changes what it is given" gradient_kernel(In64.writes_an_array; active = :q)
+    @test_throws "reads the bits" gradient_kernel(In64.reads_bits; active = :q)
+    for kernel in (In64.reads_far_bits, In64.bits_under_a_dot, In64.bits_out_of_a_branch, In64.bits_in_a_helper)
+        @test_throws "`bits_two_calls_away` may hand out the bits" gradient_kernel(kernel; active = :q)
+    end
+    for kernel in (In64.bits_in_halves, In64.bits_in_a_statement, In64.bits_of_a_sum)
+        @test_throws "the bits of a number" gradient_kernel(kernel; active = :q)
+    end
+    @test_throws "`rounded_in_c` may hand out the bits" gradient_kernel(In64.calls_c; active = :q)
+    for kernel in (In64.read_from_a_text, In64.read_from_one_of_two, In64.read_in_a_statement, In64.read_by_its_digits)
+        @test_throws "reads a text or an error" gradient_kernel(kernel; active = :q)
+    end
+    for kernel in (In64.read_in_the_cells, In64.read_from_a_buffer, In64.read_from_an_error)
+        @test_throws GradientError gradient_kernel(kernel; active = :q)
+    end
+    @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
+    @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
+    @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
+end
+
+@testset "calls: refused for writing into an array it is given, $name" for name in (keys(In64.WRITING_CALLS)..., keys(In64.WRITING_JULIAS)...,
+        :writes_for_another, :writes_data_for_another, :writes_in_a_cell, :writes_in_an_outer_loop)
+    @test_throws "writes into an array it is given" gradient_kernel(getglobal(In64, name); active = :q)
+end
+@testset "calls: refused where it writes, for another reason, $name" for name in keys(In64.WRITING_ELSEWHERE)
+    @test_throws GradientError gradient_kernel(getglobal(In64, name); active = :q)
+end
+@testset "calls: a helper that writes only into its own array, $name, $(M.T)" for M in (In64, In32), name in keys(M.OWN_WRITES)
+    for q in ([0.3, 0.4], [1.5, -0.75])
+        compare(getglobal(M, name), M.T.(q), M.T[2.0])
+    end
+end
+
+@testset "calls: a function over the entries of a triangle, $(M.T)" for M in (In64, In32)
+    compare(M.over_a_triangle, M.T[0.3, -0.4], M.T[2.0, 1.5])
+end
+@testset "calls: a factorization that a helper hands back, $(M.T)" for M in (In64, In32)
+    compare(M.of_a_factorization, M.T[0.3, -0.4], M.T[2 0.5; 0.5 1])
+end
+@testset "calls: a field of an object that can be called, $(M.T)" for M in (In64, In32)
+    compare(M.field_of_a_callable, M.T[0.3, -0.4], M.Counter(2, [0]))
+end
+
+@testset "calls: an input check of the core is read as the call it makes" begin
+    check(f, types...) = ReactiveKernelsDerivatives.takes_bits(Tuple{typeof(ReactiveKernels._input_check),typeof(f),types...})
+    @test check(Whole.keeps, Float64)
+    @test !check(Whole.positive, Float64, Float64)
+end
+
+@testset "laws: $name" for (name, points) in pairs(Laws.LAWS)
+    for y in points, q in ([1.5, 0.75], [0.6, 2.0])
+        compare(getglobal(Laws, name), q, y)
+    end
+end
+@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),
+        (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
+        # One side of the law's branch can throw: a loop runs only the one that is taken.
+        (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
+    kernel = getglobal(Laws, name)
+    for observed in (y, y[1:1], y[1:0]), q in ([1.5, 0.75], [0.6, 2.0])
+        # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
+        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales) && continue
+        X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
+        compare(kernel, q, X, observed)
+        reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
+        @test last(reused(q, X, observed)) ≈ last(prepare(gradient_kernel(kernel; active = :q))(q, X, observed)) rtol = 64eps()
+        @test allocated(reused, q, X, observed) == 0
+    end
+end
+end

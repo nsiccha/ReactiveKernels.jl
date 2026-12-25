@@ -34,7 +34,7 @@ end
 
 # The same steps without a gradient in them.
 quiet(b::Builder, forward::Bool = true) = Builder(b.mod, b.types, Set{Symbol}(), b.bindings, b.definitions, b.own, b.used,
-    b.calls, b.axes, b.parent, b.sizes, b.steps, forward, b.apart)
+    b.calls, b.axes, b.parent, b.sizes, b.steps, forward, b.apart, b.in_cells)
 
 "The call `rule(args...)` of an owned rule into which a gradient flows, with a dot or without."
 function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any}, dotted::Bool)
@@ -91,26 +91,25 @@ function known!(b::Builder, value::Symbol, ref, args::Vector{Any}, partials::Vec
     value
 end
 
-"The `n` results of one operation of a graph: its source taken apart, or a call of the function it is."
+"The `n` results of one operation of a graph."
 function operation!(b::Builder, op, args::Vector{Any}, n::Int)
+    value = operation!(b, op, args)
+    n == 1 && return Any[value]
+    value isa Parts ? value.atoms : Any[write!(b, getindex, value, k) for k in 1:n]
+end
+
+"An operation of a graph: its source taken apart, or a call of the function it is."
+function operation!(b::Builder, op, args::Vector{Any})
+    element = destructured_element(op)
+    element === nothing ||
+        return only(args) isa Parts ? part(only(args), element) : write!(b, getindex, only(args), element)
     source = operation_source(op)
-    value = if source === nothing
-        apply!(b, op, reference!(b, op), args, false)
-    else
-        names = Dict{Symbol,Any}(zip(source.names, args))
-        for (name, captured) in pairs(source.captures)
-            names[name] = bound!(b, name, captured)
-        end
-        inside = Scope(names, source.module_)
-        body = source.body
-        while Meta.isexpr(body, :block) && count(a -> !(a isa LineNumberNode), body.args) == 1
-            body = only(a for a in body.args if !(a isa LineNumberNode))
-        end
-        n > 1 && Meta.isexpr(body, :tuple, n) && return Any[lower!(b, inside, a) for a in body.args]
-        lower!(b, inside, body)
+    source === nothing && return apply!(b, op, reference!(b, op), args, false)
+    names = Dict{Symbol,Any}(zip(source.names, args))
+    for (name, captured) in pairs(source.captures)
+        names[name] = constant!(b, name, captured)
     end
-    value isa Parts && n > 1 && return Any[part(value, k) for k in 1:n]
-    n == 1 ? Any[value] : Any[write!(b, getindex, value, k) for k in 1:n]
+    lower!(b, Scope(names, source.module_), source.body)
 end
 
 "The number `x` as a `T`, as `convert` gives it."

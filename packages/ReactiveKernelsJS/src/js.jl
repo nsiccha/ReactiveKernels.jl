@@ -1422,7 +1422,8 @@ function _js_assign_slot!(ir::_JsIR, n, v)
         # `x = throw(e)` assigns nothing, and JavaScript's `throw` is a statement.
         _js_flush!(ir)
         _js_line!(ir.fn, v.code * ";")
-        ir.slots[n] = v
+        # A local that another arm assigns too keeps what that arm gives it.
+        isempty(name) && (ir.slots[n] = v)
     elseif isempty(name) && v isa _JsComposite
         if !_js_settled(ir, v, ir.multiblock)
             _js_flush!(ir)
@@ -3072,9 +3073,9 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         _js_flush!(ir)
         return _js_materialize!(ir, args[2], T; dest = _js_simple!(ir, args[1], "dest"))
     elseif f in (zeros, ones) && length(args) in (1, 2) && _js_isint(args[end]) &&
-           (length(args) == 1 || (args[1] isa _JsVal && args[1].static && args[1].value === Float64))
-        return _js_rt("new Array(" * _js_runtime(mod, args[end]).code * ").fill(" *
-                      (f === zeros ? "0" : "1") * ")", T; pure = false)
+           (length(args) == 1 || (args[1] isa _JsVal && args[1].static && args[1].value in (Float64, Int64, Bool)))
+        entry = T === Vector{Bool} ? string(f === ones) : f === zeros ? "0" : "1"
+        return _js_rt("new Array(" * _js_runtime(mod, args[end]).code * ").fill(" * entry * ")", T; pure = false)
     elseif f === fill && length(args) == 2 && _js_isnumber(args[1]) && _js_isint(args[2])
         return _js_rt("new Array(" * _js_runtime(mod, args[2]).code * ").fill(" *
                       _js_runtime(mod, args[1]).code * ")", T; pure = false, bigint = _js_isbigint(args[1]))
