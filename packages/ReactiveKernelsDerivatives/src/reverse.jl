@@ -27,6 +27,9 @@ end
 function give_entry!(w::Sweep, x, c, index::Vector{Any})
     is_active(w.b, x) || return
     w.inside !== nothing && is_update(c) && return update_now!(w, x, c, index)
+    # Entries of a vector that a loop carries are entries of the matrix that all of them are in.
+    column = length(index) == 1 ? column_of(w.b, x) : nothing
+    column === nothing || return give_entry!(w, column[1], c, Any[only(index), column[2]])
     if is_shadowed(w, x)
         one = all(i -> atom_type(w.b, i) <: Integer, index)
         push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))

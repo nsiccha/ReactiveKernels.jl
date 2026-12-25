@@ -29,6 +29,43 @@ function put_column!(b::Builder, m::Symbol, x::Symbol, k)
 end
 shares(x) = nothing
 
+"""
+Write the vector `x` that the pass `b` hands on into the column `k` of `m` in the step that
+makes it. What reads `x` later in the pass reads the column, and its part of the gradient
+goes there too, so neither way copies the vector once more. `false` if no step of the pass itself
+makes it. The pass does not write into `x` after that: `loop_with_vectors!` refuses such a loop.
+"""
+function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
+    at = findfirst(s -> s isa Statement && s.name === x, b.steps)
+    (at === nothing || column_of(b, x) !== nothing) && return false
+    s = b.steps[at]
+    # `x .= w` copies `w`, and so does writing it into the column. A copy that nothing reads is not made.
+    before = at > 1 ? b.steps[at-1] : nothing
+    if s.f === with_one_size && is_copy(before) && s.args[1] === s.args[3] === before.name
+        w = only(before.args)
+        s = Statement(x, s.f, s.ref, Any[w, s.args[2], w], false)
+    end
+    if is_copy(s)
+        value = only(s.args)
+        deleteat!(b.steps, at)
+    else
+        value = fresh!(b, x)
+        b.types[value] = b.types[x]
+        haskey(b.axes, x) && (b.axes[value] = b.axes[x])
+        b.parent[value] = x
+        x in b.active && push!(b.active, value)
+        push!(b.own, value)
+        b.steps[at] = b.definitions[value] = Statement(value, s.f, s.ref, s.args, s.dotted)
+        at += 1
+    end
+    x in b.active && push!(b.active, m)
+    column = b.definitions[x] = Statement(x, getindex, GlobalRef(Base, :getindex), Any[m, ALL_ROWS, k], false)
+    insert!(b.steps, at, Store(m, value, Any[ALL_ROWS, k], false))
+    insert!(b.steps, at + 1, column)
+    true
+end
+is_copy(s) = s isa Statement && s.f === copy && !s.dotted && length(s.args) == 1 && only(s.args) isa Symbol
+
 "`loop!` where some of the `seeds` are vectors."
 function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
@@ -51,8 +88,8 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
         values = Vector{Any}(undef, length(seeds))
         values[numbers] = inside
         foreach((m, j) -> values[j] = column!(inner, m, k, j), rooms, of)
-        next = body(inner, k, values)
         after = write!(inner, +, k, 1; base = :next)
+        next = body(inner, k, values)
         for (m, j, T) in zip(rooms, of, kinds)
             x = next[j]
             V = atom_type(b, x)
@@ -60,7 +97,8 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
                 refuse("a loop in which `", bases[j], "` is a ", atom_type(b, seeds[j]), " and then a ", V)
             # The next pass would write into the vector that this one hands on.
             x in stored_arrays(inner.steps) && refuse("a loop that hands on `", x, "`, a vector it writes into; hand on a copy")
-            put_column!(inner, m, x, after)
+            alone = length(findall(l -> next[l] === x, of)) == 1
+            alone && put_where_made!(inner, m, x, after) || put_column!(inner, m, x, after)
         end
         next[numbers]
     end

@@ -53,6 +53,33 @@ end
         s + sum(x)
     end
 end
+# Each pass makes the next vector and writes into it, before it hands it on. Both are refused.
+@kernel made_and_filled(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = q .+ 0.0, 0.0
+        for t in eachindex(y)
+            next = similar(q)
+            for j in eachindex(q)
+                next[j] = x[j]^2 * y[t] / 4 + q[j]
+            end
+            x = next
+            s += log(abs2(x[1]) + 1)
+        end
+        s + sum(x)
+    end
+end
+@kernel copied_and_changed(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = q .+ 0.0, 0.0
+        for t in eachindex(y)
+            next = copy(x)
+            next[1] = sin(x[1]) + y[t] * q[1]
+            x = next
+            s += x[1] * x[end]
+        end
+        s + sum(abs2, x)
+    end
+end
 @kernel updated(q::V, y::V) = begin
     lp::Float64 = begin
         x = copy(q)
@@ -390,6 +417,14 @@ end
     end
 end
 
+@testset "vectors: what a pass hands on is copied once" begin
+    gradient = gradient_kernel(VK.filled_up; active = :q, want = :lp)
+    loop = string(only(r.source for r in gradient.graph.recipes if occursin("for k", string(r.source))))
+    # `x .= w` writes `w` into the column of the next pass, and the way back reads that column.
+    @test !occursin("copy(", loop) && length(collect(eachmatch(r"\[:, next\] = ", loop))) == 1
+    @test !occursin(r"_bar(_\d+)? = \w+\.\(", loop)
+end
+
 @testset "vectors: JavaScript, $name" for name in (:smooth, :by_entry, :filled_up, :updated, :two_vectors, :in_one_arm)
     if ReactiveKernelsJS.default_node() !== nothing
         g = gradient_kernel(getfield(VK, name); active = :q, want = :lp)
@@ -430,6 +465,9 @@ end
         @test occursin("another value may share", message(kernel))
     end
     @test occursin("hands on", message(VK.entry_of_carried))
+    for kernel in (VK.made_and_filled, VK.copied_and_changed)
+        @test occursin("hand on a copy", message(kernel))
+    end
     @test occursin("anew in every pass", message(VK.in_a_loop))
     @test message(VK.grows) != "nothing"
     @test occursin("a write into `a`", message(VK.writes_into_the_start))
