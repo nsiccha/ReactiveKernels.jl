@@ -37,13 +37,20 @@ end
 results_of(s::Union{Statement,Written}) = (s.name,)
 results_of(s::Choice) = s.names
 
+pure(::Statement) = true
+pure(::Written) = true       # it writes only into an array of its own
+pure(s::Choice) = all(pure, s.yes.steps) && all(pure, s.no.steps)
+# A copy is made because a second array is wanted.
+found_again(s::Statement) = s.f !== copy
+
 """
     Builder
 
 Where steps are written. `types` holds the type of every name, `active` the
 names the gradient flows through, and `bindings` the values the kernel closed
 over. `own` holds the names of the density's own steps: the reverse reads those
-and does not take them apart. `parent` links arrays known to have one size; `sizes` are the pairs whose
+and does not take them apart. `calls` finds what this block computes already.
+`parent` links arrays known to have one size; `sizes` are the pairs whose
 sizes this block still has to compare. `forward` is off while the reverse is
 written.
 """
@@ -55,16 +62,18 @@ mutable struct Builder
     const definitions::Dict{Symbol,Any}
     const own::Set{Symbol}
     const used::Set{Symbol}
+    const calls::Calls
     const parent::Dict{Symbol,Symbol}
     const sizes::Vector{Tuple{Symbol,Symbol}}
     const steps::Vector{Any}
     forward::Bool
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
 # A block of a branch. What it finds out about sizes holds only inside it.
-nested(b::Builder) = Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-    copy(b.parent), Tuple{Symbol,Symbol}[], Any[], b.forward)
+nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
+    Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
+        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -108,6 +117,8 @@ function size_name(b::Builder, a::Symbol)
     a
 end
 
+found(b::Builder, f, args::Vector{Any}, dotted::Bool) = written_already(b.calls, b.steps, f, args, dotted)
+
 show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted ? "." : "", "`")
 
 "Write one call and return the name of its result."
@@ -115,6 +126,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
+    # A function of the author may give another value each time, like `rand`.
+    known = b.forward && !(f in ALWAYS_THE_SAME) ? nothing : found(b, f, args, dotted)
+    known === nothing || return known
     T = dotted ? Base.promote_op(broadcast, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
