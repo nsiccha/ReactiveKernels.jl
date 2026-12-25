@@ -68,9 +68,10 @@ value does. One that it computes as it is written, such as
 `log1p.(-(1 ./ (1 .+ exp.(-x))))`, loses digits for a large `x`, as with Enzyme.
 
 A function that has no derivative of its own is taken apart into the steps of its
-body. The gradient holds that body as it is on the day the gradient is written: a
-new definition of the function reaches it only when `gradient_kernel` runs again.
-A function that writes into an array it is given is refused, whatever its name. One
+body. The gradient holds that body as it is when `gradient_kernel` is called. If you
+define the function again, call `gradient_kernel` again too: the old gradient goes on to
+give the old value and the old slope, without an error, where Enzyme follows the new
+definition. A function that writes into an array it is given is refused, whatever its name. One
 that makes its array itself and hands it back is taken. Not found, so that the gradient
 can be wrong without an error, is a write by a method that the function's code does not
 show: a method of an array type of another package that stands in a field declared

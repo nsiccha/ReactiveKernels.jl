@@ -560,7 +560,7 @@ end
     @test worked_out(*, 2, Laws.own_ratio) === worked_out(*, 2, GlobalRef(Laws, :own_ratio)) === nothing && worked_out(Laws.OwnNumber, 0.8) === nothing
     @test worked_out(*, 2, π) === worked_out(*, 2, GlobalRef(Base, :π)) === 2π
     # Nor a function of Julia's that holds one.
-    @test all(f -> worked_out(f, 0.8) === nothing, (sin ∘ Laws.halved, Base.Fix1(-, 2.0), Base.Fix2(isless, 0.5), !Laws.halved))
+    @test all(f -> worked_out(f, 0.8) === nothing, (sin ∘ Laws.halved, Laws.SCALED_BY_TWO, Base.Fix2(Laws.scaled, 2.0), Laws.NOT_SMALL))
     @test occursin("halved(0.8)", string(code_expr(gradient_kernel(Laws.of_an_own_constant; active = :q))))
     # `identity` gives a value a name.
     @test worked_out(identity, 2.0) === nothing
@@ -575,6 +575,8 @@ end
     for (name, other, as_before) in (
             (:of_an_own_constant, :(halved(x) = x / 4), :(halved(x) = x / 2)),
             (:of_an_own_function_inside, :(halved(x) = x / 4), :(halved(x) = x / 2)),
+            (:of_an_own_function_held, :(scaled(s, x) = s * x / 8), :(scaled(s, x) = s * x / 4)),
+            (:of_an_own_question, :(is_small(x) = x < 0.5), :(is_small(x) = x < 1)),
             (:of_an_own_number, :(Base.:(==)(a::OwnNumber, b::OwnNumber) = false), :(Base.:(==)(a::OwnNumber, b::OwnNumber) = a.x == b.x)),
             (:of_an_own_irrational, :(Base.Float64(::Irrational{:own_ratio}) = 0.1), :(Base.Float64(::Irrational{:own_ratio}) = 0.2)))
         kernel = getfield(Laws, name)
@@ -586,6 +588,20 @@ end
         finally
             Core.eval(Laws, as_before)
         end
+    end
+end
+@testset "calls: a function that the gradient flows through is defined again" begin
+    again(f, args...) = Base.invokelatest(f, args...)
+    gradient() = prepare(gradient_kernel(Laws.of_an_own_slope; active = :q))
+    f, slope = prepare(Laws.of_an_own_slope), gradient()
+    @test f([3.0], 0.5) == 4.5 && slope([3.0], 0.5) == (4.5, [3.0])
+    Core.eval(Laws, :(bent(x) = x^3))
+    try
+        # The docstring says so: the old gradient keeps the old function, and a new one has the new.
+        @test again(f, [3.0], 0.5) == 13.5 && again(slope, [3.0], 0.5) == (4.5, [3.0])
+        @test again(again(gradient), [3.0], 0.5) == (13.5, [13.5])
+    finally
+        Core.eval(Laws, :(bent(x) = x^2))
     end
 end
 @testset "laws of many observations: a value that runs over an array is not handed on again for it" begin

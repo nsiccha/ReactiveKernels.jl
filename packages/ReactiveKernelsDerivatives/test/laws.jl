@@ -148,7 +148,23 @@ halved(x) = x / 2
 @kernel of_an_own_constant(q::V, y::Float64) = begin
     lp = q[1] * halved(0.8) * y
 end
+# Functions of Julia's that hold one of the author's.
 const HALVED_SIZE = abs ∘ halved
+scaled(s, x) = s * x / 4
+const SCALED_BY_TWO = Base.Fix1(scaled, 2.0)
+is_small(x) = x < 1
+const NOT_SMALL = !is_small
+@kernel of_an_own_function_held(q::V, y::Float64) = begin
+    lp = q[1] * SCALED_BY_TWO(0.8) * y
+end
+@kernel of_an_own_question(q::V, y::Float64) = begin
+    lp = q[1] * (NOT_SMALL(0.8) ? 0.2 : 0.4) * y
+end
+# The gradient flows through this one.
+bent(x) = x^2
+@kernel of_an_own_slope(q::V, y::Float64) = begin
+    lp = bent(q[1]) * y
+end
 @kernel of_an_own_function_inside(q::V, y::Float64) = begin
     lp = q[1] * HALVED_SIZE(0.8) * y
 end
