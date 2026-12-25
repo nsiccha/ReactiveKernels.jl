@@ -243,9 +243,10 @@ const CHEAP = (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan)
     written(builder, block) -> (assignments, results)
 
 The block as Julia assignments. A step that is read once goes where it is read,
-so that elementwise steps become one loop, as an author would write them. So does
-a comparison of entries each time it is read: an array of `Bool` packs its bits,
-and that takes longer than comparing again.
+so that elementwise steps become one loop, as an author would write them. Cheap
+arithmetic goes there each time it is read, if only elementwise steps read it: that
+takes less time than an array of its own. So does a comparison of entries for every
+reader, as an array of `Bool` packs its bits.
 """
 function written(b::Builder, block::Block)
     steps = live(block)
@@ -254,8 +255,10 @@ function written(b::Builder, block::Block)
     kept = Set{Symbol}(a for a in block.results if a isa Symbol)
     # Only a call's operand is a place to write another call.
     read_by_calls = Dict{Symbol,Int}()
+    by_entry = Dict{Symbol,Int}()
     for s in steps
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
+        s isa Statement && s.dotted && foreach(a -> count_names!(by_entry, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
@@ -265,7 +268,8 @@ function written(b::Builder, block::Block)
     for s in steps
         if s isa Statement
             ex = spelled(b, s, Any[operand(a) for a in s.args])
-            once = uses[s.name] == 1 || again(s) && eltype(b.types[s.name]) === Bool
+            once = uses[s.name] == 1 || again(s) &&
+                (eltype(b.types[s.name]) === Bool || uses[s.name] == get(by_entry, s.name, 0))
             if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
                 again(s) && push!(cheap, s.name)
                 moved[s.name] = ex

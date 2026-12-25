@@ -149,7 +149,6 @@ function recipe!(b::Builder, p, values, r::Recipe)
         flows && refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
         # No gradient flows through this one, so it can stay whole.
         resize!(b.steps, steps)
-        forget!(b.calls)
         called_whole!(b, r, inputs)
     end
     for (v, a) in zip(r.outputs, results)

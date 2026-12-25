@@ -12,24 +12,31 @@ nothing written before it is found again.
 pure(step) = false
 
 # What tells one call from another. `1`, `1.0` and `true` are equal and give
-# results of different types, and `-0.0` is not `0.0`.
+# results of different types, and `-0.0` is not `0.0`. What can change is equal
+# only to itself.
 call_key(f, args, dotted::Bool) = Any[f, dotted, map(atom_key, args)...]
-atom_key(a) = (typeof(a), a)
+atom_key(a) = (typeof(a), ismutable(a) ? objectid(a) : a)
 atom_key(a::GlobalRef) = (GlobalRef, a.mod, a.name)
-atom_key(a::QuoteNode) = (QuoteNode, a.value)
+atom_key(a::QuoteNode) = (QuoteNode, atom_key(a.value)...)
 
-"The steps of one block that can be found again: `seen` of its steps are in `names`."
+"The steps of one block that can be found again: its first `seen`, up to `last`, are in `names`."
 mutable struct Calls
     const names::Dict{Vector{Any},Symbol}
     seen::Int
+    last::Any
 end
-Calls() = Calls(Dict{Vector{Any},Symbol}(), 0)
+Calls() = Calls(Dict{Vector{Any},Symbol}(), 0, nothing)
 
 "Whether a call that equals the step `s` may take the value of `s`."
 found_again(s) = false
 
-# Steps have been taken back, so what is there is looked up anew.
-forget!(calls::Calls) = (empty!(calls.names); calls.seen = 0; nothing)
+# Whoever takes steps back need not say so: the last step seen is then not in its place.
+function forget_what_is_gone!(calls::Calls, steps)
+    calls.seen == 0 && return
+    calls.seen <= length(steps) && steps[calls.seen] === calls.last && return
+    empty!(calls.names)
+    calls.seen = 0
+end
 
 # What the author's own calls are merged for: reads and arithmetic.
 const ALWAYS_THE_SAME = Set{Any}(Any[getindex, firstindex, lastindex, length, (:), +, -, *, /, ^, inv, abs, abs2,
@@ -37,10 +44,12 @@ const ALWAYS_THE_SAME = Set{Any}(Any[getindex, firstindex, lastindex, length, (:
 
 "The name of a call that is written already in the same block, or `nothing`."
 function written_already(calls::Calls, steps::Vector{Any}, f, args, dotted::Bool)
+    forget_what_is_gone!(calls, steps)
     for s in @view steps[calls.seen+1:end]
         pure(s) || empty!(calls.names)
         found_again(s) && get!(calls.names, call_key(s.f, s.args, s.dotted), s.name)
     end
     calls.seen = length(steps)
+    calls.last = isempty(steps) ? nothing : last(steps)
     get(calls.names, call_key(f, args, dotted), nothing)
 end
