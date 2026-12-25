@@ -558,6 +558,8 @@ end
     @test worked_out(Laws.halved, 0.8) === nothing && worked_out(==, Laws.OWN_ZERO, 0) === nothing
     @test worked_out(*, 2, Laws.own_ratio) === worked_out(*, 2, GlobalRef(Laws, :own_ratio)) === nothing && worked_out(Laws.OwnNumber, 0.8) === nothing
     @test worked_out(*, 2, π) === worked_out(*, 2, GlobalRef(Base, :π)) === 2π
+    # Nor a function of Julia's that holds one.
+    @test all(f -> worked_out(f, 0.8) === nothing, (sin ∘ Laws.halved, Base.Fix1(-, 2.0), Base.Fix2(isless, 0.5), !Laws.halved))
     @test occursin("halved(0.8)", string(code_expr(gradient_kernel(Laws.of_an_own_constant; active = :q))))
     # `identity` gives a value a name.
     @test worked_out(identity, 2.0) === nothing
@@ -571,6 +573,7 @@ end
     again(f, args...) = Base.invokelatest(f, args...)
     for (name, other, as_before) in (
             (:of_an_own_constant, :(halved(x) = x / 4), :(halved(x) = x / 2)),
+            (:of_an_own_function_inside, :(halved(x) = x / 4), :(halved(x) = x / 2)),
             (:of_an_own_number, :(Base.:(==)(a::OwnNumber, b::OwnNumber) = false), :(Base.:(==)(a::OwnNumber, b::OwnNumber) = a.x == b.x)),
             (:of_an_own_irrational, :(Base.Float64(::Irrational{:own_ratio}) = 0.1), :(Base.Float64(::Irrational{:own_ratio}) = 0.2)))
         kernel = getfield(Laws, name)

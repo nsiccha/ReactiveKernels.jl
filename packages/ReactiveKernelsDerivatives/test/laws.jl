@@ -148,6 +148,10 @@ halved(x) = x / 2
 @kernel of_an_own_constant(q::V, y::Float64) = begin
     lp = q[1] * halved(0.8) * y
 end
+const HALVED_SIZE = abs ∘ halved
+@kernel of_an_own_function_inside(q::V, y::Float64) = begin
+    lp = q[1] * HALVED_SIZE(0.8) * y
+end
 # Julia's own `==` and `*` ask the author's methods here.
 struct OwnNumber <: Real
     x::Float64

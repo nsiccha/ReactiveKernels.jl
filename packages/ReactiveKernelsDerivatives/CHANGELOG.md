@@ -24,8 +24,10 @@
 - A call of constants alone, such as `log(2π)`, `loggamma(8.0)` or the question whether the
   scale `0.8` is 0, is worked out when the gradient is written, if it runs a method of
   Julia's, or of a package whose function has a derivative here, on numbers of Julia's. A
-  function or a number type of yours is asked each time, so that you can define it again.
-  A branch on such an answer keeps one side.
+  function or a number type of yours is asked each time, so that you can define it again,
+  also inside one of Julia's such as `sin ∘ f`. A method of Julia's that you define again
+  for Julia's own numbers, such as `log(::Float64)`, is not: the gradient keeps the value
+  it was written with. A branch on such an answer keeps one side.
 - A called function that writes into an array it is given is refused, whatever its
   name. The function's own code is read for it, with all that it calls. One of Julia's
   or of its standard library is not read: it writes if its name ends in `!`, and only

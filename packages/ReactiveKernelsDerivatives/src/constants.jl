@@ -15,8 +15,10 @@ end
 
 # Whether `f(xs...)` gives the same whenever the gradient runs. The method has to be one of
 # Julia's or of a package whose function has a rule for numbers, such as `loggamma`: the
-# gradient would keep the old value if the author defined a method of their own again.
+# gradient would keep the old value if the author defined a method of their own again. So it
+# would for a function of Julia's that holds one of the author's, such as `sin ∘ f`.
 function always_gives_the_same(f, xs)
+    f isa Type || fieldcount(typeof(f)) == 0 || return false
     types = Tuple{map(typeof, xs)...}
     hasmethod(f, types) || return false
     home = Base.moduleroot(which(f, types).module)
@@ -49,11 +51,12 @@ end
 # not change. Its value is worked out if each of its steps is.
 function worked_out(rule::OwnedRule, args::Vector{Any})
     any(a -> constant_number(a) === nothing, args) && return nothing
+    q = Builder(@__MODULE__)
     value = try
-        first(cut_results!(Builder(@__MODULE__), rule, map(_ -> false, Tuple(args)), :rule, args))
+        first(cut_results!(q, rule, map(_ -> false, Tuple(args)), :rule, args))
     catch e
         e isa GradientError || rethrow()
         nothing
     end
-    value isa Number ? value : nothing
+    value isa Number && isempty(q.steps) ? value : nothing
 end
