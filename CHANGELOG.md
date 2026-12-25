@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.333
+
+- **Fixed, wrong results** of `jax_source` with `plate_layout = :chains`: a vector indexed by
+  a mask, `v[mask]`, read the entry before each one that the mask selects. If the mask
+  selects the first entry, the module raised a `BoundsError`. The other layouts were right.
+  Export a module again to get the fix.
+
 ## 0.2.332
 
 - **Fixed:** `prepare_data` of a `jax_source` module takes an input declared as a

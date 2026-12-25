@@ -2306,9 +2306,14 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
             _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
             row_length = isempty(x.extent) ? _py_atom(x.code) * ".shape[0]" : x.extent
             nindices = isempty(i.extent) ? _py_atom(i.code) * ".shape[0]" : i.extent
-            valid = "_rk_valid_indices(" * join((i.code, nindices, row_length), ", ") * ")"
-            _jax_prefix_index_guard!(ctx, x, i) ||
+            if only(parts) == i.code
+                # A mask gathers at its zero-based positions, which are on the axis
+                # (`_jax_array_bounds!`). `_rk_row_gather` counts from one.
+                i = _PyVal(_py_infix("+", [i.code, "1"]), i.T, i.static, i.extent)
+            elseif !_jax_prefix_index_guard!(ctx, x, i)
+                valid = "_rk_valid_indices(" * join((i.code, nindices, row_length), ", ") * ")"
                 _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside subject row"))
+            end
             gather = "_rk_row_gather(" * join((x.code, i.code, row_length), ", ") * ")"
             isempty(shape) && return _PyVal(gather, T, false, i.extent)
             return _PyVal("jnp.reshape(" * gather * ", " * shape * ", order=\"F\")", T)
