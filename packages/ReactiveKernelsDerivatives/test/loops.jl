@@ -236,8 +236,8 @@ end
         sum(sin.(a)) + 3 * sum(b)
     end
 end
-# The cotangents of the two sums are computed before the loop, and the same entry
-# is read twice on the way back, with a write between.
+# The same entry is read twice
+# on the way back, with a write between.
 @kernel read_after_write(q::V, y::V) = begin
     lp::Float64 = begin
         x = zeros(2)
@@ -856,6 +856,27 @@ end
     @test occursin("another value may share", message(LK.shares_memory))
     @test occursin("another value may share", message(LK.shares_after_branch))
     @test occursin("carries the array `v`", message(LK.shares_in_loop))
+end
+
+@testset "loops: several arrays from one loop" begin
+    D = parentmodule(gradient_kernel)
+    # On the way back too, where a call that is there already is not written again.
+    for forward in (true, false)
+        b = D.Builder(LoopKernels)
+        b.forward = forward
+        push!(b.used, :y)
+        b.types[:y] = Vector{Float64}
+        n = D.write!(b, length, :y)
+        both = D.filled!(b, [:root, :twice], (Float64, Float64), n) do body, k
+            x = D.write!(body, getindex, :y, k)
+            Any[D.write!(body, sqrt, x), D.write!(body, *, x, 2)]
+        end
+        steps, atoms = D.written(b, D.Block(b.steps, both.atoms))
+        f = Base.eval(LoopKernels, Expr(:->, :y, Expr(:block, steps..., Expr(:tuple, atoms...))))
+        @test Base.invokelatest(f, [4.0, 9.0]) == ([2.0, 3.0], [8.0, 18.0])
+        @test Base.invokelatest(f, Float64[]) == (Float64[], Float64[])
+        @test count(s -> occursin("for ", string(s)), steps) == 1
+    end
 end
 
 @testset "loops: a check in a pass" begin

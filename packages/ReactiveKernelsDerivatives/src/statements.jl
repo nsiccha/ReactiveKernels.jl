@@ -41,7 +41,8 @@ pure(::Statement) = true
 pure(::Written) = true       # it writes only into an array of its own
 pure(s::Choice) = all(pure, s.yes.steps) && all(pure, s.no.steps)
 # A copy is made because a second array is wanted.
-found_again(s::Statement) = s.f !== copy
+# (Two arrays made to be written into are two.)
+found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar))
 
 """
     Builder
