@@ -2351,9 +2351,47 @@ end
     end
 end
 @traceable second_calls_itself(r, n) = n == 0 ? sum(r) : second_calls_itself(2 .* r, n - 1)
+# The length of `fill(x, n)` is an argument, a length or a number that the data give.
+@traceable second_filled_first(x, n) = begin
+    r = fill(x, n)
+    sum(r[1])
+end
+@traceable second_filled_rows(x, n) = begin
+    r = fill(x, n)
+    s = 0.0
+    for k in 1:n; s += k * sum(r[k]); end
+    s
+end
+@traceable second_filled_replaced(x, n) = begin
+    r = fill(x, n)
+    r[1] = 5 .* x
+    sum(r[1]) + 10 * sum(r[2])
+end
+@traceable second_filled_store(x, n) = begin
+    r = fill(x, n)
+    r[1] .+= 1
+    sum(r[2])
+end
+@kernel jax_second_filled(x::Vector{Float64}) = begin
+    as_long = second_filled_first(x, 3)
+    longer = second_filled_first(x, 4)
+    weighted = second_filled_rows(x, 4)
+    by_length = second_filled_rows(x, length(x))
+    replaced = second_filled_replaced(x, 3)
+    selected = second_filled_rows(x[x .> 1.5], 3)
+    counted = sum(fill(x, length(x[x .> 1.5]))[1])
+    # Two rows of the three that the array has room for.
+    stacked = sum(stack(fill(x, length(x[x .> 1.5]))))
+    mapped = sum(map(sum, fill(x, length(x[x .> 1.5]))))
+    lengths = let r = fill(x, 4); length(r) + 10 * length(r[2]); end
+    cells = plate(x, Ref(x)) do xi, u; xi * second_filled_first(u, 2); end
+    in_cells = sum(cells)
+end
 @testset "counters of `while` loops, `fill` of an array and functions that call themselves" begin
     native = second_compared(jax_second_counters, [1.0, 2.0, 4.0])
     @test values(native) == (58.0, 58.0, 58.0, 58.0, 27.0, 84.0)
+    native = second_compared(jax_second_filled, [1.0, 2.0, 4.0])
+    @test values(native) == (7.0, 7.0, 70.0, 42.0, 105.0, 36.0, 7.0, 14.0, 14.0, 34, 49.0)
     refused(ex, message) = begin
         spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}) = begin
             y = $ex
@@ -2397,6 +2435,9 @@ end
     end)
     refused(again, shared(:a))
     refused(:(let a = copy(x), r = fill(a, 2); r[1] .+= 1; sum(r[2]) end), shared(:r))
-    refused(:(let a = copy(x), n = length(x), r = fill(a, n); sum(r[1]) end), "`fill` of an array makes a list of arrays")
+    refused(:(let a = copy(x), n = length(x), r = fill(a, n); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(let a = copy(x), n = length(x), r = fill(a, n); a .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(second_filled_store(copy(x), 3)), shared(:r))
+    refused(:(let a = copy(x); sum(fill(a, 2, 3)[2, 3]) end), "`fill` of this array has no JAX translation")
     refused(:(second_calls_itself(x, 2)), "the function `second_calls_itself` calls itself")
 end

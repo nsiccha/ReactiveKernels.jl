@@ -44,10 +44,11 @@ are recorded in the git history only.
 - **Fixed:** in `jax_source`, a `while` loop that steps its own counter, `k += 1`, and in
   which a local function writes into column `k` translates again, as a `for` loop does. It
   was refused since 0.2.316.
-- **Fixed:** `jax_source` translates `fill(a, 2)` of a vector as `[a, a]`; the module raised
-  an error when it ran. With a length that the source does not write, it is refused: write
-  `[a for _ in 1:n]`. A function that calls itself is refused with a message, instead of a
-  `StackOverflowError`.
+- **Fixed, wrong results:** `jax_source` translates `fill(x, n)` of a vector as the list of
+  `n` times that vector, for any `n` that an allocation takes. The module spread the entries
+  of `x` over the places instead: a wrong value without an error where `n` is `length(x)`,
+  and an error when it ran elsewhere. A function that calls itself is refused with a message,
+  instead of a `StackOverflowError`.
 
 ## 0.2.319
 

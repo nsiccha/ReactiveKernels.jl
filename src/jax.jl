@@ -10438,21 +10438,34 @@ for (f, name) in ((ones, "jnp.ones"), (zeros, "jnp.zeros"))
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(fill), args::Vector{_PyVal})
     x, dims = args[1], args[2:end]
-    if _jax_is_array(x.T)
-        # `fill(a, 2)` is `[a, a]`, a list that has one array at each place.
-        count = length(dims) == 1 && occursin(r"^[1-9][0-9]?$", dims[1].code) ? parse(Int, dims[1].code) : 0
-        count == 0 && _jax_error("`fill` of an array makes a list of arrays, which has a JAX translation only for a ",
-                                 "length from 1 to 99 that the source writes: write `fill(a, 2)` or ",
-                                 "`[a for _ in 1:n]`", _jax_where(ctx))
-        x = _jax_bind!(ctx, :filled, x)
-        return _jax_function_call(ctx, Base.vect, _PyVal[x for _ in 1:count])
-    end
+    _jax_is_array(x.T) && return _jax_filled_rows(ctx, x, _jax_dimension_values(dims))
     E = _jax_eltype(x.T)
     padded = _jax_padded_dims(ctx, fill, dims)
     padded === nothing || return _PyVal("jnp.full(" * padded[1] * ", " * x.code * ", dtype=" *
                                         _jax_dtype(E) * ")", Array{E,padded[4]}, false, padded[2], "", padded[3])
     shape, N = _jax_dims(ctx, fill, dims)
     _PyVal("jnp.full(" * shape * ", " * x.code * ", dtype=" * _jax_dtype(E) * ")", Array{E,N})
+end
+# `fill(x, n)` of an array is a list that has `x` at each of its `n` places, as `[x, x]` is.
+function _jax_filled_rows(ctx::_JaxContext, x::_PyVal, dims::Vector{_PyVal})
+    x = _jax_bind!(ctx, :filled, x)
+    if ctx.host === nothing && length(dims) == 1 && dims[1].T isa Type && dims[1].T <: Integer &&
+       x.T <: AbstractVector{<:Number}
+        # One row per place, with the rows' lengths beside them.
+        size, count = _jax_allocation_size(ctx, only(dims))
+        v = _jax_bind!(ctx, :filled_rows, _PyVal("jnp.broadcast_to(" * x.code * ", (" * size * ",) + " *
+                                                 _py_atom(x.code) * ".shape)", Vector{_jax_argument_type(x)}))
+        sizes = _jax_fresh(ctx, :filled_lengths)
+        _jax_emit!(ctx, sizes * " = (" * (isempty(count) ? size : count) * ", jnp.full((" * size * ",), " *
+                        (isempty(x.extent) ? _py_atom(x.code) * ".shape[0]" : x.extent) * "))")
+        rows, lengths = _jax_length_pair(sizes)
+        isempty(x.extent) && (ctx.scope.flat_positions[lengths] = _JAX_FULL_ROWS)
+        return _jax_group_value(v.code, v.T, rows, lengths)
+    end
+    count = length(dims) == 1 && occursin(r"^[1-9][0-9]?$", dims[1].code) ? parse(Int, dims[1].code) : 0
+    count == 0 && _jax_error("`fill` of this array has no JAX translation: `fill(x, n)` of a vector of numbers and ",
+                             "`fill(A, 2)` of an array with a written length from 1 to 99 have one", _jax_where(ctx))
+    _jax_function_call(ctx, Base.vect, _PyVal[x for _ in 1:count])
 end
 # `similar(A)` and `similar(A, T)`: a new numerical array of `A`'s shape, with
 # its padding (a padded row's length), of `A`'s element type or `T`. Julia
