@@ -213,6 +213,16 @@ end
 @kernel by_factor(q::V, y::V) = begin
     lp = y[1] * (1 / q[2])
 end
+# The same outside the sum: the density itself is `0 * Inf`, `0 / 0` or `0 * 0`.
+@kernel outside_product(q::V, y::V) = begin
+    lp = sum(y .- q[1]) * (1 / q[2])
+end
+@kernel outside_quotient(q::V, y::V) = begin
+    lp = sum(y .- q[1]) / q[2]
+end
+@kernel outside_power(q::V, y::V) = begin
+    lp = sum(y .- q[1]) * q[2]^0.5
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -528,6 +538,16 @@ end
     # A 0 in the data is an ordinary number, for Enzyme too.
     enzyme = ad_value_and_gradient_kernel(Shorter.by_factor, AutoEnzyme(); active = :q, want = :lp)
     @test isequal(slopes(Shorter.by_factor, [0.3, 0.0], [0.0]), last(enzyme([0.3, 0.0], [0.0])))
+    # Outside the sum Enzyme gives `NaN`. Ours is 0 where the sum itself is the factor;
+    # for the power that is the true slope, and elsewhere the value is `NaN` as well.
+    for (kernel, value, slope) in ((Shorter.outside_product, NaN, 0.0), (Shorter.outside_quotient, NaN, NaN), (Shorter.outside_power, 0.0, 0.0))
+        ours = prepare(gradient_kernel(kernel; active = :q))
+        enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+        @test isequal(ours([0.3, 0.0], Float64[]), (value, [0.0, slope]))
+        @test isequal(enzyme([0.3, 0.0], Float64[]), (value, [0.0, NaN]))
+        @test agrees(kernel, [0.3, 0.7], y)
+        @test last(ours([0.3, 0.7], y)) ≈ last(enzyme([0.3, 0.7], y))
+    end
     # One check is enough, around the last product.
     @test count("unless_empty", source_of(gradient_kernel(Shorter.by_chain; active = :q))) <= 2
 end
