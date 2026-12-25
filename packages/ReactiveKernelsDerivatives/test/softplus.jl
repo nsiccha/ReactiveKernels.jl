@@ -67,6 +67,9 @@ for T in (Float64, Float32)
         @kernel $(named(:no_dot))(q::$V, y::$V) = begin
             lp::$T = sum(logaddexp(q, y))
         end
+        @kernel $(named(:no_dot_one))(q::$V, y::$V) = begin
+            lp::$T = sum(log1pexp(q)) + y[1]
+        end
         # Data that the gradient does not flow through, in whole numbers.
         @kernel $(named(:whole_numbers))(q::$V, k::Vector{Int}, m::Vector{Int}) = begin
             lp = sum(q .* logaddexp.(k, m))
@@ -201,8 +204,10 @@ end
     end
     @test all(isnan, [first(pair(T[NaN, 1], T[1])); last(pair(T[NaN, 1], T[1]))])
     # Julia has no such call either, and the refusal names what the author wrote.
-    refusal = try gradient_kernel(spec(:no_dot); active = :q) catch e; e end
-    @test refusal isa GradientError && occursin("`logaddexp` cannot be called with", sprint(showerror, refusal))
+    for (name, called) in (:no_dot => "logaddexp", :no_dot_one => "log1pexp")
+        refusal = try gradient_kernel(spec(name); active = :q) catch e; e end
+        @test refusal isa GradientError && occursin("`$called` cannot be called with", sprint(showerror, refusal))
+    end
     # The value and both slopes read one exponential.
     @test count(r"\b(_native_)?exp\(", join((string(r.source) for r in gradient_kernel(spec(:one_pair); active = :q).graph.recipes), "\n")) == 1
 
