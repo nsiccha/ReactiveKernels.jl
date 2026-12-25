@@ -370,7 +370,10 @@ function matrix_call!(b::Builder, ::typeof(*), args)
     nothing
 end
 function matrix_call!(b::Builder, ::typeof(dot), args)
-    length(args) == 3 && any(a -> is_active(b, a), args) && return write_instead!(b, dot, args[1], write_instead!(b, *, args[2], args[3]))
+    if length(args) == 3 && any(a -> is_active(b, a), args)
+        ordered = dot_in_julias_order!(b, args)
+        return ordered === nothing ? write_instead!(b, dot, args[1], write_instead!(b, *, args[2], args[3])) : ordered
+    end
     # Julia takes matrices of different sizes here if they have as many entries.
     length(args) == 2 && any(a -> is_active(b, a), args) && all(a -> a isa Symbol && atom_type(b, a) <: AbstractMatrix, args) &&
         same_size!(b, size_name(b, args[1]), size_name(b, args[2]))

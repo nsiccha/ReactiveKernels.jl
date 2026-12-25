@@ -374,6 +374,9 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         refuse(own, ": its types are not known")
     end
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
+        dotted || Base.promote_op(*, types...) !== Union{} || refuse("a product of a ", join(types, ", a "), ", which Julia does not have")
+        ordered = dotted ? nothing : in_julias_order!(b, ref, args)
+        ordered === nothing || return ordered
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
             last_ones = apply!(b, f, ref, args[end-1:end], dotted)
             return apply!(b, f, ref, Any[args[1:end-2]; last_ones], dotted)

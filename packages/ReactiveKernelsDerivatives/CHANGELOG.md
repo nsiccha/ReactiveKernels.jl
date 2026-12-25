@@ -389,6 +389,12 @@
 - Refused now as well: `f.(s, Ref(y))` and `f.(s, (y,))` with an `SVector` `s`, for which you
   write `f.(Vector(s), Ref(y))` instead. The message is "is run by the methods for
   `StaticArrayStyle`, which may write into an array it is given".
+- **Fixed:** a product of three or more factors with two or more arrays of whole numbers,
+  such as `x' * X * c` with counts in a `Matrix{UInt8}` and a `Vector{UInt8}`, is taken in
+  the order in which Julia takes it, and so is `dot(x, X, c)`. In another order the counts
+  were multiplied with each other first, and that product wraps around in its small type:
+  the gradient's value and slopes were then wrong without an error. Where Julia chooses the
+  order by the sizes, as for three matrices, such a product is refused; write the brackets.
 
 ## 0.1.1
 

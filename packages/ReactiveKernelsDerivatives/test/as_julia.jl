@@ -12,6 +12,7 @@ using LogExpFunctions: logsumexp
 const V, M = Vector{Float64}, Matrix{Float64}
 const v, u, j, b = [0.5, 0.1], UInt8[200, 100], Int32[typemax(Int32), 1], [true, true]
 const A, C = [0.5 -0.1; 2.0 0.3], UInt8[200 1; 100 2]
+const i, H = Int8[90, 40], Int8[100 50; 27 3]
 # A number that tells two results apart, by their type and by their value.
 for (k, T) in enumerate((Bool, Int, UInt, UInt8, Int32, Float64, Pair, NamedTuple, Tuple, Vector, Matrix, AbstractArray, Type, Any))
     @eval kind(::$T) = $(float(k))
@@ -37,6 +38,19 @@ const VECTORS = [:q, :v, :u, :j, :b, :(q[1:0]), :(v[1:0]), :(u[1:0]), :(q[1:1]),
 const MATRICES = [:(A .* q[1]), :A, :C, :(A[1:0, :] .* q[1]), :(A[:, 1:0] .* q[1]), :(C[1:0, :]), :(C[:, 1:0])]
 const TOGETHER, ARRAYS = [TUPLES; NAMED; PAIRS], [VECTORS; MATRICES]
 
+# Products by the kinds of their factors: a number, a vector, a row, a matrix, a transposed one. The
+# gradient flows through the factor `at`. The others hold small whole numbers, whose products wrap
+# around, or `Float64`s.
+const FACTORS = Dict('n' => (:(q[1]), :(i[1]), :(v[1])), 'v' => (:q, :i, :v), 'r' => (:(q'), :(i'), :(v')), 'm' => (:(A .* q[1]), :H, :A), 't' => (:((A .* q[1])'), :(H'), :(A')))
+product(kinds::String, at, whole) = Expr(:call, :*, (FACTORS[k][j == at ? 1 : whole ? 2 : 3] for (j, k) in enumerate(kinds))...)
+product(::Symbol, at, whole) = "a product, the gradient through factor $at, $(whole ? "whole" : "Float64") data"
+const TWO = vec([join(kinds) for kinds in Iterators.product("nvrmt", "nvrmt")])
+const THREE = vec([join(kinds) for kinds in Iterators.product("nvrmt", "nvrmt", "nvrmt")])
+# `M` is a matrix or a transposed one.
+const FOUR = [join(kinds) for form in ("nnMv", "nnrv", "nMMv", "nrMv", "nrMM", "Mvnn", "rvnn", "rMnn", "MMnn", "MMvn", "rMvn", "rMMn", "MMMv", "rMMM", "rMMv", "MMMM", "nnMM", "nnnv", "vrvn", "mnvn")
+    for kinds in Iterators.product((k == 'M' ? "mt" : k for k in form)...)]
+const DOTS = [:(dot($x, $M, $y)) for M in (:(A .* q[1]), :((A .* q[1])'), :H, :(H')) for x in (:q, :i) for y in (:q, :i)]
+
 every(names...) = [p -> :($f($p)) for f in names]
 const FORMS = [
     # `prod`, `extrema` and `only` have no shortcut.
@@ -56,6 +70,12 @@ const FORMS = [
     "loops" => (VECTORS, [p -> :(begin; s = 0.0; for x in $p; s += 2x; end; s; end), p -> :(begin; s = 0.0; for (k, x) in enumerate($p); s += k * x; end; s; end),
         p -> :(begin; s = 0.0; for (x, y) in zip($p, v); s += x * y; end; s; end), p -> :(begin; s = 0.0; for k in eachindex($p); s += k * $p[k]; end; s; end),
         p -> :(begin; s = 0x00; for x in $p; s += x; end; s; end)]),
+    "products of two" => (TWO, [p -> product(p, at, whole) for at in 1:2 for whole in (true, false)]),
+    "products of three" => (THREE, [p -> product(p, at, whole) for at in 1:3 for whole in (true, false)]),
+    "products of four" => (FOUR, [p -> product(p, at, whole) for at in 1:4 for whole in (true, false)]),
+    "dot of three" => (DOTS, [identity]),
+    "products of a type" => ([:(C, u), :(H, i), :(hcat(j, j), j)], [p -> :(dot(q, $(p.args...))), p -> :(q' * $(p.args[1]) * $(p.args[2])), p -> :(q[1] * $(p.args[1]) * $(p.args[2])), p -> :($(p.args[1]) * $(p.args[2]) * q[1]),
+        p -> :(sum(q[1] * $(p.args[1]) * $(p.args[2]))), p -> :($(p.args[2]) * $(p.args[2])' * (A .* q[1])), p -> :($(p.args[2])' * $(p.args[1]) * q)]),
 ]
 # Where Julia throws, a gradient may give a value for these: `sum(f, x)` and `sum(x')` over no
 # entries, and an array plus a number without a dot. The kernel itself throws there.
@@ -64,8 +84,8 @@ known_to_throw(form) = Meta.isexpr(form, :call) && (form.args[1] === :sum && (le
 # `pairs(p)` is not taken apart, so a row in which it is refuses every tuple.
 takes_pairs_apart(form) = occursin("= pairs(p)", string(form))
 
-const GIVEN = Any[:(q::V), :(v::V), :(u::Vector{UInt8}), :(j::Vector{Int32}), :(b::Vector{Bool}), :(A::M), :(C::Matrix{UInt8})]
-const Q, DATA = [0.4, 0.7], (Cells.v, Cells.u, Cells.j, Cells.b, Cells.A, Cells.C)
+const GIVEN = Any[:(q::V), :(v::V), :(u::Vector{UInt8}), :(j::Vector{Int32}), :(b::Vector{Bool}), :(A::M), :(C::Matrix{UInt8}), :(i::Vector{Int8}), :(H::Matrix{Int8})]
+const Q, DATA = [0.4, 0.7], (Cells.v, Cells.u, Cells.j, Cells.b, Cells.A, Cells.C, Cells.i, Cells.H)
 cell(form) = :(begin; r = $form; told(r) * q[1] + kind(r); end)
 in_julia(form, q) = Core.eval(Cells, :(let q = $q; $(cell(form)); end))
 gives(f, args...) = try f(args...) catch e; e isa InterruptException && rethrow(); e end
