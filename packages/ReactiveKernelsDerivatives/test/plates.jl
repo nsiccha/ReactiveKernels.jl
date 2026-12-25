@@ -531,10 +531,7 @@ end
     @test call(Plates.looped, [0.3], Int[], Float64[]) == (0.0, [0.0])
     @test call(Plates.looped_schools, [0.3, -0.2], Float64[], Float64[]) == (-(0.3^2 + 0.2^2) / 2, [-0.3, 0.2])
     # The way back does not multiply `-Inf` by the number of cells, 0 (`unless_empty`).
-    value, slopes = call(Plates.infinite_outside, [0.3, 0.0], Float64[])
-    @test value == 0 && slopes[1] == 0
-    # The slope of `1 / q[2]` itself, `-Inf`, still meets that 0. Enzyme gives 0.
-    @test_broken slopes[2] == 0
+    @test call(Plates.infinite_outside, [0.3, 0.0], Float64[]) == (0.0, [0.0, 0.0])
     # What the kernel computes outside the cells as well still counts there.
     value, slopes = call(Plates.inside_and_outside, [0.3, 0.7], Float64[])
     @test value ≈ exp(0.3) + log(0.7) && slopes ≈ [exp(0.3), 1 / 0.7]
