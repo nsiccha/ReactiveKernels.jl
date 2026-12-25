@@ -51,6 +51,7 @@ const VALUES = [
     :elseif_arm => :(let n = 0.0; v = if x[1] > 0.75; n = 1.0; x[x .> 2]; elseif x[1] > 0; n = 2.0; x[x .> 1]; else; x[x .> 0]; end; sum(v) + length(v) + n end),
     :known_condition => :(let n = 0.0; v = if length(x) == 3; n = 1.0; x[x .> 1]; else; x[x .> 0]; end; sum(v) + length(v) + n end),
     :throwing_arm => :(let n = 0.0; v = if x[1] > 100; error("too large"); else; n = 2.0; x[x .> 1]; end; sum(v) + length(v) + n end),
+    :count_beside => :(let n = length(x[x .> 0]); v = if x[1] > 0; n = 9; x[x .> 1]; else; x; end; sum(ones(n)) * x[2] + sum(v) + length(v) end),
     :in_a_loop => :(let n = 0.0, s = 0.0; for k in 1:3; v = if x[k] > 1; n += 1.0; x[x .> k]; else; x[x .> 0]; end; s += sum(v) + length(v); end; s + n end),
     :in_a_map => :(sum(map(q -> begin n = 0.0; v = if q > 1; n = 1.0; x[x .> q]; else; x[x .> 0]; end; sum(v) + length(v) + n end, x))),
 ]

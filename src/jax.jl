@@ -5312,7 +5312,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         ctx.locals[n] = _PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false, b.extent,
                                b.limit, b.padded, _jax_handed_origin(b), b.field_extents)
         # A count an arm changes has the larger of the arms' bounds, not the one from before.
-        ends = _PyVal[left[j][k] for j in sort!(collect(keys(left)))]
+        ends = _PyVal[left[j][k + 1] for j in sort!(collect(keys(left)))]
         _all_of(v -> v.code == b.code && v.limit == b.limit, ends) || isempty(b.limit) || _jax_is_array(T) ||
             (v = ctx.locals[n]; ctx.locals[n] = _jax_branch_bound(ctx,
                 _PyVal(v.code, T, false, v.extent, "", v.padded, v.origin, v.field_extents), first(ends), last(ends)))
