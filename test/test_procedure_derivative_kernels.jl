@@ -522,20 +522,18 @@ end
     end
 end
 @testset "a child kernel that asks for a type, and one that joins a list" begin
-    # Only the kernel that asks runs on Julia's own arrays, and the one that calls it in the item's storage.
+    # Where a child stands in an expression, only that child runs on Julia's own arrays. One with
+    # a plate becomes a part of the kernel that calls it, which then runs on them as a whole.
     inside(p) = only(p.body).callee
     in_storage(p) = ReactiveKernels._device_binding(inside(p)) isa ReactiveKernels._DeviceKernel
     types(want) = NamedTuple{(want,)}((Float64,))
     @kernel in_arm(q::V, data::V, on::Bool) = begin
-        y = on ? begin
-            moved = 1.0 .* q
-            asking_child(moved, data)
-        end : 0.0
+        y = on ? asking_child(q, data) : 0.0
         z = on ? asking_in_one(q, data) : 1.0
     end
     for want in (:y, :z)
         p = method(in_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
-        @test in_storage(p) && interpret(p, Q[:, 1], DATA, true) != -1.0
+        @test in_storage(p) == (want === :z) && interpret(p, Q[:, 1], DATA, true) != -1.0
         same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
         m = prepare_nonallocating(p)
         m(Q[:, 1], DATA, true)
