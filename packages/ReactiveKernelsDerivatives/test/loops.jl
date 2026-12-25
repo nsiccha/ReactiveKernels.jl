@@ -35,6 +35,7 @@ module LoopKernels
 using ReactiveKernels
 using ReactiveKernels: rk_log1pexp, _vector_log
 using LinearAlgebra: cholesky, Symmetric, I as unit
+using LogExpFunctions: logistic
 const V, I, M = Vector{Float64}, Vector{Int}, Matrix{Float64}
 
 # --- sums over the passes: value and gradient come from one loop ---
@@ -1475,6 +1476,57 @@ end
         s
     end
 end
+# The weights of a mixture, made before the loop: `1 - w` in the loop, with a name of its own
+# there or before the loop, and one that is `w` again, up to a number.
+@kernel weight_before(q::V, y::V) = begin
+    w = logistic(q[1])
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y); s += log(w * exp(-y[t]^2 / 2) + (1 - w) * exp(-(y[t] - q[2])^2 / 2)); end
+        s
+    end
+end
+@kernel weights_before(q::V, y::V) = begin
+    w = logistic(q[1])
+    v = 1 - w
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y); s += log(w * exp(-y[t]^2 / 2) + v * exp(-(y[t] - q[2])^2 / 2)); end
+        s
+    end
+end
+# The number comes from outside both loops, and from the pass before.
+@kernel weights_in_loops(q::V, y::V) = begin
+    w = logistic(q[1])
+    lp::Float64 = begin
+        s, a = 0.0, w
+        for j in 1:3
+            u = j - w
+            r = 1 - a
+            for t in 1:length(y); s += log(w * exp(-y[t]^2 / 2) + u * exp(-(y[t] - q[2])^2 / 2)) + r * y[t] + a * sin(y[t]); end
+            a = a / 2 + u * q[2]
+        end
+        s
+    end
+end
+@kernel signs_before(q::V, y::V) = begin
+    a = q[1] * q[2]
+    b = -a
+    c = 3 - b
+    d = c - 1
+    lp::Float64 = begin
+        s = 0.0
+        for t in 1:length(y); s += y[t] * exp(b / 3) + sin(c * y[t]) + d / (2 + cos(y[t])) + a * abs2(y[t]); end
+        s
+    end
+end
+# The same without a read of `a`, the number that both come from.
+@kernel origin_unread(q::V, y::V) = begin
+    a = q[1] * q[2]
+    b = -a
+    c = 3 - b
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += y[t] * exp(b / 3) + sin(c * y[t]); end; s; end
+end
 @kernel axis_by_input(q::V, x::V) = begin
     A = q[2] .* x
     lp::Float64 = begin
@@ -1492,6 +1544,14 @@ series(n, a = 0.7) = [sin(a * i) + cos(1.7i) / 2 for i in 1:n]
 const LENGTHS = (1, 2, 3, 20)
 # Each kernel with what the gradient is taken in, and its inputs for `n` passes or so.
 const LOOPS = [
+    (LK.weight_before, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.weight_before, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.weights_before, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.weights_in_loops, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.weights_in_loops, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.signs_before, :q, n -> ([0.3, -0.4], series(n))),
+    (LK.signs_before, :y, n -> ([0.3, -0.4], series(n))),
+    (LK.origin_unread, :q, n -> ([0.3, -0.4], series(n))),
     (LK.observed_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n))),
     (LK.observed_walk, :q, n -> ([0.3], series(n))),
     (LK.observed_walk, :y, n -> ([0.3], series(n))),
@@ -1818,6 +1878,20 @@ end
     @test all(slope(LK.sized_as_another, x) .≈ (0.25 * sum(abs2, x), [sum(abs2, x), 0]))
     @test all(slope(LK.zero_of_complex, z) .≈ (3.0, [6, 0]))
     @test all(slope(LK.similar_of_complex, z) .≈ (2.0, [4, 0]))
+end
+
+# The slope of the weight is a sum of small differences. Taken as the difference of a sum for
+# `w` and one for `1 - w`, it would be up to 2e-10 off here.
+@testset "loops: the weights of two parts that are nearly alike" begin
+    y = series(1000)
+    for kernel in (LK.weight_before, LK.weights_before)
+        g = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+        for x in -2:0.25:2, mean in (0.01, -0.4)
+            w = 1 / (1 + exp(-big(x)))
+            one, two = exp.(-big.(y) .^ 2 ./ 2), exp.(-(big.(y) .- mean) .^ 2 ./ 2)
+            @test first(last(g([x, mean], y))) ≈ w * (1 - w) * sum((one .- two) ./ (w .* one .+ (1 - w) .* two)) rtol = 1e-11
+        end
+    end
 end
 
 # The total starts as a number without a gradient, so the pass is written a second time.

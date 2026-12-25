@@ -319,9 +319,20 @@ function hand_back!(w::Sweep, l::Loop)
     # What the passes hand to values from outside.
     outside = sort!(unique(Symbol[x for d in (arm.whole, arm.entries) for x in keys(d) if !(x in own)]))
     after = Any[]
+    came_from = Dict{Symbol,Any}(x => moved_from(b, x) for x in outside if is_number(b.types[x]))
     for x in outside
-        c = total!(arm, x)
-        is_number(b.types[x]) ? running_sums!(after, pass, x, c) : push!(arm.b.steps, StoreAll(shadow!(w, x), c))
+        haskey(came_from, x) || (push!(arm.b.steps, StoreAll(shadow!(w, x), total!(arm, x))); continue)
+        # `w` and `1 - w` get one sum. The slope of `w` is the difference of theirs, which is
+        # far smaller than the two in a mixture of parts that are alike: of two sums, the
+        # difference would have lost its digits.
+        origin, _ = came_from[x]
+        alike = Symbol[y for y in outside if haskey(came_from, y) && first(came_from[y]) === origin]
+        if length(alike) == 1
+            running_sums!(after, pass, x, total!(arm, x))
+        elseif x === first(alike)
+            parts = Any[(c = total!(arm, y); last(came_from[y]) ? negative!(arm.b, b.types[y], c) : c) for y in alike]
+            running_sums!(after, pass, origin, foldl((a, c) -> plus!(arm.b, b.types[origin], a, c), parts))
+        end
     end
     finish!(pass, unit ? Any[] : given)
     for (j, seed) in enumerate(l.seeds)
@@ -337,6 +348,21 @@ function hand_back!(w::Sweep, l::Loop)
         isempty(factors) && !unit || c isa Number || (c = write!(b, if_any, l.passes, c))
         give!(w, x, c)
     end
+end
+
+"""
+The number that `x` is but for its sign and a number added to it, as `w` for `1 - w`, and
+whether its sign is turned.
+"""
+function moved_from(b::Builder, x::Symbol)
+    s = get(b.definitions, x, nothing)
+    s isa Statement && !s.dotted && s.f in (+, -) || return x, false
+    moving = findall(a -> is_active(b, a), s.args)
+    length(moving) == 1 && length(s.args) <= 2 || return x, false
+    a = s.args[only(moving)]
+    a isa Symbol && b.types[a] === b.types[x] || return x, false
+    origin, turned = moved_from(b, a)
+    origin, turned ⊻ (s.f === (-) && only(moving) == length(s.args))
 end
 
 """

@@ -128,6 +128,10 @@
   `log1p(exp(x))` or `log(1 + exp(x))`, takes one exponential for the value and the slope.
   The value is no longer the one of `log1pexp` bit for bit. Between
   -80 and 80 it is at most 2 units in the last place from the exact value.
+- The slope of a weight `w` that is made before a loop and read in it as `w` and `1 - w`, as
+  in a mixture, is one sum over the passes and no longer the difference of two. For two
+  parts that are nearly alike the slope was up to 1.9e-10 off after 1,000 passes, and is now
+  as exact as with `w` made in the loop: 3.7e-12 at most in the same 42 cases.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also
