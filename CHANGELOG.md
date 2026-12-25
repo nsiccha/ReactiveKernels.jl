@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.333
+
+- **New:** `jax_source` takes a data vector of immutable structs, `rows::Vector{Obs}`, and of
+  records that hold records, `rows::Vector{@NamedTuple{a::Int, inner::Obs}}`, at any depth.
+  `prepare_data` takes the list of the rows, each a dict by field name or a tuple in field
+  order. A call of the module failed inside JAX before, unless only `prepare_data` read the
+  rows.
+- **Changed:** `prepare_data` returns a vector of nested records by columns, as it does for
+  flat ones. It returned the list of the rows. A single struct in the data may be given as a
+  dict by field name, as a named tuple may.
+
 ## 0.2.332
 
 - **Fixed:** `prepare_data` of a `jax_source` module takes an input declared as a

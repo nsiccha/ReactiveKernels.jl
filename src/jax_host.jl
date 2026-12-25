@@ -3925,11 +3925,14 @@ def _rk_fields(x, names):
 """
 
 const _JAX_RECORD_ROWS = """
-def _rk_record_rows(rows, names):
+def _rk_record_rows(rows, names, numbers=False):
     # A vector of named tuples or structs as a caller gives it: its rows, each read by
     # `_rk_fields`.
-    # Its columns are refused: with as many fields as rows they would pass for rows.
-    if hasattr(rows, "keys") or isinstance(rows, tuple) and any(getattr(c, "ndim", 0) for c in rows):
+    # Its columns are refused: with as many fields as rows they would pass for rows. Where
+    # the records hold `numbers` alone, at any depth, an array anywhere is a column.
+    def column(c):
+        return getattr(c, "ndim", 0) or numbers and isinstance(c, tuple) and any(column(f) for f in c)
+    if hasattr(rows, "keys") or isinstance(rows, tuple) and any(column(c) for c in rows):
         raise TypeError("a vector of named tuples or structs is given as the list of its rows, each a dict "
                         "by field name or a tuple of the fields (%s), not as its columns" % ", ".join(names))
     return rows
@@ -4136,7 +4139,8 @@ end
 _host_record_rows!(ctx::_JaxContext, code::AbstractString, @nospecialize(E)) =
     E <: NamedTuple && isconcretetype(E) || _record_struct(E) ?
         _jax_module_helper!(ctx.mod, "_rk_record_rows", _JAX_RECORD_ROWS) *
-        "(" * code * ", " * _jax_field_names_code(E) * ")" : code
+        "(" * code * ", " * _jax_field_names_code(E) *
+        (_jax_nested_records(Vector{E}) ? ", numbers=True)" : ")") : code
 
 # `prepare_data` over the raw data ports of `split`: the host code of its
 # prefix, returning a `dict` of the boundary values under `names` (a ragged
