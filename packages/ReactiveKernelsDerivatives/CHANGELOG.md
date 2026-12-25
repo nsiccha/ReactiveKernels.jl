@@ -78,7 +78,8 @@
 - The slope of a quotient is right where the quotient divided once more is 0 or infinite:
   `log(w / exp(x))` had slope 0 instead of -1 at `x = 400`, without an error, and
   `w * (y / exp(x))` had `NaN` at `x = 720`. The same holds for `inv(x)`, and for a
-  product below the line, as in `w / (3 * exp(x))`.
+  product below the line, as in `w / (3 * exp(x))`. It also holds where only a part is
+  read, as `A[:, 1]` of `A = inv.(W .* q)`, whose logarithm had slope 0 at `q = 1e200`.
 - Not right yet, where a step in between is 0 or infinite although the value is not:
   `log1p(-(1 / (1 + exp(-x))))` over an array has slope 0 instead of -2.7e-261 at
   `x = -600`, and `NaN` from -750 down, both as with Enzyme. `log(3 * logistic(x))` has

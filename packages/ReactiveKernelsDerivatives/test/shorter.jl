@@ -37,6 +37,15 @@ end
 @kernel root_of_weight(w::V, q::V) = begin
     lp::Float64 = sum(sqrt.(w ./ exp.(q)))
 end
+# Only a part of the inverse is read.
+@kernel log_of_column(q::V, W::Matrix{Float64}) = begin
+    A = inv.(W .* q)
+    lp::Float64 = sum(log.(A[:, 1]))
+end
+@kernel log_of_column32(q::Vector{Float32}, W::Matrix{Float32}) = begin
+    A = inv.(W .* q)
+    lp::Float32 = sum(log.(A[:, 1]))
+end
 # `v' * y` is a number written with `*`, and `y` is no factor of it.
 @kernel over_dot(q::V, y::V, v::V) = begin
     w = y .* q
@@ -363,6 +372,16 @@ end
 end
 
 # What is right here stands beside what is not: close to the point, the slopes are right.
+@testset "the slope of an inverse of which only a part is read" begin
+    slope(kernel, q, w) = last(prepare(gradient_kernel(kernel; active = :q))([q, 2q, 4q], w))
+    for s in (1e-200, 2.0, 1e200)
+        @test slope(Shorter.log_of_column, s, [1.0 5.0; 2.0 7.0; 4.0 8.0]) ≈ -1 ./ [s, 2s, 4s] rtol = 1e-14
+    end
+    for s in (1f-25, 2f0, 1f25)
+        @test slope(Shorter.log_of_column32, s, Float32[1 5; 2 7; 4 8]) ≈ -1 ./ [s, 2s, 4s] rtol = 1f-6
+    end
+end
+
 @testset "slopes that are still wrong far out" begin
     slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))
     @test slope(Shorter.log1p_of_quotient, :q, [-300.0]) ≈ -exp(-300) rtol = 1e-13

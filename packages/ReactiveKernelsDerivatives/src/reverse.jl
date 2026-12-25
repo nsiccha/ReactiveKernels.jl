@@ -187,14 +187,17 @@ as `z`, that an operand of the kernel has too.
 struct Rule
     call::String
     names::Dict{Symbol,Any}
+    # The step's own value among `names`, if the step is `x / y` or `inv(y)`.
+    quotient::Union{Nothing,Symbol}
 end
 unknown(rule::Rule, x) = refuse("the derivative of ", rule.call, ", as it is written with `", x, "`")
 
 function rule_of(s::Statement)
-    rule = Rule(show_call(s.ref, s.dotted), Dict{Symbol,Any}())
+    names = Dict{Symbol,Any}()
     stand_in(x) = x
-    stand_in(x::Symbol) = (name = Symbol("#", length(rule.names) + 1); rule.names[name] = x; name)
-    rule, scalar_partials(s.f, stand_in(s.name), Any[stand_in(a) for a in s.args])
+    stand_in(x::Symbol) = (name = Symbol("#", length(names) + 1); names[name] = x; name)
+    result = stand_in(s.name)
+    Rule(show_call(s.ref, s.dotted), names, s.f in (/, inv) ? result : nothing), scalar_partials(s.f, result, Any[stand_in(a) for a in s.args])
 end
 
 # A function in an expression of the table: named there, a name of Base, or the
@@ -220,7 +223,7 @@ end
 function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
     ex.head === :let && return partial!(b, T, ex.args[2], rule)
     if ex.head === :block
-        steps, rule = filter(a -> !(a isa LineNumberNode), ex.args), Rule(rule.call, copy(rule.names))
+        steps, rule = filter(a -> !(a isa LineNumberNode), ex.args), Rule(rule.call, copy(rule.names), rule.quotient)
         for step in steps[1:end-1]
             Meta.isexpr(step, :(=), 2) && step.args[1] isa Symbol || unknown(rule, step)
             rule.names[step.args[1]] = partial!(b, T, step.args[2], rule)
@@ -241,12 +244,12 @@ function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
     named(ref) === (/) ? over!(b, T, args...) : call!(b, named(ref), ref, args; dotted = true)
 end
 
-# Whether `p` is a value `x / y` or `-(x / y)`: the table has the slope of a quotient with
-# the quotient by name.
-function is_quotient(b::Builder, p, rule::Rule)
+# Whether `p` is the step's own value `x / y` or `-(x / y)`: the table has the slope of a
+# quotient with the quotient by name. What is known of that name may be another step, as
+# where only a part of the quotient is read.
+function is_quotient(p, rule::Rule)
     x = Meta.isexpr(p, :call, 2) && named(table_name(rule, p.args[1])) === (-) ? p.args[2] : p
-    s = x isa Symbol ? get(b.definitions, get(rule.names, x, nothing), nothing) : nothing
-    s isa Statement && s.f in (/, inv)
+    x isa Symbol && x === rule.quotient
 end
 
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
@@ -274,7 +277,7 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
         f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3], rule))
         # `x / y` has the slope `-(x / y) / y` in `y`, a quotient of a quotient. It can be 0
         # where its product with `c` is not. `c / y` is the slope in `x` already.
-        f === (/) && !is_one(c) && is_quotient(b, p.args[2], rule) &&
+        f === (/) && !is_one(c) && is_quotient(p.args[2], rule) &&
             return times!(b, T, over!(b, T, c, partial!(b, T, p.args[3], rule)), partial!(b, T, p.args[2], rule))
         # `(c / 2) * (2 * x)`, as in the reverse of `x^2 / 2`, is `c * x`.
         half = made_by(b, c)
