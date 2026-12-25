@@ -328,6 +328,18 @@ end
         body = [Call((:x, :y), c, (:q,)), Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
     same_as_julia(p, ([i + 3.0 * s for i in 1:3, s in 0:2],), (zeros(3, 3), zeros(3, 3), zeros(3), zeros(3, 3));
         externals = (; slope = DeviceGradient(KernelCallee(bound_density; have = (:q,), want = :lp, bound = (; y0)))))
+    # A plate that only a sum reads becomes a sum per arm. Here the arms' results are joined.
+    @kernel joined_density(q::V, y0::V) = begin
+        x = plate(q, y0) do a, b
+            b > 1 ? -b * a^2 : 3a
+        end
+        lp = sum(abs2, x)
+    end
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:lp, :g),
+        body = [Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
+    q, results = [i + 3.0 * s for i in 1:3, s in 0:2], (zeros(3), zeros(3, 3))
+    same_as_julia(p, (q,), results; externals = (; slope = DeviceGradient(KernelCallee(joined_density; have = (:q,), want = :lp, bound = (; y0)))))
+    @test results[2] ≈ [b > 1 ? 4b^2 * a^3 : 18a for (a, b) in zip(q, repeat(y0, 1, 3))]
     # An arm that is a branch over the item's own values has its own condition and arms.
     @kernel nested_live(q::V, y0::V) = begin
         x = plate(q, y0) do a, b
@@ -345,10 +357,10 @@ end
     q, results = [1.0 3.0 1.7; 1.4 3.0 1.6; 1.1 3.0 2.5], (zeros(3, 3), zeros(3, 3), zeros(3, 3))
     same_as_julia(p, (q,), results)
     @test all(results .≈ ([2.0 4.0 2.7; 1.4 6.0 1.6; 1.1 6.0 5.0], [0.0 0.0 0.0; 1.4 6.0 3.2; 1.1 6.0 5.0], [0.0 0.0 0.0; 2.4 3.0 2.6; 2.1 3.0 2.5]))
-    # A vector with another number of entries than the bound one.
+    # A vector with another number of entries than the bound one: the first call fails.
     m, numbers = prepare_device(p, 3; storage = storage_needed(p, q[:, 1])), zeros(Int, 3)
     launch!(m, numbers, results, (q[1:2, :],))
-    @test all(==(ProceduresDevice.WRONG_SHAPE), numbers)
+    @test numbers == [1, 1, 1]
 end
 # Those cells' entries of an argument, against the ones that ordinary Julia picks.
 @testset "the entries that an arm reads" begin
@@ -398,10 +410,10 @@ end
     x, y = [i + 0.1 * s for i in 1:3, s in 1:3], [2.0, 3.0, 4.0]
     same_as_julia(p, (x, Shared(y)), (zeros(3),))
     same_as_julia(p, (x, Shared([2.0])), (zeros(3),))
-    # Two that do not fit are a failure of the item, for one item an error.
+    # Two that do not fit are a failure of the first call, for one item an error.
     m, numbers = prepare_device(p, 3; storage = storage_needed(p, x[:, 1], y)), zeros(Int, 3)
     launch!(m, numbers, (zeros(3),), (x, Shared([2.0, 3.0])))
-    @test all(==(ProceduresDevice.WRONG_SHAPE), numbers)
+    @test numbers == [1, 1, 1]
     @test_throws DimensionMismatch prepare_nonallocating(p)(x[:, 1], [2.0, 3.0])
 end
 

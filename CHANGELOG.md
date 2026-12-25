@@ -60,9 +60,8 @@ are recorded in the git history only.
   loop kept the plan of the kernel, which a device cannot take.
 - **Fixed:** a branch over bound data in a cell of a plate, `b > 1 ? 2a : a` with `b` bound,
   can run on a device in such a method. It did not compile there.
-- In such a method, arrays of different lengths in a plate are a failure of the item, with
-  the number for a wrong shape. A plate over two arrays did not compile for a GPU, where
-  the message of the error has no place.
+- **Fixed:** a plate over two arrays in such a method can run on a GPU. The check of their
+  lengths did not compile there. Arrays that do not fit are a failure of the item.
 - The loop of a plate stands in the method's own code. A plate allocated there on
   every call, and an array made in its cells, `[a, b]`, now takes the method's storage.
 
