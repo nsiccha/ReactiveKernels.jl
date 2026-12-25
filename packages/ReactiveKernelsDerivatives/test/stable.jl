@@ -42,8 +42,9 @@ end
     end
 end
 @kernel gamma_before_loop(q::Vector{Float64}, m::Vector{Int}) = begin
-    lg = loggamma(q[1])
-    lp::Float64 = begin; total = 0.0; for k in m; total += loggamma(q[1] + k) - lg; end; total; end
+    a = q[1]
+    lg = loggamma(a)
+    lp::Float64 = begin; total = 0.0; for k in m; total += loggamma(a + k) - lg; end; total; end
 end
 @kernel gamma_by_count(q::Vector{Float64}, a::Vector{Float64}) = begin lp::Float64 = sum(loggamma.(a .+ q) .- loggamma.(a)) end
 @kernel gamma_rise32(q::Vector{Float32}, m::Vector{Int}) = begin lp::Float32 = sum(SpecialFunctions.loggamma.(q .+ m) .- SpecialFunctions.loggamma.(q)) end
