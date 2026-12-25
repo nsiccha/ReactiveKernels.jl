@@ -15,8 +15,14 @@ function _number(x::AbstractFloat, type)
     isnan(y) && return "special(0x7fc00000u)"
     isinf(x) && return x > 0 ? "special(0x7f800000u)" : "special(0xff800000u)"
     isinf(y) || y == 0 && x != 0 ? _too_large(x) : nothing
-    y < 0 || y === -0.0f0 ? string("(", y, "f)") : string(y, "f")
+    y < 0 || y === -0.0f0 ? string("(", _digits(y), "f)") : string(_digits(y), "f")
 end
+# Julia writes the largest 32-bit number as 3.4028235e38, the shortest text that reads
+# back as it. That decimal lies above the number, and Chrome refuses it in a shader:
+# "value cannot be represented as 'f32'". One digit less lies below the number and
+# reads back as it, in Julia and on the device. No other number's text lies above the
+# largest: the next smaller one is 3.4028233e38.
+_digits(y::Float32) = abs(y) == floatmax(Float32) ? string(y < 0 ? "-" : "", "3.4028234e38") : string(y)
 _too_large(x) = _refuse("the number ", x, ", which a 32-bit number of WGSL cannot hold")
 
 struct Printer

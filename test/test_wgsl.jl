@@ -889,14 +889,30 @@ end
 end
 @testset "wgsl_source: the smallest normal number and the largest are those of 32 bits" begin
     x = [0.3, -2.0, 0.0, 4.5]
-    smallest, largest = string(floatmin(Float32), "f"), string(floatmax(Float32), "f")
+    # The largest is written with one digit less than Julia's text for it, which lies
+    # above the number and which Chrome refuses (`_digits` in `print.jl`).
+    smallest, largest = string(floatmin(Float32), "f"), "3.4028234e38f"
+    @test parse(Float32, "3.4028234e38") === floatmax(Float32)
+    @test parse(Float64, "3.4028234e38") < floatmax(Float32) < parse(Float64, string(floatmax(Float32)))
     for want in ((:total,), (:kept,), (:total, :kept)), pairs in (false, true)
         source = wgsl_source(wgsl_limits, x, 0.5; want, pairs)
         @test occursin(smallest, source.shader)
         @test occursin(largest, source.shader) == (:kept in want)
+        @test !occursin(string(floatmax(Float32)), source.shader)
         # No number that only 64 bits hold.
         @test !occursin(r"e-30[0-9]|e30[0-9]", source.shader)
+        # The device compiles the shader and keeps every entry that Julia keeps.
+        if rk_wgsl_available(source)
+            got = rk_wgsl_evaluate(source, (; x, c = [0.5]), 1; sizes = "{ kept: [$(length(x))] }")
+            @test all(iszero, got["failures"])
+            :kept in want && @test got["kept"] == Float32.(x)
+            :total in want && @test isapprox(only(got["total"]), sum(x .* 0.5); rtol = 1e-6)
+        end
     end
+    # The largest number and its negative, as numbers of a shader.
+    @test ReactiveKernels.ProceduresWGSL._number(floatmax(Float32), :f32) == "3.4028234e38f"
+    @test ReactiveKernels.ProceduresWGSL._number(-Float64(floatmax(Float32)), :f32) == "(-3.4028234e38f)"
+    @test ReactiveKernels.ProceduresWGSL._number(prevfloat(floatmax(Float32)), :f32) == "3.4028233e38f"
     kernel = prepare(wgsl_limits; want = (:total, :kept))
     @test kernel(x, 0.5) == (sum(x .* 0.5), x)
 end

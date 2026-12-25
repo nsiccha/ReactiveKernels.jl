@@ -44,6 +44,10 @@ search through the whole repository, and results that differed from Julia's.
   that `prepare_nonallocating` reads `@. y * log(p)` as `y .* log.(p)`. A message that
   quotes such a statement shows that form: `merge` names `exp.(xs) .+ x` where the
   kernel says `@. exp(xs) + x`, and `wgsl_refusals` lists the step that way.
+- **Fixed:** `wgsl_source` writes the largest 32-bit number as `3.4028234e38f`. Julia's
+  text for it, `3.4028235e38f`, lies above the number, and Chrome refuses a shader that
+  holds it: "value cannot be represented as 'f32'". A kernel that asks for `floatmax`
+  printed such a shader.
 - **Changed:** for `wgsl_source`, `floatmin` and `floatmax` of a number are those of
   32 bits, as every number is on the device. The 64-bit ones were refused as numbers
   that 32 bits cannot hold. The lowering of a summed plate whose cells share a factor
