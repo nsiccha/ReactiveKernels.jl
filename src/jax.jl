@@ -14081,7 +14081,7 @@ function _jax_branch(ctx::_JaxContext, p::Plan, recipe::Recipe, b::_KernelBranch
     env = Dict{Symbol,_PyVal}(_zip(names, inputs))
     mod = _jax_source_module(recipe.op)
     # The branch's source closes over the values its record captured (a
-    # distribution's `prepared standardized` child, say).
+    # distribution's `prepared:standardized` child, say).
     captures = _jax_captures(b.call)
     condition = _jax_lane_decision(ctx, source)
     condition === nothing &&

@@ -154,7 +154,17 @@ valtype(::Value{T}) where {T} = T
 
 Base.:(==)(a::Value, b::Value) = a.id == b.id
 Base.hash(v::Value, h::UInt) = hash(v.id, hash(:ReactiveKernelsValue, h))
-Base.show(io::IO, v::Value{T}) where {T} = print(io, v.name, "::", T)
+# The name as Julia source writes it: a generated or scoped one is `var"…"`.
+Base.show(io::IO, v::Value{T}) where {T} =
+    (Base.show_unquoted(io, v.name); print(io, "::", T))
+
+# The boundary of a kernel, as each kernel type's `show` writes it:
+# `x, var"lp.scale" -> lp`, or `() -> lp` without inputs. A program can hold a
+# kernel, so what `show` prints for one parses.
+function _show_boundary(io::IO, have, want)
+    source(names) = join((sprint(Base.show_unquoted, name) for name in names), ", ")
+    print(io, isempty(have) ? "()" : source(have), " -> ", source(want))
+end
 
 struct _NoKernelSource end
 const _NO_KERNEL_SOURCE = _NoKernelSource()
@@ -2817,7 +2827,7 @@ struct _AuthoredInputCheck{T,Name} end
 Base.@nospecializeinfer Base.:(==)(@nospecialize(a::_AuthoredInputCheck),
                                    @nospecialize(b::_AuthoredInputCheck)) = a === b
 Base.show(io::IO, ::_AuthoredInputCheck{T,Name}) where {T,Name} =
-    print(io, "@kernel argument :", Name, "::", T)
+    (print(io, "@kernel argument "); Base.show_unquoted(io, QuoteNode(Name)); print(io, "::", T))
 @inline function (check::_AuthoredInputCheck{T})(value) where {T}
     value isa T || throw(MethodError(check, (value,)))
     nothing
@@ -2828,6 +2838,10 @@ end
 struct _AuthoredCallCheck{Types,Names}
     body::Tuple
 end
+# The function of an input check as a program holds it: without the `body` of a
+# call's check, which only planning reads. `code_expr` then shows the check that
+# runs, and its text holds no value of the graph.
+_program_check(@nospecialize(f)) = f isa _AuthoredCallCheck ? typeof(f)(()) : f
 # The checks an authored check makes, one for each argument, in argument order.
 _authored_argument_checks(check::_AuthoredInputCheck) = Any[check]
 _authored_argument_checks(::_AuthoredCallCheck{Types,Names}) where {Types,Names} =

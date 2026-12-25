@@ -397,10 +397,10 @@ function _kernel_batched_signature_callable(
 end
 
 function Base.show(io::IO, spec::KernelSpec)
-    have = join(string.(spec.have_names), ", ")
-    want = join(string.(spec.want_names), ", ")
-    print(io, "KernelSpec(", have, " -> ", want, "; ",
-          length(spec.ports), " ports, ", length(spec.graph.recipes), " recipes)")
+    print(io, "KernelSpec(")
+    _show_boundary(io, spec.have_names, spec.want_names)
+    print(io, "; ports = ", length(spec.ports), ", recipes = ",
+          length(spec.graph.recipes), ")")
 end
 
 Base.keys(spec::KernelSpec) = Tuple(spec.port_order)
@@ -2133,8 +2133,8 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
     pending_checks = copy(p.checks)
     ready(c) = _check_arguments_known(a -> haskey(expr_of, canon_id(g, a.id)), c)
     emit_checks!() = _emit_ready_checks!(pending_checks, ready) do c
-        f = c.f isa _AuthoredCallCheck ? typeof(c.f)(()) : c.f
-        push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check), QuoteNode(f),
+        push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check),
+            QuoteNode(_program_check(c.f)),
             (a isa Value ? expr_of[canon_id(g, a.id)] : a for a in c.args)...))
     end
     typed_locals = false
