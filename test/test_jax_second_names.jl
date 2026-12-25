@@ -2151,3 +2151,73 @@ end
     refused(:(let a = copy(x), o = (; k = 2.0); second_default_by!(a; o...) end), "the keyword argument `o...`")
     @test second_compared(jax_second_handed_on, [1.0, 3.0, 4.0]).y == 11.0 .+ [2.0, 6.0, 8.0]
 end
+
+# An index vector that the kernel is given may have one position twice. In Julia both
+# places of the view are then one entry; the translation has two, and says so when it runs.
+@traceable second_add_one!(v) = begin
+    v .+= 1
+    nothing
+end
+@traceable second_add_at!(w, at) = begin
+    v = view(w, at)
+    v .+= 1
+    nothing
+end
+@kernel jax_second_indexed(x::Vector{Float64}, ix::Vector{Int}) = begin
+    all_at_once = let a = copy(x), v = view(a, ix); v .+= 1; a end
+    one = let a = copy(x), v = view(a, ix); v[1] = 7.0; collect(v) end
+    loop = let a = copy(x), v = view(a, ix); for k in 1:2, i in eachindex(v); v[i] += k; end; a end
+    helper = let a = copy(x), v = view(a, ix); second_add_one!(v); a end
+    inside = let a = copy(x); second_add_at!(a, ix); a end
+    columns = let a = x .* x', v = view(a, :, ix); v .*= 2; vec(a) end
+    computed = let a = copy(x), k = map(i -> i + 0, ix), v = view(a, k); v .+= 1; a end
+    views = let a = copy(x); @views a[ix] .+= 1; a end
+end
+# Julia's values with a repeat too: nothing is written through the view, or not here, or
+# the index cannot have one.
+@kernel jax_second_indexed_apart(x::Vector{Float64}, ix::Vector{Int}) = begin
+    into_the_array = let a = copy(x), v = view(a, ix); a .+= 1; collect(v) end
+    entry_of_the_array = let a = copy(x), v = view(a, ix); a[1] = 7.0; collect(v) end
+    copied = let a = copy(x); a[ix] .+= 1; a end
+    not_taken = let a = copy(x), v = view(a, ix); if x[1] > 100; v .+= 1; end; a end
+    sorted = let a = copy(x), k = sortperm(x), v = view(a, k); v .+= 1; a end
+    range = let a = copy(x), v = view(a, 1:2); v .+= 1; a end
+end
+@testset "a store through a view whose index has a position twice" begin
+    x = [1.0, 3.0, 2.0]
+    checks(source) = count("_rk_positions_apart(", string(source)) - count("def _rk_positions_apart(", string(source))
+    names = Tuple(o.name for o in outputs(jax_second_indexed))
+    sources = [jax_source(jax_second_indexed; want) for want in names]
+    # One check for each view, and none in a loop.
+    @test all(==(1), map(checks, sources))
+    loop = string(sources[findfirst(==(:loop), names)])
+    @test findlast("_rk_positions_apart(", loop).start < findfirst("def loop_body", loop).start
+    names_apart = Tuple(o.name for o in outputs(jax_second_indexed_apart))
+    apart = jax_source(jax_second_indexed_apart; want = names_apart)
+    @test checks(apart) == 1
+    if rk_jax_available()
+        for ix in ([3, 1, 2], [2, 1])
+            native = prepare(jax_second_indexed; want = names)(copy(x), copy(ix))
+            emitted = rk_jax_evaluate(jax_source(jax_second_indexed; want = names), :kernel, (x, ix)).value
+            for (name, n, e) in zip(names, native, emitted)
+                @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
+            end
+        end
+        native = prepare(jax_second_indexed_apart; want = names_apart)(copy(x), [1, 1, 3])
+        emitted = rk_jax_evaluate(apart, :kernel, (x, [1, 1, 3])).value
+        for (name, n, e) in zip(names_apart, native, emitted)
+            @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
+        end
+        for source in sources
+            message = try
+                rk_jax_evaluate(source, :kernel, (x, [1, 1, 3]))
+                "no error"
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("has a position twice", message)
+        end
+    else
+        @test_skip rk_jax_available()
+    end
+end

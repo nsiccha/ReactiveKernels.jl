@@ -44,9 +44,12 @@ in each pass of `for k in 1:n`. A helper that gives such a function the entries 
 list in turn needs a list whose entries are arrays of their own, such as
 `[copy(a), 2 .* a]` and not `[a, vec(a)]`. A `@traceable` function that a call names in
 such a way hands back what it wrote. As in Julia, a function is given the array itself,
-which a later argument may write into: `f(A, g!(A))`. An index vector that is an input,
-or that the kernel computes, is taken to have no position twice: where `ix` has one,
-`v = view(A, ix); v .+= 1` gives other values than Julia, without an error.
+which a later argument may write into: `f(A, g!(A))`. A store through a view at an index
+vector, `v = view(A, ix); v .+= 1`, needs an index without repeats: in Julia the two
+places of a position that `ix` names twice are one entry, and the translated view has two.
+From 0.2.317 the module checks an index that is an input, or that the kernel computes,
+when it runs, and raises where a position comes twice. Before, it gave other values than
+Julia, without an error. A view that is only read is not checked.
 `===` decides while tracing, on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 

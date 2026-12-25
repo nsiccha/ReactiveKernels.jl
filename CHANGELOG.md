@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.317
+
+- **Fixed, wrong results:** in `jax_source`, a store through a view at an index vector,
+  `v = view(a, ix); v .+= 1` or `@views a[ix] .+= 1`, checks when the module runs that
+  `ix` names no position twice, and raises where it does. In Julia both places of such a
+  position are one entry. The module gave other values, without an error. The check is
+  made where the store is, once before a loop, and not for an index that the source
+  shows to have no repeats, as a range or `sortperm(x)`.
+
 ## 0.2.316
 
 - **Fixed, wrong results:** in `jax_source`, more stores through a second name of
