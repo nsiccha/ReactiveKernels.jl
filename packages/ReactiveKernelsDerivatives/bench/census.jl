@@ -53,7 +53,7 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
         end
         for v in r.outputs
             n = RKD.fresh!(b, v.name)
-            T = b.types[n] = stand_in(valtype(v))
+            T = b.types[n] = stand_in(RK.valtype(v))
             any(flows) && RKD.carries(T) && push!(b.active, n)
             values[canon_id(p.graph, v.id)] = n
         end
@@ -64,8 +64,8 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
         matched = length(body.have) == length(inputs)
         inner = Bool[matched ? flows[k] : true for k in eachindex(body.have)]
         kind === :scan && any(flows) && matched && (inner[1] = true)
-        inner_types = Type[valtype(v) === Any && matched && RKD.is_array(RKD.atom_type(b, inputs[k])) ?
-                eltype(RKD.atom_type(b, inputs[k])) : valtype(v) === Any ? Float64 : stand_in(valtype(v))
+        inner_types = Type[RK.valtype(v) === Any && matched && RKD.is_array(RKD.atom_type(b, inputs[k])) ?
+                eltype(RKD.atom_type(b, inputs[k])) : RK.valtype(v) === Any ? Float64 : stand_in(RK.valtype(v))
             for (k, v) in enumerate(body.have)]
         append!(found, obstacles(body, inner, inner_types, isempty(place) ? string(kind) : string(place, "/", kind)))
     end
@@ -87,7 +87,7 @@ end
 function obstacles(m::Model)
     p = plan(m.kernel; want = (m.want,))
     names = collect(m.kernel.have_names)
-    types = Type[haskey(m.types, n) ? m.types[n] : stand_in(valtype(v)) for (n, v) in zip(names, p.have)]
+    types = Type[haskey(m.types, n) ? m.types[n] : stand_in(RK.valtype(v)) for (n, v) in zip(names, p.have)]
     obstacles(p, Bool[n in m.active for n in names], types)
 end
 
@@ -102,12 +102,22 @@ function outcome(m::Model)
     end
 end
 
+const NOT_FURTHER = "the census could not look further"
 function all_obstacles(m::Model)
     try
         obstacles(m)
     catch e
-        [Obstacle("", "the census could not look further", first(sprint(showerror, e), 300))]
+        [Obstacle("", NOT_FURTHER, first(sprint(showerror, e), 300))]
     end
+end
+
+# A fault of the census itself must not pass for a result.
+function report_faults(io, rows)
+    faults = [(r.name, o.message) for r in rows for o in r.found if o.cause == NOT_FURTHER]
+    looked = count(r -> r.result != "accepted", rows)
+    println(io, "models whose obstacles could not be listed: ", length(faults), " of ", looked)
+    foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(last, faults))
+    looked > 0 && length(faults) == looked && error("the census listed the obstacles of no model: ", last(first(faults)))
 end
 
 # What makes two models the same for the reverse mode: the same obstacles in the
@@ -124,6 +134,7 @@ function census(models, not_built; io = stdout)
         (; m.group, m.name, result, first = result == "refused" ? cause(message) : message, message, found,
            structure = result == "accepted" ? "accepted" : structure(found))
     end
+    report_faults(io, rows)
     for group in unique(r.group for r in rows)
         mine = filter(r -> r.group == group, rows)
         println(io, "\n== ", group, ": ", length(mine), " models, ", length(unique(r.structure for r in mine)), " distinct sets of obstacles")
