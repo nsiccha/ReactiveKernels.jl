@@ -179,6 +179,52 @@ end
     end
     lp::Float64 = one_over(cells)
 end
+# The same for a plate inside the cell of a plate, in a kernel that is called, and where
+# another plate reads the cells too, each at its own row.
+@kernel one_over_inner_cells(q::V, groups::Vector{V}) = begin
+    cells = plate(groups) do group
+        inner = plate(group) do y
+            y * q[1]
+        end
+        1 / sum(inner)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel one_over_inner_branches(q::V, groups::Vector{V}) = begin
+    cells = plate(groups) do group
+        inner = plate(group) do y
+            y > 0 ? log(y) * q[1] : y * q[1]
+        end
+        1 / sum(inner)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel one_over_inner_entries(q::V, groups::Vector{V}) = begin
+    cells = plate(groups) do group
+        1 / sum(q[1] .* group)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel one_over_its_cells(m::Float64, y::V) = begin
+    cells = plate(y) do yi
+        m * yi
+    end
+    total::Float64 = 1 / sum(cells)
+end
+@kernel one_over_called_cells(q::V, groups::Vector{V}) = begin
+    y = groups[1]
+    lp::Float64 = one_over_its_cells(q[1], y)
+end
+@kernel one_over_cells_read_by_row(q::V, groups::Vector{V}) = begin
+    y = groups[1]
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : yi * q[1]
+    end
+    others = plate(cells, y) do c, yi
+        c * yi
+    end
+    lp::Float64 = 1 / sum(cells) + sum(others)
+end
 # A loop over an array that is a constant of the module.
 const WEIGHTS = [0.5, -1.5, 2.0]
 @kernel over_a_constant(q::V, y::V) = begin
@@ -255,10 +301,12 @@ end # module
     # Whose sum it is decides the sign: the kernel's own, or Julia's. The long array is added
     # up several entries at a time.
     for (spec, sign) in ((L.one_over_a_dotted_sum, -1), (L.one_over_the_entries, -1), (L.one_over_plain_cells, 1),
-                         (L.one_over_cells, 1), (L.one_over_cells_read_again, 1), (L.one_over_cells_in_a_function, -1))
+                         (L.one_over_cells, 1), (L.one_over_cells_read_again, 1), (L.one_over_cells_in_a_function, -1),
+                         (L.one_over_inner_cells, 1), (L.one_over_inner_branches, 1), (L.one_over_inner_entries, -1),
+                         (L.one_over_called_cells, 1), (L.one_over_cells_read_by_row, 1))
         kernel, slope = prepare(spec), prepare(gradient(spec))
         for n in (0, 1, 2, 100)
-            y = fill(-0.0, n)
+            y = haskey(spec.ports, :groups) ? [fill(-0.0, n)] : fill(-0.0, n)
             @test first(slope([1.0, 0.0], y)) === kernel([1.0, 0.0], y) === (n == 0 ? Inf : sign * Inf)
         end
     end
