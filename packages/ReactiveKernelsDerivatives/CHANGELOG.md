@@ -58,6 +58,11 @@
   value is finite. `logsumexp(x)` of a whole array is taken now.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
+  That DiffRules needs LogExpFunctions 1, so the package can no longer be installed
+  beside LogExpFunctions 0.3, nor beside SpecialFunctions before 2.8.
+- A loop that is written in several attempts, because a running value changes its type
+  or starts to depend on the inputs, keeps apart two functions of the same name that
+  the kernel closes over: one could be called in place of the other.
 - A loop, a `zip`, a `scan` or a plate whose cells decide a branch may run over a part of
   an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
   comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
