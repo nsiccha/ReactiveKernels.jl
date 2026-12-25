@@ -292,6 +292,18 @@
   now ("deepcopy of Modules"); `prepare` works and allocates.
 - `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
   gradient flows through `x`.
+- **Fixed, wrong value and slope:** `diag(Z')` and `Diagonal(Z')` of complex data gave the
+  conjugates of what Julia gives, and `diag(Hermitian(Z))` the imaginary parts that Julia
+  leaves out. In a plate over `eachcol(A)`, a complex number of the cell beside its column
+  was conjugated, and `dot` of a column with small whole numbers, such as `UInt8`, did not
+  wrap around as Julia's does.
+- `I(n)` is the diagonal matrix it is in Julia, and a triangle or a `Diagonal` divided by a
+  number stays one: `(2.0 * I(n)) * x` with an infinite entry, or a triangle divided by 0,
+  gave `NaN` where Julia has 0 beside the diagonal. The solve `(L / k) \ y` is taken now.
+  `A .+ s .* Matrix{Float64}(I, n, n)` gives the `NaN` that Julia gives for an infinite `s`,
+  and with `Matrix{Float32}(I, n, n)` a whole number above 2^24 is rounded as in Julia.
+- `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` of a `Symmetric`
+  matrix, which Julia does not have, is refused.
 
 ## 0.1.1
 

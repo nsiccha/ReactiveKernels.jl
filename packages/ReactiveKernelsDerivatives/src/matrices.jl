@@ -62,14 +62,23 @@ ReactiveKernels.@traceable shifted(A, s) = add_to_diagonal!(identity.(A), s, Lin
 # `A .+ s .* Matrix(I, rows, columns)`.
 ReactiveKernels.@traceable shifted(A, s, rows, columns) =
     add_to_diagonal!(identity.(with_size(A, rows, columns)), s, rows)
+# The same where the unit matrix has numbers for its zeros, `nought`: `s * 0.0` is `NaN` for an infinite `s`,
+# where `s * false` is 0, and `s * 1.0f0` rounds a large whole number.
+ReactiveKernels.@traceable shifted(A, s, rows, columns, nought) =
+    add_unit!(identity.(with_size(A, rows, columns)), s * oneunit(nought), s * nought, rows)
 @inline with_size(A, rows, columns) = (size(A, 1) == rows == columns == size(A, 2) || sizes_differ(A, A); A)
 # `Matrix{E}(I, rows, columns)`. The core keeps the matrix from call to call where `zeros` names an
 # argument, not a type parameter; Julia compiles for each `E` where there is a parameter.
 ReactiveKernels.@traceable unit_matrix(E::Type{T}, rows, columns) where {T} = add_to_diagonal!(zeros(E, rows, columns), true)
+# The diagonal of `I(n)`.
+ReactiveKernels.@traceable all_true(n) = fill(true, n)
 # `Matrix{E}(s * I, rows, columns)`, which has zeros beside the diagonal for any `s`.
 ReactiveKernels.@traceable scaled_unit(E::Type{T}, rows, columns, s) where {T} = add_to_diagonal!(zeros(E, rows, columns), s)
 # The structured matrix `x` as a plain one.
 ReactiveKernels.@traceable dense(x) = add_entries!(zeros(eltype(x), size(x, 1), size(x, 2)), x)
+# `tril(A)` and `triu(A)`, for which `A` need not be square.
+ReactiveKernels.@traceable lower_part(A) = add_lower!(zeros(eltype(A), size(A, 1), size(A, 2)), A)
+ReactiveKernels.@traceable upper_part(A) = add_upper!(zeros(eltype(A), size(A, 1), size(A, 2)), A)
 function add_entries!(out, c)
     out .+= c
     out
@@ -103,6 +112,15 @@ function add_to_diagonal!(out, c, n = min(size(out, 1), size(out, 2)))
         out[j, j] += entry_of(c, j)
     end
     out
+end
+# `beside` is 0 or `NaN`.
+function add_unit!(out, s, beside, n)
+    if !(beside == 0)
+        for j in 1:n, i in 1:n
+            i == j || (out[i, j] += beside)
+        end
+    end
+    add_to_diagonal!(out, s, n)
 end
 # The reverse of the sum of the logarithms of the diagonal of `L`.
 function add_inverse_diagonal!(out, c, L)
@@ -300,13 +318,14 @@ from_lower(A) = Symmetric(A, :L)
 # Written twice, these are computed once.
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
-    from_lower, checked_symmetric, diagonal, dense, unit_matrix, scaled_unit, transposed_times,
+    from_lower, checked_symmetric, diagonal, dense, lower_part, upper_part, unit_matrix, scaled_unit, all_true, transposed_times,
     many_columns, squares_solved])
 # These give arrays of their own, so what they read may be written into afterwards.
-append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, transposed_times, squares_solved])
+append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, lower_part, upper_part,
+    transposed_times, squares_solved])
 append!(SIZED_BY_ARRAYS, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, Symmetric, Hermitian,
     LowerTriangular, UpperTriangular, Diagonal, from_lower, checked_symmetric, upper_factor, lower_factor, stored_factor,
-    stored_triangle, shifted, diagonal, dense, transposed_times])
+    stored_triangle, shifted, diagonal, dense, lower_part, upper_part, transposed_times])
 
 # --- from the author's calls to steps ----------------------------------------------------
 
@@ -347,22 +366,33 @@ named_constant(s::Scope, x::GlobalRef) = isdefined(x.mod, x.name) && isconst(x.m
 named_constant(s::Scope, x::Symbol) = haskey(s.names, x) ? nothing : named_constant(s, GlobalRef(s.mod, x))
 matrix_call!(b::Builder, f::Union{typeof(tril),typeof(triu)}, args) =
     length(args) == 1 && atom_type(b, only(args)) <: StridedMatrix && is_active(b, only(args)) ?
-    write!(b, dense, call!(b, f === tril ? LowerTriangular : UpperTriangular,
-        GlobalRef(LinearAlgebra, f === tril ? :LowerTriangular : :UpperTriangular), args)) : nothing
+    write!(b, f === tril ? lower_part : upper_part, only(args)) : nothing
 # A number times a triangle stays a triangle, and one times a diagonal matrix that.
 function matrix_call!(b::Builder, ::typeof(*), args)
-    length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
+    length(args) == 2 && any(a -> is_active(b, a) || is_unit(b, a), args) || return nothing
     row = get(b.definitions, args[1], nothing)
     # `x' * A` is `(A' * x)'`.
     row isa Statement && atom_type(b, args[1]) <: RowVector && row.f in (adjoint, transpose) &&
         atom_type(b, args[2]) <: AbstractMatrix && !(atom_type(b, args[2]) <: RowVector) &&
         return write!(b, row.f, write!(b, transposed_times, args[2], only(row.args)))
     k, X = is_number(atom_type(b, args[1])) ? args : reverse(args)
-    is_number(atom_type(b, k)) || return nothing
+    is_number(atom_type(b, k)) ? in_triangle!(b, X, entries -> over_entries!(b, *, k, entries)) : nothing
+end
+matrix_call!(b::Builder, ::typeof(/), args) =
+    length(args) == 2 && any(a -> is_active(b, a), args) && is_number(atom_type(b, args[2])) ?
+    in_triangle!(b, args[1], entries -> over_entries!(b, /, entries, args[2])) : nothing
+# Whether `X` is `I(n)`. A number times it gets a buffer also where no gradient flows through it.
+function is_unit(b::Builder, X)
+    s = get(b.definitions, X, nothing)
+    s isa Statement && s.f === Diagonal || return false
+    d = get(b.definitions, only(s.args), nothing)
+    d isa Statement && d.f === all_true
+end
+# What is not stored in `X` stays 0, also times `Inf` or divided by 0.
+function in_triangle!(b::Builder, X, scaled!)
     for (wrapper, entries) in ((LowerTriangular, dense), (UpperTriangular, dense), (Diagonal, diagonal))
         atom_type(b, X) <: wrapper || continue
-        scaled = over_entries!(b, *, k, write!(b, entries, X))
-        return call!(b, wrapper, GlobalRef(LinearAlgebra, nameof(wrapper)), Any[scaled])
+        return call!(b, wrapper, GlobalRef(LinearAlgebra, nameof(wrapper)), Any[scaled!(write!(b, entries, X))])
     end
     nothing
 end
@@ -373,9 +403,11 @@ function matrix_call!(b::Builder, ::typeof(dot), args)
         same_size!(b, size_name(b, args[1]), size_name(b, args[2]))
     nothing
 end
-# `I(n)`.
-matrix_call!(b::Builder, f::LinearAlgebra.UniformScaling, args) =
-    f === I && length(args) == 1 && atom_type(b, only(args)) <: Integer ? write!(b, unit_matrix, type_name(Bool), args[1], args[1]) : nothing
+# `I(n)` is a diagonal matrix, and a product with it leaves out what stands beside the diagonal.
+function matrix_call!(b::Builder, f::LinearAlgebra.UniformScaling, args)
+    f === I && length(args) == 1 && atom_type(b, only(args)) <: Integer || return nothing
+    call!(b, Diagonal, GlobalRef(LinearAlgebra, :Diagonal), Any[write!(b, all_true, only(args))])
+end
 # `A + s * I`, for which there is no buffer otherwise.
 matrix_call!(b::Builder, ::typeof(+), args) = plus_identity!(b, args, identity)
 matrix_call!(b::Builder, ::typeof(-), args) = plus_identity!(b, args, -)
@@ -413,8 +445,9 @@ function plus_unit_matrix!(b::Builder, args)
         for (shift, unit) in (s.args, reverse(s.args))
             u = get(b.definitions, unit, nothing)
             u isa Statement && u.f === unit_matrix && is_number(atom_type(b, shift)) && u.args[2] === u.args[3] || continue
-            A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift), eltype(atom_type(b, unit))), A)
-            return write!(b, shifted, A, shift, u.args[2:3]...)
+            E = eltype(atom_type(b, unit))
+            A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift), E), A)
+            return write!(b, shifted, A, shift, u.args[2:3]..., (E === Bool ? () : (zero(E),))...)
         end
     end
     nothing
@@ -443,13 +476,13 @@ end
 function matrix_call!(b::Builder, ::typeof(diag), args)
     length(args) == 1 && atom_type(b, only(args)) <: AbstractMatrix || return nothing
     A = only(args)
-    # These all have the diagonal of the matrix below them.
+    # These all have the diagonal of the matrix below them; `adjoint` and `Hermitian` only of real numbers.
     while true
         s = get(b.definitions, A, nothing)
         s isa Statement && !s.dotted || break
         s.f === Diagonal && atom_type(b, only(s.args)) <: AbstractVector && return only(s.args)
         if s.f in (LowerTriangular, UpperTriangular, Symmetric, Hermitian, from_lower, transpose, adjoint) &&
-                atom_type(b, first(s.args)) <: AbstractMatrix
+                atom_type(b, first(s.args)) <: (s.f in (adjoint, Hermitian) ? AbstractMatrix{<:Real} : AbstractMatrix)
             A = first(s.args)
         elseif s.f in (lower_factor, upper_factor)
             A = write!(b, stored_factor, only(s.args))
@@ -458,7 +491,7 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
         end
     end
     atom_type(b, A) <: Triangle{<:Any,<:Matrix} && (A = write!(b, stored_triangle, A))
-    atom_type(b, A) <: Union{StridedMatrix,Symmetric,Hermitian,Triangle} ? write!(b, diagonal, A) : nothing
+    atom_type(b, A) <: Union{StridedMatrix,Symmetric,Hermitian,Triangle,Adjoint{<:Complex,<:Matrix}} ? write!(b, diagonal, A) : nothing
 end
 function matrix_call!(b::Builder, ::typeof(getproperty), args)
     C, name = args
@@ -625,8 +658,8 @@ end
 array_rule!(w::Sweep, ::typeof(tr), s::Statement, c) = give_update!(w, only(s.args), add_to_diagonal!, c)
 array_rule!(w::Sweep, ::typeof(dense), s::Statement, c) = give!(w, only(s.args), c)
 
-array_rule!(w::Sweep, ::Type{LowerTriangular}, s::Statement, c) = give_update!(w, only(s.args), add_lower!, c)
-array_rule!(w::Sweep, ::Type{UpperTriangular}, s::Statement, c) = give_update!(w, only(s.args), add_upper!, c)
+array_rule!(w::Sweep, ::Union{Type{LowerTriangular},typeof(lower_part)}, s::Statement, c) = give_update!(w, only(s.args), add_lower!, c)
+array_rule!(w::Sweep, ::Union{Type{UpperTriangular},typeof(upper_part)}, s::Statement, c) = give_update!(w, only(s.args), add_upper!, c)
 array_rule!(w::Sweep, ::typeof(lower_factor), s::Statement, c) = give_update!(w, only(s.args), add_lower!, c)
 array_rule!(w::Sweep, ::typeof(upper_factor), s::Statement, c) = give_update!(w, only(s.args), add_upper!, c)
 array_rule!(w::Sweep, ::Type{Diagonal}, s::Statement, c) =

@@ -291,6 +291,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     end
     f === cumsum && axis == 1 && atom_type(b, x) <: AbstractVector && return write!(b, cumsum, x)
     atom_type(b, x) <: AbstractMatrix || refuse("`", nameof(f), "` over an axis of a ", atom_type(b, x))
+    f === cumsum && atom_type(b, x) <: Union{Symmetric,Hermitian} && refuse("`cumsum` of a symmetric matrix, for which Julia has none")
     is_structured(atom_type(b, x)) && (x = write!(b, dense, x))
     write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
 end
