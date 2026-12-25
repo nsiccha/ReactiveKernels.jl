@@ -39,7 +39,7 @@ end
 const NUMBERS = (:softplus, :softplus_nonpositive, :rules_and_their_steps, :softplus_of_all, :softplus_nonpositive_of_all,
     :value_of_the_author, :twice_the_same, :around_a_loop, :entries_in_a_loop, :written_over,
     :rules_and_their_steps_of_all, :by_function)
-const GAMMAS = (:gammas, :gammas_of_all, :log_and_its_derivative, :logs_in_a_loop)
+const GAMMAS = (:gammas, :gammas_of_all, :log_and_its_derivative, :logs_in_a_loop, :bent_once, :bent_of_all, :bent_in_a_loop)
 @testset "rules: $name, $(M.T)" for M in (In64, In32), name in (NUMBERS..., (M === In64 ? GAMMAS : ())...)
     for q in (M.T[0.5, 1.25], M.T[3.5, 0.25]), y in (M.T[0.75, 0.5], M.T[2.5, 40.0])
         compare(getglobal(M, name), q, y)
