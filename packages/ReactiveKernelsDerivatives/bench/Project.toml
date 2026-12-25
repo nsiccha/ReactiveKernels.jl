@@ -17,7 +17,7 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 [compat]
 DifferentiationInterface = "0.7"
 Enzyme = "0.13"
-LogExpFunctions = "0.3.6, 1.0.2"
+LogExpFunctions = "1.0.2"
 MutatingFunctions = "0.1.10"
 ReactiveKernels = "0.2.318"
 ReactiveKernelsDistributionKernels = "0.1"

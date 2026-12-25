@@ -390,7 +390,7 @@ end
     @test all(g(:renamed_in_loop, q) .≈ (-2, [4, 4])) && all(g(:typed_in_loop, q) .≈ (-2, [4, 4]))
     none = Int[]
     @test g(:gathered_in_loop, T[0], T[1, 2], none) == (0, [0]) && g(:gathered_in_loop, T[4], T[1, 2], [2, 2]) == (8, [1])
-    @test g(:summed_before, T[0], T[]) == (0, [0]) && g(:summed_before, T[4], T[1, 2]) == (18, [1.5])
+    @test g(:summed_before, T[0], T[]) == (0, [0]) && g(:summed_before, T[4], T[1, 3]) == (22, [2])
     @test g(:gathered_twice, T[2, 1], T[1, 3], [2, 1, 2]) == (7 * 3 + 19 * 5, [7 + 2 * 2 * 19, 7 + 2 * 19])
     fixed = prepare_nonallocating(gradient_kernel(of(:gathered_twice, T); active = :q), T[2, 1], T[1, 3], [2, 1, 2])
     @test bytes(fixed, T[2, 1], T[1, 3], [2, 1, 2]) == 0

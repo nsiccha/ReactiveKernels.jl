@@ -199,7 +199,7 @@ variables!(names, x::Symbol) = push!(names, x)
 variables!(names, x::Expr) = (foreach(a -> variables!(names, a), x.args); names)
 
 # What a second attempt at a loop's body must not find of the first.
-tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent, b.axes)
+tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent, b.axes, b.bindings)
 snapshot(b::Builder) = (map(copy, tables(b)), length(b.steps))
 function restore!(b::Builder, (saved, steps))
     for (now, before) in zip(tables(b), saved)

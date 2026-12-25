@@ -5,6 +5,24 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 
+# Two functions of one maker have one name, and neither a name of its own in a module.
+module Twice
+using ReactiveKernels
+const Pair_ = Tuple{Vector{Float64},Float64}
+const fs = let make(a) = x -> a * x
+    (; a = make(2.0), b = make(3.0))
+end
+const KERNELS = Dict{Symbol,KernelSpec}(name => KernelSpec(
+    :($name(q::Vector{Float64}, y::Vector{Float64}, z::Vector{ComplexF32}) = begin lp::Float64 = $body end); mod = @__MODULE__, bindings = (; fs))
+    for (name, body) in (
+        :after => :(begin total = 0.0; for i in eachindex(q); total += q[i] * fs.a(y[i]); end; total + fs.b(y[1]) end),
+        :beside => :(begin total = 0.0; for i in eachindex(q); total += q[i] * fs.a(y[i]); end; total * fs.b(y[1]) end),
+        :two_loops => :(begin total = 0.0; for i in eachindex(q); total += q[i] * fs.a(y[i]); end; for i in eachindex(q); total += q[i] * fs.b(y[i]); end; total end),
+        :overwritten => :(begin x = 2 .* q; e = exp.(x); total = 0.0; for i in eachindex(q); total += sum(log.(e)) * fs.a(y[i]); w = identity(x); w[i] = 3; end; total + q[1] * fs.b(y[1]) end),
+        :complex_type => :(begin total = 0.0; for i in eachindex(q); total += q[i] * real(convert(eltype(z), 0.1)); end; total end),
+        :tuple_type => :(begin total = 0.0; for i in eachindex(q); p::Pair_ = (view(y, 1:i), q[1]); total += sum(p[1]) * p[2] * q[i]; end; total end)))
+end
+
 module LoopKernels
 using ReactiveKernels
 using ReactiveKernels: rk_log1pexp, _vector_log
@@ -1205,6 +1223,21 @@ end
         @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0])
         @test_throws ArgumentError slope([0.3, 0.4], [1.0, -6.0])
     end
+end
+
+# The total starts as a number without a gradient, so the pass is written a second time.
+# What the first attempt gave a name, a function or a type, needs one again.
+@testset "loops: names given in a pass that is written twice" begin
+    q, y, z = [0.5, -1.0, 0.25], [1.0, 2.0, 4.0], ComplexF32[1, 2, 3]
+    slope(name) = prepare(gradient_kernel(Twice.KERNELS[name]; active = :q))(q, y, z)
+    ab = 2 * sum(q .* y)
+    @test all(slope(:after) .≈ (ab + 3 * y[1], 2 .* y))
+    @test all(slope(:beside) .≈ (ab * 3 * y[1], 6 .* y .* y[1]))
+    @test all(slope(:two_loops) .≈ (5 * sum(q .* y), 5 .* y))
+    # The arrays that are written into are known after the first attempt only.
+    @test all(slope(:overwritten) .≈ (2 * sum(q) * 2 * sum(y) + 3 * q[1] * y[1], fill(4 * sum(y), 3) .+ [3 * y[1], 0, 0]))
+    @test all(slope(:complex_type) .≈ (sum(q) * 0.1f0, fill(0.1f0, 3)))
+    @test all(slope(:tuple_type) .≈ (q[1] * sum(q .* cumsum(y)), q[1] .* cumsum(y) .+ [sum(q .* cumsum(y)), 0, 0]))
 end
 
 # A statement of its own inside a pass, as the call of a helper with a loop makes one. The
