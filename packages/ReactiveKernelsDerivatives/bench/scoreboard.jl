@@ -4,7 +4,7 @@
 #         [--sizes=10,100] [--repeat=3] [--first=normal,ar1]
 #   julia --project=<env> scoreboard.jl --tables=<file.toml>
 #   julia --project=<env> scoreboard.jl --claims=<registered.toml>,<dogfood.toml>
-#         [--shown=<other.toml>] [--output=<file.tsv>]
+#         [--dogfood=<sha>] [--shown=<other.toml>] [--output=<file.tsv>]
 #
 # `<env>` has what `Project.toml` in this directory lists.
 #
@@ -17,7 +17,8 @@
 # That runner keeps only the TOML files; `--tables` writes the tables from one, and
 # `--claims` says from both on which models the generated gradient is ahead of Enzyme:
 # where it is ahead in at least three runs with each version. A file under `--shown`
-# only adds its columns. If a gradient is not right, the command ends with an error.
+# only adds its columns. `--dogfood` names the revision that the claim is about, and
+# another one is refused. If a gradient is not right, the command ends with an error.
 #
 # It writes four files, anew after every model:
 # - `<file>.toml` with everything;
@@ -370,10 +371,11 @@ function write_tables(stem, head, runs)
          for (m, n, rs) in lines for s in sort!(collect(keys(first(rs)))) for w in ("density", ENZYME_WAYS..., "generated")
          for (i, r) in enumerate(rs) if haskey(r[s], w * "_ns")])
 end
-# The spellings that were taken and whose gradient failed or was not found right in some run.
+# The spellings that were taken and whose gradient failed or was not found right in some
+# run, and those on which `gradient_kernel` crashed instead of refusing.
 not_right(rows_of_runs) = unique(string(s, ": ", r["generated"] == "accepted" ? verdict(r, "generated") : r["generated"])
     for rows in rows_of_runs for (s, r) in rows
-    if startswith(r["generated"], "taken") || r["generated"] == "accepted" && !is_right(r, "generated"))
+    if startswith(r["generated"], r"taken|crashed") || r["generated"] == "accepted" && !is_right(r, "generated"))
 
 """
 What the results with registered Enzyme and with `dogfood` allow to say together: the
@@ -381,7 +383,7 @@ lines of a table with one row for each model and size, and the gradients that ar
 right. "ahead" needs both to say so from at least `runs_needed` runs. The results in
 `shown` get columns and a mark where they say something else, and decide nothing.
 """
-function claims(deciding, shown = []; runs_needed = 3)
+function claims(deciding, shown = []; runs_needed = 3, dogfood = nothing)
     tables = [deciding; shown]
     heads = [t["header"] for t in tables]
     asked(h, k) = string(get(h, k, "unknown"))
@@ -391,6 +393,10 @@ function claims(deciding, shown = []; runs_needed = 3)
     end
     sort(kinds[eachindex(deciding)]) == ["matches", "registered"] ||
         error("a claim needs one file of registered Enzyme and one of `dogfood`, not ", join(kinds[eachindex(deciding)], " and "))
+    for (h, kind) in zip(heads, kinds[eachindex(deciding)])
+        kind == "registered" || dogfood === nothing || occursin(dogfood, h["enzyme"]) ||
+            error("the claim is about `dogfood` ", dogfood, ", and the file is of Enzyme ", h["enzyme"])
+    end
     for k in ("reactivekernels", "derivatives", "script", "host", "julia", "repeat")
         allequal(asked(h, k) for h in heads) || error("the files differ in `$k`: ", join((asked(h, k) for h in heads), " / "))
     end
@@ -489,9 +495,10 @@ option(name) = (at = findfirst(startswith("--$name="), ARGS); at === nothing ? n
 list(name) = (x = option(name); x === nothing ? String[] : String.(split(x, ',')))
 
 function scoreboard(; output = nothing, only_models = String[], sizes = Int[], first_of = String[], repeat = 1)
-    head, runs, seconds = header(), Dict{String,Any}(), Dict{String,Any}()
-    head["repeat"] = repeat
+    runs, seconds = Dict{String,Any}(), Dict{String,Any}()
     measure((; q = n -> [0.3, -0.2], data = n -> (toy(n, 0.7),), spellings = (arrays = warm_up,)), 3)
+    head = header()               # after the first use of Enzyme, so that its library is loaded
+    head["repeat"] = repeat
     save() = output === nothing || write_files(output, head, runs, seconds)
     for i in 1:repeat
         results = runs["run_$i"] = Dict{String,Any}()
@@ -526,7 +533,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
         read_back = TOML.parsefile(option("tables"))
         write_tables(splitext(option("tables"))[1], read_back["header"], read_back["results"])
     elseif option("claims") !== nothing
-        said = claims(TOML.parsefile.(list("claims")), TOML.parsefile.(list("shown")))
+        said = claims(TOML.parsefile.(list("claims")), TOML.parsefile.(list("shown")); dogfood = option("dogfood"))
         foreach(println, said.lines)
         option("output") === nothing || write(option("output"), join(said.lines, '\n'), '\n')
         isempty(said.not_right) || error("not right: ", join(said.not_right, "; "))
