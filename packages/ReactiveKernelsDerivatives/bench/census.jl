@@ -23,24 +23,53 @@ struct Obstacle
     place::String        # "" for the kernel itself, "plate" or "scan" for a body, "plate/plate" …
     cause::String
     message::String
+    guessed::Bool        # A type before it is a guess, so it may not be there.
 end
 
-# A type that stands for a value whose type is not declared.
-stand_in(T::Type) = isconcretetype(T) ? T : T === Any ? Vector{Float64} :
-    something(findfirst_type(T), Vector{Float64})
-findfirst_type(T) = (for typical in (Float64, Vector{Float64}, Matrix{Float64}); typical <: T && return typical; end; nothing)
+# A type for a value whose type is not declared; the second value says whether it is a guess.
+function stand_in(T::Type)
+    isconcretetype(T) && return T, false
+    for typical in (Float64, Vector{Float64}, Matrix{Float64})
+        T !== Any && typical <: T && return typical, true
+    end
+    Vector{Float64}, true
+end
 
-function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "")
+# The types of what a recipe computes, as Julia's inference has them.
+function result_types(r::Recipe, types)
+    declared = Type[RK.valtype(v) for v in r.outputs]
+    all(isconcretetype, declared) && return declared, false
+    T = Base.promote_op(r.op, types...)
+    length(declared) == 1 && isconcretetype(T) && return Type[T], false
+    T isa DataType && T <: Tuple && isconcretetype(T) && fieldcount(T) == length(declared) &&
+        return Type[fieldtypes(T)...], false
+    guesses = map(stand_in, declared)
+    Type[first(g) for g in guesses], any(last, guesses)
+end
+
+# The types a plate's or a scan's body takes its inputs by. The operation's second
+# parameter lists the arguments that the body gets whole; a scan's first one is
+# the state it carries, and its history comes last.
+function body_types(r::Recipe, types)
+    whole = typeof(r.op).parameters[2]
+    keeps(k) = k in whole || !RKD.is_array(types[k]) ||
+        recipe_kind(r) === :scan && (k == 1 || k == length(types) && typeof(r.op).parameters[4])
+    Type[keeps(k) ? types[k] : eltype(types[k]) for k in eachindex(types)]
+end
+
+function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "", guessed = false)
     found = Obstacle[]
-    note(message) = push!(found, Obstacle(place, cause(message), message))
+    note(message) = push!(found, Obstacle(place, cause(message), message, guessed))
+    note(e::Exception) = note(e isa GradientError ? e.message : "CRASH: " * first(sprint(showerror, e), 200))
     mods = unique!(Module[s.module_ for s in map(RKD.recipe_statement, p.recipes) if s !== nothing])
     b = RKD.Builder(length(mods) == 1 ? only(mods) : RKD)
     values = Dict{Any,Any}()
+    # A factorization carries the gradient too, once somebody writes its reverse.
+    follow!(n, T, flows) = flows && !RKD.is_discrete(T) && push!(b.active, n)
     for (v, flows, T) in zip(p.have, active, types)
-        n = RKD.fresh!(b, v.name)
+        n = values[canon_id(p.graph, v.id)] = RKD.fresh!(b, v.name)
         b.types[n] = T
-        values[canon_id(p.graph, v.id)] = n
-        flows && RKD.carries(T) && push!(b.active, n)
+        follow!(n, T, flows)
     end
     for r in p.recipes
         inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
@@ -49,36 +78,47 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
             RKD.recipe!(b, p, values, r)
             continue
         catch e
-            e isa GradientError ? note(e.message) : note("CRASH: " * first(sprint(showerror, e), 200))
+            note(e)
         end
-        for v in r.outputs
-            n = RKD.fresh!(b, v.name)
-            T = b.types[n] = stand_in(RK.valtype(v))
-            any(flows) && RKD.carries(T) && push!(b.active, n)
-            values[canon_id(p.graph, v.id)] = n
+        input_types = Type[RKD.atom_type(b, a) for a in inputs]
+        output_types, guess = result_types(r, input_types)
+        guess |= any(flows) && any(T -> !RKD.carries(T) && !RKD.is_discrete(T), output_types)
+        if recipe_kind(r) !== :ordinary
+            kind = recipe_kind(r)
+            body = kind === :plate ? plate_body(r) : scan_body(r)
+            matched = length(body.have) == length(inputs)
+            inner = matched ? copy(flows) : fill(true, length(body.have))
+            kind === :scan && any(flows) && (inner[1] = true)
+            inner_types = matched ? body_types(r, input_types) : Type[first(stand_in(RK.valtype(v))) for v in body.have]
+            append!(found, obstacles(body, inner, inner_types,
+                isempty(place) ? string(kind) : string(place, "/", kind), guessed || !matched))
         end
-        kind = recipe_kind(r)
-        kind === :ordinary && continue
-        body = kind === :plate ? plate_body(r) : scan_body(r)
-        # The body's inputs are the plate's, in order; a scan's begin with the carry.
-        matched = length(body.have) == length(inputs)
-        inner = Bool[matched ? flows[k] : true for k in eachindex(body.have)]
-        kind === :scan && any(flows) && matched && (inner[1] = true)
-        inner_types = Type[RK.valtype(v) === Any && matched && RKD.is_array(RKD.atom_type(b, inputs[k])) ?
-                eltype(RKD.atom_type(b, inputs[k])) : RK.valtype(v) === Any ? Float64 : stand_in(RK.valtype(v))
-            for (k, v) in enumerate(body.have)]
-        append!(found, obstacles(body, inner, inner_types, isempty(place) ? string(kind) : string(place, "/", kind)))
+        guessed |= guess
+        for (v, T) in zip(r.outputs, output_types)
+            n = values[canon_id(p.graph, v.id)] = RKD.fresh!(b, v.name)
+            b.types[n] = T
+            follow!(n, T, any(flows))
+        end
     end
     # Each step on its own, backwards.
     b.forward = false
     for s in copy(b.steps)
-        s isa RKD.Statement && RKD.is_active(b, s.name) || continue
-        w, c = RKD.Sweep(b), RKD.fresh!(b, :seed)
-        b.types[c] = b.types[s.name]
+        s isa Union{RKD.Statement,RKD.Choice} && any(n -> RKD.is_active(b, n), RKD.results_of(s)) || continue
+        w = RKD.Sweep(b)
+        seeds = map(collect(RKD.results_of(s))) do n
+            c = RKD.fresh!(b, :seed)
+            b.types[c] = b.types[n]
+            n => c
+        end
         try
-            RKD.hand_back!(w, s, c)
+            if s isa RKD.Choice
+                foreach(((n, c),) -> RKD.give!(w, n, c), seeds)
+                RKD.hand_back!(w, s)
+            else
+                RKD.hand_back!(w, s, last(only(seeds)))
+            end
         catch e
-            e isa GradientError ? note(e.message) : note("CRASH: " * first(sprint(showerror, e), 200))
+            note(e)
         end
     end
     found
@@ -87,18 +127,22 @@ end
 function obstacles(m::Model)
     p = plan(m.kernel; want = (m.want,))
     names = collect(m.kernel.have_names)
-    types = Type[haskey(m.types, n) ? m.types[n] : stand_in(RK.valtype(v)) for (n, v) in zip(names, p.have)]
-    obstacles(p, Bool[n in m.active for n in names], types)
+    given = [haskey(m.types, n) ? (m.types[n], false) : stand_in(RK.valtype(v)) for (n, v) in zip(names, p.have)]
+    obstacles(p, Bool[n in m.active for n in names], Type[first(g) for g in given], "", any(last, given))
 end
 
 # --- the census ----------------------------------------------------------------------------
 
 function outcome(m::Model)
+    m.want === Symbol("") && return "not examined", "several results, none of them a density by name: " * join(m.kernel.want_names, ", ")
+    isempty(m.active) && return "not examined", "no input is a floating-point number or array by its declared type"
     try
         gradient_kernel(m.kernel; active = m.active, want = m.want, types = m.types)
         "accepted", ""
     catch e
-        e isa GradientError ? ("refused", e.message) : ("crashed", first(sprint(showerror, e), 300))
+        e isa GradientError || return "crashed", first(sprint(showerror, e), 300)
+        # What this script got wrong in the call says nothing about the reverse mode.
+        startswith(cause(e.message), "census call") ? "not examined" : "refused", e.message
     end
 end
 
@@ -107,17 +151,26 @@ function all_obstacles(m::Model)
     try
         obstacles(m)
     catch e
-        [Obstacle("", NOT_FURTHER, first(sprint(showerror, e), 300))]
+        [Obstacle("", NOT_FURTHER, first(sprint(showerror, e), 300), true)]
     end
 end
 
-# A fault of the census itself must not pass for a result.
-function report_faults(io, rows)
+# How far the list of obstacles can be trusted. It must be empty for a kernel that
+# is taken, and must hold the first refusal of one that is not.
+function report_trust(io, rows)
+    refused, accepted = filter(r -> r.result == "refused", rows), filter(r -> r.result == "accepted", rows)
     faults = [(r.name, o.message) for r in rows for o in r.found if o.cause == NOT_FURTHER]
-    looked = count(r -> r.result != "accepted", rows)
-    println(io, "models whose obstacles could not be listed: ", length(faults), " of ", looked)
-    foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(last, faults))
-    looked > 0 && length(faults) == looked && error("the census listed the obstacles of no model: ", last(first(faults)))
+    invented = filter(r -> !isempty(r.found), accepted)
+    missed = filter(r -> !any(o -> o.cause == r.first, r.found), refused)
+    println(io, "control of the list of obstacles")
+    println(io, lpad(length(faults), 5), "  models whose obstacles could not be listed")
+    foreach(((k, n),) -> println(io, lpad(n, 9), "  ", k), count_by(last, faults))
+    println(io, lpad(length(invented), 5), " of ", length(accepted), " accepted models with an obstacle that is not there")
+    foreach(r -> println(io, "         ", r.name, ": ", r.structure), invented)
+    println(io, lpad(length(missed), 5), " of ", length(refused), " refused models whose first refusal is not in the list")
+    foreach(r -> println(io, "         ", r.name, ": ", r.first), missed)
+    !isempty(refused) && length(faults) >= length(refused) &&
+        error("the census listed the obstacles of no model: ", last(first(faults)))
 end
 
 # What makes two models the same for the reverse mode: the same obstacles in the
@@ -130,25 +183,27 @@ count_by(f, xs) = (d = Dict{String,Int}(); foreach(x -> (k = f(x); d[k] = get(d,
 function census(models, not_built; io = stdout)
     rows = map(models) do m
         result, message = Base.invokelatest(outcome, m)
-        found = result == "accepted" ? Obstacle[] : Base.invokelatest(all_obstacles, m)
+        found = result == "not examined" ? Obstacle[] : Base.invokelatest(all_obstacles, m)
         (; m.group, m.name, result, first = result == "refused" ? cause(message) : message, message, found,
-           structure = result == "accepted" ? "accepted" : structure(found))
+           structure = isempty(found) ? result : structure(found))
     end
-    report_faults(io, rows)
+    report_trust(io, rows)
     for group in unique(r.group for r in rows)
         mine = filter(r -> r.group == group, rows)
         println(io, "\n== ", group, ": ", length(mine), " models, ", length(unique(r.structure for r in mine)), " distinct sets of obstacles")
         foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(r -> r.result, mine))
-        refused = filter(r -> r.result != "accepted", mine)
+        left_out = filter(r -> r.result == "not examined", mine)
+        foreach(r -> println(io, "         not examined: ", r.name, ": ", r.message), left_out)
+        refused = filter(r -> r.result in ("refused", "crashed"), mine)
         isempty(refused) && continue
         println(io, "  first refusal:")
         foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(r -> r.first, refused))
         println(io, "  models with this obstacle anywhere (the place, then the cause):")
         each = [(r.name, string(isempty(o.place) ? "kernel" : o.place, ": ", o.cause)) for r in refused for o in r.found]
         foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(last, unique(each)))
-        println(io, "  models that would be taken if only this were done:")
+        println(io, "  models in which no other obstacle was found (at most these would be taken if only this were done):")
         kinds(r) = unique(isempty(o.place) ? o.cause : "in a body: " * o.cause for o in r.found)
-        single = filter(r -> length(kinds(r)) == 1, refused)
+        single = filter(r -> length(kinds(r)) == 1 && !any(o -> o.guessed, r.found), refused)
         foreach(((k, n),) -> println(io, lpad(n, 5), "  ", k), count_by(r -> only(kinds(r)), single))
     end
     isempty(not_built) || println(io, "\n== could not be built: ", length(not_built))

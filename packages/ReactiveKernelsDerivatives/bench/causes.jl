@@ -16,9 +16,11 @@ function cause(message::AbstractString)
             r"^a call of `([^`]*)`, which is not a function known" => s"call of a value",
             r"^the type of the input" => "census call: input type not declared",
             r"^the kernel has the results" => "census call: several results",
+            r"^the input `[^`]*` is a " => "census call: the input is no floating-point number or array",
+            r"^the type of `[^`]*` does not follow from its inputs' types" => "type does not follow from the inputs",
             r"^one expression with several results" => "several results of one expression",
             r"^`([^`]*)` and others come from one call" => "several results of one expression",
-            r"^a read of (\S+) at" => s"read of a \1", r"^an `if` without `else`" => "`if` without `else`",
+            r"^a read of (.+) at (.+)$" => s"read of a \1 at \2", r"^an `if` without `else`" => "`if` without `else`",
             r"^the assignment" => "assignment to more than one name",
             r"^an operation of type" => "an operation without source",
             r" \((\w+)\)$" => s"syntax: \1")

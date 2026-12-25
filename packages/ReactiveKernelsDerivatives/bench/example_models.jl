@@ -23,6 +23,7 @@ include("written_models.jl")
 end
 
 # The result to differentiate: the posterior where a model has several results.
+# The empty name stands for "cannot tell".
 function density_of(kernel::KernelSpec)
     for name in (:posterior, :lp, :density, :logdensity, :log_posterior)
         try
@@ -31,10 +32,19 @@ function density_of(kernel::KernelSpec)
         catch
         end
     end
-    only(kernel.want_names)
+    length(kernel.want_names) == 1 ? only(kernel.want_names) : Symbol("")
 end
-position_of(kernel::KernelSpec) = :unconstrained in kernel.have_names ? (:unconstrained,) :
-    :q in kernel.have_names ? (:q,) : (first(kernel.have_names),)
+# The parameters by their usual names, else the first input whose declared type is
+# one of floating-point numbers.
+function position_of(kernel::KernelSpec)
+    for name in (:unconstrained, :q)
+        name in kernel.have_names && return (name,)
+    end
+    p = plan(kernel; want = (density_of(kernel),))
+    T(v) = ReactiveKernels.valtype(v)
+    at = findfirst(v -> T(v) <: AbstractFloat || T(v) <: AbstractArray{<:AbstractFloat}, collect(p.have))
+    at === nothing ? () : (kernel.have_names[at],)
+end
 
 "All models, and the names of those that could not be built with the reason."
 function example_models()
@@ -52,11 +62,15 @@ function example_models()
         isdefined(ReactiveKernelsPPLExamples, name) || continue
         example = getglobal(ReactiveKernelsPPLExamples, name)
         example isa Module && example !== ReactiveKernelsPPLExamples && endswith(string(name), "Example") || continue
+        # Marked "not reviewed, do not build on this" where it is included.
+        name === :PPLEightSchoolsExample && continue
         for build in filter(n -> occursin(r"^build_\w+$", string(n)), names(example; all = true))
             label = replace(string(build), r"^build_|_graph$" => "")
             try
                 kernel = Base.invokelatest(getglobal(example, build))
-                push!(models, Model("ReactiveKernelsPPLExamples", label, kernel, density_of(kernel), position_of(kernel), (;)))
+                want = density_of(kernel)
+                active = want === Symbol("") ? () : position_of(kernel)
+                push!(models, Model("ReactiveKernelsPPLExamples", label, kernel, want, active, (;)))
             catch e
                 push!(not_built, (label, first(sprint(showerror, e), 200)))
             end
