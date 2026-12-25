@@ -152,28 +152,3 @@ function _flatppl_response_args(kernel, ports, x, y)
     end
     throw(ArgumentError("unsupported FlatPPL response ports $ports for this distribution kernel"))
 end
-
-# Where Julia throws a `DistributionParameterFailure`, the sampler rejects the
-# trial point and goes on. The target has no exceptions and answers NaN there.
-# A finite negative value stops Julia with a `DomainError`, so the source must
-# rule it out. The ordinary check stops Julia for every failure, and RK keeps
-# refusing it.
-function ReactiveKernels._flatppl_function_call(ctx,
-        ::typeof(DistributionKernelSources._checked_trial_distribution_parameter), args)
-    F = ReactiveKernels._FlatPPL
-    x, nonnegative = args
-    F.never_negative(ctx, x) || F.unsupported("a distribution parameter could be negative, " *
-        "where Julia stops with an error. Compute it from values that cannot be, such as exp(x)")
-    zero_allowed = F.literal_value(ctx, nonnegative)
-    zero_allowed isa Bool || F.unsupported("a parameter check whose rule the source does not fix")
-    # Both arms run, so the quotient reads 1 / 1 at a valid value.
-    name = F.once!(ctx, zero_allowed ? :nonnegative : :positive) do id
-        valid = zero_allowed ? "(0.0 <= x)" : "((0.0 <= x) && !(x <= 0.0))"
-        "$id(x) = ifelse($valid, x, ifelse($valid, 1.0, x) / ifelse($valid, 1.0, x))"
-    end
-    x = F.to_real(x)
-    F.nonnegative!(ctx, F.Term("$name$(x.n === nothing ? "" : ".")($x)", Float64, x.n, nothing, x.mapped))
-end
-# 1 is a valid parameter, so the check returns it with derivative one.
-ReactiveKernels._flatppl_valid_in_arm(ctx,
-    ::typeof(DistributionKernelSources._checked_trial_distribution_parameter)) = true

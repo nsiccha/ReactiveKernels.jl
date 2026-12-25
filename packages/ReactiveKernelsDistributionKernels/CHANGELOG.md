@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.50
+
+- The FlatPPL form of a checked distribution parameter loads together with
+  `ReactiveKernelsFlatPPL`. `flatppl_law` needs no back end, as before. This
+  needs ReactiveKernels 0.2.331.
+
 ## 0.1.49
 
 - The gradient of `hmm_logdensity` with two hidden states takes about half
