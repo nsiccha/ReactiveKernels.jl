@@ -129,6 +129,9 @@ end
 const OWNED_LOWER = @kernel ownership_lower(A) = begin
     result = rk_cholesky_lower(A)
 end
+const OWNED_LOWER_FAILURE = @kernel ownership_lower_failure(A) = begin
+    result = rk_cholesky_lower(A, ReactiveKernels.FactorizationFailure("no factor"))
+end
 const OWNED_TRY_SOLVE = @kernel ownership_try_solve(A, b) = begin
     factored = rk_try_cholesky_lower(A)
     L = factored[1]
@@ -226,6 +229,13 @@ end
         @test f32.L == cholesky(Symmetric(B)).L
         @test l32 == rk_cholesky_lower(B)
         @test_throws PosDefException lower([-1.0;;])
+        # A chosen failure keeps the reused array.
+        A = [4.0 0.0; 2.0 5.0]
+        checked = prepare_nonallocating(OWNED_LOWER_FAILURE, A; want=:result)
+        L = checked(A)
+        @test L == rk_cholesky_lower(A) && parent(checked(2A)) === parent(L)
+        @test L == rk_cholesky_lower(2A)
+        @test_throws ReactiveKernels.FactorizationFailure checked([-1.0 0.0; 0.0 1.0])
         @test_throws PosDefException chol([-1.0;;], :U)
         @test lower([9.0;;])[1, 1] == chol([9.0;;], :U).L[1, 1] == 3.0
     end

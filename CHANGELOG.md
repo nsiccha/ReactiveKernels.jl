@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.308
+## 0.2.315
 
 - **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one
   or an error. Export a module again to get this.
@@ -47,6 +47,10 @@ are recorded in the git history only.
 - A plate over rows of different lengths that sums an inner plate runs only the entries that
   exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
   statement made every row as long as the longest.
+- **Fixed:** with JAX 0.12.2, which removed Pallas' Triton backend, a module of `jax_source` ran
+  every ODE solve in Diffrax without saying so. On a CPU, Float32 solves of `rk_ode_rk45_tol` run
+  one by one again, which they need for very short steps. On a CUDA device the module now warns:
+  solves there run in Diffrax, which is slower. JAX 0.12.1 still has the backend.
 - **Faster** modules of `jax_source`. Export a module again to get this.
   - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
     `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
@@ -55,9 +59,101 @@ are recorded in the git history only.
     `X * beta`, if they have one number of columns. Every call looked up all their entries.
   - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
     vmapped chains) run one by one instead of in Diffrax's joint loop. For 64 solves with 4 states
-    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. The last digits can change, and
-    compiling takes longer. So systems with more than 300 numbers, states times (1 + states +
+    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. With 5 cells and 64 chains, 2
+    states, the gradient took 30 ms and takes 13. The last digits can change, and compiling takes
+    longer. So systems with more than 300 numbers, states times (1 + states +
     inputs), stay in Diffrax, and `RK_JAX_ODE_KERNEL=off` keeps all of them there.
+
+## 0.2.314
+
+- `flatppl_source` translates a plate over the rows of a cell that reads integers, such
+  as counts in a `Vector{Vector{Int}}` beside one linear predictor per row. Before, it
+  stopped with `unaligned ragged inputs`. One integer per cell, such as a number of
+  trials, works too, and so do dotted calls such as `eta .* y`.
+- A plate over the rows of a cell can read only data and scalars, for example counts with
+  one rate per group. Before, it needed a computed vector in the cell.
+- `flatppl_segments` packs integer vectors of which some are empty, with the start marker
+  2 that real vectors already had. Before, it refused them. A vector of positions, as in
+  `z[g]`, still needs an entry in every cell.
+
+## 0.2.313
+
+- **Faster:** a prepared cell (`plate_cell`, `plate_partition`) with bound data
+  no longer repeats, at every evaluation, work that reads bound data alone.
+  Preparation computes it once at every position, as it does for the whole
+  kernel, and the cell reads its own position's value. This also holds for
+  `prepare!` with a cache and for `prepare_nonallocating`. Preparing the cell
+  therefore does more work than before. If that work throws at any position,
+  the cell stays as it was, so an error of a position that the cell does not
+  read is still not raised.
+
+## 0.2.312
+
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this.
+  `prepare_data` computed with another number than it was given where the kernel declares an
+  integer or `Bool`. It cut 1.5 off to 1 in arrays and most scalars, used 1.5 for other
+  scalars and for fields of records, and read 300 in an array of `UInt8` as 44. It now raises
+  a `ValueError` that names the entry, `` `cfg.m` is 1.5, which Int64 does not hold ``. The
+  text `"0"` for a `Bool`, which was true, raises as well. A single number or a list entry out
+  of range, such as -1 for a `UInt8`, raised an `OverflowError` without a name and now raises
+  this `ValueError`. Casts that keep the number remain: whole floats, other widths, and 0 or 1
+  for a `Bool`.
+
+## 0.2.311
+
+- **Fixed:** a script can again give a variable the name of a kernel's input when
+  Base or a loaded package exports that name, as in `schedule = ...` after a
+  kernel of `schedule`. Since 0.2.305, on Julia 1.10 and 1.11, it could fail with
+  "cannot assign a value to imported variable Base.schedule".
+
+## 0.2.310
+
+- **Added:** `flatppl_source` translates a local with a declared type, such as
+  `z::Float64 = 2x`, in an `if` arm or a `let` of a kernel. The type holds for every
+  assignment to that name, as in Julia. An integer becomes the same real number. A
+  conversion that would change the value is refused, as before. The `logpdf` of the
+  Gumbel law is written this way and now translates.
+
+## 0.2.309
+
+- **Fixed:** `prepare_nonallocating` did not return, or ended in a `StackOverflowError`,
+  for a kernel that calls a `@traceable` function which calls itself with a larger
+  argument type every time, such as
+  `nest(x, acc, n) = n == 0 ? sum(x) : nest(x, (n, acc), n - 1)`. Past the first few calls
+  the recursion now runs as written, and can allocate. The same holds after 32 calls that
+  count up in a type (`Val(1)`, `Val(2)`, …). A recursion that takes a tuple apart still
+  reuses the arrays of every call.
+
+## 0.2.308
+
+- **Added:** `rk_cholesky_lower(A, failure)` throws the exception `failure` where
+  `A` has no factor. With a `ReactiveKernels.FactorizationFailure`, a sampler can
+  reject a point at which a covariance loses its factor to rounding, instead of
+  stopping the fit: ReactiveKernelsPPL's sampler targets answer `-Inf`, the
+  `rejecting` functions of a `jax_source` module `-inf`, and the portable C++
+  runtime returns status 11. `rk_cholesky_lower(A)` still throws a
+  `PosDefException`, and a matrix that is not square is still an `ArgumentError`.
+- **Added:** `jax_requirements(source)` lists the Python packages a `jax_source`
+  module needs, as `pip` takes them. A module that can report a numerical failure
+  through `checkify` refuses to import on a released JAX, and its first requirement
+  is then the commit of our JAX fork that it runs on. The import error names the same requirement.
+- **Added:** `cpp_wasm_runtime()` returns the JavaScript every module of
+  `cpp_wasm_bindings` contains, without the layout of any entry. Its
+  `bind(exports, entries)` takes the layout as data. The generated modules' `bind`
+  takes it too, as an optional second argument.
+- **Added:** `cpp_library(source)` compiles the text of `cpp_source` into a shared
+  library and returns its path. A source with a gradient goes through Enzyme's pass,
+  with the passes and optimization the documentation asks for. `cpp_library_tools()`
+  finds clang, `opt` and Enzyme's plugin, and a failed build is a `CppBuildError` with
+  the programs' output. See
+  [Compile C++ entries into a library](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-library).
+- **Fixed:** `merge` and `compose` refused two kernels that compute one name by the same
+  statement if that statement calls a macro, such as `y = @. exp(x) + 1`. The macro call's
+  line number counted as a difference.
+- **Fixed:** error messages quote a statement with a macro call without its file and line
+  in front of the call.
+- The test suite builds its C++ gradients with it. 61 test files had spelled out the
+  compiler calls, in variants that left out a pass or the last optimization.
 
 ## 0.2.307
 

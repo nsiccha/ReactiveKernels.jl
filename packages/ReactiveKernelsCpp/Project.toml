@@ -1,13 +1,13 @@
 name = "ReactiveKernelsCpp"
 uuid = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.0"
+version = "0.1.1"
 
 [deps]
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 
 [compat]
-ReactiveKernels = "0.2.286"
+ReactiveKernels = "0.2.308"
 julia = "1.10"
 
 [extras]

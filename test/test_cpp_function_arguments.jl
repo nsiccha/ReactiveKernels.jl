@@ -416,22 +416,12 @@ end
 @testset "the gradient through a function argument is native's" begin
     sources = [entry(name, :portable; gradient = (:x, :a)) for name in keys(MODELS)]
     @test all(src -> occursin("_gradient(", src), sources)
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
     mktempdir() do dir
-        file, ll, ell, bc = (joinpath(dir, "gradients" * ext) for ext in (".cpp", ".ll", ".e.ll", ".bc"))
-        library = joinpath(dir, "gradients." * Libdl.dlext)
-        write(file, join(sources, "\n"))
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-        run(`$opt -passes=default\<O2\> $ell -o $bc`)
-        run(`$clang -shared -fPIC $bc -o $library`)
-        handle = Libdl.dlopen(library)
+        handle = Libdl.dlopen(cpp_library(join(sources, "\n"); dir))
         try
             for name in keys(MODELS)
                 native = prepare(MODELS[name]; want = :lp)

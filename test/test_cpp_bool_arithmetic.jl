@@ -117,22 +117,12 @@ end
     gradients = [only(Enzyme.gradient(Enzyme.Reverse, q -> f(y, q), p)) for p in points]
     @test gradients[1] ≈ [2.0, 0.0, 5.0]
     @info "Native gradient with a masked entry at 0" gradients[2]
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         source = cpp_source(zero_counts; want = :total, name = :counts, runtime = :portable, gradient = :p)
         mktempdir() do dir
-            file, ll, ell, bc, library = (joinpath(dir, "counts" * ext)
-                for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source; dir))
             try
                 entry = Libdl.dlsym(handle, :counts_gradient)
                 for (p, expected) in zip(points, gradients)

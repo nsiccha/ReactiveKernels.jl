@@ -810,7 +810,7 @@ mutable struct _JaxModule
     helper_names::Dict{Any,Any}
     used::Set{String}
     counter::Int
-    # Why `prepare_data` leaves a data-only recipe (by id in the program's
+    # Why `prepare_data` leaves a data-only recipe (by id in the functions'
     # graph, `host_graph`) to the functions: its host translation's error.
     host_reasons::Dict{Int,JAXEmissionError}
     host_graph::Any
@@ -5926,8 +5926,7 @@ if not hasattr(checkify.Error, "has_error"):
     raise ImportError(
         "this module runs its functions through jax.experimental.checkify, so it needs "
         "a JAX whose checkify has Error.has_error and differentiates custom_jvp and "
-        "custom_vjp after a check (branch jax-v0.12.1-fleet-repairs of "
-        "https://github.com/nsiccha/jax)")
+        "custom_vjp after a check: pip install '$_JAX_FORK'")
 """
 # The module functions of a module that has a `_rk_reject`, around the
 # function computing their value.
@@ -8809,7 +8808,7 @@ function _jax_function_call(ctx::_JaxContext,
     (; matrix, T, host, extent) = _jax_cholesky_operand!(ctx, f, args, _jax_return_type(f, [a.T for a in args]))
     L = _jax_bind!(ctx, :factor, _PyVal(_jax_cholesky_code!(ctx, matrix, host), T, host, extent, "",
                                         isempty(extent) ? 0 : 3))
-    failure = f === rk_cholesky_lower ?
+    failure = length(args) == 1 ?
         _PyVal(repr("rk_cholesky_lower: a pivot is not positive definite"), PosDefException) :
         args[2]
     _jax_call(ctx, _runtime_check, [_jax_positive_pivots(L.code, host), failure])
@@ -15401,7 +15400,7 @@ budget or fails, a `ReactiveKernels.DistributionParameterFailure` for a
 distribution argument computed from a trial point, or a failed runtime
 check or factorization whose failure is a
 `ReactiveKernels.FactorizationFailure`, such as
-`_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
+`rk_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
 function's arguments), a module function raises, as the native program throws,
 except that the functions `rejecting` names (function names of `functions`,
 each with one WANT value) answer `-inf`, as a log density outside the model's
@@ -15455,9 +15454,8 @@ no `rejecting`.
 Every mode needs a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
 `checkify` (numerical failures, or a runtime check in the modes `:nan` and
-`:checkify`). Branch `jax-v0.12.1-fleet-repairs` of
-`https://github.com/nsiccha/jax` provides them. The module checks for
-`has_error` on import. See also
+`:checkify`). No JAX release has them. [`jax_requirements`](@ref) gives the
+commit of our fork that does. The module checks for `has_error` on import. See also
 `benchmark/repro_jax_checkify_custom_vjp_control_flow.py`.
 Other host callbacks are unaffected, including diffrax's Equinox runtime
 errors and the Float32 ODE tolerance warning.
@@ -16029,7 +16027,6 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
             mod.definitions_module, host_constants = prepare
         merge!(mod.host_reasons, reasons)
         merge!(mod.cell_reasons, cell_reasons)
-        mod.host_graph = first(plans).second[1].graph
         defs === nothing || union!(mod.host_definitions, (first(d) for d in defs))
         meta = _jax_prepared_functions!(mod, bodies, functions, plans, types, data, excluded,
                                         defs, untranslated; keep, function_docs, promoted, cells,
@@ -16068,7 +16065,7 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
         any(b -> occursin("scipy.linalg.", b), [mod.helpers; bodies]) &&
             (header = "import scipy.linalg\n" * header)
     end
-    if _jax_checkified(mod) || _jax_runtime_checks() === :nan
+    if _jax_checkified(mod) || _jax_runtime_checks() === :nan || haskey(mod.helper_names, (:helper, "_rk_ode_solve"))
         header = "from contextvars import ContextVar as _ContextVar\n" * header
     end
     push!(lines, header)
@@ -16141,11 +16138,13 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
                                layout = mod.layout, cell_reasons = mod.cell_reasons,
                                helper_names = mod.helper_names)
+    mod.host_graph = split.plan.graph
     # A host prefix can replace a group of rows with their concatenation.
-    # Remember which public results read that nested port before splitting it.
+    # Remember which public results read that nested port in the program as it was before
+    # the split, for the functions' own graph: the split works on a copy, with the same ids.
     if any(_jax_nested_rows, Base.values(have_types))
         for (_, (plan, _)) in plans
-            _jax_nested_results!(mod, plan, (have_types[v.name] for v in plan.have))
+            _jax_nested_results!(mod, plan, (have_types[v.name] for v in plan.have); functions = split.plan.graph)
         end
     end
     for v in split.remaining
@@ -16252,7 +16251,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
                         keyword_from = length(remaining_names))
     catch e
         e isa JAXEmissionError || rethrow()
-        failure = _jax_constant_failure(mod, plans, excluded, e)
+        failure = _jax_constant_failure(mod, plans, excluded, e, split.plan.graph)
         failure === nothing || throw(failure)
         # A plate cell's data-only recipe the functions cannot compute:
         # `prepare_data` computes it for every cell instead.
@@ -16369,17 +16368,19 @@ function _jax_entry_text(mod, e::_JaxEntry, rejecting)
     via = e.fname in rejecting ?
         (carrying ? "_rk_carrying_rejecting" : in_band ? "_rk_in_band" : "_rk_rejecting") :
         (carrying ? "_rk_carrying" : "_rk_raising")
-    join([body; lines[1:2]; "    return " * via * "(" * join([target; e.args], ", ") * ")"], "\n")
+    called = [target; e.args]
+    _jax_counts_solves(mod) && (pushfirst!(called, via); via = "_rk_counting_chains")
+    join([body; lines[1:2]; "    return " * via * "(" * join(called, ", ") * ")"], "\n")
 end
 
-function _jax_nested_results!(mod, plan, types)
+function _jax_nested_results!(mod, plan, types; functions = plan.graph)
     g = plan.graph
     inputs = Set{ValueId}(canon_id(g, v.id) for (v, T) in _zip(plan.have, types) if _jax_nested_rows(T))
     isempty(inputs) && return
     deps = _plate_dependencies(plan, inputs).values
     for v in plan.want
         id = canon_id(g, v.id)
-        isempty(get(deps, id, ())) || (mod.helper_names[(:nested_result, g, id)] = true)
+        isempty(get(deps, id, ())) || (mod.helper_names[(:nested_result, functions, id)] = true)
     end
 end
 

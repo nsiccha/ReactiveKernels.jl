@@ -782,7 +782,12 @@ end
     @test read_scope(:(let; local x; x = y; x end)) === y
     @test env[:x] === x
     @test_throws "uninitialized local" read_scope(:(let; local x; x = x; x end))
-    @test_throws "local conversion" read_scope(:(let; local t::$(Float64); t = y; t end))
+    # An integer becomes the same real number, and a real no integer.
+    @test read_scope(:(let; local t::$(Float64); t = y; t end)).element === Float64
+    @test_throws "local conversion" read_scope(:(let; local t::$(Int); t = x; t end))
+    # A type belongs to the name in the whole scope, so it is given once.
+    @test read_scope(:(let; t::Float64 = x; t = y; t end)).element === Float64
+    @test_throws "repeated declaration of t" read_scope(:(let; t::Float64 = x; t::Int = y; t end))
     check = RK._AuthoredCallCheck{Tuple{Float64,Int},(:left,:right)}(())
     checked(f) = Expr(:let, Expr(:block), Expr(:block,
         Expr(:call, GlobalRef(RK, :_input_check), QuoteNode(f), :x, :y), :x))
@@ -885,7 +890,7 @@ module FlatPPLCellTests
 
 using Test
 import ReactiveKernels as RK
-using ReactiveKernels: @kernel, plate
+using ReactiveKernels: @kernel, @traceable, plate
 
 # These two methods model an application's contiguous block convention.
 ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i in 1:length(offsets)-1]
@@ -942,7 +947,8 @@ end
     packed = RK.flatppl_segments([[1, 2, 1], [1]])
     @test packed == (values=[1, 2, 1, 1], starts=[1, 0, 0, 1], ends=[3, 4], cells=[1, 1, 1, 2])
     @test_throws "empty outer column" RK.flatppl_segments(Vector{Int}[])
-    @test_throws "empty index cell" RK.flatppl_segments([[1], Int[]])
+    @test RK.flatppl_segments([Int[], [4, 0], Int[]]) ==
+          (values=[0, 4, 0, 0], starts=[2, 1, 0, 2], ends=[1, 3, 4], cells=[1, 2, 2, 3])
 
     data = (; z=collect(1.0:5.0), offsets=[0, 2, 5], dims=[(2,), (3,)],
             pick=[2, 1], ord=[1, 2], g=[[3, 1, 3], [2]], t=[[0.5, 0.1, 0.2], [0.3]],
@@ -1032,6 +1038,110 @@ end
         packed = map(RK.flatppl_segments, (; t, y))
         @test evaluate(src, (; d..., packed...)) ≈ RK.prepare(k; want=:total)(values(d)...)
     end
+end
+
+@traceable count_term(eta, n) = eta * n - exp(eta)
+@traceable trial_term(eta, n, k) = n >= k >= 0 ? k * eta - n * log1p(exp(eta)) : throw(ArgumentError("trials"))
+@kernel count_cells(z::Vector{Float64}, t::Vector{Vector{Float64}}, y::Vector{Vector{Int}}) = begin
+    means = plate(z, t) do a, ti
+        a .+ ti
+    end
+    sums = plate(means, y) do m, yi
+        terms = plate(yi, m) do n, eta
+            count_term(eta, n)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+@kernel trial_cells(z::Vector{Float64}, t::Vector{Vector{Float64}}, y::Vector{Vector{Int}},
+                    n::Vector{Vector{Int}}, extra::Vector{Int}) = begin
+    means = plate(z, t) do a, ti
+        a .+ ti
+    end
+    sums = plate(means, y, n, extra) do m, yi, ni, e
+        terms = plate(yi, ni, m, e) do k, j, eta, more
+            trial_term(eta, j + more, k)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+# No vector of these cells is computed.
+@kernel rate_cells(z::Vector{Float64}, y::Vector{Vector{Int}}) = begin
+    sums = plate(z, y) do a, yi
+        terms = plate(yi, a) do n, eta
+            count_term(eta, n)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+@kernel one_rate(a::Float64, y::Vector{Vector{Int}}) = begin
+    sums = plate(y) do yi
+        terms = plate(yi) do n
+            count_term(a, n)
+        end
+        sum(terms)
+    end
+    total = sum(sums)
+end
+@kernel dotted_counts(z::Vector{Float64}, t::Vector{Vector{Float64}}, y::Vector{Vector{Int}}) = begin
+    sums = plate(z, t, y) do a, ti, yi
+        sum((a .+ ti) .* yi .- exp.(a .+ ti))
+    end
+    total = sum(sums)
+end
+@kernel cell_counts(y::Vector{Vector{Int}}) = begin
+    total = plate(y) do yi
+        length(yi)
+    end
+end
+@kernel joined_counts(a::Float64, y::Vector{Vector{Int}}) = begin
+    total = plate(y) do yi
+        vcat(a, yi)
+    end
+end
+@kernel cell_reads(z::Vector{Float64}, g::Vector{Vector{Int}}) = begin
+    total = plate(g) do gi
+        sum(z[gi])
+    end
+end
+
+@testset "The rows of a cell read integers such as counts" begin
+    text(k, d) = RK.flatppl_source(k, d; want=:total)
+    pack(x) = x isa Vector{<:Vector} ? RK.flatppl_segments(x) : x
+    function check(k, d)
+        src = text(k, d)
+        @test evaluate(src, map(pack, d)) ≈ RK.prepare(k; want=:total)(values(d)...)
+        src
+    end
+    d = (z=[0.2, -0.3], t=[[0.1, 0.5, 0.9], [0.4]], y=[[1, 0, 2], [3]])
+    @test evaluate(text(count_cells, d), map(pack, d)) ≈ -4.672948457068561
+    # Empty cells at the start, in the middle and at the end.
+    gaps(x::Vector{Vector{T}}) where {T} = [T[], x[1], T[], x[2], T[]]
+    e = (z=[0.7, 0.2, 0.1, -0.3, 0.6], t=gaps(d.t), y=gaps(d.y))
+    wide = (z=sin.(1:40), t=[cos.(1:i) for i in 1:40], y=[collect(1:i) for i in 1:40])
+    for k in (count_cells, dotted_counts)
+        @test check(k, d).text == check(k, e).text == check(k, wide).text
+    end
+    # A column of integers beside one integer per cell. The bound integers
+    # settle the check, for which a padding entry counts as the last real one.
+    n, extra = [[2, 1, 2], [3]], [1, 0]
+    trials = check(trial_cells, (; d..., n, extra))
+    @test check(trial_cells, (; e..., n=gaps(n), extra=[-9, 1, -9, 0, -9])).text == trials.text
+    @test_throws "trials" text(trial_cells, (; d..., n, extra=[1, -1]))
+    # A cell can read only its data and scalars.
+    @test check(rate_cells, (; d.z, d.y)).text == check(rate_cells, (; e.z, e.y)).text
+    @test check(one_rate, (; a=0.3, d.y)).text == check(one_rate, (; a=0.3, e.y)).text
+    lengths = text(cell_counts, (; e.y))
+    @test evaluate(lengths, (; y=pack(e.y))) == length.(e.y)
+    @test lengths.text == text(cell_counts, (; d.y)).text
+    # Vectors of a cell need equal lengths, and a gather needs an entry.
+    @test_throws "different cell layouts" text(count_cells, (; d..., y=[[1, 0], [2, 3]]))
+    @test_throws "column of empty cells" text(count_cells, (; d..., t=[Float64[], Float64[]], y=[Int[], Int[]]))
+    @test_throws "requires real scalars or vectors" text(joined_counts, (; a=0.5, d.y))
+    @test_throws "empty index cell" text(cell_reads, (; d.z, g=[[1], Int[]]))
 end
 
 end
@@ -1443,7 +1553,10 @@ emit(spec, data) = RK.flatppl_source(spec, data; want=:y, name=:predict)
                                (gathered_counts, (; z, groups), "port2"))
         src = emit(spec, data)
         @test src.dims == (3,)
-        @test endswith(src.text, "($port.ends .- cat([0], $port.ends)[indicesof($port.ends)])")
+        widths = "($port.ends .- cat([0], $port.ends)[indicesof($port.ends)])"
+        # Integers of a cell can be empty, positions of a gather cannot.
+        @test endswith(src.text, spec === counts ?
+            "ifelse.($port.starts[$port.ends] .== 2, 0, $widths)" : widths)
         @test RK.prepare(spec; want=:y)(values(data)...) == [3,1,2]
         @test emit(spec, (; data..., groups=fill([1,1], 500))).text == src.text
     end
@@ -3330,6 +3443,7 @@ import ReactiveKernels as RK
 import LinearAlgebra
 import LogExpFunctions
 import SpecialFunctions
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
 using ReactiveKernels: @kernel, @traceable, plate, scan, scalar_derivative_rule
 
 emit = RK.flatppl_source
@@ -3568,6 +3682,132 @@ end
     src = emit(returns, (x=[0.5, 3.0], s=0.7))
     for s in (0.7, -1.0)
         @test evaluate(src, (; x=[0.5, 3.0], s)) ≈ native(returns, (; x=[0.5, 3.0], s))
+    end
+end
+
+# A type on a local holds for every assignment to that name in its scope.
+@kernel typed_arm(x::Float64) = y = begin
+    if x > 0
+        z::Float64 = 2x
+        -z - exp(-z)
+    else
+        -Inf
+    end
+end
+@kernel untyped_arm(x::Float64) = y = begin
+    if x > 0
+        z = 2x
+        -z - exp(-z)
+    else
+        -Inf
+    end
+end
+@kernel typed_cells(x::Vector{Float64}) = y = plate(x) do v
+    if v > 0
+        z::Float64 = 2v
+        -z - exp(-z)
+    else
+        -Inf
+    end
+end
+@kernel typed_again(x::Float64) = y = begin
+    if x > 0
+        z::Float64 = 2x
+        z = z + 1.0
+        z * x
+    else
+        0.0
+    end
+end
+@kernel typed_vector(x::Vector{Float64}, s::Float64) = y = begin
+    if s > 0
+        z::Vector{Float64} = x .* s
+        sum(z)
+    else
+        0.0
+    end
+end
+@kernel typed_pair(x::Float64) = y = begin
+    if x > 0
+        (a::Float64, b) = (2x, 3x)
+        a * b
+    else
+        0.0
+    end
+end
+# Julia converts the integer to a real, in the other arm too.
+@kernel typed_count(x::Float64, n::Int) = y = begin
+    if x > 0
+        z::Float64 = n
+        x / z
+    else
+        0.0
+    end
+end
+@kernel typed_counts(n::Vector{Int}, s::Float64) = y = begin
+    if s > 0
+        z::Vector{Float64} = n
+        sum(z .* s)
+    else
+        0.0
+    end
+end
+@kernel typed_other(x::Float64, n::Int) = y = begin
+    if x > 0
+        z::Float64 = 2x
+    else
+        z = n
+    end
+    z isa Float64 ? z / 2 : -1.0
+end
+@kernel typed_narrow(x::Float64) = y = begin
+    if x > 0
+        z::Float32 = 2x
+        x * z
+    else
+        0.0
+    end
+end
+
+@testset "A local can have a declared type" begin
+    @test emit(typed_arm, (; x=1.5)).text == emit(untyped_arm, (; x=1.5)).text
+    xs = [1.5, 0.25, -2.0]
+    for k in (typed_arm, typed_again, typed_pair)
+        src = emit(k, (; x=1.5))
+        for x in xs
+            @test evaluate(src, (; x)) ≈ native(k, (; x))
+        end
+    end
+    @test evaluate(emit(typed_cells, (; x=xs); want=:y), (; x=xs)) ≈ native(typed_cells, (; x=xs); want=:y)
+    for k in (typed_count, typed_other)
+        src = emit(k, (x=1.5, n=3))
+        for x in xs
+            @test evaluate(src, (; x, n=3)) ≈ native(k, (; x, n=3))
+        end
+    end
+    src = emit(typed_vector, (x=xs, s=0.5))
+    for s in (0.5, -1.0)
+        @test evaluate(src, (; x=xs, s)) ≈ native(typed_vector, (; x=xs, s))
+    end
+    src = emit(typed_counts, (n=[2, 0, 5], s=0.5))
+    for s in (0.5, -1.0)
+        @test evaluate(src, (; n=[2, 0, 5], s)) ≈ native(typed_counts, (; n=[2, 0, 5], s))
+    end
+    # FlatPPL has no conversion that would change the value.
+    @test_throws "local conversion of" emit(typed_narrow, (; x=1.5))
+end
+
+@testset "The endpoints of the Gumbel law translate" begin
+    gumbel = Laws.gumbel
+    for want in (:logpdf, :logcdf, :cdf)
+        k = getproperty(gumbel, want)
+        have = (:location, :scale, :x)
+        d = (location=0.2, scale=0.7, x=1.1)
+        src = emit(k, d; have, want)
+        for x in (1.1, -0.4), scale in (0.7, 2.0)
+            e = (; location=0.2, scale, x)
+            @test evaluate(src, e) ≈ RK.prepare(k; have, want)(e...)
+        end
     end
 end
 
@@ -3888,6 +4128,10 @@ end
     L = RK.rk_cholesky_lower(K)
     out = L[1, 1]
 end
+@kernel rejecting_factor(K::Matrix{Float64}) = begin
+    L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+    out = L[1, 1]
+end
 
 @kernel two_sums(x::Vector{Float64}) = begin
     total = sum(x)
@@ -3937,7 +4181,9 @@ end
     @test_throws "LowerTriangular or UpperTriangular" text(solve_full, (K=A, y))
     @test_throws "square" text(factor_matrix, (; K=ones(2, 3)))
     @test_throws "incompatible" text(factor_density, (K=A, y=[1.0, 2.0]))
-    @test_throws "rk_try_cholesky_lower returns a flag" text(throwing_factor, (; K=A))
+    for k in (throwing_factor, rejecting_factor)
+        @test_throws "rk_try_cholesky_lower returns a flag" text(k, (; K=A))
+    end
 end
 
 @kernel built_blocks(D::Matrix{Float64}, Y::Matrix{Float64}, len::Float64) = begin

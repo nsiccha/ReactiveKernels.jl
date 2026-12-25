@@ -31,7 +31,7 @@ inputs are valid: for example a covariance computed from parameters that is
 positive definite mathematically but has a non-positive or `NaN` pivot in
 floating point, because its terms differ by many orders of magnitude or
 overflow. Pass it as the failure of a checked factorization
-(`ReactiveKernels._cholesky_lower(A, FactorizationFailure("…"))`) or of a
+([`rk_cholesky_lower`](@ref)`(A, FactorizationFailure("…"))`) or of a
 runtime check (`ReactiveKernels._runtime_check(valid, FactorizationFailure("…"))`)
 where the caller's model, not its code, decides whether the matrix can be
 factored, or throw it. `showerror` prints `message`. `cpp_source` translates

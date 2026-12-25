@@ -194,10 +194,7 @@ end
         (dx, dd)
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         mktempdir() do dir
@@ -213,13 +210,7 @@ end
               return __enzyme_autodiff((void*)objective, enzyme_dup, x, dx, enzyme_const, n, delta);
             }
             """
-            file, primal, reverse, library = (joinpath(dir, name) for name in
-                ("driver.cpp", "primal.ll", "reverse.bc", "reverse." * Libdl.dlext))
-            write(file, source * "\n" * driver)
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source * "\n" * driver; dir))
             try
                 pointer = Libdl.dlsym(handle, :bc_reverse)
                 for ((x, delta), (expected_x, expected_delta)) in zip(fixtures, derivatives)

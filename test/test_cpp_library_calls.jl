@@ -315,9 +315,6 @@ end
 
 
 @testset "Ordinary reverse through the emitted calls" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
     # Points in every `log1pexp` branch, a finite tie and an empty
     # log-sum-exp side.
     pairs = [(0.3, -1.2), (1.0, 1.0), (-50.0, 0.0), (0.0, -800.0), (25.0, 0.0), (-Inf, 0.5)]
@@ -333,7 +330,7 @@ end
                         map(Enzyme.Duplicated, arrays, shadows)..., map(Enzyme.Const, constants)...)
         shadows
     end
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
         sources = [cpp_source(spec; want = :result, name, runtime = :portable) for (spec, name) in (
@@ -393,13 +390,7 @@ end
         }
         """
         mktempdir() do dir
-            file, primal, reverse, library = (joinpath(dir, name) for name in
-                ("driver.cpp", "primal.ll", "reverse.bc", "reverse." * Libdl.dlext))
-            write(file, join(sources, "\n") * "\n" * driver)
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(join(sources, "\n") * "\n" * driver; dir, flags = ["-isystem", EIGEN_INCLUDE]))
             symbol(name) = Libdl.dlsym(handle, name)
             try
                 for n in (0, 1, 7)

@@ -606,3 +606,106 @@ end
     @test_throws BoundsError plain(Float64[], 2)
     @test_throws BoundsError kept(Float64[], 2)
 end
+
+# Helpers that call themselves with a larger argument type every time. The values
+# end the recursion; by the types alone there is always another signature.
+@traceable ha_nest(x, acc, n) = n == 0 ? sum(x) : ha_nest(x, (n, acc), n - 1)
+@kernel ha_nests(x::Vector{Float64}, n::Int) = begin
+    s::Float64 = ha_nest(x, (), n)
+end
+@traceable function ha_pile(x, acc, n)
+    y = ha_double(x)
+    n == 0 ? sum(y) : ha_pile(y, (n, acc), n - 1)
+end
+@kernel ha_piles(x::Vector{Float64}, n::Int) = begin
+    s::Float64 = ha_pile(x, (), n)
+end
+@traceable function ha_stir(x, acc, n)
+    y = copy(x)
+    for i in 1:length(y)
+        y[i] += n
+    end
+    n == 0 ? sum(y) : ha_stir(y, (n, acc), n - 1)
+end
+@kernel ha_stirs(x::Vector{Float64}, n::Int) = begin
+    s::Float64 = ha_stir(x, (), n)
+end
+# Two calls of itself, two helpers that call each other, and more arguments each time.
+@traceable ha_fork(x, a, n) =
+    n == 0 ? sum(x) : ha_fork(x, (a, 1), n - 1) + ha_fork(x, (1, a), n - 1)
+@kernel ha_forks(x::Vector{Float64}, n::Int) = begin
+    s::Float64 = ha_fork(x, 1, n)
+end
+@traceable ha_even(x, a, n) = n == 0 ? sum(x) : ha_odd(x, (a,), n - 1)
+@traceable ha_odd(x, a, n) = n == 0 ? -sum(x) : ha_even(x, (a, 1.0), n - 1)
+@kernel ha_evens(x::Vector{Float64}, n::Int) = begin
+    s::Float64 = ha_even(x, 1, n)
+end
+@traceable ha_spread(x, n, rest...) =
+    n == 0 ? sum(x) + length(rest) : ha_spread(x, n - 1, 1.0, rest...)
+@kernel ha_spreads(x::Vector{Float64}, n::Int) = begin
+    s::Float64 = ha_spread(x, n)
+end
+# A counter in the types, in a helper that calls itself twice: 2^n calls to decompose.
+ha_next(::Val{N}) where {N} = Val(N + 1)
+@traceable ha_tree(x, v, n) =
+    n == 0 ? sum(x) : ha_tree(x, ha_next(v), n - 1) + ha_tree(x, ha_next(v), n - 1)
+@kernel ha_trees(x::Vector{Float64}, v::Val{0}, n::Int) = begin
+    s::Float64 = ha_tree(x, v, n)
+end
+
+# Recursions that end by their types, one while another argument grows and one
+# by a method for the last value of its counter.
+@traceable function ha_shifted(x, c)
+    y = zeros(length(x))
+    for i in 1:length(x)
+        y[i] = x[i] + c
+    end
+    y
+end
+@traceable ha_apart(x, ::Tuple{}) = sum(x)
+@traceable ha_apart(x, t::Tuple) = ha_apart(ha_shifted(x, first(t)), Base.tail(t))
+@kernel ha_aparts(x::Vector{Float64}, t::NTuple{6,Float64}) = begin
+    s::Float64 = ha_apart(x, t)
+end
+@traceable ha_collected(x, acc, ::Tuple{}) = sum(x) + length(acc)
+@traceable ha_collected(x, acc, t::Tuple) =
+    ha_collected(ha_shifted(x, first(t)), (first(t), acc), Base.tail(t))
+@kernel ha_collects(x::Vector{Float64}, t::NTuple{6,Float64}) = begin
+    s::Float64 = ha_collected(x, (), t)
+end
+@traceable ha_climb(x, v) = ha_climb(ha_shifted(x, 1.0), ha_next(v))
+ha_climb(x, ::Val{6}) = sum(x)
+@kernel ha_climbs(x::Vector{Float64}, v::Val{0}) = begin
+    s::Float64 = ha_climb(x, v)
+end
+
+# Snag `prepare-nonalloc-789ad49a`: preparation decomposed such a recursion for
+# ever, or overflowed the stack.
+@testset "a helper whose argument types grow at every call" begin
+    x = [1.0, 2.0, 4.0]
+    for spec in (ha_nests, ha_piles, ha_stirs, ha_forks, ha_evens, ha_spreads)
+        plain, kept = prepare(spec), prepare_nonallocating(spec, x, 5)
+        # Past the levels decomposed, the rest is the ordinary call.
+        for n in (0, 1, 2, 3, 5, 6)
+            @test kept(x, n) === plain(x, n)
+        end
+        @test x == [1.0, 2.0, 4.0]
+    end
+    plain, kept = prepare(ha_trees), prepare_nonallocating(ha_trees, x, Val(0), 5)
+    @test all(n -> kept(x, Val(0), n) === plain(x, Val(0), n), 0:6)
+    # The arrays of the first calls are reused.
+    for spec in (ha_piles, ha_stirs)
+        kept = prepare_nonallocating(spec, x, 1)
+        @test 2 <= ha_buffers(kept) <= ReactiveKernels._CODE_FINDINGS_MAX_GROWTH
+        @test ha_bytes(kept, x, 1) == 0
+    end
+    # One that ends by its types is decomposed to its end.
+    t = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    for (spec, by) in ((ha_aparts, t), (ha_collects, t), (ha_climbs, Val(0)))
+        plain, kept = prepare(spec), prepare_nonallocating(spec, x, by)
+        @test kept(x, by) === plain(x, by)
+        @test ha_buffers(kept) == 6
+        @test ha_bytes(kept, x, by) == 0
+    end
+end
