@@ -73,6 +73,7 @@ end
 @case "pi in a declared local" a * twice_pi(x[1])
 @case "pi, compared" x[2] < pi ? a : 2a
 @case "pi beside the input" a * pi + x[1]
+@case "the type of pi" (pi isa Float64 ? a : 2a) + (Float64(pi) isa Float64 ? 0.1 : 0.2) * x[1]
 
 # A value that changes from `Float32` to `Float64` in a loop or in one arm of a branch: JAX refuses
 # two types there.

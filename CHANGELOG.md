@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.320
+
+- **Fixed, wrong digits** of `jax_source`: a `Float64` number beside a `Float32` value gives a
+  `Float64`, as in Julia. JAX and NumPy give a Python number the type of the array beside it, so the
+  module computed `0.1 * x[1]` of an `x::Vector{Float32}` in single precision, and the result was
+  off in about the eighth digit. This holds for arithmetic, powers, comparisons, `max` and `clamp`,
+  for `sum` and `prod` with a `Float64` `init`, and in `prepare_data`. As in Julia, `pi * x[1]` stays
+  a `Float32`, `2pi * x[1]` is a `Float64`, and `pi isa Float64` is false.
+  A program with such numbers now computes in double precision, which can take longer. Write
+  `0.1f0 * x[1]` to stay in single precision. The numbers in modules without `Float32` values, and
+  in those with `float_type = Float32`, do not change. Export a module again to get this.
+
 ## 0.2.319
 
 - **Faster:** `prepare_nonallocating` of a `scan` whose step makes an array with
