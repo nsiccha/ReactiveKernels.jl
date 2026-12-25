@@ -274,6 +274,7 @@ isdefined(@__MODULE__, :difference) || include("differences.jl")
         NODE && push!(runs, only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value)
         for (value, ours) in runs
             @test isapprox(value, exact; rtol = 1e-12) && size(ours) == size(slopes)
+            @test typeof(value) === Float64 && ours isa Vector{Float64}
             like_enzyme((ours,), (theirs,), (slopes,))
         end
         bytes_of(fixed, (q, y))
