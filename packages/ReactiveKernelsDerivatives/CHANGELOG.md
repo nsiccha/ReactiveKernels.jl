@@ -241,8 +241,8 @@
   the size. The last digits may differ here too.
 - `cpp_source` with `runtime = :portable` takes more gradients. It refused each one that calls a
   function of this package, as most do, with an error that names the function, such as
-  `add_at!`. It still refuses those whose function has a loop, such as the slope of a whole
-  column or of a range of entries.
+  `add_at!`, and each one with `exp` of an array. It still refuses those whose function has a
+  loop, such as the slope of a whole column or of a range of entries.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also

@@ -8,17 +8,13 @@ const logsumexp = RK.LogExpFunctions.logsumexp
 using ReactiveKernels.ProceduresDevice: DeviceArray, WRONG_SHAPE, allocate, fail!
 using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic
 
-# `exp` of a number, written out where it is called, so that a loop with it can run
-# several entries at a time.
-const native_exp = RK._native_scalar_exp
-const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
-# Its printer for C++ does not know this name.
-printed_as(::typeof(native_exp), types) = RK.TraceableSource((:x,), :(exp(x)), @__MODULE__)
-# The same for a call without a dot, by the name that the core puts there itself and that
-# all its printers know. It can go when `prepare_nonallocating` puts it there as well: in
-# a loop that fills an array it leaves Julia's `exp`, a call, since `_traced_update_expr`
+# `exp` by the name that the core puts into a kernel itself and that all its printers know. That
+# of a number is written out where it is called, so that a loop with it can run several entries at a
+# time. A call without a dot could stay `exp` if `prepare_nonallocating` put the name there as well:
+# in a loop that fills an array it leaves Julia's `exp`, a call, since `_traced_update_expr`
 # (`src/nonallocating.jl` of the core) does not apply `_kernel_native_calls`.
-const NATIVE_EXP_OF_A_NUMBER = GlobalRef(RK, :_native_exp)
+const native_exp = RK._native_exp
+const NATIVE_EXP = GlobalRef(RK, :_native_exp)
 
 "A call as the core's rewriting reads it."
 core_spelling(ref, args, dotted::Bool) =

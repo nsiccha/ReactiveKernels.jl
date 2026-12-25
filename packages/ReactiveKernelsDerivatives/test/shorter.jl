@@ -1043,7 +1043,7 @@ end
     compiler = Sys.which("c++")
     q, y = [0.2, -0.3], [0.7, -0.2, 0.5]
     for (kernel, inputs, called) in ((Shorter.two_entries, (q, y), "add_at!"), (Shorter.one_size, ([0.1, 0.2, 0.4], y), "with_one_size"),
-        (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_scalar_exp"))
+        (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"))
         g = gradient_kernel(kernel; active = :q)
         @test occursin(called, source_of(g))
         cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :slope)
