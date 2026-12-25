@@ -229,6 +229,16 @@ end
         reinterpret(Float64, i) * 2.0
     end
 end
+halves(x) = reinterpret(Tuple{UInt32,UInt32}, x)
+@kernel bits_in_halves(q::Vector{Float64}) = begin
+    h = halves(q[1])
+    lp = reinterpret(Float64, h) * q[2]
+end
+# A call of C, about which nothing is known.
+rounded_in_c(x) = ccall(:lrint, Clong, (Cdouble,), x)
+@kernel calls_c(q::Vector{Float64}) = begin
+    lp = rounded_in_c(q[1]) * q[2]
+end
 # The bits of the data are data.
 @kernel bits_of_the_data(q::Vector{Float64}, k::Vector{Int}) = begin
     lp = q[1] * make_a_number(k[1]) + sum(from_given_bits.(q, k))

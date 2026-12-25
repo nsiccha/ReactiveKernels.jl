@@ -39,7 +39,7 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     result = Base.promote_op(f, entries...)
     if is_discrete(result)
         result === Bool || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
-            refuse(show_call(ref, dotted), " reads the bits of a number")
+            refuse(show_call(ref, dotted), " may hand out the bits of a number")
         return nothing
     end
     # Which method runs has to follow from the types alone.

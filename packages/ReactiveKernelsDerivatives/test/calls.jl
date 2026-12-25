@@ -125,6 +125,17 @@ through_an_array(x) = (v = [0]; put!(v, x); v[1])
 comes_back(x, n) = n == 0 ? bits(x) : comes_back(x, n - 1)
 of_an_array(x) = reinterpret(Int64, x)[1]
 in_a_tuple(x) = last((x, bits(x)))
+struct Halves
+    low::UInt32
+    high::UInt32
+end
+as_a_tuple(x) = reinterpret(Tuple{UInt32,UInt32}, x)
+as_bytes(x) = reinterpret(NTuple{8,UInt8}, x)
+as_a_struct(x) = reinterpret(Halves, x)
+as_a_named_tuple(x) = reinterpret(@NamedTuple{low::UInt32, high::UInt32}, x)
+through_a_pointer(x) = (r = Ref(x); GC.@preserve r unsafe_load(Ptr{Tuple{UInt32,UInt32}}(pointer_from_objref(r))))
+by_c(x) = ccall(:lrint, Clong, (Cdouble,), x)
+by_the_compiler(x) = Base.llvmcall("%r = bitcast double %0 to i64\nret i64 %r", Int64, Tuple{Float64}, x)
 chosen_later(x, f) = f[](x)::Int
 @noinline by_another_method(x) = bits(x)
 @noinline by_another_method(x::Float64) = invoke(by_another_method, Tuple{Any}, x)
@@ -134,20 +145,33 @@ checked(x) = x > 0 ? round(Int, x) : throw(DomainError(x, "x is $x"))
 how_many(x) = count(>(0.5), x) + length(x)
 place(x) = argmax(x) + argmin(x) + searchsortedfirst(x, 0.5)
 order(x) = sortperm(x)
+sizes(x) = size(x, 1) + last(eachindex(x)) + cmp(x[1], x[2]) + length(findall(>(0.0), x))
+@noinline copies(x) = vcat(x[2:end], copy(x))
+after_copies(x) = floor(Int, log(sum(abs, copies(x))) / 0.1)
 end
 @testset "calls: whether a whole number is made from bits" begin
     asked(f, types...) = ReactiveKernelsDerivatives.takes_bits(Tuple{typeof(f),types...})
     for f in (Whole.bits, Whole.in_a_branch, Whole.through_a_call, Whole.through_an_array, Whole.in_a_tuple,
-            Whole.by_another_method, hash, exponent)
+            Whole.by_another_method, hash, objectid, exponent, Whole.as_a_tuple, Whole.as_bytes, Whole.as_a_struct,
+            Whole.as_a_named_tuple, Whole.through_a_pointer, Whole.by_the_compiler, Whole.by_c)
         @test asked(f, Float64)
     end
     @test asked(Whole.comes_back, Float64, Int) && asked(Whole.of_an_array, Vector{Float64})
     @test asked(Whole.chosen_later, Float64, Base.RefValue{Any})
-    for f in (Whole.rounded, Whole.sign_number, Whole.checked), T in (Float64, Float32)
-        @test !asked(f, T)
-    end
-    for f in (Whole.how_many, Whole.place, Whole.order), T in (Float64, Float32)
+    for f in (length, size, axes, eachindex, firstindex, lastindex, argmax, argmin, sortperm), T in (Float64, Float32)
         @test !asked(f, Vector{T})
+    end
+    @test !asked(size, Matrix{Float64}, Int)
+    # What cannot be read at all.
+    @test ReactiveKernelsDerivatives.takes_bits(Int) && asked(Whole.bits)
+    # On a version whose code is not read, nothing is known to be harmless.
+    closed = !ReactiveKernelsDerivatives.CAN_READ_CODE
+    @test closed == !(v"1.10" <= VERSION < v"1.11-")
+    for f in (Whole.rounded, Whole.sign_number, Whole.checked), T in (Float64, Float32)
+        @test asked(f, T) == closed
+    end
+    for f in (Whole.how_many, Whole.place, Whole.order, Whole.sizes, Whole.after_copies), T in (Float64, Float32)
+        @test asked(f, Vector{T}) == closed
     end
 end
 
@@ -158,8 +182,10 @@ end
     @test_throws "`fills!` changes what it is given" gradient_kernel(In64.writes_an_array; active = :q)
     @test_throws "reads the bits" gradient_kernel(In64.reads_bits; active = :q)
     for kernel in (In64.reads_far_bits, In64.bits_under_a_dot, In64.bits_out_of_a_branch, In64.bits_in_a_helper)
-        @test_throws "reads the bits" gradient_kernel(kernel; active = :q)
+        @test_throws "`bits_two_calls_away` may hand out the bits" gradient_kernel(kernel; active = :q)
     end
+    @test_throws "reads the bits" gradient_kernel(In64.bits_in_halves; active = :q)
+    @test_throws "`rounded_in_c` may hand out the bits" gradient_kernel(In64.calls_c; active = :q)
     @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
     @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
     @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
