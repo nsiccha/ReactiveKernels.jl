@@ -946,7 +946,7 @@ end
 # leaves the others to BLAS. The two add in another order, so the last digits may differ
 # from those of `transpose(X) * c`.
 @testset "the way back through a small matrix" begin
-    small = ReactiveKernelsDerivatives.few_entries
+    small = ReactiveKernelsDerivatives.adds_itself
     of(kernel) = gradient_kernel(kernel; active = :q)
     by_hand(q, X, y) = Float64.(transpose(big.(X)) * (big.(y) .- big.(X) * big.(q)))
     g = of(Shorter.line)
@@ -968,14 +968,24 @@ end
         slopes = last(prepare(of(kernel))(T.(q), S.(X), T.(y)))
         @test slopes isa Vector{T} && slopes ≈ by_hand(T.(q), S.(X), T.(y))
     end
-    @test small(Float32.(X), Float32.(y)) && !small(Float32.(X), y)
+    @test small(Float32.(X), Float32.(y)) && !small(rand(-3:3, 6, 5), y)
+    # Of 32 bits beside 64, whatever the size: BLAS takes no such pair.
+    for (T, S) in ((Float32, Float64), (Float64, Float32)), (rows, columns) in ((9, 4), (300, 60), (4000, 3), (0, 3), (5, 0))
+        A, c = randn(T, rows, columns), randn(S, rows)
+        slopes = ReactiveKernelsDerivatives.transposed_times(A, c)
+        @test small(A, c) == (T === Float32) && slopes isa Vector{Float64} && slopes ≈ Float64.(transpose(big.(A)) * big.(c))
+    end
+    g = of(Shorter.line_mixed)
+    # JavaScript has no matrix of 32 bits.
+    fixed = prepare_nonallocating(g, q, Float32.(X), y)
+    @test bytes(fixed, (q, Float32.(X), y)) == 0 && last(fixed(q, Float32.(X), y)) ≈ by_hand(q, Float32.(X), y)
     whole = rand(-3:3, 6, 5)
     @test last(prepare(of(Shorter.line_whole))(q, whole, y)) ≈ by_hand(q, whole, y)
     # What is not finite, in the matrix or in the vector, gives what the product gives.
     dots(A, c) = ReactiveKernelsDerivatives.transposed_times(A, c)
     as_julia(A, c) = all(((ours, right),) -> isfinite(right) ? ours ≈ right : isequal(ours, right), zip(dots(A, c), transpose(A) * c))
-    for T in (Float64, Float32), columns in (1, 2, 3, 4, 5, 7), bad in (NaN, Inf, -Inf), column in 1:columns
-        A, c = randn(T, 6, columns), randn(T, 6)
+    for (T, S) in ((Float64, Float64), (Float32, Float32), (Float32, Float64)), columns in (1, 2, 3, 4, 5, 7), bad in (NaN, Inf, -Inf), column in 1:columns
+        A, c = randn(T, 6, columns), randn(S, 6)
         A[2, column] = bad
         @test as_julia(A, c)
         # `0 * Inf` is `NaN`, also where the other factor is the 0.

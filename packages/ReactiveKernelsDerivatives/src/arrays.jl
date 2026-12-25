@@ -118,11 +118,13 @@ sizes_differ(x, y) = throw(DimensionMismatch(
 # The cotangent of `x` in `A * x`, given that of the product. Traceable, so that
 # a non-allocating kernel gives the product a buffer.
 ReactiveKernels.@traceable transposed_times(A, c) =
-    few_entries(A, c) ? column_dots!(zeros(eltype(A), size(A, 2)), A, c) : transpose(A) * c
+    adds_itself(A, c) ? column_dots!(zeros(eltype(c), size(A, 2)), A, c) : transpose(A) * c
 # Below these sizes the call of BLAS costs more than the sums.
-few_entries(A, c) = false
-few_entries(A::StridedMatrix{T}, c::StridedVector{T}) where {T<:Union{Float32,Float64}} =
+adds_itself(A, c) = false
+adds_itself(A::StridedMatrix{T}, c::StridedVector{T}) where {T<:Union{Float32,Float64}} =
     size(A, 2) <= 50 && length(A) <= 10_000 && !Base.has_offset_axes(A, c)
+# BLAS takes no such pair, and Julia's own loop for it takes one entry at a time.
+adds_itself(A::StridedMatrix{Float32}, c::StridedVector{Float64}) = !Base.has_offset_axes(A, c)
 # What `@simd` tells the compiler, that a sum may take several entries at a time, without
 # its calls, which the JavaScript printer does not have. It stands last in the loop.
 macro several_at_a_time()
@@ -162,7 +164,7 @@ function column_dots!(out, A, c)
 end
 # C++ and JAX have a product of their own: their printers never meet the loop.
 printed_as(f, types) = nothing
-printed_as(::typeof(few_entries), types) = ReactiveKernels.TraceableSource((:A, :c), false, @__MODULE__)
+printed_as(::typeof(adds_itself), types) = ReactiveKernels.TraceableSource((:A, :c), false, @__MODULE__)
 # (`transposed_times` alone calls `column_dots!`, and reads its result only, so that this may leave
 # `out` as it is. The last digits may differ.)
 printed_as(::typeof(column_dots!), types) =
