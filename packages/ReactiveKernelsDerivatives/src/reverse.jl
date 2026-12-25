@@ -61,12 +61,14 @@ function times!(b::Builder, T::Type, c, p)
     minus == other ? product : negative!(b, T, product)
 end
 # `(x / y) * y` is `x`, also where `y` is 0 or infinite and the product is `NaN`.
+# Where the value of the density is `NaN` too, its derivative can then be finite.
 function undone(b::Builder, T::Type, c, p)
     for (quotient, y) in ((c, p), (p, c))
-        s = made_by(b, quotient)
-        # What is left is a sum, and that of no entries is 0 by itself.
-        s !== nothing && s.f === unless_empty && (s = made_by(b, s.args[1]))
-        s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y && return floating!(b, T, s.args[1])
+        s, count = made_by(b, quotient), nothing
+        s !== nothing && s.f === unless_empty && ((total, count) = s.args; s = made_by(b, total))
+        s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y || continue
+        x = floating!(b, T, s.args[1])
+        return count === nothing ? x : counted!(b, T, x, count)
     end
     nothing
 end
@@ -79,18 +81,21 @@ function selected(b::Builder, c)
 end
 is_zero(x) = x isa Number && iszero(x)
 function select!(b::Builder, T::Type, condition, x, y)
-    x isa Number && (x = T(x))
-    y isa Number && (y = T(y))
+    # Both sides have one type. The 0 beside a name has that of the name's entries.
+    x isa Number && (x = number_type(b, T, y)(x))
+    y isa Number && (y = number_type(b, T, x)(y))
     x isa Number && y isa Number && x === y ? x : over_entries!(b, ifelse, condition, x, y)
 end
+number_type(b::Builder, T::Type, x) = x isa Symbol && eltype(b.types[x]) <: AbstractFloat ? eltype(b.types[x]) : T
 
 plus!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) + Float64(p))
 function plus!(b::Builder, T::Type, c, p)
     # The two sides of one `ifelse` meet again.
     one, two = selected(b, c), selected(b, p)
     if one !== nothing && two !== nothing && one[1] === two[1]
-        is_zero(one[3]) && is_zero(two[2]) && return select!(b, T, one[1], one[2], two[3])
-        is_zero(one[2]) && is_zero(two[3]) && return select!(b, T, one[1], two[2], one[3])
+        alike(x, y) = number_type(b, T, x) === number_type(b, T, y)
+        is_zero(one[3]) && is_zero(two[2]) && alike(one[2], two[3]) && return select!(b, T, one[1], one[2], two[3])
+        is_zero(one[2]) && is_zero(two[3]) && alike(two[2], one[3]) && return select!(b, T, one[1], two[2], one[3])
     end
     (minus, x), (other, y) = unsigned(b, c), unsigned(b, p)
     other ? (minus ? negative!(b, T, over_entries!(b, +, x, y)) : over_entries!(b, -, x, y)) :
@@ -320,29 +325,43 @@ hand_entries!(w::Sweep, s::Statement, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s::Statement, x, c)
     b = w.b
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
-        T, array = eltype(b.types[x]), size_name(b, s.name)
-        c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, write!(b, length, array))
-        if !zero_without_entries(b, c)
-            minus, c = unsigned(b, c)
-            c = write!(b, unless_empty, c, write!(b, length, array))
-            minus && (c = negative!(b, T, c))
-        end
+        T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))
+        c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, count)
+        c = counted!(b, T, c, count)
     end
     give!(w, x, c)
 end
-# Whether `c`, a sum over entries or their number times factors, is 0 when there are
-# none. A factor that can be infinite makes it `NaN`, and so does a division by 0.
-zero_without_entries(b::Builder, c::Number) = iszero(c)
-function zero_without_entries(b::Builder, c)
-    s = made_by(b, c)
-    s === nothing && return c isa Symbol && get(b.definitions, c, nothing) isa Statement &&
-        b.definitions[c].f in (sum, dot, length)
-    s.f in (sum, dot, length) && return true
-    s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args))
+
+# `c`, which comes from `count` entries, as a number that is 0 when there are none.
+function counted!(b::Builder, T::Type, c, count)
+    zero_without_entries(b, c, count) && return c
+    minus, c = unsigned(b, c)
+    c = write!(b, unless_empty, c isa Number ? T(c) : c, count)
+    minus ? negative!(b, T, c) : c
+end
+# Whether it is by itself: a sum over these entries, or their number, times numbers in
+# the source. A factor that can be infinite makes it `NaN`, and so does a division by 0.
+zero_without_entries(b::Builder, c::Number, count) = iszero(c)
+function zero_without_entries(b::Builder, c, count)
+    c === count && return true
+    s = get(b.definitions, c, nothing)
+    s isa Statement && !s.dotted || return false
+    s.f in (sum, dot) && return rows(b, last(s.args)) === rows(b, only(b.definitions[count].args))
+    s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
     s.f in (*, /) && length(s.args) == 2 || return false
     known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
-    known(y) && zero_without_entries(b, x) || s.f === (*) && known(x) && zero_without_entries(b, y)
+    known(y) && zero_without_entries(b, x, count) || s.f === (*) && known(x) && zero_without_entries(b, y, count)
+end
+# The array that gives `x` its size. The elementwise steps of the reverse run over
+# arrays of one size, so any operand of theirs will do.
+function rows(b::Builder, x)
+    x isa Symbol || return x
+    x = size_name(b, x)
+    s = get(b.definitions, x, nothing)
+    s isa Statement && s.dotted && !(x in b.own) || return x
+    k = findfirst(a -> a isa Symbol && is_array(b.types[a]), s.args)
+    k === nothing ? x : rows(b, s.args[k])
 end
 
 # --- calls that take whole arrays ----------------------------------------------------------

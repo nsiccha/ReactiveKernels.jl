@@ -21,11 +21,34 @@ end
 @kernel weighted_twice(q::V, y::V, x::V, w::Float64) = begin
     lp = sum((y .- q[1] .* x) .* w)
 end
+# The scale cancels, and what is left is a product with `w`.
+@kernel scale_cancels(q::V, y::V, u::V, w::Float64) = begin
+    s = exp(q[2])
+    m = q[1] * s
+    lp = sum(((y .- m) ./ s) .* u .* w)
+end
+@kernel mean_distance(q::V, y::V) = begin
+    lp = sum(y .- q[1]) / length(y)
+end
+@kernel mean_of_two(q::V, y::V, flag::Bool) = begin
+    m = ifelse(flag, q[1], q[2])
+    lp = sum(y .- m) / length(y)
+end
+@kernel sum_beside_mean(q::V, y::V, a::V) = begin
+    lp = sum(a) * (sum(y .- q[1]) / length(y))
+end
+@kernel weights32(q::V, w::Vector{Float32}) = begin
+    lp = sum(ifelse.(q .> 0, q, 2 .* q) .* w)
+end
+@kernel two_types(q::V, p::Vector{Float32}, w::Vector{Float32}, z::V) = begin
+    lp = sum(ifelse.(z .> 0, q .* w, q .* z))
+end
 @kernel same_entry(q::V) = begin
     lp = q[1] * 2 + q[end]^2 + sum(q[1:1]) * 3
 end
+# `view` and `getindex` are two calls that read the same entries.
 @kernel by_group(q::V, group::Vector{Int}, k) = begin
-    lp = sum(q[group] .* k) + sum(q[group] .^ 2) + sum(q[group])
+    lp = sum(q[group] .* k) + sum(view(q, group) .^ 2) + sum(q[group])
 end
 @kernel one_side(x::V, y::V) = begin
     lp = sum(ifelse.(x .> 0, sqrt.(x) .* y, 3 .* x)) + sum(ifelse.(y .> 0, x, 0.0))
@@ -95,6 +118,22 @@ end
     for scale in (-800.0, 800.0, Inf, 0.0), kernel in (Shorter.scaled, Shorter.sum_of_quotients)
         @test last(prepare(gradient_kernel(kernel; active = :q))([0.3, scale], none)) == [0.0, 0.0]
     end
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    @test slopes(Shorter.scale_cancels, [0.3, 0.1], none, none, Inf) == [0.0, 0.0]
+    @test slopes(Shorter.sum_beside_mean, [0.3], none, [1.0, 2.0]) == [0.0]
+    @test agrees(Shorter.scale_cancels, [0.3, 0.1], [1.0, 2.0], [0.5, -1.0], 2.0)
+    @test agrees(Shorter.sum_beside_mean, [0.3], [1.0, 2.0], [1.0, 2.0])
+end
+
+@testset "a cotangent is a floating-point number, and the two sides of an ifelse have one type" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    @test slopes(Shorter.mean_distance, [0.3], [1.0, 2.0]) == [-1.0]
+    @test slopes(Shorter.mean_of_two, [0.3, 0.1], [1.0, 2.0], true) == [-1.0, 0.0]
+    @test slopes(Shorter.mean_of_two, [0.3, 0.1], [1.0, 2.0], false) == [0.0, -1.0]
+    w = Float32[0.1, 0.3]
+    @test slopes(Shorter.weights32, [0.5, -0.5], w) == [Float64(w[1]), 2 * Float64(w[2])]
+    # One side is in 32 bits and the other in 64: both keep their digits.
+    @test slopes(Shorter.two_types, [0.5, -0.5], w, w, [0.1, -0.3]) == [Float64(w[1]), -0.3]
 end
 
 @testset "one addition for each place" begin
