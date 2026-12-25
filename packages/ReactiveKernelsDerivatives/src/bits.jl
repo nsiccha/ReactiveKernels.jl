@@ -28,7 +28,7 @@ const ONLY_COMPUTES = known_names(Core, (:(===), :isa, :(<:), :typeof, :typeasse
 # All that the compiler has for numbers, without what reads and writes memory in other ways.
 const NOT_ARITHMETIC = known_names(Core.Intrinsics, (:llvmcall, :cglobal, :pointerset, :atomic_fence, :atomic_pointerref,
     :atomic_pointerset, :atomic_pointerswap, :atomic_pointermodify, :atomic_pointerreplace))
-only_computes(f) = f isa Core.IntrinsicFunction ? !(f in NOT_ARITHMETIC) : f isa Core.Builtin && f in ONLY_COMPUTES
+is_harmless(f) = f isa Core.IntrinsicFunction ? !(f in NOT_ARITHMETIC) : f isa Core.Builtin && f in ONLY_COMPUTES
 # These make arrays and change their length.
 const MAKES_ARRAYS = Set{Symbol}((:jl_alloc_array_1d, :jl_alloc_array_2d, :jl_alloc_array_3d, :jl_new_array, :jl_array_copy,
     :jl_reshape_array, :jl_array_ptr, :jl_array_grow_end, :jl_array_grow_beg, :jl_array_grow_at, :jl_array_del_end,
@@ -220,7 +220,7 @@ function bits_leave(sig, known, seen, handed)
         elseif s.head === :call
             f = value_of(s.args[1])
             f in STORES && return given ? :memory : :nowhere
-            only_computes(f) || return only_an_error(T) ? :nowhere : :memory
+            is_harmless(f) || return only_an_error(T) ? :nowhere : :memory
             if f === Core.bitcast
                 from = type_of(s.args[3])
                 given |= from <: AbstractFloat || T <: Ptr && T !== Ptr{Nothing} && !(T <: Ptr{<:AbstractFloat}) &&

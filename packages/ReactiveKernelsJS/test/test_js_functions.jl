@@ -268,6 +268,38 @@ end
     r = js_fn_fill_counts(x, k)
 end
 
+# One arm gives a tuple, the other throws.
+@kernel js_fn_pair_or_throw(x::V, k::Int) = begin
+    r = begin
+        (a, b) = if k == 0
+            (x[1], x[2])
+        else
+            throw(ArgumentError("k"))
+        end
+        a - b
+    end
+end
+@kernel js_fn_both_or_throw(x::V, k::Int) = begin
+    r = begin
+        both = if k == 0
+            (x[1], x[2])
+        else
+            throw(ArgumentError("k"))
+        end
+        both[1] - both[2]
+    end
+end
+@kernel js_fn_throw_or_both(x::V, k::Int) = begin
+    r = begin
+        both = if k != 0
+            throw(ArgumentError("k"))
+        else
+            (x[1], x[2])
+        end
+        both[1] - both[2]
+    end
+end
+
 @testset "js_source of plain-helper idioms" begin
     @testset "Node agrees with native: $name ($vectors)" for (name, k, have, want, types, cases) in CASES,
                                                              vectors in (:array, :float64array)
@@ -425,6 +457,18 @@ end
                 @test Tuple(map(collect, got.value)) == (counts, large, places, all_small)
                 @test all(b -> b isa Bool, got.value[2]) && all(b -> b isa Bool, got.value[4])
             end
+        end
+    end
+
+    @testset "a tuple in one arm and an error in the other: $name" for (name, k) in (
+            ("taken apart", js_fn_pair_or_throw), ("by index", js_fn_both_or_throw), ("the error first", js_fn_throw_or_both))
+        source = ReactiveKernels.js_source(k; have = (:x, :k), want = :r, types = (; x = V, k = Int), name = :f)
+        native = ReactiveKernels.prepare(k; have = (:x, :k), want = :r)
+        @test_throws ArgumentError native([2.0, 5.0], 1)
+        if NODE
+            good, bad = ReactiveKernels.js_run(source, :f, [([2.0, 5.0], 0), ([2.0, 5.0], 1)])
+            @test good.value == native([2.0, 5.0], 0) == -3.0
+            @test bad.julia_error && bad.error == "ArgumentError"
         end
     end
 

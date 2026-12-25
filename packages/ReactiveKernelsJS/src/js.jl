@@ -1422,7 +1422,8 @@ function _js_assign_slot!(ir::_JsIR, n, v)
         # `x = throw(e)` assigns nothing, and JavaScript's `throw` is a statement.
         _js_flush!(ir)
         _js_line!(ir.fn, v.code * ";")
-        ir.slots[n] = v
+        # A local that another arm assigns too keeps what that arm gives it.
+        isempty(name) && (ir.slots[n] = v)
     elseif isempty(name) && v isa _JsComposite
         if !_js_settled(ir, v, ir.multiblock)
             _js_flush!(ir)
