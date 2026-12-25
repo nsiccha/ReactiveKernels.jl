@@ -288,6 +288,8 @@ function spelled(b::Builder, s::Statement, args)
         nothing_at(a) = zero(eltype(atom_type(b, a)))
         return call(:ifelse, call(:(==), root, nothing_at(s.args[2])), nothing_at(s.name), x)
     end
+    # With its full name, as `v = sum(x)` of a plain name is no part of a loop for the core.
+    s.f in (sum, dot) && !s.dotted && return Expr(:call, GlobalRef(s.f === sum ? Base : LinearAlgebra, nameof(s.f)), args...)
     s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP_OF_A_NUMBER : spelled(b, s.ref), args...)
     s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
     called(s.f === exp ? NATIVE_EXP : spelled(b, s.ref), args, true)
@@ -334,6 +336,10 @@ A loop that calls a function converts no whole numbers: these go to an array fir
 On x86 the conversion keeps half of the register it writes to, which the call before
 it has used. So each entry would wait for the last one, and `loggamma.(k .+ 1.0)`
 would take twice as long.
+
+A `dot` whose number goes into one entry of an array gets a statement of its own. Beside
+`add_at!`, which writes, the core gives a `dot` with an input a loop of its own, and otherwise
+it adds up in the loop that computes the entries, which then need no array.
 
 `steps` are those of the block that count. A step that reads or makes one of the
 arrays `stored`, which other steps write into, stays where it is.
@@ -393,6 +399,10 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
                 push!(assignments, Expr(:(=), s.name, ex))
             end
         elseif s isa Written
+            parts = Dict{Symbol,Int}()
+            count_names!(parts, s.expression)
+            products = sort!([a for a in keys(parts) if has_dot(b, a, moved)])
+            keep!(Set(products), products)
             push!(assignments, Expr(:(=), s.name, with_moved(s.expression, moved)))
         elseif s isa Union{Region,Loop,Store,StoreAll}
             append!(assignments, lines_of(b, s, uses, operand, stored))
@@ -403,6 +413,12 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         end
     end
     assignments, Any[spelled(b, a) for a in block.results]
+end
+# Whether the number `a` waits for its reader and has a `dot` inside.
+function has_dot(b::Builder, a, moved)
+    a isa Symbol && haskey(moved, a) && is_number(b.types[a]) || return false
+    s = b.definitions[a]
+    s isa Statement && (s.f === dot || any(x -> has_dot(b, x, moved), s.args))
 end
 with_moved(x, moved) = x
 with_moved(x::Symbol, moved) = get(moved, x, x)

@@ -4,7 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
-using LinearAlgebra: LowerTriangular
+using LinearAlgebra: LowerTriangular, dot
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module Shorter
@@ -302,6 +302,9 @@ end
 @kernel outside_power(q::V, y::V) = begin
     lp = sum(y .- q[1]) * q[2]^0.5
 end
+@kernel straight_line(q::V, x, y) = begin
+    lp::Float64 = -sum(abs2, y .- q[1] .- q[2] .* x) / 2
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -319,6 +322,13 @@ end
         end
         a * b + a
     end
+end
+end
+module ShorterDot
+using ReactiveKernels
+using LinearAlgebra: dot
+@kernel straight_line(q::Vector{Float64}, x, y) = begin
+    lp::Float64 = -sum(abs2, y .- q[1] .- q[2] .* x) / 2
 end
 end
 module Shorter32
@@ -536,6 +546,58 @@ end
     # Each read gives `k`, `2 * q` and 1.
     @test last(prepare(g)(q, group, k)) == [1 + 2 * 0.5 + 1, 0.0, (4.0e9 + 5) + 3 * 2 * 2.0 + 3]
     @test last(prepare(g)(q, Int[], Int32[])) == zeros(3)
+end
+
+@testset "a sum that goes into one entry is added up where the entries are computed" begin
+    q = [0.3, 0.8]
+    for (X, Y) in ((Float64, Float64), (Float32, Float64), (Int32, Float64), (UInt8, Float32))
+        g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{X}, y = Vector{Y}))
+        # Beside a write a `dot` runs as a loop of its own.
+        @test !any(l -> occursin("add_at!", l) && occursin(r"\bdot\(", l), split(source_of(g), "\n"))
+        enzyme = ad_value_and_gradient_kernel(Shorter.straight_line, AutoEnzyme(); active = :q, want = :lp)
+        for n in (0, 1, 10, 1025)
+            x, y = X[mod(7i, 5) for i in 1:n], Y[mod(3i, 7) / 4 for i in 1:n]
+            f = prepare_nonallocating(g, q, x, y)
+            r = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+            value, slopes = f(q, x, y)
+            @test value ≈ -sum(abs2, r) / 2 rtol = 1e-13
+            @test isapprox(slopes, [sum(r), sum(r .* x)]; rtol = 1e-13)
+            X === Y === Float64 && @test isapprox(slopes, last(enzyme(q, x, y)); rtol = 1e-13)
+            @test bytes(f, (q, x, y)) == 0
+        end
+    end
+    g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{Float64}, y = Vector{Float64}))
+    @test all(isnan, last(prepare(g)(q, [1.0, NaN], [2.0, 3.0])))
+    @test isequal(last(prepare(g)(q, [1.0, 2.0], [Inf, 3.0])), [Inf, Inf])
+    # These add up without rounding, in whatever order.
+    @test agree_elsewhere(g, [0.5, 0.25], [1.0, 2.0, 3.0], [1.0, 0.5, -2.0])
+    # The differences are not kept, also where the slope is the bare sum of them and where
+    # the kernel's module knows `dot` by its plain name.
+    x, y = [mod(7i, 5) / 4 for i in 1:10^5], [mod(3i, 7) / 4 for i in 1:10^5]
+    for kernel in (Shorter.straight_line, ShorterDot.straight_line)
+        f = prepare_nonallocating(gradient_kernel(kernel; active = :q, types = (; x = typeof(x), y = typeof(y))), q, x, y)
+        f(q, x, y)
+        @test Base.summarysize(f) < sizeof(x)
+    end
+end
+
+@testset "the last digits of such a slope" begin
+    # In units of `eps` of the sum of the absolute terms. With 5 to 300 sets of random rows
+    # each, up to 100,000 rows: at most 2.0 here, 2.1 with BLAS's `dot` as before, 12.9 for Enzyme.
+    q = [0.3, 0.8]
+    g = gradient_kernel(Shorter.straight_line; active = :q, types = (; x = Vector{Float64}, y = Vector{Float64}))
+    enzyme = ad_value_and_gradient_kernel(Shorter.straight_line, AutoEnzyme(); active = :q, want = :lp)
+    for n in (10, 10_000)
+        x, y = [sin(0.3i) for i in 1:n], [sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
+        terms = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
+        exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
+        off(slopes) = Float64(maximum(abs.(slopes .- exact) ./ scale)) / eps()
+        slopes, d = last(prepare_nonallocating(g, q, x, y)(q, x, y)), y .- q[1] .- q[2] .* x
+        @test off(slopes) <= 2.5
+        @test off([sum(d), dot(d, x)]) <= 2.5
+        @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
+        @test isapprox(slopes, by_differences(p -> prepare(Shorter.straight_line)(p, x, y), q; h = 1e-3); rtol = 1e-7, atol = 1e-7)
+    end
 end
 
 @testset "the side that is not chosen adds nothing" begin

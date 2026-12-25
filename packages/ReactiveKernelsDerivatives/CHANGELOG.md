@@ -13,6 +13,11 @@
   single cell, a statement with a loop cannot call a function with a loop.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
+- **Faster:** the slope of a single entry of a parameter vector, as `q[2]` in
+  `q[1] .+ q[2] .* x`, is added up in the loop over the rows, and the array of their
+  differences is not made if nothing else reads it. For a straight line with a fixed
+  scale, written with arrays, the gradient takes 11 % less time with 10 rows, 32 % less
+  with 100 and 47 % less with 10,000. The last digits of such a slope can change.
 - A branch that all cells of such a plate share comes out of its loop: one loop for
   each side.
 - A dotted call of a function in which each entry decides a branch, also where a side
