@@ -182,15 +182,18 @@ end
 # and 1 to 1,000 columns.
 const COLUMNS_FOR_EACH_ROW = 2
 many_columns(Z) = size(Z, 2) > COLUMNS_FOR_EACH_ROW * size(Z, 1)
-# `Z * Z'`, and `X * X'` for `X = U \ Z` without `X`.
-ReactiveKernels.@traceable squares(Z) = add_squares!(zeros(eltype(Z), size(Z, 1), size(Z, 1)), Z)
+# `X * X'` for `X = U \ Z` without `X`.
 ReactiveKernels.@traceable squares_solved(U, Z) =
     solve_both_sides!(U, add_squares!(zeros(eltype(Z), size(Z, 1), size(Z, 1)), Z))
+# `mul!` calls `syrk!`, which computes one triangle. With fewer rows than this `gemm!` was
+# faster, timed as above with 3 and 10 columns for each of 3 to 500 rows.
+const ROWS_FOR_SYRK = 50
 add_squares!(out, Z) = mul!(out, Z, transpose(Z), true, true)
-# For the few rows that a covariance with many columns has, `gemm!` is faster than `syrk!`.
 add_squares!(out::Matrix{T}, Z::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
-    BLAS.gemm!('N', 'T', one(T), Z, Z, one(T), out)
+    size(Z, 1) < ROWS_FOR_SYRK ? BLAS.gemm!('N', 'T', one(T), Z, Z, one(T), out) : mul!(out, Z, transpose(Z), true, true)
 solve_both_sides!(U, S) = rdiv!(ldiv!(U, S), transpose(U))
+# What `s * X * X'` gives, where `S` is `X * X'` for many columns and `X` for few.
+add_solved!(out, uplo, s, S, many) = many ? add_folded!(out, S, uplo, s) : add_symmetric_square!(out, uplo, s, S)
 
 """
     add_inverse!(out, C, k) -> out
@@ -297,10 +300,9 @@ from_lower(A) = Symmetric(A, :L)
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
     from_lower, checked_symmetric, diagonal, dense, unit_matrix, scaled_unit, transposed_times,
-    many_columns, squares, squares_solved])
+    many_columns, squares_solved])
 # These give arrays of their own, so what they read may be written into afterwards.
-append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, transposed_times,
-    squares, squares_solved])
+append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, transposed_times, squares_solved])
 
 # --- from the author's calls to steps ----------------------------------------------------
 
@@ -759,27 +761,27 @@ function hand_back_unfactored!(w::Sweep, s::Statement)
     for (c, _) in entries
         kind, factor, x = c.direct
         kind === :square || continue
-        S = squares_apart!(w, x)
-        new = S === nothing ? added(new, Update(GlobalRef(@__MODULE__, :add_symmetric_square!)), Any[QuoteNode(uplo), factor, x]) :
-            added(new, Update(GlobalRef(@__MODULE__, :add_folded!)),
-                Any[S, QuoteNode(uplo), for_columns!(b, T, factor, last(b.definitions[x].args))])
+        solved = squares_apart!(w, x)
+        new = solved === nothing ? added(new, Update(GlobalRef(@__MODULE__, :add_symmetric_square!)), Any[QuoteNode(uplo), factor, x]) :
+            added(new, Update(GlobalRef(@__MODULE__, :add_solved!)), Any[QuoteNode(uplo), factor, solved...])
     end
     give_entry!(w, A, Fresh(new, Matrix{T}), Any[])
     true
 end
-# `x * x'` for the matrix `x = U \ z` of the rule for `z = L \ y`, where nothing else of the
-# reverse reads `x`: with many columns the solves come after the product. Else `nothing`.
+# For the matrix `x = U \ z` of the rule for `z = L \ y`, where nothing else of the reverse
+# reads `x`: `x * x'` if `z` has many columns, as the solves then come after the product,
+# and `x` if it has few. With it, which of the two it is. Else `nothing`.
 function squares_apart!(w::Sweep, x)
     b = w.b
     U, z = b.definitions[x].args
     w.inside === nothing && b.types[z] <: Matrix && by_row_sums(w, b.definitions[z].args[2]) || return nothing
     many, few = nested(b), nested(b)
-    of_many, of_few = write!(many, squares_solved, U, z), write!(few, squares, write!(few, \, U, z))
-    name = fresh!(b, :squares)
-    b.types[name] = b.types[of_many]
-    push!(b.steps, Choice([name], write!(b, many_columns, z), Block(many.steps, Any[of_many], many.sizes),
-        Block(few.steps, Any[of_few], few.sizes)))
-    name
+    squares, solution = write!(many, squares_solved, U, z), write!(few, \, U, z)
+    b.types[squares] === b.types[solution] || return nothing
+    name, condition = fresh!(b, :solved), write!(b, many_columns, z)
+    b.types[name] = b.types[solution]
+    push!(b.steps, Choice([name], condition, Block(many.steps, Any[squares], many.sizes), Block(few.steps, Any[solution], few.sizes)))
+    name, condition
 end
 # Whether the reverse of `y` reads its cotangent by the sums over its rows alone, as for
 # `Y .- m`, as far as that is known here: no other use of `y` has handed anything back.

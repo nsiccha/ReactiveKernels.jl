@@ -980,7 +980,7 @@ end
     ours, density = gradient_kernel(NormalColumns.upper; active = (:A, :m)), prepare(extract(NormalColumns.upper; want = :lp))
     theirs = ad_value_and_gradient_kernel(NormalColumns.upper, AutoEnzyme(); active = (:A, :m), want = :lp)
     f(args...) = density(args...)
-    for (d, n) in ((40, 10), (40, 200))
+    for (d, n) in ((40, 10), (40, 200), (60, 150))
         args = (Matrix(Symmetric(matrix_of(d))), columns_of(d, 1)[:], columns_of(d, n))
         reusing = prepare_nonallocating(ours, args...)
         slopes = reusing(args...)[2:3]
@@ -997,8 +997,8 @@ end
     exact = prepare(gradient_kernel(NormalColumns.upper; active = (:A, :m)))(args...)
     @test all(close_to(a, b; tolerance = 1e-5) for (a, b) in zip(Tuple(ours)[2:3], Tuple(exact)[2:3]))
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
-    # The WebGPU printer stops at the first of its steps that it cannot follow.
-    @test_throws Exception wgsl_source(g, map(x -> Float32.(x), args)...)
+    # A limit: the printer has no refusal here, it stops where `add_inverse!` meets its arrays.
+    @test_throws MethodError wgsl_source(g, map(x -> Float32.(x), args)...)
 end
 @testset "a normal density over no columns, with an infinite weight" begin
     args = (Matrix(Symmetric(matrix_of(3))), [0.1, -0.2, 0.0], zeros(3, 0))
