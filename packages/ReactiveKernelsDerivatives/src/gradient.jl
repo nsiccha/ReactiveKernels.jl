@@ -37,9 +37,9 @@ tuples, functions and kernels that the kernel calls, `for` loops, and plates.
   arithmetic and comparisons; what it proves can differ between Julia versions.
 
 A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
-`history`, a plate inside a cell, other branches of a cell, matrix factorizations and
-functions that have no known derivative and cannot be taken apart raise a
-[`GradientError`](@ref) that names them.
+`history`, a loop, a scan or a plate inside a cell, other branches of a cell, matrix
+factorizations and functions that have no known derivative and cannot be taken apart
+raise a [`GradientError`](@ref) that names them.
 The arrays of one elementwise expression or one plate must have one size: where Julia
 would repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An
 assignment that nobody reads is not run, also not for the error it would throw.
@@ -112,15 +112,14 @@ end
 # Whether `c` is an array that the kernel itself has just made. An unknown case
 # counts as not, which costs a copy.
 function made_here(b::Builder, c, steps = b.steps)
-    for r in steps
-        r isa Region && c in r.names || continue
-        a = r.results[findfirst(==(c), r.names)]
-        return any(s -> s isa Written && s.new && s.name === a, r.steps)
-    end
     s = get(b.definitions, c, nothing)
     s isa Statement && return s.dotted || s.f === transposed_times || s.f === (*)
     any(steps) do s
         s isa Written && return s.new && s.name === c
+        if s isa Region
+            a = c in s.names ? s.results[findfirst(==(c), s.names)] : nothing
+            return a isa Symbol && count(==(a), s.results) == 1 && any(s -> s isa Written && s.new && s.name === a, s.steps)
+        end
         s isa Choice || return false
         # Made inside both arms, and handed out once. What an arm hands on from
         # outside may be handed out there as well.
@@ -172,6 +171,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
     before = mark(b)
     results = try
         statement = recipe_statement(r)
+        any(a -> a isa Each, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
+            refuse("a loop in the cell of a plate")
         if statement !== nothing
             names = Dict{Symbol,Any}(zip(statement.names, inputs))
             for (name, value) in pairs(statement.captures)
@@ -179,10 +180,10 @@ function recipe!(b::Builder, p, values, r::Recipe)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
-        elseif recipe_kind(r) === :plate
-            Any[plate!(b, r, inputs)]
         elseif recipe_kind(r) === :scan && flows
             Any[scan!(b, r, inputs)]
+        elseif recipe_kind(r) === :plate
+            Any[plate!(b, r, inputs)]
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
         elseif !ismissing(packed_names(r.op))
@@ -244,9 +245,9 @@ known_value(b::Builder, a) = a isa Symbol ? get(b.bindings, a, nothing) : a
 constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? value : bound!(b, name, value)
 
 function called_whole!(b::Builder, r::Recipe, inputs)
+    inputs = Any[whole!(b, a) for a in inputs]
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
-    inputs = Any[whole!(b, a) for a in inputs]
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
     length(r.outputs) == 1 || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
     isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")

@@ -85,7 +85,7 @@ end
 end
 
 @testset "calls in the cells of a plate: $name, $(M.T)" for M in (In64, In32), name in (:recorded_in_cells,
-        :shared_in_cells, :branch_in_cells, :array_in_cells, :only_for_cells, :keywords_in_cells)
+        :shared_in_cells, :branch_in_cells, :array_in_cells, :tuple_in_cells, :only_for_cells, :keywords_in_cells)
     kernel = getglobal(M, name)
     for y in (M.T[0.75, -0.5, 1.5], M.T[0.75], M.T[]), q in (M.T[0.5, 1.25], M.T[1.5, 0.25])
         compare(kernel, q, y)
@@ -175,7 +175,8 @@ end
         compare(getglobal(Laws, name), q, y)
     end
 end
-@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),)
+@testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]),
+        (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]))
     kernel = getglobal(Laws, name)
     for observed in (y, y[1:1], y[1:0]), q in ([1.5, 0.75], [0.6, 2.0])
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]

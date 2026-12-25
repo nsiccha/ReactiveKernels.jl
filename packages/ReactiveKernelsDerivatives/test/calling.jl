@@ -147,6 +147,14 @@ end
     end
     lp = sum(cells)
 end
+# One part of the tuple belongs to the cell, the other to all of them.
+of_a_pair(p, s) = p[1] * p[2] + s * p[1]^2
+@kernel tuple_in_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        of_a_pair((yi * q[1], q[2]), q[1])
+    end
+    lp = sum(cells)
+end
 @kernel only_for_cells(q::V, y::V) = begin
     cells = plate(y) do yi
         times_log(yi * q[1], q[2])

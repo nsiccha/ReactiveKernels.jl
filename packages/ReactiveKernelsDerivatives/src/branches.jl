@@ -111,8 +111,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         end
         # In the cell of a plate, one arm can give the same in every cell.
         cells = findfirst(a -> a isa Each, atoms)
-        shape = cells === nothing ? nothing : size_name(b, atoms[cells].name)
-        shape === nothing || (atoms = map((arm, a) -> never(b, a) ? a : in_all_cells!(arm.b, a, shape), arms, atoms))
+        every = cells === nothing ? nothing : size_name(b, atoms[cells].name)
+        every === nothing || (atoms = map((arm, a) -> never(b, a) ? a : in_all_cells!(arm.b, a, every), arms, atoms))
         types = Type[atom_type(b, a) for a in atoms]
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
@@ -120,8 +120,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         b.forward && carries(T) && any(a -> is_active(b, a), atoms) && push!(b.active, name)
         push!(names, name)
         push!(pairs, atoms)
-        shape === nothing && return name
-        b.parent[name] = shape
+        every === nothing && return name
+        b.parent[name] = every
         Each(name)
     end
     ends = map(arm -> never(b, arm.result), arms)

@@ -108,6 +108,27 @@ all_of(y, m, s) = sum(normal(m, s).logpdf.(y))
 @kernel method_with_a_dot(q::V, X::Matrix{Float64}, y::V) = begin
     lp = all_of(y, q[1], q[2])
 end
+# In a loop only the side of a law's branch that is taken runs.
+@kernel normal_in_a_loop(q::V, X::Matrix{Float64}, y::V) = begin
+    mu = X * q
+    lp = begin
+        total = 0.0
+        for i in eachindex(y)
+            total += normal_score(y[i], mu[i], q[1])
+        end
+        total
+    end
+end
+@kernel counts_in_a_loop(q::V, X::Matrix{Float64}, y::V) = begin
+    mu = X * q
+    lp = begin
+        total = 0.0
+        for i in eachindex(y)
+            total += poisson_score(i, mu[i]) * y[i]
+        end
+        total
+    end
+end
 # A law on one side of a branch.
 @kernel in_a_branch(q::V, y::Float64) = begin
     lp = y > 0 ? normal(q[1], q[2]).logpdf(y) : poisson(; log_rate = q[1]).logpdf(3)
