@@ -140,7 +140,7 @@ const WRITES = [
     (x, v) -> (for g in LISTED; g(x, v); end; 0.0), (x, v) -> (HELD[1](x, v); 0.0), (x, v) -> (map(LISTED[1], (x,), (v,)); 0.0),
     (x, v) -> (foreach(HELD[1], (x,), (v,)); 0.0),
     # where a function of Julia's gives back the array itself
-    (x, v) -> (z = repeat(x); z[1] = v; 0.0), (x, v) -> (z = repeat(x; inner = nothing); z[1] = v; 0.0),
+    (x, v) -> (z = Base.materialize(x); z[1] = v; 0.0), (x, v) -> (z = repeat(x); z[1] = v; 0.0), (x, v) -> (z = repeat(x; inner = nothing); z[1] = v; 0.0),
     (x, v) -> (x .= v; nothing), (x, v) -> (x .+= v; 0.0), (x, v) -> (x .-= v; 0.0), (x, v) -> (x .*= v; 0.0), (x, v) -> (x ./= v; 0.0),
     (x, v) -> (x[1:2] .= v; 0.0), (x, v) -> (@. x = v; 0.0), (x, v) -> (@views x[1:1] .= v; 0.0), (x, v) -> (copy!(x, [v, v]); 0.0),
     (x, v) -> (map!(a -> a * v, x, x); 0.0), (x, v) -> (GC.@preserve x unsafe_store!(pointer(x), v); 0.0), (x, v) -> (wait(@async x[1] = v); 0.0),
@@ -182,7 +182,7 @@ const LEAVES = [
     (x, v) -> (z = Numbers(x); z[1] = v; 0.0), (x, v) -> (z = Array(x); z[1] = v; 0.0), (x, v) -> (z = repeat(x, 2); z[1] = v; 0.0),
     (x, v) -> (z = zeros(2); reads_second(v, x) + sum(z)), (x, v) -> (z = copy(x); sort!(z; rev = true); z[1]), (x, v) -> sum(view(x, 1:1)) * v,
     (x, v) -> sum([a * v for a in x]), (x, v) -> (s = 0.0; for a in x; s += a * v; end; s), (x, v) -> sum(+x) * v,
-    (x, v) -> (A = [x[1] x[2]; 0.0 v]; lu!(A); A[1, 1]), (x, v) -> named_sum(Val((:a, :b)), x, x) * v, (x, v) -> own_of_type(x),
+    (x, v) -> (A = [x[1] x[2]; 0.0 v]; lu!(A); A[1, 1]), (x, v) -> named_sum(Val((:a, :b)), x, x) * v, (x, v) -> own_of_type(x), (x, v) -> (z = identity.(x); z[1] = v; 0.0),
     (x, v) -> (z = repeat(x, 1); z[1] = v; 0.0), (x, v) -> (z = x[:]; z[1] = v; 0.0), (x, v) -> (h = Holder(copy(x)); h.a[1] = v; sum(h.a) + sum(x)),
     (x, v) -> (r = Ref(0.0); for a in x; r[] += a * v; end; r[]), (x, v) -> (s = Ref(0.0); foreach(a -> s[] += a, x); s[] * v), (x, v) -> (x |> sum) * v,
     (x, v) -> sum(map(abs, x)) * v, (x, v) -> sort(x; by = abs)[1] * v, (x, v) -> sum(cumsum(x; dims = 1)) * v]
