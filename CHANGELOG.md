@@ -42,6 +42,12 @@ are recorded in the git history only.
 - **Fixed, an error for a valid program:** `jax_source` translates a dotted call of a
   function that a local value holds, such as `d.cdf.(x)` for `d = lognormal(mu, sigma)`
   or `o.f.(x)` for a named tuple `o`. It stopped with "`d` is not defined in module".
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module can stack the
+  rows that the cells of a nested plate compute. An example is
+  `sites = plate(ks) do k; k .* t; end` inside `plate(ts) do t`. The call
+  stopped with `TypeError: ... returned a value of type <class
+  'model._RKChainRow'>`, because the module computes such a row on demand and
+  JAX stacks only arrays. The other layouts were not affected.
 
 ## 0.2.330
 
