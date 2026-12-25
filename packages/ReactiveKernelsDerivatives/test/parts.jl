@@ -276,6 +276,17 @@ end
     end
     lp::Float64 = sum(cells)
 end
+@kernel waiting_scan_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        a = 2 .* q
+        path = scan(a; init = 0.0) do carry, x
+            c = carry + x
+            (c, c)
+        end
+        sum(path) * yi
+    end
+    lp::Float64 = sum(cells)
+end
 @kernel no_such_part(q::V) = begin
     lp::Float64 = begin
         p = (; a = q[1])
@@ -368,7 +379,8 @@ end
         @test_throws "runs over the parts of a tuple" gradient_kernel(kernel; active = :q, want = :lp)
     end
     @test_throws "one expression with several results" gradient_kernel(K.an_array_to_names; active = :q, want = :lp)
-    for kernel in (K.loop_in_a_cell, K.shared_loop_in_a_cell, K.waiting_loop_in_a_cell)
+    for kernel in (K.loop_in_a_cell, K.shared_loop_in_a_cell, K.waiting_loop_in_a_cell,
+            K.waiting_scan_in_a_cell)
         @test_throws "a loop in the cell of a plate" gradient_kernel(kernel; active = :q, want = :lp)
     end
     @test_throws DomainError prepare(gradient_kernel(K.or_throws; active = :q, want = :lp))(Q, -1)

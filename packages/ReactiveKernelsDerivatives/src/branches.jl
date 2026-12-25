@@ -183,105 +183,125 @@ end
 
 # --- the reverse -------------------------------------------------------------------
 
+# The branch taken on the way forward is taken on the way back. Its reverse is
+# written behind its own steps where that is possible, so that it runs once and
+# gives its results together with the cotangents of what it read from outside.
+# The cotangents of the results are known only later, unless they are numbers in
+# the source. A branch that is read for one number gives its derivatives, and the
+# cotangent is multiplied in afterwards. Any other runs a second time, where the
+# cotangents are known. So does every branch in a loop, whose passes may run back in
+# a loop of their own.
 function hand_back!(w::Sweep, s::Choice)
     b = w.b
-    results = findall(n -> has_cotangent(w, n), s.names)
-    if w.inside === nothing && length(results) == 1 && is_number(b.types[s.names[only(results)]])
-        partials_beside!(w, s, only(results)) && return
+    given = findall(n -> has_cotangent(w, n), s.names)
+    cotangents = Any[k in given ? total!(w, s.names[k]) : nothing for k in eachindex(s.names)]
+    later = !all(k -> cotangents[k] isa Number, given)
+    once = w.inside === nothing && (!later || length(given) == 1 && is_number(b.types[s.names[only(given)]]))
+    factor = once && later ? cotangents[only(given)] : nothing
+    factor === nothing || (cotangents[only(given)] = 1)
+    parent = once ? sizes_known_before(b, s) : b.parent
+    forward = s
+    s = once ? s : Choice(Symbol[], s.condition, again(s.yes), again(s.no))
+    arms = map((s.yes, s.no)) do block
+        steps = copy(block.steps)
+        arm = Sweep(nested(b, block.steps, copy(parent)), inside_arm(w, forward, steps))
+        made = Set{Symbol}(n for step in block.steps for n in results_of(step))
+        # An arm that throws has no way back, and its error stands for every result.
+        k = findfirst(a -> never(b, a), block.results)
+        thrown = k === nothing ? nothing : block.results[k]
+        if thrown === nothing
+            foreach((a, c) -> c === nothing || give!(arm, a, c), block.results, cotangents)
+            backwards!(arm, steps)
+        end
+        once || empty!(block.results)
+        arm, made, thrown
     end
-    cotangents = Any[k in results ? total!(w, s.names[k]) : nothing for k in eachindex(s.names)]
-    arms = map(block -> arm_backwards(w, s, block, cotangents), (s.yes, s.no))
-    reached = sort!(unique(Symbol[x for arm in arms for d in (arm.sweep.whole, arm.sweep.entries)
-                                  for x in keys(d) if !(x in arm.made)]))
+    reached = sort!(unique(Symbol[x for (arm, made) in arms for d in (arm.whole, arm.entries)
+                                  for x in keys(d) if !(x in made)]))
+    for x in reached, (index, outside) in places(arms, x, s.condition)
+        T = index === nothing ? b.types[x] : eltype(b.types[x])
+        for ((arm, _, thrown), block) in zip(arms, (s.yes, s.no))
+            part = thrown !== nothing ? thrown :
+                index === nothing ? of_type!(arm.b, x, total!(arm, x)) : number_at!(arm, T, x, index)
+            push!(block.results, once || thrown !== nothing ? part : sized!(arm.b, part, block.sizes))
+        end
+        n = fresh!(b, string(x, "_bar"))
+        b.types[n] = T
+        index === nothing && is_array(T) && (b.parent[n] = size_name(b, x))
+        push!(s.names, n)
+        part = factor === nothing ? n : scaled_slope!(b, eltype(T), factor, n)
+        index === nothing ? give!(w, x, part) : give_entry!(w, x, part, outside)
+    end
     # An arm that only adds to the shadow of an array gives nothing, and still has to run.
-    isempty(reached) && all(arm -> isempty(stored_arrays(arm.sweep.b.steps)), arms) && return
-    blocks = map(arms, (s.yes, s.no)) do arm, block
-        inside = arm.sweep.b
-        Block(inside.steps, Any[arm.throws !== nothing ? arm.throws :
-            sized!(inside, of_type!(inside, x, total!(arm.sweep, x)), block.sizes) for x in reached])
-    end
-    names = Symbol[fresh!(b, string(x, "_bar")) for x in reached]
-    for (x, n) in zip(reached, names)
-        b.types[n] = b.types[x]
-        is_array(b.types[x]) && (b.parent[n] = size_name(b, x))
-    end
-    push!(b.steps, Choice(names, s.condition, blocks...))
-    foreach((x, n) -> give!(w, x, n), reached, names)
+    once || isempty(s.names) && isempty(stored_arrays((s,))) || push!(b.steps, s)
+    nothing
 end
 
-# One arm run again and then backwards. An arm that throws has no way back.
-function arm_backwards(w::Sweep, s::Choice, block::Block, cotangents)
-    b = w.b
-    inside = nested(b)
-    append!(inside.steps, block.steps)
-    sweep = Sweep(inside, inside_arm(w, s, block))
-    k = findfirst(a -> never(b, a), block.results)
-    if k === nothing
-        foreach((a, c) -> give!(sweep, a, c), block.results, cotangents)
-        backwards!(sweep, block.steps)
-    end
-    (; sweep, throws = k === nothing ? nothing : block.results[k],
-       made = Set{Symbol}(n for step in block.steps for n in results_of(step)))
+is_arithmetic(::typeof(scaled_slope)) = true
+function scaled_slope!(b::Builder, T::Type, c, slope)
+    minus, c = unsigned(b, c)
+    part = over_entries!(b, scaled_slope, c, slope)
+    minus ? negative!(b, T, part) : part
 end
 
-"""
-The branch gives one number, and only numbers reach it: then its arms can give the
-derivatives beside the value, and the way back is a product. Neither the condition
-nor the arm runs twice. `false` where that is not so, with nothing changed.
-"""
-function partials_beside!(w::Sweep, s::Choice, k::Int)
-    b = w.b
-    place = findfirst(step -> step === s, b.steps)
-    place === nothing && return false
-    T = b.types[s.names[k]]
-    seed = Any[j == k ? 1 : nothing for j in eachindex(s.names)]
-    arms = map(block -> arm_backwards(w, s, block, seed), (s.yes, s.no))
-    # A number, or an entry of an array at a place that is known outside and that
-    # is read whichever arm runs.
-    reached = Any[]
-    for arm in arms
-        for x in keys(arm.sweep.whole)
-            x in arm.made && continue
-            is_number(b.types[x]) || return false
-            push!(reached, (x, nothing))
+# What is known about sizes, without the arrays that are made behind the branch `s`:
+# there one of these can stand for the size of an array before it.
+function sizes_known_before(b::Builder, s::Choice)
+    k = findlast(step -> step === s, b.steps)
+    later = Set{Symbol}(n for step in @view b.steps[k:end] for n in results_of(step))
+    parent = Dict{Symbol,Symbol}()
+    for x in keys(b.parent)
+        y = x
+        while haskey(b.parent, y) && !(b.parent[y] in later)
+            y = b.parent[y]
         end
-        for (x, entries) in arm.sweep.entries
-            x in arm.made && continue
-            for (c, index) in entries
-                is_number(atom_type(b, c)) && all(i -> is_number(atom_type(b, i)) && !(i in arm.made), index) || return false
-                push!(reached, (x, index))
-            end
-        end
+        y === x || (parent[x] = y)
     end
-    unique!(reached)
-    # An entry that one arm alone reads may not be there when the other one runs.
-    for (x, index) in reached, arm in arms
-        index === nothing || arm.throws !== nothing ||
-            any(((_, read),) -> read == index, get(arm.sweep.entries, x, ())) || return false
-    end
-    sort!(reached; by = string)
-    blocks = map(arms, (s.yes, s.no)) do arm, block
-        inside = arm.sweep.b
-        partials = map(reached) do (x, index)
-            X = eltype(b.types[x])
-            arm.throws === nothing || return arm.throws
-            parts = index === nothing ? get(arm.sweep.whole, x, Any[]) :
-                Any[c for (c, i) in get(arm.sweep.entries, x, ()) if i == index]
-            isempty(parts) && return zero(X)
-            p = foldl((a, c) -> plus!(inside, X, a, c), parts)
-            p isa Number ? X(p) : of_number!(inside, X, p)
-        end
-        Block(inside.steps, Any[block.results; partials], block.sizes)
-    end
-    names = Symbol[fresh!(b, string("d_", s.names[k], "_", x)) for (x, _) in reached]
-    foreach(((x, _), n) -> b.types[n] = eltype(b.types[x]), reached, names)
-    b.steps[place] = Choice(Symbol[s.names; names], s.condition, blocks...)
-    c = total!(w, s.names[k])
-    for ((x, index), n) in zip(reached, names)
-        c_x = times!(b, T, c, n)
-        index === nothing ? give!(w, x, c_x) : give_entry!(w, x, c_x, index)
-    end
-    true
+    parent
 end
-of_number!(b::Builder, T::Type, p) = atom_type(b, p) === T ? p :
-    write!(b, convert, GlobalRef(parentmodule(T), nameof(T)), p)
+
+# A block of its own with the same steps, to write more behind them.
+again(s) = s
+again(s::Choice) = Choice(copy(s.names), s.condition, again(s.yes), again(s.no))
+again(block::Block) = Block(Any[again(s) for s in block.steps], copy(block.results), block.sizes)
+
+# In front of an index: only the arm that runs where `condition` is `value` reads the
+# entry. Where the other one runs, there may be no such entry.
+struct InArm
+    condition::Symbol
+    value::Bool
+end
+
+# Where in `x` the arms' cotangents go, as the arms and as what is outside names it:
+# single entries, or `nothing` for all of `x`.
+function places(arms, x::Symbol, condition)
+    found = Vector{Any}[]
+    for (arm, made) in arms
+        haskey(arm.whole, x) && return Any[(nothing, nothing)]
+        for (_, index) in get(arm.entries, x, ())
+            all(i -> atom_type(arm.b, i) <: Integer && !(i in made), index) || return Any[(nothing, nothing)]
+            any(other -> same_place(other, index), found) || push!(found, index)
+        end
+    end
+    map(found) do index
+        reads = map(arms) do (arm, _, thrown)
+            thrown !== nothing || any(((_, other),) -> same_place(other, index), get(arm.entries, x, ()))
+        end
+        index, all(reads) ? index : Any[InArm(condition, first(reads)); index]
+    end
+end
+
+# `new` with `c` added to it at `index`.
+function added(new, c, index)
+    guard = first(index)
+    guard isa InArm || return Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
+    runs = guard.value ? guard.condition : Expr(:call, GlobalRef(Base, :!), guard.condition)
+    Expr(:call, GlobalRef(@__MODULE__, :add_if!), new, runs, c, index[2:end]...)
+end
+
+# What one branch gives to the entry of `x` at `index`, as a number of type `T`.
+function number_at!(arm::Sweep, T::Type, x::Symbol, index)
+    c = foldl((a, (c, place)) -> !same_place(place, index) ? a : a === nothing ? c : plus!(arm.b, T, a, c),
+        get(arm.entries, x, ()); init = nothing)
+    c === nothing ? zero(T) : c isa Number ? T(c) : atom_type(arm.b, c) === T ? c : write!(arm.b, of_kind, zero(T), c)
+end

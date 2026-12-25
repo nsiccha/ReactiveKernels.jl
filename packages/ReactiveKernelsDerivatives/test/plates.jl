@@ -3,7 +3,7 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 import ReactiveKernelsJS, MutatingFunctions
-# Loads the package whose `gamma` and `digamma` the owned rules call in JavaScript.
+# It loads SpecialFunctions, without which the core cannot print `logrising` to JavaScript.
 import ReactiveKernelsDistributionKernels
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
@@ -483,8 +483,11 @@ end
     @test call(Plates.shared_in_an_arm, Float64[], Float64[], true) == (0.0, Float64[])
     @test call(Plates.looped, [0.3], Int[], Float64[]) == (0.0, [0.0])
     @test call(Plates.looped_schools, [0.3, -0.2], Float64[], Float64[]) == (-(0.3^2 + 0.2^2) / 2, [-0.3, 0.2])
-    # The way back multiplies `-Inf` by the number of cells, 0 (`hand_entries!`).
-    @test_broken call(Plates.infinite_outside, [0.3, 0.0], Float64[]) == (0.0, [0.0, 0.0])
+    # The way back does not multiply `-Inf` by the number of cells, 0 (`unless_empty`).
+    value, slopes = call(Plates.infinite_outside, [0.3, 0.0], Float64[])
+    @test value == 0 && slopes[1] == 0
+    # The slope of `1 / q[2]` itself, `-Inf`, still meets that 0. Enzyme gives 0.
+    @test_broken slopes[2] == 0
     # What the kernel computes outside the cells as well still counts there.
     value, slopes = call(Plates.inside_and_outside, [0.3, 0.7], Float64[])
     @test value ≈ exp(0.3) + log(0.7) && slopes ≈ [exp(0.3), 1 / 0.7]
