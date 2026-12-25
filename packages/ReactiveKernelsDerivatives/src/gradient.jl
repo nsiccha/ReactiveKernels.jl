@@ -147,7 +147,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
         elseif r.op isa Function
-            Any[apply!(b, r.op, GlobalRef(parentmodule(r.op), nameof(r.op)), inputs, false)]
+            Any[apply!(b, r.op, reference!(b, r.op), inputs, false)]
         else
             refuse("an operation of type ", typeof(r.op))
         end
