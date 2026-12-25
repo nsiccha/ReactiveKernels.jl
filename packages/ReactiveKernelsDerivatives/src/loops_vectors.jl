@@ -91,7 +91,11 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
     numbers = setdiff(eachindex(seeds), of)
     kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
+    # A range computes in another way than a vector of its entries: `r ./ 0.0` is `NaN` throughout.
+    no_range(j, T) = T <: AbstractRange &&
+        refuse("a loop that carries the range `", bases[j], "` from pass to pass; `collect` makes a vector of it")
     for (j, T) in zip(of, kinds)
+        no_range(j, atom_type(b, seeds[j]))
         atom_type(b, seeds[j]) <: AbstractVector && T <: Number && isbitstype(T) ||
             refuse("a loop that carries `", bases[j], "`, a ", atom_type(b, seeds[j]), ", from pass to pass")
     end
@@ -115,6 +119,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
         for (m, j, T, more) in zip(rooms, of, kinds, gets_longer)
             x = next[j]
             V = atom_type(b, x)
+            no_range(j, V)
             V <: AbstractVector && eltype(V) === T ||
                 refuse("a loop in which `", bases[j], "` is a ", atom_type(b, seeds[j]), " and then a ", V)
             # All of them stand in one matrix.
@@ -366,6 +371,8 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         value = over_entries!(b, of_kind, array, value)
     else
         V <: AbstractArray && ndims(V) == ndims(T) && eltype(V) === eltype(T) || refuse("a write of a ", V, " into all of `", target, "`, a ", T)
+        # The entries of a range, which is still one after `copy` and computes in another way.
+        V <: AbstractRange && (value = copied!(b, value))
         # What a dot has just made is new. What a name has, two names would have after this.
         d, one_size = get(b.definitions, value, nothing), size_name(b, value) === size_name(b, array)
         d isa Statement && d.dotted && !any(a -> value in memory(b, a), held(s)) || (value = write!(b, copy, value; base = target))

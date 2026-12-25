@@ -143,6 +143,18 @@ row!(:to_32_bits, passes(:(c = 1.0), :(v = q), :(s += c * 1.0f30 * 1.0f30 / 1.0e
 row!(:written_after_a_call, :(begin z = zeros(n + 1); z[1] = q[1]; for t in 1:n; z[t+1] = earlier_entry(z, t) * y[t]; z[t+1] += q[1]; end; sum(z) end))
 row!(:written_after_a_type, :(begin z = zeros(n + 1); for t in 1:n; z[t] = q[1] * one(eltype(z)); z[t] += y[t]^2; end; sum(z) end))
 
+# --- ranges ---------------------------------------------------------------------------------
+# With a range `r`, `r ./ 0.0` is `NaN` throughout, and `Inf` for a vector of the same entries.
+row!(:filled_by_a_range, :(begin x = zeros(n); x .= (1.0:n) ./ 2.0; sum(exp.(-(x ./ 0.0))) + sum(q) end))
+row!(:filled_by_a_named_range, :(begin r = 1.0:n; x = zeros(n); x .= r; sum(exp.(-(x ./ 0.0))) + sum(q) end))
+row!(:filled_by_a_range_that_moves, :(begin x = zeros(n); x .= (1.0:n) .* q[1]; sum(abs2, x) end))
+row!(:filled_by_a_range_in_a_loop, passes(:(x = zeros(n)), :(i = 1:2), :(x .= (1.0:n) .* i; s += sum(exp.(-(x ./ 0.0))) + sum(x) * sum(q))))
+row!(:a_range_is_added, :(begin x = zeros(n); x .+= 1.0:n; sum(exp.(-(x ./ 0.0))) + sum(q) end))
+const CARRIES_A_RANGE = "carries the range `x` from pass to pass"
+row!(:carried_range, passes(:(x = (1.0:n) ./ 2.0), :(i = 1:2), :(s += sum(exp.(-(x ./ 0.0))) + sum(q); x = x .* 2.0)), CARRIES_A_RANGE)
+row!(:becomes_a_range, passes(:(x = zeros(n)), :(i = 1:2), :(s += sum(x) * sum(q); x = (1.0:n) .* i)), CARRIES_A_RANGE)
+row!(:carried_vector_of_a_range, passes(:(x = collect((1.0:n) ./ 2.0)), :(i = 1:2), :(s += sum(exp.(-(x ./ 0.0))) + sum(x) * sum(q); x = x .* 2.0)))
+
 # --- assignments inside of others -----------------------------------------------------------
 row!(:value_before_its_type, :(begin a = (b::Float32 = q[1] / 3); s = 0.0; for i in 1:n; s += a * i; end; s + b * 0 end))
 row!(:index_set_on_the_right, :(begin z = zeros(3); i = 1; z[i] = (i = 2; q[1]); z[1] * 5 + z[2] * 7 end), "whose right side sets `i`")

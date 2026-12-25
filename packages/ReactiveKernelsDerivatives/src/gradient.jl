@@ -62,7 +62,9 @@ number, as `c === 0`, a function with a method of your own or a function that th
 gradient does not know, the loop is refused. A start of another type that a pass changes
 is refused, such as `c = 0xff`, and so is one of 32 bits, such as `c = 1f0`, unless it
 is 0 and every step that reads it computes with a number of 64 bits. A loop over the
-entries of `x` that writes into all of `x`, as in `x .= 2 .* x`, is refused too.
+entries of `x` that writes into all of `x`, as in `x .= 2 .* x`, is refused too. So is a
+loop that carries a range from pass to pass, as `r = r .* 2`: `collect(r)` makes a
+vector of it.
 
 A factor that all entries share is multiplied with the sum over the entries, not with
 each entry. With `n` entries the slope can therefore be infinite or `NaN` where a number
