@@ -83,7 +83,8 @@ end
 # Julia's `false * x` is zero for an infinite or NaN `x` too (`_rk_bool_times`), so a
 # `Bool` matrix leaves out the rows or columns it does not select. The product of the
 # two as floats is NaN there. A product without a NaN is thus the right one, and only
-# another is computed again.
+# another is computed again: the sum of the selected entries alone takes tens of times
+# as long as the product.
 const _JAX_BOOL_MATMUL_MARKED = """
 def _rk_bool_matmul_marked(a, b):
     # Finite numbers are multiplied, the others counted where a true flag meets them.
@@ -101,13 +102,37 @@ def _rk_bool_matmul_marked(a, b):
     return jnp.where(nan | (up & down), jnp.nan, product)
 """
 const _JAX_BOOL_MATMUL = """
+def _rk_bool_matmul_lane(a, b):
+    # A NaN in the product as floats is wrong where a false flag meets an infinite or NaN
+    # number. The smaller of the product and the numbers tells whether that can be.
+    product = a @ b
+    x = b if a.dtype == bool else a
+    suspect = jnp.isnan(product) if product.size < x.size else ~jnp.isfinite(x)
+    return jax.lax.cond(_rk_any_active(suspect),
+                        lambda: _rk_bool_matmul_marked(a, b), lambda: product)
+
+
+_rk_bool_matmul_lanes = jax.custom_batching.custom_vmap(_rk_bool_matmul_lane)
+
+
+@_rk_bool_matmul_lanes.def_vmap
+def _rk_bool_matmul_batch(lanes, mapped, a, b):
+    # The rows or the columns of all lanes make one product, which takes less copying.
+    if all(mapped):
+        return jax.vmap(_rk_bool_matmul_lane)(a, b), True
+    n, k, m = a.shape[-2], a.shape[-1], b.shape[-1]
+    if mapped[0]:
+        product = _rk_bool_matmul_lanes(a.reshape(lanes * n, k), b)
+        return product.reshape(lanes, n, m), True
+    product = _rk_bool_matmul_lanes(a, jnp.moveaxis(b, 0, 1).reshape(k, lanes * m))
+    return jnp.moveaxis(product.reshape(n, lanes, m), 1, 0), True
+
+
 @jax.custom_jvp
 def _rk_bool_matmul(a, b):
     # Julia's product of two matrices, one of them Bool: a false flag gives zero for
-    # an infinite or NaN number too. Their product as floats has a NaN there.
-    product = a @ b
-    return jax.lax.cond(_rk_any_active(jnp.isnan(product)),
-                        lambda: _rk_bool_matmul_marked(a, b), lambda: product)
+    # an infinite or NaN number too.
+    return _rk_bool_matmul_lanes(a, b)
 
 
 @_rk_bool_matmul.defjvp

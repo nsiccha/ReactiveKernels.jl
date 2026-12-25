@@ -620,7 +620,7 @@ end
 end
 @kernel listed_flags(x::V, Bs::Vector{Matrix{Bool}}) = begin
     cells = plate(Bs, Ref(x)) do B, x
-        sum(B * x)
+        sum(B * x) + sum(B * (x .* [1.0 2.0]))
     end
     total = sum(cells)
     return total
@@ -648,7 +648,7 @@ FLAGS_SELECT && for (what, k, args, have, data, grad) in (
         ("Bool matrices of ragged rows", flags_of_rows, (2.0, [[Inf, 2.0, 3.0], [4.0]], [[0, 2, 1], [2]], [1.0 2.0]), (:a, :rows, :groups, :W), (:rows, :groups, :W), false),
         ("blocks of flags", flag_blocks, (2.0, [[false true true false true true], permutedims([true false false false false false])],
           [permutedims([Inf 1.0 2.0 NaN 3.0 4.0]), [1.0 2.0 3.0 4.0 5.0 6.0]]), (:a, :Bs, :xs), (:Bs, :xs), false),
-        ("a list of Bool matrices", listed_flags, ([Inf, 2.0], [[false true; false true], [false true; false false; false true]]), (:x, :Bs), (:Bs,), [0.0, 4.0]),
+        ("a list of Bool matrices", listed_flags, ([Inf, 2.0], [[false true; false true], [false true; false false; false true]]), (:x, :Bs), (:Bs,), [0.0, 16.0]),
         ("Bool matrices in prepare_data", flags_data, (1.0, [false false; false true], [Inf 1.0; 2.0 3.0], [Inf, 2.0]), (:s, :B, :x, :y), (:B, :x, :y), false))
     case(what, k, args; have, data, grad)
 end
