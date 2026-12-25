@@ -78,10 +78,17 @@ for T in (Float64, Float32)
             :root_or_nan => :(NaNMath.sqrt(q[1])),
             :hyperbolic_or_nan => :(NaNMath.acosh(1 + q[1])),
             :power_or_nan => :(NaNMath.pow(q[1], w[1])),
-            :nothing_to_a_power => :(w[1]^q[1]))                # `0^0`: the value jumps
+            :nothing_to_a_power => :(w[1]^q[1]),                # `0^0`: the value jumps
+            :nothing_to_a_power_or_nan => :(NaNMath.pow(w[1], q[1])))
         kernel(name, :(begin
             lp::$T = $body
         end))
+    end
+end
+
+for (name, body) in (:cube_root => :(cbrt(q[1])), :power_of_a_half => :(q[1]^0.5), :arc => :(asin(1 - q[1])), :logarithm => :(log(q[1])))
+    @eval @kernel $name(q::Vector{Float64}) = begin
+        lp::Float64 = $body
     end
 end
 
@@ -102,6 +109,30 @@ end
         sqrt(height^2 * width * exp(-0.5 * width^2 * r^2))
     end
     lp::Float64 = q[3] * sum(cells)
+end
+end
+
+# Functions of an author that have the name of one with a rule here and mean something else.
+module Named
+using ReactiveKernels
+pow(x, k) = k * x + 1
+hypot(x, y) = Base.sqrt(x^2 + 3 * y^2)
+xlogx(x) = 3 * x^2
+sqrt(x) = x^3
+acosh(x) = 5 * x
+for (name, call) in (:pow => :(pow(x, k)), :hypot => :(hypot(x, k)), :xlogx => :(xlogx(x) * k), :sqrt => :(sqrt(x) * k), :acosh => :(acosh(x) * k))
+    @eval @kernel $(Symbol(:of_, name))(q::Vector{Float64}, w::Vector{Float64}) = begin
+        x, k = q[1], q[2]
+        lp::Float64 = $call
+    end
+    @eval @kernel $(Symbol(:rows_, name))(q::Vector{Float64}, w::Vector{Float64}) = begin
+        k = q[2]
+        cells = plate(w) do wi
+            x = q[1] * wi
+            $call
+        end
+        lp::Float64 = sum(cells)
+    end
 end
 end
 
@@ -157,20 +188,33 @@ end
 
 @testset "as Enzyme at 0, where the true slope can be another: $name, $T" for T in (Float64, Float32), name in
         (:root_alone, :root_squared, :log_of_a_root, :hyperbolic_alone, :hyperbolic_secant, :length_of_two,
-         :length_of_three, :length_of_many, :entropy, :power_alone, :nothing_to_a_power, :root_or_nan, :hyperbolic_or_nan, :power_or_nan)
+         :length_of_three, :length_of_many, :entropy, :power_alone, :nothing_to_a_power, :root_or_nan, :hyperbolic_or_nan, :power_or_nan,
+         :nothing_to_a_power_or_nan)
     kernel, zeros_ = roots(name, T), (T[0], T[0], T[0])
     value, slope = slope_at(prepare(gradient_kernel(kernel; active = :q)), zeros_...)
     @test value === prepare(kernel; want = :lp)(zeros_...) && slope === zero(T)
     @test slope_at(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), zeros_...) == (value, slope)
 end
 
+@testset "an author's own function of the same name: $name" for (name, q, expected) in (
+        # Slopes in `q` by hand.
+        (:pow, [2.0, 3.0], [3.0, 2.0]), (:hypot, [1.0, 2.0], [1, 6] ./ sqrt(13)), (:xlogx, [2.0, 3.0], [36.0, 12.0]),
+        (:sqrt, [2.0, 3.0], [36.0, 8.0]), (:acosh, [2.0, 3.0], [15.0, 10.0]))
+    for kernel in (:of_, :rows_)
+        # One row with the weight 1 is the same function.
+        slopes = last(prepare(gradient_kernel(getglobal(Named, Symbol(kernel, name)); active = :q))(q, [1.0]))
+        @test slopes ≈ expected rtol = 1e-14
+        @test last(ad_value_and_gradient_kernel(getglobal(Named, Symbol(kernel, name)), AutoEnzyme(); active = :q, want = :lp)(q, [1.0])) ≈ expected rtol = 1e-14
+    end
+end
+
 @testset "infinite in Enzyme too, so infinite here" begin
     # The table's own slopes stay where Enzyme has no finite one.
-    @kernel others(q::Vector{Float64}) = begin
-        lp::Float64 = cbrt(q[1]) + q[1]^0.5 + asin(1 - q[1]) + log(q[1])
+    for name in (:cube_root, :power_of_a_half, :arc, :logarithm)
+        kernel = getglobal(Roots, name)
+        @test !isfinite(last(slope_at(prepare(gradient_kernel(kernel; active = :q)), [0.0])))
+        @test !isfinite(last(slope_at(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), [0.0])))
     end
-    @test !isfinite(last(slope_at(prepare(gradient_kernel(others; active = :q)), [0.0])))
-    @test !isfinite(last(slope_at(ad_value_and_gradient_kernel(others, AutoEnzyme(); active = :q, want = :lp), [0.0])))
     # The 0 of `hypot` is a factor, so that an infinite slope from outside is not lost.
     @kernel outside(q::Vector{Float64}) = begin
         lp::Float64 = log(hypot(q[1], q[1]))

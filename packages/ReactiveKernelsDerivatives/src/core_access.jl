@@ -172,8 +172,10 @@ result_type(r::Recipe, types) = recipe_kind(r) === :plate ? RK._plate_contract_o
 # Where the slope of `y = f(args...)` is infinite or `0 / 0` though `y` is finite, Enzyme
 # lets the entry add 0 for the functions here, and so do these. Where Enzyme's is not finite
 # either, as for `cbrt` and `asin`, the table's stays. A name stands for the function of Base
-# or LogExpFunctions and for its twin in NaNMath: the table has no others.
+# or LogExpFunctions and for its twin in NaNMath: the table, which gives `nothing` for a
+# function it does not know, has no others.
 function finite_partials(f, y, args, partials)
+    partials === nothing && return nothing
     name = f isa Function ? nameof(f) : :none
     if name in (:sqrt, :acosh, :asech, :xlogx)
         root = name === :xlogx ? only(args) : y
