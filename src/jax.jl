@@ -8668,12 +8668,12 @@ end
 # padded to different physical widths. Mask both sides before multiplication
 # so unused entries contribute neither values nor cotangents.
 const _JAX_PADDED_CONTRACTION = """
-def _rk_padded_matmul(a, b, n):
+def _rk_padded_matmul(a, b, n, product=jnp.matmul):
     width = min(a.shape[-1], b.shape[0])
     valid = jnp.arange(width) < n
     left = jnp.where(valid, a[..., :width], 0)
     right = jnp.where(valid if b.ndim == 1 else valid[:, None], b[:width], 0)
-    return left @ right
+    return product(left, right)
 """
 function _jax_padded_matmul(ctx, args)
     a, b = args
@@ -8692,9 +8692,11 @@ function _jax_padded_matmul(ctx, args)
         n.code == m.code || _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [n, m]),
             _PyVal(repr("matrix multiplication: incompatible dimensions"), DimensionMismatch)])
         name = _jax_helper!(ctx, "_rk_padded_matmul", _JAX_PADDED_CONTRACTION)
-        code = name * "(" * left * ", " * right * ", " * n.code * ")"
+        selecting = _jax_selecting_product(ctx, a, b)
+        code = name * "(" * left * ", " * right * ", " * n.code *
+            (selecting === nothing ? ")" : ", " * selecting.product * ")")
     else
-        code = _py_infix("@", [left, right])
+        code = _jax_matmul_code(ctx, a, b, left, right)
     end
     v = _jax_result(*, args, code)
     # A single extent can describe both axes only when they share it.
@@ -8722,20 +8724,17 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
                                         _jax_masked(b, "0") * ")")
         end
         if ndims(a.T) == 1 && _jax_adjoint_vector(b.T)
-            v = _jax_result(*, args, "jnp.outer(" * a.code * ", " * b.code * ")")
+            v = _jax_result(*, args, _jax_outer_code(ctx, a, b))
             # Padded as `a .* b` is: `a` along the rows, `b` along the columns.
             return _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
         end
         a, b = args = _jax_integer_factors(args)
         (!isempty(a.extent) || !isempty(b.extent)) && return _jax_padded_matmul(ctx, args)
-        ndims(a.T) == 2 && ndims(b.T) == 1 && _jax_is_bool(a) && _jax_maybe_nonfinite(b) &&
-            return _jax_result(*, args, _jax_bool_dot(ctx, a, b))
         # Julia's vector times a matrix (of one row) is the vector as a
         # one-column matrix times it, the outer product; NumPy's `@` would
         # contract the vector instead.
-        ndims(a.T) == 1 && ndims(b.T) == 2 &&
-            return _jax_result(*, args, _py_infix("@", [_py_atom(a.code) * "[:, None]", b.code]))
-        return _jax_result(*, args, _py_infix("@", [a.code, b.code]))
+        left = ndims(a.T) == 1 && ndims(b.T) == 2 ? _py_atom(a.code) * "[:, None]" : a.code
+        return _jax_result(*, args, _jax_matmul_code(ctx, a, b, left, b.code))
     end
     all(a -> _jax_multiplied_as_number(ctx, a), args) ||
         return _jax_traceable_or_lowered(ctx, *, args)
@@ -10095,6 +10094,10 @@ end
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.dot), args::Vector{_PyVal})
     # `dot(x, A, y)` is `dot(x, A * y)`, `x` conjugated as in two-argument
     # `dot`; the product takes the rule of `*` for `A`, a `Diagonal` included.
+    # Julia sums over `x` first, which shows where flags leave out an infinite entry of it.
+    length(args) == 3 && _jax_is_bool(args[2]) && _jax_maybe_nonfinite(args[1]) &&
+        return _jax_function_call(ctx, LinearAlgebra.dot,
+            [_jax_call(ctx, *, [_jax_call(ctx, adjoint, [args[2]]), args[1]]), args[3]])
     length(args) == 3 &&
         return _jax_function_call(ctx, LinearAlgebra.dot, [args[1], _jax_call(ctx, *, args[2:3])])
     # Julia pairs linear indices when the shapes differ. NumPy's default
