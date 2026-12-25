@@ -455,7 +455,7 @@ function _cpp_plate_inputs!(ctx, op::_AuthoredPlateOp{K,A}, args; split) where {
     values = Dict{ValueId,Any}(canon_id(p.graph, v.id) =>
             (j in A ? a : _cpp_broadcast_element(ctx, a, first_cell))
         for (j, (v, a)) in enumerate(_zip(p.have, args)) if canon_id(p.graph, v.id) in shared_ids)
-    _cpp_plan_body!(ctx, split.shared, values)
+    _cpp_plan_body!(ctx, split.shared, values; kept = split.outputs)
     shared = Any[values[canon_id(p.graph, v.id)] for v in split.outputs]
     split.row, Any[args; shared]
 end

@@ -40,13 +40,20 @@ given one array under two names and writes into it is refused: define it with
 another function is given. What it does decides, so one that only reads its
 arguments translates. So does one that writes into an array which nothing reads
 afterwards: a buffer that the function calling it made, or the column `k` of `A`
-in each pass of `for k in 1:n`. A helper that gives such a function the entries of a
+in each pass of `for k in 1:n`, or of a `while` loop that only ever steps `k` up, or only
+down (`k += 1`). A helper that gives such a function the entries of a
 list in turn needs a list whose entries are arrays of their own, such as
 `[copy(a), 2 .* a]` and not `[a, vec(a)]`. A `@traceable` function that a call names in
 such a way hands back what it wrote. As in Julia, a function is given the array itself,
-which a later argument may write into: `f(A, g!(A))`. An index vector that is an input,
-or that the kernel computes, is taken to have no position twice: where `ix` has one,
-`v = view(A, ix); v .+= 1` gives other values than Julia, without an error.
+which a later argument may write into: `f(A, g!(A))`. A store through a view at an index
+vector, `v = view(A, ix); v .+= 1`, needs an index without repeats: in Julia the two
+places of a position that `ix` names twice are one entry, and the translated view has two.
+From 0.2.320 the module checks an index that is an input, or that the kernel computes,
+when it runs, and raises where a position comes twice. Before, it gave other values than
+Julia, without an error. A view that is only read is not checked. From 0.2.320 a
+wrapper such as `Diagonal(A)` is a second name of `A` too, which no statement can give a
+store: read it before the store into `A`, or wrap `copy(A)`. A function that calls itself is
+refused, as its translation has no end; write a loop.
 `===` decides while tracing, on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 
@@ -101,11 +108,9 @@ gradient is zero too, as Enzyme computes it in Julia. That holds for an
 expression written in the product. With `lp = log.(p)` as a statement of its own
 the gradient at a masked zero is NaN in both.
 
-A `Bool` matrix selects in the same way (RK 0.2.326): `B * X` and `X * B` leave out
-the infinite and NaN entries of `X` that meet only `false`. A vector of flags does
-not, as Julia converts it to floats beside a matrix: `X * b` is NaN where `false`
-meets an infinite entry. Julia 1.11 and 1.12 give NaN for some of the products of
-two matrices too. A module does what Julia 1.10 and 1.13 do.
+A `Bool` matrix selects in the same way (RK 0.2.331): `B * X` and `X * B` leave out
+entries of `X` that meet only `false`, as in Julia 1.10 and 1.13. A vector of flags
+does not: Julia converts it to floats, so `X * b` is NaN there.
 
 ## Shared arrays in `prepare_data`
 

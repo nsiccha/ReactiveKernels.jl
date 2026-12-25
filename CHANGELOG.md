@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.326
+## 0.2.331
 
 - **Fixed, wrong results** of `jax_source`: a `Bool` matrix times a matrix with infinite or
   `NaN` entries gave `NaN` where Julia gives a number. Export a module again to get this.
@@ -32,6 +32,74 @@ are recorded in the git history only.
   - The gradient of `sum(sqrt.(B * X))` was `NaN` if a row of `B` is all `false`.
   - `X * b` and `b' * X` with a vector of flags stay `NaN` there, as in Julia. Julia 1.11 and
     1.12 themselves give `NaN` for some of the products of two matrices.
+  - The check costs a CPU gradient of such a product about 10 % for one chain and 15 to 25 %
+    for eight. On a GPU there is no difference.
+
+## 0.2.330
+
+- **Fixed:** `@kernel` takes a call with keywords on both sides of a `;`, such as
+  `f(k = a, b; l = c)` or `sum(abs2, x, init = 0.0; dims = 1)`, as Julia does.
+  It stopped with `syntax: invalid syntax ; l = c`.
+- **Fixed:** in a local function of a kernel, `p = 2a` before the `;` is an optional
+  positional argument, as in Julia. `g(p = 2a; q = 5.0) = …` stopped with
+  `syntax: "; q = 5.0" is not a valid function argument name`. `g(p = 2a) = …` took
+  `p` as a keyword, so that `g(b)` raised a `MethodError`.
+  **Breaking** for a kernel that relied on it: write `g(b)` for `g(p = b)`, or
+  declare the keyword, `g(; p = 2a) = …`.
+
+## 0.2.329
+
+- **Fixed:** a `jax_source` module can read the rows of a plate inside a cell when
+  every row is as long as a row of that outer cell. An example is `sites[q][j]`
+  with `sites = plate(ks) do k; k .* t; end` inside `plate(ts) do t`. The module
+  passed one length for all rows where a read takes one per row, and the call
+  raised `IndexError: tuple index out of range`. The same holds for such rows
+  passed to another plate, and for rows as long as one shared row (`k .* ts[1]`).
+
+## 0.2.328
+
+- `prepare_nonallocating`: a row or column of an input vector, `permutedims(x)`,
+  `reshape(x, 1, :)` or `reshape(x, :, 1)`, that several statements read allocates
+  nothing when each of them is an elementary dotted expression or a product of dense
+  arrays. The statements read the vector itself, also in a gradient. Before, only a row
+  read by one statement did; any other allocated its header in every call.
+
+## 0.2.327
+
+- **Fixed:** a C++ gradient was `NaN` where an exponential overflowed that nothing read.
+  With `b = exp.(x)` and `c = log.(b)`, `c` is computed from `x`, so that it stays finite.
+  The C++ still filled `b`, and the reverse of that loop is `0 * Inf` for an entry above 709.
+  `cpp_source` now leaves out such an `exp` or `logistic`, of a number or of each entry of an
+  array, once no other statement reads it, as `prepare` does. The values are the same.
+  Generate C++ sources again to get this.
+
+## 0.2.326
+
+- **Fixed, wrong results:** in `jax_source`, a store through a view at an index vector,
+  `v = view(a, ix); v .+= 1` or `@views a[ix] .+= 1`, checks when the module runs that
+  `ix` names no position twice, and raises where it does. In Julia both places of such a
+  position are one entry. The module gave other values, without an error. The check is
+  made where the store is, once before a loop, and not for an index that the source
+  shows to have no repeats, as a range or `sortperm(x)`.
+- **Fixed, wrong results:** in `jax_source`, more ways to get a second name of an array
+  are known, where that name kept the old values without an error. `b = f(a)` of a helper
+  that returns its argument gives `a` the stores into `b`. The kernel is refused where
+  `b = get(list, k, c)`, a wrapper such as `Diagonal(a)`, `ntuple(k -> a, Val(2))`, a list
+  that a helper builds and then changes, a record with one array in two fields, or a loop
+  such as `for k in 2:n; r[k] = r[k-1]; end` leaves an array under a name that no statement
+  can give the store.
+- **Fixed, wrong results:** in `jax_source`, a list of arrays keeps the lengths of its rows
+  after an `if` that replaces one of them or writes into one, `if c; r[1] = 5 .* x; end`.
+  `sum(r[1])` then counted only as many entries as the list has rows, `length(r[2])` gave
+  all lengths, and `sum(r[2])` raised a Python error.
+- **Fixed:** in `jax_source`, a `while` loop that steps its own counter, `k += 1`, and in
+  which a local function writes into column `k` translates again, as a `for` loop does. It
+  was refused since 0.2.316.
+- **Fixed, wrong results:** `jax_source` translates `fill(x, n)` of a vector as the list of
+  `n` times that vector, for any `n` that an allocation takes. The module spread the entries
+  of `x` over the places instead: a wrong value without an error where `n` is `length(x)`,
+  and an error when it ran elsewhere. A function that calls itself is refused with a message,
+  instead of a `StackOverflowError`.
 
 ## 0.2.325
 
