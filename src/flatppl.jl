@@ -1887,6 +1887,9 @@ function column_plate!(ctx, r, args, shared)
     if any(is_cell_vector, args)
         return inner_cells!(ctx, r, args, shared)
     end
+    # A plate within a cell that reads another value of that cell. Equal numbers
+    # of cells would not show that the two plates have different axes.
+    any(in_cell, args) && throw(NeedsWholeCell())
     # Keep a column-major vector only when every iterated matrix
     # has one. Otherwise lift all cell operations over both axes.
     grid = nothing
@@ -1920,8 +1923,6 @@ function column_plate!(ctx, r, args, shared)
         x isa Group && (j in shared || unsupported("a plate over structs. Give it one vector for each field"))
         x isa Group && return x
         x isa Term || unsupported("non-vector plate argument")
-        # A plate within a cell that reads a number of that cell.
-        x.mapped && throw(NeedsWholeCell())
         mapped(x, !(j in shared))
     end
     n = axis(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)

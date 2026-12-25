@@ -292,9 +292,12 @@ end
 is_cell_vector(x) = x isa Union{CellValues,BlockColumn,CellInput{Vector{Int}}} && x.mapped ||
     x isa SegmentItems || x isa Term && x.mapped && x.element === Vector{Float64}
 is_real_cell_vector(x) = is_cell_vector(x) && !(x isa CellInput)
-# Whether an operand is one value or one vector for each cell of an outer plate.
-in_cell(x) = x isa SegmentItems ||
+# Whether an operand has a value of its own for each cell of an outer plate.
+in_cell(x) = x isa Union{SegmentItems,BlockSelection,ScalarShapes,BlockShapes,CellReads} ||
     x isa Union{Term,CellInput,CellValues,BlockColumn,SelectedRows} && x.mapped
+in_cell(x::Tuple) = any(in_cell, x)
+in_cell(x::Record) = any(in_cell, values(x.fields))
+in_cell(x::RecordVector) = in_cell(x.entries)
 axis_length(x) = x.n
 axis_length(x::SegmentItems) = x.column.n
 real_entries(y, layout) = y.element === Float64 ? CellValues(y.code, layout) :

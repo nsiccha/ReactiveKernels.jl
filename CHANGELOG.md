@@ -33,6 +33,10 @@ are recorded in the git history only.
   - An inner plate can read its cell's vector by position, as in
     `plate(1:1) do e; v[e]; end`, for data and computed vectors, also in a condition
     and if the cells have vectors of different lengths.
+- **Fixed, wrong results** of `flatppl_source`: an inner plate that read a tuple of its
+  cell, or the `length` of its cell's integer vector, got the values of other cells if it
+  had as many entries as the outer plate has cells. Such a tuple now translates, and the
+  length of an integer vector is refused there. Write programs with such plates again.
 - **Still refused:** an operation on whole blocks if the number of entries that the
   cells select does not follow from an array size, and a scan over blocks of
   different lengths. The error says so. See "FlatPPL vectors per cell".

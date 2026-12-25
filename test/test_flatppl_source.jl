@@ -4941,4 +4941,56 @@ end
     @test_throws "outside a vector of the outer cell" emit(by_position, (; a=0.5, y, at=[[3, 1, 1], [2, 3]]))
 end
 
+# These inner plates read a vector, a tuple, a number or a length of their group.
+@kernel nested_reads(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(1:2) do e
+            t = plate(1:4) do f
+                v[f] * a
+            end
+            sum(t) * e
+        end
+        sum(s)
+    end
+end
+@kernel pair_of_group(r::V) = begin
+    out = plate(r) do g
+        p = (2.0 * g, 1.0)
+        s = plate(1:2) do e
+            e * p[1] + p[2]
+        end
+        sum(s)
+    end
+end
+@kernel flags_and_number(r::V, d::Matrix{Float64}) = begin
+    rows = 1:size(d, 1)
+    same = rows .== transpose(rows)
+    out = plate(r) do g
+        K = plate(same, d) do f, x
+            f ? g : x * g
+        end
+        sum(K)
+    end
+end
+@kernel integer_lengths(a::Float64, n::Vector{Vector{Int}}) = begin
+    out = plate(n) do v
+        s = plate(1:2) do e
+            e * length(v) * a
+        end
+        sum(s)
+    end
+end
+
+@testset "An inner plate does not take the groups for its own entries" begin
+    # With as many groups as entries in the inner plate, sizes show no mix-up.
+    for groups in (1, 2, 4)
+        r = sin.(1.0:groups)
+        check(nested_reads, (; a=0.5, y=[sin.((1.0:4) .+ 10c) for c in 1:groups]))
+        check(pair_of_group, (; r))
+        check(flags_and_number, (; r, d=[0.0 0.3; 0.7 0.0]))
+    end
+    @test_throws "equal nonempty" emit(nested_reads, (; a=0.5, y=[sin.(1.0:5), cos.(1.0:4)]))
+    @test_throws "shared inner plate operand" emit(integer_lengths, (; a=0.5, n=[[2, 1, 3], [1, 2]]))
+end
+
 end
