@@ -523,7 +523,7 @@ end
     # An array that is made anew in each call can stay unnoticed for a few rows.
     for observed in (y, y[1:1], y[1:0], [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
-        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales) && continue
+        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
