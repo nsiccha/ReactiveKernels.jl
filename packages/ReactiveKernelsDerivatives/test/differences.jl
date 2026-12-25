@@ -1,18 +1,19 @@
 # What `matrices.jl` and `axes.jl` compare a gradient with.
 
-"The gradient of `f` in its argument `k`, by central differences of fourth order."
+"The gradient of `f` in its argument `k`, in its shape, by central differences of fourth order."
 function difference(f, args, k)
-    map(eachindex(args[k])) do i
+    slopes = map(eachindex(args[k])) do i
         moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))
         h = 1e-4
         (8 * (moved(h) - moved(-h)) - (moved(2h) - moved(-2h))) / 12h
     end
+    reshape(slopes, size(args[k]))
 end
 
 # What `tolerance` is relative to: the largest slope, and 1 if that is smaller.
 largest_or_one(slopes) = max(1, maximum(abs, slopes; init = 0.0))
 function close_to(a, b; tolerance, size_of = largest_or_one)
-    length(a) == length(b) || return false
+    size(a) == size(b) || return false
     a, b = vec(a), vec(b)
     # An infinite entry is matched by itself alone, and says nothing about the size of the others.
     limit = tolerance .* size_of(ifelse.(isfinite.(b), b, zero.(b)))
