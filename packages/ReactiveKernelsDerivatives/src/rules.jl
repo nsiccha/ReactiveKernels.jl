@@ -43,6 +43,11 @@ quiet(b::Builder) = Builder(b.mod, b.types, Set{Symbol}(), b.bindings, b.definit
 
 "The call `rule(args...)` of an owned rule into which a gradient flows, with a dot or without."
 function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any}, dotted::Bool)
+    # In the cell of a plate: over the arrays that have an entry for each cell.
+    if any(a -> a isa Each, args)
+        only_numbers(b, ref, args)
+        return one_per_cell!(b, ruled!(b, rule, ref, Any[whole(a) for a in args], true), args)
+    end
     types = Type[atom_type(b, a) for a in args]
     entries = dotted ? Type[is_array(T) ? eltype(T) : T for T in types] : types
     Base.promote_op(rule, entries...) === Union{} &&

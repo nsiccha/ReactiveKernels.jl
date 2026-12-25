@@ -8,5 +8,6 @@ using Test
     include("loops.jl")
     include("parts.jl")
     include("repeated.jl")
+    include("plates.jl")
     include("rules.jl")
 end

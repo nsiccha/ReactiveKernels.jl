@@ -24,17 +24,25 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, tuples and
-named tuples, functions and kernels that the kernel calls, and `for` loops over a range, `eachindex`, `enumerate`,
-`zip` or a vector. A loop may carry numbers from one pass to the next and write
-into arrays that its statement makes with `zeros`, `ones`, `fill` or `copy`. The
-number of passes is data. So is that of a `scan`, whose carry and output are
-numbers. A loop whose number of passes depends on `active`, a `while` loop,
-`break`, plates, a scan's `history`, matrix factorizations and functions
-that have no known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names them. The
-arrays of one elementwise expression must have one size: where Julia would
-repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An assignment
-that nobody reads is not run, also not for the error it would throw.
+and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
+tuples, functions and kernels that the kernel calls, `for` loops, and plates.
+
+- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
+  carry numbers from one pass to the next and write into arrays that their statement
+  makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
+  that of a `scan`, whose carry and output are numbers.
+- **Plates** have cells that compute with numbers. A plate that no gradient flows
+  through can be any plate. In the others a cell can decide a branch for itself if no
+  gradient flows through the branch and Julia proves that neither side throws, as for
+  arithmetic and comparisons; what it proves can differ between Julia versions.
+
+A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
+`history`, a plate inside a cell, other branches of a cell, matrix factorizations and
+functions that have no known derivative and cannot be taken apart raise a
+[`GradientError`](@ref) that names them.
+The arrays of one elementwise expression or one plate must have one size: where Julia
+would repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An
+assignment that nobody reads is not run, also not for the error it would throw.
 
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is on the day the gradient is written: a
@@ -76,7 +84,7 @@ function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} =
         carries(T) || refuse("the input `", name, "` is a ", T, ", not a floating-point number or array")
         push!(b.active, n)
     end
-    foreach(r -> recipe!(b, p, values, r), p.recipes)
+    foreach(r -> kept_plate!(b, spec, p, values, r) || recipe!(b, p, values, r), p.recipes)
 
     total = values[canon_id(p.graph, only(p.want).id)]
     is_number(atom_type(b, total)) && carries(atom_type(b, total)) ||
@@ -103,15 +111,26 @@ end
 
 # Whether `c` is an array that the kernel itself has just made. An unknown case
 # counts as not, which costs a copy.
-function made_here(b::Builder, c)
-    for r in b.steps
+function made_here(b::Builder, c, steps = b.steps)
+    for r in steps
         r isa Region && c in r.names || continue
         a = r.results[findfirst(==(c), r.names)]
         return any(s -> s isa Written && s.new && s.name === a, r.steps)
     end
     s = get(b.definitions, c, nothing)
-    s isa Statement ? s.dotted || s.f === transposed_times || s.f === (*) :
-        any(s -> s isa Written && s.new && s.name === c, b.steps)
+    s isa Statement && return s.dotted || s.f === transposed_times || s.f === (*)
+    any(steps) do s
+        s isa Written && return s.new && s.name === c
+        s isa Choice || return false
+        # Made inside both arms, and handed out once. What an arm hands on from
+        # outside may be handed out there as well.
+        k = findfirst(==(c), s.names)
+        k !== nothing && all((s.yes, s.no)) do block
+            a = block.results[k]
+            a isa Symbol && any(s -> a in results_of(s), block.steps) &&
+                count(==(a), block.results) == 1 && made_here(b, a, block.steps)
+        end
+    end
 end
 
 # The assignments as a kernel's definition. The results get their names last.
@@ -150,7 +169,7 @@ end
 function recipe!(b::Builder, p, values, r::Recipe)
     inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
     flows = any(a -> is_active(b, a), inputs)
-    steps = length(b.steps)
+    before = mark(b)
     results = try
         statement = recipe_statement(r)
         if statement !== nothing
@@ -160,6 +179,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
+        elseif recipe_kind(r) === :plate
+            Any[plate!(b, r, inputs)]
         elseif recipe_kind(r) === :scan && flows
             Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) !== :ordinary
@@ -175,10 +196,12 @@ function recipe!(b::Builder, p, values, r::Recipe)
         end
     catch e
         e isa GradientError || rethrow()
-        flows && refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
+        # What gives whole numbers, such as an index, hands no gradient back.
+        T = flows ? result_type(r, Type[atom_type(b, a) for a in inputs]) : Any
+        flows && !(isconcretetype(T) && is_discrete(T)) &&
+            refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
         # No gradient flows through this one, so it can stay whole.
-        resize!(b.steps, steps)
-        forget!(b.calls)
+        take_back!(b, before)
         called_whole!(b, r, inputs)
     end
     for (v, a) in zip(r.outputs, results)
@@ -186,6 +209,15 @@ function recipe!(b::Builder, p, values, r::Recipe)
         isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
         values[canon_id(p.graph, v.id)] = a
     end
+end
+
+# Where a recipe starts, and how to leave nothing of it.
+mark(b::Builder) = (; steps = length(b.steps), sizes = length(b.sizes), parent = copy(b.parent))
+function take_back!(b::Builder, before)
+    resize!(b.steps, before.steps)
+    resize!(b.sizes, before.sizes)
+    copy!(b.parent, before.parent)
+    forget!(b.calls)
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
@@ -212,10 +244,10 @@ known_value(b::Builder, a) = a isa Symbol ? get(b.bindings, a, nothing) : a
 constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? value : bound!(b, name, value)
 
 function called_whole!(b::Builder, r::Recipe, inputs)
+    any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     inputs = Any[whole!(b, a) for a in inputs]
-    types = Type[atom_type(b, a) for a in inputs]
-    T = Base.promote_op(r.op, types...)
+    T = result_type(r, Type[atom_type(b, a) for a in inputs])
     length(r.outputs) == 1 || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
     isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")
     name = fresh!(b, only_name(r))
