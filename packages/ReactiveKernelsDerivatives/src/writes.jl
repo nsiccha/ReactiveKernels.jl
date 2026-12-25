@@ -31,7 +31,7 @@ writes_by_name(f) = f in STORES || f isa Function && (name = String(nameof(f)); 
 "Whether a value of type `T` is or holds a function of Julia's that writes, as `Base.Fix2(fill!, 0)` does."
 holds_a_writer(T) = any(N -> N isa DataType && isdefined(N, :instance) && writes_by_name(N.instance), named_in(T))
 "Whether a value of type `T` may be a function that is not known here, or hold one, as a `Vector{Function}` does."
-may_be_unknown(T) = any(U -> !isconcretetype(U) && !(U <: Type) && typeintersect(U, Function) !== Union{}, named_in(T))
+may_be_unknown(T) = !only_numbers_in(T) && any(U -> !isconcretetype(U) && !(U <: Type) && typeintersect(U, Function) !== Union{}, named_in(T))
 by_convention(m::Module) = by_convention(Base.moduleroot(m), nothing)
 by_convention(root, _) = root in (Base, Core) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
 home_of(F) = F <: Type && F isa DataType ? home_of(only(F.parameters)) : parentmodule(Base.unwrap_unionall(F))
