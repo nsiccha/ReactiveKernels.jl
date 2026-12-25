@@ -25,6 +25,14 @@
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
+- **Changed:** the last digits of a gradient through a loop. Its sums are put together
+  in another order, with fused products. In three kernels of up to 1,000 steps each
+  entry is at most 64 units in the last place from the exact value; Enzyme's are up
+  to 66.
+- **Changed:** `log1pexp` of one number beside its gradient, also written as
+  `log1p(exp(x))` or `log(1 + exp(x))`, takes one exponential for the value and the slope.
+  The value is no longer the one of `log1pexp` bit for bit. It is at most 2 units in
+  the last place from the exact value.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also

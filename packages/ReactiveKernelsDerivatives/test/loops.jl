@@ -1471,3 +1471,49 @@ end
         @test_throws "from every pass" slope(filled, factor, q, y)
     end
 end
+
+# The densities of three of the kernels for any number type. In 256 bits a difference
+# quotient gives their gradients with more digits than a `Float64` has.
+module ExactLoops
+function observed_ar1(q, y)
+    mu, phi, sigma, s = q[1], tanh(q[2]), exp(q[3]), zero(q[1])
+    for t in 2:length(y)
+        s += -((y[t] - mu - phi * (y[t-1] - mu)) / sigma)^2 / 2 - log(sigma)
+    end
+    s
+end
+function around_the_mean(q, y)
+    phi, x, s = tanh(q[2]), q[1], zero(q[1])
+    for t in eachindex(y)
+        x = q[1] + phi * (x - q[1]) + y[t]
+        s -= (y[t] - x)^2 / 2
+    end
+    s
+end
+function volatility(q, y)
+    s, sd = zero(q[1]), one(q[1])
+    for t in 2:length(y)
+        sd = sqrt(exp(q[1]) + 0.2 * (y[t-1] - q[3])^2 + exp(q[2]) * sd^2)
+        s -= log(sd) + ((y[t] - q[3]) / sd)^2 / 2
+    end
+    s
+end
+slope(f, q, y) = setprecision(256) do
+    h = big"1e-25"
+    map(eachindex(q)) do i
+        moved(h) = (x = big.(q); x[i] += h; f(x, big.(y)))
+        (moved(h) - moved(-h)) / 2h
+    end
+end
+end
+# Products and sums are put together in another order than the density writes them, so the
+# last digits can change. In this table Enzyme's gradients are up to 66 units off.
+@testset "loops: how far a gradient is off, $name, $n steps" for (name, m) in ((:observed_ar1, 3), (:around_the_mean, 2), (:volatility, 3)),
+        n in (3, 20, 1000)
+    ours = prepare(gradient_kernel(getfield(LK, name); active = :q, want = :lp))
+    y = [sin(1.3k) + 0.1 * cos(k^2) for k in 1:n]
+    for q in ([0.3, 0.4, 0.1], [-0.7, 0.2, -0.3], [1.1, -0.5, 0.2])
+        exact = ExactLoops.slope(getfield(ExactLoops, name), q[1:m], y)
+        @test all(abs.(ours(q[1:m], y)[2] .- exact) .<= 64 .* eps.(Float64.(exact)))
+    end
+end
