@@ -42,7 +42,11 @@ end
 inside_arm(w, s::Choice, steps) = w.inside === nothing ? nothing :
     Inside(w.inside.shadows, names_made(steps), steps, w.inside.depth + 1, nothing, written_after(w.inside, s),
         made_before(w.inside, s))
-"The names that have their value once `step` begins to run on the way forward."
+"""
+The names that have their value once `step` begins to run on the way forward. The way
+back goes from the last step to the first, and what it moves forward stands from the step
+it is at on, so nothing is put in front of a step before its turn.
+"""
 made_before(inside::Inside, step) =
     union(inside.before, names_made(inside.forward[1:findfirst(s -> s === step, inside.forward)-1]))
 "The arrays that are written into once `step` has run, also by a later pass of a loop around it."
@@ -88,11 +92,25 @@ end
 
 # --- a region ----------------------------------------------------------------------
 
+"""
+A copy of the region `r` in its place. The way back adds to a region, and through the
+pass of a loop it may be written twice, each time from the same steps.
+"""
+function replaced!(w::Sweep, r::Region)
+    new = Region(copy(r.names), copy(r.steps), copy(r.results))
+    # In an arm that runs again, the steps that run are those of the builder.
+    lists = filter(list -> any(s -> s === r, list), (w.inside.forward, w.b.steps))
+    isempty(lists) && refuse("a statement with a loop in a place where its reverse has none")
+    foreach(list -> list[findfirst(s -> s === r, list)] = new, lists)
+    made_by!(w.b, new)
+    new
+end
 function hand_back!(w::Sweep, r::Region)
     b = w.b
     given = Any[n in b.active ? total!(w, n) : nothing for n in r.names]
     reached = findall(!isnothing, given)
     isempty(reached) && return
+    w.inside === nothing || (r = replaced!(w, r))
     passing = Set{Symbol}()
     for s in r.steps
         s isa Loop || continue
