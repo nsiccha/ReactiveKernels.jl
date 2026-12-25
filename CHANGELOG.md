@@ -40,6 +40,10 @@ search through the whole repository, and results that differed from Julia's.
   taken for a list of rows, and the result was wrong. The mask makes a cell depend
   on all rows, so the request now stops with a `PartitionLocalityError`;
   `locality = :warn` computes the right value.
+- **Changed:** a statement written with `@.` is recorded with its dots written out, so
+  that `prepare_nonallocating` reads `@. y * log(p)` as `y .* log.(p)`. A message that
+  quotes such a statement shows that form: `merge` names `exp.(xs) .+ x` where the
+  kernel says `@. exp(xs) + x`.
 - **Fixed:** these gave another value than Julia, or none.
   - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
   - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.
