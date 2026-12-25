@@ -215,6 +215,8 @@ captured(f) = map(call -> call(f), (f -> (fs = (f, twice); x -> round(Int, sum(g
     f -> (fs = (; f, twice); x -> round(Int, sum(g -> g(x[1]), fs))), f -> (fs = [f]; x -> round(Int, sum(g -> g(x[1]), fs))),
     f -> (c = Base.Fix1(map, f); x -> round(Int, sum(c(x)))), f -> (c = f ∘ twice; x -> round(Int, c(x[1]))),
     f -> (c = f ∘ twice; x -> round(Int, sum(map(c, x)))), f -> (b = Box((f, twice)); x -> round(Int, sum(g -> g(x[1]), b.held)))))
+const ONE_OF_TWO = (x -> (x[1] > 0 ? exponent : twice)(x[1]) + 1.0, x -> (f = x[1] > 0 ? twice : exponent; f(x[2])), x -> sum(map(x[1] > 0 ? exponent : twice, x)),
+    x -> (x[1] > 0 ? exponent : x[1] < -1 ? abs : twice)(x[1]) + 1.0)
 const HANDED_ON = (from_a_loop, captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
     x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
     x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
@@ -282,6 +284,13 @@ end
     for f in Whole.HANDED_ON
         @test asked(f, Vector{Float32})
     end
+    # One of two functions is called. On 1.10 Julia finds no methods for the two together
+    # where they stand in a module that has no name in `Main`.
+    for T in (Float32, Float64), f in Whole.ONE_OF_TWO
+        @test asked(f, Vector{T})
+    end
+    apart = Base.include_string(Module(), "as_float(x) = Float64(reinterpret(Int32, x)); twice(x) = 2x; x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1]))")
+    @test asked(apart, Vector{Float32})
     # A parameter of the method is a value in its code.
     @test asked(Whole.by_a_parameter, Float64, Val{Int64})
     # A call of C inside Julia: only the bits' way can tell.
