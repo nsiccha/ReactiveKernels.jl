@@ -27,18 +27,32 @@ const PDB = Base.require(Base.PkgId(Base.UUID("1c4bc282-d2f5-44f9-b6d1-8c4424a23
 
 const SCALES = (0.4, 1.0, 2.5)
 # Generated loops read without checking the bounds. Behind the end of this vector
-# its own memory holds NaN, so a density that reads too far is not finite.
+# its own memory holds NaN, so a density that reads too far is not finite. Not
+# noticed are a read more than `behind` entries too far, one before the start, and
+# a value that is read and not used.
 function point(n, k; behind = 4096)
     q = [i <= n ? SCALES[k] * cos(1.7k + 2.3i) : NaN for i in 1:n+behind]
     resize!(q, n)
 end
 "The least length of the parameter vector for which the density is a finite number."
 function least_length(f, data; most = 3000)
+    last_one = nothing
     for n in 1:most
-        value = result_of(() -> Base.invokelatest(f, point(n, 1), data...))
-        value isa Exception || !isfinite(value) || return n
+        last_one = result_of(() -> Base.invokelatest(f, point(n, 1), data...))
+        last_one isa Exception || !isfinite(last_one) || return n
     end
-    error("no length up to $most gives a finite density")
+    error("no length up to $most gives a finite density; the last gave ", last_one isa Exception ? short(last_one) : last_one)
+end
+
+"The points at which the density and its differences are finite: inputs, value and differences."
+function usable_points(density, n, data)
+    tried = map(eachindex(SCALES)) do k
+        args = (point(n, k), data...)
+        result_of(() -> (args, Float64(Base.invokelatest(density, args...)), Base.invokelatest(by_differences, density, args)))
+    end
+    usable = filter(t -> !(t isa Exception) && isfinite(t[2]) && all(isfinite, t[3]), tried)
+    length(usable) >= 2 || error("the density is finite at only $(length(usable)) of $(length(SCALES)) points")
+    usable
 end
 
 # The model's inputs after the parameters, by name, from the data of the registry.
@@ -48,7 +62,8 @@ function data_of(label, names)
     isempty(keys_of) && error("not in the registry")
     set = PDB.dataset(PDB.posterior(PDB.database(), first(keys_of)))
     bound = Base.invokelatest(All80Registry.REGISTRY[first(keys_of)].bind, PDB.load(set))
-    Any[haskey(bound, k) ? bound[k] : error("the registry has no `$k`") for k in names]
+    # The registry has truth values as a `BitVector`, which a kernel with a `Vector{Bool}` does not take.
+    Any[haskey(bound, k) ? (bound[k] isa BitArray ? Array(bound[k]) : bound[k]) : error("the registry has no `$k`") for k in names]
 end
 
 "One row for each point, with the keys of the scoreboard, or the reason why there is none."
@@ -61,12 +76,8 @@ function check(m)
     density = prepare(m.kernel; have = inputs, want = m.want)
     ours = prepare(gradient)
     n = least_length(density, data)
-    points = filter(k -> isfinite(Base.invokelatest(density, point(n, k), data...)), eachindex(SCALES))
-    length(points) >= 2 || error("the density is finite at only $(length(points)) of $(length(SCALES)) points")
-    map(points) do k
-        args = (point(n, k), data...)
+    map(usable_points(density, n, data)) do (args, value, slopes)
         row = Dict{String,Any}("generated" => "accepted", "length" => n)
-        value, slopes = Float64(Base.invokelatest(density, args...)), Base.invokelatest(by_differences, density, args)
         v, slope = outcome_of(ours, args)
         row["generated_same_value"] = same_value(v, value, 1)
         row["generated_error_to_differences"], _ = largest_error(slope, slopes)
@@ -83,24 +94,32 @@ function check(m)
     end
 end
 
+"The line of one model in the table."
+function checked(m)
+    rows = result_of(() -> Base.invokelatest(check, m))
+    rows isa Exception && return (m.name, "not checked: " * short(rows), "-", "-", "-", "-", "-", "-")
+    said = unique(verdict(r, "generated") for r in rows)
+    worst(k) = maximum(r -> get(r, k, NaN), rows)
+    (m.name, all(r -> is_right(r, "generated"), rows) ? join(said, " / ") : "NOT RIGHT: " * join(said, " / "),
+        first(rows)["length"], length(rows), @sprintf("%.1e", worst("generated_error_to_enzyme")),
+        @sprintf("%.1e", worst("generated_error_to_differences")), join(unique(r["enzyme"] for r in rows), " / "),
+        join(unique(verdict(r, "enzyme") for r in rows), " / "))
+end
+
 function check_examples(; output = nothing, only_models = String[])
     models, not_built = example_models()
-    chosen = filter(m -> m.group == "ReactiveKernelsPPLExamples" && !isempty(m.active) &&
-        (isempty(only_models) || m.name in only_models), models)
+    examples = filter(m -> m.group == "ReactiveKernelsPPLExamples" && (isempty(only_models) || m.name in only_models), models)
+    chosen = filter(m -> !isempty(m.active), examples)
     taken = filter(m -> !(result_of(() -> gradient_kernel(m.kernel; active = only(m.active), want = m.want)) isa Exception), chosen)
     lost = filter(((name, _),) -> isempty(only_models) || name in only_models, not_built)
     foreach(((name, why),) -> println("not built: ", name, ": ", why), lost)
     isempty(chosen) && error("no example model to check; ", length(lost), " could not be built")
-    println(length(taken), " of ", length(chosen), " example models are taken, ", length(lost), " more could not be built")
+    println(length(taken), " of ", length(chosen), " example models are taken, ", length(lost), " more could not be built, ",
+        length(examples) - length(chosen), " have no input to take a gradient in")
     lines = map(taken) do m
-        rows = result_of(() -> Base.invokelatest(check, m))
-        rows isa Exception && return (m.name, "not checked: " * short(rows), "-", "-", "-", "-", "-", "-")
-        said = unique(verdict(r, "generated") for r in rows)
-        worst(k) = maximum(r -> get(r, k, NaN), rows)
-        (m.name, all(r -> is_right(r, "generated"), rows) ? join(said, " / ") : "NOT RIGHT: " * join(said, " / "),
-            first(rows)["length"], length(rows), @sprintf("%.1e", worst("generated_error_to_enzyme")),
-            @sprintf("%.1e", worst("generated_error_to_differences")), join(unique(r["enzyme"] for r in rows), " / "),
-            join(unique(verdict(r, "enzyme") for r in rows), " / "))
+        line = checked(m)
+        println(stderr, join(line, " | "))
+        line
     end
     columns = ("model", "gradient", "parameters", "points", "error_to_enzyme", "error_to_differences", "enzyme", "enzyme_gradient")
     top = ["# $k: $v" for (k, v) in ("reactivekernels" => version_of(ReactiveKernels), "derivatives" => version_of(ReactiveKernelsDerivatives),
