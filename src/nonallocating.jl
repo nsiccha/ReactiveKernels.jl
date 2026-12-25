@@ -1514,13 +1514,14 @@ function _decompose_branch(ctx::_FusedDecomposition, node::Expr)
         push!(parts, d[1])
         # An arm that throws (an argument check's `else throw(...)`) returns
         # no value, so the branch has the other arms' type.
-        i == 1 || _nonalloc_throws(ctx, part) || push!(types, d[2])
+        i == 1 || d[2] === Any && _nonalloc_throws(ctx, part) || push!(types, d[2])
     end
     length(node.args) == 2 && push!(types, Nothing)
     (Expr(node.head, parts...), isempty(types) ? Any : Union{types...})
 end
 
-# Whether an arm's value is a call of `throw`, which never returns.
+# Whether an arm's value is a call that never returns, whatever its arguments are:
+# `throw`, `error`, or a helper that ends with one of them.
 function _nonalloc_throws(ctx::_FusedDecomposition, ex)
     lines = _nonalloc_straight_line(ex)
     lines === nothing && return false
@@ -1529,7 +1530,9 @@ function _nonalloc_throws(ctx::_FusedDecomposition, ex)
     callee = final.args[1]
     callee isa Symbol && haskey(ctx.argmap, callee) && return false
     resolved = _nonalloc_resolve_function(ctx.mod, callee)
-    resolved !== nothing && first(resolved) === Core.throw
+    resolved === nothing && return false
+    any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), final.args) && return false
+    _inferred_return_type(first(resolved), ntuple(_ -> Any, length(final.args) - 1)) === Union{}
 end
 
 # One arm (or condition) of a branch as a block of its own statements and its
