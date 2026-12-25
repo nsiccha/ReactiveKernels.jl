@@ -473,3 +473,29 @@ end
         @test kept(y) == plain(y)
     end
 end
+
+# In its arm `kv_stop` is another function, which returns.
+kv_pair(v) = (nothing, 2)
+@kernel kv_by_its_own_name(y::Vector{Float64}) = lp = begin
+    kept = zeros(Float64, length(y))
+    s = 0.0
+    for k in 1:length(y)
+        v = y[k]
+        (c, w) = if v < 5
+            (nothing, v)
+        else
+            kv_stop = kv_pair
+            kv_stop(v)
+        end
+        kept[k] = w * v
+        s = s + kept[k]
+    end
+    s
+end
+@testset "an arm whose function has the name of one that never returns" begin
+    plain = prepare(kv_by_its_own_name; want = :lp)
+    for y in (Float64[], [1.0, 2.0], [1.0, 6.0, 2.0], [6.0, 7.0])
+        kept = prepare_nonallocating(kv_by_its_own_name, y; want = :lp)
+        @test kept(y) === plain(y) === sum(v < 5 ? v * v : 2v for v in y; init = 0.0)
+    end
+end

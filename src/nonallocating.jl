@@ -1529,6 +1529,8 @@ function _nonalloc_throws(ctx::_FusedDecomposition, ex)
     final isa Expr && final.head === :call && !isempty(final.args) || return false
     callee = final.args[1]
     callee isa Symbol && haskey(ctx.argmap, callee) && return false
+    # A name that the arm itself sets hides the function of the module.
+    callee in _nonalloc_mentions!(Set{Symbol}(), Expr(:block, lines[1]...)) && return false
     resolved = _nonalloc_resolve_function(ctx.mod, callee)
     resolved === nothing && return false
     any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), final.args) && return false
