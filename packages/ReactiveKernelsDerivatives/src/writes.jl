@@ -8,11 +8,11 @@ const WRITES_FIRST = Set{Any}(Any[setindex!, setproperty!, Core.setfield!, copyt
 """
 Which of its operands `f`, one of `WRITES_FIRST`, may write into. Four of them may be
 handed a function before it, as in `sum!(abs, r, A)`. Where the type leaves open whether
-the first operand is one, each may be written into.
+the first operand is one, or which, each may be written into.
 """
 function written_by(f, types)
     f in (sum!, prod!, get!, merge!) && length(types) > 2 || return 2:2
-    types[2] <: Union{Function,Type} ? (3:3) :
+    types[2] <: Union{Function,Type} && isconcretetype(types[2]) ? (3:3) :
         typeintersect(types[2], Union{Function,Type}) === Union{} ? (2:2) : 2:length(types)
 end
 # Functions of Julia's whose result is a new array. What it holds is not new.
@@ -62,8 +62,8 @@ writing, and so does a function that is not known.
 Not found are writes by a method that the author adds to one of Julia's functions which
 only read, such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it,
 as `sum` and `sort` do; by a function that is not known and stands in one list with
-the array; by a pointer made from a whole number; of bytes through an `IOBuffer` over
-the array; and by `Core.eval`.
+the array, or holds it; by a pointer made from a whole number; of bytes through an
+`IOBuffer` over the array; and by `Core.eval`.
 """
 function writes_into_operands(sig)
     types = Any[sig.parameters...]

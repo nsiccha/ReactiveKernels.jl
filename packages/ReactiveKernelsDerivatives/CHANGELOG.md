@@ -21,7 +21,8 @@
   late, is a write by a method of your own for one of Julia's functions that only read,
   such as `iterate`, `show`, `isless` or `getindex`, where Julia's code calls it, as
   `sum` and `sort` do. Not found either are a write by a function that is not known and
-  stands in one list with the array, a write through a pointer made from a whole
+  stands in one list with the array, or that holds the array and comes out of a list,
+  as in `sum(fs[1], y)`; a write through a pointer made from a whole
   number, one of bytes through an `IOBuffer` over the array, and one by `Core.eval`.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a

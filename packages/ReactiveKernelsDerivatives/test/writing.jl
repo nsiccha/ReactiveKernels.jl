@@ -182,6 +182,9 @@ const WRITES = [
     (x, v) -> (sum!(abs, x, [v v; v v]; init = true); 0.0), (x, v) -> (sum!(abs, view(x, 1:2), [v v; v v]); 0.0),
     (x, v) -> (sum!(FACTORS[].functions[1], x, [v v; v v]); 0.0),
     (x, v) -> (d = Dict{Int,Vector{Float64}}(); get!(() -> x, d, 2); d[2][1] = v; 0.0),
+    # That function writes, and out of a list its type is not known.
+    (x, v) -> (fs = Function[a -> (x[1] = a; a)]; r = zeros(1); sum!(fs[1], r, [v v]); 0.0), (x, v) -> (fs = Function[a -> (x[1] = a; a)]; r = ones(1); prod!(fs[1], r, [v v]); 0.0),
+    (x, v) -> (fs = Function[() -> (x[1] = v; 0.0)]; d = Dict{Int,Float64}(); get!(fs[1], d, 2); 0.0),
     (x, v) -> (d = Dict(1 => x); merge!((a, b) -> (a[1] = v; a), d, Dict(1 => [v])); 0.0),
     (x, v) -> (map(|>, (x,), MINE); 0.0), (x, v) -> (foldl(|>, MINE; init = x); 0.0),
     (x, v) -> (NAMED[:a](x, v); 0.0), (x, v) -> Called(put_one)(x, v), (x, v) -> (Base.invokelatest(NAMED[:a], x, v); 0.0),
@@ -239,4 +242,5 @@ Base.size(b::Backed) = size(b.a)
 Base.getindex(b::Backed, k::Int) = (b.a[k] = 0.0; 1.0)
 const LET_THROUGH = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(string(Shown(x))),
     isless = (x, v) -> length(sort([Ranked(x), Ranked(x)])), getindex = (x, v) -> sum(Backed(x)),
+    out_of_an_own_list = (x, v) -> sum(Function[a -> (x[1] = a; a)][1], [v]),
     in_one_list = (x, v) -> (foldl(|>, Any[x, OPEN[].vector[1]]); 0.0))
