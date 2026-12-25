@@ -676,6 +676,13 @@ end
     v = [x, y]
     result = sum([arg_scaled(t; s = y) + arg_optional(t) for t in v])
 end
+# The cells of a `plate` in an arm call the child only when the arm runs.
+@kernel args_lazy_plate(x::Float64, y::Float64) = begin
+    v = [x, y]
+    result = x > 0 ? sum(plate(v) do t
+        arg_scaled(t; s = y) + arg_optional(t)
+    end) : arg_scaled(y; s = 3.0)
+end
 # The function of a `do` block is the first argument.
 @kernel arg_applied(f, x; s = 2.0) = begin
     out = s * f(x)
@@ -722,6 +729,8 @@ const ARGUMENT_CASES = (
     (:args_arm, args_arm, (x, y) -> x > 0 ? x * y : 2(y + 1)^2,
      (x, y) -> x > 0 ? (y, x) : (0.0, 4(y + 1))),
     (:args_loop, args_loop, (x, y) -> (x + y) * (y + 3), (x, y) -> (y + 3, x + 2y + 3)),
+    (:args_lazy_plate, args_lazy_plate, (x, y) -> x > 0 ? (x + y) * (y + 3) : 3y,
+     (x, y) -> x > 0 ? (y + 3, x + 2y + 3) : (0.0, 3.0)),
     (:args_do, args_do, (x, y) -> y * (x * y + 1) + 2(x + y),
      (x, y) -> (y^2 + 2, 2x * y + 3)),
     (:args_scan, args_scan, (x, y) -> 10x + 5y, (x, y) -> (10.0, 5.0)),
