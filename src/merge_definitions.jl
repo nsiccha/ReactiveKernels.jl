@@ -204,8 +204,19 @@ function _kernel_check_definitions(graph::Graph, @nospecialize(specs::Tuple), pl
     isempty(clashes) && return nothing
     shown(name) = name === _KERNEL_RETURN_PORT ? "the unnamed result" : string("`", name, "`")
     lines = map(clashes) do (name, q, p)
-        string(shown(name), " is ", _kernel_definition_text(specs[q], name), " in the ", _ordinal(q),
-               " kernel and ", _kernel_definition_text(specs[p], name), " in the ", _ordinal(p))
+        one, other = _kernel_definition_text(specs[q], name), _kernel_definition_text(specs[p], name)
+        note = ""
+        if one == other
+            # Two statements that read the same with their dotted operators written
+            # by hand. Show the calls as they are recorded, which tells them apart.
+            recorded = (_kernel_definition_text(specs[q], name, false),
+                        _kernel_definition_text(specs[p], name, false))
+            if recorded[1] != recorded[2]
+                (one, other), note = recorded, _DOTTED_CALL_NOTE
+            end
+        end
+        string(shown(name), " is ", one, " in the ", _ordinal(q), " kernel and ", other,
+               " in the ", _ordinal(p), note)
     end
     names = unique(first.(clashes))
     throw(ArgumentError(string(
@@ -233,14 +244,42 @@ function _kernel_other_names(spec::KernelSpec, name::Symbol)
     Symbol[other for (other, v) in ports if other !== name && canon_id(graph, v.id) == id]
 end
 
-function _kernel_definition_text(spec::KernelSpec, name::Symbol)
+# `dots` says whether a dotted call of an operator is shown as the operator
+# written by hand (`_display_expr`).
+function _kernel_definition_text(spec::KernelSpec, name::Symbol, dots::Bool = true)
     graph = getfield(spec, :graph)
     definers = _kernel_definers(spec, name)
     source = isempty(definers) ? _NO_KERNEL_SOURCE : graph.recipes[first(definers)].source
-    source === _NO_KERNEL_SOURCE || return string("`", _kernel_shown_statement(source), "`")
+    source === _NO_KERNEL_SOURCE || return string("`", _display_expr(source, dots), "`")
     others = sort!(_kernel_other_names(spec, name))
     isempty(others) ? "computed" : string("`", first(others), "`")
 end
+
+const _DOTTED_CALL_NOTE = string(
+    " (`@.` writes `a + b + c` as `(+).(a, b, c)`, one call of `+` with three operands; ",
+    "`a .+ b .+ c` calls it twice)")
+
+# Two spellings of one statement. `@.` writes `a + b` as `(+).(a, b)`, a call of
+# `+` with a dot, and by hand it is `a .+ b`. Julia lowers both to the same code,
+# so the comparison reads them as one. An operator with more operands stays as it
+# is: `(+).(a, b, c)` calls `+` once with three operands, `a .+ b .+ c` calls it
+# twice, and a type may define the two differently. So does everything inside a
+# quote or another macro's call, where the expression is a value that a program
+# can tell apart.
+_kernel_one_spelling(x) = x
+function _kernel_one_spelling(ex::Expr)
+    ex.head in (:quote, :inert, :macrocall) && return ex
+    args = Any[_kernel_one_spelling(arg) for arg in ex.args]
+    if ex.head === :. && length(args) == 2 && args[2] isa Expr && args[2].head === :tuple &&
+            length(args[2].args) == 2
+        dotted = _dotted_operator(args[1], args[2].args)
+        dotted === nothing || return Expr(:call, dotted, args[2].args...)
+    end
+    Expr(ex.head, args...)
+end
+
+_kernel_same_source(a, b) =
+    _kernel_one_spelling(_lane_strip_lines(a)) == _kernel_one_spelling(_lane_strip_lines(b))
 
 # Whether two recipes of one graph that structural CSE keeps apart are written
 # the same: equal source in one module, over equal captured values and equal
@@ -249,7 +288,7 @@ end
 # asks only whether the two kernels say the same.
 function _kernel_same_recipe(graph::Graph, a::Recipe, b::Recipe)
     length(a.inputs) == length(b.inputs) && length(a.outputs) == length(b.outputs) &&
-        _lane_strip_lines(a.source) == _lane_strip_lines(b.source) &&
+        _kernel_same_source(a.source, b.source) &&
         _kernel_same_operation(a.op, b.op) &&
         all(_kernel_same_value(graph, u, v) for (u, v) in zip(a.inputs, b.inputs))
 end
@@ -290,7 +329,7 @@ function _kernel_same_cell(a::Plan, b::Plan)
     partner = Dict{ValueId,ValueId}(u.id => v.id for (u, v) in zip(a.have, b.have))
     for (r, s) in zip(a.recipes, b.recipes)
         length(r.inputs) == length(s.inputs) && length(r.outputs) == length(s.outputs) &&
-            _lane_strip_lines(r.source) == _lane_strip_lines(s.source) &&
+            _kernel_same_source(r.source, s.source) &&
             _kernel_same_operation(r.op, s.op) &&
             all(get(partner, u.id, nothing) == v.id for (u, v) in zip(r.inputs, s.inputs)) ||
             return false
