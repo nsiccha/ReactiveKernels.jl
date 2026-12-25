@@ -244,6 +244,7 @@ function entry_rule!(w::Sweep, s::Statement, c)
         is_active(b, y) && hand_entries!(w, s, y, over_entries!(b, ifelse, condition, nought, c))
         return
     end
+    s.f === in_each && return hand_entries!(w, s, s.args[2], c)
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
     rule, partials = rule_of(s)

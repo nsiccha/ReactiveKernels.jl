@@ -51,6 +51,8 @@ search through the whole repository, and results that differed from Julia's.
   - Grouped rows were counted wrongly if their declared element type cannot hold the
     count.
   - One cell's read of a `reshape` did not check the length.
+  - `@plate for` over arrays of different types allocated on every call and had no
+    JavaScript form, because the check of their indices was not type stable.
   - A Boolean mask in `touch!` marked entries 0 and 1 instead of the selected ones.
   - A condition with a side effect, such as one that counts its calls, ran once for
     a whole summed plate if it read only shared values. So did one that reads what

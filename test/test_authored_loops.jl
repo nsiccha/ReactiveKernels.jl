@@ -119,6 +119,14 @@ end
     return tot
 end
 
+# Two arrays of different types at the loop index.
+@kernel _loop_mixed(y::Vector{Float64}, group::Vector{Int}, effect::Vector{Float64}) = begin
+    @plate for i in eachindex(y)
+        r[i] = y[i] - effect[group[i]]
+    end
+    return r
+end
+
 # A loop over a domain that is not the arrays' own iterator: the domain is a
 # plate argument, checked against every array read at the index.
 @kernel _loop_range(y, mu, n) = begin
@@ -224,6 +232,9 @@ end
           [2, 0, 1]
 
     @test prepare(_loop_range)([1.0, 2.0], [0.5, 1.0], 2) == [0.5, 1.0]
+    # The check of the loop's indices keeps the type of each array.
+    @test prepare(_loop_mixed; type_stability = :error)([1.0, 2.0], [2, 1], [0.5, 0.25]) == [0.75, 1.5]
+    @test_throws DimensionMismatch prepare(_loop_mixed)([1.0, 2.0], [2], [0.5, 0.25])
     # Rejected data: an array read at the loop index has the loop's indices; a
     # Julia loop would raise `BoundsError`, and a zipped singleton must not be
     # repeated across the domain instead.
