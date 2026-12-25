@@ -104,9 +104,19 @@ const _Real32 = Union{Float32,Float64}
 # number and its largest are those of 32 bits. A guard such as
 # `abs(c) >= floatmin(c)`, which the lowering of a summed plate puts in front of
 # a shared factor, then asks on the device what it asks in Julia; the 64-bit
-# numbers themselves are ones that 32 bits cannot hold.
+# numbers themselves are ones that 32 bits cannot hold. The largest pair is in
+# `pairs.jl`.
 @on_gpu Base.floatmin(::Type{Float64}) = Float64(floatmin(Float32))
-@on_gpu Base.floatmax(::Type{Float64}) = Float64(floatmax(Float32))
+@in_singles Base.floatmax(::Type{Float64}) = Float64(floatmax(Float32))
+# A device takes a number below the smallest normal one for 0, where Julia keeps some
+# of its digits. The check of a summed plate's sum of squares rests on those digits
+# (`_plate_square_sum_usable` in `summed_plate_factors.jl`), so here it asks for more.
+# Each square that became 0 was below 2^-126. From 2^-100 a cell on, all of them
+# together are less than a quarter of the last digit of the sum.
+@on_gpu @inline _plate_square_sum_usable(partial::Float32, count, term::Float32, factor::Float32) =
+    isfinite(partial) && partial >= count * 7.888609f-31
+@in_singles @inline _plate_square_sum_usable(partial::Float64, count, term::Float64, factor::Float64) =
+    isfinite(partial) && partial >= count * 0x1p-100
 @in_singles Base.exp(x::T) where {T<:_Real32} = Builtin{:exp}()(x)
 @in_singles Base.exp2(x::T) where {T<:_Real32} = Builtin{:exp2}()(x)
 @in_singles Base.exp10(x::T) where {T<:_Real32} = Builtin{:pow}()(T(10), x)

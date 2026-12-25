@@ -47,7 +47,10 @@ search through the whole repository, and results that differed from Julia's.
 - **Changed:** for `wgsl_source`, `floatmin` and `floatmax` of a number are those of
   32 bits, as every number is on the device. The 64-bit ones were refused as numbers
   that 32 bits cannot hold. The lowering of a summed plate whose cells share a factor
-  asks for the smallest normal number, so such a plate needs this to print.
+  asks for the smallest normal number, so such a plate needs this to print. A device
+  takes a number below that one for 0, so the squares of a plate's cells are added up
+  apart from a shared scale only where their sum is large enough for the lost ones not
+  to show: from 2^-100 a cell on, and 2^-74 with `pairs = true`.
 - **Fixed:** these gave another value than Julia, or none.
   - A plate over `enumerate(x)` or `zip(a, b)` read its first element in every cell.
   - `plate(spec; batched, reduce)` with `:*`, `:max` or `:min` started from 0.

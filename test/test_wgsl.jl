@@ -890,8 +890,8 @@ end
 @testset "wgsl_source: the smallest normal number and the largest are those of 32 bits" begin
     x = [0.3, -2.0, 0.0, 4.5]
     smallest, largest = string(floatmin(Float32), "f"), string(floatmax(Float32), "f")
-    for want in ((:total,), (:kept,), (:total, :kept))
-        source = wgsl_source(wgsl_limits, x, 0.5; want)
+    for want in ((:total,), (:kept,), (:total, :kept)), pairs in (false, true)
+        source = wgsl_source(wgsl_limits, x, 0.5; want, pairs)
         @test occursin(smallest, source.shader)
         @test occursin(largest, source.shader) == (:kept in want)
         # No number that only 64 bits hold.
@@ -899,6 +899,23 @@ end
     end
     kernel = prepare(wgsl_limits; want = (:total, :kept))
     @test kernel(x, 0.5) == (sum(x .* 0.5), x)
+end
+# The cells share the scale, so Julia may add up the squares of `r` alone and divide once,
+# where their sum is a normal number. A device takes a square below 2^-126 for 0, so there
+# the sum has to be larger for that (`_plate_square_sum_usable` in `storage.jl`).
+@kernel wgsl_squares(r::Vector{Float64}, s::Float64) = begin
+    cells = plate(eachindex(r)) do i
+        z::Float64 = (r[i] / s)^2
+    end
+    total::Float64 = sum(cells)
+end
+@testset "wgsl_precision: a square that a device takes for 0 is not lost from a plate's sum" begin
+    # The first square is 1e-38, below the smallest normal number of 32 bits, and the sum is 3.56.
+    for pairs in (false, true), (r, s) in (([1.0e-19, 1.6e-19], 1.0e-19), ([0.3, -1.2], 0.7))
+        report = wgsl_precision(wgsl_squares, (r, s); want = :total, pairs)
+        @test only(report.results).relative < 1e-5
+    end
+    @test prepare(wgsl_squares; want = :total)([1.0e-19, 1.6e-19], 1.0e-19) ≈ 3.56
 end
 
 # Records and tuples per cell, that stand in the item's storage: of a comprehension and of
