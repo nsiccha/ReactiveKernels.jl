@@ -379,6 +379,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_loop_checks.jl",
     "test_jax_gathered_checks.jl",
     "test_jax_loop_exits.jl",
+    "test_jax_triton.jl",
     "test_loop_variables.jl",
     "test_jax_collection_loops.jl",
     "test_jax_independent_maps.jl",

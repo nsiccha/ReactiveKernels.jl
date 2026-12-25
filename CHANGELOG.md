@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.323
+
+- **Fixed, speed:** on a GPU with JAX 0.12.2 or later, which has no Pallas Triton backend, a module
+  of `jax_source` runs its `rk_ode_rk45_tol` solves one by one again, and a loop with an early exit
+  in one kernel. The module writes its kernels as Triton functions, and the package
+  [jax-triton](https://pypi.org/project/jax-triton/) runs them:
+  `pip install jax-triton triton`. Without it the solves use Diffrax, with a warning, and the loops
+  are XLA's. For 24 plate cells and 64 chains a gradient took 42 ms in Diffrax and takes 11 with
+  2 states, 134 and 43 with 5 (RTX 5060 Ti), as fast as with JAX 0.12.1. Compiling takes longer:
+  the first call of the 5-state gradient took 6 s and takes 31. A loop of 4,000 steps took 38 ms
+  and takes 0.9. Export a module again to get this. Older versions of JAX keep Pallas.
+
 ## 0.2.322
 
 - Fixed a wrong result without a message: a `plate` in a `begin` block read a name that the
