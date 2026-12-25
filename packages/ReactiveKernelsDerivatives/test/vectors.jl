@@ -631,6 +631,15 @@ fill_it(w, t) = (w .= t; sum(w))
         s + sum(w)
     end
 end
+# The same with a function whose source is recorded, `w .= t` as it is written.
+ReactiveKernels.@traceable fill_recorded(w, t) = (w .= t; sum(w))
+@kernel filled_by_a_recorded_function(q::V) = begin
+    lp::Float64 = begin
+        w = zeros(2)
+        s = fill_recorded(w, q[1])
+        s + sum(w)
+    end
+end
 
 # A column and a row of an active matrix, outside of any loop.
 @kernel columns_and_rows(q::M, y::V) = begin
@@ -795,5 +804,7 @@ end
     @test occursin("anew in every pass", message(VK.in_a_loop))
     @test message(VK.grows) != "nothing"
     @test occursin("a write into `a`", message(VK.writes_into_the_start))
-    @test occursin("writes into an array it is given", message(VK.filled_by_a_function))
+    for kernel in (VK.filled_by_a_function, VK.filled_by_a_recorded_function)
+        @test occursin("writes into an array it is given", message(kernel))
+    end
 end
