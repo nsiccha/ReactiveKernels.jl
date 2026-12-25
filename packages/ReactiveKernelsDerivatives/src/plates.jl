@@ -173,20 +173,22 @@ const SAFE_IN_ALL_CELLS = Set{Any}(Any[+, -, *, /, abs, <, <=, >, >=, ==, !=, !,
     isnan, isinf, isfinite, iszero, isone, in_each])
 
 "A branch that each cell decides for itself."
-function choice_in_cells!(b::Builder, s::Scope, condition::Each, yes, no)
+function choice_in_cells!(b::Builder, s::Scope, condition::Each, yes, no; value::Bool)
+    here = "an `if` that each cell of a plate decides for itself"
+    value || refuse(here)
     before = length(b.steps)
+    assigned = Set{Symbol}()
     results = map((yes, no)) do ex
         inside = copy(s)
         result = lower!(b, inside, ex)
-        for (name, value) in inside.names
-            haskey(s.names, name) && s.names[name] === value || (s.names[name] = SET_IN_BRANCH)
-        end
+        union!(assigned, n for (n, a) in inside.names if get(s.names, n, NOT_SET) !== a)
         result
     end
     # Both sides run for every cell. For a value that carries no gradient that is
     # the same; else what the side not taken does to the gradient would count.
-    any(a -> is_active(b, a), results) && refuse("an `if` that each cell of a plate decides for itself")
+    any(a -> is_active(b, a), results) && refuse(here)
     all(s -> s isa Statement && s.f in SAFE_IN_ALL_CELLS, @view b.steps[before+1:end]) ||
-        refuse("an `if` that each cell of a plate decides for itself, with a side that may throw")
+        refuse(here, ", with a side that may throw")
+    foreach(n -> s.names[n] = Unreadable(string("is set in ", here)), assigned)
     call_in_cells!(b, ifelse, GlobalRef(Base, :ifelse), Any[condition, results...])
 end

@@ -293,6 +293,12 @@ end
     r = A * B * q
     lp = sum(r .* r)
 end
+@kernel takes_any(q, k) = begin
+    lp = sum(q .* k .* k)
+end
+@kernel takes_several(q::AbstractVector{<:Real}, k::AbstractVector{<:Real}) = begin
+    lp = sum(q .* k .* k)
+end
 @kernel quadratic_form(q::Vector{Float64}, A::Matrix{Float64}) = begin
     lp = -0.5 * q' * A * q
 end
@@ -304,7 +310,8 @@ end
     @test slope(tuple_as_data, [0.3], [0.5]) == [3.0]
     @test prepare(gradient_kernel(set_in_a_let; active = :q))([0.3]) == (0.6, [2.0])
     @test slope(local_to_a_let, [-0.4, 0.3]) ≈ [0.3, -0.4]
-    @test_throws "`scale` is assigned inside a branch" gradient_kernel(set_in_a_branch; active = :q)
+    @test prepare(gradient_kernel(set_in_a_branch; active = :q))([0.5, 3.0], true) == (1.5, [3.0, 0.5])
+    @test prepare(gradient_kernel(set_in_a_branch; active = :q))([0.5, 3.0], false) == (3.0, [6.0, 1.0])
     _, x_bar, y_bar = prepare(gradient_kernel(two_inputs; active = (:x, :y)))([1.0, 2.0], [3.0, 4.0])
     @test x_bar == y_bar == [8.0, 12.0] && x_bar !== y_bar
     rec = (; y = [1.0, 2.0])
@@ -329,6 +336,17 @@ end
     end
     @test of(angle_to_count, Int32, [1.0], Int32(50_000)) ≈ [50_000 / (1 + 50_000.0^2)]
     @test slope(large_constants, [0.5, 1.0]) ≈ [1e27, 1e27]
+    # A gradient is right for the types it was written for, and takes no others.
+    for (kernel, types) in ((takes_any, (; q = Vector{Float64}, k = Vector{Float64})), (takes_several, (;)))
+        written = prepare(gradient_kernel(kernel; active = :q, types))
+        @test written([0.5, 1.0], [2.0, 3.0]) == (11.0, [4.0, 9.0])
+        @test_throws MethodError written([0.5, 1.0], Int32[50_000, 3])
+        @test_throws MethodError written(Float32[0.5, 1.0], [2.0, 3.0])
+    end
+    counted = prepare(gradient_kernel(takes_several; active = :q, types = (; k = Vector{Int32})); want = :q_bar)
+    @test counted([0.5, 1.0], Int32[2, 3]) == [4.0, 9.0]
+    @test_throws "`types` gives" gradient_kernel(takes_several; active = :q, types = (; k = Vector{<:Real}))
+    @test_throws "`types` gives" gradient_kernel(counts_as_data; active = :q, types = (; k = Vector{Float64}))
     # Products with a vector from the right: no product of two matrices is made.
     A, B = [sin(i + 2j) for i in 1:120, j in 1:120], [cos(i * j) for i in 1:120, j in 1:120]
     q = sin.(1.0:120)

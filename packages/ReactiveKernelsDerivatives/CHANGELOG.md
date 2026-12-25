@@ -6,6 +6,11 @@
   that compute with numbers, read outer numbers and arrays by an index of their own
   (`effect[group[i]]`), and share work. A cell's own lazy branch, an entry of a
   matrix, a plate inside a cell and rows are refused.
+- The kernel of a gradient takes exactly the input types its gradient was written
+  for, and throws for others. Before, a call with other element types ran a
+  gradient written for different ones. An input declared for several types, such as
+  `AbstractVector{Float64}`, is taken as `Vector{Float64}` unless `types` says
+  otherwise.
 
 ## 0.1.1
 
