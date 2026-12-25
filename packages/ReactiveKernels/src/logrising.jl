@@ -264,8 +264,11 @@ end
 
 # A literal difference can lose the increment on either side of the product
 # cutoff. Go through the shared graph for these shapes, also on the reverse path.
+# A fractional count is among them: the graph takes the differenced Stirling
+# expansion for it, which holds for every count. `_logrising_stirling_domain`
+# holds the whole counts of `_logrising_large_domain` too.
 @_record_source function _gamma_increment_fallback(f::F, a, m, count_first, reverse) where {F}
-    if _logrising_large_domain(a, m)
+    if _logrising_stirling_domain(a, m)
         step = _rk_logrising(a, m)
         return reverse ? zero(step) - step : step
     end
