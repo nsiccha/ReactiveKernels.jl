@@ -323,6 +323,8 @@ end
         writes(f, Writing.Numbers, Float64) && println("refused without need: ", k, " in line ", first(methods(f)).line, ", ", why(f))
         @test !writes(f, Writing.Numbers, Float64)
     end
+    foreach(f -> (h = Writing.Holder([0.5, 0.25]); f(h, 1.0); @test h.a != [0.5, 0.25] && writes(f, Writing.Holder, Float64)), Writing.WRITES_INTO_OWN)
+    foreach(f -> @test(f(Writing.Holder([0.5, 0.25]), 1.0) isa Float64 && !writes(f, Writing.Holder, Float64)), Writing.LEAVES_OWN)
     # These write by a way that the check cannot follow, so what it does not know is refused.
     for (name, f) in pairs(Writing.NOT_KNOWN)
         x = [0.5, 0.25]

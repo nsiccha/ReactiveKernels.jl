@@ -33,11 +33,13 @@ only_numbers_in(T) = T <: AbstractArray && isbitstype(eltype(T))
 # These call a function they are handed with the entries of an array, not with the array.
 const CALLS_WITH_ENTRIES = Set{Any}(Any[map, foreach, sum, prod, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr, filter, any, all,
     count, findall, findfirst, findlast, maximum, minimum, extrema, argmax, argmin, accumulate, broadcast, Base.broadcasted, Base.Generator])
+# With these Julia makes a closure, from 1.12 on, where it was `typeof` before.
+const TYPE_OF_CAPTURED = known_names(Core, (:_typeof_captured_variable, :Typeof))
 # These call nothing that they are handed.
 const NEVER_CALLS = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, /, \, ^, ==, !=, <, <=, >, >=, isless, isequal, max, min, muladd, copy,
     deepcopy, collect, similar, zeros, ones, fill, trues, falses, vcat, hcat, cat, repeat, Base.vect, Base.materialize, iterate,
     Base.indexed_iterate, first, last, zero, one, oneunit, eltype, isempty, in, dot, convert, oftype, promote, vec, reshape, view,
-    adjoint, transpose, zip, enumerate, haskey, string, throw])
+    adjoint, transpose, zip, enumerate, haskey, string, throw, Base.structdiff], TYPE_OF_CAPTURED)
 # All of Julia's functions that write into nothing they are handed. A function that they
 # are handed may, and is asked by itself. Julia proves many of these too, but not on every
 # version, and nothing that makes an array.
@@ -52,7 +54,6 @@ const ONLY_READS = union(NEVER_CALLS, CALLS_WITH_ENTRIES, MAKES_NEW,
     known_names(Base.Broadcast, (:broadcastable, :combine_axes, :broadcast_axes, :broadcast_shape, :instantiate)),
     known_names(Base.Iterators, (:map, :filter, :product, :flatten, :partition, :take, :drop, :reverse)),
     # These call what they are handed, or hand it back.
-    known_names(Core, (:_typeof_captured_variable,)),
     known_names(Base, (:|>, :ntuple, :invokelatest, :afoldl, :identity, :ifelse, :something, :coalesce)),
     # Numbers. Some take a matrix, and give a new one.
     known_names(Base, (:abs, :abs2, :sign, :signbit, :copysign, :flipsign, :exp, :exp2, :exp10, :expm1, :log, :log2, :log10, :log1p, :sqrt,
@@ -109,8 +110,10 @@ end
 is_called(T::Union) = all(is_called, Base.uniontypes(T))
 is_called(T) = T isa Type && !(T <: Function) && of_the_author(T) && !isempty(Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter()))
 # These look at what stands there, and call no method of the author's for it.
-const LOOKS_ONLY = union(ONLY_LOOKS, Any[tuple])
-const LOOKS_INTO_JULIAS = Set{Any}(Any[getindex, iterate, Base.indexed_iterate, length, size, axes, eachindex, firstindex, lastindex, first, last])
+const LOOKS_ONLY = union(ONLY_LOOKS, Any[tuple, identity, ifelse], TYPE_OF_CAPTURED)
+# The last ones take keywords apart.
+const LOOKS_INTO_JULIAS = Set{Any}(Any[getindex, iterate, Base.indexed_iterate, length, size, axes, eachindex, firstindex, lastindex, first, last,
+    keys, values, pairs, isempty, haskey, Base.structdiff])
 calls_nothing_own(f, types) = f in LOOKS_ONLY || is_harmless(f) || f === Base.vect || f isa Type && f <: Union{Tuple,NamedTuple,Base.RefValue,Exception} ||
     f in LOOKS_INTO_JULIAS && types[2] <: Union{Array,Tuple,NamedTuple} && all(T -> isempty(own_data_in(T)), types[3:end])
 # These call a function that they find among their operands, or in a list that is one.

@@ -278,6 +278,14 @@ const NOT_KNOWN = (iterate = (x, v) -> sum(Steps(x)), show = (x, v) -> length(st
 const NAMED_IN_A_REFUSAL = (iterate = "`sum` an array it is given beside a `Steps`", show = "`string` an array it is given beside a `Shown`",
     getindex = "`sum` an array it is given beside a `Backed`", in_one_list = "a function that is not known", taken_apart = "takes a `Steps` apart",
     by_an_address = "takes the address of an array")
+# The same with an object of an own type, which holds the array, in its place.
+named_put(v; h) = (h.a[1] = v; 0.0)
+named_read(v; h, by = 2.0) = h.a[1] * v * by
+const WRITES_INTO_OWN = [(h, v) -> (h.a[1] = v; 0.0), (h, v) -> sum(k -> (h.a[1] = v; v), 1:2), (h, v) -> sum((h.a[1] = v; v) for k in 1:2), (h, v) -> sum([(h.a[1] = v; v) for k in 1:2]),
+    (h, v) -> named_put(v; h), (h, v) -> (identity(h).a[1] = v; 0.0), (h, v) -> (ifelse(v > 0, h, h).a[1] = v; 0.0), (h, v) -> sum(ntuple(k -> (h.a[1] = v; v), 2))]
+const LEAVES_OWN = [(h, v) -> h.a[1] * v, (h, v) -> sum(k -> h.a[k] * v, 1:2), (h, v) -> sum(h.a[k] * v for k in 1:2), (h, v) -> sum([h.a[k] * v for k in 1:2]),
+    (h, v) -> named_read(v; h), (h, v) -> identity(h).a[1] * v, (h, v) -> ifelse(v > 0, h, h).a[1] * v, (h, v) -> sum(ntuple(k -> h.a[k] * v, 2)),
+    (h, v) -> sum(map([v, v]) do a; a * h.a[1] end), (h, v) -> length(filter(a -> a > h.a[1], [v])) * v, (h, v) -> any(a -> a > h.a[1], (v,)) * v, (h, v) -> sum((a -> a * h.a[1]).([v]))]
 # These only read, and are refused, since it is not known that they do.
 struct Entries
     a::Numbers

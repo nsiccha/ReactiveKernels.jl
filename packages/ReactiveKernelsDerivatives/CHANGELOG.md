@@ -27,7 +27,7 @@
   not known, such as one out of a list, for the address of an array, and for an object
   of an own type that Julia's code is handed beside the array, as in `sum(Steps(x))`,
   since it may call a method of yours that writes. `h.a`, `f.(x)` with an own object
-  `f`, and a closure over such an object are taken.
+  `f`, and a closure over such an object are taken, `h |> f` and `f ∘ g` with one are not.
   A function that fills an array it has made itself, or a copy, is taken; one that does
   so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
   it, as over data. Refused without need are others of Julia's with a `!` into an own
