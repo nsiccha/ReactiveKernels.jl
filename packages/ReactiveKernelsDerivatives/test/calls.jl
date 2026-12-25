@@ -631,6 +631,9 @@ end
     for q in ([1.3, 0.8], [0.6, 2.0]), y in ([1.5, 2.5, -1.0], [4.0, 0.5, 0.25])
         compare(getglobal(Laws.SumsBeforeACall, name), q, y)
     end
+    # The global of the module is one only as long as the array has this name.
+    name === :beside_a_global &&
+        @test occursin("chosen_2", string(code_expr(gradient_kernel(Laws.SumsBeforeACall.beside_a_global; active = :q))))
 end
 # Below all of it: a program that reads a name of ours without a value is never handed out.
 @testset "a gradient that reads what no line assigns is refused" begin
@@ -639,7 +642,7 @@ end
         b = RKD.Builder(Main)
         union!(b.used, names)
         there = Set{Symbol}((:a,))
-        foreach(x -> RKD.only_assigned!(b, there, x), ls)
+        foreach(x -> RKD.only_assigned_line!(b, there, x), ls)
         there
     end
     lost = "which no line before it assigns"
@@ -652,13 +655,17 @@ end
     @test_throws lost lines(:(b = (; x = c)))
     @test_throws lost lines(:(b = f(a; dims = c)))
     @test_throws lost lines(:(b = if a; c = 1; c else 2 end), :(b = c))
+    # A name inside one line has no value in the next, whatever the block it stands in.
+    @test_throws lost lines(:(b = begin c = a; c + 1 end), :(k = c))
+    @test_throws lost lines(:(b = if a; c = 1; c else c = 2; c end), :(k = c))
+    @test_throws lost lines(:(b = begin k = (if a; c = 1 else 2 end); c end))
     @test_throws lost lines(Expr(:for, :(k = 1:3), :(c = k)), :(b = c))
     @test_throws lost lines(Expr(:for, :(k = 1:c), :(b = k)))
     # What has a value, or is no name of ours.
     @test lines(:(b = a), :(c = b)) == Set((:a, :b, :c))
     @test lines(:((b, c) = if a; (1, 2) else (3, 4) end), :(k = b + c)) == Set((:a, :b, :c, :k))
-    @test lines(:(b = if a; c = 1 else c = 2 end), :(k = c)) == Set((:a, :b, :c, :k))
-    @test lines(:(b = 0.0), Expr(:for, :(k = 1:3), :(b = b + a[k]))) == Set((:a, :b))
+    @test lines(:(b = begin k = (if a; c = 1 else c = 2 end); c + k end)) == Set((:a, :b))
+    @test lines(:(b = begin c = 0.0; $(Expr(:for, :(k = 1:3), :(c = c + a[k]))); c end), :(k = b)) == Set((:a, :b, :k))
     @test lines(:(b = f(a.c, y; k = 2)), :(c = (; k = a)), :(k = $(QuoteNode(:k)))) == Set((:a, :b, :c, :k))
 end
 @testset "taking steps back leaves those that stood there, whatever was taken away in between" begin

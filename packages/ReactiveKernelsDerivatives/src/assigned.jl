@@ -4,9 +4,17 @@
 # never means a global on purpose.
 
 """
-Go through the line `x` as it runs. `there` holds the names that have a value by then; a
-read of another name of `b.used` is refused.
+Go through the line `x` of a gradient, and add to `there`, the names that have a value by
+then, what it assigns. Each line becomes a statement of its own in the kernel, so a name
+that is assigned inside its value ends with it.
 """
+function only_assigned_line!(b::Builder, there, x)
+    Meta.isexpr(x, :(=), 2) || return only_assigned!(b, copy(there), x)
+    only_assigned!(b, copy(there), x.args[2])
+    assign!(b, there, x.args[1])
+end
+
+# The same inside a line, as it runs: a read of a name of `b.used` without a value is refused.
 only_assigned!(::Builder, there, x) = nothing
 only_assigned!(b::Builder, there, x::Symbol) =
     x in b.used && !(x in there) && refuse("a line of the gradient reads `", x, "`, which no line before it assigns. ",
