@@ -31,6 +31,12 @@ end
     m = sort(exp.(z))[1] + sum(x -> x^2, z)
     lp = sum(q .* exp.(z)) + m
 end
+# It gives another value each time, as `rand` does.
+const CALLS = Ref(0)
+counted(y) = (CALLS[] += 1; y .* CALLS[])
+@kernel of_the_author(q::V, y::V) = begin
+    lp = sum(q .* counted(y)) + sum(q .* counted(y))
+end
 @kernel three_inputs(x::V, y::V, z::V) = begin
     lp = sum(abs2, (x .+ y) .+ z)
 end
@@ -90,6 +96,10 @@ end
 
 # Kinds of steps that another file adds are left alone until they say otherwise.
 struct UnknownStep end
+@testset "a function of the author keeps each of its calls" begin
+    @test count("counted", steps_of(gradient_kernel(Repeated.of_the_author; active = :q))) == 2
+end
+
 @testset "behind a step that may write, nothing is found again" begin
     D = ReactiveKernelsDerivatives
     b = D.Builder(@__MODULE__)

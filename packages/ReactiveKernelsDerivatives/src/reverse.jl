@@ -56,11 +56,40 @@ function times!(b::Builder, T::Type, c, p)
     p isa Number && p == -1 && return negative!(b, T, c)
     c isa Number && c == -1 && return negative!(b, T, p)
     (minus, c), (other, p) = unsigned(b, c), unsigned(b, p)
-    product = over_entries!(b, *, c, p)
+    product = undone(b, T, c, p)
+    product === nothing && (product = over_entries!(b, *, c, p))
     minus == other ? product : negative!(b, T, product)
 end
+# `(x / y) * y` is `x`, also where `y` is 0 or infinite and the product is `NaN`.
+function undone(b::Builder, T::Type, c, p)
+    for (quotient, y) in ((c, p), (p, c))
+        s = made_by(b, quotient)
+        s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y && return floating!(b, T, s.args[1])
+    end
+    nothing
+end
+# `ifelse.(condition, x, y)` of the reverse with a side that is the number 0, as
+# `(condition, x, y)`. What it is multiplied by goes to the other side alone: a
+# derivative that is infinite where it is not chosen does not make `0 * Inf`.
+function selected(b::Builder, c)
+    s = made_by(b, c)
+    s !== nothing && s.f === ifelse && any(is_zero, s.args[2:3]) ? Tuple(s.args) : nothing
+end
+is_zero(x) = x isa Number && iszero(x)
+function select!(b::Builder, T::Type, condition, x, y)
+    x isa Number && (x = T(x))
+    y isa Number && (y = T(y))
+    x isa Number && y isa Number && x === y ? x : over_entries!(b, ifelse, condition, x, y)
+end
+
 plus!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) + Float64(p))
 function plus!(b::Builder, T::Type, c, p)
+    # The two sides of one `ifelse` meet again.
+    one, two = selected(b, c), selected(b, p)
+    if one !== nothing && two !== nothing && one[1] === two[1]
+        is_zero(one[3]) && is_zero(two[2]) && return select!(b, T, one[1], one[2], two[3])
+        is_zero(one[2]) && is_zero(two[3]) && return select!(b, T, one[1], two[2], one[3])
+    end
     (minus, x), (other, y) = unsigned(b, c), unsigned(b, p)
     other ? (minus ? negative!(b, T, over_entries!(b, +, x, y)) : over_entries!(b, -, x, y)) :
         minus ? over_entries!(b, -, y, x) : over_entries!(b, +, x, y)
@@ -98,6 +127,11 @@ function summed_product!(b::Builder, T::Type, x, y)
             leaves(n, rest) && return times!(b, T, summed_product!(b, T, rest, other), n)
         end
     end
+    # The density often has the sum of the squares already.
+    squares = x === y ? found(b, abs2, Any[x], true) : nothing
+    squares === nothing && x === y && (squares = found(b, ^, Any[x, 2], true))
+    total = squares === nothing ? nothing : found(b, sum, Any[squares], false)
+    total === nothing || return total
     all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, x, y))
 end
 
@@ -166,6 +200,13 @@ end
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
 function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     p isa Number && iszero(p) && return nothing
+    choice = selected(b, c)
+    if choice !== nothing
+        condition, x, y = choice
+        side = scaled!(b, T, is_zero(y) ? x : y, p, rule)
+        return side === nothing ? nothing :
+            is_zero(y) ? select!(b, T, condition, side, y) : select!(b, T, condition, x, side)
+    end
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
     end
@@ -190,6 +231,28 @@ function filled!(b::Builder, x, c)
     over_entries!(b, of_kind, x, c)
 end
 
+same_place(one, other) = isequal(map(atom_key, one), map(atom_key, other))
+
+# Parts for one place, such as `q[2]` read twice, are added up before they go there.
+function by_place(b::Builder, T::Type, entries)
+    places = Tuple{Any,Vector{Any}}[]
+    for (c, index) in entries
+        k = findfirst(((_, other),) -> same_place(other, index), places)
+        k === nothing ? push!(places, (c, index)) : (places[k] = (plus!(b, T, places[k][1], c), index))
+    end
+    places
+end
+
+# An expression for an array of the kind of `x` with the entries of `c` that no
+# other step holds. Arithmetic is written once more, and runs once if nothing
+# else reads `c`.
+function computed_anew(b::Builder, x::Symbol, c)
+    s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
+    s isa Statement && s.dotted && s.f in CHEAP && b.types[c] == b.types[x] ?
+        spelled(b, s, Any[spelled(b, a) for a in s.args]) :
+        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, c))
+end
+
 # What has reached `x`, or `nothing`.
 function total!(w::Sweep, x::Symbol)
     b = w.b
@@ -199,9 +262,8 @@ function total!(w::Sweep, x::Symbol)
     entries === nothing && return sum_
     # One new array of the kind of `x`, then each entry's part added to it, in
     # one expression.
-    new = sum_ === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) :
-        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, sum_))
-    for (c, index) in entries
+    new = sum_ === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) : computed_anew(b, x, sum_)
+    for (c, index) in by_place(b, eltype(b.types[x]), entries)
         new = Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
     end
     name = fresh!(b, string(x, "_bar"))
@@ -236,10 +298,8 @@ function entry_rule!(w::Sweep, s::Statement, c)
     T = eltype(b.types[s.name])
     if s.f === ifelse
         condition, x, y = s.args
-        c isa Number && (c = T(c))
-        nought = c isa Number ? zero(c) : over_entries!(b, zero, c)
-        is_active(b, x) && hand_entries!(w, s, x, over_entries!(b, ifelse, condition, c, nought))
-        is_active(b, y) && hand_entries!(w, s, y, over_entries!(b, ifelse, condition, nought, c))
+        is_active(b, x) && hand_entries!(w, s, x, select!(b, T, condition, c, 0))
+        is_active(b, y) && hand_entries!(w, s, y, select!(b, T, condition, 0, c))
         return
     end
     # `Float64(x)` and its kind keep the value.
