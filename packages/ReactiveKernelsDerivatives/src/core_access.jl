@@ -49,6 +49,24 @@ function recipe_statement(r::Recipe)
 end
 
 """
+    scan_parts(recipe) -> (; plan, have, want, each, shared, includes_init, history)
+
+A scan as its step sees it. The step's inputs `have` are the carried value, one
+entry of each sequence and the shared values, in this order; `each` and `shared`
+say which inputs of `recipe` these come from. The step's results `want` are the
+next carried value and the output.
+"""
+function scan_parts(r::Recipe)
+    op = r.op::RK._AuthoredScanOp
+    plan, whole = op.kernel.plan, typeof(op).parameters[2]
+    history = RK._scan_has_history(op)
+    others = 2:length(r.inputs)-history
+    (; plan, have = [canon_id(plan.graph, v.id) for v in plan.have], want = [canon_id(plan.graph, v.id) for v in plan.want],
+       each = [i for i in others if !(i in whole)], shared = [i for i in others if i in whole],
+       includes_init = RK._scan_includes_init(op), history)
+end
+
+"""
     scalar_partials(f, result, args) -> Vector or nothing
 
 The derivative of `result = f(args...)`, all numbers, in each argument, as

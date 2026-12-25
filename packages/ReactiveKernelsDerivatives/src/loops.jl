@@ -10,11 +10,16 @@ struct Store
     adds::Bool
 end
 
-"`array .+= value`, entry by entry, for an array that the region has made."
+"""
+`array .+= value`, entry by entry, for an array that the region has made. With an
+`index` such as a vector of positions it is added to the entries that this reads.
+"""
 struct StoreAll
     array::Symbol
     value::Any
+    index::Vector{Any}
 end
+StoreAll(array, value) = StoreAll(array, value, Any[])
 
 """
     Loop
@@ -46,12 +51,11 @@ results_of(::Union{Store,StoreAll}) = ()
 results_of(s::Loop) = (s.finals..., (array for (array, _) in s.kept)...)
 results_of(s::Region) = s.names
 
-function count_names!(uses, s::Store)
+function count_names!(uses, s::Union{Store,StoreAll})
     count_names!(uses, s.array)
     count_names!(uses, s.value)
     foreach(a -> count_names!(uses, a), s.index)
 end
-count_names!(uses, s::StoreAll) = (count_names!(uses, s.array); count_names!(uses, s.value))
 function count_names!(uses, s::Loop)
     count_names!(uses, s.passes)
     foreach(a -> count_names!(uses, a), s.seeds)
@@ -302,32 +306,50 @@ Take the steps whose value is the same in every pass out of a loop's body. A
 loop without a pass runs none of them, so one that can throw asks for a pass.
 """
 function leaves_loop!(b::Builder, steps, changing::Set{Symbol}, passes)
-    written, leaving = stored_arrays(steps), Any[]
-    some = nothing
-    is_fixed(s, a) = !(a in changing) && (is_number(atom_type(b, a)) || s.f === getindex && a === s.args[1] && !(a in written))
+    written, some = stored_arrays(steps), nothing
+    is_fixed(a) = !(a in changing) && !(a in written)
     filter!(steps) do s
-        leaves = s isa Statement && !s.dotted && is_number(b.types[s.name]) &&
-            any(f -> f === s.f, (NEVER_THROWS..., MAY_THROW...)) && all(a -> is_fixed(s, a), s.args)
+        # An array made anew in every pass, such as `mu[rows]`, would cost its length each time.
+        leaves = s isa Statement && (is_number(b.types[s.name]) || b.types[s.name] <: Array) && !(s.name in written) &&
+            any(f -> f === s.f, (NEVER_THROWS..., MAY_THROW...)) && all(is_fixed, s.args)
         if !leaves
             union!(changing, results_of(s))
-        elseif any(f -> f === s.f, NEVER_THROWS) || passes isa Int && passes > 0
-            push!(leaving, s)
+        elseif all(a -> is_number(atom_type(b, a)), s.args) && any(f -> f === s.f, NEVER_THROWS) || passes isa Int && passes > 0
+            push!(b.steps, s)
         else
             some === nothing && (some = write!(b, >, passes, 0; base = :some))
-            push!(leaving, only_if!(b, some, s))
+            is_gather(b, s) ? gather!(b, some, s) : push!(b.steps, only_if!(b, some, s))
         end
         !leaves
     end
-    append!(b.steps, leaving)
 end
-"The step `s` where `condition` holds, and 0 for its number elsewhere."
+is_gather(b::Builder, s::Statement) = !s.dotted && s.f === getindex && length(s.args) == 2 &&
+    b.types[s.args[1]] <: Vector{<:Number} && atom_type(b, s.args[2]) <: AbstractVector{<:Integer} && !(atom_type(b, s.args[2]) <: AbstractVector{Bool})
+"""
+The entries `x[index]` of the step `s`, one at a time into an array made with
+`zeros`, which a non-allocating kernel makes once. It is empty unless `condition` holds.
+"""
+function gather!(b::Builder, condition, s::Statement)
+    x, index = s.args
+    n = write!(b, ifelse, condition, write!(b, length, index), 0; base = :n)
+    made = Statement(s.name, zeros, GlobalRef(Base, :zeros), Any[type_name(eltype(b.types[x])), n], false)
+    push!(b.steps, made)
+    b.definitions[s.name] = made
+    loop!(b, n, Symbol[], Any[]) do body, k, _
+        store!(body, s.name, write!(body, getindex, x, write!(body, getindex, index, k)), Any[k])
+        Any[]
+    end
+end
+"The step `s` where `condition` holds, and elsewhere 0 for a number and an empty array for an array."
 function only_if!(b::Builder, condition, s::Statement)
     T, inside = b.types[s.name], fresh!(b, s.name)
     b.types[inside] = T
     s.name in b.active && push!(b.active, inside)
     b.forward && push!(b.own, inside)
     b.definitions[inside] = Statement(inside, s.f, s.ref, s.args, s.dotted)
-    choice = Choice([s.name], condition, Block(Any[b.definitions[inside]], Any[inside]), Block(Any[], Any[zero(T)]))
+    otherwise = nested(b)
+    nought = is_number(T) ? zero(T) : write!(otherwise, zeros, type_name(eltype(T)), (0 for _ in 1:ndims(T))...)
+    choice = Choice([s.name], condition, Block(Any[b.definitions[inside]], Any[inside]), Block(otherwise.steps, Any[nought]))
     made_by!(b, choice)
     choice
 end
@@ -391,12 +413,13 @@ function reads_active(b::Builder, a, seen = Set{Symbol}())
     a in b.active && return true
     s = get(b.definitions, a, nothing)
     s === nothing && return false
-    if s isa Statement && any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex, ndims))
+    if s isa Statement && any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex, ndims, common_length))
         # The size of an array says nothing about its entries.
-        of = first(s.args)
-        made = of isa Symbol ? get(b.definitions, of, nothing) : nothing
-        return made isa Statement && (b.types[of] <: AbstractRange || any(f -> f === made.f, MAKES_ARRAY)) &&
-            any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), made.args)
+        return any(s.args) do of
+            made = of isa Symbol ? get(b.definitions, of, nothing) : nothing
+            made isa Statement && (b.types[of] <: AbstractRange || any(f -> f === made.f, MAKES_ARRAY)) &&
+                any(x -> atom_type(b, x) <: Integer && reads_active(b, x, seen), made.args)
+        end
     end
     s isa Statement && return any(x -> reads_active(b, x, seen), s.args)
     any(x -> haskey(b.types, x) && reads_active(b, x, seen), names_read((s,)))
@@ -478,7 +501,8 @@ end
 lines_of(b::Builder, s::Store, uses, operand, stored) =
     Any[Expr(s.adds ? :(+=) : :(=), Expr(:ref, s.array, map(operand, s.index)...), operand(s.value))]
 lines_of(b::Builder, s::StoreAll, uses, operand, stored) =
-    Any[Expr(:call, GlobalRef(@__MODULE__, :add_all!), s.array, operand(s.value))]
+    Any[isempty(s.index) ? Expr(:call, GlobalRef(@__MODULE__, :add_all!), s.array, operand(s.value)) :
+        Expr(:call, GlobalRef(@__MODULE__, :add_at!), s.array, operand(s.value), map(operand, s.index)...)]
 
 function lines_of(b::Builder, l::Loop, uses, operand, stored)
     lines = Any[Expr(:(=), x, operand(a)) for (x, a) in zip(l.carried, l.seeds)]

@@ -14,6 +14,8 @@ struct Shadows
     passing::Set{Symbol}
     names::Dict{Symbol,Symbol}
     early::Vector{Symbol}
+    # Those whose cotangent went on to what the array was made from.
+    handed_on::Set{Symbol}
 end
 
 """
@@ -42,10 +44,10 @@ shadow!(w::Sweep, x::Symbol) = get(w.inside.shadows.names, x) do
     push!(w.inside.shadows.early, x)
     shadow_name!(w.b, w.inside.shadows, x)
 end
-function new_shadow(b::Builder, shadows::Shadows, x::Symbol)
+sizes_of(T::Type, x::Symbol) = ndims(T) == 1 ? Any[Expr(:call, GlobalRef(Base, :length), x)] :
+    Any[Expr(:call, GlobalRef(Base, :size), x, k) for k in 1:ndims(T)]
+function new_shadow(b::Builder, shadows::Shadows, x::Symbol, sizes = sizes_of(b.types[x], x))
     T = b.types[x]
-    sizes = ndims(T) == 1 ? Any[Expr(:call, GlobalRef(Base, :length), x)] :
-        Any[Expr(:call, GlobalRef(Base, :size), x, k) for k in 1:ndims(T)]
     Written(shadows.names[x], Expr(:call, GlobalRef(Base, :zeros), type_name(eltype(T)), sizes...), true)
 end
 
@@ -76,7 +78,7 @@ function hand_back!(w::Sweep, r::Region)
         union!(passing, s.carried, (s.position,), names_made(s.body.steps))
         each_step(a -> a isa Loop && union!(passing, a.carried, (a.position,), names_made(a.body.steps)), s.body.steps)
     end
-    shadows = Shadows(stored_arrays(r.steps), passing, Dict{Symbol,Symbol}(), Symbol[])
+    shadows = Shadows(stored_arrays(r.steps), passing, Dict{Symbol,Symbol}(), Symbol[], Set{Symbol}())
     forward = copy(r.steps)
     arm = Sweep(nested(b), Inside(shadows, names_made(forward), forward, 0))
     # The gradient of one number is taken for the cotangent 1, together with the
@@ -88,11 +90,27 @@ function hand_back!(w::Sweep, r::Region)
     backwards!(arm, r.steps)
     outside = sort!(unique(Symbol[x for d in (arm.whole, arm.entries, shadows.names) for x in keys(d) if !(x in arm.inside.own)]))
     totals = Any[total!(arm, x) for x in outside]
+    # A cotangent that nothing reads would be missing from the gradient.
+    for x in keys(shadows.names)
+        x in shadows.handed_on || refuse("what the entries of `", x, "` hand back, which would be lost")
+    end
     back = Any[]
     for x in shadows.early
-        at = together ? findfirst(s -> x in results_of(s), forward) : nothing
-        made = new_shadow(b, shadows, x)
-        at !== nothing ? insert!(forward, at + 1, made) : together ? pushfirst!(forward, made) : push!(back, made)
+        at = findfirst(s -> x in results_of(s), forward)
+        if together
+            insert!(forward, at === nothing ? 1 : at + 1, new_shadow(b, shadows, x))
+        elseif at === nothing
+            push!(back, new_shadow(b, shadows, x))
+        else
+            # Its sizes go to the reverse, so that the array need not.
+            sizes = map(sizes_of(b.types[x], x)) do size
+                name = fresh!(b, string(x, "_size"))
+                b.types[name] = Int
+                insert!(forward, at + 1, Written(name, size, false))
+                name
+            end
+            push!(back, new_shadow(b, shadows, x, sizes))
+        end
     end
     append!(back, arm.b.steps)
     names = Symbol[]

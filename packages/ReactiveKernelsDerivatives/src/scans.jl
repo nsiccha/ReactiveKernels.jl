@@ -1,0 +1,44 @@
+# A `scan` is a loop whose step is a kernel of its own: from the carried value and
+# one entry of each sequence it makes the next carried value and an output. It is
+# taken apart into the `Loop` of `loops.jl`, so it has no reverse of its own.
+
+"""
+    scan!(builder, recipe, inputs) -> [output]
+
+The steps of the scan `recipe`. Its sequences must have the same axes, as in the
+scan itself. The array of outputs is as long as they are, and one longer with the
+initial value first when the scan was written with `include_init = true`.
+"""
+function scan!(b::Builder, r::Recipe, inputs)
+    scan = scan_parts(r)
+    scan.history && refuse("a scan that reads all of its earlier outputs")
+    for q in scan.plan.recipes
+        statement = recipe_statement(q)
+        recipe_kind(q) === :ordinary && (statement === nothing || !has_loop(statement.source)) ||
+            refuse("a scan with a loop in its step")
+    end
+    seed, each, shared = first(inputs), inputs[scan.each], inputs[scan.shared]
+    is_number(atom_type(b, seed)) || refuse("a scan that carries a ", atom_type(b, seed))
+    region_of!(b, Any[only_name(r)]) do inner
+        parts = [each_entry!(inner, x) for x in each]
+        passes = length(each) == 1 ? first(only(parts)) : write!(inner, common_length, each...; base = :n)
+        out, before = Ref{Any}(nothing), length(inner.steps)
+        loop!(inner, passes, [:carry], Any[seed]) do body, k, inside
+            # A second attempt starts over.
+            resize!(inner.steps, before)
+            values = Dict{Any,Any}(zip(scan.have, Any[only(inside); [entry(body, k, :x) for (_, entry) in parts]; shared]))
+            foreach(q -> recipe!(body, scan.plan, values, q), scan.plan.recipes)
+            next, output = values[scan.want[1]], values[scan.want[2]]
+            T = atom_type(b, output)
+            is_number(T) || refuse("a scan whose output is a ", T)
+            scan.includes_init && (T = promote_type(T, atom_type(b, seed)))
+            # The array is made before the loop, by the time its entries' type is known.
+            size = scan.includes_init ? write!(inner, +, passes, 1) : passes
+            array = out[] = write!(inner, zeros, type_name(T), size; base = only_name(r))
+            scan.includes_init && store!(inner, array, seed, Any[1])
+            store!(body, array, output, Any[scan.includes_init ? write!(body, +, k, 1) : k])
+            Any[next]
+        end
+        Any[out[]]
+    end
+end

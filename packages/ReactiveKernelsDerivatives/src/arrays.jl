@@ -76,6 +76,9 @@ function add_all!(array::AbstractArray, value::Number)
     nothing
 end
 
+# How many passes a scan over several sequences makes; they must have one length.
+common_length(xs::AbstractVector...) = length(eachindex(xs...))
+
 # What a loop of `passes` passes hands back, `value`: nothing without a pass, also
 # where a factor of `value` is infinite.
 @inline if_any(passes::Integer, value) = passes == 0 ? zero(value) : value

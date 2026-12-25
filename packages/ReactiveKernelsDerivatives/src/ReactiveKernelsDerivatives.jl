@@ -38,6 +38,7 @@ include("lowering.jl")
 include("loops.jl")
 include("reverse.jl")
 include("loops_reverse.jl")
+include("scans.jl")
 include("gradient.jl")
 
 end

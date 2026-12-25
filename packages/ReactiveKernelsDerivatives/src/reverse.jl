@@ -24,11 +24,11 @@ function give!(w::Sweep, x, c)
 end
 function give_entry!(w::Sweep, x, c, index::Vector{Any})
     is_active(w.b, x) || return
-    if is_shadowed(w, x) && all(i -> atom_type(w.b, i) <: Integer, index)
-        push!(w.b.steps, Store(shadow!(w, x), c, index, true))
+    if is_shadowed(w, x)
+        one = all(i -> atom_type(w.b, i) <: Integer, index)
+        push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))
         return
     end
-    w.inside !== nothing && x in w.inside.shadows.written && refuse("a read of several entries of `", x, "`, which a loop writes into")
     push!(get!(Vector{Tuple{Any,Vector{Any}}}, w.entries, x), (c, index))
     nothing
 end
@@ -207,6 +207,7 @@ function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
     if w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+        push!(w.inside.shadows.handed_on, x)
         whole = Any[w.inside.shadows.names[x]; whole]
     end
     sum_ = isempty(whole) ? nothing : foldl((a, c) -> plus!(b, eltype(b.types[x]), a, c), whole)
@@ -227,10 +228,13 @@ function total!(w::Sweep, x::Symbol)
 end
 
 "Run `steps` backwards. The cotangents of their results are in `w` already."
+has_cotangent(w::Sweep, x) = haskey(w.whole, x) || haskey(w.entries, x) ||
+    w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+
 function backwards!(w::Sweep, steps)
     for s in Iterators.reverse(steps)
         if s isa Choice
-            any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
+            any(n -> has_cotangent(w, n), s.names) && hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)

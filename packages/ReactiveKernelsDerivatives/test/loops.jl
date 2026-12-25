@@ -196,6 +196,33 @@ end
     end
 end
 
+# An array that a branch gives, read one entry at a time.
+@kernel branch_before(q::V, y::V, flag::Bool) = begin
+    lp::Float64 = begin
+        x = flag ? 2 .* y : y .* q[1]
+        s = 0.0
+        for t in 1:length(y)
+            s = s * q[2] + sin(x[t])
+        end
+        s
+    end
+end
+
+# Several entries of an array that is written before and after.
+@kernel reads_several(q::V, at::I) = begin
+    lp::Float64 = begin
+        x = zeros(4)
+        for t in 1:length(at)
+            x[at[t]] = q[t]^2 + x[1]
+        end
+        s = sum(abs2, x[at])
+        for t in 1:length(at)
+            x[at[t]] = x[at[t]] * q[t]
+        end
+        s + sum(x)
+    end
+end
+
 # --- whole numbers ---
 
 @kernel counted(theta::Float64, y) = begin
@@ -225,6 +252,47 @@ end
         end
         s
     end
+end
+
+# --- scans ---
+
+@kernel scan_ar1(q::V, z::V, mu::V, rows::I) = begin
+    phi = tanh(q[1])
+    x = scan(z, eachindex(z), Ref(mu), Ref(rows); init = q[2]) do carry, zt, t, mu, rows
+        new = phi * (carry - mu[rows][t]) + exp(q[3]) * zt + mu[rows][t]
+        (new, new)
+    end
+    lp::Float64 = -sum(x .^ 2) / 2
+end
+# The way back reads the gathered `sd[rows]` again.
+@kernel scan_gather(sd::V, z::V, rows::I) = begin
+    x = scan(z, eachindex(z), Ref(sd), Ref(rows); init = 0.0) do carry, zt, t, sd, rows
+        new = 0.5 * carry * sd[rows][t] + zt * sd[rows][t]^2
+        (new, new)
+    end
+    lp::Float64 = -sum(x .^ 2) / 2
+end
+@kernel scan_walk(q::V, z::V) = begin
+    @scan begin
+        x[1] = q[1]
+        for t in 2:length(z)
+            x[t] = x[t-1] + q[2] * z[t]
+        end
+    end
+    lp::Float64 = -sum((x .- z) .^ 2) / 2 + sum(sin.(x))
+end
+@kernel scan_two(q::V, y::V, z::V) = begin
+    x = scan(y, z; init = q[1]) do level, a, b
+        new = q[2] * level^2 + a * b
+        (new, sin(new) - level)
+    end
+    lp::Float64 = sum(x) + sum(x .* y)
+end
+@kernel scan_of_sums(theta::Float64, y) = begin
+    total = scan(y; init = 0.0) do s, yt
+        (s + theta * yt, s)
+    end
+    lp::Float64 = sum(total)
 end
 
 # --- refused ---
@@ -299,6 +367,19 @@ const LOOPS = [
     (LK.in_pairs, :q, n -> (series(n) ./ 2, series(n, 0.3) ./ 2)),
     (LK.loop_in_loop, :q, n -> ([0.3, -0.4, 0.2], series(n))),
     (LK.loop_in_loop, :y, n -> ([0.3, -0.4, 0.2], series(n))),
+    (LK.branch_before, :y, n -> ([0.3, 0.4], series(n), true)),
+    (LK.branch_before, :y, n -> ([0.3, 0.4], series(n), false)),
+    (LK.branch_before, :q, n -> ([0.3, 0.4], series(n), false)),
+    (LK.reads_several, :q, n -> (series(n) ./ 2, [mod1(3i, 4) for i in 1:n])),
+    (LK.scan_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
+    (LK.scan_ar1, :z, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
+    (LK.scan_ar1, :mu, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
+    (LK.scan_gather, :sd, n -> ([0.5, 1.2], series(n), [mod1(i, 2) for i in 1:n])),
+    (LK.scan_gather, :z, n -> ([0.5, 1.2], series(n), [mod1(i, 2) for i in 1:n])),
+    (LK.scan_walk, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.scan_walk, :z, n -> ([0.3, 0.4], series(n))),
+    (LK.scan_two, :q, n -> ([0.3, 0.4], series(n) ./ 2, series(n, 0.3) ./ 2)),
+    (LK.scan_two, :y, n -> ([0.3, 0.4], series(n) ./ 2, series(n, 0.3) ./ 2)),
 ]
 moved_by(x::Number, i, h) = x + h
 moved_by(x::Vector, i, h) = (x = copy(x); x[i] += h; x)
@@ -359,6 +440,19 @@ end
     reference, slopes = ad_value_and_gradient_kernel(LK.single, AutoEnzyme(); active = :q, want = :lp)(q, y)
     @test (value, slope) isa Tuple{Float32,Vector{Float32}}
     @test near(value, reference, 1.0f-5) && near(slope, slopes, 1.0f-5)
+end
+
+@testset "scans: no step, one length, and whole numbers" begin
+    f(kernel, active; types...) = prepare(gradient_kernel(kernel; active, want = :lp, types = (; types...)))
+    none = Float64[]
+    @test f(LK.scan_two, :q)([0.3, 0.4], none, none) == (0.0, [0.0, 0.0])
+    @test f(LK.scan_two, :y)([0.3, 0.4], none, none) == (0.0, none)
+    # The initial value is the only entry.
+    @test f(LK.scan_walk, :q)([0.3, 0.4], [0.5])[2] ≈ [0.2 + cos(0.3), 0.0]
+    # A read that no step makes does not fail.
+    @test f(LK.scan_ar1, :q)([0.3, 0.4, 0.1], none, none, [7]) == (0.0, zeros(3))
+    @test_throws DimensionMismatch f(LK.scan_two, :q)([0.3, 0.4], [1.0, 2.0], [1.0, 2.0, 3.0])
+    @test f(LK.scan_of_sums, :theta; y = Vector{Int32})(0.5, fill(Int32(2)^30, 5)) == (5 * 2.0^30, 10 * 2.0^30)
 end
 
 @testset "loops: the steps are written once, and sums need one loop" begin

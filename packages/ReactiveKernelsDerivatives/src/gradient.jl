@@ -28,8 +28,9 @@ and a vector or a matrix, reads such as `effect[group]`, branches, kernels
 called from the kernel, and `for` loops over a range, `eachindex`, `enumerate`,
 `zip` or a vector. A loop may carry numbers from one pass to the next and write
 into arrays that its statement makes with `zeros`, `ones`, `fill` or `copy`. The
-number of passes is data. A loop whose number of passes depends on `active`, a
-`while` loop, `break`, plates, scans, matrix factorizations and functions
+number of passes is data. So is that of a `scan`, whose carry and output are
+numbers. A loop whose number of passes depends on `active`, a `while` loop,
+`break`, plates, a scan's `history`, matrix factorizations and functions
 without a known derivative raise a [`GradientError`](@ref) that names them. The
 arrays of one elementwise expression must have one size: where Julia would
 repeat an axis of length 1, the kernel throws a `DimensionMismatch`.
@@ -147,6 +148,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
+        elseif recipe_kind(r) === :scan && flows
+            scan!(b, r, inputs)
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
         elseif r.op isa Function
