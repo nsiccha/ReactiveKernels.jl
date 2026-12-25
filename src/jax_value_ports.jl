@@ -58,6 +58,124 @@ function _jax_port_pack_as(ctx, v, layout)
     "(" * v.code * ", jnp.asarray(" * extent * ", dtype=jnp.int64))"
 end
 
+# A local that a branch's arm or a loop's step gives another length leaves it
+# with that length, as a port: its array beside its length. A local whose
+# length stays keeps the one it had, a name from outside, and crosses alone.
+
+# Whether a local has the same lengths in `a` and in `b`, by their code.
+function _jax_same_lengths(a::_PyVal, b::_PyVal)
+    isempty(a.extent) && isempty(b.extent) && return true
+    if _jax_is_tuple(a.T) && _jax_is_tuple(b.T) && fieldcount(a.T) == fieldcount(b.T)
+        return _all_of(1:fieldcount(a.T)) do k
+            _jax_has_lengths(fieldtype(a.T, k)) || return true
+            _jax_same_lengths(_jax_record_field(a, k), _jax_record_field(b, k))
+        end
+    end
+    a.extent == b.extent && (isempty(a.extent) || _jax_padded_axes(a) == _jax_padded_axes(b))
+end
+_jax_has_lengths(@nospecialize(T)) = _jax_is_array(T) || _jax_is_tuple(T)
+
+# The layout of the port that carries the lengths of `v`, a value of the local `n`.
+function _jax_length_layout(ctx, n, v::_PyVal)
+    isempty(v.extent) && return nothing
+    if _jax_is_tuple(v.T)
+        fields = Any[_jax_has_lengths(fieldtype(v.T, k)) ? _jax_length_layout(ctx, n, _jax_record_field(v, k)) : nothing
+                     for k in 1:fieldcount(v.T)]
+        return Tuple(fields)
+    end
+    # A list of rows of numbers: their lengths, or how many rows there are too.
+    rows = _jax_ragged(v.T) && v.T <: Vector && eltype(v.T) <: Vector{<:Number} && !_jax_slots(v)
+    rows && return _jax_group_rows(v) ? :group : :rows
+    axes = _jax_slots(v) || _jax_ragged(v.T) || _jax_tuple_valued(v.T) ? 0 : _jax_padded_axes(v)
+    axes == 0 && _jax_error("`", n, "`, a `", v.T, "`, gets other lengths in a branch or a loop, ",
+                            "which has no JAX translation yet", _jax_where(ctx))
+    axes
+end
+_jax_common_lengths(ctx, a, b) =
+    a isa Tuple && b isa Tuple && length(a) == length(b) ? map((x, y) -> _jax_common_lengths(ctx, x, y), a, b) :
+    a isa Symbol && b isa Symbol && a !== b ? :group : _jax_common_port_layout(ctx, a, b)
+
+# `v` as a port of `layout`, its numbers with a fixed dtype as a carry's
+# (`_jax_carry_value`), and the type of that port.
+function _jax_length_port(ctx, v::_PyVal, layout)
+    if layout isa Tuple
+        t = _jax_bind!(ctx, :carried, v)
+        parts = [_jax_length_port(ctx, _jax_tuple_element(ctx, t, _jax_literal(k)), layout[k])
+                 for k in eachindex(layout)]
+        return _PyVal(_jax_tuple_code(parts), Tuple{Any[p.T for p in parts]...})
+    end
+    layout === nothing && return (w = _jax_carry_value(ctx, v); _PyVal(w.code, w.T))
+    layout isa Symbol || return _PyVal(_jax_port_pack_as(ctx, v, layout), Tuple{v.T,Int})
+    v = _jax_bind!(ctx, :rows, v)
+    integers(code) = "jnp.asarray(" * code * ", dtype=jnp.int64)"
+    lengths = isempty(v.extent) ? "jnp.full(" * _py_atom(v.code) * ".shape[:1], " * _py_atom(v.code) * ".shape[1], dtype=jnp.int64)" :
+        integers(_jax_row_lengths(v))
+    layout === :rows && return _PyVal("(" * v.code * ", " * lengths * ")", Tuple{v.T,Vector{Int}})
+    count = integers(_jax_group_rows(v) ? first(v.field_extents) : _py_atom(v.code) * ".shape[0]")
+    _PyVal("(" * v.code * ", (" * count * ", " * lengths * "))", Tuple{v.T,Tuple{Int,Vector{Int}}})
+end
+# A local of type `T` from its port.
+function _jax_length_unport(ctx, code, T, layout)
+    if layout isa Tuple
+        fields = [_jax_length_unport(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k), layout[k])
+                  for k in eachindex(layout)]
+        v = _jax_record_value(fields, T)
+        return _PyVal(v.code, T, false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
+    end
+    layout isa Symbol || return _jax_port_unpack(ctx, code, T, layout)
+    array, lengths = _jax_length_pair(code)
+    layout === :rows ? _PyVal(array, T, false, lengths, "", 0) :
+        _jax_group_value(array, T, _jax_length_pair(lengths)...)
+end
+# Where a value holds arrays beside a length, as paths of Python positions.
+function _jax_length_paths!(paths, layout, path)
+    layout isa Tuple && return _each(k -> _jax_length_paths!(paths, layout[k], path * string(k - 1) * ", "), eachindex(layout))
+    layout === nothing || push!(paths, "(" * path * ")")
+    nothing
+end
+
+# A loop finds that a step changes a local's length when it has translated the
+# body, which read the length from before the loop. It is translated again with
+# the local entering as a port (`_jax_settled_carry`): this is its origin then.
+struct _JaxMovingLength
+    layout::Any
+    origin::Any
+end
+struct _JaxCarryLengths <: Exception
+    layouts::Dict{Symbol,Any}
+end
+_jax_moving(v::_PyVal) = v.origin isa _JaxMovingLength
+_jax_moving_local(v::_PyVal, layout) =
+    _PyVal(v.code, v.T, v.static, v.extent, v.limit, v.padded,
+           _JaxMovingLength(layout, _jax_moving(v) ? v.origin.origin : v.origin), v.field_extents)
+function _jax_moving_entry(ctx, v::_PyVal)
+    port = _jax_length_port(ctx, _PyVal(v.code, v.T, v.static, v.extent, v.limit, v.padded,
+                                        v.origin.origin, v.field_extents), v.origin.layout)
+    _PyVal(port.code, v.T, false, "", "", 0, v.origin)
+end
+# Raise where a step leaves a carried local with a length that its `initial` does not carry.
+function _jax_carry_lengths(ctx::_JaxContext, carried, initial)
+    layouts = Dict{Symbol,Any}()
+    for (n, v) in _zip(carried, initial)
+        left = ctx.locals[n]
+        _jax_has_lengths(left.T) || continue
+        if _jax_moving(v)
+            layout = _jax_common_lengths(ctx, v.origin.layout, _jax_length_layout(ctx, n, left))
+            layout == v.origin.layout || (layouts[n] = layout)
+        elseif !_jax_same_lengths(v, left)
+            layouts[n] = _jax_common_lengths(ctx, _jax_length_layout(ctx, n, v), _jax_length_layout(ctx, n, left))
+        end
+    end
+    isempty(layouts) || throw(_JaxCarryLengths(layouts))
+    nothing
+end
+# The local that enters a loop's body as `name`, and what it leaves a step as.
+_jax_carried_local(ctx, name, v::_PyVal) =
+    _jax_moving(v) ? _jax_length_unport(ctx, name, v.T, v.origin.layout) :
+    _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v), v.field_extents)
+_jax_carried_left(ctx, left::_PyVal, v::_PyVal) =
+    _jax_moving(v) ? _PyVal(_jax_length_port(ctx, left, v.origin.layout).code, v.T) : left
+
 function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
     any(arm -> !isempty(arm.value.extent) || any(!isempty, arm.value.field_extents), (a, b)) ||
         return nothing
@@ -160,6 +278,43 @@ def _rk_row_cond(predicate, yes, no):
         return jnp.pad(values, padding, mode=mode), length
 
     return jax.lax.cond(predicate, lambda: at_width(yes), lambda: at_width(no))
+"""
+
+# A conditional whose arms leave arrays beside their lengths: those at `paths`
+# may have other storage widths in the two arms, and take the larger one.
+const _JAX_LENGTHS_COND = """
+def _rk_lengths_cond(paths):
+    def at(tree, path):
+        for k in path:
+            tree = tree[k]
+        return tree
+
+    def with_leaf(tree, path, leaf):
+        if not path:
+            return leaf
+        return tuple(with_leaf(t, path[1:], leaf) if k == path[0] else t for k, t in enumerate(tree))
+
+    def cond(predicate, yes, no):
+        shapes = [jax.eval_shape(arm) for arm in (yes, no)]
+        wide = [path for path in paths if at(shapes[0], path)[0].shape != at(shapes[1], path)[0].shape]
+        if not wide:
+            return jax.lax.cond(predicate, yes, no)
+
+        def at_width(arm):
+            left = arm()
+            for path in wide:
+                values, lengths = at(left, path)
+                sizes = [at(s, path)[0].shape for s in shapes]
+                padding = [(0, max(a, b) - n) for a, b, n in zip(*sizes, values.shape)]
+                mode = "edge" if values.size else "constant"
+                if isinstance(lengths, tuple):
+                    lengths = (lengths[0], jnp.pad(lengths[1], padding[0]))
+                left = with_leaf(left, path, (jnp.pad(values, padding, mode=mode), lengths))
+            return left
+
+        return jax.lax.cond(predicate, lambda: at_width(yes), lambda: at_width(no))
+
+    return cond
 """
 
 # Opposite padded axes: packing in Julia order costs the larger arm's
