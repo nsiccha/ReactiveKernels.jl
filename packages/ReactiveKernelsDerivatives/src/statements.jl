@@ -276,7 +276,24 @@ struct Record
     names::Vector{Symbol}
 end
 Base.show(io::IO, r::Record) = print(io, "(; ", join(r.names, ", "), ")")
+"In place of `/` in the reverse: by a fixed number it is written as a product."
+struct ByReciprocal end
+Base.show(io::IO, ::ByReciprocal) = print(io, "/")
+# `1 / y`, or `nothing` where `y` is no fixed number or the product could leave the number
+# range where the quotient does not.
+function reciprocal(T::Type, y)
+    y isa Number && T <: AbstractFloat && !isone(y) || return nothing
+    by = inv(T(y))
+    floatmin(T) <= abs(by) <= floatmax(T) ? by : nothing
+end
 function spelled(b::Builder, s::Statement, args)
+    # A division takes several times as long as a product, and the slopes of single numbers
+    # wait for theirs at the end. The rules above see a division in either case.
+    if s.ref isa ByReciprocal
+        by = reciprocal(eltype(b.types[s.name]), args[2])
+        return by === nothing ? called(spelled(b, GlobalRef(Base, :/)), args, s.dotted) :
+            called(spelled(b, GlobalRef(Base, :*)), Any[args[1], by], s.dotted)
+    end
     # The names are quoted, so that none is taken for a variable.
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))

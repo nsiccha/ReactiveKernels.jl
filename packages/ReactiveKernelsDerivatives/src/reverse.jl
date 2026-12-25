@@ -149,7 +149,7 @@ function over!(b::Builder, T::Type, c, y)
     minus, x = unsigned(b, c)
     x, count = entries_behind(b, x, y)
     y = floating!(b, T, y)
-    quotient = over_entries!(b, /, with_bits!(b, T, x, y), y)
+    quotient = call!(b, /, ByReciprocal(), Any[with_bits!(b, T, x, y), y]; dotted = true)
     count === nothing || (quotient = counted!(b, T, quotient, count))
     minus ? negative!(b, T, quotient) : quotient
 end

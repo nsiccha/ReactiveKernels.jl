@@ -17,7 +17,12 @@
   `q[1] .+ q[2] .* x`, is added up in the loop over the rows, and the array of their
   differences is not made if nothing else reads it. For a straight line with a fixed
   scale, written with arrays, the gradient takes 11 % less time with 10 rows, 32 % less
-  with 100 and 47 % less with 10,000. The last digits of such a slope can change.
+  with 100 and 47 % less with 10,000. The last digits of such a slope can change, and
+  those of the value beside it where the value is a bare `sum(x)`, as in `lp = sum(x)`.
+- **Faster:** a slope that is divided by a fixed number, as by the 0.8 of
+  `(y .- mu) ./ 0.8`, is multiplied by its reciprocal. The value keeps the division. The
+  last digit of such a slope can differ from the division's and from Enzyme's, by at
+  most one unit more than the division is off.
 - A branch that all cells of such a plate share comes out of its loop: one loop for
   each side.
 - A dotted call of a function in which each entry decides a branch, also where a side
