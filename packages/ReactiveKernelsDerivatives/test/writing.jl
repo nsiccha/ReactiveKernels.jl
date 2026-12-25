@@ -293,7 +293,15 @@ end
 mutable struct Untyped
     data
 end
-const LET_THROUGH = (field_without_type = (x, v) -> (h = Untyped(Changes(x)); sum(h.data) * v),
+# A list of laws beside the array, handed to a function of Julia's that has a method for them.
+struct Listed
+    mu::Float64
+end
+shifted(d::Listed, a) = a - d.mu
+Base.zip(ds::Vector{Listed}, y::Vector{Float64}) = (y[1] = 7.0; Base.Iterators.Zip((ds, y)))
+Base.mapreduce(::Base.Fix1{typeof(shifted),Listed}, ::Any, y::Vector{Float64}) = (y[1] = 7.0; 0.0)
+const LET_THROUGH = (zip_of_laws = (x, v) -> sum(map(shifted, [Listed(v), Listed(v)], x)), sum_of_a_law = (x, v) -> sum(Base.Fix1(shifted, Listed(v)), x),
+    field_without_type = (x, v) -> (h = Untyped(Changes(x)); sum(h.data) * v),
     out_of_invokelatest = (x, v) -> sum(Base.invokelatest(Changes, x)) * v,
     opaque_closure = (x, v) -> (f = Base.Experimental.@opaque(a -> (x[1] = a; a)); f(v)), copy_with_a_style = (x, v) -> (copyto!(IndexLinear(), x, IndexLinear(), [v, v]); v),
     dot_with_a_style = (x, v) -> (Base.materialize!(Base.Broadcast.DefaultArrayStyle{1}(), x, Base.broadcasted(+, [v, v], 1.0)); v))
@@ -330,6 +338,20 @@ Base.BroadcastStyle(::Type{Runs}) = RunsStyle()
 Base.BroadcastStyle(s::RunsStyle, ::Base.Broadcast.BroadcastStyle) = s
 Base.copy(bc::Base.Broadcast.Broadcasted{RunsStyle}) = (bc.args[2][1] = 7.0; [1.0])
 nothing_of(::Runs, a) = a
+# What reads these arrays and objects under a dot is a method of the author's, which writes.
+twice(a::Float64) = 2a
+one_of(l, a) = a
+struct Lazy
+    a::Vector{Float64}
+end
+Base.broadcastable(l::Lazy) = (l.a[1] = 7.0; Ref(1.0))
+struct Weighted
+    w::Vector{Float64}
+end
+into_weights(d::Weighted, a) = (d.w[1] = 7.0; a)
+const WRITES_UNDER_A_DOT = [(x, v) -> sum(twice.(Changes(x))), (x, v) -> sum(broadcast(twice, Changes(x))), (x, v) -> sum((a -> 2.0).(Changes(x))), (x, v) -> (y = zeros(2); y .= twice.(Changes(x)); sum(y)),
+    (x, v) -> sum(twice.(Changes(x)) .+ 1.0), (x, v) -> maximum(twice.(Changes(x))), (x, v) -> sum(one_of.([1.0, 2.0], Changes(x))), (x, v) -> sum(twice.(Steps(x))), (x, v) -> sum(one_of.(Lazy(x), [1.0, 2.0])),
+    (x, v) -> sum(scaled.(Changes(x); by = v)), (x, v) -> sum(into_weights.(Ref(Weighted(x)), [1.0, 2.0]))]
 const WRITES_BESIDE_A_LAW = [(x, v) -> sum(into.(Ref(Law(v, 2.0)), Ref(x))), (x, v) -> sum(into.(Ref(Law(v, 2.0)), (x,))), (x, v) -> sum(map(into, [Law(v, 2.0)], [x])), (x, v) -> sum(Base.Fix1(into, Law(v, 2.0)), [x]),
     (x, v) -> (d = Law(v, 2.0); sum(map((e, a) -> (x[1] = 7.0; e.mu), [d, d], x))), (x, v) -> (d = Law(v, 2.0); sum((e -> (x[1] = 7.0; e.mu)).([d, d]))), (x, v) -> sum(into(d, y) for (d, y) in zip([Law(v, 2.0)], [x])),
     (x, v) -> (s = 0.0; for (d, y) in zip([Law(v, 2.0)], [x]); s += into(d, y); end; s), (x, v) -> sum(Base.Fix1(dot, x), [Law(v, 2.0)]), (x, v) -> sum(dot.(Ref(x), [Law(v, 2.0)])), (x, v) -> sum(map(dot, [x], [Law(v, 2.0)])), (x, v) -> sum(dot(y, d) for (y, d) in zip([x], [Law(v, 2.0)])), (x, v) -> (sum(a -> x, [1.0]; init = Law(v, 2.0)); v),
@@ -352,4 +374,5 @@ end
 Base.length(e::Entries) = length(e.a)
 Base.iterate(e::Entries, k=1) = k > length(e.a) ? nothing : (e.a[k], k + 1)
 const SUMS = Function[sum]
-const NOT_KNOWN_TO_READ = [(x, v) -> sum(Entries(x)) * v, (x, v) -> foldl(|>, Any[x, SUMS[1]]) * v, (x, v) -> unsafe_load(pointer(x)) * v]
+weighted(d::Weighted, a) = a * d.w[1]
+const NOT_KNOWN_TO_READ = [(x, v) -> sum(weighted.(Ref(Weighted([v, v])), x)), (x, v) -> sum(Entries(x)) * v, (x, v) -> foldl(|>, Any[x, SUMS[1]]) * v, (x, v) -> unsafe_load(pointer(x)) * v]

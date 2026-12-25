@@ -343,7 +343,7 @@ end
         @test occursin(get(Writing.NAMED_IN_A_REFUSAL, name, ""), why(f))
     end
     foreach(f -> @test(f([0.5, 0.25], 1.0) isa Float64 && writes(f, Writing.Numbers, Float64)), Writing.NOT_KNOWN_TO_READ)
-    for (cases, start, written) in ((Writing.LEAVES_BESIDE_A_LAW, [0.5, 0.25], false), (Writing.LEAVES_A_MATRIX, [0.5 0.25; 1.0 2.0], false), (Writing.WRITES_BESIDE_A_LAW, [0.5, 0.25], true)), (k, f) in enumerate(cases)
+    for (cases, start, written) in ((Writing.LEAVES_BESIDE_A_LAW, [0.5, 0.25], false), (Writing.LEAVES_A_MATRIX, [0.5 0.25; 1.0 2.0], false), (Writing.WRITES_BESIDE_A_LAW, [0.5, 0.25], true), (Writing.WRITES_UNDER_A_DOT, [0.5, 0.25], true)), (k, f) in enumerate(cases)
         x = copy(start)
         @test f(x, 1.0) isa Float64 && (x != start) == written
         writes(f, typeof(x), Float64) == written || println("beside a law: ", k, " of those that ", written ? "write" : "read", ", ", why(f))

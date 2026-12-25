@@ -37,11 +37,13 @@
   array while the given one is only read, such as `axpy!`, `map!`, `ldiv!` and
   `maximum!`, a function that puts the given array into a list, a `Ref`, a `Dict` or a
   field of its own and then only reads it, and one that logs the array with `@info`.
-  Not found, and then the gradient can be wrong without an error, are four kinds of
+  Not found, and then the gradient can be wrong without an error, are five kinds of
   writes: by your own method for an own array type, such as a `getindex`, where Julia
   does not know the object's type, as in a field that is declared as `AbstractVector` or
-  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; and by
-  `Base.materialize!` with a style before the array.
+  `Any` or has no type, or from `Base.invokelatest`; by an opaque closure; by `copyto!` with an index style before the array; by
+  `Base.materialize!` with a style before the array; and by your own method of a function
+  that Julia's code calls with the array and a law of yours, or a list of them, such as
+  `Base.zip(::Vector{MyLaw}, ::Vector{Float64})`, which `map(logpdf, ds, x)` calls.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

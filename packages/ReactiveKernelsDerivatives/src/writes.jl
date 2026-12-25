@@ -153,12 +153,17 @@ beside the array, as in `logpdf.(Ref(d), x)`: a method for it gets no array.
 """
 function meets_entries(f, types, given)
     meets(T) = !can_be_written(T) || !can_be_written(entry_type(T))
-    # An object without a `Ref` can bring its own way to run the dots, which gets all of it.
-    f in (broadcast, Base.broadcasted) && return meets(Core.Compiler.return_type(Tuple{typeof(Base.broadcasted),types[2:end]...}))
     f === Base.materialize! && return length(types) == 3 && types[2] <: Array && meets(types[3])
+    # Julia's code takes the entries out of each operand by the operand's own methods.
+    asked(ks) = all(k -> meets(types[k]) || !given[k] && isempty(own_data_in(types[k])), ks)
+    if f in (broadcast, Base.broadcasted)
+        # An object without a `Ref` can bring its own way to run the dots, which gets all of it.
+        made = Core.Compiler.return_type(Tuple{typeof(Base.broadcasted),types[2:end]...})
+        return made isa DataType && made <: Base.Broadcast.Broadcasted && meets(made) && asked((length(types) > 2 && is_read(types[2]) ? 3 : 2):length(types))
+    end
     f in HANDS_ENTRIES && length(types) > 1 || return false
     calls = length(types) > 2 && f in CALLS_WITH_ONE && is_read(types[2])
-    all(k -> meets(types[k]) || !given[k] && isempty(own_data_in(types[k])), (calls ? 3 : 2):length(types)) &&
+    asked((calls ? 3 : 2):length(types)) &&
         (!calls || !given[2] || f in KEEPS_RESULTS || !can_be_written(given_by(types[2], entry_type(types[3]))))
 end
 """
