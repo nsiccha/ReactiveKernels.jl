@@ -10,4 +10,6 @@ using Test
     include("repeated.jl")
     include("plates.jl")
     include("rules.jl")
+    include("shorter.jl")
+    include("softplus.jl")
 end

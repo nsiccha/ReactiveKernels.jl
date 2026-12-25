@@ -134,6 +134,8 @@ cannot_fail(b::Builder, s::Statement) = pure_nothrow(s.f,
 function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     some, none = nested(b), nested(b)
     foreach(q -> recipe!(some, cell, values, q), recipes)
+    # Also one that all cells share, if it reads what waits for a cell.
+    any(s -> s isa Region, some.steps) && refuse("a loop in the cell of a plate")
     remember_sizes!(b, some)
     made = Set{Symbol}(n for s in some.steps for n in results_of(s))
     # What the branch gives: the names inside it, those outside, and what stands
@@ -202,6 +204,7 @@ end
 # `value` for the cell that has `entry`: what is the same in every cell, as an
 # array with an entry for each.
 @inline in_each(entry, value) = value
+is_cheap(::typeof(in_each)) = true
 in_all_cells!(b::Builder, a::Each, like::Symbol) = a.name
 in_all_cells!(b::Builder, a, like::Symbol) = write!(b, in_each, like, a; dotted = true)
 
