@@ -269,8 +269,9 @@ end
         jax_source(in_band_solves; have = (:u, :limits, :ts), functions = (density = :total, value = :total),
                    rejecting = (:density,), runtime_checks)
     end
-    @test occursin("return _rk_rejecting(", sources[1].text) && !occursin("_rk_in_band", sources[1].text)
-    @test occursin("return _rk_in_band(", sources[2].text)
+    # A module with ODE solves counts the copies of its function first.
+    @test occursin("return _rk_counting_chains(_rk_rejecting, ", sources[1].text) && !occursin("_rk_in_band", sources[1].text)
+    @test occursin("return _rk_counting_chains(_rk_in_band, ", sources[2].text)
     if !(rk_jax_available() && success(`$RK_JAX_PYTHON -c "import diffrax"`))
         @test_skip "RK_JAX_PYTHON with diffrax not set"
     else

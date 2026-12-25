@@ -784,6 +784,40 @@ end
         end
     end
 
+    @testset "a line of a scan's step that runs before the loop refills its buffer" begin
+        steady(k::F, x, v) where {F} = (k(x, v); k(x, v); @allocated k(x, v))
+        # `f(xs)` reads no step's value, so it runs once, before the first step.
+        shared(f) = @eval @kernel $(gensym(:called_before))(x::Vector{Float64}, v::Vector{Float64}) = begin
+            y::Vector{Float64} = scan(v, Ref(x); init = 0.0) do carry, vi, xs
+                changed = $f(xs)
+                next = carry + changed[1] * vi + sum(changed)
+                (next, next)
+            end
+        end
+        # The carry starts as an `Int`, so the first step runs before the loop.
+        first_step(f) = @eval @kernel $(gensym(:called_first))(x::Vector{Float64}, v::Vector{Float64}) = begin
+            y::Vector{Float64} = scan(v, Ref(x); init = 0) do carry, vi, xs
+                scaled = vi .* xs
+                changed = $f(scaled)
+                next = carry + changed[1] * vi + sum(changed)
+                (next, next)
+            end
+        end
+        for f in (:zero, :cumsum, :-, :copy, :sort), spec in (shared(f), first_step(f))
+            k, ordinary = prepare_nonallocating(spec), prepare(spec)
+            # Julia's `sort!` itself takes scratch storage for some longer vectors.
+            for x in ([2.0, -1.0, 0.5], collect(30.0:-1.0:1.0)), v in ([1.0, 10.0, 100.0], [3.0])
+                before = copy(x)
+                @test k(x, v) == ordinary(x, v) && x == before
+                @test steady(k, x, v) == 0
+                # The buffer takes the new entries of a changed input.
+                x .+= 1.0
+                @test k(x, v) == ordinary(x, v)
+            end
+            @test k([2.0], Float64[]) == Float64[]
+        end
+    end
+
     @testset "qualified callees decompose like bare names" begin
         spec = @kernel qualified_calls(x::Vector{Float64}) = begin
             l::Vector{Float64} = QualifiedCalleeFixture.logistic.(x)

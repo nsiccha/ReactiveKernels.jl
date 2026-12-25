@@ -1209,8 +1209,7 @@ function _kernel_explicit_locals!(names::Set{Symbol}, ex)
     if ex.head === :function
         _kernel_function_name!(names, ex.args[1])
         return names
-    elseif ex.head === :(=) && ex.args[1] isa Expr &&
-           _symbol_in(ex.args[1].head, (:call, :where))
+    elseif ex.head === :(=) && _kernel_is_method_signature(ex.args[1])
         _kernel_function_name!(names, ex.args[1])
         return names
     elseif ex.head in (:local, :global)
@@ -1400,6 +1399,41 @@ function _kernel_generator_flow!(
     nothing
 end
 
+# The signature of a function definition without its return type, and the
+# return types it declares (at most one). `c::T` on its own is a parameter.
+function _kernel_split_return_type(signature)
+    signature isa Expr || return signature, Any[]
+    if signature.head === :where
+        inner, types = _kernel_split_return_type(signature.args[1])
+        return Expr(:where, inner, signature.args[2:end]...), types
+    elseif signature.head === :(::) &&
+           Meta.isexpr(signature.args[1], (:call, :where, :tuple))
+        return signature.args[1], signature.args[2:end]
+    end
+    signature, Any[]
+end
+
+# A local function, in either form. Its parameters are names of its body only:
+# the statement around it still reads a port that has the name of one. A return
+# type is evaluated in the body, so unlike the signature it may read a port.
+function _kernel_function_flow!(
+    out::Vector{Symbol}, seen::Set{Symbol}, definition, body,
+    known::Set{Symbol}, assigned::Set{Symbol}, hidden::Set{Symbol},
+)
+    signature, return_types = _kernel_split_return_type(definition)
+    _kernel_validate_function_signature!(signature, known, assigned, hidden)
+    _kernel_function_default_reads!(out, seen, signature, known, assigned, hidden)
+    # The body captures the enclosing locals already written.
+    body_hidden = union(hidden, assigned)
+    _kernel_function_parameters!(body_hidden, signature)
+    _kernel_explicit_locals!(body_hidden, body)
+    for part in Any[return_types..., body]
+        _kernel_free_ports_flow!(out, seen, part, known, Set{Symbol}(), body_hidden)
+    end
+    _kernel_callable_name!(assigned, signature)
+    assigned
+end
+
 function _kernel_free_ports_flow!(out::Vector{Symbol}, seen::Set{Symbol}, ex,
                                   known::Set{Symbol}, assigned::Set{Symbol},
                                   hidden::Set{Symbol})
@@ -1438,23 +1472,11 @@ function _kernel_free_ports_flow!(out::Vector{Symbol}, seen::Set{Symbol}, ex,
            !(ex.args[2] isa Symbol)
             _kernel_free_ports_flow!(out, seen, ex.args[2], known, assigned, hidden)
         end
-    elseif ex.head === :(=) && ex.args[1] isa Expr &&
-           _symbol_in(ex.args[1].head, (:call, :where))
-        _kernel_validate_function_signature!(
-            ex.args[1], known, assigned, hidden,
+    elseif ex.head === :function ||
+           (ex.head === :(=) && _kernel_is_method_signature(ex.args[1]))
+        _kernel_function_flow!(
+            out, seen, ex.args[1], ex.args[2], known, assigned, hidden,
         )
-        _kernel_function_default_reads!(
-            out, seen, ex.args[1], known, assigned, hidden,
-        )
-        function_names = Set{Symbol}()
-        _kernel_function_parameters!(function_names, ex.args[1])
-        # A function body captures the enclosing locals already written.
-        body_hidden = union(copy(hidden), assigned, function_names)
-        _kernel_explicit_locals!(body_hidden, ex.args[2])
-        _kernel_free_ports_flow!(
-            out, seen, ex.args[2], known, Set{Symbol}(), body_hidden,
-        )
-        union!(assigned, function_names)
     elseif ex.head === :(=)
         # Pure binder leaves are not reads. Typed binders evaluate their type,
         # while indexed/property targets evaluate receiver/index components.
@@ -1587,22 +1609,6 @@ function _kernel_free_ports_flow!(out::Vector{Symbol}, seen::Set{Symbol}, ex,
         _kernel_free_ports_flow!(
             out, seen, ex.args[2], known, Set{Symbol}(), function_hidden,
         )
-    elseif ex.head === :function
-        _kernel_validate_function_signature!(
-            ex.args[1], known, assigned, hidden,
-        )
-        _kernel_function_default_reads!(
-            out, seen, ex.args[1], known, assigned, hidden,
-        )
-        function_hidden = union(copy(hidden), assigned)
-        function_names = Set{Symbol}()
-        _kernel_function_parameters!(function_names, ex.args[1])
-        union!(function_hidden, function_names)
-        _kernel_explicit_locals!(function_hidden, ex.args[2])
-        _kernel_free_ports_flow!(
-            out, seen, ex.args[2], known, Set{Symbol}(), function_hidden,
-        )
-        union!(assigned, function_names)
     elseif ex.head === :try
         incoming = copy(assigned)
         try_hidden = copy(hidden)
@@ -3049,7 +3055,7 @@ function _kernel_mutating_callee(callee)
                callee.args[2] isa QuoteNode && callee.args[2].value isa Symbol ?
                callee.args[2].value : nothing
     name === nothing && return true
-    name !== :! && endswith(String(name), "!")
+    name !== :! && endswith(String(name::Symbol), "!")
 end
 
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||
@@ -3387,7 +3393,7 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
         # The arm is one statement as written, so it may write into its arrays:
         # it stays whole, for its parts would run in no fixed order.
         locals = Set{Symbol}(first(d) for d in _kernel_enclosing_declarations(arm.args, ()))
-        any(s -> !isempty(_written_values(s, mod, union(names, locals))) || _writes_somewhere(s, mod), arm.args) &&
+        _any_of(s -> !isempty(_written_values(s, mod, union(names, locals))) || _writes_somewhere(s, mod), arm.args) &&
             return nothing
         bind_arguments || _kernel_check_cell_statements(arm, names, "a plate cell branch", mod)
     end

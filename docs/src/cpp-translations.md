@@ -21,7 +21,7 @@ numbers, and `logsumexp(A; dims = 1)` or `dims = 2` a matrix's columns or
 rows. As in the library, the maximum's own term stays out of the sum, so a
 value near zero keeps its digits; a tie shares the softmax derivative.
 A static gradient along `dims` needs libEnzyme `32c7df5a` or later at plain
-`-O2`. Earlier builds stop with ``Assertion `LegalOr' failed`` (Enzyme snag
+`-O2`. Earlier builds stop with a failed assertion `LegalOr` (Enzyme snag
 `type-analysis-ad-981b5f73`); compile with `-fno-vectorize` there.
 
 ## Stable rewrites

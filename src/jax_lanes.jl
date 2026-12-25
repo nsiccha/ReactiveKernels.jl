@@ -116,12 +116,12 @@ function _jax_lane_decided!(decided, ex)
     ex.head in _JAX_LANE_OPAQUE || _each(a -> _jax_lane_decided!(decided, a), ex.args)
 end
 
-# One data condition: branch node `node`'s condition, read through the
-# recipe's source names `names`, each the cell's HAVE port at `ports[i]`
-# (`0`: a name the condition does not read); `mod` and `captures` resolve its
-# globals as the recipe's source does.
+# One data condition: `test`, the condition of branch node `node`, read through the
+# names `names`, each the cell's HAVE port at `ports[i]` (`0`: a name the
+# condition does not read); `mod` and `captures` resolve its globals as the
+# recipe's source does.
 struct _JaxLaneCondition
-    node::Any
+    test::Any
     names::Vector{Symbol}
     ports::Vector{Int}
     mod::Module
@@ -220,38 +220,84 @@ function _jax_lane_total_callee(f, mod::Module)
     false
 end
 
+# The value `id` of a cell as an expression over the plate's data ports (`lane_port_1`),
+# or `nothing`: a port, or what the cell computes from ports as a data condition may, such
+# as a condition with a name, `censored = y <= lo`. `made` is the recipe of each value.
+_jax_lane_port(p) = Symbol(:lane_port_, p)
+function _jax_lane_value(id::ValueId, cg::Graph, made, port_of, data_ports, mod::Module)
+    p = get(port_of, id, 0)
+    p == 0 || return p in data_ports ? _jax_lane_port(p) : nothing
+    r = get(made, id, nothing)
+    # A declared type would convert the value.
+    r !== nothing && _assigned_type(r, only(r.outputs)) === Any || return nothing
+    inputs = Any[_jax_lane_value(canon_id(cg, v.id), cg, made, port_of, data_ports, mod) for v in r.inputs]
+    if r.op isa Function && !(r.op isa _KernelSourceOp)
+        # One call, `y <= lo`, is the function itself.
+        callee = GlobalRef(Base, nameof(r.op))
+        return _jax_lane_total_callee(callee, mod) && getglobal(Base, callee.name) === r.op &&
+            !isempty(inputs) && !any(isnothing, inputs) ? Expr(:call, callee, inputs...) : nothing
+    end
+    r.op isa _KernelSourceOp && _has_source(r) && _jax_source_module(r.op) === mod || return nothing
+    names = _recipe_source_names(r)
+    length(names) == length(r.inputs) || return nothing
+    values = Dict{Symbol,Any}(_zip(names, inputs))
+    known = Set{Symbol}(n for (n, v) in values if v !== nothing)
+    _jax_lane_data_condition(r.source, known, Set(keys(values)), mod) || return nothing
+    _jax_lane_with_values(_jax_lane_unwrap(r.source), values)
+end
+_jax_lane_with_values(ex, values) = ex isa Symbol ? get(values, ex, ex) :
+    ex isa Expr ? Expr(ex.head, map(a -> _jax_lane_with_values(a, values), ex.args)...) : ex
+
 # The partition points of a cell: in emission order, each branch node of
 # recipe `r`'s source whose condition reads only data, with that recipe's
 # condition record. Arms with their own graph (a leaf arm's `then_spec`) are
 # not searched: their branches stay lazy `jax.lax.cond`s.
 function _jax_lane_points!(points, r::Recipe, cg::Graph, port_of::Dict{ValueId,Int},
-                           data_ports::Set{Int})
+                           data_ports::Set{Int}, made = Dict{ValueId,Recipe}())
     r.op isa _KernelSourceOp && _has_source(r) || return points
     names = _recipe_source_names(r)
     length(names) == length(r.inputs) || return points
     ports = Int[get(port_of, canon_id(cg, v.id), 0) for v in r.inputs]
     data = Set{Symbol}(n for (n, p) in _zip(names, ports) if p in data_ports)
-    isempty(data) && return points
     mod = _jax_source_module(r.op)
+    computed = Dict{Symbol,Any}()
+    for (n, v, p) in _zip(names, r.inputs, ports)
+        p == 0 || continue
+        value = _jax_lane_value(canon_id(cg, v.id), cg, made, port_of, data_ports, mod)
+        value === nothing || (computed[n] = value)
+    end
+    isempty(data) && isempty(computed) && return points
     captures = _jax_source_captures(r.op)
     allnames = Set{Symbol}(names)
     # A name an arm reassigns, or passes to a helper that may write it in
     # place (`_jax_argument_writes!`), is not the input it names everywhere.
     assigned = _jax_assigned_names!(Set{Symbol}(), r.source)
     local_names = union(allnames, assigned)
-    _jax_argument_writes!(assigned, r.source, in(data),
+    _jax_argument_writes!(assigned, r.source, n -> n in data || haskey(computed, n),
                           head -> _jax_static_callee(mod, head, local_names),
                           Dict{Tuple{Any,Int},Bool}())
     setdiff!(data, assigned)
+    _each(n -> delete!(computed, n), assigned)
+    known = union(data, keys(computed))
+    # The condition itself where it reads ports alone, else over the ports.
+    function condition(test)
+        any(n -> _kernel_mentions(test, n), keys(computed)) ||
+            return _JaxLaneCondition(test, names,
+                Int[n in data ? p : 0 for (n, p) in _zip(names, ports)], mod, captures)
+        values = merge(computed, Dict{Symbol,Any}(n => _jax_lane_port(p)
+                                                  for (n, p) in _zip(names, ports) if n in data))
+        test = _jax_lane_with_values(_jax_lane_unwrap(test), values)
+        read = sort!([p for p in data_ports if _kernel_mentions(test, _jax_lane_port(p))])
+        _JaxLaneCondition(test, _jax_lane_port.(read), read, mod, captures)
+    end
     f = getfield(r.op, :f)
     plan_arms = f isa _KernelBranch ? (f.then_spec isa Plan, f.else_spec isa Plan) : (false, false)
     function visit(ex, top::Bool)
         ex = _jax_lane_unwrap(ex)
         ex isa Expr || return
         if ex.head in (:if, :elseif, :&&, :||) && length(ex.args) >= 2
-            if _jax_lane_data_condition(ex.args[1], data, allnames, mod)
-                push!(points, (ex, _JaxLaneCondition(ex, names,
-                    Int[n in data ? p : 0 for (n, p) in _zip(names, ports)], mod, captures)))
+            if _jax_lane_data_condition(ex.args[1], known, allnames, mod)
+                push!(points, (ex, condition(ex.args[1])))
             else
                 visit(ex.args[1], false)
             end
@@ -368,6 +414,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     used = sort!(unique(k for pat in patterns for (k, _) in pat))
     renumber = Dict(k => j for (j, k) in enumerate(used))
     conditions = [last(points[k]) for k in used]
+    nodes = Any[first(points[k]) for k in used]
     patterns = [[renumber[k] => v for (k, v) in pat] for pat in patterns]
     # The plate inputs the conditions read, and at least one mapped one, whose
     # entries are the cells.
@@ -388,7 +435,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
                                    r.id, nested !== nothing),
                     0.0, nothing, false)
     plate = Recipe(r.id, (r.inputs..., lanes..., extra...), r.outputs,
-                   _JaxLanePlate(r, op, Any[c.node for c in conditions], patterns,
+                   _JaxLanePlate(r, op, nodes, patterns,
                                  nested === nothing ? nothing : _JaxRaggedSum(nested, lane_ports)),
                    r.cost, r.cse_key, r.effectful, r.source)
     (; prefix, plate)
@@ -418,7 +465,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxLanePref
         for c in op.conditions
             names = Symbol[n for (n, port) in _zip(c.names, c.ports) if port != 0]
             values = _PyVal[ctx.locals[params[position[port]]] for port in c.ports if port != 0]
-            v = _jax_source_expr(ctx, _jax_lane_unwrap(c.node.args[1]), names, values,
+            v = _jax_source_expr(ctx, _jax_lane_unwrap(c.test), names, values,
                                  c.mod, c.captures)
             push!(codes, "bool(" * _host_read(ctx, v).code * ")")
         end
