@@ -33,7 +33,8 @@ numbers. A loop whose number of passes depends on `active`, a `while` loop,
 `break`, plates, a scan's `history`, matrix factorizations and functions
 without a known derivative raise a [`GradientError`](@ref) that names them. The
 arrays of one elementwise expression must have one size: where Julia would
-repeat an axis of length 1, the kernel throws a `DimensionMismatch`.
+repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An assignment
+that nobody reads is not run, also not for the error it would throw.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
@@ -159,10 +160,12 @@ function recipe!(b::Builder, p, values, r::Recipe)
             Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
+        elseif !ismissing(packed_names(r.op))
+            Any[Parts(inputs, packed_names(r.op))]
         elseif destructured_element(r.op) !== nothing && only(inputs) isa Parts
             Any[part(only(inputs), destructured_element(r.op))]
         elseif r.op isa Function
-            Any[apply!(b, r.op, GlobalRef(parentmodule(r.op), nameof(r.op)), inputs, false)]
+            Any[apply!(b, r.op, reference!(b, r.op), inputs, false)]
         else
             refuse("an operation of type ", typeof(r.op))
         end

@@ -236,6 +236,8 @@ function backwards!(w::Sweep, steps)
         before = length(w.b.steps)
         if s isa Choice
             any(n -> has_cotangent(w, n), s.names) && hand_back!(w, s)
+        elseif s isa Known
+            hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
@@ -243,7 +245,7 @@ function backwards!(w::Sweep, steps)
             hand_back!(w, s)
         end
         # (A loop looks at what its passes read itself.)
-        w.inside !== nothing && s isa Union{Statement,Choice} && check_reads(w, s, before)
+        w.inside !== nothing && s isa Union{Statement,Choice,Known} && check_reads(w, s, before)
     end
 end
 

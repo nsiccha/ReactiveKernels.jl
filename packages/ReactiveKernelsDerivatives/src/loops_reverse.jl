@@ -527,7 +527,7 @@ end
 # the arrays that it hands on as they are.
 function check_reads(w::Sweep, step, before::Int)
     foreach(again -> check_read_again(w, step, again), w.b.steps[before+1:end])
-    step isa Statement || return
+    step isa Union{Statement,Known} || return
     for a in step.args, c in (a isa Symbol ? get(w.whole, a, ()) : ())
         c isa Symbol && check_read_again(w, step, Statement(a, identity, c, Any[c], false))
     end

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `x = throw(e)` prints as a `throw` statement. Before, the module did not parse.
+
 ## 0.1.1
 
 - The JavaScript generator's files are in this package now: `js_source`,

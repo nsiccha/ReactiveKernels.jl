@@ -119,7 +119,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     end
 end
 
-# What `lower_body!` gives for the body of a `let`.
+# A `let`, whose body `lower_body!` lowers: for its value, or as a line of its own.
 function lower_let!(lower_body!, b::Builder, s::Scope, args)
     inside = copy(s)
     bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
@@ -144,6 +144,8 @@ function without_macro(s::Scope, ex::Expr)
 end
 
 module_of(s::Scope, x) = nothing
+module_of(s::Scope, x::Module) = x
+module_of(s::Scope, x::GlobalRef) = isdefined(x.mod, x.name) && getglobal(x.mod, x.name) isa Module ? getglobal(x.mod, x.name) : nothing
 module_of(s::Scope, x::Symbol) =
     !haskey(s.names, x) && isdefined(s.mod, x) && getglobal(s.mod, x) isa Module ? getglobal(s.mod, x) : nothing
 function module_of(s::Scope, x::Expr)
@@ -168,7 +170,8 @@ function callee(b::Builder, s::Scope, x)
     atom = x isa Expr ? lower!(b, s, x) : x isa Symbol ? lower!(b, s, x) : x
     atom isa GlobalRef && return getglobal(atom.mod, atom.name), atom
     atom isa Symbol && haskey(b.bindings, atom) && return b.bindings[atom], atom
-    atom isa Union{Function,Type} && return atom, GlobalRef(parentmodule(atom), nameof(atom))
+    atom isa Function && return atom, reference!(b, atom)
+    atom isa Type && return atom, GlobalRef(parentmodule(atom), nameof(atom))
     refuse("a call of `", x, "`, which is not a function known when the gradient is written")
 end
 
@@ -190,7 +193,7 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
-        return write!(b, sum, call!(b, g, gref, Any[lower!(b, s, args[2])]; dotted = true))
+        return write!(b, sum, apply!(b, g, gref, Any[lower!(b, s, args[2])], true))
     end
     apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
 end
@@ -231,6 +234,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
             dotted = true
         end
     end
+    f isa OwnedRule && b.forward && any(a -> is_active(b, a), args) &&
+        return ruled!(b, f, ref, args, dotted && any(is_array, types))
     call!(b, f, ref, args; dotted)
 end
 

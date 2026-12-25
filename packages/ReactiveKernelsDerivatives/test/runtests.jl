@@ -7,4 +7,5 @@ using Test
     include("loops.jl")
     include("parts.jl")
     include("repeated.jl")
+    include("rules.jl")
 end

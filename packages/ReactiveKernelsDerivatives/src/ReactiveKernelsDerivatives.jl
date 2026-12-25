@@ -42,6 +42,8 @@ include("reverse.jl")
 include("loops_reverse.jl")
 include("scans.jl")
 include("branches.jl")
+include("entries.jl")
+include("rules.jl")
 include("gradient.jl")
 
 end
